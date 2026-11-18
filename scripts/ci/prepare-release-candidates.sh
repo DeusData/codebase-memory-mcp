@@ -212,6 +212,24 @@ if has_form locals-stripped; then
     fi
 fi
 
+# #2683: stamp the build identity into every derived ELF candidate. This
+# must run after strip (strip rewrites the bytes the stamp covers) and before
+# any signing. The unstripped form stays the unchanged linker output, so it
+# (like Mach-O and PE) keeps an empty slot and hashes its image. The stamper
+# reads and writes bytes only: no candidate is executed here.
+case "$GOOS" in
+linux)
+    for form in $FORMS; do
+        [ "$form" = unstripped ] && continue
+        candidate="$(form_path "$form")"
+        python3 "$ROOT/scripts/build-stamp.py" "$candidate" >/dev/null || {
+            echo "prepare-release-candidates: build-stamp failed for $candidate" >&2
+            exit 2
+        }
+    done
+    ;;
+esac
+
 PRE_SIGN_SHAS=""
 for form in $FORMS; do
     PRE_SIGN_SHAS="$PRE_SIGN_SHAS $form=$(sha256_file "$(form_path "$form")")"
