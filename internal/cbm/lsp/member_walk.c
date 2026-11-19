@@ -2501,6 +2501,7 @@ typedef struct mw_c3 {
     const char **rest;        /* two or more bases: the merged rest */
     const uint8_t *rest_unseen;
     int rest_len;
+    int soft_at;  /* the entry of rest from which nothing is proven (-1: none) */
     int8_t state; /* 1 not computed yet, 0 done, -1 no C3 order */
     bool unseen;  /* the registry does not hold this type */
     bool onstack; /* being computed: a base reaching it again is a cycle */
@@ -2577,6 +2578,7 @@ static mw_c3_t *mw_c3_node(CBMMemberOrders *o, const char *qn, bool create) {
     memset(n, 0, sizeof(*n));
     n->qn = key;
     n->state = MW_C3_BUSY;
+    n->soft_at = -1;
     cbm_ht_set((CBMHashTable *)o->lin_state, key, n);
     return n;
 }
@@ -2810,6 +2812,48 @@ static int8_t mw_c3_merge(CBMMemberOrders *o, mw_c3_t *n, const mw_c3_t **bases,
     n->rest = out;
     n->rest_unseen = out_unseen;
     n->rest_len = len;
+    n->soft_at = -1;
+    /* A class nobody can see may have any project class among its ancestors,
+     * and C3 puts a class's ancestors after it. Only an entry some input
+     * sequence places before the first unknown one stays ahead of it in every
+     * valid order: from the first entry that none does, nothing is proven. */
+    int u = -1;
+    for (int i = 0; i < len && u < 0; i++) {
+        u = out_unseen[i] ? i : -1;
+    }
+    if (u > 0) {
+        CBMHashTable *before = cbm_ht_create(0);
+        n->soft_at = 0;
+        for (int s = 0; before && s < nseq; s++) {
+            mw_c3_cur_t c = {s < k ? bases[s] : blist, -1};
+            mw_c3_cur_t scan = c;
+            const char *qn = NULL;
+            bool unseen = false;
+            int ahead = 0;
+            bool found = false;
+            while (!found && mw_c3_at(&scan, &qn, &unseen)) {
+                o->lin_work++;
+                found = strcmp(qn, out[u]) == 0;
+                if (!found) {
+                    ahead++;
+                    mw_c3_step(&scan);
+                }
+            }
+            for (; found && ahead > 0 && mw_c3_at(&c, &qn, &unseen); ahead--) {
+                cbm_ht_set(before, qn, (void *)1);
+                mw_c3_step(&c);
+            }
+        }
+        if (before) {
+            int i = 0;
+            while (i < u && cbm_ht_get(before, out[i])) {
+                o->lin_work++;
+                i++;
+            }
+            n->soft_at = i < u ? i : -1;
+            cbm_ht_free(before);
+        }
+    }
     result = MW_C3_DONE;
 done:
     if (counts) {
@@ -2969,6 +3013,10 @@ bool cbm_lin_c3(CBMMemberOrders *o, const CBMRegisteredType *t, int side, CBMMem
         return false; /* no C3 order (Python refuses the class): the lookup abstains */
     }
     for (int i = 0; i < n->rest_len; i++) {
+        if (i == n->soft_at) {
+            /* Behind an unknown base: what follows may sit behind it. */
+            cbm_member_steps_soft(out, CBM_MW_UNSEEN, side, CBM_MW_PLACE_SUPER);
+        }
         if (n->rest_unseen[i]) {
             cbm_member_steps_soft(out, CBM_MW_UNSEEN, side, CBM_MW_PLACE_SUPER);
         } else {

@@ -346,7 +346,12 @@ bool cbm_lin_own_traits_parent(CBMMemberOrders *o, const CBMRegisteredType *t, i
  * (alias_of) is its target. One base or an alias continues by NEXT (no
  * copy); two or more bases are merged by C3 once per orders (lin_state) and
  * listed as OWN steps. A base the registry does not hold is a SOFT unknown
- * place where C3 puts it (passed; what follows answers only as possible). A
+ * place where C3 puts it (passed; what follows answers only as possible).
+ * Such a class may have any project class among its ancestors, and C3 puts
+ * a class's ancestors after it: an entry stays proven ahead of the first
+ * unknown class only if an input sequence places it before that unknown
+ * (`class C(A, U)` with U unknown and A(X): A's members proven, X's only
+ * possible, as U may inherit X and precede it). A
  * hierarchy without a C3 order (an inconsistent merge, a cycle; Python
  * refuses the class) cannot be described: the lookup abstains. No depth or
  * size limit: the linearisations are computed with an explicit stack and a

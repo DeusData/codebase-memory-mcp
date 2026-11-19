@@ -1486,12 +1486,23 @@ TEST(member_walk_c3_order) {
     mc3_type(&reg, "Al", "D", NULL, NULL);
     mc3_type(&reg, "CyA", NULL, "CyB", "X");
     mc3_type(&reg, "CyB", NULL, "CyA", "X");
+    /* P1 / P2 (c5_bind.py, CPython 3.12): C1(A, U1) runs X.m2 (U1 plain); C2(A,
+     * U2) with U2(X) runs U2.m2: behind an unknown base, A's ancestor X is only
+     * possible; A's own member is proven either way. */
+    mc3_type(&reg, "PX", NULL, NULL, NULL);
+    mc3_type(&reg, "PA", NULL, "PX", NULL);
+    mc3_type(&reg, "PU1", NULL, NULL, NULL);
+    mc3_type(&reg, "PC1", NULL, "PA", "PU1");
+    mc3_type(&reg, "PC2", NULL, "PA", "PExt");
     mwt_add_method(&reg, "A", "m");
     mwt_add_method(&reg, "C", "m");
     mwt_add_method(&reg, "Base", "n");
     mwt_add_method(&reg, "R", "n");
     mwt_add_method(&reg, "X", "m");
     mwt_add_method(&reg, "PB", "q");
+    mwt_add_method(&reg, "PX", "pm2");
+    mwt_add_method(&reg, "PA", "pm");
+    mwt_add_method(&reg, "PU1", "pm2");
     cbm_registry_finalize(&reg);
     CBMMemberOrders orders;
     cbm_member_orders_init(&orders, &reg, cbm_lin_c3, &arena);
@@ -1535,7 +1546,22 @@ TEST(member_walk_c3_order) {
     ASSERT_STR_EQ(h.owner_qn, "C");
     q.type_qn = "CyA";
     ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_ABSTAIN);
+    q.type_qn = "PC1";
+    q.name = "pm2";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+    ASSERT_STR_EQ(h.owner_qn, "PX");
+    ASSERT_TRUE(h.prefix_complete);
+    q.type_qn = "PC2";
+    q.name = "pm";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+    ASSERT_STR_EQ(h.owner_qn, "PA");
+    ASSERT_TRUE(h.prefix_complete);
+    q.name = "pm2";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+    ASSERT_STR_EQ(h.owner_qn, "PX");
+    ASSERT_FALSE(h.prefix_complete); /* PExt may inherit PX and come first */
     q.type_qn = "D";
+    q.name = "m";
     q.after = "B";
     ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
     ASSERT_STR_EQ(h.owner_qn, "C");
