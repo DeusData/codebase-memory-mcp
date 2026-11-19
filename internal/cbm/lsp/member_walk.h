@@ -248,6 +248,8 @@ typedef struct CBMMemberOrders {
     uint64_t built;  /* orders built (counted work) */
     uint64_t steps;  /* steps stored in all orders (memory accounting) */
     CBMMemberSteps scratch;
+    void *lin_state;   /* a lineariser's own kept data (cbm_lin_c3: a CBMHashTable) */
+    uint64_t lin_work; /* a lineariser's own counted work (C3 merges) */
 } CBMMemberOrders;
 
 /* Orders over `reg` built by `lin`, cached in `arena`. */
@@ -338,5 +340,17 @@ CBMMemberWalkResult cbm_member_lookup(CBMMemberWalker *w, const CBMMemberQuery *
  * A class with no parent ends with STOP. */
 bool cbm_lin_own_traits_parent(CBMMemberOrders *o, const CBMRegisteredType *t, int side,
                                CBMMemberSteps *out);
+
+/* cbm_lin_c3 (Python): the type's own members, then its C3 method resolution
+ * order. Bases are the type's embedded_types in written order; an alias
+ * (alias_of) is its target. One base or an alias continues by NEXT (no
+ * copy); two or more bases are merged by C3 once per orders (lin_state) and
+ * listed as OWN steps. A base the registry does not hold is a SOFT unknown
+ * place where C3 puts it (passed; what follows answers only as possible). A
+ * hierarchy without a C3 order (an inconsistent merge, a cycle; Python
+ * refuses the class) cannot be described: the lookup abstains. No depth or
+ * size limit: the linearisations are computed with an explicit stack and a
+ * cycle is found by marking, never by counting. */
+bool cbm_lin_c3(CBMMemberOrders *o, const CBMRegisteredType *t, int side, CBMMemberSteps *out);
 
 #endif /* CBM_LSP_MEMBER_WALK_H */

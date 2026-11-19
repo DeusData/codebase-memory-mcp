@@ -114,6 +114,9 @@ void cbm_member_orders_free(CBMMemberOrders *o) {
     if (o->by_type) {
         cbm_ht_free((CBMHashTable *)o->by_type);
     }
+    if (o->lin_state) {
+        cbm_ht_free((CBMHashTable *)o->lin_state);
+    }
     cbm_member_steps_free(&o->scratch);
     memset(o, 0, sizeof(*o));
 }
@@ -2482,5 +2485,496 @@ bool cbm_lin_own_traits_parent(CBMMemberOrders *o, const CBMRegisteredType *t, i
         cbm_member_steps_soft(out, CBM_MW_UNSEEN, side, CBM_MW_PLACE_SUPER);
         cbm_member_steps_push(out, CBM_MW_STOP, NULL, side, CBM_MW_PLACE_OWN);
     }
+    return true;
+}
+
+/* ── C3 (Python) ────────────────────────────────────────────────── */
+
+/* A type's C3 linearisation, kept per orders (CBMMemberOrders.lin_state, a
+ * CBMHashTable QN -> mw_c3_t, values in the orders' arena). One base or an
+ * alias shares its base's list (next / fwd); only a type with two or more
+ * bases holds a merged array, so a long chain costs one node per type. */
+typedef struct mw_c3 {
+    const char *qn;
+    const struct mw_c3 *next; /* one base: the rest of the list is next's */
+    const struct mw_c3 *fwd;  /* an alias: the list is fwd's (the alias is not in it) */
+    const char **rest;        /* two or more bases: the merged rest */
+    const uint8_t *rest_unseen;
+    int rest_len;
+    int8_t state; /* 1 not computed yet, 0 done, -1 no C3 order */
+    bool unseen;  /* the registry does not hold this type */
+    bool onstack; /* being computed: a base reaching it again is a cycle */
+} mw_c3_t;
+
+enum { MW_C3_BUSY = 1, MW_C3_DONE = 0, MW_C3_NONE = -1 };
+
+static const mw_c3_t *mw_c3_res(const mw_c3_t *n) {
+    while (n && n->fwd) {
+        n = n->fwd; /* set only on a finished alias whose target finished first: no cycle */
+    }
+    return n;
+}
+
+/* A cursor over a list: the node's own QN, then its next's list or its rest. */
+typedef struct {
+    const mw_c3_t *n;
+    int i; /* -1: n->qn; else n->rest[i] */
+} mw_c3_cur_t;
+
+static bool mw_c3_at(const mw_c3_cur_t *c, const char **qn, bool *unseen) {
+    if (!c->n) {
+        return false;
+    }
+    if (c->i < 0) {
+        *qn = c->n->qn;
+        *unseen = c->n->unseen;
+        return true;
+    }
+    *qn = c->n->rest[c->i];
+    *unseen = c->n->rest_unseen[c->i] != 0;
+    return true;
+}
+
+static void mw_c3_step(mw_c3_cur_t *c) {
+    if (!c->n) {
+        return;
+    }
+    if (c->i < 0) {
+        if (c->n->next) {
+            c->n = mw_c3_res(c->n->next);
+            c->i = -1;
+        } else if (c->n->rest_len > 0) {
+            c->i = 0;
+        } else {
+            c->n = NULL;
+        }
+        return;
+    }
+    if (++c->i >= c->n->rest_len) {
+        c->n = NULL;
+    }
+}
+
+static mw_c3_t *mw_c3_node(CBMMemberOrders *o, const char *qn, bool create) {
+    if (!o->lin_state) {
+        if (!create) {
+            return NULL;
+        }
+        o->lin_state = cbm_ht_create(0);
+        if (!o->lin_state) {
+            return NULL;
+        }
+    }
+    mw_c3_t *n = (mw_c3_t *)cbm_ht_get((CBMHashTable *)o->lin_state, qn);
+    if (n || !create) {
+        return n;
+    }
+    n = (mw_c3_t *)cbm_arena_alloc(o->arena, sizeof(*n));
+    char *key = cbm_arena_strdup(o->arena, qn);
+    if (!n || !key) {
+        return NULL;
+    }
+    memset(n, 0, sizeof(*n));
+    n->qn = key;
+    n->state = MW_C3_BUSY;
+    cbm_ht_set((CBMHashTable *)o->lin_state, key, n);
+    return n;
+}
+
+/* Counted per QN (tail occurrences) and the sequences whose head a QN is. */
+typedef struct mw_c3_heads {
+    int seq;
+    struct mw_c3_heads *next;
+} mw_c3_heads_t;
+
+typedef struct {
+    int tail; /* occurrences after the head of a sequence */
+    mw_c3_heads_t *heads;
+} mw_c3_count_t;
+
+static mw_c3_count_t *mw_c3_count(CBMHashTable *t, CBMArena *a, const char *qn) {
+    mw_c3_count_t *c = (mw_c3_count_t *)cbm_ht_get(t, qn);
+    if (!c) {
+        c = (mw_c3_count_t *)cbm_arena_alloc(a, sizeof(*c));
+        if (!c) {
+            return NULL;
+        }
+        memset(c, 0, sizeof(*c));
+        cbm_ht_set(t, qn, c);
+    }
+    return c;
+}
+
+static bool mw_c3_head(CBMHashTable *t, CBMArena *a, mw_c3_cur_t *seqs, int s) {
+    const char *qn = NULL;
+    bool unseen = false;
+    if (!mw_c3_at(&seqs[s], &qn, &unseen)) {
+        return true;
+    }
+    mw_c3_count_t *c = mw_c3_count(t, a, qn);
+    mw_c3_heads_t *h = (mw_c3_heads_t *)cbm_arena_alloc(a, sizeof(*h));
+    if (!c || !h) {
+        return false;
+    }
+    h->seq = s;
+    h->next = c->heads;
+    c->heads = h;
+    return true;
+}
+
+/* A min-heap of sequence indices (capacity fixed by the caller). */
+typedef struct {
+    int *a;
+    int n;
+} mw_c3_heap_t;
+
+static void mw_c3_push(mw_c3_heap_t *h, int v) {
+    int i = h->n++;
+    h->a[i] = v;
+    while (i > 0 && h->a[(i - 1) / 2] > h->a[i]) {
+        int p = (i - 1) / 2;
+        int t = h->a[p];
+        h->a[p] = h->a[i];
+        h->a[i] = t;
+        i = p;
+    }
+}
+
+static int mw_c3_pop(mw_c3_heap_t *h) {
+    int top = h->a[0];
+    h->a[0] = h->a[--h->n];
+    int i = 0;
+    for (;;) {
+        int l = 2 * i + 1;
+        int r = l + 1;
+        int m = i;
+        if (l < h->n && h->a[l] < h->a[m]) {
+            m = l;
+        }
+        if (r < h->n && h->a[r] < h->a[m]) {
+            m = r;
+        }
+        if (m == i) {
+            break;
+        }
+        int t = h->a[m];
+        h->a[m] = h->a[i];
+        h->a[i] = t;
+        i = m;
+    }
+    return top;
+}
+
+/* merge(L(b1), ..., L(bk), [b1 .. bk]) into n->rest. Tail counts per QN and
+ * a heap of the sequences whose head is free make the merge O(total log k):
+ * every element is counted once on the way in and once on the way out
+ * (o->lin_work), every push and pop once. */
+static int8_t mw_c3_merge(CBMMemberOrders *o, mw_c3_t *n, const mw_c3_t **bases, int k) {
+    CBMArena tmp;
+    cbm_arena_init(&tmp);
+    CBMHashTable *counts = cbm_ht_create(0);
+    int nseq = k + 1;
+    mw_c3_cur_t *seqs = (mw_c3_cur_t *)cbm_arena_alloc(&tmp, (size_t)nseq * sizeof(*seqs));
+    mw_c3_t *blist = (mw_c3_t *)cbm_arena_alloc(&tmp, sizeof(*blist));
+    const char **bqn = (const char **)cbm_arena_alloc(&tmp, (size_t)k * sizeof(*bqn));
+    uint8_t *bun = (uint8_t *)cbm_arena_alloc(&tmp, (size_t)k);
+    int8_t result = MW_C3_NONE;
+    int total = 0;
+    if (!counts || !seqs || !blist || !bqn || !bun) {
+        goto done;
+    }
+    for (int i = 0; i < k; i++) {
+        bqn[i] = bases[i]->qn;
+        bun[i] = bases[i]->unseen;
+        seqs[i].n = bases[i];
+        seqs[i].i = -1;
+    }
+    memset(blist, 0, sizeof(*blist));
+    blist->qn = bqn[0];
+    blist->unseen = bun[0] != 0;
+    blist->rest = bqn + 1;
+    blist->rest_unseen = bun + 1;
+    blist->rest_len = k - 1;
+    seqs[k].n = blist;
+    seqs[k].i = -1;
+    /* Tail counts and heads. */
+    for (int s = 0; s < nseq; s++) {
+        mw_c3_cur_t c = seqs[s];
+        mw_c3_step(&c);
+        const char *qn = NULL;
+        bool unseen = false;
+        while (mw_c3_at(&c, &qn, &unseen)) {
+            mw_c3_count_t *cnt = mw_c3_count(counts, &tmp, qn);
+            if (!cnt) {
+                goto done;
+            }
+            cnt->tail++;
+            total++;
+            o->lin_work++;
+            mw_c3_step(&c);
+        }
+        if (!mw_c3_head(counts, &tmp, seqs, s)) {
+            goto done;
+        }
+        total++;
+    }
+    const char **out = (const char **)cbm_arena_alloc(o->arena, (size_t)total * sizeof(*out));
+    uint8_t *out_unseen = (uint8_t *)cbm_arena_alloc(o->arena, (size_t)total);
+    if (!out || !out_unseen) {
+        goto done;
+    }
+    /* The sequences whose head may be free, smallest index first (C3 takes
+     * the first free head in sequence order): a min-heap with lazy checks.
+     * A sequence is pushed when its head becomes free, so the pushes are
+     * bounded by the heads seen plus, per QN, its heads when its last tail
+     * occurrence goes. */
+    mw_c3_heap_t heap = {
+        (int *)cbm_arena_alloc(&tmp, (size_t)(2 * (total + nseq) + 4) * sizeof(int)), 0};
+    if (!heap.a) {
+        goto done;
+    }
+    int remaining = 0;
+    for (int s = 0; s < nseq; s++) {
+        const char *qn = NULL;
+        bool unseen = false;
+        if (!mw_c3_at(&seqs[s], &qn, &unseen)) {
+            continue;
+        }
+        remaining++;
+        mw_c3_count_t *cnt = (mw_c3_count_t *)cbm_ht_get(counts, qn);
+        if (cnt && cnt->tail == 0) {
+            mw_c3_push(&heap, s);
+        }
+    }
+    int len = 0;
+    while (remaining > 0) {
+        const char *pick = NULL;
+        bool pick_unseen = false;
+        while (!pick && heap.n > 0) {
+            int s = mw_c3_pop(&heap);
+            const char *qn = NULL;
+            bool unseen = false;
+            o->lin_work++;
+            if (!mw_c3_at(&seqs[s], &qn, &unseen)) {
+                continue; /* used up since it was pushed */
+            }
+            mw_c3_count_t *cnt = (mw_c3_count_t *)cbm_ht_get(counts, qn);
+            if (cnt && cnt->tail == 0) {
+                pick = qn;
+                pick_unseen = unseen;
+            }
+        }
+        if (!pick) {
+            goto done; /* no head is free of every tail: no C3 order */
+        }
+        out[len] = pick;
+        out_unseen[len] = pick_unseen;
+        len++;
+        /* Every sequence headed by the pick moves on; its new head leaves a tail. */
+        mw_c3_count_t *pc = (mw_c3_count_t *)cbm_ht_get(counts, pick);
+        mw_c3_heads_t *h = pc ? pc->heads : NULL;
+        if (pc) {
+            pc->heads = NULL;
+        }
+        for (; h; h = h->next) {
+            const char *qn = NULL;
+            bool unseen = false;
+            o->lin_work++;
+            if (!mw_c3_at(&seqs[h->seq], &qn, &unseen) || strcmp(qn, pick) != 0) {
+                continue; /* a head this sequence has already left */
+            }
+            mw_c3_step(&seqs[h->seq]);
+            if (!mw_c3_at(&seqs[h->seq], &qn, &unseen)) {
+                remaining--;
+                continue;
+            }
+            mw_c3_count_t *nc = (mw_c3_count_t *)cbm_ht_get(counts, qn);
+            bool freed = nc && nc->tail == 1;
+            if (nc && nc->tail > 0) {
+                nc->tail--;
+            }
+            if (!mw_c3_head(counts, &tmp, seqs, h->seq)) {
+                goto done;
+            }
+            if (freed) {
+                /* Its last tail occurrence went: every sequence it heads is free. */
+                for (const mw_c3_heads_t *f = nc->heads; f; f = f->next) {
+                    o->lin_work++;
+                    mw_c3_push(&heap, f->seq);
+                }
+            } else if (nc && nc->tail == 0) {
+                mw_c3_push(&heap, h->seq);
+            }
+        }
+    }
+    n->rest = out;
+    n->rest_unseen = out_unseen;
+    n->rest_len = len;
+    result = MW_C3_DONE;
+done:
+    if (counts) {
+        cbm_ht_free(counts);
+    }
+    cbm_arena_destroy(&tmp);
+    return result;
+}
+
+/* The C3 node of `qn`, computed with an explicit stack (no C recursion over
+ * the hierarchy); NULL when out of memory. A cycle, an inconsistent merge or
+ * a base without an order gives state NONE. */
+static const mw_c3_t *mw_c3_of(CBMMemberOrders *o, const char *qn) {
+    mw_c3_t *root = mw_c3_node(o, qn, true);
+    if (!root) {
+        return NULL;
+    }
+    if (root->state != MW_C3_BUSY) {
+        return mw_c3_res(root);
+    }
+    typedef struct {
+        mw_c3_t *n;
+        int next_base;
+    } frame_t;
+    int cap = 64;
+    int sp = 0;
+    frame_t *st = (frame_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)cap * sizeof(*st));
+    if (!st) {
+        return NULL;
+    }
+    st[sp++] = (frame_t){root, 0};
+    root->onstack = true;
+    bool oom = false;
+    while (sp > 0 && !oom) {
+        frame_t *f = &st[sp - 1];
+        mw_c3_t *n = f->n;
+        const CBMRegisteredType *rt = cbm_registry_lookup_type(o->reg, n->qn);
+        o->lin_work++;
+        if (!rt) {
+            n->unseen = true; /* L = [qn]: what it holds nobody can see */
+            n->state = MW_C3_DONE;
+            n->onstack = false;
+            sp--;
+            continue;
+        }
+        const char *const *bases = (const char *const *)rt->embedded_types;
+        int k = 0;
+        while (bases && bases[k]) {
+            k++;
+        }
+        const char *alias = rt->alias_of;
+        int want = alias ? 1 : k;
+        mw_c3_t *child = NULL;
+        bool pushed = false;
+        bool cycle = false;
+        for (; f->next_base < want; f->next_base++) {
+            const char *bq = alias ? alias : bases[f->next_base];
+            child = mw_c3_node(o, bq, true);
+            if (!child) {
+                oom = true;
+                break;
+            }
+            if (child->onstack) {
+                cycle = true; /* the type reaches itself through its bases */
+                break;
+            }
+            if (child->state == MW_C3_BUSY) {
+                /* Not computed yet: compute it first. */
+                if (sp == cap) {
+                    frame_t *g = (frame_t *)cbm_realloc(CBM_MEM_CLASS_RESOLVE, st,
+                                                        (size_t)cap * 2 * sizeof(*st));
+                    if (!g) {
+                        oom = true;
+                        break;
+                    }
+                    st = g;
+                    cap *= 2;
+                }
+                st[sp++] = (frame_t){child, 0};
+                child->onstack = true;
+                pushed = true;
+                break;
+            }
+        }
+        if (oom || pushed) {
+            continue;
+        }
+        sp--;
+        n->onstack = false;
+        if (cycle) {
+            n->state = MW_C3_NONE;
+            continue;
+        }
+        if (alias) {
+            const mw_c3_t *t = mw_c3_res(mw_c3_node(o, alias, false));
+            n->fwd = t;
+            n->state = t ? t->state : MW_C3_NONE;
+            continue;
+        }
+        if (k == 0) {
+            n->state = MW_C3_DONE;
+            continue;
+        }
+        const mw_c3_t **bn = (const mw_c3_t **)cbm_arena_alloc(o->arena, (size_t)k * sizeof(*bn));
+        if (!bn) {
+            oom = true;
+            break;
+        }
+        int8_t state = MW_C3_DONE;
+        for (int i = 0; i < k; i++) {
+            bn[i] = mw_c3_res(mw_c3_node(o, bases[i], false));
+            if (!bn[i] || bn[i]->state != MW_C3_DONE) {
+                state = MW_C3_NONE;
+            }
+        }
+        if (state == MW_C3_DONE && k == 1) {
+            n->next = bn[0];
+        } else if (state == MW_C3_DONE) {
+            state = mw_c3_merge(o, n, bn, k);
+        }
+        n->state = state;
+    }
+    cbm_free(CBM_MEM_CLASS_RESOLVE, st);
+    if (oom) {
+        return NULL;
+    }
+    return mw_c3_res(root);
+}
+
+bool cbm_lin_c3(CBMMemberOrders *o, const CBMRegisteredType *t, int side, CBMMemberSteps *out) {
+    if (!o || !t || !t->qualified_name || !out) {
+        return false;
+    }
+    cbm_member_steps_push(out, CBM_MW_OWN, t->qualified_name, side, CBM_MW_PLACE_OWN);
+    const char *const *bases = (const char *const *)t->embedded_types;
+    int k = 0;
+    while (bases && bases[k]) {
+        k++;
+    }
+    const char *one = t->alias_of ? t->alias_of : (k == 1 ? bases[0] : NULL);
+    if (one) {
+        /* One base or an alias: its order goes on (no copy, no C3 needed). */
+        if (cbm_registry_lookup_type(o->reg, one)) {
+            cbm_member_steps_push(out, CBM_MW_NEXT, one, side, CBM_MW_PLACE_SUPER);
+        } else {
+            cbm_member_steps_soft(out, CBM_MW_UNSEEN, side, CBM_MW_PLACE_SUPER);
+            cbm_member_steps_push(out, CBM_MW_STOP, NULL, side, CBM_MW_PLACE_OWN);
+        }
+        return true;
+    }
+    if (k == 0) {
+        cbm_member_steps_push(out, CBM_MW_STOP, NULL, side, CBM_MW_PLACE_OWN);
+        return true;
+    }
+    const mw_c3_t *n = mw_c3_of(o, t->qualified_name);
+    if (!n || n->state != MW_C3_DONE) {
+        return false; /* no C3 order (Python refuses the class): the lookup abstains */
+    }
+    for (int i = 0; i < n->rest_len; i++) {
+        if (n->rest_unseen[i]) {
+            cbm_member_steps_soft(out, CBM_MW_UNSEEN, side, CBM_MW_PLACE_SUPER);
+        } else {
+            cbm_member_steps_push(out, CBM_MW_OWN, n->rest[i], side, CBM_MW_PLACE_SUPER);
+        }
+    }
+    cbm_member_steps_push(out, CBM_MW_STOP, NULL, side, CBM_MW_PLACE_OWN);
     return true;
 }

@@ -1432,6 +1432,214 @@ static uint64_t mwg_work(mwg_shape_t shape, int n) {
     return found == want ? work : 0;
 }
 
+/* ── C3 (cbm_lin_c3, Python) ─────────────────────────────────────── */
+
+/* A registry type with bases (embedded_types, written order) or an alias. */
+static void mc3_type(CBMTypeRegistry *reg, const char *qn, const char *alias, const char *b1,
+                     const char *b2) {
+    CBMRegisteredType rt;
+    memset(&rt, 0, sizeof(rt));
+    rt.qualified_name = qn;
+    rt.short_name = qn;
+    rt.alias_of = alias;
+    int n = (b1 != NULL) + (b2 != NULL);
+    if (n > 0) {
+        const char **b = (const char **)cbm_arena_alloc(reg->arena, (size_t)(n + 1) * sizeof(*b));
+        int i = 0;
+        if (b1) {
+            b[i++] = b1;
+        }
+        if (b2) {
+            b[i++] = b2;
+        }
+        b[i] = NULL;
+        rt.embedded_types = b;
+    }
+    cbm_registry_add_type(reg, rt);
+}
+
+/* Python's answers (C5 truth, c5_mro.py in python:3.12-slim): M2 D().m() runs
+ * C.m where a depth-first walk finds A.m; M4 LR().n() runs R.n; I1 Z(X, Y)
+ * with Y(X) has no order (TypeError), Z2(Y, X) has one. An unknown base Ext
+ * is a soft place where C3 puts it; an alias is its target; a cycle through
+ * two bases has no order; `super` from B inside D reaches C. */
+TEST(member_walk_c3_order) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry reg;
+    cbm_registry_init(&reg, &arena);
+    mc3_type(&reg, "A", NULL, NULL, NULL);
+    mc3_type(&reg, "B", NULL, "A", NULL);
+    mc3_type(&reg, "C", NULL, "A", NULL);
+    mc3_type(&reg, "D", NULL, "B", "C");
+    mc3_type(&reg, "Base", NULL, NULL, NULL);
+    mc3_type(&reg, "L", NULL, "Base", NULL);
+    mc3_type(&reg, "R", NULL, "Base", NULL);
+    mc3_type(&reg, "LR", NULL, "L", "R");
+    mc3_type(&reg, "X", NULL, NULL, NULL);
+    mc3_type(&reg, "Y", NULL, "X", NULL);
+    mc3_type(&reg, "Z", NULL, "X", "Y");
+    mc3_type(&reg, "Z2", NULL, "Y", "X");
+    mc3_type(&reg, "PB", NULL, NULL, NULL);
+    mc3_type(&reg, "K", NULL, "Ext", "PB");
+    mc3_type(&reg, "K1", NULL, "PB", "Ext");
+    mc3_type(&reg, "Al", "D", NULL, NULL);
+    mc3_type(&reg, "CyA", NULL, "CyB", "X");
+    mc3_type(&reg, "CyB", NULL, "CyA", "X");
+    mwt_add_method(&reg, "A", "m");
+    mwt_add_method(&reg, "C", "m");
+    mwt_add_method(&reg, "Base", "n");
+    mwt_add_method(&reg, "R", "n");
+    mwt_add_method(&reg, "X", "m");
+    mwt_add_method(&reg, "PB", "q");
+    cbm_registry_finalize(&reg);
+    CBMMemberOrders orders;
+    cbm_member_orders_init(&orders, &reg, cbm_lin_c3, &arena);
+    CBMMemberWalker w;
+    cbm_member_walker_init(&w, &orders);
+    CBMMemberQuery q;
+    memset(&q, 0, sizeof(q));
+    q.reg = &reg;
+    CBMMemberHit h;
+    q.type_qn = "D";
+    q.name = "m";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+    ASSERT_STR_EQ(h.owner_qn, "C");
+    ASSERT_TRUE(h.prefix_complete);
+    q.name = "nobody";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_ABSENT);
+    q.type_qn = "LR";
+    q.name = "n";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+    ASSERT_STR_EQ(h.owner_qn, "R");
+    q.type_qn = "Z";
+    q.name = "m";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_ABSTAIN);
+    q.type_qn = "Z2";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+    ASSERT_STR_EQ(h.owner_qn, "X");
+    q.type_qn = "K";
+    q.name = "q";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+    ASSERT_STR_EQ(h.owner_qn, "PB");
+    ASSERT_FALSE(h.prefix_complete); /* Ext before PB may declare it */
+    q.name = "nobody";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_ABSTAIN);
+    q.type_qn = "K1";
+    q.name = "q";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+    ASSERT_TRUE(h.prefix_complete);
+    q.type_qn = "Al";
+    q.name = "m";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+    ASSERT_STR_EQ(h.owner_qn, "C");
+    q.type_qn = "CyA";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_ABSTAIN);
+    q.type_qn = "D";
+    q.after = "B";
+    ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+    ASSERT_STR_EQ(h.owner_qn, "C");
+    cbm_member_walker_free(&w);
+    cbm_member_orders_free(&orders);
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+typedef enum { MC3_CHAIN, MC3_WIDE_DIAMOND, MC3_MANY_BASES } mc3_shape_t;
+
+/* Counted work (walk, orders, C3 merges) of one shape of n classes. */
+static uint64_t mc3_work(mc3_shape_t shape, int n) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry reg;
+    cbm_registry_init(&reg, &arena);
+    const char **names = (const char **)cbm_arena_alloc(&arena, (size_t)(n + 2) * sizeof(*names));
+    for (int i = 0; i <= n; i++) {
+        names[i] = cbm_arena_sprintf(&arena, "T%d", i);
+    }
+    const char *top = "Top";
+    if (shape == MC3_CHAIN) {
+        mc3_type(&reg, names[0], NULL, NULL, NULL);
+        for (int i = 1; i <= n; i++) {
+            mc3_type(&reg, names[i], NULL, names[i - 1], NULL);
+        }
+        mwt_add_method(&reg, names[0], "root");
+    } else {
+        /* Top(T1 .. Tn); a wide diamond: every Ti(T0); many bases: no T0. */
+        CBMRegisteredType rt;
+        memset(&rt, 0, sizeof(rt));
+        rt.qualified_name = top;
+        rt.short_name = top;
+        const char **b = (const char **)cbm_arena_alloc(&arena, (size_t)(n + 1) * sizeof(*b));
+        for (int i = 1; i <= n; i++) {
+            b[i - 1] = names[i];
+        }
+        b[n] = NULL;
+        rt.embedded_types = b;
+        cbm_registry_add_type(&reg, rt);
+        if (shape == MC3_WIDE_DIAMOND) {
+            mc3_type(&reg, names[0], NULL, NULL, NULL);
+            mwt_add_method(&reg, names[0], "root");
+        }
+        for (int i = 1; i <= n; i++) {
+            mc3_type(&reg, names[i], NULL, shape == MC3_WIDE_DIAMOND ? names[0] : NULL, NULL);
+        }
+        mwt_add_method(&reg, names[n], "last");
+    }
+    cbm_registry_finalize(&reg);
+    CBMMemberOrders orders;
+    cbm_member_orders_init(&orders, &reg, cbm_lin_c3, &arena);
+    CBMMemberWalker w;
+    cbm_member_walker_init(&w, &orders);
+    CBMMemberQuery q;
+    memset(&q, 0, sizeof(q));
+    q.reg = &reg;
+    CBMMemberHit h;
+    uint64_t found = 0;
+    uint64_t want = 0;
+    if (shape == MC3_CHAIN) {
+        for (int i = n; i >= 0; i--) {
+            q.type_qn = names[i];
+            q.name = "root";
+            found += cbm_member_lookup(&w, &q, &h) == CBM_MW_FOUND;
+            q.name = "nobody";
+            found += cbm_member_lookup(&w, &q, &h) == CBM_MW_ABSENT;
+        }
+        want = 2 * (uint64_t)(n + 1);
+    } else {
+        q.type_qn = top;
+        q.name = shape == MC3_WIDE_DIAMOND ? "root" : "last";
+        found += cbm_member_lookup(&w, &q, &h) == CBM_MW_FOUND;
+        q.name = "nobody";
+        found += cbm_member_lookup(&w, &q, &h) == CBM_MW_ABSENT;
+        want = 2;
+    }
+    uint64_t work = w.work + orders.steps + orders.lin_work;
+    cbm_member_walker_free(&w);
+    cbm_member_orders_free(&orders);
+    cbm_arena_destroy(&arena);
+    return found == want ? work : 0;
+}
+
+TEST(member_walk_c3_growth_is_linear) {
+    static const char *shape_names[] = {"C3 long single chain", "C3 wide diamond", "C3 many bases"};
+    for (int s = 0; s < 3; s++) {
+        uint64_t w1 = mc3_work((mc3_shape_t)s, 250);
+        uint64_t w4 = mc3_work((mc3_shape_t)s, 1000);
+        uint64_t w16 = mc3_work((mc3_shape_t)s, 4000);
+        printf("  growth %-24s n=250 %llu, n=1000 %llu, n=4000 %llu (x%.2f, x%.2f)\n",
+               shape_names[s], (unsigned long long)w1, (unsigned long long)w4,
+               (unsigned long long)w16, w1 ? (double)w4 / (double)w1 : 0.0,
+               w4 ? (double)w16 / (double)w4 : 0.0);
+        ASSERT(w1 > 0);
+        ASSERT(w4 > 0);
+        ASSERT(w16 > 0);
+        ASSERT(w4 * 2 <= w1 * 9);
+        ASSERT(w16 * 2 <= w4 * 9);
+    }
+    PASS();
+}
+
 TEST(member_walk_growth_is_linear) {
     static const char *shape_names[] = {"deep chain", "class using n traits",
                                         "trait used by n classes", "chain, interface per class"};
@@ -1478,4 +1686,6 @@ SUITE(member_walk) {
     RUN_TEST(member_walk_lin_own_traits_parent);
     RUN_TEST(member_walk_depth_needs_no_stack);
     RUN_TEST(member_walk_growth_is_linear);
+    RUN_TEST(member_walk_c3_order);
+    RUN_TEST(member_walk_c3_growth_is_linear);
 }
