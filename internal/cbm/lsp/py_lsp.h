@@ -235,6 +235,13 @@ bool cbm_run_py_lsp_cross(CBMArena *arena, const char *source, int source_len,
                           TSTree *cached_tree, // NULL = parse internally
                           CBMResolvedCallArray *out, CBMCallArray *synthetic_calls);
 
+/* Python's base filter at the C3 input of the shared member walk
+ * (CBMMemberBaseFilter, member_walk.h): typing's Generic gives no base before
+ * a later base that linearises through it, or with typing's Protocol among the
+ * bases. The rule's text is in py_lsp.c. */
+uint8_t cbm_py_typing_base_filter(void *arg, const char *type_qn, const char *const *bases, int k,
+                                  const uint8_t *seen, const uint8_t *marks, uint8_t *keep);
+
 /* Tier 2: pre-built per-language registry (mirrors Go pilot).
  * Filters all_defs to Python entries, builds + finalizes once. */
 CBMTypeRegistry *cbm_py_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count);

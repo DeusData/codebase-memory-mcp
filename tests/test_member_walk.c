@@ -15,6 +15,7 @@
 #include "test_framework.h"
 #include "lsp/member_walk.h"
 #include "lsp/type_registry.h"
+#include "lsp/py_lsp.h" /* cbm_py_typing_base_filter: Python's base filter */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1571,6 +1572,209 @@ TEST(member_walk_c3_order) {
     PASS();
 }
 
+/* A registry type with a NULL-terminated base list. */
+static void mpf_type(CBMTypeRegistry *reg, const char *qn, const char *const *bases) {
+    CBMRegisteredType rt;
+    memset(&rt, 0, sizeof(rt));
+    rt.qualified_name = qn;
+    rt.short_name = qn;
+    int n = 0;
+    while (bases && bases[n]) {
+        n++;
+    }
+    if (n > 0) {
+        const char **b = (const char **)cbm_arena_alloc(reg->arena, (size_t)(n + 1) * sizeof(*b));
+        for (int i = 0; i <= n; i++) {
+            b[i] = bases[i];
+        }
+        rt.embedded_types = b;
+    }
+    cbm_registry_add_type(reg, rt);
+}
+
+/* The UNSEEN steps of a type's order (its unknown supertypes, in place). */
+static int mpf_unseen(CBMMemberOrders *o, const char *qn) {
+    const CBMMemberStep *steps = NULL;
+    int count = 0;
+    if (!cbm_member_orders_get(o, qn, 0, &steps, &count)) {
+        return -1;
+    }
+    int unseen = 0;
+    for (int i = 0; i < count; i++) {
+        unseen += steps[i].kind == CBM_MW_UNSEEN;
+    }
+    return unseen;
+}
+
+/* Python's base filter (cbm_py_typing_base_filter) at the C3 input; CPython
+ * 3.12.15 (c5/py/c5_typing.py). "typing.Generic" and "typing.Protocol" are the
+ * spellings the registrations give typing's names (cbm_py_typing_spelling);
+ * pkg.Generic is a project class of that name, and "b.Generic" one the
+ * registry does not hold (another file's, on the per-file route): both stay
+ * bases. The extractor stores a base without its subscript, so `Visitor[T]`
+ * is pkg.V. */
+TEST(member_walk_c3_python_base_filter) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry reg;
+    cbm_registry_init(&reg, &arena);
+    mpf_type(&reg, "pkg.V", (const char *[]){"typing.Generic", NULL});
+    mpf_type(&reg, "pkg.Typed", (const char *[]){"typing.Generic", "pkg.V", NULL});
+    mpf_type(&reg, "pkg.C2", (const char *[]){"pkg.V", "typing.Generic", NULL});
+    mpf_type(&reg, "pkg.Plain", NULL);
+    mpf_type(&reg, "pkg.C", (const char *[]){"typing.Generic", "pkg.Plain", NULL});
+    mpf_type(&reg, "pkg.PV", (const char *[]){"typing.Protocol", NULL});
+    mpf_type(&reg, "pkg.R", (const char *[]){"typing.Generic", "pkg.PV", "typing.Protocol", NULL});
+    mpf_type(&reg, "pkg.C5", (const char *[]){"typing.Generic", "Ext", NULL});
+    mpf_type(&reg, "pkg.Generic", (const char *[]){"typing.Generic", NULL});
+    mpf_type(&reg, "pkg.X", (const char *[]){"pkg.Generic", "pkg.V", NULL});
+    mpf_type(&reg, "pkg.X2", (const char *[]){"b.Generic", "pkg.V", NULL});
+    mwt_add_method(&reg, "pkg.V", "visit");
+    mwt_add_method(&reg, "pkg.Plain", "pm");
+    mwt_add_method(&reg, "pkg.PV", "pm2");
+    mwt_add_method(&reg, "pkg.Generic", "gm");
+    cbm_registry_finalize(&reg);
+    for (int filtered = 0; filtered < 2; filtered++) {
+        CBMMemberOrders orders;
+        cbm_member_orders_init(&orders, &reg, cbm_lin_c3, &arena);
+        orders.base_filter = filtered ? cbm_py_typing_base_filter : NULL;
+        CBMMemberWalker w;
+        cbm_member_walker_init(&w, &orders);
+        CBMMemberQuery q;
+        memset(&q, 0, sizeof(q));
+        q.reg = &reg;
+        CBMMemberHit h;
+        /* Typed(Generic[T], V[T]): MRO Typed, V, Generic. Without the filter no
+         * C3 order (the walk abstains), with it V.visit proven. */
+        q.type_qn = "pkg.Typed";
+        q.name = "visit";
+        if (!filtered) {
+            ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_ABSTAIN);
+        } else {
+            ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+            ASSERT_STR_EQ(h.owner_qn, "pkg.V");
+            ASSERT_TRUE(h.prefix_complete);
+            /* C2(V[T], Generic[T]): unchanged, MRO C2, V, Generic. */
+            q.type_qn = "pkg.C2";
+            ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+            ASSERT_STR_EQ(h.owner_qn, "pkg.V");
+            ASSERT_TRUE(h.prefix_complete);
+            /* C(Generic[T], Plain): Generic stays first, Plain.pm only possible. */
+            q.type_qn = "pkg.C";
+            q.name = "pm";
+            ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+            ASSERT_FALSE(h.prefix_complete);
+            /* R(Generic[T], PV, Protocol): Generic dropped, PV.pm2 proven. */
+            q.type_qn = "pkg.R";
+            q.name = "pm2";
+            ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+            ASSERT_STR_EQ(h.owner_qn, "pkg.PV");
+            ASSERT_TRUE(h.prefix_complete);
+            /* X(pkg.Generic[T], V[T]): the project class named Generic stays. */
+            q.type_qn = "pkg.X";
+            q.name = "gm";
+            ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+            ASSERT_STR_EQ(h.owner_qn, "pkg.Generic");
+            ASSERT_TRUE(h.prefix_complete);
+            q.name = "visit";
+            ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+            ASSERT_STR_EQ(h.owner_qn, "pkg.V");
+            /* X2(b.Generic, V[T]): a class named Generic the registry does not
+             * hold is no typing name; it stays first, V.visit only possible. */
+            q.type_qn = "pkg.X2";
+            ASSERT_EQ(cbm_member_lookup(&w, &q, &h), CBM_MW_FOUND);
+            ASSERT_STR_EQ(h.owner_qn, "pkg.V");
+            ASSERT_FALSE(h.prefix_complete);
+        }
+        /* C5(Generic[T], Ext[T]), Ext outside the run: no mark, Generic stays:
+         * two unknown supertypes in the order, with the filter as without. */
+        ASSERT_EQ(mpf_unseen(&orders, "pkg.C5"), 2);
+        cbm_member_walker_free(&w);
+        cbm_member_orders_free(&orders);
+    }
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+/* Counted work of the filtered C3 for n classes: a chain of generic classes
+ * (G0(Generic[T]), Gi(Generic[T], G{i-1}[T])) or one class with many generic
+ * bases (M(Generic[T], B1[T] .. Bn[T]), Bi(Generic[T])). */
+static uint64_t mpf_work(bool many, int n) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry reg;
+    cbm_registry_init(&reg, &arena);
+    const char **names = (const char **)cbm_arena_alloc(&arena, (size_t)(n + 2) * sizeof(*names));
+    for (int i = 0; i <= n; i++) {
+        names[i] = cbm_arena_sprintf(&arena, "G%d", i);
+    }
+    if (!many) {
+        mpf_type(&reg, names[0], (const char *[]){"typing.Generic", NULL});
+        for (int i = 1; i <= n; i++) {
+            mpf_type(&reg, names[i], (const char *[]){"typing.Generic", names[i - 1], NULL});
+        }
+        mwt_add_method(&reg, names[0], "root");
+    } else {
+        const char **b = (const char **)cbm_arena_alloc(&arena, (size_t)(n + 2) * sizeof(*b));
+        b[0] = "typing.Generic";
+        for (int i = 1; i <= n; i++) {
+            b[i] = names[i];
+            mpf_type(&reg, names[i], (const char *[]){"typing.Generic", NULL});
+        }
+        b[n + 1] = NULL;
+        mpf_type(&reg, "M", b);
+        mwt_add_method(&reg, names[n], "last");
+    }
+    cbm_registry_finalize(&reg);
+    CBMMemberOrders orders;
+    cbm_member_orders_init(&orders, &reg, cbm_lin_c3, &arena);
+    orders.base_filter = cbm_py_typing_base_filter;
+    CBMMemberWalker w;
+    cbm_member_walker_init(&w, &orders);
+    CBMMemberQuery q;
+    memset(&q, 0, sizeof(q));
+    q.reg = &reg;
+    CBMMemberHit h;
+    uint64_t found = 0;
+    uint64_t want = 0;
+    if (!many) {
+        for (int i = n; i >= 0; i--) {
+            q.type_qn = names[i];
+            q.name = "root";
+            found += cbm_member_lookup(&w, &q, &h) == CBM_MW_FOUND && h.prefix_complete;
+        }
+        want = (uint64_t)n + 1;
+    } else {
+        q.type_qn = "M";
+        q.name = "last";
+        found += cbm_member_lookup(&w, &q, &h) == CBM_MW_FOUND;
+        want = 1;
+    }
+    uint64_t work = w.work + orders.steps + orders.lin_work;
+    cbm_member_walker_free(&w);
+    cbm_member_orders_free(&orders);
+    cbm_arena_destroy(&arena);
+    return found == want ? work : 0;
+}
+
+TEST(member_walk_c3_python_base_filter_growth_is_linear) {
+    static const char *shape_names[] = {"chain of generic classes", "many generic bases"};
+    for (int s = 0; s < 2; s++) {
+        uint64_t w1 = mpf_work(s == 1, 50);
+        uint64_t w4 = mpf_work(s == 1, 200);
+        uint64_t w16 = mpf_work(s == 1, 800);
+        printf("  growth %-26s n=50 %llu, n=200 %llu, n=800 %llu (x%.2f, x%.2f)\n", shape_names[s],
+               (unsigned long long)w1, (unsigned long long)w4, (unsigned long long)w16,
+               w1 ? (double)w4 / (double)w1 : 0.0, w4 ? (double)w16 / (double)w4 : 0.0);
+        ASSERT(w1 > 0);
+        ASSERT(w4 > 0);
+        ASSERT(w16 > 0);
+        ASSERT(w4 * 2 <= w1 * 9);
+        ASSERT(w16 * 2 <= w4 * 9);
+    }
+    PASS();
+}
+
 typedef enum { MC3_CHAIN, MC3_WIDE_DIAMOND, MC3_MANY_BASES } mc3_shape_t;
 
 /* Counted work (walk, orders, C3 merges) of one shape of n classes. */
@@ -1714,4 +1918,6 @@ SUITE(member_walk) {
     RUN_TEST(member_walk_growth_is_linear);
     RUN_TEST(member_walk_c3_order);
     RUN_TEST(member_walk_c3_growth_is_linear);
+    RUN_TEST(member_walk_c3_python_base_filter);
+    RUN_TEST(member_walk_c3_python_base_filter_growth_is_linear);
 }

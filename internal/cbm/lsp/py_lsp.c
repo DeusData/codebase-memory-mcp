@@ -1693,6 +1693,64 @@ static int py_c3_linearize(PyLSPContext *ctx, const char *type_qn, const char **
     return n;
 }
 
+/* typing's Generic (1) or Protocol (2): only the canonical spellings the
+ * registrations give a base the file binds to typing's name
+ * (cbm_py_typing_spelling). Any other base is ordinary (0), held or not: a
+ * project class named Generic, in this file or another, is never dropped. */
+static uint8_t py_typing_kind(const char *base, bool seen) {
+    if (seen || !base) {
+        return 0;
+    }
+    return strcmp(base, "typing.Generic") == 0 ? 1 : strcmp(base, "typing.Protocol") == 0 ? 2 : 0;
+}
+
+/* Python's rewrite of a base list before C3 (typing's _GenericAlias.
+ * __mro_entries__, CPython 3.12): typing's Generic gives no base when (a) a
+ * later direct base linearises through typing's Generic or (b) typing's
+ * Protocol is among the direct bases; otherwise it stays (the last base,
+ * before a plain class, before a base the run does not hold). typing's is the
+ * binding, not the name: both registrations spell a base the file binds to
+ * typing's name as "typing.Generic" / "typing.Protocol"
+ * (cbm_py_typing_spelling), and only those spellings count. The mark of a
+ * class: it linearises through typing's Generic (a base is typing's Generic or
+ * Protocol, or a base's mark is set), set once when its linearisation is
+ * built, so the rule is linear in the direct bases with no rescan.
+ *
+ * Why (a) is exact for a class Python accepts: a later base that is a Generic
+ * subclass is accepted only subscripted (`Visitor[T]`), and typing then drops
+ * Generic. The extractor stores a base without its subscript, so the
+ * unsubscripted form (`class C(Generic[T], Visitor)`, a TypeError in CPython)
+ * is read the same way: a stated limit (pylsp_typing_generic_before_plain_
+ * generic_is_a_stated_limit); the exact rule needs the extractor's subscript
+ * flag. Before a builtin alias (`list[T]`, `collections.abc.Mapping[K, V]`)
+ * CPython keeps Generic, and so does this rule: such a base is not held, so it
+ * has no mark. Stated difference: before a typing alias of a class the run
+ * does not hold (`typing.Mapping[K, V]`, a library's generic class) CPython
+ * drops Generic and this rule keeps it; that moves only Generic itself, and no
+ * project member is looked up on it. A base in another file is not held by
+ * the per-file registry: it has no mark there and Generic stays, as before the
+ * filter; the cross-file registry holds it and decides. */
+uint8_t cbm_py_typing_base_filter(void *arg, const char *type_qn, const char *const *bases, int k,
+                                  const uint8_t *seen, const uint8_t *marks, uint8_t *keep) {
+    (void)arg;
+    (void)type_qn;
+    bool protocol = false;
+    uint8_t mark = 0;
+    for (int i = 0; i < k; i++) {
+        uint8_t kind = py_typing_kind(bases[i], seen[i] != 0);
+        protocol = protocol || kind == 2;
+        mark = mark || kind != 0 || marks[i];
+    }
+    bool later = false;
+    for (int i = k - 1; i >= 0; i--) {
+        if (py_typing_kind(bases[i], seen[i] != 0) == 1 && (later || protocol)) {
+            keep[i] = 0;
+        }
+        later = later || marks[i];
+    }
+    return mark;
+}
+
 /* Attribute lookup along the class's C3 order: the class itself, then each
  * class of its order that declares the member. A hierarchy without a C3 order
  * keeps the depth-first walk. */

@@ -2502,6 +2502,7 @@ typedef struct mw_c3 {
     const uint8_t *rest_unseen;
     int rest_len;
     int soft_at;  /* the entry of rest from which nothing is proven (-1: none) */
+    uint8_t mark; /* the base filter's bit for this linearisation (0 without one) */
     int8_t state; /* 1 not computed yet, 0 done, -1 no C3 order */
     bool unseen;  /* the registry does not hold this type */
     bool onstack; /* being computed: a base reaching it again is a cycle */
@@ -2951,6 +2952,7 @@ static const mw_c3_t *mw_c3_of(CBMMemberOrders *o, const char *qn) {
             const mw_c3_t *t = mw_c3_res(mw_c3_node(o, alias, false));
             n->fwd = t;
             n->state = t ? t->state : MW_C3_NONE;
+            n->mark = t ? t->mark : 0;
             continue;
         }
         if (k == 0) {
@@ -2969,10 +2971,39 @@ static const mw_c3_t *mw_c3_of(CBMMemberOrders *o, const char *qn) {
                 state = MW_C3_NONE;
             }
         }
-        if (state == MW_C3_DONE && k == 1) {
+        int kept = k;
+        if (state == MW_C3_DONE && o->base_filter) {
+            /* The row's rewrite of the direct bases, with each base's mark
+             * (set when that base's linearisation was built): one call per
+             * type, linear in its bases. */
+            uint8_t *flags = (uint8_t *)cbm_arena_alloc(o->arena, (size_t)k * 3);
+            if (!flags) {
+                oom = true;
+                break;
+            }
+            uint8_t *seen = flags;
+            uint8_t *marks = flags + k;
+            uint8_t *keep = flags + 2 * k;
+            for (int i = 0; i < k; i++) {
+                seen[i] = !bn[i]->unseen;
+                marks[i] = bn[i]->mark;
+                keep[i] = 1;
+            }
+            n->mark = o->base_filter(o->base_filter_arg, n->qn, bases, k, seen, marks, keep);
+            o->lin_work += (uint64_t)k;
+            kept = 0;
+            for (int i = 0; i < k; i++) {
+                if (keep[i]) {
+                    bn[kept++] = bn[i];
+                }
+            }
+        }
+        if (state == MW_C3_DONE && kept == 0) {
+            state = MW_C3_NONE; /* a filter that keeps nothing describes no order */
+        } else if (state == MW_C3_DONE && kept == 1) {
             n->next = bn[0];
         } else if (state == MW_C3_DONE) {
-            state = mw_c3_merge(o, n, bn, k);
+            state = mw_c3_merge(o, n, bn, kept);
         }
         n->state = state;
     }
@@ -3011,6 +3042,16 @@ bool cbm_lin_c3(CBMMemberOrders *o, const CBMRegisteredType *t, int side, CBMMem
     const mw_c3_t *n = mw_c3_of(o, t->qualified_name);
     if (!n || n->state != MW_C3_DONE) {
         return false; /* no C3 order (Python refuses the class): the lookup abstains */
+    }
+    if (n->next) {
+        /* The base filter kept one base: its order goes on, as for one base. */
+        if (!n->next->unseen) {
+            cbm_member_steps_push(out, CBM_MW_NEXT, n->next->qn, side, CBM_MW_PLACE_SUPER);
+        } else {
+            cbm_member_steps_soft(out, CBM_MW_UNSEEN, side, CBM_MW_PLACE_SUPER);
+            cbm_member_steps_push(out, CBM_MW_STOP, NULL, side, CBM_MW_PLACE_OWN);
+        }
+        return true;
     }
     for (int i = 0; i < n->rest_len; i++) {
         if (i == n->soft_at) {
