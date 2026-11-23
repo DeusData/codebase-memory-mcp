@@ -659,6 +659,390 @@ TEST(pylsp_super_call) {
     PASS();
 }
 
+/* The per-file route of the base-binding rule (cbm_py_base_binding): the
+ * django shape of test_pipeline.c's pipeline_python_base_reads_binding_at_
+ * class_statement, one file. IsEmpty's `Transform` is the imported class
+ * (CPython 3.12: IsEmpty.__mro__ = IsEmpty, GeoFuncMixin, lib.Transform,
+ * lib.Func, object), not this module's later class: super().as_sql() is
+ * GeoFuncMixin.as_sql, and self.lookup_name() is never the later
+ * Transform.lookup_name. The print() call and the decorator are no
+ * rebinding of Transform. */
+TEST(pylsp_base_reads_binding_at_class_statement) {
+    CBMFileResult *r = extract_py("from lib import Func, Transform\n"
+                                  "\n"
+                                  "class GeoFuncMixin:\n"
+                                  "    def as_sql(self):\n"
+                                  "        return 2\n"
+                                  "\n"
+                                  "class GeoFunc(GeoFuncMixin, Func):\n"
+                                  "    pass\n"
+                                  "\n"
+                                  "class GeomOutputGeoFunc(GeoFunc):\n"
+                                  "    pass\n"
+                                  "\n"
+                                  "print('functions')\n"
+                                  "\n"
+                                  "def keep(cls):\n"
+                                  "    return cls\n"
+                                  "\n"
+                                  "class IsEmpty(GeoFuncMixin, Transform):\n"
+                                  "    def as_sqlite(self):\n"
+                                  "        return super().as_sql()\n"
+                                  "\n"
+                                  "    def name(self):\n"
+                                  "        return self.lookup_name()\n"
+                                  "\n"
+                                  "@keep\n"
+                                  "class IsValid(GeoFuncMixin, Transform):\n"
+                                  "    def as_oracle(self):\n"
+                                  "        return super().as_sql()\n"
+                                  "\n"
+                                  "class Transform(GeomOutputGeoFunc):\n"
+                                  "    def lookup_name(self):\n"
+                                  "        return 3\n");
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "IsEmpty.as_sqlite", "GeoFuncMixin.as_sql");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_super");
+    idx = require_resolved(r, "IsValid.as_oracle", "GeoFuncMixin.as_sql");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_super");
+    ASSERT_EQ(find_resolved(r, "IsEmpty.name", "main.Transform.lookup_name"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The per-file partner: the imported base is a library no file holds. Its
+ * spelling (libext.Transform) is no registered type, so the walk takes it as
+ * a SOFT place, never as this module's later Transform: super().as_sql() is
+ * GeoFuncMixin's, proven (C3 puts the first base before the unknown);
+ * self.root_m() reaches MixinRoot, the first base's ancestor, only as a
+ * possible hit (CPython 3.12, c5/py/c5_pipe.py: a library Transform deriving
+ * MixinRoot with its own root_m takes the call); lookup_name has no hit.
+ * cbm_py_walk_hit_hook reads proven / possible (Python draws both). */
+static _Atomic int pyx1_root_proven;
+static _Atomic int pyx1_root_possible;
+static _Atomic int pyx1_super_proven;
+static _Atomic int pyx1_lookup_hits;
+
+static void pyx1_hook(const char *type_qn, const char *member, const char *after,
+                      const char *owner_qn, bool proven) {
+    if (!type_qn || !member || !owner_qn || !strstr(type_qn, "IsEmpty")) {
+        return;
+    }
+    if (strcmp(member, "root_m") == 0 && !after && strstr(owner_qn, "MixinRoot")) {
+        atomic_fetch_add(proven ? &pyx1_root_proven : &pyx1_root_possible, 1);
+    } else if (strcmp(member, "as_sql") == 0 && after && proven &&
+               strstr(owner_qn, "GeoFuncMixin")) {
+        atomic_fetch_add(&pyx1_super_proven, 1);
+    } else if (strcmp(member, "lookup_name") == 0) {
+        atomic_fetch_add(&pyx1_lookup_hits, 1);
+    }
+}
+
+TEST(pylsp_base_import_not_in_index) {
+    atomic_store(&pyx1_root_proven, 0);
+    atomic_store(&pyx1_root_possible, 0);
+    atomic_store(&pyx1_super_proven, 0);
+    atomic_store(&pyx1_lookup_hits, 0);
+    atomic_store(&cbm_py_walk_hit_hook, pyx1_hook);
+    CBMFileResult *r = extract_py("from libext import Transform\n"
+                                  "\n"
+                                  "class MixinRoot:\n"
+                                  "    def root_m(self):\n"
+                                  "        return 0\n"
+                                  "\n"
+                                  "class GeoFuncMixin(MixinRoot):\n"
+                                  "    def as_sql(self):\n"
+                                  "        return 2\n"
+                                  "\n"
+                                  "class IsEmpty(GeoFuncMixin, Transform):\n"
+                                  "    def as_sqlite(self):\n"
+                                  "        return super().as_sql()\n"
+                                  "\n"
+                                  "    def rooted(self):\n"
+                                  "        return self.root_m()\n"
+                                  "\n"
+                                  "    def name(self):\n"
+                                  "        return self.lookup_name()\n"
+                                  "\n"
+                                  "class Transform(GeoFuncMixin):\n"
+                                  "    def lookup_name(self):\n"
+                                  "        return 3\n");
+    atomic_store(&cbm_py_walk_hit_hook, (cbm_py_walk_hit_hook_fn)NULL);
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "IsEmpty.as_sqlite", "GeoFuncMixin.as_sql");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_super");
+    ASSERT_GTE(require_resolved(r, "IsEmpty.rooted", "MixinRoot.root_m"), 0);
+    ASSERT_EQ(find_resolved(r, "IsEmpty.name", "main.Transform.lookup_name"), -1);
+    ASSERT_GT(atomic_load(&pyx1_super_proven), 0);
+    ASSERT_GT(atomic_load(&pyx1_root_possible), 0);
+    ASSERT_EQ(atomic_load(&pyx1_root_proven), 0);
+    ASSERT_EQ(atomic_load(&pyx1_lookup_hits), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* c5-0007: typing rewrites a base list before C3 (_GenericAlias.__mro_entries__),
+ * modelled by Python's base filter at the C3 input of the shared walk
+ * (cbm_py_typing_base_filter). CPython 3.12.15, c5/py/c5_typing.py
+ * (types.new_class): typing's Generic[T] gives no base before a later
+ * subscripted generic base, or with Protocol among the bases; otherwise it
+ * stays. The walk's answers are read through cbm_py_walk_hit_hook: the hit's
+ * owner and whether it is proven (a soft unknown before the owner makes it
+ * possible). */
+static const char *pyg_member;
+static const char *pyg_owner;
+static _Atomic int pyg_proven;
+static _Atomic int pyg_possible;
+
+static void pyg_hook(const char *type_qn, const char *member, const char *after,
+                     const char *owner_qn, bool proven) {
+    (void)type_qn;
+    (void)after;
+    if (member && owner_qn && pyg_member && strcmp(member, pyg_member) == 0 &&
+        strstr(owner_qn, pyg_owner)) {
+        atomic_fetch_add(proven ? &pyg_proven : &pyg_possible, 1);
+    }
+}
+
+static CBMFileResult *pyg_extract(const char *source, const char *member, const char *owner) {
+    pyg_member = member;
+    pyg_owner = owner;
+    atomic_store(&pyg_proven, 0);
+    atomic_store(&pyg_possible, 0);
+    atomic_store(&cbm_py_walk_hit_hook, pyg_hook);
+    CBMFileResult *r = extract_py(source);
+    atomic_store(&cbm_py_walk_hit_hook, (cbm_py_walk_hit_hook_fn)NULL);
+    return r;
+}
+
+/* Typed's MRO is Typed, Visitor, Generic, object: Generic[T] is dropped
+ * before the subscripted Visitor[T]. Kept, the list had no C3 order and the
+ * walk failed closed (C1's depth-first walk drew the edge; mypy's shape). */
+TEST(pylsp_typing_generic_before_generic_alias_is_dropped) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Visitor(Generic[T]):\n"
+                                   "    def visit(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class Typed(Generic[T], Visitor[T]):\n"
+                                   "    def go(self):\n"
+                                   "        return self.visit()\n",
+                                   "visit", "Visitor");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "Typed.go", "Visitor.visit"), 0);
+    ASSERT_GT(atomic_load(&pyg_proven), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The partner, a STATED LIMIT pinned here: before an UNSUBSCRIPTED generic
+ * class CPython keeps Generic[T] and raises TypeError (no consistent MRO), so
+ * the class cannot exist. The extractor stores `Visitor[T]` and `Visitor`
+ * alike ("Visitor"), so the filter reads this as the subscripted form and the
+ * walk draws Visitor.visit. The exact fix is the extractor's per-base
+ * subscript flag (plan item B9, option (i): CBMDefTypeFacts plus a result
+ * codec bump); it must turn this expectation into "no edge". */
+TEST(pylsp_typing_generic_before_plain_generic_is_a_stated_limit) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Visitor(Generic[T]):\n"
+                                   "    def visit(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class Typed(Generic[T], Visitor):\n"
+                                   "    def go(self):\n"
+                                   "        return self.visit()\n",
+                                   "visit", "Visitor");
+    ASSERT_NOT_NULL(r);
+    /* The KNOWN answer of the limit (CPython: TypeError, no class at all). */
+    ASSERT_GTE(require_resolved(r, "Typed.go", "Visitor.visit"), 0);
+    ASSERT_GT(atomic_load(&pyg_proven), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Before a plain class Generic[T] stays (MRO C, Generic, Plain, object): an
+ * unknown supertype comes first, so Plain's member is only possible. */
+TEST(pylsp_typing_generic_before_plain_class_is_kept) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Plain:\n"
+                                   "    def pm(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class C(Generic[T], Plain):\n"
+                                   "    def go(self):\n"
+                                   "        return self.pm()\n",
+                                   "pm", "Plain");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "C.go", "Plain.pm"), 0);
+    ASSERT_GT(atomic_load(&pyg_possible), 0);
+    ASSERT_EQ(atomic_load(&pyg_proven), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* After the subscripted base Generic[T] stays (MRO C, Visitor, Generic,
+ * object): the order is consistent and Visitor's member proven. */
+TEST(pylsp_typing_generic_after_generic_alias_is_kept) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Visitor(Generic[T]):\n"
+                                   "    def visit(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class C(Visitor[T], Generic[T]):\n"
+                                   "    def go(self):\n"
+                                   "        return self.visit()\n",
+                                   "visit", "Visitor");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "C.go", "Visitor.visit"), 0);
+    ASSERT_GT(atomic_load(&pyg_proven), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* With a plain Protocol among the bases Generic[T] gives no base (resolved
+ * bases PV, Protocol; MRO R, PV, Protocol, Generic, object): PV comes first
+ * and its member is proven. Kept, the unknown Generic first made it possible. */
+TEST(pylsp_typing_protocol_among_bases_drops_generic) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, Protocol, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class PV(Protocol):\n"
+                                   "    def pm(self) -> int: ...\n"
+                                   "\n"
+                                   "class R(Generic[T], PV, Protocol):\n"
+                                   "    def go(self):\n"
+                                   "        return self.pm()\n",
+                                   "pm", "PV");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "R.go", "PV.pm"), 0);
+    ASSERT_GT(atomic_load(&pyg_proven), 0);
+    ASSERT_EQ(atomic_load(&pyg_possible), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The guard: a project class named Generic is never dropped (CPython: the
+ * resolved bases of X(ProjGeneric[T], V2[T]) are ProjGeneric, V2). Here it is
+ * the module's own class, subscripted, before a subscripted base. */
+/* Protocol subscripted (`Protocol[T]`, stored as "Protocol"): CPython drops
+ * Generic[T] before the later alias (resolved bases PV, Protocol; MRO R3, PV,
+ * Protocol, Generic, object); the filter drops it for typing's Protocol among
+ * the bases, the same answer. */
+TEST(pylsp_typing_subscripted_protocol_drops_generic) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, Protocol, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class PV(Protocol):\n"
+                                   "    def pm(self) -> int: ...\n"
+                                   "\n"
+                                   "class R3(Generic[T], PV, Protocol[T]):\n"
+                                   "    def go(self):\n"
+                                   "        return self.pm()\n",
+                                   "pm", "PV");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "R3.go", "PV.pm"), 0);
+    ASSERT_GT(atomic_load(&pyg_proven), 0);
+    ASSERT_EQ(atomic_load(&pyg_possible), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A later base the run does not hold (a library's generic class): it has no
+ * mark, so Generic stays, as before the filter (the stated difference: CPython
+ * would drop it before a typing alias; that moves only Generic). Local's member
+ * stays possible behind the two unknown supertypes. */
+TEST(pylsp_typing_generic_before_unknown_base_is_kept) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, TypeVar\n"
+                                   "from extlib import Ext\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Local:\n"
+                                   "    def lm(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class C5(Generic[T], Ext[T], Local):\n"
+                                   "    def go(self):\n"
+                                   "        return self.lm()\n",
+                                   "lm", "Local");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "C5.go", "Local.lm"), 0);
+    ASSERT_GT(atomic_load(&pyg_possible), 0);
+    ASSERT_EQ(atomic_load(&pyg_proven), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Review finding R1: a project class named Generic in ANOTHER file is not held
+ * by the per-file registry, but it is no typing name: the file binds it to
+ * module `a`. It stays the first base, so Visitor's member is only possible
+ * (CPython 3.12.15, c5_typing.py: Typed.__mro__ = Typed, a.Generic, Visitor,
+ * Generic, object, and a's visit runs). typing's is decided by the binding
+ * (cbm_py_typing_spelling), never by the last segment. */
+TEST(pylsp_typing_other_files_class_named_generic_is_kept) {
+    CBMFileResult *r = pyg_extract("from typing import TypeVar\n"
+                                   "import typing\n"
+                                   "from a import Generic\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Visitor(typing.Generic[T]):\n"
+                                   "    def visit(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class Typed(Generic, Visitor[T]):\n"
+                                   "    def go(self):\n"
+                                   "        return self.visit()\n",
+                                   "visit", "Visitor");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(atomic_load(&pyg_proven), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(pylsp_typing_project_class_named_generic_is_kept) {
+    CBMFileResult *r = pyg_extract("from typing import Generic as TGeneric, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Generic(TGeneric[T]):\n"
+                                   "    def gm(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class Visitor(TGeneric[T]):\n"
+                                   "    def visit(self):\n"
+                                   "        return 2\n"
+                                   "\n"
+                                   "class X(Generic[T], Visitor[T]):\n"
+                                   "    def go(self):\n"
+                                   "        self.visit()\n"
+                                   "        return self.gm()\n",
+                                   "gm", "Generic");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "X.go", "Generic.gm"), 0);
+    ASSERT_GT(atomic_load(&pyg_proven), 0);
+    ASSERT_GTE(require_resolved(r, "X.go", "Visitor.visit"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(pylsp_multi_inheritance_first_base) {
     CBMFileResult *r = extract_py(
         "class A:\n"
@@ -5308,6 +5692,17 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_staticmethod_resolves);
     RUN_TEST(pylsp_dataclass_constructor);
     RUN_TEST(pylsp_super_call);
+    RUN_TEST(pylsp_base_reads_binding_at_class_statement);
+    RUN_TEST(pylsp_base_import_not_in_index);
+    RUN_TEST(pylsp_typing_generic_before_generic_alias_is_dropped);
+    RUN_TEST(pylsp_typing_generic_before_plain_generic_is_a_stated_limit);
+    RUN_TEST(pylsp_typing_generic_before_plain_class_is_kept);
+    RUN_TEST(pylsp_typing_generic_after_generic_alias_is_kept);
+    RUN_TEST(pylsp_typing_protocol_among_bases_drops_generic);
+    RUN_TEST(pylsp_typing_project_class_named_generic_is_kept);
+    RUN_TEST(pylsp_typing_subscripted_protocol_drops_generic);
+    RUN_TEST(pylsp_typing_generic_before_unknown_base_is_kept);
+    RUN_TEST(pylsp_typing_other_files_class_named_generic_is_kept);
     RUN_TEST(pylsp_multi_inheritance_first_base);
     RUN_TEST(pylsp_pep695_generic_class);
     /* Phase 9 — cross-file + batch */

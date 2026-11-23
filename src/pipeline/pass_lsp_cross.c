@@ -400,6 +400,7 @@ typedef struct {
     const char *project_name;
     const char *rel;
     CBMLanguage lang;
+    const CBMFileResult *fr; /* the file's result: its Python namespace facts */
 } pxc_base_scope_t;
 
 /* A type-like graph node, or NULL. */
@@ -463,6 +464,52 @@ static const char *pxc_python_dotted_base_qn(const pxc_base_scope_t *bs, const c
     return NULL;
 }
 
+/* Python: the binding a bare base `raw` of the class `class_qn` reads, by
+ * the one base-binding rule the per-file registration reads too
+ * (cbm_py_base_binding, py_lsp.h). It decides only names the module also
+ * binds to a class of its own: `class IsEmpty(GeoFuncMixin, Transform)`
+ * above the module's own `class Transform` reads the imported Transform, not
+ * the later class. *own: for CBM_PY_BASE_OWN_CLASS, the module's own class
+ * (its def's QN, when the registry holds it as a type), else NULL. `class_qn`
+ * is the def's own QN pointer (pxc_build_lsp_def), which tells apart two
+ * same-named classes of one module. */
+static CBMPyBaseBinding pxc_python_base_binding(const pxc_base_scope_t *bs, const char *raw,
+                                                const char *module_qn, const char *class_qn,
+                                                const char **own) {
+    *own = NULL;
+    if (bs->lang != CBM_LANG_PYTHON || !bs->fr || !class_qn || !module_qn) {
+        return CBM_PY_BASE_AS_BEFORE;
+    }
+    const CBMDefArray *defs = &bs->fr->defs;
+    const CBMDefinition *d = NULL;
+    for (int i = 0; i < defs->count && !d; i++) {
+        d = defs->items[i].qualified_name == class_qn ? &defs->items[i] : NULL;
+    }
+    for (int i = 0; i < defs->count && !d; i++) {
+        d = defs->items[i].qualified_name && strcmp(defs->items[i].qualified_name, class_qn) == 0
+                ? &defs->items[i]
+                : NULL;
+    }
+    if (!d) {
+        return CBM_PY_BASE_AS_BEFORE;
+    }
+    const CBMPyNamespaceFact *import = NULL;
+    CBMPyBaseBinding b = cbm_py_base_binding(bs->fr, d, module_qn, raw, &import);
+    size_t scope = cbm_fqn_symbol_scope_len(module_qn);
+    size_t raw_len = strlen(raw);
+    for (int i = 0; b == CBM_PY_BASE_OWN_CLASS && i < defs->count && !*own; i++) {
+        const char *qn = defs->items[i].qualified_name;
+        const char *label = defs->items[i].label;
+        if (qn && label && strcmp(label, "Class") == 0 && strlen(qn) == scope + 1 + raw_len &&
+            strncmp(qn, module_qn, scope) == 0 && qn[scope] == '.' &&
+            strcmp(qn + scope + 1, raw) == 0 &&
+            cbm_label_is_type_like(cbm_registry_label_of(bs->reg, qn))) {
+            *own = qn;
+        }
+    }
+    return b;
+}
+
 /* Resolve one base-class spelling to a project QN. Mirrors
  * pass_semantic.c::resolve_as_class — same registry, same type-like veto —
  * then additionally rejects weak short-name strategies (see above).
@@ -483,6 +530,21 @@ static const char *pxc_resolve_base_qn(const pxc_base_scope_t *bs, const char *r
     if (dotted) {
         return dotted;
     }
+    /* Python: typing's Generic / Protocol by the file's binding take the one
+     * spelling the walk's base filter counts (cbm_py_typing_spelling). */
+    if (bs->lang == CBM_LANG_PYTHON && bs->fr) {
+        const char *typing_base = cbm_py_typing_spelling(bs->fr, module_qn, raw);
+        if (typing_base) {
+            return typing_base;
+        }
+    }
+    /* Python: the module's own class, or no identity (the raw spelling then
+     * stays an unknown base); an import answers only through the import map. */
+    const char *own = NULL;
+    CBMPyBaseBinding bound = pxc_python_base_binding(bs, raw, module_qn, class_qn, &own);
+    if (bound == CBM_PY_BASE_OWN_CLASS || bound == CBM_PY_BASE_NONE) {
+        return own;
+    }
     cbm_resolution_t res = cbm_registry_resolve_lang(bs->reg, raw, module_qn, bs->imp_keys,
                                                      bs->imp_vals, bs->imp_count, bs->lang);
     if (!res.qualified_name || !res.qualified_name[0]) {
@@ -490,6 +552,10 @@ static const char *pxc_resolve_base_qn(const pxc_base_scope_t *bs, const char *r
     }
     if (pxc_base_strategy_is_weak(res.strategy)) {
         return NULL;
+    }
+    if (bound == CBM_PY_BASE_IMPORT &&
+        (!res.strategy || strncmp(res.strategy, "import_map", strlen("import_map")) != 0)) {
+        return NULL; /* not the import the statement reads (the module's own class) */
     }
     if (!cbm_label_is_type_like(cbm_registry_label_of(bs->reg, res.qualified_name))) {
         return NULL;
@@ -1464,7 +1530,8 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
         pxc_base_scope_t bs = {.imports = &fr->imports,
                                .project_name = project_name,
                                .rel = files[fi].rel_path,
-                               .lang = files[fi].language};
+                               .lang = files[fi].language,
+                               .fr = fr};
         /* The declared-type scope step (type_scope.h) reads the same map, for
          * the languages whose engine reads identities. */
         const cbm_type_scope_lang_t *scope_lang =
