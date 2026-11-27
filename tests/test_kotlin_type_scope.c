@@ -96,11 +96,30 @@ static const KtsFile KTS_FILES[] = {
      "    fun g4(): String = Holder<k21.d.Widget>(k21.d.Widget()).get().name()\n"
      "    fun g5(): String = Sub().hello()\n"
      "    fun g8(): String = Maker5().make().f()\n}\n"},
+    /* 9: `super.m(1)` where the superclass's superclass declares m(Int, Int)
+     * and its interface m(Int): kotlinc binds the interface's by the
+     * argument types (g9: k21.p.Iface9.m); the walk, which chooses by name,
+     * must leave it. 10: one declarer along the walk (g10: k21.p.Base10.only). */
+    {"src/main/kotlin/k21/p/Base9.kt",
+     "package k21.p\n\nopen class Base9 {\n"
+     "    open fun m(a: Int, b: Int): String = \"k21.p.Base9.m\"\n}\n"},
+    {"src/main/kotlin/k21/p/Iface9.kt",
+     "package k21.p\n\ninterface Iface9 {\n    fun m(a: Int): String = \"k21.p.Iface9.m\"\n}\n"},
+    {"src/main/kotlin/k21/p/Base10.kt",
+     "package k21.p\n\nopen class Base10 {\n    open fun only(): String = \"k21.p.Base10.only\"\n}\n"},
+    {"src/main/kotlin/k21/q/Mid9.kt",
+     "package k21.q\n\nimport k21.p.Base10\nimport k21.p.Base9\nimport k21.p.Iface9\n\n"
+     "open class Mid9 : Base9(), Iface9\n\nopen class Mid10 : Base10()\n"},
+    {"src/main/kotlin/k21/r/Leaf9.kt",
+     "package k21.r\n\nimport k21.q.Mid10\nimport k21.q.Mid9\n\nclass Leaf9 : Mid9() {\n"
+     "    fun g9(): String = super.m(1)\n}\n\nclass Leaf10 : Mid10() {\n"
+     "    fun g10(): String = super.only()\n}\n"},
     {"src/main/kotlin/k21/Main.kt",
      "package k21\n\nfun main() {\n    val c = k21.c.Caller()\n    println(\"go \" + c.go())\n"
      "    println(\"g2 \" + c.g2())\n    println(\"g3 \" + c.g3())\n"
      "    println(\"g4 \" + c.g4())\n    println(\"g5 \" + c.g5())\n    println(\"g8 \" + c.g8())\n"
-     "    val c6 = k21.c.Caller6()\n    println(\"g6 \" + c6.g6())\n    println(\"g7 \" + c6.g7())\n}\n"},
+     "    val c6 = k21.c.Caller6()\n    println(\"g6 \" + c6.g6())\n    println(\"g7 \" + c6.g7())\n"
+     "    println(\"g9 \" + k21.r.Leaf9().g9())\n    println(\"g10 \" + k21.r.Leaf10().g10())\n}\n"},
 };
 
 typedef struct {
@@ -280,6 +299,15 @@ static int kts_check_imported_supertype(KtsIndex *ix) {
     return kts_expect_engine(ix, "g5", "hello", "k21.i.Base.Base.hello");
 }
 
+/* 9: two declarers along the super walk: no engine edge to either; 10: one
+ * declarer: the engine binds it. */
+static int kts_check_super_overload(KtsIndex *ix) {
+    int ok = kts_expect_no_engine_to(ix, "g9", "m", "k21.p.Base9");
+    ok &= kts_expect_no_engine_to(ix, "g9", "m", "k21.p.Iface9");
+    ok &= kts_expect_engine(ix, "g10", "only", "k21.p.Base10.Base10.only");
+    return ok;
+}
+
 /* 6: a declared return type of the declaring file's own package. */
 static int kts_check_own_package_return(KtsIndex *ix) {
     return kts_expect_engine(ix, "g6", "t", "k21.s.Thing.Thing.t");
@@ -454,6 +482,7 @@ KTS_ROUTES(imported_return, kts_check_imported_return)
 KTS_ROUTES(star_import, kts_check_star_import)
 KTS_ROUTES(type_param, kts_check_type_param)
 KTS_ROUTES(imported_supertype, kts_check_imported_supertype)
+KTS_ROUTES(super_overload, kts_check_super_overload)
 
 SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_own_package_return_sequential);
@@ -473,4 +502,6 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_type_param_parallel);
     RUN_TEST(kotlin_type_scope_imported_supertype_sequential);
     RUN_TEST(kotlin_type_scope_imported_supertype_parallel);
+    RUN_TEST(kotlin_type_scope_super_overload_sequential);
+    RUN_TEST(kotlin_type_scope_super_overload_parallel);
 }

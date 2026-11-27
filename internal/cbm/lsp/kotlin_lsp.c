@@ -1352,6 +1352,43 @@ static const CBMType *kt_stdlib_method_return_type(KotlinLSPContext *ctx, const 
  * back to the same type), then the super chain is walked breadth-first
  * with a small visited set to break diamond inheritance. */
 const CBMRegisteredFunc *kotlin_lookup_method(KotlinLSPContext *ctx, const char *class_qn,
+                                              const char *method_name);
+
+/* `super.m(...)`: how many registered types along `super_qn`'s supertype walk
+ * (the class, then its supertypes breadth-first, interfaces included) declare
+ * a member named `method_name`. kotlinc chooses among them by the arguments'
+ * types (an overload of a superclass beside an interface's default method),
+ * which the walk cannot: one declarer is an answer, two or more are none. */
+static int kt_super_declarers(KotlinLSPContext *ctx, const char *super_qn, const char *method_name) {
+    enum { SUPER_CAP = 32 };
+    const char *queue[SUPER_CAP];
+    int qtail = 0;
+    queue[qtail++] = super_qn;
+    int found = 0;
+    for (int qhead = 0; qhead < qtail && found < 2; qhead++) {
+        const char *cur = queue[qhead];
+        bool seen = false;
+        for (int v = 0; v < qhead; v++) {
+            if (strcmp(queue[v], cur) == 0) {
+                seen = true;
+                break;
+            }
+        }
+        if (seen) {
+            continue;
+        }
+        if (cbm_registry_lookup_func(ctx->registry, kt_join_dot(ctx->arena, cur, method_name))) {
+            found++;
+        }
+        const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, cur);
+        for (int i = 0; rt && rt->embedded_types && rt->embedded_types[i] && qtail < SUPER_CAP; i++) {
+            queue[qtail++] = rt->embedded_types[i];
+        }
+    }
+    return found;
+}
+
+const CBMRegisteredFunc *kotlin_lookup_method(KotlinLSPContext *ctx, const char *class_qn,
                                               const char *method_name) {
     if (!ctx || !class_qn || !method_name || !ctx->registry) {
         return NULL;
@@ -3252,7 +3289,8 @@ static const CBMType *kt_eval_navigation_expression_type_at(KotlinLSPContext *ct
 
     /* Special: super.foo */
     if (kt_node_is(receiver_node, "super_expression")) {
-        if (ctx->enclosing_super_qn) {
+        if (ctx->enclosing_super_qn &&
+            kt_super_declarers(ctx, ctx->enclosing_super_qn, member_text) < 2) {
             const CBMRegisteredFunc *rf =
                 kotlin_lookup_method(ctx, ctx->enclosing_super_qn, member_text);
             if (rf && rf->qualified_name) {
