@@ -26004,6 +26004,52 @@ TEST(pipeline_python_class_under_base_without_order_answers_nothing_parallel) {
     return pyn_run(52);
 }
 
+/* Counted work of the base-binding rule and typing's spellings for a file
+ * of n classes with one annotated field each (the cross route reads each
+ * field's annotation through typing's spellings, which looked through all of
+ * the file's definitions and imports), indexed through the pipeline. */
+static uint64_t pyw_fields_work(int n) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_fields_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return 0;
+    }
+    size_t cap = (size_t)n * 40 + 128;
+    char *src = (char *)malloc(cap);
+    if (!src) {
+        th_rmtree(tmp);
+        return 0;
+    }
+    size_t len = (size_t)snprintf(src, cap, "from pkg.b import B\n\n\n");
+    for (int i = 0; i < n; i++) {
+        len += (size_t)snprintf(src + len, cap - len, "class H%d:\n    f: B\n\n\n", i);
+    }
+    write_temp_file(tmp, "pkg/__init__.py", "");
+    write_temp_file(tmp, "pkg/b.py", "class B:\n    def run(self):\n        return 1\n");
+    write_temp_file(tmp, "pkg/f.py", src);
+    free(src);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/fields.db", tmp);
+    char project[256] = "";
+    uint64_t before = atomic_load(&cbm_py_base_binding_visits);
+    int rc = pyb_index(tmp, db, NULL, project, sizeof(project));
+    uint64_t work = atomic_load(&cbm_py_base_binding_visits) - before;
+    th_rmtree(tmp);
+    return rc == 0 ? work : 0;
+}
+
+TEST(pipeline_python_annotated_fields_base_work_is_linear) {
+    uint64_t w1 = pyw_fields_work(100);
+    uint64_t w4 = pyw_fields_work(400);
+    uint64_t w16 = pyw_fields_work(1600);
+    printf("  growth annotated fields n=100 %llu, n=400 %llu, n=1600 %llu\n",
+           (unsigned long long)w1, (unsigned long long)w4, (unsigned long long)w16);
+    ASSERT(w1 > 0);
+    ASSERT(w4 * 2 <= w1 * 9);
+    ASSERT(w16 * 2 <= w4 * 9);
+    PASS();
+}
+
 TEST(pipeline_python_old_codec_surface_not_reused) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_oldcodec_XXXXXX");
@@ -39558,6 +39604,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing_parallel);
     RUN_TEST(pipeline_python_class_under_base_without_order_answers_nothing);
     RUN_TEST(pipeline_python_class_under_base_without_order_answers_nothing_parallel);
+    RUN_TEST(pipeline_python_annotated_fields_base_work_is_linear);
     RUN_TEST(pipeline_python_old_codec_surface_not_reused);
     RUN_TEST(pipeline_python_base_import_not_in_index);
     RUN_TEST(pipeline_python_base_import_not_in_index_parallel);

@@ -401,7 +401,30 @@ typedef struct {
     const char *rel;
     CBMLanguage lang;
     const CBMFileResult *fr; /* the file's result: its Python namespace facts */
+    struct pxc_py_ix *py_ix; /* Python: the file's base-binding index, built on first use */
 } pxc_base_scope_t;
+
+/* Python: a file's base-binding index (cbm_py_base_index_new), built on the
+ * first question about one of its bases or fields; a file that asks none
+ * builds none. */
+typedef struct pxc_py_ix {
+    const CBMFileResult *fr;
+    const char *module_qn;
+    CBMPyBaseIndex *ix;
+    bool tried;
+} pxc_py_ix_t;
+
+static const CBMPyBaseIndex *pxc_py_index(const pxc_base_scope_t *bs, const char *module_qn) {
+    pxc_py_ix_t *h = bs->py_ix;
+    if (!h || !module_qn || strcmp(h->module_qn, module_qn) != 0) {
+        return NULL;
+    }
+    if (!h->tried) {
+        h->tried = true;
+        h->ix = cbm_py_base_index_new(h->fr, h->module_qn);
+    }
+    return h->ix;
+}
 
 /* A type-like graph node, or NULL. */
 static const cbm_gbuf_node_t *pxc_type_node(const cbm_gbuf_node_t *node) {
@@ -464,48 +487,43 @@ static const char *pxc_python_dotted_base_qn(const pxc_base_scope_t *bs, const c
     return NULL;
 }
 
-/* Python: the binding a bare base `raw` of the class `class_qn` reads, by
+/* Python: the binding a bare base `raw` of the class `d` reads, by
  * the one base-binding rule the per-file registration reads too
  * (cbm_py_base_binding, py_lsp.h). It decides only names the module also
  * binds to a class of its own: `class IsEmpty(GeoFuncMixin, Transform)`
  * above the module's own `class Transform` reads the imported Transform, not
  * the later class. *own: for CBM_PY_BASE_OWN_CLASS, the module's own class
- * (its def's QN, when the registry holds it as a type), else NULL. `class_qn`
- * is the def's own QN pointer (pxc_build_lsp_def), which tells apart two
+ * (its def's QN, when the registry holds it as a type), else NULL. `d` is
+ * the class's own definition (pxc_build_lsp_def), which tells apart two
  * same-named classes of one module. */
 static CBMPyBaseBinding pxc_python_base_binding(const pxc_base_scope_t *bs, const char *raw,
-                                                const char *module_qn, const char *class_qn,
+                                                const char *module_qn, const CBMDefinition *d,
                                                 const char **own) {
     *own = NULL;
-    if (bs->lang != CBM_LANG_PYTHON || !bs->fr || !class_qn || !module_qn) {
+    if (bs->lang != CBM_LANG_PYTHON || !bs->fr || !d || !d->qualified_name || !module_qn) {
         return CBM_PY_BASE_AS_BEFORE;
     }
-    const CBMDefArray *defs = &bs->fr->defs;
-    const CBMDefinition *d = NULL;
-    for (int i = 0; i < defs->count && !d; i++) {
-        d = defs->items[i].qualified_name == class_qn ? &defs->items[i] : NULL;
-    }
-    for (int i = 0; i < defs->count && !d; i++) {
-        d = defs->items[i].qualified_name && strcmp(defs->items[i].qualified_name, class_qn) == 0
-                ? &defs->items[i]
-                : NULL;
-    }
-    if (!d) {
+    const CBMPyBaseIndex *ix = pxc_py_index(bs, module_qn);
+    if (!ix) {
         return CBM_PY_BASE_AS_BEFORE;
     }
     const CBMPyNamespaceFact *import = NULL;
-    CBMPyBaseBinding b = cbm_py_base_binding(bs->fr, d, module_qn, raw, &import);
-    size_t scope = cbm_fqn_symbol_scope_len(module_qn);
-    size_t raw_len = strlen(raw);
-    for (int i = 0; b == CBM_PY_BASE_OWN_CLASS && i < defs->count && !*own; i++) {
-        const char *qn = defs->items[i].qualified_name;
-        const char *label = defs->items[i].label;
-        if (qn && label && strcmp(label, "Class") == 0 && strlen(qn) == scope + 1 + raw_len &&
-            strncmp(qn, module_qn, scope) == 0 && qn[scope] == '.' &&
-            strcmp(qn + scope + 1, raw) == 0 &&
-            cbm_label_is_type_like(cbm_registry_label_of(bs->reg, qn))) {
-            *own = qn;
+    CBMPyBaseBinding b = cbm_py_base_binding_ix(ix, d, raw, &import);
+    if (b == CBM_PY_BASE_OWN_CLASS) {
+        /* The module's class of that name: the first in file order that the
+         * registry holds as a type. */
+        const CBMDefinition *const *mods = NULL;
+        int n = cbm_py_base_index_module_defs(ix, raw, &mods);
+        const CBMDefinition *pick = NULL;
+        for (int i = 0; i < n; i++) {
+            CBM_PY_BASE_VISIT(1);
+            const CBMDefinition *c = mods[i];
+            if ((!pick || c < pick) && c->label && strcmp(c->label, "Class") == 0 &&
+                cbm_label_is_type_like(cbm_registry_label_of(bs->reg, c->qualified_name))) {
+                pick = c;
+            }
         }
+        *own = pick ? pick->qualified_name : NULL;
     }
     return b;
 }
@@ -516,13 +534,13 @@ static CBMPyBaseBinding pxc_python_base_binding(const pxc_base_scope_t *bs, cons
  * Returns NULL when the base is not a confidently-known project type;
  * stdlib and third-party bases land here and keep their raw spelling. */
 static const char *pxc_resolve_base_qn(const pxc_base_scope_t *bs, const char *raw,
-                                       const char *module_qn, const char *class_qn) {
+                                       const char *module_qn, const CBMDefinition *class_def) {
     if (!bs || !bs->reg || !raw || !raw[0]) {
         return NULL;
     }
     /* A base of a class nested in a class body: an earlier sibling first. */
-    const char *sibling =
-        cbm_registry_resolve_python_class_body_base(bs->reg, bs->gbuf, class_qn, raw, bs->lang);
+    const char *sibling = cbm_registry_resolve_python_class_body_base(
+        bs->reg, bs->gbuf, class_def ? class_def->qualified_name : NULL, raw, bs->lang);
     if (sibling) {
         return sibling;
     }
@@ -533,7 +551,9 @@ static const char *pxc_resolve_base_qn(const pxc_base_scope_t *bs, const char *r
     /* Python: typing's Generic / Protocol by the file's binding take the one
      * spelling the walk's base filter counts (cbm_py_typing_spelling). */
     if (bs->lang == CBM_LANG_PYTHON && bs->fr) {
-        const char *typing_base = cbm_py_typing_spelling(bs->fr, module_qn, raw);
+        const CBMPyBaseIndex *ix = pxc_py_index(bs, module_qn);
+        const char *typing_base = ix ? cbm_py_typing_spelling_ix(ix, raw)
+                                     : cbm_py_typing_spelling(bs->fr, module_qn, raw);
         if (typing_base) {
             return typing_base;
         }
@@ -541,7 +561,7 @@ static const char *pxc_resolve_base_qn(const pxc_base_scope_t *bs, const char *r
     /* Python: the module's own class, or no identity (the raw spelling then
      * stays an unknown base); an import answers only through the import map. */
     const char *own = NULL;
-    CBMPyBaseBinding bound = pxc_python_base_binding(bs, raw, module_qn, class_qn, &own);
+    CBMPyBaseBinding bound = pxc_python_base_binding(bs, raw, module_qn, class_def, &own);
     if (bound == CBM_PY_BASE_OWN_CLASS || bound == CBM_PY_BASE_NONE) {
         return own;
     }
@@ -575,7 +595,7 @@ static const char *pxc_resolve_base_qn(const pxc_base_scope_t *bs, const char *r
  * registry does not know keeps working exactly as before. */
 static const char *pxc_join_base_qns(CBMArena *arena, const char *const *bases,
                                      const pxc_base_scope_t *bs, const char *module_qn,
-                                     const char *class_qn) {
+                                     const CBMDefinition *class_def) {
     if (!bases || !bases[0]) {
         return NULL;
     }
@@ -589,7 +609,7 @@ static const char *pxc_join_base_qns(CBMArena *arena, const char *const *bases,
         return pxc_join_pipe(arena, bases);
     }
     for (int i = 0; i < count; i++) {
-        const char *qn = pxc_resolve_base_qn(bs, bases[i], module_qn, class_qn);
+        const char *qn = pxc_resolve_base_qn(bs, bases[i], module_qn, class_def);
         resolved[i] = qn ? qn : bases[i];
     }
     resolved[count] = NULL;
@@ -848,10 +868,9 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
      * bases resolved against the project registry; everyone else keeps the
      * raw source spelling their own registrar already knows how to handle. */
     bool raw_bases = !(bs && bs->reg && pxc_lang_resolves_base_qns(lang));
-    dst->embedded_types =
-        (bs && bs->reg && pxc_lang_resolves_base_qns(lang))
-            ? pxc_join_base_qns(arena, src->base_classes, bs, module_qn, src->qualified_name)
-            : pxc_join_pipe(arena, src->base_classes);
+    dst->embedded_types = (bs && bs->reg && pxc_lang_resolves_base_qns(lang))
+                              ? pxc_join_base_qns(arena, src->base_classes, bs, module_qn, src)
+                              : pxc_join_pipe(arena, src->base_classes);
     if (lang == CBM_LANG_GO && facts && facts->go_embedded && facts->go_embedded[0]) {
         /* A Go struct's embedded types, as written; the Go registrar promotes
          * their members (the embedded-member hook, go_lsp.c). */
@@ -1550,6 +1569,13 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
             bs.reg = ctx->registry;
             bs.gbuf = ctx->gbuf;
         }
+        /* Python: one base-binding index for the file's bases and fields,
+         * built on the first question. */
+        pxc_py_ix_t py_ix = {.fr = fr, .module_qn = def_modules[fi], .ix = NULL, .tried = false};
+        if ((resolve_bases || scope_lang) && files[fi].language == CBM_LANG_PYTHON &&
+            def_modules[fi]) {
+            bs.py_ix = &py_ix;
+        }
         for (int di = 0; di < fr->defs.count; di++) {
             if (pxc_build_lsp_def(arena, &fr->defs.items[di], def_modules[fi], namespace_name,
                                   files[fi].language, &defs[idx], bs.reg ? &bs : NULL) == 0) {
@@ -1558,6 +1584,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
         }
         /* The file's fields onto their owner types, as the engine row says. */
         pxc_fold_fields(arena, fr, defs, file_start, idx, files[fi].language, &bs, def_modules[fi]);
+        cbm_py_base_index_free(py_ix.ix);
         if (files[fi].language == CBM_LANG_PYTHON) {
             /* Package namespace records (re-exports), reserved in the bound
              * above; written only while they fit it (a result whose loaded

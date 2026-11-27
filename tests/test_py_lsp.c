@@ -11,6 +11,9 @@
 #include "cbm.h"
 #include "lsp/py_lsp.h"
 #include "lsp/lsp_work.h"
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/pass_lsp_cross.h"
 
@@ -812,6 +815,113 @@ TEST(pylsp_base_binding_skips_type_checking_import) {
     PASS();
 }
 
+/* Names of any length: CPython puts no limit on an identifier, and the
+ * base-binding index keys each name by its own text, so a long class name, a
+ * long base name and a long alias of typing answer as short ones do. */
+static char *pyl_name(char head, int n) {
+    char *s = (char *)malloc((size_t)n + 1);
+    if (s) {
+        memset(s, 'x', (size_t)n);
+        s[0] = head;
+        s[n] = '\0';
+    }
+    return s;
+}
+
+/* The module-level definition `name` of r (its QN ends in ".name"). */
+static const CBMDefinition *pyl_def_named(const CBMFileResult *r, const char *name) {
+    size_t nl = strlen(name);
+    for (int i = 0; i < r->defs.count; i++) {
+        const char *qn = r->defs.items[i].qualified_name;
+        size_t ql = qn ? strlen(qn) : 0;
+        if (ql > nl && qn[ql - nl - 1] == '.' && strcmp(qn + ql - nl, name) == 0) {
+            return &r->defs.items[i];
+        }
+    }
+    return NULL;
+}
+
+/* A class of a 600-character name between `from lib import Base` and the
+ * module's later `class Base` reads the import, as a short name does. */
+TEST(pylsp_base_binding_long_class_name) {
+    char *ls = pyl_name('S', 600);
+    size_t cap = 2048;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(ls);
+    ASSERT_NOT_NULL(src);
+    snprintf(src, cap,
+             "from lib import Base\n\nclass %s(Base):\n    pass\n\n"
+             "class Base:\n    def run(self):\n        return 1\n",
+             ls);
+    CBMFileResult *r = extract_py(src);
+    const CBMDefinition *d = r ? pyl_def_named(r, ls) : NULL;
+    const CBMPyNamespaceFact *imp = NULL;
+    int b = d ? (int)cbm_py_base_binding(r, d, r->module_qn, "Base", &imp) : -1;
+    bool lib = imp && imp->module_name && strcmp(imp->module_name, "lib") == 0;
+    printf("  long class name: def %s, binding %d, import of lib %d\n", d ? "found" : "missing", b,
+           lib);
+    if (r) {
+        cbm_free_result(r);
+    }
+    free(src);
+    free(ls);
+    ASSERT_EQ(b, (int)CBM_PY_BASE_IMPORT);
+    ASSERT(lib);
+    PASS();
+}
+
+/* A decorated class of a 600-character name is still a class statement of the
+ * module: Sub's base of that name reads it. */
+TEST(pylsp_base_binding_long_decorated_base_name) {
+    char *lb = pyl_name('B', 600);
+    size_t cap = 2048;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(lb);
+    ASSERT_NOT_NULL(src);
+    snprintf(src, cap,
+             "def dec(c):\n    return c\n\n@dec\nclass %s:\n    def run(self):\n        return 1\n\n"
+             "class Sub(%s):\n    def go(self):\n        return self.run()\n",
+             lb, lb);
+    CBMFileResult *r = extract_py(src);
+    const CBMDefinition *d = r ? pyl_def_named(r, "Sub") : NULL;
+    const CBMPyNamespaceFact *imp = NULL;
+    int b = d ? (int)cbm_py_base_binding(r, d, r->module_qn, lb, &imp) : -1;
+    printf("  long decorated base name: def %s, binding %d\n", d ? "found" : "missing", b);
+    if (r) {
+        cbm_free_result(r);
+    }
+    free(src);
+    free(lb);
+    ASSERT_EQ(b, (int)CBM_PY_BASE_OWN_CLASS);
+    PASS();
+}
+
+/* typing under a 300-character alias: Generic[T] still gives no base before
+ * the generic Visitor[T] (CPython: Typed, Visitor, Generic, object), so
+ * Typed.go reaches Visitor.visit. */
+TEST(pylsp_typing_long_alias_of_typing) {
+    char *ta = pyl_name('T', 300);
+    size_t cap = 2048;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(ta);
+    ASSERT_NOT_NULL(src);
+    snprintf(src, cap,
+             "import typing as %s\n\nT = %s.TypeVar('T')\n\n"
+             "class Visitor(%s.Generic[T]):\n    def visit(self):\n        return 1\n\n"
+             "class Typed(%s.Generic[T], Visitor[T]):\n    def go(self):\n        return self.visit()\n",
+             ta, ta, ta, ta);
+    CBMFileResult *r = extract_py(src);
+    int idx = r ? find_resolved(r, "Typed.go", "Visitor.visit") : -1;
+    printf("  long alias of typing: Typed.go -> Visitor.visit %s\n", idx >= 0 ? "drawn" : "missing");
+    if (r) {
+        cbm_free_result(r);
+    }
+    free(src);
+    free(ta);
+    ASSERT_GTE(idx, 0);
+    PASS();
+}
+
 /* A class one of whose bases, at any depth, has no C3 order has none itself:
  * CPython 3.15.2 refuses `class B(X, Y)` with Y(X), so C(B) never exists.
  * The engine answers nothing through C: no super().__init__() delegation (the
@@ -841,6 +951,65 @@ TEST(pylsp_class_under_base_without_order_answers_nothing) {
     }
     cbm_free_result(r);
     ASSERT_EQ(lsp_from_c, 0);
+    PASS();
+}
+
+/* Counted work of the base-binding rule and typing's spellings for one file
+ * of n classes (the per-file route): the shape's source, built in a buffer. */
+typedef enum { PYBW_OWN_BASE, PYBW_IMPORTED_BASE, PYBW_DECORATED_SAME_NAME } pybw_shape_t;
+
+static uint64_t pybw_work(pybw_shape_t shape, int n) {
+    size_t cap = (size_t)n * 64 + 256;
+    char *src = (char *)malloc(cap);
+    if (!src) {
+        return 0;
+    }
+    size_t len = 0;
+    if (shape == PYBW_OWN_BASE) {
+        len += (size_t)snprintf(src + len, cap - len, "class B:\n    pass\n\n");
+    } else if (shape == PYBW_IMPORTED_BASE) {
+        len += (size_t)snprintf(src + len, cap - len, "from ext import B\n\n");
+    } else {
+        len += (size_t)snprintf(src + len, cap - len,
+                                "def dec(c):\n    return c\n\nclass B:\n    pass\n\n");
+    }
+    for (int i = 0; i < n; i++) {
+        if (shape == PYBW_DECORATED_SAME_NAME) {
+            len += (size_t)snprintf(src + len, cap - len, "@dec\nclass B(B):\n    pass\n\n");
+        } else {
+            len += (size_t)snprintf(src + len, cap - len, "class C%d(B):\n    pass\n\n", i);
+        }
+    }
+    uint64_t before = atomic_load(&cbm_py_base_binding_visits);
+    CBMFileResult *r = extract_py(src);
+    uint64_t work = atomic_load(&cbm_py_base_binding_visits) - before;
+    bool ok = r != NULL;
+    if (r) {
+        cbm_free_result(r);
+    }
+    free(src);
+    return ok ? work : 0;
+}
+
+/* The base-binding rule and typing's spellings read one index per file, so
+ * their work grows linearly: n classes Ci(B) with the module's own B, the same
+ * with an imported B, and n decorated same-named `class B(B)`. */
+TEST(pylsp_base_binding_growth_is_linear) {
+    static const char *names[] = {"own base", "imported base", "decorated same-named"};
+    uint64_t w[3][3];
+    for (int s = 0; s < 3; s++) {
+        w[s][0] = pybw_work((pybw_shape_t)s, 100);
+        w[s][1] = pybw_work((pybw_shape_t)s, 400);
+        w[s][2] = pybw_work((pybw_shape_t)s, 1600);
+        printf("  growth %-22s n=100 %llu, n=400 %llu, n=1600 %llu\n", names[s],
+               (unsigned long long)w[s][0], (unsigned long long)w[s][1],
+               (unsigned long long)w[s][2]);
+    }
+    for (int s = 0; s < 3; s++) {
+        ASSERT(w[s][0] > 0);
+        ASSERT(w[s][1] * 2 <= w[s][0] * 9);
+        ASSERT(w[s][2] * 2 <= w[s][1] * 9);
+    }
     PASS();
 }
 
@@ -5826,8 +5995,12 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_base_reads_binding_at_class_statement);
     RUN_TEST(pylsp_base_import_not_in_index);
     RUN_TEST(pylsp_class_under_base_without_order_answers_nothing);
+    RUN_TEST(pylsp_base_binding_growth_is_linear);
     RUN_TEST(pylsp_base_binding_unplaced_class_statement);
     RUN_TEST(pylsp_base_binding_skips_type_checking_import);
+    RUN_TEST(pylsp_base_binding_long_class_name);
+    RUN_TEST(pylsp_base_binding_long_decorated_base_name);
+    RUN_TEST(pylsp_typing_long_alias_of_typing);
     RUN_TEST(pylsp_typing_generic_before_generic_alias_is_dropped);
     RUN_TEST(pylsp_typing_generic_before_plain_generic_is_a_stated_limit);
     RUN_TEST(pylsp_typing_generic_before_plain_class_is_kept);

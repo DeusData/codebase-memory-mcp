@@ -290,6 +290,22 @@ uint8_t cbm_py_typing_base_filter(void *arg, const char *type_qn, const char *co
 const char *cbm_py_typing_spelling(const CBMFileResult *r, const char *module_qn,
                                    const char *spelling);
 
+/* One index per file for the two questions above, built once in a pass over
+ * the file's facts, definitions and imports; each question after that is a
+ * hash lookup and a binary search. cbm_py_base_binding and
+ * cbm_py_typing_spelling build one per call (for tests and one-off callers);
+ * the registrations build one per file and ask it. NULL on a failed
+ * allocation (the _ix questions then answer as for a file without facts). */
+typedef struct CBMPyBaseIndex CBMPyBaseIndex;
+CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module_qn);
+void cbm_py_base_index_free(CBMPyBaseIndex *ix);
+CBMPyBaseBinding cbm_py_base_binding_ix(const CBMPyBaseIndex *ix, const CBMDefinition *d,
+                                        const char *bname, const CBMPyNamespaceFact **import);
+const char *cbm_py_typing_spelling_ix(const CBMPyBaseIndex *ix, const char *spelling);
+/* The module-level definitions of `name`, by line (file order on a tie). */
+int cbm_py_base_index_module_defs(const CBMPyBaseIndex *ix, const char *name,
+                                  const CBMDefinition *const **out);
+const char *cbm_py_base_index_module_qn(const CBMPyBaseIndex *ix);
 
 /* Tier 2: pre-built per-language registry (mirrors Go pilot).
  * Filters all_defs to Python entries, builds + finalizes once. */
@@ -335,6 +351,8 @@ extern _Atomic uint64_t cbm_py_submodule_probe_visits;
  * inspected QNs/search comparisons, not sorting or string-length work. */
 extern _Atomic uint64_t cbm_py_module_class_binds;
 extern _Atomic uint64_t cbm_py_module_class_bind_visits;
+/* Counted work of the base-binding rule and typing's spellings. */
+extern _Atomic uint64_t cbm_py_base_binding_visits;
 extern _Atomic uint64_t cbm_py_wildcard_invalidations;
 extern _Atomic uint64_t cbm_py_wildcard_invalidation_visits;
 /* Called for every method lookup the shared member walk answers FOUND:
@@ -349,6 +367,10 @@ extern _Atomic(cbm_py_walk_hit_hook_fn) cbm_py_walk_hit_hook;
 /* -1 disables; zero fails until reset; positive counts down attempts. */
 void cbm_py_test_module_scratch_fail_after(int successful_allocations);
 void cbm_py_test_module_prefix_fail_after(int successful_allocations);
+#define CBM_PY_BASE_VISIT(n)                                                                 \
+    atomic_fetch_add_explicit(&cbm_py_base_binding_visits, (uint64_t)(n), memory_order_relaxed)
+#else
+#define CBM_PY_BASE_VISIT(n) ((void)0)
 #endif
 
 #endif // CBM_LSP_PY_LSP_H
