@@ -712,6 +712,94 @@ TEST(pylsp_base_reads_binding_at_class_statement) {
     PASS();
 }
 
+/* The binding of base `bname` of the `nth` (0-based, source order) module-level
+ * definition named `cls` in `source`; -1 when there is none. */
+static int pyb_binding(const char *source, const char *cls, int nth, const char *bname,
+                       const char **module, const char **member) {
+    CBMFileResult *r = extract_py(source);
+    if (!r) {
+        return -1;
+    }
+    char want[256];
+    snprintf(want, sizeof(want), "%s.%s", r->module_qn ? r->module_qn : "", cls);
+    const CBMDefinition *d = NULL;
+    for (int i = 0; i < r->defs.count && !d; i++) {
+        const CBMDefinition *c = &r->defs.items[i];
+        if (c->qualified_name && strcmp(c->qualified_name, want) == 0 && nth-- == 0) {
+            d = c;
+        }
+    }
+    int b = -1;
+    if (d) {
+        const CBMPyNamespaceFact *imp = NULL;
+        b = (int)cbm_py_base_binding(r, d, r->module_qn, bname, &imp);
+        static char mod_buf[128];
+        static char mem_buf[128];
+        snprintf(mod_buf, sizeof(mod_buf), "%s", imp && imp->module_name ? imp->module_name : "");
+        snprintf(mem_buf, sizeof(mem_buf), "%s", imp && imp->member_name ? imp->member_name : "");
+        if (module) {
+            *module = mod_buf;
+        }
+        if (member) {
+            *member = mem_buf;
+        }
+    }
+    cbm_free_result(r);
+    return b;
+}
+
+/* A class statement the record cannot place (inside a module-level if / try,
+ * or a module-level one whose ordinal an earlier same-named class inside an
+ * `if` shifts) reads the module's own class when that class is the name's
+ * one binding the record sees, and has no identity otherwise. CPython 3.15.2:
+ * InIf and InExcept run Base.run (InIf.__mro__ = InIf, Base, object); the
+ * module-level Plain2 after an `if` holding another Plain2 runs Base.run; Sub
+ * inside an `if` between `from pkg.lib import Base` and a later `class Base`
+ * runs lib.Base.run, which the record cannot order: no identity. */
+TEST(pylsp_base_binding_unplaced_class_statement) {
+    static const char mod[] = "import sys\n\nclass Base:\n    def run(self):\n        return 1\n\n"
+                              "try:\n    import _no_such_module_\nexcept ImportError:\n"
+                              "    class InExcept(Base):\n        pass\n\n"
+                              "if sys.version_info >= (3, 0):\n    class InIf(Base):\n        pass\n";
+    static const char shifted[] = "import sys\n\nif sys.version_info >= (3, 0):\n"
+                                  "    class Plain2:\n        pass\n\n"
+                                  "class Base:\n    def run(self):\n        return 1\n\n"
+                                  "class Plain2(Base):\n    pass\n";
+    static const char other[] = "import sys\n\nfrom pkg.lib import Base\n\n"
+                                "if sys.version_info >= (3, 0):\n    class Sub(Base):\n        pass\n\n"
+                                "class Base:\n    def run(self):\n        return 1\n";
+    ASSERT_EQ(pyb_binding(mod, "InIf", 0, "Base", NULL, NULL), (int)CBM_PY_BASE_OWN_CLASS);
+    ASSERT_EQ(pyb_binding(mod, "InExcept", 0, "Base", NULL, NULL), (int)CBM_PY_BASE_OWN_CLASS);
+    ASSERT_EQ(pyb_binding(shifted, "Plain2", 1, "Base", NULL, NULL), (int)CBM_PY_BASE_OWN_CLASS);
+    ASSERT_EQ(pyb_binding(other, "Sub", 0, "Base", NULL, NULL), (int)CBM_PY_BASE_NONE);
+    PASS();
+}
+
+/* An import under a module-level `if TYPE_CHECKING:` never runs, so it binds
+ * no base. CPython 3.15.2: Sub4 after `class Base` and `if TYPE_CHECKING: from
+ * pkg.x import Base` runs this module's Base.run4; Sub5, with `from pkg.y
+ * import Base` at top level after the module's class and the same name under
+ * TYPE_CHECKING from pkg.x, runs y's: only the TYPE_CHECKING import is
+ * skipped. */
+TEST(pylsp_base_binding_skips_type_checking_import) {
+    static const char tc[] = "from typing import TYPE_CHECKING\n\n"
+                             "class Base:\n    def run4(self):\n        return 1\n\n"
+                             "if TYPE_CHECKING:\n    from pkg.x import Base\n\n"
+                             "class Sub4(Base):\n    pass\n";
+    static const char tc2[] = "from typing import TYPE_CHECKING\n\n"
+                              "class Base:\n    def run4(self):\n        return 1\n\n"
+                              "from pkg.y import Base\n\n"
+                              "if TYPE_CHECKING:\n    from pkg.x import Base\n\n"
+                              "class Sub5(Base):\n    pass\n";
+    ASSERT_EQ(pyb_binding(tc, "Sub4", 0, "Base", NULL, NULL), (int)CBM_PY_BASE_OWN_CLASS);
+    const char *module = NULL;
+    const char *member = NULL;
+    ASSERT_EQ(pyb_binding(tc2, "Sub5", 0, "Base", &module, &member), (int)CBM_PY_BASE_IMPORT);
+    ASSERT_STR_EQ(module, "pkg.y");
+    ASSERT_STR_EQ(member, "Base");
+    PASS();
+}
+
 /* The per-file partner: the imported base is a library no file holds. Its
  * spelling (libext.Transform) is no registered type, so the walk takes it as
  * a SOFT place, never as this module's later Transform: super().as_sql() is
@@ -5694,6 +5782,8 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_super_call);
     RUN_TEST(pylsp_base_reads_binding_at_class_statement);
     RUN_TEST(pylsp_base_import_not_in_index);
+    RUN_TEST(pylsp_base_binding_unplaced_class_statement);
+    RUN_TEST(pylsp_base_binding_skips_type_checking_import);
     RUN_TEST(pylsp_typing_generic_before_generic_alias_is_dropped);
     RUN_TEST(pylsp_typing_generic_before_plain_generic_is_a_stated_limit);
     RUN_TEST(pylsp_typing_generic_before_plain_class_is_kept);

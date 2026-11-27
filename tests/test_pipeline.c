@@ -25751,6 +25751,198 @@ static bool pyo_engine_edge(const char *sig, const char *src_tail, const char *t
     return false;
 }
 
+/* Whether `sig` holds any CALLS edge src_tail -> tgt_tail. */
+static bool pyo_any_edge(const char *sig, const char *src_tail, const char *tgt_tail) {
+    for (const char *line = sig; line && *line;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%.*s", (int)len, line);
+        char *arrow = strstr(buf, " -> ");
+        if (strncmp(buf, "CALLS ", 6) == 0 && arrow) {
+            *arrow = '\0';
+            char *tgt = arrow + 4;
+            char *sp = strchr(tgt, ' ');
+            if (sp) {
+                *sp = '\0';
+            }
+            if (pyo_ends_with(buf, src_tail) && pyo_ends_with(tgt, tgt_tail)) {
+                return true;
+            }
+        }
+        line = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+typedef struct {
+    const char *rel;
+    const char *text;
+} PyoFile;
+
+/* Index `files` (plus `fillers` one-function files for the parallel route)
+ * and return the CALLS / INHERITS signature, malloc'd, or NULL. */
+static char *pyo_index_files(const PyoFile *files, int n, int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_bind_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        write_temp_file(tmp, files[i].rel, files[i].text);
+    }
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.py", i);
+        snprintf(body, sizeof(body), "def filler%d():\n    return %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/bind.db", tmp);
+    char project[256] = "";
+    int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
+    char *sig = rc == 0 ? pyb_signature(db, project) : NULL;
+    th_rmtree(tmp);
+    return sig;
+}
+
+/* A class statement the record cannot place, used from another file. InIf
+ * and InExcept sit inside a module-level if / try beside the module's one
+ * `class Base`: CPython 3.15.2 runs Base.run for both (InIf.__mro__ = InIf,
+ * Base, object), and so does main's graph. other.py's Sub sits in an `if`
+ * between `from pkg.lib import Base` and a later `class Base`: the record
+ * cannot order the two, so the base has no identity, and the call never
+ * reaches the later class (CPython runs lib.Base.run). */
+static const PyoFile pyu_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/lib.py", "class Base:\n    def run(self):\n        return 0\n"},
+    {"pkg/mod.py", "import sys\n\n\nclass Base:\n    def run(self):\n        return 1\n\n\n"
+                   "try:\n    import _no_such_module_\nexcept ImportError:\n"
+                   "    class InExcept(Base):\n        pass\n\n"
+                   "if sys.version_info >= (3, 0):\n    class InIf(Base):\n        pass\n"},
+    {"pkg/other.py", "import sys\n\nfrom pkg.lib import Base\n\n"
+                     "if sys.version_info >= (3, 0):\n    class Sub(Base):\n        pass\n\n\n"
+                     "class Base:\n    def run(self):\n        return 2\n"},
+    {"pkg/user.py", "from pkg.mod import InExcept, InIf\nfrom pkg.other import Sub as OSub\n\n\n"
+                    "def use_if_x():\n    return InIf().run()\n\n\n"
+                    "def use_except_x():\n    return InExcept().run()\n\n\n"
+                    "def use_other_x():\n    return OSub().run()\n"},
+};
+
+static int pyu_run(int fillers) {
+    char *sig = pyo_index_files(pyu_files, 5, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool if_edge = pyo_engine_edge(sig, ".user.use_if_x", ".mod.Base.run");
+    bool except_edge = pyo_engine_edge(sig, ".user.use_except_x", ".mod.Base.run");
+    bool later_class = pyo_any_edge(sig, ".user.use_other_x", ".other.Base.run");
+    if (!if_edge || !except_edge || later_class) {
+        printf("  [unplaced] use_if_x %d use_except_x %d use_other_x->later class %d\n%s",
+               (int)if_edge, (int)except_edge, (int)later_class, sig);
+    }
+    free(sig);
+    ASSERT_TRUE(if_edge);
+    ASSERT_TRUE(except_edge);
+    ASSERT_FALSE(later_class);
+    PASS();
+}
+
+TEST(pipeline_python_base_unplaced_class_statement) {
+    return pyu_run(0);
+}
+
+TEST(pipeline_python_base_unplaced_class_statement_parallel) {
+    return pyu_run(52);
+}
+
+/* A stated limit: an import of the name inside a compound statement is not
+ * seen. `class Base` at module level, then `try: from pkg.fast import Base`
+ * with `class Sub(Base)` in the same block: the record sees one binding of
+ * Base, the module's class, and reads that. CPython 3.15.2 runs fast.Base.run
+ * (Sub.__mro__ = Sub, fast.Base, object) when pkg.fast imports. The answer
+ * is main's: limit.Base.run, never a third target. */
+static const PyoFile pyl_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/fast.py", "class Base:\n    def run(self):\n        return 0\n"},
+    {"pkg/limit.py", "class Base:\n    def run(self):\n        return 1\n\n\n"
+                     "try:\n    from pkg.fast import Base\n\n    class Sub(Base):\n        pass\n"
+                     "except ImportError:\n    pass\n"},
+    {"pkg/user.py", "from pkg.limit import Sub\n\n\ndef use_limit_x():\n    return Sub().run()\n"},
+};
+
+static int pyl_run(int fillers) {
+    char *sig = pyo_index_files(pyl_files, 4, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool mains = pyo_engine_edge(sig, ".user.use_limit_x", ".limit.Base.run");
+    bool fast = pyo_any_edge(sig, ".user.use_limit_x", ".fast.Base.run");
+    if (!mains || fast) {
+        printf("  [limit] limit.Base.run %d fast.Base.run %d\n%s", (int)mains, (int)fast, sig);
+    }
+    free(sig);
+    ASSERT_TRUE(mains);
+    ASSERT_FALSE(fast);
+    PASS();
+}
+
+TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit) {
+    return pyl_run(0);
+}
+
+TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit_parallel) {
+    return pyl_run(52);
+}
+
+/* An import under a module-level `if TYPE_CHECKING:` never runs, so it binds
+ * no base, even with its target in the index. tc.py: `class Base`, then
+ * `if TYPE_CHECKING: from pkg.x import Base`, then `class Sub4(Base)`:
+ * CPython 3.15.2 runs tc.Base.run4. tc2.py adds `from pkg.y import Base` at
+ * top level after the module's class: CPython runs y.Base.run4; only the
+ * TYPE_CHECKING import is skipped, so the base is y's import (the per-file
+ * test pylsp_base_binding_skips_type_checking_import reads it). The cross
+ * route answers an import only through the import map, and the module's own
+ * Base takes that name there, so the base stays unknown: no edge to x's, to
+ * the module's, or (a stated limit) to y's member. */
+static const PyoFile pytc_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/x.py", "class Base:\n    def run4(self):\n        return 0\n"},
+    {"pkg/y.py", "class Base:\n    def run4(self):\n        return 5\n"},
+    {"pkg/tc.py", "from typing import TYPE_CHECKING\n\n\nclass Base:\n    def run4(self):\n"
+                  "        return 1\n\n\nif TYPE_CHECKING:\n    from pkg.x import Base\n\n\n"
+                  "class Sub4(Base):\n    pass\n\n\ndef use_tc():\n    return Sub4().run4()\n"},
+    {"pkg/tc2.py", "from typing import TYPE_CHECKING\n\n\nclass Base:\n    def run4(self):\n"
+                   "        return 2\n\n\nfrom pkg.y import Base\n\nif TYPE_CHECKING:\n"
+                   "    from pkg.x import Base\n\n\nclass Sub5(Base):\n    pass\n\n\n"
+                   "def use_tc2():\n    return Sub5().run4()\n"},
+};
+
+static int pytc_run(int fillers) {
+    char *sig = pyo_index_files(pytc_files, 5, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool own = pyo_engine_edge(sig, ".tc.use_tc", ".tc.Base.run4");
+    bool checker = pyo_any_edge(sig, ".tc.use_tc", ".x.Base.run4");
+    bool y = pyo_engine_edge(sig, ".tc2.use_tc2", ".y.Base.run4");
+    bool checker2 = pyo_any_edge(sig, ".tc2.use_tc2", ".x.Base.run4");
+    bool own2 = pyo_any_edge(sig, ".tc2.use_tc2", ".tc2.Base.run4");
+    if (!own || checker || checker2 || own2) {
+        printf("  [type-checking] tc.Base %d x.Base %d | y.Base %d x.Base %d tc2.Base %d\n%s",
+               (int)own, (int)checker, (int)y, (int)checker2, (int)own2, sig);
+    }
+    free(sig);
+    ASSERT_TRUE(own);
+    ASSERT_FALSE(checker);
+    ASSERT_FALSE(checker2);
+    ASSERT_FALSE(own2);
+    PASS();
+}
+
+TEST(pipeline_python_base_type_checking_import_binds_nothing) {
+    return pytc_run(0);
+}
+
+TEST(pipeline_python_base_type_checking_import_binds_nothing_parallel) {
+    return pytc_run(52);
+}
+
 TEST(pipeline_python_old_codec_surface_not_reused) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_oldcodec_XXXXXX");
@@ -39297,6 +39489,12 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_base_reads_binding_at_class_statement_parallel);
     RUN_TEST(pipeline_python_base_binding_incremental_add_later_class);
     RUN_TEST(pipeline_python_base_binding_incremental_remove_later_class);
+    RUN_TEST(pipeline_python_base_unplaced_class_statement);
+    RUN_TEST(pipeline_python_base_unplaced_class_statement_parallel);
+    RUN_TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit);
+    RUN_TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit_parallel);
+    RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing);
+    RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing_parallel);
     RUN_TEST(pipeline_python_old_codec_surface_not_reused);
     RUN_TEST(pipeline_python_base_import_not_in_index);
     RUN_TEST(pipeline_python_base_import_not_in_index_parallel);

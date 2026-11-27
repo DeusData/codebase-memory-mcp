@@ -6445,7 +6445,84 @@ static bool py_fact_is_class_def(const CBMFileResult *r, const char *module_qn, 
     return false;
 }
 
-/* THE base-binding rule (C5), shared by the per-file registration
+/* Whether import fact `f` comes from a module-level `if TYPE_CHECKING:` block:
+ * a type checker reads it, the interpreter never runs it, so it binds no base.
+ * The facts record that block's imports as ordinary ones; the file's import
+ * list flags them (type_checking_only). A fact matches an import by its local
+ * name and its dotted target; when the same name and target are also imported
+ * where the interpreter runs them, the fact is taken as that run-time one. */
+static bool py_fact_type_checking_only(const CBMFileResult *r, const CBMPyNamespaceFact *f) {
+    if (f->kind != CBM_PY_NS_IMPORT_NAME || !f->local_name || !f->member_name)
+        return false;
+    const char *mod = f->module_name ? f->module_name : "";
+    size_t ml = strlen(mod);
+    size_t nl = strlen(f->member_name);
+    bool checker = false;
+    bool runtime = false;
+    for (int i = 0; i < r->imports.count; i++) {
+        const CBMImport *imp = &r->imports.items[i];
+        const char *path = imp->module_path;
+        if (!imp->local_name || !path || strcmp(imp->local_name, f->local_name) != 0)
+            continue;
+        /* The import's dotted target ends in module.member (a relative
+         * import's leading dots stay in front of it). */
+        size_t pl = strlen(path);
+        size_t want = ml ? ml + 1 + nl : nl;
+        if (pl < want || strcmp(path + pl - nl, f->member_name) != 0 ||
+            (ml && (path[pl - nl - 1] != '.' || strncmp(path + pl - want, mod, ml) != 0)) ||
+            (pl > want && path[pl - want - 1] != '.'))
+            continue;
+        if (imp->type_checking_only)
+            checker = true;
+        else
+            runtime = true;
+    }
+    return checker && !runtime;
+}
+
+/* A class statement the record cannot place: one inside a module-level if /
+ * try / with / for / while / match, which the facts hold as a single unknown
+ * statement without the names it binds (or a module-level one whose ordinal
+ * an earlier same-named definition inside such a statement shifts). Its base
+ * is the module's own class only when that class is the one binding of the
+ * name the record sees: the facts bind the name exactly once at module level,
+ * to that class; no other definition of that qualified name exists anywhere
+ * in the module (a definition inside a compound statement has one); and no
+ * star import or unparsed part may bind it. Otherwise it has no identity. An
+ * import or assignment of the name inside a compound statement is not seen
+ * (a stated limit: the facts would need the names such a statement binds). */
+static CBMPyBaseBinding py_unplaced_binding(const CBMFileResult *r, const char *module_qn,
+                                            const char *bname) {
+    const CBMPyNamespaceFacts *ns = &r->py_namespace;
+    int bindings = 0;
+    int class_at = -1;
+    for (int i = 0; i < ns->count; i++) {
+        const CBMPyNamespaceFact *f = &ns->items[i];
+        if (f->kind == CBM_PY_NS_IMPORT_STAR ||
+            (f->kind == CBM_PY_NS_UNKNOWN && f->reason == CBM_PY_NS_REASON_PARSE))
+            return CBM_PY_BASE_NONE;
+        if (f->kind == CBM_PY_NS_UNKNOWN || f->kind == CBM_PY_NS_ALL_SET ||
+            f->kind == CBM_PY_NS_ALL_APPEND || f->kind == CBM_PY_NS_ALL_UNKNOWN ||
+            f->kind == CBM_PY_NS_ALL_DELETE || !py_fact_binds(f, bname) ||
+            py_fact_type_checking_only(r, f))
+            continue;
+        bindings++;
+        class_at = i;
+    }
+    if (bindings != 1 || !py_fact_is_class_def(r, module_qn, class_at))
+        return CBM_PY_BASE_NONE;
+    size_t scope = cbm_fqn_symbol_scope_len(module_qn);
+    size_t bl = strlen(bname);
+    int defs = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const char *qn = r->defs.items[i].qualified_name;
+        defs += qn && strlen(qn) == scope + 1 + bl && strncmp(qn, module_qn, scope) == 0 &&
+                qn[scope] == '.' && strcmp(qn + scope + 1, bname) == 0;
+    }
+    return defs == 1 ? CBM_PY_BASE_OWN_CLASS : CBM_PY_BASE_NONE;
+}
+
+/* THE base-binding rule, shared by the per-file registration
  * (py_base_spelling) and the cross registry's base resolution
  * (pass_lsp_cross.c, pxc_resolve_base_qn): see py_lsp.h. */
 CBMPyBaseBinding cbm_py_base_binding(const CBMFileResult *r, const CBMDefinition *d,
@@ -6466,7 +6543,7 @@ CBMPyBaseBinding cbm_py_base_binding(const CBMFileResult *r, const CBMDefinition
     bool in_function = false;
     int pos = py_def_fact_pos(r, d, module_qn, &top, &in_function);
     if (pos < 0)
-        return CBM_PY_BASE_NONE; /* the record cannot place the statement */
+        return py_unplaced_binding(r, module_qn, bname);
     const CBMPyNamespaceFact *bound = NULL;
     int bound_at = -1;
     bool unknown = false;
@@ -6489,7 +6566,7 @@ CBMPyBaseBinding cbm_py_base_binding(const CBMFileResult *r, const CBMDefinition
             continue;
         if (!py_fact_binds(f, bname) || f->kind == CBM_PY_NS_ALL_SET ||
             f->kind == CBM_PY_NS_ALL_APPEND || f->kind == CBM_PY_NS_ALL_UNKNOWN ||
-            f->kind == CBM_PY_NS_ALL_DELETE)
+            f->kind == CBM_PY_NS_ALL_DELETE || py_fact_type_checking_only(r, f))
             continue;
         /* The name's last binding so far: a class or function statement, an
          * import, an assignment (a VALUE shadow), a `del`. */
