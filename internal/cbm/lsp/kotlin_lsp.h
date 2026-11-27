@@ -156,6 +156,12 @@ typedef struct KotlinLSPContext {
      * (typed primary-constructor and body properties), so they are found
      * before the extraction-built entries of the same QN (#1555). */
     CBMArena *overlay_index_arena;
+    /* Cross-file only, shared route (NULL otherwise): the run's one Kotlin
+     * cross registry (cbm_kotlin_build_cross_registry) the overlay chains
+     * to. Its name indexes stand in for cross_type_short, cross_field_map
+     * and the sole-definer scan, each answer limited to what the file sees
+     * (registry->visibility). Opaque here (KtCrossShared, kotlin_lsp.c). */
+    const void *cross_shared;
 } KotlinLSPContext;
 
 /* Initialize a KotlinLSPContext for processing one file. */
@@ -219,6 +225,29 @@ void cbm_run_kotlin_lsp_cross(CBMArena *arena, const char *source, int source_le
                               const char *module_qn, CBMLSPDef *defs, int def_count,
                               const char **import_names, const char **import_qns, int import_count,
                               TSTree *cached_tree, CBMResolvedCallArray *out);
+
+/* The run's one Kotlin cross registry: the stdlib and every JVM definition
+ * (Kotlin and Java, the per-file filter's language rule) registered once in
+ * `arena`, each entry with its definition's file module (origin_module),
+ * plus the name indexes the walk reads (unique short type names, top-level
+ * functions by name, each type's properties). Sealed: read-only from here.
+ * A file sees of it what its per-file registry held: the caller hands each
+ * run the file's CBMRegistryVisibility. */
+CBMTypeRegistry *cbm_kotlin_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count);
+
+/* Owners whose properties come from more than one file, over every build so
+ * far (their type entry would show a file another file's properties). */
+uint64_t cbm_kotlin_cross_mixed_owner_fields(void);
+
+/* One file's cross run against that registry (`shared`, or an overlay
+ * chained to it), seeing only what `visibility` admits (NULL: everything). */
+void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source, int source_len,
+                                            const char *module_qn, const CBMTypeRegistry *reg,
+                                            const CBMTypeRegistry *shared,
+                                            const CBMRegistryVisibility *visibility,
+                                            const char **import_names, const char **import_qns,
+                                            int import_count, TSTree *cached_tree,
+                                            CBMResolvedCallArray *out);
 
 /* Register the curated Kotlin stdlib (kotlin.*, kotlin.collections.*, …)
  * into a registry. Implemented in lsp/generated/kotlin_stdlib_data.c. */

@@ -42,7 +42,8 @@
 #include "foundation/platform.h"
 #include "foundation/profile.h"
 #include "foundation/compat_fs.h"
-#include "foundation/compat.h" /* CBM_TLS */
+#include "foundation/compat.h"        /* CBM_TLS */
+#include "foundation/compat_thread.h" /* cbm_mutex_t (the Kotlin reach memo) */
 
 #include <stdio.h>
 #include <stdint.h>
@@ -3767,6 +3768,10 @@ static bool pxc_php_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── Kotlin ── */
 
+/* Kotlin against the run's one Kotlin cross registry, seeing of it what its
+ * per-file filter would have selected (defined with the filter below). */
+static bool pxc_kotlin_run_registry(const pxc_file_t *f, pxc_walk_t *w);
+
 static bool pxc_kotlin_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_kotlin_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
                              w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
@@ -3900,10 +3905,13 @@ static const pxc_engine_t pxc_engines[] = {
     {.name = "php", .langs = {CBM_LANG_PHP}, .lang_count = 1, .run_one = pxc_php_run_defs},
     /* Kotlin reads the declared-type step's identities (type_scope.c) the JVM
      * way: its import map from its own import rows over the run's package
-     * table, the other modules of its package open. */
+     * table, the other modules of its package open. One registry per run
+     * (the JVM definitions), each file seeing what its filter selects. */
     {.name = "kotlin",
      .langs = {CBM_LANG_KOTLIN},
      .lang_count = 1,
+     .build_registry = cbm_kotlin_build_cross_registry,
+     .run_with_registry = pxc_kotlin_run_registry,
      .run_one = pxc_kotlin_run_defs,
      .wants_identities = true,
      .scope_imports_from_rows = true,
@@ -4627,11 +4635,113 @@ typedef struct {
     int *indices; /* malloc'd; indices into the caller's all_defs[] */
 } pxc_module_entry_t;
 
+/* Module entries by pointer (open addressing; key 0 = empty): a set, or with
+ * `vals` a map to an object. */
+typedef struct {
+    uintptr_t *keys;
+    void **vals; /* NULL for a set */
+    size_t cap;  /* a power of two, or 0 */
+    size_t count;
+} pxc_entry_map_t;
+
 struct CBMModuleDefIndex {
     CBMHashTable *ht;           /* module_qn → pxc_module_entry_t* */
     CBMHashTable *namespace_ht; /* declared package/namespace → pxc_module_entry_t* */
     int def_count;              /* total entries in the all_defs[] array */
+    /* Kotlin's shared registry: what the identities of an entry's definitions
+     * reach (a set of entries), per seed entry, computed once under the lock
+     * (pxc_kt_reach_of). */
+    cbm_mutex_t kt_reach_lock;
+    pxc_entry_map_t kt_reach;
 };
+
+static size_t pxc_entry_slot(uintptr_t key, size_t cap) {
+    uint64_t h = (uint64_t)(key >> 3) * 0x9E3779B97F4A7C15ULL;
+    return (size_t)(h >> 17) & (cap - 1);
+}
+
+/* The slot of `e`, or of the empty slot where it would go (cap > 0). */
+static size_t pxc_entry_map_probe(const pxc_entry_map_t *m, uintptr_t key) {
+    size_t s = pxc_entry_slot(key, m->cap);
+    while (m->keys[s] && m->keys[s] != key) {
+        s = (s + 1) & (m->cap - 1);
+    }
+    return s;
+}
+
+static bool pxc_entry_map_has(const pxc_entry_map_t *m, const void *e) {
+    return e && m->cap && m->keys[pxc_entry_map_probe(m, (uintptr_t)e)] == (uintptr_t)e;
+}
+
+static void *pxc_entry_map_get(const pxc_entry_map_t *m, const void *e) {
+    if (!e || !m->cap || !m->vals) {
+        return NULL;
+    }
+    size_t s = pxc_entry_map_probe(m, (uintptr_t)e);
+    return m->keys[s] == (uintptr_t)e ? m->vals[s] : NULL;
+}
+
+static bool pxc_entry_map_grow(pxc_entry_map_t *m, bool with_vals) {
+    size_t cap = m->cap ? m->cap * 2 : 16;
+    uintptr_t *keys = (uintptr_t *)cbm_calloc(CBM_MEM_CLASS_RESOLVE, cap * sizeof(*keys));
+    void **vals = NULL;
+    if (with_vals) {
+        vals = (void **)cbm_calloc(CBM_MEM_CLASS_RESOLVE, cap * sizeof(*vals));
+    }
+    if (!keys || (with_vals && !vals)) {
+        cbm_free(CBM_MEM_CLASS_RESOLVE, keys);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, vals);
+        return false;
+    }
+    pxc_entry_map_t grown = {.keys = keys, .vals = vals, .cap = cap, .count = m->count};
+    for (size_t i = 0; i < m->cap; i++) {
+        if (m->keys[i]) {
+            size_t s = pxc_entry_map_probe(&grown, m->keys[i]);
+            keys[s] = m->keys[i];
+            if (vals) {
+                vals[s] = m->vals[i];
+            }
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_RESOLVE, m->keys);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, m->vals);
+    *m = grown;
+    return true;
+}
+
+/* Adds `e` (with `val` in a map); false only when memory runs out. */
+static bool pxc_entry_map_put(pxc_entry_map_t *m, const void *e, void *val, bool with_vals) {
+    if ((m->count + 1) * 2 > m->cap && !pxc_entry_map_grow(m, with_vals)) {
+        return false;
+    }
+    size_t s = pxc_entry_map_probe(m, (uintptr_t)e);
+    if (!m->keys[s]) {
+        m->keys[s] = (uintptr_t)e;
+        m->count++;
+    }
+    if (with_vals) {
+        m->vals[s] = val;
+    }
+    return true;
+}
+
+static void pxc_entry_map_free(pxc_entry_map_t *m) {
+    cbm_free(CBM_MEM_CLASS_RESOLVE, m->keys);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, m->vals);
+    memset(m, 0, sizeof(*m));
+}
+
+static void pxc_kt_reach_free(CBMModuleDefIndex *idx) {
+    pxc_entry_map_t *memo = &idx->kt_reach;
+    for (size_t i = 0; i < memo->cap; i++) {
+        if (memo->keys[i] && memo->vals[i]) {
+            pxc_entry_map_t *set = (pxc_entry_map_t *)memo->vals[i];
+            pxc_entry_map_free(set);
+            cbm_free(CBM_MEM_CLASS_RESOLVE, set);
+        }
+    }
+    pxc_entry_map_free(memo);
+}
 
 /* cbm_ht_foreach callback: free each pxc_module_entry_t. */
 static void pxc_module_entry_free_cb(const char *key, void *value, void *userdata) {
@@ -4872,6 +4982,7 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
     }
     idx->ht = ht;
     idx->namespace_ht = namespace_ht;
+    cbm_mutex_init(&idx->kt_reach_lock);
     idx->def_count = def_count;
     return idx;
 }
@@ -4895,6 +5006,12 @@ void cbm_pxc_free_module_def_index(CBMModuleDefIndex *idx) {
         }
         cbm_log_info("java.unseen", "project", n[0], "closure", n[1], "external", n[2], "unknown",
                      n[3], "project_package", n[4]);
+        /* Kotlin's shared registry: owners whose properties come from more
+         * than one file, so their type entry shows each file all of them. */
+        char mixed[CBM_SZ_32];
+        uint64_t mixed_owners = cbm_kotlin_cross_mixed_owner_fields();
+        snprintf(mixed, sizeof(mixed), "%llu", (unsigned long long)mixed_owners);
+        cbm_log_info("kotlin.cross", "mixed_owner_fields", mixed);
     }
     if (!idx) {
         return;
@@ -4907,6 +5024,8 @@ void cbm_pxc_free_module_def_index(CBMModuleDefIndex *idx) {
         cbm_ht_foreach(idx->namespace_ht, pxc_module_entry_free_cb, NULL);
         cbm_ht_free(idx->namespace_ht);
     }
+    pxc_kt_reach_free(idx);
+    cbm_mutex_destroy(&idx->kt_reach_lock);
     free(idx);
 }
 
@@ -5140,6 +5259,236 @@ static void pxc_mark_reached_targets(const CBMModuleDefIndex *idx, bool *selecte
     cbm_free(CBM_MEM_CLASS_EXTRACT, work);
     cbm_free(CBM_MEM_CLASS_EXTRACT, queued);
     cbm_free(CBM_MEM_CLASS_EXTRACT, entry_done);
+}
+
+/* ── Kotlin: one shared registry, each file's view of it ──────────
+ *
+ * A Kotlin file's per-file registry held the JVM definitions its filter
+ * selected (cbm_pxc_filter_defs_for_file): its own module, the entries its
+ * imports name, its package, and what the identities of those definitions
+ * reach. The shared registry holds every JVM definition once; a file's view
+ * admits an entry exactly when its module is one of those. The reach of a
+ * seed entry (a module or a package) is computed once per run and kept. */
+
+/* The entries the identities of `seed`'s definitions reach, transitively
+ * (pxc_mark_reached_targets' walk, for one seed); NULL when memory runs out. */
+static pxc_entry_map_t *pxc_kt_reach_compute(const CBMModuleDefIndex *idx,
+                                             const CBMLSPDef *all_defs,
+                                             const pxc_module_entry_t *seed) {
+    pxc_entry_map_t *set = (pxc_entry_map_t *)cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*set));
+    if (!set) {
+        return NULL;
+    }
+    const pxc_module_entry_t **work = NULL;
+    size_t n = 0;
+    size_t cap = 0;
+    bool ok = true;
+    for (const pxc_module_entry_t *cur = seed; cur && ok;) {
+        PXC_REACH_WORK(cur->count);
+        for (int j = 0; j < cur->count && ok; j++) {
+            const CBMLSPDef *d = &all_defs[cur->indices[j]];
+            if (!pxc_is_jvm_lang(d->lang) || !pxc_def_reaches(d)) {
+                continue;
+            }
+            for (const char *p = d->type_scope; p && *p;) {
+                const char *eq = strchr(p, '=');
+                if (!eq) {
+                    break;
+                }
+                const char *bar = strchr(eq, '|');
+                size_t qn_len = bar ? (size_t)(bar - eq - 1) : strlen(eq + 1);
+                PXC_REACH_WORK(1);
+                const pxc_module_entry_t *e =
+                    pxc_module_of_qn(idx, eq + 1, qn_len, CBM_LANG_KOTLIN);
+                if (e && e != seed && !pxc_entry_map_has(set, e)) {
+                    if (!pxc_entry_map_put(set, e, NULL, false)) {
+                        ok = false;
+                        break;
+                    }
+                    if (n == cap) {
+                        size_t ncap = cap ? cap * 2 : 16;
+                        const pxc_module_entry_t **grown = (const pxc_module_entry_t **)cbm_realloc(
+                            CBM_MEM_CLASS_RESOLVE, (void *)work, ncap * sizeof(*work));
+                        if (!grown) {
+                            ok = false;
+                            break;
+                        }
+                        work = grown;
+                        cap = ncap;
+                    }
+                    work[n++] = e;
+                }
+                p = bar ? bar + 1 : eq + 1 + qn_len;
+            }
+        }
+        cur = n > 0 ? work[--n] : NULL;
+    }
+    cbm_free(CBM_MEM_CLASS_RESOLVE, (void *)work);
+    if (!ok) {
+        pxc_entry_map_free(set);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, set);
+        return NULL;
+    }
+    return set;
+}
+
+/* The reach of `seed`, computed on first use and kept for the run. */
+static const pxc_entry_map_t *pxc_kt_reach_of(const CBMModuleDefIndex *cidx,
+                                              const CBMLSPDef *all_defs,
+                                              const pxc_module_entry_t *seed) {
+    if (!seed) {
+        return NULL;
+    }
+    CBMModuleDefIndex *idx = (CBMModuleDefIndex *)cidx; /* the memo is mutable */
+    cbm_mutex_lock(&idx->kt_reach_lock);
+    pxc_entry_map_t *set = (pxc_entry_map_t *)pxc_entry_map_get(&idx->kt_reach, seed);
+    if (!set) {
+        set = pxc_kt_reach_compute(idx, all_defs, seed);
+        if (set && !pxc_entry_map_put(&idx->kt_reach, seed, set, true)) {
+            pxc_entry_map_free(set);
+            cbm_free(CBM_MEM_CLASS_RESOLVE, set);
+            set = NULL;
+        }
+    }
+    cbm_mutex_unlock(&idx->kt_reach_lock);
+    return set;
+}
+
+/* The entry an import selects (pxc_mark_import_defs, JVM): the longest module
+ * prefix of the import, else the longest package prefix. */
+static const pxc_module_entry_t *pxc_kt_import_entry(const CBMModuleDefIndex *idx,
+                                                     const char *import_qn, CBMArena *scratch) {
+    if (!idx->ht || !import_qn || !import_qn[0]) {
+        return NULL;
+    }
+    char *candidate = cbm_arena_strdup(scratch, import_qn);
+    if (!candidate) {
+        return NULL;
+    }
+    for (;;) {
+        const pxc_module_entry_t *e = (const pxc_module_entry_t *)cbm_ht_get(idx->ht, candidate);
+        if (e) {
+            return e;
+        }
+        char *dot = strrchr(candidate, '.');
+        if (!dot) {
+            break;
+        }
+        *dot = '\0';
+    }
+    if (!idx->namespace_ht) {
+        return NULL;
+    }
+    strcpy(candidate, import_qn);
+    for (;;) {
+        const pxc_module_entry_t *e = (const pxc_module_entry_t *)cbm_ht_get(
+            idx->namespace_ht, pxc_namespace_index_key(candidate));
+        if (e) {
+            return e;
+        }
+        char *dot = strrchr(candidate, '.');
+        if (!dot) {
+            break;
+        }
+        *dot = '\0';
+    }
+    return NULL;
+}
+
+typedef struct {
+    const CBMModuleDefIndex *idx;
+    const CBMLSPDef *all_defs;
+    const pxc_module_entry_t *own;     /* the file's module */
+    const pxc_module_entry_t *package; /* the file's package */
+    const pxc_module_entry_t **imports;
+    int import_count;
+    const pxc_entry_map_t **reach; /* of own, package and each import */
+    int reach_count;
+} pxc_kt_view_t;
+
+/* CBMRegistryVisibility.visible: whether the file's filter selects the
+ * definitions of `module`. */
+static bool pxc_kt_view_visible(const void *ud, const char *module) {
+    const pxc_kt_view_t *v = (const pxc_kt_view_t *)ud;
+    const pxc_module_entry_t *e = (const pxc_module_entry_t *)cbm_ht_get(v->idx->ht, module);
+    if (!e || e->count <= 0) {
+        return false;
+    }
+    if (e == v->own) {
+        return true;
+    }
+    const pxc_module_entry_t *pkg =
+        v->idx->namespace_ht
+            ? (const pxc_module_entry_t *)cbm_ht_get(
+                  v->idx->namespace_ht,
+                  pxc_namespace_index_key(v->all_defs[e->indices[0]].namespace_name))
+            : NULL;
+    if (pkg && pkg == v->package) {
+        return true;
+    }
+    for (int i = 0; i < v->import_count; i++) {
+        if (v->imports[i] == e || (pkg && v->imports[i] == pkg)) {
+            return true;
+        }
+    }
+    for (int i = 0; i < v->reach_count; i++) {
+        if (pxc_entry_map_has(v->reach[i], e) || pxc_entry_map_has(v->reach[i], pkg)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool pxc_kotlin_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    pxc_kt_view_t view;
+    memset(&view, 0, sizeof(view));
+    CBMRegistryVisibility vis = {.visible = pxc_kt_view_visible, .ud = &view};
+    const CBMRegistryVisibility *visp = NULL;
+    const CBMModuleDefIndex *idx = f->module_def_index;
+    if (idx && idx->ht && f->all_defs) {
+        int k = f->imp_count > 0 ? f->imp_count : 0;
+        view.idx = idx;
+        view.all_defs = f->all_defs;
+        if (f->module_qn) {
+            view.own = (const pxc_module_entry_t *)cbm_ht_get(idx->ht, f->module_qn);
+        }
+        if (idx->namespace_ht) {
+            const char *key = pxc_namespace_index_key(f->result->namespace_name);
+            view.package = (const pxc_module_entry_t *)cbm_ht_get(idx->namespace_ht, key);
+        }
+        size_t imports_size = (size_t)(k + 1) * sizeof(*view.imports);
+        size_t reach_size = (size_t)(k + 2) * sizeof(*view.reach);
+        view.imports = (const pxc_module_entry_t **)cbm_arena_alloc(w->scratch, imports_size);
+        view.reach = (const pxc_entry_map_t **)cbm_arena_alloc(w->scratch, reach_size);
+        if (!view.imports || !view.reach) {
+            return false; /* no view, no answer: never the whole registry */
+        }
+        for (int i = 0; i < k; i++) {
+            const pxc_module_entry_t *e =
+                f->imp_vals ? pxc_kt_import_entry(idx, f->imp_vals[i], w->scratch) : NULL;
+            if (e) {
+                view.imports[view.import_count++] = e;
+            }
+        }
+        const pxc_module_entry_t *seeds[2] = {view.own, view.package};
+        for (int i = 0; i < 2; i++) {
+            const pxc_entry_map_t *r = pxc_kt_reach_of(idx, f->all_defs, seeds[i]);
+            if (r) {
+                view.reach[view.reach_count++] = r;
+            }
+        }
+        for (int i = 0; i < view.import_count; i++) {
+            const pxc_entry_map_t *r = pxc_kt_reach_of(idx, f->all_defs, view.imports[i]);
+            if (r) {
+                view.reach[view.reach_count++] = r;
+            }
+        }
+        visp = &vis;
+    }
+    cbm_run_kotlin_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn,
+                                           w->reg, w->shared, visp, f->imp_keys, f->imp_vals,
+                                           f->imp_count, f->result->cached_tree, w->out);
+    return true;
 }
 
 CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef *all_defs,

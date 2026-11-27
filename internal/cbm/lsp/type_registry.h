@@ -48,6 +48,10 @@ typedef struct {
     /* Callable identity (#2061): this overload's signature suffix; its graph
      * QN is qualified_name + sig. NULL = none (always, until enabled). */
     const char *sig;
+    /* The file module of the definition this entry was registered from, in a
+     * registry that serves many files (CBMRegistryVisibility). NULL = visible
+     * to every file (builtins, seeds, the calling file's own overlay). */
+    const char *origin_module;
 } CBMRegisteredFunc;
 
 // Registered type with fields and method names.
@@ -90,7 +94,21 @@ typedef struct {
     // Renames the type applies to its mixins' members (PHP `insteadof` / `as`).
     const struct CBMMemberRename *renames;
     int rename_count;
+    // The definition's file module in a registry that serves many files
+    // (CBMRegistryVisibility); NULL = visible to every file.
+    const char *origin_module;
 } CBMRegisteredType;
+
+/* What one file may see of a registry that serves many (Kotlin's shared cross
+ * registry): `visible(ud, module)` answers for an entry's origin_module. Set
+ * on the head of a lookup chain (the file's own overlay); every exact lookup
+ * through that head (cbm_registry_lookup_type / _func / _method and what is
+ * built on them) skips an entry it rejects and goes on to the next entry of
+ * the same name, as if the rejected one were not registered. */
+typedef struct CBMRegistryVisibility {
+    bool (*visible)(const void *ud, const char *origin_module);
+    const void *ud;
+} CBMRegistryVisibility;
 
 /* One entry of a type's ancestry (16 bytes). type_qn is the registered type's
  * qualified name when state is KNOWN, else the spelling as written. */
@@ -205,6 +223,9 @@ typedef struct CBMTypeRegistry {
      * AST-refined types) chains to a shared, immutable base registry
      * (stdlib + all project defs) built once. NULL = no chaining. */
     const struct CBMTypeRegistry *fallback;
+    /* What the file looking up through this registry may see of the chain
+     * (CBMRegistryVisibility); read on the head only. NULL = everything. */
+    const struct CBMRegistryVisibility *visibility;
 
     // Hash indexes (built lazily by cbm_registry_finalize, NULL until then).
     // Lookups fall back to linear scan when these are NULL.

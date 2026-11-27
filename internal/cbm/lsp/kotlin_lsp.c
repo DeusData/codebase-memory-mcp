@@ -40,6 +40,7 @@
 /* CBMHashTable — cross-registry field bucketing. Relative path: the LSP
  * amalgamation compiles with -Iinternal/cbm only, not -Isrc. */
 #include "../../../src/foundation/hash_table.h"
+#include "../../../src/foundation/mem_core.h"
 
 /* Growable field list for one receiver type, bucketed per cross-registry call
  * (see cbm_kotlin_register_lsp_defs). qns carries each field's REAL def QN --
@@ -49,11 +50,42 @@ typedef struct {
     const char **names;
     const CBMType **types;
     const char **qns;
+    const char **modules; /* each property's file module (the shared registry's visibility) */
     int count;
     int cap;
 } KtCrossFieldList;
+
+/* One name of a shared-registry index: the name, the entry's QN and the file
+ * module it was registered from (NULL: the stdlib, visible to every file). */
+typedef struct {
+    const char *name;
+    const char *qn;
+    const char *module;
+} KtCrossName;
+
+/* A type's properties, keyed by the owner's QN (each with its module). */
+typedef struct {
+    const char *owner;
+    const KtCrossFieldList *fields;
+} KtCrossOwnerFields;
+
+/* The run's one Kotlin cross registry (cbm_kotlin_build_cross_registry). The
+ * registry comes first: the engine table hands this out as a CBMTypeRegistry.
+ * The indexes are sorted by name (owner) for a binary search, in the arena
+ * of the registry. */
+typedef struct {
+    CBMTypeRegistry reg;
+    const KtCrossName *types; /* Class / Interface / Enum / Type definitions */
+    int type_count;
+    const KtCrossName *funs; /* top-level functions (no receiver) of reg, stdlib included */
+    int fun_count;
+    const KtCrossOwnerFields *fields;
+    int field_count;
+} KtCrossShared;
 #include <ctype.h>
 #include <stdarg.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1024,6 +1056,74 @@ static int kt_import_next(const KotlinLSPContext *ctx, const char *name, int row
     return cbm_name_rows_next(&ctx->import_rows, ctx->import_locals, ctx->import_count, name, row);
 }
 
+/* ── The shared cross registry's name indexes, seen from one file ── */
+
+/* Whether the calling file sees an entry registered from `module` (the
+ * visibility of the registry head the walk looks up through). */
+static bool kt_shared_visible(const KotlinLSPContext *ctx, const char *module) {
+    const CBMRegistryVisibility *vis = ctx->registry ? ctx->registry->visibility : NULL;
+    return !module || !vis || !vis->visible || vis->visible(vis->ud, module);
+}
+
+/* The first row of `name` in a name-sorted index, or `count`. */
+static int kt_names_first(const KtCrossName *rows, int count, const char *name) {
+    int lo = 0;
+    int hi = count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        CBM_LSP_WORK(1);
+        if (strcmp(rows[mid].name, name) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/* The one QN the file sees under a short type name: what the per-file run's
+ * table (cross_type_short) held for the file's defs, with "" (two QNs) as
+ * NULL. */
+static const char *kt_shared_unique_type(const KotlinLSPContext *ctx, const char *name) {
+    const KtCrossShared *s = (const KtCrossShared *)ctx->cross_shared;
+    const char *only = NULL;
+    for (int i = kt_names_first(s->types, s->type_count, name);
+         i < s->type_count && strcmp(s->types[i].name, name) == 0; i++) {
+        CBM_LSP_WORK(1);
+        if (!kt_shared_visible(ctx, s->types[i].module)) {
+            continue;
+        }
+        if (!only) {
+            only = s->types[i].qn;
+        } else if (strcmp(only, s->types[i].qn) != 0) {
+            return NULL;
+        }
+    }
+    return only;
+}
+
+/* The properties registered for `owner` (NULL: none); each one's module is in
+ * fields->modules, for the caller's visibility test. */
+static const KtCrossFieldList *kt_shared_fields(const KotlinLSPContext *ctx, const char *owner) {
+    const KtCrossShared *s = (const KtCrossShared *)ctx->cross_shared;
+    int lo = 0;
+    int hi = s->field_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        CBM_LSP_WORK(1);
+        int cmp = strcmp(s->fields[mid].owner, owner);
+        if (cmp == 0) {
+            return s->fields[mid].fields;
+        }
+        if (cmp < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return NULL;
+}
+
 const char *kotlin_resolve_class_name(KotlinLSPContext *ctx, const char *name) {
     if (!ctx || !name || !*name) {
         return NULL;
@@ -1086,8 +1186,14 @@ const char *kotlin_resolve_class_name(KotlinLSPContext *ctx, const char *name) {
      * name wins over the blind same-package guess below, which composes
      * <this file's module>.<name> and so can never name a type defined in
      * another file without an import. Hash lookup, no scan; an ambiguous
-     * short name resolves nothing here (fail closed) and falls through. */
-    if (ctx->cross_type_short) {
+     * short name resolves nothing here (fail closed) and falls through. On
+     * the shared registry the name is unique over what the file sees. */
+    if (ctx->cross_shared) {
+        const char *qn = kt_shared_unique_type(ctx, name);
+        if (qn) {
+            return qn;
+        }
+    } else if (ctx->cross_type_short) {
         const char *qn =
             (const char *)cbm_ht_get((const CBMHashTable *)ctx->cross_type_short, name);
         if (qn && qn[0]) {
@@ -1184,7 +1290,22 @@ const char *kotlin_resolve_function_name(KotlinLSPContext *ctx, const char *name
     {
         const char *only_qn = NULL;
         int matches = 0;
+        const KtCrossShared *shared = (const KtCrossShared *)ctx->cross_shared;
         for (const CBMTypeRegistry *r = ctx->registry; r && matches < 2; r = r->fallback) {
+            if (shared && r == &shared->reg) {
+                /* The shared registry's top-level functions by name, each
+                 * one the file sees a candidate (no scan of the project). */
+                for (int i = kt_names_first(shared->funs, shared->fun_count, name);
+                     i < shared->fun_count && matches < 2 && strcmp(shared->funs[i].name, name) == 0;
+                     i++) {
+                    if (kt_shared_visible(ctx, shared->funs[i].module) &&
+                        !(only_qn && strcmp(only_qn, shared->funs[i].qn) == 0)) {
+                        only_qn = shared->funs[i].qn;
+                        matches++;
+                    }
+                }
+                continue;
+            }
             for (int i = 0; r->funcs && i < r->func_count && matches < 2; i++) {
                 const CBMRegisteredFunc *f = &r->funcs[i];
                 if (!f->qualified_name || !f->short_name) {
@@ -3407,11 +3528,14 @@ static const CBMType *kt_eval_navigation_expression_type_at(KotlinLSPContext *ct
                  * the composed <class>.<member> form would name a node that
                  * does not exist and the join would drop the edge. */
                 const char *prop_qn = NULL;
-                if (ctx->cross_field_map) {
-                    const KtCrossFieldList *fl = (const KtCrossFieldList *)cbm_ht_get(
-                        (const CBMHashTable *)ctx->cross_field_map, recv_qn);
+                if (ctx->cross_field_map || ctx->cross_shared) {
+                    const KtCrossFieldList *fl =
+                        ctx->cross_shared ? kt_shared_fields(ctx, recv_qn)
+                                          : (const KtCrossFieldList *)cbm_ht_get(
+                                                (const CBMHashTable *)ctx->cross_field_map, recv_qn);
                     for (int fi = 0; fl && fi < fl->count; fi++) {
-                        if (fl->names[fi] && strcmp(fl->names[fi], member_text) == 0) {
+                        if (fl->names[fi] && strcmp(fl->names[fi], member_text) == 0 &&
+                            kt_shared_visible(ctx, fl->modules ? fl->modules[fi] : NULL)) {
                             prop_qn = fl->qns[fi];
                             break;
                         }
@@ -5468,6 +5592,7 @@ static void kt_register_cross_def(CBMTypeRegistry *reg, CBMArena *arena, const C
         memset(&rt, 0, sizeof(rt));
         rt.qualified_name = d->qualified_name;
         rt.short_name = d->short_name;
+        rt.origin_module = d->def_module_qn;
         rt.is_interface = (strcmp(d->label, "Interface") == 0) || d->is_interface;
         if (field_map) {
             const KtCrossFieldList *fl =
@@ -5522,6 +5647,7 @@ static void kt_register_cross_def(CBMTypeRegistry *reg, CBMArena *arena, const C
          * (set) — the sole-definer fallback only matches top-level funs. */
         rf.receiver_type = d->receiver_type;
         rf.signature = kt_cross_func_sig_with_return(arena, d);
+        rf.origin_module = d->def_module_qn;
         cbm_registry_add_func(reg, rf);
     }
 }
@@ -5561,17 +5687,21 @@ void cbm_kotlin_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, const C
                     (const CBMType **)cbm_arena_alloc(arena, (size_t)new_cap * sizeof(*nt));
                 const char **nq =
                     (const char **)cbm_arena_alloc(arena, (size_t)new_cap * sizeof(*nq));
-                if (!nn || !nt || !nq) {
+                const char **nm =
+                    (const char **)cbm_arena_alloc(arena, (size_t)new_cap * sizeof(*nm));
+                if (!nn || !nt || !nq || !nm) {
                     continue;
                 }
                 if (fl->count > 0) {
                     memcpy(nn, fl->names, (size_t)fl->count * sizeof(*nn));
                     memcpy(nt, fl->types, (size_t)fl->count * sizeof(*nt));
                     memcpy(nq, fl->qns, (size_t)fl->count * sizeof(*nq));
+                    memcpy(nm, fl->modules, (size_t)fl->count * sizeof(*nm));
                 }
                 fl->names = nn;
                 fl->types = nt;
                 fl->qns = nq;
+                fl->modules = nm;
                 fl->cap = new_cap;
             }
             const CBMType *ft =
@@ -5582,10 +5712,12 @@ void cbm_kotlin_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, const C
              * kotlin_lookup_property_type's presence gate. */
             fl->types[fl->count] = ft ? ft : cbm_type_named(arena, "kotlin.Any");
             fl->qns[fl->count] = d->qualified_name;
+            fl->modules[fl->count] = d->def_module_qn;
             fl->count++;
             fl->names[fl->count] = NULL;
             fl->types[fl->count] = NULL;
             fl->qns[fl->count] = NULL;
+            fl->modules[fl->count] = NULL;
         }
     }
     for (int i = 0; i < def_count; i++) {
@@ -5723,6 +5855,237 @@ void cbm_run_kotlin_lsp_cross(CBMArena *arena, const char *source, int source_le
     cbm_ht_free(type_short);
     cbm_ht_free(cross_field_map);
 
+    if (owns_tree) {
+        ts_tree_delete(tree);
+    }
+}
+
+/* ── The run's one Kotlin cross registry ── */
+
+static int kt_cross_name_cmp(const void *a, const void *b) {
+    const KtCrossName *x = (const KtCrossName *)a;
+    const KtCrossName *y = (const KtCrossName *)b;
+    return strcmp(x->name, y->name);
+}
+
+static int kt_cross_owner_cmp(const void *a, const void *b) {
+    return strcmp(((const KtCrossOwnerFields *)a)->owner, ((const KtCrossOwnerFields *)b)->owner);
+}
+
+typedef struct {
+    KtCrossOwnerFields *rows;
+    int count;
+    int cap;
+} KtCrossOwnerCollect;
+
+static void kt_collect_owner(const char *key, void *value, void *userdata) {
+    KtCrossOwnerCollect *c = (KtCrossOwnerCollect *)userdata;
+    if (c->count < c->cap && key && value) {
+        c->rows[c->count].owner = key;
+        c->rows[c->count].fields = (const KtCrossFieldList *)value;
+        c->count++;
+    }
+}
+
+static bool kt_is_type_label(const char *label) {
+    return label && (strcmp(label, "Class") == 0 || strcmp(label, "Interface") == 0 ||
+                     strcmp(label, "Enum") == 0 || strcmp(label, "Type") == 0);
+}
+
+static _Atomic uint64_t g_kt_mixed_owner_fields;
+
+/* pass_lsp_cross.c: per-file registry work of a shared-registry walk. */
+extern void cbm_pxc_count_perfile_defs(uint64_t defs);
+
+uint64_t cbm_kotlin_cross_mixed_owner_fields(void) {
+    return atomic_load_explicit(&g_kt_mixed_owner_fields, memory_order_relaxed);
+}
+
+CBMTypeRegistry *cbm_kotlin_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
+    if (!arena) {
+        return NULL;
+    }
+    /* A run without Kotlin definitions builds none (a Java project would pay
+     * for registering every Java definition); a Kotlin file of such a run
+     * takes the per-file path, which sees the same definitions. */
+    bool any_kotlin = false;
+    for (int i = 0; i < def_count && !any_kotlin; i++) {
+        any_kotlin = defs[i].lang == CBM_LANG_KOTLIN;
+    }
+    if (!any_kotlin) {
+        return NULL;
+    }
+    KtCrossShared *s = (KtCrossShared *)cbm_arena_alloc(arena, sizeof(*s));
+    if (!s) {
+        return NULL;
+    }
+    memset(s, 0, sizeof(*s));
+    cbm_registry_init(&s->reg, arena);
+    cbm_kotlin_stdlib_register(&s->reg, arena);
+
+    /* The JVM definitions, in order: what a Kotlin file's per-file filter can
+     * select from (pxc_def_lang_matches). */
+    int jvm_count = 0;
+    CBMLSPDef *jvm = NULL;
+    if (def_count > 0) {
+        jvm = (CBMLSPDef *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)def_count * sizeof(*jvm));
+    }
+    for (int i = 0; jvm && i < def_count; i++) {
+        if (defs[i].lang == CBM_LANG_KOTLIN || defs[i].lang == CBM_LANG_JAVA) {
+            jvm[jvm_count++] = defs[i];
+        }
+    }
+    CBMHashTable *field_map = NULL;
+    cbm_kotlin_register_lsp_defs(arena, &s->reg, jvm, jvm_count, &field_map);
+
+    /* Short type names, from the definitions (as cross_type_short was). */
+    int nt = 0;
+    for (int i = 0; i < jvm_count; i++) {
+        nt += jvm[i].qualified_name && jvm[i].short_name && kt_is_type_label(jvm[i].label);
+    }
+    KtCrossName *types = nt > 0 ? (KtCrossName *)cbm_arena_alloc(arena, (size_t)nt * sizeof(*types))
+                                : NULL;
+    int ti = 0;
+    for (int i = 0; types && i < jvm_count; i++) {
+        const CBMLSPDef *d = &jvm[i];
+        if (d->qualified_name && d->short_name && kt_is_type_label(d->label)) {
+            types[ti++] = (KtCrossName){d->short_name, d->qualified_name, d->def_module_qn};
+        }
+    }
+    if (types) {
+        qsort(types, (size_t)ti, sizeof(*types), kt_cross_name_cmp);
+    }
+    s->types = types;
+    s->type_count = types ? ti : 0;
+
+    /* Top-level functions of the registry (the sole-definer candidates). */
+    int nf = 0;
+    for (int i = 0; i < s->reg.func_count; i++) {
+        const CBMRegisteredFunc *f = &s->reg.funcs[i];
+        nf += f->qualified_name && f->short_name && !f->receiver_type;
+    }
+    KtCrossName *funs =
+        nf > 0 ? (KtCrossName *)cbm_arena_alloc(arena, (size_t)nf * sizeof(*funs)) : NULL;
+    int fi = 0;
+    for (int i = 0; funs && i < s->reg.func_count; i++) {
+        const CBMRegisteredFunc *f = &s->reg.funcs[i];
+        if (f->qualified_name && f->short_name && !f->receiver_type) {
+            funs[fi++] = (KtCrossName){f->short_name, f->qualified_name, f->origin_module};
+        }
+    }
+    if (funs) {
+        qsort(funs, (size_t)fi, sizeof(*funs), kt_cross_name_cmp);
+    }
+    s->funs = funs;
+    s->fun_count = funs ? fi : 0;
+
+    /* Each owner's properties, by owner. A type entry carries its owner's
+     * list whole; an owner whose properties come from more than one file
+     * would show a file the others' too, which the counter reports. */
+    if (field_map) {
+        size_t owners = cbm_ht_count(field_map);
+        KtCrossOwnerCollect c = {
+            .rows = owners ? (KtCrossOwnerFields *)cbm_arena_alloc(
+                                 arena, (size_t)owners * sizeof(KtCrossOwnerFields))
+                           : NULL,
+            .count = 0,
+            .cap = (int)owners};
+        if (c.rows) {
+            cbm_ht_foreach(field_map, kt_collect_owner, &c);
+            qsort(c.rows, (size_t)c.count, sizeof(*c.rows), kt_cross_owner_cmp);
+            for (int i = 0; i < c.count; i++) {
+                const KtCrossFieldList *fl = c.rows[i].fields;
+                for (int k = 1; k < fl->count; k++) {
+                    const char *a = fl->modules[0];
+                    const char *b = fl->modules[k];
+                    if ((a == NULL) != (b == NULL) || (a && strcmp(a, b) != 0)) {
+                        atomic_fetch_add_explicit(&g_kt_mixed_owner_fields, 1,
+                                                  memory_order_relaxed);
+                        break;
+                    }
+                }
+            }
+            s->fields = c.rows;
+            s->field_count = c.count;
+        }
+        cbm_ht_free(field_map);
+    }
+    cbm_free(CBM_MEM_CLASS_RESOLVE, jvm);
+
+    cbm_registry_finalize_into(&s->reg, arena);
+    s->reg.read_only = true;
+    return &s->reg;
+}
+
+void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source, int source_len,
+                                            const char *module_qn, const CBMTypeRegistry *reg,
+                                            const CBMTypeRegistry *shared,
+                                            const CBMRegistryVisibility *visibility,
+                                            const char **import_names, const char **import_qns,
+                                            int import_count, TSTree *cached_tree,
+                                            CBMResolvedCallArray *out) {
+    if (!arena || !source || !reg || !shared) {
+        return;
+    }
+    TSTree *tree = cached_tree;
+    bool owns_tree = false;
+    if (!tree) {
+        TSParser *parser = ts_parser_new();
+        if (!parser) {
+            return;
+        }
+        ts_parser_set_language(parser, tree_sitter_kotlin());
+        tree = cbm_parse_source(parser, source, (uint32_t)source_len, (TSParseOptions){0});
+        ts_parser_delete(parser);
+        owns_tree = true;
+    }
+    if (!tree) {
+        return;
+    }
+    TSNode root = ts_tree_root_node(tree);
+
+    const char *project_name = "";
+    const char *first_dot = module_qn ? strchr(module_qn, '.') : NULL;
+    if (first_dot) {
+        size_t pl = (size_t)(first_dot - module_qn);
+        char *pn = (char *)cbm_arena_alloc(arena, pl + 1);
+        if (pn) {
+            memcpy(pn, module_qn, pl);
+            pn[pl] = '\0';
+            project_name = pn;
+        }
+    } else if (module_qn) {
+        project_name = module_qn;
+    }
+
+    /* The own-file overlay (#1555), as in cbm_run_kotlin_lsp_cross, chained
+     * to the shared registry and seeing of it what the file sees. */
+    CBMArena idx_arena;
+    cbm_arena_init(&idx_arena);
+    CBMTypeRegistry overlay;
+    cbm_registry_init(&overlay, arena);
+    overlay.fallback = reg;
+    overlay.visibility = visibility;
+
+    KotlinLSPContext ctx;
+    kotlin_lsp_init(&ctx, arena, source, source_len, &overlay, module_qn ? module_qn : "",
+                    module_qn ? module_qn : "", project_name, /*rel_path=*/NULL, out);
+    ctx.overlay_index_arena = &idx_arena;
+    overlay.tail_arena = &idx_arena;
+    ctx.cross_shared = (const KtCrossShared *)shared;
+
+    for (int i = 0; i < import_count; i++) {
+        if (!import_names || !import_qns || !import_names[i] || !import_qns[i]) {
+            continue;
+        }
+        kotlin_lsp_add_import(&ctx, import_names[i], import_qns[i], CBM_KT_USE_UNKNOWN);
+    }
+
+    kotlin_lsp_process_file(&ctx, root);
+    /* The file's own registrations are its per-file registry work (the
+     * complexity gate sums them, as for the other shared-registry engines). */
+    cbm_pxc_count_perfile_defs((uint64_t)overlay.type_count + (uint64_t)overlay.func_count);
+    cbm_arena_destroy(&idx_arena);
     if (owns_tree) {
         ts_tree_delete(tree);
     }
