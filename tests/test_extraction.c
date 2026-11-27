@@ -1069,7 +1069,23 @@ static const char KT_RETURN_SHAPES[] =
     "    fun get(): T = v\n"
     "    fun make(): Foo = Foo()\n"
     "    fun inferredMethod() = Bar()\n"
+    "}\n\n"
+    "class Cfg(val n: Int) {\n"
+    "    constructor(s: String) : this(s.length)\n"
+    "    fun copy(): Cfg = Cfg(n)\n"
     "}\n";
+
+/* The definition named `name` with label `label`, or NULL. */
+static const CBMDefinition *kt_def_labelled(const CBMFileResult *r, const char *name,
+                                            const char *label) {
+    for (int i = 0; r && i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && d->label && strcmp(d->name, name) == 0 && strcmp(d->label, label) == 0) {
+            return d;
+        }
+    }
+    return NULL;
+}
 
 static const CBMDefinition *kt_def_named(const CBMFileResult *r, const char *name) {
     for (int i = 0; r && i < r->defs.count; i++) {
@@ -1130,6 +1146,14 @@ TEST(kotlin_declared_return_types) {
     ok &= kt_return_is(r, "get", "T", "T");
     ok &= kt_return_is(r, "make", "Foo", "Foo");
     ok &= kt_return_is(r, "inferredMethod", NULL, NULL);
+    ok &= kt_return_is(r, "copy", "Cfg", "Cfg");
+    /* A secondary constructor's `: this(...)` is its delegation, no type. */
+    const CBMDefinition *ctor = kt_def_labelled(r, "Cfg", "Method");
+    if (!ctor || ctor->return_type || (ctor->return_types && ctor->return_types[0])) {
+        printf("\n  Cfg's secondary constructor: %s, return_type %s\n", ctor ? "found" : "missing",
+               ctor && ctor->return_type ? ctor->return_type : "(none)");
+        ok = 0;
+    }
     cbm_free_result(r);
     ASSERT_TRUE(ok);
     PASS();

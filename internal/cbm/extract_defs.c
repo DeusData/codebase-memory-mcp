@@ -5846,6 +5846,11 @@ static const char **build_type_array(CBMArena *a, const char **types, int count)
  * body's inferred type is no declared one). */
 static TSNode kotlin_return_type_node(TSNode func) {
     TSNode none = {0};
+    /* Only a function declares one: the `:` of a secondary constructor
+     * (`constructor(x: Int) : this(x)`) introduces its delegation call. */
+    if (strcmp(ts_node_type(func), "function_declaration") != 0) {
+        return none;
+    }
     uint32_t nc = ts_node_child_count(func);
     bool after_params = false;
     bool after_colon = false;
