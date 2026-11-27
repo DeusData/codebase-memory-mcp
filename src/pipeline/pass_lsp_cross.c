@@ -1378,7 +1378,28 @@ static int pxc_scope_imports_from_rows(const cbm_pipeline_ctx_t *ctx, const cbm_
     for (int i = 0; i < fr->imports.count; i++) {
         const CBMImport *imp = &fr->imports.items[i];
         if (imp->local_name && imp->local_name[0] && imp->module_path && imp->module_path[0]) {
-            pxc_rows_map_row(ctx, t, &m, imp->local_name, imp->module_path);
+            const char *local = imp->local_name;
+            const char *path = imp->module_path;
+            /* A Kotlin import row keeps its source text: `import a.b.*` is
+             * the path "a.b.*" under "*", `import a.B as C` the path
+             * "a.B as C" under "B as C". The map reads the package or type
+             * and the bound name (a Java row has neither form). */
+            const char *as = strstr(path, " as ");
+            size_t len = as ? (size_t)(as - path) : strlen(path);
+            if (as) {
+                local = as + 4;
+                while (*local == ' ') {
+                    local++;
+                }
+            } else if (len > 2 && strcmp(path + len - 2, ".*") == 0) {
+                len -= 2;
+            }
+            if (len < strlen(path)) {
+                path = cbm_arena_strndup(scratch, path, len);
+            }
+            if (path && path[0] && local[0]) {
+                pxc_rows_map_row(ctx, t, &m, local, path);
+            }
         }
     }
     if (own_package && fr->namespace_name && fr->namespace_name[0]) {
@@ -3877,7 +3898,16 @@ static const pxc_engine_t pxc_engines[] = {
      .run_one = pxc_ruby_run_defs,
      .unfiltered_defs = true},
     {.name = "php", .langs = {CBM_LANG_PHP}, .lang_count = 1, .run_one = pxc_php_run_defs},
-    {.name = "kotlin", .langs = {CBM_LANG_KOTLIN}, .lang_count = 1, .run_one = pxc_kotlin_run_defs},
+    /* Kotlin reads the declared-type step's identities (type_scope.c) the JVM
+     * way: its import map from its own import rows over the run's package
+     * table, the other modules of its package open. */
+    {.name = "kotlin",
+     .langs = {CBM_LANG_KOTLIN},
+     .lang_count = 1,
+     .run_one = pxc_kotlin_run_defs,
+     .wants_identities = true,
+     .scope_imports_from_rows = true,
+     .scope_own_package = true},
     {.name = "rust",
      .langs = {CBM_LANG_RUST},
      .lang_count = 1,

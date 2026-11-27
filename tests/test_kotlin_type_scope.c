@@ -3,9 +3,10 @@
  * on both routes and through an incremental edit.
  *
  * A call on the result of a function of another file (`Maker().make().f()`)
- * is typed by that function's declared return type, which the extractor
- * records (`fun make(): Thing`) and the cross registrar reads. Every expected
- * answer was decided by
+ * is typed by that function's declared return type. The extractor records it
+ * (`fun make(): Thing`); the cross registrar reads it, first as the
+ * declared-type step's identity of the name in the declaring file's scope
+ * (type_scope.c), else as before. Every expected answer was decided by
  * kotlinc 2.2.20: the fixture compiled and ran, each method returns its own
  * name, and the run printed the method each call bound.
  */
@@ -200,6 +201,18 @@ static int kts_expect_engine(KtsIndex *ix, const char *caller, const char *leaf,
     return 0;
 }
 
+/* No CALLS edge for (caller, leaf) reaches a node whose QN contains `bad`. */
+static int kts_expect_none_to(KtsIndex *ix, const char *caller, const char *leaf,
+                              const char *bad) {
+    char got[4096];
+    (void)kts_targets(ix, caller, leaf, got, sizeof(got));
+    if (!strstr(got, bad)) {
+        return 1;
+    }
+    printf("\n  %s -> %s: an edge reaches %s:\n%s", caller, leaf, bad, got);
+    return 0;
+}
+
 typedef int (*KtsCheck)(KtsIndex *ix);
 
 static int kts_run(int filler, KtsCheck check) {
@@ -212,6 +225,59 @@ static int kts_run(int filler, KtsCheck check) {
     int ok = check(&ix);
     kts_close(&ix);
     return ok;
+}
+
+/* An engine (lsp_*) CALLS edge for (caller, leaf) reaching a node whose QN
+ * contains `bad`: none allowed (a name-chain edge may: it is no engine
+ * answer). */
+static int kts_expect_no_engine_to(KtsIndex *ix, const char *caller, const char *leaf,
+                                   const char *bad) {
+    char got[4096];
+    (void)kts_targets(ix, caller, leaf, got, sizeof(got));
+    for (const char *line = got; *line;) {
+        const char *nl = strchr(line, '\n');
+        size_t len = nl ? (size_t)(nl - line) : strlen(line);
+        char one[1024];
+        snprintf(one, sizeof(one), "%.*s", (int)len, line);
+        if (strstr(one, bad) && strstr(one, "|lsp_")) {
+            printf("\n  %s -> %s: an engine edge reaches %s:\n%s", caller, leaf, bad, got);
+            return 0;
+        }
+        line = nl ? nl + 1 : line + len;
+    }
+    return 1;
+}
+
+/* 1: the engine never binds the own package's Foo; 1b: the explicit import
+ * wins where the join can tell the targets apart. */
+static int kts_check_explicit_import(KtsIndex *ix) {
+    int ok = kts_expect_no_engine_to(ix, "go", "f", "k21.a.Foo");
+    ok &= kts_expect_engine(ix, "g8", "f", "k21.n.Zed.Zed.f");
+    ok &= kts_expect_none_to(ix, "g8", "f", "k21.m.Own");
+    return ok;
+}
+
+/* 2: an imported return type. */
+static int kts_check_imported_return(KtsIndex *ix) {
+    return kts_expect_engine(ix, "g2", "name", "k21.d.Widget.Widget.name");
+}
+
+/* 3: a star import over the default import. */
+static int kts_check_star_import(KtsIndex *ix) {
+    return kts_expect_engine(ix, "g3", "tag", "k21.f.Pair.Pair.tag");
+}
+
+/* 4: a type parameter is no project type; partner: shape 2 binds the same
+ * Item.name through its import. */
+static int kts_check_type_param(KtsIndex *ix) {
+    int ok = kts_expect_no_engine_to(ix, "g4", "name", "k21.h.Item");
+    ok &= kts_expect_engine(ix, "g2", "name", "k21.d.Widget.Widget.name");
+    return ok;
+}
+
+/* 5: an imported supertype's inherited method. */
+static int kts_check_imported_supertype(KtsIndex *ix) {
+    return kts_expect_engine(ix, "g5", "hello", "k21.i.Base.Base.hello");
 }
 
 /* 6: a declared return type of the declaring file's own package. */
@@ -383,6 +449,11 @@ TEST(kotlin_type_scope_incremental_return_removed) {
 
 KTS_ROUTES(own_package_return, kts_check_own_package_return)
 KTS_ROUTES(undeclared_return, kts_check_undeclared_return)
+KTS_ROUTES(explicit_import, kts_check_explicit_import)
+KTS_ROUTES(imported_return, kts_check_imported_return)
+KTS_ROUTES(star_import, kts_check_star_import)
+KTS_ROUTES(type_param, kts_check_type_param)
+KTS_ROUTES(imported_supertype, kts_check_imported_supertype)
 
 SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_own_package_return_sequential);
@@ -392,4 +463,14 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_incremental_return_added);
     RUN_TEST(kotlin_type_scope_incremental_return_changed);
     RUN_TEST(kotlin_type_scope_incremental_return_removed);
+    RUN_TEST(kotlin_type_scope_explicit_import_sequential);
+    RUN_TEST(kotlin_type_scope_explicit_import_parallel);
+    RUN_TEST(kotlin_type_scope_imported_return_sequential);
+    RUN_TEST(kotlin_type_scope_imported_return_parallel);
+    RUN_TEST(kotlin_type_scope_star_import_sequential);
+    RUN_TEST(kotlin_type_scope_star_import_parallel);
+    RUN_TEST(kotlin_type_scope_type_param_sequential);
+    RUN_TEST(kotlin_type_scope_type_param_parallel);
+    RUN_TEST(kotlin_type_scope_imported_supertype_sequential);
+    RUN_TEST(kotlin_type_scope_imported_supertype_parallel);
 }

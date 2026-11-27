@@ -5312,13 +5312,39 @@ static const char *kt_cross_builtin_return_qn(const char *name) {
 
 typedef struct {
     const CBMLSPDef *def;
+    const cbm_type_scope_index_t *ix; /* the def's identities (type_scope.c), or NULL */
 } KotlinSignatureParseContext;
+
+/* The declared-type step's identity of a type text (`Foo`, `Foo?`,
+ * `Foo<Bar>`, `a.Outer.Inner`): the QN the defining file's scope gives the
+ * text's type name, or NULL when the def has none for it (then the registrar
+ * qualifies as before). */
+static const char *kt_identity_of(CBMArena *arena, const cbm_type_scope_index_t *ix,
+                                  const char *text) {
+    (void)arena; /* the index owns the QN it returns */
+    if (!ix || !text) {
+        return NULL;
+    }
+    while (*text && isspace((unsigned char)*text)) {
+        text++;
+    }
+    size_t n = 0;
+    while (text[n] && text[n] != '<' && text[n] != '?' && text[n] != '(' &&
+           !isspace((unsigned char)text[n])) {
+        n++;
+    }
+    return n ? cbm_type_scope_find(ix, text, n) : NULL;
+}
 
 static const CBMType *kt_signature_parse_type(CBMArena *arena, const char *text, void *parser_ctx) {
     const KotlinSignatureParseContext *ctx = (const KotlinSignatureParseContext *)parser_ctx;
     const CBMLSPDef *def = ctx ? ctx->def : NULL;
     if (!text || !text[0])
         return cbm_type_unknown();
+    const char *identity = kt_identity_of(arena, ctx ? ctx->ix : NULL, text);
+    if (identity) {
+        return cbm_type_named(arena, identity);
+    }
 
     char *clean = cbm_arena_strdup(arena, text);
     if (!clean)
@@ -5336,22 +5362,23 @@ static const CBMType *kt_signature_parse_type(CBMArena *arena, const char *text,
     if (!clean[0])
         return cbm_type_unknown();
 
+    (void)def;
     const char *qualified = kt_cross_builtin_return_qn(clean);
     if (!qualified) {
-        if (strchr(clean, '.')) {
-            qualified = clean;
-        } else if (def && def->namespace_name && def->namespace_name[0]) {
-            qualified = kt_join_dot(arena, def->namespace_name, clean);
-        } else if (def && def->def_module_qn && def->def_module_qn[0]) {
-            qualified = kt_join_dot(arena, def->def_module_qn, clean);
-        } else {
-            qualified = clean;
+        if (!strchr(clean, '.')) {
+            /* A bare name the declaring file's scope gave no identity is no
+             * proven project type (a type parameter, a library or default
+             * import type, or a name the step could not decide): no type, not
+             * the `<package>.<Name>` guess the identities replace. */
+            return cbm_type_unknown();
         }
+        qualified = clean;
     }
     return cbm_type_named(arena, qualified);
 }
 
-static const CBMType *kt_cross_return_type(CBMArena *arena, const CBMLSPDef *d) {
+static const CBMType *kt_cross_return_type(CBMArena *arena, const CBMLSPDef *d,
+                                           const cbm_type_scope_index_t *ix) {
     if (!arena || !d || !d->return_types || !d->return_types[0]) {
         return NULL;
     }
@@ -5361,20 +5388,23 @@ static const CBMType *kt_cross_return_type(CBMArena *arena, const CBMLSPDef *d) 
     if (!first || !first[0]) {
         return NULL;
     }
+    const char *identity = kt_identity_of(arena, ix, first);
+    if (identity) {
+        return cbm_type_named(arena, identity);
+    }
     if (!strchr(first, '.')) {
+        /* A builtin, or no type: a bare name without an identity is no proven
+         * project type (see kt_signature_parse_type). */
         const char *builtin = kt_cross_builtin_return_qn(first);
-        if (builtin) {
-            first = builtin;
-        } else if (d->namespace_name && d->namespace_name[0]) {
-            first = kt_join_dot(arena, d->namespace_name, first);
-        }
+        return builtin ? cbm_type_named(arena, builtin) : NULL;
     }
     return cbm_type_named(arena, first);
 }
 
 static const CBMType *kt_cross_func_sig_with_return(CBMArena *arena, const CBMLSPDef *d) {
-    const CBMType *ret = kt_cross_return_type(arena, d);
-    KotlinSignatureParseContext parse_ctx = {.def = d};
+    const cbm_type_scope_index_t *ix = cbm_type_scope_index(arena, d->type_scope);
+    const CBMType *ret = kt_cross_return_type(arena, d, ix);
+    KotlinSignatureParseContext parse_ctx = {.def = d, .ix = ix};
     const CBMType **param_types = cbm_type_materialize_signature_params(
         arena, d->signature_param_types, d->signature_param_count, kt_signature_parse_type,
         &parse_ctx);
@@ -5419,6 +5449,9 @@ static void kt_register_cross_def(CBMTypeRegistry *reg, CBMArena *arena, const C
             }
             const char **emb =
                 (const char **)cbm_arena_alloc(arena, (size_t)(n + 1) * sizeof(*emb));
+            /* A supertype the defining file's scope names is its identity;
+             * any other keeps its raw spelling, as before. */
+            const cbm_type_scope_index_t *ix = cbm_type_scope_index(arena, d->type_scope);
             int idx = 0;
             const char *start = d->embedded_types;
             while (*start) {
@@ -5427,7 +5460,9 @@ static void kt_register_cross_def(CBMTypeRegistry *reg, CBMArena *arena, const C
                     end++;
                 }
                 if (end > start) {
-                    emb[idx++] = cbm_arena_strndup(arena, start, (size_t)(end - start));
+                    const char *raw = cbm_arena_strndup(arena, start, (size_t)(end - start));
+                    const char *identity = kt_identity_of(arena, ix, raw);
+                    emb[idx++] = identity ? identity : raw;
                 }
                 if (!*end) {
                     break;
@@ -5501,7 +5536,8 @@ void cbm_kotlin_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, const C
                 fl->qns = nq;
                 fl->cap = new_cap;
             }
-            const CBMType *ft = kt_cross_return_type(arena, d);
+            const CBMType *ft =
+                kt_cross_return_type(arena, d, cbm_type_scope_index(arena, d->type_scope));
             fl->names[fl->count] = d->short_name;
             /* The declared type when the def carries one; a generic named type
              * otherwise, so the field's EXISTENCE is still visible to

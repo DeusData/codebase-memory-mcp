@@ -30,6 +30,8 @@ static const char *const go_labels[] = {"Struct", "Interface", "Type", "Class", 
 static const char *const py_labels[] = {"Class", "Interface", "Protocol", "Type", NULL};
 /* Java: what cbm_java_register_lsp_defs registers as a type. */
 static const char *const java_labels[] = {"Class", "Interface", "Enum", "Type", NULL};
+/* Kotlin: what kt_register_cross_def registers as a type. */
+static const char *const kotlin_labels[] = {"Class", "Interface", "Enum", "Type", NULL};
 
 /* One row per language whose engine reads identities. A row states every
  * field; a further language plugs in by appending its row. */
@@ -84,6 +86,30 @@ static const cbm_type_scope_lang_t type_scope_langs[] = {
      .return_types = true,
      .param_types = true,
      .field_types = true,
+     .embedded_types = true},
+    /* Kotlin: the JVM pattern of the Java row (import map from its own import
+     * rows over the run's packages, the own package open, identities in the
+     * registry's namespace form). Its default imports (kotlin.*,
+     * kotlin.collections.*, ..., java.lang.*) rank below every project
+     * binding the step reads (explicit imports, the own package, star
+     * imports), so a name only they bind gets no identity, and no implicit
+     * scope is needed for that. A property's type is its Variable def's
+     * return text (the registrar's field map), so no field_defs texts. */
+    {.lang = CBM_LANG_KOTLIN,
+     .scope_source = CBM_TYPE_SCOPE_MODULE_IMPORTS,
+     .quoted_names = false,
+     .colon_paths = false,
+     .labels = kotlin_labels,
+     .engine_qualifies_own_module = false,
+     .imports_bind_modules = false, /* `import a.B` binds the type B */
+     .lexical_scopes = false,
+     .open_imports = true, /* `import a.*` */
+     .implicit_external = NULL,
+     .nested_types = true,
+     .type_params_shadow = true, /* `class Box<Item>`, `fun <Item> f()` */
+     .return_types = true,
+     .param_types = true,
+     .field_types = false,
      .embedded_types = true},
 };
 
