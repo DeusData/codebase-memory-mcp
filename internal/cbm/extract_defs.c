@@ -5840,6 +5840,56 @@ static const char **build_type_array(CBMArena *a, const char **types, int count)
     return result;
 }
 
+/* Kotlin: a function's declared return type, the type after the `:` that
+ * follows its value parameters (`fun make(): Foo`, `fun f(): Foo? = x`); the
+ * grammar names no field. A null node when none is written (an expression
+ * body's inferred type is no declared one). */
+static TSNode kotlin_return_type_node(TSNode func) {
+    TSNode none = {0};
+    uint32_t nc = ts_node_child_count(func);
+    bool after_params = false;
+    bool after_colon = false;
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_child(func, i);
+        const char *kind = ts_node_type(c);
+        if (strcmp(kind, "function_value_parameters") == 0) {
+            after_params = true;
+        } else if (after_params && !after_colon && strcmp(kind, ":") == 0) {
+            after_colon = true;
+        } else if (after_colon && ts_node_is_named(c)) {
+            return c;
+        } else if (strcmp(kind, "function_body") == 0 || strcmp(kind, "type_constraints") == 0) {
+            break;
+        }
+    }
+    return none;
+}
+
+static const char **extract_return_types(CBMArena *a, TSNode rt_node, const char *source,
+                                         CBMLanguage lang);
+
+/* Kotlin: the declared return type as written (return_type), and as the
+ * receiver class of a call on the result (return_types): a plain type
+ * (`Foo`, `a.b.Foo`, `List<Foo>` as List) or the non-null part of a
+ * nullable one (`Foo?`). A function type, a parenthesized or a dynamic one
+ * names no class: return_types stays empty for it. */
+static void kotlin_set_return_type(CBMArena *a, CBMDefinition *def, TSNode rt, const char *source) {
+    if (ts_node_is_null(rt)) {
+        return;
+    }
+    def->return_type = cbm_node_text(a, rt, source);
+    const char *kind = ts_node_type(rt);
+    TSNode named = rt;
+    if (strcmp(kind, "nullable_type") == 0) {
+        named = cbm_find_child_by_kind(rt, "user_type");
+    } else if (strcmp(kind, "user_type") != 0) {
+        return;
+    }
+    if (!ts_node_is_null(named)) {
+        def->return_types = extract_return_types(a, named, source, CBM_LANG_KOTLIN);
+    }
+}
+
 static const char **extract_return_types(CBMArena *a, TSNode rt_node, const char *source,
                                          CBMLanguage lang) {
     (void)lang;
@@ -7865,12 +7915,35 @@ static const char *py_type_param_names(CBMArena *a, TSNode node, const char *sou
     return at ? out : NULL;
 }
 
+static const char *type_param_list_names(CBMArena *a, TSNode list, const char *source);
+
 /* Java: the names a class, interface, record, method or constructor
  * declares in its type parameter list (`<K, V extends Base>`), '|'-joined, or
  * NULL. A type_parameter's name is its first type_identifier (annotations may
  * precede it). */
 static const char *java_type_param_names(CBMArena *a, TSNode node, const char *source) {
-    TSNode list = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
+    return type_param_list_names(a, ts_node_child_by_field_name(node, TS_FIELD("type_parameters")),
+                                 source);
+}
+
+/* Kotlin: the same for a class, interface, object or function (`class
+ * Box<out T : Any>`, `fun <reified R> f()`). The grammar names no field: the
+ * list is the declaration's `type_parameters` child; a parameter's name is
+ * its first type_identifier (modifiers such as `reified` or `out` precede
+ * it). */
+static const char *kotlin_type_param_names(CBMArena *a, TSNode node, const char *source) {
+    uint32_t nc = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_named_child(node, i);
+        if (strcmp(ts_node_type(c), "type_parameters") == 0) {
+            return type_param_list_names(a, c, source);
+        }
+    }
+    return NULL;
+}
+
+/* A type parameter list's names, '|'-joined, or NULL (a NULL list: none). */
+static const char *type_param_list_names(CBMArena *a, TSNode list, const char *source) {
     uint32_t n = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
     /* Two passes over the list (length, then copy): every parameter, no cap. */
     size_t total = 0;
@@ -8630,6 +8703,9 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
             break;
         }
     }
+    if (!def.return_type && ctx->language == CBM_LANG_KOTLIN) {
+        kotlin_set_return_type(a, &def, kotlin_return_type_node(func_node), ctx->source);
+    }
 
     // C++: trailing return type (auto f() -> Type)
     if (def.return_type && strcmp(def.return_type, "auto") == 0 &&
@@ -8746,6 +8822,8 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def_set_type_params(a, &def, go_type_param_names(a, node, ctx->source));
     } else if (ctx->language == CBM_LANG_JAVA) {
         def_set_type_params(a, &def, java_type_param_names(a, node, ctx->source));
+    } else if (ctx->language == CBM_LANG_KOTLIN) {
+        def_set_type_params(a, &def, kotlin_type_param_names(a, node, ctx->source));
     }
 
     // Rust: cfg-gated twins (#[cfg(windows)] fn f / #[cfg(not(windows))] fn f)
@@ -10668,6 +10746,9 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     if (ctx->language == CBM_LANG_JAVA) {
         def_set_type_params(a, &def, java_type_param_names(a, node, ctx->source));
     }
+    if (ctx->language == CBM_LANG_KOTLIN) {
+        def_set_type_params(a, &def, kotlin_type_param_names(a, node, ctx->source));
+    }
     if (ctx->language == CBM_LANG_GO) {
         def_set_type_params(a, &def, go_type_param_names(a, node, ctx->source));
         const char *embedded = go_struct_embedded_text(a, node, ctx->source);
@@ -11204,6 +11285,9 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
             }
         }
     }
+    if (!def.return_type && ctx->language == CBM_LANG_KOTLIN) {
+        kotlin_set_return_type(a, &def, kotlin_return_type_node(child), ctx->source);
+    }
 
     // ObjectScript: return type is method_definition -> return_type -> typename.
     if (!def.return_type && (ctx->language == CBM_LANG_OBJECTSCRIPT_UDL ||
@@ -11236,6 +11320,8 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
         def_set_type_params(a, &def, go_type_param_names(a, child, ctx->source));
     } else if (ctx->language == CBM_LANG_JAVA) {
         def_set_type_params(a, &def, java_type_param_names(a, child, ctx->source));
+    } else if (ctx->language == CBM_LANG_KOTLIN) {
+        def_set_type_params(a, &def, kotlin_type_param_names(a, child, ctx->source));
     }
     const char *client_path = NULL;
     const char *client_method = NULL;

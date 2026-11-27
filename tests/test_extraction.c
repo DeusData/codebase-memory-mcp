@@ -1048,6 +1048,103 @@ TEST(java_qualified_type_list_bases) {
     PASS();
 }
 
+/* Kotlin declared return types and type parameters. The shapes compiled with
+ * kotlinc 2.2.20 (javap: plain()/nullable()/qualified()/block() rt.Foo,
+ * generic() java.util.List<rt.Foo>, fnType() Function1<Integer, rt.Foo>,
+ * ext(rt.Foo) rt.Bar, id(T) T, Box<T>.get() T, make() rt.Foo); inferred() and
+ * inferredMethod() compile to the inferred rt.Foo / rt.Bar, which the
+ * extractor does not infer: no declared type, nothing recorded. */
+static const char KT_RETURN_SHAPES[] =
+    "package rt\n\nclass Foo\nclass Bar\n\n"
+    "fun plain(): Foo = Foo()\n"
+    "fun nullable(): Foo? = null\n"
+    "fun generic(): List<Foo> = listOf(Foo())\n"
+    "fun qualified(): rt.Foo = Foo()\n"
+    "fun fnType(): (Int) -> Foo = { Foo() }\n"
+    "fun Foo.ext(): Bar = Bar()\n"
+    "fun inferred() = Foo()\n"
+    "fun block(): Foo {\n    return Foo()\n}\n"
+    "fun <T> id(x: T): T = x\n\n"
+    "class Box<out T : Any>(private val v: T) {\n"
+    "    fun get(): T = v\n"
+    "    fun make(): Foo = Foo()\n"
+    "    fun inferredMethod() = Bar()\n"
+    "}\n";
+
+static const CBMDefinition *kt_def_named(const CBMFileResult *r, const char *name) {
+    for (int i = 0; r && i < r->defs.count; i++) {
+        if (r->defs.items[i].name && strcmp(r->defs.items[i].name, name) == 0) {
+            return &r->defs.items[i];
+        }
+    }
+    return NULL;
+}
+
+/* The def's return_type is `raw` (NULL: none) and its return_types is the one
+ * entry `first` (NULL: none). */
+static int kt_return_is(const CBMFileResult *r, const char *name, const char *raw,
+                        const char *first) {
+    const CBMDefinition *d = kt_def_named(r, name);
+    if (!d) {
+        printf("\n  %s: no definition\n", name);
+        return 0;
+    }
+    bool raw_ok = raw ? d->return_type && strcmp(d->return_type, raw) == 0 : d->return_type == NULL;
+    bool first_ok = first ? d->return_types && d->return_types[0] &&
+                                strcmp(d->return_types[0], first) == 0 && !d->return_types[1]
+                          : d->return_types == NULL || d->return_types[0] == NULL;
+    if (raw_ok && first_ok) {
+        return 1;
+    }
+    printf("\n  %s: return_type %s, return_types[0] %s (want %s, %s)\n", name,
+           d->return_type ? d->return_type : "(none)",
+           d->return_types && d->return_types[0] ? d->return_types[0] : "(none)",
+           raw ? raw : "(none)", first ? first : "(none)");
+    return 0;
+}
+
+static int kt_type_params_are(const CBMFileResult *r, const char *name, const char *want) {
+    const CBMDefinition *d = kt_def_named(r, name);
+    const CBMDefTypeFacts *f = d ? (const CBMDefTypeFacts *)d->type_facts : NULL;
+    const char *got = f ? f->type_params : NULL;
+    if (got && want && strcmp(got, want) == 0) {
+        return 1;
+    }
+    printf("\n  %s: type_params %s (want %s)\n", name, got ? got : "(none)", want ? want : "(none)");
+    return 0;
+}
+
+TEST(kotlin_declared_return_types) {
+    CBMFileResult *r = extract(KT_RETURN_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Shapes.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int ok = kt_return_is(r, "plain", "Foo", "Foo");
+    ok &= kt_return_is(r, "nullable", "Foo?", "Foo");
+    ok &= kt_return_is(r, "generic", "List<Foo>", "List");
+    ok &= kt_return_is(r, "qualified", "rt.Foo", "rt.Foo");
+    ok &= kt_return_is(r, "fnType", "(Int) -> Foo", NULL);
+    ok &= kt_return_is(r, "ext", "Bar", "Bar");
+    ok &= kt_return_is(r, "inferred", NULL, NULL);
+    ok &= kt_return_is(r, "block", "Foo", "Foo");
+    ok &= kt_return_is(r, "id", "T", "T");
+    ok &= kt_return_is(r, "get", "T", "T");
+    ok &= kt_return_is(r, "make", "Foo", "Foo");
+    ok &= kt_return_is(r, "inferredMethod", NULL, NULL);
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(kotlin_type_parameters) {
+    CBMFileResult *r = extract(KT_RETURN_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Shapes.kt");
+    ASSERT_NOT_NULL(r);
+    int ok = kt_type_params_are(r, "id", "T");
+    ok &= kt_type_params_are(r, "Box", "T");
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(java_class_extends_and_implements) {
     CBMFileResult *r = extract("public class DefaultLinkTool extends DefaultDiagramTool implements "
                                "ILinkTool, Closeable { }",
@@ -17498,6 +17595,8 @@ SUITE(extraction) {
     RUN_TEST(java_enum_dedup_preserves_calls_issue1234);
     RUN_TEST(java_class_extends_and_implements);
     RUN_TEST(java_qualified_type_list_bases);
+    RUN_TEST(kotlin_declared_return_types);
+    RUN_TEST(kotlin_type_parameters);
     RUN_TEST(python_class_base_extracted_bare);
     RUN_TEST(php_class);
     RUN_TEST(php_function);

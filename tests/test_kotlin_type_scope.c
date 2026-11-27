@@ -1,0 +1,395 @@
+/*
+ * test_kotlin_type_scope.c -- Kotlin cross-file calls through declared types,
+ * on both routes and through an incremental edit.
+ *
+ * A call on the result of a function of another file (`Maker().make().f()`)
+ * is typed by that function's declared return type, which the extractor
+ * records (`fun make(): Thing`) and the cross registrar reads. Every expected
+ * answer was decided by
+ * kotlinc 2.2.20: the fixture compiled and ran, each method returns its own
+ * name, and the run printed the method each call bound.
+ */
+#include "../src/foundation/compat.h"
+#include "../src/foundation/compat_fs.h"
+#include "test_framework.h"
+#include "test_helpers.h"
+#include "cbm.h"
+#include "pipeline/pass_lsp_cross.h"
+#include "pipeline/pipeline.h"
+#include "pipeline/pipeline_internal.h"
+#include "sqlite3.h"
+
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ── Fixture (decided by kotlinc 2.2.20: compiled and run, each method
+ * returns its own name; the run printed the bound method of every call) ── */
+
+typedef struct {
+    const char *path;
+    const char *text;
+} KtsFile;
+
+static const KtsFile KTS_FILES[] = {
+    /* 1: `import k21.b.Foo` in package k21.a, which declares its own Foo:
+     * the explicit import wins (go: k21.b.Foo.f). Both Foos declare f, and
+     * the call join keys on the Class.method tail (Foo.f names both), so no
+     * engine answer survives the join here: the engine must never bind the
+     * own package's Foo. 1b (g8) is the same import rule with tails apart. */
+    {"src/main/kotlin/k21/b/Foo.kt",
+     "package k21.b\n\nclass Foo {\n    fun f(): String = \"k21.b.Foo.f\"\n}\n"},
+    {"src/main/kotlin/k21/a/Foo.kt",
+     "package k21.a\n\nclass Foo {\n    fun f(): String = \"k21.a.Foo.f\"\n}\n"},
+    {"src/main/kotlin/k21/a/Maker.kt",
+     "package k21.a\n\nimport k21.b.Foo\n\nclass Maker {\n    fun make(): Foo = Foo()\n}\n"},
+    /* 1b: a return type imported from another package while the own package
+     * declares another class with a method of the call's name (g8:
+     * k21.n.Zed.f, never k21.m.Own.f). */
+    {"src/main/kotlin/k21/m/Own.kt",
+     "package k21.m\n\nclass Own {\n    fun f(): String = \"k21.m.Own.f\"\n}\n"},
+    {"src/main/kotlin/k21/m/Maker5.kt",
+     "package k21.m\n\nimport k21.n.Zed\n\nclass Maker5 {\n    fun make(): Zed = Zed()\n}\n"},
+    {"src/main/kotlin/k21/n/Zed.kt",
+     "package k21.n\n\nclass Zed {\n    fun f(): String = \"k21.n.Zed.f\"\n}\n"},
+    /* 2: a return type imported from another package (g2: k21.d.Widget.name). */
+    {"src/main/kotlin/k21/d/Widget.kt",
+     "package k21.d\n\nclass Widget {\n    fun name(): String = \"k21.d.Widget.name\"\n}\n"},
+    {"src/main/kotlin/k21/e/Box.kt",
+     "package k21.e\n\nimport k21.d.Widget\n\nclass Box {\n    fun get(): Widget = Widget()\n}\n"},
+    /* 3: a star import names Pair over the default import kotlin.Pair (g3:
+     * k21.f.Pair.tag). */
+    {"src/main/kotlin/k21/f/Pair.kt",
+     "package k21.f\n\nclass Pair {\n    fun tag(): String = \"k21.f.Pair.tag\"\n}\n"},
+    {"src/main/kotlin/k21/g/PairUse.kt",
+     "package k21.g\n\nimport k21.f.*\n\nclass PairUse {\n    fun p(): Pair = Pair()\n}\n"},
+    /* 4: a type parameter named like a class of its package is no project
+     * type (g4: k21.d.Widget.name, never k21.h.Item.name). */
+    {"src/main/kotlin/k21/h/Holder.kt",
+     "package k21.h\n\nclass Item {\n    fun name(): String = \"k21.h.Item.name\"\n}\n\n"
+     "class Holder<Item>(private val v: Item) {\n    fun get(): Item = v\n}\n"},
+    /* 5: a supertype imported from another package (g5: k21.i.Base.hello). */
+    {"src/main/kotlin/k21/i/Base.kt",
+     "package k21.i\n\nopen class Base {\n    fun hello(): String = \"k21.i.Base.hello\"\n}\n"},
+    {"src/main/kotlin/k21/j/Sub.kt", "package k21.j\n\nimport k21.i.Base\n\nclass Sub : Base()\n"},
+    /* 6: a return type of the declaring file's own package (g6:
+     * k21.s.Thing.t), and 7: a function with no declared return type (g7:
+     * kotlinc infers Thing; the extractor does not infer, so no engine edge
+     * until an edit declares it). */
+    {"src/main/kotlin/k21/s/Thing.kt",
+     "package k21.s\n\nclass Thing {\n    fun t(): String = \"k21.s.Thing.t\"\n}\n"},
+    {"src/main/kotlin/k21/s/Maker2.kt",
+     "package k21.s\n\nclass Maker2 {\n    fun make(): Thing = Thing()\n}\n"},
+    {"src/main/kotlin/k21/s/Maker3.kt", "package k21.s\n\nclass Maker3 {\n    fun make() = Thing()\n}\n"},
+    {"src/main/kotlin/k21/c/Caller6.kt",
+     "package k21.c\n\nimport k21.s.Maker2\nimport k21.s.Maker3\n\nclass Caller6 {\n"
+     "    fun g6(): String = Maker2().make().t()\n"
+     "    fun g7(): String = Maker3().make().t()\n}\n"},
+    {"src/main/kotlin/k21/c/Caller.kt",
+     "package k21.c\n\nimport k21.a.Maker\nimport k21.e.Box\nimport k21.g.PairUse\n"
+     "import k21.h.Holder\nimport k21.j.Sub\nimport k21.m.Maker5\n\nclass Caller {\n"
+     "    fun go(): String = Maker().make().f()\n"
+     "    fun g2(): String = Box().get().name()\n"
+     "    fun g3(): String = PairUse().p().tag()\n"
+     "    fun g4(): String = Holder<k21.d.Widget>(k21.d.Widget()).get().name()\n"
+     "    fun g5(): String = Sub().hello()\n"
+     "    fun g8(): String = Maker5().make().f()\n}\n"},
+    {"src/main/kotlin/k21/Main.kt",
+     "package k21\n\nfun main() {\n    val c = k21.c.Caller()\n    println(\"go \" + c.go())\n"
+     "    println(\"g2 \" + c.g2())\n    println(\"g3 \" + c.g3())\n"
+     "    println(\"g4 \" + c.g4())\n    println(\"g5 \" + c.g5())\n    println(\"g8 \" + c.g8())\n"
+     "    val c6 = k21.c.Caller6()\n    println(\"g6 \" + c6.g6())\n    println(\"g7 \" + c6.g7())\n}\n"},
+};
+
+typedef struct {
+    char tmp[256];
+    char db_path[512];
+    sqlite3 *db;
+} KtsIndex;
+
+/* Index the fixture plus `filler` small files (60: past the parallel driver's
+ * threshold, the parallel route; 0: the sequential route). */
+static int kts_index(KtsIndex *ix, int filler) {
+    memset(ix, 0, sizeof(*ix));
+    snprintf(ix->tmp, sizeof(ix->tmp), "%s/cbm_ktsf_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(ix->tmp)) {
+        return -1;
+    }
+    for (size_t i = 0; i < sizeof(KTS_FILES) / sizeof(KTS_FILES[0]); i++) {
+        th_write_file(TH_PATH(ix->tmp, KTS_FILES[i].path), KTS_FILES[i].text);
+    }
+    for (int i = 0; i < filler; i++) {
+        char rel[128];
+        char body[256];
+        snprintf(rel, sizeof(rel), "src/main/kotlin/fill/Fill%d.kt", i);
+        snprintf(body, sizeof(body),
+                 "package fill\n\nclass Fill%d {\n    fun value%d(): Int = %d\n}\n", i, i, i);
+        th_write_file(TH_PATH(ix->tmp, rel), body);
+    }
+    snprintf(ix->db_path, sizeof(ix->db_path), "%s/kts.db", ix->tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(ix->tmp, ix->db_path, CBM_MODE_FULL);
+    if (!p) {
+        return -1;
+    }
+    int rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    if (rc != 0 || sqlite3_open_v2(ix->db_path, &ix->db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+static void kts_close(KtsIndex *ix) {
+    if (ix->db) {
+        sqlite3_close(ix->db);
+    }
+    th_rmtree(ix->tmp);
+}
+
+/* The CALLS edges from `caller` whose callee text ends in `leaf`, as
+ * "<qn below the source root>|<strategy>" lines; their count. */
+static int kts_targets(KtsIndex *ix, const char *caller, const char *leaf, char *out,
+                       size_t out_len) {
+    out[0] = '\0';
+    const char *sql = "SELECT t.qualified_name, json_extract(e.properties,'$.strategy'), "
+                      "json_extract(e.properties,'$.callee') FROM edges e "
+                      "JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id "
+                      "WHERE e.type = 'CALLS' AND s.name = ?1";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(ix->db, sql, -1, &st, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    sqlite3_bind_text(st, 1, caller, -1, SQLITE_STATIC);
+    int n = 0;
+    size_t llen = strlen(leaf);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *qn = (const char *)sqlite3_column_text(st, 0);
+        const char *strategy = (const char *)sqlite3_column_text(st, 1);
+        const char *callee = (const char *)sqlite3_column_text(st, 2);
+        if (!qn || !callee) {
+            continue;
+        }
+        size_t clen = strlen(callee);
+        bool leaf_match = (clen == llen && strcmp(callee, leaf) == 0) ||
+                          (clen > llen && callee[clen - llen - 1] == '.' &&
+                           strcmp(callee + clen - llen, leaf) == 0);
+        if (!leaf_match) {
+            continue;
+        }
+        const char *root = strstr(qn, ".kotlin.");
+        const char *shown = root ? root + strlen(".kotlin.") : qn;
+        size_t used = strlen(out);
+        snprintf(out + used, out_len - used, "%s|%s\n", shown, strategy ? strategy : "");
+        n++;
+    }
+    sqlite3_finalize(st);
+    return n;
+}
+
+/* Exactly one CALLS edge for (caller, leaf): to `want`, drawn by the engine. */
+static int kts_expect_engine(KtsIndex *ix, const char *caller, const char *leaf, const char *want) {
+    char got[4096];
+    int n = kts_targets(ix, caller, leaf, got, sizeof(got));
+    char line[1024];
+    snprintf(line, sizeof(line), "%s|lsp_", want);
+    if (n == 1 && strncmp(got, line, strlen(line)) == 0) {
+        return 1;
+    }
+    printf("\n  %s -> %s: want one engine edge to %s, have %d:\n%s", caller, leaf, want, n, got);
+    return 0;
+}
+
+typedef int (*KtsCheck)(KtsIndex *ix);
+
+static int kts_run(int filler, KtsCheck check) {
+    KtsIndex ix;
+    if (kts_index(&ix, filler) != 0) {
+        printf("\n  indexing the fixture failed\n");
+        kts_close(&ix);
+        return 0;
+    }
+    int ok = check(&ix);
+    kts_close(&ix);
+    return ok;
+}
+
+/* 6: a declared return type of the declaring file's own package. */
+static int kts_check_own_package_return(KtsIndex *ix) {
+    return kts_expect_engine(ix, "g6", "t", "k21.s.Thing.Thing.t");
+}
+
+/* 7: no declared return type: the extractor infers nothing, so the engine
+ * types nothing (kotlinc binds Thing.t by inference); partner: shape 6. */
+static int kts_check_undeclared_return(KtsIndex *ix) {
+    char got[4096];
+    (void)kts_targets(ix, "g7", "t", got, sizeof(got));
+    int ok = strstr(got, "|lsp_") == NULL;
+    if (!ok) {
+        printf("\n  g7 -> t: want no engine edge:\n%s", got);
+    }
+    ok &= kts_check_own_package_return(ix);
+    return ok;
+}
+
+/* ── Incremental: a declared return type added, changed or removed ───── */
+
+static bool kts_pipeline(const char *repo, const char *db, cbm_incremental_route_t *route) {
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
+    if (!p) {
+        return false;
+    }
+    bool ok = cbm_pipeline_set_project_name(p, "ktsinc");
+    cbm_pipeline_set_persistence(p, false);
+    ok = ok && cbm_pipeline_run(p) == 0;
+    if (route) {
+        *route = cbm_pipeline_incremental_test_last_route();
+    }
+    cbm_pipeline_free(p);
+    return ok;
+}
+
+/* The engine edges of the fixture's callers, one line each, sorted. */
+static char *kts_engine_edges(sqlite3 *db) {
+    const char *sql = "SELECT group_concat(x, char(10)) FROM (SELECT s.name || '|' || "
+                      "coalesce(json_extract(e.properties,'$.callee'),'') || '|' || t.qualified_name "
+                      "|| '|' || json_extract(e.properties,'$.strategy') AS x FROM edges e "
+                      "JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id "
+                      "WHERE e.type = 'CALLS' AND json_extract(e.properties,'$.strategy') LIKE "
+                      "'lsp%' ORDER BY x)";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        return NULL;
+    }
+    char *out = NULL;
+    if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
+        out = strdup((const char *)sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    return out ? out : strdup("");
+}
+
+/* The fixture indexed, `old` replaced by `new_text` in `rel`, the edited tree
+ * indexed again on the same store and fresh into another: the incremental
+ * graph's engine edges equal the fresh one's, and `check` holds on it. */
+static int kts_incremental_edit(const char *rel, const char *old, const char *new_text,
+                                KtsCheck check) {
+    KtsIndex inc;
+    memset(&inc, 0, sizeof(inc));
+    snprintf(inc.tmp, sizeof(inc.tmp), "%s/cbm_ktsi_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(inc.tmp)) {
+        return 0;
+    }
+    char repo[512];
+    char inc_db[600];
+    char full_db[600];
+    snprintf(repo, sizeof(repo), "%s/repo", inc.tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", inc.tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", inc.tmp);
+    for (size_t i = 0; i < sizeof(KTS_FILES) / sizeof(KTS_FILES[0]); i++) {
+        th_write_file(TH_PATH(repo, KTS_FILES[i].path), KTS_FILES[i].text);
+    }
+    cbm_pipeline_incremental_test_reset_faults();
+    bool ok = kts_pipeline(repo, inc_db, NULL);
+    const char *text = NULL;
+    for (size_t i = 0; i < sizeof(KTS_FILES) / sizeof(KTS_FILES[0]); i++) {
+        if (strcmp(KTS_FILES[i].path, rel) == 0) {
+            text = KTS_FILES[i].text;
+        }
+    }
+    const char *at = text ? strstr(text, old) : NULL;
+    ok = ok && at;
+    if (at) {
+        char edited[4096];
+        snprintf(edited, sizeof(edited), "%.*s%s%s", (int)(at - text), text, new_text,
+                 at + strlen(old));
+        th_write_file(TH_PATH(repo, rel), edited);
+    }
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    ok = ok && kts_pipeline(repo, inc_db, &route) && kts_pipeline(repo, full_db, NULL);
+    sqlite3 *full = NULL;
+    ok = ok && sqlite3_open_v2(inc_db, &inc.db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+         sqlite3_open_v2(full_db, &full, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK;
+    char *a = ok ? kts_engine_edges(inc.db) : NULL;
+    char *b = ok ? kts_engine_edges(full) : NULL;
+    bool same = a && b && strcmp(a, b) == 0;
+    if (!same) {
+        printf("\n  %s edited (route %d): incremental:\n%s\n  full:\n%s\n", rel, (int)route,
+               a ? a : "(none)", b ? b : "(none)");
+    }
+    int good = ok && same && check(&inc);
+    free(a);
+    free(b);
+    if (full) {
+        sqlite3_close(full);
+    }
+    kts_close(&inc);
+    return good;
+}
+
+/* After `fun make(): Thing` became `fun make(): Other` (Other declared in the
+ * same file): g6 binds Other.t (kotlinc: k21.s.Other.t). */
+static int kts_check_changed_return(KtsIndex *ix) {
+    return kts_expect_engine(ix, "g6", "t", "k21.s.Maker2.Other.t");
+}
+
+/* After the declared type was removed (`fun make() = Thing()`): no engine
+ * edge for g6 any more. */
+static int kts_check_removed_return(KtsIndex *ix) {
+    char got[4096];
+    (void)kts_targets(ix, "g6", "t", got, sizeof(got));
+    if (strstr(got, "|lsp_")) {
+        printf("\n  g6 -> t: want no engine edge after the removal:\n%s", got);
+        return 0;
+    }
+    return 1;
+}
+
+/* After `fun make(): Thing` was declared on Maker3: g7 binds Thing.t. */
+static int kts_check_added_return(KtsIndex *ix) {
+    return kts_expect_engine(ix, "g7", "t", "k21.s.Thing.Thing.t");
+}
+
+TEST(kotlin_type_scope_incremental_return_added) {
+    ASSERT_TRUE(kts_incremental_edit("src/main/kotlin/k21/s/Maker3.kt", "fun make() = Thing()",
+                                     "fun make(): Thing = Thing()", kts_check_added_return));
+    PASS();
+}
+
+TEST(kotlin_type_scope_incremental_return_changed) {
+    ASSERT_TRUE(kts_incremental_edit(
+        "src/main/kotlin/k21/s/Maker2.kt", "    fun make(): Thing = Thing()\n}\n",
+        "    fun make(): Other = Other()\n}\n\nclass Other {\n    fun t(): String = "
+        "\"k21.s.Other.t\"\n}\n",
+        kts_check_changed_return));
+    PASS();
+}
+
+TEST(kotlin_type_scope_incremental_return_removed) {
+    ASSERT_TRUE(kts_incremental_edit("src/main/kotlin/k21/s/Maker2.kt", "fun make(): Thing = Thing()",
+                                     "fun make() = Thing()", kts_check_removed_return));
+    PASS();
+}
+
+#define KTS_ROUTES(name, check)                                                                 \
+    TEST(kotlin_type_scope_##name##_sequential) {                                               \
+        ASSERT_TRUE(kts_run(0, check));                                                         \
+        PASS();                                                                                 \
+    }                                                                                           \
+    TEST(kotlin_type_scope_##name##_parallel) {                                                 \
+        ASSERT_TRUE(kts_run(60, check));                                                        \
+        PASS();                                                                                 \
+    }
+
+KTS_ROUTES(own_package_return, kts_check_own_package_return)
+KTS_ROUTES(undeclared_return, kts_check_undeclared_return)
+
+SUITE(kotlin_type_scope) {
+    RUN_TEST(kotlin_type_scope_own_package_return_sequential);
+    RUN_TEST(kotlin_type_scope_own_package_return_parallel);
+    RUN_TEST(kotlin_type_scope_undeclared_return_sequential);
+    RUN_TEST(kotlin_type_scope_undeclared_return_parallel);
+    RUN_TEST(kotlin_type_scope_incremental_return_added);
+    RUN_TEST(kotlin_type_scope_incremental_return_changed);
+    RUN_TEST(kotlin_type_scope_incremental_return_removed);
+}
