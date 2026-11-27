@@ -25341,7 +25341,7 @@ TEST(pipeline_python_super_follows_c3_mro_parallel) {
     return pym_run_super_c3(52);
 }
 
-/* ── a bare base reads the binding at its class statement (C5) ───── */
+/* ── a bare base reads the binding at its class statement ────────── */
 
 /* The django shape (contrib/gis/db/models/functions.py): IsEmpty and IsValid
  * name `Transform` as a base while the module still binds the imported
@@ -25351,7 +25351,6 @@ TEST(pipeline_python_super_follows_c3_mro_parallel) {
  * map has no class for it and the registry's same-module step answered with
  * the later class: a hierarchy without a C3 order, the walk failing closed,
  * and main drawing self.lookup_name() to the later class. CPython 3.12
- * (python:3.12-slim@sha256:a6e34c59..., c5/py/c5_pipe.py in the evidence)
  * prints IsEmpty.__mro__ = IsEmpty, GeoFuncMixin, Transform, Func, object (the
  * imported ones): super().as_sql() is GeoFuncMixin.as_sql. The rule takes the
  * import's binding, which the import map cannot resolve through the re-export:
@@ -25810,10 +25809,13 @@ static char *pyo_index_files(const PyoFile *files, int n, int fillers) {
 /* A class statement the record cannot place, used from another file. InIf
  * and InExcept sit inside a module-level if / try beside the module's one
  * `class Base`: CPython 3.15.2 runs Base.run for both (InIf.__mro__ = InIf,
- * Base, object), and so does main's graph. other.py's Sub sits in an `if`
- * between `from pkg.lib import Base` and a later `class Base`: the record
- * cannot order the two, so the base has no identity, and the call never
- * reaches the later class (CPython runs lib.Base.run). */
+ * Base, object), and so does main's graph. other.py's Sub sits in the one
+ * `if`, between `from pkg.lib import Base` and a later `class Base`: the
+ * import is the binding in force there, and CPython runs lib.Base.run, as
+ * main's graph does. two.py has an `if` on each side of its later `class
+ * Base`, and Sub in the second: CPython runs two.Base.run, but the record
+ * cannot tell which `if` holds Sub, so the base has no identity and the call
+ * reaches neither class. */
 static const PyoFile pyu_files[] = {
     {"pkg/__init__.py", ""},
     {"pkg/lib.py", "class Base:\n    def run(self):\n        return 0\n"},
@@ -25824,26 +25826,40 @@ static const PyoFile pyu_files[] = {
     {"pkg/other.py", "import sys\n\nfrom pkg.lib import Base\n\n"
                      "if sys.version_info >= (3, 0):\n    class Sub(Base):\n        pass\n\n\n"
                      "class Base:\n    def run(self):\n        return 2\n"},
-    {"pkg/user.py", "from pkg.mod import InExcept, InIf\nfrom pkg.other import Sub as OSub\n\n\n"
+    {"pkg/two.py", "import sys\n\nfrom pkg.lib import Base\n\n"
+                   "if sys.version_info >= (3, 0):\n    marker = 1\n\n\n"
+                   "class Base:\n    def run(self):\n        return 3\n\n\n"
+                   "if sys.version_info >= (3, 0):\n    class Sub(Base):\n        pass\n"},
+    {"pkg/user.py", "from pkg.mod import InExcept, InIf\nfrom pkg.other import Sub as OSub\n"
+                    "from pkg.two import Sub as TSub\n\n\n"
                     "def use_if_x():\n    return InIf().run()\n\n\n"
                     "def use_except_x():\n    return InExcept().run()\n\n\n"
-                    "def use_other_x():\n    return OSub().run()\n"},
+                    "def use_other_x():\n    return OSub().run()\n\n\n"
+                    "def use_two_x():\n    return TSub().run()\n"},
 };
 
 static int pyu_run(int fillers) {
-    char *sig = pyo_index_files(pyu_files, 5, fillers);
+    char *sig = pyo_index_files(pyu_files, 6, fillers);
     ASSERT_NOT_NULL(sig);
     bool if_edge = pyo_engine_edge(sig, ".user.use_if_x", ".mod.Base.run");
     bool except_edge = pyo_engine_edge(sig, ".user.use_except_x", ".mod.Base.run");
+    bool import_edge = pyo_engine_edge(sig, ".user.use_other_x", ".lib.Base.run");
     bool later_class = pyo_any_edge(sig, ".user.use_other_x", ".other.Base.run");
-    if (!if_edge || !except_edge || later_class) {
-        printf("  [unplaced] use_if_x %d use_except_x %d use_other_x->later class %d\n%s",
-               (int)if_edge, (int)except_edge, (int)later_class, sig);
+    bool two_lib = pyo_any_edge(sig, ".user.use_two_x", ".lib.Base.run");
+    bool two_own = pyo_any_edge(sig, ".user.use_two_x", ".two.Base.run");
+    if (!if_edge || !except_edge || !import_edge || later_class || two_lib || two_own) {
+        printf("  [unplaced] use_if_x %d use_except_x %d use_other_x lib %d / later %d "
+               "use_two_x lib %d / own %d\n%s",
+               (int)if_edge, (int)except_edge, (int)import_edge, (int)later_class,
+               (int)two_lib, (int)two_own, sig);
     }
     free(sig);
     ASSERT_TRUE(if_edge);
     ASSERT_TRUE(except_edge);
+    ASSERT_TRUE(import_edge);
     ASSERT_FALSE(later_class);
+    ASSERT_FALSE(two_lib);
+    ASSERT_FALSE(two_own);
     PASS();
 }
 
@@ -25943,6 +25959,51 @@ TEST(pipeline_python_base_type_checking_import_binds_nothing_parallel) {
     return pytc_run(52);
 }
 
+/* A class one of whose bases, at any depth, has no C3 order has no order
+ * itself: CPython 3.15.2 refuses `class B(X, Y)` with Y(X) ("Cannot create a
+ * consistent method resolution order"), so C(B) never exists. Through C the
+ * engine answers nothing: not C's own member, not super().m(), and not
+ * super().__init__() (no base-by-base guess either). */
+static const PyoFile pyn_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/h.py", "class X:\n    def __init__(self):\n        pass\n\n    def m(self):\n        return 1\n\n\n"
+                 "class Y(X):\n    def m(self):\n        return 2\n\n\n"
+                 "class B(X, Y):\n    pass\n\n\n"
+                 "class C(B):\n    def __init__(self):\n        super().__init__()\n\n"
+                 "    def go(self):\n        return super().m()\n\n"
+                 "    def own(self):\n        return 3\n"},
+    {"pkg/user.py", "from pkg.h import C\n\n\ndef use():\n    C().own()\n    return C().m()\n"},
+};
+
+static int pyn_run(int fillers) {
+    char *sig = pyo_index_files(pyn_files, 3, fillers);
+    ASSERT_NOT_NULL(sig);
+    /* Engine answers only: a name guess (suffix_match) is not the engine's. */
+    bool init = pyo_engine_edge(sig, ".h.C.__init__", ".__init__");
+    bool go = pyo_engine_edge(sig, ".h.C.go", ".X.m") || pyo_engine_edge(sig, ".h.C.go", ".Y.m");
+    bool own = pyo_engine_edge(sig, ".user.use", ".h.C.own");
+    bool inherited = pyo_engine_edge(sig, ".user.use", ".X.m") ||
+                     pyo_engine_edge(sig, ".user.use", ".Y.m");
+    if (init || go || own || inherited) {
+        printf("  [no-order] super().__init__ %d super().m %d own %d inherited %d\n%s", (int)init,
+               (int)go, (int)own, (int)inherited, sig);
+    }
+    free(sig);
+    ASSERT_FALSE(init);
+    ASSERT_FALSE(go);
+    ASSERT_FALSE(own);
+    ASSERT_FALSE(inherited);
+    PASS();
+}
+
+TEST(pipeline_python_class_under_base_without_order_answers_nothing) {
+    return pyn_run(0);
+}
+
+TEST(pipeline_python_class_under_base_without_order_answers_nothing_parallel) {
+    return pyn_run(52);
+}
+
 TEST(pipeline_python_old_codec_surface_not_reused) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_oldcodec_XXXXXX");
@@ -26021,7 +26082,7 @@ TEST(pipeline_python_old_codec_surface_not_reused) {
  * The import map has no answer, so the base must stay unknown -- never the
  * later class -- and the walk treats it as a SOFT place: the first base's own
  * member stays proven (C3 puts GeoFuncMixin before the unknown), a member of
- * the first base's ancestors is only possible. CPython 3.12 (c5/py/c5_pipe.py)
+ * the first base's ancestors is only possible. CPython 3.12
  * with two libraries the index cannot tell apart: a plain libext.Transform
  * gives self.root_m() = MixinRoot.root_m, one deriving MixinRoot with its own
  * root_m gives libext's; super().as_sql() is GeoFuncMixin.as_sql in both.
@@ -26149,12 +26210,12 @@ TEST(pipeline_python_base_import_not_in_index_parallel) {
  * `try` as one COMPOUND fact without the names it binds, and a compound
  * statement is no rebinding the rule can see: the base is read as the ordered
  * import, lib.Transform, and self.lookup_name() is drawn to
- * lib.Transform.lookup_name. CPython 3.12 (c5/py/c5_pipe.py) DISAGREES: with
+ * lib.Transform.lookup_name. CPython 3.12 DISAGREES: with
  * fastlib importable, IsEmpty.__mro__ holds fastlib.Transform and the call
  * reaches fastlib.Transform.lookup_name. This asserts the known wrong answer;
- * the exact rule (R1, plan item B9: the facts carry the names a COMPOUND or
- * UNSUPPORTED statement may bind) takes the base's identity away here and
- * must change this expectation. */
+ * the exact rule (the facts carry the names a COMPOUND or UNSUPPORTED
+ * statement may bind) takes the base's identity away here and must change
+ * this expectation. */
 static const char pyt_lib_py[] = "class Transform:\n"
                                  "    def lookup_name(self):\n"
                                  "        return 1\n";
@@ -26226,19 +26287,19 @@ static int pyt_run(int fillers) {
     ASSERT_EQ(rc, 0);
     ASSERT_TRUE(super_edge);
     ASSERT_TRUE(lib_edge);    /* the KNOWN WRONG answer of the limit (CPython: fastlib's) */
-    ASSERT_FALSE(fast_edge);  /* what CPython runs; R1 makes the base unknown instead */
+    ASSERT_FALSE(fast_edge);  /* what CPython runs; the exact rule makes the base unknown */
     ASSERT_FALSE(later_edge); /* never the module's later class */
     PASS();
 }
 
-/* c5-0007, both routes by construction: typing's Generic[T] before a later
- * generic base gives no base (CPython 3.12.15, c5/py/c5_typing.py: Typed's MRO
+/* Both routes by construction: typing's Generic[T] before a later
+ * generic base gives no base (CPython 3.12.15: Typed's MRO
  * is Typed, Visitor, Generic, object). Python's base filter sits at the C3
  * input of the shared walk, which both registries use. Visitor lives in
  * another file: the per-file registry does not hold it (no mark, Generic stays,
  * nothing found there), the cross-file registry does and decides. Without the
- * filter the list [Generic, Visitor] has no C3 order and the engine is silent
- * (mypy's shape). */
+ * filter the list [Generic, Visitor] has no C3 order and the engine is
+ * silent. */
 static const char pyg_visitor_py[] = "from typing import Generic, TypeVar\n"
                                      "\n"
                                      "T = TypeVar('T')\n"
@@ -26303,8 +26364,8 @@ TEST(pipeline_python_typing_generic_before_generic_base_parallel) {
     return pyg_run(52);
 }
 
-/* Review finding R1, both routes: a project class named Generic in another
- * file. CPython 3.12.15 (c5/py/c5_typing.py): Typed.__mro__ = Typed,
+/* Both routes: a project class named Generic in another
+ * file. CPython 3.12.15: Typed.__mro__ = Typed,
  * a.Generic, Visitor, Generic, object; self.visit() runs a.Generic.visit. The
  * cross-file registry holds a.Generic and answers it (only as possible: behind
  * typing's Generic, which the walk does not hold, no input order places
@@ -39495,6 +39556,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit_parallel);
     RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing);
     RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing_parallel);
+    RUN_TEST(pipeline_python_class_under_base_without_order_answers_nothing);
+    RUN_TEST(pipeline_python_class_under_base_without_order_answers_nothing_parallel);
     RUN_TEST(pipeline_python_old_codec_surface_not_reused);
     RUN_TEST(pipeline_python_base_import_not_in_index);
     RUN_TEST(pipeline_python_base_import_not_in_index_parallel);

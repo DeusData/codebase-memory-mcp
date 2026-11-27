@@ -139,6 +139,9 @@ typedef struct {
     // after it. NULL (a context made with py_lsp_init alone) keeps the lookup
     // above for now.
     void *members;
+    /* The walk could not be set up (an allocation failed): attribute and
+     * super() lookups answer nothing, never the engine's former walk. */
+    bool members_failed;
     // Pending links of the left-associative chains being evaluated
     // iteratively (operator, receiver, subscript, conditional and
     // parenthesis chains): one stack shared by nested evaluations.
@@ -287,6 +290,7 @@ uint8_t cbm_py_typing_base_filter(void *arg, const char *type_qn, const char *co
 const char *cbm_py_typing_spelling(const CBMFileResult *r, const char *module_qn,
                                    const char *spelling);
 
+
 /* Tier 2: pre-built per-language registry (mirrors Go pilot).
  * Filters all_defs to Python entries, builds + finalizes once. */
 CBMTypeRegistry *cbm_py_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count);
@@ -333,7 +337,7 @@ extern _Atomic uint64_t cbm_py_module_class_binds;
 extern _Atomic uint64_t cbm_py_module_class_bind_visits;
 extern _Atomic uint64_t cbm_py_wildcard_invalidations;
 extern _Atomic uint64_t cbm_py_wildcard_invalidation_visits;
-/* Called for every method lookup the shared member walk answers FOUND (C5):
+/* Called for every method lookup the shared member walk answers FOUND:
  * the class asked, the member, super()'s class (NULL for an attribute), the
  * declaring class and whether the hit is proven (CBMMemberHit.prefix_complete;
  * false: possible). Python draws both, so the graph alone cannot tell them

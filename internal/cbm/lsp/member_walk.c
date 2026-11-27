@@ -2688,7 +2688,7 @@ static int8_t mw_c3_merge(CBMMemberOrders *o, mw_c3_t *n, const mw_c3_t **bases,
     const char **bqn = (const char **)cbm_arena_alloc(&tmp, (size_t)k * sizeof(*bqn));
     uint8_t *bun = (uint8_t *)cbm_arena_alloc(&tmp, (size_t)k);
     int8_t result = MW_C3_NONE;
-    int total = 0;
+    size_t total = 0; /* entries of all input sequences: the square of a ladder's depth */
     if (!counts || !seqs || !blist || !bqn || !bun) {
         goto done;
     }
@@ -2728,8 +2728,10 @@ static int8_t mw_c3_merge(CBMMemberOrders *o, mw_c3_t *n, const mw_c3_t **bases,
         }
         total++;
     }
-    const char **out = (const char **)cbm_arena_alloc(o->arena, (size_t)total * sizeof(*out));
-    uint8_t *out_unseen = (uint8_t *)cbm_arena_alloc(o->arena, (size_t)total);
+    /* The merge runs in the scratch arena; only its result, as long as the
+     * merged order, is kept in the orders' arena (below). */
+    const char **out = (const char **)cbm_arena_alloc(&tmp, total * sizeof(*out));
+    uint8_t *out_unseen = (uint8_t *)cbm_arena_alloc(&tmp, total);
     if (!out || !out_unseen) {
         goto done;
     }
@@ -2739,7 +2741,7 @@ static int8_t mw_c3_merge(CBMMemberOrders *o, mw_c3_t *n, const mw_c3_t **bases,
      * bounded by the heads seen plus, per QN, its heads when its last tail
      * occurrence goes. */
     mw_c3_heap_t heap = {
-        (int *)cbm_arena_alloc(&tmp, (size_t)(2 * (total + nseq) + 4) * sizeof(int)), 0};
+        (int *)cbm_arena_alloc(&tmp, (2 * (total + (size_t)nseq) + 4) * sizeof(int)), 0};
     if (!heap.a) {
         goto done;
     }
@@ -2816,6 +2818,17 @@ static int8_t mw_c3_merge(CBMMemberOrders *o, mw_c3_t *n, const mw_c3_t **bases,
                 mw_c3_push(&heap, h->seq);
             }
         }
+    }
+    {
+        const char **kept = (const char **)cbm_arena_alloc(o->arena, (size_t)len * sizeof(*kept) + 1);
+        uint8_t *kept_unseen = (uint8_t *)cbm_arena_alloc(o->arena, (size_t)len + 1);
+        if (!kept || !kept_unseen) {
+            goto done;
+        }
+        memcpy(kept, out, (size_t)len * sizeof(*kept));
+        memcpy(kept_unseen, out_unseen, (size_t)len);
+        out = kept;
+        out_unseen = kept_unseen;
     }
     n->rest = out;
     n->rest_unseen = out_unseen;
@@ -3042,6 +3055,13 @@ bool cbm_lin_c3(CBMMemberOrders *o, const CBMRegisteredType *t, int side, CBMMem
     }
     const char *one = t->alias_of ? t->alias_of : (k == 1 ? bases[0] : NULL);
     if (one) {
+        /* A class one of whose bases, at any depth, has no C3 order has none
+         * itself (CPython refuses that base, so the class never exists): the
+         * lookup abstains, as for a class whose own merge fails. */
+        const mw_c3_t *chain = mw_c3_of(o, t->qualified_name);
+        if (!chain || chain->state != MW_C3_DONE) {
+            return false;
+        }
         /* One base or an alias: its order goes on (no copy, no C3 needed). */
         if (cbm_registry_lookup_type(o->reg, one)) {
             cbm_member_steps_push(out, CBM_MW_NEXT, one, side, CBM_MW_PLACE_SUPER);

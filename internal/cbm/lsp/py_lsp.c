@@ -1696,7 +1696,7 @@ static int py_c3_linearize(PyLSPContext *ctx, const char *type_qn, const char **
     return n;
 }
 
-/* The shared member walk of one file (C5): its orders on the C3 lineariser. */
+/* The shared member walk of one file: its orders on the C3 lineariser. */
 struct py_members {
     CBMArena arena;
     CBMMemberOrders orders;
@@ -1814,7 +1814,11 @@ const char *cbm_py_typing_spelling(const CBMFileResult *r, const char *module_qn
  * unsubscripted form (`class C(Generic[T], Visitor)`, a TypeError in CPython)
  * is read the same way: a stated limit (pylsp_typing_generic_before_plain_
  * generic_is_a_stated_limit); the exact rule needs the extractor's subscript
- * flag. Before a builtin alias (`list[T]`, `collections.abc.Mapping[K, V]`)
+ * flag. Two more TypeErrors are read as valid, with no graph effect since no
+ * such class runs: `class C(Generic[T], P)` with P an unsubscripted Protocol
+ * subclass, and `class C(Generic[T], D)` with `class D(A[int])`, where D is
+ * always written without a subscript, so not even a subscript flag would
+ * reject it (CPython 3.15.2). Before a builtin alias (`list[T]`, `collections.abc.Mapping[K, V]`)
  * CPython keeps Generic, and so does this rule: such a base is not held, so it
  * has no mark. Stated difference: before a typing alias of a class the run
  * does not hold (`typing.Mapping[K, V]`, a library's generic class) CPython
@@ -1850,6 +1854,7 @@ static void py_members_begin(PyLSPContext *ctx) {
     struct py_members *m =
         (struct py_members *)cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(struct py_members));
     if (!m) {
+        ctx->members_failed = true;
         return;
     }
     cbm_arena_init(&m->arena);
@@ -1872,7 +1877,11 @@ static void py_members_end(PyLSPContext *ctx) {
 }
 
 /* One method lookup on the walk: FOUND gives the declaring function (possible
- * hits too: Python draws what its lookup finds); `after` is super()'s class. */
+ * hits too: Python draws what its lookup finds); `after` is super()'s class.
+ * "Proven" (CBMMemberHit.prefix_complete) for `self.m()` and `super().m()`
+ * holds for an instance of the enclosing class itself: a subclass with
+ * several bases can place another class in between (CPython 3.15.2: in
+ * SC(SA).m, super().m() runs SA.m for an SC, and SE.m for an SD(SC, SE)). */
 static const CBMRegisteredFunc *py_walk_method(PyLSPContext *ctx, const char *type_qn,
                                                const char *member_name, const char *after) {
     struct py_members *m = (struct py_members *)ctx->members;
@@ -1912,7 +1921,7 @@ static bool py_walk_has_order(PyLSPContext *ctx, const char *class_qn) {
  * the walk it keeps the depth-first walk. */
 static const CBMRegisteredFunc *py_lookup_attribute(PyLSPContext *ctx, const char *type_qn,
                                                     const char *member_name) {
-    if (!ctx || !type_qn || !member_name)
+    if (!ctx || !type_qn || !member_name || ctx->members_failed)
         return NULL;
     if (ctx->members)
         return py_walk_method(ctx, type_qn, member_name, NULL);
@@ -1940,9 +1949,13 @@ static const CBMRegisteredFunc *py_lookup_super_attribute(PyLSPContext *ctx, con
     *have_mro = false;
     if (!ctx || !class_qn || !member)
         return NULL;
+    if (ctx->members_failed) {
+        *have_mro = true; /* no base-by-base fallback either */
+        return NULL;
+    }
     if (ctx->members) {
         /* The walk: no base-by-base fallback either way. A class without a C3
-         * order fails closed (the coordinator's ruling: also for super()). */
+         * order fails closed, also for super(). */
         *have_mro = true;
         return py_walk_method(ctx, class_qn, member, class_qn);
     }
@@ -6316,11 +6329,15 @@ static void py_lsp_process_tree(PyLSPContext *ctx, TSNode root) {
     }
 }
 
-/* ── the binding of a bare base name (C5) ─────────────────────────
- * A base expression runs when the class statement runs. At module level (or
- * in a class body at module level) a bare base name is the binding in force
- * at that statement: the last module-level binding of the name before it, in
- * the module's ordered namespace facts. A class statement (with bases or
+/* ── the binding of a bare base name ──────────────────────────────
+ * A base expression runs when the class statement runs. At module level a
+ * bare base name is the binding in force at that statement: the last
+ * module-level binding of the name before it, in the module's ordered
+ * namespace facts. A class statement nested in a module-level class body
+ * reads the same module-level binding, as main does: a name the enclosing
+ * class body binds first (where CPython reads that one) is not seen. A class
+ * statement inside a function reads the module's bindings at call time (below);
+ * a class of the base's name defined in that function is not seen either. A class statement (with bases or
  * decorators too) binds its class; an import binds its target; an
  * assignment, a function, an explicit shadow or a `del` leaves no class. A
  * star import before the statement, with no binding of the name after it,
@@ -6331,9 +6348,13 @@ static void py_lsp_process_tree(PyLSPContext *ctx, TSNode root) {
  * tested by pipeline_python_base_rebound_in_try_is_a_stated_limit; the exact
  * rule needs those names in the facts), nor is a `global` rebinding inside a
  * called function. A class in a function runs at call time: a name the module
- * binds more than once (or behind a star import) has no identity. Only names
- * the module also binds to a class of its own are decided: elsewhere main's
- * spelling is kept. */
+ * binds more than once (or behind a star import) has no identity. A class
+ * statement inside a compound statement is read at the places it can occupy
+ * (py_unplaced_binding). An import of a module-level `if TYPE_CHECKING:` block
+ * never runs and binds nothing. Only names the module also binds to a class
+ * of its own are decided: elsewhere main's spelling is kept. These decisions
+ * run on fresh extraction results; a stored surface holds their outcome in
+ * each class's bases (the surface codec version covers it). */
 
 static bool py_fact_binds(const CBMPyNamespaceFact *f, const char *name) {
     return f->local_name && strcmp(f->local_name, name) == 0;
@@ -6480,37 +6501,80 @@ static bool py_fact_type_checking_only(const CBMFileResult *r, const CBMPyNamesp
     return checker && !runtime;
 }
 
+/* The ordinary rule over facts [0, end): the name's last module-level binding
+ * (*at, -1 when none is in force) and how many there are (*bindings). False
+ * when a star import after the last binding, or an unparsed module, leaves
+ * the name without identity. A compound statement or one the record does not
+ * model (an attribute or tuple assignment) is no rebinding it can see, like a
+ * call or a decorator: the facts do not say which names it binds (a stated
+ * limit, as is a `global` rebinding inside a called function). An import of
+ * a module-level `if TYPE_CHECKING:` block never runs and binds nothing. */
+static bool py_binding_before(const CBMFileResult *r, int end, const char *bname, int *at,
+                              int *bindings) {
+    const CBMPyNamespaceFacts *ns = &r->py_namespace;
+    bool unknown = false;
+    *at = -1;
+    *bindings = 0;
+    for (int i = 0; i < end && i < ns->count; i++) {
+        const CBMPyNamespaceFact *f = &ns->items[i];
+        if (f->kind == CBM_PY_NS_IMPORT_STAR ||
+            (f->kind == CBM_PY_NS_UNKNOWN && f->reason == CBM_PY_NS_REASON_PARSE)) {
+            unknown = true;
+            continue;
+        }
+        if (f->kind == CBM_PY_NS_UNKNOWN || !py_fact_binds(f, bname) ||
+            f->kind == CBM_PY_NS_ALL_SET || f->kind == CBM_PY_NS_ALL_APPEND ||
+            f->kind == CBM_PY_NS_ALL_UNKNOWN || f->kind == CBM_PY_NS_ALL_DELETE ||
+            py_fact_type_checking_only(r, f))
+            continue;
+        /* A class or function statement, an import, an assignment (a VALUE
+         * shadow), a `del`. */
+        (*bindings)++;
+        *at = i;
+        unknown = false;
+    }
+    return !unknown;
+}
+
+/* What binding fact `at` gives a base: the module's own class, an import's
+ * target, or no class identity (a function, a module, a value). */
+static CBMPyBaseBinding py_binding_kind(const CBMFileResult *r, const char *module_qn, int at,
+                                        const CBMPyNamespaceFact **import) {
+    const CBMPyNamespaceFact *f = &r->py_namespace.items[at];
+    if (py_fact_is_class_def(r, module_qn, at))
+        return CBM_PY_BASE_OWN_CLASS;
+    if (f->kind == CBM_PY_NS_IMPORT_NAME && f->member_name) {
+        *import = f;
+        return CBM_PY_BASE_IMPORT;
+    }
+    return CBM_PY_BASE_NONE;
+}
+
 /* A class statement the record cannot place: one inside a module-level if /
  * try / with / for / while / match, which the facts hold as a single unknown
  * statement without the names it binds (or a module-level one whose ordinal
- * an earlier same-named definition inside such a statement shifts). Its base
- * is the module's own class only when that class is the one binding of the
- * name the record sees: the facts bind the name exactly once at module level,
- * to that class; no other definition of that qualified name exists anywhere
- * in the module (a definition inside a compound statement has one); and no
- * star import or unparsed part may bind it. Otherwise it has no identity. An
- * import or assignment of the name inside a compound statement is not seen
- * (a stated limit: the facts would need the names such a statement binds). */
+ * an earlier same-named definition inside such a statement shifts). The
+ * statement sits at one of the places it can occupy: a compound statement's
+ * fact, or a module-level definition fact of its own name. The ordinary rule
+ * is read at each of them (a place with no binding of the name in force yet
+ * is left out); when they all give the same binding, that is the base, and
+ * when they differ, it has no identity. A definition of the base's name
+ * inside a compound statement, which the facts do not list, also leaves it
+ * without identity. An import or assignment of the name inside a compound
+ * statement is not seen (a stated limit: the facts would need the names such
+ * a statement binds). Because the base rests on that assumption, an answer
+ * found through such a class beyond the class itself would be only possible;
+ * the walk reports it as for a module-level class, proven where it proves it
+ * (a stated limit too). */
 static CBMPyBaseBinding py_unplaced_binding(const CBMFileResult *r, const char *module_qn,
-                                            const char *bname) {
+                                            const char *top, bool in_function,
+                                            const char *bname,
+                                            const CBMPyNamespaceFact **import) {
     const CBMPyNamespaceFacts *ns = &r->py_namespace;
-    int bindings = 0;
-    int class_at = -1;
+    int def_facts = 0;
     for (int i = 0; i < ns->count; i++) {
-        const CBMPyNamespaceFact *f = &ns->items[i];
-        if (f->kind == CBM_PY_NS_IMPORT_STAR ||
-            (f->kind == CBM_PY_NS_UNKNOWN && f->reason == CBM_PY_NS_REASON_PARSE))
-            return CBM_PY_BASE_NONE;
-        if (f->kind == CBM_PY_NS_UNKNOWN || f->kind == CBM_PY_NS_ALL_SET ||
-            f->kind == CBM_PY_NS_ALL_APPEND || f->kind == CBM_PY_NS_ALL_UNKNOWN ||
-            f->kind == CBM_PY_NS_ALL_DELETE || !py_fact_binds(f, bname) ||
-            py_fact_type_checking_only(r, f))
-            continue;
-        bindings++;
-        class_at = i;
+        def_facts += py_fact_is_def(&ns->items[i]) && py_fact_binds(&ns->items[i], bname);
     }
-    if (bindings != 1 || !py_fact_is_class_def(r, module_qn, class_at))
-        return CBM_PY_BASE_NONE;
     size_t scope = cbm_fqn_symbol_scope_len(module_qn);
     size_t bl = strlen(bname);
     int defs = 0;
@@ -6519,7 +6583,32 @@ static CBMPyBaseBinding py_unplaced_binding(const CBMFileResult *r, const char *
         defs += qn && strlen(qn) == scope + 1 + bl && strncmp(qn, module_qn, scope) == 0 &&
                 qn[scope] == '.' && strcmp(qn + scope + 1, bname) == 0;
     }
-    return defs == 1 ? CBM_PY_BASE_OWN_CLASS : CBM_PY_BASE_NONE;
+    if (defs != def_facts)
+        return CBM_PY_BASE_NONE; /* a definition of the name inside a compound */
+    int at = -1;
+    int bindings = 0;
+    if (in_function) {
+        /* Call time: one binding, nothing unordered. */
+        if (!py_binding_before(r, ns->count, bname, &at, &bindings) || bindings != 1 || at < 0)
+            return CBM_PY_BASE_NONE;
+        return py_binding_kind(r, module_qn, at, import);
+    }
+    int chosen = -1;
+    for (int c = 0; c < ns->count; c++) {
+        const CBMPyNamespaceFact *f = &ns->items[c];
+        bool place = (f->kind == CBM_PY_NS_UNKNOWN && f->reason == CBM_PY_NS_REASON_COMPOUND) ||
+                     (top && py_fact_is_def(f) && py_fact_binds(f, top));
+        if (!place)
+            continue;
+        if (!py_binding_before(r, c, bname, &at, &bindings))
+            return CBM_PY_BASE_NONE;
+        if (at < 0)
+            continue; /* nothing of that name in force yet */
+        if (chosen >= 0 && chosen != at)
+            return CBM_PY_BASE_NONE; /* the places disagree */
+        chosen = at;
+    }
+    return chosen >= 0 ? py_binding_kind(r, module_qn, chosen, import) : CBM_PY_BASE_NONE;
 }
 
 /* THE base-binding rule, shared by the per-file registration
@@ -6543,49 +6632,15 @@ CBMPyBaseBinding cbm_py_base_binding(const CBMFileResult *r, const CBMDefinition
     bool in_function = false;
     int pos = py_def_fact_pos(r, d, module_qn, &top, &in_function);
     if (pos < 0)
-        return py_unplaced_binding(r, module_qn, bname);
-    const CBMPyNamespaceFact *bound = NULL;
+        return py_unplaced_binding(r, module_qn, top, in_function, bname, import);
     int bound_at = -1;
-    bool unknown = false;
-    int end = in_function ? ns->count : pos;
     int bindings = 0;
-    for (int i = 0; i < end; i++) {
-        const CBMPyNamespaceFact *f = &ns->items[i];
-        if (f->kind == CBM_PY_NS_IMPORT_STAR ||
-            (f->kind == CBM_PY_NS_UNKNOWN && f->reason == CBM_PY_NS_REASON_PARSE)) {
-            /* A star import binds names the module cannot list; an unparsed
-             * module has no order. A compound statement or one the record does
-             * not model (an attribute or tuple assignment) is no rebinding it
-             * can see, like a call or a decorator: the facts do not say which
-             * names it binds (a stated limit, as is a `global` rebinding inside
-             * a called function). */
-            unknown = true;
-            continue;
-        }
-        if (f->kind == CBM_PY_NS_UNKNOWN)
-            continue;
-        if (!py_fact_binds(f, bname) || f->kind == CBM_PY_NS_ALL_SET ||
-            f->kind == CBM_PY_NS_ALL_APPEND || f->kind == CBM_PY_NS_ALL_UNKNOWN ||
-            f->kind == CBM_PY_NS_ALL_DELETE || py_fact_type_checking_only(r, f))
-            continue;
-        /* The name's last binding so far: a class or function statement, an
-         * import, an assignment (a VALUE shadow), a `del`. */
-        bindings++;
-        bound = f;
-        bound_at = i;
-        unknown = false;
-    }
-    if (in_function && (bindings != 1 || unknown))
+    bool known = py_binding_before(r, in_function ? ns->count : pos, bname, &bound_at, &bindings);
+    if (in_function && (bindings != 1 || !known))
         return CBM_PY_BASE_NONE; /* call time: one binding, nothing unordered */
-    if (unknown || !bound)
+    if (!known || bound_at < 0)
         return CBM_PY_BASE_NONE;
-    if (py_fact_is_class_def(r, module_qn, bound_at))
-        return CBM_PY_BASE_OWN_CLASS;
-    if (bound->kind == CBM_PY_NS_IMPORT_NAME && bound->member_name) {
-        *import = bound;
-        return CBM_PY_BASE_IMPORT;
-    }
-    return CBM_PY_BASE_NONE; /* a function, a module, a value: no class identity */
+    return py_binding_kind(r, module_qn, bound_at, import);
 }
 
 /* The per-file registration's spelling of a bare base `bname` of `d`:

@@ -12,6 +12,7 @@
  *   G:n a group of n         X:n an exclusive group of n (traits)
  * Own members come from a real registry. Work is counted, never timed.
  */
+#include "../src/foundation/compat.h"
 #include "test_framework.h"
 #include "lsp/member_walk.h"
 #include "lsp/type_registry.h"
@@ -1459,7 +1460,7 @@ static void mc3_type(CBMTypeRegistry *reg, const char *qn, const char *alias, co
     cbm_registry_add_type(reg, rt);
 }
 
-/* Python's answers (C5 truth, c5_mro.py in python:3.12-slim): M2 D().m() runs
+/* Python's answers (CPython 3.12): M2 D().m() runs
  * C.m where a depth-first walk finds A.m; M4 LR().n() runs R.n; I1 Z(X, Y)
  * with Y(X) has no order (TypeError), Z2(Y, X) has one. An unknown base Ext
  * is a soft place where C3 puts it; an alias is its target; a cycle through
@@ -1487,7 +1488,7 @@ TEST(member_walk_c3_order) {
     mc3_type(&reg, "Al", "D", NULL, NULL);
     mc3_type(&reg, "CyA", NULL, "CyB", "X");
     mc3_type(&reg, "CyB", NULL, "CyA", "X");
-    /* P1 / P2 (c5_bind.py, CPython 3.12): C1(A, U1) runs X.m2 (U1 plain); C2(A,
+    /* P1 / P2 (CPython 3.12): C1(A, U1) runs X.m2 (U1 plain); C2(A,
      * U2) with U2(X) runs U2.m2: behind an unknown base, A's ancestor X is only
      * possible; A's own member is proven either way. */
     mc3_type(&reg, "PX", NULL, NULL, NULL);
@@ -1665,7 +1666,7 @@ static int mpf_unseen(CBMMemberOrders *o, const char *qn) {
 }
 
 /* Python's base filter (cbm_py_typing_base_filter) at the C3 input; CPython
- * 3.12.15 (c5/py/c5_typing.py). "typing.Generic" and "typing.Protocol" are the
+ * 3.12.15. "typing.Generic" and "typing.Protocol" are the
  * spellings the registrations give typing's names (cbm_py_typing_spelling);
  * pkg.Generic is a project class of that name, and "b.Generic" one the
  * registry does not hold (another file's, on the per-file route): both stay
@@ -1909,6 +1910,101 @@ static uint64_t mc3_work(mc3_shape_t shape, int n) {
     return found == want ? work : 0;
 }
 
+/* Two shapes whose C3 orders grow with the square of their depth, as
+ * CPython's own do (each class's MRO holds all of its ancestors): the ladder
+ * Xi(X(i-1), Yi), one lookup on Xn; and Ci(Mixin, Tn) for i = 1..n over a
+ * chain T1..Tn, one lookup per Ci. Counted work and the milliseconds of the
+ * lookups (orders and merges) of n classes; 0 when an answer is wrong. */
+typedef enum { MC3_LADDER, MC3_SHARED_LONG_BASE } mc3_square_shape_t;
+
+static uint64_t mc3_square_work(mc3_square_shape_t shape, int n, double *ms) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry reg;
+    cbm_registry_init(&reg, &arena);
+    const char **x = (const char **)cbm_arena_alloc(&arena, (size_t)(n + 1) * sizeof(*x));
+    const char **y = (const char **)cbm_arena_alloc(&arena, (size_t)(n + 1) * sizeof(*y));
+    for (int i = 0; i <= n; i++) {
+        x[i] = cbm_arena_sprintf(&arena, shape == MC3_LADDER ? "X%d" : "T%d", i);
+        y[i] = cbm_arena_sprintf(&arena, shape == MC3_LADDER ? "Y%d" : "C%d", i);
+    }
+    mc3_type(&reg, x[0], NULL, NULL, NULL);
+    mwt_add_method(&reg, x[0], "m");
+    for (int i = 1; i <= n; i++) {
+        if (shape == MC3_LADDER) {
+            mc3_type(&reg, y[i], NULL, NULL, NULL);
+            mc3_type(&reg, x[i], NULL, x[i - 1], y[i]);
+        } else {
+            mc3_type(&reg, x[i], NULL, x[i - 1], NULL);
+        }
+    }
+    if (shape == MC3_SHARED_LONG_BASE) {
+        mc3_type(&reg, "Mixin", NULL, NULL, NULL);
+        for (int i = 1; i <= n; i++) {
+            mc3_type(&reg, y[i], NULL, "Mixin", x[n]);
+        }
+    }
+    cbm_registry_finalize(&reg);
+    CBMMemberOrders orders;
+    cbm_member_orders_init(&orders, &reg, cbm_lin_c3, &arena);
+    CBMMemberWalker w;
+    cbm_member_walker_init(&w, &orders);
+    CBMMemberQuery q;
+    memset(&q, 0, sizeof(q));
+    q.reg = &reg;
+    q.name = "m";
+    CBMMemberHit h;
+    uint64_t found = 0;
+    uint64_t want = 0;
+    struct timespec t0;
+    struct timespec t1;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (shape == MC3_LADDER) {
+        q.type_qn = x[n];
+        found += cbm_member_lookup(&w, &q, &h) == CBM_MW_FOUND;
+        want = 1;
+    } else {
+        for (int i = 1; i <= n; i++) {
+            q.type_qn = y[i];
+            found += cbm_member_lookup(&w, &q, &h) == CBM_MW_FOUND;
+        }
+        want = (uint64_t)n;
+    }
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t1);
+    if (ms) {
+        *ms = (double)(t1.tv_sec - t0.tv_sec) * 1000.0 + (double)(t1.tv_nsec - t0.tv_nsec) / 1e6;
+    }
+    uint64_t work = w.work + orders.steps + orders.lin_work;
+    cbm_member_walker_free(&w);
+    cbm_member_orders_free(&orders);
+    cbm_arena_destroy(&arena);
+    return found == want ? work : 0;
+}
+
+/* A stated limit, pinned: the two square shapes grow by about x4 per doubling
+ * of the depth (CPython 3.15.2 itself takes 33 / 164 / 913 / 5,255 ms to create
+ * the ladder at 250 / 500 / 1,000 / 2,000). Anything worse than x4.2 per
+ * doubling fails. */
+TEST(member_walk_c3_square_shapes_are_a_stated_limit) {
+    static const char *shape_names[] = {"C3 ladder", "C3 shared long base"};
+    static const int depth[] = {250, 500, 1000, 2000};
+    for (int s = 0; s < 2; s++) {
+        uint64_t w[4];
+        double ms[4];
+        for (int i = 0; i < 4; i++) {
+            w[i] = mc3_square_work((mc3_square_shape_t)s, depth[i], &ms[i]);
+            ASSERT(w[i] > 0);
+        }
+        printf("  growth %-20s units %llu / %llu / %llu / %llu, ms %.1f / %.1f / %.1f / %.1f\n",
+               shape_names[s], (unsigned long long)w[0], (unsigned long long)w[1],
+               (unsigned long long)w[2], (unsigned long long)w[3], ms[0], ms[1], ms[2], ms[3]);
+        for (int i = 1; i < 4; i++) {
+            ASSERT(w[i] * 10 <= w[i - 1] * 42);
+        }
+    }
+    PASS();
+}
+
 TEST(member_walk_c3_growth_is_linear) {
     static const char *shape_names[] = {"C3 long single chain", "C3 wide diamond", "C3 many bases"};
     for (int s = 0; s < 3; s++) {
@@ -1977,6 +2073,7 @@ SUITE(member_walk) {
     RUN_TEST(member_walk_c3_order);
     RUN_TEST(member_walk_c3_nested_unknown_keeps_possible);
     RUN_TEST(member_walk_c3_growth_is_linear);
+    RUN_TEST(member_walk_c3_square_shapes_are_a_stated_limit);
     RUN_TEST(member_walk_c3_python_base_filter);
     RUN_TEST(member_walk_c3_python_base_filter_growth_is_linear);
 }

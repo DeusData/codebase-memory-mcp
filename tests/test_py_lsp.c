@@ -750,12 +750,15 @@ static int pyb_binding(const char *source, const char *cls, int nth, const char 
 
 /* A class statement the record cannot place (inside a module-level if / try,
  * or a module-level one whose ordinal an earlier same-named class inside an
- * `if` shifts) reads the module's own class when that class is the name's
- * one binding the record sees, and has no identity otherwise. CPython 3.15.2:
+ * `if` shifts) reads the binding the ordinary rule gives at every place it can
+ * occupy (each compound statement, each module-level definition of its name)
+ * when those agree, and has no identity when they differ. CPython 3.15.2:
  * InIf and InExcept run Base.run (InIf.__mro__ = InIf, Base, object); the
  * module-level Plain2 after an `if` holding another Plain2 runs Base.run; Sub
- * inside an `if` between `from pkg.lib import Base` and a later `class Base`
- * runs lib.Base.run, which the record cannot order: no identity. */
+ * inside the one `if` between `from pkg.lib import Base` and a later `class
+ * Base` runs lib.Base.run (the import); in two.py, with an `if` on each side
+ * of the later `class Base`, Sub sits in the second and runs two.Base.run, but
+ * the record cannot tell which `if` holds it: no identity. */
 TEST(pylsp_base_binding_unplaced_class_statement) {
     static const char mod[] = "import sys\n\nclass Base:\n    def run(self):\n        return 1\n\n"
                               "try:\n    import _no_such_module_\nexcept ImportError:\n"
@@ -771,7 +774,16 @@ TEST(pylsp_base_binding_unplaced_class_statement) {
     ASSERT_EQ(pyb_binding(mod, "InIf", 0, "Base", NULL, NULL), (int)CBM_PY_BASE_OWN_CLASS);
     ASSERT_EQ(pyb_binding(mod, "InExcept", 0, "Base", NULL, NULL), (int)CBM_PY_BASE_OWN_CLASS);
     ASSERT_EQ(pyb_binding(shifted, "Plain2", 1, "Base", NULL, NULL), (int)CBM_PY_BASE_OWN_CLASS);
-    ASSERT_EQ(pyb_binding(other, "Sub", 0, "Base", NULL, NULL), (int)CBM_PY_BASE_NONE);
+    static const char two[] = "import sys\n\nfrom pkg.lib import Base\n\n"
+                              "if sys.version_info >= (3, 0):\n    marker = 1\n\n"
+                              "class Base:\n    def run(self):\n        return 2\n\n"
+                              "if sys.version_info >= (3, 0):\n    class Sub(Base):\n        pass\n";
+    const char *module = NULL;
+    const char *member = NULL;
+    ASSERT_EQ(pyb_binding(other, "Sub", 0, "Base", &module, &member), (int)CBM_PY_BASE_IMPORT);
+    ASSERT_STR_EQ(module, "pkg.lib");
+    ASSERT_STR_EQ(member, "Base");
+    ASSERT_EQ(pyb_binding(two, "Sub", 0, "Base", NULL, NULL), (int)CBM_PY_BASE_NONE);
     PASS();
 }
 
@@ -800,12 +812,44 @@ TEST(pylsp_base_binding_skips_type_checking_import) {
     PASS();
 }
 
+/* A class one of whose bases, at any depth, has no C3 order has none itself:
+ * CPython 3.15.2 refuses `class B(X, Y)` with Y(X), so C(B) never exists.
+ * The engine answers nothing through C: no super().__init__() delegation (the
+ * base-by-base guess named B.__init__), no super().m(), no C's own member. */
+TEST(pylsp_class_under_base_without_order_answers_nothing) {
+    CBMFileResult *r = extract_py("class X:\n    def __init__(self):\n        pass\n\n"
+                                  "    def m(self):\n        return 1\n\n\n"
+                                  "class Y(X):\n    def m(self):\n        return 2\n\n\n"
+                                  "class B(X, Y):\n    pass\n\n\n"
+                                  "class C(B):\n    def __init__(self):\n        super().__init__()\n\n"
+                                  "    def go(self):\n        return super().m()\n\n"
+                                  "    def own(self):\n        return 3\n\n"
+                                  "    def call_own(self):\n        return self.own()\n");
+    ASSERT_NOT_NULL(r);
+    int lsp_from_c = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        bool from_c = rc->caller_qn && (strstr(rc->caller_qn, ".C.__init__") ||
+                                        strstr(rc->caller_qn, ".C.go") ||
+                                        strstr(rc->caller_qn, ".C.call_own"));
+        bool builtin = rc->callee_qn && strncmp(rc->callee_qn, "builtins.", 9) == 0;
+        if (from_c && !builtin && rc->strategy && strncmp(rc->strategy, "lsp_", 4) == 0) {
+            printf("  [no-order] %s -> %s %s\n", rc->caller_qn, rc->callee_qn ? rc->callee_qn : "?",
+                   rc->strategy);
+            lsp_from_c++;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(lsp_from_c, 0);
+    PASS();
+}
+
 /* The per-file partner: the imported base is a library no file holds. Its
  * spelling (libext.Transform) is no registered type, so the walk takes it as
  * a SOFT place, never as this module's later Transform: super().as_sql() is
  * GeoFuncMixin's, proven (C3 puts the first base before the unknown);
  * self.root_m() reaches MixinRoot, the first base's ancestor, only as a
- * possible hit (CPython 3.12, c5/py/c5_pipe.py: a library Transform deriving
+ * possible hit (CPython 3.12: a library Transform deriving
  * MixinRoot with its own root_m takes the call); lookup_name has no hit.
  * cbm_py_walk_hit_hook reads proven / possible (Python draws both). */
 static _Atomic int pyx1_root_proven;
@@ -872,10 +916,9 @@ TEST(pylsp_base_import_not_in_index) {
     PASS();
 }
 
-/* c5-0007: typing rewrites a base list before C3 (_GenericAlias.__mro_entries__),
+/* Typing rewrites a base list before C3 (_GenericAlias.__mro_entries__),
  * modelled by Python's base filter at the C3 input of the shared walk
- * (cbm_py_typing_base_filter). CPython 3.12.15, c5/py/c5_typing.py
- * (types.new_class): typing's Generic[T] gives no base before a later
+ * (cbm_py_typing_base_filter). CPython 3.12.15 (types.new_class): typing's Generic[T] gives no base before a later
  * subscripted generic base, or with Protocol among the bases; otherwise it
  * stays. The walk's answers are read through cbm_py_walk_hit_hook: the hit's
  * owner and whether it is proven (a soft unknown before the owner makes it
@@ -908,7 +951,7 @@ static CBMFileResult *pyg_extract(const char *source, const char *member, const 
 
 /* Typed's MRO is Typed, Visitor, Generic, object: Generic[T] is dropped
  * before the subscripted Visitor[T]. Kept, the list had no C3 order and the
- * walk failed closed (C1's depth-first walk drew the edge; mypy's shape). */
+ * walk failed closed (the engine's former depth-first walk drew the edge). */
 TEST(pylsp_typing_generic_before_generic_alias_is_dropped) {
     CBMFileResult *r = pyg_extract("from typing import Generic, TypeVar\n"
                                    "\n"
@@ -1078,10 +1121,10 @@ TEST(pylsp_typing_generic_before_unknown_base_is_kept) {
     PASS();
 }
 
-/* Review finding R1: a project class named Generic in ANOTHER file is not held
+/* A project class named Generic in ANOTHER file is not held
  * by the per-file registry, but it is no typing name: the file binds it to
  * module `a`. It stays the first base, so Visitor's member is only possible
- * (CPython 3.12.15, c5_typing.py: Typed.__mro__ = Typed, a.Generic, Visitor,
+ * (CPython 3.12.15: Typed.__mro__ = Typed, a.Generic, Visitor,
  * Generic, object, and a's visit runs). typing's is decided by the binding
  * (cbm_py_typing_spelling), never by the last segment. */
 TEST(pylsp_typing_other_files_class_named_generic_is_kept) {
@@ -5782,6 +5825,7 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_super_call);
     RUN_TEST(pylsp_base_reads_binding_at_class_statement);
     RUN_TEST(pylsp_base_import_not_in_index);
+    RUN_TEST(pylsp_class_under_base_without_order_answers_nothing);
     RUN_TEST(pylsp_base_binding_unplaced_class_statement);
     RUN_TEST(pylsp_base_binding_skips_type_checking_import);
     RUN_TEST(pylsp_typing_generic_before_generic_alias_is_dropped);
