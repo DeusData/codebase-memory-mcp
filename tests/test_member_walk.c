@@ -1572,6 +1572,64 @@ TEST(member_walk_c3_order) {
     PASS();
 }
 
+/* A member behind a nested unknown base. The registry holds NQ (declaring
+ * qm), NP(NQ), NA(NP, NU2), NC(NA, NU), NB2(NP, NU2), NA2(NB2), NC2(NA2,
+ * NU); NU and NU2 are library classes it does not hold. CPython 3.15.2: with
+ * NU2 inheriting NQ and overriding m, every one of NA, NC, NB2, NA2, NC2 runs
+ * NU2's m (NC's order is NC, NA, NP, NU2, NQ, NU); with NU2 plain, every one
+ * runs NQ's. So NQ.qm is only possible for all five, whichever order the
+ * lookups come in: a base's own possible entries are no certain place in the
+ * derived class's merge. */
+static int mc3_nested_unknown(const char *const *order, int count) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry reg;
+    cbm_registry_init(&reg, &arena);
+    mc3_type(&reg, "NQ", NULL, NULL, NULL);
+    mc3_type(&reg, "NP", NULL, "NQ", NULL);
+    mc3_type(&reg, "NA", NULL, "NP", "NU2");
+    mc3_type(&reg, "NC", NULL, "NA", "NU");
+    mc3_type(&reg, "NB2", NULL, "NP", "NU2");
+    mc3_type(&reg, "NA2", NULL, "NB2", NULL);
+    mc3_type(&reg, "NC2", NULL, "NA2", "NU");
+    mwt_add_method(&reg, "NQ", "qm");
+    cbm_registry_finalize(&reg);
+    CBMMemberOrders orders;
+    cbm_member_orders_init(&orders, &reg, cbm_lin_c3, &arena);
+    CBMMemberWalker w;
+    cbm_member_walker_init(&w, &orders);
+    CBMMemberQuery q;
+    memset(&q, 0, sizeof(q));
+    q.reg = &reg;
+    q.name = "qm";
+    CBMMemberHit h;
+    int wrong = 0;
+    for (int i = 0; i < count; i++) {
+        q.type_qn = order[i];
+        memset(&h, 0, sizeof(h));
+        CBMMemberWalkResult r = cbm_member_lookup(&w, &q, &h);
+        bool ok = r == CBM_MW_FOUND && h.owner_qn && strcmp(h.owner_qn, "NQ") == 0 &&
+                  !h.prefix_complete;
+        if (!ok) {
+            printf("  [c3] %s.qm: result %d owner %s proven %d (want NQ, possible)\n", order[i],
+                   (int)r, h.owner_qn ? h.owner_qn : "-", (int)h.prefix_complete);
+            wrong++;
+        }
+    }
+    cbm_member_walker_free(&w);
+    cbm_member_orders_free(&orders);
+    cbm_arena_destroy(&arena);
+    return wrong;
+}
+
+TEST(member_walk_c3_nested_unknown_keeps_possible) {
+    static const char *const bases_first[] = {"NA", "NB2", "NA2", "NC", "NC2"};
+    static const char *const derived_first[] = {"NC", "NC2", "NA", "NB2", "NA2"};
+    ASSERT_EQ(mc3_nested_unknown(bases_first, 5), 0);
+    ASSERT_EQ(mc3_nested_unknown(derived_first, 5), 0);
+    PASS();
+}
+
 /* A registry type with a NULL-terminated base list. */
 static void mpf_type(CBMTypeRegistry *reg, const char *qn, const char *const *bases) {
     CBMRegisteredType rt;
@@ -1917,6 +1975,7 @@ SUITE(member_walk) {
     RUN_TEST(member_walk_depth_needs_no_stack);
     RUN_TEST(member_walk_growth_is_linear);
     RUN_TEST(member_walk_c3_order);
+    RUN_TEST(member_walk_c3_nested_unknown_keeps_possible);
     RUN_TEST(member_walk_c3_growth_is_linear);
     RUN_TEST(member_walk_c3_python_base_filter);
     RUN_TEST(member_walk_c3_python_base_filter_growth_is_linear);

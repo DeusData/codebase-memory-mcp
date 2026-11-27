@@ -2537,6 +2537,12 @@ static bool mw_c3_at(const mw_c3_cur_t *c, const char **qn, bool *unseen) {
     return true;
 }
 
+/* True when the cursor stands on an entry its list holds only as possible:
+ * at or after the soft point of the node whose rest it reads. */
+static bool mw_c3_soft_here(const mw_c3_cur_t *c) {
+    return c->n && c->i >= 0 && c->n->soft_at >= 0 && c->i >= c->n->soft_at;
+}
+
 static void mw_c3_step(mw_c3_cur_t *c) {
     if (!c->n) {
         return;
@@ -2693,6 +2699,7 @@ static int8_t mw_c3_merge(CBMMemberOrders *o, mw_c3_t *n, const mw_c3_t **bases,
         seqs[i].i = -1;
     }
     memset(blist, 0, sizeof(*blist));
+    blist->soft_at = -1; /* the written bases: their order is certain */
     blist->qn = bqn[0];
     blist->unseen = bun[0] != 0;
     blist->rest = bqn + 1;
@@ -2817,7 +2824,9 @@ static int8_t mw_c3_merge(CBMMemberOrders *o, mw_c3_t *n, const mw_c3_t **bases,
     /* A class nobody can see may have any project class among its ancestors,
      * and C3 puts a class's ancestors after it. Only an entry some input
      * sequence places before the first unknown one stays ahead of it in every
-     * valid order: from the first entry that none does, nothing is proven. */
+     * valid order: from the first entry that none does, nothing is proven.
+     * A base's list counts only up to its own first possible entry: what the
+     * base holds only as possible it places nowhere for certain. */
     int u = -1;
     for (int i = 0; i < len && u < 0; i++) {
         u = out_unseen[i] ? i : -1;
@@ -2831,14 +2840,21 @@ static int8_t mw_c3_merge(CBMMemberOrders *o, mw_c3_t *n, const mw_c3_t **bases,
             const char *qn = NULL;
             bool unseen = false;
             int ahead = 0;
+            int sure = -1; /* entries ahead of the list's first possible one */
             bool found = false;
             while (!found && mw_c3_at(&scan, &qn, &unseen)) {
                 o->lin_work++;
+                if (sure < 0 && mw_c3_soft_here(&scan)) {
+                    sure = ahead;
+                }
                 found = strcmp(qn, out[u]) == 0;
                 if (!found) {
                     ahead++;
                     mw_c3_step(&scan);
                 }
+            }
+            if (found && sure >= 0 && sure < ahead) {
+                ahead = sure;
             }
             for (; found && ahead > 0 && mw_c3_at(&c, &qn, &unseen); ahead--) {
                 cbm_ht_set(before, qn, (void *)1);
