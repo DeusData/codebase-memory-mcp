@@ -1983,9 +1983,9 @@ static bool rust_import_exists(const CBMImportArray *imports, const char *local,
     return false;
 }
 
-static void rust_import_push(CBMExtractCtx *ctx, const char *full, const char *alias) {
+static void rust_import_push(CBMArena *a, CBMImportArray *imports, const char *full,
+                             const char *alias) {
     static const char self_suffix[] = "::self";
-    CBMArena *a = ctx->arena;
     if (!full || !full[0]) {
         return;
     }
@@ -2006,59 +2006,63 @@ static void rust_import_push(CBMExtractCtx *ctx, const char *full, const char *a
     if (keyword && (!alias || !alias[0])) {
         return;
     }
-    if (rust_import_exists(&ctx->result->imports, local, module_path)) {
+    if (rust_import_exists(imports, local, module_path)) {
         return;
     }
 
     CBMImport imp = {.local_name = local, .module_path = module_path};
-    cbm_imports_push(&ctx->result->imports, a, imp);
+    cbm_imports_push(imports, a, imp);
 }
 
-static void rust_import_walk(CBMExtractCtx *ctx, TSNode node, const char *prefix) {
+static void rust_import_walk(CBMArena *a, const char *source, CBMImportArray *imports, TSNode node,
+                             const char *prefix) {
     if (ts_node_is_null(node)) {
         return;
     }
 
-    CBMArena *a = ctx->arena;
     const char *kind = ts_node_type(node);
     if (strcmp(kind, "use_list") == 0) {
         uint32_t count = ts_node_named_child_count(node);
         for (uint32_t i = 0; i < count; i++) {
-            rust_import_walk(ctx, ts_node_named_child(node, i), prefix);
+            rust_import_walk(a, source, imports, ts_node_named_child(node, i), prefix);
         }
         return;
     }
     if (strcmp(kind, "scoped_use_list") == 0) {
-        char *path = rust_import_node_text_compact(a, rust_import_field(node, "path"), ctx->source);
+        char *path = rust_import_node_text_compact(a, rust_import_field(node, "path"), source);
         char *next_prefix = rust_import_join(a, prefix, path);
-        rust_import_walk(ctx, rust_import_field(node, "list"), next_prefix);
+        rust_import_walk(a, source, imports, rust_import_field(node, "list"), next_prefix);
         return;
     }
     if (strcmp(kind, "use_as_clause") == 0) {
-        char *path = rust_import_node_text_compact(a, rust_import_field(node, "path"), ctx->source);
-        char *alias =
-            rust_import_node_text_compact(a, rust_import_field(node, "alias"), ctx->source);
+        char *path = rust_import_node_text_compact(a, rust_import_field(node, "path"), source);
+        char *alias = rust_import_node_text_compact(a, rust_import_field(node, "alias"), source);
         char *full = rust_import_join(a, prefix, path);
-        rust_import_push(ctx, full, alias);
+        rust_import_push(a, imports, full, alias);
         return;
     }
     if (strcmp(kind, "use_wildcard") == 0) {
         TSNode inner =
             ts_node_named_child_count(node) > 0 ? ts_node_named_child(node, 0) : (TSNode){0};
-        char *path = rust_import_node_text_compact(a, inner, ctx->source);
+        char *path = rust_import_node_text_compact(a, inner, source);
         char *base = rust_import_join(a, prefix, path);
         char *full =
             base && base[0] ? cbm_arena_sprintf(a, "%s::*", base) : cbm_arena_strdup(a, "*");
-        rust_import_push(ctx, full, NULL);
+        rust_import_push(a, imports, full, NULL);
         return;
     }
     if (strcmp(kind, "line_comment") == 0 || strcmp(kind, "block_comment") == 0) {
         return;
     }
 
-    char *path = rust_import_node_text_compact(a, node, ctx->source);
+    char *path = rust_import_node_text_compact(a, node, source);
     char *full = rust_import_join(a, prefix, path);
-    rust_import_push(ctx, full, NULL);
+    rust_import_push(a, imports, full, NULL);
+}
+
+void cbm_rust_collect_use_declaration(CBMArena *arena, const char *source, TSNode declaration,
+                                      CBMImportArray *imports) {
+    rust_import_walk(arena, source, imports, rust_import_field(declaration, "argument"), "");
 }
 
 static void parse_rust_imports(CBMExtractCtx *ctx) {
@@ -2073,7 +2077,7 @@ static void parse_rust_imports(CBMExtractCtx *ctx) {
             continue;
         }
 
-        rust_import_walk(ctx, rust_import_field(node, "argument"), "");
+        cbm_rust_collect_use_declaration(ctx->arena, ctx->source, node, &ctx->result->imports);
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);
 }

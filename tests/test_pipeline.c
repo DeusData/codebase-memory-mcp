@@ -14960,7 +14960,7 @@ static int rust_calls_by_strategy_count(cbm_store_t *s, const char *project, con
 }
 
 TEST(pipeline_rust_generic_call_infers_option_payload) {
-    char tmp[] = "/tmp/cbm_rust_generic_XXXXXX";
+    char tmp[CBM_SZ_512] = "/tmp/cbm_rust_generic_XXXXXX";
     ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
     write_temp_file(tmp, "Cargo.toml",
                     "[package]\nname = \"generic\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
@@ -14974,17 +14974,17 @@ TEST(pipeline_rust_generic_call_infers_option_payload) {
                     "}\n");
     write_temp_file(
         tmp, "src/app.rs",
-        "use std::collections::HashMap;\n"
+        "use std::{collections::{HashMap as Records}, marker::PhantomData};\n"
         "use super::lookup;\n"
         "#[derive(Clone, Copy)]\n"
         "pub struct Session;\n"
         "impl Session { fn flush(&mut self) {} }\n"
-        "pub fn handle_session(records: HashMap<u64, Session>, key: u64) {\n"
+        "pub fn handle_session(records: Records<u64, Session>, key: u64) {\n"
         "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
         "    session.flush();\n"
         "}\n"
         "#[cfg(any())]\n"
-        "fn conflicting_key(records: HashMap<u64, Session>, key: bool) {\n"
+        "fn conflicting_key(records: Records<u64, Session>, key: bool) {\n"
         "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
         "    session.flush();\n"
         "}\n"

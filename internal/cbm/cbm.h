@@ -1694,6 +1694,9 @@ const char *cbm_php_mask_inline_html(CBMArena *arena, const char *source, int so
 // when there is no such splice. Defined in cbm.c.
 const char *cbm_c_mask_crlf_splices(CBMArena *arena, const char *source, int source_len);
 void cbm_extract_imports(CBMExtractCtx *ctx);
+/* Expand one Rust use declaration into local names and full Rust paths. */
+void cbm_rust_collect_use_declaration(CBMArena *arena, const char *source, TSNode declaration,
+                                      CBMImportArray *imports);
 void cbm_extract_usages(CBMExtractCtx *ctx);
 void cbm_extract_semantic(CBMExtractCtx *ctx);
 void cbm_extract_type_refs(CBMExtractCtx *ctx);

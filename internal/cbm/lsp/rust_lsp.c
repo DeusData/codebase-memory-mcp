@@ -5562,22 +5562,15 @@ void rust_lsp_process_file(RustLSPContext *ctx, TSNode root) {
  * 11. Per-file entry: build registry + run
  * ════════════════════════════════════════════════════════════════════ */
 
-/* Collect `use_declaration`s in the file and materialise our use map.
- * Tree-sitter-rust models the pattern as:
- *
- *   use_declaration → identifier | scoped_identifier | scoped_use_list |
- *                     use_list | use_as_clause | use_wildcard.
- *
- * We expand each of these into one or more (alias, full-path) entries. */
+/* Collect use declarations from the file and its inline modules. */
 static void rust_collect_uses(RustLSPContext *ctx, TSNode root) {
-    /* Recursive walker. */
     typedef struct stack_t {
         TSNode node;
         struct stack_t *prev;
     } stack_t;
-    stack_t *top = (stack_t *)cbm_arena_alloc(ctx->arena, sizeof(stack_t));
-    top->node = root;
-    top->prev = NULL;
+    CBMImportArray imports = {0};
+    stack_t first = {.node = root};
+    stack_t *top = &first;
     while (top) {
         TSNode n = top->node;
         top = top->prev;
@@ -5585,82 +5578,22 @@ static void rust_collect_uses(RustLSPContext *ctx, TSNode root) {
             continue;
         const char *k = ts_node_type(n);
         if (strcmp(k, "use_declaration") == 0) {
-            char *full = rust_node_text(ctx, n);
-            if (full) {
-                if (strncmp(full, "use ", 4) == 0)
-                    full += 4;
-                size_t len = strlen(full);
-                if (len > 0 && full[len - 1] == ';')
-                    full[len - 1] = '\0';
-                /* Trim leading whitespace. */
-                while (*full == ' ')
-                    full++;
-                /* Detect glob. */
-                size_t flen = strlen(full);
-                if (flen >= 3 && strcmp(full + flen - 3, "::*") == 0) {
-                    char *mod = cbm_arena_strndup(ctx->arena, full, flen - 3);
-                    rust_lsp_add_glob(ctx, convert_path_to_qn(ctx->arena, mod));
-                } else if (flen >= 1 && full[flen - 1] == '}') {
-                    /* Brace list: prefix::{a, b as c, d}. */
-                    char *lbr = strchr(full, '{');
-                    if (lbr) {
-                        size_t prefix_len = (size_t)(lbr - full);
-                        /* Strip trailing "::" from prefix. */
-                        while (prefix_len >= 2 && full[prefix_len - 1] == ':' &&
-                               full[prefix_len - 2] == ':') {
-                            prefix_len -= 2;
-                        }
-                        char *prefix = cbm_arena_strndup(ctx->arena, full, prefix_len);
-                        char *body = cbm_arena_strdup(ctx->arena, lbr + 1);
-                        size_t blen = strlen(body);
-                        if (blen > 0 && body[blen - 1] == '}')
-                            body[blen - 1] = '\0';
-                        char *save = NULL;
-                        char *tok = strtok_r(body, ",", &save);
-                        while (tok) {
-                            while (*tok == ' ')
-                                tok++;
-                            char *eb = tok + strlen(tok) - 1;
-                            while (eb > tok && *eb == ' ')
-                                *eb-- = '\0';
-                            if (*tok == '\0') {
-                                tok = strtok_r(NULL, ",", &save);
-                                continue;
-                            }
-                            /* `Read` or `Read as R`. */
-                            char *asp = strstr(tok, " as ");
-                            char *alias = NULL;
-                            char *path_part = tok;
-                            if (asp) {
-                                *asp = '\0';
-                                alias = asp + 4;
-                                while (*alias == ' ')
-                                    alias++;
-                            } else {
-                                alias = (char *)path_last_segment(tok);
-                            }
-                            char *full_path =
-                                (strcmp(tok, "self") == 0)
-                                    ? cbm_arena_strdup(ctx->arena, prefix)
-                                    : cbm_arena_sprintf(ctx->arena, "%s::%s", prefix, path_part);
-                            rust_lsp_add_use(ctx, alias, full_path);
-                            tok = strtok_r(NULL, ",", &save);
+            imports.count = 0;
+            cbm_rust_collect_use_declaration(ctx->arena, ctx->source, n, &imports);
+            for (int i = 0; i < imports.count; i++) {
+                const CBMImport *imp = &imports.items[i];
+                const char *path = imp->module_path;
+                if (strcmp(imp->local_name, "*") == 0) {
+                    size_t len = strlen(path);
+                    if (len > sizeof("::*") - 1) {
+                        const char *mod =
+                            cbm_arena_strndup(ctx->arena, path, len - (sizeof("::*") - 1));
+                        if (mod) {
+                            rust_lsp_add_glob(ctx, convert_path_to_qn(ctx->arena, mod));
                         }
                     }
                 } else {
-                    /* Single path; possibly followed by ` as X`. */
-                    char *asp = strstr(full, " as ");
-                    char *alias = NULL;
-                    char *path_part = full;
-                    if (asp) {
-                        *asp = '\0';
-                        alias = asp + 4;
-                        while (*alias == ' ')
-                            alias++;
-                    } else {
-                        alias = (char *)path_last_segment(full);
-                    }
-                    rust_lsp_add_use(ctx, alias, path_part);
+                    rust_lsp_add_use(ctx, imp->local_name, path);
                 }
             }
         }
@@ -5672,7 +5605,10 @@ static void rust_collect_uses(RustLSPContext *ctx, TSNode root) {
                 TSNode c = ts_node_child(n, i);
                 if (ts_node_is_null(c))
                     continue;
-                stack_t *nx = (stack_t *)cbm_arena_alloc(ctx->arena, sizeof(stack_t));
+                stack_t *nx = cbm_arena_alloc(ctx->arena, sizeof(*nx));
+                if (!nx) {
+                    return;
+                }
                 nx->node = c;
                 nx->prev = top;
                 top = nx;
