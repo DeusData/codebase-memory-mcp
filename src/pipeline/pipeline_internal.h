@@ -975,6 +975,9 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
                                                         CBMLanguage language, const CBMImport *imp,
                                                         CBMHashTable *namespace_map,
                                                         const cbm_scala_index_t *scala_index);
+const cbm_gbuf_node_t *cbm_pipeline_resolve_rust_type_import(const cbm_pipeline_ctx_t *ctx,
+                                                             const char *source_rel,
+                                                             const char *path);
 
 /* The import-resolution maps of one definitions/registry pass, built after
  * all definition nodes are in the graph buffer:

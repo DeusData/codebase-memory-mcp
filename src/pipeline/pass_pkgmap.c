@@ -3592,6 +3592,19 @@ static const cbm_gbuf_node_t *rust_use_resolve(const cbm_pipeline_ctx_t *ctx,
     return NULL;
 }
 
+const cbm_gbuf_node_t *cbm_pipeline_resolve_rust_type_import(const cbm_pipeline_ctx_t *ctx,
+                                                             const char *source_rel,
+                                                             const char *path) {
+    rust_use_t use;
+    if (rust_use_scope(ctx, source_rel, path, &use) != RUST_USE_SCOPED || !use.has_leaf ||
+        use.ncands == 0) {
+        return NULL;
+    }
+    /* Field types require the named item in its exact module. */
+    rust_pick_t pick = rust_use_pick(ctx, NULL, &use, &use.cands[0], true);
+    return pick.extra == 0 ? pick.node : NULL;
+}
+
 /* Language-generic strategies retain their ordering. PHP name imports with
  * no namespace information (and global uses) restrict candidates before any
  * winner is selected, so a non-PHP collision cannot hide a later PHP hit.
