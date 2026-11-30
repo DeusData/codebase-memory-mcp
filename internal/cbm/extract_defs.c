@@ -7895,6 +7895,20 @@ static void go_type_param_list(tf_names_t *b, TSNode list, const char *source) {
     }
 }
 
+/* Rust lifetimes and const parameters are not type variables. */
+static const char *rust_declared_type_params(CBMArena *a, TSNode node, const char *source) {
+    tf_names_t b = {.a = a};
+    TSNode list = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
+    uint32_t count = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode param = ts_node_named_child(list, i);
+        if (strcmp(ts_node_type(param), "type_parameter") == 0) {
+            tf_names_node(&b, ts_node_child_by_field_name(param, TS_FIELD("name")), source);
+        }
+    }
+    return b.len ? b.buf : NULL;
+}
+
 /* Go: a generic receiver `(s *Set[K, V])` declares K and V. */
 static void go_receiver_type_params(tf_names_t *b, TSNode node, bool in_args, int depth,
                                     const char *source) {
@@ -8641,6 +8655,9 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     // source node (calls are scoped to the plain QN).
     if (ctx->language == CBM_LANG_RUST) {
         def.is_test = rust_def_is_test(def.decorators);
+        if (strcmp(def.label, "Function") == 0) {
+            def_set_type_params(a, &def, rust_declared_type_params(a, node, ctx->source));
+        }
     }
 
     if (ctx->language == CBM_LANG_SWIFT) {

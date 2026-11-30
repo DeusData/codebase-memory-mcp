@@ -683,7 +683,8 @@ static const char *rust_resolve_path_expr(RustLSPContext *ctx, const char *path)
     if (!sep) {
         const char *full = rust_resolve_use(ctx, path);
         if (full) {
-            return convert_path_to_qn(ctx->arena, full);
+            return strncmp(full, "super::", 7) == 0 ? rust_resolve_path_expr(ctx, full)
+                                                    : convert_path_to_qn(ctx->arena, full);
         }
         /* Prelude name (e.g. `String`, `Vec`)? */
         const char *prelude = rust_lookup_prelude(path);
@@ -704,7 +705,9 @@ static const char *rust_resolve_path_expr(RustLSPContext *ctx, const char *path)
     if (full) {
         /* The use-map's full path already includes `head` as the last
          * segment; concat its parent with the rest. */
-        const char *full_dotted = convert_path_to_qn(ctx->arena, full);
+        const char *full_dotted = strncmp(full, "super::", 7) == 0
+                                      ? rust_resolve_path_expr(ctx, full)
+                                      : convert_path_to_qn(ctx->arena, full);
         const char *tail_dotted = convert_path_to_qn(ctx->arena, tail);
         return cbm_arena_sprintf(ctx->arena, "%s.%s", full_dotted, tail_dotted);
     }
@@ -976,6 +979,63 @@ const CBMType *rust_parse_type_node(RustLSPContext *ctx, TSNode node) {
     return cbm_type_unknown();
 }
 
+typedef struct {
+    const char *module_qn;
+    const char **type_params;
+    const CBMImportArray *imports;
+} RustSignatureParamParserContext;
+
+static const char **rust_split_type_params(CBMArena *arena, const char *params) {
+    if (!params || !params[0]) {
+        return NULL;
+    }
+    size_t count = 2;
+    for (const char *p = params; *p; p++) {
+        count += *p == '|';
+    }
+    const char **names = cbm_arena_alloc(arena, count * sizeof(*names));
+    char *buf = cbm_arena_strdup(arena, params);
+    if (!names || !buf) {
+        return NULL;
+    }
+    size_t n = 0;
+    names[n++] = buf;
+    for (char *p = buf; (p = strchr(p, '|')) != NULL; p++) {
+        *p = '\0';
+        names[n++] = p + 1;
+    }
+    names[n] = NULL;
+    return names;
+}
+
+/* Resolve constructor names in the signature's file. Its imports can use a
+ * different spelling for the same type, or bind the same spelling differently. */
+static const char *rust_signature_path(CBMArena *arena, const char *path,
+                                       const RustSignatureParamParserContext *ctx) {
+    const char *tail = strstr(path, "::");
+    size_t head_len = tail ? (size_t)(tail - path) : strlen(path);
+    const char *imported = NULL;
+    for (int i = 0; ctx->imports && i < ctx->imports->count; i++) {
+        const CBMImport *use = &ctx->imports->items[i];
+        if (!use->module_path || !use->local_name || strlen(use->local_name) != head_len ||
+            strncmp(use->local_name, path, head_len) != 0) {
+            continue;
+        }
+        if (imported && strcmp(imported, use->module_path) != 0) {
+            return NULL;
+        }
+        imported = use->module_path;
+    }
+    if (imported) {
+        path = tail ? cbm_arena_sprintf(arena, "%s%s", imported, tail) : imported;
+    }
+    if (path && strchr(path, '.') && !strstr(path, "::")) {
+        return path;
+    }
+    RustLSPContext scope = {.arena = arena, .module_qn = ctx->module_qn};
+    return rust_resolve_path_expr(&scope, path);
+}
+
 /* Parse a textual Rust type (`Vec<String>`, `&mut Foo`, `Result<T, E>`)
  * into a CBMType. Used when we receive types as strings (return types of
  * extracted `CBMDefinition`s, cross-file `CBMRustLSPDef::return_types`,
@@ -986,13 +1046,26 @@ const CBMType *rust_parse_type_node(RustLSPContext *ctx, TSNode node) {
  * without a parser. This is the same trade-off `cbm_rust_parse_return_type_text`
  * makes for Go. */
 static const CBMType *parse_type_text_with_params(CBMArena *arena, const char *text,
-                                                  const char *module_qn, const char **type_params) {
+                                                  const RustSignatureParamParserContext *ctx) {
     if (!text || !text[0]) {
         return cbm_type_unknown();
     }
     /* Skip leading whitespace + lifetime + mut markers. */
-    while (*text == ' ' || *text == '\t') {
+    while (isspace((unsigned char)*text)) {
         text++;
+    }
+    size_t len = strlen(text);
+    while (len > 0 && isspace((unsigned char)text[len - 1])) {
+        len--;
+    }
+    if (len == 0) {
+        return cbm_type_unknown();
+    }
+    if (text[len] != '\0') {
+        text = cbm_arena_strndup(arena, text, len);
+        if (!text) {
+            return cbm_type_unknown();
+        }
     }
 
     /* HRTB: `for<'a, 'b> Fn(&'a T) -> R` — strip the higher-rank
@@ -1044,7 +1117,7 @@ static const CBMType *parse_type_text_with_params(CBMArena *arena, const char *t
         if (strncmp(p, "mut ", 4) == 0) {
             p += 4;
         }
-        const CBMType *elem = parse_type_text_with_params(arena, p, module_qn, type_params);
+        const CBMType *elem = parse_type_text_with_params(arena, p, ctx);
         return cbm_type_reference(arena, elem);
     }
 
@@ -1056,8 +1129,7 @@ static const CBMType *parse_type_text_with_params(CBMArena *arena, const char *t
         } else if (strncmp(p, "mut ", 4) == 0) {
             p += 4;
         }
-        return cbm_type_pointer(arena,
-                                parse_type_text_with_params(arena, p, module_qn, type_params));
+        return cbm_type_pointer(arena, parse_type_text_with_params(arena, p, ctx));
     }
 
     /* Slice: [T] */
@@ -1076,8 +1148,7 @@ static const CBMType *parse_type_text_with_params(CBMArena *arena, const char *t
                 *q-- = '\0';
             }
         }
-        return cbm_type_slice(arena,
-                              parse_type_text_with_params(arena, inner, module_qn, type_params));
+        return cbm_type_slice(arena, parse_type_text_with_params(arena, inner, ctx));
     }
 
     /* Unit / never */
@@ -1107,7 +1178,7 @@ static const CBMType *parse_type_text_with_params(CBMArena *arena, const char *t
             }
         }
         if (!has_comma) {
-            return parse_type_text_with_params(arena, inner, module_qn, type_params);
+            return parse_type_text_with_params(arena, inner, ctx);
         }
         /* Split by top-level commas. */
         const CBMType *elems[16];
@@ -1126,8 +1197,7 @@ static const CBMType *parse_type_text_with_params(CBMArena *arena, const char *t
                 while (*start == ' ')
                     start++;
                 if (count < 15 && *start) {
-                    elems[count++] =
-                        parse_type_text_with_params(arena, start, module_qn, type_params);
+                    elems[count++] = parse_type_text_with_params(arena, start, ctx);
                 }
                 if (save == '\0')
                     break;
@@ -1146,8 +1216,11 @@ static const CBMType *parse_type_text_with_params(CBMArena *arena, const char *t
     if (lt) {
         const char *gt = text + strlen(text) - 1;
         if (*gt == '>') {
-            size_t head_len = (size_t)(lt - text);
-            char *head = cbm_arena_strndup(arena, text, head_len);
+            const char *head_end = lt;
+            while (head_end > text && isspace((unsigned char)head_end[-1])) {
+                head_end--;
+            }
+            char *head = cbm_arena_strndup(arena, text, (size_t)(head_end - text));
             /* Recursive split of args by top-level commas. */
             const char *args = lt + 1;
             size_t args_len = (size_t)(gt - args);
@@ -1168,21 +1241,20 @@ static const CBMType *parse_type_text_with_params(CBMArena *arena, const char *t
                         start++;
                     /* Skip lifetime args. */
                     if (*start != '\'' && *start && targ_count < 15) {
-                        targs[targ_count++] =
-                            parse_type_text_with_params(arena, start, module_qn, type_params);
+                        targs[targ_count++] = parse_type_text_with_params(arena, start, ctx);
                     }
                     if (save == '\0')
                         break;
                     start = q + 1;
                 }
             }
-            const char *head_qn = head;
             if (is_rust_primitive(head)) {
                 /* Primitives don't take generics in practice except for str ref — pass through. */
                 return cbm_type_builtin(arena, head);
             }
-            /* Map a few well-known std type sugars. */
-            return cbm_type_template(arena, head_qn, targs, targ_count);
+            const char *head_qn = ctx->type_params ? rust_signature_path(arena, head, ctx) : head;
+            return head_qn ? cbm_type_template(arena, head_qn, targs, targ_count)
+                           : cbm_type_unknown();
         }
     }
 
@@ -1190,9 +1262,9 @@ static const CBMType *parse_type_text_with_params(CBMArena *arena, const char *t
     if (is_rust_primitive(text)) {
         return cbm_type_builtin(arena, text);
     }
-    if (type_params) {
-        for (int i = 0; type_params[i]; i++) {
-            if (strcmp(text, type_params[i]) == 0) {
+    if (ctx->type_params) {
+        for (int i = 0; ctx->type_params[i]; i++) {
+            if (strcmp(text, ctx->type_params[i]) == 0) {
                 return cbm_type_type_param(arena, text);
             }
         }
@@ -1200,6 +1272,10 @@ static const CBMType *parse_type_text_with_params(CBMArena *arena, const char *t
     /* Self -> module-qualified placeholder caller will substitute. */
     if (strcmp(text, "Self") == 0) {
         return cbm_type_named(arena, "Self");
+    }
+    if (ctx->type_params) {
+        const char *qn = rust_signature_path(arena, text, ctx);
+        return qn ? cbm_type_named(arena, qn) : cbm_type_unknown();
     }
     /* Has `::` → absolute path; treat dotted paths as already-qualified
      * QNs (cross-file callers pass module-qualified text directly). */
@@ -1209,24 +1285,21 @@ static const CBMType *parse_type_text_with_params(CBMArena *arena, const char *t
     if (strchr(text, '.')) {
         return cbm_type_named(arena, text);
     }
-    return cbm_type_named(arena, cbm_arena_sprintf(arena, "%s.%s", module_qn, text));
+    return cbm_type_named(arena, cbm_arena_sprintf(arena, "%s.%s", ctx->module_qn, text));
 }
 
 /* Public-ish helper used by the cross-file path. */
 static const CBMType *rust_parse_return_type_text(CBMArena *arena, const char *text,
                                                   const char *module_qn) {
-    return parse_type_text_with_params(arena, text, module_qn, NULL);
+    RustSignatureParamParserContext ctx = {.module_qn = module_qn};
+    return parse_type_text_with_params(arena, text, &ctx);
 }
-
-typedef struct {
-    const char *module_qn;
-} RustSignatureParamParserContext;
 
 static const CBMType *rust_signature_param_type_adapter(CBMArena *arena, const char *text,
                                                         void *parser_ctx) {
     const RustSignatureParamParserContext *ctx =
         (const RustSignatureParamParserContext *)parser_ctx;
-    return rust_parse_return_type_text(arena, text, ctx ? ctx->module_qn : NULL);
+    return parse_type_text_with_params(arena, text, ctx);
 }
 
 /* ════════════════════════════════════════════════════════════════════
@@ -1279,77 +1352,81 @@ static const CBMType *rust_substitute_type(CBMArena *arena, const CBMType *t, co
     }
 }
 
-/* Naive Hindley-Milner-style type unification. Walks `param_type`
- * structurally against `arg_type`; whenever a `TYPE_PARAM` is bound for
- * the first time, store the corresponding `arg_type`. Subsequent
- * conflicting bindings are ignored (best-effort). */
-static void rust_unify_type(const CBMType *param_type, const CBMType *arg_type,
-                            const char **type_param_names, const CBMType **inferred,
-                            int param_count) {
-    if (!param_type || !arg_type || cbm_type_is_unknown(arg_type)) {
-        return;
+static bool rust_same_type_path(const CBMTypeRegistry *reg, const char *a, const char *b) {
+    if (!a || !b) {
+        return false;
     }
-    if (param_type->kind == CBM_TYPE_TYPE_PARAM) {
-        for (int i = 0; i < param_count; i++) {
-            if (strcmp(param_type->data.type_param.name, type_param_names[i]) == 0) {
-                if (!inferred[i]) {
-                    inferred[i] = arg_type;
+    if (strcmp(a, b) == 0) {
+        return true;
+    }
+    const CBMRegisteredType *left = cbm_registry_resolve_alias(reg, a);
+    const CBMRegisteredType *right = cbm_registry_resolve_alias(reg, b);
+    return left && left == right;
+}
+
+/* Bind only variables marked in the callee's signature. Missing argument
+ * types supply no evidence. Any known mismatch invalidates the substitution. */
+static bool rust_unify_type(const CBMTypeRegistry *reg, const CBMType *param, const CBMType *arg,
+                            const char **names, const CBMType **inferred, size_t count) {
+    if (cbm_type_is_unknown(param) || cbm_type_is_unknown(arg) ||
+        arg->kind == CBM_TYPE_TYPE_PARAM) {
+        return true;
+    }
+    if (param->kind == CBM_TYPE_TYPE_PARAM) {
+        for (size_t i = 0; i < count; i++) {
+            if (strcmp(param->data.type_param.name, names[i]) == 0) {
+                if (inferred[i]) {
+                    return cbm_type_equal(inferred[i], arg);
                 }
-                return;
+                inferred[i] = arg;
+                return true;
             }
         }
-        return;
+        return false;
     }
-    if (param_type->kind == CBM_TYPE_REFERENCE && arg_type->kind == CBM_TYPE_REFERENCE) {
-        rust_unify_type(param_type->data.reference.elem, arg_type->data.reference.elem,
-                        type_param_names, inferred, param_count);
-        return;
+    if (param->kind != arg->kind) {
+        return false;
     }
-    if (param_type->kind == CBM_TYPE_REFERENCE) {
-        rust_unify_type(param_type->data.reference.elem, arg_type, type_param_names, inferred,
-                        param_count);
-        return;
-    }
-    if (param_type->kind == CBM_TYPE_SLICE && arg_type->kind == CBM_TYPE_SLICE) {
-        rust_unify_type(param_type->data.slice.elem, arg_type->data.slice.elem, type_param_names,
-                        inferred, param_count);
-        return;
-    }
-    if (param_type->kind == CBM_TYPE_TEMPLATE && arg_type->kind == CBM_TYPE_TEMPLATE) {
-        if (param_type->data.template_type.arg_count == arg_type->data.template_type.arg_count) {
-            int ac = param_type->data.template_type.arg_count;
-            for (int i = 0; i < ac; i++) {
-                rust_unify_type(param_type->data.template_type.template_args[i],
-                                arg_type->data.template_type.template_args[i], type_param_names,
-                                inferred, param_count);
+    switch (param->kind) {
+    case CBM_TYPE_NAMED:
+        return rust_same_type_path(reg, param->data.named.qualified_name,
+                                   arg->data.named.qualified_name);
+    case CBM_TYPE_REFERENCE:
+        return rust_unify_type(reg, param->data.reference.elem, arg->data.reference.elem, names,
+                               inferred, count);
+    case CBM_TYPE_POINTER:
+        return rust_unify_type(reg, param->data.pointer.elem, arg->data.pointer.elem, names,
+                               inferred, count);
+    case CBM_TYPE_SLICE:
+        return rust_unify_type(reg, param->data.slice.elem, arg->data.slice.elem, names, inferred,
+                               count);
+    case CBM_TYPE_TEMPLATE:
+        if (param->data.template_type.arg_count != arg->data.template_type.arg_count ||
+            !rust_same_type_path(reg, param->data.template_type.template_name,
+                                 arg->data.template_type.template_name)) {
+            return false;
+        }
+        for (int i = 0; i < param->data.template_type.arg_count; i++) {
+            if (!rust_unify_type(reg, param->data.template_type.template_args[i],
+                                 arg->data.template_type.template_args[i], names, inferred,
+                                 count)) {
+                return false;
             }
         }
-        return;
-    }
-    /* TUPLE unification — needed for tuple-return generics like
-     * `fn pair<A, B>(a: A, b: B) -> (A, B)`. */
-    if (param_type->kind == CBM_TYPE_TUPLE && arg_type->kind == CBM_TYPE_TUPLE) {
-        int pc = param_type->data.tuple.count;
-        int ac = arg_type->data.tuple.count;
-        int min_ = pc < ac ? pc : ac;
-        for (int i = 0; i < min_; i++) {
-            rust_unify_type(param_type->data.tuple.elems[i], arg_type->data.tuple.elems[i],
-                            type_param_names, inferred, param_count);
+        return true;
+    case CBM_TYPE_TUPLE:
+        if (param->data.tuple.count != arg->data.tuple.count) {
+            return false;
         }
-        return;
-    }
-    /* POINTER unification. */
-    if (param_type->kind == CBM_TYPE_POINTER && arg_type->kind == CBM_TYPE_POINTER) {
-        rust_unify_type(param_type->data.pointer.elem, arg_type->data.pointer.elem,
-                        type_param_names, inferred, param_count);
-        return;
-    }
-    /* Bidirectional fallback: if `arg_type` (rather than `param_type`)
-     * carries the type-param marker, swap and retry. This lets
-     * `unify(known_concrete, fresh_var)` solve the var. */
-    if (arg_type->kind == CBM_TYPE_TYPE_PARAM) {
-        rust_unify_type(arg_type, param_type, type_param_names, inferred, param_count);
-        return;
+        for (int i = 0; i < param->data.tuple.count; i++) {
+            if (!rust_unify_type(reg, param->data.tuple.elems[i], arg->data.tuple.elems[i], names,
+                                 inferred, count)) {
+                return false;
+            }
+        }
+        return true;
+    default:
+        return cbm_type_equal(param, arg);
     }
 }
 
@@ -1361,17 +1438,17 @@ static void rust_unify_type(const CBMType *param_type, const CBMType *arg_type,
  * filled the `inferred` array, this helper walks a target type and
  * rewrites every `TYPE_PARAM` reference. */
 static const CBMType *rust_apply_subst(CBMArena *arena, const CBMType *t, const char **names,
-                                       const CBMType **inferred, int count) {
+                                       const CBMType **inferred, size_t count) {
     if (!t)
         return t;
     switch (t->kind) {
     case CBM_TYPE_TYPE_PARAM:
-        for (int i = 0; i < count; i++) {
+        for (size_t i = 0; i < count; i++) {
             if (inferred[i] && names[i] && strcmp(t->data.type_param.name, names[i]) == 0) {
                 return inferred[i];
             }
         }
-        return t;
+        return cbm_type_unknown();
     case CBM_TYPE_REFERENCE:
         return cbm_type_reference(
             arena, rust_apply_subst(arena, t->data.reference.elem, names, inferred, count));
@@ -1409,6 +1486,40 @@ static const CBMType *rust_apply_subst(CBMArena *arena, const CBMType *t, const 
     default:
         return t;
     }
+}
+
+static const CBMType *rust_infer_call_return(RustLSPContext *ctx, const CBMRegisteredFunc *fn,
+                                             TSNode args) {
+    const char **names = fn->type_param_names;
+    size_t count = 0;
+    while (names[count]) {
+        count++;
+    }
+    const CBMType **inferred = cbm_arena_alloc(ctx->arena, count * sizeof(*inferred));
+    if (!inferred) {
+        return cbm_type_unknown();
+    }
+    memset(inferred, 0, count * sizeof(*inferred));
+
+    const CBMType **param = fn->signature->data.func.param_types;
+    uint32_t argc = ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
+    for (uint32_t i = 0; i < argc; i++) {
+        TSNode child = ts_node_named_child(args, i);
+        if (ts_node_is_extra(child)) {
+            continue;
+        }
+        if (!param || !*param ||
+            !rust_unify_type(ctx->registry, *param, rust_eval_expr_type(ctx, child), names,
+                             inferred, count)) {
+            return cbm_type_unknown();
+        }
+        param++;
+    }
+    if (param && *param) {
+        return cbm_type_unknown();
+    }
+    return rust_apply_subst(ctx->arena, fn->signature->data.func.return_types[0], names, inferred,
+                            count);
 }
 
 /* ════════════════════════════════════════════════════════════════════
@@ -1611,6 +1722,19 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
                     if (f && f->signature && f->signature->kind == CBM_TYPE_FUNC) {
                         const CBMType *const *rt_arr = f->signature->data.func.return_types;
                         if (rt_arr && rt_arr[0]) {
+                            if (!f->receiver_type && f->type_param_names) {
+                                if (strcmp(fk, "identifier") == 0 &&
+                                    cbm_scope_contains(ctx->current_scope, path)) {
+                                    const CBMType *local =
+                                        cbm_scope_lookup(ctx->current_scope, path);
+                                    return local && local->kind == CBM_TYPE_FUNC &&
+                                                   local->data.func.return_types &&
+                                                   local->data.func.return_types[0]
+                                               ? local->data.func.return_types[0]
+                                               : cbm_type_unknown();
+                                }
+                                return rust_infer_call_return(ctx, f, args_node);
+                            }
                             const CBMType *ret = rt_arr[0];
                             /* Constructor-style on a stdlib receiver with
                              * `unknown` return — substitute the receiver
@@ -3836,8 +3960,10 @@ static void rust_bind_pattern(RustLSPContext *ctx, TSNode pattern, const CBMType
     }
     if (strcmp(kind, "ref_pattern") == 0 || strcmp(kind, "mut_pattern") == 0 ||
         strcmp(kind, "reference_pattern") == 0) {
-        if (ts_node_named_child_count(pattern) > 0) {
-            rust_bind_pattern(ctx, ts_node_named_child(pattern, 0), type);
+        uint32_t child_count = ts_node_named_child_count(pattern);
+        if (child_count > 0) {
+            /* A named mutable_specifier can precede the nested pattern. */
+            rust_bind_pattern(ctx, ts_node_named_child(pattern, child_count - 1), type);
         }
         return;
     }
@@ -6353,6 +6479,12 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena,
                     rust_canonical_impl_trait(arena, reg, &trait_names, d->trait_qn, def_mod);
             }
 
+            if (strcmp(d->label, "Function") == 0) {
+                rf.type_param_names = rust_split_type_params(arena, d->type_params);
+            }
+            RustSignatureParamParserContext parser_ctx = {.module_qn = def_mod,
+                                                          .type_params = rf.type_param_names,
+                                                          .imports = d->signature_imports};
             /* Build sig from return_types text. */
             const CBMType **ret_types = NULL;
             if (d->return_types && d->return_types[0]) {
@@ -6371,7 +6503,8 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena,
                         char save = *p;
                         *p = '\0';
                         if (start[0]) {
-                            ret_types[idx++] = rust_parse_return_type_text(arena, start, def_mod);
+                            ret_types[idx++] =
+                                parse_type_text_with_params(arena, start, &parser_ctx);
                         }
                         if (save == '\0')
                             break;
@@ -6380,7 +6513,6 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena,
                 }
                 ret_types[idx] = NULL;
             }
-            RustSignatureParamParserContext parser_ctx = {.module_qn = def_mod};
             const CBMType **param_types = cbm_type_materialize_signature_params(
                 arena, d->signature_param_types, d->signature_param_count,
                 rust_signature_param_type_adapter, &parser_ctx);
@@ -6479,6 +6611,8 @@ CBMTypeRegistry *cbm_rust_build_cross_registry(CBMArena *arena, CBMLSPDef *defs,
             rdefs[n].method_names_str = defs[i].method_names_str;
             rdefs[n].signature_param_types = defs[i].signature_param_types;
             rdefs[n].signature_param_count = defs[i].signature_param_count;
+            rdefs[n].type_params = defs[i].rust_type_params;
+            rdefs[n].signature_imports = defs[i].rust_signature_imports;
             rdefs[n].trait_qn = defs[i].trait_qn;
             rdefs[n].is_interface = defs[i].is_interface;
             rdefs[n].is_rust_impl_relation = defs[i].is_rust_impl_relation;

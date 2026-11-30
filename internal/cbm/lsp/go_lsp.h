@@ -133,6 +133,9 @@ typedef struct {
     /* The rules the type's mixin uses apply to their members, as
      * CBMDefTypeFacts.member_rules (PHP `insteadof` / `as`). NULL = none. */
     const char *member_rules;
+    /* Rust generic free-function signatures use declaration-site names. */
+    const char *rust_type_params; /* '|'-separated type parameter names */
+    const CBMImportArray *rust_signature_imports;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

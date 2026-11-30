@@ -345,10 +345,8 @@ typedef struct {
     const struct CBMDefTypeFacts *type_facts;
 } CBMDefinition;
 
-/* Facts of one Go, Python or PHP definition that no graph property carries;
- * only the cross-file step reads them (src/pipeline/type_scope.h, the Go,
- * Python and PHP cross registrars, the member lookup lsp/member_walk.h).
- * Every field is NULL when absent. */
+/* Declared-type facts that no graph property carries. The LSP registrars
+ * and the pipeline's type-scope step use them. Each field is NULL when absent. */
 typedef struct CBMDefTypeFacts {
     /* The names its type parameter lists declare, '|'-joined: Python PEP 695
      * (`def f[T, *Ts, **P]`, `class C[T]`), Go (`func F[K, V any]`, a generic

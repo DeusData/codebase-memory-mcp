@@ -851,6 +851,9 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
             dst->signature_param_count = src->signature_param_count;
         }
     }
+    if (lang == CBM_LANG_RUST && facts && facts->type_params) {
+        dst->rust_type_params = cbm_arena_strdup(arena, facts->type_params);
+    }
     if (lang == CBM_LANG_GO && facts && facts->type_params) {
         /* A type parameter is never the package's type of its name: the
          * registrars see `any` for it (pxc_go_mask_type_params). */
@@ -1361,6 +1364,26 @@ static int pxc_build_py_namespace_records(CBMArena *arena, const CBMFileResult *
     return written;
 }
 
+/* Keep one declaration-site import list per file with generic Rust functions.
+ * The collector can release a spilled file result before the registry is built. */
+static const CBMImportArray *pxc_copy_rust_signature_imports(CBMArena *arena,
+                                                             const CBMImportArray *imports) {
+    CBMImportArray *copy = cbm_arena_alloc(arena, sizeof(*copy));
+    CBMImport *items = cbm_arena_alloc(arena, (size_t)imports->count * sizeof(*items));
+    if (!copy || !items) {
+        return NULL;
+    }
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *src = &imports->items[i];
+        items[i] = (CBMImport){
+            .local_name = src->local_name ? cbm_arena_strdup(arena, src->local_name) : NULL,
+            .module_path = src->module_path ? cbm_arena_strdup(arena, src->module_path) : NULL,
+        };
+    }
+    *copy = (CBMImportArray){.items = items, .count = imports->count};
+    return copy;
+}
+
 /* Collect a project-wide CBMLSPDef[] from all cached results. Returns a
  * malloc'd array (caller frees) of length *out_count. String fields are
  * borrowed from cache[i]->arena and from def_modules[i] (also borrowed).
@@ -1483,9 +1506,17 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
             bs.reg = ctx->registry;
             bs.gbuf = ctx->gbuf;
         }
+        const CBMImportArray *rust_signature_imports = NULL;
         for (int di = 0; di < fr->defs.count; di++) {
             if (pxc_build_lsp_def(arena, &fr->defs.items[di], def_modules[fi], namespace_name,
                                   files[fi].language, &defs[idx], bs.reg ? &bs : NULL) == 0) {
+                if (defs[idx].rust_type_params && fr->imports.count > 0) {
+                    if (!rust_signature_imports) {
+                        rust_signature_imports =
+                            pxc_copy_rust_signature_imports(arena, &fr->imports);
+                    }
+                    defs[idx].rust_signature_imports = rust_signature_imports;
+                }
                 idx++;
             }
         }
@@ -2241,6 +2272,8 @@ static CBMRustLSPDef *pxc_lspdefs_to_rust(CBMArena *arena, const CBMLSPDef *defs
         out[n].method_names_str = defs[i].method_names_str;
         out[n].signature_param_types = defs[i].signature_param_types;
         out[n].signature_param_count = defs[i].signature_param_count;
+        out[n].type_params = defs[i].rust_type_params;
+        out[n].signature_imports = defs[i].rust_signature_imports;
         out[n].trait_qn = defs[i].trait_qn;
         out[n].is_interface = defs[i].is_interface;
         out[n].is_rust_impl_relation = defs[i].is_rust_impl_relation;
