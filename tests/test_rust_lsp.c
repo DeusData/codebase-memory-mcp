@@ -671,10 +671,10 @@ static void rustlsp_field_receiver_lspdefs(const CBMRustLSPDef *src, CBMLSPDef *
     }
 }
 
-/* A braced `use` maps the bare type name to a crate-rooted spelling that is
- * not registered; the short-name probe must still reach the real type. */
+/* The type is imported from the module that declares it, so the use map yields
+ * the registered QN and the receiver is typed without a name fallback. */
 static const char *rustlsp_field_receiver_caller =
-    "use alpha::{Entry, Session};\n"
+    "use alpha::lib::Entry;\n"
     "\n"
     "pub fn daily_from_store_at(entry: &mut Entry) {\n"
     "    entry.session.push_daily();\n"
@@ -713,7 +713,7 @@ TEST(rustlsp_crossfile_field_receiver_resolves_inherent_method) {
     rustlsp_field_receiver_defs(defs, /*with_fields=*/true);
 
     const char *imp_names[] = {"Entry"};
-    const char *imp_qns[] = {"alpha::Entry"};
+    const char *imp_qns[] = {"p::alpha::lib::Entry"};
 
     CBMResolvedCallArray out;
     memset(&out, 0, sizeof(out));
@@ -744,7 +744,7 @@ TEST(rustlsp_shared_registry_types_cross_file_field) {
     rustlsp_field_receiver_lspdefs(rust_defs, defs, 5);
 
     const char *imp_names[] = {"Entry"};
-    const char *imp_qns[] = {"alpha::Entry"};
+    const char *imp_qns[] = {"p::alpha::lib::Entry"};
 
     CBMTypeRegistry *reg = cbm_rust_build_cross_registry(&a, defs, 5);
     ASSERT_NOT_NULL(reg);

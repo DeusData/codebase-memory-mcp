@@ -468,6 +468,58 @@ static const char *rust_trait_name_index_lookup(const RustTraitNameIndex *index,
     return reg->types[type_index].qualified_name;
 }
 
+/* Canonical last-segment index over the registry's types, for the field fold.
+ * A field's type text is written inside the owner's module, so a bare name that
+ * module does not declare usually names exactly one project type. Built once
+ * per registry (each field lookup is then O(1), never a scan per field type);
+ * a spelling two different QNs share is ambiguous and resolves to nothing, so
+ * no name binds by accident. Unlike the trait index this keys on the last
+ * segment only: a field type is written as the bare name the module imports. */
+typedef struct {
+    CBMIdxMemo unique;    /* last QN segment -> type index */
+    CBMIdxMemo ambiguous; /* last QN segment -> 1 when two QNs share it */
+} RustTypeNameIndex;
+
+static void rust_type_name_index_build(RustTypeNameIndex *index, CBMArena *arena,
+                                       const CBMTypeRegistry *reg) {
+    memset(index, 0, sizeof(*index));
+    if (!arena || !reg) {
+        return;
+    }
+    for (int i = 0; i < reg->type_count; i++) {
+        const CBMRegisteredType *type = &reg->types[i];
+        if (!type->qualified_name) {
+            continue;
+        }
+        const char *dot = strrchr(type->qualified_name, '.');
+        const char *name = dot ? dot + 1 : type->qualified_name;
+        if (!name[0]) {
+            continue;
+        }
+        int32_t previous = cbm_idxmemo_get(&index->unique, name);
+        if (previous < 0) {
+            cbm_idxmemo_put_if_absent(&index->unique, arena, name, i);
+            continue;
+        }
+        const char *previous_qn = reg->types[previous].qualified_name;
+        if (previous_qn && strcmp(previous_qn, type->qualified_name) != 0) {
+            cbm_idxmemo_put_if_absent(&index->ambiguous, arena, name, 1);
+        }
+    }
+}
+
+static const char *rust_type_name_index_lookup(const RustTypeNameIndex *index,
+                                               const CBMTypeRegistry *reg, const char *name) {
+    if (!index || !reg || !name || !name[0] || cbm_idxmemo_get(&index->ambiguous, name) >= 0) {
+        return NULL;
+    }
+    int32_t type_index = cbm_idxmemo_get(&index->unique, name);
+    if (type_index < 0 || type_index >= reg->type_count) {
+        return NULL;
+    }
+    return reg->types[type_index].qualified_name;
+}
+
 static const char *rust_canonical_impl_trait(CBMArena *arena, const CBMTypeRegistry *reg,
                                              const RustTraitNameIndex *index, const char *raw_trait,
                                              const char *def_module_qn) {
@@ -787,64 +839,6 @@ static const char *resolve_path_to_type_qn(RustLSPContext *ctx, const char *path
     return qn; /* may not be registered yet but caller can still wrap as NAMED */
 }
 
-/* ── Registered-type short-name probe ────────────────────────────────
- *
- * A bare `type_identifier` reached through a braced `use` (`use
- * alpha::{Entry, Session};`) resolves via the use map to a crate-rooted QN
- * (`alpha.Entry`), which is not the registered form (`<project>.alpha.src.
- * lib.Entry`); without a fallback the parsed type is unregistered, every
- * member access on it returns "unknown", and the call falls to the registry's
- * name-suffix fallback — the store_ffi.rs:120 class of mis-binding. The probe
- * finds the UNIQUE registered type whose QN ends with `.<name>` (case-exact;
- * Rust names are). Ambiguous (0 or ≥2) → NULL, caller keeps the old form.
- *
- * A per-file memo (owned by the RustLSPContext, arena-allocated, ≤48 names —
- * typical files touch only a handful of cross-module type names) keeps the
- * O(registry) scan from becoming O(types) per parse on large projects. */
-#define RUST_PROBE_MEMO_MAX 48
-
-static const char *rust_short_probe_type(RustLSPContext *ctx, const CBMTypeRegistry *reg,
-                                         const char *name) {
-    if (!name || !name[0]) {
-        return NULL;
-    }
-    if (ctx) {
-        for (int i = 0; i < ctx->probe_count; i++) {
-            if (strcmp(ctx->probe_memo[i].name, name) == 0) {
-                return ctx->probe_memo[i].hit;
-            }
-        }
-    }
-    const char *hit = NULL;
-    bool ambiguous = false;
-    for (const CBMTypeRegistry *r = reg; r && !ambiguous; r = r->fallback) {
-        for (int i = 0; i < r->type_count; i++) {
-            const CBMRegisteredType *rt = &r->types[i];
-            if (!rt->qualified_name) {
-                continue;
-            }
-            const char *dot = strrchr(rt->qualified_name, '.');
-            if (dot && strcmp(dot + 1, name) == 0) {
-                if (hit && strcmp(hit, rt->qualified_name) != 0) {
-                    ambiguous = true;
-                    hit = NULL;
-                    break;
-                }
-                hit = rt->qualified_name;
-            }
-        }
-    }
-    if (ctx && !ctx->probe_memo && ctx->arena) {
-        ctx->probe_memo = (RustProbeEntry *)cbm_arena_alloc(
-            ctx->arena, (size_t)RUST_PROBE_MEMO_MAX * sizeof(RustProbeEntry));
-    }
-    if (ctx && ctx->probe_memo && ctx->probe_count < RUST_PROBE_MEMO_MAX) {
-        ctx->probe_memo[ctx->probe_count++] =
-            (RustProbeEntry){.name = name, .hit = ambiguous ? NULL : hit};
-    }
-    return ambiguous ? NULL : hit;
-}
-
 const CBMType *rust_parse_type_node(RustLSPContext *ctx, TSNode node) {
     if (ts_node_is_null(node)) {
         return cbm_type_unknown();
@@ -873,16 +867,6 @@ const CBMType *rust_parse_type_node(RustLSPContext *ctx, TSNode node) {
             return cbm_type_named(ctx->arena, ctx->self_type_qn);
         }
         const char *qn = rust_resolve_path_expr(ctx, name);
-        /* Verify the resolver's form is actually registered; a use-mapped
-         * crate-rooted form (`alpha.Entry`) frequently is not, while the
-         * short name has a unique registered type. Probing lifts those. */
-        if (!cbm_registry_lookup_type(ctx->registry, qn) &&
-            !cbm_registry_lookup_func(ctx->registry, qn)) {
-            const char *probed = rust_short_probe_type(ctx, ctx->registry, name);
-            if (probed) {
-                qn = probed;
-            }
-        }
         return cbm_type_named(ctx->arena, qn);
     }
 
@@ -6416,9 +6400,12 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena,
      * zero fields: every cross-file field access (`self.session` where
      * SessionHost lives in another file) was untypable, pushing those method
      * calls to the textual fallback's suffix bucket. Parse and attach them
-     * here, after every type is registered (the type loop ran first), with a
-     * short-name probe for cross-module type texts (a field `session: Session`
-     * in spine_ffi/src/lib.rs spells a name registered in another module). */
+     * here, after every type is registered (the type loop ran first). The
+     * cross-module spellings are resolved through one last-segment index built
+     * here, so a field `session: Session` in spine_ffi/src/lib.rs names the
+     * registered Session of another module at O(1) per field. */
+    RustTypeNameIndex type_names;
+    rust_type_name_index_build(&type_names, arena, reg);
     for (int i = 0; i < def_count; i++) {
         CBMRustLSPDef *d = &defs[i];
         if (!d->field_defs || !d->field_defs[0] || !d->qualified_name || d->is_rust_impl_relation) {
@@ -6451,15 +6438,15 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena,
                 const CBMType *ft = rust_parse_return_type_text(arena, type_text, def_mod);
                 if (ft && ft->kind == CBM_TYPE_NAMED &&
                     !cbm_registry_lookup_type(reg, ft->data.named.qualified_name)) {
-                    /* Cross-module spelling: probe the SHORT name once (the
-                     * probe matches the last QN segment, so a fully qualified
-                     * text would never hit). */
+                    /* The owner's module does not declare the type: a bare
+                     * cross-module spelling. The index keys on the last QN
+                     * segment, so a qualified text would never hit. */
                     const char *qn_text = ft->data.named.qualified_name;
                     const char *last_dot = qn_text ? strrchr(qn_text, '.') : NULL;
-                    const char *probed =
-                        rust_short_probe_type(NULL, reg, last_dot ? last_dot + 1 : qn_text);
-                    if (probed) {
-                        ft = cbm_type_named(arena, probed);
+                    const char *hit = rust_type_name_index_lookup(
+                        &type_names, reg, last_dot ? last_dot + 1 : qn_text);
+                    if (hit) {
+                        ft = cbm_type_named(arena, hit);
                     }
                 }
                 if (fc == 0) {

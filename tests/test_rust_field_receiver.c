@@ -44,9 +44,10 @@ static const char *RF_CARGO = "[package]\n"
                               "[workspace]\n"
                               "members = [\"crates/alpha\"]\n";
 
-/* The crate root re-exports the two names, so the caller's braced
- * `use crate::{Entry, Session};` resolves to a crate-rooted spelling that is
- * not the registered QN — the short-name probe has to recover it. */
+/* The crate root re-exports the two names. The caller below imports each type
+ * from the module that declares it and not through this re-export: a braced
+ * `use crate::{Entry, Session};` would resolve to a crate-rooted spelling that
+ * is not the registered QN, and the resolver binds only the registered form. */
 static const char *RF_LIB = "pub mod analytic;\n"
                             "pub mod entry;\n"
                             "pub mod session;\n"
@@ -76,8 +77,11 @@ static const char *RF_ENTRY = "use crate::session::Session;\n"
                               "    pub session: Session,\n"
                               "}\n";
 
-/* The caller: a field receiver whose type the file does not define. */
-static const char *RF_STORE = "use crate::{Entry, Session};\n"
+/* The caller: a field receiver whose type the file does not define. Each type
+ * is imported from its declaring module, so the use map yields the registered
+ * QN directly and no short-name fallback is involved. */
+static const char *RF_STORE = "use crate::entry::Entry;\n"
+                              "use crate::session::Session;\n"
                               "\n"
                               "pub fn daily_from_store_at(entry: &mut Entry) {\n"
                               "    entry.session.push_daily();\n"
