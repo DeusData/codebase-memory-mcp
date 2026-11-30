@@ -1602,6 +1602,119 @@ TEST(cypher_exec_where_regex_oversized_pattern_matches_nothing) {
     PASS();
 }
 
+/* issue #3022: an `=~` pattern the regex compiler rejects must not read as "no
+ * such name". An unbalanced group is invalid in every regex dialect; before the
+ * fix the compile failure became "row does not match" on every row with no
+ * sign of it: rc 0, no rows, no warning, and under NOT every row. The engine
+ * keeps answering, as it does for an oversized pattern, and the result's
+ * warning names the pattern that never ran. */
+TEST(cypher_exec_where_regex_invalid_pattern_is_reported_issue3022) {
+    cbm_store_t *s = setup_cypher_store();
+
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s, "MATCH (f:Function) WHERE f.name =~ \".*Order(\" RETURN f.name",
+                                "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 0);
+    ASSERT_NOT_NULL(r.warning);
+    ASSERT_NOT_NULL(strstr(r.warning, "=~ pattern '.*Order('"));
+    ASSERT_NOT_NULL(strstr(r.warning, "not a valid POSIX extended regular expression"));
+    cbm_cypher_result_free(&r);
+
+    /* Under NOT the swallowed failure turns into "every row matches": the rows
+     * are whatever the negation makes of a comparison that was never run, so
+     * only the warning is pinned here. */
+    cbm_cypher_result_t rn = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) WHERE NOT f.name =~ \".*Order(\" RETURN f.name",
+                            "test", 0, &rn);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NOT_NULL(rn.warning);
+    ASSERT_NOT_NULL(strstr(rn.warning, "=~ pattern '.*Order('"));
+    cbm_cypher_result_free(&rn);
+
+    /* The reporter's case: the Neo4j-style inline flag. POSIX ERE has no
+     * `(?i)` group, so regcomp refuses it and the warning names it. A regex
+     * backend that does accept the flag (the TRE build used on Windows parses
+     * `(?...)`) must then match case-insensitively. No rows and no warning is
+     * the one wrong answer. */
+    cbm_cypher_result_t ri = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) WHERE f.name =~ \"(?i).*order.*\" RETURN f.name",
+                            "test", 0, &ri);
+    ASSERT_EQ(rc, 0);
+    if (ri.warning) {
+        ASSERT_EQ(ri.row_count, 0);
+        ASSERT_NOT_NULL(strstr(ri.warning, "=~ pattern '(?i).*order.*'"));
+    } else {
+        ASSERT_EQ(ri.row_count, 3);
+    }
+    cbm_cypher_result_free(&ri);
+
+    /* The warning echoes at most 127 bytes of the pattern: a longer one is cut
+     * on a code point boundary (here inside a run of two-byte "é") and marked. */
+    char longq[400];
+    char *w = longq;
+    w += snprintf(w, sizeof(longq), "MATCH (f:Function) WHERE f.name =~ \"(");
+    for (int i = 0; i < 100; i++) {
+        w += snprintf(w, (size_t)(longq + sizeof(longq) - w), "\xc3\xa9");
+    }
+    snprintf(w, (size_t)(longq + sizeof(longq) - w), "\" RETURN f.name");
+    cbm_cypher_result_t rl = {0};
+    rc = cbm_cypher_execute(s, longq, "test", 0, &rl);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NOT_NULL(rl.warning);
+    ASSERT_NOT_NULL(strstr(rl.warning, "\xc3\xa9...' is not a valid"));
+    ASSERT_NULL(strstr(rl.warning, "\xc3...")); /* no half code point before the mark */
+    cbm_cypher_result_free(&rl);
+
+    /* `a.name =~ b.name` (#2591) reads its pattern from the row. Graph data is
+     * not echoed into the warning, and only the rows whose value does not
+     * compile compare false: Caller calls one function whose name is a pattern
+     * that matches "Caller" and one whose name is an unbalanced group. */
+    cbm_store_t *ps = cbm_store_open_memory();
+    cbm_store_upsert_project(ps, "test", "/tmp/test");
+    cbm_node_t caller = {
+        .project = "test", .label = "Function", .name = "Caller", .qualified_name = "test.caller"};
+    cbm_node_t good = {
+        .project = "test", .label = "Function", .name = "Call.*", .qualified_name = "test.good"};
+    cbm_node_t bad = {.project = "test",
+                      .label = "Function",
+                      .name = "Unbalanced(Name",
+                      .qualified_name = "test.bad"};
+    int64_t id_caller = cbm_store_upsert_node(ps, &caller);
+    int64_t id_good = cbm_store_upsert_node(ps, &good);
+    int64_t id_bad = cbm_store_upsert_node(ps, &bad);
+    cbm_edge_t to_good = {
+        .project = "test", .source_id = id_caller, .target_id = id_good, .type = "CALLS"};
+    cbm_edge_t to_bad = {
+        .project = "test", .source_id = id_caller, .target_id = id_bad, .type = "CALLS"};
+    cbm_store_insert_edge(ps, &to_good);
+    cbm_store_insert_edge(ps, &to_bad);
+    cbm_cypher_result_t rp = {0};
+    rc = cbm_cypher_execute(ps, "MATCH (a)-[:CALLS]->(b) WHERE a.name =~ b.name RETURN b.name",
+                            "test", 0, &rp);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(rp.row_count, 1);
+    ASSERT_STR_EQ(rp.rows[0][0], "Call.*");
+    ASSERT_NOT_NULL(rp.warning);
+    ASSERT_NULL(strstr(rp.warning, "Unbalanced"));
+    ASSERT_NULL(strstr(rp.warning, "every row"));
+    ASSERT_NOT_NULL(strstr(rp.warning, "=~ pattern read from a property or alias"));
+    cbm_cypher_result_free(&rp);
+    cbm_store_close(ps);
+
+    /* A pattern that compiles is unaffected, and the previous queries' warning
+     * does not leak into this one. */
+    cbm_cypher_result_t ok = {0};
+    rc = cbm_cypher_execute(s, "MATCH (f:Function) WHERE f.name =~ \".*Order.*\"", "test", 0, &ok);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(ok.row_count, 3);
+    ASSERT_NULL(ok.warning);
+    cbm_cypher_result_free(&ok);
+
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(cypher_exec_where_contains) {
     cbm_store_t *s = setup_cypher_store();
     cbm_cypher_result_t r = {0};
@@ -1902,6 +2015,49 @@ TEST(cypher_exists_no_callers) {
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(r.row_count, 1);
     ASSERT_STR_EQ(r.rows[0][0], "HandleOrder");
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_skill_dead_code_recipe_excludes_referenced_callbacks) {
+    /* The installed skill's dead-code recipe: no inbound CALLS and no inbound
+     * CALL_REFERENCE, one edge type per EXISTS. OnEvent is a callback that
+     * Register passes by reference, so it is not a candidate; HandleOrder and
+     * Register have neither kind of caller. NOT EXISTS on CALLS alone would
+     * also list OnEvent. */
+    cbm_store_t *s = setup_cypher_store();
+    cbm_node_t reg = {.project = "test",
+                      .label = "Function",
+                      .name = "Register",
+                      .qualified_name = "test.Register",
+                      .file_path = "event.go"};
+    cbm_node_t cb = {.project = "test",
+                     .label = "Function",
+                     .name = "OnEvent",
+                     .qualified_name = "test.OnEvent",
+                     .file_path = "event.go"};
+    int64_t reg_id = cbm_store_upsert_node(s, &reg);
+    int64_t cb_id = cbm_store_upsert_node(s, &cb);
+    cbm_edge_t ref = {
+        .project = "test", .source_id = reg_id, .target_id = cb_id, .type = "CALL_REFERENCE"};
+    cbm_store_insert_edge(s, &ref);
+
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s,
+                                "MATCH (f:Function) WHERE NOT EXISTS { (f)<-[:CALLS]-() } AND NOT "
+                                "EXISTS { (f)<-[:CALL_REFERENCE]-() } RETURN f.name",
+                                "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 2);
+    bool handle = false;
+    bool regd = false;
+    for (int i = 0; i < r.row_count; i++) {
+        ASSERT(strcmp(r.rows[i][0], "OnEvent") != 0);
+        handle = handle || strcmp(r.rows[i][0], "HandleOrder") == 0;
+        regd = regd || strcmp(r.rows[i][0], "Register") == 0;
+    }
+    ASSERT(handle && regd);
     cbm_cypher_result_free(&r);
     cbm_store_close(s);
     PASS();
@@ -3484,6 +3640,160 @@ TEST(cypher_exec_where_func_arg_on_unbound_target) {
     PASS();
 }
 
+/* #2591: a WHERE comparison whose RHS is another property (a.file_path =
+ * b.file_path) failed to parse with "expected value at pos N". Fixture: Caller
+ * calls Helper in the same file and Remote in another one. */
+static cbm_store_t *setup_issue2591_store(void) {
+    cbm_store_t *s = cbm_store_open_memory();
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    cbm_node_t caller = {.project = "test",
+                         .label = "Function",
+                         .name = "Caller",
+                         .qualified_name = "test.Caller",
+                         .file_path = "a.go",
+                         .start_line = 1,
+                         .end_line = 3};
+    cbm_node_t helper = {.project = "test",
+                         .label = "Function",
+                         .name = "Helper",
+                         .qualified_name = "test.Helper",
+                         .file_path = "a.go",
+                         .start_line = 5,
+                         .end_line = 7};
+    cbm_node_t remote = {.project = "test",
+                         .label = "Function",
+                         .name = "Remote",
+                         .qualified_name = "test.Remote",
+                         .file_path = "b.go",
+                         .start_line = 1,
+                         .end_line = 2};
+    int64_t id_caller = cbm_store_upsert_node(s, &caller);
+    int64_t id_helper = cbm_store_upsert_node(s, &helper);
+    int64_t id_remote = cbm_store_upsert_node(s, &remote);
+    cbm_edge_t e1 = {
+        .project = "test", .source_id = id_caller, .target_id = id_helper, .type = "CALLS"};
+    cbm_edge_t e2 = {
+        .project = "test", .source_id = id_caller, .target_id = id_remote, .type = "CALLS"};
+    cbm_store_insert_edge(s, &e1);
+    cbm_store_insert_edge(s, &e2);
+    return s;
+}
+
+/* Run `query` on the #2591 fixture and expect exactly one row whose last
+ * column is `want`. */
+static int issue2591_expect_one(const char *query, const char *want) {
+    cbm_store_t *s = setup_issue2591_store();
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s, query, "test", 0, &r);
+    int ok = rc == 0 && r.row_count == 1 && r.col_count > 0 &&
+             strcmp(r.rows[0][r.col_count - 1], want) == 0;
+    if (!ok) {
+        printf("  query: %s\n  rc=%d rows=%d err=%s\n", query, rc, r.row_count,
+               r.error ? r.error : "(none)");
+    }
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    return ok;
+}
+
+TEST(cypher_issue2591_parse_where_property_rhs) {
+    cbm_query_t *q = NULL;
+    char *err = NULL;
+    int rc = cbm_cypher_parse("MATCH (a)-[:CALLS]->(b) WHERE a.file_path <> b.file_path RETURN a",
+                              &q, &err);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NOT_NULL(q->where);
+    ASSERT_NOT_NULL(q->where->root);
+    ASSERT_EQ(q->where->root->type, EXPR_CONDITION);
+    ASSERT_STR_EQ(q->where->root->cond.variable, "a");
+    ASSERT_STR_EQ(q->where->root->cond.property, "file_path");
+    ASSERT_STR_EQ(q->where->root->cond.op, "<>");
+    ASSERT_STR_EQ(q->where->root->cond.rhs_variable, "b");
+    ASSERT_STR_EQ(q->where->root->cond.rhs_property, "file_path");
+    ASSERT_NULL(q->where->root->cond.value);
+    cbm_query_free(q);
+    PASS();
+}
+
+TEST(cypher_issue2591_where_property_eq_and_neq) {
+    ASSERT_TRUE(issue2591_expect_one("MATCH (a)-[:CALLS]->(b) WHERE a.file_path = b.file_path "
+                                     "RETURN a.name, b.name",
+                                     "Helper"));
+    ASSERT_TRUE(issue2591_expect_one("MATCH (a)-[:CALLS]->(b) WHERE a.file_path <> b.file_path "
+                                     "RETURN a.name, b.name",
+                                     "Remote"));
+    /* Operand order does not matter, and the RHS can sit inside an AND chain
+     * next to a literal comparison. */
+    ASSERT_TRUE(issue2591_expect_one("MATCH (a)-[:CALLS]->(b) WHERE b.file_path = a.file_path "
+                                     "AND a.name = \"Caller\" RETURN b.name",
+                                     "Helper"));
+    PASS();
+}
+
+TEST(cypher_issue2591_where_property_after_with) {
+    ASSERT_TRUE(issue2591_expect_one("MATCH (a)-[:CALLS]->(b) WITH a, b "
+                                     "WHERE a.file_path = b.file_path RETURN b.name",
+                                     "Helper"));
+    /* Bare projected aliases on both sides. */
+    ASSERT_TRUE(issue2591_expect_one("MATCH (a)-[:CALLS]->(b) WITH a.file_path AS af, "
+                                     "b.file_path AS bf, b.name AS callee "
+                                     "WHERE af <> bf RETURN callee",
+                                     "Remote"));
+    PASS();
+}
+
+/* The early WHERE pass binds only the seed alias a. The RHS b is not bound
+ * there, so the leaf must be UNKNOWN; reading it as a match would let the
+ * outer NOT prune every seed before CALLS expansion. */
+TEST(cypher_issue2591_where_property_rhs_unbound_in_early_pass) {
+    ASSERT_TRUE(issue2591_expect_one(
+        "MATCH (a)-[:CALLS]->(b) WHERE NOT (a.file_path = b.file_path) RETURN b.name", "Remote"));
+    ASSERT_TRUE(issue2591_expect_one(
+        "MATCH (a)-[:CALLS]->(b) WHERE NOT a.file_path = b.file_path RETURN b.name", "Remote"));
+    PASS();
+}
+
+TEST(cypher_issue2591_where_property_numeric) {
+    /* Caller starts on line 1, Helper on 5, Remote on 1. */
+    ASSERT_TRUE(issue2591_expect_one(
+        "MATCH (a)-[:CALLS]->(b) WHERE a.start_line < b.start_line RETURN b.name", "Helper"));
+    ASSERT_TRUE(issue2591_expect_one(
+        "MATCH (a)-[:CALLS]->(b) WHERE a.start_line >= b.start_line RETURN b.name", "Remote"));
+    PASS();
+}
+
+/* A missing property is NULL, and a comparison with NULL never matches: two
+ * absent properties must not compare equal. */
+TEST(cypher_issue2591_where_property_missing_is_null) {
+    const char *queries[] = {
+        "MATCH (a)-[:CALLS]->(b) WHERE a.no_such_prop = b.no_such_prop RETURN b.name",
+        "MATCH (a)-[:CALLS]->(b) WHERE a.no_such_prop <> b.file_path RETURN b.name",
+    };
+    for (size_t i = 0; i < sizeof(queries) / sizeof(queries[0]); i++) {
+        cbm_store_t *s = setup_issue2591_store();
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, queries[i], "test", 0, &r);
+        ASSERT_EQ(rc, 0);
+        ASSERT_EQ(r.row_count, 0);
+        cbm_cypher_result_free(&r);
+        cbm_store_close(s);
+    }
+    PASS();
+}
+
+TEST(cypher_issue2591_where_function_rhs_unsupported) {
+    cbm_query_t *q = NULL;
+    char *err = NULL;
+    const char *query = "MATCH (a)-[:CALLS]->(b) WHERE a.name = toLower(b.name) RETURN a";
+    int rc = cbm_cypher_parse(query, &q, &err);
+    ASSERT_EQ(rc, -1);
+    ASSERT_NOT_NULL(err);
+    ASSERT_TRUE(strstr(err, "unsupported function 'toLower' on the right side of a WHERE "
+                            "comparison") != NULL);
+    free(err);
+    PASS();
+}
+
 TEST(cypher_exec_where_in) {
     cbm_store_t *s = setup_cypher_store();
     cbm_cypher_result_t r = {0};
@@ -4958,6 +5268,107 @@ TEST(cypher_issue305_count_star_alias) {
     PASS();
 }
 
+/* Runs one query and asserts it answers exactly one row with `want` in the
+ * first column. */
+static int expect_one_row(cbm_store_t *s, const char *project, const char *query,
+                          const char *want) {
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s, query, project, 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NULL(r.error);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], want);
+    cbm_cypher_result_free(&r);
+    return 0;
+}
+
+/* #2742: an ungrouped aggregation is one row even when MATCH/WHERE produced no
+ * input rows. count(*) over nothing is 0, not an empty result: a caller asking
+ * "how many?" must not have to read "no rows" as "zero". */
+TEST(cypher_count_star_empty_input_returns_zero) {
+    /* Empty graph: the project exists but holds no nodes. */
+    cbm_store_t *empty = cbm_store_open_memory();
+    cbm_store_upsert_project(empty, "empty", "/tmp/empty");
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(empty, "MATCH (n) RETURN count(*) AS total", "empty", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NULL(r.error);
+    ASSERT_EQ(r.col_count, 1);
+    ASSERT_STR_EQ(r.columns[0], "total");
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "0");
+    cbm_cypher_result_free(&r);
+    cbm_store_close(empty);
+
+    /* Nonempty graph, every row filtered out. */
+    cbm_store_t *s = setup_cypher_store();
+    ASSERT_EQ(expect_one_row(s, "test",
+                             "MATCH (f:Function) WHERE f.name = \"NoSuchFunction\" "
+                             "RETURN count(*) AS total",
+                             "0"),
+              0);
+    ASSERT_EQ(expect_one_row(s, "test",
+                             "MATCH (a)-[:CALLS]->(b) WHERE b.name = \"NoSuchFunction\" "
+                             "RETURN count(*)",
+                             "0"),
+              0);
+    ASSERT_EQ(expect_one_row(s, "test", "MATCH (n:NoSuchLabel) RETURN count(*)", "0"), 0);
+    ASSERT_EQ(expect_one_row(s, "test",
+                             "MATCH (f:Function) WHERE f.name = \"NoSuchFunction\" "
+                             "RETURN count(f) AS n",
+                             "0"),
+              0);
+    ASSERT_EQ(expect_one_row(s, "test",
+                             "MATCH (f:Function) WHERE f.name = \"NoSuchFunction\" "
+                             "RETURN count(DISTINCT f.name) AS n",
+                             "0"),
+              0);
+
+    /* The other aggregates in the same row take their empty-input values:
+     * sum 0, collect [], and avg/min/max null (rendered as ""). */
+    rc = cbm_cypher_execute(s,
+                            "MATCH (f:Function) WHERE f.name = \"NoSuchFunction\" "
+                            "RETURN count(*) AS c, sum(f.start_line) AS s, "
+                            "avg(f.start_line) AS a, min(f.start_line) AS lo, "
+                            "max(f.start_line) AS hi, collect(f.name) AS names",
+                            "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NULL(r.error);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "0");
+    ASSERT_STR_EQ(r.rows[0][1], "0");
+    ASSERT_STR_EQ(r.rows[0][2], "");
+    ASSERT_STR_EQ(r.rows[0][3], "");
+    ASSERT_STR_EQ(r.rows[0][4], "");
+    ASSERT_STR_EQ(r.rows[0][5], "[]");
+    cbm_cypher_result_free(&r);
+
+    /* A grouped aggregation has no group to report: still no rows. */
+    rc = cbm_cypher_execute(s,
+                            "MATCH (f:Function) WHERE f.name = \"NoSuchFunction\" "
+                            "RETURN f.label, count(*)",
+                            "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NULL(r.error);
+    ASSERT_EQ(r.row_count, 0);
+    cbm_cypher_result_free(&r);
+
+    /* SKIP still applies to the single aggregate row. */
+    rc = cbm_cypher_execute(s,
+                            "MATCH (f:Function) WHERE f.name = \"NoSuchFunction\" "
+                            "RETURN count(*) SKIP 1",
+                            "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NULL(r.error);
+    ASSERT_EQ(r.row_count, 0);
+    cbm_cypher_result_free(&r);
+
+    /* Nonempty input is unchanged. */
+    ASSERT_EQ(expect_one_row(s, "test", "MATCH (f:Function) RETURN count(*) AS total", "4"), 0);
+    cbm_store_close(s);
+    PASS();
+}
+
 /* Regression: projecting several computed/JSON properties in one row must yield
  * DISTINCT values. node_prop previously returned a single shared static buffer,
  * so every such column aliased the last property read — and because the search
@@ -6036,6 +6447,70 @@ TEST(cypher_stream_chunks_match_single_pass) {
     PASS();
 }
 
+/* WITH and RETURN must agree on nullable node, edge and property counts,
+ * while COUNT(*) still counts the OPTIONAL MATCH fallback row. */
+TEST(cypher_with_count_optional_nulls) {
+    cbm_store_t *s = setup_cypher_store();
+    const char *queries[] = {
+        "MATCH (f:Function) OPTIONAL MATCH (x)-[r:CALLS]->(f) "
+        "RETURN f.name, count(x), count(r), count(x.name), count(DISTINCT x.name), count(*) "
+        "ORDER BY f.name",
+        "MATCH (f:Function) OPTIONAL MATCH (x)-[r:CALLS]->(f) "
+        "WITH f, count(x) AS c, count(r) AS edges, count(x.name) AS names, "
+        "count(DISTINCT x.name) AS unique_names, count(*) AS rows "
+        "RETURN f.name, c, edges, names, unique_names, rows ORDER BY f.name",
+    };
+    for (size_t qi = 0; qi < sizeof(queries) / sizeof(queries[0]); qi++) {
+        cbm_cypher_result_t r = {0};
+        ASSERT_EQ(cbm_cypher_execute(s, queries[qi], "test", 0, &r), 0);
+        ASSERT_EQ(r.row_count, 4);
+        ASSERT_STR_EQ(r.rows[0][0], "HandleOrder");
+        for (int row = 0; row < r.row_count; row++) {
+            for (int col = 1; col <= 4; col++) {
+                ASSERT_STR_EQ(r.rows[row][col], row == 0 ? "0" : "1");
+            }
+            ASSERT_STR_EQ(r.rows[row][5], "1");
+        }
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_with_count_zero_callers) {
+    cbm_store_t *s = setup_cypher_store();
+    cbm_cypher_result_t r = {0};
+    ASSERT_EQ(cbm_cypher_execute(s,
+                                 "MATCH (f:Function) OPTIONAL MATCH (x)-[:CALLS]->(f) "
+                                 "WITH f, count(x) AS c WHERE c = 0 RETURN f.name, c",
+                                 "test", 0, &r),
+              0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "HandleOrder");
+    ASSERT_STR_EQ(r.rows[0][1], "0");
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_with_count_global_optional_null) {
+    cbm_store_t *s = setup_cypher_store();
+    cbm_cypher_result_t r = {0};
+    ASSERT_EQ(
+        cbm_cypher_execute(s,
+                           "MATCH (f:Function) WHERE f.name = 'HandleOrder' "
+                           "OPTIONAL MATCH (x)-[:CALLS]->(f) WITH count(x) AS c, count(*) AS rows "
+                           "RETURN c, rows",
+                           "test", 0, &r),
+        0);
+    ASSERT_EQ(r.row_count, 1);
+    ASSERT_STR_EQ(r.rows[0][0], "0");
+    ASSERT_STR_EQ(r.rows[0][1], "1");
+    cbm_cypher_result_free(&r);
+    cbm_store_close(s);
+    PASS();
+}
+
 /* OPTIONAL fallback rows (a start node with no match keeps its row, target
  * unbound) sit between the expanded rows of their neighbours in every chunk
  * layout; the multi-pattern form keeps its single pass. */
@@ -6260,6 +6735,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_issue873_distinct_order_skip_limit_dedupes_before_skip);
     RUN_TEST(cypher_issue252_tointeger);
     RUN_TEST(cypher_issue305_count_star_alias);
+    RUN_TEST(cypher_count_star_empty_input_returns_zero);
     RUN_TEST(cypher_exec_where_eq);
     RUN_TEST(cypher_exec_unlabeled_where_beyond_result_limit_issue1196);
     RUN_TEST(cypher_exec_aggregate_sees_all_edges_beyond_expansion_cap_issue1196);
@@ -6268,6 +6744,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_where_coalesce_issue874);
     RUN_TEST(cypher_exec_where_regex);
     RUN_TEST(cypher_exec_where_regex_oversized_pattern_matches_nothing);
+    RUN_TEST(cypher_exec_where_regex_invalid_pattern_is_reported_issue3022);
     RUN_TEST(cypher_exec_where_contains);
     RUN_TEST(cypher_exec_where_starts_with);
     RUN_TEST(cypher_exec_return_properties);
@@ -6286,6 +6763,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_issue874_where_unsupported_func_error);
     RUN_TEST(cypher_multi_prop_projection_no_alias);
     RUN_TEST(cypher_exists_no_callers);
+    RUN_TEST(cypher_skill_dead_code_recipe_excludes_referenced_callbacks);
     RUN_TEST(cypher_exists_has_outgoing_calls);
     RUN_TEST(cypher_exec_calls_relationship);
     RUN_TEST(cypher_exec_calls_with_where);
@@ -6354,6 +6832,13 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_where_not_source_node);
     RUN_TEST(cypher_exec_where_not_target_node_count);
     RUN_TEST(cypher_exec_where_func_arg_on_unbound_target);
+    RUN_TEST(cypher_issue2591_parse_where_property_rhs);
+    RUN_TEST(cypher_issue2591_where_property_eq_and_neq);
+    RUN_TEST(cypher_issue2591_where_property_after_with);
+    RUN_TEST(cypher_issue2591_where_property_rhs_unbound_in_early_pass);
+    RUN_TEST(cypher_issue2591_where_property_numeric);
+    RUN_TEST(cypher_issue2591_where_property_missing_is_null);
+    RUN_TEST(cypher_issue2591_where_function_rhs_unsupported);
     RUN_TEST(cypher_exec_where_in);
     RUN_TEST(cypher_exec_where_not_in);
     RUN_TEST(cypher_exec_where_is_null);
@@ -6451,6 +6936,9 @@ SUITE(cypher) {
     RUN_TEST(cypher_grouping_keeps_first_seen_groups);
     /* Streamed execution: chunked start set == single pass */
     RUN_TEST(cypher_stream_chunks_match_single_pass);
+    RUN_TEST(cypher_with_count_optional_nulls);
+    RUN_TEST(cypher_with_count_zero_callers);
+    RUN_TEST(cypher_with_count_global_optional_null);
     RUN_TEST(cypher_stream_optional_across_chunks);
     RUN_TEST(cypher_stream_limit_and_max_rows_across_chunks);
     RUN_TEST(cypher_stream_default_chunk_boundary);
