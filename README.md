@@ -615,9 +615,9 @@ running an installer.
 
 | Requirement | Check | Install |
 |-------------|-------|---------|
-| **C compiler** (gcc or clang) | `gcc --version` or `clang --version` | macOS: `xcode-select --install`, Linux: `apt install build-essential` |
+| **C compiler** (gcc or clang) | `gcc --version` or `clang --version` | macOS: `xcode-select --install`, Linux: `apt install build-essential` (Debian/Ubuntu), `zypper install gcc gcc-c++ make` (openSUSE) |
 | **C++ compiler** | `g++ --version` or `clang++ --version` | Same as above |
-| **zlib** | n/a | macOS: included, Linux: `apt install zlib1g-dev` |
+| **zlib** | n/a | macOS: included, Linux: `apt install zlib1g-dev` (Debian/Ubuntu), `zypper install zlib-devel` (openSUSE) |
 | **Git** | `git --version` | Pre-installed on most systems |
 | **Node.js 22+ and npm** | `node --version` and `npm --version` | Required for `--with-ui` |
 

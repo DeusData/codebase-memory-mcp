@@ -18,7 +18,7 @@ scripts/build.sh
 ```
 
 macOS: `xcode-select --install` provides clang.
-Linux: `sudo apt install build-essential zlib1g-dev` (Debian/Ubuntu) or `sudo dnf install gcc zlib-devel` (Fedora).
+Linux: `sudo apt install build-essential zlib1g-dev` (Debian/Ubuntu), `sudo dnf install gcc zlib-devel` (Fedora) or `sudo zypper install gcc gcc-c++ make zlib-devel` (openSUSE).
 
 The binary is output to `build/c/codebase-memory-mcp`.
 
