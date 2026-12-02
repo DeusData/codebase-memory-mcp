@@ -6863,15 +6863,59 @@ static int py_ix_last_at_or_below(const py_ix_ints_t *s, int x) {
     return k > 0 ? s->v[k - 1] : -1;
 }
 
+/* Python's builtin names: dir(builtins) of CPython 3.15.2 (`python3.15 -I`,
+ * so with the names the site module adds, as a normal run has them), 163
+ * names, sorted (strcmp order), for a binary search. */
+static const char *const py_ix_builtins[] = {
+    "ArithmeticError", "AssertionError", "AttributeError", "BaseException", "BaseExceptionGroup",
+    "BlockingIOError", "BrokenPipeError", "BufferError", "BytesWarning", "ChildProcessError",
+    "ConnectionAbortedError", "ConnectionError", "ConnectionRefusedError", "ConnectionResetError",
+    "DeprecationWarning", "EOFError", "Ellipsis", "EncodingWarning", "EnvironmentError",
+    "Exception", "ExceptionGroup", "False", "FileExistsError", "FileNotFoundError",
+    "FloatingPointError", "FutureWarning", "GeneratorExit", "IOError", "ImportCycleError",
+    "ImportError", "ImportWarning", "IndentationError", "IndexError", "InterruptedError",
+    "IsADirectoryError", "KeyError", "KeyboardInterrupt", "LookupError", "MemoryError",
+    "ModuleNotFoundError", "NameError", "None", "NotADirectoryError", "NotImplemented",
+    "NotImplementedError", "OSError", "OverflowError", "PendingDeprecationWarning",
+    "PermissionError", "ProcessLookupError", "PythonFinalizationError", "RecursionError",
+    "ReferenceError", "ResourceWarning", "RuntimeError", "RuntimeWarning", "StopAsyncIteration",
+    "StopIteration", "SyntaxError", "SyntaxWarning", "SystemError", "SystemExit", "TabError",
+    "TimeoutError", "True", "TypeError", "UnboundLocalError", "UnicodeDecodeError",
+    "UnicodeEncodeError", "UnicodeError", "UnicodeTranslateError", "UnicodeWarning", "UserWarning",
+    "ValueError", "Warning", "ZeroDivisionError", "_IncompleteInputError", "__build_class__",
+    "__debug__", "__doc__", "__import__", "__lazy_import__", "__loader__", "__name__",
+    "__package__", "__spec__", "abs", "aiter", "all", "anext", "any", "ascii", "bin", "bool",
+    "breakpoint", "bytearray", "bytes", "callable", "chr", "classmethod", "compile", "complex",
+    "copyright", "credits", "delattr", "dict", "dir", "divmod", "enumerate", "eval", "exec",
+    "exit", "filter", "float", "format", "frozendict", "frozenset", "getattr", "globals",
+    "hasattr", "hash", "help", "hex", "id", "input", "int", "isinstance", "issubclass", "iter",
+    "len", "license", "list", "locals", "map", "max", "memoryview", "min", "next", "object", "oct",
+    "open", "ord", "pow", "print", "property", "quit", "range", "repr", "reversed", "round",
+    "sentinel", "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super",
+    "tuple", "type", "vars", "zip",
+};
+
+static int py_ix_cmp_builtin(const void *key, const void *item) {
+    return strcmp((const char *)key, *(const char *const *)item);
+}
+
+static bool py_ix_is_builtin(const char *name) {
+    return bsearch(name, py_ix_builtins, sizeof(py_ix_builtins) / sizeof(py_ix_builtins[0]),
+                   sizeof(py_ix_builtins[0]), py_ix_cmp_builtin) != NULL;
+}
+
 /* A class statement the record cannot place: one inside a module-level if /
  * try / with / for / while / match, which the facts hold as a single unknown
  * statement without the names it binds (or a module-level one whose ordinal
  * an earlier same-named definition inside such a statement shifts). The
  * statement sits at one of the places it can occupy: a compound statement's
  * fact, or a module-level definition fact of its own name. The ordinary rule
- * is read at each of them (a place with no binding of the name in force yet
- * is left out); when they all give the same binding, that is the base, and
- * when they differ, it has no identity. Since the binding in force only moves
+ * is read at each of them; when they all give the same binding, that is the
+ * base, and when they differ, it has no identity. A place before the name's
+ * first module-level binding has nothing of that name in force (the class
+ * cannot sit there: CPython raises NameError) and is left out, unless the
+ * name is a builtin: then the builtin is in force there, a binding of its
+ * own, and the places differ. Since the binding in force only moves
  * forward with the position, they agree exactly when the first and the last
  * place after the name's first binding see the same one. A definition of the
  * base's name inside a compound statement, which the facts do not list, also
@@ -6908,6 +6952,8 @@ static CBMPyBaseBinding py_ix_unplaced(const CBMPyBaseIndex *ix, const char *top
     early = early2 > early ? early2 : early;
     if (early >= 0 && py_ix_below(&ix->stars, early) > 0)
         return CBM_PY_BASE_NONE;
+    if (early >= 0 && py_ix_is_builtin(bname))
+        return CBM_PY_BASE_NONE; /* the builtin is in force at that place */
     int first = py_ix_first_above(&ix->compounds, b0);
     int first2 = py_ix_first_above(own, b0);
     first = first < 0 ? first2 : (first2 >= 0 && first2 < first ? first2 : first);

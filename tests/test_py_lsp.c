@@ -869,6 +869,32 @@ TEST(pylsp_base_binding_type_checking_reimport_is_matched_by_position) {
     PASS();
 }
 
+/* For a builtin name, a place before the name's first module-level binding
+ * has the builtin in force, a different binding from the module's class, so
+ * a class the record cannot place gets no identity when such a place exists.
+ * CPython 3.15.2: FooTimeout inside `except ImportError:`, before the
+ * module's `class TimeoutError(Exception)`, has FooTimeout.__mro__ =
+ * FooTimeout, TimeoutError, OSError, Exception, BaseException, object (the
+ * builtin). The partner, FooTimeout2 inside a `try` after the module's class,
+ * reads that class: no place before the binding. */
+TEST(pylsp_base_binding_builtin_name_before_its_binding) {
+    static const char tmo[] = "try:\n    import _no_such_module_\nexcept ImportError:\n"
+                              "    class FooTimeout(TimeoutError):\n        pass\n\n"
+                              "class TimeoutError(Exception):\n    def describe(self):\n"
+                              "        return 'own'\n\n"
+                              "if __name__ == '__main__':\n    FooTimeout()\n";
+    static const char tmo2[] = "class TimeoutError(Exception):\n    def describe(self):\n"
+                               "        return 'own'\n\n"
+                               "try:\n    import _no_such_module_\nexcept ImportError:\n"
+                               "    class FooTimeout2(TimeoutError):\n        pass\n";
+    int b = pyb_binding(tmo, "FooTimeout", 0, "TimeoutError", NULL, NULL);
+    int b2 = pyb_binding(tmo2, "FooTimeout2", 0, "TimeoutError", NULL, NULL);
+    printf("  builtin name: before its binding %d, after it %d\n", b, b2);
+    ASSERT_EQ(b, (int)CBM_PY_BASE_NONE);
+    ASSERT_EQ(b2, (int)CBM_PY_BASE_OWN_CLASS);
+    PASS();
+}
+
 /* Names of any length: CPython puts no limit on an identifier, and the
  * base-binding index keys each name by its own text, so a long class name, a
  * long base name and a long alias of typing answer as short ones do. */
@@ -6066,6 +6092,7 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_base_binding_unplaced_class_statement);
     RUN_TEST(pylsp_base_binding_skips_type_checking_import);
     RUN_TEST(pylsp_base_binding_type_checking_reimport_is_matched_by_position);
+    RUN_TEST(pylsp_base_binding_builtin_name_before_its_binding);
     RUN_TEST(pylsp_base_binding_long_class_name);
     RUN_TEST(pylsp_base_binding_long_decorated_base_name);
     RUN_TEST(pylsp_typing_long_alias_of_typing);
