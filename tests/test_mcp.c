@@ -10946,6 +10946,151 @@ TEST(tool_trace_path_outbound_requires_project_symbol) {
     PASS();
 }
 
+TEST(tool_rust_unresolved_classification_reports) {
+    cbm_mcp_server_t *server = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(server);
+    cbm_store_t *store = cbm_mcp_server_store(server);
+    const char *project = "rust-classified";
+    cbm_mcp_server_set_project(server, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/rust-classified"), CBM_STORE_OK);
+    cbm_node_t node = {.project = project,
+                       .label = "Function",
+                       .name = "run",
+                       .qualified_name = "rust-classified.run",
+                       .file_path = "external.rs",
+                       .start_line = 1,
+                       .end_line = 4};
+    ASSERT_GT(cbm_store_upsert_node(store, &node), 0);
+    node.label = "Method";
+    node.name = "same";
+    node.file_path = "target.rs";
+    node.qualified_name = "rust-classified.A.same";
+    ASSERT_GT(cbm_store_upsert_node(store, &node), 0);
+    node.qualified_name = "rust-classified.B.same";
+    ASSERT_GT(cbm_store_upsert_node(store, &node), 0);
+    node.qualified_name = "rust-classified.C.same";
+    ASSERT_GT(cbm_store_upsert_node(store, &node), 0);
+    cbm_coverage_row_t rows[] = {
+        {.rel_path = "external.rs",
+         .kind = "unresolved_calls",
+         .detail = "[{\"caller\":\"rust-classified.run\",\"leaf\":\"same\",\"line\":2,"
+                   "\"classification\":\"external\"}]"},
+        {.rel_path = "candidate.rs",
+         .kind = "unresolved_calls",
+         .detail = "[{\"caller\":\"rust-classified.other\",\"leaf\":\"same\","
+                   "\"classification\":\"in_project_candidate\","
+                   "\"candidates\":[\"rust-classified.A.same\",\"rust-classified.B.same\"]}]"},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        ASSERT_EQ(cbm_store_upsert_file_hash(store, project, rows[i].rel_path, "fixture", 0, 0),
+                  CBM_STORE_OK);
+    }
+    cbm_project_t info = {0};
+    ASSERT_EQ(cbm_store_get_project(store, project, &info), CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {.generation = info.indexed_at,
+                                .index_mode = "full",
+                                .recording_status = "complete",
+                                .coverage_version = CBM_UNRESOLVED_CALL_COVERAGE_VERSION,
+                                .unresolved_calls_complete = true,
+                                .hash_records_complete = true};
+    ASSERT_EQ(cbm_store_coverage_replace_ex(store, project, rows, 2, &meta), CBM_STORE_OK);
+    cbm_project_free_fields(&info);
+
+    const struct {
+        const char *tool;
+        const char *args;
+        const char *count_a;
+        const char *count_b;
+    } cases[] = {
+        {"index_status", "{\"project\":\"rust-classified\",\"format\":\"json\"}",
+         "\"external_count\":1", "\"in_project_candidate_count\":1"},
+        {"check_index_coverage",
+         "{\"project\":\"rust-classified\",\"paths\":[\"external.rs\"],\"format\":\"json\"}",
+         "\"unresolved_external_count\":1", "\"status\":\"no_recorded_issue\""},
+    };
+    int checked = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char *out = cbm_mcp_handle_tool(server, cases[i].tool, cases[i].args);
+        checked += response_contains_json_fragment(out, cases[i].count_a) &&
+                   response_contains_json_fragment(out, cases[i].count_b);
+        free(out);
+    }
+    cbm_mcp_server_free(server);
+    ASSERT_EQ(checked, (int)(sizeof(cases) / sizeof(cases[0])));
+    PASS();
+}
+
+TEST(tool_rust_unresolved_counts_survive_truncated_sites) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    const char *project = "rust-truncated";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/rust-truncated"), CBM_STORE_OK);
+    cbm_node_t caller = {.project = project,
+                         .label = "Function",
+                         .name = "run",
+                         .qualified_name = "rust-truncated.run",
+                         .file_path = "run.rs",
+                         .start_line = 1,
+                         .end_line = 5};
+    ASSERT_GT(cbm_store_upsert_node(store, &caller), 0);
+    cbm_node_t callee = {.project = project,
+                         .label = "Function",
+                         .name = "Some",
+                         .qualified_name = "rust-truncated.Some",
+                         .file_path = "target.rs"};
+    ASSERT_GT(cbm_store_upsert_node(store, &callee), 0);
+    ASSERT_EQ(cbm_store_upsert_file_hash(store, project, "run.rs", "fixture", 0, 0), CBM_STORE_OK);
+    cbm_project_t info = {0};
+    ASSERT_EQ(cbm_store_get_project(store, project, &info), CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {.generation = info.indexed_at,
+                                .index_mode = "full",
+                                .recording_status = "complete",
+                                .coverage_version = CBM_UNRESOLVED_CALL_COVERAGE_VERSION,
+                                .unresolved_calls_complete = true,
+                                .hash_records_complete = true};
+    const char *details[] = {
+        "[{\"caller\":\"rust-truncated.run\",\"leaf\":\"Some\",\"line\":2,"
+        "\"classification\":\"external\",\"reason\":\"constructor\"},"
+        "{\"truncated\":true,\"classification_counts\":{\"external\":1201,\"in_project_candidate\":"
+        "0}}]",
+        "[{\"caller\":\"rust-truncated.run\",\"leaf\":\"Some\",\"line\":2,"
+        "\"classification\":\"external\",\"reason\":\"constructor\"},"
+        "{\"truncated\":true,\"classification_counts\":{\"external\":1201,\"in_project_candidate\":"
+        "1}}]",
+    };
+    int checked = 0;
+    for (size_t variant = 0; variant < sizeof(details) / sizeof(details[0]); variant++) {
+        cbm_coverage_row_t row = {
+            .rel_path = "run.rs", .kind = "unresolved_calls", .detail = details[variant]};
+        if (cbm_store_coverage_replace_ex(store, project, &row, 1, &meta) != CBM_STORE_OK) {
+            break;
+        }
+        char *status = cbm_mcp_handle_tool(srv, "index_status",
+                                           "{\"project\":\"rust-truncated\",\"format\":\"json\"}");
+        char *coverage =
+            cbm_mcp_handle_tool(srv, "check_index_coverage",
+                                "{\"project\":\"rust-truncated\",\"paths\":[\"run.rs\"],"
+                                "\"format\":\"json\"}");
+        checked +=
+            response_contains_json_fragment(status, "\"external_count\":1201") &&
+            response_contains_json_fragment(status, variant ? "\"in_project_candidate_count\":1"
+                                                            : "\"in_project_candidate_count\":0") &&
+            response_contains_json_fragment(status, "\"sites_truncated\":true");
+        checked +=
+            response_contains_json_fragment(coverage, "\"unresolved_external_count\":1201") &&
+            response_contains_json_fragment(coverage, variant ? "\"status\":\"unresolved_calls\""
+                                                              : "\"status\":\"no_recorded_issue\"");
+        free(status);
+        free(coverage);
+    }
+    cbm_project_free_fields(&info);
+    cbm_mcp_server_free(srv);
+    ASSERT_EQ(checked, 4);
+    PASS();
+}
+
 TEST(tool_index_unresolved_nested_functions_are_indexed) {
     char tmp[256] = "/tmp/cbm-mcp-unresolved-XXXXXX";
     char cache[256] = "/tmp/cbm-mcp-unresolved-cache-XXXXXX";
@@ -29003,6 +29148,8 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_path_truncated_evidence_is_conservative);
     RUN_TEST(tool_trace_path_marks_unresolved_call_totals_unknown);
     RUN_TEST(tool_trace_path_outbound_requires_project_symbol);
+    RUN_TEST(tool_rust_unresolved_classification_reports);
+    RUN_TEST(tool_rust_unresolved_counts_survive_truncated_sites);
     RUN_TEST(tool_index_unresolved_nested_functions_are_indexed);
     RUN_TEST(tool_trace_path_evidence_columns_match_header_issue1542);
     RUN_TEST(tool_trace_path_unreadable_confidence_reports_not_recorded);

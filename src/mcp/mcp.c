@@ -6930,6 +6930,120 @@ cleanup:
  * the graph, stored outside it). Full per-project list, capped generously. */
 enum { COVERAGE_FILE_CAP = 500 };
 
+typedef enum {
+    UNRESOLVED_UNCLASSIFIED,
+    UNRESOLVED_EXTERNAL,
+    UNRESOLVED_IN_PROJECT_CANDIDATE,
+} unresolved_class_t;
+
+typedef struct {
+    int64_t external;
+    int64_t in_project;
+    bool truncated;
+    bool sites_truncated;
+} unresolved_counts_t;
+
+static bool is_rust_source_path(const char *path) {
+    const char *ext = path ? strrchr(path, '.') : NULL;
+    return ext && strcmp(ext, ".rs") == 0;
+}
+
+static unresolved_class_t unresolved_site_class(yyjson_val *site) {
+    const char *classification = yyjson_get_str(yyjson_obj_get(site, "classification"));
+    if (classification && strcmp(classification, "external") == 0) {
+        return UNRESOLVED_EXTERNAL;
+    }
+    if (classification && strcmp(classification, "in_project_candidate") == 0) {
+        return UNRESOLVED_IN_PROJECT_CANDIDATE;
+    }
+    return UNRESOLVED_UNCLASSIFIED;
+}
+
+static bool unresolved_site_is_incomplete(yyjson_val *site) {
+    return !yyjson_is_obj(site) || yyjson_get_bool(yyjson_obj_get(site, "truncated"));
+}
+
+/* This marker carries exact file totals independently of retained details. */
+static bool unresolved_summary_counts(yyjson_val *site, unresolved_counts_t *totals) {
+    if (!yyjson_get_bool(yyjson_obj_get(site, "truncated"))) {
+        return false;
+    }
+    yyjson_val *summary = yyjson_obj_get(site, "classification_counts");
+    yyjson_val *external = yyjson_obj_get(summary, "external");
+    yyjson_val *in_project = yyjson_obj_get(summary, "in_project_candidate");
+    if (!yyjson_is_int(external) || !yyjson_is_int(in_project)) {
+        return false;
+    }
+    int64_t external_count = yyjson_get_sint(external);
+    int64_t in_project_count = yyjson_get_sint(in_project);
+    if (external_count < 0 || external_count > INT32_MAX || in_project_count < 0 ||
+        in_project_count > INT32_MAX) {
+        return false;
+    }
+    totals->external = external_count;
+    totals->in_project = in_project_count;
+    return true;
+}
+
+/* True when complete classification rules out any in-project miss. */
+static bool count_unresolved_row(const cbm_coverage_row_t *row, unresolved_counts_t *counts) {
+    if (!is_rust_source_path(row->rel_path)) {
+        return false;
+    }
+    yyjson_doc *doc = row->detail ? yyjson_read(row->detail, strlen(row->detail), 0) : NULL;
+    yyjson_val *sites = doc ? yyjson_doc_get_root(doc) : NULL;
+    unresolved_counts_t totals = {0};
+    if (unresolved_summary_counts(yyjson_arr_get_last(sites), &totals)) {
+        counts->external += totals.external;
+        counts->in_project += totals.in_project;
+        counts->sites_truncated = true;
+        yyjson_doc_free(doc);
+        return totals.in_project == 0;
+    }
+    bool external_only = yyjson_is_arr(sites) && yyjson_arr_size(sites) != 0;
+    counts->truncated = counts->truncated || !yyjson_is_arr(sites);
+    size_t index, size;
+    yyjson_val *site;
+    yyjson_arr_foreach(sites, index, size, site) {
+        if (unresolved_site_is_incomplete(site)) {
+            counts->truncated = true;
+            counts->sites_truncated =
+                counts->sites_truncated || yyjson_get_bool(yyjson_obj_get(site, "truncated"));
+            external_only = false;
+            continue;
+        }
+        unresolved_class_t classification = unresolved_site_class(site);
+        counts->external += classification == UNRESOLVED_EXTERNAL;
+        counts->in_project += classification == UNRESOLVED_IN_PROJECT_CANDIDATE;
+        external_only = external_only && classification == UNRESOLVED_EXTERNAL;
+    }
+    yyjson_doc_free(doc);
+    return external_only;
+}
+
+static int coverage_count_unresolved_rows(const cbm_coverage_row_t *rows, int count,
+                                          unresolved_counts_t *counts) {
+    int external_only_rows = 0;
+    for (int i = 0; i < count; i++) {
+        if (rows[i].kind && strcmp(rows[i].kind, "unresolved_calls") == 0) {
+            external_only_rows += count_unresolved_row(&rows[i], counts);
+        }
+    }
+    return external_only_rows;
+}
+
+static void add_unresolved_coverage_counts(yyjson_mut_doc *doc, yyjson_mut_val *obj,
+                                           const unresolved_counts_t *counts) {
+    yyjson_mut_obj_add_int(doc, obj, "unresolved_external_count", counts->external);
+    yyjson_mut_obj_add_int(doc, obj, "unresolved_in_project_candidate_count", counts->in_project);
+    if (counts->truncated) {
+        yyjson_mut_obj_add_bool(doc, obj, "unresolved_counts_truncated", true);
+    }
+    if (counts->sites_truncated) {
+        yyjson_mut_obj_add_bool(doc, obj, "unresolved_sites_truncated", true);
+    }
+}
+
 static void add_coverage_report(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_store_t *store,
                                 const char *project, const char *indexed_at, int sample_limit) {
     cbm_coverage_row_t *rows = NULL;
@@ -6947,6 +7061,7 @@ static void add_coverage_report(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_s
     int pp_n = 0;
     int pu_n = 0;
     int unresolved_n = 0;
+    unresolved_counts_t unresolved_counts = {0};
     int sk_n = 0;
     int ni_dir_n = 0;
     int ni_file_n = 0;
@@ -6977,6 +7092,7 @@ static void add_coverage_report(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_s
             }
             pu_n++;
         } else if (strcmp(kind, "unresolved_calls") == 0) {
+            (void)count_unresolved_row(&rows[i], &unresolved_counts);
             if (unresolved_n < sample_limit) {
                 yyjson_mut_arr_add_strcpy(doc, unresolved_files, rows[i].rel_path);
             }
@@ -7042,6 +7158,19 @@ static void add_coverage_report(yyjson_mut_doc *doc, yyjson_mut_val *root, cbm_s
     yyjson_mut_obj_add_val(doc, unresolved, "files", unresolved_files);
     yyjson_mut_obj_add_int(doc, unresolved, "count", unresolved_n);
     yyjson_mut_obj_add_bool(doc, unresolved, "truncated", unresolved_n > sample_limit);
+    yyjson_mut_obj_add_int(doc, unresolved, "external_count", unresolved_counts.external);
+    yyjson_mut_obj_add_int(doc, unresolved, "in_project_candidate_count",
+                           unresolved_counts.in_project);
+    if (unresolved_counts.truncated) {
+        yyjson_mut_obj_add_bool(doc, unresolved, "site_counts_truncated", true);
+    }
+    if (unresolved_counts.sites_truncated) {
+        yyjson_mut_obj_add_bool(doc, unresolved, "sites_truncated", true);
+    }
+    if (unresolved_counts.in_project > 0) {
+        yyjson_mut_obj_add_str(doc, unresolved, "recommended_action",
+                               "read_source_and_verify_calls");
+    }
     yyjson_mut_obj_add_val(doc, root, "unresolved_calls", unresolved);
 
     yyjson_mut_val *sk = yyjson_mut_obj(doc);
@@ -7521,7 +7650,7 @@ static bool coverage_unresolved_complete(bool have_meta, const cbm_coverage_meta
 static const char *coverage_status(const cbm_coverage_row_t *rows, int count,
                                    const char *requested_path, const char *recording_status,
                                    bool generation_matches, bool lookup_ok,
-                                   bool exact_path_verified) {
+                                   bool exact_path_verified, bool external_only) {
     if (!lookup_ok) {
         return "coverage_unavailable";
     }
@@ -7533,6 +7662,9 @@ static const char *coverage_status(const cbm_coverage_row_t *rows, int count,
         }
     }
     for (int pass = 0; pass < COVERAGE_STATUS_PASSES; pass++) {
+        if (pass == COVERAGE_STATUS_UNRESOLVED && external_only) {
+            continue;
+        }
         for (int i = 0; i < count; i++) {
             if (exact && (!rows[i].rel_path || strcmp(rows[i].rel_path, requested_path) != 0)) {
                 continue;
@@ -7697,16 +7829,21 @@ static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args
                                         &outside, &content_verified);
             bool exact_path_verified = have_meta && meta.hash_records_complete &&
                                        coverage_freshness_current(freshness, content_verified);
-            const char *status =
-                outside ? "outside_project"
-                        : coverage_status(rows, row_count, rel, recording_status,
-                                          generation_matches, lookup_ok, exact_path_verified);
+            unresolved_counts_t unresolved = {0};
+            bool external_only = coverage_count_unresolved_rows(rows, row_count, &unresolved) > 0;
+            const char *status = outside ? "outside_project"
+                                         : coverage_status(rows, row_count, rel, recording_status,
+                                                           generation_matches, lookup_ok,
+                                                           exact_path_verified, external_only);
             yyjson_mut_obj_add_strcpy(doc, item, "status", status);
             yyjson_mut_obj_add_strcpy(doc, item, "freshness", freshness);
             yyjson_mut_obj_add_bool(doc, item, "content_verified", content_verified);
             yyjson_mut_obj_add_strcpy(
                 doc, item, "recommended_action",
                 coverage_recommended_action(status, freshness, content_verified));
+            if (is_rust_source_path(rel) && lookup_ok) {
+                add_unresolved_coverage_counts(doc, item, &unresolved);
+            }
             yyjson_mut_val *coverage = yyjson_mut_arr(doc);
             for (int i = 0; i < row_count; i++) {
                 coverage_add_row_json(doc, coverage, &rows[i], rel, diagnostics_full);
@@ -7788,8 +7925,13 @@ static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args
                 coverage_add_row_json(doc, entries, &rows[i], NULL, diagnostics_full);
             }
             yyjson_mut_obj_add_val(doc, item, "entries", entries);
+            unresolved_counts_t unresolved = {0};
+            int external_only_rows = coverage_count_unresolved_rows(rows, row_count, &unresolved);
+            if (lookup_ok) {
+                add_unresolved_coverage_counts(doc, item, &unresolved);
+            }
             const char *scope_status = !lookup_ok || !generation_matches ? "coverage_unavailable"
-                                       : row_count > 0                   ? "known_gaps"
+                                       : row_count > external_only_rows  ? "known_gaps"
                                        : strcmp(recording_status, "complete") == 0
                                            ? "no_recorded_issue"
                                            : "coverage_unavailable";
