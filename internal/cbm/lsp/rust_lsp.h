@@ -324,6 +324,7 @@ typedef struct {
     bool is_interface;            /* true for traits                          */
     bool is_rust_impl_relation;   /* independent type-level impl record       */
     bool is_abstract;             /* required trait declaration (no default)  */
+    const char *constructor_qns; /* pipe-separated tuple constructor identities */
 } CBMRustLSPDef;
 
 /* Run cross-file resolution on a single file. */

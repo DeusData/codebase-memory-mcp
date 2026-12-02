@@ -855,10 +855,19 @@ int cbm_store_coverage_get_scope(cbm_store_t *s, const char *project, const char
 int cbm_store_coverage_get_unresolved_path(cbm_store_t *s, const char *project,
                                            const char *rel_path, cbm_coverage_row_t **out,
                                            int *count);
+/* Classified Rust evidence files for an exact reachable candidate QN or an
+ * external site sharing the target's leaf name. The caller filters sites. */
+int cbm_store_coverage_get_classified_unresolved_target(cbm_store_t *s, const char *project,
+                                                        const char *qn, const char *leaf,
+                                                        cbm_coverage_row_t **out, int *count);
 /* Indexed candidate existence; truncated/malformed evidence also returns true
  * because omitted candidates cannot prove an exact inbound total. */
 int cbm_store_coverage_has_unresolved_candidate(cbm_store_t *s, const char *project,
                                                 const char *candidate, bool *out);
+
+/* Check derived format/list tags without reading the site's JSON payloads. */
+int cbm_store_coverage_rust_evidence_flags(cbm_store_t *s, const char *project, bool *has_legacy,
+                                           bool *sites_truncated);
 
 /* Fetch/free the metadata paired with the current coverage row set. */
 int cbm_store_coverage_meta_get(cbm_store_t *s, const char *project, cbm_coverage_meta_t *out);

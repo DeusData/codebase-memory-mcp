@@ -773,6 +773,9 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
         dst->return_types = src->return_type ? cbm_arena_strdup(arena, src->return_type) : NULL;
     }
     const CBMDefTypeFacts *facts = src->type_facts;
+    if (lang == CBM_LANG_RUST && facts) {
+        dst->rust_constructor_qns = cbm_arena_strdup(arena, facts->rust_constructor_qns);
+    }
     if (lang == CBM_LANG_GO && !dst->return_types && facts && facts->value_type) {
         /* A Go package-level value's type: the Go registrars register the
          * Variable as a value of it (go_lsp.c); the graph never sees it. */
@@ -1960,6 +1963,7 @@ static void pxc_supersede_occurrence(CBMArena *dst_arena, CBMResolvedCallArray *
         dst->site_start_byte = src->site_start_byte;
         dst->site_end_byte = src->site_end_byte;
         dst->source_origin = src->source_origin;
+        cbm_resolvedcall_copy_diagnostics(dst_arena, dst, src);
     }
     dst_calls->count = kept;
 }
@@ -2026,8 +2030,42 @@ static void pxc_drop_superseded_kt_any(CBMArena *keys, CBMResolvedCallArray *dst
     cbm_ht_free(resolved);
 }
 
+/* A complete cross-file registry can classify a site differently from the
+ * local registry even when the displayed callee spelling changes. */
+static void pxc_drop_local_rust_diagnostics(CBMArena *keys, CBMHashTable *sites,
+                                            CBMResolvedCallArray *local,
+                                            const CBMResolvedCallArray *cross) {
+    if (!sites) {
+        return;
+    }
+    for (int i = 0; i < cross->count; i++) {
+        const CBMResolvedCall *call = &cross->items[i];
+        if (call->kind == CBM_RESOLVED_INVOCATION && call->caller_qn &&
+            call->site_end_byte > call->site_start_byte) {
+            char *key = pxc_occurrence_key(keys, call);
+            if (key) {
+                cbm_ht_set(sites, key, (void *)(uintptr_t)1);
+            }
+        }
+    }
+    int kept = 0;
+    for (int i = 0; i < local->count; i++) {
+        const CBMResolvedCall *call = &local->items[i];
+        if ((call->classification || call->candidate_qn_count < 0) && call->caller_qn &&
+            call->site_end_byte > call->site_start_byte) {
+            char *key = pxc_occurrence_key(keys, call);
+            if (key && cbm_ht_has(sites, key)) {
+                continue;
+            }
+        }
+        local->items[kept++] = *call;
+    }
+    local->count = kept;
+    cbm_ht_clear(sites);
+}
+
 static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_calls,
-                               const CBMResolvedCallArray *src_out) {
+                               const CBMResolvedCallArray *src_out, CBMLanguage language) {
     if (!dst_calls || !src_out)
         return;
 
@@ -2054,6 +2092,9 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
         pxc_supersede_occurrence(dst_arena, dst_calls, src);
     }
     pxc_drop_superseded_kt_any(&keys, dst_calls, src_out);
+    if (language == CBM_LANG_RUST) {
+        pxc_drop_local_rust_diagnostics(&keys, seen, dst_calls, src_out);
+    }
 
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *rc = &dst_calls->items[i];
@@ -2092,6 +2133,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
                 dst->site_start_byte = src->site_start_byte;
                 dst->site_end_byte = src->site_end_byte;
                 dst->source_origin = src->source_origin;
+                cbm_resolvedcall_copy_diagnostics(dst_arena, dst, src);
             }
             continue;
         }
@@ -2105,6 +2147,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
         dst.site_start_byte = src->site_start_byte;
         dst.site_end_byte = src->site_end_byte;
         dst.source_origin = src->source_origin;
+        cbm_resolvedcall_copy_diagnostics(dst_arena, &dst, src);
         cbm_resolvedcall_push(dst_calls, dst_arena, dst);
         if (k) {
             cbm_ht_set(seen, k, (void *)(uintptr_t)dst_calls->count);
@@ -2245,6 +2288,7 @@ static CBMRustLSPDef *pxc_lspdefs_to_rust(CBMArena *arena, const CBMLSPDef *defs
         out[n].is_interface = defs[i].is_interface;
         out[n].is_rust_impl_relation = defs[i].is_rust_impl_relation;
         out[n].is_abstract = defs[i].is_abstract;
+        out[n].constructor_qns = defs[i].rust_constructor_qns;
         n++;
     }
     *out_count = n;
@@ -2908,7 +2952,7 @@ static void pxc_walk_registry(const pxc_engine_t *e, const pxc_file_t *f, CBMTyp
                        .out = &out,
                        .synthetic = &synthetic_calls};
     if (e->run_with_registry(f, &walk)) {
-        pxc_append_results(&f->result->arena, &f->result->resolved_calls, &out);
+        pxc_append_results(&f->result->arena, &f->result->resolved_calls, &out, f->lang);
         pxc_append_synthetic_calls(&f->result->arena, &f->result->calls, &synthetic_calls);
     }
     pxc_scratch_give(PXC_SCRATCH_DISPATCH, &scratch);
@@ -2931,7 +2975,7 @@ static void pxc_walk_defs(const pxc_engine_t *e, const pxc_file_t *f, CBMLSPDef 
                        .out = &out,
                        .synthetic = &synthetic_calls};
     if (e->run_one(f, &walk)) {
-        pxc_append_results(&f->result->arena, &f->result->resolved_calls, &out);
+        pxc_append_results(&f->result->arena, &f->result->resolved_calls, &out, f->lang);
         pxc_append_synthetic_calls(&f->result->arena, &f->result->calls, &synthetic_calls);
     }
     pxc_scratch_give(PXC_SCRATCH_DISPATCH, &scratch);

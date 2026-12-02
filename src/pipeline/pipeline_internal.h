@@ -1875,7 +1875,8 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (pass_terraform.c). An index built before holds none of them, so it
  *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 16 };
+/* Rust unresolved-call classifications require rebuilding legacy coverage rows. */
+enum { CBM_SEMANTIC_INDEX_VERSION = 19 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2182,6 +2183,8 @@ bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_
                                                    const CBMCall *call,
                                                    const cbm_registry_t *registry);
 void cbm_pipeline_lsp_index_free(cbm_pipeline_lsp_index_t *idx);
+bool cbm_pipeline_rust_site_veto(const cbm_pipeline_lsp_index_t *idx,
+                                 const CBMResolvedCallArray *rows, const CBMCall *call);
 
 #if defined(CBM_COVERAGE_MARKER_TEST_API) && CBM_COVERAGE_MARKER_TEST_API
 /* Test-only view of the Studio Export range join, so the ",+<N>" truncation

@@ -1251,6 +1251,67 @@ TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes) {
     PASS();
 }
 
+/* A bounded list must not change the counts of classified Rust occurrences. */
+TEST(pipeline_rust_unresolved_classification_survives_capture_bounds) {
+    enum { SITE_COUNT = 1102 };
+    char tmp[] = "/tmp/cbm_rs_class_bounds_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char path[512];
+    snprintf(path, sizeof(path), "%s/index.db", tmp);
+    cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(pipeline);
+    CBMResolvedCall *sites = calloc(SITE_COUNT, sizeof(*sites));
+    ASSERT_NOT_NULL(sites);
+    for (int i = 0; i < SITE_COUNT; i++) {
+        sites[i] = (CBMResolvedCall){.kind = CBM_RESOLVED_INVOCATION,
+                                     .caller_qn = "cap.run",
+                                     .callee_qn = "missing",
+                                     .strategy = "lsp_unresolved",
+                                     .site_start_byte = (uint32_t)i * 2,
+                                     .site_end_byte = (uint32_t)i * 2 + 1,
+                                     .classification = "external"};
+    }
+    CBMCall emitted = {.callee_name = "missing",
+                       .enclosing_func_qn = "cap.run",
+                       .site_start_byte = sites[SITE_COUNT - 3].site_start_byte,
+                       .site_end_byte = sites[SITE_COUNT - 3].site_end_byte};
+    CBMCallEvidence evidence = {.calls_emitted = true};
+    sites[SITE_COUNT - 2] = sites[0];
+    CBMFileResult result = {.resolved_calls = {.items = sites, .count = SITE_COUNT},
+                            .calls = {.items = &emitted, .count = 1}};
+    cbm_pipeline_record_unresolved_calls(pipeline, "external.rs", &result, &evidence);
+    sites[SITE_COUNT - 1].classification = "in_project_candidate";
+    sites[SITE_COUNT - 1].candidate_qn = "cap.A.missing";
+    cbm_pipeline_record_unresolved_calls(pipeline, "mixed.rs", &result, &evidence);
+
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    bool complete = false;
+    cbm_pipeline_get_unresolved_calls(pipeline, &rows, &count, &complete);
+    int matched = 0;
+    for (int i = 0; i < count; i++) {
+        const char *detail = rows[i].detail;
+        yyjson_doc *doc = yyjson_read(detail, strlen(detail), 0);
+        yyjson_val *marker = yyjson_arr_get_last(yyjson_doc_get_root(doc));
+        yyjson_val *totals = yyjson_obj_get(marker, "classification_counts");
+        int project = strcmp(rows[i].rel_path, "mixed.rs") == 0;
+        if (strlen(detail) <= 128 * 1024 && yyjson_get_bool(yyjson_obj_get(marker, "truncated")) &&
+            yyjson_get_int(yyjson_obj_get(totals, "external")) == SITE_COUNT - 2 - project &&
+            yyjson_is_int(yyjson_obj_get(totals, "in_project_candidate")) &&
+            yyjson_get_int(yyjson_obj_get(totals, "in_project_candidate")) == project) {
+            matched++;
+        }
+        yyjson_doc_free(doc);
+    }
+    free(sites);
+    cbm_pipeline_free(pipeline);
+    rm_rf(tmp);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 2);
+    ASSERT_EQ(matched, 2);
+    PASS();
+}
+
 TEST(pipeline_unresolved_review_sequential) {
     return pipeline_unresolved_review_case(0, false);
 }
@@ -15061,6 +15122,86 @@ static int rust_workspace_relative_import_case(int pad_files) {
 
 TEST(pipeline_rust_workspace_relative_import_stays_in_crate) {
     return rust_workspace_relative_import_case(0);
+}
+
+static int rust_unresolved_classification_case(int pad_files) {
+    char tmp[] = "/tmp/cbm_rs_classified_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "mod caller;\nmod decls;\n");
+    write_temp_file(tmp, "src/decls.rs",
+                    "pub struct Wrap(pub i32);\n"
+                    "pub enum Choice { Value(i32) }\n"
+                    "pub trait First { fn project_miss(&self); }\n"
+                    "pub trait Second { fn project_miss(&self); }\n"
+                    "pub fn len() {}\n");
+    write_temp_file(tmp, "src/caller.rs",
+                    "use crate::decls::{Wrap, Choice};\n"
+                    "fn caller(n: Unknown, s: String) {\n"
+                    "    Some(1); Ok(1); Err(1); Wrap(1); Choice::Value(1);\n"
+                    "    n.wrapping_add(1); n.cast(); n.map_err(|e| e); n.get_ptr_mut();\n"
+                    "    s.len(); n.project_miss();\n"
+                    "}\n");
+    cbm_pipeline_t *pipeline = NULL;
+    cbm_store_t *store = rust_fixture_run(tmp, pad_files, "calls.db", &pipeline);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_row_t *rows = NULL;
+    int row_count = 0;
+    const char *project = cbm_pipeline_project_name(pipeline);
+    int rc = cbm_store_coverage_get(store, project, &rows, &row_count);
+    int constructor_edges = named_edge_count(store, project, "CALLS", "caller", "Wrap");
+    int external = 0;
+    int constructors = 0;
+    int project_candidates = 0;
+    int candidate_identities = 0;
+    int std_namesake = 0;
+    for (int i = 0; rc == CBM_STORE_OK && i < row_count; i++) {
+        if (strcmp(rows[i].kind, "unresolved_calls") != 0 ||
+            strcmp(rows[i].rel_path, "src/caller.rs") != 0) {
+            continue;
+        }
+        yyjson_doc *doc = yyjson_read(rows[i].detail, strlen(rows[i].detail), 0);
+        yyjson_val *sites = doc ? yyjson_doc_get_root(doc) : NULL;
+        size_t j, count;
+        yyjson_val *site;
+        yyjson_arr_foreach(sites, j, count, site) {
+            yyjson_val *classification = yyjson_obj_get(site, "classification");
+            if (yyjson_equals_str(classification, "external")) {
+                external++;
+                constructors += yyjson_equals_str(yyjson_obj_get(site, "reason"), "constructor");
+            }
+            if (yyjson_equals_str(classification, "in_project_candidate") &&
+                yyjson_equals_str(yyjson_obj_get(site, "leaf"), "project_miss")) {
+                project_candidates++;
+                candidate_identities += (int)yyjson_arr_size(yyjson_obj_get(site, "candidates"));
+            }
+            if (yyjson_equals_str(classification, "in_project_candidate") &&
+                yyjson_equals_str(yyjson_obj_get(site, "leaf"), "len")) {
+                std_namesake++;
+            }
+        }
+        yyjson_doc_free(doc);
+    }
+    cbm_store_free_coverage(rows, row_count);
+    cbm_store_close(store);
+    cbm_pipeline_free(pipeline);
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, CBM_STORE_OK);
+    ASSERT_EQ(constructor_edges, 0);
+    ASSERT_EQ(external, 9);
+    ASSERT_EQ(std_namesake, 1);
+    ASSERT_EQ(constructors, 5);
+    ASSERT_EQ(project_candidates, 1);
+    ASSERT_EQ(candidate_identities, 2);
+    PASS();
+}
+
+TEST(pipeline_rust_unresolved_classification) {
+    return rust_unresolved_classification_case(0);
+}
+
+TEST(pipeline_rust_unresolved_classification_parallel) {
+    return rust_unresolved_classification_case(52);
 }
 
 TEST(pipeline_rust_workspace_relative_import_stays_in_crate_parallel) {
@@ -38287,6 +38428,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_records_unresolved_injected_call_sites);
     RUN_TEST(pipeline_unresolved_review_sequential);
     RUN_TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes);
+    RUN_TEST(pipeline_rust_unresolved_classification_survives_capture_bounds);
     RUN_TEST(pipeline_unresolved_review_parallel);
     RUN_TEST(pipeline_unresolved_review_spill);
     RUN_TEST(pipeline_structure_edges);
@@ -38387,6 +38529,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_rust_std_receiver_never_binds_project_method_parallel);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate_parallel);
+    RUN_TEST(pipeline_rust_unresolved_classification);
+    RUN_TEST(pipeline_rust_unresolved_classification_parallel);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field_parallel);
     RUN_TEST(pipeline_c_bare_ref_never_binds_field);

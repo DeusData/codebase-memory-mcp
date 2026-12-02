@@ -296,6 +296,7 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
         cr_list(c, &facts->mixins);
         cr_str(c, &facts->mixin_kinds);
         cr_str(c, &facts->member_rules);
+        cr_str(c, &facts->rust_constructor_qns);
     }
 }
 
@@ -436,11 +437,19 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     cr_array(c, (void **)&r->resolved_calls.items, r->resolved_calls.count,
              sizeof(CBMResolvedCall));
     for (int i = 0; i < r->resolved_calls.count && r->resolved_calls.items; i++) {
-        cr_str(c, &r->resolved_calls.items[i].caller_qn);
-        cr_str(c, &r->resolved_calls.items[i].callee_qn);
-        cr_str(c, &r->resolved_calls.items[i].strategy);
-        cr_str(c, &r->resolved_calls.items[i].reason);
-        cr_str(c, &r->resolved_calls.items[i].callee_sig);
+        CBMResolvedCall *call = &r->resolved_calls.items[i];
+        cr_str(c, &call->caller_qn);
+        cr_str(c, &call->callee_qn);
+        cr_str(c, &call->strategy);
+        cr_str(c, &call->reason);
+        cr_str(c, &call->callee_sig);
+        cr_str(c, &call->classification);
+        cr_str(c, &call->candidate_qn);
+        cr_array(c, (void **)&call->candidate_qns, call->candidate_qn_count,
+                 sizeof(*call->candidate_qns));
+        for (int j = 0; j < call->candidate_qn_count && call->candidate_qns; j++) {
+            cr_str(c, &call->candidate_qns[j]);
+        }
     }
     cr_array(c, (void **)&r->string_refs.items, r->string_refs.count, sizeof(CBMStringRef));
     for (int i = 0; i < r->string_refs.count && r->string_refs.items; i++) {

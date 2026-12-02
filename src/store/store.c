@@ -4899,31 +4899,48 @@ static int index_checkout_write(cbm_store_t *s, const char *project, const char 
 /* Materialize once at publication, after replacement and deleted-file pruning.
  * json_each sees a safe marker array for malformed/legacy non-array payloads.
  * The side table cascades with its authoritative coverage rows. */
+/* Derive explicit Rust coverage format tags in the same transaction as
+ * candidate keys. Semantic index versions do not identify this format. */
+static const char coverage_rust_class_tag[] = "!rust-classification-v1";
+static const char coverage_rust_truncated_tag[] = "!rust-sites-truncated";
+
 static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *project) {
     static const char sql[] =
         "INSERT OR IGNORE INTO index_unresolved_candidates(project, candidate, rel_path) "
-        "SELECT c.project, CASE WHEN j.type != 'object' OR "
-        "json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.truncated') = 1 "
-        "THEN '' "
-        "ELSE json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.candidate') "
-        "END, c.rel_path "
+        "SELECT c.project, CASE WHEN refs.atom NOT IN ('', ?2, ?3) AND j.type = 'object' THEN "
+        "CASE WHEN json_extract(j.value, '$.classification') = 'in_project_candidate' "
+        "THEN '+' || refs.atom ELSE refs.atom END ELSE refs.atom END, c.rel_path "
         "FROM index_coverage c, json_each(CASE "
         "WHEN json_valid(c.detail) THEN CASE WHEN json_type(c.detail) = 'array' "
         "THEN c.detail ELSE '[{\"truncated\":true}]' END "
-        "ELSE '[{\"truncated\":true}]' END) j "
-        "WHERE c.project = ?1 AND c.kind = 'unresolved_calls' AND "
-        "(j.type != 'object' OR json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' "
-        "END, '$.truncated') = 1 OR "
-        "(json_type(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.candidate') = "
-        "'text' AND "
-        "length(json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, "
-        "'$.candidate')) > 0));";
+        "ELSE '[{\"truncated\":true}]' END) j, "
+        "json_each(CASE WHEN j.type != 'object' THEN '[\"\"]' "
+        "WHEN json_extract(j.value, '$.truncated') = 1 THEN CASE "
+        "WHEN substr(c.rel_path, -3) = '.rs' "
+        "AND json_type(j.value, '$.classification_counts.external') = 'integer' "
+        "AND json_extract(j.value, '$.classification_counts.external') BETWEEN 0 AND 2147483647 "
+        "AND json_type(j.value, '$.classification_counts.in_project_candidate') = 'integer' "
+        "AND json_extract(j.value, '$.classification_counts.in_project_candidate') "
+        "BETWEEN 0 AND 2147483647 "
+        "THEN json_array(CASE "
+        "WHEN json_extract(j.value, '$.classification_counts.in_project_candidate') > 0 "
+        "THEN '' END, ?2, ?3) ELSE '[\"\"]' END "
+        "WHEN json_extract(j.value, '$.classification') = 'external' "
+        "THEN json_array('?' || json_extract(j.value, '$.leaf'), ?2) "
+        "ELSE json_insert(CASE WHEN json_type(j.value, '$.candidates') = 'array' "
+        "THEN json_extract(j.value, '$.candidates') ELSE '[]' END, "
+        "'$[#]', NULLIF(json_extract(j.value, '$.candidate'), ''), '$[#]', "
+        "CASE WHEN json_extract(j.value, '$.classification') = 'in_project_candidate' "
+        "THEN ?2 END) END) refs "
+        "WHERE c.project = ?1 AND c.kind = 'unresolved_calls' AND refs.type = 'text';";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "unresolved candidate index prepare");
         return CBM_STORE_ERR;
     }
     bind_text(stmt, SKIP_ONE, project);
+    bind_text(stmt, ST_COL_2, coverage_rust_class_tag);
+    bind_text(stmt, ST_COL_3, coverage_rust_truncated_tag);
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) {
@@ -5152,7 +5169,8 @@ int cbm_store_coverage_replace(cbm_store_t *s, const char *project, const cbm_co
 }
 
 static int coverage_query_rows(cbm_store_t *s, const char *project, const char *selector,
-                               const char *sql, cbm_coverage_row_t **out, int *count) {
+                               const char *leaf, const char *sql, cbm_coverage_row_t **out,
+                               int *count) {
     if (!out || !count) {
         return CBM_STORE_ERR;
     }
@@ -5169,6 +5187,9 @@ static int coverage_query_rows(cbm_store_t *s, const char *project, const char *
     }
     bind_text(stmt, SKIP_ONE, project);
     bind_text(stmt, ST_COL_2, selector);
+    if (leaf) {
+        bind_text(stmt, ST_COL_3, leaf);
+    }
 
     int cap = ST_INIT_CAP_16;
     int n = 0;
@@ -5213,7 +5234,7 @@ int cbm_store_coverage_get_path(cbm_store_t *s, const char *project, const char 
                               "  AND substr(?2, 1, length(rel_path)) = rel_path "
                               "  AND substr(?2, length(rel_path) + 1, 1) = '/')) "
                               "ORDER BY length(rel_path) DESC, rel_path, kind;";
-    return coverage_query_rows(s, project, rel_path, sql, out, count);
+    return coverage_query_rows(s, project, rel_path, NULL, sql, out, count);
 }
 
 int cbm_store_coverage_get_scope(cbm_store_t *s, const char *project, const char *scope,
@@ -5227,7 +5248,7 @@ int cbm_store_coverage_get_scope(cbm_store_t *s, const char *project, const char
                               "  AND substr(?2, 1, length(rel_path)) = rel_path "
                               "  AND substr(?2, length(rel_path) + 1, 1) = '/')) "
                               "ORDER BY rel_path, kind;";
-    return coverage_query_rows(s, project, scope, sql, out, count);
+    return coverage_query_rows(s, project, scope, NULL, sql, out, count);
 }
 
 int cbm_store_coverage_get_unresolved_path(cbm_store_t *s, const char *project,
@@ -5236,7 +5257,18 @@ int cbm_store_coverage_get_unresolved_path(cbm_store_t *s, const char *project,
     static const char sql[] = "SELECT rel_path, kind, detail FROM index_coverage "
                               "WHERE project = ?1 AND rel_path = ?2 "
                               "AND kind = 'unresolved_calls';";
-    return coverage_query_rows(s, project, rel_path, sql, out, count);
+    return coverage_query_rows(s, project, rel_path, NULL, sql, out, count);
+}
+
+int cbm_store_coverage_get_classified_unresolved_target(cbm_store_t *s, const char *project,
+                                                        const char *qn, const char *leaf,
+                                                        cbm_coverage_row_t **out, int *count) {
+    static const char sql[] =
+        "SELECT rel_path, kind, detail FROM index_coverage "
+        "WHERE project = ?1 AND kind = 'unresolved_calls' AND rel_path IN "
+        "(SELECT rel_path FROM index_unresolved_candidates WHERE project = ?1 "
+        "AND candidate IN ('+' || ?2, '?' || ?3));";
+    return coverage_query_rows(s, project, qn, leaf, sql, out, count);
 }
 
 int cbm_store_coverage_has_unresolved_candidate(cbm_store_t *s, const char *project,
@@ -5262,6 +5294,39 @@ int cbm_store_coverage_has_unresolved_candidate(cbm_store_t *s, const char *proj
     sqlite3_finalize(stmt);
     if (rc != SQLITE_ROW && rc != SQLITE_DONE) {
         store_set_error_sqlite(s, "unresolved candidate lookup");
+        return CBM_STORE_ERR;
+    }
+    return CBM_STORE_OK;
+}
+
+int cbm_store_coverage_rust_evidence_flags(cbm_store_t *s, const char *project, bool *has_legacy,
+                                           bool *sites_truncated) {
+    if (!s || !s->db || !project || !has_legacy || !sites_truncated) {
+        return CBM_STORE_ERR;
+    }
+    static const char sql[] =
+        "SELECT EXISTS (SELECT 1 FROM index_coverage c "
+        "WHERE c.project = ?1 AND c.kind = 'unresolved_calls' "
+        "AND substr(c.rel_path, -3) = '.rs' AND NOT EXISTS (SELECT 1 "
+        "FROM index_unresolved_candidates i WHERE i.project = c.project AND "
+        "i.candidate = ?2 AND i.rel_path = c.rel_path)), "
+        "EXISTS (SELECT 1 FROM index_unresolved_candidates WHERE project = ?1 AND candidate = ?3);";
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        store_set_error_sqlite(s, "Rust unresolved evidence flags prepare");
+        return CBM_STORE_ERR;
+    }
+    bind_text(stmt, SKIP_ONE, project);
+    bind_text(stmt, ST_COL_2, coverage_rust_class_tag);
+    bind_text(stmt, ST_COL_3, coverage_rust_truncated_tag);
+    int rc = sqlite3_step(stmt);
+    if (rc == SQLITE_ROW) {
+        *has_legacy = sqlite3_column_int(stmt, 0) != 0;
+        *sites_truncated = sqlite3_column_int(stmt, SKIP_ONE) != 0;
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_ROW) {
+        store_set_error_sqlite(s, "Rust unresolved evidence flags");
         return CBM_STORE_ERR;
     }
     return CBM_STORE_OK;
