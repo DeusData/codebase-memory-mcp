@@ -822,9 +822,10 @@ TEST(include_path_swapped_spelling_parallel) {
  * drew the dotted name's file before:
  * - a name the listing does not keep: root Makefile `-include conf.app.env`,
  *   only conf/app.env (make reads nothing);
- * - a case variant blocks "no file": `include a.b.mk` with A.B.mk and a/b.mk
- *   (make reads A.B.mk on a case-insensitive disk, nothing on a case-sensitive
- *   one: no edge either way);
+ * - a case variant blocks "no file": root Makefile `include a.b.mk` with
+ *   A.B.mk and a/b.mk, in a second repository where nothing else ends with
+ *   a.b.mk (make reads A.B.mk on a case-insensitive disk, nothing on a
+ *   case-sensitive one: no edge either way);
  * - a guess below the root: sub/Makefile `include a.b.mk` with sub/a.b.mk and
  *   a/b.mk (make in sub/ reads sub/a.b.mk, from the root nothing);
  * - several files end with the path: x/imp.proto `import "p.q.proto"` with
@@ -832,30 +833,45 @@ TEST(include_path_swapped_spelling_parallel) {
  *   p/q.proto);
  * - the Protobuf case variant: imp.proto `import "c.d.proto"` with C.D.proto
  *   and c/d.proto.
- * On both routes, no edge to the dotted name's file. */
-static const char *ip_fallback_repo(const char *tmp, bool parallel) {
-    static char repo[512];
-    snprintf(repo, sizeof(repo), "%s/%s", tmp, parallel ? "par" : "seq");
+ * On both routes, no edge to the dotted name's file. And a target the
+ * strategies propose at the named path is kept: sub/Makefile `include
+ * rules.mk` with only sub/rules.mk (a guess below the root too) draws one
+ * edge, to sub/rules.mk's Module node. */
+static const struct {
+    int repo; /* 0: the main repository, 1: the case variant's own */
+    const char *path;
+    const char *body;
+} ip_fallback_files[] = {
+    {0, "Makefile", "-include conf.app.env\n\nall:\n"},
+    {0, "conf/app.env", "BAZ = 1\n"},
+    {0, "a/b.mk", "B = 1\n"},
+    {0, "sub/Makefile", "include a.b.mk\ninclude rules.mk\n\nall:\n"},
+    {0, "sub/a.b.mk", "SAB = 1\n"},
+    {0, "sub/rules.mk", "R = 1\n"},
+    {0, "x/imp.proto", "syntax = \"proto3\";\nimport \"p.q.proto\";\nmessage I { int32 i = 1; }\n"},
+    {0, "x/p.q.proto", "syntax = \"proto3\";\nmessage XQ { int32 x = 1; }\n"},
+    {0, "y/p.q.proto", "syntax = \"proto3\";\nmessage YQ { int32 y = 1; }\n"},
+    {0, "p/q.proto", "syntax = \"proto3\";\nmessage Q { int32 q = 1; }\n"},
+    {0, "imp.proto", "syntax = \"proto3\";\nimport \"c.d.proto\";\nmessage J { int32 j = 1; }\n"},
+    {0, "C.D.proto", "syntax = \"proto3\";\nmessage CD { int32 c = 1; }\n"},
+    {0, "c/d.proto", "syntax = \"proto3\";\nmessage D { int32 d = 1; }\n"},
+    {1, "Makefile", "include a.b.mk\n\nall:\n"},
+    {1, "A.B.mk", "AB = 1\n"},
+    {1, "a/b.mk", "B = 1\n"},
+};
+
+/* Write repository `which` (60 more files than the parallel route's floor) and
+ * index it into *db on the route asked; *workers: the worker count it took. */
+static int ip_fallback_index(const char *tmp, bool parallel, int which, char *db, size_t db_sz,
+                             int *workers) {
+    char repo[512];
+    snprintf(repo, sizeof(repo), "%s/%s%d", tmp, parallel ? "par" : "seq", which);
     char path[600];
-    const char *files[][2] = {
-        {"Makefile", "-include conf.app.env\ninclude a.b.mk\n\nall:\n"},
-        {"conf/app.env", "BAZ = 1\n"},
-        {"A.B.mk", "AB = 1\n"},
-        {"a/b.mk", "B = 1\n"},
-        {"sub/Makefile", "include a.b.mk\n\nall:\n"},
-        {"sub/a.b.mk", "SAB = 1\n"},
-        {"x/imp.proto", "syntax = \"proto3\";\nimport \"p.q.proto\";\nmessage I { int32 i = 1; }\n"},
-        {"x/p.q.proto", "syntax = \"proto3\";\nmessage XQ { int32 x = 1; }\n"},
-        {"y/p.q.proto", "syntax = \"proto3\";\nmessage YQ { int32 y = 1; }\n"},
-        {"p/q.proto", "syntax = \"proto3\";\nmessage Q { int32 q = 1; }\n"},
-        {"imp.proto", "syntax = \"proto3\";\nimport \"c.d.proto\";\nmessage J { int32 j = 1; }\n"},
-        {"C.D.proto", "syntax = \"proto3\";\nmessage CD { int32 c = 1; }\n"},
-        {"c/d.proto", "syntax = \"proto3\";\nmessage D { int32 d = 1; }\n"},
-    };
-    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
-        snprintf(path, sizeof(path), "%s/%s", repo, files[i][0]);
-        if (th_write_file(path, files[i][1]) != 0) {
-            return NULL;
+    for (size_t i = 0; i < sizeof(ip_fallback_files) / sizeof(ip_fallback_files[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", repo, ip_fallback_files[i].path);
+        if (ip_fallback_files[i].repo == which &&
+            th_write_file(path, ip_fallback_files[i].body) != 0) {
+            return -1;
         }
     }
     for (int i = 0; i < 60; i++) {
@@ -863,10 +879,16 @@ static const char *ip_fallback_repo(const char *tmp, bool parallel) {
         char body[64];
         snprintf(body, sizeof(body), "package fill\n\nfunc F%02d() {}\n", i);
         if (th_write_file(path, body) != 0) {
-            return NULL;
+            return -1;
         }
     }
-    return repo;
+    snprintf(db, db_sz, "%s/fall-%s%d.db", tmp, parallel ? "par" : "seq", which);
+    ip_route_env(parallel, false);
+    cbm_pipeline_worker_count_test_reset();
+    int rc = ip_run(repo, db);
+    *workers = cbm_pipeline_worker_count_test_last();
+    ip_route_env(parallel, true);
+    return rc;
 }
 
 #define IP_FALLBACK_ROUTE(parallel)                                                                \
@@ -875,26 +897,25 @@ static const char *ip_fallback_repo(const char *tmp, bool parallel) {
         ASSERT_NOT_NULL(made);                                                                     \
         char tmp[256];                                                                             \
         snprintf(tmp, sizeof(tmp), "%s", made);                                                    \
-        const char *repo = ip_fallback_repo(tmp, (parallel));                                      \
-        ASSERT_NOT_NULL(repo);                                                                     \
-        char db[512];                                                                              \
-        snprintf(db, sizeof(db), "%s/fall.db", tmp);                                               \
-        ip_route_env((parallel), false);                                                           \
-        cbm_pipeline_worker_count_test_reset();                                                    \
-        int rc = ip_run(repo, db);                                                                 \
-        int workers = cbm_pipeline_worker_count_test_last();                                       \
-        ip_route_env((parallel), true);                                                            \
-        ASSERT_EQ(rc, 0);                                                                          \
-        ASSERT_TRUE((parallel) ? workers > 1 : workers == 1);                                      \
+        char db0[512];                                                                             \
+        char db1[512];                                                                             \
+        int w0 = 0;                                                                                \
+        int w1 = 0;                                                                                \
+        ASSERT_EQ(ip_fallback_index(tmp, (parallel), 0, db0, sizeof(db0), &w0), 0);                \
+        ASSERT_EQ(ip_fallback_index(tmp, (parallel), 1, db1, sizeof(db1), &w1), 0);                \
+        ASSERT_TRUE((parallel) ? w0 > 1 && w1 > 1 : w0 == 1 && w1 == 1);                           \
         /* per shape, in the order above, its edges to the dotted name's file */                   \
         char got[64];                                                                              \
         snprintf(got, sizeof(got), "%d %d %d %d %d",                                               \
-                 ip_targets(db, "Makefile", "conf/app.env", NULL),                                 \
-                 ip_targets(db, "Makefile", "a/b.mk", NULL),                                       \
-                 ip_targets(db, "sub/Makefile", "a/b.mk", NULL),                                   \
-                 ip_targets(db, "x/imp.proto", "p/q.proto", NULL),                                 \
-                 ip_targets(db, "imp.proto", "c/d.proto", NULL));                                  \
+                 ip_targets(db0, "Makefile", "conf/app.env", NULL),                                \
+                 ip_targets(db1, "Makefile", "a/b.mk", NULL),                                      \
+                 ip_targets(db0, "sub/Makefile", "a/b.mk", NULL),                                  \
+                 ip_targets(db0, "x/imp.proto", "p/q.proto", NULL),                                \
+                 ip_targets(db0, "imp.proto", "c/d.proto", NULL));                                 \
         ASSERT_STR_EQ(got, "0 0 0 0 0");                                                           \
+        /* the target at the named path: one edge, to its Module node */                           \
+        ASSERT_EQ(ip_targets(db0, "sub/Makefile", "sub/rules.mk", NULL), 1);                       \
+        ASSERT_EQ(ip_targets(db0, "sub/Makefile", "sub/rules.mk", "Module"), 1);                   \
         th_cleanup(tmp);                                                                           \
     } while (0)
 
