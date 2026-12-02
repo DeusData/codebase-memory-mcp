@@ -24341,6 +24341,76 @@ TEST(calls_edge_carries_call_site_line) {
     PASS();
 }
 
+TEST(calls_edge_line_is_first_call_site) {
+    /* Main calls Helper on lines 10 and 20. Both sites collapse into one
+     * CALLS edge, which must report the first one. The dedup used to keep
+     * the lexicographically greater props blob: "line":20 over "line":10. */
+    const char *go_source = "package mypkg\n"
+                            "\n"
+                            "func Helper(s string) string {\n"
+                            "\treturn s\n"
+                            "}\n"
+                            "\n"
+                            "func Main() {\n"
+                            "\tx := 1\n"
+                            "\t_ = x\n"
+                            "\tHelper(\"a\")\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\tHelper(\"b\")\n"
+                            "}\n";
+
+    if (setup_usages_repo("mypkg/main.go", go_source, "go.mod", "module testmod\ngo 1.21\n") != 0) {
+        FAIL("failed to create temp dir");
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/test_call_first_line.db", g_usages_tmpdir);
+
+    cbm_pipeline_t *p = cbm_pipeline_new(g_usages_tmpdir, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    cbm_edge_t *call_edges = NULL;
+    int call_count = 0;
+    cbm_store_find_edges_by_type(s, project, "CALLS", &call_edges, &call_count);
+
+    int found = 0;
+    char line[32] = "";
+    for (int i = 0; i < call_count; i++) {
+        cbm_node_t src = {0}, tgt = {0};
+        if (cbm_store_find_node_by_id(s, call_edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(s, call_edges[i].target_id, &tgt) == CBM_STORE_OK &&
+            strcmp(src.name, "Main") == 0 && strcmp(tgt.name, "Helper") == 0) {
+            const char *l = strstr(call_edges[i].properties_json, "\"line\":");
+            snprintf(line, sizeof(line), "%.9s", l ? l : "(none)");
+            found++;
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    if (call_edges)
+        cbm_store_free_edges(call_edges, call_count);
+    ASSERT_EQ(found, 1);
+    ASSERT_STR_EQ(line, "\"line\":10");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_usages_repo();
+    PASS();
+}
+
 TEST(usages_kotlin_creates_edges) {
     /* Port of TestPassUsagesKotlinCreatesEdges.
      * Explicit Kotlin callable syntax produces CALL_REFERENCE, not USAGE. */
@@ -38488,6 +38558,7 @@ SUITE(pipeline) {
     RUN_TEST(usages_creates_edges);
     RUN_TEST(usages_no_duplicate_calls);
     RUN_TEST(calls_edge_carries_call_site_line);
+    RUN_TEST(calls_edge_line_is_first_call_site);
     RUN_TEST(usages_kotlin_creates_edges);
     RUN_TEST(usages_kotlin_no_duplicate_calls);
     /* Language integration tests */
