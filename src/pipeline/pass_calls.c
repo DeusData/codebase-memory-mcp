@@ -27,6 +27,8 @@ static const double PC_SWIFT_AMBIGUOUS_CONF = 0.55;
 #include <stdint.h>
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/lsp_resolve.h"
+#include "pipeline/pass_lsp_cross.h"
+#include "lsp/rust_cargo.h"
 #include "pipeline/laravel_routing.h"
 #include "pipeline/site_bind.h"
 #include "graph_buffer/graph_buffer.h"
@@ -1044,7 +1046,8 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                                                       lsp->callee_qn, allow_tail)
                                 : cbm_pipeline_lsp_target_node(ctx->gbuf, ctx->project_name,
                                                                lsp->callee_qn, allow_tail);
-    if (!target_node || source_node->id == target_node->id) {
+    if (!target_node || source_node->id == target_node->id ||
+        !cbm_pxc_rust_target_allowed(lang, module_qn, target_node)) {
         return false;
     }
     /* LSP textual fallbacks can also name data, as with static imports. The
@@ -1437,7 +1440,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         return SKIP_ONE;
     }
 
-    if (!target_node || source_node->id == target_node->id) {
+    if (!target_node || source_node->id == target_node->id ||
+        !cbm_pxc_rust_target_allowed(lang, module_qn, target_node)) {
         return 0;
     }
     /* A call that resolved onto a struct Field: refused across languages and
@@ -1610,11 +1614,27 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
     int errors = 0;
     /* the shared layer's memo for this pass (site_bind.h) */
     cbm_site_memo_t *site_memo = NULL;
+    CBMArena cargo_arena;
+    CBMCargoManifest cargo;
+    bool cargo_live = false;
+    int status = 0;
 
     for (int i = 0; i < file_count; i++) {
         if (cbm_pipeline_check_cancel(ctx)) {
-            cbm_pipeline_site_memo_free(site_memo);
-            return CBM_NOT_FOUND;
+            status = CBM_NOT_FOUND;
+            break;
+        }
+        if (files[i].language == CBM_LANG_RUST && !cargo_live) {
+            cbm_arena_init(&cargo_arena);
+            cargo_live = true;
+            CBMPxcRustManifestStatus manifest =
+                cbm_pxc_build_rust_manifest_for_files(ctx, files, file_count, &cargo_arena, &cargo);
+            if (manifest == CBM_PXC_RUST_MANIFEST_ERROR) {
+                cbm_log_error("pass.err", "pass", "calls", "phase", "rust_manifest");
+                status = CBM_PIPELINE_ABORT_PRESERVE_DB;
+                break;
+            }
+            cbm_pxc_set_rust_manifest(manifest == CBM_PXC_RUST_MANIFEST_READY ? &cargo : NULL);
         }
 
         const char *rel = files[i].rel_path;
@@ -1622,8 +1642,8 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         CBMFileResult *result = calls_get_or_extract(ctx, i, &files[i], &result_owned);
         if (!result) {
             if (atomic_load(&ctx->test_declarations_failed)) {
-                cbm_pipeline_site_memo_free(site_memo);
-                return CBM_PIPELINE_ABORT_PRESERVE_DB;
+                status = CBM_PIPELINE_ABORT_PRESERVE_DB;
+                break;
             }
             errors++;
             continue;
@@ -1633,8 +1653,8 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
             if (result_owned) {
                 cbm_free_result(result);
             }
-            cbm_pipeline_site_memo_free(site_memo);
-            return CBM_PIPELINE_ABORT_PRESERVE_DB;
+            status = CBM_PIPELINE_ABORT_PRESERVE_DB;
+            break;
         }
 
         if (result->calls.count == 0) {
@@ -1710,6 +1730,13 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
     }
 
     cbm_pipeline_site_memo_free(site_memo);
+    if (cargo_live) {
+        cbm_pxc_set_rust_manifest(NULL);
+        cbm_arena_destroy(&cargo_arena);
+    }
+    if (status != 0) {
+        return status;
+    }
     cbm_log_info("pass.done", "pass", "calls", "total", itoa_log(total_calls), "resolved",
                  itoa_log(resolved), "unresolved", itoa_log(unresolved), "errors",
                  itoa_log(errors));

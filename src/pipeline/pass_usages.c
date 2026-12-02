@@ -18,6 +18,7 @@
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/pass_lsp_cross.h"
+#include "lsp/rust_cargo.h"
 #include "pipeline/site_bind.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
@@ -317,7 +318,7 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                 continue;
             }
         }
-        if (!tgt || src->id == tgt->id) {
+        if (!tgt || src->id == tgt->id || !cbm_pxc_rust_target_allowed(lang, module_qn, tgt)) {
             continue;
         }
 
@@ -473,10 +474,34 @@ static int pass_usages_files(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *fil
 
 int cbm_pipeline_pass_usages(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                              int file_count) {
+    CBMArena cargo_arena;
+    CBMCargoManifest cargo;
+    bool have_rust = false;
+    for (int i = 0; i < file_count; i++) {
+        if (files[i].language == CBM_LANG_RUST) {
+            have_rust = true;
+            break;
+        }
+    }
+    if (have_rust) {
+        cbm_arena_init(&cargo_arena);
+        CBMPxcRustManifestStatus manifest =
+            cbm_pxc_build_rust_manifest_for_files(ctx, files, file_count, &cargo_arena, &cargo);
+        if (manifest == CBM_PXC_RUST_MANIFEST_ERROR) {
+            cbm_arena_destroy(&cargo_arena);
+            cbm_log_error("pass.err", "pass", "usages", "phase", "rust_manifest");
+            return CBM_PIPELINE_ABORT_PRESERVE_DB;
+        }
+        cbm_pxc_set_rust_manifest(manifest == CBM_PXC_RUST_MANIFEST_READY ? &cargo : NULL);
+    }
     /* the shared layer's memo for this pass (site_bind.h) */
     cbm_site_memo_t *site_memo = NULL;
     int rc = pass_usages_files(ctx, files, file_count, &site_memo);
     cbm_pipeline_site_memo_free(site_memo);
+    if (have_rust) {
+        cbm_pxc_set_rust_manifest(NULL);
+        cbm_arena_destroy(&cargo_arena);
+    }
     return rc;
 }
 

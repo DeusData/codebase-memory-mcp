@@ -39,6 +39,7 @@
 #include "foundation/log.h"
 #include "foundation/platform.h"
 #include "foundation/compat_fs.h"
+#include <limits.h>
 #include "foundation/compat.h" /* CBM_TLS */
 
 #include <stdio.h>
@@ -81,7 +82,7 @@ static bool pxc_module_is_dir(CBMLanguage lang) {
     return lang == CBM_LANG_JAVA || lang == CBM_LANG_GO;
 }
 
-/* Slurp a file into a malloc'd, NUL-terminated buffer. Mirrors the
+/* Slurp a file into an owned, NUL-terminated buffer. Mirrors the
  * read_file helper in pass_calls.c / pass_parallel.c (kept local so the
  * pipeline doesn't grow a public read-file API just for this pass). */
 static char *pxc_read_file(const char *path, int *out_len) {
@@ -97,7 +98,7 @@ static char *pxc_read_file(const char *path, int *out_len) {
     }
     /* +pad: tree-sitter lexer lookahead reads past EOF; keep it in-bounds */
     enum { CBM_TS_LOOKAHEAD_PAD = 16 };
-    char *buf = (char *)malloc((size_t)size + CBM_TS_LOOKAHEAD_PAD);
+    char *buf = cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)size + CBM_TS_LOOKAHEAD_PAD);
     if (!buf) {
         (void)fclose(f);
         return NULL;
@@ -1746,7 +1747,8 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
     for (int i = 0; i < edge_count; i++) {
         const cbm_gbuf_edge_t *e = edges[i];
         const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(gbuf, e->target_id);
-        if (!target || !e->properties_json)
+        if (!target || !e->properties_json ||
+            !cbm_pxc_rust_target_allowed(lang, file_node->qualified_name, target))
             continue;
         const char *start = strstr(e->properties_json, "\"local_name\":\"");
         if (!start)
@@ -2188,17 +2190,8 @@ static void pxc_append_synthetic_calls(CBMArena *dst_arena, CBMCallArray *dst_ca
     pxc_scratch_give(PXC_SCRATCH_KEYS, &keys);
 }
 
-/* ── Rust workspace manifest (Cargo.toml) for cross-CRATE resolution ──
- *
- * cbm_pxc_run_one's signature is shared with the parallel pass
- * (pass_parallel.c) and cannot grow a manifest parameter without touching
- * that file. We therefore pass the parsed workspace manifest to the Rust
- * cross-file resolver through a file-static borrowed pointer that the
- * sequential driver (cbm_pipeline_pass_lsp_cross, below) sets up once per
- * pass run from the project's root Cargo.toml. The manifest's strings are
- * owned by `g_pxc_rust_manifest_arena`; the pointer is borrowed (NULL when
- * the project has no Cargo.toml — single-crate / non-workspace projects,
- * where in-file resolution needs no workspace metadata). */
+/* Each resolver thread borrows the immutable Cargo scope from its driver's
+ * arena. NULL selects legacy resolution for trees without Cargo metadata. */
 static _Thread_local const CBMCargoManifest *g_pxc_rust_manifest = NULL;
 
 void cbm_pxc_set_rust_manifest(const CBMCargoManifest *m) {
@@ -2207,6 +2200,12 @@ void cbm_pxc_set_rust_manifest(const CBMCargoManifest *m) {
 
 const struct CBMCargoManifest *cbm_pxc_get_rust_manifest(void) {
     return g_pxc_rust_manifest;
+}
+
+bool cbm_pxc_rust_target_allowed(CBMLanguage lang, const char *module_qn,
+                                 const cbm_gbuf_node_t *target) {
+    return lang != CBM_LANG_RUST || !target ||
+           cbm_cargo_qn_reachable(g_pxc_rust_manifest, module_qn, target->qualified_name);
 }
 
 /* Convert a CBMLSPDef array (the pipeline's lingua franca, go_lsp.h:73)
@@ -2591,6 +2590,11 @@ static bool pxc_ruby_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* The rows, in the order their shared registries are built. A row's index is
  * its slot in CBMCrossLspRegistries. */
+static CBMTypeRegistry *pxc_rust_build_registry(CBMArena *arena, CBMLSPDef *defs, int count) {
+    return cbm_rust_build_cross_registry_with_manifest(arena, defs, count,
+                                                       cbm_pxc_get_rust_manifest());
+}
+
 static const pxc_engine_t pxc_engines[] = {
     {.name = "go",
      .langs = {CBM_LANG_GO},
@@ -2659,7 +2663,7 @@ static const pxc_engine_t pxc_engines[] = {
     {.name = "rust",
      .langs = {CBM_LANG_RUST},
      .lang_count = 1,
-     .build_registry = cbm_rust_build_cross_registry,
+     .build_registry = pxc_rust_build_registry,
      .registry_lazy = true,
      .run_with_registry = pxc_rust_run_registry,
      .run_one = pxc_rust_run_defs,
@@ -3096,30 +3100,172 @@ void cbm_pxc_dispatch_file_with_php_bindings(
     free(filtered);
 }
 
-/* Parse the project's root Cargo.toml (if present) into `out_m`, using
- * `marena` for the manifest's owned strings. Returns true when a manifest
- * was parsed (a workspace root or any [package]/[dependencies]); false when
- * there is no readable Cargo.toml, leaving *out_m untouched. The resulting
- * manifest feeds cross-CRATE Rust resolution (#56): its [workspace].members
- * map lets `crate_a::foo` route to the member crate's def. */
-bool cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx, CBMArena *marena,
-                                 CBMCargoManifest *out_m) {
-    if (!ctx || !ctx->repo_path || !marena || !out_m)
-        return false;
-    char path[1024];
-    int n = snprintf(path, sizeof(path), "%s/Cargo.toml", ctx->repo_path);
-    if (n <= 0 || (size_t)n >= sizeof(path))
-        return false;
-    int toml_len = 0;
-    char *toml = pxc_read_file(path, &toml_len);
-    if (!toml || toml_len <= 0) {
-        free(toml);
+static CBMPxcRustManifestStatus pxc_read_cargo_manifest(const cbm_pipeline_ctx_t *ctx,
+                                                        CBMArena *arena, const char *rel_path,
+                                                        CBMCargoManifest *out) {
+    char path[CBM_SZ_4K];
+    int n = snprintf(path, sizeof(path), "%s/%s", ctx->repo_path, rel_path);
+    if (n <= 0 || (size_t)n >= sizeof(path)) {
+        return CBM_PXC_RUST_MANIFEST_ERROR;
+    }
+    cbm_path_info_t info;
+    int present = cbm_path_info_utf8(path, &info);
+    if (present == CBM_PATH_INFO_ABSENT) {
+        return CBM_PXC_RUST_MANIFEST_ABSENT;
+    }
+    if (present != CBM_PATH_INFO_OK || !info.is_regular || info.is_symlink) {
+        return CBM_PXC_RUST_MANIFEST_ERROR;
+    }
+    int length = 0;
+    char *text = pxc_read_file(path, &length);
+    bool parsed = text && length == info.size && cbm_cargo_parse_checked(arena, text, length, out);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, text);
+    return parsed ? CBM_PXC_RUST_MANIFEST_READY : CBM_PXC_RUST_MANIFEST_ERROR;
+}
+
+static bool pxc_is_cargo_manifest(const char *rel_path) {
+    const char *slash = rel_path ? strrchr(rel_path, '/') : NULL;
+    const char *leaf = slash ? slash + 1 : rel_path;
+    return leaf && strcmp(leaf, "Cargo.toml") == 0;
+}
+
+static bool pxc_cargo_crate(const cbm_pipeline_ctx_t *ctx, CBMArena *arena, const char *rel_path,
+                            const CBMCargoManifest *manifest, CBMCargoCrate *out) {
+    const char *slash = strrchr(rel_path, '/');
+    const char *directory =
+        slash ? cbm_arena_strndup(arena, rel_path, (size_t)(slash - rel_path)) : "";
+    if (!directory) {
         return false;
     }
+    const char *library = cbm_cargo_resolve_relative(arena, directory, manifest->lib_path);
+    if (!library) {
+        library = cbm_cargo_resolve_relative(arena, directory, "src/lib.rs");
+    }
+    if (!library) {
+        return false;
+    }
+    slash = strrchr(library, '/');
+    const char *src = slash ? cbm_arena_strndup(arena, library, (size_t)(slash - library)) : "";
+    if (!src) {
+        return false;
+    }
+    char *qn = cbm_pipeline_fqn_folder(ctx->project_name, directory);
+    char *source_qn = cbm_pipeline_fqn_folder(ctx->project_name, src);
+    *out = (CBMCargoCrate){.directory = directory,
+                           .qn = cbm_arena_strdup(arena, qn),
+                           .source_qn = cbm_arena_strdup(arena, source_qn),
+                           .manifest = manifest};
+    free(qn);
+    free(source_qn);
+    return out->qn && out->source_qn;
+}
+
+static int pxc_cargo_path_cmp(const void *left, const void *right) {
+    return strcmp(*(const char *const *)left, *(const char *const *)right);
+}
+
+/* Direct passes receive discovery before File nodes may exist. Incremental
+ * passes receive a subset, so also use File nodes for unchanged manifests. */
+CBMPxcRustManifestStatus cbm_pxc_build_rust_manifest_for_files(const cbm_pipeline_ctx_t *ctx,
+                                                               const cbm_file_info_t *files,
+                                                               int file_count, CBMArena *marena,
+                                                               CBMCargoManifest *out_m) {
+    if (!ctx || !ctx->repo_path || !ctx->project_name || !marena || !out_m || file_count < 0 ||
+        (file_count && !files)) {
+        return CBM_PXC_RUST_MANIFEST_ERROR;
+    }
     memset(out_m, 0, sizeof(*out_m));
-    cbm_cargo_parse(marena, toml, toml_len, out_m);
-    free(toml); /* cargo parser copies into marena */
-    return true;
+    CBMPxcRustManifestStatus root = pxc_read_cargo_manifest(ctx, marena, "Cargo.toml", out_m);
+    if (root == CBM_PXC_RUST_MANIFEST_ERROR) {
+        return root;
+    }
+    bool have_root = root == CBM_PXC_RUST_MANIFEST_READY;
+    const cbm_gbuf_node_t **nodes = NULL;
+    int node_count = 0;
+    if (ctx->gbuf && cbm_gbuf_find_by_label(ctx->gbuf, "File", &nodes, &node_count) != 0) {
+        return CBM_PXC_RUST_MANIFEST_ERROR;
+    }
+    size_t node_limit = (size_t)node_count;
+    size_t input_count = node_limit + (size_t)file_count;
+    size_t path_count = 0;
+    for (size_t i = 0; i < input_count; i++) {
+        const char *rel = i < node_limit ? nodes[i]->file_path : files[i - node_limit].rel_path;
+        if (!pxc_is_cargo_manifest(rel)) {
+            continue;
+        }
+        if (strcmp(rel, "Cargo.toml") == 0) {
+            if (!have_root) {
+                return CBM_PXC_RUST_MANIFEST_ERROR;
+            }
+        } else {
+            path_count++;
+        }
+    }
+    if (!path_count && !have_root) {
+        return CBM_PXC_RUST_MANIFEST_ABSENT;
+    }
+    const char **paths = NULL;
+    size_t distinct = 0;
+    if (path_count) {
+        if (path_count > SIZE_MAX / sizeof(*paths)) {
+            return CBM_PXC_RUST_MANIFEST_ERROR;
+        }
+        paths = cbm_arena_alloc(marena, path_count * sizeof(*paths));
+        if (!paths) {
+            return CBM_PXC_RUST_MANIFEST_ERROR;
+        }
+        size_t next = 0;
+        for (size_t i = 0; i < input_count; i++) {
+            const char *rel = i < node_limit ? nodes[i]->file_path : files[i - node_limit].rel_path;
+            if (pxc_is_cargo_manifest(rel) && strcmp(rel, "Cargo.toml") != 0) {
+                paths[next++] = rel;
+            }
+        }
+        qsort(paths, path_count, sizeof(*paths), pxc_cargo_path_cmp);
+        for (size_t i = 0; i < path_count; i++) {
+            if (distinct == 0 || strcmp(paths[i], paths[distinct - 1]) != 0) {
+                paths[distinct++] = paths[i];
+            }
+        }
+    }
+    size_t capacity = distinct + have_root;
+    if (capacity > INT_MAX || capacity > SIZE_MAX / sizeof(CBMCargoCrate)) {
+        return CBM_PXC_RUST_MANIFEST_ERROR;
+    }
+    CBMCargoCrate *crates = cbm_arena_alloc(marena, capacity * sizeof(*crates));
+    if (!crates) {
+        return CBM_PXC_RUST_MANIFEST_ERROR;
+    }
+    int count = 0;
+    if (have_root) {
+        if (!pxc_cargo_crate(ctx, marena, "Cargo.toml", out_m, &crates[count])) {
+            return CBM_PXC_RUST_MANIFEST_ERROR;
+        }
+        count++;
+    }
+    for (size_t i = 0; i < distinct; i++) {
+        const char *rel = paths[i];
+        CBMCargoManifest *manifest = cbm_arena_alloc(marena, sizeof(*manifest));
+        if (!manifest ||
+            pxc_read_cargo_manifest(ctx, marena, rel, manifest) != CBM_PXC_RUST_MANIFEST_READY) {
+            return CBM_PXC_RUST_MANIFEST_ERROR;
+        }
+        if (!manifest->package_name && !manifest->is_workspace_root) {
+            continue;
+        }
+        if (!pxc_cargo_crate(ctx, marena, rel, manifest, &crates[count])) {
+            return CBM_PXC_RUST_MANIFEST_ERROR;
+        }
+        count++;
+    }
+    return cbm_cargo_build_graph(marena, out_m, ctx->project_name, crates, count)
+               ? CBM_PXC_RUST_MANIFEST_READY
+               : CBM_PXC_RUST_MANIFEST_ERROR;
+}
+
+CBMPxcRustManifestStatus cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx,
+                                                     CBMArena *marena, CBMCargoManifest *out_m) {
+    return cbm_pxc_build_rust_manifest_for_files(ctx, NULL, 0, marena, out_m);
 }
 
 int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
@@ -3159,11 +3305,16 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
     }
     CBMArena cargo_arena;
     CBMCargoManifest cargo_manifest;
-    bool have_manifest = false;
     if (have_rust) {
         cbm_arena_init(&cargo_arena);
-        have_manifest = cbm_pxc_build_rust_manifest(ctx, &cargo_arena, &cargo_manifest);
-        cbm_pxc_set_rust_manifest(have_manifest ? &cargo_manifest : NULL);
+        CBMPxcRustManifestStatus cargo = cbm_pxc_build_rust_manifest_for_files(
+            ctx, files, file_count, &cargo_arena, &cargo_manifest);
+        if (cargo == CBM_PXC_RUST_MANIFEST_ERROR) {
+            cbm_arena_destroy(&cargo_arena);
+            cbm_log_error("pass.err", "pass", "lsp_cross", "phase", "rust_manifest");
+            return CBM_PIPELINE_ABORT_PRESERVE_DB;
+        }
+        cbm_pxc_set_rust_manifest(cargo == CBM_PXC_RUST_MANIFEST_READY ? &cargo_manifest : NULL);
     }
 
     /* Per-file module QN cache so we don't recompute it once per def + once
@@ -3272,7 +3423,7 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         int source_len = 0;
         char *source = pxc_read_file(files[i].path, &source_len);
         if (!source || source_len <= 0) {
-            free(source);
+            cbm_free(CBM_MEM_CLASS_EXTRACT, source);
             if (cache[i]->has_test_definition_owners) {
                 cbm_pipeline_test_owner_error(cache[i]);
                 (void)cbm_pipeline_test_result_ok(ctx, cache[i]);
@@ -3288,7 +3439,7 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         }
 
         if (!def_modules[i] && cache[i]->has_test_definition_owners) {
-            free(source);
+            cbm_free(CBM_MEM_CLASS_EXTRACT, source);
             cbm_pipeline_test_owner_error(cache[i]);
             (void)cbm_pipeline_test_result_ok(ctx, cache[i]);
             break;
@@ -3323,7 +3474,7 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         processed++;
 
         cbm_pxc_free_import_map(imp_keys, imp_vals, imp_count);
-        free(source);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, source);
         if (!cbm_pipeline_test_result_ok(ctx, cache[i])) {
             break;
         }
@@ -3346,7 +3497,6 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         cbm_pxc_set_rust_manifest(NULL);
         cbm_arena_destroy(&cargo_arena);
     }
-    (void)have_manifest;
 
     cbm_log_info("pass.done", "pass", "lsp_cross", "files_processed", itoa_buf(processed),
                  "files_skipped_no_lsp", itoa_buf(skipped_no_lsp), "files_skipped_no_source",

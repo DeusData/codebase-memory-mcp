@@ -36,6 +36,7 @@
  * here to avoid pulling rust_cargo.h into every consumer that only
  * needs the LSP API. */
 struct CBMCargoManifest;
+struct CBMCargoCrate;
 
 /* Global confidence assigned to LSP-resolved call edges. The pipeline's
  * shared override resolver (`pipeline/lsp_resolve.h`) only admits entries
@@ -146,6 +147,7 @@ typedef struct {
      * is available — the resolver still works, just without workspace
      * awareness. Owned by the caller; the RustLSPContext only borrows. */
     const struct CBMCargoManifest *cargo_manifest;
+    const struct CBMCargoCrate *cargo_crate;
 
     /* Chalk-lite trait-bound environment for the *currently-active*
      * function or impl. Populated at function/impl entry from the
@@ -349,6 +351,8 @@ void cbm_run_rust_lsp_cross_with_manifest(CBMArena *arena, const char *source, i
  * and seal read-only. Shared across every Rust file's resolve (mirrors C/py/cs/ts).
  * Def-driven → byte-identical entries to the per-file build. */
 CBMTypeRegistry *cbm_rust_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count);
+CBMTypeRegistry *cbm_rust_build_cross_registry_with_manifest(
+    CBMArena *arena, CBMLSPDef *defs, int def_count, const struct CBMCargoManifest *manifest);
 
 /* Cross-file Rust resolve using a pre-built shared registry (Tier-2). Skips the
  * per-file registry build; just parse + resolve. `manifest` = the same Cargo manifest
