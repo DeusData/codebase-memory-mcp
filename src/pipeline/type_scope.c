@@ -79,7 +79,8 @@ static const cbm_type_scope_lang_t type_scope_langs[] = {
      .open_imports = true, /* `import a.*;` and `import static a.B.*;` */
      .implicit_external = cbm_java_lang_type,
      .nested_types = true,
-     .type_params_shadow = true, /* `class Box<Item>`: Item is no project class */
+     .types_own_namespace = true, /* JLS 6.5; javac: test_java_type_scope.c 37 */
+     .type_params_shadow = true,  /* `class Box<Item>`: Item is no project class */
      .return_types = true,
      .param_types = true,
      .field_types = true,
@@ -593,12 +594,23 @@ static const char *type_scope_via_visible(cbm_type_scope_file_t *f, const char *
     return qn ? type_scope_target(f, qn) : NULL;
 }
 
+/* Whether "<scope>.<head>" (`qn`) declares the name for the nested walk: a
+ * definition of any label, or, in a row whose types have a namespace of their
+ * own (types_own_namespace), only a definition of a type label, so a
+ * constructor or method named like its class (`Foo.Foo`) leaves `Foo` written
+ * inside the class naming the class. */
+static bool type_scope_declares(const cbm_type_scope_file_t *f, const char *qn) {
+    if (f->lang->types_own_namespace) {
+        return type_scope_target(f, qn) != NULL;
+    }
+    return cbm_registry_exists(f->scope.reg, qn);
+}
+
 /* Nested scopes (nested_types, lexical nesting): the innermost scope, from
  * `start` outward through its QN prefixes no shorter than `min_len` bytes,
- * that declares `head` ("<scope>.<head>" names a project definition of any
- * label), or NULL. Memoized per (scope, head) for every scope the walk passes,
- * so a name written at nesting depth d costs at most d probes once per
- * file. */
+ * that declares `head` (type_scope_declares), or NULL. Memoized per (scope,
+ * head) for every scope the walk passes, so a name written at nesting depth d
+ * costs at most d probes once per file. */
 static const char *type_scope_declaring_scope(cbm_type_scope_file_t *f, const char *start,
                                               size_t min_len, const char *head, size_t head_len) {
     const char **passed = NULL; /* memo keys walked through, not yet answered */
@@ -620,7 +632,7 @@ static const char *type_scope_declaring_scope(cbm_type_scope_file_t *f, const ch
         }
         char *qn =
             cbm_arena_sprintf(&f->keys, "%.*s.%.*s", (int)cur_len, start, (int)head_len, head);
-        if (qn && cbm_registry_exists(f->scope.reg, qn)) {
+        if (qn && type_scope_declares(f, qn)) {
             answer = cbm_arena_strndup(&f->keys, start, cur_len);
             cbm_ht_set(f->nest_memo, key, answer ? (void *)answer : TYPE_SCOPE_MISS);
             break;

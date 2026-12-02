@@ -778,6 +778,22 @@ static const jts_file_t JTS_FILES[] = {
      "public class DefUser {\n"
      "    String usePing(Def d) { return d.ping(); }\n"
      "}\n"},
+    /* 37: a class's own name written inside it, beside its constructor of
+     * that name (javac 21: n.self37().m37() is invokevirtual
+     * p37/Node37.m37). */
+    {"src/main/java/p37/Node37.java",
+     "package p37;\n\n"
+     "public class Node37 {\n"
+     "    public Node37() { }\n\n"
+     "    public Node37 self37() { return this; }\n\n"
+     "    public String m37() { return \"p37.Node37.m37\"; }\n"
+     "}\n"},
+    {"src/main/java/p37/u/Use37.java",
+     "package p37.u;\n\n"
+     "import p37.Node37;\n\n"
+     "public class Use37 {\n"
+     "    String run37(Node37 n) { return n.self37().m37(); }\n"
+     "}\n"},
 };
 
 static void jts_write_fixture(const char *tmp, int filler) {
@@ -1203,6 +1219,13 @@ static int jts_check_library_constructor(jts_index_t *ix) {
     int ok = jts_expect_none_to(ix, "libMake36", "Factory36", "p36x.Factory36");
     ok &= jts_expect_engine(ix, "ownMake36", "Factory36", "p36x.Factory36.Factory36");
     return ok;
+}
+
+/* 37: types are a namespace of their own (JLS 6.5): Node37 written inside
+ * Node37 names the class, not its constructor, so self37() returns Node37 and
+ * the next call binds its method. */
+static int jts_check_own_name(jts_index_t *ix) {
+    return jts_expect_engine(ix, "run37", "m37", "p37.Node37.m37");
 }
 
 /* Both routes draw the same engine edges for the fixture. Name-chain edges
@@ -2487,6 +2510,7 @@ JTS_ROUTES(library_split_package, jts_check_library_split_package)
 JTS_ROUTES(interface_call, jts_check_interface_call)
 JTS_ROUTES(inherited_overload, jts_check_inherited_overload)
 JTS_ROUTES(library_constructor, jts_check_library_constructor)
+JTS_ROUTES(own_name, jts_check_own_name)
 
 SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_single_import_sequential);
@@ -2539,6 +2563,8 @@ SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_inherited_overload_parallel);
     RUN_TEST(java_type_scope_library_constructor_sequential);
     RUN_TEST(java_type_scope_library_constructor_parallel);
+    RUN_TEST(java_type_scope_own_name_sequential);
+    RUN_TEST(java_type_scope_own_name_parallel);
     RUN_TEST(java_type_scope_routes_agree);
     RUN_TEST(java_type_scope_incremental_import_edit);
     RUN_TEST(java_type_scope_old_codec_surface_not_reused);

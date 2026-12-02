@@ -596,6 +596,15 @@ TEST(type_scope_nested_types_innermost_first) {
     /* The enclosing type declares Gizmo as a method: the module's Gizmo is
      * hidden, and a method is no type: nothing. */
     ASSERT_NULL(ts_row_attach(&u, &row, "p.app.Outer.m", "Method", "Gizmo", NULL, NULL, 0, NULL));
+    /* A row whose types have a namespace of their own (Java, Kotlin): the
+     * method declares no type, so the module's Gizmo answers. */
+    row.types_own_namespace = true;
+    ASSERT_STR_EQ(ts_row_attach(&u, &row, "p.app.Outer.m", "Method", "Gizmo", NULL, NULL, 0, NULL),
+                  "Gizmo=p.app.Gizmo");
+    /* The member type still comes first for such a row. */
+    ASSERT_STR_EQ(ts_row_attach(&u, &row, "p.app.Outer.m", "Method", "Inner", NULL, NULL, 0, NULL),
+                  "Inner=p.app.Outer.Inner");
+    row.types_own_namespace = false;
     /* Without the flag the module answers. */
     row.nested_types = false;
     ASSERT_STR_EQ(ts_row_attach(&u, &row, "p.app.Outer.m", "Method", "Inner", NULL, NULL, 0, NULL),
