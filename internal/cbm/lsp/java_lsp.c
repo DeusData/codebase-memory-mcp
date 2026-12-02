@@ -1088,7 +1088,11 @@ const char *cbm_java_test_inherited_member(const CBMTypeRegistry *reg, CBMArena 
 /* Engine answers that rest on a simple type name resolved inside a class
  * whose supertypes (its own or an enclosing class's) include one the
  * registry does not hold (rule ii): counted per answer of a cross run, split
- * by the supertypes' kind (a measurement, no behaviour depends on it). */
+ * by the supertypes' kind (a measurement, no behaviour depends on it). Such
+ * an answer is kept and is possible, not proven: a library supertype may
+ * declare a member type of the name, which no answer sees. Nothing on the
+ * edge marks it (the strategy and confidence of a proven answer); this
+ * counter is where the distinction is kept until edges carry a label. */
 static _Atomic uint64_t g_java_unknown_scope_answers;
 static _Atomic uint64_t g_java_unseen_external_answers;
 static _Atomic uint64_t g_java_unseen_unknown_answers;
@@ -1309,7 +1313,8 @@ static JavaStep0 java_step0_compute(JavaLSPContext *ctx, const char *name) {
              * registry holds one file and the JDK seed and judges nothing: it
              * answers as main does, and a cross answer replaces its answer at
              * that call. A supertype known outside the project, or of no
-             * known package (rule ii), leaves the answer standing. */
+             * known package (rule ii), leaves the answer standing, possible
+             * and not proven (see g_java_unknown_scope_answers). */
             r.decided = true;
             r.withheld = true;
             return r;
