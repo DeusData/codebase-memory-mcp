@@ -815,6 +815,60 @@ TEST(pylsp_base_binding_skips_type_checking_import) {
     PASS();
 }
 
+/* Each import fact is matched to its own import entry by position: the k-th
+ * fact of a name and target is the k-th import of that name and target, so
+ * a TYPE_CHECKING import that repeats one the interpreter runs still binds
+ * nothing. CPython 3.15.2: in rt, `from pkg.lib import Base`, then the
+ * module's `class Base(Base)`, then the same import under TYPE_CHECKING, then
+ * `class C(Base)`: C.__mro__ = C, rt.Base, lib.Base, object. In the mirror
+ * the TYPE_CHECKING import comes first and the run-time one later: C2 before
+ * it runs the module's Base, D2 after it runs lib.Base. */
+TEST(pylsp_base_binding_type_checking_reimport_is_matched_by_position) {
+    static const char rt[] = "from typing import TYPE_CHECKING\nfrom pkg.lib import Base\n\n"
+                             "class Base(Base):\n    def m(self):\n        return 'own'\n\n"
+                             "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n"
+                             "class C(Base):\n    pass\n";
+    static const char mirror[] = "from typing import TYPE_CHECKING\n\n"
+                                 "class Base:\n    def m(self):\n        return 'own2'\n\n"
+                                 "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n"
+                                 "class C2(Base):\n    pass\n\n"
+                                 "from pkg.lib import Base\n\nclass D2(Base):\n    pass\n";
+    const char *module = NULL;
+    const char *member = NULL;
+    int c = pyb_binding(rt, "C", 0, "Base", NULL, NULL);
+    int own_base = pyb_binding(rt, "Base", 0, "Base", &module, &member);
+    bool own_reads_lib = module && member && strcmp(module, "pkg.lib") == 0 &&
+                         strcmp(member, "Base") == 0;
+    module = NULL;
+    member = NULL;
+    int c2 = pyb_binding(mirror, "C2", 0, "Base", NULL, NULL);
+    int d2 = pyb_binding(mirror, "D2", 0, "Base", &module, &member);
+    bool d2_reads_lib = module && member && strcmp(module, "pkg.lib") == 0 &&
+                        strcmp(member, "Base") == 0;
+    /* The import list drops a TYPE_CHECKING import that an else branch
+     * imports again, so the first of these two TYPE_CHECKING imports has no
+     * entry of its own: which fact is which is not known, and C3's base has no
+     * identity (CPython 3.15.2 runs rt's Base, from the else branch; taken by
+     * position alone, the second import would read lib's). */
+    static const char unsure[] = "from typing import TYPE_CHECKING\n\n"
+                                 "class Base:\n    def m(self):\n        return 'own3'\n\n"
+                                 "if TYPE_CHECKING:\n    from pkg.lib import Base\n"
+                                 "else:\n    from pkg.rt import Base\n\n"
+                                 "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n"
+                                 "class C3(Base):\n    pass\n";
+    int c3 = pyb_binding(unsure, "C3", 0, "Base", NULL, NULL);
+    printf("  by position: rt C %d, rt Base %d (lib %d), mirror C2 %d, D2 %d (lib %d), C3 %d\n", c,
+           own_base, (int)own_reads_lib, c2, d2, (int)d2_reads_lib, c3);
+    ASSERT_EQ(c3, (int)CBM_PY_BASE_NONE);
+    ASSERT_EQ(c, (int)CBM_PY_BASE_OWN_CLASS);
+    ASSERT_EQ(own_base, (int)CBM_PY_BASE_IMPORT);
+    ASSERT(own_reads_lib);
+    ASSERT_EQ(c2, (int)CBM_PY_BASE_OWN_CLASS);
+    ASSERT_EQ(d2, (int)CBM_PY_BASE_IMPORT);
+    ASSERT(d2_reads_lib);
+    PASS();
+}
+
 /* Names of any length: CPython puts no limit on an identifier, and the
  * base-binding index keys each name by its own text, so a long class name, a
  * long base name and a long alias of typing answer as short ones do. */
@@ -955,8 +1009,14 @@ TEST(pylsp_class_under_base_without_order_answers_nothing) {
 }
 
 /* Counted work of the base-binding rule and typing's spellings for one file
- * of n classes (the per-file route): the shape's source, built in a buffer. */
-typedef enum { PYBW_OWN_BASE, PYBW_IMPORTED_BASE, PYBW_DECORATED_SAME_NAME } pybw_shape_t;
+ * of n classes, or of n repeated imports of one name and one class after them
+ * (the per-file route): the shape's source, built in a buffer. */
+typedef enum {
+    PYBW_OWN_BASE,
+    PYBW_IMPORTED_BASE,
+    PYBW_DECORATED_SAME_NAME,
+    PYBW_REPEATED_IMPORT
+} pybw_shape_t;
 
 static uint64_t pybw_work(pybw_shape_t shape, int n) {
     size_t cap = (size_t)n * 64 + 256;
@@ -969,16 +1029,21 @@ static uint64_t pybw_work(pybw_shape_t shape, int n) {
         len += (size_t)snprintf(src + len, cap - len, "class B:\n    pass\n\n");
     } else if (shape == PYBW_IMPORTED_BASE) {
         len += (size_t)snprintf(src + len, cap - len, "from ext import B\n\n");
-    } else {
+    } else if (shape == PYBW_DECORATED_SAME_NAME) {
         len += (size_t)snprintf(src + len, cap - len,
                                 "def dec(c):\n    return c\n\nclass B:\n    pass\n\n");
     }
     for (int i = 0; i < n; i++) {
         if (shape == PYBW_DECORATED_SAME_NAME) {
             len += (size_t)snprintf(src + len, cap - len, "@dec\nclass B(B):\n    pass\n\n");
+        } else if (shape == PYBW_REPEATED_IMPORT) {
+            len += (size_t)snprintf(src + len, cap - len, "from ext import B\n");
         } else {
             len += (size_t)snprintf(src + len, cap - len, "class C%d(B):\n    pass\n\n", i);
         }
+    }
+    if (shape == PYBW_REPEATED_IMPORT) {
+        len += (size_t)snprintf(src + len, cap - len, "\nclass C(B):\n    pass\n");
     }
     uint64_t before = atomic_load(&cbm_py_base_binding_visits);
     CBMFileResult *r = extract_py(src);
@@ -993,11 +1058,13 @@ static uint64_t pybw_work(pybw_shape_t shape, int n) {
 
 /* The base-binding rule and typing's spellings read one index per file, so
  * their work grows linearly: n classes Ci(B) with the module's own B, the same
- * with an imported B, and n decorated same-named `class B(B)`. */
+ * with an imported B, n decorated same-named `class B(B)`, and n repeated
+ * `from ext import B` lines (each import fact takes its own entry). */
 TEST(pylsp_base_binding_growth_is_linear) {
-    static const char *names[] = {"own base", "imported base", "decorated same-named"};
-    uint64_t w[3][3];
-    for (int s = 0; s < 3; s++) {
+    static const char *names[] = {"own base", "imported base", "decorated same-named",
+                                  "repeated import"};
+    uint64_t w[4][3];
+    for (int s = 0; s < 4; s++) {
         w[s][0] = pybw_work((pybw_shape_t)s, 100);
         w[s][1] = pybw_work((pybw_shape_t)s, 400);
         w[s][2] = pybw_work((pybw_shape_t)s, 1600);
@@ -1005,7 +1072,7 @@ TEST(pylsp_base_binding_growth_is_linear) {
                (unsigned long long)w[s][0], (unsigned long long)w[s][1],
                (unsigned long long)w[s][2]);
     }
-    for (int s = 0; s < 3; s++) {
+    for (int s = 0; s < 4; s++) {
         ASSERT(w[s][0] > 0);
         ASSERT(w[s][1] * 2 <= w[s][0] * 9);
         ASSERT(w[s][2] * 2 <= w[s][1] * 9);
@@ -5998,6 +6065,7 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_base_binding_growth_is_linear);
     RUN_TEST(pylsp_base_binding_unplaced_class_statement);
     RUN_TEST(pylsp_base_binding_skips_type_checking_import);
+    RUN_TEST(pylsp_base_binding_type_checking_reimport_is_matched_by_position);
     RUN_TEST(pylsp_base_binding_long_class_name);
     RUN_TEST(pylsp_base_binding_long_decorated_base_name);
     RUN_TEST(pylsp_typing_long_alias_of_typing);

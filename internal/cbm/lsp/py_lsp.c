@@ -6346,6 +6346,21 @@ typedef struct {
     uint8_t typing;           /* 1 Generic, 2 Protocol: the first such import of it */
 } py_ix_local_t;
 
+/* The import entries of one local name and target, in file order, and how
+ * many import facts of that name and target the file holds. */
+typedef struct {
+    py_ix_ints_t entries;
+    int facts;
+    bool any_checker; /* one of the entries is a TYPE_CHECKING import */
+} py_ix_queue_t;
+
+/* What an import fact is, by its own import entry. */
+enum {
+    PY_IX_IMPORT_RUNS = 0,    /* the interpreter runs it (or no entry is its own) */
+    PY_IX_IMPORT_CHECKER = 1, /* a TYPE_CHECKING import: it binds nothing */
+    PY_IX_IMPORT_UNSURE = 2   /* its entry is not known: it binds the name, no identity */
+};
+
 struct CBMPyBaseIndex {
     CBMArena arena;
     const CBMFileResult *r;
@@ -6361,7 +6376,8 @@ struct CBMPyBaseIndex {
     CBMHashTable *funcs;      /* QN -> 1: a function or method (built on first need) */
     bool funcs_built;
     CBMHashTable *locals;     /* local name -> py_ix_local_t */
-    int *next_import;         /* per import: the next import of the same local name, -1 */
+    CBMHashTable *imports;    /* "local\x1ftarget" -> py_ix_queue_t */
+    uint8_t *import_kind;     /* per fact: PY_IX_IMPORT_* */
     int *def_rank;            /* per definition: its index in its name's sorted list, -1 */
     int *at_rank;             /* per fact: its index in its name's binding list, -1 */
 };
@@ -6427,7 +6443,58 @@ static const char *py_ix_module_name(const CBMPyBaseIndex *ix, const char *qn) {
     return name[0] && !strchr(name, '.') ? name : NULL;
 }
 
-static bool py_ix_import_is_type_checking(const CBMPyBaseIndex *ix, const CBMPyNamespaceFact *f);
+/* The key of an import fact: its local name and its target as the file's
+ * import list spells them (extract_imports.c): `from m import x [as y]` is
+ * "m.x", `from . import x` ".x", `from .m import x` ".m.x", `import a.b [as c]`
+ * "a.b", and `from m import *` is m, named by m's last part. In buf when it
+ * fits, else in a block of its own (py_ix_key_free); NULL without one. */
+static char *py_ix_fact_import_key(char *buf, size_t cap, const CBMPyNamespaceFact *f) {
+    const char *mod = f->module_name ? f->module_name : "";
+    const char *member = NULL;
+    const char *local = f->local_name;
+    size_t level = f->relative_level;
+    if (f->kind == CBM_PY_NS_IMPORT_NAME) {
+        member = f->member_name ? f->member_name : "";
+    } else if (f->kind == CBM_PY_NS_IMPORT_STAR) {
+        const char *dot = strrchr(mod, '.');
+        local = dot ? dot + 1 : mod;
+    } else {
+        level = 0;
+    }
+    if (!local) {
+        return NULL;
+    }
+    size_t ll = strlen(local);
+    size_t ml = strlen(mod);
+    size_t nl = member ? strlen(member) : 0;
+    size_t len = ll + 1 + level + ml + (member ? (ml ? 1 : 0) + nl : 0);
+    char *k = len < cap ? buf : (char *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, len + 1);
+    if (!k) {
+        return NULL;
+    }
+    char *p = k;
+    memcpy(p, local, ll);
+    p += ll;
+    *p++ = '\x1f';
+    memset(p, '.', level);
+    p += level;
+    memcpy(p, mod, ml);
+    p += ml;
+    if (member) {
+        if (ml) {
+            *p++ = '.';
+        }
+        memcpy(p, member, nl);
+        p += nl;
+    }
+    *p = '\0';
+    return k;
+}
+
+static bool py_ix_is_import_fact(const CBMPyNamespaceFact *f) {
+    return f->kind == CBM_PY_NS_IMPORT_NAME || f->kind == CBM_PY_NS_IMPORT_MODULE ||
+           f->kind == CBM_PY_NS_IMPORT_STAR;
+}
 
 CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module_qn) {
     if (!r || !module_qn) {
@@ -6452,12 +6519,16 @@ CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module
     ix->names = cbm_ht_create((uint32_t)ns->count);
     ix->mods = cbm_ht_create((uint32_t)n_mods);
     ix->locals = cbm_ht_create((uint32_t)r->imports.count);
-    ix->next_import = (int *)cbm_arena_alloc(&ix->arena, (size_t)(r->imports.count + 1) * sizeof(int));
+    ix->imports = cbm_ht_create((uint32_t)r->imports.count);
+    ix->import_kind = (uint8_t *)cbm_arena_alloc(&ix->arena, (size_t)ns->count + 1);
     ix->is_class = (uint8_t *)cbm_arena_alloc(&ix->arena, (size_t)ns->count + 1);
     ix->def_rank = (int *)cbm_arena_alloc(&ix->arena, (size_t)(r->defs.count + 1) * sizeof(int));
     ix->at_rank = (int *)cbm_arena_alloc(&ix->arena, (size_t)(ns->count + 1) * sizeof(int));
-    if (!ix->names || !ix->mods || !ix->locals || !ix->next_import || !ix->is_class ||
-        !ix->def_rank || !ix->at_rank) {
+    py_ix_queue_t **fact_queue =
+        (py_ix_queue_t **)cbm_arena_alloc(&ix->arena, (size_t)(ns->count + 1) * sizeof(*fact_queue));
+    int *fact_rank = (int *)cbm_arena_alloc(&ix->arena, (size_t)(ns->count + 1) * sizeof(int));
+    if (!ix->names || !ix->mods || !ix->locals || !ix->imports || !ix->import_kind ||
+        !ix->is_class || !ix->def_rank || !ix->at_rank || !fact_queue || !fact_rank) {
         cbm_py_base_index_free(ix);
         return NULL;
     }
@@ -6467,14 +6538,25 @@ CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module
     for (int i = 0; i < ns->count; i++) {
         ix->at_rank[i] = -1;
     }
-    /* Imports by local name, in file order. */
-    int *last_import = (int *)cbm_arena_alloc(&ix->arena, (size_t)(r->imports.count + 1) * sizeof(int));
+    /* Imports by local name, and by local name and target, in file order. */
     for (int i = 0; i < r->imports.count; i++) {
         CBM_PY_BASE_VISIT(1);
-        ix->next_import[i] = -1;
         const CBMImport *imp = &r->imports.items[i];
         if (!imp->local_name || !imp->module_path) {
             continue;
+        }
+        char *qkey = cbm_arena_sprintf(&ix->arena, "%s\x1f%s", imp->local_name, imp->module_path);
+        py_ix_queue_t *q = qkey ? (py_ix_queue_t *)cbm_ht_get(ix->imports, qkey) : NULL;
+        if (qkey && !q) {
+            q = (py_ix_queue_t *)cbm_arena_alloc(&ix->arena, sizeof(*q));
+            if (q) {
+                memset(q, 0, sizeof(*q));
+                cbm_ht_set(ix->imports, qkey, q);
+            }
+        }
+        if (q) {
+            py_ix_push(&ix->arena, &q->entries, i);
+            q->any_checker = q->any_checker || imp->type_checking_only;
         }
         py_ix_local_t *lo = (py_ix_local_t *)cbm_ht_get(ix->locals, imp->local_name);
         if (!lo) {
@@ -6485,11 +6567,6 @@ CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module
             lo->first_import = i;
             lo->typing = 0;
             cbm_ht_set(ix->locals, imp->local_name, lo);
-        } else if (last_import) {
-            ix->next_import[last_import[lo->first_import]] = i;
-        }
-        if (last_import) {
-            last_import[lo->first_import] = i;
         }
         const char *p = imp->module_path;
         size_t tl = strncmp(p, "typing_extensions.", 18) == 0 ? 18 : strncmp(p, "typing.", 7) == 0 ? 7 : 0;
@@ -6533,6 +6610,43 @@ CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module
     }
     /* Each name's definitions by line (file order on a tie). */
     cbm_ht_foreach(ix->mods, py_ix_sort_mod, ix);
+    /* Each import fact's own import entry, by position: the k-th import fact
+     * of a local name and target is the k-th import entry of them, both in
+     * file order (a TYPE_CHECKING import that repeats one the interpreter runs
+     * is still the TYPE_CHECKING one). Where the counts differ for a name and
+     * target that a TYPE_CHECKING import shares (the import list drops one
+     * that an elif/else branch imports again), which fact is which is not
+     * known: each binds the name without identity. */
+    for (int i = 0; i < ns->count; i++) {
+        CBM_PY_BASE_VISIT(1);
+        const CBMPyNamespaceFact *f = &ns->items[i];
+        fact_queue[i] = NULL;
+        ix->import_kind[i] = PY_IX_IMPORT_RUNS;
+        if (!py_ix_is_import_fact(f)) {
+            continue;
+        }
+        char key_buf[256];
+        char *key = py_ix_fact_import_key(key_buf, sizeof(key_buf), f);
+        py_ix_queue_t *q = key ? (py_ix_queue_t *)cbm_ht_get(ix->imports, key) : NULL;
+        if (key) {
+            py_ix_key_free(key, key_buf);
+        }
+        if (q) {
+            fact_queue[i] = q;
+            fact_rank[i] = q->facts++;
+        }
+    }
+    for (int i = 0; i < ns->count; i++) {
+        const py_ix_queue_t *q = fact_queue[i];
+        if (!q || !q->any_checker) {
+            continue;
+        }
+        if (q->facts != q->entries.n) {
+            ix->import_kind[i] = PY_IX_IMPORT_UNSURE;
+        } else if (r->imports.items[q->entries.v[fact_rank[i]]].type_checking_only) {
+            ix->import_kind[i] = PY_IX_IMPORT_CHECKER;
+        }
+    }
     /* Facts: stars, compounds, each name's bindings and definition facts, and
      * which statements are classes of the module. */
     for (int i = 0; i < ns->count; i++) {
@@ -6580,8 +6694,8 @@ CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module
         nm->class_any = nm->class_any || ix->is_class[i];
         if (f->kind == CBM_PY_NS_ALL_SET || f->kind == CBM_PY_NS_ALL_APPEND ||
             f->kind == CBM_PY_NS_ALL_UNKNOWN || f->kind == CBM_PY_NS_ALL_DELETE ||
-            py_ix_import_is_type_checking(ix, f)) {
-            continue;
+            ix->import_kind[i] == PY_IX_IMPORT_CHECKER) {
+            continue; /* no binding; a TYPE_CHECKING import never runs */
         }
         ix->at_rank[i] = nm->at.n;
         py_ix_push(&ix->arena, &nm->at, i);
@@ -6597,6 +6711,7 @@ void cbm_py_base_index_free(CBMPyBaseIndex *ix) {
     cbm_ht_free(ix->mods);
     cbm_ht_free(ix->funcs);
     cbm_ht_free(ix->locals);
+    cbm_ht_free(ix->imports);
     cbm_arena_destroy(&ix->arena);
     cbm_free(CBM_MEM_CLASS_RESOLVE, ix);
 }
@@ -6618,40 +6733,6 @@ static const CBMHashTable *py_ix_funcs(const CBMPyBaseIndex *cix) {
         }
     }
     return ix->funcs;
-}
-
-/* Whether import fact `f` comes from a module-level `if TYPE_CHECKING:` block:
- * a type checker reads it, the interpreter never runs it, so it binds no base.
- * The facts record that block's imports as ordinary ones; the file's import
- * list flags them (type_checking_only). A fact matches an import of its local
- * name by its dotted target; when the same name and target are also imported
- * where the interpreter runs them, the fact is taken as that run-time one. */
-static bool py_ix_import_is_type_checking(const CBMPyBaseIndex *ix, const CBMPyNamespaceFact *f) {
-    if (f->kind != CBM_PY_NS_IMPORT_NAME || !f->local_name || !f->member_name) {
-        return false;
-    }
-    const py_ix_local_t *lo = (const py_ix_local_t *)cbm_ht_get(ix->locals, f->local_name);
-    const char *mod = f->module_name ? f->module_name : "";
-    size_t ml = strlen(mod);
-    size_t nl = strlen(f->member_name);
-    bool checker = false;
-    bool runtime = false;
-    for (int i = lo ? lo->first_import : -1; i >= 0; i = ix->next_import[i]) {
-        CBM_PY_BASE_VISIT(1);
-        const CBMImport *imp = &ix->r->imports.items[i];
-        const char *path = imp->module_path;
-        size_t pl = strlen(path);
-        size_t want = ml ? ml + 1 + nl : nl;
-        if (pl < want || strcmp(path + pl - nl, f->member_name) != 0 ||
-            (ml && (path[pl - nl - 1] != '.' || strncmp(path + pl - want, mod, ml) != 0)) ||
-            (pl > want && path[pl - want - 1] != '.'))
-            continue;
-        if (imp->type_checking_only)
-            checker = true;
-        else
-            runtime = true;
-    }
-    return checker && !runtime;
 }
 
 /* The ordinary rule over facts [0, end): the name's last module-level binding
@@ -6755,13 +6836,15 @@ static int py_ix_def_fact_pos(const CBMPyBaseIndex *ix, const CBMDefinition *d, 
 }
 
 /* What binding fact `at` gives a base: the module's own class, an import's
- * target, or no class identity (a function, a module, a value). */
+ * target, or no class identity (a function, a module, a value, an import whose
+ * own entry is not known). */
 static CBMPyBaseBinding py_ix_binding_kind(const CBMPyBaseIndex *ix, int at,
                                            const CBMPyNamespaceFact **import) {
     const CBMPyNamespaceFact *f = &ix->r->py_namespace.items[at];
     if (ix->is_class[at])
         return CBM_PY_BASE_OWN_CLASS;
-    if (f->kind == CBM_PY_NS_IMPORT_NAME && f->member_name) {
+    if (f->kind == CBM_PY_NS_IMPORT_NAME && f->member_name &&
+        ix->import_kind[at] == PY_IX_IMPORT_RUNS) {
         *import = f;
         return CBM_PY_BASE_IMPORT;
     }
