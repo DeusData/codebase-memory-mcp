@@ -1251,6 +1251,66 @@ TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes) {
     PASS();
 }
 
+/* A bounded list must not change the counts of classified Rust occurrences. */
+TEST(pipeline_rust_unresolved_classification_survives_capture_bounds) {
+    enum { SITE_COUNT = 1102 };
+    char tmp[] = "/tmp/cbm_rs_class_bounds_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char path[512];
+    snprintf(path, sizeof(path), "%s/index.db", tmp);
+    cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(pipeline);
+    CBMResolvedCall *sites = calloc(SITE_COUNT, sizeof(*sites));
+    ASSERT_NOT_NULL(sites);
+    for (int i = 0; i < SITE_COUNT; i++) {
+        sites[i] = (CBMResolvedCall){.kind = CBM_RESOLVED_INVOCATION,
+                                     .caller_qn = "cap.run",
+                                     .callee_qn = "missing",
+                                     .strategy = "lsp_unresolved",
+                                     .site_start_byte = (uint32_t)i * 2,
+                                     .site_end_byte = (uint32_t)i * 2 + 1,
+                                     .classification = "external"};
+    }
+    CBMCall emitted = {.callee_name = "missing",
+                       .enclosing_func_qn = "cap.run",
+                       .site_start_byte = sites[SITE_COUNT - 3].site_start_byte,
+                       .site_end_byte = sites[SITE_COUNT - 3].site_end_byte};
+    CBMCallEvidence evidence = {.calls_emitted = true};
+    sites[SITE_COUNT - 2] = sites[0];
+    CBMFileResult result = {.resolved_calls = {.items = sites, .count = SITE_COUNT},
+                            .calls = {.items = &emitted, .count = 1}};
+    cbm_pipeline_record_unresolved_calls(pipeline, "external.rs", &result, &evidence);
+    sites[SITE_COUNT - 1].classification = "in_project_candidate";
+    sites[SITE_COUNT - 1].candidate_qn = "cap.A.missing";
+    cbm_pipeline_record_unresolved_calls(pipeline, "mixed.rs", &result, &evidence);
+
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    bool complete = false;
+    cbm_pipeline_get_unresolved_calls(pipeline, &rows, &count, &complete);
+    int matched = 0;
+    for (int i = 0; i < count; i++) {
+        const char *detail = rows[i].detail;
+        yyjson_doc *doc = yyjson_read(detail, strlen(detail), 0);
+        yyjson_val *marker = yyjson_arr_get_last(yyjson_doc_get_root(doc));
+        yyjson_val *totals = yyjson_obj_get(marker, "classification_counts");
+        int project = strcmp(rows[i].rel_path, "mixed.rs") == 0;
+        if (strlen(detail) <= 128 * 1024 && yyjson_get_bool(yyjson_obj_get(marker, "truncated")) &&
+            yyjson_get_int(yyjson_obj_get(totals, "external")) == SITE_COUNT - 2 - project &&
+            yyjson_is_int(yyjson_obj_get(totals, "in_project_candidate")) &&
+            yyjson_get_int(yyjson_obj_get(totals, "in_project_candidate")) == project) {
+            matched++;
+        }
+        yyjson_doc_free(doc);
+    }
+    free(sites);
+    cbm_pipeline_free(pipeline);
+    rm_rf(tmp);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 2);
+    ASSERT_EQ(matched, 2);
+    PASS();
+}
 
 TEST(pipeline_unresolved_review_sequential) {
     return pipeline_unresolved_review_case(0, false);
@@ -38368,6 +38428,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_records_unresolved_injected_call_sites);
     RUN_TEST(pipeline_unresolved_review_sequential);
     RUN_TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes);
+    RUN_TEST(pipeline_rust_unresolved_classification_survives_capture_bounds);
     RUN_TEST(pipeline_unresolved_review_parallel);
     RUN_TEST(pipeline_unresolved_review_spill);
     RUN_TEST(pipeline_structure_edges);
