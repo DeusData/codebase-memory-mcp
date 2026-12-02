@@ -77,8 +77,8 @@ typedef enum {
     CBM_INCLUDE_PATH_NOT_A_PATH = 0, /* no row, or not a path the row reads: main decides */
     CBM_INCLUDE_PATH_FILE,           /* names one indexed file (path in the buffer) */
     CBM_INCLUDE_PATH_NONE,           /* a path whose file the rule cannot tell (several, unknown) */
-    /* proven: no indexed file is that path or ends with it (letter case
-     * ignored) */
+    /* No indexed file can be selected: the path is absent, or the CFML
+     * mapping rule has no unique match. */
     CBM_INCLUDE_PATH_NO_FILE,
     /* a file picked by an assumption the index cannot check (path in the
      * buffer): the include root or the directory make runs in. Not FILE: main
@@ -112,7 +112,8 @@ bool cbm_include_path_decides(const cbm_pipeline_ctx_t *ctx, const char *rel, CB
  * `..` folded). The bytes are compared exactly: a file of another letter case
  * names the file on a case-insensitive disk only, so it stays no edge. False:
  * no edge (the dotted name strategies would reach a/b.mk for `a.b.mk`). True
- * for any other language and for no target. */
+ * for any other language, for CFML (a template is always decided; any other
+ * CFML import is no path) and for no target. */
 bool cbm_include_path_accepts(const cbm_pipeline_ctx_t *ctx, const char *rel, CBMLanguage lang,
                               const CBMImport *imp, const cbm_gbuf_node_t *target);
 

@@ -1926,7 +1926,8 @@ static const char released_skill_content_v0_12_1[] =
     "HANDLES, IMPLEMENTS, OVERRIDE, USAGE, CALL_REFERENCE, CONFIGURES, REFERENCES_FILE,\n"
     "MENTIONS (doc comment -> referenced code), FILE_CHANGES_WITH, SIMILAR_TO,\n"
     "SEMANTICALLY_RELATED, CONTAINS_FILE, CONTAINS_FOLDER,\n"
-    "INFRA_MAPS (K8s Service -> selected workloads), DEPENDS_ON (chart / manifest -> dependency),\n"
+    "INFRA_MAPS (K8s Service -> selected workloads),\n"
+    "DEPENDS_ON (chart / manifest -> dependency, Make rule -> the rules it needs first),\n"
     "DEPLOYS (what puts manifests / charts on a cluster -> what it puts there),\n"
     "CONNECTS_TO (workload / compose service -> the Service its environment addresses)\n"
     "\n"
@@ -12727,7 +12728,7 @@ int cbm_cmd_install(int argc, char **argv) {
      * `install --force` from a freshly built binary silently kept the OLD file
      * — operators ran stale code believing they had upgraded (#472). Copy the
      * running binary to ~/.local/bin (unless we ARE that file), then sign it. */
-    if (!same_binary && target_exists && !force) {
+    if (!skip_binary && !same_binary && target_exists && !force) {
         printf("A different binary already exists at:\n  %s\n", bin_target);
         if (prompt_yn("Replace it with the binary you ran install from?")) {
             do_copy = true;
@@ -12741,7 +12742,7 @@ int cbm_cmd_install(int argc, char **argv) {
      * and gets Killed:9 when spawned by an MCP host. Sign the private staged
      * candidate before disrupting sessions, then publish those exact verified
      * bytes inside the activation window. */
-    bool sign_binary = do_copy || target_exists;
+    bool sign_binary = !skip_binary && (do_copy || target_exists);
     bool prepare_binary = sign_binary;
 #else
     bool prepare_binary = do_copy;
