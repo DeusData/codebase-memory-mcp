@@ -773,6 +773,9 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
         dst->return_types = src->return_type ? cbm_arena_strdup(arena, src->return_type) : NULL;
     }
     const CBMDefTypeFacts *facts = src->type_facts;
+    if (lang == CBM_LANG_RUST && facts) {
+        dst->rust_constructor_qns = cbm_arena_strdup(arena, facts->rust_constructor_qns);
+    }
     if (lang == CBM_LANG_GO && !dst->return_types && facts && facts->value_type) {
         /* A Go package-level value's type: the Go registrars register the
          * Variable as a value of it (go_lsp.c); the graph never sees it. */
@@ -2285,6 +2288,7 @@ static CBMRustLSPDef *pxc_lspdefs_to_rust(CBMArena *arena, const CBMLSPDef *defs
         out[n].is_interface = defs[i].is_interface;
         out[n].is_rust_impl_relation = defs[i].is_rust_impl_relation;
         out[n].is_abstract = defs[i].is_abstract;
+        out[n].constructor_qns = defs[i].rust_constructor_qns;
         n++;
     }
     *out_count = n;

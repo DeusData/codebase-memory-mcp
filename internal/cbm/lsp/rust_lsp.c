@@ -75,6 +75,7 @@ static void rust_classify_call(RustLSPContext *ctx, CBMResolvedCall *call, bool 
 
 struct CBMRustCallableNames {
     CBMNameRows rows;
+    CBMIdxMemo constructors;
     bool complete;
 };
 
@@ -87,6 +88,20 @@ static struct CBMRustCallableNames *rust_callable_names(CBMArena *arena, CBMType
         }
     }
     return reg->rust_callable_names;
+}
+
+static void rust_register_constructors(CBMArena *arena, CBMTypeRegistry *reg, const char *qns) {
+    if (!qns) {
+        return;
+    }
+    struct CBMRustCallableNames *names = rust_callable_names(arena, reg);
+    while (names && *qns) {
+        size_t length = strcspn(qns, "|");
+        const char *qn = cbm_arena_strndup(arena, qns, length);
+        cbm_idxmemo_put_if_absent(&names->constructors, arena, qn, 1);
+        qns += length;
+        qns += *qns == '|';
+    }
 }
 
 static void rust_build_callable_name_index(CBMArena *arena, CBMTypeRegistry *reg,
@@ -659,6 +674,15 @@ static const char *rust_registered_relative_path(RustLSPContext *ctx, const char
     return current_exists ? current : parent;
 }
 
+/* Crate-relative paths use the project and crate segments of the module QN. */
+static const char *rust_crate_relative_qn(RustLSPContext *ctx, const char *relative_qn) {
+    const char *project_end = strchr(ctx->module_qn, '.');
+    const char *root_end = project_end ? strchr(project_end + 1, '.') : NULL;
+    size_t length = root_end ? (size_t)(root_end - ctx->module_qn) : strlen(ctx->module_qn);
+    const char *root = cbm_arena_strndup(ctx->arena, ctx->module_qn, length);
+    return root && relative_qn ? cbm_arena_sprintf(ctx->arena, "%s.%s", root, relative_qn) : NULL;
+}
+
 /* Resolve a Rust *path expression* (e.g. `Foo::bar` or `crate::x::y`)
  * into a canonical QN. The resolver cascades through these rules,
  * matching what `rust-analyzer`'s name resolver does at the path level:
@@ -686,27 +710,8 @@ static const char *rust_resolve_path_expr(RustLSPContext *ctx, const char *path)
         return ctx->self_type_qn;
     }
 
-    /* crate:: → <root>. We approximate the crate root as the first dotted
-     * segment of `module_qn` after the project prefix. The pipeline
-     * forms `module_qn` as `<project>.<crate>.<rel-path-segments>`, so
-     * the first two segments are project + crate root. */
     if (strncmp(path, "crate::", 7) == 0 && ctx->module_qn) {
-        const char *p = ctx->module_qn;
-        int dots = 0;
-        const char *second_dot = NULL;
-        for (; *p; p++) {
-            if (*p == '.') {
-                if (++dots == 2) {
-                    second_dot = p;
-                    break;
-                }
-            }
-        }
-        size_t crate_len =
-            second_dot ? (size_t)(second_dot - ctx->module_qn) : strlen(ctx->module_qn);
-        char *crate_buf = cbm_arena_strndup(ctx->arena, ctx->module_qn, crate_len);
-        return cbm_arena_sprintf(ctx->arena, "%s.%s", crate_buf,
-                                 convert_path_to_qn(ctx->arena, path + 7));
+        return rust_crate_relative_qn(ctx, convert_path_to_qn(ctx->arena, path + 7));
     }
 
     /* super:: → drop last segment of module_qn. */
@@ -4166,7 +4171,10 @@ static void rust_emit_resolved_call_reason(RustLSPContext *ctx, const char *call
         .site_start_byte = ctx->emit_site_start_byte,
         .site_end_byte = ctx->emit_site_end_byte,
     };
-    if (!rust_project_qn(ctx, callee_qn)) {
+    if (strcmp(strategy, "lsp_rust_constructor") == 0) {
+        rc.classification = "external";
+        rc.rust_veto_fallback = true;
+    } else if (!rust_project_qn(ctx, callee_qn)) {
         rust_classify_call(ctx, &rc, false);
         rc.rust_veto_fallback = true;
     }
@@ -4416,6 +4424,37 @@ static void rust_emit_unresolved_call(RustLSPContext *ctx, const char *expr_text
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
 }
 
+static bool rust_prelude_constructor(const char *qn) {
+    static const char *const variants[] = {
+        "core.option.Option.Some", "std.option.Option.Some", "core.result.Result.Ok",
+        "std.result.Result.Ok",    "core.result.Result.Err", "std.result.Result.Err",
+    };
+    for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); i++) {
+        if (strcmp(qn, variants[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *rust_constructor_qn(RustLSPContext *ctx, const char *qn) {
+    const struct CBMRustCallableNames *names = ctx->registry->rust_callable_names;
+    if (!names || !names->constructors.count) {
+        return NULL;
+    }
+    if (cbm_idxmemo_get(&names->constructors, qn) >= 0) {
+        return qn;
+    }
+    if (!ctx->module_qn || rust_project_qn(ctx, qn)) {
+        return NULL;
+    }
+    /* Use aliases come through dotted and can retain the crate qualifier. */
+    const char *local = strncmp(qn, "crate.", 6) == 0
+                            ? rust_crate_relative_qn(ctx, qn + 6)
+                            : cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, qn);
+    return cbm_idxmemo_get(&names->constructors, local) >= 0 ? local : NULL;
+}
+
 /* Entry hook implementation: classify a call_expression and emit the best
  * edge we can. The wrapper below establishes the exact original occurrence
  * for every return path through this function. */
@@ -4625,6 +4664,23 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
                 rust_emit_resolved_call(ctx, full, "lsp_direct", CBM_RUST_CONF_DIRECT);
                 return;
             }
+        }
+
+        bool prelude_constructor = rust_prelude_constructor(qn);
+        if (prelude_constructor && ctx->module_qn && !strstr(path, "::") &&
+            !rust_resolve_use(ctx, path)) {
+            /* An explicitly declared function shadows the prelude value. */
+            const char *local = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, path);
+            if (local && cbm_registry_lookup_func(ctx->registry, local)) {
+                rust_emit_resolved_call(ctx, local, "lsp_direct", CBM_RUST_CONF_DIRECT);
+                return;
+            }
+        }
+        const char *constructor = prelude_constructor ? qn : rust_constructor_qn(ctx, qn);
+        if (constructor) {
+            rust_emit_resolved_call_reason(ctx, constructor, "lsp_rust_constructor",
+                                           CBM_RUST_CONF_DIRECT, "constructor");
+            return;
         }
 
         /* UFCS form: T::method or trait_qn::method. */
@@ -5775,6 +5831,9 @@ void cbm_rust_build_local_registry(CBMArena *arena, CBMTypeRegistry *reg, CBMFil
         rt.is_interface = (strcmp(d->label, "Interface") == 0 || strcmp(d->label, "Trait") == 0);
         cbm_registry_add_type(reg, rt);
         cbm_idxmemo_put_if_absent(&type_idx, arena, rt.qualified_name, reg->type_count - 1);
+        if (d->type_facts) {
+            rust_register_constructors(arena, reg, d->type_facts->rust_constructor_qns);
+        }
     }
     RustTraitNameIndex trait_names;
     rust_trait_name_index_build(&trait_names, arena, reg);
@@ -6449,6 +6508,7 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena,
             d->is_interface || strcmp(d->label, "Trait") == 0 || strcmp(d->label, "Interface") == 0;
         cbm_registry_add_type(reg, rt);
         cbm_idxmemo_put_if_absent(&type_idx, arena, rt.qualified_name, reg->type_count - 1);
+        rust_register_constructors(arena, reg, d->constructor_qns);
     }
 
     RustTraitNameIndex trait_names;
@@ -6632,6 +6692,7 @@ CBMTypeRegistry *cbm_rust_build_cross_registry(CBMArena *arena, CBMLSPDef *defs,
             rdefs[n].is_interface = defs[i].is_interface;
             rdefs[n].is_rust_impl_relation = defs[i].is_rust_impl_relation;
             rdefs[n].is_abstract = defs[i].is_abstract;
+            rdefs[n].constructor_qns = defs[i].rust_constructor_qns;
             n++;
         }
     }

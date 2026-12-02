@@ -10008,6 +10008,61 @@ static const char *go_struct_embedded_text(CBMArena *a, TSNode spec, const char 
     return out;
 }
 
+static TSNode rust_tuple_variant_name(TSNode variant) {
+    if (strcmp(ts_node_type(variant), "enum_variant") != 0 ||
+        ts_node_is_null(cbm_find_child_by_kind(variant, "ordered_field_declaration_list"))) {
+        return (TSNode){0};
+    }
+    return ts_node_child_by_field_name(variant, TS_FIELD("name"));
+}
+
+static const char *rust_decl_constructor_qns(CBMArena *arena, TSNode node, const char *source,
+                                             const char *type_qn) {
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "struct_item") == 0 &&
+        !ts_node_is_null(cbm_find_child_by_kind(node, "ordered_field_declaration_list"))) {
+        return type_qn;
+    }
+    if (strcmp(kind, "enum_item") != 0 || !type_qn) {
+        return NULL;
+    }
+    TSNode list = cbm_find_child_by_kind(node, "enum_variant_list");
+    uint32_t count = ts_node_named_child_count(list);
+    size_t type_length = strlen(type_qn);
+    size_t total = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode name = rust_tuple_variant_name(ts_node_named_child(list, i));
+        if (!ts_node_is_null(name)) {
+            size_t bytes = (size_t)(ts_node_end_byte(name) - ts_node_start_byte(name)) + 2;
+            if (type_length > SIZE_MAX - bytes || total > SIZE_MAX - type_length - bytes) {
+                return NULL;
+            }
+            total += type_length + bytes;
+        }
+    }
+    char *qns = total ? cbm_arena_alloc(arena, total) : NULL;
+    if (!qns) {
+        return NULL;
+    }
+    char *write = qns;
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode name = rust_tuple_variant_name(ts_node_named_child(list, i));
+        if (ts_node_is_null(name)) {
+            continue;
+        }
+        uint32_t start = ts_node_start_byte(name);
+        uint32_t length = ts_node_end_byte(name) - start;
+        memcpy(write, type_qn, type_length);
+        write += type_length;
+        *write++ = '.';
+        memcpy(write, source + start, length);
+        write += length;
+        *write++ = '|';
+    }
+    write[-1] = '\0';
+    return qns;
+}
+
 static void extract_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {
     CBMArena *a = ctx->arena;
     const char *kind = ts_node_type(node);
@@ -10523,6 +10578,14 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
         CBMDefTypeFacts *facts = embedded && embedded[0] ? def_type_facts(a, &def) : NULL;
         if (facts) {
             facts->go_embedded = embedded;
+        }
+    }
+
+    if (ctx->language == CBM_LANG_RUST) {
+        const char *qns = rust_decl_constructor_qns(a, node, ctx->source, class_qn);
+        CBMDefTypeFacts *facts = qns ? def_type_facts(a, &def) : NULL;
+        if (facts) {
+            facts->rust_constructor_qns = qns;
         }
     }
 

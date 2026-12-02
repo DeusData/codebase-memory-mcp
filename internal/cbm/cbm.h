@@ -386,6 +386,8 @@ typedef struct CBMDefTypeFacts {
     const char **mixins;
     const char *mixin_kinds;
     const char *member_rules;
+    /* Rust tuple struct and enum variant constructor QNs, separated by pipes. */
+    const char *rust_constructor_qns;
 } CBMDefTypeFacts;
 
 /* extra_props key of a generated member, one the compiler writes and the

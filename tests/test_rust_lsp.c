@@ -1446,6 +1446,36 @@ TEST(rustlsp_unresolved_external_call) {
     PASS();
 }
 
+TEST(rustlsp_records_tuple_and_variant_constructors) {
+    CBMFileResult *r =
+        extract_rust("struct Wrap(i32);\n"
+                     "enum Choice { Value(i32) }\n"
+                     "fn run() { Some(1); Ok(1); Err(1); Wrap(1); Choice::Value(1); }\n");
+    ASSERT_NOT_NULL(r);
+    int constructors = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *call = &r->resolved_calls.items[i];
+        constructors += call->reason && strcmp(call->reason, "constructor") == 0;
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(constructors, 5);
+    PASS();
+}
+
+TEST(rustlsp_resolves_function_shadowing_prelude_constructor) {
+    CBMFileResult *r = extract_rust("fn Some(n: i32) -> i32 { n }\nfn run() { Some(1); }\n");
+    ASSERT_NOT_NULL(r);
+    int local = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *call = &r->resolved_calls.items[i];
+        local += call->callee_qn && strstr(call->callee_qn, ".Some") && call->confidence >= 0.6f &&
+                 !call->classification;
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(local, 1);
+    PASS();
+}
+
 /* ── Category 12: Tree-sitter quality vs LSP comparison ──────── */
 
 TEST(rustlsp_better_than_treesitter_only) {
@@ -6837,6 +6867,8 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_handles_empty_file);
     RUN_TEST(rustlsp_handles_unicode_string);
     RUN_TEST(rustlsp_unresolved_external_call);
+    RUN_TEST(rustlsp_records_tuple_and_variant_constructors);
+    RUN_TEST(rustlsp_resolves_function_shadowing_prelude_constructor);
 
     /* Headline quality test */
     RUN_TEST(rustlsp_better_than_treesitter_only);

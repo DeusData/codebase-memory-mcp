@@ -296,6 +296,7 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
         cr_list(c, &facts->mixins);
         cr_str(c, &facts->mixin_kinds);
         cr_str(c, &facts->member_rules);
+        cr_str(c, &facts->rust_constructor_qns);
     }
 }
 
