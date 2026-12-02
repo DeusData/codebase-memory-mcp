@@ -848,8 +848,10 @@ TEST(pylsp_base_binding_type_checking_reimport_is_matched_by_position) {
     /* The import list drops a TYPE_CHECKING import that an else branch
      * imports again, so the first of these two TYPE_CHECKING imports has no
      * entry of its own: which fact is which is not known, and C3's base has no
-     * identity (CPython 3.15.2 runs rt's Base, from the else branch; taken by
-     * position alone, the second import would read lib's). */
+     * identity (CPython 3.15.2 runs rt's Base, from the else branch). This
+     * guards the rule for unequal counts: taken by position alone, the second
+     * import would read lib's. The earlier rule by name and target gave no
+     * identity here too, through the else branch's binding in between. */
     static const char unsure[] = "from typing import TYPE_CHECKING\n\n"
                                  "class Base:\n    def m(self):\n        return 'own3'\n\n"
                                  "if TYPE_CHECKING:\n    from pkg.lib import Base\n"

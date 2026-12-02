@@ -25731,10 +25731,10 @@ static bool pyo_engine_edge(const char *sig, const char *src_tail, const char *t
         size_t len = end ? (size_t)(end - line) : strlen(line);
         char buf[1024];
         snprintf(buf, sizeof(buf), "%.*s", (int)len, line);
-        const char *arrow = strstr(buf, " -> ");
+        char *arrow = strstr(buf, " -> ");
         if (strncmp(buf, "CALLS ", 6) == 0 && arrow) {
-            *(char *)arrow = '\0';
-            const char *tgt = arrow + 4;
+            *arrow = '\0';
+            char *tgt = arrow + 4;
             char *sp = strchr(tgt, ' ');
             const char *strategy = sp ? sp + 1 : "";
             if (sp) {
@@ -26071,7 +26071,9 @@ TEST(pipeline_python_base_type_checking_import_dropped_from_the_list_parallel) {
  * `except ImportError:` before the module's `class TimeoutError(Exception)`,
  * has the builtin TimeoutError as its base (FooTimeout.__mro__ = FooTimeout,
  * TimeoutError, OSError, Exception, BaseException, object), so describe()
- * raises AttributeError: no edge to the module's class. The partner, tmo2.py's
+ * raises AttributeError. No strategy draws use.py's call to the module's
+ * class; from FooTimeout.go only the engine is held to it, since the name
+ * chain still guesses that call by suffix. The partner, tmo2.py's
  * FooTimeout2 inside a `try` after the module's class, reads that class. */
 static const PyoFile pybi_files[] = {
     {"pkg/__init__.py", ""},
@@ -26103,6 +26105,7 @@ static int pybi_run(int fillers) {
     }
     free(sig);
     ASSERT_FALSE(t_engine);
+    ASSERT_FALSE(t_any);
     ASSERT_FALSE(go_engine);
     ASSERT_TRUE(t2_engine);
     PASS();

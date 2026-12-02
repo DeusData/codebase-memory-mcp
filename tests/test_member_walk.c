@@ -1488,9 +1488,13 @@ TEST(member_walk_c3_order) {
     mc3_type(&reg, "Al", "D", NULL, NULL);
     mc3_type(&reg, "CyA", NULL, "CyB", "X");
     mc3_type(&reg, "CyB", NULL, "CyA", "X");
-    /* P1 / P2 (CPython 3.12): C1(A, U1) runs X.m2 (U1 plain); C2(A,
-     * U2) with U2(X) runs U2.m2: behind an unknown base, A's ancestor X is only
-     * possible; A's own member is proven either way. */
+    /* A known first base, then a second base the index holds or does not hold
+     * (CPython 3.12). PC1(PA, PU1): PA(PX), and PU1 is a class the index holds
+     * that also has pm2; C3 places PX before PU1, so PC1 takes pm2 from PX,
+     * proven. PC2(PA, PExt): PExt is a class the index does not hold. PA's own
+     * pm stays proven, but PX's pm2 is only possible: were PExt a subclass of
+     * PX with its own pm2, C3 would place PExt before PX and CPython would run
+     * PExt's. */
     mc3_type(&reg, "PX", NULL, NULL, NULL);
     mc3_type(&reg, "PA", NULL, "PX", NULL);
     mc3_type(&reg, "PU1", NULL, NULL, NULL);
