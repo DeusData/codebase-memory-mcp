@@ -1747,7 +1747,8 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
     for (int i = 0; i < edge_count; i++) {
         const cbm_gbuf_edge_t *e = edges[i];
         const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(gbuf, e->target_id);
-        if (!target || !e->properties_json)
+        if (!target || !e->properties_json ||
+            !cbm_pxc_rust_target_allowed(lang, file_node->qualified_name, target))
             continue;
         const char *start = strstr(e->properties_json, "\"local_name\":\"");
         if (!start)
@@ -2201,6 +2202,12 @@ const struct CBMCargoManifest *cbm_pxc_get_rust_manifest(void) {
     return g_pxc_rust_manifest;
 }
 
+bool cbm_pxc_rust_target_allowed(CBMLanguage lang, const char *module_qn,
+                                 const cbm_gbuf_node_t *target) {
+    return lang != CBM_LANG_RUST || !target ||
+           cbm_cargo_qn_reachable(g_pxc_rust_manifest, module_qn, target->qualified_name);
+}
+
 /* Convert a CBMLSPDef array (the pipeline's lingua franca, go_lsp.h:73)
  * into a CBMRustLSPDef array (rust_lsp.h) inside `arena`. The two structs
  * have similar fields but different layouts; CBMLSPDef adds
@@ -2583,6 +2590,11 @@ static bool pxc_ruby_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* The rows, in the order their shared registries are built. A row's index is
  * its slot in CBMCrossLspRegistries. */
+static CBMTypeRegistry *pxc_rust_build_registry(CBMArena *arena, CBMLSPDef *defs, int count) {
+    return cbm_rust_build_cross_registry_with_manifest(arena, defs, count,
+                                                       cbm_pxc_get_rust_manifest());
+}
+
 static const pxc_engine_t pxc_engines[] = {
     {.name = "go",
      .langs = {CBM_LANG_GO},
@@ -2651,7 +2663,7 @@ static const pxc_engine_t pxc_engines[] = {
     {.name = "rust",
      .langs = {CBM_LANG_RUST},
      .lang_count = 1,
-     .build_registry = cbm_rust_build_cross_registry,
+     .build_registry = pxc_rust_build_registry,
      .registry_lazy = true,
      .run_with_registry = pxc_rust_run_registry,
      .run_one = pxc_rust_run_defs,

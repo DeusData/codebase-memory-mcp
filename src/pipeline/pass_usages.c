@@ -318,7 +318,7 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                 continue;
             }
         }
-        if (!tgt || src->id == tgt->id) {
+        if (!tgt || src->id == tgt->id || !cbm_pxc_rust_target_allowed(lang, module_qn, tgt)) {
             continue;
         }
 

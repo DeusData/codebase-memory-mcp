@@ -610,3 +610,36 @@ bool cbm_cargo_qn_reachable(const CBMCargoManifest *manifest, const char *caller
     return cbm_cargo_reachable_from(manifest, cbm_cargo_crate_for_qn(manifest, caller_qn),
                                     target_qn);
 }
+
+static bool cargo_alias_matches(const char *alias, const char *name, size_t name_len) {
+    if (strlen(alias) != name_len) {
+        return false;
+    }
+    for (size_t i = 0; i < name_len; i++) {
+        if (alias[i] != name[i] && !(alias[i] == '-' && name[i] == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+const CBMCargoCrate *cbm_cargo_local_dependency(const CBMCargoManifest *manifest,
+                                                const CBMCargoCrate *caller, const char *name,
+                                                size_t name_len) {
+    if (!manifest || !manifest->graph || !caller || !name) {
+        return NULL;
+    }
+    const CBMCargoGraph *graph = manifest->graph;
+    const int *deps = graph->local_deps[caller - graph->crates];
+    int match = -1;
+    for (int i = 0; deps && i < caller->manifest->dep_count; i++) {
+        const CBMCargoDep *dep = &caller->manifest->deps[i];
+        if (deps[i] >= 0 && cargo_alias_matches(dep->name, name, name_len)) {
+            if (match >= 0 && match != deps[i]) {
+                return NULL;
+            }
+            match = deps[i];
+        }
+    }
+    return match >= 0 ? &graph->crates[match] : NULL;
+}

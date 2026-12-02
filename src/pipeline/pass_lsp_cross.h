@@ -232,6 +232,8 @@ void cbm_pxc_set_rust_manifest(const struct CBMCargoManifest *manifest);
 void cbm_pxc_thread_scratch_begin(void);
 void cbm_pxc_thread_scratch_end(void);
 const struct CBMCargoManifest *cbm_pxc_get_rust_manifest(void);
+bool cbm_pxc_rust_target_allowed(CBMLanguage lang, const char *module_qn,
+                                 const cbm_gbuf_node_t *target);
 
 /* Run the engine's per-file cross-file walk for one file over `defs`.
  * Appends resolved CALLS into r->resolved_calls (lives in r->arena). Caller

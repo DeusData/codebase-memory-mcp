@@ -83,6 +83,9 @@ bool cbm_cargo_build_graph(CBMArena *arena, CBMCargoManifest *root, const char *
 const char *cbm_cargo_resolve_relative(CBMArena *arena, const char *directory,
                                        const char *path);
 const CBMCargoCrate *cbm_cargo_crate_for_qn(const CBMCargoManifest *manifest, const char *qn);
+const CBMCargoCrate *cbm_cargo_local_dependency(const CBMCargoManifest *manifest,
+                                                const CBMCargoCrate *caller, const char *name,
+                                                size_t name_len);
 bool cbm_cargo_project_qn(const CBMCargoManifest *manifest, const char *qn);
 bool cbm_cargo_reachable_from(const CBMCargoManifest *manifest, const CBMCargoCrate *caller,
                               const char *target_qn);

@@ -14988,7 +14988,8 @@ static int rust_workspace_relative_import_case(int pad_files) {
     write_temp_file(tmp, "crates/alpha/src/net/mod.rs", "pub mod proto;\n");
     write_temp_file(tmp, "crates/alpha/src/net/proto.rs", "pub fn encode() -> u32 {\n    10\n}\n");
     write_temp_file(tmp, "crates/beta/Cargo.toml",
-                    "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n");
+                    "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\nalpha-core = { path = \"../alpha\" }\n");
     write_temp_file(tmp, "crates/beta/src/lib.rs",
                     "pub mod bridge;\npub mod net;\npub mod run;\npub mod util;\n");
     write_temp_file(tmp, "crates/beta/src/util.rs", "pub fn helper() -> u32 {\n    2\n}\n");
@@ -15065,6 +15066,70 @@ TEST(pipeline_rust_workspace_relative_import_stays_in_crate) {
 
 TEST(pipeline_rust_workspace_relative_import_stays_in_crate_parallel) {
     return rust_workspace_relative_import_case(52);
+}
+
+static int rust_cargo_call_scope_case(int pad_files) {
+    char tmp[CBM_SZ_512] = "/tmp/cbm_rs_cargo_call_scope_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml",
+                    "[workspace]\nmembers = [\"a\", \"b\", \"c\", \"unrelated\"]\n"
+                    "[workspace.dependencies]\nleaf = { package = \"c-core\", path = \"c\" }\n");
+    write_temp_file(tmp, "a/Cargo.toml",
+                    "[package]\nname = \"a\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\nbranch = { package = \"b-core\", optional = true, path = \"../b\" }\n"
+                    "unrelated = \"1\"\n");
+    write_temp_file(tmp, "a/src/lib.rs",
+                    "pub fn allowed() { branch::bridge(); }\n"
+                    "fn keep(_: fn()) {}\n"
+                    "pub fn isolated(x: Unknown) {\n"
+                    "    x.insert();\n"
+                    "    unrelated::hidden();\n"
+                    "    keep(unrelated::hidden);\n"
+                    "}\n");
+    write_temp_file(tmp, "b/Cargo.toml",
+                    "[package]\nname = \"b-core\"\nversion = \"0.1.0\"\n"
+                    "[dependencies.leaf]\nworkspace = true\n");
+    write_temp_file(tmp, "b/src/lib.rs", "pub fn bridge() { leaf::visit(); }\n");
+    write_temp_file(tmp, "c/Cargo.toml", "[package]\nname = \"c-core\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "c/src/lib.rs", "pub fn visit() {}\n");
+    write_temp_file(tmp, "unrelated/Cargo.toml",
+                    "[package]\nname = \"unrelated\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "unrelated/src/lib.rs",
+                    "pub fn hidden() {}\n"
+                    "pub struct ArmedScopeMap;\n"
+                    "impl ArmedScopeMap { pub fn insert(&mut self) {} }\n");
+    cbm_pipeline_t *pipeline = NULL;
+    cbm_store_t *store = rust_fixture_run(tmp, pad_files, "calls.db", &pipeline);
+    ASSERT_NOT_NULL(store);
+    const char *project = cbm_pipeline_project_name(pipeline);
+    int unrelated_calls = named_edge_to_file_count(store, project, "CALLS", "isolated", "hidden",
+                                                  "unrelated/src/lib.rs");
+    int unrelated_insert = named_edge_to_file_count(store, project, "CALLS", "isolated", "insert",
+                                                   "unrelated/src/lib.rs");
+    int unrelated_usage = named_edge_to_file_count(store, project, "USAGE", "isolated", "hidden",
+                                                  "unrelated/src/lib.rs");
+    int unrelated_reference = named_edge_to_file_count(
+        store, project, "CALL_REFERENCE", "isolated", "hidden", "unrelated/src/lib.rs");
+    int direct = named_edge_to_file_count(store, project, "CALLS", "allowed", "bridge", "b/src/lib.rs");
+    int inherited = named_edge_to_file_count(store, project, "CALLS", "bridge", "visit", "c/src/lib.rs");
+    cbm_store_close(store);
+    cbm_pipeline_free(pipeline);
+    th_rmtree(tmp);
+    ASSERT_EQ(unrelated_calls, 0);
+    ASSERT_EQ(unrelated_insert, 0);
+    ASSERT_EQ(unrelated_usage, 0);
+    ASSERT_EQ(unrelated_reference, 0);
+    ASSERT_EQ(direct, 1);
+    ASSERT_EQ(inherited, 1);
+    PASS();
+}
+
+TEST(pipeline_rust_cargo_call_scope) {
+    return rust_cargo_call_scope_case(0);
+}
+
+TEST(pipeline_rust_cargo_call_scope_parallel) {
+    return rust_cargo_call_scope_case(52);
 }
 
 static int count_nodes_named(cbm_store_t *s, const char *project, const char *name);
@@ -38387,6 +38452,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_rust_std_receiver_never_binds_project_method_parallel);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate_parallel);
+    RUN_TEST(pipeline_rust_cargo_call_scope);
+    RUN_TEST(pipeline_rust_cargo_call_scope_parallel);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field_parallel);
     RUN_TEST(pipeline_c_bare_ref_never_binds_field);

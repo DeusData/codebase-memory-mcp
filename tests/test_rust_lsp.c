@@ -6383,6 +6383,54 @@ TEST(rustlsp_cargo_scope_accepts_valid_toml) {
         CBM_PXC_RUST_MANIFEST_READY);
 }
 
+TEST(rustlsp_cargo_scope_ignores_multiline_metadata) {
+    const char *root = th_mktempdir("cbm-rust-cargo-metadata");
+    ASSERT_NOT_NULL(root);
+    int root_write = th_write_file(
+        TH_PATH(root, "Cargo.toml"),
+        "[package]\nname = \"app\"\n"
+        "[dependencies]\n\"allo\\u0077ed\".\"pa\\u0074h\" = \"r\\u0065al\"\n"
+        "\"allo\\u0077ed\".package = \"real\"\n"
+        "[package.metadata.docs]\nexample = '''\n"
+        "[dependencies]\nghost = { path = \"unrelated\", package = \"other\" }\n"
+        "'''\n");
+    int real_dir = cbm_mkdir(TH_PATH(root, "real"));
+    int other_dir = cbm_mkdir(TH_PATH(root, "unrelated"));
+    int real_write =
+        th_write_file(TH_PATH(root, "real/Cargo.toml"), "[package]\nname = \"real\"\n");
+    int other_write =
+        th_write_file(TH_PATH(root, "unrelated/Cargo.toml"), "[package]\nname = \"other\"\n");
+    const cbm_file_info_t files[] = {
+        {.rel_path = "real/Cargo.toml"},
+        {.rel_path = "unrelated/Cargo.toml"},
+    };
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    cbm_pipeline_ctx_t ctx = {.project_name = "test", .repo_path = root};
+    CBMCargoManifest manifest;
+    CBMPxcRustManifestStatus status =
+        cbm_pxc_build_rust_manifest_for_files(&ctx, files, 2, &arena, &manifest);
+    const char *caller_qn = "test.src.lib.run";
+    const CBMCargoCrate *caller = cbm_cargo_crate_for_qn(&manifest, caller_qn);
+    bool fake_reachable = cbm_cargo_qn_reachable(&manifest, caller_qn, "test.unrelated.src.lib.work");
+    bool fake_alias = cbm_cargo_local_dependency(&manifest, caller, "ghost", 5) != NULL;
+    bool real_reachable = cbm_cargo_qn_reachable(&manifest, caller_qn, "test.real.src.lib.work");
+    bool real_alias = cbm_cargo_local_dependency(&manifest, caller, "allowed", 7) ==
+                      cbm_cargo_crate_for_qn(&manifest, "test.real.src.lib.work");
+    cbm_arena_destroy(&arena);
+    th_rmtree(root);
+    ASSERT_EQ(root_write, 0);
+    ASSERT_EQ(real_dir, 0);
+    ASSERT_EQ(other_dir, 0);
+    ASSERT_EQ(real_write, 0);
+    ASSERT_EQ(other_write, 0);
+    ASSERT_EQ(status, CBM_PXC_RUST_MANIFEST_READY);
+    ASSERT_TRUE(real_reachable);
+    ASSERT_TRUE(real_alias);
+    ASSERT_FALSE(fake_reachable || fake_alias);
+    PASS();
+}
+
 TEST(rustlsp_cargo_scope_rejects_truncated_dependencies) {
     char toml[CBM_SZ_4K] = "[package]\nname = \"app\"\n[dependencies]\n";
     size_t used = strlen(toml);
@@ -6473,12 +6521,15 @@ TEST(rustlsp_cargo_scope_follows_transitive_local_dependencies) {
     CBMCargoManifest *root = &manifests[0];
     int crate_count = (int)(sizeof(crates) / sizeof(crates[0]));
     bool built = cbm_cargo_build_graph(&arena, root, "test", crates, crate_count);
+    const CBMCargoCrate *caller = cbm_cargo_crate_for_qn(root, "test.a.src.caller");
+    bool alias = cbm_cargo_local_dependency(root, caller, "branch_alias", 12) == &crates[2];
     bool allowed = cbm_cargo_qn_reachable(root, "test.a.src.caller", "test.c.src.target");
     bool reverse = cbm_cargo_qn_reachable(root, "test.c.src.caller", "test.a.src.target");
     bool unrelated = cbm_cargo_qn_reachable(root, "test.a.src.caller", "test.other.src.target");
     bool unmapped = cbm_cargo_qn_reachable(root, "test.orphan.caller", "test.unowned.target");
     cbm_arena_destroy(&arena);
     ASSERT_TRUE(built);
+    ASSERT_TRUE(alias);
     ASSERT_TRUE(allowed);
     ASSERT_FALSE(reverse);
     ASSERT_FALSE(unrelated);
@@ -7554,6 +7605,7 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_cargo_scope_rejects_unclosed_inline_dependency);
     RUN_TEST(rustlsp_cargo_scope_rejects_unclosed_dependency_table);
     RUN_TEST(rustlsp_cargo_scope_accepts_valid_toml);
+    RUN_TEST(rustlsp_cargo_scope_ignores_multiline_metadata);
     RUN_TEST(rustlsp_cargo_scope_rejects_truncated_dependencies);
     RUN_TEST(rustlsp_cargo_scope_requires_direct_package_identity);
     RUN_TEST(rustlsp_cargo_scope_requires_inherited_package_identity);

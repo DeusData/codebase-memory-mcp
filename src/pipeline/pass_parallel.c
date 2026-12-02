@@ -3881,6 +3881,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                                    lsp->callee_qn, allow_tail)
                              : cbm_pipeline_lsp_target_node(rc->main_gbuf, rc->project_name,
                                                             lsp->callee_qn, allow_tail);
+            if (!cbm_pxc_rust_target_allowed(lang, module_qn, lsp_target)) {
+                lsp_target = NULL;
+            }
             if (lsp_target) {
                 res.qualified_name = lsp_target->qualified_name;
                 res.strategy = lsp->strategy ? lsp->strategy : "lsp_override";
@@ -4210,6 +4213,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         }
         atomic_fetch_add_explicit(&rc->time_ns_rc_target, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);
+        if (!cbm_pxc_rust_target_allowed(lang, module_qn, target_node)) {
+            continue;
+        }
         /* A call that resolved onto a struct Field: refused across languages
          * and for a bare C call; a C/C++ member call takes the Field its
          * object's type names. Mirrors the sequential twin (pass_calls.c). */
@@ -4463,7 +4469,7 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                 continue;
             }
         }
-        if (!tgt || src->id == tgt->id) {
+        if (!tgt || src->id == tgt->id || !cbm_pxc_rust_target_allowed(lang, module_qn, tgt)) {
             continue;
         }
         /* 512, matching the sequential twin in pass_usages.c. esc_ref holds up
@@ -4781,7 +4787,8 @@ static CBMTypeRegistry *pp_rust_shared_registry(resolve_ctx_t *rc) {
     if (!p) {
         cbm_arena_init(&rc->rust_shared_arena);
         rc->rust_shared_arena_live = true;
-        p = cbm_rust_build_cross_registry(&rc->rust_shared_arena, rc->all_defs, rc->def_count);
+        p = cbm_rust_build_cross_registry_with_manifest(&rc->rust_shared_arena, rc->all_defs,
+                                                        rc->def_count, rc->rust_manifest);
         if (p) {
             char sb[96];
             snprintf(sb, sizeof(sb), "types=%d funcs=%d", p->type_count, p->func_count);
