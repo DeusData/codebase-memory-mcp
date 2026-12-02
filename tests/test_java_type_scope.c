@@ -794,6 +794,25 @@ static const jts_file_t JTS_FILES[] = {
      "public class Use37 {\n"
      "    String run37(Node37 n) { return n.self37().m37(); }\n"
      "}\n"},
+    /* 38: inside a class nested in Outer38, the enclosing class's name beside
+     * that class's constructor of that name (javac 21: back38() returns
+     * Lp38/Outer38;, in.back38().tag38() is invokevirtual
+     * p38/Outer38.tag38). */
+    {"src/main/java/p38/Outer38.java",
+     "package p38;\n\n"
+     "public class Outer38 {\n"
+     "    public Outer38() { }\n\n"
+     "    public String tag38() { return \"p38.Outer38.tag38\"; }\n\n"
+     "    public static class Inner38 {\n"
+     "        public Outer38 back38() { return new Outer38(); }\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/java/p38/u/Use38.java",
+     "package p38.u;\n\n"
+     "import p38.Outer38;\n\n"
+     "public class Use38 {\n"
+     "    String chain38(Outer38.Inner38 in) { return in.back38().tag38(); }\n"
+     "}\n"},
 };
 
 static void jts_write_fixture(const char *tmp, int filler) {
@@ -1225,7 +1244,11 @@ static int jts_check_library_constructor(jts_index_t *ix) {
  * Node37 names the class, not its constructor, so self37() returns Node37 and
  * the next call binds its method. */
 static int jts_check_own_name(jts_index_t *ix) {
-    return jts_expect_engine(ix, "run37", "m37", "p37.Node37.m37");
+    int ok = jts_expect_engine(ix, "run37", "m37", "p37.Node37.m37");
+    /* 38: inside Outer38.Inner38, Outer38 names the enclosing class past
+     * its constructor, so back38() returns Outer38. */
+    ok &= jts_expect_engine(ix, "chain38", "tag38", "p38.Outer38.tag38");
+    return ok;
 }
 
 /* Both routes draw the same engine edges for the fixture. Name-chain edges
