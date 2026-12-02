@@ -5313,7 +5313,16 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
     if (have_rust) {
         cbm_arena_init(&rust_manifest_arena);
         rust_manifest_arena_live = true;
-        if (cbm_pxc_build_rust_manifest(ctx, &rust_manifest_arena, &rust_manifest)) {
+        CBMPxcRustManifestStatus manifest = cbm_pxc_build_rust_manifest_for_files(
+            ctx, files, file_count, &rust_manifest_arena, &rust_manifest);
+        if (manifest == CBM_PXC_RUST_MANIFEST_ERROR) {
+            cbm_arena_destroy(&rust_manifest_arena);
+            cbm_free(CBM_MEM_CLASS_OTHER, lsp_failures);
+            cbm_aligned_free(workers);
+            cbm_log_error("pass.err", "pass", "parallel_resolve", "phase", "rust_manifest");
+            return CBM_PIPELINE_ABORT_PRESERVE_DB;
+        }
+        if (manifest == CBM_PXC_RUST_MANIFEST_READY) {
             rust_manifest_ptr = &rust_manifest;
         }
     }

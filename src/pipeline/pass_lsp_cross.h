@@ -215,8 +215,17 @@ void cbm_pxc_filter_stats(uint64_t *defs_registered, uint64_t *build_files, uint
  * until every resolver worker has joined.  Each worker must install the shared
  * immutable pointer in its own TLS slot before dispatch and clear it afterward. */
 struct CBMCargoManifest;
-bool cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx, CBMArena *manifest_arena,
-                                 struct CBMCargoManifest *out_manifest);
+typedef enum {
+    CBM_PXC_RUST_MANIFEST_ERROR = -1,
+    CBM_PXC_RUST_MANIFEST_ABSENT,
+    CBM_PXC_RUST_MANIFEST_READY,
+} CBMPxcRustManifestStatus;
+CBMPxcRustManifestStatus cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx,
+                                                     CBMArena *manifest_arena,
+                                                     struct CBMCargoManifest *out_manifest);
+CBMPxcRustManifestStatus cbm_pxc_build_rust_manifest_for_files(
+    const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count,
+    CBMArena *manifest_arena, struct CBMCargoManifest *out_manifest);
 void cbm_pxc_set_rust_manifest(const struct CBMCargoManifest *manifest);
 /* A resolve worker keeps its per-file cross-LSP scratch arenas between files
  * from _begin to _end; _end must run on the same thread before it exits. */

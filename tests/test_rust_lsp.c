@@ -18,6 +18,7 @@
  * `suite_rust_lsp` at the bottom; test_main.c registers it via RUN_SUITE.
  */
 #include "test_framework.h"
+#include "test_helpers.h"
 #include "cbm.h"
 #include "lsp/rust_lsp.h"
 #include "pipeline/lsp_resolve.h"
@@ -6308,6 +6309,183 @@ TEST(rustlsp_partial_hrtb_stripped) {
 }
 
 /* Cargo.toml parsing. */
+TEST(rustlsp_cargo_scope_distinguishes_absence_and_allocation_failure) {
+    char *root = th_mktempdir("cbm-rust-cargo-scope");
+    ASSERT_NOT_NULL(root);
+    cbm_gbuf_t *graph = cbm_gbuf_new("test", root);
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    cbm_pipeline_ctx_t ctx = {.project_name = "test", .repo_path = root, .gbuf = graph};
+    CBMCargoManifest manifest;
+    int absent = cbm_pxc_build_rust_manifest(&ctx, &arena, &manifest);
+    const char *path = TH_PATH(root, "Cargo.toml");
+    int created = cbm_mkdir(path);
+    int unreadable = cbm_pxc_build_rust_manifest(&ctx, &arena, &manifest);
+    th_rmtree(path);
+    int wrote = th_write_file(path, "[package]\nname = \"rust_case\"\n");
+    CBMArena unavailable = {0};
+    int failed = cbm_pxc_build_rust_manifest(&ctx, &unavailable, &manifest);
+    int ready = cbm_pxc_build_rust_manifest(&ctx, &arena, &manifest);
+    cbm_arena_destroy(&arena);
+    cbm_gbuf_free(graph);
+    th_rmtree(root);
+    ASSERT_EQ(created, 0);
+    ASSERT_EQ(wrote, 0);
+    ASSERT_EQ(absent, 0);
+    ASSERT_LT(unreadable, 0);
+    ASSERT_LT(failed, 0);
+    ASSERT_GT(ready, 0);
+    PASS();
+}
+
+static int rustlsp_cargo_manifest_status_case(const char *toml, CBMPxcRustManifestStatus expected) {
+    const char *root = th_mktempdir("cbm-rust-cargo-syntax");
+    ASSERT_NOT_NULL(root);
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    cbm_pipeline_ctx_t ctx = {.project_name = "test", .repo_path = root};
+    CBMCargoManifest manifest;
+    int wrote = th_write_file(TH_PATH(root, "Cargo.toml"), toml);
+    CBMPxcRustManifestStatus status = cbm_pxc_build_rust_manifest(&ctx, &arena, &manifest);
+    cbm_arena_destroy(&arena);
+    th_rmtree(root);
+    ASSERT_EQ(wrote, 0);
+    ASSERT_EQ(status, expected);
+    PASS();
+}
+
+TEST(rustlsp_cargo_scope_rejects_unclosed_section) {
+    return rustlsp_cargo_manifest_status_case(
+        "[package]\nname = \"a\"\n[dependencies\nb = { path = \"b\" }\n",
+        CBM_PXC_RUST_MANIFEST_ERROR);
+}
+
+TEST(rustlsp_cargo_scope_rejects_unclosed_inline_dependency) {
+    return rustlsp_cargo_manifest_status_case(
+        "[package]\nname = \"a\"\n[dependencies]\nb = { path = \"b\"",
+        CBM_PXC_RUST_MANIFEST_ERROR);
+}
+
+TEST(rustlsp_cargo_scope_rejects_unclosed_dependency_table) {
+    return rustlsp_cargo_manifest_status_case(
+        "[package]\nname = \"a\"\n[dependencies.b\npath = \"b\"\n",
+        CBM_PXC_RUST_MANIFEST_ERROR);
+}
+
+TEST(rustlsp_cargo_scope_accepts_valid_toml) {
+    return rustlsp_cargo_manifest_status_case(
+        "[package]\nname = \"a\"\n"
+        "\"example\\u0000key\" = \"ignored\"\n"
+        "[package.metadata.example]\nunknown = { choices = [1, 2] }\n"
+        "[dependencies]\nb = { path = \"b\", features = [\"extra\"] }\n"
+        "[dependencies.c]\npath = 'c'\n"
+        "[target.'cfg(unix)'.dev-dependencies.d]\npath = \"d\"\n",
+        CBM_PXC_RUST_MANIFEST_READY);
+}
+
+TEST(rustlsp_cargo_scope_rejects_truncated_dependencies) {
+    char toml[CBM_SZ_4K] = "[package]\nname = \"app\"\n[dependencies]\n";
+    size_t used = strlen(toml);
+    for (int i = 0; i <= CBM_CARGO_MAX_DEPS; i++) {
+        int n = snprintf(toml + used, sizeof(toml) - used, "dep%d = \"1\"\n", i);
+        ASSERT_GT(n, 0);
+        ASSERT_LT((size_t)n, sizeof(toml) - used);
+        used += (size_t)n;
+    }
+    return rustlsp_cargo_manifest_status_case(toml, CBM_PXC_RUST_MANIFEST_ERROR);
+}
+
+static int rustlsp_cargo_package_scope_case(bool inherited) {
+    const char *workspace = inherited
+        ? "[workspace]\nmembers = [\"app\", \"local\", \"right\"]\n"
+          "[workspace.dependencies]\n"
+          "blocked-alias = { path = \"local\", package = \"other\" }\n"
+          "implicit-alias = { path = \"local\" }\n"
+          "right-alias = { path = \"right\", package = \"right-core\" }\n"
+        : "[workspace]\nmembers = [\"app\", \"local\", \"right\"]\n";
+    const char *app = inherited
+        ? "[package]\nname = \"app\"\n[dependencies]\n"
+          "blocked-alias.workspace = true\n"
+          "implicit-alias.workspace = true\n"
+          "right-alias.workspace = true\n"
+        : "[package]\nname = \"app\"\n[dependencies]\n"
+          "blocked-alias = { path = \"../local\", package = \"other\" }\n"
+          "implicit-alias = { path = \"../local\" }\n"
+          "right-alias = { path = \"../right\", package = \"right-core\" }\n";
+    const char *sources[] = {workspace, app, "[package]\nname = \"local\"\n",
+                            "[package]\nname = \"right-core\"\n"};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMCargoManifest manifests[4];
+    const CBMCargoCrate crates[] = {
+        {"", "test", "test.src", &manifests[0]},
+        {"app", "test.app", "test.app.src", &manifests[1]},
+        {"local", "test.local", "test.local.src", &manifests[2]},
+        {"right", "test.right", "test.right.src", &manifests[3]},
+    };
+    int crate_count = (int)(sizeof(crates) / sizeof(crates[0]));
+    for (int i = 0; i < crate_count; i++) {
+        cbm_cargo_parse(&arena, sources[i], (int)strlen(sources[i]), &manifests[i]);
+    }
+    CBMCargoManifest *root = &manifests[0];
+    bool built = cbm_cargo_build_graph(&arena, root, "test", crates, crate_count);
+    bool wrong_package = cbm_cargo_qn_reachable(root, "test.app.src.caller", "test.local.src.callee");
+    bool renamed_package = cbm_cargo_qn_reachable(root, "test.app.src.caller", "test.right.src.callee");
+    cbm_arena_destroy(&arena);
+    ASSERT_TRUE(built);
+    ASSERT_TRUE(renamed_package);
+    ASSERT_FALSE(wrong_package);
+    PASS();
+}
+
+TEST(rustlsp_cargo_scope_requires_direct_package_identity) {
+    return rustlsp_cargo_package_scope_case(false);
+}
+
+TEST(rustlsp_cargo_scope_requires_inherited_package_identity) {
+    return rustlsp_cargo_package_scope_case(true);
+}
+
+TEST(rustlsp_cargo_scope_follows_transitive_local_dependencies) {
+    static const char workspace[] =
+        "[workspace]\nmembers = [\"a\", \"b\", \"c\", \"other\"]\n"
+        "[workspace.dependencies]\nleaf = { package = \"c-core\", path = \"c\" }\n";
+    static const char a[] = "[package]\nname = \"a\"\n"
+                            "[dependencies]\nbranch-alias = { package = \"b-core\", path = \"../b\" }\n";
+    static const char b[] = "[package]\nname = \"b-core\"\n[dependencies.leaf]\nworkspace = true\n";
+    static const char c[] = "[package]\nname = \"c-core\"\n";
+    static const char other[] = "[package]\nname = \"other\"\n";
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMCargoManifest manifests[5];
+    cbm_cargo_parse(&arena, workspace, sizeof(workspace) - 1, &manifests[0]);
+    cbm_cargo_parse(&arena, a, sizeof(a) - 1, &manifests[1]);
+    cbm_cargo_parse(&arena, b, sizeof(b) - 1, &manifests[2]);
+    cbm_cargo_parse(&arena, c, sizeof(c) - 1, &manifests[3]);
+    cbm_cargo_parse(&arena, other, sizeof(other) - 1, &manifests[4]);
+    const CBMCargoCrate crates[] = {
+        {"", "test", "test.src", &manifests[0]},
+        {"a", "test.a", "test.a.src", &manifests[1]},
+        {"b", "test.b", "test.b.src", &manifests[2]},
+        {"c", "test.c", "test.c.src", &manifests[3]},
+        {"other", "test.other", "test.other.src", &manifests[4]},
+    };
+    CBMCargoManifest *root = &manifests[0];
+    int crate_count = (int)(sizeof(crates) / sizeof(crates[0]));
+    bool built = cbm_cargo_build_graph(&arena, root, "test", crates, crate_count);
+    bool allowed = cbm_cargo_qn_reachable(root, "test.a.src.caller", "test.c.src.target");
+    bool reverse = cbm_cargo_qn_reachable(root, "test.c.src.caller", "test.a.src.target");
+    bool unrelated = cbm_cargo_qn_reachable(root, "test.a.src.caller", "test.other.src.target");
+    bool unmapped = cbm_cargo_qn_reachable(root, "test.orphan.caller", "test.unowned.target");
+    cbm_arena_destroy(&arena);
+    ASSERT_TRUE(built);
+    ASSERT_TRUE(allowed);
+    ASSERT_FALSE(reverse);
+    ASSERT_FALSE(unrelated);
+    ASSERT_FALSE(unmapped);
+    PASS();
+}
+
 TEST(rustlsp_partial_cargo_parses_simple) {
     CBMArena a; cbm_arena_init(&a);
     const char *toml =
@@ -7371,6 +7549,15 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_partial_registry_hash_lookup_correctness);
     RUN_TEST(rustlsp_partial_gat_lifetime_stripped);
     RUN_TEST(rustlsp_partial_hrtb_stripped);
+    RUN_TEST(rustlsp_cargo_scope_distinguishes_absence_and_allocation_failure);
+    RUN_TEST(rustlsp_cargo_scope_rejects_unclosed_section);
+    RUN_TEST(rustlsp_cargo_scope_rejects_unclosed_inline_dependency);
+    RUN_TEST(rustlsp_cargo_scope_rejects_unclosed_dependency_table);
+    RUN_TEST(rustlsp_cargo_scope_accepts_valid_toml);
+    RUN_TEST(rustlsp_cargo_scope_rejects_truncated_dependencies);
+    RUN_TEST(rustlsp_cargo_scope_requires_direct_package_identity);
+    RUN_TEST(rustlsp_cargo_scope_requires_inherited_package_identity);
+    RUN_TEST(rustlsp_cargo_scope_follows_transitive_local_dependencies);
     RUN_TEST(rustlsp_partial_cargo_parses_simple);
     RUN_TEST(rustlsp_partial_cargo_parses_workspace);
     RUN_TEST(rustlsp_partial_cargo_handles_comments_and_quirks);
