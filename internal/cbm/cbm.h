@@ -206,15 +206,16 @@ typedef enum {
     CBM_LANG_OBJECTSCRIPT_UDL,     // InterSystems ObjectScript UDL (.cls class files)
     CBM_LANG_OBJECTSCRIPT_ROUTINE, // InterSystems ObjectScript routine (.mac/.int/.rtn/.inc)
     CBM_LANG_OBJECTSCRIPT_EXPORT,  // InterSystems Studio Export XML (<Export generator="Cache">)
-    CBM_LANG_ARKTS,    // ArkTS (HarmonyOS/OpenHarmony .ets — TypeScript superset + ArkUI)
-    CBM_LANG_PLSQL,    // Oracle PL/SQL
-    CBM_LANG_CHIALISP, // Chialisp (.clsp/.clib/.clinc — Chia smart-coin s-expression language)
-    CBM_LANG_PDF,      // PDF documents: the text layer, read without a grammar (doc_pdf.c)
-    CBM_LANG_ASCIIDOC, // AsciiDoc documents, read without a grammar (doc_adoc.c)
-    CBM_LANG_OPENAPI,  // openapi.json / swagger.json: the JSON grammar, no node per key; their
-                       // operations are Routes (openapi.c)
-    CBM_LANG_DIAGRAM,  // diagram files (PlantUML, DOT, D2, draw.io, Excalidraw), read
-                       // without a grammar (diagram.c)
+    CBM_LANG_ARKTS,       // ArkTS (HarmonyOS/OpenHarmony .ets — TypeScript superset + ArkUI)
+    CBM_LANG_PLSQL,       // Oracle PL/SQL
+    CBM_LANG_CHIALISP,    // Chialisp (.clsp/.clib/.clinc — Chia smart-coin s-expression language)
+    CBM_LANG_PDF,         // PDF documents: the text layer, read without a grammar (doc_pdf.c)
+    CBM_LANG_ASCIIDOC,    // AsciiDoc documents, read without a grammar (doc_adoc.c)
+    CBM_LANG_OPENAPI,     // openapi.json / swagger.json: the JSON grammar, no node per key; their
+                          // operations are Routes (openapi.c)
+    CBM_LANG_DIAGRAM,     // diagram files (PlantUML, DOT, D2, draw.io, Excalidraw), read
+                          // without a grammar (diagram.c)
+    CBM_LANG_VISUALBASIC, // VB.NET (.vb — WinForms, class libraries)
     CBM_LANG_COUNT
 } CBMLanguage;
 
@@ -419,6 +420,16 @@ typedef struct {
  * definition is the target, and the macro only when no definition is visible. */
 #define CBM_MACRO_QN_SUFFIX "#macro"
 
+/* The qualified name of a Scala companion object -- an `object` with a
+ * same-named class, trait or enum in the same scope -- is `<Owner QN>#object`,
+ * and its members are `<Owner QN>#object.<member>`. The class and its companion
+ * share one source name; the fence gives the object an identity of its own, and
+ * the plain `<Owner QN>` always belongs to the type. An object without such a
+ * type beside it keeps its plain QN. `name` stays Owner. A plain Scala
+ * identifier never ends in `#object` (operator characters such as '#' do not
+ * mix with letters outside backquotes), so no other definition spells it. */
+#define CBM_SCALA_OBJECT_QN_SUFFIX "#object"
+
 /* Byte offsets are meaningful only within the source buffer that produced
  * them. C/C++/CUDA run both raw and preprocessed extraction passes, and those
  * buffers can contain unrelated occurrences at the same numeric span. */
@@ -492,6 +503,7 @@ typedef enum {
     CBM_IMPORT_KIND_DEFAULT = 0, // module / class / namespace (language default)
     CBM_IMPORT_KIND_FUNCTION,    // PHP `use function A\b`
     CBM_IMPORT_KIND_CONST,       // PHP `use const A\B`
+    CBM_IMPORT_KIND_TEMPLATE,    // CFML tag with a template attribute
 } CBMImportKind;
 
 typedef struct {
@@ -511,7 +523,7 @@ typedef struct {
     bool is_default;         // ES default import (`import X from "Y"`), JS/TS only (#1916)
     bool type_checking_only; // Python: inside a module-level `if TYPE_CHECKING:` block --
                              // binds the name for annotations, never at runtime (#1277)
-    CBMImportKind kind;      // CBM_IMPORT_KIND_DEFAULT unless the syntax names a member kind
+    CBMImportKind kind;      // syntax-specific import kind, when needed for resolution
 } CBMImport;
 
 /* True when an import binds its local name at runtime. A Python import under
@@ -1310,6 +1322,11 @@ typedef struct {
     /* Go: what each block's statements bind (extract_calls.c), NULL until a route call asks;
      * allocated in `scratch`. */
     void *go_block_bindings;
+    /* Scala: the companion-object answers (helpers.c cbm_scala_is_companion_object),
+     * NULL until the first object asks; allocated in `scratch` (or `arena`) and
+     * tied to the `source` it was built for, so a copy of this context with
+     * another source builds its own. Nothing in a CBMFileResult points at it. */
+    void *scala_companions;
     /* C++/CUDA raw view: the GoogleTest definitions the def walk named
      * (CBMTestSpan, in `scratch`), in walk order. */
     CBMTestSpan *test_spans;
