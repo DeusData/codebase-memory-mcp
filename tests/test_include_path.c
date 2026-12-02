@@ -929,6 +929,60 @@ TEST(include_path_fallback_takes_only_the_named_file_parallel) {
     PASS();
 }
 
+/* A CFML template names a path too (the CFML row): `<cfinclude
+ * template='a.b.cfm'>` with only app/a/b.cfm, and `template='c/d.cfm'` with
+ * only app/c.d.cfm, name no file (a template is a path: its dots belong to
+ * the file name), where a node found by name (one name for both spellings)
+ * drew an edge to the other spelling; `template='e.cfm'` with app/e.cfm draws
+ * its one edge. Both routes. */
+TEST(include_path_cfml_swapped_spelling) {
+    char *made = th_mktempdir("cbm_ip_cfx");
+    ASSERT_NOT_NULL(made);
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s", made);
+    static const char *const files[][2] = {
+        {"app/index.cfm", "<cfinclude template='a.b.cfm'>\n<cfinclude template='c/d.cfm'>\n"
+                          "<cfinclude template='e.cfm'>\n"},
+        {"app/a/b.cfm", "<p>b</p>\n"},
+        {"app/c.d.cfm", "<p>cd</p>\n"},
+        {"app/e.cfm", "<p>e</p>\n"},
+    };
+    char got[64];
+    size_t used = 0;
+    for (int par = 0; par < 2; par++) {
+        char repo[512];
+        char db[600];
+        char path[700];
+        snprintf(repo, sizeof(repo), "%s/%s", tmp, par ? "par" : "seq");
+        snprintf(db, sizeof(db), "%s/%s.db", tmp, par ? "par" : "seq");
+        for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+            snprintf(path, sizeof(path), "%s/%s", repo, files[i][0]);
+            ASSERT_EQ(th_write_file(path, files[i][1]), 0);
+        }
+        for (int i = 0; i < 60; i++) {
+            snprintf(path, sizeof(path), "%s/fill/f%02d.go", repo, i);
+            char body[64];
+            snprintf(body, sizeof(body), "package fill\n\nfunc F%02d() {}\n", i);
+            ASSERT_EQ(th_write_file(path, body), 0);
+        }
+        ip_route_env(par != 0, false);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = ip_run(repo, db);
+        int workers = cbm_pipeline_worker_count_test_last();
+        ip_route_env(par != 0, true);
+        ASSERT_EQ(rc, 0);
+        ASSERT_TRUE(par ? workers > 1 : workers == 1);
+        used += (size_t)snprintf(got + used, sizeof(got) - used, "%s%d %d %d", used ? " | " : "",
+                                 ip_targets(db, "app/index.cfm", "app/a/b.cfm", NULL),
+                                 ip_targets(db, "app/index.cfm", "app/c.d.cfm", NULL),
+                                 ip_targets(db, "app/index.cfm", "app/e.cfm", NULL));
+    }
+    /* a.b.cfm, c/d.cfm, e.cfm: sequential | parallel */
+    ASSERT_STR_EQ(got, "0 0 1 | 0 0 1");
+    th_cleanup(tmp);
+    PASS();
+}
+
 SUITE(include_path) {
     RUN_TEST(include_path_fallback_takes_only_the_named_file_sequential);
     RUN_TEST(include_path_fallback_takes_only_the_named_file_parallel);
@@ -945,4 +999,5 @@ SUITE(include_path) {
     RUN_TEST(include_path_edges_name_only_indexed_files);
     RUN_TEST(include_path_cfml_long_paths_preserve_tail_counts);
     RUN_TEST(include_path_cfml_template_edges);
+    RUN_TEST(include_path_cfml_swapped_spelling);
 }
