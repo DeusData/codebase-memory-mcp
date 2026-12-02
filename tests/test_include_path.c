@@ -983,6 +983,154 @@ TEST(include_path_cfml_swapped_spelling) {
     PASS();
 }
 
+/* The same from a component, in a repository with no .cfm: a tag-dialect
+ * .cfc is tagged CFML by its content (`<cfcomponent>`), so the listing holds
+ * every path there too. app/Widget.cfc's `<cfinclude
+ * template='parts/body.inc'>` keeps its one edge; `template='a.b.inc'` with
+ * only app/a/b.inc and `template='c/d.inc'` with only app/c.d.inc draw none.
+ * Both routes. */
+TEST(include_path_cfml_swapped_spelling_component) {
+    char *made = th_mktempdir("cbm_ip_cfc");
+    ASSERT_NOT_NULL(made);
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s", made);
+    static const char *const files[][2] = {
+        {"app/Widget.cfc", "<cfcomponent>\n<cffunction name=\"render\">\n"
+                           "<cfinclude template='parts/body.inc'>\n<cfinclude template='a.b.inc'>\n"
+                           "<cfinclude template='c/d.inc'>\n</cffunction>\n</cfcomponent>\n"},
+        {"app/parts/body.inc", "<p>body</p>\n"},
+        {"app/a/b.inc", "<p>ab</p>\n"},
+        {"app/c.d.inc", "<p>cd</p>\n"},
+    };
+    char got[64];
+    size_t used = 0;
+    for (int par = 0; par < 2; par++) {
+        char repo[512];
+        char db[600];
+        char path[700];
+        snprintf(repo, sizeof(repo), "%s/%s", tmp, par ? "par" : "seq");
+        snprintf(db, sizeof(db), "%s/%s.db", tmp, par ? "par" : "seq");
+        for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+            snprintf(path, sizeof(path), "%s/%s", repo, files[i][0]);
+            ASSERT_EQ(th_write_file(path, files[i][1]), 0);
+        }
+        for (int i = 0; i < 60; i++) {
+            snprintf(path, sizeof(path), "%s/fill/f%02d.go", repo, i);
+            char body[64];
+            snprintf(body, sizeof(body), "package fill\n\nfunc F%02d() {}\n", i);
+            ASSERT_EQ(th_write_file(path, body), 0);
+        }
+        ip_route_env(par != 0, false);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = ip_run(repo, db);
+        int workers = cbm_pipeline_worker_count_test_last();
+        ip_route_env(par != 0, true);
+        ASSERT_EQ(rc, 0);
+        ASSERT_TRUE(par ? workers > 1 : workers == 1);
+        used += (size_t)snprintf(got + used, sizeof(got) - used, "%s%d %d %d", used ? " | " : "",
+                                 ip_targets(db, "app/Widget.cfc", "app/parts/body.inc", NULL),
+                                 ip_targets(db, "app/Widget.cfc", "app/a/b.inc", NULL),
+                                 ip_targets(db, "app/Widget.cfc", "app/c.d.inc", NULL));
+    }
+    /* parts/body.inc, a.b.inc, c/d.inc: sequential | parallel */
+    ASSERT_STR_EQ(got, "1 0 0 | 1 0 0");
+    th_cleanup(tmp);
+    PASS();
+}
+
+/* One letter per verdict. */
+static char ip_verdict_letter(cbm_include_path_verdict_t v) {
+    switch (v) {
+    case CBM_INCLUDE_PATH_FILE:
+        return 'f';
+    case CBM_INCLUDE_PATH_GUESS:
+        return 'g';
+    case CBM_INCLUDE_PATH_NO_FILE:
+        return 'x';
+    case CBM_INCLUDE_PATH_NONE:
+        return '-';
+    default:
+        return 'n';
+    }
+}
+
+/* A CFML file makes the listing hold every indexed path (a template may name
+ * any file). A Make include of a name the Make row does not keep (config.inc,
+ * .env, local.cfg beside sub/Makefile and at the root) stays undecided by the
+ * rule all the same, so main's strategies and the filter take it whether or
+ * not the repository holds a CFML file: the verdicts on two listings that
+ * differ by one .cfm, then the IMPORTS edges of the two repositories. */
+TEST(include_path_make_route_ignores_cfml_listing) {
+    cbm_file_info_t files[] = {
+        {.rel_path = "Makefile"},      {.rel_path = "config.inc"},
+        {.rel_path = ".env"},          {.rel_path = "sub/Makefile"},
+        {.rel_path = "sub/local.cfg"}, {.rel_path = "local.cfg"},
+        {.rel_path = "page.cfm", .language = CBM_LANG_CFML},
+    };
+    cbm_include_universe_t *plain = cbm_include_universe_new(files, 6);
+    cbm_include_universe_t *cfml = cbm_include_universe_new(files, 7);
+    ASSERT_NOT_NULL(plain);
+    ASSERT_NOT_NULL(cfml);
+    static const char *const asks[][2] = {
+        {"Makefile", "config.inc"}, {"Makefile", ".env"}, {"sub/Makefile", "local.cfg"}};
+    char got[1024];
+    char line[64];
+    size_t used = 0;
+    for (size_t i = 0; i < sizeof(asks) / sizeof(asks[0]); i++) {
+        char a = ip_verdict_letter(
+            ip_ask(plain, CBM_LANG_MAKEFILE, asks[i][0], asks[i][1], got, sizeof(got)));
+        char b = ip_verdict_letter(
+            ip_ask(cfml, CBM_LANG_MAKEFILE, asks[i][0], asks[i][1], got, sizeof(got)));
+        used += (size_t)snprintf(line + used, sizeof(line) - used, "%s%c/%c", used ? " " : "", a, b);
+    }
+    cbm_include_universe_free(plain);
+    cbm_include_universe_free(cfml);
+    /* config.inc, .env, local.cfg: without / with the CFML file */
+    ASSERT_STR_EQ(line, "-/- -/- -/-");
+
+    char *made = th_mktempdir("cbm_ip_mkcf");
+    ASSERT_NOT_NULL(made);
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s", made);
+    static const char *const tree[][2] = {
+        {"Makefile", "include config.inc\n-include .env\n\nall:\n\t@echo $(X) $(Y)\n"},
+        {"config.inc", "X := 1\n"},
+        {".env", "Y=2\n"},
+        {"sub/Makefile", "include local.cfg\n\nall:\n\t@echo $(Z)\n"},
+        {"sub/local.cfg", "Z := 3\n"},
+        {"local.cfg", "Z := 4\n"},
+    };
+    char *listing[2] = {NULL, NULL};
+    for (int c = 0; c < 2; c++) {
+        char repo[512];
+        char db[600];
+        char path[700];
+        snprintf(repo, sizeof(repo), "%s/%s", tmp, c ? "cfml" : "plain");
+        snprintf(db, sizeof(db), "%s/%s.db", tmp, c ? "cfml" : "plain");
+        for (size_t i = 0; i < sizeof(tree) / sizeof(tree[0]); i++) {
+            snprintf(path, sizeof(path), "%s/%s", repo, tree[i][0]);
+            ASSERT_EQ(th_write_file(path, tree[i][1]), 0);
+        }
+        if (c) {
+            snprintf(path, sizeof(path), "%s/page.cfm", repo);
+            ASSERT_EQ(th_write_file(path, "<p>page</p>\n"), 0);
+        }
+        ASSERT_EQ(ip_run(repo, db), 0);
+        listing[c] = ip_listing(db);
+        ASSERT_NOT_NULL(listing[c]);
+    }
+    /* the same IMPORTS rows (source, target file, target label), and some.
+     * This holds before the fix as after it (the rule's answer and main's
+     * strategies reach the same files here): it guards the edges, the
+     * verdicts above guard the route. */
+    ASSERT_STR_EQ(listing[1], listing[0]);
+    ASSERT_TRUE(strstr(listing[0], "Makefile|config.inc|") != NULL);
+    free(listing[0]);
+    free(listing[1]);
+    th_cleanup(tmp);
+    PASS();
+}
+
 SUITE(include_path) {
     RUN_TEST(include_path_fallback_takes_only_the_named_file_sequential);
     RUN_TEST(include_path_fallback_takes_only_the_named_file_parallel);
@@ -1000,4 +1148,6 @@ SUITE(include_path) {
     RUN_TEST(include_path_cfml_long_paths_preserve_tail_counts);
     RUN_TEST(include_path_cfml_template_edges);
     RUN_TEST(include_path_cfml_swapped_spelling);
+    RUN_TEST(include_path_cfml_swapped_spelling_component);
+    RUN_TEST(include_path_make_route_ignores_cfml_listing);
 }

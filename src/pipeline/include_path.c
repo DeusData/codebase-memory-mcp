@@ -318,15 +318,18 @@ enum { IP_EXISTS_NO = 0, IP_EXISTS_YES = 1, IP_EXISTS_UNKNOWN = 2 };
  * whole for a name a row keeps. Never a node found by name: a File node's
  * name joins the path's segments with dots, so a.b.proto and a/b.proto share
  * one (protoc, make and a CFML engine open only the file the path names). A
- * CFML template may name any indexed file (`template`). */
+ * CFML template may name any indexed file (`template`). Any other import of a
+ * name no row keeps is no file to the rule before the listing is asked: a
+ * CFML file in the run lists every path, and a Make include of such a name
+ * must not become the rule's answer only then. */
 static int ip_exists(const cbm_include_universe_t *u, const char *rel, bool template) {
-    if (cbm_ht_get(u->listed, rel)) {
-        return IP_EXISTS_YES;
-    }
     const char *base = strrchr(rel, '/');
     base = base ? base + SKIP_ONE : rel;
     if (!template && !cbm_include_path_listed_name(base)) {
         return IP_EXISTS_NO;
+    }
+    if (cbm_ht_get(u->listed, rel)) {
+        return IP_EXISTS_YES;
     }
     return (template ? u->all_paths : u->complete) ? IP_EXISTS_NO : IP_EXISTS_UNKNOWN;
 }
