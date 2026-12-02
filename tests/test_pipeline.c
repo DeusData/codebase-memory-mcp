@@ -26012,6 +26012,60 @@ TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position_parallel
     return pyrp_run(52);
 }
 
+/* The two shapes of pylsp_base_binding_type_checking_import_dropped_from_the_list
+ * across files, on both routes. star.py: CPython 3.15.2 runs star.Base.m
+ * (plain.py binds no Base); the TYPE_CHECKING import read as the binding in
+ * force drew lib.Base.m. q1.py (the review's shape): CPython runs lib.Base.m;
+ * matched by position alone, the run-time import would take a TYPE_CHECKING
+ * entry and draw q1.Base.m. Neither wrong edge is drawn: the engine abstains
+ * for m in both (no identity for C's base), so neither CPython answer is
+ * claimed either. */
+static const PyoFile pydl_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/lib.py", "class Base:\n    def m(self):\n        return 'lib'\n"},
+    {"pkg/other.py", "class Base:\n    def m(self):\n        return 'other'\n"},
+    {"pkg/plain.py", "X = 1\n"},
+    {"pkg/star.py", "from typing import TYPE_CHECKING\nfrom pkg.lib import Base\n\n\n"
+                    "class Base(Base):\n    def m(self):\n        return 'own'\n\n\n"
+                    "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+                    "    from pkg.plain import *\n\n\n"
+                    "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n"},
+    {"pkg/q1.py", "from typing import TYPE_CHECKING\n\n"
+                  "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+                  "    from pkg.other import Base\n\n\n"
+                  "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+                  "from pkg.lib import Base\n\n\n"
+                  "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+                  "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n"
+                  "if TYPE_CHECKING:\n    pass\nelse:\n    from pkg.lib import Base\n"},
+};
+
+static int pydl_run(int fillers) {
+    char *sig = pyo_index_files(pydl_files, 6, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool star_lib = pyo_engine_edge(sig, ".star.use", ".lib.Base.m");
+    bool star_own = pyo_engine_edge(sig, ".star.use", ".star.Base.m");
+    bool q1_own = pyo_engine_edge(sig, ".q1.use", ".q1.Base.m");
+    bool q1_lib = pyo_engine_edge(sig, ".q1.use", ".lib.Base.m");
+    printf("  [dropped from the list] star: lib %d own %d | q1: own %d lib %d\n", (int)star_lib,
+           (int)star_own, (int)q1_own, (int)q1_lib);
+    if (star_lib || q1_own) {
+        printf("%s", sig);
+    }
+    free(sig);
+    ASSERT_FALSE(star_lib);
+    ASSERT_FALSE(q1_own);
+    PASS();
+}
+
+TEST(pipeline_python_base_type_checking_import_dropped_from_the_list) {
+    return pydl_run(0);
+}
+
+TEST(pipeline_python_base_type_checking_import_dropped_from_the_list_parallel) {
+    return pydl_run(52);
+}
+
 /* For a builtin name, a place before the name's first module-level binding
  * has the builtin in force. CPython 3.15.2: tmo.py's FooTimeout, inside
  * `except ImportError:` before the module's `class TimeoutError(Exception)`,
@@ -39707,6 +39761,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing_parallel);
     RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position);
     RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position_parallel);
+    RUN_TEST(pipeline_python_base_type_checking_import_dropped_from_the_list);
+    RUN_TEST(pipeline_python_base_type_checking_import_dropped_from_the_list_parallel);
     RUN_TEST(pipeline_python_base_builtin_name_before_its_binding);
     RUN_TEST(pipeline_python_base_builtin_name_before_its_binding_parallel);
     RUN_TEST(pipeline_python_class_under_base_without_order_answers_nothing);

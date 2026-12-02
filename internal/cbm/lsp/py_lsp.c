@@ -6496,6 +6496,13 @@ static bool py_ix_is_import_fact(const CBMPyNamespaceFact *f) {
            f->kind == CBM_PY_NS_IMPORT_STAR;
 }
 
+/* `from __future__ import x`: a compiler directive the import list records as
+ * one entry of `__future__`, never as one per name. */
+static bool py_ix_is_future_import(const CBMPyNamespaceFact *f) {
+    return f->kind == CBM_PY_NS_IMPORT_NAME && f->relative_level == 0 && f->module_name &&
+           strcmp(f->module_name, "__future__") == 0;
+}
+
 CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module_qn) {
     if (!r || !module_qn) {
         return NULL;
@@ -6613,10 +6620,15 @@ CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module
     /* Each import fact's own import entry, by position: the k-th import fact
      * of a local name and target is the k-th import entry of them, both in
      * file order (a TYPE_CHECKING import that repeats one the interpreter runs
-     * is still the TYPE_CHECKING one). Where the counts differ for a name and
-     * target that a TYPE_CHECKING import shares (the import list drops one
-     * that an elif/else branch imports again), which fact is which is not
-     * known: each binds the name without identity. */
+     * is still the TYPE_CHECKING one). The import list drops a TYPE_CHECKING
+     * import that an elif / else branch of its block imports again, and every
+     * import of the block when that branch holds a star import, while the
+     * facts keep them. So where a name and target has more import facts than
+     * entries, or no entry at all, the list dropped one of its imports, and
+     * where it has more entries than facts with a TYPE_CHECKING import among
+     * them, they cannot be paired either: which fact is which is not known,
+     * and each binds the name with no identity. A `from __future__` import
+     * keeps the run-time kind (no entry has its name). */
     for (int i = 0; i < ns->count; i++) {
         CBM_PY_BASE_VISIT(1);
         const CBMPyNamespaceFact *f = &ns->items[i];
@@ -6637,11 +6649,12 @@ CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module
         }
     }
     for (int i = 0; i < ns->count; i++) {
-        const py_ix_queue_t *q = fact_queue[i];
-        if (!q || !q->any_checker) {
+        const CBMPyNamespaceFact *f = &ns->items[i];
+        if (!py_ix_is_import_fact(f) || py_ix_is_future_import(f)) {
             continue;
         }
-        if (q->facts != q->entries.n) {
+        const py_ix_queue_t *q = fact_queue[i];
+        if (!q || q->facts > q->entries.n || (q->facts < q->entries.n && q->any_checker)) {
             ix->import_kind[i] = PY_IX_IMPORT_UNSURE;
         } else if (r->imports.items[q->entries.v[fact_rank[i]]].type_checking_only) {
             ix->import_kind[i] = PY_IX_IMPORT_CHECKER;

@@ -869,6 +869,40 @@ TEST(pylsp_base_binding_type_checking_reimport_is_matched_by_position) {
     PASS();
 }
 
+/* The import list drops a TYPE_CHECKING import that an elif / else branch of
+ * its block imports again, and every import of the block when that branch
+ * holds a star import; the facts keep them. A name and target with more
+ * import facts than entries has lost one, so which fact is which is not known
+ * and none gives the base an identity: an abstention, not CPython's answer.
+ * - star: other.py binds no Base, so CPython 3.15.2 gives C.__mro__ = C,
+ *   star.Base, lib.Base, object. Reading the TYPE_CHECKING import as the
+ *   binding in force at C gave lib's Base.
+ * - q1 (the review's shape): the else branches' imports are dropped too, so
+ *   its counts differ as well; CPython runs lib.Base.m. Matched by position
+ *   alone, the run-time import would take a TYPE_CHECKING entry and C would
+ *   read the module's own class. This guards the rule for unequal counts. */
+TEST(pylsp_base_binding_type_checking_import_dropped_from_the_list) {
+    static const char star[] = "from typing import TYPE_CHECKING\nfrom lib import Base\n\n"
+                               "class Base(Base):\n    def m(self):\n        return 'own'\n\n"
+                               "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+                               "    from other import *\n\n"
+                               "class C(Base):\n    pass\n";
+    static const char q1[] = "from typing import TYPE_CHECKING\n\n"
+                             "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+                             "    from other import Base\n\n"
+                             "class Base:\n    def m(self):\n        return 'own'\n\n"
+                             "from lib import Base\n\n"
+                             "class C(Base):\n    pass\n\n"
+                             "if TYPE_CHECKING:\n    from lib import Base\n\n"
+                             "if TYPE_CHECKING:\n    pass\nelse:\n    from lib import Base\n";
+    int s = pyb_binding(star, "C", 0, "Base", NULL, NULL);
+    int q = pyb_binding(q1, "C", 0, "Base", NULL, NULL);
+    printf("  dropped from the list: star C %d, q1 C %d\n", s, q);
+    ASSERT_EQ(s, (int)CBM_PY_BASE_NONE);
+    ASSERT_EQ(q, (int)CBM_PY_BASE_NONE);
+    PASS();
+}
+
 /* For a builtin name, a place before the name's first module-level binding
  * has the builtin in force, a different binding from the module's class, so
  * a class the record cannot place gets no identity when such a place exists.
@@ -6092,6 +6126,7 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_base_binding_unplaced_class_statement);
     RUN_TEST(pylsp_base_binding_skips_type_checking_import);
     RUN_TEST(pylsp_base_binding_type_checking_reimport_is_matched_by_position);
+    RUN_TEST(pylsp_base_binding_type_checking_import_dropped_from_the_list);
     RUN_TEST(pylsp_base_binding_builtin_name_before_its_binding);
     RUN_TEST(pylsp_base_binding_long_class_name);
     RUN_TEST(pylsp_base_binding_long_decorated_base_name);
