@@ -1875,7 +1875,8 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (pass_terraform.c). An index built before holds none of them, so it
  *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 16 };
+/* Rust unresolved-call classifications require rebuilding legacy coverage rows. */
+enum { CBM_SEMANTIC_INDEX_VERSION = 19 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

@@ -10838,31 +10838,50 @@ typedef struct {
 } trace_coverage_scope_t;
 
 typedef struct {
+    unresolved_counts_t counts;
+    bool has_rust_nodes;
+    bool unknown;
+} trace_leg_coverage_t;
+
+typedef struct {
     cbm_store_t *store;
     const char *project;
     CBMHashTable *callers;
     CBMHashTable *targets;
-    bool unresolved_out;
-    bool unresolved_in;
+    CBMHashTable *target_names;
+    bool include_tests;
+    trace_leg_coverage_t out;
+    trace_leg_coverage_t in;
 } trace_coverage_match_t;
 
-static bool trace_coverage_add_node(CBMHashTable *table, const cbm_node_t *node) {
+static bool trace_coverage_add_node(CBMHashTable *table, CBMHashTable *names,
+                                    const cbm_node_t *node, trace_leg_coverage_t *leg) {
     if (!table || !node->qualified_name) {
         return true;
     }
     cbm_ht_set(table, node->qualified_name, (void *)node);
+    if (is_rust_source_path(node->file_path)) {
+        leg->has_rust_nodes = true;
+        if (names && node->name && node->name[0]) {
+            cbm_ht_set(names, node->name, (void *)node);
+            if (!cbm_ht_has(names, node->name)) {
+                return false;
+            }
+        }
+    }
     return cbm_ht_has(table, node->qualified_name);
 }
 
-static bool trace_coverage_add_visited(CBMHashTable *table, const cbm_traverse_result_t *tr,
-                                       bool include_tests) {
+static bool trace_coverage_add_visited(CBMHashTable *table, CBMHashTable *names,
+                                       const cbm_traverse_result_t *tr, bool include_tests,
+                                       trace_leg_coverage_t *leg) {
     if (!table) {
         return true;
     }
     for (int i = 0; i < tr->visited_count; i++) {
         const cbm_node_t *node = &tr->visited[i].node;
         if ((include_tests || !is_test_file(node->file_path)) &&
-            !trace_coverage_add_node(table, node)) {
+            !trace_coverage_add_node(table, names, node, leg)) {
             return false;
         }
     }
@@ -10872,13 +10891,16 @@ static bool trace_coverage_add_visited(CBMHashTable *table, const cbm_traverse_r
 static bool trace_coverage_build_sets(trace_coverage_match_t *match,
                                       const trace_coverage_scope_t *scope) {
     for (int i = 0; i < scope->root_count; i++) {
-        if (!trace_coverage_add_node(match->callers, &scope->roots[i]) ||
-            !trace_coverage_add_node(match->targets, &scope->roots[i])) {
+        const cbm_node_t *root = &scope->roots[i];
+        if (!trace_coverage_add_node(match->callers, NULL, root, &match->out) ||
+            !trace_coverage_add_node(match->targets, match->target_names, root, &match->in)) {
             return false;
         }
     }
-    return trace_coverage_add_visited(match->callers, scope->outbound, scope->include_tests) &&
-           trace_coverage_add_visited(match->targets, scope->inbound, scope->include_tests);
+    return trace_coverage_add_visited(match->callers, NULL, scope->outbound, scope->include_tests,
+                                      &match->out) &&
+           trace_coverage_add_visited(match->targets, match->target_names, scope->inbound,
+                                      scope->include_tests, &match->in);
 }
 
 static bool trace_coverage_may_target_project(const trace_coverage_match_t *match,
@@ -10902,8 +10924,8 @@ static bool trace_coverage_may_target_project(const trace_coverage_match_t *matc
     return possible;
 }
 
-static void trace_coverage_match_site(trace_coverage_match_t *match, const char *rel_path,
-                                      yyjson_val *site) {
+static void trace_coverage_match_outbound_site(trace_coverage_match_t *match, const char *rel_path,
+                                               yyjson_val *site) {
     const char *caller = yyjson_get_str(yyjson_obj_get(site, "caller"));
     const char *leaf = yyjson_get_str(yyjson_obj_get(site, "leaf"));
     const cbm_node_t *caller_node =
@@ -10912,28 +10934,86 @@ static void trace_coverage_match_site(trace_coverage_match_t *match, const char 
     /* The producer joins the exact byte span to the extractor's innermost
      * caller. Check its file and source range too; never match a containing
      * factory merely because its range overlaps. */
-    if (caller_node && caller_node->file_path && strcmp(caller_node->file_path, rel_path) == 0 &&
-        (line <= 0 || (line >= caller_node->start_line && line <= caller_node->end_line)) &&
-        trace_coverage_may_target_project(match, leaf)) {
-        match->unresolved_out = true;
+    if (!caller_node || !caller_node->file_path || strcmp(caller_node->file_path, rel_path) != 0 ||
+        (line > 0 && (line < caller_node->start_line || line > caller_node->end_line))) {
+        return;
+    }
+    switch (unresolved_site_class(site)) {
+    case UNRESOLVED_EXTERNAL:
+        match->out.counts.external++;
+        break;
+    case UNRESOLVED_IN_PROJECT_CANDIDATE:
+        match->out.counts.in_project++;
+        match->out.unknown = true;
+        break;
+    case UNRESOLVED_UNCLASSIFIED:
+        if (!match->out.unknown && trace_coverage_may_target_project(match, leaf)) {
+            match->out.unknown = true;
+        }
+        break;
     }
 }
 
-static void trace_coverage_match_row(trace_coverage_match_t *match, const cbm_coverage_row_t *row) {
-    yyjson_doc *detail = yyjson_read(row->detail, strlen(row->detail), 0);
+static bool trace_coverage_has_target(const trace_coverage_match_t *match, yyjson_val *site) {
+    const char *qn = yyjson_get_str(yyjson_obj_get(site, "candidate"));
+    if (qn && cbm_ht_has(match->targets, qn)) {
+        return true;
+    }
+    yyjson_val *candidates = yyjson_obj_get(site, "candidates");
+    size_t index, count;
+    yyjson_val *entry;
+    yyjson_arr_foreach(candidates, index, count, entry) {
+        qn = yyjson_get_str(entry);
+        if (qn && cbm_ht_has(match->targets, qn)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void trace_coverage_match_inbound_site(trace_coverage_match_t *match, const char *rel_path,
+                                              yyjson_val *site) {
+    if (!match->include_tests && is_test_file(rel_path)) {
+        return;
+    }
+    unresolved_class_t classification = unresolved_site_class(site);
+    if (classification == UNRESOLVED_EXTERNAL) {
+        const char *leaf = yyjson_get_str(yyjson_obj_get(site, "leaf"));
+        if (leaf && cbm_ht_has(match->target_names, leaf)) {
+            match->in.counts.external++;
+        }
+    } else if (classification == UNRESOLVED_IN_PROJECT_CANDIDATE &&
+               trace_coverage_has_target(match, site)) {
+        match->in.counts.in_project++;
+        match->in.unknown = true;
+    }
+}
+
+static void trace_coverage_match_row(trace_coverage_match_t *match, const cbm_coverage_row_t *row,
+                                     bool inbound) {
+    trace_leg_coverage_t *leg = inbound ? &match->in : &match->out;
+    yyjson_doc *detail = row->detail ? yyjson_read(row->detail, strlen(row->detail), 0) : NULL;
     yyjson_val *sites = detail ? yyjson_doc_get_root(detail) : NULL;
     if (!yyjson_is_arr(sites)) {
-        match->unresolved_out = true;
+        leg->unknown = true;
+        leg->counts.truncated = true;
     } else {
         size_t idx;
         size_t max;
         yyjson_val *site;
         yyjson_arr_foreach(sites, idx, max, site) {
-            if (!yyjson_is_obj(site) || yyjson_get_bool(yyjson_obj_get(site, "truncated"))) {
-                match->unresolved_out = true;
-                break;
+            if (unresolved_site_is_incomplete(site)) {
+                unresolved_counts_t totals = {0};
+                bool external_only = is_rust_source_path(row->rel_path) &&
+                                     unresolved_summary_counts(site, &totals) &&
+                                     totals.in_project == 0;
+                leg->unknown = leg->unknown || !external_only;
+                leg->counts.truncated = true;
+            } else if (inbound) {
+                trace_coverage_match_inbound_site(match, row->rel_path, site);
+            } else {
+                trace_coverage_match_outbound_site(match, row->rel_path, site);
             }
-            trace_coverage_match_site(match, row->rel_path, site);
         }
     }
     if (detail) {
@@ -10952,7 +11032,8 @@ static void trace_coverage_query_file(const char *key, void *value, void *userda
     const cbm_node_t *caller = value;
     trace_coverage_query_t *query = userdata;
     const char *path = caller->file_path;
-    if (!query->ok || query->match->unresolved_out || !path || cbm_ht_has(query->files, path)) {
+    if (!query->ok || (query->match->out.unknown && !query->match->out.has_rust_nodes) || !path ||
+        cbm_ht_has(query->files, path)) {
         return;
     }
     cbm_ht_set(query->files, path, value);
@@ -10965,7 +11046,7 @@ static void trace_coverage_query_file(const char *key, void *value, void *userda
     query->ok = cbm_store_coverage_get_unresolved_path(query->match->store, query->match->project,
                                                        path, &rows, &count) == CBM_STORE_OK;
     for (int i = 0; query->ok && i < count; i++) {
-        trace_coverage_match_row(query->match, &rows[i]);
+        trace_coverage_match_row(query->match, &rows[i], false);
     }
     cbm_store_free_coverage(rows, count);
 }
@@ -10973,12 +11054,57 @@ static void trace_coverage_query_file(const char *key, void *value, void *userda
 static void trace_coverage_query_candidate(const char *key, void *value, void *userdata) {
     (void)value;
     trace_coverage_query_t *query = userdata;
-    if (!query->ok || query->match->unresolved_in) {
+    if (!query->ok || query->match->in.unknown) {
         return;
     }
     query->ok =
         cbm_store_coverage_has_unresolved_candidate(query->match->store, query->match->project, key,
-                                                    &query->match->unresolved_in) == CBM_STORE_OK;
+                                                    &query->match->in.unknown) == CBM_STORE_OK;
+}
+
+static void trace_coverage_free_path(const char *key, void *value, void *userdata) {
+    (void)key;
+    (void)userdata;
+    cbm_free(CBM_MEM_CLASS_STORE, value);
+}
+
+/* cbm_ht_iter_fn requires void *value; this callback reads it through a const pointer. */
+// cppcheck-suppress constParameterCallback
+static void trace_coverage_query_rust_target(const char *key, void *value, void *userdata) {
+    const cbm_node_t *target = value;
+    trace_coverage_query_t *query = userdata;
+    if (!query->ok || !is_rust_source_path(target->file_path)) {
+        return;
+    }
+    const char *leaf = target->name;
+    if (!leaf || cbm_ht_get(query->match->target_names, leaf) != target) {
+        /* One representative per leaf reads the external-name index. */
+        leaf = "";
+    }
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    query->ok =
+        cbm_store_coverage_get_classified_unresolved_target(
+            query->match->store, query->match->project, key, leaf, &rows, &count) == CBM_STORE_OK;
+    for (int i = 0; query->ok && i < count; i++) {
+        const char *path = rows[i].rel_path;
+        if (cbm_ht_has(query->files, path)) {
+            continue;
+        }
+        char *kept_path = cbm_mem_strdup(CBM_MEM_CLASS_STORE, path);
+        if (!kept_path) {
+            query->ok = false;
+            break;
+        }
+        cbm_ht_set(query->files, kept_path, kept_path);
+        if (!cbm_ht_has(query->files, kept_path)) {
+            cbm_free(CBM_MEM_CLASS_STORE, kept_path);
+            query->ok = false;
+            break;
+        }
+        trace_coverage_match_row(query->match, &rows[i], true);
+    }
+    cbm_store_free_coverage(rows, count);
 }
 
 static bool trace_coverage_query_evidence(trace_coverage_match_t *match,
@@ -10995,6 +11121,23 @@ static bool trace_coverage_query_evidence(trace_coverage_match_t *match,
     if (scope->do_inbound) {
         cbm_ht_foreach(match->targets, trace_coverage_query_candidate, &query);
     }
+    if (query.ok && match->in.has_rust_nodes) {
+        bool legacy = false;
+        bool sites_truncated = false;
+        if (cbm_store_coverage_rust_evidence_flags(match->store, match->project, &legacy,
+                                                   &sites_truncated) != CBM_STORE_OK) {
+            return false;
+        }
+        match->in.unknown = match->in.unknown || legacy;
+        match->in.counts.truncated = legacy || sites_truncated;
+        query.files = cbm_ht_create(0);
+        if (!query.files) {
+            return false;
+        }
+        cbm_ht_foreach(match->targets, trace_coverage_query_rust_target, &query);
+        cbm_ht_foreach(query.files, trace_coverage_free_path, NULL);
+        cbm_ht_free(query.files);
+    }
     return query.ok;
 }
 
@@ -11010,22 +11153,65 @@ static bool trace_coverage_meta_available(cbm_store_t *store, const char *projec
 
 static void trace_call_coverage(cbm_store_t *store, const char *project,
                                 const trace_coverage_scope_t *scope, bool includes_calls,
-                                bool *unresolved_out, bool *unresolved_in) {
+                                trace_leg_coverage_t *out, trace_leg_coverage_t *in) {
     if (!includes_calls) {
         return;
     }
     trace_coverage_match_t match = {.store = store,
                                     .project = project,
                                     .callers = scope->do_outbound ? cbm_ht_create(0) : NULL,
-                                    .targets = scope->do_inbound ? cbm_ht_create(0) : NULL};
-    bool ok = trace_coverage_meta_available(store, project) &&
-              (!scope->do_outbound || match.callers) && (!scope->do_inbound || match.targets) &&
-              trace_coverage_build_sets(&match, scope) &&
-              trace_coverage_query_evidence(&match, scope);
-    *unresolved_out = ok ? match.unresolved_out : scope->do_outbound;
-    *unresolved_in = ok ? match.unresolved_in : scope->do_inbound;
+                                    .targets = scope->do_inbound ? cbm_ht_create(0) : NULL,
+                                    .target_names = scope->do_inbound ? cbm_ht_create(0) : NULL,
+                                    .include_tests = scope->include_tests};
+    bool ok =
+        trace_coverage_meta_available(store, project) && (!scope->do_outbound || match.callers) &&
+        (!scope->do_inbound || (match.targets && match.target_names)) &&
+        trace_coverage_build_sets(&match, scope) && trace_coverage_query_evidence(&match, scope);
+    *out = ok ? match.out : (trace_leg_coverage_t){.unknown = scope->do_outbound};
+    *in = ok ? match.in : (trace_leg_coverage_t){.unknown = scope->do_inbound};
     cbm_ht_free(match.callers);
     cbm_ht_free(match.targets);
+    cbm_ht_free(match.target_names);
+}
+
+static void trace_coverage_tree(cbm_sb_t *sb, const trace_leg_coverage_t *coverage, bool inbound) {
+    if (!coverage->has_rust_nodes) {
+        return;
+    }
+    cbm_tree_scalar_int(
+        sb, inbound ? "unresolved_callers_external_count" : "unresolved_callees_external_count",
+        coverage->counts.external);
+    cbm_tree_scalar_int(sb,
+                        inbound ? "unresolved_callers_in_project_candidate_count"
+                                : "unresolved_callees_in_project_candidate_count",
+                        coverage->counts.in_project);
+    if (coverage->counts.truncated) {
+        cbm_tree_scalar_bool(sb,
+                             inbound ? "unresolved_callers_counts_truncated"
+                                     : "unresolved_callees_counts_truncated",
+                             true);
+    }
+}
+
+static void trace_coverage_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
+                                const trace_leg_coverage_t *coverage, bool inbound) {
+    if (!coverage->has_rust_nodes) {
+        return;
+    }
+    yyjson_mut_obj_add_int(doc, root,
+                           inbound ? "unresolved_callers_external_count"
+                                   : "unresolved_callees_external_count",
+                           coverage->counts.external);
+    yyjson_mut_obj_add_int(doc, root,
+                           inbound ? "unresolved_callers_in_project_candidate_count"
+                                   : "unresolved_callees_in_project_candidate_count",
+                           coverage->counts.in_project);
+    if (coverage->counts.truncated) {
+        yyjson_mut_obj_add_bool(doc, root,
+                                inbound ? "unresolved_callers_counts_truncated"
+                                        : "unresolved_callees_counts_truncated",
+                                true);
+    }
 }
 
 enum { TRACE_RECURSION_FLAG_COUNT = 2 };
@@ -11448,8 +11634,8 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         trace_possibles_for_page(store, nodes, node_count, &tr_out, out_start, requested_out_len,
                                  include_tests, &possibles);
     }
-    bool unresolved_out = false;
-    bool unresolved_in = false;
+    trace_leg_coverage_t unresolved_out = {0};
+    trace_leg_coverage_t unresolved_in = {0};
     trace_coverage_scope_t coverage_scope = {.roots = nodes,
                                              .root_count = node_count,
                                              .outbound = &tr_out,
@@ -11460,8 +11646,9 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     trace_call_coverage(store, project, &coverage_scope, trace_includes_calls, &unresolved_out,
                         &unresolved_in);
     trace_recursion_t recursion = trace_recursion_metadata(nodes, node_count);
-    const char *out_relation = unresolved_out ? "unknown" : (tr_out.truncated ? "gte" : "eq");
-    const char *in_relation = unresolved_in ? "unknown" : (tr_in.truncated ? "gte" : "eq");
+    const char *out_relation =
+        unresolved_out.unknown ? "unknown" : (tr_out.truncated ? "gte" : "eq");
+    const char *in_relation = unresolved_in.unknown ? "unknown" : (tr_in.truncated ? "gte" : "eq");
 
 render_trace_output:;
     int rows_left = row_target;
@@ -11553,6 +11740,7 @@ render_trace_output:;
         if (do_outbound) {
             cbm_tree_scalar_int(&sb, "callees_total", out_total);
             cbm_tree_scalar_str(&sb, "callees_total_relation", out_relation);
+            trace_coverage_tree(&sb, &unresolved_out, false);
             if (flat_trace) {
                 bfs_to_toon_table(&sb, "callees", &view_out, render_risk, include_tests,
                                   render_data_flow, render_evidence, &out_edge_ctx);
@@ -11573,6 +11761,7 @@ render_trace_output:;
         if (do_inbound) {
             cbm_tree_scalar_int(&sb, "callers_total", in_total);
             cbm_tree_scalar_str(&sb, "callers_total_relation", in_relation);
+            trace_coverage_tree(&sb, &unresolved_in, true);
             if (flat_trace) {
                 bfs_to_toon_table(&sb, "callers", &view_in, render_risk, include_tests,
                                   render_data_flow, render_evidence, &in_edge_ctx);
@@ -11643,6 +11832,7 @@ render_trace_output:;
         if (do_outbound) {
             yyjson_mut_obj_add_int(doc, root, "callees_total", out_total);
             yyjson_mut_obj_add_str(doc, root, "callees_total_relation", out_relation);
+            trace_coverage_json(doc, root, &unresolved_out, false);
             yyjson_mut_obj_add_val(
                 doc, root, "callees",
                 bfs_to_tree_json(doc, &view_out, risk_labels && emit_optional_fields, include_tests,
@@ -11662,6 +11852,7 @@ render_trace_output:;
         if (do_inbound) {
             yyjson_mut_obj_add_int(doc, root, "callers_total", in_total);
             yyjson_mut_obj_add_str(doc, root, "callers_total_relation", in_relation);
+            trace_coverage_json(doc, root, &unresolved_in, true);
             yyjson_mut_obj_add_val(
                 doc, root, "callers",
                 bfs_to_tree_json(doc, &view_in, risk_labels && emit_optional_fields, include_tests,
