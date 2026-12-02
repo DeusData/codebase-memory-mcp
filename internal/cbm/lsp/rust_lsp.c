@@ -30,6 +30,7 @@
 #include "rust_cargo.h"
 #include "../helpers.h"
 #include <ctype.h>
+#include <limits.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,7 +48,7 @@ static void rust_inject_syn_call(RustLSPContext *ctx, const char *callee_qn);
 static bool rust_map_source_range(const RustLSPContext *ctx, uint32_t start, uint32_t end,
                                   uint32_t *mapped_start, uint32_t *mapped_end);
 static void rust_emit_unresolved_call(RustLSPContext *ctx, const char *expr_text,
-                                      const char *reason);
+                                      const char *reason, bool method);
 static const CBMType *rust_lookup_field(RustLSPContext *ctx, const char *type_qn,
                                         const char *field_name, int depth);
 static const CBMRegisteredFunc *rust_lookup_method_in_trait(RustLSPContext *ctx,
@@ -61,6 +62,47 @@ static const char *rust_lookup_type_param_bound(RustLSPContext *ctx, const char 
 static void rust_collect_bounds_from_text(RustLSPContext *ctx, const char *text);
 static void rust_record_type_param_bound(RustLSPContext *ctx, const char *param_name,
                                          const char *trait_qn);
+
+static bool rust_project_qn(const RustLSPContext *ctx, const char *qn) {
+    if (!ctx->module_qn || !qn) {
+        return false;
+    }
+    size_t length = strcspn(ctx->module_qn, ".");
+    return strncmp(qn, ctx->module_qn, length) == 0 && qn[length] == '.';
+}
+
+static void rust_classify_call(RustLSPContext *ctx, CBMResolvedCall *call, bool method);
+
+struct CBMRustCallableNames {
+    CBMNameRows rows;
+    bool complete;
+};
+
+static struct CBMRustCallableNames *rust_callable_names(CBMArena *arena, CBMTypeRegistry *reg) {
+    if (!reg->rust_callable_names) {
+        struct CBMRustCallableNames *names = cbm_arena_alloc(arena, sizeof(*names));
+        if (names) {
+            *names = (struct CBMRustCallableNames){0};
+            reg->rust_callable_names = names;
+        }
+    }
+    return reg->rust_callable_names;
+}
+
+static void rust_build_callable_name_index(CBMArena *arena, CBMTypeRegistry *reg,
+                                           int first_project) {
+    struct CBMRustCallableNames *names = rust_callable_names(arena, reg);
+    if (!names) {
+        return;
+    }
+    for (int i = first_project; i < reg->func_count; i++) {
+        const CBMRegisteredFunc *f = &reg->funcs[i];
+        if (f->short_name && !cbm_name_rows_add(arena, &names->rows, NULL, f->short_name, i)) {
+            return;
+        }
+    }
+    names->complete = true;
+}
 
 void rust_lsp_init(RustLSPContext *ctx, CBMArena *arena, const char *source, int source_len,
                    const CBMTypeRegistry *registry, const char *module_qn,
@@ -4124,6 +4166,10 @@ static void rust_emit_resolved_call_reason(RustLSPContext *ctx, const char *call
         .site_start_byte = ctx->emit_site_start_byte,
         .site_end_byte = ctx->emit_site_end_byte,
     };
+    if (!rust_project_qn(ctx, callee_qn)) {
+        rust_classify_call(ctx, &rc, false);
+        rc.rust_veto_fallback = true;
+    }
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
     if (ctx->inject_syn_calls > 0 && ctx->emit_site_end_byte > ctx->emit_site_start_byte) {
         rust_inject_syn_call(ctx, callee_qn);
@@ -4254,8 +4300,106 @@ static void rust_resolve_callable_argument_references(RustLSPContext *ctx, TSNod
     }
 }
 
+typedef struct {
+    const char *first;
+    const char **qns; /* only allocated for multiple possible call targets */
+    int count;
+    int capacity;
+    bool incomplete;
+} RustCallCandidates;
+
+static void rust_add_call_candidate(CBMArena *arena, RustCallCandidates *candidates,
+                                    const char *qn) {
+    if (!candidates->first) {
+        candidates->first = qn;
+        candidates->count = 1;
+        return;
+    }
+    if (candidates->incomplete || strcmp(candidates->first, qn) == 0) {
+        return;
+    }
+    if (candidates->count >= candidates->capacity) {
+        size_t capacity = candidates->capacity ? (size_t)candidates->capacity * 2U : 8U;
+        const char **qns = capacity <= (size_t)INT_MAX && capacity <= SIZE_MAX / sizeof(*qns)
+                               ? cbm_arena_alloc(arena, capacity * sizeof(*qns))
+                               : NULL;
+        if (!qns) {
+            candidates->incomplete = true;
+            return;
+        }
+        if (candidates->qns) {
+            memcpy(qns, candidates->qns, (size_t)candidates->count * sizeof(*qns));
+        } else {
+            qns[0] = candidates->first;
+        }
+        candidates->qns = qns;
+        candidates->capacity = (int)capacity;
+    }
+    candidates->qns[candidates->count++] = qn;
+}
+
+static int rust_compare_candidate_qns(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+static void rust_dedup_call_candidates(RustCallCandidates *candidates) {
+    if (candidates->count < 2 || candidates->incomplete) {
+        return;
+    }
+    const char **qns = candidates->qns;
+    qsort(qns, (size_t)candidates->count, sizeof(*qns), rust_compare_candidate_qns);
+    int count = 1;
+    for (int i = 1; i < candidates->count; i++) {
+        if (strcmp(qns[count - 1], qns[i]) != 0) {
+            qns[count++] = qns[i];
+        }
+    }
+    candidates->first = qns[0];
+    candidates->count = count;
+}
+
+/* The names index contains project functions and methods only. Any callable
+ * sharing the final name is diagnostic evidence, independent of call syntax. */
+static void rust_collect_callable_candidates(RustLSPContext *ctx, const char *name,
+                                             RustCallCandidates *candidates) {
+    const CBMTypeRegistry *registry = ctx->registry;
+    const struct CBMRustCallableNames *names = registry->rust_callable_names;
+    if (!names || !names->complete || !name || !name[0]) {
+        return;
+    }
+    for (int i = cbm_name_rows_lookup(&names->rows, NULL, name); i >= 0; i = names->rows.next[i]) {
+        const char *qn = registry->funcs[i].qualified_name;
+        if (qn) {
+            rust_add_call_candidate(ctx->arena, candidates, qn);
+        }
+    }
+    rust_dedup_call_candidates(candidates);
+}
+
+static void rust_classify_call(RustLSPContext *ctx, CBMResolvedCall *call, bool method) {
+    const struct CBMRustCallableNames *names = ctx->registry->rust_callable_names;
+    const char *separator = strrchr(call->callee_qn, '.');
+    const char *colon = strrchr(call->callee_qn, ':');
+    if (colon && (!separator || colon > separator)) {
+        separator = colon;
+    }
+    RustCallCandidates candidates = {0};
+    rust_collect_callable_candidates(ctx, separator ? separator + 1 : call->callee_qn, &candidates);
+    call->classification = candidates.count           ? "in_project_candidate"
+                           : names && names->complete ? "external"
+                                                      : NULL;
+    call->candidate_qn = candidates.first;
+    if (candidates.incomplete || !names || !names->complete) {
+        call->candidate_qn_count = -1;
+    } else if (candidates.count > 1) {
+        call->candidate_qns = candidates.qns;
+        call->candidate_qn_count = candidates.count;
+    }
+    call->rust_veto_fallback = method && (candidates.count > 1 || candidates.incomplete);
+}
+
 static void rust_emit_unresolved_call(RustLSPContext *ctx, const char *expr_text,
-                                      const char *reason) {
+                                      const char *reason, bool method) {
     if (!ctx || !ctx->resolved_calls || !ctx->enclosing_func_qn)
         return;
     CBMResolvedCall rc = {
@@ -4268,6 +4412,7 @@ static void rust_emit_unresolved_call(RustLSPContext *ctx, const char *expr_text
         .site_start_byte = ctx->emit_site_start_byte,
         .site_end_byte = ctx->emit_site_end_byte,
     };
+    rust_classify_call(ctx, &rc, method);
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
 }
 
@@ -4423,7 +4568,7 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
                 return;
             }
             rust_emit_unresolved_call(ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", type_qn, mname),
-                                      "method_not_found");
+                                      "method_not_found", true);
             return;
         }
 
@@ -4432,7 +4577,7 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
         char *recv_text = rust_node_text(ctx, value);
         rust_emit_unresolved_call(
             ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", recv_text ? recv_text : "?", mname),
-            "unknown_receiver_type");
+            "unknown_receiver_type", true);
         return;
     }
 
@@ -4650,7 +4795,7 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
         }
 
         /* Last-ditch: emit with the resolved path. */
-        rust_emit_unresolved_call(ctx, qn, "function_not_in_registry");
+        rust_emit_unresolved_call(ctx, qn, "function_not_in_registry", false);
         return;
     }
 }
@@ -5607,6 +5752,7 @@ void cbm_rust_build_local_registry(CBMArena *arena, CBMTypeRegistry *reg, CBMFil
 
     cbm_registry_init(reg, arena);
     cbm_rust_stdlib_register(reg, arena);
+    int first_project_func = reg->func_count;
 
     /* Phase A1: register all type containers first. Trait provenance on a
      * later method can then be canonicalized without declaration-order or
@@ -6209,6 +6355,7 @@ void cbm_rust_build_local_registry(CBMArena *arena, CBMTypeRegistry *reg, CBMFil
         }
         rust_registered_type_add_embedded(arena, rt, trait_qn);
     }
+    rust_build_callable_name_index(arena, reg, first_project_func);
 }
 
 void cbm_run_rust_lsp_with_manifest(CBMArena *arena, CBMFileResult *result, const char *source,
@@ -6265,6 +6412,7 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena,
                                          const char *module_qn) {
     cbm_registry_init(reg, arena);
     cbm_rust_stdlib_register(reg, arena);
+    int first_project_func = reg->func_count;
 
     /* qn → (type index + 1), FIRST occurrence wins (mirrors the linear scans
      * this map replaces). Both in-loop registry probes below — the receiver
@@ -6420,6 +6568,7 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena,
 
     /* Finalise the cross-file registry now that all defs are added.
      * (type_idx is arena-owned — freed with the registry's arena.) */
+    rust_build_callable_name_index(arena, reg, first_project_func);
     cbm_registry_finalize(reg);
 }
 
@@ -6617,6 +6766,7 @@ void cbm_batch_rust_lsp_cross(CBMArena *arena, CBMBatchRustLSPFile *files, int f
                 dst->kind = src->kind;
                 dst->site_start_byte = src->site_start_byte;
                 dst->site_end_byte = src->site_end_byte;
+                cbm_resolvedcall_copy_diagnostics(arena, dst, src);
             }
         }
 

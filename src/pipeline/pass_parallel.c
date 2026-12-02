@@ -3294,7 +3294,7 @@ static void lsp_idx_build_site_rows(cbm_pipeline_lsp_index_t *idx,
     int count = 0;
     for (int i = 0; i < arr->count; i++) {
         const CBMResolvedCall *rc = &arr->items[i];
-        if (cbm_pipeline_invocation_row(rc) &&
+        if ((cbm_pipeline_invocation_row(rc) || rc->rust_veto_fallback) &&
             cbm_pipeline_source_site_present(rc->site_start_byte, rc->site_end_byte)) {
             count++;
         }
@@ -3311,7 +3311,7 @@ static void lsp_idx_build_site_rows(cbm_pipeline_lsp_index_t *idx,
     int filled = 0;
     for (int i = 0; i < arr->count; i++) {
         const CBMResolvedCall *rc = &arr->items[i];
-        if (cbm_pipeline_invocation_row(rc) &&
+        if ((cbm_pipeline_invocation_row(rc) || rc->rust_veto_fallback) &&
             cbm_pipeline_source_site_present(rc->site_start_byte, rc->site_end_byte)) {
             rows[filled].start = rc->site_start_byte;
             rows[filled].end = rc->site_end_byte;
@@ -3351,6 +3351,28 @@ static int lsp_idx_site_range(const cbm_pipeline_lsp_index_t *idx, const CBMCall
     return count;
 }
 
+/* Constructor aliases can change the callee's leaf. Match the caller and
+ * original byte occurrence, including its source origin. */
+bool cbm_pipeline_rust_site_veto(const cbm_pipeline_lsp_index_t *idx,
+                                 const CBMResolvedCallArray *rows, const CBMCall *call) {
+    if (!rows || !call->enclosing_func_qn ||
+        !cbm_pipeline_source_site_present(call->site_start_byte, call->site_end_byte)) {
+        return false;
+    }
+    bool indexed = idx && idx->site_complete;
+    int first = 0;
+    int count = indexed ? lsp_idx_site_range(idx, call, &first) : rows->count;
+    for (int i = first; i < first + count; i++) {
+        const CBMResolvedCall *row = &rows->items[indexed ? idx->site_rows[i].row : i];
+        if (row->rust_veto_fallback && row->caller_qn &&
+            strcmp(row->caller_qn, call->enclosing_func_qn) == 0 &&
+            cbm_pipeline_invocation_site_rank(row, call) == 2) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* The matcher's choice among the rows at the call's own occurrence, by the
  * matcher's own row tests: its first phase (the call's own caller), or with
  * `tail_phase` the exact rows of its tail phase. `*any` says whether a row
@@ -3369,6 +3391,9 @@ static const CBMResolvedCall *lsp_idx_site_choice(const cbm_pipeline_lsp_index_t
     bool ambiguous = false;
     for (int i = first; i < first + count; i++) {
         const CBMResolvedCall *rc = &arr->items[idx->site_rows[i].row];
+        if (!cbm_pipeline_invocation_row(rc)) {
+            continue;
+        }
         int site_rank = cbm_pipeline_invocation_site_rank(rc, call);
         if (site_rank != 2) {
             continue;
@@ -3868,7 +3893,11 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         /* Mirrors pass_calls.c: a Java call on a JDK/library type is never
          * bound to a project method found by name. */
         bool java_external = cbm_pipeline_java_external_target(lang, lsp);
-        if (lsp) {
+        bool rust_site_veto =
+            lang == CBM_LANG_RUST &&
+            (lsp ? lsp->rust_veto_fallback && cbm_pipeline_invocation_site_rank(lsp, call) == 2
+                 : cbm_pipeline_rust_site_veto(&lsp_index, &result->resolved_calls, call));
+        if (lsp && !rust_site_veto) {
             /* Canonicalise to the gbuf node's QN so res.qualified_name matches
              * the gbuf even when the cross-file fallback had to prefix the
              * project name. */
@@ -3910,8 +3939,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * pass_calls.c; the service fallbacks below still see the call. */
         bool php_vendor_call = cbm_pipeline_php_vendor_call(php_vendor, result, call) ||
                                (lsp && !lsp_target && cbm_pipeline_lsp_external_receiver(lsp));
-        bool rust_external = lsp && cbm_pipeline_rust_external_target(
-                                        lang, lsp->strategy, lsp->callee_qn, rc->project_name);
+        bool rust_external =
+            rust_site_veto || (lsp && cbm_pipeline_rust_external_target(
+                                          lang, lsp->strategy, lsp->callee_qn, rc->project_name));
         /* Typed Swift calls must not scan the global name bucket first. */
         const char *candidates[CBM_SZ_256];
         int count = 0;
@@ -3924,7 +3954,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * engine row matched; a proven answer replaces the name chain. MUST
          * match pass_calls.c. */
         cbm_site_answer_t scoped = {.verdict = CBM_SITE_NO_ANSWER};
-        if (!lsp && !call->requires_lsp_resolution) {
+        if (!lsp && !rust_site_veto && !call->requires_lsp_resolution) {
             scoped = cbm_pipeline_site_bind_call(&site, call, source_node);
         }
         if ((!res.qualified_name || !res.qualified_name[0]) && !call->requires_lsp_resolution &&
@@ -3972,7 +4002,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * such step, so for Go it produced parallel-only edges (par/seq CALLS
          * diverged), and the Go selector guard could not see them as the weak
          * pick they are. SCIP precision of Go field_type_hint: 0.016. */
-        if (lang != CBM_LANG_GO) {
+        if (lang != CBM_LANG_GO && !rust_site_veto) {
             try_field_type_hint(rc, &res, call->callee_name, source_node->id);
         }
         /* Cross-language veto — the same predicate as pass_calls.c, applied

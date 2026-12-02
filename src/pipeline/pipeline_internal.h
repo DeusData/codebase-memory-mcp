@@ -2182,6 +2182,8 @@ bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_
                                                    const CBMCall *call,
                                                    const cbm_registry_t *registry);
 void cbm_pipeline_lsp_index_free(cbm_pipeline_lsp_index_t *idx);
+bool cbm_pipeline_rust_site_veto(const cbm_pipeline_lsp_index_t *idx,
+                                 const CBMResolvedCallArray *rows, const CBMCall *call);
 
 #if defined(CBM_COVERAGE_MARKER_TEST_API) && CBM_COVERAGE_MARKER_TEST_API
 /* Test-only view of the Studio Export range join, so the ",+<N>" truncation

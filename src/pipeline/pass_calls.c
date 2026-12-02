@@ -1159,7 +1159,12 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * found by name (no tail match, no registry guess). MUST match
      * pass_parallel.c. */
     bool java_external = cbm_pipeline_java_external_target(lang, lsp);
-    if (calls_emit_lsp_target(ctx, call, lsp, allow_tail, java_external, lang, imports, source_node,
+    bool rust_site_veto =
+        lang == CBM_LANG_RUST &&
+        (lsp ? lsp->rust_veto_fallback && cbm_pipeline_invocation_site_rank(lsp, call) == 2
+             : cbm_pipeline_rust_site_veto(lsp_index, lsp_calls, call));
+    if (!rust_site_veto &&
+        calls_emit_lsp_target(ctx, call, lsp, allow_tail, java_external, lang, imports, source_node,
                               module_qn, imp_keys, imp_vals, imp_count, route_mount, evidence)) {
         return SKIP_ONE;
     }
@@ -1178,7 +1183,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * routes ask the same sites; a proven answer replaces the name chain
      * below. MUST match pass_parallel.c. */
     cbm_site_answer_t scoped = {.verdict = CBM_SITE_NO_ANSWER};
-    if (!lsp) {
+    if (!lsp && !rust_site_veto) {
         scoped = cbm_pipeline_site_bind_call(site, call, source_node);
     }
 
@@ -1263,8 +1268,9 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
 
     /* A Rust call the LSP placed on an EXTERNAL symbol has no graph node. The
      * textual registry must not bind it to a same-named project method. */
-    bool rust_external = lsp && cbm_pipeline_rust_external_target(
-                                    lang, lsp->strategy, lsp->callee_qn, ctx->project_name);
+    bool rust_external =
+        rust_site_veto || (lsp && cbm_pipeline_rust_external_target(
+                                      lang, lsp->strategy, lsp->callee_qn, ctx->project_name));
     cbm_resolution_t res = {0};
     if (swift_candidates >= 0) {
         res =

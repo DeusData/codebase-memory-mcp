@@ -495,6 +495,39 @@ void cbm_resolvedcall_push(CBMResolvedCallArray *arr, CBMArena *a, CBMResolvedCa
     arr->items[arr->count++] = rc;
 }
 
+void cbm_resolvedcall_copy_diagnostics(CBMArena *arena, CBMResolvedCall *dst,
+                                       const CBMResolvedCall *src) {
+    dst->rust_veto_fallback = src->rust_veto_fallback;
+    dst->classification = cbm_arena_strdup(arena, src->classification);
+    dst->candidate_qn = cbm_arena_strdup(arena, src->candidate_qn);
+    dst->candidate_qns = NULL;
+    dst->candidate_qn_count = src->candidate_qn_count < 0 ||
+                                      (src->candidate_qn && !dst->candidate_qn) ||
+                                      (src->classification && !dst->classification)
+                                  ? -1
+                                  : 0;
+    if (dst->candidate_qn_count < 0 || src->candidate_qn_count <= 0) {
+        return;
+    }
+    size_t count = (size_t)src->candidate_qn_count;
+    const char **qns = src->candidate_qns && count <= SIZE_MAX / sizeof(*qns)
+                           ? cbm_arena_alloc(arena, count * sizeof(*qns))
+                           : NULL;
+    if (!qns) {
+        dst->candidate_qn_count = -1;
+        return;
+    }
+    for (size_t i = 0; i < count; i++) {
+        qns[i] = cbm_arena_strdup(arena, src->candidate_qns[i]);
+        if (!qns[i]) {
+            dst->candidate_qn_count = -1;
+            return;
+        }
+    }
+    dst->candidate_qns = qns;
+    dst->candidate_qn_count = src->candidate_qn_count;
+}
+
 void cbm_channels_push(CBMChannelArray *arr, CBMArena *a, CBMChannel ch) {
     GROW_ARRAY(arr, a);
     arr->items[arr->count++] = ch;

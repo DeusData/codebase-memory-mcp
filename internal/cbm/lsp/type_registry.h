@@ -205,6 +205,7 @@ typedef struct CBMTypeRegistry {
      * AST-refined types) chains to a shared, immutable base registry
      * (stdlib + all project defs) built once. NULL = no chaining. */
     const struct CBMTypeRegistry *fallback;
+    struct CBMRustCallableNames *rust_callable_names;
 
     // Hash indexes (built lazily by cbm_registry_finalize, NULL until then).
     // Lookups fall back to linear scan when these are NULL.

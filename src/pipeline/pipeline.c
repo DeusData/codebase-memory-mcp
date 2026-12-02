@@ -1067,6 +1067,7 @@ enum {
     UNRESOLVED_JSON_ARRAY_BYTES = 2,
     UNRESOLVED_JSON_RAW_CHAR_BYTES = 1,
     UNRESOLVED_JSON_ESCAPE_BYTES = 2,
+    UNRESOLVED_JSON_ARRAY_STRING_BYTES = 3,
     UNRESOLVED_JSON_CONTROL_ESCAPE_BYTES = 6,
     UNRESOLVED_JSON_CONTROL_BOUNDARY = 0x20,
     UNRESOLVED_JSON_OVERSIZE = UNRESOLVED_MAX_JSON_BYTES + 1,
@@ -1131,8 +1132,9 @@ static void unresolved_capture_free(unresolved_capture_t *capture) {
 }
 
 static bool unresolved_call_is_missing(const CBMResolvedCall *rc) {
-    return rc->kind == CBM_RESOLVED_INVOCATION && rc->strategy &&
-           strcmp(rc->strategy, "lsp_unresolved") == 0 && rc->caller_qn && rc->callee_qn;
+    return rc->kind == CBM_RESOLVED_INVOCATION && rc->caller_qn && rc->callee_qn &&
+           (rc->classification || rc->candidate_qn_count < 0 ||
+            (rc->strategy && strcmp(rc->strategy, "lsp_unresolved") == 0));
 }
 
 static bool unresolved_has_missing_calls(const CBMFileResult *result) {
@@ -1170,10 +1172,19 @@ static size_t unresolved_string_json_bytes(const char *text) {
 
 static size_t unresolved_site_json_bytes(const CBMResolvedCall *rc, const char *caller,
                                          const char *leaf, const char *candidate) {
-    const char *fields[] = {caller, leaf, rc->reason ? rc->reason : "unresolved", candidate};
+    const char *fields[] = {caller, leaf, rc->reason ? rc->reason : "unresolved", candidate,
+                            rc->classification};
     size_t bytes = UNRESOLVED_SITE_OVERHEAD;
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
         size_t field_bytes = unresolved_string_json_bytes(fields[i]);
+        if (field_bytes > UNRESOLVED_MAX_JSON_BYTES - bytes) {
+            return UNRESOLVED_JSON_OVERSIZE;
+        }
+        bytes += field_bytes;
+    }
+    for (int i = 0; i < rc->candidate_qn_count; i++) {
+        size_t field_bytes =
+            unresolved_string_json_bytes(rc->candidate_qns[i]) + UNRESOLVED_JSON_ARRAY_STRING_BYTES;
         if (field_bytes > UNRESOLVED_MAX_JSON_BYTES - bytes) {
             return UNRESOLVED_JSON_OVERSIZE;
         }
@@ -1193,8 +1204,8 @@ static bool unresolved_select_diagnostics(unresolved_capture_t *capture) {
             continue;
         }
         const char *leaf = cbm_lsp_bare_segment(rc->callee_qn);
-        size_t site_bytes = unresolved_site_json_bytes(rc, rc->caller_qn, leaf, NULL);
-        if (capture->selected_count == UNRESOLVED_MAX_SITES ||
+        size_t site_bytes = unresolved_site_json_bytes(rc, rc->caller_qn, leaf, rc->candidate_qn);
+        if (rc->candidate_qn_count < 0 || capture->selected_count == UNRESOLVED_MAX_SITES ||
             site_bytes > UNRESOLVED_MAX_JSON_BYTES - selected_bytes) {
             capture->truncated = true;
             break;
@@ -1259,14 +1270,8 @@ static bool unresolved_build_carriers(unresolved_capture_t *capture) {
 }
 
 static bool unresolved_append_site(unresolved_capture_t *capture, const CBMResolvedCall *rc,
-                                   const CBMCall *call, const CBMCallEvidence *evidence,
-                                   const char *caller, const char *leaf) {
-    const char *candidate = evidence ? evidence->candidate_qn : NULL;
-    size_t site_bytes = unresolved_site_json_bytes(rc, caller, leaf, candidate);
-    if (site_bytes > UNRESOLVED_MAX_JSON_BYTES - capture->json_bytes) {
-        capture->truncated = true;
-        return true;
-    }
+                                   const CBMCall *call, const char *candidate, const char *caller,
+                                   const char *leaf, size_t site_bytes) {
     yyjson_mut_doc *doc = capture->doc;
     yyjson_mut_val *site = yyjson_mut_obj(doc);
     bool ok =
@@ -1281,6 +1286,16 @@ static bool unresolved_append_site(unresolved_capture_t *capture, const CBMResol
     }
     if (ok && candidate) {
         ok = yyjson_mut_obj_add_strcpy(doc, site, "candidate", candidate);
+    }
+    if (ok && rc->classification) {
+        ok = yyjson_mut_obj_add_strcpy(doc, site, "classification", rc->classification);
+    }
+    if (ok && rc->candidate_qn_count > 0) {
+        yyjson_mut_val *candidates = yyjson_mut_arr(doc);
+        ok = candidates && yyjson_mut_obj_add_val(doc, site, "candidates", candidates);
+        for (int i = 0; ok && i < rc->candidate_qn_count; i++) {
+            ok = yyjson_mut_arr_add_strcpy(doc, candidates, rc->candidate_qns[i]);
+        }
     }
     capture->json_bytes += site_bytes;
     return ok && yyjson_mut_arr_add_val(capture->sites, site);
@@ -1305,9 +1320,13 @@ static bool unresolved_collect_site(unresolved_capture_t *capture, const CBMReso
         return true;
     }
     const char *caller = call && call->enclosing_func_qn ? call->enclosing_func_qn : rc->caller_qn;
+    /* Rust's resolver supplies the classification and its candidate identities. */
+    const char *candidate = rc->candidate_qn;
+    if (!rc->classification && evidence) {
+        candidate = evidence->candidate_qn;
+    }
     /* Bound both the retained dedup key and copied JSON strings. */
-    size_t site_bytes =
-        unresolved_site_json_bytes(rc, caller, leaf, evidence ? evidence->candidate_qn : NULL);
+    size_t site_bytes = unresolved_site_json_bytes(rc, caller, leaf, candidate);
     if (site_bytes > UNRESOLVED_MAX_JSON_BYTES - capture->json_bytes) {
         capture->truncated = true;
         return true;
@@ -1326,7 +1345,7 @@ static bool unresolved_collect_site(unresolved_capture_t *capture, const CBMReso
         cbm_free(CBM_MEM_CLASS_RESOLVE, key);
         return false;
     }
-    return unresolved_append_site(capture, rc, call, evidence, caller, leaf);
+    return unresolved_append_site(capture, rc, call, candidate, caller, leaf, site_bytes);
 }
 
 static bool unresolved_collect_sites(unresolved_capture_t *capture) {

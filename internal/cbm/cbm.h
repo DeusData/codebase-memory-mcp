@@ -758,6 +758,11 @@ typedef struct {
      * appended to callee_qn when the edge is written; NULL = none (always,
      * until a language enables its callable_identity mode). */
     const char *callee_sig;
+    const char *classification; /* Rust unresolved site class */
+    const char *candidate_qn;
+    const char **candidate_qns;
+    int candidate_qn_count;  /* -1 if the candidate identities were incomplete */
+    bool rust_veto_fallback; /* semantic evidence at this exact Rust site */
 } CBMResolvedCall;
 
 typedef struct {
@@ -1673,6 +1678,8 @@ void cbm_impltrait_push(CBMImplTraitArray *arr, CBMArena *a, CBMImplTrait it);
 int cbm_test_enclosing_sweep_mismatches(const CBMFileResult *result);
 #endif
 void cbm_resolvedcall_push(CBMResolvedCallArray *arr, CBMArena *a, CBMResolvedCall rc);
+void cbm_resolvedcall_copy_diagnostics(CBMArena *arena, CBMResolvedCall *dst,
+                                       const CBMResolvedCall *src);
 void cbm_channels_push(CBMChannelArray *arr, CBMArena *a, CBMChannel ch);
 void cbm_diagram_arrows_push(CBMDiagramArrowArray *arr, CBMArena *a, CBMDiagramArrow da);
 
