@@ -3541,12 +3541,10 @@ static bool pxc_java_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     int n = pxc_jvm_file_imports(f, w->scratch, &locals, &qns);
     /* The registry judges a receiver's package; the Scala packages it does
      * not hold come from the run's package table. */
-    CBMJavaProjectPackages packages = {.ud = f->packages,
-                                       .jvm_declared = pxc_package_jvm_declared};
-    cbm_run_java_lsp_cross_with_registry(w->scratch, f->result, f->source, f->source_len,
-                                         f->module_qn, w->reg, locals, qns, n,
-                                         f->result->cached_tree, f->packages ? &packages : NULL,
-                                         w->out);
+    CBMJavaProjectPackages packages = {.ud = f->packages, .jvm_declared = pxc_package_jvm_declared};
+    cbm_run_java_lsp_cross_with_registry(
+        w->scratch, f->result, f->source, f->source_len, f->module_qn, w->reg, locals, qns, n,
+        f->result->cached_tree, f->packages ? &packages : NULL, w->out);
     pxc_java_one_answer_per_call(f, w);
     return true;
 }
