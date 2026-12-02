@@ -221,11 +221,12 @@ typedef enum {
     CBM_PXC_RUST_MANIFEST_READY,
 } CBMPxcRustManifestStatus;
 CBMPxcRustManifestStatus cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx,
-                                                     CBMArena *manifest_arena,
-                                                     struct CBMCargoManifest *out_manifest);
-CBMPxcRustManifestStatus cbm_pxc_build_rust_manifest_for_files(
-    const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count,
-    CBMArena *manifest_arena, struct CBMCargoManifest *out_manifest);
+                                                     CBMArena *marena,
+                                                     struct CBMCargoManifest *out_m);
+CBMPxcRustManifestStatus cbm_pxc_build_rust_manifest_for_files(const cbm_pipeline_ctx_t *ctx,
+                                                               const cbm_file_info_t *files,
+                                                               int file_count, CBMArena *marena,
+                                                               struct CBMCargoManifest *out_m);
 void cbm_pxc_set_rust_manifest(const struct CBMCargoManifest *manifest);
 /* A resolve worker keeps its per-file cross-LSP scratch arenas between files
  * from _begin to _end; _end must run on the same thread before it exits. */
