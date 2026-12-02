@@ -3117,9 +3117,9 @@ bool cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx, CBMArena *marena
         return false;
     }
     memset(out_m, 0, sizeof(*out_m));
-    cbm_cargo_parse(marena, toml, toml_len, out_m);
+    bool parsed = cbm_cargo_parse_checked(marena, toml, toml_len, out_m);
     free(toml); /* cargo parser copies into marena */
-    return true;
+    return parsed;
 }
 
 int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,

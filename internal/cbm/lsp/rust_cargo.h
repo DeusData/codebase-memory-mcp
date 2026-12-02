@@ -10,11 +10,8 @@
  * module QN, and to mark calls into known external deps as "external,
  * not local" rather than fully unresolved.
  *
- * The parser is a tiny hand-written TOML subset: handles `[section]`
- * headers, `key = "value"`, `key = { path = "...", … }` (the relevant
- * subset for our needs), arrays `members = ["a", "b"]`. It IGNORES
- * everything it doesn't understand — that's safe because Cargo.toml
- * is much richer than what we use. */
+ * The bundled TOML syntax tree supplies actual table and field boundaries.
+ * Only Cargo metadata used for resolution is retained. */
 
 #ifndef CBM_LSP_RUST_CARGO_H
 #define CBM_LSP_RUST_CARGO_H
@@ -28,6 +25,9 @@
 typedef struct {
     const char* name;       /* declared dependency name */
     const char* path;       /* path = "../foo" if local, else NULL */
+    const char *package_name; /* explicit package override, NULL for the dependency name */
+    bool inherited;         /* workspace = true on a package dependency */
+    bool workspace_catalog; /* entry in [workspace.dependencies] */
 } CBMCargoDep;
 
 typedef struct {
@@ -38,7 +38,10 @@ typedef struct {
 typedef struct CBMCargoManifest {
     const char* package_name;    /* [package].name, NULL if missing */
     const char* package_version; /* [package].version, NULL if missing */
+    const char* package_workspace; /* [package].workspace path, when explicit */
+    const char* lib_path;         /* [lib].path, when explicitly overridden */
     bool is_workspace_root;      /* [workspace] section seen */
+    bool parse_failed;           /* no usable metadata after a failed checked parse */
 
     CBMCargoDep deps[CBM_CARGO_MAX_DEPS];
     int dep_count;
@@ -51,6 +54,9 @@ typedef struct CBMCargoManifest {
  * arena-allocated (so the caller doesn't need to keep `src` alive). */
 void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
     CBMCargoManifest* out);
+/* Reports syntax, storage, and allocation failures before graph construction. */
+bool cbm_cargo_parse_checked(CBMArena *arena, const char *src, int src_len,
+                             CBMCargoManifest *out);
 
 /* Convenience: does a given path-prefix look like one of the listed
  * dependency names? Used by the resolver to recognise external crate
@@ -60,5 +66,8 @@ bool cbm_cargo_is_known_dep(const CBMCargoManifest* m, const char* head);
 /* Find a workspace member by crate name. Returns NULL if absent. */
 const CBMCargoMember* cbm_cargo_find_member(const CBMCargoManifest* m,
     const char* name);
+
+const char *cbm_cargo_resolve_relative(CBMArena *arena, const char *directory,
+                                       const char *path);
 
 #endif /* CBM_LSP_RUST_CARGO_H */
