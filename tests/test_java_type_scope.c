@@ -468,8 +468,8 @@ static const jts_file_t JTS_FILES[] = {
      "    public String seal() { return \"p2.Tag2.seal\"; }\n"
      "}\n"},
     /* 27: a member type inherited through an interface whose extends list
-     * names the supertype qualified (the reviewer's fx5; javac
-     * invokevirtual i1/I1$Z1.pickC, then ec/RightC.hitC). */
+     * names the supertype qualified (javac invokevirtual i1/I1$Z1.pickC,
+     * then ec/RightC.hitC). */
     {"src/main/java/i1/I1.java",
      "package i1;\n\n"
      "import ec.*;\n\n"
@@ -1581,7 +1581,7 @@ TEST(java_type_scope_incremental_closure_lacks_supertype) {
     PASS();
 }
 
-/* The review's edit: a newline appended to the subclass's file. */
+/* The edit: a newline appended to the subclass's file. */
 TEST(java_type_scope_incremental_inherited_member) {
     ASSERT_TRUE(jts_incremental_append("src/main/java/msub/Sub24.java", "\n",
                                        jts_check_inherited_project_member));
@@ -1824,12 +1824,12 @@ TEST(java_type_scope_growth_large_package) {
     PASS();
 }
 
-/* One package `big` over `m` directories, one class C<i> each (the review's
- * generator gen3.py): every directory's file of package big imports two
- * classes of big by name and writes a third of another directory, which its
- * own package names. Over all m files: the table's and the type index's
- * build, each file's import map and the third spelling. Returns the counted
- * work; *identities the identities found (3 per file). */
+/* One package `big` over `m` directories, one class C<i> each: every
+ * directory's file of package big imports two classes of big by name and
+ * writes a third of another directory, which its own package names. Over all
+ * m files: the table's and the type index's build, each file's import map and
+ * the third spelling. Returns the counted work; *identities the identities
+ * found (3 per file). */
 static uint64_t jts_spread_work(int m, int *identities) {
     cbm_registry_t *reg = cbm_registry_new();
     CBMArena arena;
@@ -2217,7 +2217,7 @@ TEST(java_type_scope_growth_inherited_rule) {
     PASS();
 }
 
-/* Distinct type names (review 4): n top-level classes g.T<i>, a chain of d
+/* Distinct type names: n top-level classes g.T<i>, a chain of d
  * classes g.A0 extends g.A1 ..., and a class extending g.A0 with a method
  * declaring a local of each T<i> and a method p<i>(T<i> x) for each. Every
  * name is distinct, so no (class, name) memo repeats: a name no type declares
