@@ -21683,6 +21683,37 @@ TEST(githistory_limits_to_max) {
     PASS();
 }
 
+/* File nodes carry properties set by earlier passes (the `package` clause
+ * from the namespace map, a docstring, ...). Applying git history must add
+ * change_count / last_modified next to them, not replace the object. */
+TEST(githistory_apply_keeps_file_props) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/proj");
+    ASSERT_NOT_NULL(gb);
+    char *qn = cbm_pipeline_fqn_compute("proj", "src/a/Owner.java", "__file__");
+    cbm_gbuf_upsert_node(gb, "File", "Owner.java", qn, "src/a/Owner.java", 0, 0,
+                         "{\"extension\":\".java\",\"package\":\"org.example.a\"}");
+
+    cbm_file_temporal_t ft = {.change_count = 4, .last_modified = 1790668056};
+    snprintf(ft.file_path, sizeof(ft.file_path), "%s", "src/a/Owner.java");
+    cbm_githistory_result_t result = {.file_temporal = &ft, .file_temporal_count = 1};
+    atomic_int cancelled;
+    atomic_init(&cancelled, 0);
+    cbm_pipeline_ctx_t ctx = {
+        .project_name = "proj", .repo_path = "/tmp/proj", .gbuf = gb, .cancelled = &cancelled};
+
+    cbm_pipeline_githistory_apply(&ctx, &result);
+    ft.change_count = 5; /* a second apply replaces the values, no duplicate keys */
+    cbm_pipeline_githistory_apply(&ctx, &result);
+
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, qn);
+    ASSERT_NOT_NULL(node);
+    ASSERT_STR_EQ(node->properties_json, "{\"extension\":\".java\",\"package\":\"org.example.a\","
+                                         "\"last_modified\":1790668056,\"change_count\":5}");
+    free(qn);
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 /* ── Test detection tests ──────────────────────────────────────── */
 
 TEST(testdetect_is_test_file) {
@@ -38467,6 +38498,7 @@ SUITE(pipeline) {
     RUN_TEST(githistory_coupling_carries_last_co_change);
     RUN_TEST(githistory_skip_large_commits);
     RUN_TEST(githistory_limits_to_max);
+    RUN_TEST(githistory_apply_keeps_file_props);
     /* Test detection */
     RUN_TEST(testdetect_is_test_file);
     RUN_TEST(testdetect_is_test_function);
