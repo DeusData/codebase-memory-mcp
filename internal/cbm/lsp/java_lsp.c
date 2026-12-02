@@ -2827,6 +2827,11 @@ static bool java_receiver_is_external(JavaLSPContext *ctx, const char *recv_qn) 
     if (ctx->package_name && strlen(ctx->package_name) == pkg_len &&
         strncmp(ctx->package_name, recv_qn, pkg_len) == 0)
         return false;
+    /* A Scala package of the project: a project type the registry does not
+     * hold, not a library's (the name chain may answer). */
+    if (packages && packages->jvm_declared &&
+        packages->jvm_declared(packages->ud, recv_qn, pkg_len))
+        return false;
     if (!base) {
         /* No shared registry (a per-file cross run): the run's package table
          * tells whether the project declares the package or one below it. */
@@ -5614,7 +5619,9 @@ void cbm_run_java_lsp_cross_with_registry(CBMArena *arena, CBMFileResult *result
                                           const char *source, int source_len, const char *module_qn,
                                           CBMTypeRegistry *reg, const char **import_names,
                                           const char **import_qns, int import_count,
-                                          TSTree *cached_tree, CBMResolvedCallArray *out) {
+                                          TSTree *cached_tree,
+                                          const struct CBMJavaProjectPackages *packages,
+                                          CBMResolvedCallArray *out) {
     if (!arena || !result || !source || !reg || !out) {
         return;
     }
@@ -5625,6 +5632,9 @@ void cbm_run_java_lsp_cross_with_registry(CBMArena *arena, CBMFileResult *result
 
     JavaLSPContext ctx;
     java_lsp_init(&ctx, arena, source, source_len, &overlay, NULL, module_qn, out);
+    /* The registry judges the project's packages here; only jvm_declared of
+     * `packages` is set on this route (java_receiver_is_external). */
+    ctx.project_packages = packages;
 
     /* Index the overlay only — the base is already finalized. Scratch arena so
      * per-file bucket allocations do not accumulate in the pipeline-lifetime

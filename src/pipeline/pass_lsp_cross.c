@@ -682,6 +682,12 @@ struct cbm_pxc_packages {
     int type_count;
     pxc_type_slot_t *slots; /* (package, name) -> its run of `types`, open addressing */
     unsigned slot_mask;
+    /* The packages Scala files declare, sorted and distinct: project packages
+     * whose types the Java registry does not hold. Read only by the library
+     * check of a Java receiver (pxc_package_jvm_declared), never for an
+     * identity. */
+    const char **scala_packages;
+    int scala_package_count;
 };
 
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
@@ -973,8 +979,41 @@ static const char *pxc_rel_basename(const char *rel) {
     return base;
 }
 
-/* Every file of the run that declares a namespace, re-extracted (cache or
- * spill) or stored. */
+static int pxc_str_cmp(const void *a, const void *b) {
+    PXC_PKG_WORK(1);
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* t's Scala packages from `keys` (n of them, NULL ones dropped), sorted and
+ * distinct, in place. */
+static void pxc_scala_packages_seal(cbm_pxc_packages_t *t, const char **keys, int n) {
+    if (!t || !keys || n <= 0) {
+        return;
+    }
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        if (keys[i]) {
+            keys[kept++] = keys[i];
+        }
+    }
+    qsort(keys, (size_t)kept, sizeof(*keys), pxc_str_cmp);
+    int distinct = 0;
+    for (int i = 0; i < kept; i++) {
+        if (distinct == 0 || strcmp(keys[distinct - 1], keys[i]) != 0) {
+            keys[distinct++] = keys[i];
+        }
+    }
+    t->scala_packages = keys;
+    t->scala_package_count = distinct;
+}
+
+/* Every Java or Kotlin file of the run that declares a package, re-extracted
+ * (cache or spill) or stored. Only their namespace fact is a JVM package as
+ * written and names the types an identity may take: a C#, VB.NET or PHP
+ * namespace of the same name has no member in it, and a Scala file's fact is
+ * its first package clause, without the nesting of package blocks. The
+ * packages Scala files declare are kept apart (scala_packages), for the
+ * library check of a Java receiver only. */
 static const cbm_pxc_packages_t *pxc_packages_build(const cbm_pipeline_ctx_t *ctx, CBMArena *arena,
                                                     CBMFileResult **cache,
                                                     const cbm_file_info_t *files, int file_count,
@@ -984,14 +1023,20 @@ static const cbm_pxc_packages_t *pxc_packages_build(const cbm_pipeline_ctx_t *ct
     int cap = file_count + stored;
     pxc_pkg_pair_t *pairs =
         cap > 0 ? (pxc_pkg_pair_t *)cbm_arena_alloc(arena, (size_t)cap * sizeof(*pairs)) : NULL;
+    const char **scala =
+        cap > 0 ? (const char **)cbm_arena_alloc(arena, (size_t)cap * sizeof(*scala)) : NULL;
     int n = 0;
+    int scala_n = 0;
     for (int i = 0; pairs && i < file_count; i++) {
         const char *ns = cache[i] ? cache[i]->namespace_name
                          : ctx->spill && cbm_result_spill_has(ctx->spill, i)
                              ? cbm_result_spill_namespace(ctx->spill, i)
                              : NULL;
+        if (scala && ns && ns[0] && files[i].language == CBM_LANG_SCALA) {
+            scala[scala_n++] = pxc_package_key(arena, ns);
+        }
         const char *mod =
-            ns && ns[0] && files[i].rel_path
+            ns && ns[0] && files[i].rel_path && pxc_is_jvm_lang(files[i].language)
                 ? pxc_file_module(arena, project_name, files[i].rel_path, files[i].language)
                 : NULL;
         if (mod) {
@@ -1000,10 +1045,14 @@ static const cbm_pxc_packages_t *pxc_packages_build(const cbm_pipeline_ctx_t *ct
     }
     for (int i = 0; pairs && i < stored; i++) {
         const cbm_file_namespace_t *s = &ctx->stored_namespaces[i];
+        CBMLanguage lang =
+            s->rel_path ? cbm_language_for_filename(pxc_rel_basename(s->rel_path)) : CBM_LANG_COUNT;
+        if (scala && s->namespace_name && s->namespace_name[0] && lang == CBM_LANG_SCALA) {
+            scala[scala_n++] = pxc_package_key(arena, s->namespace_name);
+        }
         const char *mod =
-            s->namespace_name && s->namespace_name[0] && s->rel_path
-                ? pxc_file_module(arena, project_name, s->rel_path,
-                                  cbm_language_for_filename(pxc_rel_basename(s->rel_path)))
+            s->namespace_name && s->namespace_name[0] && s->rel_path && pxc_is_jvm_lang(lang)
+                ? pxc_file_module(arena, project_name, s->rel_path, lang)
                 : NULL;
         if (mod) {
             pairs[n++] = (pxc_pkg_pair_t){pxc_package_key(arena, s->namespace_name), mod};
@@ -1016,6 +1065,7 @@ static const cbm_pxc_packages_t *pxc_packages_build(const cbm_pipeline_ctx_t *ct
         }
     }
     cbm_pxc_packages_t *t = (cbm_pxc_packages_t *)pxc_packages_seal(arena, pairs, n);
+    pxc_scala_packages_seal(t, scala, scala_n);
     if (t && t->count > 0 && ctx->gbuf && ctx->registry && labels) {
         /* The graph holds a node for every registry symbol on every route
          * (the incremental ones seed the registry from it). */
@@ -3481,15 +3531,22 @@ static void pxc_java_one_answer_per_call(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_ht_free(answered);
 }
 
+static bool pxc_package_jvm_declared(const void *ud, const char *package, size_t len);
+
 static bool pxc_java_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     /* Java builds its own-module overlay on top of the one it is handed; both
      * live in scratch. It is handed the calling file's verified imports. */
     const char **locals = NULL;
     const char **qns = NULL;
     int n = pxc_jvm_file_imports(f, w->scratch, &locals, &qns);
+    /* The registry judges a receiver's package; the Scala packages it does
+     * not hold come from the run's package table. */
+    CBMJavaProjectPackages packages = {.ud = f->packages,
+                                       .jvm_declared = pxc_package_jvm_declared};
     cbm_run_java_lsp_cross_with_registry(w->scratch, f->result, f->source, f->source_len,
                                          f->module_qn, w->reg, locals, qns, n,
-                                         f->result->cached_tree, w->out);
+                                         f->result->cached_tree, f->packages ? &packages : NULL,
+                                         w->out);
     pxc_java_one_answer_per_call(f, w);
     return true;
 }
@@ -3523,6 +3580,37 @@ static bool pxc_package_declared(const void *ud, const char *package, size_t len
     return lo < t->count && strncmp(t->by_package[lo].package, below, len + 1) == 0;
 }
 
+/* CBMJavaProjectPackages.jvm_declared over the run's package table: a Scala
+ * file declares `package` (len bytes) or a package below it. One binary
+ * search, then the entries that start with `package`. */
+static bool pxc_package_jvm_declared(const void *ud, const char *package, size_t len) {
+    const cbm_pxc_packages_t *t = (const cbm_pxc_packages_t *)ud;
+    if (!t || !package || len == 0 || t->scala_package_count == 0) {
+        return false;
+    }
+    int lo = 0;
+    int hi = t->scala_package_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        PXC_PKG_WORK(1);
+        if (pxc_cmp_n(t->scala_packages[mid], package, len) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    for (int i = lo; i < t->scala_package_count; i++) {
+        const char *s = t->scala_packages[i];
+        if (strncmp(s, package, len) != 0) {
+            break;
+        }
+        if (s[len] == '\0' || s[len] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* CBMJavaProjectPackages.indexed over the run's package table: its type
  * index holds every project type of the run's graph by (package, name). */
 static bool pxc_package_indexed(const void *ud, const char *package, size_t len, const char *name,
@@ -3544,8 +3632,10 @@ static bool pxc_java_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     int n = pxc_jvm_file_imports(f, w->scratch, &locals, &qns);
     /* No shared registry here (an incremental closure of a few files): the
      * engine judges a library receiver by the run's package table. */
-    CBMJavaProjectPackages packages = {
-        .declared = pxc_package_declared, .ud = f->packages, .indexed = pxc_package_indexed};
+    CBMJavaProjectPackages packages = {.declared = pxc_package_declared,
+                                       .ud = f->packages,
+                                       .indexed = pxc_package_indexed,
+                                       .jvm_declared = pxc_package_jvm_declared};
     cbm_run_java_lsp_cross_packages(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
                                     w->def_count, locals, qns, n, f->result->cached_tree,
                                     f->packages ? &packages : NULL, f->result, w->out);

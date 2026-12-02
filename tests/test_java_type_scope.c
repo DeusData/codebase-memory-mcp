@@ -813,6 +813,81 @@ static const jts_file_t JTS_FILES[] = {
      "public class Use38 {\n"
      "    String chain38(Outer38.Inner38 in) { return in.back38().tag38(); }\n"
      "}\n"},
+    /* 39: a C# and a VB.NET namespace p39 beside the Java package p39 (javac
+     * 21 with kotlinc 2.2.20's k39.Knob39 on the classpath; the .cs and .vb
+     * files are no JVM sources): same39 and open39 are invokevirtual
+     * l39/Widget39.spin39, gad39 l39/Gadget39.turn39, knob39
+     * k39/Knob39.spin39k. */
+    {"src/main/java/p39/Local39.java",
+     "package p39;\n\n"
+     "import l39.*;\n\n"
+     "public class Local39 {\n"
+     "    public String same39(Widget39 w) { return w.spin39(); }\n"
+     "}\n"},
+    {"src/main/java/l39/Widget39.java",
+     "package l39;\n\n"
+     "public class Widget39 {\n"
+     "    public String spin39() { return \"l39.Widget39.spin39\"; }\n"
+     "}\n"},
+    {"src/main/java/l39/Gadget39.java",
+     "package l39;\n\n"
+     "public class Gadget39 {\n"
+     "    public String turn39() { return \"l39.Gadget39.turn39\"; }\n"
+     "}\n"},
+    {"src/main/java/a39/Use39.java",
+     "package a39;\n\n"
+     "import k39.Knob39;\n"
+     "import l39.*;\n"
+     "import p39.*;\n\n"
+     "public class Use39 {\n"
+     "    public String open39(Widget39 w) { return w.spin39(); }\n\n"
+     "    public String gad39(Gadget39 g) { return g.turn39(); }\n\n"
+     "    public String knob39(Knob39 k) { return k.spin39k(); }\n"
+     "}\n"},
+    {"src/main/kotlin/k39/Knob39.kt",
+     "package k39\n\n"
+     "class Knob39 {\n"
+     "    fun spin39k(): String = \"k39.Knob39.spin39k\"\n"
+     "}\n"},
+    {"cs/Widget39.cs",
+     "namespace p39\n"
+     "{\n"
+     "    public class Widget39\n"
+     "    {\n"
+     "        public string other39() { return \"cs\"; }\n"
+     "    }\n"
+     "}\n"},
+    {"vb/Gadget39.vb",
+     "Namespace p39\n"
+     "    Public Class Gadget39\n"
+     "        Public Function other39() As String\n"
+     "            Return \"vb\"\n"
+     "        End Function\n"
+     "    End Class\n"
+     "End Namespace\n"},
+    /* 40: Java calls on a Scala and a Groovy class of the repository and on a
+     * library class of a package no file declares (main: the name chain drew
+     * runS40 and runG40, unique_name, and nothing at runL40). */
+    {"src/main/java/a40/UseSG40.java",
+     "package a40;\n\n"
+     "import ext40.Lib40;\n"
+     "import g40.Tool40;\n"
+     "import s40.Thing40;\n\n"
+     "public class UseSG40 {\n"
+     "    String runS40(Thing40 t) { return t.spin40(); }\n\n"
+     "    String runG40(Tool40 t) { return t.turn40(); }\n\n"
+     "    String runL40(Lib40 l) { return l.spin40(); }\n"
+     "}\n"},
+    {"src/main/scala/s40/Thing40.scala",
+     "package s40\n\n"
+     "class Thing40 {\n"
+     "  def spin40(): String = \"s40.Thing40.spin40\"\n"
+     "}\n"},
+    {"src/main/groovy/g40/Tool40.groovy",
+     "package g40\n\n"
+     "class Tool40 {\n"
+     "    String turn40() { return \"g40.Tool40.turn40\" }\n"
+     "}\n"},
 };
 
 static void jts_write_fixture(const char *tmp, int filler) {
@@ -869,7 +944,8 @@ static void jts_close(jts_index_t *ix) {
 }
 
 /* The CALLS edges from method `caller` whose callee text ends in `leaf`, as
- * "<qn without project and source root>|<strategy>" lines; their count. */
+ * "<qn without project and source root (java/, kotlin/, scala/ or
+ * groovy/)>|<strategy>" lines; their count. */
 static int jts_targets(jts_index_t *ix, const char *caller, const char *leaf, char *out,
                        size_t out_len) {
     out[0] = '\0';
@@ -898,8 +974,12 @@ static int jts_targets(jts_index_t *ix, const char *caller, const char *leaf, ch
         if (!leaf_match) {
             continue;
         }
-        const char *root = strstr(qn, ".java.");
-        const char *shown = root ? root + strlen(".java.") : qn;
+        static const char *const roots[] = {".java.", ".kotlin.", ".scala.", ".groovy."};
+        const char *shown = qn;
+        for (size_t r = 0; r < sizeof(roots) / sizeof(roots[0]) && shown == qn; r++) {
+            const char *root = strstr(qn, roots[r]);
+            shown = root ? root + strlen(roots[r]) : qn;
+        }
         size_t used = strlen(out);
         snprintf(out + used, out_len - used, "%s|%s\n", shown, strategy ? strategy : "");
         n++;
@@ -978,6 +1058,54 @@ static int jts_expect_no_engine_to(jts_index_t *ix, const char *caller, const ch
         line = nl ? nl + 1 : line + len;
     }
     return 1;
+}
+
+/* No CALLS edge at all for (caller, leaf). */
+static int jts_expect_no_edge(jts_index_t *ix, const char *caller, const char *leaf) {
+    char got[4096];
+    int n = jts_targets(ix, caller, leaf, got, sizeof(got));
+    if (n == 0) {
+        return 1;
+    }
+    printf("\n  %s -> %s: want no edge, have %d:\n%s", caller, leaf, n, got);
+    return 0;
+}
+
+/* The stored identities ("ty") of the definition `qn` (registry form) in the
+ * LSP surface of `rel`, into out ("" when it has none); false when the
+ * definition is not stored. */
+static bool jts_stored_identities(jts_index_t *ix, const char *rel, const char *qn, char *out,
+                                  size_t out_len) {
+    out[0] = '\0';
+    const char *sql = "SELECT coalesce(json_extract(e.value, '$.ty'), '') FROM lsp_surface s, "
+                      "json_each(s.defs_json, '$.lsp') AS e WHERE s.project = ?1 AND "
+                      "s.rel_path = ?2 AND json_extract(e.value, '$.qn') = ?3";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(ix->db, sql, -1, &st, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(st, 1, ix->project, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, rel, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 3, qn, -1, SQLITE_STATIC);
+    bool found = false;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const char *ty = (const char *)sqlite3_column_text(st, 0);
+        snprintf(out, out_len, "%s", ty ? ty : "");
+        found = true;
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
+/* The definition `qn` of `rel` stores exactly the identities `want`. */
+static int jts_expect_identities(jts_index_t *ix, const char *rel, const char *qn,
+                                 const char *want) {
+    char got[1024];
+    if (jts_stored_identities(ix, rel, qn, got, sizeof(got)) && strcmp(got, want) == 0) {
+        return 1;
+    }
+    printf("\n  %s: want stored identities \"%s\", have \"%s\"\n", qn, want, got);
+    return 0;
 }
 
 /* ── Checks ──────────────────────────────────────────────────────────── */
@@ -1249,6 +1377,47 @@ static int jts_check_own_name(jts_index_t *ix) {
      * its constructor, so back38() returns Outer38. */
     ok &= jts_expect_engine(ix, "chain38", "tag38", "p38.Outer38.tag38");
     return ok;
+}
+
+/* 39: the package table takes Java and Kotlin files only. A C# or VB.NET
+ * namespace p39 is no member of the Java package p39: it neither shadows an
+ * on-demand import in the own package (same39) nor makes two on-demand
+ * imports declare the name (open39, gad39), so each stores javac's type as
+ * its identity. A Kotlin class keeps its answer (knob39). The stored identity
+ * binds this, not the edges: with the twins' methods named otherwise the
+ * engine answers either way, and a twin's method of the call's name loses
+ * the edge to the join's Class.method limit either way. */
+static int jts_check_jvm_packages_only(jts_index_t *ix) {
+    int ok = jts_expect_identities(ix, "src/main/java/p39/Local39.java", "p39.Local39.same39",
+                                   "Widget39=l39.Widget39");
+    ok &= jts_expect_identities(ix, "src/main/java/a39/Use39.java", "a39.Use39.open39",
+                                "Widget39=l39.Widget39");
+    ok &= jts_expect_identities(ix, "src/main/java/a39/Use39.java", "a39.Use39.gad39",
+                                "Gadget39=l39.Gadget39");
+    ok &= jts_expect_engine(ix, "same39", "spin39", "l39.Widget39.spin39");
+    ok &= jts_expect_engine(ix, "open39", "spin39", "l39.Widget39.spin39");
+    ok &= jts_expect_engine(ix, "gad39", "turn39", "l39.Gadget39.turn39");
+    ok &= jts_expect_engine(ix, "knob39", "spin39k", "k39.Knob39.Knob39.spin39k");
+    return ok;
+}
+
+/* 40: a Scala file's package is a project package, so a Java call on a Scala
+ * class is no library call: the engine, whose registry holds no Scala type,
+ * gives no answer and the name chain draws the call as on main (runS40). A
+ * class of a package no file declares stays a library type: no edge, though
+ * the project has a method of the call's name (runL40). */
+static int jts_check_scala_receiver(jts_index_t *ix) {
+    int ok = jts_expect_edge_to(ix, "runS40", "spin40", "s40.Thing40.Thing40.spin40");
+    ok &= jts_expect_no_engine(ix, "runS40", "spin40");
+    ok &= jts_expect_no_edge(ix, "runL40", "spin40");
+    return ok;
+}
+
+/* 40, a stated limit: Groovy records no package, so the Java engine cannot
+ * tell a Groovy class's package from a library's and takes the call as a
+ * library call (no edge), where main's name chain drew one. */
+static int jts_check_groovy_receiver_limit(jts_index_t *ix) {
+    return jts_expect_no_edge(ix, "runG40", "turn40");
 }
 
 /* Both routes draw the same engine edges for the fixture. Name-chain edges
@@ -1624,6 +1793,23 @@ TEST(java_type_scope_incremental_supertype_edit) {
 TEST(java_type_scope_incremental_library_split_package) {
     ASSERT_TRUE(
         jts_incremental_append("src/main/java/app32/C32.java", "\n", jts_check_library_split_package));
+    PASS();
+}
+
+/* 39 through the closure repair: the edited file's run builds the package
+ * table from the stored namespaces of the unchanged files, the C# and the
+ * VB.NET one among them, and answers as a full index. */
+TEST(java_type_scope_incremental_jvm_packages_only) {
+    ASSERT_TRUE(
+        jts_incremental_append("src/main/java/a39/Use39.java", "\n", jts_check_jvm_packages_only));
+    PASS();
+}
+
+/* 40 through the closure repair: the Scala file is unchanged, and its
+ * package comes from its stored namespace. */
+TEST(java_type_scope_incremental_scala_receiver) {
+    ASSERT_TRUE(
+        jts_incremental_append("src/main/java/a40/UseSG40.java", "\n", jts_check_scala_receiver));
     PASS();
 }
 
@@ -2534,6 +2720,9 @@ JTS_ROUTES(interface_call, jts_check_interface_call)
 JTS_ROUTES(inherited_overload, jts_check_inherited_overload)
 JTS_ROUTES(library_constructor, jts_check_library_constructor)
 JTS_ROUTES(own_name, jts_check_own_name)
+JTS_ROUTES(jvm_packages_only, jts_check_jvm_packages_only)
+JTS_ROUTES(scala_receiver, jts_check_scala_receiver)
+JTS_ROUTES(groovy_receiver_is_a_stated_limit, jts_check_groovy_receiver_limit)
 
 SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_single_import_sequential);
@@ -2588,6 +2777,12 @@ SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_library_constructor_parallel);
     RUN_TEST(java_type_scope_own_name_sequential);
     RUN_TEST(java_type_scope_own_name_parallel);
+    RUN_TEST(java_type_scope_jvm_packages_only_sequential);
+    RUN_TEST(java_type_scope_jvm_packages_only_parallel);
+    RUN_TEST(java_type_scope_scala_receiver_sequential);
+    RUN_TEST(java_type_scope_scala_receiver_parallel);
+    RUN_TEST(java_type_scope_groovy_receiver_is_a_stated_limit_sequential);
+    RUN_TEST(java_type_scope_groovy_receiver_is_a_stated_limit_parallel);
     RUN_TEST(java_type_scope_routes_agree);
     RUN_TEST(java_type_scope_incremental_import_edit);
     RUN_TEST(java_type_scope_old_codec_surface_not_reused);
@@ -2595,6 +2790,8 @@ SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_incremental_inherited_member);
     RUN_TEST(java_type_scope_incremental_supertype_edit);
     RUN_TEST(java_type_scope_incremental_library_split_package);
+    RUN_TEST(java_type_scope_incremental_jvm_packages_only);
+    RUN_TEST(java_type_scope_incremental_scala_receiver);
     RUN_TEST(java_type_scope_incremental_closure_lacks_supertype);
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
     RUN_TEST(java_type_scope_growth_package_table);

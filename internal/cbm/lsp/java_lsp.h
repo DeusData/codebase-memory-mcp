@@ -212,11 +212,15 @@ void cbm_java_mark_ambiguous_types(CBMArena *arena, CBMTypeRegistry *reg, const 
  * file's verified import identities (CBM_JAVA_IMPORT_IDENTITY), local name ->
  * registered QN; the file's own import declarations are read from its AST. */
 CBMTypeRegistry *cbm_java_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count);
+/* packages: the run's project packages beyond the registry (only its
+ * jvm_declared is read here; NULL: none). */
 void cbm_run_java_lsp_cross_with_registry(CBMArena *arena, CBMFileResult *result,
                                           const char *source, int source_len, const char *module_qn,
                                           CBMTypeRegistry *reg, const char **import_names,
                                           const char **import_qns, int import_count,
-                                          TSTree *cached_tree, CBMResolvedCallArray *out);
+                                          TSTree *cached_tree,
+                                          const struct CBMJavaProjectPackages *packages,
+                                          CBMResolvedCallArray *out);
 
 void cbm_run_java_lsp_cross(CBMArena *arena, const char *source, int source_len,
                             const char *module_qn, CBMLSPDef *defs, int def_count,
@@ -235,6 +239,11 @@ typedef struct CBMJavaProjectPackages {
      * known, as for a full run, whose registry holds every indexed type. */
     bool (*indexed)(const void *ud, const char *package, size_t len, const char *name,
                     size_t name_len);
+    /* A Scala file of the project declares `package` (len bytes) or a
+     * package below it: its types are project types the Java registry does
+     * not hold, so a receiver there is no library type. Read on both routes,
+     * by the receiver's library check only. NULL: none. */
+    bool (*jvm_declared)(const void *ud, const char *package, size_t len);
 } CBMJavaProjectPackages;
 
 /* cbm_run_java_lsp_cross with the run's project packages (NULL: as
