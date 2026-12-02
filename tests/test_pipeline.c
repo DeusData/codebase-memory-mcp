@@ -14959,6 +14959,73 @@ static int rust_calls_by_strategy_count(cbm_store_t *s, const char *project, con
     return count;
 }
 
+TEST(pipeline_rust_generic_call_infers_option_payload) {
+    char tmp[CBM_SZ_512] = "/tmp/cbm_rust_generic_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"generic\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod app;\nmod lookup;\nmod decoy;\n");
+    write_temp_file(tmp, "src/lookup.rs",
+                    "use std::collections::HashMap as Table;\n"
+                    "use std::hash::Hash;\n"
+                    "pub(super) fn map_value<Key: Eq + Hash, Value: Copy>(map: &Table<Key, Value>, "
+                    "key: Key) -> Option<Value> {\n"
+                    "    map.get(&key).copied()\n"
+                    "}\n");
+    write_temp_file(
+        tmp, "src/app.rs",
+        "use std::{collections::{HashMap as Records}, marker::PhantomData};\n"
+        "use super::lookup;\n"
+        "#[derive(Clone, Copy)]\n"
+        "pub struct Session;\n"
+        "impl Session { fn flush(&mut self) {} }\n"
+        "pub fn handle_session(records: Records<u64, Session>, key: u64) {\n"
+        "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
+        "    session.flush();\n"
+        "}\n"
+        "#[cfg(any())]\n"
+        "fn conflicting_key(records: Records<u64, Session>, key: bool) {\n"
+        "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
+        "    session.flush();\n"
+        "}\n"
+        "#[cfg(any())]\n"
+        "fn mismatched_map(records: std::collections::BTreeMap<u64, Session>, key: u64) {\n"
+        "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
+        "    session.flush();\n"
+        "}\n");
+    write_temp_file(tmp, "src/decoy.rs",
+                    "pub struct Other;\nimpl Other { pub fn flush(&self) {} }\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_generic.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "handle_session", "map_value",
+                                       "src/lookup.rs"),
+              1);
+    ASSERT_EQ(
+        rust_calls_by_strategy_count(s, project, "handle_session", "flush", "lsp_method_dispatch"),
+        1);
+    ASSERT_EQ(
+        named_edge_to_file_count(s, project, "CALLS", "handle_session", "flush", "src/app.rs"), 1);
+    ASSERT_EQ(
+        named_edge_to_file_count(s, project, "CALLS", "handle_session", "flush", "src/decoy.rs"),
+        0);
+    /* The indexer still sees disabled or incomplete source. A conflicting
+     * repeated variable or different map constructor supplies no inferred payload. */
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "conflicting_key", "map_value"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "mismatched_map", "map_value"), 1);
+    ASSERT_EQ(
+        rust_calls_by_strategy_count(s, project, "conflicting_key", "flush", "lsp_method_dispatch"),
+        0);
+    ASSERT_EQ(
+        rust_calls_by_strategy_count(s, project, "mismatched_map", "flush", "lsp_method_dispatch"),
+        0);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
 /* A Cargo workspace of two crates that both define util::helper and
  * net::proto::encode. A relative `use` names a path inside the importing
  * crate, so `crate::util::helper` and `super::proto::encode` from beta bind
@@ -38387,6 +38454,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_rust_std_receiver_never_binds_project_method_parallel);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate_parallel);
+    RUN_TEST(pipeline_rust_generic_call_infers_option_payload);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field_parallel);
     RUN_TEST(pipeline_c_bare_ref_never_binds_field);
