@@ -1874,8 +1874,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      local.X; its reads IMPORTS {via: terragrunt} as a unit's
  *      (pass_terraform.c). An index built before holds none of them, so it
  *      rebuilds once on upgrade.
+ *  17: a Java file's on-demand imports (`import a.b.*;`, `import static
+ *      a.B.*;`) are open imports: their IMPORTS edges carry local_name `*`,
+ *      and one with one target is one edge (extract_imports.c
+ *      parse_java_imports). An index built before holds the last package or
+ *      type segment there, one edge per import, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 16 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 17 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

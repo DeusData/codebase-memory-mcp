@@ -1,10 +1,10 @@
 /*
- * test_java_type_scope.c — Java on the declared-type step (slice B1).
+ * test_java_type_scope.c — Java on the declared-type step.
  *
  * One project is indexed with cbm_pipeline_run and the CALLS edges are read
  * back from the store. Every expected target below is what javac and java
- * decide for the same sources (the program is compiled and run in the status
- * file of the slice): each call prints the method it runs. Every callee has a
+ * decide for the same sources (javac 21 compiled the program and java ran
+ * it): each call prints the method it runs. Every callee has a
  * same-named method in decoy.Decoys, so a guess by name shows as an edge
  * there, and each "no edge" case has a positive partner in the fixture.
  *
@@ -1207,7 +1207,7 @@ static int jts_check_library_constructor(jts_index_t *ix) {
 
 /* Both routes draw the same engine edges for the fixture. Name-chain edges
  * are left out: their strategy and pick already differ between the routes on
- * main (route differences D5, D9). */
+ * main. */
 static char *jts_engine_edges(jts_index_t *ix) {
     const char *sql = "SELECT group_concat(x, char(10)) FROM (SELECT s.name || '|' || "
                       "coalesce(json_extract(e.properties,'$.callee'),'') || '|' || "

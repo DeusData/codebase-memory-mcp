@@ -775,7 +775,7 @@ TEST(type_scope_calling_file_scope_per_engine) {
     cbm_type_scope_file_end(f);
     ASSERT_NULL(cbm_pxc_file_scope(NULL, CBM_LANG_PYTHON, fr, "p.app", keys, vals, 1, NULL, NULL));
     ASSERT_NULL(cbm_pxc_file_scope(ctx, CBM_LANG_CPP, fr, "p.app", keys, vals, 1, NULL, NULL));
-    /* Java reads identities since B1 (its map comes from import rows, built in
+    /* Java reads identities (its map comes from import rows, built in
      * the scratch arena it is handed); Kotlin reads none yet. */
     ASSERT_NULL(cbm_pxc_file_scope(ctx, CBM_LANG_KOTLIN, fr, "p.app", keys, vals, 1, NULL, NULL));
     free(ctx);

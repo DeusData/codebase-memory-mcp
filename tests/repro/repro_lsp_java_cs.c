@@ -843,10 +843,10 @@ TEST(repro_lsp_cs_ctor_synthetic) {
  * Over2Base.log(String) and Over2Sub.log(String, Object...) binds
  * Over2Base.log. The engine chooses by name and argument count on the
  * receiver's class (the registry's lookup by arguments, shared), so it names
- * Over1B.f and Over2Sub.log (lsp_type_dispatch), as main does. Tried in round
- * 8 of B1: the inherited rule now gives no answer where a farther overload or
- * the argument count leaves the choice to the types (test_java_type_scope.c
- * shape 35); the receiver's own class keeps main's answer by ruling, since the
+ * Over1B.f and Over2Sub.log (lsp_type_dispatch), as main does. The inherited
+ * rule gives no answer where a farther overload or the argument count leaves
+ * the choice to the types (test_java_type_scope.c shape 35); the receiver's
+ * own class keeps main's answer, since the
  * fix is overload resolution by argument types, which the shared member walk
  * does not have. Each case asserts javac's answer: no edge to the nearer
  * method. */
