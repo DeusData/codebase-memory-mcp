@@ -4,7 +4,6 @@
 #include "lang_specs.h"
 
 #include <string.h>
-#include <ctype.h>
 
 typedef struct {
     CBMArena *arena;
@@ -353,285 +352,15 @@ bool cbm_cargo_parse_checked(CBMArena *arena, const char *src, int src_len, CBMC
     return !reader.failed;
 }
 
-/* ── Tiny tokenizer ──────────────────────────────────────────── */
-
-static int skip_ws_and_comment(const char* s, int len, int from) {
-    while (from < len) {
-        char c = s[from];
-        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { from++; continue; }
-        if (c == '#') {
-            while (from < len && s[from] != '\n') from++;
-            continue;
-        }
-        break;
-    }
-    return from;
-}
-
-static bool is_ident_char(char c) {
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-           (c >= '0' && c <= '9') || c == '_' || c == '-';
-}
-
-/* Parse a bare key (ident-like). Stores arena-allocated copy in *out. */
-static int parse_key(CBMArena* a, const char* s, int len, int from,
-    const char** out) {
-    int start = from;
-    if (from < len && s[from] == '"') {
-        from++;
-        start = from;
-        while (from < len && s[from] != '"') {
-            if (s[from] == '\\' && from + 1 < len) from += 2;
-            else from++;
-        }
-        *out = cbm_arena_strndup(a, s + start, (size_t)(from - start));
-        if (from < len && s[from] == '"') from++;
-        return from;
-    }
-    while (from < len && is_ident_char(s[from])) from++;
-    if (from > start) {
-        *out = cbm_arena_strndup(a, s + start, (size_t)(from - start));
-    }
-    return from;
-}
-
-/* Parse a string literal (single or double quoted). */
-static int parse_string(CBMArena* a, const char* s, int len, int from,
-    const char** out) {
-    if (from >= len) return from;
-    char q = s[from];
-    if (q != '"' && q != '\'') return from;
-    from++;
-    int start = from;
-    while (from < len && s[from] != q) {
-        if (s[from] == '\\' && from + 1 < len) from += 2;
-        else from++;
-    }
-    *out = cbm_arena_strndup(a, s + start, (size_t)(from - start));
-    if (from < len) from++;
-    return from;
-}
-
-/* Skip a value (used for keys we don't care about). Handles strings,
- * arrays, inline tables, bare values. */
-static int skip_value(const char* s, int len, int from) {
-    from = skip_ws_and_comment(s, len, from);
-    if (from >= len) return from;
-    char c = s[from];
-    if (c == '"' || c == '\'') {
-        from++;
-        while (from < len && s[from] != c) {
-            if (s[from] == '\\' && from + 1 < len) from += 2;
-            else from++;
-        }
-        if (from < len) from++;
-        return from;
-    }
-    if (c == '[' || c == '{') {
-        char open = c, close = (c == '[' ? ']' : '}');
-        int depth = 1;
-        from++;
-        while (from < len && depth > 0) {
-            char d = s[from];
-            if (d == '"' || d == '\'') {
-                from++;
-                while (from < len && s[from] != d) {
-                    if (s[from] == '\\' && from + 1 < len) from += 2;
-                    else from++;
-                }
-                if (from < len) from++;
-                continue;
-            }
-            if (d == open) depth++;
-            else if (d == close) depth--;
-            from++;
-        }
-        return from;
-    }
-    /* Bare value: skip to end of line. */
-    while (from < len && s[from] != '\n' && s[from] != '#') from++;
-    return from;
-}
-
-/* Parse `[section.path]` header — returns the section name as a flat
- * dotted string, e.g. "dependencies" or "workspace.dependencies". */
-static int parse_section(CBMArena* a, const char* s, int len, int from,
-    const char** out) {
-    if (from >= len || s[from] != '[') return from;
-    /* Skip leading `[` or `[[`. */
-    bool array_of_tables = false;
-    from++;
-    if (from < len && s[from] == '[') { array_of_tables = true; from++; }
-    int start = from;
-    while (from < len && s[from] != ']') from++;
-    *out = cbm_arena_strndup(a, s + start, (size_t)(from - start));
-    /* Consume closing `]` (or `]]`). */
-    if (from < len) from++;
-    if (array_of_tables && from < len && s[from] == ']') from++;
-    return from;
-}
-
-/* For the `[dependencies]` / `[dev-dependencies]` / `[workspace.dependencies]`
- * sections, parse `key = value` lines until the next section. The value
- * may be a string (the version) or an inline table. We capture both
- * shapes — only the key (crate name) and optional `path = "..."` field
- * matter for us. */
-static int parse_dep_entry(CBMArena* a, const char* s, int len, int from,
-    CBMCargoManifest* out) {
-    from = skip_ws_and_comment(s, len, from);
-    if (from >= len || s[from] == '[') return from;
-    const char* key = NULL;
-    from = parse_key(a, s, len, from, &key);
-    from = skip_ws_and_comment(s, len, from);
-    if (from < len && s[from] == '=') {
-        from++;
-        from = skip_ws_and_comment(s, len, from);
-    }
-    const char* path_val = NULL;
-    if (from < len && s[from] == '{') {
-        /* Inline table — scan for `path = "..."`. */
-        int depth = 1;
-        from++;
-        while (from < len && depth > 0) {
-            from = skip_ws_and_comment(s, len, from);
-            if (from >= len) break;
-            char c = s[from];
-            if (c == '}') { depth--; from++; continue; }
-            if (c == ',') { from++; continue; }
-            /* sub-key */
-            const char* sub_key = NULL;
-            from = parse_key(a, s, len, from, &sub_key);
-            from = skip_ws_and_comment(s, len, from);
-            if (from < len && s[from] == '=') {
-                from++;
-                from = skip_ws_and_comment(s, len, from);
-            }
-            if (sub_key && strcmp(sub_key, "path") == 0) {
-                from = parse_string(a, s, len, from, &path_val);
-            } else {
-                from = skip_value(s, len, from);
-            }
-        }
-    } else {
-        from = skip_value(s, len, from);
-    }
-    if (key && out->dep_count < CBM_CARGO_MAX_DEPS) {
-        out->deps[out->dep_count].name = key;
-        out->deps[out->dep_count].path = path_val;
-        out->dep_count++;
-    }
-    return from;
-}
-
-/* ── Section dispatcher ──────────────────────────────────────── */
-
-static int parse_package_kv(CBMArena* a, const char* s, int len, int from,
-    CBMCargoManifest* out) {
-    from = skip_ws_and_comment(s, len, from);
-    if (from >= len || s[from] == '[') return from;
-    const char* key = NULL;
-    from = parse_key(a, s, len, from, &key);
-    from = skip_ws_and_comment(s, len, from);
-    if (from < len && s[from] == '=') {
-        from++;
-        from = skip_ws_and_comment(s, len, from);
-    }
-    if (key && strcmp(key, "name") == 0) {
-        from = parse_string(a, s, len, from, &out->package_name);
-    } else if (key && strcmp(key, "version") == 0) {
-        from = parse_string(a, s, len, from, &out->package_version);
-    } else {
-        from = skip_value(s, len, from);
-    }
-    return from;
-}
-
-static int parse_workspace_kv(CBMArena* a, const char* s, int len, int from,
-    CBMCargoManifest* out) {
-    from = skip_ws_and_comment(s, len, from);
-    if (from >= len || s[from] == '[') return from;
-    out->is_workspace_root = true;
-    const char* key = NULL;
-    from = parse_key(a, s, len, from, &key);
-    from = skip_ws_and_comment(s, len, from);
-    if (from < len && s[from] == '=') {
-        from++;
-        from = skip_ws_and_comment(s, len, from);
-    }
-    if (key && strcmp(key, "members") == 0 && from < len && s[from] == '[') {
-        from++;
-        while (from < len && s[from] != ']') {
-            from = skip_ws_and_comment(s, len, from);
-            if (from < len && (s[from] == '"' || s[from] == '\'')) {
-                const char* mem = NULL;
-                from = parse_string(a, s, len, from, &mem);
-                if (mem && out->member_count < CBM_CARGO_MAX_MEMBERS) {
-                    /* Derive a member NAME from the path's last segment. */
-                    const char* last = mem;
-                    for (const char* p = mem; *p; p++) {
-                        if (*p == '/') last = p + 1;
-                    }
-                    out->members[out->member_count].member_name = last;
-                    out->members[out->member_count].member_path = mem;
-                    out->member_count++;
-                }
-            }
-            from = skip_ws_and_comment(s, len, from);
-            if (from < len && s[from] == ',') from++;
-            from = skip_ws_and_comment(s, len, from);
-        }
-        if (from < len) from++;  /* consume `]` */
-    } else {
-        from = skip_value(s, len, from);
-    }
-    return from;
-}
-
-void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
-    CBMCargoManifest* out) {
-    if (!arena || !src || !out) return;
-    memset(out, 0, sizeof(*out));
-    if (src_len <= 0) src_len = (int)strlen(src);
-
-    int from = 0;
-    /* Default: pre-header content treated as [package]. */
-    const char* section = "package";
-
-    while (from < src_len) {
-        from = skip_ws_and_comment(src, src_len, from);
-        if (from >= src_len) break;
-        if (src[from] == '[') {
-            const char* hdr = NULL;
-            from = parse_section(arena, src, src_len, from, &hdr);
-            section = hdr ? hdr : "";
-            continue;
-        }
-        if (!section) {
-            from = skip_value(src, src_len, from);
-            continue;
-        }
-        if (strcmp(section, "package") == 0) {
-            from = parse_package_kv(arena, src, src_len, from, out);
-        } else if (strcmp(section, "workspace") == 0) {
-            from = parse_workspace_kv(arena, src, src_len, from, out);
-        } else if (strcmp(section, "dependencies") == 0 ||
-                   strcmp(section, "dev-dependencies") == 0 ||
-                   strcmp(section, "build-dependencies") == 0 ||
-                   strcmp(section, "workspace.dependencies") == 0) {
-            from = parse_dep_entry(arena, src, src_len, from, out);
-        } else {
-            /* Section we don't care about — skip the line. */
-            while (from < src_len && src[from] != '\n' && src[from] != '[') {
-                from++;
-            }
-        }
-    }
+void cbm_cargo_parse(CBMArena *arena, const char *src, int src_len, CBMCargoManifest *out) {
+    (void)cbm_cargo_parse_checked(arena, src, src_len, out);
 }
 
 bool cbm_cargo_is_known_dep(const CBMCargoManifest* m, const char* head) {
     if (!m || !head) return false;
     for (int i = 0; i < m->dep_count; i++) {
-        if (m->deps[i].name && strcmp(m->deps[i].name, head) == 0) {
+        if (!m->deps[i].workspace_catalog && m->deps[i].name &&
+            strcmp(m->deps[i].name, head) == 0) {
             return true;
         }
     }
@@ -654,6 +383,23 @@ const CBMCargoMember* cbm_cargo_find_member(const CBMCargoManifest* m,
         }
     }
     return NULL;
+}
+
+typedef struct CBMCargoGraph {
+    const char *project;
+    const CBMCargoCrate *crates;
+    int count;
+    int **local_deps;
+    unsigned char *reachable;
+    size_t stride;
+} CBMCargoGraph;
+
+static bool cargo_reached(const unsigned char *row, int index) {
+    return (row[index / 8] & (1U << (index % 8))) != 0;
+}
+
+static void cargo_mark_reached(unsigned char *row, int index) {
+    row[index / 8] |= (unsigned char)(1U << (index % 8));
 }
 
 /* Normalize a Cargo path lexically. Paths name only indexed manifests and
@@ -695,4 +441,172 @@ const char *cbm_cargo_resolve_relative(CBMArena *arena, const char *directory,
     }
     *write = '\0';
     return joined;
+}
+
+static bool cargo_prefix(const char *text, const char *prefix, char separator) {
+    if (!text || !prefix) {
+        return false;
+    }
+    size_t length = strlen(prefix);
+    return !length || (strncmp(text, prefix, length) == 0 &&
+                       (text[length] == separator || !text[length]));
+}
+
+static int cargo_crate_for_directory(const CBMCargoGraph *graph, const char *directory) {
+    for (int i = 0; directory && i < graph->count; i++) {
+        if (strcmp(graph->crates[i].directory, directory) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static const CBMCargoCrate *cargo_workspace(CBMArena *arena, const CBMCargoGraph *graph,
+                                            const CBMCargoCrate *crate) {
+    if (crate->manifest->package_workspace) {
+        const char *directory = cbm_cargo_resolve_relative(arena, crate->directory,
+                                                           crate->manifest->package_workspace);
+        int index = cargo_crate_for_directory(graph, directory);
+        return index >= 0 && graph->crates[index].manifest->is_workspace_root
+                   ? &graph->crates[index]
+                   : NULL;
+    }
+    const CBMCargoCrate *closest = NULL;
+    for (int i = 0; i < graph->count; i++) {
+        const CBMCargoCrate *candidate = &graph->crates[i];
+        if (candidate->manifest->is_workspace_root &&
+            cargo_prefix(crate->directory, candidate->directory, '/') &&
+            (!closest || strlen(candidate->directory) > strlen(closest->directory))) {
+            closest = candidate;
+        }
+    }
+    return closest;
+}
+
+static const CBMCargoDep *cargo_inherited_dependency(const CBMCargoCrate *workspace,
+                                                    const char *name) {
+    for (int i = 0; workspace && i < workspace->manifest->dep_count; i++) {
+        const CBMCargoDep *dep = &workspace->manifest->deps[i];
+        if (dep->workspace_catalog && strcmp(dep->name, name) == 0) {
+            return dep;
+        }
+    }
+    return NULL;
+}
+
+bool cbm_cargo_build_graph(CBMArena *arena, CBMCargoManifest *root, const char *project,
+                           const CBMCargoCrate *crates, int count) {
+    if (!arena || !root || root->parse_failed || !project || !crates || count <= 0) {
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        if (!crates[i].manifest || crates[i].manifest->parse_failed) {
+            return false;
+        }
+    }
+    size_t stride = ((size_t)count + 7U) / 8U;
+    if ((size_t)count > SIZE_MAX / stride || (size_t)count > SIZE_MAX / sizeof(int *)) {
+        return false;
+    }
+    CBMCargoGraph *graph = cbm_arena_alloc(arena, sizeof(*graph));
+    int **local_deps = cbm_arena_alloc(arena, (size_t)count * sizeof(*local_deps));
+    int *queue = cbm_arena_alloc(arena, (size_t)count * sizeof(*queue));
+    size_t reach_size = (size_t)count * stride;
+    unsigned char *reachable = cbm_arena_alloc(arena, reach_size);
+    if (!graph || !local_deps || !queue || !reachable) {
+        return false;
+    }
+    *graph = (CBMCargoGraph){project, crates, count, local_deps, reachable, stride};
+    memset(reachable, 0, reach_size);
+    for (int i = 0; i < count; i++) {
+        const CBMCargoCrate *crate = &crates[i];
+        const CBMCargoManifest *manifest = crate->manifest;
+        local_deps[i] = NULL;
+        if (!manifest->package_name || !manifest->dep_count) {
+            continue;
+        }
+        local_deps[i] = cbm_arena_alloc(arena, (size_t)manifest->dep_count * sizeof(int));
+        if (!local_deps[i]) {
+            return false;
+        }
+        const CBMCargoCrate *workspace = cargo_workspace(arena, graph, crate);
+        for (int d = 0; d < manifest->dep_count; d++) {
+            const CBMCargoDep *dep = &manifest->deps[d];
+            const CBMCargoDep *declared =
+                dep->inherited ? cargo_inherited_dependency(workspace, dep->name) : dep;
+            local_deps[i][d] = -1;
+            if (dep->workspace_catalog || !declared) {
+                continue;
+            }
+            const char *requested = declared->package_name ? declared->package_name : declared->name;
+            if (!requested[0] ||
+                (dep->inherited && dep->package_name && strcmp(dep->package_name, requested) != 0)) {
+                continue;
+            }
+            const CBMCargoCrate *base = dep->inherited ? workspace : crate;
+            const char *dir = cbm_cargo_resolve_relative(arena, base->directory, declared->path);
+            int target = cargo_crate_for_directory(graph, dir);
+            const char *actual = target >= 0 ? crates[target].manifest->package_name : NULL;
+            if (actual && strcmp(actual, requested) == 0) {
+                local_deps[i][d] = target;
+            }
+        }
+    }
+    /* Keep the closure immutable: resolution workers only consult it. A queue
+     * visits each reachable crate once, including in a dependency cycle. */
+    for (int source = 0; source < count; source++) {
+        unsigned char *row = reachable + (size_t)source * stride;
+        int queued = 1;
+        cargo_mark_reached(row, source);
+        queue[0] = source;
+        for (int q = 0; q < queued; q++) {
+            int current = queue[q];
+            for (int d = 0; local_deps[current] && d < crates[current].manifest->dep_count; d++) {
+                int target = local_deps[current][d];
+                if (target >= 0 && !cargo_reached(row, target)) {
+                    cargo_mark_reached(row, target);
+                    queue[queued++] = target;
+                }
+            }
+        }
+    }
+    root->graph = graph;
+    return true;
+}
+
+bool cbm_cargo_project_qn(const CBMCargoManifest *manifest, const char *qn) {
+    return manifest && manifest->graph && cargo_prefix(qn, manifest->graph->project, '.');
+}
+
+const CBMCargoCrate *cbm_cargo_crate_for_qn(const CBMCargoManifest *manifest, const char *qn) {
+    const CBMCargoGraph *graph = manifest ? manifest->graph : NULL;
+    const CBMCargoCrate *closest = NULL;
+    for (int i = 0; graph && i < graph->count; i++) {
+        const CBMCargoCrate *crate = &graph->crates[i];
+        if (crate->manifest->package_name && cargo_prefix(qn, crate->qn, '.') &&
+            (!closest || strlen(crate->qn) > strlen(closest->qn))) {
+            closest = crate;
+        }
+    }
+    return closest;
+}
+
+bool cbm_cargo_reachable_from(const CBMCargoManifest *manifest, const CBMCargoCrate *caller,
+                              const char *target_qn) {
+    if (!cbm_cargo_project_qn(manifest, target_qn)) {
+        return true;
+    }
+    const CBMCargoCrate *target = cbm_cargo_crate_for_qn(manifest, target_qn);
+    if (!caller || !target) {
+        return false;
+    }
+    const CBMCargoGraph *graph = manifest->graph;
+    size_t row = (size_t)(caller - graph->crates) * graph->stride;
+    return cargo_reached(graph->reachable + row, (int)(target - graph->crates));
+}
+
+bool cbm_cargo_qn_reachable(const CBMCargoManifest *manifest, const char *caller_qn,
+                            const char *target_qn) {
+    return cbm_cargo_reachable_from(manifest, cbm_cargo_crate_for_qn(manifest, caller_qn),
+                                    target_qn);
 }

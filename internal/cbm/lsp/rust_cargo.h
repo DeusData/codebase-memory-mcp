@@ -48,7 +48,16 @@ typedef struct CBMCargoManifest {
 
     CBMCargoMember members[CBM_CARGO_MAX_MEMBERS];
     int member_count;
+
+    const struct CBMCargoGraph *graph; /* populated once by the indexing pipeline */
 } CBMCargoManifest;
+
+typedef struct CBMCargoCrate {
+    const char *directory; /* canonical repository-relative manifest directory */
+    const char *qn;        /* project QN for the manifest directory */
+    const char *source_qn; /* QN prefix for Rust's crate-root paths */
+    const CBMCargoManifest *manifest;
+} CBMCargoCrate;
 
 /* Parse a Cargo.toml-formatted string. The output strings are
  * arena-allocated (so the caller doesn't need to keep `src` alive). */
@@ -67,7 +76,17 @@ bool cbm_cargo_is_known_dep(const CBMCargoManifest* m, const char* head);
 const CBMCargoMember* cbm_cargo_find_member(const CBMCargoManifest* m,
     const char* name);
 
+/* The input manifests already come from inside the indexed tree. Dependency
+ * paths select a manifest in this array without opening arbitrary files. */
+bool cbm_cargo_build_graph(CBMArena *arena, CBMCargoManifest *root, const char *project,
+                           const CBMCargoCrate *crates, int count);
 const char *cbm_cargo_resolve_relative(CBMArena *arena, const char *directory,
                                        const char *path);
+const CBMCargoCrate *cbm_cargo_crate_for_qn(const CBMCargoManifest *manifest, const char *qn);
+bool cbm_cargo_project_qn(const CBMCargoManifest *manifest, const char *qn);
+bool cbm_cargo_reachable_from(const CBMCargoManifest *manifest, const CBMCargoCrate *caller,
+                              const char *target_qn);
+bool cbm_cargo_qn_reachable(const CBMCargoManifest *manifest, const char *caller_qn,
+                            const char *target_qn);
 
 #endif /* CBM_LSP_RUST_CARGO_H */
