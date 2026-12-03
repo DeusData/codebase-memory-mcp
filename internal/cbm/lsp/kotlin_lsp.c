@@ -3394,6 +3394,214 @@ static const CBMType *kt_eval_navigation_expression_type(KotlinLSPContext *ctx, 
     return kt_eval_navigation_expression_type_at(ctx, node, node);
 }
 
+enum { KT_CHAIN_MAX = 32 };
+
+static bool kt_is_name(TSNode node) {
+    return kt_node_is(node, "identifier") || kt_node_is(node, "simple_identifier");
+}
+
+/* The names of the plain-name chain `node` spells (`a`, `a.b`, `a.b.c`), last
+ * first: names[n - 1] is the head. Their count, or 0 when `node` is anything
+ * else or longer than KT_CHAIN_MAX. */
+static int kt_chain_names(TSNode node, TSNode *names) {
+    int n = 0;
+    while (n < KT_CHAIN_MAX) {
+        if (kt_is_name(node)) {
+            names[n++] = node;
+            return n;
+        }
+        if (!kt_node_is(node, "navigation_expression") || ts_node_named_child_count(node) != 2) {
+            return 0;
+        }
+        TSNode member = kt_nav_member_node(node);
+        if (!kt_is_name(member)) {
+            return 0;
+        }
+        names[n++] = member;
+        node = ts_node_named_child(node, 0);
+    }
+    return 0;
+}
+
+/* `names` (kt_chain_names order) joined by '.', in `arena`. */
+static char *kt_chain_dotted(CBMArena *arena, const char *source, const TSNode *names, int n) {
+    size_t len = 0;
+    for (int i = 0; i < n; i++) {
+        len += (size_t)(ts_node_end_byte(names[i]) - ts_node_start_byte(names[i])) + 1;
+    }
+    char *out = (char *)cbm_arena_alloc(arena, len + 1);
+    if (!out) {
+        return NULL;
+    }
+    size_t at = 0;
+    for (int i = n - 1; i >= 0; i--) {
+        uint32_t s = ts_node_start_byte(names[i]);
+        size_t w = (size_t)(ts_node_end_byte(names[i]) - s);
+        memcpy(out + at, source + s, w);
+        at += w;
+        if (i > 0) {
+            out[at++] = '.';
+        }
+    }
+    out[at] = '\0';
+    return out;
+}
+
+/* Whether `node` is a chain of plain names (`a`, `a.b`, `a.b.c`); its first
+ * name in *head. */
+static bool kt_name_chain(KotlinLSPContext *ctx, TSNode node, char **head) {
+    TSNode names[KT_CHAIN_MAX];
+    int n = kt_chain_names(node, names);
+    *head = n > 0 ? kt_node_text(ctx, names[n - 1]) : NULL;
+    return *head != NULL;
+}
+
+/* Whether `name` is bound in the calling file as anything but a package: a
+ * local, an import, a class the registry holds, or a member of the enclosing
+ * class. */
+static bool kt_name_bound(KotlinLSPContext *ctx, const char *name) {
+    if (cbm_scope_contains(ctx->current_scope, name)) {
+        return true;
+    }
+    for (int i = kt_import_first(ctx, name); i >= 0; i = kt_import_next(ctx, name, i)) {
+        if (ctx->import_locals[i] && strcmp(ctx->import_locals[i], name) == 0) {
+            return true;
+        }
+    }
+    const char *cls = kotlin_resolve_class_name(ctx, name);
+    if (cls && cbm_registry_lookup_type(ctx->registry, cls)) {
+        return true;
+    }
+    return ctx->enclosing_class_qn &&
+           (kotlin_lookup_method(ctx, ctx->enclosing_class_qn, name) ||
+            !cbm_type_is_unknown(kotlin_lookup_property_type(ctx, ctx->enclosing_class_qn, name)));
+}
+
+/* A class written fully qualified in an expression (`a.b.Foo(...)`,
+ * `a.b.Obj.f()`): the receiver `a.b` is a chain of plain names whose head the
+ * file binds to nothing but a package (kotlinc then reads it as one), and
+ * `<receiver>.<member>` names a registered class. Its QN, or NULL. */
+static const char *kt_qualified_class_ref(KotlinLSPContext *ctx, TSNode receiver_node,
+                                          const char *member_text) {
+    char *head = NULL;
+    if (!ctx->registry || !kt_name_chain(ctx, receiver_node, &head) || kt_name_bound(ctx, head)) {
+        return NULL;
+    }
+    char *recv = kt_node_text(ctx, receiver_node);
+    if (!recv) {
+        return NULL;
+    }
+    size_t at = 0;
+    for (size_t i = 0; recv[i]; i++) {
+        if (!isspace((unsigned char)recv[i])) {
+            recv[at++] = recv[i];
+        }
+    }
+    recv[at] = '\0';
+    char *qn = kt_join_dot(ctx->arena, recv, member_text);
+    return qn && cbm_registry_lookup_type(ctx->registry, qn) ? qn : NULL;
+}
+
+/* A user type's segments joined by '.' (`a.b.Foo<T>`: "a.b.Foo"), in
+ * `arena`; NULL for a one-segment type or more than KT_CHAIN_MAX. */
+static char *kt_user_type_dotted(CBMArena *arena, const char *source, TSNode ut) {
+    TSNode names[KT_CHAIN_MAX];
+    int n = 0;
+    uint32_t nc = ts_node_named_child_count(ut);
+    for (uint32_t i = nc; i > 0; i--) { /* last first, as kt_chain_names */
+        TSNode c = ts_node_named_child(ut, i - 1);
+        if (kt_node_is(c, "simple_user_type")) {
+            c = ts_node_named_child(c, 0);
+        }
+        if (ts_node_is_null(c) ||
+            (!kt_node_is(c, "type_identifier") && !kt_is_name(c))) {
+            continue;
+        }
+        if (n == KT_CHAIN_MAX) {
+            return NULL;
+        }
+        names[n++] = c;
+    }
+    return n >= 2 ? kt_chain_dotted(arena, source, names, n) : NULL;
+}
+
+extern const TSLanguage *tree_sitter_kotlin(void);
+
+TSTree *cbm_kotlin_parse(const char *source, int source_len) {
+    if (!source || source_len < 0) {
+        return NULL;
+    }
+    TSParser *parser = ts_parser_new();
+    if (!parser) {
+        return NULL;
+    }
+    ts_parser_set_language(parser, tree_sitter_kotlin());
+    TSTree *tree = cbm_parse_source(parser, source, (uint32_t)source_len, (TSParseOptions){0});
+    ts_parser_delete(parser);
+    return tree;
+}
+
+int cbm_kotlin_qualified_names(CBMArena *arena, const char *source, TSTree *tree,
+                               const char ***out) {
+    *out = NULL;
+    if (!arena || !source || !tree) {
+        return 0;
+    }
+    const char **names = NULL;
+    int count = 0;
+    int cap = 0;
+    TSTreeCursor cur = ts_tree_cursor_new(ts_tree_root_node(tree));
+    for (;;) {
+        TSNode n = ts_tree_cursor_current_node(&cur);
+        CBM_LSP_WORK(1);
+        bool skip = kt_node_is(n, "package_header") || kt_node_is(n, "import_list") ||
+                    kt_node_is(n, "import_header");
+        const char *text = NULL;
+        if (!skip && kt_node_is(n, "user_type")) {
+            text = kt_user_type_dotted(arena, source, n); /* its type arguments: below */
+        } else if (!skip && kt_node_is(n, "navigation_expression")) {
+            TSNode parts[KT_CHAIN_MAX];
+            int pn = kt_chain_names(n, parts);
+            if (pn >= 2) {
+                text = kt_chain_dotted(arena, source, parts, pn);
+                skip = true; /* the outermost chain; its inner ones are prefixes */
+            }
+        }
+        if (text) {
+            if (count == cap) {
+                int ncap = cap ? cap * 2 : 16;
+                const char **grown =
+                    (const char **)cbm_arena_alloc(arena, (size_t)ncap * sizeof(*grown));
+                if (!grown) {
+                    break;
+                }
+                if (count) {
+                    memcpy(grown, names, (size_t)count * sizeof(*grown));
+                }
+                names = grown;
+                cap = ncap;
+            }
+            names[count++] = text;
+        }
+        if (!skip && ts_tree_cursor_goto_first_child(&cur)) {
+            continue;
+        }
+        bool more = false;
+        do {
+            if (ts_tree_cursor_goto_next_sibling(&cur)) {
+                more = true;
+                break;
+            }
+        } while (ts_tree_cursor_goto_parent(&cur));
+        if (!more) {
+            break;
+        }
+    }
+    ts_tree_cursor_delete(&cur);
+    *out = names;
+    return count;
+}
+
 static const CBMType *kt_eval_navigation_expression_type_at(KotlinLSPContext *ctx, TSNode node,
                                                             TSNode site) {
     /* navigation_expression: <expr> ('.'|'?.'|'!!.') (simple_identifier | navigation_suffix) */
@@ -3450,6 +3658,20 @@ static const CBMType *kt_eval_navigation_expression_type_at(KotlinLSPContext *ct
     const CBMType *recv_type = kotlin_eval_expr_type(ctx, receiver_node);
     recv_type = kt_unwrap_nullable(recv_type);
     const char *recv_qn = kt_type_qn_of(recv_type);
+
+    /* `a.b.Foo(...)` / `a.b.Obj.f()`: a class written fully qualified. The
+     * call is its constructor call (as `Foo(...)` is, step 2 of
+     * kt_eval_constructor_or_func_call); the reference alone is the class,
+     * as a bare class name is. */
+    if (cbm_type_is_unknown(recv_type)) {
+        const char *cls = kt_qualified_class_ref(ctx, receiver_node, member_text);
+        if (cls) {
+            if (!ts_node_eq(site, node) && kt_node_is(site, "call_expression")) {
+                kt_emit_resolved_at(ctx, cls, "lsp_kt_constructor", KT_CONF_CONSTRUCTOR, site);
+            }
+            return cbm_type_named(ctx->arena, cls);
+        }
+    }
 
     /* Receiver might be a class reference itself — `Foo.bar()` where Foo is
      * a singleton object or an enum class with a companion. */

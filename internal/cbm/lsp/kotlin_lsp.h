@@ -249,6 +249,21 @@ void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source,
                                             int import_count, TSTree *cached_tree,
                                             CBMResolvedCallArray *out);
 
+/* The dotted names a Kotlin file writes outside its package and import
+ * headers: each user type of two or more segments (`a.b.Foo`, type arguments
+ * left out, those inside it listed too) and each outermost chain of two or
+ * more plain names in an expression (`a.b.Foo(...)`, `a.b.Obj.f()`), in
+ * source order, duplicates kept. A fully qualified name needs no import, so a
+ * file sees its target as it sees an import's: the cross run's view and its
+ * per-file filter read these as imported names (they bind no simple name).
+ * One walk of the tree. Returns the count; *out (in `arena`) the texts. */
+int cbm_kotlin_qualified_names(CBMArena *arena, const char *source, TSTree *tree,
+                               const char ***out);
+
+/* A Kotlin file's tree, as the cross run parses one when none is cached (the
+ * caller frees it with cbm_free_tree_ptr); NULL on failure. */
+TSTree *cbm_kotlin_parse(const char *source, int source_len);
+
 /* Register the curated Kotlin stdlib (kotlin.*, kotlin.collections.*, …)
  * into a registry. Implemented in lsp/generated/kotlin_stdlib_data.c. */
 void cbm_kotlin_stdlib_register(CBMTypeRegistry *reg, CBMArena *arena);

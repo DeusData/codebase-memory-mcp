@@ -5137,7 +5137,9 @@ static void extract_php_member_bases(CBMExtractCtx *ctx, CBMArena *a, TSNode nod
 
 /* Kotlin: supertypes live in `delegation_specifier` children.  Each holds
  * either a bare `user_type` (interface) or a `constructor_invocation` whose
- * `user_type` is the superclass.  Descend to the `type_identifier`. */
+ * `user_type` is the superclass.  The base is the user type as written, its
+ * type arguments stripped: `a.b.Base` and `Outer.Inner` keep every segment
+ * (the first `type_identifier` alone named `a` / `Outer`). */
 static const char **extract_kotlin_bases(CBMArena *a, TSNode node, const char *source) {
     const char *bases[MAX_BASES];
     int count = 0;
@@ -5155,12 +5157,7 @@ static const char **extract_kotlin_bases(CBMArena *a, TSNode node, const char *s
         if (ts_node_is_null(ut)) {
             continue;
         }
-        /* user_type → type_identifier (first child); strip generic args. */
-        TSNode ti = ut;
-        if (strcmp(ts_node_type(ut), "user_type") == 0 && ts_node_named_child_count(ut) > 0) {
-            ti = ts_node_named_child(ut, 0);
-        }
-        push_base_text(a, ti, source, bases, MAX_BASES_MINUS_1, &count);
+        push_base_text(a, ut, source, bases, MAX_BASES_MINUS_1, &count);
     }
     if (count == 0) {
         return NULL;
@@ -15777,7 +15774,8 @@ static void recover_kotlin_error_classes(CBMExtractCtx *ctx, TSNode err_node) {
                 continue;
             }
             /* delegation_specifier → user_type (directly or under
-             * constructor_invocation) → type_identifier; strip generic args. */
+             * constructor_invocation), every segment, type arguments stripped
+             * (extract_kotlin_bases). */
             TSNode ut = ts_node_named_child(sib, 0);
             if (!ts_node_is_null(ut) && strcmp(ts_node_type(ut), "constructor_invocation") == 0) {
                 ut = ts_node_named_child(ut, 0);
@@ -15785,11 +15783,7 @@ static void recover_kotlin_error_classes(CBMExtractCtx *ctx, TSNode err_node) {
             if (ts_node_is_null(ut)) {
                 continue;
             }
-            TSNode ti = ut;
-            if (strcmp(ts_node_type(ut), "user_type") == 0 && ts_node_named_child_count(ut) > 0) {
-                ti = ts_node_named_child(ut, 0);
-            }
-            push_base_text(a, ti, ctx->source, bases, MAX_BASES_MINUS_1, &bcount);
+            push_base_text(a, ut, ctx->source, bases, MAX_BASES_MINUS_1, &bcount);
         }
 
         CBMDefinition def;

@@ -3276,6 +3276,14 @@ typedef struct {
      * through cbm_pxc_file_scope(f->ctx, ...). */
     const cbm_pipeline_ctx_t *ctx;
     const cbm_pxc_packages_t *packages; /* CBMCrossLspRegistries.packages */
+    /* Kotlin: the names the file writes fully qualified
+     * (cbm_kotlin_qualified_names), visible to it as imports are; they bind
+     * no name. */
+    const char **qualified;
+    int qualified_count;
+    /* Kotlin: the tree the walk reads (the cached one, or the one the
+     * dispatch parsed once to read the qualified names). */
+    TSTree *tree;
 } pxc_file_t;
 
 /* One walk: where it resolves (`reg`, the per-file overlay chained to the
@@ -3775,7 +3783,7 @@ static bool pxc_kotlin_run_registry(const pxc_file_t *f, pxc_walk_t *w);
 static bool pxc_kotlin_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_kotlin_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
                              w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
-                             f->result->cached_tree, w->out);
+                             f->tree ? f->tree : f->result->cached_tree, w->out);
     return true;
 }
 
@@ -4290,6 +4298,9 @@ void cbm_pxc_dispatch_file(CBMLanguage lang, CBMFileResult *result, const char *
                                             rust_shared_get, rust_shared_ctx, NULL);
 }
 
+static int pxc_kotlin_qualified_entries(const CBMModuleDefIndex *idx, const char **names, int n,
+                                        CBMArena *scratch);
+
 void cbm_pxc_dispatch_file_with_php_bindings(
     CBMLanguage lang, CBMFileResult *result, const char *source, int source_len, const char *rel,
     const char *def_module, const CBMCrossLspRegistries *cross_registries,
@@ -4322,9 +4333,56 @@ void cbm_pxc_dispatch_file_with_php_bindings(
                     .all_def_count = all_def_count,
                     .ctx = cross_registries ? cross_registries->ctx : NULL,
                     .packages = cross_registries ? cross_registries->packages : NULL};
+    /* Kotlin: a fully qualified name needs no import; its target is visible
+     * as an import's is, on both the shared registry's view and the per-file
+     * filter (visibility only: the engine still gets the import rows). */
+    CBMArena qualified_arena;
+    memset(&qualified_arena, 0, sizeof(qualified_arena));
+    bool qualified_live = lang == CBM_LANG_KOTLIN && module_def_index;
+    bool owns_tree = false;
+    const char **filter_qns = imp_vals;
+    int filter_count = imp_count;
+    if (qualified_live) {
+        cbm_arena_init(&qualified_arena);
+        /* One parse either way: a tree parsed here is the walk's too. */
+        f.tree = result->cached_tree;
+        if (!f.tree) {
+            f.tree = cbm_kotlin_parse(source, source_len);
+            owns_tree = f.tree != NULL;
+        }
+        f.qualified_count = 0;
+        if (f.tree) {
+            f.qualified_count =
+                cbm_kotlin_qualified_names(&qualified_arena, source, f.tree, &f.qualified);
+        }
+        f.qualified_count = pxc_kotlin_qualified_entries(module_def_index, f.qualified,
+                                                         f.qualified_count, &qualified_arena);
+        int base = imp_count > 0 ? imp_count : 0;
+        const char **joined = NULL;
+        if (f.qualified_count > 0) {
+            size_t bytes = (size_t)(base + f.qualified_count) * sizeof(*joined);
+            joined = (const char **)cbm_arena_alloc(&qualified_arena, bytes);
+        }
+        if (joined) {
+            for (int i = 0; i < base; i++) {
+                joined[i] = imp_vals[i];
+            }
+            for (int i = 0; i < f.qualified_count; i++) {
+                joined[base + i] = f.qualified[i];
+            }
+            filter_qns = joined;
+            filter_count = base + f.qualified_count;
+        }
+    }
     CBMTypeRegistry *prebuilt = cbm_pxc_registry_for_lang(cross_registries, lang);
     if (prebuilt && e && e->run_with_registry) {
         pxc_walk_registry(e, &f, prebuilt, true);
+        if (qualified_live) {
+            cbm_arena_destroy(&qualified_arena);
+        }
+        if (owns_tree) {
+            cbm_free_tree_ptr(f.tree);
+        }
         return;
     }
     /* Fallback: gopls per-file filter + per-file registry build. An engine
@@ -4338,8 +4396,8 @@ void cbm_pxc_dispatch_file_with_php_bindings(
         int filtered_count = 0;
         bool filter_succeeded = false;
         filtered = cbm_pxc_filter_defs_for_file(module_def_index, all_defs, lang,
-                                                result->namespace_name, def_module, imp_vals,
-                                                imp_count, &filtered_count, &filter_succeeded);
+                                                result->namespace_name, def_module, filter_qns,
+                                                filter_count, &filtered_count, &filter_succeeded);
         if (filter_succeeded) {
             file_defs = filtered;
             file_def_count = filtered_count;
@@ -4364,6 +4422,12 @@ void cbm_pxc_dispatch_file_with_php_bindings(
         pxc_walk_defs(e, &f, file_defs, file_def_count);
     }
     free(filtered);
+    if (qualified_live) {
+        cbm_arena_destroy(&qualified_arena);
+    }
+    if (owns_tree) {
+        cbm_free_tree_ptr(f.tree);
+    }
 }
 
 /* Parse the project's root Cargo.toml (if present) into `out_m`, using
@@ -5395,6 +5459,37 @@ static const pxc_module_entry_t *pxc_kt_import_entry(const CBMModuleDefIndex *id
     return NULL;
 }
 
+/* `names` cut to one name per entry they select (pxc_kt_import_entry), in
+ * order, names selecting none dropped: a file that writes one package fully
+ * qualified many times marks its entry once. The kept count. Should the set
+ * run out of memory, the names from there on stay as they are (more work, the
+ * same view). */
+static int pxc_kotlin_qualified_entries(const CBMModuleDefIndex *idx, const char **names, int n,
+                                        CBMArena *scratch) {
+    if (!idx || !idx->ht || !names || n <= 0) {
+        return 0;
+    }
+    pxc_entry_map_t seen;
+    memset(&seen, 0, sizeof(seen));
+    int kept = 0;
+    int i = 0;
+    for (; i < n; i++) {
+        const pxc_module_entry_t *e = pxc_kt_import_entry(idx, names[i], scratch);
+        if (!e || pxc_entry_map_has(&seen, e)) {
+            continue;
+        }
+        if (!pxc_entry_map_put(&seen, e, NULL, false)) {
+            break;
+        }
+        names[kept++] = names[i];
+    }
+    for (; i < n; i++) {
+        names[kept++] = names[i];
+    }
+    pxc_entry_map_free(&seen);
+    return kept;
+}
+
 typedef struct {
     const CBMModuleDefIndex *idx;
     const CBMLSPDef *all_defs;
@@ -5445,8 +5540,11 @@ static bool pxc_kotlin_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     CBMRegistryVisibility vis = {.visible = pxc_kt_view_visible, .ud = &view};
     const CBMRegistryVisibility *visp = NULL;
     const CBMModuleDefIndex *idx = f->module_def_index;
+    pxc_entry_map_t seen;
+    memset(&seen, 0, sizeof(seen));
     if (idx && idx->ht && f->all_defs) {
-        int k = f->imp_count > 0 ? f->imp_count : 0;
+        int k_imports = f->imp_count > 0 ? f->imp_count : 0;
+        int k = k_imports + (f->qualified_count > 0 ? f->qualified_count : 0);
         view.idx = idx;
         view.all_defs = f->all_defs;
         if (f->module_qn) {
@@ -5463,12 +5561,25 @@ static bool pxc_kotlin_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
         if (!view.imports || !view.reach) {
             return false; /* no view, no answer: never the whole registry */
         }
+        /* The imports' entries, then those of the names written fully
+         * qualified, each entry once (a set, so a file naming one package many
+         * times keeps one entry). */
         for (int i = 0; i < k; i++) {
-            const pxc_module_entry_t *e =
-                f->imp_vals ? pxc_kt_import_entry(idx, f->imp_vals[i], w->scratch) : NULL;
-            if (e) {
-                view.imports[view.import_count++] = e;
+            const char *qn = NULL;
+            if (i < k_imports) {
+                qn = f->imp_vals ? f->imp_vals[i] : NULL;
+            } else {
+                qn = f->qualified[i - k_imports];
             }
+            const pxc_module_entry_t *e = qn ? pxc_kt_import_entry(idx, qn, w->scratch) : NULL;
+            if (!e || pxc_entry_map_has(&seen, e)) {
+                continue;
+            }
+            if (!pxc_entry_map_put(&seen, e, NULL, false)) {
+                pxc_entry_map_free(&seen);
+                return false; /* no view, no answer: never the whole registry */
+            }
+            view.imports[view.import_count++] = e;
         }
         const pxc_module_entry_t *seeds[2] = {view.own, view.package};
         for (int i = 0; i < 2; i++) {
@@ -5485,9 +5596,11 @@ static bool pxc_kotlin_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
         }
         visp = &vis;
     }
+    TSTree *tree = f->tree ? f->tree : f->result->cached_tree;
     cbm_run_kotlin_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn,
                                            w->reg, w->shared, visp, f->imp_keys, f->imp_vals,
-                                           f->imp_count, f->result->cached_tree, w->out);
+                                           f->imp_count, tree, w->out);
+    pxc_entry_map_free(&seen);
     return true;
 }
 

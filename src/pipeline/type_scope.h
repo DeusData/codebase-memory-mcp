@@ -128,6 +128,13 @@ typedef struct {
      * shapes; test_java_type_scope.c 37, 38, test_kotlin_type_scope.c 11).
      * Without it a definition of any label declares the name. */
     bool types_own_namespace;
+    /* A fully qualified name needs no import (Kotlin): a dotted spelling
+     * whose head no binding of the file names is read as `<package>.<Name>`
+     * through the run's package table, the one split whose package declares
+     * the rest (kotlinc reads such a head as a package;
+     * test_kotlin_type_scope.c 12). Without it such a spelling has no
+     * identity. */
+    bool qualified_names;
     /* Type parameters (Java): a bare name the file declares as a type
      * parameter of a class, interface, method or constructor
      * (CBMDefTypeFacts.type_params) gets no identity anywhere in the file;

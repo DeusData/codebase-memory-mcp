@@ -107,6 +107,7 @@ static const cbm_type_scope_lang_t type_scope_langs[] = {
      .implicit_external = NULL,
      .nested_types = true,
      .types_own_namespace = true, /* kotlinc: test_kotlin_type_scope.c 11 */
+     .qualified_names = true,     /* kotlinc: test_kotlin_type_scope.c 12 */
      .type_params_shadow = true,  /* `class Box<Item>`, `fun <Item> f()` */
      .return_types = true,
      .param_types = true,
@@ -607,6 +608,47 @@ static const char *type_scope_via_open(cbm_type_scope_file_t *f, const char *dot
     return found;
 }
 
+/* qualified_names: `a.b.Foo` (len bytes) whose head the file binds to
+ * nothing (no import, the own module, an open package: the caller tried
+ * those), read as `<package>.<rest>` at each '.' after the head: the one
+ * split whose package declares the rest, or none when two splits or two
+ * modules do. */
+static const char *type_scope_via_packages(cbm_type_scope_file_t *f, const char *dotted, size_t len,
+                                           size_t head_len) {
+    if (head_len >= len || !f->scope.open_package) {
+        return NULL;
+    }
+    const char *mod = f->scope.module_qn;
+    int scope_len = (int)f->scope_len;
+    const char *head_qn =
+        cbm_arena_sprintf(&f->keys, "%.*s.%.*s", scope_len, mod, (int)head_len, dotted);
+    TYPE_SCOPE_WORK(1);
+    if (!head_qn || cbm_registry_exists(f->scope.reg, head_qn)) {
+        return NULL;
+    }
+    const char *found = NULL;
+    for (size_t at = head_len; at < len; at++) {
+        if (dotted[at] != '.') {
+            continue;
+        }
+        char *package = cbm_arena_strndup(&f->keys, dotted, at);
+        TYPE_SCOPE_WORK(1);
+        bool two = false;
+        const char *qn = package ? f->scope.open_package(f->scope.open_package_ud, package,
+                                                         dotted + at + 1, &two)
+                                 : NULL;
+        if (two) {
+            return NULL;
+        }
+        const char *hit = qn ? type_scope_target(f, qn) : NULL;
+        if (hit && found && strcmp(hit, found) != 0) {
+            return NULL;
+        }
+        found = hit ? hit : found;
+    }
+    return found;
+}
+
 /* CBM_TYPE_SCOPE_INCLUDE_CLOSURE: the head through the caller's include
  * closure, the rest named inside it. */
 static const char *type_scope_via_visible(cbm_type_scope_file_t *f, const char *dotted,
@@ -836,6 +878,9 @@ const char *cbm_type_scope_resolve(cbm_type_scope_file_t *f, const char *spellin
         result = own;
         if (!result && (f->open_count > 0 || f->lang->implicit_external)) {
             result = type_scope_via_open(f, dotted, head_len);
+        }
+        if (!result && f->lang->qualified_names) {
+            result = type_scope_via_packages(f, dotted, dotted_len, head_len);
         }
     }
     cbm_ht_set(f->memo, key, result ? (void *)result : TYPE_SCOPE_MISS);

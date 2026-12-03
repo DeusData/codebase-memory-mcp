@@ -1190,6 +1190,39 @@ TEST(kotlin_parameter_types) {
     PASS();
 }
 
+/* kotlinc 2.2.20 (javap): `public final class rt.Sub extends a.b.Base
+ * implements rt.Outer$Inner, rt.Iface<java.lang.String>`. A supertype keeps
+ * every segment as written, its type arguments stripped (the first segment
+ * alone was `a` / `Outer`). */
+static const char KT_SUPER_SHAPES[] =
+    "package rt\n\n"
+    "class Outer {\n    interface Inner\n}\n\n"
+    "interface Iface<T>\n\n"
+    "class Sub : a.b.Base(), Outer.Inner, Iface<String>\n";
+
+TEST(kotlin_qualified_supertypes) {
+    CBMFileResult *r = extract(KT_SUPER_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Supers.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *d = kt_def_named(r, "Sub");
+    static const char *const want[] = {"a.b.Base", "Outer.Inner", "Iface"};
+    int ok = d && d->base_classes;
+    for (int i = 0; ok && i < 3; i++) {
+        ok = d->base_classes[i] && strcmp(d->base_classes[i], want[i]) == 0;
+    }
+    ok = ok && !d->base_classes[3];
+    if (!ok) {
+        printf("\n  Sub's bases:");
+        for (int i = 0; d && d->base_classes && d->base_classes[i]; i++) {
+            printf(" %s", d->base_classes[i]);
+        }
+        printf("\n");
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(kotlin_type_parameters) {
     CBMFileResult *r = extract(KT_RETURN_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Shapes.kt");
     ASSERT_NOT_NULL(r);
@@ -17652,6 +17685,7 @@ SUITE(extraction) {
     RUN_TEST(java_qualified_type_list_bases);
     RUN_TEST(kotlin_declared_return_types);
     RUN_TEST(kotlin_parameter_types);
+    RUN_TEST(kotlin_qualified_supertypes);
     RUN_TEST(kotlin_type_parameters);
     RUN_TEST(python_class_base_extracted_bare);
     RUN_TEST(php_class);

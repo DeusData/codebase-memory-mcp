@@ -131,6 +131,40 @@ static const KtsFile KTS_FILES[] = {
      "    fun copyCfg(): Cfg = Cfg(n)\n\n    fun cfgName(): String = \"sn.Cfg.cfgName\"\n}\n"},
     {"src/main/kotlin/sn/u/Use.kt",
      "package sn.u\n\nimport sn.Cfg\n\nfun useCfg(c: Cfg): String = c.copyCfg().cfgName()\n"},
+    /* 12: classes written fully qualified, no import: a supertype (package
+     * q12.s), a constructor call and an object (package q12.u, where no
+     * definition's type reaches q12.a). Each calling package declares twins
+     * whose methods return another class, so a twin's pick shows on the next
+     * call; partners: the same three imported, in a package without twins
+     * (kotlinc 2.2.20: all six print q12.a.Lid12.lid12). The supertype has a
+     * package of its own because in one package with the other two its
+     * identity (q12.a.Base12) shows q12.a to every file of that package, and
+     * the constructor call and the object passed with the fully qualified
+     * names left out of the view. */
+    {"src/main/kotlin/q12/a/Types12.kt",
+     "package q12.a\n\nclass Lid12 {\n    fun lid12(): String = \"q12.a.Lid12.lid12\"\n}\n\n"
+     "class Crate12 {\n    fun open12(): Lid12 = Lid12()\n}\n\n"
+     "open class Base12 {\n    fun base12(): Lid12 = Lid12()\n}\n\n"
+     "object Reg12 {\n    fun reg12(): Lid12 = Lid12()\n}\n"},
+    {"src/main/kotlin/q12/s/Twins12s.kt",
+     "package q12.s\n\nclass Cap12s {\n    fun cap12s(): String = \"q12.s.Cap12s.cap12s\"\n}\n\n"
+     "open class Base12 {\n    fun base12(): Cap12s = Cap12s()\n}\n"},
+    {"src/main/kotlin/q12/s/Sub12.kt", "package q12.s\n\nclass Sub12 : q12.a.Base12()\n"},
+    {"src/main/kotlin/q12/s/Use12s.kt",
+     "package q12.s\n\nfun superUse12(): String = Sub12().base12().lid12()\n"},
+    {"src/main/kotlin/q12/u/Twins12.kt",
+     "package q12.u\n\nclass Cap12 {\n    fun cap12(): String = \"q12.u.Cap12.cap12\"\n}\n\n"
+     "class Crate12 {\n    fun open12(): Cap12 = Cap12()\n}\n\n"
+     "object Reg12 {\n    fun reg12(): Cap12 = Cap12()\n}\n"},
+    {"src/main/kotlin/q12/u/Use12.kt",
+     "package q12.u\n\nfun ctorUse12(): String = q12.a.Crate12().open12().lid12()\n\n"
+     "fun objUse12(): String = q12.a.Reg12.reg12().lid12()\n"},
+    {"src/main/kotlin/q12/p/Plain12.kt",
+     "package q12.p\n\nimport q12.a.Base12\nimport q12.a.Crate12\nimport q12.a.Reg12\n\n"
+     "class SubP12 : Base12()\n\n"
+     "fun superPlain12(): String = SubP12().base12().lid12()\n\n"
+     "fun ctorPlain12(): String = Crate12().open12().lid12()\n\n"
+     "fun objPlain12(): String = Reg12.reg12().lid12()\n"},
 };
 
 typedef struct {
@@ -326,6 +360,22 @@ static int kts_check_own_name(KtsIndex *ix) {
     return kts_expect_engine(ix, "useCfg", "cfgName", "sn.Cfg.Cfg.cfgName");
 }
 
+/* 12: a fully qualified name needs no import: the supertype `q12.a.Base12`
+ * (its text, and its identity, which shows q12.a to q12.s), the constructor
+ * call `q12.a.Crate12()` and the object `q12.a.Reg12` (q12.a visible to the
+ * calling file because it names it) reach q12.a's classes, never the calling
+ * package's twins, so each next call binds q12.a.Lid12.lid12; the partners
+ * bind the same through imports. */
+static int kts_check_qualified(KtsIndex *ix) {
+    static const char *const callers[] = {"superUse12",   "ctorUse12",   "objUse12",
+                                           "superPlain12", "ctorPlain12", "objPlain12"};
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        ok &= kts_expect_engine(ix, callers[i], "lid12", "q12.a.Types12.Lid12.lid12");
+    }
+    return ok;
+}
+
 /* 6: a declared return type of the declaring file's own package. */
 static int kts_check_own_package_return(KtsIndex *ix) {
     return kts_expect_engine(ix, "g6", "t", "k21.s.Thing.Thing.t");
@@ -502,6 +552,7 @@ KTS_ROUTES(type_param, kts_check_type_param)
 KTS_ROUTES(imported_supertype, kts_check_imported_supertype)
 KTS_ROUTES(super_overload, kts_check_super_overload)
 KTS_ROUTES(own_name, kts_check_own_name)
+KTS_ROUTES(qualified, kts_check_qualified)
 
 /* ── The ordered-signature contract, end to end ──────────────────────── */
 
@@ -759,6 +810,8 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_super_overload_parallel);
     RUN_TEST(kotlin_type_scope_own_name_sequential);
     RUN_TEST(kotlin_type_scope_own_name_parallel);
+    RUN_TEST(kotlin_type_scope_qualified_sequential);
+    RUN_TEST(kotlin_type_scope_qualified_parallel);
     RUN_TEST(kotlin_type_scope_ordered_signature_sequential);
     RUN_TEST(kotlin_type_scope_ordered_signature_parallel);
     RUN_TEST(kotlin_type_scope_owner_properties_sequential);
