@@ -1349,6 +1349,7 @@ TEST(mcp_tools_list_latest_metadata) {
     ASSERT_NOT_NULL(strstr(json, "INHERITS"));
     ASSERT_NOT_NULL(strstr(json, "IMPLEMENTS"));
     ASSERT_NULL(strstr(json, "TOTAL degree across ALL edge types"));
+    ASSERT_NOT_NULL(strstr(json, "Keywords; [] ignored; else omit query."));
     free(json);
     PASS();
 }
@@ -3677,6 +3678,62 @@ TEST(tool_get_code_snippet_clips_whole_file_node) {
     PASS();
 }
 
+TEST(tool_get_code_snippet_pages_markdown_section_body) {
+    char repo[512];
+    snprintf(repo, sizeof(repo), "/tmp/cbm-mcp-section-XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(repo));
+    char path[512];
+    snprintf(path, sizeof(path), "%s/PRD.md", repo);
+    ASSERT_EQ(th_write_file(path, "# Qualification evidence\n"
+                                  "\n"
+                                  "The witness stored health.\n"
+                                  "## Run details\n"
+                                  "A second line of evidence.\n"
+                                  "# Planned replacement\n"
+                                  "Replacement prose.\n"),
+              0);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    char args[1024];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\",\"mode\":\"full\"}", repo);
+    char *response = cbm_mcp_handle_tool(srv, "index_repository", args);
+    ASSERT_NOT_NULL(response);
+    ASSERT(response_contains_json_fragment(response, "\"status\":\"indexed\""));
+    free(response);
+    char *project = cbm_project_name_from_path(repo);
+    ASSERT_NOT_NULL(project);
+
+    snprintf(args, sizeof(args),
+             "{\"project\":\"%s\",\"qualified_name\":\"%s.PRD.Qualification-evidence\","
+             "\"max_lines\":3,\"format\":\"json\"}",
+             project, project);
+    response = cbm_mcp_handle_tool(srv, "get_code_snippet", args);
+    ASSERT_NOT_NULL(response);
+    ASSERT(response_contains_json_fragment(response, "\"original_end_line\":5"));
+    ASSERT(response_contains_json_fragment(response, "\"next_start_line\":4"));
+    ASSERT_NOT_NULL(strstr(response, "The witness stored health."));
+    ASSERT_NULL(strstr(response, "Run details"));
+    free(response);
+
+    snprintf(args, sizeof(args),
+             "{\"project\":\"%s\",\"qualified_name\":\"%s.PRD.Qualification-evidence\","
+             "\"start_line\":4,\"max_lines\":3,\"format\":\"json\"}",
+             project, project);
+    response = cbm_mcp_handle_tool(srv, "get_code_snippet", args);
+    ASSERT_NOT_NULL(response);
+    ASSERT(response_contains_json_fragment(response, "\"start_line\":4"));
+    ASSERT(response_contains_json_fragment(response, "\"end_line\":5"));
+    ASSERT_NOT_NULL(strstr(response, "## Run details"));
+    ASSERT_NOT_NULL(strstr(response, "A second line of evidence."));
+    ASSERT_NULL(strstr(response, "Planned replacement"));
+    ASSERT_NULL(strstr(response, "next_start_line"));
+    free(response);
+    free(project);
+    cbm_mcp_server_free(srv);
+    th_rmtree(repo);
+    PASS();
+}
+
 TEST(tool_get_code_snippet_omits_over_budget_whole_line) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_snipwide_XXXXXX");
@@ -5203,7 +5260,7 @@ TEST(tool_search_graph_rejects_bm25_and_semantic_query_together) {
 
     char *tools = cbm_mcp_tools_list();
     ASSERT_NOT_NULL(tools);
-    ASSERT_NOT_NULL(strstr(tools, "[] ignored; otherwise omit query."));
+    ASSERT_NOT_NULL(strstr(tools, "Keywords; [] ignored; else omit query."));
     free(tools);
 
     cbm_mcp_server_free(srv);
@@ -11872,6 +11929,49 @@ TEST(tool_get_architecture_behavior_evidence_cache_isolation) {
     for (size_t i = 0; i < sizeof(results) / sizeof(results[0]); i++) {
         free(results[i]);
     }
+    cbm_mcp_server_free(srv);
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    ASSERT_EQ(th_rmtree(cache), 0);
+    PASS();
+}
+
+/* A path that is not valid UTF-8 (a directory named in Latin-1) reaches the
+ * projection through file_path and qualified_name. system_structure must still
+ * return the projection, not a "ready" reply without a result. */
+TEST(tool_get_architecture_system_structure_non_utf8_path) {
+    char cache[CBM_SZ_1K];
+    snprintf(cache, sizeof(cache), "%s/cbm-arch-utf8-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(cache));
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+
+    const char *project = "arch-utf8";
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(project);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, cache), CBM_STORE_OK);
+    cbm_node_t entry = {.project = project,
+                        .label = "Function",
+                        .name = "main",
+                        .qualified_name = "arch-utf8.src.caf\xE9.main.main",
+                        .file_path = "src/caf\xE9/main.c",
+                        .start_line = 1,
+                        .end_line = 3,
+                        .properties_json = "{\"is_entry_point\":true}"};
+    ASSERT_GT(cbm_store_upsert_node(store, &entry), 0);
+
+    char args[256];
+    snprintf(args, sizeof(args), "{\"project\":\"%s\",\"aspects\":[\"system_structure\"]}",
+             project);
+    char *text = architecture_wait_for_result(srv, args);
+    ASSERT_NOT_NULL(text);
+    ASSERT_TRUE(response_contains_json_fragment(text, "\"status\":\"ready\""));
+    ASSERT_NOT_NULL(strstr(text, "\"result\""));
+    ASSERT_NOT_NULL(strstr(text, "src/caf\xEF\xBF\xBD/main.c"));
+    free(text);
     cbm_mcp_server_free(srv);
     restore_cache_dir(saved_cache_copy);
     free(saved_cache_copy);
@@ -20537,7 +20637,8 @@ static bool dc_walk_fixture_open(dc_walk_fixture_t *fx) {
     }
     /* Same git invocation rules as the #1363 fixture above. */
     char cmd[1200];
-    const char *steps[] = {"init -q", "add -A", "commit -q -m init"};
+    const char *steps[] = {"init -q", "config diff.mnemonicPrefix true", "add -A",
+                           "commit -q -m init"};
     for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
         snprintf(cmd, sizeof(cmd),
                  "git -C \"%s\" -c user.name=t -c user.email=t@t.io -c init.defaultBranch=main "
@@ -28858,6 +28959,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_totals_respect_test_filter_tests_root_subtree_issue1294);
     RUN_TEST(tool_get_architecture_cycles_detects_scc);
     RUN_TEST(tool_get_code_snippet_clips_whole_file_node);
+    RUN_TEST(tool_get_code_snippet_pages_markdown_section_body);
     RUN_TEST(tool_get_code_snippet_omits_over_budget_whole_line);
     RUN_TEST(tool_get_code_snippet_pages_outline_rows_to_exact_budget);
     RUN_TEST(tool_search_graph_includes_node_properties);
@@ -28970,6 +29072,7 @@ SUITE(mcp) {
     RUN_TEST(tool_get_architecture_empty);
     RUN_TEST(tool_get_architecture_behavior_evidence_validation);
     RUN_TEST(tool_get_architecture_behavior_evidence_cache_isolation);
+    RUN_TEST(tool_get_architecture_system_structure_non_utf8_path);
     RUN_TEST(tool_get_architecture_emits_populated_sections);
     RUN_TEST(tool_get_architecture_overview_compact_subset_pr560);
     RUN_TEST(tool_get_architecture_rejects_unknown_aspect_pr560);
