@@ -1193,12 +1193,12 @@ TEST(pylsp_base_binding_growth_is_linear) {
 /* The front of the base-binding index (class-statement names and a typing
  * flag) answers a question without the full index only where the full index
  * gives the same answer. Under test seams every answer of the front is asked
- * again of a full index; this test runs last in the suite, so the count of
- * different answers covers every fixture above, and it adds 300 generated
- * modules (a fixed seed) mixing typing imports and aliases, TYPE_CHECKING
- * blocks with and without an else branch, star imports, decorated and
- * compound classes, functions, assignments and builtin names, with every
- * class probed for a fixed list of base spellings. */
+ * again of a full index. The test starts the counters from zero, so its
+ * verdict does not depend on which tests ran before it, and indexes its own
+ * inputs: 300 generated modules (a fixed seed) mixing typing imports and
+ * aliases, TYPE_CHECKING blocks with and without an else branch, star
+ * imports, decorated and compound classes, functions, assignments and builtin
+ * names, with every class probed for a fixed list of base spellings. */
 static uint32_t pyf_next(uint32_t *seed) {
     *seed = *seed * 1664525u + 1013904223u;
     return *seed >> 8;
@@ -1268,8 +1268,9 @@ TEST(pylsp_base_front_agrees_with_index) {
                                          "TimeoutError", "X",     "G",              "P",
                                          "object",   "t.Generic", "t.Protocol",     "typing.Generic",
                                          "x.B",      "a.b.Generic"};
-    uint64_t decided0 = atomic_load(&cbm_py_base_front_decided);
-    uint64_t asked0 = atomic_load(&cbm_py_base_front_asked);
+    atomic_store(&cbm_py_base_front_decided, 0);
+    atomic_store(&cbm_py_base_front_asked, 0);
+    atomic_store(&cbm_py_base_front_mismatches, 0);
     uint32_t seed = 20261130u;
     size_t cap = 16384;
     char *src = (char *)malloc(cap);
@@ -1301,11 +1302,11 @@ TEST(pylsp_base_front_agrees_with_index) {
         cbm_free_result(r);
     }
     free(src);
-    uint64_t decided = atomic_load(&cbm_py_base_front_decided) - decided0;
-    uint64_t asked = atomic_load(&cbm_py_base_front_asked) - asked0;
+    uint64_t decided = atomic_load(&cbm_py_base_front_decided);
+    uint64_t asked = atomic_load(&cbm_py_base_front_asked);
     uint64_t mismatches = atomic_load(&cbm_py_base_front_mismatches);
-    printf("  front: generated files answered %llu by the front, %llu by the index; different "
-           "answers in the suite %llu\n",
+    printf("  front: generated files answered %llu by the front, %llu by the index, %llu "
+           "different\n",
            (unsigned long long)decided, (unsigned long long)asked,
            (unsigned long long)mismatches);
     ASSERT(decided > 0);
@@ -6386,6 +6387,6 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_issue710_heterogeneous_receiver_chain);
     RUN_TEST(pylsp_issue1527_chain_statements_resolve_completely);
     RUN_TEST(pylsp_issue1527_large_module_resolves_every_call);
-    /* Last: the front's answers in every test above and on generated files. */
+    /* The base-binding front against a full index, on generated files. */
     RUN_TEST(pylsp_base_front_agrees_with_index);
 }

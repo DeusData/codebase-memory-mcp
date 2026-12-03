@@ -26184,9 +26184,33 @@ TEST(pipeline_python_base_builtin_name_before_its_binding_parallel) {
 
 /* The base-binding index's front answers a question without the full index
  * only where the full index gives the same answer. Under test seams every
- * answer of the front is asked again of a full index; this test runs last in
- * the suite, so it covers every pipeline fixture above, on both routes. */
+ * answer of the front is asked again of a full index. The test starts the
+ * counters from zero and indexes its own inputs, the Python base-binding
+ * fixture sets above, on both routes, so its verdict does not depend on which
+ * tests ran before it. */
 TEST(pipeline_python_base_front_never_disagrees) {
+    static const struct {
+        const PyoFile *files;
+        int n;
+    } sets[] = {
+        {pyu_files, (int)(sizeof(pyu_files) / sizeof(pyu_files[0]))},
+        {pyl_files, (int)(sizeof(pyl_files) / sizeof(pyl_files[0]))},
+        {pytc_files, (int)(sizeof(pytc_files) / sizeof(pytc_files[0]))},
+        {pyrp_files, (int)(sizeof(pyrp_files) / sizeof(pyrp_files[0]))},
+        {pydl_files, (int)(sizeof(pydl_files) / sizeof(pydl_files[0]))},
+        {pyrj_files, (int)(sizeof(pyrj_files) / sizeof(pyrj_files[0]))},
+        {pybi_files, (int)(sizeof(pybi_files) / sizeof(pybi_files[0]))},
+    };
+    atomic_store(&cbm_py_base_front_decided, 0);
+    atomic_store(&cbm_py_base_front_asked, 0);
+    atomic_store(&cbm_py_base_front_mismatches, 0);
+    for (size_t i = 0; i < sizeof(sets) / sizeof(sets[0]); i++) {
+        for (int parallel = 0; parallel < 2; parallel++) {
+            char *sig = pyo_index_files(sets[i].files, sets[i].n, parallel ? 52 : 0);
+            ASSERT_NOT_NULL(sig);
+            free(sig);
+        }
+    }
     uint64_t decided = atomic_load(&cbm_py_base_front_decided);
     uint64_t asked = atomic_load(&cbm_py_base_front_asked);
     uint64_t mismatches = atomic_load(&cbm_py_base_front_mismatches);
@@ -40120,7 +40144,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_gtest_view_guard_helper_on_test_line);
     RUN_TEST(pipeline_cpp_gtest_view_guard_shared_line_macro_head);
     RUN_TEST(pipeline_calls_args_overlong_argument_stops_cleanly);
-    /* Last: the base-binding front's answers in every test of this suite. */
+    /* The base-binding front against a full index, on its own inputs. */
     RUN_TEST(pipeline_python_base_front_never_disagrees);
 }
 
