@@ -159,6 +159,26 @@ static const KtsFile KTS_FILES[] = {
     {"src/main/kotlin/q12/u/Use12.kt",
      "package q12.u\n\nfun ctorUse12(): String = q12.a.Crate12().open12().lid12()\n\n"
      "fun objUse12(): String = q12.a.Reg12.reg12().lid12()\n"},
+    /* 13: an explicit import beside a class of that name in the own package
+     * (kotlinc 2.2.20: useImp13 prints o13.a.Lid13.lid13, useLib13 0 from
+     * java.util.zip.CRC32, useOwn13 -1 from the own CRC32, usePlain13
+     * o13.a.Lid13.lid13): the import wins, a project type's and a library
+     * type's alike; partners: the own class where nothing imports the name,
+     * and the imported class in a package without a twin. */
+    {"src/main/kotlin/o13/a/Types13.kt",
+     "package o13.a\n\nclass Lid13 {\n    fun lid13(): String = \"o13.a.Lid13.lid13\"\n}\n\n"
+     "class Box13 {\n    fun open13(): Lid13 = Lid13()\n}\n"},
+    {"src/main/kotlin/o13/u/Twins13.kt",
+     "package o13.u\n\nclass Cap13 {\n    fun cap13(): String = \"o13.u.Cap13.cap13\"\n}\n\n"
+     "class Box13 {\n    fun open13(): Cap13 = Cap13()\n}\n\n"
+     "class CRC32 {\n    fun getValue(): Long = -1\n}\n"},
+    {"src/main/kotlin/o13/u/Use13.kt",
+     "package o13.u\n\nimport java.util.zip.CRC32\nimport o13.a.Box13\n\n"
+     "fun useImp13(): String = Box13().open13().lid13()\n\n"
+     "fun useLib13(): Long = CRC32().getValue()\n"},
+    {"src/main/kotlin/o13/u/Own13.kt", "package o13.u\n\nfun useOwn13(): Long = CRC32().getValue()\n"},
+    {"src/main/kotlin/o13/p/Plain13.kt",
+     "package o13.p\n\nimport o13.a.Box13\n\nfun usePlain13(): String = Box13().open13().lid13()\n"},
     {"src/main/kotlin/q12/p/Plain12.kt",
      "package q12.p\n\nimport q12.a.Base12\nimport q12.a.Crate12\nimport q12.a.Reg12\n\n"
      "class SubP12 : Base12()\n\n"
@@ -372,6 +392,18 @@ static int kts_check_own_name(KtsIndex *ix) {
     return kts_expect_engine(ix, "useCfg", "cfgName", "sn.Cfg.Cfg.cfgName");
 }
 
+/* 13: an explicit import wins over the own package: Box13 is o13.a's, so the
+ * next call binds o13.a.Lid13.lid13; CRC32 is java.util.zip's, so no engine
+ * edge reaches the own CRC32. Partners: the own CRC32 where nothing imports
+ * the name; the imported Box13 in a package without a twin. */
+static int kts_check_import_first(KtsIndex *ix) {
+    int ok = kts_expect_engine(ix, "useImp13", "lid13", "o13.a.Types13.Lid13.lid13");
+    ok &= kts_expect_no_engine_to(ix, "useLib13", "getValue", "o13.u.Twins13.CRC32");
+    ok &= kts_expect_engine(ix, "useOwn13", "getValue", "o13.u.Twins13.CRC32.getValue");
+    ok &= kts_expect_engine(ix, "usePlain13", "lid13", "o13.a.Types13.Lid13.lid13");
+    return ok;
+}
+
 /* 12: a fully qualified name needs no import: the supertype `q12.a.Base12`
  * (its text, and its identity, which shows q12.a to q12.s), the constructor
  * call `q12.a.Crate12()` and the object `q12.a.Reg12` (q12.a visible to the
@@ -575,6 +607,7 @@ KTS_ROUTES(imported_supertype, kts_check_imported_supertype)
 KTS_ROUTES(super_overload, kts_check_super_overload)
 KTS_ROUTES(own_name, kts_check_own_name)
 KTS_ROUTES(qualified, kts_check_qualified)
+KTS_ROUTES(import_first, kts_check_import_first)
 
 /* ── The ordered-signature contract, end to end ──────────────────────── */
 
@@ -836,6 +869,8 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_own_name_parallel);
     RUN_TEST(kotlin_type_scope_qualified_sequential);
     RUN_TEST(kotlin_type_scope_qualified_parallel);
+    RUN_TEST(kotlin_type_scope_import_first_sequential);
+    RUN_TEST(kotlin_type_scope_import_first_parallel);
     RUN_TEST(kotlin_type_scope_ordered_signature_sequential);
     RUN_TEST(kotlin_type_scope_ordered_signature_parallel);
     RUN_TEST(kotlin_type_scope_owner_properties_sequential);

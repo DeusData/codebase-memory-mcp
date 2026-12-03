@@ -1146,6 +1146,20 @@ const char *kotlin_resolve_class_name(KotlinLSPContext *ctx, const char *name) {
         return cbm_arena_strdup(ctx->arena, name);
     }
 
+    /* Explicit imports first: kotlinc binds an explicit import over a class of
+     * the same name in the own package (test_kotlin_type_scope.c 13). Its
+     * target as written is the type's fully qualified name: a project type's
+     * registered QN, or a library type's (no project type of that name then,
+     * not the own package's). */
+    for (int i = kt_import_first(ctx, name); i >= 0; i = kt_import_next(ctx, name, i)) {
+        const char *local = ctx->import_locals[i];
+        if (local && strcmp(local, name) == 0 &&
+            (ctx->import_kinds[i] == CBM_KT_USE_TYPE ||
+             ctx->import_kinds[i] == CBM_KT_USE_UNKNOWN)) {
+            return ctx->import_targets[i];
+        }
+    }
+
     /* Same-package lookup: <package>.<name> */
     if (ctx->package_qn && *ctx->package_qn) {
         char *cand = kt_join_dot(ctx->arena, ctx->package_qn, name);
@@ -1162,16 +1176,6 @@ const char *kotlin_resolve_class_name(KotlinLSPContext *ctx, const char *name) {
      * matching how the official compiler resolves names. */
     if (ctx->registry && cbm_registry_lookup_type(ctx->registry, name)) {
         return cbm_arena_strdup(ctx->arena, name);
-    }
-
-    /* Explicit imports */
-    for (int i = kt_import_first(ctx, name); i >= 0; i = kt_import_next(ctx, name, i)) {
-        const char *local = ctx->import_locals[i];
-        if (local && strcmp(local, name) == 0 &&
-            (ctx->import_kinds[i] == CBM_KT_USE_TYPE ||
-             ctx->import_kinds[i] == CBM_KT_USE_UNKNOWN)) {
-            return ctx->import_targets[i];
-        }
     }
 
     /* Wildcard imports + default imports */
