@@ -630,6 +630,13 @@ static bool py_ns_unknown(PyNamespaceBuilder *b, CBMPyNamespaceUnknownReason rea
     return py_ns_push(b, (CBMPyNamespaceFact){.kind = CBM_PY_NS_UNKNOWN, .reason = reason});
 }
 
+/* The reason a statement the facts do not model is unknown: IMPORT for an
+ * import statement they reject (its names are in the import list, with no
+ * import fact), UNSUPPORTED for any other. */
+static CBMPyNamespaceUnknownReason py_ns_rejected_reason(TSNode node) {
+    return py_is_import_node(node) ? CBM_PY_NS_REASON_IMPORT : CBM_PY_NS_REASON_UNSUPPORTED;
+}
+
 static bool py_ns_plain_string(PyNamespaceBuilder *b, TSNode node, const char **text, size_t *len) {
     if (strcmp(ts_node_type(node), "string") != 0 || !py_ns_slice(b, node, text, len) || *len < 2)
         return false;
@@ -1014,7 +1021,7 @@ static bool py_ns_type_checking_block(PyNamespaceBuilder *b, TSNode node) {
         int start = b->facts.count;
         if (!py_ns_statement(b, stmt) && !b->failure) {
             b->facts.count = start;
-            if (!py_ns_unknown(b, CBM_PY_NS_REASON_UNSUPPORTED))
+            if (!py_ns_unknown(b, py_ns_rejected_reason(stmt)))
                 return false;
         }
     }
@@ -1613,7 +1620,7 @@ CBMPyNamespaceStatus cbm_extract_python_namespace_facts(CBMExtractCtx *ctx) {
                 int start = b.facts.count;
                 if (!py_ns_statement(&b, node) && !b.failure) {
                     b.facts.count = start;
-                    py_ns_unknown(&b, CBM_PY_NS_REASON_UNSUPPORTED);
+                    py_ns_unknown(&b, py_ns_rejected_reason(node));
                 }
                 if (b.failure)
                     break;
@@ -1897,7 +1904,13 @@ static void parse_es_imports(CBMExtractCtx *ctx) {
 }
 
 // --- Java imports ---
-// import_declaration -> scoped_identifier
+// import_declaration -> scoped_identifier [ "." asterisk ]
+//
+// A single-type import (`import a.b.C;`) binds its last segment. An on-demand
+// import (`import a.b.*;`, and `import static a.b.C.*;` over a type's static
+// members) binds no name: it opens every name of the package or type, so it
+// is recorded under the local name "*" with the package or type as its path
+// (the open-import key of the declared-type step, type_scope.h).
 
 static void parse_java_imports(CBMExtractCtx *ctx) {
     CBMArena *a = ctx->arena;
@@ -1913,19 +1926,25 @@ static void parse_java_imports(CBMExtractCtx *ctx) {
             continue;
         }
 
-        // Get the full import path (skip "import" and "static" keywords)
+        // The full import path (skip "import" and "static" keywords), and
+        // whether an asterisk follows it.
+        char *path = NULL;
+        bool on_demand = false;
         uint32_t nc = ts_node_child_count(node);
         for (uint32_t j = 0; j < nc; j++) {
             TSNode child = ts_node_child(node, j);
             const char *ck = ts_node_type(child);
-            if (strcmp(ck, "scoped_identifier") == 0 || strcmp(ck, "identifier") == 0) {
-                char *path = cbm_node_text(a, child, ctx->source);
-                if (path && path[0]) {
-                    CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
-                    cbm_imports_push(&ctx->result->imports, a, imp);
-                }
-                break;
+            if (!path && (strcmp(ck, "scoped_identifier") == 0 || strcmp(ck, "identifier") == 0)) {
+                path = cbm_node_text(a, child, ctx->source);
+            } else if (path && strcmp(ck, "asterisk") == 0) {
+                on_demand = true;
             }
+        }
+        if (path && path[0]) {
+            CBMImport imp = {.local_name =
+                                 on_demand ? cbm_arena_strdup(a, "*") : path_last(a, path),
+                             .module_path = path};
+            cbm_imports_push(&ctx->result->imports, a, imp);
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);

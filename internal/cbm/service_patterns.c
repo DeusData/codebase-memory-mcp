@@ -963,6 +963,22 @@ static bool gql_name_char(unsigned char c) {
     return gql_name_start(c) || (c >= '0' && c <= '9');
 }
 
+#define GQL_BLOCK_QUOTE "\"\"\""
+enum { GQL_BLOCK_QUOTE_LEN = 3 };
+
+/* The end of a """...""" block string whose body starts at p: just past the
+ * closing quotes, or the terminating NUL when the string is unterminated. A
+ * scan rather than strstr(): GCC 15 with -fsanitize=undefined reports a false
+ * -Wstringop-overread for strstr here, which fails the -Werror test build. */
+static const char *gql_skip_block_string(const char *p) {
+    for (; *p; p++) {
+        if (strncmp(p, GQL_BLOCK_QUOTE, GQL_BLOCK_QUOTE_LEN) == 0) {
+            return p + GQL_BLOCK_QUOTE_LEN;
+        }
+    }
+    return p;
+}
+
 /* Skip one lexical unit whose braces are not structure: a # comment, a "..."
  * or """...""" string, or a JS ${...} template interpolation. Returns p
  * unchanged when p starts none of them. */
@@ -973,9 +989,8 @@ static const char *gql_skip_opaque(const char *p) {
         }
         return p;
     }
-    if (strncmp(p, "\"\"\"", 3) == 0) {
-        const char *end = strstr(p + 3, "\"\"\"");
-        return end ? end + 3 : p + strlen(p);
+    if (strncmp(p, GQL_BLOCK_QUOTE, GQL_BLOCK_QUOTE_LEN) == 0) {
+        return gql_skip_block_string(p + GQL_BLOCK_QUOTE_LEN);
     }
     if (*p == '"') {
         p++;

@@ -353,6 +353,7 @@ TEST(graphql_operation_identity_parser_issue598) {
         {"${UserFields} query WithFrag($id: ID) { u { ...UserFields } }", 1, "query", "WithFrag"},
         {"fragment F on T @dir(x: \"{\") { a } mutation M2 { b }", 1, "mutation", "M2"},
         {"\"\"\"doc { brace\"\"\" subscription S3 { c }", 1, "subscription", "S3"},
+        {"\"\"\"unterminated { query Q4 { d }", 0, "operation", ""}, /* runs to the end */
         {"  query  \n ( $x: Int ) { a }", 0, "query", ""},
         {"  { viewer { id } }", 0, "query", ""},
         {"query GetUserByIdentifier { a }", 1, "query", "GetUserByIdenti"}, /* bounded */
