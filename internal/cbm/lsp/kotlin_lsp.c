@@ -213,6 +213,17 @@ static bool kt_direct_unnamed_token(TSNode node, const char *token) {
     return false;
 }
 
+/* Whether an operand of `node` is the null literal. */
+static bool kt_has_null_operand(TSNode node) {
+    uint32_t n = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < n; i++) {
+        if (kt_node_is(ts_node_named_child(node, i), "null_literal")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static const char *kt_binary_operator_method(TSNode node) {
     if (kt_direct_unnamed_token(node, "===") || kt_direct_unnamed_token(node, "!==")) {
         return NULL;
@@ -2818,6 +2829,12 @@ const CBMType *kotlin_eval_expr_type(KotlinLSPContext *ctx, TSNode node) {
          * operands also contain comments and can accidentally name a different
          * convention. Assignment operators intentionally remain fail-closed. */
         const char *op_method = kt_binary_operator_method(node);
+        if (op_method && strcmp(op_method, "equals") == 0 && kt_has_null_operand(node)) {
+            /* `x == null` / `x != null` is a null check (kotlinc: ifnull /
+             * ifnonnull), no equals call (test_kotlin_type_scope.c 14). */
+            result = cbm_type_named(ctx->arena, "kotlin.Boolean");
+            goto out;
+        }
         if (op_method && lhs_t && !cbm_type_is_unknown(lhs_t)) {
             const char *lhs_qn = kt_type_qn_of(lhs_t);
             if (lhs_qn) {

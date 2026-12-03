@@ -165,6 +165,18 @@ static const KtsFile KTS_FILES[] = {
      "fun superPlain12(): String = SubP12().base12().lid12()\n\n"
      "fun ctorPlain12(): String = Crate12().open12().lid12()\n\n"
      "fun objPlain12(): String = Reg12.reg12().lid12()\n"},
+    /* 14: a comparison with the null literal is a null check (kotlinc 2.2.20
+     * javap: againstNull14 `ifnull`, againstNullLeft14 `ifnonnull`, no equals
+     * call); the partner between two values calls Intrinsics.areEqual, which
+     * calls equals. */
+    {"src/main/kotlin/n14/Types14.kt",
+     "package n14\n\nclass N14 {\n    override fun equals(other: Any?): Boolean = true\n\n"
+     "    override fun hashCode(): Int = 0\n}\n\nfun find14(): N14? = N14()\n"},
+    {"src/main/kotlin/n14/u/Use14.kt",
+     "package n14.u\n\nimport n14.N14\nimport n14.find14\n\n"
+     "fun againstNull14(): Boolean = find14() != null\n\n"
+     "fun againstNullLeft14(): Boolean = null == find14()\n\n"
+     "fun againstValue14(a: N14, b: N14): Boolean = a != b\n"},
 };
 
 typedef struct {
@@ -376,6 +388,15 @@ static int kts_check_qualified(KtsIndex *ix) {
     return ok;
 }
 
+/* 14: no edge to N14.equals from a comparison with null, on either side;
+ * the partner between two N14 values binds it. */
+static int kts_check_null_compare(KtsIndex *ix) {
+    int ok = kts_expect_none_to(ix, "againstNull14", "equals", "N14.equals");
+    ok &= kts_expect_none_to(ix, "againstNullLeft14", "equals", "N14.equals");
+    ok &= kts_expect_engine(ix, "againstValue14", "equals", "n14.Types14.N14.equals");
+    return ok;
+}
+
 /* 6: a declared return type of the declaring file's own package. */
 static int kts_check_own_package_return(KtsIndex *ix) {
     return kts_expect_engine(ix, "g6", "t", "k21.s.Thing.Thing.t");
@@ -543,6 +564,7 @@ TEST(kotlin_type_scope_incremental_return_removed) {
         PASS();                                                                                 \
     }
 
+KTS_ROUTES(null_compare, kts_check_null_compare)
 KTS_ROUTES(own_package_return, kts_check_own_package_return)
 KTS_ROUTES(undeclared_return, kts_check_undeclared_return)
 KTS_ROUTES(explicit_import, kts_check_explicit_import)
@@ -789,6 +811,8 @@ TEST(kotlin_type_scope_ordered_signature_parallel) {
 }
 
 SUITE(kotlin_type_scope) {
+    RUN_TEST(kotlin_type_scope_null_compare_sequential);
+    RUN_TEST(kotlin_type_scope_null_compare_parallel);
     RUN_TEST(kotlin_type_scope_own_package_return_sequential);
     RUN_TEST(kotlin_type_scope_own_package_return_parallel);
     RUN_TEST(kotlin_type_scope_undeclared_return_sequential);
