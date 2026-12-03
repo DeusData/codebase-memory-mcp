@@ -288,8 +288,12 @@ for path in expected_retrace:
     fixture = crlf_root / path
     fixture.parent.mkdir(parents=True, exist_ok=True)
     fixture.touch()
+# The stub drains stdin first, like the real selector (`cat >"$STAGED"`): the
+# helper pipes the change list into it under pipefail, so a stub that exits
+# without reading races the helper's printf into SIGPIPE (exit 141) whenever
+# it finishes before the write.
 (crlf_scripts / "select-lanes.sh").write_bytes(
-    b"#!/usr/bin/env bash\nprintf '%s\\r\\n' "
+    b"#!/usr/bin/env bash\ncat >/dev/null\nprintf '%s\\r\\n' "
     b"internal/cbm/vendored/grammars/go/parser.c internal/cbm/grammar_json.c "
     b"internal/cbm/ts_runtime.c vendored/sqlite3/sqlite3.c\n")
 proc = subprocess.run([bash, str(crlf_scripts / retrace.name),
