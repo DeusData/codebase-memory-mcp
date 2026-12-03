@@ -54,7 +54,7 @@
  * re-extracted. Both are inputs of the def itself, compared like its other
  * fields. In version 6, "ns" of a PHP type is the type's own namespace (a file
  * may hold several), not the file's first one.
- * 8 (7 is the Java identities'): "emb" of a Python class holds its bases as
+ * 7: "emb" of a Python class holds its bases as
  * the base-binding rule reads them (cbm_py_base_binding): a base bound to
  * typing's Generic or Protocol is "typing.Generic" / "typing.Protocol", and a
  * bare base is the binding in force at the class statement (the import, the
@@ -62,7 +62,7 @@
  * the previous spellings (the bare "Generic", the module's later class): a
  * dependent re-resolved against it would read an order a full index does not
  * give, and lose engine answers; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 8 };
+enum { SURFACE_CODEC_VERSION = 7 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
