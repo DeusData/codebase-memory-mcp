@@ -888,6 +888,56 @@ static const jts_file_t JTS_FILES[] = {
      "class Tool40 {\n"
      "    String turn40() { return \"g40.Tool40.turn40\" }\n"
      "}\n"},
+    /* 41: a member type X41 beside a method X41() of its class, and a
+     * single-type import of another package's X41 (javac 21: Y41 extends
+     * q41/Outer41$X41, which extends q41/Z41; y.ping41() is invokevirtual
+     * q41/Outer41$Y41.ping41 and o.X41().ping41() q41/Outer41$X41.ping41,
+     * both run q41.Z41.ping41). */
+    {"src/main/java/q41/Outer41.java",
+     "package q41;\n\n"
+     "import r41.X41;\n\n"
+     "public class Outer41 {\n"
+     "    public static class X41 extends Z41 {\n"
+     "    }\n\n"
+     "    public X41 X41() { return new X41(); }\n\n"
+     "    public static class Y41 extends X41 {\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/java/q41/Z41.java",
+     "package q41;\n\n"
+     "public class Z41 {\n"
+     "    public String ping41() { return \"q41.Z41.ping41\"; }\n"
+     "}\n"},
+    {"src/main/java/r41/X41.java",
+     "package r41;\n\n"
+     "public class X41 {\n"
+     "    public String ping41() { return \"r41.X41.ping41\"; }\n"
+     "}\n"},
+    {"src/main/java/p41/Use41.java",
+     "package p41;\n\n"
+     "import q41.Outer41;\n\n"
+     "public class Use41 {\n"
+     "    public String run41(Outer41.Y41 y) { return y.ping41(); }\n\n"
+     "    public String via41(Outer41 o) { return o.X41().ping41(); }\n"
+     "}\n"},
+    /* 42: the same with the twin in the own package (javac 21: Y42 extends
+     * p42/Outer42$X42; y.ping42() runs p42.Outer42.X42.ping42). */
+    {"src/main/java/p42/Outer42.java",
+     "package p42;\n\n"
+     "public class Outer42 {\n"
+     "    static class X42 {\n"
+     "        String ping42() { return \"p42.Outer42.X42.ping42\"; }\n"
+     "    }\n\n"
+     "    X42 X42() { return new X42(); }\n\n"
+     "    static class Y42 extends X42 {\n"
+     "    }\n\n"
+     "    String use42(Y42 y) { return y.ping42(); }\n"
+     "}\n"},
+    {"src/main/java/p42/X42.java",
+     "package p42;\n\n"
+     "public class X42 {\n"
+     "    public String ping42() { return \"p42.X42.ping42\"; }\n"
+     "}\n"},
 };
 
 static void jts_write_fixture(const char *tmp, int filler) {
@@ -1420,6 +1470,22 @@ static int jts_check_groovy_receiver_limit(jts_index_t *ix) {
     return jts_expect_no_edge(ix, "runG40", "turn40");
 }
 
+/* 41: inside Outer41, X41 is the member type, not the imported r41.X41: the
+ * method X41() shares its QN, the registry keeps the method's label there,
+ * and the file's own definitions name the member type. So X41() returns it
+ * and Y41 extends it (both stored as q41.X41), and y.ping41() reaches
+ * q41.Z41.ping41 through it, never r41.X41.ping41. 42: with the twin in the
+ * own package the answer is the member type's as before. */
+static int jts_check_member_beside_method(jts_index_t *ix) {
+    int ok = jts_expect_identities(ix, "src/main/java/q41/Outer41.java", "q41.Y41", "X41=q41.X41");
+    ok &= jts_expect_identities(ix, "src/main/java/q41/Outer41.java", "q41.Outer41.X41",
+                                "X41=q41.X41");
+    ok &= jts_expect_engine(ix, "run41", "ping41", "q41.Z41.ping41");
+    ok &= jts_expect_engine(ix, "via41", "ping41", "q41.Z41.ping41");
+    ok &= jts_expect_engine(ix, "use42", "ping42", "p42.Outer42.X42.ping42");
+    return ok;
+}
+
 /* Both routes draw the same engine edges for the fixture. Name-chain edges
  * are left out: their strategy and pick already differ between the routes on
  * main. */
@@ -1802,6 +1868,14 @@ TEST(java_type_scope_incremental_library_split_package) {
 TEST(java_type_scope_incremental_jvm_packages_only) {
     ASSERT_TRUE(
         jts_incremental_append("src/main/java/a39/Use39.java", "\n", jts_check_jvm_packages_only));
+    PASS();
+}
+
+/* 41 through the closure repair: Outer41.java is the edited file, so its
+ * identities are resolved again in the closure. */
+TEST(java_type_scope_incremental_member_beside_method) {
+    ASSERT_TRUE(jts_incremental_append("src/main/java/q41/Outer41.java", "\n",
+                                       jts_check_member_beside_method));
     PASS();
 }
 
@@ -2723,6 +2797,7 @@ JTS_ROUTES(own_name, jts_check_own_name)
 JTS_ROUTES(jvm_packages_only, jts_check_jvm_packages_only)
 JTS_ROUTES(scala_receiver, jts_check_scala_receiver)
 JTS_ROUTES(groovy_receiver_is_a_stated_limit, jts_check_groovy_receiver_limit)
+JTS_ROUTES(member_beside_method, jts_check_member_beside_method)
 
 SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_single_import_sequential);
@@ -2783,6 +2858,8 @@ SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_scala_receiver_parallel);
     RUN_TEST(java_type_scope_groovy_receiver_is_a_stated_limit_sequential);
     RUN_TEST(java_type_scope_groovy_receiver_is_a_stated_limit_parallel);
+    RUN_TEST(java_type_scope_member_beside_method_sequential);
+    RUN_TEST(java_type_scope_member_beside_method_parallel);
     RUN_TEST(java_type_scope_routes_agree);
     RUN_TEST(java_type_scope_incremental_import_edit);
     RUN_TEST(java_type_scope_old_codec_surface_not_reused);
@@ -2792,6 +2869,7 @@ SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_incremental_library_split_package);
     RUN_TEST(java_type_scope_incremental_jvm_packages_only);
     RUN_TEST(java_type_scope_incremental_scala_receiver);
+    RUN_TEST(java_type_scope_incremental_member_beside_method);
     RUN_TEST(java_type_scope_incremental_closure_lacks_supertype);
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
     RUN_TEST(java_type_scope_growth_package_table);

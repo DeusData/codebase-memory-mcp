@@ -162,6 +162,10 @@ struct cbm_type_scope_file {
      * TYPE_SCOPE_MISS). */
     CBMHashTable *nest_memo;
     const char *nest_start; /* the def being attached: its innermost enclosing scope */
+    /* types_own_namespace: the QNs of the file's own definitions of a type
+     * label (scope.file_defs), built on the first need (type_scope_own_type) */
+    CBMHashTable *own_types;
+    bool own_types_built;
     /* the calling-file table (cbm_type_scope_file_imports), built once */
     const char **fi_locals;
     const char **fi_qns;
@@ -459,6 +463,7 @@ void cbm_type_scope_file_end(cbm_type_scope_file_t *file) {
     cbm_ht_free(file->nesting);
     cbm_ht_free(file->bindings);
     cbm_ht_free(file->nest_memo);
+    cbm_ht_free(file->own_types);
     cbm_arena_destroy(&file->keys);
     cbm_free(CBM_MEM_CLASS_EXTRACT, file);
 }
@@ -594,16 +599,52 @@ static const char *type_scope_via_visible(cbm_type_scope_file_t *f, const char *
     return qn ? type_scope_target(f, qn) : NULL;
 }
 
+/* Whether one of the file's own definitions (scope.file_defs) is of a type
+ * label of the row at `qn`. The set is built once per file, on the first
+ * call. */
+static bool type_scope_own_type(cbm_type_scope_file_t *f, const char *qn) {
+    if (!f->own_types_built) {
+        f->own_types_built = true;
+        f->own_types = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 16);
+        for (int i = 0; f->own_types && f->scope.file_defs && i < f->scope.file_def_count; i++) {
+            const CBMDefinition *d = &f->scope.file_defs[i];
+            TYPE_SCOPE_WORK(1);
+            for (const char *const *l = f->lang->labels; d->qualified_name && d->label && *l; l++) {
+                if (strcmp(*l, d->label) == 0) {
+                    cbm_ht_set(f->own_types, d->qualified_name, (void *)d->qualified_name);
+                    break;
+                }
+            }
+        }
+    }
+    TYPE_SCOPE_WORK(1);
+    return f->own_types && cbm_ht_get(f->own_types, qn) != NULL;
+}
+
 /* Whether "<scope>.<head>" (`qn`) declares the name for the nested walk: a
  * definition of any label, or, in a row whose types have a namespace of their
  * own (types_own_namespace), only a definition of a type label, so a
  * constructor or method named like its class (`Foo.Foo`) leaves `Foo` written
- * inside the class naming the class. */
-static bool type_scope_declares(const cbm_type_scope_file_t *f, const char *qn) {
+ * inside the class naming the class. The registry keeps one label per QN, so
+ * a member type whose QN a method or field of the same class shares (`X X()`
+ * beside `class X`) is found among the file's own definitions. */
+static bool type_scope_declares(cbm_type_scope_file_t *f, const char *qn) {
     if (f->lang->types_own_namespace) {
-        return type_scope_target(f, qn) != NULL;
+        return type_scope_target(f, qn) != NULL ||
+               (cbm_registry_exists(f->scope.reg, qn) && type_scope_own_type(f, qn));
     }
     return cbm_registry_exists(f->scope.reg, qn);
+}
+
+/* type_scope_target, or, in a row whose types have a namespace of their own,
+ * the file's own member type at `qn` whose QN a method or field shares. */
+static const char *type_scope_member_target(cbm_type_scope_file_t *f, const char *qn) {
+    const char *t = type_scope_target(f, qn);
+    if (!t && f->lang->types_own_namespace && cbm_registry_exists(f->scope.reg, qn) &&
+        type_scope_own_type(f, qn)) {
+        t = qn;
+    }
+    return t;
 }
 
 /* Nested scopes (nested_types, lexical nesting): the innermost scope, from
@@ -1022,7 +1063,7 @@ static const char *type_scope_nested(cbm_type_scope_file_t *f, const char *name,
     }
     *decided = true;
     const char *qn = cbm_arena_sprintf(&f->keys, "%s.%s", scope, dotted);
-    return qn ? type_scope_target(f, qn) : NULL;
+    return qn ? type_scope_member_target(f, qn) : NULL;
 }
 
 static void type_scope_on_name(const char *name, size_t len, void *ud) {
