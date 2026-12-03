@@ -1107,6 +1107,141 @@ TEST(kotlin_type_scope_jvm_packages_only_parallel) {
     PASS();
 }
 
+/* ── Shape 22, the <package>.<leaf> form of JVM identities ───────────────
+ * A top-level class X22 and a nested class Outer22.X22 in one package are
+ * both keyed p22.X22 in the JVM registry. Both declare ping22 with different
+ * bodies; only the top-level one declares only22, and the nested one inherits
+ * Base22.only22. kotlinc 2.2.20 decided every call (the fixture compiled with a
+ * main and ran, every method returns its own name). */
+
+static const KtsFile KTS_FLAT_FILES[] = {
+    /* s22 */
+    {"src/main/kotlin/p22/X22.kt",
+     "package p22\n"
+     "\n"
+     "class X22 {\n"
+     "    fun ping22(): String = \"p22.X22.ping22\"\n"
+     "\n"
+     "    fun only22(): String = \"p22.X22.only22\"\n"
+     "}\n"},
+    {"src/main/kotlin/p22/Base22.kt",
+     "package p22\n"
+     "\n"
+     "open class Base22 {\n"
+     "    fun only22(): String = \"p22.Base22.only22\"\n"
+     "}\n"},
+    {"src/main/kotlin/p22/Outer22.kt",
+     "package p22\n"
+     "\n"
+     "class Outer22 {\n"
+     "    class X22 : Base22() {\n"
+     "        fun ping22(): String = \"p22.Outer22.X22.ping22\"\n"
+     "    }\n"
+     "\n"
+     "    fun inner22(x: X22): String = x.ping22()\n"
+     "}\n"},
+    {"src/main/kotlin/u22/Use22.kt",
+     "package u22\n"
+     "\n"
+     "import p22.Outer22\n"
+     "import p22.X22\n"
+     "\n"
+     "class Holder22 {\n"
+     "    val nestedProp: Outer22.X22 = Outer22.X22()\n"
+     "    val topProp: X22 = X22()\n"
+     "}\n"
+     "\n"
+     "fun nestedParam22(x: Outer22.X22): String = x.ping22()\n"
+     "\n"
+     "fun topParam22(x: X22): String = x.ping22()\n"
+     "\n"
+     "fun nestedOnly22(x: Outer22.X22): String = x.only22()\n"
+     "\n"
+     "fun topOnly22(x: X22): String = x.only22()\n"
+     "\n"
+     "fun nestedProp22(h: Holder22): String = h.nestedProp.ping22()\n"
+     "\n"
+     "fun topProp22(h: Holder22): String = h.topProp.ping22()\n"
+     "\n"
+     "fun nestedLocal22(): String {\n"
+     "    val x: Outer22.X22 = Outer22.X22()\n"
+     "    return x.ping22()\n"
+     "}\n"
+     "\n"
+     "fun topLocal22(): String {\n"
+     "    val x: X22 = X22()\n"
+     "    return x.ping22()\n"
+     "}\n"
+     "\n"
+     "fun nestedCtor22(): String = Outer22.X22().ping22()\n"
+     "\n"
+     "fun topCtor22(): String = X22().ping22()\n"},
+};
+
+static int kts_flat_run(int filler, KtsCheck check) {
+    KtsIndex ix;
+    if (kts_index_files(&ix, KTS_FLAT_FILES, sizeof(KTS_FLAT_FILES) / sizeof(KTS_FLAT_FILES[0]),
+                        filler) != 0) {
+        printf("\n  indexing the twin fixture failed\n");
+        kts_close(&ix);
+        return 0;
+    }
+    int ok = check(&ix);
+    kts_close(&ix);
+    return ok;
+}
+
+/* No engine edge crosses from one X22 to the other: a receiver declared as the
+ * nested class never reaches a method of the top-level class, nor the other
+ * way round, and only22 on a nested receiver never reaches the top-level
+ * class's only22. The engine answers topOnly22 and abstains at the others;
+ * the name chain draws those as main does. Every edge is printed. No rule of
+ * this change is reverted for a red check here: the test pins an abstention
+ * that the shared key p22.X22 forces (the engine's answer cannot tell the
+ * two classes apart, so none is drawn), not a rule this change adds. */
+static int kts_check_flattened_twins(KtsIndex *ix) {
+    static const char *const nested[] = {"nestedParam22", "nestedProp22", "nestedLocal22",
+                                         "nestedCtor22", "inner22"};
+    static const char *const top[] = {"topParam22", "topProp22", "topLocal22", "topCtor22"};
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(nested) / sizeof(nested[0]); i++) {
+        ok &= kts_expect_no_engine_to(ix, nested[i], "ping22", "p22.X22.X22.");
+    }
+    for (size_t i = 0; i < sizeof(top) / sizeof(top[0]); i++) {
+        ok &= kts_expect_no_engine_to(ix, top[i], "ping22", "p22.Outer22.X22.");
+    }
+    ok &= kts_expect_no_engine_to(ix, "nestedOnly22", "only22", "p22.X22.X22.");
+    ok &= kts_expect_no_engine_to(ix, "topOnly22", "only22", "p22.Base22.");
+    /* The constructor calls: `X22()` is the top-level class, `Outer22.X22()`
+     * the nested one. */
+    ok &= kts_expect_no_engine_to(ix, "topCtor22", "X22", "p22.Outer22.X22");
+    ok &= kts_expect_no_engine_to(ix, "topLocal22", "X22", "p22.Outer22.X22");
+    ok &= kts_expect_no_engine_to(ix, "nestedCtor22", "X22", "p22.X22.X22");
+    ok &= kts_expect_no_engine_to(ix, "nestedLocal22", "X22", "p22.X22.X22");
+    static const char *const all[][2] = {
+        {"nestedParam22", "ping22"}, {"nestedProp22", "ping22"}, {"nestedLocal22", "ping22"},
+        {"nestedCtor22", "ping22"},  {"inner22", "ping22"},      {"topParam22", "ping22"},
+        {"topProp22", "ping22"},     {"topLocal22", "ping22"},   {"topCtor22", "ping22"},
+        {"nestedOnly22", "only22"},  {"topOnly22", "only22"},    {"topCtor22", "X22"},
+        {"topLocal22", "X22"},       {"nestedCtor22", "X22"},    {"nestedLocal22", "X22"}};
+    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
+        char got[4096];
+        int n = kts_targets(ix, all[i][0], all[i][1], got, sizeof(got));
+        printf("\n  twins %s -> %s (%d):\n%s", all[i][0], all[i][1], n, got);
+    }
+    return ok;
+}
+
+TEST(kotlin_type_scope_flattened_twins_sequential) {
+    ASSERT_TRUE(kts_flat_run(0, kts_check_flattened_twins));
+    PASS();
+}
+
+TEST(kotlin_type_scope_flattened_twins_parallel) {
+    ASSERT_TRUE(kts_flat_run(60, kts_check_flattened_twins));
+    PASS();
+}
+
 /* ── Incremental edits that declare no new name, on the closure repair ── */
 
 /* An explicit import of java.util.zip.CRC32 added to Own13.kt beside the own
@@ -1184,4 +1319,6 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_jvm_packages_only_parallel);
     RUN_TEST(kotlin_type_scope_incremental_explicit_import);
     RUN_TEST(kotlin_type_scope_incremental_qualified_name);
+    RUN_TEST(kotlin_type_scope_flattened_twins_sequential);
+    RUN_TEST(kotlin_type_scope_flattened_twins_parallel);
 }
