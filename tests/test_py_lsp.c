@@ -905,6 +905,46 @@ TEST(pylsp_base_binding_type_checking_import_dropped_from_the_list) {
     PASS();
 }
 
+/* An import statement the namespace facts reject (here one that imports a
+ * name with a non-ASCII letter) becomes a statement they do not model, while
+ * the import list keeps its entries: some name and target has more entries
+ * than import facts.
+ * In such a file no import fact gives a base an identity, and a statement the
+ * facts do not model may be that import of any name the list binds. Each shape
+ * abstains; CPython 3.15.2 runs lib.Base.m in r1 and q3, and the module's own
+ * Base.m in q4.
+ * - r1: the rejected run-time import between the module's class and C.
+ * - q3: a rejected TYPE_CHECKING import, the run-time import, then C, and a
+ *   later TYPE_CHECKING import that an else branch imports again.
+ * - q4: a TYPE_CHECKING import whose else branch holds a star import, then C,
+ *   then a rejected import of the same name and target. */
+TEST(pylsp_base_binding_rejected_import_statement) {
+    static const char r1[] = "class Base:\n    def m(self):\n        return 'own'\n\n"
+                             "from lib import Base, caf\xc3\xa9\n\n"
+                             "class C(Base):\n    pass\n";
+    static const char q3[] = "from typing import TYPE_CHECKING\n\n"
+                             "class Base:\n    def m(self):\n        return 'own'\n\n"
+                             "if TYPE_CHECKING:\n    from lib import Base, caf\xc3\xa9\n\n"
+                             "from lib import Base\n\n"
+                             "class C(Base):\n    pass\n\n"
+                             "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+                             "    from other import Base\n";
+    static const char q4[] = "from typing import TYPE_CHECKING\n\n"
+                             "class Base:\n    def m(self):\n        return 'own'\n\n"
+                             "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+                             "    from other import *\n\n"
+                             "class C(Base):\n    pass\n\n"
+                             "from lib import Base, caf\xc3\xa9\n";
+    int a = pyb_binding(r1, "C", 0, "Base", NULL, NULL);
+    int b = pyb_binding(q3, "C", 0, "Base", NULL, NULL);
+    int c = pyb_binding(q4, "C", 0, "Base", NULL, NULL);
+    printf("  rejected import: r1 C %d, q3 C %d, q4 C %d\n", a, b, c);
+    ASSERT_EQ(a, (int)CBM_PY_BASE_NONE);
+    ASSERT_EQ(b, (int)CBM_PY_BASE_NONE);
+    ASSERT_EQ(c, (int)CBM_PY_BASE_NONE);
+    PASS();
+}
+
 /* For a builtin name, a place before the name's first module-level binding
  * has the builtin in force, a different binding from the module's class, so
  * a class the record cannot place gets no identity when such a place exists.
@@ -6129,6 +6169,7 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_base_binding_skips_type_checking_import);
     RUN_TEST(pylsp_base_binding_type_checking_reimport_is_matched_by_position);
     RUN_TEST(pylsp_base_binding_type_checking_import_dropped_from_the_list);
+    RUN_TEST(pylsp_base_binding_rejected_import_statement);
     RUN_TEST(pylsp_base_binding_builtin_name_before_its_binding);
     RUN_TEST(pylsp_base_binding_long_class_name);
     RUN_TEST(pylsp_base_binding_long_decorated_base_name);

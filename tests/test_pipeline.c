@@ -26066,6 +26066,60 @@ TEST(pipeline_python_base_type_checking_import_dropped_from_the_list_parallel) {
     return pydl_run(52);
 }
 
+/* The three shapes of pylsp_base_binding_rejected_import_statement across
+ * files, on both routes. The wrong edges are absent: r1.use and q3.use to the
+ * module's own Base.m (CPython runs lib.Base.m), q4.use to lib.Base.m (CPython
+ * runs q4.Base.m). The engine abstains for m in all three, so no CPython answer
+ * is claimed. */
+static const PyoFile pyrj_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/lib.py", "class Base:\n    def m(self):\n        return 'lib'\n\n\ncaf\xc3\xa9 = 1\n"},
+    {"pkg/other.py", "class Base:\n    def m(self):\n        return 'other'\n"},
+    {"pkg/plain.py", "X = 1\n"},
+    {"pkg/r1.py", "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+                  "from pkg.lib import Base, caf\xc3\xa9\n\n\n"
+                  "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n"},
+    {"pkg/q3.py", "from typing import TYPE_CHECKING\n\n\n"
+                  "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+                  "if TYPE_CHECKING:\n    from pkg.lib import Base, caf\xc3\xa9\n\n\n"
+                  "from pkg.lib import Base\n\n\n"
+                  "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+                  "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+                  "    from pkg.other import Base\n"},
+    {"pkg/q4.py", "from typing import TYPE_CHECKING\n\n\n"
+                  "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+                  "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+                  "    from pkg.plain import *\n\n\n"
+                  "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+                  "from pkg.lib import Base, caf\xc3\xa9\n"},
+};
+
+static int pyrj_run(int fillers) {
+    char *sig = pyo_index_files(pyrj_files, 7, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool r1_own = pyo_engine_edge(sig, ".r1.use", ".r1.Base.m");
+    bool q3_own = pyo_engine_edge(sig, ".q3.use", ".q3.Base.m");
+    bool q4_lib = pyo_engine_edge(sig, ".q4.use", ".lib.Base.m");
+    printf("  [rejected import] r1 own %d | q3 own %d | q4 lib %d\n", (int)r1_own, (int)q3_own,
+           (int)q4_lib);
+    if (r1_own || q3_own || q4_lib) {
+        printf("%s", sig);
+    }
+    free(sig);
+    ASSERT_FALSE(r1_own);
+    ASSERT_FALSE(q3_own);
+    ASSERT_FALSE(q4_lib);
+    PASS();
+}
+
+TEST(pipeline_python_base_rejected_import_statement) {
+    return pyrj_run(0);
+}
+
+TEST(pipeline_python_base_rejected_import_statement_parallel) {
+    return pyrj_run(52);
+}
+
 /* For a builtin name, a place before the name's first module-level binding
  * has the builtin in force. CPython 3.15.2: tmo.py's FooTimeout, inside
  * `except ImportError:` before the module's `class TimeoutError(Exception)`,
@@ -39766,6 +39820,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position_parallel);
     RUN_TEST(pipeline_python_base_type_checking_import_dropped_from_the_list);
     RUN_TEST(pipeline_python_base_type_checking_import_dropped_from_the_list_parallel);
+    RUN_TEST(pipeline_python_base_rejected_import_statement);
+    RUN_TEST(pipeline_python_base_rejected_import_statement_parallel);
     RUN_TEST(pipeline_python_base_builtin_name_before_its_binding);
     RUN_TEST(pipeline_python_base_builtin_name_before_its_binding_parallel);
     RUN_TEST(pipeline_python_class_under_base_without_order_answers_nothing);
