@@ -1874,14 +1874,26 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      local.X; its reads IMPORTS {via: terragrunt} as a unit's
  *      (pass_terraform.c). An index built before holds none of them, so it
  *      rebuilds once on upgrade.
- *  17: a Java file's on-demand imports (`import a.b.*;`, `import static
+ *  19: Markdown Section ranges include their bodies (extract_defs.c: a
+ *      Section ends before the next heading of equal or higher rank), so
+ *      unchanged Markdown files rebuild once on upgrade.
+ *  20: a proto rpc whose `google.api.http` option names a get / put / post /
+ *      delete / patch path HANDLES that HTTP Route, as a decorator route does
+ *      (extract_defs.c proto_http_route). An index built before holds none of
+ *      them, so it rebuilds once on upgrade.
+ *  21: a Rust request whose URL argument is an allowlisted URL-helper call
+ *      (`make_url` / `build_url` on a literal or `format!` string) HTTP_CALLS
+ *      {via: arg_url} the Route of the path after the helper's unknown base
+ *      (extract_url_fold.c). An index built before has none of these edges
+ *      for its unchanged Rust files, so it rebuilds once on upgrade.
+ *  22: a Java file's on-demand imports (`import a.b.*;`, `import static
  *      a.B.*;`) are open imports: their IMPORTS edges carry local_name `*`,
  *      and a file's several on-demand imports with one target are one
  *      IMPORTS edge (extract_imports.c parse_java_imports). An index built
  *      before holds the last package or type segment there, one edge per
  *      import, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 17 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 22 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

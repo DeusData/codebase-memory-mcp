@@ -539,7 +539,12 @@ static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
  * The version travels in the lsp_surface "py" payload, and a stored payload of
  * another version does not decode: an incremental run then re-extracts in full,
  * so stored facts of an older extraction never mix with fresh ones.
- * 2: string-literal statements are no effect; `from __future__` imports bind. */
+ * 2: string-literal statements are no effect; `from __future__` imports bind.
+ * The reason CBM_PY_NS_REASON_IMPORT came without a new number: the facts are
+ * read only inside the lsp_surface envelope, whose version is checked first,
+ * and the same change moved that envelope to version 7, so no surface written
+ * without that reason is ever read. A change to the facts that does not move
+ * the envelope must move this number. */
 #define CBM_PY_NAMESPACE_FACTS_VERSION 2u
 
 typedef enum {
@@ -585,7 +590,11 @@ typedef enum {
     CBM_PY_NS_REASON_COMPOUND = 4,
     CBM_PY_NS_REASON_EFFECT = 5,
     CBM_PY_NS_REASON_UNSUPPORTED = 6,
-    CBM_PY_NS_REASON_PARSE = 7
+    CBM_PY_NS_REASON_PARSE = 7,
+    /* An import statement the facts reject (a non-ASCII identifier in it, or
+     * whitespace inside a dotted or relative path): an UNKNOWN like any other
+     * unsupported statement, whose import list entries have no import fact. */
+    CBM_PY_NS_REASON_IMPORT = 8
 } CBMPyNamespaceUnknownReason;
 enum { CBM_PY_NS_IMPORT_BINDS_ROOT = 1u << 0 };
 

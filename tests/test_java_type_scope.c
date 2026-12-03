@@ -1670,9 +1670,9 @@ static char *jts_surface_row(const char *db_path, const char *rel) {
     return out;
 }
 
-/* Repo.java's stored surface rewritten as a version-6 binary wrote it: codec
- * version 6, no "ty" on its defs. Then the edit of the import test, which
- * re-parses Main.java only. A version-6 surface is not reused: Repo.java's
+/* Repo.java's stored surface rewritten as a version-7 binary wrote it: codec
+ * version 7, no "ty" on its defs. Then the edit of the import test, which
+ * re-parses Main.java only. A version-7 surface is not reused: Repo.java's
  * row afterwards is a full index's, and Main's genericReturn, which needs the
  * lib2.Item identity of Repo.all()'s List<Item>, keeps its engine answer; the
  * graph's engine edges are a full index's of the edited tree. Reused, the row
@@ -1693,7 +1693,7 @@ TEST(java_type_scope_old_codec_surface_not_reused) {
     const char *repo_rel = "src/main/java/lib/Repo.java";
     bool rewritten =
         ok && jts_exec_one(inc_db,
-                           "UPDATE lsp_surface SET defs_json = json_set(defs_json, '$.v', 6, "
+                           "UPDATE lsp_surface SET defs_json = json_set(defs_json, '$.v', 7, "
                            "'$.lsp', json((SELECT json_group_array(json(json_remove(e.value, "
                            "'$.ty'))) FROM json_each(lsp_surface.defs_json, '$.lsp') AS e))) "
                            "WHERE project = 'jtsinc' AND rel_path = 'src/main/java/lib/Repo.java' "
@@ -1717,7 +1717,7 @@ TEST(java_type_scope_old_codec_surface_not_reused) {
     free(text);
     cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
     ok = ok && jts_pipeline(repo, inc_db, &route) && jts_pipeline(repo, full_db, NULL);
-    printf("  after a version-6 surface: route %d\n", (int)route);
+    printf("  after a version-7 surface: route %d\n", (int)route);
     char *inc_row = jts_surface_row(inc_db, repo_rel);
     char *full_row = jts_surface_row(full_db, repo_rel);
     bool row_same = inc_row && full_row && strcmp(inc_row, full_row) == 0;
