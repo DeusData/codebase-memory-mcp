@@ -1877,8 +1877,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *  19: Markdown Section ranges include their bodies (extract_defs.c: a
  *      Section ends before the next heading of equal or higher rank), so
  *      unchanged Markdown files rebuild once on upgrade.
+ *  20: a proto rpc whose `google.api.http` option names a get / put / post /
+ *      delete / patch path HANDLES that HTTP Route, as a decorator route does
+ *      (extract_defs.c proto_http_route). An index built before holds none of
+ *      them, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 19 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 20 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

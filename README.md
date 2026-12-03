@@ -349,6 +349,7 @@ For resolvable inputs, a trace can follow **Service → workload → image → D
 ### Cross-service linking
 - **HTTP** route ↔ call-site matching with confidence scoring
 - **gRPC, GraphQL, tRPC** service detection with protobuf Route extraction
+- **grpc-gateway**: an rpc's `google.api.http` binding becomes the HTTP Route it handles, so HTTP clients of the gateway match it
 - **Channel detection** (`EMITS` / `LISTENS_ON`) for Socket.IO, EventEmitter, and generic pub-sub patterns across 8 languages with constant resolution
 
 ### Cross-repo intelligence

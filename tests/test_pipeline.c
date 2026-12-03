@@ -18750,6 +18750,57 @@ static int calls_into_route_count(cbm_store_t *s, const char *project, const cha
     return matches;
 }
 
+/* Issue #3118: an rpc whose `google.api.http` option names a binding HANDLES
+ * that HTTP Route, the shape a decorator route has, so an HTTP client of the
+ * grpc-gateway can match it across repos. The rpc keeps its gRPC Route; an rpc
+ * without the option gets no HTTP Route. */
+TEST(pipeline_proto_http_route_handles_issue3118) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_proto_http_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "proto/action/v2/action_service.proto",
+                    "syntax = \"proto3\";\n"
+                    "package example.action.v2;\n"
+                    "import \"google/api/annotations.proto\";\n"
+                    "service ActionService {\n"
+                    "  rpc CreateTarget (Req) returns (Resp) {\n"
+                    "    option (google.api.http) = {\n"
+                    "      post: \"/v2/actions/targets\"\n"
+                    "      body: \"*\"\n"
+                    "    };\n"
+                    "  }\n"
+                    "  rpc GetTarget (Req) returns (Resp) {\n"
+                    "    option (google.api.http) = { get: \"/v2/actions/targets/{id}\" };\n"
+                    "  }\n"
+                    "  rpc Ping (Req) returns (Resp);\n"
+                    "}\n"
+                    "message Req { string id = 1; }\n"
+                    "message Resp { string id = 1; }\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/proto.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    int create = handles_to_route(s, project, "CreateTarget", "__route__POST__/v2/actions/targets");
+    int get = handles_to_route(s, project, "GetTarget", "__route__GET__/v2/actions/targets/{}");
+    int grpc = handles_to_route(s, project, "CreateTarget", "__grpc__ActionService/CreateTarget");
+    int handles = cbm_store_count_edges_by_type(s, project, "HANDLES");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(create, 1);
+    ASSERT_EQ(get, 1);
+    ASSERT_EQ(grpc, 1);
+    ASSERT_EQ(handles, 5); /* three gRPC Routes, two HTTP ones: none for Ping */
+    PASS();
+}
+
 /* Issue #2537: since Go 1.22 a ServeMux pattern may name a method and a host
  * before the path ("POST /v1/payments", "GET api.example.com/v1/x"). Such a
  * registration minted no Route and no HANDLES edge, because every registration
@@ -38550,6 +38601,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_swift_incompatible_overload_parallel_fallback_issue2061);
     RUN_TEST(pipeline_swift_incremental_restores_default_signature_issue2061);
     RUN_TEST(pipeline_route_prefix_bridge_is_order_free_and_root_bridges_nothing);
+    RUN_TEST(pipeline_proto_http_route_handles_issue3118);
     RUN_TEST(pipeline_go_servemux_method_patterns_issue2537);
     RUN_TEST(pipeline_native_fetch_parallel_classified_as_http_calls);
     RUN_TEST(pipeline_local_fetch_shadow_not_classified_as_http);
