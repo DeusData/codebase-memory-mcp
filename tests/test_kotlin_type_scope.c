@@ -18,6 +18,9 @@
 #include "pipeline/pass_lsp_cross.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/lsp_surface.h"
+#include "foundation/arena.h"
+#include "lsp/kotlin_lsp.h"
 #include "sqlite3.h"
 
 #include <stdint.h>
@@ -484,6 +487,240 @@ KTS_ROUTES(type_param, kts_check_type_param)
 KTS_ROUTES(imported_supertype, kts_check_imported_supertype)
 KTS_ROUTES(super_overload, kts_check_super_overload)
 
+/* ── The ordered-signature contract, end to end ──────────────────────── */
+
+/* kotlinc 2.2.20 (javap): `public static final <T> int take(int, os.a.Thing,
+ * java.lang.String, T)`. The nullable slot's type is the project class the
+ * file imports; the pipeline, not the test, gives the definition its
+ * identity. */
+static const KtsFile KTS_SIG_FILES[] = {
+    {"src/main/kotlin/os/a/Thing.kt", "package os.a\n\nclass Thing\n"},
+    {"src/main/kotlin/os/b/Api.kt",
+     "package os.b\n\nimport os.a.Thing\n\n"
+     "fun <T> take(n: Int, t: Thing?, s: String, v: T): Int = n\n"},
+};
+
+static const char *kts_type_name(const CBMType *t) {
+    if (!t) {
+        return NULL;
+    }
+    switch (t->kind) {
+    case CBM_TYPE_BUILTIN:
+        return t->data.builtin.name;
+    case CBM_TYPE_NAMED:
+        return t->data.named.qualified_name;
+    default:
+        return NULL;
+    }
+}
+
+static bool kts_ends_with(const char *s, const char *tail) {
+    size_t n = s ? strlen(s) : 0;
+    size_t m = strlen(tail);
+    return s && n >= m && strcmp(s + n - m, tail) == 0;
+}
+
+/* Index the two files (and `filler` more: the route), read Api.kt's stored
+ * surface back as the incremental route does, register it and check take's
+ * slots in order: Int, the identity of Thing (not unknown), String, the type
+ * parameter (unknown: a bare name without an identity has no type). */
+static int kts_signature_through_pipeline(int filler) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_ktso_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof(KTS_SIG_FILES) / sizeof(KTS_SIG_FILES[0]); i++) {
+        th_write_file(TH_PATH(tmp, KTS_SIG_FILES[i].path), KTS_SIG_FILES[i].text);
+    }
+    for (int i = 0; i < filler; i++) {
+        char rel[128];
+        char body[160];
+        snprintf(rel, sizeof(rel), "src/main/kotlin/fill/Fill%d.kt", i);
+        snprintf(body, sizeof(body), "package fill\n\nclass Fill%d {\n    fun v%d(): Int = %d\n}\n",
+                 i, i, i);
+        th_write_file(TH_PATH(tmp, rel), body);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ktso.db", tmp);
+    int ok = 0;
+    char *json = NULL;
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    if (p && cbm_pipeline_run(p) == 0) {
+        sqlite3 *db = NULL;
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+            sqlite3_prepare_v2(db, "SELECT defs_json FROM lsp_surface WHERE rel_path = ?1", -1, &st,
+                               NULL) == SQLITE_OK &&
+            sqlite3_bind_text(st, 1, "src/main/kotlin/os/b/Api.kt", -1, SQLITE_STATIC) == SQLITE_OK &&
+            sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
+            json = strdup((const char *)sqlite3_column_text(st, 0));
+        }
+        sqlite3_finalize(st);
+        sqlite3_close(db);
+    }
+    cbm_pipeline_free(p);
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMLSPDef *defs = NULL;
+    int count = json ? cbm_lsp_surface_defs_from_json(&arena, json, &defs) : -1;
+    const CBMLSPDef *take = NULL;
+    for (int i = 0; i < count; i++) {
+        if (defs[i].short_name && strcmp(defs[i].short_name, "take") == 0) {
+            take = &defs[i];
+        }
+    }
+    if (!take) {
+        printf("\n  take: no stored definition (surface %s)\n", json ? "read" : "missing");
+    } else if (!take->type_scope || !strstr(take->type_scope, "os.a.Thing")) {
+        printf("\n  take: the stored identities name no os.a.Thing (%s)\n",
+               take->type_scope ? take->type_scope : "none");
+    } else {
+        CBMTypeRegistry reg;
+        cbm_registry_init(&reg, &arena);
+        cbm_kotlin_register_lsp_defs(&arena, &reg, defs, count, NULL);
+        const CBMRegisteredFunc *f = cbm_registry_lookup_func(&reg, take->qualified_name);
+        const CBMType *const *pt = f && f->signature && f->signature->kind == CBM_TYPE_FUNC
+                                       ? f->signature->data.func.param_types
+                                       : NULL;
+        int n = 0;
+        while (pt && pt[n]) {
+            n++;
+        }
+        ok = n == 4 && kts_ends_with(kts_type_name(pt[0]), "Int") &&
+             kts_ends_with(kts_type_name(pt[1]), "os.a.Thing") &&
+             kts_ends_with(kts_type_name(pt[2]), "String") && cbm_type_is_unknown(pt[3]);
+        if (!ok) {
+            printf("\n  take: %d slots:", n);
+            for (int i = 0; i < n; i++) {
+                const char *name = kts_type_name(pt[i]);
+                printf(" %s", name ? name : (cbm_type_is_unknown(pt[i]) ? "?" : "<other>"));
+            }
+            printf("\n");
+        }
+    }
+    cbm_arena_destroy(&arena);
+    free(json);
+    th_rmtree(tmp);
+    return ok;
+}
+
+/* ── Properties of one owner from several files ──────────────────────── */
+
+/* Index `files` plus `filler` small files into *ix (as kts_index). */
+static int kts_index_files(KtsIndex *ix, const KtsFile *files, size_t count, int filler) {
+    memset(ix, 0, sizeof(*ix));
+    snprintf(ix->tmp, sizeof(ix->tmp), "%s/cbm_ktsm_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(ix->tmp)) {
+        return -1;
+    }
+    for (size_t i = 0; i < count; i++) {
+        th_write_file(TH_PATH(ix->tmp, files[i].path), files[i].text);
+    }
+    for (int i = 0; i < filler; i++) {
+        char rel[128];
+        char body[160];
+        snprintf(rel, sizeof(rel), "src/main/kotlin/fill/Fill%d.kt", i);
+        snprintf(body, sizeof(body), "package fill\n\nclass Fill%d {\n    fun v%d(): Int = %d\n}\n",
+                 i, i, i);
+        th_write_file(TH_PATH(ix->tmp, rel), body);
+    }
+    snprintf(ix->db_path, sizeof(ix->db_path), "%s/ktsm.db", ix->tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(ix->tmp, ix->db_path, CBM_MODE_FULL);
+    if (!p) {
+        return -1;
+    }
+    int rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    if (rc != 0 || sqlite3_open_v2(ix->db_path, &ix->db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        return -1;
+    }
+    return 0;
+}
+
+/* Two extension properties `x` on a.Foo, in packages b and d; the user file
+ * imports d's. kotlinc 2.2.20 runs it and prints d.DT.m. The partner has only
+ * b's, which the user file does not import: kotlinc rejects it ("unresolved
+ * reference 'x'"). An extension property is a top-level property without a
+ * receiver type, so no file's view lists it among Foo's properties: the
+ * engine gives no answer through x (the name chain may draw, as on main), and
+ * never b's. */
+static const KtsFile KTS_EXT_FILES[] = {
+    {"src/main/kotlin/a/Foo.kt", "package a\n\nclass Foo\n"},
+    {"src/main/kotlin/b/BX.kt",
+     "package b\n\nimport a.Foo\n\nclass BT {\n    fun m(): String = \"b.BT.m\"\n}\n\n"
+     "val Foo.x: BT\n    get() = BT()\n"},
+    {"src/main/kotlin/d/DX.kt",
+     "package d\n\nimport a.Foo\n\nclass DT {\n    fun m(): String = \"d.DT.m\"\n}\n\n"
+     "val Foo.x: DT\n    get() = DT()\n"},
+    {"src/main/kotlin/u/User.kt",
+     "package u\n\nimport a.Foo\nimport d.x\n\nfun use(foo: Foo): String = foo.x.m()\n"},
+    {"src/main/kotlin/w/User2.kt",
+     "package w\n\nimport a.Foo\n\nfun use2(foo: Foo): String = foo.x.m()\n"},
+};
+
+/* One class p.Foo in two modules (m1, m2), each with its own property. The
+ * user file of m1 reads m1's: kotlinc 2.2.20 on m1 alone prints p.X1.m. Both
+ * Foo files are of one package, so a file sees both or neither (its package,
+ * an import and the reach of identities all admit a package whole), as its
+ * per-file registry did: no engine edge reaches m2's type. (The engine gives
+ * no answer through a property of a class declared in another file, on main
+ * too: the name chain draws ux's call.) */
+static const KtsFile KTS_TWO_MODULE_FILES[] = {
+    {"m1/src/main/kotlin/p/Foo.kt",
+     "package p\n\nclass X1 {\n    fun m(): String = \"p.X1.m\"\n}\n\nclass Foo {\n"
+     "    val x: X1 = X1()\n}\n"},
+    {"m2/src/main/kotlin/p/Foo.kt",
+     "package p\n\nclass Y2 {\n    fun m(): String = \"p.Y2.m\"\n}\n\nclass Foo {\n"
+     "    val y: Y2 = Y2()\n}\n"},
+    {"m1/src/main/kotlin/q/User.kt",
+     "package q\n\nimport p.Foo\n\nfun ux(f: Foo): String = f.x.m()\n"},
+};
+
+static int kts_owner_props(int filler) {
+    KtsIndex ix;
+    int ok = kts_index_files(&ix, KTS_EXT_FILES, sizeof(KTS_EXT_FILES) / sizeof(KTS_EXT_FILES[0]),
+                             filler) == 0;
+    if (ok) {
+        ok &= kts_expect_no_engine_to(&ix, "use", "m", "BT.m");
+        ok &= kts_expect_no_engine_to(&ix, "use2", "m", "BT.m");
+    } else {
+        printf("\n  indexing the extension-property fixture failed\n");
+    }
+    kts_close(&ix);
+    KtsIndex two;
+    int ok2 = kts_index_files(&two, KTS_TWO_MODULE_FILES,
+                              sizeof(KTS_TWO_MODULE_FILES) / sizeof(KTS_TWO_MODULE_FILES[0]),
+                              filler) == 0;
+    if (ok2) {
+        ok2 &= kts_expect_no_engine_to(&two, "ux", "m", "Y2");
+    } else {
+        printf("\n  indexing the two-module fixture failed\n");
+    }
+    kts_close(&two);
+    return ok && ok2;
+}
+
+TEST(kotlin_type_scope_owner_properties_sequential) {
+    ASSERT_TRUE(kts_owner_props(0));
+    PASS();
+}
+
+TEST(kotlin_type_scope_owner_properties_parallel) {
+    ASSERT_TRUE(kts_owner_props(60));
+    PASS();
+}
+
+TEST(kotlin_type_scope_ordered_signature_sequential) {
+    ASSERT_TRUE(kts_signature_through_pipeline(0));
+    PASS();
+}
+
+TEST(kotlin_type_scope_ordered_signature_parallel) {
+    ASSERT_TRUE(kts_signature_through_pipeline(60));
+    PASS();
+}
+
 SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_own_package_return_sequential);
     RUN_TEST(kotlin_type_scope_own_package_return_parallel);
@@ -504,4 +741,8 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_imported_supertype_parallel);
     RUN_TEST(kotlin_type_scope_super_overload_sequential);
     RUN_TEST(kotlin_type_scope_super_overload_parallel);
+    RUN_TEST(kotlin_type_scope_ordered_signature_sequential);
+    RUN_TEST(kotlin_type_scope_ordered_signature_parallel);
+    RUN_TEST(kotlin_type_scope_owner_properties_sequential);
+    RUN_TEST(kotlin_type_scope_owner_properties_parallel);
 }
