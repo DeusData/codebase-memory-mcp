@@ -1431,9 +1431,10 @@ TEST(mcp_metadata_byte_budget) {
     /* Seed discovery and independent pagination have a reviewed budget:
      * 21 KiB overall (raised from 20 KiB for the infra filters and the
      * topology/deploy/run trace modes: one usage hint per mode keeps them
-     * findable); only detect_changes may exceed the 3200-byte per-tool
-     * ceiling, with its own 4096-byte bound. */
-    ASSERT_LT((int)strlen(json), 21 * 1024);
+     * findable), plus 256 bytes for search_graph pattern descriptions.
+     * Only detect_changes may exceed the 3200-byte per-tool ceiling,
+     * with its own 4096-byte bound. */
+    ASSERT_LT((int)strlen(json), (21 * 1024) + 256);
 
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ASSERT_NOT_NULL(doc);
@@ -1726,6 +1727,41 @@ TEST(mcp_tools_array_schemas_have_items) {
         p = end;
     }
 
+    free(json);
+    PASS();
+}
+
+TEST(mcp_search_graph_pattern_descriptions_issue2050) {
+    char *json = cbm_mcp_tools_list();
+    ASSERT_NOT_NULL(json);
+    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *tools = yyjson_obj_get(yyjson_doc_get_root(doc), "tools");
+    yyjson_val *tool;
+    yyjson_arr_iter iter;
+    yyjson_arr_iter_init(tools, &iter);
+    yyjson_val *search = NULL;
+    while ((tool = yyjson_arr_iter_next(&iter)) != NULL) {
+        const char *name = yyjson_get_str(yyjson_obj_get(tool, "name"));
+        if (name && strcmp(name, "search_graph") == 0) {
+            search = tool;
+            break;
+        }
+    }
+    ASSERT_NOT_NULL(search);
+    yyjson_val *schema = yyjson_obj_get(search, "inputSchema");
+    yyjson_val *props = yyjson_obj_get(schema, "properties");
+    ASSERT_NOT_NULL(props);
+    const char *names[] = {"name_pattern", "qn_pattern", "file_pattern"};
+    const char *terms[] = {"regex", "regex", "glob"};
+    for (size_t i = 0; i < 3; i++) {
+        yyjson_val *field = yyjson_obj_get(props, names[i]);
+        ASSERT_NOT_NULL(field);
+        const char *description = yyjson_get_str(yyjson_obj_get(field, "description"));
+        ASSERT_NOT_NULL(description);
+        ASSERT_NOT_NULL(strstr(description, terms[i]));
+    }
+    yyjson_doc_free(doc);
     free(json);
     PASS();
 }
@@ -28875,6 +28911,7 @@ SUITE(mcp) {
     RUN_TEST(mcp_tool_annotations_only_mutators_are_writable_issue2118);
     RUN_TEST(mcp_index_repository_declares_name_override_issue571);
     RUN_TEST(mcp_tools_array_schemas_have_items);
+    RUN_TEST(mcp_search_graph_pattern_descriptions_issue2050);
     RUN_TEST(mcp_ingest_traces_items_disallow_additional_properties_issue731);
     RUN_TEST(mcp_get_architecture_aspects_schema_enum_pr560);
     RUN_TEST(mcp_get_architecture_behavior_evidence_schema);

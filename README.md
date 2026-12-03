@@ -969,6 +969,16 @@ mode. `index_status` keeps describing the published graph and its freshness.
 | `manage_adr` | CRUD for Architecture Decision Records (`get` reads, `update` replaces the whole document, `set_sections` rewrites only the named sections and leaves every other byte untouched, `sections` lists headings). Query modes do not wait behind a same-project reindex; writes remain serialized. |
 | `ingest_traces` | Store observed call paths or caller/callee pairs under a run label. Both endpoints must resolve to indexed symbols; unresolved names are reported. |
 
+`search_graph` uses different pattern syntax for its filters:
+
+- `name_pattern` and `qn_pattern` are regular expressions on symbol names and
+  qualified names, for example `.*Handler.*`.
+- `file_pattern` filters repository-relative paths with glob-style `*` and `?`
+  wildcards, which can match across `/`. For example, `src/*` matches paths
+  under `src/`. Without `*` or `?`, it matches a path substring, so `handler`
+  matches `src/handler.c`. Bracket character classes such as `[a-z]` are not
+  supported. Path matching is case-insensitive for ASCII characters.
+
 `manage_adr(mode='set_sections')` writes one or more sections by name and splices them into the stored document, so text outside the named sections (including a preamble, code fences and section ordering) is preserved byte-for-byte. Any `## Heading` works, not just the conventional PURPOSE / STACK / ARCHITECTURE / PATTERNS / TRADEOFFS / PHILOSOPHY set; names match exactly, including case. Writing the same section twice is a no-op, so a retry after a lost response cannot duplicate content.
 
 `manage_adr` query modes (`get` and `sections`) use the server's cached query store so they can proceed while a same-project reindex is running. If another process publishes a replacement store during reindexing, they can return the pre-publication ADR until idle eviction refreshes that cache. Updates remain serialized through the project mutation guard.
