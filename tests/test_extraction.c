@@ -1916,6 +1916,104 @@ TEST(csharp_method_return_type) {
     PASS();
 }
 
+/* "name=0|1" for each label/name pair, "name=?" when there is no such def, so
+ * one comparison shows every is_exported at once. */
+static const char *exported_flags(CBMFileResult *r, const char *const *pairs, char *buf,
+                                  size_t cap) {
+    size_t used = 0;
+    buf[0] = '\0';
+    for (int p = 0; pairs[p]; p += 2) {
+        const char *flag = "?";
+        for (int i = 0; i < r->defs.count; i++) {
+            const CBMDefinition *d = &r->defs.items[i];
+            if (d->label && d->name && strcmp(d->label, pairs[p]) == 0 &&
+                strcmp(d->name, pairs[p + 1]) == 0) {
+                flag = d->is_exported ? "1" : "0";
+                break;
+            }
+        }
+        used += (size_t)snprintf(buf + used, cap - used, "%s%s=%s", used ? " " : "",
+                                 pairs[p + 1], flag);
+        if (used >= cap) {
+            break;
+        }
+    }
+    return buf;
+}
+
+/* Java and C# visibility is a keyword, not the case of the first letter:
+ * public/protected members are visible outside the package (Java) or assembly
+ * (C#); private, package-private and C# internal ones are not. Interface
+ * members and C# explicit interface implementations are public without one. */
+TEST(jvm_csharp_is_exported_from_access_keywords) {
+    char buf[CBM_SZ_1K];
+    CBMFileResult *r = extract("package app;\n"
+                               "public class Account {\n"
+                               "  public int balance;\n"
+                               "  protected int limit;\n"
+                               "  int count;\n"
+                               "  private int Secret;\n"
+                               "  public void deposit(int n) {}\n"
+                               "  protected void audit() {}\n"
+                               "  void touch() {}\n"
+                               "  private void Reset() {}\n"
+                               "  public static class Builder {}\n"
+                               "  private static class Cache {}\n"
+                               "}\n"
+                               "interface Store {\n"
+                               "  void save();\n"
+                               "}\n",
+                               CBM_LANG_JAVA, "t", "app/Account.java");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const java_pairs[] = {
+        "Class",  "Account", "Field",  "balance", "Field",  "limit",   "Field",  "count",
+        "Field",  "Secret",  "Method", "deposit", "Method", "audit",   "Method", "touch",
+        "Method", "Reset",   "Class",  "Builder", "Class",  "Cache",   "Interface",
+        "Store",  "Method",  "save",   NULL};
+    ASSERT_STR_EQ(exported_flags(r, java_pairs, buf, sizeof(buf)),
+                  "Account=1 balance=1 limit=1 count=0 Secret=0 deposit=1 audit=1 touch=0 "
+                  "Reset=0 Builder=1 Cache=0 Store=0 save=1");
+    cbm_free_result(r);
+
+    r = extract("namespace App {\n"
+                "public class Basket : System.IDisposable {\n"
+                "  public int Count;\n"
+                "  private int _total;\n"
+                "  internal int Version;\n"
+                "  protected int Owner;\n"
+                "  int Hidden;\n"
+                "  public string Name { get; set; }\n"
+                "  private string Secret { get; set; }\n"
+                "  public void AddItem() {}\n"
+                "  private void Recalculate() {}\n"
+                "  internal void Sync() {}\n"
+                "  protected internal void Notify() {}\n"
+                "  private protected void Trace() {}\n"
+                "  void Implicit() {}\n"
+                "  void System.IDisposable.Dispose() {}\n"
+                "}\n"
+                "interface IStore { void Save(); }\n"
+                "internal class Cache {}\n"
+                "}\n",
+                CBM_LANG_CSHARP, "t", "Basket.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const cs_pairs[] = {
+        "Class",  "Basket",  "Field",  "Count",       "Field",  "_total",   "Field",
+        "Version", "Field",  "Owner",  "Field",       "Hidden", "Field",    "Name",
+        "Field",  "Secret",  "Method", "AddItem",     "Method", "Recalculate",
+        "Method", "Sync",    "Method", "Notify",      "Method", "Trace",    "Method",
+        "Implicit", "Method", "Dispose", "Interface", "IStore", "Method",   "Save",
+        "Class",  "Cache",   NULL};
+    ASSERT_STR_EQ(exported_flags(r, cs_pairs, buf, sizeof(buf)),
+                  "Basket=1 Count=1 _total=0 Version=0 Owner=1 Hidden=0 Name=1 Secret=0 "
+                  "AddItem=1 Recalculate=0 Sync=0 Notify=1 Trace=0 Implicit=0 Dispose=1 "
+                  "IStore=0 Save=1 Cache=0");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Methods in an `impl` block publish their declared return type like a free
  * `fn` does; a method without `->` has none. */
 TEST(rust_impl_method_return_type) {
@@ -17512,6 +17610,7 @@ SUITE(extraction) {
     RUN_TEST(ruby_constructor_callee_is_constant_path);
     RUN_TEST(csharp_class);
     RUN_TEST(csharp_method_return_type);
+    RUN_TEST(jvm_csharp_is_exported_from_access_keywords);
     RUN_TEST(csharp_interface);
     RUN_TEST(csharp_extension_block_members);
     RUN_TEST(csharp_constructor_of_type_named_extension);
