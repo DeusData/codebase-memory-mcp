@@ -69,8 +69,15 @@
  * surface has neither: a dependent re-resolved against it would lose the
  * engine answers a full index gives through the identities of that file's
  * Java declarations, and read such a supertype as the raw text or not at all;
- * it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 8 };
+ * it must be re-extracted.
+ * 9: Kotlin defs carry their declared types' identities in "ty" (the Kotlin
+ * row of type_scope.c); "ret" holds a Kotlin function's declared return type,
+ * "spt" a nullable parameter's user type (`t: Foo?`: Foo, not "?"), and "emb"
+ * every segment of a supertype (`: a.b.Base()`: a.b.Base, not "a"). A
+ * version-8 surface holds a Kotlin file's defs without them: a dependent
+ * re-resolved against it would lose the engine answers a full index gives
+ * through that file's declared types; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 9 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still

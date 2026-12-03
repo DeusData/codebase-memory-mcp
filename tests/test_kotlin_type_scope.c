@@ -586,6 +586,122 @@ TEST(kotlin_type_scope_incremental_return_removed) {
     PASS();
 }
 
+/* One statement on a writable connection; true when it changed exactly one row. */
+static bool kts_exec_one(const char *db_path, const char *sql) {
+    sqlite3 *db = NULL;
+    bool ok = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK &&
+              sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK && sqlite3_changes(db) == 1;
+    sqlite3_close(db);
+    return ok;
+}
+
+/* The stored surface row of rel (malloc'd), or NULL. */
+static char *kts_surface_row(const char *db_path, const char *rel) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    char *out = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db,
+                           "SELECT defs_json FROM lsp_surface WHERE project = 'ktsinc' AND "
+                           "rel_path = ?1",
+                           -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(st, 1, rel, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
+        out = strdup((const char *)sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return out;
+}
+
+/* Box.kt's stored surface rewritten as a version-8 binary wrote it: codec
+ * version 8, no "ty" on its defs (that binary gave a Kotlin definition no
+ * declared-type identity). Then a function added to Caller.kt, which
+ * re-parses that file only. A version-8 surface is not reused: Box.kt's row
+ * afterwards is a full index's, and g2, which needs the k21.d.Widget identity
+ * of Box.get()'s Widget, keeps its engine answer; the graph's engine edges
+ * are a full index's of the edited tree. Reused, the row would keep no
+ * identity and g2 would lose k21.d.Widget.name. */
+TEST(kotlin_type_scope_old_codec_surface_not_reused) {
+    KtsIndex inc;
+    memset(&inc, 0, sizeof(inc));
+    snprintf(inc.tmp, sizeof(inc.tmp), "%s/cbm_ktsv_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(inc.tmp));
+    char repo[512];
+    char inc_db[600];
+    char full_db[600];
+    snprintf(repo, sizeof(repo), "%s/repo", inc.tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", inc.tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", inc.tmp);
+    for (size_t i = 0; i < sizeof(KTS_FILES) / sizeof(KTS_FILES[0]); i++) {
+        th_write_file(TH_PATH(repo, KTS_FILES[i].path), KTS_FILES[i].text);
+    }
+    cbm_pipeline_incremental_test_reset_faults();
+    bool ok = kts_pipeline(repo, inc_db, NULL);
+    const char *box_rel = "src/main/kotlin/k21/e/Box.kt";
+    bool rewritten =
+        ok && kts_exec_one(inc_db,
+                           "UPDATE lsp_surface SET defs_json = json_set(defs_json, '$.v', 8, "
+                           "'$.lsp', json((SELECT json_group_array(json(json_remove(e.value, "
+                           "'$.ty'))) FROM json_each(lsp_surface.defs_json, '$.lsp') AS e))) "
+                           "WHERE project = 'ktsinc' AND rel_path = 'src/main/kotlin/k21/e/Box.kt' "
+                           "AND instr(defs_json, '\"ty\":') > 0");
+    if (!rewritten) {
+        printf("\n  Box.kt's stored surface was not rewritten\n");
+        ok = false;
+    }
+    const char *caller_rel = "src/main/kotlin/k21/c/Caller.kt";
+    const char *text = NULL;
+    for (size_t i = 0; i < sizeof(KTS_FILES) / sizeof(KTS_FILES[0]); i++) {
+        if (strcmp(KTS_FILES[i].path, caller_rel) == 0) {
+            text = KTS_FILES[i].text;
+        }
+    }
+    const char *last = "    fun g8(): String = Maker5().make().f()\n}\n";
+    const char *at = text ? strstr(text, last) : NULL;
+    ok = ok && at;
+    if (at) {
+        char edited[4096];
+        snprintf(edited, sizeof(edited),
+                 "%.*s    fun g8(): String = Maker5().make().f()\n\n    fun g11(): Int = 11\n}\n",
+                 (int)(at - text), text);
+        th_write_file(TH_PATH(repo, caller_rel), edited);
+    }
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    ok = ok && kts_pipeline(repo, inc_db, &route) && kts_pipeline(repo, full_db, NULL);
+    printf("  after a version-8 surface: route %d\n", (int)route);
+    char *inc_row = kts_surface_row(inc_db, box_rel);
+    char *full_row = kts_surface_row(full_db, box_rel);
+    bool row_same = inc_row && full_row && strcmp(inc_row, full_row) == 0;
+    if (!row_same) {
+        printf("\n  route %d; Box.kt's row:\n  incremental: %s\n  full: %s\n", (int)route,
+               inc_row ? inc_row : "(none)", full_row ? full_row : "(none)");
+    }
+    free(inc_row);
+    free(full_row);
+    sqlite3 *full = NULL;
+    bool opened = sqlite3_open_v2(inc_db, &inc.db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+                  sqlite3_open_v2(full_db, &full, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK;
+    char *a = opened ? kts_engine_edges(inc.db) : NULL;
+    char *b = opened ? kts_engine_edges(full) : NULL;
+    bool same = a && b && strcmp(a, b) == 0;
+    if (!same) {
+        printf("\n  incremental:\n%s\n  full:\n%s\n", a ? a : "(none)", b ? b : "(none)");
+    }
+    int g2 = opened ? kts_check_imported_return(&inc) : 0;
+    free(a);
+    free(b);
+    if (full) {
+        sqlite3_close(full);
+    }
+    kts_close(&inc);
+    ASSERT_TRUE(ok);
+    ASSERT_TRUE(row_same);
+    ASSERT_TRUE(same);
+    ASSERT_TRUE(g2);
+    PASS();
+}
+
 #define KTS_ROUTES(name, check)                                                                 \
     TEST(kotlin_type_scope_##name##_sequential) {                                               \
         ASSERT_TRUE(kts_run(0, check));                                                         \
@@ -853,6 +969,7 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_incremental_return_added);
     RUN_TEST(kotlin_type_scope_incremental_return_changed);
     RUN_TEST(kotlin_type_scope_incremental_return_removed);
+    RUN_TEST(kotlin_type_scope_old_codec_surface_not_reused);
     RUN_TEST(kotlin_type_scope_explicit_import_sequential);
     RUN_TEST(kotlin_type_scope_explicit_import_parallel);
     RUN_TEST(kotlin_type_scope_imported_return_sequential);
