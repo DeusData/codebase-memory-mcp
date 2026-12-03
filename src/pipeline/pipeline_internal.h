@@ -1881,8 +1881,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      delete / patch path HANDLES that HTTP Route, as a decorator route does
  *      (extract_defs.c proto_http_route). An index built before holds none of
  *      them, so it rebuilds once on upgrade.
+ *  21: a Rust request whose URL argument is an allowlisted URL-helper call
+ *      (`make_url` / `build_url` on a literal or `format!` string) HTTP_CALLS
+ *      {via: arg_url} the Route of the path after the helper's unknown base
+ *      (extract_url_fold.c). An index built before has none of these edges
+ *      for its unchanged Rust files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 20 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 21 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
