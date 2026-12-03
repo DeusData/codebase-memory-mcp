@@ -123,6 +123,14 @@ static const KtsFile KTS_FILES[] = {
      "    println(\"g4 \" + c.g4())\n    println(\"g5 \" + c.g5())\n    println(\"g8 \" + c.g8())\n"
      "    val c6 = k21.c.Caller6()\n    println(\"g6 \" + c6.g6())\n    println(\"g7 \" + c6.g7())\n"
      "    println(\"g9 \" + k21.r.Leaf9().g9())\n    println(\"g10 \" + k21.r.Leaf10().g10())\n}\n"},
+    /* 11: a class's own name written inside it, beside its secondary
+     * constructor of that name (kotlinc 2.2.20: useCfg prints
+     * sn.Cfg.cfgName). */
+    {"src/main/kotlin/sn/Cfg.kt",
+     "package sn\n\nclass Cfg(val n: Int) {\n    constructor(s: String) : this(s.length)\n\n"
+     "    fun copyCfg(): Cfg = Cfg(n)\n\n    fun cfgName(): String = \"sn.Cfg.cfgName\"\n}\n"},
+    {"src/main/kotlin/sn/u/Use.kt",
+     "package sn.u\n\nimport sn.Cfg\n\nfun useCfg(c: Cfg): String = c.copyCfg().cfgName()\n"},
 };
 
 typedef struct {
@@ -311,6 +319,13 @@ static int kts_check_super_overload(KtsIndex *ix) {
     return ok;
 }
 
+/* 11: types are a namespace of their own: Cfg written inside Cfg names the
+ * class, not its secondary constructor, so copyCfg() returns Cfg and the next
+ * call binds its method. */
+static int kts_check_own_name(KtsIndex *ix) {
+    return kts_expect_engine(ix, "useCfg", "cfgName", "sn.Cfg.Cfg.cfgName");
+}
+
 /* 6: a declared return type of the declaring file's own package. */
 static int kts_check_own_package_return(KtsIndex *ix) {
     return kts_expect_engine(ix, "g6", "t", "k21.s.Thing.Thing.t");
@@ -486,6 +501,7 @@ KTS_ROUTES(star_import, kts_check_star_import)
 KTS_ROUTES(type_param, kts_check_type_param)
 KTS_ROUTES(imported_supertype, kts_check_imported_supertype)
 KTS_ROUTES(super_overload, kts_check_super_overload)
+KTS_ROUTES(own_name, kts_check_own_name)
 
 /* ── The ordered-signature contract, end to end ──────────────────────── */
 
@@ -741,6 +757,8 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_imported_supertype_parallel);
     RUN_TEST(kotlin_type_scope_super_overload_sequential);
     RUN_TEST(kotlin_type_scope_super_overload_parallel);
+    RUN_TEST(kotlin_type_scope_own_name_sequential);
+    RUN_TEST(kotlin_type_scope_own_name_parallel);
     RUN_TEST(kotlin_type_scope_ordered_signature_sequential);
     RUN_TEST(kotlin_type_scope_ordered_signature_parallel);
     RUN_TEST(kotlin_type_scope_owner_properties_sequential);

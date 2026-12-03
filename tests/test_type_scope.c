@@ -609,8 +609,8 @@ TEST(type_scope_nested_types_innermost_first) {
     /* The enclosing type declares Gizmo as a method: the module's Gizmo is
      * hidden, and a method is no type: nothing. */
     ASSERT_NULL(ts_row_attach(&u, &row, "p.app.Outer.m", "Method", "Gizmo", NULL, NULL, 0, NULL));
-    /* A row whose types have a namespace of their own (Java): the method
-     * declares no type, so the module's Gizmo answers. */
+    /* A row whose types have a namespace of their own (Java, Kotlin): the
+     * method declares no type, so the module's Gizmo answers. */
     row.types_own_namespace = true;
     ASSERT_STR_EQ(ts_row_attach(&u, &row, "p.app.Outer.m", "Method", "Gizmo", NULL, NULL, 0, NULL),
                   "Gizmo=p.app.Gizmo");

@@ -121,12 +121,12 @@ typedef struct {
      * supertype declares is not seen: past an enclosing type with a supertype
      * the answer is a possible type, not a proven one. */
     bool nested_types;
-    /* Types have a namespace of their own (Java, JLS 6.5): in the nested
-     * walk only a definition of a type label declares a name, so a
+    /* Types have a namespace of their own (Java, JLS 6.5; Kotlin): in the
+     * nested walk only a definition of a type label declares a name, so a
      * constructor or method named like its class leaves the class's own name
-     * written inside it naming the class (javac decides the shapes;
-     * test_java_type_scope.c 37, 38). Without it a definition of any label
-     * declares the name. */
+     * written inside it naming the class (javac and kotlinc decide the
+     * shapes; test_java_type_scope.c 37, 38, test_kotlin_type_scope.c 11).
+     * Without it a definition of any label declares the name. */
     bool types_own_namespace;
     /* Type parameters (Java): a bare name the file declares as a type
      * parameter of a class, interface, method or constructor
