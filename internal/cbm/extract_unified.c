@@ -2552,6 +2552,11 @@ static bool is_export_of_declaration(TSNode node) {
 // ordinary invocation. Static node-kind membership is therefore not enough to
 // make the whole subtree an import scope.
 static bool is_actual_import_boundary(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {
+    /* CFML's listed kinds are tag candidates. Their attributes can hold
+     * ordinary expressions, and a template include introduces no binding. */
+    if (ctx->language == CBM_LANG_CFML) {
+        return false;
+    }
     bool direct_import = spec->import_node_types && cbm_kind_in_set(node, spec->import_node_types);
     bool from_import = spec->import_from_types && cbm_kind_in_set(node, spec->import_from_types);
     if (!direct_import && !from_import) {
@@ -3152,13 +3157,17 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
         }
         bool trivia = is_unified_trivia_node(node);
         bool typespec = is_elixir_typespec_attribute(ctx, node);
-        if (!trivia && !typespec) {
-            /* Trivia consumes no semantic state. Scope expiry may be deferred
-             * until the next code-bearing node; pop restores the displaced
-             * tuple and push applies the new frame's effect, both O(1) --
-             * the old whole-stack recompute here was O(depth) per node and
-             * quadratic on the deep-nesting torture tests. */
+        /* Pop on extra nodes too. tree-sitter marks ERROR nodes extra, and an
+         * ERROR node can hold the rest of the file. Deferring expiry until the
+         * next non-extra node left the previous sibling's scope open across
+         * that recovered subtree: a #include's import scope stayed active, and
+         * every leaf paid nearest_import_ancestor's root-to-node parent walk.
+         * Pop restores the displaced tuple in O(1); the old whole-stack
+         * recompute here was quadratic on the deep-nesting torture tests. */
+        if (!typespec) {
             pop_expired_scopes(&state, depth);
+        }
+        if (!trivia && !typespec) {
             (void)push_pre_node_scope(ctx, node, spec, &state, depth);
 
             handle_string_constants(ctx, node, &state);

@@ -53,6 +53,10 @@ static const cbm_include_path_row_t IP_ROWS[] = {
      .base_file_dir = true,
      .base_root = true,
      .exactly_one = true},
+    /* CFML reads relative templates beside the includer. A leading slash
+     * uses a server mapping, so use Protobuf's unique whole-path tail rule.
+     * The fallback filter passes CFML: templates are always decided, other imports are no path. */
+    {.lang = CBM_LANG_CFML, .base_file_dir = true, .whole_path_tail = true},
 };
 
 const cbm_include_path_row_t *cbm_include_path_row(CBMLanguage lang) {
@@ -173,8 +177,18 @@ struct cbm_include_universe {
     /* false when an indexed path did not fit the rule's buffers: then no
      * uniqueness and no absence is proven */
     bool complete;
+    bool all_paths;      /* CFML templates can name any indexed file */
     uint64_t tail_steps; /* suffix keys made while building */
 };
+
+static bool ip_has_cfml(const cbm_file_info_t *files, int count) {
+    for (int i = 0; files && i < count; i++) {
+        if (files[i].language == CBM_LANG_CFML) {
+            return true;
+        }
+    }
+    return false;
+}
 
 void cbm_include_universe_free(cbm_include_universe_t *u) {
     if (!u) {
@@ -211,20 +225,27 @@ static bool ip_fold_into(char *out, size_t sz, const char *p) {
 }
 
 /* One indexed path: into the set and the suffix indexes (building only). */
-static bool ip_list_add(cbm_include_universe_t *u, const char *path) {
+static bool ip_list_add(cbm_include_universe_t *u, const char *path, bool listed_name) {
     const char *rel = cbm_arena_strdup(&u->arena, path);
-    char fold[IP_PATH_MAX];
-    if (!rel || !ip_fold_into(fold, sizeof(fold), rel)) {
+    if (!rel) {
         return false;
     }
-    const char *folded = cbm_arena_strdup(&u->arena, fold);
-    if (!folded) {
-        return false;
-    }
-    for (const char *p = folded; p;) {
-        cbm_ht_set(u->ftails, p, (void *)folded);
-        const char *slash = strchr(p, '/');
-        p = slash ? slash + SKIP_ONE : NULL;
+    /* The older rows use case-folded tails to prove absence. CFML only
+     * consults the exact index, so keep its additional paths out of that proof. */
+    if (listed_name) {
+        char fold[IP_PATH_MAX];
+        if (!ip_fold_into(fold, sizeof(fold), rel)) {
+            return false;
+        }
+        const char *folded = cbm_arena_strdup(&u->arena, fold);
+        if (!folded) {
+            return false;
+        }
+        for (const char *p = folded; p;) {
+            cbm_ht_set(u->ftails, p, (void *)folded);
+            const char *slash = strchr(p, '/');
+            p = slash ? slash + SKIP_ONE : NULL;
+        }
     }
     cbm_ht_set(u->listed, rel, (void *)rel);
     for (const char *p = rel; p;) {
@@ -260,7 +281,10 @@ cbm_include_universe_t *cbm_include_universe_new(const cbm_file_info_t *files, i
         cbm_include_universe_free(u);
         return NULL;
     }
+    /* Keep the usual name-filtered inventory in repos without CFML. */
+    bool has_cfml = ip_has_cfml(files, count);
     u->complete = true;
+    u->all_paths = has_cfml;
     for (int i = 0; files && i < count; i++) {
         const char *rel = files[i].rel_path;
         if (!rel || !rel[0]) {
@@ -268,14 +292,19 @@ cbm_include_universe_t *cbm_include_universe_new(const cbm_file_info_t *files, i
         }
         const char *base = strrchr(rel, '/');
         base = base ? base + SKIP_ONE : rel;
-        if (!cbm_include_path_listed_name(base) || cbm_ht_get(u->listed, rel)) {
+        bool listed_name = cbm_include_path_listed_name(base);
+        if ((!has_cfml && !listed_name) || cbm_ht_get(u->listed, rel)) {
             continue; /* a name no row's import names, or listed already */
         }
         if (strlen(rel) >= IP_PATH_MAX) {
-            u->complete = false; /* a path the rule cannot hold */
-            continue;
+            u->complete = u->complete && !listed_name;
+            if (!has_cfml) {
+                continue;
+            }
+            /* CFML still counts long paths when checking tail uniqueness. */
+            listed_name = false;
         }
-        if (!ip_list_add(u, rel)) {
+        if (!ip_list_add(u, rel, listed_name)) {
             cbm_include_universe_free(u);
             return NULL;
         }
@@ -285,27 +314,31 @@ cbm_include_universe_t *cbm_include_universe_new(const cbm_file_info_t *files, i
 
 enum { IP_EXISTS_NO = 0, IP_EXISTS_YES = 1, IP_EXISTS_UNKNOWN = 2 };
 
-/* A file of the run (a File node), or an indexed one; unknown when the
- * universe is not whole for a name a row keeps. */
-static int ip_exists(const cbm_include_universe_t *u, const cbm_gbuf_t *graph, const char *project,
-                     const char *rel) {
-    if (graph && project && cbm_pipeline_file_node(graph, project, rel)) {
-        return IP_EXISTS_YES;
+/* An indexed file: the listed path itself; unknown when the universe is not
+ * whole for a name a row keeps. Never a node found by name: a File node's
+ * name joins the path's segments with dots, so a.b.proto and a/b.proto share
+ * one (protoc, make and a CFML engine open only the file the path names). A
+ * CFML template may name any indexed file (`template`). Any other import of a
+ * name no row keeps is no file to the rule before the listing is asked: a
+ * CFML file in the run lists every path, and a Make include of such a name
+ * must not become the rule's answer only then. */
+static int ip_exists(const cbm_include_universe_t *u, const char *rel, bool template) {
+    const char *base = strrchr(rel, '/');
+    base = base ? base + SKIP_ONE : rel;
+    if (!template && !cbm_include_path_listed_name(base)) {
+        return IP_EXISTS_NO;
     }
     if (cbm_ht_get(u->listed, rel)) {
         return IP_EXISTS_YES;
     }
-    const char *base = strrchr(rel, '/');
-    base = base ? base + SKIP_ONE : rel;
-    return u->complete || !cbm_include_path_listed_name(base) ? IP_EXISTS_NO : IP_EXISTS_UNKNOWN;
+    return (template ? u->all_paths : u->complete) ? IP_EXISTS_NO : IP_EXISTS_UNKNOWN;
 }
 
 /* Of the candidates, the one that names a file; NULL when none does, when
  * (exactly one required) several do, or when existence is unknown for a
  * candidate that decides the answer. */
-static const char *ip_pick(const cbm_include_universe_t *u, const cbm_gbuf_t *graph,
-                           const char *project, char cands[][IP_PATH_MAX], int n, bool exactly_one,
-                           char *buf, size_t buf_sz) {
+static const char *ip_pick(const cbm_include_universe_t *u, char cands[][IP_PATH_MAX], int n,
+                           bool exactly_one, char *buf, size_t buf_sz) {
     const char *hit = NULL;
     for (int i = 0; i < n; i++) {
         bool dup = false;
@@ -315,7 +348,7 @@ static const char *ip_pick(const cbm_include_universe_t *u, const cbm_gbuf_t *gr
         if (dup) {
             continue;
         }
-        int ex = ip_exists(u, graph, project, cands[i]);
+        int ex = ip_exists(u, cands[i], false);
         if (ex == IP_EXISTS_UNKNOWN) {
             return NULL;
         }
@@ -344,7 +377,9 @@ static const char *ip_unique_tail(const cbm_include_universe_t *u,
                                   size_t buf_sz) {
     const char *base = strrchr(key, '/');
     base = base ? base + SKIP_ONE : key;
-    if (!base[0] || !ip_row_names(row, base) || !u->complete) {
+    bool complete =
+        row->lang == CBM_LANG_CFML ? u->all_paths : u->complete && ip_row_names(row, base);
+    if (!base[0] || !complete) {
         return NULL; /* a name the universe does not keep, or not whole */
     }
     const ip_tail_t *e = cbm_ht_get(u->tails, key);
@@ -392,6 +427,43 @@ static bool ip_virtual_ok(const char *p) {
     return true;
 }
 
+/* A doubled hash spells a literal hash. Any other hash can start an
+ * expression, which the index cannot evaluate. */
+static bool ip_cfml_literal(char *out, size_t size, const char *raw) {
+    size_t n = 0;
+    for (; *raw && n + 1 < size; raw++) {
+        if (*raw == '#' && *++raw != '#') {
+            return false;
+        }
+        out[n++] = *raw;
+    }
+    out[n] = '\0';
+    return !*raw && n > 0;
+}
+
+static cbm_include_path_verdict_t ip_cfml_resolve(const cbm_include_universe_t *u,
+                                                  const cbm_include_path_row_t *row,
+                                                  const char *rel, const char *raw, char *buf,
+                                                  size_t buf_sz) {
+    char path[IP_PATH_MAX];
+    char key[IP_PATH_MAX];
+    if (!u || !ip_cfml_literal(path, sizeof(path), raw)) {
+        return CBM_INCLUDE_PATH_NONE;
+    }
+    if (path[0] == '/' && row->whole_path_tail) {
+        const char *target = ip_unique_tail(u, row, path + SKIP_ONE, buf, buf_sz);
+        return target ? CBM_INCLUDE_PATH_FILE : CBM_INCLUDE_PATH_NO_FILE;
+    }
+    char dir[IP_PATH_MAX];
+    if (row->base_file_dir && ip_dirname(dir, sizeof(dir), rel) &&
+        ip_join(key, sizeof(key), dir, path) && ip_exists(u, key, true) == IP_EXISTS_YES &&
+        strlen(key) < buf_sz) {
+        memcpy(buf, key, strlen(key) + SKIP_ONE);
+        return CBM_INCLUDE_PATH_FILE;
+    }
+    return CBM_INCLUDE_PATH_NO_FILE;
+}
+
 cbm_include_path_verdict_t cbm_include_path_resolve(const cbm_include_universe_t *u,
                                                     const cbm_gbuf_t *graph, const char *project,
                                                     const char *rel, CBMLanguage lang,
@@ -402,6 +474,12 @@ cbm_include_path_verdict_t cbm_include_path_resolve(const cbm_include_universe_t
         return CBM_INCLUDE_PATH_NOT_A_PATH;
     }
     const char *p = imp->module_path;
+    (void)graph; /* existence is the listed path, never a node found by name */
+    (void)project;
+    if (lang == CBM_LANG_CFML) {
+        return imp->kind == CBM_IMPORT_KIND_TEMPLATE ? ip_cfml_resolve(u, row, rel, p, buf, buf_sz)
+                                                     : CBM_INCLUDE_PATH_NOT_A_PATH;
+    }
     if (row->path_needs_suffix) {
         bool named = false;
         for (const char *const *s = row->suffixes; s && *s; s++) {
@@ -436,7 +514,7 @@ cbm_include_path_verdict_t cbm_include_path_resolve(const cbm_include_universe_t
     if (row->base_root && ip_join(cands[n], sizeof(cands[n]), "", p)) {
         n++;
     }
-    if (ip_pick(u, graph, project, cands, n, row->exactly_one, buf, buf_sz)) {
+    if (ip_pick(u, cands, n, row->exactly_one, buf, buf_sz)) {
         /* A tail row gets here only when several indexed files end with the
          * path: the one beside the importer is an assumption about the include
          * root. Below the root, a base is an assumption about the directory
@@ -450,7 +528,9 @@ cbm_include_path_verdict_t cbm_include_path_resolve(const cbm_include_universe_t
 }
 
 /* The file's Module node (named by its path) when it has one: the node a
- * module-path import named before; else its File node. */
+ * module-path import named before; else its File node. Only a node of that
+ * exact file (a node found by name may be another file's); NULL when the file
+ * has neither. */
 static const cbm_gbuf_node_t *ip_file_target(const cbm_pipeline_ctx_t *ctx, const char *path) {
     const cbm_gbuf_node_t **hits = NULL;
     int n = 0;
@@ -462,13 +542,15 @@ static const cbm_gbuf_node_t *ip_file_target(const cbm_pipeline_ctx_t *ctx, cons
             }
         }
     }
-    return cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, path);
+    const cbm_gbuf_node_t *f = cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, path);
+    return f && f->file_path && strcmp(f->file_path, path) == 0 ? f : NULL;
 }
 
 bool cbm_include_path_decides(const cbm_pipeline_ctx_t *ctx, const char *rel, CBMLanguage lang,
                               const CBMImport *imp, const cbm_gbuf_node_t **out) {
     *out = NULL;
-    if (!ctx || !ctx->include_universe || !cbm_include_path_row(lang)) {
+    bool template = imp && lang == CBM_LANG_CFML && imp->kind == CBM_IMPORT_KIND_TEMPLATE;
+    if (!ctx || (!ctx->include_universe && !template) || !cbm_include_path_row(lang)) {
         return false;
     }
     char buf[IP_PATH_MAX];
@@ -482,8 +564,54 @@ bool cbm_include_path_decides(const cbm_pipeline_ctx_t *ctx, const char *rel, CB
     }
     /* proven to name no repository file: neither a file nor a symbol of the
      * repository can be its target. Otherwise (not a path, several files,
-     * unknown) main's strategies decide. */
-    return v == CBM_INCLUDE_PATH_NO_FILE;
+     * unknown) main's strategies propose the target, and
+     * cbm_include_path_accepts judges it. A template path never falls
+     * through to the symbol strategies. */
+    return template || v == CBM_INCLUDE_PATH_NO_FILE;
+}
+
+/* `s` ends with `tail` at a '/' boundary (or is it). */
+static bool ip_ends_with_path(const char *s, const char *tail) {
+    size_t n = strlen(s);
+    size_t t = strlen(tail);
+    return t > 0 && n >= t && strcmp(s + n - t, tail) == 0 && (n == t || s[n - t - 1] == '/');
+}
+
+bool cbm_include_path_accepts(const cbm_pipeline_ctx_t *ctx, const char *rel, CBMLanguage lang,
+                              const CBMImport *imp, const cbm_gbuf_node_t *target) {
+    const cbm_include_path_row_t *row = cbm_include_path_row(lang);
+    if (!row || !target || lang == CBM_LANG_CFML) {
+        return true; /* not a path row, nothing proposed, or CFML (see its row) */
+    }
+    (void)ctx;
+    const char *fp = target->file_path;
+    const char *p = imp ? imp->module_path : NULL;
+    if (!fp || !p || !p[0] || !rel) {
+        return false;
+    }
+    /* the named path itself, or a file that ends with it */
+    if (ip_ends_with_path(fp, p)) {
+        return true;
+    }
+    /* one of the rule's own candidates: the path from the importer's
+     * directory or from the root, `.` and `..` folded */
+    char dir[IP_PATH_MAX];
+    char cand[IP_PATH_MAX];
+    if (ip_dirname(dir, sizeof(dir), rel) && ip_join(cand, sizeof(cand), dir, p) &&
+        strcmp(cand, fp) == 0) {
+        return true;
+    }
+    if (ip_join(cand, sizeof(cand), "", p) && strcmp(cand, fp) == 0) {
+        return true;
+    }
+    /* the path after its leading `./` and `../` segments, as the rule's tail
+     * key reads it, at a '/' boundary */
+    const char *kp = p;
+    while (strncmp(kp, "./", PAIR_LEN) == 0 || strncmp(kp, "../", IP_UP_LEN) == 0) {
+        kp += kp[1] == '.' ? IP_UP_LEN : PAIR_LEN;
+    }
+    char key[IP_PATH_MAX];
+    return ip_join(key, sizeof(key), "", kp) && ip_ends_with_path(fp, key);
 }
 
 static int ip_strcmp_ptr(const void *a, const void *b) {
@@ -498,11 +626,12 @@ int cbm_include_path_inventory_digest(const cbm_file_info_t *files, int count,
         return CBM_NOT_FOUND;
     }
     size_t n = 0;
+    bool has_cfml = ip_has_cfml(files, count);
     for (int i = 0; i < count; i++) {
         const char *rel = files[i].rel_path;
         const char *base = rel ? strrchr(rel, '/') : NULL;
         base = base ? base + SKIP_ONE : rel;
-        if (rel && rel[0] && cbm_include_path_listed_name(base)) {
+        if (rel && rel[0] && (has_cfml || cbm_include_path_listed_name(base))) {
             sorted[n++] = rel;
         }
     }

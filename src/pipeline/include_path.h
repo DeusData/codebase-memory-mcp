@@ -77,8 +77,8 @@ typedef enum {
     CBM_INCLUDE_PATH_NOT_A_PATH = 0, /* no row, or not a path the row reads: main decides */
     CBM_INCLUDE_PATH_FILE,           /* names one indexed file (path in the buffer) */
     CBM_INCLUDE_PATH_NONE,           /* a path whose file the rule cannot tell (several, unknown) */
-    /* proven: no indexed file is that path or ends with it (letter case
-     * ignored) */
+    /* No indexed file can be selected: the path is absent, or the CFML
+     * mapping rule has no unique match. */
     CBM_INCLUDE_PATH_NO_FILE,
     /* a file picked by an assumption the index cannot check (path in the
      * buffer): the include root or the directory make runs in. Not FILE: main
@@ -87,7 +87,9 @@ typedef enum {
 } cbm_include_path_verdict_t;
 
 /* The file the import `imp` of the file `rel` names, written into buf.
- * `graph`/`project`: the run's File nodes, which count as existing. */
+ * `graph`/`project` take no part: a file exists when its exact path is listed
+ * (a File node found by name may be another file's: a.b.proto and a/b.proto
+ * share one name). */
 cbm_include_path_verdict_t cbm_include_path_resolve(const cbm_include_universe_t *u,
                                                     const cbm_gbuf_t *graph, const char *project,
                                                     const char *rel, CBMLanguage lang,
@@ -97,10 +99,23 @@ cbm_include_path_verdict_t cbm_include_path_resolve(const cbm_include_universe_t
  * the path rule decides it, with *out the target node (the file's Module node
  * when it has one, else its File node) or NULL: no edge (the named file has no
  * node, or no indexed file is named; a symbol is never the target of a
- * statement that names a file). False: main's strategies decide (a guess is
- * not a decision). */
+ * statement that names a file). False: main's strategies propose a target (a
+ * guess is not a decision), which cbm_include_path_accepts judges. */
 bool cbm_include_path_decides(const cbm_pipeline_ctx_t *ctx, const char *rel, CBMLanguage lang,
                               const CBMImport *imp, const cbm_gbuf_node_t **out);
+
+/* When the path rule does not decide (a guess, several files, a name the
+ * listing does not keep, an incomplete listing), a target main's strategies
+ * propose for an import of a path-row language: true only when its file_path
+ * is the named path or ends with it at a '/' boundary, or is one of the rule's
+ * own candidates (the path from the importer's directory or the root, `.` and
+ * `..` folded). The bytes are compared exactly: a file of another letter case
+ * names the file on a case-insensitive disk only, so it stays no edge. False:
+ * no edge (the dotted name strategies would reach a/b.mk for `a.b.mk`). True
+ * for any other language, for CFML (a template is always decided; any other
+ * CFML import is no path) and for no target. */
+bool cbm_include_path_accepts(const cbm_pipeline_ctx_t *ctx, const char *rel, CBMLanguage lang,
+                              const CBMImport *imp, const cbm_gbuf_node_t *target);
 
 /* The semantic-manifest key of the universe: every indexed path a row's
  * import can name, sorted, hashed. Reads the list only (no disk). Returns 0,
