@@ -1537,9 +1537,15 @@ static bool ip_names_start(cbm_include_universe_t *u, ip_pkg_t *r, ip_root_t *rs
                 ip_fail(u);
                 return false;
             }
+            /* Two statements, not one call: ip_source sets `next`, and the
+             * order in which a call's arguments are evaluated is unspecified.
+             * Passed in the same call, `next` may be read before it is set,
+             * and the override then clashes with its own source (DIR with no
+             * package against DIR with the package), which refuses the root's
+             * whole resolution. */
             const ip_pkg_t *next = NULL;
-            ip_found_add(
-                &nm->f, ip_source(u, rs, ov->dep, ov->decl ? ov->decl : r, &next, &rs->lost), next);
+            ip_res_kind_t k = ip_source(u, rs, ov->dep, ov->decl ? ov->decl : r, &next, &rs->lost);
+            ip_found_add(&nm->f, k, next);
         }
     }
     return !ip_failed(u);
