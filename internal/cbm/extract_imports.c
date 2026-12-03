@@ -630,6 +630,13 @@ static bool py_ns_unknown(PyNamespaceBuilder *b, CBMPyNamespaceUnknownReason rea
     return py_ns_push(b, (CBMPyNamespaceFact){.kind = CBM_PY_NS_UNKNOWN, .reason = reason});
 }
 
+/* The reason a statement the facts do not model is unknown: IMPORT for an
+ * import statement they reject (its names are in the import list, with no
+ * import fact), UNSUPPORTED for any other. */
+static CBMPyNamespaceUnknownReason py_ns_rejected_reason(TSNode node) {
+    return py_is_import_node(node) ? CBM_PY_NS_REASON_IMPORT : CBM_PY_NS_REASON_UNSUPPORTED;
+}
+
 static bool py_ns_plain_string(PyNamespaceBuilder *b, TSNode node, const char **text, size_t *len) {
     if (strcmp(ts_node_type(node), "string") != 0 || !py_ns_slice(b, node, text, len) || *len < 2)
         return false;
@@ -1014,7 +1021,7 @@ static bool py_ns_type_checking_block(PyNamespaceBuilder *b, TSNode node) {
         int start = b->facts.count;
         if (!py_ns_statement(b, stmt) && !b->failure) {
             b->facts.count = start;
-            if (!py_ns_unknown(b, CBM_PY_NS_REASON_UNSUPPORTED))
+            if (!py_ns_unknown(b, py_ns_rejected_reason(stmt)))
                 return false;
         }
     }
@@ -1613,7 +1620,7 @@ CBMPyNamespaceStatus cbm_extract_python_namespace_facts(CBMExtractCtx *ctx) {
                 int start = b.facts.count;
                 if (!py_ns_statement(&b, node) && !b.failure) {
                     b.facts.count = start;
-                    py_ns_unknown(&b, CBM_PY_NS_REASON_UNSUPPORTED);
+                    py_ns_unknown(&b, py_ns_rejected_reason(node));
                 }
                 if (b.failure)
                     break;

@@ -165,7 +165,8 @@ static bool py_namespace_fact_valid(const CBMPyNamespaceFact *f) {
     case CBM_PY_NS_UNKNOWN:
         return !f->local_name && !f->module_name && !f->member_name &&
                (f->reason == CBM_PY_NS_REASON_COMPOUND || f->reason == CBM_PY_NS_REASON_EFFECT ||
-                f->reason == CBM_PY_NS_REASON_UNSUPPORTED || f->reason == CBM_PY_NS_REASON_PARSE);
+                f->reason == CBM_PY_NS_REASON_UNSUPPORTED || f->reason == CBM_PY_NS_REASON_PARSE ||
+                f->reason == CBM_PY_NS_REASON_IMPORT);
     case CBM_PY_NS_ALL_UNKNOWN:
         return !f->local_name && !f->module_name && !f->member_name &&
                (f->reason == CBM_PY_NS_REASON_VALUE || f->reason == CBM_PY_NS_REASON_EFFECT ||

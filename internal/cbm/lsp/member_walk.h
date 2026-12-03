@@ -236,6 +236,19 @@ void cbm_member_steps_soft(CBMMemberSteps *s, CBMMemberStepKind kind, int side,
                            CBMMemberPlace place);
 void cbm_member_steps_free(CBMMemberSteps *s);
 
+/* A row's filter of one type's direct bases at the C3 input (cbm_lin_c3), for
+ * a language that rewrites a base list before the merge (Python: typing's
+ * Generic, cbm_py_typing_base_filter). Called once per type when its
+ * linearisation is built (never for an alias), with its direct bases in
+ * written order, whether the registry holds each (`seen`), and each base's
+ * mark (what this filter returned for that base's own linearisation; 0 for a
+ * base the registry does not hold). Sets keep[i] = 0 for a base that takes no
+ * part in the merge (keep[] arrives all 1) and returns the type's own mark,
+ * one bit kept with its linearisation. Must be linear in k. */
+typedef uint8_t (*CBMMemberBaseFilter)(void *arg, const char *type_qn, const char *const *bases,
+                                       int k, const uint8_t *seen, const uint8_t *marks,
+                                       uint8_t *keep);
+
 /* The orders of one registry, built once per (type, side) and cached. */
 typedef struct CBMMemberOrders {
     const CBMTypeRegistry *reg;
@@ -248,6 +261,10 @@ typedef struct CBMMemberOrders {
     uint64_t built;  /* orders built (counted work) */
     uint64_t steps;  /* steps stored in all orders (memory accounting) */
     CBMMemberSteps scratch;
+    void *lin_state;   /* a lineariser's own kept data (cbm_lin_c3: a CBMHashTable) */
+    uint64_t lin_work; /* a lineariser's own counted work (C3 merges) */
+    CBMMemberBaseFilter base_filter; /* cbm_lin_c3's base filter; NULL: every base merges */
+    void *base_filter_arg;
 } CBMMemberOrders;
 
 /* Orders over `reg` built by `lin`, cached in `arena`. */
@@ -338,5 +355,24 @@ CBMMemberWalkResult cbm_member_lookup(CBMMemberWalker *w, const CBMMemberQuery *
  * A class with no parent ends with STOP. */
 bool cbm_lin_own_traits_parent(CBMMemberOrders *o, const CBMRegisteredType *t, int side,
                                CBMMemberSteps *out);
+
+/* cbm_lin_c3 (Python): the type's own members, then its C3 method resolution
+ * order. Bases are the type's embedded_types in written order; an alias
+ * (alias_of) is its target. One base or an alias continues by NEXT (no
+ * copy); two or more bases are merged by C3 once per orders (lin_state) and
+ * listed as OWN steps. A base the registry does not hold is a SOFT unknown
+ * place where C3 puts it (passed; what follows answers only as possible).
+ * Such a class may have any project class among its ancestors, and C3 puts
+ * a class's ancestors after it: an entry stays proven ahead of the first
+ * unknown class only if an input sequence places it before that unknown
+ * (`class C(A, U)` with U unknown and A(X): A's members proven, X's only
+ * possible, as U may inherit X and precede it). A
+ * hierarchy without a C3 order (an inconsistent merge, a cycle; Python
+ * refuses the class) cannot be described: the lookup abstains. No depth or
+ * size limit: the linearisations are computed with an explicit stack and a
+ * cycle is found by marking, never by counting. With a base filter
+ * (CBMMemberOrders.base_filter) only the kept bases merge; one kept base
+ * continues by NEXT. */
+bool cbm_lin_c3(CBMMemberOrders *o, const CBMRegisteredType *t, int side, CBMMemberSteps *out);
 
 #endif /* CBM_LSP_MEMBER_WALK_H */
