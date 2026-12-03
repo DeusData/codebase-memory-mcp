@@ -1874,6 +1874,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      local.X; its reads IMPORTS {via: terragrunt} as a unit's
  *      (pass_terraform.c). An index built before holds none of them, so it
  *      rebuilds once on upgrade.
+ *  19: Markdown Section ranges include their bodies (extract_defs.c: a
+ *      Section ends before the next heading of equal or higher rank), so
+ *      unchanged Markdown files rebuild once on upgrade.
+ *  20: a proto rpc whose `google.api.http` option names a get / put / post /
+ *      delete / patch path HANDLES that HTTP Route, as a decorator route does
+ *      (extract_defs.c proto_http_route). An index built before holds none of
+ *      them, so it rebuilds once on upgrade.
  *  21: a Rust request whose URL argument is an allowlisted URL-helper call
  *      (`make_url` / `build_url` on a literal or `format!` string) HTTP_CALLS
  *      {via: arg_url} the Route of the path after the helper's unknown base

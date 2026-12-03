@@ -7885,6 +7885,102 @@ TEST(extract_python_bare_decorator_route_rules) {
     PASS();
 }
 
+/* Issue #3118: a grpc-gateway service declares the HTTP route of each rpc in
+ * its `google.api.http` option. The primary binding is the rpc's route, next
+ * to any other option and whatever the key order; `additional_bindings` is
+ * not read. */
+TEST(extract_proto_http_route_issue3118) {
+    CBMFileResult *r = extract(
+        "syntax = \"proto3\";\n"
+        "package zitadel.action.v2;\n"
+        "import \"google/api/annotations.proto\";\n"
+        "service ActionService {\n"
+        "  rpc CreateTarget (CreateTargetRequest) returns (CreateTargetResponse) {\n"
+        "    option (google.api.http) = {\n"
+        "      post: \"/v2/actions/targets\"\n"
+        "      body: \"*\"\n"
+        "    };\n"
+        "    option (zitadel.protoc_gen_zitadel.v2.options) = {\n"
+        "      auth_option: { permission: \"action.target.write\" }\n"
+        "    };\n"
+        "  }\n"
+        "  rpc GetTarget (GetTargetRequest) returns (GetTargetResponse) {\n"
+        "    option (google.api.http) = { get: \"/v2/actions/targets/{id}\" };\n"
+        "  }\n"
+        "  rpc RemoveRole (R) returns (R) {\n"
+        "    option (google.api.http) = {\n"
+        "      body: \"*\"; delete: \"/projects/{project_id}/roles/{role_key=**}\"\n"
+        "    };\n"
+        "  }\n"
+        "  rpc SetSecuritySettings (R) returns (R) {\n"
+        "    option (google.api.http) = {\n"
+        "      put: \"/v2/settings/security\";\n"
+        "      body: \"*\"\n"
+        "      additional_bindings { put: \"/v2/policies/security\"; body: \"*\" }\n"
+        "    };\n"
+        "  }\n"
+        "  rpc Patch (R) returns (R) { option (google.api.http) = { patch: \"/v2/x/{id}\" }; }\n"
+        "}\n"
+        "message R { string id = 1; }\n",
+        CBM_LANG_PROTOBUF, "t", "action_service.proto");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    static const struct {
+        const char *rpc, *method, *path;
+    } want[] = {
+        {"CreateTarget", "POST", "/v2/actions/targets"},
+        {"GetTarget", "GET", "/v2/actions/targets/{id}"},
+        {"RemoveRole", "DELETE", "/projects/{project_id}/roles/{role_key=**}"},
+        {"SetSecuritySettings", "PUT", "/v2/settings/security"},
+        {"Patch", "PATCH", "/v2/x/{id}"},
+    };
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMDefinition *d = find_def_by_name(r, want[i].rpc);
+        ASSERT_NOT_NULL(d);
+        ASSERT_STR_EQ(d->route_method, want[i].method);
+        ASSERT_STR_EQ(d->route_path, want[i].path);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Same issue: no route unless the option is `google.api.http`, the binding
+ * uses a standard verb, and the path is rooted with every variable inside one
+ * segment (a `{name=..}` variable whose pattern spans segments has no
+ * single-segment form). */
+TEST(extract_proto_http_route_no_fabrication_issue3118) {
+    CBMFileResult *r = extract(
+        "syntax = \"proto3\";\n"
+        "service S {\n"
+        "  rpc Plain (R) returns (R);\n"
+        "  rpc NoOption (R) returns (R) { option deprecated = true; }\n"
+        "  rpc OtherOption (R) returns (R) { option (other.http) = { get: \"/v2/other\" }; }\n"
+        "  rpc Custom (R) returns (R) {\n"
+        "    option (google.api.http) = { custom: { kind: \"HEAD\" path: \"/v2/head\" } };\n"
+        "  }\n"
+        "  rpc Spanning (R) returns (R) {\n"
+        "    option (google.api.http) = { get: \"/v1/{name=projects/*}/x\" };\n"
+        "  }\n"
+        "  rpc Relative (R) returns (R) { option (google.api.http) = { get: \"v2/relative\" }; }\n"
+        "  rpc BodyOnly (R) returns (R) { option (google.api.http) = { body: \"*\" }; }\n"
+        "}\n"
+        "message R { string id = 1; }\n",
+        CBM_LANG_PROTOBUF, "t", "s.proto");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const rpcs[] = {"Plain",    "NoOption", "OtherOption", "Custom",
+                                       "Spanning", "Relative", "BodyOnly"};
+    for (size_t i = 0; i < sizeof(rpcs) / sizeof(rpcs[0]); i++) {
+        const CBMDefinition *d = find_def_by_name(r, rpcs[i]);
+        ASSERT_NOT_NULL(d);
+        ASSERT_NULL(d->route_path);
+        ASSERT_NULL(d->route_method);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Issue #2090: Solidity modifier_invocation tracked as decorator. */
 TEST(solidity_modifier_decorator) {
     CBMFileResult *r = extract("pragma solidity ^0.8.0;\n"
@@ -14900,6 +14996,76 @@ TEST(markdown_section_body_stops_at_next_heading_issue518) {
     PASS();
 }
 
+/* A Section spans its whole body — to the line before the next heading of the
+ * same or a higher level, subsections included — so get_code_snippet returns
+ * the section, not just its heading line. The docstring keeps its own-body
+ * scope (#518); only the line span grows. */
+TEST(markdown_section_spans_to_next_same_level_heading) {
+    CBMFileResult *r = extract("# Top\n"                          /* 1 */
+                               "intro\n"                          /* 2 */
+                               "## Qualification evidence\n"      /* 3 */
+                               "\n"                               /* 4 */
+                               "The lab run stored ETW health.\n" /* 5 */
+                               "### Sub detail\n"                 /* 6 */
+                               "deeper prose\n"                   /* 7 */
+                               "#### Planned replacement\n"       /* 8 */
+                               "next body\n"                      /* 9 */
+                               "## After\n"                       /* 10 */
+                               "tail\n",                          /* 11 */
+                               CBM_LANG_MARKDOWN, "t", "docs/PRD.md");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *qual = find_def_by_name(r, "Qualification evidence");
+    ASSERT_NOT_NULL(qual);
+    ASSERT_EQ(qual->start_line, 3);
+    ASSERT_EQ(qual->end_line, 9); /* stops before the level-2 heading at 10 */
+    ASSERT_EQ(qual->lines, 7);
+    const CBMDefinition *sub = find_def_by_name(r, "Sub detail");
+    ASSERT_NOT_NULL(sub);
+    ASSERT_EQ(sub->start_line, 6);
+    ASSERT_EQ(sub->end_line, 9); /* the level-4 heading at 8 is deeper: included */
+    const CBMDefinition *deep = find_def_by_name(r, "Planned replacement");
+    ASSERT_NOT_NULL(deep);
+    ASSERT_EQ(deep->start_line, 8);
+    ASSERT_EQ(deep->end_line, 9);
+    const CBMDefinition *top = find_def_by_name(r, "Top");
+    ASSERT_NOT_NULL(top);
+    ASSERT_EQ(top->end_line, 11); /* no higher heading: to the file's last line */
+    const CBMDefinition *after = find_def_by_name(r, "After");
+    ASSERT_NOT_NULL(after);
+    ASSERT_EQ(after->start_line, 10);
+    ASSERT_EQ(after->end_line, 11);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(markdown_section_span_heading_only_and_setext) {
+    CBMFileResult *r = extract("# A\n"
+                               "# B\n"
+                               "body of b\n",
+                               CBM_LANG_MARKDOWN, "t", "README.md");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *a = find_def_by_name(r, "A");
+    ASSERT_NOT_NULL(a);
+    ASSERT_EQ(a->start_line, 1);
+    ASSERT_EQ(a->end_line, 1); /* heading-only section keeps a one-line span */
+    ASSERT_EQ(a->lines, 1);
+    cbm_free_result(r);
+
+    r = extract("Title\n=====\nprose\n\nSection\n------\nmore\n\nEnd\n===\n", CBM_LANG_MARKDOWN,
+                "t", "README.md");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *title = find_def_by_name(r, "Title");
+    ASSERT_NOT_NULL(title);
+    ASSERT_EQ(title->start_line, 1);
+    ASSERT_EQ(title->end_line, 8); /* setext level 1 spans to before the level-1 at 9 */
+    const CBMDefinition *sect = find_def_by_name(r, "Section");
+    ASSERT_NOT_NULL(sect);
+    ASSERT_EQ(sect->start_line, 5);
+    ASSERT_EQ(sect->end_line, 8); /* the level-1 heading at 9 is higher: boundary */
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(markdown_section_body_heading_only_has_no_docstring_issue518) {
     CBMFileResult *r = extract("# Lonely\n", CBM_LANG_MARKDOWN, "t", "README.md");
     ASSERT_NOT_NULL(r);
@@ -17556,6 +17722,8 @@ SUITE(extraction) {
     RUN_TEST(extract_java_method_annotations_issue382);
     RUN_TEST(extract_python_mock_patch_is_not_route);
     RUN_TEST(extract_python_bare_decorator_route_rules);
+    RUN_TEST(extract_proto_http_route_issue3118);
+    RUN_TEST(extract_proto_http_route_no_fabrication_issue3118);
     RUN_TEST(solidity_modifier_decorator);
     RUN_TEST(arkts_component_struct);
     RUN_TEST(arkts_exported_struct_decorators);
@@ -17698,6 +17866,8 @@ SUITE(extraction) {
     /* #518/#519 — prose carried into docstring so nodes_fts can index it */
     RUN_TEST(markdown_section_body_becomes_docstring_issue518);
     RUN_TEST(markdown_section_body_stops_at_next_heading_issue518);
+    RUN_TEST(markdown_section_spans_to_next_same_level_heading);
+    RUN_TEST(markdown_section_span_heading_only_and_setext);
     RUN_TEST(markdown_section_body_heading_only_has_no_docstring_issue518);
     RUN_TEST(markdown_section_body_capped_utf8_safe_issue518);
     RUN_TEST(yaml_toplevel_description_promoted_to_module_issue519);
