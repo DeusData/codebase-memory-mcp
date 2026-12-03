@@ -596,6 +596,15 @@ TEST(type_scope_nested_types_innermost_first) {
     /* The enclosing type declares Gizmo as a method: the module's Gizmo is
      * hidden, and a method is no type: nothing. */
     ASSERT_NULL(ts_row_attach(&u, &row, "p.app.Outer.m", "Method", "Gizmo", NULL, NULL, 0, NULL));
+    /* A row whose types have a namespace of their own (Java): the method
+     * declares no type, so the module's Gizmo answers. */
+    row.types_own_namespace = true;
+    ASSERT_STR_EQ(ts_row_attach(&u, &row, "p.app.Outer.m", "Method", "Gizmo", NULL, NULL, 0, NULL),
+                  "Gizmo=p.app.Gizmo");
+    /* The member type still comes first for such a row. */
+    ASSERT_STR_EQ(ts_row_attach(&u, &row, "p.app.Outer.m", "Method", "Inner", NULL, NULL, 0, NULL),
+                  "Inner=p.app.Outer.Inner");
+    row.types_own_namespace = false;
     /* Without the flag the module answers. */
     row.nested_types = false;
     ASSERT_STR_EQ(ts_row_attach(&u, &row, "p.app.Outer.m", "Method", "Inner", NULL, NULL, 0, NULL),
@@ -765,16 +774,19 @@ TEST(type_scope_calling_file_scope_per_engine) {
     cbm_pipeline_ctx_t *ctx = calloc(1, sizeof(*ctx));
     ASSERT_NOT_NULL(ctx);
     ctx->registry = u.reg;
-    cbm_type_scope_file_t *f = cbm_pxc_file_scope(ctx, CBM_LANG_PYTHON, fr, "p.app", keys, vals, 1);
+    cbm_type_scope_file_t *f =
+        cbm_pxc_file_scope(ctx, CBM_LANG_PYTHON, fr, "p.app", keys, vals, 1, NULL, NULL);
     ASSERT_NOT_NULL(f);
     const char *const *locals = NULL;
     const char *const *qns = NULL;
     ASSERT_EQ(cbm_type_scope_file_imports(f, &locals, &qns), 1);
     ASSERT_STR_EQ(qns[0], "p.a.Store");
     cbm_type_scope_file_end(f);
-    ASSERT_NULL(cbm_pxc_file_scope(NULL, CBM_LANG_PYTHON, fr, "p.app", keys, vals, 1));
-    ASSERT_NULL(cbm_pxc_file_scope(ctx, CBM_LANG_CPP, fr, "p.app", keys, vals, 1));
-    ASSERT_NULL(cbm_pxc_file_scope(ctx, CBM_LANG_JAVA, fr, "p.app", keys, vals, 1));
+    ASSERT_NULL(cbm_pxc_file_scope(NULL, CBM_LANG_PYTHON, fr, "p.app", keys, vals, 1, NULL, NULL));
+    ASSERT_NULL(cbm_pxc_file_scope(ctx, CBM_LANG_CPP, fr, "p.app", keys, vals, 1, NULL, NULL));
+    /* Java reads identities (its map comes from import rows, built in
+     * the scratch arena it is handed); Kotlin reads none yet. */
+    ASSERT_NULL(cbm_pxc_file_scope(ctx, CBM_LANG_KOTLIN, fr, "p.app", keys, vals, 1, NULL, NULL));
     free(ctx);
     free(fr);
     ts_unit_end(&u);
@@ -1057,19 +1069,19 @@ static uint64_t ts_decline_work(int n, const char **reason) {
     for (int i = 0; i < n; i++) {
         char *json = (char *)malloc(256);
         snprintf(json, 256,
-                 "{\"v\":7,\"lang\":%d,\"lsp\":[{\"qn\":\"p.f%d.New\",\"sn\":\"New\",\"lb\":"
+                 "{\"v\":8,\"lang\":%d,\"lsp\":[{\"qn\":\"p.f%d.New\",\"sn\":\"New\",\"lb\":"
                  "\"Function\",\"lg\":%d,\"ty\":\"store.T%d=p.store.T%d\"}],\"reg\":[],\"py\":null}",
                  (int)CBM_LANG_GO, i, (int)CBM_LANG_GO, i, i);
         rows[i].defs_json = json;
     }
     char before_row[256];
     snprintf(before_row, sizeof(before_row),
-             "{\"v\":7,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
+             "{\"v\":8,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
              "\"lg\":%d,\"al\":\"Impl\"}],\"reg\":[],\"py\":null}",
              (int)CBM_LANG_GO, n - 1, n - 1, (int)CBM_LANG_GO);
     char after_row[256];
     snprintf(after_row, sizeof(after_row),
-             "{\"v\":7,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
+             "{\"v\":8,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
              "\"lg\":%d,\"al\":null}],\"reg\":[],\"py\":null}",
              (int)CBM_LANG_GO, n - 1, n - 1, (int)CBM_LANG_GO);
     const char *old_rows[] = {before_row};
