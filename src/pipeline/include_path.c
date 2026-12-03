@@ -691,9 +691,10 @@ static bool ip_yaml_complex(const char *v) {
 
 /* A value that opens a quote, `[` or `{` and does not close it on its own
  * line (its comment cut): the lines after it belong to the value, so no key
- * on them can be told from it (as `dart pub get` of the Dart SDK 3.14.1 reads
- * such a pubspec: a root value continued at column 0 would read
- * `dependency_overrides:` as a key). A
+ * on them can be told from it. The Dart SDK 3.14.1's `dart pub get` takes a
+ * quoted value continued over the next lines, at column 0 too, as one value
+ * (a `dependency_overrides:` line inside it is no key), and refuses a `[` or
+ * `{` continued at column 0; a line reader would take that line as a key. A
  * quote opens only where a scalar starts; `\` escapes in double quotes, a
  * doubled quote in single ones. A plain scalar opens nothing. */
 static bool ip_yaml_open(const char *v) {
@@ -2162,8 +2163,9 @@ static cbm_include_path_verdict_t ip_dart_package(const cbm_include_universe_t *
          * carries the name: no repository file (an override the index cannot
          * see would point at an indexed pubspec of that name, or at no
          * indexed file). One or more do, or a pubspec whose name the reader
-         * did not take may: undecided (a version constraint: the convention
-         * class, measured). */
+         * did not take may: undecided (a version constraint lands here only
+         * with two or more namesakes or such a pubspec; with exactly one,
+         * ip_source takes its directory and the class is a path's). */
         *cls = e.kind == IP_RES_PLAIN ? CBM_INCLUDE_DART_PLAIN : CBM_INCLUDE_DART_EXTERNAL;
         *namesakes = pn ? pn->n : 0;
         return pn || u->unnamed_pubs > 0 ? CBM_INCLUDE_PATH_NONE : CBM_INCLUDE_PATH_NO_FILE;

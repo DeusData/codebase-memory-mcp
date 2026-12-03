@@ -22,7 +22,10 @@
  * decides) and resolves no include of the shared layer.
  *
  * Dart reads a URI, not a path, as the Dart SDK 3.14.1 resolves it (each
- * case checked with `dart pub get`, `dart analyze` and `dart run`).
+ * case checked with `dart pub get`, `dart analyze` and `dart run`), with one
+ * exception by the project's decision: a version constraint on the
+ * repository's one package of that name takes that package, as the working
+ * setup does, where the SDK on the committed files takes the published copy.
  * `package:<name>/<path>` names <path> under the lib/ of
  * the package <name> stands for in the importer's resolution: the importer's
  * package is the nearest indexed pubspec.yaml at or above it; its resolution
@@ -173,12 +176,17 @@ cbm_include_path_verdict_t cbm_include_path_resolve(const cbm_include_universe_t
 /* Which package a `package:` URI of the file `rel` names, by the source the
  * importer's resolution gives the name (include_path.h, Dart). */
 typedef enum {
-    CBM_INCLUDE_DART_SELF = 0,   /* (i) the importer's own package: exact */
-    CBM_INCLUDE_DART_PATH,       /* (ii) a path dependency (dev, override): exact */
-    CBM_INCLUDE_DART_TRANSITIVE, /* (ii) a dependency of a path dependency: exact */
+    CBM_INCLUDE_DART_SELF = 0, /* (i) the importer's own package: exact */
+    /* (ii) a path dependency (dev, override): exact; also a version
+     * constraint on the repository's one package of that name, whose
+     * directory the resolution takes as the source, as for a path */
+    CBM_INCLUDE_DART_PATH,
+    CBM_INCLUDE_DART_TRANSITIVE, /* (ii) the same, a dependency of a path dependency: exact */
     CBM_INCLUDE_DART_MEMBER,     /* (iii) a member of the importer's workspace: exact */
-    CBM_INCLUDE_DART_PLAIN,      /* (iv) a version constraint: undecided (no file: no namesake) */
-    CBM_INCLUDE_DART_EXTERNAL,   /* (v) git, a hosted URL, the SDK: as (iv) */
+    /* (iv) a version constraint the rule does not answer: undecided with two
+     * or more namesakes or a pubspec it could not name, no file with none */
+    CBM_INCLUDE_DART_PLAIN,
+    CBM_INCLUDE_DART_EXTERNAL,  /* (v) git, a hosted URL, the SDK: as (iv) */
     CBM_INCLUDE_DART_UNLISTED,  /* (vi) not in the resolution: no file (undecided when not whole) */
     CBM_INCLUDE_DART_UNDECIDED, /* no package, a form not read, two sources */
 } cbm_include_dart_class_t;

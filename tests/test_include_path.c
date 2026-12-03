@@ -1403,11 +1403,15 @@ static uint64_t ip_count_since(uint64_t before) {
 }
 
 /* Probes are bounded per operation, not by a growth ratio: at most 8 slots
- * examined per answer-array put or lookup, on average over a run. Uniform
- * hashing at the array's load of at most three quarters examines about 2.5
- * (puts filled to three quarters, successful lookups), absent lookups more;
- * names that share one home slot examine about as many slots as there are
- * names. A ratio between sizes would not hold: capacities are powers of two,
+ * examined per answer-array put or lookup, on average over a run. The bound
+ * comes from the expected cost of linear probing with keys spread evenly over
+ * the slots (Knuth), at the array's load a of at most three quarters: a
+ * lookup that finds its name examines (1 + 1/(1 - a)) / 2 slots, 2.5 at most,
+ * and so does a put on average over the fill; a lookup that does not find it
+ * examines (1 + 1/(1 - a)^2) / 2, 8.5 at most with the empty slot that ends
+ * it, which the counter does not count (7.5). Names that share one home slot
+ * examine about as many slots as there are names. A ratio between sizes would
+ * not hold: capacities are powers of two,
  * so the load, and with it the slots examined per operation, steps as the
  * names grow. The names are fixed, so the count is a function of the code. */
 #define IP_PROBES_PER_OP 8
@@ -1674,14 +1678,18 @@ static bool ip_chain_work(const char *root, int n, uint64_t *steps) {
     return ok;
 }
 
-/* Stated as it is: a chain of path dependencies where every package is
- * a root importing only its neighbour. Each root walks its closure once,
+/* A stated limit, pinned: a chain of path dependencies where every package
+ * is a root importing only its neighbour. Each root walks its closure once,
  * completely (pub takes one source per name for the whole closure: an answer
  * is right only when the walk found no second source deeper), so the chain
- * costs the sum of its roots' closures, n^2/2: the
- * many-roots shape (include_path_dart_roots_cost_roots_times_subgraph), 16
- * times the work per 4 times the input. Not capped. */
-TEST(include_path_dart_chain_grows_linearly) {
+ * costs the sum of its roots' closures, n^2/2, 16 times the work per 4 times
+ * the input (the many-roots shape,
+ * include_path_dart_roots_cost_roots_times_subgraph). Not capped. The counts
+ * are pinned from above at 1,668 / 25,443 / 401,793 steps for 25 / 100 / 400
+ * packages: more work fails here (every root's closure walked when the
+ * universe is built does); a rule that does less moves the pin and the
+ * statement. */
+TEST(include_path_dart_chain_square_limit_is_pinned) {
     char *made = th_mktempdir("cbm_ip_dchain");
     ASSERT_NOT_NULL(made);
     char tmp[256];
@@ -1692,7 +1700,10 @@ TEST(include_path_dart_chain_grows_linearly) {
     ASSERT_TRUE(ip_chain_work(tmp, 400, &s16));
     fprintf(stderr, "  chain steps: 25 -> %llu, 100 -> %llu, 400 -> %llu\n", (unsigned long long)s1,
             (unsigned long long)s4, (unsigned long long)s16);
+    /* the square, as stated */
     ASSERT_TRUE(s4 >= s1 * 10 && s4 <= s1 * 18 && s16 >= s4 * 10 && s16 <= s4 * 18);
+    /* and no more than that */
+    ASSERT_TRUE(s1 <= 1668 && s4 <= 25443 && s16 <= 401793);
     th_cleanup(tmp);
     PASS();
 }
@@ -3869,7 +3880,7 @@ SUITE(include_path) {
     RUN_TEST(include_path_dart_reader_takes_what_dart_takes);
     RUN_TEST(include_path_dart_unread_pubspec_draws_no_edge);
     RUN_TEST(include_path_dart_overrides_and_sources);
-    RUN_TEST(include_path_dart_chain_grows_linearly);
+    RUN_TEST(include_path_dart_chain_square_limit_is_pinned);
     RUN_TEST(include_path_dart_reader_whitelist);
     RUN_TEST(include_path_dart_reader_whitelist_workspace);
     RUN_TEST(include_path_dart_whitelist_draws_nothing);
