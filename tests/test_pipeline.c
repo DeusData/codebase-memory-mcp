@@ -21147,6 +21147,146 @@ TEST(pipeline_arg_url_wrapper_call_typed_with_verb_issue2768) {
     PASS();
 }
 
+/* HTTP_CALLS edges out of the function `source_name` whose properties
+ * contain `prop`. */
+static int http_calls_with_prop(cbm_store_t *s, const char *project, const char *source_name,
+                                const char *prop) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    if (cbm_store_find_edges_by_type(s, project, "HTTP_CALLS", &edges, &edge_count) !=
+        CBM_STORE_OK) {
+        return -1;
+    }
+    int matches = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t source = {0};
+        if (cbm_store_find_node_by_id(s, edges[i].source_id, &source) == CBM_STORE_OK &&
+            source.name && strcmp(source.name, source_name) == 0 && edges[i].properties_json &&
+            strstr(edges[i].properties_json, prop)) {
+            matches++;
+        }
+        cbm_node_free_fields(&source);
+    }
+    if (edges) {
+        cbm_store_free_edges(edges, edge_count);
+    }
+    return matches;
+}
+
+/* #3115: a Rust client that joins each path onto a runtime base URL names the
+ * path only in an allowlisted helper's argument (`self.make_url("v2/x")?`).
+ * The folded path reaches the arg-URL heuristic, so the call gets an
+ * HTTP_CALLS edge typed with the client's verb, or a method-less one inside a
+ * call no HTTP pattern knows (a pagination constructor). The folded value
+ * never reaches the route-registration reader (#3114): no CALLS edge to a
+ * Route. The pad files select the parallel resolver, the only one with the
+ * arg-URL heuristic (#2848). */
+TEST(pipeline_rust_url_helper_mints_http_call_issue3115) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_url_helper_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(
+        tmp, "src/lib.rs",
+        "pub struct Zitadel { pub client: reqwest::Client, pub domain: url::Url }\n"
+        "\n"
+        "pub struct PaginationHandler { client: Zitadel, url: url::Url }\n"
+        "\n"
+        "impl PaginationHandler {\n"
+        "    pub fn new(client: Zitadel, url: url::Url) -> Self {\n"
+        "        PaginationHandler { client, url }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "impl Zitadel {\n"
+        "    fn make_url(&self, endpoint: &str) -> Result<url::Url, Error> {\n"
+        "        Ok(self.domain.join(endpoint)?)\n"
+        "    }\n"
+        "    pub fn create_target(&self) -> Result<(), Error> {\n"
+        "        let _r = self.client.post(self.make_url(\"v2/actions/targets\")?).build()?;\n"
+        "        Ok(())\n"
+        "    }\n"
+        "    pub fn lock_user(&self, user_id: &str) -> Result<(), Error> {\n"
+        "        let _r = self.client.post(self.make_url(&format!(\"v2/users/{user_id}/lock\"))?)"
+        ".build()?;\n"
+        "        Ok(())\n"
+        "    }\n"
+        "    pub fn list_users(&self) -> Result<PaginationHandler, Error> {\n"
+        "        Ok(PaginationHandler::new(self.clone(), self.make_url(\"v2/users\")?))\n"
+        "    }\n"
+        "}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 52, "rust_url_helper.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    static const struct {
+        const char *caller;
+        const char *route;
+    } calls[] = {{"create_target", "__route__POST__/v2/actions/targets"},
+                 {"lock_user", "__route__POST__/v2/users/{}/lock"},
+                 {"list_users", "__route__ANY__/v2/users"}};
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        ASSERT_EQ(http_calls_to_route(s, project, calls[i].caller, calls[i].route), 1);
+        /* The call site's only HTTP_CALLS edge, and no route registration. */
+        ASSERT_EQ(http_calls_to_route(s, project, calls[i].caller, "__route__"), 1);
+        ASSERT_EQ(calls_into_route_count(s, project, calls[i].caller), 0);
+    }
+    ASSERT_EQ(http_calls_with_prop(s, project, "create_target", "\"via\":\"arg_url\""), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+/* Same issue, no fabrication: a filesystem-like helper argument is not an
+ * HTTP route, a helper that is not allowlisted is never folded, and Rust
+ * constants stay unrecorded, so a const URL handed to an unknown helper gets
+ * no edge, as before. */
+TEST(pipeline_rust_url_helper_no_fabrication_issue3115) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_url_reject_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "src/lib.rs",
+                    "const USERS: &str = \"/v2/users\";\n"
+                    "\n"
+                    "pub struct C { pub client: reqwest::Client }\n"
+                    "\n"
+                    "impl C {\n"
+                    "    pub fn config(&self) -> Result<(), Error> {\n"
+                    "        let _r = self.client.get(self.make_url(\"docker/config.yaml\")?)"
+                    ".build()?;\n"
+                    "        Ok(())\n"
+                    "    }\n"
+                    "    pub fn users(&self) -> Result<(), Error> {\n"
+                    "        let _r = self.client.get(self.find_path(\"v2/users\")?).build()?;\n"
+                    "        Ok(())\n"
+                    "    }\n"
+                    "}\n"
+                    "\n"
+                    "pub fn list_users() -> Result<(), Error> {\n"
+                    "    fetch_json(USERS)?;\n"
+                    "    Ok(())\n"
+                    "}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 52, "rust_url_reject.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    ASSERT_EQ(http_calls_to_route(s, project, "config", "__route__"), 0);
+    ASSERT_EQ(http_calls_to_route(s, project, "users", "__route__"), 0);
+    ASSERT_EQ(http_calls_to_route(s, project, "list_users", "__route__"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
 /* #706 / #1147 end to end: a URL composed from module constants reaches the
  * HTTP classifier, so the client call forms an HTTP_CALLS edge. Python
  * `API_URL = API_BASE_URL + "/orders/create"` (env-derived base, literal path
@@ -25591,6 +25731,1458 @@ TEST(pipeline_python_super_follows_c3_mro_parallel) {
     return pym_run_super_c3(52);
 }
 
+/* ── a bare base reads the binding at its class statement ────────── */
+
+/* The django shape (contrib/gis/db/models/functions.py): IsEmpty and IsValid
+ * name `Transform` as a base while the module still binds the imported
+ * Transform; the module's own `class Transform` comes later. As in django, the
+ * import goes through a package that re-exports it (django.db.models re-exports
+ * lookups.Transform; here lib re-exports lib.lookups.Transform), so the import
+ * map has no class for it and the registry's same-module step answered with
+ * the later class: a hierarchy without a C3 order, the walk failing closed,
+ * and main drawing self.lookup_name() to the later class. CPython 3.12
+ * prints IsEmpty.__mro__ = IsEmpty, GeoFuncMixin, Transform, Func, object (the
+ * imported ones): super().as_sql() is GeoFuncMixin.as_sql. The rule takes the
+ * import's binding, which the import map cannot resolve through the re-export:
+ * the base stays an unknown supertype (a soft step), never the later class.
+ * The module-level print() call and the @keep decorator are not rebindings of
+ * Transform: their effect on the name is not modelled (a stated limit, as is a
+ * `global` rebinding inside a called function, which the namespace facts do
+ * not record). */
+static const char pyb_lib_init_py[] = "from lib.lookups import Func, Transform\n";
+static const char pyb_lib_py[] = "class Func:\n"
+                                 "    def as_sql(self):\n"
+                                 "        return 0\n"
+                                 "\n"
+                                 "\n"
+                                 "class Transform(Func):\n"
+                                 "    def lookup_name(self):\n"
+                                 "        return 1\n";
+
+#define PYB_FUNCTIONS_HEAD                                                                         \
+    "from lib import Func, Transform\n"                                                            \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "class GeoFuncMixin:\n"                                                                        \
+    "    def as_sql(self):\n"                                                                      \
+    "        return 2\n"                                                                           \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "class GeoFunc(GeoFuncMixin, Func):\n"                                                         \
+    "    pass\n"                                                                                   \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "class GeomOutputGeoFunc(GeoFunc):\n"                                                          \
+    "    pass\n"                                                                                   \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "print(\"functions\")\n"                                                                       \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "def keep(cls):\n"                                                                             \
+    "    return cls\n"                                                                             \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "class IsEmpty(GeoFuncMixin, Transform):\n"                                                    \
+    "    def as_sqlite(self):\n"                                                                   \
+    "        return super().as_sql()\n"                                                            \
+    "\n"                                                                                           \
+    "    def name(self):\n"                                                                        \
+    "        return self.lookup_name()\n"                                                          \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "@keep\n"                                                                                      \
+    "class IsValid(GeoFuncMixin, Transform):\n"                                                    \
+    "    def as_oracle(self):\n"                                                                   \
+    "        return super().as_sql()\n"
+
+static const char pyb_functions_py[] = PYB_FUNCTIONS_HEAD "\n"
+                                                          "\n"
+                                                          "class Transform(GeomOutputGeoFunc):\n"
+                                                          "    def lookup_name(self):\n"
+                                                          "        return 3\n";
+static const char pyb_functions_no_later_py[] = PYB_FUNCTIONS_HEAD;
+
+static int pyb_check(cbm_store_t *s, const char *pr) {
+    ASSERT_TRUE(pyn_edge_with(s, pr, "functions.IsEmpty.as_sqlite", "functions.GeoFuncMixin.as_sql",
+                              "CALLS", "\"strategy\":\"lsp_super\""));
+    ASSERT_TRUE(pyn_edge_with(s, pr, "functions.IsValid.as_oracle", "functions.GeoFuncMixin.as_sql",
+                              "CALLS", "\"strategy\":\"lsp_super\""));
+    /* The engine never takes the later class (main: lsp_method to it). The
+     * base behind the re-export is unknown, so the engine draws no lookup_name
+     * edge (the name chain may still guess, and does so on one route). */
+    ASSERT_FALSE(pyn_edge_with(s, pr, "functions.IsEmpty.name", "functions.Transform.lookup_name",
+                               "CALLS", "\"strategy\":\"lsp_"));
+    return 0;
+}
+
+static void pyb_write(const char *tmp, const char *functions, int fillers) {
+    write_temp_file(tmp, "lib/__init__.py", pyb_lib_init_py);
+    write_temp_file(tmp, "lib/lookups.py", pyb_lib_py);
+    write_temp_file(tmp, "functions.py", functions);
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.py", i);
+        snprintf(body, sizeof(body), "def filler%d():\n    return %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+}
+
+/* One index run of `tmp` into `db` with `workers` (NULL: unchanged). */
+static int pyb_index(const char *tmp, const char *db, const char *workers, char *project,
+                     size_t cap) {
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    if (workers) {
+        cbm_setenv("CBM_WORKERS", workers, 1);
+    }
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    if (p) {
+        snprintf(project, cap, "%s", cbm_pipeline_project_name(p));
+        cbm_pipeline_free(p);
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    return rc;
+}
+
+static int pyb_cmp_line(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* Every CALLS and INHERITS edge of `project` in `db`, one sorted line each
+ * ("type source -> target strategy"); NULL on a store error. */
+static char *pyb_signature(const char *db, const char *project) {
+    cbm_store_t *s = cbm_store_open_path(db);
+    if (!s) {
+        return NULL;
+    }
+    const char *types[] = {"CALLS", "INHERITS"};
+    char **lines = NULL;
+    int n = 0;
+    size_t total = 1;
+    bool ok = true;
+    for (int t = 0; t < 2 && ok; t++) {
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        ok = cbm_store_find_edges_by_type(s, project, types[t], &edges, &ec) == CBM_STORE_OK;
+        char **grown = ok ? (char **)realloc(lines, (size_t)(n + ec + 1) * sizeof(char *)) : NULL;
+        ok = ok && grown;
+        lines = grown ? grown : lines;
+        for (int i = 0; ok && i < ec; i++) {
+            cbm_node_t src = {0};
+            cbm_node_t tgt = {0};
+            cbm_store_find_node_by_id(s, edges[i].source_id, &src);
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt);
+            const char *props = edges[i].properties_json ? edges[i].properties_json : "";
+            const char *st = strstr(props, "\"strategy\":\"");
+            int sl = 0;
+            if (st) {
+                st += strlen("\"strategy\":\"");
+                const char *q = strchr(st, '"');
+                sl = q ? (int)(q - st) : 0;
+            }
+            char line[1024];
+            snprintf(line, sizeof(line), "%s %s -> %s %.*s", types[t],
+                     src.qualified_name ? src.qualified_name : "?",
+                     tgt.qualified_name ? tgt.qualified_name : "?", sl, st ? st : "");
+            lines[n] = strdup(line);
+            ok = lines[n] != NULL;
+            total += ok ? strlen(line) + 1 : 0;
+            n += ok;
+            cbm_node_free_fields(&src);
+            cbm_node_free_fields(&tgt);
+        }
+        if (edges) {
+            cbm_store_free_edges(edges, ec);
+        }
+    }
+    cbm_store_close(s);
+    char *out = ok ? (char *)malloc(total) : NULL;
+    if (out) {
+        qsort(lines, (size_t)n, sizeof(char *), pyb_cmp_line);
+        size_t at = 0;
+        for (int i = 0; i < n; i++) {
+            size_t l = strlen(lines[i]);
+            memcpy(out + at, lines[i], l);
+            out[at + l] = '\n';
+            at += l + 1;
+        }
+        out[at] = '\0';
+    }
+    for (int i = 0; i < n; i++) {
+        free(lines[i]);
+    }
+    free(lines);
+    return out;
+}
+
+static int pyb_run(int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_basebind_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    pyb_write(tmp, pyb_functions_py, fillers);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/basebind.db", tmp);
+    char project[256] = "";
+    int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    int verdict = s ? pyb_check(s, project) : 1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    return verdict;
+}
+
+TEST(pipeline_python_base_reads_binding_at_class_statement) {
+    return pyb_run(0);
+}
+
+TEST(pipeline_python_base_reads_binding_at_class_statement_parallel) {
+    return pyb_run(52);
+}
+
+/* Incremental equals full when the module's later same-named class is added
+ * (`add`) or removed below the class statements that import Transform: the
+ * re-indexed graph's CALLS and INHERITS edges are those of a fresh full
+ * index of the same sources. */
+static int pyb_incremental(bool add) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_basebind_incr_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    const char *before = add ? pyb_functions_no_later_py : pyb_functions_py;
+    const char *after = add ? pyb_functions_py : pyb_functions_no_later_py;
+    pyb_write(tmp, before, 0);
+    char incr_db[512];
+    char full_db[512];
+    snprintf(incr_db, sizeof(incr_db), "%s/incr.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    char project[256] = "";
+    int rc0 = pyb_index(tmp, incr_db, NULL, project, sizeof(project));
+    write_temp_file(tmp, "functions.py", after);
+    cbm_pipeline_incremental_test_reset_faults();
+    int rc1 = pyb_index(tmp, incr_db, NULL, project, sizeof(project));
+    int rc2 = pyb_index(tmp, full_db, NULL, project, sizeof(project));
+    char *incr = rc0 == 0 && rc1 == 0 ? pyb_signature(incr_db, project) : NULL;
+    char *full = rc2 == 0 ? pyb_signature(full_db, project) : NULL;
+    cbm_store_t *s = rc1 == 0 ? cbm_store_open_path(incr_db) : NULL;
+    int verdict = s ? pyb_check(s, project) : 1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    bool same = incr && full && strcmp(incr, full) == 0;
+    if (!same) {
+        printf("  incremental:\n%s  full:\n%s", incr ? incr : "(none)\n", full ? full : "(none)\n");
+    }
+    free(incr);
+    free(full);
+    th_rmtree(tmp);
+    ASSERT_EQ(rc0, 0);
+    ASSERT_EQ(rc1, 0);
+    ASSERT_EQ(rc2, 0);
+    ASSERT_TRUE(same);
+    return verdict;
+}
+
+TEST(pipeline_python_base_binding_incremental_add_later_class) {
+    return pyb_incremental(true);
+}
+
+TEST(pipeline_python_base_binding_incremental_remove_later_class) {
+    return pyb_incremental(false);
+}
+
+/* A surface stored by the previous codec is not reused. The stored bases
+ * ("emb") of three files are rewritten to what the previous product binary
+ * wrote, at codec version 6: IsEmpty's Transform as the module's later class
+ * (the base rule reads the import there), and typing's Generic as the bare
+ * name "Generic" (now "typing.Generic"). Then only user.py is edited and the
+ * tree indexed again: the three rows must be re-extracted, so they equal a
+ * fresh full index's rows, and so do the CALLS and INHERITS edges; both of
+ * user.py's calls stay engine answers. CPython 3.15.2 runs GeoFuncMixin.as_sql
+ * and Visitor.visit for them. */
+static const char pyo_lookups_py[] = "class Transform:\n"
+                                     "    def as_sql(self):\n"
+                                     "        return 3\n";
+static const char pyo_models_py[] = "from pkg.lookups import Transform\n"
+                                    "\n"
+                                    "__all__ = [\"Transform\"]\n";
+static const char pyo_functions_py[] = "from pkg.models import Transform\n"
+                                       "\n"
+                                       "\n"
+                                       "class GeoFuncMixin:\n"
+                                       "    def as_sql(self):\n"
+                                       "        return 1\n"
+                                       "\n"
+                                       "\n"
+                                       "class IsEmpty(GeoFuncMixin, Transform):\n"
+                                       "    pass\n"
+                                       "\n"
+                                       "\n"
+                                       "class Transform:\n"
+                                       "    def as_sql(self):\n"
+                                       "        return 2\n";
+static const char pyo_visitor_py[] = "from typing import Generic, TypeVar\n"
+                                     "\n"
+                                     "T = TypeVar(\"T\")\n"
+                                     "\n"
+                                     "\n"
+                                     "class Visitor(Generic[T]):\n"
+                                     "    def visit(self):\n"
+                                     "        return 1\n";
+static const char pyo_typed_py[] = "from typing import Generic, TypeVar\n"
+                                   "\n"
+                                   "from pkg.visitor import Visitor\n"
+                                   "\n"
+                                   "T = TypeVar(\"T\")\n"
+                                   "\n"
+                                   "\n"
+                                   "class Typed(Generic[T], Visitor[T]):\n"
+                                   "    pass\n";
+static const char pyo_user_py[] = "from pkg.functions import IsEmpty\n"
+                                  "from pkg.typed import Typed\n"
+                                  "\n"
+                                  "\n"
+                                  "def use():\n"
+                                  "    return IsEmpty().as_sql()\n"
+                                  "\n"
+                                  "\n"
+                                  "def use2():\n"
+                                  "    return Typed().visit()\n";
+
+/* The stored surface row of `rel`, malloc'd, or NULL. */
+static char *pyo_row(const char *db_path, const char *rel) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return NULL;
+    }
+    sqlite3_stmt *st = NULL;
+    char *out = NULL;
+    if (sqlite3_prepare_v2(cbm_store_get_db(s), "SELECT defs_json FROM lsp_surface WHERE rel_path = ?1",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, rel, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
+            out = strdup((const char *)sqlite3_column_text(st, 0));
+        }
+    }
+    sqlite3_finalize(st);
+    cbm_store_close(s);
+    return out;
+}
+
+/* Rewrite `rel`'s stored row: codec version 6 and `from` -> `to` in its
+ * text; false when the row does not hold `from` (nothing to rewrite). */
+static bool pyo_rewrite(const char *db_path, const char *rel, const char *from, const char *to) {
+    char *row = pyo_row(db_path, rel);
+    bool holds = row && strstr(row, from);
+    free(row);
+    cbm_store_t *s = holds ? cbm_store_open_path(db_path) : NULL;
+    if (!s) {
+        return false;
+    }
+    sqlite3_stmt *st = NULL;
+    bool ok = sqlite3_prepare_v2(cbm_store_get_db(s),
+                                 "UPDATE lsp_surface SET defs_json = json_set(replace(defs_json, ?2, "
+                                 "?3), '$.v', 6) WHERE rel_path = ?1",
+                                 -1, &st, NULL) == SQLITE_OK;
+    if (ok) {
+        sqlite3_bind_text(st, 1, rel, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, from, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 3, to, -1, SQLITE_STATIC);
+        ok = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(cbm_store_get_db(s)) == 1;
+    }
+    sqlite3_finalize(st);
+    cbm_store_close(s);
+    return ok;
+}
+
+static bool pyo_ends_with(const char *s, const char *tail) {
+    size_t sl = s ? strlen(s) : 0;
+    size_t tl = strlen(tail);
+    return sl >= tl && strcmp(s + sl - tl, tail) == 0;
+}
+
+/* Whether `sig` (pyb_signature) holds an engine CALLS edge src_tail -> tgt_tail. */
+static bool pyo_engine_edge(const char *sig, const char *src_tail, const char *tgt_tail) {
+    for (const char *line = sig; line && *line;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%.*s", (int)len, line);
+        char *arrow = strstr(buf, " -> ");
+        if (strncmp(buf, "CALLS ", 6) == 0 && arrow) {
+            *arrow = '\0';
+            char *tgt = arrow + 4;
+            char *sp = strchr(tgt, ' ');
+            const char *strategy = sp ? sp + 1 : "";
+            if (sp) {
+                *sp = '\0';
+            }
+            if (pyo_ends_with(buf, src_tail) && pyo_ends_with(tgt, tgt_tail) &&
+                strncmp(strategy, "lsp_", 4) == 0) {
+                return true;
+            }
+        }
+        line = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+/* Whether `sig` holds any CALLS edge src_tail -> tgt_tail. */
+static bool pyo_any_edge(const char *sig, const char *src_tail, const char *tgt_tail) {
+    for (const char *line = sig; line && *line;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%.*s", (int)len, line);
+        char *arrow = strstr(buf, " -> ");
+        if (strncmp(buf, "CALLS ", 6) == 0 && arrow) {
+            *arrow = '\0';
+            char *tgt = arrow + 4;
+            char *sp = strchr(tgt, ' ');
+            if (sp) {
+                *sp = '\0';
+            }
+            if (pyo_ends_with(buf, src_tail) && pyo_ends_with(tgt, tgt_tail)) {
+                return true;
+            }
+        }
+        line = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+typedef struct {
+    const char *rel;
+    const char *text;
+} PyoFile;
+
+/* Index `files` (plus `fillers` one-function files for the parallel route)
+ * and return the CALLS / INHERITS signature, malloc'd, or NULL. */
+static char *pyo_index_files(const PyoFile *files, int n, int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_bind_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        write_temp_file(tmp, files[i].rel, files[i].text);
+    }
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.py", i);
+        snprintf(body, sizeof(body), "def filler%d():\n    return %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/bind.db", tmp);
+    char project[256] = "";
+    int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
+    char *sig = rc == 0 ? pyb_signature(db, project) : NULL;
+    th_rmtree(tmp);
+    return sig;
+}
+
+/* A class statement the record cannot place, used from another file. InIf
+ * and InExcept sit inside a module-level if / try beside the module's one
+ * `class Base`: CPython 3.15.2 runs Base.run for both (InIf.__mro__ = InIf,
+ * Base, object), and so does main's graph. other.py's Sub sits in the one
+ * `if`, between `from pkg.lib import Base` and a later `class Base`: the
+ * import is the binding in force there, and CPython runs lib.Base.run, as
+ * main's graph does. two.py has an `if` on each side of its later `class
+ * Base`, and Sub in the second: CPython runs two.Base.run, but the record
+ * cannot tell which `if` holds Sub, so the base has no identity and the call
+ * reaches neither class. */
+static const PyoFile pyu_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/lib.py", "class Base:\n    def run(self):\n        return 0\n"},
+    {"pkg/mod.py", "import sys\n\n\nclass Base:\n    def run(self):\n        return 1\n\n\n"
+                   "try:\n    import _no_such_module_\nexcept ImportError:\n"
+                   "    class InExcept(Base):\n        pass\n\n"
+                   "if sys.version_info >= (3, 0):\n    class InIf(Base):\n        pass\n"},
+    {"pkg/other.py", "import sys\n\nfrom pkg.lib import Base\n\n"
+                     "if sys.version_info >= (3, 0):\n    class Sub(Base):\n        pass\n\n\n"
+                     "class Base:\n    def run(self):\n        return 2\n"},
+    {"pkg/two.py", "import sys\n\nfrom pkg.lib import Base\n\n"
+                   "if sys.version_info >= (3, 0):\n    marker = 1\n\n\n"
+                   "class Base:\n    def run(self):\n        return 3\n\n\n"
+                   "if sys.version_info >= (3, 0):\n    class Sub(Base):\n        pass\n"},
+    {"pkg/user.py", "from pkg.mod import InExcept, InIf\nfrom pkg.other import Sub as OSub\n"
+                    "from pkg.two import Sub as TSub\n\n\n"
+                    "def use_if_x():\n    return InIf().run()\n\n\n"
+                    "def use_except_x():\n    return InExcept().run()\n\n\n"
+                    "def use_other_x():\n    return OSub().run()\n\n\n"
+                    "def use_two_x():\n    return TSub().run()\n"},
+};
+
+static int pyu_run(int fillers) {
+    char *sig = pyo_index_files(pyu_files, 6, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool if_edge = pyo_engine_edge(sig, ".user.use_if_x", ".mod.Base.run");
+    bool except_edge = pyo_engine_edge(sig, ".user.use_except_x", ".mod.Base.run");
+    bool import_edge = pyo_engine_edge(sig, ".user.use_other_x", ".lib.Base.run");
+    bool later_class = pyo_any_edge(sig, ".user.use_other_x", ".other.Base.run");
+    bool two_lib = pyo_any_edge(sig, ".user.use_two_x", ".lib.Base.run");
+    bool two_own = pyo_any_edge(sig, ".user.use_two_x", ".two.Base.run");
+    if (!if_edge || !except_edge || !import_edge || later_class || two_lib || two_own) {
+        printf("  [unplaced] use_if_x %d use_except_x %d use_other_x lib %d / later %d "
+               "use_two_x lib %d / own %d\n%s",
+               (int)if_edge, (int)except_edge, (int)import_edge, (int)later_class,
+               (int)two_lib, (int)two_own, sig);
+    }
+    free(sig);
+    ASSERT_TRUE(if_edge);
+    ASSERT_TRUE(except_edge);
+    ASSERT_TRUE(import_edge);
+    ASSERT_FALSE(later_class);
+    ASSERT_FALSE(two_lib);
+    ASSERT_FALSE(two_own);
+    PASS();
+}
+
+TEST(pipeline_python_base_unplaced_class_statement) {
+    return pyu_run(0);
+}
+
+TEST(pipeline_python_base_unplaced_class_statement_parallel) {
+    return pyu_run(52);
+}
+
+/* A stated limit: an import of the name inside a compound statement is not
+ * seen. `class Base` at module level, then `try: from pkg.fast import Base`
+ * with `class Sub(Base)` in the same block: the record sees one binding of
+ * Base, the module's class, and reads that. CPython 3.15.2 runs fast.Base.run
+ * (Sub.__mro__ = Sub, fast.Base, object) when pkg.fast imports. The answer
+ * is main's: limit.Base.run, never a third target. */
+static const PyoFile pyl_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/fast.py", "class Base:\n    def run(self):\n        return 0\n"},
+    {"pkg/limit.py", "class Base:\n    def run(self):\n        return 1\n\n\n"
+                     "try:\n    from pkg.fast import Base\n\n    class Sub(Base):\n        pass\n"
+                     "except ImportError:\n    pass\n"},
+    {"pkg/user.py", "from pkg.limit import Sub\n\n\ndef use_limit_x():\n    return Sub().run()\n"},
+};
+
+static int pyl_run(int fillers) {
+    char *sig = pyo_index_files(pyl_files, 4, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool mains = pyo_engine_edge(sig, ".user.use_limit_x", ".limit.Base.run");
+    bool fast = pyo_any_edge(sig, ".user.use_limit_x", ".fast.Base.run");
+    if (!mains || fast) {
+        printf("  [limit] limit.Base.run %d fast.Base.run %d\n%s", (int)mains, (int)fast, sig);
+    }
+    free(sig);
+    ASSERT_TRUE(mains);
+    ASSERT_FALSE(fast);
+    PASS();
+}
+
+TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit) {
+    return pyl_run(0);
+}
+
+TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit_parallel) {
+    return pyl_run(52);
+}
+
+/* An import under a module-level `if TYPE_CHECKING:` never runs, so it binds
+ * no base, even with its target in the index. tc.py: `class Base`, then
+ * `if TYPE_CHECKING: from pkg.x import Base`, then `class Sub4(Base)`:
+ * CPython 3.15.2 runs tc.Base.run4. tc2.py adds `from pkg.y import Base` at
+ * top level after the module's class: CPython runs y.Base.run4; only the
+ * TYPE_CHECKING import is skipped, so the base is y's import (the per-file
+ * test pylsp_base_binding_skips_type_checking_import reads it). The cross
+ * route answers an import only through the import map, and the module's own
+ * Base takes that name there, so the base stays unknown: no edge to x's, to
+ * the module's, or (a stated limit) to y's member. */
+static const PyoFile pytc_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/x.py", "class Base:\n    def run4(self):\n        return 0\n"},
+    {"pkg/y.py", "class Base:\n    def run4(self):\n        return 5\n"},
+    {"pkg/tc.py", "from typing import TYPE_CHECKING\n\n\nclass Base:\n    def run4(self):\n"
+                  "        return 1\n\n\nif TYPE_CHECKING:\n    from pkg.x import Base\n\n\n"
+                  "class Sub4(Base):\n    pass\n\n\ndef use_tc():\n    return Sub4().run4()\n"},
+    {"pkg/tc2.py", "from typing import TYPE_CHECKING\n\n\nclass Base:\n    def run4(self):\n"
+                   "        return 2\n\n\nfrom pkg.y import Base\n\nif TYPE_CHECKING:\n"
+                   "    from pkg.x import Base\n\n\nclass Sub5(Base):\n    pass\n\n\n"
+                   "def use_tc2():\n    return Sub5().run4()\n"},
+};
+
+static int pytc_run(int fillers) {
+    char *sig = pyo_index_files(pytc_files, 5, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool own = pyo_engine_edge(sig, ".tc.use_tc", ".tc.Base.run4");
+    bool checker = pyo_any_edge(sig, ".tc.use_tc", ".x.Base.run4");
+    bool y = pyo_engine_edge(sig, ".tc2.use_tc2", ".y.Base.run4");
+    bool checker2 = pyo_any_edge(sig, ".tc2.use_tc2", ".x.Base.run4");
+    bool own2 = pyo_any_edge(sig, ".tc2.use_tc2", ".tc2.Base.run4");
+    if (!own || checker || checker2 || own2) {
+        printf("  [type-checking] tc.Base %d x.Base %d | y.Base %d x.Base %d tc2.Base %d\n%s",
+               (int)own, (int)checker, (int)y, (int)checker2, (int)own2, sig);
+    }
+    free(sig);
+    ASSERT_TRUE(own);
+    ASSERT_FALSE(checker);
+    ASSERT_FALSE(checker2);
+    ASSERT_FALSE(own2);
+    PASS();
+}
+
+TEST(pipeline_python_base_type_checking_import_binds_nothing) {
+    return pytc_run(0);
+}
+
+TEST(pipeline_python_base_type_checking_import_binds_nothing_parallel) {
+    return pytc_run(52);
+}
+
+/* A TYPE_CHECKING import that repeats an import the interpreter runs binds
+ * nothing either: each import fact is matched to its own import entry by
+ * position. CPython 3.15.2: rt.py has `from pkg.lib import Base`, the
+ * module's `class Base(Base)`, the same import under TYPE_CHECKING, then
+ * `class C(Base)`: C.__mro__ = C, rt.Base, lib.Base, object, and use()
+ * returns rt's "own". mirror.py has the TYPE_CHECKING import first and the
+ * run-time one later: C2 before it runs mirror.Base.m, D2 after it runs
+ * lib.Base.m (D2's edge is not asserted: the cross route answers that import
+ * only through the import map, which the module's own Base takes). */
+static const PyoFile pyrp_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/lib.py", "class Base:\n    def m(self):\n        return 'lib'\n"},
+    {"pkg/rt.py", "from typing import TYPE_CHECKING\nfrom pkg.lib import Base\n\n\n"
+                  "class Base(Base):\n    def m(self):\n        return 'own'\n\n\n"
+                  "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n\n"
+                  "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n"},
+    {"pkg/mirror.py", "from typing import TYPE_CHECKING\n\n\n"
+                      "class Base:\n    def m(self):\n        return 'own2'\n\n\n"
+                      "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n\n"
+                      "class C2(Base):\n    pass\n\n\nfrom pkg.lib import Base\n\n\n"
+                      "class D2(Base):\n    pass\n\n\ndef use_c2():\n    return C2().m()\n\n\n"
+                      "def use_d2():\n    return D2().m()\n"},
+};
+
+static int pyrp_run(int fillers) {
+    char *sig = pyo_index_files(pyrp_files, 4, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool rt_own = pyo_engine_edge(sig, ".rt.use", ".rt.Base.m");
+    bool rt_lib = pyo_any_edge(sig, ".rt.use", ".lib.Base.m");
+    bool c2_own = pyo_engine_edge(sig, ".mirror.use_c2", ".mirror.Base.m");
+    bool c2_lib = pyo_any_edge(sig, ".mirror.use_c2", ".lib.Base.m");
+    bool d2_own = pyo_any_edge(sig, ".mirror.use_d2", ".mirror.Base.m");
+    if (!rt_own || rt_lib || !c2_own || c2_lib || d2_own) {
+        printf("  [by position] rt own %d lib %d | C2 own %d lib %d | D2 own %d\n%s",
+               (int)rt_own, (int)rt_lib, (int)c2_own, (int)c2_lib, (int)d2_own, sig);
+    }
+    free(sig);
+    ASSERT_TRUE(rt_own);
+    ASSERT_FALSE(rt_lib);
+    ASSERT_TRUE(c2_own);
+    ASSERT_FALSE(c2_lib);
+    ASSERT_FALSE(d2_own);
+    PASS();
+}
+
+TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position) {
+    return pyrp_run(0);
+}
+
+TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position_parallel) {
+    return pyrp_run(52);
+}
+
+/* The two shapes of pylsp_base_binding_type_checking_import_dropped_from_the_list
+ * across files, on both routes. star_in_else.py: CPython 3.15.2 runs
+ * star_in_else.Base.m (plain.py binds no Base); the TYPE_CHECKING import read
+ * as the binding in force drew lib.Base.m. else_rebinds_the_import.py: CPython
+ * runs lib.Base.m; matched by position alone, the run-time import would take a
+ * TYPE_CHECKING entry and draw else_rebinds_the_import.Base.m. Neither wrong
+ * edge is drawn: the engine abstains for m in both (no identity for C's base),
+ * so neither CPython answer is claimed either. */
+static const PyoFile pydl_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/lib.py", "class Base:\n    def m(self):\n        return 'lib'\n"},
+    {"pkg/other.py", "class Base:\n    def m(self):\n        return 'other'\n"},
+    {"pkg/plain.py", "X = 1\n"},
+    {"pkg/star_in_else.py", "from typing import TYPE_CHECKING\nfrom pkg.lib import Base\n\n\n"
+                            "class Base(Base):\n    def m(self):\n        return 'own'\n\n\n"
+                            "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+                            "    from pkg.plain import *\n\n\n"
+                            "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n"},
+    {"pkg/else_rebinds_the_import.py",
+     "from typing import TYPE_CHECKING\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+     "    from pkg.other import Base\n\n\n"
+     "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+     "from pkg.lib import Base\n\n\n"
+     "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n"
+     "if TYPE_CHECKING:\n    pass\nelse:\n    from pkg.lib import Base\n"},
+};
+
+static int pydl_run(int fillers) {
+    char *sig = pyo_index_files(pydl_files, 6, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool star_lib = pyo_engine_edge(sig, ".star_in_else.use", ".lib.Base.m");
+    bool star_own = pyo_engine_edge(sig, ".star_in_else.use", ".star_in_else.Base.m");
+    bool else_own =
+        pyo_engine_edge(sig, ".else_rebinds_the_import.use", ".else_rebinds_the_import.Base.m");
+    bool else_lib = pyo_engine_edge(sig, ".else_rebinds_the_import.use", ".lib.Base.m");
+    printf("  [dropped from the list] star_in_else: lib %d own %d | else_rebinds_the_import: own "
+           "%d lib %d\n",
+           (int)star_lib, (int)star_own, (int)else_own, (int)else_lib);
+    if (star_lib || else_own) {
+        printf("%s", sig);
+    }
+    free(sig);
+    ASSERT_FALSE(star_lib);
+    ASSERT_FALSE(else_own);
+    PASS();
+}
+
+TEST(pipeline_python_base_type_checking_import_dropped_from_the_list) {
+    return pydl_run(0);
+}
+
+TEST(pipeline_python_base_type_checking_import_dropped_from_the_list_parallel) {
+    return pydl_run(52);
+}
+
+/* The three shapes of pylsp_base_binding_rejected_import_statement across
+ * files, on both routes. The wrong edges are absent: from rejected_at_runtime,
+ * rejected_under_type_checking and rejected_name_rebound_in_else to the
+ * module's own Base.m (CPython runs lib.Base.m), from rejected_after_the_class
+ * to lib.Base.m (CPython runs the module's own Base.m). The engine abstains
+ * for m in all four, so no CPython answer is claimed. */
+static const PyoFile pyrj_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/lib.py", "class Base:\n    def m(self):\n        return 'lib'\n\n\ncaf\xc3\xa9 = 1\n"},
+    {"pkg/other.py",
+     "class Base:\n    def m(self):\n        return 'other'\n\n\ncaf\xc3\xa9 = 2\n"},
+    {"pkg/plain.py", "X = 1\n"},
+    {"pkg/rejected_at_runtime.py", "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+                                   "from pkg.lib import Base, caf\xc3\xa9\n\n\n"
+                                   "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n"},
+    {"pkg/rejected_under_type_checking.py",
+     "from typing import TYPE_CHECKING\n\n\n"
+     "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base, caf\xc3\xa9\n\n\n"
+     "from pkg.lib import Base\n\n\n"
+     "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+     "    from pkg.other import Base\n"},
+    {"pkg/rejected_after_the_class.py",
+     "from typing import TYPE_CHECKING\n\n\n"
+     "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+     "    from pkg.plain import *\n\n\n"
+     "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+     "from pkg.lib import Base, caf\xc3\xa9\n"},
+    {"pkg/rejected_name_rebound_in_else.py",
+     "from typing import TYPE_CHECKING\n\n\n"
+     "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base, caf\xc3\xa9\nelse:\n"
+     "    from pkg.other import caf\xc3\xa9\n\n\n"
+     "from pkg.lib import Base\n\n\n"
+     "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+     "    from pkg.other import Base\n"},
+};
+
+static int pyrj_run(int fillers) {
+    char *sig = pyo_index_files(pyrj_files, (int)(sizeof(pyrj_files) / sizeof(pyrj_files[0])),
+                                fillers);
+    ASSERT_NOT_NULL(sig);
+    bool runtime_own =
+        pyo_engine_edge(sig, ".rejected_at_runtime.use", ".rejected_at_runtime.Base.m");
+    bool checking_own = pyo_engine_edge(sig, ".rejected_under_type_checking.use",
+                                        ".rejected_under_type_checking.Base.m");
+    bool after_lib = pyo_engine_edge(sig, ".rejected_after_the_class.use", ".lib.Base.m");
+    bool rebound_own = pyo_engine_edge(sig, ".rejected_name_rebound_in_else.use",
+                                       ".rejected_name_rebound_in_else.Base.m");
+    printf("  [rejected import] at runtime own %d | under TYPE_CHECKING own %d | after the class "
+           "lib %d | name rebound in else own %d\n",
+           (int)runtime_own, (int)checking_own, (int)after_lib, (int)rebound_own);
+    if (runtime_own || checking_own || after_lib || rebound_own) {
+        printf("%s", sig);
+    }
+    free(sig);
+    ASSERT_FALSE(runtime_own);
+    ASSERT_FALSE(checking_own);
+    ASSERT_FALSE(after_lib);
+    ASSERT_FALSE(rebound_own);
+    PASS();
+}
+
+TEST(pipeline_python_base_rejected_import_statement) {
+    return pyrj_run(0);
+}
+
+TEST(pipeline_python_base_rejected_import_statement_parallel) {
+    return pyrj_run(52);
+}
+
+/* For a builtin name, a place before the name's first module-level binding
+ * has the builtin in force. CPython 3.15.2: tmo.py's FooTimeout, inside
+ * `except ImportError:` before the module's `class TimeoutError(Exception)`,
+ * has the builtin TimeoutError as its base (FooTimeout.__mro__ = FooTimeout,
+ * TimeoutError, OSError, Exception, BaseException, object), so describe()
+ * raises AttributeError. No strategy draws use.py's call to the module's
+ * class; from FooTimeout.go only the engine is held to it, since the name
+ * chain still guesses that call by suffix. The partner, tmo2.py's
+ * FooTimeout2 inside a `try` after the module's class, reads that class. */
+static const PyoFile pybi_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/tmo.py", "try:\n    import _no_such_module_\nexcept ImportError:\n"
+                   "    class FooTimeout(TimeoutError):\n        def go(self):\n"
+                   "            return self.describe()\n\n\n"
+                   "class TimeoutError(Exception):\n    def describe(self):\n"
+                   "        return 'own'\n\n\n"
+                   "if __name__ == '__main__':\n    FooTimeout().go()\n"},
+    {"pkg/tmo2.py", "class TimeoutError(Exception):\n    def describe(self):\n"
+                    "        return 'own2'\n\n\n"
+                    "try:\n    import _no_such_module_\nexcept ImportError:\n"
+                    "    class FooTimeout2(TimeoutError):\n        pass\n"},
+    {"pkg/use.py", "from pkg.tmo import FooTimeout\nfrom pkg.tmo2 import FooTimeout2\n\n\n"
+                   "def use_t(x: FooTimeout):\n    return x.describe()\n\n\n"
+                   "def use_t2(x: FooTimeout2):\n    return x.describe()\n"},
+};
+
+static int pybi_run(int fillers) {
+    char *sig = pyo_index_files(pybi_files, 4, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool t_engine = pyo_engine_edge(sig, ".use.use_t", ".tmo.TimeoutError.describe");
+    bool t_any = pyo_any_edge(sig, ".use.use_t", ".tmo.TimeoutError.describe");
+    bool go_engine = pyo_engine_edge(sig, ".tmo.FooTimeout.go", ".tmo.TimeoutError.describe");
+    bool t2_engine = pyo_engine_edge(sig, ".use.use_t2", ".tmo2.TimeoutError.describe");
+    if (t_engine || t_any || go_engine || !t2_engine) {
+        printf("  [builtin] use_t engine %d any %d | go engine %d | use_t2 engine %d\n%s",
+               (int)t_engine, (int)t_any, (int)go_engine, (int)t2_engine, sig);
+    }
+    free(sig);
+    ASSERT_FALSE(t_engine);
+    ASSERT_FALSE(t_any);
+    ASSERT_FALSE(go_engine);
+    ASSERT_TRUE(t2_engine);
+    PASS();
+}
+
+TEST(pipeline_python_base_builtin_name_before_its_binding) {
+    return pybi_run(0);
+}
+
+TEST(pipeline_python_base_builtin_name_before_its_binding_parallel) {
+    return pybi_run(52);
+}
+
+/* The base-binding index's front answers a question without the full index
+ * only where the full index gives the same answer. Under test seams every
+ * answer of the front is asked again of a full index. The test starts the
+ * counters from zero and indexes its own inputs, the Python base-binding
+ * fixture sets above, on both routes, so its verdict does not depend on which
+ * tests ran before it. */
+TEST(pipeline_python_base_front_never_disagrees) {
+    static const struct {
+        const PyoFile *files;
+        int n;
+    } sets[] = {
+        {pyu_files, (int)(sizeof(pyu_files) / sizeof(pyu_files[0]))},
+        {pyl_files, (int)(sizeof(pyl_files) / sizeof(pyl_files[0]))},
+        {pytc_files, (int)(sizeof(pytc_files) / sizeof(pytc_files[0]))},
+        {pyrp_files, (int)(sizeof(pyrp_files) / sizeof(pyrp_files[0]))},
+        {pydl_files, (int)(sizeof(pydl_files) / sizeof(pydl_files[0]))},
+        {pyrj_files, (int)(sizeof(pyrj_files) / sizeof(pyrj_files[0]))},
+        {pybi_files, (int)(sizeof(pybi_files) / sizeof(pybi_files[0]))},
+    };
+    atomic_store(&cbm_py_base_front_decided, 0);
+    atomic_store(&cbm_py_base_front_asked, 0);
+    atomic_store(&cbm_py_base_front_mismatches, 0);
+    for (size_t i = 0; i < sizeof(sets) / sizeof(sets[0]); i++) {
+        for (int parallel = 0; parallel < 2; parallel++) {
+            char *sig = pyo_index_files(sets[i].files, sets[i].n, parallel ? 52 : 0);
+            ASSERT_NOT_NULL(sig);
+            free(sig);
+        }
+    }
+    uint64_t decided = atomic_load(&cbm_py_base_front_decided);
+    uint64_t asked = atomic_load(&cbm_py_base_front_asked);
+    uint64_t mismatches = atomic_load(&cbm_py_base_front_mismatches);
+    printf("  front: answered %llu by the front, %llu by the index, %llu different\n",
+           (unsigned long long)decided, (unsigned long long)asked,
+           (unsigned long long)mismatches);
+    ASSERT(decided > 0);
+    ASSERT(asked > 0);
+    ASSERT(mismatches == 0);
+    PASS();
+}
+
+/* A class one of whose bases, at any depth, has no C3 order has no order
+ * itself: CPython 3.15.2 refuses `class B(X, Y)` with Y(X) ("Cannot create a
+ * consistent method resolution order"), so C(B) never exists. Through C the
+ * engine answers nothing: not C's own member, not super().m(), and not
+ * super().__init__() (no base-by-base guess either). */
+static const PyoFile pyn_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/h.py", "class X:\n    def __init__(self):\n        pass\n\n    def m(self):\n        return 1\n\n\n"
+                 "class Y(X):\n    def m(self):\n        return 2\n\n\n"
+                 "class B(X, Y):\n    pass\n\n\n"
+                 "class C(B):\n    def __init__(self):\n        super().__init__()\n\n"
+                 "    def go(self):\n        return super().m()\n\n"
+                 "    def own(self):\n        return 3\n"},
+    {"pkg/user.py", "from pkg.h import C\n\n\ndef use():\n    C().own()\n    return C().m()\n"},
+};
+
+static int pyn_run(int fillers) {
+    char *sig = pyo_index_files(pyn_files, 3, fillers);
+    ASSERT_NOT_NULL(sig);
+    /* Engine answers only: a name guess (suffix_match) is not the engine's. */
+    bool init = pyo_engine_edge(sig, ".h.C.__init__", ".__init__");
+    bool go = pyo_engine_edge(sig, ".h.C.go", ".X.m") || pyo_engine_edge(sig, ".h.C.go", ".Y.m");
+    bool own = pyo_engine_edge(sig, ".user.use", ".h.C.own");
+    bool inherited = pyo_engine_edge(sig, ".user.use", ".X.m") ||
+                     pyo_engine_edge(sig, ".user.use", ".Y.m");
+    if (init || go || own || inherited) {
+        printf("  [no-order] super().__init__ %d super().m %d own %d inherited %d\n%s", (int)init,
+               (int)go, (int)own, (int)inherited, sig);
+    }
+    free(sig);
+    ASSERT_FALSE(init);
+    ASSERT_FALSE(go);
+    ASSERT_FALSE(own);
+    ASSERT_FALSE(inherited);
+    PASS();
+}
+
+TEST(pipeline_python_class_under_base_without_order_answers_nothing) {
+    return pyn_run(0);
+}
+
+TEST(pipeline_python_class_under_base_without_order_answers_nothing_parallel) {
+    return pyn_run(52);
+}
+
+/* Counted work of the base-binding rule and typing's spellings for a file
+ * of n classes with one annotated field each (the cross route reads each
+ * field's annotation through typing's spellings, which looked through all of
+ * the file's definitions and imports), indexed through the pipeline. */
+static uint64_t pyw_fields_work(int n) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_fields_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return 0;
+    }
+    size_t cap = (size_t)n * 40 + 128;
+    char *src = (char *)malloc(cap);
+    if (!src) {
+        th_rmtree(tmp);
+        return 0;
+    }
+    size_t len = (size_t)snprintf(src, cap, "from pkg.b import B\n\n\n");
+    for (int i = 0; i < n; i++) {
+        len += (size_t)snprintf(src + len, cap - len, "class H%d:\n    f: B\n\n\n", i);
+    }
+    write_temp_file(tmp, "pkg/__init__.py", "");
+    write_temp_file(tmp, "pkg/b.py", "class B:\n    def run(self):\n        return 1\n");
+    write_temp_file(tmp, "pkg/f.py", src);
+    free(src);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/fields.db", tmp);
+    char project[256] = "";
+    uint64_t before = atomic_load(&cbm_py_base_binding_visits);
+    int rc = pyb_index(tmp, db, NULL, project, sizeof(project));
+    uint64_t work = atomic_load(&cbm_py_base_binding_visits) - before;
+    th_rmtree(tmp);
+    return rc == 0 ? work : 0;
+}
+
+TEST(pipeline_python_annotated_fields_base_work_is_linear) {
+    uint64_t w1 = pyw_fields_work(100);
+    uint64_t w4 = pyw_fields_work(400);
+    uint64_t w16 = pyw_fields_work(1600);
+    printf("  growth annotated fields n=100 %llu, n=400 %llu, n=1600 %llu\n",
+           (unsigned long long)w1, (unsigned long long)w4, (unsigned long long)w16);
+    ASSERT(w1 > 0);
+    ASSERT(w4 * 2 <= w1 * 9);
+    ASSERT(w16 * 2 <= w4 * 9);
+    PASS();
+}
+
+TEST(pipeline_python_old_codec_surface_not_reused) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_oldcodec_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "pkg/__init__.py", "");
+    write_temp_file(tmp, "pkg/lookups.py", pyo_lookups_py);
+    write_temp_file(tmp, "pkg/models.py", pyo_models_py);
+    write_temp_file(tmp, "pkg/functions.py", pyo_functions_py);
+    write_temp_file(tmp, "pkg/visitor.py", pyo_visitor_py);
+    write_temp_file(tmp, "pkg/typed.py", pyo_typed_py);
+    write_temp_file(tmp, "pkg/user.py", pyo_user_py);
+    char incr_db[512];
+    char full_db[512];
+    snprintf(incr_db, sizeof(incr_db), "%s/incr.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    char project[256] = "";
+    int rc0 = pyb_index(tmp, incr_db, NULL, project, sizeof(project));
+    /* The previous binary's rows: IsEmpty's second base the module's own
+     * Transform, typing's Generic the bare name. */
+    char old_bases[768];
+    snprintf(old_bases, sizeof(old_bases), ".functions.GeoFuncMixin|%s.pkg.functions.Transform\"",
+             project);
+    bool rewritten =
+        rc0 == 0 &&
+        pyo_rewrite(incr_db, "pkg/functions.py", ".functions.GeoFuncMixin|Transform\"", old_bases) &&
+        pyo_rewrite(incr_db, "pkg/typed.py", "\"emb\":\"typing.Generic|", "\"emb\":\"Generic|") &&
+        pyo_rewrite(incr_db, "pkg/visitor.py", "\"emb\":\"typing.Generic\"", "\"emb\":\"Generic\"");
+    char edited[1024];
+    snprintf(edited, sizeof(edited), "%s# edited\n", pyo_user_py);
+    write_temp_file(tmp, "pkg/user.py", edited);
+    cbm_pipeline_incremental_test_reset_faults();
+    int rc1 = pyb_index(tmp, incr_db, NULL, project, sizeof(project));
+    int rc2 = pyb_index(tmp, full_db, NULL, project, sizeof(project));
+    static const char *const rels[] = {"pkg/functions.py", "pkg/typed.py", "pkg/visitor.py"};
+    int rows_differ = 0;
+    for (int i = 0; i < 3 && rc1 == 0 && rc2 == 0; i++) {
+        char *a = pyo_row(incr_db, rels[i]);
+        char *b = pyo_row(full_db, rels[i]);
+        if (!a || !b || strcmp(a, b) != 0) {
+            printf("  [old-codec] %s: reused row %s\n  fresh row %s\n", rels[i], a ? a : "(none)",
+                   b ? b : "(none)");
+            rows_differ++;
+        }
+        free(a);
+        free(b);
+    }
+    char *incr = rc1 == 0 ? pyb_signature(incr_db, project) : NULL;
+    char *full = rc2 == 0 ? pyb_signature(full_db, project) : NULL;
+    bool same = incr && full && strcmp(incr, full) == 0;
+    if (!same) {
+        printf("  [old-codec] incremental:\n%s  full:\n%s", incr ? incr : "(none)\n",
+               full ? full : "(none)\n");
+    }
+    bool use_edge = incr && pyo_engine_edge(incr, ".user.use", ".functions.GeoFuncMixin.as_sql");
+    bool use2_edge = incr && pyo_engine_edge(incr, ".user.use2", ".visitor.Visitor.visit");
+    printf("  [old-codec] rewritten %d, rows differing %d, signature same %d, use %d, use2 %d\n",
+           (int)rewritten, rows_differ, (int)same, (int)use_edge, (int)use2_edge);
+    free(incr);
+    free(full);
+    th_rmtree(tmp);
+    ASSERT_EQ(rc0, 0);
+    ASSERT_TRUE(rewritten);
+    ASSERT_EQ(rc1, 0);
+    ASSERT_EQ(rc2, 0);
+    ASSERT_EQ(rows_differ, 0);
+    ASSERT_TRUE(same);
+    ASSERT_TRUE(use_edge);
+    ASSERT_TRUE(use2_edge);
+    PASS();
+}
+
+/* The partner: the imported base is a library the index does not hold
+ * (`from libext import Transform`), above the module's own later Transform.
+ * The import map has no answer, so the base must stay unknown -- never the
+ * later class -- and the walk treats it as a SOFT place: the first base's own
+ * member stays proven (C3 puts GeoFuncMixin before the unknown), a member of
+ * the first base's ancestors is only possible. CPython 3.12
+ * with two libraries the index cannot tell apart: a plain libext.Transform
+ * gives self.root_m() = MixinRoot.root_m, one deriving MixinRoot with its own
+ * root_m gives libext's; super().as_sql() is GeoFuncMixin.as_sql in both.
+ * Python draws possible hits too, so cbm_py_walk_hit_hook (a test seam) reads
+ * proven / possible off the walk. In the cross route the external-base gate
+ * keeps this base raw even without the rule; the re-export shape above
+ * (pipeline_python_base_reads_binding_at_class_statement) is the one where only
+ * the rule keeps the later class out. */
+static const char pyx_roots_py[] = "class MixinRoot:\n"
+                                   "    def root_m(self):\n"
+                                   "        return 0\n";
+static const char pyx_functions_py[] = "from libext import Transform\n"
+                                       "from roots import MixinRoot\n"
+                                       "\n"
+                                       "\n"
+                                       "class GeoFuncMixin(MixinRoot):\n"
+                                       "    def as_sql(self):\n"
+                                       "        return 2\n"
+                                       "\n"
+                                       "\n"
+                                       "class IsEmpty(GeoFuncMixin, Transform):\n"
+                                       "    def as_sqlite(self):\n"
+                                       "        return super().as_sql()\n"
+                                       "\n"
+                                       "    def rooted(self):\n"
+                                       "        return self.root_m()\n"
+                                       "\n"
+                                       "    def name(self):\n"
+                                       "        return self.lookup_name()\n"
+                                       "\n"
+                                       "\n"
+                                       "class Transform(GeoFuncMixin):\n"
+                                       "    def lookup_name(self):\n"
+                                       "        return 3\n";
+
+static _Atomic int pyx_root_proven;
+static _Atomic int pyx_root_possible;
+static _Atomic int pyx_super_proven;
+static _Atomic int pyx_super_possible;
+static _Atomic int pyx_lookup_hits;
+
+static bool pyx_ends_with(const char *s, const char *tail) {
+    size_t sl = s ? strlen(s) : 0;
+    size_t tl = strlen(tail);
+    return sl >= tl && strcmp(s + sl - tl, tail) == 0;
+}
+
+static void pyx_hook(const char *type_qn, const char *member, const char *after,
+                     const char *owner_qn, bool proven) {
+    if (!member || !pyx_ends_with(type_qn, ".IsEmpty")) {
+        return;
+    }
+    if (strcmp(member, "root_m") == 0 && !after && pyx_ends_with(owner_qn, ".MixinRoot")) {
+        atomic_fetch_add(proven ? &pyx_root_proven : &pyx_root_possible, 1);
+    } else if (strcmp(member, "as_sql") == 0 && after &&
+               pyx_ends_with(owner_qn, ".GeoFuncMixin")) {
+        atomic_fetch_add(proven ? &pyx_super_proven : &pyx_super_possible, 1);
+    } else if (strcmp(member, "lookup_name") == 0) {
+        atomic_fetch_add(&pyx_lookup_hits, 1);
+    }
+}
+
+static int pyx_run(int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_baseext_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "roots.py", pyx_roots_py);
+    write_temp_file(tmp, "functions.py", pyx_functions_py);
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.py", i);
+        snprintf(body, sizeof(body), "def filler%d():\n    return %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    atomic_store(&pyx_root_proven, 0);
+    atomic_store(&pyx_root_possible, 0);
+    atomic_store(&pyx_super_proven, 0);
+    atomic_store(&pyx_super_possible, 0);
+    atomic_store(&pyx_lookup_hits, 0);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/baseext.db", tmp);
+    char project[256] = "";
+    atomic_store(&cbm_py_walk_hit_hook, pyx_hook);
+    int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
+    atomic_store(&cbm_py_walk_hit_hook, (cbm_py_walk_hit_hook_fn)NULL);
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    bool super_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.as_sqlite",
+                                         "functions.GeoFuncMixin.as_sql", "CALLS",
+                                         "\"strategy\":\"lsp_super\"");
+    bool root_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.rooted",
+                                        "roots.MixinRoot.root_m", "CALLS", "\"strategy\":\"lsp_");
+    bool later_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.name",
+                                         "functions.Transform.lookup_name", "CALLS",
+                                         "\"strategy\":\"lsp_");
+    if (s) {
+        cbm_store_close(s);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(super_edge);
+    ASSERT_GT(atomic_load(&pyx_super_proven), 0); /* the first base's own member: proven */
+    ASSERT_EQ(atomic_load(&pyx_super_possible), 0);
+    ASSERT_TRUE(root_edge); /* drawn, as Python draws a possible hit */
+    ASSERT_GT(atomic_load(&pyx_root_possible), 0); /* behind the unknown base: possible */
+    ASSERT_EQ(atomic_load(&pyx_root_proven), 0);
+    ASSERT_FALSE(later_edge); /* the base is not the module's later class */
+    ASSERT_EQ(atomic_load(&pyx_lookup_hits), 0);
+    PASS();
+}
+
+TEST(pipeline_python_base_import_not_in_index) {
+    return pyx_run(0);
+}
+
+TEST(pipeline_python_base_import_not_in_index_parallel) {
+    return pyx_run(52);
+}
+
+/* The stated limit, named: an ordered `from lib import Transform`, then a
+ * `try:` that rebinds Transform, then the class statement (and the module's
+ * own later Transform, so the rule decides). The namespace facts record the
+ * `try` as one COMPOUND fact without the names it binds, and a compound
+ * statement is no rebinding the rule can see: the base is read as the ordered
+ * import, lib.Transform, and self.lookup_name() is drawn to
+ * lib.Transform.lookup_name. CPython 3.12 DISAGREES: with
+ * fastlib importable, IsEmpty.__mro__ holds fastlib.Transform and the call
+ * reaches fastlib.Transform.lookup_name. This asserts the known wrong answer;
+ * the exact rule (the facts carry the names a COMPOUND or UNSUPPORTED
+ * statement may bind) takes the base's identity away here and must change
+ * this expectation. */
+static const char pyt_lib_py[] = "class Transform:\n"
+                                 "    def lookup_name(self):\n"
+                                 "        return 1\n";
+static const char pyt_fastlib_py[] = "class Transform:\n"
+                                     "    def lookup_name(self):\n"
+                                     "        return 'fast'\n";
+static const char pyt_functions_py[] = "from lib import Transform\n"
+                                       "\n"
+                                       "try:\n"
+                                       "    import fastlib\n"
+                                       "    Transform = fastlib.Transform\n"
+                                       "except ImportError:\n"
+                                       "    pass\n"
+                                       "\n"
+                                       "\n"
+                                       "class GeoFuncMixin:\n"
+                                       "    def as_sql(self):\n"
+                                       "        return 2\n"
+                                       "\n"
+                                       "\n"
+                                       "class IsEmpty(GeoFuncMixin, Transform):\n"
+                                       "    def as_sqlite(self):\n"
+                                       "        return super().as_sql()\n"
+                                       "\n"
+                                       "    def name(self):\n"
+                                       "        return self.lookup_name()\n"
+                                       "\n"
+                                       "\n"
+                                       "class Transform(GeoFuncMixin):\n"
+                                       "    def lookup_name(self):\n"
+                                       "        return 3\n";
+
+static int pyt_run(int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_basetry_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "lib.py", pyt_lib_py);
+    write_temp_file(tmp, "fastlib.py", pyt_fastlib_py);
+    write_temp_file(tmp, "functions.py", pyt_functions_py);
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.py", i);
+        snprintf(body, sizeof(body), "def filler%d():\n    return %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/basetry.db", tmp);
+    char project[256] = "";
+    int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    bool super_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.as_sqlite",
+                                         "functions.GeoFuncMixin.as_sql", "CALLS",
+                                         "\"strategy\":\"lsp_super\"");
+    bool lib_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.name",
+                                       "lib.Transform.lookup_name", "CALLS", "\"strategy\":\"lsp_");
+    bool fast_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.name",
+                                        "fastlib.Transform.lookup_name", "CALLS",
+                                        "\"strategy\":\"lsp_");
+    bool later_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.name",
+                                         "functions.Transform.lookup_name", "CALLS",
+                                         "\"strategy\":\"lsp_");
+    if (s) {
+        cbm_store_close(s);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(super_edge);
+    ASSERT_TRUE(lib_edge);    /* the KNOWN WRONG answer of the limit (CPython: fastlib's) */
+    ASSERT_FALSE(fast_edge);  /* what CPython runs; the exact rule makes the base unknown */
+    ASSERT_FALSE(later_edge); /* never the module's later class */
+    PASS();
+}
+
+/* Both routes by construction: typing's Generic[T] before a later
+ * generic base gives no base (CPython 3.12.15: Typed's MRO
+ * is Typed, Visitor, Generic, object). Python's base filter sits at the C3
+ * input of the shared walk, which both registries use. Visitor lives in
+ * another file: the per-file registry does not hold it (no mark, Generic stays,
+ * nothing found there), the cross-file registry does and decides. Without the
+ * filter the list [Generic, Visitor] has no C3 order and the engine is
+ * silent. */
+static const char pyg_visitor_py[] = "from typing import Generic, TypeVar\n"
+                                     "\n"
+                                     "T = TypeVar('T')\n"
+                                     "\n"
+                                     "\n"
+                                     "class Visitor(Generic[T]):\n"
+                                     "    def visit(self):\n"
+                                     "        return 1\n";
+static const char pyg_typed_py[] = "from typing import Generic, TypeVar\n"
+                                   "from visitor import Visitor\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "\n"
+                                   "class Typed(Generic[T], Visitor[T]):\n"
+                                   "    def go(self):\n"
+                                   "        return self.visit()\n"
+                                   "\n"
+                                   "\n"
+                                   "def run(t: Typed):\n"
+                                   "    return t.visit()\n";
+
+static int pyg_run(int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_typing_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "visitor.py", pyg_visitor_py);
+    write_temp_file(tmp, "typed.py", pyg_typed_py);
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.py", i);
+        snprintf(body, sizeof(body), "def filler%d():\n    return %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/typing.db", tmp);
+    char project[256] = "";
+    int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    bool method_edge = s && pyn_edge_with(s, project, "typed.Typed.go", "visitor.Visitor.visit",
+                                          "CALLS", "\"strategy\":\"lsp_");
+    bool call_edge = s && pyn_edge_with(s, project, "typed.run", "visitor.Visitor.visit", "CALLS",
+                                        "\"strategy\":\"lsp_");
+    if (s) {
+        cbm_store_close(s);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(method_edge);
+    ASSERT_TRUE(call_edge);
+    PASS();
+}
+
+TEST(pipeline_python_typing_generic_before_generic_base) {
+    return pyg_run(0);
+}
+
+TEST(pipeline_python_typing_generic_before_generic_base_parallel) {
+    return pyg_run(52);
+}
+
+/* Both routes: a project class named Generic in another
+ * file. CPython 3.12.15: Typed.__mro__ = Typed,
+ * a.Generic, Visitor, Generic, object; self.visit() runs a.Generic.visit. The
+ * cross-file registry holds a.Generic and answers it (only as possible: behind
+ * typing's Generic, which the walk does not hold, no input order places
+ * a.Generic first); the per-file registry does not hold a.Generic, keeps it as
+ * an unknown first base (it is bound to module a, no typing name) and answers
+ * Visitor.visit only as possible. No route may prove Visitor.visit
+ * (cbm_py_walk_hit_hook reads proven / possible); with typing decided by the
+ * last segment, the per-file route dropped a's Generic and proved it. */
+static const char pyr_a_py[] = "class Generic:\n"
+                               "    def visit(self):\n"
+                               "        return 'a'\n";
+static const char pyr_b_py[] = "from typing import TypeVar\n"
+                               "import typing\n"
+                               "from a import Generic\n"
+                               "\n"
+                               "T = TypeVar('T')\n"
+                               "\n"
+                               "\n"
+                               "class Visitor(typing.Generic[T]):\n"
+                               "    def visit(self):\n"
+                               "        return 'v'\n"
+                               "\n"
+                               "\n"
+                               "class Typed(Generic, Visitor[T]):\n"
+                               "    def go(self):\n"
+                               "        return self.visit()\n";
+
+static _Atomic int pyr_proven_visitor;
+static _Atomic int pyr_any_a;
+
+static void pyr_hook(const char *type_qn, const char *member, const char *after,
+                     const char *owner_qn, bool proven) {
+    (void)after;
+    if (!member || strcmp(member, "visit") != 0 || !pyx_ends_with(type_qn, ".Typed")) {
+        return;
+    }
+    if (proven && pyx_ends_with(owner_qn, "b.Visitor")) {
+        atomic_fetch_add(&pyr_proven_visitor, 1);
+    } else if (pyx_ends_with(owner_qn, "a.Generic")) {
+        atomic_fetch_add(&pyr_any_a, 1);
+    }
+}
+
+static int pyr_run(int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_typing_r1_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "a.py", pyr_a_py);
+    write_temp_file(tmp, "b.py", pyr_b_py);
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.py", i);
+        snprintf(body, sizeof(body), "def filler%d():\n    return %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    atomic_store(&pyr_proven_visitor, 0);
+    atomic_store(&pyr_any_a, 0);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/typing_r1.db", tmp);
+    char project[256] = "";
+    atomic_store(&cbm_py_walk_hit_hook, pyr_hook);
+    int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
+    atomic_store(&cbm_py_walk_hit_hook, (cbm_py_walk_hit_hook_fn)NULL);
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    /* The two routes answer differently (cross: a.Generic.visit proven; per
+     * file: Visitor.visit, only possible), so the pipeline's disagreement rule
+     * ends the engine lookup and the name chain draws the edge, as on the base
+     * branch: the graph reaches a.Generic.visit and holds no engine edge to
+     * Visitor.visit. */
+    bool a_edge = s && pyn_edge(s, project, "b.Typed.go", "a.Generic.visit", "CALLS");
+    bool visitor_edge = s && pyn_edge_with(s, project, "b.Typed.go", "b.Visitor.visit", "CALLS",
+                                           "\"strategy\":\"lsp_");
+    if (s) {
+        cbm_store_close(s);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(a_edge);
+    ASSERT_FALSE(visitor_edge);
+    ASSERT_GT(atomic_load(&pyr_any_a), 0);          /* the cross-file route answers a's member */
+    ASSERT_EQ(atomic_load(&pyr_proven_visitor), 0); /* no route proves Visitor.visit */
+    PASS();
+}
+
+TEST(pipeline_python_typing_other_files_class_named_generic) {
+    return pyr_run(0);
+}
+
+TEST(pipeline_python_typing_other_files_class_named_generic_parallel) {
+    return pyr_run(52);
+}
+
+TEST(pipeline_python_base_rebound_in_try_is_a_stated_limit) {
+    return pyt_run(0);
+}
+
+TEST(pipeline_python_base_rebound_in_try_is_a_stated_limit_parallel) {
+    return pyt_run(52);
+}
+
 /* ── attribute lookup follows the C3 method resolution order ─────── */
 
 /* The same diamond as the super() test, seen from an ordinary attribute:
@@ -27111,6 +28703,135 @@ TEST(pipeline_nextjs_incremental_lifecycle_issue759) {
                   "app/api/products/[id]/route.ts nextjs.app.api.products.[id].route.PATCH");
     ASSERT_EQ(deleted.rc, 0);
     ASSERT_STR_EQ(deleted.tuples, health);
+    PASS();
+}
+
+/* The IMPORTS edges of the fixture's files, one line each, sorted. */
+static char *java_on_demand_imports(const char *db_path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    char *out = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db,
+                           "SELECT group_concat(x, char(10)) FROM (SELECT s.qualified_name || ' -> ' "
+                           "|| t.qualified_name || ' ' || e.properties AS x FROM edges e JOIN nodes s "
+                           "ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id WHERE e.type = "
+                           "'IMPORTS' ORDER BY x)",
+                           -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *text = sqlite3_column_text(st, 0);
+        out = strdup(text ? (const char *)text : "");
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return out;
+}
+
+/* The semantic index version from which a Java on-demand import is stored as
+ * an open import: set with the change's number. */
+enum { JAVA_ON_DEMAND_SEMANTIC_VERSION = 22 };
+
+/* An index the version before JAVA_ON_DEMAND_SEMANTIC_VERSION wrote holds one
+ * IMPORTS edge per on-demand import of a file, its local_name the last segment
+ * of the package or type; now a file's on-demand imports with one target are
+ * one edge, local_name "*". U.java's `import p.*;`, `import static p.A.*;` and
+ * `import static p.B.*;` all resolve to one file of package p: three edges
+ * before ("p", "A", "B"), one now. The published index is put back to what
+ * the version before wrote (its stamp and those three edges); with nothing in
+ * the tree changed the next index rebuilds in full, its IMPORTS edges are a
+ * fresh index's, and the one after it is a no-op. */
+TEST(pipeline_java_on_demand_imports_semantic_upgrade) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_jodup_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "src/main/java/p/A.java",
+                    "package p;\n\npublic class A {\n    public static int one() { return 1; }\n}\n");
+    write_temp_file(tmp, "src/main/java/p/B.java",
+                    "package p;\n\npublic class B {\n    public static int two() { return 2; }\n}\n");
+    write_temp_file(tmp, "src/main/java/u/U.java",
+                    "package u;\n\nimport p.*;\nimport static p.A.*;\nimport static p.B.*;\n\n"
+                    "public class U {\n    int f() { return one() + two(); }\n}\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/jodup.db", tmp);
+    static const char open_imports[] =
+        "SELECT COUNT(*) FROM edges WHERE type='IMPORTS' AND "
+        "json_extract(properties,'$.local_name')='*'";
+    static const char all_imports[] = "SELECT COUNT(*) FROM edges WHERE type='IMPORTS'";
+
+    int rc_full = k8s_inc_index(tmp, db_path);
+    char *fresh = java_on_demand_imports(db_path);
+    int open_full = k8s_inc_count(db_path, open_imports);
+    int imports_full = k8s_inc_count(db_path, all_imports);
+
+    /* Put the published index back to what the version before wrote. */
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_row_t *coverage_rows = NULL;
+    int coverage_count = 0;
+    ASSERT_EQ(cbm_store_coverage_get(store, "k8sinc", &coverage_rows, &coverage_count),
+              CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &meta), CBM_STORE_OK);
+    cbm_coverage_meta_t old_meta = meta;
+    old_meta.coverage_version = JAVA_ON_DEMAND_SEMANTIC_VERSION - 1;
+    ASSERT_EQ(
+        cbm_store_coverage_replace_ex(store, "k8sinc", coverage_rows, coverage_count, &old_meta),
+        CBM_STORE_OK);
+    cbm_store_free_coverage(coverage_rows, coverage_count);
+    cbm_store_coverage_meta_clear(&meta);
+    ASSERT_EQ(cbm_store_exec(store,
+                             "INSERT INTO edges (project, source_id, target_id, type, properties) "
+                             "SELECT e.project, e.source_id, e.target_id, e.type, "
+                             "json_object('local_name', v.name) FROM edges e, (SELECT 'p' AS name "
+                             "UNION ALL SELECT 'A' UNION ALL SELECT 'B') v WHERE e.type='IMPORTS' "
+                             "AND json_extract(e.properties,'$.local_name')='*';"
+                             "DELETE FROM edges WHERE type='IMPORTS' AND "
+                             "json_extract(properties,'$.local_name')='*';"),
+              CBM_STORE_OK);
+    cbm_store_close(store);
+    int imports_old = k8s_inc_count(db_path, all_imports);
+    int open_old = k8s_inc_count(db_path, open_imports);
+
+    /* Nothing in the tree changed: only the version says the index is stale. */
+    int rc_upgrade = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t upgrade_route = cbm_pipeline_incremental_test_last_route();
+    char *upgraded = java_on_demand_imports(db_path);
+    store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_meta_t new_meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &new_meta), CBM_STORE_OK);
+    int stored_version = new_meta.coverage_version;
+    cbm_store_coverage_meta_clear(&new_meta);
+    cbm_store_close(store);
+    int rc_again = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t again_route = cbm_pipeline_incremental_test_last_route();
+    char *again = java_on_demand_imports(db_path);
+    th_rmtree(tmp);
+
+    bool same_upgrade = fresh && upgraded && strcmp(fresh, upgraded) == 0;
+    bool same_again = fresh && again && strcmp(fresh, again) == 0;
+    if (!same_upgrade) {
+        printf("\n  fresh:\n%s\n  after the upgrade:\n%s\n", fresh ? fresh : "(none)",
+               upgraded ? upgraded : "(none)");
+    }
+    free(fresh);
+    free(upgraded);
+    free(again);
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_EQ(open_full, 1);
+    ASSERT_EQ(imports_full, 1);
+    ASSERT_EQ(imports_old, 3);
+    ASSERT_EQ(open_old, 0);
+    ASSERT_EQ(rc_upgrade, 0);
+    ASSERT_EQ(upgrade_route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_TRUE(same_upgrade);
+    ASSERT_EQ(stored_version, CBM_SEMANTIC_INDEX_VERSION);
+    ASSERT_EQ(rc_again, 0);
+    ASSERT_EQ(again_route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_TRUE(same_again);
+    ASSERT_GTE(CBM_SEMANTIC_INDEX_VERSION, JAVA_ON_DEMAND_SEMANTIC_VERSION);
     PASS();
 }
 
@@ -33833,7 +35554,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":6,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":8,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -33964,24 +35685,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":6,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":6,\"v\":6,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":8,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":8,\"v\":8,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -34001,7 +35722,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -34029,7 +35750,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":6,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":8,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -34119,10 +35840,10 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
         ASSERT_TRUE(row_a->surface_sha && row_a->surface_sha[0]);
         if (round == 0) {
             snprintf(sha_baseline, sizeof(sha_baseline), "%s", row_a->surface_sha);
-            /* The row is the versioned codec envelope (codec version 6) with
+            /* The row is the versioned codec envelope (codec version 8) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":6") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":8") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -38610,6 +40331,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_angular_http_client_typed_parallel);
     RUN_TEST(pipeline_angular_http_client_typed_sequential);
     RUN_TEST(pipeline_arg_url_wrapper_call_typed_with_verb_issue2768);
+    RUN_TEST(pipeline_rust_url_helper_mints_http_call_issue3115);
+    RUN_TEST(pipeline_rust_url_helper_no_fabrication_issue3115);
     RUN_TEST(pipeline_url_constant_folding_http_calls_issue706_1147);
     RUN_TEST(pipeline_folded_topics_preserve_identity_sequential_parallel);
     RUN_TEST(pipeline_relative_folded_wrapper_url_candidates);
@@ -38673,6 +40396,36 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_local_def_shadows_module_def_parallel_issue1548);
     RUN_TEST(pipeline_python_super_follows_c3_mro);
     RUN_TEST(pipeline_python_super_follows_c3_mro_parallel);
+    RUN_TEST(pipeline_python_base_reads_binding_at_class_statement);
+    RUN_TEST(pipeline_python_base_reads_binding_at_class_statement_parallel);
+    RUN_TEST(pipeline_python_base_binding_incremental_add_later_class);
+    RUN_TEST(pipeline_python_base_binding_incremental_remove_later_class);
+    RUN_TEST(pipeline_python_base_unplaced_class_statement);
+    RUN_TEST(pipeline_python_base_unplaced_class_statement_parallel);
+    RUN_TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit);
+    RUN_TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit_parallel);
+    RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing);
+    RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing_parallel);
+    RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position);
+    RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position_parallel);
+    RUN_TEST(pipeline_python_base_type_checking_import_dropped_from_the_list);
+    RUN_TEST(pipeline_python_base_type_checking_import_dropped_from_the_list_parallel);
+    RUN_TEST(pipeline_python_base_rejected_import_statement);
+    RUN_TEST(pipeline_python_base_rejected_import_statement_parallel);
+    RUN_TEST(pipeline_python_base_builtin_name_before_its_binding);
+    RUN_TEST(pipeline_python_base_builtin_name_before_its_binding_parallel);
+    RUN_TEST(pipeline_python_class_under_base_without_order_answers_nothing);
+    RUN_TEST(pipeline_python_class_under_base_without_order_answers_nothing_parallel);
+    RUN_TEST(pipeline_python_annotated_fields_base_work_is_linear);
+    RUN_TEST(pipeline_python_old_codec_surface_not_reused);
+    RUN_TEST(pipeline_python_base_import_not_in_index);
+    RUN_TEST(pipeline_python_base_import_not_in_index_parallel);
+    RUN_TEST(pipeline_python_base_rebound_in_try_is_a_stated_limit);
+    RUN_TEST(pipeline_python_base_rebound_in_try_is_a_stated_limit_parallel);
+    RUN_TEST(pipeline_python_typing_generic_before_generic_base);
+    RUN_TEST(pipeline_python_typing_generic_before_generic_base_parallel);
+    RUN_TEST(pipeline_python_typing_other_files_class_named_generic);
+    RUN_TEST(pipeline_python_typing_other_files_class_named_generic_parallel);
     RUN_TEST(pipeline_python_attribute_follows_c3_mro);
     RUN_TEST(pipeline_python_attribute_follows_c3_mro_parallel);
     RUN_TEST(pipeline_python_init_function_shares_submodule_qn_issue1548);
@@ -38931,12 +40684,15 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_gtest_view_guard_helper_on_test_line);
     RUN_TEST(pipeline_cpp_gtest_view_guard_shared_line_macro_head);
     RUN_TEST(pipeline_calls_args_overlong_argument_stops_cleanly);
+    /* The base-binding front against a full index, on its own inputs. */
+    RUN_TEST(pipeline_python_base_front_never_disagrees);
 }
 
 /* Focused semantic-manifest and publication contracts. Kept separate from the
  * broad pipeline suite so RED/GREEN iterations exercise only this boundary;
  * the default all-suite run still executes it. */
 SUITE(pipeline_semantic_manifest_repro) {
+    RUN_TEST(pipeline_java_on_demand_imports_semantic_upgrade);
     RUN_TEST(incremental_downgrade_preserves_scope_and_artifact_across_change_noop_delete);
     RUN_TEST(pipeline_incremental_repoints_call_reference_without_stale_edge);
     RUN_TEST(pipeline_staged_publish_commits_below_full_sync_issue1419);

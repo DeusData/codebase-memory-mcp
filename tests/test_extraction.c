@@ -988,6 +988,66 @@ TEST(java_enum_dedup_preserves_calls_issue1234) {
  *   1) the field loop returned on the first match → only the superclass
  *      was emitted, the interfaces were dropped.
  *   2) the emitted name was the full field text including the keyword. */
+/* An interface's (and a class's implements) type list with qualified names:
+ * each is recorded as written, without the keyword, and none is lost next to
+ * a generic one. Before the fix a qualified name in a type_list was skipped:
+ * `interface I2 extends i1.I1` fell to the raw text "extends i1.I1" and
+ * `extends i1.I1, java.lang.Comparable<String>` kept only the generic. */
+static int java_bases_are(const char *src, const char *name, const char *const *want) {
+    CBMFileResult *r = extract(src, CBM_LANG_JAVA, "t", "T.java");
+    if (!r || r->has_error) {
+        return 0;
+    }
+    const CBMDefinition *d = NULL;
+    for (int i = 0; i < r->defs.count && !d; i++) {
+        if (strcmp(r->defs.items[i].name, name) == 0) {
+            d = &r->defs.items[i];
+        }
+    }
+    /* As a set: a class's `implements` list is collected twice (the
+     * `interfaces` field and the `super_interfaces` child are one node),
+     * main's behaviour for simple names too. Every wanted name is there and
+     * nothing else is. */
+    int ok = d && d->base_classes;
+    for (int w = 0; ok && want[w]; w++) {
+        bool seen = false;
+        for (int i = 0; d->base_classes[i] && !seen; i++) {
+            seen = strcmp(d->base_classes[i], want[w]) == 0;
+        }
+        ok = seen;
+    }
+    for (int i = 0; ok && d->base_classes[i]; i++) {
+        bool wanted = false;
+        for (int w = 0; want[w] && !wanted; w++) {
+            wanted = strcmp(d->base_classes[i], want[w]) == 0;
+        }
+        ok = wanted;
+    }
+    if (!ok) {
+        printf("\n  %s: bases", name);
+        for (int i = 0; d && d->base_classes && d->base_classes[i]; i++) {
+            printf(" [%s]", d->base_classes[i]);
+        }
+        printf("\n");
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+TEST(java_qualified_type_list_bases) {
+    static const char *const one[] = {"i1.I1", NULL};
+    static const char *const two[] = {"i1.I1", "java.lang.Comparable", NULL};
+    static const char *const gen[] = {"a.b.Box", "I1", NULL};
+    static const char *const cls[] = {"d1.Top1", "i1.I1", "java.io.Closeable", NULL};
+    ASSERT_TRUE(java_bases_are("interface I2 extends i1.I1 { }", "I2", one));
+    ASSERT_TRUE(java_bases_are("interface I7 extends i1.I1, java.lang.Comparable<String> { }", "I7",
+                               two));
+    ASSERT_TRUE(java_bases_are("interface I8 extends a.b.Box<String>, I1 { }", "I8", gen));
+    ASSERT_TRUE(java_bases_are("class C extends d1.Top1 implements i1.I1, java.io.Closeable { }", "C",
+                               cls));
+    PASS();
+}
+
 TEST(java_class_extends_and_implements) {
     CBMFileResult *r = extract("public class DefaultLinkTool extends DefaultDiagramTool implements "
                                "ILinkTool, Closeable { }",
@@ -9573,6 +9633,101 @@ TEST(extract_ts_url_fold_no_fabrication_issue1147) {
     PASS();
 }
 
+/* The URL projection of the first argument of `callee` inside `func`, or NULL. */
+static const char *first_arg_url_value(CBMFileResult *r, const char *callee, const char *func) {
+    const CBMCall *c = find_call_in_func(r, callee, func);
+    return (c && c->arg_count > 0) ? c->args[0].url_value : NULL;
+}
+
+/* Issue #3115: a Rust client that joins each path onto a runtime base URL
+ * names the path only in an allowlisted helper's argument, behind `?`. The
+ * path is read from the root and lands in url_value only: value and
+ * first_string_arg stay empty, so the route-registration reader never sees it
+ * (#3114). */
+TEST(extract_rust_url_helper_fold_issue3115) {
+    CBMFileResult *r = extract(
+        "impl C {\n"
+        "    pub fn create_target(&self) -> Result<(), E> {\n"
+        "        let _r = self.client.post(self.make_url(\"v2/actions/targets\")?).build()?;\n"
+        "        Ok(())\n"
+        "    }\n"
+        "    pub fn lock_user(&self, user_id: &str) -> Result<(), E> {\n"
+        "        let _r = self.client.post(self.make_url(&format!(\"v2/users/{user_id}/lock\"))?)"
+        ".build()?;\n"
+        "        Ok(())\n"
+        "    }\n"
+        "    pub fn my_org(&self) -> Result<(), E> {\n"
+        "        let _r = self.client.get(self.make_url(\"/management/v1/orgs/me\")?).build()?;\n"
+        "        Ok(())\n"
+        "    }\n"
+        "    pub fn project(&self, id: u64) -> Result<(), E> {\n"
+        "        let _r = self.client.get(urls::build_url(&format!(\"v2/projects/{}/{{x}}\", "
+        "id))?).build()?;\n"
+        "        Ok(())\n"
+        "    }\n"
+        "    pub fn raw(&self) -> R { self.client.get(self.make_url(r\"v2/orgs/raw\")?) }\n"
+        "}\n",
+        CBM_LANG_RUST, "t", "src/lib.rs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    const CBMCall *c = find_call_in_func(r, "self.client.post", "create_target");
+    ASSERT_NOT_NULL(c);
+    ASSERT_GTE(c->arg_count, 1);
+    ASSERT_STR_EQ(c->args[0].url_value, "/v2/actions/targets");
+    ASSERT_NULL(c->args[0].value);
+    ASSERT_NULL(c->first_string_arg);
+
+    ASSERT_STR_EQ(first_arg_url_value(r, "self.client.post", "lock_user"), "/v2/users/{}/lock");
+    ASSERT_STR_EQ(first_arg_url_value(r, "self.client.get", "my_org"), "/management/v1/orgs/me");
+    /* Scoped helper path; `{{x}}` is a literal brace pair, not a placeholder. */
+    ASSERT_STR_EQ(first_arg_url_value(r, "self.client.get", "project"), "/v2/projects/{}/{x}");
+    ASSERT_STR_EQ(first_arg_url_value(r, "self.client.get", "raw"), "/v2/orgs/raw");
+
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Same issue: nothing is folded unless the helper is allowlisted, its
+ * argument is a literal or a literal format string, and the result is a
+ * multi-segment path. Other languages are untouched by the Rust rule. */
+TEST(extract_rust_url_helper_no_fabrication_issue3115) {
+    CBMFileResult *r = extract(
+        "impl C {\n"
+        "    fn other(&self) -> R { self.client.get(self.find_path(\"v2/users\")?) }\n"
+        "    fn generic(&self) -> R { self.client.get(self.path_for(\"static/css/app\")?) }\n"
+        "    fn single(&self) -> R { self.client.get(self.make_url(\"users\")?) }\n"
+        "    fn based(&self, base: &str) -> R {\n"
+        "        self.client.get(self.make_url(&format!(\"{}/v2/x\", base))?)\n"
+        "    }\n"
+        "    fn dynamic(&self, path: &str) -> R { self.client.get(self.make_url(path)?) }\n"
+        "    fn absolute(&self) -> R { self.client.get(self.make_url(\"https://h/v2/x\")?) }\n"
+        "    fn joined(&self, id: &str) -> R {\n"
+        "        self.client.get(self.make_url(\"v2/actions/targets/\")?.join(id)?)\n"
+        "    }\n"
+        "}\n",
+        CBM_LANG_RUST, "t", "src/lib.rs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const funcs[] = {"other",   "generic",  "single", "based",
+                                        "dynamic", "absolute", "joined"};
+    for (size_t i = 0; i < sizeof(funcs) / sizeof(funcs[0]); i++) {
+        ASSERT_NOT_NULL(find_call_in_func(r, "self.client.get", funcs[i]));
+        ASSERT_NULL(first_arg_url_value(r, "self.client.get", funcs[i]));
+    }
+    cbm_free_result(r);
+
+    r = extract("export function createTarget() {\n"
+                "  return client.post(make_url('v2/actions/targets'));\n"
+                "}\n",
+                CBM_LANG_TYPESCRIPT, "t", "c.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(find_call_in_func(r, "client.post", "createTarget"));
+    ASSERT_NULL(first_arg_url_value(r, "client.post", "createTarget"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Shared folding must preserve topic/string identity before service resolution. */
 TEST(extract_ts_folded_topics_keep_raw_identity) {
     CBMFileResult *r = extract(
@@ -16316,6 +16471,47 @@ TEST(python_namespace_facts_string_statements_and_future_imports) {
     PASS();
 }
 
+/* An import statement the namespace facts reject is an UNKNOWN of reason
+ * IMPORT, at module level and inside a TYPE_CHECKING block: its names stay in
+ * the import list with no import fact, which the base-binding rule must know.
+ * Any other statement they do not model stays UNSUPPORTED. */
+TEST(python_namespace_facts_rejected_import_statement) {
+    static const struct {
+        const char *name;
+        const char *source;
+        CBMPyNamespaceUnknownReason reason;
+    } cases[] = {
+        {"non-ASCII name", "from lib import Base, caf\xc3\xa9\n", CBM_PY_NS_REASON_IMPORT},
+        {"only name non-ASCII", "from lib import caf\xc3\xa9\n", CBM_PY_NS_REASON_IMPORT},
+        {"non-ASCII alias", "from lib import Base as B\xc3\xa9\n", CBM_PY_NS_REASON_IMPORT},
+        {"non-ASCII module path", "from lib\xc3\xa9 import Base\n", CBM_PY_NS_REASON_IMPORT},
+        {"non-ASCII module import", "import lib\xc3\xa9\n", CBM_PY_NS_REASON_IMPORT},
+        {"non-ASCII import alias", "import lib as l\xc3\xa9\n", CBM_PY_NS_REASON_IMPORT},
+        {"spaced dotted path", "from lib . sub import Base\n", CBM_PY_NS_REASON_IMPORT},
+        {"spaced relative path", "from . sub import Base\n", CBM_PY_NS_REASON_IMPORT},
+        {"under TYPE_CHECKING",
+         "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from lib import Base, "
+         "caf\xc3\xa9\n",
+         CBM_PY_NS_REASON_IMPORT},
+        {"assert", "from lib import Base\nassert Base\n", CBM_PY_NS_REASON_UNSUPPORTED},
+        {"augmented assignment", "x = 1\nx += 1\n", CBM_PY_NS_REASON_UNSUPPORTED},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = extract(cases[i].source, CBM_LANG_PYTHON, "t", "pkg/mod.py");
+        CBMPyNamespaceUnknownReason other = cases[i].reason == CBM_PY_NS_REASON_IMPORT
+                                                ? CBM_PY_NS_REASON_UNSUPPORTED
+                                                : CBM_PY_NS_REASON_IMPORT;
+        bool ok = r && r->py_namespace.status == CBM_PY_NS_COMPLETE &&
+                  cbm_py_namespace_facts_valid(&r->py_namespace) &&
+                  py_facts_any_unknown(r, cases[i].reason) && !py_facts_any_unknown(r, other);
+        printf("  rejected import facts: %-24s %s\n", cases[i].name, ok ? "as expected" : "WRONG");
+        if (r)
+            cbm_free_result(r);
+        ASSERT_TRUE(ok);
+    }
+    PASS();
+}
+
 /* A top-level call of a same-module function is a namespace effect, unless the
  * callee provably cannot rebind the caller's names: sqlalchemy's
  * `sql/__init__.py` ends with `__go(locals())`. Every submodule its body
@@ -17265,6 +17461,7 @@ SUITE(extraction) {
     RUN_TEST(python_namespace_facts_parse_errors_are_complete_unknown);
     RUN_TEST(python_namespace_facts_type_checking_alternatives);
     RUN_TEST(python_namespace_facts_string_statements_and_future_imports);
+    RUN_TEST(python_namespace_facts_rejected_import_statement);
     RUN_TEST(python_namespace_facts_init_call_allowlist);
     RUN_TEST(python_namespace_facts_capture_and_copy_fail_atomically);
     RUN_TEST(python_namespace_facts_validation_rejects_partial_and_unknown_schema);
@@ -17398,6 +17595,7 @@ SUITE(extraction) {
     RUN_TEST(java_interface_no_duplicate_function_issue1234);
     RUN_TEST(java_enum_dedup_preserves_calls_issue1234);
     RUN_TEST(java_class_extends_and_implements);
+    RUN_TEST(java_qualified_type_list_bases);
     RUN_TEST(python_class_base_extracted_bare);
     RUN_TEST(php_class);
     RUN_TEST(php_function);
@@ -17760,6 +17958,8 @@ SUITE(extraction) {
     RUN_TEST(extract_py_prefixed_string_url_controls_issue523);
     RUN_TEST(extract_ts_const_template_url_issue1147);
     RUN_TEST(extract_ts_url_fold_no_fabrication_issue1147);
+    RUN_TEST(extract_rust_url_helper_fold_issue3115);
+    RUN_TEST(extract_rust_url_helper_no_fabrication_issue3115);
     RUN_TEST(extract_ts_folded_topics_keep_raw_identity);
     RUN_TEST(extract_py_folded_topic_keywords_keep_raw_identity);
     RUN_TEST(extract_ts_folded_config_url_and_exclusions);
