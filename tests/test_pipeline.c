@@ -26013,48 +26013,51 @@ TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position_parallel
 }
 
 /* The two shapes of pylsp_base_binding_type_checking_import_dropped_from_the_list
- * across files, on both routes. star.py: CPython 3.15.2 runs star.Base.m
- * (plain.py binds no Base); the TYPE_CHECKING import read as the binding in
- * force drew lib.Base.m. q1.py (the review's shape): CPython runs lib.Base.m;
- * matched by position alone, the run-time import would take a TYPE_CHECKING
- * entry and draw q1.Base.m. Neither wrong edge is drawn: the engine abstains
- * for m in both (no identity for C's base), so neither CPython answer is
- * claimed either. */
+ * across files, on both routes. star_in_else.py: CPython 3.15.2 runs
+ * star_in_else.Base.m (plain.py binds no Base); the TYPE_CHECKING import read
+ * as the binding in force drew lib.Base.m. else_rebinds_the_import.py: CPython
+ * runs lib.Base.m; matched by position alone, the run-time import would take a
+ * TYPE_CHECKING entry and draw else_rebinds_the_import.Base.m. Neither wrong
+ * edge is drawn: the engine abstains for m in both (no identity for C's base),
+ * so neither CPython answer is claimed either. */
 static const PyoFile pydl_files[] = {
     {"pkg/__init__.py", ""},
     {"pkg/lib.py", "class Base:\n    def m(self):\n        return 'lib'\n"},
     {"pkg/other.py", "class Base:\n    def m(self):\n        return 'other'\n"},
     {"pkg/plain.py", "X = 1\n"},
-    {"pkg/star.py", "from typing import TYPE_CHECKING\nfrom pkg.lib import Base\n\n\n"
-                    "class Base(Base):\n    def m(self):\n        return 'own'\n\n\n"
-                    "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
-                    "    from pkg.plain import *\n\n\n"
-                    "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n"},
-    {"pkg/q1.py", "from typing import TYPE_CHECKING\n\n"
-                  "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
-                  "    from pkg.other import Base\n\n\n"
-                  "class Base:\n    def m(self):\n        return 'own'\n\n\n"
-                  "from pkg.lib import Base\n\n\n"
-                  "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
-                  "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n"
-                  "if TYPE_CHECKING:\n    pass\nelse:\n    from pkg.lib import Base\n"},
+    {"pkg/star_in_else.py", "from typing import TYPE_CHECKING\nfrom pkg.lib import Base\n\n\n"
+                            "class Base(Base):\n    def m(self):\n        return 'own'\n\n\n"
+                            "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+                            "    from pkg.plain import *\n\n\n"
+                            "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n"},
+    {"pkg/else_rebinds_the_import.py",
+     "from typing import TYPE_CHECKING\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+     "    from pkg.other import Base\n\n\n"
+     "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+     "from pkg.lib import Base\n\n\n"
+     "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n"
+     "if TYPE_CHECKING:\n    pass\nelse:\n    from pkg.lib import Base\n"},
 };
 
 static int pydl_run(int fillers) {
     char *sig = pyo_index_files(pydl_files, 6, fillers);
     ASSERT_NOT_NULL(sig);
-    bool star_lib = pyo_engine_edge(sig, ".star.use", ".lib.Base.m");
-    bool star_own = pyo_engine_edge(sig, ".star.use", ".star.Base.m");
-    bool q1_own = pyo_engine_edge(sig, ".q1.use", ".q1.Base.m");
-    bool q1_lib = pyo_engine_edge(sig, ".q1.use", ".lib.Base.m");
-    printf("  [dropped from the list] star: lib %d own %d | q1: own %d lib %d\n", (int)star_lib,
-           (int)star_own, (int)q1_own, (int)q1_lib);
-    if (star_lib || q1_own) {
+    bool star_lib = pyo_engine_edge(sig, ".star_in_else.use", ".lib.Base.m");
+    bool star_own = pyo_engine_edge(sig, ".star_in_else.use", ".star_in_else.Base.m");
+    bool else_own =
+        pyo_engine_edge(sig, ".else_rebinds_the_import.use", ".else_rebinds_the_import.Base.m");
+    bool else_lib = pyo_engine_edge(sig, ".else_rebinds_the_import.use", ".lib.Base.m");
+    printf("  [dropped from the list] star_in_else: lib %d own %d | else_rebinds_the_import: own "
+           "%d lib %d\n",
+           (int)star_lib, (int)star_own, (int)else_own, (int)else_lib);
+    if (star_lib || else_own) {
         printf("%s", sig);
     }
     free(sig);
     ASSERT_FALSE(star_lib);
-    ASSERT_FALSE(q1_own);
+    ASSERT_FALSE(else_own);
     PASS();
 }
 
@@ -26067,48 +26070,54 @@ TEST(pipeline_python_base_type_checking_import_dropped_from_the_list_parallel) {
 }
 
 /* The three shapes of pylsp_base_binding_rejected_import_statement across
- * files, on both routes. The wrong edges are absent: r1.use and q3.use to the
- * module's own Base.m (CPython runs lib.Base.m), q4.use to lib.Base.m (CPython
- * runs q4.Base.m). The engine abstains for m in all three, so no CPython answer
- * is claimed. */
+ * files, on both routes. The wrong edges are absent: from rejected_at_runtime
+ * and rejected_under_type_checking to the module's own Base.m (CPython runs
+ * lib.Base.m), from rejected_after_the_class to lib.Base.m (CPython runs the
+ * module's own Base.m). The engine abstains for m in all three, so no CPython
+ * answer is claimed. */
 static const PyoFile pyrj_files[] = {
     {"pkg/__init__.py", ""},
     {"pkg/lib.py", "class Base:\n    def m(self):\n        return 'lib'\n\n\ncaf\xc3\xa9 = 1\n"},
     {"pkg/other.py", "class Base:\n    def m(self):\n        return 'other'\n"},
     {"pkg/plain.py", "X = 1\n"},
-    {"pkg/r1.py", "class Base:\n    def m(self):\n        return 'own'\n\n\n"
-                  "from pkg.lib import Base, caf\xc3\xa9\n\n\n"
-                  "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n"},
-    {"pkg/q3.py", "from typing import TYPE_CHECKING\n\n\n"
-                  "class Base:\n    def m(self):\n        return 'own'\n\n\n"
-                  "if TYPE_CHECKING:\n    from pkg.lib import Base, caf\xc3\xa9\n\n\n"
-                  "from pkg.lib import Base\n\n\n"
-                  "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
-                  "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
-                  "    from pkg.other import Base\n"},
-    {"pkg/q4.py", "from typing import TYPE_CHECKING\n\n\n"
-                  "class Base:\n    def m(self):\n        return 'own'\n\n\n"
-                  "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
-                  "    from pkg.plain import *\n\n\n"
-                  "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
-                  "from pkg.lib import Base, caf\xc3\xa9\n"},
+    {"pkg/rejected_at_runtime.py", "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+                                   "from pkg.lib import Base, caf\xc3\xa9\n\n\n"
+                                   "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n"},
+    {"pkg/rejected_under_type_checking.py",
+     "from typing import TYPE_CHECKING\n\n\n"
+     "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base, caf\xc3\xa9\n\n\n"
+     "from pkg.lib import Base\n\n\n"
+     "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+     "    from pkg.other import Base\n"},
+    {"pkg/rejected_after_the_class.py",
+     "from typing import TYPE_CHECKING\n\n\n"
+     "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+     "    from pkg.plain import *\n\n\n"
+     "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+     "from pkg.lib import Base, caf\xc3\xa9\n"},
 };
 
 static int pyrj_run(int fillers) {
     char *sig = pyo_index_files(pyrj_files, 7, fillers);
     ASSERT_NOT_NULL(sig);
-    bool r1_own = pyo_engine_edge(sig, ".r1.use", ".r1.Base.m");
-    bool q3_own = pyo_engine_edge(sig, ".q3.use", ".q3.Base.m");
-    bool q4_lib = pyo_engine_edge(sig, ".q4.use", ".lib.Base.m");
-    printf("  [rejected import] r1 own %d | q3 own %d | q4 lib %d\n", (int)r1_own, (int)q3_own,
-           (int)q4_lib);
-    if (r1_own || q3_own || q4_lib) {
+    bool runtime_own =
+        pyo_engine_edge(sig, ".rejected_at_runtime.use", ".rejected_at_runtime.Base.m");
+    bool checking_own = pyo_engine_edge(sig, ".rejected_under_type_checking.use",
+                                        ".rejected_under_type_checking.Base.m");
+    bool after_lib = pyo_engine_edge(sig, ".rejected_after_the_class.use", ".lib.Base.m");
+    printf("  [rejected import] at runtime own %d | under TYPE_CHECKING own %d | after the class "
+           "lib %d\n",
+           (int)runtime_own, (int)checking_own, (int)after_lib);
+    if (runtime_own || checking_own || after_lib) {
         printf("%s", sig);
     }
     free(sig);
-    ASSERT_FALSE(r1_own);
-    ASSERT_FALSE(q3_own);
-    ASSERT_FALSE(q4_lib);
+    ASSERT_FALSE(runtime_own);
+    ASSERT_FALSE(checking_own);
+    ASSERT_FALSE(after_lib);
     PASS();
 }
 

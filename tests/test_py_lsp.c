@@ -876,32 +876,34 @@ TEST(pylsp_base_binding_type_checking_reimport_is_matched_by_position) {
  * holds a star import; the facts keep them. A name and target with more
  * import facts than entries has lost one, so which fact is which is not known
  * and none gives the base an identity: an abstention, not CPython's answer.
- * - star: other.py binds no Base, so CPython 3.15.2 gives C.__mro__ = C,
- *   star.Base, lib.Base, object. Reading the TYPE_CHECKING import as the
- *   binding in force at C gave lib's Base.
- * - q1 (the review's shape): the else branches' imports are dropped too, so
+ * - star_in_else: other.py binds no Base, so CPython 3.15.2 gives C.__mro__ =
+ *   C, star_in_else.Base, lib.Base, object. Reading the TYPE_CHECKING import
+ *   as the binding in force at C gave lib's Base.
+ * - else_rebinds_the_import: the else branches' imports are dropped too, so
  *   its counts differ as well; CPython runs lib.Base.m. Matched by position
  *   alone, the run-time import would take a TYPE_CHECKING entry and C would
  *   read the module's own class. This guards the rule for unequal counts. */
 TEST(pylsp_base_binding_type_checking_import_dropped_from_the_list) {
-    static const char star[] = "from typing import TYPE_CHECKING\nfrom lib import Base\n\n"
-                               "class Base(Base):\n    def m(self):\n        return 'own'\n\n"
-                               "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
-                               "    from other import *\n\n"
-                               "class C(Base):\n    pass\n";
-    static const char q1[] = "from typing import TYPE_CHECKING\n\n"
-                             "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
-                             "    from other import Base\n\n"
-                             "class Base:\n    def m(self):\n        return 'own'\n\n"
-                             "from lib import Base\n\n"
-                             "class C(Base):\n    pass\n\n"
-                             "if TYPE_CHECKING:\n    from lib import Base\n\n"
-                             "if TYPE_CHECKING:\n    pass\nelse:\n    from lib import Base\n";
-    int s = pyb_binding(star, "C", 0, "Base", NULL, NULL);
-    int q = pyb_binding(q1, "C", 0, "Base", NULL, NULL);
-    printf("  dropped from the list: star C %d, q1 C %d\n", s, q);
+    static const char star_in_else[] =
+        "from typing import TYPE_CHECKING\nfrom lib import Base\n\n"
+        "class Base(Base):\n    def m(self):\n        return 'own'\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+        "    from other import *\n\n"
+        "class C(Base):\n    pass\n";
+    static const char else_rebinds_the_import[] =
+        "from typing import TYPE_CHECKING\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+        "    from other import Base\n\n"
+        "class Base:\n    def m(self):\n        return 'own'\n\n"
+        "from lib import Base\n\n"
+        "class C(Base):\n    pass\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base\n\n"
+        "if TYPE_CHECKING:\n    pass\nelse:\n    from lib import Base\n";
+    int s = pyb_binding(star_in_else, "C", 0, "Base", NULL, NULL);
+    int e = pyb_binding(else_rebinds_the_import, "C", 0, "Base", NULL, NULL);
+    printf("  dropped from the list: star_in_else C %d, else_rebinds_the_import C %d\n", s, e);
     ASSERT_EQ(s, (int)CBM_PY_BASE_NONE);
-    ASSERT_EQ(q, (int)CBM_PY_BASE_NONE);
+    ASSERT_EQ(e, (int)CBM_PY_BASE_NONE);
     PASS();
 }
 
@@ -911,34 +913,40 @@ TEST(pylsp_base_binding_type_checking_import_dropped_from_the_list) {
  * than import facts.
  * In such a file no import fact gives a base an identity, and a statement the
  * facts do not model may be that import of any name the list binds. Each shape
- * abstains; CPython 3.15.2 runs lib.Base.m in r1 and q3, and the module's own
- * Base.m in q4.
- * - r1: the rejected run-time import between the module's class and C.
- * - q3: a rejected TYPE_CHECKING import, the run-time import, then C, and a
- *   later TYPE_CHECKING import that an else branch imports again.
- * - q4: a TYPE_CHECKING import whose else branch holds a star import, then C,
- *   then a rejected import of the same name and target. */
+ * abstains; CPython 3.15.2 runs lib.Base.m in the first two, and the module's
+ * own Base.m in the third.
+ * - rejected_at_runtime: the rejected run-time import between the module's
+ *   class and C.
+ * - rejected_under_type_checking: a rejected TYPE_CHECKING import, the
+ *   run-time import, then C, and a later TYPE_CHECKING import that an else
+ *   branch imports again.
+ * - rejected_after_the_class: a TYPE_CHECKING import whose else branch holds a
+ *   star import, then C, then a rejected import of the same name and target. */
 TEST(pylsp_base_binding_rejected_import_statement) {
-    static const char r1[] = "class Base:\n    def m(self):\n        return 'own'\n\n"
-                             "from lib import Base, caf\xc3\xa9\n\n"
-                             "class C(Base):\n    pass\n";
-    static const char q3[] = "from typing import TYPE_CHECKING\n\n"
-                             "class Base:\n    def m(self):\n        return 'own'\n\n"
-                             "if TYPE_CHECKING:\n    from lib import Base, caf\xc3\xa9\n\n"
-                             "from lib import Base\n\n"
-                             "class C(Base):\n    pass\n\n"
-                             "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
-                             "    from other import Base\n";
-    static const char q4[] = "from typing import TYPE_CHECKING\n\n"
-                             "class Base:\n    def m(self):\n        return 'own'\n\n"
-                             "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
-                             "    from other import *\n\n"
-                             "class C(Base):\n    pass\n\n"
-                             "from lib import Base, caf\xc3\xa9\n";
-    int a = pyb_binding(r1, "C", 0, "Base", NULL, NULL);
-    int b = pyb_binding(q3, "C", 0, "Base", NULL, NULL);
-    int c = pyb_binding(q4, "C", 0, "Base", NULL, NULL);
-    printf("  rejected import: r1 C %d, q3 C %d, q4 C %d\n", a, b, c);
+    static const char rejected_at_runtime[] =
+        "class Base:\n    def m(self):\n        return 'own'\n\n"
+        "from lib import Base, caf\xc3\xa9\n\n"
+        "class C(Base):\n    pass\n";
+    static const char rejected_under_type_checking[] =
+        "from typing import TYPE_CHECKING\n\n"
+        "class Base:\n    def m(self):\n        return 'own'\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base, caf\xc3\xa9\n\n"
+        "from lib import Base\n\n"
+        "class C(Base):\n    pass\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+        "    from other import Base\n";
+    static const char rejected_after_the_class[] =
+        "from typing import TYPE_CHECKING\n\n"
+        "class Base:\n    def m(self):\n        return 'own'\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+        "    from other import *\n\n"
+        "class C(Base):\n    pass\n\n"
+        "from lib import Base, caf\xc3\xa9\n";
+    int a = pyb_binding(rejected_at_runtime, "C", 0, "Base", NULL, NULL);
+    int b = pyb_binding(rejected_under_type_checking, "C", 0, "Base", NULL, NULL);
+    int c = pyb_binding(rejected_after_the_class, "C", 0, "Base", NULL, NULL);
+    printf("  rejected import: at runtime C %d, under TYPE_CHECKING C %d, after the class C %d\n",
+           a, b, c);
     ASSERT_EQ(a, (int)CBM_PY_BASE_NONE);
     ASSERT_EQ(b, (int)CBM_PY_BASE_NONE);
     ASSERT_EQ(c, (int)CBM_PY_BASE_NONE);
