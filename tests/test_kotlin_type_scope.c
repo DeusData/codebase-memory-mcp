@@ -179,6 +179,10 @@ static const KtsFile KTS_FILES[] = {
     {"src/main/kotlin/o13/u/Own13.kt", "package o13.u\n\nfun useOwn13(): Long = CRC32().getValue()\n"},
     {"src/main/kotlin/o13/p/Plain13.kt",
      "package o13.p\n\nimport o13.a.Box13\n\nfun usePlain13(): String = Box13().open13().lid13()\n"},
+    /* The incremental fully qualified edit's file: before the edit it names
+     * nothing of q12.a (kotlinc 2.2.20 on the edited text: fqUse12w prints
+     * q12.a.Lid12.lid12). */
+    {"src/main/kotlin/q12/w/Use12w.kt", "package q12.w\n\nfun fqUse12w(): String = \"none\"\n"},
     {"src/main/kotlin/q12/p/Plain12.kt",
      "package q12.p\n\nimport q12.a.Base12\nimport q12.a.Crate12\nimport q12.a.Reg12\n\n"
      "class SubP12 : Base12()\n\n"
@@ -486,9 +490,10 @@ static char *kts_engine_edges(sqlite3 *db) {
 
 /* The fixture indexed, `old` replaced by `new_text` in `rel`, the edited tree
  * indexed again on the same store and fresh into another: the incremental
- * graph's engine edges equal the fresh one's, and `check` holds on it. */
-static int kts_incremental_edit(const char *rel, const char *old, const char *new_text,
-                                KtsCheck check) {
+ * graph's engine edges equal the fresh one's, and `check` holds on it. The
+ * route of the incremental run goes to *route_out when one is given. */
+static int kts_incremental_edit_route(const char *rel, const char *old, const char *new_text,
+                                      KtsCheck check, cbm_incremental_route_t *route_out) {
     KtsIndex inc;
     memset(&inc, 0, sizeof(inc));
     snprintf(inc.tmp, sizeof(inc.tmp), "%s/cbm_ktsi_XXXXXX", cbm_tmpdir());
@@ -539,7 +544,15 @@ static int kts_incremental_edit(const char *rel, const char *old, const char *ne
         sqlite3_close(full);
     }
     kts_close(&inc);
+    if (route_out) {
+        *route_out = route;
+    }
     return good;
+}
+
+static int kts_incremental_edit(const char *rel, const char *old, const char *new_text,
+                                KtsCheck check) {
+    return kts_incremental_edit_route(rel, old, new_text, check, NULL);
 }
 
 /* After `fun make(): Thing` became `fun make(): Other` (Other declared in the
@@ -978,6 +991,162 @@ TEST(kotlin_type_scope_ordered_signature_parallel) {
     PASS();
 }
 
+/* ── Shape 20, on a fixture of its own ───────────────────────────────────
+ * kotlinc 2.2.20 decided it: the Kotlin files compiled with a main and ran,
+ * every method returns its own name, and javap shows the bound method; the C#
+ * and VB.NET files are no JVM sources. */
+
+static const KtsFile KTS_SHAPE_FILES[] = {
+    /* s20 */
+    {"src/main/kotlin/l20/Widget20.kt",
+     "package l20\n"
+     "\n"
+     "class Widget20 {\n"
+     "    fun spin20(): String = \"l20.Widget20.spin20\"\n"
+     "}\n"},
+    {"src/main/kotlin/p20/Local20.kt",
+     "package p20\n"
+     "\n"
+     "import l20.*\n"
+     "\n"
+     "fun same20(w: Widget20): String = w.spin20()\n"},
+    {"src/main/kotlin/a20/Use20.kt",
+     "package a20\n"
+     "\n"
+     "import l20.*\n"
+     "import p20.*\n"
+     "\n"
+     "fun open20(w: Widget20): String = w.spin20()\n"},
+    {"cs/Widget20.cs",
+     "namespace p20\n"
+     "{\n"
+     "    public class Widget20\n"
+     "    {\n"
+     "        public string other20() { return \"cs\"; }\n"
+     "    }\n"
+     "}\n"},
+    {"vb/Widget20.vb",
+     "Namespace p20\n"
+     "    Public Class Widget20\n"
+     "        Public Function other20() As String\n"
+     "            Return \"vb\"\n"
+     "        End Function\n"
+     "    End Class\n"
+     "End Namespace\n"},
+};
+
+static int kts_shape_run(int filler, KtsCheck check) {
+    KtsIndex ix;
+    if (kts_index_files(&ix, KTS_SHAPE_FILES, sizeof(KTS_SHAPE_FILES) / sizeof(KTS_SHAPE_FILES[0]),
+                        filler) != 0) {
+        printf("\n  indexing the shape fixture failed\n");
+        kts_close(&ix);
+        return 0;
+    }
+    int ok = check(&ix);
+    kts_close(&ix);
+    return ok;
+}
+
+/* The declared-type identities the surface stores for definition `qn` (the
+ * registry form) of `rel`, "" for none; false when no such definition. */
+static bool kts_stored_identities(KtsIndex *ix, const char *rel, const char *qn, char *out,
+                                  size_t out_len) {
+    out[0] = '\0';
+    const char *sql = "SELECT coalesce(json_extract(e.value, '$.ty'), '') FROM lsp_surface s, "
+                      "json_each(s.defs_json, '$.lsp') AS e WHERE s.rel_path = ?1 AND "
+                      "json_extract(e.value, '$.qn') = ?2";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(ix->db, sql, -1, &st, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(st, 1, rel, -1, SQLITE_STATIC);
+    sqlite3_bind_text(st, 2, qn, -1, SQLITE_STATIC);
+    bool found = false;
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        const char *ty = (const char *)sqlite3_column_text(st, 0);
+        snprintf(out, out_len, "%s", ty ? ty : "");
+        found = true;
+    }
+    sqlite3_finalize(st);
+    return found;
+}
+
+/* The definition `qn` of `rel` stores exactly the identities `want`. */
+static int kts_expect_identities(KtsIndex *ix, const char *rel, const char *qn, const char *want) {
+    char got[1024];
+    if (kts_stored_identities(ix, rel, qn, got, sizeof(got)) && strcmp(got, want) == 0) {
+        return 1;
+    }
+    printf("\n  %s: want stored identities \"%s\", have \"%s\"\n", qn, want, got);
+    return 0;
+}
+
+/* 20: the package table takes Java and Kotlin files only. A C# or VB.NET
+ * namespace p20 is no member of the Kotlin package p20: it neither shadows the
+ * star import in the own package (same20) nor makes two star imports declare
+ * the name (open20), so each stores kotlinc's type as its identity, and the
+ * engine binds l20.Widget20.spin20 (javap: l20/Widget20.spin20). */
+static int kts_check_jvm_packages_only(KtsIndex *ix) {
+    int ok = kts_expect_identities(ix, "src/main/kotlin/p20/Local20.kt", "p20.same20",
+                                   "Widget20=l20.Widget20");
+    ok &= kts_expect_identities(ix, "src/main/kotlin/a20/Use20.kt", "a20.open20",
+                                "Widget20=l20.Widget20");
+    ok &= kts_expect_engine(ix, "same20", "spin20", "l20.Widget20.Widget20.spin20");
+    ok &= kts_expect_engine(ix, "open20", "spin20", "l20.Widget20.Widget20.spin20");
+    return ok;
+}
+
+TEST(kotlin_type_scope_jvm_packages_only_sequential) {
+    ASSERT_TRUE(kts_shape_run(0, kts_check_jvm_packages_only));
+    PASS();
+}
+
+TEST(kotlin_type_scope_jvm_packages_only_parallel) {
+    ASSERT_TRUE(kts_shape_run(60, kts_check_jvm_packages_only));
+    PASS();
+}
+
+/* ── Incremental edits that declare no new name, on the closure repair ── */
+
+/* An explicit import of java.util.zip.CRC32 added to Own13.kt beside the own
+ * package's CRC32 (kotlinc 2.2.20 on the edited text: useOwn13 prints 0, javap
+ * java/util/zip/CRC32.getValue): no engine edge reaches the own CRC32. */
+static int kts_check_import_edit(KtsIndex *ix) {
+    return kts_expect_no_engine_to(ix, "useOwn13", "getValue", "o13.u.Twins13.CRC32");
+}
+
+/* Use12w.kt's body names q12.a.Crate12 fully qualified, where it named
+ * nothing of q12.a before: q12.a is visible to the file after the edit and
+ * fqUse12w binds q12.a.Lid12.lid12 (kotlinc 2.2.20 on the edited text). */
+static int kts_check_qualified_edit(KtsIndex *ix) {
+    return kts_expect_engine(ix, "fqUse12w", "lid12", "q12.a.Types12.Lid12.lid12");
+}
+
+/* Each edit must take the closure repair: a full rebuild would make the
+ * equality with a fresh index say nothing about the incremental route. */
+TEST(kotlin_type_scope_incremental_explicit_import) {
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    int ok = kts_incremental_edit_route(
+        "src/main/kotlin/o13/u/Own13.kt", "package o13.u\n\nfun useOwn13",
+        "package o13.u\n\nimport java.util.zip.CRC32\n\nfun useOwn13", kts_check_import_edit, &route);
+    printf("  explicit import added: route %d\n", (int)route);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    PASS();
+}
+
+TEST(kotlin_type_scope_incremental_qualified_name) {
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    int ok = kts_incremental_edit_route("src/main/kotlin/q12/w/Use12w.kt", "= \"none\"",
+                                        "= q12.a.Crate12().open12().lid12()",
+                                        kts_check_qualified_edit, &route);
+    printf("  fully qualified name written: route %d\n", (int)route);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    PASS();
+}
+
 SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_null_compare_sequential);
     RUN_TEST(kotlin_type_scope_null_compare_parallel);
@@ -1011,4 +1180,8 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_ordered_signature_parallel);
     RUN_TEST(kotlin_type_scope_owner_properties_sequential);
     RUN_TEST(kotlin_type_scope_owner_properties_parallel);
+    RUN_TEST(kotlin_type_scope_jvm_packages_only_sequential);
+    RUN_TEST(kotlin_type_scope_jvm_packages_only_parallel);
+    RUN_TEST(kotlin_type_scope_incremental_explicit_import);
+    RUN_TEST(kotlin_type_scope_incremental_qualified_name);
 }
