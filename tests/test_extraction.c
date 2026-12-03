@@ -1159,6 +1159,37 @@ TEST(kotlin_declared_return_types) {
     PASS();
 }
 
+/* kotlinc 2.2.20 (javap): `params(rt.Foo, rt.Foo, kotlin.jvm.functions.Function1<? super
+ * java.lang.Integer, rt.Foo>, int, java.util.List<rt.Foo>)`. A nullable
+ * parameter's slot is the user type inside it (as for a declared return
+ * type); a function type has no user type: unknown. */
+static const char KT_PARAM_SHAPES[] =
+    "package rt\n\n"
+    "class Foo\n\n"
+    "fun params(a: Foo, b: Foo?, c: (Int) -> Foo, d: Int, e: List<Foo>?): Int = d\n";
+
+TEST(kotlin_parameter_types) {
+    CBMFileResult *r = extract(KT_PARAM_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Params.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *d = kt_def_named(r, "params");
+    static const char *const want[] = {"Foo", "Foo", "?", "Int", "List<Foo>"};
+    int ok = d && d->signature_param_count == 5 && d->signature_param_types;
+    for (int i = 0; ok && i < 5; i++) {
+        ok = d->signature_param_types[i] && strcmp(d->signature_param_types[i], want[i]) == 0;
+    }
+    if (!ok) {
+        printf("\n  params:");
+        for (int i = 0; d && d->signature_param_types && i < d->signature_param_count; i++) {
+            printf(" %s", d->signature_param_types[i] ? d->signature_param_types[i] : "(null)");
+        }
+        printf("\n");
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(kotlin_type_parameters) {
     CBMFileResult *r = extract(KT_RETURN_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Shapes.kt");
     ASSERT_NOT_NULL(r);
@@ -17620,6 +17651,7 @@ SUITE(extraction) {
     RUN_TEST(java_class_extends_and_implements);
     RUN_TEST(java_qualified_type_list_bases);
     RUN_TEST(kotlin_declared_return_types);
+    RUN_TEST(kotlin_parameter_types);
     RUN_TEST(kotlin_type_parameters);
     RUN_TEST(python_class_base_extracted_bare);
     RUN_TEST(php_class);

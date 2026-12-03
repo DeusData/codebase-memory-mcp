@@ -5957,6 +5957,12 @@ static char *resolve_jvm_param_type(CBMArena *a, TSNode param, const char *pk, c
             return cbm_node_text(a, tn, source);
         }
         TSNode ut = cbm_find_child_by_kind(param, "user_type");
+        if (ts_node_is_null(ut)) {
+            /* `t: Thing?`: the type of a nullable parameter is the user type
+             * inside it, as for a declared return type. */
+            TSNode nt = cbm_find_child_by_kind(param, "nullable_type");
+            ut = ts_node_is_null(nt) ? nt : cbm_find_child_by_kind(nt, "user_type");
+        }
         return ts_node_is_null(ut) ? NULL : cbm_node_text(a, ut, source);
     }
     if (lang == CBM_LANG_SCALA || lang == CBM_LANG_DART) {
