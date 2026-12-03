@@ -1182,6 +1182,130 @@ TEST(pylsp_base_binding_growth_is_linear) {
     PASS();
 }
 
+/* The front of the base-binding index (class-statement names and a typing
+ * flag) answers a question without the full index only where the full index
+ * gives the same answer. Under test seams every answer of the front is asked
+ * again of a full index; this test runs last in the suite, so the count of
+ * different answers covers every fixture above, and it adds 300 generated
+ * modules (a fixed seed) mixing typing imports and aliases, TYPE_CHECKING
+ * blocks with and without an else branch, star imports, decorated and
+ * compound classes, functions, assignments and builtin names, with every
+ * class probed for a fixed list of base spellings. */
+static uint32_t pyf_next(uint32_t *seed) {
+    *seed = *seed * 1664525u + 1013904223u;
+    return *seed >> 8;
+}
+
+static const char *const pyf_names[] = {"B", "Base", "Generic", "Protocol", "TimeoutError",
+                                        "X", "G", "P", "t"};
+enum { PYF_NAMES = sizeof(pyf_names) / sizeof(pyf_names[0]) };
+
+static int pyf_line(char *buf, size_t cap, uint32_t *seed, int k) {
+    const char *a = pyf_names[pyf_next(seed) % PYF_NAMES];
+    const char *b = pyf_names[pyf_next(seed) % PYF_NAMES];
+    switch (pyf_next(seed) % 23) {
+    case 0:
+        return snprintf(buf, cap, "from typing import Generic\n");
+    case 1:
+        return snprintf(buf, cap, "from typing import Protocol as P\n");
+    case 2:
+        return snprintf(buf, cap, "from typing_extensions import Generic as G\n");
+    case 3:
+        return snprintf(buf, cap, "import typing as t\n");
+    case 4:
+        return snprintf(buf, cap, "from lib import %s\n", a);
+    case 5:
+        return snprintf(buf, cap, "from .rel import %s\n", a);
+    case 6:
+        return snprintf(buf, cap, "import lib.%s as %s\n", a, a);
+    case 7:
+        return snprintf(buf, cap, "from lib import *\n");
+    case 8:
+        return snprintf(buf, cap, "if TYPE_CHECKING:\n    from lib import %s\n", a);
+    case 9:
+        return snprintf(buf, cap, "if TYPE_CHECKING:\n    from lib import %s\nelse:\n    from rt import %s\n",
+                        a, a);
+    case 10:
+        return snprintf(buf, cap, "class %s:\n    pass\n", a);
+    case 11:
+        return snprintf(buf, cap, "class C%d(%s):\n    pass\n", k, a);
+    case 12:
+        return snprintf(buf, cap, "class C%d(%s, %s):\n    pass\n", k, a, b);
+    case 13:
+        return snprintf(buf, cap, "class C%d(t.Generic[T], %s):\n    pass\n", k, a);
+    case 14:
+        return snprintf(buf, cap, "@dec\nclass %s:\n    pass\n", a);
+    case 15:
+        return snprintf(buf, cap, "def %s():\n    pass\n", a);
+    case 16:
+        return snprintf(buf, cap, "%s = 1\n", a);
+    case 17:
+        return snprintf(buf, cap, "try:\n    import x\nexcept ImportError:\n    class C%d(%s):\n        pass\n",
+                        k, a);
+    case 18:
+        return snprintf(buf, cap, "if cond:\n    class %s:\n        pass\n", a);
+    case 19:
+        return snprintf(buf, cap, "def f%d():\n    class C%d(%s):\n        pass\n", k, k, a);
+    case 20:
+        return snprintf(buf, cap, "class C%d(%s[T]):\n    pass\n", k, a);
+    case 21:
+        return snprintf(buf, cap, "del %s\n", a);
+    default:
+        return snprintf(buf, cap, "class Outer%d:\n    class C%d(%s):\n        pass\n", k, k, a);
+    }
+}
+
+TEST(pylsp_base_front_agrees_with_index) {
+    static const char *const probes[] = {"B",        "Base",      "Generic",        "Protocol",
+                                         "TimeoutError", "X",     "G",              "P",
+                                         "object",   "t.Generic", "t.Protocol",     "typing.Generic",
+                                         "x.B",      "a.b.Generic"};
+    uint64_t decided0 = atomic_load(&cbm_py_base_front_decided);
+    uint64_t asked0 = atomic_load(&cbm_py_base_front_asked);
+    uint32_t seed = 20261130u;
+    size_t cap = 16384;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(src);
+    for (int file = 0; file < 300; file++) {
+        size_t len = (size_t)snprintf(src, cap,
+                                      "from typing import TYPE_CHECKING, TypeVar\nT = TypeVar('T')\n\n"
+                                      "def dec(c):\n    return c\n\ncond = True\n\n");
+        for (int k = 0; k < 30 && len + 256 < cap; k++) {
+            len += (size_t)pyf_line(src + len, cap - len, &seed, k);
+        }
+        CBMFileResult *r = extract_py(src);
+        if (!r) {
+            continue;
+        }
+        CBMPyBaseIndex *ix = cbm_py_base_index_new(r, r->module_qn);
+        for (int i = 0; ix && i < r->defs.count; i++) {
+            const CBMDefinition *d = &r->defs.items[i];
+            if (!d->label || strcmp(d->label, "Class") != 0) {
+                continue;
+            }
+            for (size_t p = 0; p < sizeof(probes) / sizeof(probes[0]); p++) {
+                const CBMPyNamespaceFact *imp = NULL;
+                (void)cbm_py_base_binding_ix(ix, d, probes[p], &imp);
+                (void)cbm_py_typing_spelling_ix(ix, probes[p]);
+            }
+        }
+        cbm_py_base_index_free(ix);
+        cbm_free_result(r);
+    }
+    free(src);
+    uint64_t decided = atomic_load(&cbm_py_base_front_decided) - decided0;
+    uint64_t asked = atomic_load(&cbm_py_base_front_asked) - asked0;
+    uint64_t mismatches = atomic_load(&cbm_py_base_front_mismatches);
+    printf("  front: generated files answered %llu by the front, %llu by the index; different "
+           "answers in the suite %llu\n",
+           (unsigned long long)decided, (unsigned long long)asked,
+           (unsigned long long)mismatches);
+    ASSERT(decided > 0);
+    ASSERT(asked > 0);
+    ASSERT(mismatches == 0);
+    PASS();
+}
+
 /* The per-file partner: the imported base is a library no file holds. Its
  * spelling (libext.Transform) is no registered type, so the walk takes it as
  * a SOFT place, never as this module's later Transform: super().as_sql() is
@@ -6254,4 +6378,6 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_issue710_heterogeneous_receiver_chain);
     RUN_TEST(pylsp_issue1527_chain_statements_resolve_completely);
     RUN_TEST(pylsp_issue1527_large_module_resolves_every_call);
+    /* Last: the front's answers in every test above and on generated files. */
+    RUN_TEST(pylsp_base_front_agrees_with_index);
 }

@@ -47,6 +47,10 @@
 /* Counted work of the base-binding rule and typing's spellings (one unit per
  * fact, definition or import visited), for the growth tests. */
 _Atomic uint64_t cbm_py_base_binding_visits = 0;
+_Thread_local int cbm_py_base_visits_paused = 0;
+_Atomic uint64_t cbm_py_base_front_decided = 0;
+_Atomic uint64_t cbm_py_base_front_asked = 0;
+_Atomic uint64_t cbm_py_base_front_mismatches = 0;
 #endif
 #ifdef CBM_ENABLE_TEST_SEAMS
 _Atomic uint64_t cbm_py_submodule_probes = 0;
@@ -6382,6 +6386,14 @@ struct CBMPyBaseIndex {
     uint8_t *import_kind;     /* per fact: PY_IX_IMPORT_* */
     int *def_rank;            /* per definition: its index in its name's sorted list, -1 */
     int *at_rank;             /* per fact: its index in its name's binding list, -1 */
+    /* The front (cbm_py_base_index_new): enough to answer most questions
+     * without the full index, which py_ix_full builds on the first question
+     * the front cannot answer. */
+    CBMHashTable *class_names; /* names of the class-like definition facts (a set) */
+    bool typing_import;      /* an import of typing's or typing_extensions' Generic / Protocol */
+    bool full_tried;          /* py_ix_full ran */
+    bool full;                /* and built the full index */
+    struct CBMPyBaseIndex *check; /* test seams: a full index for checking the front */
 };
 
 static py_ix_name_t *py_ix_name(CBMPyBaseIndex *ix, const char *name, bool create) {
@@ -6523,21 +6535,11 @@ static bool py_ix_is_future_import(const CBMPyNamespaceFact *f) {
            strcmp(f->module_name, "__future__") == 0;
 }
 
-CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module_qn) {
-    if (!r || !module_qn) {
-        return NULL;
-    }
-    CBMPyBaseIndex *ix = (CBMPyBaseIndex *)cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*ix));
-    if (!ix) {
-        return NULL;
-    }
-    /* Most files need a few hundred bytes: no 64 KB opening block per file. */
-    cbm_arena_init_lazy(&ix->arena, 4096);
-    ix->r = r;
-    ix->module_qn = module_qn;
-    ix->scope = cbm_fqn_symbol_scope_len(module_qn);
+/* The full index: every table the rule reads, in one pass over the file's
+ * facts, definitions and imports. False on a failed allocation. */
+static bool py_ix_build_full(CBMPyBaseIndex *ix) {
+    const CBMFileResult *r = ix->r;
     const CBMPyNamespaceFacts *ns = &r->py_namespace;
-    ix->complete = ns->status == CBM_PY_NS_COMPLETE;
     /* Each table sized once for what it will hold, so building it never rehashes. */
     int n_mods = 0;
     for (int i = 0; i < r->defs.count; i++) {
@@ -6556,8 +6558,7 @@ CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module
     int *fact_rank = (int *)cbm_arena_alloc(&ix->arena, (size_t)(ns->count + 1) * sizeof(int));
     if (!ix->names || !ix->mods || !ix->locals || !ix->imports || !ix->import_kind ||
         !ix->is_class || !ix->def_rank || !ix->at_rank || !fact_queue || !fact_rank) {
-        cbm_py_base_index_free(ix);
-        return NULL;
+        return false;
     }
     for (int i = 0; i < r->defs.count; i++) {
         ix->def_rank[i] = -1;
@@ -6749,18 +6750,120 @@ CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module
         ix->at_rank[i] = nm->at.n;
         py_ix_push(&ix->arena, &nm->at, i);
     }
+    return true;
+}
+
+/* A class-like definition fact: a definition fact (py_fact_is_def) that is
+ * not a module-level function. These are the only facts the full build can
+ * mark as a class statement of the module (is_class): an OWN_DEF of a class,
+ * an unproven class, or a decorated definition matched to a Class. */
+static bool py_ix_class_like(const CBMPyNamespaceFact *f) {
+    return f->local_name && py_fact_is_def(f) &&
+           (f->kind != CBM_PY_NS_OWN_DEF || f->def_kind == CBM_PY_NS_DEF_CLASS);
+}
+
+/* Whether `name` is the name of a class-like definition fact (the front). */
+static bool py_ix_has_class_name(const CBMPyBaseIndex *ix, const char *name) {
+    CBM_PY_BASE_VISIT(1);
+    return ix->class_names && cbm_ht_get(ix->class_names, name) != NULL;
+}
+
+/* The front of a file's index: the names of its class-like definition facts
+ * (a set) and whether it imports typing's or typing_extensions' Generic or
+ * Protocol, in one pass over the facts and one over the imports. Two answers
+ * come from it alone, and each is the full index's answer:
+ * - The binding of a bare base name with no class-like definition fact: the
+ *   full index marks a fact as a class statement (is_class) only for a
+ *   class-like fact, so no fact of that name is one, its class_any is false,
+ *   and cbm_py_base_binding_ix answers CBM_PY_BASE_AS_BEFORE.
+ * - typing's spelling of a dotted base whose last part is neither Generic
+ *   nor Protocol, or of a bare name that is neither when the file imports
+ *   neither of them: the full index can only answer "typing.Generic" or
+ *   "typing.Protocol" for such a last part, or for a local name an import of
+ *   them binds (its typing mark), so it answers NULL.
+ * Every other question builds the full index (py_ix_full). Under test seams
+ * each answer of the front is also asked of a full index built for the check
+ * (py_ix_check_index), and a different answer is counted as a mismatch. */
+CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module_qn) {
+    if (!r || !module_qn) {
+        return NULL;
+    }
+    CBMPyBaseIndex *ix = (CBMPyBaseIndex *)cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*ix));
+    if (!ix) {
+        return NULL;
+    }
+    /* Most files need a few hundred bytes: no 64 KB opening block per file. */
+    cbm_arena_init_lazy(&ix->arena, 4096);
+    ix->r = r;
+    ix->module_qn = module_qn;
+    ix->scope = cbm_fqn_symbol_scope_len(module_qn);
+    const CBMPyNamespaceFacts *ns = &r->py_namespace;
+    ix->complete = ns->status == CBM_PY_NS_COMPLETE;
+    int n = 0;
+    for (int i = 0; i < ns->count; i++) {
+        CBM_PY_BASE_VISIT(1);
+        n += py_ix_class_like(&ns->items[i]);
+    }
+    if (n > 0) {
+        ix->class_names = cbm_ht_create((uint32_t)n);
+        if (!ix->class_names) {
+            cbm_py_base_index_free(ix);
+            return NULL;
+        }
+        for (int i = 0; i < ns->count; i++) {
+            if (py_ix_class_like(&ns->items[i])) {
+                cbm_ht_set(ix->class_names, ns->items[i].local_name, (void *)1);
+            }
+        }
+    }
+    for (int i = 0; i < r->imports.count && !ix->typing_import; i++) {
+        CBM_PY_BASE_VISIT(1);
+        const CBMImport *imp = &r->imports.items[i];
+        if (!imp->local_name || !imp->module_path) {
+            continue;
+        }
+        const char *p = imp->module_path;
+        size_t tl = strncmp(p, "typing_extensions.", 18) == 0 ? 18 : strncmp(p, "typing.", 7) == 0 ? 7 : 0;
+        ix->typing_import = tl && (strcmp(p + tl, "Generic") == 0 || strcmp(p + tl, "Protocol") == 0);
+    }
     return ix;
 }
+
+/* The full index, built on the first question the front cannot answer; NULL
+ * when its build failed (the questions then answer as without an index). */
+static const CBMPyBaseIndex *py_ix_full(const CBMPyBaseIndex *cix) {
+    CBMPyBaseIndex *ix = (CBMPyBaseIndex *)cix; /* the index owns this lazily built part */
+    if (!ix->full_tried) {
+        ix->full_tried = true;
+        ix->full = py_ix_build_full(ix);
+    }
+    return ix->full ? ix : NULL;
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* A full index of the same file for checking the front's answers, kept apart
+ * from the index itself so that the check builds nothing the rule then reads
+ * (and its work is not counted); NULL when it cannot be built. */
+static const CBMPyBaseIndex *py_ix_check_index(const CBMPyBaseIndex *cix) {
+    CBMPyBaseIndex *ix = (CBMPyBaseIndex *)cix;
+    if (!ix->check) {
+        ix->check = cbm_py_base_index_new(ix->r, ix->module_qn);
+    }
+    return ix->check ? py_ix_full(ix->check) : NULL;
+}
+#endif
 
 void cbm_py_base_index_free(CBMPyBaseIndex *ix) {
     if (!ix) {
         return;
     }
+    cbm_py_base_index_free(ix->check);
     cbm_ht_free(ix->names);
     cbm_ht_free(ix->mods);
     cbm_ht_free(ix->funcs);
     cbm_ht_free(ix->locals);
     cbm_ht_free(ix->imports);
+    cbm_ht_free(ix->class_names);
     cbm_arena_destroy(&ix->arena);
     cbm_free(CBM_MEM_CLASS_RESOLVE, ix);
 }
@@ -7026,11 +7129,9 @@ static CBMPyBaseBinding py_ix_unplaced(const CBMPyBaseIndex *ix, const char *top
     return py_ix_binding_kind(ix, at_first, import);
 }
 
-CBMPyBaseBinding cbm_py_base_binding_ix(const CBMPyBaseIndex *ix, const CBMDefinition *d,
-                                        const char *bname, const CBMPyNamespaceFact **import) {
-    *import = NULL;
-    if (!ix || !ix->complete || !d || !d->qualified_name || !bname || strchr(bname, '.'))
-        return CBM_PY_BASE_AS_BEFORE; /* no ordered facts, or a dotted base */
+/* The full index's answer to a question that passed the early checks. */
+static CBMPyBaseBinding py_ix_binding_full(const CBMPyBaseIndex *ix, const CBMDefinition *d,
+                                           const char *bname, const CBMPyNamespaceFact **import) {
     const py_ix_name_t *nb = (const py_ix_name_t *)cbm_ht_get(ix->names, bname);
     if (!nb || !nb->class_any)
         return CBM_PY_BASE_AS_BEFORE; /* the module has no class of that name */
@@ -7050,6 +7151,42 @@ CBMPyBaseBinding cbm_py_base_binding_ix(const CBMPyBaseIndex *ix, const CBMDefin
     return py_ix_binding_kind(ix, bound_at, import);
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* A front answer (CBM_PY_BASE_AS_BEFORE) asked again of the check's full index. */
+static void py_ix_check_binding(const CBMPyBaseIndex *ix, const CBMDefinition *d,
+                                const char *bname) {
+    atomic_fetch_add_explicit(&cbm_py_base_front_decided, 1, memory_order_relaxed);
+    cbm_py_base_visits_paused++;
+    const CBMPyBaseIndex *check = py_ix_check_index(ix);
+    const CBMPyNamespaceFact *imp = NULL;
+    CBMPyBaseBinding b = check ? py_ix_binding_full(check, d, bname, &imp) : CBM_PY_BASE_AS_BEFORE;
+    cbm_py_base_visits_paused--;
+    if (b != CBM_PY_BASE_AS_BEFORE) {
+        atomic_fetch_add_explicit(&cbm_py_base_front_mismatches, 1, memory_order_relaxed);
+        fprintf(stderr, "py base front: binding of %s in %s: front AS_BEFORE, index %d\n", bname,
+                ix->module_qn, (int)b);
+    }
+}
+#endif
+
+CBMPyBaseBinding cbm_py_base_binding_ix(const CBMPyBaseIndex *ix, const CBMDefinition *d,
+                                        const char *bname, const CBMPyNamespaceFact **import) {
+    *import = NULL;
+    if (!ix || !ix->complete || !d || !d->qualified_name || !bname || strchr(bname, '.'))
+        return CBM_PY_BASE_AS_BEFORE; /* no ordered facts, or a dotted base */
+    if (!py_ix_has_class_name(ix, bname)) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+        py_ix_check_binding(ix, d, bname);
+#endif
+        return CBM_PY_BASE_AS_BEFORE; /* the front: no class-like fact of that name */
+    }
+#ifdef CBM_ENABLE_TEST_SEAMS
+    atomic_fetch_add_explicit(&cbm_py_base_front_asked, 1, memory_order_relaxed);
+#endif
+    const CBMPyBaseIndex *full = py_ix_full(ix);
+    return full ? py_ix_binding_full(full, d, bname, import) : CBM_PY_BASE_AS_BEFORE;
+}
+
 CBMPyBaseBinding cbm_py_base_binding(const CBMFileResult *r, const CBMDefinition *d,
                                      const char *module_qn, const char *bname,
                                      const CBMPyNamespaceFact **import) {
@@ -7062,10 +7199,18 @@ CBMPyBaseBinding cbm_py_base_binding(const CBMFileResult *r, const CBMDefinition
     return b;
 }
 
-const char *cbm_py_typing_spelling_ix(const CBMPyBaseIndex *ix, const char *spelling) {
-    if (!ix || !spelling || !spelling[0]) {
-        return NULL;
-    }
+/* Whether typing's spelling of `spelling` can be other than NULL (the front):
+ * a dotted base only through a last part Generic or Protocol, a bare name only
+ * as Generic or Protocol themselves or when the file imports one of them. */
+static bool py_ix_typing_possible(const CBMPyBaseIndex *ix, const char *spelling) {
+    const char *dot = strrchr(spelling, '.');
+    const char *last = dot ? dot + 1 : spelling;
+    bool named = strcmp(last, "Generic") == 0 || strcmp(last, "Protocol") == 0;
+    return dot ? named : named || ix->typing_import;
+}
+
+/* The full index's spelling (non-empty `spelling`). */
+static const char *py_ix_typing_full(const CBMPyBaseIndex *ix, const char *spelling) {
     const char *dot = strrchr(spelling, '.');
     if (dot) {
         size_t head_len = (size_t)(dot - spelling);
@@ -7108,6 +7253,33 @@ const char *cbm_py_typing_spelling_ix(const CBMPyBaseIndex *ix, const char *spel
     return strcmp(spelling, "Generic") == 0 ? "typing.Generic" : "typing.Protocol";
 }
 
+const char *cbm_py_typing_spelling_ix(const CBMPyBaseIndex *ix, const char *spelling) {
+    if (!ix || !spelling || !spelling[0]) {
+        return NULL;
+    }
+    if (!py_ix_typing_possible(ix, spelling)) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+        /* A front answer (NULL) asked again of the check's full index. */
+        atomic_fetch_add_explicit(&cbm_py_base_front_decided, 1, memory_order_relaxed);
+        cbm_py_base_visits_paused++;
+        const CBMPyBaseIndex *check = py_ix_check_index(ix);
+        const char *s = check ? py_ix_typing_full(check, spelling) : NULL;
+        cbm_py_base_visits_paused--;
+        if (s) {
+            atomic_fetch_add_explicit(&cbm_py_base_front_mismatches, 1, memory_order_relaxed);
+            fprintf(stderr, "py base front: typing of %s in %s: front NULL, index %s\n", spelling,
+                    ix->module_qn, s);
+        }
+#endif
+        return NULL; /* the front: no spelling of typing's */
+    }
+#ifdef CBM_ENABLE_TEST_SEAMS
+    atomic_fetch_add_explicit(&cbm_py_base_front_asked, 1, memory_order_relaxed);
+#endif
+    const CBMPyBaseIndex *full = py_ix_full(ix);
+    return full ? py_ix_typing_full(full, spelling) : NULL;
+}
+
 const char *cbm_py_typing_spelling(const CBMFileResult *r, const char *module_qn,
                                    const char *spelling) {
     if (!r || !module_qn || !spelling || !spelling[0]) {
@@ -7121,7 +7293,8 @@ const char *cbm_py_typing_spelling(const CBMFileResult *r, const char *module_qn
 
 int cbm_py_base_index_module_defs(const CBMPyBaseIndex *ix, const char *name,
                                   const CBMDefinition *const **out) {
-    const py_ix_mod_t *m = ix && name ? (const py_ix_mod_t *)cbm_ht_get(ix->mods, name) : NULL;
+    const CBMPyBaseIndex *full = ix && name ? py_ix_full(ix) : NULL;
+    const py_ix_mod_t *m = full ? (const py_ix_mod_t *)cbm_ht_get(full->mods, name) : NULL;
     *out = m ? m->defs : NULL;
     return m ? m->n : 0;
 }

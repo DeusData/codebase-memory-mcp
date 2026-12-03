@@ -26173,6 +26173,23 @@ TEST(pipeline_python_base_builtin_name_before_its_binding_parallel) {
     return pybi_run(52);
 }
 
+/* The base-binding index's front answers a question without the full index
+ * only where the full index gives the same answer. Under test seams every
+ * answer of the front is asked again of a full index; this test runs last in
+ * the suite, so it covers every pipeline fixture above, on both routes. */
+TEST(pipeline_python_base_front_never_disagrees) {
+    uint64_t decided = atomic_load(&cbm_py_base_front_decided);
+    uint64_t asked = atomic_load(&cbm_py_base_front_asked);
+    uint64_t mismatches = atomic_load(&cbm_py_base_front_mismatches);
+    printf("  front: answered %llu by the front, %llu by the index, %llu different\n",
+           (unsigned long long)decided, (unsigned long long)asked,
+           (unsigned long long)mismatches);
+    ASSERT(decided > 0);
+    ASSERT(asked > 0);
+    ASSERT(mismatches == 0);
+    PASS();
+}
+
 /* A class one of whose bases, at any depth, has no C3 order has no order
  * itself: CPython 3.15.2 refuses `class B(X, Y)` with Y(X) ("Cannot create a
  * consistent method resolution order"), so C(B) never exists. Through C the
@@ -40094,6 +40111,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_gtest_view_guard_helper_on_test_line);
     RUN_TEST(pipeline_cpp_gtest_view_guard_shared_line_macro_head);
     RUN_TEST(pipeline_calls_args_overlong_argument_stops_cleanly);
+    /* Last: the base-binding front's answers in every test of this suite. */
+    RUN_TEST(pipeline_python_base_front_never_disagrees);
 }
 
 /* Focused semantic-manifest and publication contracts. Kept separate from the

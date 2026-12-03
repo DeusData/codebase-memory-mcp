@@ -353,6 +353,17 @@ extern _Atomic uint64_t cbm_py_module_class_binds;
 extern _Atomic uint64_t cbm_py_module_class_bind_visits;
 /* Counted work of the base-binding rule and typing's spellings. */
 extern _Atomic uint64_t cbm_py_base_binding_visits;
+/* Non-zero on this thread while a front decision is checked against a full
+ * index built for the check: that work is the test's, not the rule's. */
+extern _Thread_local int cbm_py_base_visits_paused;
+/* The front of the base-binding index (cbm_py_base_index_new) answers a
+ * question without the full index only where the full index gives the same
+ * answer. Under test seams each such answer is also asked of a full index
+ * built for the check: decided and asked count the front's two outcomes,
+ * mismatches the answers the full index gives differently. */
+extern _Atomic uint64_t cbm_py_base_front_decided;
+extern _Atomic uint64_t cbm_py_base_front_asked;
+extern _Atomic uint64_t cbm_py_base_front_mismatches;
 extern _Atomic uint64_t cbm_py_wildcard_invalidations;
 extern _Atomic uint64_t cbm_py_wildcard_invalidation_visits;
 /* Called for every method lookup the shared member walk answers FOUND:
@@ -368,7 +379,10 @@ extern _Atomic(cbm_py_walk_hit_hook_fn) cbm_py_walk_hit_hook;
 void cbm_py_test_module_scratch_fail_after(int successful_allocations);
 void cbm_py_test_module_prefix_fail_after(int successful_allocations);
 #define CBM_PY_BASE_VISIT(n)                                                                 \
-    atomic_fetch_add_explicit(&cbm_py_base_binding_visits, (uint64_t)(n), memory_order_relaxed)
+    ((void)(cbm_py_base_visits_paused ? 0                                                    \
+                                      : atomic_fetch_add_explicit(&cbm_py_base_binding_visits, \
+                                                                  (uint64_t)(n),               \
+                                                                  memory_order_relaxed)))
 #else
 #define CBM_PY_BASE_VISIT(n) ((void)0)
 #endif
