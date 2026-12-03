@@ -3849,7 +3849,12 @@ TEST(cli_update_agent_configs_finish_before_guard_release) {
     ASSERT_EQ(_NSGetExecutablePath(native_fixture_path, &native_fixture_size), 0);
     const char *native_fixture = native_fixture_path;
 #else
-    const char *native_fixture = "/bin/true";
+    /* The image probe built beside this runner (tests/test_image_probe.h)
+     * answers --version under any name. /bin/true does not on every host: a
+     * multicall coreutils (Nix) or BusyBox (Alpine) selects its applet from
+     * argv[0], so a copy staged as codebase-memory-mcp fails the check. */
+    char native_fixture[1024] = {0};
+    ASSERT_TRUE(th_image_probe_path(native_fixture, sizeof(native_fixture)));
 #endif
     FILE *native_file = fopen(native_fixture, "rb");
     ASSERT_NOT_NULL(native_file);
@@ -3995,7 +4000,9 @@ TEST(cli_update_names_the_failing_staging_step_and_os_error) {
 #else
     const char *asset_name = "codebase-memory-mcp-linux-amd64-portable.tar.gz";
 #endif
-    const char *native_fixture = "/bin/true";
+    /* The image probe, as in cli_update_agent_configs_finish_before_guard_release. */
+    char native_fixture[1024] = {0};
+    ASSERT_TRUE(th_image_probe_path(native_fixture, sizeof(native_fixture)));
 #endif
     FILE *native_file = fopen(native_fixture, "rb");
     ASSERT_NOT_NULL(native_file);
