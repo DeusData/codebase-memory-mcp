@@ -237,7 +237,9 @@ typedef struct {
 } CBMCrossLspRegistries;
 
 /* Build one row's shared registry over all defs into out->by_engine[engine].
- * False (slot untouched) for a row without an eagerly built registry. */
+ * False (slot untouched) for a row without an eagerly built registry, and
+ * false (slot NULL) when the row builds none for these defs (Kotlin, for a
+ * run without Kotlin definitions). */
 bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs, int def_count,
                                    CBMCrossLspRegistries *out);
 /* Every row's, in row order. */

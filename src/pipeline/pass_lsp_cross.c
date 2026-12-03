@@ -3981,7 +3981,7 @@ bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs,
         return false;
     }
     out->by_engine[engine] = e->build_registry(arena, defs, def_count);
-    return true;
+    return out->by_engine[engine] != NULL;
 }
 
 void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_count,

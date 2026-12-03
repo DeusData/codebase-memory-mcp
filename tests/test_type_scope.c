@@ -453,6 +453,19 @@ TEST(type_scope_engine_table_rows) {
            regs.by_engine[cbm_pxc_engine_of_lang(CBM_LANG_RUBY)]);
     ASSERT_NOT_NULL(cbm_pxc_registry_for_lang(&regs, CBM_LANG_RUBY));
     ASSERT_NULL(cbm_pxc_registry_for_lang(NULL, CBM_LANG_GO));
+    /* Kotlin builds its one registry for a run with Kotlin definitions. */
+    CBMLSPDef kdef;
+    memset(&kdef, 0, sizeof(kdef));
+    kdef.qualified_name = "p.k.K";
+    kdef.short_name = "K";
+    kdef.label = "Class";
+    kdef.def_module_qn = "p.k";
+    kdef.lang = CBM_LANG_KOTLIN;
+    CBMCrossLspRegistries kregs;
+    memset(&kregs, 0, sizeof(kregs));
+    ASSERT(cbm_pxc_build_engine_registry(cbm_pxc_engine_of_lang(CBM_LANG_KOTLIN), &arena, &kdef, 1,
+                                         &kregs));
+    ASSERT_NOT_NULL(cbm_pxc_registry_for_lang(&kregs, CBM_LANG_KOTLIN));
     cbm_arena_destroy(&arena);
     PASS();
 }
