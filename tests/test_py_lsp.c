@@ -908,20 +908,22 @@ TEST(pylsp_base_binding_type_checking_import_dropped_from_the_list) {
 }
 
 /* An import statement the namespace facts reject (here one that imports a
- * name with a non-ASCII letter) becomes a statement they do not model, while
- * the import list keeps its entries: some name and target has more entries
- * than import facts.
- * In such a file no import fact gives a base an identity, and a statement the
- * facts do not model may be that import of any name the list binds. Each shape
- * abstains; CPython 3.15.2 runs lib.Base.m in the first two, and the module's
- * own Base.m in the third.
+ * name with a non-ASCII letter) is an UNKNOWN of reason IMPORT, while the
+ * import list keeps its entries. In such a file no import fact gives a base an
+ * identity, and the rejected statement may be an import of any name the list
+ * binds. Each shape abstains; CPython 3.15.2 runs lib.Base.m in all but the
+ * third, where it runs the module's own Base.m.
  * - rejected_at_runtime: the rejected run-time import between the module's
  *   class and C.
  * - rejected_under_type_checking: a rejected TYPE_CHECKING import, the
  *   run-time import, then C, and a later TYPE_CHECKING import that an else
  *   branch imports again.
  * - rejected_after_the_class: a TYPE_CHECKING import whose else branch holds a
- *   star import, then C, then a rejected import of the same name and target. */
+ *   star import, then C, then a rejected import of the same name and target.
+ * - rejected_name_rebound_in_else: as the second, but the else branch of the
+ *   rejected TYPE_CHECKING import imports its non-ASCII name again. The list
+ *   drops that name's entries, so every name and target has as many entries
+ *   as import facts, and only the facts' mark shows the rejected statement. */
 TEST(pylsp_base_binding_rejected_import_statement) {
     static const char rejected_at_runtime[] =
         "class Base:\n    def m(self):\n        return 'own'\n\n"
@@ -942,14 +944,26 @@ TEST(pylsp_base_binding_rejected_import_statement) {
         "    from other import *\n\n"
         "class C(Base):\n    pass\n\n"
         "from lib import Base, caf\xc3\xa9\n";
+    static const char rejected_name_rebound_in_else[] =
+        "from typing import TYPE_CHECKING\n\n"
+        "class Base:\n    def m(self):\n        return 'own'\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base, caf\xc3\xa9\nelse:\n"
+        "    from other import caf\xc3\xa9\n\n"
+        "from lib import Base\n\n"
+        "class C(Base):\n    pass\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+        "    from other import Base\n";
     int a = pyb_binding(rejected_at_runtime, "C", 0, "Base", NULL, NULL);
     int b = pyb_binding(rejected_under_type_checking, "C", 0, "Base", NULL, NULL);
     int c = pyb_binding(rejected_after_the_class, "C", 0, "Base", NULL, NULL);
-    printf("  rejected import: at runtime C %d, under TYPE_CHECKING C %d, after the class C %d\n",
-           a, b, c);
+    int d = pyb_binding(rejected_name_rebound_in_else, "C", 0, "Base", NULL, NULL);
+    printf("  rejected import: at runtime C %d, under TYPE_CHECKING C %d, after the class C %d, "
+           "name rebound in else C %d\n",
+           a, b, c, d);
     ASSERT_EQ(a, (int)CBM_PY_BASE_NONE);
     ASSERT_EQ(b, (int)CBM_PY_BASE_NONE);
     ASSERT_EQ(c, (int)CBM_PY_BASE_NONE);
+    ASSERT_EQ(d, (int)CBM_PY_BASE_NONE);
     PASS();
 }
 

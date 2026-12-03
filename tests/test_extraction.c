@@ -15844,6 +15844,47 @@ TEST(python_namespace_facts_string_statements_and_future_imports) {
     PASS();
 }
 
+/* An import statement the namespace facts reject is an UNKNOWN of reason
+ * IMPORT, at module level and inside a TYPE_CHECKING block: its names stay in
+ * the import list with no import fact, which the base-binding rule must know.
+ * Any other statement they do not model stays UNSUPPORTED. */
+TEST(python_namespace_facts_rejected_import_statement) {
+    static const struct {
+        const char *name;
+        const char *source;
+        CBMPyNamespaceUnknownReason reason;
+    } cases[] = {
+        {"non-ASCII name", "from lib import Base, caf\xc3\xa9\n", CBM_PY_NS_REASON_IMPORT},
+        {"only name non-ASCII", "from lib import caf\xc3\xa9\n", CBM_PY_NS_REASON_IMPORT},
+        {"non-ASCII alias", "from lib import Base as B\xc3\xa9\n", CBM_PY_NS_REASON_IMPORT},
+        {"non-ASCII module path", "from lib\xc3\xa9 import Base\n", CBM_PY_NS_REASON_IMPORT},
+        {"non-ASCII module import", "import lib\xc3\xa9\n", CBM_PY_NS_REASON_IMPORT},
+        {"non-ASCII import alias", "import lib as l\xc3\xa9\n", CBM_PY_NS_REASON_IMPORT},
+        {"spaced dotted path", "from lib . sub import Base\n", CBM_PY_NS_REASON_IMPORT},
+        {"spaced relative path", "from . sub import Base\n", CBM_PY_NS_REASON_IMPORT},
+        {"under TYPE_CHECKING",
+         "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from lib import Base, "
+         "caf\xc3\xa9\n",
+         CBM_PY_NS_REASON_IMPORT},
+        {"assert", "from lib import Base\nassert Base\n", CBM_PY_NS_REASON_UNSUPPORTED},
+        {"augmented assignment", "x = 1\nx += 1\n", CBM_PY_NS_REASON_UNSUPPORTED},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = extract(cases[i].source, CBM_LANG_PYTHON, "t", "pkg/mod.py");
+        CBMPyNamespaceUnknownReason other = cases[i].reason == CBM_PY_NS_REASON_IMPORT
+                                                ? CBM_PY_NS_REASON_UNSUPPORTED
+                                                : CBM_PY_NS_REASON_IMPORT;
+        bool ok = r && r->py_namespace.status == CBM_PY_NS_COMPLETE &&
+                  cbm_py_namespace_facts_valid(&r->py_namespace) &&
+                  py_facts_any_unknown(r, cases[i].reason) && !py_facts_any_unknown(r, other);
+        printf("  rejected import facts: %-24s %s\n", cases[i].name, ok ? "as expected" : "WRONG");
+        if (r)
+            cbm_free_result(r);
+        ASSERT_TRUE(ok);
+    }
+    PASS();
+}
+
 /* A top-level call of a same-module function is a namespace effect, unless the
  * callee provably cannot rebind the caller's names: sqlalchemy's
  * `sql/__init__.py` ends with `__go(locals())`. Every submodule its body
@@ -16379,6 +16420,7 @@ SUITE(extraction) {
     RUN_TEST(python_namespace_facts_parse_errors_are_complete_unknown);
     RUN_TEST(python_namespace_facts_type_checking_alternatives);
     RUN_TEST(python_namespace_facts_string_statements_and_future_imports);
+    RUN_TEST(python_namespace_facts_rejected_import_statement);
     RUN_TEST(python_namespace_facts_init_call_allowlist);
     RUN_TEST(python_namespace_facts_capture_and_copy_fail_atomically);
     RUN_TEST(python_namespace_facts_validation_rejects_partial_and_unknown_schema);

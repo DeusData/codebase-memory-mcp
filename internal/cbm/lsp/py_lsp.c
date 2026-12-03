@@ -6352,7 +6352,7 @@ typedef struct {
 
 /* The import entries of one local name and target, in file order, and how
  * many import facts of that name and target the file holds. */
-typedef struct py_ix_queue_s {
+typedef struct {
     py_ix_ints_t entries;
     int facts;
     bool any_checker; /* one of the entries is a TYPE_CHECKING import */
@@ -6375,8 +6375,8 @@ struct CBMPyBaseIndex {
     uint8_t *is_class;        /* per fact: a class statement of this module */
     py_ix_ints_t stars;       /* star imports and unparsed parts */
     py_ix_ints_t compounds;   /* compound statements */
-    py_ix_ints_t unmodelled;  /* statements the facts do not model (UNKNOWN, UNSUPPORTED) */
-    bool rejected;            /* an import statement the facts rejected (see the pairing) */
+    py_ix_ints_t rejected_at; /* import statements the facts reject (UNKNOWN, IMPORT) */
+    bool rejected;            /* the file holds one (see the pairing) */
     CBMHashTable *names;      /* name -> py_ix_name_t */
     CBMHashTable *mods;       /* name -> py_ix_mod_t */
     CBMHashTable *funcs;      /* QN -> 1: a function or method (built on first need) */
@@ -6510,24 +6510,6 @@ static bool py_ix_is_import_fact(const CBMPyNamespaceFact *f) {
            f->kind == CBM_PY_NS_IMPORT_STAR;
 }
 
-/* Whether queue `q` (a name and target) has an entry no import fact matches:
- * more entries than facts, the `__future__` entry excluded (see below). */
-typedef struct {
-    const CBMFileResult *r;
-    bool found;
-} py_ix_rejected_scan_t;
-
-static void py_ix_scan_rejected(const char *key, void *val, void *ud) {
-    (void)key;
-    const struct py_ix_queue_s *q = (const struct py_ix_queue_s *)val;
-    py_ix_rejected_scan_t *scan = (py_ix_rejected_scan_t *)ud;
-    CBM_PY_BASE_VISIT(1);
-    if (!scan->found && q->entries.n > q->facts &&
-        strcmp(scan->r->imports.items[q->entries.v[0]].module_path, "__future__") != 0) {
-        scan->found = true;
-    }
-}
-
 /* `from __future__ import x`: a compiler directive the import list records as
  * one entry of `__future__`, never as one per name. */
 static bool py_ix_is_future_import(const CBMPyNamespaceFact *f) {
@@ -6650,23 +6632,21 @@ static bool py_ix_build_full(CBMPyBaseIndex *ix) {
      * them, they cannot be paired either: which fact is which is not known,
      * and each binds the name with no identity. A `from __future__` import
      * keeps the run-time kind (no entry has its name).
-     * An import statement the facts reject (a name, alias or module path they
-     * cannot spell) is a statement the facts do not model (an UNKNOWN of
-     * reason UNSUPPORTED), while the list keeps its entries: some name and
-     * target then has more entries than import facts. In such a file the
-     * list does not say which entries came from the rejected statement, so
-     * every import fact binds the name with no identity (this holds the case
-     * of more entries than facts with a TYPE_CHECKING entry among them), and
-     * every unmodelled statement may rebind a name the list binds
-     * (py_ix_binding_before). Elsewhere an unmodelled statement stays what it
-     * was: no rebinding the record can see. */
+     * An import statement the facts reject (a non-ASCII identifier in it, or
+     * whitespace inside a dotted or relative path) is an UNKNOWN of reason
+     * IMPORT, while the list keeps its entries. The list does not say which
+     * entries are that statement's, and the others can pair with them by
+     * position, whatever the counts. So in a file with one, every import fact
+     * binds the name with no identity, and each rejected statement may rebind
+     * any name the list binds (py_ix_binding_before). */
     for (int i = 0; i < ns->count; i++) {
         CBM_PY_BASE_VISIT(1);
         const CBMPyNamespaceFact *f = &ns->items[i];
         fact_queue[i] = NULL;
         ix->import_kind[i] = PY_IX_IMPORT_RUNS;
-        if (f->kind == CBM_PY_NS_UNKNOWN && f->reason == CBM_PY_NS_REASON_UNSUPPORTED) {
-            py_ix_push(&ix->arena, &ix->unmodelled, i);
+        if (f->kind == CBM_PY_NS_UNKNOWN && f->reason == CBM_PY_NS_REASON_IMPORT) {
+            py_ix_push(&ix->arena, &ix->rejected_at, i);
+            ix->rejected = true;
         }
         if (!py_ix_is_import_fact(f)) {
             continue;
@@ -6682,16 +6662,14 @@ static bool py_ix_build_full(CBMPyBaseIndex *ix) {
             fact_rank[i] = q->facts++;
         }
     }
-    py_ix_rejected_scan_t scan = {.r = r, .found = false};
-    cbm_ht_foreach(ix->imports, py_ix_scan_rejected, &scan);
-    ix->rejected = scan.found;
     for (int i = 0; i < ns->count; i++) {
         const CBMPyNamespaceFact *f = &ns->items[i];
         if (!py_ix_is_import_fact(f) || py_ix_is_future_import(f)) {
             continue;
         }
         const py_ix_queue_t *q = fact_queue[i];
-        if (ix->rejected || !q || q->facts > q->entries.n) {
+        if (ix->rejected || !q || q->facts > q->entries.n ||
+            (q->facts < q->entries.n && q->any_checker)) {
             ix->import_kind[i] = PY_IX_IMPORT_UNSURE;
         } else if (r->imports.items[q->entries.v[fact_rank[i]]].type_checking_only) {
             ix->import_kind[i] = PY_IX_IMPORT_CHECKER;
@@ -6889,13 +6867,14 @@ static const CBMHashTable *py_ix_funcs(const CBMPyBaseIndex *cix) {
 
 /* The ordinary rule over facts [0, end): the name's last module-level binding
  * (*at, -1 when none is in force) and how many there are (*bindings). False
- * when a star import after the last binding, an unparsed module, or (in a file
- * with a rejected import statement) an unmodelled statement after the last
- * binding of a name the import list binds leaves the name without identity. A compound statement or one the record does not
- * model (an attribute or tuple assignment) is no rebinding it can see, like a
- * call or a decorator: the facts do not say which names it binds (a stated
- * limit, as is a `global` rebinding inside a called function). An import of
- * a module-level `if TYPE_CHECKING:` block never runs and binds nothing. */
+ * when a star import after the last binding, an unparsed module, or a
+ * rejected import statement after the last binding of a name the import list
+ * binds leaves the name without identity. A compound statement or one the
+ * record does not model (an attribute or tuple assignment) is no rebinding it
+ * can see, like a call or a decorator: the facts do not say which names it
+ * binds (a stated limit, as is a `global` rebinding inside a called
+ * function). An import of a module-level `if TYPE_CHECKING:` block never runs
+ * and binds nothing. */
 static bool py_ix_binding_before(const CBMPyBaseIndex *ix, int end, const char *bname, int *at,
                                  int *bindings) {
     const py_ix_name_t *nm = (const py_ix_name_t *)cbm_ht_get(ix->names, bname);
@@ -6912,11 +6891,10 @@ static bool py_ix_binding_before(const CBMPyBaseIndex *ix, int end, const char *
     int s = py_ix_below(&ix->stars, end);
     if (s > 0 && ix->stars.v[s - 1] > *at)
         return false; /* a star after the last binding */
-    /* In a file with a rejected import statement, any statement the facts do
-     * not model may be that import: after the last binding of a name the
-     * import list binds, it leaves the name without identity. */
-    int u = ix->rejected && cbm_ht_get(ix->locals, bname) ? py_ix_below(&ix->unmodelled, end) : 0;
-    return !(u > 0 && ix->unmodelled.v[u - 1] > *at);
+    /* A rejected import statement may bind any name the import list binds:
+     * after that name's last binding, it leaves the name without identity. */
+    int u = ix->rejected && cbm_ht_get(ix->locals, bname) ? py_ix_below(&ix->rejected_at, end) : 0;
+    return !(u > 0 && ix->rejected_at.v[u - 1] > *at);
 }
 
 /* The fact position of the module-level statement defining `d` or its

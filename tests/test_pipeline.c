@@ -26070,15 +26070,16 @@ TEST(pipeline_python_base_type_checking_import_dropped_from_the_list_parallel) {
 }
 
 /* The three shapes of pylsp_base_binding_rejected_import_statement across
- * files, on both routes. The wrong edges are absent: from rejected_at_runtime
- * and rejected_under_type_checking to the module's own Base.m (CPython runs
- * lib.Base.m), from rejected_after_the_class to lib.Base.m (CPython runs the
- * module's own Base.m). The engine abstains for m in all three, so no CPython
- * answer is claimed. */
+ * files, on both routes. The wrong edges are absent: from rejected_at_runtime,
+ * rejected_under_type_checking and rejected_name_rebound_in_else to the
+ * module's own Base.m (CPython runs lib.Base.m), from rejected_after_the_class
+ * to lib.Base.m (CPython runs the module's own Base.m). The engine abstains
+ * for m in all four, so no CPython answer is claimed. */
 static const PyoFile pyrj_files[] = {
     {"pkg/__init__.py", ""},
     {"pkg/lib.py", "class Base:\n    def m(self):\n        return 'lib'\n\n\ncaf\xc3\xa9 = 1\n"},
-    {"pkg/other.py", "class Base:\n    def m(self):\n        return 'other'\n"},
+    {"pkg/other.py",
+     "class Base:\n    def m(self):\n        return 'other'\n\n\ncaf\xc3\xa9 = 2\n"},
     {"pkg/plain.py", "X = 1\n"},
     {"pkg/rejected_at_runtime.py", "class Base:\n    def m(self):\n        return 'own'\n\n\n"
                                    "from pkg.lib import Base, caf\xc3\xa9\n\n\n"
@@ -26098,26 +26099,39 @@ static const PyoFile pyrj_files[] = {
      "    from pkg.plain import *\n\n\n"
      "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
      "from pkg.lib import Base, caf\xc3\xa9\n"},
+    {"pkg/rejected_name_rebound_in_else.py",
+     "from typing import TYPE_CHECKING\n\n\n"
+     "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base, caf\xc3\xa9\nelse:\n"
+     "    from pkg.other import caf\xc3\xa9\n\n\n"
+     "from pkg.lib import Base\n\n\n"
+     "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+     "    from pkg.other import Base\n"},
 };
 
 static int pyrj_run(int fillers) {
-    char *sig = pyo_index_files(pyrj_files, 7, fillers);
+    char *sig = pyo_index_files(pyrj_files, (int)(sizeof(pyrj_files) / sizeof(pyrj_files[0])),
+                                fillers);
     ASSERT_NOT_NULL(sig);
     bool runtime_own =
         pyo_engine_edge(sig, ".rejected_at_runtime.use", ".rejected_at_runtime.Base.m");
     bool checking_own = pyo_engine_edge(sig, ".rejected_under_type_checking.use",
                                         ".rejected_under_type_checking.Base.m");
     bool after_lib = pyo_engine_edge(sig, ".rejected_after_the_class.use", ".lib.Base.m");
+    bool rebound_own = pyo_engine_edge(sig, ".rejected_name_rebound_in_else.use",
+                                       ".rejected_name_rebound_in_else.Base.m");
     printf("  [rejected import] at runtime own %d | under TYPE_CHECKING own %d | after the class "
-           "lib %d\n",
-           (int)runtime_own, (int)checking_own, (int)after_lib);
-    if (runtime_own || checking_own || after_lib) {
+           "lib %d | name rebound in else own %d\n",
+           (int)runtime_own, (int)checking_own, (int)after_lib, (int)rebound_own);
+    if (runtime_own || checking_own || after_lib || rebound_own) {
         printf("%s", sig);
     }
     free(sig);
     ASSERT_FALSE(runtime_own);
     ASSERT_FALSE(checking_own);
     ASSERT_FALSE(after_lib);
+    ASSERT_FALSE(rebound_own);
     PASS();
 }
 
