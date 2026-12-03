@@ -614,19 +614,22 @@ static char *kts_surface_row(const char *db_path, const char *rel) {
     return out;
 }
 
-/* Box.kt's stored surface rewritten as a version-8 binary wrote it: codec
+/* The fixture indexed into a fresh store; with `rewrite`, Box.kt's stored
+ * surface is rewritten as a version-8 binary wrote it, with the envelope's codec
  * version 8, no "ty" on its defs (that binary gave a Kotlin definition no
- * declared-type identity). Then a function added to Caller.kt, which
- * re-parses that file only. A version-8 surface is not reused: Box.kt's row
- * afterwards is a full index's, and g2, which needs the k21.d.Widget identity
- * of Box.get()'s Widget, keeps its engine answer; the graph's engine edges
- * are a full index's of the edited tree. Reused, the row would keep no
- * identity and g2 would lose k21.d.Widget.name. */
-TEST(kotlin_type_scope_old_codec_surface_not_reused) {
+ * declared-type identity). Then Caller.kt's `import k21.e.Box` is written
+ * `import k21.e.*`, an edit that declares no new name, and the edited tree is
+ * indexed again on that store (its route in *route) and fresh into another.
+ * True when Box.kt's row and the graph's engine edges equal the fresh index's
+ * and g2, which needs the k21.d.Widget identity of Box.get()'s Widget, keeps
+ * its engine edge to k21.d.Widget.name. */
+static bool kts_old_codec_run(bool rewrite, cbm_incremental_route_t *route) {
     KtsIndex inc;
     memset(&inc, 0, sizeof(inc));
     snprintf(inc.tmp, sizeof(inc.tmp), "%s/cbm_ktsv_XXXXXX", cbm_tmpdir());
-    ASSERT_NOT_NULL(cbm_mkdtemp(inc.tmp));
+    if (!cbm_mkdtemp(inc.tmp)) {
+        return false;
+    }
     char repo[512];
     char inc_db[600];
     char full_db[600];
@@ -640,12 +643,14 @@ TEST(kotlin_type_scope_old_codec_surface_not_reused) {
     bool ok = kts_pipeline(repo, inc_db, NULL);
     const char *box_rel = "src/main/kotlin/k21/e/Box.kt";
     bool rewritten =
-        ok && kts_exec_one(inc_db,
-                           "UPDATE lsp_surface SET defs_json = json_set(defs_json, '$.v', 8, "
-                           "'$.lsp', json((SELECT json_group_array(json(json_remove(e.value, "
-                           "'$.ty'))) FROM json_each(lsp_surface.defs_json, '$.lsp') AS e))) "
-                           "WHERE project = 'ktsinc' AND rel_path = 'src/main/kotlin/k21/e/Box.kt' "
-                           "AND instr(defs_json, '\"ty\":') > 0");
+        !rewrite ||
+        (ok && kts_exec_one(inc_db,
+                            "UPDATE lsp_surface SET defs_json = json_set(defs_json, '$.v', 8, "
+                            "'$.lsp', json((SELECT json_group_array(json(json_remove(e.value, "
+                            "'$.ty'))) FROM json_each(lsp_surface.defs_json, '$.lsp') AS e))) "
+                            "WHERE project = 'ktsinc' AND "
+                            "rel_path = 'src/main/kotlin/k21/e/Box.kt' "
+                            "AND instr(defs_json, '\"ty\":') > 0"));
     if (!rewritten) {
         printf("\n  Box.kt's stored surface was not rewritten\n");
         ok = false;
@@ -657,24 +662,22 @@ TEST(kotlin_type_scope_old_codec_surface_not_reused) {
             text = KTS_FILES[i].text;
         }
     }
-    const char *last = "    fun g8(): String = Maker5().make().f()\n}\n";
-    const char *at = text ? strstr(text, last) : NULL;
+    const char *import_box = "import k21.e.Box\n";
+    const char *at = text ? strstr(text, import_box) : NULL;
     ok = ok && at;
     if (at) {
         char edited[4096];
-        snprintf(edited, sizeof(edited),
-                 "%.*s    fun g8(): String = Maker5().make().f()\n\n    fun g11(): Int = 11\n}\n",
-                 (int)(at - text), text);
+        snprintf(edited, sizeof(edited), "%.*simport k21.e.*\n%s", (int)(at - text), text,
+                 at + strlen(import_box));
         th_write_file(TH_PATH(repo, caller_rel), edited);
     }
-    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
-    ok = ok && kts_pipeline(repo, inc_db, &route) && kts_pipeline(repo, full_db, NULL);
-    printf("  after a version-8 surface: route %d\n", (int)route);
+    *route = CBM_INCREMENTAL_ROUTE_NONE;
+    ok = ok && kts_pipeline(repo, inc_db, route) && kts_pipeline(repo, full_db, NULL);
     char *inc_row = kts_surface_row(inc_db, box_rel);
     char *full_row = kts_surface_row(full_db, box_rel);
     bool row_same = inc_row && full_row && strcmp(inc_row, full_row) == 0;
     if (!row_same) {
-        printf("\n  route %d; Box.kt's row:\n  incremental: %s\n  full: %s\n", (int)route,
+        printf("\n  route %d; Box.kt's row:\n  incremental: %s\n  full: %s\n", (int)*route,
                inc_row ? inc_row : "(none)", full_row ? full_row : "(none)");
     }
     free(inc_row);
@@ -695,10 +698,26 @@ TEST(kotlin_type_scope_old_codec_surface_not_reused) {
         sqlite3_close(full);
     }
     kts_close(&inc);
-    ASSERT_TRUE(ok);
-    ASSERT_TRUE(row_same);
+    return ok && row_same && same && g2;
+}
+
+/* A version-8 surface is not reused. The control: the same edit on a store
+ * nothing rewrote takes the closure repair, so the edit itself is no reason
+ * for a full rebuild. With Box.kt's row rewritten, the version alone sends
+ * the run to a full rebuild: the row afterwards is a full index's, the engine
+ * edges are a full index's of the edited tree, and g2 keeps its engine answer.
+ * Reused, the row would keep no identity and g2 would lose
+ * k21.d.Widget.name. */
+TEST(kotlin_type_scope_old_codec_surface_not_reused) {
+    cbm_incremental_route_t control = CBM_INCREMENTAL_ROUTE_NONE;
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    bool control_same = kts_old_codec_run(false, &control);
+    bool same = kts_old_codec_run(true, &route);
+    printf("  control: route %d; after a version-8 surface: route %d\n", (int)control, (int)route);
+    ASSERT_TRUE(control_same);
+    ASSERT_EQ(control, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
     ASSERT_TRUE(same);
-    ASSERT_TRUE(g2);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
     PASS();
 }
 
