@@ -1135,6 +1135,137 @@ static const KtCrossFieldList *kt_shared_fields(const KotlinLSPContext *ctx, con
     return NULL;
 }
 
+/* The type registered at `qn` from this file's own declarations (they carry
+ * no origin module), or NULL. */
+static const CBMRegisteredType *kt_own_type(const KotlinLSPContext *ctx, const char *qn) {
+    const CBMRegisteredType *t = qn ? cbm_registry_lookup_type(ctx->registry, qn) : NULL;
+    return t && !t->origin_module ? t : NULL;
+}
+
+/* The answer for the classifier this file declares at `qn` (`name` in some
+ * class): the QN the same-package step returns for it (`<package>.<name>`)
+ * where the registry holds it, else `qn`. */
+static const char *kt_own_classifier_answer(KotlinLSPContext *ctx, const char *qn,
+                                            const char *name) {
+    if (ctx->package_qn && ctx->package_qn[0]) {
+        char *flat = kt_join_dot(ctx->arena, ctx->package_qn, name);
+        if (flat && cbm_registry_lookup_type(ctx->registry, flat)) {
+            return flat;
+        }
+    }
+    return qn;
+}
+
+/* The classifier `name` that `cls` inherits from a supertype this file
+ * declares, nearest first (each supertype visited once). A supertype of
+ * another file or a library is not read: what it declares is unknown here,
+ * and the lookup goes on as before (Known limits). */
+static const char *kt_inherited_own_classifier(KotlinLSPContext *ctx, const char *cls,
+                                               const char *name) {
+    const CBMRegisteredType *rt = kt_own_type(ctx, cls);
+    if (!rt || !rt->embedded_types) {
+        return NULL;
+    }
+    int cap = 8;
+    int count = 0;
+    const char **queue = (const char **)cbm_arena_alloc(ctx->arena, (size_t)cap * sizeof(*queue));
+    for (int k = 0; queue && rt->embedded_types[k]; k++) {
+        if (count == cap) {
+            const char **grown =
+                (const char **)cbm_arena_alloc(ctx->arena, (size_t)cap * 2 * sizeof(*grown));
+            if (!grown) {
+                return NULL;
+            }
+            memcpy(grown, queue, (size_t)count * sizeof(*grown));
+            queue = grown;
+            cap *= 2;
+        }
+        queue[count++] = rt->embedded_types[k];
+    }
+    size_t pkg_len = ctx->package_qn ? strlen(ctx->package_qn) : 0;
+    for (int head = 0; queue && head < count; head++) {
+        CBM_LSP_WORK(1);
+        /* A type of this file is in its package (a top-level type of the
+         * default package has no dot); the stdlib's carry no origin either. */
+        const char *s = queue[head];
+        bool in_package = pkg_len > 0
+                              ? strncmp(s, ctx->package_qn, pkg_len) == 0 && s[pkg_len] == '.'
+                              : strchr(s, '.') == NULL;
+        const CBMRegisteredType *st = in_package ? kt_own_type(ctx, s) : NULL;
+        if (!st) {
+            continue;
+        }
+        char *qn = kt_join_dot(ctx->arena, queue[head], name);
+        if (kt_own_type(ctx, qn)) {
+            return kt_own_classifier_answer(ctx, qn, name);
+        }
+        for (int k = 0; st->embedded_types && st->embedded_types[k]; k++) {
+            bool seen = false;
+            for (int i = 0; i < count && !seen; i++) {
+                CBM_LSP_WORK(1);
+                seen = strcmp(queue[i], st->embedded_types[k]) == 0;
+            }
+            if (seen) {
+                continue;
+            }
+            if (count == cap) {
+                const char **grown =
+                    (const char **)cbm_arena_alloc(ctx->arena, (size_t)cap * 2 * sizeof(*grown));
+                if (!grown) {
+                    return NULL;
+                }
+                memcpy(grown, queue, (size_t)count * sizeof(*grown));
+                queue = grown;
+                cap *= 2;
+            }
+            queue[count++] = st->embedded_types[k];
+        }
+    }
+    return NULL;
+}
+
+/* The classifier `name` that a class of this file around the use declares or
+ * inherits from a supertype of this file, the innermost class first: kotlinc
+ * looks a name up in the class bodies around it (each with what it inherits)
+ * before any scope of the file, so inside Outer a nested X shadows
+ * `import r.X`. The file's own declarations are registered under their QN in
+ * the file (the enclosing class's QN and the name). NULL when no class around
+ * the use declares or inherits the name. Work: per enclosing class one lookup
+ * and the walk of its supertypes of this file. */
+static const char *kt_enclosing_classifier(KotlinLSPContext *ctx, const char *name) {
+    const char *cls = ctx->enclosing_class_qn;
+    if (!cls || !ctx->registry) {
+        return NULL;
+    }
+    size_t pkg_len = ctx->package_qn ? strlen(ctx->package_qn) : 0;
+    size_t len = strlen(cls);
+    if (pkg_len > 0 &&
+        (len <= pkg_len || strncmp(cls, ctx->package_qn, pkg_len) != 0 || cls[pkg_len] != '.')) {
+        return NULL; /* not a class QN of this file's package */
+    }
+    while (len > pkg_len) {
+        CBM_LSP_WORK(1);
+        char *qn = cbm_arena_sprintf(ctx->arena, "%.*s.%s", (int)len, cls, name);
+        if (kt_own_type(ctx, qn)) {
+            return kt_own_classifier_answer(ctx, qn, name);
+        }
+        char *level = cbm_arena_strndup(ctx->arena, cls, len);
+        const char *inherited = level ? kt_inherited_own_classifier(ctx, level, name) : NULL;
+        if (inherited) {
+            return inherited;
+        }
+        size_t cut = len;
+        while (cut > 0 && cls[cut - 1] != '.') {
+            cut--;
+        }
+        if (cut == 0) {
+            break;
+        }
+        len = cut - 1;
+    }
+    return NULL;
+}
+
 const char *kotlin_resolve_class_name(KotlinLSPContext *ctx, const char *name) {
     if (!ctx || !name || !*name) {
         return NULL;
@@ -1146,7 +1277,13 @@ const char *kotlin_resolve_class_name(KotlinLSPContext *ctx, const char *name) {
         return cbm_arena_strdup(ctx->arena, name);
     }
 
-    /* Explicit imports first: kotlinc binds an explicit import over a class of
+    /* The classes around the use first (kt_enclosing_classifier). */
+    const char *nested = kt_enclosing_classifier(ctx, name);
+    if (nested) {
+        return nested;
+    }
+
+    /* Then explicit imports: kotlinc binds an explicit import over a class of
      * the same name in the own package (test_kotlin_type_scope.c 13). Its
      * target as written is the type's fully qualified name: a project type's
      * registered QN, or a library type's (no project type of that name then,

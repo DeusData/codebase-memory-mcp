@@ -1242,6 +1242,126 @@ TEST(kotlin_type_scope_flattened_twins_parallel) {
     PASS();
 }
 
+/* ── A classifier of the classes around a use beats an explicit import ──── */
+
+static int kts_files_run(const KtsFile *files, size_t count, int filler, KtsCheck check) {
+    KtsIndex ix;
+    if (kts_index_files(&ix, files, count, filler) != 0) {
+        printf("\n  indexing the fixture failed\n");
+        kts_close(&ix);
+        return 0;
+    }
+    int ok = check(&ix);
+    kts_close(&ix);
+    return ok;
+}
+
+/* Every CALLS edge of each (caller, leaf), printed. */
+static void kts_print_edges(KtsIndex *ix, const char *tag, const char *const (*pairs)[2], size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        char got[4096];
+        int count = kts_targets(ix, pairs[i][0], pairs[i][1], got, sizeof(got));
+        printf("\n  %s %s -> %s (%d):\n%s", tag, pairs[i][0], pairs[i][1], count, got);
+    }
+}
+
+#define KTS_FILES_ROUTES(name, files, check)                                                    \
+    TEST(kotlin_type_scope_##name##_sequential) {                                               \
+        ASSERT_TRUE(kts_files_run(files, sizeof(files) / sizeof(files[0]), 0, check));          \
+        PASS();                                                                                 \
+    }                                                                                           \
+    TEST(kotlin_type_scope_##name##_parallel) {                                                 \
+        ASSERT_TRUE(kts_files_run(files, sizeof(files) / sizeof(files[0]), 60, check));         \
+        PASS();                                                                                 \
+    }
+
+/* kotlinc 2.2.20 (compiled with a main and run; each method returns its QN):
+ * inside Outer2b the nested X2b shadows `import r2b.X2b`, and inside Sub2b the
+ * Y2b its base (declared in the same file) nests shadows `import r2b.Y2b`:
+ * run2b, loc2b and sub2b print o2b.NA2b.tail2. top2b, with no class around
+ * the call, prints r2b.RA2b.tail2. Each ping2b has a twin of the same
+ * `Class.method` tail, which the join cannot place, so the next call's tail2
+ * shows which class the engine picked. */
+static const KtsFile KTS_NESTED_FILES[] = {
+    {"src/main/kotlin/r2b/RA2b.kt",
+     "package r2b\n"
+     "\n"
+     "class RA2b {\n"
+     "    fun tail2(): String = \"r2b.RA2b.tail2\"\n"
+     "}\n"},
+    {"src/main/kotlin/r2b/X2b.kt",
+     "package r2b\n"
+     "\n"
+     "class X2b {\n"
+     "    fun ping2b(): RA2b = RA2b()\n"
+     "}\n"},
+    {"src/main/kotlin/o2b/NA2b.kt",
+     "package o2b\n"
+     "\n"
+     "class NA2b {\n"
+     "    fun tail2(): String = \"o2b.NA2b.tail2\"\n"
+     "}\n"},
+    {"src/main/kotlin/o2b/Outer2b.kt",
+     "package o2b\n"
+     "\n"
+     "import r2b.X2b\n"
+     "\n"
+     "class Outer2b {\n"
+     "    class X2b {\n"
+     "        fun ping2b(): NA2b = NA2b()\n"
+     "    }\n"
+     "\n"
+     "    fun run2b(): String = X2b().ping2b().tail2()\n"
+     "\n"
+     "    fun loc2b(): String {\n"
+     "        val x: X2b = X2b()\n"
+     "        return x.ping2b().tail2()\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/kotlin/o2b/Top2b.kt",
+     "package o2b\n"
+     "\n"
+     "import r2b.X2b\n"
+     "\n"
+     "fun top2b(): String = X2b().ping2b().tail2()\n"},
+    {"src/main/kotlin/r2b/Y2b.kt",
+     "package r2b\n"
+     "\n"
+     "class Y2b {\n"
+     "    fun ping2b(): RA2b = RA2b()\n"
+     "}\n"},
+    {"src/main/kotlin/o2b/Sub2b.kt",
+     "package o2b\n"
+     "\n"
+     "import r2b.Y2b\n"
+     "\n"
+     "open class Base2b {\n"
+     "    class Y2b {\n"
+     "        fun ping2b(): NA2b = NA2b()\n"
+     "    }\n"
+     "}\n"
+     "\n"
+     "class Sub2b : Base2b() {\n"
+     "    fun sub2b(): String = Y2b().ping2b().tail2()\n"
+     "}\n"},
+};
+
+static int kts_check_nested_beats_import(KtsIndex *ix) {
+    static const char *const pairs[][2] = {{"run2b", "tail2"}, {"loc2b", "tail2"},
+                                           {"sub2b", "tail2"}, {"top2b", "tail2"}};
+    kts_print_edges(ix, "nested", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    int ok = kts_expect_engine(ix, "run2b", "tail2", "o2b.NA2b.NA2b.tail2");
+    ok &= kts_expect_engine(ix, "loc2b", "tail2", "o2b.NA2b.NA2b.tail2");
+    /* Inherited from a base declared in the same file. */
+    ok &= kts_expect_engine(ix, "sub2b", "tail2", "o2b.NA2b.NA2b.tail2");
+    /* The partner: no class around the call declares X2b, so the import binds
+     * it. */
+    ok &= kts_expect_engine(ix, "top2b", "tail2", "r2b.RA2b.RA2b.tail2");
+    return ok;
+}
+
+KTS_FILES_ROUTES(nested_beats_import, KTS_NESTED_FILES, kts_check_nested_beats_import)
+
 /* ── Incremental edits that declare no new name, on the closure repair ── */
 
 /* An explicit import of java.util.zip.CRC32 added to Own13.kt beside the own
@@ -1321,4 +1441,6 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_incremental_qualified_name);
     RUN_TEST(kotlin_type_scope_flattened_twins_sequential);
     RUN_TEST(kotlin_type_scope_flattened_twins_parallel);
+    RUN_TEST(kotlin_type_scope_nested_beats_import_sequential);
+    RUN_TEST(kotlin_type_scope_nested_beats_import_parallel);
 }
