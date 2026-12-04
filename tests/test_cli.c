@@ -16066,6 +16066,243 @@ TEST(cli_hook_augment_context_names_graph_follow_ups) {
     PASS();
 }
 
+/* #3062: search_graph returns rows by name, so on a broad token the first five
+ * can be classes and variables while the function is further down. The store
+ * now returns the page in tier order when the request opts in
+ * (prefer_definitions, pinned in test_store_search.c), so the hook must ask
+ * for the flag, keep five rows, and say "5 of N" instead of making the slice
+ * read as the whole answer. */
+TEST(cli_hook_augment_prefers_definitions_beyond_the_first_page) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "hookproj";
+    cbm_mcp_server_set_project(srv, proj);
+    cbm_store_upsert_project(st, proj, "/tmp/hookproj");
+
+    /* Ten matches; the Function sorts ninth by name and must survive the
+     * five-row page. The tier is label-only: Class/Function/Method rows come
+     * before the Variables, and inside a tier the store keeps name order. */
+    static const struct {
+        const char *label;
+        const char *name;
+        const char *file;
+    } rows[] = {
+        {"Class", "Config", "app/config.py"},
+        {"Class", "TestConfig", "app/test_config.py"},
+        {"Variable", "config_a", "app/config.py"},
+        {"Variable", "config_b", "app/config.py"},
+        {"Variable", "config_c", "app/test_config.py"},
+        {"Variable", "config_d", "app/test_config.py"},
+        {"Variable", "config_e", "app/test_config.py"},
+        {"Variable", "config_f", "app/test_config.py"},
+        {"Function", "load_config", "app/config.py"},
+        {"Method", "test_config", "app/test_config.py"},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        char qn[256];
+        snprintf(qn, sizeof(qn), "%s.mod%zu.%s", proj, i, rows[i].name);
+        cbm_node_t n = {.project = proj,
+                        .label = rows[i].label,
+                        .name = rows[i].name,
+                        .qualified_name = qn,
+                        .file_path = rows[i].file,
+                        .start_line = 1,
+                        .end_line = 4};
+        ASSERT_GT(cbm_store_upsert_node(st, &n), 0);
+    }
+
+    char *ctx = cbm_hook_augment_query_context_for_testing(srv, proj, "config");
+    ASSERT_NOT_NULL(ctx);
+    ASSERT_NOT_NULL(strstr(ctx, "5 of 10 graph symbol(s) match \"config\""));
+    ASSERT_TRUE(test_count_substring(ctx, "\n- ") == 5U);
+
+    const char *cls = strstr(ctx, ".Config  app/config.py  Class");
+    const char *test_cls = strstr(ctx, ".TestConfig  app/test_config.py  Class");
+    const char *fn = strstr(ctx, ".load_config  app/config.py  Function");
+    const char *method = strstr(ctx, ".test_config  app/test_config.py  Method");
+    const char *prod_var = strstr(ctx, ".config_a  app/config.py  Variable");
+    ASSERT_NOT_NULL(cls);
+    ASSERT_NOT_NULL(test_cls);
+    ASSERT_NOT_NULL(fn);
+    ASSERT_NOT_NULL(method);
+    ASSERT_NOT_NULL(prod_var);
+    /* Definition tier first, then name order: every Class/Function/Method row
+     * precedes the Variable rows, so the five-row page carries definitions a
+     * reader can jump to instead of the alphabetically first variables. */
+    ASSERT_TRUE(cls < test_cls);
+    ASSERT_TRUE(test_cls < fn);
+    ASSERT_TRUE(fn < method);
+    ASSERT_TRUE(method < prod_var);
+    /* The last slot goes to the alphabetically first Variable; the other
+     * variables are past the five-row page. */
+    ASSERT_NULL(strstr(ctx, ".config_c  app/test_config.py  Variable"));
+
+    free(ctx);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* At or below the five-row cap nothing changes: every row is shown in
+ * search_graph's order and the header carries no "of N" truncation marker. */
+TEST(cli_hook_augment_keeps_page_intact_at_cap) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "hookproj";
+    cbm_mcp_server_set_project(srv, proj);
+    cbm_store_upsert_project(st, proj, "/tmp/hookproj");
+
+    static const char *const names[] = {"capTokenA", "capTokenB", "capTokenC", "capTokenD",
+                                        "capTokenE"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        char qn[256];
+        snprintf(qn, sizeof(qn), "%s.mod%zu.%s", proj, i, names[i]);
+        cbm_node_t n = {.project = proj,
+                        .label = "Function",
+                        .name = names[i],
+                        .qualified_name = qn,
+                        .file_path = "mod.py",
+                        .start_line = 1,
+                        .end_line = 4};
+        ASSERT_GT(cbm_store_upsert_node(st, &n), 0);
+    }
+
+    char *ctx = cbm_hook_augment_query_context_for_testing(srv, proj, "capToken");
+    ASSERT_NOT_NULL(ctx);
+    ASSERT_NOT_NULL(strstr(ctx, "5 graph symbol(s) match \"capToken\""));
+    ASSERT_NULL(strstr(ctx, " of "));
+    ASSERT_TRUE(test_count_substring(ctx, "\n- ") == 5U);
+    const char *a = strstr(ctx, "capTokenA");
+    const char *b = strstr(ctx, "capTokenB");
+    const char *e = strstr(ctx, "capTokenE");
+    ASSERT_NOT_NULL(a);
+    ASSERT_NOT_NULL(b);
+    ASSERT_NOT_NULL(e);
+    ASSERT_TRUE(a < b && b < e);
+
+    free(ctx);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* The point of ranking in the store is that it sees every match, not the first
+ * page: 130 Variables sort before the 10 Functions by name, and the hook still
+ * gets the definitions because search_graph's page itself is already ranked. */
+TEST(cli_hook_augment_prefers_definitions_past_first_page) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "hookproj";
+    cbm_mcp_server_set_project(srv, proj);
+    cbm_store_upsert_project(st, proj, "/tmp/hookproj");
+
+    /* 130 Variables then 10 Functions: name order puts every Function last,
+     * so only a page ranked before the LIMIT can surface a Function. */
+    for (size_t i = 0; i < 130U; i++) {
+        char name[32];
+        char qn[96];
+        char file[64];
+        snprintf(name, sizeof(name), "configVar%03zu", i);
+        snprintf(qn, sizeof(qn), "%s.pkg.module_%03zu.%s", proj, i, name);
+        snprintf(file, sizeof(file), "src/hookpkg/module_%03zu.py", i);
+        cbm_node_t n = {.project = proj,
+                        .label = "Variable",
+                        .name = name,
+                        .qualified_name = qn,
+                        .file_path = file,
+                        .start_line = 1,
+                        .end_line = 4};
+        ASSERT_GT(cbm_store_upsert_node(st, &n), 0);
+    }
+    for (size_t i = 0; i < 10U; i++) {
+        char name[32];
+        char qn[96];
+        char file[64];
+        snprintf(name, sizeof(name), "configZFn%02zu", i);
+        snprintf(qn, sizeof(qn), "%s.pkg.module_%03zu.%s", proj, 130U + i, name);
+        snprintf(file, sizeof(file), "src/hookpkg/module_%03zu.py", 130U + i);
+        cbm_node_t n = {.project = proj,
+                        .label = "Function",
+                        .name = name,
+                        .qualified_name = qn,
+                        .file_path = file,
+                        .start_line = 1,
+                        .end_line = 4};
+        ASSERT_GT(cbm_store_upsert_node(st, &n), 0);
+    }
+
+    char *ctx = cbm_hook_augment_query_context_for_testing(srv, proj, "config");
+    ASSERT_NOT_NULL(ctx);
+    ASSERT_NOT_NULL(strstr(ctx, "5 of 140 graph symbol(s) match \"config\""));
+    ASSERT_TRUE(test_count_substring(ctx, "\n- ") == 5U);
+    /* Top five are Function rows; a name-ordered page contains Variables only. */
+    ASSERT_NOT_NULL(strstr(ctx, "configZFn00"));
+    ASSERT_NOT_NULL(strstr(ctx, "  Function"));
+    ASSERT_NULL(strstr(ctx, "  Variable"));
+
+    free(ctx);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* The hook no longer re-ranks a hand-parsed page: search_graph returned it in
+ * tier order, so the formatter prints the rows in the order it got them. The
+ * header still counts search_graph's total when it is present and falls back
+ * to the number of rows actually parsed when the key is absent. */
+TEST(cli_hook_augment_format_uses_graph_order_and_total) {
+    const char *many =
+        "{\"content\":[{\"text\":\"{\\\"total\\\":300,\\\"groups\\\":[{\\\"qn_prefix\\\":\\\"p\\\","
+        "\\\"file\\\":\\\"m.py\\\",\\\"rows\\\":["
+        "[\\\"cfgModule\\\",\\\"Module\\\",\\\"1-2\\\",0,0],"
+        "[\\\"cfgFunction\\\",\\\"Function\\\",\\\"1-2\\\",0,0],"
+        "[\\\"cfgVariable\\\",\\\"Variable\\\",\\\"1-2\\\",0,0],"
+        "[\\\"cfgClass\\\",\\\"Class\\\",\\\"1-2\\\",0,0],"
+        "[\\\"cfgSection\\\",\\\"Section\\\",\\\"1-2\\\",0,0],"
+        "[\\\"cfgFile\\\",\\\"File\\\",\\\"1-2\\\",0,0]]}]}\"}],\"isError\":false}";
+    bool is_error = true;
+    char *ctx = cbm_hook_augment_format_context_for_testing(many, "cfg", &is_error);
+    ASSERT_NOT_NULL(ctx);
+    ASSERT_FALSE(is_error);
+    ASSERT_NOT_NULL(strstr(ctx, "5 of 300 graph symbol(s) match \"cfg\""));
+    const char *module = strstr(ctx, "\n- p.cfgModule");
+    const char *fn = strstr(ctx, "\n- p.cfgFunction");
+    const char *variable = strstr(ctx, "\n- p.cfgVariable");
+    const char *cls = strstr(ctx, "\n- p.cfgClass");
+    const char *section = strstr(ctx, "\n- p.cfgSection");
+    ASSERT_NOT_NULL(module);
+    ASSERT_NOT_NULL(fn);
+    ASSERT_NOT_NULL(variable);
+    ASSERT_NOT_NULL(cls);
+    ASSERT_NOT_NULL(section);
+    ASSERT_TRUE(module < fn && fn < variable && variable < cls && cls < section);
+    /* The sixth row is past the five-row cap and must not be printed. */
+    ASSERT_NULL(strstr(ctx, "cfgFile"));
+    free(ctx);
+
+    /* No total key: the header must count the rows it parsed, not claim the
+     * slice is the whole answer. */
+    const char *no_total =
+        "{\"content\":[{\"text\":\"{\\\"groups\\\":[{\\\"qn_prefix\\\":\\\"p\\\","
+        "\\\"file\\\":\\\"m.py\\\",\\\"rows\\\":["
+        "[\\\"cfgVar\\\",\\\"Variable\\\",\\\"1-2\\\",0,0],"
+        "[\\\"cfgModule\\\",\\\"Module\\\",\\\"1-2\\\",0,0],"
+        "[\\\"cfgSection\\\",\\\"Section\\\",\\\"1-2\\\",0,0],"
+        "[\\\"cfgFile\\\",\\\"File\\\",\\\"1-2\\\",0,0],"
+        "[\\\"cfgFn0\\\",\\\"Function\\\",\\\"1-2\\\",0,0],"
+        "[\\\"cfgFn1\\\",\\\"Function\\\",\\\"1-2\\\",0,0],"
+        "[\\\"cfgFn2\\\",\\\"Function\\\",\\\"1-2\\\",0,0]]}]}\"}],\"isError\":false}";
+    ctx = cbm_hook_augment_format_context_for_testing(no_total, "cfg", &is_error);
+    ASSERT_NOT_NULL(ctx);
+    ASSERT_FALSE(is_error);
+    ASSERT_NOT_NULL(strstr(ctx, "5 of 7 graph symbol(s) match \"cfg\""));
+    ASSERT_TRUE(test_count_substring(ctx, "\n- ") == 5U);
+    ASSERT_NOT_NULL(strstr(ctx, "\n- p.cfgVar"));
+    ASSERT_NOT_NULL(strstr(ctx, "\n- p.cfgFn0"));
+    free(ctx);
+    PASS();
+}
+
 /* Exercise the real PreToolUse + Bash route instead of calling only the
  * tokenizer seam. This pins the event guard and the graph lookup path together.
  */
@@ -22031,6 +22268,10 @@ SUITE(cli) {
 #endif
     RUN_TEST(cli_hook_augment_context_tracks_search_json_shape);
     RUN_TEST(cli_hook_augment_context_names_graph_follow_ups);
+    RUN_TEST(cli_hook_augment_prefers_definitions_beyond_the_first_page);
+    RUN_TEST(cli_hook_augment_keeps_page_intact_at_cap);
+    RUN_TEST(cli_hook_augment_prefers_definitions_past_first_page);
+    RUN_TEST(cli_hook_augment_format_uses_graph_order_and_total);
     RUN_TEST(cli_hook_augment_bash_pretooluse_reaches_augmenter);
     RUN_TEST(cli_hook_augment_codex_pretooluse_payload);
     RUN_TEST(cli_hook_augment_copilot_posttooluse_search);

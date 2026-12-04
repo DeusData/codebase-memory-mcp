@@ -100,6 +100,168 @@ TEST(store_search_by_name_pattern) {
     PASS();
 }
 
+/* #3062: the editor hook shows only five rows, so it asks search_graph to rank
+ * the page in the store (prefer_definitions). That order is a store contract,
+ * not a hook detail: jumpable definitions (callable, type-like, Route) first,
+ * then the stable name order inside each tier. Without the flag the historical
+ * name order must not move. */
+TEST(store_search_prefer_definitions_ranks_definitions) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(CBM_STORE_OK, cbm_store_upsert_project(s, "p", "/tmp/p"));
+
+    static const struct {
+        const char *label;
+        const char *name;
+        const char *file;
+    } rows[] = {
+        {"Variable", "cfgAlpha", "app/cfg.py"},        {"Module", "cfgModule", "app/cfg.py"},
+        {"Variable", "cfgTestVar", "app/test_cfg.py"}, {"Class", "cfgTestClass", "app/test_cfg.py"},
+        {"Function", "cfgLoad", "app/cfg.py"},         {"Route", "cfgRoute", "app/routes.py"},
+        {"Method", "cfgTest", "app/test_cfg.py"},      {"Struct", "cfgStruct", "app/cfg.py"},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        char qn[128];
+        snprintf(qn, sizeof(qn), "p.mod%zu.%s", i, rows[i].name);
+        cbm_node_t n = {.project = "p",
+                        .label = rows[i].label,
+                        .name = rows[i].name,
+                        .qualified_name = qn,
+                        .file_path = rows[i].file,
+                        .start_line = 1,
+                        .end_line = 4};
+        ASSERT_GT(cbm_store_upsert_node(s, &n), 0);
+    }
+
+    /* Default: the stable (name, id) order every existing caller relies on. */
+    cbm_search_params_t plain = {
+        .project = "p", .name_pattern = "cfg", .min_degree = -1, .max_degree = -1, .limit = 5};
+    cbm_search_output_t out = {0};
+    ASSERT_EQ(cbm_store_search(s, &plain, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 8);
+    ASSERT_EQ(out.count, 5);
+    static const char *const by_name[] = {"cfgAlpha", "cfgLoad", "cfgModule", "cfgRoute",
+                                          "cfgStruct"};
+    for (int i = 0; i < 5; i++) {
+        ASSERT_STR_EQ(out.results[i].node.name, by_name[i]);
+    }
+    cbm_store_search_free(&out);
+
+    /* Opt-in: the label tier comes first, then the stable name order. The
+     * five-row page now carries the function/route/struct a reader can jump to
+     * instead of the alphabetically first variables. */
+    cbm_search_params_t ranked = plain;
+    ranked.prefer_definitions = true;
+    ASSERT_EQ(cbm_store_search(s, &ranked, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 8);
+    ASSERT_EQ(out.count, 5);
+    static const char *const by_tier[] = {"cfgLoad", "cfgRoute", "cfgStruct", "cfgTest",
+                                          "cfgTestClass"};
+    for (int i = 0; i < 5; i++) {
+        ASSERT_STR_EQ(out.results[i].node.name, by_tier[i]);
+    }
+    cbm_store_search_free(&out);
+
+    cbm_store_close(s);
+    PASS();
+}
+
+/* The ranked order is a total order, so paging through it with OFFSET returns
+ * the next tier rows instead of restarting or repeating a page. */
+TEST(store_search_prefer_definitions_offset_is_stable) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(CBM_STORE_OK, cbm_store_upsert_project(s, "p", "/tmp/p"));
+    static const struct {
+        const char *label;
+        const char *name;
+    } rows[] = {
+        {"Variable", "cfgAlpha"}, {"Variable", "cfgBeta"}, {"Variable", "cfgGamma"},
+        {"Function", "cfgLoad"},  {"Route", "cfgRoute"},   {"Struct", "cfgStruct"},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        char qn[96];
+        snprintf(qn, sizeof(qn), "p.mod%zu.%s", i, rows[i].name);
+        cbm_node_t n = {.project = "p",
+                        .label = rows[i].label,
+                        .name = rows[i].name,
+                        .qualified_name = qn,
+                        .file_path = "app/cfg.py",
+                        .start_line = 1,
+                        .end_line = 4};
+        ASSERT_GT(cbm_store_upsert_node(s, &n), 0);
+    }
+
+    cbm_search_params_t p = {.project = "p",
+                             .name_pattern = "cfg",
+                             .min_degree = -1,
+                             .max_degree = -1,
+                             .limit = 2,
+                             .offset = 2,
+                             .prefer_definitions = true};
+    cbm_search_output_t out = {0};
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 6);
+    ASSERT_EQ(out.count, 2);
+    /* First page is cfgLoad, cfgRoute; the second starts at cfgStruct. */
+    ASSERT_STR_EQ(out.results[0].node.name, "cfgStruct");
+    ASSERT_STR_EQ(out.results[1].node.name, "cfgAlpha");
+    cbm_store_search_free(&out);
+
+    cbm_store_close(s);
+    PASS();
+}
+
+/* A degree filter wraps the query in a subselect; prefer_definitions must still
+ * put definitions first there (the inline ORDER BY fallback path). */
+TEST(store_search_prefer_definitions_with_degree_filter) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(CBM_STORE_OK, cbm_store_upsert_project(s, "p", "/tmp/p"));
+    static const struct {
+        const char *label;
+        const char *name;
+    } rows[] = {
+        {"Variable", "degVar"},
+        {"Class", "degClass"},
+        {"Function", "degFn"},
+    };
+    int64_t ids[3];
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        char qn[96];
+        snprintf(qn, sizeof(qn), "p.mod%zu.%s", i, rows[i].name);
+        cbm_node_t n = {.project = "p",
+                        .label = rows[i].label,
+                        .name = rows[i].name,
+                        .qualified_name = qn,
+                        .file_path = "app/mod.py",
+                        .start_line = 1,
+                        .end_line = 4};
+        ids[i] = cbm_store_upsert_node(s, &n);
+        ASSERT_GT(ids[i], 0);
+    }
+    cbm_edge_t e = {.project = "p", .source_id = ids[2], .target_id = ids[0], .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(s, &e), 0);
+
+    cbm_search_params_t p = {.project = "p",
+                             .name_pattern = "deg",
+                             .min_degree = 0,
+                             .max_degree = -1,
+                             .limit = 5,
+                             .prefer_definitions = true};
+    cbm_search_output_t out = {0};
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 3);
+    ASSERT_EQ(out.count, 3);
+    ASSERT_STR_EQ(out.results[0].node.name, "degClass");
+    ASSERT_STR_EQ(out.results[1].node.name, "degFn");
+    ASSERT_STR_EQ(out.results[2].node.name, "degVar");
+    cbm_store_search_free(&out);
+
+    cbm_store_close(s);
+    PASS();
+}
+
 /* ── Empty-string label is ignored (issue #481) ────────────────── */
 
 /* An empty-string label must behave like an omitted label (no filter), not be
@@ -2078,6 +2240,9 @@ TEST(store_fts_macro_qn_fence_adds_no_token_c1) {
 SUITE(store_search) {
     RUN_TEST(store_search_by_label);
     RUN_TEST(store_search_by_name_pattern);
+    RUN_TEST(store_search_prefer_definitions_ranks_definitions);
+    RUN_TEST(store_search_prefer_definitions_offset_is_stable);
+    RUN_TEST(store_search_prefer_definitions_with_degree_filter);
     RUN_TEST(store_search_empty_label_ignored);
     RUN_TEST(store_search_by_file_pattern);
     RUN_TEST(store_search_file_pattern_substring_issue200);
