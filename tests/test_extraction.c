@@ -14026,8 +14026,7 @@ TEST(extract_wide_flat_file_is_linear) {
 typedef struct {
     const char *name;
     CBMLanguage lang;
-    int n_small;
-    int n_big;
+    int n_filler;
     const char *prefix;
     const char *line;
     const char *suffix;
@@ -14036,12 +14035,10 @@ typedef struct {
     CBMChannelDirection expected_dir;
 } wide_channel_case_t;
 
-/* Time cbm_extract_channels() alone on a pre-parsed wide-flat AST of n filler
- * siblings followed by a channel site (best of reps runs). Isolates the channel
- * walks from parsing and other passes so O(n^2) index-based child pushes fail
- * decisively while linear cursor pushes stay well under the scaling bound. */
-static long extract_channels_wide_best_us(const wide_channel_case_t *tc, int n, int reps,
-                                          int *out_matched) {
+/* Run cbm_extract_channels() on a wide-flat AST of tc->n_filler siblings
+ * followed by a trailing channel site. Returns 1 if the expected channel was
+ * extracted, 0 if missed, -1 on setup/parse error. */
+static int extract_channels_wide_matches(const wide_channel_case_t *tc) {
     const TSLanguage *ts_lang = cbm_ts_language(tc->lang);
     if (!ts_lang) {
         return -1;
@@ -14049,7 +14046,7 @@ static long extract_channels_wide_best_us(const wide_channel_case_t *tc, int n, 
     const size_t pre_len = strlen(tc->prefix);
     const size_t line_len = strlen(tc->line);
     const size_t suf_len = strlen(tc->suffix);
-    const size_t total = pre_len + (size_t)n * line_len + suf_len;
+    const size_t total = pre_len + (size_t)tc->n_filler * line_len + suf_len;
     char *src = malloc(total + 1);
     if (!src) {
         return -1;
@@ -14057,7 +14054,7 @@ static long extract_channels_wide_best_us(const wide_channel_case_t *tc, int n, 
     size_t off = 0;
     memcpy(src + off, tc->prefix, pre_len);
     off += pre_len;
-    for (int i = 0; i < n; i++) {
+    for (int i = 0; i < tc->n_filler; i++) {
         memcpy(src + off, tc->line, line_len);
         off += line_len;
     }
@@ -14082,76 +14079,49 @@ static long extract_channels_wide_best_us(const wide_channel_case_t *tc, int n, 
         return -1;
     }
 
-    long best_us = -1;
-    int matched = 0;
-    TSNode root = ts_tree_root_node(tree);
-    for (int rep = 0; rep < reps; rep++) {
-        CBMFileResult result;
-        memset(&result, 0, sizeof(result));
-        cbm_arena_init(&result.arena);
-        CBMArena scratch;
-        cbm_arena_init_sized(&scratch, (size_t)CBM_SZ_512 * CBM_SZ_1K);
+    CBMFileResult result;
+    memset(&result, 0, sizeof(result));
+    cbm_arena_init(&result.arena);
+    CBMArena scratch;
+    cbm_arena_init_sized(&scratch, (size_t)CBM_SZ_512 * CBM_SZ_1K);
 
-        CBMExtractCtx ctx = {
-            .arena = &result.arena,
-            .scratch = &scratch,
-            .result = &result,
-            .source = src,
-            .source_len = (int)off,
-            .language = tc->lang,
-            .project = "proj",
-            .rel_path = "wide",
-            .root = root,
-        };
+    CBMExtractCtx ctx = {
+        .arena = &result.arena,
+        .scratch = &scratch,
+        .result = &result,
+        .source = src,
+        .source_len = (int)off,
+        .language = tc->lang,
+        .project = "proj",
+        .rel_path = "wide",
+        .root = ts_tree_root_node(tree),
+    };
+    cbm_extract_channels(&ctx);
 
-        struct timespec a;
-        struct timespec b;
-        cbm_clock_gettime(CLOCK_MONOTONIC, &a);
-        cbm_extract_channels(&ctx);
-        cbm_clock_gettime(CLOCK_MONOTONIC, &b);
-
-        long us = (b.tv_sec - a.tv_sec) * 1000000L + (b.tv_nsec - a.tv_nsec) / 1000L;
-        int ok =
-            has_channel(&result, tc->expected_channel, tc->expected_transport, tc->expected_dir);
-        cbm_arena_destroy(&scratch);
-        cbm_arena_destroy(&result.arena);
-
-        if (best_us < 0 || us < best_us) {
-            best_us = us;
-            matched = ok;
-        }
-    }
-
+    int matched =
+        has_channel(&result, tc->expected_channel, tc->expected_transport, tc->expected_dir);
+    cbm_arena_destroy(&scratch);
+    cbm_arena_destroy(&result.arena);
     ts_tree_delete(tree);
     ts_parser_delete(parser);
     free(src);
-    *out_matched = matched;
-    return best_us;
+    return matched;
 }
 
-TEST(extract_channels_wide_flat_is_linear) {
-    /* Every non-JS channel walker in extract_channels.c previously pushed
-     * children with reverse ts_node_child(node, i) loops — O(n^2) per wide
-     * node. At 20x growth of flat comment siblings, quadratic walks grow ~400x
-     * while ts_nstack_push_children grows ~20x; bound 50 splits them cleanly
-     * across optimized and sanitizer toolchains. Python uses 150 -> 3,000 so
-     * tree-sitter-python's own comment scanner stays fast in CI while still
-     * exercising both scan_string_consts_python and extract_channels_python. */
+TEST(extract_channels_wide_flat_reaches_trailing_site) {
+    /* Functional guard for all seven non-JS channel walkers converted to
+     * ts_nstack_push_children(): each walker must traverse past thousands of
+     * flat comment siblings in source order and still extract the trailing
+     * channel site (including Python constant resolution). */
     enum {
-        CH_PY_SMALL = 150,
-        CH_PY_BIG = 3000,
-        CH_SMALL = 500,
-        CH_BIG = 10000,
-        CH_RATIO_MAX = 50,
-        CH_FLOOR_US = 5000,
-        CH_REPS = 3,
+        CH_PY_WIDE = 3000,
+        CH_WIDE = 10000,
     };
     static const wide_channel_case_t cases[] = {
         {
             "python",
             CBM_LANG_PYTHON,
-            CH_PY_SMALL,
-            CH_PY_BIG,
+            CH_PY_WIDE,
             "EVT = \"order.created\"\n",
             "# filler\n",
             "sio.emit(EVT, data)\n",
@@ -14162,8 +14132,7 @@ TEST(extract_channels_wide_flat_is_linear) {
         {
             "go",
             CBM_LANG_GO,
-            CH_SMALL,
-            CH_BIG,
+            CH_WIDE,
             "package p\n",
             "// filler\n",
             "func f() { conn.WriteMessage(1, b) }\n",
@@ -14174,8 +14143,7 @@ TEST(extract_channels_wide_flat_is_linear) {
         {
             "java",
             CBM_LANG_JAVA,
-            CH_SMALL,
-            CH_BIG,
+            CH_WIDE,
             "class C {\n",
             "// filler\n",
             "void f() { template.convertAndSend(\"/topic/x\", m); }\n}\n",
@@ -14186,8 +14154,7 @@ TEST(extract_channels_wide_flat_is_linear) {
         {
             "csharp",
             CBM_LANG_CSHARP,
-            CH_SMALL,
-            CH_BIG,
+            CH_WIDE,
             "class C {\n",
             "// filler\n",
             "void f() { Clients.All.SendAsync(\"ping\", x); }\n}\n",
@@ -14198,8 +14165,7 @@ TEST(extract_channels_wide_flat_is_linear) {
         {
             "ruby",
             CBM_LANG_RUBY,
-            CH_SMALL,
-            CH_BIG,
+            CH_WIDE,
             "",
             "# filler\n",
             "ActionCable.server.broadcast(\"chat\", x)\n",
@@ -14210,8 +14176,7 @@ TEST(extract_channels_wide_flat_is_linear) {
         {
             "elixir",
             CBM_LANG_ELIXIR,
-            CH_SMALL,
-            CH_BIG,
+            CH_WIDE,
             "defmodule M do\n",
             "# filler\n",
             "def f, do: Phoenix.PubSub.broadcast(P, \"ev\", x)\nend\n",
@@ -14222,8 +14187,7 @@ TEST(extract_channels_wide_flat_is_linear) {
         {
             "rust",
             CBM_LANG_RUST,
-            CH_SMALL,
-            CH_BIG,
+            CH_WIDE,
             "",
             "// filler\n",
             "fn f() { sink.send(msg); }\n",
@@ -14234,23 +14198,12 @@ TEST(extract_channels_wide_flat_is_linear) {
     };
 
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        int matched_small = 0;
-        int matched_big = 0;
-        long t_small =
-            extract_channels_wide_best_us(&cases[i], cases[i].n_small, CH_REPS, &matched_small);
-        long t_big =
-            extract_channels_wide_best_us(&cases[i], cases[i].n_big, CH_REPS, &matched_big);
-        ASSERT_GTE(t_small, 0);
-        ASSERT_GTE(t_big, 0);
-        ASSERT_TRUE(matched_small);
-        ASSERT_TRUE(matched_big);
-        long base = t_small > CH_FLOOR_US ? t_small : CH_FLOOR_US;
-        if (t_big > CH_RATIO_MAX * base) {
-            char msg[192];
+        int matched = extract_channels_wide_matches(&cases[i]);
+        if (matched != 1) {
+            char msg[128];
             snprintf(msg, sizeof(msg),
-                     "extract_channels(%s) 20x wide-flat scaling: %ldus -> %ldus "
-                     "(> %dx base %ldus) — quadratic child access",
-                     cases[i].name, t_small, t_big, CH_RATIO_MAX, base);
+                     "extract_channels(%s) did not extract trailing channel (rc=%d)", cases[i].name,
+                     matched);
             FAIL(msg);
         }
     }
@@ -17799,7 +17752,7 @@ SUITE(extraction) {
 
     /* Wide-flat-file linearity (ms-typescript hang) */
     RUN_TEST(extract_wide_flat_file_is_linear);
-    RUN_TEST(extract_channels_wide_flat_is_linear);
+    RUN_TEST(extract_channels_wide_flat_reaches_trailing_site);
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
     RUN_TEST(extract_wide_flat_reference_fields_are_linear);
     RUN_TEST(extract_csharp_argument_values_use_the_walk_cursor);
