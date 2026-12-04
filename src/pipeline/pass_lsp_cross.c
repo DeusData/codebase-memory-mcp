@@ -4734,15 +4734,27 @@ typedef struct {
     size_t count;
 } pxc_entry_map_t;
 
+/* A group of the Kotlin reach graph: its interval list in kt_iv. */
+typedef struct {
+    int iv_off; /* 2 * iv_count ints: (lo, hi) pairs, inclusive */
+    int iv_count;
+} pxc_kt_group_t;
+
 struct CBMModuleDefIndex {
     CBMHashTable *ht;           /* module_qn → pxc_module_entry_t* */
     CBMHashTable *namespace_ht; /* declared package/namespace → pxc_module_entry_t* */
     int def_count;              /* total entries in the all_defs[] array */
-    /* Kotlin's shared registry: what the identities of an entry's definitions
-     * reach (a set of entries), per seed entry, computed once under the lock
-     * (pxc_kt_reach_of). */
+    /* Kotlin's shared registry: what the identities of the entries'
+     * definitions reach, as groups of the condensed entry graph with interval
+     * lists (pxc_kt_groups_build), built once under the lock on the first
+     * need (pxc_kt_reach_of) and read-only after. kt_group: entry -> its
+     * group's number + 1; kt_iv: every group's (lo, hi) pairs. */
     cbm_mutex_t kt_reach_lock;
-    pxc_entry_map_t kt_reach;
+    bool kt_groups_built;
+    pxc_entry_map_t kt_group;
+    pxc_kt_group_t *kt_groups;
+    int32_t *kt_iv;
+    int kt_iv_count;
     /* Kotlin's top-level properties, as "<package key>\x1f<name>" (a
      * qualified chain's head that is one is no package spelling); the keys
      * live in kt_top_value_keys (CBM_MEM_CLASS_RESOLVE). kt_top_values_partial:
@@ -4829,15 +4841,11 @@ static void pxc_entry_map_free(pxc_entry_map_t *m) {
 }
 
 static void pxc_kt_reach_free(CBMModuleDefIndex *idx) {
-    pxc_entry_map_t *memo = &idx->kt_reach;
-    for (size_t i = 0; i < memo->cap; i++) {
-        if (memo->keys[i] && memo->vals[i]) {
-            pxc_entry_map_t *set = (pxc_entry_map_t *)memo->vals[i];
-            pxc_entry_map_free(set);
-            cbm_free(CBM_MEM_CLASS_RESOLVE, set);
-        }
-    }
-    pxc_entry_map_free(memo);
+    pxc_entry_map_free(&idx->kt_group);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, idx->kt_groups);
+    idx->kt_groups = NULL;
+    cbm_free(CBM_MEM_CLASS_RESOLVE, idx->kt_iv);
+    idx->kt_iv = NULL;
 }
 
 /* cbm_ht_foreach callback: free each pxc_module_entry_t. */
@@ -5449,30 +5457,155 @@ static void pxc_mark_reached_targets(const CBMModuleDefIndex *idx, bool *selecte
  * selected (cbm_pxc_filter_defs_for_file): its own module, the entries its
  * imports name, its package, and what the identities of those definitions
  * reach. The shared registry holds every JVM definition once; a file's view
- * admits an entry exactly when its module is one of those. The reach of a
- * seed entry (a module or a package) is computed once per run and kept. */
+ * admits an entry exactly when its module is one of those. */
 
-/* The entries the identities of `seed`'s definitions reach, transitively
- * (pxc_mark_reached_targets' walk, for one seed); NULL when memory runs out. */
-static pxc_entry_map_t *pxc_kt_reach_compute(const CBMModuleDefIndex *idx,
-                                             const CBMLSPDef *all_defs,
-                                             const pxc_module_entry_t *seed) {
-    pxc_entry_map_t *set = (pxc_entry_map_t *)cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*set));
-    if (!set) {
-        return NULL;
+/* ── What the identities of an entry's definitions reach ──
+ *
+ * The entries (modules and packages) form a graph: an edge from x to y when an
+ * identity of a JVM definition of x names a definition y declares. A file's
+ * view admits an entry that one of its seeds (own module, package, the import
+ * entries) reaches. The graph is built and condensed once per run, on the
+ * first file's need (Tarjan, each entry's definitions walked once): each
+ * strongly connected group gets a number in the order the groups complete
+ * (successors first) and keeps the numbers of every group it reaches, itself
+ * included, as sorted, disjoint, non-adjacent intervals merged from its
+ * successors' lists. A group's DFS descendants complete just before it, so
+ * their numbers are one run: on a tree or a chain each list is one interval.
+ * A list is never longer than the closure it stands for (one interval per
+ * reached group at most); it approaches that only when the reached groups
+ * interleave in the numbering (kotlin_growth's interleaving shape counts it).
+ * Whether a seed reaches an entry is a binary search of the seed's list. The
+ * set is the walk's, the seed itself added (every view admits its seeds by an
+ * earlier rule). */
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+static _Atomic uint64_t g_pxc_kt_intervals;
+uint64_t cbm_pxc_test_kt_intervals(void) {
+    return atomic_load_explicit(&g_pxc_kt_intervals, memory_order_relaxed);
+}
+#define PXC_KT_INTERVALS(n) \
+    atomic_fetch_add_explicit(&g_pxc_kt_intervals, (uint64_t)(n), memory_order_relaxed)
+#else
+#define PXC_KT_INTERVALS(n) ((void)0)
+#endif
+
+typedef struct {
+    const pxc_module_entry_t **items;
+    int count;
+    int cap;
+    bool failed;
+} pxc_kt_entry_list_t;
+
+static void pxc_kt_collect_entry(const char *key, void *value, void *ud) {
+    (void)key;
+    pxc_kt_entry_list_t *l = (pxc_kt_entry_list_t *)ud;
+    if (!value || l->failed) {
+        return;
     }
-    const pxc_module_entry_t **work = NULL;
-    size_t n = 0;
-    size_t cap = 0;
-    bool ok = true;
-    for (const pxc_module_entry_t *cur = seed; cur && ok;) {
+    if (l->count == l->cap) {
+        int ncap = l->cap ? l->cap * 2 : 64;
+        const pxc_module_entry_t **grown = (const pxc_module_entry_t **)cbm_realloc(
+            CBM_MEM_CLASS_RESOLVE, (void *)l->items, (size_t)ncap * sizeof(*grown));
+        if (!grown) {
+            l->failed = true;
+            return;
+        }
+        l->items = grown;
+        l->cap = ncap;
+    }
+    l->items[l->count++] = (const pxc_module_entry_t *)value;
+}
+
+/* Room for `need` ints in *a; false when memory runs out. */
+static bool pxc_kt_ints_reserve(int32_t **a, int *cap, int need) {
+    if (need <= *cap) {
+        return true;
+    }
+    int ncap = *cap ? *cap : 64;
+    while (ncap < need) {
+        ncap *= 2;
+    }
+    int32_t *grown = (int32_t *)cbm_realloc(CBM_MEM_CLASS_RESOLVE, *a, (size_t)ncap * sizeof(**a));
+    if (!grown) {
+        return false;
+    }
+    *a = grown;
+    *cap = ncap;
+    return true;
+}
+
+static int pxc_kt_iv_cmp(const void *a, const void *b) {
+    int32_t x = ((const int32_t *)a)[0];
+    int32_t y = ((const int32_t *)b)[0];
+    return x < y ? -1 : x > y;
+}
+
+/* The groups of the run's entries (see above), built once under the lock. On
+ * any failure no group is kept: every seed then reaches nothing beyond what
+ * the view admits by its other rules (fewer answers, never more). */
+static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_defs) {
+    pxc_kt_entry_list_t ents = {0};
+    cbm_ht_foreach(idx->ht, pxc_kt_collect_entry, &ents);
+    if (idx->namespace_ht) {
+        cbm_ht_foreach(idx->namespace_ht, pxc_kt_collect_entry, &ents);
+    }
+    int n = ents.count;
+    bool ok = !ents.failed && n > 0;
+    pxc_entry_map_t ids;
+    memset(&ids, 0, sizeof(ids));
+    for (int i = 0; ok && i < n; i++) {
+        ok = pxc_entry_map_put(&ids, ents.items[i], (void *)(uintptr_t)(i + 1), true);
+    }
+    /* Per entry: its edges' offset, Tarjan's index and low, its group (-1:
+     * none yet), the groups complete when it was found; the SCC stack, the
+     * DFS stack with each frame's next edge, a mark per entry and per group. */
+    int32_t *off = NULL;
+    int32_t *succ = NULL;
+    int32_t *index = NULL;
+    int32_t *low = NULL;
+    int32_t *comp = NULL;
+    int32_t *found_at = NULL;
+    int32_t *stack = NULL;
+    int32_t *call = NULL;
+    int32_t *call_pos = NULL;
+    int32_t *mark = NULL;
+    int32_t *buf = NULL;
+    int succ_cap = 0;
+    int buf_cap = 0;
+    int iv_cap = 0;
+    size_t sz = (size_t)n * sizeof(int32_t);
+    if (ok) {
+        off = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz + sizeof(int32_t));
+        index = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        low = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        comp = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        found_at = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        stack = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        call = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        call_pos = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        mark = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        idx->kt_groups =
+            (pxc_kt_group_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)n * sizeof(*idx->kt_groups));
+        ok = off && index && low && comp && found_at && stack && call && call_pos && mark &&
+             idx->kt_groups;
+    }
+    for (int i = 0; ok && i < n; i++) {
+        index[i] = -1;
+        comp[i] = -1;
+        mark[i] = -1;
+    }
+    /* The edges: each entry's definitions walked once, each target once. */
+    int m = 0;
+    for (int x = 0; ok && x < n; x++) {
+        const pxc_module_entry_t *cur = ents.items[x];
+        off[x] = m;
         PXC_REACH_WORK(cur->count);
-        for (int j = 0; j < cur->count && ok; j++) {
+        for (int j = 0; ok && j < cur->count; j++) {
             const CBMLSPDef *d = &all_defs[cur->indices[j]];
             if (!pxc_is_jvm_lang(d->lang) || !pxc_def_reaches(d)) {
                 continue;
             }
-            for (const char *p = d->type_scope; p && *p;) {
+            for (const char *p = d->type_scope; ok && p && *p;) {
                 const char *eq = strchr(p, '=');
                 if (!eq) {
                     break;
@@ -5482,58 +5615,185 @@ static pxc_entry_map_t *pxc_kt_reach_compute(const CBMModuleDefIndex *idx,
                 PXC_REACH_WORK(1);
                 const pxc_module_entry_t *e =
                     pxc_module_of_qn(idx, eq + 1, qn_len, CBM_LANG_KOTLIN);
-                if (e && e != seed && !pxc_entry_map_has(set, e)) {
-                    if (!pxc_entry_map_put(set, e, NULL, false)) {
-                        ok = false;
-                        break;
+                int t = e && e != cur ? (int)(uintptr_t)pxc_entry_map_get(&ids, e) - 1 : -1;
+                if (t >= 0 && mark[t] != x) {
+                    mark[t] = x;
+                    ok = pxc_kt_ints_reserve(&succ, &succ_cap, m + 1);
+                    if (ok) {
+                        succ[m++] = t;
                     }
-                    if (n == cap) {
-                        size_t ncap = cap ? cap * 2 : 16;
-                        const pxc_module_entry_t **grown = (const pxc_module_entry_t **)cbm_realloc(
-                            CBM_MEM_CLASS_RESOLVE, (void *)work, ncap * sizeof(*work));
-                        if (!grown) {
-                            ok = false;
-                            break;
-                        }
-                        work = grown;
-                        cap = ncap;
-                    }
-                    work[n++] = e;
                 }
                 p = bar ? bar + 1 : eq + 1 + qn_len;
             }
         }
-        cur = n > 0 ? work[--n] : NULL;
     }
-    cbm_free(CBM_MEM_CLASS_RESOLVE, (void *)work);
+    if (ok) {
+        off[n] = m;
+    }
+    for (int i = 0; ok && i < n; i++) {
+        mark[i] = -1; /* from here: per group, the group that last took its list */
+    }
+    /* Tarjan, iterative. A group completes when its root's low equals its
+     * index; the groups completed while its root's DFS ran are its DFS
+     * descendants, numbered [found_at[root], g): one run of its list. */
+    int counter = 0;
+    int sp = 0;
+    int groups = 0;
+    for (int r = 0; ok && r < n; r++) {
+        if (index[r] >= 0) {
+            continue;
+        }
+        int cp = 0;
+        call[cp] = r;
+        call_pos[cp++] = off[r];
+        index[r] = low[r] = counter++;
+        found_at[r] = groups;
+        stack[sp++] = r;
+        while (ok && cp > 0) {
+            int v = call[cp - 1];
+            if (call_pos[cp - 1] < off[v + 1]) {
+                int w = succ[call_pos[cp - 1]++];
+                PXC_REACH_WORK(1);
+                if (index[w] < 0) {
+                    index[w] = low[w] = counter++;
+                    found_at[w] = groups;
+                    stack[sp++] = w;
+                    call[cp] = w;
+                    call_pos[cp++] = off[w];
+                } else if (comp[w] < 0 && index[w] < low[v]) {
+                    low[v] = index[w]; /* w is on the stack */
+                }
+                continue;
+            }
+            cp--;
+            if (cp > 0 && low[v] < low[call[cp - 1]]) {
+                low[call[cp - 1]] = low[v];
+            }
+            if (low[v] != index[v]) {
+                continue;
+            }
+            int g = groups++;
+            int first = sp;
+            do {
+                first--;
+                comp[stack[first]] = g;
+            } while (stack[first] != v);
+            int nb = 0;
+            ok = pxc_kt_ints_reserve(&buf, &buf_cap, 2);
+            if (ok) {
+                buf[nb++] = found_at[v];
+                buf[nb++] = g;
+            }
+            for (int k = first; ok && k < sp; k++) {
+                int x = stack[k];
+                for (int e = off[x]; ok && e < off[x + 1]; e++) {
+                    int h = comp[succ[e]];
+                    if (h == g || mark[h] == g) {
+                        continue;
+                    }
+                    mark[h] = g;
+                    const pxc_kt_group_t *hg = &idx->kt_groups[h];
+                    ok = pxc_kt_ints_reserve(&buf, &buf_cap, nb + 2 * hg->iv_count);
+                    for (int q = 0; ok && q < 2 * hg->iv_count; q++) {
+                        buf[nb++] = idx->kt_iv[hg->iv_off + q];
+                    }
+                    PXC_REACH_WORK(hg->iv_count);
+                }
+            }
+            sp = first;
+            if (!ok) {
+                break;
+            }
+            qsort(buf, (size_t)(nb / 2), 2 * sizeof(*buf), pxc_kt_iv_cmp);
+            int keep = 0;
+            for (int q = 0; q < nb; q += 2) {
+                if (keep > 0 && buf[q] <= buf[keep - 1] + 1) {
+                    if (buf[q + 1] > buf[keep - 1]) {
+                        buf[keep - 1] = buf[q + 1];
+                    }
+                } else {
+                    buf[keep++] = buf[q];
+                    buf[keep++] = buf[q + 1];
+                }
+            }
+            ok = pxc_kt_ints_reserve(&idx->kt_iv, &iv_cap, idx->kt_iv_count + keep);
+            if (ok) {
+                memcpy(idx->kt_iv + idx->kt_iv_count, buf, (size_t)keep * sizeof(*buf));
+                idx->kt_groups[g].iv_off = idx->kt_iv_count;
+                idx->kt_groups[g].iv_count = keep / 2;
+                idx->kt_iv_count += keep;
+                PXC_KT_INTERVALS(keep / 2);
+            }
+        }
+    }
+    /* Each entry's group, for the views. */
+    for (int i = 0; ok && i < n; i++) {
+        ok = pxc_entry_map_put(&idx->kt_group, ents.items[i], (void *)(uintptr_t)(comp[i] + 1),
+                               true);
+    }
     if (!ok) {
-        pxc_entry_map_free(set);
-        cbm_free(CBM_MEM_CLASS_RESOLVE, set);
-        return NULL;
+        pxc_entry_map_free(&idx->kt_group);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, idx->kt_groups);
+        idx->kt_groups = NULL;
+        cbm_free(CBM_MEM_CLASS_RESOLVE, idx->kt_iv);
+        idx->kt_iv = NULL;
+        idx->kt_iv_count = 0;
     }
-    return set;
+    pxc_entry_map_free(&ids);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, (void *)ents.items);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, off);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, succ);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, index);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, low);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, comp);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, found_at);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, stack);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, call);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, call_pos);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, mark);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, buf);
 }
 
-/* The reach of `seed`, computed on first use and kept for the run. */
-static const pxc_entry_map_t *pxc_kt_reach_of(const CBMModuleDefIndex *cidx,
-                                              const CBMLSPDef *all_defs,
-                                              const pxc_module_entry_t *seed) {
+/* The group of `seed` (its reach), the groups built on the first call; NULL
+ * when there is none. */
+static const pxc_kt_group_t *pxc_kt_reach_of(const CBMModuleDefIndex *cidx,
+                                             const CBMLSPDef *all_defs,
+                                             const pxc_module_entry_t *seed) {
     if (!seed) {
         return NULL;
     }
-    CBMModuleDefIndex *idx = (CBMModuleDefIndex *)cidx; /* the memo is mutable */
+    CBMModuleDefIndex *idx = (CBMModuleDefIndex *)cidx; /* built once, then read-only */
     cbm_mutex_lock(&idx->kt_reach_lock);
-    pxc_entry_map_t *set = (pxc_entry_map_t *)pxc_entry_map_get(&idx->kt_reach, seed);
-    if (!set) {
-        set = pxc_kt_reach_compute(idx, all_defs, seed);
-        if (set && !pxc_entry_map_put(&idx->kt_reach, seed, set, true)) {
-            pxc_entry_map_free(set);
-            cbm_free(CBM_MEM_CLASS_RESOLVE, set);
-            set = NULL;
-        }
+    if (!idx->kt_groups_built) {
+        idx->kt_groups_built = true;
+        pxc_kt_groups_build(idx, all_defs);
     }
     cbm_mutex_unlock(&idx->kt_reach_lock);
-    return set;
+    uintptr_t g = (uintptr_t)pxc_entry_map_get(&idx->kt_group, seed);
+    return g && idx->kt_groups ? &idx->kt_groups[g - 1] : NULL;
+}
+
+/* Whether the group `reach` reaches the group of entry `e`: a binary search
+ * of its list. */
+static bool pxc_kt_reaches(const CBMModuleDefIndex *idx, const pxc_kt_group_t *reach,
+                           const pxc_module_entry_t *e) {
+    uintptr_t g = e ? (uintptr_t)pxc_entry_map_get(&idx->kt_group, e) : 0;
+    if (!g || !reach) {
+        return false;
+    }
+    int32_t num = (int32_t)(g - 1);
+    const int32_t *iv = idx->kt_iv + reach->iv_off;
+    int lo = 0;
+    int hi = reach->iv_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (iv[2 * mid + 1] < num) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < reach->iv_count && iv[2 * lo] <= num;
 }
 
 /* The entry an import selects (pxc_mark_import_defs, JVM): the longest module
@@ -5615,7 +5875,7 @@ typedef struct {
     const pxc_module_entry_t *package; /* the file's package */
     const pxc_module_entry_t **imports;
     int import_count;
-    const pxc_entry_map_t **reach; /* of own, package and each import */
+    const pxc_kt_group_t **reach; /* of own, package and each import */
     int reach_count;
 } pxc_kt_view_t;
 
@@ -5645,7 +5905,7 @@ static bool pxc_kt_view_visible(const void *ud, const char *module) {
         }
     }
     for (int i = 0; i < v->reach_count; i++) {
-        if (pxc_entry_map_has(v->reach[i], e) || pxc_entry_map_has(v->reach[i], pkg)) {
+        if (pxc_kt_reaches(v->idx, v->reach[i], e) || pxc_kt_reaches(v->idx, v->reach[i], pkg)) {
             return true;
         }
     }
@@ -5675,7 +5935,7 @@ static bool pxc_kotlin_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
         size_t imports_size = (size_t)(k + 1) * sizeof(*view.imports);
         size_t reach_size = (size_t)(k + 2) * sizeof(*view.reach);
         view.imports = (const pxc_module_entry_t **)cbm_arena_alloc(w->scratch, imports_size);
-        view.reach = (const pxc_entry_map_t **)cbm_arena_alloc(w->scratch, reach_size);
+        view.reach = (const pxc_kt_group_t **)cbm_arena_alloc(w->scratch, reach_size);
         if (!view.imports || !view.reach) {
             return false; /* no view, no answer: never the whole registry */
         }
@@ -5701,13 +5961,13 @@ static bool pxc_kotlin_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
         }
         const pxc_module_entry_t *seeds[2] = {view.own, view.package};
         for (int i = 0; i < 2; i++) {
-            const pxc_entry_map_t *r = pxc_kt_reach_of(idx, f->all_defs, seeds[i]);
+            const pxc_kt_group_t *r = pxc_kt_reach_of(idx, f->all_defs, seeds[i]);
             if (r) {
                 view.reach[view.reach_count++] = r;
             }
         }
         for (int i = 0; i < view.import_count; i++) {
-            const pxc_entry_map_t *r = pxc_kt_reach_of(idx, f->all_defs, view.imports[i]);
+            const pxc_kt_group_t *r = pxc_kt_reach_of(idx, f->all_defs, view.imports[i]);
             if (r) {
                 view.reach[view.reach_count++] = r;
             }
