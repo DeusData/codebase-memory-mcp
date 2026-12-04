@@ -125,10 +125,21 @@ expect("an empty dispatch computes the next RC", code == 0 and out.get("version"
 
 # 5. RC_BASE_VERSION
 code, out, _ = run(*SCHEDULE, "--changed-files-file", CHANGED_PRODUCT, "--rc-base-version", "v0.13.0")
-expect("RC_BASE_VERSION above stable starts at rc.1", out.get("version") == "v0.13.0-rc.1", out)
-for bad in ("v0.12.1", "v0.11.9", "v0.13.0-rc.1", "0.13.0"):
+expect("RC_BASE_VERSION above stable starts at rc.1", out.get("version") == "v0.13.0-rc.1" and out.get("warning") == "", out)
+# A stale override (its stable already shipped) is ignored with a warning, so
+# scheduled runs keep producing release candidates above `latest`.
+for stale in ("v0.12.1", "v0.11.9"):
+    code, out, err = run(*SCHEDULE, "--changed-files-file", CHANGED_PRODUCT, "--rc-base-version", stale)
+    expect(f"stale RC_BASE_VERSION {stale} falls back to stable + 1 patch",
+           code == 0 and out.get("version") == "v0.12.2-rc.4" and stale in out.get("warning", ""), f"{code} {out} {err}")
+for bad in ("v0.13.0-rc.1", "0.13.0", "v0.13"):
     code, out, err = run(*SCHEDULE, "--changed-files-file", CHANGED_PRODUCT, "--rc-base-version", bad)
-    expect(f"RC_BASE_VERSION {bad} is refused", refused(code, out, err), f"{code} {out} {err}")
+    expect(f"malformed RC_BASE_VERSION {bad} is refused", refused(code, out, err), f"{code} {out} {err}")
+
+# Version digits are ASCII only: Python's \d would accept v0.12.2-rc.1 with
+# an Arabic-Indic digit.
+code, out, err = run("--event", "workflow_dispatch", "--requested-version", "v0.12.٣")
+expect("a non-ASCII digit is refused", refused(code, out, err), f"{code} {out} {err}")
 
 # 6. no overlap
 code, out, _ = run(*SCHEDULE, "--changed-files-file", CHANGED_PRODUCT, active="1")

@@ -42,9 +42,10 @@ import re
 import sys
 from pathlib import Path
 
-STABLE = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
+# [0-9], never \d: Python's \d also matches non-ASCII digits (v0.14.1٣).
+STABLE = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 RELEASE_CANDIDATE = re.compile(
-    r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)-rc\.([1-9]\d*)"
+    r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.([1-9][0-9]*)"
 )
 
 # Paths whose change never alters a shipped byte. Root-level Markdown is
@@ -117,14 +118,14 @@ def rc_numbers_seen(base, tags, npm_versions, pypi_versions):
         key = parse_version(tag)
         if key and key[:3] == base[:3] and key[3] == 0:
             seen.add(key[4])
-    npm_rc = re.compile(re.escape(plain) + r"-rc\.([1-9]\d*)")
+    npm_rc = re.compile(re.escape(plain) + r"-rc\.([1-9][0-9]*)")
     for version in npm_versions:
         match = npm_rc.fullmatch(version)
         if match:
             seen.add(int(match.group(1)))
     # PyPI stores the PEP 440 normal form (0.12.2rc1); accept the semver
     # spelling too in case an older upload kept it.
-    pypi_rc = re.compile(re.escape(plain) + r"(?:rc|-rc\.)([1-9]\d*)")
+    pypi_rc = re.compile(re.escape(plain) + r"(?:rc|-rc\.)([1-9][0-9]*)")
     for version in pypi_versions:
         match = pypi_rc.fullmatch(version)
         if match:
@@ -182,19 +183,26 @@ def plan(args):
     if newest_stable is None:
         raise PlanError("no stable vX.Y.Z tag found; cannot derive an RC base")
     stable_key = parse_version(newest_stable)
+    next_patch = (stable_key[0], stable_key[1], stable_key[2] + 1, 1, 0)
+    warning = ""
+    base_key = next_patch
     if args.rc_base_version:
-        base_key = parse_version(args.rc_base_version)
-        if not base_key or base_key[3] != 1:
+        override = parse_version(args.rc_base_version)
+        if not override or override[3] != 1:
             raise PlanError(
                 f"RC_BASE_VERSION must be vX.Y.Z, got '{args.rc_base_version}'"
             )
-        if base_key <= stable_key:
-            raise PlanError(
+        if override > stable_key:
+            base_key = override
+        else:
+            # The usual life of an override: set v0.13.0, then release v0.13.0.
+            # An RC below `latest` would sort under it, so the stale value is
+            # ignored, loudly, rather than turning every scheduled run red.
+            warning = (
                 f"RC_BASE_VERSION {args.rc_base_version} is not above the newest "
-                f"stable {newest_stable}; an RC below `latest` would sort under it"
+                f"stable {newest_stable}; ignored, using {version_text(next_patch)}. "
+                "Clear or raise the repository variable."
             )
-    else:
-        base_key = (stable_key[0], stable_key[1], stable_key[2] + 1, 1, 0)
 
     if args.event == "schedule":
         if args.changed_files_file is None:
@@ -205,11 +213,15 @@ def plan(args):
             return {
                 "skip": "true",
                 "reason": "no shipped file changed since the newest published release",
+                "warning": warning,
             }
 
     number = max(rc_numbers_seen(base_key, tags, npm_versions, pypi_versions), default=0) + 1
     key = (base_key[0], base_key[1], base_key[2], 0, number)
-    return {"skip": "false", "reason": "next release candidate", "version": version_text(key), **channel_fields(key, tags)}
+    return {
+        "skip": "false", "reason": "next release candidate", "version": version_text(key),
+        **channel_fields(key, tags), "warning": warning,
+    }
 
 
 def channel_fields(key, tags):
@@ -266,6 +278,9 @@ def main(argv=None):
             handle.write(lines)
     for name, value in result.items():
         print(f"release-plan: {name}={value}", file=sys.stderr)
+    if result.get("warning") and args.output != "-":
+        # A workflow command on stdout: shown as an annotation on the run.
+        print(f"::warning title=Release plan::{result['warning']}")
     return 0
 
 

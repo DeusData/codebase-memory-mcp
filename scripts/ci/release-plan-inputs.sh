@@ -66,7 +66,9 @@ echo "other active Release runs: $(cat "$OUT/other-active-runs")"
 
 if [ "$EVENT" = schedule ]; then
     base="$(python3 "$ROOT/scripts/ci/release-plan.py" diff-base --published-releases-file "$OUT/releases.json")"
-    if [ -n "$base" ] && git -C "$ROOT" diff --name-only "$base" HEAD > "$OUT/changed.txt"; then
+    # --no-renames: a shipped file moved into docs/ must count as a change on
+    # both ends, not only as its (unshipped) destination.
+    if [ -n "$base" ] && git -C "$ROOT" diff --no-renames --name-only "$base" HEAD > "$OUT/changed.txt"; then
         echo "changed since $base: $(wc -l < "$OUT/changed.txt") file(s)"
         echo "$OUT/changed.txt" > "$OUT/changed-files-arg"
     else

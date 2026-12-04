@@ -130,14 +130,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
-      contents: write   # un-draft or delete RC drafts, push or delete RC tags
+      contents: write   # un-draft or delete RC drafts, create or delete RC tags (REST API)
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # every write goes through the API with GH_TOKEN
 
       - name: Settle abandoned release-candidate drafts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash scripts/ci/rc-reconcile-apply.sh --apply "$RUNNER_TEMP/reconcile"
+        run: python3 scripts/ci/rc-reconcile.py apply --repo "$GITHUB_REPOSITORY" --summary-file "$GITHUB_STEP_SUMMARY"
 
   # ── Security (blocks only verify) ───────────────────────────────
   security:
@@ -345,6 +347,8 @@ jobs:
       # digests are added here, BEFORE attestation, so the attested artifact
       # covers both names.
       - name: Cover legacy ui-* aliases in checksums
+        # Stable only: release candidates never publish the aliases.
+        if: ${{ needs.plan.outputs.prerelease == 'false' }}
         run: scripts/ci/append-legacy-alias-checksums.sh checksums.txt
 
       - name: Attest checksum provenance
@@ -429,12 +433,16 @@ jobs:
       # pkg/go/v* tags, and a tag pointing at a still-draft release (a stable
       # waiting for approval, or a red RC) sends Go users to a 404, and a Go
       # tag must never move once the module proxy has seen it.
+      # Never forced: a tag that already exists at another commit belongs to
+      # another run (or an earlier release) and must stop this one, not be
+      # moved. A re-run of this job finds its own tag at the same commit,
+      # which pushes as a no-op; `replace` deletes the draft and its tag first.
       - name: Create tag
         env:
           VERSION: ${{ needs.plan.outputs.version }}
         run: |
           git tag -f "$VERSION" "$GITHUB_SHA"
-          git push origin "$VERSION" --force
+          git push origin "refs/tags/$VERSION"
 
       # A run that went green only on a later attempt says so in its notes.
       - name: Note a pass on retry
@@ -605,11 +613,89 @@ jobs:
           RELEASE_SELECTION: ${{ runner.temp }}/release-selection.tsv
         run: bash scripts/ci/append-vt-notes.sh
 
-  # ── 8. Publish package wrappers (npm + PyPI) ──────────────────
+  # ── 8. Package the registry wrappers (no publish identity) ────
   # Wrappers in pkg/npm and pkg/pypi download the released binary at
-  # install time, so they only need a version bump (already in the repo
-  # at this point) — no per-release sha256 substitution.
+  # install time, so they only need the planned version stamped in — no
+  # per-release sha256 substitution.
   #
+  # Built HERE, in a job with no id-token and no environment: nothing that runs
+  # while packaging (npm, pip, the PyPI build backend) ever holds the identity
+  # npm and PyPI accept. The publish job below only downloads these files and
+  # uploads them. The whole build toolchain, the hatchling backend included, is
+  # installed by hash from pkg/pypi/requirements-publish.txt.
+  package-registries:
+    needs: [plan, verify]
+    if: ${{ !cancelled() && !failure() && needs.verify.result == 'success' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The packaged versions MUST match the planned release version —
+      # the 0.8.0 release failed because pkg/npm still carried the
+      # previous release's hand-pinned version and npm refuses to publish
+      # over an existing version. Inject the planned version so a forgotten
+      # manual bump can never fail the pipeline again. (server.json needs
+      # no injection: publish-mcp-registry syncs it from pkg/npm.)
+      - name: Sync packaging versions to the release version
+        env:
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          V="${RELEASE_VERSION#v}"
+          jq --arg v "$V" '.version = $v' pkg/npm/package.json > pkg/npm/package.tmp
+          mv pkg/npm/package.tmp pkg/npm/package.json
+          sed -i "s/^version = \".*\"/version = \"$V\"/" pkg/pypi/pyproject.toml
+          grep -q "\"version\": \"$V\"" pkg/npm/package.json
+          grep -q "^version = \"$V\"" pkg/pypi/pyproject.toml
+          echo "packaging synced to $V"
+
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '22'
+
+      # The tarball is what gets published, byte for byte: `npm publish` of a
+      # tarball runs no package script.
+      - name: Pack the npm wrapper
+        working-directory: pkg/npm
+        run: |
+          mkdir -p "$RUNNER_TEMP/registry-packages/npm"
+          npm pack --pack-destination "$RUNNER_TEMP/registry-packages/npm"
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Build PyPI distribution
+        working-directory: pkg/pypi
+        run: |
+          # Every byte of the build toolchain is bound by hash: version pins
+          # alone still let a compromised index serve different content, and a
+          # bare `pip install` resolves the whole transitive graph at run time
+          # (OSSF Scorecard pinned-dependencies). That includes the build
+          # backend: --no-isolation builds with the hatchling installed here
+          # instead of resolving a fresh, unhashed one. requirements-publish.txt
+          # is generated on a linux/amd64 python:3.12 image — see its header
+          # for the exact regeneration command.
+          #
+          # twine must stay >= 7: hatchling emits Metadata-Version 2.5, and
+          # twine 6.2.0 rejecting it is what broke the v0.10.1 publish.
+          python -m pip install --require-hashes -r requirements-publish.txt
+          python -m build --no-isolation --outdir "$RUNNER_TEMP/registry-packages/pypi"
+          twine check "$RUNNER_TEMP/registry-packages/pypi/"*
+
+      - name: Preserve the registry packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: registry-packages
+          path: ${{ runner.temp }}/registry-packages
+          if-no-files-found: error
+
+  # ── 8a. Publish package wrappers (npm + PyPI) ─────────────────
   # Runs against the still-DRAFT GitHub release. If publish fails, the
   # release stays in draft so we can re-run without a half-shipped state.
   #
@@ -619,20 +705,16 @@ jobs:
   # publishes vX.Y.Z-rc.N. No long-lived registry token exists anywhere. The
   # environment follows the version's SHAPE (plan, preflight), and the first
   # step below asserts it once more, because this is the job that holds the
-  # publish identity.
+  # publish identity. It checks out nothing and builds nothing: it runs only
+  # the pinned publishing tools on the files package-registries produced.
   publish-registries:
-    needs: [plan, verify]
-    if: ${{ !cancelled() && !failure() && needs.verify.result == 'success' }}
+    needs: [plan, verify, package-registries]
+    if: ${{ !cancelled() && !failure() && needs.verify.result == 'success' && needs.package-registries.result == 'success' }}
     environment: ${{ needs.plan.outputs.environment }}
     runs-on: ubuntu-latest
     permissions:
-      contents: read
       id-token: write   # OIDC: trusted publishing, npm provenance, PEP 740 attestations
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
       - name: Assert the environment matches the version shape
         env:
           VERSION: ${{ needs.plan.outputs.version }}
@@ -652,25 +734,26 @@ jobs:
           fi
           echo "$VERSION publishes from environment $ENVIRONMENT"
 
-      # The packaged versions MUST match the planned release version —
-      # the 0.8.0 release failed here because pkg/npm still carried the
-      # previous release's hand-pinned version and npm refuses to publish
-      # over an existing version. Inject the planned version so a forgotten
-      # manual bump can never fail the pipeline again. (server.json needs
-      # no injection: publish-mcp-registry syncs it from pkg/npm.)
-      - name: Sync packaging versions to the release version
+      - name: Download the registry packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: registry-packages
+          path: registry-packages
+
+      # The files must carry exactly the planned version (PyPI spells an RC
+      # 0.12.2rc1); anything else in the folder is refused.
+      - name: Check the packages carry the planned version
         env:
           RELEASE_VERSION: ${{ needs.plan.outputs.version }}
         run: |
           V="${RELEASE_VERSION#v}"
-          jq --arg v "$V" '.version = $v' pkg/npm/package.json > pkg/npm/package.tmp
-          mv pkg/npm/package.tmp pkg/npm/package.json
-          sed -i "s/^version = \".*\"/version = \"$V\"/" pkg/pypi/pyproject.toml
-          grep -q "\"version\": \"$V\"" pkg/npm/package.json
-          grep -q "^version = \"$V\"" pkg/pypi/pyproject.toml
-          echo "packaging synced to $V"
+          P="${V/-rc./rc}"
+          test -f "registry-packages/npm/codebase-memory-mcp-$V.tgz"
+          test -f "registry-packages/pypi/codebase_memory_mcp-$P-py3-none-any.whl"
+          test -f "registry-packages/pypi/codebase_memory_mcp-$P.tar.gz"
+          test "$(find registry-packages -type f | wc -l | tr -d ' ')" = 3
+          echo "packages for $V present"
 
-      # ── npm ──────────────────────────────────────────────────
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -688,7 +771,6 @@ jobs:
           test "$(npm --version)" = 11.21.3
 
       - name: Publish to npm
-        working-directory: pkg/npm
         env:
           RELEASE_VERSION: ${{ needs.plan.outputs.version }}
           NPM_DIST_TAG: ${{ needs.plan.outputs.npm_dist_tag }}
@@ -709,39 +791,8 @@ jobs:
           if npm view "codebase-memory-mcp@$V" version >/dev/null 2>&1; then
             echo "npm already has codebase-memory-mcp@$V — skipping publish (idempotent re-run)"
           else
-            npm publish --access public --provenance --tag "$NPM_DIST_TAG"
+            npm publish "registry-packages/npm/codebase-memory-mcp-$V.tgz" --access public --provenance --tag "$NPM_DIST_TAG"
           fi
-          # `next` is "the newest you can opt into": once a stable release
-          # exists, an older RC must not stay behind it (0.9.1-rc.1 did until
-          # v0.12.1). Re-runnable: dist-tag add is idempotent. Allowed only for
-          # the `release` environment's trusted-publisher entry.
-          if [ "$NPM_DIST_TAG" = latest ]; then
-            npm dist-tag add "codebase-memory-mcp@$V" next
-          fi
-
-      # ── PyPI ─────────────────────────────────────────────────
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-
-      - name: Build PyPI distribution
-        working-directory: pkg/pypi
-        run: |
-          # Every byte of the publish toolchain is bound by hash: version pins
-          # alone still let a compromised index serve different content, and a
-          # bare `pip install` resolves the whole transitive graph at run time
-          # (OSSF Scorecard pinned-dependencies). requirements-publish.txt is
-          # generated on a linux/amd64 python:3.12 image — see its header for
-          # the exact regeneration command.
-          #
-          # twine must stay >= 7 and hatchling is pinned in pyproject.toml:
-          # `python -m build` resolves its backend fresh in an isolated env, and
-          # a hatchling emitting Metadata-Version 2.5 against twine 6.2.0 is
-          # what broke the v0.10.1 publish.
-          python -m pip install --require-hashes -r requirements-publish.txt
-          python -m build
-          twine check dist/*
 
       # PyPI's documented trusted-publishing path is this action: its OIDC
       # exchange happens inside, and PyPI calls the raw exchange "not a public
@@ -752,8 +803,23 @@ jobs:
       - name: Publish to PyPI
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          packages-dir: pkg/pypi/dist
+          packages-dir: registry-packages/pypi
           skip-existing: true
+
+      # `next` is "the newest you can opt into": once a stable release exists,
+      # an older RC must not stay behind it (0.9.1-rc.1 did until v0.12.1).
+      # Last, and only a warning on failure: it is housekeeping, and failing
+      # here must never leave npm `latest` pointing at a release still in draft.
+      # Allowed only for the `release` environment's trusted-publisher entry.
+      - name: Move npm next up to the stable release
+        if: ${{ needs.plan.outputs.npm_dist_tag == 'latest' }}
+        env:
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          V="${RELEASE_VERSION#v}"
+          if ! npm dist-tag add "codebase-memory-mcp@$V" next; then
+            echo "::warning::could not move npm next to $V; run: npm dist-tag add codebase-memory-mcp@$V next"
+          fi
 
   # ── 8b. Publish server.json to the official MCP Registry ──────
   # Runs after npm + PyPI so the registry can verify package ownership

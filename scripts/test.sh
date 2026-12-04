@@ -358,10 +358,13 @@ bash "$ROOT/tests/test_release_plan_contract.sh"
 echo "=== Step 0s3: release-candidate reconcile contract ==="
 bash "$ROOT/tests/test_rc_reconcile_contract.sh"
 
-echo "=== Step 0s4: release-candidate retry policy contract ==="
-bash "$ROOT/tests/test_rc_retry_policy_contract.sh"
+echo "=== Step 0s4: release retry policy contract ==="
+bash "$ROOT/tests/test_release_retry_policy_contract.sh"
 
-echo "=== Step 0s5: release-candidate flow wiring contract ==="
+echo "=== Step 0s4b: release retry controller contract ==="
+bash "$ROOT/tests/test_release_retry_controller_contract.sh"
+
+echo "=== Step 0s5: release flow wiring contract ==="
 bash "$ROOT/tests/test_release_rc_flow_contract.sh"
 
 echo "=== Step 0t: test runtime isolation contract (#1691) ==="

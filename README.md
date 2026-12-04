@@ -306,7 +306,7 @@ Two things to know when testing one:
 - **Updating returns you to stable.** The install script, and therefore `update`, installs the newest *stable* release; re-run the opt-in command above to stay on candidates.
 - **No automatic daemon hand-over.** A newer binary takes over a running session daemon automatically only between two stable versions. When switching between a stable build and a candidate, stop the running daemon as the printed remedy says.
 
-A candidate that went green only after an automatic retry says so at the top of its release notes, naming the job that failed first. Please report anything that breaks in a candidate; that is what they are for.
+A release (candidate or stable) that went green only after an automatic retry of a flaky test says so at the top of its release notes, naming the job that failed first. Please report anything that breaks in a candidate; that is what they are for.
 
 ### Uninstall
 
