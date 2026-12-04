@@ -101,7 +101,7 @@
 
           src = ./graph-ui;
 
-          npmDepsHash = "sha256-P1JVo+GFr+Gsq88dnn9OsedZqrTaj3DDGbej+nHbp4U=";
+          npmDepsHash = "sha256-xTTcRqodgxO3lB7NhxEkQTfHxNbvg5yBGuo7nPO3HlE=";
 
           # `npm run build` runs `tsc -b && vite build`, emitting to dist/.
           installPhase = ''
