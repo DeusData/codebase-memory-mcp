@@ -228,9 +228,11 @@ static int kts_interleave_sig(const char *root, int k) {
     free(body);
     return rc;
 }
-/* Index a fresh corpus of size n with the given worker count; the definitions
- * the cross pass registered per file, summed. Returns 0 on any failure. */
-static uint64_t kts_registered(KtsCorpus build, int n, const char *workers) {
+/* Index a fresh corpus of size n with the given worker count (and project
+ * name, unless NULL: the path's otherwise); the definitions the cross pass
+ * registered per file, summed. Returns 0 on any failure. */
+static uint64_t kts_registered_named(KtsCorpus build, int n, const char *workers,
+                                     const char *project) {
     char root[512];
     snprintf(root, sizeof(root), "%s/cbm_kts_XXXXXX", cbm_tmpdir());
     if (!cbm_mkdtemp(root)) {
@@ -249,13 +251,15 @@ static uint64_t kts_registered(KtsCorpus build, int n, const char *workers) {
         cbm_pxc_filter_stats(&d0, NULL, NULL, NULL);
         uint64_t r0 = cbm_pxc_test_reach_work();
         cbm_pipeline_t *p = cbm_pipeline_new(root, db, CBM_MODE_FULL);
-        if (p) {
+        if (p && (!project || cbm_pipeline_set_project_name(p, project))) {
             if (cbm_pipeline_run(p) == 0) {
                 cbm_pxc_filter_stats(&d1, NULL, NULL, NULL);
                 /* With the shared registry a file registers only its own
                  * declarations; the view's reach walks count beside them. */
                 work = (d1 - d0) + (cbm_pxc_test_reach_work() - r0);
             }
+        }
+        if (p) {
             cbm_pipeline_free(p);
         }
     }
@@ -271,6 +275,10 @@ static uint64_t kts_registered(KtsCorpus build, int n, const char *workers) {
     free(saved_single);
     th_rmtree(root);
     return work;
+}
+
+static uint64_t kts_registered(KtsCorpus build, int n, const char *workers) {
+    return kts_registered_named(build, n, workers, NULL);
 }
 
 /* The bound, against the 60-file run w1: w4 <= 5 x w1 and w16 <= 20 x w1
@@ -370,6 +378,23 @@ TEST(kotlin_growth_chain_signatures_parallel) {
     PASS();
 }
 
+/* The reach graph's counted work is a function of the definitions, not of
+ * the hash tables' layout, which follows their keys: the chain at n 60 under
+ * two project names (each key starts with it) counts the same, on one worker
+ * and on two. */
+TEST(kotlin_growth_reach_work_independent_of_project_name) {
+    static const char *const workers[] = {"1", "2"};
+    for (size_t i = 0; i < sizeof(workers) / sizeof(workers[0]); i++) {
+        uint64_t a = kts_registered_named(kts_chain_sig, 60, workers[i], "ktsreacha");
+        uint64_t b = kts_registered_named(kts_chain_sig, 60, workers[i], "ktsreachzzqx");
+        printf("\n  chain n 60, %s worker(s): work %llu under one name, %llu under another\n",
+               workers[i], (unsigned long long)a, (unsigned long long)b);
+        ASSERT_TRUE(a > 0);
+        ASSERT_EQ(a, b);
+    }
+    PASS();
+}
+
 /* The limit of the reach lists: k sources each naming a pseudo-random half of
  * k targets, so the targets each source reaches interleave in any numbering.
  * The lists kept (cbm_pxc_test_kt_intervals) stay within the closure they
@@ -437,6 +462,7 @@ SUITE(kotlin_growth) {
     RUN_TEST(kotlin_growth_hub_signatures_parallel);
     RUN_TEST(kotlin_growth_chain_signatures_sequential);
     RUN_TEST(kotlin_growth_chain_signatures_parallel);
+    RUN_TEST(kotlin_growth_reach_work_independent_of_project_name);
     RUN_TEST(kotlin_growth_interleaving_reach);
     RUN_TEST(kotlin_growth_library_state_beside_n_states);
 }

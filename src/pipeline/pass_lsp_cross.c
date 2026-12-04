@@ -5517,15 +5517,21 @@ static void pxc_mark_reached_targets(const CBMModuleDefIndex *idx, bool *selecte
  * identity of a JVM definition of x names a definition y declares. A file's
  * view admits an entry that one of its seeds (own module, package, the import
  * entries) reaches. The graph is built and condensed once per run, on the
- * first file's need (Tarjan, each entry's definitions walked once): each
- * strongly connected group gets a number in the order the groups complete
- * (successors first) and keeps the numbers of every group it reaches, itself
- * included, as sorted, disjoint, non-adjacent intervals merged from its
- * successors' lists. A group's DFS descendants complete just before it, so
- * their numbers are one run: on a tree or a chain each list is one interval.
- * A list is never longer than the closure it stands for (one interval per
- * reached group at most); it approaches that only when the reached groups
- * interleave in the numbering (kotlin_growth's interleaving shape counts it).
+ * first file's need (Tarjan, each entry's definitions walked once, the
+ * entries in their definitions' order). The strongly connected groups are
+ * then numbered by a DFS over the condensed graph, its roots the groups in
+ * order of height (the longest path to a group that reaches no other), the
+ * highest first: a group's number comes after its successors', and its DFS
+ * descendants hold the numbers just before it, one run. Each group keeps the
+ * numbers of every group it reaches, itself included, as sorted, disjoint,
+ * non-adjacent intervals: its run merged with its successors' lists. A chain
+ * is numbered from its head and a tree from its root, so there each list is
+ * one interval (two where another root's DFS reaches into it). A list is
+ * never longer than the closure it stands for (one interval per reached
+ * group at most); it approaches that only when the reached groups interleave
+ * in any numbering (kotlin_growth's interleaving shape counts it). No step
+ * reads a hash table's layout, so the lists and their work follow the
+ * definitions only, wherever the repository is checked out.
  * Whether a seed reaches an entry is a binary search of the seed's list. The
  * set is the walk's, the seed itself added (every view admits its seeds by an
  * earlier rule). */
@@ -5592,6 +5598,36 @@ static int pxc_kt_iv_cmp(const void *a, const void *b) {
     return x < y ? -1 : x > y;
 }
 
+/* Entries by their first definition's index. Module entries partition the
+ * definitions, and so do package entries, so within each kind the order is
+ * total: the definitions' order, not the hash tables' layout (which follows
+ * the keys, the project's path among them). */
+static int pxc_kt_entry_cmp(const void *a, const void *b) {
+    const pxc_module_entry_t *x = *(const pxc_module_entry_t *const *)a;
+    const pxc_module_entry_t *y = *(const pxc_module_entry_t *const *)b;
+    int xi = x->count > 0 ? x->indices[0] : -1;
+    int yi = y->count > 0 ? y->indices[0] : -1;
+    return xi < yi ? -1 : xi > yi;
+}
+
+/* A DFS root of the numbering: a group, its height (the longest path from it
+ * to a group that reaches no other) and the first entry it holds. */
+typedef struct {
+    int32_t height;
+    int32_t rep;
+    int32_t g;
+} pxc_kt_root_t;
+
+/* The higher first, then by the first entry held. */
+static int pxc_kt_root_cmp(const void *a, const void *b) {
+    const pxc_kt_root_t *x = (const pxc_kt_root_t *)a;
+    const pxc_kt_root_t *y = (const pxc_kt_root_t *)b;
+    if (x->height != y->height) {
+        return x->height > y->height ? -1 : 1;
+    }
+    return x->rep < y->rep ? -1 : x->rep > y->rep;
+}
+
 /* The groups of the run's entries (see above), built once under the lock. On
  * any failure no group is kept: every seed then reaches nothing beyond what
  * the view admits by its other rules (fewer answers, never more). */
@@ -5604,26 +5640,47 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
     }
     int n = ents.count;
     bool ok = !ents.failed && n > 0;
+    /* Each kind in the definitions' order: everything below then follows the
+     * definitions only, wherever the repository is checked out. */
+    if (ok) {
+        qsort((void *)ents.items, (size_t)n_modules, sizeof(*ents.items), pxc_kt_entry_cmp);
+        qsort((void *)(ents.items + n_modules), (size_t)(n - n_modules), sizeof(*ents.items),
+              pxc_kt_entry_cmp);
+    }
     pxc_entry_map_t ids;
     memset(&ids, 0, sizeof(ids));
     for (int i = 0; ok && i < n; i++) {
         ok = pxc_entry_map_put(&ids, ents.items[i], (void *)(uintptr_t)(i + 1), true);
     }
     /* Per entry: its edges' offset, Tarjan's index and low, its group (-1:
-     * none yet), the groups complete when it was found; the SCC stack, the
-     * DFS stack with each frame's next edge, a mark per entry and per group. */
+     * none yet), the SCC stack, the DFS stack with each frame's next edge, a
+     * mark. Per group: its members (gm_off, gm), its successors (goff,
+     * gsucc), a mark, its height, its number, the numbers given when it was
+     * found (-1: not yet), the numbering's DFS stack with each frame's next
+     * successor, and the roots in their order. */
     int32_t *off = NULL;
     int32_t *succ = NULL;
     int32_t *index = NULL;
     int32_t *low = NULL;
     int32_t *comp = NULL;
-    int32_t *found_at = NULL;
     int32_t *stack = NULL;
     int32_t *call = NULL;
     int32_t *call_pos = NULL;
     int32_t *mark = NULL;
+    int32_t *gm_off = NULL;
+    int32_t *gm = NULL;
+    int32_t *goff = NULL;
+    int32_t *gsucc = NULL;
+    int32_t *gmark = NULL;
+    int32_t *gh = NULL;
+    int32_t *gnum = NULL;
+    int32_t *gstart = NULL;
+    int32_t *gcall = NULL;
+    int32_t *gpos = NULL;
+    pxc_kt_root_t *roots = NULL;
     int32_t *buf = NULL;
     int succ_cap = 0;
+    int gsucc_cap = 0;
     int buf_cap = 0;
     int iv_cap = 0;
     size_t sz = (size_t)n * sizeof(int32_t);
@@ -5632,15 +5689,24 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
         index = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
         low = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
         comp = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
-        found_at = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
         stack = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
         call = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
         call_pos = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
         mark = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        gm_off = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz + sizeof(int32_t));
+        gm = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        goff = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz + sizeof(int32_t));
+        gmark = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        gh = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        gnum = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        gstart = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        gcall = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        gpos = (int32_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, sz);
+        roots = (pxc_kt_root_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)n * sizeof(*roots));
         idx->kt_groups =
             (pxc_kt_group_t *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)n * sizeof(*idx->kt_groups));
-        ok = off && index && low && comp && found_at && stack && call && call_pos && mark &&
-             idx->kt_groups;
+        ok = off && index && low && comp && stack && call && call_pos && mark && gm_off && gm &&
+             goff && gmark && gh && gnum && gstart && gcall && gpos && roots && idx->kt_groups;
     }
     for (int i = 0; ok && i < n; i++) {
         index[i] = -1;
@@ -5683,12 +5749,8 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
     if (ok) {
         off[n] = m;
     }
-    for (int i = 0; ok && i < n; i++) {
-        mark[i] = -1; /* from here: per group, the group that last took its list */
-    }
-    /* Tarjan, iterative. A group completes when its root's low equals its
-     * index; the groups completed while its root's DFS ran are its DFS
-     * descendants, numbered [found_at[root], g): one run of its list. */
+    /* Tarjan, iterative: the strongly connected groups, numbered in the order
+     * they complete, so a group's successors carry smaller numbers. */
     int counter = 0;
     int sp = 0;
     int groups = 0;
@@ -5700,16 +5762,14 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
         call[cp] = r;
         call_pos[cp++] = off[r];
         index[r] = low[r] = counter++;
-        found_at[r] = groups;
         stack[sp++] = r;
-        while (ok && cp > 0) {
+        while (cp > 0) {
             int v = call[cp - 1];
             if (call_pos[cp - 1] < off[v + 1]) {
                 int w = succ[call_pos[cp - 1]++];
                 PXC_REACH_WORK(1);
                 if (index[w] < 0) {
                     index[w] = low[w] = counter++;
-                    found_at[w] = groups;
                     stack[sp++] = w;
                     call[cp] = w;
                     call_pos[cp++] = off[w];
@@ -5726,34 +5786,119 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
                 continue;
             }
             int g = groups++;
-            int first = sp;
             do {
-                first--;
-                comp[stack[first]] = g;
-            } while (stack[first] != v);
+                sp--;
+                comp[stack[sp]] = g;
+            } while (stack[sp] != v);
+        }
+    }
+    /* The group graph: each group's members in the entries' order (a counting
+     * sort), then its successors, each once. */
+    for (int g = 0; ok && g <= groups; g++) {
+        gm_off[g] = 0;
+    }
+    for (int i = 0; ok && i < n; i++) {
+        gm_off[comp[i] + 1]++;
+    }
+    for (int g = 0; ok && g < groups; g++) {
+        gm_off[g + 1] += gm_off[g];
+        gmark[g] = gm_off[g];
+    }
+    for (int i = 0; ok && i < n; i++) {
+        gm[gmark[comp[i]]++] = i;
+    }
+    for (int g = 0; ok && g < groups; g++) {
+        gmark[g] = -1;
+    }
+    int gn = 0;
+    for (int g = 0; ok && g < groups; g++) {
+        goff[g] = gn;
+        for (int k = gm_off[g]; ok && k < gm_off[g + 1]; k++) {
+            int x = gm[k];
+            for (int e = off[x]; ok && e < off[x + 1]; e++) {
+                int h = comp[succ[e]];
+                PXC_REACH_WORK(1);
+                if (h == g || gmark[h] == g) {
+                    continue;
+                }
+                gmark[h] = g;
+                ok = pxc_kt_ints_reserve(&gsucc, &gsucc_cap, gn + 1);
+                if (ok) {
+                    gsucc[gn++] = h;
+                }
+            }
+        }
+    }
+    if (ok) {
+        goff[groups] = gn;
+    }
+    /* Heights, successors first (Tarjan's order), and the roots in their
+     * order: the highest first, then by the first entry held. */
+    for (int g = 0; ok && g < groups; g++) {
+        gh[g] = 0;
+        for (int e = goff[g]; e < goff[g + 1]; e++) {
+            if (gh[gsucc[e]] + 1 > gh[g]) {
+                gh[g] = gh[gsucc[e]] + 1;
+            }
+        }
+        roots[g] = (pxc_kt_root_t){gh[g], gm[gm_off[g]], g};
+        gnum[g] = -1;
+        gstart[g] = -1;
+    }
+    if (ok) {
+        qsort(roots, (size_t)groups, sizeof(*roots), pxc_kt_root_cmp);
+    }
+    /* The numbering, a DFS over the group graph from the roots in that order.
+     * A group gets its number when its DFS completes, after its successors;
+     * the numbers given while its DFS ran are its DFS descendants', one run
+     * [gstart, its number], and its list merges that run with its successors'
+     * lists. A root of greatest height heads a chain, or is the root of a
+     * tree: its DFS runs down all of it before any other root starts, so
+     * every group there has all it reaches inside its own run, one interval.
+     * A group gets one more interval for each run another DFS numbered first
+     * that it reaches (so a chain or a tree beside another root that reaches
+     * into it, two). */
+    int numbered = 0;
+    for (int ri = 0; ok && ri < groups; ri++) {
+        int r = roots[ri].g;
+        if (gstart[r] >= 0) {
+            continue;
+        }
+        int cp = 0;
+        gcall[cp] = r;
+        gpos[cp++] = goff[r];
+        gstart[r] = numbered;
+        while (ok && cp > 0) {
+            int v = gcall[cp - 1];
+            if (gpos[cp - 1] < goff[v + 1]) {
+                int w = gsucc[gpos[cp - 1]++];
+                PXC_REACH_WORK(1);
+                if (gstart[w] < 0) {
+                    gstart[w] = numbered;
+                    gcall[cp] = w;
+                    gpos[cp++] = goff[w];
+                }
+                continue;
+            }
+            cp--;
+            int num = numbered++;
+            gnum[v] = num;
             int nb = 0;
             ok = pxc_kt_ints_reserve(&buf, &buf_cap, 2);
             if (ok) {
-                buf[nb++] = found_at[v];
-                buf[nb++] = g;
+                buf[nb++] = gstart[v];
+                buf[nb++] = num;
             }
-            for (int k = first; ok && k < sp; k++) {
-                int x = stack[k];
-                for (int e = off[x]; ok && e < off[x + 1]; e++) {
-                    int h = comp[succ[e]];
-                    if (h == g || mark[h] == g) {
-                        continue;
-                    }
-                    mark[h] = g;
-                    const pxc_kt_group_t *hg = &idx->kt_groups[h];
-                    ok = pxc_kt_ints_reserve(&buf, &buf_cap, nb + 2 * hg->iv_count);
-                    for (int q = 0; ok && q < 2 * hg->iv_count; q++) {
-                        buf[nb++] = idx->kt_iv[hg->iv_off + q];
-                    }
-                    PXC_REACH_WORK(hg->iv_count);
+            for (int e = goff[v]; ok && e < goff[v + 1]; e++) {
+                int hn = gnum[gsucc[e]];
+                ok = hn >= 0; /* the group graph has no cycle: numbered first */
+                const pxc_kt_group_t *hg = ok ? &idx->kt_groups[hn] : NULL;
+                ok = ok && pxc_kt_ints_reserve(&buf, &buf_cap, nb + 2 * hg->iv_count);
+                for (int q = 0; ok && q < 2 * hg->iv_count; q++) {
+                    buf[nb++] = idx->kt_iv[hg->iv_off + q];
                 }
+                PXC_REACH_WORK(ok ? hg->iv_count : 0);
             }
-            sp = first;
             if (!ok) {
                 break;
             }
@@ -5772,19 +5917,20 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
             ok = pxc_kt_ints_reserve(&idx->kt_iv, &iv_cap, idx->kt_iv_count + keep);
             if (ok) {
                 memcpy(idx->kt_iv + idx->kt_iv_count, buf, (size_t)keep * sizeof(*buf));
-                idx->kt_groups[g].iv_off = idx->kt_iv_count;
-                idx->kt_groups[g].iv_count = keep / 2;
+                idx->kt_groups[num].iv_off = idx->kt_iv_count;
+                idx->kt_groups[num].iv_count = keep / 2;
                 idx->kt_iv_count += keep;
                 PXC_KT_INTERVALS(keep / 2);
             }
         }
     }
-    /* Each entry's group, for the views. */
+    /* Each entry's group number, for the views. */
     for (int i = 0; ok && i < n; i++) {
-        ok = pxc_entry_map_put(&idx->kt_group, ents.items[i], (void *)(uintptr_t)(comp[i] + 1),
-                               true);
+        ok = pxc_entry_map_put(&idx->kt_group, ents.items[i],
+                               (void *)(uintptr_t)(gnum[comp[i]] + 1), true);
     }
-    /* The keys of the entries, by group (a counting sort; `mark` is free). */
+    /* The keys of the entries, by group number (a counting sort; `mark` is
+     * free). */
     if (ok) {
         idx->kt_member_off =
             (int32_t *)cbm_calloc(CBM_MEM_CLASS_RESOLVE, (size_t)(groups + 1) * sizeof(int32_t));
@@ -5794,7 +5940,7 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
         ok = idx->kt_member_off && idx->kt_member_key && idx->kt_member_pkg;
     }
     for (int i = 0; ok && i < n; i++) {
-        idx->kt_member_off[comp[i] + 1]++;
+        idx->kt_member_off[gnum[comp[i]] + 1]++;
     }
     for (int g = 0; ok && g < groups; g++) {
         idx->kt_member_off[g + 1] += idx->kt_member_off[g];
@@ -5802,7 +5948,7 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
     }
     for (int i = 0; ok && i < n; i++) {
         const CBMLSPDef *d0 = &all_defs[ents.items[i]->indices[0]];
-        int at = mark[comp[i]]++;
+        int at = mark[gnum[comp[i]]]++;
         idx->kt_member_pkg[at] = i >= n_modules;
         idx->kt_member_key[at] =
             i >= n_modules ? pxc_namespace_index_key(d0->namespace_name) : d0->def_module_qn;
@@ -5828,11 +5974,21 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
     cbm_free(CBM_MEM_CLASS_RESOLVE, index);
     cbm_free(CBM_MEM_CLASS_RESOLVE, low);
     cbm_free(CBM_MEM_CLASS_RESOLVE, comp);
-    cbm_free(CBM_MEM_CLASS_RESOLVE, found_at);
     cbm_free(CBM_MEM_CLASS_RESOLVE, stack);
     cbm_free(CBM_MEM_CLASS_RESOLVE, call);
     cbm_free(CBM_MEM_CLASS_RESOLVE, call_pos);
     cbm_free(CBM_MEM_CLASS_RESOLVE, mark);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, gm_off);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, gm);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, goff);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, gsucc);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, gmark);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, gh);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, gnum);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, gstart);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, gcall);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, gpos);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, roots);
     cbm_free(CBM_MEM_CLASS_RESOLVE, buf);
 }
 
