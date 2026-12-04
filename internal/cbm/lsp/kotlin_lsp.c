@@ -3699,15 +3699,114 @@ TSTree *cbm_kotlin_parse(const char *source, int source_len) {
     return tree;
 }
 
+/* Whether `node` lies in a lambda that declares no parameters, where `it`
+ * names the lambda's parameter (a value). */
+static bool kt_in_implicit_it_lambda(TSNode node) {
+    for (TSNode p = ts_node_parent(node); !ts_node_is_null(p); p = ts_node_parent(p)) {
+        CBM_LSP_WORK(1);
+        if (kt_node_is(p, "lambda_literal") &&
+            ts_node_is_null(kt_child_kind(p, "lambda_parameters"))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The local name an import binds (its alias, else its last segment), in
+ * `arena`; NULL for a star import. */
+static char *kt_import_local_name(CBMArena *arena, const char *source, TSNode imp) {
+    uint32_t s = ts_node_start_byte(imp);
+    uint32_t e = ts_node_end_byte(imp);
+    char *text = cbm_arena_strndup(arena, source + s, (size_t)(e - s));
+    if (!text || strchr(text, '*')) {
+        return NULL;
+    }
+    const char *as_kw = strstr(text, " as ");
+    const char *from = NULL;
+    if (as_kw) {
+        from = as_kw + 4;
+        while (*from == ' ' || *from == '\t') {
+            from++;
+        }
+    } else {
+        /* The last segment of the path: past the last '.', else past "import". */
+        size_t len = strcspn(text, ";\r\n");
+        while (len > 0 && isspace((unsigned char)text[len - 1])) {
+            len--;
+        }
+        text[len] = '\0';
+        const char *dot = strrchr(text, '.');
+        from = dot ? dot + 1 : (strncmp(text, "import", 6) == 0 ? text + 6 : text);
+        while (*from == ' ' || *from == '\t') {
+            from++;
+        }
+    }
+    size_t n = 0;
+    while (from[n] && (isalnum((unsigned char)from[n]) || from[n] == '_' || from[n] == '`' ||
+                       (unsigned char)from[n] >= 0x80)) {
+        n++;
+    }
+    return n > 0 ? cbm_arena_strndup(arena, from, n) : NULL;
+}
+
+/* The simple names the file declares as values, into `names` (keys in
+ * `arena`): each parameter (of a function, a constructor, a lambda, a catch),
+ * property, local, loop variable and enum entry, wherever in the file it is
+ * declared (a superset of the values in scope at a given chain, so a chain is
+ * dropped more often, never kept wrongly), and each explicit import's local
+ * name (a value or a class: no package either way). One walk of the tree. */
+static void kt_value_names(CBMArena *arena, const char *source, TSTree *tree, CBMHashTable *names) {
+    TSTreeCursor cur = ts_tree_cursor_new(ts_tree_root_node(tree));
+    for (;;) {
+        TSNode n = ts_tree_cursor_current_node(&cur);
+        CBM_LSP_WORK(1);
+        char *name = NULL;
+        if (kt_node_is(n, "parameter") || kt_node_is(n, "class_parameter") ||
+            kt_node_is(n, "variable_declaration") || kt_node_is(n, "catch_block") ||
+            kt_node_is(n, "enum_entry")) {
+            TSNode id = kt_field_named(n, "name");
+            if (ts_node_is_null(id)) {
+                id = kt_name_child(n);
+            }
+            if (!ts_node_is_null(id)) {
+                uint32_t s = ts_node_start_byte(id);
+                name = cbm_arena_strndup(arena, source + s, (size_t)(ts_node_end_byte(id) - s));
+            }
+        } else if (kt_node_is(n, "import_header") || kt_node_is(n, "import")) {
+            name = kt_import_local_name(arena, source, n);
+        }
+        if (name && name[0] && !cbm_ht_get(names, name)) {
+            cbm_ht_set(names, name, name);
+        }
+        if (ts_tree_cursor_goto_first_child(&cur)) {
+            continue;
+        }
+        bool more = false;
+        do {
+            if (ts_tree_cursor_goto_next_sibling(&cur)) {
+                more = true;
+                break;
+            }
+        } while (ts_tree_cursor_goto_parent(&cur));
+        if (!more) {
+            break;
+        }
+    }
+    ts_tree_cursor_delete(&cur);
+}
+
 int cbm_kotlin_qualified_names(CBMArena *arena, const char *source, TSTree *tree,
+                               CBMKotlinPackageValue package_value, const void *ud,
                                const char ***out) {
     *out = NULL;
     if (!arena || !source || !tree) {
         return 0;
     }
     const char **names = NULL;
+    const char **heads = NULL; /* an expression chain's head, NULL for a user type */
     int count = 0;
     int cap = 0;
+    bool any_head = false;
     TSTreeCursor cur = ts_tree_cursor_new(ts_tree_root_node(tree));
     for (;;) {
         TSNode n = ts_tree_cursor_current_node(&cur);
@@ -3715,14 +3814,23 @@ int cbm_kotlin_qualified_names(CBMArena *arena, const char *source, TSTree *tree
         bool skip = kt_node_is(n, "package_header") || kt_node_is(n, "import_list") ||
                     kt_node_is(n, "import_header");
         const char *text = NULL;
+        const char *head = NULL;
         if (!skip && kt_node_is(n, "user_type")) {
             text = kt_user_type_dotted(arena, source, n); /* its type arguments: below */
         } else if (!skip && kt_node_is(n, "navigation_expression")) {
             TSNode parts[KT_CHAIN_MAX];
             int pn = kt_chain_names(n, parts);
             if (pn >= 2) {
-                text = kt_chain_dotted(arena, source, parts, pn);
                 skip = true; /* the outermost chain; its inner ones are prefixes */
+                uint32_t hs = ts_node_start_byte(parts[pn - 1]);
+                size_t hl = (size_t)(ts_node_end_byte(parts[pn - 1]) - hs);
+                /* A lambda's implicit `it` is a value: no package spelling. */
+                bool it_value =
+                    hl == 2 && memcmp(source + hs, "it", 2) == 0 && kt_in_implicit_it_lambda(n);
+                if (!it_value) {
+                    text = kt_chain_dotted(arena, source, parts, pn);
+                    head = cbm_arena_strndup(arena, source + hs, hl);
+                }
             }
         }
         if (text) {
@@ -3730,16 +3838,23 @@ int cbm_kotlin_qualified_names(CBMArena *arena, const char *source, TSTree *tree
                 int ncap = cap ? cap * 2 : 16;
                 const char **grown =
                     (const char **)cbm_arena_alloc(arena, (size_t)ncap * sizeof(*grown));
-                if (!grown) {
+                const char **grown_heads =
+                    (const char **)cbm_arena_alloc(arena, (size_t)ncap * sizeof(*grown_heads));
+                if (!grown || !grown_heads) {
                     break;
                 }
                 if (count) {
                     memcpy(grown, names, (size_t)count * sizeof(*grown));
+                    memcpy(grown_heads, heads, (size_t)count * sizeof(*grown_heads));
                 }
                 names = grown;
+                heads = grown_heads;
                 cap = ncap;
             }
-            names[count++] = text;
+            names[count] = text;
+            heads[count] = head;
+            any_head = any_head || head;
+            count++;
         }
         if (!skip && ts_tree_cursor_goto_first_child(&cur)) {
             continue;
@@ -3756,6 +3871,31 @@ int cbm_kotlin_qualified_names(CBMArena *arena, const char *source, TSTree *tree
         }
     }
     ts_tree_cursor_delete(&cur);
+    /* kotlinc looks the head of `a.b.X` up as a value before it looks it up
+     * as a package: an expression chain is a package spelling only when its
+     * head is no value the file declares or imports, nor a top-level property
+     * of the file's package. A value the index cannot see (a library's, a
+     * star import's, a supertype's property of another file) is assumed
+     * absent. */
+    if (any_head) {
+        CBMHashTable *values = cbm_ht_create(64);
+        if (values) {
+            kt_value_names(arena, source, tree, values);
+        }
+        int kept = 0;
+        for (int i = 0; i < count; i++) {
+            const char *h = heads[i];
+            /* Without the set (out of memory) every chain is dropped: a chain
+             * kept wrongly is the edge this guards against. */
+            if (h &&
+                (!values || cbm_ht_get(values, h) || (package_value && package_value(ud, h)))) {
+                continue;
+            }
+            names[kept++] = names[i];
+        }
+        count = kept;
+        cbm_ht_free(values); /* NULL-safe */
+    }
     *out = names;
     return count;
 }

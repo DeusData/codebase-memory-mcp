@@ -1362,6 +1362,151 @@ static int kts_check_nested_beats_import(KtsIndex *ix) {
 
 KTS_FILES_ROUTES(nested_beats_import, KTS_NESTED_FILES, kts_check_nested_beats_import)
 
+/* ── A chain whose head is a value is no package spelling ────────────────── */
+
+/* Exactly one CALLS edge for (caller, leaf): to `want`, by `strategy`. */
+static int kts_expect_edge_by(KtsIndex *ix, const char *caller, const char *leaf, const char *want,
+                              const char *strategy) {
+    char got[4096];
+    int n = kts_targets(ix, caller, leaf, got, sizeof(got));
+    char line[1024];
+    snprintf(line, sizeof(line), "%s|%s\n", want, strategy);
+    if (n == 1 && strcmp(got, line) == 0) {
+        return 1;
+    }
+    printf("\n  %s -> %s: want one edge %s, have %d:\n%s", caller, leaf, line, n, got);
+    return 0;
+}
+
+/* The project has a package a.b (class Q8) and a package it.b (class Q9); the
+ * library lib8 (not indexed) has Q8 and Q9 as well. Each file star-imports
+ * lib8 and writes a chain `a.b` or `it.b` whose head is a value: a parameter
+ * (r8), a local (r8l), a property of the enclosing class (r8p), a top-level
+ * property of the package declared in another file (r8t), an explicitly
+ * imported property (r8i), a lambda's implicit `it` (r8it). kotlinc 2.2.20
+ * (compiled with a main and run): every one binds the library's class
+ * (lib8.Q8.go8, lib8.Q9.go9), as s8, which writes no chain, does; t8, whose
+ * head `a` is no value, spells the package and prints a.b.Q8.go8. */
+static const KtsFile KTS_VALUE_HEAD_FILES[] = {
+    {"src/main/kotlin/a/b/Q8.kt",
+     "package a.b\n"
+     "\n"
+     "class Q8 {\n"
+     "    fun go8(): String = \"a.b.Q8.go8\"\n"
+     "}\n"},
+    {"src/main/kotlin/u8/U8.kt",
+     "package u8\n"
+     "\n"
+     "import lib8.*\n"
+     "\n"
+     "class Box8 {\n"
+     "    val b: Int = 1\n"
+     "}\n"
+     "\n"
+     "fun r8(a: Box8): String {\n"
+     "    val n = a.b\n"
+     "    val q: Q8 = Q8()\n"
+     "    return q.go8() + n\n"
+     "}\n"},
+    {"src/main/kotlin/v8/V8.kt",
+     "package v8\n"
+     "\n"
+     "import lib8.*\n"
+     "\n"
+     "fun s8(): String {\n"
+     "    val q: Q8 = Q8()\n"
+     "    return q.go8()\n"
+     "}\n"},
+    {"src/main/kotlin/u8/U8l.kt",
+     "package u8\n"
+     "\n"
+     "import lib8.*\n"
+     "\n"
+     "fun r8l(): String {\n"
+     "    val a = Box8()\n"
+     "    val n = a.b\n"
+     "    val q: Q8 = Q8()\n"
+     "    return q.go8() + n\n"
+     "}\n"},
+    {"src/main/kotlin/u8/U8p.kt",
+     "package u8\n"
+     "\n"
+     "import lib8.*\n"
+     "\n"
+     "class Holder8 {\n"
+     "    val a: Box8 = Box8()\n"
+     "\n"
+     "    fun r8p(): String {\n"
+     "        val n = a.b\n"
+     "        val q: Q8 = Q8()\n"
+     "        return q.go8() + n\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/kotlin/u8/U8v.kt",
+     "package u8\n"
+     "\n"
+     "val a: Box8 = Box8()\n"},
+    {"src/main/kotlin/u8/U8t.kt",
+     "package u8\n"
+     "\n"
+     "import lib8.*\n"
+     "\n"
+     "fun r8t(): String {\n"
+     "    val n = a.b\n"
+     "    val q: Q8 = Q8()\n"
+     "    return q.go8() + n\n"
+     "}\n"},
+    {"src/main/kotlin/u8i/U8i.kt",
+     "package u8i\n"
+     "\n"
+     "import lib8.*\n"
+     "import u8.a\n"
+     "\n"
+     "fun r8i(): String {\n"
+     "    val n = a.b\n"
+     "    val q: Q8 = Q8()\n"
+     "    return q.go8() + n\n"
+     "}\n"},
+    {"src/main/kotlin/it/b/Q9.kt",
+     "package it.b\n"
+     "\n"
+     "class Q9 {\n"
+     "    fun go9(): String = \"it.b.Q9.go9\"\n"
+     "}\n"},
+    {"src/main/kotlin/u8/U8it.kt",
+     "package u8\n"
+     "\n"
+     "import lib8.*\n"
+     "\n"
+     "fun r8it(): String {\n"
+     "    var n = 0\n"
+     "    listOf(Box8()).forEach { n += it.b }\n"
+     "    val q: Q9 = Q9()\n"
+     "    return q.go9() + n\n"
+     "}\n"},
+    {"src/main/kotlin/w8/W8.kt",
+     "package w8\n"
+     "\n"
+     "fun t8(): String = a.b.Q8().go8()\n"},
+};
+
+/* A value-headed chain widens no view, so the engine abstains and the edge of
+ * the name resolution stands alone, as on main (unique_name to the project's
+ * class of that name: the library's class is not indexed). Where the chain
+ * spells the package (t8), the engine answers. */
+static int kts_check_value_head(KtsIndex *ix) {
+    static const char *const callers[] = {"r8", "s8", "r8l", "r8p", "r8t", "r8i"};
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        ok &= kts_expect_edge_by(ix, callers[i], "go8", "a.b.Q8.Q8.go8", "unique_name");
+    }
+    ok &= kts_expect_edge_by(ix, "r8it", "go9", "it.b.Q9.Q9.go9", "unique_name");
+    ok &= kts_expect_engine(ix, "t8", "go8", "a.b.Q8.Q8.go8");
+    return ok;
+}
+
+KTS_FILES_ROUTES(value_head_chain, KTS_VALUE_HEAD_FILES, kts_check_value_head)
+
 /* ── Incremental edits that declare no new name, on the closure repair ── */
 
 /* An explicit import of java.util.zip.CRC32 added to Own13.kt beside the own
@@ -1443,4 +1588,6 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_flattened_twins_parallel);
     RUN_TEST(kotlin_type_scope_nested_beats_import_sequential);
     RUN_TEST(kotlin_type_scope_nested_beats_import_parallel);
+    RUN_TEST(kotlin_type_scope_value_head_chain_sequential);
+    RUN_TEST(kotlin_type_scope_value_head_chain_parallel);
 }

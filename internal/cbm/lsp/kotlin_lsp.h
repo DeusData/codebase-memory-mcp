@@ -256,8 +256,15 @@ void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source,
  * source order, duplicates kept. A fully qualified name needs no import, so a
  * file sees its target as it sees an import's: the cross run's view and its
  * per-file filter read these as imported names (they bind no simple name).
- * One walk of the tree. Returns the count; *out (in `arena`) the texts. */
+ * kotlinc looks a chain's head up as a value before it looks it up as a
+ * package, so an expression chain whose head is a value is left out: a value
+ * the file declares or imports, a lambda's implicit `it`, or a top-level
+ * property of the file's package (`package_value(ud, name)`, NULL for none).
+ * Two walks of the tree at most. Returns the count; *out (in `arena`) the
+ * texts. */
+typedef bool (*CBMKotlinPackageValue)(const void *ud, const char *name);
 int cbm_kotlin_qualified_names(CBMArena *arena, const char *source, TSTree *tree,
+                               CBMKotlinPackageValue package_value, const void *ud,
                                const char ***out);
 
 /* A Kotlin file's tree, as the cross run parses one when none is cached (the

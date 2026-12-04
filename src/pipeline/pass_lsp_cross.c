@@ -4300,6 +4300,12 @@ void cbm_pxc_dispatch_file(CBMLanguage lang, CBMFileResult *result, const char *
 
 static int pxc_kotlin_qualified_entries(const CBMModuleDefIndex *idx, const char **names, int n,
                                         CBMArena *scratch);
+static const char *pxc_namespace_index_key(const char *namespace_name);
+typedef struct {
+    const CBMModuleDefIndex *idx;
+    const char *package_key;
+} pxc_kt_package_values_t;
+static bool pxc_kt_package_value(const void *ud, const char *name);
 
 void cbm_pxc_dispatch_file_with_php_bindings(
     CBMLanguage lang, CBMFileResult *result, const char *source, int source_len, const char *rel,
@@ -4352,8 +4358,11 @@ void cbm_pxc_dispatch_file_with_php_bindings(
         }
         f.qualified_count = 0;
         if (f.tree) {
-            f.qualified_count =
-                cbm_kotlin_qualified_names(&qualified_arena, source, f.tree, &f.qualified);
+            pxc_kt_package_values_t values;
+            values.idx = module_def_index;
+            values.package_key = pxc_namespace_index_key(result->namespace_name);
+            f.qualified_count = cbm_kotlin_qualified_names(
+                &qualified_arena, source, f.tree, pxc_kt_package_value, &values, &f.qualified);
         }
         f.qualified_count = pxc_kotlin_qualified_entries(module_def_index, f.qualified,
                                                          f.qualified_count, &qualified_arena);
@@ -4717,6 +4726,11 @@ struct CBMModuleDefIndex {
      * (pxc_kt_reach_of). */
     cbm_mutex_t kt_reach_lock;
     pxc_entry_map_t kt_reach;
+    /* Kotlin's top-level properties, as "<package key>\x1f<name>" (a
+     * qualified chain's head that is one is no package spelling); the keys
+     * live in kt_top_value_keys. */
+    CBMHashTable *kt_top_values;
+    char *kt_top_value_keys;
 };
 
 static size_t pxc_entry_slot(uintptr_t key, size_t cap) {
@@ -5011,6 +5025,65 @@ static bool pxc_mark_import_defs(const CBMModuleDefIndex *idx, bool *selected,
     return true;
 }
 
+/* A Kotlin top-level property: a Variable with no owner. */
+static bool pxc_kt_top_value(const CBMLSPDef *d) {
+    return d->lang == CBM_LANG_KOTLIN && d->label && strcmp(d->label, "Variable") == 0 &&
+           !d->receiver_type && d->short_name && d->short_name[0];
+}
+
+/* idx->kt_top_values from the definitions: one pass to size the keys, one to
+ * write them (all in one block). Out of memory leaves it NULL (no property
+ * known: a chain is then kept as before). */
+static void pxc_kt_index_top_values(CBMModuleDefIndex *idx, const CBMLSPDef *all_defs,
+                                    int def_count) {
+    size_t bytes = 0;
+    int n = 0;
+    for (int i = 0; i < def_count; i++) {
+        if (pxc_kt_top_value(&all_defs[i])) {
+            bytes += strlen(pxc_namespace_index_key(all_defs[i].namespace_name)) +
+                     strlen(all_defs[i].short_name) + 2;
+            n++;
+        }
+    }
+    if (n == 0) {
+        return;
+    }
+    char *keys = (char *)malloc(bytes);
+    CBMHashTable *ht = keys ? cbm_ht_create((uint32_t)n * 2) : NULL;
+    if (!ht) {
+        free(keys);
+        return;
+    }
+    char *at = keys;
+    for (int i = 0; i < def_count; i++) {
+        const CBMLSPDef *d = &all_defs[i];
+        if (!pxc_kt_top_value(d)) {
+            continue;
+        }
+        int w = snprintf(at, (size_t)(keys + bytes - at), "%s\x1f%s",
+                         pxc_namespace_index_key(d->namespace_name), d->short_name);
+        if (w < 0 || (size_t)w >= (size_t)(keys + bytes - at)) {
+            break; /* cannot happen: the first pass sized every key */
+        }
+        cbm_ht_set(ht, at, at);
+        at += w + 1;
+    }
+    idx->kt_top_values = ht;
+    idx->kt_top_value_keys = keys;
+}
+
+/* CBMKotlinPackageValue: whether the package (a key of namespace_ht) declares
+ * a top-level property `name`. */
+static bool pxc_kt_package_value(const void *ud, const char *name) {
+    const pxc_kt_package_values_t *p = (const pxc_kt_package_values_t *)ud;
+    if (!p || !p->idx || !p->idx->kt_top_values || !name) {
+        return false;
+    }
+    char key[CBM_SZ_1K];
+    int n = snprintf(key, sizeof(key), "%s\x1f%s", p->package_key, name);
+    return n > 0 && (size_t)n < sizeof(key) && cbm_ht_get(p->idx->kt_top_values, key) != NULL;
+}
+
 CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_count) {
     if (!all_defs || def_count <= 0) {
         return NULL;
@@ -5048,6 +5121,7 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
     idx->namespace_ht = namespace_ht;
     cbm_mutex_init(&idx->kt_reach_lock);
     idx->def_count = def_count;
+    pxc_kt_index_top_values(idx, all_defs, def_count);
     return idx;
 }
 
@@ -5090,6 +5164,8 @@ void cbm_pxc_free_module_def_index(CBMModuleDefIndex *idx) {
     }
     pxc_kt_reach_free(idx);
     cbm_mutex_destroy(&idx->kt_reach_lock);
+    cbm_ht_free(idx->kt_top_values); /* NULL-safe */
+    free(idx->kt_top_value_keys);
     free(idx);
 }
 
