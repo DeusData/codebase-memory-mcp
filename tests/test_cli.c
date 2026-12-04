@@ -1,4 +1,4 @@
-﻿/*
+/*
  * test_cli.c — Tests for CLI subcommands: install, uninstall, update, version.
  *
  * Port of Go test files:
