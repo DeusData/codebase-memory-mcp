@@ -81,6 +81,10 @@ typedef struct {
     int fun_count;
     const KtCrossOwnerFields *fields;
     int field_count;
+    /* Each type row also under its module's key and its package's key
+     * (kt_index_type_rows; NULL: not indexed, the lookups scan the rows). */
+    const struct KtTypeAt *type_at;
+    int type_at_count;
 } KtCrossShared;
 #include <ctype.h>
 #include <stdarg.h>
@@ -1092,23 +1096,178 @@ static int kt_names_first(const KtCrossName *rows, int count, const char *name) 
     return lo;
 }
 
+/* One type row under one key: "M\x1f<module>\x1f<name>" or
+ * "P\x1f<package key>\x1f<name>" (KtCrossShared.type_at, sorted by key, then
+ * by row). */
+enum { KT_TYPE_KEY_MAX = 1024 }; /* the longest "<kind>\x1f<key>\x1f<name>" looked up */
+
+typedef struct KtTypeAt {
+    const char *key;
+    int row;
+} KtTypeAt;
+
+static int kt_type_at_cmp(const void *a, const void *b) {
+    const KtTypeAt *x = (const KtTypeAt *)a;
+    const KtTypeAt *y = (const KtTypeAt *)b;
+    int c = strcmp(x->key, y->key);
+    return c ? c : (x->row > y->row) - (x->row < y->row);
+}
+
+/* The package key a module's definitions are admitted under: the namespace of
+ * the module's first JVM definition (the pipeline's view reads a module's
+ * package from its first definition), spelled as the pipeline keys packages
+ * (pass_lsp_cross.c pxc_namespace_index_key: the default package's key). */
+static const char *kt_package_key(const char *namespace_name) {
+    return namespace_name && namespace_name[0] ? namespace_name
+                                               : "\x1f"
+                                                 "cbm-jvm-default-package";
+}
+
+/* Each type row also under its module's key and its package's key, in the
+ * registry's arena. Not built (the lookups then scan the name's rows) when
+ * memory runs out or a row has no module (such a row is visible to every
+ * file, and no key admits it). */
+static void kt_index_type_rows(CBMArena *arena, KtCrossShared *s, const CBMLSPDef *jvm,
+                               int jvm_count) {
+    if (s->type_count <= 0) {
+        return;
+    }
+    for (int r = 0; r < s->type_count; r++) {
+        if (!s->types[r].module) {
+            return;
+        }
+    }
+    CBMHashTable *module_ns = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 64);
+    KtTypeAt *at = (KtTypeAt *)cbm_arena_alloc(arena, (size_t)s->type_count * 2 * sizeof(*at));
+    bool ok = module_ns && at;
+    for (int i = 0; ok && i < jvm_count; i++) {
+        const char *m = jvm[i].def_module_qn;
+        if (m && !cbm_ht_get(module_ns, m)) {
+            cbm_ht_set(module_ns, m, (void *)kt_package_key(jvm[i].namespace_name));
+            ok = cbm_ht_get(module_ns, m) != NULL;
+        }
+    }
+    int n = 0;
+    for (int r = 0; ok && r < s->type_count; r++) {
+        const KtCrossName *row = &s->types[r];
+        const char *pkg = (const char *)cbm_ht_get(module_ns, row->module);
+        char *mk = cbm_arena_sprintf(arena, "M\x1f%s\x1f%s", row->module, row->name);
+        char *pk = pkg ? cbm_arena_sprintf(arena, "P\x1f%s\x1f%s", pkg, row->name) : NULL;
+        ok = mk && pkg && pk;
+        if (ok) {
+            at[n++] = (KtTypeAt){mk, r};
+            at[n++] = (KtTypeAt){pk, r};
+        }
+    }
+    cbm_ht_free(module_ns);
+    if (!ok) {
+        return;
+    }
+    qsort(at, (size_t)n, sizeof(*at), kt_type_at_cmp);
+    s->type_at = at;
+    s->type_at_count = n;
+}
+
+/* The first entry of `key` in type_at, or type_at_count. */
+static int kt_type_at_first(const KtCrossShared *s, const char *key) {
+    int lo = 0;
+    int hi = s->type_at_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        CBM_LSP_WORK(1);
+        if (strcmp(s->type_at[mid].key, key) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+typedef struct {
+    const KtCrossShared *s;
+    const char *name;
+    const char *only;
+    bool many;
+} KtUniqueWalk;
+
+/* CBMRegistryVisibility.each_admitted's callback: the rows of the name under
+ * one admitted key. */
+static void kt_unique_visit(void *arg, const char *key, bool package) {
+    KtUniqueWalk *u = (KtUniqueWalk *)arg;
+    if (u->many) {
+        return;
+    }
+    char buf[KT_TYPE_KEY_MAX];
+    int n = snprintf(buf, sizeof(buf), "%c\x1f%s\x1f%s", package ? 'P' : 'M', key, u->name);
+    if (n <= 0 || (size_t)n >= sizeof(buf)) {
+        u->many = true; /* a key too long to look up: no unique answer */
+        return;
+    }
+    for (int i = kt_type_at_first(u->s, buf);
+         i < u->s->type_at_count && strcmp(u->s->type_at[i].key, buf) == 0; i++) {
+        CBM_LSP_WORK(1);
+        const char *qn = u->s->types[u->s->type_at[i].row].qn;
+        if (!u->only) {
+            u->only = qn;
+        } else if (strcmp(u->only, qn) != 0) {
+            u->many = true;
+            return;
+        }
+    }
+}
+
 /* The one QN the file sees under a short type name: what the per-file run's
  * table (cross_type_short) held for the file's defs, with "" (two QNs) as
- * NULL. */
-static const char *kt_shared_unique_type(const KotlinLSPContext *ctx, const char *name) {
+ * NULL. The visible rows are found from the smaller side: the name's rows,
+ * each tested by the file's view, or the keys the view admits wholesale
+ * (CBMRegistryVisibility.each_admitted), each looked up with the name. A row
+ * is visible exactly when its module or its module's package is admitted, so
+ * both sides give the same set, and the answer depends on that set only. The
+ * answer is kept per file and name (ctx->unique_memo, at most one entry per
+ * name the file looks up). */
+static const char *kt_shared_unique_type(KotlinLSPContext *ctx, const char *name) {
     const KtCrossShared *s = (const KtCrossShared *)ctx->cross_shared;
-    const char *only = NULL;
-    for (int i = kt_names_first(s->types, s->type_count, name);
-         i < s->type_count && strcmp(s->types[i].name, name) == 0; i++) {
+    if (!ctx->unique_memo) {
+        ctx->unique_memo = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 32);
+    }
+    if (ctx->unique_memo) {
         CBM_LSP_WORK(1);
-        if (!kt_shared_visible(ctx, s->types[i].module)) {
-            continue;
+        const char *hit = (const char *)cbm_ht_get((CBMHashTable *)ctx->unique_memo, name);
+        if (hit) {
+            return hit[0] ? hit : NULL;
         }
-        if (!only) {
-            only = s->types[i].qn;
-        } else if (strcmp(only, s->types[i].qn) != 0) {
-            return NULL;
+    }
+    int first = kt_names_first(s->types, s->type_count, name);
+    int rows = 0;
+    while (first + rows < s->type_count && strcmp(s->types[first + rows].name, name) == 0) {
+        rows++;
+    }
+    const CBMRegistryVisibility *vis = ctx->registry ? ctx->registry->visibility : NULL;
+    bool by_view = vis && vis->visible && vis->each_admitted && s->type_at &&
+                   vis->each_admitted(vis->ud, NULL, NULL) < (size_t)rows;
+    const char *only = NULL;
+    if (by_view) {
+        KtUniqueWalk u = {.s = s, .name = name, .only = NULL, .many = false};
+        (void)vis->each_admitted(vis->ud, kt_unique_visit, &u);
+        only = u.many ? NULL : u.only;
+    } else {
+        for (int i = first; i < first + rows; i++) {
+            CBM_LSP_WORK(1);
+            if (!kt_shared_visible(ctx, s->types[i].module)) {
+                continue;
+            }
+            if (!only) {
+                only = s->types[i].qn;
+            } else if (strcmp(only, s->types[i].qn) != 0) {
+                only = NULL;
+                break;
+            }
         }
+    }
+    char *key = ctx->unique_memo ? cbm_arena_strdup(ctx->arena, name) : NULL;
+    if (key) {
+        cbm_ht_set((CBMHashTable *)ctx->unique_memo, key, (void *)(only ? only : ""));
     }
     return only;
 }
@@ -5910,6 +6069,7 @@ void cbm_run_kotlin_lsp(CBMArena *arena, CBMFileResult *result, const char *sour
 
     kotlin_lsp_process_file(&ctx, use_root);
     cbm_jvm_member_walk_done(&ctx.member_walk);
+    cbm_ht_free((CBMHashTable *)ctx.unique_memo); /* NULL-safe */
     cbm_arena_destroy(&index_arena);
 
     /* Inject kotlin.Any universal-method nodes (toString/equals/hashCode) so the
@@ -6356,6 +6516,7 @@ void cbm_run_kotlin_lsp_cross(CBMArena *arena, const char *source, int source_le
 
     kotlin_lsp_process_file(&ctx, root);
     cbm_jvm_member_walk_done(&ctx.member_walk);
+    cbm_ht_free((CBMHashTable *)ctx.unique_memo); /* NULL-safe */
     cbm_arena_destroy(&idx_arena);
     cbm_ht_free(type_short);
     cbm_ht_free(cross_field_map);
@@ -6464,6 +6625,7 @@ CBMTypeRegistry *cbm_kotlin_build_cross_registry(CBMArena *arena, CBMLSPDef *def
     }
     s->types = types;
     s->type_count = types ? ti : 0;
+    kt_index_type_rows(arena, s, jvm, jvm_count);
 
     /* Top-level functions of the registry (the sole-definer candidates). */
     int nf = 0;
@@ -6594,6 +6756,7 @@ void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source,
 
     kotlin_lsp_process_file(&ctx, root);
     cbm_jvm_member_walk_done(&ctx.member_walk);
+    cbm_ht_free((CBMHashTable *)ctx.unique_memo); /* NULL-safe */
     /* The file's own registrations are its per-file registry work (the
      * complexity gate sums them, as for the other shared-registry engines). */
     cbm_pxc_count_perfile_defs((uint64_t)overlay.type_count + (uint64_t)overlay.func_count);

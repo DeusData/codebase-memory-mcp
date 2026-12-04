@@ -20,6 +20,7 @@
 #include "cbm.h"
 #include "pipeline/pass_lsp_cross.h"
 #include "pipeline/pipeline.h"
+#include "lsp/lsp_work.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -122,6 +123,33 @@ static int kts_hub_sig(const char *root, int n) {
         snprintf(body, sizeof(body),
                  "package a%d\n\nimport b.H%d\n\nclass U%d {\n    fun use(): H%d = H%d()\n}\n", j, j,
                  j, j, j);
+        if (th_write_file(path, body) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* n packages s<j>, each with a nested class State, and n files u<j> that
+ * star-import a library package and write the library's State (no project
+ * type answers it; kotlinc binds lib4.State). */
+static int kts_states(const char *root, int n) {
+    char path[1200];
+    char body[512];
+    for (int j = 0; j < n; j++) {
+        snprintf(path, sizeof(path), "%s/src/main/kotlin/s%d/Screen%d.kt", root, j, j);
+        snprintf(body, sizeof(body),
+                 "package s%d\n\nclass Screen%d {\n    class State {\n"
+                 "        fun x(): Int = %d\n    }\n}\n",
+                 j, j, j);
+        if (th_write_file(path, body) != 0) {
+            return -1;
+        }
+        snprintf(path, sizeof(path), "%s/src/main/kotlin/u%d/Use%d.kt", root, j, j);
+        snprintf(body, sizeof(body),
+                 "package u%d\n\nimport lib4.*\n\nfun use%d(): Int {\n    val s: State = State()\n"
+                 "    return s.x()\n}\n",
+                 j, j);
         if (th_write_file(path, body) != 0) {
             return -1;
         }
@@ -262,6 +290,53 @@ static int kts_linear(const char *what, KtsCorpus build, const char *workers) {
     return (double)w4 <= (double)w1 * 4.0 * 1.25 && (double)w16 <= (double)w1 * 16.0 * 1.25;
 }
 
+/* The engine's counted work (CBM_LSP_WORK, every name comparison of the
+ * resolver primitives) for a fresh index of size n on the single-threaded
+ * route, where the cross pass runs on this thread and the counter is this
+ * thread's. Returns 0 on any failure. */
+static uint64_t kts_engine_work(KtsCorpus build, int n) {
+    char root[512];
+    snprintf(root, sizeof(root), "%s/cbm_kts_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(root)) {
+        return 0;
+    }
+    uint64_t work = 0;
+    char *saved = getenv("CBM_INDEX_SINGLE_THREAD") ? strdup(getenv("CBM_INDEX_SINGLE_THREAD")) : NULL;
+    if (build(root, n) == 0 && cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1) == 0) {
+        char db[700];
+        snprintf(db, sizeof(db), "%s/kts.db", root);
+        (void)cbm_lsp_work_take();
+        cbm_pipeline_t *p = cbm_pipeline_new(root, db, CBM_MODE_FULL);
+        if (p) {
+            if (cbm_pipeline_run(p) == 0) {
+                work = cbm_lsp_work_take();
+            }
+            cbm_pipeline_free(p);
+        }
+    }
+    if (saved) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved, 1);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    free(saved);
+    th_rmtree(root);
+    return work;
+}
+
+/* As kts_linear, for the engine's counted work. */
+static int kts_engine_linear(const char *what, KtsCorpus build) {
+    uint64_t w1 = kts_engine_work(build, 60);
+    uint64_t w4 = kts_engine_work(build, 240);
+    uint64_t w16 = kts_engine_work(build, 960);
+    printf("\n  %s, one thread, n 60/240/960: engine work %llu / %llu / %llu\n", what,
+           (unsigned long long)w1, (unsigned long long)w4, (unsigned long long)w16);
+    if (w1 == 0) {
+        return 0;
+    }
+    return (double)w4 <= (double)w1 * 4.0 * 1.25 && (double)w16 <= (double)w1 * 16.0 * 1.25;
+}
+
 /* The shapes whose signatures name project types: each file's identities seed
  * the reach of its view, so these see the reach walks the plain shapes above
  * cannot. */
@@ -324,6 +399,13 @@ TEST(kotlin_growth_interleaving_reach) {
     }
     PASS();
 }
+/* A library State from a star import beside n project packages that each
+ * declare a nested State: the engine's work per file must not grow with n. */
+TEST(kotlin_growth_library_state_beside_n_states) {
+    ASSERT_TRUE(kts_engine_linear("n files writing a library State beside n nested States", kts_states));
+    PASS();
+}
+
 TEST(kotlin_growth_same_package_sequential) {
     ASSERT_TRUE(kts_linear("one package of n files", kts_same_package, "1"));
     PASS();
@@ -356,4 +438,5 @@ SUITE(kotlin_growth) {
     RUN_TEST(kotlin_growth_chain_signatures_sequential);
     RUN_TEST(kotlin_growth_chain_signatures_parallel);
     RUN_TEST(kotlin_growth_interleaving_reach);
+    RUN_TEST(kotlin_growth_library_state_beside_n_states);
 }

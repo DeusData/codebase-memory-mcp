@@ -108,6 +108,13 @@ typedef struct {
 typedef struct CBMRegistryVisibility {
     bool (*visible)(const void *ud, const char *origin_module);
     const void *ud;
+    /* Optional, for an index keyed by where a definition comes from: calls
+     * fn(arg, key, package) for every key the view admits wholesale (a file
+     * module, or a package key when `package`) and returns how many; with fn
+     * NULL it only counts. An entry is visible exactly when its module or
+     * that module's package is one of these keys. NULL: no such keys. */
+    size_t (*each_admitted)(const void *ud, void (*fn)(void *arg, const char *key, bool package),
+                            void *arg);
 } CBMRegistryVisibility;
 
 /* One entry of a type's ancestry (16 bytes). type_qn is the registered type's

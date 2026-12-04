@@ -4755,6 +4755,12 @@ struct CBMModuleDefIndex {
     pxc_kt_group_t *kt_groups;
     int32_t *kt_iv;
     int kt_iv_count;
+    /* The entries by group (kt_member_off[g] .. kt_member_off[g + 1]): each
+     * one's key (a file module, or a package key) for the views'
+     * each_admitted. */
+    int32_t *kt_member_off;
+    const char **kt_member_key;
+    bool *kt_member_pkg;
     /* Kotlin's top-level properties, as "<package key>\x1f<name>" (a
      * qualified chain's head that is one is no package spelling); the keys
      * live in kt_top_value_keys (CBM_MEM_CLASS_RESOLVE). kt_top_values_partial:
@@ -4846,6 +4852,12 @@ static void pxc_kt_reach_free(CBMModuleDefIndex *idx) {
     idx->kt_groups = NULL;
     cbm_free(CBM_MEM_CLASS_RESOLVE, idx->kt_iv);
     idx->kt_iv = NULL;
+    cbm_free(CBM_MEM_CLASS_RESOLVE, idx->kt_member_off);
+    idx->kt_member_off = NULL;
+    cbm_free(CBM_MEM_CLASS_RESOLVE, (void *)idx->kt_member_key);
+    idx->kt_member_key = NULL;
+    cbm_free(CBM_MEM_CLASS_RESOLVE, idx->kt_member_pkg);
+    idx->kt_member_pkg = NULL;
 }
 
 /* cbm_ht_foreach callback: free each pxc_module_entry_t. */
@@ -5546,6 +5558,7 @@ static int pxc_kt_iv_cmp(const void *a, const void *b) {
 static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_defs) {
     pxc_kt_entry_list_t ents = {0};
     cbm_ht_foreach(idx->ht, pxc_kt_collect_entry, &ents);
+    int n_modules = ents.count; /* the module entries come first */
     if (idx->namespace_ht) {
         cbm_ht_foreach(idx->namespace_ht, pxc_kt_collect_entry, &ents);
     }
@@ -5731,6 +5744,29 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
         ok = pxc_entry_map_put(&idx->kt_group, ents.items[i], (void *)(uintptr_t)(comp[i] + 1),
                                true);
     }
+    /* The keys of the entries, by group (a counting sort; `mark` is free). */
+    if (ok) {
+        idx->kt_member_off =
+            (int32_t *)cbm_calloc(CBM_MEM_CLASS_RESOLVE, (size_t)(groups + 1) * sizeof(int32_t));
+        idx->kt_member_key =
+            (const char **)cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)n * sizeof(char *));
+        idx->kt_member_pkg = (bool *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)n * sizeof(bool));
+        ok = idx->kt_member_off && idx->kt_member_key && idx->kt_member_pkg;
+    }
+    for (int i = 0; ok && i < n; i++) {
+        idx->kt_member_off[comp[i] + 1]++;
+    }
+    for (int g = 0; ok && g < groups; g++) {
+        idx->kt_member_off[g + 1] += idx->kt_member_off[g];
+        mark[g] = idx->kt_member_off[g];
+    }
+    for (int i = 0; ok && i < n; i++) {
+        const CBMLSPDef *d0 = &all_defs[ents.items[i]->indices[0]];
+        int at = mark[comp[i]]++;
+        idx->kt_member_pkg[at] = i >= n_modules;
+        idx->kt_member_key[at] =
+            i >= n_modules ? pxc_namespace_index_key(d0->namespace_name) : d0->def_module_qn;
+    }
     if (!ok) {
         pxc_entry_map_free(&idx->kt_group);
         cbm_free(CBM_MEM_CLASS_RESOLVE, idx->kt_groups);
@@ -5738,6 +5774,12 @@ static void pxc_kt_groups_build(CBMModuleDefIndex *idx, const CBMLSPDef *all_def
         cbm_free(CBM_MEM_CLASS_RESOLVE, idx->kt_iv);
         idx->kt_iv = NULL;
         idx->kt_iv_count = 0;
+        cbm_free(CBM_MEM_CLASS_RESOLVE, idx->kt_member_off);
+        idx->kt_member_off = NULL;
+        cbm_free(CBM_MEM_CLASS_RESOLVE, (void *)idx->kt_member_key);
+        idx->kt_member_key = NULL;
+        cbm_free(CBM_MEM_CLASS_RESOLVE, idx->kt_member_pkg);
+        idx->kt_member_pkg = NULL;
     }
     pxc_entry_map_free(&ids);
     cbm_free(CBM_MEM_CLASS_RESOLVE, (void *)ents.items);
@@ -5912,10 +5954,58 @@ static bool pxc_kt_view_visible(const void *ud, const char *module) {
     return false;
 }
 
+/* One entry the view admits by itself (own, package, an import entry): its
+ * key, read from its first definition as the index keyed it. */
+static void pxc_kt_admit_entry(const pxc_kt_view_t *v, const pxc_module_entry_t *e,
+                               void (*fn)(void *, const char *, bool), void *arg, size_t *count) {
+    if (!e || e->count <= 0) {
+        return;
+    }
+    const CBMLSPDef *d0 = &v->all_defs[e->indices[0]];
+    bool package = (const pxc_module_entry_t *)cbm_ht_get(v->idx->ht, d0->def_module_qn) != e;
+    (*count)++;
+    if (fn) {
+        fn(arg, package ? pxc_namespace_index_key(d0->namespace_name) : d0->def_module_qn, package);
+    }
+}
+
+/* CBMRegistryVisibility.each_admitted: the keys pxc_kt_view_visible admits
+ * wholesale (own module, package, import entries, every entry the reach
+ * lists hold), counted without fn from the groups' member offsets. */
+static size_t pxc_kt_view_each_admitted(const void *ud,
+                                        void (*fn)(void *arg, const char *key, bool package),
+                                        void *arg) {
+    const pxc_kt_view_t *v = (const pxc_kt_view_t *)ud;
+    const CBMModuleDefIndex *idx = v->idx;
+    size_t count = 0;
+    pxc_kt_admit_entry(v, v->own, fn, arg, &count);
+    pxc_kt_admit_entry(v, v->package, fn, arg, &count);
+    for (int i = 0; i < v->import_count; i++) {
+        pxc_kt_admit_entry(v, v->imports[i], fn, arg, &count);
+    }
+    for (int i = 0; idx->kt_member_off && i < v->reach_count; i++) {
+        const pxc_kt_group_t *g = v->reach[i];
+        const int32_t *iv = idx->kt_iv + g->iv_off;
+        for (int q = 0; q < g->iv_count; q++) {
+            int lo = idx->kt_member_off[iv[2 * q]];
+            int hi = idx->kt_member_off[iv[2 * q + 1] + 1];
+            count += (size_t)(hi - lo);
+            for (int m = lo; fn && m < hi; m++) {
+                fn(arg, idx->kt_member_key[m], idx->kt_member_pkg[m]);
+            }
+        }
+    }
+    return count;
+}
+
 static bool pxc_kotlin_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     pxc_kt_view_t view;
     memset(&view, 0, sizeof(view));
-    CBMRegistryVisibility vis = {.visible = pxc_kt_view_visible, .ud = &view};
+    CBMRegistryVisibility vis;
+    memset(&vis, 0, sizeof(vis));
+    vis.visible = pxc_kt_view_visible;
+    vis.ud = &view;
+    vis.each_admitted = pxc_kt_view_each_admitted;
     const CBMRegistryVisibility *visp = NULL;
     const CBMModuleDefIndex *idx = f->module_def_index;
     pxc_entry_map_t seen;

@@ -174,6 +174,10 @@ typedef struct KotlinLSPContext {
     bool member_walk_ready;
     const struct CBMJavaProjectPackages *project_packages;
     CBMJvmMemberWalk member_walk;
+    /* kt_shared_unique_type's answers, per short name, for this file only
+     * (a CBMHashTable; at most one entry per name the file looks up),
+     * freed when its run ends. */
+    void *unique_memo;
 } KotlinLSPContext;
 
 /* Initialize a KotlinLSPContext for processing one file. */
