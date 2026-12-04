@@ -16379,6 +16379,27 @@ TEST(cli_hook_augment_copilot_posttooluse_noop_gate) {
     PASS();
 }
 
+TEST(cli_hook_augment_bash_long_words) {
+    char command[2048], out[256];
+    const int lengths[] = {254, 255, 256, 1024};
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        for (int escaped = 0; escaped < 2; escaped++) {
+            /* A long path must not prevent the following -e pattern being read. */
+            strcpy(command, "rg ");
+            memset(command + 3, 'a', lengths[i]);
+            size_t end = 3 + (size_t)lengths[i];
+            if (escaped) {
+                command[end++] = '\\';
+                command[end++] = 'b';
+            }
+            strcpy(command + end, " -e CreateStripeCheckout");
+            ASSERT_TRUE(cbm_hook_augment_parse_bash_pattern_for_testing(command, out, sizeof(out)));
+            ASSERT_STR_EQ(out, "CreateStripeCheckout");
+        }
+    }
+    PASS();
+}
+
 TEST(cli_hook_augment_bash_pattern_extractor) {
     char out[256];
 
@@ -22043,6 +22064,7 @@ SUITE(cli) {
     RUN_TEST(cli_hook_augment_copilot_posttooluse_search);
     RUN_TEST(cli_hook_augment_copilot_posttooluse_noop_gate);
     RUN_TEST(cli_hook_augment_drift_reminder_counts_searches);
+    RUN_TEST(cli_hook_augment_bash_long_words);
     RUN_TEST(cli_hook_augment_bash_pattern_extractor);
     RUN_TEST(cli_hook_augment_coverage_requests_machine_json);
     RUN_TEST(cli_hook_augment_lifecycle_output_contract);
