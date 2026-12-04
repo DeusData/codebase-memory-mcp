@@ -255,10 +255,8 @@ typedef struct {
     /* Opt-in ordering for callers that show only a handful of rows (#3062):
      * rank a jumpable definition (CBM_SQL_DEFINITION_LABELS) ahead of the
      * Variable/Module/Section/File rows a broad pattern also matches, then
-     * fall back to the stable (name, id) order. Applies only when the request
-     * carries filters (a bare listing keeps the plain name page); off by
-     * default, so every existing caller keeps the order and page it relies
-     * on. */
+     * use (name, id) within each tier, even without other filters. Off by
+     * default, so existing callers retain their plain name order. */
     bool prefer_definitions;
 } cbm_search_params_t;
 
