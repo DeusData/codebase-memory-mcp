@@ -3885,7 +3885,14 @@ static const pxc_engine_t pxc_engines[] = {
      .registry_lazy = true,
      .run_with_registry = pxc_rust_run_registry,
      .run_one = pxc_rust_run_defs,
-     .unfiltered_defs = true},
+     .unfiltered_defs = true,
+     /* Rust structs carry label "Struct" and emit one flat "Field" definition
+      * per member (parent_class = the owning struct's QN, return_type = the
+      * type as written). Folding them is what gives the Rust cross registry
+      * fields at all; without it every cross-file field access is untypable
+      * and its call falls to the textual name fallback (#2605). */
+     .field_source = PXC_FIELDS_DEFS,
+     .field_owner_label = "Struct"},
 };
 
 enum { PXC_ENGINE_COUNT = (int)(sizeof(pxc_engines) / sizeof(pxc_engines[0])) };

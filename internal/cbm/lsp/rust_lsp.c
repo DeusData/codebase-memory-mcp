@@ -468,6 +468,58 @@ static const char *rust_trait_name_index_lookup(const RustTraitNameIndex *index,
     return reg->types[type_index].qualified_name;
 }
 
+/* Canonical last-segment index over the registry's types, for the field fold.
+ * A field's type text is written inside the owner's module, so a bare name that
+ * module does not declare usually names exactly one project type. Built once
+ * per registry (each field lookup is then O(1), never a scan per field type);
+ * a spelling two different QNs share is ambiguous and resolves to nothing, so
+ * no name binds by accident. Unlike the trait index this keys on the last
+ * segment only: a field type is written as the bare name the module imports. */
+typedef struct {
+    CBMIdxMemo unique;    /* last QN segment -> type index */
+    CBMIdxMemo ambiguous; /* last QN segment -> 1 when two QNs share it */
+} RustTypeNameIndex;
+
+static void rust_type_name_index_build(RustTypeNameIndex *index, CBMArena *arena,
+                                       const CBMTypeRegistry *reg) {
+    memset(index, 0, sizeof(*index));
+    if (!arena || !reg) {
+        return;
+    }
+    for (int i = 0; i < reg->type_count; i++) {
+        const CBMRegisteredType *type = &reg->types[i];
+        if (!type->qualified_name) {
+            continue;
+        }
+        const char *dot = strrchr(type->qualified_name, '.');
+        const char *name = dot ? dot + 1 : type->qualified_name;
+        if (!name[0]) {
+            continue;
+        }
+        int32_t previous = cbm_idxmemo_get(&index->unique, name);
+        if (previous < 0) {
+            cbm_idxmemo_put_if_absent(&index->unique, arena, name, i);
+            continue;
+        }
+        const char *previous_qn = reg->types[previous].qualified_name;
+        if (previous_qn && strcmp(previous_qn, type->qualified_name) != 0) {
+            cbm_idxmemo_put_if_absent(&index->ambiguous, arena, name, 1);
+        }
+    }
+}
+
+static const char *rust_type_name_index_lookup(const RustTypeNameIndex *index,
+                                               const CBMTypeRegistry *reg, const char *name) {
+    if (!index || !reg || !name || !name[0] || cbm_idxmemo_get(&index->ambiguous, name) >= 0) {
+        return NULL;
+    }
+    int32_t type_index = cbm_idxmemo_get(&index->unique, name);
+    if (type_index < 0 || type_index >= reg->type_count) {
+        return NULL;
+    }
+    return reg->types[type_index].qualified_name;
+}
+
 static const char *rust_canonical_impl_trait(CBMArena *arena, const CBMTypeRegistry *reg,
                                              const RustTraitNameIndex *index, const char *raw_trait,
                                              const char *def_module_qn) {
@@ -6415,6 +6467,84 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena,
                     rust_registered_type_add_embedded(arena, rt, rf.impl_trait_qn);
                 }
             }
+        }
+    }
+
+    /* ── Materialize struct fields from the folded field_defs ───────────
+     * pxc_fold_struct_fields (pass_lsp_cross.c) composes "name:type" pairs
+     * from the extractor's flat "Field" CBMDefinitions into the owning
+     * "Struct" def's field_defs string. rust_populate_cross_registry copied
+     * that string but never read it, so the Tier-2 cross registry registered
+     * zero fields: every cross-file field access (`self.session` where
+     * SessionHost lives in another file) was untypable, pushing those method
+     * calls to the textual fallback's suffix bucket. Parse and attach them
+     * here, after every type is registered (the type loop ran first). The
+     * cross-module spellings are resolved through one last-segment index built
+     * here, so a field `session: Session` in spine_ffi/src/lib.rs names the
+     * registered Session of another module at O(1) per field. */
+    RustTypeNameIndex type_names;
+    rust_type_name_index_build(&type_names, arena, reg);
+    for (int i = 0; i < def_count; i++) {
+        CBMRustLSPDef *d = &defs[i];
+        if (!d->field_defs || !d->field_defs[0] || !d->qualified_name || d->is_rust_impl_relation) {
+            continue;
+        }
+        int32_t tix = cbm_idxmemo_get(&type_idx, d->qualified_name);
+        if (tix < 0 || reg->types[tix].field_names) {
+            continue; /* not a registered type, or fields already materialized */
+        }
+        const char *def_mod = d->def_module_qn ? d->def_module_qn : module_qn;
+        const char **names = NULL;
+        const CBMType **types = NULL;
+        int fc = 0;
+        const char *s = d->field_defs;
+        do {
+            const char *pipe = strchr(s, '|');
+            size_t seg_len = pipe ? (size_t)(pipe - s) : strlen(s);
+            char pair[512];
+            if (seg_len == 0 || seg_len >= sizeof(pair)) {
+                s = pipe ? pipe + 1 : NULL;
+                continue;
+            }
+            memcpy(pair, s, seg_len);
+            pair[seg_len] = '\0';
+            /* The name never contains ':' — split at the first ':'. */
+            char *colon = strchr(pair, ':');
+            if (colon && fc < 64) {
+                *colon = '\0';
+                const char *type_text = colon + 1;
+                const CBMType *ft = rust_parse_return_type_text(arena, type_text, def_mod);
+                if (ft && ft->kind == CBM_TYPE_NAMED &&
+                    !cbm_registry_lookup_type(reg, ft->data.named.qualified_name)) {
+                    /* The owner's module does not declare the type: a bare
+                     * cross-module spelling. The index keys on the last QN
+                     * segment, so a qualified text would never hit. */
+                    const char *qn_text = ft->data.named.qualified_name;
+                    const char *last_dot = qn_text ? strrchr(qn_text, '.') : NULL;
+                    const char *hit = rust_type_name_index_lookup(
+                        &type_names, reg, last_dot ? last_dot + 1 : qn_text);
+                    if (hit) {
+                        ft = cbm_type_named(arena, hit);
+                    }
+                }
+                if (fc == 0) {
+                    names = (const char **)cbm_arena_alloc(arena, 65 * sizeof(const char *));
+                    types = (const CBMType **)cbm_arena_alloc(arena, 65 * sizeof(const CBMType *));
+                    if (!names || !types) {
+                        break;
+                    }
+                }
+                names[fc] = cbm_arena_strdup(arena, pair);
+                types[fc] = ft;
+                fc++;
+            }
+            s = pipe ? pipe + 1 : NULL;
+        } while (s);
+        if (fc > 0) {
+            names[fc] = NULL;
+            types[fc] = NULL;
+            reg->types[tix].field_names = names;
+            reg->types[tix].field_types = types;
         }
     }
 
