@@ -55,8 +55,9 @@ Operational authority is stricter than code review authority.
 | PR validation (`pr.yml`, DCO, PR CodeQL scan) | Automatic | Anyone may trigger it by opening or updating a PR. Required checks must pass. |
 | Dry run (`dry-run.yml`) | `@DeusData` | Delegated release operators may run dry runs after promotion. Dry-run delegation does not imply release authority. |
 | Smoke/soak/repro manual runs | `@DeusData` | Area reviewers may operate these runs when delegated for diagnosis. Results are advisory. |
-| Release workflow (`release.yml`) | `@DeusData` only | Owner-only until a release operator is explicitly promoted. Publishing, replacing releases, and tag movement remain owner-gated. |
-| Package registry publishing | `@DeusData` only | Owner-only initially because registry credentials and public packages are irreversible operational surfaces. |
+| Release workflow (`release.yml`), stable `vX.Y.Z` | `@DeusData` only | Owner-only until a release operator is explicitly promoted. Publishing, replacing releases, and tag movement remain owner-gated: the publish job runs in the `release` environment, which requires the owner's approval. |
+| Release candidates `vX.Y.Z-rc.N` | Automatic (schedule) and `@DeusData` | `release.yml` cuts one on Monday and Thursday when a shipped file changed, only while the repository variable `RC_SCHEDULE` is `on`; `RC_BASE_VERSION` (optional, `vX.Y.Z` above the newest stable) sets the next base. Same gates as stable; publishes unattended from the `rc` environment to GitHub pre-releases, npm `next` and PyPI pre-releases. `rc-retry.yml` retries known-flaky failures at most twice and logs every outcome on the "Release candidate runs" issue. |
+| Package registry publishing | `@DeusData` only | Owner-only. npm and PyPI accept only OIDC trusted publishing from `release.yml` in the `release` or `rc` environment (both restricted to `main`); no registry token is stored. Changing a trusted-publisher entry is owner-only. |
 | Security advisory handling | `@DeusData` only | Do not delegate across advisories. Keep private reports isolated. |
 | Workflow, ruleset, CODEOWNERS, and branch protection changes | `@DeusData` only | Owner-only because these define authority itself. |
 

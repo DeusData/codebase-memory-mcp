@@ -352,6 +352,18 @@ bash "$ROOT/tests/test_vt_candidate_selection_contract.sh"
 echo "=== Step 0s: release gate-chain ordering contract ==="
 bash "$ROOT/tests/test_release_gate_chain_contract.sh"
 
+echo "=== Step 0s2: release plan (version, channel, environment) contract ==="
+bash "$ROOT/tests/test_release_plan_contract.sh"
+
+echo "=== Step 0s3: release-candidate reconcile contract ==="
+bash "$ROOT/tests/test_rc_reconcile_contract.sh"
+
+echo "=== Step 0s4: release-candidate retry policy contract ==="
+bash "$ROOT/tests/test_rc_retry_policy_contract.sh"
+
+echo "=== Step 0s5: release-candidate flow wiring contract ==="
+bash "$ROOT/tests/test_release_rc_flow_contract.sh"
+
 echo "=== Step 0t: test runtime isolation contract (#1691) ==="
 bash "$ROOT/tests/test_runtime_isolation_contract.sh"
 
