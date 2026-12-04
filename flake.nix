@@ -109,6 +109,8 @@
             cp -r dist $out
             runHook postInstall
           '';
+
+          env.ONNXRUNTIME_NODE_INSTALL = "skip";
         };
 
         # Same server binary as `default`, but with the graph-ui assets embedded
