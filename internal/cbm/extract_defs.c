@@ -10599,6 +10599,36 @@ static const char *ruby_class_mixin_refs(CBMArena *a, TSNode node, const char *s
  * members, methods, fields, class variables). Split from extract_class_def so a
  * C `typedef struct { ... } Name;` can name its anonymous struct after the
  * typedef (extract_c_typedef). */
+/* Kotlin: the class, interface or object whose body declares the type at
+ * `node` directly (a member type), as the QN this file mints for it; NULL for
+ * a top-level type, and for a local one: a function, an accessor, an
+ * initializer block, a property's initializer or a lambda lies between. Read
+ * from the syntax tree because Kotlin's graph QN of a nested type does not
+ * nest (CBMDefinition.decl_owner). */
+static const char *kt_member_type_owner(CBMExtractCtx *ctx, TSNode node) {
+    for (TSNode p = ts_node_parent(node); !ts_node_is_null(p); p = ts_node_parent(p)) {
+        const char *k = ts_node_type(p);
+        if (strcmp(k, "class_body") == 0 || strcmp(k, "enum_class_body") == 0) {
+            continue;
+        }
+        if (strcmp(k, "class_declaration") != 0 && strcmp(k, "object_declaration") != 0 &&
+            strcmp(k, "companion_object") != 0) {
+            return NULL;
+        }
+        TSNode name = ts_node_child_by_field_name(p, TS_FIELD("name"));
+        if (ts_node_is_null(name)) {
+            name = cbm_find_child_by_kind(p, "type_identifier");
+        }
+        char *owner = ts_node_is_null(name) ? NULL : cbm_node_text(ctx->arena, name, ctx->source);
+        if (!owner || !owner[0]) {
+            return NULL;
+        }
+        return cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path, owner,
+                                           ctx->language);
+    }
+    return NULL;
+}
+
 static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                            const char *kind, char *name) {
     CBMArena *a = ctx->arena;
@@ -10707,6 +10737,9 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     def.is_exported = cbm_is_exported(name, ctx->language);
     if (ctx->language == CBM_LANG_CSHARP && !ctx->enclosing_class_qn) {
         def.decl_namespace = cs_type_decl_namespace(ctx, node);
+    }
+    if (ctx->language == CBM_LANG_KOTLIN) {
+        def.decl_owner = kt_member_type_owner(ctx, node);
     }
     if (ctx->language == CBM_LANG_SWIFT && ctx->module_qn) {
         TSNode kind_node = ts_node_child_by_field_name(node, TS_FIELD("declaration_kind"));

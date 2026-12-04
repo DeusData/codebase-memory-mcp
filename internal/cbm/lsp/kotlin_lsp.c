@@ -1156,83 +1156,33 @@ static const char *kt_own_classifier_answer(KotlinLSPContext *ctx, const char *q
     return qn;
 }
 
-/* The classifier `name` that `cls` inherits from a supertype this file
- * declares, nearest first (each supertype visited once). A supertype of
- * another file or a library is not read: what it declares is unknown here,
- * and the lookup goes on as before (Known limits). */
-static const char *kt_inherited_own_classifier(KotlinLSPContext *ctx, const char *cls,
-                                               const char *name) {
-    const CBMRegisteredType *rt = kt_own_type(ctx, cls);
-    if (!rt || !rt->embedded_types) {
-        return NULL;
-    }
-    int cap = 8;
-    int count = 0;
-    const char **queue = (const char **)cbm_arena_alloc(ctx->arena, (size_t)cap * sizeof(*queue));
-    for (int k = 0; queue && rt->embedded_types[k]; k++) {
-        if (count == cap) {
-            const char **grown =
-                (const char **)cbm_arena_alloc(ctx->arena, (size_t)cap * 2 * sizeof(*grown));
-            if (!grown) {
-                return NULL;
-            }
-            memcpy(grown, queue, (size_t)count * sizeof(*grown));
-            queue = grown;
-            cap *= 2;
-        }
-        queue[count++] = rt->embedded_types[k];
-    }
+/* The answer for a member type the walk found: a type this file declares
+ * (no origin module, in the file's package) takes the QN the same-package
+ * step returns for it (kt_own_classifier_answer), any other its registered
+ * QN. */
+static const char *kt_member_answer(KotlinLSPContext *ctx, const char *qn, const char *name) {
     size_t pkg_len = ctx->package_qn ? strlen(ctx->package_qn) : 0;
-    for (int head = 0; queue && head < count; head++) {
-        CBM_LSP_WORK(1);
-        /* A type of this file is in its package (a top-level type of the
-         * default package has no dot); the stdlib's carry no origin either. */
-        const char *s = queue[head];
-        bool in_package = pkg_len > 0
-                              ? strncmp(s, ctx->package_qn, pkg_len) == 0 && s[pkg_len] == '.'
-                              : strchr(s, '.') == NULL;
-        const CBMRegisteredType *st = in_package ? kt_own_type(ctx, s) : NULL;
-        if (!st) {
-            continue;
-        }
-        char *qn = kt_join_dot(ctx->arena, queue[head], name);
-        if (kt_own_type(ctx, qn)) {
-            return kt_own_classifier_answer(ctx, qn, name);
-        }
-        for (int k = 0; st->embedded_types && st->embedded_types[k]; k++) {
-            bool seen = false;
-            for (int i = 0; i < count && !seen; i++) {
-                CBM_LSP_WORK(1);
-                seen = strcmp(queue[i], st->embedded_types[k]) == 0;
-            }
-            if (seen) {
-                continue;
-            }
-            if (count == cap) {
-                const char **grown =
-                    (const char **)cbm_arena_alloc(ctx->arena, (size_t)cap * 2 * sizeof(*grown));
-                if (!grown) {
-                    return NULL;
-                }
-                memcpy(grown, queue, (size_t)count * sizeof(*grown));
-                queue = grown;
-                cap *= 2;
-            }
-            queue[count++] = st->embedded_types[k];
-        }
-    }
-    return NULL;
+    bool in_package =
+        pkg_len == 0 || (strncmp(qn, ctx->package_qn, pkg_len) == 0 && qn[pkg_len] == '.');
+    return in_package && kt_own_type(ctx, qn) ? kt_own_classifier_answer(ctx, qn, name) : qn;
 }
 
 /* The classifier `name` that a class of this file around the use declares or
- * inherits from a supertype of this file, the innermost class first: kotlinc
- * looks a name up in the class bodies around it (each with what it inherits)
- * before any scope of the file, so inside Outer a nested X shadows
- * `import r.X`. The file's own declarations are registered under their QN in
- * the file (the enclosing class's QN and the name). NULL when no class around
- * the use declares or inherits the name. Work: per enclosing class one lookup
- * and the walk of its supertypes of this file. */
-static const char *kt_enclosing_classifier(KotlinLSPContext *ctx, const char *name) {
+ * inherits, the innermost class first: kotlinc looks a name up in the class
+ * bodies around it, each with what it inherits, before any scope of the
+ * file, so inside Outer a nested X shadows `import r.X`. Declared: a type
+ * this file registers at the class's QN and the name. Inherited: the JVM
+ * member-type walk Java uses (cbm_jvm_inherited_member, JLS 8.5) from the
+ * class's supertypes. A member a registered supertype declares is the
+ * answer. A member whose QN two types share, and on a cross run a supertype
+ * the walk meets under rule (i) (a spelling that is no type name, or a type
+ * the closure lacks), leave no answer (*withheld); a supertype under rule
+ * (ii) (a library's, or one of a project package the index does not hold)
+ * lets the lookup go on, its answer possible. NULL when no class around the use
+ * declares or inherits the name. Work: per enclosing class one lookup and
+ * one memoised walk. */
+static const char *kt_enclosing_classifier(KotlinLSPContext *ctx, const char *name,
+                                           bool *withheld) {
     const char *cls = ctx->enclosing_class_qn;
     if (!cls || !ctx->registry) {
         return NULL;
@@ -1250,9 +1200,21 @@ static const char *kt_enclosing_classifier(KotlinLSPContext *ctx, const char *na
             return kt_own_classifier_answer(ctx, qn, name);
         }
         char *level = cbm_arena_strndup(ctx->arena, cls, len);
-        const char *inherited = level ? kt_inherited_own_classifier(ctx, level, name) : NULL;
-        if (inherited) {
-            return inherited;
+        bool unnamed = false;
+        unsigned met = 0;
+        const char *member =
+            level ? cbm_jvm_inherited_member(&ctx->member_walk, ctx->member_walk_ready,
+                                             ctx->registry, ctx->arena, level, name,
+                                             ctx->project_packages, &unnamed, &met)
+                  : NULL;
+        if (member) {
+            return kt_member_answer(ctx, member, name);
+        }
+        /* As Java's step 0: a member whose QN two types share is that member,
+         * which no answer can name; rule (i) is judged on a cross run only. */
+        if (unnamed || (ctx->cross_run && (met & CBM_JVM_UNSEEN_PROJECT))) {
+            *withheld = true;
+            return NULL;
         }
         size_t cut = len;
         while (cut > 0 && cls[cut - 1] != '.') {
@@ -1278,8 +1240,9 @@ const char *kotlin_resolve_class_name(KotlinLSPContext *ctx, const char *name) {
     }
 
     /* The classes around the use first (kt_enclosing_classifier). */
-    const char *nested = kt_enclosing_classifier(ctx, name);
-    if (nested) {
+    bool withheld = false;
+    const char *nested = kt_enclosing_classifier(ctx, name, &withheld);
+    if (nested || withheld) {
         return nested;
     }
 
@@ -5353,11 +5316,22 @@ void kotlin_lsp_process_file(KotlinLSPContext *ctx, TSNode root) {
 
     /* 2. Collect top-level definitions for intra-file resolution. */
     kt_collect_top_level_decls(ctx, root);
+    /* The member-type names among the file's own declarations, as Java's
+     * per-file registrar marks its batch: the JVM member walk skips a name no
+     * type declares as a member. */
+    if (ctx->registry) {
+        CBMTypeRegistry *own = (CBMTypeRegistry *)ctx->registry;
+        cbm_jvm_mark_member_names(own, ctx->arena, 0, own->fallback == NULL);
+    }
     /* Cross-file: index the own-file overlay now that its declarations are
      * in; later additions stay visible through the post-finalize tail. */
     if (ctx->overlay_index_arena && ctx->registry) {
         cbm_registry_finalize_into((CBMTypeRegistry *)ctx->registry, ctx->overlay_index_arena);
     }
+
+    /* The file's declarations are in: the member walk may memoise (the
+     * caller frees its memos, cbm_jvm_member_walk_done). */
+    ctx->member_walk_ready = true;
 
     /* 3. Walk for call resolution. */
     kt_walk_top_level_for_resolution(ctx, root, NULL);
@@ -5935,6 +5909,7 @@ void cbm_run_kotlin_lsp(CBMArena *arena, CBMFileResult *result, const char *sour
     registry.tail_arena = &index_arena;
 
     kotlin_lsp_process_file(&ctx, use_root);
+    cbm_jvm_member_walk_done(&ctx.member_walk);
     cbm_arena_destroy(&index_arena);
 
     /* Inject kotlin.Any universal-method nodes (toString/equals/hashCode) so the
@@ -6156,6 +6131,9 @@ static void kt_register_cross_def(CBMTypeRegistry *reg, CBMArena *arena, const C
             rt.embedded_types = emb;
         }
         cbm_registry_add_type(reg, rt);
+        /* A nested type's owner (receiver_type): the member-type index the
+         * JVM member walk reads. A type is never a method of its owner. */
+        cbm_jvm_register_member_links(arena, reg, d);
     } else if (strcmp(d->label, "Method") == 0 || strcmp(d->label, "Function") == 0 ||
                strcmp(d->label, "Constructor") == 0) {
         CBMRegisteredFunc rf;
@@ -6255,7 +6233,8 @@ void cbm_kotlin_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, const C
 void cbm_run_kotlin_lsp_cross(CBMArena *arena, const char *source, int source_len,
                               const char *module_qn, CBMLSPDef *defs, int def_count,
                               const char **import_names, const char **import_qns, int import_count,
-                              TSTree *cached_tree, CBMResolvedCallArray *out) {
+                              TSTree *cached_tree, const struct CBMJavaProjectPackages *packages,
+                              CBMResolvedCallArray *out) {
     if (!arena || !source) {
         return;
     }
@@ -6269,6 +6248,8 @@ void cbm_run_kotlin_lsp_cross(CBMArena *arena, const char *source, int source_le
      * against each field's REAL def QN. */
     CBMHashTable *cross_field_map = NULL;
     cbm_kotlin_register_lsp_defs(arena, &reg, defs, def_count, &cross_field_map);
+    /* The member-type names (the JVM member walk skips any other name). */
+    cbm_jvm_mark_member_names(&reg, arena, 0, true);
 
     /* Build the hash indexes: without this every registry lookup in the walk
      * is a LINEAR scan over the whole cross registry — O(lookups x defs) per
@@ -6335,6 +6316,9 @@ void cbm_run_kotlin_lsp_cross(CBMArena *arena, const char *source, int source_le
     ctx.overlay_index_arena = &idx_arena;
     overlay.tail_arena = &idx_arena;
 
+    ctx.cross_run = true;
+    ctx.project_packages = packages;
+
     /* Unique short type name -> registered QN, for receiver annotations that
      * name a type defined in another file without an import. Two types
      * sharing a short name map to "" so the lookup resolves nothing (fail
@@ -6371,6 +6355,7 @@ void cbm_run_kotlin_lsp_cross(CBMArena *arena, const char *source, int source_le
     }
 
     kotlin_lsp_process_file(&ctx, root);
+    cbm_jvm_member_walk_done(&ctx.member_walk);
     cbm_arena_destroy(&idx_arena);
     cbm_ht_free(type_short);
     cbm_ht_free(cross_field_map);
@@ -6457,6 +6442,8 @@ CBMTypeRegistry *cbm_kotlin_build_cross_registry(CBMArena *arena, CBMLSPDef *def
     }
     CBMHashTable *field_map = NULL;
     cbm_kotlin_register_lsp_defs(arena, &s->reg, jvm, jvm_count, &field_map);
+    /* The packages the JVM member walk's judge reads (as Java's registry). */
+    cbm_jvm_register_packages(arena, &s->reg, jvm, jvm_count);
 
     /* Short type names, from the definitions (as cross_type_short was). */
     int nt = 0;
@@ -6532,6 +6519,7 @@ CBMTypeRegistry *cbm_kotlin_build_cross_registry(CBMArena *arena, CBMLSPDef *def
     }
     cbm_free(CBM_MEM_CLASS_RESOLVE, jvm);
 
+    cbm_jvm_mark_member_names(&s->reg, arena, 0, true); /* the stdlib's and the JVM defs' */
     cbm_registry_finalize_into(&s->reg, arena);
     s->reg.read_only = true;
     return &s->reg;
@@ -6543,6 +6531,7 @@ void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source,
                                             const CBMRegistryVisibility *visibility,
                                             const char **import_names, const char **import_qns,
                                             int import_count, TSTree *cached_tree,
+                                            const struct CBMJavaProjectPackages *packages,
                                             CBMResolvedCallArray *out) {
     if (!arena || !source || !reg || !shared) {
         return;
@@ -6593,6 +6582,8 @@ void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source,
     ctx.overlay_index_arena = &idx_arena;
     overlay.tail_arena = &idx_arena;
     ctx.cross_shared = (const KtCrossShared *)shared;
+    ctx.cross_run = true;
+    ctx.project_packages = packages;
 
     for (int i = 0; i < import_count; i++) {
         if (!import_names || !import_qns || !import_names[i] || !import_qns[i]) {
@@ -6602,6 +6593,7 @@ void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source,
     }
 
     kotlin_lsp_process_file(&ctx, root);
+    cbm_jvm_member_walk_done(&ctx.member_walk);
     /* The file's own registrations are its per-file registry work (the
      * complexity gate sums them, as for the other shared-registry engines). */
     cbm_pxc_count_perfile_defs((uint64_t)overlay.type_count + (uint64_t)overlay.func_count);

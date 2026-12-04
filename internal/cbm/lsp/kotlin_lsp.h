@@ -54,6 +54,8 @@
 #include "type_registry.h"
 #include "../cbm.h"
 #include "go_lsp.h" /* CBMLSPDef, CBMResolvedCallArray reused across languages */
+/* The JVM member-type walk (CBMJvmMemberWalk), shared with Java. */
+#include "java_lsp.h"
 
 /* Use-kind for `import a.b.c.foo` — tracks whether the import refers to a
  * type, a function/extension, a property, or an object. Determines how
@@ -162,6 +164,16 @@ typedef struct KotlinLSPContext {
      * and the sole-definer scan, each answer limited to what the file sees
      * (registry->visibility). Opaque here (KtCrossShared, kotlin_lsp.c). */
     const void *cross_shared;
+    /* A cross-file run (cbm_run_kotlin_lsp_cross and _with_registry): the
+     * JVM member-type walk judges the supertypes it meets (rule i withholds
+     * an answer) with project_packages (NULL: the packages the registry
+     * records), and memoises once the file's own declarations are in
+     * (member_walk_ready). The memos are this file's: freed when its run
+     * ends (cbm_jvm_member_walk_done). */
+    bool cross_run;
+    bool member_walk_ready;
+    const struct CBMJavaProjectPackages *project_packages;
+    CBMJvmMemberWalk member_walk;
 } KotlinLSPContext;
 
 /* Initialize a KotlinLSPContext for processing one file. */
@@ -224,7 +236,8 @@ void cbm_kotlin_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, const C
 void cbm_run_kotlin_lsp_cross(CBMArena *arena, const char *source, int source_len,
                               const char *module_qn, CBMLSPDef *defs, int def_count,
                               const char **import_names, const char **import_qns, int import_count,
-                              TSTree *cached_tree, CBMResolvedCallArray *out);
+                              TSTree *cached_tree, const struct CBMJavaProjectPackages *packages,
+                              CBMResolvedCallArray *out);
 
 /* The run's one Kotlin cross registry: the stdlib and every JVM definition
  * (Kotlin and Java, the per-file filter's language rule) registered once in
@@ -240,13 +253,16 @@ CBMTypeRegistry *cbm_kotlin_build_cross_registry(CBMArena *arena, CBMLSPDef *def
 uint64_t cbm_kotlin_cross_mixed_owner_fields(void);
 
 /* One file's cross run against that registry (`shared`, or an overlay
- * chained to it), seeing only what `visibility` admits (NULL: everything). */
+ * chained to it), seeing only what `visibility` admits (NULL: everything).
+ * In both cross runs `packages` are the run's project packages, for the
+ * member-type walk's judge (NULL: the packages the registry records). */
 void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source, int source_len,
                                             const char *module_qn, const CBMTypeRegistry *reg,
                                             const CBMTypeRegistry *shared,
                                             const CBMRegistryVisibility *visibility,
                                             const char **import_names, const char **import_qns,
                                             int import_count, TSTree *cached_tree,
+                                            const struct CBMJavaProjectPackages *packages,
                                             CBMResolvedCallArray *out);
 
 /* The dotted names a Kotlin file writes outside its package and import

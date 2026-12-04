@@ -1522,7 +1522,9 @@ static const char *pxc_jvm_identities(CBMArena *arena, const char *type_scope,
 /* A Java nested type's owner, the type it is declared in (its graph QN, which
  * the rename below turns into the namespace form): the member-type index of
  * the Java registries reads it (cbm_jvm_register_member_links). A top-level
- * type, or any other def, keeps what it has. */
+ * type, or any other def, keeps what it has. A Kotlin nested type's graph QN
+ * does not nest; its owner comes from the extractor (decl_owner, in
+ * pxc_build_lsp_def). */
 static void pxc_jvm_type_owner(CBMArena *arena, CBMLSPDef *d, const char *module_qn) {
     /* The labels the Java registrar registers as types (java_type_label). */
     static const char *const type_labels[] = {"Class", "Interface", "Enum", "Type", NULL};
@@ -1649,6 +1651,14 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
      * the field fold and the identity attach have read its graph QN. */
     dst->qualified_name = cbm_arena_strdup(arena, src->qualified_name);
     dst->receiver_type = src->parent_class ? cbm_arena_strdup(arena, src->parent_class) : NULL;
+    /* A Kotlin member type's owner, as the extractor read it from the syntax
+     * tree (CBMDefinition.decl_owner): the member-type index reads it as it
+     * reads a Java nested type's (pxc_jvm_type_owner); the rename gives it the
+     * namespace form. */
+    if (lang == CBM_LANG_KOTLIN && !dst->receiver_type && src->decl_owner &&
+        cbm_label_is_type_like(src->label)) {
+        dst->receiver_type = cbm_arena_strdup(arena, src->decl_owner);
+    }
     /* Copies, not borrows: a result may be parked on disk (spill mode) the
      * moment the collector is done with it; the def list outlives it. */
     dst->short_name = cbm_arena_strdup(arena, src->name);
@@ -3781,9 +3791,16 @@ static bool pxc_php_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 static bool pxc_kotlin_run_registry(const pxc_file_t *f, pxc_walk_t *w);
 
 static bool pxc_kotlin_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
+    /* No shared registry here: the member walk judges a supertype by the
+     * run's package table, as Java's per-file run does. */
+    CBMJavaProjectPackages packages = {.declared = pxc_package_declared,
+                                       .ud = f->packages,
+                                       .indexed = pxc_package_indexed,
+                                       .jvm_declared = pxc_package_jvm_declared};
     cbm_run_kotlin_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
                              w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
-                             f->tree ? f->tree : f->result->cached_tree, w->out);
+                             f->tree ? f->tree : f->result->cached_tree,
+                             f->packages ? &packages : NULL, w->out);
     return true;
 }
 
@@ -5698,9 +5715,16 @@ static bool pxc_kotlin_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
         visp = &vis;
     }
     TSTree *tree = f->tree ? f->tree : f->result->cached_tree;
+    /* The member walk's judge, as Java's registry route: the packages the
+     * shared registry records, and the Scala ones from the run's table. */
+    CBMJavaProjectPackages packages;
+    memset(&packages, 0, sizeof(packages));
+    packages.ud = f->packages;
+    packages.jvm_declared = pxc_package_jvm_declared;
+    const CBMJavaProjectPackages *pk = f->packages ? &packages : NULL;
     cbm_run_kotlin_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn,
                                            w->reg, w->shared, visp, f->imp_keys, f->imp_vals,
-                                           f->imp_count, tree, w->out);
+                                           f->imp_count, tree, pk, w->out);
     pxc_entry_map_free(&seen);
     return true;
 }

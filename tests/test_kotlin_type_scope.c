@@ -22,6 +22,7 @@
 #include "foundation/arena.h"
 #include "foundation/mem_core.h"
 #include "lsp/kotlin_lsp.h"
+#include "lsp/lsp_work.h"
 #include "sqlite3.h"
 
 #include <stdint.h>
@@ -1547,6 +1548,677 @@ TEST(kotlin_type_scope_value_head_set_fails_closed) {
     PASS();
 }
 
+/* ── Inherited across files: the JVM member walk Java uses ───────────────── */
+
+/* kotlinc 2.2.20 (compiled with a main and run): Sub2c's base, declared in
+ * another file and package, nests X2c, which beats `import r2c.X2c` inside
+ * Sub2c (run2c and loc2c print p2c.NA2c.tail2c); top2c, with no class around
+ * the call, prints r2c.RA2c.tail2c. */
+static const KtsFile KTS_INHERIT_FILES[] = {
+    {"src/main/kotlin/r2c/RA2c.kt",
+     "package r2c\n"
+     "\n"
+     "class RA2c {\n"
+     "    fun tail2c(): String = \"r2c.RA2c.tail2c\"\n"
+     "}\n"},
+    {"src/main/kotlin/r2c/X2c.kt",
+     "package r2c\n"
+     "\n"
+     "class X2c {\n"
+     "    fun ping2c(): RA2c = RA2c()\n"
+     "}\n"},
+    {"src/main/kotlin/p2c/NA2c.kt",
+     "package p2c\n"
+     "\n"
+     "class NA2c {\n"
+     "    fun tail2c(): String = \"p2c.NA2c.tail2c\"\n"
+     "}\n"},
+    {"src/main/kotlin/p2c/Base2c.kt",
+     "package p2c\n"
+     "\n"
+     "open class Base2c {\n"
+     "    class X2c {\n"
+     "        fun ping2c(): NA2c = NA2c()\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/kotlin/o2c/Sub2c.kt",
+     "package o2c\n"
+     "\n"
+     "import p2c.Base2c\n"
+     "import r2c.X2c\n"
+     "\n"
+     "class Sub2c : Base2c() {\n"
+     "    fun run2c(): String = X2c().ping2c().tail2c()\n"
+     "\n"
+     "    fun loc2c(): String {\n"
+     "        val x: X2c = X2c()\n"
+     "        return x.ping2c().tail2c()\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/kotlin/o2c/Top2c.kt",
+     "package o2c\n"
+     "\n"
+     "import r2c.X2c\n"
+     "\n"
+     "fun top2c(): String = X2c().ping2c().tail2c()\n"},
+};
+
+/* A library base (lib2d, not indexed) nests X2d (kotlinc: run2d prints
+ * lib2d.LibTail2d.tail2d). Rule (ii): the walk cannot read the library, and
+ * the import's answer stands, possible. */
+static const KtsFile KTS_INHERIT_LIB_FILES[] = {
+    {"src/main/kotlin/r2d/RA2d.kt",
+     "package r2d\n"
+     "\n"
+     "class RA2d {\n"
+     "    fun tail2d(): String = \"r2d.RA2d.tail2d\"\n"
+     "}\n"},
+    {"src/main/kotlin/r2d/X2d.kt",
+     "package r2d\n"
+     "\n"
+     "class X2d {\n"
+     "    fun ping2d(): RA2d = RA2d()\n"
+     "}\n"},
+    {"src/main/kotlin/o2d/Sub2d.kt",
+     "package o2d\n"
+     "\n"
+     "import lib2d.LibBase2d\n"
+     "import r2d.X2d\n"
+     "\n"
+     "class Sub2d : LibBase2d() {\n"
+     "    fun run2d(): String = X2d().ping2d().tail2d()\n"
+     "}\n"},
+};
+
+/* A base whose backticked name is no Java type-name spelling (`Base-2e`;
+ * kotlinc: run2e prints o2e.NA2e.tail2e): the index holds it, and the walk
+ * reads its member X2e. */
+static const KtsFile KTS_INHERIT_BACKTICK_FILES[] = {
+    {"src/main/kotlin/r2e/RA2e.kt",
+     "package r2e\n"
+     "\n"
+     "class RA2e {\n"
+     "    fun tail2e(): String = \"r2e.RA2e.tail2e\"\n"
+     "}\n"},
+    {"src/main/kotlin/r2e/X2e.kt",
+     "package r2e\n"
+     "\n"
+     "class X2e {\n"
+     "    fun ping2e(): RA2e = RA2e()\n"
+     "}\n"},
+    {"src/main/kotlin/o2e/NA2e.kt",
+     "package o2e\n"
+     "\n"
+     "class NA2e {\n"
+     "    fun tail2e(): String = \"o2e.NA2e.tail2e\"\n"
+     "}\n"},
+    {"src/main/kotlin/o2e/Base2e.kt",
+     "package o2e\n"
+     "\n"
+     "open class `Base-2e` {\n"
+     "    class X2e {\n"
+     "        fun ping2e(): NA2e = NA2e()\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/kotlin/o2e/Sub2e.kt",
+     "package o2e\n"
+     "\n"
+     "import r2e.X2e\n"
+     "\n"
+     "class Sub2e : `Base-2e`() {\n"
+     "    fun run2e(): String = X2e().ping2e().tail2e()\n"
+     "}\n"},
+};
+
+/* A base in a vendor/ directory below the Kotlin source root, which is a
+ * package there (#2661), so the index holds it (kotlinc: run2f prints
+ * p2f.NA2f.tail2f): the walk reads its member X2f. */
+static const KtsFile KTS_INHERIT_VENDOR_PACKAGE_FILES[] = {
+    {"src/main/kotlin/r2f/RA2f.kt",
+     "package r2f\n"
+     "\n"
+     "class RA2f {\n"
+     "    fun tail2f(): String = \"r2f.RA2f.tail2f\"\n"
+     "}\n"},
+    {"src/main/kotlin/r2f/X2f.kt",
+     "package r2f\n"
+     "\n"
+     "class X2f {\n"
+     "    fun ping2f(): RA2f = RA2f()\n"
+     "}\n"},
+    {"src/main/kotlin/p2f/NA2f.kt",
+     "package p2f\n"
+     "\n"
+     "class NA2f {\n"
+     "    fun tail2f(): String = \"p2f.NA2f.tail2f\"\n"
+     "}\n"},
+    {"src/main/kotlin/vendor/p2f/Base2f.kt",
+     "package p2f\n"
+     "\n"
+     "open class Base2f {\n"
+     "    class X2f {\n"
+     "        fun ping2f(): NA2f = NA2f()\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/kotlin/o2f/Sub2f.kt",
+     "package o2f\n"
+     "\n"
+     "import p2f.Base2f\n"
+     "import r2f.X2f\n"
+     "\n"
+     "class Sub2f : Base2f() {\n"
+     "    fun run2f(): String = X2f().ping2f().tail2f()\n"
+     "}\n"},
+};
+
+/* A base spelled as no type name (`Base-2k`) whose file the index skips
+ * (src/vendor/ lies beside the Kotlin source root, no package; kotlinc:
+ * run2k prints o2k.NA2k.tail2k). Rule (i): the walk cannot tell whether it
+ * declares X2k, and the engine gives no answer. */
+static const KtsFile KTS_INHERIT_UNREAD_FILES[] = {
+    {"src/main/kotlin/r2k/RA2k.kt",
+     "package r2k\n"
+     "\n"
+     "class RA2k {\n"
+     "    fun tail2k(): String = \"r2k.RA2k.tail2k\"\n"
+     "}\n"},
+    {"src/main/kotlin/r2k/X2k.kt",
+     "package r2k\n"
+     "\n"
+     "class X2k {\n"
+     "    fun ping2k(): RA2k = RA2k()\n"
+     "}\n"},
+    {"src/main/kotlin/o2k/NA2k.kt",
+     "package o2k\n"
+     "\n"
+     "class NA2k {\n"
+     "    fun tail2k(): String = \"o2k.NA2k.tail2k\"\n"
+     "}\n"},
+    {"src/vendor/o2k/Base2k.kt",
+     "package o2k\n"
+     "\n"
+     "open class `Base-2k` {\n"
+     "    class X2k {\n"
+     "        fun ping2k(): NA2k = NA2k()\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/kotlin/o2k/Sub2k.kt",
+     "package o2k\n"
+     "\n"
+     "import r2k.X2k\n"
+     "\n"
+     "class Sub2k : `Base-2k`() {\n"
+     "    fun run2k(): String = X2k().ping2k().tail2k()\n"
+     "}\n"},
+};
+
+/* A base of a project package (p2l: the index holds NA2l) whose file the
+ * index skips (src/vendor/; kotlinc: run2l prints p2l.NA2l.tail2l). Rule
+ * (ii): the import's answer stands, possible. */
+static const KtsFile KTS_INHERIT_SKIPPED_FILES[] = {
+    {"src/main/kotlin/r2l/RA2l.kt",
+     "package r2l\n"
+     "\n"
+     "class RA2l {\n"
+     "    fun tail2l(): String = \"r2l.RA2l.tail2l\"\n"
+     "}\n"},
+    {"src/main/kotlin/r2l/X2l.kt",
+     "package r2l\n"
+     "\n"
+     "class X2l {\n"
+     "    fun ping2l(): RA2l = RA2l()\n"
+     "}\n"},
+    {"src/main/kotlin/p2l/NA2l.kt",
+     "package p2l\n"
+     "\n"
+     "class NA2l {\n"
+     "    fun tail2l(): String = \"p2l.NA2l.tail2l\"\n"
+     "}\n"},
+    {"src/vendor/p2l/Base2l.kt",
+     "package p2l\n"
+     "\n"
+     "open class Base2l {\n"
+     "    class X2l {\n"
+     "        fun ping2l(): NA2l = NA2l()\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/kotlin/o2l/Sub2l.kt",
+     "package o2l\n"
+     "\n"
+     "import p2l.Base2l\n"
+     "import r2l.X2l\n"
+     "\n"
+     "class Sub2l : Base2l() {\n"
+     "    fun run2l(): String = X2l().ping2l().tail2l()\n"
+     "}\n"},
+};
+
+/* Two modules declare q9.Sub9 (kotlinc, one module at a time: run9a prints
+ * q9.NA9.tail9, its base Base9 nesting X9; run9b prints r9.RA9.tail9, the
+ * import binding X9). One run indexes both: the walk's memos are each file's,
+ * so the second file walks its own class and does not take the first one's
+ * answer for the same class QN and name. */
+static const KtsFile KTS_INHERIT_MEMO_FILES[] = {
+    {"c/src/main/kotlin/r9/RA9.kt",
+     "package r9\n"
+     "\n"
+     "class RA9 {\n"
+     "    fun tail9(): String = \"r9.RA9.tail9\"\n"
+     "}\n"},
+    {"c/src/main/kotlin/r9/X9.kt",
+     "package r9\n"
+     "\n"
+     "class X9 {\n"
+     "    fun ping9(): RA9 = RA9()\n"
+     "}\n"},
+    {"a/src/main/kotlin/q9/Sub9.kt",
+     "package q9\n"
+     "\n"
+     "import r9.X9\n"
+     "\n"
+     "open class Base9 {\n"
+     "    class X9 {\n"
+     "        fun ping9(): NA9 = NA9()\n"
+     "    }\n"
+     "}\n"
+     "\n"
+     "class NA9 {\n"
+     "    fun tail9(): String = \"q9.NA9.tail9\"\n"
+     "}\n"
+     "\n"
+     "class Sub9 : Base9() {\n"
+     "    fun run9a(): String = X9().ping9().tail9()\n"
+     "}\n"},
+    {"b/src/main/kotlin/q9/Sub9.kt",
+     "package q9\n"
+     "\n"
+     "import r9.X9\n"
+     "\n"
+     "class Sub9 {\n"
+     "    fun run9b(): String = X9().ping9().tail9()\n"
+     "}\n"},
+};
+
+static int kts_check_inherit(KtsIndex *ix) {
+    static const char *const pairs[][2] = {
+        {"run2c", "tail2c"}, {"loc2c", "tail2c"}, {"top2c", "tail2c"}};
+    kts_print_edges(ix, "inherit", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    int ok = kts_expect_engine(ix, "run2c", "tail2c", "p2c.NA2c.NA2c.tail2c");
+    ok &= kts_expect_engine(ix, "loc2c", "tail2c", "p2c.NA2c.NA2c.tail2c");
+    /* The mirror: no class around top2c declares or inherits X2c. */
+    ok &= kts_expect_engine(ix, "top2c", "tail2c", "r2c.RA2c.RA2c.tail2c");
+    return ok;
+}
+
+/* Rule (ii), a library base: the import's answer stands, possible. */
+static int kts_check_inherit_library(KtsIndex *ix) {
+    static const char *const pairs[][2] = {{"run2d", "tail2d"}};
+    kts_print_edges(ix, "library", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    return kts_expect_engine(ix, "run2d", "tail2d", "r2d.RA2d.RA2d.tail2d");
+}
+
+static int kts_check_inherit_backtick(KtsIndex *ix) {
+    static const char *const pairs[][2] = {{"run2e", "tail2e"}};
+    kts_print_edges(ix, "backtick", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    return kts_expect_engine(ix, "run2e", "tail2e", "o2e.NA2e.NA2e.tail2e");
+}
+
+static int kts_check_inherit_vendor_package(KtsIndex *ix) {
+    static const char *const pairs[][2] = {{"run2f", "tail2f"}};
+    kts_print_edges(ix, "vendorpkg", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    return kts_expect_engine(ix, "run2f", "tail2f", "p2f.NA2f.NA2f.tail2f");
+}
+
+/* Rule (i), a base spelled as no type name the index does not hold: no
+ * engine answer. */
+static int kts_check_inherit_unread(KtsIndex *ix) {
+    static const char *const pairs[][2] = {{"run2k", "tail2k"}};
+    kts_print_edges(ix, "unread", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    return kts_expect_no_engine_to(ix, "run2k", "tail2k", ".");
+}
+
+/* Rule (ii), a base the index skips in a project package: the import's
+ * answer stands, possible. */
+static int kts_check_inherit_skipped(KtsIndex *ix) {
+    static const char *const pairs[][2] = {{"run2l", "tail2l"}};
+    kts_print_edges(ix, "skipped", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    return kts_expect_engine(ix, "run2l", "tail2l", "r2l.RA2l.RA2l.tail2l");
+}
+
+static int kts_check_inherit_memo(KtsIndex *ix) {
+    static const char *const pairs[][2] = {{"run9a", "tail9"}, {"run9b", "tail9"}};
+    kts_print_edges(ix, "memo", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    int ok = kts_expect_engine(ix, "run9a", "tail9", "q9.Sub9.NA9.tail9");
+    ok &= kts_expect_engine(ix, "run9b", "tail9", "r9.RA9.RA9.tail9");
+    return ok;
+}
+
+KTS_FILES_ROUTES(inherited_member_beats_import, KTS_INHERIT_FILES, kts_check_inherit)
+KTS_FILES_ROUTES(inherited_library_base_possible, KTS_INHERIT_LIB_FILES, kts_check_inherit_library)
+KTS_FILES_ROUTES(inherited_unread_base_withheld, KTS_INHERIT_UNREAD_FILES, kts_check_inherit_unread)
+KTS_FILES_ROUTES(inherited_skipped_base_possible, KTS_INHERIT_SKIPPED_FILES,
+                 kts_check_inherit_skipped)
+KTS_FILES_ROUTES(inherited_memo_per_file, KTS_INHERIT_MEMO_FILES, kts_check_inherit_memo)
+KTS_FILES_ROUTES(inherited_backticked_base, KTS_INHERIT_BACKTICK_FILES, kts_check_inherit_backtick)
+KTS_FILES_ROUTES(inherited_vendor_package_base, KTS_INHERIT_VENDOR_PACKAGE_FILES,
+                 kts_check_inherit_vendor_package)
+
+/* Two modules declare q10.Sub10 (kotlinc, one module at a time: run10a and
+ * run10b print r10.Help10.h10). Module a's extends a base spelled as no type
+ * name (`Base-10`) whose file the index skips (src/vendor/), so on a cross
+ * run the name Help10, which no type declares as a member, gets no engine
+ * answer inside it (rule i); module b's extends nothing and its import
+ * answers. The unseen memo is each file's: the second file does not take the
+ * first one's verdict for the same class QN. */
+static const KtsFile KTS_INHERIT_UNSEEN_MEMO_FILES[] = {
+    {"c/src/main/kotlin/r10/Help10.kt",
+     "package r10\n"
+     "\n"
+     "class Help10 {\n"
+     "    fun h10(): String = \"r10.Help10.h10\"\n"
+     "}\n"},
+    {"a/src/vendor/q10/Base10.kt",
+     "package q10\n"
+     "\n"
+     "open class `Base-10`\n"},
+    {"a/src/main/kotlin/q10/Sub10.kt",
+     "package q10\n"
+     "\n"
+     "import r10.Help10\n"
+     "\n"
+     "class Sub10 : `Base-10`() {\n"
+     "    fun run10a(): String = Help10().h10()\n"
+     "}\n"},
+    {"b/src/main/kotlin/q10/Sub10.kt",
+     "package q10\n"
+     "\n"
+     "import r10.Help10\n"
+     "\n"
+     "class Sub10 {\n"
+     "    fun run10b(): String = Help10().h10()\n"
+     "}\n"},
+};
+
+static int kts_check_inherit_unseen_memo(KtsIndex *ix) {
+    static const char *const pairs[][2] = {{"run10a", "h10"}, {"run10b", "h10"}};
+    kts_print_edges(ix, "unseen", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    int ok = kts_expect_no_engine_to(ix, "run10a", "h10", ".");
+    ok &= kts_expect_engine(ix, "run10b", "h10", "r10.Help10.Help10.h10");
+    return ok;
+}
+
+KTS_FILES_ROUTES(inherited_unseen_memo_per_file, KTS_INHERIT_UNSEEN_MEMO_FILES,
+                 kts_check_inherit_unseen_memo)
+
+/* Which classifiers of a base its subclass in another file sees over an
+ * import of the same name (kotlinc 2.2.20, compiled with a main and run): a
+ * class local to a method (L2i), to an init block (I2i) or to a property
+ * initializer's lambda (P2i), and one in the base's companion object (C2i),
+ * are no members of the base: useL2i, useI2i, useP2i and useC2i print
+ * r2i.RA2i.tail2i, the import's. The nested object (O2i), inner class (N2i),
+ * nested interface (F2i) and nested enum (E2i) are, as is a nest written on
+ * one line (Q2j): those print p2i.NA2i.tail2i. */
+static const KtsFile KTS_INHERIT_KINDS_FILES[] = {
+    {"src/main/kotlin/r2i/Imp2i.kt",
+     "package r2i\n"
+     "\n"
+     "class RA2i {\n"
+     "    fun tail2i(): String = \"r2i.RA2i.tail2i\"\n"
+     "}\n"
+     "\n"
+     "class L2i {\n"
+     "    fun ping2i(): RA2i = RA2i()\n"
+     "}\n"
+     "\n"
+     "class I2i {\n"
+     "    fun ping2i(): RA2i = RA2i()\n"
+     "}\n"
+     "\n"
+     "class P2i {\n"
+     "    fun ping2i(): RA2i = RA2i()\n"
+     "}\n"
+     "\n"
+     "class C2i {\n"
+     "    fun ping2i(): RA2i = RA2i()\n"
+     "}\n"
+     "\n"
+     "object O2i {\n"
+     "    fun ping2i(): RA2i = RA2i()\n"
+     "}\n"
+     "\n"
+     "class N2i {\n"
+     "    fun ping2i(): RA2i = RA2i()\n"
+     "}\n"
+     "\n"
+     "interface F2i {\n"
+     "    fun ping2i(): RA2i = RA2i()\n"
+     "}\n"
+     "\n"
+     "enum class E2i {\n"
+     "    A;\n"
+     "\n"
+     "    fun ping2i(): RA2i = RA2i()\n"
+     "}\n"
+     "\n"
+     "class Q2j {\n"
+     "    fun ping2i(): RA2i = RA2i()\n"
+     "}\n"},
+    {"src/main/kotlin/p2i/Base2i.kt",
+     "package p2i\n"
+     "\n"
+     "class NA2i {\n"
+     "    fun tail2i(): String = \"p2i.NA2i.tail2i\"\n"
+     "}\n"
+     "\n"
+     "open class Base2i {\n"
+     "    fun local2i(): String {\n"
+     "        class L2i {\n"
+     "            fun ping2i(): NA2i = NA2i()\n"
+     "        }\n"
+     "        return L2i().ping2i().tail2i()\n"
+     "    }\n"
+     "\n"
+     "    init {\n"
+     "        class I2i {\n"
+     "            fun ping2i(): NA2i = NA2i()\n"
+     "        }\n"
+     "        I2i().ping2i()\n"
+     "    }\n"
+     "\n"
+     "    val prop2i: () -> String = {\n"
+     "        class P2i {\n"
+     "            fun ping2i(): NA2i = NA2i()\n"
+     "        }\n"
+     "        P2i().ping2i().tail2i()\n"
+     "    }\n"
+     "\n"
+     "    companion object {\n"
+     "        class C2i {\n"
+     "            fun ping2i(): NA2i = NA2i()\n"
+     "        }\n"
+     "    }\n"
+     "\n"
+     "    object O2i {\n"
+     "        fun ping2i(): NA2i = NA2i()\n"
+     "    }\n"
+     "\n"
+     "    inner class N2i {\n"
+     "        fun ping2i(): NA2i = NA2i()\n"
+     "    }\n"
+     "\n"
+     "    interface F2i {\n"
+     "        fun ping2i(): NA2i = NA2i()\n"
+     "    }\n"
+     "\n"
+     "    enum class E2i {\n"
+     "        A;\n"
+     "\n"
+     "        fun ping2i(): NA2i = NA2i()\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/kotlin/p2j/Base2j.kt",
+     "package p2j\n"
+     "\n"
+     "import p2i.NA2i\n"
+     "\n"
+     "open class Base2j { class Q2j { fun ping2i(): NA2i = NA2i() } }\n"},
+    {"src/main/kotlin/o2i/Sub2i.kt",
+     "package o2i\n"
+     "\n"
+     "import p2i.Base2i\n"
+     "import r2i.C2i\n"
+     "import r2i.E2i\n"
+     "import r2i.F2i\n"
+     "import r2i.I2i\n"
+     "import r2i.L2i\n"
+     "import r2i.N2i\n"
+     "import r2i.O2i\n"
+     "import r2i.P2i\n"
+     "\n"
+     "class Sub2i : Base2i() {\n"
+     "    fun useL2i(): String = L2i().ping2i().tail2i()\n"
+     "\n"
+     "    fun useI2i(): String = I2i().ping2i().tail2i()\n"
+     "\n"
+     "    fun useP2i(): String = P2i().ping2i().tail2i()\n"
+     "\n"
+     "    fun useC2i(): String = C2i().ping2i().tail2i()\n"
+     "\n"
+     "    fun useO2i(o: O2i): String = o.ping2i().tail2i()\n"
+     "\n"
+     "    fun useN2i(): String = N2i().ping2i().tail2i()\n"
+     "\n"
+     "    fun useF2i(f: F2i): String = f.ping2i().tail2i()\n"
+     "\n"
+     "    fun useE2i(e: E2i): String = e.ping2i().tail2i()\n"
+     "}\n"},
+    {"src/main/kotlin/o2i/Sub2j.kt",
+     "package o2i\n"
+     "\n"
+     "import p2j.Base2j\n"
+     "import r2i.Q2j\n"
+     "\n"
+     "class Sub2j : Base2j() {\n"
+     "    fun useQ2j(): String = Q2j().ping2i().tail2i()\n"
+     "}\n"},
+};
+
+static int kts_check_inherit_kinds(KtsIndex *ix) {
+    static const char *const imported[] = {"useL2i", "useI2i", "useP2i", "useC2i"};
+    /* useE2i is printed, not checked: the extractor reads no Kotlin enum
+     * body's functions as the enum's methods, so e.ping2i() has no engine
+     * answer whichever E2i the name binds. */
+    static const char *const members[] = {"useO2i", "useN2i", "useF2i"};
+    static const char *const pairs[][2] = {
+        {"useL2i", "tail2i"}, {"useI2i", "tail2i"}, {"useP2i", "tail2i"},
+        {"useC2i", "tail2i"}, {"useO2i", "tail2i"}, {"useN2i", "tail2i"},
+        {"useF2i", "tail2i"}, {"useE2i", "tail2i"}, {"useQ2j", "tail2i"}};
+    kts_print_edges(ix, "kinds", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(imported) / sizeof(imported[0]); i++) {
+        ok &= kts_expect_engine(ix, imported[i], "tail2i", "r2i.Imp2i.RA2i.tail2i");
+    }
+    for (size_t i = 0; i < sizeof(members) / sizeof(members[0]); i++) {
+        ok &= kts_expect_engine(ix, members[i], "tail2i", "p2i.Base2i.NA2i.tail2i");
+    }
+    return ok;
+}
+
+KTS_FILES_ROUTES(inherited_member_kinds, KTS_INHERIT_KINDS_FILES, kts_check_inherit_kinds)
+
+/* One file: `class O : A0()` (an ancestry A0 .. A<d-1> of d classes) holds n
+ * nested classes, each with a method declaring a `Help` local. Each local's
+ * type name walks the classes around it; the member walk of O's ancestry is
+ * kept per (class, name), once. The per-file engine's counted work. */
+static uint64_t kts_ladder_work(int n, int d) {
+    size_t cap = (size_t)(n + d) * 128 + 1024;
+    char *src = malloc(cap);
+    if (!src) {
+        return 0;
+    }
+    size_t at = 0;
+    at += (size_t)snprintf(src + at, cap - at, "package g\n\nclass Help\n\n");
+    for (int i = 0; i < d; i++) {
+        if (i + 1 < d) {
+            at += (size_t)snprintf(src + at, cap - at, "open class A%d : A%d()\n", i, i + 1);
+        } else {
+            at += (size_t)snprintf(src + at, cap - at, "open class A%d\n", i);
+        }
+    }
+    at += (size_t)snprintf(src + at, cap - at, "\nclass O : A0() {\n");
+    for (int i = 0; i < n; i++) {
+        at += (size_t)snprintf(src + at, cap - at,
+                               "    class N%d {\n        fun m%d() {\n"
+                               "            val h: Help = Help()\n        }\n    }\n",
+                               i, i);
+    }
+    at += (size_t)snprintf(src + at, cap - at, "}\n");
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r =
+        cbm_extract_file(src, (int)at, CBM_LANG_KOTLIN, "g", "src/g/Main.kt", 0, NULL, NULL);
+    uint64_t work = cbm_lsp_work_take();
+    if (r) {
+        cbm_free_result(r);
+    }
+    free(src);
+    return work;
+}
+
+/* n nested classes in a class with an ancestry of depth d, both at 1x, 4x,
+ * 16x: the counted work grows linearly (one ancestry walk per class and name,
+ * not one per resolution). The Kotlin twin of Java's nested-epochs count. */
+TEST(kotlin_type_scope_growth_member_walk_ladder) {
+    uint64_t w1 = kts_ladder_work(32, 4);
+    uint64_t w4 = kts_ladder_work(128, 16);
+    uint64_t w16 = kts_ladder_work(512, 64);
+    printf("\n  member walk ladder, n/d 32/4, 128/16, 512/64: work %llu / %llu / %llu\n",
+           (unsigned long long)w1, (unsigned long long)w4, (unsigned long long)w16);
+    ASSERT_TRUE(w1 > 0);
+    ASSERT_TRUE((double)w4 <= (double)w1 * 4.0 * 1.25);
+    ASSERT_TRUE((double)w16 <= (double)w1 * 16.0 * 1.25);
+    PASS();
+}
+
+/* A nested type's owner (its receiver_type) makes it a member type of the
+ * outer class, never a method of it: the registry built from the definitions
+ * holds the type and the member link, and no method of that name. */
+TEST(kotlin_type_scope_nested_owner_is_no_method) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMLSPDef defs[3];
+    memset(defs, 0, sizeof(defs));
+    defs[0].qualified_name = "p5.Outer5";
+    defs[0].short_name = "Outer5";
+    defs[0].label = "Class";
+    defs[0].lang = CBM_LANG_KOTLIN;
+    defs[0].namespace_name = "p5";
+    defs[0].def_module_qn = "r.src.main.kotlin.p5.Outer5";
+    defs[1].qualified_name = "p5.Inner5";
+    defs[1].short_name = "Inner5";
+    defs[1].label = "Class";
+    defs[1].lang = CBM_LANG_KOTLIN;
+    defs[1].namespace_name = "p5";
+    defs[1].def_module_qn = "r.src.main.kotlin.p5.Outer5";
+    defs[1].receiver_type = "p5.Outer5";
+    defs[2].qualified_name = "p5.Inner5.go5";
+    defs[2].short_name = "go5";
+    defs[2].label = "Method";
+    defs[2].lang = CBM_LANG_KOTLIN;
+    defs[2].namespace_name = "p5";
+    defs[2].def_module_qn = "r.src.main.kotlin.p5.Outer5";
+    defs[2].receiver_type = "p5.Inner5";
+    CBMTypeRegistry *reg = cbm_kotlin_build_cross_registry(&arena, defs, 3);
+    ASSERT_NOT_NULL(reg);
+    bool type = cbm_registry_lookup_type(reg, "p5.Inner5") != NULL;
+    bool as_method = cbm_registry_lookup_method(reg, "p5.Outer5", "Inner5") != NULL;
+    bool member = cbm_registry_lookup_method(reg, "p5.Inner5", "go5") != NULL;
+    cbm_arena_destroy(&arena);
+    ASSERT_TRUE(type);
+    ASSERT_FALSE(as_method);
+    ASSERT_TRUE(member);
+    PASS();
+}
+
 /* ── Incremental edits that declare no new name, on the closure repair ── */
 
 /* An explicit import of java.util.zip.CRC32 added to Own13.kt beside the own
@@ -1631,4 +2303,24 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_value_head_chain_sequential);
     RUN_TEST(kotlin_type_scope_value_head_chain_parallel);
     RUN_TEST(kotlin_type_scope_value_head_set_fails_closed);
+    RUN_TEST(kotlin_type_scope_inherited_member_beats_import_sequential);
+    RUN_TEST(kotlin_type_scope_inherited_member_beats_import_parallel);
+    RUN_TEST(kotlin_type_scope_inherited_library_base_possible_sequential);
+    RUN_TEST(kotlin_type_scope_inherited_library_base_possible_parallel);
+    RUN_TEST(kotlin_type_scope_inherited_unread_base_withheld_sequential);
+    RUN_TEST(kotlin_type_scope_inherited_unread_base_withheld_parallel);
+    RUN_TEST(kotlin_type_scope_inherited_skipped_base_possible_sequential);
+    RUN_TEST(kotlin_type_scope_inherited_skipped_base_possible_parallel);
+    RUN_TEST(kotlin_type_scope_inherited_memo_per_file_sequential);
+    RUN_TEST(kotlin_type_scope_inherited_memo_per_file_parallel);
+    RUN_TEST(kotlin_type_scope_inherited_backticked_base_sequential);
+    RUN_TEST(kotlin_type_scope_inherited_backticked_base_parallel);
+    RUN_TEST(kotlin_type_scope_inherited_vendor_package_base_sequential);
+    RUN_TEST(kotlin_type_scope_inherited_vendor_package_base_parallel);
+    RUN_TEST(kotlin_type_scope_inherited_unseen_memo_per_file_sequential);
+    RUN_TEST(kotlin_type_scope_inherited_unseen_memo_per_file_parallel);
+    RUN_TEST(kotlin_type_scope_inherited_member_kinds_sequential);
+    RUN_TEST(kotlin_type_scope_inherited_member_kinds_parallel);
+    RUN_TEST(kotlin_type_scope_nested_owner_is_no_method);
+    RUN_TEST(kotlin_type_scope_growth_member_walk_ladder);
 }

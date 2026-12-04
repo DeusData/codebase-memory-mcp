@@ -310,6 +310,12 @@ typedef struct {
      * unknown namespace and every other language. Per type, because the
      * file-level namespace_name records only a file's first namespace. */
     const char *decl_namespace;
+    /* Kotlin only: the QN of the class, interface or object whose body
+     * declares this type directly (a member type), NULL for a top-level or a
+     * local type and every other language. Kotlin's graph QN of a nested type
+     * does not nest; the JVM member-type walk reads this (as the owner of a
+     * cross-file definition), and no node property carries it. */
+    const char *decl_owner;
     CBMTestDefinitionRole test_role; /* NONE preserves legacy helper/test-file semantics */
     /* Configured raw definitions only; zero for all legacy rows. Exact spans
      * are bound to the owning result's source identity before cross-file use. */
