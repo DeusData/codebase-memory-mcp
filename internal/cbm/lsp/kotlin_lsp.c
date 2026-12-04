@@ -6594,7 +6594,13 @@ CBMTypeRegistry *cbm_kotlin_build_cross_registry(CBMArena *arena, CBMLSPDef *def
     int jvm_count = 0;
     CBMLSPDef *jvm = NULL;
     if (def_count > 0) {
-        jvm = (CBMLSPDef *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)def_count * sizeof(*jvm));
+        /* Spelled as a realloc of NULL (the same as cbm_alloc) so the memory
+         * core's test fault (cbm_mem_test_fail_next_realloc) can fail it. */
+        size_t bytes = (size_t)def_count * sizeof(*jvm);
+        jvm = (CBMLSPDef *)cbm_realloc(CBM_MEM_CLASS_RESOLVE, NULL, bytes);
+        if (!jvm) {
+            return NULL; /* not built: each Kotlin file takes the per-file run */
+        }
     }
     for (int i = 0; jvm && i < def_count; i++) {
         if (defs[i].lang == CBM_LANG_KOTLIN || defs[i].lang == CBM_LANG_JAVA) {
@@ -6620,6 +6626,11 @@ CBMTypeRegistry *cbm_kotlin_build_cross_registry(CBMArena *arena, CBMLSPDef *def
             types[ti++] = (KtCrossName){d->short_name, d->qualified_name, d->def_module_qn};
         }
     }
+    if (nt > 0 && !types) {
+        cbm_ht_free(field_map); /* NULL-safe */
+        cbm_free(CBM_MEM_CLASS_RESOLVE, jvm);
+        return NULL; /* not built, as above */
+    }
     if (types) {
         qsort(types, (size_t)ti, sizeof(*types), kt_cross_name_cmp);
     }
@@ -6641,6 +6652,11 @@ CBMTypeRegistry *cbm_kotlin_build_cross_registry(CBMArena *arena, CBMLSPDef *def
         if (f->qualified_name && f->short_name && !f->receiver_type) {
             funs[fi++] = (KtCrossName){f->short_name, f->qualified_name, f->origin_module};
         }
+    }
+    if (nf > 0 && !funs) {
+        cbm_ht_free(field_map); /* NULL-safe */
+        cbm_free(CBM_MEM_CLASS_RESOLVE, jvm);
+        return NULL; /* not built, as above */
     }
     if (funs) {
         qsort(funs, (size_t)fi, sizeof(*funs), kt_cross_name_cmp);

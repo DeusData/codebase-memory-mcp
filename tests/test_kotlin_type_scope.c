@@ -2219,6 +2219,34 @@ TEST(kotlin_type_scope_nested_owner_is_no_method) {
     PASS();
 }
 
+/* The shared registry is not built when its definition array cannot be
+ * allocated (the memory core's realloc fault: the array is the first
+ * allocation of its class in the build); each Kotlin file then takes the
+ * per-file run. */
+TEST(kotlin_type_scope_shared_registry_not_built_without_memory) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMLSPDef defs[1];
+    memset(defs, 0, sizeof(defs));
+    defs[0].qualified_name = "p7.Box7";
+    defs[0].short_name = "Box7";
+    defs[0].label = "Class";
+    defs[0].lang = CBM_LANG_KOTLIN;
+    defs[0].namespace_name = "p7";
+    defs[0].def_module_qn = "r.src.main.kotlin.p7.Box7";
+    CBMTypeRegistry *built = cbm_kotlin_build_cross_registry(&arena, defs, 1);
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_RESOLVE);
+    CBMTypeRegistry *failed = cbm_kotlin_build_cross_registry(&arena, defs, 1);
+    bool injected = cbm_mem_test_reset_realloc_failure();
+    cbm_arena_destroy(&arena);
+    printf("  built %d; the array's allocation failed %d: built %d\n", built != NULL,
+           (int)injected, failed != NULL);
+    ASSERT_TRUE(built != NULL);
+    ASSERT_TRUE(injected);
+    ASSERT_TRUE(failed == NULL);
+    PASS();
+}
+
 /* ── Incremental edits that declare no new name, on the closure repair ── */
 
 /* An explicit import of java.util.zip.CRC32 added to Own13.kt beside the own
@@ -2323,4 +2351,5 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_inherited_member_kinds_parallel);
     RUN_TEST(kotlin_type_scope_nested_owner_is_no_method);
     RUN_TEST(kotlin_type_scope_growth_member_walk_ladder);
+    RUN_TEST(kotlin_type_scope_shared_registry_not_built_without_memory);
 }
