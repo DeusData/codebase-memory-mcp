@@ -5424,19 +5424,35 @@ static cbm_resolution_t vb_resolve_folded(const cbm_registry_t *r, cbm_resolutio
                                    caller_test);
 }
 
+static cbm_resolution_t resolve_noncall_lang(const cbm_registry_t *r, const char *name,
+                                             const char *module_qn, const char **import_map_keys,
+                                             const char **import_map_vals, int import_map_count,
+                                             bool skip_members, CBMLanguage lang) {
+    size_t scope_len = lang_scope_len(module_qn, lang);
+    cbm_resolution_t res =
+        registry_resolve_scoped(r, name, module_qn, import_map_keys, import_map_vals,
+                                import_map_count, scope_len, skip_members, CBM_LANG_COUNT, false);
+    if (lang == CBM_LANG_VISUALBASIC) {
+        res = vb_resolve_folded(r, res, name, module_qn, import_map_keys, import_map_vals,
+                                import_map_count, scope_len, skip_members, CBM_LANG_COUNT, false);
+    }
+    return res;
+}
+
 cbm_resolution_t cbm_registry_resolve_lang(const cbm_registry_t *r, const char *callee_name,
                                            const char *module_qn, const char **import_map_keys,
                                            const char **import_map_vals, int import_map_count,
                                            CBMLanguage lang) {
-    size_t scope_len = lang_scope_len(module_qn, lang);
-    cbm_resolution_t res =
-        registry_resolve_scoped(r, callee_name, module_qn, import_map_keys, import_map_vals,
-                                import_map_count, scope_len, false, CBM_LANG_COUNT, false);
-    if (lang == CBM_LANG_VISUALBASIC) {
-        res = vb_resolve_folded(r, res, callee_name, module_qn, import_map_keys, import_map_vals,
-                                import_map_count, scope_len, false, CBM_LANG_COUNT, false);
-    }
-    return res;
+    return resolve_noncall_lang(r, callee_name, module_qn, import_map_keys, import_map_vals,
+                                import_map_count, false, lang);
+}
+
+cbm_resolution_t cbm_registry_resolve_base(const cbm_registry_t *r, const char *base_name,
+                                           const char *module_qn, const char **import_map_keys,
+                                           const char **import_map_vals, int import_map_count,
+                                           CBMLanguage lang) {
+    return resolve_noncall_lang(r, base_name, module_qn, import_map_keys, import_map_vals,
+                                import_map_count, true, lang);
 }
 
 cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *ref_name,
