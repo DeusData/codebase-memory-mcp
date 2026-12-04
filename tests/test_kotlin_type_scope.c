@@ -20,6 +20,7 @@
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/lsp_surface.h"
 #include "foundation/arena.h"
+#include "foundation/mem_core.h"
 #include "lsp/kotlin_lsp.h"
 #include "sqlite3.h"
 
@@ -1507,6 +1508,45 @@ static int kts_check_value_head(KtsIndex *ix) {
 
 KTS_FILES_ROUTES(value_head_chain, KTS_VALUE_HEAD_FILES, kts_check_value_head)
 
+/* The set of top-level properties fails closed: when its key block cannot be
+ * allocated (the memory core's realloc fault, the first allocation of its
+ * class in the index build), every chain head counts as a value, so no chain
+ * admits a package. */
+TEST(kotlin_type_scope_value_head_set_fails_closed) {
+    CBMLSPDef defs[2];
+    memset(defs, 0, sizeof(defs));
+    defs[0].qualified_name = "u8.a";
+    defs[0].short_name = "a";
+    defs[0].label = "Variable";
+    defs[0].lang = CBM_LANG_KOTLIN;
+    defs[0].namespace_name = "u8";
+    defs[0].def_module_qn = "p.src.main.kotlin.u8.U8v";
+    defs[1].qualified_name = "u8.Box8";
+    defs[1].short_name = "Box8";
+    defs[1].label = "Class";
+    defs[1].lang = CBM_LANG_KOTLIN;
+    defs[1].namespace_name = "u8";
+    defs[1].def_module_qn = "p.src.main.kotlin.u8.U8";
+    CBMModuleDefIndex *whole = cbm_pxc_build_module_def_index(defs, 2);
+    ASSERT_NOT_NULL(whole);
+    bool a_whole = cbm_pxc_test_kt_package_value(whole, "u8", "a");
+    bool b_whole = cbm_pxc_test_kt_package_value(whole, "u8", "b");
+    cbm_pxc_free_module_def_index(whole);
+    cbm_mem_test_fail_next_realloc(CBM_MEM_CLASS_RESOLVE);
+    CBMModuleDefIndex *partial = cbm_pxc_build_module_def_index(defs, 2);
+    bool injected = cbm_mem_test_reset_realloc_failure();
+    ASSERT_NOT_NULL(partial);
+    bool b_partial = cbm_pxc_test_kt_package_value(partial, "u8", "b");
+    cbm_pxc_free_module_def_index(partial);
+    printf("  whole: a %d, b %d; key block failed %d: b %d\n", (int)a_whole, (int)b_whole,
+           (int)injected, (int)b_partial);
+    ASSERT_TRUE(a_whole);
+    ASSERT_FALSE(b_whole);
+    ASSERT_TRUE(injected);
+    ASSERT_TRUE(b_partial);
+    PASS();
+}
+
 /* ── Incremental edits that declare no new name, on the closure repair ── */
 
 /* An explicit import of java.util.zip.CRC32 added to Own13.kt beside the own
@@ -1590,4 +1630,5 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_nested_beats_import_parallel);
     RUN_TEST(kotlin_type_scope_value_head_chain_sequential);
     RUN_TEST(kotlin_type_scope_value_head_chain_parallel);
+    RUN_TEST(kotlin_type_scope_value_head_set_fails_closed);
 }

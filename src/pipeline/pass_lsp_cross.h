@@ -215,6 +215,12 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
 /* Work counter for the growth tests: module-entry defs walked and identities
  * followed by the per-file selection's worklist. Test builds only. */
 uint64_t cbm_pxc_test_reach_work(void);
+/* Whether a Kotlin chain's head `name` counts as a top-level property of
+ * `package` (NULL: the default package) for the index: when the package
+ * declares one, and for every name when the set could not be built whole.
+ * Test builds only. */
+bool cbm_pxc_test_kt_package_value(const CBMModuleDefIndex *idx, const char *package,
+                                   const char *name);
 #endif
 
 /* ── Tier 2 full: pre-built per-engine cross-LSP registries ─────

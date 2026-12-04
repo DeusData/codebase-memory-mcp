@@ -4728,9 +4728,11 @@ struct CBMModuleDefIndex {
     pxc_entry_map_t kt_reach;
     /* Kotlin's top-level properties, as "<package key>\x1f<name>" (a
      * qualified chain's head that is one is no package spelling); the keys
-     * live in kt_top_value_keys. */
+     * live in kt_top_value_keys (CBM_MEM_CLASS_RESOLVE). kt_top_values_partial:
+     * the set could not be built whole (every head then counts as a value). */
     CBMHashTable *kt_top_values;
     char *kt_top_value_keys;
+    bool kt_top_values_partial;
 };
 
 static size_t pxc_entry_slot(uintptr_t key, size_t cap) {
@@ -5032,8 +5034,11 @@ static bool pxc_kt_top_value(const CBMLSPDef *d) {
 }
 
 /* idx->kt_top_values from the definitions: one pass to size the keys, one to
- * write them (all in one block). Out of memory leaves it NULL (no property
- * known: a chain is then kept as before). */
+ * write them (all in one block), each insert read back. Should any of it fail
+ * (no block, no table, an insert lost), the set is not whole and
+ * kt_top_values_partial says so: every chain head then counts as a possible
+ * value (pxc_kt_package_value), so no chain admits a package; a property left
+ * out would let one through. */
 static void pxc_kt_index_top_values(CBMModuleDefIndex *idx, const CBMLSPDef *all_defs,
                                     int def_count) {
     size_t bytes = 0;
@@ -5048,10 +5053,13 @@ static void pxc_kt_index_top_values(CBMModuleDefIndex *idx, const CBMLSPDef *all
     if (n == 0) {
         return;
     }
-    char *keys = (char *)malloc(bytes);
-    CBMHashTable *ht = keys ? cbm_ht_create((uint32_t)n * 2) : NULL;
+    /* Spelled as a realloc of NULL (the same as cbm_alloc) so the memory
+     * core's test fault (cbm_mem_test_fail_next_realloc) can fail it. */
+    char *keys = (char *)cbm_realloc(CBM_MEM_CLASS_RESOLVE, NULL, bytes);
+    CBMHashTable *ht = keys ? cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, (uint32_t)n * 2) : NULL;
     if (!ht) {
-        free(keys);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, keys);
+        idx->kt_top_values_partial = true;
         return;
     }
     char *at = keys;
@@ -5063,9 +5071,13 @@ static void pxc_kt_index_top_values(CBMModuleDefIndex *idx, const CBMLSPDef *all
         int w = snprintf(at, (size_t)(keys + bytes - at), "%s\x1f%s",
                          pxc_namespace_index_key(d->namespace_name), d->short_name);
         if (w < 0 || (size_t)w >= (size_t)(keys + bytes - at)) {
-            break; /* cannot happen: the first pass sized every key */
+            idx->kt_top_values_partial = true; /* cannot happen: the first pass sized every key */
+            break;
         }
         cbm_ht_set(ht, at, at);
+        if (!cbm_ht_get(ht, at)) {
+            idx->kt_top_values_partial = true; /* the insert was lost */
+        }
         at += w + 1;
     }
     idx->kt_top_values = ht;
@@ -5073,9 +5085,12 @@ static void pxc_kt_index_top_values(CBMModuleDefIndex *idx, const CBMLSPDef *all
 }
 
 /* CBMKotlinPackageValue: whether the package (a key of namespace_ht) declares
- * a top-level property `name`. */
+ * a top-level property `name`; always, when the set is not whole. */
 static bool pxc_kt_package_value(const void *ud, const char *name) {
     const pxc_kt_package_values_t *p = (const pxc_kt_package_values_t *)ud;
+    if (p && p->idx && p->idx->kt_top_values_partial) {
+        return true;
+    }
     if (!p || !p->idx || !p->idx->kt_top_values || !name) {
         return false;
     }
@@ -5083,6 +5098,16 @@ static bool pxc_kt_package_value(const void *ud, const char *name) {
     int n = snprintf(key, sizeof(key), "%s\x1f%s", p->package_key, name);
     return n > 0 && (size_t)n < sizeof(key) && cbm_ht_get(p->idx->kt_top_values, key) != NULL;
 }
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+bool cbm_pxc_test_kt_package_value(const CBMModuleDefIndex *idx, const char *package,
+                                   const char *name) {
+    pxc_kt_package_values_t values;
+    values.idx = idx;
+    values.package_key = pxc_namespace_index_key(package);
+    return pxc_kt_package_value(&values, name);
+}
+#endif
 
 CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_count) {
     if (!all_defs || def_count <= 0) {
@@ -5165,7 +5190,7 @@ void cbm_pxc_free_module_def_index(CBMModuleDefIndex *idx) {
     pxc_kt_reach_free(idx);
     cbm_mutex_destroy(&idx->kt_reach_lock);
     cbm_ht_free(idx->kt_top_values); /* NULL-safe */
-    free(idx->kt_top_value_keys);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, idx->kt_top_value_keys);
     free(idx);
 }
 
