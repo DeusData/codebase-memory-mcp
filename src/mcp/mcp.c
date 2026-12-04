@@ -574,8 +574,11 @@ static const tool_def_t TOOLS[] = {
      "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
      "\"query\":{\"type\":\"string\"},"
-     "\"label\":{\"type\":\"string\"},\"name_pattern\":{\"type\":\"string\"},\"qn_pattern\":{"
-     "\"type\":\"string\"},\"file_pattern\":{\"type\":\"string\"},"
+     "\"label\":{\"type\":\"string\"},"
+     "\"name_pattern\":{\"type\":\"string\",\"description\":\"Symbol name regex.\"},"
+     "\"qn_pattern\":{\"type\":\"string\",\"description\":\"Qualified name regex.\"},"
+     "\"file_pattern\":{\"type\":\"string\",\"description\":\"Path glob: * and ? match "
+     "across /; without wildcards, matches a path substring. ASCII case-insensitive.\"},"
      "\"kind\":{\"type\":\"string\",\"description\":\"Resource kind, e.g. Deployment.\"},"
      "\"namespace\":{\"type\":\"string\",\"description\":\"Resource namespace.\"},"
      "\"relationship\":{\"type\":\"string\"},\"min_degree\":{\"type\":\"integer\"},"
@@ -730,7 +733,7 @@ static const tool_def_t TOOLS[] = {
      "\"target_node_id\":{\"type\":\"integer\",\"minimum\":1,"
      "\"description\":\"Requires entry_node_id.\"},"
      "\"expected_generation\":{\"type\":\"string\",\"minLength\":1,"
-     "\"description\":\"Required generation.\"},"
+     "\"description\":\"Optional stale guard.\"},"
      "\"include_behavior_evidence\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"system_structure only.\"},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
@@ -9403,9 +9406,12 @@ static yyjson_doc *resolve_trace_edge_types(const char *args, const char *mode,
     static const char *mode_topology[] = {"INFRA_MAPS", "USAGE",   "DEPENDS_ON", "HANDLES",
                                           "DEFINES",    "DEPLOYS", "CONNECTS_TO"};
     /* deploy: what a CI job, script or Make rule starts (SPAWNS: scripts,
-     * make targets, programs), calls (CALLS: shell functions) and puts on a
-     * cluster (DEPLOYS) -- outbound from the job, inbound from a chart */
-    static const char *mode_deploy[] = {"DEPLOYS", "SPAWNS", "CALLS"};
+     * make targets, programs), calls (CALLS: shell functions), needs first
+     * (DEPENDS_ON: the rules a Make rule's prerequisites name; like every
+     * edge of the type also a chart's dependencies, compose and Terraform
+     * depends_on, a Dockerfile's base image) and puts on a cluster (DEPLOYS)
+     * -- outbound from the job, inbound from a chart */
+    static const char *mode_deploy[] = {"DEPLOYS", "SPAWNS", "CALLS", "DEPENDS_ON"};
     /* run: what a Service or workload runs -- traffic to the workload
      * (INFRA_MAPS), the Image its container runs (USAGE), the Dockerfile
      * that builds it and what that builds on (DEPENDS_ON), the program the

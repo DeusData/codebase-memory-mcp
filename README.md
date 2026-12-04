@@ -349,6 +349,7 @@ For resolvable inputs, a trace can follow **Service → workload → image → D
 ### Cross-service linking
 - **HTTP** route ↔ call-site matching with confidence scoring
 - **gRPC, GraphQL, tRPC** service detection with protobuf Route extraction
+- **grpc-gateway**: an rpc's `google.api.http` binding becomes the HTTP Route it handles, so HTTP clients of the gateway match it
 - **Channel detection** (`EMITS` / `LISTENS_ON`) for Socket.IO, EventEmitter, and generic pub-sub patterns across 8 languages with constant resolution
 
 ### Cross-repo intelligence
@@ -615,9 +616,9 @@ running an installer.
 
 | Requirement | Check | Install |
 |-------------|-------|---------|
-| **C compiler** (gcc or clang) | `gcc --version` or `clang --version` | macOS: `xcode-select --install`, Linux: `apt install build-essential` |
+| **C compiler** (gcc or clang) | `gcc --version` or `clang --version` | macOS: `xcode-select --install`, Linux: `apt install build-essential` (Debian/Ubuntu), `zypper install gcc gcc-c++ make` (openSUSE) |
 | **C++ compiler** | `g++ --version` or `clang++ --version` | Same as above |
-| **zlib** | n/a | macOS: included, Linux: `apt install zlib1g-dev` |
+| **zlib** | n/a | macOS: included, Linux: `apt install zlib1g-dev` (Debian/Ubuntu), `zypper install zlib-devel` (openSUSE) |
 | **Git** | `git --version` | Pre-installed on most systems |
 | **Node.js 22+ and npm** | `node --version` and `npm --version` | Required for `--with-ui` |
 
@@ -967,6 +968,16 @@ mode. `index_status` keeps describing the published graph and its freshness.
 | `search_code` | Grep-like text search within indexed project files. |
 | `manage_adr` | CRUD for Architecture Decision Records (`get` reads, `update` replaces the whole document, `set_sections` rewrites only the named sections and leaves every other byte untouched, `sections` lists headings). Query modes do not wait behind a same-project reindex; writes remain serialized. |
 | `ingest_traces` | Store observed call paths or caller/callee pairs under a run label. Both endpoints must resolve to indexed symbols; unresolved names are reported. |
+
+`search_graph` uses different pattern syntax for its filters:
+
+- `name_pattern` and `qn_pattern` are regular expressions on symbol names and
+  qualified names, for example `.*Handler.*`.
+- `file_pattern` filters repository-relative paths with glob-style `*` and `?`
+  wildcards, which can match across `/`. For example, `src/*` matches paths
+  under `src/`. Without `*` or `?`, it matches a path substring, so `handler`
+  matches `src/handler.c`. Bracket character classes such as `[a-z]` are not
+  supported. Path matching is case-insensitive for ASCII characters.
 
 `manage_adr(mode='set_sections')` writes one or more sections by name and splices them into the stored document, so text outside the named sections (including a preamble, code fences and section ordering) is preserved byte-for-byte. Any `## Heading` works, not just the conventional PURPOSE / STACK / ARCHITECTURE / PATTERNS / TRADEOFFS / PHILOSOPHY set; names match exactly, including case. Writing the same section twice is a no-op, so a retry after a lost response cannot duplicate content.
 

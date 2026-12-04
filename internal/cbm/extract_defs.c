@@ -3579,12 +3579,76 @@ static bool extract_route_from_annotations(CBMArena *a, TSNode func_node, const 
     return true;
 }
 
+/* A variable whose pattern spans segments (`{name=projects/x}`) has no
+ * single-segment form: cbm_route_canon_path would end its `{` at the `/`.
+ * `{x=**}` is kept: as `{}` it matches a one-segment subset of what it serves. */
+static bool proto_path_vars_in_one_segment(const char *path) {
+    for (const char *open = strchr(path, '{'); open; open = strchr(open + SKIP_CHAR, '{')) {
+        if (open[strcspn(open, "/}")] != '}') {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The `{..}` value of an rpc's `option (google.api.http)`, or a null node. The
+ * tree is `option > full_ident, constant > block_lit` (no field names). */
+static TSNode proto_http_option_body(CBMArena *a, TSNode rpc, const char *source) {
+    uint32_t nc = ts_node_named_child_count(rpc);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode opt = ts_node_named_child(rpc, i);
+        if (strcmp(ts_node_type(opt), "option") != 0) {
+            continue;
+        }
+        TSNode name = cbm_find_child_by_kind(opt, "full_ident");
+        const char *n = ts_node_is_null(name) ? NULL : cbm_node_text(a, name, source);
+        if (n && strcmp(n, "google.api.http") == 0) {
+            TSNode val = cbm_find_child_by_kind(opt, "constant");
+            return ts_node_is_null(val) ? val : cbm_find_child_by_kind(val, "block_lit");
+        }
+    }
+    return (TSNode){0};
+}
+
+/* grpc-gateway (#3118): `option (google.api.http) = { post: "/v2/x" body: "*" }`
+ * names the HTTP route the gateway serves for an rpc. Only the primary binding
+ * with a standard verb: `custom`, `additional_bindings` and other options'
+ * values are never read. The block holds key/value children in pairs. */
+static void proto_http_route(CBMArena *a, TSNode rpc, const char *source, const char **out_path,
+                             const char **out_method) {
+    TSNode body = proto_http_option_body(a, rpc, source);
+    uint32_t bc = ts_node_is_null(body) ? 0 : ts_node_named_child_count(body);
+    for (uint32_t k = 0; k < bc; k++) {
+        TSNode key = ts_node_named_child(body, k);
+        bool is_key = strcmp(ts_node_type(key), "identifier") == 0;
+        /* HttpRule has no other verb fields, so the decorator verb table fits. */
+        const char *method = is_key ? decorator_method_name(cbm_node_text(a, key, source)) : NULL;
+        if (!method) {
+            continue;
+        }
+        /* A binding has one verb: the first one decides, routed or not. */
+        TSNode val = ts_node_next_named_sibling(key);
+        TSNode lit = ts_node_is_null(val) ? val : ts_node_named_child(val, 0);
+        const char *path =
+            ts_node_is_null(lit) ? NULL : route_path_from_string_node(a, lit, source, false);
+        if (path && proto_path_vars_in_one_segment(path)) {
+            *out_path = path;
+            *out_method = method;
+        }
+        return;
+    }
+}
+
 static void extract_route_from_decorators(CBMArena *a, TSNode func_node, const char *source,
                                           const CBMLangSpec *spec, const char **out_path,
                                           const char **out_method) {
     *out_path = NULL;
     *out_method = NULL;
 
+    if (spec->language == CBM_LANG_PROTOBUF) { /* an rpc's route is an option, not a decorator */
+        proto_http_route(a, func_node, source, out_path, out_method);
+        return;
+    }
     if (!spec->decorator_node_types || !spec->decorator_node_types[0]) {
         return;
     }
@@ -4128,6 +4192,63 @@ static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int ma
         return 0;
     }
     return cbm_find_children_by_kind(node, wrapper, out, max);
+}
+
+static bool node_text_is(TSNode n, const char *source, const char *word) {
+    size_t len = strlen(word);
+    return ts_node_end_byte(n) - ts_node_start_byte(n) == len &&
+           memcmp(source + ts_node_start_byte(n), word, len) == 0;
+}
+
+/* Java / C# visibility is a keyword on the declaration, not the case of its
+ * first letter. Exported = reachable from another package (Java) or assembly
+ * (C#): `public`, or `protected` (C# `protected internal` too, but not
+ * `private protected`). `private`, C# `internal` and Java package-private are
+ * not. Without an access keyword, interface (and Java @interface) members are
+ * public, and so is a C# explicit interface implementation (`void IFoo.M()`);
+ * anything else gets the language default (Java package-private, C# private
+ * member or internal type), which is not exported. */
+static bool jvm_cs_is_exported(TSNode decl, const char *source, CBMLanguage lang) {
+    TSNode holder = lang == CBM_LANG_JAVA ? cbm_find_child_by_kind(decl, "modifiers") : decl;
+    bool pub = false;
+    bool prot = false;
+    bool priv = false;
+    bool any = false;
+    uint32_t n = ts_node_is_null(holder) ? 0 : ts_node_child_count(holder);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode m = ts_node_child(holder, i);
+        if (lang == CBM_LANG_CSHARP && strcmp(ts_node_type(m), "modifier") != 0) {
+            continue;
+        }
+        pub |= node_text_is(m, source, "public");
+        prot |= node_text_is(m, source, "protected");
+        priv |= node_text_is(m, source, "private");
+        any |= pub || prot || priv || node_text_is(m, source, "internal");
+    }
+    if (any) {
+        return pub || (prot && !priv);
+    }
+    if (lang == CBM_LANG_CSHARP &&
+        !ts_node_is_null(cbm_find_child_by_kind(decl, "explicit_interface_specifier"))) {
+        return true;
+    }
+    TSNode body = ts_node_parent(decl);
+    TSNode owner = ts_node_is_null(body) ? body : ts_node_parent(body);
+    if (ts_node_is_null(owner)) {
+        return false;
+    }
+    const char *ok = ts_node_type(owner);
+    return strcmp(ok, "interface_declaration") == 0 ||
+           strcmp(ok, "annotation_type_declaration") == 0;
+}
+
+/* is_exported of a definition declared by `decl`: Java and C# read the access
+ * keywords, every other language keeps the name rule of cbm_is_exported. */
+static bool def_is_exported(const CBMExtractCtx *ctx, TSNode decl, const char *name) {
+    if (ctx->language == CBM_LANG_JAVA || ctx->language == CBM_LANG_CSHARP) {
+        return jvm_cs_is_exported(decl, ctx->source, ctx->language);
+    }
+    return cbm_is_exported(name, ctx->language);
 }
 
 // Count direct children of `node` that are decorator/annotation nodes (used by
@@ -5183,13 +5304,17 @@ static int collect_bases_from_field(CBMArena *a, TSNode field_node, const char *
                 }
             }
         } else if (strcmp(ck, "type_list") == 0 || strcmp(ck, "interface_type_list") == 0) {
-            // Java: super_interfaces contains type_list with multiple type_identifiers.
+            // Java: super_interfaces / extends_interfaces contain a type_list of
+            // type names; a qualified one (`a.b.I`) is a scoped_type_identifier.
+            // Without it `interface I2 extends a.I1` fell to the raw-text fallback
+            // ("extends a.I1", keyword included), and `extends a.I1, B<T>` lost a.I1.
             uint32_t tlnc = ts_node_named_child_count(child);
             for (uint32_t ti = 0; ti < tlnc && count < out_cap; ti++) {
                 TSNode tl_child = ts_node_named_child(child, ti);
                 const char *tlk = ts_node_type(tl_child);
                 if (strcmp(tlk, "type_identifier") == 0 || strcmp(tlk, "generic_type") == 0 ||
-                    strcmp(tlk, "qualified_name") == 0) {
+                    strcmp(tlk, "qualified_name") == 0 ||
+                    strcmp(tlk, "scoped_type_identifier") == 0) {
                     char *t = cbm_node_text(a, tl_child, source);
                     if (t) {
                         char *angle = strchr(t, '<');
@@ -7797,6 +7922,51 @@ static const char *py_type_param_names(CBMArena *a, TSNode node, const char *sou
     return at ? out : NULL;
 }
 
+/* Java: the names a class, interface, record, method or constructor
+ * declares in its type parameter list (`<K, V extends Base>`), '|'-joined, or
+ * NULL. A type_parameter's name is its first type_identifier (annotations may
+ * precede it). */
+static const char *java_type_param_names(CBMArena *a, TSNode node, const char *source) {
+    TSNode list = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
+    uint32_t n = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    /* Two passes over the list (length, then copy): every parameter, no cap. */
+    size_t total = 0;
+    char *out = NULL;
+    size_t at = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            out = total ? (char *)cbm_arena_alloc(a, total) : NULL;
+            if (!out) {
+                return NULL;
+            }
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            TSNode param = ts_node_named_child(list, i);
+            uint32_t m = ts_node_named_child_count(param);
+            for (uint32_t k = 0; k < m; k++) {
+                TSNode c = ts_node_named_child(param, k);
+                const char *kind = ts_node_type(c);
+                if (strcmp(kind, "type_identifier") != 0 && strcmp(kind, "identifier") != 0) {
+                    continue;
+                }
+                size_t len = ts_node_end_byte(c) - ts_node_start_byte(c);
+                if (pass == 0) {
+                    total += len + 1;
+                } else {
+                    if (at) {
+                        out[at++] = '|';
+                    }
+                    memcpy(out + at, source + ts_node_start_byte(c), len);
+                    at += len;
+                }
+                break;
+            }
+        }
+    }
+    out[at] = '\0';
+    return at ? out : NULL;
+}
+
 /* ── Facts only the declared-type scope step reads (CBMDefTypeFacts) ── */
 
 /* The record of a definition being built, allocated on first use. */
@@ -8483,7 +8653,7 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         TS_LINE_OFFSET;
     def.end_line = ts_node_end_point(node).row + TS_LINE_OFFSET;
     def.lines = (int)(def.end_line - def.start_line + TS_LINE_OFFSET);
-    def.is_exported = cbm_is_exported(name, ctx->language);
+    def.is_exported = def_is_exported(ctx, node, name);
     if (ctx->language == CBM_LANG_RUST &&
         strcmp(ts_node_type(node), "function_signature_item") == 0) {
         def.is_abstract = true;
@@ -8631,6 +8801,8 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def_set_global_names(a, &def, py_body_global_names(a, node, ctx->source));
     } else if (ctx->language == CBM_LANG_GO) {
         def_set_type_params(a, &def, go_type_param_names(a, node, ctx->source));
+    } else if (ctx->language == CBM_LANG_JAVA) {
+        def_set_type_params(a, &def, java_type_param_names(a, node, ctx->source));
     }
 
     // Rust: cfg-gated twins (#[cfg(windows)] fn f / #[cfg(not(windows))] fn f)
@@ -8939,9 +9111,10 @@ static const char *extract_markdown_section_body(CBMExtractCtx *ctx, TSNode head
 /* Push a config-language definition that carries prose. push_simple_class_def
  * delegates here with no docstring. */
 /* Push a definition whose qualified name ends with `qn_name` (already QN-safe)
- * rather than with its name. */
+ * rather than with its name. end_line > 0 overrides the node's own end row
+ * (Markdown sections span their body); lines then counts the span. */
 static void push_class_def_qn(CBMExtractCtx *ctx, TSNode node, char *name, const char *qn_name,
-                              const char *label, const char *docstring) {
+                              const char *label, const char *docstring, int end_line) {
     CBMArena *a = ctx->arena;
     CBMDefinition def;
     memset(&def, 0, sizeof(def));
@@ -8951,6 +9124,10 @@ static void push_class_def_qn(CBMExtractCtx *ctx, TSNode node, char *name, const
     def.file_path = ctx->rel_path;
     def.start_line = ts_node_start_point(node).row + TS_LINE_OFFSET;
     def.end_line = ts_node_end_point(node).row + TS_LINE_OFFSET;
+    if (end_line > 0) {
+        def.end_line = end_line;
+        def.lines = def.end_line - def.start_line + SKIP_ONE;
+    }
     def.is_exported = true;
     def.docstring = docstring;
     cbm_defs_push(&ctx->result->defs, a, def);
@@ -8958,7 +9135,7 @@ static void push_class_def_qn(CBMExtractCtx *ctx, TSNode node, char *name, const
 
 static void push_simple_class_def_doc(CBMExtractCtx *ctx, TSNode node, char *name,
                                       const char *label, const char *docstring) {
-    push_class_def_qn(ctx, node, name, qn_safe_segment(ctx->arena, name), label, docstring);
+    push_class_def_qn(ctx, node, name, qn_safe_segment(ctx->arena, name), label, docstring, 0);
 }
 
 static void push_simple_class_def(CBMExtractCtx *ctx, TSNode node, char *name, const char *label) {
@@ -9114,6 +9291,8 @@ static char *extract_markdown_heading_name(CBMArena *a, TSNode node, const char 
  * settled once per file, on the first heading. */
 typedef struct md_heading {
     uint32_t start;       /* the heading node's first byte */
+    uint32_t start_row;   /* the heading node's 0-based row */
+    int end_line;         /* inclusive span with its subsections */
     uint32_t scope_start; /* enclosing block container, excluding section wrappers */
     uint32_t scope_end;
     int level; /* ATX and Setext heading rank, 1–6 */
@@ -9200,6 +9379,7 @@ static int md_collect_headings(CBMExtractCtx *ctx, CBMArena *a, md_heading_t *v,
             } else if (n < cap) {
                 const char *seg = md_heading_segment(ctx, a, node);
                 v[n++] = (md_heading_t){.start = ts_node_start_byte(node),
+                                        .start_row = ts_node_start_point(node).row,
                                         .scope_start = scope ? scope->start : 0,
                                         .scope_end = scope ? scope->end : 0,
                                         .level = md_heading_level(node),
@@ -9471,6 +9651,28 @@ static bool md_settle_names(CBMArena *a, md_headings_t *hs) {
     return true;
 }
 
+/* A later heading closes all sections of its own rank or a lower rank.
+ * Keep the nearest boundary seen for each rank in one backward pass. */
+static void md_settle_section_spans(CBMExtractCtx *ctx, md_headings_t *hs) {
+    int source_end = (int)cbm_source_line_count(ctx->source, ctx->source_len);
+    int next_end[MD_HEADING_LEVELS];
+    for (int i = 0; i < MD_HEADING_LEVELS; i++) {
+        next_end[i] = source_end;
+    }
+    for (int i = hs->count - SKIP_ONE; i >= 0; i--) {
+        md_heading_t *h = &hs->v[i];
+        int rank = h->level - SKIP_ONE;
+        if (rank < 0) {
+            continue;
+        }
+        int start_line = (int)h->start_row + TS_LINE_OFFSET;
+        h->end_line = next_end[rank] >= start_line ? next_end[rank] : start_line;
+        for (int j = rank; j < MD_HEADING_LEVELS; j++) {
+            next_end[j] = start_line - SKIP_ONE;
+        }
+    }
+}
+
 static const md_headings_t *md_headings(CBMExtractCtx *ctx) {
     if (ctx->md_headings) {
         return (const md_headings_t *)ctx->md_headings;
@@ -9487,16 +9689,19 @@ static const md_headings_t *md_headings(CBMExtractCtx *ctx) {
     if (hs->count < 0) {
         hs->count = 0;
     }
+    if (hs->count > 0) {
+        md_settle_section_spans(ctx, hs);
+    }
     if (hs->count > SKIP_ONE && !md_settle_names(a, hs)) {
-        hs->count = 0; /* every heading keeps its own name, as before */
+        for (int i = 0; i < hs->count; i++) {
+            hs->v[i].qn_name = hs->v[i].seg;
+        }
     }
     ctx->md_headings = hs;
     return hs;
 }
 
-/* The QN segment of a heading: its own name unless the file's names say
- * otherwise. */
-static const char *md_heading_qn_name(CBMExtractCtx *ctx, TSNode heading, const char *seg) {
+static const md_heading_t *md_heading_at(CBMExtractCtx *ctx, TSNode heading) {
     const md_headings_t *hs = md_headings(ctx);
     uint32_t start = ts_node_start_byte(heading);
     int lo = 0;
@@ -9509,10 +9714,7 @@ static const char *md_heading_qn_name(CBMExtractCtx *ctx, TSNode heading, const 
             hi = mid;
         }
     }
-    if (hs && lo < hs->count && hs->v[lo].start == start && strcmp(hs->v[lo].seg, seg) == 0) {
-        return hs->v[lo].qn_name;
-    }
-    return seg;
+    return hs && lo < hs->count && hs->v[lo].start == start ? &hs->v[lo] : NULL;
 }
 
 // INI: extract section name from section node.
@@ -9618,7 +9820,10 @@ static bool extract_config_class_def(CBMExtractCtx *ctx, TSNode node, const char
 
     if (name && name[0] && ctx->language == CBM_LANG_MARKDOWN) {
         const char *seg = qn_safe_segment(a, name);
-        push_class_def_qn(ctx, node, name, md_heading_qn_name(ctx, node, seg), label, docstring);
+        const md_heading_t *heading = md_heading_at(ctx, node);
+        const char *qn_name = heading && strcmp(heading->seg, seg) == 0 ? heading->qn_name : seg;
+        push_class_def_qn(ctx, node, name, qn_name, label, docstring,
+                          heading ? heading->end_line : 0);
     } else if (name && name[0]) {
         push_simple_class_def_doc(ctx, node, name, label, docstring);
     }
@@ -10470,7 +10675,7 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     def.start_line = ts_node_start_point(node).row + TS_LINE_OFFSET;
     def.end_line = ts_node_end_point(node).row + TS_LINE_OFFSET;
     def.lines = (int)(def.end_line - def.start_line + TS_LINE_OFFSET);
-    def.is_exported = cbm_is_exported(name, ctx->language);
+    def.is_exported = def_is_exported(ctx, node, name);
     if (ctx->language == CBM_LANG_CSHARP && !ctx->enclosing_class_qn) {
         def.decl_namespace = cs_type_decl_namespace(ctx, node);
     }
@@ -10516,6 +10721,9 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
         if (facts) {
             facts->class_bindings = bound;
         }
+    }
+    if (ctx->language == CBM_LANG_JAVA) {
+        def_set_type_params(a, &def, java_type_param_names(a, node, ctx->source));
     }
     if (ctx->language == CBM_LANG_GO) {
         def_set_type_params(a, &def, go_type_param_names(a, node, ctx->source));
@@ -11017,7 +11225,7 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
     def.start_line = ts_node_start_point(child).row + TS_LINE_OFFSET;
     def.end_line = ts_node_end_point(child).row + TS_LINE_OFFSET;
     def.lines = (int)(def.end_line - def.start_line + TS_LINE_OFFSET);
-    def.is_exported = cbm_is_exported(name, ctx->language);
+    def.is_exported = def_is_exported(ctx, child, name);
     if (ctx->language == CBM_LANG_RUST &&
         strcmp(ts_node_type(child), "function_signature_item") == 0) {
         def.is_abstract = true;
@@ -11083,6 +11291,8 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
         def_set_global_names(a, &def, py_body_global_names(a, child, ctx->source));
     } else if (ctx->language == CBM_LANG_GO) {
         def_set_type_params(a, &def, go_type_param_names(a, child, ctx->source));
+    } else if (ctx->language == CBM_LANG_JAVA) {
+        def_set_type_params(a, &def, java_type_param_names(a, child, ctx->source));
     }
     const char *client_path = NULL;
     const char *client_method = NULL;
@@ -14435,7 +14645,7 @@ static void extract_class_fields(CBMExtractCtx *ctx, TSNode class_node, const ch
         def.return_type = type_text;
         def.start_line = ts_node_start_point(child).row + TS_LINE_OFFSET;
         def.end_line = ts_node_end_point(child).row + TS_LINE_OFFSET;
-        def.is_exported = cbm_is_exported(name, ctx->language);
+        def.is_exported = def_is_exported(ctx, child, name);
         /* Field decorators/annotations (ArkTS @State/@Prop/@Link state members,
          * TS @Input()-style fields, JVM field annotations via the modifiers
          * child) — same extraction the class and method paths already run. */
