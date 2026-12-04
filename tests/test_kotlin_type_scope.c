@@ -552,11 +552,6 @@ static int kts_incremental_edit_route(const char *rel, const char *old, const ch
     return good;
 }
 
-static int kts_incremental_edit(const char *rel, const char *old, const char *new_text,
-                                KtsCheck check) {
-    return kts_incremental_edit_route(rel, old, new_text, check, NULL);
-}
-
 /* After `fun make(): Thing` became `fun make(): Other` (Other declared in the
  * same file): g6 binds Other.t (kotlinc: k21.s.Other.t). */
 static int kts_check_changed_return(KtsIndex *ix) {
@@ -581,23 +576,34 @@ static int kts_check_added_return(KtsIndex *ix) {
 }
 
 TEST(kotlin_type_scope_incremental_return_added) {
-    ASSERT_TRUE(kts_incremental_edit("src/main/kotlin/k21/s/Maker3.kt", "fun make() = Thing()",
-                                     "fun make(): Thing = Thing()", kts_check_added_return));
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    ASSERT_TRUE(kts_incremental_edit_route("src/main/kotlin/k21/s/Maker3.kt",
+                                           "fun make() = Thing()", "fun make(): Thing = Thing()",
+                                           kts_check_added_return, &route));
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
     PASS();
 }
 
+/* The edit declares class Other, a new name: the closure repair declines it
+ * (added definition names) and the run rebuilds the project, so this test
+ * holds the full rebuild's answer, not the closure repair's. */
 TEST(kotlin_type_scope_incremental_return_changed) {
-    ASSERT_TRUE(kts_incremental_edit(
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    ASSERT_TRUE(kts_incremental_edit_route(
         "src/main/kotlin/k21/s/Maker2.kt", "    fun make(): Thing = Thing()\n}\n",
         "    fun make(): Other = Other()\n}\n\nclass Other {\n    fun t(): String = "
         "\"k21.s.Other.t\"\n}\n",
-        kts_check_changed_return));
+        kts_check_changed_return, &route));
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
     PASS();
 }
 
 TEST(kotlin_type_scope_incremental_return_removed) {
-    ASSERT_TRUE(kts_incremental_edit("src/main/kotlin/k21/s/Maker2.kt", "fun make(): Thing = Thing()",
-                                     "fun make() = Thing()", kts_check_removed_return));
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    ASSERT_TRUE(kts_incremental_edit_route("src/main/kotlin/k21/s/Maker2.kt",
+                                           "fun make(): Thing = Thing()", "fun make() = Thing()",
+                                           kts_check_removed_return, &route));
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
     PASS();
 }
 
@@ -637,8 +643,10 @@ static char *kts_surface_row(const char *db_path, const char *rel) {
  * indexed again on that store (its route in *route) and fresh into another.
  * True when Box.kt's row and the graph's engine edges equal the fresh index's
  * and g2, which needs the k21.d.Widget identity of Box.get()'s Widget, keeps
- * its engine edge to k21.d.Widget.name. */
-static bool kts_old_codec_run(bool rewrite, cbm_incremental_route_t *route) {
+ * its engine edge to k21.d.Widget.name. `rewrite`: 0 leaves the row, 1 writes
+ * it as described, 2 only removes "ty" and leaves the envelope's codec as this
+ * binary wrote it. */
+static bool kts_old_codec_run(int rewrite, cbm_incremental_route_t *route) {
     KtsIndex inc;
     memset(&inc, 0, sizeof(inc));
     snprintf(inc.tmp, sizeof(inc.tmp), "%s/cbm_ktsv_XXXXXX", cbm_tmpdir());
@@ -657,15 +665,24 @@ static bool kts_old_codec_run(bool rewrite, cbm_incremental_route_t *route) {
     cbm_pipeline_incremental_test_reset_faults();
     bool ok = kts_pipeline(repo, inc_db, NULL);
     const char *box_rel = "src/main/kotlin/k21/e/Box.kt";
-    bool rewritten =
-        !rewrite ||
-        (ok && kts_exec_one(inc_db,
-                            "UPDATE lsp_surface SET defs_json = json_set(defs_json, '$.v', 8, "
-                            "'$.lsp', json((SELECT json_group_array(json(json_remove(e.value, "
-                            "'$.ty'))) FROM json_each(lsp_surface.defs_json, '$.lsp') AS e))) "
-                            "WHERE project = 'ktsinc' AND "
-                            "rel_path = 'src/main/kotlin/k21/e/Box.kt' "
-                            "AND instr(defs_json, '\"ty\":') > 0"));
+    bool rewritten = rewrite == 0;
+    if (ok && rewrite == 1) {
+        rewritten =
+            kts_exec_one(inc_db, "UPDATE lsp_surface SET defs_json = json_set(defs_json, '$.v', 8, "
+                                 "'$.lsp', json((SELECT json_group_array(json(json_remove(e.value, "
+                                 "'$.ty'))) FROM json_each(lsp_surface.defs_json, '$.lsp') AS e))) "
+                                 "WHERE project = 'ktsinc' AND "
+                                 "rel_path = 'src/main/kotlin/k21/e/Box.kt' "
+                                 "AND instr(defs_json, '\"ty\":') > 0");
+    } else if (ok && rewrite == 2) {
+        rewritten =
+            kts_exec_one(inc_db, "UPDATE lsp_surface SET defs_json = json_set(defs_json, "
+                                 "'$.lsp', json((SELECT json_group_array(json(json_remove(e.value, "
+                                 "'$.ty'))) FROM json_each(lsp_surface.defs_json, '$.lsp') AS e))) "
+                                 "WHERE project = 'ktsinc' AND "
+                                 "rel_path = 'src/main/kotlin/k21/e/Box.kt' "
+                                 "AND instr(defs_json, '\"ty\":') > 0");
+    }
     if (!rewritten) {
         printf("\n  Box.kt's stored surface was not rewritten\n");
         ok = false;
@@ -726,11 +743,16 @@ static bool kts_old_codec_run(bool rewrite, cbm_incremental_route_t *route) {
 TEST(kotlin_type_scope_old_codec_surface_not_reused) {
     cbm_incremental_route_t control = CBM_INCREMENTAL_ROUTE_NONE;
     cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
-    bool control_same = kts_old_codec_run(false, &control);
-    bool same = kts_old_codec_run(true, &route);
-    printf("  control: route %d; after a version-8 surface: route %d\n", (int)control, (int)route);
-    ASSERT_TRUE(control_same);
+    /* The control: "ty" removed, the envelope at this binary's codec. The
+     * closure repair reuses the surface, and g2 loses its engine edge. */
+    bool control_same = kts_old_codec_run(2, &control);
+    /* The tested run: the same row with the envelope at 8, as main wrote it. */
+    bool same = kts_old_codec_run(1, &route);
+    printf("  control (envelope as written): route %d, equal %d; envelope 8: route %d, "
+           "equal %d\n",
+           (int)control, (int)control_same, (int)route, (int)same);
     ASSERT_EQ(control, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_FALSE(control_same);
     ASSERT_TRUE(same);
     ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
     PASS();
@@ -1214,6 +1236,10 @@ static int kts_check_flattened_twins(KtsIndex *ix) {
     }
     ok &= kts_expect_no_engine_to(ix, "nestedOnly22", "only22", "p22.X22.X22.");
     ok &= kts_expect_no_engine_to(ix, "topOnly22", "only22", "p22.Base22.");
+    /* The partner: only the top-level X22 declares only22, so the engine
+     * answers topOnly22 (kotlinc: p22.X22.only22); this fails when it answers
+     * nothing. */
+    ok &= kts_expect_engine(ix, "topOnly22", "only22", "p22.X22.X22.only22");
     /* The constructor calls: `X22()` is the top-level class, `Outer22.X22()`
      * the nested one. */
     ok &= kts_expect_no_engine_to(ix, "topCtor22", "X22", "p22.Outer22.X22");
