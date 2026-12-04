@@ -14023,6 +14023,193 @@ TEST(extract_wide_flat_file_is_linear) {
     PASS();
 }
 
+typedef struct {
+    const char *name;
+    CBMLanguage lang;
+    int n_filler;
+    const char *prefix;
+    const char *line;
+    const char *suffix;
+    const char *expected_channel;
+    const char *expected_transport;
+    CBMChannelDirection expected_dir;
+} wide_channel_case_t;
+
+/* Run cbm_extract_channels() on a wide-flat AST of tc->n_filler siblings
+ * followed by a trailing channel site. Returns 1 if the expected channel was
+ * extracted, 0 if missed, -1 on setup/parse error. */
+static int extract_channels_wide_matches(const wide_channel_case_t *tc) {
+    const TSLanguage *ts_lang = cbm_ts_language(tc->lang);
+    if (!ts_lang) {
+        return -1;
+    }
+    const size_t pre_len = strlen(tc->prefix);
+    const size_t line_len = strlen(tc->line);
+    const size_t suf_len = strlen(tc->suffix);
+    const size_t total = pre_len + (size_t)tc->n_filler * line_len + suf_len;
+    char *src = malloc(total + 1);
+    if (!src) {
+        return -1;
+    }
+    size_t off = 0;
+    memcpy(src + off, tc->prefix, pre_len);
+    off += pre_len;
+    for (int i = 0; i < tc->n_filler; i++) {
+        memcpy(src + off, tc->line, line_len);
+        off += line_len;
+    }
+    memcpy(src + off, tc->suffix, suf_len);
+    off += suf_len;
+    src[off] = '\0';
+
+    TSParser *parser = ts_parser_new();
+    if (!parser) {
+        free(src);
+        return -1;
+    }
+    if (!ts_parser_set_language(parser, ts_lang)) {
+        ts_parser_delete(parser);
+        free(src);
+        return -1;
+    }
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)off);
+    if (!tree) {
+        ts_parser_delete(parser);
+        free(src);
+        return -1;
+    }
+
+    CBMFileResult result;
+    memset(&result, 0, sizeof(result));
+    cbm_arena_init(&result.arena);
+    CBMArena scratch;
+    cbm_arena_init_sized(&scratch, (size_t)CBM_SZ_512 * CBM_SZ_1K);
+
+    CBMExtractCtx ctx = {
+        .arena = &result.arena,
+        .scratch = &scratch,
+        .result = &result,
+        .source = src,
+        .source_len = (int)off,
+        .language = tc->lang,
+        .project = "proj",
+        .rel_path = "wide",
+        .root = ts_tree_root_node(tree),
+    };
+    cbm_extract_channels(&ctx);
+
+    int matched =
+        has_channel(&result, tc->expected_channel, tc->expected_transport, tc->expected_dir);
+    cbm_arena_destroy(&scratch);
+    cbm_arena_destroy(&result.arena);
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    free(src);
+    return matched;
+}
+
+TEST(extract_channels_wide_flat_reaches_trailing_site) {
+    /* Functional guard for all seven non-JS channel walkers converted to
+     * ts_nstack_push_children(): each walker must traverse past thousands of
+     * flat comment siblings in source order and still extract the trailing
+     * channel site (including Python constant resolution). */
+    enum {
+        CH_PY_WIDE = 3000,
+        CH_WIDE = 10000,
+    };
+    static const wide_channel_case_t cases[] = {
+        {
+            "python",
+            CBM_LANG_PYTHON,
+            CH_PY_WIDE,
+            "EVT = \"order.created\"\n",
+            "# filler\n",
+            "sio.emit(EVT, data)\n",
+            "order.created",
+            "socketio",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "go",
+            CBM_LANG_GO,
+            CH_WIDE,
+            "package p\n",
+            "// filler\n",
+            "func f() { conn.WriteMessage(1, b) }\n",
+            "f",
+            "websocket",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "java",
+            CBM_LANG_JAVA,
+            CH_WIDE,
+            "class C {\n",
+            "// filler\n",
+            "void f() { template.convertAndSend(\"/topic/x\", m); }\n}\n",
+            "/topic/x",
+            "spring_websocket",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "csharp",
+            CBM_LANG_CSHARP,
+            CH_WIDE,
+            "class C {\n",
+            "// filler\n",
+            "void f() { Clients.All.SendAsync(\"ping\", x); }\n}\n",
+            "ping",
+            "signalr",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "ruby",
+            CBM_LANG_RUBY,
+            CH_WIDE,
+            "",
+            "# filler\n",
+            "ActionCable.server.broadcast(\"chat\", x)\n",
+            "chat",
+            "actioncable",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "elixir",
+            CBM_LANG_ELIXIR,
+            CH_WIDE,
+            "defmodule M do\n",
+            "# filler\n",
+            "def f, do: Phoenix.PubSub.broadcast(P, \"ev\", x)\nend\n",
+            "ev",
+            "phoenix_pubsub",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "rust",
+            CBM_LANG_RUST,
+            CH_WIDE,
+            "",
+            "// filler\n",
+            "fn f() { sink.send(msg); }\n",
+            "f",
+            "websocket",
+            CBM_CHANNEL_EMIT,
+        },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int matched = extract_channels_wide_matches(&cases[i]);
+        if (matched != 1) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "extract_channels(%s) did not extract trailing channel (rc=%d)", cases[i].name,
+                     matched);
+            FAIL(msg);
+        }
+    }
+    PASS();
+}
+
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
 /* A flat block of value-reference statements exercises occurrence-role
  * classification for every identifier. The old parent/child field lookup
@@ -17565,6 +17752,7 @@ SUITE(extraction) {
 
     /* Wide-flat-file linearity (ms-typescript hang) */
     RUN_TEST(extract_wide_flat_file_is_linear);
+    RUN_TEST(extract_channels_wide_flat_reaches_trailing_site);
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
     RUN_TEST(extract_wide_flat_reference_fields_are_linear);
     RUN_TEST(extract_csharp_argument_values_use_the_walk_cursor);
