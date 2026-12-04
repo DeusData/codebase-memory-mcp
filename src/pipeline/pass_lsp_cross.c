@@ -1521,9 +1521,9 @@ static const char *pxc_jvm_identities(CBMArena *arena, const char *type_scope,
  * QN, parent class and name it was collected with. */
 /* A Java nested type's owner, the type it is declared in (its graph QN, which
  * the rename below turns into the namespace form): the member-type index of
- * the Java registries reads it (java_register_types). A top-level type, or
- * any other def, keeps what it has. */
-static void pxc_java_type_owner(CBMArena *arena, CBMLSPDef *d, const char *module_qn) {
+ * the Java registries reads it (cbm_jvm_register_member_links). A top-level
+ * type, or any other def, keeps what it has. */
+static void pxc_jvm_type_owner(CBMArena *arena, CBMLSPDef *d, const char *module_qn) {
     /* The labels the Java registrar registers as types (java_type_label). */
     static const char *const type_labels[] = {"Class", "Interface", "Enum", "Type", NULL};
     bool type = false;
@@ -2497,7 +2497,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
          * with them. */
         for (int di = file_start; pxc_is_jvm_lang(files[fi].language) && di < idx; di++) {
             if (files[fi].language == CBM_LANG_JAVA) {
-                pxc_java_type_owner(arena, &defs[di], def_modules[fi]);
+                pxc_jvm_type_owner(arena, &defs[di], def_modules[fi]);
             }
             if (defs[di].type_scope) {
                 defs[di].type_scope = pxc_jvm_identities(arena, defs[di].type_scope,

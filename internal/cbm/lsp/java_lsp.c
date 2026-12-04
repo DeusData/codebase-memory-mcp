@@ -594,7 +594,7 @@ static const CBMType *parse_type_arguments(JavaLSPContext *ctx, TSNode targs_nod
 /* "\x1b<name>": a simple name that some type of the registry declares as a
  * member type (a type whose QN is a registered type's QN and the name, or a
  * JAVA_MEMBER_KEY entry); the key alone marks a registry, and the registries
- * it falls back to, as recording every such name (java_mark_member_names).
+ * it falls back to, as recording every such name (cbm_jvm_mark_member_names).
  * A name no type declares as a member is no inherited member type of any
  * class: the member walk for it is name-independent (java_class_unseen). */
 #define JAVA_MEMBER_NAME_KEY "\x1b"
@@ -610,7 +610,7 @@ static const CBMType *parse_type_arguments(JavaLSPContext *ctx, TSNode targs_nod
  * calling file, a nested type the collector did not flatten), and the name
  * of each JAVA_MEMBER_KEY entry. Each name once; work linear in the batch.
  * With `seal`, also the key alone (every batch of the registry is marked). */
-static void java_mark_member_names(CBMTypeRegistry *reg, CBMArena *arena, int from, bool seal) {
+void cbm_jvm_mark_member_names(CBMTypeRegistry *reg, CBMArena *arena, int from, bool seal) {
     if (!reg || !arena) {
         return;
     }
@@ -696,27 +696,8 @@ typedef struct {
 
 /* What a supertype the registry does not hold is, as the registry spells it
  * (in the scope of the file that declares the class: an identity, an import's
- * target, a java.lang name, or the spelling as written). */
-enum {
-    /* Rule (i): a spelling that cannot be read as a type name, or on a
-     * closure run a qualified spelling of a type the run's index holds and
-     * the closure's registry lacks (JAVA_UNSEEN_CLOSURE as well). No answer
-     * rests on it. */
-    JAVA_UNSEEN_PROJECT = 1u << 0,
-    /* Rule (ii), known outside the project: a qualified spelling in another
-     * package (an import's target, a full qualification), or a java.lang name. */
-    JAVA_UNSEEN_EXTERNAL = 1u << 1,
-    /* Rule (ii), no project type, package unknown: a bare spelling no scope
-     * of its file placed (an on-demand import's, or a library's). */
-    JAVA_UNSEEN_UNKNOWN = 1u << 2,
-    /* With JAVA_UNSEEN_PROJECT: a type the index holds, the closure lacks. */
-    JAVA_UNSEEN_CLOSURE = 1u << 3,
-    /* Rule (ii), in a project package outside the index: a qualified spelling
-     * of a project package whose type the index does not hold (a library type
-     * in a split package, a generated or excluded source). A full run's
-     * registry holds every indexed type, so there it is every such spelling. */
-    JAVA_UNSEEN_PACKAGE = 1u << 4,
-};
+ * target, a java.lang name, or the spelling as written): CBM_JVM_UNSEEN_*
+ * (java_lsp.h). */
 
 static bool java_project_package(const JavaUnseenJudge *j, const char *qn, size_t pkg_len) {
     if (j->packages && j->packages->declared) {
@@ -730,18 +711,18 @@ static bool java_project_package(const JavaUnseenJudge *j, const char *qn, size_
 static unsigned java_unseen_kind(const JavaUnseenJudge *j, const char *qn) {
     size_t len = qn ? strcspn(qn, "<") : 0;
     if (!j || !j->reg || len == 0) {
-        return JAVA_UNSEEN_PROJECT;
+        return CBM_JVM_UNSEEN_PROJECT;
     }
     for (size_t i = 0; i < len; i++) {
         unsigned char c = (unsigned char)qn[i];
         bool part = isalnum(c) || c == '_' || c == '$' || c >= 0x80;
         if (!(part || (c == '.' && i > 0 && i + 1 < len && qn[i + 1] != '.'))) {
-            return JAVA_UNSEEN_PROJECT; /* no type name: "a-b.C", "a..B", ".B" */
+            return CBM_JVM_UNSEEN_PROJECT; /* no type name: "a-b.C", "a..B", ".B" */
         }
     }
     const char *dot = memchr(qn, '.', len);
     if (!dot) {
-        return cbm_java_lang_type(qn, len) ? JAVA_UNSEEN_EXTERNAL : JAVA_UNSEEN_UNKNOWN;
+        return cbm_java_lang_type(qn, len) ? CBM_JVM_UNSEEN_EXTERNAL : CBM_JVM_UNSEEN_UNKNOWN;
     }
     /* The package: the segments before the first one that starts upper-case
      * (`a.b.Outer.Inner` is package a.b). None, or no package before it
@@ -753,17 +734,17 @@ static unsigned java_unseen_kind(const JavaUnseenJudge *j, const char *qn) {
         }
     }
     if (!type || isupper((unsigned char)qn[0])) {
-        return JAVA_UNSEEN_UNKNOWN;
+        return CBM_JVM_UNSEEN_UNKNOWN;
     }
     size_t pkg_len = (size_t)(type - 1 - qn);
     if (!java_project_package(j, qn, pkg_len)) {
-        return JAVA_UNSEEN_EXTERNAL;
+        return CBM_JVM_UNSEEN_EXTERNAL;
     }
     if (j->packages && j->packages->indexed &&
         j->packages->indexed(j->packages->ud, qn, pkg_len, type, strcspn(type, ".<"))) {
-        return JAVA_UNSEEN_PROJECT | JAVA_UNSEEN_CLOSURE;
+        return CBM_JVM_UNSEEN_PROJECT | CBM_JVM_UNSEEN_CLOSURE;
     }
-    return JAVA_UNSEEN_PACKAGE;
+    return CBM_JVM_UNSEEN_PACKAGE;
 }
 
 /* Answers withheld under rule (i), each once (engine step 0 of a cross run,
@@ -894,7 +875,7 @@ static void java_type_queue_push(CBMArena *arena, JavaTypeQueue *q, const char *
  * subclass of a project class that declares a member type X is that member.
  * Every supertype the registry records is visited once, so a cyclic or long
  * chain ends in work linear in its length. *unnamed: as
- * java_declared_member_type. *unseen: the kinds (JAVA_UNSEEN_*) of the
+ * java_declared_member_type. *unseen: the kinds (CBM_JVM_UNSEEN_*) of the
  * supertypes met that the registry does not hold; each may declare member
  * types no answer sees. */
 static const char *java_inherited_member(const CBMTypeRegistry *reg, CBMArena *arena,
@@ -920,7 +901,7 @@ static const char *java_inherited_member(const CBMTypeRegistry *reg, CBMArena *a
              * the walk then visits the type it names. */
             unsigned kind = java_unseen_kind(judge, super);
             const char *nested = NULL;
-            if (kind & (JAVA_UNSEEN_PROJECT | JAVA_UNSEEN_PACKAGE)) {
+            if (kind & (CBM_JVM_UNSEEN_PROJECT | CBM_JVM_UNSEEN_PACKAGE)) {
                 nested = java_owner_spelled_type(reg, arena, super);
             }
             if (nested) {
@@ -952,7 +933,7 @@ static const char *java_unseen_target(const CBMTypeRegistry *reg, CBMArena *aren
         }
         unsigned k = java_unseen_kind(judge, e);
         const char *nested = NULL;
-        if (k & (JAVA_UNSEEN_PROJECT | JAVA_UNSEEN_PACKAGE)) {
+        if (k & (CBM_JVM_UNSEEN_PROJECT | CBM_JVM_UNSEEN_PACKAGE)) {
             nested = java_owner_spelled_type(reg, arena, e);
         }
         if (!nested) {
@@ -1126,9 +1107,9 @@ static void java_note_unknown_scope_type(JavaLSPContext *ctx, const char *qn, un
         ctx->unknown_scope_types = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 16);
     }
     void *kind = &g_java_rests_external;
-    if (unseen & JAVA_UNSEEN_UNKNOWN) {
+    if (unseen & CBM_JVM_UNSEEN_UNKNOWN) {
         kind = &g_java_rests_unknown;
-    } else if (unseen & JAVA_UNSEEN_PACKAGE) {
+    } else if (unseen & CBM_JVM_UNSEEN_PACKAGE) {
         kind = &g_java_rests_package;
     }
     void *had = ctx->unknown_scope_types ? cbm_ht_get(ctx->unknown_scope_types, qn) : NULL;
@@ -1174,12 +1155,9 @@ static void java_lsp_ctx_done(JavaLSPContext *ctx) {
     ctx->unknown_scope_types = NULL;
     cbm_ht_free(ctx->step0_memo); /* NULL-safe; its entries live in the arena */
     ctx->step0_memo = NULL;
-    cbm_ht_free(ctx->walk_memo); /* NULL-safe; its entries live in the arena */
-    ctx->walk_memo = NULL;
+    cbm_jvm_member_walk_done(&ctx->member_walk);
     cbm_ht_free(ctx->inherit_memo); /* NULL-safe; its keys live in the arena */
     ctx->inherit_memo = NULL;
-    cbm_ht_free(ctx->unseen_memo); /* NULL-safe; its entries live in the arena */
-    ctx->unseen_memo = NULL;
 }
 
 static const char *java_resolve_type_name_in(JavaLSPContext *ctx, const char *name,
@@ -1204,63 +1182,79 @@ typedef struct {
     bool unnamed;
 } JavaWalkMemo;
 
-static const char *java_inherited_member_ctx(JavaLSPContext *ctx, const char *cls,
-                                             const char *name, bool *unnamed,
-                                             const JavaUnseenJudge *judge, unsigned *unseen) {
-    if (!java_member_name_possible(ctx->registry, name)) {
+void cbm_jvm_member_walk_done(CBMJvmMemberWalk *w) {
+    cbm_ht_free(w->walk_memo); /* NULL-safe; its entries live in the arena */
+    w->walk_memo = NULL;
+    cbm_ht_free(w->unseen_memo); /* NULL-safe; its entries live in the arena */
+    w->unseen_memo = NULL;
+}
+
+const char *cbm_jvm_inherited_member(CBMJvmMemberWalk *w, bool ready, const CBMTypeRegistry *reg,
+                                     CBMArena *arena, const char *cls, const char *name,
+                                     const CBMJavaProjectPackages *packages, bool *unnamed,
+                                     unsigned *unseen) {
+    JavaUnseenJudge judge_value = {.reg = reg, .packages = packages};
+    const JavaUnseenJudge *judge = &judge_value;
+    if (!java_member_name_possible(reg, name)) {
         /* No type declares the name as a member: no walk finds it, and what
          * it meets is the class's, whatever the name. */
         CBMHashTable *memo = NULL;
-        if (ctx->step0_ready) {
-            if (ctx->unseen_memo && ctx->unseen_memo_types != ctx->registry->type_count) {
-                cbm_ht_free(ctx->unseen_memo);
-                ctx->unseen_memo = NULL;
+        if (ready) {
+            if (w->unseen_memo && w->unseen_memo_types != reg->type_count) {
+                cbm_ht_free(w->unseen_memo);
+                w->unseen_memo = NULL;
             }
-            if (!ctx->unseen_memo) {
-                ctx->unseen_memo = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 64);
-                ctx->unseen_memo_types = ctx->registry->type_count;
+            if (!w->unseen_memo) {
+                w->unseen_memo = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 64);
+                w->unseen_memo_types = reg->type_count;
             }
-            memo = (CBMHashTable *)ctx->unseen_memo;
+            memo = (CBMHashTable *)w->unseen_memo;
         }
-        *unseen |= java_class_unseen(ctx->registry, ctx->arena, memo, judge, cls);
+        *unseen |= java_class_unseen(reg, arena, memo, judge, cls);
         return NULL;
     }
     char key[JAVA_LSP_BUF];
     int n = -1;
-    if (ctx->step0_ready && cls) {
+    if (ready && cls) {
         n = snprintf(key, sizeof(key), "%s\x1f%s", cls, name);
     }
     if (n <= 0 || (size_t)n >= sizeof(key)) {
-        return java_inherited_member(ctx->registry, ctx->arena, cls, name, unnamed, judge, unseen);
+        return java_inherited_member(reg, arena, cls, name, unnamed, judge, unseen);
     }
-    if (ctx->walk_memo && ctx->walk_memo_types != ctx->registry->type_count) {
-        cbm_ht_free(ctx->walk_memo);
-        ctx->walk_memo = NULL;
+    if (w->walk_memo && w->walk_memo_types != reg->type_count) {
+        cbm_ht_free(w->walk_memo);
+        w->walk_memo = NULL;
     }
-    if (!ctx->walk_memo) {
-        ctx->walk_memo = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 64);
-        ctx->walk_memo_types = ctx->registry->type_count;
+    if (!w->walk_memo) {
+        w->walk_memo = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 64);
+        w->walk_memo_types = reg->type_count;
     }
     CBM_LSP_WORK(1);
     const JavaWalkMemo *hit =
-        ctx->walk_memo ? (const JavaWalkMemo *)cbm_ht_get(ctx->walk_memo, key) : NULL;
+        w->walk_memo ? (const JavaWalkMemo *)cbm_ht_get(w->walk_memo, key) : NULL;
     if (hit) {
         *unnamed = hit->unnamed;
         *unseen |= hit->unseen;
         return hit->found;
     }
     JavaWalkMemo r = {0};
-    r.found =
-        java_inherited_member(ctx->registry, ctx->arena, cls, name, &r.unnamed, judge, &r.unseen);
-    JavaWalkMemo *slot = (JavaWalkMemo *)cbm_arena_alloc(ctx->arena, sizeof(*slot));
-    const char *k = cbm_arena_strdup(ctx->arena, key);
-    if (slot && k && ctx->walk_memo && ctx->walk_memo_types == ctx->registry->type_count) {
+    r.found = java_inherited_member(reg, arena, cls, name, &r.unnamed, judge, &r.unseen);
+    JavaWalkMemo *slot = (JavaWalkMemo *)cbm_arena_alloc(arena, sizeof(*slot));
+    const char *k = cbm_arena_strdup(arena, key);
+    if (slot && k && w->walk_memo && w->walk_memo_types == reg->type_count) {
         *slot = r;
-        cbm_ht_set(ctx->walk_memo, k, slot);
+        cbm_ht_set(w->walk_memo, k, slot);
     }
     *unnamed = r.unnamed;
     *unseen |= r.unseen;
     return r.found;
+}
+
+static const char *java_inherited_member_ctx(JavaLSPContext *ctx, const char *cls,
+                                             const char *name, bool *unnamed,
+                                             const JavaUnseenJudge *judge, unsigned *unseen) {
+    return cbm_jvm_inherited_member(&ctx->member_walk, ctx->step0_ready, judge->reg, ctx->arena,
+                                    cls, name, judge->packages, unnamed, unseen);
 }
 
 /* Step 0 of java_resolve_type_name, the enclosing classes innermost first:
@@ -1304,7 +1298,7 @@ static JavaStep0 java_step0_compute(JavaLSPContext *ctx, const char *name) {
             r.decided = true;
             return r;
         }
-        if ((met & JAVA_UNSEEN_PROJECT) && ctx->cross_run) {
+        if ((met & CBM_JVM_UNSEEN_PROJECT) && ctx->cross_run) {
             /* Rule (i): a spelling no type has, or a type the run's index
              * holds and this closure lacks, may declare the name; no proven
              * type here, and neither the outer classes, the imports nor the
@@ -1376,7 +1370,7 @@ static const char *java_resolve_type_name_in(JavaLSPContext *ctx, const char *na
     *unseen |= s0.unseen;
     if (s0.withheld) {
         atomic_fetch_add_explicit(&g_java_unseen_project, 1, memory_order_relaxed);
-        if (s0.unseen & JAVA_UNSEEN_CLOSURE) {
+        if (s0.unseen & CBM_JVM_UNSEEN_CLOSURE) {
             atomic_fetch_add_explicit(&g_java_unseen_closure, 1, memory_order_relaxed);
         }
     }
@@ -4375,7 +4369,7 @@ static _Thread_local const CBMJavaProjectPackages *g_java_reg_packages;
 /* java_decl_member per (owner, name) while one registrar reads the declared
  * types of its defs (java_decl_memo_begin to java_decl_memo_end: the fields,
  * then the signatures): the walk is a function of the registry, the owner and
- * the name, and no type changes meanwhile. withheld: the JAVA_UNSEEN_* bits
+ * the name, and no type changes meanwhile. withheld: the CBM_JVM_UNSEEN_* bits
  * of a rule-(i) answer, counted at every lookup. */
 typedef struct {
     const char *found;
@@ -4447,10 +4441,10 @@ static JavaDeclMemo java_owner_chain_nonmember(const JavaDeclScope *s, CBMArena 
         const char *o = chain.items[i];
         unsigned u = java_class_unseen(s->reg, a, g_java_decl_unseen, &judge, o);
         JavaDeclMemo r = next;
-        if (u & JAVA_UNSEEN_PROJECT) {
+        if (u & CBM_JVM_UNSEEN_PROJECT) {
             r.found = NULL;
             r.unnamed = true; /* rule (i): no proven type for the name */
-            r.withheld = u & (JAVA_UNSEEN_PROJECT | JAVA_UNSEEN_CLOSURE);
+            r.withheld = u & (CBM_JVM_UNSEEN_PROJECT | CBM_JVM_UNSEEN_CLOSURE);
         } else if (java_type_ambiguous(s->reg, o)) {
             r = none;
         }
@@ -4491,9 +4485,9 @@ static const char *java_decl_member_walk(const JavaDeclScope *s, CBMArena *a, co
         if (found || *unnamed) {
             break;
         }
-        if (unseen & JAVA_UNSEEN_PROJECT) {
+        if (unseen & CBM_JVM_UNSEEN_PROJECT) {
             *unnamed = true; /* rule (i): no proven type for the name */
-            *withheld = unseen & (JAVA_UNSEEN_PROJECT | JAVA_UNSEEN_CLOSURE);
+            *withheld = unseen & (CBM_JVM_UNSEEN_PROJECT | CBM_JVM_UNSEEN_CLOSURE);
             break;
         }
         if (java_type_ambiguous(s->reg, o)) {
@@ -4538,9 +4532,9 @@ static const char *java_decl_member(const JavaDeclScope *s, CBMArena *a, const c
             cbm_ht_set(g_java_decl_memo, k, slot);
         }
     }
-    if (r.withheld & JAVA_UNSEEN_PROJECT) {
+    if (r.withheld & CBM_JVM_UNSEEN_PROJECT) {
         atomic_fetch_add_explicit(&g_java_unseen_project, 1, memory_order_relaxed);
-        if (r.withheld & JAVA_UNSEEN_CLOSURE) {
+        if (r.withheld & CBM_JVM_UNSEEN_CLOSURE) {
             atomic_fetch_add_explicit(&g_java_unseen_closure, 1, memory_order_relaxed);
         }
     }
@@ -4659,7 +4653,7 @@ static void register_local_func_or_type_from_file(JavaLSPContext *ctx, CBMTypeRe
      * JDK seed and the file's types; an overlay's own), before the index takes
      * them in. A per-file registry has no fallback and holds every name it can
      * meet: it is sealed. */
-    java_mark_member_names(reg, a, 0, reg->fallback == NULL);
+    cbm_jvm_mark_member_names(reg, a, 0, reg->fallback == NULL);
     /* Every local type is in: from here on a type is found by name, not by a scan of
      * every registered type per definition (first registrations, as the scan). */
     if (reg->tail_arena)
@@ -5239,8 +5233,8 @@ static const char **java_split_pipe(CBMArena *arena, const char *text) {
  * with java_register_type_details). */
 /* JAVA_PACKAGE_KEY entries: each package a project type of `defs` is in,
  * once, and the bare key that says the registry records them. */
-static void java_register_packages(CBMArena *arena, CBMTypeRegistry *reg, const CBMLSPDef *defs,
-                                   int def_count) {
+void cbm_jvm_register_packages(CBMArena *arena, CBMTypeRegistry *reg, const CBMLSPDef *defs,
+                               int def_count) {
     CBMHashTable *seen = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 64);
     if (!seen) {
         return;
@@ -5278,7 +5272,7 @@ static void java_register_packages(CBMArena *arena, CBMTypeRegistry *reg, const 
 
 static void java_register_types(CBMArena *arena, CBMTypeRegistry *reg, const CBMLSPDef *defs,
                                 int def_count) {
-    java_register_packages(arena, reg, defs, def_count);
+    cbm_jvm_register_packages(arena, reg, defs, def_count);
     for (int i = 0; i < def_count; i++) {
         const CBMLSPDef *d = &defs[i];
         if (!d->qualified_name || !d->short_name || !java_type_label(d->label))
@@ -5296,25 +5290,29 @@ static void java_register_types(CBMArena *arena, CBMTypeRegistry *reg, const CBM
         /* Embedded types from "|"-separated text. */
         rt.embedded_types = java_split_pipe(arena, d->embedded_types);
         cbm_registry_add_type(reg, rt);
-        /* The member-type index (JAVA_MEMBER_KEY, JAVA_OWNER_KEY) for a nested
-         * type whose owner the collector named. */
-        if (d->receiver_type && d->receiver_type[0]) {
-            CBMRegisteredType link;
-            memset(&link, 0, sizeof(link));
-            link.qualified_name = cbm_arena_sprintf(arena, JAVA_MEMBER_KEY "%s\x1f%s",
-                                                    d->receiver_type, d->short_name);
-            link.short_name = JAVA_MEMBER_KEY;
-            link.alias_of = d->qualified_name;
-            if (link.qualified_name) {
-                cbm_registry_add_type(reg, link);
-            }
-            memset(&link, 0, sizeof(link));
-            link.qualified_name = cbm_arena_sprintf(arena, JAVA_OWNER_KEY "%s", d->qualified_name);
-            link.short_name = JAVA_OWNER_KEY;
-            link.alias_of = d->receiver_type;
-            if (link.qualified_name) {
-                cbm_registry_add_type(reg, link);
-            }
+        cbm_jvm_register_member_links(arena, reg, d);
+    }
+}
+
+void cbm_jvm_register_member_links(CBMArena *arena, CBMTypeRegistry *reg, const CBMLSPDef *d) {
+    /* The member-type index (JAVA_MEMBER_KEY, JAVA_OWNER_KEY) for a nested
+     * type whose owner the collector named. */
+    if (d->receiver_type && d->receiver_type[0]) {
+        CBMRegisteredType link;
+        memset(&link, 0, sizeof(link));
+        link.qualified_name =
+            cbm_arena_sprintf(arena, JAVA_MEMBER_KEY "%s\x1f%s", d->receiver_type, d->short_name);
+        link.short_name = JAVA_MEMBER_KEY;
+        link.alias_of = d->qualified_name;
+        if (link.qualified_name) {
+            cbm_registry_add_type(reg, link);
+        }
+        memset(&link, 0, sizeof(link));
+        link.qualified_name = cbm_arena_sprintf(arena, JAVA_OWNER_KEY "%s", d->qualified_name);
+        link.short_name = JAVA_OWNER_KEY;
+        link.alias_of = d->receiver_type;
+        if (link.qualified_name) {
+            cbm_registry_add_type(reg, link);
         }
     }
 }
@@ -5550,7 +5548,7 @@ CBMTypeRegistry *cbm_java_build_cross_registry(CBMArena *arena, CBMLSPDef *defs,
     /* Types, the marks of the QNs two of them share, then (indexed) their
      * supertypes and fields through their identities, then the methods. */
     java_register_types(arena, reg, jvm, type_count);
-    java_mark_member_names(reg, arena, 0, true); /* the JDK seed's and the project's */
+    cbm_jvm_mark_member_names(reg, arena, 0, true); /* the JDK seed's and the project's */
     cbm_java_mark_ambiguous_types(arena, reg, jvm, type_count);
     cbm_registry_finalize(reg);
     java_register_type_details(arena, reg, jvm, type_count);
@@ -5725,7 +5723,7 @@ void cbm_run_java_lsp_cross_packages(CBMArena *arena, const char *source, int so
     CBMArena idx_arena;
     cbm_arena_init(&idx_arena);
     java_register_types(arena, &reg, defs, def_count);
-    java_mark_member_names(&reg, arena, 0, true); /* the JDK seed's and the closure's */
+    cbm_jvm_mark_member_names(&reg, arena, 0, true); /* the JDK seed's and the closure's */
     cbm_java_mark_ambiguous_types(arena, &reg, defs, def_count);
     cbm_registry_finalize_into(&reg, &idx_arena);
     g_java_reg_packages = packages;
