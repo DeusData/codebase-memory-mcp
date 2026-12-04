@@ -3101,6 +3101,26 @@ static bool c_qn_in_module(const char *qn, const char *prefix) {
     return plen > 0 && strncmp(qn, prefix, plen) == 0 && qn[plen] == '.';
 }
 
+/* An unqualified return type can carry the module of the header that
+ * declared it. Remove only a known file-module prefix so explicitly written
+ * namespace qualifiers still constrain the short-name lookup. */
+static const char *c_receiver_type_suffix(const CLSPContext *ctx, const char *qn) {
+    if (c_qn_in_module(qn, ctx->module_qn)) {
+        return qn + strlen(ctx->module_qn) + C_QN_SEPARATOR_WIDTH;
+    }
+    const char *suffix = qn;
+    for (int i = 0; ctx->cpp_mode && i < ctx->include_count; i++) {
+        const char *module = ctx->include_ns_qns[i];
+        if (c_qn_in_module(qn, module)) {
+            const char *included_suffix = qn + strlen(module) + C_QN_SEPARATOR_WIDTH;
+            if (included_suffix > suffix) {
+                suffix = included_suffix;
+            }
+        }
+    }
+    return suffix;
+}
+
 static int c_receiver_rank(const CLSPContext *ctx, const char *qn) {
     if (c_qn_in_module(qn, ctx->module_qn)) {
         return C_RECEIVER_MODULE;
@@ -3225,10 +3245,7 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
         const CBMRegisteredFunc *best_method = NULL;
         int best_rank = C_RECEIVER_NO_MATCH;
         bool ambiguous = false;
-        const char *suffix = type_qn;
-        if (c_qn_in_module(type_qn, ctx->module_qn)) {
-            suffix += strlen(ctx->module_qn) + C_QN_SEPARATOR_WIDTH;
-        }
+        const char *suffix = c_receiver_type_suffix(ctx, type_qn);
         size_t suffix_len = strlen(suffix);
         CBMTypeShortIter it;
         cbm_registry_types_by_short_name_chain(ctx->registry, shortn, &it);

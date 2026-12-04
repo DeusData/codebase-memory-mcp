@@ -31907,6 +31907,19 @@ static int check_cpp_receiver_candidates(bool parallel) {
     write_temp_file(tmp, "trace_caller.cpp",
                     "#include \"trace.h\"\n#include \"trace_forward.h\"\n"
                     "bool UseTrace(Context& c) { return c.GetTrace().Empty(); }\n");
+    write_temp_file(tmp, "builder.h",
+                    "class Report;\n"
+                    "class Builder {\n"
+                    "    Report* report;\n"
+                    "public:\n"
+                    "    Report& GetReport() { return *report; }\n"
+                    "};\n");
+    write_temp_file(tmp, "report.h",
+                    "class Report { public: int Score() const { return 1; } };\n"
+                    "class Archive { public: int Score() const { return 2; } };\n");
+    write_temp_file(tmp, "report_caller.cpp",
+                    "#include \"builder.h\"\n#include \"report.h\"\n"
+                    "int UseReport(Builder& b) { auto& r = b.GetReport(); return r.Score(); }\n");
     write_temp_file(tmp, "callback.h", "struct Ops { void (*Invoke)(void); };\n");
     write_temp_file(tmp, "callback_mirror.h", "struct Ops { void (*Invoke)(void); };\n");
     write_temp_file(tmp, "callback_other.h", "struct Ops { void (*Invoke)(void); };\n");
@@ -31948,6 +31961,8 @@ static int check_cpp_receiver_candidates(bool parallel) {
         {"unique_no_include.UseUniqueNoInclude", "sensor.Sensor.Read", 1},
         {"trace_caller.UseTrace", "trace.Context.GetTrace", 1},
         {"trace_caller.UseTrace", "trace.Trace.Empty", 1},
+        {"report_caller.UseReport", "report.Report.Score", 1},
+        {"report_caller.UseReport", "report.Archive.Score", 0},
         {"callback.UseCallback", "callback.Ops.Invoke", 1},
     };
     if (!s || !project)
