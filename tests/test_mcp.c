@@ -1913,6 +1913,31 @@ TEST(mcp_get_architecture_behavior_evidence_schema) {
     PASS();
 }
 
+TEST(mcp_get_architecture_expected_generation_is_described_as_optional_issue3133) {
+    /* expected_generation is an optional concurrency guard. Calling it
+     * "Required" led clients to invent a value and fail with a mismatch. */
+    const char *schema = cbm_mcp_tool_input_schema("get_architecture");
+    ASSERT_NOT_NULL(schema);
+    yyjson_doc *doc = yyjson_read(schema, strlen(schema), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *param = yyjson_obj_get(yyjson_obj_get(root, "properties"), "expected_generation");
+    ASSERT_NOT_NULL(param);
+    const char *description = yyjson_get_str(yyjson_obj_get(param, "description"));
+    ASSERT_NOT_NULL(description);
+    ASSERT_NULL(strstr(description, "Required"));
+    ASSERT_NOT_NULL(strstr(description, "Optional"));
+    yyjson_val *required = yyjson_obj_get(root, "required");
+    size_t idx;
+    size_t max;
+    yyjson_val *name;
+    yyjson_arr_foreach(required, idx, max, name) {
+        ASSERT_STR_NEQ(yyjson_get_str(name), "expected_generation");
+    }
+    yyjson_doc_free(doc);
+    PASS();
+}
+
 TEST(mcp_text_result) {
     char *json = cbm_mcp_text_result("{\"total\":5}", false);
     ASSERT_NOT_NULL(json);
@@ -28915,6 +28940,7 @@ SUITE(mcp) {
     RUN_TEST(mcp_ingest_traces_items_disallow_additional_properties_issue731);
     RUN_TEST(mcp_get_architecture_aspects_schema_enum_pr560);
     RUN_TEST(mcp_get_architecture_behavior_evidence_schema);
+    RUN_TEST(mcp_get_architecture_expected_generation_is_described_as_optional_issue3133);
     RUN_TEST(mcp_text_result);
     RUN_TEST(mcp_text_result_omits_structured_content_for_plain_text);
     RUN_TEST(mcp_text_result_reversibly_encodes_invalid_utf8_as_standard_json);
