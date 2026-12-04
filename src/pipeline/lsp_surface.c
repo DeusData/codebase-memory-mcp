@@ -73,7 +73,10 @@
  * 9: Kotlin defs carry their declared types' identities in "ty" (the Kotlin
  * row of type_scope.c); "ret" holds a Kotlin function's declared return type,
  * "spt" a nullable parameter's user type (`t: Foo?`: Foo, not "?"), and "emb"
- * every segment of a supertype (`: a.b.Base()`: a.b.Base, not "a"). A
+ * every segment of a supertype (`: a.b.Base()`: a.b.Base, not "a"); "rt" of a
+ * Kotlin member type is the type whose body declares it, and "mu" marks a
+ * Kotlin type whose declaration meets a region its file did not parse (its
+ * member types are not all listed). A
  * version-8 surface holds a Kotlin file's defs without them: a dependent
  * re-resolved against it would lose the engine answers a full index gives
  * through that file's declared types; it must be re-extracted. */
@@ -878,6 +881,9 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "sk", d->supertype_kinds);
         add_str_or_null(doc, o, "mr", d->member_rules);
         yyjson_mut_obj_add_bool(doc, o, "sg", d->is_singleton);
+        if (d->members_unread) {
+            yyjson_mut_obj_add_bool(doc, o, "mu", true);
+        }
         add_str_or_null(doc, o, "mx", d->mixin_refs);
         /* Stored for the routes that resolve against this row without
          * re-extracting it; never hashed (see SURFACE_CODEC_VERSION). */
@@ -1295,6 +1301,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->decorators = arena_str_array(arena, yyjson_obj_get(o, "dec"), true, &dec_count);
         d->alias_target = arena_str_or_null(arena, yyjson_obj_get(o, "al"));
         d->is_singleton = yyjson_get_bool(yyjson_obj_get(o, "sg"));
+        d->members_unread = yyjson_get_bool(yyjson_obj_get(o, "mu"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
         d->supertype_kinds = arena_str_or_null(arena, yyjson_obj_get(o, "sk"));

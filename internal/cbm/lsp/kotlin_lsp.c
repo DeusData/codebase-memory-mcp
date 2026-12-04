@@ -6249,6 +6249,9 @@ static void kt_register_cross_def(CBMTypeRegistry *reg, CBMArena *arena, const C
         rt.short_name = d->short_name;
         rt.origin_module = d->def_module_qn;
         rt.is_interface = (strcmp(d->label, "Interface") == 0) || d->is_interface;
+        if (d->members_unread) {
+            rt.member_flags |= CBM_MEMBERS_TYPES_UNREAD;
+        }
         if (field_map) {
             const KtCrossFieldList *fl =
                 (const KtCrossFieldList *)cbm_ht_get((CBMHashTable *)field_map,

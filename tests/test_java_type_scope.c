@@ -938,6 +938,47 @@ static const jts_file_t JTS_FILES[] = {
      "public class X42 {\n"
      "    public String ping42() { return \"p42.X42.ping42\"; }\n"
      "}\n"},
+    /* 43 */
+    {"src/main/java/hit43/Right43.java",
+     "package hit43;\n\n"
+     "public class Right43 {\n"
+     "    public String hit43() { return \"hit43.Right43.hit43\"; }\n"
+     "}\n"},
+    {"src/main/java/hit43/Wrong43.java",
+     "package hit43;\n\n"
+     "public class Wrong43 {\n"
+     "    public String hit43() { return \"hit43.Wrong43.hit43\"; }\n"
+     "}\n"},
+    {"src/main/java/base43/Base43.java",
+     "package base43;\n\n"
+     "import hit43.*;\n\n"
+     "public class Base43 {\n"
+     "    public static class Key43 {\n"
+     "        public Right43 pick43() { return new Right43(); }\n"
+     "    }\n\n"
+     "    int bad43() { return 1 +; }\n"
+     "}\n"},
+    {"src/main/java/twin43/Key43.java",
+     "package twin43;\n\n"
+     "import hit43.*;\n\n"
+     "public class Key43 {\n"
+     "    public Wrong43 pick43() { return new Wrong43(); }\n"
+     "}\n"},
+    {"src/main/java/twin43/Imp43.java",
+     "package twin43;\n\n"
+     "import hit43.*;\n\n"
+     "public class Imp43 {\n"
+     "    public Right43 pick43() { return new Right43(); }\n"
+     "}\n"},
+    {"src/main/java/sub43/Sub43.java",
+     "package sub43;\n\n"
+     "import base43.Base43;\n"
+     "import twin43.Imp43;\n"
+     "import twin43.Key43;\n\n"
+     "public class Sub43 extends Base43 {\n"
+     "    String inh43() { return new Key43().pick43().hit43(); }\n\n"
+     "    String imp43() { return new Imp43().pick43().hit43(); }\n"
+     "}\n"},
 };
 
 static void jts_write_fixture(const char *tmp, int filler) {
@@ -1483,6 +1524,19 @@ static int jts_check_member_beside_method(jts_index_t *ix) {
     ok &= jts_expect_engine(ix, "run41", "ping41", "q41.Z41.ping41");
     ok &= jts_expect_engine(ix, "via41", "ping41", "q41.Z41.ping41");
     ok &= jts_expect_engine(ix, "use42", "ping42", "p42.Outer42.X42.ping42");
+    return ok;
+}
+
+/* 43: Base43's file has a region the parser does not read (bad43). Java never
+ * marks a type whose declaration meets one (CBM_MEMBERS_TYPES_UNREAD is
+ * Kotlin's: its parser loses nested types there, Java's keeps them), so its
+ * answers are as before: Base43's member Key43 over the single-type import
+ * twin43.Key43, and the import twin43.Imp43, which no type declares as a
+ * member (a Base43 marked as unread would withhold that one). Both calls
+ * reach Right43. */
+static int jts_check_parse_broken_base(jts_index_t *ix) {
+    int ok = jts_expect_engine(ix, "inh43", "hit43", "hit43.Right43.hit43");
+    ok &= jts_expect_engine(ix, "imp43", "hit43", "hit43.Right43.hit43");
     return ok;
 }
 
@@ -2798,6 +2852,7 @@ JTS_ROUTES(jvm_packages_only, jts_check_jvm_packages_only)
 JTS_ROUTES(scala_receiver, jts_check_scala_receiver)
 JTS_ROUTES(groovy_receiver_is_a_stated_limit, jts_check_groovy_receiver_limit)
 JTS_ROUTES(member_beside_method, jts_check_member_beside_method)
+JTS_ROUTES(parse_broken_base_unchanged, jts_check_parse_broken_base)
 
 SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_single_import_sequential);
@@ -2860,6 +2915,8 @@ SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_groovy_receiver_is_a_stated_limit_parallel);
     RUN_TEST(java_type_scope_member_beside_method_sequential);
     RUN_TEST(java_type_scope_member_beside_method_parallel);
+    RUN_TEST(java_type_scope_parse_broken_base_unchanged_sequential);
+    RUN_TEST(java_type_scope_parse_broken_base_unchanged_parallel);
     RUN_TEST(java_type_scope_routes_agree);
     RUN_TEST(java_type_scope_incremental_import_edit);
     RUN_TEST(java_type_scope_old_codec_surface_not_reused);

@@ -1637,6 +1637,39 @@ static const char *pxc_go_mask_type_params(CBMArena *arena, const char *text, co
     return out;
 }
 
+/* Whether lines [start, end] meet a region of the file the parser did not
+ * read (CBMFileResult.error_ranges, "s-e,s-e[,+N]"). Ranges the cap dropped
+ * ("+N"), or an incomplete parse without a list, meet every span. */
+static bool pxc_meets_parse_gap(const CBMFileResult *fr, uint32_t start, uint32_t end) {
+    if (!fr || !fr->parse_incomplete) {
+        return false;
+    }
+    const char *p = fr->error_ranges;
+    if (!p) {
+        return true;
+    }
+    while (*p) {
+        char *q = NULL;
+        unsigned long s = strtoul(p, &q, 10);
+        if (*p == '+' || !q || q == p || *q != '-') {
+            return true;
+        }
+        p = q + 1;
+        unsigned long e = strtoul(p, &q, 10);
+        if (!q || q == p || s > e) {
+            return true;
+        }
+        if (s <= end && e >= start) {
+            return true;
+        }
+        p = *q == ',' ? q + 1 : q;
+        if (*q && *q != ',') {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Convert one CBMDefinition into a CBMLSPDef. Returns 0 on success, -1
  * to skip (unsupported label or missing required field). dst gets borrowed
  * pointers into src and into `arena` for synthesised composites. */
@@ -2460,8 +2493,15 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
             bs.py_ix = &py_ix;
         }
         for (int di = 0; di < fr->defs.count; di++) {
-            if (pxc_build_lsp_def(arena, &fr->defs.items[di], def_modules[fi], namespace_name,
-                                  files[fi].language, &defs[idx], bs.reg ? &bs : NULL) == 0) {
+            const CBMDefinition *src = &fr->defs.items[di];
+            if (pxc_build_lsp_def(arena, src, def_modules[fi], namespace_name, files[fi].language,
+                                  &defs[idx], bs.reg ? &bs : NULL) == 0) {
+                /* A Kotlin type whose declaration the parser broke (a class
+                 * recovered from an ERROR region, or one around it) lists
+                 * no reliable member types: the walk meets it as unseen. */
+                defs[idx].members_unread = files[fi].language == CBM_LANG_KOTLIN &&
+                                           cbm_label_is_type_like(src->label) &&
+                                           pxc_meets_parse_gap(fr, src->start_line, src->end_line);
                 idx++;
             }
         }

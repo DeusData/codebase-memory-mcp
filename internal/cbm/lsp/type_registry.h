@@ -166,6 +166,10 @@ enum {
     CBM_MEMBERS_REOPENED_EXTERNAL = 1u << 2,
     /* Two declarations of the type disagree on its ancestry. */
     CBM_MEMBERS_DECLS_DISAGREE = 1u << 3,
+    /* JVM: the type's member types are not all listed (its declaration
+     * meets a region of its file the parser did not read): the member-type
+     * walk meets it as a project type it cannot see (rule i). */
+    CBM_MEMBERS_TYPES_UNREAD = 1u << 4,
 };
 
 /* A rename a type applies to the members its mixins bring in. */

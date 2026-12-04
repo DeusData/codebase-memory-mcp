@@ -133,6 +133,10 @@ typedef struct {
     /* The rules the type's mixin uses apply to their members, as
      * CBMDefTypeFacts.member_rules (PHP `insteadof` / `as`). NULL = none. */
     const char *member_rules;
+    /* JVM: the type's declaration meets a region its file did not parse
+     * (CBMFileResult.error_ranges), so its member types are not all listed
+     * (CBM_MEMBERS_TYPES_UNREAD). Kotlin today. */
+    bool members_unread;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

@@ -911,6 +911,9 @@ static const char *java_inherited_member(const CBMTypeRegistry *reg, CBMArena *a
             }
             continue;
         }
+        if (st->member_flags & CBM_MEMBERS_TYPES_UNREAD) {
+            *unseen |= CBM_JVM_UNSEEN_PROJECT; /* may declare `name`; no list says */
+        }
         for (int k = 0; st->embedded_types && st->embedded_types[k]; k++) {
             java_type_queue_push(arena, &q, st->embedded_types[k]);
         }
@@ -1038,6 +1041,10 @@ static unsigned java_class_unseen(const CBMTypeRegistry *reg, CBMArena *arena, C
             if (!t) {
                 u |= kind;
                 continue;
+            }
+            const CBMRegisteredType *trt = cbm_registry_lookup_type(reg, t);
+            if (trt && (trt->member_flags & CBM_MEMBERS_TYPES_UNREAD)) {
+                u |= CBM_JVM_UNSEEN_PROJECT;
             }
             JavaUnseenMemo *tm = java_unseen_memo_at(memo, arena, t);
             if (tm && tm->state == 2) {

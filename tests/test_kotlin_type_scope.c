@@ -2152,6 +2152,78 @@ static int kts_check_inherit_kinds(KtsIndex *ix) {
 
 KTS_FILES_ROUTES(inherited_member_kinds, KTS_INHERIT_KINDS_FILES, kts_check_inherit_kinds)
 
+/* A base the parser breaks (kotlinc 2.2.20: useQ2p and useQ2q print
+ * p2p.NA2p.tail2p, each base's member Q2 beating the import).
+ * tree-sitter-kotlin parses Base2p, a nest written on one line, only
+ * partially: the class comes back from the recovery with no owner, so its
+ * member types are not all listed, and the walk meets Base2p as a type it
+ * cannot see. No engine answer: main's edge (suffix_match) stands alone.
+ * Base2q, the same base over several lines, is the control: the engine
+ * answers. */
+static const KtsFile KTS_INHERIT_PARSE_FILES[] = {
+    {"src/main/kotlin/r2p/Imp2p.kt",
+     "package r2p\n"
+     "\n"
+     "class RA2p {\n"
+     "    fun tail2p(): String = \"r2p.RA2p.tail2p\"\n"
+     "}\n"
+     "\n"
+     "class Q2p {\n"
+     "    fun ping2p(): RA2p = RA2p()\n"
+     "}\n"
+     "\n"
+     "class Q2q {\n"
+     "    fun ping2p(): RA2p = RA2p()\n"
+     "}\n"},
+    {"src/main/kotlin/p2p/NA2p.kt",
+     "package p2p\n"
+     "\n"
+     "class NA2p {\n"
+     "    fun tail2p(): String = \"p2p.NA2p.tail2p\"\n"
+     "}\n"},
+    {"src/main/kotlin/p2p/Base2p.kt",
+     "package p2p\n"
+     "\n"
+     "open class Base2p { class Q2p { fun ping2p(): NA2p = NA2p() } }\n"},
+    {"src/main/kotlin/p2p/Base2q.kt",
+     "package p2p\n"
+     "\n"
+     "open class Base2q {\n"
+     "    class Q2q {\n"
+     "        fun ping2p(): NA2p = NA2p()\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/kotlin/o2p/Sub2p.kt",
+     "package o2p\n"
+     "\n"
+     "import p2p.Base2p\n"
+     "import r2p.Q2p\n"
+     "\n"
+     "class Sub2p : Base2p() {\n"
+     "    fun useQ2p(): String = Q2p().ping2p().tail2p()\n"
+     "}\n"},
+    {"src/main/kotlin/o2p/Sub2q.kt",
+     "package o2p\n"
+     "\n"
+     "import p2p.Base2q\n"
+     "import r2p.Q2q\n"
+     "\n"
+     "class Sub2q : Base2q() {\n"
+     "    fun useQ2q(): String = Q2q().ping2p().tail2p()\n"
+     "}\n"},
+};
+
+static int kts_check_inherit_parse(KtsIndex *ix) {
+    static const char *const pairs[][2] = {{"useQ2p", "tail2p"}, {"useQ2q", "tail2p"}};
+    kts_print_edges(ix, "parse", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    int ok = kts_expect_edge_by(ix, "useQ2p", "tail2p", "p2p.NA2p.NA2p.tail2p", "suffix_match");
+    ok &= kts_expect_engine(ix, "useQ2q", "tail2p", "p2p.NA2p.NA2p.tail2p");
+    return ok;
+}
+
+KTS_FILES_ROUTES(inherited_parse_broken_base_withheld, KTS_INHERIT_PARSE_FILES,
+                 kts_check_inherit_parse)
+
 /* One file: `class O : A0()` (an ancestry A0 .. A<d-1> of d classes) holds n
  * nested classes, each with a method declaring a `Help` local. Each local's
  * type name walks the classes around it; the member walk of O's ancestry is
@@ -2375,6 +2447,8 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_inherited_unseen_memo_per_file_parallel);
     RUN_TEST(kotlin_type_scope_inherited_member_kinds_sequential);
     RUN_TEST(kotlin_type_scope_inherited_member_kinds_parallel);
+    RUN_TEST(kotlin_type_scope_inherited_parse_broken_base_withheld_sequential);
+    RUN_TEST(kotlin_type_scope_inherited_parse_broken_base_withheld_parallel);
     RUN_TEST(kotlin_type_scope_nested_owner_is_no_method);
     RUN_TEST(kotlin_type_scope_growth_member_walk_ladder);
     RUN_TEST(kotlin_type_scope_shared_registry_not_built_without_memory);
