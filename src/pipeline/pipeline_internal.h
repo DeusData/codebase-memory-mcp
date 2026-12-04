@@ -1892,8 +1892,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      IMPORTS edge (extract_imports.c parse_java_imports). An index built
  *      before holds the last package or type segment there, one edge per
  *      import, so it rebuilds once on upgrade.
+ *  23: Rust `generic_function` call nodes (turbofish calls such as
+ *      `parse::<T>()`) now unwrap their `function` child during callee
+ *      extraction (extract_calls.c), so their CALLS edges are present. An
+ *      index built before omitted those call sites, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 22 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 23 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
