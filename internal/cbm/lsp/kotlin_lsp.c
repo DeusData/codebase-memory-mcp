@@ -1301,18 +1301,17 @@ static const CBMRegisteredType *kt_own_type(const KotlinLSPContext *ctx, const c
     return t && !t->origin_module ? t : NULL;
 }
 
-/* The answer for the classifier this file declares at `qn` (`name` in some
- * class): the QN the same-package step returns for it (`<package>.<name>`)
- * where the registry holds it, else `qn`. */
-static const char *kt_own_classifier_answer(KotlinLSPContext *ctx, const char *qn,
-                                            const char *name) {
+/* The answer for a classifier this file declares (`name` in some class): the
+ * QN the same-package step answers for it, `<package>.<name>` (`<name>` in
+ * the default package), the one its members are registered under on the
+ * file's own run and on the cross run alike. Its nested QN names the right
+ * class but no member: the file's own run registers the nested class there
+ * without them, so a call on it got no answer. */
+static const char *kt_own_classifier_answer(KotlinLSPContext *ctx, const char *name) {
     if (ctx->package_qn && ctx->package_qn[0]) {
-        char *flat = kt_join_dot(ctx->arena, ctx->package_qn, name);
-        if (flat && cbm_registry_lookup_type(ctx->registry, flat)) {
-            return flat;
-        }
+        return kt_join_dot(ctx->arena, ctx->package_qn, name);
     }
-    return qn;
+    return cbm_arena_strdup(ctx->arena, name);
 }
 
 /* The answer for a member type the walk found: a type this file declares
@@ -1323,7 +1322,7 @@ static const char *kt_member_answer(KotlinLSPContext *ctx, const char *qn, const
     size_t pkg_len = ctx->package_qn ? strlen(ctx->package_qn) : 0;
     bool in_package =
         pkg_len == 0 || (strncmp(qn, ctx->package_qn, pkg_len) == 0 && qn[pkg_len] == '.');
-    return in_package && kt_own_type(ctx, qn) ? kt_own_classifier_answer(ctx, qn, name) : qn;
+    return in_package && kt_own_type(ctx, qn) ? kt_own_classifier_answer(ctx, name) : qn;
 }
 
 /* The classifier `name` that a class of this file around the use declares or
@@ -1356,7 +1355,7 @@ static const char *kt_enclosing_classifier(KotlinLSPContext *ctx, const char *na
         CBM_LSP_WORK(1);
         char *qn = cbm_arena_sprintf(ctx->arena, "%.*s.%s", (int)len, cls, name);
         if (kt_own_type(ctx, qn)) {
-            return kt_own_classifier_answer(ctx, qn, name);
+            return kt_own_classifier_answer(ctx, name);
         }
         char *level = cbm_arena_strndup(ctx->arena, cls, len);
         bool unnamed = false;

@@ -1390,6 +1390,159 @@ static int kts_check_nested_beats_import(KtsIndex *ix) {
 
 KTS_FILES_ROUTES(nested_beats_import, KTS_NESTED_FILES, kts_check_nested_beats_import)
 
+/* Nested classes used inside their outer class (kotlinc 2.2.20: each method
+ * returns its own name, javap shows the member bound): a method through a
+ * local beside another nested class's property of the method's name
+ * (useA2q), a method of a unique name (useW2q), a private nested data class
+ * built through its secondary constructor (useC2q). Main answers each by
+ * the engine; the nested class's name must be the QN its members are
+ * registered under, on the file's own run as on the cross run. */
+static const KtsFile KTS_NESTED_LOCAL_FILES[] = {
+    {"src/main/kotlin/q2q/Holder2q.kt",
+     "package q2q\n"
+     "\n"
+     "class Holder2q {\n"
+     "    fun useA2q(): String {\n"
+     "        val p = P2q()\n"
+     "        return p.a(3)\n"
+     "    }\n"
+     "\n"
+     "    fun useW2q(): String {\n"
+     "        val w = W2q()\n"
+     "        return w.writeW2q(1)\n"
+     "    }\n"
+     "\n"
+     "    fun useC2q(): String {\n"
+     "        val c = C2q(\"x\")\n"
+     "        return c.show2q()\n"
+     "    }\n"
+     "\n"
+     "    class P2q {\n"
+     "        fun a(x: Int): String = \"q2q.Holder2q.P2q.a\"\n"
+     "    }\n"
+     "\n"
+     "    class R2q {\n"
+     "        val a: String = \"q2q.Holder2q.R2q.a\"\n"
+     "    }\n"
+     "\n"
+     "    class W2q {\n"
+     "        fun writeW2q(x: Int): String = \"q2q.Holder2q.W2q.writeW2q\"\n"
+     "    }\n"
+     "\n"
+     "    private data class C2q(val v: String, val w: Int) {\n"
+     "        constructor(v: String) : this(v, 0)\n"
+     "\n"
+     "        fun show2q(): String = \"q2q.Holder2q.C2q.show2q\"\n"
+     "    }\n"
+     "}\n"},
+};
+
+static int kts_check_nested_local(KtsIndex *ix) {
+    static const char *const pairs[][2] = {
+        {"useA2q", "a"}, {"useW2q", "writeW2q"}, {"useC2q", "C2q"}, {"useC2q", "show2q"}};
+    kts_print_edges(ix, "local", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    int ok = kts_expect_engine(ix, "useA2q", "a", "q2q.Holder2q.P2q.a");
+    ok &= kts_expect_engine(ix, "useW2q", "writeW2q", "q2q.Holder2q.W2q.writeW2q");
+    ok &= kts_expect_engine(ix, "useC2q", "C2q", "q2q.Holder2q.C2q.C2q");
+    ok &= kts_expect_engine(ix, "useC2q", "show2q", "q2q.Holder2q.C2q.show2q");
+    return ok;
+}
+
+KTS_FILES_ROUTES(nested_local_members, KTS_NESTED_LOCAL_FILES, kts_check_nested_local)
+
+#define KTS_OUTER2R_SOURCE                    \
+    "package o2r\n"                           \
+    "\n"                                      \
+    "import r2r.X2r\n"                        \
+    "\n"                                      \
+    "class Outer2r {\n"                       \
+    "    fun in2r(): String {\n"              \
+    "        val x = X2r()\n"                 \
+    "        return x.ping2r().tail2r()\n"    \
+    "    }\n"                                 \
+    "\n"                                      \
+    "    class X2r {\n"                       \
+    "        fun ping2r(): NA2r = NA2r()\n"   \
+    "    }\n"                                 \
+    "}\n"                                     \
+    "\n"                                      \
+    "fun out2r(): String {\n"                 \
+    "    val x = X2r()\n"                     \
+    "    return x.ping2r().tail2r()\n"        \
+    "}\n"
+
+/* A nested class and an imported class of one name (kotlinc 2.2.20: in2r,
+ * inside Outer2r, prints o2r.NA2r.tail2r through the nested X2r; out2r, a
+ * top-level function of the same file, prints r2r.RA2r.tail2r through the
+ * import). Main draws both by suffix_match, out2r to the nested class's. */
+static const KtsFile KTS_NESTED_IMPORT_FILES[] = {
+    {"src/main/kotlin/r2r/RA2r.kt",
+     "package r2r\n"
+     "\n"
+     "class RA2r {\n"
+     "    fun tail2r(): String = \"r2r.RA2r.tail2r\"\n"
+     "}\n"},
+    {"src/main/kotlin/r2r/X2r.kt",
+     "package r2r\n"
+     "\n"
+     "class X2r {\n"
+     "    fun ping2r(): RA2r = RA2r()\n"
+     "}\n"},
+    {"src/main/kotlin/o2r/NA2r.kt",
+     "package o2r\n"
+     "\n"
+     "class NA2r {\n"
+     "    fun tail2r(): String = \"o2r.NA2r.tail2r\"\n"
+     "}\n"},
+    {"src/main/kotlin/o2r/Outer2r.kt", KTS_OUTER2R_SOURCE},
+};
+
+/* ping2r has a twin of the same `Class.method` tail, which the join cannot
+ * place (main and this change draw it by suffix_match); the next call's
+ * tail2r shows which class the engine picked. */
+static int kts_check_nested_import(KtsIndex *ix) {
+    static const char *const pairs[][2] = {{"in2r", "tail2r"}, {"out2r", "tail2r"}};
+    kts_print_edges(ix, "nestimp", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    int ok = kts_expect_engine(ix, "in2r", "tail2r", "o2r.NA2r.NA2r.tail2r");
+    ok &= kts_expect_engine(ix, "out2r", "tail2r", "r2r.RA2r.RA2r.tail2r");
+    return ok;
+}
+
+KTS_FILES_ROUTES(nested_import_inside_outside, KTS_NESTED_IMPORT_FILES, kts_check_nested_import)
+
+/* The same file on its own run (the extractor's, no cross registry), which
+ * the cross run's answers are joined with: a call the two runs name
+ * differently is dropped. Inside Outer2r the nested X2r is named as the
+ * cross run names it (o2r.X2r: no ping2r answer here, or o2r.X2r.ping2r),
+ * never by its nested QN; outside it, never the nested class. */
+TEST(kotlin_type_scope_nested_import_own_run) {
+    CBMFileResult *r =
+        cbm_extract_file(KTS_OUTER2R_SOURCE, (int)strlen(KTS_OUTER2R_SOURCE), CBM_LANG_KOTLIN,
+                         "ktsown", "src/main/kotlin/o2r/Outer2r.kt", 0, NULL, NULL);
+    ASSERT_NOT_NULL(r);
+    const char *in_callee = NULL;
+    const char *out_callee = NULL;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        printf("\n  own run: %s -> %s [%s]", rc->caller_qn ? rc->caller_qn : "-",
+               rc->callee_qn ? rc->callee_qn : "-", rc->strategy ? rc->strategy : "-");
+        bool ping = rc->callee_qn && kts_ends_with(rc->callee_qn, ".ping2r");
+        if (ping && rc->caller_qn && kts_ends_with(rc->caller_qn, ".in2r")) {
+            in_callee = rc->callee_qn;
+        }
+        if (ping && rc->caller_qn && kts_ends_with(rc->caller_qn, ".out2r")) {
+            out_callee = rc->callee_qn;
+        }
+    }
+    printf("\n");
+    bool in_ok = !in_callee || strcmp(in_callee, "o2r.X2r.ping2r") == 0;
+    bool out_ok = !out_callee || strncmp(out_callee, "r2r.", 4) == 0;
+    cbm_free_result(r);
+    ASSERT_TRUE(in_ok);
+    ASSERT_TRUE(out_ok);
+    PASS();
+}
+
 /* ── A chain whose head is a value is no package spelling ────────────────── */
 
 /* Exactly one CALLS edge for (caller, leaf): to `want`, by `strategy`. */
@@ -2426,6 +2579,11 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_flattened_twins_parallel);
     RUN_TEST(kotlin_type_scope_nested_beats_import_sequential);
     RUN_TEST(kotlin_type_scope_nested_beats_import_parallel);
+    RUN_TEST(kotlin_type_scope_nested_local_members_sequential);
+    RUN_TEST(kotlin_type_scope_nested_local_members_parallel);
+    RUN_TEST(kotlin_type_scope_nested_import_inside_outside_sequential);
+    RUN_TEST(kotlin_type_scope_nested_import_inside_outside_parallel);
+    RUN_TEST(kotlin_type_scope_nested_import_own_run);
     RUN_TEST(kotlin_type_scope_value_head_chain_sequential);
     RUN_TEST(kotlin_type_scope_value_head_chain_parallel);
     RUN_TEST(kotlin_type_scope_value_head_set_fails_closed);
