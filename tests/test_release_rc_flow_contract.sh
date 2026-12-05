@@ -143,8 +143,23 @@ if undraft < 0 or go_push < 0 or go_push < undraft:
     failures.append("publish-final: must push refs/tags/pkg/go/<v> AFTER the un-draft step")
 
 # 6. pins and the order of the npm steps
-if not re.search(r"npm install -g npm@\d+\.\d+\.\d+\s*$", pub, re.M):
-    failures.append("publish-registries: the npm CLI must be pinned to an exact version")
+# npm comes from an exactly pinned Node release, never from `npm install`: an
+# install not pinned by hash is an open OSSF Scorecard finding, and an open
+# code-scanning alert stops every release at its CodeQL gate (alert #96).
+if not re.search(r"^          node-version: '\d+\.\d+\.\d+'$", pub, re.M):
+    failures.append("publish-registries: Node must be pinned to an exact version (it brings the npm CLI)")
+if not re.search(r'test "\$\(npm --version\)" = \d+\.\d+\.\d+', pub):
+    failures.append("publish-registries: must assert the exact npm CLI version")
+for line in release.splitlines():
+    if re.search(r"\bnpm (install|i)\b", line) and not line.strip().startswith("#"):
+        failures.append(f"release.yml: no `npm install` (Scorecard pinned-dependencies): {line.strip()}")
+
+# Run names filter the two channels apart.
+run_name = re.search(r"^run-name: (.+)$", release, re.M)
+for fragment in ("'release-rc (scheduled)'", "'release-rc (next)'", "format('release-rc {0}', inputs.version)",
+                 "format('release-stable {0}', inputs.version)", "contains(inputs.version, '-rc.')"):
+    if not run_name or fragment not in run_name.group(1):
+        failures.append(f"release.yml: run-name lacks {fragment}")
 if not re.search(r"uses: pypa/gh-action-pypi-publish@[0-9a-f]{40} ", pub):
     failures.append("publish-registries: pypa/gh-action-pypi-publish must be pinned by commit SHA")
 if "skip-existing: true" not in pub:
