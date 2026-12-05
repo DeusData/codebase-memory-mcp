@@ -14,6 +14,7 @@
 #include "../src/foundation/compat_fs.h"
 #include "test_framework.h"
 #include "test_helpers.h"
+#include "test_routes.h"
 #include "cbm.h"
 #include "pipeline/pass_lsp_cross.h"
 #include "pipeline/pipeline.h"
@@ -235,7 +236,7 @@ static int kts_index(KtsIndex *ix, int filler) {
     if (!p) {
         return -1;
     }
-    int rc = cbm_pipeline_run(p);
+    int rc = test_route_run(p, filler == 0 ? TEST_ROUTE_SEQUENTIAL : TEST_ROUTE_PARALLEL);
     cbm_pipeline_free(p);
     if (rc != 0 || sqlite3_open_v2(ix->db_path, &ix->db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
         return -1;
@@ -842,7 +843,7 @@ static int kts_signature_through_pipeline(int filler) {
     int ok = 0;
     char *json = NULL;
     cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
-    if (p && cbm_pipeline_run(p) == 0) {
+    if (p && test_route_run(p, filler == 0 ? TEST_ROUTE_SEQUENTIAL : TEST_ROUTE_PARALLEL) == 0) {
         sqlite3 *db = NULL;
         sqlite3_stmt *st = NULL;
         if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
@@ -967,7 +968,7 @@ static int kts_marks_through_pipeline(int filler) {
     snprintf(db_path, sizeof(db_path), "%s/ktmk.db", tmp);
     char *json = NULL;
     cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
-    if (p && cbm_pipeline_run(p) == 0) {
+    if (p && test_route_run(p, filler == 0 ? TEST_ROUTE_SEQUENTIAL : TEST_ROUTE_PARALLEL) == 0) {
         sqlite3 *db = NULL;
         sqlite3_stmt *st = NULL;
         if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
@@ -1118,7 +1119,7 @@ static int kts_override_through_pipeline(int filler) {
     char *base = NULL;
     char *sub = NULL;
     cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
-    if (p && cbm_pipeline_run(p) == 0) {
+    if (p && test_route_run(p, filler == 0 ? TEST_ROUTE_SEQUENTIAL : TEST_ROUTE_PARALLEL) == 0) {
         base = kts_row_of(db_path, "src/main/kotlin/om2/Base2o.kt");
         sub = kts_row_of(db_path, "src/main/kotlin/om2/Sub2o.kt");
     }
@@ -1188,7 +1189,7 @@ static int kts_index_files(KtsIndex *ix, const KtsFile *files, size_t count, int
     if (!p) {
         return -1;
     }
-    int rc = cbm_pipeline_run(p);
+    int rc = test_route_run(p, filler == 0 ? TEST_ROUTE_SEQUENTIAL : TEST_ROUTE_PARALLEL);
     cbm_pipeline_free(p);
     if (rc != 0 || sqlite3_open_v2(ix->db_path, &ix->db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
         return -1;
