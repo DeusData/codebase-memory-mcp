@@ -1675,6 +1675,7 @@ extern void suite_fqn(void);
 extern void suite_route_canon(void);
 extern void suite_path_alias(void);
 extern void suite_site_bind(void);
+extern void suite_site_bind_dart(void);
 extern void suite_scope_facts(void);
 extern void suite_include_path(void);
 extern void suite_scope_closure(void);
@@ -2547,6 +2548,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(route_canon);
     RUN_SELECTED_SUITE(path_alias);
     RUN_SELECTED_SUITE(site_bind);
+    RUN_SELECTED_SUITE(site_bind_dart);
     RUN_SELECTED_SUITE(scope_facts);
     RUN_SELECTED_SUITE(include_path);
     RUN_SELECTED_SUITE(scope_closure);

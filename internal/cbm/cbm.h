@@ -1125,6 +1125,13 @@ typedef struct CBMFileResult {
      * `parse_partial` instead. That mismatch is historical, not deliberate —
      * do not copy it. */
     bool parse_unusable;
+    /* The syntax tree holds an ERROR or MISSING node anywhere, as parsed,
+     * before any error region is counted as recovered. Narrower flags:
+     * has_error says the extraction failed (no tree, a timeout), and
+     * parse_incomplete keeps only the regions left once the recovered ones
+     * are subtracted, so a tree with an error can leave both false. Read by
+     * the site hook's Dart call answers only. */
+    bool tree_has_error;
     const char *error_ranges;
     int error_region_count;
     bool is_test_file;
