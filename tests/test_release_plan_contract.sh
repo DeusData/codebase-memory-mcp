@@ -120,6 +120,14 @@ for bad in ("0.12.2", "v0.12.2-beta.1", "v1.0-1", "v0.12.2-rc.0", "v0.12.2-rc.01
         continue  # an empty dispatch is the RC-on-demand path, checked below
     code, out, err = run("--event", "workflow_dispatch", "--requested-version", bad)
     expect(f"dispatch {bad!r} is refused", refused(code, out, err), f"{code} {out} {err}")
+# A dispatched candidate must be above the newest stable (v0.12.1 here): an RC
+# of a line that already shipped would put npm `next` behind `latest`.
+for below in ("v0.12.1-rc.1", "v0.12.0-rc.3", "v0.9.1-rc.2"):
+    code, out, err = run("--event", "workflow_dispatch", "--requested-version", below)
+    expect(f"dispatched RC {below} below the newest stable is refused", refused(code, out, err), f"{code} {out} {err}")
+code, out, err = run("--event", "workflow_dispatch", "--requested-version", "v0.12.2-rc.9")
+expect("a dispatched RC above the newest stable is accepted", code == 0 and out.get("version") == "v0.12.2-rc.9", f"{code} {out} {err}")
+
 code, out, _ = run("--event", "workflow_dispatch")
 expect("an empty dispatch computes the next RC", code == 0 and out.get("version") == "v0.12.2-rc.4" and out.get("environment") == "rc", out)
 
