@@ -149,6 +149,7 @@ static const char *kt_type_qn_of(const CBMType *t);
 static char *kt_join_dot(CBMArena *a, const char *prefix, const char *name);
 static const char *kt_short(const char *qn);
 static const char *kt_own_graph_qn(KotlinLSPContext *ctx, const char *callee_qn);
+static bool kt_companion_member_withheld(KotlinLSPContext *ctx, const char *callee_qn);
 static char *kt_node_text(KotlinLSPContext *ctx, TSNode node);
 static TSNode kt_child_kind(TSNode parent, const char *kind);
 static TSNode kt_child_kind_named(TSNode parent, const char *kind);
@@ -485,6 +486,10 @@ static void kt_emit_resolved_kind(KotlinLSPContext *ctx, const char *callee_qn,
             strategy = "lsp_kt_any";
             confidence = confidence < KT_CONF_PARTIAL ? confidence : KT_CONF_PARTIAL;
         }
+    }
+    /* A companion member the graph holds no node for: no row (both runs). */
+    if (kt_companion_member_withheld(ctx, callee_qn)) {
+        return;
     }
     /* The file's own run names its own declarations by the graph's QN. */
     const char *graph_qn = kt_own_graph_qn(ctx, callee_qn);
@@ -1329,13 +1334,29 @@ static const char *kt_own_classifier_answer(KotlinLSPContext *ctx, const char *q
     return qn;
 }
 
-/* The file's own run: record that the overlay holds a class or named object
- * of this file at `qn`, whose graph QN is the file module followed by
- * `short_name` (the extractor names a Kotlin nested class flat under the
- * file module). */
-static void kt_own_graph_record(KotlinLSPContext *ctx, const char *qn, const char *short_name) {
-    if (ctx->cross_run || !qn || !short_name || !short_name[0] || !ctx->module_qn ||
-        !ctx->module_qn[0]) {
+/* Record that the run's overlay holds a class, named object or companion
+ * object (`companion`) of this file at `qn`. Both runs note a companion
+ * (own_companions); the file's own run notes a class's or named object's
+ * graph QN, the file module followed by `short_name` (the extractor names a
+ * Kotlin nested class flat under the file module), in own_classes. */
+static void kt_own_graph_record(KotlinLSPContext *ctx, const char *qn, const char *short_name,
+                                bool companion) {
+    if (!qn || !short_name || !short_name[0]) {
+        return;
+    }
+    char *key = cbm_arena_strdup(ctx->arena, qn);
+    if (!key) {
+        return;
+    }
+    if (companion) {
+        if (!ctx->own_companions) {
+            ctx->own_companions = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 8);
+        }
+        if (ctx->own_companions) {
+            cbm_ht_set((CBMHashTable *)ctx->own_companions, key, key);
+        }
+    }
+    if (companion || ctx->cross_run || !ctx->module_qn || !ctx->module_qn[0]) {
         return;
     }
     if (!ctx->own_classes) {
@@ -1345,10 +1366,69 @@ static void kt_own_graph_record(KotlinLSPContext *ctx, const char *qn, const cha
         }
     }
     char *graph = kt_join_dot(ctx->arena, ctx->module_qn, short_name);
-    char *key = cbm_arena_strdup(ctx->arena, qn);
-    if (graph && key) {
+    if (graph) {
         cbm_ht_set((CBMHashTable *)ctx->own_classes, key, graph);
     }
+}
+
+/* The file's definitions, for both runs: the names of its functions, methods
+ * and constructors (own_def_names) and, on the file's own run (`with_qns`),
+ * their QNs as the extractor minted them, the graph's QNs (own_graph_defs).
+ * Keys are borrowed from the file's result, which outlives the run. */
+static void kt_own_defs_index(KotlinLSPContext *ctx, const CBMFileResult *own, bool with_qns) {
+    if (!own || own->defs.count <= 0) {
+        return;
+    }
+    CBMHashTable *names = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, (uint32_t)own->defs.count + 1);
+    CBMHashTable *qns =
+        with_qns ? cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, (uint32_t)own->defs.count + 1) : NULL;
+    for (int i = 0; i < own->defs.count; i++) {
+        const CBMDefinition *d = &own->defs.items[i];
+        if (qns && d->qualified_name) {
+            cbm_ht_set(qns, d->qualified_name, (void *)d->qualified_name);
+        }
+        if (names && d->name && d->label &&
+            (strcmp(d->label, "Function") == 0 || strcmp(d->label, "Method") == 0 ||
+             strcmp(d->label, "Constructor") == 0)) {
+            cbm_ht_set(names, d->name, (void *)d->name);
+        }
+    }
+    ctx->own_def_names = names;
+    ctx->own_graph_defs = qns;
+}
+
+/* Free what kt_own_graph_record and kt_own_defs_index built (NULL-safe). */
+static void kt_own_defs_free(KotlinLSPContext *ctx) {
+    cbm_ht_free((CBMHashTable *)ctx->own_classes);
+    cbm_ht_free((CBMHashTable *)ctx->own_companions);
+    cbm_ht_free((CBMHashTable *)ctx->own_graph_defs);
+    cbm_ht_free((CBMHashTable *)ctx->own_def_names);
+    ctx->own_classes = NULL;
+    ctx->own_companions = NULL;
+    ctx->own_graph_defs = NULL;
+    ctx->own_def_names = NULL;
+}
+
+/* Whether a row for `callee_qn` is withheld: a member of a companion object
+ * of the file's classes (own_companions) whose name no function, method or
+ * constructor definition of the file has (own_def_names). The extractor makes
+ * no node for the members of an unnamed companion it parses (and makes one,
+ * under a name that depends on the parse, where it recovers the class from a
+ * broken parse); a member with no definition of its name in the file has no
+ * node under any name, so the row could never reach its own target, and the
+ * call join would place it on another declaration of that name. */
+static bool kt_companion_member_withheld(KotlinLSPContext *ctx, const char *callee_qn) {
+    CBMHashTable *companions = (CBMHashTable *)ctx->own_companions;
+    CBMHashTable *names = (CBMHashTable *)ctx->own_def_names;
+    if (!companions || !names || !callee_qn) {
+        return false;
+    }
+    const char *dot = strrchr(callee_qn, '.');
+    if (!dot || dot == callee_qn || !dot[1]) {
+        return false;
+    }
+    char *owner = cbm_arena_strndup(ctx->arena, callee_qn, (size_t)(dot - callee_qn));
+    return owner && cbm_ht_get(companions, owner) && !cbm_ht_get(names, dot + 1);
 }
 
 /* The key every registry holds a class of this file under, `<package>.<name>`
@@ -2445,7 +2525,7 @@ static void kt_process_class_decl(KotlinLSPContext *ctx, TSNode node) {
     }
 
     cbm_registry_add_type((CBMTypeRegistry *)ctx->registry, rt);
-    kt_own_graph_record(ctx, class_qn, kt_short(class_qn));
+    kt_own_graph_record(ctx, class_qn, kt_short(class_qn), false);
 
     /* Recurse into body for nested types and members */
     TSNode body = kt_child_kind(node, "class_body");
@@ -2531,9 +2611,7 @@ static void kt_process_object_decl(KotlinLSPContext *ctx, TSNode node, bool is_c
 
     rt.is_object = true; /* object / companion object → static-like member calls */
     cbm_registry_add_type((CBMTypeRegistry *)ctx->registry, rt);
-    if (!is_companion) {
-        kt_own_graph_record(ctx, obj_qn, kt_short(obj_qn));
-    }
+    kt_own_graph_record(ctx, obj_qn, kt_short(obj_qn), is_companion);
 
     /* Recurse into body */
     TSNode body = kt_child_kind(node, "class_body");
@@ -6162,22 +6240,13 @@ void cbm_run_kotlin_lsp(CBMArena *arena, CBMFileResult *result, const char *sour
     cbm_arena_init_lazy(&index_arena, KT_INDEX_ARENA_BLOCK);
     ctx.overlay_index_arena = &index_arena;
     registry.tail_arena = &index_arena;
-    /* The graph's QNs of this file's definitions (kt_own_graph_qn). */
-    CBMHashTable *own_defs =
-        cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, (uint32_t)result->defs.count + 1);
-    for (int i = 0; own_defs && i < result->defs.count; i++) {
-        const char *def_qn = result->defs.items[i].qualified_name;
-        if (def_qn) {
-            cbm_ht_set(own_defs, def_qn, (void *)def_qn);
-        }
-    }
-    ctx.own_graph_defs = own_defs;
+    /* This file's definitions (kt_own_graph_qn, kt_companion_member_withheld). */
+    kt_own_defs_index(&ctx, result, true);
 
     kotlin_lsp_process_file(&ctx, use_root);
     cbm_jvm_member_walk_done(&ctx.member_walk);
     cbm_ht_free((CBMHashTable *)ctx.unique_memo); /* NULL-safe */
-    cbm_ht_free((CBMHashTable *)ctx.own_classes); /* NULL-safe */
-    cbm_ht_free(own_defs);                        /* NULL-safe */
+    kt_own_defs_free(&ctx);
     cbm_arena_destroy(&index_arena);
 
     /* Inject kotlin.Any universal-method nodes (toString/equals/hashCode) so the
@@ -6505,7 +6574,7 @@ void cbm_run_kotlin_lsp_cross(CBMArena *arena, const char *source, int source_le
                               const char *module_qn, CBMLSPDef *defs, int def_count,
                               const char **import_names, const char **import_qns, int import_count,
                               TSTree *cached_tree, const struct CBMJavaProjectPackages *packages,
-                              CBMResolvedCallArray *out) {
+                              CBMResolvedCallArray *out, const CBMFileResult *own) {
     if (!arena || !source) {
         return;
     }
@@ -6624,10 +6693,12 @@ void cbm_run_kotlin_lsp_cross(CBMArena *arena, const char *source, int source_le
         }
         kotlin_lsp_add_import(&ctx, import_names[i], import_qns[i], CBM_KT_USE_UNKNOWN);
     }
+    kt_own_defs_index(&ctx, own, false); /* kt_companion_member_withheld */
 
     kotlin_lsp_process_file(&ctx, root);
     cbm_jvm_member_walk_done(&ctx.member_walk);
     cbm_ht_free((CBMHashTable *)ctx.unique_memo); /* NULL-safe */
+    kt_own_defs_free(&ctx);
     cbm_arena_destroy(&idx_arena);
     cbm_ht_free(type_short);
     cbm_ht_free(cross_field_map);
@@ -6821,7 +6892,7 @@ void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source,
                                             const char **import_names, const char **import_qns,
                                             int import_count, TSTree *cached_tree,
                                             const struct CBMJavaProjectPackages *packages,
-                                            CBMResolvedCallArray *out) {
+                                            CBMResolvedCallArray *out, const CBMFileResult *own) {
     if (!arena || !source || !reg || !shared) {
         return;
     }
@@ -6880,10 +6951,12 @@ void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source,
         }
         kotlin_lsp_add_import(&ctx, import_names[i], import_qns[i], CBM_KT_USE_UNKNOWN);
     }
+    kt_own_defs_index(&ctx, own, false); /* kt_companion_member_withheld */
 
     kotlin_lsp_process_file(&ctx, root);
     cbm_jvm_member_walk_done(&ctx.member_walk);
     cbm_ht_free((CBMHashTable *)ctx.unique_memo); /* NULL-safe */
+    kt_own_defs_free(&ctx);
     /* The file's own registrations are its per-file registry work (the
      * complexity gate sums them, as for the other shared-registry engines). */
     cbm_pxc_count_perfile_defs((uint64_t)overlay.type_count + (uint64_t)overlay.func_count);

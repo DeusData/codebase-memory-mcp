@@ -3840,7 +3840,7 @@ static bool pxc_kotlin_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_kotlin_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
                              w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
                              f->tree ? f->tree : f->result->cached_tree,
-                             f->packages ? &packages : NULL, w->out);
+                             f->packages ? &packages : NULL, w->out, f->result);
     return true;
 }
 
@@ -6270,7 +6270,7 @@ static bool pxc_kotlin_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     const CBMJavaProjectPackages *pk = f->packages ? &packages : NULL;
     cbm_run_kotlin_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn,
                                            w->reg, w->shared, visp, f->imp_keys, f->imp_vals,
-                                           f->imp_count, tree, pk, w->out);
+                                           f->imp_count, tree, pk, w->out, f->result);
     pxc_entry_map_free(&seen);
     return true;
 }

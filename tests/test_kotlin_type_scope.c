@@ -1817,6 +1817,71 @@ static int kts_check_nested_self_import(KtsIndex *ix) {
 
 KTS_FILES_ROUTES(nested_self_import, KTS_NESTED_SELF_IMPORT_FILES, kts_check_nested_self_import)
 
+/* Calls of companion members (kotlinc 2.2.20: nested2u prints
+ * c2u.Holder2u.Made2u.Companion.build2u, top2u c2u.Top2u.Companion.create2u,
+ * named2u and sib2u, a call inside the named companion,
+ * c2u.Holder2u.Named2u.Factory.make2u). The extractor makes no node for the
+ * members of an unnamed companion, so a call of one has no target in the
+ * graph; another file's class declares methods of the same names, which no
+ * engine edge may reach. A named companion's members are definitions. */
+static const KtsFile KTS_COMPANION_FILES[] = {
+    {"src/main/kotlin/c2u/Holder2u.kt",
+     "package c2u\n"
+     "\n"
+     "class Holder2u {\n"
+     "    fun nested2u(): String = Made2u.build2u(1)\n"
+     "\n"
+     "    fun named2u(): String = Named2u.make2u()\n"
+     "\n"
+     "    class Made2u {\n"
+     "        companion object {\n"
+     "            fun build2u(n: Int): String = \"c2u.Holder2u.Made2u.Companion.build2u\"\n"
+     "        }\n"
+     "    }\n"
+     "\n"
+     "    class Named2u {\n"
+     "        companion object Factory {\n"
+     "            fun make2u(): String = \"c2u.Holder2u.Named2u.Factory.make2u\"\n"
+     "\n"
+     "            fun sib2u(): String = make2u()\n"
+     "        }\n"
+     "    }\n"
+     "}\n"
+     "\n"
+     "class Top2u {\n"
+     "    companion object {\n"
+     "        fun create2u(): String = \"c2u.Top2u.Companion.create2u\"\n"
+     "    }\n"
+     "}\n"
+     "\n"
+     "fun top2u(): String = Top2u.create2u()\n"},
+    {"src/main/kotlin/d2u/Other2u.kt",
+     "package d2u\n"
+     "\n"
+     "abstract class Other2u {\n"
+     "    abstract fun build2u(n: Int): String\n"
+     "\n"
+     "    abstract fun create2u(): String\n"
+     "\n"
+     "    abstract fun make2u(): String\n"
+     "}\n"},
+};
+
+static int kts_check_companion(KtsIndex *ix) {
+    static const char *const pairs[][2] = {{"nested2u", "build2u"},
+                                           {"top2u", "create2u"},
+                                           {"named2u", "make2u"},
+                                           {"sib2u", "make2u"}};
+    kts_print_edges(ix, "companion", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    int ok = kts_expect_no_engine_to(ix, "nested2u", "build2u", "d2u.Other2u.");
+    ok &= kts_expect_no_engine_to(ix, "top2u", "create2u", "d2u.Other2u.");
+    ok &= kts_expect_no_engine_to(ix, "named2u", "make2u", "d2u.Other2u.");
+    ok &= kts_expect_no_engine_to(ix, "sib2u", "make2u", "d2u.Other2u.");
+    return ok;
+}
+
+KTS_FILES_ROUTES(companion_member_without_node, KTS_COMPANION_FILES, kts_check_companion)
+
 /* ── A chain whose head is a value is no package spelling ────────────────── */
 
 /* Exactly one CALLS edge for (caller, leaf): to `want`, by `strategy`. */
@@ -2866,6 +2931,8 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_nested_self_import_own_run);
     RUN_TEST(kotlin_type_scope_nested_self_import_sequential);
     RUN_TEST(kotlin_type_scope_nested_self_import_parallel);
+    RUN_TEST(kotlin_type_scope_companion_member_without_node_sequential);
+    RUN_TEST(kotlin_type_scope_companion_member_without_node_parallel);
     RUN_TEST(kotlin_type_scope_value_head_chain_sequential);
     RUN_TEST(kotlin_type_scope_value_head_chain_parallel);
     RUN_TEST(kotlin_type_scope_value_head_set_fails_closed);

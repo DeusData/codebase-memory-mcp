@@ -185,11 +185,21 @@ typedef struct KotlinLSPContext {
      * what it emits for one of them, or a method of one, is a name the call
      * join compares as its target (kt_own_graph_qn). Freed when its run ends. */
     void *own_classes;
+    /* Both runs: the companion objects of the file's classes, keyed by the QN
+     * the run's overlay holds each under (a CBMHashTable). */
+    void *own_companions;
     /* The file's own run only: the QNs of the file's definitions as the
      * extractor minted them, the graph's QNs (a CBMHashTable, keys borrowed
      * from the file's result). A mapped answer is emitted only when it is one
      * of them, so the run never spells a node the graph does not hold. */
     void *own_graph_defs;
+    /* Both runs: the names of the file's function, method and constructor
+     * definitions (a CBMHashTable, keys borrowed from the file's result). A
+     * row for a member of one of own_companions whose name no definition of
+     * the file has is not emitted: the graph holds no node for it under any
+     * name, so the call join could only place it on another declaration
+     * (kt_companion_member_withheld). NULL: the test is not made. */
+    void *own_def_names;
 } KotlinLSPContext;
 
 /* Initialize a KotlinLSPContext for processing one file. */
@@ -249,11 +259,13 @@ struct CBMHashTable;
 void cbm_kotlin_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, const CBMLSPDef *defs,
                                   int def_count, struct CBMHashTable **out_field_map);
 
+/* `own` is the calling file's extraction result (its definitions' names,
+ * own_def_names), NULL when there is none. */
 void cbm_run_kotlin_lsp_cross(CBMArena *arena, const char *source, int source_len,
                               const char *module_qn, CBMLSPDef *defs, int def_count,
                               const char **import_names, const char **import_qns, int import_count,
                               TSTree *cached_tree, const struct CBMJavaProjectPackages *packages,
-                              CBMResolvedCallArray *out);
+                              CBMResolvedCallArray *out, const CBMFileResult *own);
 
 /* The run's one Kotlin cross registry: the stdlib and every JVM definition
  * (Kotlin and Java, the per-file filter's language rule) registered once in
@@ -279,7 +291,7 @@ void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source,
                                             const char **import_names, const char **import_qns,
                                             int import_count, TSTree *cached_tree,
                                             const struct CBMJavaProjectPackages *packages,
-                                            CBMResolvedCallArray *out);
+                                            CBMResolvedCallArray *out, const CBMFileResult *own);
 
 /* The dotted names a Kotlin file writes outside its package and import
  * headers: each user type of two or more segments (`a.b.Foo`, type arguments
