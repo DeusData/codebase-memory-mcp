@@ -124,6 +124,12 @@ typedef struct {
     uint32_t active_start;
     uint32_t active_end;
     const char *name;
+    /* What the binding hides: a plain read of its name, and the name of a
+     * member access. Both for every language but Dart, whose member accesses
+     * are hidden only by the bindings that hid them before its local names
+     * were bound (record_lexical_binding). */
+    bool hides_reads;
+    bool hides_members;
 } CBMLexicalBinding;
 
 typedef enum {

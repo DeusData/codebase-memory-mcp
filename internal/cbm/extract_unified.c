@@ -2970,6 +2970,21 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                         }
                     }
                 }
+            } else if (!fqn && ctx->language == CBM_LANG_DART &&
+                       strcmp(ts_node_type(node), "method_signature") == 0) {
+                /* A Dart constructor, getter, setter or operator has no
+                 * definition and so no function scope: its calls keep their
+                 * source. Its parameters still bind its body, which follows
+                 * the signature as a sibling: open a lexical scope here, with
+                 * no QN, and hand it to the body as a split signature's. */
+                if (push_lexical_scope(state, SCOPE_LEXICAL, depth, NULL, node,
+                                       CBM_LEXICAL_SCOPE_FUNCTION)) {
+                    state->split_function_scope_id =
+                        state->scopes[state->scope_top - SKIP_ONE].lexical_scope_id;
+                    state->split_signature_start_byte = ts_node_start_byte(node);
+                    state->split_signature_end_byte = ts_node_end_byte(node);
+                    state->split_function_qn = NULL;
+                }
             }
         }
     } else if (cbm_is_namespace_scope_kind(ctx->language, ts_node_type(node))) {
@@ -3036,6 +3051,14 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                 }
                 state->split_function_scope_id = 0;
                 state->split_function_qn = NULL;
+            } else if (state->split_function_scope_id != 0 && !state->split_function_qn &&
+                       state->split_signature_start_byte == ts_node_start_byte(prev) &&
+                       state->split_signature_end_byte == ts_node_end_byte(prev)) {
+                /* The body of a member without a definition: the signature's
+                 * lexical scope only, so the source of its calls is kept. */
+                push_existing_lexical_scope(state, SCOPE_LEXICAL, depth, NULL,
+                                            state->split_function_scope_id, node);
+                state->split_function_scope_id = 0;
             }
         }
     } else if (ctx->language == CBM_LANG_LLVM_IR &&

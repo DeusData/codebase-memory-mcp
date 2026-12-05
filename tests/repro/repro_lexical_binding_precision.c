@@ -1077,6 +1077,333 @@ TEST(repro_go_function_literal_parameter_does_not_leak) {
     PASS();
 }
 
+/* Dart: the read of `identifier` inside `marker` is shadowed by a local
+ * binding (1) or an ordinary reference nothing blocks (0); -1 when there is
+ * not exactly one usage there, -2 when the marker is missing, -3 otherwise. */
+static int lb_dart_read(const CBMFileResult *result, const char *source, const char *marker,
+                        const char *identifier) {
+    uint32_t site = lb_identifier_offset(source, marker, identifier);
+    if (site == UINT32_MAX) {
+        return -2;
+    }
+    LBBindingSite read = lb_binding_site(result, NULL, identifier, site);
+    if (read.count != 1) {
+        return -1;
+    }
+    if (read.blocked_count == 1 && read.local_shadow_count == 1) {
+        return 1;
+    }
+    return read.blocked_count == 0 && read.local_shadow_count == 0 ? 0 : -3;
+}
+
+/* Dart: the usages recorded at the declaring occurrence of `identifier` inside
+ * `marker` (a binding is no usage); -2 when the marker is missing. */
+static int lb_dart_declaration_usages(const CBMFileResult *result, const char *source,
+                                      const char *marker, const char *identifier) {
+    uint32_t site = lb_identifier_offset(source, marker, identifier);
+    return site == UINT32_MAX ? -2 : lb_binding_site(result, NULL, identifier, site).count;
+}
+
+static CBMFileResult *lb_dart_extract(const char *source, const char *filename) {
+    CBMFileResult *result = lb_extract(source, CBM_LANG_DART, filename);
+    if (result && (result->has_error || result->parse_incomplete)) {
+        cbm_free_result(result);
+        return NULL;
+    }
+    return result;
+}
+
+/* A Dart local variable binds from its declaration to the end of its block,
+ * every declarator of the declaration alike; past the block the top-level
+ * function of that name is read again. */
+TEST(repro_dart_local_variable_binds_its_block) {
+    static const char source[] = "void helper() {}\n"
+                                 "void acceptInside(Object v) {}\n"
+                                 "void acceptSecond(Object v) {}\n"
+                                 "void acceptOutside(Object v) {}\n"
+                                 "void acceptTyped(Object v) {}\n"
+                                 "void caller(bool flag) {\n"
+                                 "  if (flag) {\n"
+                                 "    final helper = 1, second = 2;\n"
+                                 "    acceptInside(helper);\n"
+                                 "    acceptSecond(second);\n"
+                                 "  }\n"
+                                 "  acceptOutside(helper);\n"
+                                 "}\n"
+                                 "void typed() {\n"
+                                 "  int helper = 1;\n"
+                                 "  acceptTyped(helper);\n"
+                                 "}\n";
+    CBMFileResult *result = lb_dart_extract(source, "lib/local_variable.dart");
+    ASSERT_NOT_NULL(result);
+    int inside = lb_dart_read(result, source, "acceptInside(helper)", "helper");
+    int second = lb_dart_read(result, source, "acceptSecond(second)", "second");
+    int outside = lb_dart_read(result, source, "acceptOutside(helper)", "helper");
+    int typed = lb_dart_read(result, source, "acceptTyped(helper)", "helper");
+    int declared = lb_dart_declaration_usages(result, source, "final helper = 1", "helper");
+    int declared_second = lb_dart_declaration_usages(result, source, "second = 2", "second");
+    int declared_typed = lb_dart_declaration_usages(result, source, "int helper = 1", "helper");
+    cbm_free_result(result);
+
+    ASSERT_EQ(inside, 1);
+    ASSERT_EQ(second, 1);
+    ASSERT_EQ(outside, 0);
+    ASSERT_EQ(typed, 1);
+    ASSERT_EQ(declared, 0);
+    ASSERT_EQ(declared_second, 0);
+    ASSERT_EQ(declared_typed, 0);
+    PASS();
+}
+
+/* A Dart local function binds its name in the enclosing block, not only in
+ * its own body; another function still reads the top-level one. */
+TEST(repro_dart_local_function_binds_enclosing_block) {
+    static const char source[] = "void helper() {}\n"
+                                 "void acceptInside(Object v) {}\n"
+                                 "void acceptOutside(Object v) {}\n"
+                                 "void caller() {\n"
+                                 "  void helper() {}\n"
+                                 "  acceptInside(helper);\n"
+                                 "}\n"
+                                 "void other() {\n"
+                                 "  acceptOutside(helper);\n"
+                                 "}\n";
+    CBMFileResult *result = lb_dart_extract(source, "lib/local_function.dart");
+    ASSERT_NOT_NULL(result);
+    int inside = lb_dart_read(result, source, "acceptInside(helper)", "helper");
+    int outside = lb_dart_read(result, source, "acceptOutside(helper)", "helper");
+    cbm_free_result(result);
+
+    ASSERT_EQ(inside, 1);
+    ASSERT_EQ(outside, 0);
+    PASS();
+}
+
+/* A Dart for-in variable and a for loop's declared variable bind the loop
+ * only. A for-in over an existing variable declares nothing: the top-level
+ * variable it assigns is read after the loop. */
+TEST(repro_dart_for_variables_bind_their_loop) {
+    static const char source[] = "void flush() {}\n"
+                                 "int counter = 0;\n"
+                                 "void acceptIn(Object v) {}\n"
+                                 "void acceptAfter(Object v) {}\n"
+                                 "void acceptClassic(Object v) {}\n"
+                                 "void acceptReused(Object v) {}\n"
+                                 "class Q {\n"
+                                 "  void drain(List<void Function()> js) {\n"
+                                 "    for (final flush in js) {\n"
+                                 "      acceptIn(flush);\n"
+                                 "    }\n"
+                                 "    acceptAfter(flush);\n"
+                                 "  }\n"
+                                 "  void count(int n) {\n"
+                                 "    for (var flush = 0; flush < n; flush++) {\n"
+                                 "      acceptClassic(flush);\n"
+                                 "    }\n"
+                                 "  }\n"
+                                 "  void reuse(List<int> xs) {\n"
+                                 "    for (counter in xs) {}\n"
+                                 "    acceptReused(counter);\n"
+                                 "  }\n"
+                                 "}\n";
+    CBMFileResult *result = lb_dart_extract(source, "lib/for_variables.dart");
+    ASSERT_NOT_NULL(result);
+    int in_loop = lb_dart_read(result, source, "acceptIn(flush)", "flush");
+    int after = lb_dart_read(result, source, "acceptAfter(flush)", "flush");
+    int classic = lb_dart_read(result, source, "acceptClassic(flush)", "flush");
+    int reused = lb_dart_read(result, source, "acceptReused(counter)", "counter");
+    int declared = lb_dart_declaration_usages(result, source, "final flush in", "flush");
+    int declared_classic = lb_dart_declaration_usages(result, source, "var flush = 0", "flush");
+    cbm_free_result(result);
+
+    ASSERT_EQ(in_loop, 1);
+    ASSERT_EQ(after, 0);
+    ASSERT_EQ(classic, 1);
+    ASSERT_EQ(reused, 0);
+    ASSERT_EQ(declared, 0);
+    ASSERT_EQ(declared_classic, 0);
+    PASS();
+}
+
+/* Dart pattern variables: a declaration's names bind the rest of the block;
+ * a case's variable binds its own branch or arm only. A pattern assignment
+ * declares nothing: the locals it assigns stay references there. */
+TEST(repro_dart_pattern_variables_bind_their_scope) {
+    static const char source[] =
+        "void helper() {}\n"
+        "Object wrap(Object v) => v;\n"
+        "void acceptDecl(Object v) {}\n"
+        "void acceptCase(Object v) {}\n"
+        "void acceptElse(Object v) {}\n"
+        "void acceptAfter(Object v) {}\n"
+        "void acceptAssigned(Object v) {}\n"
+        "void declared((int, int) r) {\n"
+        "  var (helper, other) = r;\n"
+        "  acceptDecl(helper);\n"
+        "}\n"
+        "void cased(Object o) {\n"
+        "  if (o case int helper) {\n"
+        "    acceptCase(helper);\n"
+        "  } else {\n"
+        "    acceptElse(helper);\n"
+        "  }\n"
+        "  acceptAfter(helper);\n"
+        "}\n"
+        "Object armed(Object o) => switch (o) { int helper => wrap(helper), _ => 0 };\n"
+        "void assigned((int, int) r) {\n"
+        "  var a = 0, b = 0;\n"
+        "  (a, b) = r;\n"
+        "  acceptAssigned(a + b);\n"
+        "}\n";
+    CBMFileResult *result = lb_dart_extract(source, "lib/pattern_variables.dart");
+    ASSERT_NOT_NULL(result);
+    int declared = lb_dart_read(result, source, "acceptDecl(helper)", "helper");
+    int cased = lb_dart_read(result, source, "acceptCase(helper)", "helper");
+    int other_branch = lb_dart_read(result, source, "acceptElse(helper)", "helper");
+    int after = lb_dart_read(result, source, "acceptAfter(helper)", "helper");
+    int arm = lb_dart_read(result, source, "wrap(helper)", "helper");
+    int assigned = lb_dart_declaration_usages(result, source, "(a, b) = r", "a");
+    int declaration = lb_dart_declaration_usages(result, source, "var (helper,", "helper");
+    int case_declaration = lb_dart_declaration_usages(result, source, "case int helper", "helper");
+    cbm_free_result(result);
+
+    ASSERT_EQ(declared, 1);
+    ASSERT_EQ(cased, 1);
+    ASSERT_EQ(other_branch, 0);
+    ASSERT_EQ(after, 0);
+    ASSERT_EQ(arm, 1);
+    ASSERT_EQ(assigned, 1);
+    ASSERT_EQ(declaration, 0);
+    ASSERT_EQ(case_declaration, 0);
+    PASS();
+}
+
+/* Dart catch parameters bind the catch body, which follows the clause that
+ * declares them; past the try statement the top-level function is read. */
+TEST(repro_dart_catch_parameters_bind_the_catch_body) {
+    static const char source[] = "void helper() {}\n"
+                                 "void acceptIn(Object v) {}\n"
+                                 "void acceptTrace(Object v) {}\n"
+                                 "void acceptAfter(Object v) {}\n"
+                                 "void caller() {\n"
+                                 "  try {\n"
+                                 "    throw 1;\n"
+                                 "  } catch (helper, trace) {\n"
+                                 "    acceptIn(helper);\n"
+                                 "    acceptTrace(trace);\n"
+                                 "  }\n"
+                                 "  acceptAfter(helper);\n"
+                                 "}\n";
+    CBMFileResult *result = lb_dart_extract(source, "lib/catch_parameters.dart");
+    ASSERT_NOT_NULL(result);
+    int in_body = lb_dart_read(result, source, "acceptIn(helper)", "helper");
+    int trace = lb_dart_read(result, source, "acceptTrace(trace)", "trace");
+    int after = lb_dart_read(result, source, "acceptAfter(helper)", "helper");
+    int declared = lb_dart_declaration_usages(result, source, "catch (helper,", "helper");
+    cbm_free_result(result);
+
+    ASSERT_EQ(in_body, 1);
+    ASSERT_EQ(trace, 1);
+    ASSERT_EQ(after, 0);
+    ASSERT_EQ(declared, 0);
+    PASS();
+}
+
+/* The parameters of a Dart constructor, setter and operator bind their
+ * bodies like a method's, so a parameter named like a method of the class
+ * is the parameter; a getter's local likewise. An initializing formal
+ * (`this.v`) declares no local of the body: `v` there is the field. A
+ * parameter's type binds nothing: a type read in a body that takes a
+ * parameter of that type is the type, in an operator as in a method. */
+TEST(repro_dart_member_parameters_bind_their_bodies) {
+    static const char source[] = "void acceptCtor(Object v) {}\n"
+                                 "void acceptField(Object v) {}\n"
+                                 "void acceptSetter(Object v) {}\n"
+                                 "void acceptOp(Object v) {}\n"
+                                 "void acceptType(Object v) {}\n"
+                                 "void acceptRun(Object v) {}\n"
+                                 "void acceptGetter(Object v) {}\n"
+                                 "class Job {\n"
+                                 "  int v = 0;\n"
+                                 "  void log(String m) {}\n"
+                                 "  Job(void Function(String) log) {\n"
+                                 "    acceptCtor(log);\n"
+                                 "  }\n"
+                                 "  Job.named(this.v) {\n"
+                                 "    acceptField(v);\n"
+                                 "  }\n"
+                                 "  set value(int log) {\n"
+                                 "    acceptSetter(log);\n"
+                                 "  }\n"
+                                 "  Job operator +(Object log) {\n"
+                                 "    acceptOp(log);\n"
+                                 "    acceptType(Object);\n"
+                                 "    return this;\n"
+                                 "  }\n"
+                                 "  void run(Duration other) {\n"
+                                 "    acceptRun(Duration);\n"
+                                 "  }\n"
+                                 "  int get size {\n"
+                                 "    final log = 1;\n"
+                                 "    acceptGetter(log);\n"
+                                 "    return log;\n"
+                                 "  }\n"
+                                 "}\n";
+    CBMFileResult *result = lb_dart_extract(source, "lib/member_parameters.dart");
+    ASSERT_NOT_NULL(result);
+    int ctor = lb_dart_read(result, source, "acceptCtor(log)", "log");
+    int field = lb_dart_read(result, source, "acceptField(v)", "v");
+    int setter = lb_dart_read(result, source, "acceptSetter(log)", "log");
+    int op = lb_dart_read(result, source, "acceptOp(log)", "log");
+    int op_type = lb_dart_read(result, source, "acceptType(Object)", "Object");
+    int run_type = lb_dart_read(result, source, "acceptRun(Duration)", "Duration");
+    int getter = lb_dart_read(result, source, "acceptGetter(log)", "log");
+    cbm_free_result(result);
+
+    ASSERT_EQ(ctor, 1);
+    ASSERT_EQ(field, 0);
+    ASSERT_EQ(setter, 1);
+    ASSERT_EQ(op, 1);
+    ASSERT_EQ(op_type, 0);
+    ASSERT_EQ(run_type, 0);
+    ASSERT_EQ(getter, 1);
+    PASS();
+}
+
+/* A Dart local holding a closure, named like a method of the class: the
+ * name read in the method is the local, and its declaration is no usage of
+ * the method. A member access of that name (`this.validate`) is untouched by
+ * the local; a parameter of that name still hides it, as before. */
+TEST(repro_dart_local_named_like_a_method_is_the_local) {
+    static const char source[] = "void acceptLocal(Object v) {}\n"
+                                 "void acceptMember(Object v) {}\n"
+                                 "void acceptParam(Object v) {}\n"
+                                 "class Form {\n"
+                                 "  bool validate() => true;\n"
+                                 "  void submit(bool Function() check) {\n"
+                                 "    final validate = check;\n"
+                                 "    acceptLocal(validate);\n"
+                                 "    acceptMember(this.validate);\n"
+                                 "  }\n"
+                                 "  void check(Object validate) {\n"
+                                 "    acceptParam(this.validate);\n"
+                                 "  }\n"
+                                 "}\n";
+    CBMFileResult *result = lb_dart_extract(source, "lib/local_closure.dart");
+    ASSERT_NOT_NULL(result);
+    int read = lb_dart_read(result, source, "acceptLocal(validate)", "validate");
+    int member = lb_dart_read(result, source, "acceptMember(this.validate)", "validate");
+    int param_member = lb_dart_read(result, source, "acceptParam(this.validate)", "validate");
+    int declared = lb_dart_declaration_usages(result, source, "final validate", "validate");
+    cbm_free_result(result);
+
+    ASSERT_EQ(read, 1);
+    ASSERT_EQ(member, 0);
+    ASSERT_EQ(param_member, 1);
+    ASSERT_EQ(declared, 0);
+    PASS();
+}
+
 SUITE(repro_lexical_binding_precision) {
     RUN_TEST(repro_python_keyword_label_does_not_bind_local);
     RUN_TEST(repro_python_function_name_does_not_shadow_itself);
@@ -1111,4 +1438,11 @@ SUITE(repro_lexical_binding_precision) {
     RUN_TEST(repro_python_scope_directives_bind_the_named_scope);
     RUN_TEST(repro_python_module_assignment_blocks_callable_fallback);
     RUN_TEST(repro_go_function_literal_parameter_does_not_leak);
+    RUN_TEST(repro_dart_local_variable_binds_its_block);
+    RUN_TEST(repro_dart_local_function_binds_enclosing_block);
+    RUN_TEST(repro_dart_for_variables_bind_their_loop);
+    RUN_TEST(repro_dart_pattern_variables_bind_their_scope);
+    RUN_TEST(repro_dart_catch_parameters_bind_the_catch_body);
+    RUN_TEST(repro_dart_member_parameters_bind_their_bodies);
+    RUN_TEST(repro_dart_local_named_like_a_method_is_the_local);
 }
