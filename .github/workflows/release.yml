@@ -17,6 +17,11 @@
 # OIDC trusted publishing bound to those two environments; no long-lived
 # registry token exists.
 name: Release
+# Runs are named by channel so they filter apart: release-rc ... and
+# release-stable .... The name is fixed when the run starts, before `plan`
+# runs, so a scheduled or empty-version run says "(scheduled)" / "(next)"
+# rather than its rc.N; the planned version is in the plan job and the release.
+run-name: ${{ github.event_name == 'schedule' && 'release-rc (scheduled)' || inputs.version == '' && 'release-rc (next)' || contains(inputs.version, '-rc.') && format('release-rc {0}', inputs.version) || format('release-stable {0}', inputs.version) }}
 
 on:
   # Monday and Thursday, 20:17 UTC. A run does nothing unless the repository
@@ -754,21 +759,20 @@ jobs:
           test "$(find registry-packages -type f | wc -l | tr -d ' ')" = 3
           echo "packages for $V present"
 
+      # npm >= 11.5.1 exchanges the job's OIDC token for a short-lived publish
+      # credential, and `npm dist-tag` under trusted publishing needs >= 11.21.0.
+      # Node 24.23.0 LTS ships npm 11.21.3, so the job takes npm from the pinned
+      # Node release instead of installing it: an `npm install` that is not
+      # pinned by hash is an open OSSF Scorecard finding (pinned-dependencies),
+      # and any open code-scanning alert stops the release at its CodeQL gate.
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
-          node-version: '22'
+          node-version: '24.23.0'
           registry-url: 'https://registry.npmjs.org'
 
-      # npm >= 11.5.1 exchanges the job's OIDC token for a short-lived publish
-      # credential, and `npm dist-tag` under trusted publishing needs >= 11.21.0;
-      # the npm bundled with Node 22 is older. Pinned exactly: a registry
-      # version is immutable and npm checks the tarball against the registry's
-      # integrity hash.
-      - name: Install the pinned npm CLI
-        run: |
-          npm install -g npm@11.21.3
-          test "$(npm --version)" = 11.21.3
+      - name: Check the bundled npm CLI
+        run: test "$(npm --version)" = 11.21.3
 
       - name: Publish to npm
         env:

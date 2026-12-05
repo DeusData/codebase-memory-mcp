@@ -162,6 +162,13 @@ def plan(args):
             raise PlanError(
                 f"version must be vX.Y.Z or vX.Y.Z-rc.N, got '{requested}'"
             )
+        # A candidate for a line that already shipped (v0.12.1-rc.1 after
+        # v0.12.1) would put npm `next` behind `latest` and burn its name.
+        if key[3] == 0 and newest_stable and key[:3] <= parse_version(newest_stable)[:3]:
+            raise PlanError(
+                f"release candidate {requested} is not above the newest stable "
+                f"{newest_stable}; npm `next` would sort behind `latest`"
+            )
         if args.other_active_runs > 0:
             raise PlanError(
                 "another Release run is active; wait for it or cancel it first "
