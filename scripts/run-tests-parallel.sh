@@ -239,11 +239,11 @@ shard_filter() {
             w["c_lsp_b"] = 200
             w["test_impact_git"] = 180
             w["lang_contract"] = 170
-            w["cli"] = 170
-            w["daemon_runtime"] = 165
             w["stack_overflow_b"] = 165
+            w["cli"] = 155
             w["pipeline_semantic_manifest_repro"] = 155
             w["java_type_scope"] = 155
+            w["cli_b"] = 150
             w["pipeline_semantic_manifest_repro_b"] = 150
             w["stack_overflow_c"] = 145
             w["daemon_frontend"] = 125
@@ -262,7 +262,6 @@ shard_filter() {
             w["doc_mentions_rs"] = 75
             w["grammar_probe_d"] = 75
             w["grammar_probe_e"] = 60
-            w["daemon_bootstrap"] = 60
             w["doc_mentions_go"] = 58
             w["grammar_probe_a"] = 58
             w["doc_mentions_cost"] = 56
@@ -285,9 +284,11 @@ shard_filter() {
             w["test_impact_inventory"] = 32
             w["extraction"] = 30
             w["httpd"] = 28
+            w["daemon_runtime"] = 25
             w["subprocess"] = 18
             w["index_supervisor"] = 10
             w["daemon_application"] = 5
+            w["daemon_bootstrap"] = 3
             w["daemon_ipc"] = 2
         }
         {
@@ -311,9 +312,9 @@ shard_filter() {
             for (s = 1; s <= total; s++) load[s] = 0
             if (total > 1) {
                 # Offset Shard 1 for Step 0 contracts + Step 5 prod guards.
-                if (phase == "par") load[1] = 1000
+                if (phase == "par") load[1] = 1600
                 else if (phase == "flex") load[1] = 60
-                else if (phase == "excl") load[1] = 20
+                else if (phase == "excl") load[1] = 40
             }
             for (i = 1; i <= NR; i++) {
                 if (phase == "flex") {
@@ -367,7 +368,7 @@ shard_filter() {
 # that 40 sits >=2x from both the linear and quadratic signals, so inflating it
 # would move the test toward the very thing it exists to catch. Quiet is the
 # fix, and at ~22s the suite is cheap to run alone.
-SERIAL_SUITES="cli subprocess watcher incremental httpd ui index_resilience mcp \
+SERIAL_SUITES="cli cli_b subprocess watcher incremental httpd ui index_resilience mcp \
     extraction \
     stack_overflow_a stack_overflow_b stack_overflow_c \
     index_supervisor daemon_application daemon_runtime daemon_frontend \
@@ -387,7 +388,7 @@ is_serial() {
 # the FLEX group's small fixed overlap is load the measurement would absorb.
 # Strictly sequential is what makes its verdict a function of the code instead
 # of the scheduler.
-TAIL_EXCL="cli mcp index_supervisor daemon_application daemon_runtime \
+TAIL_EXCL="cli cli_b mcp index_supervisor daemon_application daemon_runtime \
     daemon_frontend daemon_bootstrap daemon_ipc extraction"
 is_tail_excl() {
     case " $TAIL_EXCL " in *" $1 "*) return 0 ;; *) return 1 ;; esac

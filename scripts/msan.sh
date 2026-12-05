@@ -167,7 +167,7 @@ echo "=== MSan lane: $(clang --version | head -1) ==="
 # LESSON FROM (A): an MSan abort that is not a use-of-uninitialized-value
 # report is a reporting failure until proven otherwise. Look for the read
 # first (fast unwinding prints it), not for a stack limit.
-MSAN_EXCLUDE="${MSAN_EXCLUDE-cli}"
+MSAN_EXCLUDE="${MSAN_EXCLUDE-cli cli_b}"
 
 if [ "$#" -gt 0 ]; then
     ./build/msan/test-runner "$@"
@@ -220,28 +220,28 @@ else
         awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" -v phase="$phase" '
             BEGIN {
                 w["incremental"] = 1200
-                w["c_lsp_b"] = 340
-                w["complexity"] = 260
-                w["complexity_b"] = 255
-                w["doc_mentions"] = 240
-                w["doc_mentions_b"] = 235
-                w["doc_mentions_jvm"] = 215
-                w["pipeline"] = 185
-                w["c_lsp"] = 175
-                w["java_type_scope_b"] = 150
-                w["java_type_scope"] = 145
+                w["c_lsp_b"] = 305
+                w["doc_mentions_jvm"] = 210
+                w["c_lsp"] = 155
+                w["stack_overflow_b"] = 140
                 w["extraction"] = 130
-                w["stack_overflow_b"] = 115
-                w["stack_overflow_c"] = 105
-                w["pipeline_b"] = 100
-                w["pipeline_c"] = 95
-                w["pipeline_semantic_manifest_repro"] = 95
-                w["pipeline_semantic_manifest_repro_b"] = 90
-                w["stack_overflow_a"] = 88
+                w["pipeline"] = 95
+                w["stack_overflow_c"] = 85
+                w["java_type_scope"] = 85
+                w["complexity_b"] = 85
+                w["doc_mentions"] = 80
+                w["doc_mentions_b"] = 75
+                w["stack_overflow_a"] = 72
                 w["daemon_frontend"] = 65
                 w["php_member_walk"] = 60
+                w["complexity"] = 55
+                w["pipeline_b"] = 50
+                w["pipeline_c"] = 50
                 w["edge_types_probe"] = 50
                 w["mcp"] = 50
+                w["pipeline_semantic_manifest_repro"] = 48
+                w["pipeline_semantic_manifest_repro_b"] = 46
+                w["java_type_scope_b"] = 45
                 w["httpd"] = 36
                 w["grammar_probe_f"] = 28
                 w["grammar_probe_f_b"] = 25
@@ -305,12 +305,12 @@ else
     : > "$FLEX_FILE"
     : > "$EXCL_FILE"
     : > "$RESULTS_FILE"
-    SERIAL_SUITES="cli subprocess watcher incremental httpd ui index_resilience mcp \
+    SERIAL_SUITES="cli cli_b subprocess watcher incremental httpd ui index_resilience mcp \
         extraction \
         stack_overflow_a stack_overflow_b stack_overflow_c \
         index_supervisor daemon_application daemon_runtime daemon_frontend \
         daemon_bootstrap daemon_ipc"
-    TAIL_EXCL="cli mcp index_supervisor daemon_application daemon_runtime \
+    TAIL_EXCL="cli cli_b mcp index_supervisor daemon_application daemon_runtime \
         daemon_frontend daemon_bootstrap daemon_ipc extraction"
     for suite in $all_suites; do
         case " $MSAN_EXCLUDE " in

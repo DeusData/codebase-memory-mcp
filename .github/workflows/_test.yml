@@ -139,7 +139,7 @@ jobs:
           # concurrent runner limits.
           case "$SHARD_PROFILE" in
             standard) N_X86=3; N_ARM=2; N_MAC=2; N_MAC_INTEL=3; N_WIN=4; N_DIAG=2; N_LSAN=2; N_MSAN=2 ;;
-            pr)       N_X86=2; N_ARM=2; N_MAC=2; N_MAC_INTEL=3; N_WIN=4; N_DIAG=2; N_LSAN=2; N_MSAN=2 ;;
+            pr)       N_X86=2; N_ARM=2; N_MAC=2; N_MAC_INTEL=2; N_WIN=4; N_DIAG=2; N_LSAN=2; N_MSAN=2 ;;
             *) echo "::error::unknown shard_profile '$SHARD_PROFILE'"; exit 1 ;;
           esac
           if [ "$SHARDS" = "true" ]; then

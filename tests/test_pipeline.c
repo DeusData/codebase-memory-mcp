@@ -40493,6 +40493,11 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit_parallel);
     RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing);
     RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing_parallel);
+}
+
+/* Third slice of the pipeline suite, split at the ~50%-runtime boundary of
+ * pipeline_b so each slice stays well under ~200s on Windows ASan shards. */
+SUITE(pipeline_c) {
     RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position);
     RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position_parallel);
     RUN_TEST(pipeline_python_base_type_checking_import_dropped_from_the_list);
@@ -40570,11 +40575,6 @@ SUITE(pipeline_b) {
     RUN_TEST(gitdiff_parse_hunks_no_newline_marker);
     RUN_TEST(gitdiff_parse_hunks_mode_change);
     RUN_TEST(gitdiff_parse_hunks_deletion);
-}
-
-/* Third slice of the pipeline suite, split from pipeline_b so each slice stays
- * well under ~200s even on Windows ASan shards. */
-SUITE(pipeline_c) {
     /* Config helpers */
     RUN_TEST(configures_is_env_var_name);
     RUN_TEST(configures_normalize_config_key);

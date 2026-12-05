@@ -1741,6 +1741,7 @@ extern void suite_diagrams(void);
 extern void suite_openapi(void);
 extern void suite_infrascan(void);
 extern void suite_cli(void);
+extern void suite_cli_b(void);
 extern void suite_runtime_settings(void);
 extern void suite_agent_clients(void);
 extern void suite_agent_profiles(void);
@@ -2643,6 +2644,7 @@ int main(int argc, char **argv) {
 
     /* CLI (install, update, config) */
     RUN_SELECTED_SUITE(cli);
+    RUN_SELECTED_SUITE(cli_b);
     RUN_SELECTED_SUITE(runtime_settings);
     RUN_SELECTED_SUITE(agent_clients);
     RUN_SELECTED_SUITE(agent_profiles);

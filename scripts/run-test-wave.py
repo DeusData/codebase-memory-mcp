@@ -57,6 +57,7 @@ SLOW_SUITES = frozenset(
         "store_arch",
         "daemon_runtime",
         "cli",
+        "cli_b",
         "node_creation_probe",
         "grammar_probe_b",
     )

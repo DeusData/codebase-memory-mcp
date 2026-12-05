@@ -21795,15 +21795,28 @@ TEST(cli_index_exit_partial_without_denominator_is_not_graded) {
     PASS();
 }
 
-SUITE(cli) {
+static bool cli_suite_setup(const char *tag) {
     if (!th_secure_runtime_parent_new(g_cli_suite_runtime_parent,
-                                      sizeof(g_cli_suite_runtime_parent), "cli-suite")) {
+                                      sizeof(g_cli_suite_runtime_parent), tag)) {
         printf("  %sFAIL%s: could not create private CLI activation runtime\n", tf_red(),
                tf_reset());
         tf_fail_count++;
-        return;
+        return false;
     }
     cbm_cli_set_activation_runtime_parent_for_test(g_cli_suite_runtime_parent);
+    return true;
+}
+
+static void cli_suite_teardown(void) {
+    cbm_cli_set_activation_runtime_parent_for_test(NULL);
+    test_rmdir_r(g_cli_suite_runtime_parent);
+    g_cli_suite_runtime_parent[0] = '\0';
+}
+
+SUITE(cli) {
+    if (!cli_suite_setup("cli-suite")) {
+        return;
+    }
 
     RUN_TEST(cli_suite_uses_private_activation_runtime);
     RUN_TEST(cli_update_only_names_an_installer_that_exists_issue1632);
@@ -22055,6 +22068,17 @@ SUITE(cli) {
     RUN_TEST(cli_cline_data_dir_only_redirects_data_state);
     RUN_TEST(cli_warp_installs_shared_skill_without_mcp_or_permissions);
     RUN_TEST(cli_owned_durable_profiles_preserve_user_files);
+    cli_suite_teardown();
+}
+
+/* Second half of the CLI suite, split at the ~50%-runtime boundary so the
+ * exclusive serial tail balances across CI shards instead of serializing all
+ * 415 CLI tests onto one runner. */
+SUITE(cli_b) {
+    if (!cli_suite_setup("cli-suite-b")) {
+        return;
+    }
+
     RUN_TEST(cli_tiered_codex_profiles_migrate_preserve_and_uninstall);
     RUN_TEST(cli_tiered_opencode_profiles_migrate_v0108_render);
     RUN_TEST(cli_tiered_vibe_installs_matching_agent_prompt_sets);
@@ -22329,7 +22353,5 @@ SUITE(cli) {
     RUN_TEST(cli_index_exit_negative_threshold_disables_the_check);
     RUN_TEST(cli_index_exit_unreadable_threshold_falls_back_to_default);
     RUN_TEST(cli_index_exit_partial_without_denominator_is_not_graded);
-    cbm_cli_set_activation_runtime_parent_for_test(NULL);
-    test_rmdir_r(g_cli_suite_runtime_parent);
-    g_cli_suite_runtime_parent[0] = '\0';
+    cli_suite_teardown();
 }
