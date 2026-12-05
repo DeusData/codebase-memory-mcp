@@ -102,9 +102,9 @@ static const KtsFile KTS_FILES[] = {
      "    fun g5(): String = Sub().hello()\n"
      "    fun g8(): String = Maker5().make().f()\n}\n"},
     /* 9: `super.m(1)` where the superclass's superclass declares m(Int, Int)
-     * and its interface m(Int): kotlinc binds the interface's by the
-     * argument types (g9: k21.p.Iface9.m); the walk, which chooses by name,
-     * must leave it. 10: one declarer along the walk (g10: k21.p.Base10.only). */
+     * and its interface m(Int): kotlinc binds the interface's (g9:
+     * k21.p.Iface9.m), the one declarer that takes one argument. 10: one
+     * declarer along the walk (g10: k21.p.Base10.only). */
     {"src/main/kotlin/k21/p/Base9.kt",
      "package k21.p\n\nopen class Base9 {\n"
      "    open fun m(a: Int, b: Int): String = \"k21.p.Base9.m\"\n}\n"},
@@ -385,8 +385,10 @@ static int kts_check_imported_supertype(KtsIndex *ix) {
 /* 9: two declarers along the super walk: no engine edge to either; 10: one
  * declarer: the engine binds it. */
 static int kts_check_super_overload(KtsIndex *ix) {
+    /* g9: of the two declarers only Iface9's m(Int) can take one argument
+     * (Base9's needs two), so the count binds it, as kotlinc does. */
     int ok = kts_expect_no_engine_to(ix, "g9", "m", "k21.p.Base9");
-    ok &= kts_expect_no_engine_to(ix, "g9", "m", "k21.p.Iface9");
+    ok &= kts_expect_engine(ix, "g9", "m", "k21.p.Iface9.Iface9.m");
     ok &= kts_expect_engine(ix, "g10", "only", "k21.p.Base10.Base10.only");
     return ok;
 }
@@ -2022,6 +2024,606 @@ static int kts_check_companion(KtsIndex *ix) {
 
 KTS_FILES_ROUTES(companion_member_without_node, KTS_COMPANION_FILES, kts_check_companion)
 
+/* `super.m()` (kotlinc 2.2.20 binds each call as the assertions say; every
+ * class in its own file except k1q's three). The walk from the class `super`
+ * names (`super<T>`: T) meets each type declaring `m`. None or one: the
+ * member lookup's answer. Two or more: one override chain (the same proven
+ * types and vararg-ness; defaults not compared) answers its nearest
+ * declaration; otherwise the call's arguments (a trailing lambda counts, a
+ * spread only fills a vararg) pick the one declarer that takes them with
+ * every parameter but a vararg passed (kotlinc rejects a super call that
+ * leaves a default to fill), or, between declarers of equal types, the
+ * nearest that takes them without a vararg. A declarer of unknown shape (a
+ * Java declaration), a bare type name (a type parameter may hide behind it),
+ * a chain the call does not fit and a walk deeper than the engine holds
+ * leave no answer; no engine edge reaches a declaration kotlinc does not
+ * bind. */
+static const KtsFile KTS_SUPER_FILES[] = {
+    {"src/main/kotlin/k1a/A1a.kt",
+     "package k1a\n"
+     "\n"
+     "open class A1a {\n"
+     "    open fun m1a(): String = \"k1a.A1a.m1a\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1a/B1a.kt",
+     "package k1a\n"
+     "\n"
+     "open class B1a : A1a() {\n"
+     "    override fun m1a(): String = \"k1a.B1a.m1a\"\n"
+     "\n"
+     "    fun viaB1a(): String = super.m1a()\n"
+     "}\n"},
+    {"src/main/kotlin/k1a/C1a.kt",
+     "package k1a\n"
+     "\n"
+     "class C1a : B1a() {\n"
+     "    override fun m1a(): String = \"k1a.C1a.m1a\"\n"
+     "\n"
+     "    fun viaC1a(): String = super.m1a()\n"
+     "}\n"},
+    {"src/main/kotlin/k1b/A1b.kt",
+     "package k1b\n"
+     "\n"
+     "open class A1b {\n"
+     "    open fun m1b(x: Int): String = \"k1b.A1b.m1b\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1b/B1b.kt",
+     "package k1b\n"
+     "\n"
+     "open class B1b : A1b() {\n"
+     "    open fun m1b(x: String): String = \"k1b.B1b.m1b\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1b/C1b.kt",
+     "package k1b\n"
+     "\n"
+     "class C1b : B1b() {\n"
+     "    fun one1b(): String = super.m1b(1)\n"
+     "\n"
+     "    fun two1b(): String = super.m1b(\"s\")\n"
+     "}\n"},
+    {"src/main/kotlin/k1c/A1c.kt",
+     "package k1c\n"
+     "\n"
+     "open class A1c {\n"
+     "    open fun m1c(x: Int): String = \"k1c.A1c.m1c\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1c/B1c.kt",
+     "package k1c\n"
+     "\n"
+     "open class B1c : A1c() {\n"
+     "    open fun m1c(x: Int, y: Int): String = \"k1c.B1c.m1c\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1c/C1c.kt",
+     "package k1c\n"
+     "\n"
+     "class C1c : B1c() {\n"
+     "    fun one1c(): String = super.m1c(1)\n"
+     "\n"
+     "    fun two1c(): String = super.m1c(1, 2)\n"
+     "}\n"},
+    {"src/main/kotlin/k1d/I1d.kt",
+     "package k1d\n"
+     "\n"
+     "interface I1d {\n"
+     "    fun m1d(): String = \"k1d.I1d.m1d\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1d/A1d.kt",
+     "package k1d\n"
+     "\n"
+     "open class A1d : I1d {\n"
+     "    override fun m1d(): String = \"k1d.A1d.m1d\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1d/C1d.kt",
+     "package k1d\n"
+     "\n"
+     "class C1d : A1d() {\n"
+     "    fun via1d(): String = super.m1d()\n"
+     "}\n"},
+    {"src/main/kotlin/k1e/A1e.kt",
+     "package k1e\n"
+     "\n"
+     "open class A1e {\n"
+     "    open fun m1e(s: String, flag: Boolean = false): String = \"k1e.A1e.m1e\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1e/B1e.kt",
+     "package k1e\n"
+     "\n"
+     "open class B1e : A1e() {\n"
+     "    open fun m1e(x: Int): String = \"k1e.B1e.m1e\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1e/C1e.kt",
+     "package k1e\n"
+     "\n"
+     "class C1e : B1e() {\n"
+     "    fun call1e(): String = super.m1e(\"s\", false)\n"
+     "\n"
+     "    fun int1e(): String = super.m1e(1)\n"
+     "}\n"},
+    {"src/main/kotlin/k1f/A1f.kt",
+     "package k1f\n"
+     "\n"
+     "open class A1f {\n"
+     "    open fun m1f(vararg xs: Int): String = \"k1f.A1f.m1f\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1f/B1f.kt",
+     "package k1f\n"
+     "\n"
+     "open class B1f : A1f() {\n"
+     "    open fun m1f(x: String): String = \"k1f.B1f.m1f\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1f/C1f.kt",
+     "package k1f\n"
+     "\n"
+     "class C1f : B1f() {\n"
+     "    fun many1f(): String = super.m1f(1, 2)\n"
+     "\n"
+     "    fun one1f(): String = super.m1f(\"s\")\n"
+     "}\n"},
+    {"src/main/kotlin/k1g/A1g.kt",
+     "package k1g\n"
+     "\n"
+     "open class A1g {\n"
+     "    open fun m1g(x: Int, f: () -> String): String = \"k1g.A1g.m1g\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1g/B1g.kt",
+     "package k1g\n"
+     "\n"
+     "open class B1g : A1g() {\n"
+     "    open fun m1g(x: Int): String = \"k1g.B1g.m1g\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1g/C1g.kt",
+     "package k1g\n"
+     "\n"
+     "class C1g : B1g() {\n"
+     "    fun lam1g(): String = super.m1g(1) { \"x\" }\n"
+     "\n"
+     "    fun one1g(): String = super.m1g(1)\n"
+     "}\n"},
+    {"src/main/kotlin/k1h/I1h.kt",
+     "package k1h\n"
+     "\n"
+     "interface I1h {\n"
+     "    fun m1h(): String = \"k1h.I1h.m1h\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1h/A1h.kt",
+     "package k1h\n"
+     "\n"
+     "open class A1h {\n"
+     "    open fun m1h(): String = \"k1h.A1h.m1h\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1h/C1h.kt",
+     "package k1h\n"
+     "\n"
+     "class C1h : A1h(), I1h {\n"
+     "    override fun m1h(): String = \"k1h.C1h.m1h\"\n"
+     "\n"
+     "    fun viaI1h(): String = super<I1h>.m1h()\n"
+     "\n"
+     "    fun viaA1h(): String = super<A1h>.m1h()\n"
+     "}\n"},
+    {"src/main/kotlin/k1i/A1i.kt",
+     "package k1i\n"
+     "\n"
+     "open class A1i {\n"
+     "    open fun m1i(): String = \"k1i.A1i.m1i\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1i/B1i.kt",
+     "package k1i\n"
+     "\n"
+     "open class B1i : A1i() {\n"
+     "    fun other1i(): String = \"k1i.B1i.other1i\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1i/C1i.kt",
+     "package k1i\n"
+     "\n"
+     "class C1i : B1i() {\n"
+     "    override fun m1i(): String = \"k1i.C1i.m1i\"\n"
+     "\n"
+     "    fun via1i(): String = super.m1i()\n"
+     "}\n"},
+    {"src/main/kotlin/k1j/A1j.kt",
+     "package k1j\n"
+     "\n"
+     "open class A1j {\n"
+     "    open fun m1j(vararg xs: Int): String = \"k1j.A1j.m1j\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1j/B1j.kt",
+     "package k1j\n"
+     "\n"
+     "open class B1j : A1j() {\n"
+     "    open fun m1j(x: Int): String = \"k1j.B1j.m1j\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1j/C1j.kt",
+     "package k1j\n"
+     "\n"
+     "class C1j : B1j() {\n"
+     "    fun many1j(): String = super.m1j(1, 2)\n"
+     "\n"
+     "    fun one1j(): String = super.m1j(1)\n"
+     "}\n"},
+    {"src/main/kotlin/k1k/A1k.kt",
+     "package k1k\n"
+     "\n"
+     "open class A1k {\n"
+     "    open fun m1k(x: Int, y: Int = 0): String = \"k1k.A1k.m1k\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1k/B1k.kt",
+     "package k1k\n"
+     "\n"
+     "open class B1k : A1k() {\n"
+     "    override fun m1k(x: Int, y: Int): String = \"k1k.B1k.m1k\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1k/C1k.kt",
+     "package k1k\n"
+     "\n"
+     "class C1k : B1k() {\n"
+     "    override fun m1k(x: Int, y: Int): String = \"k1k.C1k.m1k\"\n"
+     "\n"
+     "    fun full1k(): String = super.m1k(1, 2)\n"
+     "}\n"},
+    {"src/main/kotlin/k1l/A1l.kt",
+     "package k1l\n"
+     "\n"
+     "open class A1l {\n"
+     "    open fun m1l(x: Int): String = \"k1l.A1l.m1l\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1l/B1l.kt",
+     "package k1l\n"
+     "\n"
+     "open class B1l : A1l() {\n"
+     "    open fun m1l(vararg xs: Int): String = \"k1l.B1l.m1l\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1l/C1l.kt",
+     "package k1l\n"
+     "\n"
+     "class C1l : B1l() {\n"
+     "    fun one1l(): String = super.m1l(1)\n"
+     "}\n"},
+    {"src/main/java/k1m/J1m.java",
+     "package k1m;\n"
+     "\n"
+     "public class J1m {\n"
+     "    public String m1m(String... xs) {\n"
+     "        return \"k1m.J1m.m1m\";\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/kotlin/k1m/K1m.kt",
+     "package k1m\n"
+     "\n"
+     "open class K1m : J1m() {\n"
+     "    open fun m1m(x: String): String = \"k1m.K1m.m1m\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1m/C1m.kt",
+     "package k1m\n"
+     "\n"
+     "class C1m : K1m() {\n"
+     "    fun two1m(): String = super.m1m(\"a\", \"b\")\n"
+     "\n"
+     "    fun one1m(): String = super.m1m(\"a\")\n"
+     "}\n"},
+    {"src/main/kotlin/k1n/A1n.kt",
+     "package k1n\n"
+     "\n"
+     "open class A1n {\n"
+     "    open fun m1n(): String = \"k1n.A1n.m1n\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1n/B1n.kt",
+     "package k1n\n"
+     "\n"
+     "open class B1n : A1n() {\n"
+     "    open fun m1n(a: Int, b: Int = 0, vararg xs: Int): String = \"k1n.B1n.m1n\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1n/C1n.kt",
+     "package k1n\n"
+     "\n"
+     "class C1n : B1n() {\n"
+     "    fun many1n(): String = super.m1n(1, 2, 3)\n"
+     "\n"
+     "    fun none1n(): String = super.m1n()\n"
+     "}\n"},
+    {"src/main/kotlin/k1o/A1o.kt",
+     "package k1o\n"
+     "\n"
+     "open class A1o {\n"
+     "    open fun m1o(vararg xs: Int): String = \"k1o.A1o.m1o\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1o/B1o.kt",
+     "package k1o\n"
+     "\n"
+     "open class B1o : A1o() {\n"
+     "    open fun m1o(x: Int): String = \"k1o.B1o.m1o\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1o/C1o.kt",
+     "package k1o\n"
+     "\n"
+     "class C1o : B1o() {\n"
+     "    fun spread1o(arr: IntArray): String = super.m1o(*arr)\n"
+     "\n"
+     "    fun one1o(): String = super.m1o(5)\n"
+     "}\n"},
+    {"src/main/kotlin/k1q/Q1q.kt",
+     "package k1q\n"
+     "\n"
+     "open class A1q<T : CharSequence> {\n"
+     "    open fun m1q(x: T): String = \"k1q.A1q.m1q\"\n"
+     "}\n"
+     "\n"
+     "open class B1q<T> : A1q<String>() {\n"
+     "    fun m1q(x: T): String = \"k1q.B1q.m1q\"\n"
+     "}\n"
+     "\n"
+     "class C1q : B1q<Int>() {\n"
+     "    fun call1q(): String = super.m1q(\"s\")\n"
+     "}\n"},
+    {"src/main/kotlin/k1r/A1r.kt",
+     "package k1r\n"
+     "\n"
+     "open class A1r<T : CharSequence> {\n"
+     "    open fun m1r(x: T): String = \"k1r.A1r.m1r\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1r/B1r.kt",
+     "package k1r\n"
+     "\n"
+     "open class B1r<T> : A1r<String>() {\n"
+     "    fun m1r(x: T): String = \"k1r.B1r.m1r\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1r/C1r.kt",
+     "package k1r\n"
+     "\n"
+     "class C1r : B1r<Int>() {\n"
+     "    fun call1r(): String = super.m1r(\"s\")\n"
+     "}\n"},
+    {"src/main/kotlin/k1s/A1s.kt",
+     "package k1s\n"
+     "\n"
+     "open class A1s<T> {\n"
+     "    open fun m1s(x: T, y: Int = 0): String = \"k1s.A1s.m1s\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1s/B1s.kt",
+     "package k1s\n"
+     "\n"
+     "open class B1s : A1s<String>() {\n"
+     "    override fun m1s(x: String, y: Int): String = \"k1s.B1s.m1s\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1s/C1s.kt",
+     "package k1s\n"
+     "\n"
+     "class C1s : B1s() {\n"
+     "    fun call1s(): String = super.m1s(\"s\")\n"
+     "}\n"},
+    {"src/main/kotlin/k1t/A1t.kt",
+     "package k1t\n"
+     "\n"
+     "open class A1t {\n"
+     "    open fun andThen(x: Int, y: Int): String = \"k1t.A1t.andThen\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1t/B1t.kt",
+     "package k1t\n"
+     "\n"
+     "open class B1t : A1t(), java.util.function.Function<Int, Int> {\n"
+     "    override fun apply(t: Int): Int = t\n"
+     "\n"
+     "    override fun andThen(x: Int, y: Int): String = \"k1t.B1t.andThen\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1t/C1t.kt",
+     "package k1t\n"
+     "\n"
+     "class C1t : B1t() {\n"
+     "    fun call1t(): String =\n"
+     "        super.andThen(java.util.function.Function<Int, Int> { it }).apply(1).toString()\n"
+     "}\n"},
+    {"src/main/kotlin/k1v/X1v.kt",
+     "package k1v\n"
+     "\n"
+     "interface X40 {\n"
+     "    fun m1v(x: String): String = \"k1v.X40.m1v\"\n"
+     "}\n"
+     "\n"
+     "open class X39 : X40\n"
+     "open class X38 : X39()\n"
+     "open class X37 : X38()\n"
+     "open class X36 : X37()\n"
+     "open class X35 : X36()\n"
+     "open class X34 : X35()\n"
+     "open class X33 : X34()\n"
+     "open class X32 : X33()\n"
+     "open class X31 : X32()\n"
+     "open class X30 : X31()\n"
+     "open class X29 : X30()\n"
+     "open class X28 : X29()\n"
+     "open class X27 : X28()\n"
+     "open class X26 : X27()\n"
+     "open class X25 : X26()\n"
+     "open class X24 : X25()\n"
+     "open class X23 : X24()\n"
+     "open class X22 : X23()\n"
+     "open class X21 : X22()\n"
+     "open class X20 : X21()\n"
+     "open class X19 : X20()\n"
+     "open class X18 : X19()\n"
+     "open class X17 : X18()\n"
+     "open class X16 : X17()\n"
+     "open class X15 : X16()\n"
+     "open class X14 : X15()\n"
+     "open class X13 : X14()\n"
+     "open class X12 : X13()\n"
+     "open class X11 : X12()\n"
+     "open class X10 : X11()\n"
+     "open class X09 : X10()\n"
+     "open class X08 : X09()\n"
+     "open class X07 : X08()\n"
+     "open class X06 : X07()\n"
+     "open class X05 : X06()\n"
+     "open class X04 : X05()\n"
+     "open class X03 : X04()\n"
+     "open class X02 : X03()\n"
+     "\n"
+     "open class X01 : X02() {\n"
+     "    open fun m1v(x: Int): String = \"k1v.X01.m1v\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1v/B1v.kt",
+     "package k1v\n"
+     "\n"
+     "open class B1v : X01() {\n"
+     "    override fun m1v(x: Int): String = \"k1v.B1v.m1v\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1v/C1v.kt",
+     "package k1v\n"
+     "\n"
+     "class C1v : B1v() {\n"
+     "    fun call1v(): String = super.m1v(\"s\")\n"
+     "}\n"},
+    {"src/main/kotlin/k1x/A1x.kt",
+     "package k1x\n"
+     "\n"
+     "open class A1x {\n"
+     "    open fun m1x(x: Int): String = \"k1x.A1x.m1x-Int\"\n"
+     "\n"
+     "    open fun m1x(x: String): String = \"k1x.A1x.m1x-String\"\n"
+     "\n"
+     "    open fun m1x(x: Long): String = \"k1x.A1x.m1x-Long\"\n"
+     "\n"
+     "    open fun m1x(x: Double): String = \"k1x.A1x.m1x-Double\"\n"
+     "\n"
+     "    open fun m1x(x: Boolean): String = \"k1x.A1x.m1x-Boolean\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1x/B1x.kt",
+     "package k1x\n"
+     "\n"
+     "fun m1x(x: Int): String = \"k1x.m1x\"\n"
+     "\n"
+     "class B1x : A1x() {\n"
+     "    fun call1x(): String = super.m1x(1)\n"
+     "}\n"},
+    {"src/main/kotlin/k1y/A1y.kt",
+     "package k1y\n"
+     "\n"
+     "open class A1y {\n"
+     "    open fun m1y(): String = \"k1y.A1y.m1y\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1y/P1y.kt",
+     "package k1y\n"
+     "\n"
+     "open class P1y {\n"
+     "    open fun m1y(): String = \"k1y.P1y.m1y\"\n"
+     "}\n"},
+    {"src/main/kotlin/k1y/Outer1y.kt",
+     "package k1y\n"
+     "\n"
+     "class Outer1y : A1y() {\n"
+     "    override fun m1y(): String = \"k1y.Outer1y.m1y\"\n"
+     "\n"
+     "    inner class Inner1y : P1y() {\n"
+     "        override fun m1y(): String = \"k1y.Inner1y.m1y\"\n"
+     "\n"
+     "        fun outer1y(): String = super@Outer1y.m1y()\n"
+     "\n"
+     "        fun own1y(): String = super@Inner1y.m1y()\n"
+     "    }\n"
+     "}\n"},
+    {"src/main/kotlin/k1y/Plain1y.kt",
+     "package k1y\n"
+     "\n"
+     "class Plain1y : P1y() {\n"
+     "    override fun m1y(): String = \"k1y.Plain1y.m1y\"\n"
+     "\n"
+     "    fun self1y(): String = super@Plain1y.m1y()\n"
+     "\n"
+     "    fun plain1y(): String = super.m1y()\n"
+     "}\n"},
+};
+
+static int kts_check_super(KtsIndex *ix) {
+    static const char *const pairs[][2] = {
+        {"viaB1a", "m1a"},  {"viaC1a", "m1a"},  {"one1b", "m1b"},   {"two1b", "m1b"},
+        {"one1c", "m1c"},   {"two1c", "m1c"},   {"via1d", "m1d"},   {"call1e", "m1e"},
+        {"int1e", "m1e"},   {"many1f", "m1f"},  {"one1f", "m1f"},   {"lam1g", "m1g"},
+        {"one1g", "m1g"},   {"viaI1h", "m1h"},  {"viaA1h", "m1h"},  {"via1i", "m1i"},
+        {"many1j", "m1j"},  {"one1j", "m1j"},   {"full1k", "m1k"},  {"one1l", "m1l"},
+        {"two1m", "m1m"},   {"one1m", "m1m"},   {"many1n", "m1n"},  {"none1n", "m1n"},
+        {"spread1o", "m1o"}, {"one1o", "m1o"},  {"call1q", "m1q"},  {"call1r", "m1r"},
+        {"call1s", "m1s"},   {"call1t", "andThen"}, {"call1v", "m1v"}, {"call1x", "m1x"},
+        {"self1y", "m1y"},   {"plain1y", "m1y"}, {"outer1y", "m1y"}, {"own1y", "m1y"}};
+    kts_print_edges(ix, "super", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    /* One override chain: the nearest declaration (from the middle and the
+     * bottom of three levels, through an interface's default, two levels up,
+     * and a base whose default the override does not restate). */
+    int ok = kts_expect_one_to(ix, "viaB1a", "m1a", "k1a.A1a.A1a.m1a", true);
+    ok &= kts_expect_one_to(ix, "viaC1a", "m1a", "k1a.B1a.B1a.m1a", true);
+    ok &= kts_expect_one_to(ix, "via1d", "m1d", "k1d.A1d.A1d.m1d", true);
+    ok &= kts_expect_one_to(ix, "via1i", "m1i", "k1i.A1i.A1i.m1i", true);
+    ok &= kts_expect_one_to(ix, "full1k", "m1k", "k1k.B1k.B1k.m1k", true);
+    /* super<T>: the walk starts at T. */
+    ok &= kts_expect_one_to(ix, "viaI1h", "m1h", "k1h.I1h.I1h.m1h", true);
+    ok &= kts_expect_one_to(ix, "viaA1h", "m1h", "k1h.A1h.A1h.m1h", true);
+    /* One declaring type with more registrations of m than the walk keeps
+     * (five overloads): the member lookup's answer, A1x's (kotlinc binds
+     * A1x.m1x(Int)), not the caller file's top-level m1x the name chain
+     * would draw. */
+    ok &= kts_expect_one_to(ix, "call1x", "m1x", "k1x.A1x.A1x.m1x", true);
+    /* A label naming the class itself is a plain super: kotlinc binds
+     * `super@Plain1y.m1y()` (self1y) to P1y.m1y, as the plain call beside
+     * it, not the caller's own override the name chain would draw. From an
+     * inner class, kotlinc binds the outer label (outer1y) to the outer
+     * class's supertype A1y.m1y and the inner one (own1y) to P1y.m1y: no
+     * engine edge for either. */
+    ok &= kts_expect_one_to(ix, "plain1y", "m1y", "k1y.P1y.P1y.m1y", true);
+    ok &= kts_expect_one_to(ix, "self1y", "m1y", "k1y.P1y.P1y.m1y", true);
+    ok &= kts_expect_no_engine_to(ix, "outer1y", "m1y", "k1y.");
+    ok &= kts_expect_no_engine_to(ix, "own1y", "m1y", "k1y.");
+    /* The count picks the one declarer that takes the arguments with every
+     * parameter but a vararg passed: a separating count, every parameter of
+     * the farther one passed (its default not used), the nearer one where
+     * the farther would leave its default to fill, a vararg, a trailing
+     * lambda (two arguments), a vararg after a default, a spread. */
+    ok &= kts_expect_one_to(ix, "one1c", "m1c", "k1c.A1c.A1c.m1c", true);
+    ok &= kts_expect_one_to(ix, "two1c", "m1c", "k1c.B1c.B1c.m1c", true);
+    ok &= kts_expect_one_to(ix, "call1e", "m1e", "k1e.A1e.A1e.m1e", true);
+    ok &= kts_expect_one_to(ix, "int1e", "m1e", "k1e.B1e.B1e.m1e", true);
+    ok &= kts_expect_one_to(ix, "many1f", "m1f", "k1f.A1f.A1f.m1f", true);
+    ok &= kts_expect_one_to(ix, "lam1g", "m1g", "k1g.A1g.A1g.m1g", true);
+    ok &= kts_expect_one_to(ix, "one1g", "m1g", "k1g.B1g.B1g.m1g", true);
+    ok &= kts_expect_one_to(ix, "many1j", "m1j", "k1j.A1j.A1j.m1j", true);
+    ok &= kts_expect_one_to(ix, "many1n", "m1n", "k1n.B1n.B1n.m1n", true);
+    ok &= kts_expect_one_to(ix, "none1n", "m1n", "k1n.A1n.A1n.m1n", true);
+    ok &= kts_expect_one_to(ix, "spread1o", "m1o", "k1o.A1o.A1o.m1o", true);
+    /* Equal types, the plain declarer taking the arguments exactly: it wins
+     * over the vararg one, nearer or farther. */
+    ok &= kts_expect_one_to(ix, "one1j", "m1j", "k1j.B1j.B1j.m1j", true);
+    ok &= kts_expect_one_to(ix, "one1l", "m1l", "k1l.A1l.A1l.m1l", true);
+    ok &= kts_expect_one_to(ix, "one1o", "m1o", "k1o.B1o.B1o.m1o", true);
+    /* No answer: overloads of one count with different types, a Java
+     * declarer (its varargs are not recorded), and lists written `T` alike
+     * for different types (one file and across files). No engine edge
+     * reaches the declaration kotlinc does not bind. */
+    ok &= kts_expect_no_engine_to(ix, "one1b", "m1b", "k1b.B1b.");
+    ok &= kts_expect_no_engine_to(ix, "two1b", "m1b", "k1b.A1b.");
+    ok &= kts_expect_no_engine_to(ix, "one1f", "m1f", "k1f.A1f.");
+    ok &= kts_expect_no_engine_to(ix, "two1m", "m1m", "k1m.K1m.");
+    ok &= kts_expect_no_engine_to(ix, "one1m", "m1m", "k1m.J1m.");
+    ok &= kts_expect_no_engine_to(ix, "call1q", "m1q", "k1q.Q1q.B1q.");
+    ok &= kts_expect_no_engine_to(ix, "call1r", "m1r", "k1r.B1r.");
+    /* An override that does not restate its base's default, the call
+     * leaving it to fill: no declarer takes one argument with every
+     * parameter passed, so no engine answer at all. kotlinc rejects the
+     * call: "super-calls with default arguments are prohibited. Specify all
+     * arguments of 'super.m1s' explicitly." */
+    ok &= kts_expect_no_engine_to(ix, "call1s", "m1s", "k1s.");
+    /* An override chain the call does not fit (two parameters, one
+     * argument), beside a member the index does not see: kotlinc binds
+     * java.util.function.Function's default andThen(after) (invokespecial
+     * B1t.andThen:(Ljava/util/function/Function;)). No engine edge into the
+     * chain. */
+    ok &= kts_expect_no_engine_to(ix, "call1t", "andThen", "k1t.");
+    /* A walk deeper than the engine holds (32 types) with a declarer beyond
+     * it: kotlinc binds X40's m1v(String). Two declarers met and the walk
+     * cut short: no engine answer. */
+    ok &= kts_expect_no_engine_to(ix, "call1v", "m1v", "k1v.");
+    return ok;
+}
+
+KTS_FILES_ROUTES(super_chain, KTS_SUPER_FILES, kts_check_super)
+
 /* ── A chain whose head is a value is no package spelling ────────────────── */
 
 /* Exactly one CALLS edge for (caller, leaf): to `want`, by `strategy`. */
@@ -3075,6 +3677,8 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_nested_self_import_parallel);
     RUN_TEST(kotlin_type_scope_companion_member_without_node_sequential);
     RUN_TEST(kotlin_type_scope_companion_member_without_node_parallel);
+    RUN_TEST(kotlin_type_scope_super_chain_sequential);
+    RUN_TEST(kotlin_type_scope_super_chain_parallel);
     RUN_TEST(kotlin_type_scope_value_head_chain_sequential);
     RUN_TEST(kotlin_type_scope_value_head_chain_parallel);
     RUN_TEST(kotlin_type_scope_value_head_set_fails_closed);

@@ -965,8 +965,53 @@ static void kt_param_shape_from_ast(KotlinLSPContext *ctx, CBMRegisteredFunc *rf
     kt_apply_param_marks(rf, marks, n);
 }
 
+/* Whether `type_node` is written as a bare name that a type parameter of
+ * `decl` (a function or constructor) or of a declaration around it declares.
+ * Such a position names no type the file can prove: `A<T : CharSequence>`'s
+ * `m(x: T)` and `B<T>`'s `m(x: T)` write it alike for different types. The
+ * cross run stores it as unknown (kt_signature_parse_type); the file's own run
+ * does the same through this test. */
+static bool kt_names_type_param(KotlinLSPContext *ctx, TSNode decl, TSNode type_node) {
+    char *text = kt_node_text(ctx, type_node);
+    if (!text) {
+        return false;
+    }
+    size_t len = strlen(text);
+    while (len > 0 && (text[len - 1] == '?' || isspace((unsigned char)text[len - 1]))) {
+        len--;
+    }
+    if (len == 0) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (!isalnum((unsigned char)text[i]) && text[i] != '_') {
+            return false;
+        }
+    }
+    for (TSNode n = decl; !ts_node_is_null(n); n = ts_node_parent(n)) {
+        TSNode tps = kt_child_kind(n, "type_parameters");
+        uint32_t tc = ts_node_is_null(tps) ? 0 : ts_node_named_child_count(tps);
+        for (uint32_t i = 0; i < tc; i++) {
+            TSNode tp = ts_node_named_child(tps, i);
+            if (!kt_node_is(tp, "type_parameter")) {
+                continue;
+            }
+            TSNode name = kt_child_kind(tp, "type_identifier");
+            if (ts_node_is_null(name)) {
+                name = kt_child_kind(tp, "simple_identifier");
+            }
+            char *pname = ts_node_is_null(name) ? NULL : kt_node_text(ctx, name);
+            if (pname && strlen(pname) == len && strncmp(pname, text, len) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* Materialize one positional type per explicit value parameter. Extension
- * receivers live outside function_value_parameters and are therefore excluded. */
+ * receivers live outside function_value_parameters and are therefore excluded.
+ * A parameter typed by a type parameter (kt_names_type_param) has no type. */
 static const CBMType **kt_signature_param_types_from_ast(KotlinLSPContext *ctx, TSNode func_node) {
     TSNode params = kt_field_named(func_node, "parameters");
     if (ts_node_is_null(params))
@@ -996,8 +1041,10 @@ static const CBMType **kt_signature_param_types_from_ast(KotlinLSPContext *ctx, 
             type_node = kt_child_kind(param, "user_type");
         if (ts_node_is_null(type_node))
             type_node = kt_child_kind(param, "function_type");
-        types[count++] = ts_node_is_null(type_node) ? cbm_type_unknown()
-                                                    : kotlin_parse_type_node(ctx, type_node);
+        types[count++] =
+            ts_node_is_null(type_node) || kt_names_type_param(ctx, func_node, type_node)
+                ? cbm_type_unknown()
+                : kotlin_parse_type_node(ctx, type_node);
     }
     if (count == 0)
         return NULL;
@@ -1851,7 +1898,7 @@ static const CBMRegisteredFunc *kt_synth_method(KotlinLSPContext *ctx, const cha
     rf->qualified_name = kt_join_dot(ctx->arena, class_qn, method_name);
     rf->receiver_type = cbm_arena_strdup(ctx->arena, class_qn);
     rf->short_name = cbm_arena_strdup(ctx->arena, method_name);
-    rf->min_params = 0;
+    rf->min_params = -1; /* no declaration read: its shape is unknown */
     return rf;
 }
 
@@ -1960,18 +2007,152 @@ static const CBMType *kt_stdlib_method_return_type(KotlinLSPContext *ctx, const 
 const CBMRegisteredFunc *kotlin_lookup_method(KotlinLSPContext *ctx, const char *class_qn,
                                               const char *method_name);
 
-/* `super.m(...)`: how many registered types along `super_qn`'s supertype walk
- * (the class, then its supertypes breadth-first, interfaces included) declare
- * a member named `method_name`. kotlinc chooses among them by the arguments'
- * types (an overload of a superclass beside an interface's default method),
- * which the walk cannot: one declarer is an answer, two or more are none. */
-static int kt_super_declarers(KotlinLSPContext *ctx, const char *super_qn, const char *method_name) {
-    enum { SUPER_CAP = 32 };
-    const char *queue[SUPER_CAP];
+enum { KT_SUPER_CAP = 32, KT_SUPER_DECLARERS = 8, KT_SUPER_REGS = 4 };
+
+/* Whether `to` is `from` or one of its supertypes (the registered types' walk,
+ * breadth-first, bounded as the super walk is). */
+static bool kt_type_reaches(KotlinLSPContext *ctx, const char *from, const char *to) {
+    const char *queue[KT_SUPER_CAP];
     int qtail = 0;
-    queue[qtail++] = super_qn;
-    int found = 0;
-    for (int qhead = 0; qhead < qtail && found < 2; qhead++) {
+    queue[qtail++] = from;
+    for (int qhead = 0; qhead < qtail; qhead++) {
+        const char *cur = queue[qhead];
+        if (strcmp(cur, to) == 0) {
+            return true;
+        }
+        const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, cur);
+        for (int i = 0; rt && rt->embedded_types && rt->embedded_types[i] && qtail < KT_SUPER_CAP;
+             i++) {
+            queue[qtail++] = rt->embedded_types[i];
+        }
+    }
+    return false;
+}
+
+/* A registration's declared parameter count, -1 when it has no signature. */
+static int kt_param_count(const CBMRegisteredFunc *f) {
+    if (!f || !f->signature || f->signature->kind != CBM_TYPE_FUNC) {
+        return -1;
+    }
+    int n = 0;
+    while (f->signature->data.func.param_types && f->signature->data.func.param_types[n]) {
+        n++;
+    }
+    return n;
+}
+
+/* The arguments of a call site: how many (a trailing lambda counts as one,
+ * a named argument as one) and how many of them are spread (`*xs`, which
+ * may stand for any number and only a vararg parameter takes). n is -1 when
+ * the site is no call or its arguments cannot be read. */
+typedef struct {
+    int n;
+    int spreads;
+} KtCallArgs;
+
+/* Whether a registration has a vararg parameter (CBM_FUNC_FLAG_VARARG). */
+static bool kt_reg_vararg(const CBMRegisteredFunc *f) {
+    return (f->flags & CBM_FUNC_FLAG_VARARG) != 0;
+}
+
+/* Whether a registration of known shape (min_params >= 0) can take a
+ * `super` call's arguments with every parameter but a vararg passed: kotlinc
+ * rejects a super call that leaves a default to fill, so a default is never
+ * the reason a declarer takes one. Without a vararg: no spread and n equal to
+ * the declared count; with one: the arguments outside spreads at least the
+ * declared count minus one. */
+static bool kt_reg_takes(const CBMRegisteredFunc *f, KtCallArgs args) {
+    int count = kt_param_count(f);
+    if (kt_reg_vararg(f)) {
+        return args.n - args.spreads >= count - 1;
+    }
+    return args.spreads == 0 && args.n == count;
+}
+
+/* Whether an override chain's nearest registration takes the call: a member
+ * the walk cannot see (a library supertype's) may be the one the arguments
+ * fit. Of known shape as kt_reg_takes; of unknown shape (no vararg recorded)
+ * only with every parameter passed and no spread; arguments that cannot be
+ * read, never. */
+static bool kt_chain_takes(const CBMRegisteredFunc *f, KtCallArgs args) {
+    if (args.n < 0) {
+        return false;
+    }
+    if (f->min_params < 0) {
+        return args.spreads == 0 && args.n == kt_param_count(f);
+    }
+    return kt_reg_takes(f, args);
+}
+
+/* Whether a parameter's type is a proven type: known, no type parameter, and
+ * when named, qualified. A bare name (`T`) may be a type parameter of its
+ * declarer, which two declarers write alike for different types
+ * (`A<T : CharSequence>.m(x: T)` beside `B<T>.m(x: T)`). */
+static bool kt_proven_param_type(const CBMType *t) {
+    if (!t || cbm_type_is_unknown(t) || t->kind == CBM_TYPE_TYPE_PARAM) {
+        return false;
+    }
+    return t->kind != CBM_TYPE_NAMED ||
+           (t->data.named.qualified_name && strchr(t->data.named.qualified_name, '.'));
+}
+
+/* Whether two registrations declare the same parameter types as the index
+ * stores them: the same count, each type proven (kt_proven_param_type) and
+ * equal. */
+static bool kt_same_params(const CBMRegisteredFunc *a, const CBMRegisteredFunc *b) {
+    int n = kt_param_count(a);
+    if (n < 0 || n != kt_param_count(b)) {
+        return false;
+    }
+    for (int i = 0; i < n; i++) {
+        const CBMType *x = a->signature->data.func.param_types[i];
+        const CBMType *y = b->signature->data.func.param_types[i];
+        if (!kt_proven_param_type(x) || !kt_proven_param_type(y) || !cbm_type_equal(x, y)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* `super.m(...)` with the call's `args`, the walk starting at `start` (the
+ * class `super` names, then its supertypes breadth-first, interfaces
+ * included). One type along the walk declaring `m`, or none: the member
+ * lookup's answer. Two or more: kotlinc picks among them by the arguments,
+ * and the index holds each declaration's parameter types as written, whether
+ * it has a vararg, and whether its shape is known at all (min_params -1 when
+ * not; CBMDefinition.signature_param_marks). Two steps, each an answer only
+ * where it is proven:
+ *   - one override chain: every registration on the walk declares the same
+ *     proven types (kt_same_params) and the same vararg-ness (defaults are
+ *     not compared: an override never restates its base's), and one declarer
+ *     has every other among its supertypes; that one, the nearest
+ *     declaration, is the answer when it takes the call (kt_chain_takes),
+ *     and no answer when it does not;
+ *   - otherwise the count: exactly one declarer can take the call's
+ *     arguments with every parameter but a vararg passed (kt_reg_takes).
+ *     Where several can, every declarer's types are equal and proven, the
+ *     call has no spread, and the non-vararg ones that take the arguments
+ *     form one chain: the nearest of them (kotlinc prefers the candidate
+ *     that needs no vararg). A declarer of unknown shape (min_params -1: a Java
+ *     declaration, a list at the cap, damaged marks, a registration without
+ *     a syntax tree) or a site whose arguments cannot be read leaves no
+ *     answer.
+ * Declarers on separate branches: no answer. The walk holds at most
+ * KT_SUPER_CAP types, KT_SUPER_DECLARERS declaring types and KT_SUPER_REGS
+ * registrations of m in one type; a walk that meets more gives no answer
+ * once two types declare m (with fewer, the member lookup's answer). */
+static const CBMRegisteredFunc *kt_super_target(KotlinLSPContext *ctx, const char *start,
+                                                const char *method_name, KtCallArgs args) {
+    const char *queue[KT_SUPER_CAP];
+    int qtail = 0;
+    queue[qtail++] = start;
+    const char *decl[KT_SUPER_DECLARERS];
+    const CBMRegisteredFunc *regs[KT_SUPER_DECLARERS][KT_SUPER_REGS];
+    int nregs[KT_SUPER_DECLARERS];
+    int nd = 0;
+    int declaring = 0;     /* types declaring m met, kept or not */
+    bool overflow = false; /* a cap met: the walk or its declarers are not all held */
+    for (int qhead = 0; qhead < qtail; qhead++) {
         const char *cur = queue[qhead];
         bool seen = false;
         for (int v = 0; v < qhead; v++) {
@@ -1983,12 +2164,239 @@ static int kt_super_declarers(KotlinLSPContext *ctx, const char *super_qn, const
         if (seen) {
             continue;
         }
-        if (cbm_registry_lookup_func(ctx->registry, kt_join_dot(ctx->arena, cur, method_name))) {
-            found++;
+        const CBMRegisteredFunc *found[KT_SUPER_REGS];
+        int n = cbm_registry_lookup_funcs(ctx->registry, kt_join_dot(ctx->arena, cur, method_name),
+                                          found, KT_SUPER_REGS);
+        if (n > 0) {
+            declaring++;
+            if (nd == KT_SUPER_DECLARERS || n > KT_SUPER_REGS) {
+                overflow = true;
+            } else {
+                decl[nd] = cur;
+                nregs[nd] = n;
+                for (int r = 0; r < n; r++) {
+                    regs[nd][r] = found[r];
+                }
+                nd++;
+            }
         }
         const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, cur);
-        for (int i = 0; rt && rt->embedded_types && rt->embedded_types[i] && qtail < SUPER_CAP; i++) {
+        for (int i = 0; rt && rt->embedded_types && rt->embedded_types[i]; i++) {
+            if (qtail == KT_SUPER_CAP) {
+                overflow = true; /* supertypes left that the walk cannot hold */
+                break;
+            }
             queue[qtail++] = rt->embedded_types[i];
+        }
+    }
+    if (declaring < 2) {
+        return kotlin_lookup_method(ctx, start, method_name);
+    }
+    if (overflow) {
+        return NULL;
+    }
+    bool same_types = true;
+    bool same_vararg = true;
+    for (int d = 0; d < nd; d++) {
+        for (int r = 0; r < nregs[d]; r++) {
+            same_types = same_types && kt_same_params(regs[0][0], regs[d][r]);
+            same_vararg = same_vararg && kt_reg_vararg(regs[0][0]) == kt_reg_vararg(regs[d][r]);
+        }
+    }
+    if (same_types && same_vararg) {
+        for (int d = 0; d < nd; d++) {
+            bool all = true;
+            for (int o = 0; o < nd && all; o++) {
+                all = o == d || kt_type_reaches(ctx, decl[d], decl[o]);
+            }
+            if (all) {
+                return kt_chain_takes(regs[d][0], args) ? regs[d][0] : NULL;
+            }
+        }
+        return NULL;
+    }
+    if (args.n < 0) {
+        return NULL;
+    }
+    const CBMRegisteredFunc *taker = NULL;
+    int takers = 0;
+    /* The tie between declarers of equal types: the non-vararg ones that take
+     * the arguments (each with n equal to its declared count). */
+    const CBMRegisteredFunc *exact[KT_SUPER_DECLARERS];
+    int exact_decl[KT_SUPER_DECLARERS];
+    int nexact = 0;
+    for (int d = 0; d < nd; d++) {
+        const CBMRegisteredFunc *takes = NULL;
+        const CBMRegisteredFunc *takes_plain = NULL;
+        for (int r = 0; r < nregs[d]; r++) {
+            const CBMRegisteredFunc *f = regs[d][r];
+            if (f->min_params < 0 || kt_param_count(f) < 0) {
+                return NULL; /* a declarer of unknown shape */
+            }
+            if (!kt_reg_takes(f, args)) {
+                continue;
+            }
+            takes = takes ? takes : f;
+            if (!kt_reg_vararg(f)) {
+                takes_plain = takes_plain ? takes_plain : f;
+            }
+        }
+        if (takes) {
+            takers++;
+            taker = takes;
+        }
+        if (takes_plain) {
+            exact[nexact] = takes_plain;
+            exact_decl[nexact++] = d;
+        }
+    }
+    if (takers == 1) {
+        return taker;
+    }
+    if (takers < 2 || !same_types || args.spreads > 0 || nexact == 0) {
+        return NULL;
+    }
+    /* kotlinc prefers the candidate that needs no vararg: the nearest of the
+     * non-vararg declarers that take the arguments, when they form one
+     * chain. */
+    for (int e = 0; e < nexact; e++) {
+        bool all = true;
+        for (int o = 0; o < nexact && all; o++) {
+            all = o == e || kt_type_reaches(ctx, decl[exact_decl[e]], decl[exact_decl[o]]);
+        }
+        if (all) {
+            return exact[e];
+        }
+    }
+    return NULL;
+}
+
+/* Whether an argument is spread (`*xs`): tree-sitter-kotlin's
+ * spread_expression, as the argument or directly under it. */
+static bool kt_argument_is_spread(TSNode arg) {
+    if (kt_node_is(arg, "spread_expression")) {
+        return true;
+    }
+    uint32_t cc = ts_node_named_child_count(arg);
+    for (uint32_t i = 0; i < cc; i++) {
+        if (kt_node_is(ts_node_named_child(arg, i), "spread_expression")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The arguments a call passes (KtCallArgs): the non-extra named children of
+ * its argument list (value_argument nodes, named ones included, or bare
+ * expressions in older grammars), each spread one counted in `spreads` too,
+ * plus one for a trailing annotated lambda or lambda literal (kotlinc's last
+ * argument), whether under `call_suffix` or directly under the call. n -1
+ * when `call` is no call. */
+static KtCallArgs kt_call_args(TSNode call) {
+    KtCallArgs args = {-1, 0};
+    if (ts_node_is_null(call) || !kt_node_is(call, "call_expression")) {
+        return args;
+    }
+    args.n = 0;
+    uint32_t nc = ts_node_named_child_count(call);
+    for (uint32_t i = 1; i < nc; i++) {
+        TSNode part = ts_node_named_child(call, i);
+        uint32_t pn = kt_node_is(part, "call_suffix") ? ts_node_named_child_count(part) : 1;
+        for (uint32_t j = 0; j < pn; j++) {
+            TSNode c = kt_node_is(part, "call_suffix") ? ts_node_named_child(part, j) : part;
+            if (kt_node_is(c, "value_arguments")) {
+                uint32_t an = ts_node_named_child_count(c);
+                for (uint32_t k = 0; k < an; k++) {
+                    TSNode arg = ts_node_named_child(c, k);
+                    if (ts_node_is_extra(arg)) {
+                        continue;
+                    }
+                    args.n++;
+                    args.spreads += kt_argument_is_spread(arg) ? 1 : 0;
+                }
+            } else if (kt_node_is(c, "annotated_lambda") || kt_node_is(c, "lambda_literal")) {
+                args.n++;
+            }
+        }
+    }
+    return args;
+}
+
+/* The written last segment of a type name, without type arguments
+ * (`a.b.Outer<T>` -> `Outer`), in the arena; NULL for an empty name. */
+static const char *kt_type_last_segment(CBMArena *arena, const char *text) {
+    if (!text) {
+        return NULL;
+    }
+    size_t len = strcspn(text, "<");
+    while (len > 0 && (text[len - 1] == ' ' || text[len - 1] == '?')) {
+        len--;
+    }
+    size_t start = len;
+    while (start > 0 && text[start - 1] != '.') {
+        start--;
+    }
+    return len > start ? cbm_arena_strndup(arena, text + start, len - start) : NULL;
+}
+
+/* The label of `super@Label` or `super<T>@Label` as written (the name after
+ * the '@'), in the arena; NULL when the super has none. */
+static const char *kt_super_label(KotlinLSPContext *ctx, TSNode super_node) {
+    const char *text = kt_node_text(ctx, super_node);
+    const char *at = text ? strrchr(text, '@') : NULL;
+    if (!at) {
+        return NULL;
+    }
+    at++;
+    while (*at == ' ' || *at == '`') {
+        at++;
+    }
+    size_t len = strcspn(at, " `\t\r\n");
+    return len > 0 ? cbm_arena_strndup(ctx->arena, at, len) : NULL;
+}
+
+/* Where `super` starts the walk. Plain `super`: the class's first supertype
+ * (enclosing_super_qn). `super<T>`: the one direct supertype whose written
+ * last segment is T's; NULL when none or several are. A label naming the
+ * innermost enclosing class itself (`super@Self`) is no label; any other
+ * label (`super@Outer`) and any other form the walk cannot place: NULL. */
+static const char *kt_super_start(KotlinLSPContext *ctx, TSNode super_node) {
+    const char *label = kt_super_label(ctx, super_node);
+    if (label) {
+        const char *self = kt_type_last_segment(ctx->arena, ctx->enclosing_class_qn);
+        if (!self || strcmp(label, self) != 0) {
+            return NULL;
+        }
+    }
+    TSNode type;
+    memset(&type, 0, sizeof(type));
+    uint32_t nc = ts_node_named_child_count(super_node);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_named_child(super_node, i);
+        if (ts_node_is_extra(c)) {
+            continue;
+        }
+        bool is_type = kt_node_is(c, "user_type") || kt_node_is(c, "type");
+        if (label && !is_type) {
+            continue; /* the label's own node */
+        }
+        if (!ts_node_is_null(type) || !is_type) {
+            return NULL;
+        }
+        type = c;
+    }
+    if (ts_node_is_null(type)) {
+        return ctx->enclosing_super_qn;
+    }
+    const char *want = kt_type_last_segment(ctx->arena, kt_node_text(ctx, type));
+    const char *found = NULL;
+    for (int i = 0; want && ctx->enclosing_supers && ctx->enclosing_supers[i]; i++) {
+        const char *seg = kt_type_last_segment(ctx->arena, ctx->enclosing_supers[i]);
+        if (seg && strcmp(seg, want) == 0) {
+            if (found) {
+                return NULL;
+            }
+            found = ctx->enclosing_supers[i];
         }
     }
     return found;
@@ -4249,12 +4657,12 @@ static const CBMType *kt_eval_navigation_expression_type_at(KotlinLSPContext *ct
         return cbm_type_unknown();
     }
 
-    /* Special: super.foo */
+    /* Special: super.foo and super<T>.foo (kt_super_start, kt_super_target) */
     if (kt_node_is(receiver_node, "super_expression")) {
-        if (ctx->enclosing_super_qn &&
-            kt_super_declarers(ctx, ctx->enclosing_super_qn, member_text) < 2) {
+        const char *start = kt_super_start(ctx, receiver_node);
+        if (start) {
             const CBMRegisteredFunc *rf =
-                kotlin_lookup_method(ctx, ctx->enclosing_super_qn, member_text);
+                kt_super_target(ctx, start, member_text, kt_call_args(site));
             if (rf && rf->qualified_name) {
                 kt_emit_resolved_at(ctx, rf->qualified_name, "lsp_kt_super", KT_CONF_SUPER, site);
                 return cbm_type_unknown();
@@ -5153,7 +5561,7 @@ static void kt_process_statement(KotlinLSPContext *ctx, TSNode stmt) {
             CBMRegisteredFunc lrf = {0};
             lrf.qualified_name = new_qn;
             lrf.short_name = fname;
-            lrf.min_params = 0;
+            lrf.min_params = -1; /* registered without its parameters: shape unknown */
             cbm_registry_add_func((CBMTypeRegistry *)ctx->registry, lrf);
             /* Preserve lexical shadowing independently of the registry aliases
              * below. A local function is a callable value, but until local
@@ -5381,6 +5789,7 @@ static void kt_process_function_body(KotlinLSPContext *ctx, TSNode func_node, co
     const CBMType *prev_this = ctx->this_type;
     const CBMType *prev_super = ctx->super_type;
     const char *prev_super_qn = ctx->enclosing_super_qn;
+    const char *const *prev_supers = ctx->enclosing_supers;
 
     ctx->enclosing_func_qn = func_qn;
     const CBMRegisteredType *receiver_rt = NULL;
@@ -5389,6 +5798,7 @@ static void kt_process_function_body(KotlinLSPContext *ctx, TSNode func_node, co
         receiver_rt = cbm_registry_lookup_type(ctx->registry, receiver_class_qn);
         if (receiver_rt && receiver_rt->embedded_types && receiver_rt->embedded_types[0]) {
             ctx->enclosing_super_qn = receiver_rt->embedded_types[0];
+            ctx->enclosing_supers = receiver_rt->embedded_types;
             ctx->super_type = cbm_type_named(ctx->arena, receiver_rt->embedded_types[0]);
         }
     }
@@ -5496,6 +5906,7 @@ static void kt_process_function_body(KotlinLSPContext *ctx, TSNode func_node, co
     ctx->this_type = prev_this;
     ctx->super_type = prev_super;
     ctx->enclosing_super_qn = prev_super_qn;
+    ctx->enclosing_supers = prev_supers;
 }
 
 static void kt_walk_top_level_for_resolution(KotlinLSPContext *ctx, TSNode root,

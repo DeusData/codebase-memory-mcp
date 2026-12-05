@@ -379,6 +379,14 @@ const CBMRegisteredType *cbm_registry_lookup_type(const CBMTypeRegistry *reg,
 const CBMRegisteredFunc *cbm_registry_lookup_func(const CBMTypeRegistry *reg,
                                                   const char *qualified_name);
 
+/* Every visible registration of `qualified_name` (a language that mints no
+ * signature suffix registers its overloads under one QN), from the first link
+ * of the chain that holds one, walked as cbm_registry_lookup_func walks it
+ * (the head's visibility): up to `cap` of them into `out`. Returns how many
+ * that link holds, which may exceed `cap` (the rest are not written). */
+int cbm_registry_lookup_funcs(const CBMTypeRegistry *reg, const char *qualified_name,
+                              const CBMRegisteredFunc **out, int cap);
+
 // Look up a symbol (type or function) in a package by short name.
 // package_qn is the package prefix (e.g., "proj.pkg").
 const CBMRegisteredFunc *cbm_registry_lookup_symbol(const CBMTypeRegistry *reg,

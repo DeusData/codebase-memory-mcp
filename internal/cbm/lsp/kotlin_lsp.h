@@ -107,6 +107,10 @@ typedef struct KotlinLSPContext {
     const char *enclosing_class_qn;     /* innermost class/interface/object QN, or NULL */
     const char *enclosing_companion_qn; /* if inside a companion object body */
     const char *enclosing_super_qn;     /* primary super-class QN of current class, or NULL */
+    /* Every direct supertype of the class whose method is being resolved, as
+     * its registered type lists them (enclosing_super_qn is the first): where
+     * `super<T>` finds T. NULL-terminated; NULL when none is known. */
+    const char *const *enclosing_supers;
 
     /* Current `this` and `super` types. */
     const CBMType *this_type;
