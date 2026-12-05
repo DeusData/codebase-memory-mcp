@@ -289,6 +289,25 @@ If PowerShell refuses to run the script because the file came from the internet,
 
 Installed through **npm or pip**? Update with your package manager on every platform (`npm install -g codebase-memory-mcp@latest` / `pip install -U codebase-memory-mcp`).
 
+### Release Candidates
+
+Release candidates (`vX.Y.Z-rc.N`) are cut automatically twice a week when `main` has changed, and go through exactly the same pipeline as a stable release: the full test matrix, VirusTotal, smoke and soak tests, signing and provenance. They are published as GitHub **pre-releases** and never become the default anywhere, so nothing changes unless you opt in:
+
+```bash
+npm install -g codebase-memory-mcp@next      # npm: the `next` dist-tag
+pip install -U --pre codebase-memory-mcp     # PyPI: pre-releases
+# install script: point it at one release candidate's assets
+curl -fsSL https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/install.sh \
+  | CBM_DOWNLOAD_URL=https://github.com/DeusData/codebase-memory-mcp/releases/download/vX.Y.Z-rc.N bash
+```
+
+Two things to know when testing one:
+
+- **Updating returns you to stable.** The install script, and therefore `update`, installs the newest *stable* release; re-run the opt-in command above to stay on candidates.
+- **No automatic daemon hand-over.** A newer binary takes over a running session daemon automatically only between two stable versions. When switching between a stable build and a candidate, stop the running daemon as the printed remedy says.
+
+A release (candidate or stable) that went green only after an automatic retry of a flaky test says so at the top of its release notes, naming the job that failed first. Please report anything that breaks in a candidate; that is what they are for.
+
 ### Uninstall
 
 ```bash

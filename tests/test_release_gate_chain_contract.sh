@@ -269,7 +269,13 @@ if "virustotal" in dry_jobs:
 for caller_name, caller_jobs in (("release", blocks), ("dry-run", dry_jobs)):
     for downstream in ("smoke", "soak"):
         body = caller_jobs.get(downstream, "")
-        if not re.search(r"^    needs:\s*\[?build\]?\s*$", body, re.M):
+        # `build` must be a DIRECT dependency. Besides it, release.yml may only
+        # add `plan`, the job whose outputs carry the version (a job sees the
+        # outputs of the jobs it needs directly, and nothing else).
+        m = re.search(r"^    needs:\s*\[?([^\]\n]*)\]?\s*$", body, re.M)
+        deps = {d.strip() for d in m.group(1).split(",")} if m else set()
+        allowed = {"build", "plan"} if caller_name == "release" else {"build"}
+        if "build" not in deps or not deps <= allowed:
             failures.append(
                 f"{caller_name} {downstream}: must depend directly on completed build/select")
     if "use_release_artifacts: true" not in caller_jobs.get("soak", ""):
