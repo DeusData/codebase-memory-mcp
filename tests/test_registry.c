@@ -1005,6 +1005,37 @@ TEST(resolve_caps_unresolvably_ambiguous_names) {
     PASS();
 }
 
+/* #2924: the candidate cap is for names that would have to be weighed. A
+ * qualified callee whose whole tail names exactly one candidate needs none,
+ * so it resolves however crowded the bare name is. */
+TEST(resolve_qualified_callee_past_candidate_cap_issue2924) {
+    cbm_registry_t *r = cbm_registry_new();
+    for (int i = 0; i < 300; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "proj.mod%d.S.new", i);
+        cbm_registry_add(r, "new", qn, "Method", false);
+    }
+    cbm_registry_add(r, "new", "proj.other.Other.new", "Method", false);
+
+    cbm_resolution_t res =
+        cbm_registry_resolve(r, "other::Other::new", "proj.app.run", NULL, NULL, 0);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.other.Other.new");
+    ASSERT_STR_EQ(res.strategy, "qualified_suffix");
+
+    /* A tail several candidates share, one none has, and the bare name all
+     * stay unresolved. */
+    res = cbm_registry_resolve(r, "S::new", "proj.app.run", NULL, NULL, 0);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    res = cbm_registry_resolve(r, "Missing::new", "proj.app.run", NULL, NULL, 0);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    res = cbm_registry_resolve(r, "new", "proj.app.run", NULL, NULL, 0);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+
+    cbm_registry_free(r);
+    PASS();
+}
+
 /* ── Import map suffix resolution ─────────────────────────────── */
 
 TEST(resolve_import_map_suffix) {
@@ -3960,6 +3991,7 @@ SUITE(registry) {
     /* Suffix match + import map suffix */
     RUN_TEST(resolve_suffix_match);
     RUN_TEST(resolve_caps_unresolvably_ambiguous_names);
+    RUN_TEST(resolve_qualified_callee_past_candidate_cap_issue2924);
     RUN_TEST(resolve_import_map_suffix);
     /* Import reachability */
     RUN_TEST(resolve_is_import_reachable);
