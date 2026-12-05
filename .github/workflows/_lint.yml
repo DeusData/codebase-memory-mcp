@@ -65,8 +65,21 @@ jobs:
       - name: Add cppcheck to PATH
         run: echo "/opt/cppcheck/bin" >> "$GITHUB_PATH"
 
+      # Incremental cppcheck build directory: keyed on .cppcheck + Makefile.cbm
+      # (which lists LINT_SRCS and all flags), so any config/file-list change
+      # starts clean while unchanged TUs reuse verified .a1/.ctu-info state and
+      # cppcheck still runs full whole-program CTU analysis.
+      - name: cppcheck analysis cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cppcheck-build
+          key: cppcheck-build-2.20.0-${{ hashFiles('.cppcheck', 'Makefile.cbm') }}-${{ github.ref }}-${{ github.sha }}
+          restore-keys: |
+            cppcheck-build-2.20.0-${{ hashFiles('.cppcheck', 'Makefile.cbm') }}-${{ github.ref }}-
+            cppcheck-build-2.20.0-${{ hashFiles('.cppcheck', 'Makefile.cbm') }}-
+
       - name: Lint (cppcheck + clang-format, no clang-tidy — enforced locally)
-        run: scripts/lint.sh --ci CLANG_FORMAT=clang-format-20
+        run: scripts/lint.sh --ci CLANG_FORMAT=clang-format-20 CPPCHECK_BUILD_DIR="${{ github.workspace }}/.cppcheck-build"
 
   # Memory-analyzer gate (user decision 2026-08-03: runner cost accepted).
   # Path-sensitive clang-analyzer over the memory checks only: leak paths,

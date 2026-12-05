@@ -251,7 +251,7 @@ jobs:
           CBM_SKIP_PERF: ${{ inputs.skip_perf && '1' || '' }}
           CBM_TEST_SELECTION_DIR: ${{ inputs.test_selection != '' && runner.os == 'Linux' && runner.arch == 'X64' && format('{0}/test-selection', runner.temp) || inputs.test_selection != '' && inputs.test_selection_portable && format('{0}/test-selection/portable', runner.temp) || '' }}
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-          CCACHE_MAXSIZE: 1500M
+          CCACHE_MAXSIZE: 2500M
 
       # Every shard of a leg builds the identical runner, so one shard's
       # cache carries the complete object set: shard 1 (or the unsharded
@@ -405,6 +405,8 @@ jobs:
       - name: Test (clang-21, ASan+UBSan + off-by-default ASan checks)
         env:
           ASAN_OPTIONS: "detect_stack_use_after_return=1:strict_string_checks=1:detect_stack_use_after_scope=1"
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 2500M
         run: |
           scripts/test.sh CC=clang-21 CXX=clang++-21 \
             SANITIZE="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-optimize-sibling-calls"
@@ -510,9 +512,12 @@ jobs:
       - name: Test (Homebrew clang, ASan + LeakSanitizer)
         env:
           ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 2500M
         run: |
           LLVM_PREFIX="$(brew --prefix llvm@22)"
-          scripts/test.sh CC="$LLVM_PREFIX/bin/clang" CXX="$LLVM_PREFIX/bin/clang++"
+          export PATH="$LLVM_PREFIX/bin:$PATH"
+          scripts/test.sh CC=clang CXX=clang++
 
       # Same step as in test-unix: the complete logs of the suites that did
       # not end green, only when the job failed.
@@ -581,7 +586,7 @@ jobs:
           scripts/test.sh --tsan CC=${{ matrix.cc }} CXX=${{ matrix.cxx }}
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-          CCACHE_MAXSIZE: 1500M
+          CCACHE_MAXSIZE: 2500M
 
       - name: ccache stats
         if: always()
@@ -681,7 +686,7 @@ jobs:
           # The portable view, as on test-unix's arm64 and macOS legs.
           CBM_TEST_SELECTION_DIR: ${{ inputs.test_selection != '' && inputs.test_selection_portable && format('{0}/test-selection/portable', runner.temp) || '' }}
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-          CCACHE_MAXSIZE: 1500M
+          CCACHE_MAXSIZE: 2500M
 
       - name: ccache stats
         if: always()
@@ -801,7 +806,7 @@ jobs:
         run: scripts/build.sh --with-ui CC=clang CXX=clang++ TEST_SEAMS=1
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-          CCACHE_MAXSIZE: 1500M
+          CCACHE_MAXSIZE: 2500M
 
       - name: Windows regression guards (#636/#357, #618, #548, #423/#20)
         shell: pwsh
