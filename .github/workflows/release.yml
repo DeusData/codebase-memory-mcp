@@ -1,17 +1,40 @@
-# Release pipeline: lint → test → build → smoke/soak → draft → verify → publish
+# Release pipeline: plan → lint → test → build → smoke/soak → draft → verify → publish
 #
 # Security (security-static + license-gate) and CodeQL (codeql.yml: full scan
-# of this commit + the open-alert check) start immediately and run in
+# of this commit + the open-alert check) start right after `plan` and run in
 # parallel with lint/test/build/smoke/soak. They only block the final verify
 # step — everything else proceeds independently.
+#
+# Two channels, one pipeline. A stable release (vX.Y.Z) is dispatched by the
+# maintainer and publishes from the `release` environment, which needs the
+# maintainer's approval. A release candidate (vX.Y.Z-rc.N) publishes from the
+# unattended `rc` environment: on the Monday/Thursday schedule when a shipped
+# file changed, or on demand by dispatching with an empty version. Both run the
+# identical gates (tests, VirusTotal, smoke, soak, signing, verify); only the
+# publishing tail differs. `plan` decides channel and version from the
+# version's shape (scripts/ci/release-plan.py), so an unclear input lands in
+# the approval gate, never in the unattended one. npm and PyPI are reached by
+# OIDC trusted publishing bound to those two environments; no long-lived
+# registry token exists.
 name: Release
+# Runs are named by channel so they filter apart: release-rc ... and
+# release-stable .... The name is fixed when the run starts, before `plan`
+# runs, so a scheduled or empty-version run says "(scheduled)" / "(next)"
+# rather than its rc.N; the planned version is in the plan job and the release.
+run-name: ${{ github.event_name == 'schedule' && 'release-rc (scheduled)' || inputs.version == '' && 'release-rc (next)' || contains(inputs.version, '-rc.') && format('release-rc {0}', inputs.version) || format('release-stable {0}', inputs.version) }}
 
 on:
+  # Monday and Thursday, 20:17 UTC. A run does nothing unless the repository
+  # variable RC_SCHEDULE is "on" and a shipped file changed since the newest
+  # published release; see the plan job.
+  schedule:
+    - cron: '17 20 * * 1,4'
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. v0.8.0)"
-        required: true
+        description: "Release version: vX.Y.Z (stable) or vX.Y.Z-rc.N. Empty = the next release candidate."
+        required: false
+        default: ''
         type: string
       release_notes:
         description: "Release notes (optional — auto-generated from commits if empty)"
@@ -42,8 +65,91 @@ permissions:
   contents: read
 
 jobs:
-  # ── Security (starts immediately, blocks only verify) ───────────
+  # ── Plan: what this run ships, or that it ships nothing ─────────
+  # Every input is fetched here and handed to scripts/ci/release-plan.py, whose
+  # rules are pinned by tests/test_release_plan_contract.sh. Every job that
+  # reads a plan output lists `plan` in its own needs (a job only sees the
+  # outputs of jobs it needs directly; tests/test_release_rc_flow_contract.sh).
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read   # count other active Release runs
+    outputs:
+      skip: ${{ steps.plan.outputs.skip }}
+      version: ${{ steps.plan.outputs.version }}
+      channel: ${{ steps.plan.outputs.channel }}
+      environment: ${{ steps.plan.outputs.environment }}
+      prerelease: ${{ steps.plan.outputs.prerelease }}
+      npm_dist_tag: ${{ steps.plan.outputs.npm_dist_tag }}
+      previous_stable: ${{ steps.plan.outputs.previous_stable }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0   # every tag, and history for the changed-files diff
+          persist-credentials: false
+
+      - name: Collect release state
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT: ${{ github.event_name }}
+          RUN_ID: ${{ github.run_id }}
+        run: bash scripts/ci/release-plan-inputs.sh "$RUNNER_TEMP/plan"
+
+      - name: Plan
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          REQUESTED_VERSION: ${{ inputs.version }}
+          RC_BASE_VERSION: ${{ vars.RC_BASE_VERSION }}
+          RC_SCHEDULE: ${{ vars.RC_SCHEDULE }}
+        run: |
+          D="$RUNNER_TEMP/plan"
+          changed=()
+          if [ "$EVENT" = schedule ]; then
+            changed=(--changed-files-file "$(cat "$D/changed-files-arg")")
+          fi
+          python3 scripts/ci/release-plan.py plan \
+            --event "$EVENT" \
+            --requested-version "$REQUESTED_VERSION" \
+            --rc-base-version "$RC_BASE_VERSION" \
+            --schedule-enabled "$([ "$RC_SCHEDULE" = on ] && echo true || echo false)" \
+            --tags-file "$D/tags.txt" \
+            --npm-versions-file "$D/npm-versions.json" \
+            --pypi-versions-file "$D/pypi-versions.json" \
+            --other-active-runs "$(cat "$D/other-active-runs")" \
+            "${changed[@]}" \
+            --output "$GITHUB_OUTPUT"
+
+  # ── Reconcile: settle what earlier red RC runs left behind ──────
+  # A draft that npm or PyPI already serves is made public (the wrappers
+  # download from its URL); a draft nothing serves is deleted with its tag; a
+  # published release is never touched (immutable releases burn its name).
+  # Runs only for release candidates, and `plan` has already established that
+  # no other Release run is active, so no in-flight draft can be mistaken for
+  # an abandoned one. Decisions: scripts/ci/rc-reconcile.py.
+  reconcile:
+    needs: [plan]
+    if: ${{ needs.plan.outputs.skip == 'false' && needs.plan.outputs.channel == 'rc' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write   # un-draft or delete RC drafts, create or delete RC tags (REST API)
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # every write goes through the API with GH_TOKEN
+
+      - name: Settle abandoned release-candidate drafts
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci/rc-reconcile.py apply --repo "$GITHUB_REPOSITORY" --summary-file "$GITHUB_STEP_SUMMARY"
+
+  # ── Security (blocks only verify) ───────────────────────────────
   security:
+    needs: [plan]
+    if: ${{ needs.plan.outputs.skip == 'false' }}
     uses: ./.github/workflows/_security.yml
     # No job in _security.yml reads code scanning or the Actions API any more
     # (the CodeQL gate moved to codeql.yml), so the token stays read-only.
@@ -51,35 +157,51 @@ jobs:
       contents: read
     secrets: inherit
 
-  # ── CodeQL (starts immediately, blocks only verify) ──────────────
+  # ── CodeQL (blocks only verify) ─────────────────────────────────
   # Full scan of this exact commit (every language, vendored C included) +
   # the open-alert check. codeql.yml uploads results and reads the alerts:
   # a called workflow cannot request more than its caller grants, so
   # withholding either permission fails the whole run at startup.
   codeql:
+    needs: [plan]
+    if: ${{ needs.plan.outputs.skip == 'false' }}
     uses: ./.github/workflows/codeql.yml
     permissions:
       contents: read
       security-events: write
       actions: read
 
-  # ── 0. Preflight: refuse malformed dispatch inputs ──────────────
-  # The tag is inputs.version VERBATIM. A bare "0.10.7" publishes a release the
-  # installers can never resolve (they fetch releases/download/v<version>/...),
+  # ── 0. Preflight: the planned version, checked a second time ─────
+  # The tag is the planned version VERBATIM. A bare "0.10.7" publishes a release
+  # the installers can never resolve (they fetch releases/download/v<version>/),
   # and with immutable releases the mis-named tag cannot be retagged, deleted,
   # or its name reused — the name is burned permanently (2026-08-18 incident).
+  # Only vX.Y.Z and vX.Y.Z-rc.N exist: PEP 440 reads some suffixes as FINAL
+  # releases (v1.0-1 is the post-release 1.0.post1, served by a plain
+  # `pip install`) and the Go wrapper only understands -rc.N. `plan` already refused anything else; this job keeps
+  # the guard independent of the script, and its job name stable for the gate
+  # chain (tests/test_release_gate_chain_contract.sh).
   preflight:
+    needs: [plan]
+    if: ${{ needs.plan.outputs.skip == 'false' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Enforce v-prefixed semver version input
+      - name: Enforce the vX.Y.Z or vX.Y.Z-rc.N version shape
         env:
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          ENVIRONMENT: ${{ needs.plan.outputs.environment }}
         run: |
-          if [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+          if [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-rc\.[1-9][0-9]*)?$ ]]; then
             echo "version OK: $VERSION"
           else
-            echo "::error::version must be v-prefixed semver (vX.Y.Z), got '$VERSION'"
+            echo "::error::version must be vX.Y.Z or vX.Y.Z-rc.N, got '$VERSION'"
+            exit 1
+          fi
+          # The environment follows the shape: only an -rc.N may skip approval.
+          if [[ "$VERSION" == *-rc.* ]]; then want=rc; else want=release; fi
+          if [ "$ENVIRONMENT" != "$want" ]; then
+            echo "::error::$VERSION must publish from '$want', plan said '$ENVIRONMENT'"
             exit 1
           fi
 
@@ -98,7 +220,9 @@ jobs:
     needs: [lint]
     uses: ./.github/workflows/_test.yml
     with:
-      skip_perf: ${{ inputs.skip_perf }}
+      # A scheduled run has no dispatch inputs; compare explicitly so the
+      # reusable workflow always receives a real boolean.
+      skip_perf: ${{ inputs.skip_perf == true }}
       broad_platforms: true
       shard_suites: true
 
@@ -115,14 +239,14 @@ jobs:
       && needs.lint.result == 'success'
       && (needs.test.result == 'success'
           || (inputs.skip_tests && needs.test.result == 'skipped')) }}
-    needs: [lint, test]
+    needs: [plan, lint, test]
     permissions:
       contents: read
       id-token: write
       attestations: write
     uses: ./.github/workflows/_build.yml
     with:
-      version: ${{ inputs.version }}
+      version: ${{ needs.plan.outputs.version }}
       attest: true
       # Release builds have no scan bypass: both candidates in all eight
       # immutable target tuples must complete before smoke or soak starts.
@@ -147,12 +271,12 @@ jobs:
   # ── 5. Soak tests ──────────────────────────────────────────────
   soak:
     if: ${{ !cancelled() && needs.build.result == 'success' }}
-    needs: [build]
+    needs: [plan, build]
     uses: ./.github/workflows/_soak.yml
     with:
       duration_minutes: 10
       run_asan: ${{ inputs.soak_level == 'full' }}
-      version: ${{ inputs.version }}
+      version: ${{ needs.plan.outputs.version }}
       use_release_artifacts: true
 
   # ── Waste sanitizer, REPORT-ONLY ────────────────────────────────
@@ -160,6 +284,8 @@ jobs:
   # release-draft's needs: the report is evidence for the release notes, never
   # a publication gate.
   memwaste:
+    needs: [plan]
+    if: ${{ needs.plan.outputs.skip == 'false' }}
     uses: ./.github/workflows/_memwaste.yml
     with:
       mode: full
@@ -171,7 +297,7 @@ jobs:
   # binaries nobody had run. Selected release bytes must also finish soak; a
   # skipped soak is not an acceptable production-release state.
   release-draft:
-    needs: [smoke, soak]
+    needs: [plan, smoke, soak]
     if: >-
       ${{ !cancelled() && !failure()
       && needs.smoke.result == 'success'
@@ -181,6 +307,7 @@ jobs:
       contents: write
       id-token: write
       attestations: write
+      actions: read   # earlier attempts' failed jobs, for the pass-on-retry note
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -225,6 +352,8 @@ jobs:
       # digests are added here, BEFORE attestation, so the attested artifact
       # covers both names.
       - name: Cover legacy ui-* aliases in checksums
+        # Stable only: release candidates never publish the aliases.
+        if: ${{ needs.plan.outputs.prerelease == 'false' }}
         run: scripts/ci/append-legacy-alias-checksums.sh checksums.txt
 
       - name: Attest checksum provenance
@@ -244,7 +373,9 @@ jobs:
       # SBOM content lives in the canonical scripts/ci entry, not inline YAML
       # (venue-parity contract): vendored versions are reviewable there.
       - name: Generate SBOM
-        run: python3 scripts/ci/generate-sbom.py "${{ inputs.version }}"
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: python3 scripts/ci/generate-sbom.py "$VERSION"
 
       # actions/attest-sbom is deprecated. What it does now is emit
       # "::warning::actions/attest-sbom has been deprecated" and forward to
@@ -278,37 +409,60 @@ jobs:
             cosign sign-blob --yes --bundle "${f}.bundle" "$f"
           done
 
-      - name: Delete existing release
+      # Only a DRAFT may be replaced. With immutable releases a published release
+      # cannot be deleted and recreated under its name, and the old `|| true`
+      # turned that refusal into a silent no-op followed by a confusing failure.
+      - name: Delete existing draft release
         if: ${{ inputs.replace }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ inputs.version }}
-        run: gh release delete "$VERSION" --yes --cleanup-tag || true
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          state="$(gh release view "$VERSION" --json isDraft --jq .isDraft 2>/dev/null || echo absent)"
+          if [ "$state" = absent ]; then
+            echo "no existing release $VERSION"
+          elif [ "$state" = true ]; then
+            gh release delete "$VERSION" --yes --cleanup-tag
+          else
+            echo "::error::$VERSION is a published release; immutable releases cannot be replaced"
+            exit 1
+          fi
 
+      # Tag the DISPATCHED sha, not the checkout HEAD: the artifacts were built
+      # from github.sha, and a commit pushed to main mid-run must not move the
+      # release tag. (A floating HEAD also broke the 0.8.0 release: HEAD had
+      # become a commit touching .github/workflows/, and the App token may not
+      # create refs pointing at workflow-modifying commits.)
+      # Only vX here. Its pkg/go/vX twin is pushed by publish-final AFTER the
+      # un-draft: `go install …@latest` resolves the nested wrapper module from
+      # pkg/go/v* tags, and a tag pointing at a still-draft release (a stable
+      # waiting for approval, or a red RC) sends Go users to a 404, and a Go
+      # tag must never move once the module proxy has seen it.
+      # Never forced: a tag that already exists at another commit belongs to
+      # another run (or an earlier release) and must stop this one, not be
+      # moved. A re-run of this job finds its own tag at the same commit,
+      # which pushes as a no-op; `replace` deletes the draft and its tag first.
       - name: Create tag
         env:
-          VERSION: ${{ inputs.version }}
-        # Tag the DISPATCHED sha, not the checkout HEAD: the artifacts were
-        # built from github.sha, and a commit pushed to main mid-run must not
-        # move the release tag. (A floating HEAD also broke the 0.8.0 release:
-        # HEAD had become a commit touching .github/workflows/, and the App
-        # token may not create refs pointing at workflow-modifying commits.)
-        # The Go wrapper is a nested module: `go install
-        # .../pkg/go/cmd/codebase-memory-mcp@vX.Y.Z` and @latest resolve its
-        # versions from pkg/go/v* tags only (without one, Go fetches the whole
-        # repository, which is over its 500 MB module limit).
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           git tag -f "$VERSION" "$GITHUB_SHA"
-          git push origin "$VERSION" --force
-          git tag -f "pkg/go/$VERSION" "$GITHUB_SHA"
-          git push origin "pkg/go/$VERSION" --force
+          git push origin "refs/tags/$VERSION"
+
+      # A run that went green only on a later attempt says so in its notes.
+      - name: Note a pass on retry
+        id: retry
+        if: ${{ github.run_attempt > 1 }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash scripts/ci/retry-note.sh "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
 
       - uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
         with:
-          tag_name: ${{ inputs.version }}
+          tag_name: ${{ needs.plan.outputs.version }}
           draft: true
-          # Semver prerelease (v0.9.1-rc.1): never the "latest" release on GitHub.
-          prerelease: ${{ contains(inputs.version, '-') }}
+          # vX.Y.Z-rc.N: never the "latest" release on GitHub.
+          prerelease: ${{ needs.plan.outputs.prerelease }}
           files: |
             *.tar.gz
             *.zip
@@ -319,12 +473,15 @@ jobs:
             checksums.txt
             sbom.json
             *.bundle
-          body: ${{ inputs.release_notes || '' }}
-          generate_release_notes: ${{ inputs.release_notes == '' }}
+          body: ${{ steps.retry.outputs.note }}${{ inputs.release_notes || '' }}
+          generate_release_notes: ${{ !inputs.release_notes }}
+          # Notes compare against the newest stable below this version, so an
+          # RC lists everything since the last release, not since the last RC.
+          previous_tag: ${{ needs.plan.outputs.previous_stable }}
 
   # ── 7. Verify + Publish (requires the security and CodeQL gates) ─
   verify:
-    needs: [release-draft, security, codeql]
+    needs: [plan, release-draft, security, codeql]
     # Explicit condition: a deliberately skipped test ancestor must not skip
     # the publish chain; the draft itself proves smoke and soak both succeeded.
     if: ${{ !cancelled() && !failure() && needs.security.result == 'success' && needs.codeql.result == 'success' && needs.release-draft.result == 'success' }}
@@ -339,7 +496,7 @@ jobs:
       - name: Download and extract release binaries
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           ARCHIVE_DIR="$RUNNER_TEMP/release-archives"
           mkdir -p "$ARCHIVE_DIR" binaries
@@ -360,7 +517,7 @@ jobs:
       - name: Download the existing candidate VirusTotal evidence
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --pattern 'release-candidates.tsv' --output "$RUNNER_TEMP/release-candidates.tsv"
           gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --pattern 'virustotal-candidate-results.tsv' --output "$RUNNER_TEMP/virustotal-candidate-results.tsv"
@@ -442,7 +599,7 @@ jobs:
       - name: Publish durable public VirusTotal evidence
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
           VT_EXPECTED_SCAN_SET: binaries/scan-set.tsv
           VT_ASSOCIATIONS: binaries/associations.tsv
           VT_RESULTS_PATH: binaries/vt-results.tsv
@@ -455,38 +612,42 @@ jobs:
       - name: Append candidate VirusTotal results to release notes
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
           VT_CANDIDATES: ${{ runner.temp }}/release-candidates.tsv
           VT_RESULTS_PATH: ${{ runner.temp }}/virustotal-candidate-results.tsv
           RELEASE_SELECTION: ${{ runner.temp }}/release-selection.tsv
         run: bash scripts/ci/append-vt-notes.sh
 
-  # ── 8. Publish package wrappers (npm + PyPI) ──────────────────
+  # ── 8. Package the registry wrappers (no publish identity) ────
   # Wrappers in pkg/npm and pkg/pypi download the released binary at
-  # install time, so they only need a version bump (already in the repo
-  # at this point) — no per-release sha256 substitution.
+  # install time, so they only need the planned version stamped in — no
+  # per-release sha256 substitution.
   #
-  # Runs against the still-DRAFT GitHub release. If publish fails, the
-  # release stays in draft so we can re-run without a half-shipped state.
-  publish-registries:
-    needs: [verify]
+  # Built HERE, in a job with no id-token and no environment: nothing that runs
+  # while packaging (npm, pip, the PyPI build backend) ever holds the identity
+  # npm and PyPI accept. The publish job below only downloads these files and
+  # uploads them. The whole build toolchain, the hatchling backend included, is
+  # installed by hash from pkg/pypi/requirements-publish.txt.
+  package-registries:
+    needs: [plan, verify]
     if: ${{ !cancelled() && !failure() && needs.verify.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      id-token: write   # for npm provenance
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      # The packaged versions MUST match the dispatched release version —
-      # the 0.8.0 release failed here because pkg/npm still carried the
+      # The packaged versions MUST match the planned release version —
+      # the 0.8.0 release failed because pkg/npm still carried the
       # previous release's hand-pinned version and npm refuses to publish
-      # over an existing version. Inject the dispatch input so a forgotten
+      # over an existing version. Inject the planned version so a forgotten
       # manual bump can never fail the pipeline again. (server.json needs
       # no injection: publish-mcp-registry syncs it from pkg/npm.)
       - name: Sync packaging versions to the release version
         env:
-          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
         run: |
           V="${RELEASE_VERSION#v}"
           jq --arg v "$V" '.version = $v' pkg/npm/package.json > pkg/npm/package.tmp
@@ -496,21 +657,133 @@ jobs:
           grep -q "^version = \"$V\"" pkg/pypi/pyproject.toml
           echo "packaging synced to $V"
 
-      # ── npm ──────────────────────────────────────────────────
       - name: Setup Node
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: '22'
+
+      # The tarball is what gets published, byte for byte: `npm publish` of a
+      # tarball runs no package script.
+      - name: Pack the npm wrapper
+        working-directory: pkg/npm
+        run: |
+          mkdir -p "$RUNNER_TEMP/registry-packages/npm"
+          npm pack --pack-destination "$RUNNER_TEMP/registry-packages/npm"
+
+      - name: Setup Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: Build PyPI distribution
+        working-directory: pkg/pypi
+        run: |
+          # Every byte of the build toolchain is bound by hash: version pins
+          # alone still let a compromised index serve different content, and a
+          # bare `pip install` resolves the whole transitive graph at run time
+          # (OSSF Scorecard pinned-dependencies). That includes the build
+          # backend: --no-isolation builds with the hatchling installed here
+          # instead of resolving a fresh, unhashed one. requirements-publish.txt
+          # is generated on a linux/amd64 python:3.12 image — see its header
+          # for the exact regeneration command.
+          #
+          # twine must stay >= 7: hatchling emits Metadata-Version 2.5, and
+          # twine 6.2.0 rejecting it is what broke the v0.10.1 publish.
+          python -m pip install --require-hashes -r requirements-publish.txt
+          python -m build --no-isolation --outdir "$RUNNER_TEMP/registry-packages/pypi"
+          twine check "$RUNNER_TEMP/registry-packages/pypi/"*
+
+      - name: Preserve the registry packages
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: registry-packages
+          path: ${{ runner.temp }}/registry-packages
+          if-no-files-found: error
+
+  # ── 8a. Publish package wrappers (npm + PyPI) ─────────────────
+  # Runs against the still-DRAFT GitHub release. If publish fails, the
+  # release stays in draft so we can re-run without a half-shipped state.
+  #
+  # Trusted publishing: npm and PyPI accept this job's GitHub OIDC token, and
+  # only from release.yml running in one of two environments. `release` needs
+  # the maintainer's approval and publishes vX.Y.Z; `rc` is unattended and
+  # publishes vX.Y.Z-rc.N. No long-lived registry token exists anywhere. The
+  # environment follows the version's SHAPE (plan, preflight), and the first
+  # step below asserts it once more, because this is the job that holds the
+  # publish identity. It checks out nothing and builds nothing: it runs only
+  # the pinned publishing tools on the files package-registries produced.
+  publish-registries:
+    needs: [plan, verify, package-registries]
+    if: ${{ !cancelled() && !failure() && needs.verify.result == 'success' && needs.package-registries.result == 'success' }}
+    environment: ${{ needs.plan.outputs.environment }}
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write   # OIDC: trusted publishing, npm provenance, PEP 740 attestations
+    steps:
+      - name: Assert the environment matches the version shape
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+          ENVIRONMENT: ${{ needs.plan.outputs.environment }}
+        run: |
+          if [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-rc\.[1-9][0-9]*$ ]]; then
+            want=rc
+          elif [[ "$VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            want=release
+          else
+            echo "::error::refusing to publish '$VERSION': not vX.Y.Z or vX.Y.Z-rc.N"
+            exit 1
+          fi
+          if [ "$ENVIRONMENT" != "$want" ]; then
+            echo "::error::$VERSION must publish from '$want', this job runs in '$ENVIRONMENT'"
+            exit 1
+          fi
+          echo "$VERSION publishes from environment $ENVIRONMENT"
+
+      - name: Download the registry packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: registry-packages
+          path: registry-packages
+
+      # The files must carry exactly the planned version (PyPI spells an RC
+      # 0.12.2rc1); anything else in the folder is refused.
+      - name: Check the packages carry the planned version
+        env:
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          V="${RELEASE_VERSION#v}"
+          P="${V/-rc./rc}"
+          test -f "registry-packages/npm/codebase-memory-mcp-$V.tgz"
+          test -f "registry-packages/pypi/codebase_memory_mcp-$P-py3-none-any.whl"
+          test -f "registry-packages/pypi/codebase_memory_mcp-$P.tar.gz"
+          test "$(find registry-packages -type f | wc -l | tr -d ' ')" = 3
+          echo "packages for $V present"
+
+      # npm >= 11.5.1 exchanges the job's OIDC token for a short-lived publish
+      # credential, and `npm dist-tag` under trusted publishing needs >= 11.21.0.
+      # Node 24.23.0 LTS ships npm 11.21.3, so the job takes npm from the pinned
+      # Node release instead of installing it: an `npm install` that is not
+      # pinned by hash is an open OSSF Scorecard finding (pinned-dependencies),
+      # and any open code-scanning alert stops the release at its CodeQL gate.
+      - name: Setup Node
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: '24.23.0'
           registry-url: 'https://registry.npmjs.org'
 
+      - name: Check the bundled npm CLI
+        run: test "$(npm --version)" = 11.21.3
+
       - name: Publish to npm
-        working-directory: pkg/npm
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
-          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          NPM_DIST_TAG: ${{ needs.plan.outputs.npm_dist_tag }}
         # A prerelease must never become npm `latest` — plain `npm install`
-        # would serve the RC to everyone. Publish prereleases under the
-        # `next` dist-tag; testers opt in via `npm i codebase-memory-mcp@next`.
+        # would serve the RC to everyone. The plan gives an RC the `next`
+        # dist-tag; testers opt in via `npm i codebase-memory-mcp@next`.
+        #
+        # No NODE_AUTH_TOKEN: the credential is the OIDC exchange above, valid
+        # only for this workflow file in this job's environment.
         #
         # Idempotency: npm versions are immutable, so a re-run of this job
         # after a partial success (v0.10.1: npm published, then the twine
@@ -521,51 +794,36 @@ jobs:
           V="${RELEASE_VERSION#v}"
           if npm view "codebase-memory-mcp@$V" version >/dev/null 2>&1; then
             echo "npm already has codebase-memory-mcp@$V — skipping publish (idempotent re-run)"
-          elif [[ "$RELEASE_VERSION" == *-* ]]; then
-            npm publish --access public --provenance --tag next
           else
-            npm publish --access public --provenance
-          fi
-          # `next` is "the newest you can opt into": once a stable release
-          # exists, an older RC must not stay behind it (0.9.1-rc.1 did until
-          # v0.12.1). Re-runnable: dist-tag add is idempotent.
-          if [[ "$RELEASE_VERSION" != *-* ]]; then
-            npm dist-tag add "codebase-memory-mcp@$V" next
+            npm publish "registry-packages/npm/codebase-memory-mcp-$V.tgz" --access public --provenance --tag "$NPM_DIST_TAG"
           fi
 
-      # ── PyPI ─────────────────────────────────────────────────
-      - name: Setup Python
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-
-      - name: Build PyPI distribution
-        working-directory: pkg/pypi
-        run: |
-          # Every byte of the publish toolchain is bound by hash: version pins
-          # alone still let a compromised index serve different content, and a
-          # bare `pip install` resolves the whole transitive graph at run time
-          # (OSSF Scorecard pinned-dependencies). requirements-publish.txt is
-          # generated on a linux/amd64 python:3.12 image — see its header for
-          # the exact regeneration command.
-          #
-          # twine must stay >= 7 and hatchling is pinned in pyproject.toml:
-          # `python -m build` resolves its backend fresh in an isolated env, and
-          # a hatchling emitting Metadata-Version 2.5 against twine 6.2.0 is
-          # what broke the v0.10.1 publish.
-          python -m pip install --require-hashes -r requirements-publish.txt
-          python -m build
-          twine check dist/*
-
+      # PyPI's documented trusted-publishing path is this action: its OIDC
+      # exchange happens inside, and PyPI calls the raw exchange "not a public
+      # interface". Pinned by commit. It uploads PEP 740 attestations by
+      # default. skip-existing: PyPI files are immutable like npm versions; a
+      # re-run after partial success must treat already-uploaded files as
+      # done, not as a fatal collision.
       - name: Publish to PyPI
-        working-directory: pkg/pypi
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: registry-packages/pypi
+          skip-existing: true
+
+      # `next` is "the newest you can opt into": once a stable release exists,
+      # an older RC must not stay behind it (0.9.1-rc.1 did until v0.12.1).
+      # Last, and only a warning on failure: it is housekeeping, and failing
+      # here must never leave npm `latest` pointing at a release still in draft.
+      # Allowed only for the `release` environment's trusted-publisher entry.
+      - name: Move npm next up to the stable release
+        if: ${{ needs.plan.outputs.npm_dist_tag == 'latest' }}
         env:
-          TWINE_USERNAME: __token__
-          TWINE_PASSWORD: ${{ secrets.PYPI_TOKEN }}
-        # --skip-existing: PyPI files are immutable like npm versions; a
-        # re-run after partial success must treat already-uploaded files
-        # as done, not as a fatal collision.
-        run: twine upload --non-interactive --skip-existing dist/*
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          V="${RELEASE_VERSION#v}"
+          if ! npm dist-tag add "codebase-memory-mcp@$V" next; then
+            echo "::warning::could not move npm next to $V; run: npm dist-tag add codebase-memory-mcp@$V next"
+          fi
 
   # ── 8b. Publish server.json to the official MCP Registry ──────
   # Runs after npm + PyPI so the registry can verify package ownership
@@ -591,10 +849,10 @@ jobs:
   # exactly — the registry still cannot block the release, it just runs after
   # the assets it validates actually exist to the outside world.
   publish-mcp-registry:
-    needs: [publish-registries, publish-final]
+    needs: [plan, publish-registries, publish-final]
     # Skipped for prereleases: the MCP Registry has no channel concept, so an
     # RC would present itself as the current version to every registry consumer.
-    if: ${{ !cancelled() && !failure() && needs.publish-registries.result == 'success' && needs.publish-final.result == 'success' && !contains(inputs.version, '-') }}
+    if: ${{ !cancelled() && !failure() && needs.publish-registries.result == 'success' && needs.publish-final.result == 'success' && needs.plan.outputs.prerelease == 'false' }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write   # GitHub OIDC auth to the MCP Registry
@@ -604,9 +862,9 @@ jobs:
 
       - name: Sync server.json version to the released package
         env:
-          # The dispatch input is the authoritative release version —
-          # pkg/npm/package.json can lag behind it in the dispatched commit.
-          RELEASE_VERSION: ${{ inputs.version }}
+          # The planned version is authoritative — pkg/npm/package.json can lag
+          # behind it in the released commit.
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
         run: |
           VERSION="${RELEASE_VERSION#v}"
           jq --arg v "$VERSION" '.version = $v | (.packages[].version) = $v' \
@@ -623,7 +881,7 @@ jobs:
 
       - name: Append MCPB package entries to server.json
         env:
-          RELEASE_VERSION: ${{ inputs.version }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
         run: |
           scripts/ci/gen-mcpb-registry-entries.sh server.json checksums.txt "$RELEASE_VERSION"
           cat server.json
@@ -669,8 +927,10 @@ jobs:
   # The GitHub release stays in DRAFT until both registries publish.
   # If anything upstream fails, the draft can be deleted and the run
   # re-tried with replace=true — no half-shipped state visible to users.
+  # (A red scheduled RC is settled by the reconcile job of the next RC run:
+  # finished if a registry already serves it, otherwise deleted.)
   publish-final:
-    needs: [verify, publish-registries]
+    needs: [plan, verify, publish-registries]
     if: ${{ !cancelled() && !failure() && needs.verify.result == 'success' && needs.publish-registries.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
@@ -680,14 +940,30 @@ jobs:
 
       # Legacy ui-* aliases so 0.9.x updaters stop 404ing (#1538). Runs after
       # verify: aliases contain the same selected executable bytes already
-      # hash-bound to the pre-smoke VirusTotal verdicts.
+      # hash-bound to the pre-smoke VirusTotal verdicts. Stable only: those
+      # updaters resolve releases/latest, which never names a prerelease.
       - name: Publish legacy ui-* archive aliases
+        if: ${{ needs.plan.outputs.prerelease == 'false' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: scripts/ci/publish-legacy-aliases.sh "${{ inputs.version }}" "$GITHUB_REPOSITORY"
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: scripts/ci/publish-legacy-aliases.sh "$VERSION" "$GITHUB_REPOSITORY"
 
       - name: Un-draft GitHub release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ inputs.version }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: gh release edit "$VERSION" --draft=false --repo "$GITHUB_REPOSITORY"
+
+      # The Go wrapper is a nested module: `go install
+      # .../pkg/go/cmd/codebase-memory-mcp@vX.Y.Z` and @latest resolve its
+      # versions from pkg/go/v* tags only (without one, Go fetches the whole
+      # repository, which is over its 500 MB module limit). Pushed only now,
+      # once the release it downloads from is public, and never forced: the
+      # Go checksum database pins a module version to its first content.
+      - name: Push the Go wrapper tag
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          git tag -f "pkg/go/$VERSION" "$GITHUB_SHA"
+          git push origin "refs/tags/pkg/go/$VERSION"

@@ -3497,6 +3497,13 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
                 decline = "new_file";
                 goto done;
             }
+            if (cbm_include_path_root_file(fresh[i].rel_path)) {
+                /* a pubspec.yaml or pubspec_overrides.yaml: what it declares
+                 * decides which file a `package:` import of an unchanged Dart
+                 * file names (include_path.h) */
+                decline = "include_root_changed";
+                goto done;
+            }
             changed_paths[n_changed++] = (char *)fresh[i].rel_path;
             continue;
         }

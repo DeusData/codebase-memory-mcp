@@ -289,6 +289,25 @@ If PowerShell refuses to run the script because the file came from the internet,
 
 Installed through **npm or pip**? Update with your package manager on every platform (`npm install -g codebase-memory-mcp@latest` / `pip install -U codebase-memory-mcp`).
 
+### Release Candidates
+
+Release candidates (`vX.Y.Z-rc.N`) are cut automatically twice a week when `main` has changed, and go through exactly the same pipeline as a stable release: the full test matrix, VirusTotal, smoke and soak tests, signing and provenance. They are published as GitHub **pre-releases** and never become the default anywhere, so nothing changes unless you opt in:
+
+```bash
+npm install -g codebase-memory-mcp@next      # npm: the `next` dist-tag
+pip install -U --pre codebase-memory-mcp     # PyPI: pre-releases
+# install script: point it at one release candidate's assets
+curl -fsSL https://raw.githubusercontent.com/DeusData/codebase-memory-mcp/main/install.sh \
+  | CBM_DOWNLOAD_URL=https://github.com/DeusData/codebase-memory-mcp/releases/download/vX.Y.Z-rc.N bash
+```
+
+Two things to know when testing one:
+
+- **Updating returns you to stable.** The install script, and therefore `update`, installs the newest *stable* release; re-run the opt-in command above to stay on candidates.
+- **No automatic daemon hand-over.** A newer binary takes over a running session daemon automatically only between two stable versions. When switching between a stable build and a candidate, stop the running daemon as the printed remedy says.
+
+A release (candidate or stable) that went green only after an automatic retry of a flaky test says so at the top of its release notes, naming the job that failed first. Please report anything that breaks in a candidate; that is what they are for.
+
 ### Uninstall
 
 ```bash
@@ -1145,13 +1164,13 @@ The result is a knowledge graph accurate enough to drive `trace_path` across pac
 
 ## Language Support
 
-164 languages, counted by the vendored grammar directories in [the parser manifest](internal/cbm/vendored/grammars/MANIFEST.md). Benchmarked against 64 real open-source repositories (78 to 49K nodes):
+164 languages, counted by the vendored grammar directories in [the parser manifest](internal/cbm/vendored/grammars/MANIFEST.md). The tiers below report results from the [v0.3.0 language benchmark](docs/BENCHMARK.md), run on March 1, 2026 against open-source repositories (78 to 49K nodes). These historical results do not measure the percentage of files parsed. The benchmark scores answers to applicable questions as pass (1 point), partial (0.5), or fail (0), excluding questions marked not applicable; the percentage is the points earned divided by the available points.
 
-| Tier | Score | Languages |
-|------|-------|-----------|
-| **Excellent** (>= 90%) | | Lua, Kotlin, C++, Perl, Objective-C, Groovy, C, Bash, Zig, Swift, CSS, YAML, TOML, HTML, SCSS, HCL, Dockerfile |
-| **Good** (75-89%) | | Python, TypeScript, TSX, Go, Rust, Java, R, Dart, JavaScript, Erlang, Elixir, Scala, Ruby, PHP, C#, SQL |
-| **Functional** (< 75%) | | OCaml, Haskell |
+| Tier | Languages |
+|------|-----------|
+| **Excellent** (>= 90%) | Lua, Kotlin, C++, Perl, Objective-C, Groovy, C, Bash, Zig, Swift, CSS, YAML, TOML, HTML, SCSS, HCL, Dockerfile |
+| **Good** (75-89%) | Python, TypeScript, TSX, Go, Rust, Java, R, Dart, JavaScript, Erlang, Elixir, Scala, Ruby, PHP, C#, SQL |
+| **Functional** (< 75%) | OCaml, Haskell |
 
 Also supported (not yet benchmarked): Ada, Agda, Apex, ArkTS, Assembly (NASM), Astro, AWK, Beancount, BibTeX, Bicep, Bitbake, Blade, Cairo, Cap'n Proto, CFML, CFScript, Chialisp, Clojure, CMake, COBOL, Common Lisp, Crystal, CSV, CUDA, D, Devicetree, Diff, .env, Elm, Emacs Lisp, F#, Fennel, Fish, FORM, Fortran, FunC, GDScript, .gitattributes, .gitignore, Gleam, GLSL, GN, Go module, Go template, GraphQL, Hare, HLSL, Hyprlang, INI, ISPC, Janet, Jinja2, JSDoc, JSON, JSON5, Jsonnet, Julia, Just, Kconfig, KDL, Lean 4, Linker Script, Liquid, LLVM IR, Luau, Magma, Makefile, Markdown, MATLAB, Mermaid, Meson, Mojo, Move, Nickel, Nix, ObjectScript (UDL and routines), Odin, Pascal, Pine Script, Pkl, PL/SQL, PO (gettext), Pony, PowerShell, Prisma, .properties, Protobuf, Puppet, PureScript, QML, Racket, Regex, requirements.txt, ReScript, RON, reStructuredText, Scheme, Slang, Smali, Smithy, Solidity, SOQL, SOSL, Squirrel, SSH config, Starlark, Svelte, Sway, SystemVerilog, TableGen, Tcl, Teal, Templ, Thrift, TLA+, Typst, VB.NET, Verilog, VHDL, Vim script, Vue, WGSL, WIT, Wolfram, XML, Zsh.
 
