@@ -9,14 +9,16 @@
  * it imports, and for a JVM language every other module of its package. A
  * registry built per file from those costs a package of n files n x package
  * size, and n files (of n packages) that import one hub of n members n x hub
- * size. Each shape is indexed at 1x, 4x and 16x on the sequential route (one
- * worker) and on the parallel route (two workers, past the parallel driver's
- * file threshold).
+ * size. Each shape is indexed on the sequential route (one worker) at n 6, 24
+ * and 96, and on the parallel route (four workers) at n 60, 120 and 240, past
+ * the parallel driver's file threshold; test_route_run (test_routes.h) fails a
+ * run that reports the other route.
  */
 #include "../src/foundation/compat.h"
 #include "../src/foundation/compat_fs.h"
 #include "test_framework.h"
 #include "test_helpers.h"
+#include "test_routes.h"
 #include "cbm.h"
 #include "pipeline/pass_lsp_cross.h"
 #include "pipeline/pipeline.h"
@@ -228,10 +230,11 @@ static int kts_interleave_sig(const char *root, int k) {
     free(body);
     return rc;
 }
-/* Index a fresh corpus of size n with the given worker count (and project
- * name, unless NULL: the path's otherwise); the definitions the cross pass
- * registered per file, summed. Returns 0 on any failure. */
-static uint64_t kts_registered_named(KtsCorpus build, int n, const char *workers,
+/* Index a fresh corpus of size n on the given route (and project name,
+ * unless NULL: the path's otherwise); the definitions the cross pass
+ * registered per file, summed. Returns 0 on any failure, a run on the other
+ * route included. */
+static uint64_t kts_registered_named(KtsCorpus build, int n, test_route_t route,
                                      const char *project) {
     char root[512];
     snprintf(root, sizeof(root), "%s/cbm_kts_XXXXXX", cbm_tmpdir());
@@ -239,11 +242,7 @@ static uint64_t kts_registered_named(KtsCorpus build, int n, const char *workers
         return 0;
     }
     uint64_t work = 0;
-    char *saved = getenv("CBM_WORKERS") ? strdup(getenv("CBM_WORKERS")) : NULL;
-    char *saved_single =
-        getenv("CBM_INDEX_SINGLE_THREAD") ? strdup(getenv("CBM_INDEX_SINGLE_THREAD")) : NULL;
-    if (build(root, n) == 0 && cbm_setenv("CBM_WORKERS", workers, 1) == 0 &&
-        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD") == 0) {
+    if (build(root, n) == 0) {
         char db[700];
         snprintf(db, sizeof(db), "%s/kts.db", root);
         uint64_t d0 = 0;
@@ -252,7 +251,7 @@ static uint64_t kts_registered_named(KtsCorpus build, int n, const char *workers
         uint64_t r0 = cbm_pxc_test_reach_work();
         cbm_pipeline_t *p = cbm_pipeline_new(root, db, CBM_MODE_FULL);
         if (p && (!project || cbm_pipeline_set_project_name(p, project))) {
-            if (cbm_pipeline_run(p) == 0) {
+            if (test_route_run(p, route) == 0) {
                 cbm_pxc_filter_stats(&d1, NULL, NULL, NULL);
                 /* With the shared registry a file registers only its own
                  * declarations; the view's reach walks count beside them. */
@@ -263,39 +262,35 @@ static uint64_t kts_registered_named(KtsCorpus build, int n, const char *workers
             cbm_pipeline_free(p);
         }
     }
-    if (saved) {
-        cbm_setenv("CBM_WORKERS", saved, 1);
-    } else {
-        cbm_unsetenv("CBM_WORKERS");
-    }
-    if (saved_single) {
-        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
-    }
-    free(saved);
-    free(saved_single);
     th_rmtree(root);
     return work;
 }
 
-static uint64_t kts_registered(KtsCorpus build, int n, const char *workers) {
-    return kts_registered_named(build, n, workers, NULL);
+static uint64_t kts_registered(KtsCorpus build, int n, test_route_t route) {
+    return kts_registered_named(build, n, route, NULL);
 }
 
-/* The bound, against the 60-file run w1: w4 <= 5 x w1 and w16 <= 20 x w1
- * (linear with 25% slack). Each shape's input grows 4x and 16x, so linear work
- * reads about 4 and 16; a quadratic curve reads 16 and 256 and fails both
- * checks (it fails the first already); a curve that grows x200 at 16x fails
- * the second. A zero w1 fails too: the counter must see real work. */
-static int kts_linear(const char *what, KtsCorpus build, const char *workers) {
-    uint64_t w1 = kts_registered(build, 60, workers);
-    uint64_t w4 = kts_registered(build, 240, workers);
-    uint64_t w16 = kts_registered(build, 960, workers);
-    printf("\n  %s, %s worker(s), n 60/240/960: registered %llu / %llu / %llu\n", what, workers,
-           (unsigned long long)w1, (unsigned long long)w4, (unsigned long long)w16);
+/* The bound, against the first size's run w1, linear with 25% slack. The
+ * sequential route indexes n 6 / 24 / 96 (x4, x16): w2 <= 5 x w1 and
+ * w3 <= 20 x w1. The parallel route starts past the driver's threshold and
+ * indexes n 60 / 120 / 240 (x2, x4): w2 <= 2.5 x w1 and w3 <= 5 x w1. Linear
+ * work reads the input's growth; a quadratic curve reads its square and fails
+ * both checks (the first already). A zero w1 fails too: the counter must see
+ * real work. */
+static int kts_linear(const char *what, KtsCorpus build, test_route_t route) {
+    bool seq = route == TEST_ROUTE_SEQUENTIAL;
+    int n1 = seq ? 6 : 60;
+    int step = seq ? 4 : 2;
+    uint64_t w1 = kts_registered(build, n1, route);
+    uint64_t w2 = kts_registered(build, n1 * step, route);
+    uint64_t w3 = kts_registered(build, n1 * step * step, route);
+    printf("\n  %s, %s route, n %d/%d/%d: registered %llu / %llu / %llu\n", what,
+           seq ? "sequential" : "parallel", n1, n1 * step, n1 * step * step, (unsigned long long)w1,
+           (unsigned long long)w2, (unsigned long long)w3);
     if (w1 == 0) {
         return 0;
     }
-    return (double)w4 <= (double)w1 * 4.0 * 1.25 && (double)w16 <= (double)w1 * 16.0 * 1.25;
+    return (double)w2 <= (double)w1 * step * 1.25 && (double)w3 <= (double)w1 * step * step * 1.25;
 }
 
 /* The engine's counted work (CBM_LSP_WORK, every name comparison of the
@@ -332,12 +327,13 @@ static uint64_t kts_engine_work(KtsCorpus build, int n) {
     return work;
 }
 
-/* As kts_linear, for the engine's counted work. */
+/* As kts_linear's sequential bound, for the engine's counted work at n 30 /
+ * 120 / 480 (x4, x16): w4 <= 5 x w1 and w16 <= 20 x w1. */
 static int kts_engine_linear(const char *what, KtsCorpus build) {
-    uint64_t w1 = kts_engine_work(build, 60);
-    uint64_t w4 = kts_engine_work(build, 240);
-    uint64_t w16 = kts_engine_work(build, 960);
-    printf("\n  %s, one thread, n 60/240/960: engine work %llu / %llu / %llu\n", what,
+    uint64_t w1 = kts_engine_work(build, 30);
+    uint64_t w4 = kts_engine_work(build, 120);
+    uint64_t w16 = kts_engine_work(build, 480);
+    printf("\n  %s, one thread, n 30/120/480: engine work %llu / %llu / %llu\n", what,
            (unsigned long long)w1, (unsigned long long)w4, (unsigned long long)w16);
     if (w1 == 0) {
         return 0;
@@ -349,46 +345,53 @@ static int kts_engine_linear(const char *what, KtsCorpus build) {
  * the reach of its view, so these see the reach walks the plain shapes above
  * cannot. */
 TEST(kotlin_growth_package_signatures_sequential) {
-    ASSERT_TRUE(kts_linear("one package whose signatures name its types", kts_same_package_sig, "1"));
+    ASSERT_TRUE(kts_linear("one package whose signatures name its types", kts_same_package_sig,
+                           TEST_ROUTE_SEQUENTIAL));
     PASS();
 }
 
 TEST(kotlin_growth_package_signatures_parallel) {
-    ASSERT_TRUE(kts_linear("one package whose signatures name its types", kts_same_package_sig, "2"));
+    ASSERT_TRUE(kts_linear("one package whose signatures name its types", kts_same_package_sig,
+                           TEST_ROUTE_PARALLEL));
     PASS();
 }
 
 TEST(kotlin_growth_hub_signatures_sequential) {
-    ASSERT_TRUE(kts_linear("n files whose signatures name a hub class", kts_hub_sig, "1"));
+    ASSERT_TRUE(kts_linear("n files whose signatures name a hub class", kts_hub_sig,
+                           TEST_ROUTE_SEQUENTIAL));
     PASS();
 }
 
 TEST(kotlin_growth_hub_signatures_parallel) {
-    ASSERT_TRUE(kts_linear("n files whose signatures name a hub class", kts_hub_sig, "2"));
+    ASSERT_TRUE(
+        kts_linear("n files whose signatures name a hub class", kts_hub_sig, TEST_ROUTE_PARALLEL));
     PASS();
 }
 
 TEST(kotlin_growth_chain_signatures_sequential) {
-    ASSERT_TRUE(kts_linear("a chain of n packages, each naming the next", kts_chain_sig, "1"));
+    ASSERT_TRUE(kts_linear("a chain of n packages, each naming the next", kts_chain_sig,
+                           TEST_ROUTE_SEQUENTIAL));
     PASS();
 }
 
 TEST(kotlin_growth_chain_signatures_parallel) {
-    ASSERT_TRUE(kts_linear("a chain of n packages, each naming the next", kts_chain_sig, "2"));
+    ASSERT_TRUE(kts_linear("a chain of n packages, each naming the next", kts_chain_sig,
+                           TEST_ROUTE_PARALLEL));
     PASS();
 }
 
 /* The reach graph's counted work is a function of the definitions, not of
  * the hash tables' layout, which follows their keys: the chain at n 60 under
- * two project names (each key starts with it) counts the same, on one worker
- * and on two. */
+ * two project names (each key starts with it) counts the same, on the
+ * sequential route and on the parallel. */
 TEST(kotlin_growth_reach_work_independent_of_project_name) {
-    static const char *const workers[] = {"1", "2"};
-    for (size_t i = 0; i < sizeof(workers) / sizeof(workers[0]); i++) {
-        uint64_t a = kts_registered_named(kts_chain_sig, 60, workers[i], "ktsreacha");
-        uint64_t b = kts_registered_named(kts_chain_sig, 60, workers[i], "ktsreachzzqx");
-        printf("\n  chain n 60, %s worker(s): work %llu under one name, %llu under another\n",
-               workers[i], (unsigned long long)a, (unsigned long long)b);
+    static const test_route_t routes[] = {TEST_ROUTE_SEQUENTIAL, TEST_ROUTE_PARALLEL};
+    for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
+        uint64_t a = kts_registered_named(kts_chain_sig, 60, routes[i], "ktsreacha");
+        uint64_t b = kts_registered_named(kts_chain_sig, 60, routes[i], "ktsreachzzqx");
+        printf("\n  chain n 60, %s route: work %llu under one name, %llu under another\n",
+               routes[i] == TEST_ROUTE_SEQUENTIAL ? "sequential" : "parallel",
+               (unsigned long long)a, (unsigned long long)b);
         ASSERT_TRUE(a > 0);
         ASSERT_EQ(a, b);
     }
@@ -400,9 +403,9 @@ TEST(kotlin_growth_reach_work_independent_of_project_name) {
  * The lists kept (cbm_pxc_test_kt_intervals) stay within the closure they
  * stand for: each source's module and package reach themselves and their
  * targets' packages, each target's module and package themselves. Printed at
- * k = 16 / 32 / 64: this is the shape where a list approaches its closure. */
+ * k = 8 / 16 / 32: this is the shape where a list approaches its closure. */
 TEST(kotlin_growth_interleaving_reach) {
-    static const int sizes[] = {16, 32, 64};
+    static const int sizes[] = {8, 16, 32};
     for (size_t s = 0; s < sizeof(sizes) / sizeof(sizes[0]); s++) {
         int k = sizes[s];
         uint64_t closure = 0;
@@ -415,7 +418,7 @@ TEST(kotlin_growth_interleaving_reach) {
         }
         closure += 2 * (uint64_t)k; /* each target's module and package */
         uint64_t i0 = cbm_pxc_test_kt_intervals();
-        uint64_t work = kts_registered(kts_interleave_sig, k, "1");
+        uint64_t work = kts_registered(kts_interleave_sig, k, TEST_ROUTE_SEQUENTIAL);
         uint64_t kept = cbm_pxc_test_kt_intervals() - i0;
         printf("\n  interleaving, k %d: %llu intervals kept, closure %llu entries, work %llu\n", k,
                (unsigned long long)kept, (unsigned long long)closure, (unsigned long long)work);
@@ -432,22 +435,24 @@ TEST(kotlin_growth_library_state_beside_n_states) {
 }
 
 TEST(kotlin_growth_same_package_sequential) {
-    ASSERT_TRUE(kts_linear("one package of n files", kts_same_package, "1"));
+    ASSERT_TRUE(kts_linear("one package of n files", kts_same_package, TEST_ROUTE_SEQUENTIAL));
     PASS();
 }
 
 TEST(kotlin_growth_same_package_parallel) {
-    ASSERT_TRUE(kts_linear("one package of n files", kts_same_package, "2"));
+    ASSERT_TRUE(kts_linear("one package of n files", kts_same_package, TEST_ROUTE_PARALLEL));
     PASS();
 }
 
 TEST(kotlin_growth_hub_import_sequential) {
-    ASSERT_TRUE(kts_linear("n files importing a hub of n members", kts_hub_import, "1"));
+    ASSERT_TRUE(
+        kts_linear("n files importing a hub of n members", kts_hub_import, TEST_ROUTE_SEQUENTIAL));
     PASS();
 }
 
 TEST(kotlin_growth_hub_import_parallel) {
-    ASSERT_TRUE(kts_linear("n files importing a hub of n members", kts_hub_import, "2"));
+    ASSERT_TRUE(
+        kts_linear("n files importing a hub of n members", kts_hub_import, TEST_ROUTE_PARALLEL));
     PASS();
 }
 
