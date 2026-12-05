@@ -3476,6 +3476,13 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
         return empty_result();
     }
     if (arr->count > REG_MAX_CANDIDATES) {
+        /* Too many to weigh by name. A qualified callee whose whole tail names
+         * one candidate needs no weighing (#2924): one string comparison each,
+         * no reachability walk, and a bare name returns before the loop. */
+        const char *q = qualified_suffix_match(arr, callee_name);
+        if (q) {
+            return (cbm_resolution_t){q, "qualified_suffix", CONF_QUALIFIED_SUFFIX, REG_RESOLVED};
+        }
         return empty_result(); /* unresolvably ambiguous — see REG_MAX_CANDIDATES */
     }
     if (skip_members) {
@@ -3546,7 +3553,8 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
 
 /* The recorded language of the registry entry `qn` (the owned key pointer a
  * resolution returns), or CBM_LANG_COUNT when unknown. The by-name bucket is
- * at most REG_MAX_CANDIDATES long whenever a name strategy produced `qn`. */
+ * at most REG_MAX_CANDIDATES long whenever a name strategy produced `qn`,
+ * except for a qualified_suffix answer from a longer one. */
 static CBMLanguage registry_entry_language(const cbm_registry_t *r, const char *qn) {
     const qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(qn));
     if (!arr) {
