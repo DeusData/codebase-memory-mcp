@@ -2737,27 +2737,55 @@ static bool lexical_binding_active_at(const WalkState *state, uint32_t scope_id,
     return false;
 }
 
-/* The scope whose binding of `name` hides this usage. A Dart member access is
- * looked up among the bindings that hide member accesses, every other usage
- * among the bindings that hide reads (both, for every other language). */
-static const CBMLexicalScope *lexical_binding_scope_for_usage(const WalkState *state,
-                                                              const CBMUsage *usage,
-                                                              const char *name,
-                                                              bool member_access) {
-    uint32_t scope_id = usage->lexical_scope_id;
+/* The scope whose binding of `name` hides an occurrence at `position` in the
+ * lexical scope `scope_id`. A Dart member access is looked up among the
+ * bindings that hide member accesses, everything else among the bindings that
+ * hide reads (both, for every other language). */
+static const CBMLexicalScope *lexical_binding_scope_at(const WalkState *state, uint32_t scope_id,
+                                                       const char *name, uint32_t position,
+                                                       bool member_access) {
     int remaining = state ? state->lexical_scope_count : 0;
     while (scope_id != 0 && remaining-- > 0) {
         const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
         if (!scope) {
             return NULL;
         }
-        if (lexical_binding_active_at(state, scope_id, name, usage->site_start_byte,
-                                      member_access)) {
+        if (lexical_binding_active_at(state, scope_id, name, position, member_access)) {
             return scope;
         }
         scope_id = scope->lookup_parent_id;
     }
     return NULL;
+}
+
+static const CBMLexicalScope *lexical_binding_scope_for_usage(const WalkState *state,
+                                                              const CBMUsage *usage,
+                                                              const char *name,
+                                                              bool member_access) {
+    return lexical_binding_scope_at(state, usage->lexical_scope_id, name, usage->site_start_byte,
+                                    member_access);
+}
+
+/* Dart: a bare call whose name a local binding hides at the call is locally
+ * bound (CBMCall.callee_is_locally_bound); a binding of the module is none.
+ * When binding tracking failed, every such call counts as bound. */
+static void dart_finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
+    for (int i = 0; i < state->dart_call_site_count; i++) {
+        const CBMDartCallSite *site = &state->dart_call_sites[i];
+        if (site->call_index < 0 || site->call_index >= ctx->result->calls.count) {
+            continue;
+        }
+        CBMCall *call = &ctx->result->calls.items[site->call_index];
+        if (state->lexical_binding_tracking_failed) {
+            call->callee_is_locally_bound = true;
+            continue;
+        }
+        const char *name = lexical_binding_key(ctx, state, site->name);
+        const CBMLexicalScope *scope =
+            name ? lexical_binding_scope_at(state, site->scope_id, name, site->position, false)
+                 : NULL;
+        call->callee_is_locally_bound = scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
+    }
 }
 
 void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
@@ -2785,6 +2813,8 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
         usage->semantic_reference_blocked = true;
         usage->semantic_reference_local_shadow = binding_scope->kind != CBM_LEXICAL_SCOPE_MODULE;
     }
+
+    dart_finalize_call_bindings(ctx, state);
 
     /* Allocation failure must never widen textual fallback. Exact semantic
      * occurrence proof still runs first, but every unproven value fails closed

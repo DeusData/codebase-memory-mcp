@@ -1697,6 +1697,170 @@ TEST(dart_mixin_members) {
     PASS();
 }
 
+/* The call named `callee` that starts on `line`, or NULL. */
+static const CBMCall *dart_call_at(const CBMFileResult *r, const char *callee, int line) {
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->callee_name && strcmp(c->callee_name, callee) == 0 && c->start_line == line) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+/* --- Dart: a record says whether its name is a callee written bare. The
+ * selector right after the identifier is the argument part (also with type
+ * arguments); after any other selector the record names a receiver; a `new`
+ * expression is no bare call. --- */
+TEST(dart_call_bare_shape) {
+    CBMFileResult *r = extract("import 'package:app/tools.dart' as t;\n"
+                               "class Box {\n"
+                               "  static Box make() => Box();\n"
+                               "}\n"
+                               "void helper<T>() {}\n"
+                               "void caller(dynamic file, List<int> xs) {\n"
+                               "  helper();\n"
+                               "  helper<int>();\n"
+                               "  t.helper();\n"
+                               "  file.value.clone();\n"
+                               "  xs[0];\n"
+                               "  new Box();\n"
+                               "  Box();\n"
+                               "  Box.make();\n"
+                               "}\n",
+                               CBM_LANG_DART, "t", "lib/shape.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const struct {
+        const char *callee;
+        int line;
+        bool not_bare;
+    } want[] = {{"Box", 3, false}, {"helper", 7, false}, {"helper", 8, false},
+                {"t", 9, true},    {"file", 10, true},   {"xs", 11, true},
+                {"Box", 12, true}, {"Box", 13, false},   {"Box", 14, true}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
+        ASSERT_NOT_NULL(c);
+        ASSERT_EQ(c->callee_not_bare, want[i].not_bare);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* --- Dart: a bare call whose name a local binding hides at the call (a
+ * parameter of a constructor, a method or a closure, a local, a local
+ * function, a loop variable) is marked locally bound; a call of a top-level
+ * function or of a class of the file is not. --- */
+TEST(dart_call_locally_bound) {
+    CBMFileResult *r = extract("void helper() {}\n"
+                               "class Job {\n"
+                               "  Job(void Function(String) log) {\n"
+                               "    log('x');\n"
+                               "  }\n"
+                               "  void run(void Function() helper) {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  void local() {\n"
+                               "    final helper = () {};\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  void fn() {\n"
+                               "    void inner() {}\n"
+                               "    inner();\n"
+                               "  }\n"
+                               "  void loop(List<void Function()> fs) {\n"
+                               "    for (final f in fs) {\n"
+                               "      f();\n"
+                               "    }\n"
+                               "  }\n"
+                               "  void closure() {\n"
+                               "    final g = (void Function() cb) => cb();\n"
+                               "    g(() {});\n"
+                               "  }\n"
+                               "  void plain() {\n"
+                               "    helper();\n"
+                               "    Job((m) {});\n"
+                               "  }\n"
+                               "}\n",
+                               CBM_LANG_DART, "t", "lib/bound.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const struct {
+        const char *callee;
+        int line;
+        bool bound;
+    } want[] = {{"log", 4, true},    {"helper", 7, true},   {"helper", 11, true},
+                {"inner", 15, true}, {"f", 19, true},       {"cb", 23, true},
+                {"g", 24, true},     {"helper", 27, false}, {"Job", 28, false}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
+        ASSERT_NOT_NULL(c);
+        ASSERT_EQ(c->callee_is_locally_bound, want[i].bound);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* --- Dart: every call carries the class-like declaration around it,
+ * whatever node the call is sourced to: a mixin's member, a field
+ * initializer, a constructor body and a local function in a method all carry
+ * their class; an unnamed extension and an extension type, which have no
+ * definition, carry that; a top-level function carries none. --- */
+TEST(dart_call_enclosing_class) {
+    CBMFileResult *r = extract("mixin M {\n"
+                               "  void a() => helper();\n"
+                               "}\n"
+                               "class Job {\n"
+                               "  final y = helper();\n"
+                               "  Job() {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  void run() {\n"
+                               "    void inner() {\n"
+                               "      helper();\n"
+                               "    }\n"
+                               "    inner();\n"
+                               "  }\n"
+                               "}\n"
+                               "extension on String {\n"
+                               "  void e() => helper();\n"
+                               "}\n"
+                               "extension type T(int v) {\n"
+                               "  void x() => helper();\n"
+                               "}\n"
+                               "int top() => helper();\n"
+                               "int helper() => 0;\n",
+                               CBM_LANG_DART, "t", "lib/cls.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const struct {
+        const char *callee;
+        int line;
+        const char *class_qn; /* NULL: the value below */
+        uint16_t value;
+    } want[] = {{"helper", 2, "t.lib.cls.M", 0},
+                {"helper", 5, "t.lib.cls.Job", 0},
+                {"helper", 7, "t.lib.cls.Job", 0},
+                {"helper", 11, "t.lib.cls.Job", 0},
+                {"inner", 13, "t.lib.cls.Job", 0},
+                {"helper", 17, NULL, CBM_CALL_CLASS_UNDEFINED},
+                {"helper", 20, NULL, CBM_CALL_CLASS_UNDEFINED},
+                {"helper", 22, NULL, CBM_CALL_CLASS_NONE}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
+        ASSERT_NOT_NULL(c);
+        if (!want[i].class_qn) {
+            ASSERT_EQ(c->enclosing_class, want[i].value);
+            continue;
+        }
+        ASSERT_TRUE(c->enclosing_class != CBM_CALL_CLASS_UNKNOWN);
+        ASSERT_TRUE(c->enclosing_class <= r->defs.count);
+        ASSERT_STR_EQ(r->defs.items[c->enclosing_class - 1].qualified_name, want[i].class_qn);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Groovy --- */
 TEST(groovy_class) {
     CBMFileResult *r =
@@ -17957,6 +18121,9 @@ SUITE(extraction) {
     RUN_TEST(dart_class);
     RUN_TEST(dart_extension_members);
     RUN_TEST(dart_mixin_members);
+    RUN_TEST(dart_call_bare_shape);
+    RUN_TEST(dart_call_locally_bound);
+    RUN_TEST(dart_call_enclosing_class);
     RUN_TEST(groovy_class);
 
     /* Systems */

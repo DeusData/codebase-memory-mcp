@@ -132,6 +132,23 @@ typedef struct {
     bool hides_members;
 } CBMLexicalBinding;
 
+/* Dart: a bare call as the walk met it, for the end of the walk to set its
+ * locally-bound flag once every binding is known: the call's index in the
+ * file's calls, the lexical scope and byte position of its name. */
+typedef struct {
+    int call_index;
+    uint32_t scope_id;
+    uint32_t position;
+    const char *name;
+} CBMDartCallSite;
+
+/* Dart: a class-like definition of the file by QN (the definition pass ran
+ * before the walk), for the enclosing-class fact of each call. */
+typedef struct {
+    const char *qn;
+    int index;
+} CBMDartClassDef;
+
 typedef enum {
     CBM_PYTHON_DIRECTIVE_GLOBAL = 1,
     CBM_PYTHON_DIRECTIVE_NONLOCAL,
@@ -196,6 +213,17 @@ typedef struct {
     int lexical_binding_count;
     int usage_start_index;
     bool lexical_binding_tracking_failed;
+    /* Dart: the bare calls of this walk (CBMDartCallSite), and the file's
+     * class-like definitions sorted by QN with the last QN looked up and its
+     * fact (CBMCall.enclosing_class), built at the first call in a class. */
+    CBMDartCallSite *dart_call_sites;
+    int dart_call_site_count;
+    int dart_call_site_capacity;
+    CBMDartClassDef *dart_class_defs;
+    int dart_class_def_count;
+    bool dart_class_defs_built;
+    const char *dart_last_class_qn;
+    uint16_t dart_last_class_fact;
     CBMPythonDirective *python_directives;
     CBMPythonDirective inline_python_directives[INLINE_PYTHON_DIRECTIVES];
     int python_directive_capacity;

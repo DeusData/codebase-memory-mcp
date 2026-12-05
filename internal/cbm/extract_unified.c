@@ -2888,6 +2888,165 @@ static void push_lexical_boundary(TSNode node, WalkState *state, uint32_t depth)
     }
 }
 
+/* Dart: a class-like declaration without a definition (an unnamed extension,
+ * an extension type). The walk keeps no class QN for it, so its members keep
+ * their QNs; the frame records only its node, which the calls inside carry as
+ * CBM_CALL_CLASS_UNDEFINED, and the pop restores the class node. */
+static void dart_mark_undefined_class(WalkState *state, uint32_t depth, TSNode node) {
+    if (push_scope(state, SCOPE_LEXICAL, depth, NULL)) {
+        state->enclosing_class_node = node;
+    }
+}
+
+/* The lexical scope the walk is in: the innermost frame that opened one. */
+static uint32_t walk_active_lexical_scope_id(const WalkState *state) {
+    for (int i = state->scope_top - 1; i >= 0; i--) {
+        if (state->scopes[i].lexical_scope_id != 0) {
+            return state->scopes[i].lexical_scope_id;
+        }
+    }
+    return state->root_lexical_scope_id;
+}
+
+/* Dart: is the selector `node` a call written bare? Its first named child is
+ * the argument part (with or without type arguments) and the node before it is
+ * an identifier, neither under a dot shorthand nor under a parse error. The
+ * climb runs on the walk's spare cursor, and past the parent only in a file
+ * with a parse error. */
+static bool dart_bare_call(const CBMExtractCtx *ctx, TSNode node, WalkState *state) {
+    if (strcmp(ts_node_type(node), "selector") != 0 || ts_node_named_child_count(node) == 0 ||
+        strcmp(ts_node_type(ts_node_named_child(node, 0)), "argument_part") != 0) {
+        return false;
+    }
+    TSNode prev = ts_node_prev_named_sibling(node);
+    if (ts_node_is_null(prev) || strcmp(ts_node_type(prev), "identifier") != 0) {
+        return false;
+    }
+    if (!state->current_cursor || !state->occurrence_cursor ||
+        !ts_node_eq(ts_tree_cursor_current_node(state->current_cursor), node)) {
+        return false;
+    }
+    TSTreeCursor *up = state->occurrence_cursor;
+    ts_tree_cursor_reset_to(up, state->current_cursor);
+    if (!ts_tree_cursor_goto_parent(up)) {
+        return true;
+    }
+    if (strcmp(ts_node_type(ts_tree_cursor_current_node(up)), "dot_shorthand") == 0) {
+        return false;
+    }
+    if (!ts_node_has_error(ctx->root)) {
+        return true;
+    }
+    do {
+        TSNode ancestor = ts_tree_cursor_current_node(up);
+        if (ts_node_is_error(ancestor) || ts_node_is_missing(ancestor)) {
+            return false;
+        }
+    } while (ts_tree_cursor_goto_parent(up));
+    return true;
+}
+
+static int dart_class_def_cmp(const void *left, const void *right) {
+    return strcmp(((const CBMDartClassDef *)left)->qn, ((const CBMDartClassDef *)right)->qn);
+}
+
+/* Dart: the class-like declaration around a call (CBMCall.enclosing_class),
+ * from the walk's class frame: 1 + the index of its definition, found among
+ * the file's class-like definitions (sorted once, then searched; the last QN
+ * is kept, since a class's calls come together). A QN with no definition, an
+ * index past the encodable range or a failed allocation is no fact. */
+static uint16_t dart_class_fact(const CBMExtractCtx *ctx, WalkState *state) {
+    if (!state->enclosing_class_qn) {
+        return ts_node_is_null(state->enclosing_class_node) ? CBM_CALL_CLASS_NONE
+                                                            : CBM_CALL_CLASS_UNDEFINED;
+    }
+    if (state->dart_last_class_qn == state->enclosing_class_qn) {
+        return state->dart_last_class_fact;
+    }
+    if (!state->dart_class_defs_built) {
+        state->dart_class_defs_built = true;
+        const CBMDefArray *defs = &ctx->result->defs;
+        int count = 0;
+        for (int i = 0; i < defs->count; i++) {
+            const char *label = defs->items[i].label;
+            count += label && defs->items[i].qualified_name &&
+                     (strcmp(label, "Class") == 0 || strcmp(label, "Enum") == 0 ||
+                      strcmp(label, "Interface") == 0);
+        }
+        CBMDartClassDef *table =
+            count ? (CBMDartClassDef *)cbm_arena_alloc(state->arena, (size_t)count * sizeof(*table))
+                  : NULL;
+        int n = 0;
+        for (int i = 0; table && i < defs->count; i++) {
+            const char *label = defs->items[i].label;
+            if (label && defs->items[i].qualified_name &&
+                (strcmp(label, "Class") == 0 || strcmp(label, "Enum") == 0 ||
+                 strcmp(label, "Interface") == 0)) {
+                table[n++] = (CBMDartClassDef){defs->items[i].qualified_name, i};
+            }
+        }
+        if (n > 1) {
+            qsort(table, (size_t)n, sizeof(*table), dart_class_def_cmp);
+        }
+        state->dart_class_defs = table;
+        state->dart_class_def_count = n;
+    }
+    CBMDartClassDef key = {state->enclosing_class_qn, 0};
+    const CBMDartClassDef *hit =
+        state->dart_class_defs
+            ? (const CBMDartClassDef *)bsearch(&key, state->dart_class_defs,
+                                               (size_t)state->dart_class_def_count, sizeof(key),
+                                               dart_class_def_cmp)
+            : NULL;
+    uint16_t fact = hit && hit->index + 1 < CBM_CALL_CLASS_UNDEFINED ? (uint16_t)(hit->index + 1)
+                                                                     : CBM_CALL_CLASS_UNKNOWN;
+    state->dart_last_class_qn = state->enclosing_class_qn;
+    state->dart_last_class_fact = fact;
+    return fact;
+}
+
+/* Dart: keep a bare call for the end of the walk (CBMDartCallSite). A failed
+ * allocation stops binding tracking, which the end of the walk reads as every
+ * call bound: the flag can only cost an answer, never give a wrong one. */
+static void dart_note_call_site(WalkState *state, int call_index, uint32_t position,
+                                const char *name) {
+    if (state->dart_call_site_count == state->dart_call_site_capacity) {
+        int capacity =
+            state->dart_call_site_capacity ? state->dart_call_site_capacity * PAIR_LEN : CBM_SZ_64;
+        CBMDartCallSite *grown =
+            (CBMDartCallSite *)cbm_arena_alloc(state->arena, (size_t)capacity * sizeof(*grown));
+        if (!grown) {
+            state->lexical_binding_tracking_failed = true;
+            return;
+        }
+        if (state->dart_call_site_count) {
+            memcpy(grown, state->dart_call_sites,
+                   (size_t)state->dart_call_site_count * sizeof(*grown));
+        }
+        state->dart_call_sites = grown;
+        state->dart_call_site_capacity = capacity;
+    }
+    state->dart_call_sites[state->dart_call_site_count++] =
+        (CBMDartCallSite){call_index, walk_active_lexical_scope_id(state), position, name};
+}
+
+/* Dart: the facts of the calls the walk just recorded for `node`
+ * (CBMCall.callee_not_bare, CBMCall.enclosing_class), and each bare call kept
+ * for its locally-bound flag. */
+static void dart_call_facts(CBMExtractCtx *ctx, TSNode node, WalkState *state, int first) {
+    bool bare = dart_bare_call(ctx, node, state);
+    uint16_t enclosing = dart_class_fact(ctx, state);
+    uint32_t position = bare ? ts_node_start_byte(ts_node_prev_named_sibling(node)) : 0;
+    for (int i = first; i < ctx->result->calls.count; i++) {
+        CBMCall *call = &ctx->result->calls.items[i];
+        call->callee_not_bare = !bare;
+        call->enclosing_class = enclosing;
+        if (bare && call->callee_name) {
+            dart_note_call_site(state, i, position, call->callee_name);
+        }
+    }
+}
+
 // Push scope markers for function, class, call, and import boundary nodes.
 static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                  WalkState *state, uint32_t depth,
@@ -3003,7 +3162,12 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                 state->os_type_map.count = 0;
                 state->os_type_map.class_base_count = 0;
             }
+        } else if (ctx->language == CBM_LANG_DART) {
+            dart_mark_undefined_class(state, depth, node); /* an unnamed extension */
         }
+    } else if (ctx->language == CBM_LANG_DART &&
+               strcmp(ts_node_type(node), "extension_type_declaration") == 0) {
+        dart_mark_undefined_class(state, depth, node);
     } else if (ctx->language == CBM_LANG_NIX && strcmp(ts_node_type(node), "binding") == 0 &&
                cbm_nix_binding_is_attrset_scope(node)) {
         /* Nix: a binding whose value is an attribute set is a named scope, exactly
@@ -3201,8 +3365,12 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
             handle_string_constants(ctx, node, &state);
             handle_objectscript_type_map(ctx, node, &state);
             handle_url_builders(ctx, node, &state);
+            int calls_before = ctx->result->calls.count;
             CBMInvocationDescriptor invocation =
                 tf_module ? (CBMInvocationDescriptor){0} : handle_calls(ctx, node, spec, &state);
+            if (ctx->language == CBM_LANG_DART && ctx->result->calls.count > calls_before) {
+                dart_call_facts(ctx, node, &state, calls_before);
+            }
             if (!tf_module) {
                 state.walk_depth = depth;
                 handle_usages(ctx, node, spec, &state);

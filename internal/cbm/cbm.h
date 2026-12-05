@@ -405,6 +405,10 @@ typedef struct {
 } CBMCallArg;
 
 #define CBM_MAX_CALL_ARGS 8
+/* CBMCall.enclosing_class beside 1 + a definition index (Dart only). */
+#define CBM_CALL_CLASS_UNKNOWN 0
+#define CBM_CALL_CLASS_UNDEFINED 0xFFFE
+#define CBM_CALL_CLASS_NONE 0xFFFF
 /* Swift trailing-closure capture bound (#2061): more than this on one call
  * marks the call truncated and the overload matcher fails closed. */
 #define CBM_MAX_TRAILING_CLOSURES 8
@@ -467,8 +471,11 @@ typedef struct {
                                      // C++ operator). Never fall back to textual resolution.
     bool callee_is_locally_bound;    // bare call foo() whose callee identifier is bound as a
                                      // parameter of an enclosing function, so it cannot be the
-                                     // module-level foo. Python only today. Read by the
-                                     // weak-local-binding guard. Default false.
+                                     // module-level foo. Python, and Dart: there set at the end
+                                     // of the walk when a local binding (a parameter, local,
+                                     // loop, pattern or catch variable, local function) hides
+                                     // the name at the call. Read by the weak-local-binding
+                                     // guard (Python only). Default false.
     bool receiver_is_amd_dependency; // JS/TS member call x.foo() whose receiver root x is a
                                      // parameter the factory of an enclosing AMD
                                      // define([...], fn) / require([...], fn) binds to a
@@ -493,6 +500,23 @@ typedef struct {
      * overload matcher then fails closed rather than guessing a partial set. */
     uint8_t trailing_closure_count;
     bool trailing_closure_truncated;
+    /* Dart only (false for every other language): the record's name is no
+     * callee written bare. Dart records a call for a selector that follows an
+     * identifier, and the call is bare only when that selector is the
+     * argument part (`helper()`, `helper<T>()`); after any other selector
+     * (`file.value`, `x[0]`, `x!`) the record names the receiver. A `new`
+     * expression, a call under a parse error and an identifier under a dot
+     * shorthand are no bare call either. Read by nothing yet. */
+    bool callee_not_bare;
+    /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
+     * class-like declaration around the call, recorded by the walk whatever
+     * node the call is later sourced to (a local function, a field
+     * initializer, a constructor body): 1 + the index of its definition in
+     * this file's defs, CBM_CALL_CLASS_NONE outside any, or
+     * CBM_CALL_CLASS_UNDEFINED inside one that has no definition (an unnamed
+     * extension, an extension type). CBM_CALL_CLASS_UNKNOWN means no fact,
+     * never "no class". Read by nothing yet. */
+    uint16_t enclosing_class;
     const char **trailing_closure_labels;
 } CBMCall;
 
