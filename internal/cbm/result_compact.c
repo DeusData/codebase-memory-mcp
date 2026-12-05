@@ -265,6 +265,7 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
     cr_list(c, &d->param_names);
     cr_list(c, &d->param_types);
     cr_counted_list(c, &d->signature_param_types, d->signature_param_count);
+    cr_str(c, &d->signature_param_marks);
     cr_list(c, &d->return_types);
     cr_str(c, &d->route_path);
     cr_str(c, &d->route_method);

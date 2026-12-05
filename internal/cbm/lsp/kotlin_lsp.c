@@ -926,6 +926,45 @@ static TSNode kt_find_return_type(TSNode func_node) {
     return null_node;
 }
 
+/* A registration's parameter shape from its marks (one per declared
+ * parameter, CBMDefinition.signature_param_marks; NULL: all plain): the
+ * parameters a call must pass, neither defaulted nor vararg, as min_params,
+ * and CBM_FUNC_FLAG_VARARG when one is a vararg. A list at the extractor's
+ * cap (it may have been cut) or marks that are not one per parameter leave
+ * the shape unknown: min_params -1, no flag. */
+static void kt_apply_param_marks(CBMRegisteredFunc *rf, const char *marks, int count) {
+    if (count >= CBM_KOTLIN_PARAM_CAP || (marks && (int)strlen(marks) != count)) {
+        rf->min_params = -1;
+        return;
+    }
+    int min = 0;
+    for (int i = 0; i < count; i++) {
+        char m = marks ? marks[i] : 'p';
+        if (m == 'v') {
+            rf->flags |= CBM_FUNC_FLAG_VARARG;
+        } else if (m != 'd') {
+            min++;
+        }
+    }
+    rf->min_params = min;
+}
+
+/* The same shape for a declaration of this file, read from its syntax tree
+ * the way the extractor stores it (cbm_kotlin_value_params). */
+static void kt_param_shape_from_ast(KotlinLSPContext *ctx, CBMRegisteredFunc *rf,
+                                    TSNode func_node) {
+    TSNode params = kt_field_named(func_node, "parameters");
+    if (ts_node_is_null(params)) {
+        params = kt_child_kind(func_node, "function_value_parameters");
+    }
+    char marks[CBM_KOTLIN_PARAM_CAP + 1];
+    int n = ts_node_is_null(params)
+                ? 0
+                : cbm_kotlin_value_params(params, ctx->source, NULL, marks, CBM_KOTLIN_PARAM_CAP);
+    marks[n] = '\0';
+    kt_apply_param_marks(rf, marks, n);
+}
+
 /* Materialize one positional type per explicit value parameter. Extension
  * receivers live outside function_value_parameters and are therefore excluded. */
 static const CBMType **kt_signature_param_types_from_ast(KotlinLSPContext *ctx, TSNode func_node) {
@@ -2655,7 +2694,7 @@ static void kt_register_class_members(KotlinLSPContext *ctx, const char *class_q
             rf.qualified_name = kt_join_dot(ctx->arena, class_qn, fname);
             rf.short_name = fname;
             rf.receiver_type = class_qn;
-            rf.min_params = 0;
+            kt_param_shape_from_ast(ctx, &rf, c);
             const CBMType **param_types = kt_signature_param_types_from_ast(ctx, c);
             const CBMType *return_type = NULL;
             /* Capture return type for chain tracking. */
@@ -2748,7 +2787,7 @@ static void kt_register_class_members(KotlinLSPContext *ctx, const char *class_q
             rf.qualified_name = kt_join_dot(ctx->arena, class_qn, "<init>");
             rf.short_name = "<init>";
             rf.receiver_type = class_qn;
-            rf.min_params = 0;
+            kt_param_shape_from_ast(ctx, &rf, c);
             rf.signature =
                 kt_build_func_sig_with_return(ctx, kt_signature_param_types_from_ast(ctx, c), NULL);
             cbm_registry_add_func((CBMTypeRegistry *)ctx->registry, rf);
@@ -2791,7 +2830,7 @@ static void kt_process_function_decl(KotlinLSPContext *ctx, TSNode node) {
 
     CBMRegisteredFunc rf = {0};
     rf.short_name = fname;
-    rf.min_params = 0;
+    kt_param_shape_from_ast(ctx, &rf, node);
 
     if (recv_text && *recv_text) {
         const char *recv_qn = kotlin_resolve_class_name(ctx, recv_text);
@@ -6481,6 +6520,11 @@ static void kt_register_cross_def(CBMTypeRegistry *reg, CBMArena *arena, const C
         rf.qualified_name = d->qualified_name;
         rf.short_name = d->short_name;
         rf.min_params = -1;
+        if (d->lang == CBM_LANG_KOTLIN) {
+            /* The stored marks: defaults and a vararg (a Java declaration's
+             * varargs are not marked; it keeps min_params unknown). */
+            kt_apply_param_marks(&rf, d->signature_param_marks, d->signature_param_count);
+        }
         /* receiver_type distinguishes a top-level fun (NULL) from a method
          * (set) — the sole-definer fallback only matches top-level funs. */
         rf.receiver_type = d->receiver_type;

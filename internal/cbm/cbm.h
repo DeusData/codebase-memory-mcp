@@ -239,6 +239,10 @@ typedef struct {
     const char **param_types;           // NULL-terminated array (NULL if none)
     const char **signature_param_types; // ordered internal signature types; "?" means unknown
     int signature_param_count;          // number of entries in signature_param_types
+    /* Kotlin: one mark per signature_param_types entry, 'p' a plain parameter,
+     * 'd' one with a default value, 'v' a vararg; NULL when every entry is
+     * plain (and for every other language). */
+    const char *signature_param_marks;
     const char **return_types;          // NULL-terminated array (NULL if none)
     const char *route_path;   // HTTP route path from decorator (e.g., "/api/users") or NULL
     const char *route_method; // HTTP method from decorator (e.g., "POST") or NULL
@@ -1378,6 +1382,19 @@ const char *cbm_test_definition_qn(CBMExtractCtx *ctx, TSNode function);
 bool cbm_test_definition_owners_match(const CBMFileResult *owners, const char *source,
                                       int source_len, bool cpp_mode, const char *module_qn);
 const char *cbm_test_definition_owner_qn(const CBMFileResult *owners, TSNode function);
+
+/* The most Kotlin parameters the extractor stores for one declaration (the
+ * signature lists' cap). A list of this length may have been cut: its shape
+ * (minimum count, vararg) is unknown to every reader. */
+#define CBM_KOTLIN_PARAM_CAP 31
+
+/* Kotlin value parameters of `params` (function_value_parameters, or a primary
+ * constructor's class_parameters): up to `cap` of them, each parameter's node
+ * into `nodes` (when non-NULL) and its mark into `marks` ('p' plain, 'd' with a
+ * default value, 'v' vararg; CBMDefinition.signature_param_marks). The
+ * modifiers and the default value's expression that tree-sitter-kotlin puts
+ * beside a parameter are no parameters. Returns the number of parameters. */
+int cbm_kotlin_value_params(TSNode params, const char *source, TSNode *nodes, char *marks, int cap);
 
 /* GoogleTest test-case macros (TEST, TEST_F, TEST_P, TYPED_TEST, TYPED_TEST_P)
  * parse as function definitions named by the bare macro. With the gtest preset

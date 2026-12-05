@@ -2626,6 +2626,7 @@ static void log_result_census(const char *tag, CBMFileResult **cache, int file_c
             for (int k = 0; k < def->signature_param_count; k++) {
                 str_def_lists += census_len(def->signature_param_types[k]) + sizeof(char *);
             }
+            str_def_lists += census_len(def->signature_param_marks);
             str_def_fp += def->fingerprint ? (size_t)def->fingerprint_k * sizeof(uint32_t) : 0;
             str_def_misc += census_len(def->route_path) + census_len(def->route_method) +
                             census_len(def->client_route_path) + census_len(def->impl_trait) +

@@ -6244,11 +6244,112 @@ static char *resolve_signature_param_type_text(CBMArena *a, TSNode param, const 
     return resolve_param_type_text(a, param, source, lang);
 }
 
+/* Whether a Kotlin modifier list holds `vararg` (a parameter_modifier child of
+ * that text). */
+static bool kotlin_modifiers_have_vararg(TSNode mods, const char *source) {
+    uint32_t mc = ts_node_named_child_count(mods);
+    for (uint32_t m = 0; m < mc; m++) {
+        TSNode mod = ts_node_named_child(mods, m);
+        uint32_t s = ts_node_start_byte(mod);
+        uint32_t e = ts_node_end_byte(mod);
+        if (strcmp(ts_node_type(mod), "parameter_modifier") == 0 && e - s == 6 &&
+            strncmp(source + s, "vararg", 6) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+int cbm_kotlin_value_params(TSNode params, const char *source, TSNode *nodes, char *marks,
+                            int cap) {
+    int n = 0;
+    bool vararg_next = false;
+    uint32_t nc = ts_node_is_null(params) ? 0 : ts_node_child_count(params);
+    for (uint32_t i = 0; i < nc && n < cap; i++) {
+        TSNode c = ts_node_child(params, i);
+        if (ts_node_is_null(c) || ts_node_is_extra(c)) {
+            continue;
+        }
+        const char *k = ts_node_type(c);
+        if (!ts_node_is_named(c)) {
+            if (strcmp(k, "=") == 0 && n > 0 && marks[n - 1] == 'p') {
+                marks[n - 1] = 'd';
+            }
+            continue;
+        }
+        if (strcmp(k, "parameter_modifiers") == 0) {
+            vararg_next = vararg_next || kotlin_modifiers_have_vararg(c, source);
+            continue;
+        }
+        if (strcmp(k, "parameter") != 0 && strcmp(k, "class_parameter") != 0) {
+            continue; /* a default value's expression, or anything else that is no parameter */
+        }
+        char mark = vararg_next ? 'v' : 'p';
+        vararg_next = false;
+        if (strcmp(k, "class_parameter") == 0) {
+            uint32_t pc = ts_node_child_count(c);
+            for (uint32_t j = 0; j < pc; j++) {
+                TSNode pj = ts_node_child(c, j);
+                const char *pk = ts_node_type(pj);
+                if (!ts_node_is_named(pj) && strcmp(pk, "=") == 0 && mark == 'p') {
+                    mark = 'd';
+                } else if ((strcmp(pk, "modifiers") == 0 ||
+                            strcmp(pk, "parameter_modifiers") == 0) &&
+                           kotlin_modifiers_have_vararg(pj, source)) {
+                    mark = 'v';
+                }
+            }
+        }
+        if (nodes) {
+            nodes[n] = c;
+        }
+        marks[n++] = mark;
+    }
+    return n;
+}
+
+/* Kotlin's stored parameter list (cbm_kotlin_value_params): one entry per
+ * parameter, its type as written; *out_marks stays NULL when every entry is
+ * plain. */
+static const char **extract_kotlin_signature_params(CBMArena *a, TSNode params, const char *source,
+                                                    int *out_count, const char **out_marks) {
+    TSNode nodes[MAX_PARAMS];
+    char marks[MAX_PARAMS];
+    int n = cbm_kotlin_value_params(params, source, nodes, marks, CBM_KOTLIN_PARAM_CAP);
+    if (n == 0) {
+        return NULL;
+    }
+    const char **result =
+        (const char **)cbm_arena_alloc(a, (size_t)(n + NULL_TERM) * sizeof(const char *));
+    if (!result) {
+        return NULL;
+    }
+    bool any_mark = false;
+    for (int i = 0; i < n; i++) {
+        char *type_text = resolve_signature_param_type_text(a, nodes[i], source, CBM_LANG_KOTLIN);
+        result[i] = type_text && type_text[0] ? type_text : signature_unknown_type;
+        any_mark = any_mark || marks[i] != 'p';
+    }
+    result[n] = NULL;
+    *out_count = n;
+    if (any_mark && out_marks) {
+        *out_marks = cbm_arena_strndup(a, marks, (size_t)n);
+    }
+    return result;
+}
+
 static const char **extract_signature_param_types(CBMArena *a, TSNode params, const char *source,
-                                                  CBMLanguage lang, bool method, int *out_count) {
+                                                  CBMLanguage lang, bool method, int *out_count,
+                                                  const char **out_marks) {
     *out_count = 0;
+    if (out_marks) {
+        *out_marks = NULL;
+    }
     if (ts_node_is_null(params)) {
         return NULL;
+    }
+    if (lang == CBM_LANG_KOTLIN) {
+        return extract_kotlin_signature_params(a, params, source, out_count, out_marks);
     }
 
     const char *types[MAX_PARAMS];
@@ -8694,8 +8795,9 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def.signature = cbm_node_text(a, params, ctx->source);
         def.param_names = extract_param_names(a, params, ctx->source, ctx->language);
         def.param_types = extract_param_types(a, params, ctx->source, ctx->language);
-        def.signature_param_types = extract_signature_param_types(
-            a, params, ctx->source, ctx->language, false, &def.signature_param_count);
+        def.signature_param_types =
+            extract_signature_param_types(a, params, ctx->source, ctx->language, false,
+                                          &def.signature_param_count, &def.signature_param_marks);
     }
 
     // Return type — use func_node (inner function for templates)
@@ -11309,8 +11411,9 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
     if (!ts_node_is_null(params)) {
         def.signature = cbm_node_text(a, params, ctx->source);
         def.param_types = extract_param_types(a, params, ctx->source, ctx->language);
-        def.signature_param_types = extract_signature_param_types(
-            a, params, ctx->source, ctx->language, true, &def.signature_param_count);
+        def.signature_param_types =
+            extract_signature_param_types(a, params, ctx->source, ctx->language, true,
+                                          &def.signature_param_count, &def.signature_param_marks);
     }
 
     // Return type (same fields as extract_func_def)
@@ -11775,7 +11878,8 @@ static void extract_rust_impl(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec
             def.signature = cbm_node_text(a, params, ctx->source);
             def.param_types = extract_param_types(a, params, ctx->source, ctx->language);
             def.signature_param_types = extract_signature_param_types(
-                a, params, ctx->source, ctx->language, true, &def.signature_param_count);
+                a, params, ctx->source, ctx->language, true, &def.signature_param_count,
+                &def.signature_param_marks);
         }
 
         // Return type, as extract_func_def reads it for a free `fn`.

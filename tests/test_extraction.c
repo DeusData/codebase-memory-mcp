@@ -1190,6 +1190,59 @@ TEST(kotlin_parameter_types) {
     PASS();
 }
 
+/* A parameter's modifiers (`vararg`, an annotation) and its default value,
+ * which tree-sitter-kotlin puts beside the parameter, are no parameters: one
+ * stored entry per parameter, and the marks name the defaulted ('d') and the
+ * vararg ('v') positions (NULL when every one is plain). A method and a
+ * top-level function, which the extractor reads on two paths. */
+static const char KT_PARAM_MARKS[] =
+    "package rt\n\n"
+    "class Marks {\n"
+    "    fun plain(x: Int, s: String) {}\n"
+    "    fun defaulted(x: Int, y: Int = 0) {}\n"
+    "    fun spread(vararg xs: Int) {}\n"
+    "    fun annotated(@Suppress(\"x\") x: Int, y: Int) {}\n"
+    "}\n\n"
+    "fun topDefault(a: String, b: Boolean = false) {}\n";
+
+static int kt_expect_params(const CBMFileResult *r, const char *name, int count,
+                            const char *const *types, const char *marks) {
+    const CBMDefinition *d = kt_def_named(r, name);
+    int ok = d && d->signature_param_count == count && d->signature_param_types;
+    for (int i = 0; ok && i < count; i++) {
+        ok = d->signature_param_types[i] && strcmp(d->signature_param_types[i], types[i]) == 0;
+    }
+    ok = ok && (marks ? d->signature_param_marks &&
+                            strcmp(d->signature_param_marks, marks) == 0
+                      : d->signature_param_marks == NULL);
+    if (!ok) {
+        printf("\n  %s: %d entries:", name, d ? d->signature_param_count : -1);
+        for (int i = 0; d && d->signature_param_types && i < d->signature_param_count; i++) {
+            printf(" %s", d->signature_param_types[i] ? d->signature_param_types[i] : "(null)");
+        }
+        printf(" marks %s\n", d && d->signature_param_marks ? d->signature_param_marks : "(none)");
+    }
+    return ok;
+}
+
+TEST(kotlin_parameter_marks) {
+    CBMFileResult *r = extract(KT_PARAM_MARKS, CBM_LANG_KOTLIN, "t", "rt/Marks.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const int_string[] = {"Int", "String"};
+    static const char *const int_int[] = {"Int", "Int"};
+    static const char *const one_int[] = {"Int"};
+    static const char *const string_boolean[] = {"String", "Boolean"};
+    int ok = kt_expect_params(r, "plain", 2, int_string, NULL);
+    ok &= kt_expect_params(r, "defaulted", 2, int_int, "pd");
+    ok &= kt_expect_params(r, "spread", 1, one_int, "v");
+    ok &= kt_expect_params(r, "annotated", 2, int_int, NULL);
+    ok &= kt_expect_params(r, "topDefault", 2, string_boolean, "pd");
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* kotlinc 2.2.20 (javap): `public final class rt.Sub extends a.b.Base
  * implements rt.Outer$Inner, rt.Iface<java.lang.String>`. A supertype keeps
  * every segment as written, its type arguments stripped (the first segment
@@ -17685,6 +17738,7 @@ SUITE(extraction) {
     RUN_TEST(java_qualified_type_list_bases);
     RUN_TEST(kotlin_declared_return_types);
     RUN_TEST(kotlin_parameter_types);
+    RUN_TEST(kotlin_parameter_marks);
     RUN_TEST(kotlin_qualified_supertypes);
     RUN_TEST(kotlin_type_parameters);
     RUN_TEST(python_class_base_extracted_bare);

@@ -899,6 +899,135 @@ static int kts_signature_through_pipeline(int filler) {
     return ok;
 }
 
+/* A defaulted, a vararg and a plain method through the pipeline: the stored
+ * row holds one entry per parameter with the marks ("spm"), and the cross
+ * registrar takes min_params and the vararg flag from them. */
+static const KtsFile KTS_MARK_FILES[] = {
+    {"src/main/kotlin/om/Marks.kt",
+     "package om\n"
+     "\n"
+     "open class Marks {\n"
+     "    open fun defaulted(x: Int, y: Int = 0): Int = x + y\n"
+     "\n"
+     "    open fun spread(vararg xs: Int): Int = xs.size\n"
+     "\n"
+     "    open fun plain(x: Int, s: String): Int = x\n"
+     "\n"
+     "    open fun wide(p0: Int, p1: Int, p2: Int, p3: Int, p4: Int, p5: Int, p6: Int, p7: Int,\n"
+     "        p8: Int, p9: Int, p10: Int, p11: Int, p12: Int, p13: Int, p14: Int, p15: Int,\n"
+     "        p16: Int, p17: Int, p18: Int, p19: Int, p20: Int, p21: Int, p22: Int, p23: Int,\n"
+     "        p24: Int, p25: Int, p26: Int, p27: Int, p28: Int, p29: Int, p30: Int,\n"
+     "        p31: Int = 0): Int = p0\n"
+     "}\n"},
+};
+
+static int kts_mark_one(const CBMLSPDef *defs, int count, CBMTypeRegistry *reg, const char *name,
+                        int want_count, const char *want_marks, int want_min, bool want_vararg) {
+    const CBMLSPDef *d = NULL;
+    for (int i = 0; i < count; i++) {
+        if (defs[i].short_name && strcmp(defs[i].short_name, name) == 0) {
+            d = &defs[i];
+        }
+    }
+    const CBMRegisteredFunc *f = d ? cbm_registry_lookup_func(reg, d->qualified_name) : NULL;
+    bool marks_ok = want_marks ? d && d->signature_param_marks &&
+                                     strcmp(d->signature_param_marks, want_marks) == 0
+                               : d && !d->signature_param_marks;
+    if (d && f && d->signature_param_count == want_count && marks_ok &&
+        f->min_params == want_min && ((f->flags & CBM_FUNC_FLAG_VARARG) != 0) == want_vararg) {
+        return 1;
+    }
+    printf("\n  %s: stored %d entries, marks %s; registered min %d, vararg %d\n", name,
+           d ? d->signature_param_count : -1,
+           d && d->signature_param_marks ? d->signature_param_marks : "(none)",
+           f ? f->min_params : -2, f ? (f->flags & CBM_FUNC_FLAG_VARARG) != 0 : -1);
+    return 0;
+}
+
+static int kts_marks_through_pipeline(int filler) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_ktmk_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof(KTS_MARK_FILES) / sizeof(KTS_MARK_FILES[0]); i++) {
+        th_write_file(TH_PATH(tmp, KTS_MARK_FILES[i].path), KTS_MARK_FILES[i].text);
+    }
+    for (int i = 0; i < filler; i++) {
+        char rel[128];
+        char body[160];
+        snprintf(rel, sizeof(rel), "src/main/kotlin/fill/Fill%d.kt", i);
+        snprintf(body, sizeof(body), "package fill\n\nclass Fill%d {\n    fun v%d(): Int = %d\n}\n",
+                 i, i, i);
+        th_write_file(TH_PATH(tmp, rel), body);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ktmk.db", tmp);
+    char *json = NULL;
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    if (p && cbm_pipeline_run(p) == 0) {
+        sqlite3 *db = NULL;
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+            sqlite3_prepare_v2(db, "SELECT defs_json FROM lsp_surface WHERE rel_path = ?1", -1, &st,
+                               NULL) == SQLITE_OK &&
+            sqlite3_bind_text(st, 1, "src/main/kotlin/om/Marks.kt", -1, SQLITE_STATIC) ==
+                SQLITE_OK &&
+            sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
+            json = strdup((const char *)sqlite3_column_text(st, 0));
+        }
+        sqlite3_finalize(st);
+        sqlite3_close(db);
+    }
+    cbm_pipeline_free(p);
+    int ok = 0;
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMLSPDef *defs = NULL;
+    int count = json ? cbm_lsp_surface_defs_from_json(&arena, json, &defs) : -1;
+    if (count <= 0) {
+        printf("\n  marks: no stored surface row\n");
+    } else {
+        CBMTypeRegistry reg;
+        cbm_registry_init(&reg, &arena);
+        cbm_kotlin_register_lsp_defs(&arena, &reg, defs, count, NULL);
+        ok = kts_mark_one(defs, count, &reg, "defaulted", 2, "pd", 1, false);
+        ok &= kts_mark_one(defs, count, &reg, "spread", 1, "v", 0, true);
+        ok &= kts_mark_one(defs, count, &reg, "plain", 2, NULL, 2, false);
+        /* 32 parameters, the last defaulted: the stored list stops at the
+         * cap, so its shape is unknown (not "31, all required"). */
+        ok &= kts_mark_one(defs, count, &reg, "wide", CBM_KOTLIN_PARAM_CAP, NULL, -1, false);
+        /* The same row damaged, the defaulted method's marks cut to one for
+         * its two entries: read as stored, its shape is unknown (not "both
+         * required"). */
+        static const char good[] = "\"spm\":\"pd\"";
+        static const char cut[] = "\"spm\":\"p\"";
+        const char *hit = strstr(json, good);
+        char *bad = hit ? malloc(strlen(json) + 1) : NULL;
+        if (bad) {
+            size_t pre = (size_t)(hit - json);
+            size_t rest = strlen(hit + sizeof(good) - 1);
+            memcpy(bad, json, pre);
+            memcpy(bad + pre, cut, sizeof(cut) - 1);
+            memcpy(bad + pre + sizeof(cut) - 1, hit + sizeof(good) - 1, rest + 1);
+            CBMLSPDef *bdefs = NULL;
+            int bcount = cbm_lsp_surface_defs_from_json(&arena, bad, &bdefs);
+            CBMTypeRegistry breg;
+            cbm_registry_init(&breg, &arena);
+            cbm_kotlin_register_lsp_defs(&arena, &breg, bdefs, bcount, NULL);
+            ok &= kts_mark_one(bdefs, bcount, &breg, "defaulted", 2, "p", -1, false);
+            free(bad);
+        } else {
+            printf("\n  marks: no \"pd\" in the stored row to damage\n");
+            ok = 0;
+        }
+    }
+    cbm_arena_destroy(&arena);
+    free(json);
+    th_rmtree(tmp);
+    return ok;
+}
+
 /* ── Properties of one owner from several files ──────────────────────── */
 
 /* Index `files` plus `filler` small files into *ix (as kts_index). */
@@ -1014,6 +1143,17 @@ TEST(kotlin_type_scope_ordered_signature_parallel) {
     ASSERT_TRUE(kts_signature_through_pipeline(60));
     PASS();
 }
+
+TEST(kotlin_type_scope_parameter_marks_sequential) {
+    ASSERT_TRUE(kts_marks_through_pipeline(0));
+    PASS();
+}
+
+TEST(kotlin_type_scope_parameter_marks_parallel) {
+    ASSERT_TRUE(kts_marks_through_pipeline(60));
+    PASS();
+}
+
 
 /* ── Shape 20, on a fixture of its own ───────────────────────────────────
  * kotlinc 2.2.20 decided it: the Kotlin files compiled with a main and ran,
@@ -2908,6 +3048,8 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_import_first_parallel);
     RUN_TEST(kotlin_type_scope_ordered_signature_sequential);
     RUN_TEST(kotlin_type_scope_ordered_signature_parallel);
+    RUN_TEST(kotlin_type_scope_parameter_marks_sequential);
+    RUN_TEST(kotlin_type_scope_parameter_marks_parallel);
     RUN_TEST(kotlin_type_scope_owner_properties_sequential);
     RUN_TEST(kotlin_type_scope_owner_properties_parallel);
     RUN_TEST(kotlin_type_scope_jvm_packages_only_sequential);

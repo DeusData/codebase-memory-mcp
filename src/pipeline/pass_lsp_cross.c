@@ -1803,6 +1803,9 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
             dst->signature_param_count = src->signature_param_count;
         }
     }
+    dst->signature_param_marks = dst->signature_param_types && src->signature_param_marks
+                                     ? cbm_arena_strdup(arena, src->signature_param_marks)
+                                     : NULL;
     if (lang == CBM_LANG_GO && facts && facts->type_params) {
         /* A type parameter is never the package's type of its name: the
          * registrars see `any` for it (pxc_go_mask_type_params). */

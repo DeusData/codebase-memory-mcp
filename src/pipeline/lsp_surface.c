@@ -870,6 +870,11 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "fd", d->field_defs);
         add_str_or_null(doc, o, "mn", d->method_names_str);
         add_str_array_or_null(doc, o, "spt", d->signature_param_types, d->signature_param_count);
+        /* Kotlin's parameter marks, only where a definition has one: every
+         * other row stays as before. */
+        if (d->signature_param_marks) {
+            yyjson_mut_obj_add_str(doc, o, "spm", d->signature_param_marks);
+        }
         yyjson_mut_obj_add_bool(doc, o, "ii", d->is_interface);
         yyjson_mut_obj_add_int(doc, o, "lg", (int)d->lang);
         add_str_or_null(doc, o, "ns", d->namespace_name);
@@ -1291,6 +1296,9 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->method_names_str = arena_str_or_null(arena, yyjson_obj_get(o, "mn"));
         d->signature_param_types =
             arena_str_array(arena, yyjson_obj_get(o, "spt"), false, &d->signature_param_count);
+        /* Read as stored: marks that are not one per entry leave the shape
+         * unknown to the registrar (kotlin_lsp.c kt_apply_param_marks). */
+        d->signature_param_marks = arena_str_or_null(arena, yyjson_obj_get(o, "spm"));
         d->is_interface = yyjson_get_bool(yyjson_obj_get(o, "ii"));
         d->lang = (CBMLanguage)yyjson_get_int(yyjson_obj_get(o, "lg"));
         d->namespace_name = arena_str_or_null(arena, yyjson_obj_get(o, "ns"));
