@@ -178,6 +178,18 @@ typedef struct KotlinLSPContext {
      * (a CBMHashTable; at most one entry per name the file looks up),
      * freed when its run ends. */
     void *unique_memo;
+    /* The file's own run only (NULL on a cross run): the classes and named
+     * objects this file's overlay registers, each keyed by the QN the overlay
+     * holds it under, with the graph's QN (a CBMHashTable;
+     * kt_own_graph_record). The run looks a class up under the overlay's QN;
+     * what it emits for one of them, or a method of one, is a name the call
+     * join compares as its target (kt_own_graph_qn). Freed when its run ends. */
+    void *own_classes;
+    /* The file's own run only: the QNs of the file's definitions as the
+     * extractor minted them, the graph's QNs (a CBMHashTable, keys borrowed
+     * from the file's result). A mapped answer is emitted only when it is one
+     * of them, so the run never spells a node the graph does not hold. */
+    void *own_graph_defs;
 } KotlinLSPContext;
 
 /* Initialize a KotlinLSPContext for processing one file. */

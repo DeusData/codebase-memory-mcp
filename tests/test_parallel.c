@@ -3626,22 +3626,26 @@ TEST(parallel_kotlin_nonbinary_operator_carriers_reach_graph) {
                                           "app/Main.kt", 0, NULL, NULL);
     ASSERT_NOT_NULL(raw);
     ASSERT_FALSE(raw->has_error || raw->parse_incomplete);
+    /* The file's own run names a method of a class the file declares by the
+     * graph's QN: the file module, then Class.method. */
+#define KT_NONBINARY_MODULE "cbm_kt_nonbinary_operators.app.Main"
     kotlin_implicit_probe_t unary = probe_kotlin_implicit_site(
-        raw, "negate", "unaryMinus", "app.UnaryBox.unaryMinus", "lsp_kt_operator");
+        raw, "negate", "unaryMinus", KT_NONBINARY_MODULE ".UnaryBox.unaryMinus", "lsp_kt_operator");
     kotlin_implicit_probe_t contains = probe_kotlin_implicit_site(
-        raw, "hasValue", "contains", "app.Bag.contains", "lsp_kt_operator");
+        raw, "hasValue", "contains", KT_NONBINARY_MODULE ".Bag.contains", "lsp_kt_operator");
     kotlin_implicit_probe_t not_contains = probe_kotlin_implicit_site(
-        raw, "lacksValue", "contains", "app.Bag.contains", "lsp_kt_operator");
+        raw, "lacksValue", "contains", KT_NONBINARY_MODULE ".Bag.contains", "lsp_kt_operator");
     kotlin_implicit_probe_t index =
-        probe_kotlin_implicit_site(raw, "lookup", "get", "app.Slots.get", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "lookup", "get", KT_NONBINARY_MODULE ".Slots.get", "lsp_kt_operator");
     kotlin_implicit_probe_t increment =
-        probe_kotlin_implicit_site(raw, "increment", "inc", "app.Counter.inc", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "increment", "inc", KT_NONBINARY_MODULE ".Counter.inc", "lsp_kt_operator");
     kotlin_implicit_probe_t decrement =
-        probe_kotlin_implicit_site(raw, "decrement", "dec", "app.Counter.dec", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "decrement", "dec", KT_NONBINARY_MODULE ".Counter.dec", "lsp_kt_operator");
     kotlin_implicit_probe_t is_negative =
-        probe_kotlin_implicit_site(raw, "isBag", "contains", "app.Bag.contains", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "isBag", "contains", KT_NONBINARY_MODULE ".Bag.contains", "lsp_kt_operator");
     kotlin_implicit_probe_t assignment_negative =
-        probe_kotlin_implicit_site(raw, "assign", "get", "app.Slots.get", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "assign", "get", KT_NONBINARY_MODULE ".Slots.get", "lsp_kt_operator");
+#undef KT_NONBINARY_MODULE
     cbm_free_result(raw);
 
     char tmpdir[256];

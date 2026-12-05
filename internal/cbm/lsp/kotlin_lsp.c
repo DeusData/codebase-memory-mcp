@@ -148,6 +148,7 @@ static void kt_bind_function_params(KotlinLSPContext *ctx, TSNode func_node);
 static const char *kt_type_qn_of(const CBMType *t);
 static char *kt_join_dot(CBMArena *a, const char *prefix, const char *name);
 static const char *kt_short(const char *qn);
+static const char *kt_own_graph_qn(KotlinLSPContext *ctx, const char *callee_qn);
 static char *kt_node_text(KotlinLSPContext *ctx, TSNode node);
 static TSNode kt_child_kind(TSNode parent, const char *kind);
 static TSNode kt_child_kind_named(TSNode parent, const char *kind);
@@ -484,6 +485,11 @@ static void kt_emit_resolved_kind(KotlinLSPContext *ctx, const char *callee_qn,
             strategy = "lsp_kt_any";
             confidence = confidence < KT_CONF_PARTIAL ? confidence : KT_CONF_PARTIAL;
         }
+    }
+    /* The file's own run names its own declarations by the graph's QN. */
+    const char *graph_qn = kt_own_graph_qn(ctx, callee_qn);
+    if (graph_qn) {
+        callee_qn = graph_qn;
     }
     if (ctx->debug) {
         fprintf(stderr, "[kotlin_lsp] EMIT %s -> %s [%s %.2f] (resolved_calls=%p enc=%s)\n",
@@ -1301,28 +1307,115 @@ static const CBMRegisteredType *kt_own_type(const KotlinLSPContext *ctx, const c
     return t && !t->origin_module ? t : NULL;
 }
 
-/* The answer for a classifier this file declares (`name` in some class): the
- * QN the same-package step answers for it, `<package>.<name>` (`<name>` in
- * the default package), the one its members are registered under on the
- * file's own run and on the cross run alike. Its nested QN names the right
- * class but no member: the file's own run registers the nested class there
- * without them, so a call on it got no answer. */
-static const char *kt_own_classifier_answer(KotlinLSPContext *ctx, const char *name) {
-    if (ctx->package_qn && ctx->package_qn[0]) {
-        return kt_join_dot(ctx->arena, ctx->package_qn, name);
+/* The answer for the classifier this file declares at `qn` (`name` in some
+ * class): the QN the run's own registry holds it under, since each run looks
+ * a class up in its own names. The file's own run registers its classes in
+ * its overlay at their nested QN, members included: `qn`. A cross run holds
+ * them at `<package>.<name>` where its registry has that key, else at `qn`.
+ * The two runs' rows for one call meet in the call join, which compares
+ * targets, not spellings: the own run emits the graph's QN for what it
+ * answers here (kt_own_graph_qn). */
+static const char *kt_own_classifier_answer(KotlinLSPContext *ctx, const char *qn,
+                                            const char *name) {
+    if (!ctx->cross_run) {
+        return qn;
     }
-    return cbm_arena_strdup(ctx->arena, name);
+    if (ctx->package_qn && ctx->package_qn[0]) {
+        char *flat = kt_join_dot(ctx->arena, ctx->package_qn, name);
+        if (flat && cbm_registry_lookup_type(ctx->registry, flat)) {
+            return flat;
+        }
+    }
+    return qn;
+}
+
+/* The file's own run: record that the overlay holds a class or named object
+ * of this file at `qn`, whose graph QN is the file module followed by
+ * `short_name` (the extractor names a Kotlin nested class flat under the
+ * file module). */
+static void kt_own_graph_record(KotlinLSPContext *ctx, const char *qn, const char *short_name) {
+    if (ctx->cross_run || !qn || !short_name || !short_name[0] || !ctx->module_qn ||
+        !ctx->module_qn[0]) {
+        return;
+    }
+    if (!ctx->own_classes) {
+        ctx->own_classes = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 32);
+        if (!ctx->own_classes) {
+            return;
+        }
+    }
+    char *graph = kt_join_dot(ctx->arena, ctx->module_qn, short_name);
+    char *key = cbm_arena_strdup(ctx->arena, qn);
+    if (graph && key) {
+        cbm_ht_set((CBMHashTable *)ctx->own_classes, key, graph);
+    }
+}
+
+/* The key every registry holds a class of this file under, `<package>.<name>`
+ * (`<name>` in the default package): its QN on the cross run, and the
+ * overlay's for a top-level class. */
+static const char *kt_registry_form(KotlinLSPContext *ctx, const char *class_qn) {
+    const char *name = kt_short(class_qn);
+    return ctx->package_qn && ctx->package_qn[0] ? kt_join_dot(ctx->arena, ctx->package_qn, name)
+                                                 : cbm_arena_strdup(ctx->arena, name);
+}
+
+/* What the file's own run emits for an answer `callee_qn` that names one of
+ * its own declarations, so that the call join (lsp_resolve.h
+ * cbm_pipeline_invocation_targets_equal) takes it and a cross run's row for
+ * the same call as one target. The join takes two rows as one when their
+ * strings are equal, or when one names a node exactly and the other reaches
+ * that node through its Class.method tail, a step that admits functions and
+ * methods only; two rows that both reach a node only through the tail are two
+ * claims, and the call loses its answer. So:
+ *   - a method of a class or named object the overlay recorded: the graph's
+ *     QN, the node exactly (only a QN one of the file's definitions carries,
+ *     own_graph_defs); its Class.method tail is the cross run's row's too;
+ *   - a row that names such a class (a constructor call), or its constructor:
+ *     the key both runs' registries share, `<package>.<name>`, since rows that
+ *     name a class compare by their spelling only.
+ * A top-level function keeps `<package>.<name>`, as both runs spell it: its
+ * graph QN ends with the file's name and its own, a tail the cross run's row
+ * does not share, so an exact row there would be a second claim.
+ * NULL for every other answer, and on a cross run: the QN stands as it is. */
+static const char *kt_own_graph_qn(KotlinLSPContext *ctx, const char *callee_qn) {
+    CBMHashTable *classes = (CBMHashTable *)ctx->own_classes;
+    CBMHashTable *defs = (CBMHashTable *)ctx->own_graph_defs;
+    if (ctx->cross_run || !classes || !defs || !callee_qn) {
+        return NULL;
+    }
+    if (cbm_ht_get(classes, callee_qn)) {
+        return kt_registry_form(ctx, callee_qn);
+    }
+    const char *dot = strrchr(callee_qn, '.');
+    if (!dot || dot == callee_qn || !dot[1]) {
+        return NULL;
+    }
+    char *owner = cbm_arena_strndup(ctx->arena, callee_qn, (size_t)(dot - callee_qn));
+    const char *cls = owner ? (const char *)cbm_ht_get(classes, owner) : NULL;
+    if (!cls) {
+        return NULL;
+    }
+    const char *member = dot + 1;
+    if (strcmp(member, kt_short(owner)) == 0) {
+        /* A constructor (the overlay registers a secondary one as `<init>`). */
+        return kt_join_dot(ctx->arena, kt_registry_form(ctx, owner), member);
+    }
+    if (!cbm_registry_lookup_method(ctx->registry, owner, member)) {
+        return NULL;
+    }
+    char *mapped = kt_join_dot(ctx->arena, cls, member);
+    return mapped && cbm_ht_get(defs, mapped) ? mapped : NULL;
 }
 
 /* The answer for a member type the walk found: a type this file declares
- * (no origin module, in the file's package) takes the QN the same-package
- * step returns for it (kt_own_classifier_answer), any other its registered
- * QN. */
+ * (no origin module, in the file's package) takes the QN this run holds it
+ * under (kt_own_classifier_answer), any other its registered QN. */
 static const char *kt_member_answer(KotlinLSPContext *ctx, const char *qn, const char *name) {
     size_t pkg_len = ctx->package_qn ? strlen(ctx->package_qn) : 0;
     bool in_package =
         pkg_len == 0 || (strncmp(qn, ctx->package_qn, pkg_len) == 0 && qn[pkg_len] == '.');
-    return in_package && kt_own_type(ctx, qn) ? kt_own_classifier_answer(ctx, name) : qn;
+    return in_package && kt_own_type(ctx, qn) ? kt_own_classifier_answer(ctx, qn, name) : qn;
 }
 
 /* The classifier `name` that a class of this file around the use declares or
@@ -1355,7 +1448,7 @@ static const char *kt_enclosing_classifier(KotlinLSPContext *ctx, const char *na
         CBM_LSP_WORK(1);
         char *qn = cbm_arena_sprintf(ctx->arena, "%.*s.%s", (int)len, cls, name);
         if (kt_own_type(ctx, qn)) {
-            return kt_own_classifier_answer(ctx, name);
+            return kt_own_classifier_answer(ctx, qn, name);
         }
         char *level = cbm_arena_strndup(ctx->arena, cls, len);
         bool unnamed = false;
@@ -2352,6 +2445,7 @@ static void kt_process_class_decl(KotlinLSPContext *ctx, TSNode node) {
     }
 
     cbm_registry_add_type((CBMTypeRegistry *)ctx->registry, rt);
+    kt_own_graph_record(ctx, class_qn, kt_short(class_qn));
 
     /* Recurse into body for nested types and members */
     TSNode body = kt_child_kind(node, "class_body");
@@ -2437,6 +2531,9 @@ static void kt_process_object_decl(KotlinLSPContext *ctx, TSNode node, bool is_c
 
     rt.is_object = true; /* object / companion object → static-like member calls */
     cbm_registry_add_type((CBMTypeRegistry *)ctx->registry, rt);
+    if (!is_companion) {
+        kt_own_graph_record(ctx, obj_qn, kt_short(obj_qn));
+    }
 
     /* Recurse into body */
     TSNode body = kt_child_kind(node, "class_body");
@@ -6065,10 +6162,22 @@ void cbm_run_kotlin_lsp(CBMArena *arena, CBMFileResult *result, const char *sour
     cbm_arena_init_lazy(&index_arena, KT_INDEX_ARENA_BLOCK);
     ctx.overlay_index_arena = &index_arena;
     registry.tail_arena = &index_arena;
+    /* The graph's QNs of this file's definitions (kt_own_graph_qn). */
+    CBMHashTable *own_defs =
+        cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, (uint32_t)result->defs.count + 1);
+    for (int i = 0; own_defs && i < result->defs.count; i++) {
+        const char *def_qn = result->defs.items[i].qualified_name;
+        if (def_qn) {
+            cbm_ht_set(own_defs, def_qn, (void *)def_qn);
+        }
+    }
+    ctx.own_graph_defs = own_defs;
 
     kotlin_lsp_process_file(&ctx, use_root);
     cbm_jvm_member_walk_done(&ctx.member_walk);
     cbm_ht_free((CBMHashTable *)ctx.unique_memo); /* NULL-safe */
+    cbm_ht_free((CBMHashTable *)ctx.own_classes); /* NULL-safe */
+    cbm_ht_free(own_defs);                        /* NULL-safe */
     cbm_arena_destroy(&index_arena);
 
     /* Inject kotlin.Any universal-method nodes (toString/equals/hashCode) so the

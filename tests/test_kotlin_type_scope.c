@@ -1163,7 +1163,11 @@ static const KtsFile KTS_FLAT_FILES[] = {
      "    }\n"
      "\n"
      "    fun inner22(x: X22): String = x.ping22()\n"
-     "}\n"},
+     "\n"
+     "    fun nestedInCtor22(): String = X22().ping22()\n"
+     "}\n"
+     "\n"
+     "fun topSameFileCtor22(): String = X22().ping22()\n"},
     {"src/main/kotlin/u22/Use22.kt",
      "package u22\n"
      "\n"
@@ -1223,6 +1227,38 @@ static int kts_flat_run(int filler, KtsCheck check) {
  * this change is reverted for a red check here: the test pins an abstention
  * that the shared key p22.X22 forces (the engine's answer cannot tell the
  * two classes apart, so none is drawn), not a rule this change adds. */
+/* Every engine CALLS edge of the twin fixture, whatever its callee: a caller
+ * on the nested side (its name begins with "nested", or inner22) reaches no
+ * node of the top-level X22, a caller on the top-level side (its name begins
+ * with "top") none of the nested one. */
+static int kts_expect_no_twin_crossing(KtsIndex *ix) {
+    const char *sql = "SELECT s.name, t.qualified_name, json_extract(e.properties,'$.strategy') "
+                      "FROM edges e JOIN nodes s ON s.id = e.source_id "
+                      "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'CALLS'";
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(ix->db, sql, -1, &st, NULL) != SQLITE_OK) {
+        return 0;
+    }
+    int ok = 1;
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *caller = (const char *)sqlite3_column_text(st, 0);
+        const char *target = (const char *)sqlite3_column_text(st, 1);
+        const char *strategy = (const char *)sqlite3_column_text(st, 2);
+        if (!caller || !target || !strategy || strncmp(strategy, "lsp_", 4) != 0) {
+            continue;
+        }
+        bool nested_side = strncmp(caller, "nested", 6) == 0 || strcmp(caller, "inner22") == 0;
+        bool top_side = strncmp(caller, "top", 3) == 0;
+        if ((nested_side && strstr(target, "p22.X22.X22")) ||
+            (top_side && strstr(target, "p22.Outer22.X22"))) {
+            printf("\n  twins: engine edge %s -> %s [%s] crosses", caller, target, strategy);
+            ok = 0;
+        }
+    }
+    sqlite3_finalize(st);
+    return ok;
+}
+
 static int kts_check_flattened_twins(KtsIndex *ix) {
     static const char *const nested[] = {"nestedParam22", "nestedProp22", "nestedLocal22",
                                          "nestedCtor22", "inner22"};
@@ -1246,12 +1282,25 @@ static int kts_check_flattened_twins(KtsIndex *ix) {
     ok &= kts_expect_no_engine_to(ix, "topLocal22", "X22", "p22.Outer22.X22");
     ok &= kts_expect_no_engine_to(ix, "nestedCtor22", "X22", "p22.X22.X22");
     ok &= kts_expect_no_engine_to(ix, "nestedLocal22", "X22", "p22.X22.X22");
+    /* A constructor call of each twin in the file that declares the nested
+     * one (kotlinc 2.2.20): inside Outer22 `X22()` is the nested class, at
+     * the file's top level the top-level one. */
+    ok &= kts_expect_no_engine_to(ix, "nestedInCtor22", "X22", "p22.X22.X22");
+    ok &= kts_expect_no_engine_to(ix, "nestedInCtor22", "ping22", "p22.X22.X22.");
+    ok &= kts_expect_no_engine_to(ix, "topSameFileCtor22", "X22", "p22.Outer22.X22");
+    ok &= kts_expect_no_engine_to(ix, "topSameFileCtor22", "ping22", "p22.Outer22.X22.");
+    ok &= kts_expect_no_twin_crossing(ix);
     static const char *const all[][2] = {
-        {"nestedParam22", "ping22"}, {"nestedProp22", "ping22"}, {"nestedLocal22", "ping22"},
-        {"nestedCtor22", "ping22"},  {"inner22", "ping22"},      {"topParam22", "ping22"},
-        {"topProp22", "ping22"},     {"topLocal22", "ping22"},   {"topCtor22", "ping22"},
-        {"nestedOnly22", "only22"},  {"topOnly22", "only22"},    {"topCtor22", "X22"},
-        {"topLocal22", "X22"},       {"nestedCtor22", "X22"},    {"nestedLocal22", "X22"}};
+        {"nestedParam22", "ping22"},     {"nestedProp22", "ping22"},
+        {"nestedLocal22", "ping22"},     {"nestedCtor22", "ping22"},
+        {"inner22", "ping22"},           {"topParam22", "ping22"},
+        {"topProp22", "ping22"},         {"topLocal22", "ping22"},
+        {"topCtor22", "ping22"},         {"nestedOnly22", "only22"},
+        {"topOnly22", "only22"},         {"topCtor22", "X22"},
+        {"topLocal22", "X22"},           {"nestedCtor22", "X22"},
+        {"nestedLocal22", "X22"},        {"nestedInCtor22", "X22"},
+        {"nestedInCtor22", "ping22"},    {"topSameFileCtor22", "X22"},
+        {"topSameFileCtor22", "ping22"}};
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) {
         char got[4096];
         int n = kts_targets(ix, all[i][0], all[i][1], got, sizeof(got));
@@ -1510,11 +1559,11 @@ static int kts_check_nested_import(KtsIndex *ix) {
 
 KTS_FILES_ROUTES(nested_import_inside_outside, KTS_NESTED_IMPORT_FILES, kts_check_nested_import)
 
-/* The same file on its own run (the extractor's, no cross registry), which
- * the cross run's answers are joined with: a call the two runs name
- * differently is dropped. Inside Outer2r the nested X2r is named as the
- * cross run names it (o2r.X2r: no ping2r answer here, or o2r.X2r.ping2r),
- * never by its nested QN; outside it, never the nested class. */
+/* The same file on its own run (the extractor's, no cross registry), whose
+ * rows the cross run's are joined with. Inside Outer2r the run answers the
+ * nested X2r's ping2r and emits it under the graph's QN (the file module,
+ * then X2r), the node exactly, so the join compares it with the cross run's
+ * row as one target; outside it, never the nested class. */
 TEST(kotlin_type_scope_nested_import_own_run) {
     CBMFileResult *r =
         cbm_extract_file(KTS_OUTER2R_SOURCE, (int)strlen(KTS_OUTER2R_SOURCE), CBM_LANG_KOTLIN,
@@ -1535,13 +1584,238 @@ TEST(kotlin_type_scope_nested_import_own_run) {
         }
     }
     printf("\n");
-    bool in_ok = !in_callee || strcmp(in_callee, "o2r.X2r.ping2r") == 0;
+    bool in_ok = in_callee && strcmp(in_callee, "ktsown.src.main.kotlin.o2r.Outer2r.X2r.ping2r") == 0;
     bool out_ok = !out_callee || strncmp(out_callee, "r2r.", 4) == 0;
     cbm_free_result(r);
     ASSERT_TRUE(in_ok);
     ASSERT_TRUE(out_ok);
     PASS();
 }
+
+#define KTS_TREE2S_SOURCE                                                \
+    "package s2s\n"                                                      \
+    "\n"                                                                 \
+    "class Tree2s<K, V> {\n"                                             \
+    "    class Node2s<K, V> {\n"                                         \
+    "        @JvmField\n"                                                \
+    "        var left2s: Node2s<K, V>? = null\n"                         \
+    "\n"                                                                 \
+    "        @JvmField\n"                                                \
+    "        var right2s: Node2s<K, V>? = null\n"                        \
+    "\n"                                                                 \
+    "        fun last2s(): String = \"s2s.Tree2s.Node2s.last2s\"\n"      \
+    "\n"                                                                 \
+    "        fun first2s(): String = \"s2s.Tree2s.Node2s.first2s\"\n"    \
+    "    }\n"                                                            \
+    "\n"                                                                 \
+    "    fun direct2s(node: Node2s<K, V>): String = node.last2s()\n"     \
+    "\n"                                                                 \
+    "    fun field2s(node: Node2s<K, V>): String = node.left2s!!.last2s()\n" \
+    "\n"                                                                 \
+    "    fun pick2s(node: Node2s<K, V>): String {\n"                     \
+    "        var left = node.left2s\n"                                   \
+    "        var right = node.right2s\n"                                 \
+    "        if (left != null && right != null) {\n"                     \
+    "            return left.last2s() + \" \" + right.first2s()\n"       \
+    "        }\n"                                                        \
+    "        return \"\"\n"                                              \
+    "    }\n"                                                            \
+    "}\n"
+
+/* The file's own run answers what its own overlay registers: a method of the
+ * nested class it declares, called on a parameter typed by that class. The
+ * run emits the answer under the graph's QN of the method (the file module,
+ * then the class, then the method), the node exactly. */
+static int kts_own_run_answers(const char *rel, const char *module) {
+    CBMFileResult *r = cbm_extract_file(KTS_TREE2S_SOURCE, (int)strlen(KTS_TREE2S_SOURCE),
+                                        CBM_LANG_KOTLIN, "ktsown", rel, 0, NULL, NULL);
+    if (!r) {
+        return 0;
+    }
+    static const char *const want[][2] = {{"direct2s", "last2s"}};
+    int ok = 1;
+    for (size_t w = 0; w < sizeof(want) / sizeof(want[0]); w++) {
+        char exact[512];
+        snprintf(exact, sizeof(exact), "%s.Node2s.%s", module, want[w][1]);
+        int found = 0;
+        for (int i = 0; i < r->resolved_calls.count; i++) {
+            const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+            if (rc->caller_qn && kts_ends_with(rc->caller_qn, want[w][0]) && rc->callee_qn &&
+                strcmp(rc->callee_qn, exact) == 0) {
+                found++;
+            }
+        }
+        if (found == 0) {
+            printf("\n  own run of %s: no answer %s -> %s", rel, want[w][0], exact);
+            ok = 0;
+        }
+    }
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        printf("\n  own run: %s -> %s [%s] %u:%u", rc->caller_qn ? rc->caller_qn : "-",
+               rc->callee_qn ? rc->callee_qn : "-", rc->strategy ? rc->strategy : "-",
+               rc->site_start_byte, rc->site_end_byte);
+    }
+    printf("\n");
+    cbm_free_result(r);
+    return ok;
+}
+
+TEST(kotlin_type_scope_nested_self_field_own_run) {
+    ASSERT_TRUE(kts_own_run_answers("src/main/kotlin/s2s/Tree2s.kt",
+                                    "ktsown.src.main.kotlin.s2s.Tree2s"));
+    /* moshi's layout: Kotlin sources under src/main/java. */
+    ASSERT_TRUE(kts_own_run_answers("src/main/java/s2s/Tree2s.kt",
+                                    "ktsown.src.main.java.s2s.Tree2s"));
+    PASS();
+}
+
+static const KtsFile KTS_NESTED_SELF_FILES[] = {
+    {"src/main/kotlin/s2s/Tree2s.kt", KTS_TREE2S_SOURCE},
+};
+
+/* moshi's layout, the same file under src/main/java. */
+static const KtsFile KTS_NESTED_SELF_JAVA_DIR_FILES[] = {
+    {"src/main/java/s2s/Tree2s.kt", KTS_TREE2S_SOURCE},
+};
+
+/* Exactly one CALLS edge for (caller, leaf), to a node whose QN ends with
+ * `.<want>` (any source root); drawn by the engine when `engine`, else by any
+ * strategy. */
+static int kts_expect_one_to(KtsIndex *ix, const char *caller, const char *leaf, const char *want,
+                             bool engine) {
+    char got[4096];
+    int n = kts_targets(ix, caller, leaf, got, sizeof(got));
+    char line[1024];
+    snprintf(line, sizeof(line), ".%s|%s", want, engine ? "lsp_" : "");
+    if (n == 1 && (strstr(got, line) || strncmp(got, line + 1, strlen(line) - 1) == 0)) {
+        return 1;
+    }
+    printf("\n  %s -> %s: want one %sedge to ...%s, have %d:\n%s", caller, leaf,
+           engine ? "engine " : "", want, n, got);
+    return 0;
+}
+
+/* kotlinc 2.2.20 binds all four calls to Tree2s.Node2s. The call on the
+ * parameter (direct2s) is answered by both runs: the file's own run under its
+ * overlay's nested QN, emitted as the graph's QN, the cross run under
+ * s2s.Node2s; one target, one engine edge (two spellings that each reach the
+ * node only through its Node2s.last2s tail dropped it). The three calls
+ * through the fields get no engine answer on main, on this change or before
+ * it: a cross run has no declared type for those properties, and the own run
+ * types the fields before its overlay holds the class (Known limits); each
+ * reaches the right method by name, and no engine edge reaches another. */
+static int kts_check_nested_self(KtsIndex *ix) {
+    static const char *const pairs[][2] = {{"direct2s", "last2s"},
+                                           {"field2s", "last2s"},
+                                           {"pick2s", "last2s"},
+                                           {"pick2s", "first2s"}};
+    kts_print_edges(ix, "self", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    int ok = kts_expect_one_to(ix, "direct2s", "last2s", "s2s.Tree2s.Node2s.last2s", true);
+    ok &= kts_expect_one_to(ix, "field2s", "last2s", "s2s.Tree2s.Node2s.last2s", false);
+    ok &= kts_expect_one_to(ix, "pick2s", "last2s", "s2s.Tree2s.Node2s.last2s", false);
+    ok &= kts_expect_one_to(ix, "pick2s", "first2s", "s2s.Tree2s.Node2s.first2s", false);
+    return ok;
+}
+
+KTS_FILES_ROUTES(nested_self_field, KTS_NESTED_SELF_FILES, kts_check_nested_self)
+KTS_FILES_ROUTES(nested_self_field_java_dir, KTS_NESTED_SELF_JAVA_DIR_FILES, kts_check_nested_self)
+
+/* The same shape as moshi's LinkedHashTreeMap.kt has it: the file imports its
+ * own nested class by name, so the file's own run types the fields through
+ * the import, as its overlay holds the class (s2t.Tree2t.Node2t). kotlinc
+ * 2.2.20 binds all four calls to Tree2t.Node2t. */
+#define KTS_TREE2T_SOURCE                                                \
+    "package s2t\n"                                                      \
+    "\n"                                                                 \
+    "import s2t.Tree2t.Node2t\n"                                         \
+    "\n"                                                                 \
+    "class Tree2t<K, V> {\n"                                             \
+    "    class Node2t<K, V> {\n"                                         \
+    "        @JvmField\n"                                                \
+    "        var left2t: Node2t<K, V>? = null\n"                         \
+    "\n"                                                                 \
+    "        @JvmField\n"                                                \
+    "        var right2t: Node2t<K, V>? = null\n"                        \
+    "\n"                                                                 \
+    "        fun last2t(): String = \"s2t.Tree2t.Node2t.last2t\"\n"      \
+    "\n"                                                                 \
+    "        fun first2t(): String = \"s2t.Tree2t.Node2t.first2t\"\n"    \
+    "    }\n"                                                            \
+    "\n"                                                                 \
+    "    fun direct2t(node: Node2t<K, V>): String = node.last2t()\n"     \
+    "\n"                                                                 \
+    "    fun field2t(node: Node2t<K, V>): String = node.left2t!!.last2t()\n" \
+    "\n"                                                                 \
+    "    fun pick2t(node: Node2t<K, V>): String {\n"                     \
+    "        var left = node.left2t\n"                                   \
+    "        var right = node.right2t\n"                                 \
+    "        if (left != null && right != null) {\n"                     \
+    "            return left.last2t() + \" \" + right.first2t()\n"       \
+    "        }\n"                                                        \
+    "        return \"\"\n"                                              \
+    "    }\n"                                                            \
+    "}\n"
+
+/* The file's own run answers all four calls of the imported shape, each under
+ * the graph's QN of the method; a run that names the nested class by a QN its
+ * overlay does not hold answers none of them. */
+TEST(kotlin_type_scope_nested_self_import_own_run) {
+    CBMFileResult *r =
+        cbm_extract_file(KTS_TREE2T_SOURCE, (int)strlen(KTS_TREE2T_SOURCE), CBM_LANG_KOTLIN,
+                         "ktsown", "src/main/kotlin/s2t/Tree2t.kt", 0, NULL, NULL);
+    ASSERT_NOT_NULL(r);
+    static const char *const want[][2] = {{"direct2t", "last2t"},
+                                          {"field2t", "last2t"},
+                                          {"pick2t", "last2t"},
+                                          {"pick2t", "first2t"}};
+    int ok = 1;
+    for (size_t w = 0; w < sizeof(want) / sizeof(want[0]); w++) {
+        char exact[256];
+        snprintf(exact, sizeof(exact), "ktsown.src.main.kotlin.s2t.Tree2t.Node2t.%s", want[w][1]);
+        int found = 0;
+        for (int i = 0; i < r->resolved_calls.count; i++) {
+            const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+            found += rc->caller_qn && kts_ends_with(rc->caller_qn, want[w][0]) && rc->callee_qn &&
+                     strcmp(rc->callee_qn, exact) == 0;
+        }
+        if (!found) {
+            printf("\n  own run: no answer %s -> %s", want[w][0], exact);
+            ok = 0;
+        }
+    }
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        printf("\n  own run: %s -> %s [%s]", rc->caller_qn ? rc->caller_qn : "-",
+               rc->callee_qn ? rc->callee_qn : "-", rc->strategy ? rc->strategy : "-");
+    }
+    printf("\n");
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+static const KtsFile KTS_NESTED_SELF_IMPORT_FILES[] = {
+    {"src/main/kotlin/s2t/Tree2t.kt", KTS_TREE2T_SOURCE},
+};
+
+/* All four calls by the engine: the file's own run answers each (it types the
+ * fields through the import); the cross run answers the call on the
+ * parameter, and its row and the own run's name one target. */
+static int kts_check_nested_self_import(KtsIndex *ix) {
+    static const char *const pairs[][2] = {{"direct2t", "last2t"},
+                                           {"field2t", "last2t"},
+                                           {"pick2t", "last2t"},
+                                           {"pick2t", "first2t"}};
+    kts_print_edges(ix, "self-import", pairs, sizeof(pairs) / sizeof(pairs[0]));
+    int ok = kts_expect_one_to(ix, "direct2t", "last2t", "s2t.Tree2t.Node2t.last2t", true);
+    ok &= kts_expect_one_to(ix, "field2t", "last2t", "s2t.Tree2t.Node2t.last2t", true);
+    ok &= kts_expect_one_to(ix, "pick2t", "last2t", "s2t.Tree2t.Node2t.last2t", true);
+    ok &= kts_expect_one_to(ix, "pick2t", "first2t", "s2t.Tree2t.Node2t.first2t", true);
+    return ok;
+}
+
+KTS_FILES_ROUTES(nested_self_import, KTS_NESTED_SELF_IMPORT_FILES, kts_check_nested_self_import)
 
 /* ── A chain whose head is a value is no package spelling ────────────────── */
 
@@ -2584,6 +2858,14 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_nested_import_inside_outside_sequential);
     RUN_TEST(kotlin_type_scope_nested_import_inside_outside_parallel);
     RUN_TEST(kotlin_type_scope_nested_import_own_run);
+    RUN_TEST(kotlin_type_scope_nested_self_field_own_run);
+    RUN_TEST(kotlin_type_scope_nested_self_field_sequential);
+    RUN_TEST(kotlin_type_scope_nested_self_field_parallel);
+    RUN_TEST(kotlin_type_scope_nested_self_field_java_dir_sequential);
+    RUN_TEST(kotlin_type_scope_nested_self_field_java_dir_parallel);
+    RUN_TEST(kotlin_type_scope_nested_self_import_own_run);
+    RUN_TEST(kotlin_type_scope_nested_self_import_sequential);
+    RUN_TEST(kotlin_type_scope_nested_self_import_parallel);
     RUN_TEST(kotlin_type_scope_value_head_chain_sequential);
     RUN_TEST(kotlin_type_scope_value_head_chain_parallel);
     RUN_TEST(kotlin_type_scope_value_head_set_fails_closed);
