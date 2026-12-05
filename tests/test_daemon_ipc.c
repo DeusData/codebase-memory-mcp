@@ -1145,8 +1145,8 @@ TEST(daemon_ipc_windows_sid_trust_accepts_local_admin_rejects_foreign_500) {
     (void)CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, NULL, &builtin_needed);
     if (builtin_needed > 0) {
         builtin_admins = malloc(builtin_needed);
-        if (builtin_admins &&
-            !CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, builtin_admins, &builtin_needed)) {
+        if (builtin_admins && !CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, builtin_admins,
+                                                  &builtin_needed)) {
             free(builtin_admins);
             builtin_admins = NULL;
         }
@@ -2318,6 +2318,222 @@ TEST(daemon_ipc_listener_touch_detects_lost_runtime_files) {
         ASSERT_TRUE(lost[i]);
         ASSERT_EQ(touched_after_loss[i], 0);
     }
+    PASS();
+#endif
+}
+
+#ifndef _WIN32
+static bool ipc_test_bind_listen_socket(const char *path, int *fd_out) {
+    if (fd_out) {
+        *fd_out = -1;
+    }
+    if (!path || !fd_out) {
+        return false;
+    }
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) {
+        return false;
+    }
+    struct sockaddr_un address;
+    memset(&address, 0, sizeof(address));
+    size_t path_length = strlen(path);
+    if (path_length == 0 || path_length >= sizeof(address.sun_path)) {
+        (void)close(fd);
+        return false;
+    }
+    address.sun_family = AF_UNIX;
+    memcpy(address.sun_path, path, path_length + 1U);
+    socklen_t length = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + path_length + 1U);
+    if (bind(fd, (struct sockaddr *)&address, length) != 0 || listen(fd, 1) != 0) {
+        (void)close(fd);
+        return false;
+    }
+    *fd_out = fd;
+    return true;
+}
+#endif
+
+/* #3188: systemd-tmpfiles deletes the published rendezvous name once its
+ * inode age exceeds the /tmp threshold. The anchor stays, because only that
+ * path is registered in /proc/net/unix. futimens on the listening fd reports
+ * success and does not update the filesystem inode clients' sweep sees;
+ * utimensat on the published name does. A name that now belongs to another
+ * inode must be left alone. */
+TEST(daemon_ipc_listener_touch_refreshes_published_socket) {
+#ifdef _WIN32
+    SKIP_PLATFORM("published Unix socket timestamps are a POSIX concern");
+#else
+    static const char key[] = "3188c3188c3188c0";
+    const time_t stale = 1000000000;
+    struct timespec stale_times[2] = {{.tv_sec = stale}, {.tv_sec = stale}};
+    char parent[TEST_PATH_CAP] = {0};
+    char runtime_dir[TEST_PATH_CAP] = {0};
+    char sock_path[TEST_PATH_CAP];
+    char anchor_path[TEST_PATH_CAP];
+    char prim_path[TEST_PATH_CAP];
+    cbm_daemon_ipc_endpoint_t *endpoint = NULL;
+    cbm_daemon_ipc_listener_t *listener = NULL;
+    cbm_daemon_ipc_listener_t *restarted_listener = NULL;
+    cbm_daemon_ipc_connection_t *client = NULL;
+    cbm_daemon_ipc_connection_t *restarted_client = NULL;
+    int prim_fd = -1;
+    int replacement_fd = -1;
+    bool paths_ok = false;
+    bool prim_bound = false;
+    bool prim_aged = false;
+    int futimens_rc = -2;
+    bool futimens_left_aged = false;
+    int path_touch_rc = -2;
+    bool path_touch_fresh = false;
+    bool started = false;
+    ino_t published_inode = 0;
+    int touched = -2;
+    bool published_refreshed = false;
+    bool connected_after_touch = false;
+    bool restarted = false;
+    int touched_again = -2;
+    bool reconnected = false;
+    bool replacement_ready = false;
+    ino_t replacement_inode = 0;
+    int touched_replacement = -2;
+    bool replacement_untouched = false;
+
+    if (ipc_test_parent_new(parent, "published-socket-touch")) {
+        endpoint = cbm_daemon_ipc_endpoint_new(key, parent);
+    }
+    if (endpoint) {
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+        int sock_written =
+            snprintf(sock_path, sizeof(sock_path), "%s/cbm-%s.sock", runtime_dir, key);
+        int anchor_written =
+            snprintf(anchor_path, sizeof(anchor_path), "%s/cbm-%s.anc", runtime_dir, key);
+        int prim_written = snprintf(prim_path, sizeof(prim_path), "%s/prim.sock", runtime_dir);
+        paths_ok = sock_written > 0 && sock_written < (int)sizeof(sock_path) &&
+                   anchor_written > 0 && anchor_written < (int)sizeof(anchor_path) &&
+                   prim_written > 0 && prim_written < (int)sizeof(prim_path);
+    }
+    /* Direct primitive: which call actually moves the path timestamps. */
+    if (paths_ok) {
+        prim_bound = ipc_test_bind_listen_socket(prim_path, &prim_fd);
+        struct stat aged_status;
+        prim_aged = prim_bound &&
+                    utimensat(AT_FDCWD, prim_path, stale_times, AT_SYMLINK_NOFOLLOW) == 0 &&
+                    stat(prim_path, &aged_status) == 0 && aged_status.st_mtime == stale &&
+                    aged_status.st_atime == stale;
+#ifdef __linux__
+        futimens_rc = prim_aged ? futimens(prim_fd, NULL) : -2;
+        struct stat after_fd;
+        futimens_left_aged = futimens_rc == 0 && stat(prim_path, &after_fd) == 0 &&
+                             after_fd.st_mtime == stale && after_fd.st_atime == stale;
+#else
+        futimens_left_aged = true;
+        futimens_rc = 0;
+#endif
+        path_touch_rc = prim_aged ? utimensat(AT_FDCWD, prim_path, NULL, AT_SYMLINK_NOFOLLOW) : -2;
+        struct stat after_path;
+        path_touch_fresh = path_touch_rc == 0 && stat(prim_path, &after_path) == 0 &&
+                           after_path.st_mtime > stale && after_path.st_atime > stale;
+        if (prim_fd >= 0) {
+            (void)close(prim_fd);
+            prim_fd = -1;
+        }
+        (void)unlink(prim_path);
+    }
+
+    if (paths_ok) {
+        listener = cbm_daemon_ipc_listen(endpoint);
+        started = listener != NULL;
+        struct stat before;
+        bool aged = started && stat(sock_path, &before) == 0 &&
+                    utimensat(AT_FDCWD, sock_path, stale_times, AT_SYMLINK_NOFOLLOW) == 0;
+        published_inode = aged ? before.st_ino : 0;
+        touched = aged ? cbm_daemon_ipc_listener_touch(listener, NULL) : -2;
+        struct stat after_sock;
+        struct stat after_anchor;
+        published_refreshed =
+            touched == 1 && stat(sock_path, &after_sock) == 0 &&
+            stat(anchor_path, &after_anchor) == 0 && after_sock.st_ino == published_inode &&
+            after_anchor.st_ino == published_inode && after_sock.st_mtime > stale &&
+            after_sock.st_atime > stale && after_anchor.st_mtime == after_sock.st_mtime;
+        if (published_refreshed) {
+            client = cbm_daemon_ipc_connect(endpoint, 500);
+            connected_after_touch = client != NULL;
+        }
+        cbm_daemon_ipc_connection_close(client);
+        client = NULL;
+        cbm_daemon_ipc_listener_close(listener);
+        listener = NULL;
+        /* No manual unlink: close must still reclaim the pair after the
+         * heartbeat moved the socket ctime the identity marker pins. */
+        restarted_listener = cbm_daemon_ipc_listen(endpoint);
+        restarted = restarted_listener != NULL;
+        touched_again = restarted ? cbm_daemon_ipc_listener_touch(restarted_listener, NULL) : -2;
+        if (touched_again == 1) {
+            restarted_client = cbm_daemon_ipc_connect(endpoint, 500);
+            reconnected = restarted_client != NULL;
+        }
+        cbm_daemon_ipc_connection_close(restarted_client);
+        restarted_client = NULL;
+        cbm_daemon_ipc_listener_close(restarted_listener);
+        restarted_listener = NULL;
+    }
+
+    static const char *const leftovers[] = {"sock", "anc", "sock.identity", "sock.pending"};
+    for (size_t i = 0; paths_ok && i < sizeof(leftovers) / sizeof(leftovers[0]); i++) {
+        char leftover[TEST_PATH_CAP];
+        int written =
+            snprintf(leftover, sizeof(leftover), "%s/cbm-%s.%s", runtime_dir, key, leftovers[i]);
+        if (written > 0 && written < (int)sizeof(leftover)) {
+            (void)unlink(leftover);
+        }
+    }
+
+    if (paths_ok) {
+        listener = cbm_daemon_ipc_listen(endpoint);
+        bool replacement_started = listener != NULL && unlink(sock_path) == 0 &&
+                                   ipc_test_bind_listen_socket(sock_path, &replacement_fd);
+        struct stat replacement_before;
+        replacement_ready = replacement_started &&
+                            utimensat(AT_FDCWD, sock_path, stale_times, AT_SYMLINK_NOFOLLOW) == 0 &&
+                            stat(sock_path, &replacement_before) == 0 &&
+                            replacement_before.st_mtime == stale &&
+                            replacement_before.st_atime == stale;
+        replacement_inode = replacement_ready ? replacement_before.st_ino : 0;
+        touched_replacement =
+            replacement_ready ? cbm_daemon_ipc_listener_touch(listener, NULL) : -2;
+        struct stat replacement_after;
+        replacement_untouched =
+            touched_replacement == 0 && stat(sock_path, &replacement_after) == 0 &&
+            replacement_after.st_ino == replacement_inode && replacement_after.st_mtime == stale &&
+            replacement_after.st_atime == stale;
+        if (replacement_fd >= 0) {
+            (void)close(replacement_fd);
+            replacement_fd = -1;
+        }
+        cbm_daemon_ipc_listener_close(listener);
+        listener = NULL;
+    }
+
+    cbm_daemon_ipc_endpoint_free(endpoint);
+    ipc_test_remove_tree(runtime_dir, parent);
+
+    ASSERT_TRUE(paths_ok);
+    ASSERT_TRUE(prim_bound);
+    ASSERT_TRUE(prim_aged);
+    ASSERT_EQ(futimens_rc, 0);
+    ASSERT_TRUE(futimens_left_aged);
+    ASSERT_EQ(path_touch_rc, 0);
+    ASSERT_TRUE(path_touch_fresh);
+    ASSERT_TRUE(started);
+    ASSERT_EQ(touched, 1);
+    ASSERT_TRUE(published_refreshed);
+    ASSERT_TRUE(connected_after_touch);
+    ASSERT_TRUE(restarted);
+    ASSERT_EQ(touched_again, 1);
+    ASSERT_TRUE(reconnected);
+    ASSERT_TRUE(replacement_ready);
+    ASSERT_EQ(touched_replacement, 0);
+    ASSERT_TRUE(replacement_untouched);
     PASS();
 #endif
 }
@@ -6130,8 +6346,7 @@ TEST(daemon_ipc_posix_single_uid_userns_real_smoke_issue1830) {
     if (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 1) {
         char unexpected[128];
         (void)snprintf(unexpected, sizeof(unexpected),
-                       "userns probe exited %d -- not a security verdict",
-                       WEXITSTATUS(status));
+                       "userns probe exited %d -- not a security verdict", WEXITSTATUS(status));
         FAIL(unexpected);
     }
     ASSERT_EQ(0, WEXITSTATUS(status));
@@ -6405,6 +6620,7 @@ SUITE(daemon_ipc) {
     RUN_TEST(daemon_ipc_no_spawn_probe_distinguishes_absent_active_and_busy);
     RUN_TEST(daemon_ipc_lifetime_reservation_survives_saturated_second_listen);
     RUN_TEST(daemon_ipc_listener_touch_detects_lost_runtime_files);
+    RUN_TEST(daemon_ipc_listener_touch_refreshes_published_socket);
     RUN_TEST(daemon_ipc_lifetime_reservation_transfers_without_unlock_window);
     RUN_TEST(daemon_ipc_local_frame_roundtrip);
     RUN_TEST(daemon_ipc_bounded_receive_rejects_oversize_before_payload);
