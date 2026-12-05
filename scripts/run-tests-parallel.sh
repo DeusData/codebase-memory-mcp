@@ -208,28 +208,92 @@ if [ -n "${CBM_TEST_SHARD:-}" ]; then
     fi
 fi
 
-# Deal the known-heavy suites round-robin FIRST so no shard receives a
-# second heavy suite before every shard holds one — shard wall time is
-# bounded by its heaviest member, and naive modulo can stack store_arch and
-# daemon_runtime (the two slowest sanitized suites) onto one job.
+# Assign suites to shards by deterministic Longest-Processing-Time-First (LPT)
+# greedy bin-packing using empirical cross-platform suite weights, and emit
+# each shard's slice in descending weight order so run-test-wave.py starts the
+# heaviest suites at t=0 rather than straggling on idle cores at wave end.
+# Because PAR, FLEX, and EXCL are sharded separately below, heavy exclusive
+# suites (cli, mcp, daemon_frontend, daemon_runtime, extraction) are also
+# balanced independently across shards instead of stacking onto one job.
 shard_filter() {
     awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" '
         BEGIN {
-            nh = split("store_arch daemon_runtime incremental cli extraction " \
-                       "watcher daemon_ipc subprocess httpd py_lsp_stress " \
-                       "grammar_regression mcp daemon_frontend pipeline pipeline_b", h, " ")
+            # Empirical weights (relative seconds across CI legs); unlisted
+            # suites get default weight 5. Pure deterministic function of
+            # (suite list, idx, total) so every shard agrees identically.
+            w["incremental"] = 1600
+            w["cli"] = 930
+            w["complexity"] = 920
+            w["pipeline"] = 890
+            w["stack_overflow_b"] = 865
+            w["pipeline_b"] = 820
+            w["php_member_walk"] = 800
+            w["test_impact_git"] = 700
+            w["test_impact_git_b"] = 640
+            w["c_lsp"] = 660
+            w["c_lsp_b"] = 655
+            w["pipeline_semantic_manifest_repro"] = 660
+            w["doc_mentions"] = 530
+            w["doc_mentions_b"] = 520
+            w["test_impact_engine"] = 505
+            w["java_type_scope"] = 470
+            w["java_type_scope_b"] = 465
+            w["mcp"] = 450
+            w["grammar_probe_f"] = 405
+            w["test_impact_tree"] = 385
+            w["edge_types_probe"] = 370
+            w["stack_overflow_a"] = 360
+            w["doc_mentions_jvm"] = 335
+            w["type_scope"] = 320
+            w["daemon_frontend"] = 315
+            w["include_path"] = 270
+            w["cypher"] = 260
+            w["edge_imports"] = 240
+            w["doc_mentions_cost"] = 235
+            w["lang_contract"] = 230
+            w["py_lsp"] = 215
+            w["lsp_resolution_probe"] = 215
+            w["watcher"] = 210
+            w["test_impact_classify"] = 200
+            w["daemon_runtime"] = 180
+            w["store_arch"] = 160
+            w["extraction"] = 150
+            w["grammar_regression"] = 140
+            w["py_lsp_stress"] = 140
+            w["httpd"] = 130
+            w["subprocess"] = 120
+            w["daemon_ipc"] = 100
+            w["daemon_application"] = 90
+            w["index_supervisor"] = 80
+            w["daemon_bootstrap"] = 60
         }
-        { present[$0] = NR; lines[NR] = $0 }
+        {
+            lines[NR] = $0
+            wt[NR] = ($0 in w) ? w[$0] : 5
+        }
         END {
-            # Deal heavies in WEIGHT order (the static list above), not file
-            # order: the point is that the two slowest suites land on
-            # different shards, which file-order dealing does not guarantee.
-            n = 0
-            for (i = 1; i <= nh; i++)
-                if (h[i] in present) { order[++n] = h[i]; taken[h[i]] = 1 }
-            for (i = 1; i <= NR; i++)
-                if (!(lines[i] in taken)) order[++n] = lines[i]
-            for (i = 1; i <= n; i++) if ((i - 1) % total == idx - 1) print order[i]
+            # Sort indices by descending weight, tie-breaking by original order
+            # (insertion sort on ~200 suites is instantaneous and portable across
+            # gawk/mawk/BSD awk without requiring gawk-specific asort).
+            for (i = 1; i <= NR; i++) {
+                ord[i] = i
+                k = i
+                while (k > 1 && wt[ord[k]] > wt[ord[k - 1]]) {
+                    tmp = ord[k]
+                    ord[k] = ord[k - 1]
+                    ord[k - 1] = tmp
+                    k--
+                }
+            }
+            for (s = 1; s <= total; s++) load[s] = 0
+            for (i = 1; i <= NR; i++) {
+                best = 1
+                for (s = 2; s <= total; s++) {
+                    if (load[s] < load[best]) best = s
+                }
+                load[best] += wt[ord[i]]
+                if (best == idx) print lines[ord[i]]
+            }
         }
     '
 }
@@ -269,26 +333,51 @@ SERIAL_SUITES="cli subprocess watcher incremental httpd ui index_resilience mcp 
 is_serial() {
     case " $SERIAL_SUITES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
+# Tail scheduling in two phases. The FLEX suites are timing-shaped but do
+# not rendezvous through the shared per-account daemon runtime namespace,
+# so a small fixed overlap (CBM_TAIL_JOBS, default 2) is safe and converts
+# idle cores into wall time — the old fully-serial tail ran them one at a
+# time on an idle machine. The EXCL group (daemon-family plus the suites
+# that drive daemon one-shots or supervisor rendezvous) then runs strictly
+# sequentially on a machine exactly as quiet as the old tail gave it.
+# extraction is in this group for a DIFFERENT reason than the rest: it does not
+# rendezvous through the daemon namespace, it measures a scaling ratio, and even
+# the FLEX group's small fixed overlap is load the measurement would absorb.
+# Strictly sequential is what makes its verdict a function of the code instead
+# of the scheduler.
+TAIL_EXCL="cli mcp index_supervisor daemon_application daemon_runtime \
+    daemon_frontend daemon_bootstrap daemon_ipc extraction"
+is_tail_excl() {
+    case " $TAIL_EXCL " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
 PAR_FILE="$LOGDIR/suites-parallel.txt"
-SER_FILE="$LOGDIR/suites-serial.txt"
+FLEX_FILE="$LOGDIR/suites-tail-flex.txt"
+EXCL_FILE="$LOGDIR/suites-tail-excl.txt"
 : > "$PAR_FILE"
-: > "$SER_FILE"
+: > "$FLEX_FILE"
+: > "$EXCL_FILE"
 while IFS= read -r sname; do
     if is_serial "$sname"; then
-        echo "$sname" >> "$SER_FILE"
+        if is_tail_excl "$sname"; then
+            echo "$sname" >> "$EXCL_FILE"
+        else
+            echo "$sname" >> "$FLEX_FILE"
+        fi
     else
         echo "$sname" >> "$PAR_FILE"
     fi
 done < "$SUITES_FILE"
 
-# The parallel wave and the serial tail are sharded separately: every shard
-# keeps its own quiet tail for the deadline-sensitive suites (its runner is
-# a whole machine, so the tail is at least as quiet as before sharding).
+# Shard the parallel wave, flex tail, and exclusive tail separately via LPT
+# bin-packing so every shard gets balanced work in all three phases and keeps
+# its own quiet tail for deadline-sensitive suites.
 shard_filter < "$PAR_FILE" > "$PAR_FILE.shard" && mv "$PAR_FILE.shard" "$PAR_FILE"
-shard_filter < "$SER_FILE" > "$SER_FILE.shard" && mv "$SER_FILE.shard" "$SER_FILE"
+shard_filter < "$FLEX_FILE" > "$FLEX_FILE.shard" && mv "$FLEX_FILE.shard" "$FLEX_FILE"
+shard_filter < "$EXCL_FILE" > "$EXCL_FILE.shard" && mv "$EXCL_FILE.shard" "$EXCL_FILE"
 SHARD_EXPECT="$LOGDIR/suites-shard.txt"
-cat "$PAR_FILE" "$SER_FILE" > "$SHARD_EXPECT"
+cat "$PAR_FILE" "$FLEX_FILE" "$EXCL_FILE" > "$SHARD_EXPECT"
 NSHARD=$(wc -l < "$SHARD_EXPECT" | tr -d ' ')
+NTAIL=$(( $(wc -l < "$FLEX_FILE" | tr -d ' ') + $(wc -l < "$EXCL_FILE" | tr -d ' ') ))
 
 # Machine-checkable manifest for CI's cross-shard completeness job: it
 # proves at runtime that the shards of one leg agree on N and on the full
@@ -306,7 +395,7 @@ NSHARD=$(wc -l < "$SHARD_EXPECT" | tr -d ' ')
     echo "--- slice ---"
     cat "$SHARD_EXPECT"
 } > "$LOGDIR/shard-manifest.txt"
-echo "=== parallel test run: $NSHARD of $NSUITES suites (shard ${SHARD_INDEX}/${SHARD_TOTAL}, $(wc -l < "$SER_FILE" | tr -d ' ') serial-tail), $JOBS jobs ==="
+echo "=== parallel test run: $NSHARD of $NSUITES suites (shard ${SHARD_INDEX}/${SHARD_TOTAL}, $NTAIL serial-tail), $JOBS jobs ==="
 
 # Leave the logs of every non-green suite in $LOGDIR/failed for CI to upload
 # when the job fails. An EXIT trap rather than a call next to the summary
@@ -341,34 +430,6 @@ run_wave() {
 
 run_wave "$PAR_FILE" "$JOBS"
 
-# Tail scheduling in two phases. The FLEX suites are timing-shaped but do
-# not rendezvous through the shared per-account daemon runtime namespace,
-# so a small fixed overlap (CBM_TAIL_JOBS, default 2) is safe and converts
-# idle cores into wall time — the old fully-serial tail ran them one at a
-# time on an idle machine. The EXCL group (daemon-family plus the suites
-# that drive daemon one-shots or supervisor rendezvous) then runs strictly
-# sequentially on a machine exactly as quiet as the old tail gave it.
-# extraction is in this group for a DIFFERENT reason than the rest: it does not
-# rendezvous through the daemon namespace, it measures a scaling ratio, and even
-# the FLEX group's small fixed overlap is load the measurement would absorb.
-# Strictly sequential is what makes its verdict a function of the code instead
-# of the scheduler.
-TAIL_EXCL="cli mcp index_supervisor daemon_application daemon_runtime \
-    daemon_frontend daemon_bootstrap daemon_ipc extraction"
-is_tail_excl() {
-    case " $TAIL_EXCL " in *" $1 "*) return 0 ;; *) return 1 ;; esac
-}
-FLEX_FILE="$LOGDIR/suites-tail-flex.txt"
-EXCL_FILE="$LOGDIR/suites-tail-excl.txt"
-: > "$FLEX_FILE"
-: > "$EXCL_FILE"
-while IFS= read -r sname; do
-    if is_tail_excl "$sname"; then
-        echo "$sname" >> "$EXCL_FILE"
-    else
-        echo "$sname" >> "$FLEX_FILE"
-    fi
-done < "$SER_FILE"
 # Wave suites spawn Cygwin-family tooling that can rewrite the build
 # directory's DACL behind the first stamp (observed: an arm shard whose
 # tail held the install-flow suites failed the source-directory policy

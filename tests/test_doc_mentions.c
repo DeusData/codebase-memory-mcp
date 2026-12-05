@@ -10520,6 +10520,11 @@ SUITE(doc_mentions) {
     RUN_TEST(doc_mentions_cs_scan_nested_holes);
     RUN_TEST(doc_mentions_cs_scan_holes_stack);
     RUN_TEST(doc_mentions_incremental_project_files);
+}
+
+/* Second half of doc_mentions (C# and later cases), split for parallel
+ * scheduling parity across CI shards (matches pipeline_b). */
+SUITE(doc_mentions_b) {
     RUN_TEST(doc_mentions_cs_lookup_order);
     RUN_TEST(doc_mentions_cs_type_parameters);
     RUN_TEST(doc_mentions_cs_usings);

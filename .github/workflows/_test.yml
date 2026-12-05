@@ -47,6 +47,8 @@ jobs:
       unix: ${{ steps.set.outputs.unix }}
       windows: ${{ steps.set.outputs.windows }}
       tsan: ${{ steps.set.outputs.tsan }}
+      diag: ${{ steps.set.outputs.diag }}
+      lsan: ${{ steps.set.outputs.lsan }}
       has_unix: ${{ steps.set.outputs.has_unix }}
       has_windows: ${{ steps.set.outputs.has_windows }}
       has_tsan: ${{ steps.set.outputs.has_tsan }}
@@ -121,36 +123,45 @@ jobs:
           fi
           # Suite sharding (opt-in via the shard_suites input): each platform's
           # C-suite run is split across N runner jobs. CBM_TEST_SHARD="i/N"
-          # slices deterministically inside run-tests-parallel.sh; each
-          # shard's union guard proves it ran exactly its slice; shards are
-          # minted HERE from one expansion so a missing shard cannot be
-          # configured silently; and the shard-completeness job re-proves the
-          # cross-shard union at runtime. Ubuntu runners are plentiful (3
-          # shards); Windows gets 2 (every extra shard re-pays ~5 min of
-          # MSYS2 setup); macOS stays at 1 — mac legs are not the critical
-          # path and mac runner concurrency ceilings are the tightest.
-          # The pr profile shards less: a PR runs few legs and every shard
-          # re-pays its setup, so x86 and Windows run whole and only arm64,
-          # the slowest leg (~72 min unsharded), splits in two.
+          # slices deterministically via LPT bin-packing inside
+          # run-tests-parallel.sh; each shard's union guard proves it ran
+          # exactly its slice; shards are minted HERE from one expansion so a
+          # missing shard cannot be configured silently; and the
+          # shard-completeness job re-proves the cross-shard union at runtime.
+          # With per-object ccache builds (~1 min warm) and parallel Step 0
+          # contracts (<1 min), per-shard setup overhead is small, so sharding
+          # Windows (x4), Ubuntu x86/arm64, macOS, diag, and lsan-macos keeps
+          # every leg near ~10 min while respecting GitHub's 20 total / 5 macOS
+          # concurrent runner limits.
           case "$SHARD_PROFILE" in
-            standard) N_X86=3; N_ARM=3; N_WIN=2 ;;
-            pr) N_X86=1; N_ARM=2; N_WIN=1 ;;
+            standard) N_X86=3; N_ARM=3; N_MAC=2; N_MAC_INTEL=4; N_WIN=4; N_DIAG=2; N_LSAN=2 ;;
+            pr)       N_X86=2; N_ARM=3; N_MAC=2; N_MAC_INTEL=4; N_WIN=4; N_DIAG=2; N_LSAN=2 ;;
             *) echo "::error::unknown shard_profile '$SHARD_PROFILE'"; exit 1 ;;
           esac
           if [ "$SHARDS" = "true" ]; then
-            UNIX=$(jq -c --argjson x86 "$N_X86" --argjson arm "$N_ARM" '[.[] | . as $e
+            UNIX=$(jq -c --argjson x86 "$N_X86" --argjson arm "$N_ARM" \
+              --argjson mac "$N_MAC" --argjson mac_intel "$N_MAC_INTEL" '[.[] | . as $e
               | (if ($e.os | startswith("ubuntu")) then
                    (if ($e.os | endswith("-arm")) then $arm else $x86 end)
+                 elif ($e.os == "macos-15-intel") then $mac_intel
+                 elif ($e.os | startswith("macos")) then $mac
                  else 1 end) as $n
               | range(1; $n + 1) as $i
               | $e + {shard: "\($i)/\($n)"}]' <<< "$UNIX")
             WIN=$(jq -c --argjson n "$N_WIN" '[.[] | . as $e
               | range(1; $n + 1) as $i
               | $e + {shard: "\($i)/\($n)"}]' <<< "$WIN")
+            DIAG=$(jq -cn --argjson n "$N_DIAG" '[range(1; $n + 1) as $i | {shard: "\($i)/\($n)"}]')
+            LSAN=$(jq -cn --argjson n "$N_LSAN" '[range(1; $n + 1) as $i | {shard: "\($i)/\($n)"}]')
+          else
+            DIAG='[{"shard":"1/1"}]'
+            LSAN='[{"shard":"1/1"}]'
           fi
           echo "unix={\"include\":$UNIX}" >> "$GITHUB_OUTPUT"
           echo "windows={\"include\":$WIN}" >> "$GITHUB_OUTPUT"
           echo "tsan={\"include\":$TSAN}" >> "$GITHUB_OUTPUT"
+          echo "diag={\"include\":$DIAG}" >> "$GITHUB_OUTPUT"
+          echo "lsan={\"include\":$LSAN}" >> "$GITHUB_OUTPUT"
           # GitHub rejects an empty matrix, so a job whose legs were all
           # deselected is skipped through these flags instead.
           echo "has_unix=$(jq 'length > 0' <<< "$UNIX")" >> "$GITHUB_OUTPUT"
@@ -369,7 +380,11 @@ jobs:
   # parallel suite — catches what an older compiler-rt can miss. Same
   # canonical scripts/test.sh wave as every other leg.
   test-diag:
+    needs: setup-matrix
     if: ${{ inputs.lanes == 'all' || contains(fromJSON(inputs.lanes), 'diag') }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup-matrix.outputs.diag) }}
     # Pinned for the same reason as the lint jobs: the pinned diagnostic
     # toolchain below installs from llvm-toolchain-noble-21.
     runs-on: ubuntu-24.04
@@ -405,11 +420,22 @@ jobs:
       - name: Test (clang-21, ASan+UBSan + off-by-default ASan checks)
         env:
           ASAN_OPTIONS: "detect_stack_use_after_return=1:strict_string_checks=1:detect_stack_use_after_scope=1"
+          CBM_TEST_SHARD: ${{ matrix.shard }}
+          CBM_TEST_LEG: diag-clang21
+          CBM_SKIP_PERF: ${{ inputs.skip_perf && '1' || '' }}
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 2500M
         run: |
           scripts/test.sh CC=clang-21 CXX=clang++-21 \
             SANITIZE="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-optimize-sibling-calls"
+
+      - name: Shard manifest (completeness proof)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shard-manifest-diag-${{ strategy.job-index }}
+          path: build/c/test-logs/shard-manifest.txt
+          if-no-files-found: warn
 
       # Same step as in test-unix: the complete logs of the suites that did
       # not end green, only when the job failed.
@@ -417,13 +443,13 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: suite-logs-diag
+          name: suite-logs-diag-${{ strategy.job-index }}
           path: build/c/test-logs/failed/
           retention-days: 7
           if-no-files-found: warn
 
       - name: Compiler cache (save)
-        if: always()
+        if: always() && (matrix.shard == null || startsWith(matrix.shard, '1/'))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
@@ -468,15 +494,34 @@ jobs:
       - name: Build MSan image (cached layers)
         run: scripts/ci/msan-lane.sh build
 
+      - name: Compiler cache (content-verified, restore)
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-msan-${{ github.ref }}-${{ github.sha }}
+          restore-keys: |
+            ccache-msan-${{ github.ref }}-
+            ccache-msan-
+
       - name: MSan suite (exclusions per scripts/msan.sh)
         # Reduce mmap ASLR entropy on the host first, as the TSan leg does: with
         # the runner kernel's higher default the MSan runtime tries to re-exec
         # itself with ADDR_NO_RANDOMIZE, which the container's seccomp profile
         # refuses, and it aborts ("CHECK failed: msan_linux.cpp:193 ...
         # personality") before any test runs. The container shares this kernel.
+        env:
+          CBM_SKIP_PERF: ${{ inputs.skip_perf && '1' || '' }}
+          CCACHE_MAXSIZE: 2500M
         run: |
           sudo sysctl -w vm.mmap_rnd_bits=28 || true
           scripts/ci/msan-lane.sh run
+
+      - name: Compiler cache (save)
+        if: always()
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-msan-${{ github.ref }}-${{ github.sha }}
 
   # macOS leak coverage. LeakSanitizer runs by default under ASan on Linux, so
   # test-unix's ubuntu legs have always had it; on macOS it is off by default
@@ -485,7 +530,11 @@ jobs:
   # so this leg is the ordinary ASan suite built with that toolchain and run
   # with detect_leaks=1. Mirrors the local `make -f Makefile.cbm test-lsan`.
   test-lsan-macos:
+    needs: setup-matrix
     if: ${{ inputs.lanes == 'all' || contains(fromJSON(inputs.lanes), 'lsan-macos') }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup-matrix.outputs.lsan) }}
     runs-on: macos-latest
     timeout-minutes: 120
     steps:
@@ -512,6 +561,9 @@ jobs:
       - name: Test (Homebrew clang, ASan + LeakSanitizer)
         env:
           ASAN_OPTIONS: "detect_leaks=1:halt_on_error=1"
+          CBM_TEST_SHARD: ${{ matrix.shard }}
+          CBM_TEST_LEG: lsan-macos-clang22
+          CBM_SKIP_PERF: ${{ inputs.skip_perf && '1' || '' }}
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 2500M
         run: |
@@ -519,19 +571,27 @@ jobs:
           export PATH="$LLVM_PREFIX/bin:$PATH"
           scripts/test.sh CC=clang CXX=clang++
 
+      - name: Shard manifest (completeness proof)
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shard-manifest-lsan-macos-${{ strategy.job-index }}
+          path: build/c/test-logs/shard-manifest.txt
+          if-no-files-found: warn
+
       # Same step as in test-unix: the complete logs of the suites that did
       # not end green, only when the job failed.
       - name: Failing suite logs
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: suite-logs-lsan-macos
+          name: suite-logs-lsan-macos-${{ strategy.job-index }}
           path: build/c/test-logs/failed/
           retention-days: 7
           if-no-files-found: warn
 
       - name: Compiler cache (save)
-        if: always()
+        if: always() && (matrix.shard == null || startsWith(matrix.shard, '1/'))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
@@ -736,7 +796,7 @@ jobs:
   # catches it. Runs and gates on unsharded topologies too (every leg then
   # contributes one 1/1 manifest whose slice must equal the full list).
   shard-completeness:
-    needs: [test-unix, test-windows]
+    needs: [test-unix, test-windows, test-diag, test-lsan-macos]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10

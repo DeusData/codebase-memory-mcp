@@ -2452,6 +2452,11 @@ SUITE(test_impact_git) {
     RUN_TEST(test_git_facts_rejects_local_shallow_state);
     RUN_TEST(test_git_facts_rejects_history_override_added_after_open);
     RUN_TEST(test_git_facts_cancellation_after_open_is_latched);
+}
+
+/* Second half of test_impact_git (ancestor_changes and blob_batch cases),
+ * split so both halves run concurrently across workers and shards. */
+SUITE(test_impact_git_b) {
     RUN_TEST(test_git_ancestor_changes_requires_ancestor_of_actual_merge_base);
     RUN_TEST(test_git_ancestor_changes_preserves_earlier_paths_reversion_and_pinned_head);
     RUN_TEST(test_git_ancestor_changes_equalities_and_empty_reversion_are_distinct);

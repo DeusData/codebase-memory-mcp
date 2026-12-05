@@ -63,8 +63,10 @@ with tempfile.TemporaryDirectory(prefix="cbm-codeql-retrace-") as directory:
             raise RuntimeError(f"{args}: exit {proc.returncode}\n{proc.stdout}\n{proc.stderr}")
         return proc.stdout
 
-    make = ["make", "--no-print-directory", "-f", "Makefile.cbm", "cbm-third-party",
-            "BUILD_DIR=build/c", "CC=" + os.environ.get("CC", "cc")]
+    jobs = str(max(1, os.cpu_count() or 1))
+    make = ["make", f"-j{jobs}", "--no-print-directory", "-f", "Makefile.cbm",
+            "cbm-third-party", "BUILD_DIR=build/c",
+            "CC=" + os.environ.get("CC", "cc")]
 
     def compiled(output):
         return set(re.findall(r" -c -o build/c/([^\s]+\.o)(?:\s|$)", output))

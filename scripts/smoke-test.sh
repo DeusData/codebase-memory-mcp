@@ -4223,30 +4223,52 @@ UI_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0
 # the UI does not pin the process, so stdio EOF ends it cleanly (rc=0) before
 # the poll can see it serve — the drive-listing guard holds a pipe for the
 # same reason. Equals-form flags match that guard's proven invocation.
-sleep 300 | "$BINARY" --ui=true --port="$UI_PORT" > /dev/null 2>&1 &
+# Track the stdin-holder sleep PID so cleanup stops it immediately instead of
+# leaving `wait "$UI_PID"` blocked for the full 300 s sleep after the server
+# exits or is killed.
+UI_SLEEP_PID_FILE=$(smoke_mktemp_file)
+rm -f "$UI_SLEEP_PID_FILE"
+(
+  sleep 300 &
+  echo "$!" > "$UI_SLEEP_PID_FILE"
+  wait
+) | "$BINARY" --ui=true --port="$UI_PORT" > /dev/null 2>&1 &
 UI_PID=$!
-# Readiness poll instead of a fixed sleep: SKIP is legitimate ONLY when the
-# process exited (the documented no-embedded-assets case); a slow start on a
-# loaded runner must not masquerade as it. The UI binds ~6s after launch even
-# on a fast host (measured against the release artifact), so the window
-# matches the drive-listing guard's 25s, not a 10s sprint.
+
+stop_ui_server() {
+  kill "$UI_PID" 2>/dev/null || true
+  if [ -s "$UI_SLEEP_PID_FILE" ]; then
+    kill "$(cat "$UI_SLEEP_PID_FILE")" 2>/dev/null || true
+  fi
+  wait "$UI_PID" 2>/dev/null || true
+  rm -f "$UI_SLEEP_PID_FILE"
+}
+
+# Readiness poll with a real 30 s wall-clock deadline (not an iteration count:
+# on Windows a refused localhost connect takes ~2 s, turning 150 iterations
+# into 300 s). SKIP is legitimate ONLY when the process exited or serves no
+# embedded UI; a slow start on a loaded runner still gets the full 30 s window.
 UI_READY=0
-for _ in $(seq 1 150); do
+UI_DEADLINE=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$UI_DEADLINE" ]; do
   if ! kill -0 "$UI_PID" 2>/dev/null; then break; fi
-  if curl --noproxy '*' -sf "http://127.0.0.1:$UI_PORT/" -o /dev/null 2>/dev/null; then UI_READY=1; break; fi
+  if curl --noproxy '*' --connect-timeout 1 --max-time 2 -sf "http://127.0.0.1:$UI_PORT/" -o /dev/null 2>/dev/null; then UI_READY=1; break; fi
   sleep 0.2
 done
 
 if [ "$UI_READY" -eq 1 ] || kill -0 "$UI_PID" 2>/dev/null; then
   # 15a: GET / returns 200 with HTML content
-  UI_BODY=$(curl --noproxy '*' -sf "http://127.0.0.1:$UI_PORT/" 2>/dev/null || echo "")
+  UI_BODY=$(curl --noproxy '*' --connect-timeout 1 --max-time 2 -sf "http://127.0.0.1:$UI_PORT/" 2>/dev/null || echo "")
   if echo "$UI_BODY" | grep -qi "<html"; then
     echo "OK 15a: UI serves HTML at /"
   elif [ -z "$UI_BODY" ]; then
+    if [ "$SMOKE_REQUIRE_UI" = "1" ]; then
+      stop_ui_server
+    fi
     smoke_ui_missing "15a" "UI not reachable (binary may not have embedded assets)"
   else
     echo "FAIL 15a: UI root did not return HTML"
-    kill "$UI_PID" 2>/dev/null || true
+    stop_ui_server
     exit 1
   fi
 
@@ -4255,20 +4277,23 @@ if [ "$UI_READY" -eq 1 ] || kill -0 "$UI_PID" 2>/dev/null; then
   # old probe POSTed an MCP initialize at /rpc, but the UI's /rpc speaks the
   # UI's own narrow query protocol, not MCP — the probe asserted a request
   # the endpoint never answered; protocol depth belongs to the UI guards.)
-  RPC_BODY=$(curl --noproxy '*' -sf "http://127.0.0.1:$UI_PORT/api/ui-config" 2>/dev/null || echo "")
+  RPC_BODY=$(curl --noproxy '*' --connect-timeout 1 --max-time 2 -sf "http://127.0.0.1:$UI_PORT/api/ui-config" 2>/dev/null || echo "")
   if echo "$RPC_BODY" | grep -q "{"; then
     echo "OK 15b: /api/ui-config returns JSON"
   elif [ -z "$RPC_BODY" ]; then
+    if [ "$SMOKE_REQUIRE_UI" = "1" ]; then
+      stop_ui_server
+    fi
     smoke_ui_missing "15b" "/api/ui-config not reachable"
   else
     echo "FAIL 15b: /api/ui-config did not return JSON"
-    kill "$UI_PID" 2>/dev/null || true
+    stop_ui_server
     exit 1
   fi
 
-  kill "$UI_PID" 2>/dev/null || true
-  wait "$UI_PID" 2>/dev/null || true
+  stop_ui_server
 else
+  stop_ui_server
   smoke_ui_missing "Phase 15" "binary exited immediately (no UI assets embedded)"
 fi
 

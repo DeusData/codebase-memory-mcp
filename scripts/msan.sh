@@ -51,6 +51,20 @@ MSAN_SAN="-fsanitize=memory $MSAN_ORIGIN_FLAG -fno-omit-frame-pointer -isystem $
 # without _GNU_SOURCE and zstd loses qsort_r.
 ZSTD_EXTRA="-D_GNU_SOURCE -include stdint.h"
 
+# Verified compiler cache (when ccache is installed in the image and not
+# disabled): CCACHE_COMPILERCHECK=content keys every entry on compiler content
+# plus preprocessed source, so stale hits are impossible by construction.
+USE_CCACHE=0
+if [ "${CBM_NO_CCACHE:-0}" != "1" ] && command -v ccache >/dev/null 2>&1; then
+    USE_CCACHE=1
+    export CCACHE_COMPILERCHECK=content
+    export CCACHE_DIR="${CCACHE_DIR:-$ROOT/.ccache}"
+    export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2500M}"
+    if [ -d /usr/lib/ccache ]; then
+        export PATH="/usr/lib/ccache:$PATH"
+    fi
+fi
+
 # Always clean: make does not encode flags into dependencies, so a build dir
 # populated under different stdlib/sanitizer flags silently mixes objects
 # (observed: a stage-1 probe's libstdc++ objects surviving into the libc++
@@ -63,6 +77,9 @@ make -j"$(nproc)" -f Makefile.cbm build/msan/test-runner \
     ZSTD_EXTRA_CFLAGS="$ZSTD_EXTRA" \
     CXX_STDLIB_FLAGS="-stdlib=libc++ -nostdinc++ -isystem $MSAN_PREFIX/include/c++/v1" \
     CXX_STDLIB="-L$MSAN_PREFIX/lib -Wl,-rpath,$MSAN_PREFIX/lib -lc++ -lc++abi"
+if [ "$USE_CCACHE" -eq 1 ]; then
+    ccache -s || true
+fi
 
 # fast_unwind_on_fatal=1: a report's stack is walked with frame pointers (this
 # build keeps them, -fno-omit-frame-pointer) instead of the default slow
@@ -178,7 +195,28 @@ else
         echo "WARNING: running a PARTIAL sanitizer lane — excluded: $MSAN_EXCLUDE" >&2
         echo "WARNING: a green result here does NOT mean the tree is MSan-clean." >&2
     fi
-    fails=""
+    # Run the non-excluded suites in parallel via the canonical parent-owned
+    # wave scheduler (scripts/run-test-wave.py), keeping the exact same
+    # FLEX/EXCL tail isolation and union guard as scripts/run-tests-parallel.sh.
+    LOGDIR="build/msan/test-logs"
+    rm -rf "$LOGDIR"
+    mkdir -p "$LOGDIR"
+    PAR_FILE="$LOGDIR/suites-parallel.txt"
+    FLEX_FILE="$LOGDIR/suites-tail-flex.txt"
+    EXCL_FILE="$LOGDIR/suites-tail-excl.txt"
+    EXPECT_FILE="$LOGDIR/suites-expect.txt"
+    RESULTS_FILE="$LOGDIR/results.txt"
+    : > "$PAR_FILE"
+    : > "$FLEX_FILE"
+    : > "$EXCL_FILE"
+    : > "$RESULTS_FILE"
+    SERIAL_SUITES="cli subprocess watcher incremental httpd ui index_resilience mcp \
+        extraction \
+        stack_overflow_a stack_overflow_b stack_overflow_c \
+        index_supervisor daemon_application daemon_runtime daemon_frontend \
+        daemon_bootstrap daemon_ipc"
+    TAIL_EXCL="cli mcp index_supervisor daemon_application daemon_runtime \
+        daemon_frontend daemon_bootstrap daemon_ipc extraction"
     for suite in $all_suites; do
         case " $MSAN_EXCLUDE " in
             *" $suite "*)
@@ -186,10 +224,51 @@ else
                 continue
                 ;;
         esac
-        echo "=== msan: $suite ==="
-        ./build/msan/test-runner "$suite" || fails="$fails $suite"
+        case " $SERIAL_SUITES " in
+            *" $suite "*)
+                case " $TAIL_EXCL " in
+                    *" $suite "*) echo "$suite" >> "$EXCL_FILE" ;;
+                    *) echo "$suite" >> "$FLEX_FILE" ;;
+                esac
+                ;;
+            *) echo "$suite" >> "$PAR_FILE" ;;
+        esac
     done
+    cat "$PAR_FILE" "$FLEX_FILE" "$EXCL_FILE" > "$EXPECT_FILE"
+    MSAN_JOBS="${CBM_MSAN_JOBS:-$(nproc)}"
+    echo "=== MSan parallel wave: $(wc -l < "$EXPECT_FILE" | tr -d ' ') suites, $MSAN_JOBS jobs ==="
+    run_msan_wave() {
+        local sfile="$1" jobs="$2"
+        python3 "$ROOT/scripts/run-test-wave.py" \
+            --suite-file "$sfile" \
+            --log-dir "$LOGDIR" \
+            --results-file "$RESULTS_FILE" \
+            --jobs "$jobs" \
+            --timeout "${CBM_SUITE_TIMEOUT:-900}" \
+            --slow-timeout "${CBM_SUITE_TIMEOUT_SLOW:-3600}" \
+            --kill-grace 15 \
+            ./build/msan/test-runner
+    }
+    run_msan_wave "$PAR_FILE" "$MSAN_JOBS"
+    run_msan_wave "$FLEX_FILE" "${CBM_TAIL_JOBS:-2}"
+    run_msan_wave "$EXCL_FILE" 1
+
+    # Union guard: every non-excluded suite produced exactly one result.
+    MISSING=$(comm -23 <(sort "$EXPECT_FILE") <(awk '{print $1}' "$RESULTS_FILE" | sort -u))
+    EXTRA=$(comm -13 <(sort "$EXPECT_FILE") <(awk '{print $1}' "$RESULTS_FILE" | sort -u))
+    DUPES=$(awk '{print $1}' "$RESULTS_FILE" | sort | uniq -d)
+    if [ -n "$MISSING" ] || [ -n "$EXTRA" ] || [ -n "$DUPES" ]; then
+        echo "FAIL: MSan suite union mismatch (missing=[$MISSING] extra=[$EXTRA] dupes=[$DUPES])" >&2
+        exit 1
+    fi
+    echo "── 8 slowest MSan suites ──"
+    sort -t '=' -k6,6 -rn "$RESULTS_FILE" | head -8
+    fails=$(awk '$2 != "rc=0" { printf " %s", $1 }' "$RESULTS_FILE")
     if [ -n "$fails" ]; then
+        for f in $fails; do
+            echo "=== MSan failure log: $f ===" >&2
+            tail -80 "$LOGDIR/$f.log" >&2 || true
+        done
         echo "=== MSan lane FAILED suites:$fails ===" >&2
         exit 1
     fi

@@ -17547,6 +17547,11 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_pattern_multi_declarator_same_line);
     RUN_TEST(clsp_pattern_struct_ptr_arrow_chain);
     RUN_TEST(clsp_pattern_constexpr_variable);
+}
+
+/* Second half of the C/C++ LSP suite, run as its own parallel unit so the
+ * 778-test suite does not straggle on slower CI runners (matches pipeline_b). */
+SUITE(c_lsp_b) {
     RUN_TEST(clsp_pattern_inline_variable);
     RUN_TEST(clsp_pattern_string_view_param);
     RUN_TEST(clsp_pattern_initializer_list_constructor);

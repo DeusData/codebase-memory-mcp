@@ -269,168 +269,136 @@ if [ -n "$SUITES" ]; then
 fi
 
 # Step 0: fast build/security harness regressions run before the compiler-heavy
-# suite. The Windows package surface is static here; native launcher behavior is
-# exercised by scripts/test-windows.ps1.
-echo "=== Step 0a: build directory safety contract ==="
-bash "$ROOT/tests/test_build_dir_safety.sh"
+# suite. Each contract script is self-contained (reads the repo read-only and
+# isolates any scratch files under mktemp), so running them in parallel across
+# $NPROC workers cuts Step 0 wall time by ~4x (especially on Windows MSYS2)
+# with identical coverage and deterministic Step 0a..0z8 output ordering.
+# Set CBM_CONTRACTS_SEQUENTIAL=1 to run them serially.
+CONTRACT_JOBS="$NPROC"
+if [ "${CBM_CONTRACTS_SEQUENTIAL:-0}" = "1" ]; then
+    CONTRACT_JOBS=1
+fi
+python3 - "$ROOT" "$BASH" "$CONTRACT_JOBS" <<'PY'
+from __future__ import annotations
 
-echo "=== Step 0b: Windows VM worktree sync contract ==="
-bash "$ROOT/tests/test_vm_worktree_manifest.sh"
+import concurrent.futures
+import os
+import pathlib
+import subprocess
+import sys
 
-echo "=== Step 0c: UI development proxy security contract ==="
-bash "$ROOT/tests/test_ui_dev_proxy_security.sh"
+root = pathlib.Path(sys.argv[1])
+bash_bin = sys.argv[2]
+jobs = max(1, int(sys.argv[3]))
 
-echo "=== Step 0d: daemon soak recovery contract ==="
-bash "$ROOT/tests/test_soak_daemon_recovery_contract.sh"
+# (canonical banner, script path relative to repo root, weight for LPT order)
+CONTRACTS = [
+    ("Step 0a: build directory safety contract", "tests/test_build_dir_safety.sh", 10),
+    ("Step 0b: Windows VM worktree sync contract", "tests/test_vm_worktree_manifest.sh", 2),
+    ("Step 0c: UI development proxy security contract", "tests/test_ui_dev_proxy_security.sh", 1),
+    ("Step 0d: daemon soak recovery contract", "tests/test_soak_daemon_recovery_contract.sh", 1),
+    ("Step 0d2: soak harness runtime isolation contract (#1696)", "tests/test_soak_runtime_isolation_contract.sh", 8),
+    ("Step 0e: Windows launcher bundle contract", "tests/test_windows_bundle_contract.sh", 1),
+    ("Step 0e2: activation refusal diagnostic contract", "tests/test_activation_diagnostic_contract.sh", 1),
+    ("Step 0e3: security gate fail-closed contract", "tests/test_security_gate_fail_closed.sh", 1),
+    ("Step 0e4: memory-analyzer gate warning-suffix contract (#2442)", "tests/test_lint_mem_gate.sh", 1),
+    ("Step 0f: tree-sitter runtime Makefile dependencies", "tests/test_makefile_ts_runtime_dependencies.sh", 136),
+    ("Step 0g: security fuzz harness self-test", "tests/test_security_fuzz_harness.sh", 61),
+    ("Step 0g2: memlab harness runtime isolation contract (#1696)", "tests/test_memlab_runtime_isolation_contract.sh", 3),
+    ("Step 0h: smoke release-fixture contract", "tests/test_smoke_fixture_contract.sh", 2),
+    ("Step 0i: parallel suite scheduler contract", "tests/test_parallel_harness_contract.sh", 10),
+    ("Step 0i2: suite failure-report contract", "tests/test_failure_report_contract.sh", 4),
+    ("Step 0i3: benchmark harness runtime isolation contract (#1696)", "tests/test_benchmark_runtime_isolation_contract.sh", 7),
+    ("Step 0j: venue parity contract (one harness, every venue)", "tests/test_venue_parity_contract.sh", 6),
+    ("Step 0k: spawn console-window contract (#1427)", "tests/test_spawn_no_window_contract.sh", 1),
+    ("Step 0l: release archive extractor contract", "tests/test_release_archive_extractor_contract.sh", 2),
+    ("Step 0m: VirusTotal release-notes + evidence contract", "tests/test_vt_release_notes_contract.sh", 2),
+    ("Step 0n: VirusTotal gate policy contract", "tests/test_vt_gate_policy_contract.sh", 9),
+    ("Step 0o: MCPB bundle contract (#1246)", "tests/test_mcpb_bundle_contract.sh", 10),
+    ("Step 0p: MCPB registry entries contract (#1246)", "tests/test_mcpb_registry_entries_contract.sh", 1),
+    ("Step 0q: release candidate derivation contract", "tests/test_release_candidate_derivation_contract.sh", 3),
+    ("Step 0r: VirusTotal candidate-selection contract", "tests/test_vt_candidate_selection_contract.sh", 4),
+    ("Step 0s: release gate-chain ordering contract", "tests/test_release_gate_chain_contract.sh", 1),
+    ("Step 0s2: release plan (version, channel, environment) contract", "tests/test_release_plan_contract.sh", 4),
+    ("Step 0s3: release-candidate reconcile contract", "tests/test_rc_reconcile_contract.sh", 1),
+    ("Step 0s4: release retry policy contract", "tests/test_release_retry_policy_contract.sh", 3),
+    ("Step 0s4b: release retry controller contract", "tests/test_release_retry_controller_contract.sh", 1),
+    ("Step 0s5: release flow wiring contract", "tests/test_release_rc_flow_contract.sh", 1),
+    ("Step 0t: test runtime isolation contract (#1691)", "tests/test_runtime_isolation_contract.sh", 2),
+    ("Step 0t2: smoke harness runtime isolation contract (#1696)", "tests/test_smoke_runtime_isolation_contract.sh", 2),
+    ("Step 0u: shell line-ending contract", "tests/test_shell_line_endings.sh", 1),
+    ("Step 0v: nomic blob generator contract", "tests/test_nomic_blob_generator_contract.sh", 1),
+    ("Step 0w: published language-count contract", "tests/test_language_count_contract.sh", 14),
+    ("Step 0x: packaging version-metadata contract", "tests/test_version_metadata_contract.sh", 5),
+    ("Step 0x2: installer Android/Termux guard contract (#1202)", "tests/test_install_android_guard.sh", 1),
+    ("Step 0y: VM leg verdict contract", "tests/test_vm_verdict_contract.sh", 2),
+    ("Step 0y2: isolated Windows venue contract", "tests/test_vm_isolation_contract.sh", 1),
+    ("Step 0y3: setup scripts install through the installers' verified path", "tests/test_setup_scripts_contract.sh", 1),
+    ("Step 0z: PR lane selector contract", "tests/test_select_lanes.sh", 26),
+    ("Step 0z1: CodeQL retraces affected prebuilt objects", "tests/test_codeql_retrace.sh", 168),
+    ("Step 0z2: lane selector history replay", "scripts/test-impact/replay-selector.sh", 1),
+    ("Step 0z3: lane-aware aggregate gates (ci-ok, shard union)", "tests/test_lane_gate_contract.sh", 10),
+    ("Step 0z4: lane wiring (PRs select, dry run and release run all)", "tests/test_lane_wiring_contract.sh", 1),
+    ("Step 0z5: test-impact shadow prediction contract", "tests/test_test_impact_predict.sh", 2),
+    ("Step 0z6: per-test coverage map builder contract", "tests/test_coverage_map.sh", 12),
+    ("Step 0z7: incremental coverage map merge contract", "tests/test_coverage_merge.sh", 1),
+    ("Step 0z8: test selection (answer -> runner filter) contract", "tests/test_test_impact_selection.sh", 4),
+]
 
-echo "=== Step 0d2: soak harness runtime isolation contract (#1696) ==="
-bash "$ROOT/tests/test_soak_runtime_isolation_contract.sh"
+def run_one(item: tuple[int, str, str]) -> tuple[int, int, str]:
+    idx, _label, rel = item
+    popen_kw: dict[str, object] = {}
+    if os.name == "nt":
+        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kw["start_new_session"] = True
+    proc = subprocess.run(
+        [bash_bin, str(root / rel)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **popen_kw,
+    )
+    return idx, proc.returncode, proc.stdout
 
-echo "=== Step 0e: Windows launcher bundle contract ==="
-bash "$ROOT/tests/test_windows_bundle_contract.sh"
+# Schedule heaviest contracts first (LPT) to avoid long tail stragglers.
+scheduled = sorted(
+    [(idx, label, rel, weight) for idx, (label, rel, weight) in enumerate(CONTRACTS)],
+    key=lambda x: (-x[3], x[0]),
+)
 
-echo "=== Step 0e2: activation refusal diagnostic contract ==="
-bash "$ROOT/tests/test_activation_diagnostic_contract.sh"
+results: dict[int, tuple[int, str]] = {}
+if jobs == 1:
+    for idx, (label, rel, _weight) in enumerate(CONTRACTS):
+        print(f"=== {label} ===", flush=True)
+        _, rc, out = run_one((idx, label, rel))
+        if out:
+            sys.stdout.write(out)
+            sys.stdout.flush()
+        if rc != 0:
+            sys.exit(rc)
+else:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futs = [pool.submit(run_one, (idx, label, rel)) for idx, label, rel, _ in scheduled]
+        for fut in concurrent.futures.as_completed(futs):
+            idx, rc, out = fut.result()
+            results[idx] = (rc, out)
 
-echo "=== Step 0e3: security gate fail-closed contract ==="
-bash "$ROOT/tests/test_security_gate_fail_closed.sh"
-
-echo "=== Step 0e4: memory-analyzer gate warning-suffix contract (#2442) ==="
-bash "$ROOT/tests/test_lint_mem_gate.sh"
-
-echo "=== Step 0f: tree-sitter runtime Makefile dependencies ==="
-bash "$ROOT/tests/test_makefile_ts_runtime_dependencies.sh"
-
-echo "=== Step 0g: security fuzz harness self-test ==="
-bash "$ROOT/tests/test_security_fuzz_harness.sh"
-
-echo "=== Step 0g2: memlab harness runtime isolation contract (#1696) ==="
-bash "$ROOT/tests/test_memlab_runtime_isolation_contract.sh"
-
-echo "=== Step 0h: smoke release-fixture contract ==="
-bash "$ROOT/tests/test_smoke_fixture_contract.sh"
-
-echo "=== Step 0i: parallel suite scheduler contract ==="
-bash "$ROOT/tests/test_parallel_harness_contract.sh"
-
-# Step 0i2: a red suite's summary must show the sanitizer report and the test
-# that was running, not only "FAIL" lines and a shadow-byte legend. Drives the
-# real summary functions with fabricated suite logs, so it runs everywhere.
-echo "=== Step 0i2: suite failure-report contract ==="
-bash "$ROOT/tests/test_failure_report_contract.sh"
-
-echo "=== Step 0i3: benchmark harness runtime isolation contract (#1696) ==="
-bash "$ROOT/tests/test_benchmark_runtime_isolation_contract.sh"
-
-echo "=== Step 0j: venue parity contract (one harness, every venue) ==="
-bash "$ROOT/tests/test_venue_parity_contract.sh"
-
-echo "=== Step 0k: spawn console-window contract (#1427) ==="
-bash "$ROOT/tests/test_spawn_no_window_contract.sh"
-
-echo "=== Step 0l: release archive extractor contract ==="
-bash "$ROOT/tests/test_release_archive_extractor_contract.sh"
-
-echo "=== Step 0m: VirusTotal release-notes + evidence contract ==="
-bash "$ROOT/tests/test_vt_release_notes_contract.sh"
-
-echo "=== Step 0n: VirusTotal gate policy contract ==="
-bash "$ROOT/tests/test_vt_gate_policy_contract.sh"
-
-echo "=== Step 0o: MCPB bundle contract (#1246) ==="
-bash "$ROOT/tests/test_mcpb_bundle_contract.sh"
-
-echo "=== Step 0p: MCPB registry entries contract (#1246) ==="
-bash "$ROOT/tests/test_mcpb_registry_entries_contract.sh"
-
-echo "=== Step 0q: release candidate derivation contract ==="
-bash "$ROOT/tests/test_release_candidate_derivation_contract.sh"
-
-echo "=== Step 0r: VirusTotal candidate-selection contract ==="
-bash "$ROOT/tests/test_vt_candidate_selection_contract.sh"
-
-echo "=== Step 0s: release gate-chain ordering contract ==="
-bash "$ROOT/tests/test_release_gate_chain_contract.sh"
-
-echo "=== Step 0s2: release plan (version, channel, environment) contract ==="
-bash "$ROOT/tests/test_release_plan_contract.sh"
-
-echo "=== Step 0s3: release-candidate reconcile contract ==="
-bash "$ROOT/tests/test_rc_reconcile_contract.sh"
-
-echo "=== Step 0s4: release retry policy contract ==="
-bash "$ROOT/tests/test_release_retry_policy_contract.sh"
-
-echo "=== Step 0s4b: release retry controller contract ==="
-bash "$ROOT/tests/test_release_retry_controller_contract.sh"
-
-echo "=== Step 0s5: release flow wiring contract ==="
-bash "$ROOT/tests/test_release_rc_flow_contract.sh"
-
-echo "=== Step 0t: test runtime isolation contract (#1691) ==="
-bash "$ROOT/tests/test_runtime_isolation_contract.sh"
-
-echo "=== Step 0t2: smoke harness runtime isolation contract (#1696) ==="
-bash "$ROOT/tests/test_smoke_runtime_isolation_contract.sh"
-
-echo "=== Step 0u: shell line-ending contract ==="
-bash "$ROOT/tests/test_shell_line_endings.sh"
-
-echo "=== Step 0v: nomic blob generator contract ==="
-bash "$ROOT/tests/test_nomic_blob_generator_contract.sh"
-
-echo "=== Step 0w: published language-count contract ==="
-bash "$ROOT/tests/test_language_count_contract.sh"
-
-echo "=== Step 0x: packaging version-metadata contract ==="
-bash "$ROOT/tests/test_version_metadata_contract.sh"
-
-echo "=== Step 0x2: installer Android/Termux guard contract (#1202) ==="
-bash "$ROOT/tests/test_install_android_guard.sh"
-
-# Step 0y: the Windows leg must not decide its verdict from an exit status that
-# the ssh/msys2_shell chain can mangle — a channel that turns 0 into 1 can turn
-# 1 into 0, and that direction reports a RED Windows leg as green. Runs
-# everywhere (it drives synthetic logs, no VM needed) because the guard it pins
-# is what every Windows verdict rests on.
-echo "=== Step 0y: VM leg verdict contract ==="
-bash "$ROOT/tests/test_vm_verdict_contract.sh"
-
-echo "=== Step 0y2: isolated Windows venue contract ==="
-bash "$ROOT/tests/test_vm_isolation_contract.sh"
-
-echo "=== Step 0y3: setup scripts install through the installers' verified path ==="
-bash "$ROOT/tests/test_setup_scripts_contract.sh"
-
-# Step 0z: PR CI runs only the lanes scripts/ci/select-lanes.sh selects, so a
-# wrong selection is a silent gate loss. The decision table, and the replay of
-# every September 2026 PR push and real failure against it.
-echo "=== Step 0z: PR lane selector contract ==="
-bash "$ROOT/tests/test_select_lanes.sh"
-echo "=== Step 0z1: CodeQL retraces affected prebuilt objects ==="
-bash "$ROOT/tests/test_codeql_retrace.sh"
-echo "=== Step 0z2: lane selector history replay ==="
-bash "$ROOT/scripts/test-impact/replay-selector.sh"
-echo "=== Step 0z3: lane-aware aggregate gates (ci-ok, shard union) ==="
-bash "$ROOT/tests/test_lane_gate_contract.sh"
-echo "=== Step 0z4: lane wiring (PRs select, dry run and release run all) ==="
-bash "$ROOT/tests/test_lane_wiring_contract.sh"
-echo "=== Step 0z5: test-impact shadow prediction contract ==="
-bash "$ROOT/tests/test_test_impact_predict.sh"
-# Step 0z6: the per-test coverage map must never report a test as executing
-# less than it did: every case where the builder cannot know (a killed forked
-# child, an unreadable profile, a failed suite) has to come out `incomplete`.
-echo "=== Step 0z6: per-test coverage map builder contract ==="
-bash "$ROOT/tests/test_coverage_map.sh"
-# Step 0z7: a push's incremental coverage map carries the suites it did not
-# re-run onto the new image's function table; a wrong remap would hand the PR
-# selection a map that claims tests ran functions they never touched.
-echo "=== Step 0z7: incremental coverage map merge contract ==="
-bash "$ROOT/tests/test_coverage_merge.sh"
-# Step 0z8: the one place a test-impact answer becomes what PR CI runs. Only a
-# well-formed, self-consistent selection may narrow; everything else runs all.
-echo "=== Step 0z8: test selection (answer -> runner filter) contract ==="
-bash "$ROOT/tests/test_test_impact_selection.sh"
+    failed = []
+    for idx, (label, rel, _weight) in enumerate(CONTRACTS):
+        rc, out = results[idx]
+        print(f"=== {label} ===", flush=True)
+        if out:
+            sys.stdout.write(out)
+        if rc != 0:
+            failed.append((label, rel, rc))
+    if failed:
+        for label, rel, rc in failed:
+            print(f"FAIL: {label} ({rel}) exited {rc}", file=sys.stderr)
+        sys.exit(1)
+PY
 
 if [ "$CONTRACTS_ONLY" -eq 1 ]; then
     echo "=== test.sh: contracts-only — every contract step passed ==="

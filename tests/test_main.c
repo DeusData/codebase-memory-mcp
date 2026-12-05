@@ -1621,6 +1621,7 @@ extern void suite_test_impact_profiles(void);
 extern void suite_test_impact_changes(void);
 extern void suite_test_impact_origins(void);
 extern void suite_test_impact_git(void);
+extern void suite_test_impact_git_b(void);
 extern void suite_test_impact_tree(void);
 extern void suite_test_impact_tree_read(void);
 extern void suite_test_impact_inventory(void);
@@ -1687,6 +1688,7 @@ extern void suite_artifact(void);
 extern void suite_sqlite_writer(void);
 extern void suite_go_lsp(void);
 extern void suite_c_lsp(void);
+extern void suite_c_lsp_b(void);
 extern void suite_php_lsp(void);
 extern void suite_member_walk(void);
 extern void suite_php_member_walk(void);
@@ -1705,6 +1707,7 @@ extern void suite_java_lsp(void);
 extern void suite_java_lsp_coverage(void);
 extern void suite_java_typed_calls(void);
 extern void suite_java_type_scope(void);
+extern void suite_java_type_scope_b(void);
 extern void suite_kotlin_lsp(void);
 extern void suite_kotlin_typed_calls(void);
 extern void suite_rust_lsp(void);
@@ -1717,6 +1720,7 @@ extern void suite_traces(void);
 extern void suite_configlink(void);
 extern void suite_doclinks(void);
 extern void suite_doc_mentions(void);
+extern void suite_doc_mentions_b(void);
 extern void suite_doc_mentions_cost(void);
 extern void suite_doc_mentions_msbuild(void);
 extern void suite_doc_links_md(void);
@@ -2466,6 +2470,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(test_impact_changes);
     RUN_SELECTED_SUITE(test_impact_origins);
     RUN_SELECTED_SUITE(test_impact_git);
+    RUN_SELECTED_SUITE(test_impact_git_b);
     RUN_SELECTED_SUITE(test_impact_tree);
     RUN_SELECTED_SUITE(test_impact_tree_read);
     RUN_SELECTED_SUITE(test_impact_inventory);
@@ -2570,6 +2575,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(type_rep);
     RUN_SELECTED_SUITE(go_lsp);
     RUN_SELECTED_SUITE(c_lsp);
+    RUN_SELECTED_SUITE(c_lsp_b);
     RUN_SELECTED_SUITE(php_lsp);
     RUN_SELECTED_SUITE(member_walk);
     RUN_SELECTED_SUITE(php_member_walk);
@@ -2589,6 +2595,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(java_lsp_coverage);
     RUN_SELECTED_SUITE(java_typed_calls);
     RUN_SELECTED_SUITE(java_type_scope);
+    RUN_SELECTED_SUITE(java_type_scope_b);
 
     /* Architecture + ADR + Louvain */
     RUN_SELECTED_SUITE(store_arch);
@@ -2607,6 +2614,7 @@ int main(int argc, char **argv) {
 
     /* Doc-comment references -> MENTIONS */
     RUN_SELECTED_SUITE(doc_mentions);
+    RUN_SELECTED_SUITE(doc_mentions_b);
     RUN_SELECTED_SUITE(doc_mentions_cost);
     RUN_SELECTED_SUITE(doc_mentions_msbuild);
     RUN_SELECTED_SUITE(doc_links_md);
