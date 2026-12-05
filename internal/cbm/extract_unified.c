@@ -1455,6 +1455,11 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJC) {
         name_node = cbm_find_child_by_kind(node, "identifier");
     }
+    /* Dart: a mixin's name has no `name` field either (cbm_dart_mixin_name),
+     * the same hole for the same reason. */
+    if (ts_node_is_null(name_node)) {
+        name_node = cbm_dart_mixin_name(ctx->language, node);
+    }
     /* Rust: impl_item has no `name` field; the implementing type is in the `type`
      * field (`impl Calc {...}` / `impl Trait for Calc {...}` both -> Calc). The
      * dedicated impl handler in push_boundary_scopes is dead code (impl_item is in

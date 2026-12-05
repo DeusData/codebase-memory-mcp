@@ -1649,6 +1649,54 @@ TEST(dart_extension_members) {
     PASS();
 }
 
+/* --- Dart: `mixin M` and `base mixin M` give the name no `name` field. The
+ * mixin is still a Class, its members are its Methods, and a call in a member
+ * is that member's call. --- */
+TEST(dart_mixin_members) {
+    CBMFileResult *r = extract("mixin M {\n"
+                               "  void helper() {}\n"
+                               "  void run() => helper();\n"
+                               "}\n"
+                               "class Job with M {}\n",
+                               CBM_LANG_DART, "t", "lib/mix.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Class", "M"));
+    ASSERT(has_def(r, "Method", "helper"));
+    ASSERT(has_def(r, "Method", "run"));
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && (strcmp(d->name, "helper") == 0 || strcmp(d->name, "run") == 0)) {
+            ASSERT_NOT_NULL(d->parent_class);
+            ASSERT_STR_EQ(d->parent_class, "t.lib.mix.M");
+        }
+    }
+    bool in_run = false;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        in_run = in_run ||
+                 (c->callee_name && strcmp(c->callee_name, "helper") == 0 && c->enclosing_func_qn &&
+                  strcmp(c->enclosing_func_qn, "t.lib.mix.M.run") == 0);
+    }
+    ASSERT_TRUE(in_run);
+    cbm_free_result(r);
+
+    r = extract("base mixin B {\n  void go() {}\n}\n", CBM_LANG_DART, "t", "lib/base_mix.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Class", "B"));
+    ASSERT(has_def(r, "Method", "go"));
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "go") == 0) {
+            ASSERT_NOT_NULL(d->parent_class);
+            ASSERT_STR_EQ(d->parent_class, "t.lib.base_mix.B");
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Groovy --- */
 TEST(groovy_class) {
     CBMFileResult *r =
@@ -17908,6 +17956,7 @@ SUITE(extraction) {
     RUN_TEST(scala_class);
     RUN_TEST(dart_class);
     RUN_TEST(dart_extension_members);
+    RUN_TEST(dart_mixin_members);
     RUN_TEST(groovy_class);
 
     /* Systems */
