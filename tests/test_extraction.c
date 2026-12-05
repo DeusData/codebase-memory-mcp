@@ -1243,6 +1243,78 @@ TEST(kotlin_parameter_marks) {
     PASS();
 }
 
+/* `override` on a member function, whatever stands beside it (`final`,
+ * `suspend`, an annotation), sets CBMDefinition.is_override; the members it
+ * overrides, a member without it, a property declared `override` and a
+ * top-level function stay unflagged. */
+static const char KT_OVERRIDES[] =
+    "package rt\n\n"
+    "interface Shape {\n    fun area(): Int\n}\n\n"
+    "abstract class Base : Shape {\n"
+    "    open fun draw() {}\n"
+    "    open suspend fun load() {}\n"
+    "    open fun tag(): Int = 0\n"
+    "    open val label: String = \"b\"\n"
+    "}\n\n"
+    "class Square : Base() {\n"
+    "    override fun area(): Int = 4\n"
+    "    final override fun draw() {}\n"
+    "    override suspend fun load() {}\n"
+    "    @Suppress(\"x\") override fun tag(): Int = 1\n"
+    "    override val label: String = \"s\"\n"
+    "    fun plain() {}\n"
+    "}\n\n"
+    "fun topLevel() {}\n";
+
+/* The definition whose qualified name ends in `.tail` (`Square.area`). */
+static const CBMDefinition *kt_def_tail(const CBMFileResult *r, const char *tail) {
+    size_t tl = strlen(tail);
+    for (int i = 0; r && i < r->defs.count; i++) {
+        const char *qn = r->defs.items[i].qualified_name;
+        size_t ql = qn ? strlen(qn) : 0;
+        if (ql > tl && qn[ql - tl - 1] == '.' && strcmp(qn + ql - tl, tail) == 0) {
+            return &r->defs.items[i];
+        }
+    }
+    return NULL;
+}
+
+static int kt_expect_override(const CBMFileResult *r, const char *tail, bool want) {
+    const CBMDefinition *d = kt_def_tail(r, tail);
+    if (d && d->is_override == want) {
+        return 1;
+    }
+    printf("\n  %s: %s\n", tail, d ? (d->is_override ? "override" : "not override") : "no def");
+    return 0;
+}
+
+TEST(kotlin_override_modifier) {
+    CBMFileResult *r = extract(KT_OVERRIDES, CBM_LANG_KOTLIN, "t", "rt/Overrides.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int ok = kt_expect_override(r, "Square.area", true);
+    ok &= kt_expect_override(r, "Square.draw", true);
+    ok &= kt_expect_override(r, "Square.load", true);
+    ok &= kt_expect_override(r, "Square.tag", true);
+    ok &= kt_expect_override(r, "Shape.area", false);
+    ok &= kt_expect_override(r, "Base.draw", false);
+    ok &= kt_expect_override(r, "Base.load", false);
+    ok &= kt_expect_override(r, "Base.tag", false);
+    ok &= kt_expect_override(r, "Square.plain", false);
+    ok &= kt_expect_override(r, "topLevel", false);
+    /* A property: whichever definition the extractor makes of it, unflagged. */
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "label") == 0 && d->is_override) {
+            printf("\n  %s: a property flagged override\n", d->qualified_name);
+            ok = 0;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* kotlinc 2.2.20 (javap): `public final class rt.Sub extends a.b.Base
  * implements rt.Outer$Inner, rt.Iface<java.lang.String>`. A supertype keeps
  * every segment as written, its type arguments stripped (the first segment
@@ -17739,6 +17811,7 @@ SUITE(extraction) {
     RUN_TEST(kotlin_declared_return_types);
     RUN_TEST(kotlin_parameter_types);
     RUN_TEST(kotlin_parameter_marks);
+    RUN_TEST(kotlin_override_modifier);
     RUN_TEST(kotlin_qualified_supertypes);
     RUN_TEST(kotlin_type_parameters);
     RUN_TEST(python_class_base_extracted_bare);

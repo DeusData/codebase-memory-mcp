@@ -1030,6 +1030,139 @@ static int kts_marks_through_pipeline(int filler) {
     return ok;
 }
 
+/* `override` through the pipeline: the stored row of a definition declared
+ * `override` holds "ov":true, every other row has no such key, and the
+ * cross registrar sets CBM_FUNC_FLAG_OVERRIDE from it. */
+static const KtsFile KTS_OVERRIDE_FILES[] = {
+    {"src/main/kotlin/om2/Base2o.kt",
+     "package om2\n"
+     "\n"
+     "open class Base2o {\n"
+     "    open fun m(x: Int): Int = x\n"
+     "}\n"},
+    {"src/main/kotlin/om2/Sub2o.kt",
+     "package om2\n"
+     "\n"
+     "class Sub2o : Base2o() {\n"
+     "    override fun m(x: Int): Int = 1\n"
+     "\n"
+     "    fun own(): Int = 2\n"
+     "}\n"},
+};
+
+/* The stored defs_json of `rel` in any project (malloc'd), NULL when the row
+ * is missing. */
+static char *kts_row_of(const char *db_path, const char *rel) {
+    char *json = NULL;
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, "SELECT defs_json FROM lsp_surface WHERE rel_path = ?1", -1, &st,
+                           NULL) == SQLITE_OK &&
+        sqlite3_bind_text(st, 1, rel, -1, SQLITE_STATIC) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
+        json = strdup((const char *)sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return json;
+}
+
+static int kts_count_text(const char *hay, const char *needle) {
+    int n = 0;
+    for (const char *p = hay ? strstr(hay, needle) : NULL; p; p = strstr(p + 1, needle)) {
+        n++;
+    }
+    return n;
+}
+
+static int kts_override_one(const CBMLSPDef *defs, int count, CBMTypeRegistry *reg,
+                            const char *qn_tail, bool want) {
+    const CBMLSPDef *d = NULL;
+    size_t tl = strlen(qn_tail);
+    for (int i = 0; i < count; i++) {
+        const char *qn = defs[i].qualified_name;
+        size_t ql = qn ? strlen(qn) : 0;
+        if (ql > tl && qn[ql - tl - 1] == '.' && strcmp(qn + ql - tl, qn_tail) == 0) {
+            d = &defs[i];
+        }
+    }
+    const CBMRegisteredFunc *f = d ? cbm_registry_lookup_func(reg, d->qualified_name) : NULL;
+    if (d && f && d->is_override == want && ((f->flags & CBM_FUNC_FLAG_OVERRIDE) != 0) == want) {
+        return 1;
+    }
+    printf("\n  %s: stored %d, registered %d (want %d)\n", qn_tail, d ? d->is_override : -1,
+           f ? (f->flags & CBM_FUNC_FLAG_OVERRIDE) != 0 : -1, want);
+    return 0;
+}
+
+static int kts_override_through_pipeline(int filler) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_ktov_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        return 0;
+    }
+    for (size_t i = 0; i < sizeof(KTS_OVERRIDE_FILES) / sizeof(KTS_OVERRIDE_FILES[0]); i++) {
+        th_write_file(TH_PATH(tmp, KTS_OVERRIDE_FILES[i].path), KTS_OVERRIDE_FILES[i].text);
+    }
+    for (int i = 0; i < filler; i++) {
+        char rel[128];
+        char body[160];
+        snprintf(rel, sizeof(rel), "src/main/kotlin/fill/Fill%d.kt", i);
+        snprintf(body, sizeof(body), "package fill\n\nclass Fill%d {\n    fun v%d(): Int = %d\n}\n",
+                 i, i, i);
+        th_write_file(TH_PATH(tmp, rel), body);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ktov.db", tmp);
+    char *base = NULL;
+    char *sub = NULL;
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    if (p && cbm_pipeline_run(p) == 0) {
+        base = kts_row_of(db_path, "src/main/kotlin/om2/Base2o.kt");
+        sub = kts_row_of(db_path, "src/main/kotlin/om2/Sub2o.kt");
+    }
+    cbm_pipeline_free(p);
+    int ok = 0;
+    if (!base || !sub) {
+        printf("\n  override: a stored surface row is missing\n");
+    } else {
+        /* The key only on the one definition declared `override`. */
+        ok = kts_count_text(sub, "\"ov\"") == 1 && kts_count_text(base, "\"ov\"") == 0;
+        if (!ok) {
+            printf("\n  override: \"ov\" keys: Sub2o.kt %d, Base2o.kt %d\n",
+                   kts_count_text(sub, "\"ov\""), kts_count_text(base, "\"ov\""));
+        }
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMLSPDef *bdefs = NULL;
+        CBMLSPDef *sdefs = NULL;
+        int bcount = cbm_lsp_surface_defs_from_json(&arena, base, &bdefs);
+        int scount = cbm_lsp_surface_defs_from_json(&arena, sub, &sdefs);
+        CBMLSPDef *all = bcount > 0 && scount > 0
+                             ? cbm_arena_alloc(&arena, (size_t)(bcount + scount) * sizeof(*all))
+                             : NULL;
+        if (all) {
+            memcpy(all, bdefs, (size_t)bcount * sizeof(*all));
+            memcpy(all + bcount, sdefs, (size_t)scount * sizeof(*all));
+            CBMTypeRegistry reg;
+            cbm_registry_init(&reg, &arena);
+            cbm_kotlin_register_lsp_defs(&arena, &reg, all, bcount + scount, NULL);
+            ok &= kts_override_one(all, bcount + scount, &reg, "Sub2o.m", true);
+            ok &= kts_override_one(all, bcount + scount, &reg, "Base2o.m", false);
+            ok &= kts_override_one(all, bcount + scount, &reg, "Sub2o.own", false);
+        } else {
+            printf("\n  override: the stored rows do not decode\n");
+            ok = 0;
+        }
+        cbm_arena_destroy(&arena);
+    }
+    free(base);
+    free(sub);
+    th_rmtree(tmp);
+    return ok;
+}
+
 /* ── Properties of one owner from several files ──────────────────────── */
 
 /* Index `files` plus `filler` small files into *ix (as kts_index). */
@@ -1153,6 +1286,16 @@ TEST(kotlin_type_scope_parameter_marks_sequential) {
 
 TEST(kotlin_type_scope_parameter_marks_parallel) {
     ASSERT_TRUE(kts_marks_through_pipeline(60));
+    PASS();
+}
+
+TEST(kotlin_type_scope_override_modifier_sequential) {
+    ASSERT_TRUE(kts_override_through_pipeline(0));
+    PASS();
+}
+
+TEST(kotlin_type_scope_override_modifier_parallel) {
+    ASSERT_TRUE(kts_override_through_pipeline(60));
     PASS();
 }
 
@@ -3652,6 +3795,8 @@ SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_ordered_signature_parallel);
     RUN_TEST(kotlin_type_scope_parameter_marks_sequential);
     RUN_TEST(kotlin_type_scope_parameter_marks_parallel);
+    RUN_TEST(kotlin_type_scope_override_modifier_sequential);
+    RUN_TEST(kotlin_type_scope_override_modifier_parallel);
     RUN_TEST(kotlin_type_scope_owner_properties_sequential);
     RUN_TEST(kotlin_type_scope_owner_properties_parallel);
     RUN_TEST(kotlin_type_scope_jvm_packages_only_sequential);

@@ -1850,6 +1850,9 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
         dst->is_singleton = src->is_singleton;
         dst->mixin_refs = src->mixin_refs ? cbm_arena_strdup(arena, src->mixin_refs) : NULL;
     }
+    if (lang == CBM_LANG_KOTLIN) {
+        dst->is_override = src->is_override;
+    }
     return 0;
 }
 

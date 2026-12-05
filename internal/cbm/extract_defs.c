@@ -6260,6 +6260,27 @@ static bool kotlin_modifiers_have_vararg(TSNode mods, const char *source) {
     return false;
 }
 
+bool cbm_kotlin_decl_is_override(TSNode decl, const char *source) {
+    uint32_t nc = ts_node_is_null(decl) ? 0 : ts_node_named_child_count(decl);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode mods = ts_node_named_child(decl, i);
+        if (strcmp(ts_node_type(mods), "modifiers") != 0) {
+            continue;
+        }
+        uint32_t mc = ts_node_named_child_count(mods);
+        for (uint32_t m = 0; m < mc; m++) {
+            TSNode mod = ts_node_named_child(mods, m);
+            uint32_t s = ts_node_start_byte(mod);
+            uint32_t e = ts_node_end_byte(mod);
+            if (strcmp(ts_node_type(mod), "member_modifier") == 0 && e - s == 8 &&
+                strncmp(source + s, "override", 8) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 int cbm_kotlin_value_params(TSNode params, const char *source, TSNode *nodes, char *marks,
                             int cap) {
     int n = 0;
@@ -6307,6 +6328,11 @@ int cbm_kotlin_value_params(TSNode params, const char *source, TSNode *nodes, ch
     }
     return n;
 }
+
+/* The Kotlin list's buffers below hold MAX_PARAMS entries, the cap's
+ * entries and the marks' terminator. */
+_Static_assert(CBM_KOTLIN_PARAM_CAP < MAX_PARAMS,
+               "CBM_KOTLIN_PARAM_CAP must leave room in the MAX_PARAMS buffers");
 
 /* Kotlin's stored parameter list (cbm_kotlin_value_params): one entry per
  * parameter, its type as written; *out_marks stays NULL when every entry is
@@ -8785,6 +8811,9 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     }
     if (ctx->language == CBM_LANG_RUBY) {
         def.is_singleton = ruby_def_is_singleton(node);
+    }
+    if (ctx->language == CBM_LANG_KOTLIN) {
+        def.is_override = cbm_kotlin_decl_is_override(node, ctx->source);
     }
 
     // Parameters — use func_node (inner function for templates)
@@ -11405,6 +11434,9 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
     }
     if (ctx->language == CBM_LANG_RUBY) {
         def.is_singleton = ruby_def_is_singleton(child);
+    }
+    if (ctx->language == CBM_LANG_KOTLIN) {
+        def.is_override = cbm_kotlin_decl_is_override(child, ctx->source);
     }
 
     TSNode params = find_function_params(child, ctx->language);

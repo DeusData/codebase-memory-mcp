@@ -3103,6 +3103,9 @@ static void kt_register_class_members(KotlinLSPContext *ctx, const char *class_q
             rf.short_name = fname;
             rf.receiver_type = class_qn;
             kt_param_shape_from_ast(ctx, &rf, c);
+            if (cbm_kotlin_decl_is_override(c, ctx->source)) {
+                rf.flags |= CBM_FUNC_FLAG_OVERRIDE;
+            }
             const CBMType **param_types = kt_signature_param_types_from_ast(ctx, c);
             const CBMType *return_type = NULL;
             /* Capture return type for chain tracking. */
@@ -6935,6 +6938,9 @@ static void kt_register_cross_def(CBMTypeRegistry *reg, CBMArena *arena, const C
             /* The stored marks: defaults and a vararg (a Java declaration's
              * varargs are not marked; it keeps min_params unknown). */
             kt_apply_param_marks(&rf, d->signature_param_marks, d->signature_param_count);
+            if (d->is_override) {
+                rf.flags |= CBM_FUNC_FLAG_OVERRIDE;
+            }
         }
         /* receiver_type distinguishes a top-level fun (NULL) from a method
          * (set) — the sole-definer fallback only matches top-level funs. */

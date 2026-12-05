@@ -121,6 +121,9 @@ typedef struct {
      * class/module's mixin macros as "|"-separated "<k>:<Const>" pairs (k = i,
      * p or e). See CBMDefinition. */
     bool is_singleton;
+    /* Kotlin only: a function declared `override` (CBMDefinition.is_override).
+     * In is_singleton's padding: the record does not grow. */
+    bool is_override;
     const char *mixin_refs;
     /* Identities of the type names this def's declared types write, resolved
      * once in the scope of the file that wrote them (src/pipeline/type_scope.h):

@@ -31,6 +31,9 @@ typedef enum {
     /* Kotlin only: one parameter is a vararg, so a call may pass more
      * arguments than the declared count (or one fewer). */
     CBM_FUNC_FLAG_VARARG = 1 << 12,
+    /* Kotlin only: declared with the `override` modifier
+     * (CBMDefinition.is_override). */
+    CBM_FUNC_FLAG_OVERRIDE = 1 << 13,
 } CBMFuncFlags;
 
 // Registered function/method with full type signature.

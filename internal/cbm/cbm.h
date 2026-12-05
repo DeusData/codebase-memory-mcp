@@ -297,6 +297,10 @@ typedef struct {
      * singleton side of its class. False for every instance method and every
      * other language. */
     bool is_singleton;
+    /* Kotlin only: a function declared with the `override` modifier
+     * (cbm_kotlin_decl_is_override). False for every other definition and
+     * language. Kept in is_singleton's padding: the record does not grow. */
+    bool is_override;
     /* Ruby only, on a class/module def: the `include`/`prepend`/`extend`
      * macros of its body as "|"-separated "<k>:<Const>" pairs, k one of i, p,
      * e, in source order ("i:Auditable|e:Finders"). NULL when none. */
@@ -1395,6 +1399,12 @@ const char *cbm_test_definition_owner_qn(const CBMFileResult *owners, TSNode fun
  * modifiers and the default value's expression that tree-sitter-kotlin puts
  * beside a parameter are no parameters. Returns the number of parameters. */
 int cbm_kotlin_value_params(TSNode params, const char *source, TSNode *nodes, char *marks, int cap);
+
+/* Whether a Kotlin declaration (a function_declaration) carries the
+ * `override` modifier: a member_modifier of that text in its modifiers. The
+ * extractor (CBMDefinition.is_override) and the Kotlin engine's own run read
+ * it through this one function. */
+bool cbm_kotlin_decl_is_override(TSNode decl, const char *source);
 
 /* GoogleTest test-case macros (TEST, TEST_F, TEST_P, TYPED_TEST, TYPED_TEST_P)
  * parse as function definitions named by the bare macro. With the gtest preset
