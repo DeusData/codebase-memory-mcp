@@ -40570,6 +40570,11 @@ SUITE(pipeline_b) {
     RUN_TEST(gitdiff_parse_hunks_no_newline_marker);
     RUN_TEST(gitdiff_parse_hunks_mode_change);
     RUN_TEST(gitdiff_parse_hunks_deletion);
+}
+
+/* Third slice of the pipeline suite, split from pipeline_b so each slice stays
+ * well under ~200s even on Windows ASan shards. */
+SUITE(pipeline_c) {
     /* Config helpers */
     RUN_TEST(configures_is_env_var_name);
     RUN_TEST(configures_normalize_config_key);
@@ -40852,6 +40857,11 @@ SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(helm_parse_error_spoils);
     RUN_TEST(helm_captures_after_a_huge_capture);
     RUN_TEST(helm_includes_of_one_name_in_a_loop);
+}
+
+/* Second half of pipeline_semantic_manifest_repro, split for parallel
+ * scheduling parity across CI shards. */
+SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(incremental_compose_dotenv_change_rebuilds);
     RUN_TEST(incremental_dockerfile_edit_keeps_docker_build_edges);
     RUN_TEST(incremental_second_build_declarer_keeps_the_edge);

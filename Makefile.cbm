@@ -436,17 +436,43 @@ EXTRACTION_SRCS = \
     $(CBM_DIR)/resolve_stats.c \
     $(CBM_DIR)/extract_scope.c
 
-# LSP resolvers (compiled as one unit via lsp_all.c)
+# LSP resolvers (30 independent translation units listed in lsp_all.c;
+# compiled per-file with -c -MMD -MP so cold builds parallelize across cores,
+# ccache caches unchanged resolvers across edits, and CodeQL traces LSP files
+# in parallel). internal/cbm/lsp_all.c remains for Go/CGo compatibility.
 LSP_SRCS = $(CBM_DIR)/lsp_all.c
+LSP_SPLIT_SRCS = \
+    $(CBM_DIR)/lsp/type_rep.c \
+    $(CBM_DIR)/lsp/scope.c \
+    $(CBM_DIR)/lsp/type_registry.c \
+    $(CBM_DIR)/lsp/member_walk.c \
+    $(CBM_DIR)/lsp/go_lsp.c \
+    $(CBM_DIR)/lsp/generated/go_stdlib_data.c \
+    $(CBM_DIR)/lsp/c_lsp.c \
+    $(CBM_DIR)/lsp/generated/c_stdlib_data.c \
+    $(CBM_DIR)/lsp/generated/cpp_stdlib_data.c \
+    $(CBM_DIR)/lsp/php_lsp.c \
+    $(CBM_DIR)/lsp/generated/php_stdlib_data.c \
+    $(CBM_DIR)/lsp/perl_lsp.c \
+    $(CBM_DIR)/lsp/generated/perl_stdlib_data.c \
+    $(CBM_DIR)/lsp/ruby_lsp.c \
+    $(CBM_DIR)/lsp/generated/ruby_stdlib_data.c \
+    $(CBM_DIR)/lsp/generated/python_stdlib_data.c \
+    $(CBM_DIR)/lsp/py_lsp.c \
+    $(CBM_DIR)/lsp/ts_lsp.c \
+    $(CBM_DIR)/lsp/cs_lsp.c \
+    $(CBM_DIR)/lsp/generated/cs_stdlib_data.c \
+    $(CBM_DIR)/lsp/java_lsp.c \
+    $(CBM_DIR)/lsp/generated/java_stdlib_data.c \
+    $(CBM_DIR)/lsp/generated/kotlin_stdlib_data.c \
+    $(CBM_DIR)/lsp/kotlin_lsp.c \
+    $(CBM_DIR)/lsp/generated/rust_stdlib_data.c \
+    $(CBM_DIR)/lsp/generated/rust_crates_seed.c \
+    $(CBM_DIR)/lsp/rust_cargo.c \
+    $(CBM_DIR)/lsp/rust_proc_macros.c \
+    $(CBM_DIR)/lsp/rust_rustdoc.c \
+    $(CBM_DIR)/lsp/rust_lsp.c
 
-# Header/source dependencies of the lsp_all unity object. lsp_all.c #includes
-# every lsp/*.c resolver, which in turn include cbm.h — and CBMCall is copied
-# BY VALUE across the lsp -> pipeline boundary (cbm_calls_push). This object is
-# compiled standalone and linked in, NOT recompiled with the rest on every link,
-# so it must list the headers/sources it pulls in. Without this, a changed struct
-# layout (e.g. a new CBMCall field) leaves a stale lsp_all.o with the old layout —
-# an ODR mismatch that under-reads the by-value struct copy. Explicit because this
-# Makefile does not use compiler auto-dependency (-MMD) generation.
 LSP_UNITY_DEPS = $(CBM_DIR)/lsp_all.c \
                  $(wildcard $(CBM_DIR)/lsp/*.c $(CBM_DIR)/lsp/*.h \
                             $(CBM_DIR)/lsp/generated/*.c $(CBM_DIR)/*.h)
@@ -1050,14 +1076,14 @@ GRAMMAR_CFLAGS_TEST = -std=c11 -D_DEFAULT_SOURCE -g -O1 -w -I$(CBM_DIR) -I$(TS_I
 GRAMMAR_CFLAGS_TSAN = -std=c11 -D_DEFAULT_SOURCE -g -O1 -w -I$(CBM_DIR) -I$(TS_INCLUDE) -I$(TS_SRC) \
                       -DCBM_ENABLE_TEST_SEAMS=1 -DCBM_SANITIZED_BUILD=1 $(TSAN_SANITIZE)
 
-# Object files for grammars + ts_runtime + lsp_all + preprocessor
+# Object files for grammars + ts_runtime + per-file LSP + preprocessor
 GRAMMAR_OBJS_TEST = $(patsubst $(CBM_DIR)/%.c,$(BUILD_DIR)/%.o,$(GRAMMAR_SRCS))
 TS_RUNTIME_OBJ_TEST = $(BUILD_DIR)/ts_runtime.o
-LSP_OBJ_TEST = $(BUILD_DIR)/lsp_all.o
+LSP_OBJ_TEST = $(patsubst %.c,$(BUILD_DIR)/tl/%.o,$(LSP_SPLIT_SRCS))
 PP_OBJ_TEST = $(BUILD_DIR)/preprocessor.o
 GRAMMAR_OBJS_TSAN = $(patsubst $(CBM_DIR)/%.c,$(BUILD_DIR)/tsan_%.o,$(GRAMMAR_SRCS))
 TS_RUNTIME_OBJ_TSAN = $(BUILD_DIR)/tsan_ts_runtime.o
-LSP_OBJ_TSAN = $(BUILD_DIR)/tsan_lsp_all.o
+LSP_OBJ_TSAN = $(patsubst %.c,$(BUILD_DIR)/sl/%.o,$(LSP_SPLIT_SRCS))
 PP_OBJ_TSAN = $(BUILD_DIR)/tsan_preprocessor.o
 
 # ── Targets ──────────────────────────────────────────────────────
@@ -1142,9 +1168,6 @@ $(BUILD_DIR)/%.o: $(CBM_DIR)/%.c $(GRAMMAR_UNITY_DEPS) | $(BUILD_DIR)
 $(BUILD_DIR)/ts_runtime.o: $(TS_RUNTIME_DEPS) | $(BUILD_DIR)
 	$(CC) $(GRAMMAR_CFLAGS_TEST) -c -o $@ $<
 
-$(BUILD_DIR)/lsp_all.o: $(LSP_UNITY_DEPS) | $(BUILD_DIR)
-	$(CC) $(GRAMMAR_CFLAGS_TEST) $(SANITIZE) $(TEST_COVERAGE_FLAGS) -c -o $@ $<
-
 $(BUILD_DIR)/preprocessor.o: $(CBM_DIR)/preprocessor.cpp | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS_TEST) -w -I$(CBM_DIR)/vendored -c -o $@ $<
 
@@ -1152,9 +1175,6 @@ $(BUILD_DIR)/tsan_%.o: $(CBM_DIR)/%.c $(GRAMMAR_UNITY_DEPS) | $(BUILD_DIR)
 	$(CC) $(GRAMMAR_CFLAGS_TSAN) -c -o $@ $<
 
 $(BUILD_DIR)/tsan_ts_runtime.o: $(TS_RUNTIME_DEPS) | $(BUILD_DIR)
-	$(CC) $(GRAMMAR_CFLAGS_TSAN) -c -o $@ $<
-
-$(BUILD_DIR)/tsan_lsp_all.o: $(LSP_UNITY_DEPS) | $(BUILD_DIR)
 	$(CC) $(GRAMMAR_CFLAGS_TSAN) -c -o $@ $<
 
 $(BUILD_DIR)/tsan_preprocessor.o: $(CBM_DIR)/preprocessor.cpp | $(BUILD_DIR)
@@ -1390,30 +1410,35 @@ $(BUILD_DIR)/test-runner-tsan: $(TSAN_RUNNER_OBJS) $(OBJS_VENDORED_TSAN) $(PROJE
 test-tsan: $(BUILD_DIR)/test-runner-tsan
 	@echo "ThreadSanitizer workers: 4"
 	@cd $(CURDIR) && set -e; \
-		daemon_suites=""; other_suites=""; \
+		pipe_suites=""; other_suites=""; daemon_suites=""; \
 		for s in $(TEST_TSAN_SUITES); do \
 			case "$$s" in \
 			mcp|daemon|daemon_*) daemon_suites="$$daemon_suites $$s" ;; \
+			pipeline) pipe_suites="$$pipe_suites $$s" ;; \
 			*) other_suites="$$other_suites $$s" ;; \
 			esac; \
 		done; \
-		if [ -n "$$daemon_suites" ] && [ -n "$$other_suites" ]; then \
+		if [ -n "$$pipe_suites" ] && [ -n "$$other_suites" ]; then \
 			tmpdir=$$(mktemp -d "$${TMPDIR:-/tmp}/cbm-tsan.XXXXXX"); \
 			trap 'rm -rf "$$tmpdir"' EXIT; \
 			CBM_WORKERS=4 TSAN_OPTIONS="$(TSAN_OPTIONS)" \
+				$(BUILD_DIR)/test-runner-tsan $$pipe_suites >"$$tmpdir/pipe.log" 2>&1 & \
+			pid_pipe=$$!; \
+			CBM_WORKERS=4 TSAN_OPTIONS="$(TSAN_OPTIONS)" \
 				$(BUILD_DIR)/test-runner-tsan $$other_suites >"$$tmpdir/other.log" 2>&1 & \
 			pid_other=$$!; \
-			CBM_WORKERS=4 TSAN_OPTIONS="$(TSAN_OPTIONS)" \
-				$(BUILD_DIR)/test-runner-tsan $$daemon_suites >"$$tmpdir/daemon.log" 2>&1 & \
-			pid_daemon=$$!; \
 			rc1=0; rc2=0; \
-			wait "$$pid_other" || rc1=$$?; \
-			wait "$$pid_daemon" || rc2=$$?; \
-			cat "$$tmpdir/other.log" "$$tmpdir/daemon.log"; \
+			wait "$$pid_pipe" || rc1=$$?; \
+			wait "$$pid_other" || rc2=$$?; \
+			cat "$$tmpdir/pipe.log" "$$tmpdir/other.log"; \
 			[ "$$rc1" -eq 0 ] && [ "$$rc2" -eq 0 ]; \
-		else \
+		elif [ -n "$$pipe_suites$$other_suites" ]; then \
 			CBM_WORKERS=4 TSAN_OPTIONS="$(TSAN_OPTIONS)" \
-				$(BUILD_DIR)/test-runner-tsan $(TEST_TSAN_SUITES); \
+				$(BUILD_DIR)/test-runner-tsan $$pipe_suites $$other_suites; \
+		fi; \
+		if [ -n "$$daemon_suites" ]; then \
+			CBM_WORKERS=4 TSAN_OPTIONS="$(TSAN_OPTIONS)" \
+				$(BUILD_DIR)/test-runner-tsan $$daemon_suites; \
 		fi
 
 # Real-binary POSIX lifecycle smoke. The endpoint is deliberately account-wide;
@@ -1427,7 +1452,7 @@ test-daemon-smoke: $(BUILD_DIR)/codebase-memory-mcp
 # Grammar/TS/LSP objects for production (compiled with relaxed warnings, -O2)
 GRAMMAR_OBJS_PROD = $(patsubst $(CBM_DIR)/%.c,$(BUILD_DIR)/prod_%.o,$(GRAMMAR_SRCS))
 TS_RUNTIME_OBJ_PROD = $(BUILD_DIR)/prod_ts_runtime.o
-LSP_OBJ_PROD = $(BUILD_DIR)/prod_lsp_all.o
+LSP_OBJ_PROD = $(patsubst %.c,$(BUILD_DIR)/pl/%.o,$(LSP_SPLIT_SRCS))
 PP_OBJ_PROD = $(BUILD_DIR)/prod_preprocessor.o
 
 # Every prod object whose flags carry a BUILD_CONFIG_SIG variable
@@ -1442,9 +1467,6 @@ $(BUILD_DIR)/prod_%.o: $(CBM_DIR)/%.c $(GRAMMAR_UNITY_DEPS) $(BUILD_DIR)/.build-
 
 $(BUILD_DIR)/prod_ts_runtime.o: $(TS_RUNTIME_DEPS) $(BUILD_DIR)/.build-config | $(BUILD_DIR)
 	$(CC) $(GRAMMAR_CFLAGS) -c -o $@ $<
-
-$(BUILD_DIR)/prod_lsp_all.o: $(LSP_UNITY_DEPS) $(BUILD_DIR)/.build-config | $(BUILD_DIR)
-	$(CC) $(GRAMMAR_CFLAGS) $(TEST_COVERAGE_FLAGS) -c -o $@ $<
 
 $(BUILD_DIR)/prod_preprocessor.o: $(CBM_DIR)/preprocessor.cpp $(BUILD_DIR)/.build-config | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS_PROD) -w -I$(CBM_DIR)/vendored -c -o $@ $<
@@ -1866,7 +1888,8 @@ security: cbm
 ALL_FIRST_PARTY_OBJS = $(sort $(TEST_RUNNER_OBJS) $(TEST_REPRO_OBJS) $(FUZZ_OBJ) \
                        $(IMAGE_PROBE_TEST_OBJS) $(TSAN_RUNNER_OBJS) \
                        $(PROD_BIN_OBJS) $(PROD_UI_BIN_OBJS))
-OBJ_SUBDIRS = $(patsubst %/,%,$(sort $(dir $(ALL_FIRST_PARTY_OBJS))))
+ALL_LSP_OBJS = $(LSP_OBJ_TEST) $(LSP_OBJ_TSAN) $(LSP_OBJ_PROD)
+OBJ_SUBDIRS = $(patsubst %/,%,$(sort $(dir $(ALL_FIRST_PARTY_OBJS) $(ALL_LSP_OBJS))))
 
 $(OBJ_SUBDIRS):
 	@mkdir -p $@
@@ -1883,4 +1906,13 @@ $(BUILD_DIR)/s/%.o: %.c $(BUILD_DIR)/.tsan-build-config | $$(@D)
 $(BUILD_DIR)/p/%.o: %.c $(BUILD_DIR)/.build-config | $$(@D)
 	$(CC) $(CFLAGS_PROD) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
--include $(ALL_FIRST_PARTY_OBJS:.o=.d)
+$(BUILD_DIR)/tl/%.o: %.c $(BUILD_DIR)/.test-build-config | $$(@D)
+	$(CC) $(GRAMMAR_CFLAGS_TEST) -DCBM_PYTHON_STDLIB_GENERATED=1 $(TEST_COVERAGE_FLAGS) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+
+$(BUILD_DIR)/sl/%.o: %.c $(BUILD_DIR)/.tsan-build-config | $$(@D)
+	$(CC) $(GRAMMAR_CFLAGS_TSAN) -DCBM_PYTHON_STDLIB_GENERATED=1 -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+
+$(BUILD_DIR)/pl/%.o: %.c $(BUILD_DIR)/.build-config | $$(@D)
+	$(CC) $(GRAMMAR_CFLAGS) -DCBM_PYTHON_STDLIB_GENERATED=1 $(TEST_COVERAGE_FLAGS) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+
+-include $(ALL_FIRST_PARTY_OBJS:.o=.d) $(ALL_LSP_OBJS:.o=.d)

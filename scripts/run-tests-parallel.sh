@@ -212,60 +212,83 @@ fi
 # greedy bin-packing using empirical cross-platform suite weights, and emit
 # each shard's slice in descending weight order so run-test-wave.py starts the
 # heaviest suites at t=0 rather than straggling on idle cores at wave end.
-# Because PAR, FLEX, and EXCL are sharded separately below, heavy exclusive
-# suites (cli, mcp, daemon_frontend, daemon_runtime, extraction) are also
-# balanced independently across shards instead of stacking onto one job.
+# Because PAR, FLEX, and EXCL are sharded separately below, each phase uses a
+# phase-aware Shard-1 bias and tie-break direction so heavy suites do not stack
+# onto Shard 1 (which also runs Step 0 contracts and Step 5 prod guards).
 shard_filter() {
-    awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" '
+    local phase="${1:-par}"
+    awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" -v phase="$phase" '
         BEGIN {
-            # Empirical weights (relative seconds across CI legs); unlisted
-            # suites get default weight 5. Pure deterministic function of
-            # (suite list, idx, total) so every shard agrees identically.
-            w["incremental"] = 1600
-            w["cli"] = 930
-            w["complexity"] = 920
-            w["pipeline"] = 890
-            w["stack_overflow_b"] = 865
-            w["pipeline_b"] = 820
-            w["php_member_walk"] = 800
-            w["test_impact_git"] = 700
-            w["test_impact_git_b"] = 640
-            w["c_lsp"] = 660
-            w["c_lsp_b"] = 655
-            w["pipeline_semantic_manifest_repro"] = 660
-            w["doc_mentions"] = 530
-            w["doc_mentions_b"] = 520
-            w["test_impact_engine"] = 505
-            w["java_type_scope"] = 470
-            w["java_type_scope_b"] = 465
-            w["mcp"] = 450
-            w["grammar_probe_f"] = 405
-            w["test_impact_tree"] = 385
-            w["edge_types_probe"] = 370
-            w["stack_overflow_a"] = 360
-            w["doc_mentions_jvm"] = 335
-            w["type_scope"] = 320
-            w["daemon_frontend"] = 315
-            w["include_path"] = 270
-            w["cypher"] = 260
-            w["edge_imports"] = 240
-            w["doc_mentions_cost"] = 235
-            w["lang_contract"] = 230
-            w["py_lsp"] = 215
-            w["lsp_resolution_probe"] = 215
-            w["watcher"] = 210
-            w["test_impact_classify"] = 200
-            w["daemon_runtime"] = 180
-            w["store_arch"] = 160
-            w["extraction"] = 150
-            w["grammar_regression"] = 140
-            w["py_lsp_stress"] = 140
-            w["httpd"] = 130
-            w["subprocess"] = 120
-            w["daemon_ipc"] = 100
-            w["daemon_application"] = 90
-            w["index_supervisor"] = 80
+            # Empirical weights (calibrated from live cross-platform CI runs);
+            # unlisted suites get default weight 5. Pure deterministic function
+            # of (suite list, phase, idx, total) so every shard agrees identically.
+            w["incremental"] = 1200
+            w["pipeline"] = 370
+            w["php_member_walk"] = 325
+            w["complexity"] = 120
+            w["complexity_b"] = 120
+            w["edge_types_probe"] = 220
+            w["grammar_probe_f"] = 210
+            w["grammar_probe_f_b"] = 205
+            w["test_impact_git_b"] = 205
+            w["test_impact_engine"] = 205
+            w["pipeline_b"] = 205
+            w["pipeline_c"] = 200
+            w["doc_mentions"] = 200
+            w["doc_mentions_b"] = 200
+            w["c_lsp_b"] = 200
+            w["test_impact_git"] = 180
+            w["lang_contract"] = 170
+            w["cli"] = 170
+            w["daemon_runtime"] = 165
+            w["stack_overflow_b"] = 165
+            w["pipeline_semantic_manifest_repro"] = 155
+            w["java_type_scope"] = 155
+            w["pipeline_semantic_manifest_repro_b"] = 150
+            w["stack_overflow_c"] = 145
+            w["daemon_frontend"] = 125
+            w["test_impact_tree"] = 120
+            w["repro_reference_precision"] = 120
+            w["include_path"] = 115
+            w["edge_imports"] = 110
+            w["type_scope"] = 110
+            w["c_lsp"] = 105
+            w["java_type_scope_b"] = 105
+            w["lsp_resolution_probe"] = 95
+            w["node_creation_probe"] = 90
+            w["doc_mentions_jvm"] = 85
+            w["matrix_new_constructs"] = 80
+            w["mcp"] = 75
+            w["doc_mentions_rs"] = 75
+            w["grammar_probe_d"] = 75
+            w["grammar_probe_e"] = 60
             w["daemon_bootstrap"] = 60
+            w["doc_mentions_go"] = 58
+            w["grammar_probe_a"] = 58
+            w["doc_mentions_cost"] = 56
+            w["pipeline_frozen"] = 54
+            w["edge_structural"] = 54
+            w["test_impact_classify"] = 52
+            w["cypher"] = 50
+            w["py_lsp"] = 48
+            w["convergence_probe"] = 48
+            w["pipeline_conventions"] = 48
+            w["doc_links_md"] = 48
+            w["artifact"] = 48
+            w["stack_overflow_a"] = 42
+            w["conditional_variants"] = 42
+            w["site_bind"] = 42
+            w["watcher"] = 40
+            w["grammar_probe_g"] = 38
+            w["grammar_probe_b"] = 38
+            w["test_impact_tree_read"] = 34
+            w["test_impact_inventory"] = 32
+            w["extraction"] = 30
+            w["httpd"] = 28
+            w["subprocess"] = 18
+            w["index_supervisor"] = 10
+            w["daemon_application"] = 5
+            w["daemon_ipc"] = 2
         }
         {
             lines[NR] = $0
@@ -286,10 +309,29 @@ shard_filter() {
                 }
             }
             for (s = 1; s <= total; s++) load[s] = 0
+            if (total > 1) {
+                # Offset Shard 1 for Step 0 contracts + Step 5 prod guards.
+                if (phase == "par") load[1] = 1000
+                else if (phase == "flex") load[1] = 60
+                else if (phase == "excl") load[1] = 20
+            }
             for (i = 1; i <= NR; i++) {
-                best = 1
-                for (s = 2; s <= total; s++) {
-                    if (load[s] < load[best]) best = s
+                if (phase == "flex") {
+                    best = total
+                    for (s = total - 1; s >= 1; s--) {
+                        if (load[s] < load[best]) best = s
+                    }
+                } else if (phase == "excl" && total > 1) {
+                    best = 2
+                    for (s = 3; s <= total; s++) {
+                        if (load[s] < load[best]) best = s
+                    }
+                    if (load[1] < load[best]) best = 1
+                } else {
+                    best = 1
+                    for (s = 2; s <= total; s++) {
+                        if (load[s] < load[best]) best = s
+                    }
                 }
                 load[best] += wt[ord[i]]
                 if (best == idx) print lines[ord[i]]
@@ -371,9 +413,9 @@ done < "$SUITES_FILE"
 # Shard the parallel wave, flex tail, and exclusive tail separately via LPT
 # bin-packing so every shard gets balanced work in all three phases and keeps
 # its own quiet tail for deadline-sensitive suites.
-shard_filter < "$PAR_FILE" > "$PAR_FILE.shard" && mv "$PAR_FILE.shard" "$PAR_FILE"
-shard_filter < "$FLEX_FILE" > "$FLEX_FILE.shard" && mv "$FLEX_FILE.shard" "$FLEX_FILE"
-shard_filter < "$EXCL_FILE" > "$EXCL_FILE.shard" && mv "$EXCL_FILE.shard" "$EXCL_FILE"
+shard_filter par < "$PAR_FILE" > "$PAR_FILE.shard" && mv "$PAR_FILE.shard" "$PAR_FILE"
+shard_filter flex < "$FLEX_FILE" > "$FLEX_FILE.shard" && mv "$FLEX_FILE.shard" "$FLEX_FILE"
+shard_filter excl < "$EXCL_FILE" > "$EXCL_FILE.shard" && mv "$EXCL_FILE.shard" "$EXCL_FILE"
 SHARD_EXPECT="$LOGDIR/suites-shard.txt"
 cat "$PAR_FILE" "$FLEX_FILE" "$EXCL_FILE" > "$SHARD_EXPECT"
 NSHARD=$(wc -l < "$SHARD_EXPECT" | tr -d ' ')

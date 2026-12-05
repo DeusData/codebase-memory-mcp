@@ -197,15 +197,110 @@ else
     fi
     # Run the non-excluded suites in parallel via the canonical parent-owned
     # wave scheduler (scripts/run-test-wave.py), keeping the exact same
-    # FLEX/EXCL tail isolation and union guard as scripts/run-tests-parallel.sh.
+    # FLEX/EXCL tail isolation, deterministic LPT sharding, shard-manifest
+    # emission, and union guard as scripts/run-tests-parallel.sh.
+    SHARD_INDEX=1
+    SHARD_TOTAL=1
+    if [ -n "${CBM_TEST_SHARD:-}" ]; then
+        if ! printf '%s' "$CBM_TEST_SHARD" | grep -qE '^[0-9]+/[0-9]+$'; then
+            echo "FATAL: CBM_TEST_SHARD must be i/N, got '$CBM_TEST_SHARD'" >&2
+            exit 1
+        fi
+        SHARD_INDEX="${CBM_TEST_SHARD%%/*}"
+        SHARD_TOTAL="${CBM_TEST_SHARD##*/}"
+        if [ "$SHARD_TOTAL" -lt 1 ] || [ "$SHARD_INDEX" -lt 1 ] ||
+            [ "$SHARD_INDEX" -gt "$SHARD_TOTAL" ]; then
+            echo "FATAL: CBM_TEST_SHARD out of range: $CBM_TEST_SHARD" >&2
+            exit 1
+        fi
+    fi
+
+    msan_shard_filter() {
+        local phase="${1:-par}"
+        awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" -v phase="$phase" '
+            BEGIN {
+                w["incremental"] = 1200
+                w["c_lsp_b"] = 340
+                w["complexity"] = 260
+                w["complexity_b"] = 255
+                w["doc_mentions"] = 240
+                w["doc_mentions_b"] = 235
+                w["doc_mentions_jvm"] = 215
+                w["pipeline"] = 185
+                w["c_lsp"] = 175
+                w["java_type_scope_b"] = 150
+                w["java_type_scope"] = 145
+                w["extraction"] = 130
+                w["stack_overflow_b"] = 115
+                w["stack_overflow_c"] = 105
+                w["pipeline_b"] = 100
+                w["pipeline_c"] = 95
+                w["pipeline_semantic_manifest_repro"] = 95
+                w["pipeline_semantic_manifest_repro_b"] = 90
+                w["stack_overflow_a"] = 88
+                w["daemon_frontend"] = 65
+                w["php_member_walk"] = 60
+                w["edge_types_probe"] = 50
+                w["mcp"] = 50
+                w["httpd"] = 36
+                w["grammar_probe_f"] = 28
+                w["grammar_probe_f_b"] = 25
+                w["daemon_runtime"] = 25
+                w["watcher"] = 12
+                w["subprocess"] = 10
+                w["index_supervisor"] = 8
+            }
+            {
+                lines[NR] = $0
+                wt[NR] = ($0 in w) ? w[$0] : 5
+            }
+            END {
+                for (i = 1; i <= NR; i++) {
+                    ord[i] = i
+                    k = i
+                    while (k > 1 && wt[ord[k]] > wt[ord[k - 1]]) {
+                        tmp = ord[k]
+                        ord[k] = ord[k - 1]
+                        ord[k - 1] = tmp
+                        k--
+                    }
+                }
+                for (s = 1; s <= total; s++) load[s] = 0
+                for (i = 1; i <= NR; i++) {
+                    if (phase == "flex") {
+                        best = total
+                        for (s = total - 1; s >= 1; s--) {
+                            if (load[s] < load[best]) best = s
+                        }
+                    } else if (phase == "excl" && total > 1) {
+                        best = 2
+                        for (s = 3; s <= total; s++) {
+                            if (load[s] < load[best]) best = s
+                        }
+                        if (load[1] < load[best]) best = 1
+                    } else {
+                        best = 1
+                        for (s = 2; s <= total; s++) {
+                            if (load[s] < load[best]) best = s
+                        }
+                    }
+                    load[best] += wt[ord[i]]
+                    if (best == idx) print lines[ord[i]]
+                }
+            }
+        '
+    }
+
     LOGDIR="build/msan/test-logs"
     rm -rf "$LOGDIR"
     mkdir -p "$LOGDIR"
+    ACTIVE_FILE="$LOGDIR/suites-active.txt"
     PAR_FILE="$LOGDIR/suites-parallel.txt"
     FLEX_FILE="$LOGDIR/suites-tail-flex.txt"
     EXCL_FILE="$LOGDIR/suites-tail-excl.txt"
     EXPECT_FILE="$LOGDIR/suites-expect.txt"
     RESULTS_FILE="$LOGDIR/results.txt"
+    : > "$ACTIVE_FILE"
     : > "$PAR_FILE"
     : > "$FLEX_FILE"
     : > "$EXCL_FILE"
@@ -224,6 +319,7 @@ else
                 continue
                 ;;
         esac
+        echo "$suite" >> "$ACTIVE_FILE"
         case " $SERIAL_SUITES " in
             *" $suite "*)
                 case " $TAIL_EXCL " in
@@ -234,9 +330,22 @@ else
             *) echo "$suite" >> "$PAR_FILE" ;;
         esac
     done
+    msan_shard_filter par < "$PAR_FILE" > "$PAR_FILE.shard" && mv "$PAR_FILE.shard" "$PAR_FILE"
+    msan_shard_filter flex < "$FLEX_FILE" > "$FLEX_FILE.shard" && mv "$FLEX_FILE.shard" "$FLEX_FILE"
+    msan_shard_filter excl < "$EXCL_FILE" > "$EXCL_FILE.shard" && mv "$EXCL_FILE.shard" "$EXCL_FILE"
     cat "$PAR_FILE" "$FLEX_FILE" "$EXCL_FILE" > "$EXPECT_FILE"
+
+    {
+        echo "leg=${CBM_TEST_LEG:-msan-clang21}"
+        echo "shard=${SHARD_INDEX}/${SHARD_TOTAL}"
+        echo "list_sha256=$(sort "$ACTIVE_FILE" | { sha256sum 2>/dev/null || shasum -a 256; } | awk '{print $1}')"
+        echo "selection_sha256=none"
+        echo "--- slice ---"
+        cat "$EXPECT_FILE"
+    } > "$LOGDIR/shard-manifest.txt"
+
     MSAN_JOBS="${CBM_MSAN_JOBS:-$(nproc)}"
-    echo "=== MSan parallel wave: $(wc -l < "$EXPECT_FILE" | tr -d ' ') suites, $MSAN_JOBS jobs ==="
+    echo "=== MSan parallel wave: $(wc -l < "$EXPECT_FILE" | tr -d ' ') of $(wc -l < "$ACTIVE_FILE" | tr -d ' ') suites (shard ${SHARD_INDEX}/${SHARD_TOTAL}), $MSAN_JOBS jobs ==="
     run_msan_wave() {
         local sfile="$1" jobs="$2"
         python3 "$ROOT/scripts/run-test-wave.py" \

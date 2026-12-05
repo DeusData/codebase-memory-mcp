@@ -17168,6 +17168,12 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_issue1527_cross_file_memo_failures_propagate);
     RUN_TEST(clsp_issue1546_cross_entry_points_read_crlf_string_splice);
     RUN_TEST(clsp_issue1527_long_binary_chain_is_not_nesting);
+}
+
+/* Second half of the C/C++ LSP suite, run as its own parallel unit so the
+ * two heaviest chain-resolution stress tests execute on separate workers
+ * instead of serializing in one suite (matches pipeline_b). */
+SUITE(c_lsp_b) {
     RUN_TEST(clsp_issue1527_long_receiver_chain_is_not_nesting);
     RUN_TEST(clsp_c_reassigned_function_pointer_calls_join_exact_occurrences);
     RUN_TEST(clsp_c_nested_function_pointer_shadow_restores_outer_target);
@@ -17547,11 +17553,6 @@ SUITE(c_lsp) {
     RUN_TEST(clsp_pattern_multi_declarator_same_line);
     RUN_TEST(clsp_pattern_struct_ptr_arrow_chain);
     RUN_TEST(clsp_pattern_constexpr_variable);
-}
-
-/* Second half of the C/C++ LSP suite, run as its own parallel unit so the
- * 778-test suite does not straggle on slower CI runners (matches pipeline_b). */
-SUITE(c_lsp_b) {
     RUN_TEST(clsp_pattern_inline_variable);
     RUN_TEST(clsp_pattern_string_view_param);
     RUN_TEST(clsp_pattern_initializer_list_constructor);

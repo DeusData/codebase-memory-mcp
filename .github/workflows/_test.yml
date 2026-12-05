@@ -49,6 +49,7 @@ jobs:
       tsan: ${{ steps.set.outputs.tsan }}
       diag: ${{ steps.set.outputs.diag }}
       lsan: ${{ steps.set.outputs.lsan }}
+      msan: ${{ steps.set.outputs.msan }}
       has_unix: ${{ steps.set.outputs.has_unix }}
       has_windows: ${{ steps.set.outputs.has_windows }}
       has_tsan: ${{ steps.set.outputs.has_tsan }}
@@ -66,11 +67,14 @@ jobs:
           # The lane names unix-macos14 and tsan-mac are kept as lane keys
           # (select-lanes.sh, ci-ok and the lane contracts key on them); both
           # run on macos-15 because GitHub retires the macos-14 image on 2026-11-02.
+          # List macos-15-intel FIRST so it claims scarce macOS runner slots
+          # (5 concurrent macOS jobs max on GitHub hosted) at t=0 of Wave 2
+          # instead of starving 15+ minutes behind Ubuntu and arm64 macOS legs.
           CORE_UNIX='[
-            {"os":"ubuntu-latest","cc":"gcc","cxx":"g++","lane":"unix-x86"},
-            {"os":"ubuntu-24.04-arm","cc":"gcc","cxx":"g++","lane":"unix-arm64"},
+            {"os":"macos-15-intel","cc":"cc","cxx":"c++","lane":"unix-macos-intel"},
             {"os":"macos-15","cc":"cc","cxx":"c++","lane":"unix-macos14"},
-            {"os":"macos-15-intel","cc":"cc","cxx":"c++","lane":"unix-macos-intel"}
+            {"os":"ubuntu-latest","cc":"gcc","cxx":"g++","lane":"unix-x86"},
+            {"os":"ubuntu-24.04-arm","cc":"gcc","cxx":"g++","lane":"unix-arm64"}
           ]'
           # Broad matrix legs are REQUIRED gates (no optional/continue-on-error
           # escape hatches): the release dry run must be all-green, every platform.
@@ -134,8 +138,8 @@ jobs:
           # every leg near ~10 min while respecting GitHub's 20 total / 5 macOS
           # concurrent runner limits.
           case "$SHARD_PROFILE" in
-            standard) N_X86=3; N_ARM=3; N_MAC=2; N_MAC_INTEL=4; N_WIN=4; N_DIAG=2; N_LSAN=2 ;;
-            pr)       N_X86=2; N_ARM=3; N_MAC=2; N_MAC_INTEL=4; N_WIN=4; N_DIAG=2; N_LSAN=2 ;;
+            standard) N_X86=3; N_ARM=2; N_MAC=2; N_MAC_INTEL=3; N_WIN=4; N_DIAG=2; N_LSAN=2; N_MSAN=2 ;;
+            pr)       N_X86=2; N_ARM=2; N_MAC=2; N_MAC_INTEL=3; N_WIN=4; N_DIAG=2; N_LSAN=2; N_MSAN=2 ;;
             *) echo "::error::unknown shard_profile '$SHARD_PROFILE'"; exit 1 ;;
           esac
           if [ "$SHARDS" = "true" ]; then
@@ -153,15 +157,18 @@ jobs:
               | $e + {shard: "\($i)/\($n)"}]' <<< "$WIN")
             DIAG=$(jq -cn --argjson n "$N_DIAG" '[range(1; $n + 1) as $i | {shard: "\($i)/\($n)"}]')
             LSAN=$(jq -cn --argjson n "$N_LSAN" '[range(1; $n + 1) as $i | {shard: "\($i)/\($n)"}]')
+            MSAN=$(jq -cn --argjson n "$N_MSAN" '[range(1; $n + 1) as $i | {shard: "\($i)/\($n)"}]')
           else
             DIAG='[{"shard":"1/1"}]'
             LSAN='[{"shard":"1/1"}]'
+            MSAN='[{"shard":"1/1"}]'
           fi
           echo "unix={\"include\":$UNIX}" >> "$GITHUB_OUTPUT"
           echo "windows={\"include\":$WIN}" >> "$GITHUB_OUTPUT"
           echo "tsan={\"include\":$TSAN}" >> "$GITHUB_OUTPUT"
           echo "diag={\"include\":$DIAG}" >> "$GITHUB_OUTPUT"
           echo "lsan={\"include\":$LSAN}" >> "$GITHUB_OUTPUT"
+          echo "msan={\"include\":$MSAN}" >> "$GITHUB_OUTPUT"
           # GitHub rejects an empty matrix, so a job whose legs were all
           # deselected is skipped through these flags instead.
           echo "has_unix=$(jq 'length > 0' <<< "$UNIX")" >> "$GITHUB_OUTPUT"
@@ -403,6 +410,11 @@ jobs:
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
           APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update
           sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y clang-21
+          # ccache was installed before clang-21, so update-ccache-symlinks did
+          # not create masquerade links for clang-21/clang++-21; without them
+          # CC=clang-21 bypasses ccache completely (~11m cold build every run).
+          sudo ln -sf /usr/bin/ccache /usr/lib/ccache/clang-21
+          sudo ln -sf /usr/bin/ccache /usr/lib/ccache/clang++-21
 
       - name: Compiler cache (content-verified, restore)
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -455,6 +467,12 @@ jobs:
           path: ${{ github.workspace }}/.ccache
           key: ccache-diag-${{ github.ref }}-${{ github.sha }}
 
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+
   # MemorySanitizer lane (stage 2). Uninitialized READS are the one
   # memory-error class no other lane covers dynamically. The image carries
   # MSan-instrumented libc++/libc++abi/libunwind + zlib (vendored C deps
@@ -479,7 +497,11 @@ jobs:
   # Per-cause detail lives in scripts/msan.sh, which is the single authoritative
   # list both venues now share.
   test-msan:
+    needs: setup-matrix
     if: ${{ inputs.lanes == 'all' || contains(fromJSON(inputs.lanes), 'msan') }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.setup-matrix.outputs.msan) }}
     runs-on: ubuntu-latest
     timeout-minutes: 180
     steps:
@@ -510,14 +532,24 @@ jobs:
         # refuses, and it aborts ("CHECK failed: msan_linux.cpp:193 ...
         # personality") before any test runs. The container shares this kernel.
         env:
+          CBM_TEST_SHARD: ${{ matrix.shard }}
+          CBM_TEST_LEG: msan-clang21
           CBM_SKIP_PERF: ${{ inputs.skip_perf && '1' || '' }}
           CCACHE_MAXSIZE: 2500M
         run: |
           sudo sysctl -w vm.mmap_rnd_bits=28 || true
           scripts/ci/msan-lane.sh run
 
-      - name: Compiler cache (save)
+      - name: Shard manifest (completeness proof)
         if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: shard-manifest-msan-${{ strategy.job-index }}
+          path: build/msan/test-logs/shard-manifest.txt
+          if-no-files-found: warn
+
+      - name: Compiler cache (save)
+        if: always() && (matrix.shard == null || startsWith(matrix.shard, '1/'))
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
@@ -596,6 +628,12 @@ jobs:
         with:
           path: ${{ github.workspace }}/.ccache
           key: ccache-lsan-${{ github.ref }}-${{ github.sha }}
+
+      - name: ccache stats
+        if: always()
+        run: ccache -s || true
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
 
   test-tsan:
     needs: setup-matrix
@@ -796,7 +834,7 @@ jobs:
   # catches it. Runs and gates on unsharded topologies too (every leg then
   # contributes one 1/1 manifest whose slice must equal the full list).
   shard-completeness:
-    needs: [test-unix, test-windows, test-diag, test-lsan-macos]
+    needs: [test-unix, test-windows, test-diag, test-lsan-macos, test-msan]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -268,12 +268,35 @@ if [ -n "$SUITES" ]; then
     exit "$?"
 fi
 
+# Secondary shards (CBM_TEST_SHARD=i/N with i > 1) run on the identical OS,
+# arch, compiler, and commit as shard 1/N. Shard 1/N runs and gates all
+# leg-level static contracts (Step 0) and binary/security guards (Steps 2b, 2c,
+# 3a, 5, 6); skipping those duplicate steps on shards 2..N saves 3-7.5 minutes
+# per secondary shard with zero coverage loss (ci-ok + shard-completeness
+# require shard 1/N to pass).
+SECONDARY_SHARD=0
+if [ "$CONTRACTS_ONLY" -eq 0 ] && [ "${CBM_TEST_SEQUENTIAL:-0}" != "1" ] &&
+    [ -n "${CBM_TEST_SHARD:-}" ]; then
+    case "$CBM_TEST_SHARD" in
+        [0-9]*/[0-9]*)
+            shard_i="${CBM_TEST_SHARD%%/*}"
+            shard_n="${CBM_TEST_SHARD##*/}"
+            if [ "$shard_n" -gt 1 ] && [ "$shard_i" -gt 1 ]; then
+                SECONDARY_SHARD=1
+            fi
+            ;;
+    esac
+fi
+
 # Step 0: fast build/security harness regressions run before the compiler-heavy
 # suite. Each contract script is self-contained (reads the repo read-only and
 # isolates any scratch files under mktemp), so running them in parallel across
 # $NPROC workers cuts Step 0 wall time by ~4x (especially on Windows MSYS2)
 # with identical coverage and deterministic Step 0a..0z8 output ordering.
 # Set CBM_CONTRACTS_SEQUENTIAL=1 to run them serially.
+if [ "$SECONDARY_SHARD" -eq 1 ]; then
+    echo "=== Step 0: skipped on secondary shard $CBM_TEST_SHARD (gated by shard 1) ==="
+else
 CONTRACT_JOBS="$NPROC"
 if [ "${CBM_CONTRACTS_SEQUENTIAL:-0}" = "1" ]; then
     CONTRACT_JOBS=1
@@ -399,6 +422,7 @@ else:
             print(f"FAIL: {label} ({rel}) exited {rc}", file=sys.stderr)
         sys.exit(1)
 PY
+fi
 
 if [ "$CONTRACTS_ONLY" -eq 1 ]; then
     echo "=== test.sh: contracts-only — every contract step passed ==="
@@ -424,12 +448,14 @@ assert_test_runner_build_config "$BUILD_DIR/test-runner" "$EXPECTED_SANITIZED"
 # assert that about the runner executing it. Runs against the runner just built
 # and BEFORE the suites: it takes seconds, and a selection that silently drops
 # tests is a property of the harness every later result depends on.
-echo "=== Step 2b: per-test selection regression (CBM_TEST_ONLY) ==="
-CBM_TEST_RUNNER="$ROOT/$BUILD_DIR/test-runner" bash "$ROOT/tests/test_harness_test_only.sh"
-# Step 2c: PR CI's test selection (smart CI) through the parallel harness — the
-# selected suites only, unknown suites and tests fail, conditional ones drop.
-echo "=== Step 2c: parallel-harness test selection regression ==="
-CBM_TEST_RUNNER="$ROOT/$BUILD_DIR/test-runner" bash "$ROOT/tests/test_harness_selection.sh"
+if [ "$SECONDARY_SHARD" -eq 0 ]; then
+    echo "=== Step 2b: per-test selection regression (CBM_TEST_ONLY) ==="
+    CBM_TEST_RUNNER="$ROOT/$BUILD_DIR/test-runner" bash "$ROOT/tests/test_harness_test_only.sh"
+    # Step 2c: PR CI's test selection (smart CI) through the parallel harness — the
+    # selected suites only, unknown suites and tests fail, conditional ones drop.
+    echo "=== Step 2c: parallel-harness test selection regression ==="
+    CBM_TEST_RUNNER="$ROOT/$BUILD_DIR/test-runner" bash "$ROOT/tests/test_harness_selection.sh"
+fi
 
 # PR CI's test selection (smart CI, the select-tests job) narrows the parallel
 # suite step and nothing else (scripts/run-tests-parallel.sh). A selection that
@@ -458,6 +484,12 @@ if [ "${CBM_TEST_SEQUENTIAL:-0}" = "1" ]; then
 else
     env ${SELECTION_ENV[@]+"${SELECTION_ENV[@]}"} \
         make -f Makefile.cbm test-par ${MAKE_ARGS[@]+"${MAKE_ARGS[@]}"}
+fi
+
+if [ "$SECONDARY_SHARD" -eq 1 ]; then
+    echo "=== Steps 3a/5/6: skipped on secondary shard $CBM_TEST_SHARD (gated by shard 1) ==="
+    echo "=== All tests passed ==="
+    exit 0
 fi
 
 # Step 3a: the runner must ignore an inherited git repository environment
