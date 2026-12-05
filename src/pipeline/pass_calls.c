@@ -410,7 +410,7 @@ static const char pc_import_blocked[] = "";
 
 static bool pc_external_import_lang(CBMLanguage lang) {
     return lang == CBM_LANG_PYTHON || lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT ||
-           lang == CBM_LANG_TSX;
+           lang == CBM_LANG_TSX || lang == CBM_LANG_GO;
 }
 
 /* Whether an import can name an external module at all: a relative path
@@ -422,6 +422,11 @@ static bool pc_import_may_be_external(CBMLanguage lang, const CBMImport *imp) {
     }
     if (lang == CBM_LANG_PYTHON) {
         return true;
+    }
+    /* Go: the standard library's client only (#2538); `http.Get` names it by
+     * nothing but the import. */
+    if (lang == CBM_LANG_GO) {
+        return strcmp(m, "net/http") == 0;
     }
     return m[0] != '/' && m[0] != '~' && m[0] != '#' && strncmp(m, "@/", PAIR_LEN) != 0;
 }
@@ -546,7 +551,10 @@ cbm_svc_kind_t cbm_pipeline_external_import_service(cbm_external_import_index_t 
     if (!index || !gbuf || !spelled || spelled_sz == 0 || !callee || !callee[0] || !u || !u[0] ||
         !pc_external_import_lang(lang) || call->requires_lsp_resolution ||
         (lang == CBM_LANG_PYTHON && call->callee_is_locally_bound) ||
-        cbm_service_pattern_route_method(callee) != NULL ||
+        /* Go's `.Get` / `.Post` are route verbs too; there only an absolute
+         * URL, which no route registration takes, is read as a request. */
+        (lang == CBM_LANG_GO ? strstr(u, "://") == NULL
+                             : cbm_service_pattern_route_method(callee) != NULL) ||
         cbm_service_pattern_is_global_fetch(callee)) {
         return CBM_SVC_NONE;
     }
@@ -1290,6 +1298,13 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     cbm_pipeline_spawn_t spawn;
     if (cbm_pipeline_spawn_site(ctx->gbuf, lang, call, imports, &res, &spawn)) {
         cbm_pipeline_emit_spawn(ctx->gbuf, source_node, call, &spawn);
+        return SKIP_ONE;
+    }
+    /* Go: `http.Get` under `import "net/http"` names that package, whatever
+     * project `Get` the registry matched by name (#2538). MUST match
+     * pass_parallel.c. */
+    if (lang == CBM_LANG_GO && calls_emit_import_service(ctx, call, source_node, rel, lang, imports,
+                                                         ext_imports, evidence)) {
         return SKIP_ONE;
     }
     if (!res.qualified_name || res.qualified_name[0] == '\0') {
