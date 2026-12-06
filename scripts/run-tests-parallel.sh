@@ -224,6 +224,7 @@ shard_filter() {
             # of (suite list, phase, idx, total) so every shard agrees identically.
             w["incremental"] = 1200
             w["php_member_walk"] = 325
+            w["doc_mentions_e"] = 240
             w["stack_overflow_b"] = 230
             w["c_lsp_b"] = 220
             w["edge_types_probe"] = 220
@@ -236,7 +237,6 @@ shard_filter() {
             w["java_type_scope_b"] = 185
             w["pipeline_c"] = 180
             w["test_impact_git"] = 180
-            w["doc_mentions_e"] = 175
             w["lang_contract"] = 170
             w["cli"] = 160
             w["pipeline_semantic_manifest_repro"] = 155
@@ -262,7 +262,7 @@ shard_filter() {
             w["node_creation_probe"] = 90
             w["doc_mentions_jvm"] = 85
             w["matrix_new_constructs"] = 80
-            w["mcp"] = 75
+            w["mcp"] = 100
             w["doc_mentions_rs"] = 75
             w["grammar_probe_d"] = 75
             w["grammar_probe_e"] = 60
@@ -316,7 +316,7 @@ shard_filter() {
             for (s = 1; s <= total; s++) load[s] = 0
             if (total > 1) {
                 # Offset Shard 1 for Step 0 contracts + Step 5 prod guards.
-                if (phase == "par") load[1] = 350
+                if (phase == "par") load[1] = 260
                 else if (phase == "flex") load[1] = 60
             }
             for (i = 1; i <= NR; i++) {

@@ -307,8 +307,10 @@ from __future__ import annotations
 import concurrent.futures
 import os
 import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 
 root = pathlib.Path(sys.argv[1])
 bash_bin = sys.argv[2]
@@ -368,59 +370,70 @@ CONTRACTS = [
     ("Step 0z8: test selection (answer -> runner filter) contract", "tests/test_test_impact_selection.sh", 4),
 ]
 
-def run_one(item: tuple[int, str, str]) -> tuple[int, int, str]:
-    idx, _label, rel = item
-    popen_kw: dict[str, object] = {}
-    if os.name == "nt":
-        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        popen_kw["start_new_session"] = True
-    proc = subprocess.run(
-        [bash_bin, str(root / rel)],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        **popen_kw,
+# Redirect each child to a temp file rather than a PIPE so an orphaned
+# grandchild (e.g. Windows pipe-holder helper) can never block subprocess.run
+# waiting for pipe EOF after the contract script itself has exited.
+# Use mkdtemp + ignore_errors cleanup so an inherited Windows handle cannot
+# raise WinError 32 on teardown.
+log_root = tempfile.mkdtemp(prefix="cbm-step0-")
+try:
+    log_dir = pathlib.Path(log_root)
+
+    def run_one(item: tuple[int, str, str]) -> tuple[int, int, str]:
+        idx, _label, rel = item
+        popen_kw: dict[str, object] = {}
+        if os.name == "nt":
+            popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kw["start_new_session"] = True
+        log_path = log_dir / f"step0-{idx}.log"
+        with open(log_path, "wb") as lf:
+            proc = subprocess.run(
+                [bash_bin, str(root / rel)],
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                **popen_kw,
+            )
+        out = log_path.read_text(encoding="utf-8", errors="replace")
+        return idx, proc.returncode, out
+
+    # Schedule heaviest contracts first (LPT) to avoid long tail stragglers.
+    scheduled = sorted(
+        [(idx, label, rel, weight) for idx, (label, rel, weight) in enumerate(CONTRACTS)],
+        key=lambda x: (-x[3], x[0]),
     )
-    return idx, proc.returncode, proc.stdout
 
-# Schedule heaviest contracts first (LPT) to avoid long tail stragglers.
-scheduled = sorted(
-    [(idx, label, rel, weight) for idx, (label, rel, weight) in enumerate(CONTRACTS)],
-    key=lambda x: (-x[3], x[0]),
-)
+    results: dict[int, tuple[int, str]] = {}
+    if jobs == 1:
+        for idx, (label, rel, _weight) in enumerate(CONTRACTS):
+            print(f"=== {label} ===", flush=True)
+            _, rc, out = run_one((idx, label, rel))
+            if out:
+                sys.stdout.write(out)
+                sys.stdout.flush()
+            if rc != 0:
+                sys.exit(rc)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            futs = [pool.submit(run_one, (idx, label, rel)) for idx, label, rel, _ in scheduled]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, rc, out = fut.result()
+                results[idx] = (rc, out)
 
-results: dict[int, tuple[int, str]] = {}
-if jobs == 1:
-    for idx, (label, rel, _weight) in enumerate(CONTRACTS):
-        print(f"=== {label} ===", flush=True)
-        _, rc, out = run_one((idx, label, rel))
-        if out:
-            sys.stdout.write(out)
-            sys.stdout.flush()
-        if rc != 0:
-            sys.exit(rc)
-else:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        futs = [pool.submit(run_one, (idx, label, rel)) for idx, label, rel, _ in scheduled]
-        for fut in concurrent.futures.as_completed(futs):
-            idx, rc, out = fut.result()
-            results[idx] = (rc, out)
-
-    failed = []
-    for idx, (label, rel, _weight) in enumerate(CONTRACTS):
-        rc, out = results[idx]
-        print(f"=== {label} ===", flush=True)
-        if out:
-            sys.stdout.write(out)
-        if rc != 0:
-            failed.append((label, rel, rc))
-    if failed:
-        for label, rel, rc in failed:
-            print(f"FAIL: {label} ({rel}) exited {rc}", file=sys.stderr)
-        sys.exit(1)
+        failed = []
+        for idx, (label, rel, _weight) in enumerate(CONTRACTS):
+            rc, out = results[idx]
+            print(f"=== {label} ===", flush=True)
+            if out:
+                sys.stdout.write(out)
+            if rc != 0:
+                failed.append((label, rel, rc))
+        if failed:
+            for label, rel, rc in failed:
+                print(f"FAIL: {label} ({rel}) exited {rc}", file=sys.stderr)
+            sys.exit(1)
+finally:
+    shutil.rmtree(log_root, ignore_errors=True)
 PY
 fi
 
@@ -534,8 +547,11 @@ from __future__ import annotations
 
 import concurrent.futures
 import os
+import pathlib
+import shutil
 import subprocess
 import sys
+import tempfile
 
 root, bash_bin, jobs_s, binary, build_dir = sys.argv[1:6]
 jobs = max(1, int(jobs_s))
@@ -561,62 +577,74 @@ GUARDS = [
       "_", root], {}, 11),
 ]
 
-def run_one(item):
-    idx, _banner, cmd, extra_env = item
-    env = dict(os.environ)
-    env.update(extra_env)
-    popen_kw = {}
-    if os.name == "nt":
-        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
-    else:
-        popen_kw["start_new_session"] = True
-    proc = subprocess.run(
-        cmd,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        **popen_kw,
+# Redirect each guard to a temp file rather than a PIPE: on Windows,
+# test_parent_watchdog.sh spawns an orphaned `sleep 3600` pipe-holder by design
+# (to prevent EOF on stdin), which inherits stdout and would block a PIPE
+# reader for 3600s after test_parent_watchdog.sh itself has exited cleanly.
+# Use mkdtemp + ignore_errors cleanup so an inherited Windows handle cannot
+# raise WinError 32 on teardown.
+log_root = tempfile.mkdtemp(prefix="cbm-step5-")
+try:
+    log_dir = pathlib.Path(log_root)
+
+    def run_one(item):
+        idx, _banner, cmd, extra_env = item
+        env = dict(os.environ)
+        env.update(extra_env)
+        popen_kw = {}
+        if os.name == "nt":
+            popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kw["start_new_session"] = True
+        log_path = log_dir / f"step5-{idx}.log"
+        with open(log_path, "wb") as lf:
+            proc = subprocess.run(
+                cmd,
+                env=env,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                **popen_kw,
+            )
+        out = log_path.read_text(encoding="utf-8", errors="replace")
+        return idx, proc.returncode, out
+
+    scheduled = sorted(
+        [(idx, b, c, e, w) for idx, (b, c, e, w) in enumerate(GUARDS)],
+        key=lambda x: (-x[4], x[0]),
     )
-    return idx, proc.returncode, proc.stdout
 
-scheduled = sorted(
-    [(idx, b, c, e, w) for idx, (b, c, e, w) in enumerate(GUARDS)],
-    key=lambda x: (-x[4], x[0]),
-)
-
-results = {}
-if jobs == 1:
-    for idx, (banner, cmd, extra_env, _w) in enumerate(GUARDS):
-        if banner:
-            print(f"=== {banner} ===", flush=True)
-        _, rc, out = run_one((idx, banner, cmd, extra_env))
-        if out:
-            sys.stdout.write(out)
-            sys.stdout.flush()
-        if rc != 0:
-            sys.exit(rc)
-else:
-    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
-        futs = [pool.submit(run_one, (idx, b, c, e)) for idx, b, c, e, _ in scheduled]
-        for fut in concurrent.futures.as_completed(futs):
-            idx, rc, out = fut.result()
-            results[idx] = (rc, out)
-    failed = []
-    for idx, (banner, _cmd, _env, _w) in enumerate(GUARDS):
-        rc, out = results[idx]
-        if banner:
-            print(f"=== {banner} ===", flush=True)
-        if out:
-            sys.stdout.write(out)
-        if rc != 0:
-            failed.append((banner or "Step 5: parent-death watchdog regression (#406/#407)", rc))
-    if failed:
-        for label, rc in failed:
-            print(f"FAIL: {label} exited {rc}", file=sys.stderr)
-        sys.exit(1)
+    results = {}
+    if jobs == 1:
+        for idx, (banner, cmd, extra_env, _w) in enumerate(GUARDS):
+            if banner:
+                print(f"=== {banner} ===", flush=True)
+            _, rc, out = run_one((idx, banner, cmd, extra_env))
+            if out:
+                sys.stdout.write(out)
+                sys.stdout.flush()
+            if rc != 0:
+                sys.exit(rc)
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+            futs = [pool.submit(run_one, (idx, b, c, e)) for idx, b, c, e, _ in scheduled]
+            for fut in concurrent.futures.as_completed(futs):
+                idx, rc, out = fut.result()
+                results[idx] = (rc, out)
+        failed = []
+        for idx, (banner, _cmd, _env, _w) in enumerate(GUARDS):
+            rc, out = results[idx]
+            if banner:
+                print(f"=== {banner} ===", flush=True)
+            if out:
+                sys.stdout.write(out)
+            if rc != 0:
+                failed.append((banner or "Step 5: parent-death watchdog regression (#406/#407)", rc))
+        if failed:
+            for label, rc in failed:
+                print(f"FAIL: {label} exited {rc}", file=sys.stderr)
+            sys.exit(1)
+finally:
+    shutil.rmtree(log_root, ignore_errors=True)
 PY
 
 echo "=== All tests passed ==="
