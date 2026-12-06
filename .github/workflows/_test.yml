@@ -342,12 +342,10 @@ jobs:
           filter: blob:none
           sparse-checkout-cone-mode: false
           sparse-checkout: |
-            pkg
-            scripts
-            tests/test_smoke_wrapper_run.py
-            install.ps1
-            install.sh
-            LICENSE
+            /*
+            !/internal/cbm/vendored/
+            !/tools/
+            !/graph-ui/
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -382,9 +380,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           filter: blob:none
+          sparse-checkout-cone-mode: false
           sparse-checkout: |
-            graph-ui
-            scripts/ci
+            /*
+            !/internal/cbm/vendored/
+            !/tools/
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

@@ -237,13 +237,15 @@ shard_filter() {
             w["incremental"] = (skip_perf == "1") ? 1 : 1200
             w["php_member_walk"] = 325
             w["doc_mentions_e"] = 240
+            w["c_lsp_b"] = 235
+            w["doc_mentions_b"] = 225
             w["edge_types_probe"] = 220
+            w["complexity_b"] = 215
             w["pipeline_b"] = 210
             w["grammar_probe_f"] = 200
             w["grammar_probe_f_b"] = 200
             w["test_impact_engine"] = 200
             w["pipeline_d"] = 195
-            w["c_lsp_b"] = 185
             w["pipeline"] = 185
             w["java_type_scope_b"] = 185
             w["pipeline_c"] = 180
@@ -251,9 +253,7 @@ shard_filter() {
             w["pipeline_semantic_manifest_repro"] = 155
             w["java_type_scope"] = 155
             w["pipeline_semantic_manifest_repro_b"] = 150
-            w["complexity_b"] = 145
             w["stack_overflow_c"] = 145
-            w["doc_mentions_b"] = 135
             w["complexity"] = 120
             w["test_impact_tree"] = 120
             w["repro_reference_precision"] = 120
@@ -328,9 +328,9 @@ shard_filter() {
             }
             for (s = 1; s <= total; s++) load[s] = 0
             if (total > 1) {
-                # Offset Shard 1 for parallel Step 0 contracts (~25s) + Step 5 prod guards (~40s).
-                if (phase == "par") load[1] = 90
-                else if (phase == "flex") load[1] = 25
+                # Offset Shard 1 for Step 0 contracts + Step 5 prod guards + ccache save (~70s wall * 4 cores).
+                if (phase == "par") load[1] = 240
+                else if (phase == "flex") load[1] = 35
             }
             for (i = 1; i <= NR; i++) {
                 if (phase == "flex") {
