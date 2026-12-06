@@ -504,7 +504,7 @@ jobs:
           gh release download "$VERSION" --repo "$GITHUB_REPOSITORY" --pattern 'release-selection.tsv' --output "$RUNNER_TEMP/release-selection.tsv"
           python3 scripts/ci/verify-release-selection.py \
             --selection "$RUNNER_TEMP/release-selection.tsv" \
-            --require-policy virustotal-v2 \
+            --require-policy virustotal-v3 \
             --archive-dir "$ARCHIVE_DIR"
           # 14 = 8 archives + 6 MCPB bundles; runtime 42 = 8×3 archive
           # sidecars + 6×3 bundle members (manifest.json, LICENSE, notices).

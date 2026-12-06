@@ -33,6 +33,7 @@ result_fields = (
     "total_engines", "malicious", "suspicious", "analysis_id",
     "microsoft_category", "microsoft_result", "policy_classification",
     "microsoft_engine_version", "microsoft_engine_update", "virustotal_url",
+    "detections", "isolated_evidence",
 )
 selection_fields = (
     "target", "selected_variant", "selected_path", "selected_sha256",
@@ -104,6 +105,8 @@ for target in targets:
             "policy_classification": classification,
             "microsoft_engine_version": "1.1.1", "microsoft_engine_update": "20260813",
             "virustotal_url": f"https://www.virustotal.com/gui/file/{sha}/detection",
+            "detections": "" if clean else "Microsoft|malicious|Trojan:Win32/Wacatac.B!ml|1.1.1|20260813",
+            "isolated_evidence": "",
         })
 
 result_by_pair = {(row["target"], row["variant"]): result for row, result in zip(candidates, results)}
@@ -140,11 +143,11 @@ for target in targets:
 
 write(root / "release-candidates.tsv", "cbm-release-candidates-v1",
       {"targets": 8, "candidates": 24}, candidate_fields, candidates)
-write(root / "virustotal-candidate-results.tsv", "cbm-virustotal-results-v2",
+write(root / "virustotal-candidate-results.tsv", "cbm-virustotal-results-v3",
       {"scan_objects": 24, "associations": 24, "min_engines_policy": 50,
        "min_completed_engines": 61, "max_completed_engines": 61}, result_fields, results)
 write(root / "release-selection.tsv", "cbm-release-selection-v1",
-      {"policy": "virustotal-v2", "targets": 8, "candidates": 24},
+      {"policy": "virustotal-v3", "targets": 8, "candidates": 24},
       selection_fields, selections)
 PY
 
@@ -254,6 +257,62 @@ run_notes "$FIX/current.md" "$FIX/low-engines.md" || \
 grep -q 'decisive engines: 49' "$FIX/low-engines.md" || \
   fail "the 49-engine count must be reported, not hidden"
 mv "$FIX/evidence/vt-results.clean.tsv" "$FIX/evidence/virustotal-candidate-results.tsv"
+
+# Policy cbm-vt-candidate-selection-v2: the release's one isolated candidate
+# (never shipped) is the exception to "notes report the shipped binary only":
+# it was a hard detection that did not block, so the notes name it with its
+# engine, label, definitions and link. Shipping it fails closed.
+cp "$FIX/evidence/virustotal-candidate-results.tsv" "$FIX/evidence/vt-results.clean.tsv"
+cp "$FIX/evidence/release-selection.tsv" "$FIX/evidence/release-selection.clean.tsv"
+isolate() { # variant: mark that linux-arm64 form isolated in results and selection
+  python3 - "$FIX/evidence" "$1" <<'PY'
+import hashlib, pathlib, sys
+root, variant = pathlib.Path(sys.argv[1]), sys.argv[2]
+sha = hashlib.sha256(f"linux-arm64:{variant}".encode()).hexdigest()
+siblings = sorted(
+    "objects/" + hashlib.sha256(f"linux-arm64:{v}".encode()).hexdigest()
+    for v in ("unstripped", "debug-stripped", "stripped") if v != variant
+)
+results = root / "virustotal-candidate-results.tsv"
+lines = results.read_text().splitlines(keepends=True)
+row = next(i for i, line in enumerate(lines) if line.startswith(f"objects/{sha}\t"))
+cells = lines[row].rstrip("\n").split("\t")
+cells[6] = "1"            # malicious
+cells[11] = "isolated"    # policy_classification
+cells[15] = "APEX|malicious|Malicious|6.849|20261204"
+cells[16] = ";".join(["APEX|6.849|20261204"] + [f"{s}=undetected" for s in siblings])
+lines[row] = "\t".join(cells) + "\n"
+results.write_text("".join(lines))
+selection = root / "release-selection.tsv"
+text = selection.read_text()
+key = variant.replace("-", "_")
+lines = text.splitlines(keepends=True)
+header = next(i for i, line in enumerate(lines) if line.startswith("target\t"))
+fields = lines[header].rstrip("\n").split("\t")
+for i in range(header + 1, len(lines)):
+    cells = lines[i].rstrip("\n").split("\t")
+    if cells[0] == "linux-arm64":
+        cells[fields.index(f"{key}_classification")] = "isolated"
+        lines[i] = "\t".join(cells) + "\n"
+selection.write_text("".join(lines))
+PY
+}
+isolate unstripped
+run_notes "$FIX/current.md" "$FIX/isolated.md" || fail "an isolated, non-shipped candidate must not fail the release notes"
+sha_iso="$(python3 -c 'import hashlib;print(hashlib.sha256(b"linux-arm64:unstripped").hexdigest())')"
+grep -Fq "**Not shipped, disclosed:** the \`linux-arm64\` unstripped candidate (\`$sha_iso\`) was flagged by a single engine, APEX (\`Malicious\`, engine 6.849, definitions 20261204)" "$FIX/isolated.md" || \
+  fail "the isolated candidate must be disclosed with product, form, sha256, engine, label and definitions"
+grep -Fq "policy \`cbm-vt-candidate-selection-v2\`" "$FIX/isolated.md" || fail "the disclosure must name the policy"
+grep -Fq "(https://www.virustotal.com/gui/file/$sha_iso/detection)" "$FIX/isolated.md" || \
+  fail "the disclosure must link the isolated candidate's VirusTotal report"
+cp "$FIX/evidence/vt-results.clean.tsv" "$FIX/evidence/virustotal-candidate-results.tsv"
+cp "$FIX/evidence/release-selection.clean.tsv" "$FIX/evidence/release-selection.tsv"
+isolate stripped
+if run_notes "$FIX/current.md" "$FIX/isolated-shipped.md"; then
+  fail "a selection whose shipped form is isolated must fail closed"
+fi
+mv "$FIX/evidence/vt-results.clean.tsv" "$FIX/evidence/virustotal-candidate-results.tsv"
+mv "$FIX/evidence/release-selection.clean.tsv" "$FIX/evidence/release-selection.tsv"
 
 cat > "$FIX/reversed.md" <<'EOF'
 <!-- cbm-security-verification:end -->
