@@ -2906,6 +2906,10 @@ static void push_lexical_boundary(TSNode node, WalkState *state, uint32_t depth)
     }
 }
 
+/* The extension type's node kind, tested for every Dart node that reaches the
+ * test: cbm_kind_in_set's symbol test, not a string compare per node. */
+static const char *dart_extension_type_kinds[] = {"extension_type_declaration", NULL};
+
 /* Dart: a class-like declaration without a definition (an unnamed extension,
  * an extension type). The walk keeps no class QN for it, so its members keep
  * their QNs; the frame records only its node, which the calls inside carry as
@@ -2930,8 +2934,11 @@ static uint32_t walk_active_lexical_scope_id(const WalkState *state) {
  * the argument part (with or without type arguments) and the node before it is
  * an identifier, neither under a dot shorthand nor under a parse error. The
  * climb runs on the walk's spare cursor, and past the parent only in a file
- * with a parse error. */
-static bool dart_bare_call(const CBMExtractCtx *ctx, TSNode node, WalkState *state) {
+ * with a parse error. That identifier goes to `callee` (its start is the call
+ * site's position; a second look-back would descend from the root again);
+ * `callee` means something only when the check returns true. */
+static bool dart_bare_call(const CBMExtractCtx *ctx, TSNode node, WalkState *state,
+                           TSNode *callee) {
     if (strcmp(ts_node_type(node), "selector") != 0 || ts_node_named_child_count(node) == 0 ||
         strcmp(ts_node_type(ts_node_named_child(node, 0)), "argument_part") != 0) {
         return false;
@@ -2940,6 +2947,7 @@ static bool dart_bare_call(const CBMExtractCtx *ctx, TSNode node, WalkState *sta
     if (ts_node_is_null(prev) || strcmp(ts_node_type(prev), "identifier") != 0) {
         return false;
     }
+    *callee = prev;
     if (!state->current_cursor || !state->occurrence_cursor ||
         !ts_node_eq(ts_tree_cursor_current_node(state->current_cursor), node)) {
         return false;
@@ -3081,9 +3089,10 @@ static void dart_note_call_site(WalkState *state, int call_index, uint32_t posit
  * (CBMCall.callee_not_bare, CBMCall.enclosing_class), and each bare call kept
  * for its locally-bound flag. */
 static void dart_call_facts(CBMExtractCtx *ctx, TSNode node, WalkState *state, int first) {
-    bool bare = dart_bare_call(ctx, node, state);
+    TSNode callee = {0};
+    bool bare = dart_bare_call(ctx, node, state, &callee);
     uint16_t enclosing = dart_class_fact(ctx, state);
-    uint32_t position = bare ? ts_node_start_byte(ts_node_prev_named_sibling(node)) : 0;
+    uint32_t position = bare ? ts_node_start_byte(callee) : 0;
     for (int i = first; i < ctx->result->calls.count; i++) {
         CBMCall *call = &ctx->result->calls.items[i];
         call->callee_not_bare = !bare;
@@ -3265,8 +3274,7 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
         } else if (ctx->language == CBM_LANG_DART) {
             dart_mark_undefined_class(state, depth, node); /* an unnamed extension */
         }
-    } else if (ctx->language == CBM_LANG_DART &&
-               strcmp(ts_node_type(node), "extension_type_declaration") == 0) {
+    } else if (ctx->language == CBM_LANG_DART && cbm_kind_in_set(node, dart_extension_type_kinds)) {
         dart_mark_undefined_class(state, depth, node);
     } else if (ctx->language == CBM_LANG_NIX && strcmp(ts_node_type(node), "binding") == 0 &&
                cbm_nix_binding_is_attrset_scope(node)) {

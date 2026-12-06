@@ -1801,6 +1801,67 @@ TEST(dart_call_locally_bound) {
     PASS();
 }
 
+/* --- Dart: a binding's climbs step up the walk's own path in a tree without
+ * an error, and climb from the node in a tree with one, where each such climb
+ * is counted as a slow parent fallback. The same file without and with an
+ * error elsewhere: no fallback without it, some with it, and the same calls
+ * bound in both. --- */
+#define DART_BOUND_FILE                         \
+    "void helper() {}\n"                        \
+    "class Job {\n"                             \
+    "  Job(void Function(String) log) {\n"      \
+    "    log('x');\n"                           \
+    "  }\n"                                     \
+    "  void local() {\n"                        \
+    "    final helper = () {};\n"               \
+    "    helper();\n"                           \
+    "  }\n"                                     \
+    "  void fn() {\n"                           \
+    "    void inner() {}\n"                     \
+    "    inner();\n"                            \
+    "  }\n"                                     \
+    "  void loop(List<void Function()> fs) {\n" \
+    "    for (final f in fs) {\n"               \
+    "      f();\n"                              \
+    "    }\n"                                   \
+    "  }\n"                                     \
+    "  void plain() {\n"                        \
+    "    helper();\n"                           \
+    "  }\n"                                     \
+    "}\n"
+TEST(dart_call_bound_with_and_without_an_error) {
+    static const char *const sources[] = {DART_BOUND_FILE, DART_BOUND_FILE "int broken = ;\n"};
+    const struct {
+        const char *callee;
+        int line;
+        bool bound;
+    } want[] = {{"log", 4, true},
+                {"helper", 8, true},
+                {"inner", 12, true},
+                {"f", 16, true},
+                {"helper", 20, false}};
+    for (int k = 0; k < 2; k++) {
+        cbm_usage_field_lookup_test_reset();
+        CBMFileResult *r = extract(sources[k], CBM_LANG_DART, "t", "lib/bound.dart");
+        uint64_t fallbacks = cbm_usage_slow_parent_fallback_test_count();
+        ASSERT_NOT_NULL(r);
+        ASSERT_EQ(r->tree_has_error, k == 1);
+        if (k == 0) {
+            ASSERT_EQ(fallbacks, 0);
+        } else {
+            ASSERT_TRUE(fallbacks > 0);
+        }
+        for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+            const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
+            ASSERT_NOT_NULL(c);
+            ASSERT_EQ(c->callee_is_locally_bound, want[i].bound);
+        }
+        cbm_free_result(r);
+    }
+    PASS();
+}
+#undef DART_BOUND_FILE
+
 /* --- Dart: a parameter, or in a getter a local, named like a method of the
  * class and called bare in a member's body is that binding's call, in every
  * member kind with a body; the Dart SDK runs the binding in each. Whatever
@@ -19045,6 +19106,7 @@ SUITE(extraction) {
     RUN_TEST(dart_mixin_members);
     RUN_TEST(dart_call_bare_shape);
     RUN_TEST(dart_call_locally_bound);
+    RUN_TEST(dart_call_bound_with_and_without_an_error);
     RUN_TEST(dart_call_bound_in_every_member_kind);
     RUN_TEST(dart_call_bound_where_signatures_nest);
     RUN_TEST(dart_call_bound_where_rejected_defaults_nest);
