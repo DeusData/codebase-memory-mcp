@@ -1823,7 +1823,10 @@ static void cbm_posix_reset_child_signals(void) {
 #define SYS_close_range 436
 #endif
 
-#ifdef CBM_ENABLE_TEST_SEAMS
+/* Only the close_range path reads this, so it exists only where that path
+ * does: elsewhere it is set but never read, which clang 23 rejects
+ * (-Wunused-but-set-global). */
+#if defined(CBM_ENABLE_TEST_SEAMS) && defined(__linux__) && defined(SYS_close_range)
 static bool g_force_close_range_enosys = false;
 #endif
 
@@ -1849,7 +1852,11 @@ static cbm_fd_close_strategy_t cbm_posix_close_fds_from(int lowfd, long max_fd) 
 
 #ifdef CBM_ENABLE_TEST_SEAMS
 void cbm_subprocess_force_close_range_enosys_for_testing(bool force) {
+#if defined(__linux__) && defined(SYS_close_range)
     g_force_close_range_enosys = force;
+#else
+    (void)force; /* no close_range path here: the loop is the only strategy */
+#endif
 }
 cbm_fd_close_strategy_t cbm_subprocess_close_fds_from_for_testing(int lowfd, long max_fd) {
     return cbm_posix_close_fds_from(lowfd, max_fd);
