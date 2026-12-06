@@ -496,6 +496,7 @@ static bool push_scope(WalkState *state, uint8_t kind, uint32_t depth, const cha
     f->prev_callee_expr = state->callee_expr;
     f->prev_callee_leaf = state->callee_leaf;
     f->prev_inside_import = state->inside_import;
+    f->prev_dart_in_member_body = state->dart_in_member_body;
     f->prev_loop_depth = state->loop_depth;
     f->prev_branch_depth = state->branch_depth;
     switch (kind) {
@@ -620,6 +621,7 @@ static void pop_expired_scopes(WalkState *state, uint32_t cur_depth) {
         state->callee_expr = f->prev_callee_expr;
         state->callee_leaf = f->prev_callee_leaf;
         state->inside_import = f->prev_inside_import;
+        state->dart_in_member_body = f->prev_dart_in_member_body;
         state->loop_depth = f->prev_loop_depth;
         state->branch_depth = f->prev_branch_depth;
         py_param_unwind_to(state, f->prev_py_param_stack_count);
@@ -2953,12 +2955,21 @@ static int dart_class_def_cmp(const void *left, const void *right) {
 /* Dart: the class-like declaration around a call (CBMCall.enclosing_class),
  * from the walk's class frame: 1 + the index of its definition, found among
  * the file's class-like definitions (sorted once, then searched; the last QN
- * is kept, since a class's calls come together). A QN with no definition, an
- * index past the encodable range or a failed allocation is no fact. */
+ * is kept, since a class's calls come together). Only a call inside a
+ * member's body gets it: in class-level code (a field initialiser, a
+ * constructor's initialiser list or redirection, a parameter's default) the
+ * walk does not model what a name there binds, so such a call gets no fact,
+ * decided before the kept QN is read. A QN with no definition, an index past
+ * the encodable range or a failed allocation is no fact either. */
 static uint16_t dart_class_fact(const CBMExtractCtx *ctx, WalkState *state) {
+    if (!state->enclosing_class_qn && ts_node_is_null(state->enclosing_class_node)) {
+        return CBM_CALL_CLASS_NONE;
+    }
+    if (!state->dart_in_member_body) {
+        return CBM_CALL_CLASS_UNKNOWN;
+    }
     if (!state->enclosing_class_qn) {
-        return ts_node_is_null(state->enclosing_class_node) ? CBM_CALL_CLASS_NONE
-                                                            : CBM_CALL_CLASS_UNDEFINED;
+        return CBM_CALL_CLASS_UNDEFINED;
     }
     if (state->dart_last_class_qn == state->enclosing_class_qn) {
         return state->dart_last_class_fact;
@@ -3253,6 +3264,13 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
             prev = ts_node_prev_sibling(prev);
         }
         if (!ts_node_is_null(prev)) {
+            /* A member's body follows its method_signature; a local or a
+             * top-level function's follows a function_signature. Inside a
+             * member's body (dart_in_member_body, which the frame pushed here
+             * saves and its pop restores) the walk models the parameters and
+             * locals around a call; functions nested in it inherit that. */
+            bool member_body = strcmp(ts_node_type(prev), "method_signature") == 0;
+            int frames = state->scope_top;
             const char *fqn = compute_func_qn(ctx, prev, spec, state);
             if (fqn) {
                 bool exact_pending =
@@ -3277,6 +3295,9 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                 push_existing_lexical_scope(state, SCOPE_LEXICAL, depth, NULL,
                                             state->split_function_scope_id, node);
                 split_pending_consumed(state);
+            }
+            if (member_body && state->scope_top > frames) {
+                state->dart_in_member_body = true;
             }
         }
     } else if (ctx->language == CBM_LANG_LLVM_IR &&

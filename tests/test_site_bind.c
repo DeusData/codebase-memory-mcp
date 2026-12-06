@@ -811,10 +811,17 @@ static const sb_src_t SB_DART_INIT[] = {
      "  static final x = helper();\n  final y = helper();\n}\n\n"
      "void main() {\n  print(Job.x);\n  print(Job().y);\n}\n"},
     {"lib/tools.dart", "String helper() {\n  print('tools.helper');\n  return 't';\n}\n"}};
+static const sb_src_t SB_DART_SUPER_BODY[] = {
+    {"bin/main.dart", "class B {\n  B(int Function() compute);\n}\n\nclass C extends B {\n"
+                      "  C(super.compute) {\n    print(compute());\n  }\n\n  int compute() {\n"
+                      "    print('C.compute');\n    return 0;\n  }\n}\n\nvoid main() {\n  C(() {\n"
+                      "    print('super parameter');\n    return 9;\n  });\n}\n"}};
 
 /* The eight shapes the row answers: a method, a static method, a `show`
- * import, a mixin, an extension, an enum, a closure in a method, and field
- * initialisers (the call leaves from the file's module, as on main). */
+ * import, a mixin, an extension, an enum, a closure in a method, and a
+ * super-parameter's name called in the constructor's body, where the
+ * parameter is not in scope and the method is the call (the call leaves from
+ * the file's module, as on main). */
 static const sb_dart_case_t SB_DART_RIGHT[] = {
     {"method", SB_DART_METHOD, SB_NFILES(SB_DART_METHOD), "bin.main.Job.run", "bin.main.Job.helper",
      "lib.tools.helper", NULL},
@@ -830,8 +837,8 @@ static const sb_dart_case_t SB_DART_RIGHT[] = {
      "lib.tools.helper", NULL},
     {"closure", SB_DART_CLOSURE, SB_NFILES(SB_DART_CLOSURE), "bin.main.Job.run",
      "bin.main.Job.helper", "lib.tools.helper", NULL},
-    {"initialiser", SB_DART_INIT, SB_NFILES(SB_DART_INIT), "bin.main", "bin.main.Job.helper",
-     "lib.tools.helper", NULL},
+    {"super_body", SB_DART_SUPER_BODY, SB_NFILES(SB_DART_SUPER_BODY), "bin.main",
+     "bin.main.C.compute", NULL, NULL},
 };
 
 static const sb_src_t SB_DART_INHERITED[] = {
@@ -895,7 +902,9 @@ static const sb_src_t SB_DART_GETTER[] = {
  * from an import (the import wins), an `on` type's method, a top-level
  * caller, a local holding a tear-off, the file's own top-level function,
  * an unnamed extension, an extension type, a field and a getter of the
- * name.
+ * name, and field initialisers: class-level code, where the walk does not
+ * model what a name binds, so the call carries no class fact (the SDK runs
+ * Job.helper there; main's edge, which the row no longer replaces, does not).
  * Main's edge is asserted where it draws one. */
 static const sb_dart_case_t SB_DART_STAY[] = {
     {"inherited", SB_DART_INHERITED, SB_NFILES(SB_DART_INHERITED), "bin.main.Job.run", NULL,
@@ -916,6 +925,8 @@ static const sb_dart_case_t SB_DART_STAY[] = {
      NULL, "bin.main.helper", "same_module"},
     {"field", SB_DART_FIELD, SB_NFILES(SB_DART_FIELD), "bin.main.Job.run", NULL, NULL, NULL},
     {"getter", SB_DART_GETTER, SB_NFILES(SB_DART_GETTER), "bin.main.Job.run", NULL, NULL, NULL},
+    {"initialiser", SB_DART_INIT, SB_NFILES(SB_DART_INIT), "bin.main", NULL, "lib.tools.helper",
+     "suffix_match"},
 };
 
 /* Write a Dart package: its pubspec, `files`, and `pad` small libraries
@@ -1122,6 +1133,7 @@ typedef struct {
     bool incomplete; /* parse_incomplete: false where recovery hid the error */
     const char *src; /* the caller and the method a wrong answer would reach */
     const char *tgt;
+    bool class_level; /* a call in class-level code: the record carries no class fact */
 } sb_dart_abstain_t;
 
 /* The input's premise holds: 1, or 0 after printing what differs. */
@@ -1130,9 +1142,11 @@ static int sb_dart_premise(const sb_dart_abstain_t *a) {
         cbm_extract_file(a->text, (int)strlen(a->text), CBM_LANG_DART, "t", a->rel, 0, NULL, NULL);
     const CBMCall *c = sb_dart_call_at(r, a->callee, a->line);
     int ok = c && c->callee_not_bare == a->not_bare && c->callee_is_locally_bound == a->bound &&
-             c->enclosing_class != CBM_CALL_CLASS_UNKNOWN &&
-             c->enclosing_class < CBM_CALL_CLASS_UNDEFINED && r->tree_has_error == a->tree_error &&
-             r->parse_incomplete == a->incomplete && !r->has_error;
+             (a->class_level ? c->enclosing_class == CBM_CALL_CLASS_UNKNOWN
+                             : c->enclosing_class != CBM_CALL_CLASS_UNKNOWN &&
+                                   c->enclosing_class < CBM_CALL_CLASS_UNDEFINED) &&
+             r->tree_has_error == a->tree_error && r->parse_incomplete == a->incomplete &&
+             !r->has_error;
     printf("\n  [%s] %s line %d: %s not_bare %d bound %d class %u; tree_has_error %d "
            "parse_incomplete %d has_error %d\n",
            a->rel, a->callee, a->line, c ? "found" : "MISSING", c ? c->callee_not_bare : -1,
@@ -1195,8 +1209,105 @@ TEST(site_bind_dart_locally_bound_has_no_answer) {
                                             "Function() helper) {\n    helper();\n  }\n"
                                             "}\n",
                                             "helper", 4, false, true, false, false,
-                                            "lib.bound.Job.run", "lib.bound.Job.helper"}};
+                                            "lib.bound.Job.run", "lib.bound.Job.helper", false}};
     ASSERT_TRUE(sb_dart_abstains("bound", in, SB_NFILES(in)));
+    PASS();
+}
+
+/* Each input's premise holds, and no edge of the database is the row's
+ * answer, on both routes: 1, or 0 after printing what differs. */
+static int sb_dart_none_on_both(const char *name, const sb_dart_abstain_t *in, int n) {
+    int ok = 1;
+    sb_src_t files[16];
+    for (int i = 0; i < n && i < 16; i++) {
+        ok &= sb_dart_premise(&in[i]);
+        files[i] = (sb_src_t){in[i].rel, in[i].text};
+    }
+    char prefix[64];
+    snprintf(prefix, sizeof(prefix), "sb_dart_%s", name);
+    char *tmp = th_mktempdir(prefix);
+    if (!tmp) {
+        return 0;
+    }
+    char dir[512];
+    char seq[512];
+    char par[512];
+    snprintf(dir, sizeof(dir), "%s/app", tmp);
+    snprintf(seq, sizeof(seq), "%s/seq.db", tmp);
+    snprintf(par, sizeof(par), "%s/par.db", tmp);
+    int indexed =
+        sb_dart_write(dir, files, n < 16 ? n : 16, 55) == 0 && sb_dart_both(dir, seq, par) == 0;
+    ok &= indexed;
+    ok &= indexed && sb_dart_none(seq, "sequential");
+    ok &= indexed && sb_dart_none(par, "parallel");
+    th_cleanup(tmp);
+    return ok;
+}
+
+/* Class-level code: a call where the walk does not model what a name binds
+ * carries no class fact, and the row gives it no answer, although the class
+ * declares a method of the called name. The SDK runs the binding in each: a
+ * loop variable, a switch-arm variable and an if-case variable in field
+ * initialisers; a super-parameter in an initialiser list, before no body and
+ * before a body; a constructor's parameter in a field initialiser, a
+ * this(...) redirection, a super(...) call and an assert of the list. The
+ * premise of each of these leaves the class fact the only check that
+ * withholds the answer: the calls are bare, unbound and in clean trees.
+ * Beside them a static method's parameter, which its body binds, is no answer
+ * either; there the local binding withholds it. */
+TEST(site_bind_dart_class_level_code_has_no_answer) {
+    static const sb_dart_abstain_t in[] = {
+        {"lib/rv1a.dart",
+         "class C {\n  static int helper() {\n    print('C.helper');\n    return 0;\n  }\n\n"
+         "  static final List<int Function()> fs = [\n    () {\n      print('loop variable');\n"
+         "      return 1;\n    }\n  ];\n"
+         "  static final List<int> xs = [for (final helper in fs) helper()];\n}\n",
+         "helper", 13, false, false, false, false, "lib.rv1a", "lib.rv1a.C.helper", true},
+        {"lib/rv1b.dart",
+         "class D {\n  static int helper() {\n    print('D.helper');\n    return 0;\n  }\n\n"
+         "  static final int Function() f = () {\n    print('arm variable');\n    return 2;\n"
+         "  };\n  static final int y = switch (f) { final helper => helper() };\n}\n",
+         "helper", 11, false, false, false, false, "lib.rv1b", "lib.rv1b.D.helper", true},
+        {"lib/rv1c.dart",
+         "class E {\n  static int helper() {\n    print('E.helper');\n    return 0;\n  }\n\n"
+         "  static final Object o = () {\n    print('case variable');\n    return 3;\n  };\n"
+         "  static final List<int> zs = [if (o case final int Function() helper) helper()];\n"
+         "}\n",
+         "helper", 11, false, false, false, false, "lib.rv1c", "lib.rv1c.E.helper", true},
+        {"lib/rv2.dart",
+         "class Log {\n  static void write(String m) {\n    print('Log.write $m');\n  }\n\n"
+         "  static void using(void Function(String) write) {\n    write('x');\n  }\n}\n",
+         "write", 7, false, true, false, false, "lib.rv2.Log.using", "lib.rv2.Log.write", false},
+        {"lib/rv3.dart",
+         "class B {\n  B(int Function() compute);\n}\n\nclass C extends B {\n  final int size;\n"
+         "  C(super.compute) : size = compute();\n  int compute() {\n    print('C.compute');\n"
+         "    return 0;\n  }\n}\n",
+         "compute", 7, false, false, false, false, "lib.rv3", "lib.rv3.C.compute", true},
+        {"lib/rv4a.dart",
+         "class Cache {\n  final int size;\n  Cache(int Function() compute) : size = compute();\n"
+         "  int compute() {\n    print('Cache.compute');\n    return 0;\n  }\n}\n",
+         "compute", 3, false, false, false, false, "lib.rv4a", "lib.rv4a.Cache.compute", true},
+        {"lib/rv4b.dart",
+         "class Cache {\n  final int size;\n  Cache(this.size);\n"
+         "  Cache.from(int Function() compute) : this(compute());\n  int compute() {\n"
+         "    print('Cache.compute');\n    return 0;\n  }\n}\n",
+         "compute", 4, false, false, false, false, "lib.rv4b", "lib.rv4b.Cache.compute", true},
+        {"lib/rv4c.dart",
+         "class Base {\n  final int size;\n  Base(this.size);\n}\n\nclass Cache extends Base {\n"
+         "  Cache(int Function() compute) : super(compute());\n  int compute() {\n"
+         "    print('Cache.compute');\n    return 0;\n  }\n}\n",
+         "compute", 7, false, false, false, false, "lib.rv4c", "lib.rv4c.Cache.compute", true},
+        {"lib/rv4d.dart",
+         "class Cache {\n  Cache(bool Function() compute) : assert(compute());\n"
+         "  bool compute() {\n    print('Cache.compute');\n    return true;\n  }\n}\n",
+         "compute", 2, false, false, false, false, "lib.rv4d", "lib.rv4d.Cache.compute", true},
+        {"lib/superinit.dart",
+         "class B {\n  final int Function() f;\n  B(int Function() helper) : f = helper;\n}\n\n"
+         "class C extends B {\n  static int helper() {\n    print('C.helper');\n    return 1;\n"
+         "  }\n\n  final int y;\n  C(super.helper) : y = helper() {\n    print('body');\n  }\n}\n",
+         "helper", 13, false, false, false, false, "lib.superinit", "lib.superinit.C.helper", true},
+    };
+    ASSERT_TRUE(sb_dart_none_on_both("class_level", in, SB_NFILES(in)));
     PASS();
 }
 
@@ -1206,7 +1317,7 @@ TEST(site_bind_dart_receiver_named_has_no_answer) {
     static const sb_dart_abstain_t in[] = {
         {"lib/receiver.dart",
          "class Job {\n  int size() => 1;\n  void run() {\n    size.toString();\n  }\n}\n", "size",
-         4, true, false, false, false, "lib.receiver.Job.run", "lib.receiver.Job.size"}};
+         4, true, false, false, false, "lib.receiver.Job.run", "lib.receiver.Job.size", false}};
     ASSERT_TRUE(sb_dart_abstains("receiver", in, SB_NFILES(in)));
     PASS();
 }
@@ -1220,17 +1331,20 @@ TEST(site_bind_dart_receiver_named_has_no_answer) {
 TEST(site_bind_dart_parse_error_has_no_answer) {
     static const sb_dart_abstain_t in[] = {
         {"lib/brace.dart", "class Job {\n  void helper() {}\n  void run() => helper();\n}\n}\n",
-         "helper", 3, false, false, true, true, "lib.brace.Job.run", "lib.brace.Job.helper"},
+         "helper", 3, false, false, true, true, "lib.brace.Job.run", "lib.brace.Job.helper", false},
         {"lib/broken.dart",
          "class Job {\n  void helper() {}\n  void run() => helper();\n}\n\nvoid broken( {}\n",
-         "helper", 3, false, false, true, true, "lib.broken.Job.run", "lib.broken.Job.helper"},
+         "helper", 3, false, false, true, true, "lib.broken.Job.run", "lib.broken.Job.helper",
+         false},
         {"lib/member.dart",
          "class Job {\n  void helper() {}\n  void run() => helper();\n  new Job.make();\n}\n",
-         "helper", 3, false, false, true, true, "lib.member.Job.run", "lib.member.Job.helper"},
+         "helper", 3, false, false, true, true, "lib.member.Job.run", "lib.member.Job.helper",
+         false},
         {"lib/header.dart",
          "class Job {\n  void helper() {}\n  void run() => helper();\n}\n\n"
          "class Other<T,, U> {\n  void f() {}\n}\n",
-         "helper", 3, false, false, true, false, "lib.header.Job.run", "lib.header.Job.helper"}};
+         "helper", 3, false, false, true, false, "lib.header.Job.run", "lib.header.Job.helper",
+         false}};
     ASSERT_TRUE(sb_dart_abstains("parse", in, SB_NFILES(in)));
     PASS();
 }
@@ -1563,6 +1677,7 @@ SUITE(site_bind_dart) {
     RUN_TEST(site_bind_dart_own_method_is_proven);
     RUN_TEST(site_bind_dart_other_shapes_stay);
     RUN_TEST(site_bind_dart_locally_bound_has_no_answer);
+    RUN_TEST(site_bind_dart_class_level_code_has_no_answer);
     RUN_TEST(site_bind_dart_receiver_named_has_no_answer);
     RUN_TEST(site_bind_dart_parse_error_has_no_answer);
     RUN_TEST(site_bind_dart_incremental_equals_full);

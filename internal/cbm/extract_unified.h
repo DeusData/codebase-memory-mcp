@@ -91,6 +91,7 @@ typedef struct {
     TSNode prev_callee_expr;
     TSNode prev_callee_leaf;
     bool prev_inside_import;
+    bool prev_dart_in_member_body;
     int prev_loop_depth;
     int prev_branch_depth;
     /* #1912: py_param_stack height on entry. Pop unwinds back to it, so a
@@ -201,6 +202,11 @@ typedef struct {
     bool inside_import;                 // within an import_node_types subtree
     int loop_depth;                     // count of enclosing loop scopes (for bottleneck metrics)
     int branch_depth;                   // count of enclosing branch scopes
+    /* Dart: the walk is inside a member's body (the body after a
+     * method_signature), where the parameters and locals around a call are
+     * modelled; class-level code (a field initialiser, a constructor's
+     * initialiser list, a parameter's default) is not. Saved per frame. */
+    bool dart_in_member_body;
 
     CBMArena *arena;
     CBMWalkScope *scopes;

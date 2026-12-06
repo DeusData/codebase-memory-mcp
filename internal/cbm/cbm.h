@@ -475,7 +475,8 @@ typedef struct {
                                      // of the walk when a local binding (a parameter, local,
                                      // loop, pattern or catch variable, local function) hides
                                      // the name at the call. Read by the weak-local-binding
-                                     // guard (Python only). Default false.
+                                     // guard (Python) and by the site hook's Dart answers
+                                     // (site_bind.c). Default false.
     bool receiver_is_amd_dependency; // JS/TS member call x.foo() whose receiver root x is a
                                      // parameter the factory of an enclosing AMD
                                      // define([...], fn) / require([...], fn) binds to a
@@ -506,16 +507,22 @@ typedef struct {
      * argument part (`helper()`, `helper<T>()`); after any other selector
      * (`file.value`, `x[0]`, `x!`) the record names the receiver. A `new`
      * expression, a call under a parse error and an identifier under a dot
-     * shorthand are no bare call either. Read by nothing yet. */
+     * shorthand are no bare call either. Read by the site hook's Dart answers
+     * (site_bind.c). */
     bool callee_not_bare;
     /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
-     * class-like declaration around the call, recorded by the walk whatever
-     * node the call is later sourced to (a local function, a field
-     * initializer, a constructor body): 1 + the index of its definition in
-     * this file's defs, CBM_CALL_CLASS_NONE outside any, or
-     * CBM_CALL_CLASS_UNDEFINED inside one that has no definition (an unnamed
-     * extension, an extension type). CBM_CALL_CLASS_UNKNOWN means no fact,
-     * never "no class". Read by nothing yet. */
+     * class-like declaration around a call inside one of its members' bodies,
+     * whatever node the call is later sourced to (a method, a local function
+     * in it, a constructor's body): 1 + the index of its definition in this
+     * file's defs, or CBM_CALL_CLASS_UNDEFINED inside one that has no
+     * definition (an unnamed extension, an extension type).
+     * CBM_CALL_CLASS_NONE outside any class-like declaration.
+     * CBM_CALL_CLASS_UNKNOWN means no fact, never "no class", and covers two
+     * cases: no fact was recorded (another language, a failed lookup), or one
+     * was withheld, for a call in class-level code (a field initialiser, a
+     * constructor's initialiser list or redirection, a parameter's default),
+     * where the walk does not model what a name binds. Read by the site
+     * hook's Dart answers (site_bind.c). */
     uint16_t enclosing_class;
     const char **trailing_closure_labels;
 } CBMCall;
