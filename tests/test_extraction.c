@@ -1801,6 +1801,370 @@ TEST(dart_call_locally_bound) {
     PASS();
 }
 
+/* --- Dart: a parameter, or in a getter a local, named like a method of the
+ * class and called bare in a member's body is that binding's call, in every
+ * member kind with a body; the Dart SDK runs the binding in each. Whatever
+ * stands in front of a member's signature (`static`) does not cut its
+ * parameters off its body. A local function in a static method keeps its
+ * own parameter, and the method's own call after it is the class's; one
+ * static method's signature does not reach the next. --- */
+/* One expected bare call: its line, its name and whether a local binding
+ * hides it. */
+typedef struct {
+    const char *kind;
+    const char *callee;
+    int line;
+    bool bound;
+} dart_bound_row_t;
+
+/* The rows that do not hold, each printed; 0 when all hold. */
+static int dart_bound_rows(const CBMFileResult *r, const dart_bound_row_t *rows, size_t n) {
+    int wrong = 0;
+    for (size_t i = 0; i < n; i++) {
+        const CBMCall *c = dart_call_at(r, rows[i].callee, rows[i].line);
+        bool ok = c && !c->callee_not_bare && c->callee_is_locally_bound == rows[i].bound;
+        if (!ok) {
+            printf("\n  %s: %s (line %d): %s, bound %d, want %d\n", rows[i].kind, rows[i].callee,
+                   rows[i].line, c ? "found" : "no record", c ? c->callee_is_locally_bound : -1,
+                   rows[i].bound);
+            wrong++;
+        }
+    }
+    return wrong;
+}
+
+TEST(dart_call_bound_in_every_member_kind) {
+    CBMFileResult *r =
+        extract("class K {\n"
+                "  static void helper() {}\n"
+                "  void m(void Function() helper) { helper(); }\n"
+                "  static void sm(void Function() helper) { helper(); }\n"
+                "  int get g { final helper = () {}; helper(); return 0; }\n"
+                "  static int get sg { final helper = () {}; helper(); return 0; }\n"
+                "  set s(void Function() helper) { helper(); }\n"
+                "  static set ss(void Function() helper) { helper(); }\n"
+                "  K operator +(void Function() helper) { helper(); return this; }\n"
+                "  K(void Function() helper) { helper(); }\n"
+                "  K.named(void Function() helper) { helper(); }\n"
+                "  factory K.make(void Function() helper) { helper(); return K(helper); }\n"
+                "  static void outer() {\n"
+                "    void inner(void Function() helper) { helper(); }\n"
+                "    inner(() {});\n"
+                "    helper();\n"
+                "  }\n"
+                "  static void first(void Function() helper) { helper(); }\n"
+                "  static void second(void Function() cb) { helper(); cb(); }\n"
+                "}\n",
+                CBM_LANG_DART, "t", "lib/kinds.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->tree_has_error);
+    static const dart_bound_row_t want[] = {
+        {"method", "helper", 3, true},
+        {"static method", "helper", 4, true},
+        {"getter (a local)", "helper", 5, true},
+        {"static getter (a local)", "helper", 6, true},
+        {"setter", "helper", 7, true},
+        {"static setter", "helper", 8, true},
+        {"operator", "helper", 9, true},
+        {"constructor", "helper", 10, true},
+        {"named constructor", "helper", 11, true},
+        {"factory constructor", "helper", 12, true},
+        {"local function in a static method", "helper", 14, true},
+        {"that local function's call", "inner", 15, true},
+        {"static method after its local function", "helper", 16, false},
+        {"first of two static methods", "helper", 18, true},
+        {"second of two static methods", "helper", 19, false},
+        {"second of two static methods, its parameter", "cb", 19, true},
+    };
+    int wrong = dart_bound_rows(r, want, sizeof(want) / sizeof(want[0]));
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* --- Dart: a member's parameters reach its body however signatures nest
+ * around it: after an abstract member whose signature no body takes, in an
+ * arrow-bodied, a generic and a commented static method, in the static
+ * members of a mixin, a named extension and an enum, and in the body of a
+ * constructor whose initialiser list holds closures with local functions in
+ * them, one and two levels deep. A local function named like an abstract
+ * member right before it keeps its own parameter, and a local function in a
+ * redirection's closure is bound by its name. Beside the one call that is
+ * the class's sits a bound one in the same member. The Dart SDK runs the
+ * binding in each. --- */
+TEST(dart_call_bound_where_signatures_nest) {
+    CBMFileResult *r = extract("abstract class A {\n"
+                               "  static void helper() => print('A.helper');\n"
+                               "  void a();\n"
+                               "  static final f = () {\n"
+                               "    void a(void Function() helper) {\n"
+                               "      helper();\n"
+                               "    }\n"
+                               "\n"
+                               "    a(() => print('local a parameter'));\n"
+                               "  };\n"
+                               "  void b();\n"
+                               "  static void sm(void Function() helper) {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "\n"
+                               "  static void arrow(void Function() helper) => helper();\n"
+                               "  static T gen<T>(T Function() helper) => helper();\n"
+                               "  static /* note */ void commented(void Function() helper) {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "\n"
+                               "  static void plain(void Function() cb) {\n"
+                               "    helper();\n"
+                               "    cb();\n"
+                               "  }\n"
+                               "}\n"
+                               "\n"
+                               "mixin M {\n"
+                               "  static void helper() => print('M.helper');\n"
+                               "  static void sm(void Function() helper) {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "}\n"
+                               "\n"
+                               "extension E on String {\n"
+                               "  static void helper() => print('E.helper');\n"
+                               "  static void sm(void Function() helper) {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "}\n"
+                               "\n"
+                               "enum En {\n"
+                               "  one;\n"
+                               "\n"
+                               "  static void helper() => print('En.helper');\n"
+                               "  static void sm(void Function() helper) {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "}\n"
+                               "\n"
+                               "class K {\n"
+                               "  static void helper() => print('K.helper');\n"
+                               "  final int Function() f;\n"
+                               "  K(void Function() helper)\n"
+                               "      : f = (() {\n"
+                               "          int g() => 1;\n"
+                               "          return g;\n"
+                               "        })() {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  K.deep(void Function() helper)\n"
+                               "      : f = (() {\n"
+                               "          int g() {\n"
+                               "            final h = () {\n"
+                               "              int i(int Function() helper) => helper();\n"
+                               "              return i(() => 1);\n"
+                               "            };\n"
+                               "            return h();\n"
+                               "          }\n"
+                               "\n"
+                               "          return g;\n"
+                               "        })() {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  K.redirect(void Function() helper)\n"
+                               "      : this(() {\n"
+                               "          int g() => 1;\n"
+                               "          g();\n"
+                               /* Line 79 has no row here: a constructor without a body gets
+                                * no scope for its parameters, so this call of the parameter
+                                * stays unbound, and at this commit the row draws a proven
+                                * edge to K.helper from it, a false one. The next commit's
+                                * table holds its row. */
+                               "          helper();\n"
+                               "        });\n"
+                               "}\n",
+                               CBM_LANG_DART, "t", "lib/nest.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->tree_has_error);
+    static const dart_bound_row_t want[] = {
+        {"local function named like the abstract member before it", "helper", 6, true},
+        {"that local function's call", "a", 9, true},
+        {"static method after an abstract member", "helper", 13, true},
+        {"arrow-bodied static method", "helper", 16, true},
+        {"generic static method", "helper", 17, true},
+        {"comment between static and the signature", "helper", 19, true},
+        {"static method calling the class's helper", "helper", 23, false},
+        {"the same method's parameter", "cb", 24, true},
+        {"static member of a mixin", "helper", 31, true},
+        {"static member of a named extension", "helper", 38, true},
+        {"static member of an enum", "helper", 47, true},
+        {"constructor body after a closure with a local function", "helper", 59, true},
+        {"local function's own parameter two levels deep", "helper", 65, true},
+        {"constructor body after that", "helper", 73, true},
+        {"local function in a redirection's closure, by its name", "g", 78, true},
+    };
+    int wrong = dart_bound_rows(r, want, sizeof(want) / sizeof(want[0]));
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* --- Dart: source the analyzer rejects and the indexer still reads. A
+ * parameter's default value must be constant (non_constant_default_value),
+ * so a closure there is an error the SDK compiles nothing of; the bundled
+ * grammar parses it without one, and a local function in that closure then
+ * starts inside the method's pending signature. The expectation is Dart's
+ * scoping: the method's parameter reaches its body with one such local
+ * function in the default (named apart from the method, so that the name
+ * test keeps its signature from passing for the method's own), with two
+ * nested so and with three. The class's method, called in a member without
+ * that parameter, stays unbound beside them. --- */
+TEST(dart_call_bound_where_rejected_defaults_nest) {
+    CBMFileResult *r = extract(
+        "class P {\n"
+        "  static void helper() {}\n"
+        "  static void m(void Function() helper, [Object f = () { void g(int y) {} }]) {\n"
+        "    helper();\n"
+        "  }\n"
+        "  static void n() {\n"
+        "    helper();\n"
+        "  }\n"
+        "}\n"
+        "\n"
+        "class D2 {\n"
+        "  static void helper() {}\n"
+        "  static void m(void Function() helper,\n"
+        "      [Object f = () { void g([Object h = () { void k() {} }]) {} }]) {\n"
+        "    helper();\n"
+        "  }\n"
+        "}\n"
+        "\n"
+        "class D3 {\n"
+        "  static void helper() {}\n"
+        "  static void m(void Function() helper,\n"
+        "      [Object f = () { void g([Object h = () { void k([Object i = () { void l() {} }]) "
+        "{} }]) {} }]) {\n"
+        "    helper();\n"
+        "  }\n"
+        "}\n",
+        CBM_LANG_DART, "t", "lib/rejected.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->tree_has_error);
+    static const dart_bound_row_t want[] = {
+        {"one local function in the default", "helper", 4, true},
+        {"the class's method beside it", "helper", 7, false},
+        {"two nested in the default", "helper", 15, true},
+        {"three nested in the default", "helper", 23, true},
+    };
+    int wrong = dart_bound_rows(r, want, sizeof(want) / sizeof(want[0]));
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* --- Dart: more of the analyzer-rejected kind above, where a local function
+ * in a default is named like the function whose signature holds it: the
+ * method itself, and a local function in a constructor's initialiser list.
+ * The inner signature passes for the outer's own, which the name test cannot
+ * tell apart, and its body does not take the pending scope; that body must
+ * leave the scope waiting for the outer's own body, or the method's or the
+ * constructor's parameter is lost there. The expectation is Dart's scoping;
+ * the class's method, called in a member without that parameter, stays
+ * unbound beside each. --- */
+TEST(dart_call_bound_where_rejected_defaults_reuse_a_name) {
+    CBMFileResult *a =
+        extract("class K {\n"
+                "  static void helper() {}\n"
+                "  static void m(void Function() helper, [Object f = () { void m() {} }]) {\n"
+                "    helper();\n"
+                "  }\n"
+                "  static void n() {\n"
+                "    helper();\n"
+                "  }\n"
+                "}\n",
+                CBM_LANG_DART, "t", "lib/rejected_method.dart");
+    ASSERT_NOT_NULL(a);
+    ASSERT_FALSE(a->tree_has_error);
+    static const dart_bound_row_t want_a[] = {
+        {"a local function named like the method in its default", "helper", 4, true},
+        {"the class's method beside it", "helper", 7, false},
+    };
+    int wrong = dart_bound_rows(a, want_a, sizeof(want_a) / sizeof(want_a[0]));
+    cbm_free_result(a);
+    CBMFileResult *b = extract("class K {\n"
+                               "  static void helper() {}\n"
+                               "  final Object f;\n"
+                               "  K(void Function() helper)\n"
+                               "      : f = (() {\n"
+                               "          void g([Object x = () { void g() {} }]) {}\n"
+                               "          return g;\n"
+                               "        })() {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  static void n() {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "}\n",
+                               CBM_LANG_DART, "t", "lib/rejected_constructor.dart");
+    ASSERT_NOT_NULL(b);
+    ASSERT_FALSE(b->tree_has_error);
+    static const dart_bound_row_t want_b[] = {
+        {"a same-named local function in an initialiser list's default", "helper", 9, true},
+        {"the class's method beside it", "helper", 12, false},
+    };
+    wrong += dart_bound_rows(b, want_b, sizeof(want_b) / sizeof(want_b[0]));
+    cbm_free_result(b);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A static method of the analyzer-rejected kind above, `levels` deep: its
+ * optional parameter's default is a closure with a local function, whose own
+ * default holds the next. Line 4 calls the method's parameter, line 7 the
+ * class's method from a member without it. */
+static void dart_nested_default_source(char *buf, size_t cap, int levels) {
+    int n = snprintf(buf, cap,
+                     "class K {\n  static void helper() {}\n"
+                     "  static void m(void Function() helper, ");
+    for (int i = 0; i < levels && n > 0 && (size_t)n < cap; i++) {
+        n += snprintf(buf + n, cap - (size_t)n, "[Object f%d = () { void g%d(", i, i);
+    }
+    for (int i = 0; i < levels && n > 0 && (size_t)n < cap; i++) {
+        n += snprintf(buf + n, cap - (size_t)n, ") {} }]");
+    }
+    if (n > 0 && (size_t)n < cap) {
+        (void)snprintf(buf + n, cap - (size_t)n,
+                       ") {\n    helper();\n  }\n  static void n() {\n    helper();\n  }\n}\n");
+    }
+}
+
+/* --- Dart: sixteen signatures set aside still bind the method's parameter
+ * and leave the class's call unbound; at seventeen the file's binding
+ * tracking is given up, and every bare call saved for the end-of-walk check
+ * counts as bound, as on any tracking failure. The class's call row is the
+ * one that shows the failure; the method's parameter is bound either way.
+ * The source is generated, of the analyzer-rejected kind above. --- */
+TEST(dart_call_binding_fails_closed_past_the_stack) {
+    static const struct {
+        int levels;
+        bool class_call_bound;
+    } cases[] = {{16, false}, {17, true}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        char source[2048];
+        dart_nested_default_source(source, sizeof(source), cases[c].levels);
+        CBMFileResult *r = extract(source, CBM_LANG_DART, "t", "lib/deep.dart");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->tree_has_error);
+        const dart_bound_row_t want[] = {
+            {"the method's parameter", "helper", 4, true},
+            {"the class's method", "helper", 7, cases[c].class_call_bound},
+        };
+        int wrong = dart_bound_rows(r, want, sizeof(want) / sizeof(want[0]));
+        cbm_free_result(r);
+        if (wrong) {
+            printf("\n  at %d levels\n", cases[c].levels);
+        }
+        ASSERT_EQ(wrong, 0);
+    }
+    PASS();
+}
+
 /* --- Dart: every call carries the class-like declaration around it,
  * whatever node the call is sourced to: a mixin's member, a field
  * initializer, a constructor body and a local function in a method all carry
@@ -18291,6 +18655,11 @@ SUITE(extraction) {
     RUN_TEST(dart_mixin_members);
     RUN_TEST(dart_call_bare_shape);
     RUN_TEST(dart_call_locally_bound);
+    RUN_TEST(dart_call_bound_in_every_member_kind);
+    RUN_TEST(dart_call_bound_where_signatures_nest);
+    RUN_TEST(dart_call_bound_where_rejected_defaults_nest);
+    RUN_TEST(dart_call_bound_where_rejected_defaults_reuse_a_name);
+    RUN_TEST(dart_call_binding_fails_closed_past_the_stack);
     RUN_TEST(dart_call_enclosing_class);
     RUN_TEST(groovy_class);
 

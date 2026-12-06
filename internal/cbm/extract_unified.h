@@ -149,6 +149,23 @@ typedef struct {
     int index;
 } CBMDartClassDef;
 
+/* A split signature whose body has not come yet: its scope and its bytes. */
+typedef struct {
+    uint32_t scope_id;
+    uint32_t start_byte;
+    uint32_t end_byte;
+    const char *qn;
+} CBMPendingSplit;
+
+/* How many pending split signatures nested ones may set aside. For Dart the
+ * compiler accepts it is one at most: only a constructor's initialiser list
+ * holds code inside a signature, and each local function there has taken its
+ * body before the next one starts. More are set aside only in source the
+ * compiler rejects and the indexer still reads: a parameter's default value
+ * holding a closure with a local function, whose own default holds the next.
+ * A deeper nesting fails closed (lexical_binding_tracking_failed). */
+#define CBM_SPLIT_STACK_MAX 16
+
 typedef enum {
     CBM_PYTHON_DIRECTIVE_GLOBAL = 1,
     CBM_PYTHON_DIRECTIVE_NONLOCAL,
@@ -200,6 +217,10 @@ typedef struct {
     uint32_t split_signature_start_byte;
     uint32_t split_signature_end_byte;
     const char *split_function_qn;
+    /* Pending split signatures that a nested one started inside of, each
+     * pending again once the nested function's body has taken its own. */
+    CBMPendingSplit split_stack[CBM_SPLIT_STACK_MAX];
+    int split_stack_count;
     uint32_t flat_function_scope_id;
     uint32_t flat_anchor_start_byte;
     uint32_t flat_anchor_end_byte;

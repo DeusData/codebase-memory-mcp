@@ -3047,6 +3047,45 @@ static void dart_call_facts(CBMExtractCtx *ctx, TSNode node, WalkState *state, i
     }
 }
 
+/* A split signature's body comes after it as a sibling, so the signature's
+ * scope waits as the pending one until that body takes it. A new signature
+ * that starts inside the pending one's bytes (a local function in a closure in
+ * a constructor's initialiser list) sets the pending one aside on a small
+ * stack; past its capacity the file's binding tracking is given up. */
+static void split_pending_set(WalkState *state, TSNode node, uint32_t scope_id, const char *qn) {
+    uint32_t start = ts_node_start_byte(node);
+    uint32_t end = ts_node_end_byte(node);
+    if (state->split_function_scope_id != 0 && start >= state->split_signature_start_byte &&
+        end <= state->split_signature_end_byte) {
+        if (state->split_stack_count < CBM_SPLIT_STACK_MAX) {
+            state->split_stack[state->split_stack_count++] =
+                (CBMPendingSplit){state->split_function_scope_id, state->split_signature_start_byte,
+                                  state->split_signature_end_byte, state->split_function_qn};
+        } else {
+            state->lexical_binding_tracking_failed = true;
+        }
+    }
+    state->split_function_scope_id = scope_id;
+    state->split_signature_start_byte = start;
+    state->split_signature_end_byte = end;
+    state->split_function_qn = qn;
+}
+
+/* A body took the pending signature's scope: the signature set aside last,
+ * the one that body's function started inside of, is pending again. */
+static void split_pending_consumed(WalkState *state) {
+    if (state->split_stack_count == 0) {
+        state->split_function_scope_id = 0;
+        state->split_function_qn = NULL;
+        return;
+    }
+    const CBMPendingSplit *top = &state->split_stack[--state->split_stack_count];
+    state->split_function_scope_id = top->scope_id;
+    state->split_signature_start_byte = top->start_byte;
+    state->split_signature_end_byte = top->end_byte;
+    state->split_function_qn = top->qn;
+}
+
 // Push scope markers for function, class, call, and import boundary nodes.
 static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                  WalkState *state, uint32_t depth,
@@ -3082,11 +3121,27 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                                        (ctx->language == CBM_LANG_LLVM_IR &&
                                         strcmp(node_kind, "function_header") == 0);
                 if (split_signature) {
-                    state->split_function_scope_id =
-                        state->scopes[state->scope_top - SKIP_ONE].lexical_scope_id;
-                    state->split_signature_start_byte = ts_node_start_byte(node);
-                    state->split_signature_end_byte = ts_node_end_byte(node);
-                    state->split_function_qn = fqn;
+                    /* A Dart method's method_signature holds its function_signature, which
+                     * re-enters the outer one's scope; that scope holds the parameters. The
+                     * body takes the pending scope where the names match and the pending
+                     * bytes are those of the signature before it: the OUTER signature's,
+                     * which differ from the inner's when something stands in front
+                     * (`static`). So a nested signature of the same function keeps them,
+                     * and any other signature becomes the pending one. The name test is
+                     * reached only by source the compiler rejects (a local function in a
+                     * closure in a parameter's default value, which must be constant); it
+                     * is kept because the indexer reads such source too, where without it
+                     * that function's signature would pass for the method's own. */
+                    bool nested = state->split_function_scope_id != 0 && state->split_function_qn &&
+                                  strcmp(state->split_function_qn, fqn) == 0 &&
+                                  ts_node_start_byte(node) >= state->split_signature_start_byte &&
+                                  ts_node_end_byte(node) <= state->split_signature_end_byte;
+                    uint32_t scope_id = state->scopes[state->scope_top - SKIP_ONE].lexical_scope_id;
+                    if (nested) {
+                        state->split_function_scope_id = scope_id;
+                    } else {
+                        split_pending_set(state, node, scope_id, fqn);
+                    }
                 }
                 // ObjectScript: entering a method resets local var types (keeping
                 // class-level property types) and seeds the declared parameter types.
@@ -3138,11 +3193,9 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                  * no QN, and hand it to the body as a split signature's. */
                 if (push_lexical_scope(state, SCOPE_LEXICAL, depth, NULL, node,
                                        CBM_LEXICAL_SCOPE_FUNCTION)) {
-                    state->split_function_scope_id =
-                        state->scopes[state->scope_top - SKIP_ONE].lexical_scope_id;
-                    state->split_signature_start_byte = ts_node_start_byte(node);
-                    state->split_signature_end_byte = ts_node_end_byte(node);
-                    state->split_function_qn = NULL;
+                    split_pending_set(state, node,
+                                      state->scopes[state->scope_top - SKIP_ONE].lexical_scope_id,
+                                      NULL);
                 }
             }
         }
@@ -3210,11 +3263,12 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                 if (exact_pending) {
                     push_existing_lexical_scope(state, SCOPE_FUNC, depth, fqn,
                                                 state->split_function_scope_id, node);
+                    split_pending_consumed(state);
                 } else {
+                    /* Not the pending signature's body: the pending one waits for its
+                     * own (its bytes match no other). */
                     push_function_scope(state, depth, fqn, node);
                 }
-                state->split_function_scope_id = 0;
-                state->split_function_qn = NULL;
             } else if (state->split_function_scope_id != 0 && !state->split_function_qn &&
                        state->split_signature_start_byte == ts_node_start_byte(prev) &&
                        state->split_signature_end_byte == ts_node_end_byte(prev)) {
@@ -3222,7 +3276,7 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                  * lexical scope only, so the source of its calls is kept. */
                 push_existing_lexical_scope(state, SCOPE_LEXICAL, depth, NULL,
                                             state->split_function_scope_id, node);
-                state->split_function_scope_id = 0;
+                split_pending_consumed(state);
             }
         }
     } else if (ctx->language == CBM_LANG_LLVM_IR &&

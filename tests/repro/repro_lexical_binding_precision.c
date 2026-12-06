@@ -1404,6 +1404,31 @@ TEST(repro_dart_local_named_like_a_method_is_the_local) {
     PASS();
 }
 
+/* A stated limit, pinned from both sides: a member read through a receiver
+ * (`u.name`) is hidden by a parameter of the same name, in a static method as
+ * in an instance method, although Dart reads the member there (the SDK runs
+ * U.name in both). The instance method was already so; a static method's
+ * parameters reaching its body made it so there too. Curing the over-hiding
+ * turns both reads into references, and this test with them. */
+TEST(repro_dart_parameter_hides_a_member_read_of_its_name) {
+    static const char source[] = "class U {\n"
+                                 "  String name() => 'U.name';\n"
+                                 "}\n"
+                                 "class K {\n"
+                                 "  static String Function() f(U u, String name) => u.name;\n"
+                                 "  String Function() g(U u, String name) => u.name;\n"
+                                 "}\n";
+    CBMFileResult *result = lb_dart_extract(source, "lib/member_read.dart");
+    ASSERT_NOT_NULL(result);
+    int in_static = lb_dart_read(result, source, "u.name;\n  String", "name");
+    int in_instance = lb_dart_read(result, source, "u.name;\n}", "name");
+    cbm_free_result(result);
+
+    ASSERT_EQ(in_static, 1);
+    ASSERT_EQ(in_instance, 1);
+    PASS();
+}
+
 SUITE(repro_lexical_binding_precision) {
     RUN_TEST(repro_python_keyword_label_does_not_bind_local);
     RUN_TEST(repro_python_function_name_does_not_shadow_itself);
@@ -1445,4 +1470,5 @@ SUITE(repro_lexical_binding_precision) {
     RUN_TEST(repro_dart_catch_parameters_bind_the_catch_body);
     RUN_TEST(repro_dart_member_parameters_bind_their_bodies);
     RUN_TEST(repro_dart_local_named_like_a_method_is_the_local);
+    RUN_TEST(repro_dart_parameter_hides_a_member_read_of_its_name);
 }
