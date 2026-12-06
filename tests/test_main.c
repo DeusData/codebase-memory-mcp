@@ -1623,6 +1623,7 @@ extern void suite_test_impact_changes(void);
 extern void suite_test_impact_origins(void);
 extern void suite_test_impact_git(void);
 extern void suite_test_impact_git_b(void);
+extern void suite_test_impact_git_c(void);
 extern void suite_test_impact_tree(void);
 extern void suite_test_impact_tree_read(void);
 extern void suite_test_impact_inventory(void);
@@ -1665,6 +1666,7 @@ extern void suite_discover(void);
 extern void suite_graph_buffer(void);
 extern void suite_registry(void);
 extern void suite_pipeline(void);
+extern void suite_pipeline_d(void);
 extern void suite_pipeline_b(void);
 extern void suite_pipeline_c(void);
 extern void suite_pipeline_objectscript_timeout(void);
@@ -1723,7 +1725,9 @@ extern void suite_traces(void);
 extern void suite_configlink(void);
 extern void suite_doclinks(void);
 extern void suite_doc_mentions(void);
+extern void suite_doc_mentions_e(void);
 extern void suite_doc_mentions_b(void);
+extern void suite_doc_mentions_d(void);
 extern void suite_doc_mentions_cost(void);
 extern void suite_doc_mentions_msbuild(void);
 extern void suite_doc_links_md(void);
@@ -2477,6 +2481,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(test_impact_origins);
     RUN_SELECTED_SUITE(test_impact_git);
     RUN_SELECTED_SUITE(test_impact_git_b);
+    RUN_SELECTED_SUITE(test_impact_git_c);
     RUN_SELECTED_SUITE(test_impact_tree);
     RUN_SELECTED_SUITE(test_impact_tree_read);
     RUN_SELECTED_SUITE(test_impact_inventory);
@@ -2532,6 +2537,7 @@ int main(int argc, char **argv) {
     /* Pipeline (M8) */
     RUN_SELECTED_SUITE(registry);
     RUN_SELECTED_SUITE(pipeline);
+    RUN_SELECTED_SUITE(pipeline_d);
     RUN_SELECTED_SUITE(pipeline_b);
     RUN_SELECTED_SUITE(pipeline_c);
     RUN_SELECTED_SUITE(pipeline_objectscript_timeout);
@@ -2622,7 +2628,9 @@ int main(int argc, char **argv) {
 
     /* Doc-comment references -> MENTIONS */
     RUN_SELECTED_SUITE(doc_mentions);
+    RUN_SELECTED_SUITE(doc_mentions_e);
     RUN_SELECTED_SUITE(doc_mentions_b);
+    RUN_SELECTED_SUITE(doc_mentions_d);
     RUN_SELECTED_SUITE(doc_mentions_cost);
     RUN_SELECTED_SUITE(doc_mentions_msbuild);
     RUN_SELECTED_SUITE(doc_links_md);

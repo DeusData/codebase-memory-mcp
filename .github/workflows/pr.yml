@@ -56,7 +56,6 @@ jobs:
   #    base, never from the PR: a change cannot narrow its own tests by
   #    changing what selects them. Dry runs and releases never pass a selection.
   select-tests:
-    needs: [changes]
     if: ${{ (vars.TEST_IMPACT_MODE || 'gate') == 'gate' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -190,6 +189,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          sparse-checkout: |
+            scripts/ci
+            .github/codeql
 
       # The pulls/files API lists at most 3000 files: the PR's own count lets
       # the selector notice a cut list and select everything instead.
@@ -449,6 +451,10 @@ jobs:
       # Needs a checkout (unlike before): the gate logic lives in the canonical
       # scripts/ci entry, not inline YAML (venue-parity contract).
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: |
+            scripts/ci
+            .github/codeql
       - name: List this run's jobs
         env:
           GH_TOKEN: ${{ github.token }}

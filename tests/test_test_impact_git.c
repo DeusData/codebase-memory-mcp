@@ -2467,6 +2467,12 @@ SUITE(test_impact_git_b) {
     RUN_TEST(test_git_ancestor_changes_output_and_cumulative_limits_publish_no_prefix);
     RUN_TEST(test_git_ancestor_changes_repeated_calls_share_existing_command_budget);
     RUN_TEST(test_git_ancestor_changes_history_and_external_driver_guards_apply);
+}
+
+/* Third slice of test_impact_git (blob_batch cases), split at the ~50%-runtime
+ * boundary from ancestor_changes so both run concurrently across workers and
+ * macOS/LSan/Windows CI shards. */
+SUITE(test_impact_git_c) {
     RUN_TEST(test_git_blob_batch_native_bytes_and_both_object_formats);
     RUN_TEST(test_git_blob_batch_keeps_request_order_duplicates_and_raw_paths);
     RUN_TEST(test_git_blob_batch_pinned_revisions_and_cache_history_guards);

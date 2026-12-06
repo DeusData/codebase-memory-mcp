@@ -223,37 +223,41 @@ shard_filter() {
             # unlisted suites get default weight 5. Pure deterministic function
             # of (suite list, phase, idx, total) so every shard agrees identically.
             w["incremental"] = 1200
-            w["pipeline"] = 370
             w["php_member_walk"] = 325
-            w["complexity"] = 120
-            w["complexity_b"] = 120
+            w["stack_overflow_b"] = 230
+            w["c_lsp_b"] = 220
             w["edge_types_probe"] = 220
-            w["grammar_probe_f"] = 210
-            w["grammar_probe_f_b"] = 205
-            w["test_impact_git_b"] = 205
-            w["test_impact_engine"] = 205
-            w["pipeline_b"] = 205
-            w["pipeline_c"] = 200
-            w["doc_mentions"] = 200
-            w["doc_mentions_b"] = 200
-            w["c_lsp_b"] = 200
+            w["pipeline_b"] = 210
+            w["grammar_probe_f"] = 200
+            w["grammar_probe_f_b"] = 200
+            w["test_impact_engine"] = 200
+            w["pipeline_d"] = 195
+            w["pipeline"] = 185
+            w["java_type_scope_b"] = 185
+            w["pipeline_c"] = 180
             w["test_impact_git"] = 180
+            w["doc_mentions_e"] = 175
             w["lang_contract"] = 170
-            w["stack_overflow_b"] = 165
             w["cli"] = 160
             w["pipeline_semantic_manifest_repro"] = 155
             w["java_type_scope"] = 155
             w["cli_b"] = 155
             w["pipeline_semantic_manifest_repro_b"] = 150
             w["stack_overflow_c"] = 145
+            w["doc_mentions_b"] = 135
             w["daemon_frontend"] = 125
+            w["complexity"] = 120
+            w["complexity_b"] = 120
             w["test_impact_tree"] = 120
             w["repro_reference_precision"] = 120
             w["include_path"] = 115
+            w["doc_mentions"] = 115
+            w["doc_mentions_d"] = 115
+            w["test_impact_git_b"] = 115
             w["edge_imports"] = 110
             w["type_scope"] = 110
             w["c_lsp"] = 105
-            w["java_type_scope_b"] = 105
+            w["test_impact_git_c"] = 100
             w["lsp_resolution_probe"] = 95
             w["node_creation_probe"] = 90
             w["doc_mentions_jvm"] = 85
@@ -312,7 +316,7 @@ shard_filter() {
             for (s = 1; s <= total; s++) load[s] = 0
             if (total > 1) {
                 # Offset Shard 1 for Step 0 contracts + Step 5 prod guards.
-                if (phase == "par") load[1] = 450
+                if (phase == "par") load[1] = 350
                 else if (phase == "flex") load[1] = 60
             }
             for (i = 1; i <= NR; i++) {

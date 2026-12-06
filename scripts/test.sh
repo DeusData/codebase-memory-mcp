@@ -358,7 +358,7 @@ CONTRACTS = [
     ("Step 0y2: isolated Windows venue contract", "tests/test_vm_isolation_contract.sh", 1),
     ("Step 0y3: setup scripts install through the installers' verified path", "tests/test_setup_scripts_contract.sh", 1),
     ("Step 0z: PR lane selector contract", "tests/test_select_lanes.sh", 26),
-    ("Step 0z1: CodeQL retraces affected prebuilt objects", "tests/test_codeql_retrace.sh", 168),
+    ("Step 0z1: CodeQL retraces affected prebuilt objects", "tests/test_codeql_retrace.sh", 35),
     ("Step 0z2: lane selector history replay", "scripts/test-impact/replay-selector.sh", 1),
     ("Step 0z3: lane-aware aggregate gates (ci-ok, shard union)", "tests/test_lane_gate_contract.sh", 10),
     ("Step 0z4: lane wiring (PRs select, dry run and release run all)", "tests/test_lane_wiring_contract.sh", 1),
@@ -518,70 +518,105 @@ fi
 echo "=== Step 5: parent-death watchdog regression (#406/#407) ==="
 make -j"$NPROC" -f Makefile.cbm cbm TEST_SEAMS=1 ${MAKE_ARGS[@]+"${MAKE_ARGS[@]}"}
 WATCHDOG_BINARY="$ROOT/$BUILD_DIR/codebase-memory-mcp"
-CBM_TEST_BINARY="$WATCHDOG_BINARY" bash "$ROOT/tests/test_parent_watchdog.sh"
 
-# Step 5-alloc: the production allocator object Step 5 just built. The unit
-# suites link mimalloc's debug build without the global override, so they cannot
-# see free(NULL) before the allocator's constructor (mimalloc #1341, PR #2562)
-# or the vendored local patches; this links small fixtures against
-# prod_mimalloc.o itself.
-echo "=== Step 5-alloc: production allocator contract (mimalloc #1341 + local patches) ==="
-bash "$ROOT/tests/test_prod_allocator_contract.sh" "$ROOT/$BUILD_DIR"
+# Steps 5, 5-alloc, 5a, 5b, 5c, 5e, 5f, 6 are independent read-only-binary
+# regression guards (each isolates its cache/runtime via cbm_test_runtime_init
+# or mktemp). Running them concurrently across $NPROC workers (LPT-ordered,
+# Step 5e first) cuts ~1m of serial tail on macOS/LSan/Intel while preserving
+# identical coverage and canonical deterministic banner output order.
+# Step 5d (#1388) remains deliberately non-gating — see tests/test_hook_conflict_notice.sh.
+STEP5_JOBS="$NPROC"
+if [ "${CBM_CONTRACTS_SEQUENTIAL:-0}" = "1" ]; then
+    STEP5_JOBS=1
+fi
+python3 - "$ROOT" "$BASH" "$STEP5_JOBS" "$WATCHDOG_BINARY" "$ROOT/$BUILD_DIR" <<'PY'
+from __future__ import annotations
 
-# Step 5a: that watchdog is also the SMALLEST-stack thread in the image, which
-# makes it the first casualty when static TLS grows — glibc takes the TLS block
-# out of each thread's own stack allocation. Checked here, against the binary
-# Step 5 just built, because the failure it prevents surfaces nowhere near its
-# cause (PR #2233: a thread-local cache in an extraction file stopped the index
-# worker from starting, on x86-64 only).
-echo "=== Step 5a: static-TLS budget against the smallest thread stack ==="
-bash "$ROOT/tests/test_thread_stack_tls_contract.sh" "$WATCHDOG_BINARY"
+import concurrent.futures
+import os
+import subprocess
+import sys
 
-# Step 5b: worker-mode parent-death watchdog (#845). A supervised index worker
-# (`cli --index-worker …`) whose supervisor dies must self-exit instead of
-# indexing on as an orphan. Reuses the prod binary built in Step 5.
-echo "=== Step 5b: worker-mode watchdog regression (#845) ==="
-CBM_TEST_BINARY="$WATCHDOG_BINARY" bash "$ROOT/tests/test_worker_watchdog.sh"
+root, bash_bin, jobs_s, binary, build_dir = sys.argv[1:6]
+jobs = max(1, int(jobs_s))
 
-# Step 5c: a worker-delivered MCP error is transport success. The outer CLI
-# still exits nonzero for the user-facing tool error, but the supervisor must
-# preserve that response instead of misreporting exit_nonzero as a file crash.
-echo "=== Step 5c: worker error-response transport regression ==="
-CBM_TEST_BINARY="$WATCHDOG_BINARY" bash "$ROOT/tests/test_worker_error_response.sh"
+# (banner or None if already printed, cmd list, extra env dict, weight for LPT)
+GUARDS = [
+    (None, [bash_bin, f"{root}/tests/test_parent_watchdog.sh"], {"CBM_TEST_BINARY": binary}, 18),
+    ("Step 5-alloc: production allocator contract (mimalloc #1341 + local patches)",
+     [bash_bin, f"{root}/tests/test_prod_allocator_contract.sh", build_dir], {}, 2),
+    ("Step 5a: static-TLS budget against the smallest thread stack",
+     [bash_bin, f"{root}/tests/test_thread_stack_tls_contract.sh", binary], {}, 1),
+    ("Step 5b: worker-mode watchdog regression (#845)",
+     [bash_bin, f"{root}/tests/test_worker_watchdog.sh"], {"CBM_TEST_BINARY": binary}, 12),
+    ("Step 5c: worker error-response transport regression",
+     [bash_bin, f"{root}/tests/test_worker_error_response.sh"], {"CBM_TEST_BINARY": binary}, 18),
+    ("Step 5e: watcher_enabled kill-switch regression (#335)",
+     [bash_bin, f"{root}/tests/test_watcher_disabled.sh"], {"CBM_TEST_BINARY": binary}, 60),
+    ("Step 5f: worker request-scope regression",
+     [bash_bin, f"{root}/tests/test_worker_session_scope.sh"], {"CBM_TEST_BINARY": binary}, 10),
+    ("Step 6: security-strings allow-list regression",
+     [bash_bin, "-ec",
+      'bash "$1/tests/test_security_strings_allowlist.sh" && bash "$1/tests/test_destructive_ordering_contract.sh"',
+      "_", root], {}, 11),
+]
 
-# Step 5d (#1388) is DELIBERATELY NOT GATING HERE — see
-# tests/test_hook_conflict_notice.sh for the full what-was-tried record.
-# Summary: the test forces a client/daemon build mismatch via the
-# CBM_TEST_HOOK_CLIENT_BUILD seam and asserts the stdout systemMessage. It is
-# reliably green locally against a seam-bearing binary, but on every CI leg the
-# forced mismatch raises no cohort conflict at all: the seam is present (the
-# test asserts that up front), the forced fingerprint is well-formed (64 hex),
-# and `daemon status` reports an active daemon on a DIFFERENT build - yet the
-# client joins silently. Until that local-vs-CI divergence in the cohort
-# admission path is understood, gating on it would make an unexplained red, and
-# skipping it silently would hide the gap. Run it by hand:
-#   make -f Makefile.cbm cbm TEST_SEAMS=1 && bash tests/test_hook_conflict_notice.sh
+def run_one(item):
+    idx, _banner, cmd, extra_env = item
+    env = dict(os.environ)
+    env.update(extra_env)
+    popen_kw = {}
+    if os.name == "nt":
+        popen_kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        popen_kw["start_new_session"] = True
+    proc = subprocess.run(
+        cmd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        **popen_kw,
+    )
+    return idx, proc.returncode, proc.stdout
 
-# Step 5e: watcher_enabled kill-switch process regression (#335). Reuses the
-# prod binary built in Step 5; drives a real daemon against an isolated cache
-# and proves watcher_enabled=false stops the watcher from being built, started
-# or registered, while auto_index and manual index_repository keep working.
-# Every wait is a bounded poll on an asserted state (a closed daemon lifecycle),
-# never a fixed sleep — see the header of the test for why.
-echo "=== Step 5e: watcher_enabled kill-switch regression (#335) ==="
-CBM_TEST_BINARY="$WATCHDOG_BINARY" bash "$ROOT/tests/test_watcher_disabled.sh"
+scheduled = sorted(
+    [(idx, b, c, e, w) for idx, (b, c, e, w) in enumerate(GUARDS)],
+    key=lambda x: (-x[4], x[0]),
+)
 
-# Step 5f: a supervised worker is scoped to the request the daemon admitted,
-# never to the CBM_ALLOWED_ROOT it inherited from the daemon starter's
-# environment. Reuses the prod binary built in Step 5.
-echo "=== Step 5f: worker request-scope regression ==="
-CBM_TEST_BINARY="$WATCHDOG_BINARY" bash "$ROOT/tests/test_worker_session_scope.sh"
-
-# Step 6: security-strings URL allow-list regression. The MSYS2 CLANG64 toolchain
-# bakes its package-tracker URL into the static Windows .exe; the binary string
-# audit must allow-list it (Windows-only — Linux smoke never saw it).
-echo "=== Step 6: security-strings allow-list regression ==="
-bash "$ROOT/tests/test_security_strings_allowlist.sh"
-bash "$ROOT/tests/test_destructive_ordering_contract.sh"
+results = {}
+if jobs == 1:
+    for idx, (banner, cmd, extra_env, _w) in enumerate(GUARDS):
+        if banner:
+            print(f"=== {banner} ===", flush=True)
+        _, rc, out = run_one((idx, banner, cmd, extra_env))
+        if out:
+            sys.stdout.write(out)
+            sys.stdout.flush()
+        if rc != 0:
+            sys.exit(rc)
+else:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+        futs = [pool.submit(run_one, (idx, b, c, e)) for idx, b, c, e, _ in scheduled]
+        for fut in concurrent.futures.as_completed(futs):
+            idx, rc, out = fut.result()
+            results[idx] = (rc, out)
+    failed = []
+    for idx, (banner, _cmd, _env, _w) in enumerate(GUARDS):
+        rc, out = results[idx]
+        if banner:
+            print(f"=== {banner} ===", flush=True)
+        if out:
+            sys.stdout.write(out)
+        if rc != 0:
+            failed.append((banner or "Step 5: parent-death watchdog regression (#406/#407)", rc))
+    if failed:
+        for label, rc in failed:
+            print(f"FAIL: {label} exited {rc}", file=sys.stderr)
+        sys.exit(1)
+PY
 
 echo "=== All tests passed ==="

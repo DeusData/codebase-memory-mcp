@@ -10495,6 +10495,12 @@ SUITE(doc_mentions) {
     RUN_TEST(doc_mentions_cs_control_scopes);
     RUN_TEST(doc_mentions_cs_control_publication);
     RUN_TEST(doc_mentions_cs_utf8_surfaces);
+}
+
+/* Second half of doc_mentions, split after doc_mentions_cs_utf8_surfaces so
+ * doc_mentions_cs_control_publication and doc_mentions_cs_namespace_publication
+ * run concurrently across Windows and Unix CI shards. */
+SUITE(doc_mentions_e) {
     RUN_TEST(doc_mentions_cs_namespace_publication);
     RUN_TEST(doc_mentions_cs_scope_parse_errors);
     RUN_TEST(doc_mentions_cs_norm_type);
@@ -10524,6 +10530,12 @@ SUITE(doc_mentions_b) {
     RUN_TEST(doc_mentions_cs_scan_header_reads);
     RUN_TEST(doc_mentions_cs_scan_nested_holes);
     RUN_TEST(doc_mentions_cs_scan_holes_stack);
+}
+
+/* Continuation of doc_mentions_b, split right after doc_mentions_cs_scan_holes_stack
+ * so that heavy scanner stress test runs concurrently with the remaining 40
+ * resolver/incremental tests under MSan and across CI shards. */
+SUITE(doc_mentions_d) {
     RUN_TEST(doc_mentions_incremental_project_files);
     RUN_TEST(doc_mentions_cs_lookup_order);
     RUN_TEST(doc_mentions_cs_type_parameters);
