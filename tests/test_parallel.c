@@ -21,7 +21,9 @@
 #include "foundation/compat_thread.h"
 #include "foundation/log.h"
 #include "foundation/mem.h"
+#include "foundation/slab_alloc.h"
 #include "cbm.h"
+#include "helpers.h" /* cbm_kind_in_set_free_cache */
 #include "result_spill.h"
 
 #include <stdlib.h>
@@ -1330,6 +1332,13 @@ static void *rust_macro_extract_worker(void *arg) {
         }
         cbm_free_result(r);
     }
+    /* Exit the way a pool worker does (pass_parallel.c): the parser, cursors,
+     * field-id cache, work arena, slab and node-type cache are thread-locals,
+     * and a thread that ends without releasing them leaks them (LSan). */
+    cbm_destroy_thread_parser();
+    cbm_work_arena_release();
+    cbm_slab_destroy_thread();
+    cbm_kind_in_set_free_cache();
     return NULL;
 }
 
