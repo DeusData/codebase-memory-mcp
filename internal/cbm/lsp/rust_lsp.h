@@ -184,6 +184,9 @@ typedef struct {
      * callers provide a separate output array and merge it into the owning
      * file result with explicit arena-aware copying. */
     CBMCallArray *syn_calls;
+    /* Arena owning `syn_calls` when `ctx->arena` is a shorter-lived scratch
+     * arena (NULL falls back to `ctx->arena`). */
+    CBMArena *syn_calls_arena;
 
     /* While >0, rust_emit_resolved_call also injects a matching synthetic
      * CBMCall into `syn_calls` so the recovered call becomes an edge. Set
