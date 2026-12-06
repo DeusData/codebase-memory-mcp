@@ -196,6 +196,26 @@ else:
             "select-package: must need every native candidate producer; missing "
             + ", ".join(missing))
 
+    # Policy cbm-vt-candidate-selection-v2: only the candidate stage, where
+    # sibling forms exist and an isolated one is never shipped, may opt into
+    # the isolated-sibling class. The surface scan of the shipped archives
+    # must stay strict, so the opt-in appears exactly once, here, bound to the
+    # staged candidate manifest.
+    sibling_flag = "VT_ISOLATED_SIBLING_CANDIDATES: release-candidate-scan/candidates.tsv"
+    wait_step = re.search(
+        r"- name: Wait for complete VirusTotal candidate results\n(?:        [^\n]*\n|\s*\n)*",
+        select)
+    sibling_keys = re.findall(r"(?m)^\s+VT_ISOLATED_SIBLING_CANDIDATES:", build_text)
+    if len(sibling_keys) != 1 or not wait_step \
+            or sibling_flag not in wait_step.group(0):
+        failures.append(
+            "select-package: the isolated-sibling opt-in must appear exactly once, on the\n"
+            "      candidate VirusTotal wait step, bound to the staged candidate manifest.")
+    if re.search(r"(?m)^\s+VT_ISOLATED_SIBLING_CANDIDATES:", text + "\n" + dry_text):
+        failures.append(
+            "release.yml/dry-run.yml: the archive surface scan must stay strict; the\n"
+            "      isolated-sibling opt-in belongs to the candidate stage only.")
+
     timeout = re.search(r"^    timeout-minutes:\s*(\d+)\s*$", select, re.M)
     if not timeout or int(timeout.group(1)) < 300:
         failures.append(
@@ -318,7 +338,7 @@ if "needs.security.result == 'success'" not in verify_body:
 for token in ("--pattern 'release-selection.tsv'",
               "scripts/ci/verify-release-selection.py",
               '--selection "$RUNNER_TEMP/release-selection.tsv"',
-              "--require-policy virustotal-v2",
+              "--require-policy virustotal-v3",
               '--archive-dir "$ARCHIVE_DIR"'):
     if token not in verify_body:
         failures.append(
