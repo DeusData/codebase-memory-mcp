@@ -277,12 +277,26 @@ static TSNode unwrap_await_callee(TSNode node) {
     return ts_node_named_child(node, 0);
 }
 
-static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *source) {
+static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *source,
+                                        CBMLanguage lang) {
     // Try "function" field
     TSNode func_node = ts_node_child_by_field_name(node, TS_FIELD("function"));
     func_node = unwrap_await_callee(func_node);
     if (!ts_node_is_null(func_node)) {
         const char *fk = ts_node_type(func_node);
+        /* Rust turbofish calls wrap the ordinary callee in a
+         * `generic_function` node. Normalize that wrapper before applying the
+         * common callee-kind checks so `f::<T>()`, `path::f::<N>()`, and
+         * `receiver.method::<T>()` retain the same callee text as plain calls.
+         * Keep this language-gated: other grammars use this node name for
+         * different shapes and have their own language-specific handling. */
+        if (lang == CBM_LANG_RUST && strcmp(fk, "generic_function") == 0) {
+            TSNode inner = ts_node_child_by_field_name(func_node, TS_FIELD("function"));
+            if (!ts_node_is_null(inner)) {
+                func_node = inner;
+                fk = ts_node_type(func_node);
+            }
+        }
         if (strcmp(fk, "selector_expression") == 0) {
             return resolve_chained_selector(a, func_node, source);
         }
@@ -2759,7 +2773,7 @@ static char *extract_callee_name(CBMArena *a, TSNode node, const char *source, C
     }
 
     // Try common field-based resolution first
-    char *name = extract_callee_from_fields(a, node, source);
+    char *name = extract_callee_from_fields(a, node, source, lang);
     if (name) {
         return name;
     }

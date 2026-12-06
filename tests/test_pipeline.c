@@ -14484,6 +14484,82 @@ static cbm_store_t *rust_fixture_run(const char *tmp, int pad_files, const char 
     return rc == 0 ? cbm_store_open_path(db_path) : NULL;
 }
 
+/* Rust turbofish calls must keep their ordinary callee text through the full
+ * pipeline.  The two previous_verdict callers exercise a qualified literal
+ * and a `super` named const argument; plain() is a bare imported call control.
+ * The store assertions prove both inbound CALLS edges exist, while coverage
+ * checks prove these call sites did not become unresolved diagnostics. */
+TEST(pipeline_rust_turbofish_call_extraction) {
+    char tmp[CBM_SZ_512] = "/tmp/cbm_rs_turbofish_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "mod emit;\nmod signal;\nmod signal_imported;\npub struct Ctx;\n");
+    write_temp_file(tmp, "src/emit/entry.rs",
+                    "use crate::Ctx;\n"
+                    "pub(crate) fn previous_verdict<const ARG: usize>(ctx: &Ctx) -> Option<i32> { None }\n"
+                    "pub(crate) fn lsm_filesystem_entry<const N: usize>(ctx: &Ctx) -> Option<i32> { None }\n"
+                    "pub(crate) fn plain(ctx: &Ctx) -> Option<i32> { None }\n");
+    write_temp_file(tmp, "src/emit/mod.rs",
+                    "mod entry;\nmod path_walk;\n"
+                    "pub(crate) use entry::{lsm_filesystem_entry, previous_verdict, plain};\n");
+    write_temp_file(tmp, "src/signal.rs",
+                    "use crate::{emit, Ctx};\n"
+                    "use crate::emit::plain;\n"
+                    "fn task_kill(ctx: Ctx) -> i32 {\n"
+                    "    if let Some(p) = emit::previous_verdict::<4>(&ctx) { return p; }\n"
+                    "    if let Some(p) = plain(&ctx) { return p; }\n"
+                    "    0\n}\n");
+    write_temp_file(tmp, "src/signal_imported.rs",
+                    "use crate::emit::lsm_filesystem_entry;\n"
+                    "use crate::Ctx;\n"
+                    "fn imported(ctx: &Ctx) -> i32 {\n"
+                    "    if let Some(p) = lsm_filesystem_entry::<2>(ctx) { return p; }\n"
+                    "    0\n}\n");
+    write_temp_file(tmp, "src/emit/path_walk.rs",
+                    "use crate::Ctx;\n"
+                    "fn entry<const V: usize>(ctx: Ctx) -> i32 {\n"
+                    "    if let Some(p) = super::previous_verdict::<V>(&ctx) { return p; }\n"
+                    "    0\n}\n");
+
+    cbm_pipeline_t *pipeline = NULL;
+    cbm_store_t *store = rust_fixture_run(tmp, 0, "calls.db", &pipeline);
+    ASSERT_NOT_NULL(store);
+    const char *project = cbm_pipeline_project_name(pipeline);
+
+    int qualified = named_edge_to_file_count(store, project, "CALLS", "task_kill",
+                                             "previous_verdict", "src/emit/entry.rs");
+    int super_call = named_edge_to_file_count(store, project, "CALLS", "entry",
+                                              "previous_verdict", "src/emit/entry.rs");
+    ASSERT_EQ(qualified, 1);
+    ASSERT_EQ(super_call, 1);
+    ASSERT_EQ(qualified + super_call, 2);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "CALLS", "task_kill", "plain",
+                                       "src/emit/entry.rs"),
+              1);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "CALLS", "imported",
+                                       "lsm_filesystem_entry", "src/emit/entry.rs"),
+              1);
+
+    const char *caller_paths[] = {"src/signal.rs", "src/signal_imported.rs",
+                                  "src/emit/path_walk.rs"};
+    for (size_t i = 0; i < sizeof(caller_paths) / sizeof(caller_paths[0]); i++) {
+        cbm_coverage_row_t *rows = NULL;
+        int row_count = 0;
+        ASSERT_EQ(cbm_store_coverage_get_unresolved_path(store, project, caller_paths[i], &rows,
+                                                         &row_count),
+                  CBM_STORE_OK);
+        ASSERT_EQ(row_count, 0);
+        cbm_store_free_coverage(rows, row_count);
+    }
+
+    cbm_store_close(store);
+    cbm_pipeline_free(pipeline);
+    th_rmtree(tmp);
+    PASS();
+}
+
 static int rust_registry_rust_only_case(int pad_files) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_only_XXXXXX");
@@ -28837,7 +28913,7 @@ TEST(pipeline_java_on_demand_imports_semantic_upgrade) {
 
 /* The semantic index version from which a Kotlin file's declared types
  * resolve through the declared-type step: set with the change's number. */
-enum { KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION = 23 };
+enum { KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION = 24 };
 
 /* The engine CALLS edges of the fixture, one line each, sorted. */
 static char *kotlin_engine_calls(const char *db_path) {
@@ -40372,6 +40448,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_go_rw_usage_never_cross_into_c_parallel);
     RUN_TEST(pipeline_rust_call_never_binds_another_language);
     RUN_TEST(pipeline_rust_call_never_binds_another_language_parallel);
+    RUN_TEST(pipeline_rust_turbofish_call_extraction);
     RUN_TEST(pipeline_rust_grouped_import_resolves_assoc_call_issue2922);
     RUN_TEST(pipeline_rust_assoc_call_never_binds_free_namesake);
     RUN_TEST(pipeline_rust_assoc_call_never_binds_free_namesake_parallel);
@@ -40419,6 +40496,16 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_arg_url_rejects_document_file_paths);
     RUN_TEST(pipeline_native_fetch_classified_as_http_calls);
     RUN_TEST(pipeline_native_fetch_template_base_url_makes_route);
+}
+
+/* The pipeline suite runs as two suites so each fits the parallel runner's
+ * 900 s per-suite ceiling (scripts/run-tests-parallel.sh). Whole, it needs
+ * about 1100 s on the windows-11-arm trap-UBSan leg, where the watchdog killed
+ * it after 345 and then 371 of its 561 tests, and 707-763 s on the Windows
+ * x64 legs. The cut sits at half the suite's measured run time; the tests,
+ * their order and their assertions are unchanged. */
+SUITE(pipeline_b) {
+    /* Calls pass (continued) */
     RUN_TEST(pipeline_swift_nested_url_makes_route_issue1892);
     RUN_TEST(pipeline_swift_http_call_makes_route_issue1892);
     RUN_TEST(pipeline_swift_overloads_keep_argument_labels_issue2061);

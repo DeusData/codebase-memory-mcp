@@ -2226,6 +2226,104 @@ TEST(csharp_method_return_type) {
     PASS();
 }
 
+/* "name=0|1" for each label/name pair, "name=?" when there is no such def, so
+ * one comparison shows every is_exported at once. */
+static const char *exported_flags(CBMFileResult *r, const char *const *pairs, char *buf,
+                                  size_t cap) {
+    size_t used = 0;
+    buf[0] = '\0';
+    for (int p = 0; pairs[p]; p += 2) {
+        const char *flag = "?";
+        for (int i = 0; i < r->defs.count; i++) {
+            const CBMDefinition *d = &r->defs.items[i];
+            if (d->label && d->name && strcmp(d->label, pairs[p]) == 0 &&
+                strcmp(d->name, pairs[p + 1]) == 0) {
+                flag = d->is_exported ? "1" : "0";
+                break;
+            }
+        }
+        used += (size_t)snprintf(buf + used, cap - used, "%s%s=%s", used ? " " : "",
+                                 pairs[p + 1], flag);
+        if (used >= cap) {
+            break;
+        }
+    }
+    return buf;
+}
+
+/* Java and C# visibility is a keyword, not the case of the first letter:
+ * public/protected members are visible outside the package (Java) or assembly
+ * (C#); private, package-private and C# internal ones are not. Interface
+ * members and C# explicit interface implementations are public without one. */
+TEST(jvm_csharp_is_exported_from_access_keywords) {
+    char buf[CBM_SZ_1K];
+    CBMFileResult *r = extract("package app;\n"
+                               "public class Account {\n"
+                               "  public int balance;\n"
+                               "  protected int limit;\n"
+                               "  int count;\n"
+                               "  private int Secret;\n"
+                               "  public void deposit(int n) {}\n"
+                               "  protected void audit() {}\n"
+                               "  void touch() {}\n"
+                               "  private void Reset() {}\n"
+                               "  public static class Builder {}\n"
+                               "  private static class Cache {}\n"
+                               "}\n"
+                               "interface Store {\n"
+                               "  void save();\n"
+                               "}\n",
+                               CBM_LANG_JAVA, "t", "app/Account.java");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const java_pairs[] = {
+        "Class",  "Account", "Field",  "balance", "Field",  "limit",   "Field",  "count",
+        "Field",  "Secret",  "Method", "deposit", "Method", "audit",   "Method", "touch",
+        "Method", "Reset",   "Class",  "Builder", "Class",  "Cache",   "Interface",
+        "Store",  "Method",  "save",   NULL};
+    ASSERT_STR_EQ(exported_flags(r, java_pairs, buf, sizeof(buf)),
+                  "Account=1 balance=1 limit=1 count=0 Secret=0 deposit=1 audit=1 touch=0 "
+                  "Reset=0 Builder=1 Cache=0 Store=0 save=1");
+    cbm_free_result(r);
+
+    r = extract("namespace App {\n"
+                "public class Basket : System.IDisposable {\n"
+                "  public int Count;\n"
+                "  private int _total;\n"
+                "  internal int Version;\n"
+                "  protected int Owner;\n"
+                "  int Hidden;\n"
+                "  public string Name { get; set; }\n"
+                "  private string Secret { get; set; }\n"
+                "  public void AddItem() {}\n"
+                "  private void Recalculate() {}\n"
+                "  internal void Sync() {}\n"
+                "  protected internal void Notify() {}\n"
+                "  private protected void Trace() {}\n"
+                "  void Implicit() {}\n"
+                "  void System.IDisposable.Dispose() {}\n"
+                "}\n"
+                "interface IStore { void Save(); }\n"
+                "internal class Cache {}\n"
+                "}\n",
+                CBM_LANG_CSHARP, "t", "Basket.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const cs_pairs[] = {
+        "Class",  "Basket",  "Field",  "Count",       "Field",  "_total",   "Field",
+        "Version", "Field",  "Owner",  "Field",       "Hidden", "Field",    "Name",
+        "Field",  "Secret",  "Method", "AddItem",     "Method", "Recalculate",
+        "Method", "Sync",    "Method", "Notify",      "Method", "Trace",    "Method",
+        "Implicit", "Method", "Dispose", "Interface", "IStore", "Method",   "Save",
+        "Class",  "Cache",   NULL};
+    ASSERT_STR_EQ(exported_flags(r, cs_pairs, buf, sizeof(buf)),
+                  "Basket=1 Count=1 _total=0 Version=0 Owner=1 Hidden=0 Name=1 Secret=0 "
+                  "AddItem=1 Recalculate=0 Sync=0 Notify=1 Trace=0 Implicit=0 Dispose=1 "
+                  "IStore=0 Save=1 Cache=0");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Methods in an `impl` block publish their declared return type like a free
  * `fn` does; a method without `->` has none. */
 TEST(rust_impl_method_return_type) {
@@ -10896,6 +10994,100 @@ TEST(extract_rust_generic_impl_call_scope_matches_def) {
     PASS();
 }
 
+/* Rust generic_function nodes wrap the ordinary callee in a `function` field.
+ * Every explicit generic-argument shape must retain the same callee spelling
+ * as a plain call for both qualified and bare functions. */
+TEST(extract_rust_generic_call_callee_matches_plain_call) {
+    CBMFileResult *r = extract("struct Item;\n"
+                               "mod path { fn f<'a: 'a, T, const N: usize>(_x: &'a [T; N]) -> usize { N } }\n"
+                               "fn f<'a: 'a, T, const N: usize>(_x: &'a [T; N]) -> usize { N }\n"
+                               "fn caller<'a, const V: usize>(items: &'a [Item; V], pair: &'a [Item; 2]) {\n"
+                               "    path::f(items);\n"
+                               "    path::f::<Item, 2>(pair);\n"
+                               "    path::f::<'a, Item, 2>(pair);\n"
+                               "    path::f::<Item, V>(items);\n"
+                               "    path::f::<'a, Item, V>(items);\n"
+                               "    f(items);\n"
+                               "    f::<Item, 2>(pair);\n"
+                               "    f::<'a, Item, 2>(pair);\n"
+                               "    f::<Item, V>(items);\n"
+                               "    f::<'a, Item, V>(items);\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/lib.rs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_calls_exact(r, "path::f"), 5);
+    ASSERT_EQ(count_calls_exact(r, "f"), 5);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A multiline generic member chain has two call sites per caller: the inner
+ * `get::<ClassicSysEnter>()` and the outer `or_count(...)`. Count each callee
+ * shape per caller so extraction loss and duplicate records cannot cancel out.
+ * Callee text deliberately keeps the source whitespace; only the member tail
+ * is part of this extraction contract. */
+TEST(extract_rust_multiline_generic_member_chain_every_site) {
+    CBMFileResult *r = extract("struct ClassicSysEnter;\n"
+                               "struct Cells;\n"
+                               "impl Cells {\n"
+                               "    fn get<T>(&self) -> Self { Cells }\n"
+                               "    fn or_count<S>(&self, _sink: S) -> Option<()> { None }\n"
+                               "}\n"
+                               "fn first(cells: Cells) {\n"
+                               "    cells\n"
+                               "        .get::<ClassicSysEnter>()\n"
+                               "        .or_count(|| ());\n"
+                               "}\n"
+                               "fn second(cells: Cells) {\n"
+                               "    cells\n"
+                               "        .get::<ClassicSysEnter>()\n"
+                               "        .or_count(|| ());\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/cells.rs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int first_calls = 0;
+    int second_calls = 0;
+    int first_gets = 0;
+    int second_gets = 0;
+    int first_or_counts = 0;
+    int second_or_counts = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (!c->enclosing_func_qn) {
+            continue;
+        }
+        if (strstr(c->enclosing_func_qn, ".first") != NULL) {
+            first_calls++;
+            if (c->callee_name && strstr(c->callee_name, ".get") != NULL &&
+                strstr(c->callee_name, "or_count") == NULL) {
+                first_gets++;
+            }
+            if (c->callee_name && strstr(c->callee_name, "or_count") != NULL) {
+                first_or_counts++;
+            }
+        } else if (strstr(c->enclosing_func_qn, ".second") != NULL) {
+            second_calls++;
+            if (c->callee_name && strstr(c->callee_name, ".get") != NULL &&
+                strstr(c->callee_name, "or_count") == NULL) {
+                second_gets++;
+            }
+            if (c->callee_name && strstr(c->callee_name, "or_count") != NULL) {
+                second_or_counts++;
+            }
+        }
+    }
+    ASSERT_EQ(first_calls, 2);
+    ASSERT_EQ(second_calls, 2);
+    ASSERT_EQ(first_gets, 1);
+    ASSERT_EQ(second_gets, 1);
+    ASSERT_EQ(first_or_counts, 1);
+    ASSERT_EQ(second_or_counts, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Languages OUTSIDE the is_method flag set (Perl, Python, TS/JS/TSX and Go set
  * it) must be unaffected: a Rust method call never sets is_method. */
 TEST(extract_flag_exempt_method_call_not_flagged_is_method) {
@@ -14138,6 +14330,360 @@ TEST(extract_wide_flat_file_is_linear) {
                  t_small, t_big, WF_RATIO_MAX, base);
         FAIL(msg);
     }
+    PASS();
+}
+
+typedef struct {
+    const char *name;
+    CBMLanguage lang;
+    int n_filler;
+    const char *prefix;
+    const char *line;
+    const char *suffix;
+    const char *expected_channel;
+    const char *expected_transport;
+    CBMChannelDirection expected_dir;
+} wide_channel_case_t;
+
+/* Run cbm_extract_channels() on a wide-flat AST of tc->n_filler siblings
+ * followed by a trailing channel site. Returns 1 if the expected channel was
+ * extracted, 0 if missed, -1 on setup/parse error. */
+static int extract_channels_wide_matches(const wide_channel_case_t *tc) {
+    const TSLanguage *ts_lang = cbm_ts_language(tc->lang);
+    if (!ts_lang) {
+        return -1;
+    }
+    const size_t pre_len = strlen(tc->prefix);
+    const size_t line_len = strlen(tc->line);
+    const size_t suf_len = strlen(tc->suffix);
+    const size_t total = pre_len + (size_t)tc->n_filler * line_len + suf_len;
+    char *src = malloc(total + 1);
+    if (!src) {
+        return -1;
+    }
+    size_t off = 0;
+    memcpy(src + off, tc->prefix, pre_len);
+    off += pre_len;
+    for (int i = 0; i < tc->n_filler; i++) {
+        memcpy(src + off, tc->line, line_len);
+        off += line_len;
+    }
+    memcpy(src + off, tc->suffix, suf_len);
+    off += suf_len;
+    src[off] = '\0';
+
+    TSParser *parser = ts_parser_new();
+    if (!parser) {
+        free(src);
+        return -1;
+    }
+    if (!ts_parser_set_language(parser, ts_lang)) {
+        ts_parser_delete(parser);
+        free(src);
+        return -1;
+    }
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)off);
+    if (!tree) {
+        ts_parser_delete(parser);
+        free(src);
+        return -1;
+    }
+
+    CBMFileResult result;
+    memset(&result, 0, sizeof(result));
+    cbm_arena_init(&result.arena);
+    CBMArena scratch;
+    cbm_arena_init_sized(&scratch, (size_t)CBM_SZ_512 * CBM_SZ_1K);
+
+    CBMExtractCtx ctx = {
+        .arena = &result.arena,
+        .scratch = &scratch,
+        .result = &result,
+        .source = src,
+        .source_len = (int)off,
+        .language = tc->lang,
+        .project = "proj",
+        .rel_path = "wide",
+        .root = ts_tree_root_node(tree),
+    };
+    cbm_extract_channels(&ctx);
+
+    int matched =
+        has_channel(&result, tc->expected_channel, tc->expected_transport, tc->expected_dir);
+    cbm_arena_destroy(&scratch);
+    cbm_arena_destroy(&result.arena);
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    free(src);
+    return matched;
+}
+
+TEST(extract_channels_wide_flat_reaches_trailing_site) {
+    /* Functional guard for all seven non-JS channel walkers converted to
+     * ts_nstack_push_children(): each walker must traverse past thousands of
+     * flat comment siblings in source order and still extract the trailing
+     * channel site (including Python constant resolution). */
+    enum {
+        CH_PY_WIDE = 3000,
+        CH_WIDE = 10000,
+    };
+    static const wide_channel_case_t cases[] = {
+        {
+            "python",
+            CBM_LANG_PYTHON,
+            CH_PY_WIDE,
+            "EVT = \"order.created\"\n",
+            "# filler\n",
+            "sio.emit(EVT, data)\n",
+            "order.created",
+            "socketio",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "go",
+            CBM_LANG_GO,
+            CH_WIDE,
+            "package p\n",
+            "// filler\n",
+            "func f() { conn.WriteMessage(1, b) }\n",
+            "f",
+            "websocket",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "java",
+            CBM_LANG_JAVA,
+            CH_WIDE,
+            "class C {\n",
+            "// filler\n",
+            "void f() { template.convertAndSend(\"/topic/x\", m); }\n}\n",
+            "/topic/x",
+            "spring_websocket",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "csharp",
+            CBM_LANG_CSHARP,
+            CH_WIDE,
+            "class C {\n",
+            "// filler\n",
+            "void f() { Clients.All.SendAsync(\"ping\", x); }\n}\n",
+            "ping",
+            "signalr",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "ruby",
+            CBM_LANG_RUBY,
+            CH_WIDE,
+            "",
+            "# filler\n",
+            "ActionCable.server.broadcast(\"chat\", x)\n",
+            "chat",
+            "actioncable",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "elixir",
+            CBM_LANG_ELIXIR,
+            CH_WIDE,
+            "defmodule M do\n",
+            "# filler\n",
+            "def f, do: Phoenix.PubSub.broadcast(P, \"ev\", x)\nend\n",
+            "ev",
+            "phoenix_pubsub",
+            CBM_CHANNEL_EMIT,
+        },
+        {
+            "rust",
+            CBM_LANG_RUST,
+            CH_WIDE,
+            "",
+            "// filler\n",
+            "fn f() { sink.send(msg); }\n",
+            "f",
+            "websocket",
+            CBM_CHANNEL_EMIT,
+        },
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int matched = extract_channels_wide_matches(&cases[i]);
+        if (matched != 1) {
+            char msg[128];
+            snprintf(msg, sizeof(msg),
+                     "extract_channels(%s) did not extract trailing channel (rc=%d)", cases[i].name,
+                     matched);
+            FAIL(msg);
+        }
+    }
+    PASS();
+}
+
+static char *cfg_wide_gen_json(int n, const char *tail) {
+    size_t cap = (size_t)n * 32U + strlen(tail) + 64U;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return NULL;
+    }
+    size_t off = (size_t)snprintf(buf, cap, "{\n");
+    for (int i = 0; i < n; i++) {
+        off += (size_t)snprintf(buf + off, cap - off, "  \"k_%d\": %d,\n", i, i);
+    }
+    off += (size_t)snprintf(buf + off, cap - off, "%s}\n", tail);
+    return buf;
+}
+
+static char *cfg_wide_gen_yaml(int n, const char *head, const char *tail) {
+    size_t cap = (size_t)n * 32U + strlen(head) + strlen(tail) + 64U;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return NULL;
+    }
+    size_t off = (size_t)snprintf(buf, cap, "%s", head);
+    for (int i = 0; i < n; i++) {
+        off += (size_t)snprintf(buf + off, cap - off, "k_%d: %d\n", i, i);
+    }
+    snprintf(buf + off, cap - off, "%s", tail);
+    return buf;
+}
+
+static char *cfg_wide_gen_section_kv(int n, const char *tail) {
+    size_t cap = (size_t)n * 32U + strlen(tail) + 64U;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return NULL;
+    }
+    size_t off = (size_t)snprintf(buf, cap, "[section]\n");
+    for (int i = 0; i < n; i++) {
+        off += (size_t)snprintf(buf + off, cap - off, "k_%d = %d\n", i, i);
+    }
+    snprintf(buf + off, cap - off, "%s", tail);
+    return buf;
+}
+
+static const CBMDefinition *cfg_wide_find_module(const CBMFileResult *r) {
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].label && strcmp(r->defs.items[i].label, "Module") == 0) {
+            return &r->defs.items[i];
+        }
+    }
+    return NULL;
+}
+
+static int cfg_wide_count_vars(const CBMFileResult *r, const char *want_name, bool *found_out) {
+    int count = 0;
+    if (found_out) {
+        *found_out = false;
+    }
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].label && strcmp(r->defs.items[i].label, "Variable") == 0) {
+            count++;
+            if (want_name && r->defs.items[i].name &&
+                strcmp(r->defs.items[i].name, want_name) == 0) {
+                if (found_out) {
+                    *found_out = true;
+                }
+            }
+        }
+    }
+    return count;
+}
+
+TEST(extract_config_wide_flat_reaches_trailing_entries) {
+    /* Functional guard for the linear-cursor config walkers in extract_defs.c:
+     * walk_variables_iter, config_container_description,
+     * extract_yaml_toplevel_keys, and yaml_is_k8s_object. */
+    enum { CFG_WIDE_N = 1500 };
+
+    /* 1. Wide JSON: trailing summary description + trailing variable key. */
+    const char *json_tail = "  \"summary\": \"tail json summary\",\n  \"k_last\": 1\n";
+    char *json_src = cfg_wide_gen_json(CFG_WIDE_N, json_tail);
+    ASSERT_NOT_NULL(json_src);
+    CBMFileResult *r = extract(json_src, CBM_LANG_JSON, "test", "wide.json");
+    ASSERT_NOT_NULL(r);
+    bool found_last = false;
+    ASSERT_EQ(cfg_wide_count_vars(r, "k_last", &found_last), CFG_WIDE_N + 2);
+    ASSERT_TRUE(found_last);
+    const CBMDefinition *mod = cfg_wide_find_module(r);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_NOT_NULL(mod->docstring);
+    ASSERT_STR_EQ(mod->docstring, "tail json summary");
+    cbm_free_result(r);
+    free(json_src);
+
+    /* 2. Wide JSON priority: description wins over an earlier summary. */
+    const char *prio_tail =
+        "  \"summary\": \"lower priority\",\n  \"description\": \"higher priority\"\n";
+    char *json_prio = cfg_wide_gen_json(CFG_WIDE_N, prio_tail);
+    ASSERT_NOT_NULL(json_prio);
+    r = extract(json_prio, CBM_LANG_JSON, "test", "wide_prio.json");
+    ASSERT_NOT_NULL(r);
+    mod = cfg_wide_find_module(r);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_NOT_NULL(mod->docstring);
+    ASSERT_STR_EQ(mod->docstring, "higher priority");
+    cbm_free_result(r);
+    free(json_prio);
+
+    /* 3. Wide YAML: trailing summary description + trailing variable key. */
+    char *yaml_src = cfg_wide_gen_yaml(CFG_WIDE_N, "", "summary: tail yaml summary\nk_last: 1\n");
+    ASSERT_NOT_NULL(yaml_src);
+    r = extract(yaml_src, CBM_LANG_YAML, "test", "wide.yaml");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cfg_wide_count_vars(r, "k_last", &found_last), CFG_WIDE_N + 2);
+    ASSERT_TRUE(found_last);
+    mod = cfg_wide_find_module(r);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_NOT_NULL(mod->docstring);
+    ASSERT_STR_EQ(mod->docstring, "tail yaml summary");
+    cbm_free_result(r);
+    free(yaml_src);
+
+    /* 4. Wide Kubernetes YAML: trailing kind suppresses Variable flood. */
+    char *k8s_src = cfg_wide_gen_yaml(CFG_WIDE_N, "apiVersion: v1\n", "kind: ConfigMap\n");
+    ASSERT_NOT_NULL(k8s_src);
+    r = extract(k8s_src, CBM_LANG_YAML, "test", "wide_k8s.yaml");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cfg_wide_count_vars(r, "k_0", &found_last), 0);
+    ASSERT_FALSE(found_last);
+    cbm_free_result(r);
+    free(k8s_src);
+
+    /* 5. Wide Helm values.yaml: only top-level keys, reaching trailing key. */
+    const char *helm_head = "nested_root:\n  child_leaf: 1\n";
+    char *helm_src = cfg_wide_gen_yaml(CFG_WIDE_N, helm_head, "k_last: 1\n");
+    ASSERT_NOT_NULL(helm_src);
+    r = extract(helm_src, CBM_LANG_YAML, "test", "charts/app/values.yaml");
+    ASSERT_NOT_NULL(r);
+    bool found_leaf = false;
+    ASSERT_EQ(cfg_wide_count_vars(r, "k_last", &found_last), CFG_WIDE_N + 2);
+    ASSERT_TRUE(found_last);
+    (void)cfg_wide_count_vars(r, "child_leaf", &found_leaf);
+    ASSERT_FALSE(found_leaf);
+    cbm_free_result(r);
+    free(helm_src);
+
+    /* 6. Wide TOML table: reaches trailing key. */
+    char *toml_src = cfg_wide_gen_section_kv(CFG_WIDE_N, "k_last = 1\n");
+    ASSERT_NOT_NULL(toml_src);
+    r = extract(toml_src, CBM_LANG_TOML, "test", "wide.toml");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cfg_wide_count_vars(r, "k_last", &found_last), CFG_WIDE_N + 1);
+    ASSERT_TRUE(found_last);
+    cbm_free_result(r);
+    free(toml_src);
+
+    /* 7. Wide INI section: reaches trailing key. */
+    char *ini_src = cfg_wide_gen_section_kv(CFG_WIDE_N, "k_last = 1\n");
+    ASSERT_NOT_NULL(ini_src);
+    r = extract(ini_src, CBM_LANG_INI, "test", "wide.ini");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cfg_wide_count_vars(r, "k_last", &found_last), CFG_WIDE_N + 1);
+    ASSERT_TRUE(found_last);
+    cbm_free_result(r);
+    free(ini_src);
+
     PASS();
 }
 
@@ -17683,6 +18229,8 @@ SUITE(extraction) {
 
     /* Wide-flat-file linearity (ms-typescript hang) */
     RUN_TEST(extract_wide_flat_file_is_linear);
+    RUN_TEST(extract_channels_wide_flat_reaches_trailing_site);
+    RUN_TEST(extract_config_wide_flat_reaches_trailing_entries);
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
     RUN_TEST(extract_wide_flat_reference_fields_are_linear);
     RUN_TEST(extract_csharp_argument_values_use_the_walk_cursor);
@@ -17695,6 +18243,8 @@ SUITE(extraction) {
     RUN_TEST(extract_perl_builtin_call_is_function_not_method);
     RUN_TEST(extract_perl_method_call_flags_is_method);
     RUN_TEST(extract_rust_generic_impl_call_scope_matches_def);
+    RUN_TEST(extract_rust_generic_call_callee_matches_plain_call);
+    RUN_TEST(extract_rust_multiline_generic_member_chain_every_site);
     RUN_TEST(extract_flag_exempt_method_call_not_flagged_is_method);
     RUN_TEST(extract_python_member_call_flags_is_method);
     RUN_TEST(extract_python_bare_call_flags_locally_bound_callee);
@@ -17828,6 +18378,7 @@ SUITE(extraction) {
     RUN_TEST(ruby_constructor_callee_is_constant_path);
     RUN_TEST(csharp_class);
     RUN_TEST(csharp_method_return_type);
+    RUN_TEST(jvm_csharp_is_exported_from_access_keywords);
     RUN_TEST(csharp_interface);
     RUN_TEST(csharp_extension_block_members);
     RUN_TEST(csharp_constructor_of_type_named_extension);

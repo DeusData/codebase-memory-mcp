@@ -1431,9 +1431,10 @@ TEST(mcp_metadata_byte_budget) {
     /* Seed discovery and independent pagination have a reviewed budget:
      * 21 KiB overall (raised from 20 KiB for the infra filters and the
      * topology/deploy/run trace modes: one usage hint per mode keeps them
-     * findable); only detect_changes may exceed the 3200-byte per-tool
-     * ceiling, with its own 4096-byte bound. */
-    ASSERT_LT((int)strlen(json), 21 * 1024);
+     * findable), plus 256 bytes for search_graph pattern descriptions.
+     * Only detect_changes may exceed the 3200-byte per-tool ceiling,
+     * with its own 4096-byte bound. */
+    ASSERT_LT((int)strlen(json), (21 * 1024) + 256);
 
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ASSERT_NOT_NULL(doc);
@@ -1730,6 +1731,41 @@ TEST(mcp_tools_array_schemas_have_items) {
     PASS();
 }
 
+TEST(mcp_search_graph_pattern_descriptions_issue2050) {
+    char *json = cbm_mcp_tools_list();
+    ASSERT_NOT_NULL(json);
+    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *tools = yyjson_obj_get(yyjson_doc_get_root(doc), "tools");
+    yyjson_val *tool;
+    yyjson_arr_iter iter;
+    yyjson_arr_iter_init(tools, &iter);
+    yyjson_val *search = NULL;
+    while ((tool = yyjson_arr_iter_next(&iter)) != NULL) {
+        const char *name = yyjson_get_str(yyjson_obj_get(tool, "name"));
+        if (name && strcmp(name, "search_graph") == 0) {
+            search = tool;
+            break;
+        }
+    }
+    ASSERT_NOT_NULL(search);
+    yyjson_val *schema = yyjson_obj_get(search, "inputSchema");
+    yyjson_val *props = yyjson_obj_get(schema, "properties");
+    ASSERT_NOT_NULL(props);
+    const char *names[] = {"name_pattern", "qn_pattern", "file_pattern"};
+    const char *terms[] = {"regex", "regex", "glob"};
+    for (size_t i = 0; i < 3; i++) {
+        yyjson_val *field = yyjson_obj_get(props, names[i]);
+        ASSERT_NOT_NULL(field);
+        const char *description = yyjson_get_str(yyjson_obj_get(field, "description"));
+        ASSERT_NOT_NULL(description);
+        ASSERT_NOT_NULL(strstr(description, terms[i]));
+    }
+    yyjson_doc_free(doc);
+    free(json);
+    PASS();
+}
+
 TEST(mcp_ingest_traces_items_disallow_additional_properties_issue731) {
     char *json = cbm_mcp_tools_list();
     ASSERT_NOT_NULL(json);
@@ -1874,6 +1910,54 @@ TEST(mcp_get_architecture_behavior_evidence_schema) {
     ASSERT_NOT_NULL(strstr(description, "return types"));
     ASSERT_NOT_NULL(strstr(description, "not full dataflow"));
     yyjson_doc_free(doc);
+    PASS();
+}
+
+TEST(mcp_get_architecture_expected_generation_is_described_as_optional_issue3133) {
+    /* expected_generation is an optional concurrency guard. Calling it
+     * "Required" led clients to invent a value and fail with a mismatch. */
+    const char *schema = cbm_mcp_tool_input_schema("get_architecture");
+    ASSERT_NOT_NULL(schema);
+    yyjson_doc *doc = yyjson_read(schema, strlen(schema), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *param = yyjson_obj_get(yyjson_obj_get(root, "properties"), "expected_generation");
+    ASSERT_NOT_NULL(param);
+    const char *description = yyjson_get_str(yyjson_obj_get(param, "description"));
+    ASSERT_NOT_NULL(description);
+    ASSERT_NULL(strstr(description, "Required"));
+    ASSERT_NOT_NULL(strstr(description, "Optional"));
+    yyjson_val *required = yyjson_obj_get(root, "required");
+    size_t idx;
+    size_t max;
+    yyjson_val *name;
+    yyjson_arr_foreach(required, idx, max, name) {
+        ASSERT_STR_NEQ(yyjson_get_str(name), "expected_generation");
+    }
+    yyjson_doc_free(doc);
+    PASS();
+}
+
+TEST(mcp_check_index_coverage_description_names_required_inputs_issue3130) {
+    /* Only project is schema-required, but the handler rejects a call that
+     * has neither paths nor scopes, so the description must say so. */
+    const char *description = cbm_mcp_tool_description("check_index_coverage");
+    ASSERT_NOT_NULL(description);
+    ASSERT_NOT_NULL(strstr(description, "needs paths/scopes"));
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "coverage-required-inputs";
+    ASSERT_EQ(cbm_store_upsert_project(store, project, cbm_tmpdir()), CBM_STORE_OK);
+    cbm_mcp_server_set_project(srv, project);
+    char *resp = cbm_mcp_handle_tool(srv, "check_index_coverage",
+                                     "{\"project\":\"coverage-required-inputs\",\"paths\":[]}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "paths or scopes is required"));
+    free(resp);
+    cbm_mcp_server_free(srv);
     PASS();
 }
 
@@ -13022,6 +13106,24 @@ TEST(search_code_multi_word) {
     /* Should find at least one result (not zero) */
     ASSERT_TRUE(strstr(resp, "HandleRequest") != NULL);
     /* Should NOT contain an error about "not found" */
+    ASSERT_TRUE(strstr(resp, "\"isError\":true") == NULL);
+    free(resp);
+
+    cleanup_snippet_dir(tmp);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+TEST(search_code_tab_separated_words) {
+    char tmp[512];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+
+    char *resp = cbm_mcp_handle_tool(
+        srv, "search_code",
+        "{\"pattern\":\"HandleRequest\\t\\terror\",\"project\":\"test-project\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_TRUE(strstr(resp, "HandleRequest") != NULL);
     ASSERT_TRUE(strstr(resp, "\"isError\":true") == NULL);
     free(resp);
 
@@ -28875,9 +28977,12 @@ SUITE(mcp) {
     RUN_TEST(mcp_tool_annotations_only_mutators_are_writable_issue2118);
     RUN_TEST(mcp_index_repository_declares_name_override_issue571);
     RUN_TEST(mcp_tools_array_schemas_have_items);
+    RUN_TEST(mcp_search_graph_pattern_descriptions_issue2050);
     RUN_TEST(mcp_ingest_traces_items_disallow_additional_properties_issue731);
     RUN_TEST(mcp_get_architecture_aspects_schema_enum_pr560);
     RUN_TEST(mcp_get_architecture_behavior_evidence_schema);
+    RUN_TEST(mcp_get_architecture_expected_generation_is_described_as_optional_issue3133);
+    RUN_TEST(mcp_check_index_coverage_description_names_required_inputs_issue3130);
     RUN_TEST(mcp_text_result);
     RUN_TEST(mcp_text_result_omits_structured_content_for_plain_text);
     RUN_TEST(mcp_text_result_reversibly_encodes_invalid_utf8_as_standard_json);
@@ -29096,6 +29201,7 @@ SUITE(mcp) {
     RUN_TEST(tool_search_code_no_project);
     RUN_TEST(search_code_early_errors_release_path_filter_regex);
     RUN_TEST(search_code_multi_word);
+    RUN_TEST(search_code_tab_separated_words);
     RUN_TEST(search_code_full_preserves_utf8_source);
     RUN_TEST(search_code_raw_match_preserves_utf8_content);
     RUN_TEST(search_code_context_preserves_utf8_context);

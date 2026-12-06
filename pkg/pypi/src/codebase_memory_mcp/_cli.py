@@ -466,12 +466,23 @@ def _verify_checksum(
                 pass
 
 
+# Installed metadata carries the PEP 440 normal form of the release version
+# (0.12.2rc1), while the GitHub release it downloads from is tagged in semver
+# (v0.12.2-rc.1). Release candidates are the only pre-release shape the release
+# pipeline accepts, so they are the only shape mapped back.
+_PEP440_RELEASE_CANDIDATE = re.compile(r"(\d+\.\d+\.\d+)rc(\d+)")
+
+
 def _version() -> str:
     try:
         from importlib.metadata import version
-        return version("codebase-memory-mcp")
+        installed = version("codebase-memory-mcp")
     except Exception:
         return "0.12.1"
+    candidate = _PEP440_RELEASE_CANDIDATE.fullmatch(installed)
+    if candidate:
+        return f"{candidate.group(1)}-rc.{candidate.group(2)}"
+    return installed
 
 
 def _os_name() -> str:

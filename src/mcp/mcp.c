@@ -574,8 +574,11 @@ static const tool_def_t TOOLS[] = {
      "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
      "\"query\":{\"type\":\"string\"},"
-     "\"label\":{\"type\":\"string\"},\"name_pattern\":{\"type\":\"string\"},\"qn_pattern\":{"
-     "\"type\":\"string\"},\"file_pattern\":{\"type\":\"string\"},"
+     "\"label\":{\"type\":\"string\"},"
+     "\"name_pattern\":{\"type\":\"string\",\"description\":\"Symbol name regex.\"},"
+     "\"qn_pattern\":{\"type\":\"string\",\"description\":\"Qualified name regex.\"},"
+     "\"file_pattern\":{\"type\":\"string\",\"description\":\"Path glob: * and ? match "
+     "across /; without wildcards, matches a path substring. ASCII case-insensitive.\"},"
      "\"kind\":{\"type\":\"string\",\"description\":\"Resource kind, e.g. Deployment.\"},"
      "\"namespace\":{\"type\":\"string\",\"description\":\"Resource namespace.\"},"
      "\"relationship\":{\"type\":\"string\"},\"min_degree\":{\"type\":\"integer\"},"
@@ -730,7 +733,7 @@ static const tool_def_t TOOLS[] = {
      "\"target_node_id\":{\"type\":\"integer\",\"minimum\":1,"
      "\"description\":\"Requires entry_node_id.\"},"
      "\"expected_generation\":{\"type\":\"string\",\"minLength\":1,"
-     "\"description\":\"Required generation.\"},"
+     "\"description\":\"Optional stale guard.\"},"
      "\"include_behavior_evidence\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"system_structure only.\"},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
@@ -798,7 +801,7 @@ static const tool_def_t TOOLS[] = {
      "\"project\"]}"},
 
     {"check_index_coverage",
-     "Best-effort exact-path/scope coverage and freshness, paged separately. full diagnostics "
+     "Best-effort exact-path/scope coverage and freshness; needs paths/scopes. full diagnostics "
      "adds raw detail. Clean is not proof of completeness.",
      "{\"type\":\"object\",\"properties\":{"
      "\"project\":{\"type\":\"string\"},"
@@ -18286,7 +18289,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     /* If pattern contains whitespace and is not already a regex, convert to a
      * regex that matches all words in order: "foo bar baz" → "foo.*bar.*baz".
      * This avoids requiring the exact phrase as a contiguous substring. */
-    if (!use_regex && strchr(pattern, ' ')) {
+    if (!use_regex && strpbrk(pattern, " \t")) {
         size_t plen = strlen(pattern);
         /* Worst case: every char is a space → ".*" between each char */
         char *regex_pat = malloc(plen * 3 + 1);

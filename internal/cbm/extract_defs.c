@@ -4194,6 +4194,63 @@ static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int ma
     return cbm_find_children_by_kind(node, wrapper, out, max);
 }
 
+static bool node_text_is(TSNode n, const char *source, const char *word) {
+    size_t len = strlen(word);
+    return ts_node_end_byte(n) - ts_node_start_byte(n) == len &&
+           memcmp(source + ts_node_start_byte(n), word, len) == 0;
+}
+
+/* Java / C# visibility is a keyword on the declaration, not the case of its
+ * first letter. Exported = reachable from another package (Java) or assembly
+ * (C#): `public`, or `protected` (C# `protected internal` too, but not
+ * `private protected`). `private`, C# `internal` and Java package-private are
+ * not. Without an access keyword, interface (and Java @interface) members are
+ * public, and so is a C# explicit interface implementation (`void IFoo.M()`);
+ * anything else gets the language default (Java package-private, C# private
+ * member or internal type), which is not exported. */
+static bool jvm_cs_is_exported(TSNode decl, const char *source, CBMLanguage lang) {
+    TSNode holder = lang == CBM_LANG_JAVA ? cbm_find_child_by_kind(decl, "modifiers") : decl;
+    bool pub = false;
+    bool prot = false;
+    bool priv = false;
+    bool any = false;
+    uint32_t n = ts_node_is_null(holder) ? 0 : ts_node_child_count(holder);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode m = ts_node_child(holder, i);
+        if (lang == CBM_LANG_CSHARP && strcmp(ts_node_type(m), "modifier") != 0) {
+            continue;
+        }
+        pub |= node_text_is(m, source, "public");
+        prot |= node_text_is(m, source, "protected");
+        priv |= node_text_is(m, source, "private");
+        any |= pub || prot || priv || node_text_is(m, source, "internal");
+    }
+    if (any) {
+        return pub || (prot && !priv);
+    }
+    if (lang == CBM_LANG_CSHARP &&
+        !ts_node_is_null(cbm_find_child_by_kind(decl, "explicit_interface_specifier"))) {
+        return true;
+    }
+    TSNode body = ts_node_parent(decl);
+    TSNode owner = ts_node_is_null(body) ? body : ts_node_parent(body);
+    if (ts_node_is_null(owner)) {
+        return false;
+    }
+    const char *ok = ts_node_type(owner);
+    return strcmp(ok, "interface_declaration") == 0 ||
+           strcmp(ok, "annotation_type_declaration") == 0;
+}
+
+/* is_exported of a definition declared by `decl`: Java and C# read the access
+ * keywords, every other language keeps the name rule of cbm_is_exported. */
+static bool def_is_exported(const CBMExtractCtx *ctx, TSNode decl, const char *name) {
+    if (ctx->language == CBM_LANG_JAVA || ctx->language == CBM_LANG_CSHARP) {
+        return jvm_cs_is_exported(decl, ctx->source, ctx->language);
+    }
+    return cbm_is_exported(name, ctx->language);
+}
+
 // Count direct children of `node` that are decorator/annotation nodes (used by
 // languages like Scala where the annotation is a direct child of the def node).
 static int count_child_decorators(TSNode node, const CBMLangSpec *spec) {
@@ -8804,7 +8861,7 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         TS_LINE_OFFSET;
     def.end_line = ts_node_end_point(node).row + TS_LINE_OFFSET;
     def.lines = (int)(def.end_line - def.start_line + TS_LINE_OFFSET);
-    def.is_exported = cbm_is_exported(name, ctx->language);
+    def.is_exported = def_is_exported(ctx, node, name);
     if (ctx->language == CBM_LANG_RUST &&
         strcmp(ts_node_type(node), "function_signature_item") == 0) {
         def.is_abstract = true;
@@ -10865,7 +10922,7 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     def.start_line = ts_node_start_point(node).row + TS_LINE_OFFSET;
     def.end_line = ts_node_end_point(node).row + TS_LINE_OFFSET;
     def.lines = (int)(def.end_line - def.start_line + TS_LINE_OFFSET);
-    def.is_exported = cbm_is_exported(name, ctx->language);
+    def.is_exported = def_is_exported(ctx, node, name);
     if (ctx->language == CBM_LANG_CSHARP && !ctx->enclosing_class_qn) {
         def.decl_namespace = cs_type_decl_namespace(ctx, node);
     }
@@ -11421,7 +11478,7 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
     def.start_line = ts_node_start_point(child).row + TS_LINE_OFFSET;
     def.end_line = ts_node_end_point(child).row + TS_LINE_OFFSET;
     def.lines = (int)(def.end_line - def.start_line + TS_LINE_OFFSET);
-    def.is_exported = cbm_is_exported(name, ctx->language);
+    def.is_exported = def_is_exported(ctx, child, name);
     if (ctx->language == CBM_LANG_RUST &&
         strcmp(ts_node_type(child), "function_signature_item") == 0) {
         def.is_abstract = true;
@@ -13763,20 +13820,33 @@ static void walk_variables_iter(CBMExtractCtx *ctx, TSNode root, const CBMLangSp
     ts_nstack_init(&stack, ctx, CBM_SZ_256);
     ts_nstack_push(&stack, root);
 
+    TSNodeStack children;
+    ts_nstack_init(&children, ctx, CBM_SZ_256);
+
     while (stack.count > 0) {
         TSNode node = ts_nstack_pop(&stack);
-        uint32_t count = ts_node_child_count(node);
-        for (int i = (int)count - SKIP_CHAR; i >= 0; i--) {
-            TSNode child = ts_node_child(node, (uint32_t)i);
+        bool is_mod_level = cbm_is_module_level_p(node, ctx->language);
+
+        /* Collect children in one O(n) cursor pass instead of calling
+         * ts_node_child(node, i) per index, then walk in reverse so variable
+         * emission and container pop order remain identical. */
+        children.count = 0;
+        TSTreeCursor *cursor = cbm_thread_cursor(node);
+        if (ts_tree_cursor_goto_first_child(cursor)) {
+            do {
+                ts_nstack_push(&children, ts_tree_cursor_current_node(cursor));
+            } while (ts_tree_cursor_goto_next_sibling(cursor));
+        }
+
+        for (int i = children.count - SKIP_CHAR; i >= 0; i--) {
+            TSNode child = children.items[i];
             if (ts_node_is_null(child)) {
                 continue;
             }
-            if (cbm_kind_in_set(child, spec->variable_node_types)) {
+            if (is_mod_level && cbm_kind_in_set(child, spec->variable_node_types)) {
                 /* parent of `child` is `node` (we're iterating its children) —
                  * pass it directly to avoid the O(n) ts_node_parent rescan. */
-                if (cbm_is_module_level_p(node, ctx->language)) {
-                    extract_var_names(ctx, child, spec);
-                }
+                extract_var_names(ctx, child, spec);
             }
             const char *ck = ts_node_type(child);
             if (strcmp(ck, "document") == 0 || strcmp(ck, "block_node") == 0 ||
@@ -13889,36 +13959,74 @@ static const char *config_scalar_value(CBMArena *a, const char *raw) {
     return v ? strip_surrounding_quotes(v) : NULL;
 }
 
-// Value of `pair` when its key is `want`, else NULL. A YAML block_mapping_pair
-// and a JSON pair both expose key/value fields, so one reader serves both.
-static const char *config_pair_value_if_key(CBMExtractCtx *ctx, TSNode pair, const char *want) {
-    TSNode key = ts_node_child_by_field_name(pair, TS_FIELD("key"));
-    TSNode val = ts_node_child_by_field_name(pair, TS_FIELD("value"));
-    if (ts_node_is_null(key) || ts_node_is_null(val)) {
-        return NULL;
+// Zero-allocation comparison of a raw node slice against a literal string.
+static bool node_text_equals_raw(const CBMExtractCtx *ctx, TSNode node, const char *want) {
+    uint32_t s = ts_node_start_byte(node);
+    uint32_t e = ts_node_end_byte(node);
+    size_t wlen = strlen(want);
+    if (e < s || (uint32_t)ctx->source_len < e || (size_t)(e - s) != wlen) {
+        return false;
     }
-    char *kt = cbm_node_text(ctx->arena, key, ctx->source);
-    if (!kt || strcmp(strip_surrounding_quotes(kt), want) != 0) {
-        return NULL;
+    return memcmp(ctx->source + s, want, wlen) == 0;
+}
+
+// Zero-allocation comparison of a config key node (stripping one layer of
+// matching surrounding quotes) against a literal key name.
+static bool config_key_equals(const CBMExtractCtx *ctx, TSNode key, const char *want) {
+    uint32_t s = ts_node_start_byte(key);
+    uint32_t e = ts_node_end_byte(key);
+    if (e < s || (uint32_t)ctx->source_len < e) {
+        return false;
     }
-    return config_scalar_value(ctx->arena, cbm_node_text(ctx->arena, val, ctx->source));
+    const char *p = ctx->source + s;
+    size_t n = (size_t)(e - s);
+    if (n >= PAIR_CHARS && (p[0] == '"' || p[0] == '\'') && p[n - SKIP_CHAR] == p[0]) {
+        p += SKIP_CHAR;
+        n -= PAIR_CHARS;
+    }
+    size_t wlen = strlen(want);
+    return n == wlen && memcmp(p, want, wlen) == 0;
 }
 
 // First non-empty description value among `container`'s direct pairs, scanned
-// in config_desc_keys priority order.
+// in config_desc_keys priority order in a single linear cursor pass.
 static const char *config_container_description(CBMExtractCtx *ctx, TSNode container,
                                                 const char *pair_kind) {
-    uint32_t n = ts_node_named_child_count(container);
-    for (const char *const *k = config_desc_keys; *k; k++) {
-        for (uint32_t i = 0; i < n; i++) {
-            TSNode pair = ts_node_named_child(container, i);
-            if (strcmp(ts_node_type(pair), pair_kind) != 0) {
+    const char *best[(sizeof(config_desc_keys) / sizeof(config_desc_keys[0])) - 1U] = {0};
+    TSTreeCursor cursor = ts_tree_cursor_new(container);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode pair = ts_tree_cursor_current_node(&cursor);
+            if (!ts_node_is_named(pair) || strcmp(ts_node_type(pair), pair_kind) != 0) {
                 continue;
             }
-            const char *v = config_pair_value_if_key(ctx, pair, *k);
-            if (v && v[0]) {
-                return v;
+            TSNode key = ts_node_child_by_field_name(pair, TS_FIELD("key"));
+            if (ts_node_is_null(key)) {
+                continue;
             }
+            for (size_t ki = 0; config_desc_keys[ki]; ki++) {
+                if (best[ki] || !config_key_equals(ctx, key, config_desc_keys[ki])) {
+                    continue;
+                }
+                TSNode val = ts_node_child_by_field_name(pair, TS_FIELD("value"));
+                if (!ts_node_is_null(val)) {
+                    char *raw_val = cbm_node_text(ctx->arena, val, ctx->source);
+                    const char *v = config_scalar_value(ctx->arena, raw_val);
+                    if (v && v[0]) {
+                        best[ki] = v;
+                    }
+                }
+                break;
+            }
+            if (best[0]) {
+                break;
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    for (size_t ki = 0; config_desc_keys[ki]; ki++) {
+        if (best[ki]) {
+            return best[ki];
         }
     }
     return NULL;
@@ -13950,17 +14058,20 @@ static void extract_yaml_toplevel_keys(CBMExtractCtx *ctx, TSNode root) {
     if (ts_node_is_null(bm)) {
         return;
     }
-    uint32_t n = ts_node_named_child_count(bm);
-    for (uint32_t i = 0; i < n; i++) {
-        TSNode pair = ts_node_named_child(bm, i);
-        if (strcmp(ts_node_type(pair), "block_mapping_pair") != 0) {
-            continue;
-        }
-        TSNode key = ts_node_child_by_field_name(pair, TS_FIELD("key"));
-        if (!ts_node_is_null(key)) {
-            push_var_def(ctx, cbm_node_text(a, key, ctx->source), pair);
-        }
+    TSTreeCursor cursor = ts_tree_cursor_new(bm);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode pair = ts_tree_cursor_current_node(&cursor);
+            if (!ts_node_is_named(pair) || strcmp(ts_node_type(pair), "block_mapping_pair") != 0) {
+                continue;
+            }
+            TSNode key = ts_node_child_by_field_name(pair, TS_FIELD("key"));
+            if (!ts_node_is_null(key)) {
+                push_var_def(ctx, cbm_node_text(a, key, ctx->source), pair);
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
     }
+    ts_tree_cursor_delete(&cursor);
 }
 
 // True when the YAML document's top level holds both `apiVersion` and `kind`:
@@ -13972,19 +14083,21 @@ static bool yaml_is_k8s_object(CBMExtractCtx *ctx, TSNode root) {
     }
     bool api_version = false;
     bool kind = false;
-    uint32_t n = ts_node_named_child_count(bm);
-    for (uint32_t i = 0; i < n && !(api_version && kind); i++) {
-        TSNode pair = ts_node_named_child(bm, i);
-        if (strcmp(ts_node_type(pair), "block_mapping_pair") != 0) {
-            continue;
-        }
-        TSNode key = ts_node_child_by_field_name(pair, TS_FIELD("key"));
-        const char *k = ts_node_is_null(key) ? NULL : cbm_node_text(ctx->arena, key, ctx->source);
-        if (k) {
-            api_version = api_version || strcmp(k, "apiVersion") == 0;
-            kind = kind || strcmp(k, "kind") == 0;
-        }
+    TSTreeCursor cursor = ts_tree_cursor_new(bm);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode pair = ts_tree_cursor_current_node(&cursor);
+            if (!ts_node_is_named(pair) || strcmp(ts_node_type(pair), "block_mapping_pair") != 0) {
+                continue;
+            }
+            TSNode key = ts_node_child_by_field_name(pair, TS_FIELD("key"));
+            if (!ts_node_is_null(key)) {
+                api_version = api_version || node_text_equals_raw(ctx, key, "apiVersion");
+                kind = kind || node_text_equals_raw(ctx, key, "kind");
+            }
+        } while (!(api_version && kind) && ts_tree_cursor_goto_next_sibling(&cursor));
     }
+    ts_tree_cursor_delete(&cursor);
     return api_version && kind;
 }
 
@@ -14851,7 +14964,7 @@ static void extract_class_fields(CBMExtractCtx *ctx, TSNode class_node, const ch
         def.return_type = type_text;
         def.start_line = ts_node_start_point(child).row + TS_LINE_OFFSET;
         def.end_line = ts_node_end_point(child).row + TS_LINE_OFFSET;
-        def.is_exported = cbm_is_exported(name, ctx->language);
+        def.is_exported = def_is_exported(ctx, child, name);
         /* Field decorators/annotations (ArkTS @State/@Prop/@Link state members,
          * TS @Input()-style fields, JVM field annotations via the modifiers
          * child) — same extraction the class and method paths already run. */
