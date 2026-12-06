@@ -345,6 +345,9 @@ jobs:
             pkg
             scripts
             tests/test_smoke_wrapper_run.py
+            install.ps1
+            install.sh
+            LICENSE
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -390,6 +393,10 @@ jobs:
           cache-dependency-path: graph-ui/package-lock.json
 
       - name: CodeAtlasWeb leg (install, unit, style, promises, acceptance, build)
+        env:
+          # Hosted Ubuntu runners intermittently advertise unreachable IPv6
+          # routes to registry.npmjs.org (ENETUNREACH); prefer IPv4 first.
+          NODE_OPTIONS: "--dns-result-order=ipv4first"
         run: scripts/ci/test-ui.sh
 
   # ThreadSanitizer data-race gate. The threaded production surfaces (watcher,

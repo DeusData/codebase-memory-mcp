@@ -236,7 +236,6 @@ shard_filter() {
             # of (suite list, phase, idx, total, skip_perf) so every shard agrees identically.
             w["incremental"] = (skip_perf == "1") ? 1 : 1200
             w["php_member_walk"] = 325
-            w["c_lsp_b"] = 270
             w["doc_mentions_e"] = 240
             w["edge_types_probe"] = 220
             w["pipeline_b"] = 210
@@ -244,6 +243,7 @@ shard_filter() {
             w["grammar_probe_f_b"] = 200
             w["test_impact_engine"] = 200
             w["pipeline_d"] = 195
+            w["c_lsp_b"] = 185
             w["pipeline"] = 185
             w["java_type_scope_b"] = 185
             w["pipeline_c"] = 180
@@ -262,7 +262,8 @@ shard_filter() {
             w["doc_mentions_d"] = 115
             w["edge_imports"] = 110
             w["type_scope"] = 110
-            w["c_lsp"] = 105
+            w["cli_b"] = 100
+            w["c_lsp"] = 100
             w["lsp_resolution_probe"] = 95
             w["node_creation_probe"] = 90
             w["doc_mentions_jvm"] = 85
@@ -270,9 +271,8 @@ shard_filter() {
             w["mcp"] = 75
             w["doc_mentions_rs"] = 75
             w["grammar_probe_d"] = 75
-            w["cli"] = 75
-            w["cli_b"] = 65
             w["stack_overflow_b"] = 65
+            w["daemon_frontend"] = 60
             w["grammar_probe_e"] = 60
             w["doc_mentions_go"] = 58
             w["grammar_probe_a"] = 58
@@ -292,19 +292,19 @@ shard_filter() {
             w["watcher"] = 40
             w["grammar_probe_g"] = 38
             w["grammar_probe_b"] = 38
-            w["mcp_supervisor"] = 35
             w["test_impact_tree_read"] = 34
             w["test_impact_inventory"] = 32
             w["extraction"] = 30
             w["httpd"] = 28
-            w["daemon_runtime"] = 28
-            w["daemon_frontend"] = 28
             w["test_impact_git"] = 25
+            w["daemon_runtime"] = 20
+            w["cli"] = 20
             w["test_impact_git_b"] = 20
             w["test_impact_git_c"] = 20
             w["subprocess"] = 18
+            w["mcp_supervisor"] = 10
             w["index_supervisor"] = 10
-            w["daemon_bootstrap"] = 8
+            w["daemon_bootstrap"] = 5
             w["daemon_application"] = 5
             w["daemon_ipc"] = 2
         }
@@ -328,9 +328,9 @@ shard_filter() {
             }
             for (s = 1; s <= total; s++) load[s] = 0
             if (total > 1) {
-                # Offset Shard 1 for Step 0 contracts + Step 5 prod guards.
-                if (phase == "par") load[1] = 180
-                else if (phase == "flex") load[1] = 60
+                # Offset Shard 1 for parallel Step 0 contracts (~25s) + Step 5 prod guards (~40s).
+                if (phase == "par") load[1] = 90
+                else if (phase == "flex") load[1] = 25
             }
             for (i = 1; i <= NR; i++) {
                 if (phase == "flex") {
