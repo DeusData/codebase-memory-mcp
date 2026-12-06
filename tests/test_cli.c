@@ -21910,6 +21910,16 @@ SUITE(cli) {
     RUN_TEST(cli_windows_update_hands_off_to_install_script);
     RUN_TEST(cli_uninstall_removes_only_its_own_windows_user_path_entry_issue2117);
 #endif
+    cli_suite_teardown();
+}
+
+/* Second half of the CLI suite, split right after the daemon-activation
+ * battery so both halves balance evenly across x86, arm64, and Intel macOS
+ * CI shards instead of serializing all 415 CLI tests onto one runner. */
+SUITE(cli_b) {
+    if (!cli_suite_setup("cli-suite-b")) {
+        return;
+    }
 
     /* Version (2 tests — selfupdate_test.go) */
     RUN_TEST(cli_compare_versions);
@@ -22068,17 +22078,6 @@ SUITE(cli) {
     RUN_TEST(cli_cline_data_dir_only_redirects_data_state);
     RUN_TEST(cli_warp_installs_shared_skill_without_mcp_or_permissions);
     RUN_TEST(cli_owned_durable_profiles_preserve_user_files);
-    cli_suite_teardown();
-}
-
-/* Second half of the CLI suite, split at the ~50%-runtime boundary so the
- * exclusive serial tail balances across CI shards instead of serializing all
- * 415 CLI tests onto one runner. */
-SUITE(cli_b) {
-    if (!cli_suite_setup("cli-suite-b")) {
-        return;
-    }
-
     RUN_TEST(cli_tiered_codex_profiles_migrate_preserve_and_uninstall);
     RUN_TEST(cli_tiered_opencode_profiles_migrate_v0108_render);
     RUN_TEST(cli_tiered_vibe_installs_matching_agent_prompt_sets);

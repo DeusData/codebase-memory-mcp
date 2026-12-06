@@ -240,10 +240,10 @@ shard_filter() {
             w["test_impact_git"] = 180
             w["lang_contract"] = 170
             w["stack_overflow_b"] = 165
-            w["cli"] = 155
+            w["cli"] = 160
             w["pipeline_semantic_manifest_repro"] = 155
             w["java_type_scope"] = 155
-            w["cli_b"] = 150
+            w["cli_b"] = 155
             w["pipeline_semantic_manifest_repro_b"] = 150
             w["stack_overflow_c"] = 145
             w["daemon_frontend"] = 125
@@ -312,9 +312,8 @@ shard_filter() {
             for (s = 1; s <= total; s++) load[s] = 0
             if (total > 1) {
                 # Offset Shard 1 for Step 0 contracts + Step 5 prod guards.
-                if (phase == "par") load[1] = 1600
+                if (phase == "par") load[1] = 450
                 else if (phase == "flex") load[1] = 60
-                else if (phase == "excl") load[1] = 40
             }
             for (i = 1; i <= NR; i++) {
                 if (phase == "flex") {
