@@ -6254,6 +6254,42 @@ void cbm_run_rust_lsp(CBMArena *arena, CBMFileResult *result, const char *source
 
 extern const TSLanguage *tree_sitter_rust(void);
 
+static void rust_cross_struct_fields(CBMArena *arena, CBMRegisteredType *type, const char *fields,
+                                     const char *module_qn) {
+    if (!fields || !*fields) {
+        return;
+    }
+    size_t capacity = 2;
+    for (const char *p = fields; *p; p++) {
+        capacity += *p == '|';
+    }
+    const char **names = cbm_arena_alloc(arena, capacity * sizeof(*names));
+    const CBMType **types = cbm_arena_alloc(arena, capacity * sizeof(*types));
+    if (!names || !types) {
+        return;
+    }
+    size_t count = 0;
+    for (const char *p = fields; *p;) {
+        size_t length = strcspn(p, "|");
+        const char *colon = memchr(p, ':', length);
+        if (colon && colon > p && colon + 1 < p + length) {
+            names[count] = cbm_arena_strndup(arena, p, (size_t)(colon - p));
+            const char *text =
+                cbm_arena_strndup(arena, colon + 1, (size_t)(p + length - colon - 1));
+            if (!names[count] || !text) {
+                return;
+            }
+            types[count++] = rust_parse_return_type_text(arena, text, module_qn);
+        }
+        p += length;
+        p += *p == '|';
+    }
+    names[count] = NULL;
+    types[count] = NULL;
+    type->field_names = names;
+    type->field_types = types;
+}
+
 /* Populate + finalize a Rust cross-file type registry from `defs`. Shared by the
  * per-file resolver (cbm_run_rust_lsp_cross_with_manifest) and the build-once shared
  * registry (cbm_rust_build_cross_registry) so both produce a byte-identical registry.
@@ -6299,6 +6335,8 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena,
         rt.short_name = cbm_arena_strdup(arena, d->short_name);
         rt.is_interface =
             d->is_interface || strcmp(d->label, "Trait") == 0 || strcmp(d->label, "Interface") == 0;
+        rust_cross_struct_fields(arena, &rt, d->field_defs,
+                                 d->def_module_qn ? d->def_module_qn : module_qn);
         cbm_registry_add_type(reg, rt);
         cbm_idxmemo_put_if_absent(&type_idx, arena, rt.qualified_name, reg->type_count - 1);
     }
