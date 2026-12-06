@@ -1296,50 +1296,50 @@ static int sb_dart_none_on_both(const char *name, const sb_dart_abstain_t *in, i
  * either; there the local binding withholds it. */
 TEST(site_bind_dart_class_level_code_has_no_answer) {
     static const sb_dart_abstain_t in[] = {
-        {"lib/rv1a.dart",
+        {"lib/field_for_variable.dart",
          "class C {\n  static int helper() {\n    print('C.helper');\n    return 0;\n  }\n\n"
          "  static final List<int Function()> fs = [\n    () {\n      print('loop variable');\n"
          "      return 1;\n    }\n  ];\n"
          "  static final List<int> xs = [for (final helper in fs) helper()];\n}\n",
-         "helper", 13, false, false, false, false, "lib.rv1a", "lib.rv1a.C.helper", true},
-        {"lib/rv1b.dart",
+         "helper", 13, false, false, false, false, "lib.field_for_variable", "lib.field_for_variable.C.helper", true},
+        {"lib/field_switch_variable.dart",
          "class D {\n  static int helper() {\n    print('D.helper');\n    return 0;\n  }\n\n"
          "  static final int Function() f = () {\n    print('arm variable');\n    return 2;\n"
          "  };\n  static final int y = switch (f) { final helper => helper() };\n}\n",
-         "helper", 11, false, false, false, false, "lib.rv1b", "lib.rv1b.D.helper", true},
-        {"lib/rv1c.dart",
+         "helper", 11, false, false, false, false, "lib.field_switch_variable", "lib.field_switch_variable.D.helper", true},
+        {"lib/field_case_variable.dart",
          "class E {\n  static int helper() {\n    print('E.helper');\n    return 0;\n  }\n\n"
          "  static final Object o = () {\n    print('case variable');\n    return 3;\n  };\n"
          "  static final List<int> zs = [if (o case final int Function() helper) helper()];\n"
          "}\n",
-         "helper", 11, false, false, false, false, "lib.rv1c", "lib.rv1c.E.helper", true},
-        {"lib/rv2.dart",
+         "helper", 11, false, false, false, false, "lib.field_case_variable", "lib.field_case_variable.E.helper", true},
+        {"lib/static_parameter_call.dart",
          "class Log {\n  static void write(String m) {\n    print('Log.write $m');\n  }\n\n"
          "  static void using(void Function(String) write) {\n    write('x');\n  }\n}\n",
-         "write", 7, false, true, false, false, "lib.rv2.Log.using", "lib.rv2.Log.write", false},
-        {"lib/rv3.dart",
+         "write", 7, false, true, false, false, "lib.static_parameter_call.Log.using", "lib.static_parameter_call.Log.write", false},
+        {"lib/super_parameter_init.dart",
          "class B {\n  B(int Function() compute);\n}\n\nclass C extends B {\n  final int size;\n"
          "  C(super.compute) : size = compute();\n  int compute() {\n    print('C.compute');\n"
          "    return 0;\n  }\n}\n",
-         "compute", 7, false, false, false, false, "lib.rv3", "lib.rv3.C.compute", true},
-        {"lib/rv4a.dart",
+         "compute", 7, false, false, false, false, "lib.super_parameter_init", "lib.super_parameter_init.C.compute", true},
+        {"lib/init_list_call.dart",
          "class Cache {\n  final int size;\n  Cache(int Function() compute) : size = compute();\n"
          "  int compute() {\n    print('Cache.compute');\n    return 0;\n  }\n}\n",
-         "compute", 3, false, false, false, false, "lib.rv4a", "lib.rv4a.Cache.compute", true},
-        {"lib/rv4b.dart",
+         "compute", 3, false, false, false, false, "lib.init_list_call", "lib.init_list_call.Cache.compute", true},
+        {"lib/redirection_call.dart",
          "class Cache {\n  final int size;\n  Cache(this.size);\n"
          "  Cache.from(int Function() compute) : this(compute());\n  int compute() {\n"
          "    print('Cache.compute');\n    return 0;\n  }\n}\n",
-         "compute", 4, false, false, false, false, "lib.rv4b", "lib.rv4b.Cache.compute", true},
-        {"lib/rv4c.dart",
+         "compute", 4, false, false, false, false, "lib.redirection_call", "lib.redirection_call.Cache.compute", true},
+        {"lib/super_arguments_call.dart",
          "class Base {\n  final int size;\n  Base(this.size);\n}\n\nclass Cache extends Base {\n"
          "  Cache(int Function() compute) : super(compute());\n  int compute() {\n"
          "    print('Cache.compute');\n    return 0;\n  }\n}\n",
-         "compute", 7, false, false, false, false, "lib.rv4c", "lib.rv4c.Cache.compute", true},
-        {"lib/rv4d.dart",
+         "compute", 7, false, false, false, false, "lib.super_arguments_call", "lib.super_arguments_call.Cache.compute", true},
+        {"lib/assert_call.dart",
          "class Cache {\n  Cache(bool Function() compute) : assert(compute());\n"
          "  bool compute() {\n    print('Cache.compute');\n    return true;\n  }\n}\n",
-         "compute", 2, false, false, false, false, "lib.rv4d", "lib.rv4d.Cache.compute", true},
+         "compute", 2, false, false, false, false, "lib.assert_call", "lib.assert_call.Cache.compute", true},
         {"lib/superinit.dart",
          "class B {\n  final int Function() f;\n  B(int Function() helper) : f = helper;\n}\n\n"
          "class C extends B {\n  static int helper() {\n    print('C.helper');\n    return 1;\n"
