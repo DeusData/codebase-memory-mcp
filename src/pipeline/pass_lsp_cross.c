@@ -1282,7 +1282,7 @@ static const char *pxc_module_package(const cbm_pxc_packages_t *t, const char *m
  * CBM_TYPE_SCOPE_OPEN_KEY) over a package binds every module of it; over a
  * type (`<package>.<rest>`), the one QN as above. With the row's
  * scope_own_package, each other module of the file's own package is open as
- * well. Keys and values live in `scratch`. */
+ * well (CBM_TYPE_SCOPE_OWN_PACKAGE). Keys and values live in `scratch`. */
 typedef struct {
     const char **keys;
     const char **vals;
@@ -1314,11 +1314,12 @@ static void pxc_rows_map_add(pxc_rows_map_t *m, const char *key, const char *val
     m->count++;
 }
 
-/* An open import of a whole package: one value (CBM_TYPE_SCOPE_OPEN_PACKAGE
+/* An open import of a whole package: one value (`marker`,
+ * CBM_TYPE_SCOPE_OPEN_PACKAGE or for the own package CBM_TYPE_SCOPE_OWN_PACKAGE,
  * and the package), answered through the type index (pxc_open_package). */
-static void pxc_rows_map_open_package(pxc_rows_map_t *m, const char *package, size_t len) {
-    const char *val =
-        cbm_arena_sprintf(m->scratch, "%c%.*s", CBM_TYPE_SCOPE_OPEN_PACKAGE, (int)len, package);
+static void pxc_rows_map_open_package(pxc_rows_map_t *m, char marker, const char *package,
+                                      size_t len) {
+    const char *val = cbm_arena_sprintf(m->scratch, "%c%.*s", marker, (int)len, package);
     if (val) {
         pxc_rows_map_add(m, CBM_TYPE_SCOPE_OPEN_KEY, val);
     }
@@ -1358,7 +1359,7 @@ static void pxc_rows_map_row(const cbm_pipeline_ctx_t *ctx, const cbm_pxc_packag
         pkg_len--; /* drop the '.' */
     }
     if (mod_count > 0 && open && path[pkg_len] == '\0') {
-        pxc_rows_map_open_package(m, path, pkg_len);
+        pxc_rows_map_open_package(m, CBM_TYPE_SCOPE_OPEN_PACKAGE, path, pkg_len);
         return;
     }
     /* The one `<module>.<rest>` a module of the package defines: two modules
@@ -1412,7 +1413,7 @@ static int pxc_scope_imports_from_rows(const cbm_pipeline_ctx_t *ctx, const cbm_
         bool other =
             mod_count > 1 || (mod_count == 1 && (!module_qn || strcmp(mods[0], module_qn) != 0));
         if (other) {
-            pxc_rows_map_open_package(&m, key, strlen(key));
+            pxc_rows_map_open_package(&m, CBM_TYPE_SCOPE_OWN_PACKAGE, key, strlen(key));
         }
     }
     *out_keys = m.keys;

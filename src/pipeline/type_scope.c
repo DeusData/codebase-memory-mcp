@@ -566,11 +566,18 @@ static const char *type_scope_via_import(cbm_type_scope_file_t *f, const char *d
     return direct ? direct : member;
 }
 
+static bool type_scope_own_binds(cbm_type_scope_file_t *f, const char *head_qn);
+
 /* open_imports / implicit_external: the one target `<package>.<dotted>` names
  * across the file's open packages, for a name the own module and the named
- * imports leave unbound. A head the own module declares (any label) shadows
- * the open imports; a head the implicit external scope declares, and two
- * different targets, are no answer. */
+ * imports leave unbound. A head the own module binds (type_scope_own_binds)
+ * shadows the open imports; a head the implicit external scope declares, and
+ * two different targets, are no answer. A head the own module defines as no
+ * type (types_own_namespace: a function, a property) leaves the own package
+ * (CBM_TYPE_SCOPE_OWN_PACKAGE) answering, but an open import's package that
+ * has the name is no answer: the own package's class of that name can share
+ * its QN with a function of its file (one node, the later definition's label),
+ * where the step cannot see it. */
 static const char *type_scope_via_open(cbm_type_scope_file_t *f, const char *dotted,
                                        size_t head_len) {
     const char *mod = f->scope.module_qn;
@@ -578,16 +585,20 @@ static const char *type_scope_via_open(cbm_type_scope_file_t *f, const char *dot
     const char *head_qn =
         cbm_arena_sprintf(&f->keys, "%.*s.%.*s", scope_len, mod, (int)head_len, dotted);
     TYPE_SCOPE_WORK(1);
-    if (!head_qn || cbm_registry_exists(f->scope.reg, head_qn)) {
+    if (!head_qn || type_scope_own_binds(f, head_qn)) {
         return NULL;
     }
+    /* Past type_scope_own_binds, a definition at the head is no type. */
+    TYPE_SCOPE_WORK(1);
+    bool own_other = cbm_registry_exists(f->scope.reg, head_qn);
     if (f->lang->implicit_external && f->lang->implicit_external(dotted, head_len)) {
         return NULL;
     }
     const char *found = NULL;
     for (int i = 0; i < f->open_count; i++) {
         const char *qn = NULL;
-        if (f->open[i][0] == CBM_TYPE_SCOPE_OPEN_PACKAGE) {
+        bool own_package = f->open[i][0] == CBM_TYPE_SCOPE_OWN_PACKAGE;
+        if (own_package || f->open[i][0] == CBM_TYPE_SCOPE_OPEN_PACKAGE) {
             /* A package: one lookup, however many modules declare it. */
             bool two = false;
             qn = f->scope.open_package
@@ -600,6 +611,9 @@ static const char *type_scope_via_open(cbm_type_scope_file_t *f, const char *dot
             qn = cbm_arena_sprintf(&f->keys, "%s.%s", f->open[i], dotted);
         }
         const char *hit = qn ? type_scope_target(f, qn) : NULL;
+        if (hit && own_other && !own_package) {
+            return NULL;
+        }
         if (hit && found && strcmp(hit, found) != 0) {
             return NULL;
         }
@@ -608,11 +622,37 @@ static const char *type_scope_via_open(cbm_type_scope_file_t *f, const char *dot
     return found;
 }
 
+/* Whether an open package of the file (the own package's other modules, an
+ * open import's package or type) holds a type named like `dotted`'s head
+ * (head_len bytes), or two do: kotlinc reads such a head as that classifier,
+ * never as a package. */
+static bool type_scope_open_holds(cbm_type_scope_file_t *f, const char *dotted, size_t head_len) {
+    const char *head = f->open_count > 0 ? cbm_arena_strndup(&f->keys, dotted, head_len) : NULL;
+    for (int i = 0; head && i < f->open_count; i++) {
+        const char *qn = NULL;
+        bool two = false;
+        TYPE_SCOPE_WORK(1);
+        if (f->open[i][0] == CBM_TYPE_SCOPE_OWN_PACKAGE ||
+            f->open[i][0] == CBM_TYPE_SCOPE_OPEN_PACKAGE) {
+            qn = f->scope.open_package
+                     ? f->scope.open_package(f->scope.open_package_ud, f->open[i] + 1, head, &two)
+                     : NULL;
+        } else {
+            qn = cbm_arena_sprintf(&f->keys, "%s.%s", f->open[i], head);
+        }
+        if (two || (qn && type_scope_target(f, qn))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* qualified_names: `a.b.Foo` (len bytes) whose head the file binds to
  * nothing (no import, the own module, an open package: the caller tried
- * those), read as `<package>.<rest>` at each '.' after the head: the one
- * split whose package declares the rest, or none when two splits or two
- * modules do. */
+ * those, and no open package holds a type of the head's name,
+ * type_scope_open_holds), read as `<package>.<rest>` at each '.' after the
+ * head: the one split whose package declares the rest, or none when two
+ * splits or two modules do. */
 static const char *type_scope_via_packages(cbm_type_scope_file_t *f, const char *dotted, size_t len,
                                            size_t head_len) {
     if (head_len >= len || !f->scope.open_package) {
@@ -623,7 +663,8 @@ static const char *type_scope_via_packages(cbm_type_scope_file_t *f, const char 
     const char *head_qn =
         cbm_arena_sprintf(&f->keys, "%.*s.%.*s", scope_len, mod, (int)head_len, dotted);
     TYPE_SCOPE_WORK(1);
-    if (!head_qn || cbm_registry_exists(f->scope.reg, head_qn)) {
+    if (!head_qn || type_scope_own_binds(f, head_qn) ||
+        type_scope_open_holds(f, dotted, head_len)) {
         return NULL;
     }
     const char *found = NULL;
@@ -703,6 +744,24 @@ static bool type_scope_declares(cbm_type_scope_file_t *f, const char *qn) {
                (cbm_registry_exists(f->scope.reg, qn) && type_scope_own_type(f, qn));
     }
     return cbm_registry_exists(f->scope.reg, qn);
+}
+
+/* Whether the own module binds `head_qn` (`<module>.<head>`) so that the head
+ * names that definition rather than what an import, the own package or a
+ * package split binds: any definition of it, or, in a row whose types have a
+ * namespace of their own (types_own_namespace), only one that
+ * type_scope_declares (a type label, or the file's own type at that QN: a
+ * class written after a function of its name keeps the function's label in
+ * the registry). kotlinc: a top-level function or property named like a type
+ * leaves the name, written in a type position, to the imports and the
+ * packages (test_kotlin_type_scope.c part 2). Every answer of this step is
+ * read as a type position, the calling file's import table's as well. */
+static bool type_scope_own_binds(cbm_type_scope_file_t *f, const char *head_qn) {
+    if (f->lang->types_own_namespace) {
+        return type_scope_declares(f, head_qn);
+    }
+    TYPE_SCOPE_WORK(1);
+    return cbm_registry_exists(f->scope.reg, head_qn);
 }
 
 /* type_scope_target, or, in a row whose types have a namespace of their own,
@@ -866,12 +925,13 @@ const char *cbm_type_scope_resolve(cbm_type_scope_file_t *f, const char *spellin
     const char *own = own_qn ? type_scope_target(f, own_qn) : NULL;
     if (bound && !ambiguous) {
         /* The import decides, unless the own module binds the head as well
-         * (any definition of that name: a class, a function, a TypeVar
-         * variable): two bindings of one name, whose winner is source order. */
+         * (type_scope_own_binds: any definition of that name, a class, a
+         * function, a TypeVar variable; with types_own_namespace a type
+         * only): two bindings of one name, no answer. */
         const char *head_qn =
             cbm_arena_sprintf(&f->keys, "%.*s.%.*s", scope_len, mod, (int)head_len, dotted);
         TYPE_SCOPE_WORK(1);
-        bool own_binds = head_qn && cbm_registry_exists(f->scope.reg, head_qn);
+        bool own_binds = head_qn && type_scope_own_binds(f, head_qn);
         bool same = via_import && own && strcmp(own, via_import) == 0;
         result = own_binds && !same ? NULL : via_import;
     } else if (!bound) {

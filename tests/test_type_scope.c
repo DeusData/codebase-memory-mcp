@@ -772,6 +772,42 @@ TEST(type_scope_calling_file_imports) {
     PASS();
 }
 
+/* types_own_namespace: a function of the own module named like an imported
+ * type leaves the name to the import, in a type position and in the calling
+ * file's table alike (only Java's runs read the table; a reader at value
+ * positions, where the function binds the name, needs a rule of its own).
+ * Without the flag the function binds the name: none in both. */
+TEST(type_scope_own_function_leaves_the_import) {
+    ts_unit_t u;
+    ts_unit_begin(&u);
+    cbm_registry_add(u.reg, "Thing", "p.app.Thing", "Function", false);
+    cbm_registry_add(u.reg, "Thing", "p.x.Thing", "Class", false);
+    cbm_type_scope_lang_t row = ts_row();
+    row.types_own_namespace = true;
+    const char *keys[] = {"Thing"};
+    const char *vals[] = {"p.x.Thing"};
+    ASSERT_STR_EQ(ts_row_attach(&u, &row, "p.app.f", "Function", "Thing", keys, vals, 1, NULL),
+                  "Thing=p.x.Thing");
+    cbm_type_scope_t scope = {
+        .reg = u.reg, .module_qn = "p.app", .imp_keys = keys, .imp_vals = vals, .imp_count = 1};
+    cbm_type_scope_file_t *f = cbm_type_scope_file_begin(&row, &scope);
+    ASSERT_NOT_NULL(f);
+    const char *const *locals = NULL;
+    const char *const *qns = NULL;
+    ASSERT_EQ(cbm_type_scope_file_imports(f, &locals, &qns), 1);
+    ASSERT_STR_EQ(locals[0], "Thing");
+    ASSERT_STR_EQ(qns[0], "p.x.Thing");
+    cbm_type_scope_file_end(f);
+    row.types_own_namespace = false;
+    ASSERT_NULL(ts_row_attach(&u, &row, "p.app.f", "Function", "Thing", keys, vals, 1, NULL));
+    f = cbm_type_scope_file_begin(&row, &scope);
+    ASSERT_NOT_NULL(f);
+    ASSERT_EQ(cbm_type_scope_file_imports(f, &locals, &qns), 0);
+    cbm_type_scope_file_end(f);
+    ts_unit_end(&u);
+    PASS();
+}
+
 /* A walk reads its calling file's table from the same scope the collector
  * attaches with: none without a context or for an engine that reads no
  * identities. */
@@ -2952,6 +2988,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_lexical_nesting_source);
     RUN_TEST(type_scope_colon_paths);
     RUN_TEST(type_scope_calling_file_imports);
+    RUN_TEST(type_scope_own_function_leaves_the_import);
     RUN_TEST(type_scope_calling_file_scope_per_engine);
     RUN_TEST(type_scope_nested_and_open_work_grow_linearly);
     RUN_TEST(type_scope_field_fold_rows);

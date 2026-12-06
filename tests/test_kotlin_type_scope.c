@@ -204,6 +204,132 @@ static const KtsFile KTS_FILES[] = {
      "fun againstNull14(): Boolean = find14() != null\n\n"
      "fun againstNullLeft14(): Boolean = null == find14()\n\n"
      "fun againstValue14(a: N14, b: N14): Boolean = a != b\n"},
+    /* Part 2 (G1): a top-level function or property of the own module named
+     * like a type does not hide the type in a type position; each row's
+     * program compiled with kotlinc 2.2.20, which binds what the rows assert.
+     * Answered: the class of the own package (p2a), an explicitly imported
+     * class (p2d), one beside a property (p2f), a package split whose head the
+     * function names (p2q), and the same beside a star import of a package
+     * that holds no type of the head's name (p2v). In the value position
+     * `Thing(1)` the function binds. No identity: a star import beside the
+     * own function (p2e, where kotlinc binds the star import's class; p2h,
+     * where it binds the own package's class, which shares its QN with a
+     * function of its file and is not seen); the own file's class written
+     * after its function, heading a package split (p2g: kotlinc binds the
+     * class's nested type, and the registry keeps the function's label); a
+     * dotted name whose head is a class an open package holds, while a
+     * project package of the head's name holds the rest: kotlinc binds the
+     * class's nested type, so the package split does not answer, with the
+     * class in a star import's package, in Java (p2s, beside an own
+     * `fun p2sx`) or in Kotlin (p2k, beside an own `fun p2kx`, and its sibling
+     * p2k.s without the function), or in another file of the own package
+     * (p2o). The own file's class before its function (p2n) and an own
+     * typealias (p2t)
+     * beside a star import are the own module's answers; p2b is a star import
+     * alone (the incremental row adds the own function). Each twin's methods
+     * are named apart. */
+    {"src/main/kotlin/p2a/Thing.kt",
+     "package p2a\n\nclass Thing {\n    fun f2a(): String = \"p2a.Thing.f2a\"\n}\n"},
+    {"src/main/kotlin/p2a/Make.kt",
+     "package p2a\n\nfun Thing(n: Int): Thing = Thing()\n\nfun make2a(): Thing = Thing(1)\n\n"
+     "fun same2a(): String = make2a().f2a()\n"},
+    {"src/main/kotlin/p2a/c/Call.kt",
+     "package p2a.c\n\nimport p2a.make2a\n\nfun cross2a(): String = make2a().f2a()\n"},
+    {"src/main/kotlin/p2d/r/Thing.kt",
+     "package p2d.r\n\nclass Thing {\n    fun f2d(): String = \"p2d.r.Thing.f2d\"\n}\n"},
+    {"src/main/kotlin/p2d/u/Make.kt",
+     "package p2d.u\n\nimport p2d.r.Thing\n\nfun Thing(n: Int): Thing = Thing()\n\n"
+     "fun make2d(): Thing = Thing(1)\n\nfun same2d(): String = make2d().f2d()\n"},
+    {"src/main/kotlin/p2d/c/Call.kt",
+     "package p2d.c\n\nimport p2d.u.make2d\n\nfun cross2d(): String = make2d().f2d()\n"},
+    {"src/main/kotlin/p2e/r/Thing.kt",
+     "package p2e.r\n\nclass Thing {\n    fun f2e(): String = \"p2e.r.Thing.f2e\"\n}\n"},
+    {"src/main/kotlin/p2e/u/Make.kt",
+     "package p2e.u\n\nimport p2e.r.*\n\nfun Thing(n: Int): Thing = Thing()\n\n"
+     "fun make2e(): Thing = Thing(1)\n\nfun same2e(): String = make2e().f2e()\n"},
+    {"src/main/kotlin/p2e/c/Call.kt",
+     "package p2e.c\n\nimport p2e.u.make2e\n\nfun cross2e(): String = make2e().f2e()\n"},
+    {"src/main/kotlin/p2f/r/Thing.kt",
+     "package p2f.r\n\nclass Thing {\n    fun f2f(): String = \"p2f.r.Thing.f2f\"\n}\n"},
+    {"src/main/kotlin/p2f/u/Make.kt",
+     "package p2f.u\n\nimport p2f.r.Thing\n\nval Thing: Int = 1\n\n"
+     "fun make2f(): Thing = p2f.r.Thing()\n\nfun same2f(): String = make2f().f2f()\n"},
+    {"src/main/kotlin/p2f/c/Call.kt",
+     "package p2f.c\n\nimport p2f.u.make2f\n\nfun cross2f(): String = make2f().f2f()\n"},
+    {"src/main/kotlin/p2q/r/Thing.kt",
+     "package p2q.r\n\nclass Thing {\n    fun f2q(): String = \"p2q.r.Thing.f2q\"\n}\n"},
+    {"src/main/kotlin/p2q/u/Make.kt",
+     "package p2q.u\n\nfun p2q(): Int = 0\n\nfun make2q(): p2q.r.Thing = p2q.r.Thing()\n\n"
+     "fun same2q(): String = make2q().f2q()\n"},
+    {"src/main/kotlin/p2q/c/Call.kt",
+     "package p2q.c\n\nimport p2q.u.make2q\n\nfun cross2q(): String = make2q().f2q()\n"},
+    {"src/main/kotlin/p2v/r/Thing.kt",
+     "package p2v.r\n\nclass Thing {\n    fun f2v(): String = \"p2v.r.Thing.f2v\"\n}\n"},
+    {"src/main/kotlin/p2v/o/Other.kt",
+     "package p2v.o\n\nclass Other {\n    fun g2v(): String = \"p2v.o.Other.g2v\"\n}\n"},
+    {"src/main/kotlin/p2v/u/Make.kt",
+     "package p2v.u\n\nimport p2v.o.*\n\nfun p2v(): Int = 0\n\nfun make2v(): p2v.r.Thing = p2v.r.Thing()\n\n"
+     "fun other2v(): Other = Other()\n"},
+    {"src/main/kotlin/p2v/c/Call.kt",
+     "package p2v.c\n\nimport p2v.u.make2v\n\nfun cross2v(): String = make2v().f2v()\n"},
+    {"src/main/kotlin/p2h/r/Thing.kt",
+     "package p2h.r\n\nclass Thing {\n    fun g2h(): String = \"p2h.r.Thing.g2h\"\n}\n"},
+    {"src/main/kotlin/p2h/u/Thing.kt",
+     "package p2h.u\n\nclass Thing {\n    fun f2h(): String = \"p2h.u.Thing.f2h\"\n}\n\n"
+     "fun Thing(s: String): Thing = Thing()\n"},
+    {"src/main/kotlin/p2h/u/Make.kt",
+     "package p2h.u\n\nimport p2h.r.*\n\nfun Thing(n: Int): Thing = Thing()\n\n"
+     "fun make2h(): Thing = Thing(1)\n"},
+    {"src/main/kotlin/p2h/c/Call.kt",
+     "package p2h.c\n\nimport p2h.u.make2h\n\nfun cross2h(): String = make2h().f2h()\n"},
+    {"src/main/kotlin/p2ga/b/Thing.kt",
+     "package p2ga.b\n\nclass Thing {\n    fun g2g(): String = \"p2ga.b.Thing.g2g\"\n}\n"},
+    {"src/main/kotlin/p2g/u/Make.kt",
+     "package p2g.u\n\nfun p2ga(n: Int): p2ga = p2ga()\n\nclass p2ga {\n    class b {\n"
+     "        class Thing {\n            fun f2g(): String = \"p2g.u.p2ga.b.Thing.f2g\"\n        }\n"
+     "    }\n}\n\nfun make2g(): p2ga.b.Thing = p2ga.b.Thing()\n"},
+    {"src/main/kotlin/p2g/c/Call.kt",
+     "package p2g.c\n\nimport p2g.u.make2g\n\nfun cross2g(): String = make2g().f2g()\n"},
+    {"src/main/kotlin/p2n/r/Thing.kt",
+     "package p2n.r\n\nclass Thing {\n    fun g2n(): String = \"p2n.r.Thing.g2n\"\n}\n"},
+    {"src/main/kotlin/p2n/u/Make.kt",
+     "package p2n.u\n\nimport p2n.r.*\n\n"
+     "class Thing {\n    fun f2n(): String = \"p2n.u.Thing.f2n\"\n}\n\n"
+     "fun Thing(n: Int): Thing = Thing()\n\nfun make2n(): Thing = Thing(1)\n"},
+    {"src/main/kotlin/p2n/c/Call.kt",
+     "package p2n.c\n\nimport p2n.u.make2n\n\nfun cross2n(): String = make2n().f2n()\n"},
+    {"src/main/kotlin/p2t/r/Thing.kt",
+     "package p2t.r\n\nclass Thing {\n    fun g2t(): String = \"p2t.r.Thing.g2t\"\n}\n"},
+    {"src/main/kotlin/p2t/u/Make.kt",
+     "package p2t.u\n\nimport p2t.r.*\n\n"
+     "class Other {\n    fun f2t(): String = \"p2t.u.Other.f2t\"\n}\n\n"
+     "typealias Thing = Other\n\nfun make2t(): Thing = Other()\n"},
+    {"src/main/kotlin/p2b/r/Thing.kt",
+     "package p2b.r\n\nclass Thing {\n    fun f2b(): String = \"p2b.r.Thing.f2b\"\n}\n"},
+    {"src/main/kotlin/p2b/u/Make.kt",
+     "package p2b.u\n\nimport p2b.r.*\n\nfun make2b(): Thing = Thing()\n"},
+    {"src/main/java/p2s/r/p2sx.java",
+     "package p2s.r;\n\npublic class p2sx {\n    public static class Y {\n"
+     "        public String f2s() { return \"p2s.r.p2sx.Y.f2s\"; }\n    }\n}\n"},
+    {"src/main/kotlin/p2sx/Y.kt",
+     "package p2sx\n\nclass Y {\n    fun g2s(): String = \"p2sx.Y.g2s\"\n}\n"},
+    {"src/main/kotlin/p2s/u/Make.kt",
+     "package p2s.u\n\nimport p2s.r.*\n\nfun p2sx(): Int = 0\n\nfun make2s(): p2sx.Y = p2sx.Y()\n"},
+    {"src/main/kotlin/p2k/r/Holder.kt",
+     "package p2k.r\n\nclass p2kx {\n    class Y {\n"
+     "        fun f2k(): String = \"p2k.r.p2kx.Y.f2k\"\n    }\n}\n"},
+    {"src/main/kotlin/p2kx/Y.kt",
+     "package p2kx\n\nclass Y {\n    fun g2k(): String = \"p2kx.Y.g2k\"\n}\n"},
+    {"src/main/kotlin/p2k/u/Make.kt",
+     "package p2k.u\n\nimport p2k.r.*\n\nfun p2kx(): Int = 0\n\nfun make2k(): p2kx.Y = p2kx.Y()\n"},
+    {"src/main/kotlin/p2k/s/Sib.kt",
+     "package p2k.s\n\nimport p2k.r.*\n\nfun sib2k(): p2kx.Y = p2kx.Y()\n"},
+    {"src/main/kotlin/p2o/u/Holder.kt",
+     "package p2o.u\n\nclass p2ox {\n    class Y {\n"
+     "        fun f2o(): String = \"p2o.u.p2ox.Y.f2o\"\n    }\n}\n"},
+    {"src/main/kotlin/p2ox/Y.kt",
+     "package p2ox\n\nclass Y {\n    fun g2o(): String = \"p2ox.Y.g2o\"\n}\n"},
+    {"src/main/kotlin/p2o/u/Make.kt", "package p2o.u\n\nfun make2o(): p2ox.Y = p2ox.Y()\n"},
 };
 
 typedef struct {
@@ -772,6 +898,159 @@ TEST(kotlin_type_scope_old_codec_surface_not_reused) {
     }
 
 KTS_ROUTES(null_compare, kts_check_null_compare)
+
+/* The identity the stored surface holds for `spelling` in the definition whose
+ * registry-form QN is `qn` (its "ty"), in `out`; "" when it holds none. */
+static void kts_stored_ty(KtsIndex *ix, const char *qn, const char *spelling, char *out,
+                          size_t out_len) {
+    out[0] = '\0';
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(ix->db, "SELECT defs_json FROM lsp_surface", -1, &st, NULL) !=
+        SQLITE_OK) {
+        return;
+    }
+    char key[512];
+    snprintf(key, sizeof(key), "\"qn\":\"%s\"", qn);
+    size_t slen = strlen(spelling);
+    while (!out[0] && sqlite3_step(st) == SQLITE_ROW) {
+        const char *js = (const char *)sqlite3_column_text(st, 0);
+        const char *at = js ? strstr(js, key) : NULL;
+        const char *next = at ? strstr(at + 1, "{\"qn\":") : NULL;
+        const char *ty = at ? strstr(at, "\"ty\":\"") : NULL;
+        if (!ty || (next && ty > next)) {
+            continue;
+        }
+        ty += strlen("\"ty\":\"");
+        const char *end = strchr(ty, '"');
+        for (const char *p = ty; end && p < end;) {
+            const char *bar = memchr(p, '|', (size_t)(end - p));
+            const char *stop = bar ? bar : end;
+            if ((size_t)(stop - p) > slen && strncmp(p, spelling, slen) == 0 && p[slen] == '=') {
+                snprintf(out, out_len, "%.*s", (int)(stop - p - slen - 1), p + slen + 1);
+                break;
+            }
+            p = bar ? bar + 1 : end;
+        }
+    }
+    sqlite3_finalize(st);
+}
+
+/* The stored identity of `spelling` in `qn` is `want` ("" for none). */
+static int kts_expect_ty(KtsIndex *ix, const char *qn, const char *spelling, const char *want) {
+    char got[512];
+    kts_stored_ty(ix, qn, spelling, got, sizeof(got));
+    if (strcmp(got, want) == 0) {
+        return 1;
+    }
+    printf("\n  %s: stored %s=%s, want %s\n", qn, spelling, got[0] ? got : "(none)",
+           want[0] ? want : "(none)");
+    return 0;
+}
+
+/* Part 2: the type position names the class; the value position Thing(1) is
+ * the function, so no engine edge reaches a class there. */
+static int kts_check_part2(KtsIndex *ix) {
+    int ok = kts_expect_ty(ix, "p2a.make2a", "Thing", "p2a.Thing");
+    ok &= kts_expect_engine(ix, "cross2a", "f2a", "p2a.Thing.Thing.f2a");
+    ok &= kts_expect_engine(ix, "same2a", "f2a", "p2a.Thing.Thing.f2a");
+    ok &= kts_expect_no_engine_to(ix, "make2a", "Thing", "p2a.Thing.Thing");
+    ok &= kts_expect_ty(ix, "p2d.u.make2d", "Thing", "p2d.r.Thing");
+    ok &= kts_expect_engine(ix, "cross2d", "f2d", "p2d.r.Thing.Thing.f2d");
+    ok &= kts_expect_engine(ix, "same2d", "f2d", "p2d.r.Thing.Thing.f2d");
+    ok &= kts_expect_no_engine_to(ix, "make2d", "Thing", "p2d.r.Thing");
+    ok &= kts_expect_ty(ix, "p2f.u.make2f", "Thing", "p2f.r.Thing");
+    ok &= kts_expect_engine(ix, "cross2f", "f2f", "p2f.r.Thing.Thing.f2f");
+    ok &= kts_expect_engine(ix, "same2f", "f2f", "p2f.r.Thing.Thing.f2f");
+    ok &= kts_expect_ty(ix, "p2q.u.make2q", "p2q.r.Thing", "p2q.r.Thing");
+    ok &= kts_expect_engine(ix, "cross2q", "f2q", "p2q.r.Thing.Thing.f2q");
+    ok &= kts_expect_engine(ix, "same2q", "f2q", "p2q.r.Thing.Thing.f2q");
+    ok &= kts_expect_ty(ix, "p2v.u.make2v", "p2v.r.Thing", "p2v.r.Thing");
+    ok &= kts_expect_engine(ix, "cross2v", "f2v", "p2v.r.Thing.Thing.f2v");
+    return ok;
+}
+
+/* Part 2's rows without an identity: the own function beside a star import
+ * (p2e, and p2h, whose own package's class shares its QN with a function);
+ * the own file's class written after its function, heading a package split
+ * (p2g); a dotted name whose head an open package holds as a class, so the
+ * package split of a project package of that name does not answer (a star
+ * import's: p2s, a Java class; p2k, a Kotlin class, and its sibling without
+ * the own function; the own package's: p2o). Answered before part 2's
+ * checks: the own module's class (p2n) and typealias (p2t). A star import
+ * alone answers (p2b). */
+static int kts_check_part2_negatives(KtsIndex *ix) {
+    int ok = kts_expect_ty(ix, "p2e.u.make2e", "Thing", "");
+    ok &= kts_expect_no_engine_to(ix, "cross2e", "f2e", "p2e.r.Thing");
+    ok &= kts_expect_ty(ix, "p2h.u.make2h", "Thing", "");
+    ok &= kts_expect_ty(ix, "p2g.u.make2g", "p2ga.b.Thing", "");
+    ok &= kts_expect_ty(ix, "p2s.u.make2s", "p2sx.Y", "");
+    ok &= kts_expect_ty(ix, "p2k.u.make2k", "p2kx.Y", "");
+    ok &= kts_expect_ty(ix, "p2k.s.sib2k", "p2kx.Y", "");
+    ok &= kts_expect_ty(ix, "p2o.u.make2o", "p2ox.Y", "");
+    ok &= kts_expect_ty(ix, "p2n.u.make2n", "Thing", "p2n.u.Thing");
+    ok &= kts_expect_engine(ix, "cross2n", "f2n", "p2n.u.Make.Thing.f2n");
+    char got[512];
+    kts_stored_ty(ix, "p2t.u.make2t", "Thing", got, sizeof(got));
+    if (strcmp(got, "p2t.r.Thing") == 0) {
+        printf("\n  p2t.u.make2t: stored Thing=p2t.r.Thing, a star import over the own alias\n");
+        ok = 0;
+    }
+    ok &= kts_expect_ty(ix, "p2b.u.make2b", "Thing", "p2b.r.Thing");
+    return ok;
+}
+
+KTS_ROUTES(part2, kts_check_part2)
+KTS_ROUTES(part2_negatives, kts_check_part2_negatives)
+
+/* The stored identity of `Thing` in `qn` after an edit is `want`, in the
+ * incremental store and in the fresh index of the edited tree beside it
+ * (kts_incremental_edit_route's full.db). */
+static int kts_expect_ty_as_full(KtsIndex *ix, const char *qn, const char *want) {
+    char path[600];
+    snprintf(path, sizeof(path), "%s/full.db", ix->tmp);
+    KtsIndex full;
+    memset(&full, 0, sizeof(full));
+    int ok = sqlite3_open_v2(path, &full.db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK;
+    ok = ok && kts_expect_ty(&full, qn, "Thing", want);
+    if (full.db) {
+        sqlite3_close(full.db);
+    }
+    int inc = kts_expect_ty(ix, qn, "Thing", want);
+    return inc && ok;
+}
+
+/* p2e's own function edited away: the star import answers. */
+static int kts_check_own_function_removed(KtsIndex *ix) {
+    return kts_expect_ty_as_full(ix, "p2e.u.make2e", "p2e.r.Thing");
+}
+
+/* An own function added beside p2b's star import: no identity. The edit adds
+ * a definition name, so the closure repair declines it and the run rebuilds
+ * the project: this row holds the full rebuild's answer. */
+static int kts_check_own_function_added(KtsIndex *ix) {
+    return kts_expect_ty_as_full(ix, "p2b.u.make2b", "");
+}
+
+TEST(kotlin_type_scope_incremental_own_function_removed) {
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    ASSERT_TRUE(kts_incremental_edit_route(
+        "src/main/kotlin/p2e/u/Make.kt",
+        "fun Thing(n: Int): Thing = Thing()\n\nfun make2e(): Thing = Thing(1)\n",
+        "fun make2e(): Thing = Thing()\n", kts_check_own_function_removed, &route));
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    PASS();
+}
+
+TEST(kotlin_type_scope_incremental_own_function_added) {
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    ASSERT_TRUE(kts_incremental_edit_route(
+        "src/main/kotlin/p2b/u/Make.kt", "fun make2b(): Thing = Thing()\n",
+        "fun Thing(n: Int): Thing = Thing()\n\nfun make2b(): Thing = Thing(1)\n",
+        kts_check_own_function_added, &route));
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    PASS();
+}
+
 KTS_ROUTES(own_package_return, kts_check_own_package_return)
 KTS_ROUTES(undeclared_return, kts_check_undeclared_return)
 KTS_ROUTES(explicit_import, kts_check_explicit_import)
@@ -3766,6 +4045,12 @@ TEST(kotlin_type_scope_incremental_qualified_name) {
 SUITE(kotlin_type_scope) {
     RUN_TEST(kotlin_type_scope_null_compare_sequential);
     RUN_TEST(kotlin_type_scope_null_compare_parallel);
+    RUN_TEST(kotlin_type_scope_part2_sequential);
+    RUN_TEST(kotlin_type_scope_part2_parallel);
+    RUN_TEST(kotlin_type_scope_part2_negatives_sequential);
+    RUN_TEST(kotlin_type_scope_part2_negatives_parallel);
+    RUN_TEST(kotlin_type_scope_incremental_own_function_removed);
+    RUN_TEST(kotlin_type_scope_incremental_own_function_added);
     RUN_TEST(kotlin_type_scope_own_package_return_sequential);
     RUN_TEST(kotlin_type_scope_own_package_return_parallel);
     RUN_TEST(kotlin_type_scope_undeclared_return_sequential);
