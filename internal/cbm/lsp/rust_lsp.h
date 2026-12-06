@@ -383,4 +383,10 @@ typedef struct {
 void cbm_batch_rust_lsp_cross(CBMArena *arena, CBMBatchRustLSPFile *files, int file_count,
                               CBMResolvedCallArray *out);
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Monotonic count of Rust stdlib seed builds in this process (shared-cache
+ * builds plus any OOM fallback). Tests assert zero delta after first publish. */
+uint64_t cbm_rust_stdlib_test_build_count(void);
+#endif
+
 #endif /* CBM_LSP_RUST_LSP_H */

@@ -5643,6 +5643,14 @@ typedef struct {
 
 static _Atomic(rust_stdlib_holder_t *) g_rust_stdlib_shared;
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+static _Atomic uint64_t g_rust_stdlib_builds;
+
+uint64_t cbm_rust_stdlib_test_build_count(void) {
+    return atomic_load_explicit(&g_rust_stdlib_builds, memory_order_relaxed);
+}
+#endif
+
 static const CBMTypeRegistry *rust_stdlib_shared(void) {
     rust_stdlib_holder_t *ready = atomic_load_explicit(&g_rust_stdlib_shared, memory_order_acquire);
     if (ready)
@@ -5656,6 +5664,9 @@ static const CBMTypeRegistry *rust_stdlib_shared(void) {
         return NULL;
     }
     cbm_registry_init(&built->reg, &built->arena);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    atomic_fetch_add_explicit(&g_rust_stdlib_builds, 1, memory_order_relaxed);
+#endif
     cbm_rust_stdlib_register(&built->reg, &built->arena);
     cbm_registry_finalize(&built->reg);
     built->reg.read_only = true;
@@ -5674,6 +5685,9 @@ static void rust_registry_with_stdlib(CBMTypeRegistry *reg, CBMArena *arena) {
     if (shared) {
         reg->fallback = shared;
     } else {
+#ifdef CBM_ENABLE_TEST_SEAMS
+        atomic_fetch_add_explicit(&g_rust_stdlib_builds, 1, memory_order_relaxed);
+#endif
         cbm_rust_stdlib_register(reg, arena);
     }
 }
@@ -5681,7 +5695,13 @@ static void rust_registry_with_stdlib(CBMTypeRegistry *reg, CBMArena *arena) {
 /* Return a writable CBMRegisteredType for `type_qn` in `reg` (never mutating
  * `reg->fallback`). If `type_qn` is already in `reg`, return it; if it exists in
  * `reg->fallback`, copy-on-write into `reg` (preserving stdlib metadata such as
- * `embedded_types`); otherwise auto-register a new stub type. Updates `type_idx`. */
+ * `embedded_types`); otherwise auto-register a new stub type. Updates `type_idx`.
+ *
+ * `cbm_registry_type_for_update` is not reused here because: (1) `reg` is not
+ * yet finalized during construction, so `lookup_type_self` would linearly scan
+ * `reg->types` and leave `type_idx` stale; (2) it returns NULL on miss instead
+ * of auto-stubbing external types; and (3) Rust only appends `embedded_types`
+ * via a fresh arena array and never mutates `field_types`. */
 static CBMRegisteredType *rust_ensure_mutable_type(CBMArena *arena, CBMArena *idx_arena,
                                                    CBMTypeRegistry *reg, CBMIdxMemo *type_idx,
                                                    const char *type_qn, bool dup_strings) {
@@ -5716,13 +5736,75 @@ static CBMRegisteredType *rust_ensure_mutable_type(CBMArena *arena, CBMArena *id
     return &reg->types[before];
 }
 
-/* Deep-copy resolved calls from a per-file scratch arena into the caller's
- * longer-lived arena. Exact-sizes `dst->items` when `dst` starts empty. */
-static void rust_copy_resolved_calls(CBMArena *arena, const CBMResolvedCallArray *src,
-                                     CBMResolvedCallArray *dst) {
+/* True when `ptr` points inside one of `arena`'s live blocks. Keeps static
+ * literal `strategy`/`reason` pointers zero-copy when copying calls out of a
+ * scratch arena while still duplicating scratch-owned strings (e.g.
+ * `lsp_callable_alias` / `lsp_callable_value_reference` reasons). */
+static bool rust_arena_owns_ptr(const CBMArena *arena, const void *ptr) {
+    if (!arena || !ptr) {
+        return false;
+    }
+    uintptr_t p = (uintptr_t)ptr;
+    for (int i = 0; i < arena->nblocks; i++) {
+        uintptr_t lo = (uintptr_t)arena->blocks[i];
+        uintptr_t hi = lo + arena->block_sizes[i];
+        if (p >= lo && p < hi) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const char *rust_copy_if_owned(CBMArena *dst_arena, const CBMArena *src_arena,
+                                      const char *s) {
+    if (!s) {
+        return NULL;
+    }
+    if (!src_arena || rust_arena_owns_ptr(src_arena, s)) {
+        return cbm_arena_strdup(dst_arena, s);
+    }
+    return s;
+}
+
+/* Copy `caller_qn` once per enclosing function (4-entry stack MRU handles
+ * consecutive calls in a function plus nested functions/closures). */
+static const char *rust_copy_caller_qn(CBMArena *dst_arena, const char *caller_qn,
+                                       const char **cache_src, const char **cache_dst,
+                                       int *cache_n) {
+    if (!caller_qn) {
+        return NULL;
+    }
+    for (int i = 0; i < *cache_n; i++) {
+        if (cache_src[i] == caller_qn || strcmp(cache_src[i], caller_qn) == 0) {
+            return cache_dst[i];
+        }
+    }
+    const char *dup = cbm_arena_strdup(dst_arena, caller_qn);
+    if (!dup) {
+        return NULL;
+    }
+    int slot = *cache_n < 4 ? (*cache_n)++ : 3;
+    for (int i = slot; i > 0; i--) {
+        cache_src[i] = cache_src[i - 1];
+        cache_dst[i] = cache_dst[i - 1];
+    }
+    cache_src[0] = caller_qn;
+    cache_dst[0] = dup;
+    return dup;
+}
+
+/* Copy resolved calls from a per-file scratch arena (`src_arena`) into the
+ * caller's longer-lived arena. Static literal `strategy`/`reason` strings stay
+ * zero-copy, `caller_qn` is copied once per function, and `dst->items` is
+ * exact-sized when `dst` starts empty. */
+static void rust_copy_resolved_calls(CBMArena *arena, const CBMArena *src_arena,
+                                     const CBMResolvedCallArray *src, CBMResolvedCallArray *dst) {
     if (!arena || !src || !dst || src->count <= 0) {
         return;
     }
+    const char *caller_src[4] = {0};
+    const char *caller_dst[4] = {0};
+    int caller_n = 0;
     if (!dst->items && dst->count == 0) {
         CBMResolvedCall *items =
             (CBMResolvedCall *)cbm_arena_alloc(arena, (size_t)src->count * sizeof(CBMResolvedCall));
@@ -5736,11 +5818,12 @@ static void rust_copy_resolved_calls(CBMArena *arena, const CBMResolvedCallArray
             const CBMResolvedCall *s = &src->items[j];
             CBMResolvedCall *d = &dst->items[j];
             memset(d, 0, sizeof(*d));
-            d->caller_qn = s->caller_qn ? cbm_arena_strdup(arena, s->caller_qn) : NULL;
+            d->caller_qn =
+                rust_copy_caller_qn(arena, s->caller_qn, caller_src, caller_dst, &caller_n);
             d->callee_qn = s->callee_qn ? cbm_arena_strdup(arena, s->callee_qn) : NULL;
-            d->strategy = s->strategy ? cbm_arena_strdup(arena, s->strategy) : NULL;
+            d->strategy = rust_copy_if_owned(arena, src_arena, s->strategy);
             d->confidence = s->confidence;
-            d->reason = s->reason ? cbm_arena_strdup(arena, s->reason) : NULL;
+            d->reason = rust_copy_if_owned(arena, src_arena, s->reason);
             d->kind = s->kind;
             d->site_start_byte = s->site_start_byte;
             d->site_end_byte = s->site_end_byte;
@@ -5752,11 +5835,12 @@ static void rust_copy_resolved_calls(CBMArena *arena, const CBMResolvedCallArray
     for (int j = 0; j < src->count; j++) {
         const CBMResolvedCall *s = &src->items[j];
         CBMResolvedCall copy = {
-            .caller_qn = s->caller_qn ? cbm_arena_strdup(arena, s->caller_qn) : NULL,
+            .caller_qn =
+                rust_copy_caller_qn(arena, s->caller_qn, caller_src, caller_dst, &caller_n),
             .callee_qn = s->callee_qn ? cbm_arena_strdup(arena, s->callee_qn) : NULL,
-            .strategy = s->strategy ? cbm_arena_strdup(arena, s->strategy) : NULL,
+            .strategy = rust_copy_if_owned(arena, src_arena, s->strategy),
             .confidence = s->confidence,
-            .reason = s->reason ? cbm_arena_strdup(arena, s->reason) : NULL,
+            .reason = rust_copy_if_owned(arena, src_arena, s->reason),
             .kind = s->kind,
             .site_start_byte = s->site_start_byte,
             .site_end_byte = s->site_end_byte,
@@ -6429,7 +6513,7 @@ void cbm_run_rust_lsp_with_manifest(CBMArena *arena, CBMFileResult *result, cons
     }
 
     rust_lsp_process_file(&ctx, root);
-    rust_copy_resolved_calls(arena, &local_resolved, &result->resolved_calls);
+    rust_copy_resolved_calls(arena, &work_arena, &local_resolved, &result->resolved_calls);
     cbm_arena_destroy(&work_arena);
 }
 
@@ -6806,7 +6890,7 @@ void cbm_batch_rust_lsp_cross(CBMArena *arena, CBMBatchRustLSPFile *files, int f
                                file->defs, file->def_count, file->import_names, file->import_qns,
                                file->import_count, file->cached_tree, &file_out);
 
-        rust_copy_resolved_calls(arena, &file_out, &out[f]);
+        rust_copy_resolved_calls(arena, &file_arena, &file_out, &out[f]);
 
         cbm_arena_destroy(&file_arena);
     }

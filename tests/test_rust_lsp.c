@@ -6548,6 +6548,190 @@ TEST(rustlsp_per_file_work_arena_preserves_synthetic_calls) {
     PASS();
 }
 
+TEST(rustlsp_shared_stdlib_builds_once_across_files) {
+    /* Contract: once the shared sealed Rust stdlib is published on first use,
+     * subsequent files trigger zero additional stdlib builds, and each per-file
+     * registry holds only that file's own types and functions. */
+    struct {
+        const char *src;
+        int expected_types;
+        int expected_funcs;
+        const char *caller;
+        const char *callee;
+    } files[5] = {
+        {
+            "struct A;\n"
+            "impl A { fn step(&self) {} }\n"
+            "fn f0(a: &A) { a.step(); }\n",
+            1,
+            2,
+            "f0",
+            "A.step",
+        },
+        {
+            "struct B; struct B2;\n"
+            "impl B { fn make() -> B { B } fn use_b(&self) {} }\n"
+            "fn f1() { let b = B::make(); b.use_b(); }\n",
+            2,
+            3,
+            "f1",
+            "B.use_b",
+        },
+        {
+            "trait T { fn ping(&self); }\n"
+            "struct C;\n"
+            "impl T for C { fn ping(&self) {} }\n"
+            "fn f2(c: &C) { c.ping(); }\n",
+            2,
+            3,
+            "f2",
+            "C.ping",
+        },
+        {
+            "fn helper() -> usize { 1 }\n"
+            "fn f3() { let _ = helper(); }\n",
+            0,
+            2,
+            "f3",
+            "helper",
+        },
+        {
+            "struct D { v: std::vec::Vec<i32> }\n"
+            "impl D {\n"
+            "    fn new() -> D { D { v: Vec::new() } }\n"
+            "    fn len(&self) -> usize { self.v.len() }\n"
+            "}\n"
+            "fn f4() { let d = D::new(); let _ = d.len(); }\n",
+            1,
+            3,
+            "f4",
+            "D.len",
+        },
+    };
+
+    const CBMTypeRegistry *first_fallback = NULL;
+    uint64_t builds_after_first = 0;
+
+    for (int i = 0; i < 5; i++) {
+        CBMFileResult *r = extract_rust(files[i].src);
+        ASSERT_NOT_NULL(r);
+        ASSERT_NOT_NULL(r->cached_tree);
+        TSNode root = ts_tree_root_node(r->cached_tree);
+
+        CBMArena build_arena;
+        cbm_arena_init(&build_arena);
+        CBMTypeRegistry reg;
+        cbm_rust_build_local_registry(&build_arena, &reg, r, r->module_qn, root, files[i].src);
+
+        ASSERT_NOT_NULL(reg.fallback);
+        ASSERT_TRUE(reg.fallback->read_only);
+        if (i == 0) {
+            first_fallback = reg.fallback;
+        } else {
+            ASSERT_EQ(reg.fallback, first_fallback);
+        }
+
+        /* Per-file registry must contain only this file's own definitions. */
+        ASSERT_EQ(reg.type_count, files[i].expected_types);
+        ASSERT_EQ(reg.func_count, files[i].expected_funcs);
+        ASSERT_EQ(reg.type_count + reg.func_count,
+                  files[i].expected_types + files[i].expected_funcs);
+
+        CBMArena run_arena;
+        cbm_arena_init(&run_arena);
+        memset(&r->resolved_calls, 0, sizeof(r->resolved_calls));
+        cbm_run_rust_lsp(&run_arena, r, files[i].src, (int)strlen(files[i].src), root);
+        ASSERT_GTE(require_resolved(r, files[i].caller, files[i].callee), 0);
+
+        if (i == 0) {
+            builds_after_first = cbm_rust_stdlib_test_build_count();
+            ASSERT_GTE(builds_after_first, (uint64_t)1);
+        } else {
+            ASSERT_EQ(cbm_rust_stdlib_test_build_count() - builds_after_first, (uint64_t)0);
+        }
+
+        cbm_free_result(r);
+        cbm_arena_destroy(&run_arena);
+        cbm_arena_destroy(&build_arena);
+    }
+    PASS();
+}
+
+TEST(rustlsp_copy_resolved_calls_dedups_caller_and_preserves_arena_reason) {
+    /* Copying resolved calls out of work_arena must:
+     *  - duplicate caller_qn once per function (shared pointer across calls);
+     *  - keep static literal strategy pointers zero-copy;
+     *  - duplicate scratch-arena-owned reasons (callable alias / value ref)
+     *    so no pointers dangle after work_arena is destroyed. */
+    const char *src = "fn h1() {}\n"
+                      "fn h2() {}\n"
+                      "fn apply(_f: fn()) {}\n"
+                      "fn driver() {\n"
+                      "    h1();\n"
+                      "    h2();\n"
+                      "    let alias_fn = h1;\n"
+                      "    alias_fn();\n"
+                      "    apply(h2);\n"
+                      "}\n";
+
+    CBMFileResult *r = extract_rust(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(r->cached_tree);
+    TSNode root = ts_tree_root_node(r->cached_tree);
+
+    CBMArena run_arena;
+    cbm_arena_init(&run_arena);
+    memset(&r->resolved_calls, 0, sizeof(r->resolved_calls));
+    cbm_run_rust_lsp(&run_arena, r, src, (int)strlen(src), root);
+
+    const char *driver_caller_ptr = NULL;
+    const char *direct_strategy_ptr = NULL;
+    int driver_calls = 0;
+    int direct_calls = 0;
+    bool saw_alias_reason = false;
+    bool saw_ref_reason = false;
+
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        ASSERT_NOT_NULL(rc->caller_qn);
+        ASSERT_NOT_NULL(rc->callee_qn);
+        ASSERT_NOT_NULL(rc->strategy);
+        if (strstr(rc->caller_qn, "driver")) {
+            driver_calls++;
+            if (!driver_caller_ptr) {
+                driver_caller_ptr = rc->caller_qn;
+            } else {
+                ASSERT_EQ(rc->caller_qn, driver_caller_ptr);
+            }
+        }
+        if (strcmp(rc->strategy, "lsp_direct") == 0) {
+            direct_calls++;
+            if (!direct_strategy_ptr) {
+                direct_strategy_ptr = rc->strategy;
+            } else {
+                ASSERT_EQ(rc->strategy, direct_strategy_ptr);
+            }
+        }
+        if (strcmp(rc->strategy, "lsp_callable_alias") == 0 && rc->reason &&
+            strcmp(rc->reason, "alias_fn") == 0) {
+            saw_alias_reason = true;
+        }
+        if (strcmp(rc->strategy, "lsp_callable_value_reference") == 0 && rc->reason &&
+            strcmp(rc->reason, "h2") == 0) {
+            saw_ref_reason = true;
+        }
+    }
+
+    ASSERT_GTE(driver_calls, 5);
+    ASSERT_GTE(direct_calls, 3);
+    ASSERT_TRUE(saw_alias_reason);
+    ASSERT_TRUE(saw_ref_reason);
+
+    cbm_free_result(r);
+    cbm_arena_destroy(&run_arena);
+    PASS();
+}
+
 /* GAT lifetime stripping. */
 TEST(rustlsp_partial_gat_lifetime_stripped) {
     /* Without stripping, the type-text parser produced `Self.Item<'a>`
@@ -7639,6 +7823,8 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_per_file_work_arena_and_shared_stdlib);
     RUN_TEST(rustlsp_shared_stdlib_cow_isolates_foreign_trait_impls);
     RUN_TEST(rustlsp_per_file_work_arena_preserves_synthetic_calls);
+    RUN_TEST(rustlsp_shared_stdlib_builds_once_across_files);
+    RUN_TEST(rustlsp_copy_resolved_calls_dedups_caller_and_preserves_arena_reason);
     RUN_TEST(rustlsp_partial_gat_lifetime_stripped);
     RUN_TEST(rustlsp_partial_hrtb_stripped);
     RUN_TEST(rustlsp_partial_cargo_parses_simple);
