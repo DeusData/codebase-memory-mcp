@@ -7,6 +7,26 @@ codebase-memory-mcp is currently a user-owned repository. Because GitHub teams
 are not available here, all delegated ownership is expressed with individual
 GitHub handles.
 
+## Picking Up Issues
+
+Feel free to pick up any open issue and open a pull request that fixes the
+behavior. You do not need to ask first or wait to be assigned. A short comment
+on the issue saying you are working on it helps others avoid duplicate work.
+
+We aim to merge pull requests as quickly as possible. A PR moves fastest when
+it:
+
+- fixes one issue and references it (`Fixes #N`);
+- adds a test that fails without the fix and passes with it;
+- carries a DCO sign-off on every commit (`git commit -s`) and passes the
+  required PR checks.
+
+Bug fixes and test additions are welcome without prior discussion. The changes
+listed under [What Requires Explicit Maintainer Approval](CONTRIBUTING.md#what-requires-explicit-maintainer-approval)
+still need a short design discussion on the issue first. Build, test, and lint
+instructions are in [CONTRIBUTING.md](CONTRIBUTING.md). Contributors who keep
+sending focused fixes are where the [promotion path](#promotion-path) starts.
+
 ## Authority Model
 
 | Role | Scope | Authority in this project |
