@@ -217,16 +217,16 @@ fi
 # onto Shard 1 (which also runs Step 0 contracts and Step 5 prod guards).
 shard_filter() {
     local phase="${1:-par}"
-    awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" -v phase="$phase" '
+    awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" -v phase="$phase" -v skip_perf="${CBM_SKIP_PERF:-0}" '
         BEGIN {
             # Empirical weights (calibrated from live cross-platform CI runs);
             # unlisted suites get default weight 5. Pure deterministic function
-            # of (suite list, phase, idx, total) so every shard agrees identically.
-            w["incremental"] = 1200
+            # of (suite list, phase, idx, total, skip_perf) so every shard agrees identically.
+            w["incremental"] = (skip_perf == "1") ? 1 : 1200
             w["php_member_walk"] = 325
+            w["c_lsp_b"] = 270
             w["doc_mentions_e"] = 240
             w["stack_overflow_b"] = 230
-            w["c_lsp_b"] = 220
             w["edge_types_probe"] = 220
             w["pipeline_b"] = 210
             w["grammar_probe_f"] = 200
@@ -238,16 +238,17 @@ shard_filter() {
             w["pipeline_c"] = 180
             w["test_impact_git"] = 180
             w["lang_contract"] = 170
-            w["cli"] = 160
+            w["cli"] = 185
+            w["daemon_runtime"] = 155
             w["pipeline_semantic_manifest_repro"] = 155
             w["java_type_scope"] = 155
-            w["cli_b"] = 155
+            w["cli_b"] = 145
+            w["complexity_b"] = 145
             w["pipeline_semantic_manifest_repro_b"] = 150
             w["stack_overflow_c"] = 145
             w["doc_mentions_b"] = 135
             w["daemon_frontend"] = 125
             w["complexity"] = 120
-            w["complexity_b"] = 120
             w["test_impact_tree"] = 120
             w["repro_reference_precision"] = 120
             w["include_path"] = 115
@@ -262,6 +263,7 @@ shard_filter() {
             w["node_creation_probe"] = 90
             w["doc_mentions_jvm"] = 85
             w["matrix_new_constructs"] = 80
+            w["daemon_bootstrap"] = 75
             w["mcp"] = 100
             w["doc_mentions_rs"] = 75
             w["grammar_probe_d"] = 75
@@ -288,11 +290,9 @@ shard_filter() {
             w["test_impact_inventory"] = 32
             w["extraction"] = 30
             w["httpd"] = 28
-            w["daemon_runtime"] = 25
             w["subprocess"] = 18
             w["index_supervisor"] = 10
             w["daemon_application"] = 5
-            w["daemon_bootstrap"] = 3
             w["daemon_ipc"] = 2
         }
         {
@@ -316,7 +316,7 @@ shard_filter() {
             for (s = 1; s <= total; s++) load[s] = 0
             if (total > 1) {
                 # Offset Shard 1 for Step 0 contracts + Step 5 prod guards.
-                if (phase == "par") load[1] = 260
+                if (phase == "par") load[1] = 180
                 else if (phase == "flex") load[1] = 60
             }
             for (i = 1; i <= NR; i++) {

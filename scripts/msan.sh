@@ -219,24 +219,25 @@ else
         local phase="${1:-par}"
         awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" -v phase="$phase" '
             BEGIN {
-                w["incremental"] = 1200
-                w["c_lsp_b"] = 375
-                w["doc_mentions_jvm"] = 185
-                w["pipeline_semantic_manifest_repro"] = 184
-                w["c_lsp"] = 154
-                w["stack_overflow_c"] = 147
-                w["php_member_walk"] = 144
-                w["doc_mentions_cost"] = 120
-                w["pipeline_d"] = 115
-                w["stack_overflow_b"] = 96
-                w["java_type_scope"] = 93
-                w["pipeline"] = 89
+                w["incremental"] = 10
+                w["c_lsp_b"] = 150
+                w["doc_mentions_jvm"] = 140
+                w["pipeline_semantic_manifest_repro"] = 120
+                w["c_lsp"] = 120
+                w["php_member_walk"] = 120
+                w["doc_mentions_cost"] = 110
+                w["stack_overflow_c"] = 100
+                w["complexity_b"] = 100
+                w["pipeline_d"] = 90
+                w["java_type_scope_b"] = 90
+                w["stack_overflow_b"] = 85
+                w["java_type_scope"] = 85
+                w["pipeline"] = 80
                 w["stack_overflow_a"] = 72
-                w["complexity_b"] = 65
                 w["daemon_frontend"] = 65
-                w["doc_mentions_b"] = 58
+                w["extraction"] = 60
+                w["doc_mentions_b"] = 55
                 w["complexity"] = 54
-                w["java_type_scope_b"] = 52
                 w["pipeline_semantic_manifest_repro_b"] = 46
                 w["mcp"] = 45
                 w["pipeline_c"] = 37
@@ -245,7 +246,6 @@ else
                 w["pipeline_b"] = 28
                 w["grammar_probe_f"] = 28
                 w["grammar_probe_f_b"] = 25
-                w["extraction"] = 25
                 w["daemon_runtime"] = 25
                 w["doc_mentions_d"] = 24
                 w["test_impact_git"] = 22
@@ -312,13 +312,17 @@ else
     : > "$FLEX_FILE"
     : > "$EXCL_FILE"
     : > "$RESULTS_FILE"
+    # c_lsp_b runs in TAIL_EXCL under MSan so its high shadow+origin memory
+    # footprint does not overlap 3 other parallel MSan suites and trigger swap
+    # thrashing on 16 GiB CI runners (which previously slowed co-running suites
+    # 4-5x on whichever shard drew c_lsp_b).
     SERIAL_SUITES="cli cli_b subprocess watcher incremental httpd ui index_resilience mcp \
-        extraction \
+        extraction c_lsp_b \
         stack_overflow_a stack_overflow_b stack_overflow_c \
         index_supervisor daemon_application daemon_runtime daemon_frontend \
         daemon_bootstrap daemon_ipc"
     TAIL_EXCL="cli cli_b mcp index_supervisor daemon_application daemon_runtime \
-        daemon_frontend daemon_bootstrap daemon_ipc extraction"
+        daemon_frontend daemon_bootstrap daemon_ipc extraction c_lsp_b"
     for suite in $all_suites; do
         case " $MSAN_EXCLUDE " in
             *" $suite "*)
