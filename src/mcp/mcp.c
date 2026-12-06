@@ -17509,14 +17509,20 @@ static bool validate_windows_cmd_interpolation_arg(const char *s) {
 #endif
 }
 
-static bool validate_search_args(const char *root_path, const char *file_pattern) {
-    if (!validate_search_path_arg(root_path)) {
-        return false;
-    }
-    if (file_pattern && !validate_search_path_arg(file_pattern)) {
-        return false;
-    }
-    return true;
+/* The stored project root reaches a command line only on Windows, where the
+ * unscoped fallback and a file_pattern the scanner cannot prefilter run
+ * through cmd/PowerShell with root_path spliced in. POSIX never hands it to a
+ * shell: an indexed project is scanned in process, and the unscoped fallback
+ * runs as find/sort/grep argv stages (#2634). So on POSIX a root containing
+ * '$', ';' or '|' that index_repository accepted stays searchable (#3151).
+ * Line breaks stay rejected because the scan file list is newline-separated.
+ * file_pattern keeps its own check either way. */
+static bool validate_search_root(const char *root_path) {
+#ifdef _WIN32
+    return validate_search_path_arg(root_path);
+#else
+    return root_path && !strpbrk(root_path, "\r\n");
+#endif
 }
 
 /* Private scratch for one search_code scan: the grep -f pattern file and the
@@ -18239,7 +18245,8 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         return _res;
     }
 
-    if (!validate_search_args(root_path, file_pattern)) {
+    bool root_ok = validate_search_root(root_path);
+    if (!root_ok || (file_pattern && !validate_search_path_arg(file_pattern))) {
         if (has_path_filter) {
             cbm_regfree(&path_regex);
         }
@@ -18247,7 +18254,11 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         free(pattern);
         free(project);
         free(file_pattern);
-        return cbm_mcp_text_result("path or file_pattern contains invalid characters", true);
+        return cbm_mcp_text_result(
+            root_ok ? "path or file_pattern contains invalid characters"
+                    : "project root_path contains characters search_code cannot pass to the scan "
+                      "command",
+            true);
     }
 
     /* issue #283: when regex=true, a syntactically invalid pattern (e.g. an
