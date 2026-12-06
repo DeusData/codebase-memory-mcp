@@ -215,9 +215,14 @@ fi
 shard_filter() {
     awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" '
         BEGIN {
-            nh = split("store_arch daemon_runtime incremental cli extraction " \
+            nh = split("store_arch daemon_runtime incremental cli cli_b extraction " \
                        "watcher daemon_ipc subprocess httpd py_lsp_stress " \
-                       "grammar_regression mcp daemon_frontend pipeline pipeline_b", h, " ")
+                       "grammar_regression mcp mcp_supervisor daemon_frontend " \
+                       "pipeline pipeline_b pipeline_c pipeline_d " \
+                       "c_lsp c_lsp_b doc_mentions doc_mentions_b doc_mentions_d doc_mentions_e " \
+                       "test_impact_git test_impact_git_b test_impact_git_c " \
+                       "complexity complexity_b grammar_probe_f grammar_probe_f_b " \
+                       "java_type_scope java_type_scope_b pipeline_semantic_manifest_repro_b", h, " ")
         }
         { present[$0] = NR; lines[NR] = $0 }
         END {
@@ -261,7 +266,7 @@ shard_filter() {
 # that 40 sits >=2x from both the linear and quadratic signals, so inflating it
 # would move the test toward the very thing it exists to catch. Quiet is the
 # fix, and at ~22s the suite is cheap to run alone.
-SERIAL_SUITES="cli subprocess watcher incremental httpd ui index_resilience mcp \
+SERIAL_SUITES="cli cli_b subprocess watcher incremental httpd ui index_resilience mcp_supervisor \
     extraction \
     stack_overflow_a stack_overflow_b stack_overflow_c \
     index_supervisor daemon_application daemon_runtime daemon_frontend \

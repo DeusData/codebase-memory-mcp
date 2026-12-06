@@ -150,7 +150,7 @@ echo "=== MSan lane: $(clang --version | head -1) ==="
 # LESSON FROM (A): an MSan abort that is not a use-of-uninitialized-value
 # report is a reporting failure until proven otherwise. Look for the read
 # first (fast unwinding prints it), not for a stack limit.
-MSAN_EXCLUDE="${MSAN_EXCLUDE-cli}"
+MSAN_EXCLUDE="${MSAN_EXCLUDE-cli cli_b}"
 
 if [ "$#" -gt 0 ]; then
     ./build/msan/test-runner "$@"

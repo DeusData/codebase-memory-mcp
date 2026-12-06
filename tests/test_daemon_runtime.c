@@ -245,18 +245,6 @@ typedef struct {
     wchar_t file_name[1];
 } runtime_test_windows_rename_info_t;
 
-static bool runtime_test_windows_copy_self(const char *destination) {
-    wchar_t source[32768];
-    DWORD source_length =
-        GetModuleFileNameW(NULL, source, (DWORD)(sizeof(source) / sizeof(source[0])));
-    wchar_t *destination_wide = cbm_path_to_wide(destination);
-    bool copied = source_length > 0 &&
-                  source_length < (DWORD)(sizeof(source) / sizeof(source[0])) && destination_wide &&
-                  CopyFileW(source, destination_wide, TRUE) != 0;
-    free(destination_wide);
-    return copied;
-}
-
 static bool runtime_test_windows_wait_image_probe(HANDLE process) {
     if (!process) {
         return false;
@@ -493,19 +481,6 @@ static bool runtime_test_self_image_path(char source[RUNTIME_TEST_PATH_CAP]) {
     return resolved;
 }
 #endif
-
-static bool runtime_test_copy_self_image(const char *destination) {
-#ifdef _WIN32
-    return runtime_test_windows_copy_self(destination);
-#elif defined(__APPLE__) || defined(__linux__)
-    char source[RUNTIME_TEST_PATH_CAP];
-    return runtime_test_self_image_path(source) &&
-           runtime_test_copy_executable(source, destination);
-#else
-    (void)destination;
-    return false;
-#endif
-}
 
 /* The image probe beside this runner (tests/test_image_probe.h): the small
  * executable the copied-image tests copy, hash and run instead of this runner.
@@ -4386,7 +4361,7 @@ TEST(daemon_runtime_disconnect_cancels_blocked_non_index_child_and_preserves_oth
                        git_written < (int)sizeof(fake_git) && marker_written > 0 &&
                        marker_written < (int)sizeof(marker) && cbm_mkdir_p(root, 0700) &&
                        cbm_mkdir_p(cache, 0700) && cbm_mkdir_p(bin, 0700) &&
-                       runtime_test_copy_self_image(fake_git);
+                       runtime_test_copy_probe_image(fake_git);
 
     char path_bin[RUNTIME_TEST_PATH_CAP] = {0};
 #ifdef _WIN32
@@ -5956,6 +5931,17 @@ TEST(daemon_runtime_stop_refuses_while_committed_clients_exist) {
 }
 
 SUITE(daemon_runtime) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* Phase 1: in-process and same-binary lifecycle/IPC/cancellation tests.
+     * Stubbing only the full-image SHA-256 avoids hashing the multi-hundred-MB
+     * sanitized runner during fixture startup while keeping every kernel
+     * process/image-identity check live. Disarmed before Phase 2 below. */
+    static const char runtime_stub_digest[CBM_DAEMON_BUILD_FINGERPRINT_SIZE] =
+        "6666666666666666666666666666666666666666666666666666666666666666";
+    runtime_self_build[0] = '\0';
+    cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+    cbm_daemon_runtime_fingerprint_cache_set_hash_stub_for_testing(runtime_stub_digest);
+#endif
     RUN_TEST(daemon_runtime_permanent_service_survives_last_disconnect_until_stop);
     RUN_TEST(daemon_runtime_stop_refuses_while_committed_clients_exist);
     RUN_TEST(daemon_host_early_coordination_failure_is_durable);
@@ -5968,36 +5954,13 @@ SUITE(daemon_runtime) {
     RUN_TEST(daemon_host_persistent_cleanup_release_failure_is_process_bounded);
     RUN_TEST(daemon_host_forced_shutdown_is_logged_flushed_and_process_bounded);
 #endif
-    RUN_TEST(daemon_runtime_kernel_process_fingerprint_is_stable_and_fail_closed);
-#ifdef _WIN32
-    RUN_TEST(daemon_runtime_process_fingerprint_supports_extended_length_image);
-#endif
-#ifdef __APPLE__
-    RUN_TEST(daemon_runtime_mac_fast_path_rejects_foreign_main_image_mapping_active);
-#endif
-    RUN_TEST(daemon_runtime_copied_image_fallback_accepts_identical_and_rejects_changed);
-#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
-    RUN_TEST(daemon_runtime_process_fingerprint_never_hashes_replacement_path);
-#endif
-    RUN_TEST(daemon_runtime_fingerprint_cache_hit_miss_key_roll);
-    RUN_TEST(daemon_runtime_fingerprint_cache_skips_image_changed_under_hash);
-    RUN_TEST(daemon_runtime_process_fingerprint_hashes_own_image_once_per_process);
-#if defined(__APPLE__) || defined(__linux__)
-    RUN_TEST(daemon_runtime_process_fingerprint_caches_only_own_image);
-#endif
     RUN_TEST(daemon_runtime_convenience_service_owns_participant_guard);
     RUN_TEST(daemon_runtime_host_loop_stops_on_coordination_file_loss);
     RUN_TEST(daemon_runtime_rendezvous_layout_is_frozen_and_detailed_abi_independent);
     RUN_TEST(daemon_runtime_exact_hello_issues_connection_bound_identity);
-    RUN_TEST(daemon_runtime_image_rejection_reaches_client_issue1383);
-    RUN_TEST(daemon_runtime_unverifiable_image_is_admitted_issue1539);
-    RUN_TEST(daemon_runtime_verified_peer_copy_is_hashed_once_issue1955);
     RUN_TEST(daemon_runtime_unexpected_frame_payload_is_freed_once);
     RUN_TEST(daemon_runtime_activation_rejects_forged_and_malformed_without_stop);
     RUN_TEST(daemon_runtime_activation_ack_snapshots_then_interrupts_all_clients);
-#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
-    RUN_TEST(daemon_runtime_activation_accepts_authenticated_different_build);
-#endif
     RUN_TEST(daemon_runtime_future_generation_gets_stable_explicit_conflict);
     RUN_TEST(daemon_runtime_matching_clients_share_one_service_endpoint);
     RUN_TEST(daemon_runtime_same_version_different_build_is_visible_and_logged);
@@ -6031,4 +5994,38 @@ SUITE(daemon_runtime) {
     RUN_TEST(daemon_runtime_mute_endpoint_holder_pid_is_reported);
     RUN_TEST(daemon_runtime_application_busy_cap_and_malformed_are_isolated);
     RUN_TEST(daemon_runtime_malformed_and_zero_cancel_close_only_offending_connections);
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* Phase 2: real-image and cross-binary (image-probe) authentication tests.
+     * Disarm the stub and clear runtime_self_build so the own-image hash is
+     * computed once for real and cached across all Phase 2 tests. */
+    cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+    runtime_self_build[0] = '\0';
+#endif
+    RUN_TEST(daemon_runtime_kernel_process_fingerprint_is_stable_and_fail_closed);
+#ifdef _WIN32
+    RUN_TEST(daemon_runtime_process_fingerprint_supports_extended_length_image);
+#endif
+#ifdef __APPLE__
+    RUN_TEST(daemon_runtime_mac_fast_path_rejects_foreign_main_image_mapping_active);
+#endif
+    RUN_TEST(daemon_runtime_copied_image_fallback_accepts_identical_and_rejects_changed);
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+    RUN_TEST(daemon_runtime_process_fingerprint_never_hashes_replacement_path);
+#endif
+    RUN_TEST(daemon_runtime_image_rejection_reaches_client_issue1383);
+    RUN_TEST(daemon_runtime_unverifiable_image_is_admitted_issue1539);
+    RUN_TEST(daemon_runtime_verified_peer_copy_is_hashed_once_issue1955);
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
+    RUN_TEST(daemon_runtime_activation_accepts_authenticated_different_build);
+#endif
+
+    /* Phase 3: fingerprint-cache reset/key-roll unit tests run last so they
+     * never evict the own-image fingerprint cached for Phase 2. */
+    RUN_TEST(daemon_runtime_fingerprint_cache_hit_miss_key_roll);
+    RUN_TEST(daemon_runtime_fingerprint_cache_skips_image_changed_under_hash);
+    RUN_TEST(daemon_runtime_process_fingerprint_hashes_own_image_once_per_process);
+#if defined(__APPLE__) || defined(__linux__)
+    RUN_TEST(daemon_runtime_process_fingerprint_caches_only_own_image);
+#endif
 }
