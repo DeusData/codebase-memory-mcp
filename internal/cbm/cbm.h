@@ -243,9 +243,9 @@ typedef struct {
      * 'd' one with a default value, 'v' a vararg; NULL when every entry is
      * plain (and for every other language). */
     const char *signature_param_marks;
-    const char **return_types;          // NULL-terminated array (NULL if none)
-    const char *route_path;   // HTTP route path from decorator (e.g., "/api/users") or NULL
-    const char *route_method; // HTTP method from decorator (e.g., "POST") or NULL
+    const char **return_types; // NULL-terminated array (NULL if none)
+    const char *route_path;    // HTTP route path from decorator (e.g., "/api/users") or NULL
+    const char *route_method;  // HTTP method from decorator (e.g., "POST") or NULL
     // Path a client interface method requests (Retrofit @GET("v1/x")) or NULL;
     // route_method is then its verb.
     const char *client_route_path;

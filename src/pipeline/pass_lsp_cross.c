@@ -5560,6 +5560,9 @@ typedef struct {
     bool failed;
 } pxc_kt_entry_list_t;
 
+/* One module entry of the definition index into the list (cbm_ht_foreach).
+ * WHY: the parameters are cbm_ht_iter_fn's; `value` is only read here. */
+// cppcheck-suppress constParameterCallback
 static void pxc_kt_collect_entry(const char *key, void *value, void *ud) {
     (void)key;
     pxc_kt_entry_list_t *l = (pxc_kt_entry_list_t *)ud;
