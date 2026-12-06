@@ -21,6 +21,7 @@
 #include "../src/foundation/compat.h"
 #include "test_framework.h"
 #include "test_helpers.h"
+#include "test_routes.h"
 #include "../src/pipeline/site_bind.h"
 #include "../src/graph_buffer/graph_buffer.h"
 #include "pipeline/pipeline.h"
@@ -862,9 +863,12 @@ static const sb_src_t SB_DART_TOP_CALLER[] = {
                       "  void helper() => print('Job.helper');\n}\n\nvoid run() => helper();\n\n"
                       "void main() {\n  run();\n}\n"},
     {"lib/tools.dart", SB_DART_TOOLS}};
+/* the class declares a method of the called name (f), so a wrong answer is
+ * possible: Dart calls the local holding the tear-off */
 static const sb_src_t SB_DART_TEAR_OFF[] = {
     {"bin/main.dart", "import 'package:app/tools.dart';\n\nclass Job {\n"
                       "  void helper() => print('Job.helper');\n"
+                      "  void f() => print('Job.f');\n"
                       "  String get label => 'Job.label';\n  void run() {\n"
                       "    final f = helper;\n    f();\n    print(label);\n  }\n}\n\n"
                       "void main() {\n  Job().run();\n}\n"},
@@ -953,18 +957,27 @@ static int sb_dart_write(const char *dir, const sb_src_t *files, int nfiles, int
     return 0;
 }
 
+/* Index `repo` into `db` on `route`: the run's result, or -1 when the run
+ * took another route (test_routes.h reads the route from the run's own log). */
+static int sb_index_route(const char *repo, const char *db, test_route_t route) {
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
+    if (!p) {
+        return -1;
+    }
+    int rc = test_route_run(p, route);
+    cbm_pipeline_free(p);
+    return rc;
+}
+
 /* Index `dir` on the sequential route into `seq` and on the parallel one
- * into `par`; the parallel run must have had more than one worker. */
+ * into `par`, each route asserted. */
 static int sb_dart_both(const char *dir, const char *seq, const char *par) {
-    if (sb_index(dir, seq, 1, NULL) != 0) {
+    if (sb_index_route(dir, seq, TEST_ROUTE_SEQUENTIAL) != 0) {
         printf("\n  sequential index failed\n");
         return -1;
     }
-    cbm_pipeline_worker_count_test_reset();
-    int rc = sb_index(dir, par, 4, NULL);
-    int workers = cbm_pipeline_worker_count_test_last();
-    if (rc != 0 || workers <= 1) {
-        printf("\n  parallel index: rc %d, %d worker(s)\n", rc, workers);
+    if (sb_index_route(dir, par, TEST_ROUTE_PARALLEL) != 0) {
+        printf("\n  parallel index failed\n");
         return -1;
     }
     return 0;
@@ -1158,6 +1171,34 @@ static int sb_dart_premise(const sb_dart_abstain_t *a) {
     return ok;
 }
 
+/* How many CALLS edges from a node whose QN ends in `.<src>` to one whose QN
+ * ends in `.<tgt>` are the row's answer (strategy import_scope): every such
+ * edge is read, whatever else runs between the two names. -1 on a read
+ * error. */
+static int sb_dart_row_answers(const char *db, const char *src, const char *tgt) {
+    sqlite3 *h = NULL;
+    if (sqlite3_open_v2(db, &h, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        sqlite3_close(h);
+        return -1;
+    }
+    sqlite3_stmt *st = NULL;
+    int n = -1;
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+                      "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'CALLS' "
+                      "AND s.qualified_name LIKE '%.' || ?1 AND t.qualified_name LIKE '%.' || ?2 "
+                      "AND json_extract(e.properties, '$.strategy') = 'import_scope'";
+    if (sqlite3_prepare_v2(h, sql, -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, src, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_text(st, 2, tgt, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            n = sqlite3_column_int(st, 0);
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    return n;
+}
+
 /* Each input on both routes: the premise holds and no CALLS edge from the
  * caller to the method is the row's answer. */
 static int sb_dart_abstains(const char *name, const sb_dart_abstain_t *in, int n) {
@@ -1187,12 +1228,10 @@ static int sb_dart_abstains(const char *name, const sb_dart_abstain_t *in, int n
     const char *dbs[2] = {seq, par};
     for (int r = 0; indexed && r < 2; r++) {
         for (int i = 0; i < n; i++) {
-            char st[64];
-            double conf;
-            int edges = sb_dart_calls(dbs[r], in[i].src, in[i].tgt, st, sizeof(st), &conf);
-            if (edges > 0 && strcmp(st, "import_scope") == 0) {
-                printf("\n  [%s %s] %s: CALLS %s -> %s answered by the row\n", name,
-                       r ? "parallel" : "sequential", in[i].rel, in[i].src, in[i].tgt);
+            int answers = sb_dart_row_answers(dbs[r], in[i].src, in[i].tgt);
+            if (answers != 0) {
+                printf("\n  [%s %s] %s: CALLS %s -> %s answered by the row (%d)\n", name,
+                       r ? "parallel" : "sequential", in[i].rel, in[i].src, in[i].tgt, answers);
                 ok = 0;
             }
         }
@@ -1335,9 +1374,10 @@ static void sb_dart_overflow_source(char *buf, size_t cap, int levels) {
 }
 
 /* A walk whose lexical tracking fails keeps what main keeps on any such
- * failure, pinned here on both routes (set up: 55 more files, more than one
- * worker). At sixteen signatures nested in signatures the walk holds: the
- * class's call is the row's answer and the file draws its four usage edges.
+ * failure, pinned here on both routes, each route asserted (55 more files
+ * carry the parallel one). At sixteen signatures nested in signatures the
+ * walk holds: the class's call is the row's answer and the file draws its
+ * four usage edges.
  * At seventeen it gives the tracking up: no call is the row's answer, the
  * class's call keeps the name chain's edge, and of the usage edges only the
  * module-scope one to a target that is no function, method, constructor or
@@ -1682,8 +1722,8 @@ TEST(site_bind_dart_incremental_equals_full) {
 }
 
 /* One file: a class of `m` methods (run among them) whose run makes `n`
- * bare calls to the others. Indexes it on the sequential route and returns
- * the row's work and the number of its answers. */
+ * bare calls to the others. Indexes it on the sequential route, asserted, and
+ * returns the row's work and the number of its answers. */
 static int sb_dart_growth(int n, int m, uint64_t *steps, int *answers) {
     size_t cap = (size_t)(n + m) * 32 + 64;
     char *src = malloc(cap);
@@ -1709,7 +1749,7 @@ static int sb_dart_growth(int n, int m, uint64_t *steps, int *answers) {
         const sb_src_t files[] = {{"lib/big.dart", src}};
         if (sb_dart_write(dir, files, 1, 0) == 0) {
             cbm_pipeline_site_bind_test_dart_steps_reset();
-            rc = sb_index(dir, db, 1, NULL);
+            rc = sb_index_route(dir, db, TEST_ROUTE_SEQUENTIAL);
             *steps = cbm_pipeline_site_bind_test_dart_steps();
             *answers = sb_dart_answers(db);
         }
