@@ -1384,6 +1384,11 @@ TEST(cli_activation_quiesce_does_not_wait_on_bootstrap_startup) {
         cbm_version_cohort_lease_t *lease = NULL;
         cbm_daemon_conflict_t conflict;
         cbm_daemon_ipc_startup_lock_t *startup = NULL;
+#ifdef CBM_ENABLE_TEST_SEAMS
+        static const char participant_stub_digest[CBM_DAEMON_BUILD_FINGERPRINT_SIZE] =
+            "4444444444444444444444444444444444444444444444444444444444444444";
+        cbm_daemon_runtime_fingerprint_cache_set_hash_stub_for_testing(participant_stub_digest);
+#endif
         bool setup =
             endpoint && manager &&
             cbm_daemon_runtime_process_build_fingerprint((uint64_t)getpid(), fingerprint) &&
@@ -1673,8 +1678,9 @@ typedef struct {
     char *old_home;
     char *old_cache;
     char *old_shell;
-    bool env_saved;        /* HOME, CBM_CACHE_DIR and SHELL were saved for finish */
-    char failed_step[160]; /* the setup step that failed, "" when ready */
+    bool env_saved;              /* HOME, CBM_CACHE_DIR and SHELL were saved for finish */
+    bool fingerprint_stub_armed; /* runtime hash stub active for this fixture */
+    char failed_step[160];       /* the setup step that failed, "" when ready */
 } cli_scope_fixture_t;
 
 static _Noreturn void cli_scope_host_child(const cli_scope_fixture_t *fixture, int ready_fd,
@@ -1791,6 +1797,12 @@ static char cli_scope_wait_ready(int fd) {
  * ASSERT_TRUE(ready) is never a silent failure. Returns false. */
 static bool cli_scope_setup_failed(cli_scope_fixture_t *fixture, const char *tag, const char *step,
                                    int os_error) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (fixture->fingerprint_stub_armed) {
+        cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+        fixture->fingerprint_stub_armed = false;
+    }
+#endif
     snprintf(fixture->failed_step, sizeof(fixture->failed_step), "%s", step);
     if (os_error != 0) {
         (void)fprintf(stderr, "cli scope fixture %s: setup failed at %s: %s\n", tag, step,
@@ -1878,6 +1890,16 @@ static bool cli_scope_fixture_start(cli_scope_fixture_t *fixture, const char *ta
     }
     cbm_normalize_path_sep(canonical_cache);
     cbm_sha256_hex(canonical_cache, strlen(canonical_cache), fixture->host_cache_fingerprint);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* Both the parent and the forked host child execute this same runner
+     * binary; stubbing only the full-image SHA-256 avoids hashing hundreds of
+     * MB per cli_scope fixture while keeping all kernel PID/path/cohort checks. */
+    static const char scope_stub_digest[CBM_DAEMON_BUILD_FINGERPRINT_SIZE] =
+        "5555555555555555555555555555555555555555555555555555555555555555";
+    cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+    cbm_daemon_runtime_fingerprint_cache_set_hash_stub_for_testing(scope_stub_digest);
+    fixture->fingerprint_stub_armed = true;
+#endif
     if (!cbm_daemon_runtime_process_build_fingerprint((uint64_t)getpid(), fixture->self_build)) {
         /* Fails when the runner's file no longer matches its running image,
          * e.g. a rebuild replaced it mid-run. */
@@ -2018,6 +2040,12 @@ static int cli_scope_fixture_finish(cli_scope_fixture_t *fixture) {
     if (fixture->previous_supervisor_build[0]) {
         cbm_index_supervisor_set_build_fingerprint_for_test(fixture->previous_supervisor_build);
     }
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (fixture->fingerprint_stub_armed) {
+        cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+        fixture->fingerprint_stub_armed = false;
+    }
+#endif
     /* Restore only what start saved: a setup that failed before saving left
      * HOME, CBM_CACHE_DIR and SHELL untouched, and restoring "nothing saved"
      * would unset them for every later test in the suite. */
@@ -3840,22 +3868,13 @@ TEST(cli_update_agent_configs_finish_before_guard_release) {
     const char *asset_name = "codebase-memory-mcp-linux-amd64-portable.tar.gz";
 #endif
 #endif
-#ifdef __APPLE__
-    /* Use the structurally real test runner rather than re-signing an Apple
-     * platform binary. Turning /usr/bin/true's arm64e/platform signature into
-     * an ad-hoc signature is OS-policy-dependent on older macOS runners. */
-    char native_fixture_path[CBM_SZ_4K] = {0};
-    uint32_t native_fixture_size = (uint32_t)sizeof(native_fixture_path);
-    ASSERT_EQ(_NSGetExecutablePath(native_fixture_path, &native_fixture_size), 0);
-    const char *native_fixture = native_fixture_path;
-#else
-    /* The image probe built beside this runner (tests/test_image_probe.h)
-     * answers --version under any name. /bin/true does not on every host: a
-     * multicall coreutils (Nix) or BusyBox (Alpine) selects its applet from
-     * argv[0], so a copy staged as codebase-memory-mcp fails the check. */
+    /* Use the small image probe built beside this runner (tests/test_image_probe.h)
+     * on both Linux and macOS: it is a real, locally built executable that
+     * answers --version under any name (unlike multicall /bin/true or Apple
+     * platform binaries) without gzipping, SHA-256 hashing, and re-signing the
+     * ~500 MB sanitized test runner. */
     char native_fixture[1024] = {0};
     ASSERT_TRUE(th_image_probe_path(native_fixture, sizeof(native_fixture)));
-#endif
     FILE *native_file = fopen(native_fixture, "rb");
     ASSERT_NOT_NULL(native_file);
     ASSERT_EQ(fseek(native_file, 0, SEEK_END), 0);
@@ -3990,20 +4009,16 @@ TEST(cli_update_names_the_failing_staging_step_and_os_error) {
 #else
     const char *asset_name = "codebase-memory-mcp-darwin-amd64.tar.gz";
 #endif
-    char native_fixture_path[CBM_SZ_4K] = {0};
-    uint32_t native_fixture_size = (uint32_t)sizeof(native_fixture_path);
-    ASSERT_EQ(_NSGetExecutablePath(native_fixture_path, &native_fixture_size), 0);
-    const char *native_fixture = native_fixture_path;
 #else
 #if defined(__aarch64__)
     const char *asset_name = "codebase-memory-mcp-linux-arm64-portable.tar.gz";
 #else
     const char *asset_name = "codebase-memory-mcp-linux-amd64-portable.tar.gz";
 #endif
+#endif
     /* The image probe, as in cli_update_agent_configs_finish_before_guard_release. */
     char native_fixture[1024] = {0};
     ASSERT_TRUE(th_image_probe_path(native_fixture, sizeof(native_fixture)));
-#endif
     FILE *native_file = fopen(native_fixture, "rb");
     ASSERT_NOT_NULL(native_file);
     ASSERT_EQ(fseek(native_file, 0, SEEK_END), 0);

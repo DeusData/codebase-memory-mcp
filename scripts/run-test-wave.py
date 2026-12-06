@@ -62,6 +62,16 @@ SLOW_SUITES = frozenset(
         "grammar_probe_b",
     )
 )
+# Suites that assert cbm_default_worker_count(true) == info.total_cores or
+# test default worker-count sizing without unsetting CBM_WORKERS first.
+UNCAP_WORKER_SUITES = frozenset(
+    (
+        "system_info",
+        "platform",
+        "worker_pool",
+        "parallel",
+    )
+)
 POLL_SECONDS = 0.05
 
 # WHY: the Windows descendant probe below is a cold `powershell.exe` + CIM
@@ -110,6 +120,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--timeout", required=True, type=int)
     parser.add_argument("--slow-timeout", required=True, type=int)
     parser.add_argument("--kill-grace", required=True, type=int)
+    parser.add_argument(
+        "--worker-cap",
+        type=int,
+        default=0,
+        help="Optional CBM_WORKERS cap for parallel wave suites (0 = inherit)",
+    )
     parser.add_argument(
         "--test-post-exit-barrier-dir",
         type=pathlib.Path,
@@ -181,6 +197,7 @@ def start_suite(
     runner_command: list[str],
     log_dir: pathlib.Path,
     timeout: int,
+    worker_cap: int = 0,
 ) -> ActiveSuite | None:
     log_path = log_dir / f"{suite}.log"
     log_file = log_path.open("wb")
@@ -188,6 +205,14 @@ def start_suite(
         "stdout": log_file,
         "stderr": subprocess.STDOUT,
     }
+    if (
+        worker_cap > 0
+        and "CBM_WORKERS" not in os.environ
+        and suite not in UNCAP_WORKER_SUITES
+    ):
+        env = dict(os.environ)
+        env["CBM_WORKERS"] = str(worker_cap)
+        popen_args["env"] = env
     if os.name == "nt":
         popen_args["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
@@ -505,6 +530,7 @@ def run_wave(args: argparse.Namespace) -> None:
                     list(args.runner_command),
                     args.log_dir,
                     timeout,
+                    worker_cap=args.worker_cap,
                 )
                 if started is None:
                     record_start_failure(suite, args.log_dir, args.results_file)

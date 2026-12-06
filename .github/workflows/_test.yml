@@ -139,7 +139,7 @@ jobs:
           # concurrent runner limits.
           case "$SHARD_PROFILE" in
             standard) N_X86=3; N_ARM=2; N_MAC=2; N_MAC_INTEL=3; N_WIN=6; N_DIAG=2; N_LSAN=2; N_MSAN=2 ;;
-            pr)       N_X86=3; N_ARM=2; N_MAC=2; N_MAC_INTEL=2; N_WIN=6; N_DIAG=2; N_LSAN=2; N_MSAN=2 ;;
+            pr)       N_X86=2; N_ARM=2; N_MAC=2; N_MAC_INTEL=2; N_WIN=4; N_DIAG=2; N_LSAN=2; N_MSAN=2 ;;
             *) echo "::error::unknown shard_profile '$SHARD_PROFILE'"; exit 1 ;;
           esac
           if [ "$SHARDS" = "true" ]; then
@@ -192,7 +192,7 @@ jobs:
       - name: Install deps (Ubuntu)
         if: startsWith(matrix.os, 'ubuntu')
         timeout-minutes: 10
-        run: APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev ccache
+        run: APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev ccache lld
 
       # Ubuntu 23.10+ ships kernel.apparmor_restrict_unprivileged_userns=1, which
       # blocks unshare(CLONE_NEWUSER) for unprivileged users. Without this, the
@@ -222,6 +222,11 @@ jobs:
 
       - name: Install ccache (macOS)
         if: startsWith(matrix.os, 'macos')
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: command -v ccache >/dev/null 2>&1 || brew install ccache
 
       # Verified compiler cache: CCACHE_COMPILERCHECK=content keys every entry
@@ -333,6 +338,13 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            pkg
+            scripts
+            tests/test_smoke_wrapper_run.py
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -365,10 +377,17 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout: |
+            graph-ui
+            scripts/ci
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: graph-ui/package-lock.json
 
       - name: CodeAtlasWeb leg (install, unit, style, promises, acceptance, build)
         run: scripts/ci/test-ui.sh
@@ -399,20 +418,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - name: Install deps
-        timeout-minutes: 10
-        run: APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev ccache
-
-      - name: Install LLVM 21 (pinned diagnostic toolchain)
+      - name: Install deps and LLVM 21 (pinned diagnostic toolchain)
         timeout-minutes: 10
         run: |
-          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
-          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
-          APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update
-          sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y clang-21
-          # ccache was installed before clang-21, so update-ccache-symlinks did
-          # not create masquerade links for clang-21/clang++-21; without them
-          # CC=clang-21 bypasses ccache completely (~11m cold build every run).
+          APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0
+          wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc >/dev/null
+          echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list >/dev/null
+          sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update
+          sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev ccache clang-21 lld-21
+          sudo ln -sf /usr/bin/ld.lld-21 /usr/bin/ld.lld
+          # ccache was installed alongside clang-21, so ensure masquerade links
+          # exist for clang-21/clang++-21; without them CC=clang-21 bypasses
+          # ccache completely (~11m cold build every run).
           sudo ln -sf /usr/bin/ccache /usr/lib/ccache/clang-21
           sudo ln -sf /usr/bin/ccache /usr/lib/ccache/clang++-21
 
@@ -512,6 +529,8 @@ jobs:
         with:
           path: /tmp/.buildx-msan
           key: buildx-msan-${{ hashFiles('test-infrastructure/Dockerfile.msan') }}
+          restore-keys: |
+            buildx-msan-
 
       - name: Build MSan image (cached layers)
         run: scripts/ci/msan-lane.sh build
@@ -578,7 +597,18 @@ jobs:
       # runner drew the 23 bottle, and passed on the ones that drew 22). A
       # test verdict must be a function of the code, not of the image snapshot;
       # moving to a newer major is a deliberate one-line bump here.
+      - name: Homebrew bottle cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-lsan-llvm22-macos-arm64-v1
+
       - name: Install LSan-capable toolchain
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: brew install llvm@22 ccache
 
       - name: Compiler cache (content-verified, restore)
@@ -649,11 +679,16 @@ jobs:
       - name: Install deps (Ubuntu)
         if: runner.os == 'Linux'
         timeout-minutes: 10
-        run: APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y clang zlib1g-dev ccache
+        run: APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y clang zlib1g-dev ccache lld
 
       - name: Install deps (macOS)
         if: runner.os == 'macOS'
-        run: brew install ccache
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: command -v ccache >/dev/null 2>&1 || brew install ccache
 
       - name: Compiler cache (content-verified)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

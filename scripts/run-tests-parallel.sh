@@ -58,6 +58,7 @@ mkdir -p "$LOGDIR"
 # setup. Two idempotent steps: protect the DIRECTORY (inheritance flags are
 # directory-only — a /T re-root leaves files with empty deny-all DACLs),
 # then /reset the children to re-inherit the clean set.
+WIN_STAMP_SID=""
 stamp_windows_build_dir() {
     local when="$1"
     case "$(uname -s 2>/dev/null)" in
@@ -66,33 +67,41 @@ stamp_windows_build_dir() {
     esac
     local runner_dir_w me norm_out stamp_out reset_out
     runner_dir_w="$(cygpath -w "$(dirname "$RUNNER")")"
-    # Qualify the account with its domain. Git Bash resolves `whoami` to
-    # coreutils, which prints a bare name, and icacls resolves a bare name
-    # against the machine first: on a host whose name equals the user's
-    # (COMPUTERNAME=BUILD, user build) the grant lands on an empty principal
-    # (BUILD\) and, combined with /inheritance:r above, locks this script out
-    # of its own log directory.
-    # Identify the account by SID, never by name. icacls resolves a bare name
-    # against the machine first, so a host whose name equals the user's grants
-    # to an empty principal (#1532); and a USERDOMAIN-qualified name is
-    # UNRESOLVABLE on a workgroup machine — "WORKGROUP\test: No mapping between
-    # account names and security IDs was done" — which fails the grant outright
-    # and silently leaves the tree writable by Authenticated Users. A SID has
-    # neither ambiguity, and the SYSTEM/Administrators grants below already use
-    # this form. Name lookup remains only as a fallback where PowerShell is
-    # unavailable.
-    me="$(powershell.exe -NoProfile -NonInteractive -Command \
-        '[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value' 2>/dev/null |
-        tr -d '\r\n')"
-    case "${me}" in
-    S-1-*) me="*${me}" ;;
-    *)
-        me="$(whoami | tr -d '\r')"
-        if [ -n "${USERDOMAIN:-}" ]; then
-            me="${USERDOMAIN}\\${me}"
+    # Identify the account by SID, never by name (see #1532). Cache the SID
+    # across pre-wave and pre-tail calls and prefer native Windows whoami.exe
+    # (~30 ms) over cold PowerShell (~3-4 s), falling back to PowerShell if
+    # whoami.exe is unavailable.
+    if [ -n "$WIN_STAMP_SID" ]; then
+        me="$WIN_STAMP_SID"
+    else
+        local win_whoami=""
+        if [ -n "${SYSTEMROOT:-}" ]; then
+            win_whoami="$(cygpath -u "$SYSTEMROOT")/System32/whoami.exe"
         fi
-        ;;
-    esac
+        if [ -n "$win_whoami" ] && [ -x "$win_whoami" ]; then
+            me="$("$win_whoami" /user /fo csv /nh 2>/dev/null | tr -d '\r\n' | sed -E 's/^"[^"]*","([^"]*)".*/\1/')"
+        else
+            me=""
+        fi
+        case "${me}" in
+        S-1-*) ;;
+        *)
+            me="$(powershell.exe -NoProfile -NonInteractive -Command \
+                '[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value' 2>/dev/null |
+                tr -d '\r\n')"
+            ;;
+        esac
+        case "${me}" in
+        S-1-*) me="*${me}" ;;
+        *)
+            me="$(whoami | tr -d '\r')"
+            if [ -n "${USERDOMAIN:-}" ]; then
+                me="${USERDOMAIN}\\${me}"
+            fi
+            ;;
+        esac
+        WIN_STAMP_SID="$me"
+    fi
     # Normalize FIRST: some runner images stamp EXPLICIT (non-inherited)
     # Authenticated-Users ACEs onto the workspace tree, which /inheritance:r
     # cannot strip and /grant:r does not touch (it replaces only the granted
@@ -104,8 +113,11 @@ stamp_windows_build_dir() {
     stamp_out=$(MSYS2_ARG_CONV_EXCL='*' icacls "$runner_dir_w" /inheritance:r \
         /grant:r "${me}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' \
         /Q 2>&1) || echo "WARN: build-dir DACL stamp ($when) failed (user=$me dir=$runner_dir_w): $stamp_out"
-    reset_out=$(MSYS2_ARG_CONV_EXCL='*' icacls "${runner_dir_w}\\*" /reset /T /C /Q 2>&1) ||
-        echo "WARN: build-dir child DACL reset ($when) failed: $(printf '%s' "$reset_out" | tail -2)"
+    # Windows activation policy only checks the build directory itself and its
+    # executable candidates (*.exe); avoid recursing (/T) across ~1,500 .o/.d
+    # and log files in build/c/ subtrees on every shard.
+    reset_out=$(MSYS2_ARG_CONV_EXCL='*' icacls "${runner_dir_w}\\*.exe" /reset /C /Q 2>&1) ||
+        echo "WARN: build-dir exe DACL reset ($when) failed: $(printf '%s' "$reset_out" | tail -2)"
     # The stamp is load-bearing for the install-flow suites: verify it and say
     # so, in either direction — a silent stamp once cost a full CI round to
     # even see WHETHER it had run.
@@ -226,7 +238,6 @@ shard_filter() {
             w["php_member_walk"] = 325
             w["c_lsp_b"] = 270
             w["doc_mentions_e"] = 240
-            w["stack_overflow_b"] = 230
             w["edge_types_probe"] = 220
             w["pipeline_b"] = 210
             w["grammar_probe_f"] = 200
@@ -236,37 +247,32 @@ shard_filter() {
             w["pipeline"] = 185
             w["java_type_scope_b"] = 185
             w["pipeline_c"] = 180
-            w["test_impact_git"] = 180
             w["lang_contract"] = 170
-            w["cli"] = 185
-            w["daemon_runtime"] = 155
             w["pipeline_semantic_manifest_repro"] = 155
             w["java_type_scope"] = 155
-            w["cli_b"] = 145
-            w["complexity_b"] = 145
             w["pipeline_semantic_manifest_repro_b"] = 150
+            w["complexity_b"] = 145
             w["stack_overflow_c"] = 145
             w["doc_mentions_b"] = 135
-            w["daemon_frontend"] = 125
             w["complexity"] = 120
             w["test_impact_tree"] = 120
             w["repro_reference_precision"] = 120
             w["include_path"] = 115
             w["doc_mentions"] = 115
             w["doc_mentions_d"] = 115
-            w["test_impact_git_b"] = 115
             w["edge_imports"] = 110
             w["type_scope"] = 110
             w["c_lsp"] = 105
-            w["test_impact_git_c"] = 100
             w["lsp_resolution_probe"] = 95
             w["node_creation_probe"] = 90
             w["doc_mentions_jvm"] = 85
             w["matrix_new_constructs"] = 80
-            w["daemon_bootstrap"] = 75
-            w["mcp"] = 100
+            w["mcp"] = 75
             w["doc_mentions_rs"] = 75
             w["grammar_probe_d"] = 75
+            w["cli"] = 75
+            w["cli_b"] = 65
+            w["stack_overflow_b"] = 65
             w["grammar_probe_e"] = 60
             w["doc_mentions_go"] = 58
             w["grammar_probe_a"] = 58
@@ -286,12 +292,19 @@ shard_filter() {
             w["watcher"] = 40
             w["grammar_probe_g"] = 38
             w["grammar_probe_b"] = 38
+            w["mcp_supervisor"] = 35
             w["test_impact_tree_read"] = 34
             w["test_impact_inventory"] = 32
             w["extraction"] = 30
             w["httpd"] = 28
+            w["daemon_runtime"] = 28
+            w["daemon_frontend"] = 28
+            w["test_impact_git"] = 25
+            w["test_impact_git_b"] = 20
+            w["test_impact_git_c"] = 20
             w["subprocess"] = 18
             w["index_supervisor"] = 10
+            w["daemon_bootstrap"] = 8
             w["daemon_application"] = 5
             w["daemon_ipc"] = 2
         }
@@ -371,7 +384,14 @@ shard_filter() {
 # that 40 sits >=2x from both the linear and quadratic signals, so inflating it
 # would move the test toward the very thing it exists to catch. Quiet is the
 # fix, and at ~22s the suite is cheap to run alone.
-SERIAL_SUITES="cli cli_b subprocess watcher incremental httpd ui index_resilience mcp \
+# Each suite process receives its own isolated HOME and CBM_RUNTIME_DIR from
+# tf_setup_cache_sentinel() (tests/test_main.c), so daemon-family, cli, and
+# mcp_supervisor suites cannot collide on runtime endpoints and safely overlap
+# in the quiet FLEX tail (CBM_TAIL_JOBS=2). Pure in-process `mcp` tests run in
+# the main parallel wave; fork/worker/deadline tests live in `mcp_supervisor`.
+# Only `extraction` (whose 20x scaling-ratio guard must observe an idle CPU)
+# stays strictly exclusive (jobs=1).
+SERIAL_SUITES="cli cli_b subprocess watcher incremental httpd ui index_resilience mcp_supervisor \
     extraction \
     stack_overflow_a stack_overflow_b stack_overflow_c \
     index_supervisor daemon_application daemon_runtime daemon_frontend \
@@ -379,20 +399,7 @@ SERIAL_SUITES="cli cli_b subprocess watcher incremental httpd ui index_resilienc
 is_serial() {
     case " $SERIAL_SUITES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
-# Tail scheduling in two phases. The FLEX suites are timing-shaped but do
-# not rendezvous through the shared per-account daemon runtime namespace,
-# so a small fixed overlap (CBM_TAIL_JOBS, default 2) is safe and converts
-# idle cores into wall time — the old fully-serial tail ran them one at a
-# time on an idle machine. The EXCL group (daemon-family plus the suites
-# that drive daemon one-shots or supervisor rendezvous) then runs strictly
-# sequentially on a machine exactly as quiet as the old tail gave it.
-# extraction is in this group for a DIFFERENT reason than the rest: it does not
-# rendezvous through the daemon namespace, it measures a scaling ratio, and even
-# the FLEX group's small fixed overlap is load the measurement would absorb.
-# Strictly sequential is what makes its verdict a function of the code instead
-# of the scheduler.
-TAIL_EXCL="cli cli_b mcp index_supervisor daemon_application daemon_runtime \
-    daemon_frontend daemon_bootstrap daemon_ipc extraction"
+TAIL_EXCL="extraction"
 is_tail_excl() {
     case " $TAIL_EXCL " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
@@ -460,6 +467,7 @@ trap 'collect_failed_suite_logs "$LOGDIR" "$RESULTS_FILE" "$SHARD_EXPECT"' EXIT
 run_wave() {
     local suite_file="$1"
     local jobs="$2"
+    local worker_cap="${3:-0}"
     if ! python3 "$SCHEDULER" \
         --suite-file "$suite_file" \
         --log-dir "$LOGDIR" \
@@ -468,13 +476,23 @@ run_wave() {
         --timeout "${CBM_SUITE_TIMEOUT:-900}" \
         --slow-timeout "${CBM_SUITE_TIMEOUT_SLOW:-3600}" \
         --kill-grace 15 \
+        --worker-cap "$worker_cap" \
         "$RUNNER"; then
         echo "FAIL: parallel suite scheduler infrastructure failed" >&2
         exit 1
     fi
 }
 
-run_wave "$PAR_FILE" "$JOBS"
+# Cap per-suite internal worker threads during the full-width PAR wave so
+# N parallel suite processes do not oversubscribe cores (4*4=16 threads on
+# 4-core runners) while staying >= PL_PARALLEL_MIN_WORKERS (2) so parallel
+# pipeline paths stay 100% exercised. Suites asserting default core count are
+# exempted inside run-test-wave.py.
+PAR_WORKER_CAP="${CBM_PAR_WORKER_CAP:-2}"
+if [ "$JOBS" -le 1 ]; then
+    PAR_WORKER_CAP=0
+fi
+run_wave "$PAR_FILE" "$JOBS" "$PAR_WORKER_CAP"
 
 # Wave suites spawn Cygwin-family tooling that can rewrite the build
 # directory's DACL behind the first stamp (observed: an arm shard whose
@@ -483,8 +501,8 @@ run_wave "$PAR_FILE" "$JOBS"
 # Re-stamp at the tail boundary so the deadline-sensitive tail — which
 # hosts those suites — always starts from the verified-clean shape.
 stamp_windows_build_dir pre-tail
-run_wave "$FLEX_FILE" "${CBM_TAIL_JOBS:-2}"
-run_wave "$EXCL_FILE" 1
+run_wave "$FLEX_FILE" "${CBM_TAIL_JOBS:-2}" 0
+run_wave "$EXCL_FILE" 1 0
 
 # ── Union guard: every suite in this shard's slice produced exactly one
 # result. The slice is deterministic, so N green shard jobs = full coverage;

@@ -30,6 +30,7 @@ that built the binary, so the profile format always matches.
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
@@ -198,8 +199,15 @@ def main() -> int:
             shutil.rmtree(os.path.join(work, sub), ignore_errors=True)
 
     k = args.replicas
-    small, info_k = run_leg(binary, profdata, corpus, work, k)
-    large, info_2k = run_leg(binary, profdata, corpus, work, 2 * k)
+    # The two legs run in completely isolated workdirs, cache dirs, runtime dirs,
+    # and profraw dirs, and the verdict compares deterministic clang execution
+    # COUNTS (not wall time), so running leg K and leg 2K concurrently preserves
+    # exact counts while cutting scaling-lane wall time.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut_small = pool.submit(run_leg, binary, profdata, corpus, work, k)
+        fut_large = pool.submit(run_leg, binary, profdata, corpus, work, 2 * k)
+        small, info_k = fut_small.result()
+        large, info_2k = fut_large.result()
 
     total_k = sum(small.values())
     total_2k = sum(large.values())

@@ -239,7 +239,8 @@ else
                 w["doc_mentions_b"] = 55
                 w["complexity"] = 54
                 w["pipeline_semantic_manifest_repro_b"] = 46
-                w["mcp"] = 45
+                w["mcp"] = 35
+                w["mcp_supervisor"] = 18
                 w["pipeline_c"] = 37
                 w["httpd"] = 36
                 w["edge_types_probe"] = 32
@@ -316,13 +317,12 @@ else
     # footprint does not overlap 3 other parallel MSan suites and trigger swap
     # thrashing on 16 GiB CI runners (which previously slowed co-running suites
     # 4-5x on whichever shard drew c_lsp_b).
-    SERIAL_SUITES="cli cli_b subprocess watcher incremental httpd ui index_resilience mcp \
+    SERIAL_SUITES="cli cli_b subprocess watcher incremental httpd ui index_resilience mcp_supervisor \
         extraction c_lsp_b \
         stack_overflow_a stack_overflow_b stack_overflow_c \
         index_supervisor daemon_application daemon_runtime daemon_frontend \
         daemon_bootstrap daemon_ipc"
-    TAIL_EXCL="cli cli_b mcp index_supervisor daemon_application daemon_runtime \
-        daemon_frontend daemon_bootstrap daemon_ipc extraction c_lsp_b"
+    TAIL_EXCL="extraction c_lsp_b"
     for suite in $all_suites; do
         case " $MSAN_EXCLUDE " in
             *" $suite "*)

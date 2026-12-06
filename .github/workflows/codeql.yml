@@ -87,11 +87,30 @@ jobs:
       # only what a traced compiler invocation actually compiles.
       CBM_NO_CCACHE: "1"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Checkout (c-cpp)
+        if: ${{ matrix.language == 'c-cpp' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           # The PR scan reads the merge commit's first parent (the base) to
           # find the vendored files the PR changes.
           fetch-depth: ${{ inputs.light && 2 || 1 }}
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/tools/
+
+      - name: Checkout (non-C languages)
+        if: ${{ matrix.language != 'c-cpp' }}
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/internal/cbm/vendored/
+            !/tools/
 
       - name: Install build dependencies
         if: ${{ matrix.language == 'c-cpp' }}
@@ -149,6 +168,8 @@ jobs:
         uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           category: "/language:${{ matrix.language }}"
+          upload-database: ${{ !inputs.light }}
+          wait-for-processing: true
 
       # Alert policy: the default branch carries ZERO open code-scanning
       # alerts. Any open alert on the analysed ref fails this leg: on main the
@@ -196,10 +217,13 @@ jobs:
             esac
             printf '%s' "$body"
           }
-          echo "Waiting 60s for alert API to settle..."
-          sleep 60
+          # Perform CodeQL Analysis runs with wait-for-processing: true, so
+          # SARIF ingestion has already completed; keep two short back-to-back
+          # reads to confirm the alert list has settled without paying 75 s of
+          # blind sleep on every leg.
+          sleep 5
           ALERTS=$(count_open_alerts) || exit 1
-          sleep 15
+          sleep 5
           ALERTS2=$(count_open_alerts) || exit 1
           [ "$ALERTS" -lt "$ALERTS2" ] && ALERTS=$ALERTS2
           if [ "$ALERTS" -gt 0 ]; then

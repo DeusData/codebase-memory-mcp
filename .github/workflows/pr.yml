@@ -73,8 +73,24 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Check out the merge base's selection tooling
-        run: git worktree add --detach "$RUNNER_TEMP/base-tooling" HEAD^1
+        id: base
+        run: |
+          git worktree add --detach "$RUNNER_TEMP/base-tooling" HEAD^1
+          echo "sha=$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
+      - name: Merge-base selection binary cache
+        id: select-bin
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cbm-select-bin
+          key: cbm-select-bin-ubuntu-24.04-gcc-${{ steps.base.outputs.sha }}
+      - name: Stage cached merge-base binary
+        if: steps.select-bin.outputs.cache-hit == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/base-tooling/build/c"
+          cp "$RUNNER_TEMP/cbm-select-bin/codebase-memory-mcp" "$RUNNER_TEMP/base-tooling/build/c/codebase-memory-mcp"
+          chmod +x "$RUNNER_TEMP/base-tooling/build/c/codebase-memory-mcp"
       - name: Compiler cache (content-verified)
+        if: steps.select-bin.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ github.workspace }}/.ccache
@@ -83,6 +99,7 @@ jobs:
             ccache-select-ubuntu-24.04-gcc-${{ github.ref }}-
             ccache-select-ubuntu-24.04-gcc-
       - name: Build the merge base's engine
+        if: steps.select-bin.outputs.cache-hit != 'true'
         timeout-minutes: 20
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -91,6 +108,8 @@ jobs:
           APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev ccache
           cd "$RUNNER_TEMP/base-tooling"
           scripts/build.sh CC=gcc CXX=g++
+          mkdir -p "$RUNNER_TEMP/cbm-select-bin"
+          cp build/c/codebase-memory-mcp "$RUNNER_TEMP/cbm-select-bin/codebase-memory-mcp"
       - name: Select the tests
         id: select
         env:
