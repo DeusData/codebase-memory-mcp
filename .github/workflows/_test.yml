@@ -353,6 +353,13 @@ jobs:
           node-version: "22"
 
       - name: CodeAtlasWeb leg (install, unit, style, promises, acceptance, build)
+        env:
+          # onnxruntime-node (via @huggingface/transformers) ships its CPU
+          # runtime in the npm package; its postinstall only downloads the GPU
+          # build from api.nuget.org, which this leg never uses and which fails
+          # the whole leg whenever NuGet is unreachable. Its own switch skips it
+          # (the Nix flake sets the same).
+          ONNXRUNTIME_NODE_INSTALL: skip
         run: scripts/ci/test-ui.sh
 
   # ThreadSanitizer data-race gate. The threaded production surfaces (watcher,
