@@ -547,6 +547,14 @@ TEST(subprocess_spawn_backoff_resumes_after_eintr) {
     struct itimerval disabled = {0};
     (void)setitimer(ITIMER_REAL, &disabled, NULL);
     if (handler_installed) {
+        /* Discard any already-queued SIGALRM (kernel or TSan user-space signal
+         * buffer) before restoring SIG_DFL, or a late delivery kills the next
+         * test with SIGALRM (exit 142) under macOS TSan. */
+        struct sigaction ignore_action = {0};
+        ignore_action.sa_handler = SIG_IGN;
+        (void)sigemptyset(&ignore_action.sa_mask);
+        (void)sigaction(SIGALRM, &ignore_action, NULL);
+        cbm_usleep(2000);
         (void)sigaction(SIGALRM, &previous_action, NULL);
     }
 

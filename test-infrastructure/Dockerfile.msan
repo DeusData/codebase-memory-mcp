@@ -104,6 +104,13 @@ RUN retry sh -c 'rm -rf /tmp/zlib && git clone --depth 1 --branch v1.3.1 https:/
     && make -j"$(nproc)" install \
     && rm -rf /tmp/zlib
 
+# Fast multi-threaded linker in its own layer after the expensive libc++/zlib
+# builds so Docker buildx reuses those cached layers via restore-keys.
+RUN retry apt-get -o Acquire::Retries=3 --error-on=any update \
+    && retry apt-get -o Acquire::Retries=3 install -y --no-install-recommends lld-21 \
+    && ln -sf /usr/bin/ld.lld-21 /usr/bin/ld.lld \
+    && rm -rf /var/lib/apt/lists/*
+
 # Symbolizer path in its own (last) layer so adding tools never invalidates
 # the expensive libc++ build layers above. libclang-rt-21-dev is installed
 # explicitly with the compiler: it is only a Recommends of clang, which

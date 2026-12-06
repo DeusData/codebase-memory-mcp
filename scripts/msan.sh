@@ -51,6 +51,20 @@ MSAN_SAN="-fsanitize=memory $MSAN_ORIGIN_FLAG -fno-omit-frame-pointer -isystem $
 # without _GNU_SOURCE and zstd loses qsort_r.
 ZSTD_EXTRA="-D_GNU_SOURCE -include stdint.h"
 
+# Verified compiler cache (when ccache is installed in the image and not
+# disabled): CCACHE_COMPILERCHECK=content keys every entry on compiler content
+# plus preprocessed source, so stale hits are impossible by construction.
+USE_CCACHE=0
+if [ "${CBM_NO_CCACHE:-0}" != "1" ] && command -v ccache >/dev/null 2>&1; then
+    USE_CCACHE=1
+    export CCACHE_COMPILERCHECK=content
+    export CCACHE_DIR="${CCACHE_DIR:-$ROOT/.ccache}"
+    export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2500M}"
+    if [ -d /usr/lib/ccache ]; then
+        export PATH="/usr/lib/ccache:$PATH"
+    fi
+fi
+
 # Always clean: make does not encode flags into dependencies, so a build dir
 # populated under different stdlib/sanitizer flags silently mixes objects
 # (observed: a stage-1 probe's libstdc++ objects surviving into the libc++
@@ -63,6 +77,9 @@ make -j"$(nproc)" -f Makefile.cbm build/msan/test-runner \
     ZSTD_EXTRA_CFLAGS="$ZSTD_EXTRA" \
     CXX_STDLIB_FLAGS="-stdlib=libc++ -nostdinc++ -isystem $MSAN_PREFIX/include/c++/v1" \
     CXX_STDLIB="-L$MSAN_PREFIX/lib -Wl,-rpath,$MSAN_PREFIX/lib -lc++ -lc++abi"
+if [ "$USE_CCACHE" -eq 1 ]; then
+    ccache -s || true
+fi
 
 # fast_unwind_on_fatal=1: a report's stack is walked with frame pointers (this
 # build keeps them, -fno-omit-frame-pointer) instead of the default slow
@@ -150,7 +167,7 @@ echo "=== MSan lane: $(clang --version | head -1) ==="
 # LESSON FROM (A): an MSan abort that is not a use-of-uninitialized-value
 # report is a reporting failure until proven otherwise. Look for the read
 # first (fast unwinding prints it), not for a stack limit.
-MSAN_EXCLUDE="${MSAN_EXCLUDE-cli}"
+MSAN_EXCLUDE="${MSAN_EXCLUDE-cli cli_b}"
 
 if [ "$#" -gt 0 ]; then
     ./build/msan/test-runner "$@"
@@ -178,7 +195,134 @@ else
         echo "WARNING: running a PARTIAL sanitizer lane — excluded: $MSAN_EXCLUDE" >&2
         echo "WARNING: a green result here does NOT mean the tree is MSan-clean." >&2
     fi
-    fails=""
+    # Run the non-excluded suites in parallel via the canonical parent-owned
+    # wave scheduler (scripts/run-test-wave.py), keeping the exact same
+    # FLEX/EXCL tail isolation, deterministic LPT sharding, shard-manifest
+    # emission, and union guard as scripts/run-tests-parallel.sh.
+    SHARD_INDEX=1
+    SHARD_TOTAL=1
+    if [ -n "${CBM_TEST_SHARD:-}" ]; then
+        if ! printf '%s' "$CBM_TEST_SHARD" | grep -qE '^[0-9]+/[0-9]+$'; then
+            echo "FATAL: CBM_TEST_SHARD must be i/N, got '$CBM_TEST_SHARD'" >&2
+            exit 1
+        fi
+        SHARD_INDEX="${CBM_TEST_SHARD%%/*}"
+        SHARD_TOTAL="${CBM_TEST_SHARD##*/}"
+        if [ "$SHARD_TOTAL" -lt 1 ] || [ "$SHARD_INDEX" -lt 1 ] ||
+            [ "$SHARD_INDEX" -gt "$SHARD_TOTAL" ]; then
+            echo "FATAL: CBM_TEST_SHARD out of range: $CBM_TEST_SHARD" >&2
+            exit 1
+        fi
+    fi
+
+    msan_shard_filter() {
+        local phase="${1:-par}"
+        awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" -v phase="$phase" '
+            BEGIN {
+                w["incremental"] = 10
+                w["c_lsp_b"] = 150
+                w["doc_mentions_jvm"] = 140
+                w["pipeline_semantic_manifest_repro"] = 120
+                w["c_lsp"] = 120
+                w["php_member_walk"] = 120
+                w["doc_mentions_cost"] = 110
+                w["stack_overflow_c"] = 100
+                w["complexity_b"] = 100
+                w["pipeline_d"] = 90
+                w["java_type_scope_b"] = 90
+                w["stack_overflow_b"] = 85
+                w["java_type_scope"] = 85
+                w["pipeline"] = 80
+                w["stack_overflow_a"] = 72
+                w["daemon_frontend"] = 65
+                w["extraction"] = 60
+                w["doc_mentions_b"] = 55
+                w["complexity"] = 54
+                w["pipeline_semantic_manifest_repro_b"] = 46
+                w["mcp"] = 35
+                w["mcp_supervisor"] = 18
+                w["pipeline_c"] = 37
+                w["httpd"] = 36
+                w["edge_types_probe"] = 32
+                w["pipeline_b"] = 28
+                w["grammar_probe_f"] = 28
+                w["grammar_probe_f_b"] = 25
+                w["daemon_runtime"] = 25
+                w["doc_mentions_d"] = 24
+                w["test_impact_git"] = 22
+                w["doc_mentions_e"] = 20
+                w["doc_mentions"] = 15
+                w["test_impact_git_b"] = 15
+                w["test_impact_git_c"] = 15
+                w["watcher"] = 12
+                w["subprocess"] = 10
+                w["index_supervisor"] = 8
+            }
+            {
+                lines[NR] = $0
+                wt[NR] = ($0 in w) ? w[$0] : 5
+            }
+            END {
+                for (i = 1; i <= NR; i++) {
+                    ord[i] = i
+                    k = i
+                    while (k > 1 && wt[ord[k]] > wt[ord[k - 1]]) {
+                        tmp = ord[k]
+                        ord[k] = ord[k - 1]
+                        ord[k - 1] = tmp
+                        k--
+                    }
+                }
+                for (s = 1; s <= total; s++) load[s] = 0
+                for (i = 1; i <= NR; i++) {
+                    if (phase == "flex") {
+                        best = total
+                        for (s = total - 1; s >= 1; s--) {
+                            if (load[s] < load[best]) best = s
+                        }
+                    } else if (phase == "excl" && total > 1) {
+                        best = 2
+                        for (s = 3; s <= total; s++) {
+                            if (load[s] < load[best]) best = s
+                        }
+                        if (load[1] < load[best]) best = 1
+                    } else {
+                        best = 1
+                        for (s = 2; s <= total; s++) {
+                            if (load[s] < load[best]) best = s
+                        }
+                    }
+                    load[best] += wt[ord[i]]
+                    if (best == idx) print lines[ord[i]]
+                }
+            }
+        '
+    }
+
+    LOGDIR="build/msan/test-logs"
+    rm -rf "$LOGDIR"
+    mkdir -p "$LOGDIR"
+    ACTIVE_FILE="$LOGDIR/suites-active.txt"
+    PAR_FILE="$LOGDIR/suites-parallel.txt"
+    FLEX_FILE="$LOGDIR/suites-tail-flex.txt"
+    EXCL_FILE="$LOGDIR/suites-tail-excl.txt"
+    EXPECT_FILE="$LOGDIR/suites-expect.txt"
+    RESULTS_FILE="$LOGDIR/results.txt"
+    : > "$ACTIVE_FILE"
+    : > "$PAR_FILE"
+    : > "$FLEX_FILE"
+    : > "$EXCL_FILE"
+    : > "$RESULTS_FILE"
+    # c_lsp_b runs in TAIL_EXCL under MSan so its high shadow+origin memory
+    # footprint does not overlap 3 other parallel MSan suites and trigger swap
+    # thrashing on 16 GiB CI runners (which previously slowed co-running suites
+    # 4-5x on whichever shard drew c_lsp_b).
+    SERIAL_SUITES="cli cli_b subprocess watcher incremental httpd ui index_resilience mcp_supervisor \
+        extraction c_lsp_b \
+        stack_overflow_a stack_overflow_b stack_overflow_c \
+        index_supervisor daemon_application daemon_runtime daemon_frontend \
+        daemon_bootstrap daemon_ipc"
+    TAIL_EXCL="extraction c_lsp_b"
     for suite in $all_suites; do
         case " $MSAN_EXCLUDE " in
             *" $suite "*)
@@ -186,10 +330,65 @@ else
                 continue
                 ;;
         esac
-        echo "=== msan: $suite ==="
-        ./build/msan/test-runner "$suite" || fails="$fails $suite"
+        echo "$suite" >> "$ACTIVE_FILE"
+        case " $SERIAL_SUITES " in
+            *" $suite "*)
+                case " $TAIL_EXCL " in
+                    *" $suite "*) echo "$suite" >> "$EXCL_FILE" ;;
+                    *) echo "$suite" >> "$FLEX_FILE" ;;
+                esac
+                ;;
+            *) echo "$suite" >> "$PAR_FILE" ;;
+        esac
     done
+    msan_shard_filter par < "$PAR_FILE" > "$PAR_FILE.shard" && mv "$PAR_FILE.shard" "$PAR_FILE"
+    msan_shard_filter flex < "$FLEX_FILE" > "$FLEX_FILE.shard" && mv "$FLEX_FILE.shard" "$FLEX_FILE"
+    msan_shard_filter excl < "$EXCL_FILE" > "$EXCL_FILE.shard" && mv "$EXCL_FILE.shard" "$EXCL_FILE"
+    cat "$PAR_FILE" "$FLEX_FILE" "$EXCL_FILE" > "$EXPECT_FILE"
+
+    {
+        echo "leg=${CBM_TEST_LEG:-msan-clang21}"
+        echo "shard=${SHARD_INDEX}/${SHARD_TOTAL}"
+        echo "list_sha256=$(sort "$ACTIVE_FILE" | { sha256sum 2>/dev/null || shasum -a 256; } | awk '{print $1}')"
+        echo "selection_sha256=none"
+        echo "--- slice ---"
+        cat "$EXPECT_FILE"
+    } > "$LOGDIR/shard-manifest.txt"
+
+    MSAN_JOBS="${CBM_MSAN_JOBS:-$(nproc)}"
+    echo "=== MSan parallel wave: $(wc -l < "$EXPECT_FILE" | tr -d ' ') of $(wc -l < "$ACTIVE_FILE" | tr -d ' ') suites (shard ${SHARD_INDEX}/${SHARD_TOTAL}), $MSAN_JOBS jobs ==="
+    run_msan_wave() {
+        local sfile="$1" jobs="$2"
+        python3 "$ROOT/scripts/run-test-wave.py" \
+            --suite-file "$sfile" \
+            --log-dir "$LOGDIR" \
+            --results-file "$RESULTS_FILE" \
+            --jobs "$jobs" \
+            --timeout "${CBM_SUITE_TIMEOUT:-900}" \
+            --slow-timeout "${CBM_SUITE_TIMEOUT_SLOW:-3600}" \
+            --kill-grace 15 \
+            ./build/msan/test-runner
+    }
+    run_msan_wave "$PAR_FILE" "$MSAN_JOBS"
+    run_msan_wave "$FLEX_FILE" "${CBM_TAIL_JOBS:-2}"
+    run_msan_wave "$EXCL_FILE" 1
+
+    # Union guard: every non-excluded suite produced exactly one result.
+    MISSING=$(comm -23 <(sort "$EXPECT_FILE") <(awk '{print $1}' "$RESULTS_FILE" | sort -u))
+    EXTRA=$(comm -13 <(sort "$EXPECT_FILE") <(awk '{print $1}' "$RESULTS_FILE" | sort -u))
+    DUPES=$(awk '{print $1}' "$RESULTS_FILE" | sort | uniq -d)
+    if [ -n "$MISSING" ] || [ -n "$EXTRA" ] || [ -n "$DUPES" ]; then
+        echo "FAIL: MSan suite union mismatch (missing=[$MISSING] extra=[$EXTRA] dupes=[$DUPES])" >&2
+        exit 1
+    fi
+    echo "── 8 slowest MSan suites ──"
+    sort -t '=' -k6,6 -rn "$RESULTS_FILE" | head -8
+    fails=$(awk '$2 != "rc=0" { printf " %s", $1 }' "$RESULTS_FILE")
     if [ -n "$fails" ]; then
+        for f in $fails; do
+            echo "=== MSan failure log: $f ===" >&2
+            tail -80 "$LOGDIR/$f.log" >&2 || true
+        done
         echo "=== MSan lane FAILED suites:$fails ===" >&2
         exit 1
     fi

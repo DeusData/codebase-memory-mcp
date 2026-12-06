@@ -318,6 +318,21 @@ static int probe_role_serve(int argc, char **argv) {
     return freed ? 0 : 34;
 }
 
+static int probe_role_git_facts_diff_probe(int argc, char **argv) {
+    if (argc < 3 || !argv[2]) {
+        return 96;
+    }
+    FILE *file = cbm_fopen(argv[2], "wb");
+    if (!file) {
+        return 96;
+    }
+    bool ok = fwrite("invoked\n", 1, 8, file) == 8;
+    if (fclose(file) != 0) {
+        ok = false;
+    }
+    return ok ? 0 : 96;
+}
+
 int tf_image_probe_dispatch(int argc, char **argv) {
     if (argc < 2 || !argv || !argv[1]) {
         return -1;
@@ -337,6 +352,9 @@ int tf_image_probe_dispatch(int argc, char **argv) {
     }
     if (strcmp(role, "__cbm_runtime_mapped_hello_client") == 0) {
         return probe_role_mapped_hello(argc, argv);
+    }
+    if (strcmp(role, "__cbm_git_facts_diff_probe") == 0) {
+        return probe_role_git_facts_diff_probe(argc, argv);
     }
     return -1;
 }

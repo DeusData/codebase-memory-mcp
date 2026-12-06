@@ -11,6 +11,7 @@
  */
 #include "test_framework.h"
 #include "cbm.h"
+#include "foundation/compat.h"
 #include "lang_specs.h" /* cbm_ts_language — direct-parse GLR cap regression (#913) */
 #include "lsp/ts_lsp.h"
 
@@ -460,16 +461,57 @@ static void so_parse_alarm_exit(int sig) {
  * the extract-level guard skips pathologically nested Perl before it reaches the
  * parser, so only a direct parse exercises the cap. Windows runs in-process (a
  * real crash aborts the runner — a visible failure), mirroring so_extract_crashes. */
+#if defined(_WIN32)
+typedef struct {
+    const char *data;
+    uint32_t length;
+} so_win_input_t;
+
+static const char *so_win_input_read(void *payload, uint32_t byte_index, TSPoint position,
+                                     uint32_t *bytes_read) {
+    (void)position;
+    const so_win_input_t *in = (const so_win_input_t *)payload;
+    if (byte_index >= in->length) {
+        *bytes_read = 0;
+        return NULL;
+    }
+    *bytes_read = in->length - byte_index;
+    return in->data + byte_index;
+}
+
+static bool so_win_parse_deadline_reached(TSParseState *state) {
+    const uint64_t *deadline_ms = (const uint64_t *)state->payload;
+    return cbm_now_ms() >= *deadline_ms;
+}
+#endif
+
 static bool so_parse_crashes(const char *content, CBMLanguage lang) {
     const TSLanguage *ts_lang = cbm_ts_language(lang);
     if (!ts_lang) {
         return false;
     }
 #if defined(_WIN32)
+    /* Match POSIX's 10 s ceiling: when CBM_TS_STACK_MERGE_MAX_DEPTH regresses,
+     * recursive stack merge overflows Windows' ~1 MB native stack within the
+     * first second and aborts immediately; past the cap, cancelling the
+     * ambiguity-exploded GLR grind at 10 s keeps Windows coverage identical to
+     * POSIX without burning ~200 s of pointless post-cap grind. */
     TSParser *parser = ts_parser_new();
     if (parser) {
         ts_parser_set_language(parser, ts_lang);
-        TSTree *tree = ts_parser_parse_string(parser, NULL, content, (uint32_t)strlen(content));
+        so_win_input_t input_buf = {.data = content, .length = (uint32_t)strlen(content)};
+        TSInput input = {
+            .payload = &input_buf,
+            .read = so_win_input_read,
+            .encoding = TSInputEncodingUTF8,
+            .decode = NULL,
+        };
+        uint64_t deadline_ms = cbm_now_ms() + 10000U;
+        TSParseOptions options = {
+            .payload = &deadline_ms,
+            .progress_callback = so_win_parse_deadline_reached,
+        };
+        TSTree *tree = ts_parser_parse_with_options(parser, NULL, input, options);
         if (tree) {
             ts_tree_delete(tree);
         }
@@ -901,8 +943,6 @@ SUITE(stack_overflow_b) {
     RUN_TEST(lsp_ts_inherited_method_lookup);
     RUN_TEST(lsp_python_deep_nesting_no_crash);
     RUN_TEST(lsp_go_deep_nesting_no_crash);
-    RUN_TEST(lsp_php_deep_nesting_no_crash);
-    RUN_TEST(lsp_kotlin_deep_nesting_no_crash);
 
     cbm_shutdown();
 }
@@ -910,6 +950,8 @@ SUITE(stack_overflow_b) {
 SUITE(stack_overflow_c) {
     cbm_init();
 
+    RUN_TEST(lsp_php_deep_nesting_no_crash);
+    RUN_TEST(lsp_kotlin_deep_nesting_no_crash);
     RUN_TEST(js_calls_exceed_512);
     RUN_TEST(python_calls_exceed_512);
     RUN_TEST(go_calls_exceed_1024);

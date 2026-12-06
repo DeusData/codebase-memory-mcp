@@ -1597,6 +1597,7 @@ extern void suite_workspace(void);
 extern void suite_platform(void);
 extern void suite_diagnostics(void);
 extern void suite_complexity(void);
+extern void suite_complexity_b(void);
 extern void suite_subprocess(void);
 extern void suite_private_file_lock(void);
 extern void suite_lock_registry(void);
@@ -1621,6 +1622,8 @@ extern void suite_test_impact_profiles(void);
 extern void suite_test_impact_changes(void);
 extern void suite_test_impact_origins(void);
 extern void suite_test_impact_git(void);
+extern void suite_test_impact_git_b(void);
+extern void suite_test_impact_git_c(void);
 extern void suite_test_impact_tree(void);
 extern void suite_test_impact_tree_read(void);
 extern void suite_test_impact_inventory(void);
@@ -1633,6 +1636,7 @@ extern void suite_test_impact_runner_filter(void);
 extern void suite_store_search(void);
 extern void suite_cypher(void);
 extern void suite_mcp(void);
+extern void suite_mcp_supervisor(void);
 extern void suite_mcp_mutation_guard(void);
 extern void suite_index_supervisor(void);
 extern void suite_daemon(void);
@@ -1663,12 +1667,15 @@ extern void suite_discover(void);
 extern void suite_graph_buffer(void);
 extern void suite_registry(void);
 extern void suite_pipeline(void);
+extern void suite_pipeline_d(void);
 extern void suite_pipeline_b(void);
+extern void suite_pipeline_c(void);
 extern void suite_pipeline_objectscript_timeout(void);
 extern void suite_pipeline_conventions(void);
 extern void suite_pipeline_frozen(void);
 extern void suite_importance(void);
 extern void suite_pipeline_semantic_manifest_repro(void);
+extern void suite_pipeline_semantic_manifest_repro_b(void);
 extern void suite_cross_repo(void);
 extern void suite_index_resilience(void);
 extern void suite_index_format(void);
@@ -1687,6 +1694,7 @@ extern void suite_artifact(void);
 extern void suite_sqlite_writer(void);
 extern void suite_go_lsp(void);
 extern void suite_c_lsp(void);
+extern void suite_c_lsp_b(void);
 extern void suite_php_lsp(void);
 extern void suite_member_walk(void);
 extern void suite_php_member_walk(void);
@@ -1705,6 +1713,7 @@ extern void suite_java_lsp(void);
 extern void suite_java_lsp_coverage(void);
 extern void suite_java_typed_calls(void);
 extern void suite_java_type_scope(void);
+extern void suite_java_type_scope_b(void);
 extern void suite_kotlin_lsp(void);
 extern void suite_kotlin_typed_calls(void);
 extern void suite_rust_lsp(void);
@@ -1717,6 +1726,9 @@ extern void suite_traces(void);
 extern void suite_configlink(void);
 extern void suite_doclinks(void);
 extern void suite_doc_mentions(void);
+extern void suite_doc_mentions_e(void);
+extern void suite_doc_mentions_b(void);
+extern void suite_doc_mentions_d(void);
 extern void suite_doc_mentions_cost(void);
 extern void suite_doc_mentions_msbuild(void);
 extern void suite_doc_links_md(void);
@@ -1734,6 +1746,7 @@ extern void suite_diagrams(void);
 extern void suite_openapi(void);
 extern void suite_infrascan(void);
 extern void suite_cli(void);
+extern void suite_cli_b(void);
 extern void suite_runtime_settings(void);
 extern void suite_agent_clients(void);
 extern void suite_agent_profiles(void);
@@ -1786,6 +1799,7 @@ extern void suite_grammar_probe_c(void);
 extern void suite_grammar_probe_d(void);
 extern void suite_grammar_probe_e(void);
 extern void suite_grammar_probe_f(void);
+extern void suite_grammar_probe_f_b(void);
 extern void suite_grammar_probe_g(void);
 extern void suite_incremental(void);
 extern void suite_semantic(void);
@@ -2437,6 +2451,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(platform);
     RUN_SELECTED_SUITE(diagnostics);
     RUN_SELECTED_SUITE(complexity);
+    RUN_SELECTED_SUITE(complexity_b);
     RUN_SELECTED_SUITE(subprocess);
     RUN_SELECTED_SUITE(private_file_lock);
     RUN_SELECTED_SUITE(lock_registry);
@@ -2466,6 +2481,8 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(test_impact_changes);
     RUN_SELECTED_SUITE(test_impact_origins);
     RUN_SELECTED_SUITE(test_impact_git);
+    RUN_SELECTED_SUITE(test_impact_git_b);
+    RUN_SELECTED_SUITE(test_impact_git_c);
     RUN_SELECTED_SUITE(test_impact_tree);
     RUN_SELECTED_SUITE(test_impact_tree_read);
     RUN_SELECTED_SUITE(test_impact_inventory);
@@ -2486,6 +2503,7 @@ int main(int argc, char **argv) {
 
     /* MCP Server (M9) */
     RUN_SELECTED_SUITE(mcp);
+    RUN_SELECTED_SUITE(mcp_supervisor);
     RUN_SELECTED_SUITE(mcp_mutation_guard);
     RUN_SELECTED_SUITE(index_supervisor);
 
@@ -2521,13 +2539,16 @@ int main(int argc, char **argv) {
     /* Pipeline (M8) */
     RUN_SELECTED_SUITE(registry);
     RUN_SELECTED_SUITE(pipeline);
+    RUN_SELECTED_SUITE(pipeline_d);
     RUN_SELECTED_SUITE(pipeline_b);
+    RUN_SELECTED_SUITE(pipeline_c);
     RUN_SELECTED_SUITE(pipeline_objectscript_timeout);
     RUN_SELECTED_SUITE(pipeline_conventions);
     RUN_SELECTED_SUITE(pipeline_frozen);
     RUN_SELECTED_SUITE(importance);
     RUN_SELECTED_SUITE(index_format);
     RUN_SELECTED_SUITE(pipeline_semantic_manifest_repro);
+    RUN_SELECTED_SUITE(pipeline_semantic_manifest_repro_b);
     RUN_SELECTED_SUITE(call_reference_contract);
     RUN_SELECTED_SUITE(call_reference_language_complex_contract);
     RUN_SELECTED_SUITE(repro_call_scope_usages);
@@ -2570,6 +2591,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(type_rep);
     RUN_SELECTED_SUITE(go_lsp);
     RUN_SELECTED_SUITE(c_lsp);
+    RUN_SELECTED_SUITE(c_lsp_b);
     RUN_SELECTED_SUITE(php_lsp);
     RUN_SELECTED_SUITE(member_walk);
     RUN_SELECTED_SUITE(php_member_walk);
@@ -2589,6 +2611,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(java_lsp_coverage);
     RUN_SELECTED_SUITE(java_typed_calls);
     RUN_SELECTED_SUITE(java_type_scope);
+    RUN_SELECTED_SUITE(java_type_scope_b);
 
     /* Architecture + ADR + Louvain */
     RUN_SELECTED_SUITE(store_arch);
@@ -2607,6 +2630,9 @@ int main(int argc, char **argv) {
 
     /* Doc-comment references -> MENTIONS */
     RUN_SELECTED_SUITE(doc_mentions);
+    RUN_SELECTED_SUITE(doc_mentions_e);
+    RUN_SELECTED_SUITE(doc_mentions_b);
+    RUN_SELECTED_SUITE(doc_mentions_d);
     RUN_SELECTED_SUITE(doc_mentions_cost);
     RUN_SELECTED_SUITE(doc_mentions_msbuild);
     RUN_SELECTED_SUITE(doc_links_md);
@@ -2628,6 +2654,7 @@ int main(int argc, char **argv) {
 
     /* CLI (install, update, config) */
     RUN_SELECTED_SUITE(cli);
+    RUN_SELECTED_SUITE(cli_b);
     RUN_SELECTED_SUITE(runtime_settings);
     RUN_SELECTED_SUITE(agent_clients);
     RUN_SELECTED_SUITE(agent_profiles);
@@ -2699,6 +2726,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(grammar_probe_d);
     RUN_SELECTED_SUITE(grammar_probe_e);
     RUN_SELECTED_SUITE(grammar_probe_f);
+    RUN_SELECTED_SUITE(grammar_probe_f_b);
     RUN_SELECTED_SUITE(grammar_probe_g);
 
     RUN_SELECTED_SUITE_PERF(incremental);

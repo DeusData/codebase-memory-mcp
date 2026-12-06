@@ -61,6 +61,17 @@ print_env "lint.sh"
 echo "=== no-skips policy (tests pass or fail) ==="
 bash "$ROOT/scripts/check-no-test-skips.sh"
 
+# Default cppcheck parallelism to all detected CPU cores unless overridden.
+HAS_CPPCHECK_JOBS=false
+for arg in "${MAKE_ARGS[@]+"${MAKE_ARGS[@]}"}"; do
+    case "$arg" in
+        CPPCHECK_JOBS=*) HAS_CPPCHECK_JOBS=true ;;
+    esac
+done
+if ! $HAS_CPPCHECK_JOBS; then
+    MAKE_ARGS+=("CPPCHECK_JOBS=$NPROC")
+fi
+
 if $CI_ONLY; then
     echo "=== CI mode: cppcheck + clang-format ==="
     make -j2 -f Makefile.cbm lint-ci "${MAKE_ARGS[@]+"${MAKE_ARGS[@]}"}"
