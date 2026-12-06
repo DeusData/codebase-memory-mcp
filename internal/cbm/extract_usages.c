@@ -2768,8 +2768,18 @@ static const CBMLexicalScope *lexical_binding_scope_for_usage(const WalkState *s
 
 /* Dart: a bare call whose name a local binding hides at the call is locally
  * bound (CBMCall.callee_is_locally_bound); a binding of the module is none.
- * When binding tracking failed, every such call counts as bound. */
+ * When binding tracking failed (an allocation or a push failed, or too many
+ * signatures nested), every kept call counts as bound, and no call of the file
+ * keeps a class fact (CBMCall.enclosing_class), so the record says nothing a
+ * reader could answer from: a call that could not be kept is not among the
+ * kept ones, and its class fact would otherwise stand. Other languages record
+ * no class fact, so the clearing changes nothing for them. */
 static void dart_finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
+    if (state->lexical_binding_tracking_failed) {
+        for (int i = 0; i < ctx->result->calls.count; i++) {
+            ctx->result->calls.items[i].enclosing_class = CBM_CALL_CLASS_UNKNOWN;
+        }
+    }
     for (int i = 0; i < state->dart_call_site_count; i++) {
         const CBMDartCallSite *site = &state->dart_call_sites[i];
         if (site->call_index < 0 || site->call_index >= ctx->result->calls.count) {

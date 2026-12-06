@@ -2139,7 +2139,9 @@ static void dart_nested_default_source(char *buf, size_t cap, int levels) {
  * tracking is given up, and every bare call saved for the end-of-walk check
  * counts as bound, as on any tracking failure. The class's call row is the
  * one that shows the failure; the method's parameter is bound either way.
- * The source is generated, of the analyzer-rejected kind above. --- */
+ * A failed walk also leaves no class fact on any call of the file, where
+ * sixteen keep the class on the class's call. The source is generated, of
+ * the analyzer-rejected kind above. --- */
 TEST(dart_call_binding_fails_closed_past_the_stack) {
     static const struct {
         int levels;
@@ -2156,6 +2158,17 @@ TEST(dart_call_binding_fails_closed_past_the_stack) {
             {"the class's method", "helper", 7, cases[c].class_call_bound},
         };
         int wrong = dart_bound_rows(r, want, sizeof(want) / sizeof(want[0]));
+        const CBMCall *class_call = dart_call_at(r, "helper", 7);
+        bool has_fact = class_call && class_call->enclosing_class != CBM_CALL_CLASS_UNKNOWN;
+        int facts = 0;
+        for (int i = 0; i < r->calls.count; i++) {
+            facts += r->calls.items[i].enclosing_class != CBM_CALL_CLASS_UNKNOWN;
+        }
+        if (cases[c].class_call_bound ? facts != 0 : !has_fact) {
+            printf("\n  class facts: %d call(s) carry one, the class's call %s\n", facts,
+                   has_fact ? "among them" : "not");
+            wrong++;
+        }
         cbm_free_result(r);
         if (wrong) {
             printf("\n  at %d levels\n", cases[c].levels);
@@ -2488,6 +2501,117 @@ TEST(dart_call_class_fact_not_in_a_signature) {
     int wrong = dart_class_rows(r, want, sizeof(want) / sizeof(want[0]));
     cbm_free_result(r);
     ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* --- Dart: a member's body that gets no frame of its own is no member's
+ * body for the class fact. In a tree with an error, a local function whose
+ * body is broken (`void g();` in a closure of the initialiser list) stays the
+ * pending signature, so the constructor's body finds no pending scope of its
+ * own and is walked without a frame; neither its call nor the class-level
+ * call after it carries the class. The class fact is the record's, whatever a
+ * reader does with a file whose tree has an error. --- */
+TEST(dart_call_class_fact_not_in_a_body_without_frame) {
+    CBMFileResult *r = extract("class K {\n"
+                               "  static int helper() => 0;\n"
+                               "  final Object f;\n"
+                               "  K() : f = () { void g(); } {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  static final z = helper();\n"
+                               "}\n",
+                               CBM_LANG_DART, "t", "lib/frameless.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(r->tree_has_error);
+    static const dart_class_row_t want[] = {
+        {"the constructor's body, walked without a frame", "helper", 5, NULL},
+        {"class-level code after it", "helper", 7, NULL},
+    };
+    int wrong = dart_class_rows(r, want, sizeof(want) / sizeof(want[0]));
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* How many calls of the file carry a class fact. */
+static int dart_class_fact_count(const CBMFileResult *r) {
+    int n = 0;
+    for (int i = 0; r && i < r->calls.count; i++) {
+        n += r->calls.items[i].enclosing_class != CBM_CALL_CLASS_UNKNOWN;
+    }
+    return n;
+}
+
+/* --- Dart: a failed walk leaves no class fact on any call of its file, so a
+ * reader proves nothing from it, whichever way the tracking failed: the
+ * growth of the kept call sites fails before the first call is kept (that
+ * call keeps no bound mark, and its class fact would otherwise stand), or a
+ * member's body cannot take its signature's scope after another member's call
+ * was recorded with its class (the walk's last re-entry of a scope made to
+ * fail; a failed walk marks every kept call bound, which finds that count).
+ * The overflow of the set-aside signatures is the third way, in the test
+ * above. Without a failure the same calls carry their class. --- */
+TEST(dart_call_tracking_failure_leaves_no_class_fact) {
+    static const char kept[] = "class K {\n"
+                               "  static int helper() => 0;\n"
+                               "  void m() {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "}\n";
+    CBMFileResult *r = extract(kept, CBM_LANG_DART, "t", "lib/kept.dart");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *c = dart_call_at(r, "helper", 4);
+    bool plain_fact = c && c->enclosing_class != CBM_CALL_CLASS_UNKNOWN;
+    cbm_free_result(r);
+    ASSERT_TRUE(plain_fact);
+
+    cbm_dart_test_call_site_fail_after(0);
+    r = extract(kept, CBM_LANG_DART, "t", "lib/kept.dart");
+    cbm_dart_test_call_site_fail_after(-1);
+    ASSERT_NOT_NULL(r);
+    c = dart_call_at(r, "helper", 4);
+    bool unkept = c && !c->callee_is_locally_bound;
+    int facts = dart_class_fact_count(r);
+    cbm_free_result(r);
+    ASSERT_TRUE(unkept);
+    ASSERT_EQ(facts, 0);
+
+    static const char pushed[] = "class K {\n"
+                                 "  static int helper() => 0;\n"
+                                 "  void a() {\n"
+                                 "    helper();\n"
+                                 "  }\n"
+                                 "  void b() {\n"
+                                 "    helper();\n"
+                                 "  }\n"
+                                 "}\n";
+    int last = -1;
+    for (int n = 0; n < 64; n++) {
+        cbm_extract_test_scope_reentry_fail_after(n);
+        r = extract(pushed, CBM_LANG_DART, "t", "lib/pushed.dart");
+        cbm_extract_test_scope_reentry_fail_after(-1);
+        ASSERT_NOT_NULL(r);
+        c = dart_call_at(r, "helper", 4);
+        bool failed = c && c->callee_is_locally_bound;
+        cbm_free_result(r);
+        if (!failed) {
+            last = n - 1;
+            break;
+        }
+    }
+    ASSERT_TRUE(last >= 0);
+    cbm_extract_test_scope_reentry_fail_after(last);
+    r = extract(pushed, CBM_LANG_DART, "t", "lib/pushed.dart");
+    cbm_extract_test_scope_reentry_fail_after(-1);
+    ASSERT_NOT_NULL(r);
+    facts = dart_class_fact_count(r);
+    cbm_free_result(r);
+    if (facts) {
+        printf(
+            "\n  the walk's last re-entry (after %d) made to fail: %d call(s) keep a class fact\n",
+            last, facts);
+    }
+    ASSERT_EQ(facts, 0);
     PASS();
 }
 
@@ -18929,6 +19053,8 @@ SUITE(extraction) {
     RUN_TEST(dart_call_enclosing_class);
     RUN_TEST(dart_call_class_fact_only_in_member_bodies);
     RUN_TEST(dart_call_class_fact_not_in_a_signature);
+    RUN_TEST(dart_call_class_fact_not_in_a_body_without_frame);
+    RUN_TEST(dart_call_tracking_failure_leaves_no_class_fact);
     RUN_TEST(groovy_class);
 
     /* Systems */

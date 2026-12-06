@@ -1311,6 +1311,86 @@ TEST(site_bind_dart_class_level_code_has_no_answer) {
     PASS();
 }
 
+/* The shape whose walk overflows, with usages beside it: a module-scope read
+ * of an enum's value, two reads inside a function and a module-scope tear-off
+ * of a top-level function; then a static method whose optional parameter's
+ * default holds a closure with a local function, whose own default holds the
+ * next, `levels` deep (source the Dart analyzer rejects and the indexer
+ * reads), and a static method calling the class's method. */
+static void sb_dart_overflow_source(char *buf, size_t cap, int levels) {
+    int n = snprintf(buf, cap,
+                     "enum Color { red }\nfinal shade = Color.red;\nColor pick() => Color.red;\n"
+                     "void top() {}\nfinal tear = top;\n\nclass K {\n  static void helper() {}\n"
+                     "  static void m(void Function() helper, ");
+    for (int i = 0; i < levels && n > 0 && (size_t)n < cap; i++) {
+        n += snprintf(buf + n, cap - (size_t)n, "[Object f%d = () { void g%d(", i, i);
+    }
+    for (int i = 0; i < levels && n > 0 && (size_t)n < cap; i++) {
+        n += snprintf(buf + n, cap - (size_t)n, ") {} }]");
+    }
+    if (n > 0 && (size_t)n < cap) {
+        (void)snprintf(buf + n, cap - (size_t)n,
+                       ") {\n    helper();\n  }\n  static void n() {\n    helper();\n  }\n}\n");
+    }
+}
+
+/* A walk whose lexical tracking fails keeps what main keeps on any such
+ * failure, pinned here on both routes (set up: 55 more files, more than one
+ * worker). At sixteen signatures nested in signatures the walk holds: the
+ * class's call is the row's answer and the file draws its four usage edges.
+ * At seventeen it gives the tracking up: no call is the row's answer, the
+ * class's call keeps the name chain's edge, and of the usage edges only the
+ * module-scope one to a target that is no function, method, constructor or
+ * class stays; the reads inside a function and the module-scope tear-off of a
+ * function go. */
+TEST(site_bind_dart_failed_walk_keeps_what_main_keeps) {
+    int ok = 1;
+    for (int levels = 16; levels <= 17; levels++) {
+        bool failed = levels > 16;
+        char source[2048];
+        sb_dart_overflow_source(source, sizeof(source), levels);
+        const sb_src_t files[] = {{"bin/main.dart", source}};
+        char prefix[64];
+        snprintf(prefix, sizeof(prefix), "sb_dart_overflow%d", levels);
+        char *tmp = th_mktempdir(prefix);
+        if (!tmp) {
+            ok = 0;
+            break;
+        }
+        char dir[512];
+        char seq[512];
+        char par[512];
+        snprintf(dir, sizeof(dir), "%s/app", tmp);
+        snprintf(seq, sizeof(seq), "%s/seq.db", tmp);
+        snprintf(par, sizeof(par), "%s/par.db", tmp);
+        int indexed = sb_dart_write(dir, files, 1, 55) == 0 && sb_dart_both(dir, seq, par) == 0;
+        ok &= indexed;
+        const char *dbs[2] = {seq, par};
+        for (int r = 0; indexed && r < 2; r++) {
+            char venue[64];
+            snprintf(venue, sizeof(venue), "%d levels %s", levels, r ? "parallel" : "sequential");
+            if (failed) {
+                ok &= sb_dart_none(dbs[r], venue);
+                ok &= sb_expect(dbs[r], venue, "CALLS", "bin.main.K.n", "bin.main.K.helper",
+                                "unique_name");
+            } else {
+                ok &= sb_dart_proven(dbs[r], venue, "bin.main.K.n", "bin.main.K.helper");
+                ok &= sb_dart_answers(dbs[r]) == 1;
+            }
+            ok &= sb_expect(dbs[r], venue, "USAGE", "bin.main", "bin.main.Color.red", "*");
+            ok &= sb_expect(dbs[r], venue, "USAGE", "bin.main.pick", "bin.main.Color",
+                            failed ? NULL : "*");
+            ok &= sb_expect(dbs[r], venue, "USAGE", "bin.main.pick", "bin.main.Color.red",
+                            failed ? NULL : "*");
+            ok &=
+                sb_expect(dbs[r], venue, "USAGE", "bin.main", "bin.main.top", failed ? NULL : "*");
+        }
+        th_cleanup(tmp);
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* A record named after a receiver (`size` in `size.toString()`, a tear-off)
  * is no call of the method of that name. */
 TEST(site_bind_dart_receiver_named_has_no_answer) {
@@ -1678,6 +1758,7 @@ SUITE(site_bind_dart) {
     RUN_TEST(site_bind_dart_other_shapes_stay);
     RUN_TEST(site_bind_dart_locally_bound_has_no_answer);
     RUN_TEST(site_bind_dart_class_level_code_has_no_answer);
+    RUN_TEST(site_bind_dart_failed_walk_keeps_what_main_keeps);
     RUN_TEST(site_bind_dart_receiver_named_has_no_answer);
     RUN_TEST(site_bind_dart_parse_error_has_no_answer);
     RUN_TEST(site_bind_dart_incremental_equals_full);

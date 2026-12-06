@@ -1683,6 +1683,12 @@ bool cbm_py_namespace_facts_copy(CBMArena *arena, const CBMPyNamespaceFacts *sou
 #ifdef CBM_ENABLE_TEST_SEAMS
 void cbm_py_namespace_test_capture_fail_after(int successful_allocations);
 void cbm_py_namespace_test_copy_fail_after(int successful_allocations);
+/* Lexical tracking failures, on this thread: the next `successful_...`
+ * growths of a Dart walk's kept call sites, or re-entries of an existing
+ * lexical scope (a body taking its signature's scope), succeed and every one
+ * after them fails, until reset with -1 (the default: none fails). */
+void cbm_dart_test_call_site_fail_after(int successful_allocations);
+void cbm_extract_test_scope_reentry_fail_after(int successful_pushes);
 /* Work of building Go structs' embedded-type texts (field-list entries
  * visited plus spelling bytes): the growth test counts it at three sizes. */
 uint64_t cbm_extract_test_go_embedded_work(void);

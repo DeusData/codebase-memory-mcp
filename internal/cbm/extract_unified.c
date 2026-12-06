@@ -543,10 +543,26 @@ static bool push_lexical_scope(WalkState *state, uint8_t walk_kind, uint32_t dep
     return true;
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Re-entries of an existing lexical scope left before one fails; -1: none
+ * fails. */
+static CBM_TLS int scope_reentry_left = -1;
+void cbm_extract_test_scope_reentry_fail_after(int successful_pushes) {
+    scope_reentry_left = successful_pushes;
+}
+#endif
+
 static bool push_existing_lexical_scope(WalkState *state, uint8_t walk_kind, uint32_t depth,
                                         const char *qn, uint32_t lexical_scope_id, TSNode node) {
     CBMLexicalScope *scope = mutable_lexical_scope_by_id(state, lexical_scope_id);
-    if (!scope || !push_scope(state, walk_kind, depth, qn)) {
+    bool seam_fails = false;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    seam_fails = scope_reentry_left == 0;
+    if (scope_reentry_left > 0) {
+        scope_reentry_left--;
+    }
+#endif
+    if (!scope || seam_fails || !push_scope(state, walk_kind, depth, qn)) {
         state->lexical_binding_tracking_failed = true;
         return false;
     }
@@ -3016,16 +3032,36 @@ static uint16_t dart_class_fact(const CBMExtractCtx *ctx, WalkState *state) {
     return fact;
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Growths of the saved call sites left before one fails; -1: none fails. */
+static CBM_TLS int dart_call_site_alloc_left = -1;
+void cbm_dart_test_call_site_fail_after(int successful_allocations) {
+    dart_call_site_alloc_left = successful_allocations;
+}
+#endif
+
 /* Dart: keep a bare call for the end of the walk (CBMDartCallSite). A failed
- * allocation stops binding tracking, which the end of the walk reads as every
- * call bound: the flag can only cost an answer, never give a wrong one. */
+ * allocation stops binding tracking, and the end of the walk then leaves no
+ * class fact on any call of the file (dart_finalize_call_bindings), the call
+ * that could not be kept among them: a failure can only cost an answer, never
+ * give a wrong one. */
 static void dart_note_call_site(WalkState *state, int call_index, uint32_t position,
                                 const char *name) {
     if (state->dart_call_site_count == state->dart_call_site_capacity) {
         int capacity =
             state->dart_call_site_capacity ? state->dart_call_site_capacity * PAIR_LEN : CBM_SZ_64;
-        CBMDartCallSite *grown =
-            (CBMDartCallSite *)cbm_arena_alloc(state->arena, (size_t)capacity * sizeof(*grown));
+        CBMDartCallSite *grown = NULL;
+        bool seam_fails = false;
+#ifdef CBM_ENABLE_TEST_SEAMS
+        seam_fails = dart_call_site_alloc_left == 0;
+        if (dart_call_site_alloc_left > 0) {
+            dart_call_site_alloc_left--;
+        }
+#endif
+        if (!seam_fails) {
+            grown =
+                (CBMDartCallSite *)cbm_arena_alloc(state->arena, (size_t)capacity * sizeof(*grown));
+        }
         if (!grown) {
             state->lexical_binding_tracking_failed = true;
             return;
