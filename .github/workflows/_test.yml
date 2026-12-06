@@ -204,6 +204,11 @@ jobs:
 
       - name: Install ccache (macOS)
         if: startsWith(matrix.os, 'macos')
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: command -v ccache >/dev/null 2>&1 || brew install ccache
 
       # Verified compiler cache: CCACHE_COMPILERCHECK=content keys every entry
@@ -315,6 +320,14 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/internal/cbm/vendored/
+            !/tools/
+            !/graph-ui/
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -347,10 +360,19 @@ jobs:
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          filter: blob:none
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /*
+            !/internal/cbm/vendored/
+            !/tools/
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
+          cache: npm
+          cache-dependency-path: graph-ui/package-lock.json
 
       - name: CodeAtlasWeb leg (install, unit, style, promises, acceptance, build)
         env:
@@ -360,6 +382,9 @@ jobs:
           # the whole leg whenever NuGet is unreachable. Its own switch skips it
           # (the Nix flake sets the same).
           ONNXRUNTIME_NODE_INSTALL: skip
+          # Hosted Ubuntu runners intermittently advertise unreachable IPv6
+          # routes to registry.npmjs.org (ENETUNREACH); prefer IPv4 first.
+          NODE_OPTIONS: "--dns-result-order=ipv4first"
         run: scripts/ci/test-ui.sh
 
   # ThreadSanitizer data-race gate. The threaded production surfaces (watcher,
@@ -508,7 +533,18 @@ jobs:
       # runner drew the 23 bottle, and passed on the ones that drew 22). A
       # test verdict must be a function of the code, not of the image snapshot;
       # moving to a newer major is a deliberate one-line bump here.
+      - name: Homebrew bottle cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Caches/Homebrew
+          key: brew-lsan-llvm22-macos-arm64-v1
+
       - name: Install LSan-capable toolchain
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
         run: brew install llvm@22 ccache
 
       - name: Compiler cache (content-verified, restore)
@@ -566,7 +602,12 @@ jobs:
 
       - name: Install deps (macOS)
         if: runner.os == 'macOS'
-        run: brew install ccache
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
+          HOMEBREW_NO_ENV_HINTS: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+        run: command -v ccache >/dev/null 2>&1 || brew install ccache
 
       - name: Compiler cache (content-verified)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -761,6 +802,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: repo
+          sparse-checkout: scripts/ci
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
