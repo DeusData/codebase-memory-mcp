@@ -24927,6 +24927,50 @@ static bool pyn_edge(cbm_store_t *s, const char *project, const char *src_rel, c
     return found;
 }
 
+/* #2874: a constructor is a Method named like its class, so it competed with
+ * the class for a base-class name in another file, won the callable-first tie
+ * and was then refused as not a type: no INHERITS edge. `pad` fillers push the
+ * run over MIN_FILES_FOR_PARALLEL to cover the other resolver. */
+static int base_with_constructor_case(int pad) {
+    const char *names[] = {"cs/Base.cs", "cs/Der.cs"};
+    const char *contents[] = {
+        "namespace N.S { public class Base { public Base() { } } }\n",
+        "namespace N.S { public class Der : Base { } }\n",
+    };
+    ASSERT_EQ(setup_lang_repo(names, contents, 2), 0);
+    for (int i = 0; i < pad; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "pad/Filler%d.cs", i);
+        snprintf(body, sizeof(body), "namespace Pad { public class Filler%d { } }\n", i);
+        write_temp_file(g_lang_tmpdir, name, body);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/base_ctor.db", g_lang_tmpdir);
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    bool inherits = pyn_edge(s, project, "cs.Der.Der", "cs.Base.Base", "INHERITS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+    ASSERT_TRUE(inherits);
+    PASS();
+}
+
+TEST(pipeline_base_with_constructor_inherits_sequential_issue2874) {
+    return base_with_constructor_case(0);
+}
+TEST(pipeline_base_with_constructor_inherits_parallel_issue2874) {
+    return base_with_constructor_case(55);
+}
+
 /* The fixtures of the #1548 pipeline tests. */
 static const char pyn_web_py[] = "from flask import Flask\n"
                                  "\n"
@@ -40538,6 +40582,8 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_kotlin_project);
     RUN_TEST(pipeline_lua_anonymous_functions);
     RUN_TEST(pipeline_csharp_modern);
+    RUN_TEST(pipeline_base_with_constructor_inherits_sequential_issue2874);
+    RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
     RUN_TEST(pipeline_csharp_local_function_calls_keep_enclosing_method_issue2964);
     RUN_TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964);
     RUN_TEST(pipeline_csharp_extension_member_calls_keep_method_issue2964);
