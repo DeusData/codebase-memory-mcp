@@ -11,6 +11,8 @@
  *                                          resolved_calls entries
  */
 #include "py_lsp.h"
+#include "member_walk.h"
+#include "../../../src/foundation/mem_core.h"
 #include "../cbm.h"
 #include "../helpers.h"
 #include "../../../src/foundation/hash_table.h" /* module-scope suffix index (re-exports) */
@@ -42,6 +44,15 @@
 #include "lsp_work.h"
 
 #ifdef CBM_ENABLE_TEST_SEAMS
+/* Counted work of the base-binding rule and typing's spellings (one unit per
+ * fact, definition or import visited), for the growth tests. */
+_Atomic uint64_t cbm_py_base_binding_visits = 0;
+_Thread_local int cbm_py_base_visits_paused = 0;
+_Atomic uint64_t cbm_py_base_front_decided = 0;
+_Atomic uint64_t cbm_py_base_front_asked = 0;
+_Atomic uint64_t cbm_py_base_front_mismatches = 0;
+#endif
+#ifdef CBM_ENABLE_TEST_SEAMS
 _Atomic uint64_t cbm_py_submodule_probes = 0;
 _Atomic uint64_t cbm_py_submodule_probe_visits = 0;
 _Atomic uint64_t cbm_py_module_class_binds = 0;
@@ -56,6 +67,7 @@ void cbm_py_test_module_scratch_fail_after(int successful_allocations) {
 void cbm_py_test_module_prefix_fail_after(int successful_allocations) {
     py_module_prefix_allocations_left = successful_allocations;
 }
+_Atomic(cbm_py_walk_hit_hook_fn) cbm_py_walk_hit_hook = NULL;
 #endif
 
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -1693,13 +1705,153 @@ static int py_c3_linearize(PyLSPContext *ctx, const char *type_qn, const char **
     return n;
 }
 
+/* The shared member walk of one file: its orders on the C3 lineariser. */
+struct py_members {
+    CBMArena arena;
+    CBMMemberOrders orders;
+    CBMMemberWalker walker;
+};
+
+/* typing's Generic (1) or Protocol (2): only the canonical spellings the
+ * registrations give a base the file binds to typing's name
+ * (cbm_py_typing_spelling). Any other base is ordinary (0), held or not: a
+ * project class named Generic, in this file or another, is never dropped. */
+static uint8_t py_typing_kind(const char *base, bool seen) {
+    if (seen || !base) {
+        return 0;
+    }
+    return strcmp(base, "typing.Generic") == 0 ? 1 : strcmp(base, "typing.Protocol") == 0 ? 2 : 0;
+}
+
+/* Python's rewrite of a base list before C3 (typing's _GenericAlias.
+ * __mro_entries__, CPython 3.12): typing's Generic gives no base when (a) a
+ * later direct base linearises through typing's Generic or (b) typing's
+ * Protocol is among the direct bases; otherwise it stays (the last base,
+ * before a plain class, before a base the run does not hold). typing's is the
+ * binding, not the name: both registrations spell a base the file binds to
+ * typing's name as "typing.Generic" / "typing.Protocol"
+ * (cbm_py_typing_spelling), and only those spellings count. The mark of a
+ * class: it linearises through typing's Generic (a base is typing's Generic or
+ * Protocol, or a base's mark is set), set once when its linearisation is
+ * built, so the rule is linear in the direct bases with no rescan.
+ *
+ * Why (a) is exact for a class Python accepts: a later base that is a Generic
+ * subclass is accepted only subscripted (`Visitor[T]`), and typing then drops
+ * Generic. The extractor stores a base without its subscript, so the
+ * unsubscripted form (`class C(Generic[T], Visitor)`, a TypeError in CPython)
+ * is read the same way: a stated limit (pylsp_typing_generic_before_plain_
+ * generic_is_a_stated_limit); the exact rule needs the extractor's subscript
+ * flag. Two more TypeErrors are read as valid, with no graph effect since no
+ * such class runs: `class C(Generic[T], P)` with P an unsubscripted Protocol
+ * subclass, and `class C(Generic[T], D)` with `class D(A[int])`, where D is
+ * always written without a subscript, so not even a subscript flag would
+ * reject it (CPython 3.15.2). Before a builtin alias (`list[T]`, `collections.abc.Mapping[K, V]`)
+ * CPython keeps Generic, and so does this rule: such a base is not held, so it
+ * has no mark. Stated difference: before a typing alias of a class the run
+ * does not hold (`typing.Mapping[K, V]`, a library's generic class) CPython
+ * drops Generic and this rule keeps it; that moves only Generic itself, and no
+ * project member is looked up on it. A base in another file is not held by
+ * the per-file registry: it has no mark there and Generic stays, as before the
+ * filter; the cross-file registry holds it and decides. */
+uint8_t cbm_py_typing_base_filter(void *arg, const char *type_qn, const char *const *bases, int k,
+                                  const uint8_t *seen, const uint8_t *marks, uint8_t *keep) {
+    (void)arg;
+    (void)type_qn;
+    bool protocol = false;
+    uint8_t mark = 0;
+    for (int i = 0; i < k; i++) {
+        uint8_t kind = py_typing_kind(bases[i], seen[i] != 0);
+        protocol = protocol || kind == 2;
+        mark = mark || kind != 0 || marks[i];
+    }
+    bool later = false;
+    for (int i = k - 1; i >= 0; i--) {
+        if (py_typing_kind(bases[i], seen[i] != 0) == 1 && (later || protocol)) {
+            keep[i] = 0;
+        }
+        later = later || marks[i];
+    }
+    return mark;
+}
+
+static void py_members_begin(PyLSPContext *ctx) {
+    if (!ctx || ctx->members || !ctx->registry) {
+        return;
+    }
+    struct py_members *m =
+        (struct py_members *)cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(struct py_members));
+    if (!m) {
+        ctx->members_failed = true;
+        return;
+    }
+    cbm_arena_init(&m->arena);
+    cbm_member_orders_init(&m->orders, ctx->registry, cbm_lin_c3, &m->arena);
+    m->orders.base_filter = cbm_py_typing_base_filter;
+    cbm_member_walker_init(&m->walker, &m->orders);
+    ctx->members = m;
+}
+
+static void py_members_end(PyLSPContext *ctx) {
+    struct py_members *m = ctx ? (struct py_members *)ctx->members : NULL;
+    if (!m) {
+        return;
+    }
+    cbm_member_walker_free(&m->walker);
+    cbm_member_orders_free(&m->orders);
+    cbm_arena_destroy(&m->arena);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, m);
+    ctx->members = NULL;
+}
+
+/* One method lookup on the walk: FOUND gives the declaring function (possible
+ * hits too: Python draws what its lookup finds); `after` is super()'s class.
+ * "Proven" (CBMMemberHit.prefix_complete) for `self.m()` and `super().m()`
+ * holds for an instance of the enclosing class itself: a subclass with
+ * several bases can place another class in between (CPython 3.15.2: in
+ * SC(SA).m, super().m() runs SA.m for an SC, and SE.m for an SD(SC, SE)). */
+static const CBMRegisteredFunc *py_walk_method(PyLSPContext *ctx, const char *type_qn,
+                                               const char *member_name, const char *after) {
+    struct py_members *m = (struct py_members *)ctx->members;
+    CBMMemberQuery q;
+    memset(&q, 0, sizeof(q));
+    q.reg = ctx->registry;
+    q.lang = CBM_LANG_PYTHON;
+    q.type_qn = type_qn;
+    q.name = member_name;
+    q.member_kind = CBM_MW_MEMBER_METHOD;
+    q.overloads = CBM_MW_HIDE_BY_NAME;
+    q.after = after;
+    CBMMemberHit hit;
+    if (cbm_member_lookup(&m->walker, &q, &hit) != CBM_MW_FOUND) {
+        return NULL;
+    }
+#ifdef CBM_ENABLE_TEST_SEAMS
+    cbm_py_walk_hit_hook_fn hook = atomic_load(&cbm_py_walk_hit_hook);
+    if (hook) {
+        hook(type_qn, member_name, after, hit.owner_qn, hit.prefix_complete);
+    }
+#endif
+    return hit.func;
+}
+
+/* Whether the class has an order on the walk (false: no C3 order). */
+static bool py_walk_has_order(PyLSPContext *ctx, const char *class_qn) {
+    struct py_members *m = (struct py_members *)ctx->members;
+    const CBMMemberStep *steps = NULL;
+    int count = 0;
+    return m && class_qn && cbm_member_orders_get(&m->orders, class_qn, 0, &steps, &count);
+}
+
 /* Attribute lookup along the class's C3 order: the class itself, then each
- * class of its order that declares the member. A hierarchy without a C3 order
- * keeps the depth-first walk. */
+ * class of its order that declares the member. On the shared walk a hierarchy
+ * without a C3 order answers nothing (Python refuses such a class); without
+ * the walk it keeps the depth-first walk. */
 static const CBMRegisteredFunc *py_lookup_attribute(PyLSPContext *ctx, const char *type_qn,
                                                     const char *member_name) {
-    if (!ctx || !type_qn || !member_name)
+    if (!ctx || !type_qn || !member_name || ctx->members_failed)
         return NULL;
+    if (ctx->members)
+        return py_walk_method(ctx, type_qn, member_name, NULL);
     const CBMRegisteredFunc *f = cbm_registry_lookup_method(ctx->registry, type_qn, member_name);
     if (f)
         return f;
@@ -1724,6 +1876,16 @@ static const CBMRegisteredFunc *py_lookup_super_attribute(PyLSPContext *ctx, con
     *have_mro = false;
     if (!ctx || !class_qn || !member)
         return NULL;
+    if (ctx->members_failed) {
+        *have_mro = true; /* no base-by-base fallback either */
+        return NULL;
+    }
+    if (ctx->members) {
+        /* The walk: no base-by-base fallback either way. A class without a C3
+         * order fails closed, also for super(). */
+        *have_mro = true;
+        return py_walk_method(ctx, class_qn, member, class_qn);
+    }
     const char **mro = NULL;
     int n = py_c3_linearize(ctx, class_qn, &mro, 0);
     if (n < 0)
@@ -3519,6 +3681,9 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
                                                   is_init ? "lsp_super_init" : "lsp_super",
                                                   is_init ? 0.90f : 0.88f, call_node);
                             return;
+                        }
+                        if (ctx->members && !py_walk_has_order(ctx, ctx->enclosing_class_qn)) {
+                            return; /* no C3 order: super() fails closed, no base-by-base guess */
                         }
                         for (int i = 0; enclosing->embedded_types[i]; i++) {
                             // super().__init__() is a constructor delegation:
@@ -6091,9 +6256,1067 @@ static void py_lsp_process_tree(PyLSPContext *ctx, TSNode root) {
     }
 }
 
+/* ── the binding of a bare base name ──────────────────────────────
+ * A base expression runs when the class statement runs. At module level a
+ * bare base name is the binding in force at that statement: the last
+ * module-level binding of the name before it, in the module's ordered
+ * namespace facts. A class statement nested in a module-level class body
+ * reads the same module-level binding, as main does: a name the enclosing
+ * class body binds first (where CPython reads that one) is not seen. A class
+ * statement inside a function reads the module's bindings at call time (below);
+ * a class of the base's name defined in that function is not seen either. A class statement (with bases or
+ * decorators too) binds its class; an import binds its target; an
+ * assignment, a function, an explicit shadow or a `del` leaves no class. A
+ * star import before the statement, with no binding of the name after it,
+ * leaves the base without identity, and an unparsed module has none at all.
+ * A compound statement (if/try/for/while/with/match) or one the record does
+ * not model is no rebinding, like a call or a decorator: the facts do not say
+ * which names it binds, so a rebinding there is not seen (a stated limit,
+ * tested by pipeline_python_base_rebound_in_try_is_a_stated_limit; the exact
+ * rule needs those names in the facts), nor is a `global` rebinding inside a
+ * called function. A class in a function runs at call time: a name the module
+ * binds more than once (or behind a star import) has no identity. A class
+ * statement inside a compound statement is read at the places it can occupy
+ * (py_ix_unplaced). An import of a module-level `if TYPE_CHECKING:` block
+ * never runs and binds nothing. Only names the module also binds to a class
+ * of its own are decided: elsewhere main's spelling is kept. These decisions
+ * run on fresh extraction results; a stored surface holds their outcome in
+ * each class's bases (the surface codec version covers it). */
+
+/* A definition statement: `def`/`class`, proven or not, decorated or not. */
+static bool py_fact_is_def(const CBMPyNamespaceFact *f) {
+    return f->kind == CBM_PY_NS_OWN_DEF ||
+           (f->kind == CBM_PY_NS_SHADOW && (f->reason == CBM_PY_NS_REASON_DECORATED ||
+                                            f->reason == CBM_PY_NS_REASON_UNPROVEN_CLASS));
+}
+
+/* ── one index per file for the base-binding rule and typing's spellings ──
+ * Built once per file (cbm_py_base_index_new) in one pass over its facts,
+ * definitions and imports; every question after that is a hash lookup and a
+ * binary search, so a file of n classes costs O(n log n), not O(n^2). */
+
+typedef struct {
+    int *v;
+    int n;
+    int cap;
+} py_ix_ints_t;
+
+static void py_ix_push(CBMArena *a, py_ix_ints_t *s, int x) {
+    if (s->n == s->cap) {
+        int cap = s->cap ? s->cap * 2 : 4;
+        int *v = (int *)cbm_arena_alloc(a, (size_t)cap * sizeof(int));
+        if (!v) {
+            return;
+        }
+        if (s->n) {
+            memcpy(v, s->v, (size_t)s->n * sizeof(int));
+        }
+        s->v = v;
+        s->cap = cap;
+    }
+    s->v[s->n++] = x;
+}
+
+/* How many entries of the ascending s are below x. */
+static int py_ix_below(const py_ix_ints_t *s, int x) {
+    int lo = 0;
+    int hi = s ? s->n : 0;
+    while (lo < hi) {
+        CBM_PY_BASE_VISIT(1);
+        int mid = lo + (hi - lo) / 2;
+        if (s->v[mid] < x) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+typedef struct {
+    py_ix_ints_t at;      /* the ordinary rule's binding facts of the name, ascending */
+    py_ix_ints_t defs_at; /* definition facts binding the name, ascending */
+    bool class_any;       /* some fact binding the name is a class statement of the module */
+} py_ix_name_t;
+
+typedef struct {
+    const CBMDefinition **defs; /* module-level definitions of the name: by line, then file order */
+    int n;
+    int cap;
+} py_ix_mod_t;
+
+typedef struct {
+    int first_import;         /* index of the first import binding the local name */
+    uint8_t typing;           /* 1 Generic, 2 Protocol: the first such import of it */
+} py_ix_local_t;
+
+/* The import entries of one local name and target, in file order, and how
+ * many import facts of that name and target the file holds. */
+typedef struct {
+    py_ix_ints_t entries;
+    int facts;
+    bool any_checker; /* one of the entries is a TYPE_CHECKING import */
+} py_ix_queue_t;
+
+/* What an import fact is, by its own import entry. */
+enum {
+    PY_IX_IMPORT_RUNS = 0,    /* the interpreter runs it (or no entry is its own) */
+    PY_IX_IMPORT_CHECKER = 1, /* a TYPE_CHECKING import: it binds nothing */
+    PY_IX_IMPORT_UNSURE = 2   /* its entry is not known: it binds the name, no identity */
+};
+
+struct CBMPyBaseIndex {
+    CBMArena arena;
+    const CBMFileResult *r;
+    const char *module_qn;
+    size_t scope;
+    bool complete;
+    bool star_any;
+    uint8_t *is_class;        /* per fact: a class statement of this module */
+    py_ix_ints_t stars;       /* star imports and unparsed parts */
+    py_ix_ints_t compounds;   /* compound statements */
+    py_ix_ints_t rejected_at; /* import statements the facts reject (UNKNOWN, IMPORT) */
+    bool rejected;            /* the file holds one (see the pairing) */
+    CBMHashTable *names;      /* name -> py_ix_name_t */
+    CBMHashTable *mods;       /* name -> py_ix_mod_t */
+    CBMHashTable *funcs;      /* QN -> 1: a function or method (built on first need) */
+    bool funcs_built;
+    CBMHashTable *locals;     /* local name -> py_ix_local_t */
+    CBMHashTable *imports;    /* "local\x1ftarget" -> py_ix_queue_t */
+    uint8_t *import_kind;     /* per fact: PY_IX_IMPORT_* */
+    int *def_rank;            /* per definition: its index in its name's sorted list, -1 */
+    int *at_rank;             /* per fact: its index in its name's binding list, -1 */
+    /* The front (cbm_py_base_index_new): enough to answer most questions
+     * without the full index, which py_ix_full builds on the first question
+     * the front cannot answer. */
+    CBMHashTable *class_names; /* names of the class-like definition facts (a set) */
+    bool typing_import;      /* an import of typing's or typing_extensions' Generic / Protocol */
+    bool full_tried;          /* py_ix_full ran */
+    bool full;                /* and built the full index */
+    struct CBMPyBaseIndex *check; /* test seams: a full index for checking the front */
+};
+
+static py_ix_name_t *py_ix_name(CBMPyBaseIndex *ix, const char *name, bool create) {
+    py_ix_name_t *nm = (py_ix_name_t *)cbm_ht_get(ix->names, name);
+    if (nm || !create) {
+        return nm;
+    }
+    nm = (py_ix_name_t *)cbm_arena_alloc(&ix->arena, sizeof(*nm));
+    if (nm) {
+        memset(nm, 0, sizeof(*nm));
+        cbm_ht_set(ix->names, name, nm); /* a fact's name: it lives as long as the file result */
+    }
+    return nm;
+}
+
+static int py_ix_cmp_line(const void *a, const void *b) {
+    const CBMDefinition *x = *(const CBMDefinition *const *)a;
+    const CBMDefinition *y = *(const CBMDefinition *const *)b;
+    if (x->start_line != y->start_line) {
+        return x->start_line < y->start_line ? -1 : 1;
+    }
+    return x < y ? -1 : x > y; /* file order: the array order of r->defs */
+}
+
+static void py_ix_sort_mod(const char *key, void *val, void *ud) {
+    (void)key;
+    CBMPyBaseIndex *ix = (CBMPyBaseIndex *)ud;
+    py_ix_mod_t *m = (py_ix_mod_t *)val;
+    CBM_PY_BASE_VISIT(m->n);
+    qsort(m->defs, (size_t)m->n, sizeof(*m->defs), py_ix_cmp_line);
+    for (int j = 0; j < m->n; j++) {
+        ix->def_rank[m->defs[j] - ix->r->defs.items] = j;
+    }
+}
+
+/* The first len bytes of s as a key: in buf when they fit, else in a block of
+ * their own (py_ix_key_free releases it), so no name's length decides an
+ * answer. NULL only when that block cannot be had. */
+static char *py_ix_key(char *buf, size_t cap, const char *s, size_t len) {
+    char *k = len < cap ? buf : (char *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, len + 1);
+    if (k) {
+        memcpy(k, s, len);
+        k[len] = '\0';
+    }
+    return k;
+}
+
+static void py_ix_key_free(char *k, const char *buf) {
+    if (k != buf) {
+        cbm_free(CBM_MEM_CLASS_RESOLVE, k);
+    }
+}
+
+/* The module-level name of qualified name qn (module.name, no further dot):
+ * the tail of qn itself; NULL otherwise. */
+static const char *py_ix_module_name(const CBMPyBaseIndex *ix, const char *qn) {
+    if (!qn || strncmp(qn, ix->module_qn, ix->scope) != 0 || qn[ix->scope] != '.') {
+        return NULL;
+    }
+    const char *name = qn + ix->scope + 1;
+    return name[0] && !strchr(name, '.') ? name : NULL;
+}
+
+/* The key of an import fact: its local name and its target as the file's
+ * import list spells them (extract_imports.c): `from m import x [as y]` is
+ * "m.x", `from . import x` ".x", `from .m import x` ".m.x", `import a.b [as c]`
+ * "a.b", and `from m import *` is m, named by m's last part. In buf when it
+ * fits, else in a block of its own (py_ix_key_free); NULL without one. */
+static char *py_ix_fact_import_key(char *buf, size_t cap, const CBMPyNamespaceFact *f) {
+    const char *mod = f->module_name ? f->module_name : "";
+    const char *member = NULL;
+    const char *local = f->local_name;
+    size_t level = f->relative_level;
+    if (f->kind == CBM_PY_NS_IMPORT_NAME) {
+        member = f->member_name ? f->member_name : "";
+    } else if (f->kind == CBM_PY_NS_IMPORT_STAR) {
+        const char *dot = strrchr(mod, '.');
+        local = dot ? dot + 1 : mod;
+    } else {
+        level = 0;
+    }
+    if (!local) {
+        return NULL;
+    }
+    size_t ll = strlen(local);
+    size_t ml = strlen(mod);
+    size_t nl = member ? strlen(member) : 0;
+    size_t len = ll + 1 + level + ml + (member ? (ml ? 1 : 0) + nl : 0);
+    char *k = len < cap ? buf : (char *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, len + 1);
+    if (!k) {
+        return NULL;
+    }
+    char *p = k;
+    memcpy(p, local, ll);
+    p += ll;
+    *p++ = '\x1f';
+    memset(p, '.', level);
+    p += level;
+    memcpy(p, mod, ml);
+    p += ml;
+    if (member) {
+        if (ml) {
+            *p++ = '.';
+        }
+        memcpy(p, member, nl);
+        p += nl;
+    }
+    *p = '\0';
+    return k;
+}
+
+static bool py_ix_is_import_fact(const CBMPyNamespaceFact *f) {
+    return f->kind == CBM_PY_NS_IMPORT_NAME || f->kind == CBM_PY_NS_IMPORT_MODULE ||
+           f->kind == CBM_PY_NS_IMPORT_STAR;
+}
+
+/* `from __future__ import x`: a compiler directive the import list records as
+ * one entry of `__future__`, never as one per name. */
+static bool py_ix_is_future_import(const CBMPyNamespaceFact *f) {
+    return f->kind == CBM_PY_NS_IMPORT_NAME && f->relative_level == 0 && f->module_name &&
+           strcmp(f->module_name, "__future__") == 0;
+}
+
+/* The full index: every table the rule reads, in one pass over the file's
+ * facts, definitions and imports. False on a failed allocation. */
+static bool py_ix_build_full(CBMPyBaseIndex *ix) {
+    const CBMFileResult *r = ix->r;
+    const CBMPyNamespaceFacts *ns = &r->py_namespace;
+    /* Each table sized once for what it will hold, so building it never rehashes. */
+    int n_mods = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        n_mods += py_ix_module_name(ix, r->defs.items[i].qualified_name) != NULL;
+    }
+    ix->names = cbm_ht_create((uint32_t)ns->count);
+    ix->mods = cbm_ht_create((uint32_t)n_mods);
+    ix->locals = cbm_ht_create((uint32_t)r->imports.count);
+    ix->imports = cbm_ht_create((uint32_t)r->imports.count);
+    ix->import_kind = (uint8_t *)cbm_arena_alloc(&ix->arena, (size_t)ns->count + 1);
+    ix->is_class = (uint8_t *)cbm_arena_alloc(&ix->arena, (size_t)ns->count + 1);
+    ix->def_rank = (int *)cbm_arena_alloc(&ix->arena, (size_t)(r->defs.count + 1) * sizeof(int));
+    ix->at_rank = (int *)cbm_arena_alloc(&ix->arena, (size_t)(ns->count + 1) * sizeof(int));
+    py_ix_queue_t **fact_queue =
+        (py_ix_queue_t **)cbm_arena_alloc(&ix->arena, (size_t)(ns->count + 1) * sizeof(*fact_queue));
+    int *fact_rank = (int *)cbm_arena_alloc(&ix->arena, (size_t)(ns->count + 1) * sizeof(int));
+    if (!ix->names || !ix->mods || !ix->locals || !ix->imports || !ix->import_kind ||
+        !ix->is_class || !ix->def_rank || !ix->at_rank || !fact_queue || !fact_rank) {
+        return false;
+    }
+    for (int i = 0; i < r->defs.count; i++) {
+        ix->def_rank[i] = -1;
+    }
+    for (int i = 0; i < ns->count; i++) {
+        ix->at_rank[i] = -1;
+    }
+    /* Imports by local name, and by local name and target, in file order. */
+    for (int i = 0; i < r->imports.count; i++) {
+        CBM_PY_BASE_VISIT(1);
+        const CBMImport *imp = &r->imports.items[i];
+        if (!imp->local_name || !imp->module_path) {
+            continue;
+        }
+        char *qkey = cbm_arena_sprintf(&ix->arena, "%s\x1f%s", imp->local_name, imp->module_path);
+        py_ix_queue_t *q = qkey ? (py_ix_queue_t *)cbm_ht_get(ix->imports, qkey) : NULL;
+        if (qkey && !q) {
+            q = (py_ix_queue_t *)cbm_arena_alloc(&ix->arena, sizeof(*q));
+            if (q) {
+                memset(q, 0, sizeof(*q));
+                cbm_ht_set(ix->imports, qkey, q);
+            }
+        }
+        if (q) {
+            py_ix_push(&ix->arena, &q->entries, i);
+            q->any_checker = q->any_checker || imp->type_checking_only;
+        }
+        py_ix_local_t *lo = (py_ix_local_t *)cbm_ht_get(ix->locals, imp->local_name);
+        if (!lo) {
+            lo = (py_ix_local_t *)cbm_arena_alloc(&ix->arena, sizeof(*lo));
+            if (!lo) {
+                continue;
+            }
+            lo->first_import = i;
+            lo->typing = 0;
+            cbm_ht_set(ix->locals, imp->local_name, lo);
+        }
+        const char *p = imp->module_path;
+        size_t tl = strncmp(p, "typing_extensions.", 18) == 0 ? 18 : strncmp(p, "typing.", 7) == 0 ? 7 : 0;
+        if (!lo->typing && tl && strcmp(p + tl, "Generic") == 0) {
+            lo->typing = 1;
+        } else if (!lo->typing && tl && strcmp(p + tl, "Protocol") == 0) {
+            lo->typing = 2;
+        }
+    }
+    /* Module-level definitions by name (the functions are indexed on the
+     * first question about a class nested in one: py_ix_funcs). */
+    for (int i = 0; i < r->defs.count; i++) {
+        CBM_PY_BASE_VISIT(1);
+        const CBMDefinition *d = &r->defs.items[i];
+        const char *name = py_ix_module_name(ix, d->qualified_name);
+        if (name) {
+            py_ix_mod_t *m = (py_ix_mod_t *)cbm_ht_get(ix->mods, name);
+            if (!m) {
+                m = (py_ix_mod_t *)cbm_arena_alloc(&ix->arena, sizeof(*m));
+                if (!m) {
+                    continue;
+                }
+                memset(m, 0, sizeof(*m));
+                cbm_ht_set(ix->mods, name, m); /* the tail of the def's own QN */
+            }
+            if (m->n == m->cap) {
+                int cap = m->cap ? m->cap * 2 : 2;
+                const CBMDefinition **v =
+                    (const CBMDefinition **)cbm_arena_alloc(&ix->arena, (size_t)cap * sizeof(*v));
+                if (!v) {
+                    continue;
+                }
+                if (m->n) {
+                    memcpy(v, m->defs, (size_t)m->n * sizeof(*v));
+                }
+                m->defs = v;
+                m->cap = cap;
+            }
+            m->defs[m->n++] = d;
+        }
+    }
+    /* Each name's definitions by line (file order on a tie). */
+    cbm_ht_foreach(ix->mods, py_ix_sort_mod, ix);
+    /* Each import fact's own import entry, by position: the k-th import fact
+     * of a local name and target is the k-th import entry of them, both in
+     * file order (a TYPE_CHECKING import that repeats one the interpreter runs
+     * is still the TYPE_CHECKING one). The import list drops a TYPE_CHECKING
+     * import that an elif / else branch of its block imports again, and every
+     * import of the block when that branch holds a star import, while the
+     * facts keep them. So where a name and target has more import facts than
+     * entries, or no entry at all, the list dropped one of its imports, and
+     * where it has more entries than facts with a TYPE_CHECKING import among
+     * them, they cannot be paired either: which fact is which is not known,
+     * and each binds the name with no identity. A `from __future__` import
+     * keeps the run-time kind (no entry has its name).
+     * An import statement the facts reject (a non-ASCII identifier in it, or
+     * whitespace inside a dotted or relative path) is an UNKNOWN of reason
+     * IMPORT, while the list keeps its entries. The list does not say which
+     * entries are that statement's, and the others can pair with them by
+     * position, whatever the counts. So in a file with one, every import fact
+     * binds the name with no identity, and each rejected statement may rebind
+     * any name the list binds (py_ix_binding_before). */
+    for (int i = 0; i < ns->count; i++) {
+        CBM_PY_BASE_VISIT(1);
+        const CBMPyNamespaceFact *f = &ns->items[i];
+        fact_queue[i] = NULL;
+        ix->import_kind[i] = PY_IX_IMPORT_RUNS;
+        if (f->kind == CBM_PY_NS_UNKNOWN && f->reason == CBM_PY_NS_REASON_IMPORT) {
+            py_ix_push(&ix->arena, &ix->rejected_at, i);
+            ix->rejected = true;
+        }
+        if (!py_ix_is_import_fact(f)) {
+            continue;
+        }
+        char key_buf[256];
+        char *key = py_ix_fact_import_key(key_buf, sizeof(key_buf), f);
+        py_ix_queue_t *q = key ? (py_ix_queue_t *)cbm_ht_get(ix->imports, key) : NULL;
+        if (key) {
+            py_ix_key_free(key, key_buf);
+        }
+        if (q) {
+            fact_queue[i] = q;
+            fact_rank[i] = q->facts++;
+        }
+    }
+    for (int i = 0; i < ns->count; i++) {
+        const CBMPyNamespaceFact *f = &ns->items[i];
+        if (!py_ix_is_import_fact(f) || py_ix_is_future_import(f)) {
+            continue;
+        }
+        const py_ix_queue_t *q = fact_queue[i];
+        if (ix->rejected || !q || q->facts > q->entries.n ||
+            (q->facts < q->entries.n && q->any_checker)) {
+            ix->import_kind[i] = PY_IX_IMPORT_UNSURE;
+        } else if (r->imports.items[q->entries.v[fact_rank[i]]].type_checking_only) {
+            ix->import_kind[i] = PY_IX_IMPORT_CHECKER;
+        }
+    }
+    /* Facts: stars, compounds, each name's bindings and definition facts, and
+     * which statements are classes of the module. */
+    for (int i = 0; i < ns->count; i++) {
+        CBM_PY_BASE_VISIT(1);
+        const CBMPyNamespaceFact *f = &ns->items[i];
+        ix->is_class[i] = 0;
+        if (f->kind == CBM_PY_NS_IMPORT_STAR ||
+            (f->kind == CBM_PY_NS_UNKNOWN && f->reason == CBM_PY_NS_REASON_PARSE)) {
+            py_ix_push(&ix->arena, &ix->stars, i);
+            ix->star_any = ix->star_any || f->kind == CBM_PY_NS_IMPORT_STAR;
+            continue;
+        }
+        if (f->kind == CBM_PY_NS_UNKNOWN) {
+            if (f->reason == CBM_PY_NS_REASON_COMPOUND) {
+                py_ix_push(&ix->arena, &ix->compounds, i);
+            }
+            continue;
+        }
+        if (!f->local_name) {
+            continue;
+        }
+        py_ix_name_t *nm = py_ix_name(ix, f->local_name, true);
+        if (!nm) {
+            continue;
+        }
+        if (py_fact_is_def(f)) {
+            /* A class statement: OWN_DEF of a class, an unproven class, or a
+             * decorated definition matched by ordinal to the k-th module-level
+             * definition of that QN (both in source order). */
+            int k = nm->defs_at.n;
+            if (f->kind == CBM_PY_NS_OWN_DEF) {
+                ix->is_class[i] = f->def_kind == CBM_PY_NS_DEF_CLASS;
+            } else if (f->reason == CBM_PY_NS_REASON_UNPROVEN_CLASS) {
+                ix->is_class[i] = 1;
+            } else {
+                py_ix_mod_t *m = (py_ix_mod_t *)cbm_ht_get(ix->mods, f->local_name);
+                /* The definition of rank k: k definitions on earlier lines. */
+                bool rank_k = m && k < m->n && (k == 0 || m->defs[k - 1]->start_line <
+                                                               m->defs[k]->start_line);
+                ix->is_class[i] =
+                    rank_k && m->defs[k]->label && strcmp(m->defs[k]->label, "Class") == 0;
+            }
+            py_ix_push(&ix->arena, &nm->defs_at, i);
+        }
+        nm->class_any = nm->class_any || ix->is_class[i];
+        if (f->kind == CBM_PY_NS_ALL_SET || f->kind == CBM_PY_NS_ALL_APPEND ||
+            f->kind == CBM_PY_NS_ALL_UNKNOWN || f->kind == CBM_PY_NS_ALL_DELETE ||
+            ix->import_kind[i] == PY_IX_IMPORT_CHECKER) {
+            continue; /* no binding; a TYPE_CHECKING import never runs */
+        }
+        ix->at_rank[i] = nm->at.n;
+        py_ix_push(&ix->arena, &nm->at, i);
+    }
+    return true;
+}
+
+/* A class-like definition fact: a definition fact (py_fact_is_def) that is
+ * not a module-level function. These are the only facts the full build can
+ * mark as a class statement of the module (is_class): an OWN_DEF of a class,
+ * an unproven class, or a decorated definition matched to a Class. */
+static bool py_ix_class_like(const CBMPyNamespaceFact *f) {
+    return f->local_name && py_fact_is_def(f) &&
+           (f->kind != CBM_PY_NS_OWN_DEF || f->def_kind == CBM_PY_NS_DEF_CLASS);
+}
+
+/* Whether `name` is the name of a class-like definition fact (the front). */
+static bool py_ix_has_class_name(const CBMPyBaseIndex *ix, const char *name) {
+    CBM_PY_BASE_VISIT(1);
+    return ix->class_names && cbm_ht_get(ix->class_names, name) != NULL;
+}
+
+/* The front of a file's index: the names of its class-like definition facts
+ * (a set) and whether it imports typing's or typing_extensions' Generic or
+ * Protocol, in one pass over the facts and one over the imports. Two answers
+ * come from it alone, and each is the full index's answer:
+ * - The binding of a bare base name with no class-like definition fact: the
+ *   full index marks a fact as a class statement (is_class) only for a
+ *   class-like fact, so no fact of that name is one, its class_any is false,
+ *   and cbm_py_base_binding_ix answers CBM_PY_BASE_AS_BEFORE.
+ * - typing's spelling of a dotted base whose last part is neither Generic
+ *   nor Protocol, or of a bare name that is neither when the file imports
+ *   neither of them: the full index can only answer "typing.Generic" or
+ *   "typing.Protocol" for such a last part, or for a local name an import of
+ *   them binds (its typing mark), so it answers NULL.
+ * Every other question builds the full index (py_ix_full). Under test seams
+ * each answer of the front is also asked of a full index built for the check
+ * (py_ix_check_index), and a different answer is counted as a mismatch. */
+CBMPyBaseIndex *cbm_py_base_index_new(const CBMFileResult *r, const char *module_qn) {
+    if (!r || !module_qn) {
+        return NULL;
+    }
+    CBMPyBaseIndex *ix = (CBMPyBaseIndex *)cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*ix));
+    if (!ix) {
+        return NULL;
+    }
+    /* Most files need a few hundred bytes: no 64 KB opening block per file. */
+    cbm_arena_init_lazy(&ix->arena, 4096);
+    ix->r = r;
+    ix->module_qn = module_qn;
+    ix->scope = cbm_fqn_symbol_scope_len(module_qn);
+    const CBMPyNamespaceFacts *ns = &r->py_namespace;
+    ix->complete = ns->status == CBM_PY_NS_COMPLETE;
+    int n = 0;
+    for (int i = 0; i < ns->count; i++) {
+        CBM_PY_BASE_VISIT(1);
+        n += py_ix_class_like(&ns->items[i]);
+    }
+    if (n > 0) {
+        ix->class_names = cbm_ht_create((uint32_t)n);
+        if (!ix->class_names) {
+            cbm_py_base_index_free(ix);
+            return NULL;
+        }
+        for (int i = 0; i < ns->count; i++) {
+            if (py_ix_class_like(&ns->items[i])) {
+                cbm_ht_set(ix->class_names, ns->items[i].local_name, (void *)1);
+            }
+        }
+    }
+    for (int i = 0; i < r->imports.count && !ix->typing_import; i++) {
+        CBM_PY_BASE_VISIT(1);
+        const CBMImport *imp = &r->imports.items[i];
+        if (!imp->local_name || !imp->module_path) {
+            continue;
+        }
+        const char *p = imp->module_path;
+        size_t tl = strncmp(p, "typing_extensions.", 18) == 0 ? 18 : strncmp(p, "typing.", 7) == 0 ? 7 : 0;
+        ix->typing_import = tl && (strcmp(p + tl, "Generic") == 0 || strcmp(p + tl, "Protocol") == 0);
+    }
+    return ix;
+}
+
+/* The full index, built on the first question the front cannot answer; NULL
+ * when its build failed (the questions then answer as without an index). */
+static const CBMPyBaseIndex *py_ix_full(const CBMPyBaseIndex *cix) {
+    CBMPyBaseIndex *ix = (CBMPyBaseIndex *)cix; /* the index owns this lazily built part */
+    if (!ix->full_tried) {
+        ix->full_tried = true;
+        ix->full = py_ix_build_full(ix);
+    }
+    return ix->full ? ix : NULL;
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* A full index of the same file for checking the front's answers, kept apart
+ * from the index itself so that the check builds nothing the rule then reads
+ * (and its work is not counted); NULL when it cannot be built. */
+static const CBMPyBaseIndex *py_ix_check_index(const CBMPyBaseIndex *cix) {
+    CBMPyBaseIndex *ix = (CBMPyBaseIndex *)cix;
+    if (!ix->check) {
+        ix->check = cbm_py_base_index_new(ix->r, ix->module_qn);
+    }
+    return ix->check ? py_ix_full(ix->check) : NULL;
+}
+#endif
+
+void cbm_py_base_index_free(CBMPyBaseIndex *ix) {
+    if (!ix) {
+        return;
+    }
+    cbm_py_base_index_free(ix->check);
+    cbm_ht_free(ix->names);
+    cbm_ht_free(ix->mods);
+    cbm_ht_free(ix->funcs);
+    cbm_ht_free(ix->locals);
+    cbm_ht_free(ix->imports);
+    cbm_ht_free(ix->class_names);
+    cbm_arena_destroy(&ix->arena);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, ix);
+}
+
+/* The file's functions and methods by QN, built on the first question about
+ * a class nested in a definition; NULL when it cannot be built. */
+static const CBMHashTable *py_ix_funcs(const CBMPyBaseIndex *cix) {
+    CBMPyBaseIndex *ix = (CBMPyBaseIndex *)cix; /* the index owns this lazily built part */
+    if (!ix->funcs_built) {
+        ix->funcs_built = true;
+        ix->funcs = cbm_ht_create(0);
+        for (int i = 0; ix->funcs && i < ix->r->defs.count; i++) {
+            CBM_PY_BASE_VISIT(1);
+            const CBMDefinition *d = &ix->r->defs.items[i];
+            if (d->qualified_name && d->label &&
+                (strcmp(d->label, "Function") == 0 || strcmp(d->label, "Method") == 0)) {
+                cbm_ht_set(ix->funcs, d->qualified_name, (void *)1);
+            }
+        }
+    }
+    return ix->funcs;
+}
+
+/* The ordinary rule over facts [0, end): the name's last module-level binding
+ * (*at, -1 when none is in force) and how many there are (*bindings). False
+ * when a star import after the last binding, an unparsed module, or a
+ * rejected import statement after the last binding of a name the import list
+ * binds leaves the name without identity. A compound statement or one the
+ * record does not model (an attribute or tuple assignment) is no rebinding it
+ * can see, like a call or a decorator: the facts do not say which names it
+ * binds (a stated limit, as is a `global` rebinding inside a called
+ * function). An import of a module-level `if TYPE_CHECKING:` block never runs
+ * and binds nothing. */
+static bool py_ix_binding_before(const CBMPyBaseIndex *ix, int end, const char *bname, int *at,
+                                 int *bindings) {
+    const py_ix_name_t *nm = (const py_ix_name_t *)cbm_ht_get(ix->names, bname);
+    const CBMPyNamespaceFacts *ns = &ix->r->py_namespace;
+    int k = 0;
+    if (nm && end >= 0 && end < ns->count && ix->at_rank[end] >= 0 &&
+        ns->items[end].local_name && strcmp(ns->items[end].local_name, bname) == 0) {
+        k = ix->at_rank[end]; /* the statement binds the name itself: its rank */
+    } else if (nm) {
+        k = py_ix_below(&nm->at, end);
+    }
+    *bindings = k;
+    *at = k > 0 ? nm->at.v[k - 1] : -1;
+    int s = py_ix_below(&ix->stars, end);
+    if (s > 0 && ix->stars.v[s - 1] > *at)
+        return false; /* a star after the last binding */
+    /* A rejected import statement may bind any name the import list binds:
+     * after that name's last binding, it leaves the name without identity. */
+    int u = ix->rejected && cbm_ht_get(ix->locals, bname) ? py_ix_below(&ix->rejected_at, end) : 0;
+    return !(u > 0 && ix->rejected_at.v[u - 1] > *at);
+}
+
+/* The fact position of the module-level statement defining `d` or its
+ * outermost enclosing definition; -1 when the facts cannot say. *top_name is
+ * that definition's name; *in_function whether a function or method encloses
+ * `d` (a class statement there runs at call time). */
+static int py_ix_def_fact_pos(const CBMPyBaseIndex *ix, const CBMDefinition *d, const char **top_name,
+                              bool *in_function) {
+    const char *qn = d->qualified_name;
+    *in_function = false;
+    if (strncmp(qn, ix->module_qn, ix->scope) != 0 || qn[ix->scope] != '.')
+        return -1;
+    const char *top = qn + ix->scope + 1;
+    const char *dot = strchr(top, '.');
+    char key_buf[256];
+    char *name =
+        dot ? py_ix_key(key_buf, sizeof(key_buf), top, (size_t)(dot - top)) : (char *)top;
+    if (!name)
+        return -1;
+    const py_ix_mod_t *m = (const py_ix_mod_t *)cbm_ht_get(ix->mods, name);
+    if (dot)
+        py_ix_key_free(name, key_buf);
+    if (!m || m->n == 0)
+        return -1;
+    /* The outermost definition: the last module-level one of that name that
+     * starts at or before d (the later in file order on a tie). A module-level
+     * d knows its own place in that list. */
+    int lo = 0;
+    long di = d - ix->r->defs.items;
+    if (!dot && di >= 0 && di < ix->r->defs.count && ix->def_rank[di] >= 0) {
+        lo = ix->def_rank[di] + 1;
+        while (lo < m->n && m->defs[lo]->start_line == d->start_line) {
+            CBM_PY_BASE_VISIT(1);
+            lo++;
+        }
+    } else {
+        int hi = m->n;
+        while (lo < hi) {
+            CBM_PY_BASE_VISIT(1);
+            int mid = lo + (hi - lo) / 2;
+            if (m->defs[mid]->start_line <= d->start_line) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+    }
+    if (lo == 0)
+        return -1;
+    const CBMDefinition *outer = m->defs[lo - 1];
+    /* Its ordinal: the definitions of that QN on earlier lines. */
+    int ordinal = lo - 1;
+    while (ordinal > 0 && m->defs[ordinal - 1]->start_line == outer->start_line) {
+        CBM_PY_BASE_VISIT(1);
+        ordinal--;
+    }
+    /* A class statement inside a function or method body runs at call time. */
+    const CBMHashTable *funcs = dot ? py_ix_funcs(ix) : NULL;
+    char *buf = funcs ? (char *)cbm_alloc(CBM_MEM_CLASS_RESOLVE, strlen(qn) + 1) : NULL;
+    if (buf) {
+        for (const char *p = dot; *p == '.' && !*in_function; p = strchr(p + 1, '.')) {
+            CBM_PY_BASE_VISIT(1);
+            size_t pl = (size_t)(p - qn);
+            memcpy(buf, qn, pl);
+            buf[pl] = '\0';
+            *in_function = cbm_ht_get(funcs, buf) != NULL;
+            if (!strchr(p + 1, '.'))
+                break;
+        }
+        cbm_free(CBM_MEM_CLASS_RESOLVE, buf);
+    }
+    *top_name = outer->name;
+    const py_ix_name_t *nm =
+        outer->name ? (const py_ix_name_t *)cbm_ht_get(ix->names, outer->name) : NULL;
+    return nm && ordinal < nm->defs_at.n ? nm->defs_at.v[ordinal] : -1;
+}
+
+/* What binding fact `at` gives a base: the module's own class, an import's
+ * target, or no class identity (a function, a module, a value, an import whose
+ * own entry is not known). */
+static CBMPyBaseBinding py_ix_binding_kind(const CBMPyBaseIndex *ix, int at,
+                                           const CBMPyNamespaceFact **import) {
+    const CBMPyNamespaceFact *f = &ix->r->py_namespace.items[at];
+    if (ix->is_class[at])
+        return CBM_PY_BASE_OWN_CLASS;
+    if (f->kind == CBM_PY_NS_IMPORT_NAME && f->member_name &&
+        ix->import_kind[at] == PY_IX_IMPORT_RUNS) {
+        *import = f;
+        return CBM_PY_BASE_IMPORT;
+    }
+    return CBM_PY_BASE_NONE;
+}
+
+/* The first entry of the ascending s above x (-1: none), and the last one at
+ * or below x (-1: none). */
+static int py_ix_first_above(const py_ix_ints_t *s, int x) {
+    int k = py_ix_below(s, x + 1);
+    return k < s->n ? s->v[k] : -1;
+}
+
+static int py_ix_last_at_or_below(const py_ix_ints_t *s, int x) {
+    int k = py_ix_below(s, x + 1);
+    return k > 0 ? s->v[k - 1] : -1;
+}
+
+/* Python's builtin names: dir(builtins) of CPython 3.15.2 (`python3.15 -I`,
+ * so with the names the site module adds, as a normal run has them), 163
+ * names, sorted (strcmp order), for a binary search. */
+static const char *const py_ix_builtins[] = {
+    "ArithmeticError", "AssertionError", "AttributeError", "BaseException", "BaseExceptionGroup",
+    "BlockingIOError", "BrokenPipeError", "BufferError", "BytesWarning", "ChildProcessError",
+    "ConnectionAbortedError", "ConnectionError", "ConnectionRefusedError", "ConnectionResetError",
+    "DeprecationWarning", "EOFError", "Ellipsis", "EncodingWarning", "EnvironmentError",
+    "Exception", "ExceptionGroup", "False", "FileExistsError", "FileNotFoundError",
+    "FloatingPointError", "FutureWarning", "GeneratorExit", "IOError", "ImportCycleError",
+    "ImportError", "ImportWarning", "IndentationError", "IndexError", "InterruptedError",
+    "IsADirectoryError", "KeyError", "KeyboardInterrupt", "LookupError", "MemoryError",
+    "ModuleNotFoundError", "NameError", "None", "NotADirectoryError", "NotImplemented",
+    "NotImplementedError", "OSError", "OverflowError", "PendingDeprecationWarning",
+    "PermissionError", "ProcessLookupError", "PythonFinalizationError", "RecursionError",
+    "ReferenceError", "ResourceWarning", "RuntimeError", "RuntimeWarning", "StopAsyncIteration",
+    "StopIteration", "SyntaxError", "SyntaxWarning", "SystemError", "SystemExit", "TabError",
+    "TimeoutError", "True", "TypeError", "UnboundLocalError", "UnicodeDecodeError",
+    "UnicodeEncodeError", "UnicodeError", "UnicodeTranslateError", "UnicodeWarning", "UserWarning",
+    "ValueError", "Warning", "ZeroDivisionError", "_IncompleteInputError", "__build_class__",
+    "__debug__", "__doc__", "__import__", "__lazy_import__", "__loader__", "__name__",
+    "__package__", "__spec__", "abs", "aiter", "all", "anext", "any", "ascii", "bin", "bool",
+    "breakpoint", "bytearray", "bytes", "callable", "chr", "classmethod", "compile", "complex",
+    "copyright", "credits", "delattr", "dict", "dir", "divmod", "enumerate", "eval", "exec",
+    "exit", "filter", "float", "format", "frozendict", "frozenset", "getattr", "globals",
+    "hasattr", "hash", "help", "hex", "id", "input", "int", "isinstance", "issubclass", "iter",
+    "len", "license", "list", "locals", "map", "max", "memoryview", "min", "next", "object", "oct",
+    "open", "ord", "pow", "print", "property", "quit", "range", "repr", "reversed", "round",
+    "sentinel", "set", "setattr", "slice", "sorted", "staticmethod", "str", "sum", "super",
+    "tuple", "type", "vars", "zip",
+};
+
+static int py_ix_cmp_builtin(const void *key, const void *item) {
+    return strcmp((const char *)key, *(const char *const *)item);
+}
+
+static bool py_ix_is_builtin(const char *name) {
+    return bsearch(name, py_ix_builtins, sizeof(py_ix_builtins) / sizeof(py_ix_builtins[0]),
+                   sizeof(py_ix_builtins[0]), py_ix_cmp_builtin) != NULL;
+}
+
+/* A class statement the record cannot place: one inside a module-level if /
+ * try / with / for / while / match, which the facts hold as a single unknown
+ * statement without the names it binds (or a module-level one whose ordinal
+ * an earlier same-named definition inside such a statement shifts). The
+ * statement sits at one of the places it can occupy: a compound statement's
+ * fact, or a module-level definition fact of its own name. The ordinary rule
+ * is read at each of them; when they all give the same binding, that is the
+ * base, and when they differ, it has no identity. A place before the name's
+ * first module-level binding has nothing of that name in force (the class
+ * cannot sit there: CPython raises NameError) and is left out, unless the
+ * name is a builtin: then the builtin is in force there, a binding of its
+ * own, and the places differ. Since the binding in force only moves
+ * forward with the position, they agree exactly when the first and the last
+ * place after the name's first binding see the same one. A definition of the
+ * base's name inside a compound statement, which the facts do not list, also
+ * leaves it without identity. An import or assignment of the name inside a
+ * compound statement is not seen (a stated limit: the facts would need the
+ * names such a statement binds). Because the base rests on that assumption,
+ * an answer found through such a class beyond the class itself would be only
+ * possible; the walk reports it as for a module-level class, proven where it
+ * proves it (a stated limit too). */
+static CBMPyBaseBinding py_ix_unplaced(const CBMPyBaseIndex *ix, const char *top, bool in_function,
+                                       const char *bname, const CBMPyNamespaceFact **import) {
+    const CBMPyNamespaceFacts *ns = &ix->r->py_namespace;
+    const py_ix_name_t *nb = (const py_ix_name_t *)cbm_ht_get(ix->names, bname);
+    const py_ix_mod_t *mb = (const py_ix_mod_t *)cbm_ht_get(ix->mods, bname);
+    if ((nb ? nb->defs_at.n : 0) != (mb ? mb->n : 0))
+        return CBM_PY_BASE_NONE; /* a definition of the name inside a compound */
+    int at = -1;
+    int bindings = 0;
+    if (in_function) {
+        /* Call time: one binding, nothing unordered. */
+        if (!py_ix_binding_before(ix, ns->count, bname, &at, &bindings) || bindings != 1 || at < 0)
+            return CBM_PY_BASE_NONE;
+        return py_ix_binding_kind(ix, at, import);
+    }
+    if (!nb || nb->at.n == 0)
+        return CBM_PY_BASE_NONE;
+    int b0 = nb->at.v[0];
+    const py_ix_name_t *nt = top ? (const py_ix_name_t *)cbm_ht_get(ix->names, top) : NULL;
+    static const py_ix_ints_t none = {NULL, 0, 0};
+    const py_ix_ints_t *own = nt ? &nt->defs_at : &none;
+    /* A place before every binding of the name: unknown behind a star. */
+    int early = py_ix_last_at_or_below(&ix->compounds, b0);
+    int early2 = py_ix_last_at_or_below(own, b0);
+    early = early2 > early ? early2 : early;
+    if (early >= 0 && py_ix_below(&ix->stars, early) > 0)
+        return CBM_PY_BASE_NONE;
+    if (early >= 0 && py_ix_is_builtin(bname))
+        return CBM_PY_BASE_NONE; /* the builtin is in force at that place */
+    int first = py_ix_first_above(&ix->compounds, b0);
+    int first2 = py_ix_first_above(own, b0);
+    first = first < 0 ? first2 : (first2 >= 0 && first2 < first ? first2 : first);
+    if (first < 0)
+        return CBM_PY_BASE_NONE; /* nothing of that name in force at any place */
+    int last = ix->compounds.n ? ix->compounds.v[ix->compounds.n - 1] : -1;
+    int last2 = own->n ? own->v[own->n - 1] : -1;
+    last = last2 > last ? last2 : last;
+    int at_first = -1;
+    int at_last = -1;
+    if (!py_ix_binding_before(ix, first, bname, &at_first, &bindings) ||
+        !py_ix_binding_before(ix, last, bname, &at_last, &bindings) || at_first != at_last)
+        return CBM_PY_BASE_NONE; /* the places disagree, or a star is after the binding */
+    return py_ix_binding_kind(ix, at_first, import);
+}
+
+/* The full index's answer to a question that passed the early checks. */
+static CBMPyBaseBinding py_ix_binding_full(const CBMPyBaseIndex *ix, const CBMDefinition *d,
+                                           const char *bname, const CBMPyNamespaceFact **import) {
+    const py_ix_name_t *nb = (const py_ix_name_t *)cbm_ht_get(ix->names, bname);
+    if (!nb || !nb->class_any)
+        return CBM_PY_BASE_AS_BEFORE; /* the module has no class of that name */
+    const char *top = NULL;
+    bool in_function = false;
+    int pos = py_ix_def_fact_pos(ix, d, &top, &in_function);
+    if (pos < 0)
+        return py_ix_unplaced(ix, top, in_function, bname, import);
+    int bound_at = -1;
+    int bindings = 0;
+    bool known = py_ix_binding_before(ix, in_function ? ix->r->py_namespace.count : pos, bname,
+                                      &bound_at, &bindings);
+    if (in_function && (bindings != 1 || !known))
+        return CBM_PY_BASE_NONE; /* call time: one binding, nothing unordered */
+    if (!known || bound_at < 0)
+        return CBM_PY_BASE_NONE;
+    return py_ix_binding_kind(ix, bound_at, import);
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* A front answer (CBM_PY_BASE_AS_BEFORE) asked again of the check's full index. */
+static void py_ix_check_binding(const CBMPyBaseIndex *ix, const CBMDefinition *d,
+                                const char *bname) {
+    atomic_fetch_add_explicit(&cbm_py_base_front_decided, 1, memory_order_relaxed);
+    cbm_py_base_visits_paused++;
+    const CBMPyBaseIndex *check = py_ix_check_index(ix);
+    const CBMPyNamespaceFact *imp = NULL;
+    CBMPyBaseBinding b = check ? py_ix_binding_full(check, d, bname, &imp) : CBM_PY_BASE_AS_BEFORE;
+    cbm_py_base_visits_paused--;
+    if (b != CBM_PY_BASE_AS_BEFORE) {
+        atomic_fetch_add_explicit(&cbm_py_base_front_mismatches, 1, memory_order_relaxed);
+        fprintf(stderr, "py base front: binding of %s in %s: front AS_BEFORE, index %d\n", bname,
+                ix->module_qn, (int)b);
+    }
+}
+#endif
+
+CBMPyBaseBinding cbm_py_base_binding_ix(const CBMPyBaseIndex *ix, const CBMDefinition *d,
+                                        const char *bname, const CBMPyNamespaceFact **import) {
+    *import = NULL;
+    if (!ix || !ix->complete || !d || !d->qualified_name || !bname || strchr(bname, '.'))
+        return CBM_PY_BASE_AS_BEFORE; /* no ordered facts, or a dotted base */
+    if (!py_ix_has_class_name(ix, bname)) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+        py_ix_check_binding(ix, d, bname);
+#endif
+        return CBM_PY_BASE_AS_BEFORE; /* the front: no class-like fact of that name */
+    }
+#ifdef CBM_ENABLE_TEST_SEAMS
+    atomic_fetch_add_explicit(&cbm_py_base_front_asked, 1, memory_order_relaxed);
+#endif
+    const CBMPyBaseIndex *full = py_ix_full(ix);
+    return full ? py_ix_binding_full(full, d, bname, import) : CBM_PY_BASE_AS_BEFORE;
+}
+
+CBMPyBaseBinding cbm_py_base_binding(const CBMFileResult *r, const CBMDefinition *d,
+                                     const char *module_qn, const char *bname,
+                                     const CBMPyNamespaceFact **import) {
+    *import = NULL;
+    CBMPyBaseIndex *ix = cbm_py_base_index_new(r, module_qn);
+    if (!ix)
+        return CBM_PY_BASE_AS_BEFORE;
+    CBMPyBaseBinding b = cbm_py_base_binding_ix(ix, d, bname, import);
+    cbm_py_base_index_free(ix);
+    return b;
+}
+
+/* Whether typing's spelling of `spelling` can be other than NULL (the front):
+ * a dotted base only through a last part Generic or Protocol, a bare name only
+ * as Generic or Protocol themselves or when the file imports one of them. */
+static bool py_ix_typing_possible(const CBMPyBaseIndex *ix, const char *spelling) {
+    const char *dot = strrchr(spelling, '.');
+    const char *last = dot ? dot + 1 : spelling;
+    bool named = strcmp(last, "Generic") == 0 || strcmp(last, "Protocol") == 0;
+    return dot ? named : named || ix->typing_import;
+}
+
+/* The full index's spelling (non-empty `spelling`). */
+static const char *py_ix_typing_full(const CBMPyBaseIndex *ix, const char *spelling) {
+    const char *dot = strrchr(spelling, '.');
+    if (dot) {
+        size_t head_len = (size_t)(dot - spelling);
+        if (memchr(spelling, '.', head_len)) {
+            return NULL; /* a.b.Generic: no import of typing binds that head */
+        }
+        char head_buf[256];
+        char *head = py_ix_key(head_buf, sizeof(head_buf), spelling, head_len);
+        const py_ix_local_t *lo =
+            head ? (const py_ix_local_t *)cbm_ht_get(ix->locals, head) : NULL;
+        if (head) {
+            py_ix_key_free(head, head_buf);
+        }
+        if (!lo) {
+            return NULL;
+        }
+        const char *mod = ix->r->imports.items[lo->first_import].module_path;
+        if (strcmp(mod, "typing") != 0 && strcmp(mod, "typing_extensions") != 0) {
+            return NULL;
+        }
+        return strcmp(dot + 1, "Generic") == 0    ? "typing.Generic"
+               : strcmp(dot + 1, "Protocol") == 0 ? "typing.Protocol"
+                                                  : NULL;
+    }
+    /* The module defines a class or function of that name: an ordinary base. */
+    if (cbm_ht_get(ix->mods, spelling)) {
+        return NULL;
+    }
+    const py_ix_local_t *lo = (const py_ix_local_t *)cbm_ht_get(ix->locals, spelling);
+    if (lo) {
+        return lo->typing == 1 ? "typing.Generic" : lo->typing == 2 ? "typing.Protocol" : NULL;
+    }
+    if (strcmp(spelling, "Generic") != 0 && strcmp(spelling, "Protocol") != 0) {
+        return NULL;
+    }
+    /* No binding at all: only on complete facts without a star import. */
+    if (!ix->complete || ix->star_any) {
+        return NULL;
+    }
+    return strcmp(spelling, "Generic") == 0 ? "typing.Generic" : "typing.Protocol";
+}
+
+const char *cbm_py_typing_spelling_ix(const CBMPyBaseIndex *ix, const char *spelling) {
+    if (!ix || !spelling || !spelling[0]) {
+        return NULL;
+    }
+    if (!py_ix_typing_possible(ix, spelling)) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+        /* A front answer (NULL) asked again of the check's full index. */
+        atomic_fetch_add_explicit(&cbm_py_base_front_decided, 1, memory_order_relaxed);
+        cbm_py_base_visits_paused++;
+        const CBMPyBaseIndex *check = py_ix_check_index(ix);
+        const char *s = check ? py_ix_typing_full(check, spelling) : NULL;
+        cbm_py_base_visits_paused--;
+        if (s) {
+            atomic_fetch_add_explicit(&cbm_py_base_front_mismatches, 1, memory_order_relaxed);
+            fprintf(stderr, "py base front: typing of %s in %s: front NULL, index %s\n", spelling,
+                    ix->module_qn, s);
+        }
+#endif
+        return NULL; /* the front: no spelling of typing's */
+    }
+#ifdef CBM_ENABLE_TEST_SEAMS
+    atomic_fetch_add_explicit(&cbm_py_base_front_asked, 1, memory_order_relaxed);
+#endif
+    const CBMPyBaseIndex *full = py_ix_full(ix);
+    return full ? py_ix_typing_full(full, spelling) : NULL;
+}
+
+const char *cbm_py_typing_spelling(const CBMFileResult *r, const char *module_qn,
+                                   const char *spelling) {
+    if (!r || !module_qn || !spelling || !spelling[0]) {
+        return NULL;
+    }
+    CBMPyBaseIndex *ix = cbm_py_base_index_new(r, module_qn);
+    const char *s = cbm_py_typing_spelling_ix(ix, spelling);
+    cbm_py_base_index_free(ix);
+    return s;
+}
+
+int cbm_py_base_index_module_defs(const CBMPyBaseIndex *ix, const char *name,
+                                  const CBMDefinition *const **out) {
+    const CBMPyBaseIndex *full = ix && name ? py_ix_full(ix) : NULL;
+    const py_ix_mod_t *m = full ? (const py_ix_mod_t *)cbm_ht_get(full->mods, name) : NULL;
+    *out = m ? m->defs : NULL;
+    return m ? m->n : 0;
+}
+
+const char *cbm_py_base_index_module_qn(const CBMPyBaseIndex *ix) {
+    return ix ? ix->module_qn : NULL;
+}
+
+
+/* The per-file registration's spelling of a bare base `bname` of `d`:
+ * module_qn.bname where the rule keeps it, an import's target, or the bare
+ * name (no registered type: an unknown supertype). */
+static const char *py_base_spelling(CBMArena *arena, const CBMPyBaseIndex *ix,
+                                    const CBMDefinition *d, const char *module_qn,
+                                    const char *bname) {
+    const CBMPyNamespaceFact *bound = NULL;
+    CBMPyBaseBinding b = cbm_py_base_binding_ix(ix, d, bname, &bound);
+    if (b == CBM_PY_BASE_AS_BEFORE || b == CBM_PY_BASE_OWN_CLASS)
+        return cbm_arena_sprintf(arena, "%s.%s", module_qn, bname);
+    if (b == CBM_PY_BASE_IMPORT) {
+        const char *mod = bound->module_name ? bound->module_name : "";
+        if (bound->relative_level > 0) {
+            /* `from .x import B`: relative to this module's package. */
+            size_t keep = strlen(module_qn);
+            for (uint32_t l = 0; l < bound->relative_level && keep > 0; l++) {
+                while (keep > 0 && module_qn[keep - 1] != '.')
+                    keep--;
+                if (keep > 0)
+                    keep--;
+            }
+            return mod[0] ? cbm_arena_sprintf(arena, "%.*s.%s.%s", (int)keep, module_qn, mod,
+                                              bound->member_name)
+                          : cbm_arena_sprintf(arena, "%.*s.%s", (int)keep, module_qn,
+                                              bound->member_name);
+        }
+        return mod[0] ? cbm_arena_sprintf(arena, "%s.%s", mod, bound->member_name)
+                      : bound->member_name;
+    }
+    return bname; /* a function, a module, a value: no class identity */
+}
+
 /* Register one definition into the registry. Returns true if recognized. */
 static bool py_register_def(CBMArena *arena, CBMTypeRegistry *reg, CBMDefinition *d,
-                            const char *module_qn) {
+                            const char *module_qn, const CBMPyBaseIndex *ix) {
     if (!d || !d->qualified_name || !d->name || !d->label)
         return false;
 
@@ -6164,10 +7387,14 @@ static bool py_register_def(CBMArena *arena, CBMTypeRegistry *reg, CBMDefinition
                                     }
                                 }
                                 if (n < cap) {
+                                    /* typing's Generic / Protocol by the file's binding:
+                                     * the one spelling the base filter counts. */
+                                    const char *typ = cbm_py_typing_spelling_ix(ix, bname);
                                     embedded[n++] =
-                                        strchr(bname, '.')
+                                        typ ? typ
+                                        : strchr(bname, '.')
                                             ? bname
-                                            : cbm_arena_sprintf(arena, "%s.%s", module_qn, bname);
+                                            : py_base_spelling(arena, ix, d, module_qn, bname);
                                 }
                             }
                         }
@@ -6275,9 +7502,11 @@ void cbm_run_py_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
 
     // Register the file's own definitions so calls inside this file can
     // resolve via the registry.
+    CBMPyBaseIndex *base_ix = cbm_py_base_index_new(result, module_qn);
     for (int i = 0; i < result->defs.count; i++) {
-        py_register_def(arena, &reg, &result->defs.items[i], module_qn);
+        py_register_def(arena, &reg, &result->defs.items[i], module_qn, base_ix);
     }
+    cbm_py_base_index_free(base_ix);
 
     /* Hash-index the registry before the walk (#1527). Unfinalized, every
      * lookup scanned the stdlib plus all of this file's definitions, which
@@ -6304,7 +7533,9 @@ void cbm_run_py_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     }
 
     py_memo_test_stage(&ctx, "raw");
+    py_members_begin(&ctx);
     py_lsp_process_file(&ctx, root);
+    py_members_end(&ctx);
     if (ctx.eval_failure)
         cbm_py_lsp_record_failure(result, ctx.eval_failure);
     cbm_arena_destroy(&idx_arena);
@@ -7045,7 +8276,9 @@ CBMLSPStatus cbm_run_py_lsp_cross_status(CBMArena *arena, const char *source, in
         }
     }
     py_memo_test_stage(&ctx, "cross");
+    py_members_begin(&ctx);
     py_lsp_process_file(&ctx, root);
+    py_members_end(&ctx);
 cross_cleanup:
     cbm_arena_destroy(&idx_arena);
 
@@ -7142,7 +8375,9 @@ CBMLSPStatus cbm_run_py_lsp_cross_with_registry_status(
         }
     }
     py_memo_test_stage(&ctx, "cross");
+    py_members_begin(&ctx);
     py_lsp_process_file(&ctx, root);
+    py_members_end(&ctx);
 prebuilt_cleanup:
     if (owns_tree && tree)
         ts_tree_delete(tree);
