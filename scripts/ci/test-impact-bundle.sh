@@ -12,7 +12,10 @@
 #          Download the bundle of SHA into DIR (created). Needs GH_TOKEN with
 #          actions:read; $GH overrides the gh command, $GITHUB_REPOSITORY the
 #          repository (OWNER/NAME).
-# Exit: 0 = fetched and verified · 3 = no admissible bundle for SHA ·
+#        scripts/ci/test-impact-bundle.sh --fetch-engine SHA DIR
+#          Download the main-built selection engine binary for SHA into DIR and
+#          verify its commit and SHA-256 against the producer's engine.json.
+# Exit: 0 = fetched and verified · 3 = no admissible artifact for SHA ·
 #       1 = the tooling broke · 2 = usage error.
 set -euo pipefail
 
@@ -20,9 +23,19 @@ GH="${GH:-gh}"
 REPO="${GITHUB_REPOSITORY:-DeusData/codebase-memory-mcp}"
 WORKFLOW="test-impact-artifact.yml"
 
-usage() { sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; }
 
-[ $# -eq 3 ] && [ "$1" = "--fetch" ] || { usage >&2; exit 2; }
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+    usage
+    exit 0
+fi
+
+[ $# -eq 3 ] || { usage >&2; exit 2; }
+MODE="$1"
+case "$MODE" in
+    --fetch | --fetch-engine) ;;
+    *) usage >&2; exit 2 ;;
+esac
 SHA="$2"
 DIR="$3"
 case "$SHA" in
@@ -45,6 +58,37 @@ if [ -z "$run" ]; then
     exit 3
 fi
 mkdir -p "$DIR"
+if [ "$MODE" = "--fetch-engine" ]; then
+    if ! "$GH" run download "$run" --repo "$REPO" --name "test-impact-engine-$SHA" --dir "$DIR"; then
+        echo "test-impact-bundle: run $run has no artifact test-impact-engine-$SHA" >&2
+        exit 3
+    fi
+    if ! python3 - "$DIR/engine.json" "$DIR/codebase-memory-mcp" "$SHA" <<'PY'
+import hashlib, json, os, sys
+meta_path, bin_path, want_sha = sys.argv[1], sys.argv[2], sys.argv[3]
+if not os.path.isfile(meta_path) or not os.path.isfile(bin_path):
+    sys.exit(1)
+meta = json.load(open(meta_path, encoding="utf-8"))
+if meta.get("commit") != want_sha:
+    sys.exit(1)
+want_digest = meta.get("sha256", "")
+if not isinstance(want_digest, str) or len(want_digest) != 64:
+    sys.exit(1)
+h = hashlib.sha256()
+with open(bin_path, "rb") as f:
+    for chunk in iter(lambda: f.read(1 << 20), b""):
+        h.update(chunk)
+sys.exit(0 if h.hexdigest() == want_digest else 1)
+PY
+    then
+        rm -f "$DIR/codebase-memory-mcp"
+        echo "test-impact-bundle: engine metadata or SHA-256 verification failed for $SHA" >&2
+        exit 3
+    fi
+    chmod +x "$DIR/codebase-memory-mcp"
+    echo "test-impact-bundle: run $run, verified engine of $SHA in $DIR"
+    exit 0
+fi
 if ! "$GH" run download "$run" --repo "$REPO" --name "test-impact-$SHA" --dir "$DIR"; then
     echo "test-impact-bundle: run $run has no artifact test-impact-$SHA" >&2
     exit 3
