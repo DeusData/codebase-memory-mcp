@@ -31,8 +31,21 @@ TARGETS = (
     "windows-amd64",
     "windows-arm64",
 )
-VARIANTS = ("unstripped", "debug-stripped", "stripped")
+VARIANTS = ("unstripped", "debug-stripped", "locals-stripped", "stripped")
 FIELD_KEY = {variant: variant.replace("-", "_") for variant in VARIANTS}
+# `strip -x` (local symbols removed) is a conventional form on Mach-O only.
+MACHO_ONLY_VARIANTS = frozenset({"locals-stripped"})
+ORDER = ("stripped", "locals-stripped", "debug-stripped", "unstripped")
+EVIDENCE_SUFFIXES = ("sha256", "scan_path", "classification", "analysis_id", "virustotal_url")
+
+
+def target_variants(target: str) -> tuple[str, ...]:
+    if target.startswith("darwin-"):
+        return VARIANTS
+    return tuple(variant for variant in VARIANTS if variant not in MACHO_ONLY_VARIANTS)
+
+
+CANDIDATE_COUNT = sum(len(target_variants(target)) for target in TARGETS)
 SELECTION_FIELDS = (
     "target",
     "selected_variant",
@@ -50,6 +63,11 @@ SELECTION_FIELDS = (
     "debug_stripped_classification",
     "debug_stripped_analysis_id",
     "debug_stripped_virustotal_url",
+    "locals_stripped_sha256",
+    "locals_stripped_scan_path",
+    "locals_stripped_classification",
+    "locals_stripped_analysis_id",
+    "locals_stripped_virustotal_url",
     "stripped_sha256",
     "stripped_scan_path",
     "stripped_classification",
@@ -122,7 +140,7 @@ def load_selection(
     if "\x00" in text or "\r" in text:
         raise ContractError("release selection contains forbidden control bytes")
     lines = text.splitlines()
-    if not lines or lines[0] != "# cbm-release-selection-v1":
+    if not lines or lines[0] != "# cbm-release-selection-v2":
         raise ContractError("release selection marker is missing")
     metadata: dict[str, str] = {}
     cursor = 1
@@ -141,9 +159,7 @@ def load_selection(
         raise ContractError(
             f"release selection policy is {metadata['policy']!r}; required {require_policy!r}"
         )
-    if metadata["targets"] != str(len(TARGETS)) or metadata["candidates"] != str(
-        len(TARGETS) * len(VARIANTS)
-    ):
+    if metadata["targets"] != str(len(TARGETS)) or metadata["candidates"] != str(CANDIDATE_COUNT):
         raise ContractError("release selection metadata does not bind the canonical matrix")
     reader = csv.DictReader(lines[cursor:], delimiter="\t")
     if tuple(reader.fieldnames or ()) != SELECTION_FIELDS:
@@ -169,8 +185,17 @@ def load_selection(
     for row in rows:
         target = row["target"]
         binary = "codebase-memory-mcp.exe" if target.startswith("windows-") else "codebase-memory-mcp"
+        variants = target_variants(target)
+        # A form the product does not have must carry no evidence at all.
+        if any(
+            row[f"{FIELD_KEY[variant]}_{suffix}"]
+            for variant in VARIANTS
+            if variant not in variants
+            for suffix in EVIDENCE_SUFFIXES
+        ):
+            raise ContractError(f"release selection has evidence for a form {target} does not have")
         classifications = {
-            variant: row[f"{FIELD_KEY[variant]}_classification"] for variant in VARIANTS
+            variant: row[f"{FIELD_KEY[variant]}_classification"] for variant in variants
         }
         if metadata["policy"] == "virustotal-v3":
             if any(
@@ -180,7 +205,7 @@ def load_selection(
                 raise ContractError(f"release selection contains a hard classification: {target}")
             # Policy cbm-vt-candidate-selection-v2: at most one isolated
             # candidate per release, and only beside fully clean siblings.
-            isolated = [v for v in VARIANTS if classifications[v] == "isolated"]
+            isolated = [v for v in variants if classifications[v] == "isolated"]
             if isolated:
                 isolated_seen.extend(f"{target}/{v}" for v in isolated)
                 if len(isolated_seen) > 1:
@@ -188,12 +213,12 @@ def load_selection(
                         f"release selection has more than one isolated candidate: {isolated_seen}"
                     )
                 if any(
-                    classifications[v] != "clean" for v in VARIANTS if v not in isolated
+                    classifications[v] != "clean" for v in variants if v not in isolated
                 ):
                     raise ContractError(
                         f"release selection has an isolated candidate beside a flagged sibling: {target}"
                     )
-            for variant in VARIANTS:
+            for variant in variants:
                 sha256 = row[f"{FIELD_KEY[variant]}_sha256"]
                 analysis_id = row[f"{FIELD_KEY[variant]}_analysis_id"]
                 expected_url = f"https://www.virustotal.com/gui/file/{sha256}/detection"
@@ -208,7 +233,7 @@ def load_selection(
             # first, first CLEAN one wins, and only if every candidate drew the
             # tolerated verdict do we ship the smallest flagged one. An
             # isolated candidate is never clean, so it is never the one shipped.
-            order = ("stripped", "debug-stripped", "unstripped")
+            order = tuple(variant for variant in ORDER if variant in variants)
             clean = [v for v in order if classifications[v] == "clean"]
             if clean:
                 expected_variant = clean[0]
