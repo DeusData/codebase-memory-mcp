@@ -91,6 +91,7 @@ typedef struct {
     TSNode prev_callee_expr;
     TSNode prev_callee_leaf;
     bool prev_inside_import;
+    bool prev_dart_in_member_body;
     int prev_loop_depth;
     int prev_branch_depth;
     /* #1912: py_param_stack height on entry. Pop unwinds back to it, so a
@@ -124,7 +125,47 @@ typedef struct {
     uint32_t active_start;
     uint32_t active_end;
     const char *name;
+    /* What the binding hides: a plain read of its name, and the name of a
+     * member access. Both for every language but Dart, whose member accesses
+     * are hidden only by the bindings that hid them before its local names
+     * were bound (record_lexical_binding). */
+    bool hides_reads;
+    bool hides_members;
 } CBMLexicalBinding;
+
+/* Dart: a bare call as the walk met it, for the end of the walk to set its
+ * locally-bound flag once every binding is known: the call's index in the
+ * file's calls, the lexical scope and byte position of its name. */
+typedef struct {
+    int call_index;
+    uint32_t scope_id;
+    uint32_t position;
+    const char *name;
+} CBMDartCallSite;
+
+/* Dart: a class-like definition of the file by QN (the definition pass ran
+ * before the walk), for the enclosing-class fact of each call. */
+typedef struct {
+    const char *qn;
+    int index;
+} CBMDartClassDef;
+
+/* A split signature whose body has not come yet: its scope and its bytes. */
+typedef struct {
+    uint32_t scope_id;
+    uint32_t start_byte;
+    uint32_t end_byte;
+    const char *qn;
+} CBMPendingSplit;
+
+/* How many pending split signatures nested ones may set aside. For Dart the
+ * compiler accepts it is one at most: only a constructor's initialiser list
+ * holds code inside a signature, and each local function there has taken its
+ * body before the next one starts. More are set aside only in source the
+ * compiler rejects and the indexer still reads: a parameter's default value
+ * holding a closure with a local function, whose own default holds the next.
+ * A deeper nesting fails closed (lexical_binding_tracking_failed). */
+#define CBM_SPLIT_STACK_MAX 16
 
 typedef enum {
     CBM_PYTHON_DIRECTIVE_GLOBAL = 1,
@@ -161,6 +202,11 @@ typedef struct {
     bool inside_import;                 // within an import_node_types subtree
     int loop_depth;                     // count of enclosing loop scopes (for bottleneck metrics)
     int branch_depth;                   // count of enclosing branch scopes
+    /* Dart: the walk is inside a member's body (the body after a
+     * method_signature), where the parameters and locals around a call are
+     * modelled; class-level code (a field initialiser, a constructor's
+     * initialiser list, a parameter's default) is not. Saved per frame. */
+    bool dart_in_member_body;
 
     CBMArena *arena;
     CBMWalkScope *scopes;
@@ -177,6 +223,10 @@ typedef struct {
     uint32_t split_signature_start_byte;
     uint32_t split_signature_end_byte;
     const char *split_function_qn;
+    /* Pending split signatures that a nested one started inside of, each
+     * pending again once the nested function's body has taken its own. */
+    CBMPendingSplit split_stack[CBM_SPLIT_STACK_MAX];
+    int split_stack_count;
     uint32_t flat_function_scope_id;
     uint32_t flat_anchor_start_byte;
     uint32_t flat_anchor_end_byte;
@@ -190,6 +240,17 @@ typedef struct {
     int lexical_binding_count;
     int usage_start_index;
     bool lexical_binding_tracking_failed;
+    /* Dart: the bare calls of this walk (CBMDartCallSite), and the file's
+     * class-like definitions sorted by QN with the last QN looked up and its
+     * fact (CBMCall.enclosing_class), built at the first call in a class. */
+    CBMDartCallSite *dart_call_sites;
+    int dart_call_site_count;
+    int dart_call_site_capacity;
+    CBMDartClassDef *dart_class_defs;
+    int dart_class_def_count;
+    bool dart_class_defs_built;
+    const char *dart_last_class_qn;
+    uint16_t dart_last_class_fact;
     CBMPythonDirective *python_directives;
     CBMPythonDirective inline_python_directives[INLINE_PYTHON_DIRECTIVES];
     int python_directive_capacity;

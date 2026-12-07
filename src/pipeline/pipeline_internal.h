@@ -1897,8 +1897,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      extraction (extract_calls.c), so their CALLS edges are present. An
  *      index built before omitted those call sites, so it rebuilds once on
  *      upgrade.
+ *  24: Dart: a mixin's members are Methods of the mixin (extract_defs.c,
+ *      extract_unified.c); local names and a member's parameters bind their
+ *      scope (extract_usages.c, extract_unified.c); and a bare call in a
+ *      member's body to the one Method of its name that the enclosing
+ *      class-like declaration declares is proven to that method, strategy
+ *      import_scope (site_bind.c). An index built before holds the name
+ *      chain's edges for those calls and usages of locals as references, so
+ *      it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 23 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 24 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

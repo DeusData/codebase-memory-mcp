@@ -31,6 +31,14 @@
  * QREF event ending where the usage ends), read as written. Calls of a row
  * language are not answered yet (Protobuf has none).
  *
+ * Dart calls: one step of the language's lexical lookup, read from the
+ * calling file's own facts. A bare call that no local binding hides, inside
+ * a class-like declaration with a definition that declares a Method of the
+ * callee's name, is proven to that Method (strategy `import_scope`, a name
+ * bound by the language's scope rules). Every other Dart call has no
+ * answer, and so has every call of a file with a parse error and every call
+ * record without the enclosing-class fact.
+ *
  * The run's scope (cbm_site_scope_t) is built once after IMPORTS, on one
  * thread, before any resolver starts, and is read only afterwards. Each
  * resolver thread brings its own memo (cbm_site_memo_t, created on its first
@@ -68,6 +76,7 @@ typedef struct cbm_site_memo cbm_site_memo_t;
 void cbm_pipeline_site_memo_free(cbm_site_memo_t *m);
 
 typedef struct sb_pending sb_pending_t;
+typedef struct sb_dart_method sb_dart_method_t;
 
 /* One file's state, on the resolver's stack between begin and end. */
 typedef struct {
@@ -86,6 +95,12 @@ typedef struct {
     int proven;
     int possible;
     int absent;
+    /* Dart: the file's Method definitions by class and name, made when a
+     * call first needs them and freed by the end step. State 0: not made,
+     * 1: made, -1: could not be made (no Dart call of the file is answered). */
+    sb_dart_method_t *dart_methods;
+    int dart_method_count;
+    int dart_methods_state;
 } cbm_site_file_t;
 
 /* Build the run's scope from every discovered file of a row language: its
@@ -143,6 +158,11 @@ void cbm_pipeline_site_bind_end(cbm_site_file_t *sf, cbm_gbuf_t *edges);
  * them. Set only while no index runs. */
 void cbm_pipeline_site_bind_test_mark(const char *name, const char *target_qn,
                                       cbm_site_verdict_t verdict);
+
+/* The Dart answers' work since the last reset: one unit for each Method
+ * definition taken into a file's table, one for each call looked up in it. */
+void cbm_pipeline_site_bind_test_dart_steps_reset(void);
+uint64_t cbm_pipeline_site_bind_test_dart_steps(void);
 #endif
 
 #endif /* CBM_SITE_BIND_H */
