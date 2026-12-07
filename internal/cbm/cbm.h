@@ -1789,13 +1789,32 @@ const char *cbm_route_canon_path(const char *in, char *out, size_t out_sz);
 // Single-pass unified extraction (replaces the 7 calls above except defs+imports).
 void cbm_extract_unified(CBMExtractCtx *ctx);
 
-/* Scope facts (extract_scope.c): result->scope for a language with a scope
- * row, after its definitions and imports; nothing for any other language. */
-void cbm_extract_scope(CBMExtractCtx *ctx);
 /* True for a language with a scope row. */
 bool cbm_extract_scope_has_row(CBMLanguage lang);
 /* Nodes visited and index probes of every scope walk so far (growth tests). */
 uint64_t cbm_extract_scope_nodes_visited(void);
+
+/* Scope facts (extract_scope.c): result->scope for a language with a scope
+ * row, nothing for any other language. The scope walk of one file runs in
+ * steps, so that another walk's cursor can carry it (cbm.c: the unified
+ * walk's). Begin after the file's definitions and imports, which it reads
+ * then: NULL for a language without a row, and when memory ran out. A step
+ * takes one node at its cursor depth, in depth-first order, and answers
+ * whether the scope walk descends into it; below a node it does not descend
+ * into, steps do nothing. The walk on its own goes from a cursor's node to the
+ * end of the cursor's tree. End after the last step on every path. All but
+ * the step accept NULL. */
+typedef struct CBMScopeWalk CBMScopeWalk;
+CBMScopeWalk *cbm_scope_begin(CBMExtractCtx *ctx);
+bool cbm_scope_step(CBMScopeWalk *w, TSNode n, uint32_t depth);
+void cbm_scope_walk_rest(CBMScopeWalk *w, TSTreeCursor *cur, uint32_t depth);
+void cbm_scope_walk_tree(CBMScopeWalk *w);
+void cbm_scope_end(CBMScopeWalk *w);
+/* Steps the scope walk took on its own, on this thread (tests read the route). */
+uint64_t cbm_extract_scope_solo_steps(void);
+/* The unified walk with the file's scope walk stepping on its cursor (one
+ * traversal for both); NULL: the unified walk alone. */
+void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope);
 
 // K8s / Kustomize semantic extractor (called when language is CBM_LANG_K8S or CBM_LANG_KUSTOMIZE).
 void cbm_extract_k8s(CBMExtractCtx *ctx);
