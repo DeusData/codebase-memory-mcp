@@ -2857,7 +2857,9 @@ static int go_nethttp_client_case(int pad) {
         "func fetch() { http.Get(\"http://payments:8080/v1/fetch\") }\n"
         "func create() { http.Post(\"http://payments:8080/v1/create\", \"text/plain\", nil) }\n"
         "func probe() { h.Head(\"http://payments:8080/v1/probe\") }\n"
-        "func shared() { http.DefaultClient.Get(\"http://payments:8080/v1/shared\") }\n");
+        "func shared() { http.DefaultClient.Get(\"http://payments:8080/v1/shared\") }\n"
+        /* The usual shape in real code: only the path is a literal. */
+        "func joined(base string) { http.Get(base + \"/x\") }\n");
     /* Control: the same spelling on a project package is not a request. */
     write_temp_file(tmp, "local/http/http.go", "package http\n\nfunc Get(url string) {}\n");
     write_temp_file(tmp, "other/other.go",
@@ -2886,6 +2888,14 @@ static int go_nethttp_client_case(int pad) {
     int head = http_calls_to_route(s, project, "probe", "__route__HEAD__");
     int shared = http_calls_to_route(s, project, "shared", "__route__GET__");
     int own = http_calls_to_route(s, project, "own", "__route__");
+    int joined = http_calls_to_route(s, project, "joined", "__route__GET__/x");
+    /* A route registration is a CALLS edge to the Route, named by its path. */
+    int joined_registration = named_edge_count(s, project, "CALLS", "joined", "/x");
+    /* No client call is bound to the project's `Get`; the control still is. */
+    int fetch_to_get = named_edge_count(s, project, "CALLS", "fetch", "Get");
+    int shared_to_get = named_edge_count(s, project, "CALLS", "shared", "Get");
+    int joined_to_get = named_edge_count(s, project, "CALLS", "joined", "Get");
+    int own_to_get = named_edge_count(s, project, "CALLS", "own", "Get");
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -2895,6 +2905,12 @@ static int go_nethttp_client_case(int pad) {
     ASSERT_EQ(head, 1);
     ASSERT_EQ(shared, 1);
     ASSERT_EQ(own, 0);
+    ASSERT_EQ(joined, 1);
+    ASSERT_EQ(joined_registration, 0);
+    ASSERT_EQ(fetch_to_get, 0);
+    ASSERT_EQ(shared_to_get, 0);
+    ASSERT_EQ(joined_to_get, 0);
+    ASSERT_EQ(own_to_get, 1);
     PASS();
 }
 

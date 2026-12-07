@@ -915,7 +915,7 @@ void cbm_pipeline_external_import_index_free(cbm_external_import_index_t *index)
  * IMPORTS edge materialized, or a relative path), a name bound by two
  * different imports, a Python callee rebound as a parameter, and every call
  * the route-suffix and global-fetch fallbacks already own are left alone.
- * Python, JS/TS and Go's net/http (absolute URLs only) today; a language
+ * Python, JS/TS and Go's net/http (a URL or a path literal) today; a language
  * plugs in with its binding rule in pass_calls.c. Both call resolvers call
  * this, so they cannot diverge. */
 cbm_svc_kind_t cbm_pipeline_external_import_service(cbm_external_import_index_t *index,

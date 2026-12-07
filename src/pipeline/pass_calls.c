@@ -551,9 +551,10 @@ cbm_svc_kind_t cbm_pipeline_external_import_service(cbm_external_import_index_t 
     if (!index || !gbuf || !spelled || spelled_sz == 0 || !callee || !callee[0] || !u || !u[0] ||
         !pc_external_import_lang(lang) || call->requires_lsp_resolution ||
         (lang == CBM_LANG_PYTHON && call->callee_is_locally_bound) ||
-        /* Go's `.Get` / `.Post` are route verbs too; there only an absolute
-         * URL, which no route registration takes, is read as a request. */
-        (lang == CBM_LANG_GO ? strstr(u, "://") == NULL
+        /* Go's `.Get` / `.Post` are route verbs too, but a call bound to
+         * net/http is a request, with an absolute URL or with the path left of
+         * `base + "/x"`: net/http registers routes with Handle / HandleFunc. */
+        (lang == CBM_LANG_GO ? u[0] != '/' && strstr(u, "://") == NULL
                              : cbm_service_pattern_route_method(callee) != NULL) ||
         cbm_service_pattern_is_global_fetch(callee)) {
         return CBM_SVC_NONE;
