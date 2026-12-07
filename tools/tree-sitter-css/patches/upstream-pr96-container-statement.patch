@@ -1,0 +1,140 @@
+diff --git a/grammar.js b/grammar.js
+index 4e7a49d..8b7fc39 100644
+--- a/grammar.js
++++ b/grammar.js
+@@ -41,6 +41,7 @@ export default grammar({
+       $.keyframes_statement,
+       $.supports_statement,
+       $.scope_statement,
++      $.container_statement,
+       $.at_rule,
+     ),
+ 
+@@ -112,6 +113,13 @@ export default grammar({
+       $.block,
+     ),
+ 
++    container_statement: $ => seq(
++      '@container',
++      optional(alias($.identifier, $.container_name)),
++      $._query,
++      $.block,
++    ),
++
+     postcss_statement: $ => prec(-1, seq(
+       $.at_keyword,
+       repeat(choice($._value, $.important_value)),
+@@ -150,6 +158,7 @@ export default grammar({
+       $.keyframes_statement,
+       $.supports_statement,
+       $.scope_statement,
++      $.container_statement,
+       $.postcss_statement,
+       $.at_rule,
+     ),
+@@ -329,6 +338,7 @@ export default grammar({
+       $.binary_query,
+       $.unary_query,
+       $.selector_query,
++      $.style_query,
+       $.parenthesized_query,
+     ),
+ 
+@@ -364,6 +374,16 @@ export default grammar({
+       ')',
+     ),
+ 
++    style_query: $ => seq(
++      'style',
++      '(',
++      choice(
++        seq(alias($.identifier, $.feature_name), ':', repeat1($._value)),
++        $._query,
++      ),
++      ')',
++    ),
++
+     // Property Values
+ 
+     _value: $ => prec(-1, choice(
+diff --git a/test/corpus/statements.txt b/test/corpus/statements.txt
+index 3c0a908..38c19fe 100644
+--- a/test/corpus/statements.txt
++++ b/test/corpus/statements.txt
+@@ -186,6 +186,76 @@ Scope statements
+         (block
+           (declaration (property_name) (integer_value (unit)) (plain_value) (plain_value)))))))
+ 
++==============================
++Container statements
++==============================
++
++@container (min-width: 400px) {
++  .inner { display: flex; }
++}
++@container card (min-width: 700px) {
++  .inner { display: grid; }
++}
++@container style(--theme: dark) {
++  .inner { color: white; }
++}
++@container sidebar style(--my-property: dark) {
++  .inner { background: black; }
++}
++@container (min-width: 400px) and style(--responsive: true) {
++  .inner { flex-wrap: wrap; }
++}
++@container not style(--theme: dark) {
++  .inner { color: black; }
++}
++@container style(--theme) {
++  .inner { color: red; }
++}
++
++---
++
++(stylesheet
++  (container_statement
++    (feature_query (feature_name) (integer_value (unit)))
++    (block
++      (rule_set (selectors (class_selector (class_name (identifier))))
++        (block (declaration (property_name) (plain_value))))))
++  (container_statement
++    (container_name)
++    (feature_query (feature_name) (integer_value (unit)))
++    (block
++      (rule_set (selectors (class_selector (class_name (identifier))))
++        (block (declaration (property_name) (plain_value))))))
++  (container_statement
++    (style_query (feature_name) (plain_value))
++    (block
++      (rule_set (selectors (class_selector (class_name (identifier))))
++        (block (declaration (property_name) (plain_value))))))
++  (container_statement
++    (container_name)
++    (style_query (feature_name) (plain_value))
++    (block
++      (rule_set (selectors (class_selector (class_name (identifier))))
++        (block (declaration (property_name) (plain_value))))))
++  (container_statement
++    (binary_query
++      (feature_query (feature_name) (integer_value (unit)))
++      (style_query (feature_name) (plain_value)))
++    (block
++      (rule_set (selectors (class_selector (class_name (identifier))))
++        (block (declaration (property_name) (plain_value))))))
++  (container_statement
++    (unary_query
++      (style_query (feature_name) (plain_value)))
++    (block
++      (rule_set (selectors (class_selector (class_name (identifier))))
++        (block (declaration (property_name) (plain_value))))))
++  (container_statement
++    (style_query (keyword_query))
++    (block
++      (rule_set (selectors (class_selector (class_name (identifier))))
++        (block (declaration (property_name) (plain_value)))))))
++
+ ==============================
+ Other at-statements
+ ==============================
