@@ -12643,6 +12643,16 @@ TEST(extract_cpp_preproc_signature_gap_issue946) {
     PASS();
 }
 
+TEST(extract_json_exponent_numbers_parse_cleanly) {
+    const char *src = "{\"max\": 3.4028234663852886e+38, \"big\": 1.7976931348623157e+308}\n";
+    CBMFileResult *r = extract(src, CBM_LANG_JSON, "t", "schema.json");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(r->error_region_count, 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Macro expansion can produce callable-looking AST nodes, but no callable
  * definition exists in the original span; recovery must fail closed. */
 TEST(extract_cpp_preproc_macro_generated_callable_skipped_issue949) {
@@ -19492,6 +19502,7 @@ SUITE(extraction) {
     RUN_TEST(yaml_infra_bindings_wide_sequence_exceed_old_stack_cap);
     RUN_TEST(extract_c_ifdef_split_brace_fn_recovered_issue961);
     RUN_TEST(extract_cpp_preproc_signature_gap_issue946);
+    RUN_TEST(extract_json_exponent_numbers_parse_cleanly);
     RUN_TEST(extract_cpp_preproc_macro_generated_callable_skipped_issue949);
     RUN_TEST(extract_c_ifdef_split_brace_after_include_remapped_issue949);
     RUN_TEST(extract_c_clean_file_no_recovery_duplicates_issue961);
