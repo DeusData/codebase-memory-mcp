@@ -3035,6 +3035,9 @@ static void cleanup_snippet_dir(const char *tmp_dir);
 TEST(tool_search_graph_empty_hint_describes_combined_filters_issue1366) {
     static const char filtered_hint[] =
         "No results match the current filters; broaden or remove filters and retry.";
+    static const char regex_hint[] =
+        "No results; file_pattern is a glob (* ? **), not a regex, so ^ $ | ( ) are literal "
+        "characters (e.g. src/ui/* instead of ^src/ui/).";
     static const char core_hint[] = "Core qn/name/label/file/lines fields are already present.";
     static const char semantic_hint[] =
         "No semantic matches; use a moderate/full index or broader keywords.";
@@ -3071,6 +3074,9 @@ TEST(tool_search_graph_empty_hint_describes_combined_filters_issue1366) {
         {"\"file_pattern\":\"missing-file-sentinel/*\"", 0, filtered_hint, false},
         {"\"label\":\"Function\",\"name_pattern\":\"^entry$\",\"fields\":[\"name\",\"file\"]", 1,
          core_hint, false},
+        {"\"file_pattern\":\"^src/ui/\"", 0, regex_hint, false},
+        {"\"label\":\"Function\",\"file_pattern\":\"src/(ui|app)/*\"", 0, regex_hint, false},
+        {"\"file_pattern\":\"*.c$\"", 0, regex_hint, false},
         {"\"semantic_query\":[\"hint1366-no-vectors\"]", 0, semantic_hint, true},
     };
     enum { CASE_COUNT = sizeof(cases) / sizeof(cases[0]), FORMAT_COUNT = 2 };
