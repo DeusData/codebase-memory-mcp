@@ -1,0 +1,9 @@
+{
+  "name": "tree-sitter-cpp-cbm",
+  "version": "0.23.4-cbm.1",
+  "description": "cbm fork of tree-sitter-cpp @ 8b5b49e",
+  "license": "MIT",
+  "devDependencies": {
+    "tree-sitter-cli": "0.25.10"
+  }
+}

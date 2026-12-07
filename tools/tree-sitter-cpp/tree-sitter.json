@@ -1,0 +1,23 @@
+{
+  "grammars": [
+    {
+      "name": "cpp",
+      "camelcase": "CPP",
+      "scope": "source.cpp",
+      "path": ".",
+      "file-types": [
+        "cc",
+        "cpp",
+        "cxx",
+        "hpp",
+        "hxx",
+        "h"
+      ]
+    }
+  ],
+  "metadata": {
+    "version": "0.23.4-cbm.1",
+    "license": "MIT",
+    "description": "cbm fork of tree-sitter-cpp @ 8b5b49e"
+  }
+}
