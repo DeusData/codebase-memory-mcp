@@ -571,11 +571,14 @@ static const tool_def_t TOOLS[] = {
 
     {"search_graph",
      "Find symbols via BM25 query, regex name/qn filters, or semantic_query. Rows keep "
-     "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS.",
+     "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS. "
+     "Known name, no label: omit query, use anchored name_pattern ^Name$.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
-     "\"query\":{\"type\":\"string\"},"
+     "\"query\":{\"type\":\"string\",\"description\":\"BM25 full-text. Without label, Variable, "
+     "File, Folder, Project are excluded.\"},"
      "\"label\":{\"type\":\"string\"},"
-     "\"name_pattern\":{\"type\":\"string\",\"description\":\"Symbol name regex.\"},"
+     "\"name_pattern\":{\"type\":\"string\",\"description\":\"Symbol name regex; any label. "
+     "Anchor and escape literals: ^Name$.\"},"
      "\"qn_pattern\":{\"type\":\"string\",\"description\":\"Qualified name regex.\"},"
      "\"file_pattern\":{\"type\":\"string\",\"description\":\"Path glob: * and ? match "
      "across /; without wildcards, matches a path substring. ASCII case-insensitive.\"},"

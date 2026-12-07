@@ -2540,13 +2540,20 @@ static TSNode java_type_declaration_body(TSNode node) {
     if (ts_node_is_null(body) || strcmp(ts_node_type(body), "enum_body") != 0)
         return body;
 
-    uint32_t count = ts_node_named_child_count(body);
-    for (uint32_t i = 0; i < count; i++) {
-        TSNode child = ts_node_named_child(body, i);
-        if (strcmp(ts_node_type(child), "enum_body_declarations") == 0)
-            return child;
+    TSNode result = body;
+    TSTreeCursor cur = ts_tree_cursor_new(body);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode child = ts_tree_cursor_current_node(&cur);
+            if (ts_node_is_named(child) &&
+                strcmp(ts_node_type(child), "enum_body_declarations") == 0) {
+                result = child;
+                break;
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
     }
-    return body;
+    ts_tree_cursor_delete(&cur);
+    return result;
 }
 
 static void java_process_class_decl(JavaLSPContext *ctx, TSNode node) {
@@ -2587,32 +2594,42 @@ static void java_process_class_decl(JavaLSPContext *ctx, TSNode node) {
         ctx->current_scope = cbm_scope_push(ctx->arena, saved_scope);
 
         /* First pass: bind fields so methods see them. */
-        uint32_t n = ts_node_named_child_count(body);
-        for (uint32_t i = 0; i < n; i++) {
-            TSNode c = ts_node_named_child(body, i);
-            const char *k = ts_node_type(c);
-            if (strcmp(k, "field_declaration") == 0)
-                process_field_decl(ctx, c);
+        TSTreeCursor cur = ts_tree_cursor_new(body);
+        if (ts_tree_cursor_goto_first_child(&cur)) {
+            do {
+                TSNode c = ts_tree_cursor_current_node(&cur);
+                if (!ts_node_is_named(c))
+                    continue;
+                if (strcmp(ts_node_type(c), "field_declaration") == 0)
+                    process_field_decl(ctx, c);
+            } while (ts_tree_cursor_goto_next_sibling(&cur));
         }
         /* Second pass: methods + constructors + nested types. */
-        for (uint32_t i = 0; i < n; i++) {
-            TSNode c = ts_node_named_child(body, i);
-            const char *k = ts_node_type(c);
-            if (strcmp(k, "method_declaration") == 0) {
-                process_method_decl(ctx, c, class_qn, super_qn);
-            } else if (strcmp(k, "constructor_declaration") == 0) {
-                process_constructor_decl(ctx, c, class_qn, super_qn);
-            } else if (strcmp(k, "class_declaration") == 0 ||
-                       strcmp(k, "interface_declaration") == 0 ||
-                       strcmp(k, "enum_declaration") == 0 || strcmp(k, "record_declaration") == 0 ||
-                       strcmp(k, "annotation_type_declaration") == 0) {
-                java_process_class_decl(ctx, c);
-            } else if (strcmp(k, "static_initializer") == 0) {
-                if (ts_node_named_child_count(c) > 0) {
-                    process_block(ctx, ts_node_named_child(c, 0));
+        ts_tree_cursor_reset(&cur, body);
+        if (ts_tree_cursor_goto_first_child(&cur)) {
+            do {
+                TSNode c = ts_tree_cursor_current_node(&cur);
+                if (!ts_node_is_named(c))
+                    continue;
+                const char *k = ts_node_type(c);
+                if (strcmp(k, "method_declaration") == 0) {
+                    process_method_decl(ctx, c, class_qn, super_qn);
+                } else if (strcmp(k, "constructor_declaration") == 0) {
+                    process_constructor_decl(ctx, c, class_qn, super_qn);
+                } else if (strcmp(k, "class_declaration") == 0 ||
+                           strcmp(k, "interface_declaration") == 0 ||
+                           strcmp(k, "enum_declaration") == 0 ||
+                           strcmp(k, "record_declaration") == 0 ||
+                           strcmp(k, "annotation_type_declaration") == 0) {
+                    java_process_class_decl(ctx, c);
+                } else if (strcmp(k, "static_initializer") == 0) {
+                    if (ts_node_named_child_count(c) > 0) {
+                        process_block(ctx, ts_node_named_child(c, 0));
+                    }
                 }
-            }
+            } while (ts_tree_cursor_goto_next_sibling(&cur));
         }
+        ts_tree_cursor_delete(&cur);
 
         ctx->current_scope = saved_scope;
     }
@@ -2628,60 +2645,65 @@ static void java_lsp_scan_imports(JavaLSPContext *ctx, TSNode root) {
     if (ts_node_is_null(root) || ctx->imports_scanned)
         return;
     ctx->imports_scanned = true;
-    uint32_t n = ts_node_named_child_count(root);
-    for (uint32_t i = 0; i < n; i++) {
-        TSNode c = ts_node_named_child(root, i);
-        const char *k = ts_node_type(c);
-        if (strcmp(k, "package_declaration") == 0) {
-            uint32_t pn = ts_node_named_child_count(c);
-            if (pn > 0) {
-                TSNode p = ts_node_named_child(c, 0);
-                ctx->package_name = java_node_text(ctx, p);
-            }
-        } else if (strcmp(k, "import_declaration") == 0) {
-            /* Flag `static` and on-demand. */
-            bool is_static = false;
-            bool is_on_demand = false;
-            const char *path = NULL;
-            uint32_t cn = ts_node_child_count(c);
-            for (uint32_t j = 0; j < cn; j++) {
-                TSNode cc = ts_node_child(c, j);
-                if (!ts_node_is_named(cc)) {
-                    char *t = java_node_text(ctx, cc);
-                    if (t && strcmp(t, "static") == 0)
-                        is_static = true;
-                    if (t && strcmp(t, "*") == 0)
-                        is_on_demand = true;
-                    if (t && strcmp(t, "asterisk") == 0)
-                        is_on_demand = true;
-                } else {
-                    const char *pk = ts_node_type(cc);
-                    if (strcmp(pk, "asterisk") == 0)
-                        is_on_demand = true;
-                    else if (strcmp(pk, "scoped_identifier") == 0 ||
-                             strcmp(pk, "identifier") == 0) {
-                        path = java_node_text(ctx, cc);
+    TSTreeCursor cur = ts_tree_cursor_new(root);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode c = ts_tree_cursor_current_node(&cur);
+            if (!ts_node_is_named(c))
+                continue;
+            const char *k = ts_node_type(c);
+            if (strcmp(k, "package_declaration") == 0) {
+                uint32_t pn = ts_node_named_child_count(c);
+                if (pn > 0) {
+                    TSNode p = ts_node_named_child(c, 0);
+                    ctx->package_name = java_node_text(ctx, p);
+                }
+            } else if (strcmp(k, "import_declaration") == 0) {
+                /* Flag `static` and on-demand. */
+                bool is_static = false;
+                bool is_on_demand = false;
+                const char *path = NULL;
+                uint32_t cn = ts_node_child_count(c);
+                for (uint32_t j = 0; j < cn; j++) {
+                    TSNode cc = ts_node_child(c, j);
+                    if (!ts_node_is_named(cc)) {
+                        char *t = java_node_text(ctx, cc);
+                        if (t && strcmp(t, "static") == 0)
+                            is_static = true;
+                        if (t && strcmp(t, "*") == 0)
+                            is_on_demand = true;
+                        if (t && strcmp(t, "asterisk") == 0)
+                            is_on_demand = true;
+                    } else {
+                        const char *pk = ts_node_type(cc);
+                        if (strcmp(pk, "asterisk") == 0)
+                            is_on_demand = true;
+                        else if (strcmp(pk, "scoped_identifier") == 0 ||
+                                 strcmp(pk, "identifier") == 0) {
+                            path = java_node_text(ctx, cc);
+                        }
+                    }
+                }
+                if (path) {
+                    if (is_on_demand) {
+                        int kind = is_static ? CBM_JAVA_IMPORT_STATIC_OD : CBM_JAVA_IMPORT_ON_DEMAND;
+                        java_lsp_add_import(ctx, "*", path, kind);
+                    } else if (is_static) {
+                        /* Static import: target is fully-qualified — last segment
+                         * is the imported member. */
+                        const char *last_dot = strrchr(path, '.');
+                        const char *local = last_dot ? last_dot + 1 : path;
+                        java_lsp_add_import(ctx, local, path, CBM_JAVA_IMPORT_STATIC);
+                    } else {
+                        const char *last_dot = strrchr(path, '.');
+                        const char *local = last_dot ? last_dot + 1 : path;
+                        java_lsp_add_import(ctx, local, path, CBM_JAVA_IMPORT_TYPE);
                     }
                 }
             }
-            if (path) {
-                if (is_on_demand) {
-                    int kind = is_static ? CBM_JAVA_IMPORT_STATIC_OD : CBM_JAVA_IMPORT_ON_DEMAND;
-                    java_lsp_add_import(ctx, "*", path, kind);
-                } else if (is_static) {
-                    /* Static import: target is fully-qualified — last segment
-                     * is the imported member. */
-                    const char *last_dot = strrchr(path, '.');
-                    const char *local = last_dot ? last_dot + 1 : path;
-                    java_lsp_add_import(ctx, local, path, CBM_JAVA_IMPORT_STATIC);
-                } else {
-                    const char *last_dot = strrchr(path, '.');
-                    const char *local = last_dot ? last_dot + 1 : path;
-                    java_lsp_add_import(ctx, local, path, CBM_JAVA_IMPORT_TYPE);
-                }
-            }
-        }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
     }
+    ts_tree_cursor_delete(&cur);
 }
 
 void java_lsp_process_file(JavaLSPContext *ctx, TSNode root) {
@@ -2689,18 +2711,23 @@ void java_lsp_process_file(JavaLSPContext *ctx, TSNode root) {
         return;
     /* First scan: package_declaration + imports (already pushed via init). */
     java_lsp_scan_imports(ctx, root);
-    uint32_t n = ts_node_named_child_count(root);
 
     /* Second scan: top-level type declarations. */
-    for (uint32_t i = 0; i < n; i++) {
-        TSNode c = ts_node_named_child(root, i);
-        const char *k = ts_node_type(c);
-        if (strcmp(k, "class_declaration") == 0 || strcmp(k, "interface_declaration") == 0 ||
-            strcmp(k, "enum_declaration") == 0 || strcmp(k, "record_declaration") == 0 ||
-            strcmp(k, "annotation_type_declaration") == 0) {
-            java_process_class_decl(ctx, c);
-        }
+    TSTreeCursor cur = ts_tree_cursor_new(root);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode c = ts_tree_cursor_current_node(&cur);
+            if (!ts_node_is_named(c))
+                continue;
+            const char *k = ts_node_type(c);
+            if (strcmp(k, "class_declaration") == 0 || strcmp(k, "interface_declaration") == 0 ||
+                strcmp(k, "enum_declaration") == 0 || strcmp(k, "record_declaration") == 0 ||
+                strcmp(k, "annotation_type_declaration") == 0) {
+                java_process_class_decl(ctx, c);
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
     }
+    ts_tree_cursor_delete(&cur);
 }
 
 /* ── Call-edge resolution ─────────────────────────────────────────── */
@@ -5001,33 +5028,38 @@ static void patch_method_signatures_from_ast(JavaLSPContext *ctx, CBMTypeRegistr
     ctx->enclosing_class_qn = class_qn;
     push_enclosing_class(ctx, class_qn);
 
-    uint32_t n = ts_node_named_child_count(body);
-    for (uint32_t i = 0; i < n; i++) {
-        TSNode c = ts_node_named_child(body, i);
-        const char *ck = ts_node_type(c);
-        if (strcmp(ck, "method_declaration") == 0) {
-            patch_one_method(ctx, reg, c, class_qn, false);
-        } else if (strcmp(ck, "constructor_declaration") == 0) {
-            patch_one_method(ctx, reg, c, class_qn, true);
-        } else if (strcmp(ck, "class_declaration") == 0 ||
-                   strcmp(ck, "interface_declaration") == 0 ||
-                   strcmp(ck, "enum_declaration") == 0 || strcmp(ck, "record_declaration") == 0) {
-            patch_method_signatures_from_ast(ctx, reg, c, class_qn);
-        }
+    TSTreeCursor cur = ts_tree_cursor_new(body);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode c = ts_tree_cursor_current_node(&cur);
+            if (!ts_node_is_named(c))
+                continue;
+            const char *ck = ts_node_type(c);
+            if (strcmp(ck, "method_declaration") == 0) {
+                patch_one_method(ctx, reg, c, class_qn, false);
+            } else if (strcmp(ck, "constructor_declaration") == 0) {
+                patch_one_method(ctx, reg, c, class_qn, true);
+            } else if (strcmp(ck, "class_declaration") == 0 ||
+                       strcmp(ck, "interface_declaration") == 0 ||
+                       strcmp(ck, "enum_declaration") == 0 ||
+                       strcmp(ck, "record_declaration") == 0) {
+                patch_method_signatures_from_ast(ctx, reg, c, class_qn);
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
     }
+    ts_tree_cursor_delete(&cur);
     pop_enclosing_class(ctx);
     ctx->enclosing_class_qn = saved;
 }
 
 /* ── AST-driven field metadata population ─────────────────────────── */
 
-/* Append (field_name, field_type) to the registry slot for `class_qn`.
- * Used by populate_class_fields_from_ast so eval_field_access can resolve
- * `obj.field.method()` for arbitrary receivers, not just `this`. */
-static void append_field_to_class(CBMTypeRegistry *reg, CBMArena *a, const char *class_qn,
-                                  const char *field_name, const CBMType *ftype) {
-    CBMRegisteredType *slot = cbm_registry_first_own_type(reg, class_qn);
-    if (!slot)
+/* Append a batch of (field_name, field_type) pairs to the registry slot in one
+ * arena allocation (O(existing + count) instead of O(count^2) per-field
+ * reallocations in the result arena). */
+static void append_fields_to_class(CBMRegisteredType *slot, CBMArena *a, const char *const *names,
+                                   const CBMType *const *types, int count) {
+    if (!slot || count <= 0)
         return;
 
     int existing = 0;
@@ -5035,20 +5067,23 @@ static void append_field_to_class(CBMTypeRegistry *reg, CBMArena *a, const char 
         while (slot->field_names[existing])
             existing++;
     }
+    int total = existing + count;
     const char **new_names =
-        (const char **)cbm_arena_alloc(a, (size_t)(existing + 2) * sizeof(*new_names));
+        (const char **)cbm_arena_alloc(a, (size_t)(total + 1) * sizeof(*new_names));
     const CBMType **new_types =
-        (const CBMType **)cbm_arena_alloc(a, (size_t)(existing + 2) * sizeof(*new_types));
+        (const CBMType **)cbm_arena_alloc(a, (size_t)(total + 1) * sizeof(*new_types));
     if (!new_names || !new_types)
         return;
     for (int j = 0; j < existing; j++) {
         new_names[j] = slot->field_names[j];
         new_types[j] = slot->field_types[j];
     }
-    new_names[existing] = cbm_arena_strdup(a, field_name);
-    new_types[existing] = ftype ? ftype : cbm_type_unknown();
-    new_names[existing + 1] = NULL;
-    new_types[existing + 1] = NULL;
+    for (int j = 0; j < count; j++) {
+        new_names[existing + j] = names[j];
+        new_types[existing + j] = types[j] ? types[j] : cbm_type_unknown();
+    }
+    new_names[total] = NULL;
+    new_types[total] = NULL;
     slot->field_names = new_names;
     slot->field_types = new_types;
 }
@@ -5090,32 +5125,76 @@ static void populate_class_fields_from_ast(JavaLSPContext *ctx, CBMTypeRegistry 
     ctx->enclosing_class_qn = class_qn;
     push_enclosing_class(ctx, class_qn);
 
-    uint32_t n = ts_node_named_child_count(body);
-    for (uint32_t i = 0; i < n; i++) {
-        TSNode c = ts_node_named_child(body, i);
-        const char *ck = ts_node_type(c);
-        if (strcmp(ck, "field_declaration") == 0) {
-            TSNode tn = ts_node_child_by_field_name(c, "type", 4);
-            const CBMType *ftype =
-                ts_node_is_null(tn) ? cbm_type_unknown() : java_parse_type_node(ctx, tn);
-            uint32_t fcc = ts_node_named_child_count(c);
-            for (uint32_t j = 0; j < fcc; j++) {
-                TSNode dec = ts_node_named_child(c, j);
-                if (strcmp(ts_node_type(dec), "variable_declarator") != 0)
+    CBMRegisteredType *slot = cbm_registry_first_own_type(reg, class_qn);
+    CBMArena *scratch = ctx->func_rows_arena ? ctx->func_rows_arena : ctx->arena;
+    enum { FIELD_BATCH_INLINE = 32 };
+    const char *stack_names[FIELD_BATCH_INLINE];
+    const CBMType *stack_types[FIELD_BATCH_INLINE];
+    const char **pending_names = stack_names;
+    const CBMType **pending_types = stack_types;
+    int pending_count = 0;
+    int pending_cap = FIELD_BATCH_INLINE;
+
+    TSTreeCursor cur = ts_tree_cursor_new(body);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode c = ts_tree_cursor_current_node(&cur);
+            if (!ts_node_is_named(c))
+                continue;
+            const char *ck = ts_node_type(c);
+            if (strcmp(ck, "field_declaration") == 0) {
+                if (!slot)
                     continue;
-                TSNode dname = ts_node_child_by_field_name(dec, "name", 4);
-                if (ts_node_is_null(dname))
-                    continue;
-                char *fname = java_node_text(ctx, dname);
-                if (fname)
-                    append_field_to_class(reg, ctx->arena, class_qn, fname, ftype);
+                TSNode tn = ts_node_child_by_field_name(c, "type", 4);
+                const CBMType *ftype =
+                    ts_node_is_null(tn) ? cbm_type_unknown() : java_parse_type_node(ctx, tn);
+                TSTreeCursor fcur = ts_tree_cursor_new(c);
+                if (ts_tree_cursor_goto_first_child(&fcur)) {
+                    do {
+                        TSNode dec = ts_tree_cursor_current_node(&fcur);
+                        if (!ts_node_is_named(dec) ||
+                            strcmp(ts_node_type(dec), "variable_declarator") != 0)
+                            continue;
+                        TSNode dname = ts_node_child_by_field_name(dec, "name", 4);
+                        if (ts_node_is_null(dname))
+                            continue;
+                        char *fname = java_node_text(ctx, dname);
+                        if (!fname)
+                            continue;
+                        if (pending_count == pending_cap) {
+                            int new_cap = pending_cap * 2;
+                            const char **gn = (const char **)cbm_arena_alloc(
+                                scratch, (size_t)new_cap * sizeof(*gn));
+                            const CBMType **gt = (const CBMType **)cbm_arena_alloc(
+                                scratch, (size_t)new_cap * sizeof(*gt));
+                            if (!gn || !gt)
+                                break;
+                            memcpy(gn, pending_names, (size_t)pending_count * sizeof(*gn));
+                            memcpy(gt, pending_types, (size_t)pending_count * sizeof(*gt));
+                            pending_names = gn;
+                            pending_types = gt;
+                            pending_cap = new_cap;
+                        }
+                        pending_names[pending_count] = fname;
+                        pending_types[pending_count] = ftype;
+                        pending_count++;
+                    } while (ts_tree_cursor_goto_next_sibling(&fcur));
+                }
+                ts_tree_cursor_delete(&fcur);
+            } else if (strcmp(ck, "class_declaration") == 0 ||
+                       strcmp(ck, "interface_declaration") == 0 ||
+                       strcmp(ck, "enum_declaration") == 0 ||
+                       strcmp(ck, "record_declaration") == 0) {
+                populate_class_fields_from_ast(ctx, reg, c, class_qn);
             }
-        } else if (strcmp(ck, "class_declaration") == 0 ||
-                   strcmp(ck, "interface_declaration") == 0 ||
-                   strcmp(ck, "enum_declaration") == 0 || strcmp(ck, "record_declaration") == 0) {
-            populate_class_fields_from_ast(ctx, reg, c, class_qn);
-        }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
     }
+    ts_tree_cursor_delete(&cur);
+
+    if (slot && pending_count > 0) {
+        append_fields_to_class(slot, ctx->arena, pending_names, pending_types, pending_count);
+    }
+
     pop_enclosing_class(ctx);
     ctx->enclosing_class_qn = saved_enc;
 }
@@ -5184,16 +5263,21 @@ void cbm_run_java_lsp(CBMArena *arena, CBMFileResult *result, const char *source
      * receivers other than `this`. Also patch method signatures with
      * generics-preserving types (extract_defs strips generics from
      * d->param_types via clean_type_name). */
-    uint32_t rn = ts_node_named_child_count(root);
-    for (uint32_t i = 0; i < rn; i++) {
-        TSNode c = ts_node_named_child(root, i);
-        const char *ck = ts_node_type(c);
-        if (strcmp(ck, "class_declaration") == 0 || strcmp(ck, "interface_declaration") == 0 ||
-            strcmp(ck, "enum_declaration") == 0 || strcmp(ck, "record_declaration") == 0) {
-            populate_class_fields_from_ast(&ctx, &reg, c, NULL);
-            patch_method_signatures_from_ast(&ctx, &reg, c, NULL);
-        }
+    TSTreeCursor rcur = ts_tree_cursor_new(root);
+    if (ts_tree_cursor_goto_first_child(&rcur)) {
+        do {
+            TSNode c = ts_tree_cursor_current_node(&rcur);
+            if (!ts_node_is_named(c))
+                continue;
+            const char *ck = ts_node_type(c);
+            if (strcmp(ck, "class_declaration") == 0 || strcmp(ck, "interface_declaration") == 0 ||
+                strcmp(ck, "enum_declaration") == 0 || strcmp(ck, "record_declaration") == 0) {
+                populate_class_fields_from_ast(&ctx, &reg, c, NULL);
+                patch_method_signatures_from_ast(&ctx, &reg, c, NULL);
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&rcur));
     }
+    ts_tree_cursor_delete(&rcur);
     ctx.func_names = NULL;
     ctx.func_name_count = 0;
 
