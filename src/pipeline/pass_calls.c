@@ -596,7 +596,7 @@ cbm_svc_kind_t cbm_pipeline_external_import_service(cbm_external_import_index_t 
  * find_route_path_in_args. */
 static const char *route_reg_path(const CBMCall *call, CBMLanguage lang) {
     const char *arg = call->first_string_arg;
-    if (!arg) {
+    if (!arg || cbm_pipeline_rust_client_verb_call(call, lang)) {
         return NULL;
     }
     if (arg[0] == '/') {
@@ -987,7 +987,8 @@ static int calls_emit_unresolved_service(cbm_pipeline_ctx_t *ctx, const CBMCall 
         return SKIP_ONE;
     }
     cbm_svc_kind_t svc = cbm_service_pattern_match(call->callee_name);
-    if (svc == CBM_SVC_NONE && cbm_service_pattern_is_global_fetch(call->callee_name)) {
+    if (svc == CBM_SVC_NONE && (cbm_service_pattern_is_global_fetch(call->callee_name) ||
+                                cbm_pipeline_rust_client_verb_call(call, lang))) {
         svc = CBM_SVC_HTTP;
     }
     return calls_emit_service_call(ctx, call, source_node, svc, NULL, evidence);
@@ -1225,6 +1226,9 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * LSP row with a graph target returned above. MUST match pass_parallel.c. */
     cbm_svc_kind_t csvc;
     const char *svc_name = cbm_pipeline_service_name(call, lsp, &csvc);
+    if (csvc == CBM_SVC_NONE && cbm_pipeline_rust_client_verb_call(call, lang)) {
+        csvc = CBM_SVC_HTTP;
+    }
     cbm_resolution_t svc_res = {.qualified_name = svc_name,
                                 .confidence = PC_SVC_PATTERN_CONF,
                                 .strategy = "service_pattern",

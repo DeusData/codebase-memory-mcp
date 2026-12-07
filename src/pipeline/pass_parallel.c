@@ -2340,6 +2340,10 @@ const char *cbm_pipeline_route_reg_method(const CBMCall *call, CBMLanguage lang,
 static const char *find_route_path_in_args(const CBMCall *call, const char **out_handler,
                                            CBMLanguage lang) {
     *out_handler = NULL;
+    /* A Rust client request, not a registration (#3114). */
+    if (cbm_pipeline_rust_client_verb_call(call, lang)) {
+        return NULL;
+    }
     /* 1. First string arg starting with / */
     if (is_route_path_shaped(call->first_string_arg)) {
         *out_handler = call->second_arg_name;
@@ -2903,7 +2907,7 @@ static bool emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
     /* Also detect route registration by callee name suffix alone (handles unresolved
      * local variables like app.include_router where QN resolution fails). */
     if (svc == CBM_SVC_NONE && cbm_service_pattern_route_method(call->callee_name) != NULL) {
-        svc = CBM_SVC_ROUTE_REG;
+        svc = cbm_pipeline_rust_client_verb_call(call, lang) ? CBM_SVC_HTTP : CBM_SVC_ROUTE_REG;
     }
 
     /* Detect gRPC stub method calls by resolved QN.
@@ -4112,6 +4116,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * `GuzzleClient::get('/x')`. MUST match pass_calls.c. */
         cbm_svc_kind_t csvc;
         const char *svc_name = cbm_pipeline_service_name(call, lsp_target ? NULL : lsp, &csvc);
+        if (csvc == CBM_SVC_NONE && cbm_pipeline_rust_client_verb_call(call, lang)) {
+            csvc = CBM_SVC_HTTP;
+        }
         if (csvc == CBM_SVC_HTTP || csvc == CBM_SVC_ASYNC) {
             const char *cu = call->first_string_arg;
             bool chas_url = cu && cu[0] != '\0' &&
