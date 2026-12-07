@@ -1,0 +1,74 @@
+================================================================================
+Import types as the first type argument of a call
+================================================================================
+
+async function load() {
+  const actual = await importOriginal<typeof import('./math')>();
+  return actual;
+}
+const a = f<typeof import('m')>(1);
+const b = f<import('m').T>();
+const c = a < typeof import('x');
+
+--------------------------------------------------------------------------------
+
+(program
+  (function_declaration
+    (identifier)
+    (formal_parameters)
+    (statement_block
+      (lexical_declaration
+        (variable_declarator
+          (identifier)
+          (call_expression
+            (await_expression
+              (identifier))
+            (type_arguments
+              (type_query
+                (call_expression
+                  (import)
+                  (arguments
+                    (string
+                      (string_fragment))))))
+            (arguments))))
+      (return_statement
+        (identifier))))
+  (lexical_declaration
+    (variable_declarator
+      (identifier)
+      (call_expression
+        (identifier)
+        (type_arguments
+          (type_query
+            (call_expression
+              (import)
+              (arguments
+                (string
+                  (string_fragment))))))
+        (arguments
+          (number)))))
+  (lexical_declaration
+    (variable_declarator
+      (identifier)
+      (call_expression
+        (identifier)
+        (type_arguments
+          (member_expression
+            (call_expression
+              (import)
+              (arguments
+                (string
+                  (string_fragment))))
+            (property_identifier)))
+        (arguments))))
+  (lexical_declaration
+    (variable_declarator
+      (identifier)
+      (binary_expression
+        (identifier)
+        (unary_expression
+          (call_expression
+            (import)
+            (arguments
+              (string
+                (string_fragment)))))))))

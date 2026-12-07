@@ -1,0 +1,20 @@
+{
+  "grammars": [
+    {
+      "name": "typescript",
+      "camelcase": "TypeScript",
+      "scope": "source.ts",
+      "path": ".",
+      "file-types": [
+        "ts",
+        "mts",
+        "cts"
+      ]
+    }
+  ],
+  "metadata": {
+    "version": "0.23.2-cbm.1",
+    "license": "MIT",
+    "description": "cbm fork of tree-sitter-typescript @ 75b3874"
+  }
+}
