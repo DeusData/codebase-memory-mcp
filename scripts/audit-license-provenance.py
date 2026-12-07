@@ -35,6 +35,7 @@ FORKS = {  # self-maintained forks: vendored LICENSE must match the original ups
     "arkts": "tree-sitter/tree-sitter-typescript",
     "cfml": "cfmleditor/tree-sitter-cfml",
     "cfscript": "cfmleditor/tree-sitter-cfml",
+    "css": "tree-sitter/tree-sitter-css",
     "dotenv": "pnx/tree-sitter-dotenv",
     # haskell: our escaped-char-literal fork (#2547) of the pin we vendored before;
     # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.

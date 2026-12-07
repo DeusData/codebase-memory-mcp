@@ -1,0 +1,10 @@
+{
+  "name": "tree-sitter-css-cbm",
+  "version": "0.25.0-cbm.1",
+  "description": "cbm fork of tree-sitter-css @ dda5cfc",
+  "license": "MIT",
+  "type": "module",
+  "devDependencies": {
+    "tree-sitter-cli": "0.25.10"
+  }
+}

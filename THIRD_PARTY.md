@@ -77,7 +77,7 @@ License summary:
   smart-coin language, written for this project because no usable public
   grammar exists; its source and corpus tests live in
   `tools/tree-sitter-chialisp/`.
-- Fourteen further grammars (`arkts`, `assembly`, `cfml`, `cfscript`, `dotenv`,
+- Fifteen further grammars (`arkts`, `assembly`, `cfml`, `cfscript`, `css`, `dotenv`,
   `haskell`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`, `vba`, `vbnet`) are
   self-maintained forks that retain their original upstream authors' licenses —
   see the manifest for per-grammar provenance. `arkts` is a first-party derivative of
@@ -105,7 +105,11 @@ License summary:
   MIT, (c) 2021 Derek Stride) is the upstream grammar with one (c) 2026
   DeusData patch that accepts the SQLite syntax of real migration files
   (PRAGMA, AUTOINCREMENT, WITHOUT ROWID, trigger bodies, virtual tables); its
-  grammar source lives in `tools/tree-sitter-sql/`. `vba` and `vbnet` are described
+  grammar source lives in `tools/tree-sitter-sql/`. `css`
+  ([tree-sitter/tree-sitter-css](https://github.com/tree-sitter/tree-sitter-css),
+  MIT, (c) 2018 Max Brunsfeld) is the upstream grammar with two open upstream pull
+  requests applied for constructs it rejected; the manifest names both, and its
+  grammar source lives in `tools/tree-sitter-css/`. `vba` and `vbnet` are described
   in their own sections below.
 
 ### tree-sitter-vba

@@ -1,0 +1,60 @@
+================================================================================
+Named container query
+================================================================================
+
+@container sidebar (max-width: 760px) {
+  .slot { color: red; }
+}
+
+--------------------------------------------------------------------------------
+
+(stylesheet
+  (container_statement
+    (container_name)
+    (feature_query
+      (feature_name)
+      (integer_value
+        (unit)))
+    (block
+      (rule_set
+        (selectors
+          (class_selector
+            (class_name
+              (identifier))))
+        (block
+          (declaration
+            (property_name)
+            (plain_value)))))))
+
+================================================================================
+Custom variant with a nested selector
+================================================================================
+
+@custom-variant dark (&:is(.dark *));
+.panel { color: blue; }
+
+--------------------------------------------------------------------------------
+
+(stylesheet
+  (at_rule
+    (at_keyword)
+    (keyword_query)
+    (selectors
+      (pseudo_class_selector
+        (nesting_selector)
+        (class_name)
+        (arguments
+          (descendant_selector
+            (class_selector
+              (class_name
+                (identifier)))
+            (universal_selector))))))
+  (rule_set
+    (selectors
+      (class_selector
+        (class_name
+          (identifier))))
+    (block
+      (declaration
+        (property_name)
+        (plain_value)))))

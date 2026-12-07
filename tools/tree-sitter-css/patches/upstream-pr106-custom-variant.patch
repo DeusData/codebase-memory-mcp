@@ -1,0 +1,311 @@
+diff --git a/grammar.js b/grammar.js
+index 4e7a49d..7c3b3f0 100644
+--- a/grammar.js
++++ b/grammar.js
+@@ -21,6 +21,8 @@ export default grammar({
+     $._descendant_operator,
+     $._pseudo_class_selector_colon,
+     $.__error_recovery,
++    // Never emitted; lets the scanner distinguish declarations from selector-only contexts.
++    $.__declaration_colon,
+   ],
+ 
+   inline: $ => [
+@@ -118,10 +120,20 @@ export default grammar({
+       ';',
+     )),
+ 
+-    at_rule: $ => seq(
+-      $.at_keyword,
+-      sep(',', $._query),
+-      choice(';', $.block),
++    at_rule: $ => choice(
++      seq(
++        $.at_keyword,
++        sep(',', $._query),
++        choice(';', $.block),
++      ),
++      seq(
++        alias('@custom-variant', $.at_keyword),
++        alias($.identifier, $.keyword_query),
++        choice(
++          seq('(', $.selectors, ')', ';'),
++          $.block,
++        ),
++      ),
+     ),
+ 
+     // Rule sets
+@@ -298,7 +310,7 @@ export default grammar({
+ 
+     declaration: $ => seq(
+       alias($.identifier, $.property_name),
+-      ':',
++      choice(':', $.__declaration_colon),
+       $._value,
+       repeat(seq(
+         optional(','),
+@@ -310,7 +322,7 @@ export default grammar({
+ 
+     last_declaration: $ => prec(1, seq(
+       alias($.identifier, $.property_name),
+-      ':',
++      choice(':', $.__declaration_colon),
+       $._value,
+       repeat(seq(
+         optional(','),
+diff --git a/src/scanner.c b/src/scanner.c
+index ba7dc65..f283b8e 100644
+--- a/src/scanner.c
++++ b/src/scanner.c
+@@ -6,6 +6,7 @@ enum TokenType {
+     DESCENDANT_OP,
+     PSEUDO_CLASS_SELECTOR_COLON,
+     ERROR_RECOVERY,
++    DECLARATION_COLON,
+ };
+ 
+ static inline void advance(TSLexer *lexer) { lexer->advance(lexer, false); }
+@@ -44,6 +45,9 @@ bool tree_sitter_css_external_scanner_scan(void *payload, TSLexer *lexer, const
+             if (iswspace(lexer->lookahead)) {
+                 return false;
+             }
++            if (!valid_symbols[DECLARATION_COLON]) {
++                return true;
++            }
+             for (;;) {
+                 if (lexer->lookahead == ';' || lexer->lookahead == '}' || lexer->eof(lexer)) {
+                     return false;
+@@ -68,7 +72,12 @@ bool tree_sitter_css_external_scanner_scan(void *payload, TSLexer *lexer, const
+             lexer->mark_end(lexer);
+             lexer->result_symbol = PSEUDO_CLASS_SELECTOR_COLON;
+ 
+-            // We need a `{` to be a pseudo class selector, a `;` indicates a property.
++            // Selector-only contexts, such as @custom-variant, can end with `;`.
++            // Only look ahead for a block when a declaration is also possible.
++            if (!valid_symbols[DECLARATION_COLON]) {
++                return true;
++            }
++            // A `{` indicates a pseudo class selector, a `;` indicates a property.
+             // This does not apply if we're in a comment, however.
+             bool in_comment = false;
+             while (lexer->lookahead != ';' && lexer->lookahead != '}' && !lexer->eof(lexer)) {
+diff --git a/test/corpus/custom_variants.txt b/test/corpus/custom_variants.txt
+new file mode 100644
+index 0000000..0941956
+--- /dev/null
++++ b/test/corpus/custom_variants.txt
+@@ -0,0 +1,213 @@
++==============================
++Custom variant with attribute selectors
++==============================
++
++@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
++
++---
++
++(stylesheet
++  (at_rule
++    (at_keyword)
++    (keyword_query)
++    (selectors
++      (pseudo_class_selector
++        (nesting_selector)
++        (class_name)
++        (arguments
++          (attribute_selector
++            (attribute_name)
++            (string_value
++              (string_content)))
++          (descendant_selector
++            (attribute_selector
++              (attribute_name)
++              (string_value
++                (string_content)))
++            (universal_selector)))))))
++
++==============================
++Custom variant selector lists
++==============================
++
++@custom-variant hocus (
++  &:hover,
++  &:focus-visible
++);
++@custom-variant dark (.dark > &);
++
++---
++
++(stylesheet
++  (at_rule
++    (at_keyword)
++    (keyword_query)
++    (selectors
++      (pseudo_class_selector
++        (nesting_selector)
++        (class_name
++          (identifier)))
++      (pseudo_class_selector
++        (nesting_selector)
++        (class_name
++          (identifier)))))
++  (at_rule
++    (at_keyword)
++    (keyword_query)
++    (selectors
++      (child_selector
++        (class_selector
++          (class_name
++            (identifier)))
++        (nesting_selector)))))
++
++==============================
++Custom variant block forms
++==============================
++
++@custom-variant theme-midnight {
++  &:where([data-theme="midnight"] *) {
++    @slot;
++  }
++}
++
++@custom-variant any-hover {
++  @media (any-hover: hover) {
++    &:hover {
++      @slot;
++    }
++  }
++}
++
++---
++
++(stylesheet
++  (at_rule
++    (at_keyword)
++    (keyword_query)
++    (block
++      (rule_set
++        (selectors
++          (pseudo_class_selector
++            (nesting_selector)
++            (class_name)
++            (arguments
++              (descendant_selector
++                (attribute_selector
++                  (attribute_name)
++                  (string_value
++                    (string_content)))
++                (universal_selector)))))
++        (block
++          (at_rule
++            (at_keyword))))))
++  (at_rule
++    (at_keyword)
++    (keyword_query)
++    (block
++      (media_statement
++        (feature_query
++          (feature_name)
++          (plain_value))
++        (block
++          (rule_set
++            (selectors
++              (pseudo_class_selector
++                (nesting_selector)
++                (class_name
++                  (identifier))))
++            (block
++              (at_rule
++                (at_keyword)))))))))
++
++==============================
++Custom variant comments and surrounding rules
++==============================
++
++@import "tailwindcss";
++@custom-variant /* name */ dark /* selector */ (
++  /* before */ &:where(.dark, .dark *) /* after */
++);
++@theme {
++  --color-brand: red;
++}
++.button {
++  color: blue;
++}
++
++---
++
++(stylesheet
++  (import_statement
++    (string_value
++      (string_content)))
++  (at_rule
++    (at_keyword)
++    (comment)
++    (keyword_query)
++    (comment)
++    (comment)
++    (selectors
++      (pseudo_class_selector
++        (nesting_selector)
++        (class_name)
++        (arguments
++          (class_selector
++            (class_name
++              (identifier)))
++          (descendant_selector
++            (class_selector
++              (class_name
++                (identifier)))
++            (universal_selector)))))
++    (comment))
++  (at_rule
++    (at_keyword)
++    (block
++      (declaration
++        (property_name)
++        (plain_value))))
++  (rule_set
++    (selectors
++      (class_selector
++        (class_name
++          (identifier))))
++    (block
++      (declaration
++        (property_name)
++        (plain_value)))))
++
++==============================
++Custom variant pseudo-classes in selector-only contexts
++==============================
++
++@custom-variant hocus (.button :hover, a:focus, &:is(:hover, :focus));
++
++---
++
++(stylesheet
++  (at_rule
++    (at_keyword)
++    (keyword_query)
++    (selectors
++      (descendant_selector
++        (class_selector
++          (class_name
++            (identifier)))
++        (pseudo_class_selector
++          (class_name
++            (identifier))))
++      (pseudo_class_selector
++        (tag_name)
++        (class_name
++          (identifier)))
++      (pseudo_class_selector
++        (nesting_selector)
++        (class_name)
++        (arguments
++          (pseudo_class_selector
++            (class_name
++              (identifier)))
++          (pseudo_class_selector
++            (class_name
++              (identifier))))))))
