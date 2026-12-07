@@ -187,6 +187,25 @@ TEST(log_text_sanitizes_control_chars) {
     PASS();
 }
 
+TEST(log_records_carry_timestamp) {
+    sink_buf[0] = '\0';
+    cbm_log_set_level(CBM_LOG_DEBUG);
+    cbm_log_set_format(CBM_LOG_FORMAT_TEXT);
+    cbm_log_set_sink_ex(test_log_sink, CBM_LOG_SINK_REPLACE);
+    cbm_log_info("ts.text", "key", "val");
+    bool text_ok = cbm_str_contains_raw(sink_buf, " ts=");
+    sink_buf[0] = '\0';
+    cbm_log_set_format(CBM_LOG_FORMAT_JSON);
+    cbm_log_info("ts.json", "key", "val");
+    bool json_ok = cbm_str_contains_raw(sink_buf, "\"ts\":");
+    cbm_log_set_format(CBM_LOG_FORMAT_TEXT);
+    cbm_log_set_sink(NULL);
+    cbm_log_set_level(CBM_LOG_INFO);
+    ASSERT(text_ok);
+    ASSERT(json_ok);
+    PASS();
+}
+
 TEST(log_sink_tee_keeps_stderr) {
     sink_buf[0] = '\0';
     cbm_log_set_level(CBM_LOG_DEBUG);
@@ -351,6 +370,7 @@ SUITE(log) {
     RUN_TEST(log_json_output);
     RUN_TEST(log_text_sanitizes_control_chars);
     RUN_TEST(log_sink_tee_keeps_stderr);
+    RUN_TEST(log_records_carry_timestamp);
     RUN_TEST(log_operational_helpers);
     RUN_TEST(log_format_from_env);
     RUN_TEST(log_format_unset_keeps_current);
