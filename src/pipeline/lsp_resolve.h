@@ -352,20 +352,6 @@ static inline int cbm_pipeline_invocation_site_rank(const CBMResolvedCall *resol
     return call->requires_lsp_resolution || call->source_origin != resolved->source_origin ? 0 : 1;
 }
 
-/* #3114: a Rust `<receiver>.get("/path")` with the path as its only argument
- * is an HTTP client request (`reqwest::Client::get`). A registration names a
- * handler beside the path (`app.get("/x", h)`); the Rust frameworks that
- * register a bare path do it through `.route(..)` / `.at(..)` / attributes,
- * which are no verb-suffix calls. */
-static inline bool cbm_pipeline_rust_client_verb_call(const CBMCall *call, CBMLanguage lang) {
-    if (lang != CBM_LANG_RUST) {
-        return false;
-    }
-    const char *method = cbm_service_pattern_route_method(call->callee_name);
-    return method && strcmp(method, "ANY") != 0 && call->first_string_arg &&
-           call->first_string_arg[0] == '/' && call->arg_count <= 1 && !call->second_arg_name;
-}
-
 /* A resolver row that proves the call's receiver is a type OUTSIDE the project:
  * PHP `$r->m()` / `R::m()` where `R` is imported from a vendor namespace
  * (#1186). When its target has no graph node, it rules out every name-only
@@ -376,19 +362,25 @@ static inline bool cbm_pipeline_lsp_external_receiver(const CBMResolvedCall *res
 }
 
 /* The service-pattern name of a call: its callee text, or, when that names no
- * service and the LSP proved the receiver a vendor class, the vendor method
- * (`GuzzleClient::get` -> `GuzzleHttp.Client.get`). The extractor names a
- * scoped call by its method alone, and such a call never reaches the
- * registry, so the vendor class is its only service evidence (#1186). */
+ * service and the LSP proved the receiver/target is an external client library
+ * — PHP vendor class (`GuzzleClient::get` -> `GuzzleHttp.Client.get`, #1186)
+ * or Rust external crate client (`c.get` -> `reqwest.Client.get`, #3114) —
+ * that external QN. For Rust external HTTP targets, require a known HTTP verb
+ * suffix so non-request helpers (`reqwest.Url.parse`) do not mint HTTP_CALLS. */
 static inline const char *cbm_pipeline_service_name(const CBMCall *call,
                                                     const CBMResolvedCall *external,
-                                                    cbm_svc_kind_t *kind) {
+                                                    bool rust_external, cbm_svc_kind_t *kind) {
     *kind = cbm_service_pattern_match(call->callee_name);
-    if (*kind == CBM_SVC_NONE && cbm_pipeline_lsp_external_receiver(external) &&
-        external->callee_qn && external->callee_qn[0]) {
-        *kind = cbm_service_pattern_match(external->callee_qn);
-        if (*kind != CBM_SVC_NONE) {
-            return external->callee_qn;
+    if (*kind == CBM_SVC_NONE && external && external->callee_qn && external->callee_qn[0]) {
+        bool php_ext = cbm_pipeline_lsp_external_receiver(external);
+        if (php_ext || rust_external) {
+            cbm_svc_kind_t ext_kind = cbm_service_pattern_match(external->callee_qn);
+            if (ext_kind != CBM_SVC_NONE &&
+                (!rust_external || ext_kind != CBM_SVC_HTTP ||
+                 cbm_service_pattern_http_method(external->callee_qn) != NULL)) {
+                *kind = ext_kind;
+                return external->callee_qn;
+            }
         }
     }
     return call->callee_name;

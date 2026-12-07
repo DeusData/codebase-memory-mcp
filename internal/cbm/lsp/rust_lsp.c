@@ -5979,6 +5979,15 @@ static void rust_build_local_registry_with_scratch(CBMArena *arena, CBMArena *bu
     /* Phase B: walk the AST to extract struct fields + record `impl Trait
      * for Type` linkage as embedded types. */
     if (!ts_node_is_null(root)) {
+        RustLSPContext tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.arena = arena;
+        tmp.source = source;
+        tmp.source_len = (int)strlen(source);
+        tmp.registry = reg;
+        tmp.module_qn = module_qn;
+        rust_collect_uses(&tmp, root);
+
         uint32_t nc = ts_node_child_count(root);
         for (uint32_t i = 0; i < nc; i++) {
             TSNode top = ts_node_child(root, i);
@@ -6011,14 +6020,6 @@ static void rust_build_local_registry_with_scratch(CBMArena *arena, CBMArena *bu
                         char *fname = cbm_node_text(arena, fn, source);
                         if (!fname)
                             continue;
-                        /* Build a temporary context for parsing types. */
-                        RustLSPContext tmp;
-                        memset(&tmp, 0, sizeof(tmp));
-                        tmp.arena = arena;
-                        tmp.source = source;
-                        tmp.source_len = (int)strlen(source);
-                        tmp.registry = reg;
-                        tmp.module_qn = module_qn;
                         const CBMType *ft_t = rust_parse_type_node(&tmp, ft);
                         fld_names[fld_count] = fname;
                         fld_types[fld_count] = ft_t;

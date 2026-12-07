@@ -21570,12 +21570,13 @@ TEST(pipeline_rust_url_helper_mints_http_call_issue3115) {
     PASS();
 }
 
-/* #3114: a verb-suffix call on a reqwest client with a literal path is an
- * outgoing request, not a route registration. Typed local, `&Client`
- * parameter and struct field all give one HTTP_CALLS edge and no CALLS edge
- * into a Route. Controls: an axum `.route(..)` and a handler-taking
- * `app.get(path, handler)` stay registrations. Pad files select the parallel
- * resolver. */
+/* #3114: Rust HTTP client calls (reqwest typed local / `&Client` param / struct
+ * field / `reqwest::get`, plus Rocket `local::blocking::Client`) produce
+ * HTTP_CALLS edges and no route-registration CALLS edges. Controls: exact count
+ * on `app.get` + `app.route`, a Gotham-shaped single-arg `route.get("/bag").to`
+ * stays a route registration (0 HTTP_CALLS), and `HashMap::get("/etc/hosts")`
+ * produces neither HTTP_CALLS nor a route registration. Pad files select the
+ * parallel resolver. */
 static int rust_http_client_not_route_case(int pad_files, const char *db_name) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_client_route_XXXXXX");
@@ -21584,6 +21585,7 @@ static int rust_http_client_not_route_case(int pad_files, const char *db_name) {
     }
     write_temp_file(tmp, "src/lib.rs",
                     "use reqwest::Client;\n"
+                    "use std::collections::HashMap;\n"
                     "\n"
                     "pub fn typed_local() {\n"
                     "    let c = Client::new();\n"
@@ -21601,10 +21603,28 @@ static int rust_http_client_not_route_case(int pad_files, const char *db_name) {
                     "    }\n"
                     "}\n"
                     "\n"
+                    "pub fn free_verb() {\n"
+                    "    let _ = reqwest::get(\"/v2/items\");\n"
+                    "}\n"
+                    "\n"
+                    "pub fn rocket_client(c: &rocket::local::blocking::Client) {\n"
+                    "    let _ = c.get(\"/hbs/txt_test\");\n"
+                    "}\n"
+                    "\n"
                     "pub fn health() {}\n"
                     "pub fn register(app: Router) {\n"
                     "    app.get(\"/health\", health);\n"
                     "    app.route(\"/ping\", get(health));\n"
+                    "}\n"
+                    "\n"
+                    "pub fn bag_index() {}\n"
+                    "pub fn gotham_register(route: &mut RouterBuilder) {\n"
+                    "    route.get(\"/bag\").to(bag_index);\n"
+                    "}\n"
+                    "\n"
+                    "pub fn map_lookup() {\n"
+                    "    let m: HashMap<String, String> = HashMap::new();\n"
+                    "    let _ = m.get(\"/etc/hosts\");\n"
                     "}\n");
     cbm_pipeline_t *p = NULL;
     cbm_store_t *s = rust_fixture_run(tmp, pad_files, db_name, &p);
@@ -21614,10 +21634,19 @@ static int rust_http_client_not_route_case(int pad_files, const char *db_name) {
     int get = http_calls_to_route(s, project, "typed_local", "__route__GET__/v2/users");
     int post = http_calls_to_route(s, project, "typed_param", "__route__POST__/v2/orgs");
     int del = http_calls_to_route(s, project, "field", "__route__DELETE__/v2/sessions");
+    int free_get = http_calls_to_route(s, project, "free_verb", "__route__GET__/v2/items");
+    int rocket_get =
+        http_calls_to_route(s, project, "rocket_client", "__route__GET__/hbs/txt_test");
     int into_route = calls_into_route_count(s, project, "typed_local") +
                      calls_into_route_count(s, project, "typed_param") +
-                     calls_into_route_count(s, project, "field");
+                     calls_into_route_count(s, project, "field") +
+                     calls_into_route_count(s, project, "free_verb") +
+                     calls_into_route_count(s, project, "rocket_client");
     int health = calls_into_route_count(s, project, "register");
+    int gotham_route = calls_into_route_count(s, project, "gotham_register");
+    int gotham_http = http_calls_to_route(s, project, "gotham_register", "__route__GET__/bag");
+    int map_http = http_calls_to_route(s, project, "map_lookup", "__route__GET__/etc/hosts");
+    int map_route = calls_into_route_count(s, project, "map_lookup");
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -21625,8 +21654,14 @@ static int rust_http_client_not_route_case(int pad_files, const char *db_name) {
     ASSERT_EQ(get, 1);
     ASSERT_EQ(post, 1);
     ASSERT_EQ(del, 1);
+    ASSERT_EQ(free_get, 1);
+    ASSERT_EQ(rocket_get, 1);
     ASSERT_EQ(into_route, 0);
-    ASSERT_GTE(health, 1);
+    ASSERT_EQ(health, 2);
+    ASSERT_EQ(gotham_route, 1);
+    ASSERT_EQ(gotham_http, 0);
+    ASSERT_EQ(map_http, 0);
+    ASSERT_EQ(map_route, 0);
     PASS();
 }
 
