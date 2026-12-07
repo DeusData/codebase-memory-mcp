@@ -6100,10 +6100,13 @@ int cbm_store_find_nodes_by_qn_suffix(cbm_store_t *s, const char *project, const
     const char *sql_with_project =
         "SELECT id, project, label, name, qualified_name, file_path, "
         "start_line, end_line, properties FROM nodes "
-        "WHERE project = ?1 AND (qualified_name LIKE ?2 ESCAPE '\\' OR qualified_name = ?3)";
-    const char *sql_any = "SELECT id, project, label, name, qualified_name, file_path, "
-                          "start_line, end_line, properties FROM nodes "
-                          "WHERE (qualified_name LIKE ?1 ESCAPE '\\' OR qualified_name = ?2)";
+        "WHERE project = ?1 AND (REPLACE(qualified_name, '::', '.') LIKE REPLACE(?2, '::', '.') "
+        "ESCAPE '\\' OR REPLACE(qualified_name, '::', '.') = REPLACE(?3, '::', '.'))";
+    const char *sql_any =
+        "SELECT id, project, label, name, qualified_name, file_path, "
+        "start_line, end_line, properties FROM nodes "
+        "WHERE (REPLACE(qualified_name, '::', '.') LIKE REPLACE(?1, '::', '.') "
+        "ESCAPE '\\' OR REPLACE(qualified_name, '::', '.') = REPLACE(?2, '::', '.'))";
 
     sqlite3_stmt *stmt = NULL;
     int rc =
