@@ -5763,7 +5763,11 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     if (semantic_only && vcount == 0) {
         diagnostic_hint = "No semantic matches; use a moderate/full index or broader keywords.";
     } else if (!semantic_only && out.total == 0) {
-        if (has_filters) {
+        if (file_pattern && strpbrk(file_pattern, "^$|()")) {
+            /* file_pattern is a glob; regex metacharacters match literally. */
+            diagnostic_hint = "No results; file_pattern is a glob (* ? **), not a regex, so ^ $ | "
+                              "( ) are literal characters (e.g. src/ui/* instead of ^src/ui/).";
+        } else if (has_filters) {
             diagnostic_hint =
                 "No results match the current filters; broaden or remove filters and retry.";
         }
