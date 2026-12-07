@@ -117,6 +117,19 @@ CFLAGS_PROD = $(CFLAGS_COMMON) -O2 -DCBM_BIND_TS_ALLOCATOR=1 $(TEST_SEAM_DEFINE)
 CXXFLAGS_PROD = $(CXXFLAGS_COMMON) -O2 $(MEMWASTE_VENDOR_CFLAGS) $(TEST_COVERAGE_FLAGS)
 
 # Test flags: debug + sanitizers (override SANITIZE= to disable on Windows)
+# -g1 emits line tables + inline frames (equivalent to -gline-tables-only on
+# Clang and portable to GCC/Apple Clang/MinGW): sanitizer reports keep full
+# file:line stack traces while DWARF shrinks sharply. Override DEBUG_INFO=-g
+# for local debugging sessions that need variable locations.
+DEBUG_INFO ?= -g1
+# Instrumented first-party src/ + internal/ and vendored objects compile at
+# -O2 (the production level, so sanitizers check the codegen that ships);
+# test-suite TUs (tests/*.c) stay at -O1 so negative tests keep their literal
+# codegen; and lsp_all.c (large unity TU) stays at -O1 so cold arm64 GCC
+# sanitizer builds do not stall on one object. All are overridable.
+TEST_OPT ?= -O2
+TEST_SUITE_OPT ?= -O1
+LSP_TEST_OPT ?= -O1
 SANITIZE = -fsanitize=address,undefined -fno-omit-frame-pointer
 EDITOR_TEST_DEFINES = -DCBM_JSON_LIKE_ENABLE_TEST_API=1 \
 	-DCBM_TOML_EDIT_ENABLE_TEST_API=1 -DCBM_YAML_ENABLE_TEST_API=1 \
@@ -139,11 +152,13 @@ CALL_REFERENCE_LOOKUP_TEST_DEFINE = -DCBM_CALL_REFERENCE_LOOKUP_TEST_API=1
 INCREMENTAL_TEST_DEFINE = -DCBM_INCREMENTAL_TEST_API=1
 COVERAGE_MARKER_TEST_DEFINE = -DCBM_COVERAGE_MARKER_TEST_API=1
 MEM_CORE_TEST_DEFINE = -DCBM_MEM_TEST_API=1
-CFLAGS_TEST = $(CFLAGS_COMMON) $(EDITOR_TEST_DEFINES) $(SANITIZED_DEFINE) \
+CFLAGS_TEST_BASE = $(CFLAGS_COMMON) $(EDITOR_TEST_DEFINES) $(SANITIZED_DEFINE) \
 	$(KOTLIN_DEDUP_TEST_DEFINE) $(CALL_REFERENCE_LOOKUP_TEST_DEFINE) \
 	$(INCREMENTAL_TEST_DEFINE) $(COVERAGE_MARKER_TEST_DEFINE) $(MEM_CORE_TEST_DEFINE) $(TEST_COVERAGE_DEFINE) \
-	-g -O1 $(SANITIZE) $(TEST_COVERAGE_FLAGS)
-CXXFLAGS_TEST = $(CXXFLAGS_COMMON) $(SANITIZED_DEFINE) -g -O1 $(SANITIZE) $(TEST_COVERAGE_FLAGS) \
+	$(DEBUG_INFO) $(SANITIZE) $(TEST_COVERAGE_FLAGS)
+CFLAGS_TEST = $(CFLAGS_TEST_BASE) $(TEST_OPT)
+CFLAGS_TEST_SUITES = $(CFLAGS_TEST_BASE) $(TEST_SUITE_OPT)
+CXXFLAGS_TEST = $(CXXFLAGS_COMMON) $(SANITIZED_DEFINE) $(DEBUG_INFO) $(TEST_OPT) $(SANITIZE) $(TEST_COVERAGE_FLAGS) \
 	$(CXX_STDLIB_FLAGS)
 
 # TSan (can't combine with ASan)
@@ -159,11 +174,13 @@ TSAN_SANITIZE = -fsanitize=thread -fno-omit-frame-pointer
 # C++ alike (CXXFLAGS_TSAN here, GRAMMAR_CFLAGS_TEST/TSAN below). Vendored flag
 # sets are left alone: mimalloc, sqlite3, tre, zstd, lz4 and tree-sitter read no
 # macro of ours.
-CFLAGS_TSAN = $(CFLAGS_COMMON) $(EDITOR_TEST_DEFINES) $(KOTLIN_DEDUP_TEST_DEFINE) \
+CFLAGS_TSAN_BASE = $(CFLAGS_COMMON) $(EDITOR_TEST_DEFINES) $(KOTLIN_DEDUP_TEST_DEFINE) \
 	$(CALL_REFERENCE_LOOKUP_TEST_DEFINE) $(INCREMENTAL_TEST_DEFINE) \
 	$(COVERAGE_MARKER_TEST_DEFINE) $(MEM_CORE_TEST_DEFINE) \
-	-DCBM_SANITIZED_BUILD=1 -g -O1 $(TSAN_SANITIZE)
-CXXFLAGS_TSAN = $(CXXFLAGS_COMMON) -DCBM_SANITIZED_BUILD=1 -g -O1 \
+	-DCBM_SANITIZED_BUILD=1 $(DEBUG_INFO) $(TSAN_SANITIZE)
+CFLAGS_TSAN = $(CFLAGS_TSAN_BASE) $(TEST_OPT)
+CFLAGS_TSAN_SUITES = $(CFLAGS_TSAN_BASE) $(TEST_SUITE_OPT)
+CXXFLAGS_TSAN = $(CXXFLAGS_COMMON) -DCBM_SANITIZED_BUILD=1 $(DEBUG_INFO) $(TEST_OPT) \
                 $(TSAN_SANITIZE)
 
 # Windows needs ws2_32 (Winsock), psapi (GetProcessMemoryInfo), shell32
@@ -691,7 +708,7 @@ MIMALLOC_CFLAGS = -std=c11 -O2 -w \
                   -Ivendored/mimalloc/src \
                   -DMI_OVERRIDE=1 -DMI_DEBUG=0 -DMI_PROFILE=0 \
                   $(MIMALLOC_OVERRIDE_DEFINE) $(MIMALLOC_WIN_DEFINE)
-MIMALLOC_CFLAGS_TEST = -std=c11 -g -O1 -w \
+MIMALLOC_CFLAGS_TEST = -std=c11 $(DEBUG_INFO) $(TEST_OPT) -w \
                        -Ivendored/mimalloc/include \
                        -Ivendored/mimalloc/src \
                        -DMI_OVERRIDE=0 $(MIMALLOC_WIN_DEFINE)
@@ -731,7 +748,7 @@ SQLITE3_OMIT_FLAGS = -DSQLITE_OMIT_LOAD_EXTENSION
 SQLITE3_SRC = vendored/sqlite3/sqlite3.c
 SQLITE3_CFLAGS = -std=c11 -O2 -w -DSQLITE_DQS=0 -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5 \
                  $(SQLITE3_OMIT_FLAGS) $(MEMWASTE_VENDOR_CFLAGS)
-SQLITE3_CFLAGS_TEST = -std=c11 -g -O1 -w -DSQLITE_DQS=0 -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5 \
+SQLITE3_CFLAGS_TEST = -std=c11 $(DEBUG_INFO) $(TEST_OPT) -w -DSQLITE_DQS=0 -DSQLITE_THREADSAFE=1 -DSQLITE_ENABLE_FTS5 \
                       $(SQLITE3_OMIT_FLAGS)
 
 # TRE regex (vendored, Windows only — POSIX uses system <regex.h>)
@@ -1030,10 +1047,16 @@ BUILD_DIR = build/c
 # references fails to link. GRAMMAR_CFLAGS_TEST always carries the define.
 GRAMMAR_CFLAGS = -std=c11 -D_DEFAULT_SOURCE -O2 -w -I$(CBM_DIR) -I$(TS_INCLUDE) -I$(TS_SRC) \
                  $(TEST_SEAM_DEFINE) $(MEMWASTE_VENDOR_CFLAGS)
-GRAMMAR_CFLAGS_TEST = -std=c11 -D_DEFAULT_SOURCE -g -O1 -w -I$(CBM_DIR) -I$(TS_INCLUDE) -I$(TS_SRC) \
+# GRAMMAR_CFLAGS_TEST/TSAN: vendored grammars + tree-sitter runtime at TEST_OPT.
+# LSP_CFLAGS_TEST/TSAN: first-party lsp_all.c unity TU at LSP_TEST_OPT (-O1).
+GRAMMAR_CFLAGS_TEST = -std=c11 -D_DEFAULT_SOURCE $(DEBUG_INFO) $(TEST_OPT) -w -I$(CBM_DIR) -I$(TS_INCLUDE) -I$(TS_SRC) \
                       -DCBM_ENABLE_TEST_SEAMS=1 $(SANITIZED_DEFINE) $(SANITIZE)
-GRAMMAR_CFLAGS_TSAN = -std=c11 -D_DEFAULT_SOURCE -g -O1 -w -I$(CBM_DIR) -I$(TS_INCLUDE) -I$(TS_SRC) \
+LSP_CFLAGS_TEST = -std=c11 -D_DEFAULT_SOURCE $(DEBUG_INFO) $(LSP_TEST_OPT) -w -I$(CBM_DIR) -I$(TS_INCLUDE) -I$(TS_SRC) \
+                  -DCBM_ENABLE_TEST_SEAMS=1 $(SANITIZED_DEFINE) $(SANITIZE)
+GRAMMAR_CFLAGS_TSAN = -std=c11 -D_DEFAULT_SOURCE $(DEBUG_INFO) $(TEST_OPT) -w -I$(CBM_DIR) -I$(TS_INCLUDE) -I$(TS_SRC) \
                       -DCBM_ENABLE_TEST_SEAMS=1 -DCBM_SANITIZED_BUILD=1 $(TSAN_SANITIZE)
+LSP_CFLAGS_TSAN = -std=c11 -D_DEFAULT_SOURCE $(DEBUG_INFO) $(LSP_TEST_OPT) -w -I$(CBM_DIR) -I$(TS_INCLUDE) -I$(TS_SRC) \
+                  -DCBM_ENABLE_TEST_SEAMS=1 -DCBM_SANITIZED_BUILD=1 $(TSAN_SANITIZE)
 
 # Object files for grammars + ts_runtime + lsp_all + preprocessor
 GRAMMAR_OBJS_TEST = $(patsubst $(CBM_DIR)/%.c,$(BUILD_DIR)/%.o,$(GRAMMAR_SRCS))
@@ -1081,14 +1104,14 @@ TSAN_RUNNER_OBJS = $(patsubst %.c,$(BUILD_DIR)/s/%.o,$(ALL_TEST_SRCS) $(CORE_C_S
 PROD_BIN_OBJS = $(patsubst %.c,$(BUILD_DIR)/p/%.o,$(MAIN_SRC) $(CORE_C_SRCS))
 PROD_UI_BIN_OBJS = $(patsubst %.c,$(BUILD_DIR)/p/%.o,$(MAIN_SRC) $(CORE_C_SRCS_WITH_ASSETS))
 
-TEST_BUILD_CONFIG_SIG := CC=$(CC)|CXX=$(CXX)|SANITIZE=$(SANITIZE)|TEST_COVERAGE=$(TEST_COVERAGE)|CXX_STDLIB_FLAGS=$(CXX_STDLIB_FLAGS)|ZSTD_EXTRA_CFLAGS=$(ZSTD_EXTRA_CFLAGS)
+TEST_BUILD_CONFIG_SIG := CC=$(CC)|CXX=$(CXX)|SANITIZE=$(SANITIZE)|TEST_COVERAGE=$(TEST_COVERAGE)|CXX_STDLIB_FLAGS=$(CXX_STDLIB_FLAGS)|ZSTD_EXTRA_CFLAGS=$(ZSTD_EXTRA_CFLAGS)|DEBUG_INFO=$(DEBUG_INFO)|TEST_OPT=$(TEST_OPT)|TEST_SUITE_OPT=$(TEST_SUITE_OPT)|LSP_TEST_OPT=$(LSP_TEST_OPT)
 test-build-config-check:
 $(BUILD_DIR)/.test-build-config: test-build-config-check | $(BUILD_DIR)
 	@printf '%s\n' '$(TEST_BUILD_CONFIG_SIG)' > $@.tmp
 	@if cmp -s $@.tmp $@; then rm -f $@.tmp; \
 	else mv -f $@.tmp $@; rm -f $(BUILD_DIR)/test-runner $(BUILD_DIR)/test-runner-image-probe $(BUILD_DIR)/test-repro-runner $(BUILD_DIR)/test-foundation $(BUILD_DIR)/cbm-fuzz; fi
 
-TSAN_BUILD_CONFIG_SIG := CC=$(CC)|CXX=$(CXX)|TSAN_SANITIZE=$(TSAN_SANITIZE)|CXX_STDLIB_FLAGS=$(CXX_STDLIB_FLAGS)
+TSAN_BUILD_CONFIG_SIG := CC=$(CC)|CXX=$(CXX)|TSAN_SANITIZE=$(TSAN_SANITIZE)|CXX_STDLIB_FLAGS=$(CXX_STDLIB_FLAGS)|DEBUG_INFO=$(DEBUG_INFO)|TEST_OPT=$(TEST_OPT)|TEST_SUITE_OPT=$(TEST_SUITE_OPT)|LSP_TEST_OPT=$(LSP_TEST_OPT)
 tsan-build-config-check:
 $(BUILD_DIR)/.tsan-build-config: tsan-build-config-check | $(BUILD_DIR)
 	@printf '%s\n' '$(TSAN_BUILD_CONFIG_SIG)' > $@.tmp
@@ -1129,7 +1152,7 @@ $(BUILD_DIR)/ts_runtime.o: $(TS_RUNTIME_DEPS) $(BUILD_DIR)/.test-build-config | 
 	$(CC) $(GRAMMAR_CFLAGS_TEST) -c -o $@ $<
 
 $(BUILD_DIR)/lsp_all.o: $(CBM_DIR)/lsp_all.c $(BUILD_DIR)/.test-build-config | $(BUILD_DIR)
-	$(CC) $(GRAMMAR_CFLAGS_TEST) $(SANITIZE) $(TEST_COVERAGE_FLAGS) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+	$(CC) $(LSP_CFLAGS_TEST) $(TEST_COVERAGE_FLAGS) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
 $(BUILD_DIR)/preprocessor.o: $(CBM_DIR)/preprocessor.cpp $(BUILD_DIR)/.test-build-config | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS_TEST) -w -I$(CBM_DIR)/vendored -c -o $@ $<
@@ -1141,7 +1164,7 @@ $(BUILD_DIR)/tsan_ts_runtime.o: $(TS_RUNTIME_DEPS) $(BUILD_DIR)/.tsan-build-conf
 	$(CC) $(GRAMMAR_CFLAGS_TSAN) -c -o $@ $<
 
 $(BUILD_DIR)/tsan_lsp_all.o: $(CBM_DIR)/lsp_all.c $(BUILD_DIR)/.tsan-build-config | $(BUILD_DIR)
-	$(CC) $(GRAMMAR_CFLAGS_TSAN) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+	$(CC) $(LSP_CFLAGS_TSAN) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
 $(BUILD_DIR)/tsan_preprocessor.o: $(CBM_DIR)/preprocessor.cpp $(BUILD_DIR)/.tsan-build-config | $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS_TSAN) -w -I$(CBM_DIR)/vendored -c -o $@ $<
@@ -1223,13 +1246,13 @@ endif
 LZ4_OBJ_TEST = $(BUILD_DIR)/test_lz4.o $(BUILD_DIR)/test_lz4hc.o
 LZ4_OBJ_TSAN = $(BUILD_DIR)/tsan_lz4.o $(BUILD_DIR)/tsan_lz4hc.o
 $(BUILD_DIR)/test_lz4.o: $(CBM_DIR)/vendored/lz4/lz4.c $(BUILD_DIR)/.test-build-config | $(BUILD_DIR)
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 $(SANITIZE) -w -I$(CBM_DIR) -c -o $@ $<
+	$(CC) -std=c11 -D_DEFAULT_SOURCE $(DEBUG_INFO) $(TEST_OPT) $(SANITIZE) -w -I$(CBM_DIR) -c -o $@ $<
 $(BUILD_DIR)/test_lz4hc.o: $(CBM_DIR)/vendored/lz4/lz4hc.c $(BUILD_DIR)/.test-build-config | $(BUILD_DIR)
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 $(SANITIZE) -w -I$(CBM_DIR)/vendored/lz4 -c -o $@ $<
+	$(CC) -std=c11 -D_DEFAULT_SOURCE $(DEBUG_INFO) $(TEST_OPT) $(SANITIZE) -w -I$(CBM_DIR)/vendored/lz4 -c -o $@ $<
 $(BUILD_DIR)/tsan_lz4.o: $(CBM_DIR)/vendored/lz4/lz4.c $(BUILD_DIR)/.tsan-build-config | $(BUILD_DIR)
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 $(TSAN_SANITIZE) -w -I$(CBM_DIR) -c -o $@ $<
+	$(CC) -std=c11 -D_DEFAULT_SOURCE $(DEBUG_INFO) $(TEST_OPT) $(TSAN_SANITIZE) -w -I$(CBM_DIR) -c -o $@ $<
 $(BUILD_DIR)/tsan_lz4hc.o: $(CBM_DIR)/vendored/lz4/lz4hc.c $(BUILD_DIR)/.tsan-build-config | $(BUILD_DIR)
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 $(TSAN_SANITIZE) -w -I$(CBM_DIR)/vendored/lz4 -c -o $@ $<
+	$(CC) -std=c11 -D_DEFAULT_SOURCE $(DEBUG_INFO) $(TEST_OPT) $(TSAN_SANITIZE) -w -I$(CBM_DIR)/vendored/lz4 -c -o $@ $<
 
 # Vendored zstd (test build)
 # ZSTD_EXTRA_CFLAGS: hook for sanitizer lanes. The MSan lane needs
@@ -1243,9 +1266,9 @@ $(BUILD_DIR)/tsan_lz4hc.o: $(CBM_DIR)/vendored/lz4/lz4hc.c $(BUILD_DIR)/.tsan-bu
 ZSTD_OBJ_TEST = $(BUILD_DIR)/test_zstd.o
 ZSTD_OBJ_TSAN = $(BUILD_DIR)/tsan_zstd.o
 $(BUILD_DIR)/test_zstd.o: $(CBM_DIR)/vendored/zstd/zstd.c $(BUILD_DIR)/.test-build-config | $(BUILD_DIR)
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 $(SANITIZE) $(ZSTD_EXTRA_CFLAGS) -w -I$(CBM_DIR)/vendored/zstd -c -o $@ $<
+	$(CC) -std=c11 -D_DEFAULT_SOURCE $(DEBUG_INFO) $(TEST_OPT) $(SANITIZE) $(ZSTD_EXTRA_CFLAGS) -w -I$(CBM_DIR)/vendored/zstd -c -o $@ $<
 $(BUILD_DIR)/tsan_zstd.o: $(CBM_DIR)/vendored/zstd/zstd.c $(BUILD_DIR)/.tsan-build-config | $(BUILD_DIR)
-	$(CC) -std=c11 -D_DEFAULT_SOURCE -g -O1 $(TSAN_SANITIZE) -w -I$(CBM_DIR)/vendored/zstd -c -o $@ $<
+	$(CC) -std=c11 -D_DEFAULT_SOURCE $(DEBUG_INFO) $(TEST_OPT) $(TSAN_SANITIZE) -w -I$(CBM_DIR)/vendored/zstd -c -o $@ $<
 
 # nomic-embed-code pretrained vector blob
 UNIXCODER_OBJ = $(BUILD_DIR)/unixcoder_blob.o
@@ -1271,7 +1294,9 @@ IMAGE_PROBE_FOUNDATION_SRCS = $(filter-out src/foundation/workspace.c src/founda
 IMAGE_PROBE_SRCS = tests/image_probe_main.c tests/image_probe_roles.c \
                    src/daemon/daemon.c src/daemon/ipc.c src/daemon/runtime.c \
                    src/daemon/service.c $(IMAGE_PROBE_FOUNDATION_SRCS)
-CFLAGS_IMAGE_PROBE = $(filter-out $(TEST_COVERAGE_FLAGS) $(TEST_COVERAGE_DEFINE),$(CFLAGS_TEST))
+CFLAGS_IMAGE_PROBE_BASE = $(filter-out $(TEST_COVERAGE_FLAGS) $(TEST_COVERAGE_DEFINE),$(CFLAGS_TEST_BASE))
+CFLAGS_IMAGE_PROBE = $(CFLAGS_IMAGE_PROBE_BASE) $(TEST_OPT)
+CFLAGS_IMAGE_PROBE_SUITES = $(CFLAGS_IMAGE_PROBE_BASE) $(TEST_SUITE_OPT)
 
 # TRE_OBJ_* is empty except on Windows, where compat_regex.c is backed by TRE.
 $(BUILD_DIR)/test-runner-image-probe: $(IMAGE_PROBE_TEST_OBJS) $(MIMALLOC_OBJ_TEST) $(TRE_OBJ_TEST) $(PROJECT_HDRS) | $(BUILD_DIR)
@@ -1651,6 +1676,7 @@ diag:
 	@echo "=== diagnostic lane: $(shell $(DIAG_LLVM_BIN)/clang --version | head -1) ==="
 	$(MAKE) -f Makefile.cbm build/diag/test-runner \
 		CC=$(DIAG_LLVM_BIN)/clang CXX=$(DIAG_LLVM_BIN)/clang++ BUILD_DIR=build/diag \
+		TEST_OPT=-O1 DEBUG_INFO=-g \
 		SANITIZE="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-optimize-sibling-calls"
 	ASAN_OPTIONS="detect_stack_use_after_return=1:strict_string_checks=1:detect_stack_use_after_scope=1" \
 		./build/diag/test-runner
@@ -1833,11 +1859,24 @@ OBJ_SUBDIRS = $(patsubst %/,%,$(sort $(dir $(ALL_FIRST_PARTY_OBJS))))
 $(OBJ_SUBDIRS):
 	@mkdir -p $@
 
+# GNU Make 3.81 (macOS) resolves pattern rules in declaration order, not by
+# shortest stem: keep each */tests/%.o rule BEFORE its generic */%.o rule so
+# test-suite TUs compile at TEST_SUITE_OPT while first-party src/ and
+# internal/ sources compile at TEST_OPT.
+$(BUILD_DIR)/t/tests/%.o: tests/%.c $(BUILD_DIR)/.test-build-config | $$(@D)
+	$(CC) $(CFLAGS_TEST_SUITES) -Itests -Itests/repro -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+
 $(BUILD_DIR)/t/%.o: %.c $(BUILD_DIR)/.test-build-config | $$(@D)
 	$(CC) $(CFLAGS_TEST) -Itests -Itests/repro -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
+$(BUILD_DIR)/i/tests/%.o: tests/%.c $(BUILD_DIR)/.test-build-config | $$(@D)
+	$(CC) $(CFLAGS_IMAGE_PROBE_SUITES) -Itests -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+
 $(BUILD_DIR)/i/%.o: %.c $(BUILD_DIR)/.test-build-config | $$(@D)
 	$(CC) $(CFLAGS_IMAGE_PROBE) -Itests -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+
+$(BUILD_DIR)/s/tests/%.o: tests/%.c $(BUILD_DIR)/.tsan-build-config | $$(@D)
+	$(CC) $(CFLAGS_TSAN_SUITES) -Itests -Itests/repro -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
 $(BUILD_DIR)/s/%.o: %.c $(BUILD_DIR)/.tsan-build-config | $$(@D)
 	$(CC) $(CFLAGS_TSAN) -Itests -Itests/repro -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
