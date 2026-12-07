@@ -151,6 +151,12 @@ typedef struct {
     uint32_t nmethods;
     uint32_t svc_start;
     uint32_t svc_end;
+    uint64_t visited; /* nodes visited (growth tests read them with the steps) */
+    /* the depth of the node whose subtree the walk does not visit, while
+     * `muted`: a step below it does nothing */
+    uint32_t mute_depth;
+    bool muted;
+    bool failed; /* memory ran out: the walk visits nothing more */
 } sc_walk_t;
 
 /* The definition of `label` named `name` that starts on `line`; -1 when there
@@ -465,51 +471,74 @@ static void sc_leave(sc_walk_t *w, uint32_t depth) {
     }
 }
 
-/* Depth-first over the tree with a cursor (no recursion). Returns the nodes
- * visited; stops early only when memory runs out. */
-static uint64_t sc_walk_tree(sc_walk_t *w, TSNode root) {
-    uint64_t visited = 0;
-    TSTreeCursor cur = ts_tree_cursor_new(root);
-    uint32_t depth = 0;
+/* ── The walk: begin, one step per node, end ──────────────────────── */
+
+/* One node at cursor depth `depth`, in depth-first order (a node before its
+ * children). Returns whether the walk descends into it. A step below a node
+ * the walk does not descend into, or after memory ran out, does nothing:
+ * that node is not visited. */
+static bool sc_step(sc_walk_t *w, TSNode n, uint32_t depth) {
+    if (w->failed) {
+        return false;
+    }
+    if (w->muted) {
+        if (depth > w->mute_depth) {
+            return false;
+        }
+        w->muted = false;
+    }
+    w->visited++;
+    sc_leave(w, depth);
+    w->depth = depth;
+    if (strcmp(ts_node_type(n), "ERROR") == 0) {
+        /* a parse the facts cannot trust: what follows is not proven, and
+         * what it holds may or may not be meant */
+        if (!sc_grow(w->ctx->arena, NULL, 0, &w->cond_depth, w->ncond, &w->cap_cond)) {
+            w->failed = true;
+            return false;
+        }
+        w->cond_depth[w->ncond++] = depth;
+        sc_emit(w, CBM_SCOPE_OPAQUE, NULL, NULL, -1, ts_node_end_byte(n), 0);
+    }
+    bool failed = false;
+    bool descend = sc_visit(w, n, &failed);
+    if (failed) {
+        w->failed = true;
+        return false;
+    }
+    if (!descend) {
+        w->muted = true;
+        w->mute_depth = depth;
+    }
+    return descend;
+}
+
+/* The walk on its own, from the cursor's node (at `depth`) to the end of the
+ * cursor's tree, descending only where a step says so. */
+static void sc_walk_rest(sc_walk_t *w, TSTreeCursor *cur, uint32_t depth) {
     for (;;) {
-        TSNode n = ts_tree_cursor_current_node(&cur);
-        visited++;
-        sc_leave(w, depth);
-        w->depth = depth;
-        if (strcmp(ts_node_type(n), "ERROR") == 0) {
-            /* a parse the facts cannot trust: what follows is not proven, and
-             * what it holds may or may not be meant */
-            if (!sc_grow(w->ctx->arena, NULL, 0, &w->cond_depth, w->ncond, &w->cap_cond)) {
-                break;
-            }
-            w->cond_depth[w->ncond++] = depth;
-            sc_emit(w, CBM_SCOPE_OPAQUE, NULL, NULL, -1, ts_node_end_byte(n), 0);
+        bool descend = sc_step(w, ts_tree_cursor_current_node(cur), depth);
+        if (w->failed) {
+            return;
         }
-        bool failed = false;
-        bool descend = sc_visit(w, n, &failed);
-        if (failed) {
-            break;
-        }
-        if (descend && ts_tree_cursor_goto_first_child(&cur)) {
+        if (descend && ts_tree_cursor_goto_first_child(cur)) {
             depth++;
             continue;
         }
         bool moved = false;
         while (!moved) {
-            if (ts_tree_cursor_goto_next_sibling(&cur)) {
+            if (ts_tree_cursor_goto_next_sibling(cur)) {
                 moved = true;
-            } else if (depth == 0 || !ts_tree_cursor_goto_parent(&cur)) {
+            } else if (depth == 0 || !ts_tree_cursor_goto_parent(cur)) {
                 break;
             } else {
                 depth--;
             }
         }
         if (!moved) {
-            break;
+            return;
         }
     }
-    ts_tree_cursor_delete(&cur);
-    return visited;
 }
 
 /* The file's package: the first named child of its package statement. */
@@ -526,52 +555,77 @@ static const char *sc_package(sc_walk_t *w, TSNode root) {
     return "";
 }
 
-void cbm_extract_scope(CBMExtractCtx *ctx) {
+/* The walk of one file, before its first step: NULL for a language without a
+ * row, and when memory ran out (no events then). Lives in the file's arena. */
+static sc_walk_t *sc_begin(CBMExtractCtx *ctx) {
     const sc_lang_t *lang = ctx ? sc_lang(ctx->language) : NULL;
     if (!lang || ts_node_is_null(ctx->root)) {
-        return;
+        return NULL;
     }
-    sc_walk_t w = {.ctx = ctx, .lang = lang, .pkg = ""};
+    sc_walk_t *w = cbm_arena_alloc(ctx->arena, sizeof(*w));
+    if (!w) {
+        return NULL;
+    }
+    *w = (sc_walk_t){.ctx = ctx, .lang = lang, .pkg = ""};
     if (lang->package_kind) {
-        w.pkg = sc_package(&w, ctx->root);
+        w->pkg = sc_package(w, ctx->root);
     }
-    if (lang->service_kind && !sc_names_of(&w, ctx->root, lang->service_kind, &w.svcs, &w.nsvcs)) {
-        return;
+    if (lang->service_kind && !sc_names_of(w, ctx->root, lang->service_kind, &w->svcs, &w->nsvcs)) {
+        return NULL;
     }
     const CBMDefArray *defs = &ctx->result->defs;
     if (defs->count > 0) {
-        w.defs = cbm_arena_alloc(ctx->arena, (size_t)defs->count * sizeof(*w.defs));
-        if (!w.defs) {
-            return;
+        w->defs = cbm_arena_alloc(ctx->arena, (size_t)defs->count * sizeof(*w->defs));
+        if (!w->defs) {
+            return NULL;
         }
         for (int i = 0; i < defs->count; i++) {
-            w.defs[w.ndefs++] = (sc_ref_t){defs->items[i].start_line, i};
+            w->defs[w->ndefs++] = (sc_ref_t){defs->items[i].start_line, i};
         }
-        qsort(w.defs, (size_t)w.ndefs, sizeof(*w.defs), sc_ref_cmp);
+        qsort(w->defs, (size_t)w->ndefs, sizeof(*w->defs), sc_ref_cmp);
     }
     const CBMImportArray *imps = &ctx->result->imports;
     if (imps->count > 0) {
-        w.imps = cbm_arena_alloc(ctx->arena, (size_t)imps->count * sizeof(*w.imps));
-        if (!w.imps) {
-            return;
+        w->imps = cbm_arena_alloc(ctx->arena, (size_t)imps->count * sizeof(*w->imps));
+        if (!w->imps) {
+            return NULL;
         }
         for (int i = 0; i < imps->count; i++) {
             if (imps->items[i].module_path) {
-                w.imps[w.nimps++] = (sc_ref_t){imps->items[i].start_byte, i};
+                w->imps[w->nimps++] = (sc_ref_t){imps->items[i].start_byte, i};
             }
         }
-        qsort(w.imps, (size_t)w.nimps, sizeof(*w.imps), sc_ref_cmp);
+        qsort(w->imps, (size_t)w->nimps, sizeof(*w->imps), sc_ref_cmp);
     }
-    uint64_t visited = sc_walk_tree(&w, ctx->root);
+    return w;
+}
+
+/* After the last step, also when memory ran out during the walk. */
+static void sc_end(sc_walk_t *w) {
+    if (!w) {
+        return;
+    }
+    CBMExtractCtx *ctx = w->ctx;
     if (ts_node_has_error(ctx->root)) {
         /* a tree with an error the walk may not meet as an ERROR node (a
          * MISSING token the parser inserted): the compiler rejects the file,
          * so nothing in it is proven */
-        sc_emit(&w, CBM_SCOPE_OPAQUE, NULL, NULL, -1, ts_node_end_byte(ctx->root), 0);
+        sc_emit(w, CBM_SCOPE_OPAQUE, NULL, NULL, -1, ts_node_end_byte(ctx->root), 0);
     }
-    atomic_fetch_add_explicit(&g_scope_nodes_visited, visited + w.steps, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_scope_nodes_visited, w->visited + w->steps, memory_order_relaxed);
     CBMScopeEventArray *ev = &ctx->result->scope;
     if (ev->count > SKIP_ONE) {
         qsort(ev->items, (size_t)ev->count, sizeof(*ev->items), sc_event_cmp);
     }
+}
+
+void cbm_extract_scope(CBMExtractCtx *ctx) {
+    sc_walk_t *w = sc_begin(ctx);
+    if (!w) {
+        return;
+    }
+    TSTreeCursor cur = ts_tree_cursor_new(ctx->root);
+    sc_walk_rest(w, &cur, 0);
+    ts_tree_cursor_delete(&cur);
+    sc_end(w);
 }
