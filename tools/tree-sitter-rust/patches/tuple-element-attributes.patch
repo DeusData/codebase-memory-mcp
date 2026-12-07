@@ -1,0 +1,14 @@
+diff --git a/grammar.js b/grammar.js
+index 4a0ff4b..f9ac401 100644
+--- a/grammar.js
++++ b/grammar.js
+@@ -1147,8 +1147,8 @@ module.exports = grammar({
+       '(',
+       repeat($.attribute_item),
+       seq($._expression, ','),
+-      repeat(seq($._expression, ',')),
+-      optional($._expression),
++      repeat(seq(repeat($.attribute_item), $._expression, ',')),
++      optional(seq(repeat($.attribute_item), $._expression)),
+       ')',
+     ),

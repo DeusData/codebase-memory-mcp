@@ -1,0 +1,43 @@
+================================================================================
+Attributes on tuple elements
+================================================================================
+
+fn build(app: &mut App) {
+    app.add_systems(Update, (
+        draw,
+        #[cfg(feature = "dev")]
+        debug_overlay,
+        draw_status,
+    ));
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    (identifier)
+    (parameters
+      (parameter
+        (identifier)
+        (reference_type
+          (mutable_specifier)
+          (type_identifier))))
+    (block
+      (expression_statement
+        (call_expression
+          (field_expression
+            (identifier)
+            (field_identifier))
+          (arguments
+            (identifier)
+            (tuple_expression
+              (identifier)
+              (attribute_item
+                (attribute
+                  (identifier)
+                  (token_tree
+                    (identifier)
+                    (string_literal
+                      (string_content)))))
+              (identifier)
+              (identifier))))))))
