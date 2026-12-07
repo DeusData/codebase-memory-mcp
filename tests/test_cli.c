@@ -12700,6 +12700,17 @@ TEST(cli_codex_skill_migrates_owned_legacy_to_agents_root) {
     PASS();
 }
 
+TEST(cli_generated_guidance_states_executable_call_forms) {
+    const char *docs[2] = {cbm_get_agent_instructions(), cbm_get_skills()[0].content};
+    for (int i = 0; i < 2; i++) {
+        ASSERT_NOT_NULL(docs[i]);
+        ASSERT_NOT_NULL(strstr(docs[i], "shorthand"));
+        ASSERT_NOT_NULL(strstr(docs[i], "{\"name_pattern\": \".*OrderHandler.*\"}"));
+        ASSERT_NOT_NULL(strstr(docs[i], "tools[\"codebase-memory-mcp\"].search_graph({"));
+    }
+    PASS();
+}
+
 TEST(cli_codex_skill_migrates_every_released_legacy_payload) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-codex-skill-released-XXXXXX");
@@ -12726,7 +12737,7 @@ TEST(cli_codex_skill_migrates_every_released_legacy_payload) {
     cbm_cli_set_client_selection_for_testing("codex");
 
     size_t released_count = cbm_cli_released_skill_content_count();
-    bool migrated_all = released_count == 5U;
+    bool migrated_all = released_count == 6U;
     for (size_t i = 0U; migrated_all && i < released_count; i++) {
         const char *released = cbm_cli_released_skill_content_at(i);
         test_mkdirp(legacy_dir);
@@ -22089,6 +22100,7 @@ SUITE(cli) {
     RUN_TEST(cli_grok_respects_grok_home);
     RUN_TEST(cli_codex_install_uses_global_activation_pointer_issue1689);
     RUN_TEST(cli_codex_skill_migrates_owned_legacy_to_agents_root);
+    RUN_TEST(cli_generated_guidance_states_executable_call_forms);
     RUN_TEST(cli_codex_skill_migrates_every_released_legacy_payload);
     RUN_TEST(cli_codex_foreign_legacy_does_not_block_shared_clients);
     RUN_TEST(cli_codex_skill_preserves_foreign_legacy_until_force);
