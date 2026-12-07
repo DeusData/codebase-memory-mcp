@@ -1,0 +1,20 @@
+{
+  "grammars": [
+    {
+      "name": "powershell",
+      "camelcase": "PowerShell",
+      "scope": "source.powershell",
+      "path": ".",
+      "file-types": [
+        "ps1",
+        "psm1",
+        "psd1"
+      ]
+    }
+  ],
+  "metadata": {
+    "version": "0.26.6-cbm.1",
+    "license": "MIT",
+    "description": "cbm fork of tree-sitter-powershell @ 65ea691"
+  }
+}

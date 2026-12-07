@@ -948,7 +948,7 @@ TEST(c_thread_local_grammar_limit_is_pinned_issue963) {
  * line named twice. A line range says nothing new the second time, so repeated
  * or overlapping regions must collapse into one. */
 static const char *PS_TWO_ERRORS_ONE_LINE = "Write-Host \"start\"\n"             /* 1 */
-                                            "wsl.exe -- bash -c $Command 2>&1\n" /* 2 */
+                                            "if (1 -eq) { } elseif (2 -ne) { }\n" /* 2 */
                                             "Write-Host \"end\"\n";              /* 3 */
 
 /* An error region that runs to the end of the file stops just after the last
