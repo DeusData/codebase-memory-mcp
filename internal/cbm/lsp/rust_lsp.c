@@ -3456,13 +3456,16 @@ static bool macro_pattern_match(const char *pat, int pat_len, const char *in, in
             int name_end = pp;
             if (name_end == name_start)
                 return false;
+            /* The fragment specifier is copied into this frame, not a static
+             * buffer: parallel extraction runs this matcher on several workers
+             * at once, and a shared buffer let one worker's specifier replace
+             * another's before macro_consume_fragment read it. */
+            char frag_buf[16];
             const char *frag = "tt";
             if (pp < pat_len && pat[pp] == ':') {
                 pp++;
                 int frag_start = pp;
                 pp = macro_consume_ident(pat, pat_len, pp);
-                /* Copy frag into a small buffer. */
-                static char frag_buf[16];
                 int fl = pp - frag_start;
                 if (fl > 0 && fl < (int)sizeof(frag_buf)) {
                     memcpy(frag_buf, pat + frag_start, fl);

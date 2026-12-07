@@ -405,6 +405,10 @@ typedef struct {
 } CBMCallArg;
 
 #define CBM_MAX_CALL_ARGS 8
+/* CBMCall.enclosing_class beside 1 + a definition index (Dart only). */
+#define CBM_CALL_CLASS_UNKNOWN 0
+#define CBM_CALL_CLASS_UNDEFINED 0xFFFE
+#define CBM_CALL_CLASS_NONE 0xFFFF
 /* Swift trailing-closure capture bound (#2061): more than this on one call
  * marks the call truncated and the overload matcher fails closed. */
 #define CBM_MAX_TRAILING_CLOSURES 8
@@ -467,8 +471,12 @@ typedef struct {
                                      // C++ operator). Never fall back to textual resolution.
     bool callee_is_locally_bound;    // bare call foo() whose callee identifier is bound as a
                                      // parameter of an enclosing function, so it cannot be the
-                                     // module-level foo. Python only today. Read by the
-                                     // weak-local-binding guard. Default false.
+                                     // module-level foo. Python, and Dart: there set at the end
+                                     // of the walk when a local binding (a parameter, local,
+                                     // loop, pattern or catch variable, local function) hides
+                                     // the name at the call. Read by the weak-local-binding
+                                     // guard (Python) and by the site hook's Dart answers
+                                     // (site_bind.c). Default false.
     bool receiver_is_amd_dependency; // JS/TS member call x.foo() whose receiver root x is a
                                      // parameter the factory of an enclosing AMD
                                      // define([...], fn) / require([...], fn) binds to a
@@ -493,6 +501,29 @@ typedef struct {
      * overload matcher then fails closed rather than guessing a partial set. */
     uint8_t trailing_closure_count;
     bool trailing_closure_truncated;
+    /* Dart only (false for every other language): the record's name is no
+     * callee written bare. Dart records a call for a selector that follows an
+     * identifier, and the call is bare only when that selector is the
+     * argument part (`helper()`, `helper<T>()`); after any other selector
+     * (`file.value`, `x[0]`, `x!`) the record names the receiver. A `new`
+     * expression, a call under a parse error and an identifier under a dot
+     * shorthand are no bare call either. Read by the site hook's Dart answers
+     * (site_bind.c). */
+    bool callee_not_bare;
+    /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
+     * class-like declaration around a call inside one of its members' bodies,
+     * whatever node the call is later sourced to (a method, a local function
+     * in it, a constructor's body): 1 + the index of its definition in this
+     * file's defs, or CBM_CALL_CLASS_UNDEFINED inside one that has no
+     * definition (an unnamed extension, an extension type).
+     * CBM_CALL_CLASS_NONE outside any class-like declaration.
+     * CBM_CALL_CLASS_UNKNOWN means no fact, never "no class", and covers two
+     * cases: no fact was recorded (another language, a failed lookup), or one
+     * was withheld, for a call in class-level code (a field initialiser, a
+     * constructor's initialiser list or redirection, a parameter's default),
+     * where the walk does not model what a name binds. Read by the site
+     * hook's Dart answers (site_bind.c). */
+    uint16_t enclosing_class;
     const char **trailing_closure_labels;
 } CBMCall;
 
@@ -1101,6 +1132,13 @@ typedef struct CBMFileResult {
      * `parse_partial` instead. That mismatch is historical, not deliberate —
      * do not copy it. */
     bool parse_unusable;
+    /* The syntax tree holds an ERROR or MISSING node anywhere, as parsed,
+     * before any error region is counted as recovered. Narrower flags:
+     * has_error says the extraction failed (no tree, a timeout), and
+     * parse_incomplete keeps only the regions left once the recovered ones
+     * are subtracted, so a tree with an error can leave both false. Read by
+     * the site hook's Dart call answers only. */
+    bool tree_has_error;
     const char *error_ranges;
     int error_region_count;
     bool is_test_file;
@@ -1645,6 +1683,12 @@ bool cbm_py_namespace_facts_copy(CBMArena *arena, const CBMPyNamespaceFacts *sou
 #ifdef CBM_ENABLE_TEST_SEAMS
 void cbm_py_namespace_test_capture_fail_after(int successful_allocations);
 void cbm_py_namespace_test_copy_fail_after(int successful_allocations);
+/* Lexical tracking failures, on this thread: the next `successful_...`
+ * growths of a Dart walk's kept call sites, or re-entries of an existing
+ * lexical scope (a body taking its signature's scope), succeed and every one
+ * after them fails, until reset with -1 (the default: none fails). */
+void cbm_dart_test_call_site_fail_after(int successful_allocations);
+void cbm_extract_test_scope_reentry_fail_after(int successful_pushes);
 /* Work of building Go structs' embedded-type texts (field-list entries
  * visited plus spelling bytes): the growth test counts it at three sizes. */
 uint64_t cbm_extract_test_go_embedded_work(void);
