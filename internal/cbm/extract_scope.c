@@ -24,6 +24,7 @@
 #include "helpers.h"
 #include "tree_sitter/api.h"
 #include "foundation/constants.h"
+#include "foundation/compat.h" /* CBM_TLS */
 
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -77,6 +78,14 @@ uint64_t cbm_extract_scope_nodes_visited(void) {
     return atomic_load_explicit(&g_scope_nodes_visited, memory_order_relaxed);
 }
 
+/* Steps of the walk on its own (cbm_scope_walk_rest), on this thread: none
+ * while it steps inside the unified walk. */
+static CBM_TLS uint64_t g_scope_solo_steps = 0;
+
+uint64_t cbm_extract_scope_solo_steps(void) {
+    return g_scope_solo_steps;
+}
+
 static const sc_lang_t *sc_lang(CBMLanguage lang) {
     for (size_t i = 0; i < sizeof(SC_LANGS) / sizeof(SC_LANGS[0]); i++) {
         if (SC_LANGS[i].lang == lang) {
@@ -122,7 +131,7 @@ static int sc_lower_bound(const sc_ref_t *refs, int n, uint32_t key, uint64_t *s
     return lo;
 }
 
-typedef struct {
+typedef struct CBMScopeWalk {
     CBMExtractCtx *ctx;
     const sc_lang_t *lang;
     sc_ref_t *defs; /* result->defs by start line */
@@ -477,7 +486,7 @@ static void sc_leave(sc_walk_t *w, uint32_t depth) {
  * children). Returns whether the walk descends into it. A step below a node
  * the walk does not descend into, or after memory ran out, does nothing:
  * that node is not visited. */
-static bool sc_step(sc_walk_t *w, TSNode n, uint32_t depth) {
+bool cbm_scope_step(CBMScopeWalk *w, TSNode n, uint32_t depth) {
     if (w->failed) {
         return false;
     }
@@ -515,9 +524,13 @@ static bool sc_step(sc_walk_t *w, TSNode n, uint32_t depth) {
 
 /* The walk on its own, from the cursor's node (at `depth`) to the end of the
  * cursor's tree, descending only where a step says so. */
-static void sc_walk_rest(sc_walk_t *w, TSTreeCursor *cur, uint32_t depth) {
+void cbm_scope_walk_rest(CBMScopeWalk *w, TSTreeCursor *cur, uint32_t depth) {
+    if (!w) {
+        return;
+    }
     for (;;) {
-        bool descend = sc_step(w, ts_tree_cursor_current_node(cur), depth);
+        g_scope_solo_steps++;
+        bool descend = cbm_scope_step(w, ts_tree_cursor_current_node(cur), depth);
         if (w->failed) {
             return;
         }
@@ -541,6 +554,15 @@ static void sc_walk_rest(sc_walk_t *w, TSTreeCursor *cur, uint32_t depth) {
     }
 }
 
+void cbm_scope_walk_tree(CBMScopeWalk *w) {
+    if (!w) {
+        return;
+    }
+    TSTreeCursor cur = ts_tree_cursor_new(w->ctx->root);
+    cbm_scope_walk_rest(w, &cur, 0);
+    ts_tree_cursor_delete(&cur);
+}
+
 /* The file's package: the first named child of its package statement. */
 static const char *sc_package(sc_walk_t *w, TSNode root) {
     uint32_t c = ts_node_named_child_count(root);
@@ -557,7 +579,7 @@ static const char *sc_package(sc_walk_t *w, TSNode root) {
 
 /* The walk of one file, before its first step: NULL for a language without a
  * row, and when memory ran out (no events then). Lives in the file's arena. */
-static sc_walk_t *sc_begin(CBMExtractCtx *ctx) {
+CBMScopeWalk *cbm_scope_begin(CBMExtractCtx *ctx) {
     const sc_lang_t *lang = ctx ? sc_lang(ctx->language) : NULL;
     if (!lang || ts_node_is_null(ctx->root)) {
         return NULL;
@@ -601,7 +623,7 @@ static sc_walk_t *sc_begin(CBMExtractCtx *ctx) {
 }
 
 /* After the last step, also when memory ran out during the walk. */
-static void sc_end(sc_walk_t *w) {
+void cbm_scope_end(CBMScopeWalk *w) {
     if (!w) {
         return;
     }
@@ -614,18 +636,15 @@ static void sc_end(sc_walk_t *w) {
     }
     atomic_fetch_add_explicit(&g_scope_nodes_visited, w->visited + w->steps, memory_order_relaxed);
     CBMScopeEventArray *ev = &ctx->result->scope;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* CBM_TEST_SCOPE_UNSORTED: the events stay in the order the walk emitted
+     * them (tests compare two routes before the sort as well as after it). */
+    const char *unsorted = getenv("CBM_TEST_SCOPE_UNSORTED");
+    if (unsorted && unsorted[0]) {
+        return;
+    }
+#endif
     if (ev->count > SKIP_ONE) {
         qsort(ev->items, (size_t)ev->count, sizeof(*ev->items), sc_event_cmp);
     }
-}
-
-void cbm_extract_scope(CBMExtractCtx *ctx) {
-    sc_walk_t *w = sc_begin(ctx);
-    if (!w) {
-        return;
-    }
-    TSTreeCursor cur = ts_tree_cursor_new(ctx->root);
-    sc_walk_rest(w, &cur, 0);
-    ts_tree_cursor_delete(&cur);
-    sc_end(w);
 }

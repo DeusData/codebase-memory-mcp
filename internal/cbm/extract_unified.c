@@ -3082,6 +3082,12 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
 }
 
 void cbm_extract_unified(CBMExtractCtx *ctx) {
+    cbm_extract_unified_scoped(ctx, NULL);
+}
+
+void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
+    /* a language without a spec has no scope row either (test_scope_facts.c),
+     * so no scope walk is passed by here */
     const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
     if (!spec) {
         return;
@@ -3155,6 +3161,12 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
             ctx->walk_budget_exhausted = true;
             break;
         }
+        /* The scope walk's step comes before the trivia test: it reads parse
+         * errors, which are extras. It keeps its own account of the subtrees
+         * it does not descend into. */
+        if (scope) {
+            (void)cbm_scope_step(scope, node, depth);
+        }
         bool trivia = is_unified_trivia_node(node);
         bool typespec = is_elixir_typespec_attribute(ctx, node);
         /* Pop on extra nodes too. tree-sitter marks ERROR nodes extra, and an
@@ -3170,6 +3182,8 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
         if (!trivia && !typespec) {
             (void)push_pre_node_scope(ctx, node, spec, &state, depth);
 
+            /* No handler may add or change a definition or an import: the
+             * scope walk read them before this walk began (cbm_scope_begin). */
             handle_string_constants(ctx, node, &state);
             handle_objectscript_type_map(ctx, node, &state);
             handle_url_builders(ctx, node, &state);
@@ -3194,7 +3208,10 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
         /* Lexer-terminal trivia has no semantic work and no descendants. Avoid
          * asking the cursor to construct a child iterator for every one of
          * hundreds of thousands of flat comment siblings. Structured extras
-         * still descend normally. */
+         * still descend normally. An Elixir typespec is not descended into:
+         * a language with a scope row that had one would lose the nodes below
+         * it from its scope walk too, which steps on this cursor. No language
+         * with a row has such a skip. */
         if (!typespec && (!trivia || ts_node_child_count(node) > 0) &&
             ts_tree_cursor_goto_first_child(&cursor)) {
             depth++;
@@ -3218,6 +3235,11 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
 
     cbm_finalize_lexical_usages(ctx, &state);
     ctx->walk_nodes_visited = visited;
+    if (scope && ctx->walk_budget_exhausted) {
+        /* the budget stops the unified walk, not the scope walk: it goes on
+         * alone from the node the budget stopped at */
+        cbm_scope_walk_rest(scope, &cursor, depth);
+    }
     ts_tree_cursor_delete(&occurrence_cursor);
     ts_tree_cursor_delete(&cursor);
 }
