@@ -1813,47 +1813,51 @@ static char *build_wide_holder_java(CBMArena *a, int num_fields) {
         return NULL;
     }
     size_t pos = 0;
-    pos += (size_t)snprintf(src + pos, SRC_CAP - pos, "public class Holder {\n");
+#define APPEND_FMT(...)                                           \
+    do {                                                          \
+        int n_ = snprintf(src + pos, SRC_CAP - pos, __VA_ARGS__); \
+        if (n_ < 0 || (size_t)n_ >= (size_t)SRC_CAP - pos) {      \
+            return NULL;                                          \
+        }                                                         \
+        pos += (size_t)n_;                                        \
+    } while (0)
+
+    APPEND_FMT("public class Holder {\n");
     for (int i = 0; i < num_fields - 2; i++) {
-        pos += (size_t)snprintf(src + pos, SRC_CAP - pos, "  public String f%d;\n", i);
+        APPEND_FMT("  public String f%d;\n", i);
     }
     if (num_fields >= 2) {
-        pos += (size_t)snprintf(src + pos, SRC_CAP - pos, "  public String f%d, f%d;\n",
-                                num_fields - 2, num_fields - 1);
+        APPEND_FMT("  public String f%d, f%d;\n", num_fields - 2, num_fields - 1);
     }
-    pos += (size_t)snprintf(src + pos, SRC_CAP - pos,
-                            "  public static class Inner {\n"
-                            "    public String innerVal;\n"
-                            "  }\n"
-                            "}\n"
-                            "enum Code {\n");
+    APPEND_FMT("  public static class Inner {\n"
+               "    public String innerVal;\n"
+               "  }\n"
+               "}\n"
+               "enum Code {\n");
     for (int i = 0; i < NUM_ENUM_CONSTS; i++) {
-        pos += (size_t)snprintf(src + pos, SRC_CAP - pos, "  C%d%s\n", i,
-                                i + 1 < NUM_ENUM_CONSTS ? "," : ";");
+        APPEND_FMT("  C%d%s\n", i, i + 1 < NUM_ENUM_CONSTS ? "," : ";");
     }
     if (num_fields >= 250) {
-        pos += (size_t)snprintf(
-            src + pos, SRC_CAP - pos,
-            "  public String label() { return \"x\"; }\n"
-            "}\n"
-            "class Runner {\n"
-            "  public int run(Holder h, Holder.Inner in, Code c) {\n"
-            "    int a = h.f0.length();\n"
-            "    int b = h.f249.length();\n"
-            "    int d = h.f%d.length();\n"
-            "    int e = h.f%d.length();\n"
-            "    String u = in.innerVal.toUpperCase();\n"
-            "    String t = c.label().trim();\n"
-            "    return a + b + d + e + u.length() + t.length();\n"
-            "  }\n"
-            "}\n",
-            num_fields - 2, num_fields - 1);
+        APPEND_FMT("  public String label() { return \"x\"; }\n"
+                   "}\n"
+                   "class Runner {\n"
+                   "  public int run(Holder h, Holder.Inner in, Code c) {\n"
+                   "    int a = h.f0.length();\n"
+                   "    int b = h.f249.length();\n"
+                   "    int d = h.f%d.length();\n"
+                   "    int e = h.f%d.length();\n"
+                   "    String u = in.innerVal.toUpperCase();\n"
+                   "    String t = c.label().trim();\n"
+                   "    return a + b + d + e + u.length() + t.length();\n"
+                   "  }\n"
+                   "}\n",
+                   num_fields - 2, num_fields - 1);
     } else {
-        pos += (size_t)snprintf(src + pos, SRC_CAP - pos,
-                                "  public String label() { return \"x\"; }\n"
-                                "}\n");
+        APPEND_FMT("  public String label() { return \"x\"; }\n"
+                   "}\n");
     }
-    return pos < (size_t)SRC_CAP ? src : NULL;
+#undef APPEND_FMT
+    return src;
 }
 
 /* Regression test: a wide Java class with many fields must populate registry

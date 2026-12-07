@@ -5125,6 +5125,7 @@ static void populate_class_fields_from_ast(JavaLSPContext *ctx, CBMTypeRegistry 
     ctx->enclosing_class_qn = class_qn;
     push_enclosing_class(ctx, class_qn);
 
+    /* Cached across the body walk; safe because no type may be registered during the walk. */
     CBMRegisteredType *slot = cbm_registry_first_own_type(reg, class_qn);
     CBMArena *scratch = ctx->func_rows_arena ? ctx->func_rows_arena : ctx->arena;
     enum { FIELD_BATCH_INLINE = 32 };
