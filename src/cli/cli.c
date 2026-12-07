@@ -1827,7 +1827,7 @@ static const char released_skill_content_v0_10_3[] =
 #undef CBM_RELEASED_SKILL_HEADER_QUOTED
 #undef CBM_RELEASED_SKILL_HEADER_UNQUOTED
 
-static const char skill_content[] =
+static const char released_skill_content_v0_12_1[] =
     "---\n"
     "name: codebase-memory\n"
     /* #1554: the value contains "Triggers on: " — a colon-space, which YAML
@@ -1926,6 +1926,145 @@ static const char skill_content[] =
     "HANDLES, IMPLEMENTS, OVERRIDE, USAGE, CALL_REFERENCE, CONFIGURES, REFERENCES_FILE,\n"
     "MENTIONS (doc comment -> referenced code), FILE_CHANGES_WITH, SIMILAR_TO,\n"
     "SEMANTICALLY_RELATED, CONTAINS_FILE, CONTAINS_FOLDER,\n"
+    "INFRA_MAPS (K8s Service -> selected workloads),\n"
+    "DEPENDS_ON (chart / manifest -> dependency, Make rule -> the rules it needs first),\n"
+    "DEPLOYS (what puts manifests / charts on a cluster -> what it puts there),\n"
+    "CONNECTS_TO (workload / compose service -> the Service its environment addresses)\n"
+    "\n"
+    "## Cypher Examples (for query_graph)\n"
+    "```\n"
+    "MATCH (a)-[r:HTTP_CALLS]->(b) RETURN a.name, b.name, r.url_path, "
+    "r.confidence LIMIT 20\n"
+    "MATCH (f:Function) WHERE f.name =~ '.*Handler.*' RETURN f.name, f.file_path\n"
+    "MATCH (a)-[r:CALLS]->(b) WHERE a.name = 'main' RETURN b.name\n"
+    "```\n"
+    "\n"
+    "## Gotchas\n"
+    "1. `search_graph(relationship=\"HTTP_CALLS\")` filters nodes by degree — "
+    "use `query_graph` with Cypher to see actual edges.\n"
+    "2. `query_graph` has a 100k row ceiling — add a Cypher `LIMIT` for broad queries "
+    "or use `search_graph` pagination.\n"
+    "3. `trace_path` needs exact names — use `search_graph(name_pattern=...)` first.\n"
+    "4. `direction=\"outbound\"` misses cross-service callers — use "
+    "`direction=\"both\"`.\n"
+    "5. `search_graph` results default to 50 per page — check `has_more` and use `offset`.\n";
+
+static const char skill_content[] =
+    "---\n"
+    "name: codebase-memory\n"
+    /* #1554: the value contains "Triggers on: " — a colon-space, which YAML
+     * reads as a nested-mapping indicator inside an unquoted scalar. Strict
+     * parsers (js-yaml's load, the frontmatter reader in `npx skills`) reject
+     * the whole file, so the skill silently fails to load rather than loading
+     * wrongly. Quoting the scalar is the fix; the text itself is unchanged. */
+    "description: \"Use the codebase knowledge graph for structural code queries. "
+    "Triggers on: explore the codebase, understand the architecture, what functions exist, "
+    "show me the structure, who calls this function, what does X call, trace the call chain, "
+    "find callers of, show dependencies, impact analysis, dead code, unused functions, "
+    "high fan-out, refactor candidates, code quality audit, graph query syntax, "
+    "Cypher query examples, edge types, how to use search_graph.\"\n"
+    "---\n"
+    "\n"
+    "# Codebase Memory — Knowledge Graph Tools\n"
+    "\n"
+    "Graph tools return precise structural results in ~500 tokens vs ~80K for grep.\n"
+    "\n"
+    "## Quick Decision Matrix\n"
+    "\n"
+    "| Question | Tool call |\n"
+    "|----------|----------|\n"
+    "| Who calls X? | `trace_path(direction=\"inbound\")` |\n"
+    "| What does X call? | `trace_path(direction=\"outbound\")` |\n"
+    "| Full call context | `trace_path(direction=\"both\")` |\n"
+    "| Find by name pattern | `search_graph(name_pattern=\"...\")` |\n"
+    "| Dead-code candidates | `query_graph` with inbound `NOT EXISTS` (see below) |\n"
+    "| Cross-service edges | `query_graph` with Cypher |\n"
+    "| Impact of local changes | `detect_changes()` |\n"
+    "| Risk-classified trace | `trace_path(risk_labels=true)` |\n"
+    "| Text search | `search_code` or Grep |\n"
+    "\n"
+    "## Exploration Workflow\n"
+    /* #1690: a guessed repo or folder name misses the project whenever the
+     * checkout directory differs from it; the root_path is what identifies it. */
+    "1. `list_projects` — pick the project whose `root_path` contains your working directory; "
+    "pass its `name` (or the absolute directory itself) as `project`, never a repo or folder "
+    "name\n"
+    "2. `get_graph_schema` — understand node/edge types\n"
+    "3. `search_graph(label=\"Function\", name_pattern=\".*Pattern.*\")` — find code\n"
+    "4. `get_code_snippet(qualified_name=\"project.path.FuncName\")` — read source\n"
+    "\n"
+    "## Tracing Workflow\n"
+    "1. `search_graph(name_pattern=\".*FuncName.*\")` — discover exact name\n"
+    "2. `trace_path(function_name=\"FuncName\", direction=\"both\", depth=3)` — trace\n"
+    "3. `detect_changes()` — map git diff to affected symbols\n"
+    "\n"
+    "## Evidence Tiers\n"
+    "- **Scout (Tier 1):** fast positive lookup with few graph calls and targeted source checks. "
+    "Treat results as provisional; never make absence, exhaustive, dead-code, or complete-impact "
+    "claims.\n"
+    "- **Verify (Tier 2, default):** task-directed searches, relevant trace directions, exact "
+    "snippets for material claims, and all relevant result pages.\n"
+    "- **Auditor (Tier 3):** bounded-scope full verification with a current graph generation, "
+    "complete relevant pagination, both call directions and broader relationships when material, "
+    "plus explicit unresolved limitations.\n"
+    "- **Every tier:** after candidate paths are known, call `check_index_coverage` once with "
+    "every "
+    "evidence path. For negative or exhaustive claims also include the relevant scopes. A clean "
+    "result means no recorded gap, not proof of completeness. For partial, skipped, excluded, "
+    "stale, pending, or unknown coverage, read/grep the reported ranges or scope before relying on "
+    "the graph.\n"
+    "\n"
+    "## Sessions and Subagents\n"
+    "- At session start or after compaction, call `list_projects`/`index_status` before "
+    "structural exploration, then choose Scout, Verify, or Auditor for the task.\n"
+    "- Before delegating, query the graph and coverage in the parent. Pass the tier, exact "
+    "project, "
+    "generation/freshness, bounded scope, queries and pagination state, qualified symbols, paths, "
+    "call-chain findings, coverage ranges/reasons, source fallback already performed, and "
+    "unresolved "
+    "questions to the child.\n"
+    "- Runtimes such as Hermes isolate child context: put those graph findings in the "
+    "`context` argument to `delegate_task`; do not assume the child inherits MCP access or "
+    "the parent's conversation.\n"
+    "- A child without MCP tools must not call or claim MCP access. It should work from the "
+    "supplied "
+    "evidence and use read/grep on exact source, especially every reported missed-coverage range.\n"
+    "\n"
+    "## Quality Analysis\n"
+    "- No indexed callers: use `query_graph` with:\n"
+    "  `MATCH (f:Function) WHERE NOT EXISTS { (f)<-[:CALLS]-() } AND NOT EXISTS { "
+    "(f)<-[:CALL_REFERENCE]-() } RETURN f.name, f.file_path`\n"
+    "  (one edge type per EXISTS; a callback passed by reference has a CALL_REFERENCE). "
+    "Repeat for `Method` as needed. These are candidates: verify coverage, entry points, "
+    "callbacks and dynamic dispatch before removing code.\n"
+    "- `search_graph(max_degree=0, exclude_entry_points=true)` finds isolated symbols: "
+    "degree is incoming plus outgoing CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS. "
+    "An uncalled function that calls another function is not isolated.\n"
+    "- High fan-out: `search_graph(min_degree=10, relationship=\"CALLS\", "
+    "direction=\"outbound\")`\n"
+    "- High fan-in: `search_graph(min_degree=10, relationship=\"CALLS\", "
+    "direction=\"inbound\")`\n"
+    "\n"
+    "## 17 MCP Tools\n"
+    "`index_repository`, `index_status`, `list_projects`, `delete_project`,\n"
+    "`search_graph`, `search_code`, `trace_path`, `detect_changes`,\n"
+    "`query_graph`, `get_graph_schema`, `get_code_snippet`, `get_file_outline`,\n"
+    "`get_architecture`, `compare_graphs`, `check_index_coverage`, `manage_adr`,\n"
+    "`ingest_traces`\n"
+    "\n"
+    "## Semantic Queries\n"
+    "`search_graph(semantic_query=[\"handle\",\"scan\"])` takes individual keywords, "
+    "not natural-language sentences. Each array element is looked up as one token, "
+    "and the score is the minimum cosine across elements. Unknown tokens use "
+    "deterministic sparse-random vectors, so they can suppress useful matches. "
+    "Use `query` for BM25 text search. A non-empty `semantic_query` cannot be combined with "
+    "`query`; an empty array is ignored.\n"
+    "\n"
+    "## Edge Types\n"
+    "CALLS, HTTP_CALLS, ASYNC_CALLS, SPAWNS, DATA_FLOWS, IMPORTS, DEFINES, DEFINES_METHOD,\n"
+    "HANDLES, IMPLEMENTS, OVERRIDE, USAGE, CALL_REFERENCE, CONFIGURES, REFERENCES_FILE,\n"
+    "MENTIONS (doc comment -> referenced code), FILE_CHANGES_WITH, SIMILAR_TO,\n"
+    "SEMANTICALLY_RELATED, CONTAINS_FILE, CONTAINS_FOLDER,\n"
     "INFRA_MAPS (K8s Service -> selected workloads), DEPENDS_ON (chart / manifest -> dependency),\n"
     "DEPLOYS (what puts manifests / charts on a cluster -> what it puts there),\n"
     "CONNECTS_TO (workload / compose service -> the Service its environment addresses)\n"
@@ -1958,8 +2097,10 @@ static const char *const released_skill_contents[] = {
     released_skill_content_v0_10_0,
     /* v0.10.3 through v0.10.8 */
     released_skill_content_v0_10_3,
+    /* v0.12.1 / main before the query-guidance correction */
+    released_skill_content_v0_12_1,
 };
-enum { RELEASED_SKILL_CONTENT_COUNT = 4 };
+enum { RELEASED_SKILL_CONTENT_COUNT = 5 };
 
 static const char codex_instructions_content[] =
     "For structural codebase exploration, use the installed `codebase-memory` skill.\n";
@@ -10154,15 +10295,6 @@ static void print_detected_registry_agents(const char *home, bool *any) {
     }
 }
 
-static void cbm_agent_installed_binary_path(const char *home, char *binary_path,
-                                            size_t binary_path_size) {
-#ifdef _WIN32
-    snprintf(binary_path, binary_path_size, "%s/.local/bin/codebase-memory-mcp.exe", home);
-#else
-    snprintf(binary_path, binary_path_size, "%s/.local/bin/codebase-memory-mcp", home);
-#endif
-}
-
 static void install_managed_agent_instructions(const char *label, const char *instructions_path,
                                                bool dry_run) {
     if (g_install_plan) {
@@ -12587,7 +12719,7 @@ int cbm_cmd_install(int argc, char **argv) {
      * `install --force` from a freshly built binary silently kept the OLD file
      * — operators ran stale code believing they had upgraded (#472). Copy the
      * running binary to ~/.local/bin (unless we ARE that file), then sign it. */
-    if (!same_binary && target_exists && !force) {
+    if (!skip_binary && !same_binary && target_exists && !force) {
         printf("A different binary already exists at:\n  %s\n", bin_target);
         if (prompt_yn("Replace it with the binary you ran install from?")) {
             do_copy = true;
@@ -12601,7 +12733,7 @@ int cbm_cmd_install(int argc, char **argv) {
      * and gets Killed:9 when spawned by an MCP host. Sign the private staged
      * candidate before disrupting sessions, then publish those exact verified
      * bytes inside the activation window. */
-    bool sign_binary = do_copy || target_exists;
+    bool sign_binary = !skip_binary && (do_copy || target_exists);
     bool prepare_binary = sign_binary;
 #else
     bool prepare_binary = do_copy;
@@ -12867,14 +12999,12 @@ typedef struct {
     const char *config_path;
     const char *instr_path;
 } mcp_uninstall_args_t;
-static void uninstall_agent_mcp_instr(mcp_uninstall_args_t paths, bool dry_run,
-                                      int (*remove_fn)(const char *, const char *)) {
+static void uninstall_agent_mcp_instr(mcp_uninstall_args_t paths, const char *installed_binary,
+                                      bool dry_run, int (*remove_fn)(const char *, const char *)) {
     const char *name = paths.name;
     const char *instr_path = paths.instr_path;
     if (!dry_run) {
-        char binary_path[CLI_BUF_1K];
-        cbm_agent_installed_binary_path(cbm_get_home_dir(), binary_path, sizeof(binary_path));
-        int remove_result = remove_fn(binary_path, paths.config_path);
+        int remove_result = remove_fn(installed_binary, paths.config_path);
         if (remove_result < CLI_OK) {
             record_agent_config_error(true, name, "mcp_uninstall", paths.config_path);
         } else if (remove_result > CLI_OK) {
@@ -12942,18 +13072,17 @@ static void uninstall_codex_skills(const char *home, const char *config_dir, boo
     printf("  Codex CLI skills: %d removed\n", removed);
 }
 
-static void uninstall_copilot_durable_context(const char *home, bool dry_run) {
+static void uninstall_copilot_durable_context(const char *home, const char *installed_binary,
+                                              bool dry_run) {
     char config_dir[CLI_BUF_1K];
     char hook_path[CLI_BUF_1K];
     char skills_dir[CLI_BUF_1K];
     char agent_path[CLI_BUF_1K];
-    char binary_path[CLI_BUF_1K];
     cbm_copilot_config_dir(home, config_dir, sizeof(config_dir));
     snprintf(hook_path, sizeof(hook_path), "%s/hooks/codebase-memory-mcp.json", config_dir);
     snprintf(skills_dir, sizeof(skills_dir), "%s/skills", config_dir);
     snprintf(agent_path, sizeof(agent_path), "%s/agents/codebase-memory.agent.md", config_dir);
-    cbm_agent_installed_binary_path(home, binary_path, sizeof(binary_path));
-    if (!dry_run && cbm_remove_copilot_hooks(hook_path, binary_path) != CLI_OK) {
+    if (!dry_run && cbm_remove_copilot_hooks(hook_path, installed_binary) != CLI_OK) {
         record_agent_config_error(true, "Copilot", "lifecycle_hook_uninstall", hook_path);
     }
     uninstall_agent_skill("Copilot", skills_dir, dry_run);
@@ -12961,7 +13090,7 @@ static void uninstall_copilot_durable_context(const char *home, bool dry_run) {
         (cbm_tiered_profile_set_t){
             .label = "Copilot",
             .verify_path = agent_path,
-            .binary_path = binary_path,
+            .binary_path = installed_binary,
             .legacy_verify_content = legacy_copilot_verify_agent_content,
             .dialect = CBM_GRAPH_DIALECT_COPILOT,
         },
@@ -13250,11 +13379,10 @@ static void uninstall_omp_durable_context(const cbm_agent_registry_context_t *re
         dry_run);
 }
 
-static void uninstall_agent_client_registry(const char *home, bool dry_run) {
+static void uninstall_agent_client_registry(const char *home, const char *binary_path,
+                                            bool dry_run) {
     cbm_agent_registry_context_t registry;
     cbm_init_agent_registry_context(home, &registry);
-    char binary_path[CLI_BUF_1K];
-    cbm_agent_installed_binary_path(home, binary_path, sizeof(binary_path));
     for (size_t index = 0U; index < cbm_agent_client_count(); index++) {
         const cbm_agent_client_profile_t *profile = cbm_agent_client_at(index);
         if (!profile || !cbm_agent_client_cleanup_candidate(profile->id, &registry.options)) {
@@ -13321,9 +13449,7 @@ static void uninstall_agent_client_registry(const char *home, bool dry_run) {
 
 /* Remove CLI agent configs (Codex, Gemini, OpenCode, Antigravity, Aider). */
 /* Uninstall Gemini CLI config + hooks. */
-static void uninstall_gemini_config(const char *home, bool dry_run) {
-    char installed_binary[CLI_BUF_1K];
-    cbm_agent_installed_binary_path(home, installed_binary, sizeof(installed_binary));
+static void uninstall_gemini_config(const char *home, const char *installed_binary, bool dry_run) {
     char cp[CLI_BUF_1K];
     char ip[CLI_BUF_1K];
     char ap[CLI_BUF_1K];
@@ -13362,19 +13488,17 @@ static void uninstall_gemini_config(const char *home, bool dry_run) {
 }
 
 static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char *home,
-                                 bool dry_run) {
+                                 const char *installed_binary, bool dry_run) {
     if (agents->codex) {
         char config_dir[CLI_BUF_1K];
         char cp[CLI_BUF_1K];
         char ip[CLI_BUF_1K];
         char ap[CLI_BUF_1K];
-        char installed_binary[CLI_BUF_1K];
         cbm_codex_config_dir(home, config_dir, sizeof(config_dir));
         snprintf(cp, sizeof(cp), "%s/config.toml", config_dir);
         snprintf(ip, sizeof(ip), "%s/AGENTS.md", config_dir);
         snprintf(ap, sizeof(ap), "%s/agents/codebase-memory.toml", config_dir);
         bool pointer_removed = uninstall_codex_activation_pointer(ip, dry_run);
-        cbm_agent_installed_binary_path(home, installed_binary, sizeof(installed_binary));
         char hook_command[CLI_BUF_8K];
         char hook_command_windows[CLI_BUF_8K];
         bool hook_command_ok = cbm_build_augment_command(installed_binary, hook_command,
@@ -13397,8 +13521,8 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
             report_codex_activation_pointer_uninstall(ip, pointer_removed);
             goto codex_toml_done;
         }
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Codex CLI", cp, NULL}, dry_run,
-                                  cbm_remove_codex_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Codex CLI", cp, NULL}, installed_binary,
+                                  dry_run, cbm_remove_codex_mcp_owned);
         report_codex_activation_pointer_uninstall(ip, pointer_removed);
         if (!dry_run &&
             cbm_reconcile_codex_hooks_command(cp, hook_command, hook_command_windows,
@@ -13428,7 +13552,7 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
         }
     }
     if (agents->gemini) {
-        uninstall_gemini_config(home, dry_run);
+        uninstall_gemini_config(home, installed_binary, dry_run);
     }
     if (agents->opencode) {
         char cp[CLI_BUF_1K];
@@ -13439,8 +13563,8 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
         snprintf(ip, sizeof(ip), "%s/.config/opencode/AGENTS.md", home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/.config/opencode/skills", home);
         snprintf(ap, sizeof(ap), "%s/.config/opencode/agents/codebase-memory.md", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenCode", cp, ip}, dry_run,
-                                  cbm_remove_opencode_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenCode", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_opencode_mcp_owned);
         uninstall_agent_skill("OpenCode", skills_dir, dry_run);
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
@@ -13460,8 +13584,8 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
         char ip[CLI_BUF_1K];
         snprintf(cp, sizeof(cp), "%s/.gemini/config/mcp_config.json", home);
         snprintf(ip, sizeof(ip), "%s/.gemini/GEMINI.md", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Antigravity", cp, ip}, dry_run,
-                                  cbm_remove_antigravity_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Antigravity", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_antigravity_mcp_owned);
         if (!dry_run) {
             char sp[CLI_BUF_1K];
             snprintf(sp, sizeof(sp), "%s/.gemini/antigravity-cli/settings.json", home);
@@ -13489,9 +13613,7 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
 
 /* Remove editor agent configs (Zed, KiloCode, VS Code, OpenClaw). */
 static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const char *home,
-                                    bool dry_run) {
-    char installed_binary[CLI_BUF_1K];
-    cbm_agent_installed_binary_path(home, installed_binary, sizeof(installed_binary));
+                                    const char *installed_binary, bool dry_run) {
     if (agents->zed) {
         char config_dir[CLI_BUF_1K];
         char cp[CLI_BUF_1K];
@@ -13501,7 +13623,7 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         cbm_zed_instructions_path(home, ip, sizeof(ip));
         snprintf(cp, sizeof(cp), "%s/settings.json", config_dir);
         snprintf(skills_dir, sizeof(skills_dir), "%s/.agents/skills", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Zed", cp, ip}, dry_run,
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Zed", cp, ip}, installed_binary, dry_run,
                                   cbm_remove_zed_mcp_owned);
         uninstall_agent_skill("Zed", skills_dir, dry_run);
     }
@@ -13570,8 +13692,8 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         snprintf(code_user, sizeof(code_user), "%s/Code/User", cbm_app_config_dir());
 #endif
         snprintf(cp, sizeof(cp), "%s/mcp.json", code_user);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"VS Code", cp, NULL}, dry_run,
-                                  cbm_remove_vscode_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"VS Code", cp, NULL}, installed_binary,
+                                  dry_run, cbm_remove_vscode_mcp_owned);
         uninstall_vscode_profile_configs(code_user, installed_binary, dry_run);
     }
     if (agents->cursor) {
@@ -13581,8 +13703,8 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         snprintf(cp, sizeof(cp), "%s/.cursor/mcp.json", home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/.cursor/skills", home);
         snprintf(ap, sizeof(ap), "%s/.cursor/agents/codebase-memory.md", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Cursor", cp, NULL}, dry_run,
-                                  cbm_remove_editor_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Cursor", cp, NULL}, installed_binary,
+                                  dry_run, cbm_remove_editor_mcp_owned);
         uninstall_agent_skill("Cursor", skills_dir, dry_run);
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
@@ -13598,16 +13720,16 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         char ip[CLI_BUF_1K];
         snprintf(cp, sizeof(cp), "%s/.codeium/windsurf/mcp_config.json", home);
         snprintf(ip, sizeof(ip), "%s/.codeium/windsurf/memories/global_rules.md", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Windsurf", cp, ip}, dry_run,
-                                  cbm_remove_editor_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Windsurf", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_editor_mcp_owned);
     }
     if (agents->openclaw) {
         char cp[CLI_BUF_1K];
         if (cbm_openclaw_config_path(home, cp, sizeof(cp))) {
             char workspace[CLI_BUF_1K];
             bool workspace_ok = cbm_openclaw_workspace_path(home, cp, workspace, sizeof(workspace));
-            uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenClaw", cp, NULL}, dry_run,
-                                      cbm_remove_openclaw_mcp_owned);
+            uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenClaw", cp, NULL},
+                                      installed_binary, dry_run, cbm_remove_openclaw_mcp_owned);
             if (!dry_run && cbm_remove_openclaw_compaction(cp) != CLI_OK) {
                 record_agent_config_error(true, "OpenClaw", "compaction_uninstall", cp);
             }
@@ -13643,7 +13765,7 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         snprintf(ip, sizeof(ip), "%s/steering/codebase-memory.md", kiro_home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/skills", kiro_home);
         snprintf(ap, sizeof(ap), "%s/agents/codebase-memory.json", kiro_home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Kiro", cp, ip}, dry_run,
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Kiro", cp, ip}, installed_binary, dry_run,
                                   cbm_remove_editor_mcp_owned);
         uninstall_agent_skill("Kiro", skills_dir, dry_run);
         char *legacy_agent_content = cbm_build_legacy_kiro_verify_agent_content(installed_binary);
@@ -13668,8 +13790,8 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         snprintf(cp, sizeof(cp), "%s/.junie/mcp/mcp.json", home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/.junie/skills", home);
         snprintf(agent_path, sizeof(agent_path), "%s/.junie/agents/codebase-memory.md", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Junie", cp, NULL}, dry_run,
-                                  cbm_remove_junie_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Junie", cp, NULL}, installed_binary,
+                                  dry_run, cbm_remove_junie_mcp_owned);
         uninstall_agent_skill("Junie", skills_dir, dry_run);
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
@@ -13683,20 +13805,16 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
 }
 
 static void uninstall_additional_agents(const cbm_detected_agents_t *agents, const char *home,
-                                        bool dry_run) {
-    char installed_binary[CLI_BUF_1K];
-    cbm_agent_installed_binary_path(home, installed_binary, sizeof(installed_binary));
+                                        const char *installed_binary, bool dry_run) {
     if (agents->hermes) {
         char hermes_home[CLI_BUF_1K];
         char cp[CLI_BUF_1K];
         char skills_dir[CLI_BUF_1K];
-        char binary_path[CLI_BUF_1K];
         cbm_hermes_home_dir(home, hermes_home, sizeof(hermes_home));
         snprintf(cp, sizeof(cp), "%s/config.yaml", hermes_home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/skills", hermes_home);
-        cbm_agent_installed_binary_path(home, binary_path, sizeof(binary_path));
-        int hook_result =
-            dry_run ? CBM_YAML_IDENTITY_EDIT_OK : cbm_remove_hermes_context_hook(cp, binary_path);
+        int hook_result = dry_run ? CBM_YAML_IDENTITY_EDIT_OK
+                                  : cbm_remove_hermes_context_hook(cp, installed_binary);
         if (hook_result == CBM_YAML_IDENTITY_EDIT_FOREIGN) {
             printf("  hook: preserved modified pre_llm_call entry\n");
         } else if (hook_result != CBM_YAML_IDENTITY_EDIT_OK) {
@@ -13704,8 +13822,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         } else {
             printf("  hook: removed canonical pre_llm_call entry\n");
         }
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Hermes", cp, NULL}, dry_run,
-                                  cbm_remove_hermes_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Hermes", cp, NULL}, installed_binary,
+                                  dry_run, cbm_remove_hermes_mcp_owned);
         uninstall_agent_skill("Hermes", skills_dir, dry_run);
     }
     if (agents->openhands) {
@@ -13717,8 +13835,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(skills_dir, sizeof(skills_dir), "%s/.agents/skills", home);
         snprintf(settings_path, sizeof(settings_path), "%s/.openhands/settings.json", home);
         snprintf(profiles_dir, sizeof(profiles_dir), "%s/.openhands/agent-profiles", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenHands", cp, NULL}, dry_run,
-                                  cbm_remove_editor_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenHands", cp, NULL}, installed_binary,
+                                  dry_run, cbm_remove_editor_mcp_owned);
         printf("  removed %d skill(s)\n", cbm_remove_skills(skills_dir, dry_run));
         /* #1826 counterpart: undo the settings.json registration and every
          * agent profile's mcp_server_refs entry the install above added. */
@@ -13733,7 +13851,6 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         char ap[CLI_BUF_1K];
         char session_hp[CLI_BUF_1K];
         char coverage_hp[CLI_BUF_1K];
-        char binary_path[CLI_BUF_1K];
         snprintf(cp, sizeof(cp), "%s/.augment/settings.json", home);
         snprintf(ip, sizeof(ip), "%s/.augment/rules/codebase-memory.md", home);
         snprintf(ap, sizeof(ap), "%s/.augment/agents/codebase-memory.md", home);
@@ -13744,14 +13861,13 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         /* The owned-document match must rebuild the scripts with the exact
          * binary path the install embedded — the managed canonical plain form
          * on Windows, not a hand-assembled default. */
-        cbm_agent_installed_binary_path(home, binary_path, sizeof(binary_path));
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Augment/Auggie", cp, ip}, dry_run,
-                                  cbm_remove_editor_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Augment/Auggie", cp, ip},
+                                  installed_binary, dry_run, cbm_remove_editor_mcp_owned);
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
                 .label = "Augment/Auggie",
                 .verify_path = ap,
-                .binary_path = binary_path,
+                .binary_path = installed_binary,
                 .legacy_verify_content = legacy_augment_verify_agent_content,
                 .dialect = CBM_GRAPH_DIALECT_AUGMENT,
             },
@@ -13763,7 +13879,7 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
             if (cbm_remove_augment_coverage_hook(cp, coverage_hp) != CLI_OK) {
                 record_agent_config_error(true, "Augment/Auggie", "coverage_hook_uninstall", cp);
             }
-            remove_augment_owned_hook_scripts(binary_path, session_hp, coverage_hp, true);
+            remove_augment_owned_hook_scripts(installed_binary, session_hp, coverage_hp, true);
         }
         printf("  removed SessionStart + PostToolUse hooks + dedicated subagent\n");
     }
@@ -13780,10 +13896,10 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(ide_cp, sizeof(ide_cp), "%s/settings/cline_mcp_settings.json", cline_data);
         snprintf(ip, sizeof(ip), "%s/rules/codebase-memory-mcp.md", cline_root);
         snprintf(skills_dir, sizeof(skills_dir), "%s/skills", cline_root);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Cline", cli_cp, ip}, dry_run,
-                                  cbm_remove_cline_mcp_owned);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Cline IDE", ide_cp, NULL}, dry_run,
-                                  cbm_remove_cline_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Cline", cli_cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_cline_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Cline IDE", ide_cp, NULL},
+                                  installed_binary, dry_run, cbm_remove_cline_mcp_owned);
         uninstall_agent_skill("Cline", skills_dir, dry_run);
         (void)remove_cline_context_hooks(cline_root, installed_binary, dry_run, true);
     }
@@ -13803,8 +13919,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(ip, sizeof(ip), "%s/QWEN.md", qwen_home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/skills", qwen_home);
         snprintf(ap, sizeof(ap), "%s/agents/codebase-memory.md", qwen_home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Qwen Code", cp, ip}, dry_run,
-                                  cbm_remove_editor_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Qwen Code", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_editor_mcp_owned);
         if (!dry_run) {
 #ifdef _WIN32
             bool windows = true;
@@ -13832,11 +13948,11 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         cbm_copilot_config_dir(home, config_dir, sizeof(config_dir));
         snprintf(cp, sizeof(cp), "%s/mcp-config.json", config_dir);
         snprintf(ip, sizeof(ip), "%s/copilot-instructions.md", config_dir);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Copilot CLI", cp, ip}, dry_run,
-                                  cbm_remove_copilot_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Copilot CLI", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_copilot_mcp_owned);
     }
     if (agents->vscode || agents->copilot_cli) {
-        uninstall_copilot_durable_context(home, dry_run);
+        uninstall_copilot_durable_context(home, installed_binary, dry_run);
     }
     if (agents->factory_droid) {
         char cp[CLI_BUF_1K];
@@ -13849,8 +13965,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(hp, sizeof(hp), "%s/.factory/hooks.json", home);
         snprintf(ap, sizeof(ap), "%s/.factory/droids/codebase-memory.md", home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/.factory/skills", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Factory Droid", cp, ip}, dry_run,
-                                  cbm_remove_factory_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Factory Droid", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_factory_mcp_owned);
         if (!dry_run && cbm_remove_factory_hooks(hp, installed_binary) != CLI_OK) {
             record_agent_config_error(true, "Factory Droid", "context_hook_uninstall", hp);
         }
@@ -13873,8 +13989,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         if (!dry_run && cbm_remove_crush_context_path(cp, ip) != CLI_OK) {
             record_agent_config_error(true, "Crush", "context_reference_uninstall", cp);
         }
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Crush", cp, ip}, dry_run,
-                                  cbm_remove_crush_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Crush", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_crush_mcp_owned);
         char legacy_ip[CLI_BUF_1K];
         snprintf(legacy_ip, sizeof(legacy_ip), "%s/.config/crush/CRUSH.md", home);
         if (!dry_run && cbm_file_exists(legacy_ip) &&
@@ -13889,8 +14005,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         cbm_goose_config_dir(home, config_dir, sizeof(config_dir));
         snprintf(cp, sizeof(cp), "%s/config.yaml", config_dir);
         snprintf(ip, sizeof(ip), "%s/.config/goose/.goosehints", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Goose", cp, ip}, dry_run,
-                                  cbm_remove_goose_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Goose", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_goose_mcp_owned);
     }
     if (agents->mistral_vibe) {
         char config_dir[CLI_BUF_1K];
@@ -13905,8 +14021,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(skills_dir, sizeof(skills_dir), "%s/skills", config_dir);
         snprintf(ap, sizeof(ap), "%s/agents/codebase-memory.toml", config_dir);
         snprintf(prompt_path, sizeof(prompt_path), "%s/prompts/codebase-memory.md", config_dir);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Mistral Vibe", cp, ip}, dry_run,
-                                  cbm_remove_vibe_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Mistral Vibe", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_vibe_mcp_owned);
         uninstall_agent_skill("Mistral Vibe", skills_dir, dry_run);
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
@@ -13930,8 +14046,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(ip, sizeof(ip), "%s/rules/codebase-memory.md", config_dir);
         snprintf(skills_dir, sizeof(skills_dir), "%s/skills", config_dir);
         snprintf(ap, sizeof(ap), "%s/agents/codebase-memory.md", config_dir);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Grok Build", cp, ip}, dry_run,
-                                  cbm_remove_grok_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Grok Build", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_grok_mcp_owned);
         uninstall_agent_skill("Grok Build", skills_dir, dry_run);
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
@@ -14017,10 +14133,13 @@ static int cli_uninstall_activate(void *opaque) {
     if (activation->agents.claude_code) {
         uninstall_claude_code(activation->home, activation->bin_path, activation->dry_run);
     }
-    uninstall_cli_agents(&activation->agents, activation->home, activation->dry_run);
-    uninstall_editor_agents(&activation->agents, activation->home, activation->dry_run);
-    uninstall_additional_agents(&activation->agents, activation->home, activation->dry_run);
-    uninstall_agent_client_registry(activation->home, activation->dry_run);
+    uninstall_cli_agents(&activation->agents, activation->home, activation->bin_path,
+                         activation->dry_run);
+    uninstall_editor_agents(&activation->agents, activation->home, activation->bin_path,
+                            activation->dry_run);
+    uninstall_additional_agents(&activation->agents, activation->home, activation->bin_path,
+                                activation->dry_run);
+    uninstall_agent_client_registry(activation->home, activation->bin_path, activation->dry_run);
     cbm_config_edit_path_follow_clear();
 
     /* Agent-config failures are collected, never a gate: an entry the editors

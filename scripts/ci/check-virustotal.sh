@@ -3,10 +3,14 @@
 # content-bound scan set produced by extract-release-archives.sh.
 #
 # Required: VT_API_KEY, VT_ANALYSIS, VT_EXPECTED_SCAN_SET, VT_ASSOCIATIONS
-# Workflow policy: MIN_ENGINES=50, clean or exactly one disclosed Microsoft
-# machine-learning (`!ml`) verdict; every other detection blocks.
+# Workflow policy (cbm-vt-candidate-selection-v2): MIN_ENGINES=50 is reported,
+# never gated; clean or exactly one disclosed Microsoft machine-learning (`!ml`)
+# verdict; at the candidate stage only, at most one "isolated" candidate (one
+# non-Microsoft engine that judged every sibling form clean on the same
+# definitions; never shipped); every other detection blocks.
 # Optional: VT_RESULTS_PATH, VT_REQUEST_INTERVAL_SECONDS,
-#           VT_POLL_TIMEOUT_SECONDS, VT_CURL_TIMEOUT_SECONDS.
+#           VT_POLL_TIMEOUT_SECONDS, VT_CURL_TIMEOUT_SECONDS,
+#           VT_ISOLATED_SIBLING_CANDIDATES (candidate manifest; candidate stage only).
 set -euo pipefail
 
 command -v python3 >/dev/null 2>&1 || {
@@ -81,7 +85,30 @@ RESULT_FIELDS = (
     "microsoft_engine_version",
     "microsoft_engine_update",
     "virustotal_url",
+    "detections",
+    "isolated_evidence",
 )
+# The candidate manifest stage-release-candidates.py writes. Read only when the
+# candidate stage opts into the isolated-sibling class (VT_ISOLATED_SIBLING_CANDIDATES).
+CANDIDATE_FIELDS = (
+    "target",
+    "variant",
+    "relative_path",
+    "source_sha256",
+    "pre_sign_sha256",
+    "sha256",
+    "size",
+    "format",
+    "architecture",
+    "linkage",
+    "transform",
+    "signature",
+    "strip_tool",
+    "strip_version",
+    "pair_verification",
+    "scan_path",
+)
+NON_DETECTION_STATS = ("undetected", "harmless")
 SHA256_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 ANALYSIS_ID_RE = re.compile(r"\A[A-Za-z0-9_+/-]+={0,2}\Z")
 ALLOWED_STATS = {
@@ -132,6 +159,10 @@ class CompletedResult:
     microsoft_engine_version: str
     microsoft_engine_update: str
     detections: Tuple[Tuple[str, str, str, str, str], ...]
+    # Every engine's answer for these bytes: (engine, category, version, defs).
+    # The isolated-sibling class needs what the flagging engine said about the
+    # SIBLING forms, which is a non-detection and so never in `detections`.
+    engines: Tuple[Tuple[str, str, str, str], ...] = ()
 
 
 def required_env(name: str) -> str:
@@ -551,6 +582,7 @@ def parse_completed(document: object, submission: Submission) -> Tuple[str, Opti
     suspicious = normalized["suspicious"]
 
     detections: List[Tuple[str, str, str, str, str]] = []
+    engines: List[Tuple[str, str, str, str]] = []
     results = attributes.get("results")
     microsoft_category = ""
     microsoft_result = ""
@@ -566,6 +598,14 @@ def parse_completed(document: object, submission: Submission) -> Tuple[str, Opti
             category = result.get("category")
             if category not in ALLOWED_STATS:
                 raise GateError(f"VirusTotal engine {engine} has invalid category: {category!r}")
+            engines.append(
+                (
+                    one_line(engine),
+                    str(category),
+                    one_line(result.get("engine_version") or ""),
+                    one_line(result.get("engine_update") or ""),
+                )
+            )
             if category in {"malicious", "suspicious"}:
                 detail_detections[category] += 1
                 label = one_line(result.get("result") or category)
@@ -616,6 +656,7 @@ def parse_completed(document: object, submission: Submission) -> Tuple[str, Opti
             microsoft_engine_version,
             microsoft_engine_update,
             tuple(detections),
+            tuple(engines),
         ),
         detections,
     )
@@ -648,12 +689,28 @@ def fetch_analysis(api_key: str, analysis_id: str, curl_timeout: int) -> Optiona
         raise GateError(f"VirusTotal returned malformed JSON for analysis {analysis_id}") from error
 
 
+def evidence_cell(value: str) -> str:
+    """One TSV-safe token: `|` and `;` separate fields and entries in a cell."""
+    return one_line(value).replace("|", "/").replace(";", ",")
+
+
+def format_detections(result: CompletedResult) -> str:
+    # engine|category|label|engine version|definitions, one entry per detecting
+    # engine. Published so a reader sees WHO flagged a candidate, not only how
+    # many engines did (the v2 format kept only Microsoft's columns).
+    return ";".join(
+        "|".join(evidence_cell(part) for part in (engine, category, label, version, updated))
+        for engine, label, category, version, updated in result.detections
+    )
+
+
 def write_results(
     path: pathlib.Path,
     *,
     results: Sequence[CompletedResult],
     associations: int,
     min_engines: int,
+    classifications: Dict[str, Tuple[str, str]],
 ) -> None:
     if os.path.lexists(path) and path.is_symlink():
         raise GateError(f"results path is a symlink: {path}")
@@ -662,7 +719,7 @@ def write_results(
     temporary = pathlib.Path(temporary_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as handle:
-            handle.write("# cbm-virustotal-results-v2\n")
+            handle.write("# cbm-virustotal-results-v3\n")
             handle.write(f"# scan_objects={len(results)}\n")
             handle.write(f"# associations={associations}\n")
             handle.write(f"# min_engines_policy={min_engines}\n")
@@ -677,6 +734,7 @@ def write_results(
             writer.writeheader()
             for item in sorted(results, key=lambda result: result.submission.expected.scan_path):
                 expected = item.submission.expected
+                classification, isolated_evidence = classifications[expected.scan_path]
                 writer.writerow(
                     {
                         "scan_path": expected.scan_path,
@@ -690,10 +748,12 @@ def write_results(
                         "analysis_id": item.submission.analysis_id,
                         "microsoft_category": item.microsoft_category,
                         "microsoft_result": item.microsoft_result,
-                        "policy_classification": classify_result(item, min_engines),
+                        "policy_classification": classification,
                         "microsoft_engine_version": item.microsoft_engine_version,
                         "microsoft_engine_update": item.microsoft_engine_update,
                         "virustotal_url": f"https://www.virustotal.com/gui/file/{expected.sha256}/detection",
+                        "detections": format_detections(item),
+                        "isolated_evidence": isolated_evidence,
                     }
                 )
             handle.flush()
@@ -747,6 +807,120 @@ def classify_result(result: CompletedResult, min_engines: int) -> str:
     return "clean"
 
 
+def load_sibling_targets(
+    path: pathlib.Path, objects: Sequence[ExpectedObject]
+) -> Dict[str, str]:
+    """scan_path -> release target, from the exact candidate manifest.
+
+    Every scanned candidate must appear exactly once with the bytes the gate
+    hashed, and every target must have at least two forms: without siblings
+    there is nothing to compare a verdict against."""
+    _metadata, rows = parse_versioned_tsv(
+        path, marker="cbm-release-candidates-v1", fields=CANDIDATE_FIELDS
+    )
+    by_path = {item.scan_path: item for item in objects if not item.withheld}
+    targets: Dict[str, str] = {}
+    forms: Dict[str, int] = {}
+    for row in rows:
+        expected = by_path.get(row["scan_path"])
+        if expected is None or row["scan_path"] in targets:
+            raise GateError(f"candidate manifest names an unknown or duplicate object: {row['scan_path']}")
+        if row["sha256"] != expected.sha256 or row["size"] != str(expected.size):
+            raise GateError(f"candidate manifest is not bound to the scanned bytes: {row['scan_path']}")
+        if not row["target"]:
+            raise GateError(f"candidate manifest row has no target: {row['scan_path']}")
+        targets[row["scan_path"]] = row["target"]
+        forms[row["target"]] = forms.get(row["target"], 0) + 1
+    if set(targets) != set(by_path):
+        raise GateError("candidate manifest does not cover every scanned candidate")
+    lonely = sorted(target for target, count in forms.items() if count < 2)
+    if lonely:
+        raise GateError(f"candidate targets without sibling forms: {lonely}")
+    return targets
+
+
+# Policy cbm-vt-candidate-selection-v2 (SECURITY.md, "Our release policy").
+#
+# Every target ships ONE of several forms of a single linker output (stripped,
+# debug-stripped, unstripped, ...): the same code, and some of them the same
+# symbols. A verdict the flagging engine does not repeat on ANY sibling form,
+# on the same engine version and definitions, describes that file image, not
+# the program. Such a candidate is "isolated": it is never shipped, it is named
+# in the release notes, and it no longer blocks the other seven products.
+#
+# Everything short of that proof stays "hard": two engines, a suspicious
+# verdict, a Microsoft label (the `!ml` tolerance has its own rule), an engine
+# that did not answer for a sibling or answered on other definitions, a sibling
+# that is not fully clean, and more than one isolated candidate in a release.
+# Only the candidate stage opts in; the surface scan of the archives does not.
+def isolated_evidence(
+    result: CompletedResult,
+    siblings: Sequence[CompletedResult],
+) -> Optional[str]:
+    if result.suspicious or result.malicious != 1 or len(result.detections) != 1:
+        return None
+    engine, _label, category, version, updated = result.detections[0]
+    if engine == "Microsoft" or category != "malicious":
+        return None
+    if version in ("", "?") or updated in ("", "?") or not siblings:
+        return None
+    entries = [f"{evidence_cell(engine)}|{evidence_cell(version)}|{evidence_cell(updated)}"]
+    for sibling in sorted(siblings, key=lambda item: item.submission.expected.scan_path):
+        if classify_result(sibling, 0) != "clean":
+            return None
+        answers = [entry for entry in sibling.engines if entry[0] == engine]
+        if len(answers) != 1:
+            return None
+        _engine, sibling_category, sibling_version, sibling_updated = answers[0]
+        if (
+            sibling_category not in NON_DETECTION_STATS
+            or sibling_version != version
+            or sibling_updated != updated
+        ):
+            return None
+        entries.append(f"{sibling.submission.expected.scan_path}={sibling_category}")
+    return ";".join(entries)
+
+
+def classify_all(
+    results: Sequence[CompletedResult],
+    sibling_targets: Optional[Dict[str, str]],
+    min_engines: int,
+) -> Tuple[Dict[str, Tuple[str, str]], List[str]]:
+    """(scan_path -> (policy classification, isolated evidence), the candidates
+    that each met the isolated proof but were held hard because there was more
+    than one)."""
+    classes = {
+        item.submission.expected.scan_path: (classify_result(item, min_engines), "")
+        for item in results
+    }
+    if sibling_targets is None:
+        return classes, []
+    by_target: Dict[str, List[CompletedResult]] = {}
+    for item in results:
+        by_target.setdefault(sibling_targets[item.submission.expected.scan_path], []).append(item)
+    isolated: Dict[str, str] = {}
+    for item in results:
+        scan_path = item.submission.expected.scan_path
+        if classes[scan_path][0] != "hard":
+            continue
+        siblings = [
+            other
+            for other in by_target[sibling_targets[scan_path]]
+            if other.submission.expected.scan_path != scan_path
+        ]
+        evidence = isolated_evidence(item, siblings)
+        if evidence is not None:
+            isolated[scan_path] = evidence
+    # One isolated candidate is a statement about one file image. Several in
+    # one release is a pattern, and a pattern is not ours to explain away.
+    if len(isolated) == 1:
+        for scan_path, evidence in isolated.items():
+            classes[scan_path] = ("isolated", evidence)
+        return classes, []
+    return classes, sorted(isolated)
+
+
 def main() -> None:
     api_key = required_env("VT_API_KEY")
     raw_analysis = required_env("VT_ANALYSIS")
@@ -773,6 +947,15 @@ def main() -> None:
         objects=expected,
         expected_associations=associations,
     )
+    # Opt-in, candidate stage only (_build.yml select-package): the candidate
+    # manifest is what says which scanned objects are sibling forms of one
+    # linker output. Unset, every non-tolerated detection blocks as before.
+    sibling_manifest = os.environ.get("VT_ISOLATED_SIBLING_CANDIDATES", "")
+    sibling_targets = (
+        load_sibling_targets(pathlib.Path(sibling_manifest).absolute(), expected)
+        if sibling_manifest
+        else None
+    )
     submissions = parse_action_output(
         raw_analysis,
         objects=expected,
@@ -793,6 +976,7 @@ def main() -> None:
     pending: Deque[Submission] = deque(submissions)
     completed: List[CompletedResult] = []
     failures: List[str] = []
+    flagged: Dict[str, str] = {}
     attempts: Dict[str, int] = {item.expected.scan_path: 0 for item in submissions}
     started = time.monotonic()
     next_request_at = started
@@ -837,6 +1021,10 @@ def main() -> None:
             )
             if tolerated:
                 print(f"TOLERATED: {message}")
+            elif sibling_targets is not None:
+                # Decided once every sibling form has an answer (classify_all).
+                flagged[submission.expected.scan_path] = message
+                print(f"FLAGGED: {message}; decided after every sibling form completes")
             else:
                 failures.append(message)
                 print(f"BLOCKED: {message}")
@@ -859,11 +1047,31 @@ def main() -> None:
     expected_paths = {item.expected.scan_path for item in submissions}
     if completed_paths != expected_paths or len(completed) != len(submissions):
         raise GateError("completed VirusTotal set differs from the exact submitted set")
+    classifications, held = classify_all(completed, sibling_targets, min_engines)
+    if held:
+        print(
+            f"BLOCKED: {len(held)} candidates each met the isolated-sibling proof; "
+            f"the policy allows at most one per release: {held}"
+        )
+    for scan_path in sorted(flagged):
+        classification, evidence = classifications[scan_path]
+        if classification == "isolated":
+            engine_part, *sibling_parts = evidence.split(";")
+            engine, version, updated = engine_part.split("|")
+            print(
+                f"ISOLATED: {flagged[scan_path]}; never shipped: {engine} judged every "
+                f"sibling form clean on the same engine and definitions "
+                f"(engine {version}, defs {updated}): {', '.join(sibling_parts)}"
+            )
+        else:
+            failures.append(flagged[scan_path])
+            print(f"BLOCKED: {flagged[scan_path]}")
     write_results(
         results_path,
         results=completed,
         associations=associations,
         min_engines=min_engines,
+        classifications=classifications,
     )
     if failures:
         print(f"VirusTotal completed-set evidence: {results_path}")
