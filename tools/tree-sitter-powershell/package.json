@@ -1,0 +1,9 @@
+{
+  "name": "tree-sitter-powershell-cbm",
+  "version": "0.26.6-cbm.1",
+  "description": "cbm fork of tree-sitter-powershell @ 65ea691",
+  "license": "MIT",
+  "devDependencies": {
+    "tree-sitter-cli": "0.25.10"
+  }
+}

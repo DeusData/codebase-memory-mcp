@@ -45,6 +45,7 @@ FORKS = {  # self-maintained forks: vendored LICENSE must match the original ups
     # pascal: our Unicode-identifier fork (#2211) of the pin we vendored before;
     # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
     "pascal": "Isopod/tree-sitter-pascal",
+    "powershell": "airbus-cert/tree-sitter-powershell",
     "qml": "yuja/tree-sitter-qmljs",
     # sql: our SQLite-migration fork (#2246) of the pin we vendored before;
     # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.

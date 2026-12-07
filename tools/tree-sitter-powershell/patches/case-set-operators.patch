@@ -1,0 +1,35 @@
+diff --git a/grammar.js b/grammar.js
+index 1f8b448..767bb12 100644
+--- a/grammar.js
++++ b/grammar.js
+@@ -203,12 +203,14 @@ export default grammar({
+         reservedWord('-ceq'),
+         reservedWord('-cge'),
+         reservedWord('-cgt'),
++        reservedWord('-cin'),
+         reservedWord('-cle'),
+         reservedWord('-clike'),
+         reservedWord('-clt'),
+         reservedWord('-cmatch'),
+         reservedWord('-cne'),
+         reservedWord('-cnotcontains'),
++        reservedWord('-cnotin'),
+         reservedWord('-cnotlike'),
+         reservedWord('-cnotmatch'),
+         reservedWord('-contains'),
+@@ -221,6 +223,7 @@ export default grammar({
+         reservedWord('-ieq'),
+         reservedWord('-ige'),
+         reservedWord('-igt'),
++        reservedWord('-iin'),
+         reservedWord('-ile'),
+         reservedWord('-ilike'),
+         reservedWord('-ilt'),
+@@ -228,6 +231,7 @@ export default grammar({
+         reservedWord('-in'),
+         reservedWord('-ine'),
+         reservedWord('-inotcontains'),
++        reservedWord('-inotin'),
+         reservedWord('-inotlike'),
+         reservedWord('-inotmatch'),
+         reservedWord('-ireplace'),
