@@ -155,7 +155,12 @@ TEST(gic_a_semantics_and_legacy_parity) {
         {"/a*b", "a/x/b", false, 1, CBM_IGNORE_NO_OPINION},
         {"file?.txt", "file12.txt", false, 1, CBM_IGNORE_NO_OPINION},
         {"file[0-9].txt", "file3.txt", false, 1, CBM_IGNORE_IGNORED},
-        {"[a", "a", false, 1, CBM_IGNORE_IGNORED},
+        /* An unterminated class must not hide a matching source path. */
+        {"[a", "a", false, 1, CBM_IGNORE_NO_OPINION},
+        {"[a-z", "m", false, 1, CBM_IGNORE_NO_OPINION},
+        {"[!abc", "z", false, 1, CBM_IGNORE_NO_OPINION},
+        {"[^abc", "z", false, 1, CBM_IGNORE_NO_OPINION},
+        {"*\n![abc", "a", false, 2, CBM_IGNORE_IGNORED},
         {"[]", "a", false, 1, CBM_IGNORE_NO_OPINION},
         {"[!]", "z", false, 1, CBM_IGNORE_IGNORED},
         {"[^a]", "a", false, 1, CBM_IGNORE_NO_OPINION},
