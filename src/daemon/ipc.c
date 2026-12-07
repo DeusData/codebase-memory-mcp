@@ -256,6 +256,15 @@ void cbm_daemon_ipc_windows_legacy_guard_release_failures_set_for_test(unsigned 
 static atomic_int g_posix_record_write_failure_errno_for_test;
 #endif
 
+/* Negative keeps the production refresh age; tests set 0 because a socket's
+ * ctime cannot be aged back by utimensat. */
+static atomic_llong g_posix_published_socket_refresh_age_for_test = -1;
+
+void cbm_daemon_ipc_posix_published_socket_refresh_age_set_for_test(long long seconds) {
+    atomic_store_explicit(&g_posix_published_socket_refresh_age_for_test, seconds,
+                          memory_order_release);
+}
+
 void cbm_daemon_ipc_posix_record_write_failure_set_for_test(int errno_value) {
 #ifndef _WIN32
     atomic_store_explicit(&g_posix_record_write_failure_errno_for_test, errno_value,
@@ -3794,19 +3803,49 @@ static int posix_published_socket_identity_adopt(cbm_daemon_ipc_listener_t *list
     return result;
 }
 
+/* Well below the shortest age a tmpfiles sweep removes a /tmp entry at (10 days by default). */
+#define POSIX_PUBLISHED_SOCKET_REFRESH_AGE_SECONDS ((time_t)3600)
+
 /* Refresh the published rendezvous inode (#3188) after proving the name
  * still refers to the socket this listener bound. A missing name or a
  * replacement inode is loss and is not touched. */
 static int posix_published_socket_touch(cbm_daemon_ipc_listener_t *listener) {
-    if (!listener || !listener->socket_name || !listener->socket_identity_name ||
-        !listener->socket_anchor_name) {
+    if (!listener) {
         return 0;
+    }
+    /* listen_reserved never stores a NULL name, so this is not loss. */
+    if (!listener->socket_name || !listener->socket_identity_name ||
+        !listener->socket_anchor_name) {
+        return -1;
     }
     int named = posix_path_names_typed_inode(listener->dir_fd, listener->socket_name,
                                              listener->socket_identity.device,
                                              listener->socket_identity.inode, S_IFSOCK);
     if (named <= 0) {
         return named;
+    }
+    /* The marker is rewritten and fsynced on every refresh, so refresh only
+     * once the newest timestamp is old enough to matter to a sweeper. */
+    struct stat current;
+    if (fstatat(listener->dir_fd, listener->socket_name, &current, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    time_t newest = current.st_atime;
+    if (current.st_mtime > newest) {
+        newest = current.st_mtime;
+    }
+    if (current.st_ctime > newest) {
+        newest = current.st_ctime;
+    }
+    time_t refresh_age = POSIX_PUBLISHED_SOCKET_REFRESH_AGE_SECONDS;
+    long long age_override =
+        atomic_load_explicit(&g_posix_published_socket_refresh_age_for_test, memory_order_acquire);
+    if (age_override >= 0) {
+        refresh_age = (time_t)age_override;
+    }
+    time_t now = time(NULL);
+    if (now != (time_t)-1 && newest + refresh_age > now) {
+        return 1;
     }
     if (utimensat(listener->dir_fd, listener->socket_name, NULL, AT_SYMLINK_NOFOLLOW) != 0) {
         return errno == ENOENT ? 0 : -1;

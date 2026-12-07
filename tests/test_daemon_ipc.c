@@ -1145,8 +1145,8 @@ TEST(daemon_ipc_windows_sid_trust_accepts_local_admin_rejects_foreign_500) {
     (void)CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, NULL, &builtin_needed);
     if (builtin_needed > 0) {
         builtin_admins = malloc(builtin_needed);
-        if (builtin_admins && !CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, builtin_admins,
-                                                  &builtin_needed)) {
+        if (builtin_admins &&
+            !CreateWellKnownSid(WinBuiltinAdministratorsSid, NULL, builtin_admins, &builtin_needed)) {
             free(builtin_admins);
             builtin_admins = NULL;
         }
@@ -2397,6 +2397,7 @@ TEST(daemon_ipc_listener_touch_refreshes_published_socket) {
     ino_t replacement_inode = 0;
     int touched_replacement = -2;
     bool replacement_untouched = false;
+    cbm_daemon_ipc_posix_published_socket_refresh_age_set_for_test(0);
 
     if (ipc_test_parent_new(parent, "published-socket-touch")) {
         endpoint = cbm_daemon_ipc_endpoint_new(key, parent);
@@ -2514,6 +2515,7 @@ TEST(daemon_ipc_listener_touch_refreshes_published_socket) {
         listener = NULL;
     }
 
+    cbm_daemon_ipc_posix_published_socket_refresh_age_set_for_test(-1);
     cbm_daemon_ipc_endpoint_free(endpoint);
     ipc_test_remove_tree(runtime_dir, parent);
 
@@ -6346,7 +6348,8 @@ TEST(daemon_ipc_posix_single_uid_userns_real_smoke_issue1830) {
     if (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 1) {
         char unexpected[128];
         (void)snprintf(unexpected, sizeof(unexpected),
-                       "userns probe exited %d -- not a security verdict", WEXITSTATUS(status));
+                       "userns probe exited %d -- not a security verdict",
+                       WEXITSTATUS(status));
         FAIL(unexpected);
     }
     ASSERT_EQ(0, WEXITSTATUS(status));
