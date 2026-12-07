@@ -65,7 +65,24 @@ jobs:
       - name: Add cppcheck to PATH
         run: echo "/opt/cppcheck/bin" >> "$GITHUB_PATH"
 
+      # Incremental cppcheck build directory (PRs only: release and dry-run
+      # gates always run cppcheck from a fresh ephemeral temp dir). Keyed on
+      # .cppcheck + Makefile.cbm so any suppression, flag, or LINT_SRCS change
+      # starts clean while unchanged TUs reuse verified .a1/.ctu-info state and
+      # cppcheck still runs full whole-program CTU analysis.
+      - name: cppcheck analysis cache
+        if: ${{ github.event_name == 'pull_request' }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.cppcheck-build
+          key: cppcheck-build-2.20.0-${{ hashFiles('.cppcheck', 'Makefile.cbm') }}-${{ github.ref }}-${{ github.sha }}
+          restore-keys: |
+            cppcheck-build-2.20.0-${{ hashFiles('.cppcheck', 'Makefile.cbm') }}-${{ github.ref }}-
+            cppcheck-build-2.20.0-${{ hashFiles('.cppcheck', 'Makefile.cbm') }}-
+
       - name: Lint (cppcheck + clang-format, no clang-tidy — enforced locally)
+        env:
+          CPPCHECK_BUILD_DIR: ${{ github.event_name == 'pull_request' && format('{0}/.cppcheck-build', github.workspace) || '' }}
         run: scripts/lint.sh --ci CLANG_FORMAT=clang-format-20
 
   # Memory-analyzer gate (user decision 2026-08-03: runner cost accepted).
