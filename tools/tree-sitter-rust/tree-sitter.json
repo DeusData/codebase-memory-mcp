@@ -1,0 +1,18 @@
+{
+  "grammars": [
+    {
+      "name": "rust",
+      "camelcase": "Rust",
+      "scope": "source.rust",
+      "path": ".",
+      "file-types": [
+        "rs"
+      ]
+    }
+  ],
+  "metadata": {
+    "version": "0.24.2-cbm.1",
+    "license": "MIT",
+    "description": "cbm fork of tree-sitter-rust @ 77a3747"
+  }
+}
