@@ -12643,6 +12643,20 @@ TEST(extract_cpp_preproc_signature_gap_issue946) {
     PASS();
 }
 
+TEST(extract_typescript_nul_byte_in_string_parses_cleanly) {
+    static const char src[] = "export function key(a: string, b: string): string {\n"
+                              "  return a + '\0' + b;\n"
+                              "}\n";
+    CBMFileResult *r =
+        cbm_extract_file(src, (int)(sizeof(src) - 1), CBM_LANG_TYPESCRIPT, "t", "key.ts", 0, NULL, NULL);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(r->error_region_count, 0);
+    ASSERT_NOT_NULL(find_def(r, "key"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Macro expansion can produce callable-looking AST nodes, but no callable
  * definition exists in the original span; recovery must fail closed. */
 TEST(extract_cpp_preproc_macro_generated_callable_skipped_issue949) {
@@ -19492,6 +19506,7 @@ SUITE(extraction) {
     RUN_TEST(yaml_infra_bindings_wide_sequence_exceed_old_stack_cap);
     RUN_TEST(extract_c_ifdef_split_brace_fn_recovered_issue961);
     RUN_TEST(extract_cpp_preproc_signature_gap_issue946);
+    RUN_TEST(extract_typescript_nul_byte_in_string_parses_cleanly);
     RUN_TEST(extract_cpp_preproc_macro_generated_callable_skipped_issue949);
     RUN_TEST(extract_c_ifdef_split_brace_after_include_remapped_issue949);
     RUN_TEST(extract_c_clean_file_no_recovery_duplicates_issue961);
