@@ -1,0 +1,22 @@
+diff --git a/grammar.js b/grammar.js
+index ffbaf0f..ae8f6bf 100644
+--- a/grammar.js
++++ b/grammar.js
+@@ -10,7 +10,7 @@
+ /// <reference types="tree-sitter-cli/dsl" />
+ // @ts-check
+ 
+-const C = require('tree-sitter-c/grammar');
++const C = require('./c-grammar');
+ 
+ const PREC = Object.assign(C.PREC, {
+   LAMBDA: 18,
+@@ -498,7 +498,7 @@ module.exports = grammar(C, {
+       $._declaration_specifiers,
+       field('declarator', optional(choice($._declarator, $.abstract_reference_declarator))),
+       '=',
+-      field('default_value', $.expression),
++      field('default_value', choice($.expression, $.initializer_list)),
+     ),
+ 
+     variadic_parameter_declaration: $ => seq(

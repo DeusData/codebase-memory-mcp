@@ -1,0 +1,103 @@
+================================================================================
+Empty braced default arguments
+================================================================================
+
+template <typename Value>
+void Example(Value value, int option = {}) {}
+
+void Collect(std::set<int> options = {}) {}
+
+struct Holder {
+  void Apply(int option = {}) {}
+};
+
+--------------------------------------------------------------------------------
+
+(translation_unit
+  (template_declaration
+    (template_parameter_list
+      (type_parameter_declaration
+        (type_identifier)))
+    (function_definition
+      (primitive_type)
+      (function_declarator
+        (identifier)
+        (parameter_list
+          (parameter_declaration
+            (type_identifier)
+            (identifier))
+          (optional_parameter_declaration
+            (primitive_type)
+            (identifier)
+            (initializer_list))))
+      (compound_statement)))
+  (function_definition
+    (primitive_type)
+    (function_declarator
+      (identifier)
+      (parameter_list
+        (optional_parameter_declaration
+          (qualified_identifier
+            (namespace_identifier)
+            (template_type
+              (type_identifier)
+              (template_argument_list
+                (type_descriptor
+                  (primitive_type)))))
+          (identifier)
+          (initializer_list))))
+    (compound_statement))
+  (struct_specifier
+    (type_identifier)
+    (field_declaration_list
+      (function_definition
+        (primitive_type)
+        (function_declarator
+          (field_identifier)
+          (parameter_list
+            (optional_parameter_declaration
+              (primitive_type)
+              (identifier)
+              (initializer_list))))
+        (compound_statement)))))
+
+================================================================================
+Explicit class template instantiations
+================================================================================
+
+template struct Builder<int>;
+
+template class std::vector<int>;
+
+extern template struct ui::Builder<&ui::on_click>;
+
+--------------------------------------------------------------------------------
+
+(translation_unit
+  (template_instantiation
+    (struct_specifier
+      (template_type
+        (type_identifier)
+        (template_argument_list
+          (type_descriptor
+            (primitive_type))))))
+  (template_instantiation
+    (class_specifier
+      (qualified_identifier
+        (namespace_identifier)
+        (template_type
+          (type_identifier)
+          (template_argument_list
+            (type_descriptor
+              (primitive_type)))))))
+  (template_instantiation
+    (struct_specifier
+      (qualified_identifier
+        (namespace_identifier)
+        (template_type
+          (type_identifier)
+          (template_argument_list
+            (pointer_expression
+              (qualified_identifier
+                (namespace_identifier)
+                (identifier)))))))))

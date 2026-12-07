@@ -1,0 +1,17 @@
+diff --git a/grammar.js b/grammar.js
+index ae8f6bf..dfb95fa 100644
+--- a/grammar.js
++++ b/grammar.js
+@@ -430,8 +430,10 @@ module.exports = grammar(C, {
+     template_instantiation: $ => prec(1, seq(
+       optional('extern'),
+       'template',
+-      optional($._declaration_specifiers),
+-      field('declarator', $._declarator),
++      choice(
++        seq(optional($._declaration_specifiers), field('declarator', $._declarator)),
++        $._declaration_specifiers,
++      ),
+       ';',
+     )),
+ 
