@@ -430,7 +430,8 @@ static const lib_pattern_t route_reg_libraries[] = {
     {"actix-web", CBM_SVC_ROUTE_REG, NULL},
     {"actix_web", CBM_SVC_ROUTE_REG, NULL},
     {"axum", CBM_SVC_ROUTE_REG, NULL},
-    {"rocket.local", CBM_SVC_HTTP, NULL}, /* Rust: Rocket local test client */
+    {"rocket.local", CBM_SVC_HTTP, NULL},  /* Rust: Rocket local test client */
+    {"rocket::local", CBM_SVC_HTTP, NULL}, /* Rust: Rocket local test client (:: path) */
     {"rocket", CBM_SVC_ROUTE_REG, NULL},
 
     /* Java */

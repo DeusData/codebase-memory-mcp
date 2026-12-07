@@ -4196,7 +4196,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                  * route path (`cache.get(key)`) would be a self-loop; that holds
                  * for #2053's LSP-external Rust calls too. Suppress it always.
                  * For a proven non-HTTP Rust external symbol (e.g. HashMap::get),
-                 * skip route registration while still allowing arg-URL folding
+                 * skip route registration (assumes no router crate is seeded in
+                 * rust_crates_seed.c) while still allowing arg-URL folding
                  * (e.g. reqwest::Client::post(make_url(...)), #3115). */
                 if (rust_external) {
                     detect_url_in_args(ws->local_edge_buf, source_node, call, CBM_SVC_NONE, false);

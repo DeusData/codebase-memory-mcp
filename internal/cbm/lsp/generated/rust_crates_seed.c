@@ -425,26 +425,39 @@ void cbm_rust_crates_register(CBMTypeRegistry* reg, CBMArena* arena) {
     CADD_FUNC("hyper.Client", "get",     "hyper.Client.get",     cbm_type_unknown());
     CADD_FUNC("hyper.Client", "request", "hyper.Client.request", cbm_type_unknown());
 
+    const CBMType *t_rocket_blocking = cbm_type_named(arena, "rocket.local.blocking.Client");
+    const CBMType *t_rocket_async = cbm_type_named(arena, "rocket.local.asynchronous.Client");
+    const CBMType *r_rocket_blocking_args[2] = {t_rocket_blocking, cbm_type_unknown()};
+    const CBMType *r_rocket_async_args[2] = {t_rocket_async, cbm_type_unknown()};
+    const CBMType *t_rocket_blocking_res =
+        cbm_type_template(arena, "core.result.Result", r_rocket_blocking_args, 2);
+    const CBMType *t_rocket_async_res =
+        cbm_type_template(arena, "core.result.Result", r_rocket_async_args, 2);
+
     CADD_TYPE("rocket.local.blocking.Client",     "rocket.local.blocking.Client", false);
     CADD_TYPE("rocket.local.asynchronous.Client", "rocket.local.asynchronous.Client", false);
-    CADD_FUNC("rocket.local.blocking.Client", "tracked",   "rocket.local.blocking.Client.tracked",   cbm_type_named(arena, "rocket.local.blocking.Client"));
-    CADD_FUNC("rocket.local.blocking.Client", "untracked", "rocket.local.blocking.Client.untracked", cbm_type_named(arena, "rocket.local.blocking.Client"));
-    CADD_FUNC("rocket.local.blocking.Client", "get",       "rocket.local.blocking.Client.get",       cbm_type_unknown());
-    CADD_FUNC("rocket.local.blocking.Client", "post",      "rocket.local.blocking.Client.post",      cbm_type_unknown());
-    CADD_FUNC("rocket.local.blocking.Client", "put",       "rocket.local.blocking.Client.put",       cbm_type_unknown());
-    CADD_FUNC("rocket.local.blocking.Client", "delete",    "rocket.local.blocking.Client.delete",    cbm_type_unknown());
-    CADD_FUNC("rocket.local.blocking.Client", "patch",     "rocket.local.blocking.Client.patch",     cbm_type_unknown());
-    CADD_FUNC("rocket.local.blocking.Client", "head",      "rocket.local.blocking.Client.head",      cbm_type_unknown());
-    CADD_FUNC("rocket.local.blocking.Client", "options",   "rocket.local.blocking.Client.options",   cbm_type_unknown());
-    CADD_FUNC("rocket.local.asynchronous.Client", "tracked",   "rocket.local.asynchronous.Client.tracked",   cbm_type_named(arena, "rocket.local.asynchronous.Client"));
-    CADD_FUNC("rocket.local.asynchronous.Client", "untracked", "rocket.local.asynchronous.Client.untracked", cbm_type_named(arena, "rocket.local.asynchronous.Client"));
-    CADD_FUNC("rocket.local.asynchronous.Client", "get",       "rocket.local.asynchronous.Client.get",       cbm_type_unknown());
-    CADD_FUNC("rocket.local.asynchronous.Client", "post",      "rocket.local.asynchronous.Client.post",      cbm_type_unknown());
-    CADD_FUNC("rocket.local.asynchronous.Client", "put",       "rocket.local.asynchronous.Client.put",       cbm_type_unknown());
-    CADD_FUNC("rocket.local.asynchronous.Client", "delete",    "rocket.local.asynchronous.Client.delete",    cbm_type_unknown());
-    CADD_FUNC("rocket.local.asynchronous.Client", "patch",     "rocket.local.asynchronous.Client.patch",     cbm_type_unknown());
-    CADD_FUNC("rocket.local.asynchronous.Client", "head",      "rocket.local.asynchronous.Client.head",      cbm_type_unknown());
-    CADD_FUNC("rocket.local.asynchronous.Client", "options",   "rocket.local.asynchronous.Client.options",   cbm_type_unknown());
+    CADD_FUNC("rocket.local.blocking.Client", "tracked",    "rocket.local.blocking.Client.tracked",    t_rocket_blocking_res);
+    CADD_FUNC("rocket.local.blocking.Client", "untracked",  "rocket.local.blocking.Client.untracked",  t_rocket_blocking_res);
+    CADD_FUNC("rocket.local.blocking.Client", "debug",      "rocket.local.blocking.Client.debug",      t_rocket_blocking_res);
+    CADD_FUNC("rocket.local.blocking.Client", "debug_with", "rocket.local.blocking.Client.debug_with", t_rocket_blocking_res);
+    CADD_FUNC("rocket.local.blocking.Client", "get",        "rocket.local.blocking.Client.get",        cbm_type_unknown());
+    CADD_FUNC("rocket.local.blocking.Client", "post",       "rocket.local.blocking.Client.post",       cbm_type_unknown());
+    CADD_FUNC("rocket.local.blocking.Client", "put",        "rocket.local.blocking.Client.put",        cbm_type_unknown());
+    CADD_FUNC("rocket.local.blocking.Client", "delete",     "rocket.local.blocking.Client.delete",     cbm_type_unknown());
+    CADD_FUNC("rocket.local.blocking.Client", "patch",      "rocket.local.blocking.Client.patch",      cbm_type_unknown());
+    CADD_FUNC("rocket.local.blocking.Client", "head",       "rocket.local.blocking.Client.head",       cbm_type_unknown());
+    CADD_FUNC("rocket.local.blocking.Client", "options",    "rocket.local.blocking.Client.options",    cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "tracked",    "rocket.local.asynchronous.Client.tracked",    t_rocket_async_res);
+    CADD_FUNC("rocket.local.asynchronous.Client", "untracked",  "rocket.local.asynchronous.Client.untracked",  t_rocket_async_res);
+    CADD_FUNC("rocket.local.asynchronous.Client", "debug",      "rocket.local.asynchronous.Client.debug",      t_rocket_async_res);
+    CADD_FUNC("rocket.local.asynchronous.Client", "debug_with", "rocket.local.asynchronous.Client.debug_with", t_rocket_async_res);
+    CADD_FUNC("rocket.local.asynchronous.Client", "get",        "rocket.local.asynchronous.Client.get",        cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "post",       "rocket.local.asynchronous.Client.post",       cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "put",        "rocket.local.asynchronous.Client.put",        cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "delete",     "rocket.local.asynchronous.Client.delete",     cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "patch",      "rocket.local.asynchronous.Client.patch",      cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "head",       "rocket.local.asynchronous.Client.head",       cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "options",    "rocket.local.asynchronous.Client.options",    cbm_type_unknown());
 
     /* ── rayon — parallel iteration. ────────────────────── */
     CADD_TYPE("rayon.iter.ParallelIterator","ParallelIterator", true);

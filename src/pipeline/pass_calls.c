@@ -987,6 +987,9 @@ static int calls_emit_unresolved_service(cbm_pipeline_ctx_t *ctx, const CBMCall 
                                          const char **imp_keys, const char **imp_vals,
                                          int imp_count, const char *route_mount, CBMLanguage lang,
                                          bool rust_external, CBMCallEvidence *evidence) {
+    /* Proven non-HTTP Rust external targets (std/seeded crates like HashMap::get)
+     * are not route registrations; this assumes no router crate is seeded in
+     * rust_crates_seed.c. MUST match pass_parallel.c. */
     if (!rust_external && calls_emit_route_call(ctx, call, source_node, module_qn, imp_keys,
                                                 imp_vals, imp_count, route_mount, lang, evidence)) {
         return SKIP_ONE;

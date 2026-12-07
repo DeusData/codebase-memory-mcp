@@ -21607,8 +21607,12 @@ static int rust_http_client_not_route_case(int pad_files, const char *db_name) {
                     "    let _ = reqwest::get(\"/v2/items\");\n"
                     "}\n"
                     "\n"
-                    "pub fn rocket_client(c: &rocket::local::blocking::Client) {\n"
-                    "    let _ = c.get(\"/hbs/txt_test\");\n"
+                    "pub fn rocket_client() {\n"
+                    "    let _ = rocket::local::blocking::Client::tracked(rocket())\n"
+                    "        .unwrap()\n"
+                    "        .get(\"/hbs/txt_test\");\n"
+                    "    let dbg = rocket::local::blocking::Client::debug(rocket()).unwrap();\n"
+                    "    let _ = dbg.post(\"/data\");\n"
                     "}\n"
                     "\n"
                     "pub fn health() {}\n"
@@ -21637,6 +21641,7 @@ static int rust_http_client_not_route_case(int pad_files, const char *db_name) {
     int free_get = http_calls_to_route(s, project, "free_verb", "__route__GET__/v2/items");
     int rocket_get =
         http_calls_to_route(s, project, "rocket_client", "__route__GET__/hbs/txt_test");
+    int rocket_post = http_calls_to_route(s, project, "rocket_client", "__route__POST__/data");
     int into_route = calls_into_route_count(s, project, "typed_local") +
                      calls_into_route_count(s, project, "typed_param") +
                      calls_into_route_count(s, project, "field") +
@@ -21656,6 +21661,7 @@ static int rust_http_client_not_route_case(int pad_files, const char *db_name) {
     ASSERT_EQ(del, 1);
     ASSERT_EQ(free_get, 1);
     ASSERT_EQ(rocket_get, 1);
+    ASSERT_EQ(rocket_post, 1);
     ASSERT_EQ(into_route, 0);
     ASSERT_EQ(health, 2);
     ASSERT_EQ(gotham_route, 1);
