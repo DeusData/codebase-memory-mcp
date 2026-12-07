@@ -12643,6 +12643,71 @@ TEST(extract_cpp_preproc_signature_gap_issue946) {
     PASS();
 }
 
+TEST(extract_cpp_empty_brace_default_argument_parses_cleanly) {
+    const char *src = "#include <set>\n"
+                      "template <typename Value>\n"
+                      "void Example(Value value, int option = {})\n"
+                      "{\n"
+                      "    (void)value;\n"
+                      "    (void)option;\n"
+                      "}\n"
+                      "template <typename Value>\n"
+                      "void Collect(Value value, std::set<int> options = {})\n"
+                      "{\n"
+                      "}\n"
+                      "struct Holder {\n"
+                      "    void Apply(int option = {}) {}\n"
+                      "};\n"
+                      "int main()\n"
+                      "{\n"
+                      "    Example(1);\n"
+                      "    return 0;\n"
+                      "}\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "repro.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(r->error_region_count, 0);
+    ASSERT_NOT_NULL(find_def(r, "Example"));
+    ASSERT_NOT_NULL(find_def(r, "Collect"));
+    ASSERT_NOT_NULL(find_def(r, "Apply"));
+    ASSERT_NOT_NULL(find_def(r, "main"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cpp_godot_class_macro_keeps_class_members) {
+    const char *src = "class MyNode : public ::godot::Node {\n"
+                      "    GDCLASS(MyNode, ::godot::Node)\n"
+                      "public:\n"
+                      "    void set_speed(int value) { (void)value; }\n"
+                      "};\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "node.hpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(r->error_region_count, 1);
+    ASSERT_STR_EQ(r->error_ranges, "2-2");
+    ASSERT_NOT_NULL(find_def(r, "MyNode"));
+    ASSERT_NOT_NULL(find_def(r, "set_speed"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cpp_explicit_instantiation_with_function_pointer_argument_parses_cleanly) {
+    const char *src = "namespace ui {\n"
+                      "void on_click() {}\n"
+                      "template <auto F> struct Builder {\n"
+                      "    void build() { F(); }\n"
+                      "};\n"
+                      "}\n"
+                      "template struct ui::Builder<&ui::on_click>;\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "builder.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(r->error_region_count, 0);
+    ASSERT_NOT_NULL(find_def(r, "on_click"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Macro expansion can produce callable-looking AST nodes, but no callable
  * definition exists in the original span; recovery must fail closed. */
 TEST(extract_cpp_preproc_macro_generated_callable_skipped_issue949) {
@@ -19492,6 +19557,9 @@ SUITE(extraction) {
     RUN_TEST(yaml_infra_bindings_wide_sequence_exceed_old_stack_cap);
     RUN_TEST(extract_c_ifdef_split_brace_fn_recovered_issue961);
     RUN_TEST(extract_cpp_preproc_signature_gap_issue946);
+    RUN_TEST(extract_cpp_empty_brace_default_argument_parses_cleanly);
+    RUN_TEST(extract_cpp_godot_class_macro_keeps_class_members);
+    RUN_TEST(extract_cpp_explicit_instantiation_with_function_pointer_argument_parses_cleanly);
     RUN_TEST(extract_cpp_preproc_macro_generated_callable_skipped_issue949);
     RUN_TEST(extract_c_ifdef_split_brace_after_include_remapped_issue949);
     RUN_TEST(extract_c_clean_file_no_recovery_duplicates_issue961);
