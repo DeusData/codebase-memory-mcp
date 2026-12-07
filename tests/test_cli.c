@@ -12705,8 +12705,11 @@ TEST(cli_generated_guidance_states_executable_call_forms) {
     for (int i = 0; i < 2; i++) {
         ASSERT_NOT_NULL(docs[i]);
         ASSERT_NOT_NULL(strstr(docs[i], "shorthand"));
-        ASSERT_NOT_NULL(strstr(docs[i], "{\"name_pattern\": \".*OrderHandler.*\"}"));
-        ASSERT_NOT_NULL(strstr(docs[i], "tools[\"codebase-memory-mcp\"].search_graph({"));
+        ASSERT_NOT_NULL(strstr(docs[i], "{\"project\": \"<name from list_projects>\", "
+                                        "\"name_pattern\": \".*OrderHandler.*\"}"));
+        ASSERT_NOT_NULL(strstr(docs[i], "e.g. `tools[\"codebase-memory-mcp\"].search_graph({ "
+                                        "project: \"<name from list_projects>\", "
+                                        "name_pattern: \".*OrderHandler.*\" })`"));
     }
     PASS();
 }
