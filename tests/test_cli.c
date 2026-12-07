@@ -16169,6 +16169,66 @@ TEST(cli_hook_augment_context_names_graph_follow_ups) {
     PASS();
 }
 
+/* The augmenter must prefer definitions over whatever search_graph returns
+ * first, and must say how many matches it did not show (#3062). Six filler
+ * names sort before the Function, so with the old five-row fetch and no
+ * ranking the context listed none of it and claimed "5 match" although seven
+ * did. Driven through the real hook path so it pins the request's fetch limit
+ * too, not just the formatter. */
+TEST(cli_hook_augment_context_prefers_definitions_and_reports_total) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    char *project = cbm_project_name_from_path("/tmp/hookproj");
+    ASSERT_NOT_NULL(project);
+    cbm_mcp_server_set_project(srv, project);
+    cbm_store_upsert_project(st, project, "/tmp/hookproj");
+    static const char *const filler_labels[] = {"Variable", "Variable", "Variable",
+                                                "Variable", "Module",   "Class"};
+    for (int i = 0; i < 6; i++) {
+        char name[64];
+        char qn[256];
+        /* "A" sorts before the Function's "D", so only ranking can surface it. */
+        snprintf(name, sizeof(name), "someIndexedSymbolA%d", i);
+        snprintf(qn, sizeof(qn), "%s.filler%d.%s", project, i, name);
+        cbm_node_t n = {.project = project,
+                        .label = filler_labels[i],
+                        .name = name,
+                        .qualified_name = qn,
+                        .file_path = "filler.py",
+                        .start_line = 1,
+                        .end_line = 2};
+        ASSERT_GT(cbm_store_upsert_node(st, &n), 0);
+    }
+    char qualified_name[256];
+    snprintf(qualified_name, sizeof(qualified_name), "%s.mod.someIndexedSymbolDefinition", project);
+    cbm_node_t fn = {.project = project,
+                     .label = "Function",
+                     .name = "someIndexedSymbolDefinition",
+                     .qualified_name = qualified_name,
+                     .file_path = "mod.py",
+                     .start_line = 10,
+                     .end_line = 12};
+    ASSERT_GT(cbm_store_upsert_node(st, &fn), 0);
+
+    const char *input = "{\"hook_event_name\":\"PreToolUse\",\"tool_name\":\"Bash\","
+                        "\"cwd\":\"/tmp/hookproj\",\"tool_input\":{"
+                        "\"command\":\"rg -n someIndexedSymbol .\"}}";
+    char *output = cbm_hook_augment_process(srv, input);
+    ASSERT_NOT_NULL(output);
+    ASSERT_NOT_NULL(strstr(output, "someIndexedSymbolDefinition"));
+    ASSERT_NOT_NULL(strstr(output, "of 7"));
+    int listed = 0;
+    for (const char *p = output; (p = strstr(p, "\\n- ")) != NULL; p += 4) {
+        listed++;
+    }
+    ASSERT_EQ(listed, 5);
+    free(output);
+    cbm_mcp_server_free(srv);
+    free(project);
+    PASS();
+}
+
 /* Exercise the real PreToolUse + Bash route instead of calling only the
  * tokenizer seam. This pins the event guard and the graph lookup path together.
  */
@@ -22156,6 +22216,7 @@ SUITE(cli) {
 #endif
     RUN_TEST(cli_hook_augment_context_tracks_search_json_shape);
     RUN_TEST(cli_hook_augment_context_names_graph_follow_ups);
+    RUN_TEST(cli_hook_augment_context_prefers_definitions_and_reports_total);
     RUN_TEST(cli_hook_augment_bash_pretooluse_reaches_augmenter);
     RUN_TEST(cli_hook_augment_codex_pretooluse_payload);
     RUN_TEST(cli_hook_augment_copilot_posttooluse_search);
