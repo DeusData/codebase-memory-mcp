@@ -33,16 +33,25 @@ TARGETS = (
 )
 VARIANTS = ("unstripped", "debug-stripped", "locals-stripped", "stripped")
 FIELD_KEY = {variant: variant.replace("-", "_") for variant in VARIANTS}
-# `strip -x` (local symbols removed) is a conventional form on Mach-O only.
-MACHO_ONLY_VARIANTS = frozenset({"locals-stripped"})
 ORDER = ("stripped", "locals-stripped", "debug-stripped", "unstripped")
 EVIDENCE_SUFFIXES = ("sha256", "scan_path", "classification", "analysis_id", "virustotal_url")
 
 
+# Candidate forms per platform (policy cbm-vt-candidate-selection-v2), each a
+# conventional copy/strip of one linker output, in VARIANTS order:
+# - macOS adds `strip -x` (local symbols removed, global symbols kept);
+# - Windows has no unstripped form: a COFF symbol table in a PE image is
+#   deprecated by the PE specification, and that form drew the same
+#   single-engine verdict in two release runs on bytes that never shipped.
+FORMS = {
+    "linux": ("unstripped", "debug-stripped", "stripped"),
+    "darwin": ("unstripped", "debug-stripped", "locals-stripped", "stripped"),
+    "windows": ("debug-stripped", "stripped"),
+}
+
+
 def target_variants(target: str) -> tuple[str, ...]:
-    if target.startswith("darwin-"):
-        return VARIANTS
-    return tuple(variant for variant in VARIANTS if variant not in MACHO_ONLY_VARIANTS)
+    return FORMS[target.split("-", 1)[0]]
 
 
 CANDIDATE_COUNT = sum(len(target_variants(target)) for target in TARGETS)
@@ -276,7 +285,7 @@ def load_selection(
             or not 0 < int(row["selected_size"]) <= MAX_MEMBER_BYTES
         ):
             raise ContractError(f"release selection has invalid selected content: {target}")
-        for variant in VARIANTS:
+        for variant in variants:
             sha256 = row[f"{FIELD_KEY[variant]}_sha256"]
             scan_path = pathlib.PurePosixPath(row[f"{FIELD_KEY[variant]}_scan_path"])
             if (
@@ -284,7 +293,7 @@ def load_selection(
                 or scan_path.as_posix() != f"objects/{sha256}"
             ):
                 raise ContractError(f"release selection has invalid sibling binding: {target}")
-        if row["unstripped_sha256"] == row["stripped_sha256"]:
+        if len({row[f"{FIELD_KEY[variant]}_sha256"] for variant in variants}) != len(variants):
             raise ContractError(f"release selection siblings are not byte-distinct: {target}")
         selections[target] = row
     return selections

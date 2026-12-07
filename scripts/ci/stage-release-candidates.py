@@ -31,15 +31,21 @@ TARGETS = (
     "windows-arm64",
 )
 VARIANTS = ("unstripped", "debug-stripped", "locals-stripped", "stripped")
-# `strip -x` (local symbols removed, global symbols kept) is a conventional
-# release form on Mach-O only; every other format ships the other three.
-MACHO_ONLY_VARIANTS = frozenset({"locals-stripped"})
+# Candidate forms per platform (policy cbm-vt-candidate-selection-v2), each a
+# conventional copy/strip of one linker output, in VARIANTS order:
+# - macOS adds `strip -x` (local symbols removed, global symbols kept);
+# - Windows has no unstripped form: a COFF symbol table in a PE image is
+#   deprecated by the PE specification, and that form drew the same
+#   single-engine verdict in two release runs on bytes that never shipped.
+FORMS = {
+    "linux": ("unstripped", "debug-stripped", "stripped"),
+    "darwin": ("unstripped", "debug-stripped", "locals-stripped", "stripped"),
+    "windows": ("debug-stripped", "stripped"),
+}
 
 
 def target_variants(target: str) -> tuple[str, ...]:
-    if target.startswith("darwin-"):
-        return VARIANTS
-    return tuple(variant for variant in VARIANTS if variant not in MACHO_ONLY_VARIANTS)
+    return FORMS[target.split("-", 1)[0]]
 
 
 CANDIDATE_COUNT = sum(len(target_variants(target)) for target in TARGETS)
@@ -380,7 +386,10 @@ def main(argv: Sequence[str]) -> None:
             source_hashes = {row["source_sha256"] for row in rows}
             if len(source_hashes) != 1:
                 raise ContractError(f"candidate siblings do not share source provenance: {target}")
-            if rows[0]["pre_sign_sha256"] != rows[0]["source_sha256"]:
+            # The unstripped form IS the linker output before signing; a
+            # platform without that form (Windows) has nothing to compare.
+            unstripped = row_by_variant.get("unstripped")
+            if unstripped is not None and unstripped["pre_sign_sha256"] != unstripped["source_sha256"]:
                 raise ContractError(
                     f"unstripped pre-sign bytes do not match linker-output provenance: {target}"
                 )
