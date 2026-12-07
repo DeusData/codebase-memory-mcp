@@ -13,9 +13,11 @@
 #include "../src/foundation/compat_thread.h"
 #include "test_framework.h"
 #include "test_helpers.h"
+#include "test_image_probe.h"
 #include <cli/agent_profiles.h>
 #include <cli/activation_transaction.h>
 #include <cli/cli.h>
+#include <cli/agent_clients.h>
 #include <cli/progress_sink.h>
 #include <daemon/bootstrap.h>
 #include <daemon/ipc.h>
@@ -916,6 +918,25 @@ static int cli_test_cmd_install(int argc, char **argv) {
     return cli_test_cmd_dispatch(cbm_cmd_install, argc, argv);
 }
 
+/* An install whose running binary is the image probe (tests/test_image_probe.h),
+ * not this runner. These tests need a real executable to stage, verify (it is
+ * run with --version) and publish, never this one: each install of the ~800 MB
+ * sanitized runner made up to five full SHA-256 passes and two fsync'd staged
+ * copies of it, and one such hash costs 70-95 s on some hosted x86 CPUs. -1,
+ * said on stderr, when the probe was not built. */
+static int cli_test_cmd_install_probe(int argc, char **argv) {
+    static char probe[1024];
+    if (!probe[0] && !th_image_probe_path(probe, sizeof(probe))) {
+        (void)fprintf(stderr, "cli: no image probe beside this runner; it is built with the "
+                              "runner (Makefile.cbm, <runner>-image-probe)\n");
+        return -1;
+    }
+    cbm_cli_set_self_path_override_for_test(probe);
+    int rc = cli_test_cmd_install(argc, argv);
+    cbm_cli_set_self_path_override_for_test(NULL);
+    return rc;
+}
+
 static int cli_test_cmd_uninstall(int argc, char **argv) {
     return cli_test_cmd_dispatch(cbm_cmd_uninstall, argc, argv);
 }
@@ -1016,6 +1037,24 @@ static unsigned char *create_test_targz(const char *filename, const unsigned cha
     free(tar);
     return gz;
 }
+
+/* Two update tests package a native executable as the release, and on macOS
+ * that executable is this test runner. An ASan runner that carries every
+ * vendored grammar sits right at the updater's 500 MiB decompression limit;
+ * the ObjectScript v1.11.0 parse tables took the CI runners past it, and the
+ * archive was refused ("binary not found in archive") before the step under
+ * test ran. The limit has its own test; these tests only need their archive
+ * accepted, so the limit is sized to the fixture. Twice the inflated tar can
+ * never refuse it: the decompression buffer only doubles from below the
+ * inflated size. cbm_cli_set_decompress_max_for_test(0) restores the limit.
+ * Both tests use the tar path, which is POSIX-only. */
+#ifndef _WIN32
+static void cli_update_fit_decompress_limit(long fixture_size) {
+    /* create_test_targz adds a header block, block padding and two end blocks. */
+    enum { TARGZ_OVERHEAD = 4 * 512 };
+    cbm_cli_set_decompress_max_for_test(((size_t)fixture_size + TARGZ_OVERHEAD) * 2U);
+}
+#endif
 
 /* ═══════════════════════════════════════════════════════════════════
  *  Mandatory daemon activation safety
@@ -1429,7 +1468,7 @@ TEST(cli_activation_quiesce_does_not_wait_on_bootstrap_startup) {
     char dir_arg[640];
     snprintf(dir_arg, sizeof(dir_arg), "--dir=%s", install_dir);
     char *install_argv[] = {"--force", "--skip-config", "--yes", dir_arg};
-    int install_rc = child_ready ? cli_test_cmd_install(4, install_argv) : -1;
+    int install_rc = child_ready ? cli_test_cmd_install_probe(4, install_argv) : -1;
     close(install_done_pipe[1]); /* the child's watch ends here at the latest */
     cbm_cli_set_activation_runtime_parent_for_test(g_cli_suite_runtime_parent);
     cbm_set_auto_answer_for_test(0);
@@ -1540,7 +1579,7 @@ TEST(cli_install_recovers_markerless_stale_rendezvous) {
     char dir_arg[640];
     snprintf(dir_arg, sizeof(dir_arg), "--dir=%s", install_dir);
     char *install_argv[] = {"--force", "--skip-config", "--yes", dir_arg};
-    int install_rc = orphan_created ? cli_test_cmd_install(4, install_argv) : -1;
+    int install_rc = orphan_created ? cli_test_cmd_install_probe(4, install_argv) : -1;
     cbm_cli_set_activation_runtime_parent_for_test(g_cli_suite_runtime_parent);
     cbm_set_auto_answer_for_test(0);
 
@@ -1950,7 +1989,7 @@ static int cli_scope_install(cli_scope_fixture_t *fixture, const char *home, con
     snprintf(dir_arg, sizeof(dir_arg), "--dir=%s", bin_dir);
     char *install_argv[] = {skip_binary ? "--skip-binary" : "--force", "--skip-config", "--yes",
                             dir_arg};
-    int rc = cli_test_cmd_install(4, install_argv);
+    int rc = cli_test_cmd_install_probe(4, install_argv);
     cbm_cli_set_activation_runtime_parent_for_test(g_cli_suite_runtime_parent);
     cbm_set_auto_answer_for_test(0);
     return rc;
@@ -2124,6 +2163,46 @@ TEST(cli_install_skip_binary_unchanged_in_host_namespace_quiesces_nothing) {
 
     ASSERT_TRUE(ready);
     ASSERT_EQ(install_rc, 0);
+    ASSERT_TRUE(host_serving);
+    ASSERT_EQ(host_exit, 0);
+    ASSERT_TRUE(completed);
+    ASSERT_TRUE(nothing_drained);
+    PASS();
+}
+
+/* An existing target must not turn config-only install into binary activation.
+ * Exercise the real scope guard with a committed client, not the activation
+ * fake (whose reserve callback deliberately quiesces whenever called). */
+TEST(cli_install_skip_binary_existing_target_in_host_namespace_quiesces_nothing) {
+    cli_scope_fixture_t fixture;
+    bool ready = cli_scope_fixture_start(&fixture, "skip-existing");
+    char binary_dir[640];
+    char binary_path[704];
+    char activation_log[704];
+    snprintf(binary_dir, sizeof(binary_dir), "%s/existing/bin", fixture.host_home);
+    snprintf(binary_path, sizeof(binary_path), "%s/codebase-memory-mcp", binary_dir);
+    snprintf(activation_log, sizeof(activation_log), "%s/logs/activation-events.ndjson",
+             fixture.host_cache);
+    const char *sentinel = "existing binary must survive config-only install\n";
+    bool prepared = ready && test_mkdirp(binary_dir) == 0 &&
+                    write_test_file(binary_path, sentinel) == 0;
+    int install_rc =
+        prepared ? cli_scope_install(&fixture, fixture.host_home, fixture.host_cache, binary_dir,
+                                     true)
+                 : -1;
+    /* This asks the daemon for !stopping and committed_clients == 1. */
+    bool host_serving = prepared && cli_scope_host_serving(&fixture);
+    const char *binary = read_test_file(binary_path);
+    bool preserved = binary && strcmp(binary, sentinel) == 0;
+    const char *events = read_test_file(activation_log);
+    bool completed = events && strstr(events, "\"phase\":\"completed\"") != NULL;
+    bool nothing_drained = events && strstr(events, "cohort drained") == NULL;
+    int host_exit = cli_scope_fixture_finish(&fixture);
+
+    ASSERT_TRUE(ready);
+    ASSERT_TRUE(prepared);
+    ASSERT_EQ(install_rc, 0);
+    ASSERT_TRUE(preserved);
     ASSERT_TRUE(host_serving);
     ASSERT_EQ(host_exit, 0);
     ASSERT_TRUE(completed);
@@ -2342,6 +2421,199 @@ TEST(cli_install_foreign_home_busy_cohort_keeps_host_daemon) {
 }
 #endif
 
+typedef struct {
+    cbm_path_info_t path;
+    uint64_t device;
+    uint64_t file;
+    unsigned int mode;
+} cli_install_file_snapshot_t;
+
+static bool cli_install_file_snapshot(const char *path, cli_install_file_snapshot_t *snapshot) {
+    memset(snapshot, 0, sizeof(*snapshot));
+    if (cbm_path_info_utf8(path, &snapshot->path) != CBM_PATH_INFO_OK ||
+        !snapshot->path.is_regular) {
+        return false;
+    }
+#ifdef _WIN32
+    FILE *file = cbm_fopen(path, "rb");
+    if (!file) {
+        return false;
+    }
+    BY_HANDLE_FILE_INFORMATION information;
+    bool captured = GetFileInformationByHandle((HANDLE)_get_osfhandle(_fileno(file)),
+                                               &information) != 0;
+    if (captured) {
+        snapshot->device = information.dwVolumeSerialNumber;
+        snapshot->file = ((uint64_t)information.nFileIndexHigh << 32) |
+                         (uint64_t)information.nFileIndexLow;
+        snapshot->mode = information.dwFileAttributes;
+    }
+    return fclose(file) == 0 && captured;
+#else
+    struct stat information;
+    if (stat(path, &information) != 0) {
+        return false;
+    }
+    snapshot->device = (uint64_t)information.st_dev;
+    snapshot->file = (uint64_t)information.st_ino;
+    snapshot->mode = (unsigned int)information.st_mode;
+    return true;
+#endif
+}
+
+static bool cli_install_file_unchanged(const char *path,
+                                       const cli_install_file_snapshot_t *before) {
+    cli_install_file_snapshot_t after;
+    return cli_install_file_snapshot(path, &after) && before->device == after.device &&
+           before->file == after.file && before->mode == after.mode &&
+           before->path.size == after.path.size && before->path.mtime_ns == after.path.mtime_ns;
+}
+
+/* Count all entries, including hidden stages, except the directory links. */
+static int cli_install_dir_entry_count(const char *path) {
+    cbm_dir_t *directory = cbm_opendir(path);
+    if (!directory) {
+        return -1;
+    }
+    int count = 0;
+    cbm_dirent_t *entry;
+    while ((entry = cbm_readdir(directory)) != NULL) {
+        if (strcmp(entry->name, ".") != 0 && strcmp(entry->name, "..") != 0) {
+            count++;
+        }
+    }
+    cbm_closedir(directory);
+    return count;
+}
+
+/* --skip-binary is a config-only operation even with an existing target,
+ * --yes, or --force. Keep the sentinel's bytes, native file identity, full
+ * mtime precision, POSIX mode / Windows attributes and process PATH while
+ * still updating Codex hooks. POSIX shell rc contents stay unchanged too.
+ * The missing source also proves that config-only install does not require a
+ * readable copy candidate; this is not an observation of transient stages. */
+TEST(cli_install_skip_binary_preserves_target_and_path_while_updating_config) {
+    char tmpdir[512];
+    snprintf(tmpdir, sizeof(tmpdir), "%s/cli-skip-binary-XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    cbm_normalize_path_sep(tmpdir);
+    const char *const env_names[] = {"HOME", "CBM_CACHE_DIR", "CODEX_HOME", "PATH", "SHELL"};
+    char *saved_env[sizeof(env_names) / sizeof(env_names[0])];
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        saved_env[i] = save_test_env(env_names[i]);
+        cbm_unsetenv(env_names[i]);
+    }
+
+    char cache_dir[640];
+    char codex_dir[640];
+    char config_path[768];
+    char binary_dir[640];
+    char binary_path[768];
+    char missing_source[640];
+    char shell_rc[640];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    snprintf(codex_dir, sizeof(codex_dir), "%s/.codex", tmpdir);
+    snprintf(config_path, sizeof(config_path), "%s/config.toml", codex_dir);
+    snprintf(binary_dir, sizeof(binary_dir), "%s/.local/bin", tmpdir);
+#ifdef _WIN32
+    snprintf(binary_path, sizeof(binary_path), "%s/codebase-memory-mcp.exe", binary_dir);
+    snprintf(missing_source, sizeof(missing_source), "%s/missing/codebase-memory-mcp.exe", tmpdir);
+#else
+    snprintf(binary_path, sizeof(binary_path), "%s/codebase-memory-mcp", binary_dir);
+    snprintf(missing_source, sizeof(missing_source), "%s/missing/codebase-memory-mcp", tmpdir);
+#endif
+    snprintf(shell_rc, sizeof(shell_rc), "%s/.zshrc", tmpdir);
+    const char *sentinel = "installed binary must remain untouched\n";
+    const char *shell_sentinel = "# user PATH configuration\n";
+    bool setup_ok = test_mkdirp(codex_dir) == 0 && test_mkdirp(binary_dir) == 0 &&
+                    write_test_file(binary_path, sentinel) == 0 &&
+                    write_test_file(shell_rc, shell_sentinel) == 0;
+#ifndef _WIN32
+    setup_ok = setup_ok && chmod(binary_path, 0510) == 0;
+#endif
+    cli_install_file_snapshot_t binary_before;
+    cli_install_file_snapshot_t shell_before;
+    setup_ok = setup_ok && cli_install_file_snapshot(binary_path, &binary_before) &&
+               cli_install_file_snapshot(shell_rc, &shell_before);
+    cbm_setenv("HOME", tmpdir, 1);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    cbm_setenv("CODEX_HOME", codex_dir, 1);
+    cbm_setenv("PATH", tmpdir, 1);
+    cbm_setenv("SHELL", "/bin/zsh", 1);
+    cbm_cli_set_self_path_override_for_test(missing_source);
+    cli_activation_fake_t fake = {.mutation_reserve_result = 1};
+    cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
+    cbm_cli_set_activation_ops_for_test(&ops);
+
+    char *skip_args[] = {"--skip-binary", "--clients=codex", "--hooks", "--yes"};
+    char *force_args[] = {"--skip-binary", "--force", "--clients=codex", "--no-hooks", "--yes"};
+    char *absent_args[] = {"--skip-binary", "--force", "--clients=codex", "--hooks", "--yes"};
+    char **cases[] = {skip_args, force_args, absent_args};
+    int case_argc[] = {4, 5, 5};
+    bool cases_ok[3] = {false, false, false};
+    for (size_t i = 0U; setup_ok && i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (i == 2U) {
+            if (cbm_unlink(binary_path) != 0) {
+                break;
+            }
+            /* Start the absent-target case with clean profiles; changing the
+             * executable embedded in earlier profiles tests migration policy,
+             * not whether --skip-binary leaves an absent target absent. */
+            snprintf(codex_dir, sizeof(codex_dir), "%s/.codex-absent", tmpdir);
+            if (test_mkdirp(codex_dir) != 0) {
+                break;
+            }
+            cbm_setenv("CODEX_HOME", codex_dir, 1);
+            snprintf(config_path, sizeof(config_path), "%s/config.toml", codex_dir);
+        }
+        int rc = cli_test_cmd_install(case_argc[i], cases[i]);
+        char *config = read_test_file_alloc(config_path);
+        const char *config_binary = i == 2U ? missing_source : binary_path;
+        bool config_ok = config && strstr(config, "[mcp_servers.codebase-memory-mcp]") &&
+                         strstr(config, config_binary) &&
+                         (i == 1U ? !strstr(config, "hook-augment")
+                                  : strstr(config, "hook-augment") != NULL);
+        free(config);
+        char *binary = i == 2U ? NULL : read_test_file_alloc(binary_path);
+        cbm_path_info_t absent_status;
+        bool target_absent =
+            cbm_path_info_utf8(binary_path, &absent_status) == CBM_PATH_INFO_ABSENT;
+        bool binary_ok = i == 2U ? target_absent
+                                 : binary && strcmp(binary, sentinel) == 0 &&
+                                       cli_install_file_unchanged(binary_path, &binary_before);
+        free(binary);
+        char *shell = read_test_file_alloc(shell_rc);
+        const char *current_path = getenv("PATH");
+        bool path_ok = current_path && strcmp(current_path, tmpdir) == 0 && shell &&
+                       strcmp(shell, shell_sentinel) == 0 &&
+                       cli_install_file_unchanged(shell_rc, &shell_before);
+        int entries = cli_install_dir_entry_count(binary_dir);
+        bool entries_ok = entries == (i == 2U ? 0 : 1);
+        cases_ok[i] = rc == 0 && config_ok && binary_ok && path_ok && entries_ok;
+        if (!cases_ok[i]) {
+            (void)fprintf(stderr,
+                          "skip-binary case %zu: rc=%d config=%d binary=%d path=%d entries=%d\n",
+                          i, rc, config_ok, binary_ok, path_ok, entries);
+        }
+        free(shell);
+    }
+
+    cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_cli_set_self_path_override_for_test(NULL);
+    cbm_set_auto_answer_for_test(0);
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        restore_test_env(env_names[i], saved_env[i]);
+    }
+    test_rmdir_r(tmpdir);
+    ASSERT_TRUE(setup_ok);
+    ASSERT_TRUE(cases_ok[0]);
+    ASSERT_TRUE(cases_ok[1]);
+    ASSERT_TRUE(cases_ok[2]);
+    PASS();
+}
+
 TEST(cli_install_force_quiesces_active_cohort_before_replacing_binary) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-daemon-install-XXXXXX");
@@ -2365,27 +2637,31 @@ TEST(cli_install_force_quiesces_active_cohort_before_replacing_binary) {
 #else
     snprintf(bin_target, sizeof(bin_target), "%s/codebase-memory-mcp", bin_dir);
 #endif
-    write_test_file(bin_target, "old binary must survive");
-
-    cli_activation_fake_t fake = {
-        .participants_active = true,
-        .mutation_reserve_result = 1,
-    };
-    cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
-    cbm_cli_set_activation_ops_for_test(&ops);
-    char *argv[] = {"--force"};
-    int rc = cli_test_cmd_install(1, argv);
+    char *replace_args[] = {"--yes"};
+    char *force_args[] = {"--force", "--yes"};
+    char **cases[] = {replace_args, force_args};
+    int case_argc[] = {1, 2};
+    bool cases_ok[2] = {false, false};
+    for (size_t i = 0U; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        write_test_file(bin_target, "old binary must survive");
+        cli_activation_fake_t fake = {
+            .participants_active = true,
+            .mutation_reserve_result = 1,
+        };
+        cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
+        cbm_cli_set_activation_ops_for_test(&ops);
+        int rc = cli_test_cmd_install_probe(case_argc[i], cases[i]);
+        const char *installed = read_test_file(bin_target);
+        cases_ok[i] = rc == 0 && installed && strcmp(installed, "old binary must survive") != 0 &&
+                      fake.mutation_reserve_count == 1 && fake.quiesce_count == 1 &&
+                      fake.mutation_lease_release_count == 1;
+    }
     cbm_cli_set_activation_ops_for_test(NULL);
-
-    const char *installed = read_test_file(bin_target);
-    bool preserved = installed && strcmp(installed, "old binary must survive") == 0;
+    cbm_set_auto_answer_for_test(0);
     cli_activation_restore_env(old_home, old_cache);
     test_rmdir_r(tmpdir);
-    ASSERT_EQ(rc, 0);
-    ASSERT_FALSE(preserved);
-    ASSERT_EQ(fake.mutation_reserve_count, 1);
-    ASSERT_EQ(fake.quiesce_count, 1);
-    ASSERT_EQ(fake.mutation_lease_release_count, 1);
+    ASSERT_TRUE(cases_ok[0]);
+    ASSERT_TRUE(cases_ok[1]);
     PASS();
 }
 
@@ -2426,11 +2702,11 @@ TEST(cli_install_dir_and_skip_config_stage_first_install_safely) {
     cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
     cbm_cli_set_activation_ops_for_test(&ops);
     char *argv[] = {"--force", "--skip-config", "--yes", "--dir", install_dir};
-    int rc = cli_test_cmd_install(5, argv);
+    int rc = cli_test_cmd_install_probe(5, argv);
     char equals_arg[640];
     snprintf(equals_arg, sizeof(equals_arg), "--dir=%s", install_dir);
     char *dry_argv[] = {"--force", "--skip-config", "--dry-run", equals_arg};
-    int dry_rc = cli_test_cmd_install(4, dry_argv);
+    int dry_rc = cli_test_cmd_install_probe(4, dry_argv);
     cbm_cli_set_activation_ops_for_test(NULL);
     cbm_set_auto_answer_for_test(0);
 
@@ -2483,6 +2759,540 @@ TEST(cli_activation_commands_reject_malformed_and_unknown_flags) {
     PASS();
 }
 
+TEST(cli_install_hooks_preference_persists_and_migrates_owned_state) {
+    char tmpdir[512];
+    snprintf(tmpdir, sizeof(tmpdir), "%s/cli-install-hooks-XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+
+    const char *const env_names[] = {"HOME", "CBM_CACHE_DIR", "CLAUDE_CONFIG_DIR", "PATH"};
+    char *saved_env[sizeof(env_names) / sizeof(env_names[0])];
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        saved_env[i] = save_test_env(env_names[i]);
+        cbm_unsetenv(env_names[i]);
+    }
+
+    char cache_dir[640];
+    char claude_dir[640];
+    char settings_path[768];
+    char mcp_path[768];
+    char db_path[768];
+    char gate_path[768];
+    char session_path[768];
+    char subagent_path[768];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    snprintf(claude_dir, sizeof(claude_dir), "%s/.claude", tmpdir);
+    snprintf(settings_path, sizeof(settings_path), "%s/settings.json", claude_dir);
+    snprintf(mcp_path, sizeof(mcp_path), "%s/.claude.json", tmpdir);
+    snprintf(db_path, sizeof(db_path), "%s/_config.db", cache_dir);
+#ifdef _WIN32
+    snprintf(gate_path, sizeof(gate_path), "%s/hooks/cbm-code-discovery-gate.cmd", claude_dir);
+    snprintf(session_path, sizeof(session_path), "%s/hooks/cbm-session-reminder.cmd", claude_dir);
+    snprintf(subagent_path, sizeof(subagent_path), "%s/hooks/cbm-subagent-reminder.cmd", claude_dir);
+#else
+    snprintf(gate_path, sizeof(gate_path), "%s/hooks/cbm-code-discovery-gate", claude_dir);
+    snprintf(session_path, sizeof(session_path), "%s/hooks/cbm-session-reminder", claude_dir);
+    snprintf(subagent_path, sizeof(subagent_path), "%s/hooks/cbm-subagent-reminder", claude_dir);
+#endif
+    test_mkdirp(claude_dir);
+    write_test_file(settings_path,
+                    "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":"
+                    "\"command\",\"command\":\"/usr/bin/foreign-hook\"}]}]}}\n");
+    cbm_setenv("HOME", tmpdir, 1);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    cbm_setenv("PATH", tmpdir, 1);
+
+    cli_activation_fake_t fake = {.mutation_reserve_result = 1};
+    cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
+    cbm_cli_set_activation_ops_for_test(&ops);
+
+    char *conflict_a[] = {"--hooks", "--no-hooks"};
+    char *conflict_b[] = {"--no-hooks", "--hooks"};
+    int conflict_a_rc = cli_test_cmd_install(2, conflict_a);
+    int conflict_b_rc = cli_test_cmd_install(2, conflict_b);
+
+    char *default_args[] = {"--skip-binary", "--clients=claude", "--yes"};
+    int default_rc = cli_test_cmd_install(3, default_args);
+    char *default_state = read_test_file_alloc(settings_path);
+    bool default_hook = default_state && strstr(default_state, "hook-augment") &&
+                        strstr(default_state, "/usr/bin/foreign-hook");
+    bool default_scripts = cbm_file_exists(gate_path) && cbm_file_exists(session_path) &&
+                           cbm_file_exists(subagent_path);
+    free(default_state);
+
+    char *no_hooks_plan_args[] = {"--plan", "--no-hooks"};
+    int no_hooks_plan_rc = cli_test_cmd_install(2, no_hooks_plan_args);
+    char *disabled_plan = cbm_build_install_plan_json(tmpdir, "/opt/codebase-memory-mcp");
+    yyjson_doc *disabled_doc =
+        disabled_plan ? yyjson_read(disabled_plan, strlen(disabled_plan), 0) : NULL;
+    yyjson_val *disabled_root = disabled_doc ? yyjson_doc_get_root(disabled_doc) : NULL;
+    yyjson_val *disabled_hooks =
+        disabled_root ? yyjson_obj_get(disabled_root, "hooks_planned") : NULL;
+    yyjson_val *disabled_configs =
+        disabled_root ? yyjson_obj_get(disabled_root, "config_files_planned") : NULL;
+    bool disabled_plan_ok = disabled_hooks && yyjson_is_arr(disabled_hooks) &&
+                            yyjson_arr_size(disabled_hooks) == 0U && disabled_configs &&
+                            yyjson_is_arr(disabled_configs) &&
+                            yyjson_arr_size(disabled_configs) > 0U;
+    yyjson_doc_free(disabled_doc);
+    free(disabled_plan);
+
+    char *no_hooks_dry_args[] = {"--dry-run", "--no-hooks", "--skip-binary", "--clients=claude",
+                                 "--yes"};
+    int no_hooks_dry_rc = cli_test_cmd_install(5, no_hooks_dry_args);
+    struct stat db_status;
+    bool previews_read_only = stat(db_path, &db_status) != 0;
+
+    char *no_hooks_args[] = {"--no-hooks", "--skip-binary", "--clients=claude", "--yes"};
+    int no_hooks_rc = cli_test_cmd_install(4, no_hooks_args);
+    cbm_config_t *cfg = cbm_config_open(cache_dir);
+    bool stored_false = cfg && !cbm_config_get_bool(cfg, CBM_CONFIG_INSTALL_HOOKS, true);
+    cbm_config_close(cfg);
+    char *disabled_state = read_test_file_alloc(settings_path);
+    char *disabled_mcp = read_test_file_alloc(mcp_path);
+    bool disabled_ok = disabled_state && strstr(disabled_state, "/usr/bin/foreign-hook") &&
+                       !strstr(disabled_state, "hook-augment") && disabled_mcp &&
+                       strstr(disabled_mcp, "codebase-memory-mcp");
+    bool no_hooks_scripts_gone = !cbm_file_exists(gate_path) && !cbm_file_exists(session_path) &&
+                               !cbm_file_exists(subagent_path);
+    free(disabled_state);
+    free(disabled_mcp);
+
+    char *bare_args[] = {"--skip-binary", "--clients=claude", "--yes"};
+    int bare_disabled_rc = cli_test_cmd_install(3, bare_args);
+    disabled_state = read_test_file_alloc(settings_path);
+    bool bare_disabled = disabled_state && strstr(disabled_state, "/usr/bin/foreign-hook") &&
+                         !strstr(disabled_state, "hook-augment");
+    bool bare_scripts_gone =
+        !cbm_file_exists(gate_path) && !cbm_file_exists(session_path) &&
+        !cbm_file_exists(subagent_path);
+    free(disabled_state);
+
+    char *hooks_plan_args[] = {"--plan", "--hooks"};
+    char *hooks_dry_args[] = {"--dry-run", "--hooks", "--skip-binary", "--clients=claude", "--yes"};
+    int hooks_plan_rc = cli_test_cmd_install(2, hooks_plan_args);
+    int hooks_dry_rc = cli_test_cmd_install(5, hooks_dry_args);
+    cfg = cbm_config_open(cache_dir);
+    bool previews_retained_false = cfg && !cbm_config_get_bool(cfg, CBM_CONFIG_INSTALL_HOOKS, true);
+    cbm_config_close(cfg);
+
+    char *hooks_args[] = {"--hooks", "--skip-binary", "--clients=claude", "--yes"};
+    int hooks_rc = cli_test_cmd_install(4, hooks_args);
+    cfg = cbm_config_open(cache_dir);
+    bool stored_true = cfg && cbm_config_get_bool(cfg, CBM_CONFIG_INSTALL_HOOKS, false);
+    cbm_config_close(cfg);
+    char *enabled_state = read_test_file_alloc(settings_path);
+    bool enabled_ok = enabled_state && strstr(enabled_state, "hook-augment") &&
+                      strstr(enabled_state, "/usr/bin/foreign-hook");
+    bool hooks_scripts_back = cbm_file_exists(gate_path) && cbm_file_exists(session_path) &&
+                              cbm_file_exists(subagent_path);
+    free(enabled_state);
+    int bare_enabled_rc = cli_test_cmd_install(3, bare_args);
+    bool bare_scripts_enabled = cbm_file_exists(gate_path) && cbm_file_exists(session_path) &&
+                                cbm_file_exists(subagent_path);
+
+    const char *foreign_session_script =
+#ifdef _WIN32
+        "@echo off\r\nC:\\tmp\\user-owned-session-hook.cmd\r\n";
+#else
+        "#!/bin/sh\n/usr/bin/user-owned-session-hook\n";
+#endif
+    write_test_file(session_path, foreign_session_script);
+    int foreign_no_hooks_rc = cli_test_cmd_install(4, no_hooks_args);
+    char *preserved_session = read_test_file_alloc(session_path);
+    bool foreign_session_preserved =
+        foreign_no_hooks_rc == 0 && preserved_session &&
+        strcmp(preserved_session, foreign_session_script) == 0 && !cbm_file_exists(gate_path) &&
+        !cbm_file_exists(subagent_path);
+    free(preserved_session);
+
+    bool results_ok =
+        conflict_a_rc == 1 && conflict_b_rc == 1 && default_rc == 0 && default_hook &&
+        default_scripts && no_hooks_plan_rc == 0 && disabled_plan_ok && no_hooks_dry_rc == 0 &&
+        previews_read_only && no_hooks_rc == 0 && stored_false && disabled_ok &&
+        no_hooks_scripts_gone && bare_disabled_rc == 0 && bare_disabled && bare_scripts_gone &&
+        hooks_plan_rc == 0 && hooks_dry_rc == 0 && previews_retained_false && hooks_rc == 0 &&
+        stored_true && enabled_ok && hooks_scripts_back && bare_enabled_rc == 0 &&
+        bare_scripts_enabled && foreign_session_preserved && fake.mutation_reserve_count > 0;
+
+    cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_set_auto_answer_for_test(0);
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        restore_test_env(env_names[i], saved_env[i]);
+    }
+    test_rmdir_r(tmpdir);
+
+    ASSERT_TRUE(results_ok);
+    PASS();
+}
+
+TEST(cli_no_hooks_plan_covers_every_hook_installer_family) {
+    char tmpdir[512];
+    snprintf(tmpdir, sizeof(tmpdir), "%s/cli-hook-families-XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+
+    const char *const env_names[] = {"HOME", "CBM_CACHE_DIR", "PATH", "XDG_CONFIG_HOME"};
+    char *saved_env[sizeof(env_names) / sizeof(env_names[0])];
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        saved_env[i] = save_test_env(env_names[i]);
+        cbm_unsetenv(env_names[i]);
+    }
+
+    const char *const dirs[] = {".claude",          ".codex",      ".gemini",
+                                ".config/opencode", ".augment",    ".openclaw/workspace",
+                                ".hermes",          ".qwen",       ".copilot",
+                                ".factory",         ".qoder",      ".kimi-code",
+                                ".config/devin",    ".gitlab/duo", "bin"};
+    char path[768];
+    for (size_t i = 0U; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmpdir, dirs[i]);
+        test_mkdirp(path);
+    }
+    snprintf(path, sizeof(path), "%s/.openclaw/openclaw.json", tmpdir);
+    write_test_file(path, "{}\n");
+    snprintf(path, sizeof(path), "%s/.copilot/mcp-config.json", tmpdir);
+    write_test_file(path, "{}\n");
+    /* #1180: a bare ~/.claude is not a Claude Code install; its settings.json is. */
+    snprintf(path, sizeof(path), "%s/.claude/settings.json", tmpdir);
+    write_test_file(path, "{}\n");
+
+    const char *const commands[] = {"qodercli", "kimi",   "duo",    "devin", "gemini",
+                                    "copilot",  "auggie", "hermes", "droid"};
+    char bin_dir[640];
+    snprintf(bin_dir, sizeof(bin_dir), "%s/bin", tmpdir);
+    for (size_t i = 0U; i < sizeof(commands) / sizeof(commands[0]); i++) {
+#ifdef _WIN32
+        snprintf(path, sizeof(path), "%s/%s.exe", bin_dir, commands[i]);
+#else
+        snprintf(path, sizeof(path), "%s/%s", bin_dir, commands[i]);
+#endif
+        write_test_file(path, "exit 0\n");
+        chmod(path, 0700);
+    }
+
+    char cache_dir[640];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    cbm_setenv("HOME", tmpdir, 1);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    cbm_setenv("PATH", bin_dir, 1);
+    char *no_hooks_args[] = {"--plan", "--no-hooks"};
+    int no_hooks_rc = cli_test_cmd_install(2, no_hooks_args);
+    char *plan = cbm_build_install_plan_json(tmpdir, "/opt/codebase-memory-mcp");
+    yyjson_doc *doc = plan ? yyjson_read(plan, strlen(plan), 0) : NULL;
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *hooks = root ? yyjson_obj_get(root, "hooks_planned") : NULL;
+    yyjson_val *configs = root ? yyjson_obj_get(root, "config_files_planned") : NULL;
+    yyjson_val *instructions = root ? yyjson_obj_get(root, "instruction_files_planned") : NULL;
+    const char *const detected[] = {"claude-code",    "codex",         "gemini", "opencode",
+                                    "augment-auggie", "openclaw",      "hermes", "qwen",
+                                    "copilot-cli",    "factory-droid", "qoder",  "kimi",
+                                    "gitlab-duo",     "devin"};
+    bool families = no_hooks_rc == 0 && hooks && yyjson_is_arr(hooks) &&
+                    yyjson_arr_size(hooks) == 0U && configs && yyjson_is_arr(configs) &&
+                    yyjson_arr_size(configs) > 0U && instructions && yyjson_is_arr(instructions) &&
+                    yyjson_arr_size(instructions) > 0U && plan && !strstr(plan, "cbm-augment.ts");
+    for (size_t i = 0U; families && i < sizeof(detected) / sizeof(detected[0]); i++) {
+        families = test_json_string_array_contains(root, "agents_detected", detected[i]);
+    }
+    yyjson_doc_free(doc);
+    free(plan);
+
+    char *hooks_args[] = {"--plan", "--hooks"};
+    int hooks_rc = cli_test_cmd_install(2, hooks_args);
+    char *enabled_plan = cbm_build_install_plan_json(tmpdir, "/opt/codebase-memory-mcp");
+    yyjson_doc *enabled_doc =
+        enabled_plan ? yyjson_read(enabled_plan, strlen(enabled_plan), 0) : NULL;
+    yyjson_val *enabled_root = enabled_doc ? yyjson_doc_get_root(enabled_doc) : NULL;
+    yyjson_val *enabled_hooks = enabled_root ? yyjson_obj_get(enabled_root, "hooks_planned") : NULL;
+    bool enabled_plan_ok =
+        enabled_hooks && yyjson_is_arr(enabled_hooks) && yyjson_arr_size(enabled_hooks) > 0U;
+    yyjson_doc_free(enabled_doc);
+    free(enabled_plan);
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        restore_test_env(env_names[i], saved_env[i]);
+    }
+    test_rmdir_r(tmpdir);
+
+    ASSERT_TRUE(families);
+    ASSERT_EQ(hooks_rc, 0);
+    ASSERT_TRUE(enabled_plan_ok);
+    PASS();
+}
+
+/* Counts the PreToolUse hooks in a Codex hooks.json: ours run hook-augment, the
+ * foreign one is matched by its exact command. */
+static void test_codex_pretool_hook_counts(const char *path, const char *foreign_command,
+                                           size_t *owned, size_t *foreign) {
+    *owned = 0U;
+    *foreign = 0U;
+    char *text = read_test_file_alloc(path);
+    yyjson_doc *doc = text ? yyjson_read(text, strlen(text), 0) : NULL;
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *hooks = root ? yyjson_obj_get(root, "hooks") : NULL;
+    yyjson_val *entries = hooks ? yyjson_obj_get(hooks, "PreToolUse") : NULL;
+    size_t entry_index;
+    size_t entry_count;
+    yyjson_val *entry;
+    if (entries && yyjson_is_arr(entries)) {
+        yyjson_arr_foreach(entries, entry_index, entry_count, entry) {
+            yyjson_val *entry_hooks = yyjson_obj_get(entry, "hooks");
+            size_t hook_index;
+            size_t hook_count;
+            yyjson_val *hook;
+            if (!entry_hooks || !yyjson_is_arr(entry_hooks)) {
+                continue;
+            }
+            yyjson_arr_foreach(entry_hooks, hook_index, hook_count, hook) {
+                const char *command = yyjson_get_str(yyjson_obj_get(hook, "command"));
+                if (command && strstr(command, "hook-augment")) {
+                    (*owned)++;
+                } else if (command && strcmp(command, foreign_command) == 0) {
+                    (*foreign)++;
+                }
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    free(text);
+}
+
+/* The Codex PreToolUse Bash hook (#2719) follows the persisted opt-out in both
+ * hook representations: --no-hooks removes ours from hooks.json and from the
+ * config.toml managed block, a bare install keeps it off, the user's own
+ * PreToolUse hook and the MCP entry stay, and --hooks restores ours. */
+TEST(cli_no_hooks_removes_codex_pretool_hook) {
+    char tmpdir[512];
+    snprintf(tmpdir, sizeof(tmpdir), "%s/cli-codex-no-hooks-XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+
+    const char *const env_names[] = {"HOME", "CBM_CACHE_DIR", "CODEX_HOME", "PATH"};
+    char *saved_env[sizeof(env_names) / sizeof(env_names[0])];
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        saved_env[i] = save_test_env(env_names[i]);
+        cbm_unsetenv(env_names[i]);
+    }
+
+    char cache_dir[640];
+    char codex_dir[640];
+    char hooks_path[768];
+    char config_path[768];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    snprintf(codex_dir, sizeof(codex_dir), "%s/.codex", tmpdir);
+    snprintf(hooks_path, sizeof(hooks_path), "%s/hooks.json", codex_dir);
+    snprintf(config_path, sizeof(config_path), "%s/config.toml", codex_dir);
+    test_mkdirp(codex_dir);
+    /* An installed binary at the default target names the Codex hook command;
+     * without it --skip-binary would configure the test runner itself. */
+    char binary_dir[640];
+    char binary_path[768];
+    snprintf(binary_dir, sizeof(binary_dir), "%s/.local/bin", tmpdir);
+    test_mkdirp(binary_dir);
+#ifdef _WIN32
+    snprintf(binary_path, sizeof(binary_path), "%s/codebase-memory-mcp.exe", binary_dir);
+#else
+    snprintf(binary_path, sizeof(binary_path), "%s/codebase-memory-mcp", binary_dir);
+#endif
+    write_test_file(binary_path, "installed binary\n");
+    const char *foreign_command = "/usr/bin/foreign-shell-audit";
+    write_test_file(hooks_path,
+                    "{\"hooks\":{\"PreToolUse\":[{\"matcher\":\"Bash\",\"hooks\":[{\"type\":"
+                    "\"command\",\"command\":\"/usr/bin/foreign-shell-audit\"}]}]}}\n");
+    cbm_setenv("HOME", tmpdir, 1);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    cbm_setenv("PATH", tmpdir, 1);
+
+    cli_activation_fake_t fake = {.mutation_reserve_result = 1};
+    cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
+    cbm_cli_set_activation_ops_for_test(&ops);
+
+    size_t owned = 0U;
+    size_t foreign = 0U;
+    char *default_args[] = {"--skip-binary", "--clients=codex", "--yes"};
+    int default_rc = cli_test_cmd_install_probe(3, default_args);
+    test_codex_pretool_hook_counts(hooks_path, foreign_command, &owned, &foreign);
+    bool default_json = default_rc == 0 && owned == 1U && foreign == 1U;
+
+    char *no_hooks_args[] = {"--no-hooks", "--skip-binary", "--clients=codex", "--yes"};
+    int no_hooks_rc = cli_test_cmd_install_probe(4, no_hooks_args);
+    test_codex_pretool_hook_counts(hooks_path, foreign_command, &owned, &foreign);
+    char *json_state = read_test_file_alloc(hooks_path);
+    char *toml_state = read_test_file_alloc(config_path);
+    bool json_disabled = no_hooks_rc == 0 && owned == 0U && foreign == 1U && json_state &&
+                         !strstr(json_state, "hook-augment");
+    bool json_mcp_kept = toml_state && strstr(toml_state, "[mcp_servers.codebase-memory-mcp]") &&
+                         !strstr(toml_state, "hook-augment");
+    free(json_state);
+    free(toml_state);
+
+    int bare_rc = cli_test_cmd_install_probe(3, default_args);
+    test_codex_pretool_hook_counts(hooks_path, foreign_command, &owned, &foreign);
+    bool bare_disabled = bare_rc == 0 && owned == 0U && foreign == 1U;
+
+    /* Without hooks.json the config.toml managed block carries the hooks. */
+    (void)remove(hooks_path);
+    char *hooks_args[] = {"--hooks", "--skip-binary", "--clients=codex", "--yes"};
+    int toml_enable_rc = cli_test_cmd_install_probe(4, hooks_args);
+    toml_state = read_test_file_alloc(config_path);
+    bool toml_enabled = toml_enable_rc == 0 && toml_state &&
+                        test_count_substring(toml_state, "[[hooks.PreToolUse]]") == 1U;
+    free(toml_state);
+    int toml_disable_rc = cli_test_cmd_install_probe(4, no_hooks_args);
+    toml_state = read_test_file_alloc(config_path);
+    bool toml_disabled = toml_disable_rc == 0 && toml_state &&
+                         !strstr(toml_state, "hooks.PreToolUse") &&
+                         !strstr(toml_state, "hook-augment") &&
+                         strstr(toml_state, "[mcp_servers.codebase-memory-mcp]");
+    free(toml_state);
+    int restore_rc = cli_test_cmd_install_probe(4, hooks_args);
+    toml_state = read_test_file_alloc(config_path);
+    bool restored = restore_rc == 0 && toml_state &&
+                    test_count_substring(toml_state, "[[hooks.PreToolUse]]") == 1U;
+    free(toml_state);
+
+    cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_set_auto_answer_for_test(0);
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        restore_test_env(env_names[i], saved_env[i]);
+    }
+    test_rmdir_r(tmpdir);
+
+    ASSERT_TRUE(default_json);
+    ASSERT_TRUE(json_mcp_kept);
+    ASSERT_TRUE(toml_enabled);
+    ASSERT_TRUE(toml_disabled);
+    ASSERT_TRUE(restored);
+    ASSERT_TRUE(json_disabled);
+    ASSERT_TRUE(bare_disabled);
+    PASS();
+}
+
+/* The Augment SessionStart and PostToolUse view scripts follow the persisted
+ * opt-out the way uninstall treats them: --no-hooks deletes both exact-owned
+ * scripts and keeps the MCP entry, a bare install keeps them off, --hooks
+ * restores them, and a script the user edited is kept. */
+TEST(cli_no_hooks_removes_augment_owned_scripts) {
+    char tmpdir[512];
+    snprintf(tmpdir, sizeof(tmpdir), "%s/cli-augment-no-hooks-XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+
+    const char *const env_names[] = {"HOME", "CBM_CACHE_DIR", "PATH"};
+    char *saved_env[sizeof(env_names) / sizeof(env_names[0])];
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        saved_env[i] = save_test_env(env_names[i]);
+        cbm_unsetenv(env_names[i]);
+    }
+
+    char cache_dir[640];
+    char augment_dir[640];
+    char settings_path[768];
+    char session_path[768];
+    char coverage_path[768];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    snprintf(augment_dir, sizeof(augment_dir), "%s/.augment", tmpdir);
+    snprintf(settings_path, sizeof(settings_path), "%s/settings.json", augment_dir);
+#ifdef _WIN32
+    snprintf(session_path, sizeof(session_path), "%s/hooks/codebase-memory-session.ps1",
+             augment_dir);
+    snprintf(coverage_path, sizeof(coverage_path), "%s/hooks/codebase-memory-coverage.ps1",
+             augment_dir);
+#else
+    snprintf(session_path, sizeof(session_path), "%s/hooks/codebase-memory-session.sh",
+             augment_dir);
+    snprintf(coverage_path, sizeof(coverage_path), "%s/hooks/codebase-memory-coverage.sh",
+             augment_dir);
+#endif
+    test_mkdirp(augment_dir);
+    /* An installed binary at the default target is the path the scripts embed;
+     * without it --skip-binary would configure the test runner itself. */
+    char binary_dir[640];
+    char binary_path[768];
+    snprintf(binary_dir, sizeof(binary_dir), "%s/.local/bin", tmpdir);
+    test_mkdirp(binary_dir);
+#ifdef _WIN32
+    snprintf(binary_path, sizeof(binary_path), "%s/codebase-memory-mcp.exe", binary_dir);
+#else
+    snprintf(binary_path, sizeof(binary_path), "%s/codebase-memory-mcp", binary_dir);
+#endif
+    write_test_file(binary_path, "installed binary\n");
+    cbm_setenv("HOME", tmpdir, 1);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    cbm_setenv("PATH", tmpdir, 1);
+
+    cli_activation_fake_t fake = {.mutation_reserve_result = 1};
+    cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
+    cbm_cli_set_activation_ops_for_test(&ops);
+
+    char *default_args[] = {"--skip-binary", "--clients=augment", "--yes"};
+    int default_rc = cli_test_cmd_install_probe(3, default_args);
+    bool default_scripts =
+        default_rc == 0 && cbm_file_exists(session_path) && cbm_file_exists(coverage_path);
+
+    char *no_hooks_args[] = {"--no-hooks", "--skip-binary", "--clients=augment", "--yes"};
+    int no_hooks_rc = cli_test_cmd_install_probe(4, no_hooks_args);
+    bool scripts_removed =
+        no_hooks_rc == 0 && !cbm_file_exists(session_path) && !cbm_file_exists(coverage_path);
+    char *settings = read_test_file_alloc(settings_path);
+    bool mcp_kept = settings && strstr(settings, "mcpServers") &&
+                    strstr(settings, "codebase-memory-mcp") &&
+                    !strstr(settings, "codebase-memory-session") &&
+                    !strstr(settings, "codebase-memory-coverage");
+    free(settings);
+
+    int bare_rc = cli_test_cmd_install_probe(3, default_args);
+    bool bare_disabled =
+        bare_rc == 0 && !cbm_file_exists(session_path) && !cbm_file_exists(coverage_path);
+
+    char *hooks_args[] = {"--hooks", "--skip-binary", "--clients=augment", "--yes"};
+    int hooks_rc = cli_test_cmd_install_probe(4, hooks_args);
+    settings = read_test_file_alloc(settings_path);
+    bool restored = hooks_rc == 0 && cbm_file_exists(session_path) &&
+                    cbm_file_exists(coverage_path) && settings &&
+                    strstr(settings, "codebase-memory-session") &&
+                    strstr(settings, "codebase-memory-coverage");
+    free(settings);
+
+    /* A script the user edited is no longer the owned document: the opt-out
+     * keeps it, as uninstall does, and still deletes the untouched one. */
+    char *owned_session = read_test_file_alloc(session_path);
+    char user_session[4096];
+    snprintf(user_session, sizeof(user_session), "%s# local edit\n",
+             owned_session ? owned_session : "");
+    free(owned_session);
+    write_test_file(session_path, user_session);
+    int user_rc = cli_test_cmd_install_probe(4, no_hooks_args);
+    char *kept_session = read_test_file_alloc(session_path);
+    bool user_script_kept = user_rc == 0 && kept_session &&
+                            strcmp(kept_session, user_session) == 0 &&
+                            !cbm_file_exists(coverage_path);
+    free(kept_session);
+
+    /* End on --hooks, as the Codex case does: the opt-out is process state,
+     * and later tests install without the command line. */
+    (void)remove(session_path);
+    int final_rc = cli_test_cmd_install_probe(4, hooks_args);
+    bool final_restored =
+        final_rc == 0 && cbm_file_exists(session_path) && cbm_file_exists(coverage_path);
+
+    cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_set_auto_answer_for_test(0);
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        restore_test_env(env_names[i], saved_env[i]);
+    }
+    test_rmdir_r(tmpdir);
+
+    ASSERT_TRUE(default_scripts);
+    ASSERT_TRUE(mcp_kept);
+    ASSERT_TRUE(restored);
+    ASSERT_TRUE(scripts_removed);
+    ASSERT_TRUE(bare_disabled);
+    ASSERT_TRUE(user_script_kept);
+    ASSERT_TRUE(final_restored);
+    PASS();
+}
+
 TEST(cli_install_reset_deletion_waits_for_final_activation_guard) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-daemon-install-reset-XXXXXX");
@@ -2522,7 +3332,7 @@ TEST(cli_install_reset_deletion_waits_for_final_activation_guard) {
     cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
     cbm_cli_set_activation_ops_for_test(&ops);
     char *argv[] = {"--force", "--reset-indexes", "--yes"};
-    int rc = cli_test_cmd_install(3, argv);
+    int rc = cli_test_cmd_install_probe(3, argv);
     cbm_cli_set_activation_ops_for_test(NULL);
     cbm_set_auto_answer_for_test(0);
 
@@ -2840,7 +3650,7 @@ TEST(cli_install_config_failure_keeps_published_binary) {
     cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
     cbm_cli_set_activation_ops_for_test(&ops);
     char *argv[] = {"--force", "--yes"};
-    int rc = cli_test_cmd_install(2, argv);
+    int rc = cli_test_cmd_install_probe(2, argv);
     cbm_cli_set_activation_ops_for_test(NULL);
     cbm_set_auto_answer_for_test(0);
 
@@ -3039,7 +3849,12 @@ TEST(cli_update_agent_configs_finish_before_guard_release) {
     ASSERT_EQ(_NSGetExecutablePath(native_fixture_path, &native_fixture_size), 0);
     const char *native_fixture = native_fixture_path;
 #else
-    const char *native_fixture = "/bin/true";
+    /* The image probe built beside this runner (tests/test_image_probe.h)
+     * answers --version under any name. /bin/true does not on every host: a
+     * multicall coreutils (Nix) or BusyBox (Alpine) selects its applet from
+     * argv[0], so a copy staged as codebase-memory-mcp fails the check. */
+    char native_fixture[1024] = {0};
+    ASSERT_TRUE(th_image_probe_path(native_fixture, sizeof(native_fixture)));
 #endif
     FILE *native_file = fopen(native_fixture, "rb");
     ASSERT_NOT_NULL(native_file);
@@ -3083,6 +3898,7 @@ TEST(cli_update_agent_configs_finish_before_guard_release) {
     };
     cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
     cbm_cli_set_activation_ops_for_test(&ops);
+    cli_update_fit_decompress_limit(native_size);
     char *argv[] = {"--force"};
     int rc = cli_test_cmd_update(1, argv);
     cbm_cli_set_activation_ops_for_test(NULL);
@@ -3108,6 +3924,7 @@ TEST(cli_update_agent_configs_finish_before_guard_release) {
     cbm_cli_set_activation_ops_for_test(&failure_ops);
     int config_failure_rc = cli_test_cmd_update(1, argv);
     cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_cli_set_decompress_max_for_test(0);
     struct stat updated_status;
     bool replacement_kept = stat(bin_target, &updated_status) == 0 &&
                             updated_status.st_size != (off_t)(sizeof(old_binary) - 1U);
@@ -3183,7 +4000,9 @@ TEST(cli_update_names_the_failing_staging_step_and_os_error) {
 #else
     const char *asset_name = "codebase-memory-mcp-linux-amd64-portable.tar.gz";
 #endif
-    const char *native_fixture = "/bin/true";
+    /* The image probe, as in cli_update_agent_configs_finish_before_guard_release. */
+    char native_fixture[1024] = {0};
+    ASSERT_TRUE(th_image_probe_path(native_fixture, sizeof(native_fixture)));
 #endif
     FILE *native_file = fopen(native_fixture, "rb");
     ASSERT_NOT_NULL(native_file);
@@ -3225,6 +4044,7 @@ TEST(cli_update_names_the_failing_staging_step_and_os_error) {
     };
     cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
     cbm_cli_set_activation_ops_for_test(&ops);
+    cli_update_fit_decompress_limit(native_size);
     FILE *capture = tmpfile();
     int saved_stdout = capture ? dup(STDOUT_FILENO) : -1;
     int saved_stderr = capture ? dup(STDERR_FILENO) : -1;
@@ -3250,6 +4070,7 @@ TEST(cli_update_names_the_failing_staging_step_and_os_error) {
         close(saved_stderr);
     }
     cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_cli_set_decompress_max_for_test(0);
     char output[16384] = {0};
     if (capture) {
         rewind(capture);
@@ -3906,6 +4727,102 @@ TEST(cli_uninstall_cleans_user_owned_symlinked_config) {
     PASS();
 }
 #endif
+
+/* `install --dir=X` writes X's binary into every agent entry; `uninstall
+ * --dir=X` must recognise exactly those entries as its own. Before the fix
+ * every uninstall path except Claude Code compared against ~/.local/bin, so
+ * the entries were reported as foreign and left behind (Cursor covers the
+ * generic editor path, Amazon Q the client registry that also serves Visual
+ * Studio). No symlinks and no fd capture: this runs on Windows as well. */
+TEST(cli_uninstall_dir_removes_agent_entries_written_for_that_dir) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-uninstall-dir-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    char *old_home = NULL;
+    char *old_cache = NULL;
+    cli_activation_save_env(&old_home, &old_cache);
+    char *old_path = save_test_env("PATH");
+    char *old_appdata = save_test_env("APPDATA");
+    char *old_xdg = save_test_env("XDG_CONFIG_HOME");
+    cbm_setenv("HOME", tmpdir, 1);
+    cbm_setenv("PATH", tmpdir, 1);
+    cbm_unsetenv("APPDATA");
+    cbm_unsetenv("XDG_CONFIG_HOME");
+    char cache_dir[512];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    test_mkdirp(cache_dir);
+
+    char bin_dir[512];
+    char bin_target[640];
+    char dir_arg[640];
+    snprintf(bin_dir, sizeof(bin_dir), "%s/custom/bin", tmpdir);
+    test_mkdirp(bin_dir);
+#ifdef _WIN32
+    snprintf(bin_target, sizeof(bin_target), "%s/codebase-memory-mcp.exe", bin_dir);
+#else
+    snprintf(bin_target, sizeof(bin_target), "%s/codebase-memory-mcp", bin_dir);
+#endif
+    write_test_file(bin_target, "binary installed with --dir");
+    snprintf(dir_arg, sizeof(dir_arg), "--dir=%s", bin_dir);
+
+    char cursor_dir[512];
+    char cursor_config[640];
+    char amazon_dir[512];
+    char amazon_config[640];
+    snprintf(cursor_dir, sizeof(cursor_dir), "%s/.cursor", tmpdir);
+    snprintf(cursor_config, sizeof(cursor_config), "%s/mcp.json", cursor_dir);
+    snprintf(amazon_dir, sizeof(amazon_dir), "%s/.aws/amazonq/agents", tmpdir);
+    snprintf(amazon_config, sizeof(amazon_config), "%s/default.json", amazon_dir);
+    test_mkdirp(cursor_dir);
+    test_mkdirp(amazon_dir);
+    write_test_file(cursor_config,
+                    "{\n  \"mcpServers\": {\n    \"keep\": {\"command\": \"x\"}\n  }\n}\n");
+    write_test_file(amazon_config, "{\"keep\":\"amazon\"}\n");
+
+    int install_rc = cbm_install_agent_configs(tmpdir, bin_target, false, false);
+    char *cursor_installed = read_test_file_alloc(cursor_config);
+    char *amazon_installed = read_test_file_alloc(amazon_config);
+    bool installed = cursor_installed && strstr(cursor_installed, "codebase-memory-mcp") &&
+                     amazon_installed && strstr(amazon_installed, "codebase-memory-mcp");
+
+    cli_activation_fake_t fake = {.mutation_reserve_result = 1};
+    cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
+    cbm_cli_set_activation_ops_for_test(&ops);
+    char *argv[] = {"--yes", dir_arg};
+    int rc = cli_test_cmd_uninstall(2, argv);
+    cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_set_auto_answer_for_test(0);
+
+    struct stat state;
+    bool binary_gone = stat(bin_target, &state) != 0 && errno == ENOENT;
+    char *cursor_after = read_test_file_alloc(cursor_config);
+    char *amazon_after = read_test_file_alloc(amazon_config);
+    bool cursor_removed = cursor_after && !strstr(cursor_after, "codebase-memory-mcp") &&
+                          strstr(cursor_after, "\"keep\"");
+    bool amazon_removed = amazon_after && !strstr(amazon_after, "codebase-memory-mcp") &&
+                          strstr(amazon_after, "\"keep\"");
+
+    cli_activation_restore_env(old_home, old_cache);
+    restore_test_env("PATH", old_path);
+    restore_test_env("APPDATA", old_appdata);
+    restore_test_env("XDG_CONFIG_HOME", old_xdg);
+    test_rmdir_r(tmpdir);
+    free(cursor_installed);
+    free(amazon_installed);
+    free(cursor_after);
+    free(amazon_after);
+
+    ASSERT_EQ(install_rc, 0);
+    ASSERT_TRUE(installed);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(binary_gone);
+    ASSERT_TRUE(cursor_removed);
+    ASSERT_TRUE(amazon_removed);
+    PASS();
+}
 
 TEST(cli_activation_guard_is_bypassed_for_dry_run_and_plan) {
     char tmpdir[256];
@@ -4741,7 +5658,22 @@ TEST(cli_skill_files_content) {
     /* Reference capabilities */
     ASSERT(strstr(sk[0].content, "query_graph") != NULL);
     ASSERT(strstr(sk[0].content, "Cypher") != NULL);
-    ASSERT(strstr(sk[0].content, "15 MCP Tools") != NULL);
+    ASSERT(strstr(sk[0].content, "17 MCP Tools") != NULL);
+    ASSERT(strstr(sk[0].content, "15 MCP Tools") == NULL);
+    ASSERT(strstr(sk[0].content, "WHERE NOT EXISTS { (f)<-[:CALLS]-() } AND NOT EXISTS { "
+                                 "(f)<-[:CALL_REFERENCE]-() }") != NULL);
+    ASSERT(strstr(sk[0].content, "not natural-language sentences") != NULL);
+    /* Every tool the server registers is named in the installed skill, so the
+     * list cannot drift from the server again (it missed get_file_outline and
+     * compare_graphs). Names are matched with their backticks. */
+    for (int t = 0; t < cbm_mcp_tool_count(); t++) {
+        char quoted[96];
+        snprintf(quoted, sizeof(quoted), "`%s`", cbm_mcp_tool_name(t));
+        if (!strstr(sk[0].content, quoted)) {
+            printf("  installed skill does not name the tool %s\n", quoted);
+        }
+        ASSERT(strstr(sk[0].content, quoted) != NULL);
+    }
 
     /* Gotchas section */
     ASSERT(strstr(sk[0].content, "Gotchas") != NULL);
@@ -6586,6 +7518,36 @@ TEST(cli_extract_binary_from_targz_invalid_data) {
     PASS();
 }
 
+/* The decompression limit keeps a hostile archive from inflating without end.
+ * The same archive is refused over a lowered limit and accepted under the real
+ * one, so the limit is the only reason for the refusal. */
+TEST(cli_update_refuses_an_archive_over_the_decompression_limit) {
+    enum { PAYLOAD = 1 << 20, LIMIT = 1 << 16 };
+    unsigned char *payload = calloc(1, PAYLOAD);
+    ASSERT_NOT_NULL(payload);
+    int archive_len = 0;
+    unsigned char *archive =
+        create_test_targz("codebase-memory-mcp", payload, PAYLOAD, &archive_len);
+    free(payload);
+    ASSERT_NOT_NULL(archive);
+
+    cbm_cli_set_decompress_max_for_test(LIMIT);
+    int over_len = 0;
+    unsigned char *over = cbm_extract_binary_from_targz(archive, archive_len, &over_len);
+    cbm_cli_set_decompress_max_for_test(0);
+    int under_len = 0;
+    unsigned char *under = cbm_extract_binary_from_targz(archive, archive_len, &under_len);
+    free(archive);
+
+    bool refused = over == NULL;
+    free(over);
+    bool accepted = under != NULL && under_len == PAYLOAD;
+    free(under);
+    ASSERT_TRUE(refused);
+    ASSERT_TRUE(accepted);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════
  *  Zip extraction tests
  * ═══════════════════════════════════════════════════════════════════ */
@@ -7454,6 +8416,101 @@ TEST(cli_detect_agents_finds_cursor_issue222) {
     PASS();
 }
 
+TEST(cli_detect_agents_finds_agentty) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-detect-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+
+    /* agentty lives in the table-driven registry, not the legacy detector. */
+    const cbm_agent_client_profile_t *profile = cbm_agent_client_by_stable_id("agentty");
+    ASSERT_NOT_NULL(profile);
+
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s/.agentty", tmpdir);
+    test_mkdirp(dir);
+
+    cbm_agent_client_resolve_options_t options;
+    memset(&options, 0, sizeof(options));
+    options.home_dir = tmpdir;
+    ASSERT_TRUE(cbm_agent_client_detect(CBM_AGENT_CLIENT_AGENTTY, &options));
+
+    char config_path[512];
+    ASSERT_EQ(cbm_agent_client_resolve_path(CBM_AGENT_CLIENT_AGENTTY, &options, config_path,
+                                            sizeof(config_path)),
+              0);
+    char expected[512];
+    snprintf(expected, sizeof(expected), "%s/.agentty/mcp.json", tmpdir);
+    ASSERT_STR_EQ(config_path, expected);
+
+    test_rmdir_r(tmpdir);
+    PASS();
+}
+
+TEST(cli_agentty_mcp_config_env_override) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-agentty-env-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+
+    char agentty_dir[512];
+    snprintf(agentty_dir, sizeof(agentty_dir), "%s/.agentty", tmpdir);
+    test_mkdirp(agentty_dir);
+    char *saved = save_test_env("AGENTTY_MCP_CONFIG");
+    char override_path[512];
+    snprintf(override_path, sizeof(override_path), "%s/override.json", tmpdir);
+    char default_path[512];
+    snprintf(default_path, sizeof(default_path), "%s/.agentty/mcp.json", tmpdir);
+
+    /* The registry option is the only input the resolver reads. */
+    cbm_agent_client_resolve_options_t options;
+    memset(&options, 0, sizeof(options));
+    options.home_dir = tmpdir;
+    options.agentty_mcp_config = override_path;
+    char config_path[512];
+    ASSERT_EQ(cbm_agent_client_resolve_path(CBM_AGENT_CLIENT_AGENTTY, &options, config_path,
+                                            sizeof(config_path)),
+              0);
+    ASSERT_STR_EQ(config_path, override_path);
+    options.agentty_mcp_config = NULL;
+    ASSERT_EQ(cbm_agent_client_resolve_path(CBM_AGENT_CLIENT_AGENTTY, &options, config_path,
+                                            sizeof(config_path)),
+              0);
+    ASSERT_STR_EQ(config_path, default_path);
+
+    /* The install plan reads $AGENTTY_MCP_CONFIG through the same registry
+     * env path as every other client override: an absolute or ~ value is
+     * honored, a relative one is ignored instead of landing in whatever
+     * directory install happens to run from. */
+    cbm_setenv("AGENTTY_MCP_CONFIG", override_path, 1);
+    char *json = cbm_build_install_plan_json(tmpdir, "/usr/local/bin/codebase-memory-mcp");
+    bool absolute_honored = json && strstr(json, override_path) != NULL;
+    free(json);
+
+    cbm_setenv("AGENTTY_MCP_CONFIG", "~/agentty-override.json", 1);
+    char tilde_path[512];
+    snprintf(tilde_path, sizeof(tilde_path), "%s/agentty-override.json", tmpdir);
+    json = cbm_build_install_plan_json(tmpdir, "/usr/local/bin/codebase-memory-mcp");
+    bool tilde_honored = json && strstr(json, tilde_path) != NULL;
+    free(json);
+
+    cbm_setenv("AGENTTY_MCP_CONFIG", "agentty-relative.json", 1);
+    json = cbm_build_install_plan_json(tmpdir, "/usr/local/bin/codebase-memory-mcp");
+    bool relative_ignored =
+        json && strstr(json, default_path) != NULL && strstr(json, "agentty-relative.json") == NULL;
+    free(json);
+
+    restore_test_env("AGENTTY_MCP_CONFIG", saved);
+    test_rmdir_r(tmpdir);
+    if (!absolute_honored)
+        FAIL("install plan must target an absolute $AGENTTY_MCP_CONFIG");
+    if (!tilde_honored)
+        FAIL("install plan must expand a leading ~ in $AGENTTY_MCP_CONFIG");
+    if (!relative_ignored)
+        FAIL("install plan must ignore a relative $AGENTTY_MCP_CONFIG");
+    PASS();
+}
+
 /* issue #388: `install --plan` must emit a machine-readable receipt of planned
  * writes WITHOUT mutating any config (the pre-mutation trust primitive). */
 TEST(cli_install_plan_receipt_no_mutation_issue388) {
@@ -7571,14 +8628,18 @@ TEST(cli_supported_agent_surfaces_match_installers) {
         "Pi",
         "Sourcegraph Cody",
         "Oh My Pi (omp)",
+        "agentty",
     };
-    ASSERT_EQ(sizeof(required_agents) / sizeof(required_agents[0]), 45U);
+    ASSERT_EQ(sizeof(required_agents) / sizeof(required_agents[0]), 46U);
+    /* The table-driven registry must carry agentty too — the legacy detector no
+     * longer knows about it. */
+    ASSERT_NOT_NULL(cbm_agent_client_by_stable_id("agentty"));
     char *data = read_test_file_alloc("README.md");
     if (!data)
         FAIL("could not read README.md for supported-agent contract");
-    if (!strstr(data, "45 supported automatic/conditional client surfaces")) {
+    if (!strstr(data, "46 supported automatic/conditional client surfaces")) {
         free(data);
-        FAIL("README must describe all 45 automatic/conditional client surfaces accurately");
+        FAIL("README must describe all 46 automatic/conditional client surfaces accurately");
     }
     for (size_t i = 0; i < sizeof(required_agents) / sizeof(required_agents[0]); i++) {
         if (!strstr(data, required_agents[i])) {
@@ -7591,9 +8652,9 @@ TEST(cli_supported_agent_surfaces_match_installers) {
     data = read_test_file_alloc("pkg/npm/README.md");
     if (!data)
         FAIL("could not read npm README for supported-agent contract");
-    if (!strstr(data, "45 supported automatic/conditional client surfaces")) {
+    if (!strstr(data, "46 supported automatic/conditional client surfaces")) {
         free(data);
-        FAIL("npm README must describe all 45 automatic/conditional client surfaces accurately");
+        FAIL("npm README must describe all 46 automatic/conditional client surfaces accurately");
     }
     for (size_t i = 0; i < sizeof(required_agents) / sizeof(required_agents[0]); i++) {
         if (!strstr(data, required_agents[i])) {
@@ -7606,9 +8667,9 @@ TEST(cli_supported_agent_surfaces_match_installers) {
     data = read_test_file_alloc("docs/index.html");
     if (!data)
         FAIL("could not read docs/index.html for supported-agent contract");
-    if (!strstr(data, "configures 45 automatic/conditional client surfaces")) {
+    if (!strstr(data, "configures 46 automatic/conditional client surfaces")) {
         free(data);
-        FAIL("landing page must describe all 45 automatic/conditional client surfaces accurately");
+        FAIL("landing page must describe all 46 automatic/conditional client surfaces accurately");
     }
     for (size_t i = 0; i < sizeof(required_agents) / sizeof(required_agents[0]); i++) {
         if (!strstr(data, required_agents[i])) {
@@ -7627,7 +8688,7 @@ TEST(cli_supported_agent_surfaces_match_installers) {
             FAIL("CLI help must list every automatic/conditional client surface");
         }
     }
-    if (!strstr(data, "Supported automatic/conditional client surfaces (45)")) {
+    if (!strstr(data, "Supported automatic/conditional client surfaces (46)")) {
         free(data);
         FAIL("CLI help must not describe all conditional surfaces as auto-detected");
     }
@@ -7636,10 +8697,10 @@ TEST(cli_supported_agent_surfaces_match_installers) {
     data = read_test_file_alloc("docs/llms.txt");
     if (!data)
         FAIL("could not read docs/llms.txt for supported-agent contract");
-    if (!strstr(data, "45 automatic/conditional client surfaces") ||
-        !strstr(data, "39 automatically detected") || !strstr(data, "6 conditional/explicit")) {
+    if (!strstr(data, "46 automatic/conditional client surfaces") ||
+        !strstr(data, "40 automatically detected") || !strstr(data, "6 conditional/explicit")) {
         free(data);
-        FAIL("llms.txt must describe the 45-surface 39+6 support matrix accurately");
+        FAIL("llms.txt must describe the 46-surface 40+6 support matrix accurately");
     }
     for (size_t i = 0; i < sizeof(required_agents) / sizeof(required_agents[0]); i++) {
         if (!strstr(data, required_agents[i])) {
@@ -7687,6 +8748,7 @@ TEST(cli_new_agent_install_plans_use_documented_paths) {
 #endif
         ".vibe",
         ".grok",
+        ".agentty",
     };
     char path[768];
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
@@ -7737,6 +8799,9 @@ TEST(cli_new_agent_install_plans_use_documented_paths) {
         "/.grok/rules/codebase-memory.md",
         "/.grok/skills/codebase-memory/SKILL.md",
         "/.grok/agents/codebase-memory.md",
+        "\"agentty\"",
+        "/.agentty/mcp.json",
+        "/.agentty/skills/codebase-memory/SKILL.md",
     };
     const char *missing = NULL;
     for (size_t i = 0; json && i < sizeof(expected) / sizeof(expected[0]); i++) {
@@ -7796,6 +8861,7 @@ TEST(cli_new_agent_configs_use_documented_schemas) {
 #endif
         ".vibe",
         ".grok",
+        ".agentty",
     };
     char path[768];
     for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
@@ -7904,12 +8970,137 @@ TEST(cli_new_agent_configs_use_documented_schemas) {
     snprintf(path, sizeof(path), "%s/.grok/rules/codebase-memory.md", tmpdir);
     schemas_ok = schemas_ok && test_file_contains_all(path, durable_hint, 3);
 
+    /* agentty consumes the standard mcpServers shape and Claude-compatible
+     * SKILL.md — same fixtures as OpenHands/Cline. */
+    snprintf(path, sizeof(path), "%s/.agentty/mcp.json", tmpdir);
+    schemas_ok = schemas_ok && test_file_contains_all(path, standard_json, 3);
+    snprintf(path, sizeof(path), "%s/.agentty/skills/codebase-memory/SKILL.md", tmpdir);
+    schemas_ok = schemas_ok && test_file_contains_all(path, shared_skill, 3);
+
     for (size_t i = 0; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
         restore_test_env(env_names[i], saved_env[i]);
     }
     test_rmdir_r(tmpdir);
     if (!schemas_ok)
         FAIL("new agent installs must write every documented MCP schema");
+    PASS();
+}
+
+TEST(cli_agentty_install_then_uninstall_roundtrip) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-agentty-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+
+    char *saved_home = save_test_env("HOME");
+    char *saved_path = save_test_env("PATH");
+    char *saved_cache = save_test_env("CBM_CACHE_DIR");
+    char *saved_override = save_test_env("AGENTTY_MCP_CONFIG");
+    cbm_setenv("HOME", tmpdir, 1);
+    cbm_setenv("PATH", tmpdir, 1);
+    cbm_unsetenv("CBM_CACHE_DIR");
+
+    char agentty_dir[512];
+    char mcp_path[512];
+    char skills_dir[512];
+    char skill_path[640];
+    char user_dir[512];
+    char user_file[640];
+    char binary[512];
+    snprintf(agentty_dir, sizeof(agentty_dir), "%s/.agentty", tmpdir);
+    snprintf(mcp_path, sizeof(mcp_path), "%s/mcp.json", agentty_dir);
+    snprintf(skills_dir, sizeof(skills_dir), "%s/skills", agentty_dir);
+    snprintf(skill_path, sizeof(skill_path), "%s/codebase-memory/SKILL.md", skills_dir);
+    snprintf(user_dir, sizeof(user_dir), "%s/keepme", skills_dir);
+    snprintf(user_file, sizeof(user_file), "%s/SKILL.md", user_dir);
+#ifdef _WIN32
+    snprintf(binary, sizeof(binary), "%s/.local/bin/codebase-memory-mcp.exe", tmpdir);
+#else
+    snprintf(binary, sizeof(binary), "%s/.local/bin/codebase-memory-mcp", tmpdir);
+#endif
+
+    test_mkdirp(agentty_dir);
+    test_mkdirp(user_dir);
+    write_test_file(user_file, "user-owned skill\n");
+    write_test_file(binary, "");
+    /* Seed a foreign server so install/uninstall must preserve it. */
+    write_test_file(mcp_path, "{\"mcpServers\":{\"other-mcp\":{\"command\":\"/opt/other\"}}}\n");
+
+    cbm_install_agent_configs(tmpdir, binary, false, false);
+
+    struct stat state;
+    const char *const installed_markers[] = {"mcpServers", "codebase-memory-mcp", binary};
+    bool installed = test_file_contains_all(mcp_path, installed_markers, 3) &&
+                     stat(skill_path, &state) == 0;
+    char *mcp_after_install = read_test_file_alloc(mcp_path);
+    bool foreign_survives_install = mcp_after_install &&
+                                    strstr(mcp_after_install, "\"other-mcp\"") != NULL;
+
+    char *argv[] = {"uninstall", "--yes"};
+    int uninstall_rc = cli_test_cmd_uninstall(2, argv);
+
+    bool skill_removed = stat(skill_path, &state) != 0;
+    char *mcp_after_uninstall = read_test_file_alloc(mcp_path);
+    bool mcp_entry_removed =
+        mcp_after_uninstall && strstr(mcp_after_uninstall, "codebase-memory-mcp") == NULL;
+    bool user_kept = stat(user_file, &state) == 0;
+    bool foreign_kept = mcp_after_uninstall && strstr(mcp_after_uninstall, "\"other-mcp\"") != NULL;
+
+    /* $AGENTTY_MCP_CONFIG redirects both install and uninstall: agentty never
+     * reads ~/.agentty/mcp.json while the variable points at an explicit
+     * file, so writing there would silently no-op on the agent's side. */
+    char override_path[640];
+    snprintf(override_path, sizeof(override_path), "%s/override-mcp.json", tmpdir);
+    cbm_setenv("AGENTTY_MCP_CONFIG", override_path, 1);
+    cbm_install_agent_configs(tmpdir, binary, false, false);
+    struct stat override_state;
+    const char *const override_markers[] = {"mcpServers", "codebase-memory-mcp", binary};
+    bool override_written = test_file_contains_all(override_path, override_markers, 3) &&
+                            stat(override_path, &override_state) == 0;
+    char *default_after_override = read_test_file_alloc(mcp_path);
+    bool default_untouched =
+        !default_after_override || strstr(default_after_override, "codebase-memory-mcp") == NULL;
+    free(default_after_override);
+    argv[0] = "uninstall";
+    int override_uninstall_rc = cli_test_cmd_uninstall(2, argv);
+    char *override_after_uninstall = read_test_file_alloc(override_path);
+    bool override_entry_removed =
+        override_after_uninstall && strstr(override_after_uninstall, "codebase-memory-mcp") == NULL;
+    free(override_after_uninstall);
+
+    /* Restore HOME/PATH before any FAIL: a failure here must not leave the
+     * rest of the suite running without git on PATH. */
+    free(mcp_after_install);
+    free(mcp_after_uninstall);
+    restore_test_env("HOME", saved_home);
+    restore_test_env("PATH", saved_path);
+    restore_test_env("CBM_CACHE_DIR", saved_cache);
+    restore_test_env("AGENTTY_MCP_CONFIG", saved_override);
+    test_rmdir_r(tmpdir);
+
+    if (!override_written)
+        FAIL("install must honor $AGENTTY_MCP_CONFIG and write the override file");
+    if (!default_untouched)
+        FAIL("install must not re-add the entry to ~/.agentty/mcp.json while "
+             "$AGENTTY_MCP_CONFIG is set");
+    if (!override_entry_removed)
+        FAIL("uninstall must honor $AGENTTY_MCP_CONFIG and clean the override file");
+    if (override_uninstall_rc != 0)
+        FAIL("uninstall must exit successfully when $AGENTTY_MCP_CONFIG is set");
+    if (!installed)
+        FAIL("install must register the codebase-memory server and skill for agentty");
+    if (!foreign_survives_install)
+        FAIL("install must preserve a pre-existing foreign server in ~/.agentty/mcp.json");
+    if (!skill_removed)
+        FAIL("uninstall must remove the codebase-memory skill directory");
+    if (!mcp_entry_removed)
+        FAIL("uninstall must remove the owned codebase-memory MCP entry");
+    if (!user_kept)
+        FAIL("uninstall must not touch user-owned skills in ~/.agentty/skills/");
+    if (!foreign_kept)
+        FAIL("uninstall must preserve foreign servers in ~/.agentty/mcp.json");
+    if (uninstall_rc != 0)
+        FAIL("uninstall must exit successfully for the agentty roundtrip");
     PASS();
 }
 
@@ -11535,7 +12726,7 @@ TEST(cli_codex_skill_migrates_every_released_legacy_payload) {
     cbm_cli_set_client_selection_for_testing("codex");
 
     size_t released_count = cbm_cli_released_skill_content_count();
-    bool migrated_all = released_count == 4U;
+    bool migrated_all = released_count == 5U;
     for (size_t i = 0U; migrated_all && i < released_count; i++) {
         const char *released = cbm_cli_released_skill_content_at(i);
         test_mkdirp(legacy_dir);
@@ -15284,6 +16475,27 @@ TEST(cli_hook_augment_copilot_posttooluse_noop_gate) {
     PASS();
 }
 
+TEST(cli_hook_augment_bash_long_words) {
+    char command[2048], out[256];
+    const int lengths[] = {254, 255, 256, 1024};
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        for (int escaped = 0; escaped < 2; escaped++) {
+            /* A long path must not prevent the following -e pattern being read. */
+            strcpy(command, "rg ");
+            memset(command + 3, 'a', lengths[i]);
+            size_t end = 3 + (size_t)lengths[i];
+            if (escaped) {
+                command[end++] = '\\';
+                command[end++] = 'b';
+            }
+            strcpy(command + end, " -e CreateStripeCheckout");
+            ASSERT_TRUE(cbm_hook_augment_parse_bash_pattern_for_testing(command, out, sizeof(out)));
+            ASSERT_STR_EQ(out, "CreateStripeCheckout");
+        }
+    }
+    PASS();
+}
+
 TEST(cli_hook_augment_bash_pattern_extractor) {
     char out[256];
 
@@ -17900,19 +19112,31 @@ TEST(cli_hook_augment_deadline_breadcrumb_issue858) {
     snprintf(logpath, sizeof(logpath), "%s/timeouts.log", tmpdir);
 
     int fds[2];
+    int errfds[2];
     if (pipe(fds) != 0) {
         test_rmdir_r(tmpdir);
         FAIL("pipe failed");
+    }
+    if (pipe(errfds) != 0) {
+        close(fds[0]);
+        close(fds[1]);
+        test_rmdir_r(tmpdir);
+        FAIL("stderr pipe failed");
     }
 
     fflush(NULL);
     pid_t pid = fork();
     if (pid == 0) {
         /* Child: hook-augment with a 60ms deadline and stdin that blocks
-         * forever (parent keeps the write end open, sends nothing). */
+         * forever (parent keeps the write end open, sends nothing). Its stderr
+         * is redirected so the parent can prove the deadline is also announced
+         * there, not only in the timeouts log. */
         close(fds[1]);
         dup2(fds[0], 0);
         close(fds[0]);
+        close(errfds[0]);
+        dup2(errfds[1], 2);
+        close(errfds[1]);
         setenv("CBM_HOOK_DEADLINE_MS", "60", 1);
         setenv("CBM_HOOK_TIMEOUT_LOG", logpath, 1);
         alarm(10); /* backstop: never hang the suite */
@@ -17920,6 +19144,19 @@ TEST(cli_hook_augment_deadline_breadcrumb_issue858) {
     }
     ASSERT_GT(pid, 0);
     close(fds[0]);
+    close(errfds[1]);
+
+    /* Drain the child's stderr before reaping, so a full pipe can never wedge
+     * it. EOF arrives once the child's deadline handler has run and _exit()ed. */
+    char errbuf[4096] = "";
+    size_t errlen = 0;
+    ssize_t rd;
+    while (errlen + 1 < sizeof(errbuf) &&
+           (rd = read(errfds[0], errbuf + errlen, sizeof(errbuf) - 1 - errlen)) > 0) {
+        errlen += (size_t)rd;
+    }
+    errbuf[errlen] = '\0';
+    close(errfds[0]);
 
     int status = 0;
     waitpid(pid, &status, 0);
@@ -17930,8 +19167,8 @@ TEST(cli_hook_augment_deadline_breadcrumb_issue858) {
     ASSERT_EQ(WEXITSTATUS(status), 0);
 
     /* RED before the fix: no breadcrumb existed — a fired deadline was
-     * indistinguishable from a no-match run. GREEN: the log names the
-     * deadline and the knob. */
+     * indistinguishable from a no-match run. GREEN: it is announced on BOTH
+     * the timeouts log and stderr, each naming the deadline and the knob. */
     FILE *f = fopen(logpath, "r");
     if (!f) {
         fprintf(stderr, "  [858] FAIL no timeout breadcrumb written to %s\n", logpath);
@@ -17943,6 +19180,9 @@ TEST(cli_hook_augment_deadline_breadcrumb_issue858) {
     ASSERT_NOT_NULL(got);
     ASSERT(strstr(line, "deadline_exceeded") != NULL);
     ASSERT(strstr(line, "CBM_HOOK_DEADLINE_MS") != NULL);
+
+    ASSERT(strstr(errbuf, "deadline_exceeded") != NULL);
+    ASSERT(strstr(errbuf, "CBM_HOOK_DEADLINE_MS") != NULL);
 
     cbm_unsetenv("CBM_HOOK_DEADLINE_MS");
     cbm_unsetenv("CBM_HOOK_TIMEOUT_LOG");
@@ -18590,17 +19830,31 @@ TEST(cli_config_cmd_get_prints_defaults_and_rejects_unknown_keys) {
     char *get_limit[] = {"get", "auto_index_limit"};
     ASSERT_EQ(cli_config_cmd_capture(2, get_limit, out, sizeof(out)), 0);
     ASSERT_STR_EQ(out, "50000\n");
+    char *get_install_hooks[] = {"get", "install_hooks"};
+    ASSERT_EQ(cli_config_cmd_capture(2, get_install_hooks, out, sizeof(out)), 0);
+    ASSERT_STR_EQ(out, "true\n");
+    char *list[] = {"list"};
+    ASSERT_EQ(cli_config_cmd_capture(1, list, out, sizeof(out)), 0);
+    ASSERT_NOT_NULL(strstr(out, "install_hooks"));
 
     /* Stored value round-trips. */
     char *set_watch[] = {"set", "auto_watch", "false"};
     ASSERT_EQ(cli_config_cmd_capture(3, set_watch, out, sizeof(out)), 0);
     ASSERT_EQ(cli_config_cmd_capture(2, get_watch, out, sizeof(out)), 0);
     ASSERT_STR_EQ(out, "false\n");
+    char *set_install_hooks[] = {"set", "install_hooks", "false"};
+    ASSERT_EQ(cli_config_cmd_capture(3, set_install_hooks, out, sizeof(out)), 0);
+    ASSERT_EQ(cli_config_cmd_capture(2, get_install_hooks, out, sizeof(out)), 0);
+    ASSERT_STR_EQ(out, "false\n");
 
     /* Reset returns the key to its default. */
     char *reset_watch[] = {"reset", "auto_watch"};
     ASSERT_EQ(cli_config_cmd_capture(2, reset_watch, out, sizeof(out)), 0);
     ASSERT_EQ(cli_config_cmd_capture(2, get_watch, out, sizeof(out)), 0);
+    ASSERT_STR_EQ(out, "true\n");
+    char *reset_install_hooks[] = {"reset", "install_hooks"};
+    ASSERT_EQ(cli_config_cmd_capture(2, reset_install_hooks, out, sizeof(out)), 0);
+    ASSERT_EQ(cli_config_cmd_capture(2, get_install_hooks, out, sizeof(out)), 0);
     ASSERT_STR_EQ(out, "true\n");
 
     /* Unknown keys are errors on every subcommand, with clean stdout. */
@@ -19759,6 +21013,100 @@ TEST(cli_install_managed_binary_config_path_issue2722) {
     PASS();
 }
 
+/* #2722: the mise path infers skip-binary without an explicit flag. A
+ * different existing target must remain the same file, with no stage left
+ * beside it. The manager's binary and the user's PATH must stay untouched. */
+TEST(cli_install_managed_binary_keeps_a_different_existing_binary_issue2722) {
+    char tmpdir[512];
+    snprintf(tmpdir, sizeof(tmpdir), "%s/cli-managed-kept-XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    cbm_normalize_path_sep(tmpdir);
+    const char *const env_names[] = {"HOME", "CBM_CACHE_DIR", "PATH", "SHELL"};
+    char *saved_env[sizeof(env_names) / sizeof(env_names[0])];
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        saved_env[i] = save_test_env(env_names[i]);
+    }
+
+    char cache_dir[640];
+    char binary_dir[640];
+    char binary_path[768];
+    char managed_dir[640];
+    char managed_path[768];
+    char shell_rc[640];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    snprintf(binary_dir, sizeof(binary_dir), "%s/.local/bin", tmpdir);
+    snprintf(managed_dir, sizeof(managed_dir), "%s/.local/share/mise/installs/cbm/9.9.9/bin",
+             tmpdir);
+#ifdef _WIN32
+    snprintf(binary_path, sizeof(binary_path), "%s/codebase-memory-mcp.exe", binary_dir);
+    snprintf(managed_path, sizeof(managed_path), "%s/codebase-memory-mcp.exe", managed_dir);
+#else
+    snprintf(binary_path, sizeof(binary_path), "%s/codebase-memory-mcp", binary_dir);
+    snprintf(managed_path, sizeof(managed_path), "%s/codebase-memory-mcp", managed_dir);
+#endif
+    snprintf(shell_rc, sizeof(shell_rc), "%s/.zshrc", tmpdir);
+    const char *target_sentinel = "keep this different installed binary\n";
+    const char *managed_sentinel = "keep the mise-managed source binary\n";
+    const char *shell_sentinel = "# user PATH configuration\n";
+    bool setup_ok = test_mkdirp(binary_dir) == 0 && test_mkdirp(managed_dir) == 0 &&
+                    write_test_file(binary_path, target_sentinel) == 0 &&
+                    write_test_file(managed_path, managed_sentinel) == 0 &&
+                    write_test_file(shell_rc, shell_sentinel) == 0;
+#ifndef _WIN32
+    setup_ok = setup_ok && chmod(binary_path, 0510) == 0 && chmod(managed_path, 0500) == 0;
+#endif
+    cli_install_file_snapshot_t target_before;
+    cli_install_file_snapshot_t managed_before;
+    cli_install_file_snapshot_t shell_before;
+    setup_ok = setup_ok && cli_install_file_snapshot(binary_path, &target_before) &&
+               cli_install_file_snapshot(managed_path, &managed_before) &&
+               cli_install_file_snapshot(shell_rc, &shell_before);
+    cbm_setenv("HOME", tmpdir, 1);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    cbm_setenv("PATH", tmpdir, 1);
+    cbm_setenv("SHELL", "/bin/zsh", 1);
+    cbm_cli_set_self_path_override_for_test(managed_path);
+    cli_activation_fake_t fake = {.mutation_reserve_result = 1};
+    cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
+    cbm_cli_set_activation_ops_for_test(&ops);
+
+    char *argv[] = {"--skip-config", "--yes"};
+    int rc = setup_ok ? cli_test_cmd_install(2, argv) : -1;
+    char *target = read_test_file_alloc(binary_path);
+    bool target_kept = setup_ok && target && strcmp(target, target_sentinel) == 0 &&
+                       cli_install_file_unchanged(binary_path, &target_before);
+    free(target);
+    char *managed = read_test_file_alloc(managed_path);
+    bool managed_kept = setup_ok && managed && strcmp(managed, managed_sentinel) == 0 &&
+                        cli_install_file_unchanged(managed_path, &managed_before);
+    free(managed);
+    char *shell = read_test_file_alloc(shell_rc);
+    const char *current_path = getenv("PATH");
+    bool path_kept = setup_ok && current_path && strcmp(current_path, tmpdir) == 0 && shell &&
+                     strcmp(shell, shell_sentinel) == 0 &&
+                     cli_install_file_unchanged(shell_rc, &shell_before);
+    free(shell);
+    int entries = cli_install_dir_entry_count(binary_dir);
+
+    cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_cli_set_self_path_override_for_test(NULL);
+    cbm_set_auto_answer_for_test(0);
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        restore_test_env(env_names[i], saved_env[i]);
+    }
+    test_rmdir_r(tmpdir);
+
+    ASSERT_TRUE(setup_ok);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(target_kept);
+    ASSERT_TRUE(managed_kept);
+    ASSERT_TRUE(path_kept);
+    ASSERT_EQ(entries, 1);
+    PASS();
+}
+
 /* #1558: `install` configured EVERY detected client, so a user who wanted
  * Claude and Codex had to revert OpenCode and Cursor by hand — and the next
  * install silently recreated them. The selector restricts it.
@@ -19797,6 +21145,19 @@ TEST(cli_clients_selector_vocabulary_is_complete_and_strict_issue1558) {
     ASSERT_TRUE(cbm_cli_clients_apply_selection_for_testing("qoder", &registry));
     ASSERT_FALSE(registry.claude_code);
     ASSERT_FALSE(registry.cursor);
+
+    /* agentty is a registry client: selectable through the shared selector
+     * vocabulary, and a selection that omits it must drop it (a registry
+     * install only ever runs when cli_clients_selects_registry_client passes). */
+    cbm_detected_agents_t agentty = all;
+    ASSERT_TRUE(cbm_cli_clients_apply_selection_for_testing("agentty", &agentty));
+    cbm_detected_agents_t leak = all;
+    ASSERT_TRUE(cbm_cli_clients_apply_selection_for_testing("claude,codex", &leak));
+    cbm_cli_set_client_selection_for_testing("agentty");
+    ASSERT_TRUE(cbm_cli_selects_registry_client_for_testing("agentty"));
+    cbm_cli_set_client_selection_for_testing("claude,codex");
+    ASSERT_FALSE(cbm_cli_selects_registry_client_for_testing("agentty"));
+    cbm_cli_set_client_selection_for_testing(NULL);
 
     /* Every token in the table must resolve — a client added to detection but
      * forgotten here is invisible to the selector. */
@@ -20485,15 +21846,21 @@ SUITE(cli) {
     RUN_TEST(cli_install_binary_into_foreign_home_never_drains_host_cohort);
     RUN_TEST(cli_install_into_host_namespace_still_drains_host_cohort);
     RUN_TEST(cli_install_skip_binary_unchanged_in_host_namespace_quiesces_nothing);
+    RUN_TEST(cli_install_skip_binary_existing_target_in_host_namespace_quiesces_nothing);
     RUN_TEST(cli_scope_fixture_names_its_failing_setup_step);
     RUN_TEST(cli_scope_fixture_finish_keeps_env_after_an_early_failure);
     RUN_TEST(cli_scope_retries_a_mute_endpoint_until_it_answers);
     RUN_TEST(cli_install_foreign_home_unreadable_cohort_cache_keeps_host_daemon);
     RUN_TEST(cli_install_foreign_home_busy_cohort_keeps_host_daemon);
 #endif
+    RUN_TEST(cli_install_skip_binary_preserves_target_and_path_while_updating_config);
     RUN_TEST(cli_install_force_quiesces_active_cohort_before_replacing_binary);
     RUN_TEST(cli_install_dir_and_skip_config_stage_first_install_safely);
     RUN_TEST(cli_activation_commands_reject_malformed_and_unknown_flags);
+    RUN_TEST(cli_install_hooks_preference_persists_and_migrates_owned_state);
+    RUN_TEST(cli_no_hooks_plan_covers_every_hook_installer_family);
+    RUN_TEST(cli_no_hooks_removes_codex_pretool_hook);
+    RUN_TEST(cli_no_hooks_removes_augment_owned_scripts);
     RUN_TEST(cli_install_reset_deletion_waits_for_final_activation_guard);
     RUN_TEST(cli_remove_indexes_deletes_orphan_sqlite_sidecars_issue2054);
     RUN_TEST(cli_index_enumeration_skips_internal_cache_dbs);
@@ -20507,6 +21874,7 @@ SUITE(cli) {
     RUN_TEST(cli_skill_frontmatter_scalars_with_colons_are_quoted_issue1554);
     RUN_TEST(cli_external_manager_detection_needs_positive_evidence_issue1566);
     RUN_TEST(cli_install_managed_binary_config_path_issue2722);
+    RUN_TEST(cli_install_managed_binary_keeps_a_different_existing_binary_issue2722);
     RUN_TEST(cli_clients_selector_vocabulary_is_complete_and_strict_issue1558);
     RUN_TEST(cli_clients_selector_filters_registry_installs_issue1798);
     RUN_TEST(cli_update_accepts_retired_variant_flags_issue1544);
@@ -20523,6 +21891,7 @@ SUITE(cli) {
     RUN_TEST(cli_uninstall_removes_binary_and_index_when_agent_config_cleanup_fails);
     RUN_TEST(cli_uninstall_cleans_user_owned_symlinked_config);
 #endif
+    RUN_TEST(cli_uninstall_dir_removes_agent_entries_written_for_that_dir);
     RUN_TEST(cli_activation_guard_is_bypassed_for_dry_run_and_plan);
 #ifdef _WIN32
     RUN_TEST(cli_windows_update_hands_off_to_install_script);
@@ -20626,6 +21995,7 @@ SUITE(cli) {
     RUN_TEST(cli_extract_binary_from_targz);
     RUN_TEST(cli_extract_binary_from_targz_not_found);
     RUN_TEST(cli_extract_binary_from_targz_invalid_data);
+    RUN_TEST(cli_update_refuses_an_archive_over_the_decompression_limit);
     RUN_TEST(cli_extract_binary_from_zip);
     RUN_TEST(cli_extract_binary_from_zip_not_found);
     RUN_TEST(cli_extract_binary_from_zip_path_traversal);
@@ -20655,7 +22025,7 @@ SUITE(cli) {
     RUN_TEST(cli_yaml_parse_empty);
     RUN_TEST(cli_yaml_has);
 
-    /* Agent detection (6 tests — group A) */
+    /* Agent detection */
     RUN_TEST(cli_detect_agents_finds_claude);
     RUN_TEST(cli_detect_agents_finds_claude_via_env);
     RUN_TEST(cli_detect_claude_empty_dir_not_detected_issue1180);
@@ -20668,6 +22038,9 @@ SUITE(cli) {
     RUN_TEST(cli_detect_agents_finds_codex);
     RUN_TEST(cli_detect_agents_finds_grok);
     RUN_TEST(cli_detect_agents_finds_cursor_issue222);
+    RUN_TEST(cli_detect_agents_finds_agentty);
+    RUN_TEST(cli_agentty_mcp_config_env_override);
+    RUN_TEST(cli_agentty_install_then_uninstall_roundtrip);
     RUN_TEST(cli_install_plan_receipt_no_mutation_issue388);
     RUN_TEST(cli_supported_agent_surfaces_match_installers);
     RUN_TEST(cli_new_agent_install_plans_use_documented_paths);
@@ -20788,6 +22161,7 @@ SUITE(cli) {
     RUN_TEST(cli_hook_augment_copilot_posttooluse_search);
     RUN_TEST(cli_hook_augment_copilot_posttooluse_noop_gate);
     RUN_TEST(cli_hook_augment_drift_reminder_counts_searches);
+    RUN_TEST(cli_hook_augment_bash_long_words);
     RUN_TEST(cli_hook_augment_bash_pattern_extractor);
     RUN_TEST(cli_hook_augment_coverage_requests_machine_json);
     RUN_TEST(cli_hook_augment_lifecycle_output_contract);

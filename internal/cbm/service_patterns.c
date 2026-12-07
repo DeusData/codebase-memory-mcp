@@ -11,6 +11,9 @@
  *   2. Method suffix → determines HTTP method (get→GET, post→POST)
  */
 #include "service_patterns.h"
+#include "callable_sig.h"
+#include "foundation/constants.h"
+#include "foundation/mem_core.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -960,6 +963,22 @@ static bool gql_name_char(unsigned char c) {
     return gql_name_start(c) || (c >= '0' && c <= '9');
 }
 
+#define GQL_BLOCK_QUOTE "\"\"\""
+enum { GQL_BLOCK_QUOTE_LEN = 3 };
+
+/* The end of a """...""" block string whose body starts at p: just past the
+ * closing quotes, or the terminating NUL when the string is unterminated. A
+ * scan rather than strstr(): GCC 15 with -fsanitize=undefined reports a false
+ * -Wstringop-overread for strstr here, which fails the -Werror test build. */
+static const char *gql_skip_block_string(const char *p) {
+    for (; *p; p++) {
+        if (strncmp(p, GQL_BLOCK_QUOTE, GQL_BLOCK_QUOTE_LEN) == 0) {
+            return p + GQL_BLOCK_QUOTE_LEN;
+        }
+    }
+    return p;
+}
+
 /* Skip one lexical unit whose braces are not structure: a # comment, a "..."
  * or """...""" string, or a JS ${...} template interpolation. Returns p
  * unchanged when p starts none of them. */
@@ -970,9 +989,8 @@ static const char *gql_skip_opaque(const char *p) {
         }
         return p;
     }
-    if (strncmp(p, "\"\"\"", 3) == 0) {
-        const char *end = strstr(p + 3, "\"\"\"");
-        return end ? end + 3 : p + strlen(p);
+    if (strncmp(p, GQL_BLOCK_QUOTE, GQL_BLOCK_QUOTE_LEN) == 0) {
+        return gql_skip_block_string(p + GQL_BLOCK_QUOTE_LEN);
     }
     if (*p == '"') {
         p++;
@@ -1147,30 +1165,53 @@ cbm_svc_kind_t cbm_service_pattern_match(const char *resolved_qn) {
     }
 
     cbm_svc_kind_t result = CBM_SVC_NONE;
-    const lib_pattern_t *p;
-
     /* Route registration checked first — prevents gin/echo from matching
      * as HTTP clients (both have .get/.post suffixes). */
-    if ((p = match_qn(resolved_qn, route_reg_libraries)))
-        result = p->kind;
-    else if ((p = match_qn(resolved_qn, http_libraries)))
-        result = p->kind;
-    else if ((p = match_qn(resolved_qn, async_libraries)))
-        result = p->kind;
-    else if ((p = match_qn(resolved_qn, config_libraries)))
-        result = p->kind;
-    else if ((p = match_qn(resolved_qn, grpc_libraries)))
-        result = p->kind;
-    else if ((p = match_qn(resolved_qn, graphql_libraries)))
-        result = p->kind;
-    else if ((p = match_qn(resolved_qn, trpc_libraries)))
-        result = p->kind;
-
+    const lib_pattern_t *const tables[] = {route_reg_libraries, http_libraries, async_libraries,
+                                           config_libraries,    grpc_libraries, graphql_libraries,
+                                           trpc_libraries};
+    for (size_t i = 0; i < sizeof(tables) / sizeof(tables[0]); i++) {
+        const lib_pattern_t *p = match_qn(resolved_qn, tables[i]);
+        if (p) {
+            result = p->kind;
+            break;
+        }
+    }
     if (_svc_cache) {
         char *kdup = strdup(resolved_qn);
         if (kdup)
             cbm_ht_set(_svc_cache, kdup, svc_enum_to_ptr(result));
     }
+    return result;
+}
+
+cbm_svc_kind_t cbm_service_pattern_match_in_project(const char *resolved_qn, const char *name,
+                                                    const char *project_name) {
+    if (resolved_qn && project_name && project_name[0]) {
+        size_t len = strlen(project_name);
+        if (strncmp(resolved_qn, project_name, len) == 0 && resolved_qn[len] == '.') {
+            resolved_qn += len + 1;
+        }
+    }
+    return cbm_service_pattern_match_named(resolved_qn, name);
+}
+
+cbm_svc_kind_t cbm_service_pattern_match_named(const char *resolved_qn, const char *name) {
+    if (!resolved_qn || !name) {
+        return cbm_service_pattern_match(resolved_qn);
+    }
+    size_t base_len = cbm_qn_callable_base_len_named(resolved_qn, name);
+    if (base_len == strlen(resolved_qn)) {
+        return cbm_service_pattern_match(resolved_qn);
+    }
+    char *base = cbm_alloc(CBM_MEM_CLASS_EXTRACT, base_len + SKIP_ONE);
+    if (!base) {
+        return CBM_SVC_NONE;
+    }
+    memcpy(base, resolved_qn, base_len);
+    base[base_len] = '\0';
+    cbm_svc_kind_t result = cbm_service_pattern_match(base);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, base);
     return result;
 }
 

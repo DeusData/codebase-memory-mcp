@@ -46,7 +46,10 @@ _LOOPBACK_HTTP_URL = re.compile(
 _LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
 _MAX_REDIRECTS = 5
 _NETWORK_TIMEOUT_SECONDS = 120
-_CANDIDATE_TIMEOUT_SECONDS = 15
+# How long a downloaded binary may take to answer --version: generous for a
+# slow host, finite so a candidate that never answers cannot hang the start.
+# Keep in sync with the Go wrapper (candidateVerifyBound) and the npm wrapper.
+_CANDIDATE_TIMEOUT_SECONDS = 300
 # Entry-count guard for the archive namespace check. Keep in sync with the
 # Go wrapper (pkg/go/cmd/codebase-memory-mcp/main.go) and the npm wrapper.
 _MAX_ARCHIVE_MEMBERS = 64
@@ -463,12 +466,23 @@ def _verify_checksum(
                 pass
 
 
+# Installed metadata carries the PEP 440 normal form of the release version
+# (0.12.2rc1), while the GitHub release it downloads from is tagged in semver
+# (v0.12.2-rc.1). Release candidates are the only pre-release shape the release
+# pipeline accepts, so they are the only shape mapped back.
+_PEP440_RELEASE_CANDIDATE = re.compile(r"(\d+\.\d+\.\d+)rc(\d+)")
+
+
 def _version() -> str:
     try:
         from importlib.metadata import version
-        return version("codebase-memory-mcp")
+        installed = version("codebase-memory-mcp")
     except Exception:
         return "0.12.1"
+    candidate = _PEP440_RELEASE_CANDIDATE.fullmatch(installed)
+    if candidate:
+        return f"{candidate.group(1)}-rc.{candidate.group(2)}"
+    return installed
 
 
 def _os_name() -> str:

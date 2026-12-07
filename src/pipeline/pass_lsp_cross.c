@@ -8,8 +8,8 @@
  * the resulting CBMResolvedCall entries back into per-file results.
  *
  * The pass is a no-op for any file whose CBMFileResult is missing or
- * whose language has no cross-file LSP entry registered (e.g. Rust /
- * Java today). Per-LSP emit functions dedup against entries already in
+ * whose language has no engine row (the engine table below). Per-LSP emit
+ * functions dedup against entries already in
  * resolved_calls, so this pass is also idempotent — safe to invoke
  * multiple times if the pipeline gains a re-run path later.
  */
@@ -18,8 +18,10 @@
 #include "pipeline/lsp_surface.h"
 #include "foundation/mem_core.h"
 #include "result_spill.h"
+#include "resolve_stats.h"
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/lsp_resolve.h"
+#include "pipeline/type_scope.h"
 #include "callable_sig.h"
 #include "lsp/go_lsp.h"
 #include "lsp/c_lsp.h"
@@ -28,13 +30,17 @@
 #include "lsp/php_lsp.h"
 #include "lsp/java_lsp.h"
 #include "lsp/kotlin_lsp.h"
+#include "lsp/ruby_lsp.h"
 #include "lsp/rust_lsp.h"
 #include "lsp/rust_cargo.h"
 #include "graph_buffer/graph_buffer.h"
+#include "discover/discover.h" /* cbm_language_for_filename (stored namespaces) */
+#include "helpers.h"           /* cbm_fqn_module_source_lang */
 #include "foundation/constants.h"
 #include "foundation/hash_table.h"
 #include "foundation/log.h"
 #include "foundation/platform.h"
+#include "foundation/profile.h"
 #include "foundation/compat_fs.h"
 #include "foundation/compat.h" /* CBM_TLS */
 
@@ -50,6 +56,10 @@ enum {
     PXC_MAX_FILE_BYTES_FACTOR = 100, /* same cap pass_calls.c uses for source size */
     PXC_ITOA_BUF = 16,
 };
+
+/* The engine table (one row per type-aware engine) is defined below, after
+ * the walk wrappers it points to. */
+typedef struct pxc_engine pxc_engine_t;
 
 /* Format an int into a thread-local rotating buffer for log key=value emission.
  * Mirrors the itoa_log helper in pass_calls.c — kept local so passes don't
@@ -393,7 +403,31 @@ typedef struct {
     const char *project_name;
     const char *rel;
     CBMLanguage lang;
+    const CBMFileResult *fr; /* the file's result: its Python namespace facts */
+    struct pxc_py_ix *py_ix; /* Python: the file's base-binding index, built on first use */
 } pxc_base_scope_t;
+
+/* Python: a file's base-binding index (cbm_py_base_index_new), built on the
+ * first question about one of its bases or fields; a file that asks none
+ * builds none. */
+typedef struct pxc_py_ix {
+    const CBMFileResult *fr;
+    const char *module_qn;
+    CBMPyBaseIndex *ix;
+    bool tried;
+} pxc_py_ix_t;
+
+static const CBMPyBaseIndex *pxc_py_index(const pxc_base_scope_t *bs, const char *module_qn) {
+    pxc_py_ix_t *h = bs->py_ix;
+    if (!h || !module_qn || strcmp(h->module_qn, module_qn) != 0) {
+        return NULL;
+    }
+    if (!h->tried) {
+        h->tried = true;
+        h->ix = cbm_py_base_index_new(h->fr, h->module_qn);
+    }
+    return h->ix;
+}
 
 /* A type-like graph node, or NULL. */
 static const cbm_gbuf_node_t *pxc_type_node(const cbm_gbuf_node_t *node) {
@@ -456,25 +490,83 @@ static const char *pxc_python_dotted_base_qn(const pxc_base_scope_t *bs, const c
     return NULL;
 }
 
+/* Python: the binding a bare base `raw` of the class `d` reads, by
+ * the one base-binding rule the per-file registration reads too
+ * (cbm_py_base_binding, py_lsp.h). It decides only names the module also
+ * binds to a class of its own: `class IsEmpty(GeoFuncMixin, Transform)`
+ * above the module's own `class Transform` reads the imported Transform, not
+ * the later class. *own: for CBM_PY_BASE_OWN_CLASS, the module's own class
+ * (its def's QN, when the registry holds it as a type), else NULL. `d` is
+ * the class's own definition (pxc_build_lsp_def), which tells apart two
+ * same-named classes of one module. */
+static CBMPyBaseBinding pxc_python_base_binding(const pxc_base_scope_t *bs, const char *raw,
+                                                const char *module_qn, const CBMDefinition *d,
+                                                const char **own) {
+    *own = NULL;
+    if (bs->lang != CBM_LANG_PYTHON || !bs->fr || !d || !d->qualified_name || !module_qn) {
+        return CBM_PY_BASE_AS_BEFORE;
+    }
+    const CBMPyBaseIndex *ix = pxc_py_index(bs, module_qn);
+    if (!ix) {
+        return CBM_PY_BASE_AS_BEFORE;
+    }
+    const CBMPyNamespaceFact *import = NULL;
+    CBMPyBaseBinding b = cbm_py_base_binding_ix(ix, d, raw, &import);
+    if (b == CBM_PY_BASE_OWN_CLASS) {
+        /* The module's class of that name: the first in file order that the
+         * registry holds as a type. */
+        const CBMDefinition *const *mods = NULL;
+        int n = cbm_py_base_index_module_defs(ix, raw, &mods);
+        const CBMDefinition *pick = NULL;
+        for (int i = 0; i < n; i++) {
+            CBM_PY_BASE_VISIT(1);
+            const CBMDefinition *c = mods[i];
+            if ((!pick || c < pick) && c->label && strcmp(c->label, "Class") == 0 &&
+                cbm_label_is_type_like(cbm_registry_label_of(bs->reg, c->qualified_name))) {
+                pick = c;
+            }
+        }
+        *own = pick ? pick->qualified_name : NULL;
+    }
+    return b;
+}
+
 /* Resolve one base-class spelling to a project QN. Mirrors
  * pass_semantic.c::resolve_as_class — same registry, same type-like veto —
  * then additionally rejects weak short-name strategies (see above).
  * Returns NULL when the base is not a confidently-known project type;
  * stdlib and third-party bases land here and keep their raw spelling. */
 static const char *pxc_resolve_base_qn(const pxc_base_scope_t *bs, const char *raw,
-                                       const char *module_qn, const char *class_qn) {
+                                       const char *module_qn, const CBMDefinition *class_def) {
     if (!bs || !bs->reg || !raw || !raw[0]) {
         return NULL;
     }
     /* A base of a class nested in a class body: an earlier sibling first. */
-    const char *sibling =
-        cbm_registry_resolve_python_class_body_base(bs->reg, bs->gbuf, class_qn, raw, bs->lang);
+    const char *sibling = cbm_registry_resolve_python_class_body_base(
+        bs->reg, bs->gbuf, class_def ? class_def->qualified_name : NULL, raw, bs->lang);
     if (sibling) {
         return sibling;
     }
     const char *dotted = pxc_python_dotted_base_qn(bs, raw);
     if (dotted) {
         return dotted;
+    }
+    /* Python: typing's Generic / Protocol by the file's binding take the one
+     * spelling the walk's base filter counts (cbm_py_typing_spelling). */
+    if (bs->lang == CBM_LANG_PYTHON && bs->fr) {
+        const CBMPyBaseIndex *ix = pxc_py_index(bs, module_qn);
+        const char *typing_base = ix ? cbm_py_typing_spelling_ix(ix, raw)
+                                     : cbm_py_typing_spelling(bs->fr, module_qn, raw);
+        if (typing_base) {
+            return typing_base;
+        }
+    }
+    /* Python: the module's own class, or no identity (the raw spelling then
+     * stays an unknown base); an import answers only through the import map. */
+    const char *own = NULL;
+    CBMPyBaseBinding bound = pxc_python_base_binding(bs, raw, module_qn, class_def, &own);
+    if (bound == CBM_PY_BASE_OWN_CLASS || bound == CBM_PY_BASE_NONE) {
+        return own;
     }
     cbm_resolution_t res = cbm_registry_resolve_lang(bs->reg, raw, module_qn, bs->imp_keys,
                                                      bs->imp_vals, bs->imp_count, bs->lang);
@@ -483,6 +575,10 @@ static const char *pxc_resolve_base_qn(const pxc_base_scope_t *bs, const char *r
     }
     if (pxc_base_strategy_is_weak(res.strategy)) {
         return NULL;
+    }
+    if (bound == CBM_PY_BASE_IMPORT &&
+        (!res.strategy || strncmp(res.strategy, "import_map", strlen("import_map")) != 0)) {
+        return NULL; /* not the import the statement reads (the module's own class) */
     }
     if (!cbm_label_is_type_like(cbm_registry_label_of(bs->reg, res.qualified_name))) {
         return NULL;
@@ -502,7 +598,7 @@ static const char *pxc_resolve_base_qn(const pxc_base_scope_t *bs, const char *r
  * registry does not know keeps working exactly as before. */
 static const char *pxc_join_base_qns(CBMArena *arena, const char *const *bases,
                                      const pxc_base_scope_t *bs, const char *module_qn,
-                                     const char *class_qn) {
+                                     const CBMDefinition *class_def) {
     if (!bases || !bases[0]) {
         return NULL;
     }
@@ -516,7 +612,7 @@ static const char *pxc_join_base_qns(CBMArena *arena, const char *const *bases,
         return pxc_join_pipe(arena, bases);
     }
     for (int i = 0; i < count; i++) {
-        const char *qn = pxc_resolve_base_qn(bs, bases[i], module_qn, class_qn);
+        const char *qn = pxc_resolve_base_qn(bs, bases[i], module_qn, class_def);
         resolved[i] = qn ? qn : bases[i];
     }
     resolved[count] = NULL;
@@ -632,6 +728,808 @@ static const char *pxc_infer_jvm_namespace(CBMArena *arena, const char *rel_path
     return ns;
 }
 
+/* ── The run's package table (cbm_pxc_packages_t) ─────────────────────
+ *
+ * One (package, module) pair per file of the run that declares a namespace:
+ * the re-extracted files and, on an incremental route, the stored namespaces
+ * of the others (ctx->stored_namespaces), so every route sees every package.
+ * The module is the one the collector gives the file's defs (def_modules).
+ * Two sorted copies: by package (a package's modules) and by module (a
+ * module's packages). With them, the type index: one (package, name, module)
+ * triple per project type in a module of the table (`name` the type's QN
+ * after its module: `T`, `Outer.Inner`), sorted, so the modules of a package
+ * that define a name are one binary search, however many directories declare
+ * the package. Built once, in the collector's arena, before any def is
+ * collected; never written afterwards. */
+
+typedef struct {
+    const char *package;
+    const char *module;
+} pxc_pkg_pair_t;
+
+typedef struct {
+    const char *package;
+    const char *name;
+    const char *module;
+} pxc_pkg_type_t;
+
+typedef struct {
+    uint32_t hash;
+    int first; /* the run's first index into types */
+    int count; /* its length (the modules); 0 = an empty slot */
+} pxc_type_slot_t;
+
+struct cbm_pxc_packages {
+    pxc_pkg_pair_t *by_package; /* sorted by (package, module), distinct */
+    const char **modules;       /* by_package's modules, parallel (the lookup's array) */
+    pxc_pkg_pair_t *by_module;  /* the same pairs sorted by (module, package) */
+    int count;
+    pxc_pkg_type_t *types; /* sorted by (package, name, module), distinct */
+    int type_count;
+    pxc_type_slot_t *slots; /* (package, name) -> its run of `types`, open addressing */
+    unsigned slot_mask;
+    /* The packages Scala files declare, sorted and distinct: project packages
+     * whose types the Java registry does not hold. Read only by the library
+     * check of a Java receiver (pxc_package_jvm_declared), never for an
+     * identity. */
+    const char **scala_packages;
+    int scala_package_count;
+};
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+static _Atomic uint64_t g_pxc_pkg_work;
+uint64_t cbm_pxc_packages_test_work(void) {
+    return atomic_load_explicit(&g_pxc_pkg_work, memory_order_relaxed);
+}
+#define PXC_PKG_WORK(n) \
+    atomic_fetch_add_explicit(&g_pxc_pkg_work, (uint64_t)(n), memory_order_relaxed)
+#else
+#define PXC_PKG_WORK(n) ((void)0)
+#endif
+
+/* strcmp of `s` against the first `len` bytes of `key` as a string. */
+static int pxc_cmp_n(const char *s, const char *key, size_t len) {
+    int c = strncmp(s, key, len);
+    return c ? c : (s[len] ? 1 : 0);
+}
+
+static int pxc_pair_by_package(const void *a, const void *b) {
+    const pxc_pkg_pair_t *x = (const pxc_pkg_pair_t *)a;
+    const pxc_pkg_pair_t *y = (const pxc_pkg_pair_t *)b;
+    PXC_PKG_WORK(1);
+    int c = strcmp(x->package, y->package);
+    return c ? c : strcmp(x->module, y->module);
+}
+
+static int pxc_pair_by_module(const void *a, const void *b) {
+    const pxc_pkg_pair_t *x = (const pxc_pkg_pair_t *)a;
+    const pxc_pkg_pair_t *y = (const pxc_pkg_pair_t *)b;
+    PXC_PKG_WORK(1);
+    int c = strcmp(x->module, y->module);
+    return c ? c : strcmp(x->package, y->package);
+}
+
+/* Sort and dedupe `n` pairs (arena-owned) into a table. */
+static const cbm_pxc_packages_t *pxc_packages_seal(CBMArena *arena, pxc_pkg_pair_t *pairs, int n) {
+    cbm_pxc_packages_t *t = (cbm_pxc_packages_t *)cbm_arena_alloc(arena, sizeof(*t));
+    if (!t) {
+        return NULL;
+    }
+    memset(t, 0, sizeof(*t));
+    if (n <= 0 || !pairs) {
+        return t;
+    }
+    qsort(pairs, (size_t)n, sizeof(*pairs), pxc_pair_by_package);
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        if (kept == 0 || pxc_pair_by_package(&pairs[kept - 1], &pairs[i]) != 0) {
+            pairs[kept++] = pairs[i];
+        }
+    }
+    t->by_package = pairs;
+    t->count = kept;
+    t->modules = (const char **)cbm_arena_alloc(arena, (size_t)kept * sizeof(*t->modules));
+    t->by_module = (pxc_pkg_pair_t *)cbm_arena_alloc(arena, (size_t)kept * sizeof(*t->by_module));
+    if (!t->modules || !t->by_module) {
+        memset(t, 0, sizeof(*t));
+        return t;
+    }
+    for (int i = 0; i < kept; i++) {
+        t->modules[i] = pairs[i].module;
+    }
+    memcpy(t->by_module, pairs, (size_t)kept * sizeof(*pairs));
+    qsort(t->by_module, (size_t)kept, sizeof(*pairs), pxc_pair_by_module);
+    return t;
+}
+
+/* The type index (see above). */
+
+static int pxc_type_cmp(const void *a, const void *b) {
+    const pxc_pkg_type_t *x = (const pxc_pkg_type_t *)a;
+    const pxc_pkg_type_t *y = (const pxc_pkg_type_t *)b;
+    PXC_PKG_WORK(1);
+    int c = strcmp(x->package, y->package);
+    c = c ? c : strcmp(x->name, y->name);
+    return c ? c : strcmp(x->module, y->module);
+}
+
+typedef struct {
+    const cbm_pxc_packages_t *t;
+    const cbm_registry_t *reg; /* NULL: every QN given is a type */
+    const char *const *labels; /* the row's type labels */
+    CBMArena *arena;
+    pxc_pkg_type_t *items;
+    int count;
+    int cap;
+} pxc_type_index_build_t;
+
+static bool pxc_type_index_grow(pxc_type_index_build_t *b, int need) {
+    if (b->count + need <= b->cap) {
+        return true;
+    }
+    int cap = b->cap ? b->cap * 2 : CBM_SZ_256;
+    while (cap < b->count + need) {
+        cap *= 2;
+    }
+    pxc_pkg_type_t *items =
+        (pxc_pkg_type_t *)cbm_arena_alloc(b->arena, (size_t)cap * sizeof(*items));
+    if (!items) {
+        return false;
+    }
+    if (b->count) {
+        memcpy(items, b->items, (size_t)b->count * sizeof(*items));
+    }
+    b->items = items;
+    b->cap = cap;
+    return true;
+}
+
+/* One project type: its longest QN prefix that is a table module, and one
+ * triple per package that module declares. */
+static void pxc_type_index_add(pxc_type_index_build_t *b, const char *qn, const char *label) {
+    if (!qn || !label) {
+        return;
+    }
+    bool type = false;
+    for (const char *const *l = b->labels; l && *l && !type; l++) {
+        type = strcmp(*l, label) == 0;
+    }
+    if (!type) {
+        return;
+    }
+    const cbm_pxc_packages_t *t = b->t;
+    for (size_t cut = strlen(qn); cut > 0; cut--) {
+        if (qn[cut] != '.') {
+            continue;
+        }
+        int lo = 0;
+        int hi = t->count;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            PXC_PKG_WORK(1);
+            if (pxc_cmp_n(t->by_module[mid].module, qn, cut) < 0) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        if (lo >= t->count || pxc_cmp_n(t->by_module[lo].module, qn, cut) != 0) {
+            continue; /* not a module: a shorter prefix may be */
+        }
+        const char *name = cbm_arena_strdup(b->arena, qn + cut + 1);
+        for (int i = lo; name && i < t->count && pxc_cmp_n(t->by_module[i].module, qn, cut) == 0;
+             i++) {
+            PXC_PKG_WORK(1);
+            if (pxc_type_index_grow(b, 1)) {
+                b->items[b->count++] =
+                    (pxc_pkg_type_t){t->by_module[i].package, name, t->by_module[i].module};
+            }
+        }
+        return;
+    }
+}
+
+static void pxc_type_index_node(const cbm_gbuf_node_t *node, void *ud) {
+    pxc_type_index_build_t *b = (pxc_type_index_build_t *)ud;
+    const char *qn = node ? node->qualified_name : NULL;
+    bool type = false;
+    for (const char *const *l = b->labels; qn && node->label && l && *l && !type; l++) {
+        type = strcmp(*l, node->label) == 0;
+    }
+    /* Then the registry's label, as the step's targets read it (type_scope.c). */
+    pxc_type_index_add(b, qn, type && b->reg ? cbm_registry_label_of(b->reg, qn) : NULL);
+}
+
+/* FNV-1a over `package` (pkg_len bytes), a separator and `name`. */
+static uint32_t pxc_type_hash(const char *package, size_t pkg_len, const char *name) {
+    uint32_t h = 2166136261u;
+    for (size_t i = 0; i < pkg_len; i++) {
+        h = (h ^ (unsigned char)package[i]) * 16777619u;
+    }
+    h = (h ^ 0x1fu) * 16777619u;
+    for (const char *p = name; *p; p++) {
+        h = (h ^ (unsigned char)*p) * 16777619u;
+    }
+    return h;
+}
+
+/* Sort and dedupe the built triples into the table, then hash each run of
+ * one (package, name), at most half the slots filled. */
+static void pxc_type_index_seal(cbm_pxc_packages_t *t, pxc_type_index_build_t *b) {
+    if (b->count == 0) {
+        return;
+    }
+    qsort(b->items, (size_t)b->count, sizeof(*b->items), pxc_type_cmp);
+    int kept = 0;
+    int runs = 0;
+    for (int i = 0; i < b->count; i++) {
+        if (kept == 0 || pxc_type_cmp(&b->items[kept - 1], &b->items[i]) != 0) {
+            runs += kept == 0 || strcmp(b->items[kept - 1].package, b->items[i].package) != 0 ||
+                    strcmp(b->items[kept - 1].name, b->items[i].name) != 0;
+            b->items[kept++] = b->items[i];
+        }
+    }
+    unsigned slots = CBM_SZ_16;
+    while (slots < (unsigned)runs * 2) {
+        slots *= 2;
+    }
+    pxc_type_slot_t *table =
+        (pxc_type_slot_t *)cbm_arena_alloc(b->arena, (size_t)slots * sizeof(*table));
+    if (!table) {
+        return; /* no index: no type answers through it */
+    }
+    memset(table, 0, (size_t)slots * sizeof(*table));
+    for (int i = 0; i < kept;) {
+        int end = i + 1;
+        while (end < kept && strcmp(b->items[end].package, b->items[i].package) == 0 &&
+               strcmp(b->items[end].name, b->items[i].name) == 0) {
+            end++;
+        }
+        uint32_t h =
+            pxc_type_hash(b->items[i].package, strlen(b->items[i].package), b->items[i].name);
+        unsigned at = h & (slots - 1);
+        while (table[at].count) {
+            PXC_PKG_WORK(1);
+            at = (at + 1) & (slots - 1);
+        }
+        table[at] = (pxc_type_slot_t){h, i, end - i};
+        i = end;
+    }
+    t->types = b->items;
+    t->type_count = kept;
+    t->slots = table;
+    t->slot_mask = slots - 1;
+}
+
+/* The modules of `package` (pkg_len bytes) that define the type `name`: their
+ * count, *first the index of the first triple. One hash probe sequence. */
+static int pxc_package_type_modules(const cbm_pxc_packages_t *t, const char *package,
+                                    size_t pkg_len, const char *name, int *first) {
+    *first = 0;
+    if (!t || !t->slots || !package || !name) {
+        return 0;
+    }
+    uint32_t h = pxc_type_hash(package, pkg_len, name);
+    for (unsigned at = h & t->slot_mask;; at = (at + 1) & t->slot_mask) {
+        const pxc_type_slot_t *slot = &t->slots[at];
+        PXC_PKG_WORK(1);
+        if (!slot->count) {
+            return 0;
+        }
+        const pxc_pkg_type_t *e = &t->types[slot->first];
+        if (slot->hash == h && pxc_cmp_n(e->package, package, pkg_len) == 0 &&
+            strcmp(e->name, name) == 0) {
+            *first = slot->first;
+            return slot->count;
+        }
+    }
+}
+
+/* The one QN `<module>.<name>` a module of `package` defines (in `scratch`),
+ * else NULL; *two when several do. */
+static const char *pxc_package_type(const cbm_pxc_packages_t *t, CBMArena *scratch,
+                                    const char *package, size_t pkg_len, const char *name,
+                                    bool *two) {
+    int first = 0;
+    int n = pxc_package_type_modules(t, package, pkg_len, name, &first);
+    *two = n > 1;
+    return n == 1 ? cbm_arena_sprintf(scratch, "%s.%s", t->types[first].module, name) : NULL;
+}
+
+/* A namespace as a dotted key ('\', ':' and '/' become '.'; the namespace
+ * map's normalisation), in `arena`. */
+static const char *pxc_package_key(CBMArena *arena, const char *ns) {
+    char *key = cbm_arena_strdup(arena, ns);
+    for (char *p = key; p && *p; p++) {
+        if (*p == '\\' || *p == ':' || *p == '/') {
+            *p = '.';
+        }
+    }
+    return key;
+}
+
+/* The module QN of a file, in `arena`: the extraction side's spelling
+ * (helpers.h), the one its definitions' QNs carry and def_modules agrees with. */
+static const char *pxc_file_module(CBMArena *arena, const char *project_name, const char *rel,
+                                   CBMLanguage lang) {
+    return cbm_fqn_module_source_lang(arena, project_name, rel, lang);
+}
+
+static const char *pxc_rel_basename(const char *rel) {
+    const char *base = rel;
+    for (const char *p = rel; p && *p; p++) {
+        if (*p == '/' || *p == '\\') {
+            base = p + 1;
+        }
+    }
+    return base;
+}
+
+static int pxc_str_cmp(const void *a, const void *b) {
+    PXC_PKG_WORK(1);
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* t's Scala packages from `keys` (n of them, NULL ones dropped), sorted and
+ * distinct, in place. */
+static void pxc_scala_packages_seal(cbm_pxc_packages_t *t, const char **keys, int n) {
+    if (!t || !keys || n <= 0) {
+        return;
+    }
+    int kept = 0;
+    for (int i = 0; i < n; i++) {
+        if (keys[i]) {
+            keys[kept++] = keys[i];
+        }
+    }
+    qsort(keys, (size_t)kept, sizeof(*keys), pxc_str_cmp);
+    int distinct = 0;
+    for (int i = 0; i < kept; i++) {
+        if (distinct == 0 || strcmp(keys[distinct - 1], keys[i]) != 0) {
+            keys[distinct++] = keys[i];
+        }
+    }
+    t->scala_packages = keys;
+    t->scala_package_count = distinct;
+}
+
+/* Every Java or Kotlin file of the run that declares a package, re-extracted
+ * (cache or spill) or stored. Only their namespace fact is a JVM package as
+ * written and names the types an identity may take: a C#, VB.NET or PHP
+ * namespace of the same name has no member in it, and a Scala file's fact is
+ * its first package clause, without the nesting of package blocks. The
+ * packages Scala files declare are kept apart (scala_packages), for the
+ * library check of a Java receiver only. */
+static const cbm_pxc_packages_t *pxc_packages_build(const cbm_pipeline_ctx_t *ctx, CBMArena *arena,
+                                                    CBMFileResult **cache,
+                                                    const cbm_file_info_t *files, int file_count,
+                                                    const char *project_name,
+                                                    const char *const *labels) {
+    int stored = ctx->stored_namespaces ? ctx->stored_namespace_count : 0;
+    int cap = file_count + stored;
+    pxc_pkg_pair_t *pairs =
+        cap > 0 ? (pxc_pkg_pair_t *)cbm_arena_alloc(arena, (size_t)cap * sizeof(*pairs)) : NULL;
+    const char **scala =
+        cap > 0 ? (const char **)cbm_arena_alloc(arena, (size_t)cap * sizeof(*scala)) : NULL;
+    int n = 0;
+    int scala_n = 0;
+    for (int i = 0; pairs && i < file_count; i++) {
+        const char *ns = cache[i] ? cache[i]->namespace_name
+                         : ctx->spill && cbm_result_spill_has(ctx->spill, i)
+                             ? cbm_result_spill_namespace(ctx->spill, i)
+                             : NULL;
+        if (scala && ns && ns[0] && files[i].language == CBM_LANG_SCALA) {
+            scala[scala_n++] = pxc_package_key(arena, ns);
+        }
+        const char *mod =
+            ns && ns[0] && files[i].rel_path && pxc_is_jvm_lang(files[i].language)
+                ? pxc_file_module(arena, project_name, files[i].rel_path, files[i].language)
+                : NULL;
+        if (mod) {
+            pairs[n++] = (pxc_pkg_pair_t){pxc_package_key(arena, ns), mod};
+        }
+    }
+    for (int i = 0; pairs && i < stored; i++) {
+        const cbm_file_namespace_t *s = &ctx->stored_namespaces[i];
+        CBMLanguage lang =
+            s->rel_path ? cbm_language_for_filename(pxc_rel_basename(s->rel_path)) : CBM_LANG_COUNT;
+        if (scala && s->namespace_name && s->namespace_name[0] && lang == CBM_LANG_SCALA) {
+            scala[scala_n++] = pxc_package_key(arena, s->namespace_name);
+        }
+        const char *mod =
+            s->namespace_name && s->namespace_name[0] && s->rel_path && pxc_is_jvm_lang(lang)
+                ? pxc_file_module(arena, project_name, s->rel_path, lang)
+                : NULL;
+        if (mod) {
+            pairs[n++] = (pxc_pkg_pair_t){pxc_package_key(arena, s->namespace_name), mod};
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (!pairs[i].package) {
+            pairs[i] = pairs[--n]; /* allocation failure: drop the pair */
+            i--;
+        }
+    }
+    cbm_pxc_packages_t *t = (cbm_pxc_packages_t *)pxc_packages_seal(arena, pairs, n);
+    pxc_scala_packages_seal(t, scala, scala_n);
+    if (t && t->count > 0 && ctx->gbuf && ctx->registry && labels) {
+        /* The graph holds a node for every registry symbol on every route
+         * (the incremental ones seed the registry from it). */
+        pxc_type_index_build_t b = {.t = t, .reg = ctx->registry, .labels = labels, .arena = arena};
+        /* The nodes of the type labels only (the index sorts what it
+         * gathers, so the order is not read), each live as
+         * cbm_gbuf_foreach_node counts a node live. */
+        for (const char *const *l = labels; *l; l++) {
+            const cbm_gbuf_node_t **nodes = NULL;
+            int count = 0;
+            if (cbm_gbuf_find_by_label(ctx->gbuf, *l, &nodes, &count) != 0) {
+                continue;
+            }
+            for (int i = 0; nodes && i < count; i++) {
+                if (nodes[i] && nodes[i]->qualified_name &&
+                    cbm_gbuf_find_by_qn(ctx->gbuf, nodes[i]->qualified_name)) {
+                    pxc_type_index_node(nodes[i], &b);
+                }
+            }
+        }
+        pxc_type_index_seal(t, &b);
+    }
+    return t;
+}
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+const cbm_pxc_packages_t *cbm_pxc_packages_from_pairs(CBMArena *arena, const char *const *packages,
+                                                      const char *const *modules, int count) {
+    pxc_pkg_pair_t *pairs =
+        count > 0 ? (pxc_pkg_pair_t *)cbm_arena_alloc(arena, (size_t)count * sizeof(*pairs)) : NULL;
+    for (int i = 0; pairs && i < count; i++) {
+        pairs[i] = (pxc_pkg_pair_t){packages[i], modules[i]};
+    }
+    return pxc_packages_seal(arena, pairs, pairs ? count : 0);
+}
+
+const cbm_pxc_packages_t *cbm_pxc_packages_from_pairs_types(CBMArena *arena,
+                                                            const char *const *packages,
+                                                            const char *const *modules, int count,
+                                                            const char *const *types,
+                                                            int type_count) {
+    cbm_pxc_packages_t *t =
+        (cbm_pxc_packages_t *)cbm_pxc_packages_from_pairs(arena, packages, modules, count);
+    static const char *const any[] = {"Class", NULL};
+    pxc_type_index_build_t b = {.t = t, .reg = NULL, .labels = any, .arena = arena};
+    for (int i = 0; t && i < type_count; i++) {
+        pxc_type_index_add(&b, types[i], "Class");
+    }
+    if (t) {
+        pxc_type_index_seal(t, &b);
+    }
+    return t;
+}
+#endif
+
+int cbm_pxc_package_modules(const cbm_pxc_packages_t *t, const char *package, size_t len,
+                            const char *const **out_first) {
+    if (out_first) {
+        *out_first = NULL;
+    }
+    if (!t || !package || t->count == 0) {
+        return 0;
+    }
+    int lo = 0;
+    int hi = t->count; /* first pair whose package is >= the key */
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        PXC_PKG_WORK(1);
+        if (pxc_cmp_n(t->by_package[mid].package, package, len) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    int end = t->count; /* first pair whose package is > the key: a second search, so
+                         * counting a package's modules never walks them */
+    for (int l2 = lo; l2 < end;) {
+        int mid = l2 + (end - l2) / 2;
+        PXC_PKG_WORK(1);
+        if (pxc_cmp_n(t->by_package[mid].package, package, len) <= 0) {
+            l2 = mid + 1;
+        } else {
+            end = mid;
+        }
+    }
+    if (out_first && end > lo) {
+        *out_first = &t->modules[lo];
+    }
+    return end - lo;
+}
+
+/* The one package module `module` (len bytes) declares: *found tells whether
+ * the module is in the table; NULL when it is not or declares two. */
+static const char *pxc_module_package(const cbm_pxc_packages_t *t, const char *module, size_t len,
+                                      bool *found) {
+    *found = false;
+    if (!t || t->count == 0) {
+        return NULL;
+    }
+    int lo = 0;
+    int hi = t->count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        PXC_PKG_WORK(1);
+        if (pxc_cmp_n(t->by_module[mid].module, module, len) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo >= t->count || pxc_cmp_n(t->by_module[lo].module, module, len) != 0) {
+        return NULL;
+    }
+    *found = true;
+    PXC_PKG_WORK(1);
+    bool two = lo + 1 < t->count && pxc_cmp_n(t->by_module[lo + 1].module, module, len) == 0;
+    return two ? NULL : t->by_module[lo].package;
+}
+
+/* ── The declared-type step's import map from a file's own import rows ──
+ *
+ * For an engine row with scope_imports_from_rows (pxc_engine_t). Every row
+ * binds its local name. A row whose path is `<package>.<rest>` for a project
+ * package (the longest such prefix) binds the one QN `<module>.<rest>` a
+ * module of that package defines (no QN when two modules or none do: then
+ * the path itself, which names nothing in the registry). An open row (local
+ * CBM_TYPE_SCOPE_OPEN_KEY) over a package binds every module of it; over a
+ * type (`<package>.<rest>`), the one QN as above. With the row's
+ * scope_own_package, each other module of the file's own package is open as
+ * well. Keys and values live in `scratch`. */
+typedef struct {
+    const char **keys;
+    const char **vals;
+    int count;
+    int cap;
+    CBMArena *scratch;
+} pxc_rows_map_t;
+
+static void pxc_rows_map_add(pxc_rows_map_t *m, const char *key, const char *val) {
+    if (m->count == m->cap) {
+        int cap = m->cap ? m->cap * 2 : 16;
+        const char **keys =
+            (const char **)cbm_arena_alloc(m->scratch, (size_t)cap * sizeof(char *));
+        const char **vals =
+            (const char **)cbm_arena_alloc(m->scratch, (size_t)cap * sizeof(char *));
+        if (!keys || !vals) {
+            return;
+        }
+        if (m->count) {
+            memcpy(keys, m->keys, (size_t)m->count * sizeof(char *));
+            memcpy(vals, m->vals, (size_t)m->count * sizeof(char *));
+        }
+        m->keys = keys;
+        m->vals = vals;
+        m->cap = cap;
+    }
+    m->keys[m->count] = key;
+    m->vals[m->count] = val;
+    m->count++;
+}
+
+/* An open import of a whole package: one value (CBM_TYPE_SCOPE_OPEN_PACKAGE
+ * and the package), answered through the type index (pxc_open_package). */
+static void pxc_rows_map_open_package(pxc_rows_map_t *m, const char *package, size_t len) {
+    const char *val =
+        cbm_arena_sprintf(m->scratch, "%c%.*s", CBM_TYPE_SCOPE_OPEN_PACKAGE, (int)len, package);
+    if (val) {
+        pxc_rows_map_add(m, CBM_TYPE_SCOPE_OPEN_KEY, val);
+    }
+}
+
+typedef struct {
+    const cbm_pxc_packages_t *t;
+    CBMArena *scratch;
+} pxc_open_package_ud_t;
+
+/* cbm_type_scope_t.open_package over the type index. */
+static const char *pxc_open_package(const void *ud, const char *package, const char *dotted,
+                                    bool *two) {
+    const pxc_open_package_ud_t *u = (const pxc_open_package_ud_t *)ud;
+    return pxc_package_type(u->t, u->scratch, package, strlen(package), dotted, two);
+}
+
+static void pxc_rows_map_row(const cbm_pipeline_ctx_t *ctx, const cbm_pxc_packages_t *t,
+                             pxc_rows_map_t *m, const char *local, const char *path) {
+    (void)ctx;
+    bool open = strcmp(local, CBM_TYPE_SCOPE_OPEN_KEY) == 0;
+    const char *const *mods = NULL;
+    int mod_count = 0;
+    size_t pkg_len = strlen(path);
+    /* The longest prefix of the path that is a project package. */
+    for (;;) {
+        mod_count = cbm_pxc_package_modules(t, path, pkg_len, &mods);
+        if (mod_count > 0) {
+            break;
+        }
+        while (pkg_len > 0 && path[pkg_len - 1] != '.') {
+            pkg_len--;
+        }
+        if (pkg_len == 0) {
+            break;
+        }
+        pkg_len--; /* drop the '.' */
+    }
+    if (mod_count > 0 && open && path[pkg_len] == '\0') {
+        pxc_rows_map_open_package(m, path, pkg_len);
+        return;
+    }
+    /* The one `<module>.<rest>` a module of the package defines: two modules
+     * defining it are no answer, never a pick. */
+    bool two = false;
+    const char *member =
+        mod_count > 0 && path[pkg_len] == '.'
+            ? pxc_package_type(t, m->scratch, path, pkg_len, path + pkg_len + 1, &two)
+            : NULL;
+    pxc_rows_map_add(m, local, member ? member : path);
+}
+
+static int pxc_scope_imports_from_rows(const cbm_pipeline_ctx_t *ctx, const cbm_pxc_packages_t *t,
+                                       const CBMFileResult *fr, const char *module_qn,
+                                       bool own_package, CBMArena *scratch, const char ***out_keys,
+                                       const char ***out_vals) {
+    pxc_rows_map_t m = {.scratch = scratch};
+    for (int i = 0; i < fr->imports.count; i++) {
+        const CBMImport *imp = &fr->imports.items[i];
+        if (imp->local_name && imp->local_name[0] && imp->module_path && imp->module_path[0]) {
+            pxc_rows_map_row(ctx, t, &m, imp->local_name, imp->module_path);
+        }
+    }
+    if (own_package && fr->namespace_name && fr->namespace_name[0]) {
+        /* The other modules of the own package, as one open package (the own
+         * module answers before any open import does). */
+        const char *key = pxc_package_key(scratch, fr->namespace_name);
+        const char *const *mods = NULL;
+        int mod_count = key ? cbm_pxc_package_modules(t, key, strlen(key), &mods) : 0;
+        bool other =
+            mod_count > 1 || (mod_count == 1 && (!module_qn || strcmp(mods[0], module_qn) != 0));
+        if (other) {
+            pxc_rows_map_open_package(&m, key, strlen(key));
+        }
+    }
+    *out_keys = m.keys;
+    *out_vals = m.vals;
+    return m.count;
+}
+
+/* ── Identities in the namespace form of the JVM registries ────────────
+ *
+ * The collector names a JVM def `<package>.<name>` (pxc_jvm_def_qn) after the
+ * fold and the attach, which read graph QNs. An identity is a graph QN of a
+ * type the step found either in the def's own module or in a module of the
+ * package table (its import map is built from those, scope_imports_from_rows),
+ * so its registry form is the package of that module, then its name: the own
+ * module with the file's own package (`own_ns`), else the longest prefix of
+ * the QN that is a table module, which must declare one package. An identity
+ * in a module without a package keeps its QN (its type was not renamed); one
+ * whose module is unknown or declares two packages is dropped. */
+static const char *pxc_jvm_identity(CBMArena *arena, const char *qn, size_t len,
+                                    const char *module_qn, const char *own_ns,
+                                    const cbm_pxc_packages_t *t) {
+    const char *leaf = qn;
+    for (size_t i = 0; i < len; i++) {
+        if (qn[i] == '.') {
+            leaf = qn + i + 1;
+        }
+    }
+    size_t leaf_len = len - (size_t)(leaf - qn);
+    const char *ns = NULL;
+    bool found = false;
+    size_t mod_len = module_qn ? strlen(module_qn) : 0;
+    /* The longest prefix that is a module: the own module, or a table one. */
+    for (size_t cut = leaf > qn ? (size_t)(leaf - qn) - 1 : 0; !found && cut > 0; cut--) {
+        if (qn[cut] != '.') {
+            continue;
+        }
+        if (cut == mod_len && strncmp(qn, module_qn, mod_len) == 0) {
+            found = true;
+            ns = own_ns;
+            break;
+        }
+        ns = pxc_module_package(t, qn, cut, &found);
+        if (found && !ns) {
+            return NULL; /* the module declares two packages */
+        }
+    }
+    if (!found) {
+        return NULL;
+    }
+    if (!ns || !ns[0]) {
+        return cbm_arena_strndup(arena, qn, len);
+    }
+    return cbm_arena_sprintf(arena, "%s.%.*s", ns, (int)leaf_len, leaf);
+}
+
+/* A def's "spelling=QN|..." identities in the registry form, in `arena`;
+ * NULL when none is left. */
+static const char *pxc_jvm_identities(CBMArena *arena, const char *type_scope,
+                                      const char *module_qn, const char *own_ns,
+                                      const cbm_pxc_packages_t *t) {
+    int pieces = 1;
+    for (const char *p = type_scope; p && *p; p++) {
+        pieces += *p == '|';
+    }
+    /* Each identity's "spelling=" and its registry form, then one copy. */
+    const char **spell = (const char **)cbm_arena_alloc(arena, (size_t)pieces * sizeof(char *));
+    size_t *spell_len = (size_t *)cbm_arena_alloc(arena, (size_t)pieces * sizeof(size_t));
+    const char **form = (const char **)cbm_arena_alloc(arena, (size_t)pieces * sizeof(char *));
+    int kept = 0;
+    size_t total = 0;
+    for (const char *p = type_scope; spell && spell_len && form && p && *p;) {
+        const char *eq = strchr(p, '=');
+        if (!eq) {
+            break;
+        }
+        const char *bar = strchr(eq, '|');
+        size_t qlen = bar ? (size_t)(bar - eq - 1) : strlen(eq + 1);
+        const char *j = pxc_jvm_identity(arena, eq + 1, qlen, module_qn, own_ns, t);
+        if (j && kept < pieces) {
+            spell[kept] = p;
+            spell_len[kept] = (size_t)(eq - p) + 1;
+            form[kept] = j;
+            total += spell_len[kept] + strlen(j) + 1;
+            kept++;
+        }
+        p = bar ? bar + 1 : eq + 1 + qlen;
+    }
+    char *out = kept ? (char *)cbm_arena_alloc(arena, total) : NULL;
+    size_t at = 0;
+    for (int i = 0; out && i < kept; i++) {
+        if (i) {
+            out[at++] = '|';
+        }
+        memcpy(out + at, spell[i], spell_len[i]);
+        at += spell_len[i];
+        memcpy(out + at, form[i], strlen(form[i]));
+        at += strlen(form[i]);
+    }
+    if (out) {
+        out[at] = '\0';
+    }
+    return out;
+}
+
+/* A JVM def renamed into the namespace form (pxc_jvm_def_qn), from the graph
+ * QN, parent class and name it was collected with. */
+/* A Java nested type's owner, the type it is declared in (its graph QN, which
+ * the rename below turns into the namespace form): the member-type index of
+ * the Java registries reads it (java_register_types). A top-level type, or
+ * any other def, keeps what it has. */
+static void pxc_java_type_owner(CBMArena *arena, CBMLSPDef *d, const char *module_qn) {
+    /* The labels the Java registrar registers as types (java_type_label). */
+    static const char *const type_labels[] = {"Class", "Interface", "Enum", "Type", NULL};
+    bool type = false;
+    for (int i = 0; d->label && type_labels[i] && !type; i++) {
+        type = strcmp(d->label, type_labels[i]) == 0;
+    }
+    size_t mod_len = module_qn ? strlen(module_qn) : 0;
+    const char *qn = d->qualified_name;
+    if (!type || d->receiver_type || !qn || !mod_len || strncmp(qn, module_qn, mod_len) != 0 ||
+        qn[mod_len] != '.') {
+        return;
+    }
+    const char *last = strrchr(qn + mod_len + 1, '.');
+    if (last) {
+        d->receiver_type = cbm_arena_strndup(arena, qn, (size_t)(last - qn));
+    }
+}
+
+static void pxc_jvm_rename(CBMArena *arena, CBMLSPDef *d, const char *namespace_name) {
+    CBMDefinition src;
+    memset(&src, 0, sizeof(src));
+    src.name = d->short_name;
+    src.qualified_name = d->qualified_name;
+    src.parent_class = d->receiver_type;
+    d->qualified_name = pxc_jvm_def_qn(arena, &src, namespace_name, d->label);
+    d->receiver_type = pxc_jvm_type_qn(arena, namespace_name, src.parent_class);
+}
+
 static const char *pxc_qn_leaf(const char *name) {
     if (!name) {
         return NULL;
@@ -647,6 +1545,74 @@ static const char *pxc_qn_leaf(const char *name) {
     return leaf;
 }
 
+static bool pxc_go_ident_byte(unsigned char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' ||
+           c >= 0x80;
+}
+
+/* Whether the '|'-joined name list holds exactly `name[0..len)`. */
+static bool pxc_pipe_list_has(const char *list, const char *name, size_t len) {
+    for (const char *p = list; p && *p;) {
+        const char *bar = strchr(p, '|');
+        size_t n = bar ? (size_t)(bar - p) : strlen(p);
+        if (n == len && memcmp(p, name, len) == 0) {
+            return true;
+        }
+        p = bar ? bar + 1 : p + n;
+    }
+    return false;
+}
+
+/* A Go type text with every bare identifier that names one of the
+ * definition's type parameters (`T` in `[]T`, `map[K]V`, `func(T) T`, not the
+ * `T` of `pkg.T`) spelled `any`: the registrars then type it as nothing of the
+ * project instead of the package's own type of that name. The text itself,
+ * unchanged, when it names none. */
+static const char *pxc_go_mask_type_params(CBMArena *arena, const char *text, const char *params) {
+    if (!text || !text[0] || !params || !params[0]) {
+        return text;
+    }
+    size_t n = strlen(text);
+    char *out = NULL;
+    size_t at = 0;
+    for (size_t i = 0; i < n;) {
+        if (!pxc_go_ident_byte((unsigned char)text[i])) {
+            if (out) {
+                out[at++] = text[i];
+            }
+            i++;
+            continue;
+        }
+        size_t start = i; /* a whole identifier, qualified (`pkg.T`) or bare */
+        while (i < n && pxc_go_ident_byte((unsigned char)text[i])) {
+            i++;
+        }
+        bool param = (start == 0 || text[start - 1] != '.') &&
+                     pxc_pipe_list_has(params, text + start, i - start);
+        if (param && !out) {
+            /* Worst case: every byte a one-byte parameter, 3 bytes each. */
+            out = (char *)cbm_arena_alloc(arena, n * 3 + 1);
+            if (!out) {
+                return text;
+            }
+            memcpy(out, text, start);
+            at = start;
+        }
+        if (param) {
+            memcpy(out + at, "any", 3);
+            at += 3;
+        } else if (out) {
+            memcpy(out + at, text + start, i - start);
+            at += i - start;
+        }
+    }
+    if (!out) {
+        return text;
+    }
+    out[at] = '\0';
+    return out;
+}
+
 /* Convert one CBMDefinition into a CBMLSPDef. Returns 0 on success, -1
  * to skip (unsupported label or missing required field). dst gets borrowed
  * pointers into src and into `arena` for synthesised composites. */
@@ -657,13 +1623,10 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     if (!label || !src->qualified_name || !src->name)
         return -1;
     memset(dst, 0, sizeof(*dst));
-    if (pxc_is_jvm_lang(lang) && namespace_name && namespace_name[0]) {
-        dst->qualified_name = pxc_jvm_def_qn(arena, src, namespace_name, label);
-        dst->receiver_type = pxc_jvm_type_qn(arena, namespace_name, src->parent_class);
-    } else {
-        dst->qualified_name = cbm_arena_strdup(arena, src->qualified_name);
-        dst->receiver_type = src->parent_class ? cbm_arena_strdup(arena, src->parent_class) : NULL;
-    }
+    /* A JVM def is renamed into its namespace form by the collector, after
+     * the field fold and the identity attach have read its graph QN. */
+    dst->qualified_name = cbm_arena_strdup(arena, src->qualified_name);
+    dst->receiver_type = src->parent_class ? cbm_arena_strdup(arena, src->parent_class) : NULL;
     /* Copies, not borrows: a result may be parked on disk (spill mode) the
      * moment the collector is done with it; the def list outlives it. */
     dst->short_name = cbm_arena_strdup(arena, src->name);
@@ -675,6 +1638,11 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     if (lang == CBM_LANG_CSHARP && cbm_label_is_type_like(src->label)) {
         dst->namespace_name =
             src->decl_namespace ? cbm_arena_strdup(arena, src->decl_namespace) : NULL;
+    }
+    /* PHP types too, where the extractor recorded it (a file may hold several
+     * namespaces): the member lookup finds a trait by namespace and name. */
+    if (lang == CBM_LANG_PHP && src->decl_namespace && cbm_label_is_type_like(src->label)) {
+        dst->namespace_name = cbm_arena_strdup(arena, src->decl_namespace);
     }
     dst->is_interface = (strcmp(label, "Interface") == 0 || strcmp(label, "Protocol") == 0);
     /* The return-type string. The Go registrar splits it on '|' (go_lsp.c
@@ -692,13 +1660,69 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     } else {
         dst->return_types = src->return_type ? cbm_arena_strdup(arena, src->return_type) : NULL;
     }
+    const CBMDefTypeFacts *facts = src->type_facts;
+    if (lang == CBM_LANG_GO && !dst->return_types && facts && facts->value_type) {
+        /* A Go package-level value's type: the Go registrars register the
+         * Variable as a value of it (go_lsp.c); the graph never sees it. */
+        dst->return_types = cbm_arena_strdup(arena, facts->value_type);
+    }
     /* Languages whose cross registrars read embedded_types as QNs get their
      * bases resolved against the project registry; everyone else keeps the
      * raw source spelling their own registrar already knows how to handle. */
-    dst->embedded_types =
-        (bs && bs->reg && pxc_lang_resolves_base_qns(lang))
-            ? pxc_join_base_qns(arena, src->base_classes, bs, module_qn, src->qualified_name)
-            : pxc_join_pipe(arena, src->base_classes);
+    bool raw_bases = !(bs && bs->reg && pxc_lang_resolves_base_qns(lang));
+    dst->embedded_types = (bs && bs->reg && pxc_lang_resolves_base_qns(lang))
+                              ? pxc_join_base_qns(arena, src->base_classes, bs, module_qn, src)
+                              : pxc_join_pipe(arena, src->base_classes);
+    if (lang == CBM_LANG_GO && facts && facts->go_embedded && facts->go_embedded[0]) {
+        /* A Go struct's embedded types, as written; the Go registrar promotes
+         * their members (the embedded-member hook, go_lsp.c). */
+        dst->embedded_types =
+            dst->embedded_types && dst->embedded_types[0]
+                ? cbm_arena_sprintf(arena, "%s|%s", dst->embedded_types, facts->go_embedded)
+                : cbm_arena_strdup(arena, facts->go_embedded);
+    }
+    /* Member lookup (member_walk.h): the kind of each supertype, with the
+     * mixins (PHP trait uses) listed after the bases, and the rules of those
+     * uses. Kinds that do not describe exactly the listed entries are left
+     * out: the registrar then knows the ancestry only as unknown. */
+    if (lang != CBM_LANG_GO && raw_bases && facts && (facts->base_kinds || facts->mixins)) {
+        int nb = 0;
+        while (src->base_classes && src->base_classes[nb]) {
+            nb++;
+        }
+        int nm = 0;
+        while (facts->mixins && facts->mixins[nm]) {
+            nm++;
+        }
+        size_t bk = facts->base_kinds ? strlen(facts->base_kinds) : 0;
+        bool more = bk > 0 && facts->base_kinds[bk - 1] == '+';
+        bool kinds_ok = (int)bk - (more ? 1 : 0) == nb &&
+                        (nm == 0 || (facts->mixin_kinds && (int)strlen(facts->mixin_kinds) == nm));
+        const char **all =
+            kinds_ok ? (const char **)cbm_arena_alloc(arena, (size_t)(nb + nm + 1) * sizeof(*all))
+                     : NULL;
+        char *kinds = kinds_ok ? (char *)cbm_arena_alloc(arena, (size_t)(nb + nm + 2)) : NULL;
+        if (all && kinds) {
+            for (int i = 0; i < nb; i++) {
+                all[i] = src->base_classes[i];
+                kinds[i] = facts->base_kinds[i];
+            }
+            for (int i = 0; i < nm; i++) {
+                all[nb + i] = facts->mixins[i];
+                kinds[nb + i] = facts->mixin_kinds[i];
+            }
+            all[nb + nm] = NULL;
+            int nk = nb + nm;
+            if (more) {
+                kinds[nk++] = '+';
+            }
+            kinds[nk] = '\0';
+            dst->embedded_types = pxc_join_pipe(arena, all);
+            dst->supertype_kinds = kinds;
+        }
+        dst->member_rules =
+            facts->member_rules ? cbm_arena_strdup(arena, facts->member_rules) : NULL;
+    }
     dst->signature_param_types = NULL;
     dst->signature_param_count = 0;
     if (src->signature_param_types && src->signature_param_count > 0) {
@@ -712,6 +1736,15 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
             }
             dst->signature_param_types = types;
             dst->signature_param_count = src->signature_param_count;
+        }
+    }
+    if (lang == CBM_LANG_GO && facts && facts->type_params) {
+        /* A type parameter is never the package's type of its name: the
+         * registrars see `any` for it (pxc_go_mask_type_params). */
+        dst->return_types = pxc_go_mask_type_params(arena, dst->return_types, facts->type_params);
+        for (int i = 0; i < dst->signature_param_count; i++) {
+            dst->signature_param_types[i] =
+                pxc_go_mask_type_params(arena, dst->signature_param_types[i], facts->type_params);
         }
     }
     dst->lang = lang;
@@ -740,78 +1773,77 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
         dst->trait_qn = src->impl_trait ? cbm_arena_strdup(arena, src->impl_trait) : NULL;
         dst->is_abstract = src->is_abstract;
     }
+    if (lang == CBM_LANG_PHP) {
+        /* A method without a body: a trait's is a requirement to the member
+         * lookup (member_walk.h). */
+        dst->is_abstract = src->is_abstract;
+    }
+    if (lang == CBM_LANG_RUBY) {
+        dst->is_singleton = src->is_singleton;
+        dst->mixin_refs = src->mixin_refs ? cbm_arena_strdup(arena, src->mixin_refs) : NULL;
+    }
     return 0;
 }
 
-/* Go and C: fold per-field "Field" definitions into their owning type's
- * field_defs. extract_defs.c emits one flat CBMDefinition per struct field
- * (label "Field", parent_class = owning struct QN, name = field name,
- * return_type = raw type text). Those rows are dropped by pxc_build_lsp_def
- * (pxc_map_label excludes "Field"), so without this fold every struct
- * registers with zero fields: Go field-chain calls (h.svc.Handle) can never
- * resolve, and a C member access on a struct from another file (every header)
- * has no owner to bind. Fields are always declared in the same file as their
- * struct, so scanning the file's own defs covers every case. Runs inside
+/* The file's fields onto their owner types (field_defs "name:type|...", the
+ * text the registrars read), as the language's engine row describes them
+ * (pxc_engine_t field_*); defined with the engine table below. Runs inside
  * cbm_pxc_collect_all_defs — one site covers both the prebuilt-registry path
- * and the per-file fallback, since both consume all_defs.
- *
- * type_label is the label the language's aggregate carries: "Struct" for Go,
- * "Class" for a C struct or union. */
-static void pxc_fold_struct_fields(CBMArena *arena, const CBMFileResult *result, CBMLSPDef *defs,
-                                   int start, int end, const char *type_label) {
-    if (!arena || !result || !defs || start >= end) {
-        return;
+ * and the per-file fallback, since both consume all_defs. */
+static void pxc_fold_fields(CBMArena *arena, const CBMFileResult *fr, CBMLSPDef *defs, int start,
+                            int end, CBMLanguage lang, const pxc_base_scope_t *bs,
+                            const char *module_qn);
+
+/* Whether the engine row of `lang` builds the step's import map from the
+ * file's own import rows (pxc_engine_t), and with its own package open. */
+static bool pxc_scope_rows(CBMLanguage lang, bool *own_package);
+
+/* One file's declared-type scope (type_scope.h): the project registry, the
+ * file's module and LSP import map (from its own import rows over the run's
+ * package table for a row with scope_imports_from_rows, in `scratch`), and
+ * for a lexical row the file's definitions and module facts. The collector
+ * attaches the file's identities with it, and a walk reads the calling
+ * file's own identities from the same scope (cbm_pxc_file_scope). */
+static cbm_type_scope_file_t *pxc_file_scope_begin(
+    const cbm_pipeline_ctx_t *ctx, const cbm_type_scope_lang_t *row, const CBMFileResult *fr,
+    const char *module_qn, const char **imp_keys, const char **imp_vals, int imp_count,
+    const cbm_pxc_packages_t *packages, CBMArena *scratch) {
+    if (!ctx || !ctx->registry || !row || !fr) {
+        return NULL;
     }
-    for (int si = start; si < end; si++) {
-        CBMLSPDef *dst = &defs[si];
-        if (!dst->label || strcmp(dst->label, type_label) != 0 || !dst->qualified_name) {
-            continue;
+    bool own_package = false;
+    if (pxc_scope_rows(row->lang, &own_package)) {
+        if (!scratch) {
+            return NULL;
         }
-        int count = 0;
-        size_t total = 0; /* "name:type" bytes; separators and NUL added below */
-        for (int di = 0; di < result->defs.count; di++) {
-            const CBMDefinition *fd = &result->defs.items[di];
-            if (!fd->label || !fd->parent_class || !fd->name || !fd->name[0] || !fd->return_type ||
-                !fd->return_type[0] || strcmp(fd->label, "Field") != 0 ||
-                strcmp(fd->parent_class, dst->qualified_name) != 0) {
-                continue;
-            }
-            total += strlen(fd->name) + 1 + strlen(fd->return_type);
-            count++;
-        }
-        if (count == 0) {
-            continue;
-        }
-        /* count - 1 separators + NUL. */
-        size_t bufsz = total + (size_t)(count - 1) + 1;
-        char *buf = (char *)cbm_arena_alloc(arena, bufsz);
-        if (!buf) {
-            continue;
-        }
-        char *p = buf;
-        int written = 0;
-        for (int di = 0; di < result->defs.count; di++) {
-            const CBMDefinition *fd = &result->defs.items[di];
-            if (!fd->label || !fd->parent_class || !fd->name || !fd->name[0] || !fd->return_type ||
-                !fd->return_type[0] || strcmp(fd->label, "Field") != 0 ||
-                strcmp(fd->parent_class, dst->qualified_name) != 0) {
-                continue;
-            }
-            size_t n = strlen(fd->name);
-            memcpy(p, fd->name, n);
-            p += n;
-            *p++ = ':';
-            n = strlen(fd->return_type);
-            memcpy(p, fd->return_type, n);
-            p += n;
-            if (written + 1 < count) {
-                *p++ = '|';
-            }
-            written++;
-        }
-        *p = '\0';
-        dst->field_defs = buf;
+        imp_count = pxc_scope_imports_from_rows(ctx, packages, fr, module_qn, own_package, scratch,
+                                                &imp_keys, &imp_vals);
     }
+    pxc_open_package_ud_t *open_ud =
+        packages && scratch ? (pxc_open_package_ud_t *)cbm_arena_alloc(scratch, sizeof(*open_ud))
+                            : NULL;
+    if (open_ud) {
+        *open_ud = (pxc_open_package_ud_t){.t = packages, .scratch = scratch};
+    }
+    cbm_type_scope_t scope = {.reg = ctx->registry,
+                              .module_qn = module_qn,
+                              .imp_keys = imp_keys,
+                              .imp_vals = imp_vals,
+                              .imp_count = imp_count,
+                              .open_package = open_ud ? pxc_open_package : NULL,
+                              .open_package_ud = open_ud};
+    if (row->lexical_scopes) {
+        /* The file's own scopes: its definitions and the module's ordered
+         * namespace facts. */
+        scope.file_defs = fr->defs.items;
+        scope.file_def_count = fr->defs.count;
+        scope.module_facts = &fr->py_namespace;
+        scope.graph = ctx->gbuf; /* the graph the import map read */
+    } else if (row->type_params_shadow) {
+        scope.file_defs = fr->defs.items; /* type parameters, own member types */
+        scope.file_def_count = fr->defs.count;
+    }
+    return cbm_type_scope_file_begin(row, &scope);
 }
 
 /* Python annotation text -> the one type name it declares, or NULL. Strips a
@@ -865,77 +1897,141 @@ static const char *pxc_py_annotation_type_name(CBMArena *arena, const char *text
     return cbm_arena_strndup(arena, text, n);
 }
 
-/* Python: fold the file's annotated instance fields (result->field_types,
- * #1277) into their class defs' field_defs as "name:QN|name:QN", the format
- * py_register_lsp_defs reads. Each annotation resolves through the same
- * registry + import map, and the same weak-strategy and type-like vetoes, as
- * the file's base classes (pxc_resolve_base_qn): a field whose type is not a
- * confidently-known project type is left out rather than guessed. Linear in
- * the file: one hash of the file's class defs, one pass over its fields. */
-typedef struct {
-    int owner; /* index into defs[], or -1 */
-    const char *type_qn;
-} pxc_py_field_t;
-
-static void pxc_fold_py_field_types(CBMArena *arena, const CBMFileResult *result, CBMLSPDef *defs,
-                                    int start, int end, const pxc_base_scope_t *bs,
-                                    const char *module_qn) {
-    int nf = result ? result->field_types.count : 0;
-    if (!arena || nf == 0 || !defs || start >= end || !bs || !bs->reg) {
-        return;
+/* Go: a generic type's field_defs ("name:type|...") with its type parameters
+ * masked in the type parts (pxc_go_mask_type_params), never in the names. */
+static const char *pxc_go_mask_field_types(CBMArena *arena, const char *field_defs,
+                                           const char *params) {
+    if (!field_defs || !field_defs[0]) {
+        return field_defs;
     }
-    CBMHashTable *by_qn = cbm_ht_create((uint32_t)(end - start));
-    pxc_py_field_t *fields = (pxc_py_field_t *)cbm_arena_alloc(arena, (size_t)nf * sizeof(*fields));
-    /* Per class def: exact buffer size, then the write cursor into it. */
-    size_t *lens = (size_t *)cbm_arena_alloc(arena, (size_t)(end - start) * sizeof(size_t));
-    size_t *used = (size_t *)cbm_arena_alloc(arena, (size_t)(end - start) * sizeof(size_t));
-    if (!by_qn || !fields || !lens || !used) {
-        cbm_ht_free(by_qn); /* NULL-safe */
-        return;
+    char *copy = cbm_arena_strdup(arena, field_defs);
+    size_t cap = strlen(field_defs) * 3 + 1;
+    char *out = copy ? (char *)cbm_arena_alloc(arena, cap) : NULL;
+    if (!out) {
+        return field_defs;
     }
-    memset(lens, 0, (size_t)(end - start) * sizeof(size_t));
-    memset(used, 0, (size_t)(end - start) * sizeof(size_t));
-    for (int si = start; si < end; si++) {
-        if (defs[si].label && strcmp(defs[si].label, "Class") == 0 && defs[si].qualified_name) {
-            cbm_ht_set(by_qn, defs[si].qualified_name, &defs[si]);
+    size_t at = 0;
+    for (char *p = copy; p && *p;) {
+        char *bar = strchr(p, '|');
+        if (bar) {
+            *bar = '\0';
         }
+        char *colon = strchr(p, ':');
+        const char *type = colon ? pxc_go_mask_type_params(arena, colon + 1, params) : NULL;
+        size_t name_len = colon ? (size_t)(colon - p) + 1 : strlen(p);
+        if (at) {
+            out[at++] = '|';
+        }
+        memcpy(out + at, p, name_len);
+        at += name_len;
+        if (type) {
+            size_t tl = strlen(type);
+            memcpy(out + at, type, tl);
+            at += tl;
+        }
+        p = bar ? bar + 1 : NULL;
     }
-    for (int f = 0; f < nf; f++) {
-        const CBMFieldType *ft = &result->field_types.items[f];
-        fields[f].owner = -1;
-        fields[f].type_qn = NULL;
-        CBMLSPDef *owner = ft->class_qn ? (CBMLSPDef *)cbm_ht_get(by_qn, ft->class_qn) : NULL;
-        const char *name = owner ? pxc_py_annotation_type_name(arena, ft->type_text) : NULL;
-        const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
-        if (!qn || !ft->field_name || !ft->field_name[0]) {
+    out[at] = '\0';
+    return out;
+}
+
+/* Python: a class's field_defs with each name its body binds (other than its
+ * nested definitions) added as `name:` -- an attribute of unknown type the
+ * registrar skips (py_split_field_defs keeps typed fields only). The names
+ * decide this file's identities (type_scope.h), so they must be part of its
+ * stored row, which the incremental planner compares. */
+static const char *pxc_py_add_class_bindings(CBMArena *arena, const char *field_defs,
+                                             const char *bindings) {
+    size_t total = (field_defs ? strlen(field_defs) : 0) + 2 * strlen(bindings) + 2;
+    char *out = (char *)cbm_arena_alloc(arena, total);
+    CBMHashTable *have = cbm_ht_create(16);
+    if (!out || !have) {
+        cbm_ht_free(have);
+        return field_defs;
+    }
+    size_t at = 0;
+    for (const char *p = field_defs; p && *p;) {
+        const char *bar = strchr(p, '|');
+        size_t n = bar ? (size_t)(bar - p) : strlen(p);
+        const char *colon = memchr(p, ':', n);
+        const char *name = cbm_arena_strndup(arena, p, colon ? (size_t)(colon - p) : n);
+        if (name) {
+            cbm_ht_set(have, name, (void *)name);
+        }
+        memcpy(out + at, p, n);
+        at += n;
+        out[at++] = '|';
+        p = bar ? bar + 1 : p + n;
+    }
+    for (const char *p = bindings; *p;) {
+        const char *bar = strchr(p, '|');
+        size_t n = bar ? (size_t)(bar - p) : strlen(p);
+        const char *name = n ? cbm_arena_strndup(arena, p, n) : NULL;
+        if (name && !cbm_ht_get(have, name)) {
+            cbm_ht_set(have, name, (void *)name);
+            memcpy(out + at, p, n);
+            at += n;
+            out[at++] = ':';
+            out[at++] = '|';
+        }
+        p = bar ? bar + 1 : p + n;
+    }
+    cbm_ht_free(have);
+    if (at > 0) {
+        at--; /* the last separator */
+    }
+    out[at] = '\0';
+    return at ? out : field_defs;
+}
+
+/* The facts only the cross-file step reads (CBMDefTypeFacts), on the file's
+ * LSP defs after the field folds: a Go generic type's field types name its
+ * type parameters as `any`; a Python class body's bindings and a Python
+ * body's `global` names join its field_defs (as `name:`, no type), so they are
+ * part of the stored row the planner compares. One hash of the file's defs,
+ * built only when one applies. */
+static void pxc_apply_type_facts(CBMArena *arena, const CBMFileResult *fr, CBMLSPDef *defs,
+                                 int start, int end, CBMLanguage lang) {
+    if (!fr || (lang != CBM_LANG_GO && lang != CBM_LANG_PYTHON) || start >= end) {
+        return;
+    }
+    CBMHashTable *by_qn = NULL;
+    for (int di = 0; di < fr->defs.count; di++) {
+        const CBMDefinition *d = &fr->defs.items[di];
+        const CBMDefTypeFacts *f = d->type_facts;
+        if (!f || !d->qualified_name || !d->label) {
             continue;
         }
-        fields[f].owner = (int)(owner - defs);
-        fields[f].type_qn = qn;
-        /* "name:QN" plus one byte for the '|' or the NUL after it. */
-        lens[fields[f].owner - start] += strlen(ft->field_name) + 1 + strlen(qn) + 1;
+        bool type_like = cbm_label_is_type_like(d->label);
+        bool go_generic = lang == CBM_LANG_GO && type_like && f->type_params;
+        bool py_bound = lang == CBM_LANG_PYTHON && type_like && f->class_bindings;
+        bool py_global = lang == CBM_LANG_PYTHON && f->global_names;
+        if (!go_generic && !py_bound && !py_global) {
+            continue;
+        }
+        if (!by_qn) {
+            by_qn = cbm_ht_create((uint32_t)(end - start + 1));
+            for (int si = start; by_qn && si < end; si++) {
+                if (defs[si].qualified_name && !cbm_ht_get(by_qn, defs[si].qualified_name)) {
+                    cbm_ht_set(by_qn, defs[si].qualified_name, &defs[si]);
+                }
+            }
+        }
+        CBMLSPDef *dst = by_qn ? (CBMLSPDef *)cbm_ht_get(by_qn, d->qualified_name) : NULL;
+        if (!dst) {
+            continue;
+        }
+        if (go_generic) {
+            dst->field_defs = pxc_go_mask_field_types(arena, dst->field_defs, f->type_params);
+        }
+        if (py_bound) {
+            dst->field_defs = pxc_py_add_class_bindings(arena, dst->field_defs, f->class_bindings);
+        }
+        if (py_global) {
+            dst->field_defs = pxc_py_add_class_bindings(arena, dst->field_defs, f->global_names);
+        }
     }
     cbm_ht_free(by_qn);
-    for (int si = start; si < end; si++) {
-        char *buf = lens[si - start] ? (char *)cbm_arena_alloc(arena, lens[si - start]) : NULL;
-        if (buf) {
-            buf[0] = '\0';
-        }
-        defs[si].field_defs = buf;
-    }
-    for (int f = 0; f < nf; f++) {
-        char *buf = fields[f].owner >= 0 ? (char *)defs[fields[f].owner].field_defs : NULL;
-        if (!buf) {
-            continue;
-        }
-        int slot = fields[f].owner - start;
-        int wrote =
-            snprintf(buf + used[slot], lens[slot] - used[slot], "%s%s:%s", used[slot] ? "|" : "",
-                     result->field_types.items[f].field_name, fields[f].type_qn);
-        if (wrote > 0) {
-            used[slot] += (size_t)wrote;
-        }
-    }
 }
 
 /* Carry one Rust type-level impl independently of any method definition.
@@ -1184,6 +2280,18 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
                                     CBMFileResult **cache, const cbm_file_info_t *files,
                                     int file_count, const char *project_name, char **def_modules,
                                     int *out_count, int *out_def_starts) {
+    return cbm_pxc_collect_all_defs_ex(ctx, arena, cache, files, file_count, project_name,
+                                       def_modules, out_count, out_def_starts, NULL);
+}
+
+CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *arena,
+                                       CBMFileResult **cache, const cbm_file_info_t *files,
+                                       int file_count, const char *project_name, char **def_modules,
+                                       int *out_count, int *out_def_starts,
+                                       const cbm_pxc_packages_t **out_packages) {
+    if (out_packages) {
+        *out_packages = NULL;
+    }
     const cbm_result_spill_t *spill = ctx ? ctx->spill : NULL;
     bool owner_walk_required = ctx && atomic_load(&ctx->test_definition_owners_seen);
     int total = 0;
@@ -1231,6 +2339,19 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
     }
     int capacity = total;
     int idx = 0;
+    /* The run's package table, once, before any def: a row that reads the
+     * step's import map from import rows needs every file's package. */
+    const cbm_pxc_packages_t *packages = NULL;
+    for (int fi = 0; ctx && ctx->registry && !packages && fi < file_count; fi++) {
+        if (cbm_pxc_wants_identities(files[fi].language) &&
+            pxc_scope_rows(files[fi].language, NULL)) {
+            packages = pxc_packages_build(ctx, arena, cache, files, file_count, project_name,
+                                          cbm_type_scope_lang(files[fi].language)->labels);
+        }
+    }
+    if (out_packages) {
+        *out_packages = packages;
+    }
     for (int fi = 0; fi < file_count; fi++) {
         if (out_def_starts) {
             out_def_starts[fi] = idx;
@@ -1278,15 +2399,33 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
         pxc_base_scope_t bs = {.imports = &fr->imports,
                                .project_name = project_name,
                                .rel = files[fi].rel_path,
-                               .lang = files[fi].language};
-        if (ctx && ctx->registry && pxc_lang_resolves_base_qns(files[fi].language)) {
-            bs.reg = ctx->registry;
-            bs.gbuf = ctx->gbuf;
+                               .lang = files[fi].language,
+                               .fr = fr};
+        /* The declared-type scope step (type_scope.h) reads the same map, for
+         * the languages whose engine reads identities. */
+        const cbm_type_scope_lang_t *scope_lang =
+            ctx && ctx->registry && cbm_pxc_wants_identities(files[fi].language)
+                ? cbm_type_scope_lang(files[fi].language)
+                : NULL;
+        bool resolve_bases = ctx && ctx->registry && pxc_lang_resolves_base_qns(files[fi].language);
+        bool scope_rows = scope_lang && pxc_scope_rows(files[fi].language, NULL);
+        if (resolve_bases || (scope_lang && !scope_rows)) {
             /* Bases and field annotations resolve through annotation-only
              * imports too: `if TYPE_CHECKING:` exists for them (#1277). */
             cbm_pxc_build_import_map_ex(ctx->gbuf, project_name, files[fi].rel_path,
                                         files[fi].language, fr, true, &bs.imp_keys, &bs.imp_vals,
                                         &bs.imp_count);
+        }
+        if (resolve_bases) {
+            bs.reg = ctx->registry;
+            bs.gbuf = ctx->gbuf;
+        }
+        /* Python: one base-binding index for the file's bases and fields,
+         * built on the first question. */
+        pxc_py_ix_t py_ix = {.fr = fr, .module_qn = def_modules[fi], .ix = NULL, .tried = false};
+        if ((resolve_bases || scope_lang) && files[fi].language == CBM_LANG_PYTHON &&
+            def_modules[fi]) {
+            bs.py_ix = &py_ix;
         }
         for (int di = 0; di < fr->defs.count; di++) {
             if (pxc_build_lsp_def(arena, &fr->defs.items[di], def_modules[fi], namespace_name,
@@ -1294,8 +2433,10 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
                 idx++;
             }
         }
+        /* The file's fields onto their owner types, as the engine row says. */
+        pxc_fold_fields(arena, fr, defs, file_start, idx, files[fi].language, &bs, def_modules[fi]);
+        cbm_py_base_index_free(py_ix.ix);
         if (files[fi].language == CBM_LANG_PYTHON) {
-            pxc_fold_py_field_types(arena, fr, defs, file_start, idx, &bs, def_modules[fi]);
             /* Package namespace records (re-exports), reserved in the bound
              * above; written only while they fit it (a result whose loaded
              * stream outgrew its header would otherwise overflow). */
@@ -1304,14 +2445,8 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
                 idx += pxc_build_py_namespace_records(arena, fr, def_modules[fi], &defs[idx]);
             }
         }
-        cbm_pxc_free_import_map(bs.imp_keys, bs.imp_vals, bs.imp_count); /* NULL-safe */
-        if (files[fi].language == CBM_LANG_GO) {
-            pxc_fold_struct_fields(arena, fr, defs, file_start, idx, "Struct");
-        } else if (files[fi].language == CBM_LANG_C || files[fi].language == CBM_LANG_CPP) {
-            /* Both: a `.h` file is classified C++, and that is where C declares
-             * the structs its `.c` files access. */
-            pxc_fold_struct_fields(arena, fr, defs, file_start, idx, "Class");
-        }
+        /* Go generic types and Python class bodies (CBMDefTypeFacts). */
+        pxc_apply_type_facts(arena, fr, defs, file_start, idx, files[fi].language);
         if (files[fi].language == CBM_LANG_RUST) {
             for (int ii = 0; ii < fr->impl_traits.count; ii++) {
                 if (pxc_build_rust_impl_relation(arena, &fr->impl_traits.items[ii], project_name,
@@ -1321,6 +2456,36 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
                 }
             }
         }
+        /* Every declared type this file wrote, resolved once in this file's
+         * scope; the identities travel with the defs (and their surface). */
+        if (scope_lang) {
+            CBMArena scope_scratch; /* an import map from rows, for this file */
+            cbm_arena_init_lazy(&scope_scratch, CBM_SZ_4K);
+            cbm_type_scope_file_t *ts_file =
+                pxc_file_scope_begin(ctx, scope_lang, fr, def_modules[fi], bs.imp_keys, bs.imp_vals,
+                                     bs.imp_count, packages, &scope_scratch);
+            for (int di = file_start; ts_file && di < idx; di++) {
+                cbm_type_scope_attach(ts_file, arena, &defs[di]);
+            }
+            cbm_type_scope_file_end(ts_file);
+            cbm_arena_destroy(&scope_scratch);
+        }
+        /* JVM defs take the namespace form their registries key (the fold
+         * and the attach above read their graph QNs), and their identities
+         * with them. */
+        for (int di = file_start; pxc_is_jvm_lang(files[fi].language) && di < idx; di++) {
+            if (files[fi].language == CBM_LANG_JAVA) {
+                pxc_java_type_owner(arena, &defs[di], def_modules[fi]);
+            }
+            if (defs[di].type_scope) {
+                defs[di].type_scope = pxc_jvm_identities(arena, defs[di].type_scope,
+                                                         def_modules[fi], namespace_name, packages);
+            }
+            if (namespace_name && namespace_name[0]) {
+                pxc_jvm_rename(arena, &defs[di], namespace_name);
+            }
+        }
+        cbm_pxc_free_import_map(bs.imp_keys, bs.imp_vals, bs.imp_count); /* NULL-safe */
         if (fr_loaded) {
             cbm_free_result(fr);
         }
@@ -1636,28 +2801,6 @@ void cbm_pxc_ts_modes(CBMLanguage lang, const char *rel_path, bool *out_js, bool
     }
     if (lang == CBM_LANG_TYPESCRIPT && rl >= 5 && strcmp(rel_path + rl - 5, ".d.ts") == 0) {
         *out_dts = true;
-    }
-}
-
-/* Returns true when this language has a cross-file LSP wired up. */
-bool cbm_pxc_has_cross_lsp(CBMLanguage lang) {
-    switch (lang) {
-    case CBM_LANG_GO:
-    case CBM_LANG_C:
-    case CBM_LANG_CPP:
-    case CBM_LANG_CUDA:
-    case CBM_LANG_PYTHON:
-    case CBM_LANG_JAVASCRIPT:
-    case CBM_LANG_TYPESCRIPT:
-    case CBM_LANG_TSX:
-    case CBM_LANG_PHP:
-    case CBM_LANG_CSHARP: /* tier-2 prebuilt registry path (pass_parallel.c) */
-    case CBM_LANG_JAVA:   /* fallback cbm_pxc_run_one path */
-    case CBM_LANG_KOTLIN: /* fallback cbm_pxc_run_one path */
-    case CBM_LANG_RUST:   /* fallback cbm_pxc_run_one path (manifest-aware) */
-        return true;
-    default:
-        return false;
     }
 }
 
@@ -2072,13 +3215,959 @@ static CBMRustLSPDef *pxc_lspdefs_to_rust(CBMArena *arena, const CBMLSPDef *defs
     return out;
 }
 
-/* Run cross-file LSP for a single file inside a scratch arena that gets
- * freed when the call returns. The LSP would otherwise allocate a fresh
- * type registry + stdlib + all project defs into the supplied arena, and
- * that adds up to O(N×project_size) memory if we used cache[i]->arena
- * directly across N files (test_incremental.c saw 3.5 GB peak on a
- * 1100-file repo before this fix). Output gets copied into the file's own
- * arena and merged into result->resolved_calls. */
+/* ── The engine table ──────────────────────────────────────────────────
+ *
+ * One row per type-aware engine. Everything this pass decides per language is
+ * a field of that row: the languages it serves, the shared registry it builds
+ * once over all defs, its walk of one file against a registry, its walk of
+ * one file over a def list (the per-file registry build), whether it reads
+ * declared-type identities (type_scope.h), and the flags that keep an
+ * engine's present special case. An engine plugs in by adding its row (and
+ * its own *_lsp.c); nothing below switches on a language.
+ *
+ * Each walk runs inside a scratch arena that dies when the file is done. The
+ * LSP would otherwise allocate a fresh type registry + stdlib + all project
+ * defs into the supplied arena, and that adds up to O(N x project_size)
+ * memory if we used cache[i]->arena directly across N files
+ * (test_incremental.c saw 3.5 GB peak on a 1100-file repo before this fix).
+ * Only the resolved calls and synthetic carriers a walk produces are copied
+ * into the file's own arena and merged into its result. */
+
+/* One file's inputs to an engine walk. */
+typedef struct {
+    CBMLanguage lang;
+    CBMFileResult *result;
+    const char *source;
+    int source_len;
+    const char *rel_path; /* NULL on the cbm_pxc_run_one route */
+    const char *module_qn;
+    const char **imp_keys;
+    const char **imp_vals;
+    int imp_count;
+    const CBMPHPImportBindings *php_bindings;
+    /* The dispatch's def universe, for a walk that selects its own defs. */
+    const CBMModuleDefIndex *module_def_index;
+    CBMLSPDef *all_defs;
+    int all_def_count;
+    /* The pipeline context (CBMCrossLspRegistries.ctx; NULL on the
+     * cbm_pxc_run_one route): a walk reads the calling file's own identities
+     * through cbm_pxc_file_scope(f->ctx, ...). */
+    const cbm_pipeline_ctx_t *ctx;
+    const cbm_pxc_packages_t *packages; /* CBMCrossLspRegistries.packages */
+} pxc_file_t;
+
+/* One walk: where it resolves (`reg`, the per-file overlay chained to the
+ * shared registry or the lazily built shared registry itself, and `shared`;
+ * or the def list `defs` of a per-file registry build) and where it writes
+ * (the scratch arena, the resolved calls and the synthetic call carriers,
+ * all copied into the result afterwards). */
+typedef struct {
+    CBMTypeRegistry *reg;
+    CBMTypeRegistry *shared;
+    CBMLSPDef *defs;
+    int def_count;
+    CBMArena *scratch;
+    CBMResolvedCallArray *out;
+    CBMCallArray *synthetic;
+} pxc_walk_t;
+
+/* A walk returns false when its proof failed (configured test-definition
+ * owners): the file then gets nothing from it, and no fallback. */
+typedef bool (*pxc_walk_fn)(const pxc_file_t *f, pxc_walk_t *w);
+
+enum { PXC_ENGINE_LANGS = 3 };
+
+/* Where a file's fields come from. */
+typedef enum {
+    PXC_FIELDS_NONE = 0,
+    /* "Field" definitions (parent_class = the owner QN, name, return_type =
+     * the raw type text). extract_defs.c emits one flat CBMDefinition per
+     * struct field; pxc_build_lsp_def drops them (pxc_map_label excludes
+     * "Field"), so without the fold every struct registers with zero fields:
+     * Go field-chain calls (h.svc.Handle) can never resolve, and a C member
+     * access on a struct from another file (every header) has no owner to
+     * bind. Fields are always declared in the same file as their struct. */
+    PXC_FIELDS_DEFS,
+    /* The file's annotated instance fields (CBMFileResult.field_types,
+     * #1277), each annotation reduced to the one type it names
+     * (pxc_py_annotation_type_name) and resolved through the same registry,
+     * import map, weak-strategy and type-like vetoes as the file's base
+     * classes (pxc_resolve_base_qn): a field whose type is not a
+     * confidently-known project type is left out rather than guessed. Needs
+     * the pipeline registry (none on the surface-probe path). */
+    PXC_FIELDS_ANNOTATIONS,
+} pxc_field_source_t;
+
+struct pxc_engine {
+    const char *name; /* the registry-build log name */
+    CBMLanguage langs[PXC_ENGINE_LANGS];
+    int lang_count;
+    /* The shared registry over all defs: built once per run, finalized and
+     * sealed before any walk reads it (NULL: the engine has none). */
+    CBMTypeRegistry *(*build_registry)(CBMArena *arena, CBMLSPDef *defs, int def_count);
+    /* build_registry is not built with the others: the parallel driver builds
+     * it on the first file that needs it (rust_shared_get), and a walk then
+     * reads it directly, with no per-file overlay. */
+    bool registry_lazy;
+    pxc_walk_fn run_with_registry; /* NULL: no walk against a registry */
+    pxc_walk_fn run_one;           /* NULL: no per-file walk */
+    /* The per-file def list is the whole project's, never the module filter's:
+     * a `crate_a::foo` path names a module in neither own module nor imports
+     * (the filter starved cross-crate resolution, #56). */
+    bool unfiltered_defs;
+    /* The engine reads declared-type identities (type_scope.h): the collector
+     * attaches them to the language's defs and the per-file selection follows
+     * them. The language has a cbm_type_scope_lang row. */
+    bool wants_identities;
+    /* The step's import map is built from the file's own import rows over the
+     * run's package table (pxc_scope_imports_from_rows), not from IMPORTS
+     * edges: for languages whose import names a package member, a package
+     * spanning several directories, and whose edges name a file of the
+     * package. With scope_own_package, the other modules of the file's own
+     * package are open imports as well. */
+    bool scope_imports_from_rows;
+    bool scope_own_package;
+    /* The fold of a file's fields into their owner type's field_defs
+     * ("name:type|..."), the text the registrars read (pxc_fold_fields). */
+    pxc_field_source_t field_source;
+    const char *field_owner_label; /* the owners' label */
+    /* Only the last owner definition of a QN takes the fields (Python: a
+     * class defined twice in one file); else every one of that QN does. */
+    bool field_owner_last;
+    /* The row's languages whose files fold (0: every one of them). */
+    CBMLanguage field_langs[PXC_ENGINE_LANGS];
+    int field_lang_count;
+};
+
+/* ── Go ── */
+
+static bool pxc_go_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    /* Tier 3 (metadata-driven): pure lookup over the Tier-1 lsp_unresolved
+     * entries -- no parse, no AST walk -- then the AST walk against the
+     * overlay (chained to the sealed base). */
+    cbm_go_fast_resolve_qualified_calls(f->result, w->shared, f->imp_keys, f->imp_vals,
+                                        f->imp_count);
+    cbm_run_go_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn,
+                                       f->rel_path, w->reg, f->imp_keys, f->imp_vals, f->imp_count,
+                                       f->result->cached_tree, w->out);
+    return true;
+}
+
+static bool pxc_go_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
+    cbm_run_go_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, f->rel_path, w->defs,
+                         w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
+                         f->result->cached_tree, w->out);
+    return true;
+}
+
+/* ── Python ── */
+
+static bool pxc_py_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    CBMLSPStatus status = cbm_run_py_lsp_cross_with_registry_status(
+        w->scratch, f->source, f->source_len, f->module_qn, w->reg, f->imp_keys, f->imp_vals,
+        f->imp_count, f->result->cached_tree, w->out, w->synthetic);
+    if (status != CBM_LSP_COMPLETE)
+        cbm_py_lsp_record_failure(f->result, status);
+    return true;
+}
+
+static bool pxc_py_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
+    CBMLSPStatus status = cbm_run_py_lsp_cross_status(
+        w->scratch, f->source, f->source_len, f->module_qn, w->defs, w->def_count, f->imp_keys,
+        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, w->synthetic);
+    if (status != CBM_LSP_COMPLETE)
+        cbm_py_lsp_record_failure(f->result, status);
+    return true;
+}
+
+/* ── C, C++, CUDA ── */
+
+static bool pxc_c_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    bool cpp_mode = (f->lang != CBM_LANG_C);
+    if (f->result->has_test_definition_owners) {
+        if (!cbm_run_c_lsp_cross_with_registry_with_test_owners(
+                w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, f->imp_keys,
+                f->imp_vals, f->imp_count, f->result->cached_tree, w->out, CBM_SOURCE_ORIGIN_RAW,
+                f->result, f->result->cpp_test_macro_names)) {
+            cbm_pipeline_test_owner_error(f->result);
+            return false; /* no append and no fallback on an invalid proof */
+        }
+        return true;
+    }
+    CBMLSPStatus status = cbm_run_c_lsp_cross_with_registry_status(
+        w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, f->imp_keys,
+        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, f->result->cpp_test_macro_names);
+    if (status != CBM_LSP_COMPLETE)
+        cbm_c_lsp_record_failure(f->result, status);
+    return true;
+}
+
+static bool pxc_c_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
+    bool cpp_mode = (f->lang != CBM_LANG_C);
+    /* C/C++ cross LSP takes include_paths/include_ns_qns instead of
+     * imports — the existing pipeline doesn't carry C-style include
+     * resolution as a separate map, so pass NULL/0 and let the LSP
+     * fall back to its own #include scan. */
+    if (f->result->has_test_definition_owners) {
+        if (!cbm_run_c_lsp_cross_with_test_owners(
+                w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->defs, w->def_count,
+                NULL, NULL, 0, f->result->cached_tree, w->out, CBM_SOURCE_ORIGIN_RAW, f->result,
+                f->result->cpp_test_macro_names)) {
+            cbm_pipeline_test_owner_error(f->result);
+            return false; /* out may be partial: never append it */
+        }
+        return true;
+    }
+    CBMLSPStatus status = cbm_run_c_lsp_cross_status(
+        w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->defs, w->def_count, NULL,
+        NULL, 0, f->result->cached_tree, w->out, f->result->cpp_test_macro_names);
+    if (status != CBM_LSP_COMPLETE)
+        cbm_c_lsp_record_failure(f->result, status);
+    return true;
+}
+
+/* ── C# ── */
+
+static bool pxc_cs_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    cbm_run_cs_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn, w->reg,
+                                       f->imp_vals, f->imp_count, f->result->cached_tree, w->out);
+    return true;
+}
+
+/* ── TypeScript, JavaScript, TSX ── */
+
+static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    bool js;
+    bool jsx;
+    bool dts;
+    cbm_pxc_ts_modes(f->lang, f->rel_path, &js, &jsx, &dts);
+    /* The walk registers the file's own and imported modules' defs into the
+     * overlay: the module filter's selection, or every def when it fails. */
+    CBMLSPDef *ts_defs = f->all_defs;
+    int ts_def_count = f->all_def_count;
+    CBMLSPDef *ts_filtered = NULL;
+    if (f->module_def_index) {
+        int fc = 0;
+        bool filter_succeeded = false;
+        ts_filtered = cbm_pxc_filter_defs_for_file(
+            f->module_def_index, f->all_defs, f->lang, f->result->namespace_name, f->module_qn,
+            f->imp_vals, f->imp_count, &fc, &filter_succeeded);
+        if (filter_succeeded) {
+            ts_defs = ts_filtered;
+            ts_def_count = fc;
+        }
+    }
+    cbm_run_ts_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn, js, jsx,
+                                       dts, w->reg, ts_defs, ts_def_count, f->imp_keys, f->imp_vals,
+                                       f->imp_count, f->result->cached_tree, w->out);
+    free(ts_filtered);
+    return true;
+}
+
+static bool pxc_ts_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
+    bool js;
+    bool jsx;
+    bool dts;
+    cbm_pxc_ts_modes(f->lang, f->rel_path, &js, &jsx, &dts);
+    cbm_run_ts_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, js, jsx, dts, w->defs,
+                         w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
+                         f->result->cached_tree, w->out);
+    return true;
+}
+
+/* ── Java ── */
+
+/* The calling file's verified import identities (cbm_type_scope_file_imports)
+ * in the JVM registries' QN form (pxc_jvm_identity), in `scratch`: an import
+ * the step could not verify is not among them. Their count. */
+static int pxc_jvm_file_imports(const pxc_file_t *f, CBMArena *scratch, const char ***out_locals,
+                                const char ***out_qns) {
+    *out_locals = NULL;
+    *out_qns = NULL;
+    cbm_type_scope_file_t *fs =
+        cbm_pxc_file_scope(f->ctx, f->lang, f->result, f->module_qn, f->imp_keys, f->imp_vals,
+                           f->imp_count, f->packages, scratch);
+    const char *const *locals = NULL;
+    const char *const *qns = NULL;
+    int n = cbm_type_scope_file_imports(fs, &locals, &qns);
+    const char **out_l =
+        n > 0 ? (const char **)cbm_arena_alloc(scratch, (size_t)n * sizeof(char *)) : NULL;
+    const char **out_q =
+        n > 0 ? (const char **)cbm_arena_alloc(scratch, (size_t)n * sizeof(char *)) : NULL;
+    const char *own_ns = f->result->namespace_name;
+    if ((!own_ns || !own_ns[0]) && f->rel_path) {
+        own_ns = pxc_infer_jvm_namespace(scratch, f->rel_path, f->lang);
+    }
+    int kept = 0;
+    for (int i = 0; out_l && out_q && i < n; i++) {
+        const char *qn =
+            pxc_jvm_identity(scratch, qns[i], strlen(qns[i]), f->module_qn, own_ns, f->packages);
+        if (qn) {
+            out_l[kept] = cbm_arena_strdup(scratch, locals[i]);
+            out_q[kept] = qn;
+            kept++;
+        }
+    }
+    cbm_type_scope_file_end(fs); /* NULL-safe; the copies live in scratch */
+    *out_locals = out_l;
+    *out_qns = out_q;
+    return kept;
+}
+
+/* An invocation row at an exact call span: its key
+ * "<caller>\x1f<start>:<end>", or NULL. */
+static const char *pxc_java_call_site(CBMArena *a, const CBMResolvedCall *rc) {
+    if (rc->kind != CBM_RESOLVED_INVOCATION || !rc->caller_qn ||
+        rc->site_end_byte <= rc->site_start_byte) {
+        return NULL;
+    }
+    return cbm_arena_sprintf(a, "%s\x1f%u:%u", rc->caller_qn, (unsigned)rc->site_start_byte,
+                             (unsigned)rc->site_end_byte);
+}
+
+/* The class a constructor row names: the class itself for
+ * `lsp_constructor_synth`, the constructor's owner for `lsp_constructor`
+ * (`<class>.<leaf>`). Length in *len; NULL for any other row. */
+static const char *pxc_java_ctor_class(const CBMResolvedCall *rc, size_t *len) {
+    if (!rc->strategy || !rc->callee_qn || strncmp(rc->strategy, "lsp_constructor", 15) != 0) {
+        return NULL;
+    }
+    *len = strlen(rc->callee_qn);
+    if (strcmp(rc->strategy, "lsp_constructor") == 0) {
+        const char *dot = strrchr(rc->callee_qn, '.');
+        if (!dot) {
+            return NULL;
+        }
+        *len = (size_t)(dot - rc->callee_qn);
+    }
+    return rc->callee_qn;
+}
+
+/* The per-file row at a call the cross run answered with `cross` is dropped,
+ * except at a constructor call whose per-file row names another class: there
+ * both rows stay and the call join hands the call to the name chain, as on the
+ * base (the class node; `java_typed_calls` pins it for an own-package class
+ * that shares its name with a java.lang type). */
+static bool pxc_java_superseded(const CBMResolvedCall *cross, const CBMResolvedCall *prior) {
+    size_t cross_len = 0;
+    const char *cross_class = pxc_java_ctor_class(cross, &cross_len);
+    if (!cross_class) {
+        return true;
+    }
+    size_t prior_len = 0;
+    const char *prior_class = pxc_java_ctor_class(prior, &prior_len);
+    return prior_class && prior_len == cross_len &&
+           strncmp(prior_class, cross_class, cross_len) == 0;
+}
+
+/* One answer per call. The per-file run (extraction) and the cross run both
+ * resolve the file's calls, the per-file one without the other files' types:
+ * it types an imported class as its unregistered canonical name, and its
+ * sole-implementer scan sees the JDK seed (`HashSet.isEmpty` for a `Set`
+ * receiver, where the cross run says `Set.isEmpty`); at `new X()` of an
+ * imported class it names the class where the cross run names the declared
+ * constructor. Where the two name different targets at one call, the call
+ * join reads the call as ambiguous and hands it to the name chain. So where
+ * the cross run answers a call (same caller and exact call span, at or above
+ * the confidence floor), the per-file run's row for that call is dropped
+ * (pxc_java_superseded); a cross constructor row without a class answer is
+ * dropped first (pxc_java_drop_unresolved_ctors). One hash per file. */
+/* A constructor row of the cross run whose class is a bare name: the cross
+ * run has no answer for the type (an import whose class the declared-type
+ * step could not verify, or a QN two types share). It is no answer, so it is
+ * dropped and the per-file run's row for the call stands alone, as on the
+ * base; kept, it would make the call ambiguous and hand it to the name chain. */
+static void pxc_java_drop_unresolved_ctors(CBMResolvedCallArray *out) {
+    int kept = 0;
+    for (int i = 0; i < out->count; i++) {
+        size_t len = 0;
+        const char *cls = pxc_java_ctor_class(&out->items[i], &len);
+        if (cls && !memchr(cls, '.', len)) {
+            continue;
+        }
+        out->items[kept++] = out->items[i];
+    }
+    out->count = kept;
+}
+
+static void pxc_java_one_answer_per_call(const pxc_file_t *f, pxc_walk_t *w) {
+    CBMResolvedCallArray *prior = &f->result->resolved_calls;
+    if (w->out) {
+        pxc_java_drop_unresolved_ctors(w->out);
+    }
+    const CBMResolvedCallArray *out = w->out;
+    if (!out || out->count == 0 || prior->count == 0) {
+        return;
+    }
+    CBMHashTable *answered = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, (uint32_t)(out->count + 1));
+    if (!answered) {
+        return;
+    }
+    for (int i = 0; i < out->count; i++) {
+        const CBMResolvedCall *rc = &out->items[i];
+        const char *key =
+            rc->confidence >= CBM_LSP_CONFIDENCE_FLOOR ? pxc_java_call_site(w->scratch, rc) : NULL;
+        if (key) {
+            cbm_ht_set(answered, key, (void *)rc);
+        }
+    }
+    int kept = 0;
+    for (int i = 0; i < prior->count; i++) {
+        const CBMResolvedCall *rc = &prior->items[i];
+        const char *key = pxc_java_call_site(w->scratch, rc);
+        const CBMResolvedCall *cross = key ? cbm_ht_get(answered, key) : NULL;
+        if (cross && pxc_java_superseded(cross, rc)) {
+            continue;
+        }
+        prior->items[kept++] = *rc;
+    }
+    prior->count = kept;
+    cbm_ht_free(answered);
+}
+
+static bool pxc_package_jvm_declared(const void *ud, const char *package, size_t len);
+
+static bool pxc_java_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    /* Java builds its own-module overlay on top of the one it is handed; both
+     * live in scratch. It is handed the calling file's verified imports. */
+    const char **locals = NULL;
+    const char **qns = NULL;
+    int n = pxc_jvm_file_imports(f, w->scratch, &locals, &qns);
+    /* The registry judges a receiver's package; the Scala packages it does
+     * not hold come from the run's package table. */
+    CBMJavaProjectPackages packages = {.ud = f->packages, .jvm_declared = pxc_package_jvm_declared};
+    cbm_run_java_lsp_cross_with_registry(
+        w->scratch, f->result, f->source, f->source_len, f->module_qn, w->reg, locals, qns, n,
+        f->result->cached_tree, f->packages ? &packages : NULL, w->out);
+    pxc_java_one_answer_per_call(f, w);
+    return true;
+}
+
+/* Whether some project file declares `package` (len bytes) or a package
+ * below it: the package table's answer for a Java cross run without a shared
+ * registry (CBMJavaProjectPackages), which is how the shared registry judges
+ * a receiver's package. Two binary searches. */
+static bool pxc_package_declared(const void *ud, const char *package, size_t len) {
+    const cbm_pxc_packages_t *t = (const cbm_pxc_packages_t *)ud;
+    if (!t || !package || len == 0 || len + 1 >= CBM_SZ_1K) {
+        return false;
+    }
+    if (cbm_pxc_package_modules(t, package, len, NULL) > 0) {
+        return true;
+    }
+    char below[CBM_SZ_1K]; /* "<package>.": the first package under it */
+    memcpy(below, package, len);
+    below[len] = '.';
+    int lo = 0;
+    int hi = t->count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        PXC_PKG_WORK(1);
+        if (strncmp(t->by_package[mid].package, below, len + 1) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < t->count && strncmp(t->by_package[lo].package, below, len + 1) == 0;
+}
+
+/* CBMJavaProjectPackages.jvm_declared over the run's package table: a Scala
+ * file declares `package` (len bytes) or a package below it. One binary
+ * search, then the entries that start with `package`. */
+static bool pxc_package_jvm_declared(const void *ud, const char *package, size_t len) {
+    const cbm_pxc_packages_t *t = (const cbm_pxc_packages_t *)ud;
+    if (!t || !package || len == 0 || t->scala_package_count == 0) {
+        return false;
+    }
+    int lo = 0;
+    int hi = t->scala_package_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        PXC_PKG_WORK(1);
+        if (pxc_cmp_n(t->scala_packages[mid], package, len) < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    for (int i = lo; i < t->scala_package_count; i++) {
+        const char *s = t->scala_packages[i];
+        if (strncmp(s, package, len) != 0) {
+            break;
+        }
+        if (s[len] == '\0' || s[len] == '.') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* CBMJavaProjectPackages.indexed over the run's package table: its type
+ * index holds every project type of the run's graph by (package, name). */
+static bool pxc_package_indexed(const void *ud, const char *package, size_t len, const char *name,
+                                size_t name_len) {
+    const cbm_pxc_packages_t *t = (const cbm_pxc_packages_t *)ud;
+    char simple[CBM_SZ_256];
+    if (!t || !package || !name || name_len == 0 || name_len >= sizeof(simple)) {
+        return false;
+    }
+    memcpy(simple, name, name_len);
+    simple[name_len] = '\0';
+    int first = 0;
+    return pxc_package_type_modules(t, package, len, simple, &first) > 0;
+}
+
+static bool pxc_java_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
+    const char **locals = NULL;
+    const char **qns = NULL;
+    int n = pxc_jvm_file_imports(f, w->scratch, &locals, &qns);
+    /* No shared registry here (an incremental closure of a few files): the
+     * engine judges a library receiver by the run's package table. */
+    CBMJavaProjectPackages packages = {.declared = pxc_package_declared,
+                                       .ud = f->packages,
+                                       .indexed = pxc_package_indexed,
+                                       .jvm_declared = pxc_package_jvm_declared};
+    cbm_run_java_lsp_cross_packages(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
+                                    w->def_count, locals, qns, n, f->result->cached_tree,
+                                    f->packages ? &packages : NULL, f->result, w->out);
+    pxc_java_one_answer_per_call(f, w);
+    return true;
+}
+
+/* ── PHP ── */
+
+static bool pxc_php_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
+    cbm_run_php_lsp_cross_with_bindings(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
+                                        w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
+                                        f->result->cached_tree, w->out, f->php_bindings);
+    return true;
+}
+
+/* ── Kotlin ── */
+
+static bool pxc_kotlin_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
+    cbm_run_kotlin_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
+                             w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
+                             f->result->cached_tree, w->out);
+    return true;
+}
+
+/* ── Rust ── */
+
+static bool pxc_rust_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    cbm_run_rust_lsp_cross_with_registry(
+        w->scratch, f->source, f->source_len, f->module_qn, w->reg, f->imp_keys, f->imp_vals,
+        f->imp_count, f->result->cached_tree, cbm_pxc_get_rust_manifest(), w->out, w->synthetic);
+    return true;
+}
+
+static bool pxc_rust_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
+    /* The Rust resolver wants CBMRustLSPDef (rust_lsp.h), not the
+     * pipeline's CBMLSPDef — the structs share their first 9 fields
+     * but diverge after, so convert into the scratch arena. The
+     * workspace manifest (set once by the sequential driver) lets
+     * `crate_a::foo` route across the crate boundary (#56). */
+    int rust_def_count = 0;
+    CBMRustLSPDef *rdefs = pxc_lspdefs_to_rust(w->scratch, w->defs, w->def_count, &rust_def_count);
+    cbm_run_rust_lsp_cross_with_manifest(w->scratch, f->source, f->source_len, f->module_qn, rdefs,
+                                         rust_def_count, f->imp_keys, f->imp_vals, f->imp_count,
+                                         f->result->cached_tree, g_pxc_rust_manifest, w->out,
+                                         w->synthetic);
+    return true;
+}
+
+/* ── Ruby ── */
+
+/* The shared Ruby registry is a CBMRubyCrossRegistry (method registry plus a
+ * hashed class table); its CBMTypeRegistry is the first member, so that is
+ * what the engine slot holds and the walk converts it back. Sealed and
+ * read-only: nothing is built per file, so the overlay the dispatcher chains
+ * to it goes unused. */
+static CBMTypeRegistry *pxc_ruby_build_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
+    CBMRubyCrossRegistry *r = cbm_ruby_build_cross_registry(arena, defs, def_count);
+    return r ? &r->reg : NULL;
+}
+
+static bool pxc_ruby_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    _Static_assert(offsetof(CBMRubyCrossRegistry, reg) == 0, "engine slot is the registry");
+    cbm_run_ruby_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn,
+                                         (const CBMRubyCrossRegistry *)w->shared, f->imp_keys,
+                                         f->imp_vals, f->imp_count, f->result->cached_tree, w->out);
+    return true;
+}
+
+static bool pxc_ruby_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
+    cbm_run_ruby_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
+                           w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
+                           f->result->cached_tree, w->out);
+    return true;
+}
+
+/* The rows, in the order their shared registries are built. A row's index is
+ * its slot in CBMCrossLspRegistries. */
+static const pxc_engine_t pxc_engines[] = {
+    {.name = "go",
+     .langs = {CBM_LANG_GO},
+     .lang_count = 1,
+     .build_registry = cbm_go_build_cross_registry,
+     .run_with_registry = pxc_go_run_registry,
+     .run_one = pxc_go_run_defs,
+     .wants_identities = true,
+     .field_source = PXC_FIELDS_DEFS,
+     .field_owner_label = "Struct"},
+    {.name = "python",
+     .langs = {CBM_LANG_PYTHON},
+     .lang_count = 1,
+     .build_registry = cbm_py_build_cross_registry,
+     .run_with_registry = pxc_py_run_registry,
+     .run_one = pxc_py_run_defs,
+     .wants_identities = true,
+     .field_source = PXC_FIELDS_ANNOTATIONS,
+     .field_owner_label = "Class",
+     .field_owner_last = true},
+    /* A C struct or union is a "Class". C and C++ files fold their fields
+     * (a `.h` file is classified C++, and that is where C declares the
+     * structs its `.c` files access); CUDA files fold none. */
+    {.name = "c",
+     .langs = {CBM_LANG_C, CBM_LANG_CPP, CBM_LANG_CUDA},
+     .lang_count = 3,
+     .build_registry = cbm_c_build_cross_registry,
+     .run_with_registry = pxc_c_run_registry,
+     .run_one = pxc_c_run_defs,
+     .field_source = PXC_FIELDS_DEFS,
+     .field_owner_label = "Class",
+     .field_langs = {CBM_LANG_C, CBM_LANG_CPP},
+     .field_lang_count = 2},
+    /* C# has no per-file walk: without its shared registry a C# file gets no
+     * cross-file resolution. */
+    {.name = "cs",
+     .langs = {CBM_LANG_CSHARP},
+     .lang_count = 1,
+     .build_registry = cbm_cs_build_cross_registry,
+     .run_with_registry = pxc_cs_run_registry},
+    {.name = "ts",
+     .langs = {CBM_LANG_JAVASCRIPT, CBM_LANG_TYPESCRIPT, CBM_LANG_TSX},
+     .lang_count = 3,
+     .build_registry = cbm_ts_build_cross_registry,
+     .run_with_registry = pxc_ts_run_registry,
+     .run_one = pxc_ts_run_defs},
+    /* The JVM def universe, Kotlin defs included. Its imports name members of
+     * packages that span directories, and its IMPORTS edges name a file of
+     * the package: the step's import map comes from the import rows. */
+    {.name = "java",
+     .langs = {CBM_LANG_JAVA},
+     .lang_count = 1,
+     .build_registry = cbm_java_build_cross_registry,
+     .run_with_registry = pxc_java_run_registry,
+     .run_one = pxc_java_run_defs,
+     .wants_identities = true,
+     .scope_imports_from_rows = true,
+     .scope_own_package = true,
+     .field_source = PXC_FIELDS_DEFS,
+     .field_owner_label = "Class"},
+    /* Ruby constants live in one global namespace and Rails/Zeitwerk autoloads
+     * them without require statements, so an own+imports filter would starve
+     * almost all cross-file resolution: the walk always sees the whole project. */
+    {.name = "ruby",
+     .langs = {CBM_LANG_RUBY},
+     .lang_count = 1,
+     .build_registry = pxc_ruby_build_registry,
+     .run_with_registry = pxc_ruby_run_registry,
+     .run_one = pxc_ruby_run_defs,
+     .unfiltered_defs = true},
+    {.name = "php", .langs = {CBM_LANG_PHP}, .lang_count = 1, .run_one = pxc_php_run_defs},
+    {.name = "kotlin", .langs = {CBM_LANG_KOTLIN}, .lang_count = 1, .run_one = pxc_kotlin_run_defs},
+    {.name = "rust",
+     .langs = {CBM_LANG_RUST},
+     .lang_count = 1,
+     .build_registry = cbm_rust_build_cross_registry,
+     .registry_lazy = true,
+     .run_with_registry = pxc_rust_run_registry,
+     .run_one = pxc_rust_run_defs,
+     .unfiltered_defs = true},
+};
+
+enum { PXC_ENGINE_COUNT = (int)(sizeof(pxc_engines) / sizeof(pxc_engines[0])) };
+/* Both are anonymous enums of their own: compared as ints (gcc -Wenum-compare). */
+_Static_assert((int)PXC_ENGINE_COUNT <= (int)CBM_PXC_MAX_ENGINES, "raise CBM_PXC_MAX_ENGINES");
+
+int cbm_pxc_engine_count(void) {
+    return PXC_ENGINE_COUNT;
+}
+
+const char *cbm_pxc_engine_name(int engine) {
+    return engine >= 0 && engine < PXC_ENGINE_COUNT ? pxc_engines[engine].name : NULL;
+}
+
+int cbm_pxc_engine_of_lang(CBMLanguage lang) {
+    for (int e = 0; e < PXC_ENGINE_COUNT; e++) {
+        for (int l = 0; l < pxc_engines[e].lang_count; l++) {
+            if (pxc_engines[e].langs[l] == lang) {
+                return e;
+            }
+        }
+    }
+    return -1;
+}
+
+static const pxc_engine_t *pxc_engine_for(CBMLanguage lang) {
+    int e = cbm_pxc_engine_of_lang(lang);
+    return e >= 0 ? &pxc_engines[e] : NULL;
+}
+
+bool cbm_pxc_wants_identities(CBMLanguage lang) {
+    const pxc_engine_t *e = pxc_engine_for(lang);
+    return e && e->wants_identities;
+}
+
+static bool pxc_scope_rows(CBMLanguage lang, bool *own_package) {
+    const pxc_engine_t *e = pxc_engine_for(lang);
+    if (own_package) {
+        *own_package = e && e->scope_own_package;
+    }
+    return e && e->scope_imports_from_rows;
+}
+
+bool cbm_pxc_has_cross_lsp(CBMLanguage lang) {
+    return pxc_engine_for(lang) != NULL;
+}
+
+bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs, int def_count,
+                                   CBMCrossLspRegistries *out) {
+    if (!out || engine < 0 || engine >= PXC_ENGINE_COUNT) {
+        return false;
+    }
+    const pxc_engine_t *e = &pxc_engines[engine];
+    if (!e->build_registry || e->registry_lazy) {
+        return false;
+    }
+    out->by_engine[engine] = e->build_registry(arena, defs, def_count);
+    return true;
+}
+
+void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_count,
+                                    CBMCrossLspRegistries *out) {
+    for (int e = 0; e < PXC_ENGINE_COUNT; e++) {
+        (void)cbm_pxc_build_engine_registry(e, arena, defs, def_count, out);
+    }
+}
+
+CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang) {
+    int e = r ? cbm_pxc_engine_of_lang(lang) : -1;
+    return e >= 0 ? r->by_engine[e] : NULL;
+}
+
+cbm_type_scope_file_t *cbm_pxc_file_scope(const cbm_pipeline_ctx_t *ctx, CBMLanguage lang,
+                                          const CBMFileResult *result, const char *module_qn,
+                                          const char **imp_keys, const char **imp_vals,
+                                          int imp_count, const cbm_pxc_packages_t *packages,
+                                          CBMArena *scratch) {
+    if (!cbm_pxc_wants_identities(lang)) {
+        return NULL;
+    }
+    return pxc_file_scope_begin(ctx, cbm_type_scope_lang(lang), result, module_qn, imp_keys,
+                                imp_vals, imp_count, packages, scratch);
+}
+
+/* ── The field fold ── */
+
+/* One field of the file, in source order. */
+typedef struct {
+    const char *owner; /* the owner type's QN */
+    const char *name;
+    const char *type; /* the raw text (DEFS) or a resolved QN (ANNOTATIONS) */
+    int next;         /* 1-based index of the owner's next field; 0 = its last */
+} pxc_field_item_t;
+
+static bool pxc_engine_folds(const pxc_engine_t *e, CBMLanguage lang) {
+    if (!e || e->field_source == PXC_FIELDS_NONE || !e->field_owner_label) {
+        return false;
+    }
+    bool listed = e->field_lang_count == 0;
+    for (int i = 0; i < e->field_lang_count; i++) {
+        listed = listed || e->field_langs[i] == lang;
+    }
+    return listed;
+}
+
+/* The fields of one file, whose owner is one of the file's owner definitions,
+ * in source order; their count. */
+static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_engine_t *e,
+                           const CBMHashTable *owners, const pxc_base_scope_t *bs,
+                           const char *module_qn, pxc_field_item_t *items) {
+    int n = 0;
+    if (e->field_source == PXC_FIELDS_DEFS) {
+        for (int di = 0; di < fr->defs.count; di++) {
+            const CBMDefinition *fd = &fr->defs.items[di];
+            if (!fd->label || !fd->parent_class || !fd->name || !fd->name[0] || !fd->return_type ||
+                !fd->return_type[0] || strcmp(fd->label, "Field") != 0 ||
+                !cbm_ht_get(owners, fd->parent_class)) {
+                continue;
+            }
+            items[n++] = (pxc_field_item_t){fd->parent_class, fd->name, fd->return_type, 0};
+        }
+        return n;
+    }
+    for (int f = 0; f < fr->field_types.count; f++) {
+        const CBMFieldType *ft = &fr->field_types.items[f];
+        if (!ft->class_qn || !cbm_ht_get(owners, ft->class_qn)) {
+            continue;
+        }
+        const char *name = pxc_py_annotation_type_name(arena, ft->type_text);
+        const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
+        if (qn && ft->field_name && ft->field_name[0]) {
+            items[n++] = (pxc_field_item_t){ft->class_qn, ft->field_name, qn, 0};
+        }
+    }
+    return n;
+}
+
+/* Fold the file's fields into their owner definitions' field_defs as
+ * "name:type|name:type", each owner's fields in source order. One hash of the
+ * file's owner definitions, one pass over its fields, one chain per owner:
+ * linear in the file. An owner without fields keeps its field_defs. */
+static void pxc_fold_fields(CBMArena *arena, const CBMFileResult *fr, CBMLSPDef *defs, int start,
+                            int end, CBMLanguage lang, const pxc_base_scope_t *bs,
+                            const char *module_qn) {
+    const pxc_engine_t *e = pxc_engine_for(lang);
+    if (!arena || !fr || !defs || start >= end || !pxc_engine_folds(e, lang)) {
+        return;
+    }
+    bool annotations = e->field_source == PXC_FIELDS_ANNOTATIONS;
+    int cap = annotations ? fr->field_types.count : fr->defs.count;
+    if (cap <= 0 || (annotations && (!bs || !bs->reg))) {
+        return;
+    }
+    /* owner QN -> 1-based index of its owner definition (the last one with
+     * field_owner_last; any one otherwise, each is matched below by QN) */
+    CBMHashTable *owners = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, (uint32_t)(end - start + 1));
+    CBMHashTable *chains = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 32);
+    pxc_field_item_t *items = cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)cap * sizeof(*items));
+    if (!owners || !chains || !items) {
+        cbm_ht_free(owners); /* NULL-safe */
+        cbm_ht_free(chains);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, items);
+        return;
+    }
+    for (int si = start; si < end; si++) {
+        if (defs[si].label && defs[si].qualified_name &&
+            strcmp(defs[si].label, e->field_owner_label) == 0) {
+            cbm_ht_set(owners, defs[si].qualified_name, (void *)(intptr_t)(si + 1));
+        }
+    }
+    int n = pxc_field_items(arena, fr, e, owners, bs, module_qn, items);
+    /* Chain each owner's fields in source order (prepend, walking back). */
+    for (int i = n - 1; i >= 0; i--) {
+        items[i].next =
+            (int)(intptr_t)cbm_ht_set(chains, items[i].owner, (void *)(intptr_t)(i + 1));
+    }
+    for (int si = start; si < end; si++) {
+        CBMLSPDef *dst = &defs[si];
+        if (!dst->label || !dst->qualified_name || strcmp(dst->label, e->field_owner_label) != 0 ||
+            (e->field_owner_last &&
+             (int)(intptr_t)cbm_ht_get(owners, dst->qualified_name) != si + 1)) {
+            continue;
+        }
+        int first = (int)(intptr_t)cbm_ht_get(chains, dst->qualified_name);
+        int count = 0;
+        size_t total = 0; /* "name:type" bytes; separators and NUL added below */
+        for (int link = first; link; link = items[link - 1].next) {
+            cbm_resolve_stats_add(CBM_RESOLVE_STAT_LOOKUP_PROBES, 1);
+            total += strlen(items[link - 1].name) + 1 + strlen(items[link - 1].type);
+            count++;
+        }
+        if (count == 0) {
+            continue;
+        }
+        /* count - 1 separators + NUL. */
+        char *buf = (char *)cbm_arena_alloc(arena, total + (size_t)(count - 1) + 1);
+        if (!buf) {
+            continue;
+        }
+        char *p = buf;
+        for (int link = first; link; link = items[link - 1].next) {
+            const pxc_field_item_t *it = &items[link - 1];
+            size_t len = strlen(it->name);
+            memcpy(p, it->name, len);
+            p += len;
+            *p++ = ':';
+            len = strlen(it->type);
+            memcpy(p, it->type, len);
+            p += len;
+            if (it->next) {
+                *p++ = '|';
+            }
+        }
+        *p = '\0';
+        dst->field_defs = buf;
+    }
+    cbm_ht_free(owners);
+    cbm_ht_free(chains);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, items);
+}
+
+/* One walk in its own scratch arena; its output joins the file's result
+ * unless the walk's proof failed. */
+static void pxc_walk_registry(const pxc_engine_t *e, const pxc_file_t *f, CBMTypeRegistry *shared,
+                              bool overlay) {
+    CBMArena scratch;
+    pxc_scratch_take(PXC_SCRATCH_DISPATCH, &scratch);
+    /* One lifecycle for every language (2026-09-13): the walk runs in a
+     * scratch arena against a per-file OVERLAY registry chained to the
+     * immutable shared base; whatever it registers or refines lands in
+     * the overlay and dies with the file; only the resolved calls it
+     * produces are copied into the result. Before this, Go/C/C#/Java/TS
+     * were handed the RESULT arena (and C/C#/TS the shared base to write
+     * into): the kernel proof measured that as 4.4 GB of resolve-time
+     * growth in retained results plus arena pointers stored into the
+     * shared registry -- a use-after-free class the moment the arena was
+     * not the result arena (ASan, lsp_resolution_probe). A lazily built
+     * shared registry (registry_lazy) is read directly. */
+    CBMTypeRegistry overlay_reg;
+    CBMTypeRegistry *reg = shared;
+    if (overlay) {
+        cbm_registry_init(&overlay_reg, &scratch);
+        overlay_reg.fallback = shared;
+        reg = &overlay_reg;
+    }
+    CBMResolvedCallArray out = {0};
+    CBMCallArray synthetic_calls = {0};
+    pxc_walk_t walk = {.reg = reg,
+                       .shared = shared,
+                       .scratch = &scratch,
+                       .out = &out,
+                       .synthetic = &synthetic_calls};
+    if (e->run_with_registry(f, &walk)) {
+        pxc_append_results(&f->result->arena, &f->result->resolved_calls, &out);
+        pxc_append_synthetic_calls(&f->result->arena, &f->result->calls, &synthetic_calls);
+    }
+    pxc_scratch_give(PXC_SCRATCH_DISPATCH, &scratch);
+}
+
+static void pxc_walk_defs(const pxc_engine_t *e, const pxc_file_t *f, CBMLSPDef *defs,
+                          int def_count) {
+    if (!e || !e->run_one) {
+        return;
+    }
+    CBMArena scratch;
+    pxc_scratch_take(PXC_SCRATCH_DISPATCH, &scratch);
+    CBMResolvedCallArray out;
+    memset(&out, 0, sizeof(out));
+    CBMCallArray synthetic_calls;
+    memset(&synthetic_calls, 0, sizeof(synthetic_calls));
+    pxc_walk_t walk = {.defs = defs,
+                       .def_count = def_count,
+                       .scratch = &scratch,
+                       .out = &out,
+                       .synthetic = &synthetic_calls};
+    if (e->run_one(f, &walk)) {
+        pxc_append_results(&f->result->arena, &f->result->resolved_calls, &out);
+        pxc_append_synthetic_calls(&f->result->arena, &f->result->calls, &synthetic_calls);
+    }
+    pxc_scratch_give(PXC_SCRATCH_DISPATCH, &scratch);
+}
+
 void cbm_pxc_run_one(CBMLanguage lang, CBMFileResult *r, const char *source, int source_len,
                      const char *module_qn, CBMLSPDef *defs, int def_count, const char **imp_names,
                      const char **imp_qns, int imp_count) {
@@ -2091,124 +4180,33 @@ void cbm_pxc_run_one_with_php_bindings(CBMLanguage lang, CBMFileResult *r, const
                                        CBMLSPDef *defs, int def_count, const char **imp_names,
                                        const char **imp_qns, int imp_count,
                                        const CBMPHPImportBindings *bindings) {
-    TSTree *tree = r->cached_tree; /* may be NULL — LSP re-parses then */
-
-    CBMArena scratch;
-    pxc_scratch_take(PXC_SCRATCH_DISPATCH, &scratch);
-    CBMResolvedCallArray out;
-    memset(&out, 0, sizeof(out));
-    CBMCallArray synthetic_calls;
-    memset(&synthetic_calls, 0, sizeof(synthetic_calls));
-
-    switch (lang) {
-    case CBM_LANG_GO:
-        cbm_run_go_lsp_cross(&scratch, source, source_len, module_qn, rel_path, defs, def_count,
-                             imp_names, imp_qns, imp_count, tree, &out);
-        break;
-    case CBM_LANG_C:
-    case CBM_LANG_CPP:
-    case CBM_LANG_CUDA: {
-        bool cpp_mode = (lang != CBM_LANG_C);
-        /* C/C++ cross LSP takes include_paths/include_ns_qns instead of
-         * imports — the existing pipeline doesn't carry C-style include
-         * resolution as a separate map, so pass NULL/0 and let the LSP
-         * fall back to its own #include scan. */
-        if (r->has_test_definition_owners) {
-            if (!cbm_run_c_lsp_cross_with_test_owners(&scratch, source, source_len, module_qn,
-                                                      cpp_mode, defs, def_count, NULL, NULL, 0,
-                                                      tree, &out, CBM_SOURCE_ORIGIN_RAW, r)) {
-                cbm_pipeline_test_owner_error(r);
-                pxc_scratch_give(PXC_SCRATCH_DISPATCH, &scratch);
-                return; /* out may be partial: never append it */
-            }
-        } else {
-            CBMLSPStatus status =
-                cbm_run_c_lsp_cross_status(&scratch, source, source_len, module_qn, cpp_mode, defs,
-                                           def_count, NULL, NULL, 0, tree, &out);
-            if (status != CBM_LSP_COMPLETE)
-                cbm_c_lsp_record_failure(r, status);
-        }
-        break;
-    }
-    case CBM_LANG_PYTHON: {
-        CBMLSPStatus status = cbm_run_py_lsp_cross_status(&scratch, source, source_len, module_qn,
-                                                          defs, def_count, imp_names, imp_qns,
-                                                          imp_count, tree, &out, &synthetic_calls);
-        if (status != CBM_LSP_COMPLETE)
-            cbm_py_lsp_record_failure(r, status);
-    } break;
-    case CBM_LANG_PHP:
-        cbm_run_php_lsp_cross_with_bindings(&scratch, source, source_len, module_qn, defs,
-                                            def_count, imp_names, imp_qns, imp_count, tree, &out,
-                                            bindings);
-        break;
-    case CBM_LANG_JAVA:
-        cbm_run_java_lsp_cross(&scratch, source, source_len, module_qn, defs, def_count, imp_names,
-                               imp_qns, imp_count, tree, &out);
-        break;
-    case CBM_LANG_KOTLIN:
-        cbm_run_kotlin_lsp_cross(&scratch, source, source_len, module_qn, defs, def_count,
-                                 imp_names, imp_qns, imp_count, tree, &out);
-        break;
-    case CBM_LANG_RUST: {
-        /* The Rust resolver wants CBMRustLSPDef (rust_lsp.h), not the
-         * pipeline's CBMLSPDef — the structs share their first 9 fields
-         * but diverge after, so convert into the scratch arena. The
-         * workspace manifest (set once by the sequential driver) lets
-         * `crate_a::foo` route across the crate boundary (#56). */
-        int rust_def_count = 0;
-        CBMRustLSPDef *rdefs = pxc_lspdefs_to_rust(&scratch, defs, def_count, &rust_def_count);
-        cbm_run_rust_lsp_cross_with_manifest(&scratch, source, source_len, module_qn, rdefs,
-                                             rust_def_count, imp_names, imp_qns, imp_count, tree,
-                                             g_pxc_rust_manifest, &out, &synthetic_calls);
-        break;
-    }
-    default:
-        break;
-    }
-
-    pxc_append_results(&r->arena, &r->resolved_calls, &out);
-    pxc_append_synthetic_calls(&r->arena, &r->calls, &synthetic_calls);
-    pxc_scratch_give(PXC_SCRATCH_DISPATCH, &scratch);
+    pxc_file_t f = {.lang = lang,
+                    .result = r,
+                    .source = source,
+                    .source_len = source_len,
+                    .rel_path = rel_path,
+                    .module_qn = module_qn,
+                    .imp_keys = imp_names,
+                    .imp_vals = imp_qns,
+                    .imp_count = imp_count,
+                    .php_bindings = bindings};
+    pxc_walk_defs(pxc_engine_for(lang), &f, defs, def_count);
 }
 
-/* Variant of cbm_pxc_run_one for TS/JS/JSX/TSX with explicit dialect
- * flags. Same scratch-arena lifecycle as cbm_pxc_run_one. */
-void cbm_pxc_run_one_ts(CBMFileResult *r, const char *source, int source_len, const char *module_qn,
-                        CBMLSPDef *defs, int def_count, const char **imp_names,
-                        const char **imp_qns, int imp_count, bool js_mode, bool jsx_mode,
-                        bool dts_mode) {
-    CBMArena scratch;
-    pxc_scratch_take(PXC_SCRATCH_DISPATCH, &scratch);
-    CBMResolvedCallArray out;
-    memset(&out, 0, sizeof(out));
-
-    cbm_run_ts_lsp_cross(&scratch, source, source_len, module_qn, js_mode, jsx_mode, dts_mode, defs,
-                         def_count, imp_names, imp_qns, imp_count, r->cached_tree, &out);
-
-    pxc_append_results(&r->arena, &r->resolved_calls, &out);
-    pxc_scratch_give(PXC_SCRATCH_DISPATCH, &scratch);
-}
-
-/* Parse the project's root Cargo.toml (if present) into `out_m`, using
- * `marena` for the manifest's owned strings. Returns true when a manifest
- * was parsed (a workspace root or any [package]/[dependencies]); false when
- * there is no readable Cargo.toml, leaving *out_m untouched. The resulting
- * manifest feeds cross-CRATE Rust resolution (#56): its [workspace].members
- * map lets `crate_a::foo` route to the member crate's def. */
 /* Per-file cross-LSP dispatch, shared by the PARALLEL resolve worker and the
- * SEQUENTIAL driver. One code path = one semantics: filter the global defs
- * down to the file's own+imported modules via the module-def index, resolve
- * through the shared prebuilt registry when the language has one (per-file
- * OVERLAY pattern — no registry build, no finalize), and only fall back to
- * the per-file registry build (with the FILTERED defs) for languages without
- * a shared-registry variant. Before this helper existed the sequential
- * driver fed the FULL def list into full per-file registry builds —
- * O(files x defs), which ground an 81k-file TS corpus for hours.
+ * SEQUENTIAL driver. One code path = one semantics: resolve through the
+ * engine's shared prebuilt registry when there is one (per-file OVERLAY
+ * pattern — no registry build, no finalize); otherwise filter the global defs
+ * down to the file's own+imported modules via the module-def index and run
+ * the engine's per-file registry build over the FILTERED defs. Before this
+ * helper existed the sequential driver fed the FULL def list into full
+ * per-file registry builds — O(files x defs), which ground an 81k-file TS
+ * corpus for hours.
  *
- * `rust_shared_get` supplies the lazily-built shared Rust all-defs registry
- * (the parallel resolver owns its once-guard); NULL means "no shared rust
- * registry available" and rust NULL-filter files take the per-file build. */
+ * `rust_shared_get` supplies the lazily-built shared registry of the engine
+ * whose registry is lazy (Rust; the parallel resolver owns its once-guard);
+ * NULL means "no shared registry available" and such files take the per-file
+ * build. */
 /* Per-file registry-build cost counters (#1669). Surfaced by pass_parallel at
  * end of resolve. */
 _Atomic uint64_t g_pxc_defs_registered = 0;
@@ -2270,135 +4268,35 @@ void cbm_pxc_dispatch_file_with_php_bindings(
     if (!result) {
         return;
     }
-    bool used_prebuilt = false;
-    CBMTypeRegistry *prebuilt =
-        cross_registries ? cbm_pxc_registry_for_lang(cross_registries, lang) : NULL;
-    if (prebuilt) {
-        /* One lifecycle for every language (2026-09-13): the walk runs in a
-         * scratch arena against a per-file OVERLAY registry chained to the
-         * immutable shared base; whatever it registers or refines lands in
-         * the overlay and dies with the file; only the resolved calls it
-         * produces are copied into the result. Before this, Go/C/C#/Java/TS
-         * were handed the RESULT arena (and C/C#/TS the shared base to write
-         * into): the kernel proof measured that as 4.4 GB of resolve-time
-         * growth in retained results plus arena pointers stored into the
-         * shared registry -- a use-after-free class the moment the arena was
-         * not the result arena (ASan, lsp_resolution_probe). */
-        CBMArena scratch;
-        pxc_scratch_take(PXC_SCRATCH_DISPATCH, &scratch);
-        CBMTypeRegistry overlay;
-        cbm_registry_init(&overlay, &scratch);
-        overlay.fallback = prebuilt;
-        CBMResolvedCallArray out = {0};
-        CBMCallArray synthetic_calls = {0};
-        switch (lang) {
-        case CBM_LANG_GO:
-            /* Tier 3 (metadata-driven): pure lookup over the Tier-1
-             * lsp_unresolved entries -- no parse, no AST walk -- then the
-             * AST walk against the overlay (chained to the sealed base). */
-            cbm_go_fast_resolve_qualified_calls(result, prebuilt, imp_keys, imp_vals, imp_count);
-            cbm_run_go_lsp_cross_with_registry(&scratch, source, source_len, def_module, rel,
-                                               &overlay, imp_keys, imp_vals, imp_count,
-                                               result->cached_tree, &out);
-            used_prebuilt = true;
-            break;
-        case CBM_LANG_PYTHON: {
-            CBMLSPStatus status = cbm_run_py_lsp_cross_with_registry_status(
-                &scratch, source, source_len, def_module, &overlay, imp_keys, imp_vals, imp_count,
-                result->cached_tree, &out, &synthetic_calls);
-            if (status != CBM_LSP_COMPLETE)
-                cbm_py_lsp_record_failure(result, status);
-        }
-            used_prebuilt = true;
-            break;
-        case CBM_LANG_C:
-        case CBM_LANG_CPP:
-        case CBM_LANG_CUDA:
-            if (result->has_test_definition_owners) {
-                if (!cbm_run_c_lsp_cross_with_registry_with_test_owners(
-                        &scratch, source, source_len, def_module, (lang != CBM_LANG_C), &overlay,
-                        imp_keys, imp_vals, imp_count, result->cached_tree, &out,
-                        CBM_SOURCE_ORIGIN_RAW, result)) {
-                    cbm_pipeline_test_owner_error(result);
-                    pxc_scratch_give(PXC_SCRATCH_DISPATCH, &scratch);
-                    return; /* no append and no fallback on an invalid proof */
-                }
-            } else {
-                CBMLSPStatus status = cbm_run_c_lsp_cross_with_registry_status(
-                    &scratch, source, source_len, def_module, (lang != CBM_LANG_C), &overlay,
-                    imp_keys, imp_vals, imp_count, result->cached_tree, &out);
-                if (status != CBM_LSP_COMPLETE)
-                    cbm_c_lsp_record_failure(result, status);
-            }
-            used_prebuilt = true;
-            break;
-        case CBM_LANG_CSHARP:
-            cbm_run_cs_lsp_cross_with_registry(&scratch, source, source_len, def_module, &overlay,
-                                               imp_vals, imp_count, result->cached_tree, &out);
-            used_prebuilt = true;
-            break;
-        case CBM_LANG_JAVA:
-            /* Java builds its own-module overlay on top of the one it is
-             * handed; both live in scratch now. */
-            cbm_run_java_lsp_cross_with_registry(&scratch, result, source, source_len, def_module,
-                                                 &overlay, imp_keys, imp_vals, imp_count,
-                                                 result->cached_tree, &out);
-            used_prebuilt = true;
-            break;
-        case CBM_LANG_JAVASCRIPT:
-        case CBM_LANG_TYPESCRIPT:
-        case CBM_LANG_TSX: {
-            bool js;
-            bool jsx;
-            bool dts;
-            cbm_pxc_ts_modes(lang, rel, &js, &jsx, &dts);
-            CBMLSPDef *ts_defs = all_defs;
-            int ts_def_count = all_def_count;
-            CBMLSPDef *ts_filtered = NULL;
-            if (module_def_index) {
-                int fc = 0;
-                bool filter_succeeded = false;
-                ts_filtered = cbm_pxc_filter_defs_for_file(
-                    module_def_index, all_defs, lang, result->namespace_name, def_module, imp_vals,
-                    imp_count, &fc, &filter_succeeded);
-                if (filter_succeeded) {
-                    ts_defs = ts_filtered;
-                    ts_def_count = fc;
-                }
-            }
-            cbm_run_ts_lsp_cross_with_registry(&scratch, source, source_len, def_module, js, jsx,
-                                               dts, &overlay, ts_defs, ts_def_count, imp_keys,
-                                               imp_vals, imp_count, result->cached_tree, &out);
-            free(ts_filtered);
-            used_prebuilt = true;
-            break;
-        }
-        /* PHP falls through to the per-file build path below until its
-         * overlay variant lands. */
-        default:
-            break;
-        }
-        if (used_prebuilt) {
-            pxc_append_results(&result->arena, &result->resolved_calls, &out);
-            pxc_append_synthetic_calls(&result->arena, &result->calls, &synthetic_calls);
-        }
-        pxc_scratch_give(PXC_SCRATCH_DISPATCH, &scratch);
-    }
-
-    if (used_prebuilt) {
+    const pxc_engine_t *e = pxc_engine_for(lang);
+    pxc_file_t f = {.lang = lang,
+                    .result = result,
+                    .source = source,
+                    .source_len = source_len,
+                    .rel_path = rel,
+                    .module_qn = def_module,
+                    .imp_keys = imp_keys,
+                    .imp_vals = imp_vals,
+                    .imp_count = imp_count,
+                    .php_bindings = bindings,
+                    .module_def_index = module_def_index,
+                    .all_defs = all_defs,
+                    .all_def_count = all_def_count,
+                    .ctx = cross_registries ? cross_registries->ctx : NULL,
+                    .packages = cross_registries ? cross_registries->packages : NULL};
+    CBMTypeRegistry *prebuilt = cbm_pxc_registry_for_lang(cross_registries, lang);
+    if (prebuilt && e && e->run_with_registry) {
+        pxc_walk_registry(e, &f, prebuilt, true);
         return;
     }
-    /* Fallback: gopls per-file filter + per-file registry build. RUST is
-     * exempt from the module filter: its resolution is Cargo-manifest-aware
-     * and a `crate_a::foo` reference routes to defs in ANOTHER workspace
-     * crate — a module that is in neither own_module nor the import map, so
-     * the filter starves cross-crate resolution (#56 repro red). Rust
-     * therefore always resolves against the FULL def universe: the lazily
-     * built shared registry when available, else a full per-file build. */
+    /* Fallback: gopls per-file filter + per-file registry build. An engine
+     * with unfiltered_defs always resolves against the FULL def universe: its
+     * lazily built shared registry when available, else a full per-file
+     * build. */
     CBMLSPDef *filtered = NULL;
     CBMLSPDef *file_defs = all_defs;
     int file_def_count = all_def_count;
-    if (module_def_index && lang != CBM_LANG_RUST) {
+    if (module_def_index && !(e && e->unfiltered_defs)) {
         int filtered_count = 0;
         bool filter_succeeded = false;
         filtered = cbm_pxc_filter_defs_for_file(module_def_index, all_defs, lang,
@@ -2419,39 +4317,23 @@ void cbm_pxc_dispatch_file_with_php_bindings(
     atomic_fetch_add_explicit(&g_pxc_defs_registered, (uint64_t)file_def_count,
                               memory_order_relaxed);
     atomic_fetch_add_explicit(&g_pxc_build_files, 1, memory_order_relaxed);
-    if (lang == CBM_LANG_RUST) {
-        CBMTypeRegistry *shared = rust_shared_get ? rust_shared_get(rust_shared_ctx) : NULL;
-        if (shared) {
-            CBMArena scratch;
-            pxc_scratch_take(PXC_SCRATCH_DISPATCH, &scratch);
-            CBMResolvedCallArray out = {0};
-            CBMCallArray synthetic_calls = {0};
-            cbm_run_rust_lsp_cross_with_registry(
-                &scratch, source, source_len, def_module, shared, imp_keys, imp_vals, imp_count,
-                result->cached_tree, cbm_pxc_get_rust_manifest(), &out, &synthetic_calls);
-            pxc_append_results(&result->arena, &result->resolved_calls, &out);
-            pxc_append_synthetic_calls(&result->arena, &result->calls, &synthetic_calls);
-            pxc_scratch_give(PXC_SCRATCH_DISPATCH, &scratch);
-        } else {
-            cbm_pxc_run_one_with_php_bindings(lang, result, source, source_len, def_module, rel,
-                                              file_defs, file_def_count, imp_keys, imp_vals,
-                                              imp_count, bindings);
-        }
-    } else if (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX) {
-        bool js;
-        bool jsx;
-        bool dts;
-        cbm_pxc_ts_modes(lang, rel, &js, &jsx, &dts);
-        cbm_pxc_run_one_ts(result, source, source_len, def_module, file_defs, file_def_count,
-                           imp_keys, imp_vals, imp_count, js, jsx, dts);
+    CBMTypeRegistry *lazy = e && e->registry_lazy && e->run_with_registry && rust_shared_get
+                                ? rust_shared_get(rust_shared_ctx)
+                                : NULL;
+    if (lazy) {
+        pxc_walk_registry(e, &f, lazy, false);
     } else {
-        cbm_pxc_run_one_with_php_bindings(lang, result, source, source_len, def_module, rel,
-                                          file_defs, file_def_count, imp_keys, imp_vals, imp_count,
-                                          bindings);
+        pxc_walk_defs(e, &f, file_defs, file_def_count);
     }
     free(filtered);
 }
 
+/* Parse the project's root Cargo.toml (if present) into `out_m`, using
+ * `marena` for the manifest's owned strings. Returns true when a manifest
+ * was parsed (a workspace root or any [package]/[dependencies]); false when
+ * there is no readable Cargo.toml, leaving *out_m untouched. The resulting
+ * manifest feeds cross-CRATE Rust resolution (#56): its [workspace].members
+ * map lets `crate_a::foo` route to the member crate's def. */
 bool cbm_pxc_build_rust_manifest(const cbm_pipeline_ctx_t *ctx, CBMArena *marena,
                                  CBMCargoManifest *out_m) {
     if (!ctx || !ctx->repo_path || !marena || !out_m)
@@ -2543,9 +4425,10 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         cbm_arena_init(&ctx->seq_cross_arena);
         ctx->seq_cross_arena_live = true;
     }
-    CBMLSPDef *all_defs =
-        cbm_pxc_collect_all_defs(ctx, &ctx->seq_cross_arena, cache, files, file_count,
-                                 ctx->project_name, def_modules, &def_count, def_starts);
+    const cbm_pxc_packages_t *packages = NULL; /* in seq_cross_arena, like the defs */
+    CBMLSPDef *all_defs = cbm_pxc_collect_all_defs_ex(ctx, &ctx->seq_cross_arena, cache, files,
+                                                      file_count, ctx->project_name, def_modules,
+                                                      &def_count, def_starts, &packages);
     if (def_count < 0 || (owner_walk_required && (!all_defs || def_count <= 0))) {
         atomic_store(&ctx->test_declarations_failed, 1);
         cbm_free(CBM_MEM_CLASS_EXTRACT, def_starts);
@@ -2585,18 +4468,17 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
      * passes; freeing here was a pass_calls use-after-free). */
     CBMModuleDefIndex *module_def_index =
         all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
-    CBMCrossLspRegistries cross_registries = {0};
+    CBMCrossLspRegistries cross_registries;
+    memset(&cross_registries, 0, sizeof(cross_registries));
+    cross_registries.ctx = ctx;
+    cross_registries.packages = packages;
     if (all_defs) {
         CBMArena *xa = &ctx->seq_cross_arena;
         if (!ctx->seq_cross_arena_live) {
             cbm_arena_init(xa);
             ctx->seq_cross_arena_live = true;
         }
-        cross_registries.go = cbm_go_build_cross_registry(xa, all_defs, def_count);
-        cross_registries.python = cbm_py_build_cross_registry(xa, all_defs, def_count);
-        cross_registries.c = cbm_c_build_cross_registry(xa, all_defs, def_count);
-        cross_registries.cs = cbm_cs_build_cross_registry(xa, all_defs, def_count);
-        cross_registries.ts = cbm_ts_build_cross_registry(xa, all_defs, def_count);
+        cbm_pxc_build_cross_registries(xa, all_defs, def_count, &cross_registries);
     }
 
     int processed = 0;
@@ -2965,6 +4847,25 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
 }
 
 void cbm_pxc_free_module_def_index(CBMModuleDefIndex *idx) {
+    /* Every route frees the index once its resolve is done (the sequential
+     * driver, the parallel resolve, an incremental run): the measurement of
+     * the Java answers the registry cannot fully scope ends there. */
+    uint64_t unknown_scope = cbm_java_take_unknown_scope_answers();
+    if (cbm_profile_active && unknown_scope > 0) {
+        char n[CBM_SZ_32];
+        snprintf(n, sizeof(n), "%llu", (unsigned long long)unknown_scope);
+        cbm_log_info("java.unknown_scope", "answers", n);
+    }
+    uint64_t unseen[5];
+    cbm_java_take_unseen_counts(&unseen[0], &unseen[1], &unseen[2], &unseen[3], &unseen[4]);
+    if (cbm_profile_active) {
+        char n[5][CBM_SZ_32];
+        for (int i = 0; i < 5; i++) {
+            snprintf(n[i], sizeof(n[i]), "%llu", (unsigned long long)unseen[i]);
+        }
+        cbm_log_info("java.unseen", "project", n[0], "closure", n[1], "external", n[2], "unknown",
+                     n[3], "project_package", n[4]);
+    }
     if (!idx) {
         return;
     }
@@ -3047,53 +4948,168 @@ static const pxc_module_entry_t *pxc_py_spec_entry(const CBMModuleDefIndex *idx,
     return NULL;
 }
 
+/* The declared-package entry of a JVM QN in the namespace form (a JVM row's
+ * identities, pxc_jvm_identities): its nearest package prefix, or the default
+ * package for a QN without one. `key` holds the QN and is cut in place. */
+static const pxc_module_entry_t *pxc_jvm_package_entry(const CBMModuleDefIndex *idx, char *key) {
+    if (!idx->namespace_ht) {
+        return NULL;
+    }
+    if (!strchr(key, '.')) {
+        return (const pxc_module_entry_t *)cbm_ht_get(idx->namespace_ht,
+                                                      pxc_namespace_index_key(NULL));
+    }
+    for (char *dot = strrchr(key, '.'); dot; dot = strrchr(key, '.')) {
+        *dot = '\0';
+        const pxc_module_entry_t *e =
+            (const pxc_module_entry_t *)cbm_ht_get(idx->namespace_ht, key);
+        if (e) {
+            return e;
+        }
+    }
+    return NULL;
+}
+
+/* The index entry of the module that declares the definition `qn`: its
+ * nearest proper module prefix (a Python package through its __init__; for a
+ * JVM QN in the namespace form, its package), or NULL. */
+static const pxc_module_entry_t *pxc_module_of_qn(const CBMModuleDefIndex *idx, const char *qn,
+                                                  size_t len, CBMLanguage lang) {
+    char key[CBM_SZ_1K];
+    if (len + sizeof(".__init__") > sizeof(key)) {
+        return NULL;
+    }
+    memcpy(key, qn, len);
+    key[len] = '\0';
+    for (;;) {
+        char *dot = strrchr(key, '.');
+        if (!dot) {
+            break;
+        }
+        *dot = '\0';
+        const pxc_module_entry_t *e = (const pxc_module_entry_t *)cbm_ht_get(idx->ht, key);
+        if (!e && lang == CBM_LANG_PYTHON) {
+            e = pxc_py_module_entry(idx, key, strlen(key));
+        }
+        if (e) {
+            return e;
+        }
+    }
+    if (!pxc_is_jvm_lang(lang)) {
+        return NULL;
+    }
+    memcpy(key, qn, len);
+    key[len] = '\0';
+    return pxc_jvm_package_entry(idx, key);
+}
+
+/* A def the selection reaches through: a Python namespace record, or a def
+ * whose declared types carry identities (type_scope.h). */
+static bool pxc_def_reaches(const CBMLSPDef *d) {
+    return pxc_is_py_reexport_record(d) || d->type_scope;
+}
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+static _Atomic uint64_t g_pxc_reach_work;
+uint64_t cbm_pxc_test_reach_work(void) {
+    return atomic_load_explicit(&g_pxc_reach_work, memory_order_relaxed);
+}
+#define PXC_REACH_WORK(n) \
+    atomic_fetch_add_explicit(&g_pxc_reach_work, (uint64_t)(n), memory_order_relaxed)
+#else
+#define PXC_REACH_WORK(n) ((void)0)
+#endif
+
+/* Select every def of module entry `e` the caller can use and queue the ones
+ * that reach further (each def is queued at most once). Module entries
+ * partition the defs (one def_module_qn each), so an entry is known by its
+ * first def: each entry is walked once, however many defs point at it. */
+static void pxc_mark_reached_entry(const pxc_module_entry_t *e, bool *selected,
+                                   const CBMLSPDef *all_defs, CBMLanguage caller_lang, bool *queued,
+                                   bool *entry_done, int *work, int *n, int *total) {
+    if (!e || e->count <= 0 || entry_done[e->indices[0]]) {
+        return;
+    }
+    entry_done[e->indices[0]] = true;
+    PXC_REACH_WORK(e->count);
+    for (int j = 0; j < e->count; j++) {
+        int di = e->indices[j];
+        const CBMLSPDef *d = &all_defs[di];
+        if (!pxc_def_lang_matches(caller_lang, d->lang) ||
+            (caller_lang == CBM_LANG_PYTHON && d->lang != CBM_LANG_PYTHON)) {
+            continue;
+        }
+        if (!selected[di]) {
+            selected[di] = true;
+            (*total)++;
+        }
+        if (!queued[di] && pxc_def_reaches(d)) {
+            queued[di] = true;
+            work[(*n)++] = di;
+        }
+    }
+}
+
 /* A per-file selection holds the defs of the caller's own and imported
- * modules. A Python package that re-exports a name keeps only the record;
- * the definition lives in the module the record points at, possibly through
- * further re-exports. Select those modules' defs too, following every
- * selected record once (a worklist over def indices: linear in the defs it
- * reaches), so the per-file LSP can fold the chain as the shared registry
- * does. */
-static void pxc_mark_reexport_targets(const CBMModuleDefIndex *idx, bool *selected,
-                                      const CBMLSPDef *all_defs, int *total) {
+ * modules. Two kinds of selected def point further:
+ *   - A Python package that re-exports a name keeps only the record; the
+ *     definition lives in the module the record points at, possibly through
+ *     further re-exports.
+ *   - A def's declared-type identity names a type in a module the caller
+ *     neither owns nor imports (the return type the callee's file imported).
+ * Select those modules' defs too, following every reaching def once and
+ * walking every module entry once (a worklist over def indices: linear in the
+ * defs it reaches and the identities they hold), so the per-file LSP sees what
+ * the shared registry holds for a full index. */
+static void pxc_mark_reached_targets(const CBMModuleDefIndex *idx, bool *selected,
+                                     const CBMLSPDef *all_defs, CBMLanguage caller_lang,
+                                     int *total) {
     int cap = idx->def_count;
     int *work = (int *)cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)cap * sizeof(int));
     bool *queued = (bool *)cbm_calloc(CBM_MEM_CLASS_EXTRACT, (size_t)cap * sizeof(bool));
-    if (!work || !queued) {
+    bool *entry_done = (bool *)cbm_calloc(CBM_MEM_CLASS_EXTRACT, (size_t)cap * sizeof(bool));
+    if (!work || !queued || !entry_done) {
         cbm_free(CBM_MEM_CLASS_EXTRACT, work);
         cbm_free(CBM_MEM_CLASS_EXTRACT, queued);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, entry_done);
         return;
     }
     int n = 0;
     for (int i = 0; i < cap; i++) {
-        if (selected[i] && pxc_is_py_reexport_record(&all_defs[i])) {
+        if (selected[i] && pxc_def_reaches(&all_defs[i])) {
             queued[i] = true;
             work[n++] = i;
         }
     }
     for (int w = 0; w < n; w++) {
         const CBMLSPDef *r = &all_defs[work[w]];
-        bool star = strcmp(r->label, "PyStarImport") == 0;
-        const pxc_module_entry_t *e =
-            r->def_module_qn ? pxc_py_spec_entry(idx, r->def_module_qn, r->receiver_type,
-                                                 star ? NULL : r->method_names_str)
-                             : NULL;
-        for (int j = 0; e && j < e->count; j++) {
-            int di = e->indices[j];
-            if (di < 0 || di >= cap || all_defs[di].lang != CBM_LANG_PYTHON)
-                continue;
-            if (!selected[di]) {
-                selected[di] = true;
-                (*total)++;
+        /* The modules this def points at: one for a record, one per identity. */
+        if (caller_lang == CBM_LANG_PYTHON && pxc_is_py_reexport_record(r)) {
+            bool star = strcmp(r->label, "PyStarImport") == 0;
+            const pxc_module_entry_t *e =
+                r->def_module_qn ? pxc_py_spec_entry(idx, r->def_module_qn, r->receiver_type,
+                                                     star ? NULL : r->method_names_str)
+                                 : NULL;
+            pxc_mark_reached_entry(e, selected, all_defs, caller_lang, queued, entry_done, work, &n,
+                                   total);
+        }
+        for (const char *p = r->type_scope; p && *p;) {
+            const char *eq = strchr(p, '=');
+            if (!eq) {
+                break;
             }
-            if (!queued[di] && pxc_is_py_reexport_record(&all_defs[di])) {
-                queued[di] = true;
-                work[n++] = di;
-            }
+            const char *bar = strchr(eq, '|');
+            size_t qn_len = bar ? (size_t)(bar - eq - 1) : strlen(eq + 1);
+            PXC_REACH_WORK(1);
+            const pxc_module_entry_t *e = pxc_module_of_qn(idx, eq + 1, qn_len, caller_lang);
+            pxc_mark_reached_entry(e, selected, all_defs, caller_lang, queued, entry_done, work, &n,
+                                   total);
+            p = bar ? bar + 1 : eq + 1 + qn_len;
         }
     }
     cbm_free(CBM_MEM_CLASS_EXTRACT, work);
     cbm_free(CBM_MEM_CLASS_EXTRACT, queued);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, entry_done);
 }
 
 CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef *all_defs,
@@ -3128,8 +5144,8 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
         pxc_module_entry_t *e = (pxc_module_entry_t *)cbm_ht_get(idx->namespace_ht, namespace_key);
         total += pxc_mark_entry_defs(selected, e, all_defs, caller_lang);
     }
-    if (caller_lang == CBM_LANG_PYTHON) {
-        pxc_mark_reexport_targets(idx, selected, all_defs, &total);
+    if (caller_lang == CBM_LANG_PYTHON || cbm_pxc_wants_identities(caller_lang)) {
+        pxc_mark_reached_targets(idx, selected, all_defs, caller_lang, &total);
     }
 
     if (total == 0) {

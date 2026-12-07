@@ -69,7 +69,7 @@ jobs:
         timeout-minutes: 10
         run: APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -120,7 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
           msystem: CLANG64
           path-type: inherit
@@ -132,7 +132,7 @@ jobs:
             unzip
             zip
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -182,7 +182,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
           msystem: CLANGARM64
           path-type: inherit
@@ -194,7 +194,7 @@ jobs:
             unzip
             zip
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -254,7 +254,7 @@ jobs:
         timeout-minutes: 10
         run: APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -301,8 +301,11 @@ jobs:
   # One blocking join owns the security-sensitive transition from candidates
   # to public artifacts. Each target tuple contributes exactly three behavior-
   # equivalent candidates (unstripped/debug-stripped/stripped); the selector may
-  # only choose within that tuple. A hard result on ANY sibling blocks
-  # the all-target release rather than selecting around a real detection.
+  # only choose within that tuple. A hard result on ANY sibling blocks the
+  # all-target release rather than selecting around a real detection - with
+  # ONE exception (policy cbm-vt-candidate-selection-v2, SECURITY.md): a single
+  # "isolated" candidate, flagged by one non-Microsoft engine that judged every
+  # sibling form clean on the same definitions, is never shipped and disclosed.
   select-package:
     needs: [build-unix, build-windows, build-windows-arm64, build-linux-portable]
     runs-on: ubuntu-latest
@@ -345,8 +348,9 @@ jobs:
           request_rate: 4
 
       # The established gate tolerates only one Microsoft malicious label
-      # ending !ml and rejects every other malicious/suspicious combination.
-      # Every candidate still must complete with the minimum engine coverage.
+      # ending !ml and rejects every other malicious/suspicious combination,
+      # except the one isolated-sibling candidate this stage alone opts into
+      # (VT_ISOLATED_SIBLING_CANDIDATES; the archive surface scan stays strict).
       - name: Wait for complete VirusTotal candidate results
         if: ${{ inputs.scan_candidates }}
         env:
@@ -355,6 +359,7 @@ jobs:
           VT_EXPECTED_SCAN_SET: release-candidate-scan/scan-set.tsv
           VT_ASSOCIATIONS: release-candidate-scan/associations.tsv
           VT_RESULTS_PATH: release-candidate-scan/vt-results.tsv
+          VT_ISOLATED_SIBLING_CANDIDATES: release-candidate-scan/candidates.tsv
           VT_POLL_TIMEOUT_SECONDS: 14400
           MIN_ENGINES: 50
         run: scripts/ci/check-virustotal.sh

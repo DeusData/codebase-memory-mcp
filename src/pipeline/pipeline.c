@@ -20,10 +20,12 @@ enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 7 };
 #include "pipeline/artifact.h"
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/doc_links.h"
+#include "pipeline/include_path.h"
 #include "pipeline/lsp_surface.h"
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/pass_lsp_cross.h"
 #include "pipeline/pass_ensemble_routing.h"
+#include "pipeline/site_bind.h"
 #include "pipeline/worker_pool.h"
 #include "graph_buffer/graph_buffer.h"
 #include "git/git_context.h"
@@ -51,6 +53,7 @@ enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 7 };
 #define YYJSON_HAS_STDBOOL_H 1
 #endif
 #include "yyjson/yyjson.h"
+#include "foundation/json_writer.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1006,6 +1009,27 @@ bool cbm_pipeline_set_project_name(cbm_pipeline_t *p, const char *name) {
     return true;
 }
 
+CBMHashTable *cbm_pipeline_indexed_files_new(const cbm_file_info_t *files, int file_count) {
+    CBMHashTable *set = cbm_ht_create((uint32_t)((size_t)file_count * PAIR_LEN + CBM_SZ_64));
+    for (int i = 0; set && i < file_count; i++) {
+        cbm_ht_set(set, files[i].rel_path, (void *)&files[i]);
+    }
+    return set;
+}
+
+static bool pipeline_file_is_indexed(const void *userdata, const char *rel_path) {
+    return userdata && cbm_ht_get((const CBMHashTable *)userdata, rel_path) != NULL;
+}
+
+CBMIncludeScope cbm_pipeline_include_scope(const cbm_pipeline_ctx_t *ctx) {
+    CBMIncludeScope scope = {
+        .root = ctx ? ctx->repo_path : NULL,
+        .is_indexed = pipeline_file_is_indexed,
+        .userdata = ctx ? ctx->indexed_files : NULL,
+    };
+    return scope;
+}
+
 void cbm_pipeline_set_lsp_surfaces(cbm_pipeline_t *p, cbm_lsp_surface_row_t *rows, int count) {
     if (!p) {
         cbm_store_free_lsp_surfaces(rows, count);
@@ -1366,7 +1390,7 @@ void cbm_pipeline_record_unresolved_calls(cbm_pipeline_t *p, const char *rel_pat
     }
     ok = ok && unresolved_build_carriers(&capture) && unresolved_collect_sites(&capture);
     if (ok && yyjson_mut_arr_size(capture.sites) > 0) {
-        char *detail = yyjson_mut_write_opts(capture.doc, 0, &allocator, NULL, NULL);
+        char *detail = cbm_json_write_text(capture.doc, &allocator, NULL);
         char *path = cbm_mem_strdup(CBM_MEM_CLASS_RESOLVE, rel_path);
         /* The estimate reserves overhead and escaping. Enforce the serialized
          * limit as well, before any detail is transferred to persistence. */
@@ -2592,7 +2616,7 @@ static void log_result_census(const char *tag, CBMFileResult **cache, int file_c
                              census_len(def->label) + census_len(def->file_path) +
                              census_len(def->parent_class);
             str_def_sig += census_len(def->signature) + census_len(def->return_type) +
-                           census_len(def->receiver);
+                           census_len(def->receiver) + census_len(def->call_selector);
             str_def_doc += census_len(def->docstring);
             str_def_tokens += census_len(def->body_tokens);
             str_def_profile += census_len(def->structural_profile);
@@ -2604,9 +2628,21 @@ static void log_result_census(const char *tag, CBMFileResult **cache, int file_c
             }
             str_def_fp += def->fingerprint ? (size_t)def->fingerprint_k * sizeof(uint32_t) : 0;
             str_def_misc += census_len(def->route_path) + census_len(def->route_method) +
-                            census_len(def->impl_trait) + census_len(def->http_base_url) +
-                            census_list(def->extra_props) + census_len(def->decl_namespace) +
-                            census_len(def->variant_key) + census_len(def->alias_target);
+                            census_len(def->client_route_path) + census_len(def->impl_trait) +
+                            census_len(def->http_base_url) + census_list(def->extra_props) +
+                            census_len(def->decl_namespace) + census_len(def->variant_key) +
+                            census_len(def->alias_target) + census_len(def->mixin_refs);
+            if (def->type_facts) {
+                str_def_misc +=
+                    sizeof(*def->type_facts) + census_len(def->type_facts->type_params) +
+                    census_len(def->type_facts->value_type) +
+                    census_len(def->type_facts->go_embedded) +
+                    census_len(def->type_facts->class_bindings) +
+                    census_len(def->type_facts->global_names) +
+                    census_len(def->type_facts->base_kinds) + census_list(def->type_facts->mixins) +
+                    census_len(def->type_facts->mixin_kinds) +
+                    census_len(def->type_facts->member_rules);
+            }
         }
         for (int c = 0; c < r->calls.count; c++) {
             const CBMCall *call = &r->calls.items[c];
@@ -2906,6 +2942,10 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
             rc = CBM_NOT_FOUND;
         }
     }
+    /* The definitions pass built the shared layer's scope; the resolvers
+     * are done with it. */
+    cbm_pipeline_site_scope_free(ctx->site_scope);
+    ctx->site_scope = NULL;
     /* Consume infra bindings (YAML/HCL topic/queue/scheduler → endpoint) so
      * INFRA_MAPS edges also form on the sequential path, not just the parallel
      * one. process_one_infra_binding self-creates the topic Route node when no
@@ -3025,6 +3065,16 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     if (registry_next_id > atomic_load(&shared_ids)) {
         atomic_store(&shared_ids, registry_next_id);
     }
+    /* The shared layer's scope (site_bind.h): every file is extracted and
+     * its IMPORTS made; built once, sealed before the resolve workers start,
+     * freed after them. Mirrors pass_definitions.c on the sequential route. */
+    cbm_clock_gettime(CLOCK_MONOTONIC, t);
+    ctx->site_scope =
+        cbm_pipeline_site_scope_build(ctx, files, file_count, cache, NULL, 0, NULL, 0);
+    if (ctx->site_scope) {
+        cbm_log_info("pass.timing", "pass", "site_scope", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(*t)));
+    }
     /* Cross-file LSP precondition: build a project-wide CBMLSPDef[]
      * once. The fused resolve_worker invokes cbm_pxc_run_one(_ts) per
      * file using these defs + the file's IMPORTS map, so cross-file
@@ -3055,14 +3105,16 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
      * disk by now); the per-language cross registries share it. */
     CBMArena cross_lsp_arena;
     cbm_arena_init(&cross_lsp_arena);
+    const cbm_pxc_packages_t *packages = NULL; /* the run's package table, in the same arena */
     CBM_PROF_START(t_collect_defs);
     if (run_cross_lsp) {
         def_modules = (char **)calloc((size_t)file_count, sizeof(char *));
         def_starts = (int *)calloc((size_t)file_count + 1, sizeof(int));
-        all_defs = def_modules ? cbm_pxc_collect_all_defs(ctx, &cross_lsp_arena, cache, files,
-                                                          file_count, ctx->project_name,
-                                                          def_modules, &def_count, def_starts)
-                               : NULL;
+        all_defs = def_modules
+                       ? cbm_pxc_collect_all_defs_ex(ctx, &cross_lsp_arena, cache, files,
+                                                     file_count, ctx->project_name, def_modules,
+                                                     &def_count, def_starts, &packages)
+                       : NULL;
     }
     if (def_count < 0) {
         atomic_store(&ctx->test_declarations_failed, 1);
@@ -3096,49 +3148,31 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     CBMModuleDefIndex *module_def_index =
         all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
     CBM_PROF_END_N("lsp_cross_prepare", "3_module_def_index", t_module_index, def_count);
-    /* Tier 2 full: pre-build per-language cross-LSP registries.
-     * Built ONCE here; shared READ-ONLY across all files of that language
-     * during resolve. Per-file work is then: parse + AST walk + O(1) lookups
-     * — no registry build, no Phase 1b mutations. Languages added so far:
-     * Go, Python, C/C++, C#, TS/JS, Java. Others (Kotlin, PHP) fall back to per-file. */
-    CBMCrossLspRegistries cross_registries = {0};
+    /* Tier 2 full: pre-build each engine's shared cross-LSP registry (the
+     * engine table, pass_lsp_cross.c). Built ONCE here; shared READ-ONLY
+     * across all files of that engine's languages during resolve. Per-file
+     * work is then: parse + AST walk + O(1) lookups — no registry build, no
+     * Phase 1b mutations. Engines without one (Kotlin, PHP) take the per-file
+     * path. Rust's is lazy: built on the first NULL-filter rust file (the
+     * amplifier files) inside cbm_parallel_resolve — repos whose rust files
+     * all filter to subsets never pay the build/RSS. */
+    CBMCrossLspRegistries cross_registries;
+    memset(&cross_registries, 0, sizeof(cross_registries));
+    cross_registries.ctx = ctx;
+    cross_registries.packages = packages;
     if (all_defs) {
         /* Per-builder split of lsp_cross_prepare — attributes a slow prepare to
-         * ONE language instead of re-diagnosing the whole pass (the cs builder
+         * ONE engine instead of re-diagnosing the whole pass (the cs builder
          * hid ~140 s behind the pass total, #1669 follow-up). */
-        struct timespec t_b;
-        long b_ms[6];
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t_b);
-        cross_registries.go = cbm_go_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        b_ms[0] = (long)elapsed_ms(t_b);
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t_b);
-        cross_registries.python =
-            cbm_py_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        b_ms[1] = (long)elapsed_ms(t_b);
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t_b);
-        cross_registries.c = cbm_c_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        b_ms[2] = (long)elapsed_ms(t_b);
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t_b);
-        cross_registries.cs = cbm_cs_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        b_ms[3] = (long)elapsed_ms(t_b);
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t_b);
-        cross_registries.ts = cbm_ts_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        b_ms[4] = (long)elapsed_ms(t_b);
-        cbm_clock_gettime(CLOCK_MONOTONIC, &t_b);
-        cross_registries.java =
-            cbm_java_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        b_ms[5] = (long)elapsed_ms(t_b);
-        char b_buf[6][CBM_SZ_16];
-        const char *b_name[6] = {"go", "python", "c", "cs", "ts", "java"};
-        for (int bi = 0; bi < 6; bi++) {
-            snprintf(b_buf[bi], sizeof(b_buf[bi]), "%ld", b_ms[bi]);
+        for (int engine = 0; engine < cbm_pxc_engine_count(); engine++) {
+            struct timespec t_b;
+            cbm_clock_gettime(CLOCK_MONOTONIC, &t_b);
+            if (cbm_pxc_build_engine_registry(engine, &cross_lsp_arena, all_defs, def_count,
+                                              &cross_registries)) {
+                cbm_log_info("lsp_cross_prepare.builder", "engine", cbm_pxc_engine_name(engine),
+                             "elapsed_ms", itoa_buf((int)elapsed_ms(t_b)));
+            }
         }
-        cbm_log_info("lsp_cross_prepare.builders", b_name[0], b_buf[0], b_name[1], b_buf[1],
-                     b_name[2], b_buf[2], b_name[3], b_buf[3], b_name[4], b_buf[4], b_name[5],
-                     b_buf[5]);
-        /* Rust: NOT built here. The shared all_defs registry is built LAZILY on the
-         * first NULL-filter rust file (the amplifier files) inside cbm_parallel_resolve
-         * — repos whose rust files all filter to subsets never pay the build/RSS. */
     }
     cbm_log_info("pass.timing", "pass", "lsp_cross_prepare", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(*t)));
@@ -3153,6 +3187,8 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     rc = cbm_parallel_resolve(ctx, files, file_count, cache, &shared_ids, worker_count, all_defs,
                               def_count, def_modules, module_def_index, &cross_registries);
     cbm_doclinks_end(ctx);
+    cbm_pipeline_site_scope_free(ctx->site_scope);
+    ctx->site_scope = NULL;
     cbm_log_info("pass.timing", "pass", "parallel_resolve", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(*t)));
     pipeline_phase_mark("parallel_resolve");
@@ -3167,6 +3203,10 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         free(def_modules);
     }
     cbm_pipeline_sync_next_id(p->gbuf, &shared_ids);
+    /* Issue #2945 fix: run FastAPI Depends() pass on the parallel pipeline path too */
+    ctx->result_cache = cache;
+    cbm_pipeline_pass_fastapi_depends(ctx, files, file_count);
+    ctx->result_cache = NULL;
     cbm_pipeline_extract_infra_routes(ctx, p->gbuf, files, cache, file_count);
     cbm_pipeline_process_infra_bindings(ctx, p->gbuf, files, cache, file_count);
     for (int i = 0; i < file_count; i++) {
@@ -4384,6 +4424,8 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
     struct timespec t0;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t0);
     cbm_path_alias_collection_t *path_aliases = NULL;
+    cbm_include_universe_t *include_universe = NULL;
+    CBMHashTable *indexed_files = NULL;
     cbm_file_hash_t *baseline_manifest = NULL;
     int baseline_count = 0;
     char **requested_excluded_dirs = NULL;
@@ -4549,11 +4591,19 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
      * when no usable configs are found — non-TS projects pay nothing. */
     path_aliases =
         cbm_load_path_aliases_excluded(p->repo_path, p->excluded_dirs, p->excluded_count);
+    /* The path rule's universe (include_path.h): the run's indexed files. */
+    include_universe = cbm_include_universe_new(files, file_count);
+    indexed_files = cbm_pipeline_indexed_files_new(files, file_count);
+    if (!indexed_files) {
+        rc = CBM_NOT_FOUND;
+        goto cleanup;
+    }
 
     /* Build shared context for pass functions */
     cbm_pipeline_ctx_t ctx = {
         .project_name = p->project_name,
         .repo_path = p->repo_path,
+        .indexed_files = indexed_files,
         .gbuf = p->gbuf,
         .registry = p->registry,
         .cancelled = p->cancelled,
@@ -4566,6 +4616,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         .path_aliases = path_aliases,
         .excluded_dirs = p->excluded_dirs,
         .excluded_count = p->excluded_count,
+        .include_universe = include_universe,
     };
 
     rc = run_extraction_phase(p, &ctx, files, file_count);
@@ -4599,6 +4650,8 @@ cleanup:
     cbm_registry_free(p->registry);
     p->registry = NULL;
     cbm_path_alias_collection_free(path_aliases);
+    cbm_include_universe_free(include_universe);
+    cbm_ht_free(indexed_files); /* keys borrowed from files */
     if (restore_requested_discovery) {
         cbm_discover_free_excluded(p->excluded_dirs, p->excluded_count);
         cbm_discover_free_ignored(p->ignored_files, p->ignored_count);

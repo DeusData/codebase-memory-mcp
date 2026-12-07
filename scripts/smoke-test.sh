@@ -360,6 +360,27 @@ database:
   host: localhost
 YAMLEOF
 
+# An Ansible playbook naming a role, under deploy/ (walked for its
+# configuration files). The playbook extracts no imports of its own: its role
+# edge comes from the Ansible pass, so the semantic pass builds this file's
+# import map from those edges (its slow path), on the sequential route a
+# project this small always takes. Those keys must come from the memory core
+# like the fast path's: libc copies released through the core crashed the
+# index worker of the PRODUCTION build (mimalloc core, macOS), which the unit
+# runner (libc core) cannot see. Phase 2 must report "indexed"; Phase 3 checks
+# that the role import was drawn, so the slow path was reached.
+mkdir -p "$TMPDIR/deploy/roles/web/tasks"
+cat > "$TMPDIR/deploy/site.yml" << 'YAMLEOF'
+- hosts: web
+  roles:
+    - web
+YAMLEOF
+cat > "$TMPDIR/deploy/roles/web/tasks/main.yml" << 'YAMLEOF'
+- name: Install
+  apt:
+    name: nginx
+YAMLEOF
+
 # C++ crash reproduction (#424): a large, templated C++ header. The vendored
 # tree-sitter runtime previously corrupted the heap and SEGV'd mid-parse on
 # large templated C++ in the PRODUCTION build (MI_OVERRIDE=1) — most reliably on
@@ -445,6 +466,23 @@ if [ "$TOTAL" -lt 1 ]; then
   echo "FAIL: search_graph for 'compute' returned 0 results"
   exit 1
 fi
+
+# 3a-ansible: the playbook under deploy/ (Phase 2) drew its role import, so
+# the semantic pass built that file's import map on its slow path. Both ends
+# are matched by name (the playbook's File node, the role's Folder node), like
+# every other check here, so no path separator or prefix enters the match.
+if ! ANSIBLE_IMPORTS=$(cli query_graph --project "$PROJECT" --query \
+    "MATCH (a:File)-[r:IMPORTS]->(b:Folder) WHERE a.name = 'site.yml' AND b.name = 'web' RETURN b.name"); then
+  echo "FAIL: query_graph for the Ansible role import exited non-zero"; cat "$CLI_STDERR"; exit 1
+fi
+ANSIBLE_ROWS=$(echo "$ANSIBLE_IMPORTS" | sed -n 's/^total: //p' | head -1)
+ANSIBLE_ROWS=${ANSIBLE_ROWS:-0}
+if [ "$ANSIBLE_ROWS" -lt 1 ]; then
+  echo "FAIL: the Ansible playbook under deploy/ has no role import"
+  echo "$ANSIBLE_IMPORTS"
+  exit 1
+fi
+echo "OK: Ansible playbook under deploy/ imports its role"
 
 echo ""
 echo "=== Phase 3z: structuredContent carries structure or is absent — never {} and never a copy (#1375, #1522) ==="
@@ -1862,6 +1900,25 @@ if ! grep -q 'hook-augment' "$GATE_SCRIPT"; then
   exit 1
 fi
 echo "OK 8e: shim installed, non-blocking, delegates to hook-augment"
+
+HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" APPDATA="$FAKE_HOME/AppData/Roaming" LOCALAPPDATA="$FAKE_HOME/AppData/Local" PATH="$FAKE_HOME/.local/bin:$PATH" \
+  "$BINARY" install --no-hooks --skip-binary --clients=claude -y >/dev/null
+# Claude hooks are registered shell-free (#1733): 'hook-augment' is the owned
+# marker; the shim names only cover legacy shell registrations.
+if grep -qE 'hook-augment|cbm-(code-discovery-gate|session-reminder|subagent-reminder)' "$FAKE_HOME/.claude/settings.json" 2>/dev/null ||
+   [ -e "$GATE_SCRIPT" ] ||
+   ! grep -q 'codebase-memory-mcp' "$FAKE_HOME/.claude.json" 2>/dev/null; then
+  echo "FAIL 8e-i: --no-hooks did not remove owned Claude hooks while preserving MCP"
+  exit 1
+fi
+HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" APPDATA="$FAKE_HOME/AppData/Roaming" LOCALAPPDATA="$FAKE_HOME/AppData/Local" PATH="$FAKE_HOME/.local/bin:$PATH" \
+  "$BINARY" install --hooks --skip-binary --clients=claude -y >/dev/null
+if ! grep -q 'hook-augment' "$FAKE_HOME/.claude/settings.json" 2>/dev/null ||
+   [ ! -e "$GATE_SCRIPT" ]; then
+  echo "FAIL 8e-i: --hooks did not restore owned Claude hooks"
+  exit 1
+fi
+echo "OK 8e-i: Claude hook opt-out and re-enable preserve MCP"
 
 # 8f-8h: Codex TOML
 if ! grep -q '\[mcp_servers.codebase-memory-mcp\]' "$FAKE_HOME/.codex/config.toml"; then

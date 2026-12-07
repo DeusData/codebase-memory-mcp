@@ -65,7 +65,11 @@ RESULT_FIELDS = (
     "microsoft_engine_version",
     "microsoft_engine_update",
     "virustotal_url",
+    "detections",
+    "isolated_evidence",
 )
+NON_DETECTION = {"undetected", "harmless"}
+SELECTION_POLICY = "virustotal-v3"
 SELECTION_FIELDS = (
     "target",
     "selected_variant",
@@ -345,12 +349,15 @@ def validate_result_row(row: dict[str, str], candidate: dict[str, str]) -> None:
         raise ContractError(f"VT result URL is not content-bound: {scan_path}")
 
     classification = row["policy_classification"]
+    detections = parse_detections(row["detections"], scan_path=scan_path)
     if classification == "clean":
         coherent = (
             malicious == 0
             and suspicious == 0
-            and row["microsoft_category"] in {"undetected", "harmless"}
+            and row["microsoft_category"] in NON_DETECTION
             and row["microsoft_result"] == ""
+            and not detections
+            and row["isolated_evidence"] == ""
         )
     elif classification == "microsoft-ml":
         coherent = (
@@ -359,6 +366,25 @@ def validate_result_row(row: dict[str, str], candidate: dict[str, str]) -> None:
             and row["microsoft_category"] == "malicious"
             and bool(row["microsoft_result"])
             and row["microsoft_result"].endswith("!ml")
+            and len(detections) == 1
+            and detections[0][0] == "Microsoft"
+            and detections[0][2]
+            == row["microsoft_result"].replace("|", "/").replace(";", ",")
+            and row["isolated_evidence"] == ""
+        )
+    elif classification == "isolated":
+        # One non-Microsoft engine, malicious, nothing suspicious, Microsoft
+        # clean; the sibling half of the proof is checked across rows in
+        # check_isolated, which needs every candidate of the target.
+        coherent = (
+            malicious == 1
+            and suspicious == 0
+            and row["microsoft_category"] in NON_DETECTION
+            and row["microsoft_result"] == ""
+            and len(detections) == 1
+            and detections[0][0] != "Microsoft"
+            and detections[0][1] == "malicious"
+            and bool(row["isolated_evidence"])
         )
     else:
         raise ContractError(f"VT result is a hard or unknown policy block: {scan_path}")
@@ -366,12 +392,61 @@ def validate_result_row(row: dict[str, str], candidate: dict[str, str]) -> None:
         raise ContractError(f"VT classification contradicts its result details: {scan_path}")
 
 
+def parse_detections(cell: str, *, scan_path: str) -> list[tuple[str, str, str, str, str]]:
+    """engine|category|label|engine version|definitions entries, `;`-joined."""
+    if cell == "":
+        return []
+    entries = []
+    for entry in cell.split(";"):
+        parts = entry.split("|")
+        if len(parts) != 5 or not all(parts) or any(ord(c) < 32 for c in entry):
+            raise ContractError(f"VT result has malformed detection evidence: {scan_path}")
+        entries.append((parts[0], parts[1], parts[2], parts[3], parts[4]))
+    return entries
+
+
+def check_isolated(
+    by_path: dict[str, dict[str, str]], candidates: Sequence[dict[str, str]]
+) -> None:
+    """Re-derive the isolated-sibling proof from the recorded evidence instead
+    of trusting the gate's label: at most one per release, its engine answered
+    a non-detection for EVERY sibling form on the same version and definitions,
+    and every sibling is fully clean."""
+    isolated = [path for path, row in by_path.items() if row["policy_classification"] == "isolated"]
+    if len(isolated) > 1:
+        raise ContractError(f"more than one isolated candidate in one release: {sorted(isolated)}")
+    for scan_path in isolated:
+        row = by_path[scan_path]
+        target = next(c["target"] for c in candidates if c["scan_path"] == scan_path)
+        siblings = sorted(
+            c["scan_path"] for c in candidates if c["target"] == target and c["scan_path"] != scan_path
+        )
+        engine, _category, _label, version, updated = parse_detections(
+            row["detections"], scan_path=scan_path
+        )[0]
+        head, *answers = row["isolated_evidence"].split(";")
+        if head != f"{engine}|{version}|{updated}":
+            raise ContractError(f"isolated evidence names another engine or definitions: {scan_path}")
+        recorded = {}
+        for answer in answers:
+            sibling, separator, category = answer.partition("=")
+            if not separator or sibling in recorded:
+                raise ContractError(f"isolated evidence is malformed: {scan_path}")
+            recorded[sibling] = category
+        if sorted(recorded) != siblings:
+            raise ContractError(f"isolated evidence does not cover exactly the sibling forms: {scan_path}")
+        if any(category not in NON_DETECTION for category in recorded.values()):
+            raise ContractError(f"isolated evidence records a sibling detection: {scan_path}")
+        if any(by_path[sibling]["policy_classification"] != "clean" for sibling in siblings):
+            raise ContractError(f"an isolated candidate's sibling is not clean: {scan_path}")
+
+
 def load_results(
     path: pathlib.Path, candidates: Sequence[dict[str, str]]
 ) -> dict[str, dict[str, str]]:
     metadata, rows = parse_tsv(
         path,
-        marker="cbm-virustotal-results-v2",
+        marker="cbm-virustotal-results-v3",
         fields=RESULT_FIELDS,
     )
     expected_count = len(candidates)
@@ -408,6 +483,7 @@ def load_results(
         by_path[row["scan_path"]] = row
     if set(by_path) != set(candidate_by_path):
         raise ContractError("VT results are missing candidate objects")
+    check_isolated(by_path, candidates)
 
     completed = [int(row["completed_engines"]) for row in rows]
     if (
@@ -498,7 +574,7 @@ def main(argv: Sequence[str]) -> None:
 
     candidates, object_paths = load_candidates(args.candidates, args.objects_dir)
     results = load_results(args.results, candidates) if args.results else None
-    policy = "virustotal-v2" if results is not None else "unscanned-dry-run"
+    policy = SELECTION_POLICY if results is not None else "unscanned-dry-run"
     candidate_by_tuple = {
         (row["target"], row["variant"]): row for row in candidates
     }
@@ -530,7 +606,9 @@ def main(argv: Sequence[str]) -> None:
                 # smallest artifact first, then progressively more metadata.
                 # A `hard` classification never reaches here - the gate fails
                 # the release before selection - so every candidate below is
-                # either clean or a tolerated single Microsoft `!ml`.
+                # clean, a tolerated single Microsoft `!ml`, or the release's
+                # one `isolated` candidate, which is NEVER shipped (its
+                # siblings are all clean by construction, check_isolated).
                 #
                 # The variants are behaviourally identical, so this picks on
                 # verdict alone: the first clean one in preference order, and
@@ -538,6 +616,8 @@ def main(argv: Sequence[str]) -> None:
                 # a flagged one (still the smallest).
                 order = ("stripped", "debug-stripped", "unstripped")
                 clean = [v for v in order if classifications[v] == "clean"]
+                if "isolated" in classifications.values() and not clean:
+                    raise ContractError(f"isolated candidate without a clean sibling: {target}")
                 if clean:
                     selected_variant = clean[0]
                     if selected_variant == "stripped":
