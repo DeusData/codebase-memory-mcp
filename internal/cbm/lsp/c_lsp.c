@@ -4692,7 +4692,9 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
     const char *kind = ts_node_type(node);
 
     if (ctx->test_definition_owners && ctx->test_definition_owners->has_test_definition_owners &&
-        ctx->test_definition_owners->test_owner_language == CBM_LANG_C) {
+        (ctx->test_definition_owners->test_owner_language == CBM_LANG_C ||
+         (ctx->test_definition_owners->test_owner_language == CBM_LANG_CPP &&
+          strcmp(kind, "compound_statement") == 0))) {
         if (c_process_configured_test_body(ctx, node))
             return;
         /* Nested native functions are independent owners even when they occur
@@ -5585,10 +5587,12 @@ recurse:;
  * name/body spans against an owner row in that fresh tree. Macro arguments are
  * not native function parameters: enter the proved body directly. */
 static bool c_process_configured_test_body(CLSPContext *ctx, TSNode scope) {
-    if (!ctx->test_definition_owners ||
-        ctx->test_definition_owners->test_owner_language != CBM_LANG_C)
-        return false;
     const char *kind = ts_node_type(scope);
+    if (!ctx->test_definition_owners ||
+        (ctx->test_definition_owners->test_owner_language != CBM_LANG_C &&
+         (ctx->test_definition_owners->test_owner_language != CBM_LANG_CPP ||
+          strcmp(kind, "compound_statement") != 0)))
+        return false;
     if (strcmp(kind, "function_definition") != 0 && strcmp(kind, "compound_statement") != 0)
         return false;
     const char *qn = cbm_test_definition_owner_qn(ctx->test_definition_owners, scope);

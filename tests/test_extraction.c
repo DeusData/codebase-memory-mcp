@@ -20,6 +20,7 @@
 #include "iris_export_xml.h"
 #include "helpers.h"    /* cbm_count_branching (walker stack cap) */
 #include "lang_specs.h" /* cbm_lang_spec, cbm_ts_language */
+#include "discover/test_conventions.h"
 
 /* Deep-nesting probes: extraction on a worker-sized stack, crash-isolated. */
 #include "pipeline/worker_pool.h"            /* CBM_WORKER_STACK_SIZE */
@@ -12643,6 +12644,29 @@ TEST(extract_cpp_preproc_signature_gap_issue946) {
     PASS();
 }
 
+TEST(extract_cpp_catch2_test_case_is_a_test_function) {
+    const char *src = "int f() { return 1; }\n"
+                      "TEST_CASE(\"a case\", \"[tag]\") {\n"
+                      "    REQUIRE(f() == 1);\n"
+                      "    SECTION(\"part\") {\n"
+                      "        f();\n"
+                      "    }\n"
+                      "}\n";
+    cbm_test_declarations_t *defaults = cbm_test_declarations_parse(NULL, 0, true);
+    CBMFileResult *r = cbm_extract_file_ex_with_tests(src, (int)strlen(src), CBM_LANG_CPP, "t",
+                                                      "case_tests.cpp", 0, NULL, NULL, NULL, NULL,
+                                                      defaults, NULL);
+    cbm_test_declarations_free(defaults);
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(r->parse_incomplete);
+    ASSERT_NOT_NULL(find_def(r, "f"));
+    const CBMDefinition *test = find_def(r, "TEST_CASE_a_case");
+    ASSERT_NOT_NULL(test);
+    ASSERT_EQ(test->test_role, CBM_TEST_ROLE_CASE);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Macro expansion can produce callable-looking AST nodes, but no callable
  * definition exists in the original span; recovery must fail closed. */
 TEST(extract_cpp_preproc_macro_generated_callable_skipped_issue949) {
@@ -19492,6 +19516,7 @@ SUITE(extraction) {
     RUN_TEST(yaml_infra_bindings_wide_sequence_exceed_old_stack_cap);
     RUN_TEST(extract_c_ifdef_split_brace_fn_recovered_issue961);
     RUN_TEST(extract_cpp_preproc_signature_gap_issue946);
+    RUN_TEST(extract_cpp_catch2_test_case_is_a_test_function);
     RUN_TEST(extract_cpp_preproc_macro_generated_callable_skipped_issue949);
     RUN_TEST(extract_c_ifdef_split_brace_after_include_remapped_issue949);
     RUN_TEST(extract_c_clean_file_no_recovery_duplicates_issue961);

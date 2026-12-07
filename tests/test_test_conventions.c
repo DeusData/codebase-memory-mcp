@@ -406,6 +406,34 @@ static int tc_resolved_from(const CBMFileResult *result, const char *caller, con
     return n;
 }
 
+TEST(conventions_catch2_preset_names_test_case_body_callers) {
+    ASSERT_EQ(tc_init_status, 0);
+    const char *source = "void helper() {}\nTEST_CASE(\"adds numbers\", \"[math]\") { helper(); }\n";
+    cbm_test_declarations_t *disabled = tc_config(NULL, "\"catch2\":false");
+    cbm_test_declarations_t *enabled = tc_config(NULL, "\"catch2\":true");
+    bool parsed = disabled && enabled;
+    CBMFileResult *off = disabled ? tc_extract(source, CBM_LANG_CPP, "src/math.cpp", disabled) : NULL;
+    CBMFileResult *on = enabled ? tc_extract(source, CBM_LANG_CPP, "src/math.cpp", enabled) : NULL;
+    cbm_test_declarations_free(disabled);
+    cbm_test_declarations_free(enabled);
+    const CBMDefinition *test = tc_def(on, "TEST_CASE_adds_numbers");
+    const CBMDefinition *helper = tc_def(on, "helper");
+    bool named = tc_ok(on) && test && helper && test->qualified_name &&
+                 test->test_role == CBM_TEST_ROLE_CASE &&
+                 tc_calls_from(on, "helper", test->qualified_name) == 1 &&
+                 tc_resolved_from(on, test->qualified_name, helper->qualified_name) == 1;
+    bool gap_kept = on && on->parse_incomplete;
+    bool off_unnamed =
+        tc_ok(off) && !tc_def(off, "TEST_CASE_adds_numbers") && off->parse_incomplete;
+    cbm_free_result(off);
+    cbm_free_result(on);
+    ASSERT_TRUE(parsed);
+    ASSERT_TRUE(named);
+    ASSERT_TRUE(gap_kept);
+    ASSERT_TRUE(off_unnamed);
+    PASS();
+}
+
 /* The caller of a call in a gtest body follows the definition's name in both
  * preset states, on the text path and in the C/C++ engine: on, the test's own
  * TEST_Group_Alpha; off, the bare TEST the def walk then mints. A caller name
@@ -848,6 +876,7 @@ SUITE(test_conventions) {
     RUN_TEST(conventions_unsupported_consumed_descriptors_fail_preflight);
     RUN_TEST(conventions_presets_and_languages_are_isolated);
     RUN_TEST(conventions_gtest_preset_names_body_callers);
+    RUN_TEST(conventions_catch2_preset_names_test_case_body_callers);
     RUN_TEST(conventions_snapshot_and_result_strings_are_independently_owned);
     RUN_TEST(conventions_roles_and_errors_survive_compaction_and_spill);
     RUN_TEST(conventions_only_raw_invocations_receive_configured_roles);
