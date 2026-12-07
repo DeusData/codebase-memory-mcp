@@ -1431,10 +1431,11 @@ TEST(mcp_metadata_byte_budget) {
     /* Seed discovery and independent pagination have a reviewed budget:
      * 21 KiB overall (raised from 20 KiB for the infra filters and the
      * topology/deploy/run trace modes: one usage hint per mode keeps them
-     * findable), plus 256 bytes for search_graph pattern descriptions.
+     * findable), plus 512 bytes for search_graph query/pattern descriptions
+     * (256 for the pattern hints, 256 for the BM25-vs-name_pattern guidance).
      * Only detect_changes may exceed the 3200-byte per-tool ceiling,
      * with its own 4096-byte bound. */
-    ASSERT_LT((int)strlen(json), (21 * 1024) + 256);
+    ASSERT_LT((int)strlen(json), (21 * 1024) + 512);
 
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ASSERT_NOT_NULL(doc);
