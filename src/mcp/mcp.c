@@ -9602,6 +9602,147 @@ static const char *trace_edge_args(const cbm_edge_info_t *edge, size_t *out_len)
     return open;
 }
 
+/* Resolve 0-based parameter index for `param_name` from root node properties_json
+ * ("param_names": [...]). Returns -1 if not found. */
+static int trace_find_param_index(const cbm_node_t *nodes, int node_count, const char *param_name) {
+    if (!nodes || node_count <= 0 || !param_name || !param_name[0]) {
+        return -1;
+    }
+    for (int i = 0; i < node_count; i++) {
+        const char *pj = nodes[i].properties_json;
+        if (!pj || !pj[0]) {
+            continue;
+        }
+        yyjson_doc *doc = yyjson_read(pj, strlen(pj), 0);
+        if (!doc) {
+            continue;
+        }
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        yyjson_val *pnames = yyjson_obj_get(root, "param_names");
+        if (yyjson_is_arr(pnames)) {
+            size_t idx = 0, max = 0;
+            yyjson_val *val = NULL;
+            yyjson_arr_foreach(pnames, idx, max, val) {
+                const char *s = yyjson_get_str(val);
+                if (s && strcmp(s, param_name) == 0) {
+                    yyjson_doc_free(doc);
+                    return (int)idx;
+                }
+            }
+        }
+        yyjson_doc_free(doc);
+    }
+    return -1;
+}
+
+static bool trace_arg_matches_param(yyjson_val *arg_obj, const char *param_name, int param_idx) {
+    if (!yyjson_is_obj(arg_obj)) {
+        return false;
+    }
+    if (param_name && param_name[0]) {
+        const char *k = yyjson_get_str(yyjson_obj_get(arg_obj, "k"));
+        if (k && strcmp(k, param_name) == 0) {
+            return true;
+        }
+    }
+    if (param_idx >= 0) {
+        yyjson_val *iv = yyjson_obj_get(arg_obj, "i");
+        if (yyjson_is_int(iv) && yyjson_get_sint(iv) == (int64_t)param_idx) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool trace_edge_matches_param(const cbm_edge_info_t *edge, const char *param_name,
+                                     int param_idx) {
+    size_t alen = 0;
+    const char *ea = trace_edge_args(edge, &alen);
+    if (!ea || alen == 0) {
+        return false;
+    }
+    yyjson_doc *doc = yyjson_read(ea, alen, 0);
+    if (!doc) {
+        return false;
+    }
+    yyjson_val *arr = yyjson_doc_get_root(doc);
+    bool matched = false;
+    if (yyjson_is_arr(arr)) {
+        size_t idx = 0, max = 0;
+        yyjson_val *val = NULL;
+        yyjson_arr_foreach(arr, idx, max, val) {
+            if (trace_arg_matches_param(val, param_name, param_idx)) {
+                matched = true;
+                break;
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    return matched;
+}
+
+/* Return a newly allocated JSON array string containing only the args matching
+ * `param_name` / `param_idx`. Caller must free(*out_buf). */
+static bool trace_edge_args_filtered(const cbm_edge_info_t *edge, const char *param_name,
+                                     int param_idx, char **out_buf, size_t *out_len) {
+    *out_buf = NULL;
+    *out_len = 0;
+    size_t alen = 0;
+    const char *ea = trace_edge_args(edge, &alen);
+    if (!ea || alen == 0) {
+        return false;
+    }
+    yyjson_doc *in_doc = yyjson_read(ea, alen, 0);
+    if (!in_doc) {
+        return false;
+    }
+    yyjson_val *in_arr = yyjson_doc_get_root(in_doc);
+    yyjson_mut_doc *out_doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *out_arr = yyjson_mut_arr(out_doc);
+    yyjson_mut_doc_set_root(out_doc, out_arr);
+    if (yyjson_is_arr(in_arr)) {
+        size_t idx = 0, max = 0;
+        yyjson_val *val = NULL;
+        yyjson_arr_foreach(in_arr, idx, max, val) {
+            if (trace_arg_matches_param(val, param_name, param_idx)) {
+                yyjson_mut_val *copied = yyjson_val_mut_copy(out_doc, val);
+                if (copied) {
+                    yyjson_mut_arr_add_val(out_arr, copied);
+                }
+            }
+        }
+    }
+    *out_buf = yyjson_mut_write(out_doc, 0, out_len);
+    yyjson_mut_doc_free(out_doc);
+    yyjson_doc_free(in_doc);
+    return *out_buf != NULL && *out_len > 0;
+}
+
+static void trace_filter_by_param(cbm_traverse_result_t *tr, const cbm_node_t *roots,
+                                  int root_count, bool inbound, const char *param_name,
+                                  int param_idx) {
+    if (!tr || tr->visited_count <= 0) {
+        return;
+    }
+    trace_edge_context_t ctx = {
+        .full = tr,
+        .roots = roots,
+        .root_count = root_count,
+        .inbound = inbound,
+    };
+    int write_idx = 0;
+    for (int i = 0; i < tr->visited_count; i++) {
+        const cbm_edge_info_t *pred = trace_predecessor_edge(&ctx, &tr->visited[i]);
+        if (trace_edge_matches_param(pred, param_name, param_idx)) {
+            if (write_idx != i) {
+                tr->visited[write_idx] = tr->visited[i];
+            }
+            write_idx++;
+        }
+    }
+    tr->visited_count = write_idx;
+}
+
 /* Classify a resolver strategy into the CLOSED public vocabulary.
  *
  * The indexer records ~20 internal strategy names on CALLS edges
@@ -9694,7 +9835,8 @@ static bool trace_edge_evidence(const cbm_edge_info_t *edge, const char **class_
  * segment); the per-item JSON key envelope was 84% of the legacy payload. */
 static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result_t *tr,
                               bool risk_labels, bool include_tests, bool data_flow,
-                              bool include_evidence, const trace_edge_context_t *edge_ctx) {
+                              bool include_evidence, const trace_edge_context_t *edge_ctx,
+                              const char *param_name, int param_idx) {
     int visible = 0;
     for (int i = 0; i < tr->visited_count; i++) {
         if (!include_tests && is_test_file(tr->visited[i].node.file_path)) {
@@ -9753,14 +9895,25 @@ static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
             }
         }
         if (data_flow) {
-            size_t alen = 0;
-            const char *ea = trace_edge_args(predecessor, &alen);
-            if (ea && alen > 0) {
-                char *args = cbm_strndup(ea, alen);
-                cbm_tree_cell_str(sb, args ? args : "", false);
-                free(args);
+            if (param_name && param_name[0]) {
+                char *filtered = NULL;
+                size_t flen = 0;
+                if (trace_edge_args_filtered(predecessor, param_name, param_idx, &filtered, &flen)) {
+                    cbm_tree_cell_str(sb, filtered, false);
+                } else {
+                    cbm_tree_cell_str(sb, "", false);
+                }
+                free(filtered);
             } else {
-                cbm_tree_cell_str(sb, "", false);
+                size_t alen = 0;
+                const char *ea = trace_edge_args(predecessor, &alen);
+                if (ea && alen > 0) {
+                    char *args = cbm_strndup(ea, alen);
+                    cbm_tree_cell_str(sb, args ? args : "", false);
+                    free(args);
+                } else {
+                    cbm_tree_cell_str(sb, "", false);
+                }
             }
         }
         cbm_tree_row_end(sb);
@@ -10422,7 +10575,8 @@ static int trace_watermark_next_index(const cbm_traverse_result_t *tr, int hop, 
 static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result_t *tr,
                                         bool risk_labels, bool include_tests, bool data_flow,
                                         bool include_evidence,
-                                        const trace_edge_context_t *edge_ctx) {
+                                        const trace_edge_context_t *edge_ctx,
+                                        const char *param_name, int param_idx) {
     yyjson_mut_val *leg = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_str(doc, leg, "qn_rule",
                            "qn = qn_prefix == \"\" ? name : qn_prefix + \".\" + name");
@@ -10503,17 +10657,33 @@ static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result
             }
         }
         if (data_flow) {
-            size_t alen = 0;
-            const char *ea = trace_edge_args(predecessor, &alen);
-            if (ea && alen > 0) {
-                yyjson_mut_val *av = yyjson_mut_rawn(doc, ea, alen);
-                if (av) {
-                    yyjson_mut_arr_add_val(row, av);
+            if (param_name && param_name[0]) {
+                char *filtered = NULL;
+                size_t flen = 0;
+                if (trace_edge_args_filtered(predecessor, param_name, param_idx, &filtered, &flen)) {
+                    yyjson_mut_val *av = yyjson_mut_rawncpy(doc, filtered, flen);
+                    if (av) {
+                        yyjson_mut_arr_add_val(row, av);
+                    } else {
+                        yyjson_mut_arr_add_str(doc, row, "");
+                    }
                 } else {
                     yyjson_mut_arr_add_str(doc, row, "");
                 }
+                free(filtered);
             } else {
-                yyjson_mut_arr_add_str(doc, row, "");
+                size_t alen = 0;
+                const char *ea = trace_edge_args(predecessor, &alen);
+                if (ea && alen > 0) {
+                    yyjson_mut_val *av = yyjson_mut_rawn(doc, ea, alen);
+                    if (av) {
+                        yyjson_mut_arr_add_val(row, av);
+                    } else {
+                        yyjson_mut_arr_add_str(doc, row, "");
+                    }
+                } else {
+                    yyjson_mut_arr_add_str(doc, row, "");
+                }
             }
         }
         yyjson_mut_arr_add_val(cur_rows, row);
@@ -10637,7 +10807,8 @@ static void bfs_to_adaptive_tree_table(cbm_sb_t *sb, const char *key, cbm_traver
 
     cbm_sb_t flat;
     cbm_sb_init(&flat);
-    bfs_to_toon_table(&flat, key, tr, false, include_tests, false, include_evidence, edge_ctx);
+    bfs_to_toon_table(&flat, key, tr, false, include_tests, false, include_evidence, edge_ctx,
+                      NULL, -1);
     char *flat_text = cbm_sb_finish(&flat);
     if (flat_text && (!grouped_text || strlen(flat_text) < strlen(grouped_text))) {
         cbm_sb_append(sb, flat_text);
@@ -11220,6 +11391,16 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
             bfs_union_same_name(store, nodes, node_count, "inbound", edge_types, edge_type_count,
                                 depth, MCP_BFS_LIMIT_MAX, edge_data_limit, &tr_in);
     }
+    int param_idx = -1;
+    if (traversal_rc == CBM_STORE_OK && data_flow && param_name && param_name[0]) {
+        param_idx = trace_find_param_index(nodes, node_count, param_name);
+        if (do_outbound) {
+            trace_filter_by_param(&tr_out, nodes, node_count, false, param_name, param_idx);
+        }
+        if (do_inbound) {
+            trace_filter_by_param(&tr_in, nodes, node_count, true, param_name, param_idx);
+        }
+    }
     if (traversal_rc != CBM_STORE_OK) {
         cbm_store_traverse_free(&tr_out);
         cbm_store_traverse_free(&tr_in);
@@ -11426,7 +11607,8 @@ render_trace_output:;
             cbm_tree_scalar_str(&sb, "callees_total_relation", out_relation);
             if (flat_trace) {
                 bfs_to_toon_table(&sb, "callees", &view_out, render_risk, include_tests,
-                                  render_data_flow, render_evidence, &out_edge_ctx);
+                                  render_data_flow, render_evidence, &out_edge_ctx, param_name,
+                                  param_idx);
             } else {
                 bfs_to_adaptive_tree_table(&sb, "callees", &view_out, include_tests,
                                            render_evidence, &out_edge_ctx);
@@ -11446,7 +11628,8 @@ render_trace_output:;
             cbm_tree_scalar_str(&sb, "callers_total_relation", in_relation);
             if (flat_trace) {
                 bfs_to_toon_table(&sb, "callers", &view_in, render_risk, include_tests,
-                                  render_data_flow, render_evidence, &in_edge_ctx);
+                                  render_data_flow, render_evidence, &in_edge_ctx, param_name,
+                                  param_idx);
             } else {
                 bfs_to_adaptive_tree_table(&sb, "callers", &view_in, include_tests, render_evidence,
                                            &in_edge_ctx);
@@ -11518,7 +11701,8 @@ render_trace_output:;
                 doc, root, "callees",
                 bfs_to_tree_json(doc, &view_out, risk_labels && emit_optional_fields, include_tests,
                                  data_flow && emit_optional_fields,
-                                 include_evidence && emit_optional_fields, &out_edge_ctx));
+                                 include_evidence && emit_optional_fields, &out_edge_ctx,
+                                 param_name, param_idx));
         }
         if (emit_possibles) {
             yyjson_mut_obj_add_val(doc, root, "possible_callees",
@@ -11537,7 +11721,8 @@ render_trace_output:;
                 doc, root, "callers",
                 bfs_to_tree_json(doc, &view_in, risk_labels && emit_optional_fields, include_tests,
                                  data_flow && emit_optional_fields,
-                                 include_evidence && emit_optional_fields, &in_edge_ctx));
+                                 include_evidence && emit_optional_fields, &in_edge_ctx,
+                                 param_name, param_idx));
         }
         if (trace_truncated) {
             yyjson_mut_obj_add_bool(doc, root, "truncated", true);

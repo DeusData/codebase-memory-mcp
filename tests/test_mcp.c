@@ -29005,6 +29005,121 @@ TEST(search_code_scan_in_process_limits_and_failures) {
 #undef SCAN_FS
 #undef SCAN_RS
 
+TEST(trace_path_data_flow_filters_by_parameter_name_issue3281) {
+    const char *project = "trace-param-filter-3281";
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(":memory:");
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+
+    cbm_node_t fetch = {
+        .project = project,
+        .label = "Function",
+        .name = "fetch",
+        .qualified_name = "app.fetch",
+        .file_path = "app.py",
+        .start_line = 1,
+        .end_line = 2,
+        .properties_json = "{\"param_names\":[\"url\",\"token\"]}",
+    };
+    cbm_node_t handler_a = {
+        .project = project,
+        .label = "Function",
+        .name = "handler_a",
+        .qualified_name = "app.handler_a",
+        .file_path = "app.py",
+        .start_line = 4,
+        .end_line = 5,
+    };
+    cbm_node_t handler_kw = {
+        .project = project,
+        .label = "Function",
+        .name = "handler_kw",
+        .qualified_name = "app.handler_kw",
+        .file_path = "app.py",
+        .start_line = 7,
+        .end_line = 8,
+    };
+    int64_t fetch_id = cbm_store_upsert_node(store, &fetch);
+    int64_t a_id = cbm_store_upsert_node(store, &handler_a);
+    int64_t kw_id = cbm_store_upsert_node(store, &handler_kw);
+    ASSERT_GT(fetch_id, 0);
+    ASSERT_GT(a_id, 0);
+    ASSERT_GT(kw_id, 0);
+
+    cbm_edge_t edges[] = {
+        {.project = project,
+         .source_id = a_id,
+         .target_id = fetch_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"e\":\"u\"},{\"i\":1,\"e\":\"t\"}]}"},
+        {.project = project,
+         .source_id = kw_id,
+         .target_id = fetch_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"k\":\"token\",\"e\":\"tok\"}]}"},
+    };
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        ASSERT_GT(cbm_store_insert_edge(store, &edges[i]), 0);
+    }
+
+    /* 1. Positional parameter "url" (index 0): only handler_a matches, args filtered to i=0. */
+    char *resp_url = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"fetch\","
+        "\"direction\":\"inbound\",\"mode\":\"data_flow\",\"parameter_name\":\"url\","
+        "\"format\":\"json\"}");
+    char *in_url = extract_text_content(resp_url);
+    ASSERT_NOT_NULL(in_url);
+    yyjson_doc *doc_url = yyjson_read(in_url, strlen(in_url), 0);
+    ASSERT_NOT_NULL(doc_url);
+    yyjson_val *root_url = yyjson_doc_get_root(doc_url);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root_url, "callers_total")), 1);
+    yyjson_val *row_a = trace_grouped_row_named(yyjson_obj_get(root_url, "callers"), "handler_a", NULL);
+    ASSERT_NOT_NULL(row_a);
+    yyjson_val *args_a = yyjson_arr_get(row_a, 2);
+    ASSERT_EQ(yyjson_arr_size(args_a), 1);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(args_a, 0), "e")), "u");
+    ASSERT_NULL(trace_grouped_row_named(yyjson_obj_get(root_url, "callers"), "handler_kw", NULL));
+    yyjson_doc_free(doc_url);
+    free(in_url);
+    free(resp_url);
+
+    /* 2. Parameter "token" (index 1 or keyword "token"): both handler_a and handler_kw match. */
+    char *resp_tok = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"fetch\","
+        "\"direction\":\"inbound\",\"mode\":\"data_flow\",\"parameter_name\":\"token\","
+        "\"format\":\"json\"}");
+    char *in_tok = extract_text_content(resp_tok);
+    ASSERT_NOT_NULL(in_tok);
+    yyjson_doc *doc_tok = yyjson_read(in_tok, strlen(in_tok), 0);
+    ASSERT_NOT_NULL(doc_tok);
+    yyjson_val *root_tok = yyjson_doc_get_root(doc_tok);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root_tok, "callers_total")), 2);
+    yyjson_doc_free(doc_tok);
+    free(in_tok);
+    free(resp_tok);
+
+    /* 3. Nonexistent parameter "nosuchparam": 0 callers match. */
+    char *resp_none = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"fetch\","
+        "\"direction\":\"inbound\",\"mode\":\"data_flow\",\"parameter_name\":\"nosuchparam\","
+        "\"format\":\"json\"}");
+    char *in_none = extract_text_content(resp_none);
+    ASSERT_NOT_NULL(in_none);
+    yyjson_doc *doc_none = yyjson_read(in_none, strlen(in_none), 0);
+    ASSERT_NOT_NULL(doc_none);
+    yyjson_val *root_none = yyjson_doc_get_root(doc_none);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root_none, "callers_total")), 0);
+    yyjson_doc_free(doc_none);
+    free(in_none);
+    free(resp_none);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 SUITE(mcp) {
     RUN_TEST(tool_check_index_coverage_parse_gap_precedes_unresolved_calls);
     RUN_TEST(index_repository_async_and_status_refused_without_daemon_issue2144);
@@ -29543,4 +29658,5 @@ SUITE(mcp_mutation_guard) {
     RUN_TEST(tool_corrupt_store_cleanup_preserves_existing_backup_and_uses_unique_name);
     RUN_TEST(tool_corrupt_store_cleanup_publish_failure_preserves_db_and_wal);
     RUN_TEST(tool_corrupt_store_cleanup_publishes_complete_wal_snapshot_before_delete);
+    RUN_TEST(trace_path_data_flow_filters_by_parameter_name_issue3281);
 }
