@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Pin the MSYS2 CLANG64 (Windows x86_64) toolchain to the exact package set
-# that every Windows x86_64 job used through 2026-12-02.
+# Pin every installed MSYS2 CLANG64 (Windows x86_64) package to the package set
+# of the crash-free 2026-12-02 runs (scripts/ci/msys2-clang64-lock.txt).
 #
 # Why: between 2026-12-02 and 2026-12-04 MSYS2 moved CLANG64 from LLVM 22.1.8
 # to 23.1.5 and the mingw-w64 runtime from r426 to r598. Since then, Windows
@@ -8,10 +8,15 @@
 # at the first test of a suite (extraction_imports, rust_lsp, c_lsp_b,
 # java_lsp), which never happened on the earlier set. The release binary is
 # built with the same toolchain, so it is pinned here too until the cause is
-# understood. Installed with `pacman -U` from the official repository, which
-# verifies each package's signature against the MSYS2 keyring.
+# understood.
 #
-# Other MSYSTEMs (CLANGARM64) are left alone: they show no such crash.
+# The whole installed set is pinned, not only the compiler: other CLANG64 tools
+# (ccache, Python) are linked against the shared C++ runtime, so downgrading the
+# runtime alone leaves them unable to start. Packages come from the official
+# repository via `pacman -U`, which verifies each signature against the MSYS2
+# keyring. The script fails closed on any installed CLANG64 package the lock
+# does not list, on an inconsistent package database, and on any compiler
+# other than clang 22.1.8. Other MSYSTEMs (CLANGARM64) are left alone.
 set -euo pipefail
 
 if [ "${MSYSTEM:-}" != "CLANG64" ]; then
@@ -19,30 +24,59 @@ if [ "${MSYSTEM:-}" != "CLANG64" ]; then
   exit 0
 fi
 
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+lock="${here}/msys2-clang64-lock.txt"
 repo="https://repo.msys2.org/mingw/clang64"
-pkgs=(
-  mingw-w64-clang-x86_64-clang-22.1.8-3
-  mingw-w64-clang-x86_64-clang-libs-22.1.8-3
-  mingw-w64-clang-x86_64-compiler-rt-22.1.8-3
-  mingw-w64-clang-x86_64-lld-22.1.8-3
-  mingw-w64-clang-x86_64-llvm-libs-22.1.8-3
-  mingw-w64-clang-x86_64-llvm-tools-22.1.8-3
-  mingw-w64-clang-x86_64-libc++-22.1.8-1
-  mingw-w64-clang-x86_64-libunwind-22.1.8-1
-  mingw-w64-clang-x86_64-crt-14.0.0.r426.g4564ee4b5-1
-  mingw-w64-clang-x86_64-headers-14.0.0.r426.g4564ee4b5-1
-  mingw-w64-clang-x86_64-libwinpthread-14.0.0.r426.g4564ee4b5-1
-  mingw-w64-clang-x86_64-winpthreads-14.0.0.r426.g4564ee4b5-1
+prefix="mingw-w64-clang-x86_64-"
+
+declare -A want=()
+while read -r name version; do
+  case "${name}" in ""|\#*) continue ;; esac
+  want["${name}"]="${version}"
+done < "${lock}"
+
+# Packages renamed since 2026-12-02: <current name> -> <name in the lock>.
+declare -A renamed=(
+  ["${prefix}sqlite"]="${prefix}sqlite3"
 )
 
+url_of() { local n="$1" v="$2"; printf '%s/%s-%s-any.pkg.tar.zst' "${repo}" "${n//+/%2B}" "${v}"; }
+
 urls=()
-for p in "${pkgs[@]}"; do
-  urls+=("${repo}/${p//+/%2B}-any.pkg.tar.zst")
-done
+remove=()
+unlocked=()
+while read -r name version; do
+  [ -n "${name}" ] || continue
+  if [ -n "${renamed[${name}]:-}" ]; then
+    target="${renamed[${name}]}"
+    remove+=("${name}")
+    urls+=("$(url_of "${target}" "${want[${target}]}")")
+    continue
+  fi
+  if [ -z "${want[${name}]:-}" ]; then
+    unlocked+=("${name} ${version}")
+    continue
+  fi
+  if [ "${version}" != "${want[${name}]}" ]; then
+    urls+=("$(url_of "${name}" "${want[${name}]}")")
+  fi
+done < <(pacman -Q | awk -v p="${prefix}" 'index($1, p) == 1 { print $1, $2 }')
 
-pacman -U --noconfirm "${urls[@]}"
+if [ "${#unlocked[@]}" -gt 0 ]; then
+  echo "msys2-pin-clang64-toolchain: installed packages missing from ${lock}:" >&2
+  printf '  %s\n' "${unlocked[@]}" >&2
+  exit 1
+fi
 
-# Fail closed: the build must not silently fall back to another compiler.
+if [ "${#remove[@]}" -gt 0 ]; then
+  pacman -Rdd --noconfirm "${remove[@]}"
+fi
+if [ "${#urls[@]}" -gt 0 ]; then
+  pacman -U --noconfirm "${urls[@]}"
+fi
+
+# Fail closed: a consistent database and the pinned compiler, nothing else.
+pacman -Dk
 got="$(clang --version | head -n 1)"
 echo "msys2-pin-clang64-toolchain: ${got}"
 case "${got}" in
