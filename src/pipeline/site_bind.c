@@ -1203,10 +1203,9 @@ typedef struct {
 enum { SB_ANY_FILE = -2, SB_OTHER_FILES = -3 };
 
 /* The site a lookup is for (set per call, and per import for its path): its
- * file's facts, its byte and the innermost body around it (-1: none). A
- * candidate's access is judged from it. */
+ * file's facts and the innermost body around its position (-1: none); the
+ * position itself is not kept. A candidate's access is judged from it. */
 static _Thread_local const struct sb_lex *sb_site_lx;
-static _Thread_local uint32_t sb_site_pos;
 static _Thread_local int sb_site_body;
 /* At the wildcard and package levels an inaccessible candidate is passed over,
  * as the compilers pass it over; anywhere else (an explicit import, a
@@ -1218,7 +1217,6 @@ static _Thread_local bool sb_access_skip;
 static void sb_site_forget(const struct sb_lex *lx) {
     if (sb_site_lx == lx) {
         sb_site_lx = NULL;
-        sb_site_pos = 0;
         sb_site_body = CBM_NOT_FOUND;
     }
 }
@@ -1226,7 +1224,6 @@ static void sb_site_forget(const struct sb_lex *lx) {
 static void sb_site_set(const struct sb_lex *lx, uint32_t pos) {
     uint64_t steps = 0; /* one search per site, not per candidate */
     sb_site_lx = lx;
-    sb_site_pos = pos;
     sb_site_body = lx && lx->nbodies > 0
                        ? sb_extent_at(lx->bodies, sizeof(*lx->bodies), lx->body_parent, 0,
                                       lx->nbodies, pos, &steps)
