@@ -5365,6 +5365,46 @@ static const char **extract_julia_base_classes(CBMArena *a, TSNode node, const c
     return result;
 }
 
+/* IEC 61131-3 ST: `FUNCTION_BLOCK A EXTENDS B IMPLEMENTS I1, I2` and
+ * `INTERFACE I EXTENDS J, K` tag EVERY base name with a repeated `extends` /
+ * `implements` field (the separating ',' tokens carry the field too), so the
+ * first-match field probe of extract_base_classes would keep only one base.
+ * Collect every named child in either field — identifier or
+ * qualified_identifier. Whether an edge becomes IMPLEMENTS or INHERITS is
+ * decided later from the target's label. */
+static const char **st_base_classes(CBMArena *a, TSNode node, const char *source) {
+    const char *pbases[MAX_BASES];
+    int pc = 0;
+    uint32_t nc = ts_node_child_count(node);
+    for (uint32_t i = 0; i < nc && pc < MAX_BASES_MINUS_1; i++) {
+        const char *fn = ts_node_field_name_for_child(node, i);
+        if (!fn || (strcmp(fn, "extends") != 0 && strcmp(fn, "implements") != 0)) {
+            continue;
+        }
+        TSNode bn_node = ts_node_child(node, i);
+        if (!ts_node_is_named(bn_node)) {
+            continue;
+        }
+        char *bn = cbm_node_text(a, bn_node, source);
+        if (bn && bn[0]) {
+            pbases[pc++] = bn;
+        }
+    }
+    if (pc == 0) {
+        return NULL;
+    }
+    const char **result =
+        (const char **)cbm_arena_alloc(a, (pc + NULL_TERM) * sizeof(const char *));
+    if (!result) {
+        return NULL;
+    }
+    for (int i = 0; i < pc; i++) {
+        result[i] = pbases[i];
+    }
+    result[pc] = NULL;
+    return result;
+}
+
 static const char **extract_base_classes(CBMArena *a, TSNode node, const char *source,
                                          CBMLanguage lang) {
     // ObjectScript: `Class X Extends (A, B)` — bases are class_name children of
@@ -5694,6 +5734,16 @@ static const char **extract_base_classes(CBMArena *a, TSNode node, const char *s
                                        "inheritance_specifier",
                                        NULL};
     return find_base_from_children(a, node, source, base_types);
+}
+
+/* Base names of a class-like definition: ST collects its repeated fields in
+ * st_base_classes, every other language goes through extract_base_classes. */
+static const char **class_base_names(CBMArena *a, TSNode node, const char *source,
+                                     CBMLanguage lang) {
+    if (lang == CBM_LANG_ST) {
+        return st_base_classes(a, node, source);
+    }
+    return extract_base_classes(a, node, source, lang);
 }
 
 // Classify class label from AST node kind
@@ -10466,6 +10516,10 @@ static void extract_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJC) {
         name_node = cbm_find_child_by_kind(node, "identifier");
     }
+    // Dart: a mixin's name is its first identifier child (no "name" field).
+    if (ts_node_is_null(name_node)) {
+        name_node = cbm_dart_mixin_name(ctx->language, node);
+    }
     // ObjectScript UDL: class name is a `class_name` child (no "name" field).
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJECTSCRIPT_UDL) {
         name_node = cbm_find_child_by_kind(node, "class_name");
@@ -10945,7 +10999,7 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
             }
         }
     }
-    def.base_classes = extract_base_classes(a, node, ctx->source, ctx->language);
+    def.base_classes = class_base_names(a, node, ctx->source, ctx->language);
     if (ctx->language == CBM_LANG_PHP) {
         extract_php_member_bases(ctx, a, node, &def);
     }
@@ -11203,6 +11257,18 @@ static TSNode find_class_body(TSNode class_node, CBMLanguage lang) {
     // The grammar tags every member with a `body` field, so the field lookup
     // below would return the first member as the body: decide this first.
     if (lang == CBM_LANG_VISUALBASIC) {
+        return class_node;
+    }
+    /* Structured Text must be answered BEFORE the generic field-name probe
+     * below. A FUNCTION_BLOCK / PROGRAM / INTERFACE keeps its METHOD, PROPERTY
+     * and VAR members as DIRECT children, but the ST grammar also tags a
+     * trailing body statement with the field name "body". The probe would grab
+     * that single statement and return it as if it were the member container,
+     * so every member of a block that ends in a statement would be lost.
+     * Iterate the declaration itself, as ObjC/Squirrel/Smali do below - those
+     * simply never expose a "body" field, which is why answering them after
+     * the probe is harmless. */
+    if (lang == CBM_LANG_ST) {
         return class_node;
     }
     // Try field names first
@@ -15500,6 +15566,9 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const char 
     TSNode name_node = ts_node_child_by_field_name(node, TS_FIELD("name"));
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJC) {
         name_node = cbm_find_child_by_kind(node, "identifier");
+    }
+    if (ts_node_is_null(name_node)) {
+        name_node = cbm_dart_mixin_name(ctx->language, node);
     }
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_SWIFT) {
         name_node = cbm_find_child_by_kind(node, "type_identifier");

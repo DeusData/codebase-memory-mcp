@@ -90,110 +90,6 @@ static int tf_maybe_run_windows_memory_limit_probe(int argc, char **argv) {
     return -1;
 }
 
-#ifdef _WIN32
-static bool tf_invoked_as_windows_git_module(void) {
-    /* CreateProcessW authenticates the executable with lpApplicationName, but
-     * the child CRT derives argv[0] from the separately supplied command line.
-     * Inspect the actual loaded module so the copied git.exe probe cannot fall
-     * through into the ordinary test runner when argv[0] is merely "git". */
-    wchar_t image[32768];
-    DWORD image_length = GetModuleFileNameW(NULL, image, (DWORD)(sizeof(image) / sizeof(image[0])));
-    if (image_length == 0 || image_length >= (DWORD)(sizeof(image) / sizeof(image[0]))) {
-        return false;
-    }
-    const wchar_t *base = image;
-    for (const wchar_t *cursor = image; *cursor; cursor++) {
-        if (*cursor == L'/' || *cursor == L'\\') {
-            base = cursor + 1;
-        }
-    }
-    return CompareStringOrdinal(base, -1, L"git.exe", -1, TRUE) == CSTR_EQUAL;
-}
-#endif
-
-static bool tf_invoked_as_blocking_git(const char *argv0) {
-    if (!getenv(TF_BLOCKING_GIT_MARKER_ENV)) {
-        return false;
-    }
-#ifdef _WIN32
-    (void)argv0;
-    return tf_invoked_as_windows_git_module();
-#else
-    if (!argv0 || !argv0[0]) {
-        return false;
-    }
-    const char *base = argv0;
-    for (const char *cursor = argv0; *cursor; cursor++) {
-        if (*cursor == '/' || *cursor == '\\') {
-            base = cursor + 1;
-        }
-    }
-    return strcmp(base, "git") == 0 || strcmp(base, "git.exe") == 0 || strcmp(base, "GIT.EXE") == 0;
-#endif
-}
-
-#ifdef _WIN32
-static BOOL WINAPI tf_blocking_git_control_handler(DWORD event) {
-    return event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT;
-}
-#endif
-
-static int tf_maybe_run_blocking_git_probe(int argc, char **argv) {
-    (void)argc;
-#ifdef _WIN32
-    bool windows_git_module = tf_invoked_as_windows_git_module();
-    if (windows_git_module && !getenv(TF_BLOCKING_GIT_MARKER_ENV)) {
-        (void)puts("TF_BLOCKING_GIT_DIAGNOSTIC marker_environment_missing");
-        (void)fflush(stdout);
-        return 32;
-    }
-#endif
-    if (!argv || !tf_invoked_as_blocking_git(argv[0])) {
-        return -1;
-    }
-    const char *marker_path = getenv(TF_BLOCKING_GIT_MARKER_ENV);
-    errno = 0;
-#ifdef _WIN32
-    SetLastError(ERROR_SUCCESS);
-#endif
-    FILE *marker = cbm_fopen(marker_path, "wbx");
-    if (!marker) {
-        /* The first invocation already owns the blocking role. detect_changes
-         * runs two more git commands after it terminates; those must not block. */
-#ifdef _WIN32
-        int marker_errno = errno;
-        DWORD marker_error = GetLastError();
-        bool marker_exists = cbm_file_exists(marker_path);
-        (void)printf("TF_BLOCKING_GIT_DIAGNOSTIC marker_open_failed errno=%d win_error=%lu "
-                     "exists=%d\n",
-                     marker_errno, (unsigned long)marker_error, marker_exists ? 1 : 0);
-        (void)fflush(stdout);
-        return marker_exists ? 0 : 30;
-#else
-        return cbm_file_exists(marker_path) ? 0 : 30;
-#endif
-    }
-#ifdef _WIN32
-    unsigned long long process_id = (unsigned long long)GetCurrentProcessId();
-#else
-    unsigned long long process_id = (unsigned long long)getpid();
-#endif
-    bool published =
-        fprintf(marker, "%llu\n", process_id) > 0 && fflush(marker) == 0 && fclose(marker) == 0;
-    if (!published) {
-        return 31;
-    }
-#ifdef _WIN32
-    (void)SetConsoleCtrlHandler(tf_blocking_git_control_handler, TRUE);
-#else
-    (void)signal(SIGTERM, SIG_IGN);
-    (void)signal(SIGINT, SIG_IGN);
-#endif
-    for (;;) {
-        cbm_usleep(100000);
-    }
-}
-
 /* Test handlers that exercise the production index_repository flow must never
  * inherit the user's real cache. Individual tests may temporarily override
  * this sentinel and restore it; atexit removes anything left behind by an
@@ -1597,6 +1493,7 @@ extern void suite_workspace(void);
 extern void suite_platform(void);
 extern void suite_diagnostics(void);
 extern void suite_complexity(void);
+extern void suite_complexity_b(void);
 extern void suite_subprocess(void);
 extern void suite_private_file_lock(void);
 extern void suite_lock_registry(void);
@@ -1621,6 +1518,8 @@ extern void suite_test_impact_profiles(void);
 extern void suite_test_impact_changes(void);
 extern void suite_test_impact_origins(void);
 extern void suite_test_impact_git(void);
+extern void suite_test_impact_git_b(void);
+extern void suite_test_impact_git_c(void);
 extern void suite_test_impact_tree(void);
 extern void suite_test_impact_tree_read(void);
 extern void suite_test_impact_inventory(void);
@@ -1633,6 +1532,7 @@ extern void suite_test_impact_runner_filter(void);
 extern void suite_store_search(void);
 extern void suite_cypher(void);
 extern void suite_mcp(void);
+extern void suite_mcp_supervisor(void);
 extern void suite_mcp_mutation_guard(void);
 extern void suite_index_supervisor(void);
 extern void suite_daemon(void);
@@ -1663,12 +1563,15 @@ extern void suite_discover(void);
 extern void suite_graph_buffer(void);
 extern void suite_registry(void);
 extern void suite_pipeline(void);
+extern void suite_pipeline_d(void);
 extern void suite_pipeline_b(void);
+extern void suite_pipeline_c(void);
 extern void suite_pipeline_objectscript_timeout(void);
 extern void suite_pipeline_conventions(void);
 extern void suite_pipeline_frozen(void);
 extern void suite_importance(void);
 extern void suite_pipeline_semantic_manifest_repro(void);
+extern void suite_pipeline_semantic_manifest_repro_b(void);
 extern void suite_cross_repo(void);
 extern void suite_index_resilience(void);
 extern void suite_index_format(void);
@@ -1676,6 +1579,7 @@ extern void suite_fqn(void);
 extern void suite_route_canon(void);
 extern void suite_path_alias(void);
 extern void suite_site_bind(void);
+extern void suite_site_bind_dart(void);
 extern void suite_scope_facts(void);
 extern void suite_include_path(void);
 extern void suite_scope_closure(void);
@@ -1687,6 +1591,7 @@ extern void suite_artifact(void);
 extern void suite_sqlite_writer(void);
 extern void suite_go_lsp(void);
 extern void suite_c_lsp(void);
+extern void suite_c_lsp_b(void);
 extern void suite_php_lsp(void);
 extern void suite_member_walk(void);
 extern void suite_php_member_walk(void);
@@ -1705,6 +1610,7 @@ extern void suite_java_lsp(void);
 extern void suite_java_lsp_coverage(void);
 extern void suite_java_typed_calls(void);
 extern void suite_java_type_scope(void);
+extern void suite_java_type_scope_b(void);
 extern void suite_kotlin_lsp(void);
 extern void suite_kotlin_typed_calls(void);
 extern void suite_kotlin_type_scope(void);
@@ -1719,6 +1625,9 @@ extern void suite_traces(void);
 extern void suite_configlink(void);
 extern void suite_doclinks(void);
 extern void suite_doc_mentions(void);
+extern void suite_doc_mentions_e(void);
+extern void suite_doc_mentions_b(void);
+extern void suite_doc_mentions_d(void);
 extern void suite_doc_mentions_cost(void);
 extern void suite_doc_mentions_msbuild(void);
 extern void suite_doc_links_md(void);
@@ -1736,6 +1645,7 @@ extern void suite_diagrams(void);
 extern void suite_openapi(void);
 extern void suite_infrascan(void);
 extern void suite_cli(void);
+extern void suite_cli_b(void);
 extern void suite_runtime_settings(void);
 extern void suite_agent_clients(void);
 extern void suite_agent_profiles(void);
@@ -1788,6 +1698,7 @@ extern void suite_grammar_probe_c(void);
 extern void suite_grammar_probe_d(void);
 extern void suite_grammar_probe_e(void);
 extern void suite_grammar_probe_f(void);
+extern void suite_grammar_probe_f_b(void);
 extern void suite_grammar_probe_g(void);
 extern void suite_incremental(void);
 extern void suite_semantic(void);
@@ -2439,6 +2350,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(platform);
     RUN_SELECTED_SUITE(diagnostics);
     RUN_SELECTED_SUITE(complexity);
+    RUN_SELECTED_SUITE(complexity_b);
     RUN_SELECTED_SUITE(subprocess);
     RUN_SELECTED_SUITE(private_file_lock);
     RUN_SELECTED_SUITE(lock_registry);
@@ -2468,6 +2380,8 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(test_impact_changes);
     RUN_SELECTED_SUITE(test_impact_origins);
     RUN_SELECTED_SUITE(test_impact_git);
+    RUN_SELECTED_SUITE(test_impact_git_b);
+    RUN_SELECTED_SUITE(test_impact_git_c);
     RUN_SELECTED_SUITE(test_impact_tree);
     RUN_SELECTED_SUITE(test_impact_tree_read);
     RUN_SELECTED_SUITE(test_impact_inventory);
@@ -2488,6 +2402,7 @@ int main(int argc, char **argv) {
 
     /* MCP Server (M9) */
     RUN_SELECTED_SUITE(mcp);
+    RUN_SELECTED_SUITE(mcp_supervisor);
     RUN_SELECTED_SUITE(mcp_mutation_guard);
     RUN_SELECTED_SUITE(index_supervisor);
 
@@ -2523,13 +2438,16 @@ int main(int argc, char **argv) {
     /* Pipeline (M8) */
     RUN_SELECTED_SUITE(registry);
     RUN_SELECTED_SUITE(pipeline);
+    RUN_SELECTED_SUITE(pipeline_d);
     RUN_SELECTED_SUITE(pipeline_b);
+    RUN_SELECTED_SUITE(pipeline_c);
     RUN_SELECTED_SUITE(pipeline_objectscript_timeout);
     RUN_SELECTED_SUITE(pipeline_conventions);
     RUN_SELECTED_SUITE(pipeline_frozen);
     RUN_SELECTED_SUITE(importance);
     RUN_SELECTED_SUITE(index_format);
     RUN_SELECTED_SUITE(pipeline_semantic_manifest_repro);
+    RUN_SELECTED_SUITE(pipeline_semantic_manifest_repro_b);
     RUN_SELECTED_SUITE(call_reference_contract);
     RUN_SELECTED_SUITE(call_reference_language_complex_contract);
     RUN_SELECTED_SUITE(repro_call_scope_usages);
@@ -2551,6 +2469,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(route_canon);
     RUN_SELECTED_SUITE(path_alias);
     RUN_SELECTED_SUITE(site_bind);
+    RUN_SELECTED_SUITE(site_bind_dart);
     RUN_SELECTED_SUITE(scope_facts);
     RUN_SELECTED_SUITE(include_path);
     RUN_SELECTED_SUITE(scope_closure);
@@ -2572,6 +2491,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(type_rep);
     RUN_SELECTED_SUITE(go_lsp);
     RUN_SELECTED_SUITE(c_lsp);
+    RUN_SELECTED_SUITE(c_lsp_b);
     RUN_SELECTED_SUITE(php_lsp);
     RUN_SELECTED_SUITE(member_walk);
     RUN_SELECTED_SUITE(php_member_walk);
@@ -2593,6 +2513,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(java_lsp_coverage);
     RUN_SELECTED_SUITE(java_typed_calls);
     RUN_SELECTED_SUITE(java_type_scope);
+    RUN_SELECTED_SUITE(java_type_scope_b);
 
     /* Architecture + ADR + Louvain */
     RUN_SELECTED_SUITE(store_arch);
@@ -2611,6 +2532,9 @@ int main(int argc, char **argv) {
 
     /* Doc-comment references -> MENTIONS */
     RUN_SELECTED_SUITE(doc_mentions);
+    RUN_SELECTED_SUITE(doc_mentions_e);
+    RUN_SELECTED_SUITE(doc_mentions_b);
+    RUN_SELECTED_SUITE(doc_mentions_d);
     RUN_SELECTED_SUITE(doc_mentions_cost);
     RUN_SELECTED_SUITE(doc_mentions_msbuild);
     RUN_SELECTED_SUITE(doc_links_md);
@@ -2632,6 +2556,7 @@ int main(int argc, char **argv) {
 
     /* CLI (install, update, config) */
     RUN_SELECTED_SUITE(cli);
+    RUN_SELECTED_SUITE(cli_b);
     RUN_SELECTED_SUITE(runtime_settings);
     RUN_SELECTED_SUITE(agent_clients);
     RUN_SELECTED_SUITE(agent_profiles);
@@ -2703,6 +2628,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(grammar_probe_d);
     RUN_SELECTED_SUITE(grammar_probe_e);
     RUN_SELECTED_SUITE(grammar_probe_f);
+    RUN_SELECTED_SUITE(grammar_probe_f_b);
     RUN_SELECTED_SUITE(grammar_probe_g);
 
     RUN_SELECTED_SUITE_PERF(incremental);

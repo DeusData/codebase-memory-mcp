@@ -2945,6 +2945,11 @@ SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_owner_spelled_supertype_parallel);
     RUN_TEST(java_type_scope_library_split_package_sequential);
     RUN_TEST(java_type_scope_library_split_package_parallel);
+}
+
+/* Second half of java_type_scope, split so both halves run concurrently across
+ * workers and shards (matches pipeline_b). */
+SUITE(java_type_scope_b) {
     RUN_TEST(java_type_scope_interface_call_sequential);
     RUN_TEST(java_type_scope_interface_call_parallel);
     RUN_TEST(java_type_scope_inherited_overload_sequential);
