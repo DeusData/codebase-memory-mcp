@@ -21678,13 +21678,15 @@ TEST(pipeline_rust_http_client_not_route_parallel_issue3114) {
     return rust_http_client_not_route_case(52, "rust_client_par.db");
 }
 
-/* #3114 regression: struct-field use resolution in rust_lsp.c must only adopt
- * top-level `use` imports that name a registered seed type outside the project
- * (`std.path.PathBuf`, `reqwest.Client`). `crate::`, `self::`, multi-line
- * nested `use`, and `#[cfg(test)] mod tests` uses must not retype fields into
- * unregistered pseudo-types that fall back to unrelated project methods. */
-static int count_calls_between(cbm_store_t *s, const char *project, const char *caller_sub,
-                               const char *callee_sub) {
+/* #3114 regression: struct-field use resolution in rust_lsp.c must only keep
+ * top-level `use` entries that name a registered seed type outside the project
+ * (`std.path.PathBuf`, `reqwest.Client`). Filtering the use map itself ensures
+ * `crate::`, `self::`, multi-line nested `use`, and `#[cfg(test)] mod tests`
+ * uses (including seed uses inside `mod tests`) are rejected at every nesting
+ * depth — not only on the outer type name (e.g. `Option<HashMap<..>>` or
+ * `Option<Arc<Inner>>` over project re-exports). */
+static int count_calls_between_prop(cbm_store_t *s, const char *project, const char *caller_sub,
+                                    const char *callee_sub, const char *prop_sub) {
     cbm_edge_t *edges = NULL;
     int ec = 0;
     if (cbm_store_find_edges_by_type(s, project, "CALLS", &edges, &ec) != CBM_STORE_OK) {
@@ -21696,7 +21698,9 @@ static int count_calls_between(cbm_store_t *s, const char *project, const char *
         cbm_node_t tgt = {0};
         bool src_ok = cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK;
         bool tgt_ok = cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK;
-        if (src_ok && tgt_ok && src.qualified_name && tgt.qualified_name &&
+        bool prop_ok =
+            !prop_sub || (edges[i].properties_json && strstr(edges[i].properties_json, prop_sub));
+        if (src_ok && tgt_ok && prop_ok && src.qualified_name && tgt.qualified_name &&
             strstr(src.qualified_name, caller_sub) && strstr(tgt.qualified_name, callee_sub)) {
             hits++;
         }
@@ -21707,7 +21711,12 @@ static int count_calls_between(cbm_store_t *s, const char *project, const char *
     return hits;
 }
 
-TEST(pipeline_rust_struct_field_uses_seed_only_issue3114) {
+static int count_calls_between(cbm_store_t *s, const char *project, const char *caller_sub,
+                               const char *callee_sub) {
+    return count_calls_between_prop(s, project, caller_sub, callee_sub, NULL);
+}
+
+static int rust_struct_field_uses_seed_only_case(int pad_files, const char *db_name) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_field_uses_XXXXXX");
     if (!cbm_mkdtemp(tmp)) {
@@ -21716,21 +21725,27 @@ TEST(pipeline_rust_struct_field_uses_seed_only_issue3114) {
     write_temp_file(tmp, "Cargo.toml",
                     "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
     write_temp_file(tmp, "src/lib.rs",
-                    "mod util;\nmod lockfile;\nmod cache;\nmod locks;\nmod watchlike;\n"
-                    "mod paths;\n");
+                    "mod util;\nmod lockfile;\nmod cache;\nmod encode;\nmod oneshot;\nmod locks;\n"
+                    "mod watchlike;\nmod paths;\nmod appclient;\n");
     write_temp_file(tmp, "src/util.rs",
                     "pub use rustc_hash::FxHashMap as HashMap;\n"
+                    "pub mod sync { pub use std::sync::Arc; }\n"
                     "pub struct Registry { n: usize }\n"
                     "impl Registry {\n"
                     "    pub fn get(&self, k: usize) -> usize { k + self.n }\n"
                     "    pub fn read(&self) -> usize { self.n }\n"
                     "    pub fn parent(&self) -> usize { self.n }\n"
                     "}\n"
+                    "pub struct Resolve { n: usize }\n"
+                    "impl Resolve {\n"
+                    "    pub fn len(&self) -> usize { self.n }\n"
+                    "}\n"
                     "pub struct OtherState(usize);\n"
                     "impl OtherState {\n"
                     "    pub fn load(&self) -> usize { self.0 }\n"
                     "    pub fn is_closed(&self) -> bool { self.0 == 0 }\n"
                     "    pub fn as_url(&self) -> usize { self.0 }\n"
+                    "    pub fn close(&self) -> usize { self.0 }\n"
                     "}\n");
     write_temp_file(tmp, "src/cache.rs",
                     "use crate::util::HashMap;\n"
@@ -21738,6 +21753,34 @@ TEST(pipeline_rust_struct_field_uses_seed_only_issue3114) {
                     "impl Cache {\n"
                     "    pub fn lookup(&self, k: &str) -> Option<&usize> {\n"
                     "        self.entries.get(k)\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/encode.rs",
+                    "use crate::util::HashMap;\n"
+                    "pub struct Encoder { version_counts: Option<HashMap<String, usize>> }\n"
+                    "impl Encoder {\n"
+                    "    pub fn count(&self) -> usize {\n"
+                    "        if let Some(counts) = self.version_counts.as_ref() {\n"
+                    "            counts.len()\n"
+                    "        } else {\n"
+                    "            0\n"
+                    "        }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/oneshot.rs",
+                    "use crate::util::sync::Arc;\n"
+                    "pub struct Inner { n: usize }\n"
+                    "impl Inner {\n"
+                    "    pub fn close(&self) -> usize { self.n }\n"
+                    "}\n"
+                    "pub struct Receiver { inner: Option<Arc<Inner>> }\n"
+                    "impl Receiver {\n"
+                    "    pub fn shutdown(&self) -> usize {\n"
+                    "        if let Some(inner) = self.inner.as_ref() {\n"
+                    "            inner.close()\n"
+                    "        } else {\n"
+                    "            0\n"
+                    "        }\n"
                     "    }\n"
                     "}\n");
     write_temp_file(tmp, "src/locks.rs",
@@ -21783,31 +21826,68 @@ TEST(pipeline_rust_struct_field_uses_seed_only_issue3114) {
                     "    pub struct AtomicState(usize);\n"
                     "    impl AtomicState { pub fn load(&self) -> Snapshot { Snapshot(self.0) } }\n"
                     "}\n");
+    write_temp_file(tmp, "src/appclient.rs",
+                    "pub struct Client { id: usize }\n"
+                    "impl Client {\n"
+                    "    pub fn get(&self, url: &str) -> usize { self.id + url.len() }\n"
+                    "}\n"
+                    "pub struct App { client: Client }\n"
+                    "impl App {\n"
+                    "    pub fn fetch(&self) -> usize {\n"
+                    "        self.client.get(\"https://example.com/v2/local\")\n"
+                    "    }\n"
+                    "}\n"
+                    "#[cfg(test)]\nmod tests {\n"
+                    "    use reqwest::Client;\n"
+                    "    #[test] fn t() { let _ = Client::new(); }\n"
+                    "}\n");
 
     cbm_pipeline_t *p = NULL;
-    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_field_uses.db", &p);
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, db_name, &p);
     ASSERT_NOT_NULL(s);
     const char *project = cbm_pipeline_project_name(p);
 
     int cache_reg_get = count_calls_between(s, project, "Cache.lookup", "Registry.get");
+    int encode_res_len = count_calls_between(s, project, "Encoder.count", "Resolve.len");
+    int oneshot_inner_close = count_calls_between_prop(s, project, "Receiver.shutdown",
+                                                       "Inner.close", "\"confidence\":0.90");
+    int oneshot_other_close =
+        count_calls_between(s, project, "Receiver.shutdown", "OtherState.close");
     int locks_reg_read = count_calls_between(s, project, "Locks.value", "Registry.read");
     int watch_snap_closed = count_calls_between(s, project, "Shared.closed", "Snapshot.is_closed");
     int watch_other_closed =
         count_calls_between(s, project, "Shared.closed", "OtherState.is_closed");
     int pkg_source_url = count_calls_between(s, project, "PackageId.show", "SourceId.as_url");
     int path_reg_parent = count_calls_between(s, project, "Manifest.dir", "Registry.parent");
+    int app_client_get = count_calls_between(s, project, "App.fetch", "Client.get");
+    int app_http_get = http_calls_to_route(s, project, "fetch", "__route__GET__");
+    int app_into_route = calls_into_route_count(s, project, "fetch");
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
     th_rmtree(tmp);
 
     ASSERT_EQ(cache_reg_get, 0);
+    ASSERT_EQ(encode_res_len, 0);
+    ASSERT_EQ(oneshot_inner_close, 1);
+    ASSERT_EQ(oneshot_other_close, 0);
     ASSERT_EQ(locks_reg_read, 0);
     ASSERT_EQ(watch_snap_closed, 1);
     ASSERT_EQ(watch_other_closed, 0);
     ASSERT_EQ(pkg_source_url, 1);
     ASSERT_EQ(path_reg_parent, 0);
+    ASSERT_EQ(app_client_get, 1);
+    ASSERT_EQ(app_http_get, 0);
+    ASSERT_EQ(app_into_route, 0);
     PASS();
+}
+
+TEST(pipeline_rust_struct_field_uses_seed_only_issue3114) {
+    int rc = rust_struct_field_uses_seed_only_case(0, "rust_field_uses_seq.db");
+    if (rc != 0) {
+        return rc;
+    }
+    return rust_struct_field_uses_seed_only_case(52, "rust_field_uses_par.db");
 }
 
 /* Same issue, no fabrication: a filesystem-like helper argument is not an
