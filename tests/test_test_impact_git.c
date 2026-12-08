@@ -6,6 +6,7 @@
 #include <cli/cli.h>
 #include <foundation/arena.h>
 #include <foundation/compat_fs.h>
+#include <foundation/mem_core.h>
 #include <foundation/subprocess.h>
 #include <mcp/test_impact_git.h>
 #include <stdint.h>
@@ -286,8 +287,8 @@ static bool gf_copy_tree(const char *src, const char *dst, int depth) {
     if (!dir) {
         return false;
     }
-    char *child_src = malloc(GF_PATH);
-    char *child_dst = malloc(GF_PATH);
+    char *child_src = cbm_alloc(CBM_MEM_CLASS_OTHER, GF_PATH);
+    char *child_dst = cbm_alloc(CBM_MEM_CLASS_OTHER, GF_PATH);
     bool ok = child_src != NULL && child_dst != NULL;
     cbm_dirent_t *ent;
     while (ok && (ent = cbm_readdir(dir)) != NULL) {
@@ -304,8 +305,8 @@ static bool gf_copy_tree(const char *src, const char *dst, int depth) {
             ok = cbm_clone_or_copy_file(child_src, child_dst) == 0;
         }
     }
-    free(child_src);
-    free(child_dst);
+    cbm_free(CBM_MEM_CLASS_OTHER, child_src);
+    cbm_free(CBM_MEM_CLASS_OTHER, child_dst);
     cbm_closedir(dir);
     return ok;
 }

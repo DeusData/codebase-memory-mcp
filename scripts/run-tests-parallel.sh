@@ -358,7 +358,7 @@ run_wave "$PAR_FILE" "$JOBS"
 # the FLEX group's small fixed overlap is load the measurement would absorb.
 # Strictly sequential is what makes its verdict a function of the code instead
 # of the scheduler.
-TAIL_EXCL="cli mcp index_supervisor daemon_application daemon_runtime \
+TAIL_EXCL="cli cli_b mcp_supervisor index_supervisor daemon_application daemon_runtime \
     daemon_frontend daemon_bootstrap daemon_ipc extraction"
 is_tail_excl() {
     case " $TAIL_EXCL " in *" $1 "*) return 0 ;; *) return 1 ;; esac

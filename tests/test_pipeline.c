@@ -40275,7 +40275,7 @@ SUITE(pipeline) {
 }
 
 /* Second half of SUITE(pipeline), split at the ~50%-runtime boundary so both
- * halves execute concurrently across CI shards and TSan Phase 1 without
+ * halves execute concurrently across CI shards without
  * leaving a single long-tail pipeline process on Windows/MSan/TSan. */
 SUITE(pipeline_d) {
     RUN_TEST(pipeline_lsp_index_find_agrees_with_the_matcher);

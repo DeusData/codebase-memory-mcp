@@ -29358,7 +29358,6 @@ SUITE(mcp) {
     RUN_TEST(tool_index_repository_unknown_project_name_still_requires_repo_path);
     RUN_TEST(tool_index_repository_dot_uses_absolute_project_key_and_preserves_adr);
     RUN_TEST(index_repository_relative_path_uses_explicit_session_root);
-    RUN_TEST(index_repository_cli_name_override_issue823);
     RUN_TEST(index_repository_over_budget_reports_named_reason);
     RUN_TEST(sequential_service_edge_props_are_valid_json_issue898);
     RUN_TEST(tool_manage_adr_not_found_rich_error);
@@ -29478,8 +29477,9 @@ SUITE(mcp) {
 
 /* Subprocess, fork, supervisor, recovery, and deadline-sensitive MCP tests.
  * Kept separate from the ~400 pure in-process tests in SUITE(mcp) so `mcp`
- * runs in the full parallel wave while these run in the quiet FLEX tail. */
+ * runs in the full parallel wave while these run in the quiet serial tail. */
 SUITE(mcp_supervisor) {
+    RUN_TEST(index_repository_cli_name_override_issue823);
     RUN_TEST(search_code_cancel_cleans_supervised_scan);
     RUN_TEST(search_code_scan_deadline_fails_closed_and_resets);
     RUN_TEST(search_code_scan_deadline_override_is_per_server);

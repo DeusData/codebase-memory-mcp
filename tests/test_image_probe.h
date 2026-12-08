@@ -49,6 +49,11 @@
 /* Runs the role argv[1] names: its exit code, or -1 when argv names none. */
 int tf_image_probe_dispatch(int argc, char **argv);
 
+/* Blocking-git probe shared by test-runner and test-runner-image-probe:
+ * returns its exit code when invoked as git/git.exe with
+ * CBM_TEST_RUNTIME_BLOCKING_GIT_PID_FILE set, or -1 otherwise. */
+int tf_maybe_run_blocking_git_probe(int argc, char **argv);
+
 /* The probe built beside the running runner: the runner's own image path
  * without ".exe", then "-image-probe" (".exe" again on Windows). False when
  * the path cannot be formed or names no file: a missing probe is a build
