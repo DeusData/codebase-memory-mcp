@@ -31,6 +31,10 @@ prefix="mingw-w64-clang-x86_64-"
 
 declare -A want=()
 while read -r name version; do
+  # A Windows checkout may give the lock CRLF line endings: drop the CR, or
+  # every version compares unequal and every URL carries it ("Bad path").
+  name="${name%$'\r'}"
+  version="${version%$'\r'}"
   case "${name}" in ""|\#*) continue ;; esac
   want["${name}"]="${version}"
 done < "${lock}"
@@ -46,6 +50,8 @@ urls=()
 remove=()
 unlocked=()
 while read -r name version; do
+  name="${name%$'\r'}"
+  version="${version%$'\r'}"
   [ -n "${name}" ] || continue
   if [ -n "${renamed[${name}]:-}" ]; then
     target="${renamed[${name}]}"
