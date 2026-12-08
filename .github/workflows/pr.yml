@@ -252,7 +252,8 @@ jobs:
             unzip
 
       # Verified compiler cache — content-keyed, stale hits impossible by
-      # construction (see scripts/env.sh).
+      # construction (see scripts/env.sh). Cross-ref fallback matches _test.yml
+      # so fresh PRs start warm from main's cache instead of building cold.
       - name: Compiler cache (content-verified)
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -260,6 +261,7 @@ jobs:
           key: ccache-smoke-${{ matrix.os }}-${{ github.ref }}-${{ github.sha }}
           restore-keys: |
             ccache-smoke-${{ matrix.os }}-${{ github.ref }}-
+            ccache-smoke-${{ matrix.os }}-
 
       - name: Build prod + smoke (Ubuntu)
         if: matrix.os == 'ubuntu-latest'
@@ -268,7 +270,7 @@ jobs:
           scripts/smoke-local.sh "$(pwd)/build/c/codebase-memory-mcp"
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-          CCACHE_MAXSIZE: 1000M
+          CCACHE_MAXSIZE: 1500M
           SMOKE_REQUIRE_WRAPPERS: "1"
 
       - name: Build prod + smoke (macOS)
@@ -279,7 +281,7 @@ jobs:
           scripts/smoke-local.sh "$(pwd)/build/c/codebase-memory-mcp"
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-          CCACHE_MAXSIZE: 1000M
+          CCACHE_MAXSIZE: 1500M
           SMOKE_REQUIRE_WRAPPERS: "1"
 
       - name: Build prod + smoke (Windows)
@@ -290,7 +292,7 @@ jobs:
           SMOKE_ARCH=amd64 bash test-infrastructure/vm/vm-smoke.sh
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-          CCACHE_MAXSIZE: 1000M
+          CCACHE_MAXSIZE: 1500M
           SMOKE_REQUIRE_WRAPPERS: "1"
 
   # ── Waste sanitizer, REPORT-ONLY: memory + CPU waste on this repository and
@@ -334,11 +336,22 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: scripts/ci/test-impact-shadow.sh --fetch-release "$RUNNER_TEMP/cbm-bin"
+      - name: Compiler cache (content-verified)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-shadow-ubuntu-latest-gcc-${{ github.ref }}-${{ github.sha }}
+          restore-keys: |
+            ccache-shadow-ubuntu-latest-gcc-${{ github.ref }}-
+            ccache-shadow-ubuntu-latest-gcc-
       - name: Build the binary from this checkout (download failed)
         if: ${{ steps.release.outcome == 'failure' }}
         timeout-minutes: 20
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 1500M
         run: |
-          APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev
+          APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev ccache
           scripts/build.sh CC=gcc CXX=g++
           mkdir -p "$RUNNER_TEMP/cbm-bin"
           cp build/c/codebase-memory-mcp "$RUNNER_TEMP/cbm-bin/"
@@ -355,8 +368,11 @@ jobs:
       - name: Build this checkout's engine
         if: ${{ steps.release.outcome != 'failure' }}
         timeout-minutes: 20
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 1500M
         run: |
-          APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev
+          APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev ccache
           scripts/build.sh CC=gcc CXX=g++
       - name: Select with the team artifact (engine shadow)
         env:
