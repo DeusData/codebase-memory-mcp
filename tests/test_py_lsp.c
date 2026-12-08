@@ -11,6 +11,9 @@
 #include "cbm.h"
 #include "lsp/py_lsp.h"
 #include "lsp/lsp_work.h"
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/pass_lsp_cross.h"
 
@@ -655,6 +658,1003 @@ TEST(pylsp_super_call) {
         const CBMResolvedCall *rc = &r->resolved_calls.items[idx];
         ASSERT(strstr(rc->callee_qn, "Base") != NULL);
     }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The per-file route of the base-binding rule (cbm_py_base_binding): the
+ * django shape of test_pipeline.c's pipeline_python_base_reads_binding_at_
+ * class_statement, one file. IsEmpty's `Transform` is the imported class
+ * (CPython 3.12: IsEmpty.__mro__ = IsEmpty, GeoFuncMixin, lib.Transform,
+ * lib.Func, object), not this module's later class: super().as_sql() is
+ * GeoFuncMixin.as_sql, and self.lookup_name() is never the later
+ * Transform.lookup_name. The print() call and the decorator are no
+ * rebinding of Transform. */
+TEST(pylsp_base_reads_binding_at_class_statement) {
+    CBMFileResult *r = extract_py("from lib import Func, Transform\n"
+                                  "\n"
+                                  "class GeoFuncMixin:\n"
+                                  "    def as_sql(self):\n"
+                                  "        return 2\n"
+                                  "\n"
+                                  "class GeoFunc(GeoFuncMixin, Func):\n"
+                                  "    pass\n"
+                                  "\n"
+                                  "class GeomOutputGeoFunc(GeoFunc):\n"
+                                  "    pass\n"
+                                  "\n"
+                                  "print('functions')\n"
+                                  "\n"
+                                  "def keep(cls):\n"
+                                  "    return cls\n"
+                                  "\n"
+                                  "class IsEmpty(GeoFuncMixin, Transform):\n"
+                                  "    def as_sqlite(self):\n"
+                                  "        return super().as_sql()\n"
+                                  "\n"
+                                  "    def name(self):\n"
+                                  "        return self.lookup_name()\n"
+                                  "\n"
+                                  "@keep\n"
+                                  "class IsValid(GeoFuncMixin, Transform):\n"
+                                  "    def as_oracle(self):\n"
+                                  "        return super().as_sql()\n"
+                                  "\n"
+                                  "class Transform(GeomOutputGeoFunc):\n"
+                                  "    def lookup_name(self):\n"
+                                  "        return 3\n");
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "IsEmpty.as_sqlite", "GeoFuncMixin.as_sql");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_super");
+    idx = require_resolved(r, "IsValid.as_oracle", "GeoFuncMixin.as_sql");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_super");
+    ASSERT_EQ(find_resolved(r, "IsEmpty.name", "main.Transform.lookup_name"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The binding of base `bname` of the `nth` (0-based, source order) module-level
+ * definition named `cls` in `source`; -1 when there is none. */
+static int pyb_binding(const char *source, const char *cls, int nth, const char *bname,
+                       const char **module, const char **member) {
+    CBMFileResult *r = extract_py(source);
+    if (!r) {
+        return -1;
+    }
+    char want[256];
+    snprintf(want, sizeof(want), "%s.%s", r->module_qn ? r->module_qn : "", cls);
+    const CBMDefinition *d = NULL;
+    for (int i = 0; i < r->defs.count && !d; i++) {
+        const CBMDefinition *c = &r->defs.items[i];
+        if (c->qualified_name && strcmp(c->qualified_name, want) == 0 && nth-- == 0) {
+            d = c;
+        }
+    }
+    int b = -1;
+    if (d) {
+        const CBMPyNamespaceFact *imp = NULL;
+        b = (int)cbm_py_base_binding(r, d, r->module_qn, bname, &imp);
+        static char mod_buf[128];
+        static char mem_buf[128];
+        snprintf(mod_buf, sizeof(mod_buf), "%s", imp && imp->module_name ? imp->module_name : "");
+        snprintf(mem_buf, sizeof(mem_buf), "%s", imp && imp->member_name ? imp->member_name : "");
+        if (module) {
+            *module = mod_buf;
+        }
+        if (member) {
+            *member = mem_buf;
+        }
+    }
+    cbm_free_result(r);
+    return b;
+}
+
+/* A class statement the record cannot place (inside a module-level if / try,
+ * or a module-level one whose ordinal an earlier same-named class inside an
+ * `if` shifts) reads the binding the ordinary rule gives at every place it can
+ * occupy (each compound statement, each module-level definition of its name)
+ * when those agree, and has no identity when they differ. CPython 3.15.2:
+ * InIf and InExcept run Base.run (InIf.__mro__ = InIf, Base, object); the
+ * module-level Plain2 after an `if` holding another Plain2 runs Base.run; Sub
+ * inside the one `if` between `from pkg.lib import Base` and a later `class
+ * Base` runs lib.Base.run (the import); in two.py, with an `if` on each side
+ * of the later `class Base`, Sub sits in the second and runs two.Base.run, but
+ * the record cannot tell which `if` holds it: no identity. */
+TEST(pylsp_base_binding_unplaced_class_statement) {
+    static const char mod[] = "import sys\n\nclass Base:\n    def run(self):\n        return 1\n\n"
+                              "try:\n    import _no_such_module_\nexcept ImportError:\n"
+                              "    class InExcept(Base):\n        pass\n\n"
+                              "if sys.version_info >= (3, 0):\n    class InIf(Base):\n        pass\n";
+    static const char shifted[] = "import sys\n\nif sys.version_info >= (3, 0):\n"
+                                  "    class Plain2:\n        pass\n\n"
+                                  "class Base:\n    def run(self):\n        return 1\n\n"
+                                  "class Plain2(Base):\n    pass\n";
+    static const char other[] = "import sys\n\nfrom pkg.lib import Base\n\n"
+                                "if sys.version_info >= (3, 0):\n    class Sub(Base):\n        pass\n\n"
+                                "class Base:\n    def run(self):\n        return 1\n";
+    ASSERT_EQ(pyb_binding(mod, "InIf", 0, "Base", NULL, NULL), (int)CBM_PY_BASE_OWN_CLASS);
+    ASSERT_EQ(pyb_binding(mod, "InExcept", 0, "Base", NULL, NULL), (int)CBM_PY_BASE_OWN_CLASS);
+    ASSERT_EQ(pyb_binding(shifted, "Plain2", 1, "Base", NULL, NULL), (int)CBM_PY_BASE_OWN_CLASS);
+    static const char two[] = "import sys\n\nfrom pkg.lib import Base\n\n"
+                              "if sys.version_info >= (3, 0):\n    marker = 1\n\n"
+                              "class Base:\n    def run(self):\n        return 2\n\n"
+                              "if sys.version_info >= (3, 0):\n    class Sub(Base):\n        pass\n";
+    const char *module = NULL;
+    const char *member = NULL;
+    ASSERT_EQ(pyb_binding(other, "Sub", 0, "Base", &module, &member), (int)CBM_PY_BASE_IMPORT);
+    ASSERT_STR_EQ(module, "pkg.lib");
+    ASSERT_STR_EQ(member, "Base");
+    ASSERT_EQ(pyb_binding(two, "Sub", 0, "Base", NULL, NULL), (int)CBM_PY_BASE_NONE);
+    PASS();
+}
+
+/* An import under a module-level `if TYPE_CHECKING:` never runs, so it binds
+ * no base. CPython 3.15.2: Sub4 after `class Base` and `if TYPE_CHECKING: from
+ * pkg.x import Base` runs this module's Base.run4; Sub5, with `from pkg.y
+ * import Base` at top level after the module's class and the same name under
+ * TYPE_CHECKING from pkg.x, runs y's: only the TYPE_CHECKING import is
+ * skipped. */
+TEST(pylsp_base_binding_skips_type_checking_import) {
+    static const char tc[] = "from typing import TYPE_CHECKING\n\n"
+                             "class Base:\n    def run4(self):\n        return 1\n\n"
+                             "if TYPE_CHECKING:\n    from pkg.x import Base\n\n"
+                             "class Sub4(Base):\n    pass\n";
+    static const char tc2[] = "from typing import TYPE_CHECKING\n\n"
+                              "class Base:\n    def run4(self):\n        return 1\n\n"
+                              "from pkg.y import Base\n\n"
+                              "if TYPE_CHECKING:\n    from pkg.x import Base\n\n"
+                              "class Sub5(Base):\n    pass\n";
+    ASSERT_EQ(pyb_binding(tc, "Sub4", 0, "Base", NULL, NULL), (int)CBM_PY_BASE_OWN_CLASS);
+    const char *module = NULL;
+    const char *member = NULL;
+    ASSERT_EQ(pyb_binding(tc2, "Sub5", 0, "Base", &module, &member), (int)CBM_PY_BASE_IMPORT);
+    ASSERT_STR_EQ(module, "pkg.y");
+    ASSERT_STR_EQ(member, "Base");
+    PASS();
+}
+
+/* Each import fact is matched to its own import entry by position: the k-th
+ * fact of a name and target is the k-th import of that name and target, so
+ * a TYPE_CHECKING import that repeats one the interpreter runs still binds
+ * nothing. CPython 3.15.2: in rt, `from pkg.lib import Base`, then the
+ * module's `class Base(Base)`, then the same import under TYPE_CHECKING, then
+ * `class C(Base)`: C.__mro__ = C, rt.Base, lib.Base, object. In the mirror
+ * the TYPE_CHECKING import comes first and the run-time one later: C2 before
+ * it runs the module's Base, D2 after it runs lib.Base. */
+TEST(pylsp_base_binding_type_checking_reimport_is_matched_by_position) {
+    static const char rt[] = "from typing import TYPE_CHECKING\nfrom pkg.lib import Base\n\n"
+                             "class Base(Base):\n    def m(self):\n        return 'own'\n\n"
+                             "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n"
+                             "class C(Base):\n    pass\n";
+    static const char mirror[] = "from typing import TYPE_CHECKING\n\n"
+                                 "class Base:\n    def m(self):\n        return 'own2'\n\n"
+                                 "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n"
+                                 "class C2(Base):\n    pass\n\n"
+                                 "from pkg.lib import Base\n\nclass D2(Base):\n    pass\n";
+    const char *module = NULL;
+    const char *member = NULL;
+    int c = pyb_binding(rt, "C", 0, "Base", NULL, NULL);
+    int own_base = pyb_binding(rt, "Base", 0, "Base", &module, &member);
+    bool own_reads_lib = module && member && strcmp(module, "pkg.lib") == 0 &&
+                         strcmp(member, "Base") == 0;
+    module = NULL;
+    member = NULL;
+    int c2 = pyb_binding(mirror, "C2", 0, "Base", NULL, NULL);
+    int d2 = pyb_binding(mirror, "D2", 0, "Base", &module, &member);
+    bool d2_reads_lib = module && member && strcmp(module, "pkg.lib") == 0 &&
+                        strcmp(member, "Base") == 0;
+    /* The import list drops a TYPE_CHECKING import that an else branch
+     * imports again, so the first of these two TYPE_CHECKING imports has no
+     * entry of its own: which fact is which is not known, and C3's base has no
+     * identity (CPython 3.15.2 runs rt's Base, from the else branch). This
+     * guards the rule for unequal counts: taken by position alone, the second
+     * import would read lib's. The earlier rule by name and target gave no
+     * identity here too, through the else branch's binding in between. */
+    static const char unsure[] = "from typing import TYPE_CHECKING\n\n"
+                                 "class Base:\n    def m(self):\n        return 'own3'\n\n"
+                                 "if TYPE_CHECKING:\n    from pkg.lib import Base\n"
+                                 "else:\n    from pkg.rt import Base\n\n"
+                                 "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n"
+                                 "class C3(Base):\n    pass\n";
+    int c3 = pyb_binding(unsure, "C3", 0, "Base", NULL, NULL);
+    printf("  by position: rt C %d, rt Base %d (lib %d), mirror C2 %d, D2 %d (lib %d), C3 %d\n", c,
+           own_base, (int)own_reads_lib, c2, d2, (int)d2_reads_lib, c3);
+    ASSERT_EQ(c3, (int)CBM_PY_BASE_NONE);
+    ASSERT_EQ(c, (int)CBM_PY_BASE_OWN_CLASS);
+    ASSERT_EQ(own_base, (int)CBM_PY_BASE_IMPORT);
+    ASSERT(own_reads_lib);
+    ASSERT_EQ(c2, (int)CBM_PY_BASE_OWN_CLASS);
+    ASSERT_EQ(d2, (int)CBM_PY_BASE_IMPORT);
+    ASSERT(d2_reads_lib);
+    PASS();
+}
+
+/* The import list drops a TYPE_CHECKING import that an elif / else branch of
+ * its block imports again, and every import of the block when that branch
+ * holds a star import; the facts keep them. A name and target with more
+ * import facts than entries has lost one, so which fact is which is not known
+ * and none gives the base an identity: an abstention, not CPython's answer.
+ * - star_in_else: other.py binds no Base, so CPython 3.15.2 gives C.__mro__ =
+ *   C, star_in_else.Base, lib.Base, object. Reading the TYPE_CHECKING import
+ *   as the binding in force at C gave lib's Base.
+ * - else_rebinds_the_import: the else branches' imports are dropped too, so
+ *   its counts differ as well; CPython runs lib.Base.m. Matched by position
+ *   alone, the run-time import would take a TYPE_CHECKING entry and C would
+ *   read the module's own class. This guards the rule for unequal counts. */
+TEST(pylsp_base_binding_type_checking_import_dropped_from_the_list) {
+    static const char star_in_else[] =
+        "from typing import TYPE_CHECKING\nfrom lib import Base\n\n"
+        "class Base(Base):\n    def m(self):\n        return 'own'\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+        "    from other import *\n\n"
+        "class C(Base):\n    pass\n";
+    static const char else_rebinds_the_import[] =
+        "from typing import TYPE_CHECKING\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+        "    from other import Base\n\n"
+        "class Base:\n    def m(self):\n        return 'own'\n\n"
+        "from lib import Base\n\n"
+        "class C(Base):\n    pass\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base\n\n"
+        "if TYPE_CHECKING:\n    pass\nelse:\n    from lib import Base\n";
+    int s = pyb_binding(star_in_else, "C", 0, "Base", NULL, NULL);
+    int e = pyb_binding(else_rebinds_the_import, "C", 0, "Base", NULL, NULL);
+    printf("  dropped from the list: star_in_else C %d, else_rebinds_the_import C %d\n", s, e);
+    ASSERT_EQ(s, (int)CBM_PY_BASE_NONE);
+    ASSERT_EQ(e, (int)CBM_PY_BASE_NONE);
+    PASS();
+}
+
+/* An import statement the namespace facts reject (here one that imports a
+ * name with a non-ASCII letter) is an UNKNOWN of reason IMPORT, while the
+ * import list keeps its entries. In such a file no import fact gives a base an
+ * identity, and the rejected statement may be an import of any name the list
+ * binds. Each shape abstains; CPython 3.15.2 runs lib.Base.m in all but the
+ * third, where it runs the module's own Base.m.
+ * - rejected_at_runtime: the rejected run-time import between the module's
+ *   class and C.
+ * - rejected_under_type_checking: a rejected TYPE_CHECKING import, the
+ *   run-time import, then C, and a later TYPE_CHECKING import that an else
+ *   branch imports again.
+ * - rejected_after_the_class: a TYPE_CHECKING import whose else branch holds a
+ *   star import, then C, then a rejected import of the same name and target.
+ * - rejected_name_rebound_in_else: as the second, but the else branch of the
+ *   rejected TYPE_CHECKING import imports its non-ASCII name again. The list
+ *   drops that name's entries, so every name and target has as many entries
+ *   as import facts, and only the facts' mark shows the rejected statement. */
+TEST(pylsp_base_binding_rejected_import_statement) {
+    static const char rejected_at_runtime[] =
+        "class Base:\n    def m(self):\n        return 'own'\n\n"
+        "from lib import Base, caf\xc3\xa9\n\n"
+        "class C(Base):\n    pass\n";
+    static const char rejected_under_type_checking[] =
+        "from typing import TYPE_CHECKING\n\n"
+        "class Base:\n    def m(self):\n        return 'own'\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base, caf\xc3\xa9\n\n"
+        "from lib import Base\n\n"
+        "class C(Base):\n    pass\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+        "    from other import Base\n";
+    static const char rejected_after_the_class[] =
+        "from typing import TYPE_CHECKING\n\n"
+        "class Base:\n    def m(self):\n        return 'own'\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+        "    from other import *\n\n"
+        "class C(Base):\n    pass\n\n"
+        "from lib import Base, caf\xc3\xa9\n";
+    static const char rejected_name_rebound_in_else[] =
+        "from typing import TYPE_CHECKING\n\n"
+        "class Base:\n    def m(self):\n        return 'own'\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base, caf\xc3\xa9\nelse:\n"
+        "    from other import caf\xc3\xa9\n\n"
+        "from lib import Base\n\n"
+        "class C(Base):\n    pass\n\n"
+        "if TYPE_CHECKING:\n    from lib import Base\nelse:\n"
+        "    from other import Base\n";
+    int a = pyb_binding(rejected_at_runtime, "C", 0, "Base", NULL, NULL);
+    int b = pyb_binding(rejected_under_type_checking, "C", 0, "Base", NULL, NULL);
+    int c = pyb_binding(rejected_after_the_class, "C", 0, "Base", NULL, NULL);
+    int d = pyb_binding(rejected_name_rebound_in_else, "C", 0, "Base", NULL, NULL);
+    printf("  rejected import: at runtime C %d, under TYPE_CHECKING C %d, after the class C %d, "
+           "name rebound in else C %d\n",
+           a, b, c, d);
+    ASSERT_EQ(a, (int)CBM_PY_BASE_NONE);
+    ASSERT_EQ(b, (int)CBM_PY_BASE_NONE);
+    ASSERT_EQ(c, (int)CBM_PY_BASE_NONE);
+    ASSERT_EQ(d, (int)CBM_PY_BASE_NONE);
+    PASS();
+}
+
+/* For a builtin name, a place before the name's first module-level binding
+ * has the builtin in force, a different binding from the module's class, so
+ * a class the record cannot place gets no identity when such a place exists.
+ * CPython 3.15.2: FooTimeout inside `except ImportError:`, before the
+ * module's `class TimeoutError(Exception)`, has FooTimeout.__mro__ =
+ * FooTimeout, TimeoutError, OSError, Exception, BaseException, object (the
+ * builtin). The partner, FooTimeout2 inside a `try` after the module's class,
+ * reads that class: no place before the binding. */
+TEST(pylsp_base_binding_builtin_name_before_its_binding) {
+    static const char tmo[] = "try:\n    import _no_such_module_\nexcept ImportError:\n"
+                              "    class FooTimeout(TimeoutError):\n        pass\n\n"
+                              "class TimeoutError(Exception):\n    def describe(self):\n"
+                              "        return 'own'\n\n"
+                              "if __name__ == '__main__':\n    FooTimeout()\n";
+    static const char tmo2[] = "class TimeoutError(Exception):\n    def describe(self):\n"
+                               "        return 'own'\n\n"
+                               "try:\n    import _no_such_module_\nexcept ImportError:\n"
+                               "    class FooTimeout2(TimeoutError):\n        pass\n";
+    int b = pyb_binding(tmo, "FooTimeout", 0, "TimeoutError", NULL, NULL);
+    int b2 = pyb_binding(tmo2, "FooTimeout2", 0, "TimeoutError", NULL, NULL);
+    printf("  builtin name: before its binding %d, after it %d\n", b, b2);
+    ASSERT_EQ(b, (int)CBM_PY_BASE_NONE);
+    ASSERT_EQ(b2, (int)CBM_PY_BASE_OWN_CLASS);
+    PASS();
+}
+
+/* Names of any length: CPython puts no limit on an identifier, and the
+ * base-binding index keys each name by its own text, so a long class name, a
+ * long base name and a long alias of typing answer as short ones do. */
+static char *pyl_name(char head, int n) {
+    char *s = (char *)malloc((size_t)n + 1);
+    if (s) {
+        memset(s, 'x', (size_t)n);
+        s[0] = head;
+        s[n] = '\0';
+    }
+    return s;
+}
+
+/* The module-level definition `name` of r (its QN ends in ".name"). */
+static const CBMDefinition *pyl_def_named(const CBMFileResult *r, const char *name) {
+    size_t nl = strlen(name);
+    for (int i = 0; i < r->defs.count; i++) {
+        const char *qn = r->defs.items[i].qualified_name;
+        size_t ql = qn ? strlen(qn) : 0;
+        if (ql > nl && qn[ql - nl - 1] == '.' && strcmp(qn + ql - nl, name) == 0) {
+            return &r->defs.items[i];
+        }
+    }
+    return NULL;
+}
+
+/* A class of a 600-character name between `from lib import Base` and the
+ * module's later `class Base` reads the import, as a short name does. */
+TEST(pylsp_base_binding_long_class_name) {
+    char *ls = pyl_name('S', 600);
+    size_t cap = 2048;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(ls);
+    ASSERT_NOT_NULL(src);
+    snprintf(src, cap,
+             "from lib import Base\n\nclass %s(Base):\n    pass\n\n"
+             "class Base:\n    def run(self):\n        return 1\n",
+             ls);
+    CBMFileResult *r = extract_py(src);
+    const CBMDefinition *d = r ? pyl_def_named(r, ls) : NULL;
+    const CBMPyNamespaceFact *imp = NULL;
+    int b = d ? (int)cbm_py_base_binding(r, d, r->module_qn, "Base", &imp) : -1;
+    bool lib = imp && imp->module_name && strcmp(imp->module_name, "lib") == 0;
+    printf("  long class name: def %s, binding %d, import of lib %d\n", d ? "found" : "missing", b,
+           lib);
+    if (r) {
+        cbm_free_result(r);
+    }
+    free(src);
+    free(ls);
+    ASSERT_EQ(b, (int)CBM_PY_BASE_IMPORT);
+    ASSERT(lib);
+    PASS();
+}
+
+/* A decorated class of a 600-character name is still a class statement of the
+ * module: Sub's base of that name reads it. */
+TEST(pylsp_base_binding_long_decorated_base_name) {
+    char *lb = pyl_name('B', 600);
+    size_t cap = 2048;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(lb);
+    ASSERT_NOT_NULL(src);
+    snprintf(src, cap,
+             "def dec(c):\n    return c\n\n@dec\nclass %s:\n    def run(self):\n        return 1\n\n"
+             "class Sub(%s):\n    def go(self):\n        return self.run()\n",
+             lb, lb);
+    CBMFileResult *r = extract_py(src);
+    const CBMDefinition *d = r ? pyl_def_named(r, "Sub") : NULL;
+    const CBMPyNamespaceFact *imp = NULL;
+    int b = d ? (int)cbm_py_base_binding(r, d, r->module_qn, lb, &imp) : -1;
+    printf("  long decorated base name: def %s, binding %d\n", d ? "found" : "missing", b);
+    if (r) {
+        cbm_free_result(r);
+    }
+    free(src);
+    free(lb);
+    ASSERT_EQ(b, (int)CBM_PY_BASE_OWN_CLASS);
+    PASS();
+}
+
+/* typing under a 300-character alias: Generic[T] still gives no base before
+ * the generic Visitor[T] (CPython: Typed, Visitor, Generic, object), so
+ * Typed.go reaches Visitor.visit. */
+TEST(pylsp_typing_long_alias_of_typing) {
+    char *ta = pyl_name('T', 300);
+    size_t cap = 2048;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(ta);
+    ASSERT_NOT_NULL(src);
+    snprintf(src, cap,
+             "import typing as %s\n\nT = %s.TypeVar('T')\n\n"
+             "class Visitor(%s.Generic[T]):\n    def visit(self):\n        return 1\n\n"
+             "class Typed(%s.Generic[T], Visitor[T]):\n    def go(self):\n        return self.visit()\n",
+             ta, ta, ta, ta);
+    CBMFileResult *r = extract_py(src);
+    int idx = r ? find_resolved(r, "Typed.go", "Visitor.visit") : -1;
+    printf("  long alias of typing: Typed.go -> Visitor.visit %s\n", idx >= 0 ? "drawn" : "missing");
+    if (r) {
+        cbm_free_result(r);
+    }
+    free(src);
+    free(ta);
+    ASSERT_GTE(idx, 0);
+    PASS();
+}
+
+/* A class one of whose bases, at any depth, has no C3 order has none itself:
+ * CPython 3.15.2 refuses `class B(X, Y)` with Y(X), so C(B) never exists.
+ * The engine answers nothing through C: no super().__init__() delegation (the
+ * base-by-base guess named B.__init__), no super().m(), no C's own member. */
+TEST(pylsp_class_under_base_without_order_answers_nothing) {
+    CBMFileResult *r = extract_py("class X:\n    def __init__(self):\n        pass\n\n"
+                                  "    def m(self):\n        return 1\n\n\n"
+                                  "class Y(X):\n    def m(self):\n        return 2\n\n\n"
+                                  "class B(X, Y):\n    pass\n\n\n"
+                                  "class C(B):\n    def __init__(self):\n        super().__init__()\n\n"
+                                  "    def go(self):\n        return super().m()\n\n"
+                                  "    def own(self):\n        return 3\n\n"
+                                  "    def call_own(self):\n        return self.own()\n");
+    ASSERT_NOT_NULL(r);
+    int lsp_from_c = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        bool from_c = rc->caller_qn && (strstr(rc->caller_qn, ".C.__init__") ||
+                                        strstr(rc->caller_qn, ".C.go") ||
+                                        strstr(rc->caller_qn, ".C.call_own"));
+        bool builtin = rc->callee_qn && strncmp(rc->callee_qn, "builtins.", 9) == 0;
+        if (from_c && !builtin && rc->strategy && strncmp(rc->strategy, "lsp_", 4) == 0) {
+            printf("  [no-order] %s -> %s %s\n", rc->caller_qn, rc->callee_qn ? rc->callee_qn : "?",
+                   rc->strategy);
+            lsp_from_c++;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_EQ(lsp_from_c, 0);
+    PASS();
+}
+
+/* Counted work of the base-binding rule and typing's spellings for one file
+ * of n classes, or of n repeated imports of one name and one class after them
+ * (the per-file route): the shape's source, built in a buffer. */
+typedef enum {
+    PYBW_OWN_BASE,
+    PYBW_IMPORTED_BASE,
+    PYBW_DECORATED_SAME_NAME,
+    PYBW_REPEATED_IMPORT
+} pybw_shape_t;
+
+static uint64_t pybw_work(pybw_shape_t shape, int n) {
+    size_t cap = (size_t)n * 64 + 256;
+    char *src = (char *)malloc(cap);
+    if (!src) {
+        return 0;
+    }
+    size_t len = 0;
+    if (shape == PYBW_OWN_BASE) {
+        len += (size_t)snprintf(src + len, cap - len, "class B:\n    pass\n\n");
+    } else if (shape == PYBW_IMPORTED_BASE) {
+        len += (size_t)snprintf(src + len, cap - len, "from ext import B\n\n");
+    } else if (shape == PYBW_DECORATED_SAME_NAME) {
+        len += (size_t)snprintf(src + len, cap - len,
+                                "def dec(c):\n    return c\n\nclass B:\n    pass\n\n");
+    }
+    for (int i = 0; i < n; i++) {
+        if (shape == PYBW_DECORATED_SAME_NAME) {
+            len += (size_t)snprintf(src + len, cap - len, "@dec\nclass B(B):\n    pass\n\n");
+        } else if (shape == PYBW_REPEATED_IMPORT) {
+            len += (size_t)snprintf(src + len, cap - len, "from ext import B\n");
+        } else {
+            len += (size_t)snprintf(src + len, cap - len, "class C%d(B):\n    pass\n\n", i);
+        }
+    }
+    if (shape == PYBW_REPEATED_IMPORT) {
+        len += (size_t)snprintf(src + len, cap - len, "\nclass C(B):\n    pass\n");
+    }
+    uint64_t before = atomic_load(&cbm_py_base_binding_visits);
+    CBMFileResult *r = extract_py(src);
+    uint64_t work = atomic_load(&cbm_py_base_binding_visits) - before;
+    bool ok = r != NULL;
+    if (r) {
+        cbm_free_result(r);
+    }
+    free(src);
+    return ok ? work : 0;
+}
+
+/* The base-binding rule and typing's spellings read one index per file, so
+ * their work grows linearly: n classes Ci(B) with the module's own B, the same
+ * with an imported B, n decorated same-named `class B(B)`, and n repeated
+ * `from ext import B` lines (each import fact takes its own entry). */
+TEST(pylsp_base_binding_growth_is_linear) {
+    static const char *names[] = {"own base", "imported base", "decorated same-named",
+                                  "repeated import"};
+    uint64_t w[4][3];
+    for (int s = 0; s < 4; s++) {
+        w[s][0] = pybw_work((pybw_shape_t)s, 100);
+        w[s][1] = pybw_work((pybw_shape_t)s, 400);
+        w[s][2] = pybw_work((pybw_shape_t)s, 1600);
+        printf("  growth %-22s n=100 %llu, n=400 %llu, n=1600 %llu\n", names[s],
+               (unsigned long long)w[s][0], (unsigned long long)w[s][1],
+               (unsigned long long)w[s][2]);
+    }
+    for (int s = 0; s < 4; s++) {
+        ASSERT(w[s][0] > 0);
+        ASSERT(w[s][1] * 2 <= w[s][0] * 9);
+        ASSERT(w[s][2] * 2 <= w[s][1] * 9);
+    }
+    PASS();
+}
+
+/* The front of the base-binding index (class-statement names and a typing
+ * flag) answers a question without the full index only where the full index
+ * gives the same answer. Under test seams every answer of the front is asked
+ * again of a full index. The test starts the counters from zero, so its
+ * verdict does not depend on which tests ran before it, and indexes its own
+ * inputs: 300 generated modules (a fixed seed) mixing typing imports and
+ * aliases, TYPE_CHECKING blocks with and without an else branch, star
+ * imports, decorated and compound classes, functions, assignments and builtin
+ * names, with every class probed for a fixed list of base spellings. */
+static uint32_t pyf_next(uint32_t *seed) {
+    *seed = *seed * 1664525u + 1013904223u;
+    return *seed >> 8;
+}
+
+static const char *const pyf_names[] = {"B", "Base", "Generic", "Protocol", "TimeoutError",
+                                        "X", "G", "P", "t"};
+enum { PYF_NAMES = sizeof(pyf_names) / sizeof(pyf_names[0]) };
+
+static int pyf_line(char *buf, size_t cap, uint32_t *seed, int k) {
+    const char *a = pyf_names[pyf_next(seed) % PYF_NAMES];
+    const char *b = pyf_names[pyf_next(seed) % PYF_NAMES];
+    switch (pyf_next(seed) % 23) {
+    case 0:
+        return snprintf(buf, cap, "from typing import Generic\n");
+    case 1:
+        return snprintf(buf, cap, "from typing import Protocol as P\n");
+    case 2:
+        return snprintf(buf, cap, "from typing_extensions import Generic as G\n");
+    case 3:
+        return snprintf(buf, cap, "import typing as t\n");
+    case 4:
+        return snprintf(buf, cap, "from lib import %s\n", a);
+    case 5:
+        return snprintf(buf, cap, "from .rel import %s\n", a);
+    case 6:
+        return snprintf(buf, cap, "import lib.%s as %s\n", a, a);
+    case 7:
+        return snprintf(buf, cap, "from lib import *\n");
+    case 8:
+        return snprintf(buf, cap, "if TYPE_CHECKING:\n    from lib import %s\n", a);
+    case 9:
+        return snprintf(buf, cap, "if TYPE_CHECKING:\n    from lib import %s\nelse:\n    from rt import %s\n",
+                        a, a);
+    case 10:
+        return snprintf(buf, cap, "class %s:\n    pass\n", a);
+    case 11:
+        return snprintf(buf, cap, "class C%d(%s):\n    pass\n", k, a);
+    case 12:
+        return snprintf(buf, cap, "class C%d(%s, %s):\n    pass\n", k, a, b);
+    case 13:
+        return snprintf(buf, cap, "class C%d(t.Generic[T], %s):\n    pass\n", k, a);
+    case 14:
+        return snprintf(buf, cap, "@dec\nclass %s:\n    pass\n", a);
+    case 15:
+        return snprintf(buf, cap, "def %s():\n    pass\n", a);
+    case 16:
+        return snprintf(buf, cap, "%s = 1\n", a);
+    case 17:
+        return snprintf(buf, cap, "try:\n    import x\nexcept ImportError:\n    class C%d(%s):\n        pass\n",
+                        k, a);
+    case 18:
+        return snprintf(buf, cap, "if cond:\n    class %s:\n        pass\n", a);
+    case 19:
+        return snprintf(buf, cap, "def f%d():\n    class C%d(%s):\n        pass\n", k, k, a);
+    case 20:
+        return snprintf(buf, cap, "class C%d(%s[T]):\n    pass\n", k, a);
+    case 21:
+        return snprintf(buf, cap, "del %s\n", a);
+    default:
+        return snprintf(buf, cap, "class Outer%d:\n    class C%d(%s):\n        pass\n", k, k, a);
+    }
+}
+
+TEST(pylsp_base_front_agrees_with_index) {
+    static const char *const probes[] = {"B",        "Base",      "Generic",        "Protocol",
+                                         "TimeoutError", "X",     "G",              "P",
+                                         "object",   "t.Generic", "t.Protocol",     "typing.Generic",
+                                         "x.B",      "a.b.Generic"};
+    atomic_store(&cbm_py_base_front_decided, 0);
+    atomic_store(&cbm_py_base_front_asked, 0);
+    atomic_store(&cbm_py_base_front_mismatches, 0);
+    uint32_t seed = 20261130u;
+    size_t cap = 16384;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(src);
+    for (int file = 0; file < 300; file++) {
+        size_t len = (size_t)snprintf(src, cap,
+                                      "from typing import TYPE_CHECKING, TypeVar\nT = TypeVar('T')\n\n"
+                                      "def dec(c):\n    return c\n\ncond = True\n\n");
+        for (int k = 0; k < 30 && len + 256 < cap; k++) {
+            len += (size_t)pyf_line(src + len, cap - len, &seed, k);
+        }
+        CBMFileResult *r = extract_py(src);
+        if (!r) {
+            continue;
+        }
+        CBMPyBaseIndex *ix = cbm_py_base_index_new(r, r->module_qn);
+        for (int i = 0; ix && i < r->defs.count; i++) {
+            const CBMDefinition *d = &r->defs.items[i];
+            if (!d->label || strcmp(d->label, "Class") != 0) {
+                continue;
+            }
+            for (size_t p = 0; p < sizeof(probes) / sizeof(probes[0]); p++) {
+                const CBMPyNamespaceFact *imp = NULL;
+                (void)cbm_py_base_binding_ix(ix, d, probes[p], &imp);
+                (void)cbm_py_typing_spelling_ix(ix, probes[p]);
+            }
+        }
+        cbm_py_base_index_free(ix);
+        cbm_free_result(r);
+    }
+    free(src);
+    uint64_t decided = atomic_load(&cbm_py_base_front_decided);
+    uint64_t asked = atomic_load(&cbm_py_base_front_asked);
+    uint64_t mismatches = atomic_load(&cbm_py_base_front_mismatches);
+    printf("  front: generated files answered %llu by the front, %llu by the index, %llu "
+           "different\n",
+           (unsigned long long)decided, (unsigned long long)asked,
+           (unsigned long long)mismatches);
+    ASSERT(decided > 0);
+    ASSERT(asked > 0);
+    ASSERT(mismatches == 0);
+    PASS();
+}
+
+/* The per-file partner: the imported base is a library no file holds. Its
+ * spelling (libext.Transform) is no registered type, so the walk takes it as
+ * a SOFT place, never as this module's later Transform: super().as_sql() is
+ * GeoFuncMixin's, proven (C3 puts the first base before the unknown);
+ * self.root_m() reaches MixinRoot, the first base's ancestor, only as a
+ * possible hit (CPython 3.12: a library Transform deriving
+ * MixinRoot with its own root_m takes the call); lookup_name has no hit.
+ * cbm_py_walk_hit_hook reads proven / possible (Python draws both). */
+static _Atomic int pyx1_root_proven;
+static _Atomic int pyx1_root_possible;
+static _Atomic int pyx1_super_proven;
+static _Atomic int pyx1_lookup_hits;
+
+static void pyx1_hook(const char *type_qn, const char *member, const char *after,
+                      const char *owner_qn, bool proven) {
+    if (!type_qn || !member || !owner_qn || !strstr(type_qn, "IsEmpty")) {
+        return;
+    }
+    if (strcmp(member, "root_m") == 0 && !after && strstr(owner_qn, "MixinRoot")) {
+        atomic_fetch_add(proven ? &pyx1_root_proven : &pyx1_root_possible, 1);
+    } else if (strcmp(member, "as_sql") == 0 && after && proven &&
+               strstr(owner_qn, "GeoFuncMixin")) {
+        atomic_fetch_add(&pyx1_super_proven, 1);
+    } else if (strcmp(member, "lookup_name") == 0) {
+        atomic_fetch_add(&pyx1_lookup_hits, 1);
+    }
+}
+
+TEST(pylsp_base_import_not_in_index) {
+    atomic_store(&pyx1_root_proven, 0);
+    atomic_store(&pyx1_root_possible, 0);
+    atomic_store(&pyx1_super_proven, 0);
+    atomic_store(&pyx1_lookup_hits, 0);
+    atomic_store(&cbm_py_walk_hit_hook, pyx1_hook);
+    CBMFileResult *r = extract_py("from libext import Transform\n"
+                                  "\n"
+                                  "class MixinRoot:\n"
+                                  "    def root_m(self):\n"
+                                  "        return 0\n"
+                                  "\n"
+                                  "class GeoFuncMixin(MixinRoot):\n"
+                                  "    def as_sql(self):\n"
+                                  "        return 2\n"
+                                  "\n"
+                                  "class IsEmpty(GeoFuncMixin, Transform):\n"
+                                  "    def as_sqlite(self):\n"
+                                  "        return super().as_sql()\n"
+                                  "\n"
+                                  "    def rooted(self):\n"
+                                  "        return self.root_m()\n"
+                                  "\n"
+                                  "    def name(self):\n"
+                                  "        return self.lookup_name()\n"
+                                  "\n"
+                                  "class Transform(GeoFuncMixin):\n"
+                                  "    def lookup_name(self):\n"
+                                  "        return 3\n");
+    atomic_store(&cbm_py_walk_hit_hook, (cbm_py_walk_hit_hook_fn)NULL);
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "IsEmpty.as_sqlite", "GeoFuncMixin.as_sql");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_super");
+    ASSERT_GTE(require_resolved(r, "IsEmpty.rooted", "MixinRoot.root_m"), 0);
+    ASSERT_EQ(find_resolved(r, "IsEmpty.name", "main.Transform.lookup_name"), -1);
+    ASSERT_GT(atomic_load(&pyx1_super_proven), 0);
+    ASSERT_GT(atomic_load(&pyx1_root_possible), 0);
+    ASSERT_EQ(atomic_load(&pyx1_root_proven), 0);
+    ASSERT_EQ(atomic_load(&pyx1_lookup_hits), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Typing rewrites a base list before C3 (_GenericAlias.__mro_entries__),
+ * modelled by Python's base filter at the C3 input of the shared walk
+ * (cbm_py_typing_base_filter). CPython 3.12.15 (types.new_class): typing's Generic[T] gives no base before a later
+ * subscripted generic base, or with Protocol among the bases; otherwise it
+ * stays. The walk's answers are read through cbm_py_walk_hit_hook: the hit's
+ * owner and whether it is proven (a soft unknown before the owner makes it
+ * possible). */
+static const char *pyg_member;
+static const char *pyg_owner;
+static _Atomic int pyg_proven;
+static _Atomic int pyg_possible;
+
+static void pyg_hook(const char *type_qn, const char *member, const char *after,
+                     const char *owner_qn, bool proven) {
+    (void)type_qn;
+    (void)after;
+    if (member && owner_qn && pyg_member && strcmp(member, pyg_member) == 0 &&
+        strstr(owner_qn, pyg_owner)) {
+        atomic_fetch_add(proven ? &pyg_proven : &pyg_possible, 1);
+    }
+}
+
+static CBMFileResult *pyg_extract(const char *source, const char *member, const char *owner) {
+    pyg_member = member;
+    pyg_owner = owner;
+    atomic_store(&pyg_proven, 0);
+    atomic_store(&pyg_possible, 0);
+    atomic_store(&cbm_py_walk_hit_hook, pyg_hook);
+    CBMFileResult *r = extract_py(source);
+    atomic_store(&cbm_py_walk_hit_hook, (cbm_py_walk_hit_hook_fn)NULL);
+    return r;
+}
+
+/* Typed's MRO is Typed, Visitor, Generic, object: Generic[T] is dropped
+ * before the subscripted Visitor[T]. Kept, the list had no C3 order and the
+ * walk failed closed (the engine's former depth-first walk drew the edge). */
+TEST(pylsp_typing_generic_before_generic_alias_is_dropped) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Visitor(Generic[T]):\n"
+                                   "    def visit(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class Typed(Generic[T], Visitor[T]):\n"
+                                   "    def go(self):\n"
+                                   "        return self.visit()\n",
+                                   "visit", "Visitor");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "Typed.go", "Visitor.visit"), 0);
+    ASSERT_GT(atomic_load(&pyg_proven), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The partner, a STATED LIMIT pinned here: before an UNSUBSCRIPTED generic
+ * class CPython keeps Generic[T] and raises TypeError (no consistent MRO), so
+ * the class cannot exist. The extractor stores `Visitor[T]` and `Visitor`
+ * alike ("Visitor"), so the filter reads this as the subscripted form and the
+ * walk draws Visitor.visit. The exact fix is the extractor's per-base
+ * subscript flag (plan item B9, option (i): CBMDefTypeFacts plus a result
+ * codec bump); it must turn this expectation into "no edge". */
+TEST(pylsp_typing_generic_before_plain_generic_is_a_stated_limit) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Visitor(Generic[T]):\n"
+                                   "    def visit(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class Typed(Generic[T], Visitor):\n"
+                                   "    def go(self):\n"
+                                   "        return self.visit()\n",
+                                   "visit", "Visitor");
+    ASSERT_NOT_NULL(r);
+    /* The KNOWN answer of the limit (CPython: TypeError, no class at all). */
+    ASSERT_GTE(require_resolved(r, "Typed.go", "Visitor.visit"), 0);
+    ASSERT_GT(atomic_load(&pyg_proven), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Before a plain class Generic[T] stays (MRO C, Generic, Plain, object): an
+ * unknown supertype comes first, so Plain's member is only possible. */
+TEST(pylsp_typing_generic_before_plain_class_is_kept) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Plain:\n"
+                                   "    def pm(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class C(Generic[T], Plain):\n"
+                                   "    def go(self):\n"
+                                   "        return self.pm()\n",
+                                   "pm", "Plain");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "C.go", "Plain.pm"), 0);
+    ASSERT_GT(atomic_load(&pyg_possible), 0);
+    ASSERT_EQ(atomic_load(&pyg_proven), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* After the subscripted base Generic[T] stays (MRO C, Visitor, Generic,
+ * object): the order is consistent and Visitor's member proven. */
+TEST(pylsp_typing_generic_after_generic_alias_is_kept) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Visitor(Generic[T]):\n"
+                                   "    def visit(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class C(Visitor[T], Generic[T]):\n"
+                                   "    def go(self):\n"
+                                   "        return self.visit()\n",
+                                   "visit", "Visitor");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "C.go", "Visitor.visit"), 0);
+    ASSERT_GT(atomic_load(&pyg_proven), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* With a plain Protocol among the bases Generic[T] gives no base (resolved
+ * bases PV, Protocol; MRO R, PV, Protocol, Generic, object): PV comes first
+ * and its member is proven. Kept, the unknown Generic first made it possible. */
+TEST(pylsp_typing_protocol_among_bases_drops_generic) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, Protocol, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class PV(Protocol):\n"
+                                   "    def pm(self) -> int: ...\n"
+                                   "\n"
+                                   "class R(Generic[T], PV, Protocol):\n"
+                                   "    def go(self):\n"
+                                   "        return self.pm()\n",
+                                   "pm", "PV");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "R.go", "PV.pm"), 0);
+    ASSERT_GT(atomic_load(&pyg_proven), 0);
+    ASSERT_EQ(atomic_load(&pyg_possible), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The guard: a project class named Generic is never dropped (CPython: the
+ * resolved bases of X(ProjGeneric[T], V2[T]) are ProjGeneric, V2). Here it is
+ * the module's own class, subscripted, before a subscripted base. */
+/* Protocol subscripted (`Protocol[T]`, stored as "Protocol"): CPython drops
+ * Generic[T] before the later alias (resolved bases PV, Protocol; MRO R3, PV,
+ * Protocol, Generic, object); the filter drops it for typing's Protocol among
+ * the bases, the same answer. */
+TEST(pylsp_typing_subscripted_protocol_drops_generic) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, Protocol, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class PV(Protocol):\n"
+                                   "    def pm(self) -> int: ...\n"
+                                   "\n"
+                                   "class R3(Generic[T], PV, Protocol[T]):\n"
+                                   "    def go(self):\n"
+                                   "        return self.pm()\n",
+                                   "pm", "PV");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "R3.go", "PV.pm"), 0);
+    ASSERT_GT(atomic_load(&pyg_proven), 0);
+    ASSERT_EQ(atomic_load(&pyg_possible), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A later base the run does not hold (a library's generic class): it has no
+ * mark, so Generic stays, as before the filter (the stated difference: CPython
+ * would drop it before a typing alias; that moves only Generic). Local's member
+ * stays possible behind the two unknown supertypes. */
+TEST(pylsp_typing_generic_before_unknown_base_is_kept) {
+    CBMFileResult *r = pyg_extract("from typing import Generic, TypeVar\n"
+                                   "from extlib import Ext\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Local:\n"
+                                   "    def lm(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class C5(Generic[T], Ext[T], Local):\n"
+                                   "    def go(self):\n"
+                                   "        return self.lm()\n",
+                                   "lm", "Local");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "C5.go", "Local.lm"), 0);
+    ASSERT_GT(atomic_load(&pyg_possible), 0);
+    ASSERT_EQ(atomic_load(&pyg_proven), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A project class named Generic in ANOTHER file is not held
+ * by the per-file registry, but it is no typing name: the file binds it to
+ * module `a`. It stays the first base, so Visitor's member is only possible
+ * (CPython 3.12.15: Typed.__mro__ = Typed, a.Generic, Visitor,
+ * Generic, object, and a's visit runs). typing's is decided by the binding
+ * (cbm_py_typing_spelling), never by the last segment. */
+TEST(pylsp_typing_other_files_class_named_generic_is_kept) {
+    CBMFileResult *r = pyg_extract("from typing import TypeVar\n"
+                                   "import typing\n"
+                                   "from a import Generic\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Visitor(typing.Generic[T]):\n"
+                                   "    def visit(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class Typed(Generic, Visitor[T]):\n"
+                                   "    def go(self):\n"
+                                   "        return self.visit()\n",
+                                   "visit", "Visitor");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(atomic_load(&pyg_proven), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(pylsp_typing_project_class_named_generic_is_kept) {
+    CBMFileResult *r = pyg_extract("from typing import Generic as TGeneric, TypeVar\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "class Generic(TGeneric[T]):\n"
+                                   "    def gm(self):\n"
+                                   "        return 1\n"
+                                   "\n"
+                                   "class Visitor(TGeneric[T]):\n"
+                                   "    def visit(self):\n"
+                                   "        return 2\n"
+                                   "\n"
+                                   "class X(Generic[T], Visitor[T]):\n"
+                                   "    def go(self):\n"
+                                   "        self.visit()\n"
+                                   "        return self.gm()\n",
+                                   "gm", "Generic");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "X.go", "Generic.gm"), 0);
+    ASSERT_GT(atomic_load(&pyg_proven), 0);
+    ASSERT_GTE(require_resolved(r, "X.go", "Visitor.visit"), 0);
     cbm_free_result(r);
     PASS();
 }
@@ -5308,6 +6308,28 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_staticmethod_resolves);
     RUN_TEST(pylsp_dataclass_constructor);
     RUN_TEST(pylsp_super_call);
+    RUN_TEST(pylsp_base_reads_binding_at_class_statement);
+    RUN_TEST(pylsp_base_import_not_in_index);
+    RUN_TEST(pylsp_class_under_base_without_order_answers_nothing);
+    RUN_TEST(pylsp_base_binding_growth_is_linear);
+    RUN_TEST(pylsp_base_binding_unplaced_class_statement);
+    RUN_TEST(pylsp_base_binding_skips_type_checking_import);
+    RUN_TEST(pylsp_base_binding_type_checking_reimport_is_matched_by_position);
+    RUN_TEST(pylsp_base_binding_type_checking_import_dropped_from_the_list);
+    RUN_TEST(pylsp_base_binding_rejected_import_statement);
+    RUN_TEST(pylsp_base_binding_builtin_name_before_its_binding);
+    RUN_TEST(pylsp_base_binding_long_class_name);
+    RUN_TEST(pylsp_base_binding_long_decorated_base_name);
+    RUN_TEST(pylsp_typing_long_alias_of_typing);
+    RUN_TEST(pylsp_typing_generic_before_generic_alias_is_dropped);
+    RUN_TEST(pylsp_typing_generic_before_plain_generic_is_a_stated_limit);
+    RUN_TEST(pylsp_typing_generic_before_plain_class_is_kept);
+    RUN_TEST(pylsp_typing_generic_after_generic_alias_is_kept);
+    RUN_TEST(pylsp_typing_protocol_among_bases_drops_generic);
+    RUN_TEST(pylsp_typing_project_class_named_generic_is_kept);
+    RUN_TEST(pylsp_typing_subscripted_protocol_drops_generic);
+    RUN_TEST(pylsp_typing_generic_before_unknown_base_is_kept);
+    RUN_TEST(pylsp_typing_other_files_class_named_generic_is_kept);
     RUN_TEST(pylsp_multi_inheritance_first_base);
     RUN_TEST(pylsp_pep695_generic_class);
     /* Phase 9 — cross-file + batch */
@@ -5379,4 +6401,6 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_issue710_heterogeneous_receiver_chain);
     RUN_TEST(pylsp_issue1527_chain_statements_resolve_completely);
     RUN_TEST(pylsp_issue1527_large_module_resolves_every_call);
+    /* The base-binding front against a full index, on generated files. */
+    RUN_TEST(pylsp_base_front_agrees_with_index);
 }

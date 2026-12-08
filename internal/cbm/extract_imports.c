@@ -27,6 +27,7 @@ static void parse_go_imports(CBMExtractCtx *ctx);
 static void parse_python_imports(CBMExtractCtx *ctx);
 static void parse_es_imports(CBMExtractCtx *ctx);
 static void parse_java_imports(CBMExtractCtx *ctx);
+static void parse_scala_imports(CBMExtractCtx *ctx);
 static void parse_rust_imports(CBMExtractCtx *ctx);
 static void parse_c_imports(CBMExtractCtx *ctx);
 static void parse_ruby_imports(CBMExtractCtx *ctx);
@@ -40,6 +41,7 @@ static void parse_generic_imports(CBMExtractCtx *ctx, const char *node_type);
 static void parse_wolfram_imports(CBMExtractCtx *ctx);
 static void parse_php_imports(CBMExtractCtx *ctx);
 static void parse_csharp_imports(CBMExtractCtx *ctx);
+static void parse_visual_basic_imports(CBMExtractCtx *ctx);
 static void parse_spec_imports(CBMExtractCtx *ctx);
 static void parse_hare_imports(CBMExtractCtx *ctx);
 static void parse_pascal_imports(CBMExtractCtx *ctx);
@@ -674,6 +676,13 @@ static bool py_ns_unknown(PyNamespaceBuilder *b, CBMPyNamespaceUnknownReason rea
     return py_ns_push(b, (CBMPyNamespaceFact){.kind = CBM_PY_NS_UNKNOWN, .reason = reason});
 }
 
+/* The reason a statement the facts do not model is unknown: IMPORT for an
+ * import statement they reject (its names are in the import list, with no
+ * import fact), UNSUPPORTED for any other. */
+static CBMPyNamespaceUnknownReason py_ns_rejected_reason(TSNode node) {
+    return py_is_import_node(node) ? CBM_PY_NS_REASON_IMPORT : CBM_PY_NS_REASON_UNSUPPORTED;
+}
+
 static bool py_ns_plain_string(PyNamespaceBuilder *b, TSNode node, const char **text, size_t *len) {
     if (strcmp(ts_node_type(node), "string") != 0 || !py_ns_slice(b, node, text, len) || *len < 2)
         return false;
@@ -1058,7 +1067,7 @@ static bool py_ns_type_checking_block(PyNamespaceBuilder *b, TSNode node) {
         int start = b->facts.count;
         if (!py_ns_statement(b, stmt) && !b->failure) {
             b->facts.count = start;
-            if (!py_ns_unknown(b, CBM_PY_NS_REASON_UNSUPPORTED))
+            if (!py_ns_unknown(b, py_ns_rejected_reason(stmt)))
                 return false;
         }
     }
@@ -1657,7 +1666,7 @@ CBMPyNamespaceStatus cbm_extract_python_namespace_facts(CBMExtractCtx *ctx) {
                 int start = b.facts.count;
                 if (!py_ns_statement(&b, node) && !b.failure) {
                     b.facts.count = start;
-                    py_ns_unknown(&b, CBM_PY_NS_REASON_UNSUPPORTED);
+                    py_ns_unknown(&b, py_ns_rejected_reason(node));
                 }
                 if (b.failure)
                     break;
@@ -1941,7 +1950,13 @@ static void parse_es_imports(CBMExtractCtx *ctx) {
 }
 
 // --- Java imports ---
-// import_declaration -> scoped_identifier
+// import_declaration -> scoped_identifier [ "." asterisk ]
+//
+// A single-type import (`import a.b.C;`) binds its last segment. An on-demand
+// import (`import a.b.*;`, and `import static a.b.C.*;` over a type's static
+// members) binds no name: it opens every name of the package or type, so it
+// is recorded under the local name "*" with the package or type as its path
+// (the open-import key of the declared-type step, type_scope.h).
 
 static void parse_java_imports(CBMExtractCtx *ctx) {
     CBMArena *a = ctx->arena;
@@ -1957,19 +1972,25 @@ static void parse_java_imports(CBMExtractCtx *ctx) {
             continue;
         }
 
-        // Get the full import path (skip "import" and "static" keywords)
+        // The full import path (skip "import" and "static" keywords), and
+        // whether an asterisk follows it.
+        char *path = NULL;
+        bool on_demand = false;
         uint32_t nc = ts_node_child_count(node);
         for (uint32_t j = 0; j < nc; j++) {
             TSNode child = ts_node_child(node, j);
             const char *ck = ts_node_type(child);
-            if (strcmp(ck, "scoped_identifier") == 0 || strcmp(ck, "identifier") == 0) {
-                char *path = cbm_node_text(a, child, ctx->source);
-                if (path && path[0]) {
-                    CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
-                    cbm_imports_push(&ctx->result->imports, a, imp);
-                }
-                break;
+            if (!path && (strcmp(ck, "scoped_identifier") == 0 || strcmp(ck, "identifier") == 0)) {
+                path = cbm_node_text(a, child, ctx->source);
+            } else if (path && strcmp(ck, "asterisk") == 0) {
+                on_demand = true;
             }
+        }
+        if (path && path[0]) {
+            CBMImport imp = {.local_name =
+                                 on_demand ? cbm_arena_strdup(a, "*") : path_last(a, path),
+                             .module_path = path};
+            cbm_imports_push(&ctx->result->imports, a, imp);
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);
@@ -2504,6 +2525,146 @@ static void parse_generic_imports(CBMExtractCtx *ctx, const char *node_type) {
     ts_tree_cursor_delete(&cursor);
 }
 
+// --- Scala imports ---
+
+static char *scala_trim_span(CBMArena *a, const char *start, const char *end) {
+    while (start < end && isspace((unsigned char)*start)) {
+        start++;
+    }
+    while (end > start && isspace((unsigned char)end[-1])) {
+        end--;
+    }
+    return cbm_arena_strndup(a, start, (size_t)(end - start));
+}
+
+static void scala_emit_import(CBMExtractCtx *ctx, const char *path, const char *local) {
+    if (!path || !path[0] || !local || !local[0]) {
+        return;
+    }
+    CBMImport imp = {.local_name = cbm_arena_strdup(ctx->arena, local),
+                     .module_path = cbm_arena_strdup(ctx->arena, path)};
+    cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+}
+
+static void scala_parse_selector(CBMExtractCtx *ctx, const char *prefix, const char *start,
+                                 const char *end) {
+    char *selector = scala_trim_span(ctx->arena, start, end);
+    if (!selector || !selector[0] ||
+        (strncmp(selector, "given", 5) == 0 &&
+         (selector[5] == '\0' || isspace((unsigned char)selector[5])))) {
+        return;
+    }
+    if (strcmp(selector, "*") == 0 || strcmp(selector, "_") == 0) {
+        scala_emit_import(ctx, prefix, "*");
+        return;
+    }
+
+    char *rename = strstr(selector, "=>");
+    size_t op_len = 2;
+    if (!rename) {
+        rename = strstr(selector, " as ");
+        op_len = 4;
+    }
+    char *name = selector;
+    char *local = selector;
+    if (rename) {
+        local = scala_trim_span(ctx->arena, rename + op_len, selector + strlen(selector));
+        name = scala_trim_span(ctx->arena, selector, rename);
+        if (strcmp(local, "_") == 0 || strcmp(local, "*") == 0) {
+            return; // Scala 2 hidden selector: `Name => _`
+        }
+    }
+    if (!name[0] || !local[0]) {
+        return;
+    }
+    const char *path =
+        prefix && prefix[0] ? cbm_arena_sprintf(ctx->arena, "%s.%s", prefix, name) : name;
+    scala_emit_import(ctx, path, local);
+}
+
+static void scala_parse_import_expr(CBMExtractCtx *ctx, const char *start, const char *end) {
+    char *expr = scala_trim_span(ctx->arena, start, end);
+    if (!expr || !expr[0]) {
+        return;
+    }
+    char *open = strchr(expr, '{');
+    char *close = strrchr(expr, '}');
+    if (open && close && close > open) {
+        char *prefix = scala_trim_span(ctx->arena, expr, open);
+        size_t plen = strlen(prefix);
+        while (plen > 0 && (prefix[plen - 1] == '.' || isspace((unsigned char)prefix[plen - 1]))) {
+            prefix[--plen] = '\0';
+        }
+        const char *part = open + 1;
+        for (const char *p = part;; p++) {
+            if (p == close || *p == ',') {
+                scala_parse_selector(ctx, prefix, part, p);
+                if (p == close) {
+                    break;
+                }
+                part = p + 1;
+            }
+        }
+        return;
+    }
+
+    char *rename = strstr(expr, " as ");
+    if (rename) {
+        char *path = scala_trim_span(ctx->arena, expr, rename);
+        char *local = scala_trim_span(ctx->arena, rename + 4, expr + strlen(expr));
+        scala_emit_import(ctx, path, local);
+        return;
+    }
+    size_t len = strlen(expr);
+    if ((len > 2 && strcmp(expr + len - 2, ".*") == 0) ||
+        (len > 2 && strcmp(expr + len - 2, "._") == 0)) {
+        expr[len - 2] = '\0';
+        scala_emit_import(ctx, expr, "*");
+        return;
+    }
+    if (len > 6 && strcmp(expr + len - 6, ".given") == 0) {
+        expr[len - 6] = '\0';
+        scala_emit_import(ctx, expr, "*");
+        return;
+    }
+    scala_emit_import(ctx, expr, path_last(ctx->arena, expr));
+}
+
+static void parse_scala_imports(CBMExtractCtx *ctx) {
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    if (!ts_tree_cursor_goto_first_child(&cursor)) {
+        ts_tree_cursor_delete(&cursor);
+        return;
+    }
+    do {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (strcmp(ts_node_type(node), "import_declaration") != 0) {
+            continue;
+        }
+        char *text = cbm_node_text(ctx->arena, node, ctx->source);
+        if (!text || strncmp(text, "import", 6) != 0) {
+            continue;
+        }
+        const char *part = text + 6;
+        int brace_depth = 0;
+        for (const char *p = part;; p++) {
+            if (*p == '{') {
+                brace_depth++;
+            } else if (*p == '}') {
+                brace_depth--;
+            }
+            if (*p == '\0' || (*p == ',' && brace_depth == 0)) {
+                scala_parse_import_expr(ctx, part, p);
+                if (*p == '\0') {
+                    break;
+                }
+                part = p + 1;
+            }
+        }
+    } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    ts_tree_cursor_delete(&cursor);
+}
+
 // --- Kotlin imports ---
 // tree-sitter-kotlin nests imports: source_file -> import_list -> import_header*.
 // parse_generic_imports only scans the DIRECT children of root, and "import" is
@@ -2896,6 +3057,37 @@ static void parse_csharp_imports(CBMExtractCtx *ctx) {
     ts_tree_cursor_delete(&cursor);
 }
 
+// --- VB.NET imports ---
+// `Imports System.Text` and `Imports Col = System.Collections.Generic` are
+// top-level imports_statement nodes with the path in the `namespace` field and
+// the alias, if any, in `alias`. A cursor walks the file's top-level nodes.
+static void parse_visual_basic_imports(CBMExtractCtx *ctx) {
+    CBMArena *a = ctx->arena;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    while (more) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        more = ts_tree_cursor_goto_next_sibling(&cursor);
+        if (strcmp(ts_node_type(node), "imports_statement") != 0) {
+            continue;
+        }
+        TSNode path_node = ts_node_child_by_field_name(node, TS_FIELD("namespace"));
+        if (ts_node_is_null(path_node)) {
+            continue;
+        }
+        char *path = cbm_node_text(a, path_node, ctx->source);
+        if (!path || !path[0]) {
+            continue;
+        }
+        TSNode alias = ts_node_child_by_field_name(node, TS_FIELD("alias"));
+        const char *local =
+            ts_node_is_null(alias) ? path_last(a, path) : cbm_node_text(a, alias, ctx->source);
+        CBMImport imp = {.local_name = local, .module_path = path};
+        cbm_imports_push(&ctx->result->imports, a, imp);
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
 // --- Generic spec-driven imports ---
 // For grammar-only languages that have no dedicated parser above, consume the
 // `import_node_types` declared in the language's CBMLangSpec.  Each root-level
@@ -2933,8 +3125,13 @@ static void parse_spec_imports(CBMExtractCtx *ctx) {
         if (!spec_type_matches(spec->import_node_types, kind)) {
             continue;
         }
+        int first = ctx->result->imports.count;
         if (!try_generic_path_fields(ctx, node)) {
             generic_import_from_text(ctx, node);
+        }
+        /* the statement every row came from (CBMImport.start_byte) */
+        for (int i = first; i < ctx->result->imports.count; i++) {
+            ctx->result->imports.items[i].start_byte = ts_node_start_byte(node);
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);
@@ -3158,6 +3355,181 @@ static void parse_one_embedded_block(CBMExtractCtx *ctx, const CBMEmbeddedBlock 
     ts_parser_delete(parser);
 }
 
+/* The void-tag production hides its name in the bytes after <cf. */
+static bool cfml_template_prefix(CBMExtractCtx *ctx, TSNode prefix, uint32_t limit) {
+    if (ts_node_is_null(prefix) || ts_node_is_missing(prefix) ||
+        strcmp(ts_node_type(prefix), "<cf") != 0) {
+        return false;
+    }
+    uint32_t start = ts_node_end_byte(prefix);
+    uint32_t end = start;
+    while (end < limit && !isspace((unsigned char)ctx->source[end]) && ctx->source[end] != '/' &&
+           ctx->source[end] != '>') {
+        end++;
+    }
+    if (end - start != sizeof("include") - 1 && end - start != sizeof("module") - 1) {
+        return false;
+    }
+    const char *text = cbm_arena_strndup(ctx->arena, ctx->source + start, end - start);
+    return ascii_trimmed_equals(text, "include") || ascii_trimmed_equals(text, "module");
+}
+
+static bool cfml_template_tag(CBMExtractCtx *ctx, TSNode node) {
+    TSNode name = cbm_find_child_by_kind(node, "cf_tag_name");
+    if (!ts_node_is_null(name)) {
+        const char *text = cbm_node_text(ctx->arena, name, ctx->source);
+        return ascii_trimmed_equals(text, "include") || ascii_trimmed_equals(text, "module");
+    }
+    return cfml_template_prefix(ctx, ts_node_child(node, 0), ts_node_end_byte(node));
+}
+
+/* The grammar splits an escaped single quote across the value boundary.
+ * Continue after the split pair, stopping at the surrounding markup. */
+static uint32_t cfml_single_quote_end(const char *source, uint32_t end, uint32_t limit) {
+    for (uint32_t i = end + SKIP_ONE; i < limit; i++) {
+        if (source[i] == '<' || source[i] == '>') {
+            break;
+        }
+        if (source[i] == '\'') {
+            if (i + SKIP_ONE < limit && source[i + SKIP_ONE] == '\'') {
+                i++;
+                continue;
+            }
+            uint32_t next = i + SKIP_ONE;
+            if (next < limit && (isspace((unsigned char)source[next]) || source[next] == '/' ||
+                                 source[next] == '>')) {
+                return next;
+            }
+            break;
+        }
+    }
+    return 0;
+}
+
+/* CFML doubles the surrounding quote to spell a literal quote. Leave
+ * interpolated values intact for the path rule to decline. */
+static char *cfml_template_path(CBMExtractCtx *ctx, TSNode value, bool recover_only) {
+    if (strcmp(ts_node_type(value), "quoted_cf_attribute_value") != 0) {
+        return recover_only ? NULL : cbm_node_text(ctx->arena, value, ctx->source);
+    }
+    uint32_t start = ts_node_start_byte(value);
+    uint32_t end = ts_node_end_byte(value);
+    uint32_t limit = (uint32_t)ctx->source_len;
+    if (end - start < PAIR_LEN || end > limit) {
+        return NULL;
+    }
+    char quote = ctx->source[start];
+    if (quote == '\'' && end < limit && ctx->source[end] == '\'' &&
+        ctx->source[end - SKIP_ONE] == '\'') {
+        end = cfml_single_quote_end(ctx->source, end, limit);
+        if (end == 0) {
+            return NULL;
+        }
+    } else if (recover_only) {
+        return NULL;
+    }
+    if ((quote != '\'' && quote != '"') || ctx->source[end - SKIP_ONE] != quote) {
+        return NULL;
+    }
+    char *path =
+        cbm_arena_strndup(ctx->arena, ctx->source + start + SKIP_ONE, end - start - PAIR_LEN);
+    if (!path) {
+        return NULL;
+    }
+    if (!ts_node_is_null(cbm_find_child_by_kind(value, "hash_expression"))) {
+        return path;
+    }
+    char *out = path;
+    for (const char *in = path; *in; in++) {
+        if (*in == quote && in[1] == quote) {
+            in++;
+        }
+        *out++ = *in;
+    }
+    *out = '\0';
+    return path;
+}
+
+/* Like extract_cfml_function_tag, find the value through the attribute name.
+ * Keep the entire value so interpolated templates reach the path rule too. */
+static bool cfml_record_template_attribute(CBMExtractCtx *ctx, TSNode attr, uint32_t tag_start,
+                                           bool recover_only) {
+    TSNode name = cbm_find_child_by_kind(attr, "cf_attribute_name");
+    if (ts_node_is_null(name) ||
+        !ascii_trimmed_equals(cbm_node_text(ctx->arena, name, ctx->source), "template")) {
+        return false;
+    }
+    TSNode value = cbm_find_child_by_kind(attr, "quoted_cf_attribute_value");
+    if (ts_node_is_null(value)) {
+        value = cbm_find_child_by_kind(attr, "cf_attribute_value");
+    }
+    if (!ts_node_is_null(value)) {
+        const char *path = cfml_template_path(ctx, value, recover_only);
+        if (path && path[0]) {
+            CBMImport imp = {
+                .module_path = path, .start_byte = tag_start, .kind = CBM_IMPORT_KIND_TEMPLATE};
+            cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+        }
+    }
+    return true;
+}
+
+static void cfml_record_template(CBMExtractCtx *ctx, TSNode tag) {
+    uint32_t count = ts_node_named_child_count(tag);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode attr = ts_node_named_child(tag, i);
+        const char *kind = ts_node_type(attr);
+        /* A generic start tag wraps each attribute separately. */
+        if (strcmp(kind, "cf_tag_attributes") == 0) {
+            attr = cbm_find_child_by_kind(attr, "cf_attribute");
+        } else if (strcmp(kind, "cf_attribute") != 0) {
+            continue;
+        }
+        if (!ts_node_is_null(attr) &&
+            cfml_record_template_attribute(ctx, attr, ts_node_start_byte(tag), false)) {
+            return;
+        }
+    }
+}
+
+/* A void include with the split quote can leave its attributes in ERROR.
+ * Use only a template attribute directly following its own tag prefix. */
+static void cfml_recover_template(CBMExtractCtx *ctx, TSNode attr) {
+    TSNode prefix = ts_node_prev_sibling(attr);
+    while (!ts_node_is_null(prefix) && strcmp(ts_node_type(prefix), "cf_attribute") == 0) {
+        prefix = ts_node_prev_sibling(prefix);
+    }
+    if (cfml_template_prefix(ctx, prefix, ts_node_start_byte(attr))) {
+        cfml_record_template_attribute(ctx, attr, ts_node_start_byte(prefix), true);
+    }
+}
+
+/* Includes in conditional and custom-tag bodies are imports too, so walk
+ * the whole tree rather than the root children used by parse_spec_imports. */
+static void parse_cfml_imports(CBMExtractCtx *ctx) {
+    const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        if (spec_type_matches(spec->import_node_types, ts_node_type(node)) &&
+            cfml_template_tag(ctx, node)) {
+            cfml_record_template(ctx, node);
+        } else if (strcmp(ts_node_type(node), "cf_attribute") == 0 &&
+                   ts_node_is_error(ts_node_parent(node))) {
+            cfml_recover_template(ctx, node);
+        }
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                ts_tree_cursor_delete(&cursor);
+                return;
+            }
+        }
+    }
+}
+
 static void parse_embedded_imports(CBMExtractCtx *ctx) {
     const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
     if (!spec || !spec->embedded_imports) {
@@ -3179,6 +3551,37 @@ static void parse_embedded_imports(CBMExtractCtx *ctx) {
     }
 }
 
+// Scala chains braceless clauses: `package a` followed by `package b` puts the
+// file's symbols in a.b. Append every directly following braceless
+// package_clause to the namespace already recorded from the first one. A
+// braced clause (`package b { ... }`) scopes only its body and is left alone.
+static void join_chained_scala_packages(CBMExtractCtx *ctx, TSTreeCursor *cursor) {
+    while (ts_tree_cursor_goto_next_sibling(cursor)) {
+        TSNode next = ts_tree_cursor_current_node(cursor);
+        const char *next_kind = ts_node_type(next);
+        if (strcmp(next_kind, "comment") == 0 || strcmp(next_kind, "block_comment") == 0) {
+            continue;
+        }
+        if (strcmp(next_kind, "package_clause") != 0) {
+            return;
+        }
+        TSNode body = next;
+        if (find_first_descendant_of(next, "template_body", &body)) {
+            return;
+        }
+        TSNode name_node = next;
+        if (!find_first_descendant_of(next, "package_identifier", &name_node)) {
+            return;
+        }
+        char *segment = cbm_node_text(ctx->arena, name_node, ctx->source);
+        if (!segment || !segment[0]) {
+            return;
+        }
+        ctx->result->namespace_name =
+            cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->result->namespace_name, segment);
+    }
+}
+
 // --- Namespace / package declaration capture ---
 // Java/Kotlin/C#/PHP put the file's symbols inside a namespace/package whose
 // name is NOT reflected in the path-based QN scheme.  Capturing it lets the
@@ -3190,6 +3593,7 @@ static void capture_namespace_decl(CBMExtractCtx *ctx) {
                                      "file_scoped_namespace_declaration", // C# 10
                                      "package_declaration",               // Java / Kotlin
                                      "package_header",                    // Kotlin
+                                     "package_clause",                    // Scala
                                      "namespace_definition",              // PHP
                                      NULL};
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
@@ -3206,6 +3610,7 @@ static void capture_namespace_decl(CBMExtractCtx *ctx) {
         // The namespace name is the first qualified_name / scoped_identifier /
         // namespace_name / identifier descendant.
         static const char *name_kinds[] = {"qualified_name",
+                                           "package_identifier",
                                            "scoped_identifier",
                                            "namespace_name",
                                            "identifier",
@@ -3223,6 +3628,9 @@ static void capture_namespace_decl(CBMExtractCtx *ctx) {
             }
         }
         if (ctx->result->namespace_name) {
+            if (strcmp(kind, "package_clause") == 0) {
+                join_chained_scala_packages(ctx, &cursor);
+            }
             break;
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
@@ -4538,7 +4946,9 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
     switch (ctx->language) {
     case CBM_LANG_JAVA:
     case CBM_LANG_KOTLIN:
+    case CBM_LANG_SCALA:
     case CBM_LANG_CSHARP:
+    case CBM_LANG_VISUALBASIC:
     case CBM_LANG_PHP:
         capture_namespace_decl(ctx);
         break;
@@ -4565,10 +4975,13 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
         parse_kotlin_imports(ctx);
         break;
     case CBM_LANG_SCALA:
-        parse_generic_imports(ctx, "import_declaration");
+        parse_scala_imports(ctx);
         break;
     case CBM_LANG_CSHARP:
         parse_csharp_imports(ctx);
+        break;
+    case CBM_LANG_VISUALBASIC:
+        parse_visual_basic_imports(ctx);
         break;
     case CBM_LANG_RUST:
         parse_rust_imports(ctx);
@@ -4755,10 +5168,13 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
     case CBM_LANG_SVELTE:
     case CBM_LANG_VUE:
     case CBM_LANG_ASTRO:
+        parse_embedded_imports(ctx);
+        break;
     /* Tag-dialect CFML: <cfscript> bodies are opaque cf_script_content to the
      * cfml grammar; the embedded spec re-parses them as CFSCRIPT (#1412). */
     case CBM_LANG_CFML:
         parse_embedded_imports(ctx);
+        parse_cfml_imports(ctx);
         break;
     default:
         // Grammar-only languages with no dedicated parser: consume the

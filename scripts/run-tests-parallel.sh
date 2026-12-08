@@ -217,7 +217,7 @@ shard_filter() {
         BEGIN {
             nh = split("store_arch daemon_runtime incremental cli extraction " \
                        "watcher daemon_ipc subprocess httpd py_lsp_stress " \
-                       "grammar_regression mcp daemon_frontend pipeline", h, " ")
+                       "grammar_regression mcp daemon_frontend pipeline pipeline_b", h, " ")
         }
         { present[$0] = NR; lines[NR] = $0 }
         END {

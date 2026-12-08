@@ -61,8 +61,10 @@ void cbm_ts_full_registry_builds_reset(void) {
  * enough that no real-world file ever hits it. CBM_TS_TYPE_BUDGET (absolute
  * units) overrides. On exhaustion: WARN once per window, then return
  * UNKNOWN — the same graceful degradation the parser already uses for
- * constructs it does not model. -1 = unlimited (no entry point armed it). */
-static _Thread_local long g_ts_type_budget = -1;
+ * constructs it does not model. -1 = unlimited (no entry point armed it).
+ * 64-bit on every platform: `long` is 32 bits on Windows, where an input past
+ * 32 MiB (a cross registry past 32,768 definitions) overflowed it. */
+static _Thread_local int64_t g_ts_type_budget = -1;
 static _Thread_local bool g_ts_type_budget_warned;
 #ifdef CBM_ENABLE_TEST_SEAMS
 static _Thread_local unsigned long g_ts_signature_lookup_work;
@@ -73,10 +75,13 @@ static _Thread_local int g_ts_max_method_lookup_steps;
 static void ts_type_budget_reset(size_t source_len) {
     const char *e = cbm_runtime_getenv("CBM_TS_TYPE_BUDGET");
     if (e && e[0]) {
-        long v = atol(e);
-        g_ts_type_budget = (v > 0) ? v : -1;
+        long long v = strtoll(e, NULL, 10);
+        g_ts_type_budget = (v > 0) ? (int64_t)v : -1;
     } else {
-        g_ts_type_budget = 1000000 + (long)source_len * 64;
+        /* Saturate rather than overflow for an absurd length. */
+        const uint64_t max_len = ((uint64_t)INT64_MAX - 1000000u) / 64u;
+        uint64_t len = (uint64_t)source_len < max_len ? (uint64_t)source_len : max_len;
+        g_ts_type_budget = 1000000 + (int64_t)len * 64;
     }
     g_ts_type_budget_warned = false;
 }
@@ -174,7 +179,7 @@ static void ts_memo_put(TSLSPContext *ctx, const void *id, const CBMType *t) {
  * the warned flag after a cbm_run_ts_lsp call. Budget units consumed are a
  * deterministic work counter — the memo turns the spread-bomb class from
  * O(2^n) evals into O(nodes), which tests assert without wall-clock. */
-long cbm_ts_lsp_test_budget_remaining(void) {
+int64_t cbm_ts_lsp_test_budget_remaining(void) {
     return g_ts_type_budget;
 }
 bool cbm_ts_lsp_test_budget_warned(void) {
@@ -367,7 +372,7 @@ static const CBMType *parse_ts_type_text(CBMArena *arena, const char *text, cons
     /* Dynamic budget (see g_ts_type_budget): charge proportional to this
      * slice; on exhaustion degrade to UNKNOWN instead of grinding. */
     if (g_ts_type_budget >= 0) {
-        g_ts_type_budget -= 1 + (long)(len / 16);
+        g_ts_type_budget -= 1 + (int64_t)(len / 16);
         if (g_ts_type_budget < 0) {
             if (!g_ts_type_budget_warned) {
                 g_ts_type_budget_warned = true;
