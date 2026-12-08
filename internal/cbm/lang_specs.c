@@ -13,6 +13,7 @@ extern const TSLanguage *tree_sitter_rust(void);
 extern const TSLanguage *tree_sitter_java(void);
 extern const TSLanguage *tree_sitter_cpp(void);
 extern const TSLanguage *tree_sitter_c_sharp(void);
+extern const TSLanguage *tree_sitter_vbnet(void);
 extern const TSLanguage *tree_sitter_php_only(void);
 extern const TSLanguage *tree_sitter_lua(void);
 extern const TSLanguage *tree_sitter_scala(void);
@@ -174,6 +175,39 @@ extern const TSLanguage *tree_sitter_plsql(void);
 // -- Empty sentinel --
 static const char *empty_types[] = {NULL};
 
+// ==================== STRUCTURED TEXT (IEC 61131-3) ====================
+// Every node name below was taken from the grammar's node-types.json at the
+// pinned commit, not guessed.
+extern const TSLanguage *tree_sitter_iec61131_3_st(void);
+// An INTERFACE member is a *_signature, not a *_declaration - verified by
+// parsing: an INTERFACE contains method_signature/property_signature and no
+// method_declaration/property_declaration at all.
+// FUNCTION_BLOCK and PROGRAM are class-like: they OWN methods and properties.
+// They must not be in function_node_types: the def-walker would match the
+// block, emit one node spanning all of it and stop descending (it descends
+// into a matched function only for an allowlist of languages that does not
+// include ST), so the block's own methods and properties would be lost, while
+// an INTERFACE's members still arrive via the class-body path.
+// Do NOT list them in both arrays: the function branch runs first and wins.
+static const char *st_func_types[] = {"method_declaration", "method_signature",
+                                      "function_declaration", NULL};
+// "TYPE T_X : INT; END_TYPE" parses as a NAMELESS type_declaration wrapping a
+// type_definition that carries name='T_X'. Selecting the wrapper loses the name.
+static const char *st_class_types[] = {"function_block_declaration", "program_declaration",
+                                       "interface_declaration", "type_definition", NULL};
+static const char *st_field_types[] = {"property_declaration", "property_signature", NULL};
+static const char *st_module_types[] = {"source_file", NULL};
+static const char *st_call_types[] = {"call_expression", "invocation_statement", NULL};
+// The dependency is "USING N;" (using_directive). A namespace_declaration is the
+// file DECLARING a namespace, which is the opposite of an import - registering it
+// produced an import edge pointing at the file's own namespace.
+static const char *st_import_types[] = {"using_directive", NULL};
+static const char *st_branch_types[] = {"if_statement",    "case_statement",   "for_statement",
+                                        "while_statement", "repeat_statement", NULL};
+static const char *st_var_types[] = {"variable_declaration", NULL};
+static const char *st_assign_types[] = {"assignment_statement", "reference_assignment_statement",
+                                        NULL};
+
 // ==================== GO ====================
 static const char *go_func_types[] = {"function_declaration", "method_declaration", "method_elem",
                                       "func_literal", NULL};
@@ -303,6 +337,8 @@ static const char *cfscript_import_types[] = {"import_statement", "import", NULL
 static const char *cfml_func_types[] = {"cf_function_tag", "function_declaration",
                                         "function_expression", NULL};
 static const char *cfml_call_types[] = {"call_expression", NULL};
+static const char *cfml_import_types[] = {"cf_selfclose_tag", "cf_start_tag",
+                                          "cf_start_tag_with_selfclose", NULL};
 static const char *cfml_branch_types[] = {
     "cf_if_tag",     "cf_elseif_tag",   "cf_else_tag",      "if_statement",
     "for_statement", "while_statement", "switch_statement", NULL};
@@ -365,14 +401,16 @@ static const char *cpp_branch_types[] = {"if_statement",    "for_statement",    
                                          "while_statement", "switch_statement", "case_statement",
                                          "try_statement",   "catch_clause",     NULL};
 static const char *cpp_var_types[] = {"declaration", NULL};
+/* No update_expression here, unlike C: a bare C++ name can be an implicit-this
+ * member, so a local counter's `i++` would bind by name to an unrelated member. */
 static const char *cpp_assign_types[] = {"assignment_expression", NULL};
 static const char *cpp_throw_types[] = {"throw_statement", NULL};
 
 // ==================== C# ====================
-static const char *cs_func_types[] = {"destructor_declaration",      "local_function_statement",
-                                      "function_pointer_type",       "constructor_declaration",
-                                      "anonymous_method_expression", "lambda_expression",
-                                      "method_declaration",          NULL};
+static const char *cs_func_types[] = {
+    "destructor_declaration",  "local_function_statement",    "function_pointer_type",
+    "constructor_declaration", "anonymous_method_expression", "lambda_expression",
+    "method_declaration",      "operator_declaration",        NULL};
 static const char *cs_class_types[] = {"class_declaration",
                                        "struct_declaration",
                                        "enum_declaration",
@@ -396,6 +434,36 @@ static const char *cs_assign_types[] = {"assignment_expression", "postfix_unary_
                                         "prefix_unary_expression", NULL};
 static const char *cs_throw_types[] = {"throw_statement", "throw_expression", NULL};
 static const char *cs_decorator_types[] = {"attribute", NULL};
+
+// ==================== VB.NET ====================
+// Node kinds from the vendored vbnet grammar (govindbanura/tree-sitter-vbnet
+// with CodeGraph's patch; see vendored grammar MANIFEST.md). Sub and Function
+// both parse as method_declaration, MustOverride members as
+// abstract_method_declaration and Declare members as
+// external_method_declaration. A VB Module is a static-class-like container
+// so it rides in class_types; class_label_for_kind's default labels it, and a
+// Structure, "Class", while interface_declaration/enum_declaration get
+// "Interface"/"Enum" like C#'s. VB uses one parenthesised form for calls and
+// indexing: `F()` parses as invocation_expression, `F(x)` as
+// array_access_expression, so both are call nodes.
+static const char *vb_func_types[] = {"method_declaration",           "constructor_declaration",
+                                      "interface_method_declaration", "abstract_method_declaration",
+                                      "external_method_declaration",  NULL};
+static const char *vb_class_types[] = {"class_declaration",     "module_declaration",
+                                       "structure_declaration", "interface_declaration",
+                                       "enum_declaration",      NULL};
+static const char *vb_module_types[] = {"source_file", NULL};
+static const char *vb_call_types[] = {"invocation_expression", "array_access_expression",
+                                      "object_creation_expression", NULL};
+static const char *vb_import_types[] = {"imports_statement", NULL};
+static const char *vb_branch_types[] = {
+    "if_statement", "for_statement",    "for_each_statement", "while_statement",
+    "do_statement", "select_statement", "try_statement",      NULL};
+static const char *vb_var_types[] = {"field_declaration", "declaration_statement", NULL};
+static const char *vb_field_types[] = {"field_declaration", "property_declaration", NULL};
+static const char *vb_assign_types[] = {"assignment_statement", NULL};
+static const char *vb_throw_types[] = {"throw_statement", NULL};
+static const char *vb_decorator_types[] = {"attribute", NULL};
 
 // ==================== PHP ====================
 static const char *php_func_types[] = {"function_static_declaration", "anonymous_function",
@@ -490,7 +558,7 @@ static const char *c_branch_types[] = {"if_statement",
                                        "case_statement",
                                        NULL};
 static const char *c_var_types[] = {"declaration", NULL};
-static const char *c_assign_types[] = {"assignment_expression", NULL};
+static const char *c_assign_types[] = {"assignment_expression", "update_expression", NULL};
 
 // ==================== BASH ====================
 static const char *bash_func_types[] = {"function_definition", NULL};
@@ -1699,8 +1767,11 @@ static const char *objectscript_udl_func_types[] = {"method", "classmethod", "qu
 static const char *objectscript_udl_class_types[] = {"class_definition", NULL};
 static const char *objectscript_udl_field_types[] = {
     "property", "parameter", "index", "trigger", "xdata", "storage", "foreignkey", NULL};
-static const char *objectscript_udl_call_types[] = {"class_method_call", "method_call",
-                                                    "relative_dot_method", "macro", NULL};
+/* Instance calls (`Do obj.M()`) have no call node of their own: the grammar
+ * hides method_call, leaving do_parameter/job_argument with an oref_method
+ * child. cbm_is_call_site() matches those via cbm_objectscript_is_instance_call. */
+static const char *objectscript_udl_call_types[] = {"class_method_call", "relative_dot_method",
+                                                    "macro", NULL};
 static const char *objectscript_udl_module_types[] = {"source_file", NULL};
 /* Branching nodes for cyclomatic complexity (verified against grammar node-types) */
 static const char *objectscript_udl_branch_types[] = {
@@ -2151,9 +2222,9 @@ static const CBMLangSpec lang_specs[CBM_LANG_COUNT] = {
 
     // CBM_LANG_CFML
     [CBM_LANG_CFML] = {CBM_LANG_CFML, cfml_func_types, empty_types, empty_types, cfml_module_types,
-                       cfml_call_types, empty_types, empty_types, cfml_branch_types, empty_types,
-                       empty_types, empty_types, NULL, empty_types, NULL, NULL, tree_sitter_cfml,
-                       cfml_embedded_imports},
+                       cfml_call_types, cfml_import_types, empty_types, cfml_branch_types,
+                       empty_types, empty_types, empty_types, NULL, empty_types, NULL, NULL,
+                       tree_sitter_cfml, cfml_embedded_imports},
 
     // CBM_LANG_GLEAM
     [CBM_LANG_GLEAM] = {CBM_LANG_GLEAM, gleam_func_types, gleam_class_types, gleam_field_types,
@@ -2192,6 +2263,12 @@ static const CBMLangSpec lang_specs[CBM_LANG_COUNT] = {
                            chialisp_module_types, chialisp_call_types, empty_types, empty_types,
                            empty_types, chialisp_var_types, empty_types, empty_types, NULL,
                            empty_types, NULL, NULL, tree_sitter_chialisp, NULL},
+
+    // CBM_LANG_ST
+    [CBM_LANG_ST] = {CBM_LANG_ST, st_func_types, st_class_types, st_field_types, st_module_types,
+                     st_call_types, st_import_types, empty_types, st_branch_types, st_var_types,
+                     st_assign_types, empty_types, NULL, empty_types, NULL, NULL,
+                     tree_sitter_iec61131_3_st, NULL},
 
     // CBM_LANG_FENNEL
     [CBM_LANG_FENNEL] = {CBM_LANG_FENNEL, fennel_func_types, empty_types, empty_types,
@@ -2754,6 +2831,11 @@ static const CBMLangSpec lang_specs[CBM_LANG_COUNT] = {
                         plsql_module_types, plsql_call_types, empty_types, empty_types,
                         plsql_branch_types, empty_types, plsql_assign_types, plsql_throw_types,
                         NULL, empty_types, NULL, NULL, tree_sitter_plsql, NULL},
+    // CBM_LANG_VISUALBASIC — VB.NET (.vb)
+    [CBM_LANG_VISUALBASIC] = {CBM_LANG_VISUALBASIC, vb_func_types, vb_class_types, vb_field_types,
+                              vb_module_types, vb_call_types, vb_import_types, vb_import_types,
+                              vb_branch_types, vb_var_types, vb_assign_types, vb_throw_types, NULL,
+                              vb_decorator_types, cs_env_funcs, NULL, tree_sitter_vbnet, NULL},
 
 };
 

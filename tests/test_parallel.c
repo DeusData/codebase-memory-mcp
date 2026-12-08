@@ -18,9 +18,12 @@
 #include "discover/discover.h"
 #include "foundation/platform.h"
 #include "foundation/compat_fs.h"
+#include "foundation/compat_thread.h"
 #include "foundation/log.h"
 #include "foundation/mem.h"
+#include "foundation/slab_alloc.h"
 #include "cbm.h"
+#include "helpers.h" /* cbm_kind_in_set_free_cache */
 #include "result_spill.h"
 
 #include <stdlib.h>
@@ -268,6 +271,9 @@ static cbm_gbuf_t *run_sequential_with_lsp_cross_and_mutator(
     cbm_pipeline_pass_calls(&ctx, files, file_count);
     cbm_pipeline_pass_usages(&ctx, files, file_count);
     cbm_pipeline_pass_semantic(&ctx, files, file_count);
+    /* pass_calls builds the return-type table once any Method carries a
+     * return type; the C# fixtures do since methods read the `returns` field. */
+    harness_ctx_free_tables(&ctx);
 
     for (int i = 0; i < file_count; i++) {
         cbm_free_result(cache[i]);
@@ -307,6 +313,8 @@ static bool g_harness_spill = false;
 static int64_t g_harness_parked = -1;
 /* Opt-in: hand cbm_parallel_resolve the production Tier-2 C# registry. */
 static bool g_harness_cs_registry = false;
+/* Opt-in: the same for the Tier-2 C/C++ registry. */
+static bool g_harness_c_registry = false;
 
 static cbm_gbuf_t *run_parallel_with_extract_opts_and_mutator(
     const char *project, const char *repo_path, cbm_file_info_t *files, int file_count,
@@ -378,17 +386,25 @@ static cbm_gbuf_t *run_parallel_with_extract_opts_and_mutator(
     CBMModuleDefIndex *module_def_index =
         all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
 
-    /* C# has no per-file cross path (cbm_pxc_run_one has no C# case): production
-     * resolves it only through the Tier-2 registry, so a harness run that opts
-     * in builds that one registry exactly as run_parallel_pipeline does. */
-    CBMCrossLspRegistries harness_registries = {0};
+    /* C# has no per-file cross path (its engine row has no per-file walk):
+     * production resolves it only through the Tier-2 registry, so a harness run
+     * that opts in builds that one registry exactly as run_parallel_pipeline
+     * does. */
+    CBMCrossLspRegistries harness_registries;
+    memset(&harness_registries, 0, sizeof(harness_registries));
     if (g_harness_cs_registry && all_defs) {
-        harness_registries.cs = cbm_cs_build_cross_registry(&cross_arena, all_defs, def_count);
+        (void)cbm_pxc_build_engine_registry(cbm_pxc_engine_of_lang(CBM_LANG_CSHARP), &cross_arena,
+                                            all_defs, def_count, &harness_registries);
+    }
+    if (g_harness_c_registry && all_defs) {
+        (void)cbm_pxc_build_engine_registry(cbm_pxc_engine_of_lang(CBM_LANG_C), &cross_arena,
+                                            all_defs, def_count, &harness_registries);
     }
     cbm_parallel_resolve(&ctx, files, file_count, result_cache, &shared_ids, worker_count, all_defs,
                          def_count, def_modules, module_def_index,
-                         g_harness_cs_registry ? &harness_registries
-                                               : NULL /* tests use per-file path */);
+                         g_harness_cs_registry || g_harness_c_registry
+                             ? &harness_registries
+                             : NULL /* tests use per-file path */);
     cbm_gbuf_set_next_id(gbuf, atomic_load(&shared_ids));
 
     cbm_pxc_free_module_def_index(module_def_index);
@@ -1273,6 +1289,89 @@ TEST(parallel_full_index_keeps_edge_ids_unique) {
     ASSERT_EQ(syncs.syncs, 2);
     ASSERT_GT(probe.edges, ID_FILES);
     ASSERT_EQ(probe.duplicates, 0);
+    PASS();
+}
+
+/* Rust macro_rules! expansion runs inside per-file extraction, which the
+ * parallel route executes on several workers at once. Each thread extracts its
+ * own file repeatedly, with typed fragments ($n:ident, $e:expr) in a different
+ * order per thread, and must resolve its expansion to its own target every
+ * time.
+ *
+ * What this does NOT prove today: the pattern matcher's fragment specifier used
+ * to live in a process-wide static buffer, but invocation arguments are not
+ * captured on this path yet (fragment substitution does not apply), so the
+ * matcher never reaches that buffer and the TSan lane cannot observe the old
+ * race. The expansion still resolves through the first-rule fallback. Once
+ * argument capture works, this test runs the matcher concurrently and the TSan
+ * lane (CBM_WORKERS=4, halt_on_error) is the one that would catch a shared
+ * buffer. */
+enum { RUST_MACRO_THREADS = 4, RUST_MACRO_ROUNDS = 25 };
+
+typedef struct {
+    char source[256];
+    char target[32];
+    int resolved;
+} rust_macro_job_t;
+
+static void *rust_macro_extract_worker(void *arg) {
+    rust_macro_job_t *job = arg;
+    for (int round = 0; round < RUST_MACRO_ROUNDS; round++) {
+        CBMFileResult *r = cbm_extract_file(job->source, (int)strlen(job->source), CBM_LANG_RUST,
+                                            "test", "src/main.rs", 0, NULL, NULL);
+        if (!r) {
+            continue;
+        }
+        for (int i = 0; i < r->resolved_calls.count; i++) {
+            const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+            if (rc->caller_qn && strstr(rc->caller_qn, "run") && rc->callee_qn &&
+                strstr(rc->callee_qn, job->target)) {
+                job->resolved++;
+                break;
+            }
+        }
+        cbm_free_result(r);
+    }
+    /* Exit the way a pool worker does (pass_parallel.c): the parser, cursors,
+     * field-id cache, work arena, slab and node-type cache are thread-locals,
+     * and a thread that ends without releasing them leaks them (LSan). */
+    cbm_destroy_thread_parser();
+    cbm_work_arena_release();
+    cbm_slab_destroy_thread();
+    cbm_kind_in_set_free_cache();
+    return NULL;
+}
+
+TEST(parallel_rust_macro_fragments_do_not_share_state) {
+    rust_macro_job_t jobs[RUST_MACRO_THREADS];
+    for (int t = 0; t < RUST_MACRO_THREADS; t++) {
+        memset(&jobs[t], 0, sizeof(jobs[t]));
+        snprintf(jobs[t].target, sizeof(jobs[t].target), "target_%d", t);
+        /* Alternate the fragment order so concurrent matches parse
+         * different specifiers at the same moment. */
+        snprintf(jobs[t].source, sizeof(jobs[t].source),
+                 (t % 2) ? "macro_rules! m { ($e:expr, $n:ident) => { target_%d($e) } }\n"
+                           "fn target_%d(x: i32) -> i32 { x }\n"
+                           "fn run() -> i32 { m!(1, unused) }\n"
+                         : "macro_rules! m { ($n:ident, $e:expr) => { target_%d($e) } }\n"
+                           "fn target_%d(x: i32) -> i32 { x }\n"
+                           "fn run() -> i32 { m!(unused, 1) }\n",
+                 t, t);
+    }
+    cbm_thread_t threads[RUST_MACRO_THREADS];
+    bool started[RUST_MACRO_THREADS];
+    for (int t = 0; t < RUST_MACRO_THREADS; t++) {
+        started[t] = cbm_thread_create(&threads[t], 0, rust_macro_extract_worker, &jobs[t]) == 0;
+    }
+    for (int t = 0; t < RUST_MACRO_THREADS; t++) {
+        if (started[t]) {
+            cbm_thread_join(&threads[t]);
+        }
+    }
+    for (int t = 0; t < RUST_MACRO_THREADS; t++) {
+        ASSERT_TRUE(started[t]);
+        ASSERT_EQ(jobs[t].resolved, RUST_MACRO_ROUNDS);
+    }
     PASS();
 }
 
@@ -4879,6 +4978,115 @@ TEST(parallel_cross_file_reread_preserves_unretained_edges) {
     PASS();
 }
 
+/* #1546: the per-file extract parses a C-family file with each `\` CR LF line
+ * splice rewritten as space `\` LF. The cross-file C/C++ LSP pass reads the
+ * file again (the parallel driver from its retained copy, the sequential one
+ * from disk) and must read it the same way. o->run() after the string splice
+ * is a call only that pass resolves: the struct is declared in another file.
+ * LF is the control; with CRLF the cross pass used to see the rest of main.cpp
+ * as one ERROR region and lose the edge in both drivers. */
+static const char *const crlf_splice_files[][2] = {
+    {"other.h", "#ifndef OTHER_H\n"
+                "#define OTHER_H\n"
+                "struct ops { int (*run)(int); };\n"
+                "struct ops *get_ops(void);\n"
+                "#endif\n"},
+    {"other.cpp", "#include \"other.h\"\n"
+                  "static int run_impl(int x) { return x; }\n"
+                  "static struct ops the_ops = { run_impl };\n"
+                  "struct ops *get_ops(void)\n"
+                  "{\n"
+                  "    return &the_ops;\n"
+                  "}\n"},
+    {"main.cpp", "#include \"other.h\"\n"
+                 "void Middle(void)\n"
+                 "{\n"
+                 "    const wchar_t* s = L\"line 0\\r\\n\\\n"
+                 "line 1\\r\\n\";\n"
+                 "}\n"
+                 "\n"
+                 "int after_one(void)\n"
+                 "{\n"
+                 "    struct ops *o = get_ops();\n"
+                 "    return o->run(3);\n"
+                 "}\n"},
+};
+
+static int write_with_line_endings(const char *path, const char *lf_text, bool crlf) {
+    char *text = malloc(strlen(lf_text) * 2 + 1);
+    if (!text) {
+        return -1;
+    }
+    size_t n = 0;
+    for (const char *p = lf_text; *p; p++) {
+        if (crlf && *p == '\n') {
+            text[n++] = '\r';
+        }
+        text[n++] = *p;
+    }
+    text[n] = '\0';
+    int rc = th_write_file(path, text);
+    free(text);
+    return rc;
+}
+
+static bool crlf_splice_has_lsp_edge(const cbm_gbuf_t *gbuf) {
+    const cbm_gbuf_edge_t *edge =
+        gbuf ? find_call_edge_to_target_fragment(gbuf, "main.after_one", "ops.run") : NULL;
+    return edge && edge->properties_json &&
+           strstr(edge->properties_json, "\"strategy\":\"lsp") != NULL;
+}
+
+TEST(cross_file_cpp_lsp_after_crlf_string_splice_issue1546) {
+    enum { CRLF_SPLICE_FILES = 3 };
+    bool seq_edge[2] = {false};
+    bool par_edge[2] = {false};
+    for (int crlf = 0; crlf < 2; crlf++) {
+        char tmpdir[256];
+        snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_crlf_XXXXXX");
+        if (!cbm_mkdtemp(tmpdir)) {
+            FAIL("mkdtemp failed");
+        }
+        char paths[CRLF_SPLICE_FILES][512];
+        cbm_file_info_t files[CRLF_SPLICE_FILES] = {0};
+        bool written = true;
+        for (int i = 0; i < CRLF_SPLICE_FILES; i++) {
+            snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, crlf_splice_files[i][0]);
+            written = written &&
+                      write_with_line_endings(paths[i], crlf_splice_files[i][1], crlf != 0) == 0;
+            files[i].path = paths[i];
+            files[i].rel_path = (char *)crlf_splice_files[i][0];
+            files[i].language = CBM_LANG_CPP;
+        }
+        if (!written) {
+            th_rmtree(tmpdir);
+            FAIL("failed to write the CRLF splice fixture");
+        }
+        /* Both drivers resolve C/C++ against the shared Tier-2 registry, as
+         * production does; tests/test_c_lsp.c covers the per-file entry. */
+        cbm_gbuf_t *seq =
+            run_sequential_with_lsp_cross("cbm_crlf", tmpdir, files, CRLF_SPLICE_FILES);
+        g_harness_c_registry = true;
+        cbm_gbuf_t *par = run_parallel("cbm_crlf", tmpdir, files, CRLF_SPLICE_FILES, 2);
+        g_harness_c_registry = false;
+        seq_edge[crlf] = crlf_splice_has_lsp_edge(seq);
+        par_edge[crlf] = crlf_splice_has_lsp_edge(par);
+        if (!seq_edge[crlf] || !par_edge[crlf]) {
+            printf("  CRLF splice diagnostic (%s): sequential=%s parallel=%s\n",
+                   crlf ? "CRLF" : "LF", seq_edge[crlf] ? "present" : "absent",
+                   par_edge[crlf] ? "present" : "absent");
+        }
+        cbm_gbuf_free(seq);
+        cbm_gbuf_free(par);
+        th_rmtree(tmpdir);
+    }
+    ASSERT_TRUE(seq_edge[0]);
+    ASSERT_TRUE(par_edge[0]);
+    ASSERT_TRUE(seq_edge[1]);
+    ASSERT_TRUE(par_edge[1]);
+    PASS();
+}
+
 /* issue #294: gRPC service-name extraction must (a) preserve the canonical
  * proto service name (FooServiceClient → FooService, not Foo) and (b) only
  * match real stub/client types — ordinary receiver vars must NOT produce
@@ -6104,6 +6312,7 @@ SUITE(parallel) {
     RUN_TEST(gbuf_next_id_accessors);
     RUN_TEST(gbuf_raise_next_id_never_lowers);
     RUN_TEST(parallel_full_index_keeps_edge_ids_unique);
+    RUN_TEST(parallel_rust_macro_fragments_do_not_share_state);
     RUN_TEST(parallel_closure_repair_syncs_ids_through_the_helper);
 
     /* Parallel pipeline parity tests */
@@ -6138,6 +6347,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_python_lsp_override_cross_file_emits_lsp_strategy_edges);
     RUN_TEST(parallel_go_cross_package_field_chain_resolves);
     RUN_TEST(parallel_cross_file_reread_preserves_unretained_edges);
+    RUN_TEST(cross_file_cpp_lsp_after_crlf_string_splice_issue1546);
     RUN_TEST(parallel_java_kotlin_lsp_override_cross_file_emits_lsp_strategy_edges);
     RUN_TEST(parallel_rust_external_target_contract);
     RUN_TEST(parallel_java_external_target_contract);

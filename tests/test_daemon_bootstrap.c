@@ -1088,6 +1088,14 @@ TEST(daemon_bootstrap_fails_fast_when_daemon_dies_at_publication) {
                              cbm_mkdir_p(cache, 0700) && cbm_setenv("CBM_CACHE_DIR", cache, 1) == 0;
 
     char self_build[CBM_DAEMON_BUILD_FINGERPRINT_SIZE] = {0};
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* Avoid full-image SHA-256 of the multi-hundred-MB sanitized runner in both
+     * parent and forked host; kernel identity checks still run unchanged. */
+    static const char enospc_stub_digest[CBM_DAEMON_BUILD_FINGERPRINT_SIZE] =
+        "2222222222222222222222222222222222222222222222222222222222222222";
+    cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+    cbm_daemon_runtime_fingerprint_cache_set_hash_stub_for_testing(enospc_stub_digest);
+#endif
     bool identity_ready = environment_ready && cbm_daemon_runtime_process_build_fingerprint(
                                                    (uint64_t)getpid(), self_build);
     static bootstrap_enospc_host_t host;
@@ -1115,6 +1123,9 @@ TEST(daemon_bootstrap_fails_fast_when_daemon_dies_at_publication) {
     }
     int nonzero_exits = 0;
     bootstrap_enospc_reap(&host, &nonzero_exits);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+#endif
 
     static char log[BOOTSTRAP_ENOSPC_LOG_CAP];
     log[0] = '\0';
