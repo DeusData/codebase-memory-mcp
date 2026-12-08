@@ -1,0 +1,52 @@
+# Release retry controller.
+#
+# Every hour, judges the failed Release runs of the last seven days, scheduled
+# release candidates and dispatched runs (on-demand candidates and stable
+# releases) alike (scripts/ci/release-retry.py). A failure the policy in
+# scripts/ci/release-retry-decide.py knows to be retryable gets
+# `rerun --failed`, at most twice, and only for the newest Release run while no
+# other one is active; anything else is recorded once on the
+# "Release run retries" tracking issue, and the run's leftovers are settled by
+# the reconcile step.
+#
+# Gates (VirusTotal, security, license, CodeQL, lint), publishing jobs and a
+# test step that failed on two or more legs or on two attempts are never
+# retried. A test step that failed on one leg is retried as a measurement: if
+# a later attempt goes green, the release notes say "passed on retry" and name
+# the job. A stable release still waits for the maintainer's approval after a
+# retry; a rejected approval is never retried.
+#
+# NON-GATING: never a required check. Set the repository variable
+# RELEASE_RETRY to "off" to stop it.
+name: Release retry
+
+on:
+  schedule:
+    - cron: '41 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    if: ${{ vars.RELEASE_RETRY != 'off' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      actions: write    # rerun failed jobs of a Release run
+      contents: write   # reconcile: un-draft or delete RC drafts, create or delete RC tags (REST API)
+      issues: write     # the tracking issue
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false   # every write goes through the API with GH_TOKEN
+
+      - name: Judge failed Release runs
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci/release-retry.py

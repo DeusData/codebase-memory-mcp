@@ -24,10 +24,12 @@ enum { GH_RING = 4, GH_RING_MASK = 3, GH_INIT_CAP = 16, GH_MIN_COMMITS = 3, GH_M
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/str_util.h"
+#include "foundation/json_writer.h"
 
 /* Minimum coupling score to create an edge */
 #define MIN_COUPLING_SCORE 0.3
 
+#include <yyjson/yyjson.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -443,6 +445,35 @@ int cbm_pipeline_githistory_compute(const char *repo_path, cbm_githistory_result
     return 0;
 }
 
+/* Return `props` (a JSON object) with last_modified and change_count set,
+ * and extension added when absent; every other key is kept. Caller frees.
+ * NULL when `props` is missing or not an object. The result is released with
+ * cbm_free(CBM_MEM_CLASS_OTHER, ...). */
+static char *githistory_merge_file_props(const char *props, const char *ext,
+                                         long long last_modified, int change_count) {
+    if (!props) {
+        return NULL;
+    }
+    yyjson_doc *doc = yyjson_read(props, strlen(props), 0);
+    yyjson_mut_doc *mdoc = doc ? yyjson_doc_mut_copy(doc, NULL) : NULL;
+    yyjson_doc_free(doc);
+    yyjson_mut_val *root = mdoc ? yyjson_mut_doc_get_root(mdoc) : NULL;
+    char *out = NULL;
+    if (root && yyjson_mut_is_obj(root)) {
+        bool ok = true;
+        if (!yyjson_mut_obj_get(root, "extension")) {
+            ok = yyjson_mut_obj_add_strcpy(mdoc, root, "extension", ext);
+        }
+        yyjson_mut_obj_remove_key(root, "last_modified");
+        yyjson_mut_obj_remove_key(root, "change_count");
+        ok = ok && yyjson_mut_obj_add_sint(mdoc, root, "last_modified", last_modified) &&
+             yyjson_mut_obj_add_sint(mdoc, root, "change_count", change_count);
+        out = ok ? cbm_json_write_text(mdoc, cbm_json_writer_allocator(), NULL) : NULL;
+    }
+    yyjson_mut_doc_free(mdoc);
+    return out;
+}
+
 /* Apply pre-computed couplings to the graph buffer (must be on main thread). */
 int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_result_t *result) {
     int edge_count = 0;
@@ -488,6 +519,18 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
         const char *base = strrchr(ft->file_path, '/');
         base = base ? base + SKIP_ONE : ft->file_path;
         const char *ext = strrchr(base, '.');
+
+        /* Merge into the File node's existing properties: earlier passes
+         * store `package`, `docstring` and other keys there, and replacing
+         * the whole object dropped them for every file with git history. */
+        char *merged = githistory_merge_file_props(node->properties_json, ext ? ext : "",
+                                                   ft->last_modified, ft->change_count);
+        if (merged) {
+            (void)cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)node, merged);
+            cbm_free(CBM_MEM_CLASS_OTHER, merged);
+            continue;
+        }
+
         char ext_escaped[CBM_SZ_64];
         cbm_json_escape(ext_escaped, (int)sizeof(ext_escaped), ext ? ext : "");
 

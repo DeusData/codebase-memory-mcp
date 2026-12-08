@@ -282,6 +282,21 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
     cr_str(c, &d->decl_namespace);
     cr_str(c, &d->variant_key);
     cr_str(c, &d->alias_target);
+    cr_str(c, &d->mixin_refs);
+    /* The type-facts record: one record, then its strings. */
+    cr_array(c, (void **)&d->type_facts, d->type_facts ? 1 : 0, sizeof(CBMDefTypeFacts));
+    CBMDefTypeFacts *facts = (CBMDefTypeFacts *)d->type_facts;
+    if (facts) {
+        cr_str(c, &facts->type_params);
+        cr_str(c, &facts->value_type);
+        cr_str(c, &facts->go_embedded);
+        cr_str(c, &facts->class_bindings);
+        cr_str(c, &facts->global_names);
+        cr_str(c, &facts->base_kinds);
+        cr_list(c, &facts->mixins);
+        cr_str(c, &facts->mixin_kinds);
+        cr_str(c, &facts->member_rules);
+    }
 }
 
 static void cr_walk_call(cr_ctx_t *c, CBMCall *call) {
@@ -376,6 +391,11 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
         cr_str(c, &r->imports.items[i].module_path);
         cr_str(c, &r->imports.items[i].member);
     }
+    cr_array(c, (void **)&r->scope.items, r->scope.count, sizeof(CBMScopeEvent));
+    for (int i = 0; i < r->scope.count && r->scope.items; i++) {
+        cr_str(c, &r->scope.items[i].name);
+        cr_str(c, &r->scope.items[i].qual);
+    }
     cr_array(c, (void **)&r->usages.items, r->usages.count, sizeof(CBMUsage));
     for (int i = 0; i < r->usages.count && r->usages.items; i++) {
         cr_str(c, &r->usages.items[i].ref_name);
@@ -461,6 +481,7 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     cr_list(c, &r->constants);
     cr_list(c, &r->global_vars);
     cr_list(c, &r->macros);
+    cr_list(c, &r->included_files);
     cr_str(c, &r->error_msg);
     cr_str(c, &r->error_ranges);
     cr_str(c, &r->module_doc);
@@ -623,6 +644,7 @@ void cbm_result_compact(CBMFileResult *result) {
     tmp.diagram_arrows.cap = tmp.diagram_arrows.count;
     tmp.field_types.cap = tmp.field_types.count;
     tmp.doc_links.cap = tmp.doc_links.count;
+    tmp.scope.cap = tmp.scope.count;
 
     /* A composite kept its per-unit results only so shallow-copied strings
      * stayed valid; every string is now a copy of its own. */

@@ -93,7 +93,7 @@ def parse_arguments(argv: Sequence[str]) -> argparse.Namespace:
     parser.add_argument("--archive-dir", required=True, type=pathlib.Path)
     parser.add_argument(
         "--require-policy",
-        choices=("virustotal-v2", "unscanned-dry-run"),
+        choices=("virustotal-v3", "unscanned-dry-run"),
         help="reject a selection produced under any other policy",
     )
     return parser.parse_args(argv[1:])
@@ -135,7 +135,7 @@ def load_selection(
         cursor += 1
     if set(metadata) != {"policy", "targets", "candidates"}:
         raise ContractError("release selection metadata fields are incomplete or unexpected")
-    if metadata["policy"] not in {"virustotal-v2", "unscanned-dry-run"}:
+    if metadata["policy"] not in {"virustotal-v3", "unscanned-dry-run"}:
         raise ContractError("release selection has an invalid policy")
     if require_policy is not None and metadata["policy"] != require_policy:
         raise ContractError(
@@ -165,18 +165,34 @@ def load_selection(
 
     selections: dict[str, dict[str, str]] = {}
     analysis_ids: set[str] = set()
+    isolated_seen: list[str] = []
     for row in rows:
         target = row["target"]
         binary = "codebase-memory-mcp.exe" if target.startswith("windows-") else "codebase-memory-mcp"
         classifications = {
             variant: row[f"{FIELD_KEY[variant]}_classification"] for variant in VARIANTS
         }
-        if metadata["policy"] == "virustotal-v2":
+        if metadata["policy"] == "virustotal-v3":
             if any(
-                classification not in {"clean", "microsoft-ml"}
+                classification not in {"clean", "microsoft-ml", "isolated"}
                 for classification in classifications.values()
             ):
                 raise ContractError(f"release selection contains a hard classification: {target}")
+            # Policy cbm-vt-candidate-selection-v2: at most one isolated
+            # candidate per release, and only beside fully clean siblings.
+            isolated = [v for v in VARIANTS if classifications[v] == "isolated"]
+            if isolated:
+                isolated_seen.extend(f"{target}/{v}" for v in isolated)
+                if len(isolated_seen) > 1:
+                    raise ContractError(
+                        f"release selection has more than one isolated candidate: {isolated_seen}"
+                    )
+                if any(
+                    classifications[v] != "clean" for v in VARIANTS if v not in isolated
+                ):
+                    raise ContractError(
+                        f"release selection has an isolated candidate beside a flagged sibling: {target}"
+                    )
             for variant in VARIANTS:
                 sha256 = row[f"{FIELD_KEY[variant]}_sha256"]
                 analysis_id = row[f"{FIELD_KEY[variant]}_analysis_id"]
@@ -190,7 +206,8 @@ def load_selection(
                     raise ContractError(f"release selection has unbound VT URL: {target}")
             # Re-derived here independently of the selector: smallest artifact
             # first, first CLEAN one wins, and only if every candidate drew the
-            # tolerated verdict do we ship the smallest flagged one.
+            # tolerated verdict do we ship the smallest flagged one. An
+            # isolated candidate is never clean, so it is never the one shipped.
             order = ("stripped", "debug-stripped", "unstripped")
             clean = [v for v in order if classifications[v] == "clean"]
             if clean:

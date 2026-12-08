@@ -496,6 +496,7 @@ static bool push_scope(WalkState *state, uint8_t kind, uint32_t depth, const cha
     f->prev_callee_expr = state->callee_expr;
     f->prev_callee_leaf = state->callee_leaf;
     f->prev_inside_import = state->inside_import;
+    f->prev_dart_in_member_body = state->dart_in_member_body;
     f->prev_loop_depth = state->loop_depth;
     f->prev_branch_depth = state->branch_depth;
     switch (kind) {
@@ -542,10 +543,26 @@ static bool push_lexical_scope(WalkState *state, uint8_t walk_kind, uint32_t dep
     return true;
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Re-entries of an existing lexical scope left before one fails; -1: none
+ * fails. */
+static CBM_TLS int scope_reentry_left = -1;
+void cbm_extract_test_scope_reentry_fail_after(int successful_pushes) {
+    scope_reentry_left = successful_pushes;
+}
+#endif
+
 static bool push_existing_lexical_scope(WalkState *state, uint8_t walk_kind, uint32_t depth,
                                         const char *qn, uint32_t lexical_scope_id, TSNode node) {
     CBMLexicalScope *scope = mutable_lexical_scope_by_id(state, lexical_scope_id);
-    if (!scope || !push_scope(state, walk_kind, depth, qn)) {
+    bool seam_fails = false;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    seam_fails = scope_reentry_left == 0;
+    if (scope_reentry_left > 0) {
+        scope_reentry_left--;
+    }
+#endif
+    if (!scope || seam_fails || !push_scope(state, walk_kind, depth, qn)) {
         state->lexical_binding_tracking_failed = true;
         return false;
     }
@@ -620,6 +637,7 @@ static void pop_expired_scopes(WalkState *state, uint32_t cur_depth) {
         state->callee_expr = f->prev_callee_expr;
         state->callee_leaf = f->prev_callee_leaf;
         state->inside_import = f->prev_inside_import;
+        state->dart_in_member_body = f->prev_dart_in_member_body;
         state->loop_depth = f->prev_loop_depth;
         state->branch_depth = f->prev_branch_depth;
         py_param_unwind_to(state, f->prev_py_param_stack_count);
@@ -1110,6 +1128,26 @@ static const char *py_nearest_scope_qn(const WalkState *state) {
     return NULL;
 }
 
+/* C# 14 extension block members parse as local functions in the body of a
+ * constructor named `extension`, which the def extractor lifts onto the
+ * enclosing type as methods (#2071). Climbs the same conditional blocks the
+ * def side's member iterator flattens, so #if branches count as members. */
+static bool csharp_is_extension_member(const CBMExtractCtx *ctx, TSNode node,
+                                       const WalkState *state) {
+    const char **conditional = cbm_conditional_block_types(ctx->language);
+    TSNode up = ts_node_parent(node);
+    while (conditional && !ts_node_is_null(up) && cbm_kind_in_set(up, conditional)) {
+        up = ts_node_parent(up);
+    }
+    if (ts_node_is_null(up) || strcmp(ts_node_type(up), "block") != 0 ||
+        ts_node_is_null(state->enclosing_class_node)) {
+        return false;
+    }
+    TSNode owner = ts_node_parent(up);
+    return !ts_node_is_null(owner) &&
+           cbm_csharp_is_extension_block(owner, state->enclosing_class_node, ctx->source);
+}
+
 // Compute function QN for scope tracking (mirrors cbm_enclosing_func_qn logic).
 static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                    WalkState *state) {
@@ -1118,6 +1156,28 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
     const char *configured_qn = cbm_test_definition_qn(ctx, node);
     if (configured_qn) {
         return configured_qn;
+    }
+    /* The preprocessed view of a C/C++ file: a body whose lines are a raw
+     * GoogleTest definition's is that test, whatever its expanded head reads. */
+    if (ctx->pp_test_spans && strcmp(ts_node_type(node), "function_definition") == 0) {
+        const char *raw_test = cbm_test_span_owner_qn(ctx->pp_test_spans, node);
+        if (raw_test) {
+            return raw_test;
+        }
+    }
+
+    /* C# local functions nested in a member have no graph node. Attribute calls
+     * in them to the enclosing function, whose definition span contains the
+     * call site, rather than to the file node (#2964); the C# LSP names the
+     * same caller, so its resolutions still join. Two local_function_statement
+     * shapes ARE nodes and fall through to keep the QN that node carries: a
+     * top-level local function (top-level statements, module-qualified) and a
+     * C# 14 extension block member (lifted onto the type, class-qualified). */
+    if (ctx->language == CBM_LANG_CSHARP &&
+        strcmp(ts_node_type(node), "local_function_statement") == 0 && state->enclosing_func_qn &&
+        state->enclosing_func_qn != ctx->module_qn &&
+        !csharp_is_extension_member(ctx, node, state)) {
+        return state->enclosing_func_qn;
     }
 
     (void)spec;
@@ -1273,6 +1333,17 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
         return NULL;
     }
 
+    /* GoogleTest `TEST(Suite, Case) {...}` and its four siblings: the def
+     * extractor names the definition TEST_Suite_Case (#1266). Name the call
+     * scope through the same helper, or every call in the body names a
+     * definition that was never minted and is sourced at the File node. */
+    char *test_name = cbm_cpp_test_macro_name(
+        ctx->arena, cbm_cpp_test_macro_names_on(ctx->language, ctx->test_declarations), name, node,
+        ctx->source);
+    if (test_name) {
+        name = test_name;
+    }
+
     /* C++/CUDA out-of-line method `void Foo::bar() {...}`: the def extractor
      * records this as Method "proj.file.Foo.bar". The call-scope QN must match
      * (be class-qualified) so an in-body call sources to the method, not a bare
@@ -1360,6 +1431,25 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
 }
 
 // Compute class QN for scope tracking.
+/* Scala: the scope of the object_definition the walk stands on, read off the
+ * walk's own cursor (one parent step) so a companion query never re-walks the
+ * tree from the root. The def walk has read every class body and the file's top
+ * level already; this matters for objects declared in a block. A null node
+ * when the cursor is elsewhere (the query then finds the scope itself). */
+static TSNode scala_object_scope(const CBMExtractCtx *ctx, TSNode node, const WalkState *state) {
+    TSNode none = {0};
+    if (ctx->language != CBM_LANG_SCALA || strcmp(ts_node_type(node), "object_definition") != 0 ||
+        !state || !state->current_cursor || !state->occurrence_cursor ||
+        !ts_node_eq(ts_tree_cursor_current_node(state->current_cursor), node)) {
+        return none;
+    }
+    ts_tree_cursor_reset_to(state->occurrence_cursor, state->current_cursor);
+    if (!ts_tree_cursor_goto_parent(state->occurrence_cursor)) {
+        return none;
+    }
+    return ts_tree_cursor_current_node(state->occurrence_cursor);
+}
+
 static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkState *state) {
     if (ctx->language == CBM_LANG_OBJECTSCRIPT_UDL) {
         return objectscript_get_class_name(ctx, node);
@@ -1382,6 +1472,11 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
      * method itself is mis-extracted as a top-level Function (not a Method). */
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJC) {
         name_node = cbm_find_child_by_kind(node, "identifier");
+    }
+    /* Dart: a mixin's name has no `name` field either (cbm_dart_mixin_name),
+     * the same hole for the same reason. */
+    if (ts_node_is_null(name_node)) {
+        name_node = cbm_dart_mixin_name(ctx->language, node);
     }
     /* Rust: impl_item has no `name` field; the implementing type is in the `type`
      * field (`impl Calc {...}` / `impl Trait for Calc {...}` both -> Calc). The
@@ -1426,13 +1521,18 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
         outer_qn = ctx->language == CBM_LANG_PYTHON ? py_nearest_scope_qn(state)
                                                     : state->enclosing_class_qn;
     }
+    /* Scala: a companion object's scope is Owner#object, as the def walk names
+     * the object (extract_defs.c emit_class_def). */
+    TSNode scope = scala_object_scope(ctx, node, state);
     if (outer_qn) {
-        return cbm_arena_sprintf(ctx->arena, "%s.%s", outer_qn, name);
+        return cbm_scala_object_qn(ctx, node, scope,
+                                   cbm_arena_sprintf(ctx->arena, "%s.%s", outer_qn, name));
     }
 
     /* Java/Go: directory-based module (see compute_func_qn). */
-    return cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path, name,
-                                       ctx->language);
+    return cbm_scala_object_qn(
+        ctx, node, scope,
+        cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path, name, ctx->language));
 }
 
 /* Forward declaration */
@@ -2475,6 +2575,11 @@ static bool is_export_of_declaration(TSNode node) {
 // ordinary invocation. Static node-kind membership is therefore not enough to
 // make the whole subtree an import scope.
 static bool is_actual_import_boundary(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {
+    /* CFML's listed kinds are tag candidates. Their attributes can hold
+     * ordinary expressions, and a template include introduces no binding. */
+    if (ctx->language == CBM_LANG_CFML) {
+        return false;
+    }
     bool direct_import = spec->import_node_types && cbm_kind_in_set(node, spec->import_node_types);
     bool from_import = spec->import_from_types && cbm_kind_in_set(node, spec->import_from_types);
     if (!direct_import && !from_import) {
@@ -2801,6 +2906,242 @@ static void push_lexical_boundary(TSNode node, WalkState *state, uint32_t depth)
     }
 }
 
+/* The extension type's node kind, tested for every Dart node that reaches the
+ * test: cbm_kind_in_set's symbol test, not a string compare per node. */
+static const char *dart_extension_type_kinds[] = {"extension_type_declaration", NULL};
+
+/* Dart: a class-like declaration without a definition (an unnamed extension,
+ * an extension type). The walk keeps no class QN for it, so its members keep
+ * their QNs; the frame records only its node, which the calls inside carry as
+ * CBM_CALL_CLASS_UNDEFINED, and the pop restores the class node. */
+static void dart_mark_undefined_class(WalkState *state, uint32_t depth, TSNode node) {
+    if (push_scope(state, SCOPE_LEXICAL, depth, NULL)) {
+        state->enclosing_class_node = node;
+    }
+}
+
+/* The lexical scope the walk is in: the innermost frame that opened one. */
+static uint32_t walk_active_lexical_scope_id(const WalkState *state) {
+    for (int i = state->scope_top - 1; i >= 0; i--) {
+        if (state->scopes[i].lexical_scope_id != 0) {
+            return state->scopes[i].lexical_scope_id;
+        }
+    }
+    return state->root_lexical_scope_id;
+}
+
+/* Dart: is the selector `node` a call written bare? Its first named child is
+ * the argument part (with or without type arguments) and the node before it is
+ * an identifier, neither under a dot shorthand nor under a parse error. The
+ * climb runs on the walk's spare cursor, and past the parent only in a file
+ * with a parse error. That identifier goes to `callee` (its start is the call
+ * site's position; a second look-back would descend from the root again);
+ * `callee` means something only when the check returns true. */
+static bool dart_bare_call(const CBMExtractCtx *ctx, TSNode node, WalkState *state,
+                           TSNode *callee) {
+    if (strcmp(ts_node_type(node), "selector") != 0 || ts_node_named_child_count(node) == 0 ||
+        strcmp(ts_node_type(ts_node_named_child(node, 0)), "argument_part") != 0) {
+        return false;
+    }
+    TSNode prev = ts_node_prev_named_sibling(node);
+    if (ts_node_is_null(prev) || strcmp(ts_node_type(prev), "identifier") != 0) {
+        return false;
+    }
+    *callee = prev;
+    if (!state->current_cursor || !state->occurrence_cursor ||
+        !ts_node_eq(ts_tree_cursor_current_node(state->current_cursor), node)) {
+        return false;
+    }
+    TSTreeCursor *up = state->occurrence_cursor;
+    ts_tree_cursor_reset_to(up, state->current_cursor);
+    if (!ts_tree_cursor_goto_parent(up)) {
+        return true;
+    }
+    if (strcmp(ts_node_type(ts_tree_cursor_current_node(up)), "dot_shorthand") == 0) {
+        return false;
+    }
+    if (!ts_node_has_error(ctx->root)) {
+        return true;
+    }
+    do {
+        TSNode ancestor = ts_tree_cursor_current_node(up);
+        if (ts_node_is_error(ancestor) || ts_node_is_missing(ancestor)) {
+            return false;
+        }
+    } while (ts_tree_cursor_goto_parent(up));
+    return true;
+}
+
+static int dart_class_def_cmp(const void *left, const void *right) {
+    return strcmp(((const CBMDartClassDef *)left)->qn, ((const CBMDartClassDef *)right)->qn);
+}
+
+/* Dart: the class-like declaration around a call (CBMCall.enclosing_class),
+ * from the walk's class frame: 1 + the index of its definition, found among
+ * the file's class-like definitions (sorted once, then searched; the last QN
+ * is kept, since a class's calls come together). Only a call inside a
+ * member's body gets it: in class-level code (a field initialiser, a
+ * constructor's initialiser list or redirection, a parameter's default) the
+ * walk does not model what a name there binds, so such a call gets no fact,
+ * decided before the kept QN is read. A QN with no definition, an index past
+ * the encodable range or a failed allocation is no fact either. */
+static uint16_t dart_class_fact(const CBMExtractCtx *ctx, WalkState *state) {
+    if (!state->enclosing_class_qn && ts_node_is_null(state->enclosing_class_node)) {
+        return CBM_CALL_CLASS_NONE;
+    }
+    if (!state->dart_in_member_body) {
+        return CBM_CALL_CLASS_UNKNOWN;
+    }
+    if (!state->enclosing_class_qn) {
+        return CBM_CALL_CLASS_UNDEFINED;
+    }
+    if (state->dart_last_class_qn == state->enclosing_class_qn) {
+        return state->dart_last_class_fact;
+    }
+    if (!state->dart_class_defs_built) {
+        state->dart_class_defs_built = true;
+        const CBMDefArray *defs = &ctx->result->defs;
+        int count = 0;
+        for (int i = 0; i < defs->count; i++) {
+            const char *label = defs->items[i].label;
+            count += label && defs->items[i].qualified_name &&
+                     (strcmp(label, "Class") == 0 || strcmp(label, "Enum") == 0 ||
+                      strcmp(label, "Interface") == 0);
+        }
+        CBMDartClassDef *table =
+            count ? (CBMDartClassDef *)cbm_arena_alloc(state->arena, (size_t)count * sizeof(*table))
+                  : NULL;
+        int n = 0;
+        for (int i = 0; table && i < defs->count; i++) {
+            const char *label = defs->items[i].label;
+            if (label && defs->items[i].qualified_name &&
+                (strcmp(label, "Class") == 0 || strcmp(label, "Enum") == 0 ||
+                 strcmp(label, "Interface") == 0)) {
+                table[n++] = (CBMDartClassDef){defs->items[i].qualified_name, i};
+            }
+        }
+        if (n > 1) {
+            qsort(table, (size_t)n, sizeof(*table), dart_class_def_cmp);
+        }
+        state->dart_class_defs = table;
+        state->dart_class_def_count = n;
+    }
+    CBMDartClassDef key = {state->enclosing_class_qn, 0};
+    const CBMDartClassDef *hit =
+        state->dart_class_defs
+            ? (const CBMDartClassDef *)bsearch(&key, state->dart_class_defs,
+                                               (size_t)state->dart_class_def_count, sizeof(key),
+                                               dart_class_def_cmp)
+            : NULL;
+    uint16_t fact = hit && hit->index + 1 < CBM_CALL_CLASS_UNDEFINED ? (uint16_t)(hit->index + 1)
+                                                                     : CBM_CALL_CLASS_UNKNOWN;
+    state->dart_last_class_qn = state->enclosing_class_qn;
+    state->dart_last_class_fact = fact;
+    return fact;
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Growths of the saved call sites left before one fails; -1: none fails. */
+static CBM_TLS int dart_call_site_alloc_left = -1;
+void cbm_dart_test_call_site_fail_after(int successful_allocations) {
+    dart_call_site_alloc_left = successful_allocations;
+}
+#endif
+
+/* Dart: keep a bare call for the end of the walk (CBMDartCallSite). A failed
+ * allocation stops binding tracking, and the end of the walk then leaves no
+ * class fact on any call of the file (dart_finalize_call_bindings), the call
+ * that could not be kept among them: a failure can only cost an answer, never
+ * give a wrong one. */
+static void dart_note_call_site(WalkState *state, int call_index, uint32_t position,
+                                const char *name) {
+    if (state->dart_call_site_count == state->dart_call_site_capacity) {
+        int capacity =
+            state->dart_call_site_capacity ? state->dart_call_site_capacity * PAIR_LEN : CBM_SZ_64;
+        CBMDartCallSite *grown = NULL;
+        bool seam_fails = false;
+#ifdef CBM_ENABLE_TEST_SEAMS
+        seam_fails = dart_call_site_alloc_left == 0;
+        if (dart_call_site_alloc_left > 0) {
+            dart_call_site_alloc_left--;
+        }
+#endif
+        if (!seam_fails) {
+            grown =
+                (CBMDartCallSite *)cbm_arena_alloc(state->arena, (size_t)capacity * sizeof(*grown));
+        }
+        if (!grown) {
+            state->lexical_binding_tracking_failed = true;
+            return;
+        }
+        if (state->dart_call_site_count) {
+            memcpy(grown, state->dart_call_sites,
+                   (size_t)state->dart_call_site_count * sizeof(*grown));
+        }
+        state->dart_call_sites = grown;
+        state->dart_call_site_capacity = capacity;
+    }
+    state->dart_call_sites[state->dart_call_site_count++] =
+        (CBMDartCallSite){call_index, walk_active_lexical_scope_id(state), position, name};
+}
+
+/* Dart: the facts of the calls the walk just recorded for `node`
+ * (CBMCall.callee_not_bare, CBMCall.enclosing_class), and each bare call kept
+ * for its locally-bound flag. */
+static void dart_call_facts(CBMExtractCtx *ctx, TSNode node, WalkState *state, int first) {
+    TSNode callee = {0};
+    bool bare = dart_bare_call(ctx, node, state, &callee);
+    uint16_t enclosing = dart_class_fact(ctx, state);
+    uint32_t position = bare ? ts_node_start_byte(callee) : 0;
+    for (int i = first; i < ctx->result->calls.count; i++) {
+        CBMCall *call = &ctx->result->calls.items[i];
+        call->callee_not_bare = !bare;
+        call->enclosing_class = enclosing;
+        if (bare && call->callee_name) {
+            dart_note_call_site(state, i, position, call->callee_name);
+        }
+    }
+}
+
+/* A split signature's body comes after it as a sibling, so the signature's
+ * scope waits as the pending one until that body takes it. A new signature
+ * that starts inside the pending one's bytes (a local function in a closure in
+ * a constructor's initialiser list) sets the pending one aside on a small
+ * stack; past its capacity the file's binding tracking is given up. */
+static void split_pending_set(WalkState *state, TSNode node, uint32_t scope_id, const char *qn) {
+    uint32_t start = ts_node_start_byte(node);
+    uint32_t end = ts_node_end_byte(node);
+    if (state->split_function_scope_id != 0 && start >= state->split_signature_start_byte &&
+        end <= state->split_signature_end_byte) {
+        if (state->split_stack_count < CBM_SPLIT_STACK_MAX) {
+            state->split_stack[state->split_stack_count++] =
+                (CBMPendingSplit){state->split_function_scope_id, state->split_signature_start_byte,
+                                  state->split_signature_end_byte, state->split_function_qn};
+        } else {
+            state->lexical_binding_tracking_failed = true;
+        }
+    }
+    state->split_function_scope_id = scope_id;
+    state->split_signature_start_byte = start;
+    state->split_signature_end_byte = end;
+    state->split_function_qn = qn;
+}
+
+/* A body took the pending signature's scope: the signature set aside last,
+ * the one that body's function started inside of, is pending again. */
+static void split_pending_consumed(WalkState *state) {
+    if (state->split_stack_count == 0) {
+        state->split_function_scope_id = 0;
+        state->split_function_qn = NULL;
+        return;
+    }
+    const CBMPendingSplit *top = &state->split_stack[--state->split_stack_count];
+    state->split_function_scope_id = top->scope_id;
+    state->split_signature_start_byte = top->start_byte;
+    state->split_signature_end_byte = top->end_byte;
+    state->split_function_qn = top->qn;
+}
+
 // Push scope markers for function, class, call, and import boundary nodes.
 static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                  WalkState *state, uint32_t depth,
@@ -2836,11 +3177,27 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                                        (ctx->language == CBM_LANG_LLVM_IR &&
                                         strcmp(node_kind, "function_header") == 0);
                 if (split_signature) {
-                    state->split_function_scope_id =
-                        state->scopes[state->scope_top - SKIP_ONE].lexical_scope_id;
-                    state->split_signature_start_byte = ts_node_start_byte(node);
-                    state->split_signature_end_byte = ts_node_end_byte(node);
-                    state->split_function_qn = fqn;
+                    /* A Dart method's method_signature holds its function_signature, which
+                     * re-enters the outer one's scope; that scope holds the parameters. The
+                     * body takes the pending scope where the names match and the pending
+                     * bytes are those of the signature before it: the OUTER signature's,
+                     * which differ from the inner's when something stands in front
+                     * (`static`). So a nested signature of the same function keeps them,
+                     * and any other signature becomes the pending one. The name test is
+                     * reached only by source the compiler rejects (a local function in a
+                     * closure in a parameter's default value, which must be constant); it
+                     * is kept because the indexer reads such source too, where without it
+                     * that function's signature would pass for the method's own. */
+                    bool nested = state->split_function_scope_id != 0 && state->split_function_qn &&
+                                  strcmp(state->split_function_qn, fqn) == 0 &&
+                                  ts_node_start_byte(node) >= state->split_signature_start_byte &&
+                                  ts_node_end_byte(node) <= state->split_signature_end_byte;
+                    uint32_t scope_id = state->scopes[state->scope_top - SKIP_ONE].lexical_scope_id;
+                    if (nested) {
+                        state->split_function_scope_id = scope_id;
+                    } else {
+                        split_pending_set(state, node, scope_id, fqn);
+                    }
                 }
                 // ObjectScript: entering a method resets local var types (keeping
                 // class-level property types) and seeds the declared parameter types.
@@ -2883,6 +3240,19 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                         }
                     }
                 }
+            } else if (!fqn && ctx->language == CBM_LANG_DART &&
+                       strcmp(ts_node_type(node), "method_signature") == 0) {
+                /* A Dart constructor, getter, setter or operator has no
+                 * definition and so no function scope: its calls keep their
+                 * source. Its parameters still bind its body, which follows
+                 * the signature as a sibling: open a lexical scope here, with
+                 * no QN, and hand it to the body as a split signature's. */
+                if (push_lexical_scope(state, SCOPE_LEXICAL, depth, NULL, node,
+                                       CBM_LEXICAL_SCOPE_FUNCTION)) {
+                    split_pending_set(state, node,
+                                      state->scopes[state->scope_top - SKIP_ONE].lexical_scope_id,
+                                      NULL);
+                }
             }
         }
     } else if (cbm_is_namespace_scope_kind(ctx->language, ts_node_type(node))) {
@@ -2901,7 +3271,11 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                 state->os_type_map.count = 0;
                 state->os_type_map.class_base_count = 0;
             }
+        } else if (ctx->language == CBM_LANG_DART) {
+            dart_mark_undefined_class(state, depth, node); /* an unnamed extension */
         }
+    } else if (ctx->language == CBM_LANG_DART && cbm_kind_in_set(node, dart_extension_type_kinds)) {
+        dart_mark_undefined_class(state, depth, node);
     } else if (ctx->language == CBM_LANG_NIX && strcmp(ts_node_type(node), "binding") == 0 &&
                cbm_nix_binding_is_attrset_scope(node)) {
         /* Nix: a binding whose value is an attribute set is a named scope, exactly
@@ -2934,6 +3308,13 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
             prev = ts_node_prev_sibling(prev);
         }
         if (!ts_node_is_null(prev)) {
+            /* A member's body follows its method_signature; a local or a
+             * top-level function's follows a function_signature. Inside a
+             * member's body (dart_in_member_body, which the frame pushed here
+             * saves and its pop restores) the walk models the parameters and
+             * locals around a call; functions nested in it inherit that. */
+            bool member_body = strcmp(ts_node_type(prev), "method_signature") == 0;
+            int frames = state->scope_top;
             const char *fqn = compute_func_qn(ctx, prev, spec, state);
             if (fqn) {
                 bool exact_pending =
@@ -2944,11 +3325,23 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                 if (exact_pending) {
                     push_existing_lexical_scope(state, SCOPE_FUNC, depth, fqn,
                                                 state->split_function_scope_id, node);
+                    split_pending_consumed(state);
                 } else {
+                    /* Not the pending signature's body: the pending one waits for its
+                     * own (its bytes match no other). */
                     push_function_scope(state, depth, fqn, node);
                 }
-                state->split_function_scope_id = 0;
-                state->split_function_qn = NULL;
+            } else if (state->split_function_scope_id != 0 && !state->split_function_qn &&
+                       state->split_signature_start_byte == ts_node_start_byte(prev) &&
+                       state->split_signature_end_byte == ts_node_end_byte(prev)) {
+                /* The body of a member without a definition: the signature's
+                 * lexical scope only, so the source of its calls is kept. */
+                push_existing_lexical_scope(state, SCOPE_LEXICAL, depth, NULL,
+                                            state->split_function_scope_id, node);
+                split_pending_consumed(state);
+            }
+            if (member_body && state->scope_top > frames) {
+                state->dart_in_member_body = true;
             }
         }
     } else if (ctx->language == CBM_LANG_LLVM_IR &&
@@ -2999,7 +3392,36 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
     }
 }
 
+/* ST: the body of a FUNCTION_BLOCK or PROGRAM is the code that runs when the
+ * block is called, so its calls and reads source to the block, not to the
+ * Module. Runs after push_boundary_scopes: the block's class frame at this
+ * depth becomes the enclosing routine until that frame pops (and restores
+ * the Module). Its METHODs push their own function scope. */
+static void st_enter_block_body(const CBMExtractCtx *ctx, TSNode node, WalkState *state,
+                                uint32_t depth) {
+    if (ctx->language != CBM_LANG_ST) {
+        return;
+    }
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "function_block_declaration") != 0 &&
+        strcmp(kind, "program_declaration") != 0) {
+        return;
+    }
+    for (int i = state->scope_top - SKIP_ONE; i >= 0 && state->scopes[i].depth == depth; i--) {
+        if (state->scopes[i].kind == SCOPE_CLASS && state->scopes[i].qn) {
+            state->enclosing_func_qn = state->scopes[i].qn;
+            return;
+        }
+    }
+}
+
 void cbm_extract_unified(CBMExtractCtx *ctx) {
+    cbm_extract_unified_scoped(ctx, NULL);
+}
+
+void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
+    /* a language without a spec has no scope row either (test_scope_facts.c),
+     * so no scope walk is passed by here */
     const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
     if (!spec) {
         return;
@@ -3074,22 +3496,38 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
             ctx->walk_budget_exhausted = true;
             break;
         }
+        /* The scope walk's step comes before the trivia test: it reads parse
+         * errors, which are extras. It keeps its own account of the subtrees
+         * it does not descend into. */
+        if (scope) {
+            (void)cbm_scope_step(scope, node, depth);
+        }
         bool trivia = is_unified_trivia_node(node);
         bool typespec = is_elixir_typespec_attribute(ctx, node);
-        if (!trivia && !typespec) {
-            /* Trivia consumes no semantic state. Scope expiry may be deferred
-             * until the next code-bearing node; pop restores the displaced
-             * tuple and push applies the new frame's effect, both O(1) --
-             * the old whole-stack recompute here was O(depth) per node and
-             * quadratic on the deep-nesting torture tests. */
+        /* Pop on extra nodes too. tree-sitter marks ERROR nodes extra, and an
+         * ERROR node can hold the rest of the file. Deferring expiry until the
+         * next non-extra node left the previous sibling's scope open across
+         * that recovered subtree: a #include's import scope stayed active, and
+         * every leaf paid nearest_import_ancestor's root-to-node parent walk.
+         * Pop restores the displaced tuple in O(1); the old whole-stack
+         * recompute here was quadratic on the deep-nesting torture tests. */
+        if (!typespec) {
             pop_expired_scopes(&state, depth);
+        }
+        if (!trivia && !typespec) {
             (void)push_pre_node_scope(ctx, node, spec, &state, depth);
 
+            /* No handler may add or change a definition or an import: the
+             * scope walk read them before this walk began (cbm_scope_begin). */
             handle_string_constants(ctx, node, &state);
             handle_objectscript_type_map(ctx, node, &state);
             handle_url_builders(ctx, node, &state);
+            int calls_before = ctx->result->calls.count;
             CBMInvocationDescriptor invocation =
                 tf_module ? (CBMInvocationDescriptor){0} : handle_calls(ctx, node, spec, &state);
+            if (ctx->language == CBM_LANG_DART && ctx->result->calls.count > calls_before) {
+                dart_call_facts(ctx, node, &state, calls_before);
+            }
             if (!tf_module) {
                 state.walk_depth = depth;
                 handle_usages(ctx, node, spec, &state);
@@ -3104,12 +3542,16 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
             scan_infra_bindings(ctx, node);
 
             push_boundary_scopes(ctx, node, spec, &state, depth, &invocation);
+            st_enter_block_body(ctx, node, &state, depth);
         }
 
         /* Lexer-terminal trivia has no semantic work and no descendants. Avoid
          * asking the cursor to construct a child iterator for every one of
          * hundreds of thousands of flat comment siblings. Structured extras
-         * still descend normally. */
+         * still descend normally. An Elixir typespec is not descended into:
+         * a language with a scope row that had one would lose the nodes below
+         * it from its scope walk too, which steps on this cursor. No language
+         * with a row has such a skip. */
         if (!typespec && (!trivia || ts_node_child_count(node) > 0) &&
             ts_tree_cursor_goto_first_child(&cursor)) {
             depth++;
@@ -3133,6 +3575,11 @@ void cbm_extract_unified(CBMExtractCtx *ctx) {
 
     cbm_finalize_lexical_usages(ctx, &state);
     ctx->walk_nodes_visited = visited;
+    if (scope && ctx->walk_budget_exhausted) {
+        /* the budget stops the unified walk, not the scope walk: it goes on
+         * alone from the node the budget stopped at */
+        cbm_scope_walk_rest(scope, &cursor, depth);
+    }
     ts_tree_cursor_delete(&occurrence_cursor);
     ts_tree_cursor_delete(&cursor);
 }
