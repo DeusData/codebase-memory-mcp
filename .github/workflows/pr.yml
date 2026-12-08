@@ -250,6 +250,10 @@ jobs:
             curl
             zip
             unzip
+      - name: Pin the CLANG64 toolchain (LLVM 22.1.8, mingw-w64 r426)
+        if: matrix.os == 'windows-latest'
+        shell: msys2 {0}
+        run: scripts/ci/msys2-pin-clang64-toolchain.sh
 
       # Verified compiler cache — content-keyed, stale hits impossible by
       # construction (see scripts/env.sh). Cross-ref fallback matches _test.yml
