@@ -3389,8 +3389,13 @@ static char *closure_symbol_facts(CBMArena *a, const cbm_lsp_surface_row_t *row)
             buf = nb;
             cap = ncap;
         }
-        len += (size_t)snprintf(buf + len, cap - len, "%d|%d|%s|%s\n", e->kind, e->flags,
-                                e->name ? e->name : "", qual ? qual : "");
+        int w = snprintf(buf + len, cap - len, "%d|%d|%s|%s\n", e->kind, e->flags,
+                         e->name ? e->name : "", qual ? qual : "");
+        /* snprintf returns what it would have written: advance by what it
+         * did write, so len stays inside the buffer */
+        if (w > 0) {
+            len += (size_t)w < cap - len ? (size_t)w : cap - len - SKIP_ONE;
+        }
     }
     if (buf) {
         buf[len] = '\0';
