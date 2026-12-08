@@ -34,6 +34,14 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+/* A type outside the run whose members a row knows (Scala: Any, AnyRef,
+ * Product, ...): an ancestor that is known. */
+typedef struct {
+    const char *full;           /* its full name */
+    bool in_scope;              /* its simple name is visible in every file (the prelude) */
+    const char *const *members; /* its member names, inherited ones included; NULL-terminated */
+} cbm_closure_prelude_t;
+
 /* One language's scope row. */
 typedef struct {
     CBMLanguage lang;
@@ -43,6 +51,11 @@ typedef struct {
                               * unresolved or external source is still the one */
     bool qualified_refs;     /* a reference as written is read against full names from the
                               * scopes around it (Protobuf; see cbm_closure_ref_t) */
+    bool symbol_imports;     /* imports name definitions and packages by full name, not
+                              * files (Scala): answered by full name (cbm_closure_by_full),
+                              * by the precedence rules of site_bind.c */
+    const cbm_closure_prelude_t *prelude; /* the types outside the run it knows */
+    int nprelude;
 } cbm_closure_lang_t;
 
 /* The row of a language, or NULL. */
@@ -110,6 +123,8 @@ typedef struct {
 } cbm_closure_answer_t;
 
 typedef struct cbm_closure cbm_closure_t;
+/* One thread's memo (cbm_closure_memo_new). */
+typedef struct cbm_closure_memo cbm_closure_memo_t;
 
 cbm_closure_t *cbm_closure_new(void);
 void cbm_closure_free(cbm_closure_t *s);
@@ -124,6 +139,94 @@ int cbm_closure_add_file(cbm_closure_t *s, const char *rel, const cbm_closure_la
  * conditional. Strings are copied. */
 bool cbm_closure_add_def(cbm_closure_t *s, int file, const char *name, const char *full,
                          const char *qn, bool conditional);
+/* The same, with the definition's CBM_SCOPE_* flags (STATIC, OBJECT,
+ * PARENTS) kept for full-name lookups. */
+bool cbm_closure_add_def_flags(cbm_closure_t *s, int file, const char *name, const char *full,
+                               const char *qn, bool conditional, uint8_t flags);
+/* The access of the definition of `file` with the full name `full` added
+ * last (an ACCESS event right after its DEF or ASSIGN): CBM_SCOPE_ACC_* and
+ * the full name of the package or template inside which it is visible (NULL:
+ * unplaced). False when no such definition was added. Before seal. */
+bool cbm_closure_add_access(cbm_closure_t *s, int file, const char *full, uint8_t access,
+                            const char *domain);
+/* A package `file` makes visible (Scala: one per leading package clause,
+ * outermost first; the last is the file's own). */
+bool cbm_closure_add_package(cbm_closure_t *s, int file, const char *package);
+
+/* One definition, as full-name lookups return it. */
+typedef struct {
+    const char *qn;   /* graph node, or NULL */
+    const char *full; /* full name */
+    int file;
+    uint8_t flags; /* CBM_SCOPE_* */
+    bool conditional;
+    uint8_t access;     /* CBM_SCOPE_ACC_* (0: public) */
+    const char *domain; /* where a non-public one is visible: a package or a template (NULL:
+                           a qualifier the facts cannot place) */
+} cbm_closure_def_t;
+
+/* The definitions whose full name is `full` (after seal): up to `max` into
+ * `out`; returns how many there are. */
+int cbm_closure_by_full(const cbm_closure_t *s, const char *full, cbm_closure_def_t *out, int max);
+/* The names of the definitions and the packages directly inside `full`
+ * (symbol-import rows, after seal; one entry per definition): up to `max`
+ * into `out`; returns how many there are. */
+int cbm_closure_member_names(const cbm_closure_t *s, const char *full, const char **out, int max);
+/* The full names with a definition (symbol-import rows) or a package named
+ * `name` directly inside them (after seal; one entry per definition or
+ * package, so a full name may repeat): the closure's own list in *out (read
+ * only, valid while the closure lives); returns how many there are. Built
+ * before seal returns and only read after it: threads share it without a
+ * lock. */
+int cbm_closure_member_owners(const cbm_closure_t *s, const char *name, const char *const **out);
+/* Whether `full` has a definition (symbol-import rows) or a package named
+ * `name` directly inside it: the relation cbm_closure_member_owners lists,
+ * read from the other side (after seal). */
+bool cbm_closure_has_member(const cbm_closure_t *s, const char *full, const char *name);
+/* Whether some file of the run is in package `package` or in one inside it. */
+bool cbm_closure_package_known(const cbm_closure_t *s, const char *package);
+/* The packages `file` makes visible, outermost first: up to `max` into `out`;
+ * returns how many. */
+int cbm_closure_file_packages(const cbm_closure_t *s, int file, const char **out, int max);
+
+/* Ancestry (symbol-import rows). A template is named by its full name and
+ * whether it is an object (a class and its companion object share the full
+ * name, not their parents). */
+
+/* A member of the template `full` that no definition carries (a class
+ * parameter), or with `name` NULL: its members are not read whole. Before
+ * cbm_closure_seal_ancestry. */
+bool cbm_closure_add_member(cbm_closure_t *s, int file, const char *full, bool object,
+                            const char *name);
+/* A parent of the template `full` defined in `file`: the full name it
+ * resolves to, or NULL when that is not known. After cbm_closure_seal, before
+ * cbm_closure_seal_ancestry. */
+bool cbm_closure_add_parent(cbm_closure_t *s, int file, const char *full, bool object,
+                            const char *parent);
+/* After the last parent: which templates have every ancestor known. 0, or -1
+ * (then every inherits query answers UNKNOWN). */
+int cbm_closure_seal_ancestry(cbm_closure_t *s);
+/* Whether `name` names a member of the template `full` no definition carries
+ * (a class parameter), or its members are not read whole. */
+bool cbm_closure_member_unread(const cbm_closure_t *s, const char *full, bool object,
+                               const char *name);
+
+typedef enum {
+    CBM_CLOSURE_INHERITS_UNKNOWN = 0,
+    CBM_CLOSURE_INHERITS_NONE, /* every ancestor known, none has a member of the name */
+    CBM_CLOSURE_INHERITS_SOME, /* an ancestor has one */
+} cbm_closure_inherits_t;
+
+/* Whether an ancestor of the template `full` has a member `name`. NONE only
+ * when a parent of it is recorded and every ancestor is known: a template of
+ * the run defined once, in a file the facts read whole, with its members read
+ * whole and its own ancestors known, or a prelude type of the row. Anything
+ * else is UNKNOWN: a parent outside the run, one that resolves to no template
+ * or to several, a cycle. The template itself must be defined once with its
+ * members read whole. `memo` may be NULL (then nothing is kept). */
+cbm_closure_inherits_t cbm_closure_inherits(const cbm_closure_t *s, cbm_closure_memo_t *memo,
+                                            const char *full, bool object, const char *name);
+
 /* An include of `file`: the included file, or -1 when it names no repository
  * file; re-exporting or plain. */
 bool cbm_closure_add_include(cbm_closure_t *s, int file, int target, bool reexport);
@@ -142,7 +245,6 @@ int cbm_closure_file_count(const cbm_closure_t *s);
 int cbm_closure_def_count(const cbm_closure_t *s);
 
 /* One thread's memo of what components export per name. */
-typedef struct cbm_closure_memo cbm_closure_memo_t;
 cbm_closure_memo_t *cbm_closure_memo_new(void);
 void cbm_closure_memo_free(cbm_closure_memo_t *m);
 

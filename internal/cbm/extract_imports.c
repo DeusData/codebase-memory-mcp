@@ -2491,25 +2491,101 @@ static char *scala_trim_span(CBMArena *a, const char *start, const char *end) {
     return cbm_arena_strndup(a, start, (size_t)(end - start));
 }
 
-static void scala_emit_import(CBMExtractCtx *ctx, const char *path, const char *local) {
+/* One import statement being read: its start byte, and for a selector group
+ * the names it hides from its wildcard (`{A => _, B => C, _}` hides A and B). */
+typedef struct {
+    uint32_t start_byte;
+    const char **hidden;
+    int hidden_count;
+    int hidden_cap;
+} scala_import_stmt_t;
+
+static void scala_emit_import_vis(CBMExtractCtx *ctx, const scala_import_stmt_t *st,
+                                  const char *path, const char *local, uint8_t vis) {
     if (!path || !path[0] || !local || !local[0]) {
         return;
     }
     CBMImport imp = {.local_name = cbm_arena_strdup(ctx->arena, local),
-                     .module_path = cbm_arena_strdup(ctx->arena, path)};
+                     .module_path = cbm_arena_strdup(ctx->arena, path),
+                     .start_byte = st ? st->start_byte : 0,
+                     .vis = vis};
+    if (vis == CBM_VIS_OPEN && st && st->hidden_count > 0) {
+        imp.hidden = st->hidden;
+        imp.hidden_count = st->hidden_count;
+    }
     cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
 }
 
-static void scala_parse_selector(CBMExtractCtx *ctx, const char *prefix, const char *start,
+static void scala_emit_import(CBMExtractCtx *ctx, const scala_import_stmt_t *st, const char *path,
+                              const char *local) {
+    uint8_t vis = strcmp(local ? local : "", "*") == 0 ? CBM_VIS_OPEN : CBM_VIS_NAMED;
+    scala_emit_import_vis(ctx, st, path, local, vis);
+}
+
+static void scala_hide(CBMExtractCtx *ctx, scala_import_stmt_t *st, const char *name) {
+    if (!st || !name || !name[0]) {
+        return;
+    }
+    if (st->hidden_count >= st->hidden_cap) {
+        int ncap = st->hidden_cap ? st->hidden_cap * 2 : 4;
+        const char **nh = cbm_arena_alloc(ctx->arena, (size_t)ncap * sizeof(*nh));
+        if (!nh) {
+            return;
+        }
+        if (st->hidden_count) {
+            memcpy(nh, st->hidden, (size_t)st->hidden_count * sizeof(*nh));
+        }
+        st->hidden = nh;
+        st->hidden_cap = ncap;
+    }
+    st->hidden[st->hidden_count++] = name;
+}
+
+/* A selector's name and local name, split at its rename (`A => B`, `A as B`);
+ * false for an empty one. */
+static bool scala_split_selector(CBMExtractCtx *ctx, char *selector, char **name, char **local) {
+    char *rename = strstr(selector, "=>");
+    size_t op_len = 2;
+    if (!rename) {
+        rename = strstr(selector, " as ");
+        op_len = 4;
+    }
+    *name = selector;
+    *local = selector;
+    if (rename) {
+        *local = scala_trim_span(ctx->arena, rename + op_len, selector + strlen(selector));
+        *name = scala_trim_span(ctx->arena, selector, rename);
+    }
+    return (*name)[0] && (*local)[0];
+}
+
+static bool scala_given_selector(const char *selector) {
+    return strncmp(selector, "given", 5) == 0 &&
+           (selector[5] == '\0' || isspace((unsigned char)selector[5]));
+}
+
+/* First pass over a selector group: what it hides from its wildcard. */
+static void scala_collect_hidden(CBMExtractCtx *ctx, scala_import_stmt_t *st, const char *start,
                                  const char *end) {
     char *selector = scala_trim_span(ctx->arena, start, end);
-    if (!selector || !selector[0] ||
-        (strncmp(selector, "given", 5) == 0 &&
-         (selector[5] == '\0' || isspace((unsigned char)selector[5])))) {
+    char *name = NULL;
+    char *local = NULL;
+    if (!selector || !selector[0] || scala_given_selector(selector) || strcmp(selector, "*") == 0 ||
+        strcmp(selector, "_") == 0 || !scala_split_selector(ctx, selector, &name, &local) ||
+        name == local) {
+        return;
+    }
+    scala_hide(ctx, st, name); /* renamed or hidden: not brought by the wildcard */
+}
+
+static void scala_parse_selector(CBMExtractCtx *ctx, const scala_import_stmt_t *st,
+                                 const char *prefix, const char *start, const char *end) {
+    char *selector = scala_trim_span(ctx->arena, start, end);
+    if (!selector || !selector[0] || scala_given_selector(selector)) {
         return;
     }
     if (strcmp(selector, "*") == 0 || strcmp(selector, "_") == 0) {
-        scala_emit_import(ctx, prefix, "*");
+        scala_emit_import(ctx, st, prefix, "*");
         return;
     }
 
@@ -2533,14 +2609,16 @@ static void scala_parse_selector(CBMExtractCtx *ctx, const char *prefix, const c
     }
     const char *path =
         prefix && prefix[0] ? cbm_arena_sprintf(ctx->arena, "%s.%s", prefix, name) : name;
-    scala_emit_import(ctx, path, local);
+    scala_emit_import(ctx, st, path, local);
 }
 
-static void scala_parse_import_expr(CBMExtractCtx *ctx, const char *start, const char *end) {
+static void scala_parse_import_expr(CBMExtractCtx *ctx, uint32_t start_byte, const char *start,
+                                    const char *end) {
     char *expr = scala_trim_span(ctx->arena, start, end);
     if (!expr || !expr[0]) {
         return;
     }
+    scala_import_stmt_t st = {.start_byte = start_byte};
     char *open = strchr(expr, '{');
     char *close = strrchr(expr, '}');
     if (open && close && close > open) {
@@ -2549,14 +2627,20 @@ static void scala_parse_import_expr(CBMExtractCtx *ctx, const char *start, const
         while (plen > 0 && (prefix[plen - 1] == '.' || isspace((unsigned char)prefix[plen - 1]))) {
             prefix[--plen] = '\0';
         }
-        const char *part = open + 1;
-        for (const char *p = part;; p++) {
-            if (p == close || *p == ',') {
-                scala_parse_selector(ctx, prefix, part, p);
-                if (p == close) {
-                    break;
+        for (int pass = 0; pass < 2; pass++) { /* what the group hides, then its rows */
+            const char *part = open + 1;
+            for (const char *p = part;; p++) {
+                if (p == close || *p == ',') {
+                    if (pass == 0) {
+                        scala_collect_hidden(ctx, &st, part, p);
+                    } else {
+                        scala_parse_selector(ctx, &st, prefix, part, p);
+                    }
+                    if (p == close) {
+                        break;
+                    }
+                    part = p + 1;
                 }
-                part = p + 1;
             }
         }
         return;
@@ -2566,22 +2650,23 @@ static void scala_parse_import_expr(CBMExtractCtx *ctx, const char *start, const
     if (rename) {
         char *path = scala_trim_span(ctx->arena, expr, rename);
         char *local = scala_trim_span(ctx->arena, rename + 4, expr + strlen(expr));
-        scala_emit_import(ctx, path, local);
+        scala_emit_import(ctx, &st, path, local);
         return;
     }
     size_t len = strlen(expr);
     if ((len > 2 && strcmp(expr + len - 2, ".*") == 0) ||
         (len > 2 && strcmp(expr + len - 2, "._") == 0)) {
         expr[len - 2] = '\0';
-        scala_emit_import(ctx, expr, "*");
+        scala_emit_import(ctx, &st, expr, "*");
         return;
     }
     if (len > 6 && strcmp(expr + len - 6, ".given") == 0) {
         expr[len - 6] = '\0';
-        scala_emit_import(ctx, expr, "*");
+        /* givens only: which names it binds is not read here */
+        scala_emit_import_vis(ctx, &st, expr, "*", CBM_VIS_DEFAULT);
         return;
     }
-    scala_emit_import(ctx, expr, path_last(ctx->arena, expr));
+    scala_emit_import(ctx, &st, expr, path_last(ctx->arena, expr));
 }
 
 static void parse_scala_imports(CBMExtractCtx *ctx) {
@@ -2608,7 +2693,7 @@ static void parse_scala_imports(CBMExtractCtx *ctx) {
                 brace_depth--;
             }
             if (*p == '\0' || (*p == ',' && brace_depth == 0)) {
-                scala_parse_import_expr(ctx, part, p);
+                scala_parse_import_expr(ctx, ts_node_start_byte(node), part, p);
                 if (*p == '\0') {
                     break;
                 }
