@@ -115,8 +115,8 @@ CBM_BINARY="${BINARY}" BUILD_FINGERPRINT="${BUILD_FINGERPRINT}" TMPDIR_PATH="${t
   "${tmpdir}/wrapper.sh" &
 wrapper_pid=$!
 
-# Wait for the worker PID file to appear.
-for _ in {1..50}; do
+# Wait for the worker PID file to appear (15 s ceiling for parallel Step 5 load).
+for _ in {1..150}; do
   [[ -s "${tmpdir}/child.pid" ]] && break
   sleep 0.1
 done
@@ -130,7 +130,7 @@ child_pid="$(cat "${tmpdir}/child.pid")"
 # The validated worker creates its own process group before starting this
 # deliberate long-lived descendant. Both must be alive and in that group before
 # the wrapper is killed, otherwise the tree assertion would be vacuous.
-for _ in {1..50}; do
+for _ in {1..150}; do
   [[ -s "${tmpdir}/descendant.pid" ]] && break
   sleep 0.1
 done

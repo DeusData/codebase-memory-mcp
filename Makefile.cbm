@@ -28,8 +28,11 @@
 # build path (build.sh, test.sh, direct make) and is part of each command line.
 # Detected from the compiler's target, not the host, so a cross compiler run
 # on a Mac is left untouched.
+# Probe compiler predefined macros once instead of spawning 4 separate
+# $(CC) -dM -E invocations on every make startup (significant on Windows).
+CC_DEFINES := $(shell echo | $(CC) $(ARCHFLAGS) -dM -E - 2>/dev/null)
 MACOS_MIN_VERSION := 14.0
-IS_APPLE_TARGET := $(shell echo | $(CC) $(ARCHFLAGS) -dM -E - 2>/dev/null | grep -q '__APPLE__' && echo yes || echo no)
+IS_APPLE_TARGET := $(if $(findstring __APPLE__,$(CC_DEFINES)),yes,no)
 MACOS_MIN_FLAGS :=
 ifeq ($(IS_APPLE_TARGET),yes)
 MACOS_MIN_FLAGS := -mmacosx-version-min=$(MACOS_MIN_VERSION)
@@ -52,7 +55,7 @@ TS_SRC = $(CBM_DIR)/vendored/ts_runtime/src
 
 # GCC-only warning suppressions (Clang rejects unknown -Wno-* with -Werror).
 # Detect GCC by checking for __GNUC__ without __clang__ — handles all versions.
-IS_GCC := $(shell echo | $(CC) -dM -E - 2>/dev/null | grep -q '__GNUC__' && ! echo | $(CC) -dM -E - 2>/dev/null | grep -q '__clang__' && echo yes || echo no)
+IS_GCC := $(if $(and $(findstring __GNUC__,$(CC_DEFINES)),$(if $(findstring __clang__,$(CC_DEFINES)),,yes)),yes,no)
 GCC_ONLY_FLAGS :=
 ifeq ($(IS_GCC),yes)
 GCC_ONLY_FLAGS := -Wno-format-truncation -Wno-unused-result \
@@ -171,7 +174,7 @@ CXXFLAGS_TSAN = $(CXXFLAGS_COMMON) -DCBM_SANITIZED_BUILD=1 -g -O1 \
 # advapi32 (owner-only activation-candidate ACLs), plus
 # --allow-multiple-definition (MinGW CRT symbol clashes).
 # Auto-detected via compiler; no manual override needed.
-IS_MINGW := $(shell echo | $(CC) -dM -E - 2>/dev/null | grep -q 'define _WIN32 ' && echo yes || echo no)
+IS_MINGW := $(if $(findstring define _WIN32 ,$(CC_DEFINES)),yes,no)
 WIN32_LIBS :=
 # Route Windows allocations through mimalloc (#581). mimalloc's own static
 # override is gated on _MSC_VER, which clang/MinGW never defines, so it
@@ -1376,8 +1379,41 @@ $(BUILD_DIR)/test-runner-tsan: $(TSAN_RUNNER_OBJS) $(OBJS_VENDORED_TSAN) $(PROJE
 
 test-tsan: $(BUILD_DIR)/test-runner-tsan
 	@echo "ThreadSanitizer workers: 4"
-	cd $(CURDIR) && CBM_WORKERS=4 TSAN_OPTIONS="$(TSAN_OPTIONS)" \
-		$(BUILD_DIR)/test-runner-tsan $(TEST_TSAN_SUITES)
+	@cd $(CURDIR) && set -e; \
+		pipe_suites=""; other_suites=""; daemon_suites=""; \
+		for s in $(TEST_TSAN_SUITES); do \
+			case "$$s" in \
+			watcher|httpd|subprocess|mcp|mcp_supervisor|mcp_mutation_guard|daemon|daemon_*) daemon_suites="$$daemon_suites $$s" ;; \
+			pipeline) pipe_suites="$$pipe_suites $$s" ;; \
+			*) other_suites="$$other_suites $$s" ;; \
+			esac; \
+		done; \
+		if [ -z "$$pipe_suites$$other_suites$$daemon_suites" ]; then \
+			echo "FAIL: TEST_TSAN_SUITES is empty" >&2; \
+			exit 1; \
+		fi; \
+		if [ -n "$$pipe_suites" ] && [ -n "$$other_suites" ]; then \
+			tmpdir=$$(mktemp -d "$${TMPDIR:-/tmp}/cbm-tsan.XXXXXX"); \
+			trap 'rm -rf "$$tmpdir"' EXIT; \
+			CBM_WORKERS=4 TSAN_OPTIONS="$(TSAN_OPTIONS)" \
+				$(BUILD_DIR)/test-runner-tsan $$pipe_suites >"$$tmpdir/pipe.log" 2>&1 & \
+			pid_pipe=$$!; \
+			CBM_WORKERS=4 TSAN_OPTIONS="$(TSAN_OPTIONS)" \
+				$(BUILD_DIR)/test-runner-tsan $$other_suites >"$$tmpdir/other.log" 2>&1 & \
+			pid_other=$$!; \
+			rc1=0; rc2=0; \
+			wait "$$pid_pipe" || rc1=$$?; \
+			wait "$$pid_other" || rc2=$$?; \
+			cat "$$tmpdir/pipe.log" "$$tmpdir/other.log"; \
+			if [ "$$rc1" -ne 0 ] || [ "$$rc2" -ne 0 ]; then exit 1; fi; \
+		elif [ -n "$$pipe_suites$$other_suites" ]; then \
+			CBM_WORKERS=4 TSAN_OPTIONS="$(TSAN_OPTIONS)" \
+				$(BUILD_DIR)/test-runner-tsan $$pipe_suites $$other_suites; \
+		fi; \
+		if [ -n "$$daemon_suites" ]; then \
+			CBM_WORKERS=4 TSAN_OPTIONS="$(TSAN_OPTIONS)" \
+				$(BUILD_DIR)/test-runner-tsan $$daemon_suites; \
+		fi
 
 # Real-binary POSIX lifecycle smoke. The endpoint is deliberately account-wide;
 # an explicit Make invocation requires a clean rendezvous and fails rather than
@@ -1507,7 +1543,8 @@ clean-c:
 
 # clang-tidy and clang-format: use Homebrew LLVM on macOS, overridable via make args
 # e.g. make lint-format CLANG_FORMAT=clang-format-18
-LLVM_BIN := $(shell brew --prefix llvm 2>/dev/null)/bin
+# Lazy (=) so non-lint targets do not invoke `brew --prefix` on every make run.
+LLVM_BIN = $(shell brew --prefix llvm 2>/dev/null)/bin
 CLANG_TIDY ?= $(shell [ -x "$(LLVM_BIN)/clang-tidy" ] && echo "$(LLVM_BIN)/clang-tidy" || echo clang-tidy)
 CLANG_FORMAT ?= $(shell [ -x "$(LLVM_BIN)/clang-format" ] && echo "$(LLVM_BIN)/clang-format" || echo clang-format)
 CPPCHECK ?= cppcheck

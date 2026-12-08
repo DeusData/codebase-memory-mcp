@@ -47,7 +47,15 @@ run_suite() {
     # Only `cli` is still excluded, and scripts/msan.sh warns that the lane is
     # partial while anything is.
     echo "=== MSan suite (exclusions per scripts/msan.sh) ==="
-    docker run --rm -v "$PWD:/src" -w /src "$IMAGE"
+    env_args=()
+    [ -n "${CBM_SKIP_PERF:-}" ] && env_args+=(-e "CBM_SKIP_PERF=$CBM_SKIP_PERF")
+    [ -n "${CBM_MSAN_JOBS:-}" ] && env_args+=(-e "CBM_MSAN_JOBS=$CBM_MSAN_JOBS")
+    [ -n "${CBM_TEST_SHARD:-}" ] && env_args+=(-e "CBM_TEST_SHARD=$CBM_TEST_SHARD")
+    [ -n "${CBM_TEST_LEG:-}" ] && env_args+=(-e "CBM_TEST_LEG=$CBM_TEST_LEG")
+    [ -n "${CCACHE_MAXSIZE:-}" ] && env_args+=(-e "CCACHE_MAXSIZE=$CCACHE_MAXSIZE")
+    [ -n "${CBM_NO_CCACHE:-}" ] && env_args+=(-e "CBM_NO_CCACHE=$CBM_NO_CCACHE")
+    docker run --rm -v "$PWD:/src" -w /src -e "CCACHE_DIR=/src/.ccache" \
+        "${env_args[@]+"${env_args[@]}"}" "$IMAGE"
 }
 
 case "$MODE" in
