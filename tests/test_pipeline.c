@@ -21678,6 +21678,138 @@ TEST(pipeline_rust_http_client_not_route_parallel_issue3114) {
     return rust_http_client_not_route_case(52, "rust_client_par.db");
 }
 
+/* #3114 regression: struct-field use resolution in rust_lsp.c must only adopt
+ * top-level `use` imports that name a registered seed type outside the project
+ * (`std.path.PathBuf`, `reqwest.Client`). `crate::`, `self::`, multi-line
+ * nested `use`, and `#[cfg(test)] mod tests` uses must not retype fields into
+ * unregistered pseudo-types that fall back to unrelated project methods. */
+static int count_calls_between(cbm_store_t *s, const char *project, const char *caller_sub,
+                               const char *callee_sub) {
+    cbm_edge_t *edges = NULL;
+    int ec = 0;
+    if (cbm_store_find_edges_by_type(s, project, "CALLS", &edges, &ec) != CBM_STORE_OK) {
+        return -1;
+    }
+    int hits = 0;
+    for (int i = 0; i < ec; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        bool src_ok = cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK;
+        bool tgt_ok = cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK;
+        if (src_ok && tgt_ok && src.qualified_name && tgt.qualified_name &&
+            strstr(src.qualified_name, caller_sub) && strstr(tgt.qualified_name, callee_sub)) {
+            hits++;
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    cbm_store_free_edges(edges, ec);
+    return hits;
+}
+
+TEST(pipeline_rust_struct_field_uses_seed_only_issue3114) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_field_uses_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "mod util;\nmod lockfile;\nmod cache;\nmod locks;\nmod watchlike;\n"
+                    "mod paths;\n");
+    write_temp_file(tmp, "src/util.rs",
+                    "pub use rustc_hash::FxHashMap as HashMap;\n"
+                    "pub struct Registry { n: usize }\n"
+                    "impl Registry {\n"
+                    "    pub fn get(&self, k: usize) -> usize { k + self.n }\n"
+                    "    pub fn read(&self) -> usize { self.n }\n"
+                    "    pub fn parent(&self) -> usize { self.n }\n"
+                    "}\n"
+                    "pub struct OtherState(usize);\n"
+                    "impl OtherState {\n"
+                    "    pub fn load(&self) -> usize { self.0 }\n"
+                    "    pub fn is_closed(&self) -> bool { self.0 == 0 }\n"
+                    "    pub fn as_url(&self) -> usize { self.0 }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/cache.rs",
+                    "use crate::util::HashMap;\n"
+                    "pub struct Cache { entries: HashMap<String, usize> }\n"
+                    "impl Cache {\n"
+                    "    pub fn lookup(&self, k: &str) -> Option<&usize> {\n"
+                    "        self.entries.get(k)\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/locks.rs",
+                    "use std::{\n"
+                    "    fmt::{Display, Formatter},\n"
+                    "    sync::RwLock,\n"
+                    "};\n"
+                    "pub struct Locks { inner: RwLock<usize> }\n"
+                    "impl Locks {\n"
+                    "    pub fn value(&self) -> usize {\n"
+                    "        *self.inner.read().unwrap()\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/lockfile.rs",
+                    "pub struct SourceId { url: String }\n"
+                    "impl SourceId { pub fn as_url(&self) -> &str { &self.url } }\n"
+                    "pub struct PackageId { source: SourceId }\n"
+                    "impl PackageId {\n"
+                    "    pub fn show(&self) -> String { self.source.as_url().to_string() }\n"
+                    "}\n"
+                    "#[cfg(test)]\nmod tests {\n"
+                    "    use crate::lockfile::SourceId;\n"
+                    "    #[test] fn t() {}\n"
+                    "}\n");
+    write_temp_file(tmp, "src/paths.rs",
+                    "use std::path::PathBuf;\n"
+                    "pub struct Manifest { path: PathBuf }\n"
+                    "impl Manifest {\n"
+                    "    pub fn dir(&self) -> Option<&std::path::Path> { self.path.parent() }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/watchlike.rs",
+                    "use self::state::AtomicState;\n"
+                    "pub struct Shared { state: AtomicState }\n"
+                    "impl Shared {\n"
+                    "    pub fn closed(&self) -> bool {\n"
+                    "        let s = self.state.load();\n"
+                    "        s.is_closed()\n"
+                    "    }\n"
+                    "}\n"
+                    "mod state {\n"
+                    "    pub struct Snapshot(usize);\n"
+                    "    impl Snapshot { pub fn is_closed(&self) -> bool { self.0 == 1 } }\n"
+                    "    pub struct AtomicState(usize);\n"
+                    "    impl AtomicState { pub fn load(&self) -> Snapshot { Snapshot(self.0) } }\n"
+                    "}\n");
+
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_field_uses.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    int cache_reg_get = count_calls_between(s, project, "Cache.lookup", "Registry.get");
+    int locks_reg_read = count_calls_between(s, project, "Locks.value", "Registry.read");
+    int watch_snap_closed = count_calls_between(s, project, "Shared.closed", "Snapshot.is_closed");
+    int watch_other_closed =
+        count_calls_between(s, project, "Shared.closed", "OtherState.is_closed");
+    int pkg_source_url = count_calls_between(s, project, "PackageId.show", "SourceId.as_url");
+    int path_reg_parent = count_calls_between(s, project, "Manifest.dir", "Registry.parent");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(cache_reg_get, 0);
+    ASSERT_EQ(locks_reg_read, 0);
+    ASSERT_EQ(watch_snap_closed, 1);
+    ASSERT_EQ(watch_other_closed, 0);
+    ASSERT_EQ(pkg_source_url, 1);
+    ASSERT_EQ(path_reg_parent, 0);
+    PASS();
+}
+
 /* Same issue, no fabrication: a filesystem-like helper argument is not an
  * HTTP route, a helper that is not allowlisted is never folded, and Rust
  * constants stay unrecorded, so a const URL handed to an unknown helper gets
@@ -40789,6 +40921,7 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_rust_url_helper_no_fabrication_issue3115);
     RUN_TEST(pipeline_rust_http_client_not_route_sequential_issue3114);
     RUN_TEST(pipeline_rust_http_client_not_route_parallel_issue3114);
+    RUN_TEST(pipeline_rust_struct_field_uses_seed_only_issue3114);
     RUN_TEST(pipeline_url_constant_folding_http_calls_issue706_1147);
     RUN_TEST(pipeline_folded_topics_preserve_identity_sequential_parallel);
     RUN_TEST(pipeline_relative_folded_wrapper_url_candidates);

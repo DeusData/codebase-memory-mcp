@@ -5977,18 +5977,32 @@ static void rust_build_local_registry_with_scratch(CBMArena *arena, CBMArena *bu
     }
 
     /* Phase B: walk the AST to extract struct fields + record `impl Trait
-     * for Type` linkage as embedded types. */
+     * for Type` linkage as embedded types. Collect only top-level `use`
+     * declarations (never `#[cfg(test)] mod tests`) and adopt a use-resolved
+     * field type only when it names a registered seed type outside the project
+     * (e.g. `reqwest.Client`, `std.path.PathBuf`), keeping the previous
+     * resolution otherwise so `crate::`/`self::`/re-export/multi-line uses do
+     * not turn fields into unregistered pseudo-types. */
     if (!ts_node_is_null(root)) {
-        RustLSPContext tmp;
-        memset(&tmp, 0, sizeof(tmp));
-        tmp.arena = arena;
-        tmp.source = source;
-        tmp.source_len = (int)strlen(source);
-        tmp.registry = reg;
-        tmp.module_qn = module_qn;
-        rust_collect_uses(&tmp, root);
+        RustLSPContext tmp_plain;
+        memset(&tmp_plain, 0, sizeof(tmp_plain));
+        tmp_plain.arena = arena;
+        tmp_plain.source = source;
+        tmp_plain.source_len = (int)strlen(source);
+        tmp_plain.registry = reg;
+        tmp_plain.module_qn = module_qn;
 
+        RustLSPContext tmp_uses = tmp_plain;
         uint32_t nc = ts_node_child_count(root);
+        if (reg->fallback) {
+            for (uint32_t i = 0; i < nc; i++) {
+                TSNode top = ts_node_child(root, i);
+                if (!ts_node_is_null(top) && strcmp(ts_node_type(top), "use_declaration") == 0) {
+                    rust_collect_uses(&tmp_uses, top);
+                }
+            }
+        }
+
         for (uint32_t i = 0; i < nc; i++) {
             TSNode top = ts_node_child(root, i);
             if (ts_node_is_null(top))
@@ -6020,7 +6034,23 @@ static void rust_build_local_registry_with_scratch(CBMArena *arena, CBMArena *bu
                         char *fname = cbm_node_text(arena, fn, source);
                         if (!fname)
                             continue;
-                        const CBMType *ft_t = rust_parse_type_node(&tmp, ft);
+                        const CBMType *ft_t = rust_parse_type_node(&tmp_plain, ft);
+                        if (reg->fallback && tmp_uses.use_count > 0) {
+                            const CBMType *ft_used = rust_parse_type_node(&tmp_uses, ft);
+                            const CBMType *u = ft_used;
+                            while (u && u->kind == CBM_TYPE_REFERENCE) {
+                                u = u->data.reference.elem;
+                            }
+                            const char *uqn = NULL;
+                            if (u && u->kind == CBM_TYPE_NAMED) {
+                                uqn = u->data.named.qualified_name;
+                            } else if (u && u->kind == CBM_TYPE_TEMPLATE) {
+                                uqn = u->data.template_type.template_name;
+                            }
+                            if (uqn && uqn[0] && cbm_registry_lookup_type(reg->fallback, uqn)) {
+                                ft_t = ft_used;
+                            }
+                        }
                         fld_names[fld_count] = fname;
                         fld_types[fld_count] = ft_t;
                         fld_count++;
