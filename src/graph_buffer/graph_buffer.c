@@ -1838,6 +1838,21 @@ static double edge_props_confidence(const char *props_json) {
     return conf;
 }
 
+/* Read "line":<int> out of an edge property blob, -1 when absent or
+ * unreadable. A "line" key inside an args string is escaped (\"line\"), so
+ * the first unescaped match is the blob's own key. */
+static long edge_props_line(const char *props_json) {
+    static const char line_key[] = "\"line\":";
+    const char *p = props_json ? strstr(props_json, line_key) : NULL;
+    if (!p) {
+        return CBM_NOT_FOUND;
+    }
+    const char *value = p + sizeof(line_key) - SKIP_ONE;
+    char *end = NULL;
+    long line = strtol(value, &end, CBM_DECIMAL_BASE);
+    return (end == value || line < 0) ? CBM_NOT_FOUND : line;
+}
+
 /* Decide whether an incoming property blob replaces the stored one on a
  * duplicate edge key.
  *
@@ -1852,10 +1867,17 @@ static double edge_props_confidence(const char *props_json) {
  * associative — the outcome is independent of arrival order:
  *   1. higher "confidence" wins, which also enforces the intended precedence
  *      that an LSP-resolved call outranks a textual match;
- *   2. on equal confidence, the lexicographically greater blob wins, giving a
+ *   2. for CALLS, on equal confidence, the earliest call site (smallest
+ *      "line") wins, and a blob with a line beats one without. Repeat call
+ *      sites of one callee collapse into this edge, and the blob also holds
+ *      that site's "args". Step 3 alone compared "line":12 below "line":9 as
+ *      text, and the sequential and parallel routes write "line" and "args"
+ *      in a different order, so the kept call site was effectively arbitrary;
+ *   3. otherwise the lexicographically greater blob wins, giving a
  *      deterministic choice between otherwise equal candidates.
  * An empty or absent incoming blob never displaces stored properties. */
-static bool edge_props_should_replace(const char *existing_json, const char *incoming_json) {
+static bool edge_props_should_replace(const char *type, const char *existing_json,
+                                      const char *incoming_json) {
     if (!incoming_json || strcmp(incoming_json, "{}") == 0) {
         return false;
     }
@@ -1866,6 +1888,16 @@ static bool edge_props_should_replace(const char *existing_json, const char *inc
     double cur = edge_props_confidence(existing_json);
     if (inc != cur) {
         return inc > cur;
+    }
+    if (strcmp(type, "CALLS") == 0) {
+        long inc_line = edge_props_line(incoming_json);
+        long cur_line = edge_props_line(existing_json);
+        if (inc_line != cur_line) {
+            if (inc_line < 0 || cur_line < 0) {
+                return inc_line >= 0;
+            }
+            return inc_line < cur_line;
+        }
     }
     return strcmp(incoming_json, existing_json) > 0;
 }
@@ -1886,7 +1918,7 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
     edge_key_slot_t *hit = edge_key_map_find(&gb->edge_by_key, h0, h1);
     cbm_gbuf_edge_t *existing = hit ? hit->edge : NULL;
     if (existing) {
-        if (edge_props_should_replace(existing->properties_json, properties_json)) {
+        if (edge_props_should_replace(type, existing->properties_json, properties_json)) {
             existing->properties_json = (char *)gb_intern(gb, properties_json);
         }
         return existing->id;
@@ -1905,8 +1937,14 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
     edge->type = (char *)gb_intern(gb, type);
     edge->properties_json = (char *)gb_intern(gb, properties_json);
 
-    /* Store pointer in array */
+    /* Publication reads this primary array. Do not register a missing edge
+     * in secondary indexes or report success when array growth fails. */
+    int before = gb->edges.count;
     cbm_da_push(&gb->edges, edge);
+    if (gb->edges.count != before + 1) {
+        cbm_free(CBM_MEM_CLASS_GBUF_EDGE, edge);
+        return 0;
+    }
 
     /* Dedup index */
     (void)edge_key_map_set(&gb->edge_by_key, h0, h1, edge);

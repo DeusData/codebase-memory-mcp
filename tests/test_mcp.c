@@ -1349,6 +1349,7 @@ TEST(mcp_tools_list_latest_metadata) {
     ASSERT_NOT_NULL(strstr(json, "INHERITS"));
     ASSERT_NOT_NULL(strstr(json, "IMPLEMENTS"));
     ASSERT_NULL(strstr(json, "TOTAL degree across ALL edge types"));
+    ASSERT_NOT_NULL(strstr(json, "Keywords; [] ignored; else omit query."));
     free(json);
     PASS();
 }
@@ -1430,9 +1431,11 @@ TEST(mcp_metadata_byte_budget) {
     /* Seed discovery and independent pagination have a reviewed budget:
      * 21 KiB overall (raised from 20 KiB for the infra filters and the
      * topology/deploy/run trace modes: one usage hint per mode keeps them
-     * findable); only detect_changes may exceed the 3200-byte per-tool
-     * ceiling, with its own 4096-byte bound. */
-    ASSERT_LT((int)strlen(json), 21 * 1024);
+     * findable), plus 512 bytes for search_graph query/pattern descriptions
+     * (256 for the pattern hints, 256 for the BM25-vs-name_pattern guidance).
+     * Only detect_changes may exceed the 3200-byte per-tool ceiling,
+     * with its own 4096-byte bound. */
+    ASSERT_LT((int)strlen(json), (21 * 1024) + 512);
 
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ASSERT_NOT_NULL(doc);
@@ -1729,6 +1732,41 @@ TEST(mcp_tools_array_schemas_have_items) {
     PASS();
 }
 
+TEST(mcp_search_graph_pattern_descriptions_issue2050) {
+    char *json = cbm_mcp_tools_list();
+    ASSERT_NOT_NULL(json);
+    yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *tools = yyjson_obj_get(yyjson_doc_get_root(doc), "tools");
+    yyjson_val *tool;
+    yyjson_arr_iter iter;
+    yyjson_arr_iter_init(tools, &iter);
+    yyjson_val *search = NULL;
+    while ((tool = yyjson_arr_iter_next(&iter)) != NULL) {
+        const char *name = yyjson_get_str(yyjson_obj_get(tool, "name"));
+        if (name && strcmp(name, "search_graph") == 0) {
+            search = tool;
+            break;
+        }
+    }
+    ASSERT_NOT_NULL(search);
+    yyjson_val *schema = yyjson_obj_get(search, "inputSchema");
+    yyjson_val *props = yyjson_obj_get(schema, "properties");
+    ASSERT_NOT_NULL(props);
+    const char *names[] = {"name_pattern", "qn_pattern", "file_pattern"};
+    const char *terms[] = {"regex", "regex", "glob"};
+    for (size_t i = 0; i < 3; i++) {
+        yyjson_val *field = yyjson_obj_get(props, names[i]);
+        ASSERT_NOT_NULL(field);
+        const char *description = yyjson_get_str(yyjson_obj_get(field, "description"));
+        ASSERT_NOT_NULL(description);
+        ASSERT_NOT_NULL(strstr(description, terms[i]));
+    }
+    yyjson_doc_free(doc);
+    free(json);
+    PASS();
+}
+
 TEST(mcp_ingest_traces_items_disallow_additional_properties_issue731) {
     char *json = cbm_mcp_tools_list();
     ASSERT_NOT_NULL(json);
@@ -1873,6 +1911,54 @@ TEST(mcp_get_architecture_behavior_evidence_schema) {
     ASSERT_NOT_NULL(strstr(description, "return types"));
     ASSERT_NOT_NULL(strstr(description, "not full dataflow"));
     yyjson_doc_free(doc);
+    PASS();
+}
+
+TEST(mcp_get_architecture_expected_generation_is_described_as_optional_issue3133) {
+    /* expected_generation is an optional concurrency guard. Calling it
+     * "Required" led clients to invent a value and fail with a mismatch. */
+    const char *schema = cbm_mcp_tool_input_schema("get_architecture");
+    ASSERT_NOT_NULL(schema);
+    yyjson_doc *doc = yyjson_read(schema, strlen(schema), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *param = yyjson_obj_get(yyjson_obj_get(root, "properties"), "expected_generation");
+    ASSERT_NOT_NULL(param);
+    const char *description = yyjson_get_str(yyjson_obj_get(param, "description"));
+    ASSERT_NOT_NULL(description);
+    ASSERT_NULL(strstr(description, "Required"));
+    ASSERT_NOT_NULL(strstr(description, "Optional"));
+    yyjson_val *required = yyjson_obj_get(root, "required");
+    size_t idx;
+    size_t max;
+    yyjson_val *name;
+    yyjson_arr_foreach(required, idx, max, name) {
+        ASSERT_STR_NEQ(yyjson_get_str(name), "expected_generation");
+    }
+    yyjson_doc_free(doc);
+    PASS();
+}
+
+TEST(mcp_check_index_coverage_description_names_required_inputs_issue3130) {
+    /* Only project is schema-required, but the handler rejects a call that
+     * has neither paths nor scopes, so the description must say so. */
+    const char *description = cbm_mcp_tool_description("check_index_coverage");
+    ASSERT_NOT_NULL(description);
+    ASSERT_NOT_NULL(strstr(description, "needs paths/scopes"));
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "coverage-required-inputs";
+    ASSERT_EQ(cbm_store_upsert_project(store, project, cbm_tmpdir()), CBM_STORE_OK);
+    cbm_mcp_server_set_project(srv, project);
+    char *resp = cbm_mcp_handle_tool(srv, "check_index_coverage",
+                                     "{\"project\":\"coverage-required-inputs\",\"paths\":[]}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "paths or scopes is required"));
+    free(resp);
+    cbm_mcp_server_free(srv);
     PASS();
 }
 
@@ -2949,6 +3035,9 @@ static void cleanup_snippet_dir(const char *tmp_dir);
 TEST(tool_search_graph_empty_hint_describes_combined_filters_issue1366) {
     static const char filtered_hint[] =
         "No results match the current filters; broaden or remove filters and retry.";
+    static const char regex_hint[] =
+        "No results; file_pattern is a glob (* ? **), not a regex, so ^ $ | ( ) are literal "
+        "characters (e.g. src/ui/* instead of ^src/ui/).";
     static const char core_hint[] = "Core qn/name/label/file/lines fields are already present.";
     static const char semantic_hint[] =
         "No semantic matches; use a moderate/full index or broader keywords.";
@@ -2985,6 +3074,9 @@ TEST(tool_search_graph_empty_hint_describes_combined_filters_issue1366) {
         {"\"file_pattern\":\"missing-file-sentinel/*\"", 0, filtered_hint, false},
         {"\"label\":\"Function\",\"name_pattern\":\"^entry$\",\"fields\":[\"name\",\"file\"]", 1,
          core_hint, false},
+        {"\"file_pattern\":\"^src/ui/\"", 0, regex_hint, false},
+        {"\"label\":\"Function\",\"file_pattern\":\"src/(ui|app)/*\"", 0, regex_hint, false},
+        {"\"file_pattern\":\"*.c$\"", 0, regex_hint, false},
         {"\"semantic_query\":[\"hint1366-no-vectors\"]", 0, semantic_hint, true},
     };
     enum { CASE_COUNT = sizeof(cases) / sizeof(cases[0]), FORMAT_COUNT = 2 };
@@ -3674,6 +3766,62 @@ TEST(tool_get_code_snippet_clips_whole_file_node) {
     free(resp);
     cbm_mcp_server_free(srv);
     th_rmtree(tmp);
+    PASS();
+}
+
+TEST(tool_get_code_snippet_pages_markdown_section_body) {
+    char repo[512];
+    snprintf(repo, sizeof(repo), "/tmp/cbm-mcp-section-XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(repo));
+    char path[512];
+    snprintf(path, sizeof(path), "%s/PRD.md", repo);
+    ASSERT_EQ(th_write_file(path, "# Qualification evidence\n"
+                                  "\n"
+                                  "The witness stored health.\n"
+                                  "## Run details\n"
+                                  "A second line of evidence.\n"
+                                  "# Planned replacement\n"
+                                  "Replacement prose.\n"),
+              0);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    char args[1024];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\",\"mode\":\"full\"}", repo);
+    char *response = cbm_mcp_handle_tool(srv, "index_repository", args);
+    ASSERT_NOT_NULL(response);
+    ASSERT(response_contains_json_fragment(response, "\"status\":\"indexed\""));
+    free(response);
+    char *project = cbm_project_name_from_path(repo);
+    ASSERT_NOT_NULL(project);
+
+    snprintf(args, sizeof(args),
+             "{\"project\":\"%s\",\"qualified_name\":\"%s.PRD.Qualification-evidence\","
+             "\"max_lines\":3,\"format\":\"json\"}",
+             project, project);
+    response = cbm_mcp_handle_tool(srv, "get_code_snippet", args);
+    ASSERT_NOT_NULL(response);
+    ASSERT(response_contains_json_fragment(response, "\"original_end_line\":5"));
+    ASSERT(response_contains_json_fragment(response, "\"next_start_line\":4"));
+    ASSERT_NOT_NULL(strstr(response, "The witness stored health."));
+    ASSERT_NULL(strstr(response, "Run details"));
+    free(response);
+
+    snprintf(args, sizeof(args),
+             "{\"project\":\"%s\",\"qualified_name\":\"%s.PRD.Qualification-evidence\","
+             "\"start_line\":4,\"max_lines\":3,\"format\":\"json\"}",
+             project, project);
+    response = cbm_mcp_handle_tool(srv, "get_code_snippet", args);
+    ASSERT_NOT_NULL(response);
+    ASSERT(response_contains_json_fragment(response, "\"start_line\":4"));
+    ASSERT(response_contains_json_fragment(response, "\"end_line\":5"));
+    ASSERT_NOT_NULL(strstr(response, "## Run details"));
+    ASSERT_NOT_NULL(strstr(response, "A second line of evidence."));
+    ASSERT_NULL(strstr(response, "Planned replacement"));
+    ASSERT_NULL(strstr(response, "next_start_line"));
+    free(response);
+    free(project);
+    cbm_mcp_server_free(srv);
+    th_rmtree(repo);
     PASS();
 }
 
@@ -5104,6 +5252,48 @@ TEST(tool_search_graph_bm25_ranks_exact_name_first) {
     PASS();
 }
 
+TEST(tool_search_graph_empty_semantic_query_is_ignored) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    cbm_mcp_server_set_project(srv, "bm25-find");
+    bm25_findability_fixture(store, "bm25-find");
+
+    const char *cases[] = {
+        "\"query\":\"Table\",\"label\":\"Class\",",
+        "\"query\":\"Table\",\"semantic_limit\":0,",
+        "\"query\":\"\",",
+        "\"name_pattern\":\"^Table$\",",
+        "",
+    };
+    const char *formats[] = {"json", "tree"};
+    for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            char args[512];
+            snprintf(args, sizeof(args), "{\"project\":\"bm25-find\",%s\"format\":\"%s\"}",
+                     cases[i], formats[f]);
+            char *baseline = cbm_mcp_handle_tool(srv, "search_graph", args);
+            ASSERT_NOT_NULL(baseline);
+            ASSERT_NULL(strstr(baseline, "\"isError\":true"));
+            ASSERT_NOT_NULL(strstr(baseline, "Table"));
+
+            snprintf(args, sizeof(args),
+                     "{\"project\":\"bm25-find\",%s\"semantic_query\":[],\"format\":\"%s\"}",
+                     cases[i], formats[f]);
+            char *response = cbm_mcp_handle_tool(srv, "search_graph", args);
+            ASSERT_NOT_NULL(response);
+            ASSERT_NULL(strstr(response, "\"isError\":true"));
+            ASSERT_STR_EQ(response, baseline);
+            free(response);
+            free(baseline);
+        }
+    }
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* `query` selects the BM25 fast path, which returns before semantic_query is
  * evaluated. Accepting both therefore used to report success while silently
  * discarding one of the caller's two requested result sets. The contract is
@@ -5139,12 +5329,29 @@ TEST(tool_search_graph_rejects_bm25_and_semantic_query_together) {
     ASSERT_NOT_NULL(response);
     ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
     ASSERT_NOT_NULL(strstr(response, "query and semantic_query are mutually exclusive"));
+    ASSERT_NOT_NULL(strstr(response, "remove the semantic_query key"));
+    ASSERT_NOT_NULL(strstr(response, "remove the query key entirely"));
+    ASSERT_NOT_NULL(strstr(response, "do not retry unchanged arguments"));
     ASSERT_NULL(strstr(response, "\"search_mode\":\"bm25\""));
     free(response);
 
+    const char *invalid[] = {"null", "\"meaning\"", "[42]", "[\"meaning\",42]"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        char args[256];
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"mixed-search-modes\",\"query\":\"mixedneedle\","
+                 "\"semantic_query\":%s,\"format\":\"json\"}",
+                 invalid[i]);
+        response = cbm_mcp_handle_tool(srv, "search_graph", args);
+        ASSERT_NOT_NULL(response);
+        ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
+        ASSERT_NULL(strstr(response, "\"search_mode\":\"bm25\""));
+        free(response);
+    }
+
     char *tools = cbm_mcp_tools_list();
     ASSERT_NOT_NULL(tools);
-    ASSERT_NOT_NULL(strstr(tools, "Not with query"));
+    ASSERT_NOT_NULL(strstr(tools, "Keywords; [] ignored; else omit query."));
     free(tools);
 
     cbm_mcp_server_free(srv);
@@ -6515,6 +6722,169 @@ TEST(tool_query_graph_prefix_directory_recovers_rows_beyond_raw_estimate) {
     free(response);
     free(prefix);
     cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* #2796: a cache-directory scan opens every project database, so it must stop
+ * at the next one once its request is cancelled. The probe counts the
+ * databases a scan reaches and cancels the request on a chosen visit. */
+typedef struct {
+    cbm_mcp_server_t *server;
+    int visits;
+    int cancel_on_visit; /* one-based; zero never cancels */
+    bool cancel_accepted;
+} mcp_project_scan_probe_t;
+
+static void mcp_project_scan_probe(void *context, const char *db_file) {
+    (void)db_file;
+    mcp_project_scan_probe_t *probe = context;
+    probe->visits++;
+    if (probe->visits == probe->cancel_on_visit) {
+        probe->cancel_accepted = cbm_mcp_server_cancel_active(probe->server);
+    }
+}
+
+enum { MCP_SCAN_CANCEL_PROJECTS = 12, MCP_SCAN_CANCEL_VISIT = 3 };
+
+static bool mcp_scan_cancel_cache_seed(const char *cache) {
+    for (int i = 0; i < MCP_SCAN_CANCEL_PROJECTS; i++) {
+        char project[32];
+        char db_path[512];
+        char root_path[128];
+        snprintf(project, sizeof(project), "scan-cancel-%02d", i);
+        snprintf(db_path, sizeof(db_path), "%s/%s.db", cache, project);
+        snprintf(root_path, sizeof(root_path), "/workspaces/scan-cancel-%02d", i);
+        cbm_store_t *store = cbm_store_open_path(db_path);
+        if (!store) {
+            return false;
+        }
+        bool seeded = cbm_store_upsert_project(store, project, root_path) == CBM_STORE_OK;
+        cbm_store_close(store);
+        if (!seeded) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void mcp_scan_cancel_cache_clear(const char *cache) {
+    for (int i = 0; i < MCP_SCAN_CANCEL_PROJECTS; i++) {
+        char project[32];
+        snprintf(project, sizeof(project), "scan-cancel-%02d", i);
+        cleanup_project_db(cache, project);
+    }
+    cbm_rmdir(cache);
+}
+
+/* One scan with the probe armed: returns the tool response and reports how
+ * many databases the scan reached. */
+static char *mcp_scan_cancel_run(cbm_mcp_server_t *srv, const char *tool, const char *args,
+                                 int cancel_on_visit, mcp_project_scan_probe_t *probe) {
+    memset(probe, 0, sizeof(*probe));
+    probe->server = srv;
+    probe->cancel_on_visit = cancel_on_visit;
+    cbm_mcp_server_set_project_scan_test_hook(srv, mcp_project_scan_probe, probe);
+    char *response = cbm_mcp_handle_tool(srv, tool, args);
+    cbm_mcp_server_set_project_scan_test_hook(srv, NULL, NULL);
+    return response;
+}
+
+TEST(tool_list_projects_scan_stops_at_request_cancellation_issue2796) {
+    char cache[256];
+    snprintf(cache, sizeof(cache), "%s/cbm-scan-cancel-list-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(cache));
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    bool seeded = mcp_scan_cancel_cache_seed(cache);
+    cbm_mcp_server_t *srv = seeded ? cbm_mcp_server_new(NULL) : NULL;
+    const char *args = "{\"metadata_only\":true,\"format\":\"json\",\"limit\":500}";
+
+    /* Control: an uncancelled scan reaches every database and answers. */
+    mcp_project_scan_probe_t whole = {0};
+    char *whole_response = srv ? mcp_scan_cancel_run(srv, "list_projects", args, 0, &whole) : NULL;
+    bool whole_ok = whole_response && !strstr(whole_response, "\"isError\":true") &&
+                    strstr(whole_response, "scan-cancel-11") != NULL;
+
+    /* Cancelled on the third database: the scan must not open a fourth. */
+    mcp_project_scan_probe_t cut = {0};
+    char *cut_response =
+        srv ? mcp_scan_cancel_run(srv, "list_projects", args, MCP_SCAN_CANCEL_VISIT, &cut) : NULL;
+    bool cut_reported = cut_response && strstr(cut_response, "\"isError\":true") &&
+                        strstr(cut_response, "list_projects cancelled for this request") &&
+                        !strstr(cut_response, "scan-cancel-");
+
+    /* The cancellation belongs to that request only. */
+    mcp_project_scan_probe_t after = {0};
+    char *after_response = srv ? mcp_scan_cancel_run(srv, "list_projects", args, 0, &after) : NULL;
+    bool after_ok = after_response && !strstr(after_response, "\"isError\":true");
+
+    free(whole_response);
+    free(cut_response);
+    free(after_response);
+    cbm_mcp_server_free(srv);
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    mcp_scan_cancel_cache_clear(cache);
+
+    ASSERT_TRUE(seeded);
+    ASSERT_TRUE(whole_ok);
+    ASSERT_EQ(whole.visits, MCP_SCAN_CANCEL_PROJECTS);
+    ASSERT_TRUE(cut.cancel_accepted);
+    ASSERT_TRUE(cut_reported);
+    ASSERT_EQ(cut.visits, MCP_SCAN_CANCEL_VISIT);
+    ASSERT_TRUE(after_ok);
+    ASSERT_EQ(after.visits, MCP_SCAN_CANCEL_PROJECTS);
+    PASS();
+}
+
+/* The same scan runs for every project name with no <name>.db: the internal-
+ * name fallback, then the not-found error's project listing, which opens every
+ * database again. A hook from a directory with no index hits both once per
+ * ancestor it probes, so both must honor cancellation too. */
+TEST(tool_project_name_miss_scan_stops_at_request_cancellation_issue2796) {
+    char cache[256];
+    snprintf(cache, sizeof(cache), "%s/cbm-scan-cancel-miss-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(cache));
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    bool seeded = mcp_scan_cancel_cache_seed(cache);
+    cbm_mcp_server_t *srv = seeded ? cbm_mcp_server_new(NULL) : NULL;
+    const char *args = "{\"project\":\"scan-cancel-absent\",\"format\":\"json\"}";
+
+    /* Control: a miss with no cancellation reaches every database. */
+    mcp_project_scan_probe_t whole = {0};
+    char *whole_response = srv ? mcp_scan_cancel_run(srv, "index_status", args, 0, &whole) : NULL;
+
+    mcp_project_scan_probe_t cut = {0};
+    char *cut_response =
+        srv ? mcp_scan_cancel_run(srv, "index_status", args, MCP_SCAN_CANCEL_VISIT, &cut) : NULL;
+
+    bool responded = whole_response && cut_response;
+    /* The uncancelled miss lists every project; the cancelled one names only
+     * the reason, because its listing stopped at the first database. */
+    bool whole_listed = whole_response && strstr(whole_response, "available_projects") &&
+                        strstr(whole_response, "scan-cancel-11");
+    bool cut_unlisted = cut_response && strstr(cut_response, "\"isError\":true") &&
+                        strstr(cut_response, "project not found or not indexed") &&
+                        !strstr(cut_response, "available_projects");
+    free(whole_response);
+    free(cut_response);
+    cbm_mcp_server_free(srv);
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    mcp_scan_cancel_cache_clear(cache);
+
+    ASSERT_TRUE(seeded);
+    ASSERT_TRUE(responded);
+    ASSERT_TRUE(whole_listed);
+    /* The fallback scan and the listing each reach every database. */
+    ASSERT_EQ(whole.visits, 2 * MCP_SCAN_CANCEL_PROJECTS);
+    ASSERT_TRUE(cut.cancel_accepted);
+    ASSERT_TRUE(cut_unlisted);
+    /* The fallback stops at the cancelling database; the listing at its first. */
+    ASSERT_EQ(cut.visits, MCP_SCAN_CANCEL_VISIT + 1);
     PASS();
 }
 
@@ -8851,6 +9221,418 @@ TEST(tool_trace_union_records_min_hop_across_seeds) {
     ASSERT_NULL(strstr(inner, "dualproj.c.tgt 2"));
     free(inner);
     free(resp);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* include_overrides fixture (#1271): run_local calls two contracts.
+ * LocalProcessor.process is overridden by Alpha and Beta, and Alpha's by
+ * Gamma -- two levels, since an OVERRIDE edge points at the nearest declaring
+ * ancestor only. A test-file Mock overrides the contract too, and so does an
+ * infra Variable (a tfvars/kustomize-style OVERRIDE). Sink.write has one
+ * implementation. Other.process is never called, so its implementation never
+ * appears. */
+static int64_t ov_node(cbm_store_t *store, const char *project, const char *label, const char *name,
+                       const char *qn, const char *file) {
+    cbm_node_t n = {.project = project,
+                    .label = label,
+                    .name = name,
+                    .qualified_name = qn,
+                    .file_path = file,
+                    .start_line = 1,
+                    .end_line = 3};
+    return cbm_store_upsert_node(store, &n);
+}
+
+static bool ov_edge(cbm_store_t *store, const char *project, int64_t src, int64_t dst,
+                    const char *type) {
+    cbm_edge_t e = {.project = project, .source_id = src, .target_id = dst, .type = type};
+    return src > 0 && dst > 0 && cbm_store_insert_edge(store, &e) > 0;
+}
+
+static cbm_mcp_server_t *ov_fixture(void) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    if (!srv) {
+        return NULL;
+    }
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *p = "dispatch-fixture";
+    cbm_mcp_server_set_project(srv, p);
+    if (cbm_store_upsert_project(st, p, "/tmp/dispatch-fixture") != CBM_STORE_OK) {
+        cbm_mcp_server_free(srv);
+        return NULL;
+    }
+    const char *src = "src/fixture.py";
+    int64_t caller = ov_node(st, p, "Function", "run_local", "dispatch_fixture.run_local", src);
+    int64_t contract =
+        ov_node(st, p, "Method", "process", "dispatch_fixture.LocalProcessor.process", src);
+    int64_t sink = ov_node(st, p, "Method", "write", "dispatch_fixture.Sink.write", src);
+    int64_t alpha =
+        ov_node(st, p, "Method", "process", "dispatch_fixture.LocalAlphaProcessor.process", src);
+    int64_t beta =
+        ov_node(st, p, "Method", "process", "dispatch_fixture.LocalBetaProcessor.process", src);
+    int64_t gamma =
+        ov_node(st, p, "Method", "process", "dispatch_fixture.LocalGammaProcessor.process", src);
+    int64_t mock = ov_node(st, p, "Method", "process",
+                           "dispatch_fixture.tests.MockProcessor.process", "tests/test_fixture.py");
+    int64_t var =
+        ov_node(st, p, "Variable", "process", "dispatch_fixture.env.process", "env/prod.tfvars");
+    int64_t file_sink = ov_node(st, p, "Method", "write", "dispatch_fixture.FileSink.write", src);
+    int64_t other = ov_node(st, p, "Method", "process", "dispatch_fixture.Other.process", src);
+    int64_t other_impl =
+        ov_node(st, p, "Method", "process", "dispatch_fixture.OtherImpl.process", src);
+    bool ok =
+        ov_edge(st, p, caller, contract, "CALLS") && ov_edge(st, p, caller, sink, "CALLS") &&
+        ov_edge(st, p, alpha, contract, "OVERRIDE") && ov_edge(st, p, beta, contract, "OVERRIDE") &&
+        ov_edge(st, p, gamma, alpha, "OVERRIDE") && ov_edge(st, p, mock, contract, "OVERRIDE") &&
+        ov_edge(st, p, var, contract, "OVERRIDE") && ov_edge(st, p, file_sink, sink, "OVERRIDE") &&
+        ov_edge(st, p, other_impl, other, "OVERRIDE");
+    if (!ok) {
+        cbm_mcp_server_free(srv);
+        return NULL;
+    }
+    return srv;
+}
+
+/* One trace_path call on the fixture's run_local; `extra` is appended to the
+ * arguments object. Returns the tool's text content. */
+static char *ov_trace(cbm_mcp_server_t *srv, const char *extra) {
+    char args[640];
+    snprintf(args, sizeof(args),
+             "{\"project\":\"dispatch-fixture\",\"function_name\":\"run_local\","
+             "\"direction\":\"outbound\",\"depth\":1%s}",
+             extra);
+    char *response = cbm_mcp_handle_tool(srv, "trace_path", args);
+    char *inner = extract_text_content(response);
+    free(response);
+    return inner;
+}
+
+/* The implementations listed for one contract in a JSON possible_callees. */
+static yyjson_val *ov_implementations(yyjson_val *possible, const char *contract) {
+    size_t i;
+    size_t max;
+    yyjson_val *entry;
+    yyjson_arr_foreach(possible, i, max, entry) {
+        const char *name = yyjson_get_str(yyjson_obj_get(entry, "contract"));
+        if (name && strcmp(name, contract) == 0) {
+            return yyjson_obj_get(entry, "implementations");
+        }
+    }
+    return NULL;
+}
+
+static bool ov_lists(yyjson_val *implementations, const char *qn) {
+    size_t i;
+    size_t max;
+    yyjson_val *impl;
+    yyjson_arr_foreach(implementations, i, max, impl) {
+        if (yyjson_is_str(impl) && strcmp(yyjson_get_str(impl), qn) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* include_overrides lists possible runtime implementations apart from the
+ * declared CALLS targets, which stay what they are; nothing is written to the
+ * index, and without the flag the response is the one before it existed. */
+TEST(tool_trace_path_possible_callees_stay_apart_from_calls) {
+    cbm_mcp_server_t *srv = ov_fixture();
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    char *inner = ov_trace(srv, ",\"include_overrides\":true,\"format\":\"json\"");
+    ASSERT_NOT_NULL(inner);
+    yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "callees_total")), 2);
+    yyjson_val *possible = yyjson_obj_get(root, "possible_callees");
+    ASSERT_TRUE(yyjson_is_arr(possible));
+    ASSERT_EQ(yyjson_arr_size(possible), 2);
+    yyjson_val *processors =
+        ov_implementations(possible, "dispatch_fixture.LocalProcessor.process");
+    ASSERT_NOT_NULL(processors);
+    ASSERT_TRUE(ov_lists(processors, "dispatch_fixture.LocalAlphaProcessor.process"));
+    ASSERT_TRUE(ov_lists(processors, "dispatch_fixture.LocalBetaProcessor.process"));
+    yyjson_val *sinks = ov_implementations(possible, "dispatch_fixture.Sink.write");
+    ASSERT_NOT_NULL(sinks);
+    ASSERT_EQ(yyjson_arr_size(sinks), 1);
+    ASSERT_TRUE(ov_lists(sinks, "dispatch_fixture.FileSink.write"));
+    ASSERT_NULL(strstr(inner, "dispatch_fixture.OtherImpl.process"));
+    ASSERT_EQ(cbm_store_count_edges_by_type(st, "dispatch-fixture", "CALLS"), 2);
+    ASSERT_EQ(cbm_store_count_edges_by_type(st, "dispatch-fixture", "OVERRIDE"), 7);
+    yyjson_doc_free(doc);
+    free(inner);
+
+    char *by_default = ov_trace(srv, ",\"format\":\"json\"");
+    char *off = ov_trace(srv, ",\"include_overrides\":false,\"format\":\"json\"");
+    ASSERT_NOT_NULL(by_default);
+    ASSERT_NOT_NULL(off);
+    ASSERT_NULL(strstr(by_default, "possible_callees"));
+    ASSERT_STR_EQ(by_default, off);
+    free(by_default);
+    free(off);
+    char *tree_default = ov_trace(srv, "");
+    ASSERT_NOT_NULL(tree_default);
+    ASSERT_NULL(strstr(tree_default, "possible_callees"));
+    free(tree_default);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* An OVERRIDE edge names the nearest declaring ancestor only, so the walk is
+ * transitive: Gamma overrides Alpha, which overrides the contract, and Gamma
+ * is a possible callee of the contract too. */
+TEST(tool_trace_path_possible_callees_follow_the_hierarchy) {
+    cbm_mcp_server_t *srv = ov_fixture();
+    ASSERT_NOT_NULL(srv);
+    char *inner = ov_trace(srv, ",\"include_overrides\":true,\"format\":\"json\"");
+    ASSERT_NOT_NULL(inner);
+    yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *possible = yyjson_obj_get(yyjson_doc_get_root(doc), "possible_callees");
+    yyjson_val *processors =
+        ov_implementations(possible, "dispatch_fixture.LocalProcessor.process");
+    ASSERT_NOT_NULL(processors);
+    ASSERT_TRUE(ov_lists(processors, "dispatch_fixture.LocalGammaProcessor.process"));
+    ASSERT_EQ(yyjson_arr_size(processors), 3);
+    yyjson_doc_free(doc);
+    free(inner);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* Test-file implementations follow include_tests like every trace row; an
+ * OVERRIDE edge from something that is not callable (a tfvars variable) is
+ * never a possible callee. */
+TEST(tool_trace_path_possible_callees_filter_tests_and_non_callables) {
+    cbm_mcp_server_t *srv = ov_fixture();
+    ASSERT_NOT_NULL(srv);
+    const char *mock = "dispatch_fixture.tests.MockProcessor.process";
+    const char *var = "dispatch_fixture.env.process";
+    char *inner = ov_trace(srv, ",\"include_overrides\":true,\"format\":\"json\"");
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NULL(strstr(inner, mock));
+    ASSERT_NULL(strstr(inner, var));
+    free(inner);
+    inner = ov_trace(srv, ",\"include_overrides\":true,\"include_tests\":true,\"format\":\"json\"");
+    ASSERT_NOT_NULL(inner);
+    yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *possible = yyjson_obj_get(yyjson_doc_get_root(doc), "possible_callees");
+    yyjson_val *processors =
+        ov_implementations(possible, "dispatch_fixture.LocalProcessor.process");
+    ASSERT_NOT_NULL(processors);
+    ASSERT_TRUE(ov_lists(processors, mock));
+    ASSERT_FALSE(ov_lists(processors, var));
+    ASSERT_EQ(yyjson_arr_size(processors), 4);
+    yyjson_doc_free(doc);
+    free(inner);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* The tree format lists possible callees as a tree table, one row per
+ * (contract, implementation), like every other section. */
+TEST(tool_trace_path_possible_callees_render_as_tree_table) {
+    cbm_mcp_server_t *srv = ov_fixture();
+    ASSERT_NOT_NULL(srv);
+    char *tree = ov_trace(srv, ",\"include_overrides\":true");
+    ASSERT_NOT_NULL(tree);
+    ASSERT_NOT_NULL(strstr(tree, "possible_callees: 4  (cols: contract implementation)\n"));
+    ASSERT_NULL(strstr(tree, "possible_callees: ["));
+    ASSERT_NOT_NULL(strstr(tree, "dispatch_fixture.LocalGammaProcessor.process"));
+    ASSERT_NOT_NULL(strstr(tree, "dispatch_fixture.FileSink.write"));
+    free(tree);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* Possible callees belong to the rows a page emits: with limit 1 each page
+ * lists the implementations of its own callee only, so every implementation
+ * is reported exactly once across the pages. */
+TEST(tool_trace_path_possible_callees_follow_the_page) {
+    cbm_mcp_server_t *srv = ov_fixture();
+    ASSERT_NOT_NULL(srv);
+    char *first = ov_trace(srv, ",\"include_overrides\":true,\"limit\":1,\"format\":\"json\"");
+    ASSERT_NOT_NULL(first);
+    yyjson_doc *doc = yyjson_read(first, strlen(first), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *possible = yyjson_obj_get(root, "possible_callees");
+    ASSERT_TRUE(yyjson_is_arr(possible));
+    ASSERT_EQ(yyjson_arr_size(possible), 1);
+    ASSERT_NOT_NULL(ov_implementations(possible, "dispatch_fixture.LocalProcessor.process"));
+    const char *cursor = yyjson_get_str(yyjson_obj_get(root, "next_cursor"));
+    ASSERT_NOT_NULL(cursor);
+    char extra[320];
+    snprintf(extra, sizeof(extra),
+             ",\"include_overrides\":true,\"limit\":1,\"format\":\"json\",\"cursor\":\"%s\"",
+             cursor);
+    yyjson_doc_free(doc);
+    ASSERT_NULL(strstr(first, "dispatch_fixture.FileSink.write"));
+    free(first);
+
+    char *second = ov_trace(srv, extra);
+    ASSERT_NOT_NULL(second);
+    doc = yyjson_read(second, strlen(second), 0);
+    ASSERT_NOT_NULL(doc);
+    possible = yyjson_obj_get(yyjson_doc_get_root(doc), "possible_callees");
+    ASSERT_TRUE(yyjson_is_arr(possible));
+    ASSERT_EQ(yyjson_arr_size(possible), 1);
+    yyjson_val *sinks = ov_implementations(possible, "dispatch_fixture.Sink.write");
+    ASSERT_NOT_NULL(sinks);
+    ASSERT_TRUE(ov_lists(sinks, "dispatch_fixture.FileSink.write"));
+    ASSERT_NULL(strstr(second, "dispatch_fixture.LocalAlphaProcessor.process"));
+    yyjson_doc_free(doc);
+    free(second);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* Only a call through an instance receiver can run an override. A super()
+ * call is bound to the parent, and a call on a freshly constructed object
+ * runs that class's own method, so neither lists implementations; a self
+ * call does. */
+TEST(tool_trace_path_possible_callees_only_for_dispatching_calls) {
+    cbm_mcp_server_t *srv = ov_fixture();
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *p = "dispatch-fixture";
+    const char *src = "src/fixture.py";
+    cbm_node_t contract = {0};
+    ASSERT_EQ(
+        cbm_store_find_node_by_qn(st, p, "dispatch_fixture.LocalProcessor.process", &contract),
+        CBM_STORE_OK);
+    static const struct {
+        const char *caller;
+        const char *callee;
+        bool lists;
+    } cases[] = {
+        {"reset_local", "super().process", false},
+        {"build_local", "ProcessorFactory().process", false},
+        {"step_local", "self.process", true},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char qn[96];
+        snprintf(qn, sizeof(qn), "dispatch_fixture.%s", cases[i].caller);
+        int64_t caller = ov_node(st, p, "Function", cases[i].caller, qn, src);
+        ASSERT_GT(caller, 0);
+        char props[128];
+        snprintf(props, sizeof(props), "{\"callee\":\"%s\"}", cases[i].callee);
+        cbm_edge_t call = {.project = p,
+                           .source_id = caller,
+                           .target_id = contract.id,
+                           .type = "CALLS",
+                           .properties_json = props};
+        ASSERT_GT(cbm_store_insert_edge(st, &call), 0);
+        char args[320];
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"dispatch-fixture\",\"function_name\":\"%s\","
+                 "\"direction\":\"outbound\",\"depth\":1,\"include_overrides\":true,"
+                 "\"format\":\"json\"}",
+                 cases[i].caller);
+        char *response = cbm_mcp_handle_tool(srv, "trace_path", args);
+        char *inner = extract_text_content(response);
+        free(response);
+        ASSERT_NOT_NULL(inner);
+        yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "callees_total")), 1);
+        yyjson_val *possible = yyjson_obj_get(root, "possible_callees");
+        ASSERT_TRUE(yyjson_is_arr(possible));
+        ASSERT_EQ(yyjson_arr_size(possible), cases[i].lists ? 1U : 0U);
+        yyjson_doc_free(doc);
+        free(inner);
+    }
+    cbm_node_free_fields(&contract);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* include_overrides joins the cursor identity only when it is set. Without
+ * it the token is the one main minted before the flag existed (the qhash
+ * below is main's formula for this request), so default output and cursors
+ * already handed out survive the upgrade; with it, the token differs. */
+TEST(tool_trace_path_include_overrides_keeps_cursor_identity) {
+    cbm_mcp_server_t *srv = ov_fixture();
+    ASSERT_NOT_NULL(srv);
+    static const char *const variants[] = {
+        ",\"limit\":1,\"format\":\"json\"",
+        ",\"limit\":1,\"include_overrides\":false,\"format\":\"json\"",
+        ",\"limit\":1,\"include_overrides\":true,\"format\":\"json\"",
+    };
+    for (size_t i = 0; i < sizeof(variants) / sizeof(variants[0]); i++) {
+        char *inner = ov_trace(srv, variants[i]);
+        ASSERT_NOT_NULL(inner);
+        yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+        ASSERT_NOT_NULL(doc);
+        const char *cursor =
+            yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "next_cursor"));
+        ASSERT_NOT_NULL(cursor);
+        bool mains_token = strstr(cursor, ".6965863f18fa7040.") != NULL;
+        ASSERT_TRUE(mains_token == (i < 2));
+        yyjson_doc_free(doc);
+        free(inner);
+    }
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* possible_callees is optional output: under max_output_tokens it yields
+ * before any graph row and says so, in both formats. */
+TEST(tool_trace_path_possible_callees_yield_first_under_budget) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *p = "override-budget";
+    cbm_mcp_server_set_project(srv, p);
+    ASSERT_EQ(cbm_store_upsert_project(st, p, "/tmp/override-budget"), CBM_STORE_OK);
+    int64_t hub = ov_node(st, p, "Function", "hub", "override_budget.hub", "src/hub.py");
+    int64_t base = ov_node(st, p, "Method", "run", "override_budget.Base.run", "src/hub.py");
+    ASSERT_TRUE(ov_edge(st, p, hub, base, "CALLS"));
+    enum { IMPLEMENTATIONS = 60 };
+    for (int i = 0; i < IMPLEMENTATIONS; i++) {
+        char qn[160];
+        snprintf(qn, sizeof(qn),
+                 "override_budget.implementations.with.a.rather.long.package.path.Impl%02d.run", i);
+        int64_t impl = ov_node(st, p, "Method", "run", qn, "src/impls.py");
+        ASSERT_TRUE(ov_edge(st, p, impl, base, "OVERRIDE"));
+    }
+    const char *formats[] = {"json", "tree"};
+    for (size_t f = 0; f < sizeof(formats) / sizeof(formats[0]); f++) {
+        char args[320];
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"override-budget\",\"function_name\":\"hub\","
+                 "\"direction\":\"outbound\",\"depth\":1,\"include_overrides\":true,"
+                 "\"max_output_tokens\":300,\"format\":\"%s\"}",
+                 formats[f]);
+        char *response = cbm_mcp_handle_tool(srv, "trace_path", args);
+        char *inner = extract_text_content(response);
+        free(response);
+        ASSERT_NOT_NULL(inner);
+        ASSERT_NULL(strstr(inner, "Impl00.run"));
+        ASSERT_NULL(strstr(inner, "output_budget_floor_exceeded"));
+        if (strcmp(formats[f], "json") == 0) {
+            yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+            ASSERT_NOT_NULL(doc);
+            yyjson_val *root = yyjson_doc_get_root(doc);
+            ASSERT_NULL(yyjson_obj_get(root, "possible_callees"));
+            ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(root, "possible_callees_omitted")));
+            ASSERT_FALSE(yyjson_get_bool(yyjson_obj_get(root, "has_more")));
+            ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(root, "truncation_reason")),
+                          "output_budget");
+            ASSERT_NOT_NULL(trace_grouped_row_named(yyjson_obj_get(root, "callees"), "run", NULL));
+            yyjson_doc_free(doc);
+        } else {
+            ASSERT_NOT_NULL(strstr(inner, "possible_callees_omitted: true"));
+            ASSERT_NOT_NULL(strstr(inner, "has_more: false"));
+            ASSERT_NOT_NULL(strstr(inner, "override_budget.Base"));
+        }
+        free(inner);
+    }
     cbm_mcp_server_free(srv);
     PASS();
 }
@@ -11245,6 +12027,49 @@ TEST(tool_get_architecture_behavior_evidence_cache_isolation) {
     PASS();
 }
 
+/* A path that is not valid UTF-8 (a directory named in Latin-1) reaches the
+ * projection through file_path and qualified_name. system_structure must still
+ * return the projection, not a "ready" reply without a result. */
+TEST(tool_get_architecture_system_structure_non_utf8_path) {
+    char cache[CBM_SZ_1K];
+    snprintf(cache, sizeof(cache), "%s/cbm-arch-utf8-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(cache));
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+
+    const char *project = "arch-utf8";
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(project);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, cache), CBM_STORE_OK);
+    cbm_node_t entry = {.project = project,
+                        .label = "Function",
+                        .name = "main",
+                        .qualified_name = "arch-utf8.src.caf\xE9.main.main",
+                        .file_path = "src/caf\xE9/main.c",
+                        .start_line = 1,
+                        .end_line = 3,
+                        .properties_json = "{\"is_entry_point\":true}"};
+    ASSERT_GT(cbm_store_upsert_node(store, &entry), 0);
+
+    char args[256];
+    snprintf(args, sizeof(args), "{\"project\":\"%s\",\"aspects\":[\"system_structure\"]}",
+             project);
+    char *text = architecture_wait_for_result(srv, args);
+    ASSERT_NOT_NULL(text);
+    ASSERT_TRUE(response_contains_json_fragment(text, "\"status\":\"ready\""));
+    ASSERT_NOT_NULL(strstr(text, "\"result\""));
+    ASSERT_NOT_NULL(strstr(text, "src/caf\xEF\xBF\xBD/main.c"));
+    free(text);
+    cbm_mcp_server_free(srv);
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    ASSERT_EQ(th_rmtree(cache), 0);
+    PASS();
+}
+
 /* Regression for #281: handle_get_architecture must actually call
  * cbm_store_get_architecture and surface its sections. Before the fix
  * only label/edge histograms were emitted regardless of which aspects
@@ -12288,6 +13113,24 @@ TEST(search_code_multi_word) {
     /* Should find at least one result (not zero) */
     ASSERT_TRUE(strstr(resp, "HandleRequest") != NULL);
     /* Should NOT contain an error about "not found" */
+    ASSERT_TRUE(strstr(resp, "\"isError\":true") == NULL);
+    free(resp);
+
+    cleanup_snippet_dir(tmp);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+TEST(search_code_tab_separated_words) {
+    char tmp[512];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+
+    char *resp = cbm_mcp_handle_tool(
+        srv, "search_code",
+        "{\"pattern\":\"HandleRequest\\t\\terror\",\"project\":\"test-project\"}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_TRUE(strstr(resp, "HandleRequest") != NULL);
     ASSERT_TRUE(strstr(resp, "\"isError\":true") == NULL);
     free(resp);
 
@@ -15262,6 +16105,62 @@ TEST(search_code_ampersand_accepted_issue272) {
     cleanup_snippet_dir(tmp);
     cbm_mcp_server_free(srv);
     PASS();
+}
+
+/* issue #3151: index_repository accepts a root such as /tmp/repo$cash, but
+ * search_code ran the shell-metacharacter check on the stored root and refused
+ * every search of that project with "path or file_pattern contains invalid
+ * characters", even with neither argument passed. On POSIX the root never
+ * reaches a shell (in-process scan for an indexed project, find/sort/grep argv
+ * for the unscoped fallback), so both scans must find the match. */
+TEST(search_code_root_path_with_dollar_issue3151) {
+#ifdef _WIN32
+    SKIP_PLATFORM("POSIX scans pass the project root as argv, never through a shell");
+#else
+    char tmp[CBM_SZ_512];
+    snprintf(tmp, sizeof(tmp), "%s/cbm-search-repo$cash-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char source_path[CBM_SZ_1K];
+    snprintf(source_path, sizeof(source_path), "%s/main.c", tmp);
+    ASSERT_EQ(th_write_file(source_path, "int DOLLAR_ROOT_NEEDLE = 1;\n"), 0);
+
+    /* "unscoped" has no File node, so search_code takes the find/grep
+     * fallback; "scoped" has one and is scanned in process. */
+    static const char *const projects[] = {"dollar-unscoped", "dollar-scoped"};
+    bool found[2] = {false, false};
+    for (int i = 0; i < 2; i++) {
+        cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+        ASSERT_NOT_NULL(srv);
+        cbm_store_t *store = cbm_mcp_server_store(srv);
+        ASSERT_NOT_NULL(store);
+        cbm_mcp_server_set_project(srv, projects[i]);
+        ASSERT_EQ(cbm_store_upsert_project(store, projects[i], tmp), CBM_STORE_OK);
+        if (i == 1) {
+            cbm_node_t file = {.project = projects[i],
+                               .label = "File",
+                               .name = "main.c",
+                               .qualified_name = "dollar-scoped.main.c",
+                               .file_path = "main.c"};
+            ASSERT_GT(cbm_store_upsert_node(store, &file), 0);
+        }
+        char req[256];
+        snprintf(req, sizeof(req),
+                 "{\"pattern\":\"DOLLAR_ROOT_NEEDLE\",\"project\":\"%s\",\"format\":\"json\"}",
+                 projects[i]);
+        char *response = cbm_mcp_handle_tool(srv, "search_code", req);
+        char *inner = extract_text_content(response);
+        found[i] = response && !strstr(response, "\"isError\":true") && inner &&
+                   !strstr(inner, "invalid characters") && strstr(inner, "main.c");
+        free(inner);
+        free(response);
+        cbm_mcp_server_free(srv);
+    }
+    cbm_unlink(source_path);
+    cbm_rmdir(tmp);
+    ASSERT_TRUE(found[0]);
+    ASSERT_TRUE(found[1]);
+    PASS();
+#endif
 }
 
 TEST(tool_detect_changes_no_project) {
@@ -19903,7 +20802,8 @@ static bool dc_walk_fixture_open(dc_walk_fixture_t *fx) {
     }
     /* Same git invocation rules as the #1363 fixture above. */
     char cmd[1200];
-    const char *steps[] = {"init -q", "add -A", "commit -q -m init"};
+    const char *steps[] = {"init -q", "config diff.mnemonicPrefix true", "add -A",
+                           "commit -q -m init"};
     for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
         snprintf(cmd, sizeof(cmd),
                  "git -C \"%s\" -c user.name=t -c user.email=t@t.io -c init.defaultBranch=main "
@@ -27489,6 +28389,30 @@ TEST(search_code_rejects_quote_in_file_pattern) {
     PASS();
 }
 
+TEST(search_code_rejects_newline_in_root_path_issue3151) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    cbm_mcp_server_set_project(srv, "bad-root-proj");
+    ASSERT_EQ(cbm_store_upsert_project(store, "bad-root-proj", "/tmp/bad\nroot"), CBM_STORE_OK);
+
+    char *response = cbm_mcp_handle_tool(
+        srv, "search_code",
+        "{\"project\":\"bad-root-proj\",\"pattern\":\"needle\",\"format\":\"json\"}");
+    ASSERT_NOT_NULL(response);
+    ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
+    char *inner = extract_text_content(response);
+    free(response);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(
+        strstr(inner, "project root_path contains characters search_code cannot pass to the scan "
+                      "command"));
+    free(inner);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 TEST(tool_check_index_coverage_parse_gap_precedes_unresolved_calls) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     ASSERT_NOT_NULL(srv);
@@ -28140,9 +29064,12 @@ SUITE(mcp) {
     RUN_TEST(mcp_tool_annotations_only_mutators_are_writable_issue2118);
     RUN_TEST(mcp_index_repository_declares_name_override_issue571);
     RUN_TEST(mcp_tools_array_schemas_have_items);
+    RUN_TEST(mcp_search_graph_pattern_descriptions_issue2050);
     RUN_TEST(mcp_ingest_traces_items_disallow_additional_properties_issue731);
     RUN_TEST(mcp_get_architecture_aspects_schema_enum_pr560);
     RUN_TEST(mcp_get_architecture_behavior_evidence_schema);
+    RUN_TEST(mcp_get_architecture_expected_generation_is_described_as_optional_issue3133);
+    RUN_TEST(mcp_check_index_coverage_description_names_required_inputs_issue3130);
     RUN_TEST(mcp_text_result);
     RUN_TEST(mcp_text_result_omits_structured_content_for_plain_text);
     RUN_TEST(mcp_text_result_reversibly_encodes_invalid_utf8_as_standard_json);
@@ -28224,6 +29151,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_totals_respect_test_filter_tests_root_subtree_issue1294);
     RUN_TEST(tool_get_architecture_cycles_detects_scc);
     RUN_TEST(tool_get_code_snippet_clips_whole_file_node);
+    RUN_TEST(tool_get_code_snippet_pages_markdown_section_body);
     RUN_TEST(tool_get_code_snippet_omits_over_budget_whole_line);
     RUN_TEST(tool_get_code_snippet_pages_outline_rows_to_exact_budget);
     RUN_TEST(tool_search_graph_includes_node_properties);
@@ -28243,6 +29171,7 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_bm25_post_window_filters_rank_every_candidate);
     RUN_TEST(tool_search_graph_bm25_empty_window_ranks_every_candidate);
     RUN_TEST(tool_search_graph_bm25_ranks_exact_name_first);
+    RUN_TEST(tool_search_graph_empty_semantic_query_is_ignored);
     RUN_TEST(tool_search_graph_rejects_bm25_and_semantic_query_together);
     RUN_TEST(tool_search_graph_semantic_ceiling_never_emits_unusable_continuation);
     RUN_TEST(tool_search_graph_semantic_pagination_is_lossless_and_independent);
@@ -28257,6 +29186,8 @@ SUITE(mcp) {
     RUN_TEST(tool_query_graph_prefix_directory_is_lossless_and_json_stays_direct);
     RUN_TEST(tool_query_graph_prefix_directory_recovers_rows_beyond_raw_estimate);
     RUN_TEST(tool_list_projects_tree_uses_one_stable_header_and_keeps_json_direct);
+    RUN_TEST(tool_list_projects_scan_stops_at_request_cancellation_issue2796);
+    RUN_TEST(tool_project_name_miss_scan_stops_at_request_cancellation_issue2796);
     RUN_TEST(tool_project_discovery_agrees_across_store_switches_issue1115);
     RUN_TEST(tool_list_projects_preserves_root_beyond_one_kib);
     RUN_TEST(tool_index_status_no_project);
@@ -28298,6 +29229,14 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_call_path_ambiguous);
     RUN_TEST(tool_trace_path_definition_beats_c_macro_c1);
     RUN_TEST(tool_trace_union_records_min_hop_across_seeds);
+    RUN_TEST(tool_trace_path_possible_callees_stay_apart_from_calls);
+    RUN_TEST(tool_trace_path_possible_callees_follow_the_hierarchy);
+    RUN_TEST(tool_trace_path_possible_callees_filter_tests_and_non_callables);
+    RUN_TEST(tool_trace_path_possible_callees_render_as_tree_table);
+    RUN_TEST(tool_trace_path_possible_callees_follow_the_page);
+    RUN_TEST(tool_trace_path_possible_callees_yield_first_under_budget);
+    RUN_TEST(tool_trace_path_possible_callees_only_for_dispatching_calls);
+    RUN_TEST(tool_trace_path_include_overrides_keeps_cursor_identity);
     RUN_TEST(tool_trace_pagination_exactly_once);
     RUN_TEST(tool_trace_paging_filters_before_window_and_hashes_effective_args);
     RUN_TEST(tool_trace_budget_never_slices_identifiers);
@@ -28325,6 +29264,7 @@ SUITE(mcp) {
     RUN_TEST(tool_get_architecture_empty);
     RUN_TEST(tool_get_architecture_behavior_evidence_validation);
     RUN_TEST(tool_get_architecture_behavior_evidence_cache_isolation);
+    RUN_TEST(tool_get_architecture_system_structure_non_utf8_path);
     RUN_TEST(tool_get_architecture_emits_populated_sections);
     RUN_TEST(tool_get_architecture_overview_compact_subset_pr560);
     RUN_TEST(tool_get_architecture_rejects_unknown_aspect_pr560);
@@ -28348,6 +29288,7 @@ SUITE(mcp) {
     RUN_TEST(tool_search_code_no_project);
     RUN_TEST(search_code_early_errors_release_path_filter_regex);
     RUN_TEST(search_code_multi_word);
+    RUN_TEST(search_code_tab_separated_words);
     RUN_TEST(search_code_full_preserves_utf8_source);
     RUN_TEST(search_code_raw_match_preserves_utf8_content);
     RUN_TEST(search_code_context_preserves_utf8_context);
@@ -28379,22 +29320,15 @@ SUITE(mcp) {
     RUN_TEST(search_graph_oversized_name_pattern_is_tool_error);
     RUN_TEST(search_code_file_pattern_prefilter_boundaries);
     RUN_TEST(search_code_windows_scope_prefilter_removes_pipeline_filter);
-    RUN_TEST(search_code_cancel_cleans_supervised_scan);
     RUN_TEST(search_code_unscoped_argv_scans_metachar_filenames_issue2634);
     RUN_TEST(search_code_unscoped_argv_no_match_is_success_issue2634);
     RUN_TEST(search_code_unscoped_argv_honours_file_pattern_issue2634);
     RUN_TEST(server_handle_logs_timeout_without_query);
     RUN_TEST(search_code_output_limit_fails_closed_and_cleans_scan);
-    RUN_TEST(search_code_scan_deadline_fails_closed_and_resets);
-    RUN_TEST(search_code_scan_deadline_override_is_per_server);
     RUN_TEST(search_code_scan_setup_failures_respect_cause_precedence);
-    RUN_TEST(search_code_scan_live_child_deadline_is_bounded_and_fails_closed);
     RUN_TEST(search_code_scan_in_process_writes_grep_records);
     RUN_TEST(search_code_scan_in_process_binary_and_crlf);
     RUN_TEST(search_code_scan_in_process_limits_and_failures);
-    RUN_TEST(search_code_scan_cancellation_precedes_zero_deadline);
-    RUN_TEST(search_code_scan_deadline_precedes_output_limit);
-    RUN_TEST(search_code_scan_hook_rejection_is_contained_and_cleans_up);
     RUN_TEST(search_code_scratch_creation_error_releases_path_filter);
     RUN_TEST(search_code_scoped_exit_one_is_not_no_match);
     RUN_TEST(search_code_no_match_is_empty_for_direct_and_scoped_routes);
@@ -28404,6 +29338,7 @@ SUITE(mcp) {
     RUN_TEST(search_code_literal_pipe_warns_issue282);
     RUN_TEST(search_code_reports_phase_timings_only_in_debug_mode);
     RUN_TEST(search_code_ampersand_accepted_issue272);
+    RUN_TEST(search_code_root_path_with_dollar_issue3151);
     RUN_TEST(tool_detect_changes_no_project);
     RUN_TEST(tool_manage_adr_no_project);
     RUN_TEST(tool_manage_adr_get_with_existing_adr);
@@ -28430,22 +29365,8 @@ SUITE(mcp) {
     RUN_TEST(tool_index_repository_unknown_project_name_still_requires_repo_path);
     RUN_TEST(tool_index_repository_dot_uses_absolute_project_key_and_preserves_adr);
     RUN_TEST(index_repository_relative_path_uses_explicit_session_root);
-    RUN_TEST(index_repository_supervisor_uses_canonical_session_path);
-    RUN_TEST(index_repository_cli_name_override_issue823);
     RUN_TEST(index_repository_over_budget_reports_named_reason);
-    RUN_TEST(index_supervisor_unsafe_clean_is_never_fallback_or_recovery);
-    RUN_TEST(index_supervisor_gate_requires_marked_host_issue845);
-    RUN_TEST(index_supervisor_start_failure_is_fail_closed_in_real_host);
-    RUN_TEST(index_supervisor_clean_exit_without_response_response_issue1300);
-    RUN_TEST(index_worker_resource_limit_is_trusted_structured_and_not_retried);
-    RUN_TEST(index_worker_limit_never_reported_after_its_own_publication);
-    RUN_TEST(index_worker_resource_response_reports_preservation_for_the_request);
-    RUN_TEST(index_bg_paths_route_through_supervisor_issue832);
     RUN_TEST(sequential_service_edge_props_are_valid_json_issue898);
-    RUN_TEST(index_second_inprocess_run_survives_issue773);
-    RUN_TEST(index_recovery_parallel_quarantines_crasher);
-    RUN_TEST(index_recovery_quarantines_exit_nonzero);
-    RUN_TEST(index_recovery_systemic_exit_nonzero_gives_up);
     RUN_TEST(tool_manage_adr_not_found_rich_error);
     RUN_TEST(tool_manage_adr_get_accepts_abs_path);
     RUN_TEST(tool_manage_adr_get_accepts_symlink_path);
@@ -28506,11 +29427,6 @@ SUITE(mcp) {
     RUN_TEST(parse_file_uri_null_out_path);
     RUN_TEST(parse_file_uri_zero_size);
 
-    /* Poll/getline FILE* buffering fix */
-#ifndef _WIN32
-    RUN_TEST(mcp_server_run_rapid_messages);
-#endif
-
     /* Snippet resolution (port of snippet_test.go) */
     RUN_TEST(snippet_exact_qn);
     RUN_TEST(snippet_doc_candidates_both_directions);
@@ -28538,7 +29454,6 @@ SUITE(mcp) {
     /* auto_watch gate (distilled from PR #625) */
     RUN_TEST(mcp_auto_watch_default_registers_watcher_on_connect);
     RUN_TEST(mcp_auto_watch_false_skips_watcher_on_connect);
-    RUN_TEST(mcp_auto_watch_false_skips_supervised_autoindex_issue853);
     RUN_TEST(autoindex_skip_reports_numeric_limit_issue1466);
     RUN_TEST(autoindex_limit_guards_non_git_root_issue713);
     RUN_TEST(autoindex_limit_admits_non_git_root_under_limit_issue713);
@@ -28560,10 +29475,42 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_limit_above_ceiling_is_capped);
     RUN_TEST(tool_trace_cursor_truncated_after_leg_is_rejected);
     RUN_TEST(search_code_rejects_quote_in_file_pattern);
+    RUN_TEST(search_code_rejects_newline_in_root_path_issue3151);
 
     /* search_code: every match resolves inside the project root */
     RUN_TEST(search_code_matches_stay_inside_project_root);
     RUN_TEST(search_code_drops_walker_hits_that_resolve_outside_root);
+}
+
+/* Subprocess, fork, supervisor, recovery, and deadline-sensitive MCP tests.
+ * Kept separate from the ~400 pure in-process tests in SUITE(mcp) so `mcp`
+ * runs in the full parallel wave while these run in the quiet serial tail. */
+SUITE(mcp_supervisor) {
+    RUN_TEST(index_repository_cli_name_override_issue823);
+    RUN_TEST(search_code_cancel_cleans_supervised_scan);
+    RUN_TEST(search_code_scan_deadline_fails_closed_and_resets);
+    RUN_TEST(search_code_scan_deadline_override_is_per_server);
+    RUN_TEST(search_code_scan_live_child_deadline_is_bounded_and_fails_closed);
+    RUN_TEST(search_code_scan_cancellation_precedes_zero_deadline);
+    RUN_TEST(search_code_scan_deadline_precedes_output_limit);
+    RUN_TEST(search_code_scan_hook_rejection_is_contained_and_cleans_up);
+    RUN_TEST(index_repository_supervisor_uses_canonical_session_path);
+    RUN_TEST(index_supervisor_unsafe_clean_is_never_fallback_or_recovery);
+    RUN_TEST(index_supervisor_gate_requires_marked_host_issue845);
+    RUN_TEST(index_supervisor_start_failure_is_fail_closed_in_real_host);
+    RUN_TEST(index_supervisor_clean_exit_without_response_response_issue1300);
+    RUN_TEST(index_worker_resource_limit_is_trusted_structured_and_not_retried);
+    RUN_TEST(index_worker_limit_never_reported_after_its_own_publication);
+    RUN_TEST(index_worker_resource_response_reports_preservation_for_the_request);
+    RUN_TEST(index_bg_paths_route_through_supervisor_issue832);
+    RUN_TEST(index_second_inprocess_run_survives_issue773);
+    RUN_TEST(index_recovery_parallel_quarantines_crasher);
+    RUN_TEST(index_recovery_quarantines_exit_nonzero);
+    RUN_TEST(index_recovery_systemic_exit_nonzero_gives_up);
+    RUN_TEST(mcp_auto_watch_false_skips_supervised_autoindex_issue853);
+#ifndef _WIN32
+    RUN_TEST(mcp_server_run_rapid_messages);
+#endif
 }
 
 /* Kept separate so daemon-coordination regressions can be iterated without

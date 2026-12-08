@@ -11,7 +11,7 @@ int tf_deselected_count = 0;
 
 #include "test_framework.h"
 #include "test_helpers.h"
-#include "test_daemon_runtime_contract.h"
+#include "test_image_probe.h"
 #include "foundation/compat.h"         /* cbm_setenv — #845 supervisor kill switch */
 #include "foundation/compat_fs.h"      /* cbm_fopen — worker response file */
 #include "foundation/constants.h"      /* CBM_SZ_4K — forced stderr buffer */
@@ -44,12 +44,10 @@ int tf_deselected_count = 0;
 #include <windows.h>
 #include "foundation/win_utf8.h" /* cbm_module_path_utf8 — the runner's own image */
 #else
+#include <fcntl.h>    /* open: the process-tree probe's handshake FIFOs */
+#include <limits.h>   /* INT_MAX: a handed-down descriptor */
 #include <sys/wait.h> /* waitpid: the process-tree probe root */
 #include <unistd.h>
-#ifdef __APPLE__
-#include <fcntl.h>
-#include <sys/mman.h>
-#endif
 #ifdef CBM_TEST_COVERAGE
 #include <dlfcn.h>    /* the libc functions behind the profile-keeping ones */
 #include <fcntl.h>    /* the marker of a forked child */
@@ -92,110 +90,6 @@ static int tf_maybe_run_windows_memory_limit_probe(int argc, char **argv) {
     return -1;
 }
 
-#ifdef _WIN32
-static bool tf_invoked_as_windows_git_module(void) {
-    /* CreateProcessW authenticates the executable with lpApplicationName, but
-     * the child CRT derives argv[0] from the separately supplied command line.
-     * Inspect the actual loaded module so the copied git.exe probe cannot fall
-     * through into the ordinary test runner when argv[0] is merely "git". */
-    wchar_t image[32768];
-    DWORD image_length = GetModuleFileNameW(NULL, image, (DWORD)(sizeof(image) / sizeof(image[0])));
-    if (image_length == 0 || image_length >= (DWORD)(sizeof(image) / sizeof(image[0]))) {
-        return false;
-    }
-    const wchar_t *base = image;
-    for (const wchar_t *cursor = image; *cursor; cursor++) {
-        if (*cursor == L'/' || *cursor == L'\\') {
-            base = cursor + 1;
-        }
-    }
-    return CompareStringOrdinal(base, -1, L"git.exe", -1, TRUE) == CSTR_EQUAL;
-}
-#endif
-
-static bool tf_invoked_as_blocking_git(const char *argv0) {
-    if (!getenv(TF_BLOCKING_GIT_MARKER_ENV)) {
-        return false;
-    }
-#ifdef _WIN32
-    (void)argv0;
-    return tf_invoked_as_windows_git_module();
-#else
-    if (!argv0 || !argv0[0]) {
-        return false;
-    }
-    const char *base = argv0;
-    for (const char *cursor = argv0; *cursor; cursor++) {
-        if (*cursor == '/' || *cursor == '\\') {
-            base = cursor + 1;
-        }
-    }
-    return strcmp(base, "git") == 0 || strcmp(base, "git.exe") == 0 || strcmp(base, "GIT.EXE") == 0;
-#endif
-}
-
-#ifdef _WIN32
-static BOOL WINAPI tf_blocking_git_control_handler(DWORD event) {
-    return event == CTRL_C_EVENT || event == CTRL_BREAK_EVENT;
-}
-#endif
-
-static int tf_maybe_run_blocking_git_probe(int argc, char **argv) {
-    (void)argc;
-#ifdef _WIN32
-    bool windows_git_module = tf_invoked_as_windows_git_module();
-    if (windows_git_module && !getenv(TF_BLOCKING_GIT_MARKER_ENV)) {
-        (void)puts("TF_BLOCKING_GIT_DIAGNOSTIC marker_environment_missing");
-        (void)fflush(stdout);
-        return 32;
-    }
-#endif
-    if (!argv || !tf_invoked_as_blocking_git(argv[0])) {
-        return -1;
-    }
-    const char *marker_path = getenv(TF_BLOCKING_GIT_MARKER_ENV);
-    errno = 0;
-#ifdef _WIN32
-    SetLastError(ERROR_SUCCESS);
-#endif
-    FILE *marker = cbm_fopen(marker_path, "wbx");
-    if (!marker) {
-        /* The first invocation already owns the blocking role. detect_changes
-         * runs two more git commands after it terminates; those must not block. */
-#ifdef _WIN32
-        int marker_errno = errno;
-        DWORD marker_error = GetLastError();
-        bool marker_exists = cbm_file_exists(marker_path);
-        (void)printf("TF_BLOCKING_GIT_DIAGNOSTIC marker_open_failed errno=%d win_error=%lu "
-                     "exists=%d\n",
-                     marker_errno, (unsigned long)marker_error, marker_exists ? 1 : 0);
-        (void)fflush(stdout);
-        return marker_exists ? 0 : 30;
-#else
-        return cbm_file_exists(marker_path) ? 0 : 30;
-#endif
-    }
-#ifdef _WIN32
-    unsigned long long process_id = (unsigned long long)GetCurrentProcessId();
-#else
-    unsigned long long process_id = (unsigned long long)getpid();
-#endif
-    bool published =
-        fprintf(marker, "%llu\n", process_id) > 0 && fflush(marker) == 0 && fclose(marker) == 0;
-    if (!published) {
-        return 31;
-    }
-#ifdef _WIN32
-    (void)SetConsoleCtrlHandler(tf_blocking_git_control_handler, TRUE);
-#else
-    (void)signal(SIGTERM, SIG_IGN);
-    (void)signal(SIGINT, SIG_IGN);
-#endif
-    for (;;) {
-        cbm_usleep(100000);
-    }
-}
-
 /* Test handlers that exercise the production index_repository flow must never
  * inherit the user's real cache. Individual tests may temporarily override
  * this sentinel and restore it; atexit removes anything left behind by an
@@ -212,14 +106,12 @@ static void tf_cleanup_cache_sentinel(void) {
     }
 }
 
-/* Client home overrides the CLI honours BEFORE $HOME, so redirecting HOME alone
- * does not isolate them: cbm_codex_config_dir() and its siblings return the
- * ambient path and the suite resolves against the developer's real config —
- * reading its state and writing to it. Same inventory the shell fixtures are
- * already required to neutralize (tests/test_smoke_fixture_contract.sh), kept
- * in one place so a new client cannot be isolated in the smoke scripts and
- * forgotten here. A test that exercises one of these sets it after setup. */
+/* These paths take precedence over HOME and can escape the private fixture.
+ * A test that exercises an override sets it after setup. */
 static const char *const tf_client_home_overrides[] = {
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
     "CLAUDE_CONFIG_DIR",
     "CODEX_HOME",
     "KIRO_HOME",
@@ -655,129 +547,12 @@ static int tf_maybe_run_version_cohort_crash_holder(int argc, char **argv) {
 #endif
 }
 
-static int tf_maybe_run_runtime_image_holder(int argc, char **argv) {
-#ifdef _WIN32
-    if (argc != 3 || strcmp(argv[1], "__cbm_runtime_image_holder") != 0) {
-        return -1;
-    }
-    HANDLE ready = OpenEventA(EVENT_MODIFY_STATE, FALSE, argv[2]);
-    bool announced = ready && SetEvent(ready) != 0;
-    if (ready) {
-        (void)CloseHandle(ready);
-    }
-    if (!announced) {
-        return 24;
-    }
-    Sleep(INFINITE);
-    return 25;
-#else
-    /* POSIX copied-image holder: block reading stdin until the parent closes
-     * the release pipe, exactly like the cat(1) donor this replaced. A system
-     * utility cannot serve as the copied image — a multi-call coreutils
-     * binary (uutils cat) refuses to execute under the copied name. */
-    if (argc != 2 || strcmp(argv[1], "__cbm_runtime_image_holder") != 0) {
-        return -1;
-    }
-    char release[16];
-    ssize_t count;
-    do {
-        count = read(STDIN_FILENO, release, sizeof(release));
-    } while (count > 0 || (count < 0 && errno == EINTR));
-    return count == 0 ? 0 : 25;
-#endif
-}
-
-/* Real copied-image HELLO probe used by daemon_runtime. Keeping this in the
- * test runner avoids any production-only test hook: the daemon authenticates
- * and fingerprints an ordinary, separately executed process image. */
-static int tf_maybe_run_runtime_hello_client(int argc, char **argv) {
-    if (argc != 6 || strcmp(argv[1], "__cbm_runtime_hello_client") != 0) {
-        return -1;
-    }
-    cbm_daemon_ipc_endpoint_t *endpoint = cbm_daemon_ipc_endpoint_new(argv[3], argv[2]);
-    cbm_daemon_build_identity_t identity = {
-        .semantic_version = argv[4],
-        .build_fingerprint = argv[5],
-    };
-    cbm_daemon_runtime_connect_result_t result;
-    memset(&result, 0, sizeof(result));
-    cbm_daemon_runtime_client_t *client =
-        endpoint ? cbm_daemon_runtime_client_connect(endpoint, &identity,
-                                                     TF_RUNTIME_IMAGE_EXCHANGE_TIMEOUT_MS, &result)
-                 : NULL;
-    bool accepted = client && result.status == CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED &&
-                    result.hello_status == CBM_DAEMON_HELLO_COMPATIBLE;
-    bool closed =
-        !client || cbm_daemon_runtime_client_close(client, TF_RUNTIME_IMAGE_EXCHANGE_TIMEOUT_MS);
-    cbm_daemon_ipc_endpoint_free(endpoint);
-    if (!accepted) {
-        return 26;
-    }
-    return closed ? 0 : 27;
-}
-
-/* Real copied-image activation probe. The request identity is supplied by the
- * executing copy so the daemon must authenticate that peer image rather than
- * require the active generation's build fingerprint. */
-static int tf_maybe_run_runtime_activation_client(int argc, char **argv) {
-    if (argc != 7 || strcmp(argv[1], "__cbm_runtime_activation_client") != 0) {
-        return -1;
-    }
-    char *action_end = NULL;
-    unsigned long action_value = strtoul(argv[6], &action_end, 10);
-    bool action_valid = action_end != argv[6] && *action_end == '\0' &&
-                        action_value >= (unsigned long)CBM_DAEMON_RUNTIME_ACTIVATION_INSTALL &&
-                        action_value <= (unsigned long)CBM_DAEMON_RUNTIME_ACTIVATION_UNINSTALL;
-    cbm_daemon_ipc_endpoint_t *endpoint =
-        action_valid ? cbm_daemon_ipc_endpoint_new(argv[3], argv[2]) : NULL;
-    cbm_daemon_build_identity_t identity = {
-        .semantic_version = argv[4],
-        .build_fingerprint = argv[5],
-    };
-    cbm_daemon_runtime_activation_result_t result;
-    memset(&result, 0, sizeof(result));
-    bool exchanged =
-        endpoint && cbm_daemon_runtime_request_activation_shutdown(
-                        endpoint, &identity, (cbm_daemon_runtime_activation_action_t)action_value,
-                        TF_RUNTIME_IMAGE_EXCHANGE_TIMEOUT_MS, &result);
-    cbm_daemon_ipc_endpoint_free(endpoint);
-    return exchanged && result.accepted ? 0 : 29;
-}
-
-/* macOS adversarial HELLO probe: execute this mode from a foreign process
- * image while mapping the genuine runner RX. The daemon must authenticate the
- * main image, not merely find its own vnode in an arbitrary executable map. */
-static int tf_maybe_run_runtime_mapped_hello_client(int argc, char **argv) {
-#ifdef __APPLE__
-    if (argc != 7 || strcmp(argv[1], "__cbm_runtime_mapped_hello_client") != 0) {
-        return -1;
-    }
-    int image_fd = open(argv[2], O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
-    void *mapping =
-        image_fd >= 0 ? mmap(NULL, 1, PROT_READ | PROT_EXEC, MAP_PRIVATE, image_fd, 0) : MAP_FAILED;
-    bool mapped = mapping != MAP_FAILED;
-    if (image_fd >= 0 && close(image_fd) != 0) {
-        mapped = false;
-    }
-    if (!mapped) {
-        if (mapping != MAP_FAILED) {
-            (void)munmap(mapping, 1);
-        }
-        return 28;
-    }
-
-    char *hello_argv[] = {argv[0], "__cbm_runtime_hello_client", argv[3], argv[4], argv[5],
-                          argv[6]};
-    int result = tf_maybe_run_runtime_hello_client(6, hello_argv);
-    if (munmap(mapping, 1) != 0) {
-        return 28;
-    }
-    return result >= 0 ? result : 28;
-#else
-    (void)argc;
-    (void)argv;
-    return -1;
-#endif
+/* The image probe's roles (tests/image_probe_roles.c, tests/test_image_probe.h).
+ * The runner itself dispatches only the image holder through here; tf_roles
+ * names the probe's other literals under TF_PHASE_PROBE so the test-impact
+ * engine still maps a change those roles reach to the tests that start them. */
+static int tf_role_image_probe(int argc, char **argv) {
+    return tf_image_probe_dispatch(argc, argv);
 }
 
 static int tf_maybe_run_mcp_idxfailclosed_probe(int argc, char **argv) {
@@ -1718,6 +1493,7 @@ extern void suite_workspace(void);
 extern void suite_platform(void);
 extern void suite_diagnostics(void);
 extern void suite_complexity(void);
+extern void suite_complexity_b(void);
 extern void suite_subprocess(void);
 extern void suite_private_file_lock(void);
 extern void suite_lock_registry(void);
@@ -1742,6 +1518,8 @@ extern void suite_test_impact_profiles(void);
 extern void suite_test_impact_changes(void);
 extern void suite_test_impact_origins(void);
 extern void suite_test_impact_git(void);
+extern void suite_test_impact_git_b(void);
+extern void suite_test_impact_git_c(void);
 extern void suite_test_impact_tree(void);
 extern void suite_test_impact_tree_read(void);
 extern void suite_test_impact_inventory(void);
@@ -1754,6 +1532,7 @@ extern void suite_test_impact_runner_filter(void);
 extern void suite_store_search(void);
 extern void suite_cypher(void);
 extern void suite_mcp(void);
+extern void suite_mcp_supervisor(void);
 extern void suite_mcp_mutation_guard(void);
 extern void suite_index_supervisor(void);
 extern void suite_daemon(void);
@@ -1784,17 +1563,26 @@ extern void suite_discover(void);
 extern void suite_graph_buffer(void);
 extern void suite_registry(void);
 extern void suite_pipeline(void);
+extern void suite_pipeline_d(void);
+extern void suite_pipeline_b(void);
+extern void suite_pipeline_c(void);
 extern void suite_pipeline_objectscript_timeout(void);
 extern void suite_pipeline_conventions(void);
 extern void suite_pipeline_frozen(void);
 extern void suite_importance(void);
 extern void suite_pipeline_semantic_manifest_repro(void);
+extern void suite_pipeline_semantic_manifest_repro_b(void);
 extern void suite_cross_repo(void);
 extern void suite_index_resilience(void);
 extern void suite_index_format(void);
 extern void suite_fqn(void);
 extern void suite_route_canon(void);
 extern void suite_path_alias(void);
+extern void suite_site_bind(void);
+extern void suite_site_bind_dart(void);
+extern void suite_scope_facts(void);
+extern void suite_include_path(void);
+extern void suite_scope_closure(void);
 extern void suite_svn_state(void);
 extern void suite_watcher(void);
 extern void suite_lz4(void);
@@ -1803,7 +1591,10 @@ extern void suite_artifact(void);
 extern void suite_sqlite_writer(void);
 extern void suite_go_lsp(void);
 extern void suite_c_lsp(void);
+extern void suite_c_lsp_b(void);
 extern void suite_php_lsp(void);
+extern void suite_member_walk(void);
+extern void suite_php_member_walk(void);
 extern void suite_cs_lsp(void);
 extern void suite_cs_lsp_bench(void);
 extern void suite_perl_lsp(void);
@@ -1818,6 +1609,8 @@ extern void suite_ts_lsp(void);
 extern void suite_java_lsp(void);
 extern void suite_java_lsp_coverage(void);
 extern void suite_java_typed_calls(void);
+extern void suite_java_type_scope(void);
+extern void suite_java_type_scope_b(void);
 extern void suite_kotlin_lsp(void);
 extern void suite_kotlin_typed_calls(void);
 extern void suite_rust_lsp(void);
@@ -1830,6 +1623,9 @@ extern void suite_traces(void);
 extern void suite_configlink(void);
 extern void suite_doclinks(void);
 extern void suite_doc_mentions(void);
+extern void suite_doc_mentions_e(void);
+extern void suite_doc_mentions_b(void);
+extern void suite_doc_mentions_d(void);
 extern void suite_doc_mentions_cost(void);
 extern void suite_doc_mentions_msbuild(void);
 extern void suite_doc_links_md(void);
@@ -1847,6 +1643,7 @@ extern void suite_diagrams(void);
 extern void suite_openapi(void);
 extern void suite_infrascan(void);
 extern void suite_cli(void);
+extern void suite_cli_b(void);
 extern void suite_runtime_settings(void);
 extern void suite_agent_clients(void);
 extern void suite_agent_profiles(void);
@@ -1858,6 +1655,7 @@ extern void suite_activation_transaction(void);
 extern void suite_system_info(void);
 extern void suite_worker_pool(void);
 extern void suite_parallel(void);
+extern void suite_type_scope(void);
 extern void suite_call_reference_language_complex_contract(void);
 extern void suite_repro_call_scope_usages(void);
 extern void suite_repro_call_argument_usages(void);
@@ -1898,6 +1696,7 @@ extern void suite_grammar_probe_c(void);
 extern void suite_grammar_probe_d(void);
 extern void suite_grammar_probe_e(void);
 extern void suite_grammar_probe_f(void);
+extern void suite_grammar_probe_f_b(void);
 extern void suite_grammar_probe_g(void);
 extern void suite_incremental(void);
 extern void suite_semantic(void);
@@ -1975,79 +1774,216 @@ static int tf_role_env_isolation(int argc, char **argv) {
     return 0;
 }
 
-/* Process-tree memory probe coverage (test_subprocess.c). The root starts ONE
- * descendant that charges a controlled amount of memory, so a tree total can
- * be checked against an allocation only a descendant holds. The descendant
- * publishes its pid by an atomic rename once every page is touched, then
- * blocks until it is killed. The root exits when its descendant dies, so a
- * failed setup ends the tree instead of leaving the test waiting. */
-static int tf_rss_tree_hold(const char *ready_path, const char *mib_text) {
+/* Process-tree memory probe coverage (test_subprocess.c). The test creates
+ * two pipes, "up" (tree -> test) and "down" (test -> tree), and starts the
+ * root with their names. The root connects both FIRST -- the test is blocked
+ * until it has -- then starts ONE descendant that inherits the connected ends
+ * and drops its own copies, so the descendant alone holds the tree's side.
+ * The descendant and the test then move in lock step, each blocked in a pipe
+ * read until the other side writes:
+ *
+ *   descendant: 'I' up    started, nothing allocated   (test: idle sample)
+ *   test:       'L' down  allocate the load
+ *   descendant: 'R' up    every page of the load is touched (test: loaded sample)
+ *   test:       closes    the descendant frees the load and exits, then the root
+ *
+ * A read whose writer died returns end-of-file, so a failed descendant ends
+ * the wait on the other side instead of leaving it blocked. */
+#ifdef _WIN32
+typedef HANDLE tf_rss_pipe_t;
+#define TF_RSS_NO_PIPE INVALID_HANDLE_VALUE
+#else
+typedef int tf_rss_pipe_t;
+#define TF_RSS_NO_PIPE (-1)
+#endif
+
+static bool tf_rss_tree_say(tf_rss_pipe_t channel, char byte) {
+#ifdef _WIN32
+    DWORD written = 0;
+    return WriteFile(channel, &byte, 1, &written, NULL) && written == 1;
+#else
+    ssize_t count;
+    do {
+        count = write(channel, &byte, 1);
+    } while (count < 0 && errno == EINTR);
+    return count == 1;
+#endif
+}
+
+/* Blocks until the test writes; false once it closed its end. */
+static bool tf_rss_tree_hear(tf_rss_pipe_t channel, char *byte) {
+#ifdef _WIN32
+    DWORD got = 0;
+    return ReadFile(channel, byte, 1, &got, NULL) && got == 1;
+#else
+    ssize_t count;
+    do {
+        count = read(channel, byte, 1);
+    } while (count < 0 && errno == EINTR);
+    return count == 1;
+#endif
+}
+
+static int tf_rss_tree_hold(tf_rss_pipe_t up, tf_rss_pipe_t down, const char *mib_text) {
     char *end = NULL;
     long mib = strtol(mib_text, &end, 10);
     if (!end || *end != '\0' || mib < 0 || mib > 1024) {
         return 81;
+    }
+    if (!tf_rss_tree_say(up, 'I')) {
+        return 83;
+    }
+    char heard = 0;
+    if (!tf_rss_tree_hear(down, &heard)) {
+        return 0; /* released before the load */
+    }
+    if (heard != 'L') {
+        return 84;
     }
     size_t bytes = (size_t)mib * 1024U * 1024U;
     unsigned char *block = bytes > 0 ? malloc(bytes) : NULL;
     if (bytes > 0 && !block) {
         return 82;
     }
-    if (block) {
-        memset(block, 0xA5, bytes);
+    /* One store per 4 KiB reaches every page at every page size in use (4 KiB,
+     * 16 KiB on Apple silicon). volatile keeps the compiler from dropping
+     * stores to memory nothing reads back. */
+    volatile unsigned char *page = block;
+    for (size_t offset = 0; offset < bytes; offset += 4096U) {
+        page[offset] = 0xA5;
     }
-    char staged[1024];
-    int length = snprintf(staged, sizeof(staged), "%s.tmp", ready_path);
-    FILE *ready = length > 0 && (size_t)length < sizeof(staged) ? cbm_fopen(staged, "wb") : NULL;
-    if (!ready) {
-        return 83;
+    int code = tf_rss_tree_say(up, 'R') ? 0 : 83;
+    if (code == 0) {
+        (void)tf_rss_tree_hear(down, &heard); /* hold the load until released */
     }
-#ifdef _WIN32
-    (void)fprintf(ready, "%lu\n", (unsigned long)GetCurrentProcessId());
-#else
-    (void)fprintf(ready, "%ld\n", (long)getpid());
-#endif
-    if (fclose(ready) != 0 || rename(staged, ready_path) != 0) {
-        return 84;
-    }
-    volatile unsigned char keep = block ? block[bytes - 1] : 0;
-    (void)keep;
-    for (;;) {
-#ifdef _WIN32
-        Sleep(INFINITE);
-#else
-        (void)pause();
-#endif
-    }
+    free(block);
+    return code;
 }
 
+static bool tf_rss_tree_parse_pipe(const char *text, tf_rss_pipe_t *channel) {
+    char *end = NULL;
+    errno = 0;
+    unsigned long long value = strtoull(text, &end, 10);
+    if (!text[0] || !end || *end != '\0' || errno != 0) {
+        return false;
+    }
+#ifdef _WIN32
+    *channel = (HANDLE)(uintptr_t)value;
+#else
+    if (value > (unsigned long long)INT_MAX) {
+        return false;
+    }
+    *channel = (int)value;
+#endif
+    return true;
+}
+
+/* The descendant as its own image (Windows): argv names the inherited ends. */
 static int tf_role_rss_tree_hold(int argc, char **argv) {
-    return argc == 4 ? tf_rss_tree_hold(argv[2], argv[3]) : -1;
-}
-
-static int tf_role_rss_tree_root(int argc, char **argv) {
-    if (argc != 4) {
+    if (argc != 5) {
         return -1;
     }
+    tf_rss_pipe_t up = TF_RSS_NO_PIPE;
+    tf_rss_pipe_t down = TF_RSS_NO_PIPE;
+    if (!tf_rss_tree_parse_pipe(argv[2], &up) || !tf_rss_tree_parse_pipe(argv[3], &down)) {
+        return 80;
+    }
+    return tf_rss_tree_hold(up, down, argv[4]);
+}
+
+static tf_rss_pipe_t tf_rss_tree_connect(const char *name, bool writer) {
 #ifdef _WIN32
+    /* Inheritable: the descendant receives this end through the handle list. */
+    SECURITY_ATTRIBUTES inheritable;
+    ZeroMemory(&inheritable, sizeof(inheritable));
+    inheritable.nLength = sizeof(inheritable);
+    inheritable.bInheritHandle = TRUE;
+    wchar_t *wide = cbm_utf8_to_wide(name);
+    HANDLE channel = wide ? CreateFileW(wide, writer ? GENERIC_WRITE : GENERIC_READ, 0,
+                                        &inheritable, OPEN_EXISTING, 0, NULL)
+                          : INVALID_HANDLE_VALUE;
+    free(wide);
+    return channel;
+#else
+    int channel;
+    do {
+        channel = open(name, writer ? O_WRONLY : O_RDONLY);
+    } while (channel < 0 && errno == EINTR);
+    return channel;
+#endif
+}
+
+static void tf_rss_tree_drop(tf_rss_pipe_t channel) {
+    if (channel == TF_RSS_NO_PIPE) {
+        return;
+    }
+#ifdef _WIN32
+    (void)CloseHandle(channel);
+#else
+    (void)close(channel);
+#endif
+}
+
+#ifdef _WIN32
+/* Start the descendant with exactly the two pipe ends inherited. The child
+ * joins this process's Job Object by default, which is the tree the probe
+ * under test enumerates. */
+static bool tf_rss_tree_start_descendant(HANDLE up, HANDLE down, const char *mib_text,
+                                         PROCESS_INFORMATION *child) {
+    char up_text[32];
+    char down_text[32];
+    (void)snprintf(up_text, sizeof(up_text), "%llu", (unsigned long long)(uintptr_t)up);
+    (void)snprintf(down_text, sizeof(down_text), "%llu", (unsigned long long)(uintptr_t)down);
     char *self = cbm_module_path_utf8();
-    const char *child_argv[] = {self, "__cbm_rss_tree_hold", argv[2], argv[3], NULL};
+    const char *child_argv[] = {self, "__cbm_rss_tree_hold", up_text, down_text, mib_text, NULL};
     char command_line[8192];
     bool built = self && cbm_build_win_cmdline(command_line, sizeof(command_line), child_argv);
     wchar_t *wide_self = built ? cbm_utf8_to_wide(self) : NULL;
     wchar_t *wide_command = built ? cbm_utf8_to_wide(command_line) : NULL;
-    STARTUPINFOW startup;
+    HANDLE inherit[2] = {up, down};
+    SIZE_T attrs_size = 0;
+    (void)InitializeProcThreadAttributeList(NULL, 1, 0, &attrs_size);
+    LPPROC_THREAD_ATTRIBUTE_LIST attrs = (LPPROC_THREAD_ATTRIBUTE_LIST)malloc(attrs_size);
+    bool attrs_init = attrs && InitializeProcThreadAttributeList(attrs, 1, 0, &attrs_size);
+    bool attrs_ready =
+        attrs_init && UpdateProcThreadAttribute(attrs, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                inherit, sizeof(inherit), NULL, NULL);
+    STARTUPINFOEXW startup;
     ZeroMemory(&startup, sizeof(startup));
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION child;
-    ZeroMemory(&child, sizeof(child));
-    /* The child joins this process's Job Object by default, which is the tree
-     * the probe under test enumerates. */
-    BOOL started = wide_self && wide_command &&
-                   CreateProcessW(wide_self, wide_command, NULL, NULL, FALSE, 0, NULL, NULL,
-                                  &startup, &child);
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.lpAttributeList = attrs;
+    ZeroMemory(child, sizeof(*child));
+    BOOL started =
+        wide_self && wide_command && attrs_ready &&
+        CreateProcessW(wide_self, wide_command, NULL, NULL, TRUE, EXTENDED_STARTUPINFO_PRESENT,
+                       NULL, NULL, &startup.StartupInfo, child);
+    if (attrs_init) {
+        DeleteProcThreadAttributeList(attrs);
+    }
+    free(attrs);
     free(wide_self);
     free(wide_command);
     free(self);
+    return started != FALSE;
+}
+#endif
+
+static int tf_role_rss_tree_root(int argc, char **argv) {
+    if (argc != 5) {
+        return -1;
+    }
+    /* Connect before anything else: the test's first blocking step waits for
+     * these two ends, in this order. */
+    tf_rss_pipe_t up = tf_rss_tree_connect(argv[2], true);
+    tf_rss_pipe_t down =
+        up != TF_RSS_NO_PIPE ? tf_rss_tree_connect(argv[3], false) : TF_RSS_NO_PIPE;
+    bool connected = up != TF_RSS_NO_PIPE && down != TF_RSS_NO_PIPE;
+#ifdef _WIN32
+    PROCESS_INFORMATION child;
+    bool started = connected && tf_rss_tree_start_descendant(up, down, argv[4], &child);
+    /* From here the descendant holds the tree's only copies of both ends. */
+    tf_rss_tree_drop(up);
+    tf_rss_tree_drop(down);
     if (!started) {
         return 85;
     }
@@ -2055,12 +1991,15 @@ static int tf_role_rss_tree_root(int argc, char **argv) {
     (void)WaitForSingleObject(child.hProcess, INFINITE);
     CloseHandle(child.hProcess);
 #else
-    pid_t child = fork();
+    pid_t child = connected ? fork() : -1;
+    if (child == 0) {
+        _exit(tf_rss_tree_hold(up, down, argv[4]));
+    }
+    /* From here the descendant holds the tree's only copies of both ends. */
+    tf_rss_tree_drop(up);
+    tf_rss_tree_drop(down);
     if (child < 0) {
         return 85;
-    }
-    if (child == 0) {
-        _exit(tf_rss_tree_hold(argv[2], argv[3]));
     }
     int status = 0;
     while (waitpid(child, &status, 0) < 0 && errno == EINTR) {
@@ -2147,6 +2086,7 @@ typedef enum {
     TF_PHASE_SEAMED,    /* after the spill and build-fingerprint pins */
     TF_PHASE_WORKER,    /* after the fingerprint capture; the literal anywhere in argv */
     TF_PHASE_SPAWNER,   /* never dispatched: one more literal a spawner names */
+    TF_PHASE_PROBE,     /* never dispatched here: the image probe runs the role */
 } tf_phase_t;
 
 typedef struct {
@@ -2172,10 +2112,11 @@ static const tf_role_t tf_roles[] = {
     TF_ROLE(TF_PHASE_INSTALL, "--build-config", tf_role_build_config),
     TF_ROLE(TF_PHASE_SEAMED, "--userns-secure-probe", tf_role_userns_secure_probe),
     TF_ROLE(TF_PHASE_SEAMED, "__cbm_mcp_idxfailclosed_probe", tf_maybe_run_mcp_idxfailclosed_probe),
-    TF_ROLE(TF_PHASE_SEAMED, "__cbm_runtime_image_holder", tf_maybe_run_runtime_image_holder),
-    TF_ROLE(TF_PHASE_SEAMED, "__cbm_runtime_hello_client", tf_maybe_run_runtime_hello_client),
-    TF_ROLE(TF_PHASE_SEAMED, "__cbm_runtime_activation_client", tf_maybe_run_runtime_activation_client),
-    TF_ROLE(TF_PHASE_SEAMED, "__cbm_runtime_mapped_hello_client", tf_maybe_run_runtime_mapped_hello_client),
+    TF_ROLE(TF_PHASE_SEAMED, "__cbm_runtime_image_holder", tf_role_image_probe),
+    TF_ROLE(TF_PHASE_PROBE, "__cbm_runtime_serve", tf_role_image_probe),
+    TF_ROLE(TF_PHASE_PROBE, "__cbm_runtime_hello_client", tf_role_image_probe),
+    TF_ROLE(TF_PHASE_PROBE, "__cbm_runtime_activation_client", tf_role_image_probe),
+    TF_ROLE(TF_PHASE_PROBE, "__cbm_runtime_mapped_hello_client", tf_role_image_probe),
     TF_ROLE(TF_PHASE_SEAMED, "__cbm_version_cohort_crash_holder", tf_maybe_run_version_cohort_crash_holder),
     TF_ROLE(TF_PHASE_SEAMED, "__cbm_daemon_ipc_lock_probe", tf_maybe_run_daemon_ipc_lock_probe),
     TF_ROLE(TF_PHASE_SEAMED, "__cbm_deleted_self_probe", tf_maybe_run_deleted_self_probe),
@@ -2407,6 +2348,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(platform);
     RUN_SELECTED_SUITE(diagnostics);
     RUN_SELECTED_SUITE(complexity);
+    RUN_SELECTED_SUITE(complexity_b);
     RUN_SELECTED_SUITE(subprocess);
     RUN_SELECTED_SUITE(private_file_lock);
     RUN_SELECTED_SUITE(lock_registry);
@@ -2436,6 +2378,8 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(test_impact_changes);
     RUN_SELECTED_SUITE(test_impact_origins);
     RUN_SELECTED_SUITE(test_impact_git);
+    RUN_SELECTED_SUITE(test_impact_git_b);
+    RUN_SELECTED_SUITE(test_impact_git_c);
     RUN_SELECTED_SUITE(test_impact_tree);
     RUN_SELECTED_SUITE(test_impact_tree_read);
     RUN_SELECTED_SUITE(test_impact_inventory);
@@ -2456,6 +2400,7 @@ int main(int argc, char **argv) {
 
     /* MCP Server (M9) */
     RUN_SELECTED_SUITE(mcp);
+    RUN_SELECTED_SUITE(mcp_supervisor);
     RUN_SELECTED_SUITE(mcp_mutation_guard);
     RUN_SELECTED_SUITE(index_supervisor);
 
@@ -2491,12 +2436,16 @@ int main(int argc, char **argv) {
     /* Pipeline (M8) */
     RUN_SELECTED_SUITE(registry);
     RUN_SELECTED_SUITE(pipeline);
+    RUN_SELECTED_SUITE(pipeline_d);
+    RUN_SELECTED_SUITE(pipeline_b);
+    RUN_SELECTED_SUITE(pipeline_c);
     RUN_SELECTED_SUITE(pipeline_objectscript_timeout);
     RUN_SELECTED_SUITE(pipeline_conventions);
     RUN_SELECTED_SUITE(pipeline_frozen);
     RUN_SELECTED_SUITE(importance);
     RUN_SELECTED_SUITE(index_format);
     RUN_SELECTED_SUITE(pipeline_semantic_manifest_repro);
+    RUN_SELECTED_SUITE(pipeline_semantic_manifest_repro_b);
     RUN_SELECTED_SUITE(call_reference_contract);
     RUN_SELECTED_SUITE(call_reference_language_complex_contract);
     RUN_SELECTED_SUITE(repro_call_scope_usages);
@@ -2517,6 +2466,11 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(fqn);
     RUN_SELECTED_SUITE(route_canon);
     RUN_SELECTED_SUITE(path_alias);
+    RUN_SELECTED_SUITE(site_bind);
+    RUN_SELECTED_SUITE(site_bind_dart);
+    RUN_SELECTED_SUITE(scope_facts);
+    RUN_SELECTED_SUITE(include_path);
+    RUN_SELECTED_SUITE(scope_closure);
 
     /* Watcher (M10) */
     RUN_SELECTED_SUITE(svn_state);
@@ -2535,7 +2489,10 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(type_rep);
     RUN_SELECTED_SUITE(go_lsp);
     RUN_SELECTED_SUITE(c_lsp);
+    RUN_SELECTED_SUITE(c_lsp_b);
     RUN_SELECTED_SUITE(php_lsp);
+    RUN_SELECTED_SUITE(member_walk);
+    RUN_SELECTED_SUITE(php_member_walk);
     RUN_SELECTED_SUITE(cs_lsp);
     RUN_SELECTED_SUITE_PERF(cs_lsp_bench);
     RUN_SELECTED_SUITE(perl_lsp);
@@ -2551,6 +2508,8 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(java_lsp);
     RUN_SELECTED_SUITE(java_lsp_coverage);
     RUN_SELECTED_SUITE(java_typed_calls);
+    RUN_SELECTED_SUITE(java_type_scope);
+    RUN_SELECTED_SUITE(java_type_scope_b);
 
     /* Architecture + ADR + Louvain */
     RUN_SELECTED_SUITE(store_arch);
@@ -2569,6 +2528,9 @@ int main(int argc, char **argv) {
 
     /* Doc-comment references -> MENTIONS */
     RUN_SELECTED_SUITE(doc_mentions);
+    RUN_SELECTED_SUITE(doc_mentions_e);
+    RUN_SELECTED_SUITE(doc_mentions_b);
+    RUN_SELECTED_SUITE(doc_mentions_d);
     RUN_SELECTED_SUITE(doc_mentions_cost);
     RUN_SELECTED_SUITE(doc_mentions_msbuild);
     RUN_SELECTED_SUITE(doc_links_md);
@@ -2590,6 +2552,7 @@ int main(int argc, char **argv) {
 
     /* CLI (install, update, config) */
     RUN_SELECTED_SUITE(cli);
+    RUN_SELECTED_SUITE(cli_b);
     RUN_SELECTED_SUITE(runtime_settings);
     RUN_SELECTED_SUITE(agent_clients);
     RUN_SELECTED_SUITE(agent_profiles);
@@ -2605,6 +2568,9 @@ int main(int argc, char **argv) {
 
     /* Parallel pipeline */
     RUN_SELECTED_SUITE(parallel);
+
+    /* Declared types resolved in the scope that wrote them */
+    RUN_SELECTED_SUITE(type_scope);
 
     /* Promoted lexical-resolution regression contracts. */
     RUN_SELECTED_SUITE(repro_lexical_binding_precision);
@@ -2658,6 +2624,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(grammar_probe_d);
     RUN_SELECTED_SUITE(grammar_probe_e);
     RUN_SELECTED_SUITE(grammar_probe_f);
+    RUN_SELECTED_SUITE(grammar_probe_f_b);
     RUN_SELECTED_SUITE(grammar_probe_g);
 
     RUN_SELECTED_SUITE_PERF(incremental);
