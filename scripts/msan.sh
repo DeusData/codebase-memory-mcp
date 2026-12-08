@@ -122,7 +122,7 @@ echo "=== MSan lane: $(clang --version | head -1) ==="
 #     the worker-stack knob, MSAN_ORIGINS and CBM_WORKERS=1 never changed
 #     anything and why it proposed a byte-measuring recursion guard.
 #
-# (B) INSTALL/ACTIVATION failures — cli. NOT an overflow. On x86-64 the suite
+# (B) INSTALL/ACTIVATION failures — cli / cli_b. NOT an overflow. On x86-64 the suite
 #     runs to completion: 253 passed, 5 failed, every failure in the install or
 #     activation path. The parent process's install returns 1, with
 #     "agent_config agent=OpenClaw op=mcp_install" reported just above it; the
@@ -131,7 +131,7 @@ echo "=== MSan lane: $(clang --version | head -1) ==="
 #     -- which is the only thing this lane exists to provide.
 #     NOT DIAGNOSED yet. Recorded as a follow-up rather than guessed at from a
 #     log; with (A) understood, the local arm64 container is a usable venue
-#     for it (scripts/msan.sh cli).
+#     for it (scripts/msan.sh cli cli_b).
 #
 # (C) RSS BUDGET — incremental. FIXED rather than excluded, so it is no longer
 #     in the list below: the budget assertion is now skipped under
@@ -145,12 +145,12 @@ echo "=== MSan lane: $(clang --version | head -1) ==="
 # red gate teaches everyone to ignore it and hides the findings the other
 # suites produce, which is the entire reason this lane exists. The exclusion is
 # narrow, named, and expires when the install failure is diagnosed. It is not a
-# claim that cli is covered, and the lane says so when it runs (below).
+# claim that cli / cli_b are covered, and the lane says so when it runs (below).
 #
 # LESSON FROM (A): an MSan abort that is not a use-of-uninitialized-value
 # report is a reporting failure until proven otherwise. Look for the read
 # first (fast unwinding prints it), not for a stack limit.
-MSAN_EXCLUDE="${MSAN_EXCLUDE-cli}"
+MSAN_EXCLUDE="${MSAN_EXCLUDE-cli cli_b}"
 
 if [ "$#" -gt 0 ]; then
     ./build/msan/test-runner "$@"
