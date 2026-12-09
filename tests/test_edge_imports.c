@@ -2681,6 +2681,136 @@ TEST(ei_php_undeclared_namespace_no_composer_no_edge_issue1186) {
     PASS();
 }
 
+/* ── #3124: a PHP base binds the class its fully qualified name names ──── */
+
+/* The file of the class an INHERITS edge from the class in `child` reaches
+ * ("" when none). Returns the number of such edges, -1 on a store error. */
+static int ei_php_base_path(cbm_store_t *store, const char *project, const char *child, char *out,
+                            size_t outsz) {
+    out[0] = '\0';
+    cbm_node_t *nodes = NULL;
+    int node_count = 0;
+    if (cbm_store_find_nodes_by_file(store, project, child, &nodes, &node_count) != CBM_STORE_OK) {
+        return -1;
+    }
+    int64_t cls = 0;
+    for (int i = 0; i < node_count; i++) {
+        if (nodes[i].label && strcmp(nodes[i].label, "Class") == 0) {
+            cls = nodes[i].id;
+            break;
+        }
+    }
+    cbm_store_free_nodes(nodes, node_count);
+    cbm_edge_t *edges = NULL;
+    int n = 0;
+    if (cls <= 0 ||
+        cbm_store_find_edges_by_source_type(store, cls, "INHERITS", &edges, &n) != CBM_STORE_OK) {
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        cbm_node_t target;
+        memset(&target, 0, sizeof(target));
+        if (cbm_store_find_node_by_id(store, edges[i].target_id, &target) == CBM_STORE_OK) {
+            snprintf(out, outsz, "%s", target.file_path ? target.file_path : "?");
+            cbm_node_free_fields(&target);
+        }
+    }
+    cbm_store_free_edges(edges, n);
+    return n;
+}
+
+enum { EI_PHP_BASE_FILES = 10, EI_PHP_BASE_PAD = 60 };
+
+/* `extends \A\B\C` and `extends Alias` (`use A\B\C as Alias`) name C, not
+ * the class of the child's own namespace that shares C's short name, and a
+ * vendor base binds nothing. `pad` filler files push the run past
+ * MIN_FILES_FOR_PARALLEL, so both INHERITS venues are covered. */
+static int ei_php_bases_match(int pad) {
+    static const EILangFile base[EI_PHP_BASE_FILES] = {
+        {"composer.json", "{\"autoload\":{\"psr-4\":{\"Acme\\\\Shop\\\\\":\"src/\","
+                          "\"Acme\\\\Portal\\\\\":\"portal/\"}}}\n"},
+        {"src/Base.php", "<?php\nnamespace Acme\\Shop;\nclass Base {}\n"},
+        {"src/Model/Imported.php", "<?php\nnamespace Acme\\Shop\\Model;\nuse "
+                                   "Acme\\Shop\\Base;\nclass Imported extends Base {}\n"},
+        {"src/Controller/NewController.php", "<?php\nnamespace Acme\\Shop\\Controller;\nclass "
+                                             "NewController extends \\Acme\\Shop\\Base {}\n"},
+        {"portal/Controller/NewController.php",
+         "<?php\nnamespace Acme\\Portal\\Controller;\n"
+         "class NewController extends \\Acme\\Shop\\Controller\\NewController {}\n"},
+        {"portal/Controller/ListController.php",
+         "<?php\nnamespace Acme\\Portal\\Controller;\n"
+         "class ListController extends \\Acme\\Shop\\Controller\\NewController {}\n"},
+        {"portal/Controller/EditController.php",
+         "<?php\nnamespace Acme\\Portal\\Controller;\n"
+         "use Acme\\Shop\\Controller\\NewController as ShopNewController;\n"
+         "class EditController extends ShopNewController {}\n"},
+        {"portal/Controller/AliasController.php",
+         "<?php\nnamespace Acme\\Portal\\Controller;\nuse Acme\\Shop\\Base as ShopBase;\n"
+         "class AliasController extends ShopBase {}\n"},
+        {"portal/Controller/RelativeController.php",
+         "<?php\nnamespace Acme\\Portal\\Controller;\n"
+         "class RelativeController extends NewController {}\n"},
+        {"portal/VendorChild.php", "<?php\nnamespace Acme\\Portal;\nclass VendorChild extends "
+                                   "\\Illuminate\\Support\\Base {}\n"},
+    };
+    static const struct {
+        const char *child;
+        const char *want; /* "" = no INHERITS edge */
+    } want[] = {
+        {"src/Model/Imported.php", "src/Base.php"},
+        {"src/Controller/NewController.php", "src/Base.php"},
+        {"portal/Controller/NewController.php", "src/Controller/NewController.php"},
+        {"portal/Controller/ListController.php", "src/Controller/NewController.php"},
+        {"portal/Controller/EditController.php", "src/Controller/NewController.php"},
+        {"portal/Controller/AliasController.php", "src/Base.php"},
+        {"portal/Controller/RelativeController.php", "portal/Controller/NewController.php"},
+        {"portal/VendorChild.php", ""},
+    };
+    EILangFile files[EI_PHP_BASE_FILES + EI_PHP_BASE_PAD];
+    static char names[EI_PHP_BASE_PAD][64];
+    static char bodies[EI_PHP_BASE_PAD][96];
+    int nfiles = 0;
+    for (int i = 0; i < EI_PHP_BASE_FILES; i++) {
+        files[nfiles++] = base[i];
+    }
+    for (int i = 0; i < pad && i < EI_PHP_BASE_PAD; i++) {
+        snprintf(names[i], sizeof(names[i]), "src/Pad/Pad%d.php", i);
+        snprintf(bodies[i], sizeof(bodies[i]),
+                 "<?php\nnamespace Acme\\Shop\\Pad;\nclass Pad%d {}\n", i);
+        files[nfiles].name = names[i];
+        files[nfiles].content = bodies[i];
+        nfiles++;
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, nfiles);
+    if (!store) {
+        ei_cleanup(&lp, store);
+        return 0;
+    }
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        char got[512];
+        int n = ei_php_base_path(store, lp.project, want[i].child, got, sizeof(got));
+        if (n != (want[i].want[0] ? 1 : 0) || strcmp(got, want[i].want) != 0) {
+            fprintf(stderr, "  [INHERITS pad=%d] %s -> got \"%s\" (%d edges), want \"%s\"\n", pad,
+                    want[i].child, got, n, want[i].want);
+            ok = 0;
+        }
+    }
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(ei_php_extends_fully_qualified_and_alias_issue3124) {
+    ASSERT_TRUE(ei_php_bases_match(0));
+    PASS();
+}
+
+TEST(ei_php_extends_fully_qualified_and_alias_parallel_issue3124) {
+    ASSERT_TRUE(ei_php_bases_match(EI_PHP_BASE_PAD));
+    PASS();
+}
+
 /* Control (no composer.json): a namespace declared by several project files
  * resolves each class import to the file that declares that class, not to the
  * first file of the namespace. */
@@ -3538,6 +3668,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_php_vendor_use_same_name_no_edge_issue1186);
     RUN_TEST(ei_php_vendor_use_cross_language_no_edge_issue1186);
     RUN_TEST(ei_php_undeclared_namespace_no_composer_no_edge_issue1186);
+    RUN_TEST(ei_php_extends_fully_qualified_and_alias_issue3124);
+    RUN_TEST(ei_php_extends_fully_qualified_and_alias_parallel_issue3124);
     RUN_TEST(ei_php_declared_namespace_per_class_file_issue1186);
     RUN_TEST(ei_php_vendor_use_empty_namespace_map_issue1186);
     RUN_TEST(ei_php_global_use_keeps_php_candidate_issue1186);

@@ -754,6 +754,13 @@ TSNode cbm_find_child_by_kind(TSNode parent, const char *kind) {
     return null_node;
 }
 
+TSNode cbm_dart_mixin_name(CBMLanguage lang, TSNode node) {
+    if (lang != CBM_LANG_DART || strcmp(ts_node_type(node), "mixin_declaration") != 0) {
+        return (TSNode){0};
+    }
+    return cbm_find_child_by_kind(node, "identifier");
+}
+
 bool cbm_objectscript_is_instance_call(TSNode node) {
     const char *kind = ts_node_type(node);
     if (strcmp(kind, "method_call") == 0) {

@@ -536,9 +536,11 @@ Every row below costs CI minutes, not coverage.
   else is decided by rules or runs everything.
 - The coverage map format and its producer come from this repository's LLVM
   toolchain and harness. You need your own equivalent.
-- One producer platform. The selection narrows only the leg that matches the
-  producer's platform; every other leg runs everything. Narrowing more legs
-  needs a producer (and a bundle) per platform.
+- One producer platform. Only the leg that matches the producer's platform
+  narrows platform-specific suites; other legs run the portable view
+  (`DIR/portable/`), which narrows platform-neutral suites and runs every
+  platform-specific suite whole. Narrowing platform-specific suites on more
+  legs needs a producer (and a bundle) per platform.
 - The weekly full refresh and the 7-day age limit are the same length. Each
   week, when the refresh runs late, there can be a short window in which maps
   are refused and every test runs.

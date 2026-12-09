@@ -7,6 +7,26 @@ codebase-memory-mcp is currently a user-owned repository. Because GitHub teams
 are not available here, all delegated ownership is expressed with individual
 GitHub handles.
 
+## Picking Up Issues
+
+Feel free to pick up any open issue and open a pull request that fixes the
+behavior. You do not need to ask first or wait to be assigned. A short comment
+on the issue saying you are working on it helps others avoid duplicate work.
+
+We aim to merge pull requests as quickly as possible. A PR moves fastest when
+it:
+
+- fixes one issue and references it (`Fixes #N`);
+- adds a test that fails without the fix and passes with it;
+- carries a DCO sign-off on every commit (`git commit -s`) and passes the
+  required PR checks.
+
+Bug fixes and test additions are welcome without prior discussion. The changes
+listed under [What Requires Explicit Maintainer Approval](CONTRIBUTING.md#what-requires-explicit-maintainer-approval)
+still need a short design discussion on the issue first. Build, test, and lint
+instructions are in [CONTRIBUTING.md](CONTRIBUTING.md). Contributors who keep
+sending focused fixes are where the [promotion path](#promotion-path) starts.
+
 ## Authority Model
 
 | Role | Scope | Authority in this project |
@@ -55,8 +75,10 @@ Operational authority is stricter than code review authority.
 | PR validation (`pr.yml`, DCO, PR CodeQL scan) | Automatic | Anyone may trigger it by opening or updating a PR. Required checks must pass. |
 | Dry run (`dry-run.yml`) | `@DeusData` | Delegated release operators may run dry runs after promotion. Dry-run delegation does not imply release authority. |
 | Smoke/soak/repro manual runs | `@DeusData` | Area reviewers may operate these runs when delegated for diagnosis. Results are advisory. |
-| Release workflow (`release.yml`) | `@DeusData` only | Owner-only until a release operator is explicitly promoted. Publishing, replacing releases, and tag movement remain owner-gated. |
-| Package registry publishing | `@DeusData` only | Owner-only initially because registry credentials and public packages are irreversible operational surfaces. |
+| Release workflow (`release.yml`), stable `vX.Y.Z` | `@DeusData` only | Owner-only until a release operator is explicitly promoted. Publishing, replacing releases, and tag movement remain owner-gated: the publish job runs in the `release` environment, which requires the owner's approval. |
+| Release candidates `vX.Y.Z-rc.N` | Automatic (schedule) and `@DeusData` | `release.yml` cuts one on Monday and Thursday when a shipped file changed, only while the repository variable `RC_SCHEDULE` is `on`; `RC_BASE_VERSION` (optional, `vX.Y.Z` above the newest stable) sets the next base. Same gates as stable; publishes unattended from the `rc` environment to GitHub pre-releases, npm `next` and PyPI pre-releases. Runs are named `release-rc …` and `release-stable …`, so the Actions list filters the two apart; a dispatched candidate must be above the newest stable. |
+| Release retries | Automatic (hourly) | `release-retry.yml` reruns the failed jobs of the newest Release run, scheduled or dispatched, stable included, at most twice and only for failures its fail-closed policy knows to be retryable; gates and publishing are never retried. Every outcome is logged on the "Release run retries" issue. Set the repository variable `RELEASE_RETRY` to `off` to stop it. |
+| Package registry publishing | `@DeusData` only | Owner-only. npm and PyPI accept only OIDC trusted publishing from `release.yml` in the `release` or `rc` environment (both restricted to `main`); no registry token is stored. Changing a trusted-publisher entry is owner-only. |
 | Security advisory handling | `@DeusData` only | Do not delegate across advisories. Keep private reports isolated. |
 | Workflow, ruleset, CODEOWNERS, and branch protection changes | `@DeusData` only | Owner-only because these define authority itself. |
 
