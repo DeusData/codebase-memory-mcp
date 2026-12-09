@@ -477,10 +477,12 @@ static int kts_expect_no_engine_to(KtsIndex *ix, const char *caller, const char 
     return 1;
 }
 
-/* 1: the engine never binds the own package's Foo; 1b: the explicit import
- * wins where the join can tell the targets apart. */
+/* 1: no engine edge for go at all: both Foos' f have the tail Foo.f, so the
+ * call join keeps no engine answer there, and which Foo the engine chose is
+ * not seen here. 1b: the explicit import wins where the join can tell the
+ * targets apart, which is where the import rule is tested. */
 static int kts_check_explicit_import(KtsIndex *ix) {
-    int ok = kts_expect_no_engine_to(ix, "go", "f", "k21.a.Foo");
+    int ok = kts_expect_no_engine_to(ix, "go", "f", "");
     ok &= kts_expect_engine(ix, "g8", "f", "k21.n.Zed.Zed.f");
     ok &= kts_expect_none_to(ix, "g8", "f", "k21.m.Own");
     return ok;
