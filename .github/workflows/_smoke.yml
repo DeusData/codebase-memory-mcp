@@ -202,9 +202,9 @@ jobs:
             unzip
             zip
             coreutils
-      - name: Pin the CLANG64 toolchain (LLVM 22.1.8, mingw-w64 r426)
-        shell: msys2 {0}
-        run: scripts/ci/msys2-pin-clang64-toolchain.sh
+      # No CLANG64 toolchain pin here: this job compiles nothing. It smoke-tests
+      # the release binary built (on the pinned toolchain) by the build job, and
+      # its MSYS2 packages (Python, curl) are tools only.
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
