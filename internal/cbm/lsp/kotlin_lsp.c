@@ -1226,6 +1226,24 @@ static int kt_names_first(const KtCrossName *rows, int count, const char *name) 
     return lo;
 }
 
+/* One past the last row of `name` in `rows` (sorted by name), searched from
+ * `first`: a name's row count without reading its rows, however many types
+ * of the project share the short name. */
+static int kt_names_end(const KtCrossName *rows, int count, int first, const char *name) {
+    int lo = first;
+    int hi = count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        CBM_LSP_WORK(1);
+        if (strcmp(rows[mid].name, name) <= 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
 /* One type row under one key: "M\x1f<module>\x1f<name>" or
  * "P\x1f<package key>\x1f<name>" (KtCrossShared.type_at, sorted by key, then
  * by row). */
@@ -1369,10 +1387,7 @@ static const char *kt_shared_unique_type(KotlinLSPContext *ctx, const char *name
         }
     }
     int first = kt_names_first(s->types, s->type_count, name);
-    int rows = 0;
-    while (first + rows < s->type_count && strcmp(s->types[first + rows].name, name) == 0) {
-        rows++;
-    }
+    int rows = kt_names_end(s->types, s->type_count, first, name) - first;
     const CBMRegistryVisibility *vis = ctx->registry ? ctx->registry->visibility : NULL;
     bool by_view = vis && vis->visible && vis->each_admitted && s->type_at &&
                    vis->each_admitted(vis->ud, NULL, NULL) < (size_t)rows;
