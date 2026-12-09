@@ -204,7 +204,7 @@ static const KtsFile KTS_FILES[] = {
      "fun againstNull14(): Boolean = find14() != null\n\n"
      "fun againstNullLeft14(): Boolean = null == find14()\n\n"
      "fun againstValue14(a: N14, b: N14): Boolean = a != b\n"},
-    /* Part 2 (G1): a top-level function or property of the own module named
+    /* Part 2: a top-level function or property of the own module named
      * like a type does not hide the type in a type position; each row's
      * program compiled with kotlinc 2.2.20, which binds what the rows assert.
      * Answered: the class of the own package (p2a), an explicitly imported
@@ -2231,7 +2231,7 @@ static int kts_own_run_answers(const char *rel, const char *module) {
 TEST(kotlin_type_scope_nested_self_field_own_run) {
     ASSERT_TRUE(kts_own_run_answers("src/main/kotlin/s2s/Tree2s.kt",
                                     "ktsown.src.main.kotlin.s2s.Tree2s"));
-    /* moshi's layout: Kotlin sources under src/main/java. */
+    /* A layout some projects use: Kotlin sources under src/main/java. */
     ASSERT_TRUE(kts_own_run_answers("src/main/java/s2s/Tree2s.kt",
                                     "ktsown.src.main.java.s2s.Tree2s"));
     PASS();
@@ -2241,7 +2241,7 @@ static const KtsFile KTS_NESTED_SELF_FILES[] = {
     {"src/main/kotlin/s2s/Tree2s.kt", KTS_TREE2S_SOURCE},
 };
 
-/* moshi's layout, the same file under src/main/java. */
+/* The same file with Kotlin sources under src/main/java. */
 static const KtsFile KTS_NESTED_SELF_JAVA_DIR_FILES[] = {
     {"src/main/java/s2s/Tree2s.kt", KTS_TREE2S_SOURCE},
 };
@@ -2288,10 +2288,10 @@ static int kts_check_nested_self(KtsIndex *ix) {
 KTS_FILES_ROUTES(nested_self_field, KTS_NESTED_SELF_FILES, kts_check_nested_self)
 KTS_FILES_ROUTES(nested_self_field_java_dir, KTS_NESTED_SELF_JAVA_DIR_FILES, kts_check_nested_self)
 
-/* The same shape as moshi's LinkedHashTreeMap.kt has it: the file imports its
- * own nested class by name, so the file's own run types the fields through
- * the import, as its overlay holds the class (s2t.Tree2t.Node2t). kotlinc
- * 2.2.20 binds all four calls to Tree2t.Node2t. */
+/* The same shape as a tree map class of a real project has it: the file
+ * imports its own nested class by name, so the file's own run types the
+ * fields through the import, as its overlay holds the class
+ * (s2t.Tree2t.Node2t). kotlinc 2.2.20 binds all four calls to Tree2t.Node2t. */
 #define KTS_TREE2T_SOURCE                                                \
     "package s2t\n"                                                      \
     "\n"                                                                 \
