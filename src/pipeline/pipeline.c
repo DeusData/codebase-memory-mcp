@@ -2639,7 +2639,8 @@ static void log_result_census(const char *tag, CBMFileResult **cache, int file_c
                     census_len(def->type_facts->go_embedded) +
                     census_len(def->type_facts->class_bindings) +
                     census_len(def->type_facts->global_names) +
-                    census_len(def->type_facts->base_kinds) + census_list(def->type_facts->mixins) +
+                    census_len(def->type_facts->base_kinds) +
+                    census_list(def->type_facts->base_fqns) + census_list(def->type_facts->mixins) +
                     census_len(def->type_facts->mixin_kinds) +
                     census_len(def->type_facts->member_rules);
             }

@@ -651,6 +651,18 @@ static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *
             if (cbm_pipeline_php_vendor_bound(php_vendor, def->base_classes[b])) {
                 continue;
             }
+            /* #3124: a PHP base names one class by its full name; the short
+             * name would bind a same-named class of the child's namespace.
+             * Mirrors pass_parallel.c. */
+            const cbm_gbuf_node_t *php_base = NULL;
+            if (cbm_pipeline_php_base_type(ctx->gbuf, def, b, &php_base)) {
+                if (php_base && node->id != php_base->id) {
+                    cbm_gbuf_insert_edge(ctx->gbuf, node->id, php_base->id,
+                                         cbm_semantic_base_edge_type(php_base), "{}");
+                    (*inherits_count)++;
+                }
+                continue;
+            }
             /* An earlier sibling of the class body shadows every module or
              * imported name, so it needs no external-base gate. */
             const char *base_qn = cbm_registry_resolve_python_class_body_base(
