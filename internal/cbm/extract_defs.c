@@ -5073,6 +5073,7 @@ static void extract_php_member_bases(CBMExtractCtx *ctx, CBMArena *a, TSNode nod
     php_names_at(ctx, node, &names);
     def->decl_namespace = cbm_arena_strdup(a, names.ns ? names.ns : "");
     char kinds[MAX_BASES + 2];
+    const char *fqns[MAX_BASES + 1];
     int nk = 0;
     bool truncated = false;
     uint32_t nc = ts_node_child_count(node);
@@ -5103,9 +5104,11 @@ static void extract_php_member_bases(CBMExtractCtx *ctx, CBMArena *a, TSNode nod
                 truncated = true;
                 continue;
             }
+            fqns[nk] = php_fq_class(a, &names, t);
             kinds[nk++] = ext ? 'e' : 'i';
         }
     }
+    int nfq = nk;
     if (truncated) {
         kinds[nk++] = '+';
     }
@@ -5114,11 +5117,17 @@ static void extract_php_member_bases(CBMExtractCtx *ctx, CBMArena *a, TSNode nod
     while (def->base_classes && def->base_classes[bases]) {
         bases++;
     }
-    /* Kinds only when they describe exactly the recorded bases. */
-    if (nk - (truncated ? 1 : 0) == bases && nk > 0) {
+    /* Kinds and full names only when they describe exactly the recorded bases. */
+    if (nfq == bases && nk > 0) {
         CBMDefTypeFacts *f = def_type_facts(a, def);
         if (f) {
             f->base_kinds = cbm_arena_strdup(a, kinds);
+            const char **fq = (const char **)cbm_arena_alloc(a, (size_t)(nfq + 1) * sizeof(*fq));
+            if (fq) {
+                memcpy(fq, fqns, (size_t)nfq * sizeof(*fq));
+                fq[nfq] = NULL;
+                f->base_fqns = fq;
+            }
         }
     }
 

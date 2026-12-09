@@ -380,6 +380,11 @@ typedef struct CBMDefTypeFacts {
      * '+' when bases past the extractor's cap were not recorded; NULL = the
      * kinds are unknown. */
     const char *base_kinds;
+    /* PHP: each base_classes entry as the fully qualified name it denotes
+     * where the class is written (`\A\B\C`: the `use` aliases and the
+     * namespace applied, as for mixins), aligned with base_classes; NULL when
+     * the two lists do not line up. base_classes keeps the short name. */
+    const char **base_fqns;
     /* PHP: the traits the body uses, as written (they stay out of
      * base_classes, which makes INHERITS edges), one kind letter each ('t'),
      * and the rules those uses apply to their members (`insteadof` / `as`,
