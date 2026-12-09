@@ -9898,7 +9898,8 @@ static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
             if (param_name && param_name[0]) {
                 char *filtered = NULL;
                 size_t flen = 0;
-                if (trace_edge_args_filtered(predecessor, param_name, param_idx, &filtered, &flen)) {
+                if (trace_edge_args_filtered(predecessor, param_name, param_idx, &filtered,
+                                             &flen)) {
                     cbm_tree_cell_str(sb, filtered, false);
                 } else {
                     cbm_tree_cell_str(sb, "", false);
@@ -10574,8 +10575,7 @@ static int trace_watermark_next_index(const cbm_traverse_result_t *tr, int hop, 
  * risk/args columns mirror the flags. */
 static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result_t *tr,
                                         bool risk_labels, bool include_tests, bool data_flow,
-                                        bool include_evidence,
-                                        const trace_edge_context_t *edge_ctx,
+                                        bool include_evidence, const trace_edge_context_t *edge_ctx,
                                         const char *param_name, int param_idx) {
     yyjson_mut_val *leg = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_str(doc, leg, "qn_rule",
@@ -10660,7 +10660,8 @@ static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result
             if (param_name && param_name[0]) {
                 char *filtered = NULL;
                 size_t flen = 0;
-                if (trace_edge_args_filtered(predecessor, param_name, param_idx, &filtered, &flen)) {
+                if (trace_edge_args_filtered(predecessor, param_name, param_idx, &filtered,
+                                             &flen)) {
                     yyjson_mut_val *av = yyjson_mut_rawncpy(doc, filtered, flen);
                     if (av) {
                         yyjson_mut_arr_add_val(row, av);
@@ -10807,8 +10808,8 @@ static void bfs_to_adaptive_tree_table(cbm_sb_t *sb, const char *key, cbm_traver
 
     cbm_sb_t flat;
     cbm_sb_init(&flat);
-    bfs_to_toon_table(&flat, key, tr, false, include_tests, false, include_evidence, edge_ctx,
-                      NULL, -1);
+    bfs_to_toon_table(&flat, key, tr, false, include_tests, false, include_evidence, edge_ctx, NULL,
+                      -1);
     char *flat_text = cbm_sb_finish(&flat);
     if (flat_text && (!grouped_text || strlen(flat_text) < strlen(grouped_text))) {
         cbm_sb_append(sb, flat_text);
@@ -11721,8 +11722,8 @@ render_trace_output:;
                 doc, root, "callers",
                 bfs_to_tree_json(doc, &view_in, risk_labels && emit_optional_fields, include_tests,
                                  data_flow && emit_optional_fields,
-                                 include_evidence && emit_optional_fields, &in_edge_ctx,
-                                 param_name, param_idx));
+                                 include_evidence && emit_optional_fields, &in_edge_ctx, param_name,
+                                 param_idx));
         }
         if (trace_truncated) {
             yyjson_mut_obj_add_bool(doc, root, "truncated", true);
