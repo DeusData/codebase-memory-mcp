@@ -965,6 +965,38 @@ static void kt_param_shape_from_ast(KotlinLSPContext *ctx, CBMRegisteredFunc *rf
     kt_apply_param_marks(rf, marks, n);
 }
 
+/* The `type_parameters` child of `n`, looked for only where the grammar puts
+ * one: a function, class (or interface), property or type alias declaration,
+ * or a region the parser could not read (ERROR), which may hold any of them.
+ * A class body or the file root never holds one, so a parameter's test does
+ * not scan the declarations beside it. An unread region is scanned once per
+ * file run (ctx->tp_memo keeps the last few met), not once per parameter. */
+static TSNode kt_type_params_of(KotlinLSPContext *ctx, TSNode n) {
+    TSNode none;
+    memset(&none, 0, sizeof(none));
+    const char *kind = ts_node_type(n);
+    bool unread = strcmp(kind, "ERROR") == 0;
+    if (!unread && strcmp(kind, "function_declaration") != 0 &&
+        strcmp(kind, "class_declaration") != 0 && strcmp(kind, "property_declaration") != 0 &&
+        strcmp(kind, "type_alias") != 0) {
+        return none;
+    }
+    enum { MEMO = (int)(sizeof(ctx->tp_memo) / sizeof(ctx->tp_memo[0])) };
+    for (int i = 0; unread && i < MEMO; i++) {
+        if (ctx->tp_memo[i].id && ctx->tp_memo[i].id == n.id) {
+            return ctx->tp_memo[i].tps;
+        }
+    }
+    CBM_LSP_WORK(ts_node_child_count(n)); /* the children kt_child_kind compares */
+    TSNode tps = kt_child_kind(n, "type_parameters");
+    if (unread) {
+        ctx->tp_memo[ctx->tp_memo_next].id = n.id;
+        ctx->tp_memo[ctx->tp_memo_next].tps = tps;
+        ctx->tp_memo_next = (ctx->tp_memo_next + 1) % MEMO;
+    }
+    return tps;
+}
+
 /* Whether `type_node` is written as a bare name that a type parameter of
  * `decl` (a function or constructor) or of a declaration around it declares.
  * Such a position names no type the file can prove: `A<T : CharSequence>`'s
@@ -989,7 +1021,8 @@ static bool kt_names_type_param(KotlinLSPContext *ctx, TSNode decl, TSNode type_
         }
     }
     for (TSNode n = decl; !ts_node_is_null(n); n = ts_node_parent(n)) {
-        TSNode tps = kt_child_kind(n, "type_parameters");
+        CBM_LSP_WORK(1);
+        TSNode tps = kt_type_params_of(ctx, n);
         uint32_t tc = ts_node_is_null(tps) ? 0 : ts_node_named_child_count(tps);
         for (uint32_t i = 0; i < tc; i++) {
             TSNode tp = ts_node_named_child(tps, i);

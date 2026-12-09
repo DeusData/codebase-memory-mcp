@@ -204,6 +204,15 @@ typedef struct KotlinLSPContext {
      * name, so the call join could only place it on another declaration
      * (kt_companion_member_withheld). NULL: the test is not made. */
     void *own_def_names;
+    /* kt_type_params_of: the `type_parameters` child (or none) of the last
+     * regions the parser could not read (ERROR nodes) that a parameter's type
+     * test met, so each is scanned once per file run, not once per parameter.
+     * A slot whose id is NULL is empty. */
+    struct {
+        const void *id;
+        TSNode tps;
+    } tp_memo[4];
+    int tp_memo_next;
 } KotlinLSPContext;
 
 /* Initialize a KotlinLSPContext for processing one file. */

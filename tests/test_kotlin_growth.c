@@ -230,6 +230,39 @@ static int kts_interleave_sig(const char *root, int k) {
     free(body);
     return rc;
 }
+/* One file of n top-level functions (`wide`) or of one class with n methods,
+ * each with two parameters of plainly named types (Int, String): each
+ * parameter's type is tested against the type parameters of the declarations
+ * around it. */
+static int kts_wide(const char *root, int n, bool in_class) {
+    char path[1200];
+    snprintf(path, sizeof(path), "%s/src/main/kotlin/w/Wide.kt", root);
+    size_t cap = (size_t)n * 96 + 64;
+    char *body = (char *)malloc(cap);
+    if (!body) {
+        return -1;
+    }
+    size_t at = (size_t)snprintf(body, cap, "package w\n\n%s", in_class ? "class Wide {\n" : "");
+    for (int j = 0; j < n && at < cap; j++) {
+        at += (size_t)snprintf(body + at, cap - at, "%sfun f%d(a: Int, b: String): Int = a + %d\n",
+                               in_class ? "    " : "", j, j);
+    }
+    if (in_class && at < cap) {
+        at += (size_t)snprintf(body + at, cap - at, "}\n");
+    }
+    int rc = at < cap ? th_write_file(path, body) : -1;
+    free(body);
+    return rc;
+}
+
+static int kts_wide_file(const char *root, int n) {
+    return kts_wide(root, n, false);
+}
+
+static int kts_wide_class(const char *root, int n) {
+    return kts_wide(root, n, true);
+}
+
 /* Index a fresh corpus of size n on the given route (and project name,
  * unless NULL: the path's otherwise); the definitions the cross pass
  * registered per file, summed. Returns 0 on any failure, a run on the other
@@ -434,6 +467,20 @@ TEST(kotlin_growth_library_state_beside_n_states) {
     PASS();
 }
 
+/* A parameter's type is tested against the type parameters of the
+ * declarations around it, not against every declaration of the file or the
+ * class body: one file of n functions, or one class of n methods, costs work
+ * linear in n. */
+TEST(kotlin_growth_wide_file_parameters) {
+    ASSERT_TRUE(kts_engine_linear("one file of n two-parameter functions", kts_wide_file));
+    PASS();
+}
+
+TEST(kotlin_growth_wide_class_parameters) {
+    ASSERT_TRUE(kts_engine_linear("one class of n two-parameter methods", kts_wide_class));
+    PASS();
+}
+
 TEST(kotlin_growth_same_package_sequential) {
     ASSERT_TRUE(kts_linear("one package of n files", kts_same_package, TEST_ROUTE_SEQUENTIAL));
     PASS();
@@ -470,4 +517,6 @@ SUITE(kotlin_growth) {
     RUN_TEST(kotlin_growth_reach_work_independent_of_project_name);
     RUN_TEST(kotlin_growth_interleaving_reach);
     RUN_TEST(kotlin_growth_library_state_beside_n_states);
+    RUN_TEST(kotlin_growth_wide_file_parameters);
+    RUN_TEST(kotlin_growth_wide_class_parameters);
 }
