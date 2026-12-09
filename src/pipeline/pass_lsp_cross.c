@@ -6189,7 +6189,11 @@ static size_t pxc_kt_view_each_admitted(const void *ud,
     for (int i = 0; i < v->import_count; i++) {
         pxc_kt_admit_entry(v, v->imports[i], fn, arg, &count);
     }
-    for (int i = 0; idx->kt_member_off && i < v->reach_count; i++) {
+    /* reach_count first: a view with reach took kt_reach_lock (pxc_kt_reach_of)
+     * after the groups were built, so its reads of them are ordered after the
+     * build; a view without reach (no seeds) never took the lock and must not
+     * read kt_member_off, which another worker may be writing. */
+    for (int i = 0; i < v->reach_count && idx->kt_member_off; i++) {
         const pxc_kt_group_t *g = v->reach[i];
         const int32_t *iv = idx->kt_iv + g->iv_off;
         for (int q = 0; q < g->iv_count; q++) {
