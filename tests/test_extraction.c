@@ -9985,6 +9985,66 @@ TEST(extract_ts_route_handler_after_inline_middleware) {
     PASS();
 }
 
+/* The route registration whose path is `path`, or NULL. */
+static const CBMCall *find_route_call(CBMFileResult *r, const char *path) {
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->first_string_arg && strcmp(c->first_string_arg, path) == 0) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+/* #2883: axum passes the handler through a method-router constructor,
+ * `.route("/p", get(handler))`, so the handler argument is a call and no
+ * HANDLES edge was ever recorded for an axum route. The handler is that
+ * constructor's single argument, whether written bare or path-qualified. */
+TEST(extract_rust_axum_route_handler_in_method_router_issue2883) {
+    CBMFileResult *r = extract("use axum::{routing::get, Router};\n"
+                               "async fn list_items() -> &'static str { \"list\" }\n"
+                               "async fn create_item() -> &'static str { \"create\" }\n"
+                               "fn app() -> Router {\n"
+                               "    Router::new()\n"
+                               "        .route(\"/items\", get(list_items))\n"
+                               "        .route(\"/items/new\", axum::routing::post(create_item))\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/main.rs");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *list = find_route_call(r, "/items");
+    ASSERT_NOT_NULL(list);
+    ASSERT_NOT_NULL(list->second_arg_name);
+    ASSERT_STR_EQ(list->second_arg_name, "list_items");
+    const CBMCall *create = find_route_call(r, "/items/new");
+    ASSERT_NOT_NULL(create);
+    ASSERT_NOT_NULL(create->second_arg_name);
+    ASSERT_STR_EQ(create->second_arg_name, "create_item");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Only a method-router constructor is unwrapped. Any other call in the
+ * handler position (a factory, a layer, a chained `get(a).post(b)` that names
+ * two handlers) still records no handler rather than a guessed one. */
+TEST(extract_rust_route_handler_other_calls_unbound_issue2883) {
+    CBMFileResult *r = extract("async fn a() {}\n"
+                               "async fn b() {}\n"
+                               "fn app(r: Router) -> Router {\n"
+                               "    r.route(\"/factory\", make_handler(a))\n"
+                               "     .route(\"/chained\", get(a).post(b))\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/main.rs");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *factory = find_route_call(r, "/factory");
+    ASSERT_NOT_NULL(factory);
+    ASSERT_NULL(factory->second_arg_name);
+    const CBMCall *chained = find_route_call(r, "/chained");
+    ASSERT_NOT_NULL(chained);
+    ASSERT_NULL(chained->second_arg_name);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Issue #1009 (composed builders): a builder whose template inlines an earlier
  * builder's call plus a query string: `return \`${basePath(id)}?${params}\``.
  * The known-substitution is inlined and the query string is truncated, so the
@@ -19692,6 +19752,8 @@ SUITE(extraction) {
     RUN_TEST(extract_ts_await_generic_call_issue2210);
     RUN_TEST(extract_ts_route_handler_after_named_middleware);
     RUN_TEST(extract_ts_route_handler_after_inline_middleware);
+    RUN_TEST(extract_rust_axum_route_handler_in_method_router_issue2883);
+    RUN_TEST(extract_rust_route_handler_other_calls_unbound_issue2883);
     RUN_TEST(extract_ts_url_builder_composed_issue1009);
     RUN_TEST(extract_c_url_builder_gated_issue1009);
     RUN_TEST(extract_ts_url_builder_mixed_returns_issue1009);
