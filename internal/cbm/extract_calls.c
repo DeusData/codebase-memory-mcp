@@ -3670,6 +3670,44 @@ static const char *php_class_route_handler(CBMExtractCtx *ctx, TSNode arg) {
     return php_is_identifier(method) ? cbm_arena_sprintf(ctx->arena, "%s::%s", cls, method) : NULL;
 }
 
+/* axum's method-router constructors (axum::routing::get, ...). */
+static bool rust_is_axum_method_router(const char *name) {
+    static const char *const verbs[] = {"get",  "post",    "put",   "delete",  "patch",
+                                        "head", "options", "trace", "connect", "any"};
+    for (size_t i = 0; name && i < sizeof(verbs) / sizeof(verbs[0]); i++) {
+        if (strcmp(name, verbs[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* #2883: axum registers `.route("/p", get(handler))`, so the handler sits
+ * inside a method-router call. Returns that call's single bare-identifier
+ * argument, or NULL for any other call (a factory, a layer, a chained
+ * `get(a).post(b)`), which keeps those unbound rather than guessed. */
+static const char *rust_axum_route_handler(CBMExtractCtx *ctx, TSNode arg) {
+    if (strcmp(ts_node_type(arg), "call_expression") != 0) {
+        return NULL;
+    }
+    TSNode fn = ts_node_child_by_field_name(arg, TS_FIELD("function"));
+    TSNode inner = ts_node_child_by_field_name(arg, TS_FIELD("arguments"));
+    if (ts_node_is_null(fn) || ts_node_is_null(inner) || ts_node_named_child_count(inner) != 1) {
+        return NULL;
+    }
+    if (strcmp(ts_node_type(fn), "scoped_identifier") == 0) {
+        fn = ts_node_child_by_field_name(fn, TS_FIELD("name"));
+    }
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "identifier") != 0 ||
+        !rust_is_axum_method_router(cbm_node_text(ctx->arena, fn, ctx->source))) {
+        return NULL;
+    }
+    TSNode handler = ts_node_named_child(inner, 0);
+    return strcmp(ts_node_type(handler), "identifier") == 0
+               ? cbm_node_text(ctx->arena, handler, ctx->source)
+               : NULL;
+}
+
 static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
     /* The LAST eligible argument wins, and every argument is examined.
      * Express, Fastify, gin and Laravel all put middleware between the route
@@ -3691,6 +3729,13 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
             const char *class_handler = php_class_route_handler(ctx, arg2);
             if (class_handler) {
                 handler = class_handler;
+                continue;
+            }
+        }
+        if (ctx->language == CBM_LANG_RUST) {
+            const char *axum_handler = rust_axum_route_handler(ctx, arg2);
+            if (axum_handler) {
+                handler = axum_handler;
                 continue;
             }
         }

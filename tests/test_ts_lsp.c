@@ -5157,11 +5157,40 @@ TEST(tslsp_eval_memo_bounds_spread_bomb_work) {
 
     /* Same thread ran the eval: the seam reads its final budget state. */
     ASSERT_FALSE(cbm_ts_lsp_test_budget_warned());
-    long budget0 = 1000000 + (long)strlen(src) * 64;
-    long consumed = budget0 - cbm_ts_lsp_test_budget_remaining();
+    int64_t budget0 = 1000000 + (int64_t)strlen(src) * 64;
+    int64_t consumed = budget0 - cbm_ts_lsp_test_budget_remaining();
     ASSERT_LT(consumed, 100000);
 
     cbm_free_result(r);
+    PASS();
+}
+
+/* The type-text budget is 64-bit on every platform. A cross registry build
+ * arms it from the definition count, 1024 units of source per definition and
+ * 64 budget units per unit of source, so from 32,768 definitions on it passes
+ * 2^31. In a 32-bit `long`, as on Windows, that overflowed: a UBSan trap on the
+ * windows-11-arm leg, and on the other Windows builds a budget wrapped negative,
+ * which reads as unlimited, where Linux and macOS kept their bound. Every
+ * definition here is PHP, which the build skips, so none of the budget is
+ * spent and the exact armed value remains. Only a Windows build fails this
+ * without the fix (macOS and Linux have a 64-bit `long`). */
+TEST(tslsp_type_budget_is_64_bit_on_every_platform) {
+    enum { NDEFS = 40000 };
+    CBMLSPDef *defs = (CBMLSPDef *)calloc(NDEFS, sizeof(*defs));
+    ASSERT_NOT_NULL(defs);
+    for (int i = 0; i < NDEFS; i++) {
+        defs[i].lang = CBM_LANG_PHP;
+    }
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    int64_t remaining = cbm_ts_lsp_test_budget_remaining();
+    bool warned = cbm_ts_lsp_test_budget_warned();
+    cbm_arena_destroy(&arena);
+    free(defs);
+    ASSERT_NOT_NULL(reg);
+    ASSERT_FALSE(warned);
+    ASSERT_EQ(remaining, 1000000 + (int64_t)NDEFS * 1024 * 64); /* 2,622,440,000 */
     PASS();
 }
 
@@ -5699,6 +5728,7 @@ SUITE(ts_lsp) {
 
     /* Expression-eval complexity guard. */
     RUN_TEST(tslsp_eval_memo_bounds_spread_bomb_work);
+    RUN_TEST(tslsp_type_budget_is_64_bit_on_every_platform);
 
     /* Ordinary same-leaf occurrence identity (JS / TS / TSX). */
     RUN_TEST(tslsp_js_ordinary_same_leaf_calls_join_by_exact_site);
