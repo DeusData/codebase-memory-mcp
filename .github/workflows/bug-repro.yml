@@ -79,6 +79,9 @@ jobs:
             mingw-w64-clang-x86_64-zlib
             make
             git
+      - name: Pin the CLANG64 toolchain (LLVM 22.1.8, mingw-w64 r426)
+        shell: msys2 {0}
+        run: scripts/ci/msys2-pin-clang64-toolchain.sh
 
       - name: Run bug-reproduction board
         shell: msys2 {0}
