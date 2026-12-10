@@ -1431,14 +1431,40 @@ TEST(site_bind_dart_failed_walk_keeps_what_main_keeps) {
     PASS();
 }
 
-/* A record named after a receiver (`size` in `size.toString()`, a tear-off)
- * is no call of the method of that name. */
+/* A name read as a receiver (`size` in `size.toString()`, a tear-off) is no
+ * call of the method of that name (#3074): the clean extraction records no
+ * call named after it, and on both routes no CALLS edge of any strategy runs
+ * from the caller to the method, although the class declares one. */
 TEST(site_bind_dart_receiver_named_has_no_answer) {
-    static const sb_dart_abstain_t in[] = {
-        {"lib/receiver.dart",
-         "class Job {\n  int size() => 1;\n  void run() {\n    size.toString();\n  }\n}\n", "size",
-         4, true, false, false, false, "lib.receiver.Job.run", "lib.receiver.Job.size", false}};
-    ASSERT_TRUE(sb_dart_abstains("receiver", in, SB_NFILES(in)));
+    static const char text[] =
+        "class Job {\n  int size() => 1;\n  void run() {\n    size.toString();\n  }\n}\n";
+    CBMFileResult *r = cbm_extract_file(text, (int)strlen(text), CBM_LANG_DART, "t",
+                                        "lib/receiver.dart", 0, NULL, NULL);
+    ASSERT_NOT_NULL(r);
+    bool clean = !r->has_error && !r->tree_has_error && !r->parse_incomplete;
+    bool recorded = sb_dart_call_at(r, "size", 4) != NULL;
+    cbm_free_result(r);
+    ASSERT_TRUE(clean);
+    ASSERT_FALSE(recorded);
+
+    const sb_src_t files[] = {{"lib/receiver.dart", text}};
+    char *tmp = th_mktempdir("sb_dart_receiver");
+    ASSERT_NOT_NULL(tmp);
+    char dir[512];
+    char seq[512];
+    char par[512];
+    snprintf(dir, sizeof(dir), "%s/app", tmp);
+    snprintf(seq, sizeof(seq), "%s/seq.db", tmp);
+    snprintf(par, sizeof(par), "%s/par.db", tmp);
+    int ok = sb_dart_write(dir, files, 1, 55) == 0 && sb_dart_both(dir, seq, par) == 0;
+    if (ok) {
+        ok &= sb_expect(seq, "sequential", "CALLS", "lib.receiver.Job.run",
+                        "lib.receiver.Job.size", NULL);
+        ok &= sb_expect(par, "parallel", "CALLS", "lib.receiver.Job.run",
+                        "lib.receiver.Job.size", NULL);
+    }
+    th_cleanup(tmp);
+    ASSERT_TRUE(ok);
     PASS();
 }
 

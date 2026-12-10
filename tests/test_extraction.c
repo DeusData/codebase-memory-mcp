@@ -1710,8 +1710,10 @@ static const CBMCall *dart_call_at(const CBMFileResult *r, const char *callee, i
 
 /* --- Dart: a record says whether its name is a callee written bare. The
  * selector right after the identifier is the argument part (also with type
- * arguments); after any other selector the record names a receiver; a `new`
- * expression is no bare call. --- */
+ * arguments); a type name keeps its member selector (`Box.make()`, a static
+ * call, not bare); a `new` expression is no bare call. A name that is only
+ * read as a receiver (an import prefix, a variable, an indexed list) is no
+ * callee at all, so it gets no record (#3074). --- */
 TEST(dart_call_bare_shape) {
     CBMFileResult *r = extract("import 'package:app/tools.dart' as t;\n"
                                "class Box {\n"
@@ -1736,12 +1738,20 @@ TEST(dart_call_bare_shape) {
         int line;
         bool not_bare;
     } want[] = {{"Box", 3, false}, {"helper", 7, false}, {"helper", 8, false},
-                {"t", 9, true},    {"file", 10, true},   {"xs", 11, true},
                 {"Box", 12, true}, {"Box", 13, false},   {"Box", 14, true}};
     for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
         const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
         ASSERT_NOT_NULL(c);
         ASSERT_EQ(c->callee_not_bare, want[i].not_bare);
+    }
+    /* `t.helper()`, `file.value.clone()` and `xs[0]` call no `t`, `file` or
+     * `xs`: each is a receiver, so no record is named after it. */
+    static const struct {
+        const char *receiver;
+        int line;
+    } receivers[] = {{"t", 9}, {"file", 10}, {"xs", 11}};
+    for (size_t i = 0; i < sizeof(receivers) / sizeof(receivers[0]); i++) {
+        ASSERT_NULL(dart_call_at(r, receivers[i].receiver, receivers[i].line));
     }
     cbm_free_result(r);
     PASS();
@@ -7605,6 +7615,40 @@ static int count_calls_in_func(CBMFileResult *r, const char *callee, const char 
         }
     }
     return n;
+}
+
+/* #3074: Dart writes member access and invocation alike as a `selector` after
+ * the identifier. Reading a field, or calling a method on its value, is no
+ * call of the field's name. */
+TEST(dart_member_access_is_not_a_call_issue3074) {
+    CBMFileResult *r = extract("class Holder {\n"
+                               "  void attach() { _send?.fire(); }\n"
+                               "  bool busy() => _send!.sending;\n"
+                               "  int size(List l) => l.length;\n"
+                               "  void go() => _send('/real');\n"
+                               "  void typed() => make<int>();\n"
+                               "  void nullable() { onTick?.call(); }\n"
+                               "  void forced() { onDone!(); }\n"
+                               "  void both() { onStop!.call(); }\n"
+                               "  void factory() => Api.create();\n"
+                               "  void hidden() => _Api.create();\n"
+                               "}\n",
+                               CBM_LANG_DART, "t", "holder.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_calls_in_func(r, "_send", "attach"), 0);
+    ASSERT_EQ(count_calls_in_func(r, "_send", "busy"), 0);
+    ASSERT_EQ(count_calls_in_func(r, "l", "size"), 0);
+    /* Real invocations, and a type's static or named-constructor call, stay. */
+    ASSERT_EQ(count_calls_in_func(r, "_send", "go"), 1);
+    ASSERT_EQ(count_calls_in_func(r, "make", "typed"), 1);
+    ASSERT_EQ(count_calls_in_func(r, "onTick", "nullable"), 1);
+    ASSERT_EQ(count_calls_in_func(r, "onDone", "forced"), 1);
+    ASSERT_EQ(count_calls_in_func(r, "onStop", "both"), 1);
+    ASSERT_EQ(count_calls_in_func(r, "Api", "factory"), 1);
+    ASSERT_EQ(count_calls_in_func(r, "_Api", "hidden"), 1);
+    cbm_free_result(r);
+    PASS();
 }
 
 /* #1260: calls in `func` whose callee is "Run" or ends in ".Run", whatever
@@ -19729,6 +19773,7 @@ SUITE(extraction) {
     RUN_TEST(objc_implementation);
     RUN_TEST(dart_top_level_function);
     RUN_TEST(dart_def_range_covers_body);
+    RUN_TEST(dart_member_access_is_not_a_call_issue3074);
     RUN_TEST(rust_enum);
     RUN_TEST(zig_struct);
     RUN_TEST(cpp_function);
