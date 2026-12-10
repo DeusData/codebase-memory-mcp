@@ -513,6 +513,7 @@ typedef struct {
     uint32_t length;
     /* #2078: serve one "\n" at offset `length` -- see cbm_parse_source. */
     bool virtual_newline;
+    bool has_nul;
 } CBMStringInput;
 
 static const char *cbm_string_read(void *payload, uint32_t byte, TSPoint point,
@@ -527,8 +528,20 @@ static const char *cbm_string_read(void *payload, uint32_t byte, TSPoint point,
         *bytes_read = 0;
         return "";
     }
-    *bytes_read = self->length - byte;
-    return self->string + byte;
+    const char *chunk = self->string + byte;
+    uint32_t remaining = self->length - byte;
+    if (self->has_nul) {
+        if (*chunk == '\0') {
+            *bytes_read = 1;
+            return "\x01";
+        }
+        const char *nul = memchr(chunk, '\0', remaining);
+        if (nul) {
+            remaining = (uint32_t)(nul - chunk);
+        }
+    }
+    *bytes_read = remaining;
+    return chunk;
 }
 
 /* Where the parser stands after reading all `len` real bytes. */
@@ -567,7 +580,8 @@ static TSPoint cbm_source_end_point(const char *source, uint32_t len) {
  * A file that is empty or already ends in "\n" is parsed exactly as before. */
 TSTree *cbm_parse_source(TSParser *parser, const char *source, uint32_t source_len,
                          TSParseOptions opts) {
-    CBMStringInput input = {source, source_len, source_len > 0 && source[source_len - 1] != '\n'};
+    CBMStringInput input = {source, source_len, source_len > 0 && source[source_len - 1] != '\n',
+                            source_len > 0 && memchr(source, '\0', source_len) != NULL};
     TSInput ts_input = {&input, cbm_string_read, TSInputEncodingUTF8, NULL};
     TSTree *tree = ts_parser_parse_with_options(parser, NULL, ts_input, opts);
     if (tree && input.virtual_newline) {
@@ -4202,8 +4216,23 @@ static CBMFileResult *extract_file_ex_body(
     cbm_test_declarations_finish(&ctx);
     cbm_extract_imports(&ctx);
     cbm_extract_python_namespace_facts(&ctx);
-    cbm_extract_unified(&ctx);
-    cbm_extract_scope(&ctx);
+    // The scope facts (extract_scope.c) step on the unified walk's cursor: one
+    // traversal of the tree for both. Begin reads the file's definitions and
+    // imports here, before the unified walk: nothing the unified walk runs may
+    // add or change a definition or an import.
+    CBMScopeWalk *scope = cbm_scope_begin(&ctx);
+    bool scope_alone = false;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* CBM_TEST_SCOPE_SOLO: the scope walk on its own after the unified walk,
+     * the other side of the tests that compare the two routes. */
+    const char *scope_solo = getenv("CBM_TEST_SCOPE_SOLO");
+    scope_alone = scope_solo && scope_solo[0];
+#endif
+    cbm_extract_unified_scoped(&ctx, scope_alone ? NULL : scope);
+    if (scope_alone) {
+        cbm_scope_walk_tree(scope);
+    }
+    cbm_scope_end(scope);
     cbm_swift_type_imports(result, language);
     if (cbm_lang_needs_cpp_branch_views(language)) {
         extract_cpp_branch_views(&ctx, ts_lang, timeout_micros);
@@ -4355,7 +4384,7 @@ static CBMFileResult *extract_file_ex_body(
             TSParser *pp_parser = get_thread_parser(ts_lang, language);
             if (pp_parser) {
                 ts_parser_reset(pp_parser);
-                CBMStringInput pp_input = {expanded, (uint32_t)expanded_len, false};
+                CBMStringInput pp_input = {expanded, (uint32_t)expanded_len, false, false};
                 TSInput pp_ts_input = {
                     &pp_input,
                     cbm_string_read,

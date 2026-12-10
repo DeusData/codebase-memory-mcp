@@ -131,6 +131,9 @@ jobs:
             python
             unzip
             zip
+      - name: Pin the CLANG64 toolchain (LLVM 22.1.8, mingw-w64 r426)
+        shell: msys2 {0}
+        run: scripts/ci/msys2-pin-clang64-toolchain.sh
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

@@ -410,7 +410,7 @@ static const char pc_import_blocked[] = "";
 
 static bool pc_external_import_lang(CBMLanguage lang) {
     return lang == CBM_LANG_PYTHON || lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT ||
-           lang == CBM_LANG_TSX;
+           lang == CBM_LANG_TSX || lang == CBM_LANG_GO;
 }
 
 /* Whether an import can name an external module at all: a relative path
@@ -422,6 +422,11 @@ static bool pc_import_may_be_external(CBMLanguage lang, const CBMImport *imp) {
     }
     if (lang == CBM_LANG_PYTHON) {
         return true;
+    }
+    /* Go: the standard library's client only (#2538); `http.Get` names it by
+     * nothing but the import. */
+    if (lang == CBM_LANG_GO) {
+        return strcmp(m, "net/http") == 0;
     }
     return m[0] != '/' && m[0] != '~' && m[0] != '#' && strncmp(m, "@/", PAIR_LEN) != 0;
 }
@@ -546,7 +551,11 @@ cbm_svc_kind_t cbm_pipeline_external_import_service(cbm_external_import_index_t 
     if (!index || !gbuf || !spelled || spelled_sz == 0 || !callee || !callee[0] || !u || !u[0] ||
         !pc_external_import_lang(lang) || call->requires_lsp_resolution ||
         (lang == CBM_LANG_PYTHON && call->callee_is_locally_bound) ||
-        cbm_service_pattern_route_method(callee) != NULL ||
+        /* Go's `.Get` / `.Post` are route verbs too, but a call bound to
+         * net/http is a request, with an absolute URL or with the path left of
+         * `base + "/x"`: net/http registers routes with Handle / HandleFunc. */
+        (lang == CBM_LANG_GO ? u[0] != '/' && strstr(u, "://") == NULL
+                             : cbm_service_pattern_route_method(callee) != NULL) ||
         cbm_service_pattern_is_global_fetch(callee)) {
         return CBM_SVC_NONE;
     }
@@ -812,8 +821,13 @@ static bool emit_http_async_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                call);
     }
     const char *edge_type = (svc == CBM_SVC_HTTP) ? "HTTP_CALLS" : "ASYNC_CALLS";
-    const char *method =
-        (svc == CBM_SVC_HTTP) ? cbm_service_pattern_http_method(call->callee_name) : NULL;
+    const char *method = NULL;
+    if (svc == CBM_SVC_HTTP) {
+        method = cbm_service_pattern_http_method(call->callee_name);
+        if (!method && res && res->qualified_name) {
+            method = cbm_service_pattern_http_method(res->qualified_name);
+        }
+    }
     const char *broker =
         (svc == CBM_SVC_ASYNC) ? cbm_service_pattern_broker(res->qualified_name) : NULL;
     int64_t route_id = create_svc_route_node(ctx, url_or_topic, svc, method, broker);
@@ -972,9 +986,12 @@ static int calls_emit_unresolved_service(cbm_pipeline_ctx_t *ctx, const CBMCall 
                                          const cbm_gbuf_node_t *source_node, const char *module_qn,
                                          const char **imp_keys, const char **imp_vals,
                                          int imp_count, const char *route_mount, CBMLanguage lang,
-                                         CBMCallEvidence *evidence) {
-    if (calls_emit_route_call(ctx, call, source_node, module_qn, imp_keys, imp_vals, imp_count,
-                              route_mount, lang, evidence)) {
+                                         bool rust_external, CBMCallEvidence *evidence) {
+    /* Proven non-HTTP Rust external targets (std/seeded crates like HashMap::get)
+     * are not route registrations; this assumes no router crate is seeded in
+     * rust_crates_seed.c. MUST match pass_parallel.c. */
+    if (!rust_external && calls_emit_route_call(ctx, call, source_node, module_qn, imp_keys,
+                                                imp_vals, imp_count, route_mount, lang, evidence)) {
         return SKIP_ONE;
     }
     cbm_svc_kind_t svc = cbm_service_pattern_match(call->callee_name);
@@ -1210,12 +1227,15 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
             emit_http_async_edge(ctx, &routed, source_node, NULL, &svc_res, CBM_SVC_HTTP, false);
         return SKIP_ONE;
     }
-    /* A PHP call on a proven vendor class is classified by that class
-     * (#1186): it skips the registry below, so the route-verb fallback would
-     * otherwise mint a route registration for `GuzzleClient::get('/x')`. An
-     * LSP row with a graph target returned above. MUST match pass_parallel.c. */
+    /* A PHP call on a proven vendor class (#1186) or a Rust call on a proven
+     * external crate client (#3114) is classified by that external QN: it skips
+     * the registry below, so the route-verb fallback would otherwise mint a
+     * route registration for `GuzzleClient::get('/x')` or `client.get("/x")`.
+     * An LSP row with a graph target returned above. MUST match pass_parallel.c. */
+    bool rust_external = lsp && cbm_pipeline_rust_external_target(
+                                    lang, lsp->strategy, lsp->callee_qn, ctx->project_name);
     cbm_svc_kind_t csvc;
-    const char *svc_name = cbm_pipeline_service_name(call, lsp, &csvc);
+    const char *svc_name = cbm_pipeline_service_name(call, lsp, rust_external, &csvc);
     cbm_resolution_t svc_res = {.qualified_name = svc_name,
                                 .confidence = PC_SVC_PATTERN_CONF,
                                 .strategy = "service_pattern",
@@ -1263,8 +1283,6 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
 
     /* A Rust call the LSP placed on an EXTERNAL symbol has no graph node. The
      * textual registry must not bind it to a same-named project method. */
-    bool rust_external = lsp && cbm_pipeline_rust_external_target(
-                                    lang, lsp->strategy, lsp->callee_qn, ctx->project_name);
     cbm_resolution_t res = {0};
     if (swift_candidates >= 0) {
         res =
@@ -1292,6 +1310,13 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         cbm_pipeline_emit_spawn(ctx->gbuf, source_node, call, &spawn);
         return SKIP_ONE;
     }
+    /* Go: `http.Get` under `import "net/http"` names that package, whatever
+     * project `Get` the registry matched by name (#2538). MUST match
+     * pass_parallel.c. */
+    if (lang == CBM_LANG_GO && calls_emit_import_service(ctx, call, source_node, rel, lang, imports,
+                                                         ext_imports, evidence)) {
+        return SKIP_ONE;
+    }
     if (!res.qualified_name || res.qualified_name[0] == '\0') {
         /* Resolution is empty when the callee belongs to an EXTERNAL client
          * library whose source is not in the indexed tree (e.g. `requests.get`,
@@ -1313,7 +1338,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
          * like the parallel path's callee_suffix fallback; without this the
          * sequential path minted zero Route nodes for such files. */
         if (calls_emit_unresolved_service(ctx, call, source_node, module_qn, imp_keys, imp_vals,
-                                          imp_count, route_mount, lang, evidence)) {
+                                          imp_count, route_mount, lang, rust_external, evidence)) {
             return SKIP_ONE;
         }
         return calls_emit_import_service(ctx, call, source_node, rel, lang, imports, ext_imports,
@@ -1374,10 +1399,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                 lang == CBM_LANG_SWIFT;
     /* Bare-call local-binding suppression. A member call has a receiver the
      * guard above can reason about; a bare `run()` has none, so that guard
-     * cannot see this class at all. Python-only today because the extraction
-     * flag is set only for Python — this gate MUST match pass_parallel.c's
-     * exactly, for the same divergence reason noted above. */
-    bool suppress_weak_local_binding = lang == CBM_LANG_PYTHON;
+     * cannot see this class at all. The language set is the one the extractor
+     * sets the flag for, and lives in the helper so that this gate and
+     * pass_parallel.c's cannot diverge. */
+    bool suppress_weak_local_binding = cbm_weak_local_binding_guard_lang(lang);
     /* The member guard's one exemption (Python, self/cls-rooted receiver,
      * unique_name, not a builtin type's method) — see
      * cbm_weak_member_unique_name_exempt. MUST match pass_parallel.c exactly. */

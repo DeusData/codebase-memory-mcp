@@ -362,19 +362,25 @@ static inline bool cbm_pipeline_lsp_external_receiver(const CBMResolvedCall *res
 }
 
 /* The service-pattern name of a call: its callee text, or, when that names no
- * service and the LSP proved the receiver a vendor class, the vendor method
- * (`GuzzleClient::get` -> `GuzzleHttp.Client.get`). The extractor names a
- * scoped call by its method alone, and such a call never reaches the
- * registry, so the vendor class is its only service evidence (#1186). */
+ * service and the LSP proved the receiver/target is an external client library
+ * — PHP vendor class (`GuzzleClient::get` -> `GuzzleHttp.Client.get`, #1186)
+ * or Rust external crate client (`c.get` -> `reqwest.Client.get`, #3114) —
+ * that external QN. For Rust external HTTP targets, require a known HTTP verb
+ * suffix so non-request helpers (`reqwest.Url.parse`) do not mint HTTP_CALLS. */
 static inline const char *cbm_pipeline_service_name(const CBMCall *call,
                                                     const CBMResolvedCall *external,
-                                                    cbm_svc_kind_t *kind) {
+                                                    bool rust_external, cbm_svc_kind_t *kind) {
     *kind = cbm_service_pattern_match(call->callee_name);
-    if (*kind == CBM_SVC_NONE && cbm_pipeline_lsp_external_receiver(external) &&
-        external->callee_qn && external->callee_qn[0]) {
-        *kind = cbm_service_pattern_match(external->callee_qn);
-        if (*kind != CBM_SVC_NONE) {
-            return external->callee_qn;
+    if (*kind == CBM_SVC_NONE && external && external->callee_qn && external->callee_qn[0]) {
+        bool php_ext = cbm_pipeline_lsp_external_receiver(external);
+        if (php_ext || rust_external) {
+            cbm_svc_kind_t ext_kind = cbm_service_pattern_match(external->callee_qn);
+            if (ext_kind != CBM_SVC_NONE &&
+                (!rust_external || ext_kind != CBM_SVC_HTTP ||
+                 cbm_service_pattern_http_method(external->callee_qn) != NULL)) {
+                *kind = ext_kind;
+                return external->callee_qn;
+            }
         }
     }
     return call->callee_name;
