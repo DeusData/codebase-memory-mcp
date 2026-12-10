@@ -12492,6 +12492,62 @@ TEST(tool_project_path_resolves_owning_project_issue1690) {
     PASS();
 }
 
+/* #3132: while an async index job for a project is queued or running, its
+ * store does not exist yet. A read tool must say so and point at the status
+ * poll, not claim that nothing was ever indexed. */
+static char *i3132_status(void *context, const char *project) {
+    char json[CBM_SZ_256];
+    snprintf(json, sizeof(json), "{\"project\":\"%s\",\"state\":\"%s\"}", project,
+             (const char *)context);
+    return cbm_mcp_text_result(json, false);
+}
+
+TEST(tool_read_before_async_index_reports_pending_job_issue3132) {
+    char cache[CBM_SZ_256];
+    snprintf(cache, sizeof(cache), "/tmp/cbm-i3132c-XXXXXX");
+    if (!cbm_mkdtemp(cache)) {
+        FAIL("mkdtemp failed");
+    }
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? cbm_strdup(saved_cache) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    static const char *const pending[] = {"queued", "running"};
+    for (size_t i = 0; i < sizeof(pending) / sizeof(pending[0]); i++) {
+        cbm_mcp_server_set_index_status_provider(srv, i3132_status, (void *)pending[i]);
+        char *r = cbm_mcp_handle_tool(srv, "get_graph_schema", "{\"project\":\"pending-3132\"}");
+        ASSERT_NOT_NULL(r);
+        char *text = extract_text_content(r);
+        ASSERT_NOT_NULL(text);
+        ASSERT_NOT_NULL(strstr(text, "project is still being indexed"));
+        ASSERT_NOT_NULL(strstr(text, pending[i]));
+        ASSERT_NOT_NULL(strstr(text, "status: true"));
+        ASSERT_NULL(strstr(text, "No projects indexed yet"));
+        free(text);
+        free(r);
+    }
+
+    /* A finished job leaves the ordinary answer in place. */
+    cbm_mcp_server_set_index_status_provider(srv, i3132_status, (void *)"succeeded");
+    char *r = cbm_mcp_handle_tool(srv, "get_graph_schema", "{\"project\":\"pending-3132\"}");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "No projects indexed yet"));
+    ASSERT_NULL(strstr(r, "still being indexed"));
+    free(r);
+
+    cbm_mcp_server_free(srv);
+    if (saved_cache_copy) {
+        cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+        free(saved_cache_copy);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    th_rmtree(cache);
+    PASS();
+}
+
 /* #1025: agents pass the repo FOLDER name ("codebase-memory-mcp"), but
  * indexed project names derive from the full path
  * (E:\project\graph\x -> "E-project-graph-x"), so exact lookup fails with
@@ -29271,6 +29327,7 @@ SUITE(mcp) {
     RUN_TEST(tool_get_architecture_accepts_project_name_alias_issue640);
     RUN_TEST(tool_search_graph_accepts_project_name_alias_issue640);
     RUN_TEST(tool_project_path_resolves_owning_project_issue1690);
+    RUN_TEST(tool_read_before_async_index_reports_pending_job_issue3132);
     RUN_TEST(tool_project_arg_resolves_unique_tail_issue1025);
     RUN_TEST(tool_project_arg_resolves_non_ascii_folder_issue1827);
     RUN_TEST(tool_index_repository_reuses_existing_project_for_root_issue2134);
