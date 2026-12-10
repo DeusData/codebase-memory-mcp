@@ -3807,6 +3807,29 @@ static CBMCallEvidence *resolve_evidence_new(const resolve_ctx_t *rc, const CBMF
     return evidence;
 }
 
+/* A callee an import binds to an external client library (`send` under
+ * `from paho.mqtt import publish as send`): spelled through its import, then
+ * classified. True when it made a service edge. MUST match pass_calls.c. */
+static bool emit_import_binding_edge(resolve_ctx_t *rc, resolve_worker_state_t *ws,
+                                     cbm_external_import_index_t *ext_imports,
+                                     const CBMFileResult *result, const char *rel, CBMLanguage lang,
+                                     const cbm_gbuf_node_t *source_node, const CBMCall *call) {
+    char spelled[CBM_SZ_512];
+    cbm_svc_kind_t isvc = cbm_pipeline_external_import_service(
+        ext_imports, rc->main_gbuf, rc->project_name, rel, lang, &result->imports, call, spelled,
+        sizeof(spelled));
+    if (isvc == CBM_SVC_NONE) {
+        return false;
+    }
+    CBMCall through = *call;
+    through.callee_name = spelled;
+    cbm_resolution_t imp_res = {
+        .qualified_name = spelled, .confidence = PP_HALF_CONF, .strategy = "import_binding"};
+    emit_http_async_service_edge(ws->local_edge_buf, source_node, &through, &imp_res, isvc,
+                                 through.first_string_arg);
+    return true;
+}
+
 /* Resolve calls for one file and emit CALLS/HTTP_CALLS/ASYNC_CALLS edges. */
 static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFileResult *result,
                                const char *rel, const char *module_qn, const char **imp_keys,
@@ -4023,8 +4046,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                     /* Swift initializer calls only — see pass_calls.c */
                                     lang == CBM_LANG_SWIFT;
         /* Bare-call local-binding suppression — see the note in pass_calls.c.
-         * This gate MUST stay identical to the one there. */
-        bool suppress_weak_local_binding = lang == CBM_LANG_PYTHON;
+         * The shared helper keeps this gate identical to the one there. */
+        bool suppress_weak_local_binding = cbm_weak_local_binding_guard_lang(lang);
         /* The member guard's one exemption — MUST match pass_calls.c exactly. */
         /* #1355: same guard as pass_calls.c, and joined to drop_plain_call for
          * the same reason — a `continue` here would also skip route/HTTP/CONFIG
@@ -4148,6 +4171,14 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             continue;
         }
 
+        /* Go: `http.Get` under `import "net/http"` names that package, whatever
+         * project `Get` the registry matched by name (#2538). MUST match
+         * pass_calls.c. */
+        if (lang == CBM_LANG_GO && !lsp_target &&
+            emit_import_binding_edge(rc, ws, &ext_imports, result, rel, lang, source_node, call)) {
+            continue;
+        }
+
         if (!res.qualified_name || res.qualified_name[0] == '\0') {
             if (cbm_service_pattern_route_method(call->callee_name) != NULL) {
                 cbm_resolution_t fake_res = {.qualified_name = call->callee_name,
@@ -4177,23 +4208,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                  CBM_SVC_HTTP, u);
                 }
             } else {
-                /* A callee an import binds to an external client library
-                 * (`send` under `from paho.mqtt import publish as send`):
-                 * spelled through its import, then classified. MUST match
-                 * pass_calls.c. */
-                char spelled[CBM_SZ_512];
-                cbm_svc_kind_t isvc = cbm_pipeline_external_import_service(
-                    &ext_imports, rc->main_gbuf, rc->project_name, rel, lang, &result->imports,
-                    call, spelled, sizeof(spelled));
-                if (isvc != CBM_SVC_NONE) {
-                    CBMCall through = *call;
-                    through.callee_name = spelled;
-                    cbm_resolution_t imp_res = {.qualified_name = spelled,
-                                                .confidence = PP_HALF_CONF,
-                                                .strategy = "import_binding"};
-                    emit_http_async_service_edge(ws->local_edge_buf, source_node, &through,
-                                                 &imp_res, isvc, through.first_string_arg);
-                }
+                (void)emit_import_binding_edge(rc, ws, &ext_imports, result, rel, lang, source_node,
+                                               call);
             }
             continue;
         }
@@ -4627,6 +4643,17 @@ static void resolve_def_inherits(resolve_ctx_t *rc, resolve_worker_state_t *ws,
          * vendor class, never a same-named project class. Mirrors
          * pass_semantic.c. */
         if (cbm_pipeline_php_vendor_bound(php_vendor, def->base_classes[b])) {
+            continue;
+        }
+        /* #3124: a PHP base names one class by its full name. Mirrors
+         * pass_semantic.c. */
+        const cbm_gbuf_node_t *php_base = NULL;
+        if (cbm_pipeline_php_base_type(rc->main_gbuf, def, b, &php_base)) {
+            if (php_base && node->id != php_base->id) {
+                cbm_gbuf_insert_edge(ws->local_edge_buf, node->id, php_base->id,
+                                     cbm_semantic_base_edge_type(php_base), "{}");
+                ws->semantic_resolved++;
+            }
             continue;
         }
         /* Same order as the sequential semantic pass: an earlier sibling of

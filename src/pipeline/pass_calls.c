@@ -410,7 +410,7 @@ static const char pc_import_blocked[] = "";
 
 static bool pc_external_import_lang(CBMLanguage lang) {
     return lang == CBM_LANG_PYTHON || lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT ||
-           lang == CBM_LANG_TSX;
+           lang == CBM_LANG_TSX || lang == CBM_LANG_GO;
 }
 
 /* Whether an import can name an external module at all: a relative path
@@ -422,6 +422,11 @@ static bool pc_import_may_be_external(CBMLanguage lang, const CBMImport *imp) {
     }
     if (lang == CBM_LANG_PYTHON) {
         return true;
+    }
+    /* Go: the standard library's client only (#2538); `http.Get` names it by
+     * nothing but the import. */
+    if (lang == CBM_LANG_GO) {
+        return strcmp(m, "net/http") == 0;
     }
     return m[0] != '/' && m[0] != '~' && m[0] != '#' && strncmp(m, "@/", PAIR_LEN) != 0;
 }
@@ -546,7 +551,11 @@ cbm_svc_kind_t cbm_pipeline_external_import_service(cbm_external_import_index_t 
     if (!index || !gbuf || !spelled || spelled_sz == 0 || !callee || !callee[0] || !u || !u[0] ||
         !pc_external_import_lang(lang) || call->requires_lsp_resolution ||
         (lang == CBM_LANG_PYTHON && call->callee_is_locally_bound) ||
-        cbm_service_pattern_route_method(callee) != NULL ||
+        /* Go's `.Get` / `.Post` are route verbs too, but a call bound to
+         * net/http is a request, with an absolute URL or with the path left of
+         * `base + "/x"`: net/http registers routes with Handle / HandleFunc. */
+        (lang == CBM_LANG_GO ? u[0] != '/' && strstr(u, "://") == NULL
+                             : cbm_service_pattern_route_method(callee) != NULL) ||
         cbm_service_pattern_is_global_fetch(callee)) {
         return CBM_SVC_NONE;
     }
@@ -1292,6 +1301,13 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         cbm_pipeline_emit_spawn(ctx->gbuf, source_node, call, &spawn);
         return SKIP_ONE;
     }
+    /* Go: `http.Get` under `import "net/http"` names that package, whatever
+     * project `Get` the registry matched by name (#2538). MUST match
+     * pass_parallel.c. */
+    if (lang == CBM_LANG_GO && calls_emit_import_service(ctx, call, source_node, rel, lang, imports,
+                                                         ext_imports, evidence)) {
+        return SKIP_ONE;
+    }
     if (!res.qualified_name || res.qualified_name[0] == '\0') {
         /* Resolution is empty when the callee belongs to an EXTERNAL client
          * library whose source is not in the indexed tree (e.g. `requests.get`,
@@ -1374,10 +1390,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                 lang == CBM_LANG_SWIFT;
     /* Bare-call local-binding suppression. A member call has a receiver the
      * guard above can reason about; a bare `run()` has none, so that guard
-     * cannot see this class at all. Python-only today because the extraction
-     * flag is set only for Python — this gate MUST match pass_parallel.c's
-     * exactly, for the same divergence reason noted above. */
-    bool suppress_weak_local_binding = lang == CBM_LANG_PYTHON;
+     * cannot see this class at all. The language set is the one the extractor
+     * sets the flag for, and lives in the helper so that this gate and
+     * pass_parallel.c's cannot diverge. */
+    bool suppress_weak_local_binding = cbm_weak_local_binding_guard_lang(lang);
     /* The member guard's one exemption (Python, self/cls-rooted receiver,
      * unique_name, not a builtin type's method) — see
      * cbm_weak_member_unique_name_exempt. MUST match pass_parallel.c exactly. */
