@@ -1710,8 +1710,10 @@ static const CBMCall *dart_call_at(const CBMFileResult *r, const char *callee, i
 
 /* --- Dart: a record says whether its name is a callee written bare. The
  * selector right after the identifier is the argument part (also with type
- * arguments); after any other selector the record names a receiver; a `new`
- * expression is no bare call. --- */
+ * arguments); a type name keeps its member selector (`Box.make()`, a static
+ * call, not bare); a `new` expression is no bare call. A name that is only
+ * read as a receiver (an import prefix, a variable, an indexed list) is no
+ * callee at all, so it gets no record (#3074). --- */
 TEST(dart_call_bare_shape) {
     CBMFileResult *r = extract("import 'package:app/tools.dart' as t;\n"
                                "class Box {\n"
@@ -1736,12 +1738,20 @@ TEST(dart_call_bare_shape) {
         int line;
         bool not_bare;
     } want[] = {{"Box", 3, false}, {"helper", 7, false}, {"helper", 8, false},
-                {"t", 9, true},    {"file", 10, true},   {"xs", 11, true},
                 {"Box", 12, true}, {"Box", 13, false},   {"Box", 14, true}};
     for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
         const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
         ASSERT_NOT_NULL(c);
         ASSERT_EQ(c->callee_not_bare, want[i].not_bare);
+    }
+    /* `t.helper()`, `file.value.clone()` and `xs[0]` call no `t`, `file` or
+     * `xs`: each is a receiver, so no record is named after it. */
+    static const struct {
+        const char *receiver;
+        int line;
+    } receivers[] = {{"t", 9}, {"file", 10}, {"xs", 11}};
+    for (size_t i = 0; i < sizeof(receivers) / sizeof(receivers[0]); i++) {
+        ASSERT_NULL(dart_call_at(r, receivers[i].receiver, receivers[i].line));
     }
     cbm_free_result(r);
     PASS();
