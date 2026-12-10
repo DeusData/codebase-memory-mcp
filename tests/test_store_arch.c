@@ -1336,6 +1336,25 @@ TEST(adr_splice_is_idempotent) {
     PASS();
 }
 
+/* Populating an empty section must preserve the next heading on retries (#3280). */
+TEST(adr_splice_empty_section_preserves_next_heading) {
+    const char *docs[] = {
+        "Intro.\n\n## STACK\n## ARCHITECTURE\nLayered.\n",
+        "Intro.\r\n\r\n## STACK\r\n## ARCHITECTURE\r\nLayered.\r\n",
+    };
+    const char *expected[] = {
+        "Intro.\n\n## STACK\nPython 3.12\n## ARCHITECTURE\nLayered.\n",
+        "Intro.\r\n\r\n## STACK\r\nPython 3.12\r\n## ARCHITECTURE\r\nLayered.\r\n",
+    };
+    for (size_t i = 0; i < sizeof(docs) / sizeof(docs[0]); i++) {
+        CHECK_SPLICE(docs[i], "STACK", "Python 3.12\n", expected[i]);
+        CHECK_SPLICE(expected[i], "STACK", "Python 3.12\n", expected[i]);
+        CHECK_SPLICE(docs[i], "STACK", "", docs[i]);
+    }
+    CHECK_SPLICE("## STACK\n", "STACK", "Python 3.12", "## STACK\nPython 3.12");
+    PASS();
+}
+
 /* Names match exactly, including case: folding them would silently merge two
  * blocks the author chose to keep apart. */
 TEST(adr_splice_matches_case_exactly) {
@@ -2081,6 +2100,7 @@ SUITE(store_arch) {
     RUN_TEST(adr_splice_matches_headings_across_line_endings);
     RUN_TEST(adr_splice_appends_arbitrary_heading);
     RUN_TEST(adr_splice_is_idempotent);
+    RUN_TEST(adr_splice_empty_section_preserves_next_heading);
     RUN_TEST(adr_splice_matches_case_exactly);
     RUN_TEST(adr_splice_ignores_heading_inside_fence);
     RUN_TEST(adr_splice_refuses_unterminated_fence);

@@ -91,7 +91,7 @@ static inline int ts_import_next(const TSLSPContext *ctx, const char *name, int 
 #ifdef CBM_ENABLE_TEST_SEAMS
 // Complexity-regression seam: remaining expression-eval budget / warned flag
 // for the calling thread, valid after a cbm_run_ts_lsp on the same thread.
-long cbm_ts_lsp_test_budget_remaining(void);
+int64_t cbm_ts_lsp_test_budget_remaining(void);
 bool cbm_ts_lsp_test_budget_warned(void);
 // Registry entries/probes visited by the two AST signature passes in the last run.
 unsigned long cbm_ts_lsp_test_signature_lookup_work(void);

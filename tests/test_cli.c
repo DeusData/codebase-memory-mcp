@@ -1384,6 +1384,11 @@ TEST(cli_activation_quiesce_does_not_wait_on_bootstrap_startup) {
         cbm_version_cohort_lease_t *lease = NULL;
         cbm_daemon_conflict_t conflict;
         cbm_daemon_ipc_startup_lock_t *startup = NULL;
+#ifdef CBM_ENABLE_TEST_SEAMS
+        static const char participant_stub_digest[CBM_DAEMON_BUILD_FINGERPRINT_SIZE] =
+            "4444444444444444444444444444444444444444444444444444444444444444";
+        cbm_daemon_runtime_fingerprint_cache_set_hash_stub_for_testing(participant_stub_digest);
+#endif
         bool setup =
             endpoint && manager &&
             cbm_daemon_runtime_process_build_fingerprint((uint64_t)getpid(), fingerprint) &&
@@ -1673,8 +1678,9 @@ typedef struct {
     char *old_home;
     char *old_cache;
     char *old_shell;
-    bool env_saved;        /* HOME, CBM_CACHE_DIR and SHELL were saved for finish */
-    char failed_step[160]; /* the setup step that failed, "" when ready */
+    bool env_saved;              /* HOME, CBM_CACHE_DIR and SHELL were saved for finish */
+    bool fingerprint_stub_armed; /* runtime hash stub active for this fixture */
+    char failed_step[160];       /* the setup step that failed, "" when ready */
 } cli_scope_fixture_t;
 
 static _Noreturn void cli_scope_host_child(const cli_scope_fixture_t *fixture, int ready_fd,
@@ -1791,6 +1797,12 @@ static char cli_scope_wait_ready(int fd) {
  * ASSERT_TRUE(ready) is never a silent failure. Returns false. */
 static bool cli_scope_setup_failed(cli_scope_fixture_t *fixture, const char *tag, const char *step,
                                    int os_error) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (fixture->fingerprint_stub_armed) {
+        cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+        fixture->fingerprint_stub_armed = false;
+    }
+#endif
     snprintf(fixture->failed_step, sizeof(fixture->failed_step), "%s", step);
     if (os_error != 0) {
         (void)fprintf(stderr, "cli scope fixture %s: setup failed at %s: %s\n", tag, step,
@@ -1878,6 +1890,16 @@ static bool cli_scope_fixture_start(cli_scope_fixture_t *fixture, const char *ta
     }
     cbm_normalize_path_sep(canonical_cache);
     cbm_sha256_hex(canonical_cache, strlen(canonical_cache), fixture->host_cache_fingerprint);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* Both the parent and the forked host child execute this same runner
+     * binary; stubbing only the full-image SHA-256 avoids hashing hundreds of
+     * MB per cli_scope fixture while keeping all kernel PID/path/cohort checks. */
+    static const char scope_stub_digest[CBM_DAEMON_BUILD_FINGERPRINT_SIZE] =
+        "5555555555555555555555555555555555555555555555555555555555555555";
+    cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+    cbm_daemon_runtime_fingerprint_cache_set_hash_stub_for_testing(scope_stub_digest);
+    fixture->fingerprint_stub_armed = true;
+#endif
     if (!cbm_daemon_runtime_process_build_fingerprint((uint64_t)getpid(), fixture->self_build)) {
         /* Fails when the runner's file no longer matches its running image,
          * e.g. a rebuild replaced it mid-run. */
@@ -2018,6 +2040,12 @@ static int cli_scope_fixture_finish(cli_scope_fixture_t *fixture) {
     if (fixture->previous_supervisor_build[0]) {
         cbm_index_supervisor_set_build_fingerprint_for_test(fixture->previous_supervisor_build);
     }
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (fixture->fingerprint_stub_armed) {
+        cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+        fixture->fingerprint_stub_armed = false;
+    }
+#endif
     /* Restore only what start saved: a setup that failed before saving left
      * HOME, CBM_CACHE_DIR and SHELL untouched, and restoring "nothing saved"
      * would unset them for every later test in the suite. */
@@ -3840,22 +3868,13 @@ TEST(cli_update_agent_configs_finish_before_guard_release) {
     const char *asset_name = "codebase-memory-mcp-linux-amd64-portable.tar.gz";
 #endif
 #endif
-#ifdef __APPLE__
-    /* Use the structurally real test runner rather than re-signing an Apple
-     * platform binary. Turning /usr/bin/true's arm64e/platform signature into
-     * an ad-hoc signature is OS-policy-dependent on older macOS runners. */
-    char native_fixture_path[CBM_SZ_4K] = {0};
-    uint32_t native_fixture_size = (uint32_t)sizeof(native_fixture_path);
-    ASSERT_EQ(_NSGetExecutablePath(native_fixture_path, &native_fixture_size), 0);
-    const char *native_fixture = native_fixture_path;
-#else
-    /* The image probe built beside this runner (tests/test_image_probe.h)
-     * answers --version under any name. /bin/true does not on every host: a
-     * multicall coreutils (Nix) or BusyBox (Alpine) selects its applet from
-     * argv[0], so a copy staged as codebase-memory-mcp fails the check. */
+    /* Use the small image probe built beside this runner (tests/test_image_probe.h)
+     * on both Linux and macOS: it is a real, locally built executable that
+     * answers --version under any name (unlike multicall /bin/true or Apple
+     * platform binaries) without gzipping, SHA-256 hashing, and re-signing the
+     * ~500 MB sanitized test runner. */
     char native_fixture[1024] = {0};
     ASSERT_TRUE(th_image_probe_path(native_fixture, sizeof(native_fixture)));
-#endif
     FILE *native_file = fopen(native_fixture, "rb");
     ASSERT_NOT_NULL(native_file);
     ASSERT_EQ(fseek(native_file, 0, SEEK_END), 0);
@@ -3990,20 +4009,16 @@ TEST(cli_update_names_the_failing_staging_step_and_os_error) {
 #else
     const char *asset_name = "codebase-memory-mcp-darwin-amd64.tar.gz";
 #endif
-    char native_fixture_path[CBM_SZ_4K] = {0};
-    uint32_t native_fixture_size = (uint32_t)sizeof(native_fixture_path);
-    ASSERT_EQ(_NSGetExecutablePath(native_fixture_path, &native_fixture_size), 0);
-    const char *native_fixture = native_fixture_path;
 #else
 #if defined(__aarch64__)
     const char *asset_name = "codebase-memory-mcp-linux-arm64-portable.tar.gz";
 #else
     const char *asset_name = "codebase-memory-mcp-linux-amd64-portable.tar.gz";
 #endif
+#endif
     /* The image probe, as in cli_update_agent_configs_finish_before_guard_release. */
     char native_fixture[1024] = {0};
     ASSERT_TRUE(th_image_probe_path(native_fixture, sizeof(native_fixture)));
-#endif
     FILE *native_file = fopen(native_fixture, "rb");
     ASSERT_NOT_NULL(native_file);
     ASSERT_EQ(fseek(native_file, 0, SEEK_END), 0);
@@ -4727,6 +4742,102 @@ TEST(cli_uninstall_cleans_user_owned_symlinked_config) {
     PASS();
 }
 #endif
+
+/* `install --dir=X` writes X's binary into every agent entry; `uninstall
+ * --dir=X` must recognise exactly those entries as its own. Before the fix
+ * every uninstall path except Claude Code compared against ~/.local/bin, so
+ * the entries were reported as foreign and left behind (Cursor covers the
+ * generic editor path, Amazon Q the client registry that also serves Visual
+ * Studio). No symlinks and no fd capture: this runs on Windows as well. */
+TEST(cli_uninstall_dir_removes_agent_entries_written_for_that_dir) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-uninstall-dir-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    char *old_home = NULL;
+    char *old_cache = NULL;
+    cli_activation_save_env(&old_home, &old_cache);
+    char *old_path = save_test_env("PATH");
+    char *old_appdata = save_test_env("APPDATA");
+    char *old_xdg = save_test_env("XDG_CONFIG_HOME");
+    cbm_setenv("HOME", tmpdir, 1);
+    cbm_setenv("PATH", tmpdir, 1);
+    cbm_unsetenv("APPDATA");
+    cbm_unsetenv("XDG_CONFIG_HOME");
+    char cache_dir[512];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    test_mkdirp(cache_dir);
+
+    char bin_dir[512];
+    char bin_target[640];
+    char dir_arg[640];
+    snprintf(bin_dir, sizeof(bin_dir), "%s/custom/bin", tmpdir);
+    test_mkdirp(bin_dir);
+#ifdef _WIN32
+    snprintf(bin_target, sizeof(bin_target), "%s/codebase-memory-mcp.exe", bin_dir);
+#else
+    snprintf(bin_target, sizeof(bin_target), "%s/codebase-memory-mcp", bin_dir);
+#endif
+    write_test_file(bin_target, "binary installed with --dir");
+    snprintf(dir_arg, sizeof(dir_arg), "--dir=%s", bin_dir);
+
+    char cursor_dir[512];
+    char cursor_config[640];
+    char amazon_dir[512];
+    char amazon_config[640];
+    snprintf(cursor_dir, sizeof(cursor_dir), "%s/.cursor", tmpdir);
+    snprintf(cursor_config, sizeof(cursor_config), "%s/mcp.json", cursor_dir);
+    snprintf(amazon_dir, sizeof(amazon_dir), "%s/.aws/amazonq/agents", tmpdir);
+    snprintf(amazon_config, sizeof(amazon_config), "%s/default.json", amazon_dir);
+    test_mkdirp(cursor_dir);
+    test_mkdirp(amazon_dir);
+    write_test_file(cursor_config,
+                    "{\n  \"mcpServers\": {\n    \"keep\": {\"command\": \"x\"}\n  }\n}\n");
+    write_test_file(amazon_config, "{\"keep\":\"amazon\"}\n");
+
+    int install_rc = cbm_install_agent_configs(tmpdir, bin_target, false, false);
+    char *cursor_installed = read_test_file_alloc(cursor_config);
+    char *amazon_installed = read_test_file_alloc(amazon_config);
+    bool installed = cursor_installed && strstr(cursor_installed, "codebase-memory-mcp") &&
+                     amazon_installed && strstr(amazon_installed, "codebase-memory-mcp");
+
+    cli_activation_fake_t fake = {.mutation_reserve_result = 1};
+    cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
+    cbm_cli_set_activation_ops_for_test(&ops);
+    char *argv[] = {"--yes", dir_arg};
+    int rc = cli_test_cmd_uninstall(2, argv);
+    cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_set_auto_answer_for_test(0);
+
+    struct stat state;
+    bool binary_gone = stat(bin_target, &state) != 0 && errno == ENOENT;
+    char *cursor_after = read_test_file_alloc(cursor_config);
+    char *amazon_after = read_test_file_alloc(amazon_config);
+    bool cursor_removed = cursor_after && !strstr(cursor_after, "codebase-memory-mcp") &&
+                          strstr(cursor_after, "\"keep\"");
+    bool amazon_removed = amazon_after && !strstr(amazon_after, "codebase-memory-mcp") &&
+                          strstr(amazon_after, "\"keep\"");
+
+    cli_activation_restore_env(old_home, old_cache);
+    restore_test_env("PATH", old_path);
+    restore_test_env("APPDATA", old_appdata);
+    restore_test_env("XDG_CONFIG_HOME", old_xdg);
+    test_rmdir_r(tmpdir);
+    free(cursor_installed);
+    free(amazon_installed);
+    free(cursor_after);
+    free(amazon_after);
+
+    ASSERT_EQ(install_rc, 0);
+    ASSERT_TRUE(installed);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(binary_gone);
+    ASSERT_TRUE(cursor_removed);
+    ASSERT_TRUE(amazon_removed);
+    PASS();
+}
 
 TEST(cli_activation_guard_is_bypassed_for_dry_run_and_plan) {
     char tmpdir[256];
@@ -12604,6 +12715,20 @@ TEST(cli_codex_skill_migrates_owned_legacy_to_agents_root) {
     PASS();
 }
 
+TEST(cli_generated_guidance_states_executable_call_forms) {
+    const char *docs[2] = {cbm_get_agent_instructions(), cbm_get_skills()[0].content};
+    for (int i = 0; i < 2; i++) {
+        ASSERT_NOT_NULL(docs[i]);
+        ASSERT_NOT_NULL(strstr(docs[i], "shorthand"));
+        ASSERT_NOT_NULL(strstr(docs[i], "{\"project\": \"<name from list_projects>\", "
+                                        "\"name_pattern\": \".*OrderHandler.*\"}"));
+        ASSERT_NOT_NULL(strstr(docs[i], "e.g. `tools[\"codebase-memory-mcp\"].search_graph({ "
+                                        "project: \"<name from list_projects>\", "
+                                        "name_pattern: \".*OrderHandler.*\" })`"));
+    }
+    PASS();
+}
+
 TEST(cli_codex_skill_migrates_every_released_legacy_payload) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-codex-skill-released-XXXXXX");
@@ -12630,7 +12755,7 @@ TEST(cli_codex_skill_migrates_every_released_legacy_payload) {
     cbm_cli_set_client_selection_for_testing("codex");
 
     size_t released_count = cbm_cli_released_skill_content_count();
-    bool migrated_all = released_count == 5U;
+    bool migrated_all = released_count == 6U;
     for (size_t i = 0U; migrated_all && i < released_count; i++) {
         const char *released = cbm_cli_released_skill_content_at(i);
         test_mkdirp(legacy_dir);
@@ -21699,15 +21824,28 @@ TEST(cli_index_exit_partial_without_denominator_is_not_graded) {
     PASS();
 }
 
-SUITE(cli) {
+static bool cli_suite_setup(const char *tag) {
     if (!th_secure_runtime_parent_new(g_cli_suite_runtime_parent,
-                                      sizeof(g_cli_suite_runtime_parent), "cli-suite")) {
+                                      sizeof(g_cli_suite_runtime_parent), tag)) {
         printf("  %sFAIL%s: could not create private CLI activation runtime\n", tf_red(),
                tf_reset());
         tf_fail_count++;
-        return;
+        return false;
     }
     cbm_cli_set_activation_runtime_parent_for_test(g_cli_suite_runtime_parent);
+    return true;
+}
+
+static void cli_suite_teardown(void) {
+    cbm_cli_set_activation_runtime_parent_for_test(NULL);
+    test_rmdir_r(g_cli_suite_runtime_parent);
+    g_cli_suite_runtime_parent[0] = '\0';
+}
+
+SUITE(cli) {
+    if (!cli_suite_setup("cli-suite")) {
+        return;
+    }
 
     RUN_TEST(cli_suite_uses_private_activation_runtime);
     RUN_TEST(cli_update_only_names_an_installer_that_exists_issue1632);
@@ -21795,11 +21933,22 @@ SUITE(cli) {
     RUN_TEST(cli_uninstall_removes_binary_and_index_when_agent_config_cleanup_fails);
     RUN_TEST(cli_uninstall_cleans_user_owned_symlinked_config);
 #endif
+    RUN_TEST(cli_uninstall_dir_removes_agent_entries_written_for_that_dir);
     RUN_TEST(cli_activation_guard_is_bypassed_for_dry_run_and_plan);
 #ifdef _WIN32
     RUN_TEST(cli_windows_update_hands_off_to_install_script);
     RUN_TEST(cli_uninstall_removes_only_its_own_windows_user_path_entry_issue2117);
 #endif
+    cli_suite_teardown();
+}
+
+/* Second half of the CLI suite, split right after the daemon-activation
+ * battery so both halves balance evenly across x86, arm64, and Intel macOS
+ * CI shards instead of serializing all 415 CLI tests onto one runner. */
+SUITE(cli_b) {
+    if (!cli_suite_setup("cli-suite-b")) {
+        return;
+    }
 
     /* Version (2 tests — selfupdate_test.go) */
     RUN_TEST(cli_compare_versions);
@@ -21992,6 +22141,7 @@ SUITE(cli) {
     RUN_TEST(cli_grok_respects_grok_home);
     RUN_TEST(cli_codex_install_uses_global_activation_pointer_issue1689);
     RUN_TEST(cli_codex_skill_migrates_owned_legacy_to_agents_root);
+    RUN_TEST(cli_generated_guidance_states_executable_call_forms);
     RUN_TEST(cli_codex_skill_migrates_every_released_legacy_payload);
     RUN_TEST(cli_codex_foreign_legacy_does_not_block_shared_clients);
     RUN_TEST(cli_codex_skill_preserves_foreign_legacy_until_force);
@@ -22232,7 +22382,5 @@ SUITE(cli) {
     RUN_TEST(cli_index_exit_negative_threshold_disables_the_check);
     RUN_TEST(cli_index_exit_unreadable_threshold_falls_back_to_default);
     RUN_TEST(cli_index_exit_partial_without_denominator_is_not_graded);
-    cbm_cli_set_activation_runtime_parent_for_test(NULL);
-    test_rmdir_r(g_cli_suite_runtime_parent);
-    g_cli_suite_runtime_parent[0] = '\0';
+    cli_suite_teardown();
 }

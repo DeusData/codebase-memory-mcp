@@ -2841,6 +2841,86 @@ static int http_calls_to_route(cbm_store_t *s, const char *project, const char *
     return matches;
 }
 
+/* #2538: a call on Go's net/http package spells `http.Get`, which no service
+ * pattern names, and `.Get` / `.Post` are also route-registration verbs. The
+ * file's import says it is a client request. `pad` fillers push the run over
+ * MIN_FILES_FOR_PARALLEL to cover the other resolver. */
+static int go_nethttp_client_case(int pad) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_nethttp_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "go.mod", "module example.com/client\n\ngo 1.22\n");
+    write_temp_file(
+        tmp, "main.go",
+        "package main\n\n"
+        "import (\n\t\"net/http\"\n\th \"net/http\"\n)\n\n"
+        "func fetch() { http.Get(\"http://payments:8080/v1/fetch\") }\n"
+        "func create() { http.Post(\"http://payments:8080/v1/create\", \"text/plain\", nil) }\n"
+        "func probe() { h.Head(\"http://payments:8080/v1/probe\") }\n"
+        "func shared() { http.DefaultClient.Get(\"http://payments:8080/v1/shared\") }\n"
+        /* The usual shape in real code: only the path is a literal. */
+        "func joined(base string) { http.Get(base + \"/x\") }\n");
+    /* Control: the same spelling on a project package is not a request. */
+    write_temp_file(tmp, "local/http/http.go", "package http\n\nfunc Get(url string) {}\n");
+    write_temp_file(tmp, "other/other.go",
+                    "package other\n\n"
+                    "import \"example.com/client/local/http\"\n\n"
+                    "func own() { http.Get(\"http://payments:8080/v1/own\") }\n");
+    for (int i = 0; i < pad; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "pad/filler%d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc Filler%d() {}\n", i);
+        write_temp_file(tmp, name, body);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/go_nethttp.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    int get = http_calls_to_route(s, project, "fetch", "__route__GET__");
+    int post = http_calls_to_route(s, project, "create", "__route__POST__");
+    int head = http_calls_to_route(s, project, "probe", "__route__HEAD__");
+    int shared = http_calls_to_route(s, project, "shared", "__route__GET__");
+    int own = http_calls_to_route(s, project, "own", "__route__");
+    int joined = http_calls_to_route(s, project, "joined", "__route__GET__/x");
+    /* A route registration is a CALLS edge to the Route, named by its path. */
+    int joined_registration = named_edge_count(s, project, "CALLS", "joined", "/x");
+    /* No client call is bound to the project's `Get`; the control still is. */
+    int fetch_to_get = named_edge_count(s, project, "CALLS", "fetch", "Get");
+    int shared_to_get = named_edge_count(s, project, "CALLS", "shared", "Get");
+    int joined_to_get = named_edge_count(s, project, "CALLS", "joined", "Get");
+    int own_to_get = named_edge_count(s, project, "CALLS", "own", "Get");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(get, 1);
+    ASSERT_EQ(post, 1);
+    ASSERT_EQ(head, 1);
+    ASSERT_EQ(shared, 1);
+    ASSERT_EQ(own, 0);
+    ASSERT_EQ(joined, 1);
+    ASSERT_EQ(joined_registration, 0);
+    ASSERT_EQ(fetch_to_get, 0);
+    ASSERT_EQ(shared_to_get, 0);
+    ASSERT_EQ(joined_to_get, 0);
+    ASSERT_EQ(own_to_get, 1);
+    PASS();
+}
+
+TEST(pipeline_go_nethttp_client_calls_sequential_issue2538) {
+    return go_nethttp_client_case(0);
+}
+TEST(pipeline_go_nethttp_client_calls_parallel_issue2538) {
+    return go_nethttp_client_case(55);
+}
+
 /* Like named_edge_count, but distinguish same-named targets by their source
  * file. Semantic-control fixtures intentionally keep the exported short name
  * identical in two modules so a project-wide unique-name fallback cannot make
@@ -10678,6 +10758,179 @@ TEST(pipeline_semantic_version_8_index_is_rebuilt_once) {
 /* Published version 10 predates Python lexical-scope call resolution. */
 TEST(pipeline_semantic_version_10_index_is_rebuilt_once) {
     return pipeline_exact_inputs_migrate_metadata_and_mode(10);
+}
+
+/* Version 23 predates Dart's own-method call answers. */
+TEST(pipeline_semantic_version_23_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(23);
+}
+
+/* Index `repo` into `db_path` (full mode); the route and the project name
+ * into the caller's slots when given. */
+static bool dart_upgrade_index(const char *repo, const char *db_path,
+                               cbm_incremental_route_t *route, char *project, size_t cap) {
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return false;
+    }
+    int rc = cbm_pipeline_run(p);
+    if (route) {
+        *route = cbm_pipeline_incremental_test_last_route();
+    }
+    if (project) {
+        snprintf(project, cap, "%s", cbm_pipeline_project_name(p));
+    }
+    cbm_pipeline_free(p);
+    return rc == 0;
+}
+
+/* The CALLS edges of a database as sorted "source -> target [strategy]"
+ * lines; the caller frees it. NULL when the database cannot be read. */
+static char *dart_upgrade_calls(const char *db_path) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    size_t cap = 4096;
+    size_t len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    buf[0] = '\0';
+    sqlite3_stmt *st = NULL;
+    const char *sql = "SELECT s.qualified_name || ' -> ' || t.qualified_name || ' [' || "
+                      "coalesce(json_extract(e.properties, '$.strategy'), '') || ']' FROM edges e "
+                      "JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id "
+                      "WHERE e.type = 'CALLS' ORDER BY 1";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *line = (const char *)sqlite3_column_text(st, 0);
+            size_t l = strlen(line);
+            if (len + l + 2 > cap) {
+                cap = (len + l + 2) * 2;
+                char *grown = realloc(buf, cap);
+                if (!grown) {
+                    break;
+                }
+                buf = grown;
+            }
+            memcpy(buf + len, line, l);
+            len += l;
+            buf[len++] = '\n';
+            buf[len] = '\0';
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return buf;
+}
+
+/* Make `db_path` an index as version 23 left it for this tree: Job.run's
+ * call of helper() drawn by the name chain to the imported top-level helper,
+ * not proven to Job.helper; and the stored coverage version `version`. */
+static bool dart_upgrade_stale(const char *db_path, const char *project, int version) {
+    sqlite3 *raw = NULL;
+    bool ok = sqlite3_open(db_path, &raw) == SQLITE_OK;
+    ok = ok && sqlite3_exec(raw,
+                            "UPDATE edges SET target_id = (SELECT id FROM nodes WHERE "
+                            "qualified_name LIKE '%.lib.tools.helper'), properties = "
+                            "json_set(properties, '$.strategy', 'suffix_match', "
+                            "'$.confidence', 0.55) WHERE type = 'CALLS' AND "
+                            "json_extract(properties, '$.strategy') = 'import_scope'",
+                            NULL, NULL, NULL) == SQLITE_OK &&
+         sqlite3_changes(raw) == 1;
+    sqlite3_close(raw);
+    cbm_store_t *store = ok ? cbm_store_open_path(db_path) : NULL;
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    cbm_coverage_meta_t meta = {0};
+    ok = store && cbm_store_coverage_get(store, project, &rows, &count) == CBM_STORE_OK &&
+         cbm_store_coverage_meta_get(store, project, &meta) == CBM_STORE_OK;
+    if (ok) {
+        cbm_coverage_meta_t old = meta;
+        old.coverage_version = version;
+        ok = cbm_store_coverage_replace_ex(store, project, rows, count, &old) == CBM_STORE_OK;
+    }
+    cbm_store_free_coverage(rows, count);
+    cbm_store_coverage_meta_clear(&meta);
+    if (store) {
+        cbm_store_close(store);
+    }
+    return ok;
+}
+
+/* An index of a Dart tree written by version 23 is rebuilt once on unchanged
+ * inputs, to what a fresh index draws, and is then an exact no-op. The
+ * control is the same stale store under this version: its run is a no-op
+ * and keeps the stale edge, so the version alone sends the run to a
+ * rebuild. */
+TEST(pipeline_semantic_version_23_dart_index_is_rebuilt_once) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_dart_upgrade_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char repo[320];
+    char fresh_db[320];
+    char control_db[320];
+    char run_db[320];
+    snprintf(repo, sizeof(repo), "%s/app", tmp);
+    snprintf(fresh_db, sizeof(fresh_db), "%s/fresh.db", tmp);
+    snprintf(control_db, sizeof(control_db), "%s/control.db", tmp);
+    snprintf(run_db, sizeof(run_db), "%s/run.db", tmp);
+    write_temp_file(repo, "pubspec.yaml", "name: app\nenvironment:\n  sdk: ^3.0.0\n");
+    write_temp_file(repo, "bin/main.dart",
+                    "import 'package:app/tools.dart';\n\nclass Job {\n"
+                    "  void helper() => print('Job.helper');\n  void run() => helper();\n}\n\n"
+                    "void main() {\n  Job().run();\n}\n");
+    write_temp_file(repo, "lib/tools.dart", "void helper() => print('tools.helper');\n");
+
+    char project[256] = "";
+    bool indexed = dart_upgrade_index(repo, fresh_db, NULL, project, sizeof(project)) &&
+                   dart_upgrade_index(repo, control_db, NULL, NULL, 0) &&
+                   dart_upgrade_index(repo, run_db, NULL, NULL, 0);
+    bool control_stale =
+        indexed && dart_upgrade_stale(control_db, project, CBM_SEMANTIC_INDEX_VERSION);
+    bool run_stale = indexed && dart_upgrade_stale(run_db, project, 23);
+
+    cbm_incremental_route_t control_route = CBM_INCREMENTAL_ROUTE_NONE;
+    cbm_incremental_route_t run_route = CBM_INCREMENTAL_ROUTE_NONE;
+    cbm_incremental_route_t again_route = CBM_INCREMENTAL_ROUTE_NONE;
+    bool control_ran = dart_upgrade_index(repo, control_db, &control_route, NULL, 0);
+    bool run_ran = dart_upgrade_index(repo, run_db, &run_route, NULL, 0);
+    bool again_ran = dart_upgrade_index(repo, run_db, &again_route, NULL, 0);
+    cbm_pipeline_incremental_test_reset_faults();
+
+    char *fresh = dart_upgrade_calls(fresh_db);
+    char *control = dart_upgrade_calls(control_db);
+    char *run = dart_upgrade_calls(run_db);
+    bool fresh_proven = fresh && strstr(fresh, "Job.helper [import_scope]") != NULL;
+    bool control_same = fresh && control && strcmp(fresh, control) == 0;
+    bool run_same = fresh && run && strcmp(fresh, run) == 0;
+    if (!run_same) {
+        printf("\n  route %d; CALLS after the upgrade:\n%s  fresh index:\n%s", (int)run_route,
+               run ? run : "(null)\n", fresh ? fresh : "(null)\n");
+    }
+    free(fresh);
+    free(control);
+    free(run);
+    th_rmtree(tmp);
+
+    ASSERT_TRUE(indexed);
+    ASSERT_TRUE(fresh_proven);
+    ASSERT_TRUE(control_stale);
+    ASSERT_TRUE(control_ran);
+    ASSERT_EQ(control_route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_FALSE(control_same);
+    ASSERT_TRUE(run_stale);
+    ASSERT_TRUE(run_ran);
+    ASSERT_EQ(run_route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_TRUE(run_same);
+    ASSERT_TRUE(again_ran);
+    ASSERT_EQ(again_route, CBM_INCREMENTAL_ROUTE_NOOP);
+    PASS();
 }
 
 typedef struct {
@@ -40316,6 +40569,12 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_jvm_tail_lookup_work_grows_linearly);
     RUN_TEST(pipeline_needs_engine_lookup_work_grows_linearly);
     RUN_TEST(pipeline_kotlin_operator_lookup_work_grows_linearly);
+}
+
+/* Second half of SUITE(pipeline), split at the ~50%-runtime boundary so both
+ * halves execute concurrently across CI shards without
+ * leaving a single long-tail pipeline process on Windows/MSan/TSan. */
+SUITE(pipeline_d) {
     RUN_TEST(pipeline_lsp_index_find_agrees_with_the_matcher);
     RUN_TEST(pipeline_lsp_index_built_without_tail_asks_the_matcher);
     RUN_TEST(pipeline_lsp_index_own_caller_disagreement_ends_the_lookup);
@@ -40419,6 +40678,16 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_arg_url_rejects_document_file_paths);
     RUN_TEST(pipeline_native_fetch_classified_as_http_calls);
     RUN_TEST(pipeline_native_fetch_template_base_url_makes_route);
+}
+
+/* The pipeline suite runs as two suites so each fits the parallel runner's
+ * 900 s per-suite ceiling (scripts/run-tests-parallel.sh). Whole, it needs
+ * about 1100 s on the windows-11-arm trap-UBSan leg, where the watchdog killed
+ * it after 345 and then 371 of its 561 tests, and 707-763 s on the Windows
+ * x64 legs. The cut sits at half the suite's measured run time; the tests,
+ * their order and their assertions are unchanged. */
+SUITE(pipeline_b) {
+    /* Calls pass (continued) */
     RUN_TEST(pipeline_swift_nested_url_makes_route_issue1892);
     RUN_TEST(pipeline_swift_http_call_makes_route_issue1892);
     RUN_TEST(pipeline_swift_overloads_keep_argument_labels_issue2061);
@@ -40458,6 +40727,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_folded_topics_preserve_identity_sequential_parallel);
     RUN_TEST(pipeline_relative_folded_wrapper_url_candidates);
     RUN_TEST(pipeline_external_import_binding_controls_sequential_parallel);
+    RUN_TEST(pipeline_go_nethttp_client_calls_sequential_issue2538);
+    RUN_TEST(pipeline_go_nethttp_client_calls_parallel_issue2538);
     /* Git history pass */
     RUN_TEST(githistory_is_trackable);
     RUN_TEST(githistory_compute_coupling);
@@ -40527,6 +40798,11 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit_parallel);
     RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing);
     RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing_parallel);
+}
+
+/* Third slice of the pipeline suite, split at the ~50%-runtime boundary of
+ * pipeline_b so each slice stays well under ~200s on Windows ASan shards. */
+SUITE(pipeline_c) {
     RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position);
     RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position_parallel);
     RUN_TEST(pipeline_python_base_type_checking_import_dropped_from_the_list);
@@ -40888,6 +41164,11 @@ SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(helm_parse_error_spoils);
     RUN_TEST(helm_captures_after_a_huge_capture);
     RUN_TEST(helm_includes_of_one_name_in_a_loop);
+}
+
+/* Second half of pipeline_semantic_manifest_repro, split for parallel
+ * scheduling parity across CI shards. */
+SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(incremental_compose_dotenv_change_rebuilds);
     RUN_TEST(incremental_dockerfile_edit_keeps_docker_build_edges);
     RUN_TEST(incremental_second_build_declarer_keeps_the_edge);
@@ -40924,6 +41205,8 @@ SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(pipeline_exact_inputs_migrate_coverage_metadata_and_index_mode);
     RUN_TEST(pipeline_semantic_version_8_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_10_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_23_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_23_dart_index_is_rebuilt_once);
     RUN_TEST(pipeline_capture_failure_preserves_general_coverage_and_rebuilds);
     RUN_TEST(pipeline_non_utf8_source_keeps_surfaces_and_unresolved_capture);
     RUN_TEST(pipeline_existing_artifact_refreshes_after_default_forced_full_reindex);

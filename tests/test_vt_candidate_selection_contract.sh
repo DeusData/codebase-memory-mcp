@@ -53,6 +53,7 @@ RESULT_FIELDS = (
     "total_engines", "malicious", "suspicious", "analysis_id",
     "microsoft_category", "microsoft_result", "policy_classification",
     "microsoft_engine_version", "microsoft_engine_update", "virustotal_url",
+    "detections", "isolated_evidence",
 )
 ARCHIVES = tuple(
     f"codebase-memory-mcp-{target}.tar.gz"
@@ -236,21 +237,39 @@ def tamper_candidate(path: pathlib.Path) -> None:
 expect_stage_failure("tamper", tamper_candidate)
 
 
+ISOLATING_ENGINE = ("APEX", "6.849", "20261204")
+
+
 def result_rows(classifications: dict[tuple[str, str], str], *, shuffle: bool = False) -> list[dict[str, object]]:
     rows = []
     for row in candidates:
         classification = classifications[row["target"], row["variant"]]
         clean = classification == "clean"
+        microsoft_flag = classification == "microsoft-ml"
+        detections = isolated_evidence = ""
+        if microsoft_flag:
+            detections = "Microsoft|malicious|Trojan:Win32/Wacatac.B!ml|1.1.1|20260813"
+        elif classification == "isolated":
+            engine, version, defs = ISOLATING_ENGINE
+            detections = f"{engine}|malicious|Malicious|{version}|{defs}"
+            siblings = sorted(
+                c["scan_path"] for c in candidates
+                if c["target"] == row["target"] and c["scan_path"] != row["scan_path"]
+            )
+            isolated_evidence = ";".join(
+                [f"{engine}|{version}|{defs}"] + [f"{s}=undetected" for s in siblings]
+            )
         rows.append({
             "scan_path": row["scan_path"], "sha256": row["sha256"], "size": row["size"],
             "association_count": 1, "completed_engines": 71, "total_engines": 71,
             "malicious": 0 if clean else 1, "suspicious": 0,
             "analysis_id": "analysis-" + row["sha256"][:24],
-            "microsoft_category": "undetected" if clean else "malicious",
-            "microsoft_result": "" if clean else "Trojan:Win32/Wacatac.B!ml",
+            "microsoft_category": "malicious" if microsoft_flag else "undetected",
+            "microsoft_result": "Trojan:Win32/Wacatac.B!ml" if microsoft_flag else "",
             "policy_classification": classification,
             "microsoft_engine_version": "1.1.1", "microsoft_engine_update": "20260813",
             "virustotal_url": "https://www.virustotal.com/gui/file/" + row["sha256"] + "/detection",
+            "detections": detections, "isolated_evidence": isolated_evidence,
         })
     if shuffle:
         random.Random(8675309).shuffle(rows)
@@ -258,7 +277,7 @@ def result_rows(classifications: dict[tuple[str, str], str], *, shuffle: bool = 
 
 
 def write_results(path: pathlib.Path, rows: list[dict[str, object]]) -> None:
-    write_tsv(path, "cbm-virustotal-results-v2", {
+    write_tsv(path, "cbm-virustotal-results-v3", {
         "scan_objects": 24, "associations": 24, "min_engines_policy": 50,
         "min_completed_engines": 71, "max_completed_engines": 71,
     }, RESULT_FIELDS, rows)
@@ -312,7 +331,7 @@ result = run(select_tool, "--candidates", staged / "candidates.tsv",
 require(result.returncode == 0, f"valid truth-table results rejected: {result.stdout}{result.stderr}")
 smeta, selections = selection_rows(selected)
 require(smeta["marker"] == "# cbm-release-selection-v1", "selection marker changed")
-require(smeta.get("policy") == "virustotal-v2", "scanned selection policy not recorded")
+require(smeta.get("policy") == "virustotal-v3", "scanned selection policy not recorded")
 require([row["target"] for row in selections] == list(TARGETS), "selection order is not canonical")
 for row in selections:
     target = row["target"]
@@ -374,6 +393,76 @@ expect_select_failure("cross-target", lambda rows: (
     rows[2].update(scan_path=candidates[0]["scan_path"], sha256=candidates[0]["sha256"], size=candidates[0]["size"]),
 ))
 
+# Policy cbm-vt-candidate-selection-v2: the release's one "isolated" candidate,
+# in ANY position of its product's order, is never shipped; the first clean
+# form in the fixed order ships instead, and the evidence keeps the verdict.
+for position in ORDER:
+    iso_classes = {key: "clean" for key in candidate_data}
+    iso_classes["windows-amd64", position] = "isolated"
+    iso_results = fix / f"isolated-{position}.tsv"
+    write_results(iso_results, result_rows(iso_classes))
+    iso_out = fix / f"isolated-selected-{position}"
+    result = run(select_tool, "--candidates", staged / "candidates.tsv",
+                 "--objects-dir", staged / "objects", "--out-dir", iso_out,
+                 "--results", iso_results)
+    require(result.returncode == 0,
+            f"an isolated {position} candidate must not block selection: {result.stdout}{result.stderr}")
+    _, iso_rows = selection_rows(iso_out)
+    win = next(row for row in iso_rows if row["target"] == "windows-amd64")
+    want = next(variant for variant in ORDER if variant != position)
+    require(win["selected_variant"] == want,
+            f"isolated {position}: expected {want}, selected {win['selected_variant']}")
+    require(win[f"{position.replace('-', '_')}_classification"] == "isolated",
+            f"isolated {position}: the selection evidence must keep the isolated verdict")
+    if position == "stripped":
+        require(win["decision"] == "debug-stripped-clean-after-stripped:isolated-unstripped:clean",
+                f"isolated stripped: decision reason wrong: {win['decision']!r}")
+    else:
+        require(win["decision"] == "stripped-preferred",
+                f"isolated {position}: decision reason wrong: {win['decision']!r}")
+
+
+def expect_isolated_failure(label: str, updates: dict[tuple[str, str], str], mutate=lambda rows: None) -> None:
+    iso_classes = {key: "clean" for key in candidate_data}
+    iso_classes.update(updates)
+    rows = result_rows(iso_classes)
+    mutate(rows)
+    evidence = fix / f"bad-isolated-{label}.tsv"
+    write_results(evidence, rows)
+    out = fix / f"bad-isolated-selected-{label}"
+    result = run(select_tool, "--candidates", staged / "candidates.tsv",
+                 "--objects-dir", staged / "objects", "--out-dir", out,
+                 "--results", evidence)
+    require(result.returncode != 0, f"selector accepted {label}")
+    require(not out.exists(), f"failed selection {label} published partial output")
+
+
+def isolated_row(rows: list[dict[str, object]]) -> dict[str, object]:
+    return next(row for row in rows if row["policy_classification"] == "isolated")
+
+
+WIN_UNSTRIPPED = {("windows-amd64", "unstripped"): "isolated"}
+expect_isolated_failure("sibling-microsoft-ml",
+                        {**WIN_UNSTRIPPED, ("windows-amd64", "stripped"): "microsoft-ml"})
+expect_isolated_failure("two-isolated",
+                        {**WIN_UNSTRIPPED, ("linux-amd64", "unstripped"): "isolated"})
+expect_isolated_failure("other-engine", WIN_UNSTRIPPED, lambda rows: isolated_row(rows).update(
+    isolated_evidence=str(isolated_row(rows)["isolated_evidence"]).replace("APEX|", "OtherAV|", 1)))
+expect_isolated_failure("other-definitions", WIN_UNSTRIPPED, lambda rows: isolated_row(rows).update(
+    isolated_evidence=str(isolated_row(rows)["isolated_evidence"]).replace("|20261204;", "|20261203;", 1)))
+expect_isolated_failure("missing-sibling", WIN_UNSTRIPPED, lambda rows: isolated_row(rows).update(
+    isolated_evidence=str(isolated_row(rows)["isolated_evidence"]).rsplit(";", 1)[0]))
+expect_isolated_failure("sibling-detected", WIN_UNSTRIPPED, lambda rows: isolated_row(rows).update(
+    isolated_evidence=str(isolated_row(rows)["isolated_evidence"]).replace("=undetected", "=malicious", 1)))
+# Consistent in every other respect (the evidence names the same engine and
+# definitions), so only the "not Microsoft" rule can reject it.
+expect_isolated_failure("microsoft-engine", WIN_UNSTRIPPED, lambda rows: isolated_row(rows).update(
+    detections="Microsoft|malicious|Trojan:Win32/Emotet|1.1.1|20260813",
+    isolated_evidence=str(isolated_row(rows)["isolated_evidence"]).replace(
+        "APEX|6.849|20261204", "Microsoft|1.1.1|20260813", 1)))
+expect_isolated_failure("no-evidence", WIN_UNSTRIPPED, lambda rows: isolated_row(rows).update(
+    isolated_evidence=""))
+
 # Reconcile all 14 canonical containers, recursively, against the selected
 # eight hashes. Eligible MCPBs repeat exactly the matching selected bytes.
 archives = fix / "containers"
@@ -416,6 +505,39 @@ def expect_verify_failure(label: str, mutate) -> None:
 
 
 expect_verify_failure("missing", lambda path: next(path.rglob("*.mcpb")).unlink())
+
+
+# The verifier re-derives the policy from the selection alone. These rewrite
+# the truth-table selection (whose containers are the ones built above) on its
+# all-clean target, so the ONLY thing that differs is the isolated verdicts:
+# one isolated non-shipped form is accepted (positive control), shipping an
+# isolated form or carrying two is rejected.
+ALL_CLEAN_TARGET = TARGETS[TRUTH_KEYS.index(("clean", "clean", "clean"))]
+
+
+def verify_rewritten(label: str, rewrite) -> subprocess.CompletedProcess:
+    source = selected / "release-selection.tsv"
+    lines = source.read_text().splitlines(keepends=True)
+    header_index = next(i for i, line in enumerate(lines) if line.startswith("target\t"))
+    header = lines[header_index].rstrip("\n").split("\t")
+    rows = [dict(zip(header, line.rstrip("\n").split("\t"))) for line in lines[header_index + 1:]]
+    rewrite(next(row for row in rows if row["target"] == ALL_CLEAN_TARGET))
+    rewritten = fix / f"selection-{label}.tsv"
+    rewritten.write_text("".join(lines[:header_index + 1]) +
+                         "".join("\t".join(row[field] for field in header) + "\n" for row in rows))
+    return run(verify_tool, "--selection", rewritten, "--archive-dir", archives)
+
+
+result = verify_rewritten("one-isolated", lambda row: row.update(unstripped_classification="isolated"))
+require(result.returncode == 0,
+        f"one isolated non-shipped form must verify: {result.stdout}{result.stderr}")
+result = verify_rewritten("ships-isolated", lambda row: row.update(stripped_classification="isolated"))
+require(result.returncode != 0 and "contradicts the policy truth table" in result.stderr,
+        f"a selection shipping an isolated form must be rejected: {result.stdout}{result.stderr}")
+result = verify_rewritten("two-isolated", lambda row: row.update(
+    unstripped_classification="isolated", debug_stripped_classification="isolated"))
+require(result.returncode != 0 and "more than one isolated candidate" in result.stderr,
+        f"two isolated forms must be rejected: {result.stdout}{result.stderr}")
 expect_verify_failure("surplus", lambda path: (path / "surplus.zip").write_bytes(b"not allowed"))
 
 

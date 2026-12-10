@@ -184,6 +184,9 @@ typedef struct {
      * callers provide a separate output array and merge it into the owning
      * file result with explicit arena-aware copying. */
     CBMCallArray *syn_calls;
+    /* Arena owning `syn_calls` when `ctx->arena` is a shorter-lived scratch
+     * arena (NULL falls back to `ctx->arena`). */
+    CBMArena *syn_calls_arena;
 
     /* While >0, rust_emit_resolved_call also injects a matching synthetic
      * CBMCall into `syn_calls` so the recovered call becomes an edge. Set
@@ -379,5 +382,11 @@ typedef struct {
 /* Process several files in one CGo call (per-file arenas, result copy). */
 void cbm_batch_rust_lsp_cross(CBMArena *arena, CBMBatchRustLSPFile *files, int file_count,
                               CBMResolvedCallArray *out);
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Monotonic count of Rust stdlib seed builds in this process (shared-cache
+ * builds plus any OOM fallback). Tests assert zero delta after first publish. */
+uint64_t cbm_rust_stdlib_test_build_count(void);
+#endif
 
 #endif /* CBM_LSP_RUST_LSP_H */

@@ -1649,6 +1649,1033 @@ TEST(dart_extension_members) {
     PASS();
 }
 
+/* --- Dart: `mixin M` and `base mixin M` give the name no `name` field. The
+ * mixin is still a Class, its members are its Methods, and a call in a member
+ * is that member's call. --- */
+TEST(dart_mixin_members) {
+    CBMFileResult *r = extract("mixin M {\n"
+                               "  void helper() {}\n"
+                               "  void run() => helper();\n"
+                               "}\n"
+                               "class Job with M {}\n",
+                               CBM_LANG_DART, "t", "lib/mix.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Class", "M"));
+    ASSERT(has_def(r, "Method", "helper"));
+    ASSERT(has_def(r, "Method", "run"));
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && (strcmp(d->name, "helper") == 0 || strcmp(d->name, "run") == 0)) {
+            ASSERT_NOT_NULL(d->parent_class);
+            ASSERT_STR_EQ(d->parent_class, "t.lib.mix.M");
+        }
+    }
+    bool in_run = false;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        in_run = in_run ||
+                 (c->callee_name && strcmp(c->callee_name, "helper") == 0 && c->enclosing_func_qn &&
+                  strcmp(c->enclosing_func_qn, "t.lib.mix.M.run") == 0);
+    }
+    ASSERT_TRUE(in_run);
+    cbm_free_result(r);
+
+    r = extract("base mixin B {\n  void go() {}\n}\n", CBM_LANG_DART, "t", "lib/base_mix.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Class", "B"));
+    ASSERT(has_def(r, "Method", "go"));
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "go") == 0) {
+            ASSERT_NOT_NULL(d->parent_class);
+            ASSERT_STR_EQ(d->parent_class, "t.lib.base_mix.B");
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The call named `callee` that starts on `line`, or NULL. */
+static const CBMCall *dart_call_at(const CBMFileResult *r, const char *callee, int line) {
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->callee_name && strcmp(c->callee_name, callee) == 0 && c->start_line == line) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+/* --- Dart: a record says whether its name is a callee written bare. The
+ * selector right after the identifier is the argument part (also with type
+ * arguments); after any other selector the record names a receiver; a `new`
+ * expression is no bare call. --- */
+TEST(dart_call_bare_shape) {
+    CBMFileResult *r = extract("import 'package:app/tools.dart' as t;\n"
+                               "class Box {\n"
+                               "  static Box make() => Box();\n"
+                               "}\n"
+                               "void helper<T>() {}\n"
+                               "void caller(dynamic file, List<int> xs) {\n"
+                               "  helper();\n"
+                               "  helper<int>();\n"
+                               "  t.helper();\n"
+                               "  file.value.clone();\n"
+                               "  xs[0];\n"
+                               "  new Box();\n"
+                               "  Box();\n"
+                               "  Box.make();\n"
+                               "}\n",
+                               CBM_LANG_DART, "t", "lib/shape.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const struct {
+        const char *callee;
+        int line;
+        bool not_bare;
+    } want[] = {{"Box", 3, false}, {"helper", 7, false}, {"helper", 8, false},
+                {"t", 9, true},    {"file", 10, true},   {"xs", 11, true},
+                {"Box", 12, true}, {"Box", 13, false},   {"Box", 14, true}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
+        ASSERT_NOT_NULL(c);
+        ASSERT_EQ(c->callee_not_bare, want[i].not_bare);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* --- Dart: a bare call whose name a local binding hides at the call (a
+ * parameter of a constructor, a method or a closure, a local, a local
+ * function, a loop variable) is marked locally bound; a call of a top-level
+ * function or of a class of the file is not. --- */
+TEST(dart_call_locally_bound) {
+    CBMFileResult *r = extract("void helper() {}\n"
+                               "class Job {\n"
+                               "  Job(void Function(String) log) {\n"
+                               "    log('x');\n"
+                               "  }\n"
+                               "  void run(void Function() helper) {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  void local() {\n"
+                               "    final helper = () {};\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  void fn() {\n"
+                               "    void inner() {}\n"
+                               "    inner();\n"
+                               "  }\n"
+                               "  void loop(List<void Function()> fs) {\n"
+                               "    for (final f in fs) {\n"
+                               "      f();\n"
+                               "    }\n"
+                               "  }\n"
+                               "  void closure() {\n"
+                               "    final g = (void Function() cb) => cb();\n"
+                               "    g(() {});\n"
+                               "  }\n"
+                               "  void plain() {\n"
+                               "    helper();\n"
+                               "    Job((m) {});\n"
+                               "  }\n"
+                               "}\n",
+                               CBM_LANG_DART, "t", "lib/bound.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const struct {
+        const char *callee;
+        int line;
+        bool bound;
+    } want[] = {{"log", 4, true},    {"helper", 7, true},   {"helper", 11, true},
+                {"inner", 15, true}, {"f", 19, true},       {"cb", 23, true},
+                {"g", 24, true},     {"helper", 27, false}, {"Job", 28, false}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
+        ASSERT_NOT_NULL(c);
+        ASSERT_EQ(c->callee_is_locally_bound, want[i].bound);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* --- Dart: a binding's climbs step up the walk's own path in a tree without
+ * an error, and climb from the node in a tree with one, where each such climb
+ * is counted as a slow parent fallback. The same file without and with an
+ * error elsewhere: no fallback without it, some with it, and the same calls
+ * bound in both. --- */
+#define DART_BOUND_FILE                         \
+    "void helper() {}\n"                        \
+    "class Job {\n"                             \
+    "  Job(void Function(String) log) {\n"      \
+    "    log('x');\n"                           \
+    "  }\n"                                     \
+    "  void local() {\n"                        \
+    "    final helper = () {};\n"               \
+    "    helper();\n"                           \
+    "  }\n"                                     \
+    "  void fn() {\n"                           \
+    "    void inner() {}\n"                     \
+    "    inner();\n"                            \
+    "  }\n"                                     \
+    "  void loop(List<void Function()> fs) {\n" \
+    "    for (final f in fs) {\n"               \
+    "      f();\n"                              \
+    "    }\n"                                   \
+    "  }\n"                                     \
+    "  void plain() {\n"                        \
+    "    helper();\n"                           \
+    "  }\n"                                     \
+    "}\n"
+TEST(dart_call_bound_with_and_without_an_error) {
+    static const char *const sources[] = {DART_BOUND_FILE, DART_BOUND_FILE "int broken = ;\n"};
+    const struct {
+        const char *callee;
+        int line;
+        bool bound;
+    } want[] = {{"log", 4, true},
+                {"helper", 8, true},
+                {"inner", 12, true},
+                {"f", 16, true},
+                {"helper", 20, false}};
+    for (int k = 0; k < 2; k++) {
+        cbm_usage_field_lookup_test_reset();
+        CBMFileResult *r = extract(sources[k], CBM_LANG_DART, "t", "lib/bound.dart");
+        uint64_t fallbacks = cbm_usage_slow_parent_fallback_test_count();
+        ASSERT_NOT_NULL(r);
+        ASSERT_EQ(r->tree_has_error, k == 1);
+        if (k == 0) {
+            ASSERT_EQ(fallbacks, 0);
+        } else {
+            ASSERT_TRUE(fallbacks > 0);
+        }
+        for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+            const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
+            ASSERT_NOT_NULL(c);
+            ASSERT_EQ(c->callee_is_locally_bound, want[i].bound);
+        }
+        cbm_free_result(r);
+    }
+    PASS();
+}
+#undef DART_BOUND_FILE
+
+/* --- Dart: a parameter, or in a getter a local, named like a method of the
+ * class and called bare in a member's body is that binding's call, in every
+ * member kind with a body; the Dart SDK runs the binding in each. Whatever
+ * stands in front of a member's signature (`static`) does not cut its
+ * parameters off its body. A local function in a static method keeps its
+ * own parameter, and the method's own call after it is the class's; one
+ * static method's signature does not reach the next. --- */
+/* One expected bare call: its line, its name and whether a local binding
+ * hides it. */
+typedef struct {
+    const char *kind;
+    const char *callee;
+    int line;
+    bool bound;
+} dart_bound_row_t;
+
+/* The rows that do not hold, each printed; 0 when all hold. */
+static int dart_bound_rows(const CBMFileResult *r, const dart_bound_row_t *rows, size_t n) {
+    int wrong = 0;
+    for (size_t i = 0; i < n; i++) {
+        const CBMCall *c = dart_call_at(r, rows[i].callee, rows[i].line);
+        bool ok = c && !c->callee_not_bare && c->callee_is_locally_bound == rows[i].bound;
+        if (!ok) {
+            printf("\n  %s: %s (line %d): %s, bound %d, want %d\n", rows[i].kind, rows[i].callee,
+                   rows[i].line, c ? "found" : "no record", c ? c->callee_is_locally_bound : -1,
+                   rows[i].bound);
+            wrong++;
+        }
+    }
+    return wrong;
+}
+
+TEST(dart_call_bound_in_every_member_kind) {
+    CBMFileResult *r =
+        extract("class K {\n"
+                "  static void helper() {}\n"
+                "  void m(void Function() helper) { helper(); }\n"
+                "  static void sm(void Function() helper) { helper(); }\n"
+                "  int get g { final helper = () {}; helper(); return 0; }\n"
+                "  static int get sg { final helper = () {}; helper(); return 0; }\n"
+                "  set s(void Function() helper) { helper(); }\n"
+                "  static set ss(void Function() helper) { helper(); }\n"
+                "  K operator +(void Function() helper) { helper(); return this; }\n"
+                "  K(void Function() helper) { helper(); }\n"
+                "  K.named(void Function() helper) { helper(); }\n"
+                "  factory K.make(void Function() helper) { helper(); return K(helper); }\n"
+                "  static void outer() {\n"
+                "    void inner(void Function() helper) { helper(); }\n"
+                "    inner(() {});\n"
+                "    helper();\n"
+                "  }\n"
+                "  static void first(void Function() helper) { helper(); }\n"
+                "  static void second(void Function() cb) { helper(); cb(); }\n"
+                "}\n",
+                CBM_LANG_DART, "t", "lib/kinds.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->tree_has_error);
+    static const dart_bound_row_t want[] = {
+        {"method", "helper", 3, true},
+        {"static method", "helper", 4, true},
+        {"getter (a local)", "helper", 5, true},
+        {"static getter (a local)", "helper", 6, true},
+        {"setter", "helper", 7, true},
+        {"static setter", "helper", 8, true},
+        {"operator", "helper", 9, true},
+        {"constructor", "helper", 10, true},
+        {"named constructor", "helper", 11, true},
+        {"factory constructor", "helper", 12, true},
+        {"local function in a static method", "helper", 14, true},
+        {"that local function's call", "inner", 15, true},
+        {"static method after its local function", "helper", 16, false},
+        {"first of two static methods", "helper", 18, true},
+        {"second of two static methods", "helper", 19, false},
+        {"second of two static methods, its parameter", "cb", 19, true},
+    };
+    int wrong = dart_bound_rows(r, want, sizeof(want) / sizeof(want[0]));
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* --- Dart: a member's parameters reach its body however signatures nest
+ * around it: after an abstract member whose signature no body takes, in an
+ * arrow-bodied, a generic and a commented static method, in the static
+ * members of a mixin, a named extension and an enum, and in the body of a
+ * constructor whose initialiser list holds closures with local functions in
+ * them, one and two levels deep. A local function named like an abstract
+ * member right before it keeps its own parameter, and a local function in a
+ * redirection's closure is bound by its name. Beside the one call that is
+ * the class's sits a bound one in the same member. The Dart SDK runs the
+ * binding in each. --- */
+TEST(dart_call_bound_where_signatures_nest) {
+    CBMFileResult *r = extract("abstract class A {\n"
+                               "  static void helper() => print('A.helper');\n"
+                               "  void a();\n"
+                               "  static final f = () {\n"
+                               "    void a(void Function() helper) {\n"
+                               "      helper();\n"
+                               "    }\n"
+                               "\n"
+                               "    a(() => print('local a parameter'));\n"
+                               "  };\n"
+                               "  void b();\n"
+                               "  static void sm(void Function() helper) {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "\n"
+                               "  static void arrow(void Function() helper) => helper();\n"
+                               "  static T gen<T>(T Function() helper) => helper();\n"
+                               "  static /* note */ void commented(void Function() helper) {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "\n"
+                               "  static void plain(void Function() cb) {\n"
+                               "    helper();\n"
+                               "    cb();\n"
+                               "  }\n"
+                               "}\n"
+                               "\n"
+                               "mixin M {\n"
+                               "  static void helper() => print('M.helper');\n"
+                               "  static void sm(void Function() helper) {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "}\n"
+                               "\n"
+                               "extension E on String {\n"
+                               "  static void helper() => print('E.helper');\n"
+                               "  static void sm(void Function() helper) {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "}\n"
+                               "\n"
+                               "enum En {\n"
+                               "  one;\n"
+                               "\n"
+                               "  static void helper() => print('En.helper');\n"
+                               "  static void sm(void Function() helper) {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "}\n"
+                               "\n"
+                               "class K {\n"
+                               "  static void helper() => print('K.helper');\n"
+                               "  final int Function() f;\n"
+                               "  K(void Function() helper)\n"
+                               "      : f = (() {\n"
+                               "          int g() => 1;\n"
+                               "          return g;\n"
+                               "        })() {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  K.deep(void Function() helper)\n"
+                               "      : f = (() {\n"
+                               "          int g() {\n"
+                               "            final h = () {\n"
+                               "              int i(int Function() helper) => helper();\n"
+                               "              return i(() => 1);\n"
+                               "            };\n"
+                               "            return h();\n"
+                               "          }\n"
+                               "\n"
+                               "          return g;\n"
+                               "        })() {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  K.redirect(void Function() helper)\n"
+                               "      : this(() {\n"
+                               "          int g() => 1;\n"
+                               "          g();\n"
+                               /* Line 79 has no row here: a constructor without a body gets
+                                * no scope for its parameters, so this call of the parameter
+                                * stays unbound, and at this commit the row draws a proven
+                                * edge to K.helper from it, a false one. The next commit's
+                                * table holds its row. */
+                               "          helper();\n"
+                               "        });\n"
+                               "}\n",
+                               CBM_LANG_DART, "t", "lib/nest.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->tree_has_error);
+    static const dart_bound_row_t want[] = {
+        {"local function named like the abstract member before it", "helper", 6, true},
+        {"that local function's call", "a", 9, true},
+        {"static method after an abstract member", "helper", 13, true},
+        {"arrow-bodied static method", "helper", 16, true},
+        {"generic static method", "helper", 17, true},
+        {"comment between static and the signature", "helper", 19, true},
+        {"static method calling the class's helper", "helper", 23, false},
+        {"the same method's parameter", "cb", 24, true},
+        {"static member of a mixin", "helper", 31, true},
+        {"static member of a named extension", "helper", 38, true},
+        {"static member of an enum", "helper", 47, true},
+        {"constructor body after a closure with a local function", "helper", 59, true},
+        {"local function's own parameter two levels deep", "helper", 65, true},
+        {"constructor body after that", "helper", 73, true},
+        {"local function in a redirection's closure, by its name", "g", 78, true},
+    };
+    int wrong = dart_bound_rows(r, want, sizeof(want) / sizeof(want[0]));
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* --- Dart: source the analyzer rejects and the indexer still reads. A
+ * parameter's default value must be constant (non_constant_default_value),
+ * so a closure there is an error the SDK compiles nothing of; the bundled
+ * grammar parses it without one, and a local function in that closure then
+ * starts inside the method's pending signature. The expectation is Dart's
+ * scoping: the method's parameter reaches its body with one such local
+ * function in the default (named apart from the method, so that the name
+ * test keeps its signature from passing for the method's own), with two
+ * nested so and with three. The class's method, called in a member without
+ * that parameter, stays unbound beside them. --- */
+TEST(dart_call_bound_where_rejected_defaults_nest) {
+    CBMFileResult *r = extract(
+        "class P {\n"
+        "  static void helper() {}\n"
+        "  static void m(void Function() helper, [Object f = () { void g(int y) {} }]) {\n"
+        "    helper();\n"
+        "  }\n"
+        "  static void n() {\n"
+        "    helper();\n"
+        "  }\n"
+        "}\n"
+        "\n"
+        "class D2 {\n"
+        "  static void helper() {}\n"
+        "  static void m(void Function() helper,\n"
+        "      [Object f = () { void g([Object h = () { void k() {} }]) {} }]) {\n"
+        "    helper();\n"
+        "  }\n"
+        "}\n"
+        "\n"
+        "class D3 {\n"
+        "  static void helper() {}\n"
+        "  static void m(void Function() helper,\n"
+        "      [Object f = () { void g([Object h = () { void k([Object i = () { void l() {} }]) "
+        "{} }]) {} }]) {\n"
+        "    helper();\n"
+        "  }\n"
+        "}\n",
+        CBM_LANG_DART, "t", "lib/rejected.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->tree_has_error);
+    static const dart_bound_row_t want[] = {
+        {"one local function in the default", "helper", 4, true},
+        {"the class's method beside it", "helper", 7, false},
+        {"two nested in the default", "helper", 15, true},
+        {"three nested in the default", "helper", 23, true},
+    };
+    int wrong = dart_bound_rows(r, want, sizeof(want) / sizeof(want[0]));
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* --- Dart: more of the analyzer-rejected kind above, where a local function
+ * in a default is named like the function whose signature holds it: the
+ * method itself, and a local function in a constructor's initialiser list.
+ * The inner signature passes for the outer's own, which the name test cannot
+ * tell apart, and its body does not take the pending scope; that body must
+ * leave the scope waiting for the outer's own body, or the method's or the
+ * constructor's parameter is lost there. The expectation is Dart's scoping;
+ * the class's method, called in a member without that parameter, stays
+ * unbound beside each. --- */
+TEST(dart_call_bound_where_rejected_defaults_reuse_a_name) {
+    CBMFileResult *a =
+        extract("class K {\n"
+                "  static void helper() {}\n"
+                "  static void m(void Function() helper, [Object f = () { void m() {} }]) {\n"
+                "    helper();\n"
+                "  }\n"
+                "  static void n() {\n"
+                "    helper();\n"
+                "  }\n"
+                "}\n",
+                CBM_LANG_DART, "t", "lib/rejected_method.dart");
+    ASSERT_NOT_NULL(a);
+    ASSERT_FALSE(a->tree_has_error);
+    static const dart_bound_row_t want_a[] = {
+        {"a local function named like the method in its default", "helper", 4, true},
+        {"the class's method beside it", "helper", 7, false},
+    };
+    int wrong = dart_bound_rows(a, want_a, sizeof(want_a) / sizeof(want_a[0]));
+    cbm_free_result(a);
+    CBMFileResult *b = extract("class K {\n"
+                               "  static void helper() {}\n"
+                               "  final Object f;\n"
+                               "  K(void Function() helper)\n"
+                               "      : f = (() {\n"
+                               "          void g([Object x = () { void g() {} }]) {}\n"
+                               "          return g;\n"
+                               "        })() {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  static void n() {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "}\n",
+                               CBM_LANG_DART, "t", "lib/rejected_constructor.dart");
+    ASSERT_NOT_NULL(b);
+    ASSERT_FALSE(b->tree_has_error);
+    static const dart_bound_row_t want_b[] = {
+        {"a same-named local function in an initialiser list's default", "helper", 9, true},
+        {"the class's method beside it", "helper", 12, false},
+    };
+    wrong += dart_bound_rows(b, want_b, sizeof(want_b) / sizeof(want_b[0]));
+    cbm_free_result(b);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A static method of the analyzer-rejected kind above, `levels` deep: its
+ * optional parameter's default is a closure with a local function, whose own
+ * default holds the next. Line 4 calls the method's parameter, line 7 the
+ * class's method from a member without it. */
+static void dart_nested_default_source(char *buf, size_t cap, int levels) {
+    int n = snprintf(buf, cap,
+                     "class K {\n  static void helper() {}\n"
+                     "  static void m(void Function() helper, ");
+    for (int i = 0; i < levels && n > 0 && (size_t)n < cap; i++) {
+        n += snprintf(buf + n, cap - (size_t)n, "[Object f%d = () { void g%d(", i, i);
+    }
+    for (int i = 0; i < levels && n > 0 && (size_t)n < cap; i++) {
+        n += snprintf(buf + n, cap - (size_t)n, ") {} }]");
+    }
+    if (n > 0 && (size_t)n < cap) {
+        (void)snprintf(buf + n, cap - (size_t)n,
+                       ") {\n    helper();\n  }\n  static void n() {\n    helper();\n  }\n}\n");
+    }
+}
+
+/* --- Dart: sixteen signatures set aside still bind the method's parameter
+ * and leave the class's call unbound; at seventeen the file's binding
+ * tracking is given up, and every bare call saved for the end-of-walk check
+ * counts as bound, as on any tracking failure. The class's call row is the
+ * one that shows the failure; the method's parameter is bound either way.
+ * A failed walk also leaves no class fact on any call of the file, where
+ * sixteen keep the class on the class's call. The source is generated, of
+ * the analyzer-rejected kind above. --- */
+TEST(dart_call_binding_fails_closed_past_the_stack) {
+    static const struct {
+        int levels;
+        bool class_call_bound;
+    } cases[] = {{16, false}, {17, true}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        char source[2048];
+        dart_nested_default_source(source, sizeof(source), cases[c].levels);
+        CBMFileResult *r = extract(source, CBM_LANG_DART, "t", "lib/deep.dart");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->tree_has_error);
+        const dart_bound_row_t want[] = {
+            {"the method's parameter", "helper", 4, true},
+            {"the class's method", "helper", 7, cases[c].class_call_bound},
+        };
+        int wrong = dart_bound_rows(r, want, sizeof(want) / sizeof(want[0]));
+        const CBMCall *class_call = dart_call_at(r, "helper", 7);
+        bool has_fact = class_call && class_call->enclosing_class != CBM_CALL_CLASS_UNKNOWN;
+        int facts = 0;
+        for (int i = 0; i < r->calls.count; i++) {
+            facts += r->calls.items[i].enclosing_class != CBM_CALL_CLASS_UNKNOWN;
+        }
+        if (cases[c].class_call_bound ? facts != 0 : !has_fact) {
+            printf("\n  class facts: %d call(s) carry one, the class's call %s\n", facts,
+                   has_fact ? "among them" : "not");
+            wrong++;
+        }
+        cbm_free_result(r);
+        if (wrong) {
+            printf("\n  at %d levels\n", cases[c].levels);
+        }
+        ASSERT_EQ(wrong, 0);
+    }
+    PASS();
+}
+
+/* --- Dart: a call in a member's body carries the class-like declaration
+ * around it, whatever node the call is sourced to: a mixin's member, a
+ * constructor body and a local function in a method all carry their class;
+ * an unnamed extension and an extension type, which have no definition, carry
+ * that; a field initialiser, class-level code, carries no fact; a top-level
+ * function carries none. --- */
+TEST(dart_call_enclosing_class) {
+    CBMFileResult *r = extract("mixin M {\n"
+                               "  void a() => helper();\n"
+                               "}\n"
+                               "class Job {\n"
+                               "  final y = helper();\n"
+                               "  Job() {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  void run() {\n"
+                               "    void inner() {\n"
+                               "      helper();\n"
+                               "    }\n"
+                               "    inner();\n"
+                               "  }\n"
+                               "}\n"
+                               "extension on String {\n"
+                               "  void e() => helper();\n"
+                               "}\n"
+                               "extension type T(int v) {\n"
+                               "  void x() => helper();\n"
+                               "}\n"
+                               "int top() => helper();\n"
+                               "int helper() => 0;\n",
+                               CBM_LANG_DART, "t", "lib/cls.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const struct {
+        const char *callee;
+        int line;
+        const char *class_qn; /* NULL: the value below */
+        uint16_t value;
+    } want[] = {{"helper", 2, "t.lib.cls.M", 0},
+                {"helper", 5, NULL, CBM_CALL_CLASS_UNKNOWN},
+                {"helper", 7, "t.lib.cls.Job", 0},
+                {"helper", 11, "t.lib.cls.Job", 0},
+                {"inner", 13, "t.lib.cls.Job", 0},
+                {"helper", 17, NULL, CBM_CALL_CLASS_UNDEFINED},
+                {"helper", 20, NULL, CBM_CALL_CLASS_UNDEFINED},
+                {"helper", 22, NULL, CBM_CALL_CLASS_NONE}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
+        ASSERT_NOT_NULL(c);
+        if (!want[i].class_qn) {
+            ASSERT_EQ(c->enclosing_class, want[i].value);
+            continue;
+        }
+        ASSERT_TRUE(c->enclosing_class != CBM_CALL_CLASS_UNKNOWN);
+        ASSERT_TRUE(c->enclosing_class <= r->defs.count);
+        ASSERT_STR_EQ(r->defs.items[c->enclosing_class - 1].qualified_name, want[i].class_qn);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* One expected class fact: the call's name and line, and the class-like
+ * declaration it carries (NULL: no fact, the record's zero). */
+typedef struct {
+    const char *kind;
+    const char *callee;
+    int line;
+    const char *class_qn;
+} dart_class_row_t;
+
+/* The rows that do not hold, each printed; 0 when all hold. */
+static int dart_class_rows(const CBMFileResult *r, const dart_class_row_t *rows, size_t n) {
+    int wrong = 0;
+    for (size_t i = 0; i < n; i++) {
+        const CBMCall *c = dart_call_at(r, rows[i].callee, rows[i].line);
+        uint16_t fact = c ? c->enclosing_class : CBM_CALL_CLASS_UNKNOWN;
+        const char *have = fact != CBM_CALL_CLASS_UNKNOWN && fact <= r->defs.count
+                               ? r->defs.items[fact - 1].qualified_name
+                               : NULL;
+        bool ok = c && (rows[i].class_qn ? have && strcmp(have, rows[i].class_qn) == 0
+                                         : fact == CBM_CALL_CLASS_UNKNOWN);
+        if (!ok) {
+            printf("\n  %s: %s (line %d): %s, class %u (%s), want %s\n", rows[i].kind,
+                   rows[i].callee, rows[i].line, c ? "found" : "no record", fact, have ? have : "-",
+                   rows[i].class_qn ? rows[i].class_qn : "no fact");
+            wrong++;
+        }
+    }
+    return wrong;
+}
+
+/* --- Dart: a call carries its class only inside a member's body, where the
+ * walk models the parameters and locals around it: a method with a block or an
+ * arrow body, a static method, a getter of either kind, a setter, an
+ * operator, a constructor's body after an initialiser list, a named and a
+ * factory constructor, and a closure and a local function in a method. In
+ * class-level code the walk does not model what a name binds, and the call
+ * gets no fact: a field initialiser, a closure in one (also with a parameter
+ * named like the method), a local function in such a closure, a
+ * constructor's initialiser list (a field, super(...), an assert, a
+ * super-parameter, a closure), also before a body. A super-parameter called
+ * in a constructor's body is the method's call there and keeps the class.
+ * Each source is a Dart program the SDK analyses clean; it runs the method in
+ * every member body and the parameter in the initialiser lists. --- */
+TEST(dart_call_class_fact_only_in_member_bodies) {
+    CBMFileResult *levels =
+        extract("class B {\n"
+                "  B(int x);\n"
+                "  B.f(int Function() compute);\n"
+                "}\n"
+                "class C extends B {\n"
+                "  static int helper() => 0;\n"
+                "  static final sa = helper();\n"
+                "  static final fs = [() => helper()];\n"
+                "  final int size;\n"
+                "  C(int Function() compute) : size = compute(), super(compute());\n"
+                "  C.r(int Function() compute) : this(compute);\n"
+                "  C.s(super.compute) : size = compute(), super.f();\n"
+                "  C.a(bool Function() check) : size = 0, assert(check()), super(0);\n"
+                "  C.b(int Function() compute) : size = 0, super(0) {\n"
+                "    compute();\n"
+                "  }\n"
+                "  int compute() => 0;\n"
+                "  void m() {\n"
+                "    helper();\n"
+                "    final g = () => helper();\n"
+                "    void inner() {\n"
+                "      helper();\n"
+                "    }\n"
+                "    g();\n"
+                "    inner();\n"
+                "  }\n"
+                "}\n",
+                CBM_LANG_DART, "t", "lib/levels.dart");
+    ASSERT_NOT_NULL(levels);
+    ASSERT_FALSE(levels->tree_has_error);
+    static const dart_class_row_t want_levels[] = {
+        {"static field initialiser", "helper", 7, NULL},
+        {"closure in a field initialiser", "helper", 8, NULL},
+        {"initialiser list: field and super(...)", "compute", 10, NULL},
+        {"super-parameter in the initialiser list", "compute", 12, NULL},
+        {"initialiser-list assert", "check", 13, NULL},
+        {"constructor body after an initialiser list", "compute", 15, "t.lib.levels.C"},
+        {"method body", "helper", 19, "t.lib.levels.C"},
+        {"closure in a method body", "helper", 20, "t.lib.levels.C"},
+        {"local function in a method body", "helper", 22, "t.lib.levels.C"},
+        {"the closure's call", "g", 24, "t.lib.levels.C"},
+        {"the local function's call", "inner", 25, "t.lib.levels.C"},
+    };
+    int wrong = dart_class_rows(levels, want_levels, sizeof(want_levels) / sizeof(want_levels[0]));
+    cbm_free_result(levels);
+    CBMFileResult *kinds = extract("class B {\n"
+                                   "  B(int x);\n"
+                                   "}\n"
+                                   "\n"
+                                   "class K extends B {\n"
+                                   "  static int helper() {\n"
+                                   "    print('K.helper');\n"
+                                   "    return 0;\n"
+                                   "  }\n"
+                                   "\n"
+                                   "  final int size;\n"
+                                   "  static final f1 = (int Function() helper) => helper();\n"
+                                   "  static final f2 = () => helper();\n"
+                                   "  void mb() {\n"
+                                   "    helper();\n"
+                                   "  }\n"
+                                   "\n"
+                                   "  void ma() => helper();\n"
+                                   "  static void sm() {\n"
+                                   "    helper();\n"
+                                   "  }\n"
+                                   "\n"
+                                   "  int get ga => helper();\n"
+                                   "  int get gb {\n"
+                                   "    return helper();\n"
+                                   "  }\n"
+                                   "\n"
+                                   "  set s(int v) {\n"
+                                   "    helper();\n"
+                                   "  }\n"
+                                   "\n"
+                                   "  K operator +(int v) {\n"
+                                   "    helper();\n"
+                                   "    return this;\n"
+                                   "  }\n"
+                                   "\n"
+                                   "  K(this.size) : super(0) {\n"
+                                   "    helper();\n"
+                                   "  }\n"
+                                   "\n"
+                                   "  K.named()\n"
+                                   "      : size = 0,\n"
+                                   "        super(0) {\n"
+                                   "    helper();\n"
+                                   "  }\n"
+                                   "\n"
+                                   "  factory K.make() {\n"
+                                   "    helper();\n"
+                                   "    return K(1);\n"
+                                   "  }\n"
+                                   "\n"
+                                   "  K.k(int Function() compute)\n"
+                                   "      : size = (() => compute())(),\n"
+                                   "        super(0);\n"
+                                   "}\n",
+                                   CBM_LANG_DART, "t", "lib/member_kinds.dart");
+    ASSERT_NOT_NULL(kinds);
+    ASSERT_FALSE(kinds->tree_has_error);
+    static const dart_class_row_t want_kinds[] = {
+        {"closure in a field initialiser, its own parameter", "helper", 12, NULL},
+        {"closure in a field initialiser", "helper", 13, NULL},
+        {"method, block body", "helper", 15, "t.lib.member_kinds.K"},
+        {"method, arrow body", "helper", 18, "t.lib.member_kinds.K"},
+        {"static method", "helper", 20, "t.lib.member_kinds.K"},
+        {"getter, arrow body", "helper", 23, "t.lib.member_kinds.K"},
+        {"getter, block body", "helper", 25, "t.lib.member_kinds.K"},
+        {"setter", "helper", 29, "t.lib.member_kinds.K"},
+        {"operator", "helper", 33, "t.lib.member_kinds.K"},
+        {"constructor body after an initialiser list", "helper", 38, "t.lib.member_kinds.K"},
+        {"named constructor body after a multi-line list", "helper", 44, "t.lib.member_kinds.K"},
+        {"factory constructor", "helper", 48, "t.lib.member_kinds.K"},
+        {"closure in an initialiser list, after every body", "compute", 53, NULL},
+    };
+    wrong += dart_class_rows(kinds, want_kinds, sizeof(want_kinds) / sizeof(want_kinds[0]));
+    cbm_free_result(kinds);
+    CBMFileResult *local = extract("class K {\n"
+                                   "  static int helper() {\n"
+                                   "    print('K.helper');\n"
+                                   "    return 0;\n"
+                                   "  }\n"
+                                   "\n"
+                                   "  static final int lf = () {\n"
+                                   "    int local() => helper();\n"
+                                   "    return local();\n"
+                                   "  }();\n"
+                                   "}\n",
+                                   CBM_LANG_DART, "t", "lib/fieldlocal.dart");
+    ASSERT_NOT_NULL(local);
+    ASSERT_FALSE(local->tree_has_error);
+    static const dart_class_row_t want_local[] = {
+        {"local function in a field initialiser's closure", "helper", 8, NULL},
+    };
+    wrong += dart_class_rows(local, want_local, sizeof(want_local) / sizeof(want_local[0]));
+    cbm_free_result(local);
+    CBMFileResult *init = extract("class B {\n"
+                                  "  final int Function() f;\n"
+                                  "  B(int Function() helper) : f = helper;\n"
+                                  "}\n"
+                                  "\n"
+                                  "class C extends B {\n"
+                                  "  static int helper() {\n"
+                                  "    print('C.helper');\n"
+                                  "    return 1;\n"
+                                  "  }\n"
+                                  "\n"
+                                  "  final int y;\n"
+                                  "  C(super.helper) : y = helper() {\n"
+                                  "    print('body');\n"
+                                  "  }\n"
+                                  "}\n",
+                                  CBM_LANG_DART, "t", "lib/superinit.dart");
+    ASSERT_NOT_NULL(init);
+    ASSERT_FALSE(init->tree_has_error);
+    static const dart_class_row_t want_init[] = {
+        {"super-parameter in the list of a constructor with a body", "helper", 13, NULL},
+        {"that constructor's body", "print", 14, "t.lib.superinit.C"},
+    };
+    wrong += dart_class_rows(init, want_init, sizeof(want_init) / sizeof(want_init[0]));
+    cbm_free_result(init);
+    CBMFileResult *body = extract("class B {\n"
+                                  "  B(int Function() compute);\n"
+                                  "}\n"
+                                  "\n"
+                                  "class C extends B {\n"
+                                  "  C(super.compute) {\n"
+                                  "    print(compute());\n"
+                                  "  }\n"
+                                  "\n"
+                                  "  int compute() {\n"
+                                  "    print('C.compute');\n"
+                                  "    return 0;\n"
+                                  "  }\n"
+                                  "}\n",
+                                  CBM_LANG_DART, "t", "lib/superbody.dart");
+    ASSERT_NOT_NULL(body);
+    ASSERT_FALSE(body->tree_has_error);
+    static const dart_class_row_t want_body[] = {
+        {"super-parameter's name called in the constructor's body", "compute", 7,
+         "t.lib.superbody.C"},
+    };
+    wrong += dart_class_rows(body, want_body, sizeof(want_body) / sizeof(want_body[0]));
+    cbm_free_result(body);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* --- Dart: source the analyzer rejects and the indexer reads (a closure in a
+ * parameter's default value, which must be constant): a local function and a
+ * closure in a method's parameter default sit inside the member's signature,
+ * not its body, and their calls get no class fact; the method's own body keeps
+ * it. --- */
+TEST(dart_call_class_fact_not_in_a_signature) {
+    CBMFileResult *r = extract("class K {\n"
+                               "  static void helper() {}\n"
+                               "  static void m([\n"
+                               "    Object f = () { void g() { helper(); } },\n"
+                               "    Object h = () => helper(),\n"
+                               "  ]) {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "}\n",
+                               CBM_LANG_DART, "t", "lib/sigbody.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->tree_has_error);
+    static const dart_class_row_t want[] = {
+        {"local function in a parameter default", "helper", 4, NULL},
+        {"closure in a parameter default", "helper", 5, NULL},
+        {"the method's body", "helper", 7, "t.lib.sigbody.K"},
+    };
+    int wrong = dart_class_rows(r, want, sizeof(want) / sizeof(want[0]));
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* --- Dart: a member's body that gets no frame of its own is no member's
+ * body for the class fact. In a tree with an error, a local function whose
+ * body is broken (`void g();` in a closure of the initialiser list) stays the
+ * pending signature, so the constructor's body finds no pending scope of its
+ * own and is walked without a frame; neither its call nor the class-level
+ * call after it carries the class. The class fact is the record's, whatever a
+ * reader does with a file whose tree has an error. --- */
+TEST(dart_call_class_fact_not_in_a_body_without_frame) {
+    CBMFileResult *r = extract("class K {\n"
+                               "  static int helper() => 0;\n"
+                               "  final Object f;\n"
+                               "  K() : f = () { void g(); } {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "  static final z = helper();\n"
+                               "}\n",
+                               CBM_LANG_DART, "t", "lib/frameless.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(r->tree_has_error);
+    static const dart_class_row_t want[] = {
+        {"the constructor's body, walked without a frame", "helper", 5, NULL},
+        {"class-level code after it", "helper", 7, NULL},
+    };
+    int wrong = dart_class_rows(r, want, sizeof(want) / sizeof(want[0]));
+    cbm_free_result(r);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* How many calls of the file carry a class fact. */
+static int dart_class_fact_count(const CBMFileResult *r) {
+    int n = 0;
+    for (int i = 0; r && i < r->calls.count; i++) {
+        n += r->calls.items[i].enclosing_class != CBM_CALL_CLASS_UNKNOWN;
+    }
+    return n;
+}
+
+/* --- Dart: a failed walk leaves no class fact on any call of its file, so a
+ * reader proves nothing from it, whichever way the tracking failed: the
+ * growth of the kept call sites fails before the first call is kept (that
+ * call keeps no bound mark, and its class fact would otherwise stand), or a
+ * member's body cannot take its signature's scope after another member's call
+ * was recorded with its class (the walk's last re-entry of a scope made to
+ * fail; a failed walk marks every kept call bound, which finds that count).
+ * The overflow of the set-aside signatures is the third way, in the test
+ * above. Without a failure the same calls carry their class. --- */
+TEST(dart_call_tracking_failure_leaves_no_class_fact) {
+    static const char kept[] = "class K {\n"
+                               "  static int helper() => 0;\n"
+                               "  void m() {\n"
+                               "    helper();\n"
+                               "  }\n"
+                               "}\n";
+    CBMFileResult *r = extract(kept, CBM_LANG_DART, "t", "lib/kept.dart");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *c = dart_call_at(r, "helper", 4);
+    bool plain_fact = c && c->enclosing_class != CBM_CALL_CLASS_UNKNOWN;
+    cbm_free_result(r);
+    ASSERT_TRUE(plain_fact);
+
+    cbm_dart_test_call_site_fail_after(0);
+    r = extract(kept, CBM_LANG_DART, "t", "lib/kept.dart");
+    cbm_dart_test_call_site_fail_after(-1);
+    ASSERT_NOT_NULL(r);
+    c = dart_call_at(r, "helper", 4);
+    bool unkept = c && !c->callee_is_locally_bound;
+    int facts = dart_class_fact_count(r);
+    cbm_free_result(r);
+    ASSERT_TRUE(unkept);
+    ASSERT_EQ(facts, 0);
+
+    static const char pushed[] = "class K {\n"
+                                 "  static int helper() => 0;\n"
+                                 "  void a() {\n"
+                                 "    helper();\n"
+                                 "  }\n"
+                                 "  void b() {\n"
+                                 "    helper();\n"
+                                 "  }\n"
+                                 "}\n";
+    int last = -1;
+    for (int n = 0; n < 64; n++) {
+        cbm_extract_test_scope_reentry_fail_after(n);
+        r = extract(pushed, CBM_LANG_DART, "t", "lib/pushed.dart");
+        cbm_extract_test_scope_reentry_fail_after(-1);
+        ASSERT_NOT_NULL(r);
+        c = dart_call_at(r, "helper", 4);
+        bool failed = c && c->callee_is_locally_bound;
+        cbm_free_result(r);
+        if (!failed) {
+            last = n - 1;
+            break;
+        }
+    }
+    ASSERT_TRUE(last >= 0);
+    cbm_extract_test_scope_reentry_fail_after(last);
+    r = extract(pushed, CBM_LANG_DART, "t", "lib/pushed.dart");
+    cbm_extract_test_scope_reentry_fail_after(-1);
+    ASSERT_NOT_NULL(r);
+    facts = dart_class_fact_count(r);
+    cbm_free_result(r);
+    if (facts) {
+        printf(
+            "\n  the walk's last re-entry (after %d) made to fail: %d call(s) keep a class fact\n",
+            last, facts);
+    }
+    ASSERT_EQ(facts, 0);
+    PASS();
+}
+
 /* --- Groovy --- */
 TEST(groovy_class) {
     CBMFileResult *r =
@@ -4994,6 +6021,68 @@ TEST(dart_top_level_function) {
     ASSERT_FALSE(r->has_error);
     ASSERT(has_def(r, "Function", "main"));
     ASSERT(has_def(r, "Function", "greet"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* --- Dart definition ranges (#3010): the grammar makes `function_body` a
+ * sibling of the signature, so the range has to reach across to it. --- */
+TEST(dart_def_range_covers_body) {
+    CBMFileResult *r = extract("external int nat(int a);\n"    /* 1 */
+                               "// bodiless above\n"           /* 2 */
+                               "\n"                            /* 3 */
+                               "class Impl {\n"                /* 4 */
+                               "  @override\n"                 /* 5 */
+                               "  void ping() {\n"             /* 6 */
+                               "    print(1);\n"               /* 7 */
+                               "  }\n"                         /* 8 */
+                               "  int wide(\n"                 /* 9 */
+                               "    int first, {\n"            /* 10 */
+                               "    int second = 0,\n"         /* 11 */
+                               "  }) {\n"                      /* 12 */
+                               "    return first + second;\n"  /* 13 */
+                               "  }\n"                         /* 14 */
+                               "  int twice(int x) =>\n"       /* 15 */
+                               "      x * 2;\n"                /* 16 */
+                               "  static int one() {\n"        /* 17 */
+                               "    return 1;\n"               /* 18 */
+                               "  }\n"                         /* 19 */
+                               "}\n"                           /* 20 */
+                               "extension on Impl {\n"         /* 21 */
+                               "  int thrice(int x) {\n"       /* 22 */
+                               "    return x * 3;\n"           /* 23 */
+                               "  }\n"                         /* 24 */
+                               "}\n"                           /* 25 */
+                               "void top(int a) // trailing\n" /* 26 */
+                               "{\n"                           /* 27 */
+                               "  print(a);\n"                 /* 28 */
+                               "}\n",                          /* 29 */
+                               CBM_LANG_DART, "t", "ranges.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const struct {
+        const char *qn;
+        uint32_t start;
+        uint32_t end;
+    } want[] = {
+        {"t.ranges.nat", 1, 1},        {"t.ranges.Impl.ping", 6, 8},
+        {"t.ranges.Impl.wide", 9, 14}, {"t.ranges.Impl.twice", 15, 16},
+        {"t.ranges.Impl.one", 17, 19}, {"t.ranges.thrice", 22, 24},
+        {"t.ranges.top", 26, 29},
+    };
+    for (size_t w = 0; w < sizeof(want) / sizeof(want[0]); w++) {
+        const CBMDefinition *def = NULL;
+        for (int i = 0; i < r->defs.count; i++) {
+            const char *qn = r->defs.items[i].qualified_name;
+            if (qn && strcmp(qn, want[w].qn) == 0) {
+                def = &r->defs.items[i];
+            }
+        }
+        ASSERT_NOT_NULL(def);
+        ASSERT_EQ(def->start_line, want[w].start);
+        ASSERT_EQ(def->end_line, want[w].end);
+        ASSERT_EQ(def->lines, (int)(want[w].end - want[w].start + 1));
+    }
     cbm_free_result(r);
     PASS();
 }
@@ -8954,6 +10043,66 @@ TEST(extract_ts_route_handler_after_inline_middleware) {
     ASSERT_STR_EQ(c->first_string_arg, "/orders");
     ASSERT_NOT_NULL(c->second_arg_name);
     ASSERT_STR_EQ(c->second_arg_name, "listOrders");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The route registration whose path is `path`, or NULL. */
+static const CBMCall *find_route_call(CBMFileResult *r, const char *path) {
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->first_string_arg && strcmp(c->first_string_arg, path) == 0) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+/* #2883: axum passes the handler through a method-router constructor,
+ * `.route("/p", get(handler))`, so the handler argument is a call and no
+ * HANDLES edge was ever recorded for an axum route. The handler is that
+ * constructor's single argument, whether written bare or path-qualified. */
+TEST(extract_rust_axum_route_handler_in_method_router_issue2883) {
+    CBMFileResult *r = extract("use axum::{routing::get, Router};\n"
+                               "async fn list_items() -> &'static str { \"list\" }\n"
+                               "async fn create_item() -> &'static str { \"create\" }\n"
+                               "fn app() -> Router {\n"
+                               "    Router::new()\n"
+                               "        .route(\"/items\", get(list_items))\n"
+                               "        .route(\"/items/new\", axum::routing::post(create_item))\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/main.rs");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *list = find_route_call(r, "/items");
+    ASSERT_NOT_NULL(list);
+    ASSERT_NOT_NULL(list->second_arg_name);
+    ASSERT_STR_EQ(list->second_arg_name, "list_items");
+    const CBMCall *create = find_route_call(r, "/items/new");
+    ASSERT_NOT_NULL(create);
+    ASSERT_NOT_NULL(create->second_arg_name);
+    ASSERT_STR_EQ(create->second_arg_name, "create_item");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Only a method-router constructor is unwrapped. Any other call in the
+ * handler position (a factory, a layer, a chained `get(a).post(b)` that names
+ * two handlers) still records no handler rather than a guessed one. */
+TEST(extract_rust_route_handler_other_calls_unbound_issue2883) {
+    CBMFileResult *r = extract("async fn a() {}\n"
+                               "async fn b() {}\n"
+                               "fn app(r: Router) -> Router {\n"
+                               "    r.route(\"/factory\", make_handler(a))\n"
+                               "     .route(\"/chained\", get(a).post(b))\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/main.rs");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *factory = find_route_call(r, "/factory");
+    ASSERT_NOT_NULL(factory);
+    ASSERT_NULL(factory->second_arg_name);
+    const CBMCall *chained = find_route_call(r, "/chained");
+    ASSERT_NOT_NULL(chained);
+    ASSERT_NULL(chained->second_arg_name);
     cbm_free_result(r);
     PASS();
 }
@@ -14210,6 +15359,173 @@ TEST(extract_channels_wide_flat_reaches_trailing_site) {
     PASS();
 }
 
+static char *cfg_wide_gen_json(int n, const char *tail) {
+    size_t cap = (size_t)n * 32U + strlen(tail) + 64U;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return NULL;
+    }
+    size_t off = (size_t)snprintf(buf, cap, "{\n");
+    for (int i = 0; i < n; i++) {
+        off += (size_t)snprintf(buf + off, cap - off, "  \"k_%d\": %d,\n", i, i);
+    }
+    off += (size_t)snprintf(buf + off, cap - off, "%s}\n", tail);
+    return buf;
+}
+
+static char *cfg_wide_gen_yaml(int n, const char *head, const char *tail) {
+    size_t cap = (size_t)n * 32U + strlen(head) + strlen(tail) + 64U;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return NULL;
+    }
+    size_t off = (size_t)snprintf(buf, cap, "%s", head);
+    for (int i = 0; i < n; i++) {
+        off += (size_t)snprintf(buf + off, cap - off, "k_%d: %d\n", i, i);
+    }
+    snprintf(buf + off, cap - off, "%s", tail);
+    return buf;
+}
+
+static char *cfg_wide_gen_section_kv(int n, const char *tail) {
+    size_t cap = (size_t)n * 32U + strlen(tail) + 64U;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return NULL;
+    }
+    size_t off = (size_t)snprintf(buf, cap, "[section]\n");
+    for (int i = 0; i < n; i++) {
+        off += (size_t)snprintf(buf + off, cap - off, "k_%d = %d\n", i, i);
+    }
+    snprintf(buf + off, cap - off, "%s", tail);
+    return buf;
+}
+
+static const CBMDefinition *cfg_wide_find_module(const CBMFileResult *r) {
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].label && strcmp(r->defs.items[i].label, "Module") == 0) {
+            return &r->defs.items[i];
+        }
+    }
+    return NULL;
+}
+
+static int cfg_wide_count_vars(const CBMFileResult *r, const char *want_name, bool *found_out) {
+    int count = 0;
+    if (found_out) {
+        *found_out = false;
+    }
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].label && strcmp(r->defs.items[i].label, "Variable") == 0) {
+            count++;
+            if (want_name && r->defs.items[i].name &&
+                strcmp(r->defs.items[i].name, want_name) == 0) {
+                if (found_out) {
+                    *found_out = true;
+                }
+            }
+        }
+    }
+    return count;
+}
+
+TEST(extract_config_wide_flat_reaches_trailing_entries) {
+    /* Functional guard for the linear-cursor config walkers in extract_defs.c:
+     * walk_variables_iter, config_container_description,
+     * extract_yaml_toplevel_keys, and yaml_is_k8s_object. */
+    enum { CFG_WIDE_N = 1500 };
+
+    /* 1. Wide JSON: trailing summary description + trailing variable key. */
+    const char *json_tail = "  \"summary\": \"tail json summary\",\n  \"k_last\": 1\n";
+    char *json_src = cfg_wide_gen_json(CFG_WIDE_N, json_tail);
+    ASSERT_NOT_NULL(json_src);
+    CBMFileResult *r = extract(json_src, CBM_LANG_JSON, "test", "wide.json");
+    ASSERT_NOT_NULL(r);
+    bool found_last = false;
+    ASSERT_EQ(cfg_wide_count_vars(r, "k_last", &found_last), CFG_WIDE_N + 2);
+    ASSERT_TRUE(found_last);
+    const CBMDefinition *mod = cfg_wide_find_module(r);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_NOT_NULL(mod->docstring);
+    ASSERT_STR_EQ(mod->docstring, "tail json summary");
+    cbm_free_result(r);
+    free(json_src);
+
+    /* 2. Wide JSON priority: description wins over an earlier summary. */
+    const char *prio_tail =
+        "  \"summary\": \"lower priority\",\n  \"description\": \"higher priority\"\n";
+    char *json_prio = cfg_wide_gen_json(CFG_WIDE_N, prio_tail);
+    ASSERT_NOT_NULL(json_prio);
+    r = extract(json_prio, CBM_LANG_JSON, "test", "wide_prio.json");
+    ASSERT_NOT_NULL(r);
+    mod = cfg_wide_find_module(r);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_NOT_NULL(mod->docstring);
+    ASSERT_STR_EQ(mod->docstring, "higher priority");
+    cbm_free_result(r);
+    free(json_prio);
+
+    /* 3. Wide YAML: trailing summary description + trailing variable key. */
+    char *yaml_src = cfg_wide_gen_yaml(CFG_WIDE_N, "", "summary: tail yaml summary\nk_last: 1\n");
+    ASSERT_NOT_NULL(yaml_src);
+    r = extract(yaml_src, CBM_LANG_YAML, "test", "wide.yaml");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cfg_wide_count_vars(r, "k_last", &found_last), CFG_WIDE_N + 2);
+    ASSERT_TRUE(found_last);
+    mod = cfg_wide_find_module(r);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_NOT_NULL(mod->docstring);
+    ASSERT_STR_EQ(mod->docstring, "tail yaml summary");
+    cbm_free_result(r);
+    free(yaml_src);
+
+    /* 4. Wide Kubernetes YAML: trailing kind suppresses Variable flood. */
+    char *k8s_src = cfg_wide_gen_yaml(CFG_WIDE_N, "apiVersion: v1\n", "kind: ConfigMap\n");
+    ASSERT_NOT_NULL(k8s_src);
+    r = extract(k8s_src, CBM_LANG_YAML, "test", "wide_k8s.yaml");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cfg_wide_count_vars(r, "k_0", &found_last), 0);
+    ASSERT_FALSE(found_last);
+    cbm_free_result(r);
+    free(k8s_src);
+
+    /* 5. Wide Helm values.yaml: only top-level keys, reaching trailing key. */
+    const char *helm_head = "nested_root:\n  child_leaf: 1\n";
+    char *helm_src = cfg_wide_gen_yaml(CFG_WIDE_N, helm_head, "k_last: 1\n");
+    ASSERT_NOT_NULL(helm_src);
+    r = extract(helm_src, CBM_LANG_YAML, "test", "charts/app/values.yaml");
+    ASSERT_NOT_NULL(r);
+    bool found_leaf = false;
+    ASSERT_EQ(cfg_wide_count_vars(r, "k_last", &found_last), CFG_WIDE_N + 2);
+    ASSERT_TRUE(found_last);
+    (void)cfg_wide_count_vars(r, "child_leaf", &found_leaf);
+    ASSERT_FALSE(found_leaf);
+    cbm_free_result(r);
+    free(helm_src);
+
+    /* 6. Wide TOML table: reaches trailing key. */
+    char *toml_src = cfg_wide_gen_section_kv(CFG_WIDE_N, "k_last = 1\n");
+    ASSERT_NOT_NULL(toml_src);
+    r = extract(toml_src, CBM_LANG_TOML, "test", "wide.toml");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cfg_wide_count_vars(r, "k_last", &found_last), CFG_WIDE_N + 1);
+    ASSERT_TRUE(found_last);
+    cbm_free_result(r);
+    free(toml_src);
+
+    /* 7. Wide INI section: reaches trailing key. */
+    char *ini_src = cfg_wide_gen_section_kv(CFG_WIDE_N, "k_last = 1\n");
+    ASSERT_NOT_NULL(ini_src);
+    r = extract(ini_src, CBM_LANG_INI, "test", "wide.ini");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cfg_wide_count_vars(r, "k_last", &found_last), CFG_WIDE_N + 1);
+    ASSERT_TRUE(found_last);
+    cbm_free_result(r);
+    free(ini_src);
+
+    PASS();
+}
+
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
 /* A flat block of value-reference statements exercises occurrence-role
  * classification for every identifier. The old parent/child field lookup
@@ -15644,6 +16960,238 @@ TEST(non_config_language_module_has_no_promoted_description_issue519) {
     const CBMDefinition *mod = find_module_def(r);
     ASSERT_NOT_NULL(mod);
     ASSERT_NULL(mod->docstring);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* ── IEC 61131-3 Structured Text ─────────────────────────────────────────── */
+
+/* A FUNCTION_BLOCK is class-like: it owns its METHOD and PROPERTY members. */
+TEST(st_function_block_is_class_with_members) {
+    CBMFileResult *r = extract("FUNCTION_BLOCK FB_Motor\n"
+                               "VAR\n"
+                               "  _running : BOOL;\n"
+                               "END_VAR\n"
+                               "METHOD PUBLIC Start : BOOL\n"
+                               "Start := TRUE;\n"
+                               "END_METHOD\n"
+                               "PROPERTY PUBLIC Running : BOOL\n"
+                               "GET\n"
+                               "Running := _running;\n"
+                               "END_GET\n"
+                               "END_PROPERTY\n"
+                               "END_FUNCTION_BLOCK\n",
+                               CBM_LANG_ST, "t", "Motor.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Class", "FB_Motor"));
+    ASSERT(has_def(r, "Method", "Start"));
+    ASSERT(has_def(r, "Field", "Running"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Regression: the ST grammar tags a TRAILING body statement with the field name
+ * "body". find_class_body() probes that field name before any language case, so
+ * it used to return the lone statement as the member container and every member
+ * of such a block was silently dropped. Members must survive the statement. */
+TEST(st_members_survive_trailing_body_statement) {
+    CBMFileResult *r = extract("FUNCTION_BLOCK FB_Motor\n"
+                               "VAR\n"
+                               "  _running : BOOL;\n"
+                               "END_VAR\n"
+                               "METHOD PUBLIC Start : BOOL\n"
+                               "Start := TRUE;\n"
+                               "END_METHOD\n"
+                               "PROPERTY PUBLIC Running : BOOL\n"
+                               "GET\n"
+                               "Running := _running;\n"
+                               "END_GET\n"
+                               "END_PROPERTY\n"
+                               "_running := TRUE;\n"
+                               "END_FUNCTION_BLOCK\n",
+                               CBM_LANG_ST, "t", "Motor.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Class", "FB_Motor"));
+    ASSERT(has_def(r, "Method", "Start"));
+    ASSERT(has_def(r, "Field", "Running"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An INTERFACE holds method_signature nodes, not method_declaration ones. */
+TEST(st_interface_members_extracted) {
+    CBMFileResult *r = extract("INTERFACE I_Motor\n"
+                               "METHOD Start : BOOL\n"
+                               "END_METHOD\n"
+                               "METHOD Stop : BOOL\n"
+                               "END_METHOD\n"
+                               "END_INTERFACE\n",
+                               CBM_LANG_ST, "t", "I_Motor.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Interface", "I_Motor"));
+    ASSERT(has_def(r, "Method", "Start"));
+    ASSERT(has_def(r, "Method", "Stop"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* "TYPE T_X : ... END_TYPE" parses as a NAMELESS type_declaration wrapping a
+ * type_definition that carries the name, which is why type_definition and not
+ * type_declaration is registered. */
+TEST(st_struct_type_keeps_its_name) {
+    CBMFileResult *r =
+        extract("TYPE T_MotorConfig :\nSTRUCT\n  MaxSpeed : INT;\nEND_STRUCT;\nEND_TYPE\n",
+                CBM_LANG_ST, "t", "Types.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def_any(r, "T_MotorConfig"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(st_type_alias_keeps_its_name) {
+    CBMFileResult *r = extract("TYPE T_Speed : INT; END_TYPE\n", CBM_LANG_ST, "t", "Speed.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def_any(r, "T_Speed"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The body of a FUNCTION_BLOCK or PROGRAM is the code that runs when the
+ * block is called, so a call made there, like a type its VAR section reads,
+ * belongs to the block itself, not to the file's Module node. A call inside a
+ * METHOD stays with the method. */
+TEST(st_body_call_sources_to_its_block) {
+    CBMFileResult *r = extract("FUNCTION_BLOCK FB_Motor\n"
+                               "VAR\n"
+                               "  cfg : T_Config;\n"
+                               "END_VAR\n"
+                               "METHOD Start : BOOL\n"
+                               "StartDrive();\n"
+                               "END_METHOD\n"
+                               "RunCycle();\n"
+                               "END_FUNCTION_BLOCK\n"
+                               "PROGRAM Main\n"
+                               "Supervise();\n"
+                               "END_PROGRAM\n",
+                               CBM_LANG_ST, "t", "Motor.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *fb = find_def_by_name(r, "FB_Motor");
+    const CBMDefinition *prog = find_def_by_name(r, "Main");
+    const CBMDefinition *start = find_def_by_name(r, "Start");
+    const CBMCall *run_cycle = find_call_by_callee(r, "RunCycle");
+    const CBMCall *supervise = find_call_by_callee(r, "Supervise");
+    const CBMCall *start_drive = find_call_by_callee(r, "StartDrive");
+    ASSERT_NOT_NULL(fb);
+    ASSERT_NOT_NULL(prog);
+    ASSERT_NOT_NULL(start);
+    ASSERT_NOT_NULL(run_cycle);
+    ASSERT_NOT_NULL(supervise);
+    ASSERT_NOT_NULL(start_drive);
+    ASSERT_STR_EQ(run_cycle->enclosing_func_qn, fb->qualified_name);
+    ASSERT_STR_EQ(supervise->enclosing_func_qn, prog->qualified_name);
+    ASSERT_STR_EQ(start_drive->enclosing_func_qn, start->qualified_name);
+    const CBMUsage *cfg_type = NULL;
+    for (int i = 0; i < r->usages.count; i++) {
+        if (r->usages.items[i].ref_name && strcmp(r->usages.items[i].ref_name, "T_Config") == 0) {
+            cfg_type = &r->usages.items[i];
+        }
+    }
+    ASSERT_NOT_NULL(cfg_type);
+    ASSERT_STR_EQ(cfg_type->enclosing_func_qn, fb->qualified_name);
+    cbm_free_result(r);
+    PASS();
+}
+
+static int st_usage_count(const CBMFileResult *r, const char *name) {
+    int count = 0;
+    for (int i = 0; i < r->usages.count; i++) {
+        if (r->usages.items[i].ref_name && strcmp(r->usages.items[i].ref_name, name) == 0)
+            count++;
+    }
+    return count;
+}
+
+/* ST keeps declared names in the plural `names` field, which the generic
+ * binding rules did not list, so every declaration used to be emitted as a
+ * usage too — inflating in-degree. Declared names bind; a declaration's type
+ * and its initializer are still reads. */
+TEST(st_declared_names_bind_while_types_and_initializers_stay_usages) {
+    CBMFileResult *r = extract("FUNCTION run : INT\n"
+                               "VAR_INPUT\n"
+                               "  watched : INT;\n"
+                               "END_VAR\n"
+                               "VAR\n"
+                               "  cfg : T_Config;\n"
+                               "  f : INT := seed;\n"
+                               "END_VAR\n"
+                               "run := watched + f;\n"
+                               "END_FUNCTION\n",
+                               CBM_LANG_ST, "t", "Run.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(st_usage_count(r, "watched"), 1);
+    ASSERT_EQ(st_usage_count(r, "f"), 1);
+    ASSERT_EQ(st_usage_count(r, "cfg"), 0);
+    ASSERT_EQ(st_usage_count(r, "T_Config"), 1);
+    ASSERT_EQ(st_usage_count(r, "seed"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+static const CBMDefinition *st_def(CBMFileResult *r, const char *name) {
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].name && strcmp(r->defs.items[i].name, name) == 0)
+            return &r->defs.items[i];
+    }
+    return NULL;
+}
+
+static int st_has_base(const CBMDefinition *d, const char *base) {
+    for (int i = 0; d && d->base_classes && d->base_classes[i]; i++) {
+        if (strcmp(d->base_classes[i], base) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int st_base_count(const CBMDefinition *d) {
+    int n = 0;
+    while (d && d->base_classes && d->base_classes[n])
+        n++;
+    return n;
+}
+
+/* ST tags every base with a REPEATED `extends`/`implements` field, so a
+ * first-match field probe kept at most one base and the graph had no
+ * INHERITS/IMPLEMENTS edge at all. Every base must be collected. */
+TEST(st_extends_and_implements_collect_every_base) {
+    CBMFileResult *r = extract("FUNCTION_BLOCK FB_A EXTENDS FB_Base IMPLEMENTS I_One, I_Two\n"
+                               "END_FUNCTION_BLOCK\n"
+                               "FUNCTION_BLOCK FB_B IMPLEMENTS Lib.I_Three\n"
+                               "END_FUNCTION_BLOCK\n"
+                               "INTERFACE I_X EXTENDS I_One, I_Two\n"
+                               "END_INTERFACE\n",
+                               CBM_LANG_ST, "t", "Bases.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    const CBMDefinition *a = st_def(r, "FB_A");
+    const CBMDefinition *b = st_def(r, "FB_B");
+    const CBMDefinition *x = st_def(r, "I_X");
+    ASSERT_EQ(st_base_count(a), 3);
+    ASSERT(st_has_base(a, "FB_Base"));
+    ASSERT(st_has_base(a, "I_One"));
+    ASSERT(st_has_base(a, "I_Two"));
+    ASSERT_EQ(st_base_count(b), 1);
+    ASSERT(st_has_base(b, "Lib.I_Three"));
+    ASSERT_EQ(st_base_count(x), 2);
+    ASSERT(st_has_base(x, "I_One"));
+    ASSERT(st_has_base(x, "I_Two"));
     cbm_free_result(r);
     PASS();
 }
@@ -17753,6 +19301,7 @@ SUITE(extraction) {
     /* Wide-flat-file linearity (ms-typescript hang) */
     RUN_TEST(extract_wide_flat_file_is_linear);
     RUN_TEST(extract_channels_wide_flat_reaches_trailing_site);
+    RUN_TEST(extract_config_wide_flat_reaches_trailing_entries);
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
     RUN_TEST(extract_wide_flat_reference_fields_are_linear);
     RUN_TEST(extract_csharp_argument_values_use_the_walk_cursor);
@@ -17908,6 +19457,20 @@ SUITE(extraction) {
     RUN_TEST(scala_class);
     RUN_TEST(dart_class);
     RUN_TEST(dart_extension_members);
+    RUN_TEST(dart_mixin_members);
+    RUN_TEST(dart_call_bare_shape);
+    RUN_TEST(dart_call_locally_bound);
+    RUN_TEST(dart_call_bound_with_and_without_an_error);
+    RUN_TEST(dart_call_bound_in_every_member_kind);
+    RUN_TEST(dart_call_bound_where_signatures_nest);
+    RUN_TEST(dart_call_bound_where_rejected_defaults_nest);
+    RUN_TEST(dart_call_bound_where_rejected_defaults_reuse_a_name);
+    RUN_TEST(dart_call_binding_fails_closed_past_the_stack);
+    RUN_TEST(dart_call_enclosing_class);
+    RUN_TEST(dart_call_class_fact_only_in_member_bodies);
+    RUN_TEST(dart_call_class_fact_not_in_a_signature);
+    RUN_TEST(dart_call_class_fact_not_in_a_body_without_frame);
+    RUN_TEST(dart_call_tracking_failure_leaves_no_class_fact);
     RUN_TEST(groovy_class);
 
     /* Systems */
@@ -18048,6 +19611,7 @@ SUITE(extraction) {
     RUN_TEST(objc_interface);
     RUN_TEST(objc_implementation);
     RUN_TEST(dart_top_level_function);
+    RUN_TEST(dart_def_range_covers_body);
     RUN_TEST(rust_enum);
     RUN_TEST(zig_struct);
     RUN_TEST(cpp_function);
@@ -18251,6 +19815,8 @@ SUITE(extraction) {
     RUN_TEST(extract_ts_await_generic_call_issue2210);
     RUN_TEST(extract_ts_route_handler_after_named_middleware);
     RUN_TEST(extract_ts_route_handler_after_inline_middleware);
+    RUN_TEST(extract_rust_axum_route_handler_in_method_router_issue2883);
+    RUN_TEST(extract_rust_route_handler_other_calls_unbound_issue2883);
     RUN_TEST(extract_ts_url_builder_composed_issue1009);
     RUN_TEST(extract_c_url_builder_gated_issue1009);
     RUN_TEST(extract_ts_url_builder_mixed_returns_issue1009);
@@ -18368,6 +19934,15 @@ SUITE(extraction) {
     RUN_TEST(extract_deep_callee_chain_completes);
     RUN_TEST(extract_deep_error_regions_complete);
     RUN_TEST(extract_deep_argument_nesting_completes);
+
+    RUN_TEST(st_function_block_is_class_with_members);
+    RUN_TEST(st_members_survive_trailing_body_statement);
+    RUN_TEST(st_interface_members_extracted);
+    RUN_TEST(st_struct_type_keeps_its_name);
+    RUN_TEST(st_type_alias_keeps_its_name);
+    RUN_TEST(st_body_call_sources_to_its_block);
+    RUN_TEST(st_declared_names_bind_while_types_and_initializers_stay_usages);
+    RUN_TEST(st_extends_and_implements_collect_every_base);
 
     cbm_shutdown();
 }
