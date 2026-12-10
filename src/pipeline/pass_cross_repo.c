@@ -17,6 +17,7 @@
 #include "foundation/platform.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
+#include "foundation/json_writer.h"
 #include "foundation/str_util.h"
 
 #include <sqlite3/sqlite3.h>
@@ -201,51 +202,61 @@ static cbm_store_t *cr_open_existing_project(const char *project) {
     return store;
 }
 
-/* Extract a JSON string property from properties_json.
- * Writes into buf, returns buf on success, NULL on miss. */
-static const char *json_str_prop(const char *json, const char *key, char *buf, size_t bufsz) {
-    if (!json || !key) {
-        return NULL;
-    }
-    char pat[CBM_SZ_128];
-    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
-    const char *start = strstr(json, pat);
-    if (!start) {
-        return NULL;
-    }
-    start += strlen(pat);
-    const char *end = strchr(start, '"');
-    if (!end) {
-        return NULL;
-    }
-    size_t len = (size_t)(end - start);
-    if (len >= bufsz) {
-        len = bufsz - SKIP_ONE;
-    }
-    memcpy(buf, start, len);
-    buf[len] = '\0';
-    return buf;
+/* Parse a stored properties_json blob. Properties hold source text as its
+ * bytes, which need not be UTF-8. NULL (treated as "no properties") when the
+ * blob is absent or unparseable; release with yyjson_doc_free. */
+static yyjson_doc *cr_props_parse(const char *props) {
+    return props ? yyjson_read(props, strlen(props), YYJSON_READ_ALLOW_INVALID_UNICODE) : NULL;
 }
 
-/* Build CROSS_* edge properties JSON. */
-static void build_cross_props(char *buf, size_t bufsz, const char *target_project,
-                              const char *target_function, const char *target_file,
-                              const char *url_or_channel, const char *extra_key,
-                              const char *extra_val) {
-    int n = snprintf(buf, bufsz,
-                     "{\"target_project\":\"%s\",\"target_function\":\"%s\","
-                     "\"target_file\":\"%s\"",
-                     target_project ? target_project : "", target_function ? target_function : "",
-                     target_file ? target_file : "");
-    if (url_or_channel && url_or_channel[0]) {
-        n += snprintf(buf + n, bufsz - (size_t)n, ",\"%s\":\"%s\"",
-                      extra_key ? extra_key : "url_path", url_or_channel);
+/* Copy the string property `key` of a parsed properties document into buf,
+ * with its escapes decoded. Returns true if found: a non-empty string with no
+ * NUL that fits buf. buf is emptied otherwise, so an over-long value is a
+ * miss rather than a truncated value that could match the wrong route. A raw
+ * strstr/strchr scan stopped at an escaped quote and left a dangling
+ * backslash behind (#3266). */
+static bool cr_props_str(yyjson_doc *doc, const char *key, char *buf, size_t bufsz) {
+    yyjson_val *val = yyjson_obj_get(yyjson_doc_get_root(doc), key);
+    const char *str = yyjson_get_str(val);
+    size_t len = yyjson_get_len(val);
+    if (!str || len == 0 || len >= bufsz || memchr(str, '\0', len)) {
+        buf[0] = '\0';
+        return false;
     }
-    if (extra_val && extra_val[0]) {
-        n += snprintf(buf + n, bufsz - (size_t)n, ",\"%s\":\"%s\"",
-                      extra_key ? "transport" : "method", extra_val);
+    memcpy(buf, str, len + SKIP_ONE);
+    return true;
+}
+
+/* Build CROSS_* edge properties JSON. Every value is escaped by the writer:
+ * names, paths and URLs come from indexed source and may hold quotes or
+ * backslashes, and a malformed blob fails the insert (the edges table derives
+ * generated columns via json_extract). The result is heap-allocated with no
+ * size limit; release it with cbm_free(CBM_MEM_CLASS_OTHER, ...). NULL on
+ * allocation failure. (#3266) */
+static char *build_cross_props(const char *target_project, const char *target_function,
+                               const char *target_file, const char *url_or_channel,
+                               const char *extra_key, const char *extra_val) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : NULL;
+    char *json = NULL;
+    if (root) {
+        yyjson_mut_doc_set_root(doc, root);
+        bool ok = yyjson_mut_obj_add_str(doc, root, "target_project",
+                                         target_project ? target_project : "") &&
+                  yyjson_mut_obj_add_str(doc, root, "target_function",
+                                         target_function ? target_function : "") &&
+                  yyjson_mut_obj_add_str(doc, root, "target_file", target_file ? target_file : "");
+        if (ok && url_or_channel && url_or_channel[0]) {
+            ok = yyjson_mut_obj_add_str(doc, root, extra_key ? extra_key : "url_path",
+                                        url_or_channel);
+        }
+        if (ok && extra_val && extra_val[0]) {
+            ok = yyjson_mut_obj_add_str(doc, root, extra_key ? "transport" : "method", extra_val);
+        }
+        json = ok ? cbm_json_write_text(doc, cbm_json_writer_allocator(), NULL) : NULL;
     }
-    snprintf(buf + n, bufsz - (size_t)n, "}");
+    yyjson_mut_doc_free(doc);
+    return json;
 }
 
 /* Delete all CROSS_* edges for a project from a store. Cancellation is checked
@@ -563,11 +574,12 @@ static bool emit_cross_route_bidirectional(
     const char *route_qn, const char *handler_name, const char *handler_file, const char *url_path,
     const char *method, const char *edge_type, cr_run_context_t *ctx) {
     /* Forward: caller → local Route in source DB */
-    char fwd[CR_PROPS_BUF];
-    build_cross_props(fwd, sizeof(fwd), tgt_project, handler_name, handler_file, url_path,
-                      "url_path", method);
-    if (!insert_cross_edge(src_store, src_project, caller_id, local_route_id, edge_type, fwd,
-                           ctx)) {
+    char *fwd =
+        build_cross_props(tgt_project, handler_name, handler_file, url_path, "url_path", method);
+    bool fwd_inserted = fwd && insert_cross_edge(src_store, src_project, caller_id, local_route_id,
+                                                 edge_type, fwd, ctx);
+    cbm_free(CBM_MEM_CLASS_OTHER, fwd);
+    if (!fwd_inserted) {
         return false;
     }
 
@@ -607,10 +619,12 @@ static bool emit_cross_route_bidirectional(
         return false;
     }
 
-    char rev[CR_PROPS_BUF];
-    build_cross_props(rev, sizeof(rev), src_project, caller_name, caller_file, url_path, "url_path",
-                      method);
-    return insert_cross_edge(tgt_store, tgt_project, handler_id, tgt_route_id, edge_type, rev, ctx);
+    char *rev =
+        build_cross_props(src_project, caller_name, caller_file, url_path, "url_path", method);
+    bool rev_inserted = rev && insert_cross_edge(tgt_store, tgt_project, handler_id, tgt_route_id,
+                                                 edge_type, rev, ctx);
+    cbm_free(CBM_MEM_CLASS_OTHER, rev);
+    return rev_inserted;
 }
 
 /* A resolved route: the matched Route QN plus its handler's name and file. */
@@ -718,18 +732,18 @@ static cr_match_result_t match_http_routes(cbm_store_t *src_store, const char *s
 
         char url_path[CBM_SZ_256] = {0};
         char method[CBM_SZ_32] = {0};
-        json_str_prop(props, "url_path", url_path, sizeof(url_path));
-        json_str_prop(props, "method", method, sizeof(method));
+        yyjson_doc *props_doc = cr_props_parse(props);
+        cr_props_str(props_doc, "url_path", url_path, sizeof(url_path));
+        cr_props_str(props_doc, "method", method, sizeof(method));
         if (!method[0]) {
             char callee[CBM_SZ_256] = {0};
-            json_str_prop(props, "callee", callee, sizeof(callee));
-            if (callee[0]) {
-                const char *m = cbm_service_pattern_http_method(callee);
-                if (m) {
-                    snprintf(method, sizeof(method), "%s", m);
-                }
+            cr_props_str(props_doc, "callee", callee, sizeof(callee));
+            const char *m = callee[0] ? cbm_service_pattern_http_method(callee) : NULL;
+            if (m) {
+                snprintf(method, sizeof(method), "%s", m);
             }
         }
+        yyjson_doc_free(props_doc);
         if (!url_path[0]) {
             continue;
         }
@@ -816,8 +830,10 @@ static cr_match_result_t match_async_routes(cbm_store_t *src_store, const char *
 
         char url_path[CBM_SZ_256] = {0};
         char broker[CBM_SZ_128] = {0};
-        json_str_prop(props, "url_path", url_path, sizeof(url_path));
-        json_str_prop(props, "broker", broker, sizeof(broker));
+        yyjson_doc *props_doc = cr_props_parse(props);
+        cr_props_str(props_doc, "url_path", url_path, sizeof(url_path));
+        cr_props_str(props_doc, "broker", broker, sizeof(broker));
+        yyjson_doc_free(props_doc);
         if (!url_path[0]) {
             continue;
         }
@@ -844,11 +860,12 @@ static cr_match_result_t match_async_routes(cbm_store_t *src_store, const char *
             break;
         }
 
-        char edge_props[CR_PROPS_BUF];
-        build_cross_props(edge_props, sizeof(edge_props), tgt_project, handler_name, handler_file,
-                          url_path, "url_path", broker);
-        if (!insert_cross_edge(src_store, src_project, caller_id, route_id, "CROSS_ASYNC_CALLS",
-                               edge_props, ctx)) {
+        char *edge_props = build_cross_props(tgt_project, handler_name, handler_file, url_path,
+                                             "url_path", broker);
+        bool inserted = edge_props && insert_cross_edge(src_store, src_project, caller_id, route_id,
+                                                        "CROSS_ASYNC_CALLS", edge_props, ctx);
+        cbm_free(CBM_MEM_CLASS_OTHER, edge_props);
+        if (!inserted) {
             failed = !cr_cancel_requested(ctx);
             break;
         }
@@ -924,11 +941,12 @@ static int try_match_channel_listener(cbm_store_t *src_store, const char *src_pr
     }
 
     /* Forward edge: emitter → local Channel */
-    char fwd[CR_PROPS_BUF];
-    build_cross_props(fwd, sizeof(fwd), tgt_project, listener_name, listener_file, channel_name,
-                      "channel_name", transport);
-    if (!insert_cross_edge(src_store, src_project, emitter_id, channel_id, "CROSS_CHANNEL", fwd,
-                           ctx)) {
+    char *fwd = build_cross_props(tgt_project, listener_name, listener_file, channel_name,
+                                  "channel_name", transport);
+    bool fwd_inserted = fwd && insert_cross_edge(src_store, src_project, emitter_id, channel_id,
+                                                 "CROSS_CHANNEL", fwd, ctx);
+    cbm_free(CBM_MEM_CLASS_OTHER, fwd);
+    if (!fwd_inserted) {
         return cr_cancel_requested(ctx) ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR;
     }
     if (cr_cancel_requested(ctx)) {
@@ -936,13 +954,12 @@ static int try_match_channel_listener(cbm_store_t *src_store, const char *src_pr
     }
 
     /* Reverse edge: listener → target Channel */
-    char rev[CR_PROPS_BUF];
-    build_cross_props(rev, sizeof(rev), src_project, caller_name, caller_file, channel_name,
-                      "channel_name", transport);
-    return insert_cross_edge(tgt_store, tgt_project, listener_id, tgt_channel_id, "CROSS_CHANNEL",
-                             rev, ctx)
-               ? 1
-               : (cr_cancel_requested(ctx) ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR);
+    char *rev = build_cross_props(src_project, caller_name, caller_file, channel_name,
+                                  "channel_name", transport);
+    bool rev_inserted = rev && insert_cross_edge(tgt_store, tgt_project, listener_id,
+                                                 tgt_channel_id, "CROSS_CHANNEL", rev, ctx);
+    cbm_free(CBM_MEM_CLASS_OTHER, rev);
+    return rev_inserted ? 1 : (cr_cancel_requested(ctx) ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR);
 }
 
 static cr_match_result_t match_channels(cbm_store_t *src_store, const char *src_project,
@@ -987,7 +1004,9 @@ static cr_match_result_t match_channels(cbm_store_t *src_store, const char *src_
             break;
         }
         char transport[CBM_SZ_64] = {0};
-        json_str_prop(channel_props, "transport", transport, sizeof(transport));
+        yyjson_doc *props_doc = cr_props_parse(channel_props);
+        cr_props_str(props_doc, "transport", transport, sizeof(transport));
+        yyjson_doc_free(props_doc);
 
         int matched =
             try_match_channel_listener(src_store, src_project, tgt_store, tgt_project,
@@ -1090,8 +1109,10 @@ static cr_match_result_t match_typed_routes(cbm_store_t *src_store, const char *
 
         char svc_val[CBM_SZ_256] = {0};
         char meth_val[CBM_SZ_256] = {0};
-        json_str_prop(props, svc_key, svc_val, sizeof(svc_val));
-        json_str_prop(props, method_key, meth_val, sizeof(meth_val));
+        yyjson_doc *props_doc = cr_props_parse(props);
+        cr_props_str(props_doc, svc_key, svc_val, sizeof(svc_val));
+        cr_props_str(props_doc, method_key, meth_val, sizeof(meth_val));
+        yyjson_doc_free(props_doc);
         if (!svc_val[0] && !meth_val[0]) {
             continue;
         }

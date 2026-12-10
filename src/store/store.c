@@ -11692,7 +11692,7 @@ static void adr_find_cb(void *ctx, const cbm_adr_heading_t *h) {
 /* The line ending this code should WRITE into `doc`: whichever of "\r\n" and
  * "\n" the document already uses more often, LF on a tie or an empty document.
  * Lines that already exist are never rewritten — this decides only the
- * separator and the "## NAME" line an append adds, so a CRLF document does not
+ * separator and any "## NAME" line added, so a CRLF document does not
  * acquire a stray bare newline nobody asked for. */
 static const char *adr_dominant_eol(const char *doc, size_t doc_len) {
     size_t crlf = 0;
@@ -11760,6 +11760,13 @@ char *cbm_adr_splice_section(const char *content, const char *name, const char *
             ws--;
         }
         size_t ws_len = find.body_end - ws;
+        const char *separator = doc + ws;
+        /* An empty section has no trailing breaks to preserve. Keep the next
+         * heading at the start of a line when populating it. */
+        if (body_len > 0 && ws_len == 0 && find.body_end < doc_len) {
+            separator = adr_dominant_eol(doc, doc_len);
+            ws_len = strlen(separator);
+        }
         size_t total = find.body_start + body_len + ws_len + (doc_len - find.body_end);
         out = malloc(total + SKIP_ONE);
         if (!out) {
@@ -11770,7 +11777,7 @@ char *cbm_adr_splice_section(const char *content, const char *name, const char *
         at += find.body_start;
         memcpy(out + at, body, body_len);
         at += body_len;
-        memcpy(out + at, doc + ws, ws_len);
+        memcpy(out + at, separator, ws_len);
         at += ws_len;
         memcpy(out + at, doc + find.body_end, doc_len - find.body_end);
         at += doc_len - find.body_end;

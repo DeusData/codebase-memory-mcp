@@ -2471,6 +2471,11 @@ SUITE(complexity) {
     RUN_TEST(complexity_go_route_bindings_are_near_linear);
     RUN_TEST(complexity_name_rows_answer_as_a_scan_does);
     RUN_TEST(complexity_python_pass_import_join_is_linear);
+}
+
+/* Second half of complexity, split so the 41-test scaling battery runs across
+ * two parallel workers/shards instead of straggling on sanitizer legs. */
+SUITE(complexity_b) {
     RUN_TEST(complexity_python_pass_wide_from_import_is_linear);
     RUN_TEST(complexity_go_import_uses_are_linear);
     RUN_TEST(complexity_go_pass_registration_is_linear);
