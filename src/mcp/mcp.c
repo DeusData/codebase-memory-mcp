@@ -15577,10 +15577,17 @@ static char *handle_get_code_snippet(cbm_mcp_server_t *srv, const char *args) {
                                        args);
         }
     }
+    bool path_like = strchr(qn, '/') != NULL || strchr(qn, '\\') != NULL;
     free(qn);
     free(project);
     if (result) {
         return result;
+    }
+    if (path_like) {
+        return cbm_mcp_text_result(
+            "symbol not found: qualified_name looks like a file path. Use get_file_outline for a "
+            "file, or search_graph(name_pattern=\"...\") to find a symbol's qualified_name.",
+            true);
     }
 
     /* Nothing found — guide the caller toward search_graph */

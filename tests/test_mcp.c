@@ -10525,6 +10525,32 @@ TEST(tool_trace_call_path_prefers_definition) {
     PASS();
 }
 
+TEST(tool_get_code_snippet_path_input_points_to_file_outline) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "snippet-path-proj";
+    cbm_mcp_server_set_project(srv, proj);
+    cbm_store_upsert_project(st, proj, "/tmp/snippet-path-proj");
+    cbm_node_t fn = {.project = proj,
+                     .label = "Function",
+                     .name = "spawn_child",
+                     .qualified_name = "snippet-path-proj.src.process.spawn_child",
+                     .file_path = "src/process.cpp",
+                     .start_line = 1,
+                     .end_line = 5};
+    ASSERT_GT(cbm_store_upsert_node(st, &fn), 0);
+    char *resp = cbm_mcp_handle_tool(
+        srv, "get_code_snippet",
+        "{\"qualified_name\":\"src/process.cpp\",\"project\":\"snippet-path-proj\"}");
+    char *inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "get_file_outline"));
+    free(inner);
+    free(resp);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* Leak regression: trace_path by a qualified name resolves only through the
  * qualified_name fallback. The bare-name lookup that precedes it returns a
  * heap array even for zero rows (find_nodes_generic allocates its initial
@@ -29371,6 +29397,7 @@ SUITE(mcp) {
     RUN_TEST(store_bfs_edge_data_is_skippable_and_bounded);
     RUN_TEST(tool_trace_call_path_prefers_definition);
     RUN_TEST(tool_trace_call_path_qn_fallback_frees_name_miss);
+    RUN_TEST(tool_get_code_snippet_path_input_points_to_file_outline);
     RUN_TEST(trace_evidence_strategy_class_vocabulary_is_closed);
     RUN_TEST(tool_trace_path_evidence_is_opt_in_and_class_mapped);
     RUN_TEST(tool_trace_path_reads_only_relevant_unresolved_evidence);
