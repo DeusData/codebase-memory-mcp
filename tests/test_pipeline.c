@@ -21793,6 +21793,326 @@ TEST(pipeline_rust_url_helper_mints_http_call_issue3115) {
     PASS();
 }
 
+/* #3114: Rust HTTP client calls (reqwest typed local / `&Client` param / struct
+ * field / `reqwest::get`, plus Rocket `local::blocking::Client`) produce
+ * HTTP_CALLS edges and no route-registration CALLS edges. Controls: exact count
+ * on `app.get` + `app.route`, a Gotham-shaped single-arg `route.get("/bag").to`
+ * stays a route registration (0 HTTP_CALLS), and `HashMap::get("/etc/hosts")`
+ * produces neither HTTP_CALLS nor a route registration. Pad files select the
+ * parallel resolver. */
+static int rust_http_client_not_route_case(int pad_files, const char *db_name) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_client_route_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "src/lib.rs",
+                    "use reqwest::Client;\n"
+                    "use std::collections::HashMap;\n"
+                    "\n"
+                    "pub fn typed_local() {\n"
+                    "    let c = Client::new();\n"
+                    "    let _ = c.get(\"/v2/users\").send();\n"
+                    "}\n"
+                    "\n"
+                    "pub fn typed_param(c: &Client) {\n"
+                    "    let _ = c.post(\"/v2/orgs\").send();\n"
+                    "}\n"
+                    "\n"
+                    "pub struct S { client: Client }\n"
+                    "impl S {\n"
+                    "    pub fn field(&self) {\n"
+                    "        let _ = self.client.delete(\"/v2/sessions\").send();\n"
+                    "    }\n"
+                    "}\n"
+                    "\n"
+                    "pub fn free_verb() {\n"
+                    "    let _ = reqwest::get(\"/v2/items\");\n"
+                    "}\n"
+                    "\n"
+                    "pub fn rocket_client() {\n"
+                    "    let _ = rocket::local::blocking::Client::tracked(rocket())\n"
+                    "        .unwrap()\n"
+                    "        .get(\"/hbs/txt_test\");\n"
+                    "    let dbg = rocket::local::blocking::Client::debug(rocket()).unwrap();\n"
+                    "    let _ = dbg.post(\"/data\");\n"
+                    "}\n"
+                    "\n"
+                    "pub fn health() {}\n"
+                    "pub fn register(app: Router) {\n"
+                    "    app.get(\"/health\", health);\n"
+                    "    app.route(\"/ping\", get(health));\n"
+                    "}\n"
+                    "\n"
+                    "pub fn bag_index() {}\n"
+                    "pub fn gotham_register(route: &mut RouterBuilder) {\n"
+                    "    route.get(\"/bag\").to(bag_index);\n"
+                    "}\n"
+                    "\n"
+                    "pub fn map_lookup() {\n"
+                    "    let m: HashMap<String, String> = HashMap::new();\n"
+                    "    let _ = m.get(\"/etc/hosts\");\n"
+                    "}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, db_name, &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    int get = http_calls_to_route(s, project, "typed_local", "__route__GET__/v2/users");
+    int post = http_calls_to_route(s, project, "typed_param", "__route__POST__/v2/orgs");
+    int del = http_calls_to_route(s, project, "field", "__route__DELETE__/v2/sessions");
+    int free_get = http_calls_to_route(s, project, "free_verb", "__route__GET__/v2/items");
+    int rocket_get =
+        http_calls_to_route(s, project, "rocket_client", "__route__GET__/hbs/txt_test");
+    int rocket_post = http_calls_to_route(s, project, "rocket_client", "__route__POST__/data");
+    int into_route = calls_into_route_count(s, project, "typed_local") +
+                     calls_into_route_count(s, project, "typed_param") +
+                     calls_into_route_count(s, project, "field") +
+                     calls_into_route_count(s, project, "free_verb") +
+                     calls_into_route_count(s, project, "rocket_client");
+    int health = calls_into_route_count(s, project, "register");
+    int gotham_route = calls_into_route_count(s, project, "gotham_register");
+    int gotham_http = http_calls_to_route(s, project, "gotham_register", "__route__GET__/bag");
+    int map_http = http_calls_to_route(s, project, "map_lookup", "__route__GET__/etc/hosts");
+    int map_route = calls_into_route_count(s, project, "map_lookup");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(get, 1);
+    ASSERT_EQ(post, 1);
+    ASSERT_EQ(del, 1);
+    ASSERT_EQ(free_get, 1);
+    ASSERT_EQ(rocket_get, 1);
+    ASSERT_EQ(rocket_post, 1);
+    ASSERT_EQ(into_route, 0);
+    ASSERT_EQ(health, 2);
+    ASSERT_EQ(gotham_route, 1);
+    ASSERT_EQ(gotham_http, 0);
+    ASSERT_EQ(map_http, 0);
+    ASSERT_EQ(map_route, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_http_client_not_route_sequential_issue3114) {
+    return rust_http_client_not_route_case(0, "rust_client_seq.db");
+}
+TEST(pipeline_rust_http_client_not_route_parallel_issue3114) {
+    return rust_http_client_not_route_case(52, "rust_client_par.db");
+}
+
+/* #3114 regression: struct-field use resolution in rust_lsp.c must only keep
+ * top-level `use` entries that name a registered seed type outside the project
+ * (`std.path.PathBuf`, `reqwest.Client`). Filtering the use map itself ensures
+ * `crate::`, `self::`, multi-line nested `use`, and `#[cfg(test)] mod tests`
+ * uses (including seed uses inside `mod tests`) are rejected at every nesting
+ * depth — not only on the outer type name (e.g. `Option<HashMap<..>>` or
+ * `Option<Arc<Inner>>` over project re-exports). */
+static int count_calls_between_prop(cbm_store_t *s, const char *project, const char *caller_sub,
+                                    const char *callee_sub, const char *prop_sub) {
+    cbm_edge_t *edges = NULL;
+    int ec = 0;
+    if (cbm_store_find_edges_by_type(s, project, "CALLS", &edges, &ec) != CBM_STORE_OK) {
+        return -1;
+    }
+    int hits = 0;
+    for (int i = 0; i < ec; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        bool src_ok = cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK;
+        bool tgt_ok = cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK;
+        bool prop_ok =
+            !prop_sub || (edges[i].properties_json && strstr(edges[i].properties_json, prop_sub));
+        if (src_ok && tgt_ok && prop_ok && src.qualified_name && tgt.qualified_name &&
+            strstr(src.qualified_name, caller_sub) && strstr(tgt.qualified_name, callee_sub)) {
+            hits++;
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    cbm_store_free_edges(edges, ec);
+    return hits;
+}
+
+static int count_calls_between(cbm_store_t *s, const char *project, const char *caller_sub,
+                               const char *callee_sub) {
+    return count_calls_between_prop(s, project, caller_sub, callee_sub, NULL);
+}
+
+static int rust_struct_field_uses_seed_only_case(int pad_files, const char *db_name) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_field_uses_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "mod util;\nmod lockfile;\nmod cache;\nmod encode;\nmod oneshot;\nmod locks;\n"
+                    "mod watchlike;\nmod paths;\nmod appclient;\n");
+    write_temp_file(tmp, "src/util.rs",
+                    "pub use rustc_hash::FxHashMap as HashMap;\n"
+                    "pub mod sync { pub use std::sync::Arc; }\n"
+                    "pub struct Registry { n: usize }\n"
+                    "impl Registry {\n"
+                    "    pub fn get(&self, k: usize) -> usize { k + self.n }\n"
+                    "    pub fn read(&self) -> usize { self.n }\n"
+                    "    pub fn parent(&self) -> usize { self.n }\n"
+                    "}\n"
+                    "pub struct Resolve { n: usize }\n"
+                    "impl Resolve {\n"
+                    "    pub fn len(&self) -> usize { self.n }\n"
+                    "}\n"
+                    "pub struct OtherState(usize);\n"
+                    "impl OtherState {\n"
+                    "    pub fn load(&self) -> usize { self.0 }\n"
+                    "    pub fn is_closed(&self) -> bool { self.0 == 0 }\n"
+                    "    pub fn as_url(&self) -> usize { self.0 }\n"
+                    "    pub fn close(&self) -> usize { self.0 }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/cache.rs",
+                    "use crate::util::HashMap;\n"
+                    "pub struct Cache { entries: HashMap<String, usize> }\n"
+                    "impl Cache {\n"
+                    "    pub fn lookup(&self, k: &str) -> Option<&usize> {\n"
+                    "        self.entries.get(k)\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/encode.rs",
+                    "use crate::util::HashMap;\n"
+                    "pub struct Encoder { version_counts: Option<HashMap<String, usize>> }\n"
+                    "impl Encoder {\n"
+                    "    pub fn count(&self) -> usize {\n"
+                    "        if let Some(counts) = self.version_counts.as_ref() {\n"
+                    "            counts.len()\n"
+                    "        } else {\n"
+                    "            0\n"
+                    "        }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/oneshot.rs",
+                    "use crate::util::sync::Arc;\n"
+                    "pub struct Inner { n: usize }\n"
+                    "impl Inner {\n"
+                    "    pub fn close(&self) -> usize { self.n }\n"
+                    "}\n"
+                    "pub struct Receiver { inner: Option<Arc<Inner>> }\n"
+                    "impl Receiver {\n"
+                    "    pub fn shutdown(&self) -> usize {\n"
+                    "        if let Some(inner) = self.inner.as_ref() {\n"
+                    "            inner.close()\n"
+                    "        } else {\n"
+                    "            0\n"
+                    "        }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/locks.rs",
+                    "use std::{\n"
+                    "    fmt::{Display, Formatter},\n"
+                    "    sync::RwLock,\n"
+                    "};\n"
+                    "pub struct Locks { inner: RwLock<usize> }\n"
+                    "impl Locks {\n"
+                    "    pub fn value(&self) -> usize {\n"
+                    "        *self.inner.read().unwrap()\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/lockfile.rs",
+                    "pub struct SourceId { url: String }\n"
+                    "impl SourceId { pub fn as_url(&self) -> &str { &self.url } }\n"
+                    "pub struct PackageId { source: SourceId }\n"
+                    "impl PackageId {\n"
+                    "    pub fn show(&self) -> String { self.source.as_url().to_string() }\n"
+                    "}\n"
+                    "#[cfg(test)]\nmod tests {\n"
+                    "    use crate::lockfile::SourceId;\n"
+                    "    #[test] fn t() {}\n"
+                    "}\n");
+    write_temp_file(tmp, "src/paths.rs",
+                    "use std::path::PathBuf;\n"
+                    "pub struct Manifest { path: PathBuf }\n"
+                    "impl Manifest {\n"
+                    "    pub fn dir(&self) -> Option<&std::path::Path> { self.path.parent() }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/watchlike.rs",
+                    "use self::state::AtomicState;\n"
+                    "pub struct Shared { state: AtomicState }\n"
+                    "impl Shared {\n"
+                    "    pub fn closed(&self) -> bool {\n"
+                    "        let s = self.state.load();\n"
+                    "        s.is_closed()\n"
+                    "    }\n"
+                    "}\n"
+                    "mod state {\n"
+                    "    pub struct Snapshot(usize);\n"
+                    "    impl Snapshot { pub fn is_closed(&self) -> bool { self.0 == 1 } }\n"
+                    "    pub struct AtomicState(usize);\n"
+                    "    impl AtomicState { pub fn load(&self) -> Snapshot { Snapshot(self.0) } }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/appclient.rs",
+                    "pub struct Client { id: usize }\n"
+                    "impl Client {\n"
+                    "    pub fn get(&self, url: &str) -> usize { self.id + url.len() }\n"
+                    "}\n"
+                    "pub struct App { client: Client }\n"
+                    "impl App {\n"
+                    "    pub fn fetch(&self) -> usize {\n"
+                    "        self.client.get(\"https://example.com/v2/local\")\n"
+                    "    }\n"
+                    "}\n"
+                    "#[cfg(test)]\nmod tests {\n"
+                    "    use reqwest::Client;\n"
+                    "    #[test] fn t() { let _ = Client::new(); }\n"
+                    "}\n");
+
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, db_name, &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    int cache_reg_get = count_calls_between(s, project, "Cache.lookup", "Registry.get");
+    int encode_res_len = count_calls_between(s, project, "Encoder.count", "Resolve.len");
+    int oneshot_inner_close = count_calls_between_prop(s, project, "Receiver.shutdown",
+                                                       "Inner.close", "\"confidence\":0.90");
+    int oneshot_other_close =
+        count_calls_between(s, project, "Receiver.shutdown", "OtherState.close");
+    int locks_reg_read = count_calls_between(s, project, "Locks.value", "Registry.read");
+    int watch_snap_closed = count_calls_between(s, project, "Shared.closed", "Snapshot.is_closed");
+    int watch_other_closed =
+        count_calls_between(s, project, "Shared.closed", "OtherState.is_closed");
+    int pkg_source_url = count_calls_between(s, project, "PackageId.show", "SourceId.as_url");
+    int path_reg_parent = count_calls_between(s, project, "Manifest.dir", "Registry.parent");
+    int app_client_get = count_calls_between(s, project, "App.fetch", "Client.get");
+    int app_http_get = http_calls_to_route(s, project, "fetch", "__route__GET__");
+    int app_into_route = calls_into_route_count(s, project, "fetch");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(cache_reg_get, 0);
+    ASSERT_EQ(encode_res_len, 0);
+    ASSERT_EQ(oneshot_inner_close, 1);
+    ASSERT_EQ(oneshot_other_close, 0);
+    ASSERT_EQ(locks_reg_read, 0);
+    ASSERT_EQ(watch_snap_closed, 1);
+    ASSERT_EQ(watch_other_closed, 0);
+    ASSERT_EQ(pkg_source_url, 1);
+    ASSERT_EQ(path_reg_parent, 0);
+    ASSERT_EQ(app_client_get, 1);
+    ASSERT_EQ(app_http_get, 0);
+    ASSERT_EQ(app_into_route, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_struct_field_uses_seed_only_issue3114) {
+    int rc = rust_struct_field_uses_seed_only_case(0, "rust_field_uses_seq.db");
+    if (rc != 0) {
+        return rc;
+    }
+    return rust_struct_field_uses_seed_only_case(52, "rust_field_uses_par.db");
+}
+
 /* Same issue, no fabrication: a filesystem-like helper argument is not an
  * HTTP route, a helper that is not allowlisted is never folded, and Rust
  * constants stay unrecorded, so a const URL handed to an unknown helper gets
@@ -40903,6 +41223,9 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_arg_url_wrapper_call_typed_with_verb_issue2768);
     RUN_TEST(pipeline_rust_url_helper_mints_http_call_issue3115);
     RUN_TEST(pipeline_rust_url_helper_no_fabrication_issue3115);
+    RUN_TEST(pipeline_rust_http_client_not_route_sequential_issue3114);
+    RUN_TEST(pipeline_rust_http_client_not_route_parallel_issue3114);
+    RUN_TEST(pipeline_rust_struct_field_uses_seed_only_issue3114);
     RUN_TEST(pipeline_url_constant_folding_http_calls_issue706_1147);
     RUN_TEST(pipeline_folded_topics_preserve_identity_sequential_parallel);
     RUN_TEST(pipeline_relative_folded_wrapper_url_candidates);

@@ -2440,8 +2440,13 @@ static void emit_http_async_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t
                                          const CBMCall *call, const cbm_resolution_t *res,
                                          cbm_svc_kind_t svc, const char *arg) {
     const char *edge_type = (svc == CBM_SVC_HTTP) ? "HTTP_CALLS" : "ASYNC_CALLS";
-    const char *method =
-        (svc == CBM_SVC_HTTP) ? cbm_service_pattern_http_method(call->callee_name) : NULL;
+    const char *method = NULL;
+    if (svc == CBM_SVC_HTTP) {
+        method = cbm_service_pattern_http_method(call->callee_name);
+        if (!method && res && res->qualified_name) {
+            method = cbm_service_pattern_http_method(res->qualified_name);
+        }
+    }
     const char *broker =
         (svc == CBM_SVC_ASYNC) ? cbm_service_pattern_broker(res->qualified_name) : NULL;
 
@@ -4106,12 +4111,14 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                          CBM_SVC_HTTP, client_url);
             continue;
         }
-        /* A PHP call on a proven vendor class is classified by that class
-         * (#1186): it skipped the registry above, so the route-verb fallback
-         * would otherwise mint a route registration for
-         * `GuzzleClient::get('/x')`. MUST match pass_calls.c. */
+        /* A PHP call on a proven vendor class (#1186) or a Rust call on a proven
+         * external crate client (#3114) is classified by that external QN: it
+         * skipped the registry above, so the route-verb fallback would otherwise
+         * mint a route registration for `GuzzleClient::get('/x')` or
+         * `client.get("/x")`. MUST match pass_calls.c. */
         cbm_svc_kind_t csvc;
-        const char *svc_name = cbm_pipeline_service_name(call, lsp_target ? NULL : lsp, &csvc);
+        const char *svc_name = cbm_pipeline_service_name(call, lsp_target ? NULL : lsp,
+                                                         !lsp_target && rust_external, &csvc);
         if (csvc == CBM_SVC_HTTP || csvc == CBM_SVC_ASYNC) {
             const char *cu = call->first_string_arg;
             bool chas_url = cu && cu[0] != '\0' &&
@@ -4187,12 +4194,19 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 /* The target here is the SOURCE itself (nothing resolved), so
                  * the plain-CALLS fall-through for a route-verb call without a
                  * route path (`cache.get(key)`) would be a self-loop; that holds
-                 * for #2053's LSP-external Rust calls too. Suppress it always;
-                 * route/HTTP/service classification is unchanged. */
-                site_evidence->calls_emitted |=
-                    emit_service_edge(ws->local_edge_buf, source_node, source_node, call, &fake_res,
-                                      module_qn, rc->project_name, rc->registry, rc->main_gbuf,
-                                      imp_keys, imp_vals, imp_count, true, route_mount, lang);
+                 * for #2053's LSP-external Rust calls too. Suppress it always.
+                 * For a proven non-HTTP Rust external symbol (e.g. HashMap::get),
+                 * skip route registration (assumes no router crate is seeded in
+                 * rust_crates_seed.c) while still allowing arg-URL folding
+                 * (e.g. reqwest::Client::post(make_url(...)), #3115). */
+                if (rust_external) {
+                    detect_url_in_args(ws->local_edge_buf, source_node, call, CBM_SVC_NONE, false);
+                } else {
+                    site_evidence->calls_emitted |= emit_service_edge(
+                        ws->local_edge_buf, source_node, source_node, call, &fake_res, module_qn,
+                        rc->project_name, rc->registry, rc->main_gbuf, imp_keys, imp_vals,
+                        imp_count, true, route_mount, lang);
+                }
             } else if (cbm_service_pattern_is_global_fetch(call->callee_name)) {
                 /* Native `fetch()` (#856): only the global API once resolution
                  * has failed to find a local/imported `fetch`. Call the low-level
