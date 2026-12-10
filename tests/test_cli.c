@@ -9357,11 +9357,19 @@ TEST(cli_existing_agents_install_durable_child_context) {
         snprintf(path, sizeof(path), "%s/%s", tmpdir, dirs[i]);
         test_mkdirp(path);
     }
+    /* #3298: OpenClaw retired TOOLS.md. A block left there by an older release
+     * must be removed on install while the user's own notes stay. */
+    snprintf(path, sizeof(path), "%s/.openclaw/workspace", tmpdir);
+    test_mkdirp(path);
+    snprintf(path, sizeof(path), "%s/.openclaw/workspace/TOOLS.md", tmpdir);
+    write_test_file(path, "# My notes\n\n<!-- codebase-memory-mcp:start -->\nold block\n"
+                          "<!-- codebase-memory-mcp:end -->\n");
 
     char *plan = cbm_build_install_plan_json(tmpdir, "/usr/local/bin/codebase-memory-mcp");
     const char *const planned[] = {
-        "/.openclaw/workspace/AGENTS.md",     "/.openclaw/workspace/TOOLS.md",
-        "/.kiro/steering/codebase-memory.md", "/.config/opencode/AGENTS.md",
+        "/.openclaw/workspace/AGENTS.md",
+        "/.kiro/steering/codebase-memory.md",
+        "/.config/opencode/AGENTS.md",
 #ifdef _WIN32
         "/AppData/Roaming/Zed/AGENTS.md",
 #else
@@ -9372,6 +9380,7 @@ TEST(cli_existing_agents_install_durable_child_context) {
     for (size_t i = 0; plan_ok && i < sizeof(planned) / sizeof(planned[0]); i++) {
         plan_ok = strstr(plan, planned[i]) != NULL;
     }
+    plan_ok = plan_ok && strstr(plan, "TOOLS.md") == NULL;
     free(plan);
 
     cbm_install_agent_configs(tmpdir, "/usr/local/bin/codebase-memory-mcp", false, false);
@@ -9380,7 +9389,9 @@ TEST(cli_existing_agents_install_durable_child_context) {
     snprintf(path, sizeof(path), "%s/.openclaw/workspace/AGENTS.md", tmpdir);
     files_ok = files_ok && test_file_contains_all(path, durable, 4);
     snprintf(path, sizeof(path), "%s/.openclaw/workspace/TOOLS.md", tmpdir);
-    files_ok = files_ok && test_file_contains_all(path, durable, 4);
+    const char *tools = read_test_file(path);
+    files_ok = files_ok && tools && strstr(tools, "# My notes") &&
+               !strstr(tools, "codebase-memory-mcp:start") && !strstr(tools, "old block");
     const char *const compaction[] = {"postCompactionSections",
                                       "Codebase Knowledge Graph (codebase-memory-mcp)"};
     snprintf(path, sizeof(path), "%s/.openclaw/openclaw.json", tmpdir);
