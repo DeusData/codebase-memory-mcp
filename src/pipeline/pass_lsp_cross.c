@@ -568,7 +568,7 @@ static const char *pxc_resolve_base_qn(const pxc_base_scope_t *bs, const char *r
     if (bound == CBM_PY_BASE_OWN_CLASS || bound == CBM_PY_BASE_NONE) {
         return own;
     }
-    cbm_resolution_t res = cbm_registry_resolve_lang(bs->reg, raw, module_qn, bs->imp_keys,
+    cbm_resolution_t res = cbm_registry_resolve_base(bs->reg, raw, module_qn, bs->imp_keys,
                                                      bs->imp_vals, bs->imp_count, bs->lang);
     if (!res.qualified_name || !res.qualified_name[0]) {
         return NULL;
