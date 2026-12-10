@@ -4202,8 +4202,23 @@ static CBMFileResult *extract_file_ex_body(
     cbm_test_declarations_finish(&ctx);
     cbm_extract_imports(&ctx);
     cbm_extract_python_namespace_facts(&ctx);
-    cbm_extract_unified(&ctx);
-    cbm_extract_scope(&ctx);
+    // The scope facts (extract_scope.c) step on the unified walk's cursor: one
+    // traversal of the tree for both. Begin reads the file's definitions and
+    // imports here, before the unified walk: nothing the unified walk runs may
+    // add or change a definition or an import.
+    CBMScopeWalk *scope = cbm_scope_begin(&ctx);
+    bool scope_alone = false;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* CBM_TEST_SCOPE_SOLO: the scope walk on its own after the unified walk,
+     * the other side of the tests that compare the two routes. */
+    const char *scope_solo = getenv("CBM_TEST_SCOPE_SOLO");
+    scope_alone = scope_solo && scope_solo[0];
+#endif
+    cbm_extract_unified_scoped(&ctx, scope_alone ? NULL : scope);
+    if (scope_alone) {
+        cbm_scope_walk_tree(scope);
+    }
+    cbm_scope_end(scope);
     cbm_swift_type_imports(result, language);
     if (cbm_lang_needs_cpp_branch_views(language)) {
         extract_cpp_branch_views(&ctx, ts_lang, timeout_micros);

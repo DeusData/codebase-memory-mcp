@@ -3799,8 +3799,10 @@ static void extract_ctor_assignments(PHPLSPContext *ctx, TSNode ctor_method,
     TSNode body = ts_node_child_by_field_name(ctor_method, "body", 4);
     if (ts_node_is_null(body))
         return;
-    /* Iterative DFS. */
-    TSNode stack[64];
+    /* Iterative DFS; the stack grows, so a long body is never cut short (#2388). */
+    TSNode inline_stack[64];
+    TSNode *stack = inline_stack;
+    int cap = 64;
     int top = 0;
     stack[top++] = body;
     while (top > 0) {
@@ -3834,12 +3836,17 @@ static void extract_ctor_assignments(PHPLSPContext *ctx, TSNode ctor_method,
             }
         }
         uint32_t cnt = ts_node_child_count(n);
-        for (uint32_t i = 0; i < cnt && top < 64; i++) {
+        if (!cbm_walk_stack_reserve((void **)&stack, &cap, top + (int)cnt, sizeof(TSNode),
+                                    inline_stack, "php_ctor_fields")) {
+            break;
+        }
+        for (uint32_t i = 0; i < cnt; i++) {
             TSNode c = ts_node_child(n, i);
             if (!ts_node_is_null(c))
                 stack[top++] = c;
         }
     }
+    cbm_walk_stack_release(stack, inline_stack);
 }
 
 /* Parse a class-level docblock for @property / @method tags and register

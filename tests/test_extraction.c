@@ -6026,6 +6026,68 @@ TEST(dart_top_level_function) {
     PASS();
 }
 
+/* --- Dart definition ranges (#3010): the grammar makes `function_body` a
+ * sibling of the signature, so the range has to reach across to it. --- */
+TEST(dart_def_range_covers_body) {
+    CBMFileResult *r = extract("external int nat(int a);\n"    /* 1 */
+                               "// bodiless above\n"           /* 2 */
+                               "\n"                            /* 3 */
+                               "class Impl {\n"                /* 4 */
+                               "  @override\n"                 /* 5 */
+                               "  void ping() {\n"             /* 6 */
+                               "    print(1);\n"               /* 7 */
+                               "  }\n"                         /* 8 */
+                               "  int wide(\n"                 /* 9 */
+                               "    int first, {\n"            /* 10 */
+                               "    int second = 0,\n"         /* 11 */
+                               "  }) {\n"                      /* 12 */
+                               "    return first + second;\n"  /* 13 */
+                               "  }\n"                         /* 14 */
+                               "  int twice(int x) =>\n"       /* 15 */
+                               "      x * 2;\n"                /* 16 */
+                               "  static int one() {\n"        /* 17 */
+                               "    return 1;\n"               /* 18 */
+                               "  }\n"                         /* 19 */
+                               "}\n"                           /* 20 */
+                               "extension on Impl {\n"         /* 21 */
+                               "  int thrice(int x) {\n"       /* 22 */
+                               "    return x * 3;\n"           /* 23 */
+                               "  }\n"                         /* 24 */
+                               "}\n"                           /* 25 */
+                               "void top(int a) // trailing\n" /* 26 */
+                               "{\n"                           /* 27 */
+                               "  print(a);\n"                 /* 28 */
+                               "}\n",                          /* 29 */
+                               CBM_LANG_DART, "t", "ranges.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const struct {
+        const char *qn;
+        uint32_t start;
+        uint32_t end;
+    } want[] = {
+        {"t.ranges.nat", 1, 1},        {"t.ranges.Impl.ping", 6, 8},
+        {"t.ranges.Impl.wide", 9, 14}, {"t.ranges.Impl.twice", 15, 16},
+        {"t.ranges.Impl.one", 17, 19}, {"t.ranges.thrice", 22, 24},
+        {"t.ranges.top", 26, 29},
+    };
+    for (size_t w = 0; w < sizeof(want) / sizeof(want[0]); w++) {
+        const CBMDefinition *def = NULL;
+        for (int i = 0; i < r->defs.count; i++) {
+            const char *qn = r->defs.items[i].qualified_name;
+            if (qn && strcmp(qn, want[w].qn) == 0) {
+                def = &r->defs.items[i];
+            }
+        }
+        ASSERT_NOT_NULL(def);
+        ASSERT_EQ(def->start_line, want[w].start);
+        ASSERT_EQ(def->end_line, want[w].end);
+        ASSERT_EQ(def->lines, (int)(want[w].end - want[w].start + 1));
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Rust enum --- */
 TEST(rust_enum) {
     CBMFileResult *r =
@@ -9982,6 +10044,66 @@ TEST(extract_ts_route_handler_after_inline_middleware) {
     ASSERT_STR_EQ(c->first_string_arg, "/orders");
     ASSERT_NOT_NULL(c->second_arg_name);
     ASSERT_STR_EQ(c->second_arg_name, "listOrders");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The route registration whose path is `path`, or NULL. */
+static const CBMCall *find_route_call(CBMFileResult *r, const char *path) {
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->first_string_arg && strcmp(c->first_string_arg, path) == 0) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+/* #2883: axum passes the handler through a method-router constructor,
+ * `.route("/p", get(handler))`, so the handler argument is a call and no
+ * HANDLES edge was ever recorded for an axum route. The handler is that
+ * constructor's single argument, whether written bare or path-qualified. */
+TEST(extract_rust_axum_route_handler_in_method_router_issue2883) {
+    CBMFileResult *r = extract("use axum::{routing::get, Router};\n"
+                               "async fn list_items() -> &'static str { \"list\" }\n"
+                               "async fn create_item() -> &'static str { \"create\" }\n"
+                               "fn app() -> Router {\n"
+                               "    Router::new()\n"
+                               "        .route(\"/items\", get(list_items))\n"
+                               "        .route(\"/items/new\", axum::routing::post(create_item))\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/main.rs");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *list = find_route_call(r, "/items");
+    ASSERT_NOT_NULL(list);
+    ASSERT_NOT_NULL(list->second_arg_name);
+    ASSERT_STR_EQ(list->second_arg_name, "list_items");
+    const CBMCall *create = find_route_call(r, "/items/new");
+    ASSERT_NOT_NULL(create);
+    ASSERT_NOT_NULL(create->second_arg_name);
+    ASSERT_STR_EQ(create->second_arg_name, "create_item");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Only a method-router constructor is unwrapped. Any other call in the
+ * handler position (a factory, a layer, a chained `get(a).post(b)` that names
+ * two handlers) still records no handler rather than a guessed one. */
+TEST(extract_rust_route_handler_other_calls_unbound_issue2883) {
+    CBMFileResult *r = extract("async fn a() {}\n"
+                               "async fn b() {}\n"
+                               "fn app(r: Router) -> Router {\n"
+                               "    r.route(\"/factory\", make_handler(a))\n"
+                               "     .route(\"/chained\", get(a).post(b))\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/main.rs");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *factory = find_route_call(r, "/factory");
+    ASSERT_NOT_NULL(factory);
+    ASSERT_NULL(factory->second_arg_name);
+    const CBMCall *chained = find_route_call(r, "/chained");
+    ASSERT_NOT_NULL(chained);
+    ASSERT_NULL(chained->second_arg_name);
     cbm_free_result(r);
     PASS();
 }
@@ -16866,6 +16988,238 @@ TEST(non_config_language_module_has_no_promoted_description_issue519) {
     PASS();
 }
 
+/* ── IEC 61131-3 Structured Text ─────────────────────────────────────────── */
+
+/* A FUNCTION_BLOCK is class-like: it owns its METHOD and PROPERTY members. */
+TEST(st_function_block_is_class_with_members) {
+    CBMFileResult *r = extract("FUNCTION_BLOCK FB_Motor\n"
+                               "VAR\n"
+                               "  _running : BOOL;\n"
+                               "END_VAR\n"
+                               "METHOD PUBLIC Start : BOOL\n"
+                               "Start := TRUE;\n"
+                               "END_METHOD\n"
+                               "PROPERTY PUBLIC Running : BOOL\n"
+                               "GET\n"
+                               "Running := _running;\n"
+                               "END_GET\n"
+                               "END_PROPERTY\n"
+                               "END_FUNCTION_BLOCK\n",
+                               CBM_LANG_ST, "t", "Motor.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Class", "FB_Motor"));
+    ASSERT(has_def(r, "Method", "Start"));
+    ASSERT(has_def(r, "Field", "Running"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Regression: the ST grammar tags a TRAILING body statement with the field name
+ * "body". find_class_body() probes that field name before any language case, so
+ * it used to return the lone statement as the member container and every member
+ * of such a block was silently dropped. Members must survive the statement. */
+TEST(st_members_survive_trailing_body_statement) {
+    CBMFileResult *r = extract("FUNCTION_BLOCK FB_Motor\n"
+                               "VAR\n"
+                               "  _running : BOOL;\n"
+                               "END_VAR\n"
+                               "METHOD PUBLIC Start : BOOL\n"
+                               "Start := TRUE;\n"
+                               "END_METHOD\n"
+                               "PROPERTY PUBLIC Running : BOOL\n"
+                               "GET\n"
+                               "Running := _running;\n"
+                               "END_GET\n"
+                               "END_PROPERTY\n"
+                               "_running := TRUE;\n"
+                               "END_FUNCTION_BLOCK\n",
+                               CBM_LANG_ST, "t", "Motor.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Class", "FB_Motor"));
+    ASSERT(has_def(r, "Method", "Start"));
+    ASSERT(has_def(r, "Field", "Running"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An INTERFACE holds method_signature nodes, not method_declaration ones. */
+TEST(st_interface_members_extracted) {
+    CBMFileResult *r = extract("INTERFACE I_Motor\n"
+                               "METHOD Start : BOOL\n"
+                               "END_METHOD\n"
+                               "METHOD Stop : BOOL\n"
+                               "END_METHOD\n"
+                               "END_INTERFACE\n",
+                               CBM_LANG_ST, "t", "I_Motor.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Interface", "I_Motor"));
+    ASSERT(has_def(r, "Method", "Start"));
+    ASSERT(has_def(r, "Method", "Stop"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* "TYPE T_X : ... END_TYPE" parses as a NAMELESS type_declaration wrapping a
+ * type_definition that carries the name, which is why type_definition and not
+ * type_declaration is registered. */
+TEST(st_struct_type_keeps_its_name) {
+    CBMFileResult *r =
+        extract("TYPE T_MotorConfig :\nSTRUCT\n  MaxSpeed : INT;\nEND_STRUCT;\nEND_TYPE\n",
+                CBM_LANG_ST, "t", "Types.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def_any(r, "T_MotorConfig"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(st_type_alias_keeps_its_name) {
+    CBMFileResult *r = extract("TYPE T_Speed : INT; END_TYPE\n", CBM_LANG_ST, "t", "Speed.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def_any(r, "T_Speed"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The body of a FUNCTION_BLOCK or PROGRAM is the code that runs when the
+ * block is called, so a call made there, like a type its VAR section reads,
+ * belongs to the block itself, not to the file's Module node. A call inside a
+ * METHOD stays with the method. */
+TEST(st_body_call_sources_to_its_block) {
+    CBMFileResult *r = extract("FUNCTION_BLOCK FB_Motor\n"
+                               "VAR\n"
+                               "  cfg : T_Config;\n"
+                               "END_VAR\n"
+                               "METHOD Start : BOOL\n"
+                               "StartDrive();\n"
+                               "END_METHOD\n"
+                               "RunCycle();\n"
+                               "END_FUNCTION_BLOCK\n"
+                               "PROGRAM Main\n"
+                               "Supervise();\n"
+                               "END_PROGRAM\n",
+                               CBM_LANG_ST, "t", "Motor.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *fb = find_def_by_name(r, "FB_Motor");
+    const CBMDefinition *prog = find_def_by_name(r, "Main");
+    const CBMDefinition *start = find_def_by_name(r, "Start");
+    const CBMCall *run_cycle = find_call_by_callee(r, "RunCycle");
+    const CBMCall *supervise = find_call_by_callee(r, "Supervise");
+    const CBMCall *start_drive = find_call_by_callee(r, "StartDrive");
+    ASSERT_NOT_NULL(fb);
+    ASSERT_NOT_NULL(prog);
+    ASSERT_NOT_NULL(start);
+    ASSERT_NOT_NULL(run_cycle);
+    ASSERT_NOT_NULL(supervise);
+    ASSERT_NOT_NULL(start_drive);
+    ASSERT_STR_EQ(run_cycle->enclosing_func_qn, fb->qualified_name);
+    ASSERT_STR_EQ(supervise->enclosing_func_qn, prog->qualified_name);
+    ASSERT_STR_EQ(start_drive->enclosing_func_qn, start->qualified_name);
+    const CBMUsage *cfg_type = NULL;
+    for (int i = 0; i < r->usages.count; i++) {
+        if (r->usages.items[i].ref_name && strcmp(r->usages.items[i].ref_name, "T_Config") == 0) {
+            cfg_type = &r->usages.items[i];
+        }
+    }
+    ASSERT_NOT_NULL(cfg_type);
+    ASSERT_STR_EQ(cfg_type->enclosing_func_qn, fb->qualified_name);
+    cbm_free_result(r);
+    PASS();
+}
+
+static int st_usage_count(const CBMFileResult *r, const char *name) {
+    int count = 0;
+    for (int i = 0; i < r->usages.count; i++) {
+        if (r->usages.items[i].ref_name && strcmp(r->usages.items[i].ref_name, name) == 0)
+            count++;
+    }
+    return count;
+}
+
+/* ST keeps declared names in the plural `names` field, which the generic
+ * binding rules did not list, so every declaration used to be emitted as a
+ * usage too — inflating in-degree. Declared names bind; a declaration's type
+ * and its initializer are still reads. */
+TEST(st_declared_names_bind_while_types_and_initializers_stay_usages) {
+    CBMFileResult *r = extract("FUNCTION run : INT\n"
+                               "VAR_INPUT\n"
+                               "  watched : INT;\n"
+                               "END_VAR\n"
+                               "VAR\n"
+                               "  cfg : T_Config;\n"
+                               "  f : INT := seed;\n"
+                               "END_VAR\n"
+                               "run := watched + f;\n"
+                               "END_FUNCTION\n",
+                               CBM_LANG_ST, "t", "Run.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(st_usage_count(r, "watched"), 1);
+    ASSERT_EQ(st_usage_count(r, "f"), 1);
+    ASSERT_EQ(st_usage_count(r, "cfg"), 0);
+    ASSERT_EQ(st_usage_count(r, "T_Config"), 1);
+    ASSERT_EQ(st_usage_count(r, "seed"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+static const CBMDefinition *st_def(CBMFileResult *r, const char *name) {
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].name && strcmp(r->defs.items[i].name, name) == 0)
+            return &r->defs.items[i];
+    }
+    return NULL;
+}
+
+static int st_has_base(const CBMDefinition *d, const char *base) {
+    for (int i = 0; d && d->base_classes && d->base_classes[i]; i++) {
+        if (strcmp(d->base_classes[i], base) == 0)
+            return 1;
+    }
+    return 0;
+}
+
+static int st_base_count(const CBMDefinition *d) {
+    int n = 0;
+    while (d && d->base_classes && d->base_classes[n])
+        n++;
+    return n;
+}
+
+/* ST tags every base with a REPEATED `extends`/`implements` field, so a
+ * first-match field probe kept at most one base and the graph had no
+ * INHERITS/IMPLEMENTS edge at all. Every base must be collected. */
+TEST(st_extends_and_implements_collect_every_base) {
+    CBMFileResult *r = extract("FUNCTION_BLOCK FB_A EXTENDS FB_Base IMPLEMENTS I_One, I_Two\n"
+                               "END_FUNCTION_BLOCK\n"
+                               "FUNCTION_BLOCK FB_B IMPLEMENTS Lib.I_Three\n"
+                               "END_FUNCTION_BLOCK\n"
+                               "INTERFACE I_X EXTENDS I_One, I_Two\n"
+                               "END_INTERFACE\n",
+                               CBM_LANG_ST, "t", "Bases.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    const CBMDefinition *a = st_def(r, "FB_A");
+    const CBMDefinition *b = st_def(r, "FB_B");
+    const CBMDefinition *x = st_def(r, "I_X");
+    ASSERT_EQ(st_base_count(a), 3);
+    ASSERT(st_has_base(a, "FB_Base"));
+    ASSERT(st_has_base(a, "I_One"));
+    ASSERT(st_has_base(a, "I_Two"));
+    ASSERT_EQ(st_base_count(b), 1);
+    ASSERT(st_has_base(b, "Lib.I_Three"));
+    ASSERT_EQ(st_base_count(x), 2);
+    ASSERT(st_has_base(x, "I_One"));
+    ASSERT(st_has_base(x, "I_Two"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── Result compaction (cbm_result_compact) ────────────────────────────── */
 
 static const char *COMPACT_PY_SRC = "import os\n"
@@ -19281,6 +19635,7 @@ SUITE(extraction) {
     RUN_TEST(objc_interface);
     RUN_TEST(objc_implementation);
     RUN_TEST(dart_top_level_function);
+    RUN_TEST(dart_def_range_covers_body);
     RUN_TEST(rust_enum);
     RUN_TEST(zig_struct);
     RUN_TEST(cpp_function);
@@ -19484,6 +19839,8 @@ SUITE(extraction) {
     RUN_TEST(extract_ts_await_generic_call_issue2210);
     RUN_TEST(extract_ts_route_handler_after_named_middleware);
     RUN_TEST(extract_ts_route_handler_after_inline_middleware);
+    RUN_TEST(extract_rust_axum_route_handler_in_method_router_issue2883);
+    RUN_TEST(extract_rust_route_handler_other_calls_unbound_issue2883);
     RUN_TEST(extract_ts_url_builder_composed_issue1009);
     RUN_TEST(extract_c_url_builder_gated_issue1009);
     RUN_TEST(extract_ts_url_builder_mixed_returns_issue1009);
@@ -19602,6 +19959,15 @@ SUITE(extraction) {
     RUN_TEST(extract_deep_callee_chain_completes);
     RUN_TEST(extract_deep_error_regions_complete);
     RUN_TEST(extract_deep_argument_nesting_completes);
+
+    RUN_TEST(st_function_block_is_class_with_members);
+    RUN_TEST(st_members_survive_trailing_body_statement);
+    RUN_TEST(st_interface_members_extracted);
+    RUN_TEST(st_struct_type_keeps_its_name);
+    RUN_TEST(st_type_alias_keeps_its_name);
+    RUN_TEST(st_body_call_sources_to_its_block);
+    RUN_TEST(st_declared_names_bind_while_types_and_initializers_stay_usages);
+    RUN_TEST(st_extends_and_implements_collect_every_base);
 
     cbm_shutdown();
 }
