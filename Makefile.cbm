@@ -1348,8 +1348,8 @@ test-repro: $(BUILD_DIR)/test-repro-runner
 #     written by the configuring thread, read AND CALLED by connection
 #     workers), now fixed with atomics in log.c. Excluding the suite is what
 #     had hidden it.
-TEST_TSAN_SUITES ?= mem slab_alloc parallel worker_pool watcher httpd pipeline \
-                    diagnostics mcp mcp_mutation_guard subprocess daemon daemon_application \
+TEST_TSAN_SUITES ?= mem slab_alloc parallel worker_pool watcher httpd pipeline pipeline_d \
+                    diagnostics mcp mcp_supervisor mcp_mutation_guard subprocess daemon daemon_application \
                     daemon_runtime daemon_ipc daemon_frontend
 # halt_on_error: a race is a bug, stop at the first one.
 #

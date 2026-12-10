@@ -6025,6 +6025,68 @@ TEST(dart_top_level_function) {
     PASS();
 }
 
+/* --- Dart definition ranges (#3010): the grammar makes `function_body` a
+ * sibling of the signature, so the range has to reach across to it. --- */
+TEST(dart_def_range_covers_body) {
+    CBMFileResult *r = extract("external int nat(int a);\n"    /* 1 */
+                               "// bodiless above\n"           /* 2 */
+                               "\n"                            /* 3 */
+                               "class Impl {\n"                /* 4 */
+                               "  @override\n"                 /* 5 */
+                               "  void ping() {\n"             /* 6 */
+                               "    print(1);\n"               /* 7 */
+                               "  }\n"                         /* 8 */
+                               "  int wide(\n"                 /* 9 */
+                               "    int first, {\n"            /* 10 */
+                               "    int second = 0,\n"         /* 11 */
+                               "  }) {\n"                      /* 12 */
+                               "    return first + second;\n"  /* 13 */
+                               "  }\n"                         /* 14 */
+                               "  int twice(int x) =>\n"       /* 15 */
+                               "      x * 2;\n"                /* 16 */
+                               "  static int one() {\n"        /* 17 */
+                               "    return 1;\n"               /* 18 */
+                               "  }\n"                         /* 19 */
+                               "}\n"                           /* 20 */
+                               "extension on Impl {\n"         /* 21 */
+                               "  int thrice(int x) {\n"       /* 22 */
+                               "    return x * 3;\n"           /* 23 */
+                               "  }\n"                         /* 24 */
+                               "}\n"                           /* 25 */
+                               "void top(int a) // trailing\n" /* 26 */
+                               "{\n"                           /* 27 */
+                               "  print(a);\n"                 /* 28 */
+                               "}\n",                          /* 29 */
+                               CBM_LANG_DART, "t", "ranges.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const struct {
+        const char *qn;
+        uint32_t start;
+        uint32_t end;
+    } want[] = {
+        {"t.ranges.nat", 1, 1},        {"t.ranges.Impl.ping", 6, 8},
+        {"t.ranges.Impl.wide", 9, 14}, {"t.ranges.Impl.twice", 15, 16},
+        {"t.ranges.Impl.one", 17, 19}, {"t.ranges.thrice", 22, 24},
+        {"t.ranges.top", 26, 29},
+    };
+    for (size_t w = 0; w < sizeof(want) / sizeof(want[0]); w++) {
+        const CBMDefinition *def = NULL;
+        for (int i = 0; i < r->defs.count; i++) {
+            const char *qn = r->defs.items[i].qualified_name;
+            if (qn && strcmp(qn, want[w].qn) == 0) {
+                def = &r->defs.items[i];
+            }
+        }
+        ASSERT_NOT_NULL(def);
+        ASSERT_EQ(def->start_line, want[w].start);
+        ASSERT_EQ(def->end_line, want[w].end);
+        ASSERT_EQ(def->lines, (int)(want[w].end - want[w].start + 1));
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Rust enum --- */
 TEST(rust_enum) {
     CBMFileResult *r =
@@ -9981,6 +10043,66 @@ TEST(extract_ts_route_handler_after_inline_middleware) {
     ASSERT_STR_EQ(c->first_string_arg, "/orders");
     ASSERT_NOT_NULL(c->second_arg_name);
     ASSERT_STR_EQ(c->second_arg_name, "listOrders");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The route registration whose path is `path`, or NULL. */
+static const CBMCall *find_route_call(CBMFileResult *r, const char *path) {
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->first_string_arg && strcmp(c->first_string_arg, path) == 0) {
+            return c;
+        }
+    }
+    return NULL;
+}
+
+/* #2883: axum passes the handler through a method-router constructor,
+ * `.route("/p", get(handler))`, so the handler argument is a call and no
+ * HANDLES edge was ever recorded for an axum route. The handler is that
+ * constructor's single argument, whether written bare or path-qualified. */
+TEST(extract_rust_axum_route_handler_in_method_router_issue2883) {
+    CBMFileResult *r = extract("use axum::{routing::get, Router};\n"
+                               "async fn list_items() -> &'static str { \"list\" }\n"
+                               "async fn create_item() -> &'static str { \"create\" }\n"
+                               "fn app() -> Router {\n"
+                               "    Router::new()\n"
+                               "        .route(\"/items\", get(list_items))\n"
+                               "        .route(\"/items/new\", axum::routing::post(create_item))\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/main.rs");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *list = find_route_call(r, "/items");
+    ASSERT_NOT_NULL(list);
+    ASSERT_NOT_NULL(list->second_arg_name);
+    ASSERT_STR_EQ(list->second_arg_name, "list_items");
+    const CBMCall *create = find_route_call(r, "/items/new");
+    ASSERT_NOT_NULL(create);
+    ASSERT_NOT_NULL(create->second_arg_name);
+    ASSERT_STR_EQ(create->second_arg_name, "create_item");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Only a method-router constructor is unwrapped. Any other call in the
+ * handler position (a factory, a layer, a chained `get(a).post(b)` that names
+ * two handlers) still records no handler rather than a guessed one. */
+TEST(extract_rust_route_handler_other_calls_unbound_issue2883) {
+    CBMFileResult *r = extract("async fn a() {}\n"
+                               "async fn b() {}\n"
+                               "fn app(r: Router) -> Router {\n"
+                               "    r.route(\"/factory\", make_handler(a))\n"
+                               "     .route(\"/chained\", get(a).post(b))\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/main.rs");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *factory = find_route_call(r, "/factory");
+    ASSERT_NOT_NULL(factory);
+    ASSERT_NULL(factory->second_arg_name);
+    const CBMCall *chained = find_route_call(r, "/chained");
+    ASSERT_NOT_NULL(chained);
+    ASSERT_NULL(chained->second_arg_name);
     cbm_free_result(r);
     PASS();
 }
@@ -19606,6 +19728,7 @@ SUITE(extraction) {
     RUN_TEST(objc_interface);
     RUN_TEST(objc_implementation);
     RUN_TEST(dart_top_level_function);
+    RUN_TEST(dart_def_range_covers_body);
     RUN_TEST(rust_enum);
     RUN_TEST(zig_struct);
     RUN_TEST(cpp_function);
@@ -19809,6 +19932,8 @@ SUITE(extraction) {
     RUN_TEST(extract_ts_await_generic_call_issue2210);
     RUN_TEST(extract_ts_route_handler_after_named_middleware);
     RUN_TEST(extract_ts_route_handler_after_inline_middleware);
+    RUN_TEST(extract_rust_axum_route_handler_in_method_router_issue2883);
+    RUN_TEST(extract_rust_route_handler_other_calls_unbound_issue2883);
     RUN_TEST(extract_ts_url_builder_composed_issue1009);
     RUN_TEST(extract_c_url_builder_gated_issue1009);
     RUN_TEST(extract_ts_url_builder_mixed_returns_issue1009);

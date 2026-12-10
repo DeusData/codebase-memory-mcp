@@ -2841,6 +2841,86 @@ static int http_calls_to_route(cbm_store_t *s, const char *project, const char *
     return matches;
 }
 
+/* #2538: a call on Go's net/http package spells `http.Get`, which no service
+ * pattern names, and `.Get` / `.Post` are also route-registration verbs. The
+ * file's import says it is a client request. `pad` fillers push the run over
+ * MIN_FILES_FOR_PARALLEL to cover the other resolver. */
+static int go_nethttp_client_case(int pad) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_nethttp_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "go.mod", "module example.com/client\n\ngo 1.22\n");
+    write_temp_file(
+        tmp, "main.go",
+        "package main\n\n"
+        "import (\n\t\"net/http\"\n\th \"net/http\"\n)\n\n"
+        "func fetch() { http.Get(\"http://payments:8080/v1/fetch\") }\n"
+        "func create() { http.Post(\"http://payments:8080/v1/create\", \"text/plain\", nil) }\n"
+        "func probe() { h.Head(\"http://payments:8080/v1/probe\") }\n"
+        "func shared() { http.DefaultClient.Get(\"http://payments:8080/v1/shared\") }\n"
+        /* The usual shape in real code: only the path is a literal. */
+        "func joined(base string) { http.Get(base + \"/x\") }\n");
+    /* Control: the same spelling on a project package is not a request. */
+    write_temp_file(tmp, "local/http/http.go", "package http\n\nfunc Get(url string) {}\n");
+    write_temp_file(tmp, "other/other.go",
+                    "package other\n\n"
+                    "import \"example.com/client/local/http\"\n\n"
+                    "func own() { http.Get(\"http://payments:8080/v1/own\") }\n");
+    for (int i = 0; i < pad; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "pad/filler%d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc Filler%d() {}\n", i);
+        write_temp_file(tmp, name, body);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/go_nethttp.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    int get = http_calls_to_route(s, project, "fetch", "__route__GET__");
+    int post = http_calls_to_route(s, project, "create", "__route__POST__");
+    int head = http_calls_to_route(s, project, "probe", "__route__HEAD__");
+    int shared = http_calls_to_route(s, project, "shared", "__route__GET__");
+    int own = http_calls_to_route(s, project, "own", "__route__");
+    int joined = http_calls_to_route(s, project, "joined", "__route__GET__/x");
+    /* A route registration is a CALLS edge to the Route, named by its path. */
+    int joined_registration = named_edge_count(s, project, "CALLS", "joined", "/x");
+    /* No client call is bound to the project's `Get`; the control still is. */
+    int fetch_to_get = named_edge_count(s, project, "CALLS", "fetch", "Get");
+    int shared_to_get = named_edge_count(s, project, "CALLS", "shared", "Get");
+    int joined_to_get = named_edge_count(s, project, "CALLS", "joined", "Get");
+    int own_to_get = named_edge_count(s, project, "CALLS", "own", "Get");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(get, 1);
+    ASSERT_EQ(post, 1);
+    ASSERT_EQ(head, 1);
+    ASSERT_EQ(shared, 1);
+    ASSERT_EQ(own, 0);
+    ASSERT_EQ(joined, 1);
+    ASSERT_EQ(joined_registration, 0);
+    ASSERT_EQ(fetch_to_get, 0);
+    ASSERT_EQ(shared_to_get, 0);
+    ASSERT_EQ(joined_to_get, 0);
+    ASSERT_EQ(own_to_get, 1);
+    PASS();
+}
+
+TEST(pipeline_go_nethttp_client_calls_sequential_issue2538) {
+    return go_nethttp_client_case(0);
+}
+TEST(pipeline_go_nethttp_client_calls_parallel_issue2538) {
+    return go_nethttp_client_case(55);
+}
+
 /* Like named_edge_count, but distinguish same-named targets by their source
  * file. Semantic-control fixtures intentionally keep the exported short name
  * identical in two modules so a project-wide unique-name fallback cannot make
@@ -40668,6 +40748,12 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_jvm_tail_lookup_work_grows_linearly);
     RUN_TEST(pipeline_needs_engine_lookup_work_grows_linearly);
     RUN_TEST(pipeline_kotlin_operator_lookup_work_grows_linearly);
+}
+
+/* Second half of SUITE(pipeline), split at the ~50%-runtime boundary so both
+ * halves execute concurrently across CI shards without
+ * leaving a single long-tail pipeline process on Windows/MSan/TSan. */
+SUITE(pipeline_d) {
     RUN_TEST(pipeline_lsp_index_find_agrees_with_the_matcher);
     RUN_TEST(pipeline_lsp_index_built_without_tail_asks_the_matcher);
     RUN_TEST(pipeline_lsp_index_own_caller_disagreement_ends_the_lookup);
@@ -40821,6 +40907,8 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_folded_topics_preserve_identity_sequential_parallel);
     RUN_TEST(pipeline_relative_folded_wrapper_url_candidates);
     RUN_TEST(pipeline_external_import_binding_controls_sequential_parallel);
+    RUN_TEST(pipeline_go_nethttp_client_calls_sequential_issue2538);
+    RUN_TEST(pipeline_go_nethttp_client_calls_parallel_issue2538);
     /* Git history pass */
     RUN_TEST(githistory_is_trackable);
     RUN_TEST(githistory_compute_coupling);
@@ -40890,6 +40978,11 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit_parallel);
     RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing);
     RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing_parallel);
+}
+
+/* Third slice of the pipeline suite, split at the ~50%-runtime boundary of
+ * pipeline_b so each slice stays well under ~200s on Windows ASan shards. */
+SUITE(pipeline_c) {
     RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position);
     RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position_parallel);
     RUN_TEST(pipeline_python_base_type_checking_import_dropped_from_the_list);
@@ -41249,6 +41342,11 @@ SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(helm_parse_error_spoils);
     RUN_TEST(helm_captures_after_a_huge_capture);
     RUN_TEST(helm_includes_of_one_name_in_a_loop);
+}
+
+/* Second half of pipeline_semantic_manifest_repro, split for parallel
+ * scheduling parity across CI shards. */
+SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(incremental_compose_dotenv_change_rebuilds);
     RUN_TEST(incremental_dockerfile_edit_keeps_docker_build_edges);
     RUN_TEST(incremental_second_build_declarer_keeps_the_edge);
