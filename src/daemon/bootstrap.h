@@ -226,6 +226,10 @@ typedef bool (*cbm_daemon_bootstrap_spawn_fn)(void *context,
                                               const cbm_daemon_bootstrap_launch_spec_t *spec);
 void cbm_daemon_bootstrap_spawn_override_set_for_test(cbm_daemon_bootstrap_spawn_fn spawn,
                                                       void *context);
+/* Run the real platform spawn once with a caller-built spec, so a test can
+ * exec a probe in place of the product binary and observe exactly what the
+ * detached daemon inherits from its launching client. */
+bool cbm_daemon_bootstrap_production_spawn_for_test(const cbm_daemon_bootstrap_launch_spec_t *spec);
 #endif
 
 cbm_daemon_bootstrap_status_t cbm_daemon_bootstrap_execute_with_ops(
