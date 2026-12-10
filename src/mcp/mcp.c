@@ -2880,6 +2880,28 @@ static char *build_no_store_error(cbm_mcp_server_t *srv, const char *project) {
                    : build_missing_project_error();
 }
 
+/* The state of the daemon's queued or running index job for `project`
+ * ("queued" or "running"), or NULL when there is none. The returned string
+ * points into a static table. */
+static const char *project_pending_index_state(cbm_mcp_server_t *srv, const char *project) {
+    if (!srv || !srv->index_status_provider || !project) {
+        return NULL;
+    }
+    char *status = srv->index_status_provider(srv->index_status_context, project);
+    yyjson_doc *doc = status ? yyjson_read(status, strlen(status), 0) : NULL;
+    const char *state =
+        yyjson_get_str(yyjson_ptr_get(yyjson_doc_get_root(doc), "/structuredContent/state"));
+    const char *pending = NULL;
+    if (state && strcmp(state, "queued") == 0) {
+        pending = "queued";
+    } else if (state && strcmp(state, "running") == 0) {
+        pending = "running";
+    }
+    yyjson_doc_free(doc);
+    safe_free(status); /* the provider's tool result, not a core block */
+    return pending;
+}
+
 /* Same contract as build_no_store_error, but when the query-only resolve
  * confirmed a corrupt database and left it in place, name that instead of a
  * misleading "project not found". */
@@ -2888,6 +2910,19 @@ static char *build_no_store_error_checked(cbm_mcp_server_t *srv, const char *pro
         strcmp(project, srv->readonly_corrupt_project) == 0) {
         return build_project_list_error(
             srv, "project store is corrupt (left untouched); run index_repository to rebuild it");
+    }
+    /* #3132: an index job still building the store is not "no projects
+     * indexed": point the caller at the poll instead of a second index call. */
+    const char *pending = project_pending_index_state(srv, project);
+    if (pending) {
+        char buf[CBM_SZ_1K];
+        snprintf(buf, sizeof(buf),
+                 "{\"error\":\"project is still being indexed\",\"state\":\"%s\",\"hint\":\"An "
+                 "index job for this project is %s. Call index_repository with the same "
+                 "repo_path (or name) and status: true until state is succeeded, failed or "
+                 "cancelled, then retry.\"}",
+                 pending, pending);
+        return heap_strdup(buf);
     }
     return build_no_store_error(srv, project);
 }

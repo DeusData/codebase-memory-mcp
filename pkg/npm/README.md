@@ -58,7 +58,7 @@ Restart your agent and ask it to **"Index this project"**. Use `codebase-memory-
 codebase-memory-mcp install          # configure all detected coding agents
 codebase-memory-mcp --version
 codebase-memory-mcp --help
-codebase-memory-mcp update           # update to latest release
+npm install -g codebase-memory-mcp@latest  # update to latest release
 codebase-memory-mcp uninstall        # remove agent configs; keep indexes by default
 ```
 

@@ -637,6 +637,9 @@ jobs:
             make
             git
             zip
+      - name: Pin the CLANG64 toolchain (LLVM 22.1.8, mingw-w64 r426)
+        shell: msys2 {0}
+        run: scripts/ci/msys2-pin-clang64-toolchain.sh
 
       - name: Create protected per-user temp root
         # One implementation, shared with _soak.yml and the VM leg
@@ -795,6 +798,9 @@ jobs:
             mingw-w64-clang-x86_64-ccache
             make
             git
+      - name: Pin the CLANG64 toolchain (LLVM 22.1.8, mingw-w64 r426)
+        shell: msys2 {0}
+        run: scripts/ci/msys2-pin-clang64-toolchain.sh
 
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:

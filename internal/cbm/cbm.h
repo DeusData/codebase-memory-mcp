@@ -380,6 +380,11 @@ typedef struct CBMDefTypeFacts {
      * '+' when bases past the extractor's cap were not recorded; NULL = the
      * kinds are unknown. */
     const char *base_kinds;
+    /* PHP: each base_classes entry as the fully qualified name it denotes
+     * where the class is written (`\A\B\C`: the `use` aliases and the
+     * namespace applied, as for mixins), aligned with base_classes; NULL when
+     * the two lists do not line up. base_classes keeps the short name. */
+    const char **base_fqns;
     /* PHP: the traits the body uses, as written (they stay out of
      * base_classes, which makes INHERITS edges), one kind letter each ('t'),
      * and the rules those uses apply to their members (`insteadof` / `as`,
@@ -475,9 +480,12 @@ typedef struct {
                                      // module-level foo. Python, and Dart: there set at the end
                                      // of the walk when a local binding (a parameter, local,
                                      // loop, pattern or catch variable, local function) hides
-                                     // the name at the call. Read by the weak-local-binding
-                                     // guard (Python) and by the site hook's Dart answers
-                                     // (site_bind.c). Default false.
+                                     // the name at the call. JS/TS/TSX/ArkTS: a parameter, or a
+                                     // local whose initializer clearly makes a value (a call,
+                                     // `new`, a literal; never an alias such as `const h = g`),
+                                     // or an array-pattern element. Read by the weak-local-binding
+                                     // guard (Python, JS family) and by the site hook's Dart
+                                     // answers (site_bind.c). Default false.
     bool receiver_is_amd_dependency; // JS/TS member call x.foo() whose receiver root x is a
                                      // parameter the factory of an enclosing AMD
                                      // define([...], fn) / require([...], fn) binds to a
