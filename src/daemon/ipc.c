@@ -3919,6 +3919,12 @@ void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection
     }
 }
 
+void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection) {
+    if (connection && connection->fd >= 0) {
+        (void)shutdown(connection->fd, SHUT_RD);
+    }
+}
+
 uint64_t cbm_daemon_ipc_connection_peer_pid(const cbm_daemon_ipc_connection_t *connection) {
     if (!connection || connection->fd < 0 || !socket_peer_is_current_user(connection->fd)) {
         return 0;
@@ -7011,6 +7017,12 @@ void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection
     (void)CancelIoEx(connection->handle, NULL);
     if (connection->role == CBM_DAEMON_IPC_PIPE_ROLE_ACCEPTED_SERVER) {
         (void)DisconnectNamedPipe(connection->handle);
+    }
+}
+
+void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection) {
+    if (connection && connection->handle != INVALID_HANDLE_VALUE) {
+        (void)CancelIoEx(connection->handle, NULL);
     }
 }
 

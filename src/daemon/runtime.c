@@ -121,7 +121,7 @@ static void runtime_note_peer_image_hash(void) {}
 #endif
 
 enum {
-    RUNTIME_MAX_CLIENTS_HARD = 64,
+    RUNTIME_MAX_CLIENTS_HARD = 128,
     RUNTIME_ACCEPT_POLL_MS = 20,
     RUNTIME_WAIT_POLL_NS = 1000000,
     RUNTIME_WORKER_STACK_SIZE = 256 * 1024,
@@ -253,6 +253,7 @@ struct cbm_daemon_runtime_service {
     cbm_daemon_ipc_listener_t *listener;
     cbm_daemon_coordinator_t *coordinator;
     cbm_daemon_runtime_worker_t *workers;
+    size_t client_capacity;
     size_t worker_capacity;
     size_t worker_mutexes_initialized;
     size_t active_connections;
@@ -266,6 +267,7 @@ struct cbm_daemon_runtime_service {
     /* Born via `daemon start`: last-client-disconnect does not begin stopping.
      * The stop/drain ops and process kill remain the only exits. */
     bool permanent;
+    bool evict_idle_on_capacity;
 
     cbm_thread_t accept_thread;
     bool accept_thread_started;
@@ -310,6 +312,10 @@ struct cbm_daemon_runtime_worker {
     bool thread_started;
     bool in_use;
     bool joining;
+    bool control_only;
+    /* Shared with the overflow worker under service->mutex. */
+    bool waiting_for_request;
+    bool eviction_pending;
     atomic_bool done;
     cbm_daemon_ipc_connection_t *connection;
     cbm_daemon_client_id_t client_id;
@@ -325,6 +331,7 @@ struct cbm_daemon_runtime_worker {
 
     cbm_thread_t application_thread;
     bool application_thread_started;
+    atomic_bool application_response_inflight;
     atomic_bool application_thread_done;
     cbm_daemon_runtime_application_token_t application_request_token;
     cbm_daemon_runtime_application_token_t last_application_request_token;
@@ -1882,6 +1889,7 @@ static void *runtime_application_worker(void *opaque) {
     if (!sent && !atomic_load_explicit(&worker->disconnecting, memory_order_acquire)) {
         cbm_daemon_ipc_connection_interrupt(worker->connection);
     }
+    atomic_store_explicit(&worker->application_response_inflight, false, memory_order_release);
     return NULL;
 }
 
@@ -1995,8 +2003,10 @@ static bool runtime_worker_handle_application(cbm_daemon_runtime_worker_t *worke
     worker->application_request = request_copy;
     worker->application_request_length = request_length;
     atomic_store_explicit(&worker->application_thread_done, false, memory_order_release);
+    atomic_store_explicit(&worker->application_response_inflight, true, memory_order_release);
     if (cbm_thread_create(&worker->application_thread, RUNTIME_WORKER_STACK_SIZE,
                           runtime_application_worker, worker) != 0) {
+        atomic_store_explicit(&worker->application_response_inflight, false, memory_order_release);
         free(worker->application_request);
         worker->application_request = NULL;
         worker->application_request_length = 0;
@@ -2356,6 +2366,55 @@ static uint32_t runtime_reject_drain_timeout_ms(void) {
     return RUNTIME_REJECT_DRAIN_TIMEOUT_MS;
 }
 
+static const char runtime_connection_capacity_message[] = "CBM daemon connection capacity reached";
+
+static bool runtime_worker_make_room(cbm_daemon_runtime_service_t *service) {
+    if (!service->evict_idle_on_capacity) {
+        return false;
+    }
+    cbm_mutex_lock(&service->mutex);
+    cbm_daemon_runtime_worker_t *victim = NULL;
+    bool has_room = service->active_connections <= service->client_capacity;
+    if (!has_room && service->state == CBM_DAEMON_RUNTIME_SERVICE_RUNNING) {
+        for (size_t i = 0; i < service->worker_capacity; i++) {
+            cbm_daemon_runtime_worker_t *candidate = &service->workers[i];
+            if (candidate->admission_committed && candidate->waiting_for_request &&
+                !candidate->eviction_pending &&
+                !atomic_load_explicit(&candidate->application_response_inflight,
+                                      memory_order_acquire) &&
+                (!victim || candidate->client_id < victim->client_id)) {
+                victim = candidate;
+            }
+        }
+        if (victim) {
+            victim->eviction_pending = true;
+        }
+    }
+    cbm_daemon_client_id_t victim_id = victim ? victim->client_id : CBM_DAEMON_CLIENT_ID_INVALID;
+    cbm_mutex_unlock(&service->mutex);
+
+    if (!victim) {
+        return has_room;
+    }
+    uint64_t deadline = runtime_deadline_after(service->request_timeout_ms);
+    do {
+        cbm_mutex_lock(&service->mutex);
+        has_room = service->active_connections <= service->client_capacity;
+        bool running = service->state == CBM_DAEMON_RUNTIME_SERVICE_RUNNING;
+        /* Keep waking the reader until it observes eviction. On Windows the
+         * first wake can precede submission of the overlapped read. */
+        if (running && victim->client_id == victim_id && victim->waiting_for_request) {
+            cbm_daemon_ipc_connection_interrupt_read(victim->connection);
+        }
+        cbm_mutex_unlock(&service->mutex);
+        if (has_room || !running) {
+            return has_room && running;
+        }
+        runtime_wait_tick(deadline);
+    } while (cbm_now_ms() < deadline);
+    return false;
+}
+
 static void *runtime_connection_worker(void *opaque) {
     cbm_daemon_runtime_worker_t *worker = opaque;
     cbm_daemon_runtime_service_t *service = worker->service;
@@ -2399,6 +2458,12 @@ static void *runtime_connection_worker(void *opaque) {
 
     cbm_daemon_runtime_connect_result_t hello_result;
     memset(&hello_result, 0, sizeof(hello_result));
+    if (worker->control_only && !service->evict_idle_on_capacity) {
+        runtime_result_rejected(&hello_result, runtime_connection_capacity_message);
+        (void)runtime_send_hello_response(worker->connection, &hello_result);
+        runtime_worker_finish(worker);
+        return NULL;
+    }
     cbm_daemon_hello_status_t hello_status = runtime_rendezvous_compare(
         service->identity.semantic_version, service->identity.build_fingerprint, requested_version,
         requested_build, &hello_result.conflict);
@@ -2473,6 +2538,12 @@ static void *runtime_connection_worker(void *opaque) {
         runtime_worker_finish(worker);
         return NULL;
     }
+    if (worker->control_only && !runtime_worker_make_room(service)) {
+        runtime_result_rejected(&hello_result, runtime_connection_capacity_message);
+        (void)runtime_send_hello_response(worker->connection, &hello_result);
+        runtime_worker_finish(worker);
+        return NULL;
+    }
 
     cbm_daemon_client_id_t client_id = CBM_DAEMON_CLIENT_ID_INVALID;
     if (!runtime_worker_admit(worker, &client_id)) {
@@ -2530,8 +2601,20 @@ static void *runtime_connection_worker(void *opaque) {
     while (keep_running && runtime_worker_service_running(worker)) {
         memset(&frame, 0, sizeof(frame));
         payload = NULL;
+        cbm_mutex_lock(&service->mutex);
+        worker->waiting_for_request = true;
+        cbm_mutex_unlock(&service->mutex);
         received = cbm_daemon_ipc_receive_frame(worker->connection, CBM_DAEMON_IPC_WAIT_FOREVER,
                                                 &frame, &payload);
+        cbm_mutex_lock(&service->mutex);
+        worker->waiting_for_request = false;
+        bool evicted = worker->eviction_pending;
+        cbm_mutex_unlock(&service->mutex);
+        if (evicted) {
+            (void)runtime_worker_send_frame(worker, CBM_DAEMON_FRAME_RESPONSE,
+                                            CBM_DAEMON_RUNTIME_OP_EVICTED, NULL, 0);
+            break;
+        }
         if (received != 1 || frame.type != CBM_DAEMON_FRAME_REQUEST) {
             /* An admitted frontend disconnecting decides the daemon's fate
              * (last committed client ends the generation), so the transport
@@ -2588,6 +2671,8 @@ static void runtime_worker_reset_after_join(cbm_daemon_runtime_worker_t *worker)
     worker->thread_started = false;
     worker->in_use = false;
     worker->joining = false;
+    worker->waiting_for_request = false;
+    worker->eviction_pending = false;
     worker->connection = NULL;
     worker->client_id = CBM_DAEMON_CLIENT_ID_INVALID;
     worker->peer_process_id = 0;
@@ -2670,6 +2755,7 @@ static void runtime_accept_connection(cbm_daemon_runtime_service_t *service,
     cbm_daemon_runtime_worker_t *worker =
         running && !capacity ? runtime_find_free_worker_locked(service) : NULL;
     if (worker) {
+        worker->control_only = service->active_connections >= service->client_capacity;
         worker->connection = connection;
         worker->peer_process_id = peer_pid;
         worker->client_id = CBM_DAEMON_CLIENT_ID_INVALID;
@@ -2704,7 +2790,7 @@ static void runtime_accept_connection(cbm_daemon_runtime_service_t *service,
     if (!running) {
         runtime_reject_inline(connection, "CBM daemon is stopping");
     } else {
-        runtime_reject_inline(connection, "CBM daemon connection capacity reached");
+        runtime_reject_inline(connection, runtime_connection_capacity_message);
     }
 }
 
@@ -2736,7 +2822,6 @@ static bool runtime_service_can_exit(cbm_daemon_runtime_service_t *service, uint
 static void *runtime_accept_loop(void *opaque) {
     cbm_daemon_runtime_service_t *service = opaque;
     for (;;) {
-        runtime_reap_completed_workers(service);
         cbm_mutex_lock(&service->mutex);
         cbm_daemon_runtime_service_state_t state = service->state;
         cbm_mutex_unlock(&service->mutex);
@@ -2744,6 +2829,7 @@ static void *runtime_accept_loop(void *opaque) {
             break;
         }
         if (state == CBM_DAEMON_RUNTIME_SERVICE_STOPPING) {
+            runtime_reap_completed_workers(service);
             runtime_service_interrupt_connections(service);
             if (runtime_service_can_exit(service, cbm_now_ms())) {
                 break;
@@ -2761,6 +2847,9 @@ static void *runtime_accept_loop(void *opaque) {
         cbm_daemon_ipc_connection_t *connection = NULL;
         int accepted =
             cbm_daemon_ipc_accept(service->listener, RUNTIME_ACCEPT_POLL_MS, &connection);
+        /* A worker may finish while accept waits. Reap it before assigning
+         * the incoming connection so a completed control request frees its slot. */
+        runtime_reap_completed_workers(service);
         if (accepted == 1 && connection) {
             runtime_accept_connection(service, connection);
         } else if (accepted < 0) {
@@ -2869,6 +2958,7 @@ cbm_daemon_runtime_service_t *cbm_daemon_runtime_service_start_reserved(
     if (!reservation_io || !*reservation_io || !config || !config->endpoint ||
         !config->conflict_log_path || config->conflict_log_cap_bytes == 0 ||
         config->max_clients == 0 || config->max_clients > RUNTIME_MAX_CLIENTS_HARD ||
+        (config->evict_idle_on_capacity && !config->reserve_control_connection) ||
         config->lease_timeout_ms == 0 || config->request_timeout_ms == 0 ||
         config->request_timeout_ms == CBM_DAEMON_IPC_WAIT_FOREVER ||
         config->shutdown_timeout_ms == 0 ||
@@ -2900,7 +2990,9 @@ cbm_daemon_runtime_service_t *cbm_daemon_runtime_service_start_reserved(
     runtime_process_image_reference_init(&active_image);
     cbm_mutex_init(&service->mutex);
     atomic_init(&service->accept_thread_done, false);
-    service->worker_capacity = config->max_clients;
+    service->client_capacity = config->max_clients;
+    service->worker_capacity = config->max_clients + (size_t)config->reserve_control_connection;
+    service->evict_idle_on_capacity = config->evict_idle_on_capacity;
     service->workers = calloc(service->worker_capacity, sizeof(*service->workers));
     service->coordinator = cbm_daemon_coordinator_new(config->lease_timeout_ms);
     if (service->coordinator && config->permanent) {
@@ -2945,6 +3037,7 @@ cbm_daemon_runtime_service_t *cbm_daemon_runtime_service_start_reserved(
         atomic_init(&service->workers[i].done, false);
         atomic_init(&service->workers[i].disconnecting, false);
         atomic_init(&service->workers[i].application_thread_done, false);
+        atomic_init(&service->workers[i].application_response_inflight, false);
     }
     service->listener = cbm_daemon_ipc_listen_reserved(config->endpoint, reservation_io);
     if (!service->listener) {
@@ -3782,6 +3875,7 @@ cbm_daemon_runtime_application_status_t cbm_daemon_runtime_client_application_re
         request_can_send && cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_REQUEST,
                                                       CBM_DAEMON_RUNTIME_OP_APPLICATION_REQUEST,
                                                       wire, (uint32_t)wire_length);
+    bool request_written = sent;
     if (request_sent_out) {
         *request_sent_out = sent;
     }
@@ -3810,6 +3904,14 @@ cbm_daemon_runtime_application_status_t cbm_daemon_runtime_client_application_re
     uint8_t *payload = NULL;
     int received =
         sent ? cbm_daemon_ipc_receive_frame(connection, timeout_ms, &frame, &payload) : -1;
+    if (!sent && request_written) {
+        /* A failed cancellation send can race an eviction notice already
+         * queued for the request. A bare transport failure remains ambiguous. */
+        received = cbm_daemon_ipc_receive_frame_after_failed_send(
+            connection, RUNTIME_REJECT_DRAIN_TIMEOUT_MS, 0, &frame, &payload);
+    }
+    bool evicted = received == 1 && frame.type == CBM_DAEMON_FRAME_RESPONSE &&
+                   frame.flags == CBM_DAEMON_RUNTIME_OP_EVICTED && frame.length == 0;
     bool protocol_valid = sent && received == 1 && frame.type == CBM_DAEMON_FRAME_RESPONSE &&
                           frame.flags == CBM_DAEMON_RUNTIME_OP_APPLICATION_REQUEST &&
                           frame.length >= APPLICATION_RESPONSE_PREFIX_SIZE && payload;
@@ -3856,7 +3958,8 @@ cbm_daemon_runtime_application_status_t cbm_daemon_runtime_client_application_re
 
     if (!protocol_valid || !copied) {
         free(response_copy);
-        return CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR;
+        return evicted ? CBM_DAEMON_RUNTIME_APPLICATION_EVICTED
+                       : CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR;
     }
     *response_out = response_copy;
     *response_length_out = response_length;

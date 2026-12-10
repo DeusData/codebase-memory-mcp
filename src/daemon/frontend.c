@@ -651,7 +651,8 @@ static void *frontend_worker(void *opaque) {
                 cbm_daemon_application_client_mcp_tagged(
                     state->client, item.request_token, item.message, &response, &response_length,
                     &request_sent, FRONTEND_REQUEST_TIMEOUT_MS);
-            if (status == CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR && !request_sent) {
+            if (status == CBM_DAEMON_RUNTIME_APPLICATION_EVICTED ||
+                (status == CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR && !request_sent)) {
                 frontend_response_reset(&response, &response_length);
                 bool cancelled = false;
                 if (frontend_recover_client(state, &item, &cancelled)) {

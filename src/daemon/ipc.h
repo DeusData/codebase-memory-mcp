@@ -248,6 +248,11 @@ void cbm_daemon_ipc_connection_drain(cbm_daemon_ipc_connection_t *connection, ui
  * owning worker must still call connection_close after its I/O unwinds. */
 void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection);
 
+/* Wake an idle server reader while leaving the write side available. On
+ * Windows this only cancels pending I/O, so the caller must retry until the
+ * reader observes its stop flag and must serialize this with future writes. */
+void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection);
+
 /* Kernel-reported peer process ID for this established socket/pipe. Returns
  * zero when the platform cannot provide an authenticated peer PID. The daemon
  * uses this as the anchor for executable identity verification; protocol
