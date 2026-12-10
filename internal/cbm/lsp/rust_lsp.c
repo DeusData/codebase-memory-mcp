@@ -5977,9 +5977,51 @@ static void rust_build_local_registry_with_scratch(CBMArena *arena, CBMArena *bu
     }
 
     /* Phase B: walk the AST to extract struct fields + record `impl Trait
-     * for Type` linkage as embedded types. */
+     * for Type` linkage as embedded types. Collect only top-level `use`
+     * declarations (never `#[cfg(test)] mod tests`) and keep only entries that
+     * name a registered seed type in `reg->fallback` (e.g. `reqwest.Client`,
+     * `std.path.PathBuf`). Filtering the use map itself ensures every type
+     * name at any nesting depth (including template arguments like
+     * `Option<HashMap<..>>` or `Option<Arc<Inner>>` over project re-exports)
+     * is checked, rather than only the outer type name. */
     if (!ts_node_is_null(root)) {
+        RustLSPContext tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.arena = arena;
+        tmp.source = source;
+        tmp.source_len = (int)strlen(source);
+        tmp.registry = reg;
+        tmp.module_qn = module_qn;
+
         uint32_t nc = ts_node_child_count(root);
+        if (reg->fallback) {
+            RustLSPContext raw_uses;
+            memset(&raw_uses, 0, sizeof(raw_uses));
+            raw_uses.arena = build_scratch;
+            raw_uses.source = source;
+            raw_uses.source_len = tmp.source_len;
+            raw_uses.registry = reg;
+            raw_uses.module_qn = module_qn;
+
+            for (uint32_t i = 0; i < nc; i++) {
+                TSNode top = ts_node_child(root, i);
+                if (!ts_node_is_null(top) && strcmp(ts_node_type(top), "use_declaration") == 0) {
+                    rust_collect_uses(&raw_uses, top);
+                }
+            }
+            for (int ui = 0; ui < raw_uses.use_count; ui++) {
+                const char *local_name = raw_uses.use_local_names[ui];
+                const char *mod_path = raw_uses.use_module_paths[ui];
+                if (!local_name || !local_name[0] || !mod_path || !mod_path[0]) {
+                    continue;
+                }
+                const char *qn = convert_path_to_qn(build_scratch, mod_path);
+                if (qn && qn[0] && cbm_registry_lookup_type(reg->fallback, qn)) {
+                    rust_lsp_add_use(&tmp, local_name, mod_path);
+                }
+            }
+        }
+
         for (uint32_t i = 0; i < nc; i++) {
             TSNode top = ts_node_child(root, i);
             if (ts_node_is_null(top))
@@ -6011,14 +6053,6 @@ static void rust_build_local_registry_with_scratch(CBMArena *arena, CBMArena *bu
                         char *fname = cbm_node_text(arena, fn, source);
                         if (!fname)
                             continue;
-                        /* Build a temporary context for parsing types. */
-                        RustLSPContext tmp;
-                        memset(&tmp, 0, sizeof(tmp));
-                        tmp.arena = arena;
-                        tmp.source = source;
-                        tmp.source_len = (int)strlen(source);
-                        tmp.registry = reg;
-                        tmp.module_qn = module_qn;
                         const CBMType *ft_t = rust_parse_type_node(&tmp, ft);
                         fld_names[fld_count] = fname;
                         fld_types[fld_count] = ft_t;

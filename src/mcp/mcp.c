@@ -571,11 +571,14 @@ static const tool_def_t TOOLS[] = {
 
     {"search_graph",
      "Find symbols via BM25 query, regex name/qn filters, or semantic_query. Rows keep "
-     "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS.",
+     "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS. "
+     "Known name, no label: omit query, use anchored name_pattern ^Name$.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
-     "\"query\":{\"type\":\"string\"},"
+     "\"query\":{\"type\":\"string\",\"description\":\"BM25 full-text. Without label, Variable, "
+     "File, Folder, Project are excluded.\"},"
      "\"label\":{\"type\":\"string\"},"
-     "\"name_pattern\":{\"type\":\"string\",\"description\":\"Symbol name regex.\"},"
+     "\"name_pattern\":{\"type\":\"string\",\"description\":\"Symbol name regex; any label. "
+     "Anchor and escape literals: ^Name$.\"},"
      "\"qn_pattern\":{\"type\":\"string\",\"description\":\"Qualified name regex.\"},"
      "\"file_pattern\":{\"type\":\"string\",\"description\":\"Path glob: * and ? match "
      "across /; without wildcards, matches a path substring. ASCII case-insensitive.\"},"
@@ -2877,6 +2880,28 @@ static char *build_no_store_error(cbm_mcp_server_t *srv, const char *project) {
                    : build_missing_project_error();
 }
 
+/* The state of the daemon's queued or running index job for `project`
+ * ("queued" or "running"), or NULL when there is none. The returned string
+ * points into a static table. */
+static const char *project_pending_index_state(cbm_mcp_server_t *srv, const char *project) {
+    if (!srv || !srv->index_status_provider || !project) {
+        return NULL;
+    }
+    char *status = srv->index_status_provider(srv->index_status_context, project);
+    yyjson_doc *doc = status ? yyjson_read(status, strlen(status), 0) : NULL;
+    const char *state =
+        yyjson_get_str(yyjson_ptr_get(yyjson_doc_get_root(doc), "/structuredContent/state"));
+    const char *pending = NULL;
+    if (state && strcmp(state, "queued") == 0) {
+        pending = "queued";
+    } else if (state && strcmp(state, "running") == 0) {
+        pending = "running";
+    }
+    yyjson_doc_free(doc);
+    safe_free(status); /* the provider's tool result, not a core block */
+    return pending;
+}
+
 /* Same contract as build_no_store_error, but when the query-only resolve
  * confirmed a corrupt database and left it in place, name that instead of a
  * misleading "project not found". */
@@ -2885,6 +2910,19 @@ static char *build_no_store_error_checked(cbm_mcp_server_t *srv, const char *pro
         strcmp(project, srv->readonly_corrupt_project) == 0) {
         return build_project_list_error(
             srv, "project store is corrupt (left untouched); run index_repository to rebuild it");
+    }
+    /* #3132: an index job still building the store is not "no projects
+     * indexed": point the caller at the poll instead of a second index call. */
+    const char *pending = project_pending_index_state(srv, project);
+    if (pending) {
+        char buf[CBM_SZ_1K];
+        snprintf(buf, sizeof(buf),
+                 "{\"error\":\"project is still being indexed\",\"state\":\"%s\",\"hint\":\"An "
+                 "index job for this project is %s. Call index_repository with the same "
+                 "repo_path (or name) and status: true until state is succeeded, failed or "
+                 "cancelled, then retry.\"}",
+                 pending, pending);
+        return heap_strdup(buf);
     }
     return build_no_store_error(srv, project);
 }
@@ -5763,7 +5801,11 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     if (semantic_only && vcount == 0) {
         diagnostic_hint = "No semantic matches; use a moderate/full index or broader keywords.";
     } else if (!semantic_only && out.total == 0) {
-        if (has_filters) {
+        if (file_pattern && strpbrk(file_pattern, "^$|()")) {
+            /* file_pattern is a glob; regex metacharacters match literally. */
+            diagnostic_hint = "No results; file_pattern is a glob (* ? **), not a regex, so ^ $ | "
+                              "( ) are literal characters (e.g. src/ui/* instead of ^src/ui/).";
+        } else if (has_filters) {
             diagnostic_hint =
                 "No results match the current filters; broaden or remove filters and retry.";
         }
@@ -15692,8 +15734,9 @@ static int search_result_cmp(const void *a, const void *b) {
 
 #define SEARCH_CODE_PATH_HINT                                                            \
     "no results; a file_pattern with '/' must match the whole repo-relative path (e.g. " \
-    "src/**/*.c); to scope by folder you can also use path_filter (regex on the "        \
-    "repo-relative path, e.g. ^src/cli/)"
+    "src/**/*.c), and {a,b} alternatives are not part of its glob; to scope by folder "  \
+    "or alternatives use path_filter (regex on the repo-relative path, e.g. ^src/cli/ "  \
+    "or \\.(c|h)$)"
 
 /* A file_pattern containing '/' is matched against the whole repo-relative path, like
  * search_graph's file_pattern: '*' and '**' match any run of characters including '/', a
@@ -18262,7 +18305,8 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         free(project);
         free(file_pattern);
         return cbm_mcp_text_result(
-            root_ok ? "path or file_pattern contains invalid characters"
+            root_ok ? "path or file_pattern contains invalid characters; file_pattern is a glob "
+                      "(*, ?, **), so use path_filter for a regex on the repo-relative path"
                     : "project root_path contains characters search_code cannot pass to the scan "
                       "command",
             true);
@@ -18629,7 +18673,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         directory_output = directory_limit;
     }
     bool warn_literal_pipe = pat_has_pipe && !use_regex;
-    metrics.hint_path_filter = file_pattern && strchr(file_pattern, '/') && gm_count == 0;
+    metrics.hint_path_filter = file_pattern && strpbrk(file_pattern, "/{") && gm_count == 0;
     /* Every render below re-checks each result's file against the root; one
      * containment for the request keeps that to one resolution per file. */
     root_containment_t request_containment;

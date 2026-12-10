@@ -430,6 +430,8 @@ static const lib_pattern_t route_reg_libraries[] = {
     {"actix-web", CBM_SVC_ROUTE_REG, NULL},
     {"actix_web", CBM_SVC_ROUTE_REG, NULL},
     {"axum", CBM_SVC_ROUTE_REG, NULL},
+    {"rocket.local", CBM_SVC_HTTP, NULL},  /* Rust: Rocket local test client */
+    {"rocket::local", CBM_SVC_HTTP, NULL}, /* Rust: Rocket local test client (:: path) */
     {"rocket", CBM_SVC_ROUTE_REG, NULL},
 
     /* Java */
@@ -610,16 +612,43 @@ static const method_suffix_t route_reg_suffixes[] = {
 /* ── HTTP method inference from function/method name suffix ───── */
 
 static const method_suffix_t method_suffixes[] = {
-    {".get", "GET"},           {".Get", "GET"},           {".GET", "GET"},
-    {".post", "POST"},         {".Post", "POST"},         {".POST", "POST"},
-    {".put", "PUT"},           {".Put", "PUT"},           {".PUT", "PUT"},
-    {".delete", "DELETE"},     {".Delete", "DELETE"},     {".DELETE", "DELETE"},
-    {".patch", "PATCH"},       {".Patch", "PATCH"},       {".PATCH", "PATCH"},
-    {".head", "HEAD"},         {".Head", "HEAD"},         {".HEAD", "HEAD"},
-    {".options", "OPTIONS"},   {".Options", "OPTIONS"},   {"GetAsync", "GET"},
-    {"PostAsync", "POST"},     {"PutAsync", "PUT"},       {"DeleteAsync", "DELETE"},
-    {"SendAsync", NULL},       {"getForObject", "GET"},   {"getForEntity", "GET"},
-    {"postForObject", "POST"}, {"postForEntity", "POST"}, {NULL, NULL},
+    {".get", "GET"},
+    {".Get", "GET"},
+    {".GET", "GET"},
+    {"::get", "GET"},
+    {".post", "POST"},
+    {".Post", "POST"},
+    {".POST", "POST"},
+    {"::post", "POST"},
+    {".put", "PUT"},
+    {".Put", "PUT"},
+    {".PUT", "PUT"},
+    {"::put", "PUT"},
+    {".delete", "DELETE"},
+    {".Delete", "DELETE"},
+    {".DELETE", "DELETE"},
+    {"::delete", "DELETE"},
+    {".patch", "PATCH"},
+    {".Patch", "PATCH"},
+    {".PATCH", "PATCH"},
+    {"::patch", "PATCH"},
+    {".head", "HEAD"},
+    {".Head", "HEAD"},
+    {".HEAD", "HEAD"},
+    {"::head", "HEAD"},
+    {".options", "OPTIONS"},
+    {".Options", "OPTIONS"},
+    {"::options", "OPTIONS"},
+    {"GetAsync", "GET"},
+    {"PostAsync", "POST"},
+    {"PutAsync", "PUT"},
+    {"DeleteAsync", "DELETE"},
+    {"SendAsync", NULL},
+    {"getForObject", "GET"},
+    {"getForEntity", "GET"},
+    {"postForObject", "POST"},
+    {"postForEntity", "POST"},
+    {NULL, NULL},
 };
 
 /* ── Matching implementation ───────────────────────────────────── */
