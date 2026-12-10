@@ -6025,6 +6025,68 @@ TEST(dart_top_level_function) {
     PASS();
 }
 
+/* --- Dart definition ranges (#3010): the grammar makes `function_body` a
+ * sibling of the signature, so the range has to reach across to it. --- */
+TEST(dart_def_range_covers_body) {
+    CBMFileResult *r = extract("external int nat(int a);\n"    /* 1 */
+                               "// bodiless above\n"           /* 2 */
+                               "\n"                            /* 3 */
+                               "class Impl {\n"                /* 4 */
+                               "  @override\n"                 /* 5 */
+                               "  void ping() {\n"             /* 6 */
+                               "    print(1);\n"               /* 7 */
+                               "  }\n"                         /* 8 */
+                               "  int wide(\n"                 /* 9 */
+                               "    int first, {\n"            /* 10 */
+                               "    int second = 0,\n"         /* 11 */
+                               "  }) {\n"                      /* 12 */
+                               "    return first + second;\n"  /* 13 */
+                               "  }\n"                         /* 14 */
+                               "  int twice(int x) =>\n"       /* 15 */
+                               "      x * 2;\n"                /* 16 */
+                               "  static int one() {\n"        /* 17 */
+                               "    return 1;\n"               /* 18 */
+                               "  }\n"                         /* 19 */
+                               "}\n"                           /* 20 */
+                               "extension on Impl {\n"         /* 21 */
+                               "  int thrice(int x) {\n"       /* 22 */
+                               "    return x * 3;\n"           /* 23 */
+                               "  }\n"                         /* 24 */
+                               "}\n"                           /* 25 */
+                               "void top(int a) // trailing\n" /* 26 */
+                               "{\n"                           /* 27 */
+                               "  print(a);\n"                 /* 28 */
+                               "}\n",                          /* 29 */
+                               CBM_LANG_DART, "t", "ranges.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const struct {
+        const char *qn;
+        uint32_t start;
+        uint32_t end;
+    } want[] = {
+        {"t.ranges.nat", 1, 1},        {"t.ranges.Impl.ping", 6, 8},
+        {"t.ranges.Impl.wide", 9, 14}, {"t.ranges.Impl.twice", 15, 16},
+        {"t.ranges.Impl.one", 17, 19}, {"t.ranges.thrice", 22, 24},
+        {"t.ranges.top", 26, 29},
+    };
+    for (size_t w = 0; w < sizeof(want) / sizeof(want[0]); w++) {
+        const CBMDefinition *def = NULL;
+        for (int i = 0; i < r->defs.count; i++) {
+            const char *qn = r->defs.items[i].qualified_name;
+            if (qn && strcmp(qn, want[w].qn) == 0) {
+                def = &r->defs.items[i];
+            }
+        }
+        ASSERT_NOT_NULL(def);
+        ASSERT_EQ(def->start_line, want[w].start);
+        ASSERT_EQ(def->end_line, want[w].end);
+        ASSERT_EQ(def->lines, (int)(want[w].end - want[w].start + 1));
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Rust enum --- */
 TEST(rust_enum) {
     CBMFileResult *r =
@@ -19549,6 +19611,7 @@ SUITE(extraction) {
     RUN_TEST(objc_interface);
     RUN_TEST(objc_implementation);
     RUN_TEST(dart_top_level_function);
+    RUN_TEST(dart_def_range_covers_body);
     RUN_TEST(rust_enum);
     RUN_TEST(zig_struct);
     RUN_TEST(cpp_function);
