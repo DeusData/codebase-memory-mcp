@@ -36,6 +36,7 @@
 /* Strategies and confidences of the layer's edges. */
 #define SB_PROVEN_STRATEGY "include_scope"
 #define SB_POSSIBLE_STRATEGY "include_scope_may"
+#define SB_PROVEN_IMPORT_STRATEGY "import_scope"
 #define SB_PROVEN_CONF 0.95
 #define SB_POSSIBLE_CONF 0.85
 
@@ -435,6 +436,20 @@ static int sb_marked(const char *name) {
     }
     return CBM_NOT_FOUND;
 }
+
+static _Atomic uint64_t g_dart_steps;
+
+void cbm_pipeline_site_bind_test_dart_steps_reset(void) {
+    atomic_store(&g_dart_steps, 0);
+}
+
+uint64_t cbm_pipeline_site_bind_test_dart_steps(void) {
+    return atomic_load(&g_dart_steps);
+}
+
+#define SB_DART_STEPS(n) atomic_fetch_add(&g_dart_steps, (uint64_t)(n))
+#else
+#define SB_DART_STEPS(n) ((void)0)
 #endif
 
 /* ── Sites ───────────────────────────────────────────────────────────── */
@@ -522,6 +537,137 @@ static cbm_site_answer_t sb_answer(cbm_site_file_t *sf, cbm_site_verdict_t v,
     return sb_no_answer();
 }
 
+/* ── Dart: a bare call to a method of its own class ─────────────────── */
+
+/* One Method definition of the file, keyed by its class and name. */
+struct sb_dart_method {
+    const char *cls; /* the definition's parent_class */
+    const char *name;
+    int index; /* in result->defs */
+};
+
+static int sb_dart_method_cmp(const void *left, const void *right) {
+    const sb_dart_method_t *a = left;
+    const sb_dart_method_t *b = right;
+    int c = strcmp(a->cls, b->cls);
+    return c ? c : strcmp(a->name, b->name);
+}
+
+/* The file's Method table, made once: false when it could not be made. */
+static bool sb_dart_methods(cbm_site_file_t *sf) {
+    if (sf->dart_methods_state) {
+        return sf->dart_methods_state > 0;
+    }
+    sf->dart_methods_state = CBM_NOT_FOUND;
+    const CBMDefArray *defs = &sf->result->defs;
+    int n = 0;
+    for (int i = 0; i < defs->count; i++) {
+        const CBMDefinition *d = &defs->items[i];
+        n += d->label && strcmp(d->label, "Method") == 0 && d->parent_class && d->name;
+    }
+    sb_dart_method_t *table = NULL;
+    if (n > 0) {
+        table = cbm_alloc(CBM_MEM_CLASS_RESOLVE, (size_t)n * sizeof(*table));
+        if (!table) {
+            return false;
+        }
+        int k = 0;
+        for (int i = 0; i < defs->count; i++) {
+            const CBMDefinition *d = &defs->items[i];
+            if (d->label && strcmp(d->label, "Method") == 0 && d->parent_class && d->name) {
+                table[k++] = (sb_dart_method_t){d->parent_class, d->name, i};
+            }
+        }
+        qsort(table, (size_t)n, sizeof(*table), sb_dart_method_cmp);
+        SB_DART_STEPS(n);
+    }
+    sf->dart_methods = table;
+    sf->dart_method_count = n;
+    sf->dart_methods_state = SKIP_ONE;
+    return true;
+}
+
+/* The one Method definition named `name` that the class `cls` declares, or
+ * NULL (none, or more than one). */
+static const CBMDefinition *sb_dart_own_method(const cbm_site_file_t *sf, const char *cls,
+                                               const char *name) {
+    SB_DART_STEPS(1);
+    const sb_dart_method_t key = {cls, name, 0};
+    const sb_dart_method_t *t = sf->dart_methods;
+    int n = sf->dart_method_count;
+    const sb_dart_method_t *hit =
+        t ? (const sb_dart_method_t *)bsearch(&key, t, (size_t)n, sizeof(key), sb_dart_method_cmp)
+          : NULL;
+    if (!hit || (hit > t && sb_dart_method_cmp(hit - 1, &key) == 0) ||
+        (hit + 1 < t + n && sb_dart_method_cmp(hit + 1, &key) == 0)) {
+        return NULL;
+    }
+    return &sf->result->defs.items[hit->index];
+}
+
+static bool sb_dart_class_like(const char *label) {
+    return label && (strcmp(label, "Class") == 0 || strcmp(label, "Enum") == 0 ||
+                     strcmp(label, "Interface") == 0);
+}
+
+/* The file's parse had an error. Recovery can attach a later declaration's
+ * members to an earlier class or swallow a local declaration, so neither the
+ * enclosing class nor the local bindings are trusted anywhere in the file. */
+static bool sb_dart_parse_error(const CBMFileResult *r) {
+    return r->has_error || r->parse_incomplete || r->tree_has_error;
+}
+
+/* A Dart call: the one step of the lexical lookup this layer answers. The
+ * class fact is read first and stands for the whole record: a record
+ * without it is read no further. */
+static cbm_site_answer_t sb_dart_call(cbm_site_file_t *sf, const CBMCall *call) {
+    uint16_t fact = call->enclosing_class;
+    if (fact == CBM_CALL_CLASS_UNKNOWN) {
+        return sb_no_answer();
+    }
+    if (sb_dart_parse_error(sf->result)) {
+        return sb_no_answer();
+    }
+    if (fact == CBM_CALL_CLASS_NONE || fact == CBM_CALL_CLASS_UNDEFINED) {
+        return sb_no_answer();
+    }
+    if (call->callee_not_bare) {
+        return sb_no_answer();
+    }
+    if (call->callee_is_locally_bound) {
+        return sb_no_answer();
+    }
+    /* The class's definition: an index is only as good as the array it
+     * points into, so its kind and its lines are checked against the call. */
+    const CBMDefArray *defs = &sf->result->defs;
+    int at = (int)fact - SKIP_ONE;
+    if (at >= defs->count) {
+        return sb_no_answer();
+    }
+    const CBMDefinition *cls = &defs->items[at];
+    if (!sb_dart_class_like(cls->label) || !cls->qualified_name) {
+        return sb_no_answer();
+    }
+    if (call->start_line < (int)cls->start_line || call->start_line > (int)cls->end_line) {
+        return sb_no_answer();
+    }
+    if (!call->callee_name || !sf->graph || !sb_dart_methods(sf)) {
+        return sb_no_answer();
+    }
+    const CBMDefinition *method = sb_dart_own_method(sf, cls->qualified_name, call->callee_name);
+    if (!method || !method->qualified_name) {
+        return sb_no_answer();
+    }
+    const cbm_gbuf_node_t *target = cbm_gbuf_find_by_qn(sf->graph, method->qualified_name);
+    if (!target || !target->label || strcmp(target->label, "Method") != 0) {
+        return sb_no_answer();
+    }
+    sf->proven++;
+    cbm_site_answer_t a = sb_proven(target);
+    a.res.strategy = SB_PROVEN_IMPORT_STRATEGY;
+    return a;
+}
+
 cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall *call,
                                               const cbm_gbuf_node_t *source) {
     if (!sf || !call || !source || !sf->result) {
@@ -535,6 +681,9 @@ cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall
                          (int)(call - sf->result->calls.items), true);
     }
 #endif
+    if (sf->lang == CBM_LANG_DART) {
+        return sb_dart_call(sf, call);
+    }
     /* No row answers calls yet (Protobuf has none). */
     return sb_no_answer();
 }
@@ -771,4 +920,8 @@ void cbm_pipeline_site_bind_end(cbm_site_file_t *sf, cbm_gbuf_t *edges) {
     sf->pending = NULL;
     sf->npending = 0;
     sf->cap_pending = 0;
+    cbm_free(CBM_MEM_CLASS_RESOLVE, sf->dart_methods);
+    sf->dart_methods = NULL;
+    sf->dart_method_count = 0;
+    sf->dart_methods_state = 0;
 }

@@ -1250,10 +1250,12 @@ static int ha_tokenize(const char *cmd, char toks[][HA_BASH_TOK_SZ], int max) {
             } else if (*p == '\\' && p[1]) {
                 p++;
                 if (dlen < HA_BASH_TOK_SZ - 1)
-                    d[dlen++] = *p++;
+                    d[dlen++] = *p;
+                p++;
             } else {
                 if (dlen < HA_BASH_TOK_SZ - 1)
-                    d[dlen++] = *p++;
+                    d[dlen++] = *p;
+                p++;
             }
         }
         d[dlen] = '\0';

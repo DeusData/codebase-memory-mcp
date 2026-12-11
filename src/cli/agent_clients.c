@@ -79,6 +79,9 @@ static const cbm_agent_client_profile_t agent_profiles[CBM_AGENT_CLIENT_COUNT] =
     {CBM_AGENT_CLIENT_AGENTTY, "agentty", "agentty", CBM_AGENT_STABLE,
      CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_SKILL, "agentty", agent_install_callback,
      agent_remove_callback},
+    {CBM_AGENT_CLIENT_MINIMAX_CODE, "minimax-code", "MiniMax Code", CBM_AGENT_STABLE,
+     CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_INSTRUCTIONS | CBM_AGENT_CAP_SKILL, "mcode",
+     agent_install_callback, agent_remove_callback},
 };
 
 size_t cbm_agent_client_count(void) {
@@ -612,6 +615,13 @@ int cbm_agent_client_resolve_path(cbm_agent_client_id_t id,
             return written >= 0 && (size_t)written < path_out_size ? 0 : -1;
         }
         return agent_join_path(path_out, path_out_size, options->home_dir, ".agentty/mcp.json");
+    case CBM_AGENT_CLIENT_MINIMAX_CODE:
+        return agent_join_path(
+            path_out, path_out_size,
+            options->minimax_data_dir && options->minimax_data_dir[0] ? options->minimax_data_dir
+                                                                      : options->home_dir,
+            options->minimax_data_dir && options->minimax_data_dir[0] ? "mcp.json"
+                                                                      : ".minimax/mcp.json");
     default:
         return -1;
     }
@@ -676,6 +686,12 @@ static int agent_client_marker_path(cbm_agent_client_id_t id,
         return agent_join_path(path_out, path_out_size, options->home_dir, ".pi/agent");
     case CBM_AGENT_CLIENT_AGENTTY:
         return agent_join_path(path_out, path_out_size, options->home_dir, ".agentty");
+    case CBM_AGENT_CLIENT_MINIMAX_CODE:
+        if (options->minimax_data_dir && options->minimax_data_dir[0]) {
+            int written = snprintf(path_out, path_out_size, "%s", options->minimax_data_dir);
+            return written >= 0 && (size_t)written < path_out_size ? 0 : -1;
+        }
+        return agent_join_path(path_out, path_out_size, options->home_dir, ".minimax");
     default:
         return 1;
     }
@@ -1480,6 +1496,7 @@ static bool agent_json_client(cbm_agent_client_id_t id) {
     case CBM_AGENT_CLIENT_POCHI:
     case CBM_AGENT_CLIENT_SOURCEGRAPH_CODY:
     case CBM_AGENT_CLIENT_AGENTTY:
+    case CBM_AGENT_CLIENT_MINIMAX_CODE:
         return true;
     case CBM_AGENT_CLIENT_CONTINUE:
     case CBM_AGENT_CLIENT_PI:

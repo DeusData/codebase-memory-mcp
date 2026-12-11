@@ -63,7 +63,7 @@
       packages = forAllSystems (pkgs: rec {
         default = pkgs.stdenv.mkDerivation {
           pname = "codebase-memory-mcp";
-          version = "0.12.1";
+          version = "0.13.0";
 
           src = ./.;
 
@@ -101,7 +101,7 @@
 
           src = ./graph-ui;
 
-          npmDepsHash = "sha256-P1JVo+GFr+Gsq88dnn9OsedZqrTaj3DDGbej+nHbp4U=";
+          npmDepsHash = "sha256-xTTcRqodgxO3lB7NhxEkQTfHxNbvg5yBGuo7nPO3HlE=";
 
           # `npm run build` runs `tsc -b && vite build`, emitting to dist/.
           installPhase = ''
@@ -109,6 +109,8 @@
             cp -r dist $out
             runHook postInstall
           '';
+
+          env.ONNXRUNTIME_NODE_INSTALL = "skip";
         };
 
         # Same server binary as `default`, but with the graph-ui assets embedded

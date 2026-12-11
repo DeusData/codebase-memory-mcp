@@ -332,6 +332,41 @@ static bool occurrence_parent(TSTreeCursor *cursor, TSNode current, TSNode *pare
     return true;
 }
 
+/* Dart, in a tree without an error: the occurrence cursor reset to the walk's
+ * path to `node`, for a climb from it. ts_node_parent descends from the ROOT at
+ * every step, and a Dart binding's parameter and function-name climbs run that
+ * far (a body is no child of its signature), once per climb and binding. The
+ * reset copies the walk's path, one entry per level above the node; each step
+ * up from there is a pop. NULL keeps the node-based climb: another language, a
+ * tree with an error (as python_default_value_reference keeps ts_node_parent
+ * there), or a node the walk is not on (no caller passes one today). A Dart
+ * binding left to that climb is counted as a slow parent fallback, as the other
+ * node-based climbs of this file are; another language's node climb is its
+ * ordinary path and is not counted. A climb consumes the cursor, so each climb
+ * takes its own. */
+static TSTreeCursor *dart_climb_cursor(const CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    if (ctx->language != CBM_LANG_DART) {
+        return NULL;
+    }
+    TSTreeCursor *cursor =
+        ts_node_has_error(ctx->root) ? NULL : reset_occurrence_cursor(state, node);
+    if (!cursor) {
+        usage_slow_parent_fallback_test_note();
+    }
+    return cursor;
+}
+
+/* One step up from `current`: on `cursor` when there is one (the caller keeps
+ * it on `current`), else ts_node_parent. Not usage_parent_step: that one counts
+ * every node-based step, and these climbs take that path for every other
+ * language, whose counts would move; dart_climb_cursor counts the Dart ones. */
+static TSNode climb_parent(TSTreeCursor *cursor, TSNode current) {
+    if (!cursor) {
+        return ts_node_parent(current);
+    }
+    return ts_tree_cursor_goto_parent(cursor) ? ts_tree_cursor_current_node(cursor) : (TSNode){0};
+}
+
 static const char *field_name_for_walk_node(WalkState *state, TSNode parent, TSNode node) {
     if (state && state->current_cursor &&
         ts_node_eq(ts_tree_cursor_current_node(state->current_cursor), node)) {
@@ -473,6 +508,7 @@ static const char *const meson_write_nodes[] = {"operatorunit", NULL};
 static const char *const gn_write_nodes[] = {"assignment_statement", NULL};
 static const char *const objectscript_binding_nodes[] = {"argument", "tag_parameter", NULL};
 static const char *const objectscript_write_nodes[] = {"set_argument", NULL};
+static const char *const st_binding_nodes[] = {"variable_declaration", NULL};
 
 /* Parallel to lang_specs: occurrence semantics evolve without adding fields to
  * the positional CBMLangSpec initializer used by every language. */
@@ -521,6 +557,13 @@ static const CBMOccurrenceSpec occurrence_specs[CBM_LANG_COUNT] = {
                                    CBM_OCCURRENCE_STANDARD, true},
     [CBM_LANG_OBJECTSCRIPT_ROUTINE] = {objectscript_binding_nodes, objectscript_write_nodes,
                                        CBM_OCCURRENCE_STANDARD, true},
+    /* IEC 61131-3 ST: every VAR/VAR_INPUT/VAR_OUTPUT/VAR_IN_OUT/VAR_TEMP entry is a
+     * variable_declaration whose names sit in the plural `names` field, which
+     * binding_fields does not list — so without this row a declared name was
+     * emitted as a usage. All VAR sections precede the body and are visible for
+     * the whole POU, so parameter-like whole-scope binding is the ST semantics.
+     * The `type` field and (see is_binding_occurrence) `initial_value` stay reads. */
+    [CBM_LANG_ST] = {st_binding_nodes, NULL, CBM_OCCURRENCE_STANDARD, false},
 };
 
 static bool text_equals(CBMExtractCtx *ctx, TSNode node, const char *expected) {
@@ -876,6 +919,93 @@ static bool cfml_argument_tag_name_binding(CBMExtractCtx *ctx, TSNode node) {
     return false;
 }
 
+/* Dart: the grammar's pattern nodes are the kinds ending in `_pattern`. */
+static bool dart_pattern_kind(const char *kind) {
+    static const char suffix[] = "_pattern";
+    size_t len = strlen(kind);
+    size_t slen = sizeof(suffix) - SKIP_ONE;
+    return len > slen && strcmp(kind + len - slen, suffix) == 0;
+}
+
+/* Dart local names the generic climb does not see. An identifier binds as:
+ * - the `name` of a local variable (initialized_variable_definition), or the
+ *   name of a further declarator of it (its initialized_identifier children;
+ *   top-level variables and fields use other nodes);
+ * - the `name` of a for-in loop that declares it: a type, `var` or `final`
+ *   comes before it (`for (x in xs)` assigns an existing variable);
+ * - a catch parameter;
+ * - a pattern variable: the name of any variable_pattern (`int k`, `var k`,
+ *   `final k`), and a bare name (constant_pattern) only where the pattern
+ *   declares: a pattern variable declaration or a for-in pattern. In a case
+ *   a bare name is a constant, in a pattern assignment an existing local;
+ *   `_` is the wildcard and binds nothing.
+ * Parent steps go through the walk's occurrence cursor where there is one. */
+static bool is_dart_local_binding(CBMExtractCtx *ctx, TSNode node, WalkState *state) {
+    if (strcmp(ts_node_type(node), "identifier") != 0) {
+        return false;
+    }
+    TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
+    TSNode parent;
+    const char *field = NULL;
+    if (!occurrence_parent(cursor, node, &parent, &field)) {
+        return false;
+    }
+    const char *parent_kind = ts_node_type(parent);
+    if (strcmp(parent_kind, "initialized_variable_definition") == 0) {
+        return field && strcmp(field, "name") == 0;
+    }
+    if (strcmp(parent_kind, "for_loop_parts") == 0) {
+        return field && strcmp(field, "name") == 0 &&
+               !ts_node_is_null(ts_node_prev_named_sibling(node));
+    }
+    if (strcmp(parent_kind, "catch_parameters") == 0 ||
+        strcmp(parent_kind, "variable_pattern") == 0) {
+        return true;
+    }
+    if (strcmp(parent_kind, "initialized_identifier") == 0) {
+        TSNode grand;
+        const char *grand_field = NULL;
+        return ts_node_eq(ts_node_named_child(parent, 0), node) &&
+               occurrence_parent(cursor, parent, &grand, &grand_field) &&
+               strcmp(ts_node_type(grand), "initialized_variable_definition") == 0;
+    }
+    uint32_t start = ts_node_start_byte(node);
+    if (strcmp(parent_kind, "constant_pattern") != 0 ||
+        (ts_node_end_byte(node) == start + SKIP_ONE && ctx->source[start] == '_')) {
+        return false;
+    }
+    TSNode current = parent;
+    TSNode up;
+    const char *up_field = NULL;
+    while (occurrence_parent(cursor, current, &up, &up_field)) {
+        const char *up_kind = ts_node_type(up);
+        if (!dart_pattern_kind(up_kind)) {
+            return strcmp(up_kind, "pattern_variable_declaration") == 0 ||
+                   strcmp(up_kind, "for_loop_parts") == 0;
+        }
+        current = up;
+    }
+    return false;
+}
+
+/* Dart: the name of a member access (`.x`, `?.x`, `..x`), the member half of a
+ * selector. It names a member of the receiver, never a local. */
+static bool is_dart_member_half(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    if (ctx->language != CBM_LANG_DART || strcmp(ts_node_type(node), "identifier") != 0) {
+        return false;
+    }
+    TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
+    TSNode parent;
+    const char *field = NULL;
+    if (!occurrence_parent(cursor, node, &parent, &field)) {
+        return false;
+    }
+    const char *kind = ts_node_type(parent);
+    return strcmp(kind, "unconditional_assignable_selector") == 0 ||
+           strcmp(kind, "conditional_assignable_selector") == 0 ||
+           strcmp(kind, "cascade_selector") == 0;
+}
+
 static bool is_exact_language_binding(CBMExtractCtx *ctx, TSNode node, WalkState *state) {
     const char *kind = ts_node_type(node);
     switch (ctx->language) {
@@ -913,6 +1043,8 @@ static bool is_exact_language_binding(CBMExtractCtx *ctx, TSNode node, WalkState
     }
     case CBM_LANG_PERL:
         return is_perl_lexical_declaration_binding(node);
+    case CBM_LANG_DART:
+        return is_dart_local_binding(ctx, node, state);
     case CBM_LANG_CMAKE:
         return is_cmake_function_parameter(node);
     case CBM_LANG_FISH:
@@ -1157,6 +1289,26 @@ static bool elixir_binary_operator_binds(CBMExtractCtx *ctx, TSNode node) {
            text_equals(ctx, operator_node, "->") || text_equals(ctx, operator_node, "\\\\");
 }
 
+/* A declaration field whose symbols are reads, not the declared name.
+ * A declaration container binds its name/pattern, not the symbols used by its
+ * type annotation. Both TypeScript (`cfg: Config`) and Go (`cfg Config`)
+ * expose that annotation through the exact `type` field; stop before the
+ * whole-parameter binding rule can swallow `Config`. The emitted occurrence
+ * remains an ordinary USAGE, never a callable reference merely because the
+ * target happens to be a type. ST names a declaration's initializer
+ * `initial_value` ("f : INT := g;"): a read like any value field, but
+ * is_value_field stays generic, since Pine exposes a field of the same name
+ * with its own occurrence policy. */
+static bool is_non_binding_decl_field(const CBMExtractCtx *ctx, const char *field) {
+    if (!field) {
+        return false;
+    }
+    if (strcmp(field, "type") == 0) {
+        return true;
+    }
+    return ctx->language == CBM_LANG_ST && strcmp(field, "initial_value") == 0;
+}
+
 static bool is_binding_occurrence(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                   WalkState *state) {
     const CBMOccurrenceSpec *occurrence = &occurrence_specs[ctx->language];
@@ -1188,13 +1340,7 @@ static bool is_binding_occurrence(CBMExtractCtx *ctx, TSNode node, const CBMLang
         if (is_value_field(field)) {
             return false;
         }
-        /* A declaration container binds its name/pattern, not the symbols used
-         * by its type annotation.  Both TypeScript (`cfg: Config`) and Go
-         * (`cfg Config`) expose that annotation through the exact `type` field;
-         * stop before the whole-parameter binding rule can swallow `Config`.
-         * The emitted occurrence remains an ordinary USAGE, never a callable
-         * reference merely because the target happens to be a type. */
-        if (field && strcmp(field, "type") == 0) {
+        if (is_non_binding_decl_field(ctx, field)) {
             return false;
         }
 
@@ -1999,9 +2145,10 @@ static CBMPythonDirectiveKind python_scope_directive_kind(CBMExtractCtx *ctx, Wa
     return strcmp(kind, "nonlocal_statement") == 0 ? CBM_PYTHON_DIRECTIVE_NONLOCAL : 0;
 }
 
-static TSNode declared_function_name_owner(TSNode node, const CBMLangSpec *spec) {
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+static TSNode declared_function_name_owner(TSNode node, const CBMLangSpec *spec,
+                                           TSTreeCursor *cursor) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         if (spec->function_node_types && cbm_kind_in_set(parent, spec->function_node_types)) {
             return field_contains_node(parent, "name", node) ? parent : (TSNode){0};
         }
@@ -2009,9 +2156,10 @@ static TSNode declared_function_name_owner(TSNode node, const CBMLangSpec *spec)
     return (TSNode){0};
 }
 
-static TSNode declared_class_name_owner(TSNode node, const CBMLangSpec *spec) {
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+static TSNode declared_class_name_owner(TSNode node, const CBMLangSpec *spec,
+                                        TSTreeCursor *cursor) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         if (spec->class_node_types && cbm_kind_in_set(parent, spec->class_node_types)) {
             return field_contains_node(parent, "name", node) ? parent : (TSNode){0};
         }
@@ -2095,10 +2243,11 @@ static uint32_t python_enclosing_function_namespace(const WalkState *state,
     return 0;
 }
 
-static bool binding_is_parameter(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {
+static bool binding_is_parameter(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
+                                 TSTreeCursor *cursor) {
     const CBMOccurrenceSpec *occurrence = &occurrence_specs[ctx->language];
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         const char *kind = ts_node_type(parent);
         if (kind_in_exact_set(kind, common_whole_binding_nodes) ||
             kind_in_exact_set(kind, occurrence->whole_binding_nodes)) {
@@ -2124,6 +2273,73 @@ static bool js_var_binding(TSNode node) {
         }
     }
     return false;
+}
+
+static bool js_family_language(CBMLanguage language) {
+    return language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
+           language == CBM_LANG_TSX || language == CBM_LANG_ARKTS;
+}
+
+/* Does a JS/TS declarator's initializer clearly make a value no project
+ * definition is named for? A call or `new` (`useCallback(...)`, `useState()`),
+ * a literal, an object, array or template literal. Everything else may alias a
+ * real function and keeps the short-name match: an identifier
+ * (`const h = originalH`), a member access, `x.bind(...)`, and any
+ * parenthesised, cast, conditional or logical initializer (not looked into). */
+static bool js_value_makes_value(CBMExtractCtx *ctx, TSNode value) {
+    const char *kind = ts_node_type(value);
+    if (strcmp(kind, "call_expression") == 0) {
+        TSNode callee = ts_node_child_by_field_name(value, TS_FIELD("function"));
+        if (!ts_node_is_null(callee) && strcmp(ts_node_type(callee), "member_expression") == 0) {
+            return !text_equals(ctx, ts_node_child_by_field_name(callee, TS_FIELD("property")),
+                                "bind");
+        }
+        return true;
+    }
+    static const char *const value_kinds[] = {
+        "new_expression", "string",    "template_string", "number", "true",  "false",
+        "null",           "undefined", "regex",           "object", "array", NULL};
+    for (int k = 0; value_kinds[k]; k++) {
+        if (strcmp(kind, value_kinds[k]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* True when a JS/TS binding names no definition of the project: a parameter,
+ * a declarator whose initializer clearly makes a value (js_value_makes_value:
+ * `const save = useCallback(...)`), or an array-pattern element
+ * (`const [open, setOpen] = useState()`). The declaration chose the name, so a
+ * project function that merely shares it is unrelated.
+ *
+ * Deliberately NOT flagged: a nested function declaration and a function-valued
+ * declarator (real definitions), an initializer that may alias a function
+ * (`const h = originalH`, `x.bind(...)`, a wrapped or conditional one), a
+ * renamed object-pattern value and a declarator without initializer (assigned
+ * later, unknown). A shorthand
+ * object-pattern name (`const { removeItem } = useStore()`, a destructured
+ * prop) is no binding occurrence for this walk at all, so it is never flagged
+ * either; in a declarator that name is a member some definition does declare. */
+static bool js_binding_names_no_definition(CBMExtractCtx *ctx, TSNode node, bool parameter) {
+    if (parameter) {
+        return true;
+    }
+    TSNode parent = ts_node_parent(node);
+    if (ts_node_is_null(parent)) {
+        return false;
+    }
+    const char *kind = ts_node_type(parent);
+    if (strcmp(kind, "array_pattern") == 0) {
+        return true;
+    }
+    if (strcmp(kind, "variable_declarator") != 0) {
+        return false;
+    }
+    TSNode name = ts_node_child_by_field_name(parent, TS_FIELD("name"));
+    TSNode value = ts_node_child_by_field_name(parent, TS_FIELD("value"));
+    return !ts_node_is_null(name) && ts_node_eq(name, node) && !ts_node_is_null(value) &&
+           js_value_makes_value(ctx, value);
 }
 
 static bool import_kind_matches(TSNode node, const CBMLangSpec *spec) {
@@ -2322,13 +2538,108 @@ static uint32_t lexical_import_scope(const WalkState *state, uint32_t start_id) 
     return 0;
 }
 
+/* Dart: an initializing formal (`this.v`, `super.v`) declares no local of the
+ * constructor's body; there `v` is the member. */
+static bool dart_initializing_formal(TSNode node, TSTreeCursor *cursor) {
+    TSNode parent = climb_parent(cursor, node);
+    const char *kind = ts_node_is_null(parent) ? "" : ts_node_type(parent);
+    return strcmp(kind, "constructor_param") == 0 || strcmp(kind, "super_formal_parameter") == 0;
+}
+
+/* Dart: a local function is `local_function_declaration > lambda_expression >
+ * function_signature`, and the lambda has a scope of its own around the
+ * signature's. The name binds the block around the declaration: climb out of
+ * every scope that lies inside the lambda. */
+static uint32_t dart_local_function_scope(const WalkState *state, uint32_t scope_id,
+                                          TSNode signature) {
+    TSNode lambda = ts_node_parent(signature);
+    if (ts_node_is_null(lambda) || strcmp(ts_node_type(lambda), "lambda_expression") != 0) {
+        return scope_id;
+    }
+    uint32_t start = ts_node_start_byte(lambda);
+    uint32_t end = ts_node_end_byte(lambda);
+    const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+    int remaining = state->lexical_scope_count;
+    while (scope && scope->start_byte >= start && scope->end_byte <= end && remaining-- > 0) {
+        scope = usage_lexical_scope(state, scope->parent_id);
+    }
+    return scope ? lexical_ancestor_of_kind(state, scope->id, true, true) : 0;
+}
+
+/* Dart: the scope of a local binding, and where its activity ends before that
+ * scope does (`active_end`, 0 = with the scope). A catch parameter belongs to
+ * the scope around the try statement and lasts to the end of its catch body,
+ * the block after the clause. A case's pattern variable lasts to the end of
+ * its branch: the `if` consequence (a statement or a collection element), the
+ * switch case or the switch expression arm. The variable of a collection
+ * `for` lasts to the end of its element. */
+static uint32_t dart_local_binding_scope(const WalkState *state, TSNode node, uint32_t current_id,
+                                         uint32_t *active_end, TSTreeCursor *cursor) {
+    *active_end = 0;
+    uint32_t scope_id = lexical_ancestor_of_kind(state, current_id, true, true);
+    TSNode parent = climb_parent(cursor, node);
+    if (ts_node_is_null(parent)) {
+        return scope_id;
+    }
+    if (strcmp(ts_node_type(parent), "catch_parameters") == 0) {
+        /* The cursor leaves `parent` here; every path below returns. */
+        TSNode clause = climb_parent(cursor, parent);
+        TSNode body = ts_node_is_null(clause) ? clause : ts_node_next_named_sibling(clause);
+        const CBMLexicalScope *own = usage_lexical_scope(state, scope_id);
+        if (ts_node_is_null(body) || strcmp(ts_node_type(body), "block") != 0 || !own ||
+            own->start_byte != ts_node_start_byte(clause) ||
+            own->end_byte != ts_node_end_byte(clause)) {
+            return scope_id;
+        }
+        *active_end = ts_node_end_byte(body);
+        return lexical_ancestor_of_kind(state, own->parent_id, true, true);
+    }
+    TSNode context = parent;
+    while (!ts_node_is_null(context) && dart_pattern_kind(ts_node_type(context))) {
+        context = climb_parent(cursor, context);
+    }
+    const char *context_kind = ts_node_is_null(context) ? "" : ts_node_type(context);
+    if (strcmp(context_kind, "if_statement") == 0 || strcmp(context_kind, "if_element") == 0) {
+        TSNode branch = ts_node_child_by_field_name(context, TS_FIELD("consequence"));
+        *active_end = ts_node_end_byte(ts_node_is_null(branch) ? context : branch);
+    } else if (strcmp(context_kind, "switch_statement_case") == 0 ||
+               strcmp(context_kind, "switch_expression_case") == 0) {
+        *active_end = ts_node_end_byte(context);
+    } else if (strcmp(context_kind, "for_loop_parts") == 0) {
+        TSNode owner = climb_parent(cursor, context);
+        if (!ts_node_is_null(owner) && strcmp(ts_node_type(owner), "for_element") == 0) {
+            *active_end = ts_node_end_byte(owner);
+        }
+    }
+    return scope_id;
+}
+
+/* One deferred binding of `name` in `scope_id`, active from `active_start` to
+ * `active_end` (0 = the scope's finalized end), hiding the reads and/or the
+ * member accesses of its name. */
+static void append_lexical_binding(WalkState *state, uint32_t scope_id, uint32_t active_start,
+                                   uint32_t active_end, const char *name, bool hides_reads,
+                                   bool hides_members) {
+    if (!usage_lexical_scope(state, scope_id) || !ensure_lexical_binding_capacity(state)) {
+        return;
+    }
+    CBMLexicalBinding *binding = &state->lexical_bindings[state->lexical_binding_count++];
+    binding->scope_id = scope_id;
+    binding->active_start = active_start;
+    binding->active_end = active_end;
+    binding->name = name;
+    binding->hides_reads = hides_reads;
+    binding->hides_members = hides_members;
+    binding->names_no_definition = false;
+}
+
 static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode node,
                                    const CBMLangSpec *spec, const char *raw_name,
                                    bool import_binding) {
     if (!ctx || !state || !raw_name || !raw_name[0] || state->lexical_binding_tracking_failed) {
         return;
     }
-    bool parameter = binding_is_parameter(ctx, node, spec);
+    bool parameter = binding_is_parameter(ctx, node, spec, dart_climb_cursor(ctx, state, node));
     if (ctx->language == CBM_LANG_VIMSCRIPT && parameter && !strchr(raw_name, ':')) {
         raw_name = cbm_arena_sprintf(ctx->arena, "a:%s", raw_name);
         if (!raw_name) {
@@ -2340,12 +2651,29 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     if (!name || !name[0]) {
         return;
     }
+    /* Dart: an initializing formal declares no local of the body. */
+    bool dart = ctx->language == CBM_LANG_DART;
+    if (dart && dart_initializing_formal(node, dart_climb_cursor(ctx, state, node))) {
+        return;
+    }
+    /* Dart: what the binding hides. A type name inside a parameter
+     * (`Linter linter`, `List<Job> jobs`) hides no read of the type: the
+     * grammar gives the type no field of its own, so the climb that finds the
+     * parameter finds its type too. A member access is hidden only by what
+     * hid it before Dart's local names were bound: a parameter of a function,
+     * method, closure or local function, the type in such a parameter, and a
+     * local function's name inside that local function. */
+    bool hides_reads = !(dart && parameter && strcmp(ts_node_type(node), "type_identifier") == 0);
+    bool hides_members = !(dart && is_dart_local_binding(ctx, node, state));
 
     uint32_t current_id = active_lexical_scope_id(state);
     uint32_t scope_id = 0;
+    uint32_t active_end = 0;
     bool whole_scope = false;
-    TSNode function_declaration = declared_function_name_owner(node, spec);
-    TSNode class_declaration = declared_class_name_owner(node, spec);
+    TSNode function_declaration =
+        declared_function_name_owner(node, spec, dart_climb_cursor(ctx, state, node));
+    TSNode class_declaration =
+        declared_class_name_owner(node, spec, dart_climb_cursor(ctx, state, node));
 
     CBMPythonDirectiveKind scope_directive =
         ctx->language == CBM_LANG_PYTHON ? python_scope_directive_kind(ctx, state, node) : 0;
@@ -2368,6 +2696,17 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
             }
         } else {
             scope_id = lexical_ancestor_of_kind(state, parent_id, true, true);
+            if (ctx->language == CBM_LANG_DART) {
+                uint32_t own_id = scope_id;
+                scope_id = dart_local_function_scope(state, scope_id, function_declaration);
+                /* The binding the name had before, in the local function's own
+                 * scope, still hides a member access of its name there. */
+                const CBMLexicalScope *own = usage_lexical_scope(state, own_id);
+                if (own && own_id != scope_id) {
+                    append_lexical_binding(state, own_id, own->start_byte, 0, name, false, true);
+                    hides_members = false;
+                }
+            }
         }
         /* Top-level/class callable declarations are themselves semantic
          * targets, not local-value blockers. Nested declarations still bind
@@ -2389,6 +2728,13 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     } else if (parameter) {
         scope_id = lexical_ancestor_of_kind(state, current_id, true, false);
         whole_scope = true;
+        /* Dart: a constructor, getter, setter or operator binds its parameters
+         * in the scope the walk opens for it alone (no QN, see the split
+         * signature in extract_unified.c); nothing hid a member access there. */
+        if (dart && scope_id != 0 && scope_id == state->split_function_scope_id &&
+            !state->split_function_qn) {
+            hides_members = false;
+        }
     } else if (ctx->language == CBM_LANG_PYTHON) {
         uint32_t namespace_id = python_nearest_namespace(state, current_id);
         const CBMLexicalScope *namespace_scope = usage_lexical_scope(state, namespace_id);
@@ -2414,8 +2760,7 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     } else if (ctx->language == CBM_LANG_POWERSHELL) {
         scope_id = lexical_ancestor_of_kind(state, current_id, true, false);
         whole_scope = true;
-    } else if (ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
-               ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_ARKTS) {
+    } else if (js_family_language(ctx->language)) {
         bool is_var = js_var_binding(node);
         scope_id = lexical_ancestor_of_kind(state, current_id, is_var, !is_var);
         if (scope_id == 0) {
@@ -2434,6 +2779,12 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
          * scope for the complete containing block or module, independent of
          * textual declaration order. */
         whole_scope = true;
+    } else if (ctx->language == CBM_LANG_DART) {
+        scope_id = dart_local_binding_scope(state, node, current_id, &active_end,
+                                            dart_climb_cursor(ctx, state, node));
+        if (scope_id == 0) {
+            scope_id = state->root_lexical_scope_id;
+        }
     } else {
         scope_id = lexical_ancestor_of_kind(state, current_id, true, true);
         if (scope_id == 0) {
@@ -2441,16 +2792,22 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
         }
     }
     const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
-    if (!scope || !ensure_lexical_binding_capacity(state)) {
+    if (!scope || (!hides_reads && !hides_members)) {
         return;
     }
-    CBMLexicalBinding *binding = &state->lexical_bindings[state->lexical_binding_count++];
-    binding->scope_id = scope_id;
-    binding->active_start = whole_scope ? scope->start_byte : ts_node_end_byte(node);
-    /* Zero means "the finalized end of this concrete scope". Split
-     * signature/body languages extend the scope after parameters are seen. */
-    binding->active_end = 0;
-    binding->name = name;
+    /* An active end of zero means "the finalized end of this concrete scope".
+     * Split signature/body languages extend the scope after parameters are
+     * seen. Dart ends some bindings earlier (dart_local_binding_scope). */
+    int count_before = state->lexical_binding_count;
+    append_lexical_binding(state, scope_id,
+                           whole_scope ? scope->start_byte : ts_node_end_byte(node), active_end,
+                           name, hides_reads, hides_members);
+    if (state->lexical_binding_count > count_before) {
+        state->lexical_bindings[count_before].names_no_definition =
+            !import_binding && ts_node_is_null(function_declaration) &&
+            js_family_language(ctx->language) &&
+            js_binding_names_no_definition(ctx, node, parameter);
+    }
 }
 
 static int compare_lexical_bindings(const void *left_ptr, const void *right_ptr) {
@@ -2496,7 +2853,7 @@ static int lexical_binding_lower_bound(const WalkState *state, uint32_t scope_id
 }
 
 static bool lexical_binding_active_at(const WalkState *state, uint32_t scope_id, const char *name,
-                                      uint32_t position) {
+                                      uint32_t position, bool member_access) {
     const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
     if (!scope) {
         return false;
@@ -2507,6 +2864,9 @@ static bool lexical_binding_active_at(const WalkState *state, uint32_t scope_id,
         if (binding->scope_id != scope_id || strcmp(binding->name, name) != 0) {
             break;
         }
+        if (member_access ? !binding->hides_members : !binding->hides_reads) {
+            continue;
+        }
         uint32_t active_end = binding->active_end ? binding->active_end : scope->end_byte;
         if (binding->active_start <= position && position < active_end) {
             return true;
@@ -2515,22 +2875,146 @@ static bool lexical_binding_active_at(const WalkState *state, uint32_t scope_id,
     return false;
 }
 
-static const CBMLexicalScope *lexical_binding_scope_for_usage(const WalkState *state,
-                                                              const CBMUsage *usage,
-                                                              const char *name) {
-    uint32_t scope_id = usage->lexical_scope_id;
+/* The scope whose binding of `name` hides an occurrence at `position` in the
+ * lexical scope `scope_id`. A Dart member access is looked up among the
+ * bindings that hide member accesses, everything else among the bindings that
+ * hide reads (both, for every other language). */
+static const CBMLexicalScope *lexical_binding_scope_at(const WalkState *state, uint32_t scope_id,
+                                                       const char *name, uint32_t position,
+                                                       bool member_access) {
     int remaining = state ? state->lexical_scope_count : 0;
     while (scope_id != 0 && remaining-- > 0) {
         const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
         if (!scope) {
             return NULL;
         }
-        if (lexical_binding_active_at(state, scope_id, name, usage->site_start_byte)) {
+        if (lexical_binding_active_at(state, scope_id, name, position, member_access)) {
             return scope;
         }
         scope_id = scope->lookup_parent_id;
     }
     return NULL;
+}
+
+/* Innermost lexical scope holding `position`, 0 when none does. Scopes are
+ * appended as the walk opens them, so their start bytes never decrease: the
+ * last one starting at or before the position is the innermost candidate, and
+ * each one that already closed hands over to its parent. */
+static uint32_t lexical_scope_at(const WalkState *state, uint32_t position) {
+    int low = 0;
+    int high = state->lexical_scope_count;
+    while (low < high) {
+        int middle = low + (high - low) / PAIR_LEN;
+        if (state->lexical_scopes[middle].start_byte <= position) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    uint32_t scope_id = (uint32_t)low;
+    int remaining = state->lexical_scope_count;
+    while (scope_id != 0 && remaining-- > 0) {
+        const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+        if (!scope || position < scope->end_byte) {
+            break;
+        }
+        scope_id = scope->parent_id;
+    }
+    return scope_id;
+}
+
+/* JS/TS: flag every bare call `name()` whose nearest binding of `name` is a
+ * local one that names no definition (js_binding_names_no_definition). The
+ * resolver then refuses a weak short-name match for it, as it does for a
+ * Python parameter: `const submit = useCallback(...)` followed by `submit()`
+ * must not become a CALLS edge to an unrelated `submit` in a file the caller
+ * never imports.
+ *
+ * Runs after the walk because let/const/var bind their whole scope: a handler
+ * may call a local that is declared further down. A scope that binds the name
+ * more than once is flagged only when every active binding agrees, so a real
+ * nested definition always keeps its edge. On an allocation failure nothing is
+ * flagged, which costs a suppression and never a true edge. */
+static void flag_js_locally_bound_callees(CBMExtractCtx *ctx, const WalkState *state) {
+    for (int i = state->call_start_index; i < ctx->result->calls.count; i++) {
+        CBMCall *call = &ctx->result->calls.items[i];
+        const char *name = call->callee_name;
+        if (!name || !name[0] || strchr(name, '.') || call->site_end_byte == 0) {
+            continue;
+        }
+        uint32_t scope_id = lexical_scope_at(state, call->site_start_byte);
+        int remaining = state->lexical_scope_count;
+        while (scope_id != 0 && remaining-- > 0) {
+            const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+            if (!scope) {
+                break;
+            }
+            bool bound = false;
+            bool no_definition = true;
+            for (int b = lexical_binding_lower_bound(state, scope_id, name);
+                 b < state->lexical_binding_count; b++) {
+                const CBMLexicalBinding *binding = &state->lexical_bindings[b];
+                if (binding->scope_id != scope_id || strcmp(binding->name, name) != 0) {
+                    break;
+                }
+                if (!binding->hides_reads) {
+                    continue;
+                }
+                uint32_t active_end = binding->active_end ? binding->active_end : scope->end_byte;
+                if (binding->active_start <= call->site_start_byte &&
+                    call->site_start_byte < active_end) {
+                    bound = true;
+                    no_definition = no_definition && binding->names_no_definition;
+                }
+            }
+            if (bound) {
+                call->callee_is_locally_bound =
+                    no_definition && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
+                break;
+            }
+            scope_id = scope->lookup_parent_id;
+        }
+    }
+}
+
+static const CBMLexicalScope *lexical_binding_scope_for_usage(const WalkState *state,
+                                                              const CBMUsage *usage,
+                                                              const char *name,
+                                                              bool member_access) {
+    return lexical_binding_scope_at(state, usage->lexical_scope_id, name, usage->site_start_byte,
+                                    member_access);
+}
+
+/* Dart: a bare call whose name a local binding hides at the call is locally
+ * bound (CBMCall.callee_is_locally_bound); a binding of the module is none.
+ * When binding tracking failed (an allocation or a push failed, or too many
+ * signatures nested), every kept call counts as bound, and no call of the file
+ * keeps a class fact (CBMCall.enclosing_class), so the record says nothing a
+ * reader could answer from: a call that could not be kept is not among the
+ * kept ones, and its class fact would otherwise stand. Other languages record
+ * no class fact, so the clearing changes nothing for them. */
+static void dart_finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
+    if (state->lexical_binding_tracking_failed) {
+        for (int i = 0; i < ctx->result->calls.count; i++) {
+            ctx->result->calls.items[i].enclosing_class = CBM_CALL_CLASS_UNKNOWN;
+        }
+    }
+    for (int i = 0; i < state->dart_call_site_count; i++) {
+        const CBMDartCallSite *site = &state->dart_call_sites[i];
+        if (site->call_index < 0 || site->call_index >= ctx->result->calls.count) {
+            continue;
+        }
+        CBMCall *call = &ctx->result->calls.items[site->call_index];
+        if (state->lexical_binding_tracking_failed) {
+            call->callee_is_locally_bound = true;
+            continue;
+        }
+        const char *name = lexical_binding_key(ctx, state, site->name);
+        const CBMLexicalScope *scope =
+            name ? lexical_binding_scope_at(state, site->scope_id, name, site->position, false)
+                 : NULL;
+        call->callee_is_locally_bound = scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
+    }
 }
 
 void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
@@ -2541,6 +3025,9 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
         qsort(state->lexical_bindings, (size_t)state->lexical_binding_count,
               sizeof(*state->lexical_bindings), compare_lexical_bindings);
     }
+    if (js_family_language(ctx->language) && !state->lexical_binding_tracking_failed) {
+        flag_js_locally_bound_callees(ctx, state);
+    }
     for (int i = state->usage_start_index; i < ctx->result->usages.count; i++) {
         CBMUsage *usage = &ctx->result->usages.items[i];
         if (!usage->ref_name || !usage->ref_name[0]) {
@@ -2550,13 +3037,16 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
         if (!name) {
             continue;
         }
-        const CBMLexicalScope *binding_scope = lexical_binding_scope_for_usage(state, usage, name);
+        const CBMLexicalScope *binding_scope = lexical_binding_scope_for_usage(
+            state, usage, name, ctx->language == CBM_LANG_DART && usage->is_member_access);
         if (!binding_scope) {
             continue;
         }
         usage->semantic_reference_blocked = true;
         usage->semantic_reference_local_shadow = binding_scope->kind != CBM_LEXICAL_SCOPE_MODULE;
     }
+
+    dart_finalize_call_bindings(ctx, state);
 
     /* Allocation failure must never widen textual fallback. Exact semantic
      * occurrence proof still runs first, but every unproven value fails closed
@@ -2849,8 +3339,10 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
         usage.lexical_scope_id = usage_lexical_scope_id_for_node(ctx, state, node);
         /* The member half of a selector is its own reference node
          * (field_identifier); record that shape — the name alone cannot carry
-         * it, and the Go Field guard keys on it (#1962). */
-        usage.is_member_access = strcmp(ts_node_type(node), "field_identifier") == 0;
+         * it, and the Go Field guard keys on it (#1962). Dart's member half is
+         * the identifier of a `.x`, `?.x` or `..x` selector. */
+        usage.is_member_access = strcmp(ts_node_type(node), "field_identifier") == 0 ||
+                                 is_dart_member_half(ctx, state, node);
         stamp_usage_site(ctx, &usage, node, name, state);
         cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
     }

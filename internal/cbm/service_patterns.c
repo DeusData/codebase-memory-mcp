@@ -430,6 +430,8 @@ static const lib_pattern_t route_reg_libraries[] = {
     {"actix-web", CBM_SVC_ROUTE_REG, NULL},
     {"actix_web", CBM_SVC_ROUTE_REG, NULL},
     {"axum", CBM_SVC_ROUTE_REG, NULL},
+    {"rocket.local", CBM_SVC_HTTP, NULL},  /* Rust: Rocket local test client */
+    {"rocket::local", CBM_SVC_HTTP, NULL}, /* Rust: Rocket local test client (:: path) */
     {"rocket", CBM_SVC_ROUTE_REG, NULL},
 
     /* Java */
@@ -610,16 +612,43 @@ static const method_suffix_t route_reg_suffixes[] = {
 /* ── HTTP method inference from function/method name suffix ───── */
 
 static const method_suffix_t method_suffixes[] = {
-    {".get", "GET"},           {".Get", "GET"},           {".GET", "GET"},
-    {".post", "POST"},         {".Post", "POST"},         {".POST", "POST"},
-    {".put", "PUT"},           {".Put", "PUT"},           {".PUT", "PUT"},
-    {".delete", "DELETE"},     {".Delete", "DELETE"},     {".DELETE", "DELETE"},
-    {".patch", "PATCH"},       {".Patch", "PATCH"},       {".PATCH", "PATCH"},
-    {".head", "HEAD"},         {".Head", "HEAD"},         {".HEAD", "HEAD"},
-    {".options", "OPTIONS"},   {".Options", "OPTIONS"},   {"GetAsync", "GET"},
-    {"PostAsync", "POST"},     {"PutAsync", "PUT"},       {"DeleteAsync", "DELETE"},
-    {"SendAsync", NULL},       {"getForObject", "GET"},   {"getForEntity", "GET"},
-    {"postForObject", "POST"}, {"postForEntity", "POST"}, {NULL, NULL},
+    {".get", "GET"},
+    {".Get", "GET"},
+    {".GET", "GET"},
+    {"::get", "GET"},
+    {".post", "POST"},
+    {".Post", "POST"},
+    {".POST", "POST"},
+    {"::post", "POST"},
+    {".put", "PUT"},
+    {".Put", "PUT"},
+    {".PUT", "PUT"},
+    {"::put", "PUT"},
+    {".delete", "DELETE"},
+    {".Delete", "DELETE"},
+    {".DELETE", "DELETE"},
+    {"::delete", "DELETE"},
+    {".patch", "PATCH"},
+    {".Patch", "PATCH"},
+    {".PATCH", "PATCH"},
+    {"::patch", "PATCH"},
+    {".head", "HEAD"},
+    {".Head", "HEAD"},
+    {".HEAD", "HEAD"},
+    {"::head", "HEAD"},
+    {".options", "OPTIONS"},
+    {".Options", "OPTIONS"},
+    {"::options", "OPTIONS"},
+    {"GetAsync", "GET"},
+    {"PostAsync", "POST"},
+    {"PutAsync", "PUT"},
+    {"DeleteAsync", "DELETE"},
+    {"SendAsync", NULL},
+    {"getForObject", "GET"},
+    {"getForEntity", "GET"},
+    {"postForObject", "POST"},
+    {"postForEntity", "POST"},
+    {NULL, NULL},
 };
 
 /* ── Matching implementation ───────────────────────────────────── */
@@ -963,6 +992,22 @@ static bool gql_name_char(unsigned char c) {
     return gql_name_start(c) || (c >= '0' && c <= '9');
 }
 
+#define GQL_BLOCK_QUOTE "\"\"\""
+enum { GQL_BLOCK_QUOTE_LEN = 3 };
+
+/* The end of a """...""" block string whose body starts at p: just past the
+ * closing quotes, or the terminating NUL when the string is unterminated. A
+ * scan rather than strstr(): GCC 15 with -fsanitize=undefined reports a false
+ * -Wstringop-overread for strstr here, which fails the -Werror test build. */
+static const char *gql_skip_block_string(const char *p) {
+    for (; *p; p++) {
+        if (strncmp(p, GQL_BLOCK_QUOTE, GQL_BLOCK_QUOTE_LEN) == 0) {
+            return p + GQL_BLOCK_QUOTE_LEN;
+        }
+    }
+    return p;
+}
+
 /* Skip one lexical unit whose braces are not structure: a # comment, a "..."
  * or """...""" string, or a JS ${...} template interpolation. Returns p
  * unchanged when p starts none of them. */
@@ -973,9 +1018,8 @@ static const char *gql_skip_opaque(const char *p) {
         }
         return p;
     }
-    if (strncmp(p, "\"\"\"", 3) == 0) {
-        const char *end = strstr(p + 3, "\"\"\"");
-        return end ? end + 3 : p + strlen(p);
+    if (strncmp(p, GQL_BLOCK_QUOTE, GQL_BLOCK_QUOTE_LEN) == 0) {
+        return gql_skip_block_string(p + GQL_BLOCK_QUOTE_LEN);
     }
     if (*p == '"') {
         p++;

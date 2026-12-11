@@ -3597,17 +3597,33 @@ static const cbm_gbuf_node_t *rust_use_resolve(const cbm_pipeline_ctx_t *ctx,
  * winner is selected, so a non-PHP collision cannot hide a later PHP hit.
  * src_lang is the importing file's language; it gates the name-guess
  * fallbacks (#1934). */
+static const cbm_gbuf_node_t *resolve_import_after_path(
+    const cbm_pipeline_ctx_t *ctx, const char *source_rel, const char *source_file_qn,
+    const CBMImport *imp, CBMHashTable *namespace_map, CBMLanguage src_lang, bool php_only,
+    CBMLanguage language, const cbm_scala_index_t *scala_index);
+
 static const cbm_gbuf_node_t *resolve_import_strategies(
     const cbm_pipeline_ctx_t *ctx, const char *source_rel, const char *source_file_qn,
     const CBMImport *imp, CBMHashTable *namespace_map, CBMLanguage src_lang, bool php_only,
     CBMLanguage language, const cbm_scala_index_t *scala_index) {
     /* Strategy 0: a language whose imports name files by path (include_path.h):
-     * the path rule decides the target. */
+     * the path rule decides the target. When it does not, the strategies below
+     * propose one, and only a node of the named file is taken (they join a
+     * path's segments with dots: `a.b.mk` would reach a/b.mk). */
     const cbm_gbuf_node_t *by_path = NULL;
     if (cbm_include_path_decides(ctx, source_rel, src_lang, imp, &by_path)) {
         return by_path;
     }
+    const cbm_gbuf_node_t *t =
+        resolve_import_after_path(ctx, source_rel, source_file_qn, imp, namespace_map, src_lang,
+                                  php_only, language, scala_index);
+    return cbm_include_path_accepts(ctx, source_rel, src_lang, imp, t) ? t : NULL;
+}
 
+static const cbm_gbuf_node_t *resolve_import_after_path(
+    const cbm_pipeline_ctx_t *ctx, const char *source_rel, const char *source_file_qn,
+    const CBMImport *imp, CBMHashTable *namespace_map, CBMLanguage src_lang, bool php_only,
+    CBMLanguage language, const cbm_scala_index_t *scala_index) {
     /* Strategy 1: module-path resolution → existing node (Python/TS/Go).
      * No label filter here: directory-module languages (Go/Java packages)
      * legitimately resolve straight to a Folder node -- that's the intended,
@@ -3976,7 +3992,7 @@ static php_use_shape_t php_use_shape(const char *source_rel, const CBMImport *im
 /* The next usable file of a namespace-map bucket (a '\n'-delimited list of
  * __file__ QNs): a PHP File node that is not the importing file. Advances
  * *cursor past the entry. */
-static const cbm_gbuf_node_t *php_bucket_next(const cbm_pipeline_ctx_t *ctx, const char **cursor,
+static const cbm_gbuf_node_t *php_bucket_next(const cbm_gbuf_t *gbuf, const char **cursor,
                                               const char *source_file_qn) {
     while (*cursor && **cursor) {
         const char *seg = *cursor;
@@ -3989,7 +4005,7 @@ static const cbm_gbuf_node_t *php_bucket_next(const cbm_pipeline_ctx_t *ctx, con
         }
         memcpy(qbuf, seg, len);
         qbuf[len] = '\0';
-        const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(ctx->gbuf, qbuf);
+        const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gbuf, qbuf);
         if (n && n->label && strcmp(n->label, "File") == 0 && node_in_php_file(n) &&
             (!source_file_qn || strcmp(n->qualified_name, source_file_qn) != 0)) {
             return n;
@@ -4000,17 +4016,16 @@ static const cbm_gbuf_node_t *php_bucket_next(const cbm_pipeline_ctx_t *ctx, con
 
 /* The file of `bucket` that defines a symbol named `leaf`, or NULL. Exact:
  * the definition must live in that very file (same file_path). */
-static const cbm_gbuf_node_t *php_bucket_declaring(const cbm_pipeline_ctx_t *ctx,
-                                                   const char *bucket, const char *source_file_qn,
-                                                   const char *leaf) {
+static const cbm_gbuf_node_t *php_bucket_declaring(const cbm_gbuf_t *gbuf, const char *bucket,
+                                                   const char *source_file_qn, const char *leaf) {
     const cbm_gbuf_node_t **hits = NULL;
     int hit_count = 0;
-    if (!bucket || cbm_gbuf_find_by_name(ctx->gbuf, leaf, &hits, &hit_count) != 0 || !hits) {
+    if (!bucket || cbm_gbuf_find_by_name(gbuf, leaf, &hits, &hit_count) != 0 || !hits) {
         return NULL;
     }
     const char *cursor = bucket;
-    for (const cbm_gbuf_node_t *f = php_bucket_next(ctx, &cursor, source_file_qn); f;
-         f = php_bucket_next(ctx, &cursor, source_file_qn)) {
+    for (const cbm_gbuf_node_t *f = php_bucket_next(gbuf, &cursor, source_file_qn); f;
+         f = php_bucket_next(gbuf, &cursor, source_file_qn)) {
         for (int i = 0; i < hit_count; i++) {
             const cbm_gbuf_node_t *h = hits[i];
             if (h && h->label && strcmp(h->label, "File") != 0 && h->file_path && f->file_path &&
@@ -4050,14 +4065,15 @@ static const cbm_gbuf_node_t *resolve_php_declared_use(const cbm_pipeline_ctx_t 
     const char *parent_bucket = (const char *)cbm_ht_get(namespace_map, key);
     const char *leaf = dot + SKIP_ONE;
 
-    const cbm_gbuf_node_t *hit = php_bucket_declaring(ctx, parent_bucket, source_file_qn, leaf);
+    const cbm_gbuf_node_t *hit =
+        php_bucket_declaring(ctx->gbuf, parent_bucket, source_file_qn, leaf);
     if (!hit) {
         const char *cursor = full_bucket;
-        hit = php_bucket_next(ctx, &cursor, source_file_qn);
+        hit = php_bucket_next(ctx->gbuf, &cursor, source_file_qn);
     }
     if (!hit) {
         const char *cursor = parent_bucket;
-        hit = php_bucket_next(ctx, &cursor, source_file_qn);
+        hit = php_bucket_next(ctx->gbuf, &cursor, source_file_qn);
     }
     return hit;
 }
@@ -4126,6 +4142,70 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
     }
     return resolve_import_strategies(ctx, source_rel, source_file_qn, imp, namespace_map, src_lang,
                                      true, language, scala_index);
+}
+
+/* PHP (#3124): the project type base `b` of `def` names, read from its fully
+ * qualified name (`\A\B\C`, CBMDefTypeFacts.base_fqns: the `use` aliases and
+ * the namespace already applied), not its short name. The file is the one
+ * the composer psr-4 map assigns, else the file declaring namespace A\B that
+ * defines C; the type is the type-like node named C in that file. Returns
+ * true when the name is decided: *out is that node, or NULL when no project
+ * file declares it (a vendor base, `\Illuminate\...`), which must never
+ * bind by short name to a same-named project class. Returns false for a
+ * global-namespace name or without a namespace map: the caller keeps its
+ * short-name lookup. */
+bool cbm_pipeline_php_base_type(const cbm_gbuf_t *gbuf, const CBMDefinition *def, int b,
+                                const cbm_gbuf_node_t **out) {
+    *out = NULL;
+    CBMHashTable *nsmap = cbm_pipeline_get_nsmap();
+    const CBMDefTypeFacts *facts = def ? def->type_facts : NULL;
+    const char *fqn = facts && facts->base_fqns ? facts->base_fqns[b] : NULL;
+    if (!gbuf || !fqn || !nsmap) {
+        return false;
+    }
+    const char *name = fqn[0] == '\\' ? fqn + SKIP_ONE : fqn;
+    const char *last = strrchr(name, '\\');
+    if (!last || !last[SKIP_ONE]) {
+        return false;
+    }
+    const char *leaf = last + SKIP_ONE;
+    CBMImport imp;
+    memset(&imp, 0, sizeof(imp));
+    imp.module_path = name;
+    imp.kind = CBM_IMPORT_KIND_DEFAULT;
+    const cbm_gbuf_node_t *file = NULL;
+    if (resolve_php_psr4_class(gbuf, NULL, &imp, &file) != PSR4_RESOLVED) {
+        char key[CBM_SZ_1K];
+        size_t ns_len = (size_t)(last - name);
+        if (ns_len >= sizeof(key)) {
+            return false;
+        }
+        memcpy(key, name, ns_len);
+        key[ns_len] = '\0';
+        for (char *p = key; *p; p++) {
+            if (*p == '\\') {
+                *p = '.';
+            }
+        }
+        file = php_bucket_declaring(gbuf, (const char *)cbm_ht_get(nsmap, key), NULL, leaf);
+    }
+    if (!file || !file->file_path) {
+        return true;
+    }
+    const cbm_gbuf_node_t **hits = NULL;
+    int hit_count = 0;
+    if (cbm_gbuf_find_by_name(gbuf, leaf, &hits, &hit_count) != 0 || !hits) {
+        return true;
+    }
+    for (int i = 0; i < hit_count; i++) {
+        const cbm_gbuf_node_t *h = hits[i];
+        if (h && h->file_path && strcmp(h->file_path, file->file_path) == 0 &&
+            cbm_label_is_type_like(h->label)) {
+            *out = h;
+            break;
+        }
+    }
+    return true;
 }
 
 /* PHP binding evidence is per File. The first field is canonical so its

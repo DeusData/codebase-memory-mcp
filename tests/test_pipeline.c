@@ -2841,6 +2841,86 @@ static int http_calls_to_route(cbm_store_t *s, const char *project, const char *
     return matches;
 }
 
+/* #2538: a call on Go's net/http package spells `http.Get`, which no service
+ * pattern names, and `.Get` / `.Post` are also route-registration verbs. The
+ * file's import says it is a client request. `pad` fillers push the run over
+ * MIN_FILES_FOR_PARALLEL to cover the other resolver. */
+static int go_nethttp_client_case(int pad) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_nethttp_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "go.mod", "module example.com/client\n\ngo 1.22\n");
+    write_temp_file(
+        tmp, "main.go",
+        "package main\n\n"
+        "import (\n\t\"net/http\"\n\th \"net/http\"\n)\n\n"
+        "func fetch() { http.Get(\"http://payments:8080/v1/fetch\") }\n"
+        "func create() { http.Post(\"http://payments:8080/v1/create\", \"text/plain\", nil) }\n"
+        "func probe() { h.Head(\"http://payments:8080/v1/probe\") }\n"
+        "func shared() { http.DefaultClient.Get(\"http://payments:8080/v1/shared\") }\n"
+        /* The usual shape in real code: only the path is a literal. */
+        "func joined(base string) { http.Get(base + \"/x\") }\n");
+    /* Control: the same spelling on a project package is not a request. */
+    write_temp_file(tmp, "local/http/http.go", "package http\n\nfunc Get(url string) {}\n");
+    write_temp_file(tmp, "other/other.go",
+                    "package other\n\n"
+                    "import \"example.com/client/local/http\"\n\n"
+                    "func own() { http.Get(\"http://payments:8080/v1/own\") }\n");
+    for (int i = 0; i < pad; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "pad/filler%d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc Filler%d() {}\n", i);
+        write_temp_file(tmp, name, body);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/go_nethttp.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    int get = http_calls_to_route(s, project, "fetch", "__route__GET__");
+    int post = http_calls_to_route(s, project, "create", "__route__POST__");
+    int head = http_calls_to_route(s, project, "probe", "__route__HEAD__");
+    int shared = http_calls_to_route(s, project, "shared", "__route__GET__");
+    int own = http_calls_to_route(s, project, "own", "__route__");
+    int joined = http_calls_to_route(s, project, "joined", "__route__GET__/x");
+    /* A route registration is a CALLS edge to the Route, named by its path. */
+    int joined_registration = named_edge_count(s, project, "CALLS", "joined", "/x");
+    /* No client call is bound to the project's `Get`; the control still is. */
+    int fetch_to_get = named_edge_count(s, project, "CALLS", "fetch", "Get");
+    int shared_to_get = named_edge_count(s, project, "CALLS", "shared", "Get");
+    int joined_to_get = named_edge_count(s, project, "CALLS", "joined", "Get");
+    int own_to_get = named_edge_count(s, project, "CALLS", "own", "Get");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(get, 1);
+    ASSERT_EQ(post, 1);
+    ASSERT_EQ(head, 1);
+    ASSERT_EQ(shared, 1);
+    ASSERT_EQ(own, 0);
+    ASSERT_EQ(joined, 1);
+    ASSERT_EQ(joined_registration, 0);
+    ASSERT_EQ(fetch_to_get, 0);
+    ASSERT_EQ(shared_to_get, 0);
+    ASSERT_EQ(joined_to_get, 0);
+    ASSERT_EQ(own_to_get, 1);
+    PASS();
+}
+
+TEST(pipeline_go_nethttp_client_calls_sequential_issue2538) {
+    return go_nethttp_client_case(0);
+}
+TEST(pipeline_go_nethttp_client_calls_parallel_issue2538) {
+    return go_nethttp_client_case(55);
+}
+
 /* Like named_edge_count, but distinguish same-named targets by their source
  * file. Semantic-control fixtures intentionally keep the exported short name
  * identical in two modules so a project-wide unique-name fallback cannot make
@@ -10680,6 +10760,179 @@ TEST(pipeline_semantic_version_10_index_is_rebuilt_once) {
     return pipeline_exact_inputs_migrate_metadata_and_mode(10);
 }
 
+/* Version 23 predates Dart's own-method call answers. */
+TEST(pipeline_semantic_version_23_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(23);
+}
+
+/* Index `repo` into `db_path` (full mode); the route and the project name
+ * into the caller's slots when given. */
+static bool dart_upgrade_index(const char *repo, const char *db_path,
+                               cbm_incremental_route_t *route, char *project, size_t cap) {
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return false;
+    }
+    int rc = cbm_pipeline_run(p);
+    if (route) {
+        *route = cbm_pipeline_incremental_test_last_route();
+    }
+    if (project) {
+        snprintf(project, cap, "%s", cbm_pipeline_project_name(p));
+    }
+    cbm_pipeline_free(p);
+    return rc == 0;
+}
+
+/* The CALLS edges of a database as sorted "source -> target [strategy]"
+ * lines; the caller frees it. NULL when the database cannot be read. */
+static char *dart_upgrade_calls(const char *db_path) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    size_t cap = 4096;
+    size_t len = 0;
+    char *buf = malloc(cap);
+    if (!buf) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    buf[0] = '\0';
+    sqlite3_stmt *st = NULL;
+    const char *sql = "SELECT s.qualified_name || ' -> ' || t.qualified_name || ' [' || "
+                      "coalesce(json_extract(e.properties, '$.strategy'), '') || ']' FROM edges e "
+                      "JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id "
+                      "WHERE e.type = 'CALLS' ORDER BY 1";
+    if (sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK) {
+        while (sqlite3_step(st) == SQLITE_ROW) {
+            const char *line = (const char *)sqlite3_column_text(st, 0);
+            size_t l = strlen(line);
+            if (len + l + 2 > cap) {
+                cap = (len + l + 2) * 2;
+                char *grown = realloc(buf, cap);
+                if (!grown) {
+                    break;
+                }
+                buf = grown;
+            }
+            memcpy(buf + len, line, l);
+            len += l;
+            buf[len++] = '\n';
+            buf[len] = '\0';
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return buf;
+}
+
+/* Make `db_path` an index as version 23 left it for this tree: Job.run's
+ * call of helper() drawn by the name chain to the imported top-level helper,
+ * not proven to Job.helper; and the stored coverage version `version`. */
+static bool dart_upgrade_stale(const char *db_path, const char *project, int version) {
+    sqlite3 *raw = NULL;
+    bool ok = sqlite3_open(db_path, &raw) == SQLITE_OK;
+    ok = ok && sqlite3_exec(raw,
+                            "UPDATE edges SET target_id = (SELECT id FROM nodes WHERE "
+                            "qualified_name LIKE '%.lib.tools.helper'), properties = "
+                            "json_set(properties, '$.strategy', 'suffix_match', "
+                            "'$.confidence', 0.55) WHERE type = 'CALLS' AND "
+                            "json_extract(properties, '$.strategy') = 'import_scope'",
+                            NULL, NULL, NULL) == SQLITE_OK &&
+         sqlite3_changes(raw) == 1;
+    sqlite3_close(raw);
+    cbm_store_t *store = ok ? cbm_store_open_path(db_path) : NULL;
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    cbm_coverage_meta_t meta = {0};
+    ok = store && cbm_store_coverage_get(store, project, &rows, &count) == CBM_STORE_OK &&
+         cbm_store_coverage_meta_get(store, project, &meta) == CBM_STORE_OK;
+    if (ok) {
+        cbm_coverage_meta_t old = meta;
+        old.coverage_version = version;
+        ok = cbm_store_coverage_replace_ex(store, project, rows, count, &old) == CBM_STORE_OK;
+    }
+    cbm_store_free_coverage(rows, count);
+    cbm_store_coverage_meta_clear(&meta);
+    if (store) {
+        cbm_store_close(store);
+    }
+    return ok;
+}
+
+/* An index of a Dart tree written by version 23 is rebuilt once on unchanged
+ * inputs, to what a fresh index draws, and is then an exact no-op. The
+ * control is the same stale store under this version: its run is a no-op
+ * and keeps the stale edge, so the version alone sends the run to a
+ * rebuild. */
+TEST(pipeline_semantic_version_23_dart_index_is_rebuilt_once) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_dart_upgrade_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char repo[320];
+    char fresh_db[320];
+    char control_db[320];
+    char run_db[320];
+    snprintf(repo, sizeof(repo), "%s/app", tmp);
+    snprintf(fresh_db, sizeof(fresh_db), "%s/fresh.db", tmp);
+    snprintf(control_db, sizeof(control_db), "%s/control.db", tmp);
+    snprintf(run_db, sizeof(run_db), "%s/run.db", tmp);
+    write_temp_file(repo, "pubspec.yaml", "name: app\nenvironment:\n  sdk: ^3.0.0\n");
+    write_temp_file(repo, "bin/main.dart",
+                    "import 'package:app/tools.dart';\n\nclass Job {\n"
+                    "  void helper() => print('Job.helper');\n  void run() => helper();\n}\n\n"
+                    "void main() {\n  Job().run();\n}\n");
+    write_temp_file(repo, "lib/tools.dart", "void helper() => print('tools.helper');\n");
+
+    char project[256] = "";
+    bool indexed = dart_upgrade_index(repo, fresh_db, NULL, project, sizeof(project)) &&
+                   dart_upgrade_index(repo, control_db, NULL, NULL, 0) &&
+                   dart_upgrade_index(repo, run_db, NULL, NULL, 0);
+    bool control_stale =
+        indexed && dart_upgrade_stale(control_db, project, CBM_SEMANTIC_INDEX_VERSION);
+    bool run_stale = indexed && dart_upgrade_stale(run_db, project, 23);
+
+    cbm_incremental_route_t control_route = CBM_INCREMENTAL_ROUTE_NONE;
+    cbm_incremental_route_t run_route = CBM_INCREMENTAL_ROUTE_NONE;
+    cbm_incremental_route_t again_route = CBM_INCREMENTAL_ROUTE_NONE;
+    bool control_ran = dart_upgrade_index(repo, control_db, &control_route, NULL, 0);
+    bool run_ran = dart_upgrade_index(repo, run_db, &run_route, NULL, 0);
+    bool again_ran = dart_upgrade_index(repo, run_db, &again_route, NULL, 0);
+    cbm_pipeline_incremental_test_reset_faults();
+
+    char *fresh = dart_upgrade_calls(fresh_db);
+    char *control = dart_upgrade_calls(control_db);
+    char *run = dart_upgrade_calls(run_db);
+    bool fresh_proven = fresh && strstr(fresh, "Job.helper [import_scope]") != NULL;
+    bool control_same = fresh && control && strcmp(fresh, control) == 0;
+    bool run_same = fresh && run && strcmp(fresh, run) == 0;
+    if (!run_same) {
+        printf("\n  route %d; CALLS after the upgrade:\n%s  fresh index:\n%s", (int)run_route,
+               run ? run : "(null)\n", fresh ? fresh : "(null)\n");
+    }
+    free(fresh);
+    free(control);
+    free(run);
+    th_rmtree(tmp);
+
+    ASSERT_TRUE(indexed);
+    ASSERT_TRUE(fresh_proven);
+    ASSERT_TRUE(control_stale);
+    ASSERT_TRUE(control_ran);
+    ASSERT_EQ(control_route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_FALSE(control_same);
+    ASSERT_TRUE(run_stale);
+    ASSERT_TRUE(run_ran);
+    ASSERT_EQ(run_route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_TRUE(run_same);
+    ASSERT_TRUE(again_ran);
+    ASSERT_EQ(again_route, CBM_INCREMENTAL_ROUTE_NOOP);
+    PASS();
+}
+
 typedef struct {
     bool published;
     int rename_calls;
@@ -14484,6 +14737,82 @@ static cbm_store_t *rust_fixture_run(const char *tmp, int pad_files, const char 
     return rc == 0 ? cbm_store_open_path(db_path) : NULL;
 }
 
+/* Rust turbofish calls must keep their ordinary callee text through the full
+ * pipeline.  The two previous_verdict callers exercise a qualified literal
+ * and a `super` named const argument; plain() is a bare imported call control.
+ * The store assertions prove both inbound CALLS edges exist, while coverage
+ * checks prove these call sites did not become unresolved diagnostics. */
+TEST(pipeline_rust_turbofish_call_extraction) {
+    char tmp[CBM_SZ_512] = "/tmp/cbm_rs_turbofish_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "mod emit;\nmod signal;\nmod signal_imported;\npub struct Ctx;\n");
+    write_temp_file(tmp, "src/emit/entry.rs",
+                    "use crate::Ctx;\n"
+                    "pub(crate) fn previous_verdict<const ARG: usize>(ctx: &Ctx) -> Option<i32> { None }\n"
+                    "pub(crate) fn lsm_filesystem_entry<const N: usize>(ctx: &Ctx) -> Option<i32> { None }\n"
+                    "pub(crate) fn plain(ctx: &Ctx) -> Option<i32> { None }\n");
+    write_temp_file(tmp, "src/emit/mod.rs",
+                    "mod entry;\nmod path_walk;\n"
+                    "pub(crate) use entry::{lsm_filesystem_entry, previous_verdict, plain};\n");
+    write_temp_file(tmp, "src/signal.rs",
+                    "use crate::{emit, Ctx};\n"
+                    "use crate::emit::plain;\n"
+                    "fn task_kill(ctx: Ctx) -> i32 {\n"
+                    "    if let Some(p) = emit::previous_verdict::<4>(&ctx) { return p; }\n"
+                    "    if let Some(p) = plain(&ctx) { return p; }\n"
+                    "    0\n}\n");
+    write_temp_file(tmp, "src/signal_imported.rs",
+                    "use crate::emit::lsm_filesystem_entry;\n"
+                    "use crate::Ctx;\n"
+                    "fn imported(ctx: &Ctx) -> i32 {\n"
+                    "    if let Some(p) = lsm_filesystem_entry::<2>(ctx) { return p; }\n"
+                    "    0\n}\n");
+    write_temp_file(tmp, "src/emit/path_walk.rs",
+                    "use crate::Ctx;\n"
+                    "fn entry<const V: usize>(ctx: Ctx) -> i32 {\n"
+                    "    if let Some(p) = super::previous_verdict::<V>(&ctx) { return p; }\n"
+                    "    0\n}\n");
+
+    cbm_pipeline_t *pipeline = NULL;
+    cbm_store_t *store = rust_fixture_run(tmp, 0, "calls.db", &pipeline);
+    ASSERT_NOT_NULL(store);
+    const char *project = cbm_pipeline_project_name(pipeline);
+
+    int qualified = named_edge_to_file_count(store, project, "CALLS", "task_kill",
+                                             "previous_verdict", "src/emit/entry.rs");
+    int super_call = named_edge_to_file_count(store, project, "CALLS", "entry",
+                                              "previous_verdict", "src/emit/entry.rs");
+    ASSERT_EQ(qualified, 1);
+    ASSERT_EQ(super_call, 1);
+    ASSERT_EQ(qualified + super_call, 2);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "CALLS", "task_kill", "plain",
+                                       "src/emit/entry.rs"),
+              1);
+    ASSERT_EQ(named_edge_to_file_count(store, project, "CALLS", "imported",
+                                       "lsm_filesystem_entry", "src/emit/entry.rs"),
+              1);
+
+    const char *caller_paths[] = {"src/signal.rs", "src/signal_imported.rs",
+                                  "src/emit/path_walk.rs"};
+    for (size_t i = 0; i < sizeof(caller_paths) / sizeof(caller_paths[0]); i++) {
+        cbm_coverage_row_t *rows = NULL;
+        int row_count = 0;
+        ASSERT_EQ(cbm_store_coverage_get_unresolved_path(store, project, caller_paths[i], &rows,
+                                                         &row_count),
+                  CBM_STORE_OK);
+        ASSERT_EQ(row_count, 0);
+        cbm_store_free_coverage(rows, row_count);
+    }
+
+    cbm_store_close(store);
+    cbm_pipeline_free(pipeline);
+    th_rmtree(tmp);
+    PASS();
+}
+
 static int rust_registry_rust_only_case(int pad_files) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_only_XXXXXX");
@@ -16694,6 +17023,229 @@ TEST(pipeline_external_import_shadow_not_bound_to_local_homonym_issue1355) {
     PASS();
 }
 
+/* #1355: a bare call whose callee the calling function binds locally to a
+ * value that is no definition (`const submitForm = useCallback(...)`, a
+ * useState setter, a callback parameter) must not bind by short name to an unrelated
+ * function that merely shares the name, in a file the caller never imports.
+ * `pad_files` filler modules push the run over MIN_FILES_FOR_PARALLEL. */
+static void write_local_binding_shadow_fixture(const char *dir, int pad_files) {
+    /* The lone project functions named submitForm / setOpen / onDone. Nothing
+     * imports this file. */
+    write_temp_file(dir, "src/Elsewhere.tsx",
+                    "export function submitForm(v: string) {\n"
+                    "  return v;\n"
+                    "}\n"
+                    "export function setOpen(v: boolean) {\n"
+                    "  return v;\n"
+                    "}\n"
+                    "export function onDone() {\n"
+                    "  return 0;\n"
+                    "}\n");
+    write_temp_file(dir, "src/Caller.tsx",
+                    "import { useCallback, useState } from 'react';\n"
+                    "\n"
+                    "export function Caller() {\n"
+                    "  const [open, setOpen] = useState(false);\n"
+                    "  const submitForm = useCallback(async (v: string) => v.length, []);\n"
+                    "  const localStep = () => 1;\n"
+                    "  const go = () => {\n"
+                    "    void submitForm('x');\n"
+                    "    setOpen(!open);\n"
+                    "    localStep();\n"
+                    "  };\n"
+                    "  return <button onClick={go} />;\n"
+                    "}\n"
+                    "\n"
+                    "export function useRunner(onDone: () => void) {\n"
+                    "  const finish = () => {\n"
+                    "    onDone();\n"
+                    "    logDone();\n"
+                    "  };\n"
+                    "  return finish;\n"
+                    "}\n");
+    /* A real project function the guarded callers also call: the positive
+     * control that `finish` and `jsCaller` are indexed as callers at all. */
+    write_temp_file(dir, "src/log.ts", "export function logDone() {\n  return 1;\n}\n");
+    /* The same guard in a plain .js file: the gate covers the JS family. */
+    write_temp_file(dir, "src/legacy.js",
+                    "export function jsCaller(onDone) {\n"
+                    "  const submitForm = makeSubmit();\n"
+                    "  submitForm('z');\n"
+                    "  onDone();\n"
+                    "  logDone();\n"
+                    "}\n");
+    /* A local that is an alias of a real function keeps the name guess: the
+     * guess lands on the aliased function (vuejs/core Teleport.spec.ts,
+     * prisma where-unique.test.ts). */
+    write_temp_file(dir, "src/render.ts",
+                    "export function h(tag: string) {\n"
+                    "  return tag;\n"
+                    "}\n");
+    write_temp_file(dir, "src/teleport.spec.ts",
+                    "import { h as originalH } from './render';\n"
+                    "\n"
+                    "export function mountPlain() {\n"
+                    "  const h = originalH;\n"
+                    "  return h('div');\n"
+                    "}\n"
+                    "\n"
+                    "export function mountDeferred(deferMode: boolean) {\n"
+                    "  const h = (deferMode ? originalH : originalH);\n"
+                    "  return h('span');\n"
+                    "}\n");
+    write_temp_file(dir, "src/db.ts",
+                    "export class PostTable {\n"
+                    "  whereUnique(id: number) {\n"
+                    "    return id;\n"
+                    "  }\n"
+                    "}\n");
+    write_temp_file(dir, "src/where.test.ts",
+                    "import { PostTable } from './db';\n"
+                    "\n"
+                    "export function findPost(db: { Post: PostTable }) {\n"
+                    "  const whereUnique =\n"
+                    "    db.Post.whereUnique.bind(db.Post) as unknown as () => unknown;\n"
+                    "  return whereUnique();\n"
+                    "}\n");
+    /* No binding of the name at all: nothing in the caller's source contradicts
+     * the guess, so the pre-existing fallback keeps its edge. */
+    write_temp_file(dir, "src/NoBinding.tsx",
+                    "export function callsUnbound() {\n"
+                    "  return submitForm('y');\n"
+                    "}\n");
+    /* An object-pattern key names a member that a definition does declare, so
+     * its name guess is kept. */
+    write_temp_file(dir, "src/useStore.ts",
+                    "export function useStore() {\n"
+                    "  return { removeItem: (id: number) => id };\n"
+                    "}\n");
+    write_temp_file(dir, "src/ListPage.tsx",
+                    "import { useStore } from './useStore';\n"
+                    "\n"
+                    "export function ListPage() {\n"
+                    "  const { removeItem } = useStore();\n"
+                    "  return <button onClick={() => removeItem(1)} />;\n"
+                    "}\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "src/pad_%02d.ts", i);
+        snprintf(body, sizeof(body), "export function bindingPad%02d(): number { return %d; }\n", i,
+                 i);
+        write_temp_file(dir, name, body);
+    }
+}
+
+static int assert_local_binding_shadow_contract(const char *dir, const char *db_name) {
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/%s", dir, db_name);
+    cbm_pipeline_t *p = cbm_pipeline_new(dir, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return 1;
+    }
+    if (cbm_pipeline_run(p) != 0) {
+        cbm_pipeline_free(p);
+        return 2;
+    }
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        cbm_pipeline_free(p);
+        return 3;
+    }
+    int rc = 0;
+    /* (1) the reported bug: locally bound names must not bind to the homonyms
+     * in the never-imported file (RED before the fix, on both resolvers). */
+    if (cross_file_call_exists(s, project, "go", "submitForm")) {
+        rc = 4;
+    }
+    if (rc == 0 && cross_file_call_exists(s, project, "go", "setOpen")) {
+        rc = 5;
+    }
+    if (rc == 0 && cross_file_call_exists(s, project, "finish", "onDone")) {
+        rc = 6;
+    }
+    /* ... with `finish` indexed as a caller (positive control) ... */
+    if (rc == 0 && !cross_file_call_exists(s, project, "finish", "logDone")) {
+        rc = 10;
+    }
+    /* ... and the same in a plain .js file. */
+    if (rc == 0 && !cross_file_call_exists(s, project, "jsCaller", "logDone")) {
+        rc = 11;
+    }
+    if (rc == 0 && (cross_file_call_exists(s, project, "jsCaller", "submitForm") ||
+                    cross_file_call_exists(s, project, "jsCaller", "onDone"))) {
+        rc = 12;
+    }
+    /* (2) an arrow-valued local is a real definition and keeps its edge. */
+    if (rc == 0 && !cross_file_call_exists(s, project, "go", "localStep")) {
+        rc = 7;
+    }
+    /* (3) a bare call of a name the caller never binds keeps its edge. */
+    if (rc == 0 && !cross_file_call_exists(s, project, "callsUnbound", "submitForm")) {
+        rc = 8;
+    }
+    /* (4) a destructured hook member keeps its edge. */
+    if (rc == 0 && !cross_file_call_exists(s, project, "ListPage", "removeItem")) {
+        rc = 9;
+    }
+    /* (5) a local that aliases a real function keeps its guess: a plain
+     * identifier, a parenthesised conditional, and a cast `x.bind(...)`. */
+    if (rc == 0 && !cross_file_call_exists(s, project, "mountPlain", "h")) {
+        rc = 13;
+    }
+    if (rc == 0 && !cross_file_call_exists(s, project, "mountDeferred", "h")) {
+        rc = 14;
+    }
+    if (rc == 0 && !cross_file_call_exists(s, project, "findPost", "whereUnique")) {
+        rc = 15;
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    return rc;
+}
+
+TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_local_binding_shadow_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* The guard lives at two emit sites (pass_calls.c and pass_parallel.c), so
+     * the same tree is indexed by each resolver in turn. */
+    write_local_binding_shadow_fixture(tmp, EXTERNAL_IMPORT_SHADOW_PARALLEL_PAD);
+
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    const char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    int sequential = assert_local_binding_shadow_contract(tmp, "binding-sequential.db");
+
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    int parallel = assert_local_binding_shadow_contract(tmp, "binding-parallel.db");
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    th_rmtree(tmp);
+
+    ASSERT_EQ(sequential, 0);
+    ASSERT_EQ(parallel, 0);
+    PASS();
+}
+
 /* #1355 / #1732: the same tree, but the bare specifier now names a WORKSPACE
  * package that the repository itself ships. `main` deliberately points at a
  * build artifact that is not checked in — the shape every real monorepo has,
@@ -18748,6 +19300,57 @@ static int calls_into_route_count(cbm_store_t *s, const char *project, const cha
         cbm_store_free_edges(edges, edge_count);
     }
     return matches;
+}
+
+/* Issue #3118: an rpc whose `google.api.http` option names a binding HANDLES
+ * that HTTP Route, the shape a decorator route has, so an HTTP client of the
+ * grpc-gateway can match it across repos. The rpc keeps its gRPC Route; an rpc
+ * without the option gets no HTTP Route. */
+TEST(pipeline_proto_http_route_handles_issue3118) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_proto_http_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "proto/action/v2/action_service.proto",
+                    "syntax = \"proto3\";\n"
+                    "package example.action.v2;\n"
+                    "import \"google/api/annotations.proto\";\n"
+                    "service ActionService {\n"
+                    "  rpc CreateTarget (Req) returns (Resp) {\n"
+                    "    option (google.api.http) = {\n"
+                    "      post: \"/v2/actions/targets\"\n"
+                    "      body: \"*\"\n"
+                    "    };\n"
+                    "  }\n"
+                    "  rpc GetTarget (Req) returns (Resp) {\n"
+                    "    option (google.api.http) = { get: \"/v2/actions/targets/{id}\" };\n"
+                    "  }\n"
+                    "  rpc Ping (Req) returns (Resp);\n"
+                    "}\n"
+                    "message Req { string id = 1; }\n"
+                    "message Resp { string id = 1; }\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/proto.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    int create = handles_to_route(s, project, "CreateTarget", "__route__POST__/v2/actions/targets");
+    int get = handles_to_route(s, project, "GetTarget", "__route__GET__/v2/actions/targets/{}");
+    int grpc = handles_to_route(s, project, "CreateTarget", "__grpc__ActionService/CreateTarget");
+    int handles = cbm_store_count_edges_by_type(s, project, "HANDLES");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(create, 1);
+    ASSERT_EQ(get, 1);
+    ASSERT_EQ(grpc, 1);
+    ASSERT_EQ(handles, 5); /* three gRPC Routes, two HTTP ones: none for Ping */
+    PASS();
 }
 
 /* Issue #2537: since Go 1.22 a ServeMux pattern may name a method and a host
@@ -21096,6 +21699,466 @@ TEST(pipeline_arg_url_wrapper_call_typed_with_verb_issue2768) {
     PASS();
 }
 
+/* HTTP_CALLS edges out of the function `source_name` whose properties
+ * contain `prop`. */
+static int http_calls_with_prop(cbm_store_t *s, const char *project, const char *source_name,
+                                const char *prop) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    if (cbm_store_find_edges_by_type(s, project, "HTTP_CALLS", &edges, &edge_count) !=
+        CBM_STORE_OK) {
+        return -1;
+    }
+    int matches = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t source = {0};
+        if (cbm_store_find_node_by_id(s, edges[i].source_id, &source) == CBM_STORE_OK &&
+            source.name && strcmp(source.name, source_name) == 0 && edges[i].properties_json &&
+            strstr(edges[i].properties_json, prop)) {
+            matches++;
+        }
+        cbm_node_free_fields(&source);
+    }
+    if (edges) {
+        cbm_store_free_edges(edges, edge_count);
+    }
+    return matches;
+}
+
+/* #3115: a Rust client that joins each path onto a runtime base URL names the
+ * path only in an allowlisted helper's argument (`self.make_url("v2/x")?`).
+ * The folded path reaches the arg-URL heuristic, so the call gets an
+ * HTTP_CALLS edge typed with the client's verb, or a method-less one inside a
+ * call no HTTP pattern knows (a pagination constructor). The folded value
+ * never reaches the route-registration reader (#3114): no CALLS edge to a
+ * Route. The pad files select the parallel resolver, the only one with the
+ * arg-URL heuristic (#2848). */
+TEST(pipeline_rust_url_helper_mints_http_call_issue3115) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_url_helper_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(
+        tmp, "src/lib.rs",
+        "pub struct Zitadel { pub client: reqwest::Client, pub domain: url::Url }\n"
+        "\n"
+        "pub struct PaginationHandler { client: Zitadel, url: url::Url }\n"
+        "\n"
+        "impl PaginationHandler {\n"
+        "    pub fn new(client: Zitadel, url: url::Url) -> Self {\n"
+        "        PaginationHandler { client, url }\n"
+        "    }\n"
+        "}\n"
+        "\n"
+        "impl Zitadel {\n"
+        "    fn make_url(&self, endpoint: &str) -> Result<url::Url, Error> {\n"
+        "        Ok(self.domain.join(endpoint)?)\n"
+        "    }\n"
+        "    pub fn create_target(&self) -> Result<(), Error> {\n"
+        "        let _r = self.client.post(self.make_url(\"v2/actions/targets\")?).build()?;\n"
+        "        Ok(())\n"
+        "    }\n"
+        "    pub fn lock_user(&self, user_id: &str) -> Result<(), Error> {\n"
+        "        let _r = self.client.post(self.make_url(&format!(\"v2/users/{user_id}/lock\"))?)"
+        ".build()?;\n"
+        "        Ok(())\n"
+        "    }\n"
+        "    pub fn list_users(&self) -> Result<PaginationHandler, Error> {\n"
+        "        Ok(PaginationHandler::new(self.clone(), self.make_url(\"v2/users\")?))\n"
+        "    }\n"
+        "}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 52, "rust_url_helper.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    static const struct {
+        const char *caller;
+        const char *route;
+    } calls[] = {{"create_target", "__route__POST__/v2/actions/targets"},
+                 {"lock_user", "__route__POST__/v2/users/{}/lock"},
+                 {"list_users", "__route__ANY__/v2/users"}};
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        ASSERT_EQ(http_calls_to_route(s, project, calls[i].caller, calls[i].route), 1);
+        /* The call site's only HTTP_CALLS edge, and no route registration. */
+        ASSERT_EQ(http_calls_to_route(s, project, calls[i].caller, "__route__"), 1);
+        ASSERT_EQ(calls_into_route_count(s, project, calls[i].caller), 0);
+    }
+    ASSERT_EQ(http_calls_with_prop(s, project, "create_target", "\"via\":\"arg_url\""), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+/* #3114: Rust HTTP client calls (reqwest typed local / `&Client` param / struct
+ * field / `reqwest::get`, plus Rocket `local::blocking::Client`) produce
+ * HTTP_CALLS edges and no route-registration CALLS edges. Controls: exact count
+ * on `app.get` + `app.route`, a Gotham-shaped single-arg `route.get("/bag").to`
+ * stays a route registration (0 HTTP_CALLS), and `HashMap::get("/etc/hosts")`
+ * produces neither HTTP_CALLS nor a route registration. Pad files select the
+ * parallel resolver. */
+static int rust_http_client_not_route_case(int pad_files, const char *db_name) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_client_route_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "src/lib.rs",
+                    "use reqwest::Client;\n"
+                    "use std::collections::HashMap;\n"
+                    "\n"
+                    "pub fn typed_local() {\n"
+                    "    let c = Client::new();\n"
+                    "    let _ = c.get(\"/v2/users\").send();\n"
+                    "}\n"
+                    "\n"
+                    "pub fn typed_param(c: &Client) {\n"
+                    "    let _ = c.post(\"/v2/orgs\").send();\n"
+                    "}\n"
+                    "\n"
+                    "pub struct S { client: Client }\n"
+                    "impl S {\n"
+                    "    pub fn field(&self) {\n"
+                    "        let _ = self.client.delete(\"/v2/sessions\").send();\n"
+                    "    }\n"
+                    "}\n"
+                    "\n"
+                    "pub fn free_verb() {\n"
+                    "    let _ = reqwest::get(\"/v2/items\");\n"
+                    "}\n"
+                    "\n"
+                    "pub fn rocket_client() {\n"
+                    "    let _ = rocket::local::blocking::Client::tracked(rocket())\n"
+                    "        .unwrap()\n"
+                    "        .get(\"/hbs/txt_test\");\n"
+                    "    let dbg = rocket::local::blocking::Client::debug(rocket()).unwrap();\n"
+                    "    let _ = dbg.post(\"/data\");\n"
+                    "}\n"
+                    "\n"
+                    "pub fn health() {}\n"
+                    "pub fn register(app: Router) {\n"
+                    "    app.get(\"/health\", health);\n"
+                    "    app.route(\"/ping\", get(health));\n"
+                    "}\n"
+                    "\n"
+                    "pub fn bag_index() {}\n"
+                    "pub fn gotham_register(route: &mut RouterBuilder) {\n"
+                    "    route.get(\"/bag\").to(bag_index);\n"
+                    "}\n"
+                    "\n"
+                    "pub fn map_lookup() {\n"
+                    "    let m: HashMap<String, String> = HashMap::new();\n"
+                    "    let _ = m.get(\"/etc/hosts\");\n"
+                    "}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, db_name, &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    int get = http_calls_to_route(s, project, "typed_local", "__route__GET__/v2/users");
+    int post = http_calls_to_route(s, project, "typed_param", "__route__POST__/v2/orgs");
+    int del = http_calls_to_route(s, project, "field", "__route__DELETE__/v2/sessions");
+    int free_get = http_calls_to_route(s, project, "free_verb", "__route__GET__/v2/items");
+    int rocket_get =
+        http_calls_to_route(s, project, "rocket_client", "__route__GET__/hbs/txt_test");
+    int rocket_post = http_calls_to_route(s, project, "rocket_client", "__route__POST__/data");
+    int into_route = calls_into_route_count(s, project, "typed_local") +
+                     calls_into_route_count(s, project, "typed_param") +
+                     calls_into_route_count(s, project, "field") +
+                     calls_into_route_count(s, project, "free_verb") +
+                     calls_into_route_count(s, project, "rocket_client");
+    int health = calls_into_route_count(s, project, "register");
+    int gotham_route = calls_into_route_count(s, project, "gotham_register");
+    int gotham_http = http_calls_to_route(s, project, "gotham_register", "__route__GET__/bag");
+    int map_http = http_calls_to_route(s, project, "map_lookup", "__route__GET__/etc/hosts");
+    int map_route = calls_into_route_count(s, project, "map_lookup");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(get, 1);
+    ASSERT_EQ(post, 1);
+    ASSERT_EQ(del, 1);
+    ASSERT_EQ(free_get, 1);
+    ASSERT_EQ(rocket_get, 1);
+    ASSERT_EQ(rocket_post, 1);
+    ASSERT_EQ(into_route, 0);
+    ASSERT_EQ(health, 2);
+    ASSERT_EQ(gotham_route, 1);
+    ASSERT_EQ(gotham_http, 0);
+    ASSERT_EQ(map_http, 0);
+    ASSERT_EQ(map_route, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_http_client_not_route_sequential_issue3114) {
+    return rust_http_client_not_route_case(0, "rust_client_seq.db");
+}
+TEST(pipeline_rust_http_client_not_route_parallel_issue3114) {
+    return rust_http_client_not_route_case(52, "rust_client_par.db");
+}
+
+/* #3114 regression: struct-field use resolution in rust_lsp.c must only keep
+ * top-level `use` entries that name a registered seed type outside the project
+ * (`std.path.PathBuf`, `reqwest.Client`). Filtering the use map itself ensures
+ * `crate::`, `self::`, multi-line nested `use`, and `#[cfg(test)] mod tests`
+ * uses (including seed uses inside `mod tests`) are rejected at every nesting
+ * depth — not only on the outer type name (e.g. `Option<HashMap<..>>` or
+ * `Option<Arc<Inner>>` over project re-exports). */
+static int count_calls_between_prop(cbm_store_t *s, const char *project, const char *caller_sub,
+                                    const char *callee_sub, const char *prop_sub) {
+    cbm_edge_t *edges = NULL;
+    int ec = 0;
+    if (cbm_store_find_edges_by_type(s, project, "CALLS", &edges, &ec) != CBM_STORE_OK) {
+        return -1;
+    }
+    int hits = 0;
+    for (int i = 0; i < ec; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        bool src_ok = cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK;
+        bool tgt_ok = cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK;
+        bool prop_ok =
+            !prop_sub || (edges[i].properties_json && strstr(edges[i].properties_json, prop_sub));
+        if (src_ok && tgt_ok && prop_ok && src.qualified_name && tgt.qualified_name &&
+            strstr(src.qualified_name, caller_sub) && strstr(tgt.qualified_name, callee_sub)) {
+            hits++;
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    cbm_store_free_edges(edges, ec);
+    return hits;
+}
+
+static int count_calls_between(cbm_store_t *s, const char *project, const char *caller_sub,
+                               const char *callee_sub) {
+    return count_calls_between_prop(s, project, caller_sub, callee_sub, NULL);
+}
+
+static int rust_struct_field_uses_seed_only_case(int pad_files, const char *db_name) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_field_uses_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "mod util;\nmod lockfile;\nmod cache;\nmod encode;\nmod oneshot;\nmod locks;\n"
+                    "mod watchlike;\nmod paths;\nmod appclient;\n");
+    write_temp_file(tmp, "src/util.rs",
+                    "pub use rustc_hash::FxHashMap as HashMap;\n"
+                    "pub mod sync { pub use std::sync::Arc; }\n"
+                    "pub struct Registry { n: usize }\n"
+                    "impl Registry {\n"
+                    "    pub fn get(&self, k: usize) -> usize { k + self.n }\n"
+                    "    pub fn read(&self) -> usize { self.n }\n"
+                    "    pub fn parent(&self) -> usize { self.n }\n"
+                    "}\n"
+                    "pub struct Resolve { n: usize }\n"
+                    "impl Resolve {\n"
+                    "    pub fn len(&self) -> usize { self.n }\n"
+                    "}\n"
+                    "pub struct OtherState(usize);\n"
+                    "impl OtherState {\n"
+                    "    pub fn load(&self) -> usize { self.0 }\n"
+                    "    pub fn is_closed(&self) -> bool { self.0 == 0 }\n"
+                    "    pub fn as_url(&self) -> usize { self.0 }\n"
+                    "    pub fn close(&self) -> usize { self.0 }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/cache.rs",
+                    "use crate::util::HashMap;\n"
+                    "pub struct Cache { entries: HashMap<String, usize> }\n"
+                    "impl Cache {\n"
+                    "    pub fn lookup(&self, k: &str) -> Option<&usize> {\n"
+                    "        self.entries.get(k)\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/encode.rs",
+                    "use crate::util::HashMap;\n"
+                    "pub struct Encoder { version_counts: Option<HashMap<String, usize>> }\n"
+                    "impl Encoder {\n"
+                    "    pub fn count(&self) -> usize {\n"
+                    "        if let Some(counts) = self.version_counts.as_ref() {\n"
+                    "            counts.len()\n"
+                    "        } else {\n"
+                    "            0\n"
+                    "        }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/oneshot.rs",
+                    "use crate::util::sync::Arc;\n"
+                    "pub struct Inner { n: usize }\n"
+                    "impl Inner {\n"
+                    "    pub fn close(&self) -> usize { self.n }\n"
+                    "}\n"
+                    "pub struct Receiver { inner: Option<Arc<Inner>> }\n"
+                    "impl Receiver {\n"
+                    "    pub fn shutdown(&self) -> usize {\n"
+                    "        if let Some(inner) = self.inner.as_ref() {\n"
+                    "            inner.close()\n"
+                    "        } else {\n"
+                    "            0\n"
+                    "        }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/locks.rs",
+                    "use std::{\n"
+                    "    fmt::{Display, Formatter},\n"
+                    "    sync::RwLock,\n"
+                    "};\n"
+                    "pub struct Locks { inner: RwLock<usize> }\n"
+                    "impl Locks {\n"
+                    "    pub fn value(&self) -> usize {\n"
+                    "        *self.inner.read().unwrap()\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/lockfile.rs",
+                    "pub struct SourceId { url: String }\n"
+                    "impl SourceId { pub fn as_url(&self) -> &str { &self.url } }\n"
+                    "pub struct PackageId { source: SourceId }\n"
+                    "impl PackageId {\n"
+                    "    pub fn show(&self) -> String { self.source.as_url().to_string() }\n"
+                    "}\n"
+                    "#[cfg(test)]\nmod tests {\n"
+                    "    use crate::lockfile::SourceId;\n"
+                    "    #[test] fn t() {}\n"
+                    "}\n");
+    write_temp_file(tmp, "src/paths.rs",
+                    "use std::path::PathBuf;\n"
+                    "pub struct Manifest { path: PathBuf }\n"
+                    "impl Manifest {\n"
+                    "    pub fn dir(&self) -> Option<&std::path::Path> { self.path.parent() }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/watchlike.rs",
+                    "use self::state::AtomicState;\n"
+                    "pub struct Shared { state: AtomicState }\n"
+                    "impl Shared {\n"
+                    "    pub fn closed(&self) -> bool {\n"
+                    "        let s = self.state.load();\n"
+                    "        s.is_closed()\n"
+                    "    }\n"
+                    "}\n"
+                    "mod state {\n"
+                    "    pub struct Snapshot(usize);\n"
+                    "    impl Snapshot { pub fn is_closed(&self) -> bool { self.0 == 1 } }\n"
+                    "    pub struct AtomicState(usize);\n"
+                    "    impl AtomicState { pub fn load(&self) -> Snapshot { Snapshot(self.0) } }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/appclient.rs",
+                    "pub struct Client { id: usize }\n"
+                    "impl Client {\n"
+                    "    pub fn get(&self, url: &str) -> usize { self.id + url.len() }\n"
+                    "}\n"
+                    "pub struct App { client: Client }\n"
+                    "impl App {\n"
+                    "    pub fn fetch(&self) -> usize {\n"
+                    "        self.client.get(\"https://example.com/v2/local\")\n"
+                    "    }\n"
+                    "}\n"
+                    "#[cfg(test)]\nmod tests {\n"
+                    "    use reqwest::Client;\n"
+                    "    #[test] fn t() { let _ = Client::new(); }\n"
+                    "}\n");
+
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, db_name, &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    int cache_reg_get = count_calls_between(s, project, "Cache.lookup", "Registry.get");
+    int encode_res_len = count_calls_between(s, project, "Encoder.count", "Resolve.len");
+    int oneshot_inner_close = count_calls_between_prop(s, project, "Receiver.shutdown",
+                                                       "Inner.close", "\"confidence\":0.90");
+    int oneshot_other_close =
+        count_calls_between(s, project, "Receiver.shutdown", "OtherState.close");
+    int locks_reg_read = count_calls_between(s, project, "Locks.value", "Registry.read");
+    int watch_snap_closed = count_calls_between(s, project, "Shared.closed", "Snapshot.is_closed");
+    int watch_other_closed =
+        count_calls_between(s, project, "Shared.closed", "OtherState.is_closed");
+    int pkg_source_url = count_calls_between(s, project, "PackageId.show", "SourceId.as_url");
+    int path_reg_parent = count_calls_between(s, project, "Manifest.dir", "Registry.parent");
+    int app_client_get = count_calls_between(s, project, "App.fetch", "Client.get");
+    int app_http_get = http_calls_to_route(s, project, "fetch", "__route__GET__");
+    int app_into_route = calls_into_route_count(s, project, "fetch");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(cache_reg_get, 0);
+    ASSERT_EQ(encode_res_len, 0);
+    ASSERT_EQ(oneshot_inner_close, 1);
+    ASSERT_EQ(oneshot_other_close, 0);
+    ASSERT_EQ(locks_reg_read, 0);
+    ASSERT_EQ(watch_snap_closed, 1);
+    ASSERT_EQ(watch_other_closed, 0);
+    ASSERT_EQ(pkg_source_url, 1);
+    ASSERT_EQ(path_reg_parent, 0);
+    ASSERT_EQ(app_client_get, 1);
+    ASSERT_EQ(app_http_get, 0);
+    ASSERT_EQ(app_into_route, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_struct_field_uses_seed_only_issue3114) {
+    int rc = rust_struct_field_uses_seed_only_case(0, "rust_field_uses_seq.db");
+    if (rc != 0) {
+        return rc;
+    }
+    return rust_struct_field_uses_seed_only_case(52, "rust_field_uses_par.db");
+}
+
+/* Same issue, no fabrication: a filesystem-like helper argument is not an
+ * HTTP route, a helper that is not allowlisted is never folded, and Rust
+ * constants stay unrecorded, so a const URL handed to an unknown helper gets
+ * no edge, as before. */
+TEST(pipeline_rust_url_helper_no_fabrication_issue3115) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_url_reject_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "src/lib.rs",
+                    "const USERS: &str = \"/v2/users\";\n"
+                    "\n"
+                    "pub struct C { pub client: reqwest::Client }\n"
+                    "\n"
+                    "impl C {\n"
+                    "    pub fn config(&self) -> Result<(), Error> {\n"
+                    "        let _r = self.client.get(self.make_url(\"docker/config.yaml\")?)"
+                    ".build()?;\n"
+                    "        Ok(())\n"
+                    "    }\n"
+                    "    pub fn users(&self) -> Result<(), Error> {\n"
+                    "        let _r = self.client.get(self.find_path(\"v2/users\")?).build()?;\n"
+                    "        Ok(())\n"
+                    "    }\n"
+                    "}\n"
+                    "\n"
+                    "pub fn list_users() -> Result<(), Error> {\n"
+                    "    fetch_json(USERS)?;\n"
+                    "    Ok(())\n"
+                    "}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 52, "rust_url_reject.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    ASSERT_EQ(http_calls_to_route(s, project, "config", "__route__"), 0);
+    ASSERT_EQ(http_calls_to_route(s, project, "users", "__route__"), 0);
+    ASSERT_EQ(http_calls_to_route(s, project, "list_users", "__route__"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
 /* #706 / #1147 end to end: a URL composed from module constants reaches the
  * HTTP classifier, so the client call forms an HTTP_CALLS edge. Python
  * `API_URL = API_BASE_URL + "/orders/create"` (env-derived base, literal path
@@ -21680,6 +22743,37 @@ TEST(githistory_limits_to_max) {
     free(file_strs);
     free(commits);
 
+    PASS();
+}
+
+/* File nodes carry properties set by earlier passes (the `package` clause
+ * from the namespace map, a docstring, ...). Applying git history must add
+ * change_count / last_modified next to them, not replace the object. */
+TEST(githistory_apply_keeps_file_props) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/proj");
+    ASSERT_NOT_NULL(gb);
+    char *qn = cbm_pipeline_fqn_compute("proj", "src/a/Owner.java", "__file__");
+    cbm_gbuf_upsert_node(gb, "File", "Owner.java", qn, "src/a/Owner.java", 0, 0,
+                         "{\"extension\":\".java\",\"package\":\"org.example.a\"}");
+
+    cbm_file_temporal_t ft = {.change_count = 4, .last_modified = 1790668056};
+    snprintf(ft.file_path, sizeof(ft.file_path), "%s", "src/a/Owner.java");
+    cbm_githistory_result_t result = {.file_temporal = &ft, .file_temporal_count = 1};
+    atomic_int cancelled;
+    atomic_init(&cancelled, 0);
+    cbm_pipeline_ctx_t ctx = {
+        .project_name = "proj", .repo_path = "/tmp/proj", .gbuf = gb, .cancelled = &cancelled};
+
+    cbm_pipeline_githistory_apply(&ctx, &result);
+    ft.change_count = 5; /* a second apply replaces the values, no duplicate keys */
+    cbm_pipeline_githistory_apply(&ctx, &result);
+
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, qn);
+    ASSERT_NOT_NULL(node);
+    ASSERT_STR_EQ(node->properties_json, "{\"extension\":\".java\",\"package\":\"org.example.a\","
+                                         "\"last_modified\":1790668056,\"change_count\":5}");
+    free(qn);
+    cbm_gbuf_free(gb);
     PASS();
 }
 
@@ -24341,6 +25435,76 @@ TEST(calls_edge_carries_call_site_line) {
     PASS();
 }
 
+TEST(calls_edge_line_is_first_call_site) {
+    /* Main calls Helper on lines 10 and 20. Both sites collapse into one
+     * CALLS edge, which must report the first one. The dedup used to keep
+     * the lexicographically greater props blob: "line":20 over "line":10. */
+    const char *go_source = "package mypkg\n"
+                            "\n"
+                            "func Helper(s string) string {\n"
+                            "\treturn s\n"
+                            "}\n"
+                            "\n"
+                            "func Main() {\n"
+                            "\tx := 1\n"
+                            "\t_ = x\n"
+                            "\tHelper(\"a\")\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\t_ = x\n"
+                            "\tHelper(\"b\")\n"
+                            "}\n";
+
+    if (setup_usages_repo("mypkg/main.go", go_source, "go.mod", "module testmod\ngo 1.21\n") != 0) {
+        FAIL("failed to create temp dir");
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/test_call_first_line.db", g_usages_tmpdir);
+
+    cbm_pipeline_t *p = cbm_pipeline_new(g_usages_tmpdir, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    cbm_edge_t *call_edges = NULL;
+    int call_count = 0;
+    cbm_store_find_edges_by_type(s, project, "CALLS", &call_edges, &call_count);
+
+    int found = 0;
+    char line[32] = "";
+    for (int i = 0; i < call_count; i++) {
+        cbm_node_t src = {0}, tgt = {0};
+        if (cbm_store_find_node_by_id(s, call_edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(s, call_edges[i].target_id, &tgt) == CBM_STORE_OK &&
+            strcmp(src.name, "Main") == 0 && strcmp(tgt.name, "Helper") == 0) {
+            const char *l = strstr(call_edges[i].properties_json, "\"line\":");
+            snprintf(line, sizeof(line), "%.9s", l ? l : "(none)");
+            found++;
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    if (call_edges)
+        cbm_store_free_edges(call_edges, call_count);
+    ASSERT_EQ(found, 1);
+    ASSERT_STR_EQ(line, "\"line\":10");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_usages_repo();
+    PASS();
+}
+
 TEST(usages_kotlin_creates_edges) {
     /* Port of TestPassUsagesKotlinCreatesEdges.
      * Explicit Kotlin callable syntax produces CALL_REFERENCE, not USAGE. */
@@ -24557,6 +25721,50 @@ static bool pyn_edge(cbm_store_t *s, const char *project, const char *src_rel, c
     cbm_node_free_fields(&src);
     cbm_node_free_fields(&tgt);
     return found;
+}
+
+/* #2874: a constructor is a Method named like its class, so it competed with
+ * the class for a base-class name in another file, won the callable-first tie
+ * and was then refused as not a type: no INHERITS edge. `pad` fillers push the
+ * run over MIN_FILES_FOR_PARALLEL to cover the other resolver. */
+static int base_with_constructor_case(int pad) {
+    const char *names[] = {"cs/Base.cs", "cs/Der.cs"};
+    const char *contents[] = {
+        "namespace N.S { public class Base { public Base() { } } }\n",
+        "namespace N.S { public class Der : Base { } }\n",
+    };
+    ASSERT_EQ(setup_lang_repo(names, contents, 2), 0);
+    for (int i = 0; i < pad; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "pad/Filler%d.cs", i);
+        snprintf(body, sizeof(body), "namespace Pad { public class Filler%d { } }\n", i);
+        write_temp_file(g_lang_tmpdir, name, body);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/base_ctor.db", g_lang_tmpdir);
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    bool inherits = pyn_edge(s, project, "cs.Der.Der", "cs.Base.Base", "INHERITS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+    ASSERT_TRUE(inherits);
+    PASS();
+}
+
+TEST(pipeline_base_with_constructor_inherits_sequential_issue2874) {
+    return base_with_constructor_case(0);
+}
+TEST(pipeline_base_with_constructor_inherits_parallel_issue2874) {
+    return base_with_constructor_case(55);
 }
 
 /* The fixtures of the #1548 pipeline tests. */
@@ -25437,6 +26645,1458 @@ TEST(pipeline_python_super_follows_c3_mro) {
 
 TEST(pipeline_python_super_follows_c3_mro_parallel) {
     return pym_run_super_c3(52);
+}
+
+/* ── a bare base reads the binding at its class statement ────────── */
+
+/* The django shape (contrib/gis/db/models/functions.py): IsEmpty and IsValid
+ * name `Transform` as a base while the module still binds the imported
+ * Transform; the module's own `class Transform` comes later. As in django, the
+ * import goes through a package that re-exports it (django.db.models re-exports
+ * lookups.Transform; here lib re-exports lib.lookups.Transform), so the import
+ * map has no class for it and the registry's same-module step answered with
+ * the later class: a hierarchy without a C3 order, the walk failing closed,
+ * and main drawing self.lookup_name() to the later class. CPython 3.12
+ * prints IsEmpty.__mro__ = IsEmpty, GeoFuncMixin, Transform, Func, object (the
+ * imported ones): super().as_sql() is GeoFuncMixin.as_sql. The rule takes the
+ * import's binding, which the import map cannot resolve through the re-export:
+ * the base stays an unknown supertype (a soft step), never the later class.
+ * The module-level print() call and the @keep decorator are not rebindings of
+ * Transform: their effect on the name is not modelled (a stated limit, as is a
+ * `global` rebinding inside a called function, which the namespace facts do
+ * not record). */
+static const char pyb_lib_init_py[] = "from lib.lookups import Func, Transform\n";
+static const char pyb_lib_py[] = "class Func:\n"
+                                 "    def as_sql(self):\n"
+                                 "        return 0\n"
+                                 "\n"
+                                 "\n"
+                                 "class Transform(Func):\n"
+                                 "    def lookup_name(self):\n"
+                                 "        return 1\n";
+
+#define PYB_FUNCTIONS_HEAD                                                                         \
+    "from lib import Func, Transform\n"                                                            \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "class GeoFuncMixin:\n"                                                                        \
+    "    def as_sql(self):\n"                                                                      \
+    "        return 2\n"                                                                           \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "class GeoFunc(GeoFuncMixin, Func):\n"                                                         \
+    "    pass\n"                                                                                   \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "class GeomOutputGeoFunc(GeoFunc):\n"                                                          \
+    "    pass\n"                                                                                   \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "print(\"functions\")\n"                                                                       \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "def keep(cls):\n"                                                                             \
+    "    return cls\n"                                                                             \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "class IsEmpty(GeoFuncMixin, Transform):\n"                                                    \
+    "    def as_sqlite(self):\n"                                                                   \
+    "        return super().as_sql()\n"                                                            \
+    "\n"                                                                                           \
+    "    def name(self):\n"                                                                        \
+    "        return self.lookup_name()\n"                                                          \
+    "\n"                                                                                           \
+    "\n"                                                                                           \
+    "@keep\n"                                                                                      \
+    "class IsValid(GeoFuncMixin, Transform):\n"                                                    \
+    "    def as_oracle(self):\n"                                                                   \
+    "        return super().as_sql()\n"
+
+static const char pyb_functions_py[] = PYB_FUNCTIONS_HEAD "\n"
+                                                          "\n"
+                                                          "class Transform(GeomOutputGeoFunc):\n"
+                                                          "    def lookup_name(self):\n"
+                                                          "        return 3\n";
+static const char pyb_functions_no_later_py[] = PYB_FUNCTIONS_HEAD;
+
+static int pyb_check(cbm_store_t *s, const char *pr) {
+    ASSERT_TRUE(pyn_edge_with(s, pr, "functions.IsEmpty.as_sqlite", "functions.GeoFuncMixin.as_sql",
+                              "CALLS", "\"strategy\":\"lsp_super\""));
+    ASSERT_TRUE(pyn_edge_with(s, pr, "functions.IsValid.as_oracle", "functions.GeoFuncMixin.as_sql",
+                              "CALLS", "\"strategy\":\"lsp_super\""));
+    /* The engine never takes the later class (main: lsp_method to it). The
+     * base behind the re-export is unknown, so the engine draws no lookup_name
+     * edge (the name chain may still guess, and does so on one route). */
+    ASSERT_FALSE(pyn_edge_with(s, pr, "functions.IsEmpty.name", "functions.Transform.lookup_name",
+                               "CALLS", "\"strategy\":\"lsp_"));
+    return 0;
+}
+
+static void pyb_write(const char *tmp, const char *functions, int fillers) {
+    write_temp_file(tmp, "lib/__init__.py", pyb_lib_init_py);
+    write_temp_file(tmp, "lib/lookups.py", pyb_lib_py);
+    write_temp_file(tmp, "functions.py", functions);
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.py", i);
+        snprintf(body, sizeof(body), "def filler%d():\n    return %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+}
+
+/* One index run of `tmp` into `db` with `workers` (NULL: unchanged). */
+static int pyb_index(const char *tmp, const char *db, const char *workers, char *project,
+                     size_t cap) {
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    if (workers) {
+        cbm_setenv("CBM_WORKERS", workers, 1);
+    }
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    if (p) {
+        snprintf(project, cap, "%s", cbm_pipeline_project_name(p));
+        cbm_pipeline_free(p);
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    return rc;
+}
+
+static int pyb_cmp_line(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+
+/* Every CALLS and INHERITS edge of `project` in `db`, one sorted line each
+ * ("type source -> target strategy"); NULL on a store error. */
+static char *pyb_signature(const char *db, const char *project) {
+    cbm_store_t *s = cbm_store_open_path(db);
+    if (!s) {
+        return NULL;
+    }
+    const char *types[] = {"CALLS", "INHERITS"};
+    char **lines = NULL;
+    int n = 0;
+    size_t total = 1;
+    bool ok = true;
+    for (int t = 0; t < 2 && ok; t++) {
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        ok = cbm_store_find_edges_by_type(s, project, types[t], &edges, &ec) == CBM_STORE_OK;
+        char **grown = ok ? (char **)realloc(lines, (size_t)(n + ec + 1) * sizeof(char *)) : NULL;
+        ok = ok && grown;
+        lines = grown ? grown : lines;
+        for (int i = 0; ok && i < ec; i++) {
+            cbm_node_t src = {0};
+            cbm_node_t tgt = {0};
+            cbm_store_find_node_by_id(s, edges[i].source_id, &src);
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt);
+            const char *props = edges[i].properties_json ? edges[i].properties_json : "";
+            const char *st = strstr(props, "\"strategy\":\"");
+            int sl = 0;
+            if (st) {
+                st += strlen("\"strategy\":\"");
+                const char *q = strchr(st, '"');
+                sl = q ? (int)(q - st) : 0;
+            }
+            char line[1024];
+            snprintf(line, sizeof(line), "%s %s -> %s %.*s", types[t],
+                     src.qualified_name ? src.qualified_name : "?",
+                     tgt.qualified_name ? tgt.qualified_name : "?", sl, st ? st : "");
+            lines[n] = strdup(line);
+            ok = lines[n] != NULL;
+            total += ok ? strlen(line) + 1 : 0;
+            n += ok;
+            cbm_node_free_fields(&src);
+            cbm_node_free_fields(&tgt);
+        }
+        if (edges) {
+            cbm_store_free_edges(edges, ec);
+        }
+    }
+    cbm_store_close(s);
+    char *out = ok ? (char *)malloc(total) : NULL;
+    if (out) {
+        qsort(lines, (size_t)n, sizeof(char *), pyb_cmp_line);
+        size_t at = 0;
+        for (int i = 0; i < n; i++) {
+            size_t l = strlen(lines[i]);
+            memcpy(out + at, lines[i], l);
+            out[at + l] = '\n';
+            at += l + 1;
+        }
+        out[at] = '\0';
+    }
+    for (int i = 0; i < n; i++) {
+        free(lines[i]);
+    }
+    free(lines);
+    return out;
+}
+
+static int pyb_run(int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_basebind_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    pyb_write(tmp, pyb_functions_py, fillers);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/basebind.db", tmp);
+    char project[256] = "";
+    int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    int verdict = s ? pyb_check(s, project) : 1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    return verdict;
+}
+
+TEST(pipeline_python_base_reads_binding_at_class_statement) {
+    return pyb_run(0);
+}
+
+TEST(pipeline_python_base_reads_binding_at_class_statement_parallel) {
+    return pyb_run(52);
+}
+
+/* Incremental equals full when the module's later same-named class is added
+ * (`add`) or removed below the class statements that import Transform: the
+ * re-indexed graph's CALLS and INHERITS edges are those of a fresh full
+ * index of the same sources. */
+static int pyb_incremental(bool add) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_basebind_incr_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    const char *before = add ? pyb_functions_no_later_py : pyb_functions_py;
+    const char *after = add ? pyb_functions_py : pyb_functions_no_later_py;
+    pyb_write(tmp, before, 0);
+    char incr_db[512];
+    char full_db[512];
+    snprintf(incr_db, sizeof(incr_db), "%s/incr.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    char project[256] = "";
+    int rc0 = pyb_index(tmp, incr_db, NULL, project, sizeof(project));
+    write_temp_file(tmp, "functions.py", after);
+    cbm_pipeline_incremental_test_reset_faults();
+    int rc1 = pyb_index(tmp, incr_db, NULL, project, sizeof(project));
+    int rc2 = pyb_index(tmp, full_db, NULL, project, sizeof(project));
+    char *incr = rc0 == 0 && rc1 == 0 ? pyb_signature(incr_db, project) : NULL;
+    char *full = rc2 == 0 ? pyb_signature(full_db, project) : NULL;
+    cbm_store_t *s = rc1 == 0 ? cbm_store_open_path(incr_db) : NULL;
+    int verdict = s ? pyb_check(s, project) : 1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    bool same = incr && full && strcmp(incr, full) == 0;
+    if (!same) {
+        printf("  incremental:\n%s  full:\n%s", incr ? incr : "(none)\n", full ? full : "(none)\n");
+    }
+    free(incr);
+    free(full);
+    th_rmtree(tmp);
+    ASSERT_EQ(rc0, 0);
+    ASSERT_EQ(rc1, 0);
+    ASSERT_EQ(rc2, 0);
+    ASSERT_TRUE(same);
+    return verdict;
+}
+
+TEST(pipeline_python_base_binding_incremental_add_later_class) {
+    return pyb_incremental(true);
+}
+
+TEST(pipeline_python_base_binding_incremental_remove_later_class) {
+    return pyb_incremental(false);
+}
+
+/* A surface stored by the previous codec is not reused. The stored bases
+ * ("emb") of three files are rewritten to what the previous product binary
+ * wrote, at codec version 6: IsEmpty's Transform as the module's later class
+ * (the base rule reads the import there), and typing's Generic as the bare
+ * name "Generic" (now "typing.Generic"). Then only user.py is edited and the
+ * tree indexed again: the three rows must be re-extracted, so they equal a
+ * fresh full index's rows, and so do the CALLS and INHERITS edges; both of
+ * user.py's calls stay engine answers. CPython 3.15.2 runs GeoFuncMixin.as_sql
+ * and Visitor.visit for them. */
+static const char pyo_lookups_py[] = "class Transform:\n"
+                                     "    def as_sql(self):\n"
+                                     "        return 3\n";
+static const char pyo_models_py[] = "from pkg.lookups import Transform\n"
+                                    "\n"
+                                    "__all__ = [\"Transform\"]\n";
+static const char pyo_functions_py[] = "from pkg.models import Transform\n"
+                                       "\n"
+                                       "\n"
+                                       "class GeoFuncMixin:\n"
+                                       "    def as_sql(self):\n"
+                                       "        return 1\n"
+                                       "\n"
+                                       "\n"
+                                       "class IsEmpty(GeoFuncMixin, Transform):\n"
+                                       "    pass\n"
+                                       "\n"
+                                       "\n"
+                                       "class Transform:\n"
+                                       "    def as_sql(self):\n"
+                                       "        return 2\n";
+static const char pyo_visitor_py[] = "from typing import Generic, TypeVar\n"
+                                     "\n"
+                                     "T = TypeVar(\"T\")\n"
+                                     "\n"
+                                     "\n"
+                                     "class Visitor(Generic[T]):\n"
+                                     "    def visit(self):\n"
+                                     "        return 1\n";
+static const char pyo_typed_py[] = "from typing import Generic, TypeVar\n"
+                                   "\n"
+                                   "from pkg.visitor import Visitor\n"
+                                   "\n"
+                                   "T = TypeVar(\"T\")\n"
+                                   "\n"
+                                   "\n"
+                                   "class Typed(Generic[T], Visitor[T]):\n"
+                                   "    pass\n";
+static const char pyo_user_py[] = "from pkg.functions import IsEmpty\n"
+                                  "from pkg.typed import Typed\n"
+                                  "\n"
+                                  "\n"
+                                  "def use():\n"
+                                  "    return IsEmpty().as_sql()\n"
+                                  "\n"
+                                  "\n"
+                                  "def use2():\n"
+                                  "    return Typed().visit()\n";
+
+/* The stored surface row of `rel`, malloc'd, or NULL. */
+static char *pyo_row(const char *db_path, const char *rel) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return NULL;
+    }
+    sqlite3_stmt *st = NULL;
+    char *out = NULL;
+    if (sqlite3_prepare_v2(cbm_store_get_db(s), "SELECT defs_json FROM lsp_surface WHERE rel_path = ?1",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, rel, -1, SQLITE_STATIC);
+        if (sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
+            out = strdup((const char *)sqlite3_column_text(st, 0));
+        }
+    }
+    sqlite3_finalize(st);
+    cbm_store_close(s);
+    return out;
+}
+
+/* Rewrite `rel`'s stored row: codec version 6 and `from` -> `to` in its
+ * text; false when the row does not hold `from` (nothing to rewrite). */
+static bool pyo_rewrite(const char *db_path, const char *rel, const char *from, const char *to) {
+    char *row = pyo_row(db_path, rel);
+    bool holds = row && strstr(row, from);
+    free(row);
+    cbm_store_t *s = holds ? cbm_store_open_path(db_path) : NULL;
+    if (!s) {
+        return false;
+    }
+    sqlite3_stmt *st = NULL;
+    bool ok = sqlite3_prepare_v2(cbm_store_get_db(s),
+                                 "UPDATE lsp_surface SET defs_json = json_set(replace(defs_json, ?2, "
+                                 "?3), '$.v', 6) WHERE rel_path = ?1",
+                                 -1, &st, NULL) == SQLITE_OK;
+    if (ok) {
+        sqlite3_bind_text(st, 1, rel, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, from, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 3, to, -1, SQLITE_STATIC);
+        ok = sqlite3_step(st) == SQLITE_DONE && sqlite3_changes(cbm_store_get_db(s)) == 1;
+    }
+    sqlite3_finalize(st);
+    cbm_store_close(s);
+    return ok;
+}
+
+static bool pyo_ends_with(const char *s, const char *tail) {
+    size_t sl = s ? strlen(s) : 0;
+    size_t tl = strlen(tail);
+    return sl >= tl && strcmp(s + sl - tl, tail) == 0;
+}
+
+/* Whether `sig` (pyb_signature) holds an engine CALLS edge src_tail -> tgt_tail. */
+static bool pyo_engine_edge(const char *sig, const char *src_tail, const char *tgt_tail) {
+    for (const char *line = sig; line && *line;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%.*s", (int)len, line);
+        char *arrow = strstr(buf, " -> ");
+        if (strncmp(buf, "CALLS ", 6) == 0 && arrow) {
+            *arrow = '\0';
+            char *tgt = arrow + 4;
+            char *sp = strchr(tgt, ' ');
+            const char *strategy = sp ? sp + 1 : "";
+            if (sp) {
+                *sp = '\0';
+            }
+            if (pyo_ends_with(buf, src_tail) && pyo_ends_with(tgt, tgt_tail) &&
+                strncmp(strategy, "lsp_", 4) == 0) {
+                return true;
+            }
+        }
+        line = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+/* Whether `sig` holds any CALLS edge src_tail -> tgt_tail. */
+static bool pyo_any_edge(const char *sig, const char *src_tail, const char *tgt_tail) {
+    for (const char *line = sig; line && *line;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%.*s", (int)len, line);
+        char *arrow = strstr(buf, " -> ");
+        if (strncmp(buf, "CALLS ", 6) == 0 && arrow) {
+            *arrow = '\0';
+            char *tgt = arrow + 4;
+            char *sp = strchr(tgt, ' ');
+            if (sp) {
+                *sp = '\0';
+            }
+            if (pyo_ends_with(buf, src_tail) && pyo_ends_with(tgt, tgt_tail)) {
+                return true;
+            }
+        }
+        line = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+typedef struct {
+    const char *rel;
+    const char *text;
+} PyoFile;
+
+/* Index `files` (plus `fillers` one-function files for the parallel route)
+ * and return the CALLS / INHERITS signature, malloc'd, or NULL. */
+static char *pyo_index_files(const PyoFile *files, int n, int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_bind_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        write_temp_file(tmp, files[i].rel, files[i].text);
+    }
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.py", i);
+        snprintf(body, sizeof(body), "def filler%d():\n    return %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/bind.db", tmp);
+    char project[256] = "";
+    int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
+    char *sig = rc == 0 ? pyb_signature(db, project) : NULL;
+    th_rmtree(tmp);
+    return sig;
+}
+
+/* A class statement the record cannot place, used from another file. InIf
+ * and InExcept sit inside a module-level if / try beside the module's one
+ * `class Base`: CPython 3.15.2 runs Base.run for both (InIf.__mro__ = InIf,
+ * Base, object), and so does main's graph. other.py's Sub sits in the one
+ * `if`, between `from pkg.lib import Base` and a later `class Base`: the
+ * import is the binding in force there, and CPython runs lib.Base.run, as
+ * main's graph does. two.py has an `if` on each side of its later `class
+ * Base`, and Sub in the second: CPython runs two.Base.run, but the record
+ * cannot tell which `if` holds Sub, so the base has no identity and the call
+ * reaches neither class. */
+static const PyoFile pyu_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/lib.py", "class Base:\n    def run(self):\n        return 0\n"},
+    {"pkg/mod.py", "import sys\n\n\nclass Base:\n    def run(self):\n        return 1\n\n\n"
+                   "try:\n    import _no_such_module_\nexcept ImportError:\n"
+                   "    class InExcept(Base):\n        pass\n\n"
+                   "if sys.version_info >= (3, 0):\n    class InIf(Base):\n        pass\n"},
+    {"pkg/other.py", "import sys\n\nfrom pkg.lib import Base\n\n"
+                     "if sys.version_info >= (3, 0):\n    class Sub(Base):\n        pass\n\n\n"
+                     "class Base:\n    def run(self):\n        return 2\n"},
+    {"pkg/two.py", "import sys\n\nfrom pkg.lib import Base\n\n"
+                   "if sys.version_info >= (3, 0):\n    marker = 1\n\n\n"
+                   "class Base:\n    def run(self):\n        return 3\n\n\n"
+                   "if sys.version_info >= (3, 0):\n    class Sub(Base):\n        pass\n"},
+    {"pkg/user.py", "from pkg.mod import InExcept, InIf\nfrom pkg.other import Sub as OSub\n"
+                    "from pkg.two import Sub as TSub\n\n\n"
+                    "def use_if_x():\n    return InIf().run()\n\n\n"
+                    "def use_except_x():\n    return InExcept().run()\n\n\n"
+                    "def use_other_x():\n    return OSub().run()\n\n\n"
+                    "def use_two_x():\n    return TSub().run()\n"},
+};
+
+static int pyu_run(int fillers) {
+    char *sig = pyo_index_files(pyu_files, 6, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool if_edge = pyo_engine_edge(sig, ".user.use_if_x", ".mod.Base.run");
+    bool except_edge = pyo_engine_edge(sig, ".user.use_except_x", ".mod.Base.run");
+    bool import_edge = pyo_engine_edge(sig, ".user.use_other_x", ".lib.Base.run");
+    bool later_class = pyo_any_edge(sig, ".user.use_other_x", ".other.Base.run");
+    bool two_lib = pyo_any_edge(sig, ".user.use_two_x", ".lib.Base.run");
+    bool two_own = pyo_any_edge(sig, ".user.use_two_x", ".two.Base.run");
+    if (!if_edge || !except_edge || !import_edge || later_class || two_lib || two_own) {
+        printf("  [unplaced] use_if_x %d use_except_x %d use_other_x lib %d / later %d "
+               "use_two_x lib %d / own %d\n%s",
+               (int)if_edge, (int)except_edge, (int)import_edge, (int)later_class,
+               (int)two_lib, (int)two_own, sig);
+    }
+    free(sig);
+    ASSERT_TRUE(if_edge);
+    ASSERT_TRUE(except_edge);
+    ASSERT_TRUE(import_edge);
+    ASSERT_FALSE(later_class);
+    ASSERT_FALSE(two_lib);
+    ASSERT_FALSE(two_own);
+    PASS();
+}
+
+TEST(pipeline_python_base_unplaced_class_statement) {
+    return pyu_run(0);
+}
+
+TEST(pipeline_python_base_unplaced_class_statement_parallel) {
+    return pyu_run(52);
+}
+
+/* A stated limit: an import of the name inside a compound statement is not
+ * seen. `class Base` at module level, then `try: from pkg.fast import Base`
+ * with `class Sub(Base)` in the same block: the record sees one binding of
+ * Base, the module's class, and reads that. CPython 3.15.2 runs fast.Base.run
+ * (Sub.__mro__ = Sub, fast.Base, object) when pkg.fast imports. The answer
+ * is main's: limit.Base.run, never a third target. */
+static const PyoFile pyl_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/fast.py", "class Base:\n    def run(self):\n        return 0\n"},
+    {"pkg/limit.py", "class Base:\n    def run(self):\n        return 1\n\n\n"
+                     "try:\n    from pkg.fast import Base\n\n    class Sub(Base):\n        pass\n"
+                     "except ImportError:\n    pass\n"},
+    {"pkg/user.py", "from pkg.limit import Sub\n\n\ndef use_limit_x():\n    return Sub().run()\n"},
+};
+
+static int pyl_run(int fillers) {
+    char *sig = pyo_index_files(pyl_files, 4, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool mains = pyo_engine_edge(sig, ".user.use_limit_x", ".limit.Base.run");
+    bool fast = pyo_any_edge(sig, ".user.use_limit_x", ".fast.Base.run");
+    if (!mains || fast) {
+        printf("  [limit] limit.Base.run %d fast.Base.run %d\n%s", (int)mains, (int)fast, sig);
+    }
+    free(sig);
+    ASSERT_TRUE(mains);
+    ASSERT_FALSE(fast);
+    PASS();
+}
+
+TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit) {
+    return pyl_run(0);
+}
+
+TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit_parallel) {
+    return pyl_run(52);
+}
+
+/* An import under a module-level `if TYPE_CHECKING:` never runs, so it binds
+ * no base, even with its target in the index. tc.py: `class Base`, then
+ * `if TYPE_CHECKING: from pkg.x import Base`, then `class Sub4(Base)`:
+ * CPython 3.15.2 runs tc.Base.run4. tc2.py adds `from pkg.y import Base` at
+ * top level after the module's class: CPython runs y.Base.run4; only the
+ * TYPE_CHECKING import is skipped, so the base is y's import (the per-file
+ * test pylsp_base_binding_skips_type_checking_import reads it). The cross
+ * route answers an import only through the import map, and the module's own
+ * Base takes that name there, so the base stays unknown: no edge to x's, to
+ * the module's, or (a stated limit) to y's member. */
+static const PyoFile pytc_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/x.py", "class Base:\n    def run4(self):\n        return 0\n"},
+    {"pkg/y.py", "class Base:\n    def run4(self):\n        return 5\n"},
+    {"pkg/tc.py", "from typing import TYPE_CHECKING\n\n\nclass Base:\n    def run4(self):\n"
+                  "        return 1\n\n\nif TYPE_CHECKING:\n    from pkg.x import Base\n\n\n"
+                  "class Sub4(Base):\n    pass\n\n\ndef use_tc():\n    return Sub4().run4()\n"},
+    {"pkg/tc2.py", "from typing import TYPE_CHECKING\n\n\nclass Base:\n    def run4(self):\n"
+                   "        return 2\n\n\nfrom pkg.y import Base\n\nif TYPE_CHECKING:\n"
+                   "    from pkg.x import Base\n\n\nclass Sub5(Base):\n    pass\n\n\n"
+                   "def use_tc2():\n    return Sub5().run4()\n"},
+};
+
+static int pytc_run(int fillers) {
+    char *sig = pyo_index_files(pytc_files, 5, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool own = pyo_engine_edge(sig, ".tc.use_tc", ".tc.Base.run4");
+    bool checker = pyo_any_edge(sig, ".tc.use_tc", ".x.Base.run4");
+    bool y = pyo_engine_edge(sig, ".tc2.use_tc2", ".y.Base.run4");
+    bool checker2 = pyo_any_edge(sig, ".tc2.use_tc2", ".x.Base.run4");
+    bool own2 = pyo_any_edge(sig, ".tc2.use_tc2", ".tc2.Base.run4");
+    if (!own || checker || checker2 || own2) {
+        printf("  [type-checking] tc.Base %d x.Base %d | y.Base %d x.Base %d tc2.Base %d\n%s",
+               (int)own, (int)checker, (int)y, (int)checker2, (int)own2, sig);
+    }
+    free(sig);
+    ASSERT_TRUE(own);
+    ASSERT_FALSE(checker);
+    ASSERT_FALSE(checker2);
+    ASSERT_FALSE(own2);
+    PASS();
+}
+
+TEST(pipeline_python_base_type_checking_import_binds_nothing) {
+    return pytc_run(0);
+}
+
+TEST(pipeline_python_base_type_checking_import_binds_nothing_parallel) {
+    return pytc_run(52);
+}
+
+/* A TYPE_CHECKING import that repeats an import the interpreter runs binds
+ * nothing either: each import fact is matched to its own import entry by
+ * position. CPython 3.15.2: rt.py has `from pkg.lib import Base`, the
+ * module's `class Base(Base)`, the same import under TYPE_CHECKING, then
+ * `class C(Base)`: C.__mro__ = C, rt.Base, lib.Base, object, and use()
+ * returns rt's "own". mirror.py has the TYPE_CHECKING import first and the
+ * run-time one later: C2 before it runs mirror.Base.m, D2 after it runs
+ * lib.Base.m (D2's edge is not asserted: the cross route answers that import
+ * only through the import map, which the module's own Base takes). */
+static const PyoFile pyrp_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/lib.py", "class Base:\n    def m(self):\n        return 'lib'\n"},
+    {"pkg/rt.py", "from typing import TYPE_CHECKING\nfrom pkg.lib import Base\n\n\n"
+                  "class Base(Base):\n    def m(self):\n        return 'own'\n\n\n"
+                  "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n\n"
+                  "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n"},
+    {"pkg/mirror.py", "from typing import TYPE_CHECKING\n\n\n"
+                      "class Base:\n    def m(self):\n        return 'own2'\n\n\n"
+                      "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n\n"
+                      "class C2(Base):\n    pass\n\n\nfrom pkg.lib import Base\n\n\n"
+                      "class D2(Base):\n    pass\n\n\ndef use_c2():\n    return C2().m()\n\n\n"
+                      "def use_d2():\n    return D2().m()\n"},
+};
+
+static int pyrp_run(int fillers) {
+    char *sig = pyo_index_files(pyrp_files, 4, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool rt_own = pyo_engine_edge(sig, ".rt.use", ".rt.Base.m");
+    bool rt_lib = pyo_any_edge(sig, ".rt.use", ".lib.Base.m");
+    bool c2_own = pyo_engine_edge(sig, ".mirror.use_c2", ".mirror.Base.m");
+    bool c2_lib = pyo_any_edge(sig, ".mirror.use_c2", ".lib.Base.m");
+    bool d2_own = pyo_any_edge(sig, ".mirror.use_d2", ".mirror.Base.m");
+    if (!rt_own || rt_lib || !c2_own || c2_lib || d2_own) {
+        printf("  [by position] rt own %d lib %d | C2 own %d lib %d | D2 own %d\n%s",
+               (int)rt_own, (int)rt_lib, (int)c2_own, (int)c2_lib, (int)d2_own, sig);
+    }
+    free(sig);
+    ASSERT_TRUE(rt_own);
+    ASSERT_FALSE(rt_lib);
+    ASSERT_TRUE(c2_own);
+    ASSERT_FALSE(c2_lib);
+    ASSERT_FALSE(d2_own);
+    PASS();
+}
+
+TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position) {
+    return pyrp_run(0);
+}
+
+TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position_parallel) {
+    return pyrp_run(52);
+}
+
+/* The two shapes of pylsp_base_binding_type_checking_import_dropped_from_the_list
+ * across files, on both routes. star_in_else.py: CPython 3.15.2 runs
+ * star_in_else.Base.m (plain.py binds no Base); the TYPE_CHECKING import read
+ * as the binding in force drew lib.Base.m. else_rebinds_the_import.py: CPython
+ * runs lib.Base.m; matched by position alone, the run-time import would take a
+ * TYPE_CHECKING entry and draw else_rebinds_the_import.Base.m. Neither wrong
+ * edge is drawn: the engine abstains for m in both (no identity for C's base),
+ * so neither CPython answer is claimed either. */
+static const PyoFile pydl_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/lib.py", "class Base:\n    def m(self):\n        return 'lib'\n"},
+    {"pkg/other.py", "class Base:\n    def m(self):\n        return 'other'\n"},
+    {"pkg/plain.py", "X = 1\n"},
+    {"pkg/star_in_else.py", "from typing import TYPE_CHECKING\nfrom pkg.lib import Base\n\n\n"
+                            "class Base(Base):\n    def m(self):\n        return 'own'\n\n\n"
+                            "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+                            "    from pkg.plain import *\n\n\n"
+                            "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n"},
+    {"pkg/else_rebinds_the_import.py",
+     "from typing import TYPE_CHECKING\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+     "    from pkg.other import Base\n\n\n"
+     "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+     "from pkg.lib import Base\n\n\n"
+     "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\n\n"
+     "if TYPE_CHECKING:\n    pass\nelse:\n    from pkg.lib import Base\n"},
+};
+
+static int pydl_run(int fillers) {
+    char *sig = pyo_index_files(pydl_files, 6, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool star_lib = pyo_engine_edge(sig, ".star_in_else.use", ".lib.Base.m");
+    bool star_own = pyo_engine_edge(sig, ".star_in_else.use", ".star_in_else.Base.m");
+    bool else_own =
+        pyo_engine_edge(sig, ".else_rebinds_the_import.use", ".else_rebinds_the_import.Base.m");
+    bool else_lib = pyo_engine_edge(sig, ".else_rebinds_the_import.use", ".lib.Base.m");
+    printf("  [dropped from the list] star_in_else: lib %d own %d | else_rebinds_the_import: own "
+           "%d lib %d\n",
+           (int)star_lib, (int)star_own, (int)else_own, (int)else_lib);
+    if (star_lib || else_own) {
+        printf("%s", sig);
+    }
+    free(sig);
+    ASSERT_FALSE(star_lib);
+    ASSERT_FALSE(else_own);
+    PASS();
+}
+
+TEST(pipeline_python_base_type_checking_import_dropped_from_the_list) {
+    return pydl_run(0);
+}
+
+TEST(pipeline_python_base_type_checking_import_dropped_from_the_list_parallel) {
+    return pydl_run(52);
+}
+
+/* The three shapes of pylsp_base_binding_rejected_import_statement across
+ * files, on both routes. The wrong edges are absent: from rejected_at_runtime,
+ * rejected_under_type_checking and rejected_name_rebound_in_else to the
+ * module's own Base.m (CPython runs lib.Base.m), from rejected_after_the_class
+ * to lib.Base.m (CPython runs the module's own Base.m). The engine abstains
+ * for m in all four, so no CPython answer is claimed. */
+static const PyoFile pyrj_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/lib.py", "class Base:\n    def m(self):\n        return 'lib'\n\n\ncaf\xc3\xa9 = 1\n"},
+    {"pkg/other.py",
+     "class Base:\n    def m(self):\n        return 'other'\n\n\ncaf\xc3\xa9 = 2\n"},
+    {"pkg/plain.py", "X = 1\n"},
+    {"pkg/rejected_at_runtime.py", "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+                                   "from pkg.lib import Base, caf\xc3\xa9\n\n\n"
+                                   "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n"},
+    {"pkg/rejected_under_type_checking.py",
+     "from typing import TYPE_CHECKING\n\n\n"
+     "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base, caf\xc3\xa9\n\n\n"
+     "from pkg.lib import Base\n\n\n"
+     "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+     "    from pkg.other import Base\n"},
+    {"pkg/rejected_after_the_class.py",
+     "from typing import TYPE_CHECKING\n\n\n"
+     "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+     "    from pkg.plain import *\n\n\n"
+     "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+     "from pkg.lib import Base, caf\xc3\xa9\n"},
+    {"pkg/rejected_name_rebound_in_else.py",
+     "from typing import TYPE_CHECKING\n\n\n"
+     "class Base:\n    def m(self):\n        return 'own'\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base, caf\xc3\xa9\nelse:\n"
+     "    from pkg.other import caf\xc3\xa9\n\n\n"
+     "from pkg.lib import Base\n\n\n"
+     "class C(Base):\n    pass\n\n\ndef use():\n    return C().m()\n\n\n"
+     "if TYPE_CHECKING:\n    from pkg.lib import Base\nelse:\n"
+     "    from pkg.other import Base\n"},
+};
+
+static int pyrj_run(int fillers) {
+    char *sig = pyo_index_files(pyrj_files, (int)(sizeof(pyrj_files) / sizeof(pyrj_files[0])),
+                                fillers);
+    ASSERT_NOT_NULL(sig);
+    bool runtime_own =
+        pyo_engine_edge(sig, ".rejected_at_runtime.use", ".rejected_at_runtime.Base.m");
+    bool checking_own = pyo_engine_edge(sig, ".rejected_under_type_checking.use",
+                                        ".rejected_under_type_checking.Base.m");
+    bool after_lib = pyo_engine_edge(sig, ".rejected_after_the_class.use", ".lib.Base.m");
+    bool rebound_own = pyo_engine_edge(sig, ".rejected_name_rebound_in_else.use",
+                                       ".rejected_name_rebound_in_else.Base.m");
+    printf("  [rejected import] at runtime own %d | under TYPE_CHECKING own %d | after the class "
+           "lib %d | name rebound in else own %d\n",
+           (int)runtime_own, (int)checking_own, (int)after_lib, (int)rebound_own);
+    if (runtime_own || checking_own || after_lib || rebound_own) {
+        printf("%s", sig);
+    }
+    free(sig);
+    ASSERT_FALSE(runtime_own);
+    ASSERT_FALSE(checking_own);
+    ASSERT_FALSE(after_lib);
+    ASSERT_FALSE(rebound_own);
+    PASS();
+}
+
+TEST(pipeline_python_base_rejected_import_statement) {
+    return pyrj_run(0);
+}
+
+TEST(pipeline_python_base_rejected_import_statement_parallel) {
+    return pyrj_run(52);
+}
+
+/* For a builtin name, a place before the name's first module-level binding
+ * has the builtin in force. CPython 3.15.2: tmo.py's FooTimeout, inside
+ * `except ImportError:` before the module's `class TimeoutError(Exception)`,
+ * has the builtin TimeoutError as its base (FooTimeout.__mro__ = FooTimeout,
+ * TimeoutError, OSError, Exception, BaseException, object), so describe()
+ * raises AttributeError. No strategy draws use.py's call to the module's
+ * class; from FooTimeout.go only the engine is held to it, since the name
+ * chain still guesses that call by suffix. The partner, tmo2.py's
+ * FooTimeout2 inside a `try` after the module's class, reads that class. */
+static const PyoFile pybi_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/tmo.py", "try:\n    import _no_such_module_\nexcept ImportError:\n"
+                   "    class FooTimeout(TimeoutError):\n        def go(self):\n"
+                   "            return self.describe()\n\n\n"
+                   "class TimeoutError(Exception):\n    def describe(self):\n"
+                   "        return 'own'\n\n\n"
+                   "if __name__ == '__main__':\n    FooTimeout().go()\n"},
+    {"pkg/tmo2.py", "class TimeoutError(Exception):\n    def describe(self):\n"
+                    "        return 'own2'\n\n\n"
+                    "try:\n    import _no_such_module_\nexcept ImportError:\n"
+                    "    class FooTimeout2(TimeoutError):\n        pass\n"},
+    {"pkg/use.py", "from pkg.tmo import FooTimeout\nfrom pkg.tmo2 import FooTimeout2\n\n\n"
+                   "def use_t(x: FooTimeout):\n    return x.describe()\n\n\n"
+                   "def use_t2(x: FooTimeout2):\n    return x.describe()\n"},
+};
+
+static int pybi_run(int fillers) {
+    char *sig = pyo_index_files(pybi_files, 4, fillers);
+    ASSERT_NOT_NULL(sig);
+    bool t_engine = pyo_engine_edge(sig, ".use.use_t", ".tmo.TimeoutError.describe");
+    bool t_any = pyo_any_edge(sig, ".use.use_t", ".tmo.TimeoutError.describe");
+    bool go_engine = pyo_engine_edge(sig, ".tmo.FooTimeout.go", ".tmo.TimeoutError.describe");
+    bool t2_engine = pyo_engine_edge(sig, ".use.use_t2", ".tmo2.TimeoutError.describe");
+    if (t_engine || t_any || go_engine || !t2_engine) {
+        printf("  [builtin] use_t engine %d any %d | go engine %d | use_t2 engine %d\n%s",
+               (int)t_engine, (int)t_any, (int)go_engine, (int)t2_engine, sig);
+    }
+    free(sig);
+    ASSERT_FALSE(t_engine);
+    ASSERT_FALSE(t_any);
+    ASSERT_FALSE(go_engine);
+    ASSERT_TRUE(t2_engine);
+    PASS();
+}
+
+TEST(pipeline_python_base_builtin_name_before_its_binding) {
+    return pybi_run(0);
+}
+
+TEST(pipeline_python_base_builtin_name_before_its_binding_parallel) {
+    return pybi_run(52);
+}
+
+/* The base-binding index's front answers a question without the full index
+ * only where the full index gives the same answer. Under test seams every
+ * answer of the front is asked again of a full index. The test starts the
+ * counters from zero and indexes its own inputs, the Python base-binding
+ * fixture sets above, on both routes, so its verdict does not depend on which
+ * tests ran before it. */
+TEST(pipeline_python_base_front_never_disagrees) {
+    static const struct {
+        const PyoFile *files;
+        int n;
+    } sets[] = {
+        {pyu_files, (int)(sizeof(pyu_files) / sizeof(pyu_files[0]))},
+        {pyl_files, (int)(sizeof(pyl_files) / sizeof(pyl_files[0]))},
+        {pytc_files, (int)(sizeof(pytc_files) / sizeof(pytc_files[0]))},
+        {pyrp_files, (int)(sizeof(pyrp_files) / sizeof(pyrp_files[0]))},
+        {pydl_files, (int)(sizeof(pydl_files) / sizeof(pydl_files[0]))},
+        {pyrj_files, (int)(sizeof(pyrj_files) / sizeof(pyrj_files[0]))},
+        {pybi_files, (int)(sizeof(pybi_files) / sizeof(pybi_files[0]))},
+    };
+    atomic_store(&cbm_py_base_front_decided, 0);
+    atomic_store(&cbm_py_base_front_asked, 0);
+    atomic_store(&cbm_py_base_front_mismatches, 0);
+    for (size_t i = 0; i < sizeof(sets) / sizeof(sets[0]); i++) {
+        for (int parallel = 0; parallel < 2; parallel++) {
+            char *sig = pyo_index_files(sets[i].files, sets[i].n, parallel ? 52 : 0);
+            ASSERT_NOT_NULL(sig);
+            free(sig);
+        }
+    }
+    uint64_t decided = atomic_load(&cbm_py_base_front_decided);
+    uint64_t asked = atomic_load(&cbm_py_base_front_asked);
+    uint64_t mismatches = atomic_load(&cbm_py_base_front_mismatches);
+    printf("  front: answered %llu by the front, %llu by the index, %llu different\n",
+           (unsigned long long)decided, (unsigned long long)asked,
+           (unsigned long long)mismatches);
+    ASSERT(decided > 0);
+    ASSERT(asked > 0);
+    ASSERT(mismatches == 0);
+    PASS();
+}
+
+/* A class one of whose bases, at any depth, has no C3 order has no order
+ * itself: CPython 3.15.2 refuses `class B(X, Y)` with Y(X) ("Cannot create a
+ * consistent method resolution order"), so C(B) never exists. Through C the
+ * engine answers nothing: not C's own member, not super().m(), and not
+ * super().__init__() (no base-by-base guess either). */
+static const PyoFile pyn_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/h.py", "class X:\n    def __init__(self):\n        pass\n\n    def m(self):\n        return 1\n\n\n"
+                 "class Y(X):\n    def m(self):\n        return 2\n\n\n"
+                 "class B(X, Y):\n    pass\n\n\n"
+                 "class C(B):\n    def __init__(self):\n        super().__init__()\n\n"
+                 "    def go(self):\n        return super().m()\n\n"
+                 "    def own(self):\n        return 3\n"},
+    {"pkg/user.py", "from pkg.h import C\n\n\ndef use():\n    C().own()\n    return C().m()\n"},
+};
+
+static int pyn_run(int fillers) {
+    char *sig = pyo_index_files(pyn_files, 3, fillers);
+    ASSERT_NOT_NULL(sig);
+    /* Engine answers only: a name guess (suffix_match) is not the engine's. */
+    bool init = pyo_engine_edge(sig, ".h.C.__init__", ".__init__");
+    bool go = pyo_engine_edge(sig, ".h.C.go", ".X.m") || pyo_engine_edge(sig, ".h.C.go", ".Y.m");
+    bool own = pyo_engine_edge(sig, ".user.use", ".h.C.own");
+    bool inherited = pyo_engine_edge(sig, ".user.use", ".X.m") ||
+                     pyo_engine_edge(sig, ".user.use", ".Y.m");
+    if (init || go || own || inherited) {
+        printf("  [no-order] super().__init__ %d super().m %d own %d inherited %d\n%s", (int)init,
+               (int)go, (int)own, (int)inherited, sig);
+    }
+    free(sig);
+    ASSERT_FALSE(init);
+    ASSERT_FALSE(go);
+    ASSERT_FALSE(own);
+    ASSERT_FALSE(inherited);
+    PASS();
+}
+
+TEST(pipeline_python_class_under_base_without_order_answers_nothing) {
+    return pyn_run(0);
+}
+
+TEST(pipeline_python_class_under_base_without_order_answers_nothing_parallel) {
+    return pyn_run(52);
+}
+
+/* Counted work of the base-binding rule and typing's spellings for a file
+ * of n classes with one annotated field each (the cross route reads each
+ * field's annotation through typing's spellings, which looked through all of
+ * the file's definitions and imports), indexed through the pipeline. */
+static uint64_t pyw_fields_work(int n) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_fields_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return 0;
+    }
+    size_t cap = (size_t)n * 40 + 128;
+    char *src = (char *)malloc(cap);
+    if (!src) {
+        th_rmtree(tmp);
+        return 0;
+    }
+    size_t len = (size_t)snprintf(src, cap, "from pkg.b import B\n\n\n");
+    for (int i = 0; i < n; i++) {
+        len += (size_t)snprintf(src + len, cap - len, "class H%d:\n    f: B\n\n\n", i);
+    }
+    write_temp_file(tmp, "pkg/__init__.py", "");
+    write_temp_file(tmp, "pkg/b.py", "class B:\n    def run(self):\n        return 1\n");
+    write_temp_file(tmp, "pkg/f.py", src);
+    free(src);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/fields.db", tmp);
+    char project[256] = "";
+    uint64_t before = atomic_load(&cbm_py_base_binding_visits);
+    int rc = pyb_index(tmp, db, NULL, project, sizeof(project));
+    uint64_t work = atomic_load(&cbm_py_base_binding_visits) - before;
+    th_rmtree(tmp);
+    return rc == 0 ? work : 0;
+}
+
+TEST(pipeline_python_annotated_fields_base_work_is_linear) {
+    uint64_t w1 = pyw_fields_work(100);
+    uint64_t w4 = pyw_fields_work(400);
+    uint64_t w16 = pyw_fields_work(1600);
+    printf("  growth annotated fields n=100 %llu, n=400 %llu, n=1600 %llu\n",
+           (unsigned long long)w1, (unsigned long long)w4, (unsigned long long)w16);
+    ASSERT(w1 > 0);
+    ASSERT(w4 * 2 <= w1 * 9);
+    ASSERT(w16 * 2 <= w4 * 9);
+    PASS();
+}
+
+TEST(pipeline_python_old_codec_surface_not_reused) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_oldcodec_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "pkg/__init__.py", "");
+    write_temp_file(tmp, "pkg/lookups.py", pyo_lookups_py);
+    write_temp_file(tmp, "pkg/models.py", pyo_models_py);
+    write_temp_file(tmp, "pkg/functions.py", pyo_functions_py);
+    write_temp_file(tmp, "pkg/visitor.py", pyo_visitor_py);
+    write_temp_file(tmp, "pkg/typed.py", pyo_typed_py);
+    write_temp_file(tmp, "pkg/user.py", pyo_user_py);
+    char incr_db[512];
+    char full_db[512];
+    snprintf(incr_db, sizeof(incr_db), "%s/incr.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    char project[256] = "";
+    int rc0 = pyb_index(tmp, incr_db, NULL, project, sizeof(project));
+    /* The previous binary's rows: IsEmpty's second base the module's own
+     * Transform, typing's Generic the bare name. */
+    char old_bases[768];
+    snprintf(old_bases, sizeof(old_bases), ".functions.GeoFuncMixin|%s.pkg.functions.Transform\"",
+             project);
+    bool rewritten =
+        rc0 == 0 &&
+        pyo_rewrite(incr_db, "pkg/functions.py", ".functions.GeoFuncMixin|Transform\"", old_bases) &&
+        pyo_rewrite(incr_db, "pkg/typed.py", "\"emb\":\"typing.Generic|", "\"emb\":\"Generic|") &&
+        pyo_rewrite(incr_db, "pkg/visitor.py", "\"emb\":\"typing.Generic\"", "\"emb\":\"Generic\"");
+    char edited[1024];
+    snprintf(edited, sizeof(edited), "%s# edited\n", pyo_user_py);
+    write_temp_file(tmp, "pkg/user.py", edited);
+    cbm_pipeline_incremental_test_reset_faults();
+    int rc1 = pyb_index(tmp, incr_db, NULL, project, sizeof(project));
+    int rc2 = pyb_index(tmp, full_db, NULL, project, sizeof(project));
+    static const char *const rels[] = {"pkg/functions.py", "pkg/typed.py", "pkg/visitor.py"};
+    int rows_differ = 0;
+    for (int i = 0; i < 3 && rc1 == 0 && rc2 == 0; i++) {
+        char *a = pyo_row(incr_db, rels[i]);
+        char *b = pyo_row(full_db, rels[i]);
+        if (!a || !b || strcmp(a, b) != 0) {
+            printf("  [old-codec] %s: reused row %s\n  fresh row %s\n", rels[i], a ? a : "(none)",
+                   b ? b : "(none)");
+            rows_differ++;
+        }
+        free(a);
+        free(b);
+    }
+    char *incr = rc1 == 0 ? pyb_signature(incr_db, project) : NULL;
+    char *full = rc2 == 0 ? pyb_signature(full_db, project) : NULL;
+    bool same = incr && full && strcmp(incr, full) == 0;
+    if (!same) {
+        printf("  [old-codec] incremental:\n%s  full:\n%s", incr ? incr : "(none)\n",
+               full ? full : "(none)\n");
+    }
+    bool use_edge = incr && pyo_engine_edge(incr, ".user.use", ".functions.GeoFuncMixin.as_sql");
+    bool use2_edge = incr && pyo_engine_edge(incr, ".user.use2", ".visitor.Visitor.visit");
+    printf("  [old-codec] rewritten %d, rows differing %d, signature same %d, use %d, use2 %d\n",
+           (int)rewritten, rows_differ, (int)same, (int)use_edge, (int)use2_edge);
+    free(incr);
+    free(full);
+    th_rmtree(tmp);
+    ASSERT_EQ(rc0, 0);
+    ASSERT_TRUE(rewritten);
+    ASSERT_EQ(rc1, 0);
+    ASSERT_EQ(rc2, 0);
+    ASSERT_EQ(rows_differ, 0);
+    ASSERT_TRUE(same);
+    ASSERT_TRUE(use_edge);
+    ASSERT_TRUE(use2_edge);
+    PASS();
+}
+
+/* The partner: the imported base is a library the index does not hold
+ * (`from libext import Transform`), above the module's own later Transform.
+ * The import map has no answer, so the base must stay unknown -- never the
+ * later class -- and the walk treats it as a SOFT place: the first base's own
+ * member stays proven (C3 puts GeoFuncMixin before the unknown), a member of
+ * the first base's ancestors is only possible. CPython 3.12
+ * with two libraries the index cannot tell apart: a plain libext.Transform
+ * gives self.root_m() = MixinRoot.root_m, one deriving MixinRoot with its own
+ * root_m gives libext's; super().as_sql() is GeoFuncMixin.as_sql in both.
+ * Python draws possible hits too, so cbm_py_walk_hit_hook (a test seam) reads
+ * proven / possible off the walk. In the cross route the external-base gate
+ * keeps this base raw even without the rule; the re-export shape above
+ * (pipeline_python_base_reads_binding_at_class_statement) is the one where only
+ * the rule keeps the later class out. */
+static const char pyx_roots_py[] = "class MixinRoot:\n"
+                                   "    def root_m(self):\n"
+                                   "        return 0\n";
+static const char pyx_functions_py[] = "from libext import Transform\n"
+                                       "from roots import MixinRoot\n"
+                                       "\n"
+                                       "\n"
+                                       "class GeoFuncMixin(MixinRoot):\n"
+                                       "    def as_sql(self):\n"
+                                       "        return 2\n"
+                                       "\n"
+                                       "\n"
+                                       "class IsEmpty(GeoFuncMixin, Transform):\n"
+                                       "    def as_sqlite(self):\n"
+                                       "        return super().as_sql()\n"
+                                       "\n"
+                                       "    def rooted(self):\n"
+                                       "        return self.root_m()\n"
+                                       "\n"
+                                       "    def name(self):\n"
+                                       "        return self.lookup_name()\n"
+                                       "\n"
+                                       "\n"
+                                       "class Transform(GeoFuncMixin):\n"
+                                       "    def lookup_name(self):\n"
+                                       "        return 3\n";
+
+static _Atomic int pyx_root_proven;
+static _Atomic int pyx_root_possible;
+static _Atomic int pyx_super_proven;
+static _Atomic int pyx_super_possible;
+static _Atomic int pyx_lookup_hits;
+
+static bool pyx_ends_with(const char *s, const char *tail) {
+    size_t sl = s ? strlen(s) : 0;
+    size_t tl = strlen(tail);
+    return sl >= tl && strcmp(s + sl - tl, tail) == 0;
+}
+
+static void pyx_hook(const char *type_qn, const char *member, const char *after,
+                     const char *owner_qn, bool proven) {
+    if (!member || !pyx_ends_with(type_qn, ".IsEmpty")) {
+        return;
+    }
+    if (strcmp(member, "root_m") == 0 && !after && pyx_ends_with(owner_qn, ".MixinRoot")) {
+        atomic_fetch_add(proven ? &pyx_root_proven : &pyx_root_possible, 1);
+    } else if (strcmp(member, "as_sql") == 0 && after &&
+               pyx_ends_with(owner_qn, ".GeoFuncMixin")) {
+        atomic_fetch_add(proven ? &pyx_super_proven : &pyx_super_possible, 1);
+    } else if (strcmp(member, "lookup_name") == 0) {
+        atomic_fetch_add(&pyx_lookup_hits, 1);
+    }
+}
+
+static int pyx_run(int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_baseext_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "roots.py", pyx_roots_py);
+    write_temp_file(tmp, "functions.py", pyx_functions_py);
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.py", i);
+        snprintf(body, sizeof(body), "def filler%d():\n    return %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    atomic_store(&pyx_root_proven, 0);
+    atomic_store(&pyx_root_possible, 0);
+    atomic_store(&pyx_super_proven, 0);
+    atomic_store(&pyx_super_possible, 0);
+    atomic_store(&pyx_lookup_hits, 0);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/baseext.db", tmp);
+    char project[256] = "";
+    atomic_store(&cbm_py_walk_hit_hook, pyx_hook);
+    int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
+    atomic_store(&cbm_py_walk_hit_hook, (cbm_py_walk_hit_hook_fn)NULL);
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    bool super_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.as_sqlite",
+                                         "functions.GeoFuncMixin.as_sql", "CALLS",
+                                         "\"strategy\":\"lsp_super\"");
+    bool root_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.rooted",
+                                        "roots.MixinRoot.root_m", "CALLS", "\"strategy\":\"lsp_");
+    bool later_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.name",
+                                         "functions.Transform.lookup_name", "CALLS",
+                                         "\"strategy\":\"lsp_");
+    if (s) {
+        cbm_store_close(s);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(super_edge);
+    ASSERT_GT(atomic_load(&pyx_super_proven), 0); /* the first base's own member: proven */
+    ASSERT_EQ(atomic_load(&pyx_super_possible), 0);
+    ASSERT_TRUE(root_edge); /* drawn, as Python draws a possible hit */
+    ASSERT_GT(atomic_load(&pyx_root_possible), 0); /* behind the unknown base: possible */
+    ASSERT_EQ(atomic_load(&pyx_root_proven), 0);
+    ASSERT_FALSE(later_edge); /* the base is not the module's later class */
+    ASSERT_EQ(atomic_load(&pyx_lookup_hits), 0);
+    PASS();
+}
+
+TEST(pipeline_python_base_import_not_in_index) {
+    return pyx_run(0);
+}
+
+TEST(pipeline_python_base_import_not_in_index_parallel) {
+    return pyx_run(52);
+}
+
+/* The stated limit, named: an ordered `from lib import Transform`, then a
+ * `try:` that rebinds Transform, then the class statement (and the module's
+ * own later Transform, so the rule decides). The namespace facts record the
+ * `try` as one COMPOUND fact without the names it binds, and a compound
+ * statement is no rebinding the rule can see: the base is read as the ordered
+ * import, lib.Transform, and self.lookup_name() is drawn to
+ * lib.Transform.lookup_name. CPython 3.12 DISAGREES: with
+ * fastlib importable, IsEmpty.__mro__ holds fastlib.Transform and the call
+ * reaches fastlib.Transform.lookup_name. This asserts the known wrong answer;
+ * the exact rule (the facts carry the names a COMPOUND or UNSUPPORTED
+ * statement may bind) takes the base's identity away here and must change
+ * this expectation. */
+static const char pyt_lib_py[] = "class Transform:\n"
+                                 "    def lookup_name(self):\n"
+                                 "        return 1\n";
+static const char pyt_fastlib_py[] = "class Transform:\n"
+                                     "    def lookup_name(self):\n"
+                                     "        return 'fast'\n";
+static const char pyt_functions_py[] = "from lib import Transform\n"
+                                       "\n"
+                                       "try:\n"
+                                       "    import fastlib\n"
+                                       "    Transform = fastlib.Transform\n"
+                                       "except ImportError:\n"
+                                       "    pass\n"
+                                       "\n"
+                                       "\n"
+                                       "class GeoFuncMixin:\n"
+                                       "    def as_sql(self):\n"
+                                       "        return 2\n"
+                                       "\n"
+                                       "\n"
+                                       "class IsEmpty(GeoFuncMixin, Transform):\n"
+                                       "    def as_sqlite(self):\n"
+                                       "        return super().as_sql()\n"
+                                       "\n"
+                                       "    def name(self):\n"
+                                       "        return self.lookup_name()\n"
+                                       "\n"
+                                       "\n"
+                                       "class Transform(GeoFuncMixin):\n"
+                                       "    def lookup_name(self):\n"
+                                       "        return 3\n";
+
+static int pyt_run(int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_basetry_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "lib.py", pyt_lib_py);
+    write_temp_file(tmp, "fastlib.py", pyt_fastlib_py);
+    write_temp_file(tmp, "functions.py", pyt_functions_py);
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.py", i);
+        snprintf(body, sizeof(body), "def filler%d():\n    return %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/basetry.db", tmp);
+    char project[256] = "";
+    int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    bool super_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.as_sqlite",
+                                         "functions.GeoFuncMixin.as_sql", "CALLS",
+                                         "\"strategy\":\"lsp_super\"");
+    bool lib_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.name",
+                                       "lib.Transform.lookup_name", "CALLS", "\"strategy\":\"lsp_");
+    bool fast_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.name",
+                                        "fastlib.Transform.lookup_name", "CALLS",
+                                        "\"strategy\":\"lsp_");
+    bool later_edge = s && pyn_edge_with(s, project, "functions.IsEmpty.name",
+                                         "functions.Transform.lookup_name", "CALLS",
+                                         "\"strategy\":\"lsp_");
+    if (s) {
+        cbm_store_close(s);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(super_edge);
+    ASSERT_TRUE(lib_edge);    /* the KNOWN WRONG answer of the limit (CPython: fastlib's) */
+    ASSERT_FALSE(fast_edge);  /* what CPython runs; the exact rule makes the base unknown */
+    ASSERT_FALSE(later_edge); /* never the module's later class */
+    PASS();
+}
+
+/* Both routes by construction: typing's Generic[T] before a later
+ * generic base gives no base (CPython 3.12.15: Typed's MRO
+ * is Typed, Visitor, Generic, object). Python's base filter sits at the C3
+ * input of the shared walk, which both registries use. Visitor lives in
+ * another file: the per-file registry does not hold it (no mark, Generic stays,
+ * nothing found there), the cross-file registry does and decides. Without the
+ * filter the list [Generic, Visitor] has no C3 order and the engine is
+ * silent. */
+static const char pyg_visitor_py[] = "from typing import Generic, TypeVar\n"
+                                     "\n"
+                                     "T = TypeVar('T')\n"
+                                     "\n"
+                                     "\n"
+                                     "class Visitor(Generic[T]):\n"
+                                     "    def visit(self):\n"
+                                     "        return 1\n";
+static const char pyg_typed_py[] = "from typing import Generic, TypeVar\n"
+                                   "from visitor import Visitor\n"
+                                   "\n"
+                                   "T = TypeVar('T')\n"
+                                   "\n"
+                                   "\n"
+                                   "class Typed(Generic[T], Visitor[T]):\n"
+                                   "    def go(self):\n"
+                                   "        return self.visit()\n"
+                                   "\n"
+                                   "\n"
+                                   "def run(t: Typed):\n"
+                                   "    return t.visit()\n";
+
+static int pyg_run(int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_typing_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "visitor.py", pyg_visitor_py);
+    write_temp_file(tmp, "typed.py", pyg_typed_py);
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.py", i);
+        snprintf(body, sizeof(body), "def filler%d():\n    return %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/typing.db", tmp);
+    char project[256] = "";
+    int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    bool method_edge = s && pyn_edge_with(s, project, "typed.Typed.go", "visitor.Visitor.visit",
+                                          "CALLS", "\"strategy\":\"lsp_");
+    bool call_edge = s && pyn_edge_with(s, project, "typed.run", "visitor.Visitor.visit", "CALLS",
+                                        "\"strategy\":\"lsp_");
+    if (s) {
+        cbm_store_close(s);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(method_edge);
+    ASSERT_TRUE(call_edge);
+    PASS();
+}
+
+TEST(pipeline_python_typing_generic_before_generic_base) {
+    return pyg_run(0);
+}
+
+TEST(pipeline_python_typing_generic_before_generic_base_parallel) {
+    return pyg_run(52);
+}
+
+/* Both routes: a project class named Generic in another
+ * file. CPython 3.12.15: Typed.__mro__ = Typed,
+ * a.Generic, Visitor, Generic, object; self.visit() runs a.Generic.visit. The
+ * cross-file registry holds a.Generic and answers it (only as possible: behind
+ * typing's Generic, which the walk does not hold, no input order places
+ * a.Generic first); the per-file registry does not hold a.Generic, keeps it as
+ * an unknown first base (it is bound to module a, no typing name) and answers
+ * Visitor.visit only as possible. No route may prove Visitor.visit
+ * (cbm_py_walk_hit_hook reads proven / possible); with typing decided by the
+ * last segment, the per-file route dropped a's Generic and proved it. */
+static const char pyr_a_py[] = "class Generic:\n"
+                               "    def visit(self):\n"
+                               "        return 'a'\n";
+static const char pyr_b_py[] = "from typing import TypeVar\n"
+                               "import typing\n"
+                               "from a import Generic\n"
+                               "\n"
+                               "T = TypeVar('T')\n"
+                               "\n"
+                               "\n"
+                               "class Visitor(typing.Generic[T]):\n"
+                               "    def visit(self):\n"
+                               "        return 'v'\n"
+                               "\n"
+                               "\n"
+                               "class Typed(Generic, Visitor[T]):\n"
+                               "    def go(self):\n"
+                               "        return self.visit()\n";
+
+static _Atomic int pyr_proven_visitor;
+static _Atomic int pyr_any_a;
+
+static void pyr_hook(const char *type_qn, const char *member, const char *after,
+                     const char *owner_qn, bool proven) {
+    (void)after;
+    if (!member || strcmp(member, "visit") != 0 || !pyx_ends_with(type_qn, ".Typed")) {
+        return;
+    }
+    if (proven && pyx_ends_with(owner_qn, "b.Visitor")) {
+        atomic_fetch_add(&pyr_proven_visitor, 1);
+    } else if (pyx_ends_with(owner_qn, "a.Generic")) {
+        atomic_fetch_add(&pyr_any_a, 1);
+    }
+}
+
+static int pyr_run(int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_typing_r1_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "a.py", pyr_a_py);
+    write_temp_file(tmp, "b.py", pyr_b_py);
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.py", i);
+        snprintf(body, sizeof(body), "def filler%d():\n    return %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    atomic_store(&pyr_proven_visitor, 0);
+    atomic_store(&pyr_any_a, 0);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/typing_r1.db", tmp);
+    char project[256] = "";
+    atomic_store(&cbm_py_walk_hit_hook, pyr_hook);
+    int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
+    atomic_store(&cbm_py_walk_hit_hook, (cbm_py_walk_hit_hook_fn)NULL);
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    /* The two routes answer differently (cross: a.Generic.visit proven; per
+     * file: Visitor.visit, only possible), so the pipeline's disagreement rule
+     * ends the engine lookup and the name chain draws the edge, as on the base
+     * branch: the graph reaches a.Generic.visit and holds no engine edge to
+     * Visitor.visit. */
+    bool a_edge = s && pyn_edge(s, project, "b.Typed.go", "a.Generic.visit", "CALLS");
+    bool visitor_edge = s && pyn_edge_with(s, project, "b.Typed.go", "b.Visitor.visit", "CALLS",
+                                           "\"strategy\":\"lsp_");
+    if (s) {
+        cbm_store_close(s);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(a_edge);
+    ASSERT_FALSE(visitor_edge);
+    ASSERT_GT(atomic_load(&pyr_any_a), 0);          /* the cross-file route answers a's member */
+    ASSERT_EQ(atomic_load(&pyr_proven_visitor), 0); /* no route proves Visitor.visit */
+    PASS();
+}
+
+TEST(pipeline_python_typing_other_files_class_named_generic) {
+    return pyr_run(0);
+}
+
+TEST(pipeline_python_typing_other_files_class_named_generic_parallel) {
+    return pyr_run(52);
+}
+
+TEST(pipeline_python_base_rebound_in_try_is_a_stated_limit) {
+    return pyt_run(0);
+}
+
+TEST(pipeline_python_base_rebound_in_try_is_a_stated_limit_parallel) {
+    return pyt_run(52);
 }
 
 /* ── attribute lookup follows the C3 method resolution order ─────── */
@@ -26959,6 +29619,135 @@ TEST(pipeline_nextjs_incremental_lifecycle_issue759) {
                   "app/api/products/[id]/route.ts nextjs.app.api.products.[id].route.PATCH");
     ASSERT_EQ(deleted.rc, 0);
     ASSERT_STR_EQ(deleted.tuples, health);
+    PASS();
+}
+
+/* The IMPORTS edges of the fixture's files, one line each, sorted. */
+static char *java_on_demand_imports(const char *db_path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    char *out = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db,
+                           "SELECT group_concat(x, char(10)) FROM (SELECT s.qualified_name || ' -> ' "
+                           "|| t.qualified_name || ' ' || e.properties AS x FROM edges e JOIN nodes s "
+                           "ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id WHERE e.type = "
+                           "'IMPORTS' ORDER BY x)",
+                           -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *text = sqlite3_column_text(st, 0);
+        out = strdup(text ? (const char *)text : "");
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return out;
+}
+
+/* The semantic index version from which a Java on-demand import is stored as
+ * an open import: set with the change's number. */
+enum { JAVA_ON_DEMAND_SEMANTIC_VERSION = 22 };
+
+/* An index the version before JAVA_ON_DEMAND_SEMANTIC_VERSION wrote holds one
+ * IMPORTS edge per on-demand import of a file, its local_name the last segment
+ * of the package or type; now a file's on-demand imports with one target are
+ * one edge, local_name "*". U.java's `import p.*;`, `import static p.A.*;` and
+ * `import static p.B.*;` all resolve to one file of package p: three edges
+ * before ("p", "A", "B"), one now. The published index is put back to what
+ * the version before wrote (its stamp and those three edges); with nothing in
+ * the tree changed the next index rebuilds in full, its IMPORTS edges are a
+ * fresh index's, and the one after it is a no-op. */
+TEST(pipeline_java_on_demand_imports_semantic_upgrade) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_jodup_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "src/main/java/p/A.java",
+                    "package p;\n\npublic class A {\n    public static int one() { return 1; }\n}\n");
+    write_temp_file(tmp, "src/main/java/p/B.java",
+                    "package p;\n\npublic class B {\n    public static int two() { return 2; }\n}\n");
+    write_temp_file(tmp, "src/main/java/u/U.java",
+                    "package u;\n\nimport p.*;\nimport static p.A.*;\nimport static p.B.*;\n\n"
+                    "public class U {\n    int f() { return one() + two(); }\n}\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/jodup.db", tmp);
+    static const char open_imports[] =
+        "SELECT COUNT(*) FROM edges WHERE type='IMPORTS' AND "
+        "json_extract(properties,'$.local_name')='*'";
+    static const char all_imports[] = "SELECT COUNT(*) FROM edges WHERE type='IMPORTS'";
+
+    int rc_full = k8s_inc_index(tmp, db_path);
+    char *fresh = java_on_demand_imports(db_path);
+    int open_full = k8s_inc_count(db_path, open_imports);
+    int imports_full = k8s_inc_count(db_path, all_imports);
+
+    /* Put the published index back to what the version before wrote. */
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_row_t *coverage_rows = NULL;
+    int coverage_count = 0;
+    ASSERT_EQ(cbm_store_coverage_get(store, "k8sinc", &coverage_rows, &coverage_count),
+              CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &meta), CBM_STORE_OK);
+    cbm_coverage_meta_t old_meta = meta;
+    old_meta.coverage_version = JAVA_ON_DEMAND_SEMANTIC_VERSION - 1;
+    ASSERT_EQ(
+        cbm_store_coverage_replace_ex(store, "k8sinc", coverage_rows, coverage_count, &old_meta),
+        CBM_STORE_OK);
+    cbm_store_free_coverage(coverage_rows, coverage_count);
+    cbm_store_coverage_meta_clear(&meta);
+    ASSERT_EQ(cbm_store_exec(store,
+                             "INSERT INTO edges (project, source_id, target_id, type, properties) "
+                             "SELECT e.project, e.source_id, e.target_id, e.type, "
+                             "json_object('local_name', v.name) FROM edges e, (SELECT 'p' AS name "
+                             "UNION ALL SELECT 'A' UNION ALL SELECT 'B') v WHERE e.type='IMPORTS' "
+                             "AND json_extract(e.properties,'$.local_name')='*';"
+                             "DELETE FROM edges WHERE type='IMPORTS' AND "
+                             "json_extract(properties,'$.local_name')='*';"),
+              CBM_STORE_OK);
+    cbm_store_close(store);
+    int imports_old = k8s_inc_count(db_path, all_imports);
+    int open_old = k8s_inc_count(db_path, open_imports);
+
+    /* Nothing in the tree changed: only the version says the index is stale. */
+    int rc_upgrade = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t upgrade_route = cbm_pipeline_incremental_test_last_route();
+    char *upgraded = java_on_demand_imports(db_path);
+    store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_meta_t new_meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &new_meta), CBM_STORE_OK);
+    int stored_version = new_meta.coverage_version;
+    cbm_store_coverage_meta_clear(&new_meta);
+    cbm_store_close(store);
+    int rc_again = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t again_route = cbm_pipeline_incremental_test_last_route();
+    char *again = java_on_demand_imports(db_path);
+    th_rmtree(tmp);
+
+    bool same_upgrade = fresh && upgraded && strcmp(fresh, upgraded) == 0;
+    bool same_again = fresh && again && strcmp(fresh, again) == 0;
+    if (!same_upgrade) {
+        printf("\n  fresh:\n%s\n  after the upgrade:\n%s\n", fresh ? fresh : "(none)",
+               upgraded ? upgraded : "(none)");
+    }
+    free(fresh);
+    free(upgraded);
+    free(again);
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_EQ(open_full, 1);
+    ASSERT_EQ(imports_full, 1);
+    ASSERT_EQ(imports_old, 3);
+    ASSERT_EQ(open_old, 0);
+    ASSERT_EQ(rc_upgrade, 0);
+    ASSERT_EQ(upgrade_route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_TRUE(same_upgrade);
+    ASSERT_EQ(stored_version, CBM_SEMANTIC_INDEX_VERSION);
+    ASSERT_EQ(rc_again, 0);
+    ASSERT_EQ(again_route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_TRUE(same_again);
+    ASSERT_GTE(CBM_SEMANTIC_INDEX_VERSION, JAVA_ON_DEMAND_SEMANTIC_VERSION);
     PASS();
 }
 
@@ -33681,7 +36470,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":6,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":8,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -33812,24 +36601,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":6,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":6,\"v\":6,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":8,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":8,\"v\":8,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -33849,7 +36638,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":6,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":8,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -33877,7 +36666,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":6,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":8,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -33967,10 +36756,10 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
         ASSERT_TRUE(row_a->surface_sha && row_a->surface_sha[0]);
         if (round == 0) {
             snprintf(sha_baseline, sizeof(sha_baseline), "%s", row_a->surface_sha);
-            /* The row is the versioned codec envelope (codec version 6) with
+            /* The row is the versioned codec envelope (codec version 8) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":6") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":8") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -38323,6 +41112,12 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_jvm_tail_lookup_work_grows_linearly);
     RUN_TEST(pipeline_needs_engine_lookup_work_grows_linearly);
     RUN_TEST(pipeline_kotlin_operator_lookup_work_grows_linearly);
+}
+
+/* Second half of SUITE(pipeline), split at the ~50%-runtime boundary so both
+ * halves execute concurrently across CI shards without
+ * leaving a single long-tail pipeline process on Windows/MSan/TSan. */
+SUITE(pipeline_d) {
     RUN_TEST(pipeline_lsp_index_find_agrees_with_the_matcher);
     RUN_TEST(pipeline_lsp_index_built_without_tail_asks_the_matcher);
     RUN_TEST(pipeline_lsp_index_own_caller_disagreement_ends_the_lookup);
@@ -38378,6 +41173,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_go_rw_usage_never_cross_into_c_parallel);
     RUN_TEST(pipeline_rust_call_never_binds_another_language);
     RUN_TEST(pipeline_rust_call_never_binds_another_language_parallel);
+    RUN_TEST(pipeline_rust_turbofish_call_extraction);
     RUN_TEST(pipeline_rust_grouped_import_resolves_assoc_call_issue2922);
     RUN_TEST(pipeline_rust_assoc_call_never_binds_free_namesake);
     RUN_TEST(pipeline_rust_assoc_call_never_binds_free_namesake_parallel);
@@ -38410,6 +41206,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_scala_import_alias_parallel_resolves_exact_method);
     RUN_TEST(pipeline_scala_wildcard_import_binds_no_operator_call);
     RUN_TEST(pipeline_external_import_shadow_not_bound_to_local_homonym_issue1355);
+    RUN_TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_workspace_sibling_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_declared_package_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_route_registration_issue1355);
@@ -38425,6 +41222,16 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_arg_url_rejects_document_file_paths);
     RUN_TEST(pipeline_native_fetch_classified_as_http_calls);
     RUN_TEST(pipeline_native_fetch_template_base_url_makes_route);
+}
+
+/* The pipeline suite runs as two suites so each fits the parallel runner's
+ * 900 s per-suite ceiling (scripts/run-tests-parallel.sh). Whole, it needs
+ * about 1100 s on the windows-11-arm trap-UBSan leg, where the watchdog killed
+ * it after 345 and then 371 of its 561 tests, and 707-763 s on the Windows
+ * x64 legs. The cut sits at half the suite's measured run time; the tests,
+ * their order and their assertions are unchanged. */
+SUITE(pipeline_b) {
+    /* Calls pass (continued) */
     RUN_TEST(pipeline_swift_nested_url_makes_route_issue1892);
     RUN_TEST(pipeline_swift_http_call_makes_route_issue1892);
     RUN_TEST(pipeline_swift_overloads_keep_argument_labels_issue2061);
@@ -38449,6 +41256,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_swift_incompatible_overload_parallel_fallback_issue2061);
     RUN_TEST(pipeline_swift_incremental_restores_default_signature_issue2061);
     RUN_TEST(pipeline_route_prefix_bridge_is_order_free_and_root_bridges_nothing);
+    RUN_TEST(pipeline_proto_http_route_handles_issue3118);
     RUN_TEST(pipeline_go_servemux_method_patterns_issue2537);
     RUN_TEST(pipeline_native_fetch_parallel_classified_as_http_calls);
     RUN_TEST(pipeline_local_fetch_shadow_not_classified_as_http);
@@ -38457,16 +41265,24 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_angular_http_client_typed_parallel);
     RUN_TEST(pipeline_angular_http_client_typed_sequential);
     RUN_TEST(pipeline_arg_url_wrapper_call_typed_with_verb_issue2768);
+    RUN_TEST(pipeline_rust_url_helper_mints_http_call_issue3115);
+    RUN_TEST(pipeline_rust_url_helper_no_fabrication_issue3115);
+    RUN_TEST(pipeline_rust_http_client_not_route_sequential_issue3114);
+    RUN_TEST(pipeline_rust_http_client_not_route_parallel_issue3114);
+    RUN_TEST(pipeline_rust_struct_field_uses_seed_only_issue3114);
     RUN_TEST(pipeline_url_constant_folding_http_calls_issue706_1147);
     RUN_TEST(pipeline_folded_topics_preserve_identity_sequential_parallel);
     RUN_TEST(pipeline_relative_folded_wrapper_url_candidates);
     RUN_TEST(pipeline_external_import_binding_controls_sequential_parallel);
+    RUN_TEST(pipeline_go_nethttp_client_calls_sequential_issue2538);
+    RUN_TEST(pipeline_go_nethttp_client_calls_parallel_issue2538);
     /* Git history pass */
     RUN_TEST(githistory_is_trackable);
     RUN_TEST(githistory_compute_coupling);
     RUN_TEST(githistory_coupling_carries_last_co_change);
     RUN_TEST(githistory_skip_large_commits);
     RUN_TEST(githistory_limits_to_max);
+    RUN_TEST(githistory_apply_keeps_file_props);
     /* Test detection */
     RUN_TEST(testdetect_is_test_file);
     RUN_TEST(testdetect_is_test_function);
@@ -38488,6 +41304,7 @@ SUITE(pipeline) {
     RUN_TEST(usages_creates_edges);
     RUN_TEST(usages_no_duplicate_calls);
     RUN_TEST(calls_edge_carries_call_site_line);
+    RUN_TEST(calls_edge_line_is_first_call_site);
     RUN_TEST(usages_kotlin_creates_edges);
     RUN_TEST(usages_kotlin_no_duplicate_calls);
     /* Language integration tests */
@@ -38518,6 +41335,41 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_local_def_shadows_module_def_parallel_issue1548);
     RUN_TEST(pipeline_python_super_follows_c3_mro);
     RUN_TEST(pipeline_python_super_follows_c3_mro_parallel);
+    RUN_TEST(pipeline_python_base_reads_binding_at_class_statement);
+    RUN_TEST(pipeline_python_base_reads_binding_at_class_statement_parallel);
+    RUN_TEST(pipeline_python_base_binding_incremental_add_later_class);
+    RUN_TEST(pipeline_python_base_binding_incremental_remove_later_class);
+    RUN_TEST(pipeline_python_base_unplaced_class_statement);
+    RUN_TEST(pipeline_python_base_unplaced_class_statement_parallel);
+    RUN_TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit);
+    RUN_TEST(pipeline_python_base_rebound_in_compound_class_is_a_stated_limit_parallel);
+    RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing);
+    RUN_TEST(pipeline_python_base_type_checking_import_binds_nothing_parallel);
+}
+
+/* Third slice of the pipeline suite, split at the ~50%-runtime boundary of
+ * pipeline_b so each slice stays well under ~200s on Windows ASan shards. */
+SUITE(pipeline_c) {
+    RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position);
+    RUN_TEST(pipeline_python_base_type_checking_reimport_is_matched_by_position_parallel);
+    RUN_TEST(pipeline_python_base_type_checking_import_dropped_from_the_list);
+    RUN_TEST(pipeline_python_base_type_checking_import_dropped_from_the_list_parallel);
+    RUN_TEST(pipeline_python_base_rejected_import_statement);
+    RUN_TEST(pipeline_python_base_rejected_import_statement_parallel);
+    RUN_TEST(pipeline_python_base_builtin_name_before_its_binding);
+    RUN_TEST(pipeline_python_base_builtin_name_before_its_binding_parallel);
+    RUN_TEST(pipeline_python_class_under_base_without_order_answers_nothing);
+    RUN_TEST(pipeline_python_class_under_base_without_order_answers_nothing_parallel);
+    RUN_TEST(pipeline_python_annotated_fields_base_work_is_linear);
+    RUN_TEST(pipeline_python_old_codec_surface_not_reused);
+    RUN_TEST(pipeline_python_base_import_not_in_index);
+    RUN_TEST(pipeline_python_base_import_not_in_index_parallel);
+    RUN_TEST(pipeline_python_base_rebound_in_try_is_a_stated_limit);
+    RUN_TEST(pipeline_python_base_rebound_in_try_is_a_stated_limit_parallel);
+    RUN_TEST(pipeline_python_typing_generic_before_generic_base);
+    RUN_TEST(pipeline_python_typing_generic_before_generic_base_parallel);
+    RUN_TEST(pipeline_python_typing_other_files_class_named_generic);
+    RUN_TEST(pipeline_python_typing_other_files_class_named_generic_parallel);
     RUN_TEST(pipeline_python_attribute_follows_c3_mro);
     RUN_TEST(pipeline_python_attribute_follows_c3_mro_parallel);
     RUN_TEST(pipeline_python_init_function_shares_submodule_qn_issue1548);
@@ -38543,6 +41395,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_kotlin_project);
     RUN_TEST(pipeline_lua_anonymous_functions);
     RUN_TEST(pipeline_csharp_modern);
+    RUN_TEST(pipeline_base_with_constructor_inherits_sequential_issue2874);
+    RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
     RUN_TEST(pipeline_csharp_local_function_calls_keep_enclosing_method_issue2964);
     RUN_TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964);
     RUN_TEST(pipeline_csharp_extension_member_calls_keep_method_issue2964);
@@ -38776,12 +41630,15 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_gtest_view_guard_helper_on_test_line);
     RUN_TEST(pipeline_cpp_gtest_view_guard_shared_line_macro_head);
     RUN_TEST(pipeline_calls_args_overlong_argument_stops_cleanly);
+    /* The base-binding front against a full index, on its own inputs. */
+    RUN_TEST(pipeline_python_base_front_never_disagrees);
 }
 
 /* Focused semantic-manifest and publication contracts. Kept separate from the
  * broad pipeline suite so RED/GREEN iterations exercise only this boundary;
  * the default all-suite run still executes it. */
 SUITE(pipeline_semantic_manifest_repro) {
+    RUN_TEST(pipeline_java_on_demand_imports_semantic_upgrade);
     RUN_TEST(incremental_downgrade_preserves_scope_and_artifact_across_change_noop_delete);
     RUN_TEST(pipeline_incremental_repoints_call_reference_without_stale_edge);
     RUN_TEST(pipeline_staged_publish_commits_below_full_sync_issue1419);
@@ -38854,6 +41711,11 @@ SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(helm_parse_error_spoils);
     RUN_TEST(helm_captures_after_a_huge_capture);
     RUN_TEST(helm_includes_of_one_name_in_a_loop);
+}
+
+/* Second half of pipeline_semantic_manifest_repro, split for parallel
+ * scheduling parity across CI shards. */
+SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(incremental_compose_dotenv_change_rebuilds);
     RUN_TEST(incremental_dockerfile_edit_keeps_docker_build_edges);
     RUN_TEST(incremental_second_build_declarer_keeps_the_edge);
@@ -38890,6 +41752,8 @@ SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(pipeline_exact_inputs_migrate_coverage_metadata_and_index_mode);
     RUN_TEST(pipeline_semantic_version_8_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_10_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_23_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_23_dart_index_is_rebuilt_once);
     RUN_TEST(pipeline_capture_failure_preserves_general_coverage_and_rebuilds);
     RUN_TEST(pipeline_non_utf8_source_keeps_surfaces_and_unresolved_capture);
     RUN_TEST(pipeline_existing_artifact_refreshes_after_default_forced_full_reindex);

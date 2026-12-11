@@ -225,6 +225,7 @@ static const LanguageCapabilityEntry LANGUAGE_CAPABILITIES[CBM_LANG_COUNT] = {
      * for names, matching extract_usages.c's generic identifier-kind check
      * (no VB-specific case needed there), the same shape as CSHARP above. */
     CALL_WITH_REFERENCE_VOCAB(VISUALBASIC),
+    CALL_WITH_REFERENCE_VOCAB(ST),
 };
 
 #undef CALL_WITH_REFERENCE_VOCAB
@@ -315,7 +316,7 @@ TEST(repro_language_capability_ledger_covers_every_enum) {
         }
     }
 
-    if (counts[CAP_CALL_WITH_REFERENCE_VOCAB] != 89 ||
+    if (counts[CAP_CALL_WITH_REFERENCE_VOCAB] != 90 ||
         counts[CAP_CALL_WITHOUT_REFERENCE_VOCAB] != 27 || counts[CAP_NO_CALL] != 50 ||
         counts[CAP_TRANSFORM_ONLY] != 1 || counts[CAP_UNSUPPORTED] != 1 ||
         counts[CAP_DOCUMENT] != 3) {
@@ -335,8 +336,8 @@ TEST(repro_language_capability_ledger_covers_every_enum) {
 TEST(repro_call_argument_matrices_equal_call_capability_ledger) {
     enum {
         EXPECTED_MATRIX_A_ROWS = 68,
-        EXPECTED_MATRIX_B_ROWS = 50,
-        EXPECTED_CALL_CAPABLE_LANGUAGES = 116,
+        EXPECTED_MATRIX_B_ROWS = 51,
+        EXPECTED_CALL_CAPABLE_LANGUAGES = 117,
         EXPECTED_NON_CALL_LANGUAGES =
             55, /* 50 no-call + transform-only + unsupported + PDF, AsciiDoc, Diagram */
         EXPECTED_NON_CALL_DOMAIN_CONTROLS = 2,

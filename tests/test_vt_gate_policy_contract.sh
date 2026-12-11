@@ -29,8 +29,12 @@ for surface in "$ROOT/README.md" "$ROOT/SECURITY.md" "$ROOT/docs/index.html"; do
 done
 grep -Fq 'Microsoft `!ml` tolerance' "$ROOT/README.md" || \
   fail "README must link the exact documented Microsoft !ml tolerance"
-grep -Fq 'Policy identifier: `cbm-vt-candidate-selection-v1`' "$ROOT/SECURITY.md" || \
+grep -Fq 'Policy identifier: `cbm-vt-candidate-selection-v2`' "$ROOT/SECURITY.md" || \
   fail "SECURITY.md must name the versioned candidate-selection policy"
+grep -Fq 'built in two conventional forms' "$ROOT/SECURITY.md" && \
+  fail "SECURITY.md still describes the two-candidate policy"
+grep -Fq '**isolated**' "$ROOT/SECURITY.md" || \
+  fail "SECURITY.md must define the isolated class the gate enforces"
 
 # Every marker publish-vt-evidence.sh validates must be one the gate actually
 # writes. These drifted silently: the results format went to v2 while the
@@ -308,7 +312,7 @@ alias_output="binaries/objects/probe=$(url_for upload-alias)"
   fail "a content-bound action-output path alias must pass: $(cat "$FIX/last.log")"
 RESULTS="$FIX/work/binaries/vt-results.tsv"
 [ -f "$RESULTS" ] || fail "clean gate did not atomically publish its results manifest"
-grep -q '^# cbm-virustotal-results-v2$' "$RESULTS" || fail "results marker missing"
+grep -q '^# cbm-virustotal-results-v3$' "$RESULTS" || fail "results marker missing"
 grep -q "objects/probe.*$PROBE_SHA.*$PROBE_SIZE.*60" "$RESULTS" || \
   fail "results do not bind path/hash/size/actual engine count"
 grep -Fq 'upload-alias' "$RESULTS" || \
@@ -424,4 +428,168 @@ printf 'tampered\n' > "$FIX/work/binaries/objects/probe"
 [ "$(run_gate "$clean_output")" != "0" ] || fail "tampered staged object must block before polling"
 grep -q 'changed after extraction' "$FIX/last.log" || fail "tamper failure is not diagnosable"
 
-echo 'PASS: VT gate is exact-set and content-bound; tolerates exactly one Microsoft !ml verdict and nothing else; engine count is evidence, not a gate'
+# ── Isolated sibling (policy cbm-vt-candidate-selection-v2) ─────────────────
+# Two targets, three forms each, as the candidate stage scans them. One form
+# flagged by ONE non-Microsoft engine, while that engine judged both sibling
+# forms clean on the same engine version and definitions, is "isolated": it
+# passes the candidate stage, is recorded with the engine's sibling answers,
+# and is never shipped. Every weaker situation still blocks.
+SIB="$FIX/sib"
+mkdir -p "$SIB/binaries/objects" "$SIB/responses"
+python3 - "$SIB" <<'SIBFIX'
+import hashlib, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+rows, assoc, cand = [], [], []
+for target in ("windows-amd64", "linux-amd64"):
+    for variant in ("unstripped", "debug-stripped", "stripped"):
+        name = f"{target}-{variant}"
+        body = f"{name}\n".encode()
+        (root / "binaries/objects" / name).write_bytes(body)
+        sha, size = hashlib.sha256(body).hexdigest(), len(body)
+        rows.append(f"objects/{name}\t{sha}\t{size}\t1\tbinary")
+        assoc.append(f"member\t{target}.zip\t{'c' * 64 if target.startswith('w') else 'd' * 64}\t{variant}\tbinary\t{variant}/codebase-memory-mcp\t\t\tobjects/{name}\t{sha}\t{size}")
+        cand.append("\t".join([target, variant, f"{variant}/codebase-memory-mcp", "e" * 64, sha, sha,
+                               str(size), "pe", "amd64", "native", "copy", "not-applicable",
+                               "strip", "contract", "same-linker-output-v1", f"objects/{name}"]))
+        (root / "sha" / name).parent.mkdir(exist_ok=True)
+        (root / "sha" / name).write_text(f"{sha} {size}")
+(root / "binaries/scan-set.tsv").write_text(
+    "# cbm-release-scan-set-v2\n# scan_objects=6\n# associations=6\n"
+    "scan_path\tsha256\tsize\tassociation_count\tassociation_kinds\n" + "\n".join(rows) + "\n")
+(root / "binaries/associations.tsv").write_text(
+    "# cbm-release-scan-associations-v3\n# archives=2\n# associations=6\n# scan_objects=6\n"
+    "association_type\tarchive\tarchive_sha256\tvariant\tkind\tmember\tasset_path\tmime\tscan_path\tobject_sha256\tsize\n"
+    + "\n".join(assoc) + "\n")
+(root / "binaries/candidates.tsv").write_text(
+    "# cbm-release-candidates-v1\n# targets=2\n# candidates=6\n"
+    "target\tvariant\trelative_path\tsource_sha256\tpre_sign_sha256\tsha256\tsize\tformat\tarchitecture\t"
+    "linkage\ttransform\tsignature\tstrip_tool\tstrip_version\tpair_verification\tscan_path\n"
+    + "\n".join(cand) + "\n")
+SIBFIX
+
+# sib_response <object> <id> <apex-category|absent> [apex-defs] [extra JSON engines] [microsoft-category microsoft-result]
+sib_response() {
+  python3 - "$SIB" "$@" <<'SIBRESP'
+import json, pathlib, sys
+root, name, ident, apex = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+defs = sys.argv[5] if len(sys.argv) > 5 and sys.argv[5] else "20261204"
+extra = json.loads(sys.argv[6]) if len(sys.argv) > 6 and sys.argv[6] else {}
+ms_category = sys.argv[7] if len(sys.argv) > 7 and sys.argv[7] else "undetected"
+ms_result = sys.argv[8] if len(sys.argv) > 8 and sys.argv[8] else None
+sha, size = (root / "sha" / name).read_text().split()
+results = {"Microsoft": {"category": ms_category, "result": ms_result,
+                         "engine_version": "1.26100", "engine_update": "20261205"}}
+if apex != "absent":
+    results["APEX"] = {"category": apex, "result": "Malicious" if apex in ("malicious", "suspicious") else None,
+                       "engine_version": "6.849", "engine_update": defs}
+results.update(extra)
+stats = {k: 0 for k in ("malicious", "suspicious", "undetected", "harmless", "timeout",
+                        "confirmed-timeout", "failure", "type-unsupported")}
+for answer in results.values():
+    stats[answer["category"]] += 1
+stats["undetected"] += 60
+doc = {"meta": {"file_info": {"sha256": sha, "size": int(size)}},
+       "data": {"id": ident, "type": "analysis",
+                "attributes": {"status": "completed", "stats": stats, "results": results}}}
+(root / "responses" / f"{ident}.json").write_text(json.dumps(doc))
+SIBRESP
+}
+
+# scenario <name> <spec...>: spec entries are object:apex-category[:defs[:extra-json[:ms-cat[:ms-result]]]]
+# for the objects that differ from "APEX undetected"; every other object is clean.
+scenario() {
+  local name="$1" output="" object
+  shift
+  rm -f "$SIB"/responses/*.json
+  for object in windows-amd64-unstripped windows-amd64-debug-stripped windows-amd64-stripped \
+                linux-amd64-unstripped linux-amd64-debug-stripped linux-amd64-stripped; do
+    local spec="" entry
+    for entry in "$@"; do
+      [ "${entry%%=*}" = "$object" ] && spec="${entry#*=}"
+    done
+    local apex="undetected" defs="" extra="" ms_cat="" ms_res=""
+    if [ -n "$spec" ]; then
+      IFS='~' read -r apex defs extra ms_cat ms_res <<< "$spec"
+    fi
+    sib_response "$object" "$name-$object" "$apex" "$defs" "$extra" "$ms_cat" "$ms_res"
+    output="${output:+$output,}binaries/objects/$object=$(url_for "$name-$object")"
+  done
+  printf '%s' "$output"
+}
+
+run_sib() { # action-output with-candidates(1|0) -> prints rc
+  rm -f "$SIB/binaries/vt-results.tsv" "$FIX/last.log"
+  local rc=0 sibling=""
+  [ "$2" = 1 ] && sibling=binaries/candidates.tsv
+  (cd "$SIB" &&
+    PATH="$FIX/bin:$PATH" STUB_RESPONSES="$SIB/responses" VT_API_KEY=stub \
+      VT_ANALYSIS="$1" VT_EXPECTED_SCAN_SET=binaries/scan-set.tsv \
+      VT_ASSOCIATIONS=binaries/associations.tsv VT_RESULTS_PATH=binaries/vt-results.tsv \
+      VT_ISOLATED_SIBLING_CANDIDATES="$sibling" \
+      VT_REQUEST_INTERVAL_SECONDS=0 VT_POLL_TIMEOUT_SECONDS=2 VT_CURL_TIMEOUT_SECONDS=1 \
+      MIN_ENGINES=50 bash "$GATE" > "$FIX/last.log" 2>&1) || rc=$?
+  echo "$rc"
+}
+SIB_RESULTS="$SIB/binaries/vt-results.tsv"
+
+# The v0.12.2-rc.1 case: APEX flags the unstripped Windows form only.
+out="$(scenario isolated 'windows-amd64-unstripped=malicious')"
+[ "$(run_sib "$out" 1)" = "0" ] || \
+  fail "one engine flagging one form, with the same engine clean on both siblings, must pass the candidate stage: $(cat "$FIX/last.log")"
+grep -q 'ISOLATED: objects/windows-amd64-unstripped flagged' "$FIX/last.log" || \
+  fail "an isolated candidate must be reported as ISOLATED"
+grep -q 'never shipped: APEX judged every sibling form clean on the same engine and definitions (engine 6.849, defs 20261204): objects/windows-amd64-debug-stripped=undetected, objects/windows-amd64-stripped=undetected' "$FIX/last.log" || \
+  fail "the isolated report must name the engine, its definitions and every sibling's answer"
+grep -Fq $'\tisolated\t' "$SIB_RESULTS" || fail "the isolated classification must be recorded"
+grep -Fq 'APEX|malicious|Malicious|6.849|20261204' "$SIB_RESULTS" || \
+  fail "the evidence must name the detecting engine, label, version and definitions"
+grep -Fq 'APEX|6.849|20261204;objects/windows-amd64-debug-stripped=undetected;objects/windows-amd64-stripped=undetected' "$SIB_RESULTS" || \
+  fail "the evidence must record the engine's answer for every sibling form"
+
+# The same verdict without the candidate manifest (the surface scan) blocks.
+[ "$(run_sib "$out" 0)" != "0" ] || fail "without the candidate manifest a non-Microsoft detection must block"
+grep -q 'BLOCKED: objects/windows-amd64-unstripped flagged' "$FIX/last.log" || \
+  fail "the strict gate must report BLOCKED"
+grep -Fq $'\thard\t' "$SIB_RESULTS" && ! grep -Fq $'\tisolated\t' "$SIB_RESULTS" || \
+  fail "without the candidate manifest the evidence must record the verdict as hard, never isolated"
+
+sib_must_block() { # label diagnostic spec...
+  local label="$1" diagnostic="$2"
+  shift 2
+  out="$(scenario "$label" "$@")"
+  [ "$(run_sib "$out" 1)" != "0" ] || fail "$label must block: $(cat "$FIX/last.log")"
+  grep -Fq "$diagnostic" "$FIX/last.log" || fail "$label must be diagnosable as: $diagnostic"
+  ! grep -q '^ISOLATED:' "$FIX/last.log" || fail "$label must not be reported as isolated"
+}
+sib_must_block sibling-other-defs 'BLOCKED: objects/windows-amd64-unstripped flagged' \
+  'windows-amd64-unstripped=malicious' 'windows-amd64-stripped=undetected~20261203'
+sib_must_block sibling-other-version 'BLOCKED: objects/windows-amd64-unstripped flagged' \
+  'windows-amd64-unstripped=malicious' \
+  'windows-amd64-debug-stripped=undetected~~{"APEX":{"category":"undetected","result":null,"engine_version":"6.850","engine_update":"20261204"}}'
+sib_must_block sibling-engine-absent 'BLOCKED: objects/windows-amd64-unstripped flagged' \
+  'windows-amd64-unstripped=malicious' 'windows-amd64-debug-stripped=absent'
+sib_must_block sibling-engine-timeout 'BLOCKED: objects/windows-amd64-unstripped flagged' \
+  'windows-amd64-unstripped=malicious' 'windows-amd64-stripped=timeout'
+sib_must_block two-forms-flagged 'BLOCKED: objects/windows-amd64-debug-stripped flagged' \
+  'windows-amd64-unstripped=malicious' 'windows-amd64-debug-stripped=malicious'
+sib_must_block suspicious 'BLOCKED: objects/windows-amd64-unstripped flagged' \
+  'windows-amd64-unstripped=suspicious'
+sib_must_block second-engine 'BLOCKED: objects/windows-amd64-unstripped flagged' \
+  'windows-amd64-unstripped=malicious~~{"Kaspersky":{"category":"malicious","result":"Trojan.Generic","engine_version":"22","engine_update":"20261204"}}'
+sib_must_block sibling-microsoft-ml 'BLOCKED: objects/windows-amd64-unstripped flagged' \
+  'windows-amd64-unstripped=malicious' 'windows-amd64-stripped=undetected~~~malicious~Trojan:Script/Wacatac.C!ml'
+sib_must_block microsoft-signature 'BLOCKED: objects/windows-amd64-unstripped flagged' \
+  'windows-amd64-unstripped=undetected~~~malicious~Trojan:Win32/Emotet'
+sib_must_block two-isolated 'the policy allows at most one per release' \
+  'windows-amd64-unstripped=malicious' 'linux-amd64-unstripped=malicious'
+
+# The manifest must describe exactly the scanned bytes.
+cp "$SIB/binaries/candidates.tsv" "$SIB/binaries/candidates.clean.tsv"
+sed -i.bak '$d' "$SIB/binaries/candidates.tsv" && rm -f "$SIB/binaries/candidates.tsv.bak"
+out="$(scenario isolated 'windows-amd64-unstripped=malicious')"
+[ "$(run_sib "$out" 1)" != "0" ] || fail "a candidate manifest missing a scanned object must block"
+grep -Fq 'candidate manifest does not cover every scanned candidate' "$FIX/last.log" || \
+  fail "an incomplete candidate manifest must be diagnosable"
+mv "$SIB/binaries/candidates.clean.tsv" "$SIB/binaries/candidates.tsv"
+
+echo 'PASS: VT gate is exact-set and content-bound; tolerates exactly one Microsoft !ml verdict; at the candidate stage at most one isolated-sibling candidate; engine count is evidence, not a gate'

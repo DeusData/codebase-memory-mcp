@@ -70,17 +70,20 @@ jobs:
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
           msystem: CLANG64
           path-type: inherit
           install: >-
             mingw-w64-clang-x86_64-clang
             mingw-w64-clang-x86_64-zlib
-            mingw-w64-clang-x86_64-python3
+            mingw-w64-clang-x86_64-python
             make
             git
             coreutils
+      - name: Pin the CLANG64 toolchain (LLVM 22.1.8, mingw-w64 r426)
+        shell: msys2 {0}
+        run: scripts/ci/msys2-pin-clang64-toolchain.sh
       - name: Build (production path with explicit test seams)
         shell: msys2 {0}
         run: scripts/build.sh CC=clang CXX=clang++ TEST_SEAMS=1
@@ -100,14 +103,14 @@ jobs:
     continue-on-error: true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: msys2/setup-msys2@ec48f7c5447b3140e2b088413ae3a55687bccb6e # v2
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
           msystem: CLANGARM64
           path-type: inherit
           install: >-
             mingw-w64-clang-aarch64-clang
             mingw-w64-clang-aarch64-zlib
-            mingw-w64-clang-aarch64-python3
+            mingw-w64-clang-aarch64-python
             make
             git
             coreutils

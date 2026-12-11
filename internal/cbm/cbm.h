@@ -216,6 +216,7 @@ typedef enum {
     CBM_LANG_DIAGRAM,     // diagram files (PlantUML, DOT, D2, draw.io, Excalidraw), read
                           // without a grammar (diagram.c)
     CBM_LANG_VISUALBASIC, // VB.NET (.vb — WinForms, class libraries)
+    CBM_LANG_ST,          // IEC 61131-3 Structured Text (.st)
     CBM_LANG_COUNT
 } CBMLanguage;
 
@@ -379,6 +380,11 @@ typedef struct CBMDefTypeFacts {
      * '+' when bases past the extractor's cap were not recorded; NULL = the
      * kinds are unknown. */
     const char *base_kinds;
+    /* PHP: each base_classes entry as the fully qualified name it denotes
+     * where the class is written (`\A\B\C`: the `use` aliases and the
+     * namespace applied, as for mixins), aligned with base_classes; NULL when
+     * the two lists do not line up. base_classes keeps the short name. */
+    const char **base_fqns;
     /* PHP: the traits the body uses, as written (they stay out of
      * base_classes, which makes INHERITS edges), one kind letter each ('t'),
      * and the rules those uses apply to their members (`insteadof` / `as`,
@@ -405,6 +411,10 @@ typedef struct {
 } CBMCallArg;
 
 #define CBM_MAX_CALL_ARGS 8
+/* CBMCall.enclosing_class beside 1 + a definition index (Dart only). */
+#define CBM_CALL_CLASS_UNKNOWN 0
+#define CBM_CALL_CLASS_UNDEFINED 0xFFFE
+#define CBM_CALL_CLASS_NONE 0xFFFF
 /* Swift trailing-closure capture bound (#2061): more than this on one call
  * marks the call truncated and the overload matcher fails closed. */
 #define CBM_MAX_TRAILING_CLOSURES 8
@@ -467,8 +477,15 @@ typedef struct {
                                      // C++ operator). Never fall back to textual resolution.
     bool callee_is_locally_bound;    // bare call foo() whose callee identifier is bound as a
                                      // parameter of an enclosing function, so it cannot be the
-                                     // module-level foo. Python only today. Read by the
-                                     // weak-local-binding guard. Default false.
+                                     // module-level foo. Python, and Dart: there set at the end
+                                     // of the walk when a local binding (a parameter, local,
+                                     // loop, pattern or catch variable, local function) hides
+                                     // the name at the call. JS/TS/TSX/ArkTS: a parameter, or a
+                                     // local whose initializer clearly makes a value (a call,
+                                     // `new`, a literal; never an alias such as `const h = g`),
+                                     // or an array-pattern element. Read by the weak-local-binding
+                                     // guard (Python, JS family) and by the site hook's Dart
+                                     // answers (site_bind.c). Default false.
     bool receiver_is_amd_dependency; // JS/TS member call x.foo() whose receiver root x is a
                                      // parameter the factory of an enclosing AMD
                                      // define([...], fn) / require([...], fn) binds to a
@@ -493,6 +510,29 @@ typedef struct {
      * overload matcher then fails closed rather than guessing a partial set. */
     uint8_t trailing_closure_count;
     bool trailing_closure_truncated;
+    /* Dart only (false for every other language): the record's name is no
+     * callee written bare. Dart records a call for a selector that follows an
+     * identifier, and the call is bare only when that selector is the
+     * argument part (`helper()`, `helper<T>()`); after any other selector
+     * (`file.value`, `x[0]`, `x!`) the record names the receiver. A `new`
+     * expression, a call under a parse error and an identifier under a dot
+     * shorthand are no bare call either. Read by the site hook's Dart answers
+     * (site_bind.c). */
+    bool callee_not_bare;
+    /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
+     * class-like declaration around a call inside one of its members' bodies,
+     * whatever node the call is later sourced to (a method, a local function
+     * in it, a constructor's body): 1 + the index of its definition in this
+     * file's defs, or CBM_CALL_CLASS_UNDEFINED inside one that has no
+     * definition (an unnamed extension, an extension type).
+     * CBM_CALL_CLASS_NONE outside any class-like declaration.
+     * CBM_CALL_CLASS_UNKNOWN means no fact, never "no class", and covers two
+     * cases: no fact was recorded (another language, a failed lookup), or one
+     * was withheld, for a call in class-level code (a field initialiser, a
+     * constructor's initialiser list or redirection, a parameter's default),
+     * where the walk does not model what a name binds. Read by the site
+     * hook's Dart answers (site_bind.c). */
+    uint16_t enclosing_class;
     const char **trailing_closure_labels;
 } CBMCall;
 
@@ -539,7 +579,12 @@ static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
  * The version travels in the lsp_surface "py" payload, and a stored payload of
  * another version does not decode: an incremental run then re-extracts in full,
  * so stored facts of an older extraction never mix with fresh ones.
- * 2: string-literal statements are no effect; `from __future__` imports bind. */
+ * 2: string-literal statements are no effect; `from __future__` imports bind.
+ * The reason CBM_PY_NS_REASON_IMPORT came without a new number: the facts are
+ * read only inside the lsp_surface envelope, whose version is checked first,
+ * and the same change moved that envelope to version 7, so no surface written
+ * without that reason is ever read. A change to the facts that does not move
+ * the envelope must move this number. */
 #define CBM_PY_NAMESPACE_FACTS_VERSION 2u
 
 typedef enum {
@@ -585,7 +630,11 @@ typedef enum {
     CBM_PY_NS_REASON_COMPOUND = 4,
     CBM_PY_NS_REASON_EFFECT = 5,
     CBM_PY_NS_REASON_UNSUPPORTED = 6,
-    CBM_PY_NS_REASON_PARSE = 7
+    CBM_PY_NS_REASON_PARSE = 7,
+    /* An import statement the facts reject (a non-ASCII identifier in it, or
+     * whitespace inside a dotted or relative path): an UNKNOWN like any other
+     * unsupported statement, whose import list entries have no import fact. */
+    CBM_PY_NS_REASON_IMPORT = 8
 } CBMPyNamespaceUnknownReason;
 enum { CBM_PY_NS_IMPORT_BINDS_ROOT = 1u << 0 };
 
@@ -1092,6 +1141,13 @@ typedef struct CBMFileResult {
      * `parse_partial` instead. That mismatch is historical, not deliberate —
      * do not copy it. */
     bool parse_unusable;
+    /* The syntax tree holds an ERROR or MISSING node anywhere, as parsed,
+     * before any error region is counted as recovered. Narrower flags:
+     * has_error says the extraction failed (no tree, a timeout), and
+     * parse_incomplete keeps only the regions left once the recovered ones
+     * are subtracted, so a tree with an error can leave both false. Read by
+     * the site hook's Dart call answers only. */
+    bool tree_has_error;
     const char *error_ranges;
     int error_region_count;
     bool is_test_file;
@@ -1636,6 +1692,12 @@ bool cbm_py_namespace_facts_copy(CBMArena *arena, const CBMPyNamespaceFacts *sou
 #ifdef CBM_ENABLE_TEST_SEAMS
 void cbm_py_namespace_test_capture_fail_after(int successful_allocations);
 void cbm_py_namespace_test_copy_fail_after(int successful_allocations);
+/* Lexical tracking failures, on this thread: the next `successful_...`
+ * growths of a Dart walk's kept call sites, or re-entries of an existing
+ * lexical scope (a body taking its signature's scope), succeed and every one
+ * after them fails, until reset with -1 (the default: none fails). */
+void cbm_dart_test_call_site_fail_after(int successful_allocations);
+void cbm_extract_test_scope_reentry_fail_after(int successful_pushes);
 /* Work of building Go structs' embedded-type texts (field-list entries
  * visited plus spelling bytes): the growth test counts it at three sizes. */
 uint64_t cbm_extract_test_go_embedded_work(void);
@@ -1736,13 +1798,32 @@ const char *cbm_route_canon_path(const char *in, char *out, size_t out_sz);
 // Single-pass unified extraction (replaces the 7 calls above except defs+imports).
 void cbm_extract_unified(CBMExtractCtx *ctx);
 
-/* Scope facts (extract_scope.c): result->scope for a language with a scope
- * row, after its definitions and imports; nothing for any other language. */
-void cbm_extract_scope(CBMExtractCtx *ctx);
 /* True for a language with a scope row. */
 bool cbm_extract_scope_has_row(CBMLanguage lang);
 /* Nodes visited and index probes of every scope walk so far (growth tests). */
 uint64_t cbm_extract_scope_nodes_visited(void);
+
+/* Scope facts (extract_scope.c): result->scope for a language with a scope
+ * row, nothing for any other language. The scope walk of one file runs in
+ * steps, so that another walk's cursor can carry it (cbm.c: the unified
+ * walk's). Begin after the file's definitions and imports, which it reads
+ * then: NULL for a language without a row, and when memory ran out. A step
+ * takes one node at its cursor depth, in depth-first order, and answers
+ * whether the scope walk descends into it; below a node it does not descend
+ * into, steps do nothing. The walk on its own goes from a cursor's node to the
+ * end of the cursor's tree. End after the last step on every path. All but
+ * the step accept NULL. */
+typedef struct CBMScopeWalk CBMScopeWalk;
+CBMScopeWalk *cbm_scope_begin(CBMExtractCtx *ctx);
+bool cbm_scope_step(CBMScopeWalk *w, TSNode n, uint32_t depth);
+void cbm_scope_walk_rest(CBMScopeWalk *w, TSTreeCursor *cur, uint32_t depth);
+void cbm_scope_walk_tree(CBMScopeWalk *w);
+void cbm_scope_end(CBMScopeWalk *w);
+/* Steps the scope walk took on its own, on this thread (tests read the route). */
+uint64_t cbm_extract_scope_solo_steps(void);
+/* The unified walk with the file's scope walk stepping on its cursor (one
+ * traversal for both); NULL: the unified walk alone. */
+void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope);
 
 // K8s / Kustomize semantic extractor (called when language is CBM_LANG_K8S or CBM_LANG_KUSTOMIZE).
 void cbm_extract_k8s(CBMExtractCtx *ctx);
