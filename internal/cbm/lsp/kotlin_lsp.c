@@ -1531,7 +1531,9 @@ static void kt_own_defs_index(KotlinLSPContext *ctx, const CBMFileResult *own, b
     ctx->own_graph_defs = qns;
 }
 
-/* Free what kt_own_graph_record and kt_own_defs_index built (NULL-safe). */
+/* Free what kt_own_defs_index built before the run (NULL-safe). The tables
+ * kt_own_graph_record builds during the run are freed by
+ * kotlin_lsp_process_file before it returns; they are NULL here then. */
 static void kt_own_defs_free(KotlinLSPContext *ctx) {
     cbm_ht_free((CBMHashTable *)ctx->own_classes);
     cbm_ht_free((CBMHashTable *)ctx->own_companions);
@@ -6116,6 +6118,21 @@ static void kt_debug_dump_ast(TSNode node, const char *src, int depth) {
     }
 }
 
+/* The tables kotlin_lsp_process_file creates as it walks: the member walk's
+ * memos, the short-name answers (unique_memo) and the file's class and
+ * companion tables (kt_own_graph_record). Each is freed and set to NULL, so a
+ * later release of the same field frees nothing. */
+static void kt_walk_tables_free(KotlinLSPContext *ctx) {
+    cbm_jvm_member_walk_done(&ctx->member_walk); /* NULL-safe; sets both memos to NULL */
+    ctx->member_walk_ready = false;
+    cbm_ht_free((CBMHashTable *)ctx->unique_memo); /* NULL-safe */
+    ctx->unique_memo = NULL;
+    cbm_ht_free((CBMHashTable *)ctx->own_classes); /* NULL-safe */
+    ctx->own_classes = NULL;
+    cbm_ht_free((CBMHashTable *)ctx->own_companions); /* NULL-safe */
+    ctx->own_companions = NULL;
+}
+
 void kotlin_lsp_process_file(KotlinLSPContext *ctx, TSNode root) {
     if (ts_node_is_null(root)) {
         return;
@@ -6163,12 +6180,15 @@ void kotlin_lsp_process_file(KotlinLSPContext *ctx, TSNode root) {
         cbm_registry_finalize_into((CBMTypeRegistry *)ctx->registry, ctx->overlay_index_arena);
     }
 
-    /* The file's declarations are in: the member walk may memoise (the
-     * caller frees its memos, cbm_jvm_member_walk_done). */
+    /* The file's declarations are in: the member walk may memoise (its
+     * memos are freed at the end of this call). */
     ctx->member_walk_ready = true;
 
     /* 3. Walk for call resolution. */
     kt_walk_top_level_for_resolution(ctx, root, NULL);
+
+    /* 4. What this call built as it went, which only the walk reads. */
+    kt_walk_tables_free(ctx);
 }
 
 static const CBMType *kt_try_smart_cast(KotlinLSPContext *ctx, TSNode call_or_nav) {
@@ -6745,8 +6765,6 @@ void cbm_run_kotlin_lsp(CBMArena *arena, CBMFileResult *result, const char *sour
     kt_own_defs_index(&ctx, result, true);
 
     kotlin_lsp_process_file(&ctx, use_root);
-    cbm_jvm_member_walk_done(&ctx.member_walk);
-    cbm_ht_free((CBMHashTable *)ctx.unique_memo); /* NULL-safe */
     kt_own_defs_free(&ctx);
     cbm_arena_destroy(&index_arena);
 
@@ -7205,8 +7223,6 @@ void cbm_run_kotlin_lsp_cross(CBMArena *arena, const char *source, int source_le
     kt_own_defs_index(&ctx, own, false); /* kt_companion_member_withheld */
 
     kotlin_lsp_process_file(&ctx, root);
-    cbm_jvm_member_walk_done(&ctx.member_walk);
-    cbm_ht_free((CBMHashTable *)ctx.unique_memo); /* NULL-safe */
     kt_own_defs_free(&ctx);
     cbm_arena_destroy(&idx_arena);
     cbm_ht_free(type_short);
@@ -7463,8 +7479,6 @@ void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source,
     kt_own_defs_index(&ctx, own, false); /* kt_companion_member_withheld */
 
     kotlin_lsp_process_file(&ctx, root);
-    cbm_jvm_member_walk_done(&ctx.member_walk);
-    cbm_ht_free((CBMHashTable *)ctx.unique_memo); /* NULL-safe */
     kt_own_defs_free(&ctx);
     /* The file's own registrations are its per-file registry work (the
      * complexity gate sums them, as for the other shared-registry engines). */

@@ -172,25 +172,27 @@ typedef struct KotlinLSPContext {
      * JVM member-type walk judges the supertypes it meets (rule i withholds
      * an answer) with project_packages (NULL: the packages the registry
      * records), and memoises once the file's own declarations are in
-     * (member_walk_ready). The memos are this file's: freed when its run
-     * ends (cbm_jvm_member_walk_done). */
+     * (member_walk_ready). The memos are this file's: kotlin_lsp_process_file
+     * frees them before it returns. */
     bool cross_run;
     bool member_walk_ready;
     const struct CBMJavaProjectPackages *project_packages;
     CBMJvmMemberWalk member_walk;
     /* kt_shared_unique_type's answers, per short name, for this file only
      * (a CBMHashTable; at most one entry per name the file looks up),
-     * freed when its run ends. */
+     * freed by kotlin_lsp_process_file before it returns. */
     void *unique_memo;
     /* The file's own run only (NULL on a cross run): the classes and named
      * objects this file's overlay registers, each keyed by the QN the overlay
      * holds it under, with the graph's QN (a CBMHashTable;
      * kt_own_graph_record). The run looks a class up under the overlay's QN;
      * what it emits for one of them, or a method of one, is a name the call
-     * join compares as its target (kt_own_graph_qn). Freed when its run ends. */
+     * join compares as its target (kt_own_graph_qn). Freed by
+     * kotlin_lsp_process_file before it returns. */
     void *own_classes;
     /* Both runs: the companion objects of the file's classes, keyed by the QN
-     * the run's overlay holds each under (a CBMHashTable). */
+     * the run's overlay holds each under (a CBMHashTable). Freed by
+     * kotlin_lsp_process_file before it returns. */
     void *own_companions;
     /* The file's own run only: the QNs of the file's definitions as the
      * extractor minted them, the graph's QNs (a CBMHashTable, keys borrowed
@@ -226,7 +228,10 @@ void kotlin_lsp_init(KotlinLSPContext *ctx, CBMArena *arena, const char *source,
 void kotlin_lsp_add_import(KotlinLSPContext *ctx, const char *local_name, const char *target_qn,
                            CBMKotlinUseKind kind);
 
-/* Walk a file's AST: top-level decls, then function/method bodies. */
+/* Walk a file's AST: top-level decls, then function/method bodies. The
+ * tables it builds as it walks (member_walk's memos, unique_memo, own_classes,
+ * own_companions) are freed before it returns, so a direct caller owns no
+ * cleanup for them; what the caller set up itself stays the caller's. */
 void kotlin_lsp_process_file(KotlinLSPContext *ctx, TSNode root);
 
 /* Evaluate a Kotlin expression's type. Returns cbm_type_unknown() on
