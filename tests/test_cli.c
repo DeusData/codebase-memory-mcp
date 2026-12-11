@@ -12659,6 +12659,32 @@ static bool cli_test_file_equals(const char *path, const char *expected) {
     return equal;
 }
 
+TEST(cli_install_skills_refreshes_stale_released_skill_issue2936) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-stale-skill-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char skill_path[512];
+    char skill_file[640];
+    snprintf(skill_path, sizeof(skill_path), "%s/codebase-memory", tmpdir);
+    snprintf(skill_file, sizeof(skill_file), "%s/SKILL.md", skill_path);
+    test_mkdirp(skill_path);
+
+    const char *released = cbm_cli_released_skill_content_at(0);
+    ASSERT(released != NULL);
+    ASSERT_EQ(write_test_file(skill_file, released), 0);
+    ASSERT_EQ(cbm_install_skills(tmpdir, false, false), CBM_SKILL_COUNT);
+    ASSERT(cli_test_file_equals(skill_file, cbm_get_skills()[0].content));
+
+    const char *edited = "user edited skill\n";
+    ASSERT_EQ(write_test_file(skill_file, edited), 0);
+    (void)cbm_install_skills(tmpdir, false, false);
+    ASSERT(cli_test_file_equals(skill_file, edited));
+
+    test_rmdir_r(tmpdir);
+    PASS();
+}
+
 TEST(cli_codex_skill_migrates_owned_legacy_to_agents_root) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-codex-skill-migrate-XXXXXX");
@@ -21975,6 +22001,7 @@ SUITE(cli_b) {
     /* Skill management (7 tests — install_test.go) */
     RUN_TEST(cli_skill_creation);
     RUN_TEST(cli_skill_idempotent);
+    RUN_TEST(cli_install_skills_refreshes_stale_released_skill_issue2936);
     RUN_TEST(cli_skill_force_overwrite);
 #ifndef _WIN32
     RUN_TEST(cli_skills_reject_symlink_and_preserve_unowned_content);
