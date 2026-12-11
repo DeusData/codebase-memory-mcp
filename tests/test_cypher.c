@@ -2093,6 +2093,33 @@ TEST(cypher_skill_dead_code_recipe_excludes_referenced_callbacks) {
     PASS();
 }
 
+TEST(cypher_exists_match_form_and_bare_pattern_read_as_the_braced_form) {
+    cbm_store_t *s = setup_cypher_store();
+    const struct {
+        const char *query;
+        int rows;
+    } cases[] = {
+        {"MATCH (f:Function) WHERE NOT EXISTS { MATCH (f)<-[:CALLS]-() } RETURN f.name", 1},
+        {"MATCH (f:Function) WHERE NOT (f)<-[:CALLS]-() RETURN f.name", 1},
+        {"MATCH (f:Function) WHERE NOT (f:Function)<-[:CALLS]-() RETURN f.name", 1},
+        {"MATCH (f:Function) WHERE EXISTS { MATCH (f)-[:CALLS]->() } RETURN f.name", 2},
+        {"MATCH (f:Function) WHERE (f)-[:CALLS]->() RETURN f.name", 2},
+        {"MATCH (f:Function) WHERE (f.name = \"HandleOrder\") RETURN f.name", 1},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, cases[i].query, "test", 0, &r);
+        ASSERT_EQ(rc, 0);
+        ASSERT_EQ(r.row_count, cases[i].rows);
+        if (cases[i].rows == 1) {
+            ASSERT_STR_EQ(r.rows[0][0], "HandleOrder");
+        }
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(cypher_exists_has_outgoing_calls) {
     /* EXISTS { (f)-[:CALLS]->() } → functions that call something.
      * HandleOrder (→ValidateOrder, →LogError) and ValidateOrder (→SubmitOrder). */
@@ -6796,6 +6823,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_exists_no_callers);
     RUN_TEST(cypher_skill_dead_code_recipe_excludes_referenced_callbacks);
     RUN_TEST(cypher_exists_has_outgoing_calls);
+    RUN_TEST(cypher_exists_match_form_and_bare_pattern_read_as_the_braced_form);
     RUN_TEST(cypher_exec_calls_relationship);
     RUN_TEST(cypher_exec_calls_with_where);
     RUN_TEST(cypher_exec_inbound);

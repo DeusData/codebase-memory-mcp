@@ -1054,11 +1054,15 @@ static void free_one_rel_pattern(cbm_rel_pattern_t *r) {
  * single-hop, edge-type-specific existence check anchored on a bound variable
  * (e.g. WHERE NOT EXISTS { (f)<-[:CALLS]-() } finds functions with no callers).
  * Multi-hop / nested-WHERE EXISTS is intentionally unsupported. */
-static cbm_expr_t *parse_exists_predicate(parser_t *p, bool negated) {
-    advance(p); /* EXISTS */
-    if (!match(p, TOK_LBRACE)) {
-        snprintf(p->error, sizeof(p->error), "expected '{' after EXISTS at pos %d", peek(p)->pos);
-        return NULL;
+static cbm_expr_t *parse_exists_predicate(parser_t *p, bool negated, bool braced) {
+    if (braced) {
+        advance(p); /* EXISTS */
+        if (!match(p, TOK_LBRACE)) {
+            snprintf(p->error, sizeof(p->error), "expected '{' after EXISTS at pos %d",
+                     peek(p)->pos);
+            return NULL;
+        }
+        match(p, TOK_MATCH);
     }
     cbm_node_pattern_t anchor = {0};
     cbm_rel_pattern_t rel = {0};
@@ -1072,7 +1076,9 @@ static cbm_expr_t *parse_exists_predicate(parser_t *p, bool negated) {
                  "'(var)-[:TYPE]->()' is supported");
         return NULL;
     }
-    expect(p, TOK_RBRACE);
+    if (braced) {
+        expect(p, TOK_RBRACE);
+    }
 
     cbm_condition_t c = {0};
     c.negated = negated;
@@ -1273,7 +1279,7 @@ static cbm_expr_t *parse_condition_expr(parser_t *p) {
 
     /* EXISTS { pattern } predicate (anchored single-hop existence). */
     if (check(p, TOK_EXISTS)) {
-        return parse_exists_predicate(p, negated);
+        return parse_exists_predicate(p, negated, true);
     }
 
     cbm_condition_t c = {0};
@@ -1293,6 +1299,18 @@ static cbm_expr_t *parse_condition_expr(parser_t *p) {
 
 /* Atom: ( expr ) | condition */
 static cbm_expr_t *parse_atom_expr(parser_t *p) { // NOLINT(misc-no-recursion)
+    int close = p->pos + SKIP_ONE;
+    while (close < p->count &&
+           (p->tokens[close].type == TOK_IDENT || p->tokens[close].type == TOK_COLON)) {
+        close++;
+    }
+    if (check(p, TOK_LPAREN) && close + SKIP_ONE < p->count &&
+        p->tokens[close].type == TOK_RPAREN &&
+        (p->tokens[close + SKIP_ONE].type == TOK_DASH ||
+         (p->tokens[close + SKIP_ONE].type == TOK_LT && close + 2 < p->count &&
+          p->tokens[close + 2].type == TOK_DASH))) {
+        return parse_exists_predicate(p, false, false);
+    }
     if (match(p, TOK_LPAREN)) {
         if (!parse_depth_enter(p)) {
             return NULL;
