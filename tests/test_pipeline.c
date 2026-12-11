@@ -33177,10 +33177,6 @@ TEST(registry_receiver_chain_refuses_cpp_scope_missing_from_ancestry) {
                                        CBM_LANG_CPP);
     ASSERT_NULL(r.qualified_name);
 
-    cbm_registry_add(reg, "Maximum", "proj.icu.duckdb_icu.NumericLimits.Maximum", "Function", false);
-    r = cbm_registry_resolve_call_lang(reg, "NumericLimits<uint64_t>::Maximum", "proj.core.math",
-                                       NULL, NULL, 0, CBM_LANG_CPP);
-    ASSERT_NULL(r.qualified_name);
 
     cbm_registry_free(reg);
     PASS();
@@ -33281,6 +33277,89 @@ TEST(registry_receiver_chain_std_scope_binds_only_matching_specializations) {
                   "proj.common.std.numeric_limits<duckdb::CheckedInteger<T, E>>.epsilon");
 
     cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_receiver_chain_judges_a_scope_only_as_a_namespace_with_a_scoped_candidate) {
+    cbm_registry_t *reg = cbm_registry_new();
+    const struct {
+        const char *name;
+        const char *qn;
+        const char *label;
+        const char *module;
+    } defs[] = {
+        {"Visit", "proj.types.visitor.duckdb.TypeVisitor.Visit", "Method", "proj.types.visitor"},
+        {"Contains", "proj.catalog.deps.LogicalDependencyList.Contains", "Method", "proj.catalog.deps"},
+        {"pad", "proj.other.lib.other.shared.pad", "Function", "proj.other.lib"},
+        {"fill_n", "proj.fmt.format.fill_n", "Function", "proj.fmt.format"},
+        {"binary_format", "proj.ff.fast_float.duckdb_fast_float.binary_format", "Class",
+         "proj.ff.fast_float"},
+        {"smallest", "proj.ff.fast_float.duckdb_fast_float.smallest", "Function", "proj.ff.fast_float"},
+        {"GetEntryIndex", "proj.validity.mask.duckdb.TemplatedValidityMask.GetEntryIndex", "Method",
+         "proj.validity.mask"},
+    };
+    for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        cbm_registry_add_lang_in_module(reg, defs[i].name, defs[i].qn, defs[i].label, CBM_LANG_CPP,
+                                        strlen(defs[i].module), false);
+    }
+    const struct {
+        const char *callee;
+        const char *expected;
+    } calls[] = {
+        {"duckdb::TypeVisitor::Contains", NULL},
+        {"shared::fill_n", "proj.fmt.format.fill_n"},
+        {"binary_format<double>::smallest", "proj.ff.fast_float.duckdb_fast_float.smallest"},
+        {"occupied_mask::GetEntryIndex", "proj.validity.mask.duckdb.TemplatedValidityMask.GetEntryIndex"},
+        {"duckdb::TypeVisitor::Visit", "proj.types.visitor.duckdb.TypeVisitor.Visit"},
+        {"duckdb::TypeVisitor<int>::Visit", "proj.types.visitor.duckdb.TypeVisitor.Visit"},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, calls[i].callee, "proj.app.main", NULL,
+                                                            NULL, 0, CBM_LANG_CPP);
+        if (calls[i].expected) {
+            ASSERT_STR_EQ(r.qualified_name, calls[i].expected);
+        } else {
+            ASSERT_NULL(r.qualified_name);
+        }
+    }
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(pipeline_cpp_macro_hidden_namespace_call_keeps_its_edge) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_macro_ns_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    const char *files[][2] = {
+        {"core.h", "#define FMT_BEGIN_SHARED namespace shared {\n"
+                   "#define FMT_END_SHARED }\n"},
+        {"format.cpp", "#include \"core.h\"\n"
+                       "FMT_BEGIN_SHARED\n"
+                       "int fill_n(int count) { return count; }\n"
+                       "FMT_END_SHARED\n"},
+        {"write.cpp", "#include \"core.h\"\n"
+                      "int write_padded(int count) { return shared::fill_n(count); }\n"},
+        {"other.cpp", "namespace other {\n"
+                      "namespace shared {\n"
+                      "int pad(int x) { return x; }\n"
+                      "}\n"
+                      "}\n"},
+    };
+    bool written = true;
+    for (size_t i = 0; written && i < sizeof(files) / sizeof(files[0]); i++) {
+        written = th_write_file(TH_PATH(tmp, files[i][0]), files[i][1]) == 0;
+    }
+    NamedEdgeObservation seen = {.run_rc = -1, .edge_count = -1};
+    if (written) {
+        seen = observe_named_edge(tmp, "macro-ns.db", "CALLS", "write_padded", "fill_n");
+    }
+    th_rmtree(tmp);
+    ASSERT_TRUE(written);
+    ASSERT_EQ(seen.run_rc, 0);
+    ASSERT_EQ(seen.edge_count, 1);
     PASS();
 }
 
@@ -41642,6 +41721,8 @@ SUITE(pipeline_c) {
     RUN_TEST(registry_receiver_chain_refuses_cpp_scope_missing_from_ancestry);
     RUN_TEST(registry_receiver_chain_keeps_cpp_scope_found_in_ancestry);
     RUN_TEST(registry_receiver_chain_keeps_keyword_scope_roots_outside_c_family);
+    RUN_TEST(registry_receiver_chain_judges_a_scope_only_as_a_namespace_with_a_scoped_candidate);
+    RUN_TEST(pipeline_cpp_macro_hidden_namespace_call_keeps_its_edge);
     RUN_TEST(registry_receiver_chain_keeps_cpp_member_chains_and_template_parameters);
     RUN_TEST(registry_receiver_chain_checks_std_scope_on_every_path);
     RUN_TEST(registry_receiver_chain_std_scope_binds_only_matching_specializations);

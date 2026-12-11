@@ -160,6 +160,8 @@ struct cbm_registry {
      * lookups that read `Owner.m` as `Owner#object.m` run only then, so every
      * registry without one resolves exactly as before. */
     bool scala_object_fences;
+    CBMHashTable *scope_names;
+    CBMHashTable *file_scope_defs;
 };
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
@@ -1806,6 +1808,13 @@ void cbm_registry_free(cbm_registry_t *r) {
         cbm_ht_foreach(r->vb_folded, free_vb_folded, NULL);
         cbm_ht_free(r->vb_folded);
     }
+    if (r->scope_names) {
+        cbm_ht_foreach(r->scope_names, free_vb_folded, NULL);
+        cbm_ht_free(r->scope_names);
+    }
+    if (r->file_scope_defs) {
+        cbm_ht_free(r->file_scope_defs);
+    }
     cbm_ht_foreach(r->exact, free_label, NULL);
     cbm_ht_free(r->exact);
     for (int i = 0; i < r->label_pool_n; i++) {
@@ -2078,6 +2087,47 @@ void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
     const char *owned_qn = registry_add_exact(r, qualified_name, label);
     if (!owned_qn) {
         return;
+    }
+    size_t qn_len = strlen(owned_qn);
+    if ((lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) &&
+        module_prefix_len > 0 && module_prefix_len < qn_len && owned_qn[module_prefix_len] == '.') {
+        const char *last = strrchr(owned_qn, '.');
+        if (last == owned_qn + module_prefix_len) {
+            if (!r->file_scope_defs) {
+                r->file_scope_defs = cbm_ht_create(CBM_SZ_1K);
+            }
+            if (r->file_scope_defs) {
+                cbm_ht_set(r->file_scope_defs, owned_qn, (void *)owned_qn);
+            }
+        }
+        for (const char *seg = owned_qn + module_prefix_len + SKIP_ONE; seg < last;) {
+            const char *end = strchr(seg, '.');
+            const char *args = memchr(seg, '<', (size_t)(end - seg));
+            size_t seg_len = (size_t)((args ? args : end) - seg);
+            char scope[CBM_SZ_256];
+            if (seg_len > 0 && seg_len < sizeof(scope)) {
+                memcpy(scope, seg, seg_len);
+                scope[seg_len] = '\0';
+                if (!r->scope_names) {
+                    r->scope_names = cbm_ht_create(CBM_SZ_256);
+                }
+                if (r->scope_names && !cbm_ht_get(r->scope_names, scope)) {
+                    char *key = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, scope);
+                    char *value = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, scope);
+                    if (key && value) {
+                        cbm_ht_set(r->scope_names, key, value);
+                    } else {
+                        if (key) {
+                            cbm_free(CBM_MEM_CLASS_OTHER, key);
+                        }
+                        if (value) {
+                            cbm_free(CBM_MEM_CLASS_OTHER, value);
+                        }
+                    }
+                }
+            }
+            seg = end + SKIP_ONE;
+        }
     }
 
     /* Index the symbol under the QN's last dot segment, and additionally under
@@ -2741,8 +2791,29 @@ static bool cs_type_keyword_root(const char *dotted) {
  *
  * Otherwise language agnostic by design: every language that writes receiver
  * chains gains the same protection. */
-static bool receiver_chain_admits(const char *callee_name, const char *candidate_qn,
-                                  CBMLanguage lang, bool std_scope_only) {
+bool cbm_registry_scope_judgeable(const cbm_registry_t *r, const char *scope, size_t len,
+                                  const char *candidate_qn) {
+    char name[CBM_SZ_256];
+    if (!r || !r->scope_names || !scope || !candidate_qn || len == 0 || len >= sizeof(name) ||
+        (r->file_scope_defs && cbm_ht_get(r->file_scope_defs, candidate_qn))) {
+        return false;
+    }
+    memcpy(name, scope, len);
+    name[len] = '\0';
+    if (!cbm_ht_get(r->scope_names, name)) {
+        return false;
+    }
+    const qn_array_t *same = cbm_ht_get(r->by_name, name);
+    for (int i = 0; same && i < same->count; i++) {
+        if (cbm_label_is_type_like(cbm_registry_label_of(r, same->items[i]))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool receiver_chain_admits(const cbm_registry_t *r, const char *callee_name,
+                                  const char *candidate_qn, CBMLanguage lang, bool std_scope_only) {
     bool c_family = lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA;
     const char *root =
         callee_name[0] == ':' && callee_name[1] == ':' ? callee_name + 2 : callee_name;
@@ -2759,9 +2830,15 @@ static bool receiver_chain_admits(const char *callee_name, const char *candidate
             break;
         }
     }
-    bool scope_qualified = c_family && root_end > root && (*root < 'A' || *root > 'Z') &&
-                           root_end[0] == ':' && root_end[1] == ':';
-    bool std_root = scope_qualified && root_end - root == 3 && strncmp(root, "std", 3) == 0;
+    bool lower_scope = c_family && root_end > root && (*root < 'A' || *root > 'Z') &&
+                       root_end[0] == ':' && root_end[1] == ':';
+    bool std_root = lower_scope && root_end - root == 3 && strncmp(root, "std", 3) == 0;
+    const char *root_args = memchr(root, '<', (size_t)(root_end - root));
+    bool scope_qualified =
+        lower_scope &&
+        (std_root ||
+         cbm_registry_scope_judgeable(r, root, (size_t)((root_args ? root_args : root_end) - root),
+                                      candidate_qn));
     if (std_scope_only && !std_root) {
         return true;
     }
@@ -3389,9 +3466,9 @@ static gate_scope_t gate_scope(CBMLanguage lang) {
  * candidate's ancestry is not in the chain and no candidate's is by the same
  * words (Elixir's `Scheduler` names the scheduler module) -- when one is, the
  * pick is left for the parallel resolver's field-type hint. */
-static bool type_receiver_blind(const qn_array_t *arr, const char *callee_name, const char *chosen,
-                                CBMLanguage lang) {
-    if (receiver_chain_admits(callee_name, chosen, lang, false)) {
+static bool type_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
+                                const char *callee_name, const char *chosen, CBMLanguage lang) {
+    if (receiver_chain_admits(r, callee_name, chosen, lang, false)) {
         return false;
     }
     for (int i = 0; i < arr->count; i++) {
@@ -3471,7 +3548,7 @@ static cbm_resolution_t scala_local_first(const cbm_registry_t *r, const qn_arra
                                           const char *callee_name, const char *module_qn,
                                           bool caller_test) {
     const char *local = scala_module_local_pick(r, arr, module_qn, caller_test);
-    if (!local || !receiver_chain_admits(callee_name, local, CBM_LANG_SCALA, false) ||
+    if (!local || !receiver_chain_admits(r, callee_name, local, CBM_LANG_SCALA, false) ||
         value_receiver_blind(r, arr, callee_name, local, module_qn, NULL, 0, CBM_LANG_SCALA)) {
         return empty_result();
     }
@@ -3501,7 +3578,7 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
     /* Strategy 3: unique name, judged by the receiver gate only where it is
      * whole (gate_scope). */
     if (arr->count == SKIP_ONE) {
-        if (!receiver_chain_admits(callee_name, arr->items[0], lang, false) ||
+        if (!receiver_chain_admits(r, callee_name, arr->items[0], lang, false) ||
             (gate == GATE_FULL &&
              value_receiver_blind(r, arr, callee_name, arr->items[0], module_qn, import_vals,
                                   import_count, lang))) {
@@ -3530,7 +3607,7 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
          * so on the CALLS path it passes the same receiver gates. */
         if (gate != GATE_OFF && res.qualified_name && res.qualified_name[0] &&
             !is_import_reachable(res.qualified_name, import_vals, import_count) &&
-            (type_receiver_blind(arr, callee_name, res.qualified_name, lang) ||
+            (type_receiver_blind(r, arr, callee_name, res.qualified_name, lang) ||
              value_receiver_blind(r, arr, callee_name, res.qualified_name, module_qn, import_vals,
                                   import_count, lang))) {
             return empty_result();
@@ -3541,7 +3618,7 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
         best_by_import_distance(r, (const char **)arr->items, qn_test_flags(arr),
                                 qn_lang_flags(arr), arr->count, module_qn, caller_test);
     if (best) {
-        if (!receiver_chain_admits(callee_name, best, lang, false) ||
+        if (!receiver_chain_admits(r, callee_name, best, lang, false) ||
             (gate != GATE_OFF &&
              value_receiver_blind(r, arr, callee_name, best, module_qn, NULL, 0, lang))) {
             return empty_result();
@@ -4781,7 +4858,7 @@ int cbm_registry_swift_candidates(const cbm_registry_t *r, const CBMCall *call,
         const char *qn = bucket->items[i];
         swift_signature_t *meta = cbm_ht_get(r->swift_signatures, qn);
         has_swift = has_swift || meta != NULL;
-        if (meta && receiver_chain_admits(call->callee_name, qn, CBM_LANG_SWIFT, false) &&
+        if (meta && receiver_chain_admits(r, call->callee_name, qn, CBM_LANG_SWIFT, false) &&
             swift_signature_matches(meta, call)) {
             match_test[matched] = bucket_test[i];
             matches[matched++] = qn;
@@ -5588,7 +5665,7 @@ static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *c
         registry_resolve_scoped(r, callee_name, module_qn, import_map_keys, import_map_vals,
                                 import_map_count, scope_len, skip_members, lang, caller_test);
     if (res.qualified_name && res.qualified_name[0] &&
-        !receiver_chain_admits(callee_name, res.qualified_name, lang, true)) {
+        !receiver_chain_admits(r, callee_name, res.qualified_name, lang, true)) {
         res = empty_result();
     }
     if (lang == CBM_LANG_VISUALBASIC) {

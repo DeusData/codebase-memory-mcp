@@ -2062,13 +2062,11 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             free(file_qn);
             pp_add_file_doc(file_node, result->module_doc);
             /* Bounds the function-local detection to this file (pass_definitions.c). */
-            size_t py_prefix_len = files[i].language == CBM_LANG_PYTHON
-                                       ? cbm_pipeline_fqn_symbol_prefix_len(ctx->project_name, rel)
-                                       : 0;
+            size_t symbol_prefix_len = cbm_pipeline_fqn_symbol_prefix_len(ctx->project_name, rel);
             for (int d = 0; d < result->defs.count; d++) {
                 defines_edges +=
                     register_and_link_def(ctx, &result->defs.items[d], rel, file_node_id,
-                                          files[i].language, py_prefix_len, &reg_entries);
+                                          files[i].language, symbol_prefix_len, &reg_entries);
             }
         }
 
