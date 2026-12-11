@@ -1748,6 +1748,7 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
         }
     }
     dst->lang = lang;
+    dst->is_extension = lang == CBM_LANG_CSHARP && src->is_extension;
     dst->alias_target = (lang == CBM_LANG_GO && src->alias_target)
                             ? cbm_arena_strdup(arena, src->alias_target)
                             : NULL;

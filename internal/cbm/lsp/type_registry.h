@@ -28,6 +28,9 @@ typedef enum {
      * and a bare `V` of another file have its declared type: the signature's
      * single result. Never a call target. */
     CBM_FUNC_FLAG_VALUE = 1 << 11,
+    /* C# only: the free-function entry of an extension method the project
+     * defines (cs_register_extension_twin). */
+    CBM_FUNC_FLAG_CS_EXTENSION = 1 << 12,
 } CBMFuncFlags;
 
 // Registered function/method with full type signature.

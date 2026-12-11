@@ -316,6 +316,45 @@ TEST(cslsp_linq_extension) {
     PASS();
 }
 
+/* ── 14b. Extension method on a constrained type parameter ─────── */
+
+/* `AddX<TB>(this TB b) where TB : BuilderBase` is the .NET builder idiom
+ * (Polly's AddChaosBehavior, ASP.NET's Add* on IServiceCollection
+ * builders): the receiver is a type parameter, so the call binds through
+ * the parameter's constraint, not its name. */
+TEST(cslsp_generic_extension_receiver) {
+    const char *src =
+        "namespace N {\n"
+        "public class BuilderBase { }\n"
+        "public class Builder : BuilderBase { }\n"
+        "public static class Ext {\n"
+        "    public static TB AddX<TB>(this TB b, int n) where TB : BuilderBase { return b; }\n"
+        "    public static Builder AddY(this Builder b) { return b; }\n"
+        "    public static void Go(this object o) { }\n"
+        "}\n"
+        "class Use {\n"
+        "    void M() { var b = new Builder(); b.AddX(1); b.AddY(); }\n"
+        "    void Other() { var b = new Builder(); b.Go(); }\n"
+        "}\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int extensions = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].is_extension) {
+            extensions++;
+        }
+    }
+    ASSERT_EQ(extensions, 3); /* AddX, AddY, Go */
+    ASSERT(require_resolved(r, "Use.M", "Ext.AddY") >= 0);
+    ASSERT(require_resolved(r, "Use.M", "Ext.AddX") >= 0);
+    /* An extension on `object` is not drawn to a call the resolver could not
+     * bind: an instance method of that name may exist where it cannot see. */
+    ASSERT(find_resolved(r, "Use.Other", "Ext.Go") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── 15. Property access typing ────────────────────────────────── */
 
 TEST(cslsp_property_chain) {
@@ -1438,6 +1477,7 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_generic_list_foreach);
     RUN_TEST(cslsp_list_add_resolved);
     RUN_TEST(cslsp_linq_extension);
+    RUN_TEST(cslsp_generic_extension_receiver);
     RUN_TEST(cslsp_property_chain);
     RUN_TEST(cslsp_auto_property_field);
     RUN_TEST(cslsp_async_await);
