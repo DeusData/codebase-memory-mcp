@@ -243,44 +243,6 @@ TEST(clsp_explicit_this) {
     PASS();
 }
 
-TEST(clsp_class_template_out_of_line_method_resolves_its_members) {
-    CBMFileResult *r = extract_cpp("\n"
-                                   "template <typename T> class Vec {\n"
-                                   "public:\n"
-                                   "    void push(T v);\n"
-                                   "    void grow();\n"
-                                   "};\n"
-                                   "template <typename T> void Vec<T>::grow() {}\n"
-                                   "template <typename T> void Vec<T>::push(T v) { grow(); }\n");
-    ASSERT_NOT_NULL(r);
-    const char *class_qn = NULL;
-    for (int d = 0; d < r->defs.count; d++) {
-        if (strcmp(r->defs.items[d].label, "Class") == 0 &&
-            strcmp(r->defs.items[d].name, "Vec") == 0) {
-            class_qn = r->defs.items[d].qualified_name;
-        }
-    }
-    ASSERT_NOT_NULL(class_qn);
-    const char *push_qn = NULL;
-    int linked = 0;
-    for (int d = 0; d < r->defs.count; d++) {
-        const CBMDefinition *def = &r->defs.items[d];
-        if (strcmp(def->label, "Method") == 0 && def->parent_class &&
-            strcmp(def->parent_class, class_qn) == 0) {
-            linked++;
-            push_qn = strcmp(def->name, "push") == 0 ? def->qualified_name : push_qn;
-        }
-    }
-    ASSERT_EQ(linked, 2);
-    ASSERT_NOT_NULL(push_qn);
-    int i = find_resolved(r, "push", "grow");
-    ASSERT_GTE(i, 0);
-    ASSERT_STR_EQ(r->resolved_calls.items[i].caller_qn, push_qn);
-    ASSERT_STR_EQ(r->resolved_calls.items[i].strategy, "lsp_implicit_this");
-    cbm_free_result(r);
-    PASS();
-}
-
 TEST(clsp_type_alias) {
     CBMFileResult *r = extract_cpp("\n"
                                    "class Foo {\n"
@@ -17242,7 +17204,6 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_constructor);
     RUN_TEST(clsp_new_delete);
     RUN_TEST(clsp_implicit_this);
-    RUN_TEST(clsp_class_template_out_of_line_method_resolves_its_members);
     RUN_TEST(clsp_explicit_this);
     RUN_TEST(clsp_type_alias);
     RUN_TEST(clsp_typedef);

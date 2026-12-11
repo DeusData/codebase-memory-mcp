@@ -1106,9 +1106,14 @@ static cbm_expr_t *parse_exists_predicate(parser_t *p, bool negated, bool braced
     cbm_node_pattern_t far_node = {0};
     bool single_hop = parse_node(p, &anchor) >= 0 && parse_rel(p, &rel) >= 0 &&
                       parse_node(p, &far_node) >= 0 && !check(p, TOK_DASH) && !check(p, TOK_LT) &&
-                      anchor.variable && !anchor.label && anchor.prop_count == 0 && !rel.variable &&
-                      rel.min_hops == SKIP_ONE && rel.max_hops == SKIP_ONE && !far_node.variable &&
-                      !far_node.label && far_node.prop_count == 0;
+                      anchor.variable && anchor.prop_count == 0 && rel.min_hops == SKIP_ONE &&
+                      rel.max_hops == SKIP_ONE && !far_node.label && far_node.prop_count == 0;
+    bool rel_free = !rel.variable || !cbm_query_binds_name(p->scope, rel.variable, false);
+    bool far_free = !far_node.variable || !cbm_query_binds_name(p->scope, far_node.variable, false);
+    bool names_apart =
+        !rel.variable || !far_node.variable || strcmp(rel.variable, far_node.variable) != 0;
+    single_hop = single_hop && (braced ? rel_free && far_free && names_apart
+                                       : !anchor.label && !rel.variable && !far_node.variable);
     bool bound = !single_hop || cbm_query_binds_name(p->scope, anchor.variable, true);
     if (!single_hop || !bound) {
         if (single_hop) {
@@ -1130,7 +1135,7 @@ static cbm_expr_t *parse_exists_predicate(parser_t *p, bool negated, bool braced
     }
 
     cbm_condition_t c = {0};
-    c.negated = negated;
+    c.negated = negated && !anchor.label;
     c.op = heap_strdup("EXISTS");
     c.variable = heap_strdup(anchor.variable ? anchor.variable : "");
     char types[CBM_SZ_256] = "";
@@ -1142,10 +1147,19 @@ static cbm_expr_t *parse_exists_predicate(parser_t *p, bool negated, bool braced
     c.exists_dir = (rel.direction && strcmp(rel.direction, "inbound") == 0) ? 1
                    : (rel.direction && strcmp(rel.direction, "any") == 0)   ? 2
                                                                             : 0;
+    cbm_expr_t *exists = expr_leaf(c);
+    if (anchor.label) {
+        cbm_condition_t label = {0};
+        label.op = heap_strdup("HAS_LABEL");
+        label.variable = heap_strdup(anchor.variable);
+        label.value = heap_strdup(anchor.label);
+        exists = expr_binary(EXPR_AND, expr_leaf(label), exists);
+        exists = negated ? expr_not(exists) : exists;
+    }
     free_one_node_pattern(&anchor);
     free_one_rel_pattern(&rel);
     free_one_node_pattern(&far_node);
-    return expr_leaf(c);
+    return exists;
 }
 
 /* Free what a condition parser owns when it gives up mid-condition. */

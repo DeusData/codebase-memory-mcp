@@ -3313,16 +3313,15 @@ static bool type_receiver_blind(const qn_array_t *arr, const char *callee_name, 
  * in `view` (backed by the caller's buffers, at most REG_MAX_CANDIDATES
  * entries). Every entry of a non-empty bucket has its stored verdict and
  * language (index_under_name), and the view carries them over. */
-static void candidates_without(const cbm_registry_t *r, const qn_array_t *arr, bool members,
-                               qn_array_t *view, char **items, uint8_t *is_test, uint8_t *lang) {
+static void candidates_without_members(const cbm_registry_t *r, const qn_array_t *arr,
+                                       qn_array_t *view, char **items, uint8_t *is_test,
+                                       uint8_t *lang) {
     const uint8_t *flags = qn_test_flags(arr);
     const uint8_t *langs = qn_lang_flags(arr);
     int n = 0;
     for (int i = 0; i < arr->count; i++) {
         const char *label = cbm_registry_label_of(r, arr->items[i]);
-        bool member = label && (strcmp(label, "Field") == 0 || strcmp(label, "Method") == 0);
-        bool free_function = label && strcmp(label, "Function") == 0;
-        if (members ? member : free_function) {
+        if (label && (strcmp(label, "Field") == 0 || strcmp(label, "Method") == 0)) {
             continue;
         }
         items[n] = arr->items[i];
@@ -3479,13 +3478,12 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
     if (arr->count > REG_MAX_CANDIDATES) {
         return empty_result(); /* unresolvably ambiguous — see REG_MAX_CANDIDATES */
     }
-    bool member_call = (lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && strchr(callee_name, '.');
-    if (skip_members || member_call) {
+    if (skip_members) {
         qn_array_t view;
         char *view_items[REG_MAX_CANDIDATES];
         uint8_t view_test[REG_MAX_CANDIDATES];
         uint8_t view_lang[REG_MAX_CANDIDATES];
-        candidates_without(r, arr, skip_members, &view, view_items, view_test, view_lang);
+        candidates_without_members(r, arr, &view, view_items, view_test, view_lang);
         if (view.count == 0) {
             return empty_result();
         }
@@ -5499,13 +5497,6 @@ static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *c
     if (lang == CBM_LANG_VISUALBASIC) {
         res = vb_resolve_folded(r, res, callee_name, module_qn, import_map_keys, import_map_vals,
                                 import_map_count, scope_len, skip_members, lang, caller_test);
-    }
-    const char *chosen_label = res.qualified_name && res.qualified_name[0]
-                                   ? cbm_registry_label_of(r, res.qualified_name)
-                                   : NULL;
-    if ((lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && callee_name &&
-        strchr(callee_name, '.') && chosen_label && strcmp(chosen_label, "Function") == 0) {
-        res = empty_result();
     }
     return res;
 }

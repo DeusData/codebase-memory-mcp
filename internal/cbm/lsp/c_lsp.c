@@ -5716,13 +5716,7 @@ static void c_process_function(CLSPContext *ctx, TSNode func_node) {
             // Check if this is a method (has Class:: prefix)
             TSNode scope_node = ts_node_child_by_field_name(cur, "scope", 5);
             if (!ts_node_is_null(scope_node)) {
-                TSNode class_node = cbm_cpp_class_template_scope(scope_node);
-                if (!ts_node_eq(class_node, scope_node)) {
-                    func_name = cbm_arena_sprintf(
-                        ctx->arena, "%s::%s", c_node_text(ctx, class_node),
-                        c_node_text(ctx, ts_node_child_by_field_name(cur, "name", 4)));
-                }
-                char *scope_text = c_node_text(ctx, class_node);
+                char *scope_text = c_node_text(ctx, scope_node);
                 if (scope_text) {
                     const char *scope_qn = c_build_qn(ctx, scope_text);
                     // Try as a type for enclosing class

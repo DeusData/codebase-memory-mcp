@@ -584,25 +584,6 @@ static TSNode resolve_func_name_fp(TSNode node, CBMLanguage lang, const char *ki
 // or NULL when the declarator is unqualified (a plain free function). Without
 // this, an out-of-line definition — whose class body lives declaration-only in a
 // header — would be recorded as a free Function with no link to its class.
-TSNode cbm_cpp_class_template_scope(TSNode scope) {
-    TSNode primary = ts_node_child_by_field_name(scope, TS_FIELD("name"));
-    TSNode def = scope;
-    while (!ts_node_is_null(def) && strcmp(ts_node_type(def), "function_definition") != 0) {
-        def = ts_node_parent(def);
-    }
-    TSNode outer = ts_node_is_null(def) ? def : ts_node_parent(def);
-    TSNode params =
-        ts_node_is_null(outer) || strcmp(ts_node_type(outer), "template_declaration") != 0
-            ? outer
-            : ts_node_child_by_field_name(outer, TS_FIELD("parameters"));
-    bool templated = !ts_node_eq(params, outer) && !ts_node_is_null(params) &&
-                     ts_node_named_child_count(params) > 0;
-    return templated && strcmp(ts_node_type(scope), "template_type") == 0 &&
-                   !ts_node_is_null(primary)
-               ? primary
-               : scope;
-}
-
 char *cbm_cpp_out_of_line_parent_class(CBMArena *a, TSNode node, const char *source) {
     // Descend the declarator chain to its qualified_identifier, if any.
     TSNode qid = {0};
@@ -650,7 +631,7 @@ char *cbm_cpp_out_of_line_parent_class(CBMArena *a, TSNode node, const char *sou
         }
         scope = name;
     }
-    char *text = cbm_node_text(a, cbm_cpp_class_template_scope(scope), source);
+    char *text = cbm_node_text(a, scope, source);
     return (text && text[0]) ? text : NULL;
 }
 
@@ -8852,8 +8833,8 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     // is scoped to its class and whose parent_class links it back (matching the
     // class node QN computed the same way) so DEFINES_METHOD edges resolve.
     if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
-        strcmp(ts_node_type(func_node), "function_definition") == 0) {
-        char *scope_name = cbm_cpp_out_of_line_parent_class(a, func_node, ctx->source);
+        strcmp(ts_node_type(node), "function_definition") == 0) {
+        char *scope_name = cbm_cpp_out_of_line_parent_class(a, node, ctx->source);
         if (scope_name && scope_name[0]) {
             const char *class_qn = cbm_fqn_compute(a, ctx->project, ctx->rel_path, scope_name);
             def.qualified_name = cbm_arena_sprintf(a, "%s.%s", class_qn, name);
