@@ -4646,6 +4646,41 @@ TEST(ocaml_function) {
     PASS();
 }
 
+/* A function inside `module M = struct ... end` is scoped by M: two modules in
+ * one file may each define `create` without the second overwriting the first,
+ * and a call inside M.create is attributed to the M.create node. */
+TEST(ocaml_module_scope) {
+    CBMFileResult *r = extract("let helper x = x + 1\n"
+                               "module A = struct\n"
+                               "  let create x = helper x\n"
+                               "end\n"
+                               "module B = struct\n"
+                               "  let create x = helper (x * 2)\n"
+                               "  module Inner = struct\n"
+                               "    let create () = 0\n"
+                               "  end\n"
+                               "end\n",
+                               CBM_LANG_OCAML, "t", "types.ml");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_NOT_NULL(find_def_in_module(r, "helper"));
+    ASSERT_NOT_NULL(find_def_in_module(r, "A.create"));
+    const CBMDefinition *b = find_def_in_module(r, "B.create");
+    ASSERT_NOT_NULL(b);
+    ASSERT_NOT_NULL(find_def_in_module(r, "B.Inner.create"));
+    int calls_in_b = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->callee_name && strcmp(c->callee_name, "helper") == 0 && c->enclosing_func_qn &&
+            strcmp(c->enclosing_func_qn, b->qualified_name) == 0) {
+            calls_in_b++;
+        }
+    }
+    ASSERT_EQ(calls_in_b, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Erlang --- */
 TEST(erlang_function) {
     CBMFileResult *r = extract(
@@ -19706,6 +19741,7 @@ SUITE(extraction) {
     RUN_TEST(haskell_escaped_char_does_not_swallow_primed_def);
     RUN_TEST(haskell_escaped_char_list_lexes_each_literal);
     RUN_TEST(ocaml_function);
+    RUN_TEST(ocaml_module_scope);
     RUN_TEST(erlang_function);
 
     /* Markup/Config */
