@@ -1280,6 +1280,8 @@ static bool runtime_test_fixture_start_failed(const char *tag, const char *stage
 }
 
 static bool runtime_test_fixture_permanent = false;
+static bool runtime_test_fixture_reserve_control_connection;
+static bool runtime_test_fixture_evict_idle_on_capacity;
 
 typedef struct {
     cbm_version_cohort_manager_t *manager;
@@ -1355,6 +1357,8 @@ static bool runtime_test_fixture_start_configured(
         /* Default false: every teardown-latency fixture depends on prompt
          * last-client-exit. Only the permanent-lifecycle tests flip this. */
         .permanent = runtime_test_fixture_permanent,
+        .reserve_control_connection = runtime_test_fixture_reserve_control_connection,
+        .evict_idle_on_capacity = runtime_test_fixture_evict_idle_on_capacity,
     };
     if (application) {
         config.application = *application;
@@ -1534,6 +1538,14 @@ static bool runtime_test_fixture_start_application(runtime_test_fixture_t *fixtu
                                                    runtime_application_context_t *context) {
     cbm_daemon_runtime_application_callbacks_t application = runtime_application_callbacks(context);
     return runtime_test_fixture_start_configured(fixture, tag, identity, 8, 5000, &application);
+}
+
+static bool runtime_test_fixture_start_application_limited(
+    runtime_test_fixture_t *fixture, const char *tag, const cbm_daemon_build_identity_t *identity,
+    runtime_application_context_t *context, uint32_t max_clients) {
+    cbm_daemon_runtime_application_callbacks_t application = runtime_application_callbacks(context);
+    return runtime_test_fixture_start_configured(fixture, tag, identity, max_clients, 5000,
+                                                 &application);
 }
 
 static void runtime_test_fixture_finish(runtime_test_fixture_t *fixture) {
@@ -3604,6 +3616,149 @@ TEST(daemon_runtime_application_response_roundtrip_is_byte_exact) {
     ASSERT_EQ(atomic_load(&context.request_cancels), 0);
     ASSERT_EQ(atomic_load(&context.cancelled), 1);
     ASSERT_EQ(atomic_load(&context.closed), 1);
+    PASS();
+}
+
+TEST(daemon_runtime_capacity_evicts_oldest_idle_client) {
+    static const uint8_t request[] = {'o', 'k'};
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_application_context_t context;
+    runtime_application_context_init(&context, false);
+    runtime_test_fixture_t fixture;
+    runtime_test_fixture_reserve_control_connection = true;
+    runtime_test_fixture_evict_idle_on_capacity = true;
+    bool started = runtime_test_fixture_start_application_limited(&fixture, "evict-oldest-idle",
+                                                                  &identity, &context, 3);
+    runtime_test_fixture_evict_idle_on_capacity = false;
+    runtime_test_fixture_reserve_control_connection = false;
+
+    cbm_daemon_runtime_client_t *clients[4] = {0};
+    cbm_daemon_runtime_connect_result_t results[4] = {0};
+    bool connected = started;
+    for (size_t i = 0; connected && i < 4; i++) {
+        clients[i] = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                       RUNTIME_TEST_TIMEOUT_MS, &results[i]);
+        connected = clients[i] != NULL;
+    }
+    bool ids_ordered = connected && results[0].client_id < results[1].client_id &&
+                       results[1].client_id < results[2].client_id &&
+                       results[2].client_id < results[3].client_id;
+
+    uint8_t *response = NULL;
+    uint32_t response_length = 0;
+    bool request_sent = true;
+    cbm_daemon_runtime_application_status_t evicted_status = CBM_DAEMON_RUNTIME_APPLICATION_OK;
+    cbm_daemon_runtime_application_token_t token = CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID;
+    bool token_reserved = false;
+    if (connected) {
+        token_reserved = cbm_daemon_runtime_client_application_token_reserve(clients[0], &token);
+        evicted_status = token_reserved
+                             ? cbm_daemon_runtime_client_application_request_tagged(
+                                   clients[0], token, request, sizeof(request), &response,
+                                   &response_length, &request_sent, RUNTIME_TEST_TIMEOUT_MS)
+                             : CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR;
+    }
+    free(response);
+    response = NULL;
+
+    bool survivor_usable = false;
+    if (connected) {
+        cbm_daemon_runtime_application_status_t status =
+            cbm_daemon_runtime_client_application_request(clients[1], request, sizeof(request),
+                                                          &response, &response_length,
+                                                          RUNTIME_TEST_TIMEOUT_MS);
+        survivor_usable = status == CBM_DAEMON_RUNTIME_APPLICATION_OK &&
+                          response_length == sizeof(request) && response &&
+                          memcmp(response, request, sizeof(request)) == 0;
+    }
+    free(response);
+    for (size_t i = 0; i < 4; i++) {
+        if (clients[i]) {
+            (void)cbm_daemon_runtime_client_close(clients[i], RUNTIME_TEST_TIMEOUT_MS);
+        }
+    }
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(connected);
+    ASSERT_EQ(results[3].status, CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED);
+    ASSERT_TRUE(ids_ordered);
+    ASSERT_TRUE(
+        evicted_status == CBM_DAEMON_RUNTIME_APPLICATION_EVICTED ||
+        (evicted_status == CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR && !request_sent));
+    ASSERT_TRUE(survivor_usable);
+    ASSERT_EQ(atomic_load(&context.opened), 4);
+    PASS();
+}
+
+TEST(daemon_runtime_capacity_rejects_when_all_clients_have_requests) {
+    static const uint8_t request[] = {'b', 'u', 's', 'y'};
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_application_context_t context;
+    runtime_application_context_init(&context, true);
+    atomic_store_explicit(&context.ignore_first_request_cancel, true, memory_order_release);
+    runtime_test_fixture_t fixture;
+    runtime_test_fixture_reserve_control_connection = true;
+    runtime_test_fixture_evict_idle_on_capacity = true;
+    bool started = runtime_test_fixture_start_application_limited(&fixture, "evict-all-busy",
+                                                                  &identity, &context, 1);
+    runtime_test_fixture_evict_idle_on_capacity = false;
+    runtime_test_fixture_reserve_control_connection = false;
+
+    cbm_daemon_runtime_connect_result_t client_result = {0};
+    cbm_daemon_runtime_client_t *client = NULL;
+    if (started) {
+        client = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                   RUNTIME_TEST_TIMEOUT_MS, &client_result);
+    }
+    atomic_bool request_completed;
+    atomic_init(&request_completed, false);
+    runtime_application_client_call_t call = {
+        .client = client,
+        .request = request,
+        .request_length = sizeof(request),
+        .completed = &request_completed,
+        .status = CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR,
+    };
+    cbm_thread_t request_thread;
+    bool request_thread_started =
+        client && cbm_thread_create(&request_thread, 128U * 1024U,
+                                    runtime_application_client_request_thread, &call) == 0;
+    bool callback_started =
+        request_thread_started &&
+        runtime_test_wait_atomic_bool(&context.first_request_started, RUNTIME_TEST_TIMEOUT_MS);
+    cbm_daemon_runtime_connect_result_t overflow_result = {0};
+    cbm_daemon_runtime_client_t *overflow =
+        callback_started
+            ? cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                RUNTIME_TEST_TIMEOUT_MS, &overflow_result)
+            : NULL;
+    atomic_store_explicit(&context.release_first_request, true, memory_order_release);
+    bool request_finished =
+        request_thread_started &&
+        runtime_test_wait_atomic_bool(&request_completed, RUNTIME_TEST_TIMEOUT_MS);
+    int request_join_result = request_thread_started ? cbm_thread_join(&request_thread) : -1;
+    if (overflow) {
+        (void)cbm_daemon_runtime_client_close(overflow, RUNTIME_TEST_TIMEOUT_MS);
+    }
+    if (client) {
+        (void)cbm_daemon_runtime_client_close(client, RUNTIME_TEST_TIMEOUT_MS);
+    }
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(started);
+    ASSERT_NOT_NULL(client);
+    ASSERT_EQ(client_result.status, CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED);
+    ASSERT_TRUE(callback_started);
+    ASSERT_NULL(overflow);
+    ASSERT_EQ(overflow_result.status, CBM_DAEMON_RUNTIME_CONNECT_REJECTED);
+    ASSERT_STR_EQ(overflow_result.message, "CBM daemon connection capacity reached");
+    ASSERT_TRUE(request_finished);
+    ASSERT_EQ(request_join_result, 0);
+    ASSERT_EQ(call.status, CBM_DAEMON_RUNTIME_APPLICATION_CANCELLED);
+    ASSERT_EQ(atomic_load(&context.requests), 1);
     PASS();
 }
 
@@ -5893,7 +6048,9 @@ TEST(daemon_runtime_stop_refuses_while_committed_clients_exist) {
         runtime_test_identity("2.4.0", runtime_test_self_build());
     runtime_test_fixture_t fixture;
     runtime_test_fixture_permanent = true;
-    bool started = runtime_test_fixture_start(&fixture, "stop-refuse-busy", &identity);
+    runtime_test_fixture_reserve_control_connection = true;
+    bool started = runtime_test_fixture_start_limited(&fixture, "stop-refuse-busy", &identity, 1);
+    runtime_test_fixture_reserve_control_connection = false;
     runtime_test_fixture_permanent = false;
     cbm_daemon_runtime_client_t *client = NULL;
     cbm_daemon_runtime_connect_result_t connect_result = {0};
@@ -5915,8 +6072,8 @@ TEST(daemon_runtime_stop_refuses_while_committed_clients_exist) {
         client = NULL;
         cbm_daemon_runtime_stop_result_t stop_result = {0};
         accepted_after_close =
-            cbm_daemon_runtime_service_wait_for_clients(fixture.service, 0,
-                                                        RUNTIME_TEST_TIMEOUT_MS) &&
+            cbm_daemon_runtime_service_wait_for_connections(fixture.service, 0,
+                                                            RUNTIME_TEST_TIMEOUT_MS) &&
             cbm_daemon_runtime_request_stop(fixture.endpoint, &identity, RUNTIME_TEST_TIMEOUT_MS,
                                             &stop_result) &&
             stop_result.accepted && !stop_result.busy;
@@ -5927,6 +6084,49 @@ TEST(daemon_runtime_stop_refuses_while_committed_clients_exist) {
     ASSERT_TRUE(refused);
     ASSERT_TRUE(accepted_after_close);
     ASSERT_TRUE(exited);
+    PASS();
+}
+
+TEST(daemon_runtime_control_connection_reports_full_client_pool) {
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_test_fixture_t fixture;
+    runtime_test_fixture_reserve_control_connection = true;
+    bool started =
+        runtime_test_fixture_start_limited(&fixture, "control-at-capacity", &identity, 1);
+    runtime_test_fixture_reserve_control_connection = false;
+    ASSERT_TRUE(started);
+
+    cbm_daemon_runtime_connect_result_t connected = {0};
+    cbm_daemon_runtime_client_t *client = cbm_daemon_runtime_client_connect(
+        fixture.endpoint, &identity, RUNTIME_TEST_TIMEOUT_MS, &connected);
+    cbm_daemon_runtime_status_t status = {0};
+    bool status_ok = cbm_daemon_runtime_request_status(fixture.endpoint, &identity,
+                                                       RUNTIME_TEST_TIMEOUT_MS, &status);
+    bool control_finished = cbm_daemon_runtime_service_wait_for_connections(
+        fixture.service, 1, RUNTIME_TEST_TIMEOUT_MS);
+    cbm_daemon_runtime_connect_result_t rejected = {0};
+    cbm_daemon_runtime_client_t *overflow = cbm_daemon_runtime_client_connect(
+        fixture.endpoint, &identity, RUNTIME_TEST_TIMEOUT_MS, &rejected);
+    bool overflow_admitted = overflow != NULL;
+    if (overflow) {
+        (void)cbm_daemon_runtime_client_close(overflow, RUNTIME_TEST_TIMEOUT_MS);
+    }
+    bool client_admitted = client != NULL;
+    if (client) {
+        (void)cbm_daemon_runtime_client_close(client, RUNTIME_TEST_TIMEOUT_MS);
+    }
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(client_admitted);
+    ASSERT_TRUE(status_ok);
+    ASSERT_TRUE(control_finished);
+    ASSERT_EQ(status.committed_clients, 1);
+    ASSERT_EQ(status.client_count, 1);
+    ASSERT_EQ(status.client_pids[0], (uint32_t)connected.authenticated_process_id);
+    ASSERT_FALSE(overflow_admitted);
+    ASSERT_EQ(rejected.status, CBM_DAEMON_RUNTIME_CONNECT_REJECTED);
+    ASSERT_STR_EQ(rejected.message, "CBM daemon connection capacity reached");
     PASS();
 }
 
@@ -5944,6 +6144,7 @@ SUITE(daemon_runtime) {
 #endif
     RUN_TEST(daemon_runtime_permanent_service_survives_last_disconnect_until_stop);
     RUN_TEST(daemon_runtime_stop_refuses_while_committed_clients_exist);
+    RUN_TEST(daemon_runtime_control_connection_reports_full_client_pool);
     RUN_TEST(daemon_host_early_coordination_failure_is_durable);
     RUN_TEST(daemon_host_refuses_unopenable_runtime_config_database);
     RUN_TEST(daemon_host_http_reconcile_rate_limits_and_retries_transient_failures);
@@ -5978,6 +6179,8 @@ SUITE(daemon_runtime) {
 #endif
     RUN_TEST(daemon_runtime_rejects_forged_identity_extension);
     RUN_TEST(daemon_runtime_application_response_roundtrip_is_byte_exact);
+    RUN_TEST(daemon_runtime_capacity_evicts_oldest_idle_client);
+    RUN_TEST(daemon_runtime_capacity_rejects_when_all_clients_have_requests);
     RUN_TEST(daemon_runtime_final_disconnect_rejects_blocked_provisional_session);
     RUN_TEST(daemon_runtime_request_cancel_is_exact_and_session_remains_usable);
     RUN_TEST(daemon_runtime_presend_request_cancel_is_sticky_and_nonterminal);
