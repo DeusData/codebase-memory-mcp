@@ -131,6 +131,9 @@ jobs:
             git
             coreutils
             unzip
+      - name: Pin the CLANG64 toolchain (LLVM 22.1.8, mingw-w64 r426)
+        shell: msys2 {0}
+        run: scripts/ci/msys2-pin-clang64-toolchain.sh
       # Same protected root the test legs and the VM soak use. Without it the
       # soak ran under the runner's inherited LocalAppData\Temp ACLs while the
       # local soak ran hardened — the two venues were soaking different shapes.
@@ -400,6 +403,9 @@ jobs:
             make
             git
             coreutils
+      - name: Pin the CLANG64 toolchain (LLVM 22.1.8, mingw-w64 r426)
+        shell: msys2 {0}
+        run: scripts/ci/msys2-pin-clang64-toolchain.sh
       - name: Build (ASan)
         shell: msys2 {0}
         run: |

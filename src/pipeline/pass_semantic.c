@@ -192,7 +192,7 @@ static const char *resolve_as_class(const cbm_registry_t *reg, const char *name,
                                     const char *module_qn, const char **imp_keys,
                                     const char **imp_vals, int imp_count, CBMLanguage lang) {
     cbm_resolution_t res =
-        cbm_registry_resolve_lang(reg, name, module_qn, imp_keys, imp_vals, imp_count, lang);
+        cbm_registry_resolve_base(reg, name, module_qn, imp_keys, imp_vals, imp_count, lang);
     if (!res.qualified_name || res.qualified_name[0] == '\0') {
         return NULL;
     }
@@ -649,6 +649,18 @@ static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *
              * vendor class, never a same-named project class. Mirrors
              * pass_parallel.c. */
             if (cbm_pipeline_php_vendor_bound(php_vendor, def->base_classes[b])) {
+                continue;
+            }
+            /* #3124: a PHP base names one class by its full name; the short
+             * name would bind a same-named class of the child's namespace.
+             * Mirrors pass_parallel.c. */
+            const cbm_gbuf_node_t *php_base = NULL;
+            if (cbm_pipeline_php_base_type(ctx->gbuf, def, b, &php_base)) {
+                if (php_base && node->id != php_base->id) {
+                    cbm_gbuf_insert_edge(ctx->gbuf, node->id, php_base->id,
+                                         cbm_semantic_base_edge_type(php_base), "{}");
+                    (*inherits_count)++;
+                }
                 continue;
             }
             /* An earlier sibling of the class body shadows every module or
