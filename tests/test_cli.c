@@ -213,7 +213,11 @@ TEST(cli_quiet_suppresses_ordinary_diagnostics_but_preserves_errors) {
     size_t rendered_size = fread(rendered, 1, sizeof(rendered) - 1, out);
     (void)fclose(out);
     ASSERT_TRUE(rendered_size > 0);
-    ASSERT_STR_EQ(rendered, "level=error msg=quiet.error detail=keep\n");
+    char *ts = strstr(rendered, " ts=");
+    ASSERT_NOT_NULL(ts);
+    ASSERT_STR_EQ(strchr(ts, '\n'), "\n");
+    *ts = '\0';
+    ASSERT_STR_EQ(rendered, "level=error msg=quiet.error detail=keep");
     PASS();
 }
 
