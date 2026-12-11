@@ -419,7 +419,7 @@ jobs:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 2500M
         run: |
-          scripts/test.sh CC=clang-21 CXX=clang++-21 \
+          scripts/test.sh CC=clang-21 CXX=clang++-21 TEST_OPT=-O1 DEBUG_INFO=-g \
             SANITIZE="-fsanitize=address,undefined -fno-omit-frame-pointer -fno-optimize-sibling-calls"
 
       # Same step as in test-unix: the complete logs of the suites that did
