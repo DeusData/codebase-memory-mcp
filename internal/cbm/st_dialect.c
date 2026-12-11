@@ -7,17 +7,19 @@
  * declarations, PERSISTENT, AND_THEN/OR_ELSE, hardware address bindings
  * (AT %I*), ARRAY[*], sized STRING[n]/WSTRING[n], and TYPE ... EXTENDS. Each
  * pass is a hand-written scanner rather than a regex: compat_regex is
- * POSIX-only and has neither lookahead nor a portable \b. Every pass
- * reproduces its reference pattern's match semantics, including case
- * sensitivity (constructor arguments and ARRAY ... OF are matched
- * case-sensitively on purpose) and word boundaries, where bytes >= 0x80
- * count as word characters (UTF-8 letters). The keyword rewrites (UNION,
- * REFERENCE TO, AND_THEN/OR_ELSE, AT %I*, an enum base) do not skip comments
- * or strings: a rewrite there changes no definition, call or usage.
+ * POSIX-only and has neither lookahead nor a portable \b. Keywords match
+ * case-insensitively on word boundaries, where bytes >= 0x80 count as word
+ * characters (UTF-8 letters). The keyword rewrites (UNION, REFERENCE TO,
+ * AND_THEN/OR_ELSE, AT %I*, an enum base) do not skip comments or strings: a
+ * rewrite there changes no definition, call or usage.
  *
  * Declaration-level passes (array initializers, constructor arguments) run
  * only inside VAR ... END_VAR regions, where statements cannot live: applied
  * to the whole file they turned invalid statement code into a clean parse.
+ * UNION is rewritten only inside TYPE ... END_TYPE, and a sized STRING[n]
+ * only where a type can stand (VAR and TYPE blocks, a FUNCTION, METHOD or
+ * PROPERTY header line): elsewhere the same spelling can be an identifier,
+ * such as a variable wString indexed as wString[i].
  *
  * Every pass preserves the number and order of newlines — deleted text gives
  * back the newlines it contained — so line N of the normalized source is
@@ -140,12 +142,6 @@ static bool ci_at(const char *s, size_t n, size_t i, const char *lit) {
         }
     }
     return true;
-}
-
-/* Case-sensitive match of a literal at s[i]. */
-static bool cs_at(const char *s, size_t n, size_t i, const char *lit) {
-    size_t len = strlen(lit);
-    return i <= n && n - i >= len && memcmp(s + i, lit, len) == 0;
 }
 
 /* \b before a word character at i. */
@@ -344,28 +340,6 @@ static void pass_pragma(StBuf *out, const char *s, size_t n) {
 /* Integer base types an enum may carry: "TYPE E : ( ... ) UINT;". */
 static const char *const ENUM_BASES[] = {"UINT", "INT",   "BYTE",  "WORD", "DWORD", "DINT",
                                          "SINT", "USINT", "UDINT", "LINT", "ULINT", NULL};
-
-/* "UNION" / "END_UNION" -> "STRUCT" / "END_STRUCT": the grammar has no union,
- * and for the graph a union's members are fields of the type like a struct's. */
-static void pass_union(StBuf *out, const char *s, size_t n) {
-    static const char END_UNION[] = "END_UNION";
-    static const char UNION[] = "UNION";
-    StCopy c = {out, s, 0};
-    for (size_t i = 0; i < n;) {
-        if (up(s[i]) == 'E' && word_at(s, n, i, END_UNION)) {
-            cp_replace(&c, i, i + ST_LIT_LEN(END_UNION), "END_STRUCT", ST_LIT_LEN("END_STRUCT"));
-            i += ST_LIT_LEN(END_UNION);
-            continue;
-        }
-        if (up(s[i]) == 'U' && word_at(s, n, i, UNION)) {
-            cp_replace(&c, i, i + ST_LIT_LEN(UNION), "STRUCT", ST_LIT_LEN("STRUCT"));
-            i += ST_LIT_LEN(UNION);
-            continue;
-        }
-        i++;
-    }
-    cp_flush(&c, n);
-}
 
 /* END_STRUCT not followed by ';' gets one. */
 static void pass_struct_semi(StBuf *out, const char *s, size_t n) {
@@ -593,13 +567,69 @@ static const char *line_opens_region(const char *s, size_t eol, size_t i, size_t
     return *body ? "END_VAR" : NULL;
 }
 
-/* Apply `fn` to every VAR ... END_VAR region (open and close lines included);
+/* Closer of a region that ends on its own opening line. */
+static const char ST_THIS_LINE[] = "";
+
+/* End of the header keyword `kw` opening the line s[i, eol) and followed by a
+ * name, or 0: "Type := 1;" in code opens nothing. */
+static size_t line_header_kw(const char *s, size_t eol, size_t i, const char *kw) {
+    size_t j = skip_blanks(s, eol, i);
+    size_t k = j + strlen(kw);
+    if (!ci_at(s, eol, j, kw) || !ends_word(s, eol, k)) {
+        return 0;
+    }
+    size_t m = need_blanks(s, eol, k);
+    return m && m < eol && is_alpha_(s[m]) ? k : 0;
+}
+
+/* True when s[m, eol) holds no code: nothing, a CR, or a comment. */
+static bool rest_is_trivia(const char *s, size_t eol, size_t m) {
+    if (m >= eol || s[m] == '\r') {
+        return true;
+    }
+    char d = at_or_nul(s, eol, m + SKIP_ONE);
+    return (s[m] == '/' && d == '/') || ((s[m] == '(' || s[m] == '/') && d == '*');
+}
+
+/* Closer of the TYPE ... END_TYPE region the code line s[i, eol) opens, with
+ * the end of TYPE in *body, or NULL. TYPE may stand alone on its line (a
+ * comment after it allowed), with the declarations below it. */
+static const char *line_opens_type(const char *s, size_t eol, size_t i, size_t *body) {
+    size_t k = line_header_kw(s, eol, i, "TYPE");
+    if (!k) {
+        size_t j = skip_blanks(s, eol, i);
+        size_t e = j + ST_LIT_LEN("TYPE");
+        bool alone = ci_at(s, eol, j, "TYPE") && ends_word(s, eol, e) &&
+                     rest_is_trivia(s, eol, skip_blanks(s, eol, e));
+        k = alone ? e : 0;
+    }
+    *body = k;
+    return k ? "END_TYPE" : NULL;
+}
+
+/* Closer of a region where a type can stand: a VAR or TYPE block, or a
+ * FUNCTION / METHOD / PROPERTY header line (its return type). */
+static const char *line_opens_type_slot(const char *s, size_t eol, size_t i, size_t *body) {
+    static const char *const HEADERS[] = {"FUNCTION", "METHOD", "PROPERTY", NULL};
+    const char *closer = line_opens_region(s, eol, i, body);
+    if (!closer) {
+        closer = line_opens_type(s, eol, i, body);
+    }
+    for (size_t h = 0; !closer && HEADERS[h]; h++) {
+        *body = line_header_kw(s, eol, i, HEADERS[h]);
+        closer = *body ? ST_THIS_LINE : NULL;
+    }
+    return closer;
+}
+
+typedef const char *(*StOpener)(const char *s, size_t eol, size_t i, size_t *body);
+
+/* Apply `fn` to every region `opens` finds (open and close lines included);
  * copy everything else unchanged. A region opens only on a line that starts
- * in code, and ends
- * on the first line whose code holds its closer, wherever on that line (the
- * opening line included), so no region runs into the code after its block.
- * An unterminated region runs to the end. */
-static void in_decl_blocks(StBuf *out, const char *s, size_t n, StPass fn) {
+ * in code, and ends on the first line whose code holds its closer, wherever
+ * on that line (the opening line included), so no region runs into the code
+ * after its block. An unterminated region runs to the end. */
+static void in_regions(StBuf *out, const char *s, size_t n, StOpener opens, StPass fn) {
     const char *closer = NULL;
     const char *open = NULL; /* block comment / pragma open at the line start */
     size_t region = 0;
@@ -610,7 +640,7 @@ static void in_decl_blocks(StBuf *out, const char *s, size_t n, StPass fn) {
         (void)line_find_word(s, eol, i, &open, NULL);
         size_t from = i;
         if (!closer) {
-            closer = line_open ? NULL : line_opens_region(s, eol, i, &from);
+            closer = line_open ? NULL : opens(s, eol, i, &from);
             if (!closer) {
                 tb_put(out, s + i, next - i);
                 i = next;
@@ -618,7 +648,7 @@ static void in_decl_blocks(StBuf *out, const char *s, size_t n, StPass fn) {
             }
             region = i;
         }
-        if (line_find_word(s, eol, from, &line_open, closer) < eol) {
+        if (closer == ST_THIS_LINE || line_find_word(s, eol, from, &line_open, closer) < eol) {
             fn(out, s + region, next - region);
             closer = NULL;
         }
@@ -627,6 +657,11 @@ static void in_decl_blocks(StBuf *out, const char *s, size_t n, StPass fn) {
     if (closer) {
         fn(out, s + region, n - region);
     }
+}
+
+/* Apply `fn` to every VAR ... END_VAR region. */
+static void in_decl_blocks(StBuf *out, const char *s, size_t n, StPass fn) {
+    in_regions(out, s, n, line_opens_region, fn);
 }
 
 /* ":= [ ... ]" array initializer before ';' is dropped. */
@@ -659,10 +694,10 @@ static void region_arr_init(StBuf *out, const char *s, size_t n) {
     cp_flush(&c, n);
 }
 
-/* Position after "ARRAY [..] OF" plus blanks at s[p] (case-sensitive, as in
- * the reference pattern), or p when there is none. */
+/* Position after "ARRAY [..] OF" plus blanks at s[p], or p when there is
+ * none. */
 static size_t skip_array_of(const char *s, size_t n, size_t p) {
-    if (!cs_at(s, n, p, "ARRAY")) {
+    if (!word_at(s, n, p, "ARRAY")) {
         return p;
     }
     size_t q = skip_blanks(s, n, p + ST_LIT_LEN("ARRAY"));
@@ -677,7 +712,7 @@ static size_t skip_array_of(const char *s, size_t n, size_t p) {
         return p;
     }
     q = skip_blanks(s, n, q + SKIP_ONE);
-    return cs_at(s, n, q, "OF") ? skip_blanks(s, n, q + ST_LIT_LEN("OF")) : p;
+    return word_at(s, n, q, "OF") ? skip_blanks(s, n, q + ST_LIT_LEN("OF")) : p;
 }
 
 /* End of the type name in "name : [ARRAY[..] OF] Type" at the line start i,
@@ -725,8 +760,7 @@ static size_t ctor_args_close(const char *s, size_t n, size_t p) {
 
 /* Constructor arguments at a line start: "name : [ARRAY[..] OF] Type(args);"
  * -> "name : [ARRAY[..] OF] Type;". One level of nested parentheses, args may
- * span lines. ARRAY/OF are case-sensitive, as in the reference pattern.
- * Returns the index after ';' or 0; g1_end = end of the kept head,
+ * span lines. Returns the index after ';' or 0; g1_end = end of the kept head,
  * g2_start = first byte after ')'. */
 static size_t ctor_match(const char *s, size_t n, size_t i, size_t *g1_end, size_t *g2_start) {
     size_t p = ctor_type_end(s, n, i);
@@ -783,6 +817,50 @@ static void pass_ctor_args(StBuf *out, const char *s, size_t n) {
     in_decl_blocks(out, s, n, region_ctor_args);
 }
 
+/* True when the word s[i, e) stands where the UNION keyword does: after the
+ * ':' of "U : UNION" / "u : UNION" (newlines allowed between) and not before
+ * a ':' or ';', which make it a declared name or a type name. An enum member
+ * or a name list entry follows '(' or ','. */
+static bool union_keyword_at(const char *s, size_t n, size_t i, size_t e) {
+    size_t p = i;
+    while (p > 0 && is_space(s[p - SKIP_ONE])) {
+        p--;
+    }
+    size_t k = skip_blanks(s, n, e);
+    bool before_ok = p > 0 && s[p - SKIP_ONE] == ':';
+    bool after_ok = k >= n || (s[k] != ':' && s[k] != ';');
+    return before_ok && after_ok;
+}
+
+/* "UNION" / "END_UNION" -> "STRUCT" / "END_STRUCT": the grammar has no union,
+ * and for the graph a union's members are fields of the type like a struct's. */
+static void region_union(StBuf *out, const char *s, size_t n) {
+    static const char END_UNION[] = "END_UNION";
+    static const char UNION[] = "UNION";
+    StCopy c = {out, s, 0};
+    for (size_t i = 0; i < n;) {
+        if (up(s[i]) == 'E' && word_at(s, n, i, END_UNION)) {
+            cp_replace(&c, i, i + ST_LIT_LEN(END_UNION), "END_STRUCT", ST_LIT_LEN("END_STRUCT"));
+            i += ST_LIT_LEN(END_UNION);
+            continue;
+        }
+        if (up(s[i]) == 'U' && word_at(s, n, i, UNION) &&
+            union_keyword_at(s, n, i, i + ST_LIT_LEN(UNION))) {
+            cp_replace(&c, i, i + ST_LIT_LEN(UNION), "STRUCT", ST_LIT_LEN("STRUCT"));
+            i += ST_LIT_LEN(UNION);
+            continue;
+        }
+        i++;
+    }
+    cp_flush(&c, n);
+}
+
+/* UNION is a keyword only for vendors that have unions, and only a TYPE can
+ * define one: elsewhere Union may be an identifier and stays. */
+static void pass_union(StBuf *out, const char *s, size_t n) {
+    in_regions(out, s, n, line_opens_type, region_union);
+}
+
 /* ── remaining passes ─────────────────────────────────────────────────────── */
 
 /* End of "[*]" (blanks allowed) after ARRAY ending at i, or 0. */
@@ -827,7 +905,7 @@ static size_t string_kw_at(const char *s, size_t n, size_t i) {
 }
 
 /* STRING[80] / WSTRING[80] -> STRING / WSTRING (keeps the original spelling). */
-static void pass_str_len(StBuf *out, const char *s, size_t n) {
+static void region_str_len(StBuf *out, const char *s, size_t n) {
     StCopy c = {out, s, 0};
     for (size_t i = 0; i < n;) {
         size_t g = string_kw_at(s, n, i);
@@ -847,6 +925,12 @@ static void pass_str_len(StBuf *out, const char *s, size_t n) {
         i++;
     }
     cp_flush(&c, n);
+}
+
+/* A sized string is a type, so only a type slot loses its length: in code a
+ * variable named wString keeps its index in wString[i]. */
+static void pass_str_len(StBuf *out, const char *s, size_t n) {
+    in_regions(out, s, n, line_opens_type_slot, region_str_len);
 }
 
 /* "FUNCTION_BLOCK PUBLIC X" / "PROGRAM INTERNAL X" -> keyword + one space + X. */

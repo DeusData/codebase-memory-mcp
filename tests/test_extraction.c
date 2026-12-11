@@ -17474,6 +17474,63 @@ TEST(st_normalize_reads_union_as_struct_before_parsing) {
     ASSERT_NOT_NULL(t);
     ASSERT_EQ((int)t->start_line, 1);
     cbm_free_result(r);
+
+    /* a TYPE block opened on a line of its own, a comment after TYPE */
+    static const char BLOCK[] = "TYPE // unions\n"
+                                "  U_A : UNION a : INT; END_UNION;\n"
+                                "END_TYPE\n";
+    int len = 0;
+    char *out = cbm_st_normalize(BLOCK, (int)strlen(BLOCK), &len);
+    ASSERT_NOT_NULL(out);
+    ASSERT(strstr(out, "U_A : STRUCT a : INT; END_STRUCT;") != NULL);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, out);
+    PASS();
+}
+
+/* Outside a TYPE, and as a declared name, a type name or an enum member
+ * inside one, Union is an identifier for vendors that do not reserve UNION,
+ * and stays one. */
+TEST(st_normalize_keeps_union_as_an_identifier) {
+    static const char SRC[] = "TYPE T_Box :\n"
+                              "STRUCT\n"
+                              "  Union : INT;\n"
+                              "  Other : Union;\n"
+                              "END_STRUCT\n"
+                              "END_TYPE\n"
+                              "FUNCTION F_Use : INT\n"
+                              "VAR\n"
+                              "  Union : INT;\n"
+                              "END_VAR\n"
+                              "Union := 1;\n"
+                              "F_Use := Union;\n"
+                              "END_FUNCTION\n"
+                              "TYPE E_SetOp :\n"
+                              "(Intersection, Union, Difference);\n"
+                              "END_TYPE\n";
+    int len = 0;
+    char *out = cbm_st_normalize(SRC, (int)strlen(SRC), &len);
+    ASSERT_NOT_NULL(out);
+    ASSERT_EQ(st_newlines(out), st_newlines(SRC));
+    ASSERT_EQ(st_count(out, "Union"), 6);
+    ASSERT(strstr(out, "STRUCT :") == NULL);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, out);
+
+    CBMFileResult *r = extract(SRC, CBM_LANG_ST, "t", "Box.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    const CBMDefinition *f = st_def(r, "F_Use");
+    ASSERT_NOT_NULL(f);
+    ASSERT_EQ((int)f->start_line, 7);
+    /* the read in the body is a usage of Union, not of STRUCT */
+    int body_reads = 0;
+    for (int i = 0; i < r->usages.count; i++) {
+        const CBMUsage *u = &r->usages.items[i];
+        body_reads += u->ref_name && strcmp(u->ref_name, "Union") == 0 && u->enclosing_func_qn &&
+                      strstr(u->enclosing_func_qn, "F_Use") != NULL;
+    }
+    ASSERT_EQ(st_usage_count(r, "STRUCT"), 0);
+    ASSERT_EQ(body_reads, 1);
+    cbm_free_result(r);
     PASS();
 }
 
@@ -17567,20 +17624,50 @@ TEST(st_normalize_rewrites_or_else_before_parsing) {
     PASS();
 }
 
-/* A sized WSTRING[n] loses its length, as a return type and in a VAR block. */
-TEST(st_normalize_strips_wstring_length_before_parsing) {
-    CBMFileResult *r = extract("FUNCTION F_Name : WSTRING[20]\n" /* 1 */
-                               "VAR_INPUT\n"                     /* 2 */
-                               "\twsIn : WSTRING[80];\n"         /* 3 */
-                               "END_VAR\n"                       /* 4 */
-                               "F_Name := wsIn;\n"               /* 5 */
-                               "END_FUNCTION\n",                 /* 6 */
-                               CBM_LANG_ST, "t", "Name.st");
+/* A sized WSTRING[n] loses its length where a type stands (a return type, a
+ * VAR block); in code, a variable spelled wString keeps its index. */
+TEST(st_normalize_strips_wstring_length_only_in_type_slots) {
+    static const char SRC[] = "FUNCTION F_Name : WSTRING[20]\n"   /* 1 */
+                              "VAR_INPUT\n"                       /* 2 */
+                              "  wsIn : WSTRING[80];\n"           /* 3 */
+                              "END_VAR\n"                         /* 4 */
+                              "VAR\n"                             /* 5 */
+                              "  wString : ARRAY[0..3] OF INT;\n" /* 6 */
+                              "  i : INT;\n"                      /* 7 */
+                              "  n : INT;\n"                      /* 8 */
+                              "END_VAR\n"                         /* 9 */
+                              "n := wString[i];\n"                /* 10 */
+                              "F_Name := wsIn;\n"                 /* 11 */
+                              "END_FUNCTION\n";                   /* 12 */
+    int len = 0;
+    char *out = cbm_st_normalize(SRC, (int)strlen(SRC), &len);
+    ASSERT_NOT_NULL(out);
+    ASSERT(strstr(out, "F_Name : WSTRING\n") != NULL);
+    ASSERT(strstr(out, "wsIn : WSTRING;") != NULL);
+    ASSERT(strstr(out, "n := wString[i];") != NULL);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, out);
+
+    /* every other type slot: an alias and a STRUCT field in a TYPE block
+     * opened on its own line, a METHOD and a PROPERTY return type */
+    static const char SLOTS[] = "TYPE (* sized strings *)\n"
+                                "  T_Name : STRING[40];\n"
+                                "  T_Rec : STRUCT s : WSTRING[10]; END_STRUCT;\n"
+                                "END_TYPE\n"
+                                "METHOD M : STRING[80]\n"
+                                "PROPERTY P : WSTRING[20]\n";
+    out = cbm_st_normalize(SLOTS, (int)strlen(SLOTS), &len);
+    ASSERT_NOT_NULL(out);
+    ASSERT_EQ(st_newlines(out), st_newlines(SLOTS));
+    ASSERT(strchr(out, '[') == NULL);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, out);
+
+    CBMFileResult *r = extract(SRC, CBM_LANG_ST, "t", "Name.st");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->parse_incomplete);
     const CBMDefinition *f = st_def(r, "F_Name");
     ASSERT_NOT_NULL(f);
     ASSERT_EQ((int)f->start_line, 1);
+    ASSERT_EQ(st_usage_count(r, "i"), 1);
     cbm_free_result(r);
     PASS();
 }
@@ -17606,6 +17693,32 @@ TEST(st_normalize_strips_retain_persistent_before_parsing) {
     ASSERT_NOT_NULL(m);
     ASSERT_EQ((int)fb->start_line, 1);
     ASSERT_EQ((int)m->start_line, 5);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Keywords are case-insensitive: a lower-case "array [..] of" declaration
+ * loses its constructor arguments like an upper-case one. */
+TEST(st_normalize_strips_constructor_args_after_lowercase_array_of) {
+    static const char SRC[] = "FUNCTION_BLOCK FB_Pair\n"               /* 1 */
+                              "VAR\n"                                  /* 2 */
+                              "  aT : array[0..1] of FB_T(x := 1);\n"  /* 3 */
+                              "  aU : Array [0..1] Of FB_T(x := 2);\n" /* 4 */
+                              "END_VAR\n"                              /* 5 */
+                              "END_FUNCTION_BLOCK\n";                  /* 6 */
+    int len = 0;
+    char *out = cbm_st_normalize(SRC, (int)strlen(SRC), &len);
+    ASSERT_NOT_NULL(out);
+    ASSERT(strstr(out, "aT : array[0..1] of FB_T;") != NULL);
+    ASSERT(strstr(out, "aU : Array [0..1] Of FB_T;") != NULL);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, out);
+
+    CBMFileResult *r = extract(SRC, CBM_LANG_ST, "t", "Pair.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    const CBMDefinition *fb = st_def(r, "FB_Pair");
+    ASSERT_NOT_NULL(fb);
+    ASSERT_EQ((int)fb->start_line, 1);
     cbm_free_result(r);
     PASS();
 }
@@ -20366,11 +20479,13 @@ SUITE(extraction) {
     RUN_TEST(st_lowercase_end_program_becomes_function_block);
     RUN_TEST(st_program_becomes_function_block_only_for_its_own_members);
     RUN_TEST(st_normalize_reads_union_as_struct_before_parsing);
+    RUN_TEST(st_normalize_keeps_union_as_an_identifier);
     RUN_TEST(st_normalize_reads_var_inst_and_var_stat_as_var_before_parsing);
     RUN_TEST(st_normalize_strips_abstract_and_final_before_parsing);
     RUN_TEST(st_normalize_rewrites_or_else_before_parsing);
-    RUN_TEST(st_normalize_strips_wstring_length_before_parsing);
+    RUN_TEST(st_normalize_strips_wstring_length_only_in_type_slots);
     RUN_TEST(st_normalize_strips_retain_persistent_before_parsing);
+    RUN_TEST(st_normalize_strips_constructor_args_after_lowercase_array_of);
 
     cbm_shutdown();
 }
