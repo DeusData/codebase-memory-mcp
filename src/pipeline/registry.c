@@ -2834,11 +2834,18 @@ static bool receiver_chain_admits(const cbm_registry_t *r, const char *callee_na
                        root_end[0] == ':' && root_end[1] == ':';
     bool std_root = lower_scope && root_end - root == 3 && strncmp(root, "std", 3) == 0;
     const char *root_args = memchr(root, '<', (size_t)(root_end - root));
+    const char *access = strchr(root_end, '.');
+    bool value_access = access != NULL;
+    for (const char *s = root_end; value_access && s < access; s++) {
+        value_access =
+            *s != '(' && *s != '<' && !(s[0] == ':' && s[1] == ':' && s[2] >= 'A' && s[2] <= 'Z');
+    }
     bool scope_qualified =
         lower_scope &&
         (std_root ||
-         cbm_registry_scope_judgeable(r, root, (size_t)((root_args ? root_args : root_end) - root),
-                                      candidate_qn));
+         (!value_access &&
+          cbm_registry_scope_judgeable(r, root, (size_t)((root_args ? root_args : root_end) - root),
+                                       candidate_qn)));
     if (std_scope_only && !std_root) {
         return true;
     }
@@ -2908,7 +2915,21 @@ static bool receiver_chain_admits(const cbm_registry_t *r, const char *callee_na
         const char *args[2] = {memchr(qual, '<', side_len[0]), memchr(parent, '<', side_len[1])};
         size_t base_len[2] = {args[0] ? (size_t)(args[0] - qual) : side_len[0],
                               args[1] ? (size_t)(args[1] - parent) : side_len[1]};
-        if (base_len[0] != base_len[1] || strncmp(qual, parent, base_len[0]) != 0) {
+        bool same_base = base_len[0] == base_len[1] && strncmp(qual, parent, base_len[0]) == 0;
+        const char *seg_end = cand_last;
+        for (const char *seg = parent;
+             !same_base && !args[1] && seg > candidate_qn && seg[0] == '_' &&
+             (seg[1] == '_' || (seg[1] >= 'A' && seg[1] <= 'Z')) &&
+             cbm_registry_scope_judgeable(r, seg, (size_t)(seg_end - seg), candidate_qn);) {
+            seg_end = seg - SKIP_ONE;
+            seg = seg_end;
+            while (seg > candidate_qn && seg[-1] != '.') {
+                seg--;
+            }
+            same_base =
+                base_len[0] == (size_t)(seg_end - seg) && strncmp(qual, seg, base_len[0]) == 0;
+        }
+        if (!same_base) {
             return false;
         }
         if (!args[0] || !args[1]) {
