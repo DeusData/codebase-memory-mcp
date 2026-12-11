@@ -7624,6 +7624,13 @@ static bool search_build_ranged_sql(const char *select_cols, const char *where,
 
 enum { ST_TIER_PAGE_MIN_MULTIPLE = 3, ST_RANK_PREFIX_MAX_LIMIT = 16 };
 
+/* Keep this order identical in the prefix, inline, and name-range paths.
+ * A slash-prefixed route must not crowd callable and type-like definitions
+ * out of the editor hook's five-row page. */
+#define ST_SEARCH_TIER_SQL(label)                                                     \
+    "CASE WHEN " label " IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS ") THEN 0 WHEN " label \
+    " = 'Route' THEN 1 ELSE 2 END"
+
 typedef struct {
     int64_t ids[ST_RANK_PREFIX_MAX_LIMIT];
     int count;
@@ -7666,12 +7673,12 @@ static bool search_rank_prefix(cbm_store_t *s, const char *where, const search_b
         " (SELECT COUNT(*) FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
         " AND n.name = (SELECT name FROM last) AND n.id > (SELECT id FROM last))"
         " ELSE 0 END AS n),"
-        " top_ids AS MATERIALIZED (SELECT p.id,p.name,CASE WHEN n.label IN "
-        "(" CBM_SQL_DEFINITION_LABELS
-        ") THEN 0 ELSE 1 END AS tier FROM prefix p JOIN nodes n ON p.id=n.id"
-        " ORDER BY tier,p.name,p.id LIMIT %d)"
-        " SELECT prefix_stats.n+tail.n,top_ids.id,top_ids.tier FROM prefix_stats"
-        " CROSS JOIN tail LEFT JOIN top_ids ON 1 ORDER BY top_ids.tier,top_ids.name,top_ids.id",
+        " top_ids AS MATERIALIZED (SELECT p.id,p.name," ST_SEARCH_TIER_SQL(
+            "n.label") " AS tier FROM prefix p JOIN nodes n ON p.id=n.id"
+                       " ORDER BY tier,p.name,p.id LIMIT %d)"
+                       " SELECT prefix_stats.n+tail.n,top_ids.id,top_ids.tier FROM prefix_stats"
+                       " CROSS JOIN tail LEFT JOIN top_ids ON 1 ORDER BY "
+                       "top_ids.tier,top_ids.name,top_ids.id",
         where, sample, sample, where, where, limit);
     if (written <= 0 || (size_t)written >= sizeof(sql)) {
         return false;
@@ -7766,16 +7773,17 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
     int offset = params->offset;
     const char *name_col = has_degree_filter ? "name" : "n.name";
     const char *id_col = has_degree_filter ? "id" : "n.id";
-    const char *label_col = has_degree_filter ? "label" : "n.label";
+    const char *tier_sql =
+        has_degree_filter ? ST_SEARCH_TIER_SQL("label") : ST_SEARCH_TIER_SQL("n.label");
     char page_sql[CBM_SZ_4K];
     bool prefer_rows = false;
     if (params->prefer_definitions && !has_degree_filter && nparams > 0) {
         /* #3062: a caller that shows only a handful of rows (the editor hook
          * shows five) must not fill them with the alphabetically first
          * Variable/Module/Section rows a broad pattern matches. The tier is a
-         * primary sort key ahead of (name, id): a definition a reader can jump
-         * to first, and the stable name order inside each tier keeps pages and
-         * totals reproducible.
+         * primary sort key ahead of (name, id): callables and types first,
+         * routes second, and the remaining labels last. Stable name order
+         * inside each tier keeps pages reproducible.
          *
          * One scan ranks only ids/labels/names; the page rows (and their degree
          * subqueries) are then fetched by primary key, so ranking costs one scan
@@ -7784,9 +7792,8 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
          * fits; the degree-filtered shape below stays on the inline order. */
         int written = snprintf(page_sql, sizeof(page_sql),
                                "SELECT n.id FROM nodes n WHERE %s"
-                               " ORDER BY CASE WHEN %s IN (" CBM_SQL_DEFINITION_LABELS
-                               ") THEN 0 ELSE 1 END, n.name, n.id LIMIT %d OFFSET %d",
-                               where, label_col, limit, offset);
+                               " ORDER BY %s, n.name, n.id LIMIT %d OFFSET %d",
+                               where, tier_sql, limit, offset);
         prefer_rows = written > 0 && (size_t)written < sizeof(page_sql);
     }
     if (!prefer_rows) {
@@ -7795,10 +7802,8 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
             /* Degree-filtered calls (the query is already wrapped) rank
              * inline: the outer query built above is reused, only ORDER BY is
              * appended. */
-            snprintf(order_limit, sizeof(order_limit),
-                     " ORDER BY CASE WHEN %s IN (" CBM_SQL_DEFINITION_LABELS ") THEN 0 ELSE 1 END,"
-                     " %s, %s LIMIT %d OFFSET %d",
-                     label_col, name_col, id_col, limit, offset);
+            snprintf(order_limit, sizeof(order_limit), " ORDER BY %s, %s, %s LIMIT %d OFFSET %d",
+                     tier_sql, name_col, id_col, limit, offset);
         } else {
             /* (name, id) is a unique total order — names are non-unique, and
              * without the tie-break offset pages are not contractually stable
@@ -7816,9 +7821,7 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
     char *ranged_sql = NULL;
     char *ranged_count_sql = NULL;
     const int plain_bind_idx = bind_idx;
-    const char *ranked_id_cols =
-        "SELECT n.id, n.name, CASE WHEN n.label IN (" CBM_SQL_DEFINITION_LABELS
-        ") THEN 0 ELSE 1 END AS tier";
+    const char *ranked_id_cols = "SELECT n.id, n.name, " ST_SEARCH_TIER_SQL("n.label") " AS tier";
     if ((!params->prefer_definitions || prefer_rows) && nparams > 0 &&
         search_name_ranges(params, &name_ranges) > 0) {
         (void)search_build_ranged_sql(prefer_rows ? ranked_id_cols : select_cols, where,
@@ -7870,16 +7873,15 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
     /* Fetch only the ranked page rows by primary key so off-page rows do not
      * pay for the degree subqueries in select_cols. */
     if (prefer_rows) {
-        /* The hook requests the first page. Walk each tier in (name, id) order
-         * via the existing project/name index, stopping once the page is full.
-         * LIMIT 0 skips the second tier when definitions already fill the page.
-         * The exact, unranked total is already known.
-         * For sparse matches, one scan and a small sort cost less than potentially
-         * scanning twice; for nonzero offsets use the stable generic pagination. */
+        /* The hook requests the first page. Fill it by tier in (name, id)
+         * order; LIMIT 0 skips lower tiers when the page is already full.
+         * Use the label index to seek the middle tier without a full scan for
+         * projects with few or no routes. The exact, unranked total is known.
+         * For sparse matches and nonzero offsets use the generic pagination. */
         bool prefix_complete = have_prefix && prefix.complete;
         sqlite3_stmt *ids_stmt = NULL;
         if (!prefix_complete) {
-            char first_page_sql[CBM_SZ_4K];
+            char first_page_sql[CBM_SZ_8K];
             const char *ids_sql = ranged_sql ? ranged_sql : page_sql;
             if (!ranged_sql && !range_fallback && params->project && params->project[0] &&
                 offset <= 0 && out->total / limit >= ST_TIER_PAGE_MIN_MULTIPLE) {
@@ -7887,16 +7889,21 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
                     first_page_sql, sizeof(first_page_sql),
                     "WITH preferred AS MATERIALIZED ("
                     "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
-                    " AND n.label IN (" CBM_SQL_DEFINITION_LABELS
+                    " AND n.label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS
                     ") ORDER BY n.name,n.id LIMIT %d),"
-                    " remaining AS (SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_name "
-                    "WHERE "
-                    "(%s)"
+                    " routes AS MATERIALIZED ("
+                    "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_label WHERE (%s)"
+                    " AND n.label = 'Route' ORDER BY n.name,n.id"
+                    " LIMIT (%d - (SELECT COUNT(*) FROM preferred))),"
+                    " remaining AS ("
+                    "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
                     " AND n.label NOT IN (" CBM_SQL_DEFINITION_LABELS ") ORDER BY n.name,n.id"
-                    " LIMIT (%d - (SELECT COUNT(*) FROM preferred)))"
+                    " LIMIT (%d - (SELECT COUNT(*) FROM preferred) - (SELECT COUNT(*) FROM "
+                    "routes)))"
                     " SELECT id FROM (SELECT id,name,0 AS tier FROM preferred"
-                    " UNION ALL SELECT id,name,1 FROM remaining) ORDER BY tier,name,id",
-                    where, limit, where, limit);
+                    " UNION ALL SELECT id,name,1 FROM routes"
+                    " UNION ALL SELECT id,name,2 FROM remaining) ORDER BY tier,name,id",
+                    where, limit, where, limit, where, limit);
                 if (written > 0 && (size_t)written < sizeof(first_page_sql)) {
                     ids_sql = first_page_sql;
                 }

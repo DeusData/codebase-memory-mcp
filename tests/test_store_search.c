@@ -102,9 +102,9 @@ TEST(store_search_by_name_pattern) {
 
 /* #3062: the editor hook shows only five rows, so it asks search_graph to rank
  * the page in the store (prefer_definitions). That order is a store contract,
- * not a hook detail: jumpable definitions (callable, type-like, Route) first,
- * then the stable name order inside each tier. Without the flag the historical
- * name order must not move. */
+ * not a hook detail: callables and types first, routes next, then other
+ * labels, with stable name order within each tier. Without the flag the
+ * historical name order must not move. */
 TEST(store_search_prefer_definitions_ranks_definitions) {
     cbm_store_t *s = cbm_store_open_memory();
     ASSERT_NOT_NULL(s);
@@ -117,7 +117,7 @@ TEST(store_search_prefer_definitions_ranks_definitions) {
     } rows[] = {
         {"Variable", "cfgAlpha", "app/cfg.py"},        {"Module", "cfgModule", "app/cfg.py"},
         {"Variable", "cfgTestVar", "app/test_cfg.py"}, {"Class", "cfgTestClass", "app/test_cfg.py"},
-        {"Function", "cfgLoad", "app/cfg.py"},         {"Route", "cfgRoute", "app/routes.py"},
+        {"Function", "cfgLoad", "app/cfg.py"},         {"Route", "/api/cfg", "app/routes.py"},
         {"Method", "cfgTest", "app/test_cfg.py"},      {"Struct", "cfgStruct", "app/cfg.py"},
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
@@ -140,7 +140,7 @@ TEST(store_search_prefer_definitions_ranks_definitions) {
     ASSERT_EQ(cbm_store_search(s, &plain, &out), CBM_STORE_OK);
     ASSERT_EQ(out.total, 8);
     ASSERT_EQ(out.count, 5);
-    static const char *const by_name[] = {"cfgAlpha", "cfgLoad", "cfgModule", "cfgRoute",
+    static const char *const by_name[] = {"/api/cfg", "cfgAlpha", "cfgLoad", "cfgModule",
                                           "cfgStruct"};
     for (int i = 0; i < 5; i++) {
         ASSERT_STR_EQ(out.results[i].node.name, by_name[i]);
@@ -155,8 +155,8 @@ TEST(store_search_prefer_definitions_ranks_definitions) {
     ASSERT_EQ(cbm_store_search(s, &ranked, &out), CBM_STORE_OK);
     ASSERT_EQ(out.total, 8);
     ASSERT_EQ(out.count, 5);
-    static const char *const by_tier[] = {"cfgLoad", "cfgRoute", "cfgStruct", "cfgTest",
-                                          "cfgTestClass"};
+    static const char *const by_tier[] = {"cfgLoad", "cfgStruct", "cfgTest", "cfgTestClass",
+                                          "/api/cfg"};
     for (int i = 0; i < 5; i++) {
         ASSERT_STR_EQ(out.results[i].node.name, by_tier[i]);
     }
@@ -203,8 +203,8 @@ TEST(store_search_prefer_definitions_offset_is_stable) {
     ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
     ASSERT_EQ(out.total, 6);
     ASSERT_EQ(out.count, 2);
-    /* First page is cfgLoad, cfgRoute; the second starts at cfgStruct. */
-    ASSERT_STR_EQ(out.results[0].node.name, "cfgStruct");
+    /* First page is cfgLoad, cfgStruct; the second starts at cfgRoute. */
+    ASSERT_STR_EQ(out.results[0].node.name, "cfgRoute");
     ASSERT_STR_EQ(out.results[1].node.name, "cfgAlpha");
     cbm_store_search_free(&out);
 
@@ -213,7 +213,7 @@ TEST(store_search_prefer_definitions_offset_is_stable) {
 }
 
 /* With three pages of matches, the first page must actually take the tiered
- * early-exit path. Ties in both tiers straddle page boundaries. */
+ * early-exit path. Ties in the outer tiers straddle page boundaries. */
 enum { RANKED_PAGE_LIMIT = 3, RANKED_PAGE_TOTAL = 9 };
 
 static int seed_ranked_pages(cbm_store_t *s, bool mixed, int64_t *expected) {
@@ -226,7 +226,7 @@ static int seed_ranked_pages(cbm_store_t *s, bool mixed, int64_t *expected) {
         {"Function", "rankB"},
         {"Variable", "rankA"},
         {"Class", "rankB"},
-        {mixed ? "Variable" : "Route", "rankB"},
+        {"Route", "rankB"},
         {"Variable", "rankB"},
         {mixed ? "Variable" : "Function", "rankB"},
         {"Module", "rankC"},
@@ -244,8 +244,8 @@ static int seed_ranked_pages(cbm_store_t *s, bool mixed, int64_t *expected) {
     cbm_node_t unrelated = {
         .project = "p", .label = "Function", .name = "other", .qualified_name = "p.other"};
     ASSERT_GT(cbm_store_upsert_node(s, &unrelated), 0);
-    static const int full_order[] = {1, 3, 4, 6, 0, 2, 5, 7, 8};
-    static const int mixed_order[] = {1, 3, 0, 2, 4, 5, 6, 7, 8};
+    static const int full_order[] = {1, 3, 6, 4, 0, 2, 5, 7, 8};
+    static const int mixed_order[] = {1, 3, 4, 0, 2, 5, 6, 7, 8};
     const int *order = mixed ? mixed_order : full_order;
     for (int i = 0; i < RANKED_PAGE_TOTAL; i++) {
         expected[i] = ids[order[i]];
@@ -426,7 +426,7 @@ TEST(store_search_rank_prefix_tail) {
             char qn[64];
             snprintf(qn, sizeof(qn), "p.rank%d", i);
             cbm_node_t n = {.project = "p",
-                            .label = def ? "Route" : "Variable",
+                            .label = def ? "Function" : "Variable",
                             .name = i < MATCHES - 1 ? "rankA" : "rankB",
                             .qualified_name = qn};
             int64_t id = cbm_store_upsert_node(s, &n);
@@ -476,6 +476,70 @@ TEST(store_search_rank_prefix_tail) {
     PASS();
 }
 
+/* More than three pages of slash-prefixed routes sort before the real
+ * definitions. A prefix full of routes must fall through to the tiered query. */
+TEST(store_search_rank_prefix_routes_before_definitions_by_name) {
+    enum { ROUTES = 16, PAGE = 5, MATCHES = ROUTES + 3 };
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "p", "/tmp/p"), CBM_STORE_OK);
+    int64_t expected[MATCHES];
+    for (int i = 0; i < ROUTES; i++) {
+        char name[32], qn[64];
+        snprintf(name, sizeof(name), "/api/config/%02d", i);
+        snprintf(qn, sizeof(qn), "p.routes.%s", name);
+        cbm_node_t n = {.project = "p", .label = "Route", .name = name, .qualified_name = qn};
+        expected[i + 2] = cbm_store_upsert_node(s, &n);
+        ASSERT_GT(expected[i + 2], 0);
+    }
+    const cbm_node_t other[] = {
+        {.project = "p", .label = "Function", .name = "load_config", .qualified_name = "p.load"},
+        {.project = "p", .label = "Struct", .name = "z_config", .qualified_name = "p.config"},
+        {.project = "p", .label = "Variable", .name = "!config", .qualified_name = "p.var"},
+    };
+    expected[0] = cbm_store_upsert_node(s, &other[0]);
+    expected[1] = cbm_store_upsert_node(s, &other[1]);
+    expected[MATCHES - 1] = cbm_store_upsert_node(s, &other[2]);
+    ASSERT_GT(expected[0], 0);
+    ASSERT_GT(expected[1], 0);
+    ASSERT_GT(expected[MATCHES - 1], 0);
+
+    cbm_search_params_t p = {.project = "p",
+                             .name_pattern = ".*config.*",
+                             .min_degree = -1,
+                             .max_degree = -1,
+                             .limit = PAGE,
+                             .prefer_definitions = true};
+    rank_prefix_trace_t trace = {0};
+    sqlite3 *db = cbm_store_get_db(s);
+    sqlite3_trace_v2(db, SQLITE_TRACE_STMT, rank_prefix_trace, &trace);
+    cbm_search_output_t out = {0};
+    for (int offset = 0; offset < MATCHES; offset += PAGE) {
+        p.offset = offset;
+        ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+        ASSERT_EQ(out.total, MATCHES);
+        ASSERT_EQ(out.count, MATCHES - offset < PAGE ? MATCHES - offset : PAGE);
+        for (int i = 0; i < out.count; i++) {
+            ASSERT_EQ(out.results[i].node.id, expected[offset + i]);
+        }
+        cbm_store_search_free(&out);
+    }
+    ASSERT_EQ(trace.prefix, 1);
+    ASSERT_EQ(trace.tier, 1);
+    sqlite3_trace_v2(db, 0, NULL, NULL);
+
+    p.offset = 0;
+    p.prefer_definitions = false;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, MATCHES);
+    ASSERT_EQ(out.count, PAGE);
+    ASSERT_EQ(out.results[0].node.id, expected[MATCHES - 1]);
+    ASSERT_EQ(out.results[1].node.id, expected[2]);
+    cbm_store_search_free(&out);
+    cbm_store_close(s);
+    PASS();
+}
+
 /* A degree filter wraps the query in a subselect; prefer_definitions must still
  * put definitions first there (the inline ORDER BY fallback path). */
 TEST(store_search_prefer_definitions_with_degree_filter) {
@@ -489,8 +553,9 @@ TEST(store_search_prefer_definitions_with_degree_filter) {
         {"Variable", "degAVar"},
         {"Class", "degClass"},
         {"Function", "degFn"},
+        {"Route", "/api/deg"},
     };
-    int64_t ids[3];
+    int64_t ids[4];
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         char qn[96];
         snprintf(qn, sizeof(qn), "p.mod%zu.%s", i, rows[i].name);
@@ -515,11 +580,12 @@ TEST(store_search_prefer_definitions_with_degree_filter) {
                              .prefer_definitions = true};
     cbm_search_output_t out = {0};
     ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
-    ASSERT_EQ(out.total, 3);
-    ASSERT_EQ(out.count, 3);
+    ASSERT_EQ(out.total, 4);
+    ASSERT_EQ(out.count, 4);
     ASSERT_STR_EQ(out.results[0].node.name, "degClass");
     ASSERT_STR_EQ(out.results[1].node.name, "degFn");
-    ASSERT_STR_EQ(out.results[2].node.name, "degAVar");
+    ASSERT_STR_EQ(out.results[2].node.name, "/api/deg");
+    ASSERT_STR_EQ(out.results[3].node.name, "degAVar");
     cbm_store_search_free(&out);
 
     cbm_store_close(s);
@@ -2517,6 +2583,7 @@ SUITE(store_search) {
     RUN_TEST(store_search_ranked_range_without_name_index);
     RUN_TEST(store_search_rank_prefix_sparse);
     RUN_TEST(store_search_rank_prefix_tail);
+    RUN_TEST(store_search_rank_prefix_routes_before_definitions_by_name);
     RUN_TEST(store_search_prefer_definitions_with_degree_filter);
     RUN_TEST(store_search_empty_label_ignored);
     RUN_TEST(store_search_by_file_pattern);

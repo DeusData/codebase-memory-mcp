@@ -253,10 +253,9 @@ typedef struct {
     const char *kind;            /* a Resource's kind property ("Deployment"), NULL = any */
     const char *namespace_name;  /* the namespace of a Resource's obj_key, NULL = any */
     /* Opt-in ordering for callers that show only a handful of rows (#3062):
-     * rank a jumpable definition (CBM_SQL_DEFINITION_LABELS) ahead of the
-     * Variable/Module/Section/File rows a broad pattern also matches, then
-     * use (name, id) within each tier, even without other filters. Off by
-     * default, so existing callers retain their plain name order. */
+     * rank callables and type-like definitions first, routes second, and
+     * other labels last. Use (name, id) within each tier, even without other
+     * filters. Off by default, so existing callers retain plain name order. */
     bool prefer_definitions;
 } cbm_search_params_t;
 

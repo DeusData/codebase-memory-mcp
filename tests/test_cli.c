@@ -16080,9 +16080,8 @@ TEST(cli_hook_augment_prefers_definitions_beyond_the_first_page) {
     cbm_mcp_server_set_project(srv, proj);
     cbm_store_upsert_project(st, proj, "/tmp/hookproj");
 
-    /* Ten matches; the Function sorts ninth by name and must survive the
-     * five-row page. The tier is label-only: Class/Function/Method rows come
-     * before the Variables, and inside a tier the store keeps name order. */
+    /* Slash-prefixed routes sort before all code symbols by name. Four
+     * definitions must remain visible, then the first route (not a variable). */
     static const struct {
         const char *label;
         const char *name;
@@ -16098,6 +16097,8 @@ TEST(cli_hook_augment_prefers_definitions_beyond_the_first_page) {
         {"Variable", "config_f", "app/test_config.py"},
         {"Function", "load_config", "app/config.py"},
         {"Method", "test_config", "app/test_config.py"},
+        {"Route", "/api/config", "app/routes.py"},
+        {"Route", "/api/config/all", "app/routes.py"},
     };
     for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
         char qn[256];
@@ -16114,29 +16115,26 @@ TEST(cli_hook_augment_prefers_definitions_beyond_the_first_page) {
 
     char *ctx = cbm_hook_augment_query_context_for_testing(srv, proj, "config");
     ASSERT_NOT_NULL(ctx);
-    ASSERT_NOT_NULL(strstr(ctx, "5 of 10 graph symbol(s) match \"config\""));
+    ASSERT_NOT_NULL(strstr(ctx, "5 of 12 graph symbol(s) match \"config\""));
     ASSERT_TRUE(test_count_substring(ctx, "\n- ") == 5U);
 
     const char *cls = strstr(ctx, ".Config  app/config.py  Class");
     const char *test_cls = strstr(ctx, ".TestConfig  app/test_config.py  Class");
     const char *fn = strstr(ctx, ".load_config  app/config.py  Function");
     const char *method = strstr(ctx, ".test_config  app/test_config.py  Method");
-    const char *prod_var = strstr(ctx, ".config_a  app/config.py  Variable");
+    const char *route = strstr(ctx, "./api/config  app/routes.py  Route");
     ASSERT_NOT_NULL(cls);
     ASSERT_NOT_NULL(test_cls);
     ASSERT_NOT_NULL(fn);
     ASSERT_NOT_NULL(method);
-    ASSERT_NOT_NULL(prod_var);
-    /* Definition tier first, then name order: every Class/Function/Method row
-     * precedes the Variable rows, so the five-row page carries definitions a
-     * reader can jump to instead of the alphabetically first variables. */
+    ASSERT_NOT_NULL(route);
+    /* Class, Function and Method rows precede the first Route. */
     ASSERT_TRUE(cls < test_cls);
     ASSERT_TRUE(test_cls < fn);
     ASSERT_TRUE(fn < method);
-    ASSERT_TRUE(method < prod_var);
-    /* The last slot goes to the alphabetically first Variable; the other
-     * variables are past the five-row page. */
-    ASSERT_NULL(strstr(ctx, ".config_c  app/test_config.py  Variable"));
+    ASSERT_TRUE(method < route);
+    ASSERT_NULL(strstr(ctx, "./api/config/all  app/routes.py  Route"));
+    ASSERT_NULL(strstr(ctx, "  Variable"));
 
     free(ctx);
     cbm_mcp_server_free(srv);

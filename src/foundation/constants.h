@@ -111,10 +111,10 @@ enum { SKIP_ONE = 1, PAIR_LEN = 2 };
 /* Labels a reader can jump to as a definition: the callables and type-like
  * declarations above, plus Route (an HTTP route node names a handler or a
  * URL path a reader can jump to as well). search_graph's opt-in
- * prefer_definitions order uses this to keep definitions ahead of the
- * Variable/Module/Section/File rows a broad name pattern also matches; it is
- * not merged into CBM_SQL_CALLABLE_OR_TYPE_LABELS because callers that count
- * callables or types (metrics, layout, vector search) must not count routes. */
+ * prefer_definitions order puts callables and types first, Route second,
+ * and these labels as a whole above the Variable/Module/Section/File tier.
+ * Callers counting callables or types (metrics, layout, vector search) must
+ * still exclude routes. */
 #define CBM_SQL_DEFINITION_LABELS CBM_SQL_CALLABLE_OR_TYPE_LABELS ",'Route'"
 /* SQL mirror of cbm_label_is_relation() (Table/View/Model — data-lineage
  * nodes), pinned by tests/test_store_nodes.c the same way as the sets above. */
