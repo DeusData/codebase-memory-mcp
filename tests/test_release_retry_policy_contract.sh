@@ -13,7 +13,10 @@
 #     on two attempts, is deterministic, never retried;
 #   - a test leg that dies before its shard manifest is uploaded also fails
 #     `test / shard-completeness`; that derived failure must not block the
-#     leg's infra retry.
+#     leg's infra retry;
+#   - one run lost `memwaste / scaling-linux` and a test shard to a runner
+#     without Ubuntu package sources: a memwaste job's infrastructure step
+#     reruns, its lanes and a memwaste job without a failing step never do.
 # Pinned besides: the attempt cap, the trust checks, never-retry job families
 # (publishing, gates, a rejected approval), infra steps, a lost runner (steps
 # absent or null), the plan's retryable state collection, and that an unknown
@@ -135,9 +138,43 @@ expect("a refusing plan stops", decision(result) == "stop", result)
 # Never-retry families, whatever the step (incl. a rejected approval: publish-registries fails).
 for name in ("build / select-package", "verify", "package-registries", "publish-registries", "release-draft",
              "lint / lint", "security / security-static", "codeql / analyze (c-cpp)", "preflight",
-             "reconcile", "memwaste / event-linux", "test / shard-completeness"):
+             "reconcile", "test / shard-completeness"):
     code, result, _ = decide([job(name, "failure", failing=["Set up job"])])
     expect(f"'{name}' never retries", decision(result) == "stop" and "never retried" in result["reason"], result)
+
+# memwaste: its lanes are never retried, but a failed infrastructure step produced no
+# measurement and reruns. Real shape (release run 48639580923, 2026-12-10): a runner with an
+# empty ubuntu.sources (actions/runner-images#15501) failed "Install deps" in
+# memwaste / scaling-linux and "Install deps (Ubuntu)" in one test shard, Homebrew timed out
+# in "Install ccache (macOS)", and shard-completeness failed as their summary.
+code, result, _ = decide(GREEN + [
+    job("memwaste / scaling-linux", "failure", failing=["Install deps"]),
+    job("test / test-unix (ubuntu-latest, gcc, g++, 3/3)", "failure", failing=["Install deps (Ubuntu)"]),
+    job("test / test-unix (macos-15-intel, cc, c++, 1/1)", "failure", failing=["Install ccache (macOS)"]),
+    job("test / shard-completeness", "failure", failing=["Verify cross-shard union per leg"]),
+])
+expect("memwaste infra failure with test infra failures reruns",
+       decision(result) == "rerun" and result["measurement"] == [] and len(result["infra"]) == 3
+       and {"job": "memwaste / scaling-linux", "step": "Install deps"} in result["infra"], result)
+for step in ("Install deps", "Set up job", "Run actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"):
+    code, result, _ = decide(GREEN + [job("memwaste / event-linux", "failure", failing=[step])])
+    expect(f"memwaste infra step '{step}' reruns", decision(result) == "rerun" and result["infra"] == [
+        {"job": "memwaste / event-linux", "step": step}], result)
+for step in ("Event lane on this repository", "CPU scaling lane (src/ at 2x against 4x)",
+             "Access lane on this repository", "Ratchet (report-only)", "Upload report"):
+    code, result, _ = decide(GREEN + [job("memwaste / scaling-linux", "failure", failing=[step])])
+    expect(f"memwaste step '{step}' never retries", decision(result) == "stop" and "never retried" in result["reason"], result)
+code, result, _ = decide(GREEN + [{"name": "memwaste / event-macos", "conclusion": "failure", "steps": None}])
+expect("memwaste without a failing step (the lane may have taken the runner down) stops",
+       decision(result) == "stop" and "never retried" in result["reason"], result)
+code, result, _ = decide(GREEN + [job("memwaste / scaling-linux", "failure", failing=["Install deps"])],
+                         previous=GREEN + [job("memwaste / scaling-linux", "failure", failing=["Install deps"])],
+                         run_attempt=2)
+expect("memwaste infra failing the same way twice stops", decision(result) == "stop" and "same way" in result["reason"], result)
+# The exception is memwaste only: lint, security and CodeQL stay never retried at any step.
+for name in ("lint / lint", "security / security-static", "codeql / analyze (c-cpp)"):
+    code, result, _ = decide(GREEN + [job(name, "failure", failing=["Install deps"])])
+    expect(f"'{name}' infra step still never retries", decision(result) == "stop" and "never retried" in result["reason"], result)
 
 # A compile step is not on the allowlist: stop.
 code, result, _ = decide(GREEN + [job("build / build-unix (ubuntu-latest, linux, amd64)", "failure", failing=["Build release binary with UI"])])

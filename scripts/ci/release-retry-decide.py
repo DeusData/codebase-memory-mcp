@@ -22,7 +22,9 @@ step is positively known to be retryable. Unknown means stop.
   publish-registries, so a rejection is never retried either.
 * Infrastructure steps (job setup, checkout, downloads, toolchain installs,
   uploads, the plan's state collection) and a job that failed without any
-  failing step (a lost runner) are retried.
+  failing step (a lost runner) are retried. In a memwaste job only such an
+  infrastructure step is retried: an install that failed produced no
+  measurement, while the memwaste lanes themselves stay never retried.
 * The suite steps themselves (Test, Soak legs, Smoke test, ...) are retried as
   MEASUREMENT: a pass on a later attempt is published labelled "passed on
   retry" with the job named, so the flake gets attributed rather than hidden.
@@ -49,6 +51,11 @@ NEVER_RETRY_FAMILIES = (
     "build / select-package", "test / shard-completeness",
 )
 NEVER_RETRY_FAMILY_PREFIXES = ("lint", "security", "codeql", "memwaste")
+# Never-retry families whose failing INFRASTRUCTURE step is still retried. Release
+# run 48639580923 (2026-12-10) stopped because memwaste / scaling-linux ran on a
+# runner with an empty ubuntu.sources (actions/runner-images#15501) and its
+# "Install deps" step could not find clang.
+INFRA_RETRY_FAMILY_PREFIXES = ("memwaste",)
 
 # Fails only because a test leg it summarizes failed: rerun with that leg.
 DERIVED_FAMILIES = {"test / shard-completeness": "test / "}
@@ -99,9 +106,20 @@ def family_of(job_name):
     return job_name.split(" (", 1)[0]
 
 
+def _has_prefix(family, prefixes):
+    return any(family == prefix or family.startswith(prefix + " /") for prefix in prefixes)
+
+
 def never_retry_family(family):
-    return family in NEVER_RETRY_FAMILIES or any(
-        family == prefix or family.startswith(prefix + " /") for prefix in NEVER_RETRY_FAMILY_PREFIXES
+    return family in NEVER_RETRY_FAMILIES or _has_prefix(family, NEVER_RETRY_FAMILY_PREFIXES)
+
+
+def infra_retry_in_never_retry_family(family, step):
+    """True when a never-retry family failed only in a known infrastructure step."""
+    return (
+        step != NO_FAILING_STEP
+        and _has_prefix(family, INFRA_RETRY_FAMILY_PREFIXES)
+        and classify_step(family, step) == "infra"
     )
 
 
@@ -178,7 +196,7 @@ def decide(run, jobs, previous_jobs=None):
         derived_from = DERIVED_FAMILIES.get(family)
         if derived_from and any(f.startswith(derived_from) and f != family for f in failed_families):
             continue  # reruns together with the failed leg it summarizes
-        if never_retry_family(family):
+        if never_retry_family(family) and not infra_retry_in_never_retry_family(family, step):
             return stop(f"'{job}' failed; that job is never retried", attempt)
         if step == NO_FAILING_STEP:
             infra.append({"job": job, "step": step})
