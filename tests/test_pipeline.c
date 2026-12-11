@@ -33239,6 +33239,36 @@ TEST(registry_fuzzy_no_import_map_passthrough) {
     PASS();
 }
 
+TEST(registry_cpp_member_call_never_binds_a_free_function) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "size", "proj.fmt.core.size", "Function", false);
+    cbm_registry_add(reg, "size", "proj.util.vec.Vec.size", "Method", false);
+    cbm_registry_add(reg, "isOk", "proj.catch.Catch.isOk", "Function", false);
+    cbm_registry_add(reg, "data", "proj.fmt.core.data", "Function", false);
+    const struct {
+        const char *callee;
+        const char *module;
+        const char *expected;
+    } calls[] = {
+        {"v.size", "proj.util.vec", "proj.util.vec.Vec.size"},
+        {"result.isOk", "proj.app.main", NULL},
+        {"s.data", "proj.fmt.core", NULL},
+        {"isOk", "proj.app.main", "proj.catch.Catch.isOk"},
+        {"Catch::isOk", "proj.app.main", "proj.catch.Catch.isOk"},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, calls[i].callee, calls[i].module,
+                                                            NULL, NULL, 0, CBM_LANG_CPP);
+        if (calls[i].expected) {
+            ASSERT_STR_EQ(r.qualified_name, calls[i].expected);
+        } else {
+            ASSERT_NULL(r.qualified_name);
+        }
+    }
+    cbm_registry_free(reg);
+    PASS();
+}
+
 TEST(registry_find_by_name) {
     cbm_registry_t *reg = cbm_registry_new();
     cbm_registry_add(reg, "Foo", "proj.pkg.Foo", "Function", false);
@@ -41632,6 +41662,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_calls_args_overlong_argument_stops_cleanly);
     /* The base-binding front against a full index, on its own inputs. */
     RUN_TEST(pipeline_python_base_front_never_disagrees);
+    RUN_TEST(registry_cpp_member_call_never_binds_a_free_function);
 }
 
 /* Focused semantic-manifest and publication contracts. Kept separate from the

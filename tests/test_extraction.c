@@ -7251,6 +7251,53 @@ TEST(cpp_out_of_line_ctor_dtor_caller_attribution) {
     PASS();
 }
 
+TEST(cpp_template_out_of_line_method_is_a_method_of_its_class) {
+    CBMFileResult *r = extract("int helper(int x) { return x; }\n"
+                               "template <typename T> int Pool::Evict(T x) { return helper(1); }\n"
+                               "template <> inline void Pool::Begin(int x) { helper(2); }\n"
+                               "template <typename T> void Vec<T>::push(T x) { helper(3); }\n"
+                               "template <> void Vec<int>::clear() { helper(4); }\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Method", "Evict"));
+    ASSERT(has_def(r, "Method", "Begin"));
+    ASSERT(!has_def(r, "Function", "Evict"));
+    ASSERT(!has_def(r, "Function", "Begin"));
+    int attributed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *owner = r->calls.items[i].enclosing_func_qn;
+        if (strcmp(r->calls.items[i].callee_name, "helper") != 0 || !owner) {
+            continue;
+        }
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->label, "Method") == 0 && def->parent_class &&
+                strcmp(def->qualified_name, owner) == 0) {
+                attributed++;
+            }
+        }
+    }
+    ASSERT_EQ(attributed, 4);
+    const struct {
+        const char *name;
+        const char *parent;
+    } parents[] = {{"push", "t.m.Vec"}, {"clear", "t.m.Vec<int>"}};
+    for (size_t p = 0; p < sizeof(parents) / sizeof(parents[0]); p++) {
+        int found = 0;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->name, parents[p].name) == 0 && def->parent_class &&
+                strcmp(def->parent_class, parents[p].parent) == 0) {
+                found++;
+            }
+        }
+        ASSERT_EQ(found, 1);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Wolfram parse (simple assignment) --- */
 TEST(wolfram_parse) {
     CBMFileResult *r = extract("x = 42;\ny = x + 1;\n", CBM_LANG_WOLFRAM, "t", "simple.wl");
@@ -19852,6 +19899,7 @@ SUITE(extraction) {
     RUN_TEST(c_caller_attribution);
     RUN_TEST(cpp_out_of_line_method_caller_attribution);
     RUN_TEST(cpp_out_of_line_ctor_dtor_caller_attribution);
+    RUN_TEST(cpp_template_out_of_line_method_is_a_method_of_its_class);
     RUN_TEST(wolfram_parse);
     RUN_TEST(wolfram_import);
     RUN_TEST(wolfram_nested_def);

@@ -214,6 +214,8 @@ TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang);
 // def extractor — drift dropped the class qualifier from in-body calls (#554/#621).
 char *cbm_cpp_out_of_line_parent_class(CBMArena *a, TSNode node, const char *source);
 
+TSNode cbm_cpp_class_template_scope(TSNode scope);
+
 /* Go: resolve a method_declaration's receiver parameter_list down to the bare
  * receiver type_identifier (unwrapping pointer_type / generic_type). Shared by
  * def extraction (extract_defs.c) and call-scope attribution
