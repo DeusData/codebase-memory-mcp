@@ -2085,6 +2085,116 @@ TEST(cypher_skill_dead_code_recipe_excludes_referenced_callbacks) {
     PASS();
 }
 
+TEST(cypher_where_refuses_a_variable_no_match_or_with_binds) {
+    cbm_store_t *s = setup_cypher_store();
+    const struct {
+        const char *query;
+        bool refused;
+        int rows;
+    } cases[] = {
+        {"MATCH (f:Function) WHERE zz.name = \"x\" RETURN f.name", true, 0},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a WHERE b.name = \"SubmitOrder\" RETURN a.name",
+         true, 0},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a WHERE a.name = b.name RETURN a.name", true, 0},
+        {"MATCH (f:Function) WHERE toLower(zz.name) = \"x\" RETURN f.name", true, 0},
+        {"MATCH (f:Function) WHERE coalesce(zz.start_line, 0) > 1 RETURN f.name", true, 0},
+        {"MATCH (f:Function) WHERE zz:Function RETURN f.name", true, 0},
+        {"MATCH (a:Function)-[r:CALLS]->(b) WHERE type(r) = \"CALLS\" AND b.name = \"SubmitOrder\" "
+         "RETURN a.name",
+         false, 1},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a, count(b) AS calls WHERE calls > 1 RETURN a.name",
+         false, 1},
+        {"MATCH (a:Function)-[:CALLS]->(b) WHERE a.name = b.name RETURN a.name", false, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, cases[i].query, "test", 0, &r);
+        ASSERT_EQ(rc != 0, cases[i].refused);
+        ASSERT_EQ(r.row_count, cases[i].rows);
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_with_aggregate_over_no_rows_reports_the_empty_group) {
+    cbm_store_t *s = setup_cypher_store();
+    const struct {
+        const char *query;
+        int rows;
+        const char *value;
+    } cases[] = {
+        {"MATCH (f:Function) WHERE f.name = \"zzz\" WITH count(f) AS n RETURN n", 1, "0"},
+        {"MATCH (f:Function) WHERE f.name = \"zzz\" WITH sum(f.start_line) AS n RETURN n", 1, "0"},
+        {"MATCH (f:Function) WHERE f.name = \"zzz\" WITH count(f) AS n WHERE n > 0 RETURN n", 0,
+         NULL},
+        {"MATCH (f:Function) WHERE f.name = \"zzz\" WITH f.name AS k, count(f) AS n RETURN k, n", 0,
+         NULL},
+        {"MATCH (f:Function) WHERE f.name = \"zzz\" RETURN count(f)", 1, "0"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, cases[i].query, "test", 0, &r);
+        ASSERT_EQ(rc, 0);
+        ASSERT_EQ(r.row_count, cases[i].rows);
+        if (cases[i].value) {
+            ASSERT_STR_EQ(r.rows[0][0], cases[i].value);
+        }
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_order_by_an_unreturned_expression_sorts_or_is_refused) {
+    cbm_store_t *s = setup_cypher_store();
+    const struct {
+        const char *query;
+        bool refused;
+        int rows;
+        const char *first;
+        int cols;
+    } cases[] = {
+        {"MATCH (f:Function) WITH f.qualified_name AS q ORDER BY f.name DESC LIMIT 1 RETURN q",
+         false, 1, "test.ValidateOrder", 1},
+        {"MATCH (f:Function) WITH f.qualified_name AS q ORDER BY f.name RETURN q", false, 4,
+         "test.HandleOrder", 1},
+        {"MATCH (f:Function) RETURN f.qualified_name ORDER BY f.name DESC LIMIT 1", false, 1,
+         "test.ValidateOrder", 1},
+        {"MATCH (f:Function) RETURN f.name AS n ORDER BY f.name DESC LIMIT 1", false, 1,
+         "ValidateOrder", 1},
+        {"MATCH (f:Function) RETURN * ORDER BY f.name DESC LIMIT 1", false, 1, "ValidateOrder", 4},
+        {"MATCH (f:Function) RETURN * ORDER BY f.end_line DESC LIMIT 1", false, 1, "HandleOrder",
+         4},
+        {"MATCH (f:Function) WITH f RETURN f.qualified_name ORDER BY f.name DESC LIMIT 1", false, 1,
+         "test.ValidateOrder", 1},
+        {"MATCH (f:Function) WITH DISTINCT f.qualified_name AS q ORDER BY f.name RETURN q", true, 0,
+         NULL, 1},
+        {"MATCH (f:Function) WITH count(f) AS n ORDER BY f.name RETURN n", true, 0, NULL, 1},
+        {"MATCH (f:Function) WITH f.name AS n ORDER BY zz.name RETURN n", true, 0, NULL, 1},
+        {"MATCH (f:Function) RETURN DISTINCT f.qualified_name ORDER BY f.name", true, 0, NULL, 1},
+        {"MATCH (f:Function) RETURN count(f) ORDER BY f.name", true, 0, NULL, 1},
+        {"MATCH (f:Function) RETURN f.name ORDER BY count(f)", true, 0, NULL, 1},
+        {"MATCH (f:Function) WITH f, count(f) AS c ORDER BY count(f) RETURN c", true, 0, NULL, 1},
+        {"MATCH (f:Function) RETURN count(f) ORDER BY count(f)", false, 1, "4", 1},
+        {"MATCH (f:Function) RETURN f.name ORDER BY zz.name", true, 0, NULL, 1},
+        {"MATCH (f:Function) WITH f.name AS n RETURN n ORDER BY f.name", true, 0, NULL, 1},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, cases[i].query, "test", 0, &r);
+        ASSERT_EQ(rc != 0, cases[i].refused);
+        ASSERT_EQ(r.row_count, cases[i].rows);
+        if (cases[i].first) {
+            ASSERT_EQ(r.col_count, cases[i].cols);
+            ASSERT_STR_EQ(r.rows[0][0], cases[i].first);
+        }
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(cypher_exists_has_outgoing_calls) {
     /* EXISTS { (f)-[:CALLS]->() } → functions that call something.
      * HandleOrder (→ValidateOrder, →LogError) and ValidateOrder (→SubmitOrder). */
@@ -6846,6 +6956,9 @@ SUITE(cypher) {
     RUN_TEST(cypher_multi_prop_projection_no_alias);
     RUN_TEST(cypher_exists_no_callers);
     RUN_TEST(cypher_skill_dead_code_recipe_excludes_referenced_callbacks);
+    RUN_TEST(cypher_where_refuses_a_variable_no_match_or_with_binds);
+    RUN_TEST(cypher_with_aggregate_over_no_rows_reports_the_empty_group);
+    RUN_TEST(cypher_order_by_an_unreturned_expression_sorts_or_is_refused);
     RUN_TEST(cypher_exists_has_outgoing_calls);
     RUN_TEST(cypher_exec_calls_relationship);
     RUN_TEST(cypher_exec_calls_with_where);

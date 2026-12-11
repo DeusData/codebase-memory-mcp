@@ -362,8 +362,15 @@ int cbm_cypher_parse(const char *query, cbm_query_t **out, char **error);
 /* Free a query AST. */
 void cbm_query_free(cbm_query_t *q);
 
-char *cbm_cypher_where_scope_error(const cbm_where_clause_t *where, const char *const *names,
-                                   int name_count);
+bool cbm_with_binds_name(const cbm_return_clause_t *wc, const char *name, bool node_only);
+
+bool cbm_with_sorts_unprojected(const cbm_return_clause_t *wc, const char *key);
+
+bool cbm_query_binds_name(const cbm_query_t *q, const char *name, bool node_only);
+
+bool cbm_cypher_aggregates_only(const cbm_return_clause_t *clause);
+
+const char *cbm_cypher_empty_aggregate(const char *func);
 
 /* Test-only (#601): force the wall-clock execution budget in milliseconds for
  * subsequent queries on the calling thread. 0 = trip on the first hot-loop
