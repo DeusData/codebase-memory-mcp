@@ -1036,6 +1036,109 @@ TEST(resolve_qualified_callee_past_candidate_cap_issue2924) {
     PASS();
 }
 
+/* Past the cap, the tail answers only for a qualifier that names this
+ * project's own namespace: a dependency's name that ends like a project
+ * definition abstains, as it did before the cap was lifted for tails. */
+static cbm_registry_t *crowded_registry(const char *name, const char *label) {
+    cbm_registry_t *r = cbm_registry_new();
+    for (int i = 0; i < 300; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "proj.pad%d.S.%s", i, name);
+        cbm_registry_add(r, name, qn, label, false);
+    }
+    return r;
+}
+
+static bool resolves_to(cbm_resolution_t res, const char *qn) {
+    return res.qualified_name && strcmp(res.qualified_name, qn) == 0 &&
+           strcmp(res.strategy, "qualified_suffix") == 0;
+}
+
+static bool unresolved(cbm_resolution_t res) {
+    return res.qualified_name == NULL || res.qualified_name[0] == '\0';
+}
+
+TEST(resolve_past_cap_rust_dependency_root_abstains_issue2924) {
+    /* tokio: `use std::sync::atomic::AtomicUsize;` then `AtomicUsize::new(0)`
+     * must not land on the project's own loom shim. */
+    cbm_registry_t *r = crowded_registry("new", "Method");
+    cbm_registry_add(r, "new", "proj.loom.shim.AtomicUsize.new", "Method", false);
+    cbm_registry_add(r, "new", "proj.shapes.Square.new", "Method", false);
+    /* The project's own namespaces, as the caller reaches them. */
+    ASSERT_TRUE(unresolved(
+        cbm_registry_resolve_lang(r, "AtomicUsize::new", "proj.sync.x", NULL, NULL, 0, CBM_LANG_RUST)));
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "atomic::AtomicUsize::new", "proj.sync.x",
+                                                     NULL, NULL, 0, CBM_LANG_RUST)));
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "shapes::Square::new", "proj.app.run",
+                                                      NULL, NULL, 0, CBM_LANG_RUST),
+                            "proj.shapes.Square.new"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_rust_sibling_namespace_and_import_resolve_issue2924) {
+    cbm_registry_t *r = crowded_registry("new", "Method");
+    cbm_registry_add(r, "new", "proj.loom.shim.AtomicUsize.new", "Method", false);
+    /* The same tail needs the caller beside it, or an import that bound its root. */
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "shim::AtomicUsize::new", "proj.sync.x",
+                                                     NULL, NULL, 0, CBM_LANG_RUST)));
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "shim::AtomicUsize::new", "proj.loom.x",
+                                                      NULL, NULL, 0, CBM_LANG_RUST),
+                            "proj.loom.shim.AtomicUsize.new"));
+    const char *keys[] = {"shim"};
+    const char *vals[] = {"proj.elsewhere.unrelated"};
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "shim::AtomicUsize::new", "proj.sync.x",
+                                                      keys, vals, 1, CBM_LANG_RUST),
+                            "proj.loom.shim.AtomicUsize.new"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_go_external_package_abstains_issue2924) {
+    /* `http.Get` on net/http, with a project package of the same name. */
+    cbm_registry_t *r = crowded_registry("Get", "Function");
+    cbm_registry_add(r, "Get", "proj.internal.http.Get", "Function", false);
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "http.Get", "proj.cmd.main", NULL, NULL, 0,
+                                                     CBM_LANG_GO)));
+    /* From inside that package's own tree it is the project's. */
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "http.Get", "proj.internal.http.client",
+                                                      NULL, NULL, 0, CBM_LANG_GO),
+                            "proj.internal.http.Get"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_ruby_external_constant_abstains_issue2924) {
+    /* A gem's `Faraday::Connection.new` against a project shim that ends alike. */
+    cbm_registry_t *r = crowded_registry("new", "Method");
+    cbm_registry_add(r, "new", "proj.lib.shim.Faraday.Connection.new", "Method", false);
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "Faraday::Connection.new",
+                                                     "proj.app.client", NULL, NULL, 0,
+                                                     CBM_LANG_RUBY)));
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "Faraday::Connection.new",
+                                                      "proj.lib.shim.client", NULL, NULL, 0,
+                                                      CBM_LANG_RUBY),
+                            "proj.lib.shim.Faraday.Connection.new"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_base_name_leaves_members_out_issue2924) {
+    /* A qualified base-class name past the cap: a Method whose QN ends alike
+     * competes for it unless members are left out, as for a base elsewhere. */
+    cbm_registry_t *r = crowded_registry("Base", "Method");
+    cbm_registry_add(r, "Base", "proj.ns.Base", "Class", false);
+    cbm_registry_add(r, "Base", "proj.other.ns.Base", "Method", false);
+    ASSERT_TRUE(resolves_to(
+        cbm_registry_resolve_base(r, "ns::Base", "proj.app.run", NULL, NULL, 0, CBM_LANG_RUST),
+        "proj.ns.Base"));
+    /* An ordinary reference still counts the Method, so the tail is shared. */
+    ASSERT_TRUE(unresolved(
+        cbm_registry_resolve_lang(r, "ns::Base", "proj.app.run", NULL, NULL, 0, CBM_LANG_RUST)));
+    cbm_registry_free(r);
+    PASS();
+}
+
 /* ── Import map suffix resolution ─────────────────────────────── */
 
 TEST(resolve_import_map_suffix) {
@@ -3992,6 +4095,11 @@ SUITE(registry) {
     RUN_TEST(resolve_suffix_match);
     RUN_TEST(resolve_caps_unresolvably_ambiguous_names);
     RUN_TEST(resolve_qualified_callee_past_candidate_cap_issue2924);
+    RUN_TEST(resolve_past_cap_rust_dependency_root_abstains_issue2924);
+    RUN_TEST(resolve_past_cap_rust_sibling_namespace_and_import_resolve_issue2924);
+    RUN_TEST(resolve_past_cap_go_external_package_abstains_issue2924);
+    RUN_TEST(resolve_past_cap_ruby_external_constant_abstains_issue2924);
+    RUN_TEST(resolve_past_cap_base_name_leaves_members_out_issue2924);
     RUN_TEST(resolve_import_map_suffix);
     /* Import reachability */
     RUN_TEST(resolve_is_import_reachable);
