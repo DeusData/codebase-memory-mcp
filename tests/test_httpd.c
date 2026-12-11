@@ -2887,6 +2887,35 @@ TEST(ui_server_project_health_timestamp_and_no_watcher) {
     PASS();
 }
 
+TEST(ui_server_project_health_count_failure_not_healthy) {
+    ui_delete_fixture_t fx;
+    ASSERT_EQ(ui_delete_fixture_init(&fx), 0);
+    char db_path[1024];
+    ui_delete_db_path(&fx, "health-counts", db_path, sizeof(db_path));
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_project(store, "health-counts", fx.root_dir), CBM_STORE_OK);
+    cbm_store_close(store);
+    sqlite3 *db = NULL;
+    ASSERT_EQ(sqlite3_open(db_path, &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "DROP TABLE nodes; DROP TABLE edges;", NULL, NULL, NULL), SQLITE_OK);
+    sqlite3_close(db);
+
+    th_server_t server;
+    ASSERT_EQ(th_server_start(&server), 0);
+    char response[4096];
+    int length = th_http(cbm_http_server_port(server.srv),
+                         "GET /api/project-health?name=health-counts HTTP/1.1\r\n\r\n", response,
+                         sizeof(response));
+    th_server_stop(&server);
+    ui_delete_fixture_cleanup(&fx);
+    ASSERT_GT(length, 0);
+    ASSERT_EQ(th_status(response), 200);
+    ASSERT_NOT_NULL(strstr(response, "\"status\":\"corrupt\""));
+    ASSERT_NULL(strstr(response, "\"nodes\""));
+    PASS();
+}
+
 static void *ui_health_watcher_run(void *opaque) {
     (void)cbm_watcher_run(opaque, 10);
     return NULL;
@@ -4136,6 +4165,7 @@ SUITE(httpd) {
     RUN_TEST(ui_server_delete_project_invalid_name_keeps_watch);
     RUN_TEST(ui_server_delete_project_unlink_failure_keeps_watch);
     RUN_TEST(ui_server_project_health_timestamp_and_no_watcher);
+    RUN_TEST(ui_server_project_health_count_failure_not_healthy);
     RUN_TEST(ui_server_project_health_live_watcher_state);
     RUN_TEST(ui_server_ui_config_detects_zh_accept_language);
     RUN_TEST(ui_server_ui_config_includes_serving_version_issue1820);
