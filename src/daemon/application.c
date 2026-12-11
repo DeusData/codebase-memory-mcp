@@ -131,6 +131,9 @@ struct cbm_daemon_application_session {
     cbm_mcp_tool_profile_t tool_profile;
     char *hook_event;
     char *hook_dialect;
+    /* #2534: the refused root already logged, so repeated watch refreshes and
+     * retries on the same root do not repeat the skip line. */
+    char *refused_root_logged;
     bool session_cancelled;
     bool request_active;
     cbm_daemon_runtime_application_token_t active_request_token;
@@ -613,7 +616,7 @@ static void application_release_session_watch_locked(cbm_daemon_application_sess
     }
 }
 
-static bool application_session_workspace_allowed(const cbm_daemon_application_session_t *session,
+static bool application_session_workspace_allowed(cbm_daemon_application_session_t *session,
                                                   const char *operation) {
     const char *root = session ? cbm_mcp_server_session_root(session->mcp) : NULL;
     char boundary_error[CBM_SZ_1K];
@@ -622,11 +625,25 @@ static bool application_session_workspace_allowed(const cbm_daemon_application_s
         cbm_workspace_root_allowed(root, cbm_workspace_home_dir(), cbm_workspace_cache_dir(),
                                    cbm_mcp_server_allowed_root(session->mcp), boundary_error,
                                    sizeof(boundary_error));
-    if (!allowed) {
+    if (allowed) {
+        if (!session) {
+            return true;
+        }
+        free(session->refused_root_logged);
+        session->refused_root_logged = NULL;
+        return true;
+    }
+    if (!session) {
+        return false;
+    }
+    const char *key = root && root[0] ? root : "";
+    if (!session->refused_root_logged || strcmp(session->refused_root_logged, key) != 0) {
+        free(session->refused_root_logged);
+        session->refused_root_logged = cbm_strdup(key);
         cbm_log_info("daemon.workspace.skipped", "operation", operation, "detail",
                      root && root[0] ? boundary_error : "session root is unavailable");
     }
-    return allowed;
+    return false;
 }
 
 /* Caller holds application->mutex. */
@@ -3799,6 +3816,7 @@ static void application_session_close(void *context,
         }
     }
     cbm_mcp_server_free(session->mcp);
+    free(session->refused_root_logged);
     free(session->hook_event);
     free(session->hook_dialect);
     free(session);
