@@ -294,6 +294,9 @@ typedef struct {
      * singleton side of its class. False for every instance method and every
      * other language. */
     bool is_singleton;
+    /* C# only: an extension method (`static R M(this T self, ...)`),
+     * callable as `x.M(...)` on any `x` its first parameter's type admits. */
+    bool is_extension;
     /* Ruby only, on a class/module def: the `include`/`prepend`/`extend`
      * macros of its body as "|"-separated "<k>:<Const>" pairs, k one of i, p,
      * e, in source order ("i:Auditable|e:Finders"). NULL when none. */

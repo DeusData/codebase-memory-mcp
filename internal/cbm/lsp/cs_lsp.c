@@ -824,6 +824,11 @@ static const CBMRegisteredFunc *cs_lookup_extension(CSLSPContext *ctx, const cha
     cbm_registry_free_funcs_by_short_name_chain(ctx->registry, method_name, &ext_it);
     const CBMRegisteredFunc *best = NULL;
     int best_idx = -1;
+    /* A receiver that is a type parameter (`this TB b where TB : Base`) or a
+     * type the registry does not hold: callable on more than one type, so it
+     * is taken only when no candidate names the receiver's own type. */
+    const CBMRegisteredFunc *open = NULL;
+    int open_idx = -1;
     int i;
     while ((i = cbm_free_func_iter_next(&ext_it)) >= 0) {
         const CBMRegisteredFunc *cand = &ext_it.reg->funcs[i];
@@ -846,6 +851,21 @@ static const CBMRegisteredFunc *cs_lookup_extension(CSLSPContext *ctx, const cha
         const char *p0 = sig->data.func.param_names[0];
         if (strncmp(p0, "this", 4) != 0)
             continue;
+        /* A project extension on `object` applies to every receiver, so it is
+         * only right where no instance method of that name fits, which an
+         * unresolved instance call cannot show: binding it would draw every
+         * call the resolver missed (`policy.ExecuteAsync(...)`) to it. */
+        if ((cand->flags & CBM_FUNC_FLAG_CS_EXTENSION) && first->kind == CBM_TYPE_NAMED &&
+            first->data.named.qualified_name &&
+            strcmp(first->data.named.qualified_name, "System.Object") == 0)
+            continue;
+        if (cbm_type_is_unknown(first) || first->kind == CBM_TYPE_TYPE_PARAM) {
+            if (open_idx < 0 || i < open_idx) {
+                open = cand;
+                open_idx = i;
+            }
+            continue;
+        }
 
         /* Receiver compatibility: NAMED receiver must match receiver_qn or
          * one of receiver_qn's bases. TEMPLATE receiver (e.g. IEnumerable<T>)
@@ -891,7 +911,7 @@ static const CBMRegisteredFunc *cs_lookup_extension(CSLSPContext *ctx, const cha
             best_idx = i;
         }
     }
-    return best;
+    return best ? best : open;
 }
 
 /* ── type AST parsing ───────────────────────────────────────────── */
@@ -3207,6 +3227,30 @@ static void cs_parse_signature(CBMArena *arena, const char *signature, CSLSPCont
     }
 }
 
+/* An extension method is also registered as a free function, first parameter
+ * named "this": the shape cs_lookup_extension reads. `first` is its receiver
+ * type when known; unknown stands for a type parameter or an unresolved type. */
+static void cs_register_extension_twin(CBMArena *arena, CBMTypeRegistry *reg,
+                                       const CBMRegisteredFunc *method, const CBMType *first) {
+    const char **names = (const char **)cbm_arena_alloc(arena, 2 * sizeof(*names));
+    const CBMType **types = (const CBMType **)cbm_arena_alloc(arena, 2 * sizeof(*types));
+    if (!names || !types) {
+        return;
+    }
+    names[0] = "this";
+    names[1] = NULL;
+    types[0] = first ? first : cbm_type_unknown();
+    types[1] = NULL;
+    CBMRegisteredFunc twin = *method;
+    twin.receiver_type = NULL;
+    twin.flags |= CBM_FUNC_FLAG_CS_EXTENSION;
+    const CBMType *const *rets = method->signature && method->signature->kind == CBM_TYPE_FUNC
+                                     ? method->signature->data.func.return_types
+                                     : NULL;
+    twin.signature = cbm_type_func(arena, names, types, (const CBMType **)rets);
+    cbm_registry_add_func(reg, twin);
+}
+
 static void cs_register_type_decls(CSLSPContext *ctx, CBMTypeRegistry *reg, TSNode root) {
     /* We rely on CBMFileResult.defs entries already being filled by the
      * unified extractor. This function is reserved for future expansions
@@ -3784,6 +3828,18 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
             }
             rf.signature = cbm_type_func(arena, NULL, NULL, rets);
             cbm_registry_add_func(&reg, rf);
+            if (d->is_extension) {
+                /* The parameter types are read later, with the file's usings; only
+                 * an `object` receiver must be known now (cs_lookup_extension). */
+                const char *t0 = d->signature_param_count > 0 && d->signature_param_types
+                                     ? d->signature_param_types[0]
+                                     : NULL;
+                const CBMType *first =
+                    t0 && (strcmp(t0, "object") == 0 || strcmp(t0, "System.Object") == 0)
+                        ? cbm_type_named(arena, "System.Object")
+                        : NULL;
+                cs_register_extension_twin(arena, &reg, &rf, first);
+            }
         }
     }
 
@@ -3996,6 +4052,15 @@ static void cs_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDe
                 cs_signature_param_type_adapter, &parser_ctx);
             rf.signature = cbm_type_func(arena, NULL, param_types, rets);
             cbm_registry_add_func(reg, rf);
+            if (d->is_extension) {
+                const CBMType *first = param_types && param_types[0] ? param_types[0] : NULL;
+                /* A type parameter (`this TB b`) has no registered type: open. */
+                if (first && first->kind == CBM_TYPE_NAMED &&
+                    !cbm_registry_lookup_type(reg, first->data.named.qualified_name)) {
+                    first = NULL;
+                }
+                cs_register_extension_twin(arena, reg, &rf, first);
+            }
         }
     }
 }
