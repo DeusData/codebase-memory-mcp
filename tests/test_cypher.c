@@ -1921,6 +1921,36 @@ TEST(cypher_issue874_where_coalesce_numeric) {
     PASS();
 }
 
+TEST(cypher_where_scalar_functions_filter_rows) {
+    cbm_store_t *s = setup_cypher_store();
+    cbm_cypher_result_t r = {0};
+    int rc = cbm_cypher_execute(s, "MATCH (a)-[r]->(b) WHERE type(r) = \"CALLS\" RETURN a.name, b.name",
+                                "test", 0, &r);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r.row_count, 3);
+    cbm_cypher_result_free(&r);
+
+    cbm_cypher_result_t r2 = {0};
+    rc = cbm_cypher_execute(s, "MATCH (a)-[r]->(b) WHERE type(r) = \"DEFINES\" RETURN a.name",
+                            "test", 0, &r2);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r2.row_count, 1);
+    ASSERT_STR_EQ(r2.rows[0][0], "main");
+    cbm_cypher_result_free(&r2);
+
+    cbm_cypher_result_t r3 = {0};
+    rc = cbm_cypher_execute(
+        s, "MATCH (f:Function) WHERE toLower(f.name) = \"handleorder\" RETURN f.name", "test", 0,
+        &r3);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(r3.row_count, 1);
+    ASSERT_STR_EQ(r3.rows[0][0], "HandleOrder");
+    cbm_cypher_result_free(&r3);
+
+    cbm_store_close(s);
+    PASS();
+}
+
 /* issue #874: coalesce() in WHERE with a string fallback and first-arg-wins. */
 TEST(cypher_issue874_where_coalesce_string) {
     cbm_store_t *s = setup_cypher_store();
@@ -6758,6 +6788,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_func_multiarg);
     RUN_TEST(cypher_issue874_where_coalesce_numeric);
     RUN_TEST(cypher_issue874_where_coalesce_string);
+    RUN_TEST(cypher_where_scalar_functions_filter_rows);
     RUN_TEST(cypher_issue874_where_coalesce_not_and);
     RUN_TEST(cypher_issue874_where_substring);
     RUN_TEST(cypher_issue874_where_unsupported_func_error);
