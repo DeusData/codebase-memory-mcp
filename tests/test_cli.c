@@ -9173,14 +9173,22 @@ TEST(cli_minimax_code_install_follows_data_dir) {
     char *argv[] = {"uninstall", "--yes"};
     int uninstall_rc = cli_test_cmd_uninstall(2, argv);
     char *data_after_uninstall = read_test_file_alloc(data_mcp);
-    bool removed = data_after_uninstall &&
-                   strstr(data_after_uninstall, "codebase-memory-mcp") == NULL &&
-                   stat(data_skill, &state) != 0;
+    char *instructions_after_uninstall = read_test_file_alloc(data_instructions);
+    bool removed =
+        data_after_uninstall && strstr(data_after_uninstall, "codebase-memory-mcp") == NULL &&
+        stat(data_skill, &state) != 0 &&
+        (!instructions_after_uninstall ||
+         strstr(instructions_after_uninstall, "<!-- codebase-memory-mcp:start -->") == NULL);
     free(data_after_uninstall);
+    free(instructions_after_uninstall);
 
     cbm_unsetenv("MINIMAX_DATA_DIR");
     cbm_install_agent_configs(tmpdir, binary, false, false);
     bool default_installed = test_file_contains_all(default_mcp, installed_markers, 3);
+    char *default_after_default_install = read_test_file_alloc(default_mcp);
+    bool foreign_kept = default_after_default_install &&
+                        strstr(default_after_default_install, "\"other-mcp\"") != NULL;
+    free(default_after_default_install);
 
     restore_test_env("HOME", saved_home);
     restore_test_env("PATH", saved_path);
@@ -9193,9 +9201,12 @@ TEST(cli_minimax_code_install_follows_data_dir) {
     if (!default_untouched)
         FAIL("install must not write ~/.minimax/mcp.json while MINIMAX_DATA_DIR is set");
     if (!removed || uninstall_rc != 0)
-        FAIL("uninstall must remove the MiniMax Code MCP entry and skill from $MINIMAX_DATA_DIR");
+        FAIL("uninstall must remove the MiniMax Code MCP entry, skill and AGENTS.md block from "
+             "$MINIMAX_DATA_DIR");
     if (!default_installed)
         FAIL("install must register the MCP server in ~/.minimax/mcp.json by default");
+    if (!foreign_kept)
+        FAIL("default install must preserve a pre-existing foreign server in ~/.minimax/mcp.json");
     PASS();
 }
 
