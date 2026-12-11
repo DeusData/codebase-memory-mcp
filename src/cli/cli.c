@@ -2364,7 +2364,8 @@ int cbm_install_skills(const char *skills_dir, bool force, bool dry_run) {
                 /* Only an exact released copy of the main skill is ours to refresh. */
                 if (skills[i].content != skill_content ||
                     cbm_text_owned_document_status(file_path, skill_content, NULL, 0U) == CLI_OK ||
-                    cbm_text_owned_document_status(file_path, skill_content, released_skill_contents,
+                    cbm_text_owned_document_status(file_path, skill_content,
+                                                   released_skill_contents,
                                                    RELEASED_SKILL_CONTENT_COUNT) != CLI_OK) {
                     continue;
                 }
