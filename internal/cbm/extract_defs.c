@@ -7011,6 +7011,11 @@ typedef struct {
 } TDXRule;
 
 enum { TDX_DECLINABLE_PRESET = -2 };
+static const struct {
+    const char *macro;
+    int name_argument;
+} TDX_CATCH2_MACROS[] = {
+    {"TEST_CASE", 0}, {"SCENARIO", 0}, {"TEMPLATE_TEST_CASE", 0}, {"TEST_CASE_METHOD", 1}};
 
 static int tdx_language(const char *name) {
     if (!name)
@@ -7189,14 +7194,18 @@ static bool tdx_match(CBMExtractCtx *ctx, const char *text, size_t size, uint32_
             matched = true;
         }
     }
-    if (language == 2 && tdx_preset(ctx, CBM_TEST_PRESET_CATCH2) &&
-        tdx_equal("TEST_CASE", text, size)) {
-        if (matched && (chosen->role != CBM_TEST_ROLE_CASE || chosen->argument != 0)) {
+    for (size_t m = 0; language == 2 && tdx_preset(ctx, CBM_TEST_PRESET_CATCH2) &&
+                       m < sizeof(TDX_CATCH2_MACROS) / sizeof(TDX_CATCH2_MACROS[0]);
+         m++) {
+        int argument = TDX_CATCH2_MACROS[m].name_argument;
+        if (!tdx_equal(TDX_CATCH2_MACROS[m].macro, text, size))
+            continue;
+        if (matched && (chosen->role != CBM_TEST_ROLE_CASE || chosen->argument != argument)) {
             tdx_issue(ctx->result, CBM_TEST_EXTRACT_AMBIGUOUS, -1, line);
             valid = false;
         }
         if (!matched)
-            *chosen = (TDXRule){CBM_TEST_ROLE_CASE, 0, TDX_DECLINABLE_PRESET, true};
+            *chosen = (TDXRule){CBM_TEST_ROLE_CASE, argument, TDX_DECLINABLE_PRESET, true};
         matched = true;
     }
     /* The enabled native GTest detector consumes its own argument tuple.
@@ -7574,7 +7583,8 @@ static bool tdx_resolve(CBMExtractCtx *ctx, TSNode node, TSNode name_node, const
                        ctx->result->defs.items[d].name &&
                        strcmp(ctx->result->defs.items[d].name, encoded) == 0;
         if (parts == 2 || !repeated || rule->declaration != TDX_DECLINABLE_PRESET ||
-            !tdx_argument(ctx, end, 1, &tags_at, &tags_length, &tags_after, rule, line))
+            !tdx_argument(ctx, end, rule->argument + 1, &tags_at, &tags_length, &tags_after, rule,
+                          line))
             break;
     }
     return true;

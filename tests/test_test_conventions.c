@@ -537,24 +537,61 @@ TEST(conventions_catch2_line_splice_elsewhere_keeps_tests_named) {
 
 TEST(conventions_catch2_same_name_other_tags_stay_distinct) {
     ASSERT_EQ(tc_init_status, 0);
-    const char *source = "void helper() {}\n"
-                         "TEST_CASE(\"same\", \"[x]\") { helper(); }\n"
-                         "TEST_CASE(\"same\", \"[y]\") { helper(); }\n";
+    const char *sources[] = {"void helper() {}\n"
+                             "TEST_CASE(\"same\", \"[x]\") { helper(); }\n"
+                             "TEST_CASE(\"same\", \"[y]\") { helper(); }\n",
+                             "void helper() {}\n"
+                             "struct Fixture {};\n"
+                             "TEST_CASE_METHOD(Fixture, \"same\", \"[x]\") { helper(); }\n"
+                             "TEST_CASE_METHOD(Fixture, \"same\", \"[y]\") { helper(); }\n"};
     cbm_test_declarations_t *enabled = tc_config(NULL, "\"catch2\":true");
-    CBMFileResult *r = enabled ? tc_extract(source, CBM_LANG_CPP, "src/tags.cpp", enabled) : NULL;
-    cbm_test_declarations_free(enabled);
-    const char *qns[2] = {NULL, NULL};
-    int cases = 0;
-    for (int i = 0; r && i < r->defs.count; i++) {
-        if (r->defs.items[i].test_role != CBM_TEST_ROLE_CASE) continue;
-        if (cases < 2) qns[cases] = r->defs.items[i].qualified_name;
-        cases++;
+    bool distinct = enabled != NULL;
+    for (size_t s = 0; distinct && s < sizeof(sources) / sizeof(sources[0]); s++) {
+        CBMFileResult *r = tc_extract(sources[s], CBM_LANG_CPP, "src/tags.cpp", enabled);
+        const char *qns[2] = {NULL, NULL};
+        int cases = 0;
+        for (int i = 0; r && i < r->defs.count; i++) {
+            if (r->defs.items[i].test_role != CBM_TEST_ROLE_CASE) continue;
+            if (cases < 2) qns[cases] = r->defs.items[i].qualified_name;
+            cases++;
+        }
+        distinct = tc_ok(r) && !r->test_declarations_degraded && r->has_test_definition_owners &&
+                   cases == 2 && qns[0] && qns[1] && !tc_text(qns[0], qns[1]) &&
+                   tc_calls_from(r, "helper", qns[0]) == 1 && tc_calls_from(r, "helper", qns[1]) == 1;
+        cbm_free_result(r);
     }
-    bool distinct = tc_ok(r) && !r->test_declarations_degraded && r->has_test_definition_owners &&
-                    cases == 2 && qns[0] && qns[1] && !tc_text(qns[0], qns[1]) &&
-                    tc_calls_from(r, "helper", qns[0]) == 1 && tc_calls_from(r, "helper", qns[1]) == 1;
-    cbm_free_result(r);
+    cbm_test_declarations_free(enabled);
     ASSERT_TRUE(distinct);
+    PASS();
+}
+
+TEST(conventions_catch2_scenario_template_and_method_name_their_bodies) {
+    ASSERT_EQ(tc_init_status, 0);
+    const char *source = "void helper() {}\n"
+                         "struct Fixture { int value = 1; };\n"
+                         "TEST_CASE(\"shared\", \"[t]\") { SECTION(\"part\") { helper(); } }\n"
+                         "SCENARIO(\"shared\", \"[t]\") {\n"
+                         "    GIVEN(\"a value\") {\n"
+                         "        WHEN(\"it is used\") {\n"
+                         "            THEN(\"it works\") { helper(); }\n"
+                         "        }\n"
+                         "    }\n"
+                         "}\n"
+                         "TEMPLATE_TEST_CASE(\"sized\", \"[t]\", int, (std::pair<int, float>)) { helper(); }\n"
+                         "TEST_CASE_METHOD(Fixture, \"fixtured\", \"[t]\") { helper(); }\n";
+    cbm_test_declarations_t *enabled = tc_config(NULL, "\"catch2\":true");
+    CBMFileResult *r = enabled ? tc_extract(source, CBM_LANG_CPP, "src/macros.cpp", enabled) : NULL;
+    cbm_test_declarations_free(enabled);
+    const char *names[] = {"TEST_CASE_shared", "SCENARIO_shared", "TEMPLATE_TEST_CASE_sized",
+                           "TEST_CASE_METHOD_fixtured"};
+    bool named = tc_ok(r) && !r->test_declarations_degraded && r->has_test_definition_owners;
+    for (size_t i = 0; named && i < sizeof(names) / sizeof(names[0]); i++) {
+        const CBMDefinition *test = tc_def(r, names[i]);
+        named = test && test->test_role == CBM_TEST_ROLE_CASE &&
+                tc_calls_from(r, "helper", test->qualified_name) == 1;
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(named);
     PASS();
 }
 
@@ -1006,6 +1043,7 @@ SUITE(test_conventions) {
     RUN_TEST(conventions_catch2_split_name_literal_is_one_name);
     RUN_TEST(conventions_catch2_line_splice_elsewhere_keeps_tests_named);
     RUN_TEST(conventions_catch2_same_name_other_tags_stay_distinct);
+    RUN_TEST(conventions_catch2_scenario_template_and_method_name_their_bodies);
     RUN_TEST(conventions_snapshot_and_result_strings_are_independently_owned);
     RUN_TEST(conventions_roles_and_errors_survive_compaction_and_spill);
     RUN_TEST(conventions_only_raw_invocations_receive_configured_roles);
