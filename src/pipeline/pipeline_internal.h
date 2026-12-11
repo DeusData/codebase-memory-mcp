@@ -1920,8 +1920,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      import_scope (site_bind.c). An index built before holds the name
  *      chain's edges for those calls and usages of locals as references, so
  *      it rebuilds once on upgrade.
+ *  25: Scala: a file's calls are bound by Scala's scope rules from per-file
+ *      scope facts (extract_scope.c, scope_closure.c, site_bind.c); a proven
+ *      answer draws the CALLS edge with strategy import_scope, and a Scala
+ *      file's surface row stores its scope facts (lsp_surface.c). An index
+ *      built before holds the name chain's edges for those calls and no
+ *      facts in its rows, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 24 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 25 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

@@ -359,6 +359,289 @@ TEST(scope_facts_work_grows_linearly) {
     PASS();
 }
 
+/* Counted work (nodes visited plus the walk's reads, the bytes the type guard
+ * reads among them) of one Scala file with a parameter type nested n deep
+ * whose only `{` (a refinement) sits innermost: every enclosing type holds
+ * it near its end. */
+static uint64_t sf_scala_nested_type_work(int n) {
+    size_t cap = (size_t)n * 3 + 128;
+    char *src = malloc(cap);
+    if (!src) {
+        return 0;
+    }
+    size_t off = (size_t)snprintf(src, cap, "object O {\n  def f(x: ");
+    for (int i = 0; i < n; i++) {
+        off += (size_t)snprintf(src + off, cap - off, "F[");
+    }
+    off += (size_t)snprintf(src + off, cap - off, "Int { def g: Int }");
+    for (int i = 0; i < n; i++) {
+        off += (size_t)snprintf(src + off, cap - off, "]");
+    }
+    (void)snprintf(src + off, cap - off, "): Int = 1\n}\n");
+    uint64_t before = cbm_extract_scope_nodes_visited();
+    CBMFileResult *r = sf_extract(src, CBM_LANG_SCALA, "O.scala");
+    uint64_t work = cbm_extract_scope_nodes_visited() - before;
+    /* the file parsed whole and the walk reached the refinement (its `g` is
+     * bound in f) */
+    bool complete =
+        r && sf_count(r, CBM_SCOPE_OPAQUE) == 0 && sf_find(r, CBM_SCOPE_SHADOW, "g", 0) != NULL;
+    if (r) {
+        cbm_free_result(r);
+    }
+    free(src);
+    return complete ? work : 0;
+}
+
+TEST(scope_facts_scala_nested_type_guard_grows_linearly) {
+    uint64_t w1 = sf_scala_nested_type_work(25);
+    uint64_t w4 = sf_scala_nested_type_work(100);
+    uint64_t w16 = sf_scala_nested_type_work(400);
+    printf("  nested type guard: %llu / %llu / %llu at 25 / 100 / 400\n", (unsigned long long)w1,
+           (unsigned long long)w4, (unsigned long long)w16);
+    ASSERT_GT(w1, 0);
+    ASSERT_GT(w4, 0);
+    ASSERT_GT(w16, 0);
+    /* each enclosing type does not read the type's text again: at most 4.5
+     * times per 4 times */
+    ASSERT_TRUE(w4 * 2 <= w1 * 9);
+    ASSERT_TRUE(w16 * 2 <= w4 * 9);
+    PASS();
+}
+
+/* The shapes of a Scala file written on one line, each with n definitions
+ * starting on that line: n objects each with one `go`; one object with n
+ * methods of n names; one object with n overloads of one name; one object
+ * with n classes each sharing its name with a method (n shared names). */
+enum { SF_ONE_LINE_OBJECTS, SF_ONE_LINE_NAMES, SF_ONE_LINE_OVERLOADS, SF_ONE_LINE_SHARED };
+
+/* Counted work (nodes visited plus the walk's index probes and reads) of one
+ * Scala file of `shape` on one line with n definitions; 0 when not every
+ * definition got its event. */
+static uint64_t sf_scala_one_line_work(int shape, int n) {
+    size_t cap = (size_t)n * 64 + 64;
+    char *src = malloc(cap);
+    if (!src) {
+        return 0;
+    }
+    size_t off = (size_t)snprintf(src, cap, "package g; ");
+    if (shape != SF_ONE_LINE_OBJECTS) {
+        off += (size_t)snprintf(src + off, cap - off, "object O { ");
+    }
+    for (int i = 0; i < n; i++) {
+        if (shape == SF_ONE_LINE_OBJECTS) {
+            off +=
+                (size_t)snprintf(src + off, cap - off, "object O%d { def go(): Int = %d }; ", i, i);
+        } else if (shape == SF_ONE_LINE_NAMES) {
+            off += (size_t)snprintf(src + off, cap - off, "def m%d(): Int = %d; ", i, i);
+        } else if (shape == SF_ONE_LINE_OVERLOADS) {
+            off += (size_t)snprintf(src + off, cap - off, "def f(x: T%d): Int = %d; ", i, i);
+        } else {
+            off +=
+                (size_t)snprintf(src + off, cap - off, "class C%d; def C%d(): Int = %d; ", i, i, i);
+        }
+    }
+    (void)snprintf(src + off, cap - off, "%s\n", shape != SF_ONE_LINE_OBJECTS ? "}" : "");
+    uint64_t before = cbm_extract_scope_nodes_visited();
+    CBMFileResult *r = sf_extract(src, CBM_LANG_SCALA, "g/One.scala");
+    uint64_t work = cbm_extract_scope_nodes_visited() - before;
+    /* a definition's event, linked or not: two per object or shared name (and
+     * the object), else n and the object */
+    int want = shape == SF_ONE_LINE_OBJECTS  ? n * 2
+               : shape == SF_ONE_LINE_SHARED ? n * 2 + 1
+                                             : n + 1;
+    bool complete = r && sf_count(r, CBM_SCOPE_OPAQUE) == 0 &&
+                    sf_count(r, CBM_SCOPE_DEF) + sf_count(r, CBM_SCOPE_ASSIGN) == want;
+    if (r) {
+        cbm_free_result(r);
+    }
+    free(src);
+    return complete ? work : 0;
+}
+
+/* The lookup of the definition an event stands for costs no scan of the
+ * definitions that start on its line, nor of those of its name there: at most
+ * two binary searches over the file's definitions per event, and one look at
+ * a mark made once per file. On a file of n small definitions those probes are
+ * about half the counted work, so it grows as n log n. From n to 4n that is
+ * 4 * log(4n) / log(n): about 5.2 times from 100 to 400, 4.9 from 400 to 1600;
+ * a scan of the line is 16 times. The bound is 8 times per 4 times. */
+TEST(scope_facts_scala_one_line_definitions_cost_n_log_n) {
+    static const char *const shape_name[] = {"objects", "names", "overloads", "shared names"};
+    bool bounded = true;
+    for (int shape = SF_ONE_LINE_OBJECTS; shape <= SF_ONE_LINE_SHARED; shape++) {
+        uint64_t w1 = sf_scala_one_line_work(shape, 100);
+        uint64_t w4 = sf_scala_one_line_work(shape, 400);
+        uint64_t w16 = sf_scala_one_line_work(shape, 1600);
+        printf("  one line, %s: %llu / %llu / %llu at 100 / 400 / 1600\n", shape_name[shape],
+               (unsigned long long)w1, (unsigned long long)w4, (unsigned long long)w16);
+        ASSERT_GT(w1, 0);
+        ASSERT_GT(w4, 0);
+        ASSERT_GT(w16, 0);
+        bounded &= w4 <= w1 * 8 && w16 <= w4 * 8;
+    }
+    ASSERT_TRUE(bounded);
+    PASS();
+}
+
+/* The definition each named Scala event of `name` links to: the labels of
+ * those linked (DEF), and how many are not linked (ASSIGN). */
+static void sf_links(const CBMFileResult *r, const char *name, int *linked, int *unlinked,
+                     const char **labels, int cap) {
+    *linked = 0;
+    *unlinked = 0;
+    for (int i = 0; i < r->scope.count; i++) {
+        const CBMScopeEvent *e = &r->scope.items[i];
+        if (!e->name || strcmp(e->name, name) != 0) {
+            continue;
+        }
+        if (e->kind == CBM_SCOPE_DEF && e->index >= 0 && e->index < r->defs.count) {
+            if (*linked < cap) {
+                labels[*linked] = r->defs.items[e->index].label;
+            }
+            (*linked)++;
+        } else if (e->kind == CBM_SCOPE_ASSIGN) {
+            (*unlinked)++;
+        }
+    }
+}
+
+/* Which definition a Scala event links to (sx_find_def). A member of an
+ * anonymous class and a `given` have no definition of their own: they link to
+ * nothing, not to another template's single definition of their name on their
+ * line. A template's event takes only a template's or a type's definition, a
+ * term's only a term's, and where that differs from the plain lookup it links
+ * to nothing: `class X` beside `val X` on one line is not the value, and is
+ * not relinked; a package object beside a function of its name is not the
+ * function. A value (`val`, `var`) links to nothing: its qualified name is the
+ * file's, which a template of its name has too. Two definitions of different
+ * labels that share one qualified name share one node: neither is linked.
+ * Overloads (one label, one template) keep their links. */
+static const struct {
+    const char *what;
+    const char *src;
+    const char *name;
+    int linked;      /* events of `name` linked */
+    int unlinked;    /* events of `name` not linked */
+    const char *lab; /* the label every linked one has (NULL: none linked) */
+} SF_LINKS[] = {
+    {"anonymous member",
+     "package g\ntrait T { def run(): Int }\n"
+     "object A { def go(): Int = 1 }; object B { new T { def go(): Int = 2; def run(): Int = go() "
+     "} }\n",
+     "go", 1, 1, "Method"},
+    {"given",
+     "package g\n"
+     "object A { given go: (() => Int) = () => 1; def run(): Int = go() }; object B { def go(): "
+     "Int = 2 }\n",
+     "go", 1, 1, "Method"},
+    {"type and term", "package g\nobject O { class X(i: Int); val X = 3 }\n", "X", 0, 2, NULL},
+    {"package object beside a function",
+     "package g\npackage object util { def a(): Int = 1 }; def util(): Int = 2\n", "util", 1, 1,
+     "Function"},
+    {"value", "package g\nobject V { val v = 1\n  var w = 2 }\n", "v", 0, 1, NULL},
+    {"class and method of one name",
+     "package g\nobject O {\n  class X(i: Int)\n  def X(s: String): Int = s.length\n}\n", "X", 0, 2,
+     NULL},
+    {"overloads",
+     "package g\nobject P {\n  def f(x: Int): Int = x\n  def f(s: String): Int = 1\n}\n", "f", 2, 0,
+     "Method"},
+};
+
+TEST(scope_facts_scala_links_by_template_kind_and_name) {
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(SF_LINKS) / sizeof(SF_LINKS[0]); i++) {
+        CBMFileResult *r = sf_extract(SF_LINKS[i].src, CBM_LANG_SCALA, "g/Links.scala");
+        ASSERT_NOT_NULL(r);
+        int linked = 0;
+        int unlinked = 0;
+        const char *labels[4] = {NULL, NULL, NULL, NULL};
+        sf_links(r, SF_LINKS[i].name, &linked, &unlinked, labels, 4);
+        bool row = linked == SF_LINKS[i].linked && unlinked == SF_LINKS[i].unlinked;
+        for (int k = 0; k < linked && k < 4; k++) {
+            row &= SF_LINKS[i].lab && labels[k] && strcmp(labels[k], SF_LINKS[i].lab) == 0;
+        }
+        if (!row) {
+            printf("\n  %s: %d linked (first label %s), %d not linked; want %d (%s), %d\n",
+                   SF_LINKS[i].what, linked, linked ? (labels[0] ? labels[0] : "?") : "-", unlinked,
+                   SF_LINKS[i].linked, SF_LINKS[i].lab ? SF_LINKS[i].lab : "-",
+                   SF_LINKS[i].unlinked);
+        }
+        ok &= row;
+        cbm_free_result(r);
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* The ACCESS event of the definition whose full name is `qual`, or NULL. */
+static const CBMScopeEvent *sf_access(const CBMScopeEvent *ev, int n, const char *qual) {
+    for (int i = 0; i < n; i++) {
+        if (ev[i].kind == CBM_SCOPE_ACCESS && ev[i].qual && strcmp(ev[i].qual, qual) == 0) {
+            return &ev[i];
+        }
+    }
+    return NULL;
+}
+
+static const char SF_SCALA_ACCESS[] = "package a\npackage b\n\nobject O {\n"
+                                      "  private def p1(): Int = 1\n"
+                                      "  private[this] def p2(): Int = 2\n"
+                                      "  protected def p3(): Int = 3\n"
+                                      "  private[b] def p4(): Int = 4\n"
+                                      "  private[O] def p5(): Int = 5\n"
+                                      "  private[zz] def p6(): Int = 6\n"
+                                      "  def p7(): Int = 7\n}\n\nprivate class K\n";
+
+/* Each Scala definition that is not public gets an ACCESS event: what limits
+ * it and the package or template inside which it is visible (NULL for a
+ * qualifier no enclosing scope names); the stored row gives them back. */
+TEST(scope_facts_scala_access_recorded_and_stored) {
+    CBMFileResult *r = sf_extract(SF_SCALA_ACCESS, CBM_LANG_SCALA, "src/a/b/O.scala");
+    ASSERT_NOT_NULL(r);
+    static const struct {
+        const char *qual;
+        uint8_t flags;
+        const char *domain;
+    } want[] = {
+        {"a.b.O.p1", CBM_SCOPE_ACC_PRIVATE | CBM_SCOPE_ACC_OBJECT, "a.b.O"},
+        {"a.b.O.p2", CBM_SCOPE_ACC_PRIVATE | CBM_SCOPE_ACC_THIS | CBM_SCOPE_ACC_OBJECT, "a.b.O"},
+        {"a.b.O.p3", CBM_SCOPE_ACC_PROTECTED | CBM_SCOPE_ACC_OBJECT, "a.b.O"},
+        {"a.b.O.p4", CBM_SCOPE_ACC_PRIVATE | CBM_SCOPE_ACC_QUALIFIED | CBM_SCOPE_ACC_PACKAGE, "a.b"},
+        {"a.b.O.p5", CBM_SCOPE_ACC_PRIVATE | CBM_SCOPE_ACC_QUALIFIED, "a.b.O"},
+        {"a.b.O.p6", CBM_SCOPE_ACC_PRIVATE | CBM_SCOPE_ACC_QUALIFIED, NULL},
+        {"a.b.K", CBM_SCOPE_ACC_PRIVATE | CBM_SCOPE_ACC_PACKAGE, "a.b"},
+    };
+    char *json = NULL;
+    char *sha = NULL;
+    ASSERT_TRUE(sf_row(r, "src/a/b/O.scala", CBM_LANG_SCALA, &json, &sha));
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    cbm_lsp_scope_facts_t facts;
+    ASSERT_EQ(cbm_lsp_surface_scope_from_json(&arena, json, &facts), 1);
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMScopeEvent *sides[] = {sf_access(r->scope.items, r->scope.count, want[i].qual),
+                                        sf_access(facts.events, facts.event_count, want[i].qual)};
+        for (int s = 0; s < 2; s++) { /* extracted, then stored */
+            const CBMScopeEvent *e = sides[s];
+            if (!e || e->flags != want[i].flags ||
+                (want[i].domain ? !e->name || strcmp(e->name, want[i].domain) != 0 : !!e->name)) {
+                printf("\n  %s %s: flags %d domain %s, want %d %s\n", s ? "stored" : "extracted",
+                       want[i].qual, e ? e->flags : -1, e && e->name ? e->name : "(null)",
+                       want[i].flags, want[i].domain ? want[i].domain : "(null)");
+                ASSERT_TRUE(false);
+            }
+        }
+    }
+    /* a public definition has none */
+    ASSERT_NULL(sf_access(r->scope.items, r->scope.count, "a.b.O.p7"));
+    ASSERT_EQ(sf_count(r, CBM_SCOPE_ACCESS), (int)(sizeof(want) / sizeof(want[0])));
+    cbm_arena_destroy(&arena);
+    free(json);
+    free(sha);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── One traversal: the scope walk steps on the unified walk's cursor ───
  *
  * cbm.c runs the scope walk as one step per node of the unified walk.
@@ -672,6 +955,124 @@ TEST(scope_facts_language_without_row_walks_nothing) {
     PASS();
 }
 
+/* Scala's walk both ways, on what only it does: templates still open at the
+ * end of the file (their DEF and BODY come at the end), a file that ends
+ * inside an error inside an object (those come with the error still open),
+ * parents set after members (export, extension) and by a self type, a type the
+ * walk does not descend into, a package clause and an import in a body (not
+ * descended into either). */
+static const char SF_SCALA_OPEN_AT_END[] = "package p\n"
+                                           "object A:\n"
+                                           "  class B:\n"
+                                           "    trait C:\n"
+                                           "      def f = 1\n";
+static const char SF_SCALA_ERROR_AT_END[] = "object A:\n  def f = 1\n  val = =";
+static const char SF_SCALA_PARENTS_LATE[] = "object O {\n"
+                                            "  def f = 1\n"
+                                            "  export Q.g\n"
+                                            "  extension (x: Int) def h = x\n"
+                                            "}\n"
+                                            "trait T { self: U =>\n  def m = 1\n}\n";
+static const char SF_SCALA_TYPE_SKIPPED[] = "class K { def k(x: List[Map[String, Int]]): Unit = () }\n";
+static const char SF_SCALA_PACKAGE_IMPORT[] = "package a.b\n"
+                                              "object O {\n"
+                                              "  import c.d._\n"
+                                              "  def f = 1\n"
+                                              "}\n";
+
+TEST(scope_facts_scala_one_traversal_matches_the_walk_alone) {
+    const char *const fixtures[] = {SF_SCALA_OPEN_AT_END, SF_SCALA_ERROR_AT_END,
+                                    SF_SCALA_PARENTS_LATE, SF_SCALA_TYPE_SKIPPED,
+                                    SF_SCALA_PACKAGE_IMPORT};
+    for (size_t i = 0; i < sizeof(fixtures) / sizeof(fixtures[0]); i++) {
+        ASSERT_EQ(sf_same_both_ways(fixtures[i], CBM_LANG_SCALA, "f.scala"), 0);
+    }
+
+    /* the three templates are all open when the file ends */
+    CBMFileResult *r = sf_extract(SF_SCALA_OPEN_AT_END, CBM_LANG_SCALA, "f.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(sf_find(r, CBM_SCOPE_DEF, "A", 0));
+    ASSERT_NOT_NULL(sf_find(r, CBM_SCOPE_DEF, "B", 0));
+    ASSERT_NOT_NULL(sf_find(r, CBM_SCOPE_DEF, "C", 0));
+    cbm_free_result(r);
+
+    /* the file ends inside an error inside A: A's events and the trailing
+     * OPAQUE are emitted with that error open */
+    TSTree *t = sf_parse(SF_SCALA_ERROR_AT_END, CBM_LANG_SCALA);
+    ASSERT_NOT_NULL(t);
+    bool ends_in_error = sf_ends_in_error(ts_tree_root_node(t));
+    ts_tree_delete(t);
+    ASSERT_TRUE(ends_in_error);
+    r = sf_extract(SF_SCALA_ERROR_AT_END, CBM_LANG_SCALA, "f.scala");
+    ASSERT_NOT_NULL(r);
+    const CBMScopeEvent *a = sf_find(r, CBM_SCOPE_DEF, "A", 0);
+    ASSERT_NOT_NULL(a);
+    ASSERT_EQ(a->flags & CBM_SCOPE_CONDITIONAL, CBM_SCOPE_CONDITIONAL);
+    ASSERT_GT(sf_count(r, CBM_SCOPE_OPAQUE), 0);
+    for (int i = 0; i < r->scope.count; i++) {
+        if (r->scope.items[i].kind == CBM_SCOPE_OPAQUE) {
+            ASSERT_EQ(r->scope.items[i].flags & CBM_SCOPE_CONDITIONAL, CBM_SCOPE_CONDITIONAL);
+        }
+    }
+    cbm_free_result(r);
+
+    /* members first, then what makes O's members inheritable or exported */
+    r = sf_extract(SF_SCALA_PARENTS_LATE, CBM_LANG_SCALA, "f.scala");
+    ASSERT_NOT_NULL(r);
+    const CBMScopeEvent *o = sf_find(r, CBM_SCOPE_DEF, "O", 0);
+    const CBMScopeEvent *tr = sf_find(r, CBM_SCOPE_DEF, "T", 0);
+    ASSERT_NOT_NULL(o);
+    ASSERT_NOT_NULL(tr);
+    ASSERT_EQ(o->flags & CBM_SCOPE_PARENTS, CBM_SCOPE_PARENTS);
+    ASSERT_EQ(tr->flags & CBM_SCOPE_PARENTS, CBM_SCOPE_PARENTS);
+    cbm_free_result(r);
+
+    r = sf_extract(SF_SCALA_PACKAGE_IMPORT, CBM_LANG_SCALA, "f.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(sf_find(r, CBM_SCOPE_PACKAGE, "a.b", 0));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A node budget on a Scala file: the walk goes on alone to the end, emits what
+ * it emits without a budget, and its child cursor is deleted on that path too
+ * (the leak lane runs this). */
+TEST(scope_facts_scala_budget_cut_walk_finishes_alone) {
+    char src[sizeof(SF_SCALA_OPEN_AT_END) + sizeof(SF_SCALA_PARENTS_LATE)];
+    snprintf(src, sizeof(src), "%s%s", SF_SCALA_PARENTS_LATE,
+             SF_SCALA_OPEN_AT_END + strlen("package p\n"));
+    sf_route_t whole[2];
+    sf_route(src, CBM_LANG_SCALA, "f.scala", false, false, &whole[0]);
+    sf_route(src, CBM_LANG_SCALA, "f.scala", false, true, &whole[1]);
+    ASSERT_TRUE(whole[0].ok);
+    ASSERT_FALSE(whole[0].truncated);
+    ASSERT_EQ(whole[0].solo, 0);
+    /* every budget below the tree's node count, the last one cutting at the
+     * last node: each run is cut (asserted), none passes uncut */
+    TSTree *t = sf_parse(src, CBM_LANG_SCALA);
+    ASSERT_NOT_NULL(t);
+    uint32_t nodes = ts_node_descendant_count(ts_tree_root_node(t));
+    ts_tree_delete(t);
+    ASSERT_GT(nodes, 10);
+    const uint32_t budgets[] = {1, 5, nodes / 2, nodes - 1};
+    for (size_t b = 0; b < sizeof(budgets) / sizeof(budgets[0]); b++) {
+        char budget[16];
+        snprintf(budget, sizeof(budget), "%u", budgets[b]);
+        for (int unsorted = 0; unsorted < 2; unsorted++) {
+            cbm_setenv("CBM_TEST_WALK_BUDGET_NODES", budget, 1);
+            sf_route_t cut;
+            sf_route(src, CBM_LANG_SCALA, "f.scala", false, unsorted == 1, &cut);
+            cbm_unsetenv("CBM_TEST_WALK_BUDGET_NODES");
+            ASSERT_TRUE(cut.ok);
+            ASSERT_TRUE(cut.truncated);
+            ASSERT_GT(cut.solo, 0);
+            ASSERT_STR_EQ(cut.events, whole[unsorted].events);
+            ASSERT_EQ(cut.visited, whole[unsorted].visited);
+        }
+    }
+    PASS();
+}
+
 SUITE(scope_facts) {
     RUN_TEST(scope_facts_proto_definitions_includes_references);
     RUN_TEST(scope_facts_language_without_row_records_nothing);
@@ -681,8 +1082,14 @@ SUITE(scope_facts) {
     RUN_TEST(scope_facts_surface_round_trip);
     RUN_TEST(scope_facts_surface_hash_follows_facts_not_bytes);
     RUN_TEST(scope_facts_work_grows_linearly);
+    RUN_TEST(scope_facts_scala_nested_type_guard_grows_linearly);
+    RUN_TEST(scope_facts_scala_one_line_definitions_cost_n_log_n);
+    RUN_TEST(scope_facts_scala_links_by_template_kind_and_name);
+    RUN_TEST(scope_facts_scala_access_recorded_and_stored);
     RUN_TEST(scope_facts_one_traversal_matches_the_walk_alone);
     RUN_TEST(scope_facts_budget_cut_walk_finishes_alone);
     RUN_TEST(scope_facts_language_without_row_walks_nothing);
     RUN_TEST(scope_facts_every_row_language_has_a_spec);
+    RUN_TEST(scope_facts_scala_one_traversal_matches_the_walk_alone);
+    RUN_TEST(scope_facts_scala_budget_cut_walk_finishes_alone);
 }

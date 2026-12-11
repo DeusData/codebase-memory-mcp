@@ -391,6 +391,11 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
         cr_str(c, &r->imports.items[i].local_name);
         cr_str(c, &r->imports.items[i].module_path);
         cr_str(c, &r->imports.items[i].member);
+        CBMImport *imp = &r->imports.items[i];
+        cr_array(c, (void **)&imp->hidden, imp->hidden_count, sizeof(*imp->hidden));
+        for (int k = 0; k < imp->hidden_count && imp->hidden; k++) {
+            cr_str(c, &imp->hidden[k]);
+        }
     }
     cr_array(c, (void **)&r->scope.items, r->scope.count, sizeof(CBMScopeEvent));
     for (int i = 0; i < r->scope.count && r->scope.items; i++) {

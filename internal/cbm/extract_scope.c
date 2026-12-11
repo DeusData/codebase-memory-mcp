@@ -96,7 +96,7 @@ static const sc_lang_t *sc_lang(CBMLanguage lang) {
 }
 
 bool cbm_extract_scope_has_row(CBMLanguage lang) {
-    return sc_lang(lang) != NULL;
+    return sc_lang(lang) != NULL || lang == CBM_LANG_SCALA;
 }
 
 /* ── Definitions by start line, imports by start byte ─────────────── */
@@ -165,8 +165,14 @@ typedef struct CBMScopeWalk {
      * `muted`: a step below it does nothing */
     uint32_t mute_depth;
     bool muted;
-    bool failed; /* memory ran out: the walk visits nothing more */
+    bool failed;        /* memory ran out: the walk visits nothing more */
+    struct sx_walk *sx; /* the Scala walk's own state; NULL for any other language */
 } sc_walk_t;
+
+/* The Scala parts of a step and of the end (defined with the Scala row). */
+static void sx_step_leave(struct sx_walk *x, uint32_t depth);
+static bool sx_step_visit(struct sx_walk *x, TSNode n, uint32_t depth, bool *failed);
+static void sx_end(struct sx_walk *x);
 
 /* The definition of `label` named `name` that starts on `line`; -1 when there
  * is none. */
@@ -175,7 +181,8 @@ static int sc_find_def(sc_walk_t *w, uint32_t line, const char *name, const char
          i < w->ndefs && w->defs[i].key == line; i++) {
         w->steps++;
         const CBMDefinition *d = &w->ctx->result->defs.items[w->defs[i].index];
-        if (d->label && strcmp(d->label, label) == 0 && d->name && strcmp(d->name, name) == 0) {
+        if ((!label || (d->label && strcmp(d->label, label) == 0)) && d->name &&
+            strcmp(d->name, name) == 0) {
             return w->defs[i].index;
         }
     }
@@ -287,7 +294,7 @@ static bool sc_type(sc_walk_t *w, TSNode n, const sc_rule_t *rule) {
 static void sc_include(sc_walk_t *w, TSNode n) {
     uint32_t at = ts_node_start_byte(n);
     uint8_t flags = 0;
-    if (w->lang->public_reexports) {
+    if (w->lang && w->lang->public_reexports) {
         /* `import public "x.proto";`: the grammar's own `public` token (a
          * comment holding the word is no keyword) */
         uint32_t nc = ts_node_child_count(n);
@@ -300,11 +307,24 @@ static void sc_include(sc_walk_t *w, TSNode n) {
         }
     }
     /* the importing file's package, which its references are relative to */
-    const char *pkg = w->lang->package_kind ? w->pkg : NULL;
+    const char *pkg = w->lang && w->lang->package_kind ? w->pkg : NULL;
     for (int k = sc_lower_bound(w->imps, w->nimps, at, &w->steps);
          k < w->nimps && w->imps[k].key == at; k++) {
         w->steps++;
-        sc_emit(w, CBM_SCOPE_INCLUDE, NULL, pkg, w->imps[k].index, ts_node_end_byte(n), flags);
+        const char *name = NULL;
+        uint8_t f = flags;
+        if (!w->lang) { /* Scala: names, not files */
+            const CBMImport *imp = &w->ctx->result->imports.items[w->imps[k].index];
+            if (imp->vis == CBM_VIS_NAMED) {
+                name = imp->local_name;
+            } else if (imp->vis != CBM_VIS_OPEN) {
+                f |= (uint8_t)CBM_SCOPE_IMPORT_GIVEN;
+            }
+            if (imp->hidden_count > 0) {
+                f |= (uint8_t)CBM_SCOPE_IMPORT_HIDES;
+            }
+        }
+        sc_emit(w, CBM_SCOPE_INCLUDE, name, pkg, w->imps[k].index, ts_node_end_byte(n), f);
     }
 }
 
@@ -498,8 +518,11 @@ bool cbm_scope_step(CBMScopeWalk *w, TSNode n, uint32_t depth) {
     }
     w->visited++;
     sc_leave(w, depth);
+    if (w->sx) {
+        sx_step_leave(w->sx, depth);
+    }
     w->depth = depth;
-    if (strcmp(ts_node_type(n), "ERROR") == 0) {
+    if (w->sx ? ts_node_is_error(n) : strcmp(ts_node_type(n), "ERROR") == 0) {
         /* a parse the facts cannot trust: what follows is not proven, and
          * what it holds may or may not be meant */
         if (!sc_grow(w->ctx->arena, NULL, 0, &w->cond_depth, w->ncond, &w->cap_cond)) {
@@ -510,7 +533,7 @@ bool cbm_scope_step(CBMScopeWalk *w, TSNode n, uint32_t depth) {
         sc_emit(w, CBM_SCOPE_OPAQUE, NULL, NULL, -1, ts_node_end_byte(n), 0);
     }
     bool failed = false;
-    bool descend = sc_visit(w, n, &failed);
+    bool descend = w->sx ? sx_step_visit(w->sx, n, depth, &failed) : sc_visit(w, n, &failed);
     if (failed) {
         w->failed = true;
         return false;
@@ -577,11 +600,1477 @@ static const char *sc_package(sc_walk_t *w, TSNode root) {
     return "";
 }
 
+/* ── Scala ──────────────────────────────────────────────────────────────
+ *
+ * The Scala row records what the shared layer reads to answer a name at a
+ * call site (site_bind.c): the file's package chain (PACKAGE, one per leading
+ * clause: `package a; package b` makes a and a.b visible, `package a.b` only
+ * a.b); every member of a package, object, class or trait as a DEF (ASSIGN
+ * without a node), full name in `qual`, STATIC when reachable by its full
+ * name (a package's or an object's member), OBJECT for an object, PARENTS
+ * when its members may be inherited or exported; the extent of every
+ * template (BODY); the top-level imports (INCLUDE); and every binding the
+ * layer does not read (SHADOW: parameters, local definitions, patterns, an
+ * import inside a body, which may bind any name), each over the bytes it is
+ * in scope (a conservative extent: a whole block, a whole function). A braced
+ * package region or a top-level export makes the file OPAQUE. */
+
+typedef enum { SX_TOP, SX_TEMPLATE, SX_LOCAL } sx_kind_t;
+
+/* What the walk does with the parameter lists among the children of the node
+ * that opened a context, when it reaches them. */
+typedef enum {
+    SX_PARAMS_NONE = 0,
+    SX_PARAMS_SHADOW,  /* each name bound in the node's extent */
+    SX_PARAMS_MEMBERS, /* that, and the class parameters' names as MEMBER facts */
+} sx_params_t;
+
+typedef struct {
+    sx_kind_t kind;
+    uint32_t depth; /* cursor depth of the node that opened it */
+    uint32_t start;
+    uint32_t end;
+    const char *full; /* TEMPLATE: its full name (members are named from it) */
+    bool object;      /* TEMPLATE: an object, so its members are static */
+    bool parents;     /* TEMPLATE: members may be inherited or exported */
+    int def;          /* TEMPLATE: its definition in result->defs, -1 when none */
+    const char *name; /* TEMPLATE: its own name */
+    uint32_t def_pos; /* TEMPLATE: the end byte its DEF/BODY events carry */
+    uint8_t def_flags;
+    bool body_import;       /* an import inside its body came before the cursor */
+    uint8_t acc;            /* TEMPLATE: its own access, CBM_SCOPE_ACC_* (0: public) */
+    const char *acc_domain; /* TEMPLATE: where it is visible (NULL: unplaced) */
+    uint8_t params;         /* sx_params_t: its node's parameter lists */
+} sx_ctx_t;
+
+/* One definition of the file in the Scala walk's own index, ordered by line,
+ * then name, then kind (a term before a type), then template (its
+ * `parent_class`, NULL first), then index: the definitions of one name and
+ * kind on one line, and those of one template among them, are each one run
+ * that a binary search finds. */
+typedef struct {
+    uint32_t line;
+    const char *name;
+    uint8_t type; /* a template's or a type's definition (Class, Interface, Type) */
+    const char *owner;
+    int index;
+} sx_def_ref_t;
+
+typedef struct sx_walk {
+    sc_walk_t *w;
+    sx_def_ref_t *defs; /* every named definition of the file (sx_find_def) */
+    int ndefs;
+    /* per definition of the file: its qualified name is another definition's
+     * of a different label (the graph keeps one node for both) */
+    bool *shared;
+    sx_ctx_t *stack;
+    int n;
+    int cap;
+    const char *pkg; /* the file's package chain so far ("" none) */
+    bool failed;
+    /* the walk's cursor for reading a node's children, reset to each node it
+     * reads (one cursor per file, not one per read) */
+    TSTreeCursor kids;
+    bool kids_made;
+    /* inside a type the walk descended into (at `type_depth`): the types
+     * below it are walked without reading their text again */
+    bool in_type;
+    uint32_t type_depth;
+} sx_walk_t;
+
+static bool sx_push(sx_walk_t *x, sx_ctx_t c) {
+    if (x->n >= x->cap) {
+        int ncap = x->cap ? x->cap * PAIR_LEN : CBM_SZ_16;
+        sx_ctx_t *ns = cbm_arena_alloc(x->w->ctx->arena, (size_t)ncap * sizeof(*ns));
+        if (!ns) {
+            x->failed = true;
+            return false;
+        }
+        if (x->n) {
+            memcpy(ns, x->stack, (size_t)x->n * sizeof(*ns));
+        }
+        x->stack = ns;
+        x->cap = ncap;
+    }
+    x->stack[x->n++] = c;
+    return true;
+}
+
+static sx_ctx_t *sx_top(sx_walk_t *x) {
+    return x->n > 0 ? &x->stack[x->n - SKIP_ONE] : NULL;
+}
+
+/* Two templates (`parent_class`), NULL before any. */
+static int sx_owner_cmp(const char *a, const char *b) {
+    if (!a || !b) {
+        return (a != NULL) - (b != NULL);
+    }
+    return strcmp(a, b);
+}
+
+static int sx_def_ref_cmp(const void *left, const void *right) {
+    const sx_def_ref_t *a = left;
+    const sx_def_ref_t *b = right;
+    if (a->line != b->line) {
+        return a->line < b->line ? -1 : 1;
+    }
+    int c = strcmp(a->name, b->name);
+    c = c ? c : (a->type > b->type) - (a->type < b->type);
+    c = c ? c : sx_owner_cmp(a->owner, b->owner);
+    return c ? c : (a->index > b->index) - (a->index < b->index);
+}
+
+/* The definition labels a template's or a type's event takes (a type: no
+ * term); every other label is a term's. */
+static bool sx_type_label(const char *label) {
+    return label && (strcmp(label, "Class") == 0 || strcmp(label, "Interface") == 0 ||
+                     strcmp(label, "Type") == 0);
+}
+
+/* The first entry of the index not ordered before (line, name, type) and, with
+ * `by_owner`, the template `owner`. */
+static int sx_def_lower(const sx_walk_t *x, uint32_t line, const char *name, uint8_t type,
+                        bool by_owner, const char *owner) {
+    int lo = 0;
+    int hi = x->ndefs;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / PAIR_LEN;
+        x->w->steps++;
+        const sx_def_ref_t *e = &x->defs[mid];
+        int c = e->line != line ? (e->line < line ? -1 : 1) : strcmp(e->name, name);
+        c = c ? c : (e->type > type) - (e->type < type);
+        if (c == 0 && by_owner) {
+            c = sx_owner_cmp(e->owner, owner);
+        }
+        if (c < 0) {
+            lo = mid + SKIP_ONE;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/* Whether entry `i` of the index is a definition of `name` and `type` on
+ * `line` and, with `owner`, of that template. */
+static bool sx_def_at(const sx_walk_t *x, int i, uint32_t line, const char *name, uint8_t type,
+                      const char *owner) {
+    if (i < 0 || i >= x->ndefs) {
+        return false;
+    }
+    const sx_def_ref_t *e = &x->defs[i];
+    return e->line == line && e->type == type && strcmp(e->name, name) == 0 &&
+           (!owner || (e->owner && strcmp(e->owner, owner) == 0));
+}
+
+/* Whether entry `i` of the index is a definition of `name` on `line`, of
+ * either kind. */
+static bool sx_def_named(const sx_walk_t *x, int i, uint32_t line, const char *name) {
+    return i >= 0 && i < x->ndefs && x->defs[i].line == line && strcmp(x->defs[i].name, name) == 0;
+}
+
+/* The plain lookup by line, name and template, whatever the kind: the only
+ * definition of the name on the line, else the only one of the template
+ * `owner`; -1 when none. */
+static int sx_find_plain(sx_walk_t *x, uint32_t line, const char *name, const char *owner) {
+    int i = sx_def_lower(x, line, name, 0, false, NULL); /* the run's first, of either kind */
+    x->w->steps++;
+    if (!sx_def_named(x, i, line, name)) {
+        return -1;
+    }
+    if (!sx_def_named(x, i + SKIP_ONE, line, name)) {
+        return x->defs[i].index;
+    }
+    int found = -1;
+    int count = 0;
+    for (uint8_t k = 0; owner && k <= SKIP_ONE && count < PAIR_LEN; k++) {
+        int j = sx_def_lower(x, line, name, k, true, owner);
+        x->w->steps++;
+        if (sx_def_at(x, j, line, name, k, owner)) {
+            found = x->defs[j].index;
+            count += sx_def_at(x, j + SKIP_ONE, line, name, k, owner) ? PAIR_LEN : SKIP_ONE;
+        }
+    }
+    return count == SKIP_ONE ? found : -1;
+}
+
+/* Where an event's name is defined, for sx_find_def. */
+typedef enum {
+    SX_IN_PACKAGE,  /* at package level: a definition without a template */
+    SX_IN_TEMPLATE, /* in a template with a definition: that one's, or none's */
+    SX_IN_UNKNOWN,  /* in a named template without a definition (a package object) */
+    SX_IN_NOTHING,  /* in an anonymous class, or a `given`: no definition of its own */
+} sx_in_t;
+
+/* The definition a Scala event of `name` on `line` stands for, among those of
+ * its kind (`type`: a template's or a type's event takes only Class,
+ * Interface and Type, any other only the rest). A definition records its line,
+ * its name and, for a member, its template (`parent_class`) but no position on
+ * the line. The only one of that name there is taken when it belongs where
+ * the event is (`in`): at package level only one without a template; in a
+ * template with a definition (`owner`, its qualified name) one of that
+ * template or of none; in a named template without a definition any; in an
+ * anonymous class and for a `given` none. Where there are more, the one of
+ * the template `owner`. A value (`val`, `var`: its qualified name is the
+ * file's, which a template of its name has too) and a definition whose
+ * qualified name another of a different label shares (one node for both) are
+ * taken by no event. The links made here are a subset of the plain lookup's
+ * (sx_find_plain): where the kind's answer differs from that one, nothing is
+ * linked. -1 when nothing is taken: the name is then defined but linked to no
+ * node, so it shadows and gets no answer. Each question is a binary search
+ * and a look at the run's next entry, a few per event. */
+static int sx_find_def(sx_walk_t *x, uint32_t line, const char *name, bool type, sx_in_t in,
+                       const char *owner) {
+    if (in == SX_IN_NOTHING) {
+        return -1;
+    }
+    uint8_t kind = type ? SKIP_ONE : 0;
+    int i = sx_def_lower(x, line, name, kind, false, NULL);
+    x->w->steps++; /* the look at the run's first two entries */
+    if (!sx_def_at(x, i, line, name, kind, NULL)) {
+        return -1;
+    }
+    int found = -1;
+    if (!sx_def_at(x, i + SKIP_ONE, line, name, kind, NULL)) {
+        const sx_def_ref_t *only = &x->defs[i]; /* the only one of that name on the line */
+        bool here = in == SX_IN_UNKNOWN || !only->owner ||
+                    (in == SX_IN_TEMPLATE && owner && strcmp(only->owner, owner) == 0);
+        found = here ? only->index : -1;
+    } else if (in == SX_IN_TEMPLATE && owner) {
+        int j = sx_def_lower(x, line, name, kind, true, owner);
+        x->w->steps++;
+        bool one = sx_def_at(x, j, line, name, kind, owner) &&
+                   !sx_def_at(x, j + SKIP_ONE, line, name, kind, owner);
+        found = one ? x->defs[j].index : -1;
+    }
+    if (found < 0 || sx_find_plain(x, line, name, owner) != found || x->shared[found]) {
+        return -1;
+    }
+    const char *label = x->w->ctx->result->defs.items[found].label;
+    return label && strcmp(label, "Variable") == 0 ? -1 : found;
+}
+
+/* A name as written, backquotes dropped. */
+static const char *sx_name_text(sc_walk_t *w, TSNode n) {
+    const char *t = sc_text(w, n);
+    if (t && t[0] == '`') {
+        size_t l = strlen(t);
+        return l > PAIR_LEN ? cbm_arena_strndup(w->ctx->arena, t + SKIP_ONE, l - PAIR_LEN) : NULL;
+    }
+    return t;
+}
+
+/* The node kinds the Scala walk dispatches on, by symbol. A grammar's
+ * symbols are resolved once per thread (a node's public symbol stands for
+ * every symbol of its name, named or not, so a kind matches exactly the nodes
+ * whose type string it names; a name the grammar does not have matches
+ * nothing, as its string would). */
+typedef enum {
+    SXK_NONE = 0,
+    SXK_PACKAGE_CLAUSE,
+    SXK_SELF_TYPE,
+    SXK_IMPORT_DECLARATION,
+    SXK_EXPORT_DECLARATION,
+    SXK_CLASS_DEFINITION,
+    SXK_OBJECT_DEFINITION,
+    SXK_TRAIT_DEFINITION,
+    SXK_ENUM_DEFINITION,
+    SXK_PACKAGE_OBJECT,
+    SXK_FUNCTION_DEFINITION,
+    SXK_FUNCTION_DECLARATION,
+    SXK_GIVEN_DEFINITION,
+    SXK_VAL_DEFINITION,
+    SXK_VAR_DEFINITION,
+    SXK_VAL_DECLARATION,
+    SXK_VAR_DECLARATION,
+    SXK_TYPE_DEFINITION,
+    SXK_INFIX_EXPRESSION,
+    SXK_INSTANCE_EXPRESSION,
+    SXK_LAMBDA_EXPRESSION,
+    SXK_CASE_CLAUSE,
+    SXK_FOR_EXPRESSION,
+    SXK_EXTENSION_DEFINITION,
+    SXK_BLOCK,
+    SXK_INDENTED_BLOCK,
+    SXK_TEMPLATE_BODY,
+    SXK_EXTENDS_CLAUSE,
+    SXK_PARAMETERS,
+    SXK_CLASS_PARAMETERS,
+    SXK_MODIFIERS,
+    SXK_ACCESS_MODIFIER,
+    SXK_IDENTIFIER,
+    SXK_CASE,
+    SXK_CLASS,
+    /* types: the walk descends into one only where something in it may act */
+    SXK_GENERIC_TYPE,
+    SXK_TYPE_ARGUMENTS,
+    SXK_TYPE_PARAMETERS,
+    SXK_FUNCTION_TYPE,
+    SXK_TUPLE_TYPE,
+    SXK_COMPOUND_TYPE,
+    SXK_INFIX_TYPE,
+    SXK_PROJECTED_TYPE,
+    SXK_SINGLETON_TYPE,
+    SXK_LITERAL_TYPE,
+    SXK_STABLE_TYPE_IDENTIFIER,
+    SXK_LAZY_PARAMETER_TYPE,
+    SXK_REPEATED_PARAMETER_TYPE,
+    SXK_MATCH_TYPE,
+    SXK_TYPE_LAMBDA,
+    SXK_NAMED_TUPLE_TYPE,
+    SXK_PARAMETER_TYPES,
+    SXK_UPPER_BOUND,
+    SXK_LOWER_BOUND,
+    SXK_VIEW_BOUND,
+    SXK_CONTEXT_BOUND,
+    SXK_COUNT
+} sxk_t;
+
+static const char *const SXK_NAMES[SXK_COUNT] = {
+    [SXK_PACKAGE_CLAUSE] = "package_clause",
+    [SXK_SELF_TYPE] = "self_type",
+    [SXK_IMPORT_DECLARATION] = "import_declaration",
+    [SXK_EXPORT_DECLARATION] = "export_declaration",
+    [SXK_CLASS_DEFINITION] = "class_definition",
+    [SXK_OBJECT_DEFINITION] = "object_definition",
+    [SXK_TRAIT_DEFINITION] = "trait_definition",
+    [SXK_ENUM_DEFINITION] = "enum_definition",
+    [SXK_PACKAGE_OBJECT] = "package_object",
+    [SXK_FUNCTION_DEFINITION] = "function_definition",
+    [SXK_FUNCTION_DECLARATION] = "function_declaration",
+    [SXK_GIVEN_DEFINITION] = "given_definition",
+    [SXK_VAL_DEFINITION] = "val_definition",
+    [SXK_VAR_DEFINITION] = "var_definition",
+    [SXK_VAL_DECLARATION] = "val_declaration",
+    [SXK_VAR_DECLARATION] = "var_declaration",
+    [SXK_TYPE_DEFINITION] = "type_definition",
+    [SXK_INFIX_EXPRESSION] = "infix_expression",
+    [SXK_INSTANCE_EXPRESSION] = "instance_expression",
+    [SXK_LAMBDA_EXPRESSION] = "lambda_expression",
+    [SXK_CASE_CLAUSE] = "case_clause",
+    [SXK_FOR_EXPRESSION] = "for_expression",
+    [SXK_EXTENSION_DEFINITION] = "extension_definition",
+    [SXK_BLOCK] = "block",
+    [SXK_INDENTED_BLOCK] = "indented_block",
+    [SXK_TEMPLATE_BODY] = "template_body",
+    [SXK_EXTENDS_CLAUSE] = "extends_clause",
+    [SXK_PARAMETERS] = "parameters",
+    [SXK_CLASS_PARAMETERS] = "class_parameters",
+    [SXK_MODIFIERS] = "modifiers",
+    [SXK_ACCESS_MODIFIER] = "access_modifier",
+    [SXK_IDENTIFIER] = "identifier",
+    [SXK_CASE] = "case",
+    [SXK_CLASS] = "class",
+    [SXK_GENERIC_TYPE] = "generic_type",
+    [SXK_TYPE_ARGUMENTS] = "type_arguments",
+    [SXK_TYPE_PARAMETERS] = "type_parameters",
+    [SXK_FUNCTION_TYPE] = "function_type",
+    [SXK_TUPLE_TYPE] = "tuple_type",
+    [SXK_COMPOUND_TYPE] = "compound_type",
+    [SXK_INFIX_TYPE] = "infix_type",
+    [SXK_PROJECTED_TYPE] = "projected_type",
+    [SXK_SINGLETON_TYPE] = "singleton_type",
+    [SXK_LITERAL_TYPE] = "literal_type",
+    [SXK_STABLE_TYPE_IDENTIFIER] = "stable_type_identifier",
+    [SXK_LAZY_PARAMETER_TYPE] = "lazy_parameter_type",
+    [SXK_REPEATED_PARAMETER_TYPE] = "repeated_parameter_type",
+    [SXK_MATCH_TYPE] = "match_type",
+    [SXK_TYPE_LAMBDA] = "type_lambda",
+    [SXK_NAMED_TUPLE_TYPE] = "named_tuple_type",
+    [SXK_PARAMETER_TYPES] = "parameter_types",
+    [SXK_UPPER_BOUND] = "upper_bound",
+    [SXK_LOWER_BOUND] = "lower_bound",
+    [SXK_VIEW_BOUND] = "view_bound",
+    [SXK_CONTEXT_BOUND] = "context_bound",
+};
+
+/* The fields the walk reads, by id. */
+typedef enum {
+    SXF_NAME = 0,
+    SXF_BODY,
+    SXF_OPERATOR,
+    SXF_PARAMETERS,
+    SXF_PATTERN,
+    SXF_EXTEND,
+    SXF_TYPE_PARAMETERS,
+    SXF_COUNT
+} sxf_t;
+
+static const char *const SXF_NAMES[SXF_COUNT] = {
+    [SXF_NAME] = "name",
+    [SXF_BODY] = "body",
+    [SXF_OPERATOR] = "operator",
+    [SXF_PARAMETERS] = "parameters",
+    [SXF_PATTERN] = "pattern",
+    [SXF_EXTEND] = "extend",
+    [SXF_TYPE_PARAMETERS] = "type_parameters",
+};
+
+enum { SX_SYMS_MAX = 1024 };
+
+/* The map from symbol to kind, for the grammar it was built for: filled once
+ * for the process by the first thread that walks a Scala tree and only read
+ * after that (no thread-local copy: static TLS is carved from every thread's
+ * stack). */
+static struct {
+    const TSLanguage *lang;
+    bool exact; /* false: the grammar has more symbols than the map: by string */
+    uint8_t kind[SX_SYMS_MAX];
+    TSFieldId field[SXF_COUNT]; /* 0: the grammar has no such field */
+} sx_syms;
+static atomic_int sx_syms_state; /* 0 not built, 1 being built, 2 built */
+
+static void sx_syms_fill(const TSLanguage *lang) {
+    memset(sx_syms.kind, 0, sizeof(sx_syms.kind));
+    sx_syms.lang = lang;
+    sx_syms.exact = ts_language_symbol_count(lang) <= SX_SYMS_MAX;
+    for (int f = 0; f < SXF_COUNT; f++) {
+        sx_syms.field[f] =
+            ts_language_field_id_for_name(lang, SXF_NAMES[f], (uint32_t)strlen(SXF_NAMES[f]));
+    }
+    for (int k = SXK_NONE + SKIP_ONE; sx_syms.exact && k < SXK_COUNT; k++) {
+        uint32_t len = (uint32_t)strlen(SXK_NAMES[k]);
+        TSSymbol named = ts_language_symbol_for_name(lang, SXK_NAMES[k], len, true);
+        TSSymbol anon = ts_language_symbol_for_name(lang, SXK_NAMES[k], len, false);
+        if (named != 0 && named < SX_SYMS_MAX) {
+            sx_syms.kind[named] = (uint8_t)k;
+        }
+        if (anon != 0 && anon < SX_SYMS_MAX) {
+            sx_syms.kind[anon] = (uint8_t)k;
+        }
+    }
+}
+
+/* Whether the built map answers for `lang` (built by this call when nobody
+ * has started it). */
+static bool sx_syms_ready(const TSLanguage *lang) {
+    int st = atomic_load_explicit(&sx_syms_state, memory_order_acquire);
+    if (st == 0) {
+        int expect = 0;
+        if (atomic_compare_exchange_strong_explicit(&sx_syms_state, &expect, 1,
+                                                    memory_order_acq_rel, memory_order_acquire)) {
+            sx_syms_fill(lang);
+            atomic_store_explicit(&sx_syms_state, 2, memory_order_release);
+            st = 2;
+        } else {
+            st = expect;
+        }
+    }
+    return st == 2 && sx_syms.lang == lang && sx_syms.exact;
+}
+
+/* The kind of `n` (SXK_NONE for every other node, an error node included). */
+static sxk_t sx_kind(TSNode n) {
+    if (sx_syms_ready(ts_node_language(n))) {
+        TSSymbol s = ts_node_symbol(n);
+        return s < SX_SYMS_MAX ? (sxk_t)sx_syms.kind[s] : SXK_NONE;
+    }
+    const char *k = ts_node_type(n);
+    for (int i = SXK_NONE + SKIP_ONE; k && i < SXK_COUNT; i++) {
+        if (strcmp(k, SXK_NAMES[i]) == 0) {
+            return (sxk_t)i;
+        }
+    }
+    return SXK_NONE;
+}
+
+/* The child of `n` in field `f` (a null node when none), by the field's id
+ * resolved with the symbol map, by its name otherwise. */
+static TSNode sx_field(TSNode n, sxf_t f) {
+    if (ts_node_is_null(n)) {
+        return n;
+    }
+    if (sx_syms_ready(ts_node_language(n))) {
+        return ts_node_child_by_field_id(n, sx_syms.field[f]);
+    }
+    return ts_node_child_by_field_name(n, SXF_NAMES[f], (uint32_t)strlen(SXF_NAMES[f]));
+}
+
+/* Children of a node by cursor (ts_node_named_child(n, i) walks from the first
+ * child each time): sx_child_first, then sx_child_next until false. With
+ * `named`, only the named ones, as ts_node_named_child counts them. */
+typedef struct {
+    TSTreeCursor cur;
+    bool named;
+    bool live;
+} sx_children_t;
+
+static bool sx_child_settle(sx_children_t *it, TSNode *out) {
+    while (it->live) {
+        TSNode c = ts_tree_cursor_current_node(&it->cur);
+        if (!it->named || ts_node_is_named(c)) {
+            *out = c;
+            return true;
+        }
+        it->live = ts_tree_cursor_goto_next_sibling(&it->cur);
+    }
+    return false;
+}
+
+static bool sx_child_first(sx_children_t *it, TSNode n, bool named, TSNode *out) {
+    it->cur = ts_tree_cursor_new(n);
+    it->named = named;
+    it->live = ts_tree_cursor_goto_first_child(&it->cur);
+    return sx_child_settle(it, out);
+}
+
+static bool sx_child_next(sx_children_t *it, TSNode *out) {
+    it->live = it->live && ts_tree_cursor_goto_next_sibling(&it->cur);
+    return sx_child_settle(it, out);
+}
+
+static void sx_child_done(sx_children_t *it) {
+    ts_tree_cursor_delete(&it->cur);
+}
+
+/* The walk's child cursor, reset to `n`. */
+static TSTreeCursor *sx_kids(sx_walk_t *x, TSNode n) {
+    if (x->kids_made) {
+        ts_tree_cursor_reset(&x->kids, n);
+    } else {
+        x->kids = ts_tree_cursor_new(n);
+        x->kids_made = true;
+    }
+    return &x->kids;
+}
+
+/* From the cursor's position (`live`: it is on a child) to the first child
+ * there or after it that is named, when `named`; false when none is left. */
+static bool sx_kid_settle(TSTreeCursor *c, bool live, bool named) {
+    while (live) {
+        if (!named || ts_node_is_named(ts_tree_cursor_current_node(c))) {
+            return true;
+        }
+        live = ts_tree_cursor_goto_next_sibling(c);
+    }
+    return false;
+}
+
+static bool sx_has_child(sx_walk_t *x, TSNode n, sxk_t kind) {
+    TSTreeCursor *c = sx_kids(x, n);
+    for (bool more = sx_kid_settle(c, ts_tree_cursor_goto_first_child(c), true); more;
+         more = sx_kid_settle(c, ts_tree_cursor_goto_next_sibling(c), true)) {
+        if (sx_kind(ts_tree_cursor_current_node(c)) == kind) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The innermost local scope's extent (a block, function, lambda or case). */
+static const sx_ctx_t *sx_local(sx_walk_t *x) {
+    for (int i = x->n - SKIP_ONE; i >= 0; i--) {
+        if (x->stack[i].kind == SX_LOCAL) {
+            return &x->stack[i];
+        }
+        if (x->stack[i].kind == SX_TEMPLATE) {
+            return NULL;
+        }
+    }
+    return NULL;
+}
+
+static bool sx_in_local(sx_walk_t *x) {
+    return sx_local(x) != NULL;
+}
+
+static void sx_shadow(sx_walk_t *x, const char *name, uint32_t start, uint32_t end) {
+    sc_emit(x->w, CBM_SCOPE_SHADOW, name, NULL, (int32_t)start, end, 0);
+}
+
+static void sx_fact(sx_walk_t *x, uint8_t kind, const char *name, const sx_ctx_t *of);
+
+/* Every identifier in a subtree (a pattern, a parameter list): bound in
+ * [start, end), or with `member_of` a member of that template. */
+static void sx_identifiers(sx_walk_t *x, TSNode n, uint32_t start, uint32_t end,
+                           const sx_ctx_t *member_of) {
+    if (ts_node_is_null(n)) {
+        return;
+    }
+    TSTreeCursor *cur = sx_kids(x, n);
+    uint32_t depth = 0;
+    for (;;) {
+        TSNode c = ts_tree_cursor_current_node(cur);
+        x->w->steps++;
+        bool id = sx_kind(c) == SXK_IDENTIFIER;
+        if (id && member_of) {
+            const char *name = sx_name_text(x->w, c);
+            if (name) {
+                sx_fact(x, CBM_SCOPE_MEMBER, name, member_of);
+            }
+        } else if (id) {
+            sx_shadow(x, sx_name_text(x->w, c), start, end);
+        }
+        if (ts_tree_cursor_goto_first_child(cur)) {
+            depth++;
+            continue;
+        }
+        bool moved = false;
+        while (!moved) {
+            if (ts_tree_cursor_goto_next_sibling(cur)) {
+                moved = true;
+            } else if (depth == 0 || !ts_tree_cursor_goto_parent(cur)) {
+                break;
+            } else {
+                depth--;
+            }
+        }
+        if (!moved || depth == 0) {
+            break;
+        }
+    }
+}
+
+static void sx_shadow_identifiers(sx_walk_t *x, TSNode n, uint32_t start, uint32_t end) {
+    sx_identifiers(x, n, start, end, NULL);
+}
+
+/* What one read of a definition's or template's children finds (its
+ * parameter lists are read by the walk itself when it reaches them). */
+typedef struct {
+    TSNode access;  /* the first access modifier among its modifiers; null when none */
+    TSNode extends; /* its first extends clause; null when none */
+    bool is_case;   /* written `case class` or `case object` */
+} sx_scan_t;
+
+/* One read of the children of `n` (and of its modifiers'). */
+static void sx_scan(sx_walk_t *x, TSNode n, sx_scan_t *s) {
+    TSNode none = {{0}, NULL, NULL};
+    s->access = none;
+    s->extends = none;
+    s->is_case = false;
+    bool before_class = true; /* `case` counts only before `class` */
+    TSTreeCursor *c = sx_kids(x, n);
+    for (bool more = ts_tree_cursor_goto_first_child(c); more;
+         more = ts_tree_cursor_goto_next_sibling(c)) {
+        TSNode ch = ts_tree_cursor_current_node(c);
+        sxk_t k = sx_kind(ch);
+        if (before_class && (k == SXK_CASE || k == SXK_CLASS)) {
+            s->is_case = k == SXK_CASE;
+            before_class = false;
+        }
+        if (!ts_node_is_named(ch)) {
+            continue;
+        }
+        if (k == SXK_MODIFIERS && ts_node_is_null(s->access)) {
+            bool down = ts_tree_cursor_goto_first_child(c);
+            for (bool mm = sx_kid_settle(c, down, true); mm;
+                 mm = sx_kid_settle(c, ts_tree_cursor_goto_next_sibling(c), true)) {
+                TSNode m = ts_tree_cursor_current_node(c);
+                if (sx_kind(m) == SXK_ACCESS_MODIFIER) {
+                    s->access = m;
+                    break;
+                }
+            }
+            if (down) {
+                ts_tree_cursor_goto_parent(c);
+            }
+        } else if (k == SXK_EXTENDS_CLAUSE && ts_node_is_null(s->extends)) {
+            s->extends = ch;
+        }
+    }
+}
+
+/* Each parameter name of the list `list`: a SHADOW in [start, end), or with
+ * `member_of` a MEMBER fact of that template. */
+static void sx_list_names(sx_walk_t *x, TSNode list, uint32_t start, uint32_t end,
+                          const sx_ctx_t *member_of) {
+    TSTreeCursor *c = sx_kids(x, list);
+    for (bool more = sx_kid_settle(c, ts_tree_cursor_goto_first_child(c), true); more;
+         more = sx_kid_settle(c, ts_tree_cursor_goto_next_sibling(c), true)) {
+        TSNode nm = sx_field(ts_tree_cursor_current_node(c), SXF_NAME);
+        const char *name = ts_node_is_null(nm) ? NULL : sx_name_text(x->w, nm);
+        if (name && member_of) {
+            sx_fact(x, CBM_SCOPE_MEMBER, name, member_of);
+        } else if (name) {
+            sx_shadow(x, name, start, end);
+        }
+    }
+}
+
+/* A parameter list `list` the walk reached, of kind `k`: when it is a child of
+ * the node that opened the innermost context (at `depth` - 1) and that
+ * context reads its node's lists, each name bound in the node's extent, and
+ * for a template's class parameters each name also a MEMBER fact. */
+static void sx_parameter_list(sx_walk_t *x, TSNode list, sxk_t k, uint32_t depth) {
+    const sx_ctx_t *o = sx_top(x);
+    if (!o || o->params == SX_PARAMS_NONE || o->depth + SKIP_ONE != depth) {
+        return;
+    }
+    sx_list_names(x, list, o->start, o->end, NULL);
+    if (o->params == SX_PARAMS_MEMBERS && k == SXK_CLASS_PARAMETERS) {
+        sx_list_names(x, list, 0, 0, o);
+    }
+}
+
+/* The access of a definition, from its access modifier `a` (sx_scan; null:
+ * none), as ACCESS flags (0: public), and in *domain the full name of the
+ * package or template inside which it is visible: its owner for `private`,
+ * `protected` and `[this]` (`owner`, the innermost template around it, or the
+ * package for a member of the package), the enclosing template or package a
+ * qualifier names; NULL with flags set: a qualifier no enclosing scope of the
+ * facts names. */
+static uint8_t sx_access(sx_walk_t *x, TSNode a, const sx_ctx_t *owner, const char **domain) {
+    *domain = NULL;
+    const char *t = ts_node_is_null(a) ? NULL : sc_text(x->w, a);
+    if (!t) {
+        return 0;
+    }
+    static const char prot[] = "protected";
+    uint8_t flags = strncmp(t, prot, sizeof(prot) - SKIP_ONE) == 0
+                        ? (uint8_t)CBM_SCOPE_ACC_PROTECTED
+                        : (uint8_t)CBM_SCOPE_ACC_PRIVATE;
+    const char *open = strchr(t, '[');
+    const char *close = open ? strchr(open, ']') : NULL;
+    const char *q = open ? open + SKIP_ONE : NULL;
+    while (q && close && q < close && (*q == ' ' || *q == '\t')) {
+        q++;
+    }
+    size_t ql = q && close ? (size_t)(close - q) : 0;
+    while (ql > 0 && (q[ql - SKIP_ONE] == ' ' || q[ql - SKIP_ONE] == '\t')) {
+        ql--;
+    }
+    static const char self[] = "this";
+    if (!open || (ql == sizeof(self) - SKIP_ONE && strncmp(q, self, ql) == 0)) {
+        if (open) {
+            flags |= (uint8_t)CBM_SCOPE_ACC_THIS;
+        }
+        if (owner) {
+            *domain = owner->full;
+            flags |= owner->object ? (uint8_t)CBM_SCOPE_ACC_OBJECT : 0;
+        } else {
+            *domain = x->pkg;
+            flags |= (uint8_t)CBM_SCOPE_ACC_PACKAGE;
+        }
+        return flags;
+    }
+    flags |= (uint8_t)CBM_SCOPE_ACC_QUALIFIED;
+    /* an enclosing template of that name, innermost first */
+    for (int i = x->n - SKIP_ONE; i >= 0 && ql > 0; i--) {
+        const sx_ctx_t *e = &x->stack[i];
+        if (e->kind == SX_TEMPLATE && e->name && strlen(e->name) == ql &&
+            strncmp(e->name, q, ql) == 0) {
+            *domain = e->full;
+            return flags;
+        }
+    }
+    /* a package of the chain the file is in, innermost first */
+    const char *pkg = x->pkg ? x->pkg : "";
+    for (size_t end = strlen(pkg); end > 0 && ql > 0;) {
+        size_t start = end;
+        while (start > 0 && pkg[start - SKIP_ONE] != '.') {
+            start--;
+        }
+        if (end - start == ql && strncmp(pkg + start, q, ql) == 0) {
+            *domain = cbm_arena_strndup(x->w->ctx->arena, pkg, end);
+            return (uint8_t)(flags | CBM_SCOPE_ACC_PACKAGE);
+        }
+        end = start > 0 ? start - SKIP_ONE : 0;
+    }
+    return flags; /* no enclosing scope of that name: *domain stays NULL */
+}
+
+/* An ACCESS event for the definition whose full name is `full`, when it is
+ * not public. */
+static void sx_emit_access(sx_walk_t *x, uint8_t acc, const char *domain, const char *full,
+                           uint32_t pos) {
+    if (acc && full) {
+        sc_emit(x->w, CBM_SCOPE_ACCESS, domain, full, -1, pos, acc);
+    }
+}
+
+/* Where a name defined directly in `t` is, for sx_find_def (`t` a template,
+ * else the package level), and in `*owner` the qualified name of `t`'s
+ * definition when it has one. */
+static sx_in_t sx_in(const sx_walk_t *x, const sx_ctx_t *t, const char **owner) {
+    *owner = NULL;
+    if (!t || t->kind != SX_TEMPLATE) {
+        return SX_IN_PACKAGE;
+    }
+    if (!t->name) {
+        return SX_IN_NOTHING; /* an anonymous class: the extractor defines none of it */
+    }
+    if (t->def >= 0) {
+        *owner = x->w->ctx->result->defs.items[t->def].qualified_name;
+    }
+    return *owner ? SX_IN_TEMPLATE : SX_IN_UNKNOWN;
+}
+
+/* A member of the innermost template or the package: DEF (or ASSIGN), and
+ * ACCESS from its access modifier `acc` (sx_scan). */
+static void sx_member(sx_walk_t *x, TSNode n, const char *name, uint8_t extra, TSNode acc) {
+    const sx_ctx_t *t = sx_top(x);
+    for (int i = x->n - SKIP_ONE; i >= 0; i--) {
+        if (x->stack[i].kind == SX_TEMPLATE) {
+            t = &x->stack[i];
+            break;
+        }
+    }
+    bool in_template = t && t->kind == SX_TEMPLATE;
+    const char *outer = in_template ? t->full : x->pkg;
+    const char *full = !outer     ? NULL
+                       : outer[0] ? cbm_arena_sprintf(x->w->ctx->arena, "%s.%s", outer, name)
+                                  : cbm_arena_strdup(x->w->ctx->arena, name);
+    uint8_t flags = extra;
+    if (!in_template || t->object) {
+        flags |= (uint8_t)CBM_SCOPE_STATIC;
+    }
+    uint32_t line = ts_node_start_point(n).row + TS_LINE_OFFSET;
+    const char *owner = NULL;
+    sx_in_t in = sx_in(x, in_template ? t : NULL, &owner);
+    if (sx_kind(n) == SXK_GIVEN_DEFINITION) {
+        in = SX_IN_NOTHING; /* a `given`: the extractor defines none */
+    }
+    /* a type alias is a type's event; every other member a term's */
+    int d = sx_find_def(x, line, name, (extra & CBM_SCOPE_TYPE) != 0, in, owner);
+    sc_emit(x->w, d >= 0 ? (uint8_t)CBM_SCOPE_DEF : (uint8_t)CBM_SCOPE_ASSIGN, name, full, d,
+            ts_node_end_byte(n), flags);
+    const char *domain = NULL;
+    uint8_t flags_acc = sx_access(x, acc, in_template ? t : NULL, &domain);
+    sx_emit_access(x, flags_acc, domain, full, ts_node_end_byte(n));
+}
+
+/* A PARENT or MEMBER event of the template `of`, with its OBJECT and STATIC
+ * flags. */
+static void sx_fact(sx_walk_t *x, uint8_t kind, const char *name, const sx_ctx_t *of) {
+    sc_emit(x->w, kind, name, of->full, -1, of->start,
+            (uint8_t)(of->def_flags & (CBM_SCOPE_OBJECT | CBM_SCOPE_STATIC)));
+}
+
+/* Whether `name` is one of the type parameters `tps` (a parent naming one is
+ * no template). */
+static bool sx_is_type_param(sc_walk_t *w, TSNode tps, const char *name) {
+    if (ts_node_is_null(tps)) {
+        return false;
+    }
+    sx_children_t it;
+    TSNode p;
+    bool found = false;
+    for (bool more = sx_child_first(&it, tps, true, &p); more && !found;
+         more = sx_child_next(&it, &p)) {
+        TSNode id = sx_kind(p) == SXK_IDENTIFIER ? p : ts_node_named_child(p, 0);
+        const char *t = ts_node_is_null(id) ? NULL : sc_text(w, id);
+        found = t && strcmp(t, name) == 0;
+    }
+    sx_child_done(&it);
+    return found;
+}
+
+/* Whether the first component of `name` is a type parameter of a definition
+ * around `n` (a class, trait, method or given). */
+static bool sx_type_param_around(sc_walk_t *w, TSNode n, const char *name) {
+    size_t fl = strcspn(name, ".");
+    char first[CBM_SZ_256];
+    if (fl == 0 || fl >= sizeof(first)) {
+        return true; /* cannot be told */
+    }
+    memcpy(first, name, fl);
+    first[fl] = '\0';
+    for (TSNode p = ts_node_parent(n); !ts_node_is_null(p); p = ts_node_parent(p)) {
+        w->steps++;
+        TSNode tps = sx_field(p, SXF_TYPE_PARAMETERS);
+        if (!ts_node_is_null(tps) && sx_is_type_param(w, tps, first)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* One written parent type as PARENT events of the template `full`: a plain
+ * type path by its text (type arguments and annotations dropped, each part of
+ * a compound type), NULL for anything else. */
+static void sx_parent_type(sx_walk_t *x, TSNode t, const sx_ctx_t *of, bool shadowed, TSNode tps) {
+    if (ts_node_is_null(t)) {
+        return;
+    }
+    const char *k = ts_node_type(t);
+    if (strcmp(k, "generic_type") == 0 || strcmp(k, "annotated_type") == 0) {
+        sx_parent_type(x, ts_node_named_child(t, 0), of, shadowed, tps);
+        return;
+    }
+    if (strcmp(k, "compound_type") == 0) {
+        uint32_t c = ts_node_named_child_count(t);
+        for (uint32_t i = 0; i < c; i++) {
+            sx_parent_type(x, ts_node_named_child(t, i), of, shadowed, tps);
+        }
+        return;
+    }
+    const char *name = NULL;
+    if (strcmp(k, "type_identifier") == 0 || strcmp(k, "stable_type_identifier") == 0) {
+        name = sc_text(x->w, t);
+        if (name && (shadowed || sx_is_type_param(x->w, tps, name) ||
+                     sx_type_param_around(x->w, t, name))) {
+            name = NULL;
+        }
+    }
+    sx_fact(x, CBM_SCOPE_PARENT, name, of);
+}
+
+/* The written parents of a template (its `extend` field, else its first
+ * extends clause `clause`, from sx_scan). */
+static void sx_parents(sx_walk_t *x, TSNode n, TSNode clause, const sx_ctx_t *of, bool shadowed) {
+    TSNode ext = sx_field(n, SXF_EXTEND);
+    if (ts_node_is_null(ext)) {
+        ext = clause;
+    }
+    if (ts_node_is_null(ext)) {
+        return;
+    }
+    TSNode tps = sx_field(n, SXF_TYPE_PARAMETERS);
+    uint32_t ec = ts_node_named_child_count(ext);
+    for (uint32_t i = 0; i < ec; i++) {
+        TSNode ch = ts_node_named_child(ext, i);
+        if (strcmp(ts_node_type(ch), "arguments") == 0) {
+            continue; /* the constructor's arguments */
+        }
+        sx_parent_type(x, ch, of, shadowed, tps);
+    }
+}
+
+/* The innermost template around the cursor outside any local scope, or NULL. */
+static sx_ctx_t *sx_member_template(sx_walk_t *x) {
+    if (sx_in_local(x)) {
+        return NULL;
+    }
+    for (int i = x->n - SKIP_ONE; i >= 0; i--) {
+        if (x->stack[i].kind == SX_TEMPLATE) {
+            return x->stack[i].full ? &x->stack[i] : NULL;
+        }
+    }
+    return NULL;
+}
+
+/* Whether a body import before the cursor may bind names in any enclosing
+ * context. */
+static bool sx_body_import(const sx_walk_t *x) {
+    for (int i = 0; i < x->n; i++) {
+        if (x->stack[i].body_import) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Entering a class, object, trait, enum or package object. */
+static void sx_template(sx_walk_t *x, TSNode n, sxk_t kind, uint32_t depth) {
+    bool pobj = kind == SXK_PACKAGE_OBJECT;
+    bool object = pobj || kind == SXK_OBJECT_DEFINITION;
+    TSNode nm = sx_field(n, SXF_NAME);
+    const char *name = ts_node_is_null(nm) ? NULL : sx_name_text(x->w, nm);
+    uint32_t start = ts_node_start_byte(n);
+    uint32_t end = ts_node_end_byte(n);
+    const sx_ctx_t *local = sx_local(x);
+    if (local) {
+        /* a local class: its name is bound in the block, its body is local
+         * (its parameter lists: when the walk reaches them) */
+        if (name) {
+            sx_shadow(x, name, local->start, local->end);
+        }
+        sx_push(x, (sx_ctx_t){.kind = SX_LOCAL,
+                              .depth = depth,
+                              .start = start,
+                              .end = end,
+                              .params = SX_PARAMS_SHADOW});
+        return;
+    }
+    sx_scan_t s; /* its modifiers, extends clause and `case` */
+    sx_scan(x, n, &s);
+    const sx_ctx_t *t = NULL;
+    for (int i = x->n - SKIP_ONE; i >= 0; i--) {
+        if (x->stack[i].kind == SX_TEMPLATE) {
+            t = &x->stack[i];
+            break;
+        }
+    }
+    const char *outer = t ? t->full : x->pkg;
+    const char *full = !name || !outer ? NULL
+                       : outer[0]      ? cbm_arena_sprintf(x->w->ctx->arena, "%s.%s", outer, name)
+                                       : cbm_arena_strdup(x->w->ctx->arena, name);
+    /* written parents, or implicit ones: a case class or object (Product,
+     * Serializable), an enum (scala.reflect.Enum) */
+    bool parents = !ts_node_is_null(sx_field(n, SXF_EXTEND)) || !ts_node_is_null(s.extends) ||
+                   kind == SXK_ENUM_DEFINITION || s.is_case;
+    uint8_t flags = object ? (uint8_t)CBM_SCOPE_OBJECT : 0;
+    if (!t || t->object) {
+        flags |= (uint8_t)CBM_SCOPE_STATIC;
+    }
+    if (kind == SXK_TRAIT_DEFINITION || (kind == SXK_CLASS_DEFINITION && !s.is_case)) {
+        flags |= (uint8_t)CBM_SCOPE_TYPE;
+    }
+    flags |= (uint8_t)CBM_SCOPE_TEMPLATE;
+    const char *owner = NULL;
+    sx_in_t in = sx_in(x, t, &owner);
+    int d = name
+                ? sx_find_def(x, ts_node_start_point(n).row + TS_LINE_OFFSET, name, true, in, owner)
+                : -1;
+    /* class parameters are in scope in the whole class, and (with a full
+     * name) members no DEF carries: read when the walk reaches them */
+    sx_params_t params = object ? SX_PARAMS_NONE : full ? SX_PARAMS_MEMBERS : SX_PARAMS_SHADOW;
+    sx_ctx_t self = {.kind = SX_TEMPLATE,
+                     .depth = depth,
+                     .start = start,
+                     .end = end,
+                     .full = full,
+                     .object = object,
+                     .parents = parents,
+                     .def = d,
+                     .name = name,
+                     .def_pos = end,
+                     .def_flags = flags,
+                     .params = (uint8_t)params};
+    self.acc = sx_access(x, s.access, t, &self.acc_domain);
+    if (full) {
+        bool shadowed = sx_body_import(x);
+        sx_parents(x, n, s.extends, &self, shadowed);
+        if (kind == SXK_ENUM_DEFINITION) {
+            sx_fact(x, CBM_SCOPE_PARENT, NULL, &self); /* scala.reflect.Enum: not read */
+        } else if (s.is_case) {
+            /* a case class or object: Product and Serializable, and copy */
+            sx_fact(x, CBM_SCOPE_PARENT, "_root_.scala.Product", &self);
+            sx_fact(x, CBM_SCOPE_PARENT, "_root_.scala.Serializable", &self);
+            if (!object) {
+                sx_fact(x, CBM_SCOPE_MEMBER, "copy", &self);
+                /* its companion object's synthetic apply and unapply */
+                sx_ctx_t companion = self;
+                companion.def_flags =
+                    (uint8_t)((self.def_flags & CBM_SCOPE_STATIC) | CBM_SCOPE_OBJECT);
+                sx_fact(x, CBM_SCOPE_MEMBER, "apply", &companion);
+                sx_fact(x, CBM_SCOPE_MEMBER, "unapply", &companion);
+            }
+        }
+    }
+    sx_push(x, self);
+}
+
+/* Leaving a template: its DEF and BODY, now that its flags are known. */
+static void sx_leave_template(sx_walk_t *x, const sx_ctx_t *t) {
+    uint8_t flags = t->def_flags;
+    if (t->parents) {
+        flags |= (uint8_t)CBM_SCOPE_PARENTS;
+    }
+    if (t->name) {
+        sc_emit(x->w, t->def >= 0 ? (uint8_t)CBM_SCOPE_DEF : (uint8_t)CBM_SCOPE_ASSIGN, t->name,
+                t->full, t->def, t->def_pos, flags);
+        sx_emit_access(x, t->acc, t->acc_domain, t->full, t->def_pos);
+    }
+    if (t->full) {
+        sc_emit(x->w, CBM_SCOPE_BODY, t->full, NULL, (int32_t)t->start, t->end,
+                (uint8_t)(flags & (CBM_SCOPE_OBJECT | CBM_SCOPE_PARENTS)));
+    }
+}
+
+static void sx_leave(sx_walk_t *x, uint32_t depth) {
+    while (x->n > 0 && x->stack[x->n - SKIP_ONE].depth >= depth) {
+        const sx_ctx_t *c = &x->stack[x->n - SKIP_ONE];
+        if (c->kind == SX_TEMPLATE) {
+            sx_leave_template(x, c);
+        }
+        x->n--;
+    }
+}
+
+/* Whether the walk descends into the type `n`. Inside a type only an
+ * annotation's arguments (`@`), a refinement or structural type (`{`), an
+ * applied constructor type (`(`) or a parse error can hold a node the walk
+ * reads; a type without any of them holds none, so its nodes are not visited. */
+static bool sx_type_descends(sx_walk_t *x, TSNode n) {
+    if (ts_node_has_error(n)) {
+        return true;
+    }
+    uint32_t start = ts_node_start_byte(n);
+    uint32_t end = ts_node_end_byte(n);
+    const char *src = x->w->ctx->source;
+    if (!src || end > (uint32_t)x->w->ctx->source_len || start > end) {
+        return true;
+    }
+    for (uint32_t i = start; i < end; i++) {
+        x->w->steps++; /* each byte read is counted work */
+        char c = src[i];
+        if (c == '@' || c == '{' || c == '(') {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* One node: what it defines, binds or opens; false: do not descend. */
+static bool sx_visit(sx_walk_t *x, TSNode n, uint32_t depth) {
+    if (!ts_node_is_named(n)) {
+        return true;
+    }
+    if (x->in_type && depth <= x->type_depth) {
+        x->in_type = false; /* past the type the walk entered */
+    }
+    sxk_t k = sx_kind(n);
+    if (k == SXK_NONE || k > SXK_INDENTED_BLOCK) {
+        if (k == SXK_PARAMETERS || k == SXK_CLASS_PARAMETERS) {
+            sx_parameter_list(x, n, k, depth);
+            return true;
+        }
+        /* nothing else here is read; a type only where something in it may
+         * act, its text read once: the types inside one the walk entered are
+         * walked without reading theirs again */
+        if (k < SXK_GENERIC_TYPE || x->in_type) {
+            return true;
+        }
+        if (!sx_type_descends(x, n)) {
+            return false;
+        }
+        x->in_type = true;
+        x->type_depth = depth;
+        return true;
+    }
+    if (k == SXK_CLASS_DEFINITION || k == SXK_OBJECT_DEFINITION || k == SXK_TRAIT_DEFINITION ||
+        k == SXK_ENUM_DEFINITION || k == SXK_PACKAGE_OBJECT) {
+        sx_template(x, n, k, depth);
+        return true;
+    }
+    if (k == SXK_PACKAGE_CLAUSE) {
+        TSNode nm = sx_field(n, SXF_NAME);
+        const char *name = ts_node_is_null(nm) ? NULL : sc_text(x->w, nm);
+        bool braced =
+            sx_has_child(x, n, SXK_TEMPLATE_BODY) || !ts_node_is_null(sx_field(n, SXF_BODY));
+        if (braced || depth != SKIP_ONE || !name) {
+            /* a braced package region: names in it are not read here */
+            sc_emit(x->w, CBM_SCOPE_OPAQUE, NULL, NULL, -1, ts_node_end_byte(n), 0);
+            return false;
+        }
+        const char *pkg = x->pkg[0] ? cbm_arena_sprintf(x->w->ctx->arena, "%s.%s", x->pkg, name)
+                                    : cbm_arena_strdup(x->w->ctx->arena, name);
+        if (!pkg) {
+            x->failed = true; /* memory ran out: the chain so far stays, the walk stops */
+            return false;
+        }
+        x->pkg = pkg;
+        sc_emit(x->w, CBM_SCOPE_PACKAGE, x->pkg, NULL, -1, 0, 0);
+        return false;
+    }
+    if (k == SXK_SELF_TYPE) {
+        /* `self: Other =>`: Other's members are in scope as a parent's are */
+        for (int i = x->n - SKIP_ONE; i >= 0; i--) {
+            if (x->stack[i].kind != SX_TEMPLATE) {
+                continue;
+            }
+            sx_ctx_t *t = &x->stack[i];
+            t->parents = true;
+            if (t->full) {
+                TSNode none = {{0}, NULL, NULL};
+                uint32_t c = ts_node_named_child_count(n);
+                for (uint32_t j = 0; j < c; j++) {
+                    TSNode ch = ts_node_named_child(n, j);
+                    if (j == 0 && strcmp(ts_node_type(ch), "identifier") == 0) {
+                        continue; /* the self name */
+                    }
+                    sx_parent_type(x, ch, t, sx_body_import(x), none);
+                }
+            }
+            break;
+        }
+        return false;
+    }
+    uint32_t start = ts_node_start_byte(n);
+    uint32_t end = ts_node_end_byte(n);
+    if (k == SXK_IMPORT_DECLARATION) {
+        if (depth == SKIP_ONE) {
+            sc_include(x->w, n); /* a top-level import: its rows */
+        } else {
+            /* an import inside a body: from here to the end of its scope it
+             * may bind any name */
+            TSNode parent = ts_node_parent(n);
+            sx_shadow(x, NULL, start, ts_node_is_null(parent) ? end : ts_node_end_byte(parent));
+            if (x->n > 0) {
+                x->stack[x->n - SKIP_ONE].body_import = true; /* for the templates after it */
+            }
+        }
+        return false;
+    }
+    if (k == SXK_EXPORT_DECLARATION) {
+        sx_ctx_t *t = NULL;
+        for (int i = x->n - SKIP_ONE; i >= 0; i--) {
+            if (x->stack[i].kind == SX_TEMPLATE) {
+                t = &x->stack[i];
+                break;
+            }
+        }
+        if (t && !sx_in_local(x)) {
+            t->parents = true; /* exported members are not read here */
+            if (t->full) {
+                sx_fact(x, CBM_SCOPE_PARENT, NULL, t);
+            }
+        } else if (!t) {
+            sc_emit(x->w, CBM_SCOPE_OPAQUE, NULL, NULL, -1, end, 0);
+        }
+        return false;
+    }
+    bool is_def =
+        k == SXK_FUNCTION_DEFINITION || k == SXK_FUNCTION_DECLARATION || k == SXK_GIVEN_DEFINITION;
+    if (is_def) {
+        TSNode nm = sx_field(n, SXF_NAME);
+        const char *name = ts_node_is_null(nm) ? NULL : sx_name_text(x->w, nm);
+        const sx_ctx_t *local = sx_local(x);
+        if (name && local) {
+            sx_shadow(x, name, local->start, local->end);
+        } else if (name) {
+            sx_scan_t s; /* its access modifier */
+            sx_scan(x, n, &s);
+            sx_member(x, n, name, 0, s.access);
+        }
+        /* its parameter names are bound in it: when the walk reaches them */
+        sx_push(x, (sx_ctx_t){.kind = SX_LOCAL,
+                              .depth = depth,
+                              .start = start,
+                              .end = end,
+                              .params = SX_PARAMS_SHADOW});
+        return true;
+    }
+    if (k == SXK_VAL_DEFINITION || k == SXK_VAR_DEFINITION || k == SXK_VAL_DECLARATION ||
+        k == SXK_VAR_DECLARATION || k == SXK_TYPE_DEFINITION) {
+        TSNode pat = sx_field(n, SXF_PATTERN);
+        if (ts_node_is_null(pat)) {
+            pat = sx_field(n, SXF_NAME);
+        }
+        const sx_ctx_t *local = sx_local(x);
+        if (local) {
+            sx_shadow_identifiers(x, pat, local->start, local->end);
+        } else if (!ts_node_is_null(pat) && strcmp(ts_node_type(pat), "identifier") == 0) {
+            const char *name = sx_name_text(x->w, pat);
+            if (name) {
+                sx_scan_t s;
+                sx_scan(x, n, &s);
+                sx_member(x, n, name, 0, s.access);
+            }
+        } else if (!ts_node_is_null(pat) && strcmp(ts_node_type(pat), "type_identifier") == 0) {
+            const char *name = sx_name_text(x->w, pat);
+            if (name) {
+                sx_scan_t s;
+                sx_scan(x, n, &s);
+                sx_member(x, n, name, (uint8_t)CBM_SCOPE_TYPE, s.access); /* a type: no term */
+            }
+        } else if (!ts_node_is_null(pat)) {
+            /* a pattern definition (`val (a, b) = ...`): its names, no node */
+            const sx_ctx_t *t = sx_top(x);
+            sx_shadow_identifiers(x, pat, t ? t->start : 0, t ? t->end : UINT32_MAX);
+            const sx_ctx_t *m = sx_member_template(x);
+            if (m) {
+                sx_identifiers(x, pat, 0, 0, m); /* members of the template */
+            }
+        }
+        sx_push(x, (sx_ctx_t){.kind = SX_LOCAL, .depth = depth, .start = start, .end = end});
+        return true;
+    }
+    if (k == SXK_INFIX_EXPRESSION) {
+        TSNode op = sx_field(n, SXF_OPERATOR);
+        if (!ts_node_is_null(op) && strcmp(ts_node_type(op), "identifier") == 0) {
+            const char *nm = sx_name_text(x->w, op);
+            if (nm) {
+                /* the call's site may start at the left operand: the whole
+                 * expression, for this name only */
+                sx_shadow(x, nm, start, end);
+            }
+        }
+        return true;
+    }
+    if (k == SXK_INSTANCE_EXPRESSION) {
+        TSNode ty = ts_node_named_child(n, 0);
+        if (!ts_node_is_null(ty) && strcmp(ts_node_type(ty), "template_body") != 0) {
+            /* from `new` through the type: the constructor call's site starts
+             * at `new`; a call among the arguments starts after the type */
+            sc_emit(x->w, CBM_SCOPE_NEW, NULL, NULL, (int32_t)ts_node_start_byte(n),
+                    ts_node_end_byte(ty), 0);
+        }
+        if (sx_has_child(x, n, SXK_TEMPLATE_BODY)) {
+            const sx_ctx_t *t = NULL;
+            for (int i = x->n - SKIP_ONE; i >= 0; i--) {
+                if (x->stack[i].kind == SX_TEMPLATE) {
+                    t = &x->stack[i];
+                    break;
+                }
+            }
+            const char *outer = t ? t->full : x->pkg;
+            const char *full =
+                cbm_arena_sprintf(x->w->ctx->arena, "%s%s<new@%u>", outer ? outer : "",
+                                  outer && outer[0] ? "." : "", start);
+            sx_ctx_t anon = {.kind = SX_TEMPLATE,
+                             .depth = depth,
+                             .start = start,
+                             .end = end,
+                             .full = full,
+                             .object = false,
+                             .parents = true,
+                             .def = -1,
+                             .name = NULL,
+                             .def_pos = end,
+                             .def_flags = !t || t->object ? (uint8_t)CBM_SCOPE_STATIC : 0};
+            if (full) {
+                TSNode nt = {{0}, NULL, NULL};
+                if (!ts_node_is_null(ty) && strcmp(ts_node_type(ty), "template_body") != 0) {
+                    nt = ty;
+                }
+                if (ts_node_is_null(nt) || sx_in_local(x)) {
+                    /* no type, or one a local definition may name */
+                    sx_fact(x, CBM_SCOPE_PARENT, NULL, &anon);
+                } else {
+                    TSNode none = {{0}, NULL, NULL};
+                    sx_parent_type(x, nt, &anon, sx_body_import(x), none);
+                }
+            }
+            sx_push(x, anon);
+        }
+        return true;
+    }
+    if (k == SXK_LAMBDA_EXPRESSION) {
+        sx_shadow_identifiers(x, sx_field(n, SXF_PARAMETERS), start, end);
+        sx_push(x, (sx_ctx_t){.kind = SX_LOCAL, .depth = depth, .start = start, .end = end});
+        return true;
+    }
+    if (k == SXK_CASE_CLAUSE) {
+        sx_shadow_identifiers(x, sx_field(n, SXF_PATTERN), start, end);
+        sx_push(x, (sx_ctx_t){.kind = SX_LOCAL, .depth = depth, .start = start, .end = end});
+        return true;
+    }
+    if (k == SXK_FOR_EXPRESSION) {
+        uint32_t nc = ts_node_named_child_count(n);
+        for (uint32_t i = 0; i < nc; i++) {
+            TSNode c = ts_node_named_child(n, i);
+            const char *ck = ts_node_type(c);
+            if (strstr(ck, "enumerator") || strstr(ck, "generator")) {
+                sx_shadow_identifiers(x, c, start, end);
+            }
+        }
+        sx_push(x, (sx_ctx_t){.kind = SX_LOCAL, .depth = depth, .start = start, .end = end});
+        return true;
+    }
+    if (k == SXK_EXTENSION_DEFINITION || k == SXK_BLOCK || k == SXK_INDENTED_BLOCK) {
+        sx_ctx_t *m = k == SXK_EXTENSION_DEFINITION ? sx_member_template(x) : NULL;
+        if (m) {
+            /* its methods are the template's members, not read here */
+            sx_fact(x, CBM_SCOPE_MEMBER, NULL, m);
+            m->parents = true;
+        }
+        if (k == SXK_EXTENSION_DEFINITION || sx_in_local(x)) {
+            sx_push(x, (sx_ctx_t){.kind = SX_LOCAL,
+                                  .depth = depth,
+                                  .start = start,
+                                  .end = end,
+                                  .params = SX_PARAMS_SHADOW});
+        }
+        return true;
+    }
+    return true;
+}
+
+/* A definition's qualified name and label, to find the names two labels share. */
+typedef struct {
+    const char *qn;
+    const char *label;
+    int index;
+} sx_qn_ref_t;
+
+static int sx_qn_ref_cmp(const void *left, const void *right) {
+    const sx_qn_ref_t *a = left;
+    const sx_qn_ref_t *b = right;
+    int c = strcmp(a->qn, b->qn);
+    return c ? c : strcmp(a->label, b->label);
+}
+
+/* x->shared, made once per file: the definitions whose qualified name another
+ * definition of the file with a different label has (the graph keeps one node
+ * for both, so neither is that node alone). Sorted by name and label, each
+ * run of one name read once. False when memory ran out. */
+static bool sx_shared_marks(sx_walk_t *x) {
+    const CBMDefArray *defs = &x->w->ctx->result->defs;
+    x->shared = cbm_arena_alloc(x->w->ctx->arena, (size_t)defs->count * sizeof(*x->shared));
+    sx_qn_ref_t *byqn = cbm_arena_alloc(x->w->ctx->arena, (size_t)defs->count * sizeof(*byqn));
+    if (!x->shared || !byqn) {
+        return false;
+    }
+    memset(x->shared, 0, (size_t)defs->count * sizeof(*x->shared));
+    int n = 0;
+    for (int i = 0; i < defs->count; i++) {
+        const CBMDefinition *d = &defs->items[i];
+        if (d->qualified_name && d->label) {
+            byqn[n++] = (sx_qn_ref_t){d->qualified_name, d->label, i};
+        }
+    }
+    qsort(byqn, (size_t)n, sizeof(*byqn), sx_qn_ref_cmp);
+    for (int a = 0; a < n;) {
+        int b = a + SKIP_ONE;
+        while (b < n && strcmp(byqn[b].qn, byqn[a].qn) == 0) {
+            b++;
+        }
+        /* sorted by label within the run: its first and last differ when two do */
+        bool two_labels = strcmp(byqn[a].label, byqn[b - SKIP_ONE].label) != 0;
+        for (int k = a; k < b; k++) {
+            x->w->steps++; /* each definition read once */
+            x->shared[byqn[k].index] = two_labels;
+        }
+        a = b;
+    }
+    return true;
+}
+
+/* The Scala part of the walk's begin, step and end (cbm_scope_begin,
+ * cbm_scope_step, cbm_scope_end). */
+static struct sx_walk *sx_begin(sc_walk_t *w) {
+    sx_walk_t *x = cbm_arena_alloc(w->ctx->arena, sizeof(*x));
+    if (!x) {
+        return NULL;
+    }
+    *x = (sx_walk_t){.w = w, .pkg = ""};
+    /* the definitions by line, name, kind and template, once per file */
+    const CBMDefArray *defs = &w->ctx->result->defs;
+    int named = 0;
+    for (int i = 0; i < defs->count; i++) {
+        named += defs->items[i].name != NULL;
+    }
+    if (named > 0) {
+        x->defs = cbm_arena_alloc(w->ctx->arena, (size_t)named * sizeof(*x->defs));
+        if (!x->defs || !sx_shared_marks(x)) {
+            return NULL;
+        }
+        for (int i = 0; i < defs->count; i++) {
+            const CBMDefinition *d = &defs->items[i];
+            if (d->name) {
+                x->defs[x->ndefs++] =
+                    (sx_def_ref_t){d->start_line, d->name, sx_type_label(d->label) ? SKIP_ONE : 0,
+                                   d->parent_class, i};
+            }
+        }
+        qsort(x->defs, (size_t)x->ndefs, sizeof(*x->defs), sx_def_ref_cmp);
+    }
+    return x;
+}
+
+/* Leaving every context opened at `depth` or deeper. Right after a move to a
+ * first child there is none (each context is opened at its node's depth and
+ * the parent's step closed the deeper ones), so the step calls it at every
+ * node. */
+static void sx_step_leave(struct sx_walk *x, uint32_t depth) {
+    sx_leave(x, depth);
+}
+
+static bool sx_step_visit(struct sx_walk *x, TSNode n, uint32_t depth, bool *failed) {
+    bool descend = sx_visit(x, n, depth);
+    *failed = x->failed;
+    return descend;
+}
+
+/* The templates still open at the end of the file: no generic leave before
+ * it, so what they emit keeps the parse errors still open around the walk's
+ * last node. */
+static void sx_end(struct sx_walk *x) {
+    sx_leave(x, 0);
+    if (x->kids_made) {
+        ts_tree_cursor_delete(&x->kids);
+    }
+}
+
 /* The walk of one file, before its first step: NULL for a language without a
  * row, and when memory ran out (no events then). Lives in the file's arena. */
 CBMScopeWalk *cbm_scope_begin(CBMExtractCtx *ctx) {
+    bool scala = ctx && ctx->language == CBM_LANG_SCALA;
     const sc_lang_t *lang = ctx ? sc_lang(ctx->language) : NULL;
-    if (!lang || ts_node_is_null(ctx->root)) {
+    if ((!lang && !scala) || ts_node_is_null(ctx->root)) {
         return NULL;
     }
     sc_walk_t *w = cbm_arena_alloc(ctx->arena, sizeof(*w));
@@ -589,14 +2078,17 @@ CBMScopeWalk *cbm_scope_begin(CBMExtractCtx *ctx) {
         return NULL;
     }
     *w = (sc_walk_t){.ctx = ctx, .lang = lang, .pkg = ""};
-    if (lang->package_kind) {
+    if (lang && lang->package_kind) {
         w->pkg = sc_package(w, ctx->root);
     }
-    if (lang->service_kind && !sc_names_of(w, ctx->root, lang->service_kind, &w->svcs, &w->nsvcs)) {
+    if (lang && lang->service_kind &&
+        !sc_names_of(w, ctx->root, lang->service_kind, &w->svcs, &w->nsvcs)) {
         return NULL;
     }
     const CBMDefArray *defs = &ctx->result->defs;
-    if (defs->count > 0) {
+    /* the definitions by start line: read by the rules' lookup (sc_find_def)
+     * only; Scala has no rules and its walk keeps its own index (sx_begin) */
+    if (lang && defs->count > 0) {
         w->defs = cbm_arena_alloc(ctx->arena, (size_t)defs->count * sizeof(*w->defs));
         if (!w->defs) {
             return NULL;
@@ -619,6 +2111,9 @@ CBMScopeWalk *cbm_scope_begin(CBMExtractCtx *ctx) {
         }
         qsort(w->imps, (size_t)w->nimps, sizeof(*w->imps), sc_ref_cmp);
     }
+    if (scala && !(w->sx = sx_begin(w))) {
+        return NULL;
+    }
     return w;
 }
 
@@ -628,6 +2123,9 @@ void cbm_scope_end(CBMScopeWalk *w) {
         return;
     }
     CBMExtractCtx *ctx = w->ctx;
+    if (w->sx) {
+        sx_end(w->sx);
+    }
     if (ts_node_has_error(ctx->root)) {
         /* a tree with an error the walk may not meet as an ERROR node (a
          * MISSING token the parser inserted): the compiler rejects the file,
