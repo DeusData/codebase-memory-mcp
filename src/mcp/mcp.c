@@ -9548,11 +9548,52 @@ static void trace_filter_test_rows(cbm_traverse_result_t *tr) {
 }
 
 typedef struct {
+    char **names;
+    int *indices;
+    int count;
+    int cap;
+} trace_param_list_t;
+
+typedef struct {
+    int64_t node_id;
+    const cbm_edge_info_t *pred_edge;
+    trace_param_list_t match_params;
+} trace_param_row_t;
+
+typedef struct {
+    trace_param_row_t *rows;
+    int count;
+} trace_param_filter_t;
+
+typedef struct {
     const cbm_traverse_result_t *full;
     const cbm_node_t *roots;
     int root_count;
     bool inbound;
+    const trace_param_filter_t *param_filter;
 } trace_edge_context_t;
+
+static const trace_param_row_t *trace_row_param_filter(const trace_edge_context_t *ctx,
+                                                       const cbm_node_hop_t *hop_node) {
+    if (!ctx || !ctx->param_filter || !ctx->param_filter->rows || !hop_node) {
+        return NULL;
+    }
+    const trace_param_filter_t *pf = ctx->param_filter;
+    if (ctx->full && ctx->full->visited && ctx->full->visited_count == pf->count &&
+        hop_node >= ctx->full->visited &&
+        hop_node < ctx->full->visited + ctx->full->visited_count) {
+        int idx = (int)(hop_node - ctx->full->visited);
+        if (pf->rows[idx].node_id == hop_node->node.id) {
+            return &pf->rows[idx];
+        }
+    }
+    for (int i = 0; i < pf->count; i++) {
+        if (pf->rows[i].node_id == hop_node->node.id) {
+            return &pf->rows[i];
+        }
+    }
+    return NULL;
+}
 
 static bool trace_root_contains(const trace_edge_context_t *ctx, int64_t node_id) {
     for (int i = 0; ctx && i < ctx->root_count; i++) {
@@ -9584,6 +9625,10 @@ static const cbm_edge_info_t *trace_predecessor_edge(const trace_edge_context_t 
                                                      const cbm_node_hop_t *hop_node) {
     if (!ctx || !ctx->full || !hop_node || hop_node->hop <= 0) {
         return NULL;
+    }
+    const trace_param_row_t *pf_row = trace_row_param_filter(ctx, hop_node);
+    if (pf_row && pf_row->pred_edge) {
+        return pf_row->pred_edge;
     }
     const cbm_edge_info_t *best = NULL;
     int64_t best_predecessor = INT64_MAX;
@@ -9637,48 +9682,137 @@ static const char *trace_edge_args(const cbm_edge_info_t *edge, size_t *out_len)
     return open;
 }
 
-/* Resolve 0-based parameter index for `param_name` from root node properties_json
- * ("param_names": [...]). Returns -1 if not found. */
-static int trace_find_param_index(const cbm_node_t *nodes, int node_count, const char *param_name) {
-    if (!nodes || node_count <= 0 || !param_name || !param_name[0]) {
+/* Resolve 0-based parameter index for `param_name` in a node's properties_json
+ * ("param_names": [...]). Sets `*has_param_names` when the array exists. */
+static int trace_node_param_index(const cbm_node_t *node, const char *param_name,
+                                  bool *has_param_names) {
+    if (has_param_names) {
+        *has_param_names = false;
+    }
+    if (!node || !node->properties_json || !node->properties_json[0]) {
         return -1;
     }
-    for (int i = 0; i < node_count; i++) {
-        const char *pj = nodes[i].properties_json;
-        if (!pj || !pj[0]) {
-            continue;
+    yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+    if (!doc) {
+        return -1;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *pnames = yyjson_obj_get(root, "param_names");
+    int found = -1;
+    if (yyjson_is_arr(pnames)) {
+        if (has_param_names) {
+            *has_param_names = true;
         }
-        yyjson_doc *doc = yyjson_read(pj, strlen(pj), 0);
-        if (!doc) {
-            continue;
-        }
-        yyjson_val *root = yyjson_doc_get_root(doc);
-        yyjson_val *pnames = yyjson_obj_get(root, "param_names");
-        if (yyjson_is_arr(pnames)) {
+        if (param_name && param_name[0]) {
             size_t idx = 0, max = 0;
             yyjson_val *val = NULL;
             yyjson_arr_foreach(pnames, idx, max, val) {
                 const char *s = yyjson_get_str(val);
                 if (s && strcmp(s, param_name) == 0) {
-                    yyjson_doc_free(doc);
-                    return (int)idx;
+                    found = (int)idx;
+                    break;
                 }
             }
         }
-        yyjson_doc_free(doc);
     }
-    return -1;
+    yyjson_doc_free(doc);
+    return found;
 }
 
-static bool trace_arg_matches_param(yyjson_val *arg_obj, const char *param_name, int param_idx) {
+static char *trace_node_param_name_at(const cbm_node_t *node, int param_idx) {
+    if (!node || param_idx < 0 || !node->properties_json || !node->properties_json[0]) {
+        return NULL;
+    }
+    yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+    if (!doc) {
+        return NULL;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *pnames = yyjson_obj_get(root, "param_names");
+    char *res = NULL;
+    if (yyjson_is_arr(pnames)) {
+        yyjson_val *val = yyjson_arr_get(pnames, (size_t)param_idx);
+        const char *s = yyjson_get_str(val);
+        if (s && s[0]) {
+            res = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, s);
+        }
+    }
+    yyjson_doc_free(doc);
+    return res;
+}
+
+static void trace_param_list_free(trace_param_list_t *list) {
+    if (!list) {
+        return;
+    }
+    for (int i = 0; i < list->count; i++) {
+        cbm_free(CBM_MEM_CLASS_OTHER, list->names[i]);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, list->names);
+    cbm_free(CBM_MEM_CLASS_OTHER, list->indices);
+    list->names = NULL;
+    list->indices = NULL;
+    list->count = 0;
+    list->cap = 0;
+}
+
+static bool trace_param_list_add(trace_param_list_t *list, const char *name, int idx) {
+    if (!list || !name || !name[0]) {
+        return false;
+    }
+    for (int i = 0; i < list->count; i++) {
+        if (list->indices[i] == idx && strcmp(list->names[i], name) == 0) {
+            return true;
+        }
+    }
+    if (list->count >= list->cap) {
+        int new_cap = list->cap ? list->cap * 2 : 4;
+        char **new_names = (char **)cbm_realloc(CBM_MEM_CLASS_OTHER, list->names,
+                                                (size_t)new_cap * sizeof(char *));
+        if (!new_names) {
+            return false;
+        }
+        list->names = new_names;
+        int *new_indices =
+            (int *)cbm_realloc(CBM_MEM_CLASS_OTHER, list->indices, (size_t)new_cap * sizeof(int));
+        if (!new_indices) {
+            return false;
+        }
+        list->indices = new_indices;
+        list->cap = new_cap;
+    }
+    char *copy = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, name);
+    if (!copy) {
+        return false;
+    }
+    list->names[list->count] = copy;
+    list->indices[list->count] = idx;
+    list->count++;
+    return true;
+}
+
+static void trace_param_filter_free(trace_param_filter_t *pf) {
+    if (!pf) {
+        return;
+    }
+    for (int i = 0; i < pf->count; i++) {
+        trace_param_list_free(&pf->rows[i].match_params);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, pf->rows);
+    pf->rows = NULL;
+    pf->count = 0;
+}
+
+/* Keyword arguments also carry a positional index ("i"); only compare "i" when
+ * no keyword ("k") is present so keyword-only calls cannot match a different
+ * positional parameter. */
+static bool trace_arg_matches_inbound(yyjson_val *arg_obj, const char *param_name, int param_idx) {
     if (!yyjson_is_obj(arg_obj)) {
         return false;
     }
-    if (param_name && param_name[0]) {
-        const char *k = yyjson_get_str(yyjson_obj_get(arg_obj, "k"));
-        if (k && strcmp(k, param_name) == 0) {
-            return true;
-        }
+    const char *k = yyjson_get_str(yyjson_obj_get(arg_obj, "k"));
+    if (k && k[0]) {
+        return param_name && param_name[0] && strcmp(k, param_name) == 0;
     }
     if (param_idx >= 0) {
         yyjson_val *iv = yyjson_obj_get(arg_obj, "i");
@@ -9689,11 +9823,38 @@ static bool trace_arg_matches_param(yyjson_val *arg_obj, const char *param_name,
     return false;
 }
 
-static bool trace_edge_matches_param(const cbm_edge_info_t *edge, const char *param_name,
-                                     int param_idx) {
+static bool trace_arg_matches_outbound(yyjson_val *arg_obj, const char *param_name) {
+    if (!yyjson_is_obj(arg_obj) || !param_name || !param_name[0]) {
+        return false;
+    }
+    const char *e = yyjson_get_str(yyjson_obj_get(arg_obj, "e"));
+    return e && e[0] && strcmp(e, param_name) == 0;
+}
+
+static bool trace_arg_matches_list(yyjson_val *arg_obj, bool inbound,
+                                   const trace_param_list_t *params) {
+    if (!params) {
+        return false;
+    }
+    for (int i = 0; i < params->count; i++) {
+        bool matched =
+            inbound ? trace_arg_matches_inbound(arg_obj, params->names[i], params->indices[i])
+                    : trace_arg_matches_outbound(arg_obj, params->names[i]);
+        if (matched) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool trace_edge_match_and_propagate(const cbm_edge_info_t *edge, bool inbound,
+                                           const trace_param_list_t *pred_params,
+                                           const cbm_node_t *row_node,
+                                           trace_param_list_t *row_next_params,
+                                           trace_param_list_t *edge_matched_params) {
     size_t alen = 0;
     const char *ea = trace_edge_args(edge, &alen);
-    if (!ea || alen == 0) {
+    if (!ea || alen == 0 || !pred_params || pred_params->count == 0) {
         return false;
     }
     yyjson_doc *doc = yyjson_read(ea, alen, 0);
@@ -9706,9 +9867,44 @@ static bool trace_edge_matches_param(const cbm_edge_info_t *edge, const char *pa
         size_t idx = 0, max = 0;
         yyjson_val *val = NULL;
         yyjson_arr_foreach(arr, idx, max, val) {
-            if (trace_arg_matches_param(val, param_name, param_idx)) {
+            for (int p = 0; p < pred_params->count; p++) {
+                bool arg_ok = inbound ? trace_arg_matches_inbound(val, pred_params->names[p],
+                                                                  pred_params->indices[p])
+                                      : trace_arg_matches_outbound(val, pred_params->names[p]);
+                if (!arg_ok) {
+                    continue;
+                }
                 matched = true;
-                break;
+                if (edge_matched_params) {
+                    trace_param_list_add(edge_matched_params, pred_params->names[p],
+                                         pred_params->indices[p]);
+                }
+                if (row_next_params) {
+                    if (inbound) {
+                        const char *e = yyjson_get_str(yyjson_obj_get(val, "e"));
+                        if (e && e[0]) {
+                            int caller_idx = trace_node_param_index(row_node, e, NULL);
+                            if (caller_idx >= 0) {
+                                trace_param_list_add(row_next_params, e, caller_idx);
+                            }
+                        }
+                    } else {
+                        const char *k = yyjson_get_str(yyjson_obj_get(val, "k"));
+                        if (k && k[0]) {
+                            trace_param_list_add(row_next_params, k, -1);
+                        } else {
+                            yyjson_val *iv = yyjson_obj_get(val, "i");
+                            if (yyjson_is_int(iv)) {
+                                char *callee_pname =
+                                    trace_node_param_name_at(row_node, (int)yyjson_get_sint(iv));
+                                if (callee_pname) {
+                                    trace_param_list_add(row_next_params, callee_pname, -1);
+                                    cbm_free(CBM_MEM_CLASS_OTHER, callee_pname);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -9716,30 +9912,28 @@ static bool trace_edge_matches_param(const cbm_edge_info_t *edge, const char *pa
     return matched;
 }
 
-/* Return a newly allocated JSON array string containing only the args matching
- * `param_name` / `param_idx`. Caller must free(*out_buf). */
-static bool trace_edge_args_filtered(const cbm_edge_info_t *edge, const char *param_name,
-                                     int param_idx, char **out_buf, size_t *out_len) {
-    *out_buf = NULL;
-    *out_len = 0;
+/* Return a newly cbm_alloc'd JSON array string containing only the args matching
+ * `params`, or NULL if none/invalid. Caller must cbm_free(CBM_MEM_CLASS_OTHER, ...). */
+static char *trace_edge_args_filtered_str(const cbm_edge_info_t *edge, bool inbound,
+                                          const trace_param_list_t *params) {
     size_t alen = 0;
     const char *ea = trace_edge_args(edge, &alen);
     if (!ea || alen == 0) {
-        return false;
+        return NULL;
     }
     yyjson_doc *in_doc = yyjson_read(ea, alen, 0);
     if (!in_doc) {
-        return false;
+        return NULL;
     }
     yyjson_val *in_arr = yyjson_doc_get_root(in_doc);
-    yyjson_mut_doc *out_doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_doc *out_doc = yyjson_mut_doc_new(cbm_json_writer_allocator());
     yyjson_mut_val *out_arr = yyjson_mut_arr(out_doc);
     yyjson_mut_doc_set_root(out_doc, out_arr);
     if (yyjson_is_arr(in_arr)) {
         size_t idx = 0, max = 0;
         yyjson_val *val = NULL;
         yyjson_arr_foreach(in_arr, idx, max, val) {
-            if (trace_arg_matches_param(val, param_name, param_idx)) {
+            if (trace_arg_matches_list(val, inbound, params)) {
                 yyjson_mut_val *copied = yyjson_val_mut_copy(out_doc, val);
                 if (copied) {
                     yyjson_mut_arr_add_val(out_arr, copied);
@@ -9747,35 +9941,247 @@ static bool trace_edge_args_filtered(const cbm_edge_info_t *edge, const char *pa
             }
         }
     }
-    *out_buf = yyjson_mut_write(out_doc, 0, out_len);
+    size_t out_len = 0;
+    char *out_buf = yyjson_mut_write_opts(out_doc, 0, cbm_json_writer_allocator(), &out_len, NULL);
     yyjson_mut_doc_free(out_doc);
     yyjson_doc_free(in_doc);
-    return *out_buf != NULL && *out_len > 0;
+    if (!out_buf || out_len == 0) {
+        cbm_free(CBM_MEM_CLASS_OTHER, out_buf);
+        return NULL;
+    }
+    return out_buf;
 }
+
+static yyjson_mut_val *trace_edge_args_filtered_json(yyjson_mut_doc *doc,
+                                                     const cbm_edge_info_t *edge, bool inbound,
+                                                     const trace_param_list_t *params) {
+    size_t alen = 0;
+    const char *ea = trace_edge_args(edge, &alen);
+    if (!ea || alen == 0) {
+        return NULL;
+    }
+    yyjson_doc *in_doc = yyjson_read(ea, alen, 0);
+    if (!in_doc) {
+        return NULL;
+    }
+    yyjson_val *in_arr = yyjson_doc_get_root(in_doc);
+    yyjson_mut_val *out_arr = yyjson_mut_arr(doc);
+    if (!out_arr) {
+        yyjson_doc_free(in_doc);
+        return NULL;
+    }
+    if (yyjson_is_arr(in_arr)) {
+        size_t idx = 0, max = 0;
+        yyjson_val *val = NULL;
+        yyjson_arr_foreach(in_arr, idx, max, val) {
+            if (trace_arg_matches_list(val, inbound, params)) {
+                yyjson_mut_val *copied = yyjson_val_mut_copy(doc, val);
+                if (copied) {
+                    yyjson_mut_arr_add_val(out_arr, copied);
+                }
+            }
+        }
+    }
+    yyjson_doc_free(in_doc);
+    if (yyjson_mut_arr_size(out_arr) == 0) {
+        return NULL;
+    }
+    return out_arr;
+}
+
+static int trace_find_root_index(const cbm_node_t *roots, int root_count, int64_t node_id) {
+    for (int i = 0; roots && i < root_count; i++) {
+        if (roots[i].id == node_id) {
+            return i;
+        }
+    }
+    return CBM_NOT_FOUND;
+}
+
+static int trace_find_visited_in_range(const cbm_traverse_result_t *tr, int start, int end,
+                                       int64_t node_id) {
+    int lo = start;
+    int hi = end - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        int64_t mid_id = tr->visited[mid].node.id;
+        if (mid_id == node_id) {
+            return mid;
+        }
+        if (mid_id < node_id) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return CBM_NOT_FOUND;
+}
+
+typedef struct {
+    bool keep;
+    const cbm_edge_info_t *pred_edge;
+    trace_param_list_t match_params;
+    trace_param_list_t next_params;
+} trace_param_state_t;
 
 static void trace_filter_by_param(cbm_traverse_result_t *tr, const cbm_node_t *roots,
                                   int root_count, bool inbound, const char *param_name,
-                                  int param_idx) {
+                                  trace_param_filter_t *out_filter) {
+    if (out_filter) {
+        out_filter->rows = NULL;
+        out_filter->count = 0;
+    }
     if (!tr || tr->visited_count <= 0) {
         return;
     }
-    trace_edge_context_t ctx = {
-        .full = tr,
-        .roots = roots,
-        .root_count = root_count,
-        .inbound = inbound,
-    };
-    int write_idx = 0;
-    for (int i = 0; i < tr->visited_count; i++) {
-        const cbm_edge_info_t *pred = trace_predecessor_edge(&ctx, &tr->visited[i]);
-        if (trace_edge_matches_param(pred, param_name, param_idx)) {
-            if (write_idx != i) {
-                tr->visited[write_idx] = tr->visited[i];
-            }
-            write_idx++;
+    int orig_count = tr->visited_count;
+    trace_param_list_t *root_params =
+        root_count > 0 ? (trace_param_list_t *)cbm_calloc(
+                             CBM_MEM_CLASS_OTHER, (size_t)root_count * sizeof(trace_param_list_t))
+                       : NULL;
+    trace_param_state_t *states = (trace_param_state_t *)cbm_calloc(
+        CBM_MEM_CLASS_OTHER, (size_t)orig_count * sizeof(trace_param_state_t));
+    if (!states || (root_count > 0 && !root_params)) {
+        cbm_free(CBM_MEM_CLASS_OTHER, root_params);
+        cbm_free(CBM_MEM_CLASS_OTHER, states);
+        return;
+    }
+    for (int r = 0; r < root_count; r++) {
+        bool has_pnames = false;
+        int idx = trace_node_param_index(&roots[r], param_name, &has_pnames);
+        if (inbound) {
+            trace_param_list_add(&root_params[r], param_name, idx);
+        } else if (!has_pnames || idx >= 0) {
+            trace_param_list_add(&root_params[r], param_name, -1);
         }
     }
+
+    /* Decide keep/prune across all hops before compacting tr->visited so hop-(h-1)
+     * predecessor lookups never observe a half-compacted array. */
+    int cur_hop = 0;
+    int cur_hop_start = 0;
+    int prev_hop = -1;
+    int prev_hop_start = 0;
+    int prev_hop_end = 0;
+    for (int i = 0; i < orig_count; i++) {
+        int hop = tr->visited[i].hop;
+        if (hop <= 0) {
+            continue;
+        }
+        if (hop != cur_hop) {
+            if (hop == cur_hop + 1) {
+                prev_hop = cur_hop;
+                prev_hop_start = cur_hop_start;
+                prev_hop_end = i;
+            } else {
+                prev_hop = -1;
+                prev_hop_start = 0;
+                prev_hop_end = 0;
+            }
+            cur_hop = hop;
+            cur_hop_start = i;
+        }
+        if (hop > 1 && prev_hop != hop - 1) {
+            continue;
+        }
+
+        int64_t row_id = tr->visited[i].node.id;
+        const cbm_edge_info_t *best_edge = NULL;
+        int64_t best_pred_id = INT64_MAX;
+        trace_param_list_t best_match_params = {0};
+
+        for (int e = 0; e < tr->edge_count; e++) {
+            const cbm_edge_info_t *edge = &tr->edges[e];
+            if ((inbound && edge->source_id != row_id) || (!inbound && edge->target_id != row_id)) {
+                continue;
+            }
+            int64_t pred_id = inbound ? edge->target_id : edge->source_id;
+            const trace_param_list_t *pred_params = NULL;
+            if (hop == 1) {
+                int r = trace_find_root_index(roots, root_count, pred_id);
+                if (r < 0) {
+                    continue;
+                }
+                pred_params = &root_params[r];
+            } else {
+                int p = trace_find_visited_in_range(tr, prev_hop_start, prev_hop_end, pred_id);
+                if (p < 0 || !states[p].keep || states[p].next_params.count == 0) {
+                    continue;
+                }
+                pred_params = &states[p].next_params;
+            }
+            if (!pred_params || pred_params->count == 0) {
+                continue;
+            }
+            trace_param_list_t edge_matched = {0};
+            if (!trace_edge_match_and_propagate(edge, inbound, pred_params, &tr->visited[i].node,
+                                                &states[i].next_params, &edge_matched)) {
+                trace_param_list_free(&edge_matched);
+                continue;
+            }
+            states[i].keep = true;
+            const char *edge_type = edge->type ? edge->type : "";
+            const char *best_type = best_edge && best_edge->type ? best_edge->type : "";
+            if (!best_edge || pred_id < best_pred_id ||
+                (pred_id == best_pred_id && strcmp(edge_type, best_type) < 0)) {
+                trace_param_list_free(&best_match_params);
+                best_edge = edge;
+                best_pred_id = pred_id;
+                best_match_params = edge_matched;
+            } else {
+                trace_param_list_free(&edge_matched);
+            }
+        }
+        if (states[i].keep) {
+            states[i].pred_edge = best_edge;
+            states[i].match_params = best_match_params;
+        } else {
+            trace_param_list_free(&best_match_params);
+        }
+    }
+
+    for (int r = 0; r < root_count; r++) {
+        trace_param_list_free(&root_params[r]);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, root_params);
+
+    int kept_count = 0;
+    for (int i = 0; i < orig_count; i++) {
+        if (states[i].keep) {
+            kept_count++;
+        }
+    }
+    if (out_filter && kept_count > 0) {
+        out_filter->rows = (trace_param_row_t *)cbm_calloc(
+            CBM_MEM_CLASS_OTHER, (size_t)kept_count * sizeof(trace_param_row_t));
+    }
+
+    int write_idx = 0;
+    for (int i = 0; i < orig_count; i++) {
+        if (!states[i].keep) {
+            cbm_node_free_fields(&tr->visited[i].node);
+            trace_param_list_free(&states[i].match_params);
+            trace_param_list_free(&states[i].next_params);
+            continue;
+        }
+        if (out_filter && out_filter->rows) {
+            out_filter->rows[out_filter->count].node_id = tr->visited[i].node.id;
+            out_filter->rows[out_filter->count].pred_edge = states[i].pred_edge;
+            out_filter->rows[out_filter->count].match_params = states[i].match_params;
+            memset(&states[i].match_params, 0, sizeof(states[i].match_params));
+            out_filter->count++;
+        } else {
+            trace_param_list_free(&states[i].match_params);
+        }
+        trace_param_list_free(&states[i].next_params);
+        if (write_idx != i) {
+            tr->visited[write_idx] = tr->visited[i];
+            memset(&tr->visited[i], 0, sizeof(tr->visited[i]));
+        }
+        write_idx++;
+    }
     tr->visited_count = write_idx;
+    cbm_free(CBM_MEM_CLASS_OTHER, states);
 }
 
 /* Classify a resolver strategy into the CLOSED public vocabulary.
@@ -9870,8 +10276,7 @@ static bool trace_edge_evidence(const cbm_edge_info_t *edge, const char **class_
  * segment); the per-item JSON key envelope was 84% of the legacy payload. */
 static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result_t *tr,
                               bool risk_labels, bool include_tests, bool data_flow,
-                              bool include_evidence, const trace_edge_context_t *edge_ctx,
-                              const char *param_name, int param_idx) {
+                              bool include_evidence, const trace_edge_context_t *edge_ctx) {
     int visible = 0;
     for (int i = 0; i < tr->visited_count; i++) {
         if (!include_tests && is_test_file(tr->visited[i].node.file_path)) {
@@ -9930,16 +10335,12 @@ static void bfs_to_toon_table(cbm_sb_t *sb, const char *key, cbm_traverse_result
             }
         }
         if (data_flow) {
-            if (param_name && param_name[0]) {
-                char *filtered = NULL;
-                size_t flen = 0;
-                if (trace_edge_args_filtered(predecessor, param_name, param_idx, &filtered,
-                                             &flen)) {
-                    cbm_tree_cell_str(sb, filtered, false);
-                } else {
-                    cbm_tree_cell_str(sb, "", false);
-                }
-                free(filtered);
+            const trace_param_row_t *pf_row = trace_row_param_filter(edge_ctx, &tr->visited[i]);
+            if (pf_row) {
+                char *filtered = trace_edge_args_filtered_str(predecessor, edge_ctx->inbound,
+                                                              &pf_row->match_params);
+                cbm_tree_cell_str(sb, filtered ? filtered : "", false);
+                cbm_free(CBM_MEM_CLASS_OTHER, filtered);
             } else {
                 size_t alen = 0;
                 const char *ea = trace_edge_args(predecessor, &alen);
@@ -10610,8 +11011,8 @@ static int trace_watermark_next_index(const cbm_traverse_result_t *tr, int hop, 
  * risk/args columns mirror the flags. */
 static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result_t *tr,
                                         bool risk_labels, bool include_tests, bool data_flow,
-                                        bool include_evidence, const trace_edge_context_t *edge_ctx,
-                                        const char *param_name, int param_idx) {
+                                        bool include_evidence,
+                                        const trace_edge_context_t *edge_ctx) {
     yyjson_mut_val *leg = yyjson_mut_obj(doc);
     yyjson_mut_obj_add_str(doc, leg, "qn_rule",
                            "qn = qn_prefix == \"\" ? name : qn_prefix + \".\" + name");
@@ -10692,21 +11093,15 @@ static yyjson_mut_val *bfs_to_tree_json(yyjson_mut_doc *doc, cbm_traverse_result
             }
         }
         if (data_flow) {
-            if (param_name && param_name[0]) {
-                char *filtered = NULL;
-                size_t flen = 0;
-                if (trace_edge_args_filtered(predecessor, param_name, param_idx, &filtered,
-                                             &flen)) {
-                    yyjson_mut_val *av = yyjson_mut_rawncpy(doc, filtered, flen);
-                    if (av) {
-                        yyjson_mut_arr_add_val(row, av);
-                    } else {
-                        yyjson_mut_arr_add_str(doc, row, "");
-                    }
+            const trace_param_row_t *pf_row = trace_row_param_filter(edge_ctx, &tr->visited[i]);
+            if (pf_row) {
+                yyjson_mut_val *av = trace_edge_args_filtered_json(
+                    doc, predecessor, edge_ctx->inbound, &pf_row->match_params);
+                if (av) {
+                    yyjson_mut_arr_add_val(row, av);
                 } else {
                     yyjson_mut_arr_add_str(doc, row, "");
                 }
-                free(filtered);
             } else {
                 size_t alen = 0;
                 const char *ea = trace_edge_args(predecessor, &alen);
@@ -10843,8 +11238,7 @@ static void bfs_to_adaptive_tree_table(cbm_sb_t *sb, const char *key, cbm_traver
 
     cbm_sb_t flat;
     cbm_sb_init(&flat);
-    bfs_to_toon_table(&flat, key, tr, false, include_tests, false, include_evidence, edge_ctx, NULL,
-                      -1);
+    bfs_to_toon_table(&flat, key, tr, false, include_tests, false, include_evidence, edge_ctx);
     char *flat_text = cbm_sb_finish(&flat);
     if (flat_text && (!grouped_text || strlen(flat_text) < strlen(grouped_text))) {
         cbm_sb_append(sb, flat_text);
@@ -11437,16 +11831,6 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
             bfs_union_same_name(store, nodes, node_count, "inbound", edge_types, edge_type_count,
                                 depth, MCP_BFS_LIMIT_MAX, edge_data_limit, &tr_in);
     }
-    int param_idx = -1;
-    if (traversal_rc == CBM_STORE_OK && data_flow && param_name && param_name[0]) {
-        param_idx = trace_find_param_index(nodes, node_count, param_name);
-        if (do_outbound) {
-            trace_filter_by_param(&tr_out, nodes, node_count, false, param_name, param_idx);
-        }
-        if (do_inbound) {
-            trace_filter_by_param(&tr_in, nodes, node_count, true, param_name, param_idx);
-        }
-    }
     if (traversal_rc != CBM_STORE_OK) {
         cbm_store_traverse_free(&tr_out);
         cbm_store_traverse_free(&tr_in);
@@ -11464,6 +11848,17 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     if (!include_tests) {
         trace_filter_test_rows(&tr_out);
         trace_filter_test_rows(&tr_in);
+    }
+    bool has_param_filter = data_flow && param_name && param_name[0];
+    trace_param_filter_t out_param_filter = {0};
+    trace_param_filter_t in_param_filter = {0};
+    if (has_param_filter) {
+        if (do_outbound) {
+            trace_filter_by_param(&tr_out, nodes, node_count, false, param_name, &out_param_filter);
+        }
+        if (do_inbound) {
+            trace_filter_by_param(&tr_in, nodes, node_count, true, param_name, &in_param_filter);
+        }
     }
 
     /* Page windows in canonical (hop,id) order. Legs drain in a fixed order
@@ -11483,6 +11878,8 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
             in_start = watermark_next;
         }
         if (watermark_next == CBM_NOT_FOUND) {
+            trace_param_filter_free(&out_param_filter);
+            trace_param_filter_free(&in_param_filter);
             cbm_store_traverse_free(&tr_out);
             cbm_store_traverse_free(&tr_in);
             cbm_store_free_nodes(nodes, node_count);
@@ -11608,10 +12005,17 @@ render_trace_output:;
     cbm_traverse_result_t view_in = tr_in;
     view_in.visited = tr_in.visited ? tr_in.visited + in_start : NULL;
     view_in.visited_count = in_len;
-    trace_edge_context_t out_edge_ctx = {
-        .full = &tr_out, .roots = nodes, .root_count = node_count, .inbound = false};
-    trace_edge_context_t in_edge_ctx = {
-        .full = &tr_in, .roots = nodes, .root_count = node_count, .inbound = true};
+    trace_edge_context_t out_edge_ctx = {.full = &tr_out,
+                                         .roots = nodes,
+                                         .root_count = node_count,
+                                         .inbound = false,
+                                         .param_filter =
+                                             has_param_filter ? &out_param_filter : NULL};
+    trace_edge_context_t in_edge_ctx = {.full = &tr_in,
+                                        .roots = nodes,
+                                        .root_count = node_count,
+                                        .inbound = true,
+                                        .param_filter = has_param_filter ? &in_param_filter : NULL};
 
     /* Totals must count what the caller can actually enumerate: when
      * include_tests=false the tables hide test-file rows, so raw
@@ -11653,8 +12057,7 @@ render_trace_output:;
             cbm_tree_scalar_str(&sb, "callees_total_relation", out_relation);
             if (flat_trace) {
                 bfs_to_toon_table(&sb, "callees", &view_out, render_risk, include_tests,
-                                  render_data_flow, render_evidence, &out_edge_ctx, param_name,
-                                  param_idx);
+                                  render_data_flow, render_evidence, &out_edge_ctx);
             } else {
                 bfs_to_adaptive_tree_table(&sb, "callees", &view_out, include_tests,
                                            render_evidence, &out_edge_ctx);
@@ -11674,8 +12077,7 @@ render_trace_output:;
             cbm_tree_scalar_str(&sb, "callers_total_relation", in_relation);
             if (flat_trace) {
                 bfs_to_toon_table(&sb, "callers", &view_in, render_risk, include_tests,
-                                  render_data_flow, render_evidence, &in_edge_ctx, param_name,
-                                  param_idx);
+                                  render_data_flow, render_evidence, &in_edge_ctx);
             } else {
                 bfs_to_adaptive_tree_table(&sb, "callers", &view_in, include_tests, render_evidence,
                                            &in_edge_ctx);
@@ -11747,8 +12149,7 @@ render_trace_output:;
                 doc, root, "callees",
                 bfs_to_tree_json(doc, &view_out, risk_labels && emit_optional_fields, include_tests,
                                  data_flow && emit_optional_fields,
-                                 include_evidence && emit_optional_fields, &out_edge_ctx,
-                                 param_name, param_idx));
+                                 include_evidence && emit_optional_fields, &out_edge_ctx));
         }
         if (emit_possibles) {
             yyjson_mut_obj_add_val(doc, root, "possible_callees",
@@ -11767,8 +12168,7 @@ render_trace_output:;
                 doc, root, "callers",
                 bfs_to_tree_json(doc, &view_in, risk_labels && emit_optional_fields, include_tests,
                                  data_flow && emit_optional_fields,
-                                 include_evidence && emit_optional_fields, &in_edge_ctx, param_name,
-                                 param_idx));
+                                 include_evidence && emit_optional_fields, &in_edge_ctx));
         }
         if (trace_truncated) {
             yyjson_mut_obj_add_bool(doc, root, "truncated", true);
@@ -11924,6 +12324,8 @@ render_trace_output:;
 trace_output_ready:
 
     /* Now safe to free traversal data */
+    trace_param_filter_free(&out_param_filter);
+    trace_param_filter_free(&in_param_filter);
     if (do_outbound) {
         cbm_store_traverse_free(&tr_out);
     }
