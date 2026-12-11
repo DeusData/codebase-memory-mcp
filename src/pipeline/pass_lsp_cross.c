@@ -5139,7 +5139,11 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
             goto failed; /* out_success remains false: dispatcher uses all_defs */
         }
     }
-    if (pxc_is_jvm_lang(caller_lang) && idx->namespace_ht) {
+    /* A PHP class sees the other classes of its own namespace without a `use`,
+     * as a JVM class sees its own package. The global namespace is skipped: it
+     * shares the empty key with every other language's defs. */
+    bool php_ns = caller_lang == CBM_LANG_PHP && caller_namespace && caller_namespace[0];
+    if ((pxc_is_jvm_lang(caller_lang) || php_ns) && idx->namespace_ht) {
         const char *namespace_key = pxc_namespace_index_key(caller_namespace);
         pxc_module_entry_t *e = (pxc_module_entry_t *)cbm_ht_get(idx->namespace_ht, namespace_key);
         total += pxc_mark_entry_defs(selected, e, all_defs, caller_lang);

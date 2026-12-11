@@ -6158,6 +6158,66 @@ TEST(parallel_php_lsp_types_imported_project_receivers_unknown_bindings_issue118
     PASS();
 }
 
+/* A property typed with a class from the same namespace needs no `use`. The
+ * cross-file def filter gave Java and Kotlin their own package defs but not
+ * PHP, so the call below drew no CALLS edge. */
+TEST(parallel_php_same_namespace_property_type_without_use) {
+    static const struct {
+        const char *rel;
+        const char *src;
+    } k_files[] = {
+        {"lib/Svc.php", "<?php\nnamespace App\\Same;\n\nclass Svc {\n"
+                        "    public function go() { return 1; }\n}\n"},
+        {"lib/Foo.php", "<?php\nnamespace App\\Same;\n\nclass Foo {\n"
+                        "    public function __construct(private Svc $svc) {}\n"
+                        "    public function run() { $this->svc->go(); }\n}\n"},
+    };
+    enum { N_FILES = 2 };
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_phpsamens_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char paths[N_FILES][512];
+    cbm_file_info_t files[N_FILES];
+    memset(files, 0, sizeof(files));
+    for (int i = 0; i < N_FILES; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, k_files[i].rel);
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s", paths[i]);
+        *strrchr(dir, '/') = '\0';
+        cbm_mkdir_p(dir, 0755);
+        if (th_write_file(paths[i], k_files[i].src) != 0) {
+            th_rmtree(tmpdir);
+            FAIL("write failed");
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)k_files[i].rel;
+        files[i].language = CBM_LANG_PHP;
+    }
+    cbm_gbuf_t *seq = run_sequential_with_lsp_cross_and_mutator("cbm_par_phpsamens", tmpdir, files,
+                                                                N_FILES, NULL, NULL, true);
+    cbm_gbuf_t *par = run_parallel_with_extract_opts_and_mutator(
+        "cbm_par_phpsamens", tmpdir, files, N_FILES, 2, NULL, NULL, NULL, true);
+    int seq_n = -1;
+    int par_n = -1;
+    if (seq) {
+        php_xfile_edge_count_t c = {seq, "lib/Foo.php", "lib/Svc.php", ".Svc.go", "php_", 0, 0};
+        cbm_gbuf_foreach_edge(seq, php_xfile_count_edge, &c);
+        seq_n = c.with_strategy;
+    }
+    if (par) {
+        php_xfile_edge_count_t c = {par, "lib/Foo.php", "lib/Svc.php", ".Svc.go", "php_", 0, 0};
+        cbm_gbuf_foreach_edge(par, php_xfile_count_edge, &c);
+        par_n = c.with_strategy;
+    }
+    cbm_gbuf_free(seq);
+    cbm_gbuf_free(par);
+    th_rmtree(tmpdir);
+    ASSERT_EQ(seq_n, 1);
+    ASSERT_EQ(par_n, 1);
+    PASS();
+}
 
 /* A fresh PHP external row replaces stale evidence for its exact occurrence,
  * including an older external row, without clearing a real project invocation
@@ -6274,6 +6334,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_php_vendor_types_never_bind_by_name_issue1186);
     RUN_TEST(parallel_php_lsp_types_imported_project_receivers_issue1186);
     RUN_TEST(parallel_php_lsp_types_imported_project_receivers_unknown_bindings_issue1186);
+    RUN_TEST(parallel_php_same_namespace_property_type_without_use);
     RUN_TEST(usage_semantic_reference_candidate_trusts_marked_producer);
     RUN_TEST(lsp_bare_segment_skips_preprocessor_spacing);
     RUN_TEST(lsp_resolve_qualified_static_call_normalizes_colons);
