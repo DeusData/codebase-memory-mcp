@@ -2153,13 +2153,21 @@ fi
 echo "OK 8n-i: Zed durable instructions"
 
 # 8o-p: OpenCode MCP + instructions
-# OpenCode detection requires binary on PATH — may not be found on Windows
-CMD=$(json_get "$FAKE_HOME/.config/opencode/opencode.json" "d['mcp']['codebase-memory-mcp']['command'][0]")
-if [ -n "$CMD" ]; then
-  if ! path_match "$CMD" "$SELF_PATH"; then
-    echo "FAIL 8o: OpenCode command='$CMD'"
+# Detection requires the binary on PATH and can fail on Windows, so the config
+# file is the evidence: once it exists the supported entry MUST be there, or a
+# wrong/missing key would pass silently as "not detected".
+OPENCODE_CFG="$FAKE_HOME/.config/opencode/opencode.json"
+if [ -f "$OPENCODE_CFG" ]; then
+  CMD=$(json_get "$OPENCODE_CFG" "d['mcp']['servers']['codebase-memory-mcp']['command'][0]")
+  if [ -z "$CMD" ] || ! path_match "$CMD" "$SELF_PATH"; then
+    echo "FAIL 8o: OpenCode mcp.servers entry missing or wrong (command='$CMD')"
     exit 1
   fi
+  LEGACY=$(json_get "$OPENCODE_CFG" "d['mcp'].get('codebase-memory-mcp')")
+  case "$LEGACY" in
+    None|"") ;;
+    *) echo "FAIL 8o: deprecated top-level mcp.codebase-memory-mcp entry written"; exit 1 ;;
+  esac
   echo "OK 8o: OpenCode MCP"
   if [ ! -f "$FAKE_HOME/.config/opencode/AGENTS.md" ]; then
     echo "FAIL 8p: OpenCode AGENTS.md missing"
@@ -2167,7 +2175,7 @@ if [ -n "$CMD" ]; then
   fi
   echo "OK 8p: OpenCode instructions"
 else
-  echo "SKIP 8o-p: OpenCode not detected (binary not on PATH)"
+  echo "SKIP 8o-p: OpenCode not detected (config not created)"
 fi
 
 # 8q-r: Antigravity (shared MCP config and global GEMINI.md instructions).
