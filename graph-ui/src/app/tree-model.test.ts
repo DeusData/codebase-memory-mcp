@@ -310,6 +310,13 @@ describe('coverageStateForKind', () => {
         expect(coverageStateForKind('not_indexed_file')).toBe('not-indexed');
         expect(coverageStateForKind('not_indexed_dir')).toBe('not-indexed');
         expect(coverageStateForKind('ignored_file')).toBe('ignored');
+        expect(coverageStateForKind('unresolved_calls')).toBe('unresolved');
+    });
+
+    it('stellt unaufgeloeste Aufrufe unter partiell und nie auf uebersprungen', () => {
+        expect(worstCoverage('indexed', 'unresolved')).toBe('unresolved');
+        expect(worstCoverage('unresolved', 'partial')).toBe('partial');
+        expect(worstCoverage('unresolved', 'skipped')).toBe('skipped');
     });
 
     it('nimmt jede andere Phase als uebersprungen, so wie der Server es tut', () => {
