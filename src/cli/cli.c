@@ -11503,7 +11503,6 @@ static void install_editor_agent_configs(const cbm_detected_agents_t *agents, co
                 snprintf(tools_path, sizeof(tools_path), "%s/TOOLS.md", workspace);
                 if (g_install_plan) {
                     plan_record("OpenClaw", "instructions", agents_path);
-                    plan_record("OpenClaw", "instructions", tools_path);
                     plan_record("OpenClaw", "hook", cp);
                 } else {
                     bool compaction_installed = true;
@@ -11513,9 +11512,12 @@ static void install_editor_agent_configs(const cbm_detected_agents_t *agents, co
                             record_agent_config_error(false, "OpenClaw", "instructions_install",
                                                       agents_path);
                         }
-                        if (cbm_upsert_instructions(tools_path, agent_instructions_content) !=
-                            CLI_OK) {
-                            record_agent_config_error(false, "OpenClaw", "tools_context_install",
+                        /* OpenClaw retired TOOLS.md (AGENTS.md now carries tool notes
+                         * for sessions and subagents), so only drop the block older
+                         * releases wrote there. */
+                        if (cbm_file_exists(tools_path) &&
+                            cbm_remove_instructions(tools_path) != CLI_OK) {
+                            record_agent_config_error(false, "OpenClaw", "tools_context_cleanup",
                                                       tools_path);
                         }
                         if (g_install_hooks && cbm_upsert_openclaw_compaction(cp) != CLI_OK) {
@@ -11524,7 +11526,6 @@ static void install_editor_agent_configs(const cbm_detected_agents_t *agents, co
                         }
                     }
                     printf("  instructions: %s\n", agents_path);
-                    printf("  tools context: %s\n", tools_path);
                     if (g_install_hooks && compaction_installed) {
                         printf("  compaction: reinjects Codebase Memory\n");
                     } else if (g_install_hooks) {
@@ -11533,8 +11534,8 @@ static void install_editor_agent_configs(const cbm_detected_agents_t *agents, co
                 }
             } else if (!g_install_plan) {
                 (void)fprintf(stderr,
-                              "  warning: OpenClaw workspace is ambiguous; skipped AGENTS.md, "
-                              "TOOLS.md, and compaction augmentation\n");
+                              "  warning: OpenClaw workspace is ambiguous; skipped AGENTS.md "
+                              "and compaction augmentation\n");
             }
         }
     }

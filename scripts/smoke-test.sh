@@ -2268,15 +2268,17 @@ if [ "$ENABLED" = "False" ]; then
   exit 1
 fi
 echo "OK 8w: OpenClaw MCP (client-default enabled policy preserved)"
-for OPENCLAW_CONTEXT in \
-  "$FAKE_HOME/.openclaw/workspace/AGENTS.md" \
-  "$FAKE_HOME/.openclaw/workspace/TOOLS.md"; do
-  if ! grep -q '^## Codebase Knowledge Graph (codebase-memory-mcp)$' "$OPENCLAW_CONTEXT" 2>/dev/null ||
-     ! grep -q 'subagent' "$OPENCLAW_CONTEXT" 2>/dev/null; then
-    echo "FAIL 8w-i: OpenClaw durable context missing in $OPENCLAW_CONTEXT"
-    exit 1
-  fi
-done
+OPENCLAW_CONTEXT="$FAKE_HOME/.openclaw/workspace/AGENTS.md"
+if ! grep -q '^## Codebase Knowledge Graph (codebase-memory-mcp)$' "$OPENCLAW_CONTEXT" 2>/dev/null ||
+   ! grep -q 'subagent' "$OPENCLAW_CONTEXT" 2>/dev/null; then
+  echo "FAIL 8w-i: OpenClaw durable context missing in $OPENCLAW_CONTEXT"
+  exit 1
+fi
+# OpenClaw retired TOOLS.md (#3298): install must not write the block there.
+if grep -q 'codebase-memory-mcp:start' "$FAKE_HOME/.openclaw/workspace/TOOLS.md" 2>/dev/null; then
+  echo "FAIL 8w-i: OpenClaw install wrote the retired TOOLS.md"
+  exit 1
+fi
 OPENCLAW_COMPACTION=$(json_get "$FAKE_HOME/.openclaw/openclaw.json" "str('Codebase Knowledge Graph (codebase-memory-mcp)' in d['agents']['defaults']['compaction']['postCompactionSections'])")
 if [ "$OPENCLAW_COMPACTION" != "True" ]; then
   echo "FAIL 8w-i: OpenClaw compaction reinjection missing"
