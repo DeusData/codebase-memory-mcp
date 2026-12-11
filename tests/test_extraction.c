@@ -17458,6 +17458,158 @@ TEST(st_program_becomes_function_block_only_for_its_own_members) {
     PASS();
 }
 
+/* A UNION type is read as a STRUCT: the grammar has no union, and for the
+ * graph its members are fields of the type like a struct's. */
+TEST(st_normalize_reads_union_as_struct_before_parsing) {
+    CBMFileResult *r = extract("TYPE U_Value :\n"  /* 1 */
+                               "UNION\n"           /* 2 */
+                               "\tnInt : INT;\n"   /* 3 */
+                               "\tfReal : REAL;\n" /* 4 */
+                               "END_UNION\n"       /* 5 */
+                               "END_TYPE\n",       /* 6 */
+                               CBM_LANG_ST, "t", "Value.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    const CBMDefinition *t = st_def(r, "U_Value");
+    ASSERT_NOT_NULL(t);
+    ASSERT_EQ((int)t->start_line, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The vendor sections VAR_INST and VAR_STAT are read as VAR: they differ only
+ * in storage, not in what the block declares. */
+TEST(st_normalize_reads_var_inst_and_var_stat_as_var_before_parsing) {
+    CBMFileResult *r = extract("FUNCTION_BLOCK FB_Count\n" /* 1 */
+                               "VAR\n"                     /* 2 */
+                               "\tn : INT;\n"              /* 3 */
+                               "END_VAR\n"                 /* 4 */
+                               "METHOD Next : INT\n"       /* 5 */
+                               "VAR_INST\n"                /* 6 */
+                               "\tnCalls : INT;\n"         /* 7 */
+                               "END_VAR\n"                 /* 8 */
+                               "VAR_STAT\n"                /* 9 */
+                               "\tnTotal : INT;\n"         /* 10 */
+                               "END_VAR\n"                 /* 11 */
+                               "nCalls := nCalls + 1;\n"   /* 12 */
+                               "Next := nCalls + n;\n"     /* 13 */
+                               "END_METHOD\n"              /* 14 */
+                               "END_FUNCTION_BLOCK\n",     /* 15 */
+                               CBM_LANG_ST, "t", "Count.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    const CBMDefinition *fb = st_def(r, "FB_Count");
+    const CBMDefinition *m = st_def(r, "Next");
+    ASSERT_NOT_NULL(fb);
+    ASSERT_NOT_NULL(m);
+    ASSERT_EQ((int)fb->start_line, 1);
+    ASSERT_EQ((int)m->start_line, 5);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* ABSTRACT and FINAL on a FUNCTION_BLOCK or METHOD, also after an access
+ * modifier, are dropped; the EXTENDS base of a FINAL block is kept. */
+TEST(st_normalize_strips_abstract_and_final_before_parsing) {
+    CBMFileResult *r = extract("FUNCTION_BLOCK ABSTRACT FB_Base\n"              /* 1 */
+                               "METHOD PUBLIC ABSTRACT Run : BOOL\n"            /* 2 */
+                               "END_METHOD\n"                                   /* 3 */
+                               "END_FUNCTION_BLOCK\n"                           /* 4 */
+                               "FUNCTION_BLOCK FINAL FB_Leaf EXTENDS FB_Base\n" /* 5 */
+                               "METHOD FINAL Run : BOOL\n"                      /* 6 */
+                               "Run := TRUE;\n"                                 /* 7 */
+                               "END_METHOD\n"                                   /* 8 */
+                               "END_FUNCTION_BLOCK\n",                          /* 9 */
+                               CBM_LANG_ST, "t", "Leaf.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    const CBMDefinition *base = st_def(r, "FB_Base");
+    const CBMDefinition *leaf = st_def(r, "FB_Leaf");
+    ASSERT_NOT_NULL(base);
+    ASSERT_NOT_NULL(leaf);
+    ASSERT_EQ((int)base->start_line, 1);
+    ASSERT_EQ((int)leaf->start_line, 5);
+    ASSERT(st_has_base(leaf, "FB_Base"));
+    int abstract_run = 0;
+    int final_run = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "Run") == 0) {
+            abstract_run += d->start_line == 2;
+            final_run += d->start_line == 6;
+        }
+    }
+    ASSERT_EQ(abstract_run, 1);
+    ASSERT_EQ(final_run, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* OR_ELSE becomes OR: the short-circuit changes evaluation, not what the
+ * expression reads. */
+TEST(st_normalize_rewrites_or_else_before_parsing) {
+    CBMFileResult *r = extract("FUNCTION F_Either : BOOL\n" /* 1 */
+                               "VAR_INPUT\n"                /* 2 */
+                               "\ta : BOOL;\n"              /* 3 */
+                               "\tb : BOOL;\n"              /* 4 */
+                               "END_VAR\n"                  /* 5 */
+                               "F_Either := a OR_ELSE b;\n" /* 6 */
+                               "END_FUNCTION\n",            /* 7 */
+                               CBM_LANG_ST, "t", "Either.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    const CBMDefinition *f = st_def(r, "F_Either");
+    ASSERT_NOT_NULL(f);
+    ASSERT_EQ((int)f->start_line, 1);
+    ASSERT_EQ(st_usage_count(r, "a"), 1);
+    ASSERT_EQ(st_usage_count(r, "b"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A sized WSTRING[n] loses its length, as a return type and in a VAR block. */
+TEST(st_normalize_strips_wstring_length_before_parsing) {
+    CBMFileResult *r = extract("FUNCTION F_Name : WSTRING[20]\n" /* 1 */
+                               "VAR_INPUT\n"                     /* 2 */
+                               "\twsIn : WSTRING[80];\n"         /* 3 */
+                               "END_VAR\n"                       /* 4 */
+                               "F_Name := wsIn;\n"               /* 5 */
+                               "END_FUNCTION\n",                 /* 6 */
+                               CBM_LANG_ST, "t", "Name.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    const CBMDefinition *f = st_def(r, "F_Name");
+    ASSERT_NOT_NULL(f);
+    ASSERT_EQ((int)f->start_line, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* "VAR RETAIN PERSISTENT" keeps only its section keyword, like a plain
+ * PERSISTENT section. */
+TEST(st_normalize_strips_retain_persistent_before_parsing) {
+    CBMFileResult *r = extract("FUNCTION_BLOCK FB_Store\n" /* 1 */
+                               "VAR RETAIN PERSISTENT\n"   /* 2 */
+                               "\tnCount : INT;\n"         /* 3 */
+                               "END_VAR\n"                 /* 4 */
+                               "METHOD Bump : INT\n"       /* 5 */
+                               "nCount := nCount + 1;\n"   /* 6 */
+                               "Bump := nCount;\n"         /* 7 */
+                               "END_METHOD\n"              /* 8 */
+                               "END_FUNCTION_BLOCK\n",     /* 9 */
+                               CBM_LANG_ST, "t", "Store.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    const CBMDefinition *fb = st_def(r, "FB_Store");
+    const CBMDefinition *m = st_def(r, "Bump");
+    ASSERT_NOT_NULL(fb);
+    ASSERT_NOT_NULL(m);
+    ASSERT_EQ((int)fb->start_line, 1);
+    ASSERT_EQ((int)m->start_line, 5);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── Result compaction (cbm_result_compact) ────────────────────────────── */
 
 static const char *COMPACT_PY_SRC = "import os\n"
@@ -20213,6 +20365,12 @@ SUITE(extraction) {
     RUN_TEST(st_normalize_rewrites_every_var_section);
     RUN_TEST(st_lowercase_end_program_becomes_function_block);
     RUN_TEST(st_program_becomes_function_block_only_for_its_own_members);
+    RUN_TEST(st_normalize_reads_union_as_struct_before_parsing);
+    RUN_TEST(st_normalize_reads_var_inst_and_var_stat_as_var_before_parsing);
+    RUN_TEST(st_normalize_strips_abstract_and_final_before_parsing);
+    RUN_TEST(st_normalize_rewrites_or_else_before_parsing);
+    RUN_TEST(st_normalize_strips_wstring_length_before_parsing);
+    RUN_TEST(st_normalize_strips_retain_persistent_before_parsing);
 
     cbm_shutdown();
 }
