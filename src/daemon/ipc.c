@@ -2764,19 +2764,19 @@ static int posix_socket_record_identity_corroborated(
         posix_socket_record_rebase_device(&identity, record_device, &anchor);
     }
 
+    bool published_pair = stable_state == 1 && anchor_state == 1 && stable_status.st_nlink == 2 &&
+                          anchor_status.st_nlink == 2 &&
+                          posix_socket_identity_equal(&identity, &stable) &&
+                          posix_socket_identity_equal(&identity, &anchor);
     if (memcmp(magic, POSIX_SOCKET_PENDING_MAGIC, POSIX_SOCKET_RECORD_MAGIC_SIZE) == 0) {
-        return stable_state == 0 && anchor_state == 1 && anchor_status.st_nlink == 1 &&
-                       posix_socket_identity_equal(&identity, &anchor)
-                   ? 1
-                   : 0;
+        /* Written before the stable link by listen, and for the published
+         * pair by the heartbeat refresh. */
+        bool anchor_only = stable_state == 0 && anchor_state == 1 && anchor_status.st_nlink == 1 &&
+                           posix_socket_identity_equal(&identity, &anchor);
+        return anchor_only || published_pair ? 1 : 0;
     }
     if (memcmp(magic, POSIX_SOCKET_MARKER_MAGIC, POSIX_SOCKET_RECORD_MAGIC_SIZE) == 0) {
-        return stable_state == 1 && anchor_state == 1 && stable_status.st_nlink == 2 &&
-                       anchor_status.st_nlink == 2 &&
-                       posix_socket_identity_equal(&identity, &stable) &&
-                       posix_socket_identity_equal(&identity, &anchor)
-                   ? 1
-                   : 0;
+        return published_pair ? 1 : 0;
     }
     return -1;
 }
@@ -3517,13 +3517,10 @@ cbm_daemon_ipc_listener_t *cbm_daemon_ipc_listen(const cbm_daemon_ipc_endpoint_t
     return listener;
 }
 
-static void posix_listener_artifacts_remove_if_matches(cbm_daemon_ipc_listener_t *listener) {
-    if (!listener || listener->dir_fd < 0 || !listener->socket_name ||
-        !listener->socket_anchor_name || !listener->socket_identity_name ||
-        !listener->socket_pending_name || listener->owner_pid != getpid()) {
-        return;
-    }
-    cbm_daemon_ipc_endpoint_t view = {
+/* The listener's runtime names, in the shape the record helpers take. */
+static cbm_daemon_ipc_endpoint_t posix_listener_endpoint_view(
+    const cbm_daemon_ipc_listener_t *listener) {
+    return (cbm_daemon_ipc_endpoint_t){
         .runtime_dir = listener->runtime_dir,
         .dir_device = listener->dir_device,
         .dir_inode = listener->dir_inode,
@@ -3533,6 +3530,15 @@ static void posix_listener_artifacts_remove_if_matches(cbm_daemon_ipc_listener_t
         .socket_pending_name = listener->socket_pending_name,
         .dir_fd = listener->dir_fd,
     };
+}
+
+static void posix_listener_artifacts_remove_if_matches(cbm_daemon_ipc_listener_t *listener) {
+    if (!listener || listener->dir_fd < 0 || !listener->socket_name ||
+        !listener->socket_anchor_name || !listener->socket_identity_name ||
+        !listener->socket_pending_name || listener->owner_pid != getpid()) {
+        return;
+    }
+    cbm_daemon_ipc_endpoint_t view = posix_listener_endpoint_view(listener);
     posix_socket_record_t marker = {0};
     posix_socket_record_t pending = {0};
     struct stat marker_status = {0};
@@ -3700,111 +3706,104 @@ static int posix_identity_marker_touch(const cbm_daemon_ipc_listener_t *listener
     return result;
 }
 
-static bool posix_fd_pwrite_all(int fd, const uint8_t *buffer, size_t length) {
-    size_t offset = 0;
-    while (offset < length) {
-        ssize_t written = pwrite(fd, buffer + offset, length - offset, (off_t)offset);
-        if (written > 0) {
-            offset += (size_t)written;
-        } else if (written < 0 && errno == EINTR) {
-            continue;
-        } else {
-            return false;
-        }
-    }
-    return true;
-}
-
-static int posix_fd_fsync_retry(int fd) {
-    int result;
-    do {
-        result = fsync(fd);
-    } while (result != 0 && errno == EINTR);
-    return result;
-}
-
-/* utimensat on the socket bumps ctime, and the identity marker pins that
- * ctime. Write the new ctime into the marker this listener still owns, then
- * adopt it in memory. A marker that already carries it (a retry after a
- * crash between the write and the assign) is accepted. Anything else at
- * that name is loss: do not rewrite a replacement record. */
-static int posix_published_socket_identity_adopt(cbm_daemon_ipc_listener_t *listener,
-                                                 const posix_socket_identity_t *updated) {
-    if (!listener || !updated || !listener->socket_identity_name || !listener->socket_anchor_name ||
-        !posix_socket_inode_equal(&listener->socket_identity, updated)) {
-        return 0;
-    }
-    if (posix_socket_identity_equal(&listener->socket_identity, updated)) {
-        return 1;
-    }
-    int named = posix_path_names_inode(listener->dir_fd, listener->socket_identity_name,
-                                       listener->identity_device, listener->identity_inode);
-    if (named <= 0) {
-        return named;
-    }
-    int fd = openat(listener->dir_fd, listener->socket_identity_name,
-                    O_RDWR | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) {
-        return errno == ENOENT ? 0 : -1;
-    }
-    struct stat marker_status;
-    struct stat by_path;
-    uint8_t record[POSIX_SOCKET_RECORD_SIZE];
-    posix_socket_record_t decoded;
-    int result = -1;
-    if (!fd_set_cloexec(fd) || fstat(fd, &marker_status) != 0) {
-        result = -1;
-    } else if (!S_ISREG(marker_status.st_mode) ||
-               marker_status.st_dev != listener->identity_device ||
-               marker_status.st_ino != listener->identity_inode) {
-        result = 0;
-    } else if (fstatat(listener->dir_fd, listener->socket_identity_name, &by_path,
-                       AT_SYMLINK_NOFOLLOW) != 0) {
-        result = errno == ENOENT ? 0 : -1;
-    } else if (!S_ISREG(by_path.st_mode) || by_path.st_dev != marker_status.st_dev ||
-               by_path.st_ino != marker_status.st_ino) {
-        result = 0;
-    } else if (marker_status.st_uid != geteuid() || by_path.st_uid != geteuid() ||
-               marker_status.st_nlink != 1 || by_path.st_nlink != 1 ||
-               (marker_status.st_mode & 07777) != 0600 || (by_path.st_mode & 07777) != 0600 ||
-               marker_status.st_size != (off_t)POSIX_SOCKET_RECORD_SIZE ||
-               !cbm_macos_extended_acl_fd_is_empty(fd)) {
-        result = -1;
-    } else if (!posix_fd_pread_all(fd, record, sizeof(record)) ||
-               !posix_socket_record_decode(record, POSIX_SOCKET_MARKER_MAGIC, &decoded) ||
-               strcmp(decoded.anchor_name, listener->socket_anchor_name) != 0) {
-        result = 0;
-    } else if (posix_socket_identity_equal(&decoded.identity, updated)) {
-        listener->socket_identity = *updated;
-        result = 1;
-    } else if (!posix_socket_identity_equal(&decoded.identity, &listener->socket_identity)) {
-        result = 0;
-    } else {
-        decoded.identity = *updated;
-        uint8_t encoded[POSIX_SOCKET_RECORD_SIZE];
-        posix_socket_record_t verified;
-        uint8_t check[POSIX_SOCKET_RECORD_SIZE];
-        struct stat after_path;
-        if (posix_socket_record_encode(POSIX_SOCKET_MARKER_MAGIC, &decoded, encoded) &&
-            posix_fd_pwrite_all(fd, encoded, sizeof(encoded)) && posix_fd_fsync_retry(fd) == 0 &&
-            posix_fd_pread_all(fd, check, sizeof(check)) &&
-            posix_socket_record_decode(check, POSIX_SOCKET_MARKER_MAGIC, &verified) &&
-            posix_socket_identity_equal(&verified.identity, updated) &&
-            strcmp(verified.anchor_name, listener->socket_anchor_name) == 0 &&
-            fstatat(listener->dir_fd, listener->socket_identity_name, &after_path,
-                    AT_SYMLINK_NOFOLLOW) == 0 &&
-            after_path.st_dev == listener->identity_device &&
-            after_path.st_ino == listener->identity_inode) {
-            listener->socket_identity = *updated;
-            result = 1;
-        }
-    }
-    (void)close(fd);
-    return result;
-}
-
 /* Well below the shortest age a tmpfiles sweep removes a /tmp entry at (10 days by default). */
 #define POSIX_PUBLISHED_SOCKET_REFRESH_AGE_SECONDS ((time_t)3600)
+
+/* utimensat on the socket moves its ctime, which the identity marker pins,
+ * and the new value is unknown until after the call. So the marker is swapped
+ * for a pending record around the touch:
+ *
+ *   1. publish .sock.pending with the current identity;
+ *   2. remove the marker and sync the directory;
+ *   3. touch the published name and read its identity back;
+ *   4. publish the new marker, then remove .sock.pending.
+ *
+ * A crash at any point leaves a state stale-generation cleanup already
+ * handles: the old marker with an untouched socket, no marker with a pending
+ * record (which cleanup completes by dev+ino), or the new marker. */
+static int posix_published_socket_refresh(cbm_daemon_ipc_listener_t *listener,
+                                          const struct stat *current) {
+    cbm_daemon_ipc_endpoint_t view = posix_listener_endpoint_view(listener);
+    posix_socket_record_t marker = {0};
+    struct stat marker_status = {0};
+    posix_record_state_t marker_state = posix_socket_record_read(
+        &view, listener->socket_identity_name, POSIX_SOCKET_MARKER_MAGIC, &marker, &marker_status);
+    if (marker_state == POSIX_RECORD_UNSAFE) {
+        return -1;
+    }
+    if (marker_state != POSIX_RECORD_VALID || marker_status.st_dev != listener->identity_device ||
+        marker_status.st_ino != listener->identity_inode ||
+        !posix_socket_inode_equal(&marker.identity, &listener->socket_identity)) {
+        return 0;
+    }
+
+    posix_socket_record_t pending = {0};
+    if (!posix_socket_identity_from_stat(current, &pending.identity)) {
+        return -1;
+    }
+    (void)snprintf(pending.anchor_name, sizeof(pending.anchor_name), "%s",
+                   listener->socket_anchor_name);
+    /* An earlier refresh may have failed to remove its pending record. */
+    posix_socket_record_t leftover = {0};
+    struct stat leftover_status = {0};
+    if (posix_socket_record_read(&view, listener->socket_pending_name, POSIX_SOCKET_PENDING_MAGIC,
+                                 &leftover, &leftover_status) == POSIX_RECORD_VALID &&
+        posix_socket_inode_equal(&leftover.identity, &listener->socket_identity)) {
+        (void)posix_path_unlink_regular_if_matches(listener->dir_fd, listener->socket_pending_name,
+                                                   leftover_status.st_dev, leftover_status.st_ino,
+                                                   1);
+    }
+    dev_t pending_device = 0;
+    ino_t pending_inode = 0;
+    if (!posix_socket_record_publish(&view, listener->socket_pending_name,
+                                     POSIX_SOCKET_PENDING_MAGIC, &pending, &pending_device,
+                                     &pending_inode)) {
+        return -1;
+    }
+    if (!posix_path_unlink_regular_if_matches(listener->dir_fd, listener->socket_identity_name,
+                                              listener->identity_device, listener->identity_inode,
+                                              1)) {
+        (void)posix_path_unlink_regular_if_matches(listener->dir_fd, listener->socket_pending_name,
+                                                   pending_device, pending_inode, 1);
+        return -1;
+    }
+
+    /* Touch only once the removal is durable. A marker is published again
+     * either way, so a failure here does not leave the listener without one. */
+    bool touched =
+        posix_directory_sync(listener->dir_fd) &&
+        utimensat(listener->dir_fd, listener->socket_name, NULL, AT_SYMLINK_NOFOLLOW) == 0;
+
+    struct stat refreshed;
+    if (fstatat(listener->dir_fd, listener->socket_name, &refreshed, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    posix_socket_record_t updated = pending;
+    if (!S_ISSOCK(refreshed.st_mode) || refreshed.st_dev != listener->socket_identity.device ||
+        refreshed.st_ino != listener->socket_identity.inode) {
+        return 0;
+    }
+    if (!posix_socket_identity_from_stat(&refreshed, &updated.identity)) {
+        return -1;
+    }
+    dev_t marker_device = 0;
+    ino_t marker_inode = 0;
+    if (!posix_socket_record_publish(&view, listener->socket_identity_name,
+                                     POSIX_SOCKET_MARKER_MAGIC, &updated, &marker_device,
+                                     &marker_inode)) {
+        /* The pending record stays: the next start completes it. */
+        return -1;
+    }
+    listener->socket_identity = updated.identity;
+    listener->identity_device = marker_device;
+    listener->identity_inode = marker_inode;
+    if (!posix_path_unlink_regular_if_matches(listener->dir_fd, listener->socket_pending_name,
+                                              pending_device, pending_inode, 1) ||
+        !posix_directory_sync(listener->dir_fd)) {
+        return -1;
+    }
+    return touched ? 1 : -1;
+}
 
 /* Refresh the published rendezvous inode (#3188) after proving the name
  * still refers to the socket this listener bound. A missing name or a
@@ -3815,7 +3814,7 @@ static int posix_published_socket_touch(cbm_daemon_ipc_listener_t *listener) {
     }
     /* listen_reserved never stores a NULL name, so this is not loss. */
     if (!listener->socket_name || !listener->socket_identity_name ||
-        !listener->socket_anchor_name) {
+        !listener->socket_anchor_name || !listener->socket_pending_name) {
         return -1;
     }
     int named = posix_path_names_typed_inode(listener->dir_fd, listener->socket_name,
@@ -3824,7 +3823,7 @@ static int posix_published_socket_touch(cbm_daemon_ipc_listener_t *listener) {
     if (named <= 0) {
         return named;
     }
-    /* The marker is rewritten and fsynced on every refresh, so refresh only
+    /* Every refresh writes and fsyncs two records, so refresh only
      * once the newest timestamp is old enough to matter to a sweeper. */
     struct stat current;
     if (fstatat(listener->dir_fd, listener->socket_name, &current, AT_SYMLINK_NOFOLLOW) != 0) {
@@ -3847,22 +3846,7 @@ static int posix_published_socket_touch(cbm_daemon_ipc_listener_t *listener) {
     if (now != (time_t)-1 && newest + refresh_age > now) {
         return 1;
     }
-    if (utimensat(listener->dir_fd, listener->socket_name, NULL, AT_SYMLINK_NOFOLLOW) != 0) {
-        return errno == ENOENT ? 0 : -1;
-    }
-    struct stat refreshed;
-    if (fstatat(listener->dir_fd, listener->socket_name, &refreshed, AT_SYMLINK_NOFOLLOW) != 0) {
-        return errno == ENOENT ? 0 : -1;
-    }
-    if (!S_ISSOCK(refreshed.st_mode) || refreshed.st_dev != listener->socket_identity.device ||
-        refreshed.st_ino != listener->socket_identity.inode) {
-        return 0;
-    }
-    posix_socket_identity_t updated;
-    if (!posix_socket_identity_from_stat(&refreshed, &updated)) {
-        return -1;
-    }
-    return posix_published_socket_identity_adopt(listener, &updated);
+    return posix_published_socket_refresh(listener, &current);
 }
 
 int cbm_daemon_ipc_listener_touch(cbm_daemon_ipc_listener_t *listener,

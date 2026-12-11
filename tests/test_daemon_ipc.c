@@ -4241,6 +4241,122 @@ TEST(daemon_ipc_posix_publication_boundaries_recover_from_crash) {
 #endif
 }
 
+/* #3188: a refresh moves the socket ctime that the identity marker pins. A
+ * daemon killed anywhere inside it, without closing the listener, must not
+ * stop the next one from starting. MARKER_TEMP_SYNCED is the case where the
+ * ctime has moved and no new marker is in place yet. */
+TEST(daemon_ipc_posix_socket_refresh_recovers_from_crash) {
+#ifdef _WIN32
+    PASS();
+#else
+    static const char key[] = "3188c3188c3188c1";
+    static const cbm_daemon_ipc_posix_publication_stage_t stages[] = {
+        CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_TEMP_SYNCED,
+        CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_RECORD_LINKED,
+        CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_TEMP_SYNCED,
+        CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_RECORD_LINKED,
+    };
+    bool case_ok[sizeof(stages) / sizeof(stages[0])] = {0};
+
+    for (size_t index = 0; index < sizeof(stages) / sizeof(stages[0]); index++) {
+        char parent[TEST_PATH_CAP] = {0};
+        char runtime_dir[TEST_PATH_CAP] = {0};
+        cbm_daemon_ipc_endpoint_t *endpoint = NULL;
+        pid_t child = -1;
+        int child_status = -1;
+
+        if (ipc_test_parent_new(parent, "refresh-crash")) {
+            endpoint = cbm_daemon_ipc_endpoint_new(key, parent);
+        }
+        if (endpoint) {
+            ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+            child = fork();
+        }
+        if (child == 0) {
+            cbm_daemon_ipc_listener_t *listener = cbm_daemon_ipc_listen(endpoint);
+            if (!listener) {
+                _exit(91);
+            }
+            cbm_daemon_ipc_posix_published_socket_refresh_age_set_for_test(0);
+            cbm_daemon_ipc_posix_publication_hook_set_for_test(ipc_test_publication_crash_hook,
+                                                               (void *)&stages[index]);
+            (void)cbm_daemon_ipc_listener_touch(listener, NULL);
+            _exit(90);
+        }
+        if (child > 0) {
+            while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
+        }
+        bool crashed = child > 0 && WIFEXITED(child_status) &&
+                       WEXITSTATUS(child_status) == 40 + (int)stages[index];
+        cbm_daemon_ipc_listener_t *restarted = crashed ? cbm_daemon_ipc_listen(endpoint) : NULL;
+        case_ok[index] = restarted != NULL;
+
+        cbm_daemon_ipc_listener_close(restarted);
+        cbm_daemon_ipc_endpoint_free(endpoint);
+        ipc_test_remove_tree(runtime_dir, parent);
+    }
+
+    for (size_t index = 0; index < sizeof(stages) / sizeof(stages[0]); index++) {
+        ASSERT_TRUE(case_ok[index]);
+    }
+    PASS();
+#endif
+}
+
+#ifndef _WIN32
+/* Turns on record-write failure once the pending record is in place, so the
+ * next write, the new marker, fails. */
+static void ipc_test_fail_marker_write_hook(cbm_daemon_ipc_posix_publication_stage_t stage,
+                                            void *opaque) {
+    (void)opaque;
+    if (stage == CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_RECORD_LINKED) {
+        cbm_daemon_ipc_posix_record_write_failure_set_for_test(ENOSPC);
+    }
+}
+#endif
+
+TEST(daemon_ipc_posix_socket_refresh_survives_failed_marker_write) {
+#ifdef _WIN32
+    PASS();
+#else
+    static const char key[] = "3188c3188c3188c2";
+    char parent[TEST_PATH_CAP] = {0};
+    char runtime_dir[TEST_PATH_CAP] = {0};
+    cbm_daemon_ipc_endpoint_t *endpoint = NULL;
+    cbm_daemon_ipc_listener_t *listener = NULL;
+    cbm_daemon_ipc_listener_t *restarted = NULL;
+
+    if (ipc_test_parent_new(parent, "refresh-write-failure")) {
+        endpoint = cbm_daemon_ipc_endpoint_new(key, parent);
+    }
+    if (endpoint) {
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+        listener = cbm_daemon_ipc_listen(endpoint);
+    }
+    bool started = listener != NULL;
+    cbm_daemon_ipc_posix_published_socket_refresh_age_set_for_test(0);
+    cbm_daemon_ipc_posix_publication_hook_set_for_test(ipc_test_fail_marker_write_hook, NULL);
+    int touched = started ? cbm_daemon_ipc_listener_touch(listener, NULL) : -2;
+    cbm_daemon_ipc_posix_publication_hook_set_for_test(NULL, NULL);
+    cbm_daemon_ipc_posix_record_write_failure_set_for_test(0);
+    cbm_daemon_ipc_posix_published_socket_refresh_age_set_for_test(-1);
+    cbm_daemon_ipc_listener_close(listener);
+    if (started) {
+        restarted = cbm_daemon_ipc_listen(endpoint);
+    }
+    bool restart_ok = restarted != NULL;
+
+    cbm_daemon_ipc_listener_close(restarted);
+    cbm_daemon_ipc_endpoint_free(endpoint);
+    ipc_test_remove_tree(runtime_dir, parent);
+
+    ASSERT_TRUE(started);
+    ASSERT_EQ(touched, -1);
+    ASSERT_TRUE(restart_ok);
+    PASS();
+#endif
+}
+
 TEST(daemon_ipc_posix_record_publication_windows_recover_from_crash) {
 #ifdef _WIN32
     PASS();
@@ -6624,6 +6740,8 @@ SUITE(daemon_ipc) {
     RUN_TEST(daemon_ipc_lifetime_reservation_survives_saturated_second_listen);
     RUN_TEST(daemon_ipc_listener_touch_detects_lost_runtime_files);
     RUN_TEST(daemon_ipc_listener_touch_refreshes_published_socket);
+    RUN_TEST(daemon_ipc_posix_socket_refresh_recovers_from_crash);
+    RUN_TEST(daemon_ipc_posix_socket_refresh_survives_failed_marker_write);
     RUN_TEST(daemon_ipc_lifetime_reservation_transfers_without_unlock_window);
     RUN_TEST(daemon_ipc_local_frame_roundtrip);
     RUN_TEST(daemon_ipc_bounded_receive_rejects_oversize_before_payload);
