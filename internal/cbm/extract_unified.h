@@ -124,6 +124,12 @@ typedef struct {
     uint32_t scope_id;
     uint32_t active_start;
     uint32_t active_end;
+    /* JS family only: a parameter, a local whose initializer clearly makes a
+     * value (`const save = useCallback(...)`), or an array-pattern element
+     * (`const [open, setOpen] = useState()`). No project definition carries
+     * the name through this binding, so a bare call of it cannot be placed by
+     * short name. Before `name`, it sits in the padding after active_end. */
+    bool names_no_definition;
     const char *name;
     /* What the binding hides: a plain read of its name, and the name of a
      * member access. Both for every language but Dart, whose member accesses
@@ -239,6 +245,7 @@ typedef struct {
     int lexical_binding_capacity;
     int lexical_binding_count;
     int usage_start_index;
+    int call_start_index;
     bool lexical_binding_tracking_failed;
     /* Dart: the bare calls of this walk (CBMDartCallSite), and the file's
      * class-like definitions sorted by QN with the last QN looked up and its

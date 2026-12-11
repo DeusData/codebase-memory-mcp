@@ -258,6 +258,14 @@ cbm_resolution_t cbm_registry_resolve_lang(const cbm_registry_t *r, const char *
                                            const char *module_qn, const char **import_map_keys,
                                            const char **import_map_vals, int import_map_count,
                                            CBMLanguage lang);
+/* As cbm_registry_resolve_lang, for a base class, interface or trait name:
+ * Field and Method nodes, which can never be one, do not compete for it. A
+ * constructor is a Method named like its class and would otherwise shadow it
+ * (#2874). The caller still checks that the answer is type-like. */
+cbm_resolution_t cbm_registry_resolve_base(const cbm_registry_t *r, const char *base_name,
+                                           const char *module_qn, const char **import_map_keys,
+                                           const char **import_map_vals, int import_map_count,
+                                           CBMLanguage lang);
 /* As cbm_registry_resolve_lang, for a reference made by a definition (USAGE,
  * READS, WRITES): `caller_test` is that definition's test verdict
  * (cbm_pipeline_caller_is_test). Test or test-double code may use test code

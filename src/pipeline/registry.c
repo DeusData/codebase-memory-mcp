@@ -844,16 +844,26 @@ bool cbm_weak_member_unique_name_exempt(bool is_python, bool receiver_is_self_at
  * distribution shifts, the graph just quietly loses different edges. A parameter
  * binding is a fact about THIS file's scope, decidable outright.
  *
- * `enabled` is the caller's per-language gate, kept out of the helper for the
- * same reason as the member guard: the two call sites in pass_calls.c and
- * pass_parallel.c MUST enumerate the identical language set, or the sequential
- * and parallel resolvers diverge. Pure; unit-tested in test_registry.c. */
+ * `enabled` is the caller's per-language gate. Both call sites, in
+ * pass_calls.c and pass_parallel.c, take it from
+ * cbm_weak_local_binding_guard_lang (just below), so the sequential and
+ * parallel resolvers cannot diverge. Pure; unit-tested in test_registry.c. */
 bool cbm_suppress_weak_local_binding_call(bool enabled, bool callee_is_locally_bound,
                                           const char *strategy) {
     if (!enabled || !callee_is_locally_bound) {
         return false;
     }
     return weak_short_name_strategy(strategy);
+}
+
+/* The languages whose CBMCall.callee_is_locally_bound this guard reads: Python
+ * for a parameter (#1912), and the JS family for a parameter or a local that
+ * names no definition (`const submit = useCallback(...)`, an array-pattern
+ * element; #1355). Dart sets the flag too, for its site hook (site_bind.c),
+ * not for this guard. One list for both resolvers. */
+bool cbm_weak_local_binding_guard_lang(CBMLanguage lang) {
+    return lang == CBM_LANG_PYTHON || lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT ||
+           lang == CBM_LANG_TSX || lang == CBM_LANG_ARKTS;
 }
 
 /* A module specifier that names a path inside the indexed tree ("./x", "../x",
@@ -5424,19 +5434,35 @@ static cbm_resolution_t vb_resolve_folded(const cbm_registry_t *r, cbm_resolutio
                                    caller_test);
 }
 
+static cbm_resolution_t resolve_noncall_lang(const cbm_registry_t *r, const char *name,
+                                             const char *module_qn, const char **import_map_keys,
+                                             const char **import_map_vals, int import_map_count,
+                                             bool skip_members, CBMLanguage lang) {
+    size_t scope_len = lang_scope_len(module_qn, lang);
+    cbm_resolution_t res =
+        registry_resolve_scoped(r, name, module_qn, import_map_keys, import_map_vals,
+                                import_map_count, scope_len, skip_members, CBM_LANG_COUNT, false);
+    if (lang == CBM_LANG_VISUALBASIC) {
+        res = vb_resolve_folded(r, res, name, module_qn, import_map_keys, import_map_vals,
+                                import_map_count, scope_len, skip_members, CBM_LANG_COUNT, false);
+    }
+    return res;
+}
+
 cbm_resolution_t cbm_registry_resolve_lang(const cbm_registry_t *r, const char *callee_name,
                                            const char *module_qn, const char **import_map_keys,
                                            const char **import_map_vals, int import_map_count,
                                            CBMLanguage lang) {
-    size_t scope_len = lang_scope_len(module_qn, lang);
-    cbm_resolution_t res =
-        registry_resolve_scoped(r, callee_name, module_qn, import_map_keys, import_map_vals,
-                                import_map_count, scope_len, false, CBM_LANG_COUNT, false);
-    if (lang == CBM_LANG_VISUALBASIC) {
-        res = vb_resolve_folded(r, res, callee_name, module_qn, import_map_keys, import_map_vals,
-                                import_map_count, scope_len, false, CBM_LANG_COUNT, false);
-    }
-    return res;
+    return resolve_noncall_lang(r, callee_name, module_qn, import_map_keys, import_map_vals,
+                                import_map_count, false, lang);
+}
+
+cbm_resolution_t cbm_registry_resolve_base(const cbm_registry_t *r, const char *base_name,
+                                           const char *module_qn, const char **import_map_keys,
+                                           const char **import_map_vals, int import_map_count,
+                                           CBMLanguage lang) {
+    return resolve_noncall_lang(r, base_name, module_qn, import_map_keys, import_map_vals,
+                                import_map_count, true, lang);
 }
 
 cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *ref_name,

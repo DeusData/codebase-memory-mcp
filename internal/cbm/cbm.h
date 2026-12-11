@@ -480,9 +480,12 @@ typedef struct {
                                      // module-level foo. Python, and Dart: there set at the end
                                      // of the walk when a local binding (a parameter, local,
                                      // loop, pattern or catch variable, local function) hides
-                                     // the name at the call. Read by the weak-local-binding
-                                     // guard (Python) and by the site hook's Dart answers
-                                     // (site_bind.c). Default false.
+                                     // the name at the call. JS/TS/TSX/ArkTS: a parameter, or a
+                                     // local whose initializer clearly makes a value (a call,
+                                     // `new`, a literal; never an alias such as `const h = g`),
+                                     // or an array-pattern element. Read by the weak-local-binding
+                                     // guard (Python, JS family) and by the site hook's Dart
+                                     // answers (site_bind.c). Default false.
     bool receiver_is_amd_dependency; // JS/TS member call x.foo() whose receiver root x is a
                                      // parameter the factory of an enclosing AMD
                                      // define([...], fn) / require([...], fn) binds to a

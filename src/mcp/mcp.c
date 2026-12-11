@@ -15577,10 +15577,17 @@ static char *handle_get_code_snippet(cbm_mcp_server_t *srv, const char *args) {
                                        args);
         }
     }
+    bool path_like = strchr(qn, '/') != NULL || strchr(qn, '\\') != NULL;
     free(qn);
     free(project);
     if (result) {
         return result;
+    }
+    if (path_like) {
+        return cbm_mcp_text_result(
+            "symbol not found: qualified_name looks like a file path. Use get_file_outline for a "
+            "file, or search_graph(name_pattern=\"...\") to find a symbol's qualified_name.",
+            true);
     }
 
     /* Nothing found — guide the caller toward search_graph */
@@ -15727,8 +15734,9 @@ static int search_result_cmp(const void *a, const void *b) {
 
 #define SEARCH_CODE_PATH_HINT                                                            \
     "no results; a file_pattern with '/' must match the whole repo-relative path (e.g. " \
-    "src/**/*.c); to scope by folder you can also use path_filter (regex on the "        \
-    "repo-relative path, e.g. ^src/cli/)"
+    "src/**/*.c), and {a,b} alternatives are not part of its glob; to scope by folder "  \
+    "or alternatives use path_filter (regex on the repo-relative path, e.g. ^src/cli/ "  \
+    "or \\.(c|h)$)"
 
 /* A file_pattern containing '/' is matched against the whole repo-relative path, like
  * search_graph's file_pattern: '*' and '**' match any run of characters including '/', a
@@ -18297,7 +18305,8 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         free(project);
         free(file_pattern);
         return cbm_mcp_text_result(
-            root_ok ? "path or file_pattern contains invalid characters"
+            root_ok ? "path or file_pattern contains invalid characters; file_pattern is a glob "
+                      "(*, ?, **), so use path_filter for a regex on the repo-relative path"
                     : "project root_path contains characters search_code cannot pass to the scan "
                       "command",
             true);
@@ -18664,7 +18673,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         directory_output = directory_limit;
     }
     bool warn_literal_pipe = pat_has_pipe && !use_regex;
-    metrics.hint_path_filter = file_pattern && strchr(file_pattern, '/') && gm_count == 0;
+    metrics.hint_path_filter = file_pattern && strpbrk(file_pattern, "/{") && gm_count == 0;
     /* Every render below re-checks each result's file against the root; one
      * containment for the request keeps that to one resolution per file. */
     root_containment_t request_containment;
