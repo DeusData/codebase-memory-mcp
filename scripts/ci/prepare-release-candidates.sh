@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Derive the three final, immutable release candidates for one existing product
-# tuple from a single linker output.  Strip/signing happens here and nowhere
-# after this boundary.
+# Derive the final, immutable release candidates for one existing product tuple
+# from a single linker output (three forms; four on macOS, two on Windows).
+# Strip/signing happens here and nowhere after this boundary.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -11,11 +11,12 @@ usage() {
 Usage: scripts/ci/prepare-release-candidates.sh <goos> <goarch> \
          --binary FILE --out-dir DIR
 
-Derive three final executables - unstripped, debug-stripped and stripped - for
-exactly one of the eight release product tuples. All three come from the same
-linker output
-and are finalized before hashing and atomic publication. Runtime testing starts
-only after VirusTotal selection, using the selected candidate.
+Derive the final executables for exactly one of the eight release product
+tuples: unstripped, debug-stripped and stripped on Linux; macOS adds
+locals-stripped (`strip -x`); Windows has debug-stripped and stripped only.
+All come from the same linker output and are finalized before hashing and
+atomic publication. Runtime testing starts only after VirusTotal selection,
+using the selected candidate.
 
 Environment:
   STRIP       exact strip executable override
@@ -140,15 +141,26 @@ trap cleanup EXIT
 STAGE="$WORK/$TARGET"
 BINARY_NAME=codebase-memory-mcp
 [ "$GOOS" = windows ] && BINARY_NAME=codebase-memory-mcp.exe
-mkdir -p "$STAGE/unstripped" "$STAGE/debug-stripped" "$STAGE/stripped"
-UNSTRIPPED="$STAGE/unstripped/$BINARY_NAME"
-DEBUG_STRIPPED="$STAGE/debug-stripped/$BINARY_NAME"
-STRIPPED="$STAGE/stripped/$BINARY_NAME"
-cp "$BINARY" "$UNSTRIPPED"
-cp "$BINARY" "$DEBUG_STRIPPED"
-cp "$BINARY" "$STRIPPED"
-chmod 0755 "$UNSTRIPPED" "$DEBUG_STRIPPED" "$STRIPPED"
+# Candidate forms per platform (policy cbm-vt-candidate-selection-v2), in the
+# canonical order the stager expects:
+# - macOS adds `strip -x` (local symbols removed, global symbols kept);
+# - Windows publishes no unstripped form: a COFF symbol table in a PE image is
+#   deprecated by the PE specification, and that form drew the same
+#   single-engine verdict in two release runs on bytes that never shipped.
+case "$GOOS" in
+darwin) FORMS="unstripped debug-stripped locals-stripped stripped" ;;
+windows) FORMS="debug-stripped stripped" ;;
+*) FORMS="unstripped debug-stripped stripped" ;;
+esac
+has_form() { case " $FORMS " in *" $1 "*) return 0 ;; *) return 1 ;; esac; }
+form_path() { printf '%s/%s/%s\n' "$STAGE" "$1" "$BINARY_NAME"; }
+for form in $FORMS; do
+    mkdir -p "$STAGE/$form"
+    cp "$BINARY" "$(form_path "$form")"
+    chmod 0755 "$(form_path "$form")"
+done
 
+STRIPPED="$(form_path stripped)"
 STRIP_INVOCATION="$(basename "$STRIP_TOOL") --strip-all"
 if ! "$STRIP_TOOL" --strip-all "$STRIPPED" 2>/dev/null; then
     # Apple's strip rejects GNU/LLVM --strip-all.  Plain Apple strip is the
@@ -164,16 +176,15 @@ if ! "$STRIP_TOOL" --strip-all "$STRIPPED" 2>/dev/null; then
     STRIP_INVOCATION="$(basename "$STRIP_TOOL")"
 fi
 
-# Third candidate: debug information removed, symbol table kept. Behaviourally
-# identical to the other two — same linker output, nothing but metadata differs
-# — but a distinct byte image, so VirusTotal scans it as its own file.
+# Debug information removed, symbol table kept. Behaviourally identical to the
+# other forms - same linker output, nothing but metadata differs - but a
+# distinct byte image, so VirusTotal scans it as its own file.
 #
 # That is the entire point. Release-run evidence shows the single tolerated
 # Microsoft `!ml` verdict landing on stripped and unstripped candidates of the
 # SAME build essentially at random (they disagreed on 4 of 8 targets, in both
-# directions), so each variant is an independent draw. With two candidates one
-# target came back flagged on both and had no clean binary to ship; a third
-# independent draw makes that outcome substantially rarer.
+# directions), so each form is an independent draw.
+DEBUG_STRIPPED="$(form_path debug-stripped)"
 DEBUG_STRIP_INVOCATION="$(basename "$STRIP_TOOL") --strip-debug"
 if ! "$STRIP_TOOL" --strip-debug "$DEBUG_STRIPPED" 2>/dev/null; then
     # Apple's strip rejects --strip-debug; -S is its measured equivalent.
@@ -187,9 +198,25 @@ if ! "$STRIP_TOOL" --strip-debug "$DEBUG_STRIPPED" 2>/dev/null; then
     DEBUG_STRIP_INVOCATION="$(basename "$STRIP_TOOL") -S"
 fi
 
-UNSTRIPPED_PRE_SIGN_SHA="$(sha256_file "$UNSTRIPPED")"
-DEBUG_STRIPPED_PRE_SIGN_SHA="$(sha256_file "$DEBUG_STRIPPED")"
-STRIPPED_PRE_SIGN_SHA="$(sha256_file "$STRIPPED")"
+# macOS only: local symbols removed, global symbols kept (`strip -x`).
+LOCALS_STRIP_INVOCATION=""
+if has_form locals-stripped; then
+    LOCALS_STRIPPED="$(form_path locals-stripped)"
+    LOCALS_STRIP_INVOCATION="$(basename "$STRIP_TOOL") --discard-all"
+    if ! "$STRIP_TOOL" --discard-all "$LOCALS_STRIPPED" 2>/dev/null; then
+        # Apple's strip spells it -x.
+        cp "$BINARY" "$LOCALS_STRIPPED"
+        chmod 0755 "$LOCALS_STRIPPED"
+        "$STRIP_TOOL" -x "$LOCALS_STRIPPED"
+        LOCALS_STRIP_INVOCATION="$(basename "$STRIP_TOOL") -x"
+    fi
+fi
+
+PRE_SIGN_SHAS=""
+for form in $FORMS; do
+    PRE_SIGN_SHAS="$PRE_SIGN_SHAS $form=$(sha256_file "$(form_path "$form")")"
+done
+pre_sign_sha() { printf '%s\n' "$PRE_SIGN_SHAS" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
 SIGNATURE=not-applicable
 if [ "$GOOS" = darwin ]; then
     CODESIGN_TOOL="${CODESIGN:-codesign}"
@@ -198,39 +225,41 @@ if [ "$GOOS" = darwin ]; then
         exit 2
     }
     CODESIGN_TOOL="$(command -v "$CODESIGN_TOOL")"
-    for candidate in "$UNSTRIPPED" "$DEBUG_STRIPPED" "$STRIPPED"; do
-        "$CODESIGN_TOOL" --sign - --force --timestamp=none "$candidate"
-        "$CODESIGN_TOOL" --verify --strict "$candidate"
+    for form in $FORMS; do
+        "$CODESIGN_TOOL" --sign - --force --timestamp=none "$(form_path "$form")"
+        "$CODESIGN_TOOL" --verify --strict "$(form_path "$form")"
     done
     SIGNATURE=adhoc-verified
 fi
 
-UNSTRIPPED_SHA="$(sha256_file "$UNSTRIPPED")"
-DEBUG_STRIPPED_SHA="$(sha256_file "$DEBUG_STRIPPED")"
-STRIPPED_SHA="$(sha256_file "$STRIPPED")"
-# All three must differ: identical candidates would be one draw wearing three
-# hats, and the selector would believe it had alternatives it does not have.
-if [ "$UNSTRIPPED_SHA" = "$STRIPPED_SHA" ] || \
-   [ "$UNSTRIPPED_SHA" = "$DEBUG_STRIPPED_SHA" ] || \
-   [ "$DEBUG_STRIPPED_SHA" = "$STRIPPED_SHA" ]; then
+FINAL_SHAS=""
+for form in $FORMS; do
+    FINAL_SHAS="$FINAL_SHAS $form=$(sha256_file "$(form_path "$form")")"
+done
+final_sha() { printf '%s\n' "$FINAL_SHAS" | tr ' ' '\n' | sed -n "s/^$1=//p"; }
+# Every form must differ: identical candidates would be one draw wearing
+# several hats, and the selector would believe it had alternatives it does not.
+FORM_COUNT=$(printf '%s\n' $FORMS | wc -l | tr -d ' ')
+DISTINCT=$(for form in $FORMS; do final_sha "$form"; done | sort -u | wc -l | tr -d ' ')
+if [ "$DISTINCT" != "$FORM_COUNT" ]; then
     echo "prepare-release-candidates: strip did not produce byte-distinct candidates" >&2
     exit 2
 fi
 
-for candidate in "$UNSTRIPPED" "$DEBUG_STRIPPED" "$STRIPPED"; do
-    bash "$ROOT/scripts/ci/check-binary-composition.sh" "$candidate" >/dev/null
+for form in $FORMS; do
+    bash "$ROOT/scripts/ci/check-binary-composition.sh" "$(form_path "$form")" >/dev/null
 done
 
 [ "$(sha256_file "$BINARY")" = "$SOURCE_SHA" ] || {
     echo "prepare-release-candidates: linker output changed during derivation" >&2
     exit 2
 }
-[ "$(sha256_file "$UNSTRIPPED")" = "$UNSTRIPPED_SHA" ] && \
-    [ "$(sha256_file "$DEBUG_STRIPPED")" = "$DEBUG_STRIPPED_SHA" ] && \
-    [ "$(sha256_file "$STRIPPED")" = "$STRIPPED_SHA" ] || {
-    echo "prepare-release-candidates: a final candidate changed during validation" >&2
-    exit 2
-}
+for form in $FORMS; do
+    [ "$(sha256_file "$(form_path "$form")")" = "$(final_sha "$form")" ] || {
+        echo "prepare-release-candidates: a final candidate changed during validation" >&2
+        exit 2
+    }
+done
 
 case "$GOOS" in
 linux) FORMAT=elf ;;
@@ -244,28 +273,28 @@ linux-*) LINKAGE=dynamic ;;
 *) LINKAGE=native ;;
 esac
 
-UNSTRIPPED_SIZE="$(wc -c < "$UNSTRIPPED" | tr -d '[:space:]')"
-DEBUG_STRIPPED_SIZE="$(wc -c < "$DEBUG_STRIPPED" | tr -d '[:space:]')"
-STRIPPED_SIZE="$(wc -c < "$STRIPPED" | tr -d '[:space:]')"
 MANIFEST="$STAGE/candidate-provenance.tsv"
 {
     printf '# cbm-release-candidate-provenance-v1\n'
     printf 'target\tvariant\trelative_path\tsource_sha256\tpre_sign_sha256\tsha256\tsize\tformat\tarchitecture\tlinkage\ttransform\tsignature\tstrip_tool\tstrip_version\tpair_verification\n'
-    printf '%s\tunstripped\tunstripped/%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tcopy\t%s\t%s\t%s\tsame-linker-output-v1\n' \
-        "$TARGET" "$BINARY_NAME" "$SOURCE_SHA" "$UNSTRIPPED_PRE_SIGN_SHA" \
-        "$UNSTRIPPED_SHA" "$UNSTRIPPED_SIZE" "$FORMAT" "$ARCHITECTURE" \
-        "$LINKAGE" "$SIGNATURE" "$STRIP_INVOCATION" "$STRIP_VERSION"
-    printf '%s\tdebug-stripped\tdebug-stripped/%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tstrip-debug\t%s\t%s\t%s\tsame-linker-output-v1\n' \
-        "$TARGET" "$BINARY_NAME" "$SOURCE_SHA" "$DEBUG_STRIPPED_PRE_SIGN_SHA" \
-        "$DEBUG_STRIPPED_SHA" "$DEBUG_STRIPPED_SIZE" "$FORMAT" "$ARCHITECTURE" \
-        "$LINKAGE" "$SIGNATURE" "$DEBUG_STRIP_INVOCATION" "$STRIP_VERSION"
-    printf '%s\tstripped\tstripped/%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tstrip\t%s\t%s\t%s\tsame-linker-output-v1\n' \
-        "$TARGET" "$BINARY_NAME" "$SOURCE_SHA" "$STRIPPED_PRE_SIGN_SHA" \
-        "$STRIPPED_SHA" "$STRIPPED_SIZE" "$FORMAT" "$ARCHITECTURE" \
-        "$LINKAGE" "$SIGNATURE" "$STRIP_INVOCATION" "$STRIP_VERSION"
+    for form in $FORMS; do
+        case "$form" in
+        unstripped) transform="copy"; invocation="$STRIP_INVOCATION" ;;
+        debug-stripped) transform="strip-debug"; invocation="$DEBUG_STRIP_INVOCATION" ;;
+        locals-stripped) transform="strip-locals"; invocation="$LOCALS_STRIP_INVOCATION" ;;
+        stripped) transform="strip"; invocation="$STRIP_INVOCATION" ;;
+        esac
+        size="$(wc -c < "$(form_path "$form")" | tr -d '[:space:]')"
+        printf '%s\t%s\t%s/%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\tsame-linker-output-v1\n' \
+            "$TARGET" "$form" "$form" "$BINARY_NAME" "$SOURCE_SHA" "$(pre_sign_sha "$form")" \
+            "$(final_sha "$form")" "$size" "$FORMAT" "$ARCHITECTURE" "$LINKAGE" \
+            "$transform" "$SIGNATURE" "$invocation" "$STRIP_VERSION"
+    done
 } > "$MANIFEST"
 
-chmod 0555 "$UNSTRIPPED" "$DEBUG_STRIPPED" "$STRIPPED"
+for form in $FORMS; do
+    chmod 0555 "$(form_path "$form")"
+done
 chmod 0444 "$MANIFEST"
 mv "$STAGE" "$PUBLISHED"
-echo "prepare-release-candidates: published $TARGET unstripped/debug-stripped/stripped candidates"
+echo "prepare-release-candidates: published $TARGET candidates: $FORMS"

@@ -16291,11 +16291,14 @@ static void write_scala_import_alias_fixture(const char *tmp) {
                     "}\n");
 }
 
+/* The renamed import's call: the shared layer's Scala row proves it through
+ * the explicit import (strategy import_scope; main's import map drew the same
+ * target as import_map before the row existed). */
 static bool scala_import_alias_edge_is_exact(cbm_store_t *s, const char *project) {
     cbm_edge_t *imports = NULL;
     int import_count = 0;
-    bool exact_call = cross_file_call_to_owner_has_strategy(s, project, "invokeAlias", "execute",
-                                                            "CorrectObject.execute", "import_map");
+    bool exact_call = cross_file_call_to_owner_has_strategy(
+        s, project, "invokeAlias", "execute", "CorrectObject.execute", "\"import_scope\"");
     cbm_store_find_edges_by_type(s, project, "IMPORTS", &imports, &import_count);
     if (imports) {
         cbm_store_free_edges(imports, import_count);
@@ -16354,8 +16357,10 @@ TEST(pipeline_scala_member_import_in_split_package_binds_owner_member) {
     ASSERT_EQ(cbm_pipeline_run(p), 0);
     cbm_store_t *s = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s);
+    /* proven by the shared layer's Scala row through the explicit import (was
+     * main's import_map, same target) */
     ASSERT_TRUE(cross_file_call_to_owner_has_strategy(s, cbm_pipeline_project_name(p), "validate",
-                                                      "check", "Parser.check", "import_map"));
+                                                      "check", "Parser.check", "\"import_scope\""));
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -16409,6 +16414,140 @@ TEST(pipeline_scala_index_built_only_for_scala_importers) {
     PASS();
 }
 
+/* The semantic index version from which a Scala file's calls are bound by the
+ * scope layer (strategy import_scope where it proves the target): set with
+ * the change's number; the upgrade test stamps the number before it. */
+enum { SCALA_SCOPE_SEMANTIC_VERSION = 25 };
+
+/* The CALLS edges of the fixture with their strategies, one line each, sorted. */
+static char *scala_scope_calls(const char *db_path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    char *out = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db,
+                           "SELECT group_concat(x, char(10)) FROM (SELECT s.qualified_name || ' -> ' "
+                           "|| t.qualified_name || ' ' || json_extract(e.properties,'$.strategy') "
+                           "AS x FROM edges e JOIN nodes s ON s.id = e.source_id JOIN nodes t ON "
+                           "t.id = e.target_id WHERE e.type = 'CALLS' ORDER BY x)",
+                           -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *text = sqlite3_column_text(st, 0);
+        out = strdup(text ? (const char *)text : "");
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return out;
+}
+
+/* An index the version before SCALA_SCOPE_SEMANTIC_VERSION wrote holds no
+ * call the scope layer bound: Shape.twice's `area()` is the trait's own member
+ * (strategy import_scope now), which the version before labelled by main's
+ * strategies. Control first: with the current stamp, an edit that adds no
+ * definition name (a body) is a closure repair. Then the published index is put
+ * back to what the version before wrote (its stamp, the layer's labels turned
+ * into main's), the same kind of edit is made, and that run rebuilds in full:
+ * its calls are a fresh index's of the same tree, and the one after it is a
+ * no-op. */
+TEST(pipeline_scala_scope_semantic_upgrade) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_scsup_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    static const char shape_v1[] = "package sh\n\ntrait Shape {\n  def area(): Int\n"
+                                   "  def twice(): Int = area() * 2\n}\n";
+    static const char square_v1[] = "package sh\n\nclass Square(val s: Int) extends Shape {\n"
+                                    "  def area(): Int = s * s\n}\n";
+    static const char square_v2[] = "package sh\n\nclass Square(val s: Int) extends Shape {\n"
+                                    "  def area(): Int = s * s + 0\n}\n";
+    write_temp_file(tmp, "src/main/scala/sh/Shape.scala", shape_v1);
+    write_temp_file(tmp, "src/main/scala/sh/Square.scala", square_v1);
+    char db_path[512];
+    char fresh_db[512];
+    snprintf(db_path, sizeof(db_path), "%s/scsup.db", tmp);
+    snprintf(fresh_db, sizeof(fresh_db), "%s/scsup_fresh.db", tmp);
+    static const char layer_calls[] = "SELECT COUNT(*) FROM edges WHERE type='CALLS' AND "
+                                      "json_extract(properties,'$.strategy') LIKE 'import_scope%'";
+
+    int rc_full = k8s_inc_index(tmp, db_path);
+    int layer_full = k8s_inc_count(db_path, layer_calls);
+
+    /* control: the current stamp, a body edit, a closure repair */
+    write_temp_file(tmp, "src/main/scala/sh/Square.scala", square_v2);
+    int rc_control = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t control_route = cbm_pipeline_incremental_test_last_route();
+
+    /* Put the published index back to what the version before wrote. */
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_row_t *coverage_rows = NULL;
+    int coverage_count = 0;
+    ASSERT_EQ(cbm_store_coverage_get(store, "k8sinc", &coverage_rows, &coverage_count),
+              CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &meta), CBM_STORE_OK);
+    cbm_coverage_meta_t old_meta = meta;
+    old_meta.coverage_version = SCALA_SCOPE_SEMANTIC_VERSION - 1;
+    ASSERT_EQ(
+        cbm_store_coverage_replace_ex(store, "k8sinc", coverage_rows, coverage_count, &old_meta),
+        CBM_STORE_OK);
+    cbm_store_free_coverage(coverage_rows, coverage_count);
+    cbm_store_coverage_meta_clear(&meta);
+    ASSERT_EQ(cbm_store_exec(store, "UPDATE edges SET properties = json_set(properties, "
+                                    "'$.strategy', 'same_module') WHERE type='CALLS' AND "
+                                    "json_extract(properties,'$.strategy') LIKE 'import_scope%';"),
+              CBM_STORE_OK);
+    cbm_store_close(store);
+    int layer_old = k8s_inc_count(db_path, layer_calls);
+
+    /* the same kind of edit on the stamped index: the version makes it full */
+    write_temp_file(tmp, "src/main/scala/sh/Square.scala", square_v1);
+    int rc_upgrade = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t upgrade_route = cbm_pipeline_incremental_test_last_route();
+    char *upgraded = scala_scope_calls(db_path);
+    store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_meta_t new_meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &new_meta), CBM_STORE_OK);
+    int stored_version = new_meta.coverage_version;
+    cbm_store_coverage_meta_clear(&new_meta);
+    cbm_store_close(store);
+    int rc_fresh = k8s_inc_index(tmp, fresh_db);
+    char *fresh = scala_scope_calls(fresh_db);
+    int rc_again = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t again_route = cbm_pipeline_incremental_test_last_route();
+    char *again = scala_scope_calls(db_path);
+    th_rmtree(tmp);
+
+    bool binds_member = fresh && strstr(fresh, "Shape.Shape.area import_scope") != NULL;
+    bool same_upgrade = fresh && upgraded && strcmp(fresh, upgraded) == 0;
+    bool same_again = fresh && again && strcmp(fresh, again) == 0;
+    if (!binds_member || !same_upgrade) {
+        printf("\n  fresh:\n%s\n  after the upgrade:\n%s\n", fresh ? fresh : "(none)",
+               upgraded ? upgraded : "(none)");
+    }
+    free(fresh);
+    free(upgraded);
+    free(again);
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_GTE(layer_full, 1);
+    ASSERT_EQ(rc_control, 0);
+    ASSERT_EQ(control_route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(layer_old, 0);
+    ASSERT_EQ(rc_upgrade, 0);
+    ASSERT_EQ(upgrade_route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_EQ(rc_fresh, 0);
+    ASSERT_TRUE(binds_member);
+    ASSERT_TRUE(same_upgrade);
+    ASSERT_EQ(stored_version, CBM_SEMANTIC_INDEX_VERSION);
+    ASSERT_EQ(rc_again, 0);
+    ASSERT_EQ(again_route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_TRUE(same_again);
+    ASSERT_GTE(CBM_SEMANTIC_INDEX_VERSION, SCALA_SCOPE_SEMANTIC_VERSION);
+    PASS();
+}
+
 static void write_scala_companion_fixture(const char *tmp) {
     write_temp_file(
         tmp, "rational.scala",
@@ -16428,11 +16567,13 @@ static void write_scala_companion_fixture(const char *tmp) {
                     "object MemberUser { def two: Rational = fromInt(2) }\n");
 }
 
+/* The two cross-file calls are proven by the shared layer, which answers a
+ * Scala call first wherever it proves the target: its label, import_scope. */
 static bool scala_companion_edges_are_exact(cbm_store_t *s, const char *project) {
     return cross_file_call_to_owner_has_strategy(s, project, "half", "make",
-                                                 "Rational#object.make", "import_map") &&
+                                                 "Rational#object.make", "\"import_scope\"") &&
            cross_file_call_to_owner_has_strategy(s, project, "two", "fromInt",
-                                                 "Rational#object.fromInt", "import_map") &&
+                                                 "Rational#object.fromInt", "\"import_scope\"") &&
            cross_file_call_to_owner_has_strategy(s, project, "fromInt", "make",
                                                  "Rational#object.make", "");
 }
@@ -16615,9 +16756,10 @@ static int scala_wildcard_operator_case(const char *tmpl, bool parallel) {
             cbm_store_free_edges(imports, import_count);
         }
         /* Both wildcards and the named import keep their IMPORTS edges, and a
-         * named import still binds its calls through the import map. */
+         * named import still binds its calls (proven by the shared layer's
+         * Scala row: import_scope; main's import map drew the same target). */
         bool named = cross_file_call_to_owner_has_strategy(s, project, "scaled", "run",
-                                                           "Helper.run", "import_map");
+                                                           "Helper.run", "\"import_scope\"");
         int operators = scala_operator_calls(s);
         if (import_count != 3 || !named || operators != 0) {
             fprintf(stderr, "  wildcard case parallel=%d: imports=%d named=%d operator_calls=%d\n",
@@ -17003,6 +17145,229 @@ TEST(pipeline_external_import_shadow_not_bound_to_local_homonym_issue1355) {
     cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
     cbm_setenv("CBM_WORKERS", "4", 1);
     int parallel = assert_external_import_shadow_contract(tmp, "shadow-parallel.db");
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    th_rmtree(tmp);
+
+    ASSERT_EQ(sequential, 0);
+    ASSERT_EQ(parallel, 0);
+    PASS();
+}
+
+/* #1355: a bare call whose callee the calling function binds locally to a
+ * value that is no definition (`const submitForm = useCallback(...)`, a
+ * useState setter, a callback parameter) must not bind by short name to an unrelated
+ * function that merely shares the name, in a file the caller never imports.
+ * `pad_files` filler modules push the run over MIN_FILES_FOR_PARALLEL. */
+static void write_local_binding_shadow_fixture(const char *dir, int pad_files) {
+    /* The lone project functions named submitForm / setOpen / onDone. Nothing
+     * imports this file. */
+    write_temp_file(dir, "src/Elsewhere.tsx",
+                    "export function submitForm(v: string) {\n"
+                    "  return v;\n"
+                    "}\n"
+                    "export function setOpen(v: boolean) {\n"
+                    "  return v;\n"
+                    "}\n"
+                    "export function onDone() {\n"
+                    "  return 0;\n"
+                    "}\n");
+    write_temp_file(dir, "src/Caller.tsx",
+                    "import { useCallback, useState } from 'react';\n"
+                    "\n"
+                    "export function Caller() {\n"
+                    "  const [open, setOpen] = useState(false);\n"
+                    "  const submitForm = useCallback(async (v: string) => v.length, []);\n"
+                    "  const localStep = () => 1;\n"
+                    "  const go = () => {\n"
+                    "    void submitForm('x');\n"
+                    "    setOpen(!open);\n"
+                    "    localStep();\n"
+                    "  };\n"
+                    "  return <button onClick={go} />;\n"
+                    "}\n"
+                    "\n"
+                    "export function useRunner(onDone: () => void) {\n"
+                    "  const finish = () => {\n"
+                    "    onDone();\n"
+                    "    logDone();\n"
+                    "  };\n"
+                    "  return finish;\n"
+                    "}\n");
+    /* A real project function the guarded callers also call: the positive
+     * control that `finish` and `jsCaller` are indexed as callers at all. */
+    write_temp_file(dir, "src/log.ts", "export function logDone() {\n  return 1;\n}\n");
+    /* The same guard in a plain .js file: the gate covers the JS family. */
+    write_temp_file(dir, "src/legacy.js",
+                    "export function jsCaller(onDone) {\n"
+                    "  const submitForm = makeSubmit();\n"
+                    "  submitForm('z');\n"
+                    "  onDone();\n"
+                    "  logDone();\n"
+                    "}\n");
+    /* A local that is an alias of a real function keeps the name guess: the
+     * guess lands on the aliased function (vuejs/core Teleport.spec.ts,
+     * prisma where-unique.test.ts). */
+    write_temp_file(dir, "src/render.ts",
+                    "export function h(tag: string) {\n"
+                    "  return tag;\n"
+                    "}\n");
+    write_temp_file(dir, "src/teleport.spec.ts",
+                    "import { h as originalH } from './render';\n"
+                    "\n"
+                    "export function mountPlain() {\n"
+                    "  const h = originalH;\n"
+                    "  return h('div');\n"
+                    "}\n"
+                    "\n"
+                    "export function mountDeferred(deferMode: boolean) {\n"
+                    "  const h = (deferMode ? originalH : originalH);\n"
+                    "  return h('span');\n"
+                    "}\n");
+    write_temp_file(dir, "src/db.ts",
+                    "export class PostTable {\n"
+                    "  whereUnique(id: number) {\n"
+                    "    return id;\n"
+                    "  }\n"
+                    "}\n");
+    write_temp_file(dir, "src/where.test.ts",
+                    "import { PostTable } from './db';\n"
+                    "\n"
+                    "export function findPost(db: { Post: PostTable }) {\n"
+                    "  const whereUnique =\n"
+                    "    db.Post.whereUnique.bind(db.Post) as unknown as () => unknown;\n"
+                    "  return whereUnique();\n"
+                    "}\n");
+    /* No binding of the name at all: nothing in the caller's source contradicts
+     * the guess, so the pre-existing fallback keeps its edge. */
+    write_temp_file(dir, "src/NoBinding.tsx",
+                    "export function callsUnbound() {\n"
+                    "  return submitForm('y');\n"
+                    "}\n");
+    /* An object-pattern key names a member that a definition does declare, so
+     * its name guess is kept. */
+    write_temp_file(dir, "src/useStore.ts",
+                    "export function useStore() {\n"
+                    "  return { removeItem: (id: number) => id };\n"
+                    "}\n");
+    write_temp_file(dir, "src/ListPage.tsx",
+                    "import { useStore } from './useStore';\n"
+                    "\n"
+                    "export function ListPage() {\n"
+                    "  const { removeItem } = useStore();\n"
+                    "  return <button onClick={() => removeItem(1)} />;\n"
+                    "}\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "src/pad_%02d.ts", i);
+        snprintf(body, sizeof(body), "export function bindingPad%02d(): number { return %d; }\n", i,
+                 i);
+        write_temp_file(dir, name, body);
+    }
+}
+
+static int assert_local_binding_shadow_contract(const char *dir, const char *db_name) {
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/%s", dir, db_name);
+    cbm_pipeline_t *p = cbm_pipeline_new(dir, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return 1;
+    }
+    if (cbm_pipeline_run(p) != 0) {
+        cbm_pipeline_free(p);
+        return 2;
+    }
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        cbm_pipeline_free(p);
+        return 3;
+    }
+    int rc = 0;
+    /* (1) the reported bug: locally bound names must not bind to the homonyms
+     * in the never-imported file (RED before the fix, on both resolvers). */
+    if (cross_file_call_exists(s, project, "go", "submitForm")) {
+        rc = 4;
+    }
+    if (rc == 0 && cross_file_call_exists(s, project, "go", "setOpen")) {
+        rc = 5;
+    }
+    if (rc == 0 && cross_file_call_exists(s, project, "finish", "onDone")) {
+        rc = 6;
+    }
+    /* ... with `finish` indexed as a caller (positive control) ... */
+    if (rc == 0 && !cross_file_call_exists(s, project, "finish", "logDone")) {
+        rc = 10;
+    }
+    /* ... and the same in a plain .js file. */
+    if (rc == 0 && !cross_file_call_exists(s, project, "jsCaller", "logDone")) {
+        rc = 11;
+    }
+    if (rc == 0 && (cross_file_call_exists(s, project, "jsCaller", "submitForm") ||
+                    cross_file_call_exists(s, project, "jsCaller", "onDone"))) {
+        rc = 12;
+    }
+    /* (2) an arrow-valued local is a real definition and keeps its edge. */
+    if (rc == 0 && !cross_file_call_exists(s, project, "go", "localStep")) {
+        rc = 7;
+    }
+    /* (3) a bare call of a name the caller never binds keeps its edge. */
+    if (rc == 0 && !cross_file_call_exists(s, project, "callsUnbound", "submitForm")) {
+        rc = 8;
+    }
+    /* (4) a destructured hook member keeps its edge. */
+    if (rc == 0 && !cross_file_call_exists(s, project, "ListPage", "removeItem")) {
+        rc = 9;
+    }
+    /* (5) a local that aliases a real function keeps its guess: a plain
+     * identifier, a parenthesised conditional, and a cast `x.bind(...)`. */
+    if (rc == 0 && !cross_file_call_exists(s, project, "mountPlain", "h")) {
+        rc = 13;
+    }
+    if (rc == 0 && !cross_file_call_exists(s, project, "mountDeferred", "h")) {
+        rc = 14;
+    }
+    if (rc == 0 && !cross_file_call_exists(s, project, "findPost", "whereUnique")) {
+        rc = 15;
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    return rc;
+}
+
+TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_local_binding_shadow_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* The guard lives at two emit sites (pass_calls.c and pass_parallel.c), so
+     * the same tree is indexed by each resolver in turn. */
+    write_local_binding_shadow_fixture(tmp, EXTERNAL_IMPORT_SHADOW_PARALLEL_PAD);
+
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    const char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    int sequential = assert_local_binding_shadow_contract(tmp, "binding-sequential.db");
+
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    int parallel = assert_local_binding_shadow_contract(tmp, "binding-parallel.db");
 
     if (saved_workers) {
         cbm_setenv("CBM_WORKERS", saved_workers, 1);
@@ -21570,6 +21935,326 @@ TEST(pipeline_rust_url_helper_mints_http_call_issue3115) {
     PASS();
 }
 
+/* #3114: Rust HTTP client calls (reqwest typed local / `&Client` param / struct
+ * field / `reqwest::get`, plus Rocket `local::blocking::Client`) produce
+ * HTTP_CALLS edges and no route-registration CALLS edges. Controls: exact count
+ * on `app.get` + `app.route`, a Gotham-shaped single-arg `route.get("/bag").to`
+ * stays a route registration (0 HTTP_CALLS), and `HashMap::get("/etc/hosts")`
+ * produces neither HTTP_CALLS nor a route registration. Pad files select the
+ * parallel resolver. */
+static int rust_http_client_not_route_case(int pad_files, const char *db_name) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_client_route_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "src/lib.rs",
+                    "use reqwest::Client;\n"
+                    "use std::collections::HashMap;\n"
+                    "\n"
+                    "pub fn typed_local() {\n"
+                    "    let c = Client::new();\n"
+                    "    let _ = c.get(\"/v2/users\").send();\n"
+                    "}\n"
+                    "\n"
+                    "pub fn typed_param(c: &Client) {\n"
+                    "    let _ = c.post(\"/v2/orgs\").send();\n"
+                    "}\n"
+                    "\n"
+                    "pub struct S { client: Client }\n"
+                    "impl S {\n"
+                    "    pub fn field(&self) {\n"
+                    "        let _ = self.client.delete(\"/v2/sessions\").send();\n"
+                    "    }\n"
+                    "}\n"
+                    "\n"
+                    "pub fn free_verb() {\n"
+                    "    let _ = reqwest::get(\"/v2/items\");\n"
+                    "}\n"
+                    "\n"
+                    "pub fn rocket_client() {\n"
+                    "    let _ = rocket::local::blocking::Client::tracked(rocket())\n"
+                    "        .unwrap()\n"
+                    "        .get(\"/hbs/txt_test\");\n"
+                    "    let dbg = rocket::local::blocking::Client::debug(rocket()).unwrap();\n"
+                    "    let _ = dbg.post(\"/data\");\n"
+                    "}\n"
+                    "\n"
+                    "pub fn health() {}\n"
+                    "pub fn register(app: Router) {\n"
+                    "    app.get(\"/health\", health);\n"
+                    "    app.route(\"/ping\", get(health));\n"
+                    "}\n"
+                    "\n"
+                    "pub fn bag_index() {}\n"
+                    "pub fn gotham_register(route: &mut RouterBuilder) {\n"
+                    "    route.get(\"/bag\").to(bag_index);\n"
+                    "}\n"
+                    "\n"
+                    "pub fn map_lookup() {\n"
+                    "    let m: HashMap<String, String> = HashMap::new();\n"
+                    "    let _ = m.get(\"/etc/hosts\");\n"
+                    "}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, db_name, &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    int get = http_calls_to_route(s, project, "typed_local", "__route__GET__/v2/users");
+    int post = http_calls_to_route(s, project, "typed_param", "__route__POST__/v2/orgs");
+    int del = http_calls_to_route(s, project, "field", "__route__DELETE__/v2/sessions");
+    int free_get = http_calls_to_route(s, project, "free_verb", "__route__GET__/v2/items");
+    int rocket_get =
+        http_calls_to_route(s, project, "rocket_client", "__route__GET__/hbs/txt_test");
+    int rocket_post = http_calls_to_route(s, project, "rocket_client", "__route__POST__/data");
+    int into_route = calls_into_route_count(s, project, "typed_local") +
+                     calls_into_route_count(s, project, "typed_param") +
+                     calls_into_route_count(s, project, "field") +
+                     calls_into_route_count(s, project, "free_verb") +
+                     calls_into_route_count(s, project, "rocket_client");
+    int health = calls_into_route_count(s, project, "register");
+    int gotham_route = calls_into_route_count(s, project, "gotham_register");
+    int gotham_http = http_calls_to_route(s, project, "gotham_register", "__route__GET__/bag");
+    int map_http = http_calls_to_route(s, project, "map_lookup", "__route__GET__/etc/hosts");
+    int map_route = calls_into_route_count(s, project, "map_lookup");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(get, 1);
+    ASSERT_EQ(post, 1);
+    ASSERT_EQ(del, 1);
+    ASSERT_EQ(free_get, 1);
+    ASSERT_EQ(rocket_get, 1);
+    ASSERT_EQ(rocket_post, 1);
+    ASSERT_EQ(into_route, 0);
+    ASSERT_EQ(health, 2);
+    ASSERT_EQ(gotham_route, 1);
+    ASSERT_EQ(gotham_http, 0);
+    ASSERT_EQ(map_http, 0);
+    ASSERT_EQ(map_route, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_http_client_not_route_sequential_issue3114) {
+    return rust_http_client_not_route_case(0, "rust_client_seq.db");
+}
+TEST(pipeline_rust_http_client_not_route_parallel_issue3114) {
+    return rust_http_client_not_route_case(52, "rust_client_par.db");
+}
+
+/* #3114 regression: struct-field use resolution in rust_lsp.c must only keep
+ * top-level `use` entries that name a registered seed type outside the project
+ * (`std.path.PathBuf`, `reqwest.Client`). Filtering the use map itself ensures
+ * `crate::`, `self::`, multi-line nested `use`, and `#[cfg(test)] mod tests`
+ * uses (including seed uses inside `mod tests`) are rejected at every nesting
+ * depth — not only on the outer type name (e.g. `Option<HashMap<..>>` or
+ * `Option<Arc<Inner>>` over project re-exports). */
+static int count_calls_between_prop(cbm_store_t *s, const char *project, const char *caller_sub,
+                                    const char *callee_sub, const char *prop_sub) {
+    cbm_edge_t *edges = NULL;
+    int ec = 0;
+    if (cbm_store_find_edges_by_type(s, project, "CALLS", &edges, &ec) != CBM_STORE_OK) {
+        return -1;
+    }
+    int hits = 0;
+    for (int i = 0; i < ec; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        bool src_ok = cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK;
+        bool tgt_ok = cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK;
+        bool prop_ok =
+            !prop_sub || (edges[i].properties_json && strstr(edges[i].properties_json, prop_sub));
+        if (src_ok && tgt_ok && prop_ok && src.qualified_name && tgt.qualified_name &&
+            strstr(src.qualified_name, caller_sub) && strstr(tgt.qualified_name, callee_sub)) {
+            hits++;
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    cbm_store_free_edges(edges, ec);
+    return hits;
+}
+
+static int count_calls_between(cbm_store_t *s, const char *project, const char *caller_sub,
+                               const char *callee_sub) {
+    return count_calls_between_prop(s, project, caller_sub, callee_sub, NULL);
+}
+
+static int rust_struct_field_uses_seed_only_case(int pad_files, const char *db_name) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_field_uses_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "mod util;\nmod lockfile;\nmod cache;\nmod encode;\nmod oneshot;\nmod locks;\n"
+                    "mod watchlike;\nmod paths;\nmod appclient;\n");
+    write_temp_file(tmp, "src/util.rs",
+                    "pub use rustc_hash::FxHashMap as HashMap;\n"
+                    "pub mod sync { pub use std::sync::Arc; }\n"
+                    "pub struct Registry { n: usize }\n"
+                    "impl Registry {\n"
+                    "    pub fn get(&self, k: usize) -> usize { k + self.n }\n"
+                    "    pub fn read(&self) -> usize { self.n }\n"
+                    "    pub fn parent(&self) -> usize { self.n }\n"
+                    "}\n"
+                    "pub struct Resolve { n: usize }\n"
+                    "impl Resolve {\n"
+                    "    pub fn len(&self) -> usize { self.n }\n"
+                    "}\n"
+                    "pub struct OtherState(usize);\n"
+                    "impl OtherState {\n"
+                    "    pub fn load(&self) -> usize { self.0 }\n"
+                    "    pub fn is_closed(&self) -> bool { self.0 == 0 }\n"
+                    "    pub fn as_url(&self) -> usize { self.0 }\n"
+                    "    pub fn close(&self) -> usize { self.0 }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/cache.rs",
+                    "use crate::util::HashMap;\n"
+                    "pub struct Cache { entries: HashMap<String, usize> }\n"
+                    "impl Cache {\n"
+                    "    pub fn lookup(&self, k: &str) -> Option<&usize> {\n"
+                    "        self.entries.get(k)\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/encode.rs",
+                    "use crate::util::HashMap;\n"
+                    "pub struct Encoder { version_counts: Option<HashMap<String, usize>> }\n"
+                    "impl Encoder {\n"
+                    "    pub fn count(&self) -> usize {\n"
+                    "        if let Some(counts) = self.version_counts.as_ref() {\n"
+                    "            counts.len()\n"
+                    "        } else {\n"
+                    "            0\n"
+                    "        }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/oneshot.rs",
+                    "use crate::util::sync::Arc;\n"
+                    "pub struct Inner { n: usize }\n"
+                    "impl Inner {\n"
+                    "    pub fn close(&self) -> usize { self.n }\n"
+                    "}\n"
+                    "pub struct Receiver { inner: Option<Arc<Inner>> }\n"
+                    "impl Receiver {\n"
+                    "    pub fn shutdown(&self) -> usize {\n"
+                    "        if let Some(inner) = self.inner.as_ref() {\n"
+                    "            inner.close()\n"
+                    "        } else {\n"
+                    "            0\n"
+                    "        }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/locks.rs",
+                    "use std::{\n"
+                    "    fmt::{Display, Formatter},\n"
+                    "    sync::RwLock,\n"
+                    "};\n"
+                    "pub struct Locks { inner: RwLock<usize> }\n"
+                    "impl Locks {\n"
+                    "    pub fn value(&self) -> usize {\n"
+                    "        *self.inner.read().unwrap()\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/lockfile.rs",
+                    "pub struct SourceId { url: String }\n"
+                    "impl SourceId { pub fn as_url(&self) -> &str { &self.url } }\n"
+                    "pub struct PackageId { source: SourceId }\n"
+                    "impl PackageId {\n"
+                    "    pub fn show(&self) -> String { self.source.as_url().to_string() }\n"
+                    "}\n"
+                    "#[cfg(test)]\nmod tests {\n"
+                    "    use crate::lockfile::SourceId;\n"
+                    "    #[test] fn t() {}\n"
+                    "}\n");
+    write_temp_file(tmp, "src/paths.rs",
+                    "use std::path::PathBuf;\n"
+                    "pub struct Manifest { path: PathBuf }\n"
+                    "impl Manifest {\n"
+                    "    pub fn dir(&self) -> Option<&std::path::Path> { self.path.parent() }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/watchlike.rs",
+                    "use self::state::AtomicState;\n"
+                    "pub struct Shared { state: AtomicState }\n"
+                    "impl Shared {\n"
+                    "    pub fn closed(&self) -> bool {\n"
+                    "        let s = self.state.load();\n"
+                    "        s.is_closed()\n"
+                    "    }\n"
+                    "}\n"
+                    "mod state {\n"
+                    "    pub struct Snapshot(usize);\n"
+                    "    impl Snapshot { pub fn is_closed(&self) -> bool { self.0 == 1 } }\n"
+                    "    pub struct AtomicState(usize);\n"
+                    "    impl AtomicState { pub fn load(&self) -> Snapshot { Snapshot(self.0) } }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/appclient.rs",
+                    "pub struct Client { id: usize }\n"
+                    "impl Client {\n"
+                    "    pub fn get(&self, url: &str) -> usize { self.id + url.len() }\n"
+                    "}\n"
+                    "pub struct App { client: Client }\n"
+                    "impl App {\n"
+                    "    pub fn fetch(&self) -> usize {\n"
+                    "        self.client.get(\"https://example.com/v2/local\")\n"
+                    "    }\n"
+                    "}\n"
+                    "#[cfg(test)]\nmod tests {\n"
+                    "    use reqwest::Client;\n"
+                    "    #[test] fn t() { let _ = Client::new(); }\n"
+                    "}\n");
+
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, db_name, &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    int cache_reg_get = count_calls_between(s, project, "Cache.lookup", "Registry.get");
+    int encode_res_len = count_calls_between(s, project, "Encoder.count", "Resolve.len");
+    int oneshot_inner_close = count_calls_between_prop(s, project, "Receiver.shutdown",
+                                                       "Inner.close", "\"confidence\":0.90");
+    int oneshot_other_close =
+        count_calls_between(s, project, "Receiver.shutdown", "OtherState.close");
+    int locks_reg_read = count_calls_between(s, project, "Locks.value", "Registry.read");
+    int watch_snap_closed = count_calls_between(s, project, "Shared.closed", "Snapshot.is_closed");
+    int watch_other_closed =
+        count_calls_between(s, project, "Shared.closed", "OtherState.is_closed");
+    int pkg_source_url = count_calls_between(s, project, "PackageId.show", "SourceId.as_url");
+    int path_reg_parent = count_calls_between(s, project, "Manifest.dir", "Registry.parent");
+    int app_client_get = count_calls_between(s, project, "App.fetch", "Client.get");
+    int app_http_get = http_calls_to_route(s, project, "fetch", "__route__GET__");
+    int app_into_route = calls_into_route_count(s, project, "fetch");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(cache_reg_get, 0);
+    ASSERT_EQ(encode_res_len, 0);
+    ASSERT_EQ(oneshot_inner_close, 1);
+    ASSERT_EQ(oneshot_other_close, 0);
+    ASSERT_EQ(locks_reg_read, 0);
+    ASSERT_EQ(watch_snap_closed, 1);
+    ASSERT_EQ(watch_other_closed, 0);
+    ASSERT_EQ(pkg_source_url, 1);
+    ASSERT_EQ(path_reg_parent, 0);
+    ASSERT_EQ(app_client_get, 1);
+    ASSERT_EQ(app_http_get, 0);
+    ASSERT_EQ(app_into_route, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_struct_field_uses_seed_only_issue3114) {
+    int rc = rust_struct_field_uses_seed_only_case(0, "rust_field_uses_seq.db");
+    if (rc != 0) {
+        return rc;
+    }
+    return rust_struct_field_uses_seed_only_case(52, "rust_field_uses_par.db");
+}
+
 /* Same issue, no fabrication: a filesystem-like helper argument is not an
  * HTTP route, a helper that is not allowlisted is never folded, and Rust
  * constants stay unrecorded, so a const URL handed to an unknown helper gets
@@ -25178,6 +25863,50 @@ static bool pyn_edge(cbm_store_t *s, const char *project, const char *src_rel, c
     cbm_node_free_fields(&src);
     cbm_node_free_fields(&tgt);
     return found;
+}
+
+/* #2874: a constructor is a Method named like its class, so it competed with
+ * the class for a base-class name in another file, won the callable-first tie
+ * and was then refused as not a type: no INHERITS edge. `pad` fillers push the
+ * run over MIN_FILES_FOR_PARALLEL to cover the other resolver. */
+static int base_with_constructor_case(int pad) {
+    const char *names[] = {"cs/Base.cs", "cs/Der.cs"};
+    const char *contents[] = {
+        "namespace N.S { public class Base { public Base() { } } }\n",
+        "namespace N.S { public class Der : Base { } }\n",
+    };
+    ASSERT_EQ(setup_lang_repo(names, contents, 2), 0);
+    for (int i = 0; i < pad; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "pad/Filler%d.cs", i);
+        snprintf(body, sizeof(body), "namespace Pad { public class Filler%d { } }\n", i);
+        write_temp_file(g_lang_tmpdir, name, body);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/base_ctor.db", g_lang_tmpdir);
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    bool inherits = pyn_edge(s, project, "cs.Der.Der", "cs.Base.Base", "INHERITS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+    ASSERT_TRUE(inherits);
+    PASS();
+}
+
+TEST(pipeline_base_with_constructor_inherits_sequential_issue2874) {
+    return base_with_constructor_case(0);
+}
+TEST(pipeline_base_with_constructor_inherits_parallel_issue2874) {
+    return base_with_constructor_case(55);
 }
 
 /* The fixtures of the #1548 pipeline tests. */
@@ -29166,7 +29895,7 @@ TEST(pipeline_java_on_demand_imports_semantic_upgrade) {
 
 /* The semantic index version from which a Kotlin file's declared types
  * resolve through the declared-type step: set with the change's number. */
-enum { KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION = 25 };
+enum { KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION = 26 };
 
 /* The engine CALLS edges of the fixture, one line each, sorted. */
 static char *kotlin_engine_calls(const char *db_path) {
@@ -40737,9 +41466,11 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_scala_index_built_only_for_scala_importers);
     RUN_TEST(pipeline_scala_companion_import_and_factory_call);
     RUN_TEST(pipeline_scala_companion_parallel_import_and_factory_call);
+    RUN_TEST(pipeline_scala_scope_semantic_upgrade);
     RUN_TEST(pipeline_scala_import_alias_parallel_resolves_exact_method);
     RUN_TEST(pipeline_scala_wildcard_import_binds_no_operator_call);
     RUN_TEST(pipeline_external_import_shadow_not_bound_to_local_homonym_issue1355);
+    RUN_TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_workspace_sibling_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_declared_package_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_route_registration_issue1355);
@@ -40800,6 +41531,9 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_arg_url_wrapper_call_typed_with_verb_issue2768);
     RUN_TEST(pipeline_rust_url_helper_mints_http_call_issue3115);
     RUN_TEST(pipeline_rust_url_helper_no_fabrication_issue3115);
+    RUN_TEST(pipeline_rust_http_client_not_route_sequential_issue3114);
+    RUN_TEST(pipeline_rust_http_client_not_route_parallel_issue3114);
+    RUN_TEST(pipeline_rust_struct_field_uses_seed_only_issue3114);
     RUN_TEST(pipeline_url_constant_folding_http_calls_issue706_1147);
     RUN_TEST(pipeline_folded_topics_preserve_identity_sequential_parallel);
     RUN_TEST(pipeline_relative_folded_wrapper_url_candidates);
@@ -40925,6 +41659,8 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_kotlin_project);
     RUN_TEST(pipeline_lua_anonymous_functions);
     RUN_TEST(pipeline_csharp_modern);
+    RUN_TEST(pipeline_base_with_constructor_inherits_sequential_issue2874);
+    RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
     RUN_TEST(pipeline_csharp_local_function_calls_keep_enclosing_method_issue2964);
     RUN_TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964);
     RUN_TEST(pipeline_csharp_extension_member_calls_keep_method_issue2964);

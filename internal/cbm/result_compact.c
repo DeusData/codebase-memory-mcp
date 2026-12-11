@@ -295,6 +295,7 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
         cr_str(c, &facts->class_bindings);
         cr_str(c, &facts->global_names);
         cr_str(c, &facts->base_kinds);
+        cr_list(c, &facts->base_fqns);
         cr_list(c, &facts->mixins);
         cr_str(c, &facts->mixin_kinds);
         cr_str(c, &facts->member_rules);
@@ -392,6 +393,11 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
         cr_str(c, &r->imports.items[i].local_name);
         cr_str(c, &r->imports.items[i].module_path);
         cr_str(c, &r->imports.items[i].member);
+        CBMImport *imp = &r->imports.items[i];
+        cr_array(c, (void **)&imp->hidden, imp->hidden_count, sizeof(*imp->hidden));
+        for (int k = 0; k < imp->hidden_count && imp->hidden; k++) {
+            cr_str(c, &imp->hidden[k]);
+        }
     }
     cr_array(c, (void **)&r->scope.items, r->scope.count, sizeof(CBMScopeEvent));
     for (int i = 0; i < r->scope.count && r->scope.items; i++) {

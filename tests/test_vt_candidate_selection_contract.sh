@@ -20,6 +20,7 @@ from __future__ import annotations
 import csv
 import hashlib
 import io
+import itertools
 import os
 import pathlib
 import random
@@ -41,8 +42,26 @@ TARGETS = (
     "linux-arm64-portable", "darwin-amd64", "darwin-arm64",
     "windows-amd64", "windows-arm64",
 )
-VARIANTS = ("unstripped", "debug-stripped", "stripped")
-ORDER = ("stripped", "debug-stripped", "unstripped")
+VARIANTS = ("unstripped", "debug-stripped", "locals-stripped", "stripped")
+ORDER = ("stripped", "locals-stripped", "debug-stripped", "unstripped")
+# Candidate forms per platform (policy cbm-vt-candidate-selection-v2): macOS
+# adds `strip -x`; Windows publishes no unstripped form.
+FORMS = {
+    "linux": ("unstripped", "debug-stripped", "stripped"),
+    "darwin": ("unstripped", "debug-stripped", "locals-stripped", "stripped"),
+    "windows": ("debug-stripped", "stripped"),
+}
+
+
+def target_variants(target: str) -> tuple[str, ...]:
+    return FORMS[target.split("-", 1)[0]]
+
+
+def target_order(target: str) -> tuple[str, ...]:
+    return tuple(variant for variant in ORDER if variant in target_variants(target))
+
+
+CANDIDATE_COUNT = sum(len(target_variants(target)) for target in TARGETS)
 FIELDS = (
     "target", "variant", "relative_path", "source_sha256", "pre_sign_sha256",
     "sha256", "size", "format", "architecture", "linkage", "transform",
@@ -111,6 +130,7 @@ def candidate_bytes(target: str, variant: str) -> bytes:
     suffix = {
         "unstripped": b"debug-and-local-symbols\n",
         "debug-stripped": b"local-symbols-only\n",
+        "locals-stripped": b"global-symbols-only\n",
         "stripped": b"stripped\n",
     }[variant]
     return linked + suffix
@@ -123,8 +143,10 @@ def make_artifacts(directory: pathlib.Path, *, reverse: bool = False) -> dict[tu
         artifact = directory / f"download-{index:02d}" / "nested" / target
         artifact.mkdir(parents=True)
         rows = []
+        # The linker output, which a product without an unstripped form never
+        # publishes as a candidate.
         source_hash = digest(candidate_bytes(target, "unstripped"))
-        for variant in VARIANTS:
+        for variant in target_variants(target):
             name = "codebase-memory-mcp.exe" if target.startswith("windows-") else "codebase-memory-mcp"
             data = candidate_bytes(target, variant)
             objects[target, variant] = data
@@ -143,7 +165,8 @@ def make_artifacts(directory: pathlib.Path, *, reverse: bool = False) -> dict[tu
                 "format": "pe" if target.startswith("windows-") else "macho" if target.startswith("darwin-") else "elf",
                 "architecture": target.split("-")[1],
                 "linkage": "portable" if target.endswith("-portable") else "dynamic" if target.startswith("linux-") else "native",
-                "transform": {"unstripped": "copy", "debug-stripped": "strip-debug", "stripped": "strip"}[variant],
+                "transform": {"unstripped": "copy", "debug-stripped": "strip-debug",
+                              "locals-stripped": "strip-locals", "stripped": "strip"}[variant],
                 "signature": "adhoc-verified" if target.startswith("darwin-") else "not-applicable",
                 "strip_tool": "contract-strip",
                 "strip_version": "1.0",
@@ -158,7 +181,7 @@ def make_artifacts(directory: pathlib.Path, *, reverse: bool = False) -> dict[tu
 
 
 def invoke_stage(source: pathlib.Path, output: pathlib.Path) -> subprocess.CompletedProcess[str]:
-    return run(stage_tool, source, output, "--expect-targets", 8, "--expect-candidates", 24)
+    return run(stage_tool, source, output, "--expect-targets", 8, "--expect-candidates", CANDIDATE_COUNT)
 
 
 artifacts = fix / "artifacts"
@@ -172,10 +195,19 @@ require(sorted(path.name for path in staged.iterdir()) ==
 
 cmeta, candidates = manifest(staged / "candidates.tsv")
 require(cmeta["marker"] == "# cbm-release-candidates-v1", "candidate marker changed")
+# 4 linux x 3 + 2 darwin x 4 + 2 windows x 2: the per-platform sets keep the
+# release at 24 candidates, so the scan budget is unchanged.
+require(CANDIDATE_COUNT == 24, "fixture form sets drifted from the 24-candidate budget")
 require(cmeta.get("targets") == "8" and cmeta.get("candidates") == "24", "candidate counts not bound")
 require([(row["target"], row["variant"]) for row in candidates] ==
-        [(target, variant) for target in TARGETS for variant in VARIANTS],
+        [(target, variant) for target in TARGETS for variant in target_variants(target)],
         "candidate rows are not in canonical target/variant order")
+require(not any(row["target"].startswith("windows-") and row["variant"] == "unstripped"
+                for row in candidates), "a Windows unstripped candidate was staged")
+require(sum(row["variant"] == "locals-stripped" for row in candidates) == 2 and
+        all(row["target"].startswith("darwin-") for row in candidates
+            if row["variant"] == "locals-stripped"),
+        "locals-stripped must be staged for exactly the two macOS products")
 for target in TARGETS:
     notice = staged / "notices" / target / "THIRD_PARTY_NOTICES.md"
     require(notice.read_text(encoding="utf-8") == f"third-party notice for {target}\n",
@@ -237,6 +269,41 @@ def tamper_candidate(path: pathlib.Path) -> None:
 expect_stage_failure("tamper", tamper_candidate)
 
 
+def target_provenance(path: pathlib.Path, target: str) -> pathlib.Path:
+    return next(p for p in provenance_paths(path) if manifest(p)[1][0]["target"] == target)
+
+
+def add_windows_unstripped(path: pathlib.Path, *, with_binary: bool = True) -> None:
+    # A well-formed extra row with its own distinct bytes: only the per-platform
+    # form set can reject it. Without its binary (a phantom row) the artifact
+    # inventory still matches, so the form-set check is the only guard.
+    provenance = target_provenance(path, "windows-amd64")
+    meta, rows = manifest(provenance)
+    data = candidate_bytes("windows-amd64", "unstripped")
+    if with_binary:
+        binary = provenance.parent / "unstripped" / "codebase-memory-mcp.exe"
+        binary.parent.mkdir()
+        binary.write_bytes(data)
+    extra = dict(rows[0], variant="unstripped", relative_path="unstripped/codebase-memory-mcp.exe",
+                 pre_sign_sha256=digest(data), sha256=digest(data), size=len(data), transform="copy")
+    provenance.chmod(0o600)
+    write_tsv(provenance, meta["marker"][2:], {}, FIELDS, [extra, *rows])
+
+
+def drop_darwin_locals(path: pathlib.Path) -> None:
+    provenance = target_provenance(path, "darwin-arm64")
+    meta, rows = manifest(provenance)
+    provenance.chmod(0o600)
+    write_tsv(provenance, meta["marker"][2:], {}, FIELDS,
+              [row for row in rows if row["variant"] != "locals-stripped"])
+
+
+expect_stage_failure("windows-unstripped", add_windows_unstripped)
+expect_stage_failure("windows-phantom-unstripped-row",
+                     lambda path: add_windows_unstripped(path, with_binary=False))
+expect_stage_failure("darwin-without-locals", drop_darwin_locals)
+
+
 ISOLATING_ENGINE = ("APEX", "6.849", "20261204")
 
 
@@ -283,66 +350,158 @@ def write_results(path: pathlib.Path, rows: list[dict[str, object]]) -> None:
     }, RESULT_FIELDS, rows)
 
 
-# Keys are (stripped, debug-stripped, unstripped) in the policy's preferred
-# order. Three variants x two tolerated classifications is exactly eight
-# combinations, so the eight targets below cover the table EXHAUSTIVELY.
-TRUTH_KEYS = [
-    (a, b, c)
-    for a in ("clean", "microsoft-ml")
-    for b in ("clean", "microsoft-ml")
-    for c in ("clean", "microsoft-ml")
-]
+# A key is one product's verdicts in ITS preference order (target_order). Two
+# tolerated classifications per form give 2^3 linux, 2^4 darwin and 2^2
+# windows combinations. Each selector round hands every platform family's
+# targets the next combinations of that family's table, so TRUTH_ROUNDS
+# rounds cover every family's table EXHAUSTIVELY (darwin: 2 targets x 8).
+TOLERATED = ("clean", "microsoft-ml")
+FAMILY_TARGETS = {
+    family: [target for target in TARGETS if target.split("-", 1)[0] == family]
+    for family in FORMS
+}
+TRUTH_KEYS = {
+    family: list(itertools.product(TOLERATED, repeat=len(forms)))
+    for family, forms in FORMS.items()
+}
+TRUTH_ROUNDS = max(len(TRUTH_KEYS[family]) // len(targets)
+                   for family, targets in FAMILY_TARGETS.items())
 
 
-def expected_choice(key: tuple[str, str, str]) -> tuple[str, str]:
-    """Return (selected_variant, decision) for a (stripped, debug, unstripped) key."""
-    by_variant = dict(zip(ORDER, key))
-    clean = [v for v in ORDER if by_variant[v] == "clean"]
+def round_keys(round_index: int) -> dict[str, tuple[str, ...]]:
+    keys = {}
+    for family, targets in FAMILY_TARGETS.items():
+        table = TRUTH_KEYS[family]
+        for position, target in enumerate(targets):
+            keys[target] = table[(round_index * len(targets) + position) % len(table)]
+    return keys
+
+
+covered = {family: set() for family in FORMS}
+for round_index in range(TRUTH_ROUNDS):
+    for target, key in round_keys(round_index).items():
+        covered[target.split("-", 1)[0]].add(key)
+require(all(covered[family] == set(TRUTH_KEYS[family]) for family in FORMS),
+        "the truth-table rounds do not cover every family's combinations")
+
+
+def expected_choice(target: str, key: tuple[str, ...]) -> tuple[str, str]:
+    """Return (selected_variant, decision) for a key in target_order(target)."""
+    order = target_order(target)
+    by_variant = dict(zip(order, key))
+    clean = [v for v in order if by_variant[v] == "clean"]
     if not clean:
         return "stripped", "stripped-all-candidates-microsoft-ml"
     chosen = clean[0]
     if chosen == "stripped":
         return "stripped", "stripped-preferred"
-    others = "-".join(f"{v}:{by_variant[v]}" for v in ORDER if v != chosen)
+    others = "-".join(f"{v}:{by_variant[v]}" for v in order if v != chosen)
     return chosen, f"{chosen}-clean-after-{others}"
+
+
+# The oracle is pinned to literal decisions, so it cannot drift together with
+# the selector it checks.
+for oracle_target, oracle_key, oracle_want in (
+    ("darwin-arm64", ("microsoft-ml", "clean", "clean", "clean"),
+     ("locals-stripped", "locals-stripped-clean-after-stripped:microsoft-ml-debug-stripped:clean-unstripped:clean")),
+    ("darwin-arm64", ("microsoft-ml", "microsoft-ml", "microsoft-ml", "clean"),
+     ("unstripped", "unstripped-clean-after-stripped:microsoft-ml-locals-stripped:microsoft-ml-debug-stripped:microsoft-ml")),
+    ("windows-arm64", ("microsoft-ml", "clean"),
+     ("debug-stripped", "debug-stripped-clean-after-stripped:microsoft-ml")),
+    ("windows-arm64", ("microsoft-ml", "microsoft-ml"),
+     ("stripped", "stripped-all-candidates-microsoft-ml")),
+    ("linux-arm64", ("microsoft-ml", "microsoft-ml", "clean"),
+     ("unstripped", "unstripped-clean-after-stripped:microsoft-ml-debug-stripped:microsoft-ml")),
+):
+    require(expected_choice(oracle_target, oracle_key) == oracle_want,
+            f"truth-table oracle drifted for {oracle_target} {oracle_key}")
 
 
 def selection_rows(directory: pathlib.Path) -> tuple[dict[str, str], list[dict[str, str]]]:
     return manifest(directory / "release-selection.tsv")
 
 
-# Exhaustive truth table: distribute all four pairs across eight targets and
-# repeat once, proving exact decision behavior and both result bindings.
-classes: dict[tuple[str, str], str] = {}
-expected: dict[str, str] = {}
-expected_decisions: dict[str, str] = {}
-require(len(TRUTH_KEYS) == len(TARGETS), "truth table must map one combination per target")
-for index, target in enumerate(TARGETS):
-    key = TRUTH_KEYS[index]
-    for variant, classification in zip(ORDER, key):
-        classes[target, variant] = classification
-    expected[target], expected_decisions[target] = expected_choice(key)
-results_file = fix / "vt-results.tsv"
-write_results(results_file, result_rows(classes, shuffle=True))
-selected = fix / "selected"
-result = run(select_tool, "--candidates", staged / "candidates.tsv",
-             "--objects-dir", staged / "objects", "--out-dir", selected,
-             "--results", results_file)
-require(result.returncode == 0, f"valid truth-table results rejected: {result.stdout}{result.stderr}")
-smeta, selections = selection_rows(selected)
-require(smeta["marker"] == "# cbm-release-selection-v1", "selection marker changed")
-require(smeta.get("policy") == "virustotal-v3", "scanned selection policy not recorded")
-require([row["target"] for row in selections] == list(TARGETS), "selection order is not canonical")
-for row in selections:
-    target = row["target"]
-    require(row["selected_variant"] == expected[target], f"truth-table decision wrong for {target}")
-    expected_decision = expected_decisions[target]
-    require(row["decision"] == expected_decision,
-            f"truth-table decision reason wrong for {target}: {row['decision']!r}")
-    chosen = next(c for c in candidates if c["target"] == target and c["variant"] == expected[target])
-    path = selected / "selected" / target / ("codebase-memory-mcp.exe" if target.startswith("windows-") else "codebase-memory-mcp")
-    require(path.read_bytes() == candidate_data[target, expected[target]], f"wrong selected bytes for {target}")
-    require(row["selected_sha256"] == chosen["sha256"], f"selection hash wrong for {target}")
+EVIDENCE_SUFFIXES = ("sha256", "scan_path", "classification", "analysis_id", "virustotal_url")
+
+
+def build_containers(directory: pathlib.Path, rows: list[dict[str, str]]) -> dict[str, bytes]:
+    """All 14 canonical containers carrying exactly each target's selected
+    bytes; eligible MCPBs repeat the matching selected bytes."""
+    payload = {row["target"]: candidate_data[row["target"], row["selected_variant"]] for row in rows}
+    for name in ARCHIVES:
+        target = next(target for target in TARGETS if name.startswith(f"codebase-memory-mcp-{target}."))
+        destination = directory / target / ("mcpb" if name.endswith(".mcpb") else "archive") / name
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        binary_name = "codebase-memory-mcp.exe" if target.startswith("windows-") else "codebase-memory-mcp"
+        member = f"server/{binary_name}" if name.endswith(".mcpb") else binary_name
+        if name.endswith((".zip", ".mcpb")):
+            with zipfile.ZipFile(destination, "w") as handle:
+                info = zipfile.ZipInfo(member)
+                info.create_system = 3
+                permissions = 0o755 if not target.startswith("windows-") else 0o644
+                info.external_attr = (stat.S_IFREG | permissions) << 16
+                handle.writestr(info, payload[target])
+        else:
+            with tarfile.open(destination, "w:gz") as handle:
+                info = tarfile.TarInfo(member)
+                info.size = len(payload[target])
+                info.mode = 0o755
+                handle.addfile(info, io.BytesIO(payload[target]))
+    return payload
+
+
+# Exhaustive truth table, one selector run per round, each reconciled by the
+# verifier against its own 14 containers: the verifier re-derives the policy,
+# so it must agree with the selector on EVERY combination. Round 0 (every
+# family's first combination is all clean) is the selection the negative
+# checks below build on.
+for round_index in range(TRUTH_ROUNDS):
+    keys = round_keys(round_index)
+    round_classes: dict[tuple[str, str], str] = {}
+    for target, key in keys.items():
+        for variant, classification in zip(target_order(target), key):
+            round_classes[target, variant] = classification
+    results_file = fix / f"vt-results-{round_index}.tsv"
+    write_results(results_file, result_rows(round_classes, shuffle=True))
+    out = fix / ("selected" if round_index == 0 else f"selected-round-{round_index}")
+    result = run(select_tool, "--candidates", staged / "candidates.tsv",
+                 "--objects-dir", staged / "objects", "--out-dir", out,
+                 "--results", results_file)
+    require(result.returncode == 0,
+            f"valid truth-table round {round_index} rejected: {result.stdout}{result.stderr}")
+    smeta, round_rows = selection_rows(out)
+    require(smeta["marker"] == "# cbm-release-selection-v2", "selection marker changed")
+    require(smeta.get("policy") == "virustotal-v3", "scanned selection policy not recorded")
+    require(smeta.get("candidates") == str(CANDIDATE_COUNT), "selection candidate count not bound")
+    require([row["target"] for row in round_rows] == list(TARGETS), "selection order is not canonical")
+    for row in round_rows:
+        target = row["target"]
+        want_variant, want_decision = expected_choice(target, keys[target])
+        require(row["selected_variant"] == want_variant,
+                f"round {round_index}: truth-table decision wrong for {target} {keys[target]}")
+        require(row["decision"] == want_decision,
+                f"round {round_index}: decision reason wrong for {target}: {row['decision']!r}")
+        chosen = next(c for c in candidates if c["target"] == target and c["variant"] == want_variant)
+        path = out / "selected" / target / ("codebase-memory-mcp.exe" if target.startswith("windows-") else "codebase-memory-mcp")
+        require(path.read_bytes() == candidate_data[target, want_variant], f"wrong selected bytes for {target}")
+        require(row["selected_sha256"] == chosen["sha256"], f"selection hash wrong for {target}")
+        for variant in VARIANTS:
+            cells = [row[f"{variant.replace('-', '_')}_{suffix}"] for suffix in EVIDENCE_SUFFIXES]
+            if variant in target_variants(target):
+                require(all(cells), f"{target} {variant}: evidence cells missing")
+                require(cells[2] == round_classes[target, variant],
+                        f"{target} {variant}: classification not carried into the evidence")
+            else:
+                require(not any(cells), f"{target} has evidence for a form it does not have: {variant}")
+    round_archives = fix / ("containers" if round_index == 0 else f"containers-round-{round_index}")
+    round_payload = build_containers(round_archives, round_rows)
+    result = run(verify_tool, "--selection", out / "release-selection.tsv",
+                 "--archive-dir", round_archives)
+    require(result.returncode == 0,
+            f"round {round_index}: exact canonical containers rejected: {result.stdout}{result.stderr}")
+    if round_index == 0:
+        selected, selections, classes, first_keys = out, round_rows, round_classes, keys
+        archives, archive_for = round_archives, round_payload
 
 # Same logical results in canonical/reverse order produce identical evidence.
 ordered_results = fix / "ordered-results.tsv"
@@ -365,8 +524,10 @@ require(result.returncode == 0, f"default-stripped dry-run rejected: {result.std
 dmeta, drows = selection_rows(defaulted)
 require(dmeta.get("policy") == "unscanned-dry-run", "default policy is not visibly marked unscanned")
 require(all(row["selected_variant"] == "stripped" and
-            row["unstripped_classification"] == "unscanned-dry-run" and
-            row["stripped_classification"] == "unscanned-dry-run" for row in drows),
+            all(row[f"{variant.replace('-', '_')}_classification"] ==
+                ("unscanned-dry-run" if variant in target_variants(row["target"]) else "")
+                for variant in VARIANTS)
+            for row in drows),
         "default policy does not bind every target to visibly unscanned stripped bytes")
 
 
@@ -396,30 +557,34 @@ expect_select_failure("cross-target", lambda rows: (
 # Policy cbm-vt-candidate-selection-v2: the release's one "isolated" candidate,
 # in ANY position of its product's order, is never shipped; the first clean
 # form in the fixed order ships instead, and the evidence keeps the verdict.
-for position in ORDER:
-    iso_classes = {key: "clean" for key in candidate_data}
-    iso_classes["windows-amd64", position] = "isolated"
-    iso_results = fix / f"isolated-{position}.tsv"
-    write_results(iso_results, result_rows(iso_classes))
-    iso_out = fix / f"isolated-selected-{position}"
-    result = run(select_tool, "--candidates", staged / "candidates.tsv",
-                 "--objects-dir", staged / "objects", "--out-dir", iso_out,
-                 "--results", iso_results)
-    require(result.returncode == 0,
-            f"an isolated {position} candidate must not block selection: {result.stdout}{result.stderr}")
-    _, iso_rows = selection_rows(iso_out)
-    win = next(row for row in iso_rows if row["target"] == "windows-amd64")
-    want = next(variant for variant in ORDER if variant != position)
-    require(win["selected_variant"] == want,
-            f"isolated {position}: expected {want}, selected {win['selected_variant']}")
-    require(win[f"{position.replace('-', '_')}_classification"] == "isolated",
-            f"isolated {position}: the selection evidence must keep the isolated verdict")
-    if position == "stripped":
-        require(win["decision"] == "debug-stripped-clean-after-stripped:isolated-unstripped:clean",
-                f"isolated stripped: decision reason wrong: {win['decision']!r}")
-    else:
-        require(win["decision"] == "stripped-preferred",
-                f"isolated {position}: decision reason wrong: {win['decision']!r}")
+ISOLATED_STRIPPED_DECISION = {
+    "linux-amd64": "debug-stripped-clean-after-stripped:isolated-unstripped:clean",
+    "darwin-amd64": "locals-stripped-clean-after-stripped:isolated-debug-stripped:clean-unstripped:clean",
+    "windows-amd64": "debug-stripped-clean-after-stripped:isolated",
+}
+for iso_target, stripped_decision in ISOLATED_STRIPPED_DECISION.items():
+    for position in target_order(iso_target):
+        iso_classes = {key: "clean" for key in candidate_data}
+        iso_classes[iso_target, position] = "isolated"
+        iso_results = fix / f"isolated-{iso_target}-{position}.tsv"
+        write_results(iso_results, result_rows(iso_classes))
+        iso_out = fix / f"isolated-selected-{iso_target}-{position}"
+        result = run(select_tool, "--candidates", staged / "candidates.tsv",
+                     "--objects-dir", staged / "objects", "--out-dir", iso_out,
+                     "--results", iso_results)
+        label = f"isolated {iso_target} {position}"
+        require(result.returncode == 0,
+                f"{label} must not block selection: {result.stdout}{result.stderr}")
+        _, iso_rows = selection_rows(iso_out)
+        product = next(row for row in iso_rows if row["target"] == iso_target)
+        want = next(variant for variant in target_order(iso_target) if variant != position)
+        require(product["selected_variant"] == want,
+                f"{label}: expected {want}, selected {product['selected_variant']}")
+        require(product[f"{position.replace('-', '_')}_classification"] == "isolated",
+                f"{label}: the selection evidence must keep the isolated verdict")
+        want_decision = stripped_decision if position == "stripped" else "stripped-preferred"
+        require(product["decision"] == want_decision,
+                f"{label}: decision reason wrong: {product['decision']!r}")
 
 
 def expect_isolated_failure(label: str, updates: dict[tuple[str, str], str], mutate=lambda rows: None) -> None:
@@ -441,58 +606,35 @@ def isolated_row(rows: list[dict[str, object]]) -> dict[str, object]:
     return next(row for row in rows if row["policy_classification"] == "isolated")
 
 
-WIN_UNSTRIPPED = {("windows-amd64", "unstripped"): "isolated"}
+MAC_UNSTRIPPED = {("darwin-amd64", "unstripped"): "isolated"}
 expect_isolated_failure("sibling-microsoft-ml",
-                        {**WIN_UNSTRIPPED, ("windows-amd64", "stripped"): "microsoft-ml"})
+                        {**MAC_UNSTRIPPED, ("darwin-amd64", "locals-stripped"): "microsoft-ml"})
 expect_isolated_failure("two-isolated",
-                        {**WIN_UNSTRIPPED, ("linux-amd64", "unstripped"): "isolated"})
-expect_isolated_failure("other-engine", WIN_UNSTRIPPED, lambda rows: isolated_row(rows).update(
+                        {**MAC_UNSTRIPPED, ("linux-amd64", "unstripped"): "isolated"})
+expect_isolated_failure("other-engine", MAC_UNSTRIPPED, lambda rows: isolated_row(rows).update(
     isolated_evidence=str(isolated_row(rows)["isolated_evidence"]).replace("APEX|", "OtherAV|", 1)))
-expect_isolated_failure("other-definitions", WIN_UNSTRIPPED, lambda rows: isolated_row(rows).update(
+expect_isolated_failure("other-definitions", MAC_UNSTRIPPED, lambda rows: isolated_row(rows).update(
     isolated_evidence=str(isolated_row(rows)["isolated_evidence"]).replace("|20261204;", "|20261203;", 1)))
-expect_isolated_failure("missing-sibling", WIN_UNSTRIPPED, lambda rows: isolated_row(rows).update(
+expect_isolated_failure("missing-sibling", MAC_UNSTRIPPED, lambda rows: isolated_row(rows).update(
     isolated_evidence=str(isolated_row(rows)["isolated_evidence"]).rsplit(";", 1)[0]))
-expect_isolated_failure("sibling-detected", WIN_UNSTRIPPED, lambda rows: isolated_row(rows).update(
+# A sibling from another product: the evidence must name exactly this
+# product's other forms, no more.
+expect_isolated_failure("foreign-sibling", MAC_UNSTRIPPED, lambda rows: isolated_row(rows).update(
+    isolated_evidence=str(isolated_row(rows)["isolated_evidence"]) + ";" +
+    next(c["scan_path"] for c in candidates if c["target"] == "darwin-arm64") + "=undetected"))
+expect_isolated_failure("sibling-detected", MAC_UNSTRIPPED, lambda rows: isolated_row(rows).update(
     isolated_evidence=str(isolated_row(rows)["isolated_evidence"]).replace("=undetected", "=malicious", 1)))
 # Consistent in every other respect (the evidence names the same engine and
 # definitions), so only the "not Microsoft" rule can reject it.
-expect_isolated_failure("microsoft-engine", WIN_UNSTRIPPED, lambda rows: isolated_row(rows).update(
+expect_isolated_failure("microsoft-engine", MAC_UNSTRIPPED, lambda rows: isolated_row(rows).update(
     detections="Microsoft|malicious|Trojan:Win32/Emotet|1.1.1|20260813",
     isolated_evidence=str(isolated_row(rows)["isolated_evidence"]).replace(
         "APEX|6.849|20261204", "Microsoft|1.1.1|20260813", 1)))
-expect_isolated_failure("no-evidence", WIN_UNSTRIPPED, lambda rows: isolated_row(rows).update(
+expect_isolated_failure("no-evidence", MAC_UNSTRIPPED, lambda rows: isolated_row(rows).update(
     isolated_evidence=""))
 
-# Reconcile all 14 canonical containers, recursively, against the selected
-# eight hashes. Eligible MCPBs repeat exactly the matching selected bytes.
-archives = fix / "containers"
-archive_for: dict[str, bytes] = {}
-for row in selections:
-    target = row["target"]
-    archive_for[target] = candidate_data[target, row["selected_variant"]]
-for name in ARCHIVES:
-    target = next(target for target in TARGETS if name.startswith(f"codebase-memory-mcp-{target}."))
-    destination = archives / target / ("mcpb" if name.endswith(".mcpb") else "archive") / name
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    binary_name = "codebase-memory-mcp.exe" if target.startswith("windows-") else "codebase-memory-mcp"
-    member = f"server/{binary_name}" if name.endswith(".mcpb") else binary_name
-    if name.endswith((".zip", ".mcpb")):
-        with zipfile.ZipFile(destination, "w") as handle:
-            info = zipfile.ZipInfo(member)
-            info.create_system = 3
-            permissions = 0o755 if not target.startswith("windows-") else 0o644
-            info.external_attr = (stat.S_IFREG | permissions) << 16
-            handle.writestr(info, archive_for[target])
-    else:
-        with tarfile.open(destination, "w:gz") as handle:
-            info = tarfile.TarInfo(member)
-            info.size = len(archive_for[target])
-            info.mode = 0o755
-            handle.addfile(info, io.BytesIO(archive_for[target]))
-
-result = run(verify_tool, "--selection", selected / "release-selection.tsv",
-             "--archive-dir", archives)
-require(result.returncode == 0, f"exact canonical containers rejected: {result.stdout}{result.stderr}")
+# The 14 canonical containers of every truth-table round were reconciled by
+# the verifier above; round 0's (`archives`) are the base for the negatives.
 
 
 def expect_verify_failure(label: str, mutate) -> None:
@@ -508,36 +650,54 @@ expect_verify_failure("missing", lambda path: next(path.rglob("*.mcpb")).unlink(
 
 
 # The verifier re-derives the policy from the selection alone. These rewrite
-# the truth-table selection (whose containers are the ones built above) on its
-# all-clean target, so the ONLY thing that differs is the isolated verdicts:
-# one isolated non-shipped form is accepted (positive control), shipping an
-# isolated form or carrying two is rejected.
-ALL_CLEAN_TARGET = TARGETS[TRUTH_KEYS.index(("clean", "clean", "clean"))]
+# the round-0 truth-table selection (whose containers are the ones built
+# above) on an all-clean product, so the ONLY thing that differs is the
+# rewritten cells: one isolated non-shipped form is accepted (positive
+# controls), shipping an isolated form, carrying two, or evidence that does
+# not match the product's form set is rejected.
+CLEAN_PRODUCT = {"linux": "linux-amd64", "darwin": "darwin-amd64", "windows": "windows-amd64"}
+for clean_product in CLEAN_PRODUCT.values():
+    require(set(first_keys[clean_product]) == {"clean"},
+            f"round 0 must leave {clean_product} all clean for the verifier rewrites")
 
 
-def verify_rewritten(label: str, rewrite) -> subprocess.CompletedProcess:
+def verify_rewritten(label: str, target: str, rewrite) -> subprocess.CompletedProcess:
     source = selected / "release-selection.tsv"
     lines = source.read_text().splitlines(keepends=True)
     header_index = next(i for i, line in enumerate(lines) if line.startswith("target\t"))
     header = lines[header_index].rstrip("\n").split("\t")
     rows = [dict(zip(header, line.rstrip("\n").split("\t"))) for line in lines[header_index + 1:]]
-    rewrite(next(row for row in rows if row["target"] == ALL_CLEAN_TARGET))
+    rewrite(next(row for row in rows if row["target"] == target))
     rewritten = fix / f"selection-{label}.tsv"
     rewritten.write_text("".join(lines[:header_index + 1]) +
                          "".join("\t".join(row[field] for field in header) + "\n" for row in rows))
     return run(verify_tool, "--selection", rewritten, "--archive-dir", archives)
 
 
-result = verify_rewritten("one-isolated", lambda row: row.update(unstripped_classification="isolated"))
+result = verify_rewritten("one-isolated", CLEAN_PRODUCT["linux"],
+                          lambda row: row.update(unstripped_classification="isolated"))
 require(result.returncode == 0,
         f"one isolated non-shipped form must verify: {result.stdout}{result.stderr}")
-result = verify_rewritten("ships-isolated", lambda row: row.update(stripped_classification="isolated"))
+result = verify_rewritten("one-isolated-locals", CLEAN_PRODUCT["darwin"],
+                          lambda row: row.update(locals_stripped_classification="isolated"))
+require(result.returncode == 0,
+        f"an isolated macOS locals-stripped form must verify: {result.stdout}{result.stderr}")
+result = verify_rewritten("ships-isolated", CLEAN_PRODUCT["linux"],
+                          lambda row: row.update(stripped_classification="isolated"))
 require(result.returncode != 0 and "contradicts the policy truth table" in result.stderr,
         f"a selection shipping an isolated form must be rejected: {result.stdout}{result.stderr}")
-result = verify_rewritten("two-isolated", lambda row: row.update(
+result = verify_rewritten("two-isolated", CLEAN_PRODUCT["linux"], lambda row: row.update(
     unstripped_classification="isolated", debug_stripped_classification="isolated"))
 require(result.returncode != 0 and "more than one isolated candidate" in result.stderr,
         f"two isolated forms must be rejected: {result.stdout}{result.stderr}")
+result = verify_rewritten("windows-unstripped-evidence", CLEAN_PRODUCT["windows"],
+                          lambda row: row.update(unstripped_classification="clean"))
+require(result.returncode != 0 and "evidence for a form" in result.stderr,
+        f"evidence for a Windows unstripped form must be rejected: {result.stdout}{result.stderr}")
+result = verify_rewritten("darwin-without-locals", CLEAN_PRODUCT["darwin"], lambda row: row.update(
+    **{f"locals_stripped_{suffix}": "" for suffix in EVIDENCE_SUFFIXES}))
+require(result.returncode != 0,
+        f"a macOS selection without locals-stripped evidence must be rejected: {result.stdout}{result.stderr}")
 expect_verify_failure("surplus", lambda path: (path / "surplus.zip").write_bytes(b"not allowed"))
 
 

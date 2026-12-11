@@ -394,6 +394,11 @@ typedef struct CBMDefTypeFacts {
      * '+' when bases past the extractor's cap were not recorded; NULL = the
      * kinds are unknown. */
     const char *base_kinds;
+    /* PHP: each base_classes entry as the fully qualified name it denotes
+     * where the class is written (`\A\B\C`: the `use` aliases and the
+     * namespace applied, as for mixins), aligned with base_classes; NULL when
+     * the two lists do not line up. base_classes keeps the short name. */
+    const char **base_fqns;
     /* PHP: the traits the body uses, as written (they stay out of
      * base_classes, which makes INHERITS edges), one kind letter each ('t'),
      * and the rules those uses apply to their members (`insteadof` / `as`,
@@ -489,9 +494,12 @@ typedef struct {
                                      // module-level foo. Python, and Dart: there set at the end
                                      // of the walk when a local binding (a parameter, local,
                                      // loop, pattern or catch variable, local function) hides
-                                     // the name at the call. Read by the weak-local-binding
-                                     // guard (Python) and by the site hook's Dart answers
-                                     // (site_bind.c). Default false.
+                                     // the name at the call. JS/TS/TSX/ArkTS: a parameter, or a
+                                     // local whose initializer clearly makes a value (a call,
+                                     // `new`, a literal; never an alias such as `const h = g`),
+                                     // or an array-pattern element. Read by the weak-local-binding
+                                     // guard (Python, JS family) and by the site hook's Dart
+                                     // answers (site_bind.c). Default false.
     bool receiver_is_amd_dependency; // JS/TS member call x.foo() whose receiver root x is a
                                      // parameter the factory of an enclosing AMD
                                      // define([...], fn) / require([...], fn) binds to a
@@ -570,7 +578,24 @@ typedef struct {
     bool type_checking_only; // Python: inside a module-level `if TYPE_CHECKING:` block --
                              // binds the name for annotations, never at runtime (#1277)
     CBMImportKind kind;      // syntax-specific import kind, when needed for resolution
+    /* The shared cross-file layer's view of the row (site_bind.h), in this
+     * order so the three take 16 bytes (the struct grows from 40 to 56). */
+    /* OPEN: the names it does not bring (Scala `{A => _, _}`), hidden_count
+     * of them; NULL when none. */
+    const char **hidden;
+    int hidden_count;
+    /* What the row makes visible (CBM_VIS_*; 0: the language's default, as
+     * before). Scala: an OPEN row's module_path is the prefix whose members
+     * it brings, NAMED binds local_name to module_path. */
+    uint8_t vis;
 } CBMImport;
+
+/* CBMImport.vis */
+enum {
+    CBM_VIS_DEFAULT = 0,
+    CBM_VIS_OPEN = 1,  /* every member of module_path but `hidden` */
+    CBM_VIS_NAMED = 2, /* local_name is module_path */
+};
 
 /* True when an import binds its local name at runtime. A Python import under
  * `if TYPE_CHECKING:` exists for annotations only: a call through that name
@@ -864,9 +889,56 @@ typedef enum {
     CBM_SCOPE_QREF = 5,
     /* a parse the facts cannot trust: what is found past it is not proven */
     CBM_SCOPE_OPAQUE = 8,
+    /* the file's package is `name` (Scala: the chain of its leading clauses) */
+    CBM_SCOPE_PACKAGE = 9,
+    /* bytes [index, pos) are the body of the definition whose full name is
+     * `name` (Scala templates); flags OBJECT, PARENTS */
+    CBM_SCOPE_BODY = 10,
+    /* bytes [index, pos) bind `name` (NULL: any name) in a scope the shared
+     * layer does not read: a parameter, a local definition, a pattern, an
+     * import inside a body */
+    CBM_SCOPE_SHADOW = 11,
+    /* bytes [index, pos) are the type a `new` expression names (Scala): a call
+     * there constructs, so a type definition is its target */
+    CBM_SCOPE_NEW = 12,
+    /* a written parent of the template whose full name is `qual` (Scala:
+     * extends, with, a self type, the type of an anonymous `new T {..}`):
+     * `name` as written without type arguments, NULL when it is no plain type
+     * path (a refinement, a type parameter, a function type) or a body import
+     * before the template may bind it; `pos` is the template's start byte;
+     * flags OBJECT (the template is an object) and STATIC (it is a member of
+     * an object or of the package) */
+    CBM_SCOPE_PARENT = 13,
+    /* a member of the template whose full name is `qual` that no DEF or
+     * ASSIGN event carries (Scala: a class parameter, a case class's copy), or
+     * with `name` NULL: its members are not read whole (a pattern definition,
+     * an extension); flags as PARENT's */
+    CBM_SCOPE_MEMBER = 14,
+    /* the access of the definition whose full name is `qual`, at its DEF or
+     * ASSIGN event's position, when it is not public (Scala): `name` is the
+     * full name of the package or template inside which it is visible, NULL
+     * for a qualifier the facts cannot place; flags CBM_SCOPE_ACC_* */
+    CBM_SCOPE_ACCESS = 15,
 } CBMScopeEventKind;
 
+/* ACCESS flags (Scala); bit 5 stays CBM_SCOPE_CONDITIONAL's. */
 enum {
+    CBM_SCOPE_ACC_PRIVATE = 1u << 0,   /* private: not inherited */
+    CBM_SCOPE_ACC_PROTECTED = 1u << 1, /* protected: inherited */
+    CBM_SCOPE_ACC_THIS = 1u << 2,      /* [this]: the owner itself, not its companion */
+    CBM_SCOPE_ACC_QUALIFIED = 1u << 3, /* [X]: visible inside X, the template or package `name` */
+    CBM_SCOPE_ACC_PACKAGE = 1u << 4,   /* `name` is a package (else a template) */
+    CBM_SCOPE_ACC_OBJECT = 1u << 6,    /* the template `name` is an object */
+};
+
+enum {
+    /* DEF/ASSIGN: a member of a package or of an object, reachable by its
+     * full name (Scala); without it a member of a class or trait */
+    CBM_SCOPE_STATIC = 1u << 0,
+    /* DEF/BODY: the definition is an object (or a package object) */
+    CBM_SCOPE_OBJECT = 1u << 1,
+    /* BODY: the template names a supertype (members may be inherited) */
+    CBM_SCOPE_PARENTS = 1u << 2,
     CBM_SCOPE_REEXPORT = 1u << 4, /* INCLUDE: its names reach this file's includers */
     /* inside a parse error: may or may not hold where a later name is used */
     CBM_SCOPE_CONDITIONAL = 1u << 5,
@@ -874,6 +946,18 @@ enum {
      * type (Protobuf: a method of the enclosing service, a service of the
      * file): protoc resolves the reference to it and rejects the file */
     CBM_SCOPE_NOT_A_TYPE = 1u << 6,
+    /* DEF/ASSIGN: a class, trait, object or enum (Scala): what a parent may
+     * name */
+    CBM_SCOPE_TEMPLATE = 1u << 7,
+    /* INCLUDE of a symbol-import row (Scala; `name` is a named import's local
+     * name, NULL for a wildcard): which names it binds is not read (a given
+     * import) */
+    CBM_SCOPE_IMPORT_GIVEN = 1u << 0,
+    /* INCLUDE of a symbol-import row: a wildcard that hides some names */
+    CBM_SCOPE_IMPORT_HIDES = 1u << 1,
+    /* DEF/ASSIGN: a type (a type alias, a trait, a class without a case
+     * companion): no term, so no target of a call but a `new` one (Scala) */
+    CBM_SCOPE_TYPE = 1u << 3,
 };
 
 typedef struct {

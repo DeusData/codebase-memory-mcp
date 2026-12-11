@@ -5073,6 +5073,7 @@ static void extract_php_member_bases(CBMExtractCtx *ctx, CBMArena *a, TSNode nod
     php_names_at(ctx, node, &names);
     def->decl_namespace = cbm_arena_strdup(a, names.ns ? names.ns : "");
     char kinds[MAX_BASES + 2];
+    const char *fqns[MAX_BASES + 1];
     int nk = 0;
     bool truncated = false;
     uint32_t nc = ts_node_child_count(node);
@@ -5103,9 +5104,11 @@ static void extract_php_member_bases(CBMExtractCtx *ctx, CBMArena *a, TSNode nod
                 truncated = true;
                 continue;
             }
+            fqns[nk] = php_fq_class(a, &names, t);
             kinds[nk++] = ext ? 'e' : 'i';
         }
     }
+    int nfq = nk;
     if (truncated) {
         kinds[nk++] = '+';
     }
@@ -5114,11 +5117,17 @@ static void extract_php_member_bases(CBMExtractCtx *ctx, CBMArena *a, TSNode nod
     while (def->base_classes && def->base_classes[bases]) {
         bases++;
     }
-    /* Kinds only when they describe exactly the recorded bases. */
-    if (nk - (truncated ? 1 : 0) == bases && nk > 0) {
+    /* Kinds and full names only when they describe exactly the recorded bases. */
+    if (nfq == bases && nk > 0) {
         CBMDefTypeFacts *f = def_type_facts(a, def);
         if (f) {
             f->base_kinds = cbm_arena_strdup(a, kinds);
+            const char **fq = (const char **)cbm_arena_alloc(a, (size_t)(nfq + 1) * sizeof(*fq));
+            if (fq) {
+                memcpy(fq, fqns, (size_t)nfq * sizeof(*fq));
+                fq[nfq] = NULL;
+                f->base_fqns = fq;
+            }
         }
     }
 
@@ -8777,6 +8786,29 @@ static bool ruby_def_is_singleton(TSNode node) {
     return false;
 }
 
+/* The node a definition's line range ends on. Dart's grammar leaves
+ * `function_body` outside the signature: it follows the `function_signature`, or
+ * the `method_signature` wrapping it, with only comments in between. A bodiless
+ * signature, and every other language, ends where its own node does. */
+static TSNode def_end_node(CBMLanguage lang, TSNode def_node) {
+    if (lang != CBM_LANG_DART) {
+        return def_node;
+    }
+    TSNode sig = def_node;
+    TSNode parent = ts_node_parent(sig);
+    if (!ts_node_is_null(parent) && strcmp(ts_node_type(parent), "method_signature") == 0) {
+        sig = parent;
+    }
+    TSNode next = ts_node_next_named_sibling(sig);
+    while (!ts_node_is_null(next) && ts_node_is_extra(next)) {
+        next = ts_node_next_named_sibling(next);
+    }
+    if (!ts_node_is_null(next) && strcmp(ts_node_type(next), "function_body") == 0) {
+        return next;
+    }
+    return def_node;
+}
+
 static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {
     CBMArena *a = ctx->arena;
 
@@ -8909,7 +8941,7 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     def.start_line =
         ts_node_start_point(configured && ctx->language == CBM_LANG_C ? name_node : node).row +
         TS_LINE_OFFSET;
-    def.end_line = ts_node_end_point(node).row + TS_LINE_OFFSET;
+    def.end_line = ts_node_end_point(def_end_node(ctx->language, node)).row + TS_LINE_OFFSET;
     def.lines = (int)(def.end_line - def.start_line + TS_LINE_OFFSET);
     def.is_exported = def_is_exported(ctx, node, name);
     if (ctx->language == CBM_LANG_RUST &&
@@ -11542,7 +11574,7 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
     def.file_path = ctx->rel_path;
     def.parent_class = class_qn;
     def.start_line = ts_node_start_point(child).row + TS_LINE_OFFSET;
-    def.end_line = ts_node_end_point(child).row + TS_LINE_OFFSET;
+    def.end_line = ts_node_end_point(def_end_node(ctx->language, child)).row + TS_LINE_OFFSET;
     def.lines = (int)(def.end_line - def.start_line + TS_LINE_OFFSET);
     def.is_exported = def_is_exported(ctx, child, name);
     if (ctx->language == CBM_LANG_RUST &&
