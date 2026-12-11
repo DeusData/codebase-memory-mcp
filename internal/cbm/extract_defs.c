@@ -7010,6 +7010,8 @@ typedef struct {
     bool valid;
 } TDXRule;
 
+enum { TDX_DECLINABLE_PRESET = -2 };
+
 static int tdx_language(const char *name) {
     if (!name)
         return 0;
@@ -7047,6 +7049,11 @@ static bool tdx_issue(CBMFileResult *result, CBMTestExtractStatus status, int de
                       uint32_t line) {
     if (result->test_declarations_status == CBM_TEST_EXTRACT_OOM)
         return false;
+    if (declaration == TDX_DECLINABLE_PRESET) {
+        if (status != CBM_TEST_EXTRACT_OOM)
+            return false;
+        declaration = -1;
+    }
     bool earlier =
         result->test_declarations_status == CBM_TEST_EXTRACT_OK || status == CBM_TEST_EXTRACT_OOM ||
         line < result->test_declaration_line ||
@@ -7189,7 +7196,7 @@ static bool tdx_match(CBMExtractCtx *ctx, const char *text, size_t size, uint32_
             valid = false;
         }
         if (!matched)
-            *chosen = (TDXRule){CBM_TEST_ROLE_CASE, 0, -1, true};
+            *chosen = (TDXRule){CBM_TEST_ROLE_CASE, 0, TDX_DECLINABLE_PRESET, true};
         matched = true;
     }
     /* The enabled native GTest detector consumes its own argument tuple.
@@ -7387,8 +7394,17 @@ static bool tdx_argument(CBMExtractCtx *ctx, size_t at, int wanted, size_t *name
     if (!tdx_trivia(s, selected_end, &at) || at == selected_end)
         return tdx_issue(ctx->result, CBM_TEST_EXTRACT_MISSING_ARGUMENT, rule->declaration, line);
     if (s[at] == '"' && ctx->language == CBM_LANG_CPP) {
-        size_t open = at;
-        if (!tdx_literal(s, selected_end, &at) || at - open < 3)
+        size_t open = at, next = at;
+        while (next < selected_end && s[next] == '"') {
+            at = next;
+            if (!tdx_literal(s, selected_end, &at))
+                return tdx_issue(ctx->result, CBM_TEST_EXTRACT_UNSUPPORTED_ARGUMENT,
+                                 rule->declaration, line);
+            next = at;
+            if (!tdx_trivia(s, selected_end, &next))
+                break;
+        }
+        if (at - open < 3)
             return tdx_issue(ctx->result, CBM_TEST_EXTRACT_UNSUPPORTED_ARGUMENT, rule->declaration,
                              line);
         *name_at = open + 1;
@@ -7512,12 +7528,55 @@ static bool tdx_resolve(CBMExtractCtx *ctx, TSNode node, TSNode name_node, const
         tdx_issue(ctx->result, CBM_TEST_EXTRACT_UNSUPPORTED_FORM, rule->declaration, line);
         return true;
     }
-    *name = cbm_arena_sprintf(ctx->arena, "%s_%.*s", macro, (int)id_length, ctx->source + id_at);
-    if (!*name)
-        tdx_issue(ctx->result, CBM_TEST_EXTRACT_OOM, rule->declaration, line);
-    for (char *p = *name ? (char *)*name + strlen(macro) + 1 : NULL; p && *p; p++)
-        if (!tdx_ident((unsigned char)*p))
-            *p = '_';
+    size_t prefix = strlen(macro) + 1, tags_at = 0, tags_length = 0, tags_after = 0;
+    for (int parts = 1; parts <= 2; parts++) {
+        size_t spans[2][2] = {{id_at, id_length}, {tags_at, tags_length}};
+        char *encoded =
+            (char *)cbm_arena_alloc(ctx->arena, prefix + (id_length + tags_length) * 5 + 2);
+        if (!encoded) {
+            tdx_issue(ctx->result, CBM_TEST_EXTRACT_OOM, rule->declaration, line);
+            return true;
+        }
+        size_t written = (size_t)snprintf(encoded, prefix + 1, "%s_", macro);
+        for (int part = 0; part < parts; part++) {
+            size_t stop = spans[part][0] + spans[part][1];
+            if (part)
+                encoded[written++] = '_';
+            for (size_t i = spans[part][0]; i < stop; i++) {
+                unsigned char c = (unsigned char)ctx->source[i];
+                if (c == '"') {
+                    size_t next = i + 1;
+                    if (!tdx_trivia(ctx->source, stop, &next))
+                        break;
+                    i = next;
+                    continue;
+                }
+                if (tdx_ident(c))
+                    encoded[written++] = (char)c;
+                else if (c == ' ')
+                    encoded[written++] = '_';
+                else
+                    written += (size_t)snprintf(encoded + written, 6, "_x%02X_", c);
+                if (c == '\\' && i + 1 < stop)
+                    written += (size_t)snprintf(encoded + written, 6, "_x%02X_",
+                                                (unsigned char)ctx->source[++i]);
+            }
+        }
+        encoded[written] = '\0';
+        if (written == prefix) {
+            tdx_issue(ctx->result, CBM_TEST_EXTRACT_UNSUPPORTED_ARGUMENT, rule->declaration, line);
+            return true;
+        }
+        *name = encoded;
+        bool repeated = false;
+        for (int d = 0; d < ctx->result->defs.count && !repeated; d++)
+            repeated = ctx->result->defs.items[d].test_role != CBM_TEST_ROLE_NONE &&
+                       ctx->result->defs.items[d].name &&
+                       strcmp(ctx->result->defs.items[d].name, encoded) == 0;
+        if (parts == 2 || !repeated || rule->declaration != TDX_DECLINABLE_PRESET ||
+            !tdx_argument(ctx, end, 1, &tags_at, &tags_length, &tags_after, rule, line))
+            break;
+    }
     return true;
 }
 
@@ -7907,7 +7966,9 @@ void cbm_test_declarations_finish(CBMExtractCtx *ctx) {
                 found++;
         }
         if (found != 1)
-            tdx_issue(ctx->result, CBM_TEST_EXTRACT_AMBIGUOUS, match->declaration, match->line);
+            tdx_issue(ctx->result, CBM_TEST_EXTRACT_AMBIGUOUS,
+                      match->declaration == TDX_DECLINABLE_PRESET ? -1 : match->declaration,
+                      match->line);
     }
     if (ctx->test_definition_match_count &&
         ctx->result->test_declarations_status == CBM_TEST_EXTRACT_OK) {
@@ -8691,6 +8752,16 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     const char *configured_name = NULL;
     TDXRule configured_rule;
     bool configured = tdx_resolve(ctx, node, name_node, name, &configured_name, &configured_rule);
+    if (configured && !configured_name && configured_rule.declaration == TDX_DECLINABLE_PRESET &&
+        ctx->result->test_declarations_status != CBM_TEST_EXTRACT_OOM) {
+        configured = false;
+        name_node = cbm_resolve_func_name(node, ctx->language);
+        name = ts_node_is_null(name_node)
+                   ? NULL
+                   : cbm_func_name_node_text(a, name_node, ctx->source, ctx->language);
+        if (!name || !name[0])
+            return;
+    }
     if (configured) {
         if (!configured_name)
             return;
