@@ -130,6 +130,7 @@ static const char *const tf_client_home_overrides[] = {
     "VIBE_HOME",
     "GLAB_CONFIG_DIR",
     "KIMI_CODE_HOME",
+    "MINIMAX_DATA_DIR",
     "CBM_CONTINUE_CONFIG_PATH",
     "CBM_TRAE_CONFIG_PATH",
     "CBM_ROO_CONFIG_PATH",
