@@ -10525,6 +10525,98 @@ TEST(tool_trace_call_path_prefers_definition) {
     PASS();
 }
 
+TEST(tool_trace_call_path_resolves_partial_qualified_name) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "partial-qn-proj";
+    cbm_mcp_server_set_project(srv, proj);
+    cbm_store_upsert_project(st, proj, "/tmp/partial-qn-proj");
+    cbm_node_t run = {.project = proj,
+                      .label = "Method",
+                      .name = "run",
+                      .qualified_name = "partial-qn-proj.src.process.JobRunner.run",
+                      .file_path = "src/process.cpp",
+                      .start_line = 1,
+                      .end_line = 10};
+    cbm_node_t other = {.project = proj,
+                        .label = "Method",
+                        .name = "run",
+                        .qualified_name = "partial-qn-proj.src.other.Other.run",
+                        .file_path = "src/other.cpp",
+                        .start_line = 1,
+                        .end_line = 5};
+    cbm_node_t spawn = {.project = proj,
+                        .label = "Function",
+                        .name = "spawn_child",
+                        .qualified_name = "partial-qn-proj.src.process.spawn_child",
+                        .file_path = "src/process.cpp",
+                        .start_line = 20,
+                        .end_line = 30};
+    int64_t id_run = cbm_store_upsert_node(st, &run);
+    ASSERT_GT(cbm_store_upsert_node(st, &other), 0);
+    int64_t id_spawn = cbm_store_upsert_node(st, &spawn);
+    ASSERT_GT(id_run, 0);
+    ASSERT_GT(id_spawn, 0);
+    cbm_edge_t e = {.project = proj, .source_id = id_run, .target_id = id_spawn, .type = "CALLS"};
+    cbm_store_insert_edge(st, &e);
+    char *resp = cbm_mcp_handle_tool(
+        srv, "trace_call_path",
+        "{\"function_name\":\"JobRunner.run\",\"project\":\"partial-qn-proj\",\"direction\":\"outbound\"}");
+    char *inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "spawn_child"));
+    free(inner);
+    free(resp);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+TEST(tool_trace_call_path_resolves_cpp_scoped_name) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "scoped-name-proj";
+    cbm_mcp_server_set_project(srv, proj);
+    cbm_store_upsert_project(st, proj, "/tmp/scoped-name-proj");
+    cbm_node_t run = {.project = proj,
+                      .label = "Method",
+                      .name = "run",
+                      .qualified_name = "scoped-name-proj.src.process.JobRunner.run",
+                      .file_path = "src/process.cpp",
+                      .start_line = 1,
+                      .end_line = 10};
+    cbm_node_t other = {.project = proj,
+                        .label = "Method",
+                        .name = "run",
+                        .qualified_name = "scoped-name-proj.src.other.Other.run",
+                        .file_path = "src/other.cpp",
+                        .start_line = 1,
+                        .end_line = 5};
+    cbm_node_t spawn = {.project = proj,
+                        .label = "Function",
+                        .name = "spawn_child",
+                        .qualified_name = "scoped-name-proj.src.process.spawn_child",
+                        .file_path = "src/process.cpp",
+                        .start_line = 20,
+                        .end_line = 30};
+    int64_t id_run = cbm_store_upsert_node(st, &run);
+    ASSERT_GT(cbm_store_upsert_node(st, &other), 0);
+    int64_t id_spawn = cbm_store_upsert_node(st, &spawn);
+    ASSERT_GT(id_run, 0);
+    ASSERT_GT(id_spawn, 0);
+    cbm_edge_t e = {.project = proj, .source_id = id_run, .target_id = id_spawn, .type = "CALLS"};
+    cbm_store_insert_edge(st, &e);
+    char *resp = cbm_mcp_handle_tool(
+        srv, "trace_call_path",
+        "{\"function_name\":\"JobRunner::run\",\"project\":\"scoped-name-proj\",\"direction\":\"outbound\"}");
+    char *inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "spawn_child"));
+    free(inner);
+    free(resp);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 TEST(tool_get_code_snippet_path_input_points_to_file_outline) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     cbm_store_t *st = cbm_mcp_server_store(srv);
@@ -29397,6 +29489,8 @@ SUITE(mcp) {
     RUN_TEST(store_bfs_edge_data_is_skippable_and_bounded);
     RUN_TEST(tool_trace_call_path_prefers_definition);
     RUN_TEST(tool_trace_call_path_qn_fallback_frees_name_miss);
+    RUN_TEST(tool_trace_call_path_resolves_partial_qualified_name);
+    RUN_TEST(tool_trace_call_path_resolves_cpp_scoped_name);
     RUN_TEST(tool_get_code_snippet_path_input_points_to_file_outline);
     RUN_TEST(trace_evidence_strategy_class_vocabulary_is_closed);
     RUN_TEST(tool_trace_path_evidence_is_opt_in_and_class_mapped);

@@ -11174,6 +11174,16 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         nodes = NULL;
         cbm_store_find_nodes_by_qn_base(store, project, func_name, false, &nodes, &node_count);
     }
+    if (node_count == 0) {
+        cbm_store_free_nodes(nodes, 0);
+        nodes = NULL;
+        cbm_store_find_nodes_by_qn_suffix(store, project, func_name, &nodes, &node_count);
+    }
+    if (node_count == 0) {
+        cbm_store_free_nodes(nodes, 0);
+        nodes = NULL;
+        cbm_store_find_nodes_by_qn_base(store, project, func_name, true, &nodes, &node_count);
+    }
 
     if (node_count == 0) {
         yyjson_mut_doc *error_doc = yyjson_mut_doc_new(NULL);
