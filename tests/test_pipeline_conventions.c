@@ -36,6 +36,40 @@ static const char pc_bad_source[] =
     "void sink(void) {}\nvoid preserved(void) { sink(); }\nCHECK() { sink(); }\n";
 static const char pc_cpp_source[] =
     "#include \"engine.h\"\nCHECK(alpha) { Engine engine; engine.work(); }\n";
+static const char pc_catch2_config[] =
+    "{\"test_impact\":{\"version\":1,\"tests\":{\"presets\":{\"catch2\":true}}}}";
+static const char pc_catch2_header[] =
+    "namespace proj {\n"
+    "struct Engine { void run(int value) { (void)value; } void run(double value) { (void)value; } };\n"
+    "}\n"
+    "using namespace proj;\n";
+static const char pc_catch2_motor[] = "struct Motor { void run(double value) { (void)value; } };\n";
+static const char pc_catch2_source[] =
+    "#include \"engine.h\"\n"
+    "namespace proj {\n"
+    "template <class T> T &&move(T &value) { return static_cast<T &&>(value); }\n"
+    "int pick(int value) { return value; }\n"
+    "double pick(double value) { return value; }\n"
+    "}\n"
+    "namespace fmt {\n"
+    "int printf(const char *format, int value) { return value; }\n"
+    "}\n"
+    "void plain_body() {\n"
+    "    int a = 1;\n"
+    "    int b = std::move(a);\n"
+    "    printf(\"%d\", b);\n"
+    "    pick(2.5);\n"
+    "    Engine engine;\n"
+    "    engine.run(2.5);\n"
+    "}\n"
+    "TEST_CASE(\"resolves like a function\", \"[calls]\") {\n"
+    "    int a = 1;\n"
+    "    int b = std::move(a);\n"
+    "    printf(\"%d\", b);\n"
+    "    pick(2.5);\n"
+    "    Engine engine;\n"
+    "    engine.run(2.5);\n"
+    "}\n";
 static int pc_init_status;
 
 typedef struct { char home[1024], repo[1024], db[1024], config[1024], saved[1024]; } pc_fixture_t;
@@ -288,6 +322,37 @@ TEST(pipeline_conventions_serial_roles_qns_and_calls) {
 }
 TEST(pipeline_conventions_parallel_roles_qns_and_calls) {
     ASSERT_EQ(pc_init_status, 0); return pc_configured_case(true);
+}
+TEST(pipeline_conventions_catch2_body_calls_resolve_like_function_body_calls) {
+    ASSERT_EQ(pc_init_status, 0);
+    for (int parallel = 0; parallel < 2; parallel++) {
+        pc_env_t env; pc_fixture_t f = {0};
+        bool setup = pc_env_begin(&env, parallel) && pc_fixture_open(&f, parallel) &&
+            pc_write(f.config, pc_catch2_config) && pc_source_write(&f, "engine.h", pc_catch2_header) &&
+            pc_source_write(&f, "motor.h", pc_catch2_motor) && pc_source_write(&f, "calls_test.cpp", pc_catch2_source);
+        int rc = setup ? pc_run(&f, CBM_MODE_FULL, false, 0, NULL, NULL, NULL) : -999;
+        cbm_store_t *s = rc == 0 ? cbm_store_open_path_query(f.db) : NULL;
+        cbm_node_t plain = {0}, body = {0}, move = {0}, print = {0}, pick = {0}, run = {0};
+        bool found = s &&
+            pc_node(s, PC_PROJECT ".calls_test.plain_body", "plain_body", "calls_test.cpp", NULL, &plain) &&
+            pc_node(s, PC_PROJECT ".calls_test.TEST_CASE_resolves_like_a_function",
+                    "TEST_CASE_resolves_like_a_function", "calls_test.cpp", "case", &body) &&
+            pc_node(s, PC_PROJECT ".calls_test.proj.move", "move", "calls_test.cpp", NULL, &move) &&
+            pc_node(s, PC_PROJECT ".calls_test.fmt.printf", "printf", "calls_test.cpp", NULL, &print) &&
+            pc_node(s, PC_PROJECT ".calls_test.proj.pick", "pick", "calls_test.cpp", NULL, &pick) &&
+            pc_node(s, PC_PROJECT ".engine.proj.Engine.run", "run", "engine.h", NULL, &run);
+        bool like_plain = found && pc_call(s, body.id, move.id) == pc_call(s, plain.id, move.id) &&
+            pc_call(s, body.id, print.id) == pc_call(s, plain.id, print.id) &&
+            pc_call(s, body.id, pick.id) == pc_call(s, plain.id, pick.id) &&
+            pc_call(s, body.id, run.id) && pc_call(s, plain.id, run.id);
+        cbm_node_free_fields(&plain); cbm_node_free_fields(&body); cbm_node_free_fields(&move);
+        cbm_node_free_fields(&print); cbm_node_free_fields(&pick); cbm_node_free_fields(&run);
+        if (s) cbm_store_close(s);
+        bool cleanup = pc_close(&f, &env);
+        ASSERT_TRUE(setup); ASSERT_TRUE(cleanup); ASSERT_EQ(rc, 0); ASSERT_TRUE(found);
+        ASSERT_TRUE(like_plain);
+    }
+    PASS();
 }
 TEST(pipeline_conventions_config_only_change_rebuilds_same_source) {
     ASSERT_EQ(pc_init_status, 0);
@@ -622,6 +687,7 @@ SUITE(pipeline_conventions) {
     pc_init_status = cbm_init();
     RUN_TEST(pipeline_conventions_serial_roles_qns_and_calls);
     RUN_TEST(pipeline_conventions_parallel_roles_qns_and_calls);
+    RUN_TEST(pipeline_conventions_catch2_body_calls_resolve_like_function_body_calls);
     RUN_TEST(pipeline_conventions_config_only_change_rebuilds_same_source);
     RUN_TEST(pipeline_conventions_absent_and_default_omit_role_properties);
     RUN_TEST(pipeline_conventions_typed_failure_full_degrades_the_file);
