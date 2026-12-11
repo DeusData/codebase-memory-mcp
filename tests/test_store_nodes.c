@@ -46,6 +46,7 @@ TEST(sql_label_allowlists_match_cbm_label_is_type_like) {
         snprintf(quoted, sizeof(quoted), "'%s'", type_like[i]);
         ASSERT_NOT_NULL(strstr(CBM_SQL_TYPE_LIKE_LABELS, quoted));
         ASSERT_NOT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, quoted));
+        ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, quoted));
     }
     /* And nothing the predicate rejects may be smuggled into the type-like
      * fragment — otherwise the SQL would widen past the C contract. */
@@ -56,10 +57,17 @@ TEST(sql_label_allowlists_match_cbm_label_is_type_like) {
         char quoted[64];
         snprintf(quoted, sizeof(quoted), "'%s'", not_type_like[i]);
         ASSERT_NULL(strstr(CBM_SQL_TYPE_LIKE_LABELS, quoted));
+        if (strcmp(not_type_like[i], "Function") != 0 && strcmp(not_type_like[i], "Method") != 0) {
+            ASSERT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, quoted));
+        }
     }
     /* The callable fragment carries exactly Function and Method on top. */
     ASSERT_NOT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, "'Function'"));
     ASSERT_NOT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, "'Method'"));
+    ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, "'Function'"));
+    ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, "'Method'"));
+    ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, "'Route'"));
+    ASSERT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, "'Route'"));
     PASS();
 }
 
@@ -79,6 +87,7 @@ TEST(sql_relation_labels_match_cbm_label_is_relation) {
         /* Relations must NOT ride in the callable/type fragments — the arch
          * queries opt in explicitly by appending CBM_SQL_RELATION_LABELS. */
         ASSERT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, quoted));
+        ASSERT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, quoted));
     }
     /* cbm_label_is_registry_symbol covers exactly the seeded families. */
     ASSERT_TRUE(cbm_label_is_registry_symbol("Function"));

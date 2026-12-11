@@ -252,6 +252,11 @@ typedef struct {
     const char **exclude_labels; /* NULL-terminated array, or NULL */
     const char *kind;            /* a Resource's kind property ("Deployment"), NULL = any */
     const char *namespace_name;  /* the namespace of a Resource's obj_key, NULL = any */
+    /* Opt-in ordering for callers that show only a handful of rows (#3062):
+     * rank callables and type-like definitions first, routes second, and
+     * other labels last. Use (name, id) within each tier, even without other
+     * filters. Off by default, so existing callers retain plain name order. */
+    bool prefer_definitions;
 } cbm_search_params_t;
 
 typedef struct {

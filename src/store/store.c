@@ -7563,12 +7563,6 @@ static int search_name_ranges(const cbm_search_params_t *p, search_name_ranges_t
     return variants;
 }
 
-/* Main and count SQL over the name ranges: one UNION ALL arm per range, each
- * the plain WHERE plus its range, so every arm seeks idx_nodes_name. The arms
- * are disjoint and each yields (name, id) order, so ORDER BY 4, 1 (n.name,
- * n.id) merges them without a sort and the per-row degree subqueries run only
- * for rows the page emits; the count sums the per-range counts. On false
- * (allocation, bind slots) nothing is bound and the plain query runs. */
 /* Append to buf[0..cap) at *len; false (nothing written past cap) when it
  * does not fit. */
 static bool search_sql_append(char *buf, size_t cap, size_t *len, const char *fmt, ...) {
@@ -7586,13 +7580,17 @@ static bool search_sql_append(char *buf, size_t cap, size_t *len, const char *fm
     return true;
 }
 
+/* The disjoint ranges retain the full regex WHERE and sum counts per range.
+ * The plain page merges by (name, id); the ranked page orders only ids by
+ * (tier, name, id). On failure no extra bindings are retained. */
 static bool search_build_ranged_sql(const char *select_cols, const char *where,
                                     const search_name_ranges_t *r, int limit, int offset,
                                     search_bind_t *binds, int *bind_idx, char **out_sql,
-                                    char **out_count_sql) {
+                                    char **out_count_sql, bool rank_ids) {
     if (*bind_idx + (r->count * ST_COL_2) > ST_SEARCH_MAX_BINDS) {
         return false;
     }
+    const char *from_nodes = rank_ids ? "nodes n INDEXED BY idx_nodes_name" : "nodes n";
     size_t cap = (strlen(select_cols) + strlen(where) + ST_NAME_RANGE_ARM_SQL) * (size_t)r->count +
                  ST_NAME_RANGE_ARM_SQL;
     char *sql = cbm_alloc(CBM_MEM_CLASS_STORE, cap);
@@ -7605,15 +7603,16 @@ static bool search_build_ranged_sql(const char *select_cols, const char *where,
         int lo = *bind_idx + SKIP_ONE;
         where_bind_text(binds, bind_idx, r->lo[i]);
         where_bind_text(binds, bind_idx, r->hi[i]);
-        ok = search_sql_append(sql, cap, &sl,
-                               "%s%s FROM nodes n WHERE (%s) AND n.name >= ?%d AND n.name < ?%d",
-                               i > 0 ? " UNION ALL " : "", select_cols, where, lo, lo + SKIP_ONE) &&
+        ok = search_sql_append(
+                 sql, cap, &sl, "%s%s FROM %s WHERE (%s) AND n.name >= ?%d AND n.name < ?%d",
+                 i > 0 ? " UNION ALL " : "", select_cols, from_nodes, where, lo, lo + SKIP_ONE) &&
              search_sql_append(cnt, cap, &cl,
-                               "%s(SELECT COUNT(*) FROM nodes n WHERE (%s) AND n.name >= ?%d AND "
+                               "%s(SELECT COUNT(*) FROM %s WHERE (%s) AND n.name >= ?%d AND "
                                "n.name < ?%d)",
-                               i > 0 ? " + " : "", where, lo, lo + SKIP_ONE);
+                               i > 0 ? " + " : "", from_nodes, where, lo, lo + SKIP_ONE);
     }
-    ok = ok && search_sql_append(sql, cap, &sl, " ORDER BY 4, 1 LIMIT %d OFFSET %d", limit, offset);
+    ok = ok && search_sql_append(sql, cap, &sl, " ORDER BY %s LIMIT %d OFFSET %d",
+                                 rank_ids ? "3, 2, 1" : "4, 1", limit, offset);
     if (!ok) {
         /* Nothing is bound: the caller runs the plain query. */
         *bind_idx = first_bind;
@@ -7623,6 +7622,95 @@ static bool search_build_ranged_sql(const char *select_cols, const char *where,
     }
     *out_sql = sql;
     *out_count_sql = cnt;
+    return true;
+}
+
+enum { ST_TIER_PAGE_MIN_MULTIPLE = 3, ST_RANK_PREFIX_MAX_LIMIT = 16 };
+
+/* Keep this order identical in the prefix, inline, and name-range paths.
+ * A slash-prefixed route must not crowd callable and type-like definitions
+ * out of the editor hook's five-row page. */
+#define ST_SEARCH_TIER_SQL(label)                                                     \
+    "CASE WHEN " label " IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS ") THEN 0 WHEN " label \
+    " = 'Route' THEN 1 ELSE 2 END"
+
+typedef struct {
+    int64_t ids[ST_RANK_PREFIX_MAX_LIMIT];
+    int count;
+    int total;
+    bool complete;
+} search_rank_prefix_t;
+
+/* The hook's unanchored, project/name-only search has no table predicates.
+ * Keep its count index-only, and leave other filters/patterns on their existing
+ * paths (which may use a different index). */
+static bool search_rank_prefix_eligible(const cbm_search_params_t *p, int limit, int offset) {
+    return limit <= ST_RANK_PREFIX_MAX_LIMIT && offset <= 0 && p->project && p->project[0] &&
+           p->name_pattern && strncmp(p->name_pattern, ".*", 2) == 0 &&
+           (!p->label || !p->label[0]) && !p->qn_pattern && !p->file_pattern && !p->relationship &&
+           !p->exclude_entry_points && !p->exclude_labels && (!p->kind || !p->kind[0]) &&
+           (!p->namespace_name || !p->namespace_name[0]);
+}
+
+/* Count the exact match set and rank a small prefix in a single read snapshot.
+ * The prefix seeks in (name,id) order. If it fills, count only the suffix:
+ * names greater than its last name, plus greater ids with that same name.
+ * Separate predicates let both counts seek the covering project/name index.
+ * The prefix is sufficient if it contains all matches or fills the page with
+ * definitions; otherwise the caller still uses the full ranked page query.
+ * No definitions beyond the prefix can precede its definitions. */
+static bool search_rank_prefix(cbm_store_t *s, const char *where, const search_bind_t *binds,
+                               int bind_idx, int limit, search_rank_prefix_t *out) {
+    int sample = ST_TIER_PAGE_MIN_MULTIPLE * limit;
+    char sql[CBM_SZ_4K];
+    int written = snprintf(
+        sql, sizeof(sql),
+        "WITH prefix AS MATERIALIZED ("
+        "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+        " ORDER BY n.name,n.id LIMIT %d),"
+        " prefix_stats AS MATERIALIZED (SELECT COUNT(*) AS n FROM prefix),"
+        " last AS MATERIALIZED (SELECT name,id FROM prefix ORDER BY name DESC,id DESC LIMIT 1),"
+        " tail AS MATERIALIZED (SELECT CASE WHEN (SELECT n FROM prefix_stats) = %d THEN"
+        " (SELECT COUNT(*) FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+        " AND n.name > (SELECT name FROM last)) +"
+        " (SELECT COUNT(*) FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+        " AND n.name = (SELECT name FROM last) AND n.id > (SELECT id FROM last))"
+        " ELSE 0 END AS n),"
+        " top_ids AS MATERIALIZED (SELECT p.id,p.name," ST_SEARCH_TIER_SQL(
+            "n.label") " AS tier FROM prefix p JOIN nodes n ON p.id=n.id"
+                       " ORDER BY tier,p.name,p.id LIMIT %d)"
+                       " SELECT prefix_stats.n+tail.n,top_ids.id,top_ids.tier FROM prefix_stats"
+                       " CROSS JOIN tail LEFT JOIN top_ids ON 1 ORDER BY "
+                       "top_ids.tier,top_ids.name,top_ids.id",
+        where, sample, sample, where, where, limit);
+    if (written <= 0 || (size_t)written >= sizeof(sql)) {
+        return false;
+    }
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return false; /* including a missing idx_nodes_name: use the ordinary queries */
+    }
+    for (int i = 0; i < bind_idx; i++) {
+        bind_text(stmt, i + SKIP_ONE, binds[i].text);
+    }
+    int rc;
+    int total = CBM_NOT_FOUND;
+    int count = 0;
+    int last_tier = 1;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        total = sqlite3_column_int(stmt, 0);
+        if (sqlite3_column_type(stmt, SKIP_ONE) != SQLITE_NULL && count < limit) {
+            out->ids[count++] = sqlite3_column_int64(stmt, SKIP_ONE);
+            last_tier = sqlite3_column_int(stmt, ST_COL_2);
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE || total < 0) {
+        return false;
+    }
+    out->total = total;
+    out->count = count;
+    out->complete = total <= sample || (count == limit && last_tier == 0);
     return true;
 }
 
@@ -7688,44 +7776,245 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
     int offset = params->offset;
     const char *name_col = has_degree_filter ? "name" : "n.name";
     const char *id_col = has_degree_filter ? "id" : "n.id";
-    char order_limit[CBM_SZ_128];
-    /* (name, id) is a unique total order — names are non-unique, and without
-     * the tie-break offset pages are not contractually stable across calls. */
-    snprintf(order_limit, sizeof(order_limit), " ORDER BY %s, %s LIMIT %d OFFSET %d", name_col,
-             id_col, limit, offset);
-    strncat(sql, order_limit, sizeof(sql) - strlen(sql) - 1);
+    const char *tier_sql =
+        has_degree_filter ? ST_SEARCH_TIER_SQL("label") : ST_SEARCH_TIER_SQL("n.label");
+    char page_sql[CBM_SZ_4K];
+    bool prefer_rows = false;
+    if (params->prefer_definitions && !has_degree_filter && nparams > 0) {
+        /* #3062: a caller that shows only a handful of rows (the editor hook
+         * shows five) must not fill them with the alphabetically first
+         * Variable/Module/Section rows a broad pattern matches. The tier is a
+         * primary sort key ahead of (name, id): callables and types first,
+         * routes second, and the remaining labels last. Stable name order
+         * inside each tier keeps pages reproducible.
+         *
+         * One scan ranks only ids/labels/names; the page rows (and their degree
+         * subqueries) are then fetched by primary key, so ranking costs one scan
+         * of the match set while the page pays only for its own rows. The buffer
+         * covers the 2 KB WHERE plus the ORDER BY, so the ranked SQL always
+         * fits; the degree-filtered shape below stays on the inline order. */
+        int written = snprintf(page_sql, sizeof(page_sql),
+                               "SELECT n.id FROM nodes n WHERE %s"
+                               " ORDER BY %s, n.name, n.id LIMIT %d OFFSET %d",
+                               where, tier_sql, limit, offset);
+        prefer_rows = written > 0 && (size_t)written < sizeof(page_sql);
+    }
+    if (!prefer_rows) {
+        char order_limit[CBM_SZ_512];
+        if (params->prefer_definitions) {
+            /* Degree-filtered calls (the query is already wrapped) rank
+             * inline: the outer query built above is reused, only ORDER BY is
+             * appended. */
+            snprintf(order_limit, sizeof(order_limit), " ORDER BY %s, %s, %s LIMIT %d OFFSET %d",
+                     tier_sql, name_col, id_col, limit, offset);
+        } else {
+            /* (name, id) is a unique total order — names are non-unique, and
+             * without the tie-break offset pages are not contractually stable
+             * across calls. */
+            snprintf(order_limit, sizeof(order_limit), " ORDER BY %s, %s LIMIT %d OFFSET %d",
+                     name_col, id_col, limit, offset);
+        }
+        strncat(sql, order_limit, sizeof(sql) - strlen(sql) - 1);
+    }
 
-    /* Anchored name pattern: the same rows through idx_nodes_name seeks. */
+    /* Anchored name patterns restrict both the count and the page to disjoint
+     * name ranges. The ranked variant sorts only the matching range rows and
+     * still defers edge-degree work until the final page is known. */
     search_name_ranges_t name_ranges;
     char *ranged_sql = NULL;
     char *ranged_count_sql = NULL;
-    if (nparams > 0 && search_name_ranges(params, &name_ranges) > 0) {
-        (void)search_build_ranged_sql(select_cols, where, &name_ranges, limit, offset, binds,
-                                      &bind_idx, &ranged_sql, &ranged_count_sql);
+    const int plain_bind_idx = bind_idx;
+    const char *ranked_id_cols = "SELECT n.id, n.name, " ST_SEARCH_TIER_SQL("n.label") " AS tier";
+    if ((!params->prefer_definitions || prefer_rows) && nparams > 0 &&
+        search_name_ranges(params, &name_ranges) > 0) {
+        (void)search_build_ranged_sql(prefer_rows ? ranked_id_cols : select_cols, where,
+                                      &name_ranges, limit, offset, binds, &bind_idx, &ranged_sql,
+                                      &ranged_count_sql, prefer_rows);
     }
-    const char *main_sql = ranged_sql ? ranged_sql : sql;
-    const char *total_sql = ranged_count_sql ? ranged_count_sql : count_sql;
 
-    /* Execute count query */
-    sqlite3_stmt *cnt_stmt = NULL;
-    int rc = sqlite3_prepare_v2(s->db, total_sql, CBM_NOT_FOUND, &cnt_stmt, NULL);
-    cbm_free(CBM_MEM_CLASS_STORE, ranged_count_sql); /* prepare_v2 copies the text */
-    if (rc == SQLITE_OK) {
+    search_rank_prefix_t prefix = {0};
+    bool have_prefix = prefer_rows && !ranged_sql &&
+                       search_rank_prefix_eligible(params, limit, offset) &&
+                       search_rank_prefix(s, where, binds, bind_idx, limit, &prefix);
+    int rc = SQLITE_OK;
+    bool range_fallback = false;
+    if (have_prefix) {
+        out->total = prefix.total;
+    } else {
+        const char *total_sql = ranged_count_sql ? ranged_count_sql : count_sql;
+        /* Execute count query */
+        sqlite3_stmt *cnt_stmt = NULL;
+        rc = sqlite3_prepare_v2(s->db, total_sql, CBM_NOT_FOUND, &cnt_stmt, NULL);
+        /* INDEXED BY is optional for correctness (e.g. bulk writes drop indexes).
+         * If the ranked range cannot be prepared, use the unhinted count and page
+         * and discard the extra range bindings. */
+        range_fallback = prefer_rows && ranged_sql && rc != SQLITE_OK;
+        if (range_fallback) {
+            cbm_free(CBM_MEM_CLASS_STORE, ranged_sql);
+            ranged_sql = NULL;
+            bind_idx = plain_bind_idx;
+            rc = sqlite3_prepare_v2(s->db, count_sql, CBM_NOT_FOUND, &cnt_stmt, NULL);
+        }
+        if (rc == SQLITE_OK) {
+            for (int i = 0; i < bind_idx; i++) {
+                bind_text(cnt_stmt, i + SKIP_ONE, binds[i].text);
+            }
+            if (sqlite3_step(cnt_stmt) == SQLITE_ROW) {
+                out->total = sqlite3_column_int(cnt_stmt, 0);
+            }
+            sqlite3_finalize(cnt_stmt);
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, ranged_count_sql);
+
+    /* One results buffer serves both page shapes: the generic query grows it
+     * row by row, the ranked page sizes it once for the page. */
+    int cap = ST_INIT_CAP_16;
+    int n = 0;
+    cbm_search_result_t *results = malloc(cap * sizeof(cbm_search_result_t));
+
+    /* Fetch only the ranked page rows by primary key so off-page rows do not
+     * pay for the degree subqueries in select_cols. */
+    if (prefer_rows) {
+        /* The hook requests the first page. Fill it by tier in (name, id)
+         * order; LIMIT 0 skips lower tiers when the page is already full.
+         * Use the label index to seek the middle tier without a full scan for
+         * projects with few or no routes. The exact, unranked total is known.
+         * For sparse matches and nonzero offsets use the generic pagination. */
+        bool prefix_complete = have_prefix && prefix.complete;
+        sqlite3_stmt *ids_stmt = NULL;
+        if (!prefix_complete) {
+            char first_page_sql[CBM_SZ_8K];
+            const char *ids_sql = ranged_sql ? ranged_sql : page_sql;
+            if (!ranged_sql && !range_fallback && params->project && params->project[0] &&
+                offset <= 0 && out->total / limit >= ST_TIER_PAGE_MIN_MULTIPLE) {
+                int written = snprintf(
+                    first_page_sql, sizeof(first_page_sql),
+                    "WITH preferred AS MATERIALIZED ("
+                    "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+                    " AND n.label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS
+                    ") ORDER BY n.name,n.id LIMIT %d),"
+                    " routes AS MATERIALIZED ("
+                    "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_label WHERE (%s)"
+                    " AND n.label = 'Route' ORDER BY n.name,n.id"
+                    " LIMIT (%d - (SELECT COUNT(*) FROM preferred))),"
+                    " remaining AS ("
+                    "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+                    " AND n.label NOT IN (" CBM_SQL_DEFINITION_LABELS ") ORDER BY n.name,n.id"
+                    " LIMIT (%d - (SELECT COUNT(*) FROM preferred) - (SELECT COUNT(*) FROM "
+                    "routes)))"
+                    " SELECT id FROM (SELECT id,name,0 AS tier FROM preferred"
+                    " UNION ALL SELECT id,name,1 FROM routes"
+                    " UNION ALL SELECT id,name,2 FROM remaining) ORDER BY tier,name,id",
+                    where, limit, where, limit, where, limit);
+                if (written > 0 && (size_t)written < sizeof(first_page_sql)) {
+                    ids_sql = first_page_sql;
+                }
+            }
+            rc = sqlite3_prepare_v2(s->db, ids_sql, CBM_NOT_FOUND, &ids_stmt, NULL);
+            if (rc != SQLITE_OK && ids_sql != page_sql) {
+                /* Either optimized page may require an index that is absent.
+                 * The generic ranked page uses the same order and plain binds. */
+                bind_idx = plain_bind_idx;
+                rc = sqlite3_prepare_v2(s->db, page_sql, CBM_NOT_FOUND, &ids_stmt, NULL);
+            }
+        }
+        cbm_free(CBM_MEM_CLASS_STORE, ranged_sql);
+        if (rc != SQLITE_OK) {
+            store_set_error_sqlite(s, "search page prepare");
+            out->results = results;
+            out->count = 0;
+            cbm_store_search_free(out);
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
         for (int i = 0; i < bind_idx; i++) {
-            bind_text(cnt_stmt, i + SKIP_ONE, binds[i].text);
+            bind_text(ids_stmt, i + SKIP_ONE, binds[i].text);
         }
-        if (sqlite3_step(cnt_stmt) == SQLITE_ROW) {
-            out->total = sqlite3_column_int(cnt_stmt, 0);
+        int64_t *page_ids = cbm_alloc(CBM_MEM_CLASS_STORE, (size_t)limit * sizeof(int64_t));
+        int page_count = 0;
+        int step_rc = SQLITE_DONE;
+        if (page_ids) {
+            if (prefix_complete) {
+                page_count = prefix.count;
+                memcpy(page_ids, prefix.ids, (size_t)page_count * sizeof(int64_t));
+            } else {
+                while (page_count < limit && (step_rc = sqlite3_step(ids_stmt)) == SQLITE_ROW) {
+                    page_ids[page_count++] = sqlite3_column_int64(ids_stmt, 0);
+                }
+            }
         }
-        sqlite3_finalize(cnt_stmt);
+        sqlite3_finalize(ids_stmt);
+        if (!page_ids) {
+            out->results = results;
+            out->count = 0;
+            cbm_store_search_free(out);
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
+        if (step_rc != SQLITE_ROW && step_rc != SQLITE_DONE) {
+            store_set_error_sqlite(s, "search page scan aborted");
+            cbm_free(CBM_MEM_CLASS_STORE, page_ids);
+            out->results = results;
+            out->count = 0;
+            cbm_store_search_free(out);
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
+
+        char row_sql[CBM_SZ_4K];
+        snprintf(row_sql, sizeof(row_sql), "%s FROM nodes n WHERE n.id = ?1", select_cols);
+        sqlite3_stmt *row_stmt = NULL;
+        rc = sqlite3_prepare_v2(s->db, row_sql, CBM_NOT_FOUND, &row_stmt, NULL);
+        if (rc != SQLITE_OK) {
+            store_set_error_sqlite(s, "search page row prepare");
+            cbm_free(CBM_MEM_CLASS_STORE, page_ids);
+            out->results = results;
+            out->count = 0;
+            cbm_store_search_free(out);
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
+        if (page_count > cap) {
+            cap = page_count;
+            results = safe_realloc(results, (size_t)cap * sizeof(cbm_search_result_t));
+        }
+        if (results) {
+            for (int i = 0; i < page_count; i++) {
+                sqlite3_reset(row_stmt);
+                sqlite3_bind_int64(row_stmt, SKIP_ONE, page_ids[i]);
+                if (sqlite3_step(row_stmt) != SQLITE_ROW) {
+                    continue; /* row vanished between the two statements */
+                }
+                memset(&results[n], 0, sizeof(cbm_search_result_t));
+                scan_node(row_stmt, &results[n].node);
+                results[n].in_degree = sqlite3_column_int(row_stmt, ST_COL_9);
+                results[n].out_degree = sqlite3_column_int(row_stmt, CBM_DECIMAL_BASE);
+                n++;
+            }
+        }
+        sqlite3_finalize(row_stmt);
+        cbm_free(CBM_MEM_CLASS_STORE, page_ids);
+        if (!results) {
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
+        like_pool_free(&like_pool);
+        out->results = results;
+        out->count = n;
+        return CBM_STORE_OK;
     }
 
     /* Execute main query */
+    const char *main_sql = ranged_sql ? ranged_sql : sql;
     sqlite3_stmt *main_stmt = NULL;
     rc = sqlite3_prepare_v2(s->db, main_sql, CBM_NOT_FOUND, &main_stmt, NULL);
     cbm_free(CBM_MEM_CLASS_STORE, ranged_sql);
     if (rc != SQLITE_OK) {
         store_set_error_sqlite(s, "search prepare");
+        out->results = results;
+        out->count = 0;
+        cbm_store_search_free(out);
         like_pool_free(&like_pool);
         return CBM_STORE_ERR;
     }
@@ -7733,10 +8022,6 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
     for (int i = 0; i < bind_idx; i++) {
         bind_text(main_stmt, i + SKIP_ONE, binds[i].text);
     }
-
-    int cap = ST_INIT_CAP_16;
-    int n = 0;
-    cbm_search_result_t *results = malloc(cap * sizeof(cbm_search_result_t));
 
     int scan_rc13;
     while ((scan_rc13 = sqlite3_step(main_stmt)) == SQLITE_ROW) {
