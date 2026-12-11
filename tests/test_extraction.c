@@ -2687,6 +2687,40 @@ TEST(dart_call_tracking_failure_leaves_no_class_fact) {
 }
 
 /* --- Groovy --- */
+/* A doc comment before a class member: tree-sitter-groovy reads it as
+ * a groovy_doc node its grammar does not admit there, and the error swallowed
+ * the class and every member (nextflow: about a fifth of its methods). It
+ * happens when the comment text does not end in a period. */
+TEST(groovy_doc_comment_in_class_body) {
+    CBMFileResult *r = extract("class A {\n"
+                               "    /** {@inheritDoc} */\n"
+                               "    @Override\n"
+                               "    String hello() { \"hi\" }\n"
+                               "    /** the answer */\n"
+                               "    boolean b() { true }\n"
+                               "}\n",
+                               CBM_LANG_GROOVY, "t", "A.groovy");
+    ASSERT_NOT_NULL(r);
+    /* The pipeline drops an unusable file's definitions: the whole file was
+     * one error region. */
+    ASSERT_FALSE(r->parse_unusable);
+    ASSERT_EQ(r->error_region_count, 0);
+    ASSERT(has_def(r, "Class", "A"));
+    ASSERT(has_def(r, "Method", "hello"));
+    ASSERT(has_def(r, "Method", "b"));
+    const CBMDefinition *hello = NULL;
+    for (int i = 0; i < r->defs.count; i++) {
+        if (strcmp(r->defs.items[i].name, "hello") == 0) {
+            hello = &r->defs.items[i];
+        }
+    }
+    ASSERT_NOT_NULL(hello);
+    ASSERT_NOT_NULL(hello->docstring);
+    ASSERT(strstr(hello->docstring, "inheritDoc") != NULL);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(groovy_class) {
     CBMFileResult *r =
         extract("class Greeter {\n    String name\n    String greet() { \"Hello, $name\" }\n    "
@@ -19647,6 +19681,7 @@ SUITE(extraction) {
     RUN_TEST(dart_call_class_fact_not_in_a_body_without_frame);
     RUN_TEST(dart_call_tracking_failure_leaves_no_class_fact);
     RUN_TEST(groovy_class);
+    RUN_TEST(groovy_doc_comment_in_class_body);
 
     /* Systems */
     RUN_TEST(rust_function);
