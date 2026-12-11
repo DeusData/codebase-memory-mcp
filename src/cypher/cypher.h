@@ -355,6 +355,10 @@ int cbm_cypher_parse(const char *query, cbm_query_t **out, char **error);
 /* Free a query AST. */
 void cbm_query_free(cbm_query_t *q);
 
+bool cbm_with_binds_name(const cbm_return_clause_t *wc, const char *name, bool node_only);
+
+bool cbm_query_binds_name(const cbm_query_t *q, const char *name, bool node_only);
+
 /* Test-only (#601): force the wall-clock execution budget in milliseconds for
  * subsequent queries on the calling thread. 0 = trip on the first hot-loop
  * check; a negative value restores the default budget. */

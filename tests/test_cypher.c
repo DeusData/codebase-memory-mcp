@@ -2093,6 +2093,112 @@ TEST(cypher_skill_dead_code_recipe_excludes_referenced_callbacks) {
     PASS();
 }
 
+TEST(cypher_exists_match_form_and_bare_pattern_read_as_the_braced_form) {
+    cbm_store_t *s = setup_cypher_store();
+    const struct {
+        const char *query;
+        int rows;
+    } cases[] = {
+        {"MATCH (f:Function) WHERE NOT EXISTS { MATCH (f)<-[:CALLS]-() } RETURN f.name", 1},
+        {"MATCH (f:Function) WHERE NOT (f)<-[:CALLS]-() RETURN f.name", 1},
+        {"MATCH (f:Function) WHERE EXISTS { MATCH (f)-[:CALLS]->() } RETURN f.name", 2},
+        {"MATCH (f:Function) WHERE (f)-[:CALLS]->() RETURN f.name", 2},
+        {"MATCH (f:Function) WITH f WHERE (f)-[:CALLS]->() RETURN f.name", 2},
+        {"MATCH (f:Function) WHERE (f)<-[:USAGE|DEFINES]-() RETURN f.name", 1},
+        {"MATCH (f:Function) WHERE EXISTS { (f)<-[:USAGE|DEFINES]-() } RETURN f.name", 1},
+        {"MATCH (f:Function) WHERE (f.name = \"HandleOrder\") RETURN f.name", 1},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, cases[i].query, "test", 0, &r);
+        ASSERT_EQ(rc, 0);
+        ASSERT_EQ(r.row_count, cases[i].rows);
+        if (cases[i].rows == 1) {
+            ASSERT_STR_EQ(r.rows[0][0], "HandleOrder");
+        }
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_exists_bare_and_match_forms_refuse_what_a_single_hop_check_drops) {
+    cbm_store_t *s = setup_cypher_store();
+    const char *queries[] = {
+        "MATCH (a:Function) MATCH (b:Function) WHERE (a)-[:CALLS]->(b) RETURN a.name, b.name",
+        "MATCH (a:Function) WHERE (a)-[:CALLS]->(b) RETURN a.name",
+        "MATCH (f:Function) WHERE NOT (f)<-[:CALLS]-(g) RETURN f.name",
+        "MATCH (f:Function) WHERE (f)<-[:DEFINES]-(:Module) RETURN f.name",
+        "MATCH (f:Function) WHERE (f)-[:CALLS]->({name: \"LogError\"}) RETURN f.name",
+        "MATCH (f:Function) WHERE (f)-[:CALLS*1..3]->() RETURN f.name",
+        "MATCH (f:Function) WHERE (f)-[r:CALLS]->() RETURN f.name",
+        "MATCH (f:Function) WHERE NOT (f:Module)<-[:CALLS]-() RETURN f.name",
+        "MATCH (f:Function) WHERE (:Function)<-[:CALLS]-() RETURN f.name",
+        "MATCH (f:Function) WHERE (f)-[:CALLS]->()-[:CALLS]->() RETURN f.name",
+        "MATCH (f:Function) WHERE EXISTS { MATCH (f)-[:CALLS*2]->() } RETURN f.name",
+        "MATCH (f:Function) WHERE NOT EXISTS { (f)<-[:CALLS]-(:Module) } RETURN f.name",
+        "MATCH (f:Function) WHERE EXISTS { (f)-[:CALLS*1..2]->() } RETURN f.name",
+        "MATCH (f:Function) WHERE EXISTS { (f)-[:CALLS]->(g:Function) } RETURN f.name",
+        "MATCH (f:Function) WHERE EXISTS { (f {name: \"HandleOrder\"})-[:CALLS]->() } "
+        "RETURN f.name",
+        "MATCH (a:Function) MATCH (b:Function) WHERE EXISTS { (a)-[:CALLS]->(b) } "
+        "RETURN a.name, b.name",
+        "MATCH (a:Function)-[r:CALLS]->(b:Function) WHERE EXISTS { (a)-[r:CALLS]->() } "
+        "RETURN a.name",
+        "MATCH (f:Function) WITH f, f.name AS g WHERE EXISTS { (f)-[:CALLS]->(g) } RETURN f.name",
+        "MATCH (f:Function) WHERE EXISTS { (f)-[g:CALLS]->(g) } RETURN f.name",
+        "MATCH (f:Function) WHERE NOT (fn)<-[:CALLS]-() RETURN f.name",
+        "MATCH (f:Function) WITH f.name AS n WHERE (f)-[:CALLS]->() RETURN n",
+        "MATCH (f:Function) WITH f, count(*) AS c WHERE NOT (c)<-[:CALLS]-() RETURN f.name",
+        "MATCH (f:Function) WITH CASE WHEN f.name = \"x\" THEN 1 ELSE 0 END AS k WHERE "
+        "(k)-[:CALLS]->() "
+        "RETURN k",
+        "MATCH (f:Function) WHERE EXISTS { MATCH (fn)-[:CALLS]->() } RETURN f.name",
+    };
+    for (size_t i = 0; i < sizeof(queries) / sizeof(queries[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, queries[i], "test", 0, &r);
+        ASSERT_NEQ(rc, 0);
+        ASSERT_EQ(r.row_count, 0);
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_exists_braced_form_allows_unbound_pattern_variables_and_tests_the_anchor_label) {
+    cbm_store_t *s = setup_cypher_store();
+    const struct {
+        const char *query;
+        int rows;
+        const char *only;
+    } cases[] = {
+        {"MATCH (f:Function) WHERE EXISTS { (f)-[:CALLS]->(g) } RETURN f.name", 2, NULL},
+        {"MATCH (f:Function) WHERE EXISTS { MATCH (f)-[:CALLS]->(g) } RETURN f.name", 2, NULL},
+        {"MATCH (f:Function) WHERE EXISTS { (f)-[r:CALLS]->() } RETURN f.name", 2, NULL},
+        {"MATCH (f:Function) WHERE EXISTS { (f)-[r:CALLS]->(g) } RETURN f.name", 2, NULL},
+        {"MATCH (f:Function) WHERE NOT EXISTS { (f)<-[:CALLS]-(caller) } RETURN f.name", 1,
+         "HandleOrder"},
+        {"MATCH (n) WHERE EXISTS { (n)-[:CALLS|DEFINES]->() } RETURN n.name", 3, NULL},
+        {"MATCH (n) WHERE EXISTS { (n:Function)-[:CALLS|DEFINES]->() } RETURN n.name", 2, NULL},
+        {"MATCH (n) WHERE EXISTS { (n:Module)-[:CALLS|DEFINES]->() } RETURN n.name", 1, "main"},
+        {"MATCH (n) WHERE NOT EXISTS { (n:Function)-[:CALLS|DEFINES]->() } RETURN n.name", 3, NULL},
+        {"MATCH (f:Function) WHERE EXISTS { (f:Module)-[:CALLS]->() } RETURN f.name", 0, NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, cases[i].query, "test", 0, &r);
+        ASSERT_EQ(rc, 0);
+        ASSERT_EQ(r.row_count, cases[i].rows);
+        if (cases[i].only) {
+            ASSERT_STR_EQ(r.rows[0][0], cases[i].only);
+        }
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(cypher_exists_has_outgoing_calls) {
     /* EXISTS { (f)-[:CALLS]->() } → functions that call something.
      * HandleOrder (→ValidateOrder, →LogError) and ValidateOrder (→SubmitOrder). */
@@ -6796,6 +6902,9 @@ SUITE(cypher) {
     RUN_TEST(cypher_exists_no_callers);
     RUN_TEST(cypher_skill_dead_code_recipe_excludes_referenced_callbacks);
     RUN_TEST(cypher_exists_has_outgoing_calls);
+    RUN_TEST(cypher_exists_match_form_and_bare_pattern_read_as_the_braced_form);
+    RUN_TEST(cypher_exists_bare_and_match_forms_refuse_what_a_single_hop_check_drops);
+    RUN_TEST(cypher_exists_braced_form_allows_unbound_pattern_variables_and_tests_the_anchor_label);
     RUN_TEST(cypher_exec_calls_relationship);
     RUN_TEST(cypher_exec_calls_with_where);
     RUN_TEST(cypher_exec_inbound);
