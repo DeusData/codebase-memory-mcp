@@ -910,7 +910,19 @@ bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind) {
     if (lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX || lang == CBM_LANG_ARKTS) {
         return strcmp(kind, "internal_module") == 0;
     }
+    /* OCaml: `module M = struct ... end` is a module_definition holding one
+     * module_binding per `and`-joined module; each binding names its scope. */
+    if (lang == CBM_LANG_OCAML) {
+        return strcmp(kind, "module_binding") == 0;
+    }
     return false;
+}
+
+TSNode cbm_ocaml_module_binding_name(CBMLanguage lang, TSNode node) {
+    if (lang != CBM_LANG_OCAML || strcmp(ts_node_type(node), "module_binding") != 0) {
+        return (TSNode){0};
+    }
+    return cbm_find_child_by_kind(node, "module_name");
 }
 
 /* Free the calling thread's node-type bitset cache (the calloc'd `bits` arrays
@@ -1892,6 +1904,9 @@ const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, co
                 continue;
             }
             TSNode class_name = ts_node_child_by_field_name(cur, TS_FIELD("name"));
+            if (ts_node_is_null(class_name)) {
+                class_name = cbm_ocaml_module_binding_name(lang, cur);
+            }
             if (ts_node_is_null(class_name)) {
                 continue;
             }
