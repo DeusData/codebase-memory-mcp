@@ -230,10 +230,7 @@ TEST(cypher_parse_rejects_trailing_tokens) {
     PASS();
 }
 
-/* Only one WITH is supported. A second one used to take the rest of the
- * query with it — the filter and the RETURN both vanished, and every row
- * came back unfiltered under the default projection. */
-TEST(cypher_parse_rejects_second_with_clause) {
+TEST(cypher_parse_rejects_match_after_with) {
     cbm_query_t *q = NULL;
     char *err = NULL;
     int rc = cbm_cypher_parse("MATCH (f:Function) "
@@ -247,11 +244,6 @@ TEST(cypher_parse_rejects_second_with_clause) {
     ASSERT_NEQ(rc, 0);
     ASSERT_NOT_NULL(err);
     ASSERT_NULL(q);
-
-    /* Here the note earns its place. The parse stops at OPTIONAL, and the
-     * reason is the second WITH further along, which the reader cannot see
-     * from the stopping point alone. */
-    ASSERT(strstr(err, "only one WITH clause is supported") != NULL);
 
     free(err);
     PASS();
@@ -2093,6 +2085,116 @@ TEST(cypher_skill_dead_code_recipe_excludes_referenced_callbacks) {
     PASS();
 }
 
+TEST(cypher_where_refuses_a_variable_no_match_or_with_binds) {
+    cbm_store_t *s = setup_cypher_store();
+    const struct {
+        const char *query;
+        bool refused;
+        int rows;
+    } cases[] = {
+        {"MATCH (f:Function) WHERE zz.name = \"x\" RETURN f.name", true, 0},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a WHERE b.name = \"SubmitOrder\" RETURN a.name",
+         true, 0},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a WHERE a.name = b.name RETURN a.name", true, 0},
+        {"MATCH (f:Function) WHERE toLower(zz.name) = \"x\" RETURN f.name", true, 0},
+        {"MATCH (f:Function) WHERE coalesce(zz.start_line, 0) > 1 RETURN f.name", true, 0},
+        {"MATCH (f:Function) WHERE zz:Function RETURN f.name", true, 0},
+        {"MATCH (a:Function)-[r:CALLS]->(b) WHERE type(r) = \"CALLS\" AND b.name = \"SubmitOrder\" "
+         "RETURN a.name",
+         false, 1},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a, count(b) AS calls WHERE calls > 1 RETURN a.name",
+         false, 1},
+        {"MATCH (a:Function)-[:CALLS]->(b) WHERE a.name = b.name RETURN a.name", false, 0},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, cases[i].query, "test", 0, &r);
+        ASSERT_EQ(rc != 0, cases[i].refused);
+        ASSERT_EQ(r.row_count, cases[i].rows);
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_with_aggregate_over_no_rows_reports_the_empty_group) {
+    cbm_store_t *s = setup_cypher_store();
+    const struct {
+        const char *query;
+        int rows;
+        const char *value;
+    } cases[] = {
+        {"MATCH (f:Function) WHERE f.name = \"zzz\" WITH count(f) AS n RETURN n", 1, "0"},
+        {"MATCH (f:Function) WHERE f.name = \"zzz\" WITH sum(f.start_line) AS n RETURN n", 1, "0"},
+        {"MATCH (f:Function) WHERE f.name = \"zzz\" WITH count(f) AS n WHERE n > 0 RETURN n", 0,
+         NULL},
+        {"MATCH (f:Function) WHERE f.name = \"zzz\" WITH f.name AS k, count(f) AS n RETURN k, n", 0,
+         NULL},
+        {"MATCH (f:Function) WHERE f.name = \"zzz\" RETURN count(f)", 1, "0"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, cases[i].query, "test", 0, &r);
+        ASSERT_EQ(rc, 0);
+        ASSERT_EQ(r.row_count, cases[i].rows);
+        if (cases[i].value) {
+            ASSERT_STR_EQ(r.rows[0][0], cases[i].value);
+        }
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_order_by_an_unreturned_expression_sorts_or_is_refused) {
+    cbm_store_t *s = setup_cypher_store();
+    const struct {
+        const char *query;
+        bool refused;
+        int rows;
+        const char *first;
+        int cols;
+    } cases[] = {
+        {"MATCH (f:Function) WITH f.qualified_name AS q ORDER BY f.name DESC LIMIT 1 RETURN q",
+         false, 1, "test.ValidateOrder", 1},
+        {"MATCH (f:Function) WITH f.qualified_name AS q ORDER BY f.name RETURN q", false, 4,
+         "test.HandleOrder", 1},
+        {"MATCH (f:Function) RETURN f.qualified_name ORDER BY f.name DESC LIMIT 1", false, 1,
+         "test.ValidateOrder", 1},
+        {"MATCH (f:Function) RETURN f.name AS n ORDER BY f.name DESC LIMIT 1", false, 1,
+         "ValidateOrder", 1},
+        {"MATCH (f:Function) RETURN * ORDER BY f.name DESC LIMIT 1", false, 1, "ValidateOrder", 4},
+        {"MATCH (f:Function) RETURN * ORDER BY f.end_line DESC LIMIT 1", false, 1, "HandleOrder",
+         4},
+        {"MATCH (f:Function) WITH f RETURN f.qualified_name ORDER BY f.name DESC LIMIT 1", false, 1,
+         "test.ValidateOrder", 1},
+        {"MATCH (f:Function) WITH DISTINCT f.qualified_name AS q ORDER BY f.name RETURN q", true, 0,
+         NULL, 1},
+        {"MATCH (f:Function) WITH count(f) AS n ORDER BY f.name RETURN n", true, 0, NULL, 1},
+        {"MATCH (f:Function) WITH f.name AS n ORDER BY zz.name RETURN n", true, 0, NULL, 1},
+        {"MATCH (f:Function) RETURN DISTINCT f.qualified_name ORDER BY f.name", true, 0, NULL, 1},
+        {"MATCH (f:Function) RETURN count(f) ORDER BY f.name", true, 0, NULL, 1},
+        {"MATCH (f:Function) RETURN f.name ORDER BY count(f)", true, 0, NULL, 1},
+        {"MATCH (f:Function) WITH f, count(f) AS c ORDER BY count(f) RETURN c", true, 0, NULL, 1},
+        {"MATCH (f:Function) RETURN count(f) ORDER BY count(f)", false, 1, "4", 1},
+        {"MATCH (f:Function) RETURN f.name ORDER BY zz.name", true, 0, NULL, 1},
+        {"MATCH (f:Function) WITH f.name AS n RETURN n ORDER BY f.name", true, 0, NULL, 1},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, cases[i].query, "test", 0, &r);
+        ASSERT_EQ(rc != 0, cases[i].refused);
+        ASSERT_EQ(r.row_count, cases[i].rows);
+        if (cases[i].first) {
+            ASSERT_EQ(r.col_count, cases[i].cols);
+            ASSERT_STR_EQ(r.rows[0][0], cases[i].first);
+        }
+        cbm_cypher_result_free(&r);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(cypher_exists_has_outgoing_calls) {
     /* EXISTS { (f)-[:CALLS]->() } → functions that call something.
      * HandleOrder (→ValidateOrder, →LogError) and ValidateOrder (→SubmitOrder). */
@@ -2583,6 +2685,65 @@ TEST(cypher_exec_count_distinct_issue239) {
     ASSERT_STR_EQ(r3.rows[0][0], "4");
     cbm_cypher_result_free(&r3);
 
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(cypher_with_stages_run_in_order_and_carry_only_what_they_project) {
+    cbm_store_t *s = setup_cypher_store();
+    const struct {
+        const char *query;
+        bool refused;
+        int rows;
+        const char *first;
+        const char *second;
+    } cases[] = {
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a, count(b) AS calls WITH a, calls WHERE calls > 1 "
+         "RETURN a.name, calls",
+         false, 1, "HandleOrder", "2"},
+        {"MATCH (f:Function) WITH f WHERE f.name STARTS WITH \"Handle\" WITH f.name AS n RETURN n",
+         false, 1, "HandleOrder", NULL},
+        {"MATCH (f:Function) WITH f ORDER BY f.name LIMIT 2 WITH count(f) AS n RETURN n", false, 1,
+         "2", NULL},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a, count(b) AS calls WITH a, calls WHERE calls > 0 "
+         "WITH a.name AS name, calls WHERE calls = 2 RETURN *",
+         false, 1, "HandleOrder", "2"},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a, b WITH DISTINCT a RETURN a.name", false, 2, NULL,
+         NULL},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a, count(b) AS calls WITH a.name AS name, calls "
+         "ORDER BY calls DESC LIMIT 1 RETURN name, calls",
+         false, 1, "HandleOrder", "2"},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a, count(b) AS calls WITH a, calls WHERE calls > 1 "
+         "RETURN a.name AS n UNION MATCH (f:Function) WITH f WHERE f.name = \"LogError\" "
+         "WITH f.name AS n RETURN n",
+         false, 2, NULL, NULL},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a WITH b RETURN b.name", true, 0, NULL, NULL},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a, b WITH a RETURN b.name", true, 0, NULL, NULL},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a, count(b) AS calls WITH a WHERE calls > 1 "
+         "RETURN a.name",
+         true, 0, NULL, NULL},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a, b WITH a WHERE b.name = \"SubmitOrder\" "
+         "RETURN a.name",
+         true, 0, NULL, NULL},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a, b WITH a WHERE a.name = b.name RETURN a.name",
+         true, 0, NULL, NULL},
+        {"MATCH (a:Function)-[:CALLS]->(b) WITH a WHERE b.name = \"SubmitOrder\" WITH a "
+         "RETURN a.name",
+         true, 0, NULL, NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_cypher_result_t r = {0};
+        int rc = cbm_cypher_execute(s, cases[i].query, "test", 0, &r);
+        ASSERT_EQ(rc != 0, cases[i].refused);
+        ASSERT_EQ(r.row_count, cases[i].rows);
+        if (cases[i].first) {
+            ASSERT_STR_EQ(r.rows[0][0], cases[i].first);
+        }
+        if (cases[i].second) {
+            ASSERT_STR_EQ(r.rows[0][1], cases[i].second);
+        }
+        cbm_cypher_result_free(&r);
+    }
     cbm_store_close(s);
     PASS();
 }
@@ -6720,7 +6881,7 @@ SUITE(cypher) {
     /* Parser */
     RUN_TEST(cypher_parse_simple_node);
     RUN_TEST(cypher_parse_rejects_trailing_tokens);
-    RUN_TEST(cypher_parse_rejects_second_with_clause);
+    RUN_TEST(cypher_parse_rejects_match_after_with);
     RUN_TEST(cypher_parse_accepts_single_with_clause);
     RUN_TEST(cypher_parse_relationship_outbound);
     RUN_TEST(cypher_parse_relationship_inbound);
@@ -6795,6 +6956,9 @@ SUITE(cypher) {
     RUN_TEST(cypher_multi_prop_projection_no_alias);
     RUN_TEST(cypher_exists_no_callers);
     RUN_TEST(cypher_skill_dead_code_recipe_excludes_referenced_callbacks);
+    RUN_TEST(cypher_where_refuses_a_variable_no_match_or_with_binds);
+    RUN_TEST(cypher_with_aggregate_over_no_rows_reports_the_empty_group);
+    RUN_TEST(cypher_order_by_an_unreturned_expression_sorts_or_is_refused);
     RUN_TEST(cypher_exists_has_outgoing_calls);
     RUN_TEST(cypher_exec_calls_relationship);
     RUN_TEST(cypher_exec_calls_with_where);
@@ -6819,6 +6983,7 @@ SUITE(cypher) {
     RUN_TEST(cypher_exec_count_distinct_issue239);
     RUN_TEST(cypher_exec_unsupported_func_errors_issue373);
     RUN_TEST(cypher_rejects_projection_of_dropped_with_var_issue1919);
+    RUN_TEST(cypher_with_stages_run_in_order_and_carry_only_what_they_project);
     RUN_TEST(cypher_optional_match_target_still_allowed_issue1919);
     RUN_TEST(cypher_with_alias_stays_in_scope_issue1919);
     RUN_TEST(cypher_exec_unknown_func_return_errors);
