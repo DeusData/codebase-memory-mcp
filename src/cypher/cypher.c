@@ -2081,8 +2081,21 @@ static int parse_post_where(parser_t *p, cbm_query_t *q, int *pat_cap) {
         return CBM_NOT_FOUND;
     }
     /* Optional WITH clause (standalone, not STARTS WITH) */
-    if (check(p, TOK_WITH) &&
-        (p->pos < PAIR_LEN || p->tokens[p->pos - SKIP_ONE].type != TOK_STARTS)) {
+    while (check(p, TOK_WITH) &&
+           (p->pos < PAIR_LEN || p->tokens[p->pos - SKIP_ONE].type != TOK_STARTS)) {
+        if (q->with_clause) {
+            cbm_with_stage_t *grown =
+                cbm_realloc(CBM_MEM_CLASS_OTHER, q->earlier_with,
+                            (size_t)(q->earlier_with_count + SKIP_ONE) * sizeof(*grown));
+            if (!grown) {
+                return CBM_NOT_FOUND;
+            }
+            q->earlier_with = grown;
+            q->earlier_with[q->earlier_with_count++] =
+                (cbm_with_stage_t){.clause = q->with_clause, .where = q->post_with_where};
+            q->with_clause = NULL;
+            q->post_with_where = NULL;
+        }
         if (parse_return_or_with(p, &q->with_clause, true) < 0) {
             return CBM_NOT_FOUND;
         }
@@ -2200,26 +2213,10 @@ int cbm_parse(const cbm_token_t *tokens, int token_count, cbm_parse_result_t *ou
         tail->union_all = match(&p, TOK_ALL);
     }
 
-    /* Every token must be consumed. The grammar accepts at most one WITH and
-     * treats RETURN as optional, so a query with a second WITH stage — or any
-     * typo after RETURN — used to stop parsing there and succeed anyway. The
-     * dropped tail took the filter and the RETURN with it, and the engine
-     * answered from the fragment it had parsed, using its default projection.
-     * That reported success and returned wrong rows, which is worse than a
-     * refusal because nothing tells the caller to look. Refuse instead. */
     if (peek(&p)->type != TOK_EOF) {
-        /* Only mention the one-WITH limit when a standalone WITH really is
-         * sitting in the part we could not read. Saying it every time points
-         * a reader at WITH when the problem is a typo. A WITH straight after
-         * STARTS is the STARTS WITH operator rather than a clause, the same
-         * guard parse_post_where uses. */
         const char *hint = "";
-        for (int i = p.pos; i < p.count; i++) {
-            if (p.tokens[i].type == TOK_WITH &&
-                (i == 0 || p.tokens[i - SKIP_ONE].type != TOK_STARTS)) {
-                hint = " Note that only one WITH clause is supported.";
-                break;
-            }
+        if (tail->with_clause && (check(&p, TOK_MATCH) || check(&p, TOK_OPTIONAL))) {
+            hint = " Note that a MATCH after WITH is not supported.";
         }
         snprintf(p.error, sizeof(p.error),
                  "unexpected input at pos %d ('%s') — the query was not fully "
@@ -2341,6 +2338,11 @@ void cbm_query_free(cbm_query_t *q) {
         free_where(q->where);
         free_where(q->post_with_where);
         free_return_clause(q->with_clause);
+        for (int i = 0; i < q->earlier_with_count; i++) {
+            free_where(q->earlier_with[i].where);
+            free_return_clause(q->earlier_with[i].clause);
+        }
+        cbm_free(CBM_MEM_CLASS_OTHER, q->earlier_with);
         free_return_clause(q->ret);
         safe_str_free(&q->unwind_expr);
         safe_str_free(&q->unwind_alias);
@@ -5118,7 +5120,8 @@ static void with_apply_distinct(cbm_return_clause_t *wc, binding_t *vbindings, i
 /* The WITH output once every binding has been fed: projected rows (one per
  * group or per binding), de-duplicated, sorted, skipped/limited and filtered
  * by the post-WITH WHERE. The caller owns the returned rows. */
-static binding_t *with_sink_finish(with_sink_t *s, cbm_query_t *q, int *out_count) {
+static binding_t *with_sink_finish(with_sink_t *s, const cbm_where_clause_t *where,
+                                   int *out_count) {
     cbm_return_clause_t *wc = s->wc;
     binding_t *vbindings = s->vbindings;
     int vcount = s->vcount;
@@ -5138,8 +5141,8 @@ static binding_t *with_sink_finish(with_sink_t *s, cbm_query_t *q, int *out_coun
 
     with_sort_skip_limit(wc, vbindings, &vcount);
 
-    if (q->post_with_where) {
-        filter_bindings_where(q->post_with_where, vbindings, &vcount);
+    if (where) {
+        filter_bindings_where(where, vbindings, &vcount);
     }
 
     *out_count = vcount;
@@ -6189,10 +6192,33 @@ static void sink_feed(cypher_sink_t *s, binding_t *bindings, int bind_count) {
     }
 }
 
-static void sink_finish(cypher_sink_t *s, cbm_query_t *q) {
+static int sink_finish(cypher_sink_t *s, cbm_query_t *q) {
+    int rc = 0;
     if (s->with.wc) {
         int vcount = 0;
-        binding_t *vbindings = with_sink_finish(&s->with, q, &vcount);
+        binding_t *vbindings = NULL;
+        for (int i = 0; i <= q->earlier_with_count; i++) {
+            cbm_with_stage_t stage =
+                i < q->earlier_with_count
+                    ? q->earlier_with[i]
+                    : (cbm_with_stage_t){.clause = q->with_clause, .where = q->post_with_where};
+            if (i > 0) {
+                with_sink_init(&s->with, stage.clause);
+                with_sink_feed(&s->with, vbindings, vcount);
+                for (int bi = 0; bi < vcount; bi++) {
+                    binding_free(&vbindings[bi]);
+                }
+                cbm_free(CBM_MEM_CLASS_OTHER, vbindings);
+                vbindings = NULL;
+                vcount = 0;
+                if (s->with.oom) {
+                    with_sink_free(&s->with);
+                    rc = CBM_NOT_FOUND;
+                    break;
+                }
+            }
+            vbindings = with_sink_finish(&s->with, stage.where, &vcount);
+        }
         ret_sink_feed(&s->ret, vbindings, vcount);
         for (int bi = 0; bi < vcount; bi++) {
             binding_free(&vbindings[bi]);
@@ -6200,6 +6226,7 @@ static void sink_finish(cypher_sink_t *s, cbm_query_t *q) {
         cbm_free(CBM_MEM_CLASS_OTHER, vbindings);
     }
     ret_sink_finish(&s->ret);
+    return rc;
 }
 
 static void sink_free(cypher_sink_t *s) {
@@ -6430,7 +6457,8 @@ static int execute_single(cbm_store_t *store, cbm_query_t *q, const char *projec
     start_source_open(&src, store, project, &pat0->nodes[0]);
 
     cypher_sink_t sink;
-    with_sink_init(&sink.with, q->with_clause);
+    with_sink_init(&sink.with,
+                   q->earlier_with_count > 0 ? q->earlier_with[0].clause : q->with_clause);
     ret_sink_init(&sink.ret, q, max_rows, rb);
 
     /* Steps 2-4 per chunk: expand, late WHERE, WITH / RETURN. The pipeline
@@ -6445,7 +6473,7 @@ static int execute_single(cbm_store_t *store, cbm_query_t *q, const char *projec
     start_source_close(&src);
 
     if (rc == 0) {
-        sink_finish(&sink, q);
+        rc = sink_finish(&sink, q);
     } else {
         sink_free(&sink);
     }
@@ -6641,6 +6669,53 @@ static char *check_pattern_var_capacity(const cbm_query_t *q) {
     return NULL;
 }
 
+char *cbm_cypher_where_scope_error(const cbm_where_clause_t *where, const char *const *names,
+                                   int name_count) {
+    const cbm_expr_t **pending = NULL;
+    int pending_n = 0;
+    int pending_cap = 0;
+    const cbm_expr_t *e = where ? where->root : NULL;
+    char *err = NULL;
+    while (e && !err) {
+        if (e->type != EXPR_CONDITION) {
+            if (e->right && pending_n == pending_cap) {
+                pending_cap = pending_cap ? pending_cap * PAIR_LEN : CYP_INIT_CAP8;
+                const cbm_expr_t **grown =
+                    cbm_realloc(CBM_MEM_CLASS_OTHER, pending, (size_t)pending_cap * sizeof(*grown));
+                if (!grown) {
+                    err = heap_strdup("query aborted: out of memory or an allocation limit was "
+                                      "reached");
+                    break;
+                }
+                pending = grown;
+            }
+            if (e->right) {
+                pending[pending_n++] = e->right;
+            }
+            e = e->left;
+            continue;
+        }
+        const cbm_condition_t *c = &e->cond;
+        const char *var = NULL;
+        if (c->variable && !scope_holds(names, name_count, c->variable)) {
+            var = c->variable;
+        } else if (c->rhs_variable && !scope_holds(names, name_count, c->rhs_variable)) {
+            var = c->rhs_variable;
+        }
+        for (int i = 0; !var && i < c->arg_count; i++) {
+            if (c->args[i].variable && !scope_holds(names, name_count, c->args[i].variable)) {
+                var = c->args[i].variable;
+            }
+        }
+        if (var) {
+            err = scope_error(var, "WHERE", "the WITH clause did not carry it through");
+        }
+        e = pending_n > 0 ? pending[--pending_n] : NULL;
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, pending);
+    return err;
+}
+
 /* Answers NULL when the query is fine, or a heap message naming the first
  * variable that is not in scope. Checks one query; the caller walks a UNION. */
 static char *check_projection_scope(const cbm_query_t *q) {
@@ -6661,12 +6736,31 @@ static char *check_projection_scope(const cbm_query_t *q) {
     }
 
     /* A WITH still reads the pattern variables. */
-    if (q->with_clause && !q->with_clause->star) {
-        for (int i = 0; i < q->with_clause->count; i++) {
-            const char *var = scope_checkable_var(&q->with_clause->items[i]);
-            if (var && !scope_holds(declared, declared_n, var)) {
-                return scope_error(var, "WITH", "no pattern in this query names it");
+    const char *after_with[CYP_SCOPE_MAX_NAMES];
+    const char *const *scope = declared;
+    int scope_n = declared_n;
+    for (int stage = 0; q->with_clause && stage <= q->earlier_with_count; stage++) {
+        const cbm_return_clause_t *wc =
+            stage < q->earlier_with_count ? q->earlier_with[stage].clause : q->with_clause;
+        for (int i = 0; !wc->star && i < wc->count; i++) {
+            const char *var = scope_checkable_var(&wc->items[i]);
+            if (var && !scope_holds(scope, scope_n, var)) {
+                return scope_error(var, "WITH",
+                                   stage == 0 ? "no pattern in this query names it"
+                                              : "the WITH clause did not carry it through");
             }
+        }
+        scope_n = collect_with_names(wc, after_with, CYP_SCOPE_MAX_NAMES);
+        if (scope_n < 0) {
+            return NULL; /* unreachable: a WITH holds at most CYP_SCOPE_MAX_NAMES items */
+        }
+        scope = after_with;
+        const cbm_where_clause_t *where =
+            stage < q->earlier_with_count ? q->earlier_with[stage].where : q->post_with_where;
+        char *where_err =
+            q->earlier_with_count > 0 ? cbm_cypher_where_scope_error(where, scope, scope_n) : NULL;
+        if (where_err) {
+            return where_err;
         }
     }
 
@@ -6675,17 +6769,6 @@ static char *check_projection_scope(const cbm_query_t *q) {
     }
 
     /* A RETURN after a WITH reads only what the WITH left behind. */
-    const char *after_with[CYP_SCOPE_MAX_NAMES];
-    const char *const *scope = declared;
-    int scope_n = declared_n;
-    if (q->with_clause) {
-        scope_n = collect_with_names(q->with_clause, after_with, CYP_SCOPE_MAX_NAMES);
-        if (scope_n < 0) {
-            return NULL; /* unreachable: a WITH holds at most CYP_SCOPE_MAX_NAMES items */
-        }
-        scope = after_with;
-    }
-
     for (int i = 0; i < q->ret->count; i++) {
         const char *var = scope_checkable_var(&q->ret->items[i]);
         if (var && !scope_holds(scope, scope_n, var)) {
