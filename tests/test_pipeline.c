@@ -10765,6 +10765,10 @@ TEST(pipeline_semantic_version_23_index_is_rebuilt_once) {
     return pipeline_exact_inputs_migrate_metadata_and_mode(23);
 }
 
+TEST(pipeline_semantic_version_24_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(24);
+}
+
 /* Index `repo` into `db_path` (full mode); the route and the project name
  * into the caller's slots when given. */
 static bool dart_upgrade_index(const char *repo, const char *db_path,
@@ -33239,6 +33243,66 @@ TEST(registry_fuzzy_no_import_map_passthrough) {
     PASS();
 }
 
+TEST(registry_cpp_member_call_never_binds_a_free_function) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "size", "proj.fmt.core.size", "Function", false);
+    cbm_registry_add(reg, "size", "proj.util.vec.Vec.size", "Method", false);
+    cbm_registry_add(reg, "isOk", "proj.catch.Catch.isOk", "Function", false);
+    cbm_registry_add(reg, "data", "proj.fmt.core.data", "Function", false);
+    const struct {
+        const char *callee;
+        const char *module;
+        const char *expected;
+    } calls[] = {
+        {"v.size", "proj.util.vec", "proj.util.vec.Vec.size"},
+        {"result.isOk", "proj.app.main", NULL},
+        {"s.data", "proj.fmt.core", NULL},
+        {"isOk", "proj.app.main", "proj.catch.Catch.isOk"},
+        {"Catch::isOk", "proj.app.main", "proj.catch.Catch.isOk"},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, calls[i].callee, calls[i].module,
+                                                            NULL, NULL, 0, CBM_LANG_CPP);
+        if (calls[i].expected) {
+            ASSERT_STR_EQ(r.qualified_name, calls[i].expected);
+        } else {
+            ASSERT_NULL(r.qualified_name);
+        }
+    }
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(pipeline_cpp_member_call_through_value_or_pointer_never_binds_a_free_function) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppmember_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/use.cpp"), "int size(int x) { return x; }\n"
+                                               "struct Opaque;\n"
+                                               "int use_value(Opaque &v) { return v.size(); }\n"
+                                               "int use_pointer(Opaque *p) { return p->size(); }\n"
+                                               "int use_free() { return size(1); }\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppmember.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int free_call = labeled_edge_count(store, project, "CALLS", "use_free", "size", "Function");
+    int value_call = labeled_edge_count(store, project, "CALLS", "use_value", "size", "Function");
+    int pointer_call =
+        labeled_edge_count(store, project, "CALLS", "use_pointer", "size", "Function");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(free_call, 1);
+    ASSERT_EQ(value_call, 0);
+    ASSERT_EQ(pointer_call, 0);
+    PASS();
+}
+
 TEST(registry_find_by_name) {
     cbm_registry_t *reg = cbm_registry_new();
     cbm_registry_add(reg, "Foo", "proj.pkg.Foo", "Function", false);
@@ -41632,6 +41696,8 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_calls_args_overlong_argument_stops_cleanly);
     /* The base-binding front against a full index, on its own inputs. */
     RUN_TEST(pipeline_python_base_front_never_disagrees);
+    RUN_TEST(registry_cpp_member_call_never_binds_a_free_function);
+    RUN_TEST(pipeline_cpp_member_call_through_value_or_pointer_never_binds_a_free_function);
 }
 
 /* Focused semantic-manifest and publication contracts. Kept separate from the
@@ -41753,6 +41819,7 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_semantic_version_8_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_10_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_24_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_dart_index_is_rebuilt_once);
     RUN_TEST(pipeline_capture_failure_preserves_general_coverage_and_rebuilds);
     RUN_TEST(pipeline_non_utf8_source_keeps_surfaces_and_unresolved_capture);

@@ -5664,6 +5664,8 @@ static void c_process_function(CLSPContext *ctx, TSNode func_node) {
     const char *saved_func_qn = ctx->enclosing_func_qn;
     TSNode params_node = (TSNode){0};
     TSNode macro_arg = (TSNode){0};
+    const char *owner_qn = NULL;
+    const char *owner_member = NULL;
 
     // Navigate declarator to find name and parameters
     TSNode cur = decl;
@@ -5714,22 +5716,27 @@ static void c_process_function(CLSPContext *ctx, TSNode func_node) {
         if (strcmp(dk, "qualified_identifier") == 0 || strcmp(dk, "scoped_identifier") == 0) {
             func_name = c_node_text(ctx, cur);
             // Check if this is a method (has Class:: prefix)
-            TSNode scope_node = ts_node_child_by_field_name(cur, "scope", 5);
-            if (!ts_node_is_null(scope_node)) {
-                char *scope_text = c_node_text(ctx, scope_node);
-                if (scope_text) {
-                    const char *scope_qn = c_build_qn(ctx, scope_text);
-                    // Try as a type for enclosing class
-                    const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, scope_qn);
-                    if (rt) {
-                        ctx->enclosing_class_qn = scope_qn;
-                    } else if (ctx->module_qn) {
-                        const char *fqn =
-                            cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, scope_qn);
-                        rt = cbm_registry_lookup_type(ctx->registry, fqn);
-                        if (rt)
-                            ctx->enclosing_class_qn = fqn;
-                    }
+            char *path = cbm_cpp_out_of_line_parent_class(ctx->arena, func_node, ctx->source);
+            TSNode last = cur;
+            for (TSNode inner = ts_node_child_by_field_name(last, "name", 4);
+                 !ts_node_is_null(inner) &&
+                 (strcmp(ts_node_type(inner), "qualified_identifier") == 0 ||
+                  strcmp(ts_node_type(inner), "scoped_identifier") == 0);
+                 inner = ts_node_child_by_field_name(last, "name", 4)) {
+                last = inner;
+            }
+            owner_member = c_node_text(ctx, ts_node_is_null(macro_arg)
+                                                ? ts_node_child_by_field_name(last, "name", 4)
+                                                : macro_arg);
+            if (path && owner_member) {
+                const char *base = ctx->current_namespace ? ctx->current_namespace : ctx->module_qn;
+                owner_qn = base ? cbm_arena_sprintf(ctx->arena, "%s.%s", base, path) : path;
+                // Try as a type for enclosing class
+                if (cbm_registry_lookup_type(ctx->registry, owner_qn)) {
+                    ctx->enclosing_class_qn = owner_qn;
+                } else if (cbm_registry_lookup_type(ctx->registry, path)) {
+                    ctx->enclosing_class_qn = path;
+                    owner_qn = path;
                 }
             }
             break;
@@ -5818,6 +5825,9 @@ static void c_process_function(CLSPContext *ctx, TSNode func_node) {
             if (scope) {
                 func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", scope, func_qn);
             }
+        }
+        if (owner_qn && owner_member) {
+            func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", owner_qn, owner_member);
         }
     }
     ctx->enclosing_func_qn = func_qn;

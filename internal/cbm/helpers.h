@@ -208,11 +208,15 @@ bool cbm_elixir_def_head_is(TSNode signature, TSNode node);
 TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang);
 
 // C++/CUDA out-of-line method definition (`void Foo::bar() {...}`): return the
-// immediate enclosing class name ("Foo") from the qualified declarator, or NULL
+// declarator's scope path ("Foo", "ns.Foo") from the qualified declarator, or NULL
 // for a plain free function. Defined in extract_defs.c. Shared so the unified
 // (call-scope) extractor computes the SAME class-qualified enclosing QN as the
 // def extractor — drift dropped the class qualifier from in-body calls (#554/#621).
 char *cbm_cpp_out_of_line_parent_class(CBMArena *a, TSNode node, const char *source);
+
+TSNode cbm_cpp_class_template_scope(TSNode scope, const char *source);
+
+bool cbm_cpp_file_declares_namespace(TSNode root, const char *source, const char *name);
 
 /* Go: resolve a method_declaration's receiver parameter_list down to the bare
  * receiver type_identifier (unwrapping pointer_type / generic_type). Shared by

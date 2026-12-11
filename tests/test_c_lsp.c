@@ -243,6 +243,87 @@ TEST(clsp_explicit_this) {
     PASS();
 }
 
+TEST(clsp_class_template_out_of_line_method_resolves_its_members) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "template <typename T> class Vec {\n"
+                                   "public:\n"
+                                   "    void push(T v);\n"
+                                   "    void grow();\n"
+                                   "};\n"
+                                   "template <typename T> void Vec<T>::grow() {}\n"
+                                   "template <typename T> void Vec<T>::push(T v) { grow(); }\n");
+    ASSERT_NOT_NULL(r);
+    const char *class_qn = NULL;
+    for (int d = 0; d < r->defs.count; d++) {
+        if (strcmp(r->defs.items[d].label, "Class") == 0 &&
+            strcmp(r->defs.items[d].name, "Vec") == 0) {
+            class_qn = r->defs.items[d].qualified_name;
+        }
+    }
+    ASSERT_NOT_NULL(class_qn);
+    const char *push_qn = NULL;
+    int linked = 0;
+    for (int d = 0; d < r->defs.count; d++) {
+        const CBMDefinition *def = &r->defs.items[d];
+        if (strcmp(def->label, "Method") == 0 && def->parent_class &&
+            strcmp(def->parent_class, class_qn) == 0) {
+            linked++;
+            push_qn = strcmp(def->name, "push") == 0 ? def->qualified_name : push_qn;
+        }
+    }
+    ASSERT_EQ(linked, 2);
+    ASSERT_NOT_NULL(push_qn);
+    int i = find_resolved(r, "push", "grow");
+    ASSERT_GTE(i, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[i].caller_qn, push_qn);
+    ASSERT_STR_EQ(r->resolved_calls.items[i].strategy, "lsp_implicit_this");
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(clsp_qualified_out_of_line_definitions_join_their_def_qn) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "int helper(int x) { return x; }\n"
+                                   "namespace ns2 {\n"
+                                   "template <typename T> class Box {\n"
+                                   "public:\n"
+                                   "    void put(T v);\n"
+                                   "    void clear();\n"
+                                   "};\n"
+                                   "struct S { void m(); void n(); };\n"
+                                   "void S::m() { n(); }\n"
+                                   "}\n"
+                                   "template <typename T> void ns2::Box<T>::clear() {}\n"
+                                   "template <typename T> void ns2::Box<T>::put(T v) { clear(); }\n"
+                                   "namespace ns { void g(); }\n"
+                                   "void ns::g() { helper(1); }\n");
+    ASSERT_NOT_NULL(r);
+    const struct {
+        const char *caller;
+        const char *callee;
+    } cases[] = {{"put", "clear"}, {"m", "n"}, {"g", "helper"}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const char *caller_qn = NULL;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->name, cases[c].caller) == 0 &&
+                (strcmp(def->label, "Method") == 0 || strcmp(def->label, "Function") == 0)) {
+                caller_qn = def->qualified_name;
+            }
+        }
+        ASSERT_NOT_NULL(caller_qn);
+        int joined = 0;
+        for (int i = 0; i < r->resolved_calls.count; i++) {
+            const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+            joined += rc->caller_qn && strcmp(rc->caller_qn, caller_qn) == 0 && rc->callee_qn &&
+                      strstr(rc->callee_qn, cases[c].callee) != NULL;
+        }
+        ASSERT_GT(joined, 0);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(clsp_type_alias) {
     CBMFileResult *r = extract_cpp("\n"
                                    "class Foo {\n"
@@ -17204,6 +17285,8 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_constructor);
     RUN_TEST(clsp_new_delete);
     RUN_TEST(clsp_implicit_this);
+    RUN_TEST(clsp_class_template_out_of_line_method_resolves_its_members);
+    RUN_TEST(clsp_qualified_out_of_line_definitions_join_their_def_qn);
     RUN_TEST(clsp_explicit_this);
     RUN_TEST(clsp_type_alias);
     RUN_TEST(clsp_typedef);

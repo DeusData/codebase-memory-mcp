@@ -578,9 +578,87 @@ static TSNode resolve_func_name_fp(TSNode node, CBMLanguage lang, const char *ki
     return null_node;
 }
 
+bool cbm_cpp_file_declares_namespace(TSNode root, const char *source, const char *name) {
+    size_t name_len = name ? strlen(name) : 0;
+    TSNode stack[CBM_SZ_256];
+    int top = 0;
+    if (name_len > 0 && !ts_node_is_null(root)) {
+        stack[top++] = root;
+    }
+    while (top > 0) {
+        TSNode node = stack[--top];
+        uint32_t count = ts_node_named_child_count(node);
+        for (uint32_t i = 0; i < count; i++) {
+            TSNode child = ts_node_named_child(node, i);
+            const char *kind = ts_node_type(child);
+            uint32_t start = ts_node_start_byte(child);
+            if (strcmp(kind, "namespace_identifier") == 0 &&
+                ts_node_end_byte(child) - start == name_len &&
+                memcmp(source + start, name, name_len) == 0) {
+                return true;
+            }
+            bool container = cbm_is_namespace_scope_kind(CBM_LANG_CPP, kind) ||
+                             strcmp(kind, "nested_namespace_specifier") == 0 ||
+                             strcmp(kind, "declaration_list") == 0 ||
+                             strcmp(kind, "linkage_specification") == 0 ||
+                             strncmp(kind, "preproc_", strlen("preproc_")) == 0;
+            if (container && top < CBM_SZ_256) {
+                stack[top++] = child;
+            }
+        }
+    }
+    return false;
+}
+
+TSNode cbm_cpp_class_template_scope(TSNode scope, const char *source) {
+    TSNode primary = ts_node_child_by_field_name(scope, TS_FIELD("name"));
+    TSNode args = ts_node_child_by_field_name(scope, TS_FIELD("arguments"));
+    TSNode def = scope;
+    while (!ts_node_is_null(def) && strcmp(ts_node_type(def), "function_definition") != 0) {
+        def = ts_node_parent(def);
+    }
+    TSNode outer = ts_node_is_null(def) ? def : ts_node_parent(def);
+    while (!ts_node_is_null(outer) && !ts_node_is_null(ts_node_parent(outer)) &&
+           strcmp(ts_node_type(ts_node_parent(outer)), "template_declaration") == 0) {
+        outer = ts_node_parent(outer);
+    }
+    TSNode params =
+        ts_node_is_null(outer) || strcmp(ts_node_type(outer), "template_declaration") != 0
+            ? outer
+            : ts_node_child_by_field_name(outer, TS_FIELD("parameters"));
+    uint32_t count = ts_node_is_null(params) || ts_node_eq(params, outer)
+                         ? 0
+                         : ts_node_named_child_count(params);
+    bool own_parameters = count > 0 && strcmp(ts_node_type(scope), "template_type") == 0 &&
+                          !ts_node_is_null(primary) && !ts_node_is_null(args) &&
+                          ts_node_named_child_count(args) == count;
+    for (uint32_t i = 0; own_parameters && i < count; i++) {
+        TSNode param = ts_node_named_child(params, i);
+        TSNode name = ts_node_child_by_field_name(param, TS_FIELD("name"));
+        name = ts_node_is_null(name) ? ts_node_child_by_field_name(param, TS_FIELD("declarator"))
+                                     : name;
+        name = ts_node_is_null(name) ? param : name;
+        while (ts_node_named_child_count(name) > 0 &&
+               strcmp(ts_node_type(name), "identifier") != 0 &&
+               strcmp(ts_node_type(name), "type_identifier") != 0) {
+            name = ts_node_named_child(name, ts_node_named_child_count(name) - 1);
+        }
+        TSNode arg = ts_node_named_child(args, i);
+        arg = strcmp(ts_node_type(arg), "parameter_pack_expansion") == 0
+                  ? ts_node_named_child(arg, 0)
+                  : arg;
+        uint32_t len = ts_node_end_byte(name) - ts_node_start_byte(name);
+        own_parameters =
+            !ts_node_is_null(name) && len > 0 &&
+            ts_node_end_byte(arg) - ts_node_start_byte(arg) == len &&
+            memcmp(source + ts_node_start_byte(arg), source + ts_node_start_byte(name), len) == 0;
+    }
+    return own_parameters ? primary : scope;
+}
+
 // C++/CUDA: out-of-line method definitions name the function with a qualified
-// declarator (`Foo::bar`, or `ns::Foo::bar`). Return the immediate enclosing
-// class name (the scope segment directly left of the function name, e.g. "Foo"),
+// declarator (`Foo::bar`, or `ns::Foo::bar`). Return every scope segment left
+// of the function name, joined by '.' ("Foo", "ns.Foo"),
 // or NULL when the declarator is unqualified (a plain free function). Without
 // this, an out-of-line definition — whose class body lives declaration-only in a
 // header — would be recorded as a free Function with no link to its class.
@@ -613,26 +691,24 @@ char *cbm_cpp_out_of_line_parent_class(CBMArena *a, TSNode node, const char *sou
     if (ts_node_is_null(qid)) {
         return NULL;
     }
-    // The qualified_identifier's `scope` is the parent. For a nested scope
-    // (`ns::Foo`) descend through its `name` field to the innermost segment so
-    // the direct parent ("Foo") is returned, not the outer namespace.
-    TSNode scope = ts_node_child_by_field_name(qid, TS_FIELD("scope"));
-    if (ts_node_is_null(scope)) {
-        return NULL;
-    }
-    for (int depth = 0; depth < DECLARATOR_DEPTH_LIMIT; depth++) {
-        const char *sk = ts_node_type(scope);
-        if (strcmp(sk, "qualified_identifier") != 0 && strcmp(sk, "scoped_identifier") != 0) {
+    char *path = NULL;
+    for (int depth = 0; depth < DECLARATOR_DEPTH_LIMIT && !ts_node_is_null(qid); depth++) {
+        TSNode scope = ts_node_child_by_field_name(qid, TS_FIELD("scope"));
+        if (ts_node_is_null(scope)) {
             break;
         }
-        TSNode name = ts_node_child_by_field_name(scope, TS_FIELD("name"));
-        if (ts_node_is_null(name)) {
-            break;
+        char *segment = cbm_node_text(a, cbm_cpp_class_template_scope(scope, source), source);
+        if (segment && segment[0]) {
+            path = path ? cbm_arena_sprintf(a, "%s.%s", path, segment) : segment;
         }
-        scope = name;
+        TSNode name = ts_node_child_by_field_name(qid, TS_FIELD("name"));
+        const char *nk = ts_node_is_null(name) ? "" : ts_node_type(name);
+        bool nested =
+            strcmp(nk, "qualified_identifier") == 0 || strcmp(nk, "scoped_identifier") == 0;
+        TSNode none = {0};
+        qid = nested ? name : none;
     }
-    char *text = cbm_node_text(a, scope, source);
-    return (text && text[0]) ? text : NULL;
+    return path;
 }
 
 // R: resolve function_definition name from parent binary_operator lhs.
@@ -8833,13 +8909,20 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     // is scoped to its class and whose parent_class links it back (matching the
     // class node QN computed the same way) so DEFINES_METHOD edges resolve.
     if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
-        strcmp(ts_node_type(node), "function_definition") == 0) {
-        char *scope_name = cbm_cpp_out_of_line_parent_class(a, node, ctx->source);
+        strcmp(ts_node_type(func_node), "function_definition") == 0) {
+        char *scope_name = cbm_cpp_out_of_line_parent_class(a, func_node, ctx->source);
         if (scope_name && scope_name[0]) {
-            const char *class_qn = cbm_fqn_compute(a, ctx->project, ctx->rel_path, scope_name);
+            const char *class_qn =
+                ctx->enclosing_class_qn
+                    ? cbm_arena_sprintf(a, "%s.%s", ctx->enclosing_class_qn, scope_name)
+                    : cbm_fqn_compute(a, ctx->project, ctx->rel_path, scope_name);
+            const char *last = strrchr(scope_name, '.');
             def.qualified_name = cbm_arena_sprintf(a, "%s.%s", class_qn, name);
-            def.label = "Method";
-            def.parent_class = class_qn;
+            if (!cbm_cpp_file_declares_namespace(ctx->root, ctx->source,
+                                                 last ? last + 1 : scope_name)) {
+                def.label = "Method";
+                def.parent_class = class_qn;
+            }
         }
     }
 
