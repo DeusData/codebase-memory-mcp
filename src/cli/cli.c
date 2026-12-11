@@ -4780,21 +4780,66 @@ int cbm_remove_codex_hooks(const char *config_path) {
                                              CBM_TOML_CODEX_HOOK_REMOVE, false);
 }
 
-/* ── OpenCode MCP config (JSON with "mcp" key) ───────────────── */
+/* ── OpenCode MCP config (JSON: "mcp.servers.<name>") ──────────
+ *
+ * OpenCode's published schema (https://opencode.ai/config.json) keeps MCP
+ * servers under `mcp.servers`. A bare top-level `mcp.<name>` is still read but
+ * marked `"deprecated": true`, i.e. scheduled for removal, so it is not the
+ * entry we manage: we wrote that spelling up to 0.13.x and OpenCode kept
+ * whatever `mcp.servers` already said (#3307). */
+
+static const char *const cbm_opencode_mcp_servers_path[] = {"mcp", "servers"};
+static const char *const cbm_opencode_mcp_legacy_path[] = {"mcp"};
+
+/* Drop the entry an older installer wrote under the deprecated top-level key.
+ * Only an entry we own (our binary, the binary it replaced, or the bare
+ * command name) is removed; a foreign one is left alone because it is not
+ * ours to rewrite. Client-added keys on the duplicate go with it: they belong
+ * to a key that is going away, and the supported entry is written above.
+ * Removal is deliberately best-effort: the supported `mcp.servers` entry is
+ * already written, and a leftover deprecated duplicate must never turn a
+ * working activation into a failed one (#3307). */
+static void cbm_opencode_mcp_drop_legacy(const char *binary_path, const char *config_path) {
+    char *document = NULL;
+    size_t document_length = 0U;
+    if (cbm_json_like_read_document(config_path, &document, &document_length) != 0) {
+        free(document);
+        return;
+    }
+    int ownership = cbm_json_mcp_snapshot_ownership(
+        document, document_length, cbm_opencode_mcp_legacy_path, 1U, CBM_JSON_MCP_LOCAL_ARRAY,
+        CBM_DEFAULT_MCP_SERVER_NAME, NULL, binary_path, g_previous_managed_mcp_command, NULL);
+    if (ownership == CBM_JSON_LIKE_OBJECT_MATCH ||
+        ownership == CBM_JSON_LIKE_OBJECT_MATCH_WITH_EXTRAS) {
+        (void)cbm_json_like_remove_entry_if_unchanged(config_path, cbm_opencode_mcp_legacy_path, 1U,
+                                                      CBM_DEFAULT_MCP_SERVER_NAME, document,
+                                                      document_length);
+    }
+    free(document);
+}
 
 int cbm_upsert_opencode_mcp(const char *binary_path, const char *config_path) {
-    static const char *const path[] = {"mcp"};
-    return cbm_upsert_json_mcp(binary_path, config_path, path, 1U, CBM_JSON_MCP_LOCAL_ARRAY);
+    int result = cbm_upsert_json_mcp(binary_path, config_path, cbm_opencode_mcp_servers_path, 2U,
+                                     CBM_JSON_MCP_LOCAL_ARRAY);
+    if (result != CLI_OK) {
+        return result;
+    }
+    cbm_opencode_mcp_drop_legacy(binary_path, config_path);
+    return CLI_OK;
 }
 
 int cbm_remove_opencode_mcp(const char *config_path) {
-    static const char *const path[] = {"mcp"};
-    return cbm_remove_json_mcp(config_path, path, 1U, CBM_JSON_MCP_LOCAL_ARRAY, NULL);
+    int result = cbm_remove_json_mcp(config_path, cbm_opencode_mcp_servers_path, 2U,
+                                     CBM_JSON_MCP_LOCAL_ARRAY, NULL);
+    cbm_opencode_mcp_drop_legacy(NULL, config_path);
+    return result;
 }
 
 int cbm_remove_opencode_mcp_owned(const char *binary_path, const char *config_path) {
-    static const char *const path[] = {"mcp"};
-    return cbm_remove_json_mcp(config_path, path, 1U, CBM_JSON_MCP_LOCAL_ARRAY, binary_path);
+    int result = cbm_remove_json_mcp(config_path, cbm_opencode_mcp_servers_path, 2U,
+                                     CBM_JSON_MCP_LOCAL_ARRAY, binary_path);
+    cbm_opencode_mcp_drop_legacy(binary_path, config_path);
+    return result;
 }
 
 static int cbm_upsert_kilo_mcp(const char *binary_path, const char *config_path) {

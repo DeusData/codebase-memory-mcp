@@ -6309,10 +6309,12 @@ TEST(cli_opencode_moved_entry_without_authority_refuses_issue1630) {
      * remote rules) and stays refused. */
     const char *initial = "{\n"
                           "  \"mcp\": {\n"
-                          "    \"codebase-memory-mcp\": {\n"
-                          "      \"command\": "
+                          "    \"servers\": {\n"
+                          "      \"codebase-memory-mcp\": {\n"
+                          "        \"command\": "
                           "[\"C:\\\\cbm-definitely-missing\\\\codebase-memory-mcp.exe\"],\n"
-                          "      \"type\": \"local\"\n"
+                          "        \"type\": \"local\"\n"
+                          "      }\n"
                           "    }\n"
                           "  }\n"
                           "}\n";
@@ -6321,9 +6323,11 @@ TEST(cli_opencode_moved_entry_without_authority_refuses_issue1630) {
 #else
     const char *initial = "{\n"
                           "  \"mcp\": {\n"
-                          "    \"codebase-memory-mcp\": {\n"
-                          "      \"command\": [\"/old/place/codebase-memory-mcp\"],\n"
-                          "      \"type\": \"local\"\n"
+                          "    \"servers\": {\n"
+                          "      \"codebase-memory-mcp\": {\n"
+                          "        \"command\": [\"/old/place/codebase-memory-mcp\"],\n"
+                          "        \"type\": \"local\"\n"
+                          "      }\n"
                           "    }\n"
                           "  }\n"
                           "}\n";
@@ -6350,11 +6354,13 @@ TEST(cli_opencode_owns_backslash_command_issue1582) {
     snprintf(configpath, sizeof(configpath), "%s/opencode.json", tmpdir);
     const char *initial = "{\n"
                           "  \"mcp\": {\n"
-                          "    \"codebase-memory-mcp\": {\n"
-                          "      \"enabled\": true,\n"
-                          "      \"type\": \"local\",\n"
-                          "      \"command\": [\"C:\\\\Users\\\\Admin\\\\Programs\\\\"
+                          "    \"servers\": {\n"
+                          "      \"codebase-memory-mcp\": {\n"
+                          "        \"enabled\": true,\n"
+                          "        \"type\": \"local\",\n"
+                          "        \"command\": [\"C:\\\\Users\\\\Admin\\\\Programs\\\\"
                           "codebase-memory-mcp\\\\codebase-memory-mcp.exe\"]\n"
+                          "      }\n"
                           "    }\n"
                           "  }\n"
                           "}\n";
@@ -9143,9 +9149,9 @@ TEST(cli_agent_reinstall_preserves_foreign_policy_entries) {
         "\"env\":{\"KEEP\":\"1\"},\"userField\":\"copilot\"}}}\n",
         "{\"mcpServers\":{\"codebase-memory-mcp\":{\"command\":\"/opt/user-tool\","
         "\"args\":[],\"disabled\":true,\"userField\":\"factory\"}}}\n",
-        "{\"mcp\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+        "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
         "\"command\":[\"/opt/user-tool\"],\"enabled\":false,"
-        "\"userField\":\"opencode\"}}}\n",
+        "\"userField\":\"opencode\"}}}}\n",
         "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{"
         "\"command\":\"/opt/user-tool\",\"args\":[],\"enabled\":false,"
         "\"userField\":\"openclaw\"}}}}\n",
@@ -13289,12 +13295,14 @@ TEST(cli_opencode_accepts_entry_annotated_with_enabled_issue1630) {
     const char *original = "{\n"
                            "  \"$schema\": \"https://opencode.ai/config.json\",\n"
                            "  \"mcp\": {\n"
-                           "    \"codebase-memory-mcp\": {\n"
-                           "      \"enabled\": true,\n"
-                           "      \"type\": \"local\",\n"
-                           "      \"command\": [\n"
-                           "        \"/usr/local/bin/codebase-memory-mcp\"\n"
-                           "      ]\n"
+                           "    \"servers\": {\n"
+                           "      \"codebase-memory-mcp\": {\n"
+                           "        \"enabled\": true,\n"
+                           "        \"type\": \"local\",\n"
+                           "        \"command\": [\n"
+                           "          \"/usr/local/bin/codebase-memory-mcp\"\n"
+                           "        ]\n"
+                           "      }\n"
                            "    }\n"
                            "  }\n"
                            "}\n";
@@ -13328,12 +13336,14 @@ TEST(cli_opencode_still_refuses_foreign_command_issue1630) {
     snprintf(config_path, sizeof(config_path), "%s/opencode.json", tmpdir);
     const char *original = "{\n"
                            "  \"mcp\": {\n"
-                           "    \"codebase-memory-mcp\": {\n"
-                           "      \"enabled\": true,\n"
-                           "      \"type\": \"local\",\n"
-                           "      \"command\": [\n"
-                           "        \"/opt/somebody-elses/binary\"\n"
-                           "      ]\n"
+                           "    \"servers\": {\n"
+                           "      \"codebase-memory-mcp\": {\n"
+                           "        \"enabled\": true,\n"
+                           "        \"type\": \"local\",\n"
+                           "        \"command\": [\n"
+                           "          \"/opt/somebody-elses/binary\"\n"
+                           "        ]\n"
+                           "      }\n"
                            "    }\n"
                            "  }\n"
                            "}\n";
@@ -13349,6 +13359,271 @@ TEST(cli_opencode_still_refuses_foreign_command_issue1630) {
         FAIL("an entry pointing at a foreign binary must still be refused");
     if (!unchanged)
         FAIL("a refused entry must be left byte-identical");
+    PASS();
+}
+
+/* #3307: OpenCode's published schema (https://opencode.ai/config.json) keeps
+ * MCP servers under `mcp.servers`; the bare top-level `mcp.<name>` spelling is
+ * still read but `"deprecated": true`, i.e. scheduled for removal. We wrote
+ * that spelling, so the entry OpenCode manages was never created or refreshed
+ * and the installer still reported success. */
+TEST(cli_opencode_writes_mcp_servers_key_issue3307) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-opencode-servers-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char config_path[512];
+    snprintf(config_path, sizeof(config_path), "%s/opencode.jsonc", tmpdir);
+    const char *original = "{\n"
+                           "  \"$schema\": \"https://opencode.ai/config.json\",\n"
+                           "  \"theme\": \"dark\"\n"
+                           "}\n";
+    write_test_file(config_path, original);
+
+    int rc = cbm_upsert_opencode_mcp("/usr/local/bin/codebase-memory-mcp", config_path);
+
+    char *after = read_test_file_alloc(config_path);
+    yyjson_doc *doc = after ? yyjson_read(after, strlen(after), 0) : NULL;
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *mcp = yyjson_obj_get(root, "mcp");
+    yyjson_val *entry = yyjson_obj_get(yyjson_obj_get(mcp, "servers"), "codebase-memory-mcp");
+    yyjson_val *command = entry ? yyjson_obj_get(entry, "command") : NULL;
+    bool servers_written = command && yyjson_is_arr(command) && yyjson_arr_size(command) == 1U &&
+                           yyjson_get_str(yyjson_arr_get(command, 0U)) != NULL &&
+                           strcmp(yyjson_get_str(yyjson_arr_get(command, 0U)),
+                                  "/usr/local/bin/codebase-memory-mcp") == 0;
+    bool no_duplicate = mcp && yyjson_obj_get(mcp, "codebase-memory-mcp") == NULL;
+    yyjson_val *theme = yyjson_obj_get(root, "theme");
+    bool theme_kept = theme && yyjson_get_str(theme) && strcmp(yyjson_get_str(theme), "dark") == 0;
+    if (doc)
+        yyjson_doc_free(doc);
+    free(after);
+    test_rmdir_r(tmpdir);
+    if (rc != 0)
+        FAIL("upserting the supported mcp.servers entry must succeed");
+    if (!servers_written)
+        FAIL("the installer must write mcp.servers.codebase-memory-mcp");
+    if (!no_duplicate)
+        FAIL("no deprecated top-level mcp.codebase-memory-mcp may be added");
+    if (!theme_kept)
+        FAIL("unrelated top-level keys must be preserved");
+    PASS();
+}
+
+/* The harmful half of #3307: a `mcp.servers` entry left by an older install
+ * (here the portable bare-name form, which our ownership rule already treats
+ * as ours) must be refreshed to the binary being installed. Writing only the
+ * deprecated key left it pointing at a stale binary forever. */
+TEST(cli_opencode_refreshes_servers_entry_issue3307) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-opencode-refresh-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char config_path[512];
+    snprintf(config_path, sizeof(config_path), "%s/opencode.json", tmpdir);
+    const char *original = "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+                           "\"command\":[\"codebase-memory-mcp\"]}}}}\n";
+    write_test_file(config_path, original);
+
+    int rc = cbm_upsert_opencode_mcp("/usr/local/bin/codebase-memory-mcp", config_path);
+
+    char *after = read_test_file_alloc(config_path);
+    yyjson_doc *doc = after ? yyjson_read(after, strlen(after), 0) : NULL;
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *mcp = yyjson_obj_get(root, "mcp");
+    yyjson_val *entry = yyjson_obj_get(yyjson_obj_get(mcp, "servers"), "codebase-memory-mcp");
+    yyjson_val *command = entry ? yyjson_obj_get(entry, "command") : NULL;
+    bool refreshed = command && yyjson_is_arr(command) &&
+                     yyjson_get_str(yyjson_arr_get(command, 0U)) != NULL &&
+                     strcmp(yyjson_get_str(yyjson_arr_get(command, 0U)),
+                            "/usr/local/bin/codebase-memory-mcp") == 0;
+    bool no_duplicate = mcp && yyjson_obj_get(mcp, "codebase-memory-mcp") == NULL;
+    if (doc)
+        yyjson_doc_free(doc);
+    free(after);
+    test_rmdir_r(tmpdir);
+    if (rc != 0)
+        FAIL("refreshing the supported entry must succeed");
+    if (!refreshed)
+        FAIL("an owned mcp.servers entry must be refreshed to the installed binary");
+    if (!no_duplicate)
+        FAIL("no deprecated top-level mcp.codebase-memory-mcp may be added");
+    PASS();
+}
+
+/* #3307: an upgrade from an installer that wrote the deprecated key leaves our
+ * own top-level entry behind. Once `mcp.servers` carries the server, that
+ * duplicate is dead weight and must go - otherwise the user keeps two entries
+ * for one server, one of them ignored. */
+TEST(cli_opencode_migrates_owned_legacy_entry_issue3307) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-opencode-migrate-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char config_path[512];
+    snprintf(config_path, sizeof(config_path), "%s/opencode.jsonc", tmpdir);
+    const char *original = "{\n"
+                           "  \"mcp\": {\n"
+                           "    \"servers\": {\n"
+                           "      \"codebase-memory-mcp\": "
+                           "{\"type\": \"local\", \"command\": [\"/usr/local/bin/codebase-memory-mcp\"]}\n"
+                           "    },\n"
+                           "    \"codebase-memory-mcp\": {\"type\": \"local\", \"command\": "
+                           "[\"codebase-memory-mcp\"], \"enabled\": true}\n"
+                           "  }\n"
+                           "}\n";
+    write_test_file(config_path, original);
+
+    int rc = cbm_upsert_opencode_mcp("/usr/local/bin/codebase-memory-mcp", config_path);
+
+    char *after = read_test_file_alloc(config_path);
+    yyjson_doc *doc = after ? yyjson_read(after, strlen(after), 0) : NULL;
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *mcp = yyjson_obj_get(root, "mcp");
+    yyjson_val *servers = mcp ? yyjson_obj_get(mcp, "servers") : NULL;
+    bool servers_kept =
+        servers && yyjson_obj_get(servers, "codebase-memory-mcp") != NULL;
+    bool legacy_dropped = mcp && yyjson_obj_get(mcp, "codebase-memory-mcp") == NULL;
+    if (doc)
+        yyjson_doc_free(doc);
+    free(after);
+    test_rmdir_r(tmpdir);
+    if (rc != 0)
+        FAIL("an owned deprecated entry must not fail the activation");
+    if (!servers_kept)
+        FAIL("the supported mcp.servers entry must survive the migration");
+    if (!legacy_dropped)
+        FAIL("our own deprecated top-level entry must be removed after the migration");
+    PASS();
+}
+
+/* #3307 reproduction B: a leftover top-level entry pointing at a path this
+ * machine does not own (the reporter's was a binary from another machine) used
+ * to fail the whole activation even though `mcp.servers` was present and
+ * working. A deprecated key we do not own is not ours to rewrite - and not
+ * ours to fail on. */
+TEST(cli_opencode_ignores_foreign_legacy_entry_issue3307) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-opencode-legacy-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char config_path[512];
+    snprintf(config_path, sizeof(config_path), "%s/opencode.jsonc", tmpdir);
+    const char *original = "{\n"
+                           "  \"mcp\": {\n"
+                           "    \"servers\": {\n"
+                           "      \"codebase-memory-mcp\": "
+                           "{\"type\": \"local\", \"command\": [\"/usr/local/bin/codebase-memory-mcp\"]}\n"
+                           "    },\n"
+                           "    \"codebase-memory-mcp\": {\"type\": \"local\", \"command\": "
+                           "[\"/home/otheruser/.local/bin/codebase-memory-mcp\"]}\n"
+                           "  }\n"
+                           "}\n";
+    write_test_file(config_path, original);
+
+    int rc = cbm_upsert_opencode_mcp("/usr/local/bin/codebase-memory-mcp", config_path);
+
+    char *after = read_test_file_alloc(config_path);
+    yyjson_doc *doc = after ? yyjson_read(after, strlen(after), 0) : NULL;
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *mcp = yyjson_obj_get(root, "mcp");
+    yyjson_val *legacy = mcp ? yyjson_obj_get(mcp, "codebase-memory-mcp") : NULL;
+    yyjson_val *legacy_command = legacy ? yyjson_obj_get(legacy, "command") : NULL;
+    bool legacy_preserved =
+        legacy_command && yyjson_get_str(yyjson_arr_get(legacy_command, 0U)) != NULL &&
+        strcmp(yyjson_get_str(yyjson_arr_get(legacy_command, 0U)),
+               "/home/otheruser/.local/bin/codebase-memory-mcp") == 0;
+    bool legacy_shape_intact = legacy && yyjson_obj_size(legacy) == 2U;
+    if (doc)
+        yyjson_doc_free(doc);
+    free(after);
+    test_rmdir_r(tmpdir);
+    if (rc != 0)
+        FAIL("a foreign deprecated entry must not abort the activation");
+    if (!legacy_preserved)
+        FAIL("a deprecated entry we do not own must be left as the user wrote it");
+    if (!legacy_shape_intact)
+        FAIL("a deprecated entry we do not own must keep exactly its own keys");
+    PASS();
+}
+
+/* The supported write runs first on purpose: when it fails, the deprecated
+ * entry must survive untouched. Deleting it first would leave a config that is
+ * neither migrated nor preserved. */
+TEST(cli_opencode_keeps_owned_legacy_when_servers_upsert_fails_issue3307) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-opencode-order-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char config_path[512];
+    snprintf(config_path, sizeof(config_path), "%s/opencode.jsonc", tmpdir);
+    const char *original = "{\n"
+                           "  \"mcp\": {\n"
+                           "    \"servers\": {\n"
+                           "      \"codebase-memory-mcp\": "
+                           "{\"type\": \"local\", \"command\": [\"/opt/other/bin/codebase-memory-mcp\"]}\n"
+                           "    },\n"
+                           "    \"codebase-memory-mcp\": {\"type\": \"local\", \"command\": "
+                           "[\"codebase-memory-mcp\"]}\n"
+                           "  }\n"
+                           "}\n";
+    write_test_file(config_path, original);
+
+    int rc = cbm_upsert_opencode_mcp("/usr/local/bin/codebase-memory-mcp", config_path);
+
+    char *after = read_test_file_alloc(config_path);
+    bool unchanged = after && strcmp(after, original) == 0;
+    free(after);
+    test_rmdir_r(tmpdir);
+    if (rc == 0)
+        FAIL("a foreign mcp.servers entry must still fail the upsert");
+    if (!unchanged)
+        FAIL("a failed upsert must not touch the deprecated entry");
+    PASS();
+}
+
+/* Uninstall must clean the key the installer now owns, and the deprecated key
+ * older installers left behind, without touching other servers. */
+TEST(cli_opencode_uninstall_removes_both_keys_issue3307) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-opencode-uninstall-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char config_path[512];
+    snprintf(config_path, sizeof(config_path), "%s/opencode.jsonc", tmpdir);
+    const char *original = "{\n"
+                           "  \"mcp\": {\n"
+                           "    \"servers\": {\n"
+                           "      \"codebase-memory-mcp\": "
+                           "{\"type\": \"local\", \"command\": [\"/usr/local/bin/codebase-memory-mcp\"]},\n"
+                           "      \"other-server\": {\"type\": \"local\", \"command\": [\"/usr/bin/other\"]}\n"
+                           "    },\n"
+                           "    \"codebase-memory-mcp\": {\"type\": \"local\", \"command\": "
+                           "[\"codebase-memory-mcp\"]}\n"
+                           "  }\n"
+                           "}\n";
+    write_test_file(config_path, original);
+
+    int rc = cbm_remove_opencode_mcp_owned("/usr/local/bin/codebase-memory-mcp", config_path);
+
+    char *after = read_test_file_alloc(config_path);
+    yyjson_doc *doc = after ? yyjson_read(after, strlen(after), 0) : NULL;
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *mcp = yyjson_obj_get(root, "mcp");
+    yyjson_val *servers = mcp ? yyjson_obj_get(mcp, "servers") : NULL;
+    bool both_gone = mcp && yyjson_obj_get(mcp, "codebase-memory-mcp") == NULL &&
+                     servers && yyjson_obj_get(servers, "codebase-memory-mcp") == NULL;
+    bool other_kept = servers && yyjson_obj_get(servers, "other-server") != NULL;
+    if (doc)
+        yyjson_doc_free(doc);
+    free(after);
+    test_rmdir_r(tmpdir);
+    if (rc != 0)
+        FAIL("uninstall of our own entries must succeed");
+    if (!both_gone)
+        FAIL("uninstall must remove both the supported and the deprecated entry");
+    if (!other_kept)
+        FAIL("uninstall must not touch other servers");
     PASS();
 }
 
@@ -22157,6 +22432,12 @@ SUITE(cli_b) {
     RUN_TEST(cli_opencode_prefers_existing_jsonc_config_discussion1560);
     RUN_TEST(cli_opencode_accepts_entry_annotated_with_enabled_issue1630);
     RUN_TEST(cli_opencode_still_refuses_foreign_command_issue1630);
+    RUN_TEST(cli_opencode_writes_mcp_servers_key_issue3307);
+    RUN_TEST(cli_opencode_refreshes_servers_entry_issue3307);
+    RUN_TEST(cli_opencode_migrates_owned_legacy_entry_issue3307);
+    RUN_TEST(cli_opencode_ignores_foreign_legacy_entry_issue3307);
+    RUN_TEST(cli_opencode_keeps_owned_legacy_when_servers_upsert_fails_issue3307);
+    RUN_TEST(cli_opencode_uninstall_removes_both_keys_issue3307);
     RUN_TEST(cli_uninstall_help_does_not_uninstall_issue1038);
     RUN_TEST(cli_opencode_config_dir_detects_without_retargeting_global_json);
     RUN_TEST(cli_kiro_and_hermes_homes_are_honored);
