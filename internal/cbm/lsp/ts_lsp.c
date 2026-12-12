@@ -5718,6 +5718,11 @@ static void infer_implicit_returns(TSLSPContext *ctx, TSNode root, CBMTypeRegist
         if (patched)
             patched->signature = new_sig;
     }
+    /* The return expressions above were evaluated without their function's
+     * parameters and locals in scope: `return o.parentNode(x)` typed `o` as
+     * unknown. The memo is keyed by node alone, so the file walk would read
+     * those results back for the same nodes; drop them. */
+    ctx->eval_memo = NULL;
 }
 
 /* Interface methods are synthesized after definition extraction and therefore

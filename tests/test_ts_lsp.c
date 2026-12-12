@@ -221,6 +221,16 @@ TEST(tslsp_param_simple) {
     PASS();
 }
 
+/* Return-type inference must not memoize the receiver as unknown. */
+TEST(tslsp_param_receiver_in_unannotated_return) {
+    CBMFileResult *r = extract_ts("class Opts { parentNode(n: string): string { return n; } }\n"
+                                  "function viaReturn(o: Opts) { return o.parentNode('x'); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "viaReturn", "Opts.parentNode"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(tslsp_param_multi) {
     CBMFileResult *r = extract_ts("class Logger { info(msg: string): void {} }\n"
                                   "class Config { get(key: string): string { return ''; } }\n"
@@ -5256,6 +5266,7 @@ SUITE(ts_lsp) {
 
     /* Category 1: param type inference */
     RUN_TEST(tslsp_param_simple);
+    RUN_TEST(tslsp_param_receiver_in_unannotated_return);
     RUN_TEST(tslsp_param_multi);
     RUN_TEST(tslsp_param_arrow);
     RUN_TEST(tslsp_param_optional);
