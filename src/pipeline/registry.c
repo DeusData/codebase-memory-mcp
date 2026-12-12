@@ -502,6 +502,21 @@ void cbm_registry_reach_cache_end(void) {
  * caller's import_map — they outlive the cache scope. */
 static CBM_TLS CBMHashTable *_import_map_cache = NULL;
 
+/* The names the current file's imports bind through a path that starts inside
+ * the project (cbm_registry_project_names_begin). Borrowed from the caller. */
+static CBM_TLS const char *const *_project_names = NULL;
+static CBM_TLS int _project_name_count = 0;
+
+void cbm_registry_project_names_begin(const char *const *names, int count) {
+    _project_names = names;
+    _project_name_count = names ? count : 0;
+}
+
+void cbm_registry_project_names_end(void) {
+    _project_names = NULL;
+    _project_name_count = 0;
+}
+
 void cbm_registry_import_map_cache_begin(const char **keys, const char **vals, int count) {
     if (_import_map_cache) {
         cbm_ht_free(_import_map_cache);
@@ -3478,9 +3493,11 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
 /* Whether a qualified callee names a namespace of this project, judged from
  * what the registry knows. Its root segment, the part before the first `.` or
  * `::`, must be one of:
- *   - a name a project import binds (the import map holds the imports that
- *     resolved to project code, so `use std::sync::atomic::AtomicUsize` is
- *     not there and `use crate::util::Helper` is);
+ *   - a name an import of this file binds through a path starting inside the
+ *     project (`use crate::loom::cell::UnsafeCell`, `use super::Thing`, a
+ *     workspace crate), whether or not that import resolved: a re-export
+ *     often does not. `use std::...` and a dependency's path never count;
+ *   - a name the import map holds (an import that resolved to project code);
  *   - a namespace the caller sits in or under: the matched candidate's QN,
  *     less the callee's own tail, is the caller's module or an ancestor of it
  *     (`other::Other::new()` beside `mod other;`).
@@ -3494,6 +3511,12 @@ static bool qualified_root_names_project(const char *callee_name, const char *ca
     size_t root_len = strcspn(callee_name, ".:");
     if (root_len == 0) {
         return false;
+    }
+    for (int i = 0; i < _project_name_count; i++) {
+        if (strlen(_project_names[i]) == root_len &&
+            strncmp(_project_names[i], callee_name, root_len) == 0) {
+            return true;
+        }
     }
     for (int i = 0; import_keys && i < import_count; i++) {
         if (import_keys[i] && strlen(import_keys[i]) == root_len &&
@@ -3537,6 +3560,11 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
          * answers only when the callee's root names this project's own
          * namespace; a dependency's name that ends alike abstains, as it did
          * before. */
+        /* A Rust path is written with `::`; a `.` there is a method call on a
+         * value, whose name only happens to match a module or type. */
+        if (lang == CBM_LANG_RUST && strchr(callee_name, '.')) {
+            return empty_result();
+        }
         const char *q = qualified_suffix_match(arr, callee_name, skip_members ? r : NULL);
         if (q &&
             qualified_root_names_project(callee_name, q, module_qn, import_keys, import_count)) {

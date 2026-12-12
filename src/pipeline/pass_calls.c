@@ -1698,6 +1698,12 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
                                      cbm_pipeline_lsp_allow_tail_match(files[i].language));
 
         /* Resolve each call */
+        const char *project_names[CBM_SZ_256];
+        if (files[i].language == CBM_LANG_RUST) {
+            cbm_registry_project_names_begin(
+                project_names, cbm_pipeline_rust_project_import_names(ctx, rel, &result->imports,
+                                                                      project_names, CBM_SZ_256));
+        }
         cbm_external_import_index_t ext_imports = {0};
         cbm_spawn_file_begin(result->imports.items, result->imports.count);
         cbm_site_file_t site;
@@ -1721,6 +1727,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         }
         cbm_pipeline_site_bind_end(&site, ctx->gbuf);
         cbm_spawn_file_end();
+        cbm_registry_project_names_end();
         cbm_pipeline_external_import_index_free(&ext_imports);
         cbm_pipeline_lsp_index_free(&lsp_index);
 

@@ -25909,6 +25909,72 @@ TEST(pipeline_base_with_constructor_inherits_parallel_issue2874) {
     return base_with_constructor_case(55);
 }
 
+/* #2924: past the registry's candidate cap (300 `new` / `index` definitions
+ * here), a Rust path still binds when its root is imported through a path that
+ * starts in the project, even where the import itself does not resolve (a
+ * re-export). A `.` callee is a method call on a value and stays unbound. Runs
+ * on both resolvers. */
+static int rust_past_cap_import_root_case(bool sequential) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_cap_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml", "[workspace]\nmembers = [\"app\"]\n");
+    write_temp_file(tmp, "app/Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "app/src/lib.rs", "mod sync;\nmod loom;\nmod mocks;\nmod server;\n");
+    write_temp_file(tmp, "app/src/loom.rs",
+                    "pub(crate) mod cell {\n    pub(crate) use crate::mocks::UnsafeCell;\n}\n");
+    write_temp_file(tmp, "app/src/mocks.rs",
+                    "pub struct UnsafeCell;\nimpl UnsafeCell {\n"
+                    "    pub fn new() -> Self { UnsafeCell }\n}\n");
+    write_temp_file(tmp, "app/src/server.rs", "pub fn index() {}\n");
+    write_temp_file(tmp, "app/src/sync.rs",
+                    "use crate::loom::cell::UnsafeCell;\n\n"
+                    "fn run_cell() {\n    UnsafeCell::new();\n}\n\n"
+                    "fn run_value(server: Remote) {\n    server.index();\n}\n");
+    for (int i = 0; i < 300; i++) {
+        char name[64];
+        char body[192];
+        snprintf(name, sizeof(name), "app/src/pad/p%d.rs", i);
+        snprintf(body, sizeof(body),
+                 "pub struct P%d;\nimpl P%d {\n    pub fn new() -> Self { P%d }\n"
+                 "    pub fn index(&self) {}\n}\n",
+                 i, i, i);
+        write_temp_file(tmp, name, body);
+    }
+    if (sequential) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/rust_cap.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    ASSERT_EQ(run_rc, 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    bool cell = pyn_edge(s, project, "app.src.sync.run_cell", "app.src.mocks.UnsafeCell.new",
+                         "CALLS");
+    bool value = pyn_edge(s, project, "app.src.sync.run_value", "app.src.server.index", "CALLS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_TRUE(cell);
+    ASSERT_FALSE(value);
+    PASS();
+}
+
+TEST(pipeline_rust_past_cap_import_root_sequential_issue2924) {
+    return rust_past_cap_import_root_case(true);
+}
+TEST(pipeline_rust_past_cap_import_root_parallel_issue2924) {
+    return rust_past_cap_import_root_case(false);
+}
+
 /* The fixtures of the #1548 pipeline tests. */
 static const char pyn_web_py[] = "from flask import Flask\n"
                                  "\n"
@@ -41540,6 +41606,8 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_modern);
     RUN_TEST(pipeline_base_with_constructor_inherits_sequential_issue2874);
     RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
+    RUN_TEST(pipeline_rust_past_cap_import_root_sequential_issue2924);
+    RUN_TEST(pipeline_rust_past_cap_import_root_parallel_issue2924);
     RUN_TEST(pipeline_csharp_local_function_calls_keep_enclosing_method_issue2964);
     RUN_TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964);
     RUN_TEST(pipeline_csharp_extension_member_calls_keep_method_issue2964);

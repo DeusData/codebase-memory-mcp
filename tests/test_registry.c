@@ -1094,6 +1094,38 @@ TEST(resolve_past_cap_rust_sibling_namespace_and_import_resolve_issue2924) {
     PASS();
 }
 
+TEST(resolve_past_cap_rust_project_import_name_resolves_issue2924) {
+    /* `use crate::loom::cell::UnsafeCell;` through a re-export: the import does
+     * not resolve, but its path starts in the project. */
+    cbm_registry_t *r = crowded_registry("new", "Method");
+    cbm_registry_add(r, "new", "proj.mocks.UnsafeCell.new", "Method", false);
+    const char *names[] = {"UnsafeCell"};
+    cbm_registry_project_names_begin(names, 1);
+    cbm_resolution_t res = cbm_registry_resolve_lang(r, "UnsafeCell::new", "proj.sync.x", NULL,
+                                                     NULL, 0, CBM_LANG_RUST);
+    cbm_registry_project_names_end();
+    ASSERT_TRUE(resolves_to(res, "proj.mocks.UnsafeCell.new"));
+    /* The names end with their file. */
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "UnsafeCell::new", "proj.sync.x", NULL,
+                                                     NULL, 0, CBM_LANG_RUST)));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_rust_method_call_abstains_issue2924) {
+    /* `server.index()` is a method call on a value, not a path into the module
+     * `server` that happens to sit beside the caller. */
+    cbm_registry_t *r = crowded_registry("index", "Method");
+    cbm_registry_add(r, "index", "proj.src.server.index", "Function", false);
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_call_lang(r, "server.index", "proj.src.sync", NULL,
+                                                          NULL, 0, CBM_LANG_RUST)));
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_call_lang(r, "server::index", "proj.src.sync",
+                                                           NULL, NULL, 0, CBM_LANG_RUST),
+                            "proj.src.server.index"));
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(resolve_past_cap_go_external_package_abstains_issue2924) {
     /* `http.Get` on net/http, with a project package of the same name. */
     cbm_registry_t *r = crowded_registry("Get", "Function");
@@ -4097,6 +4129,8 @@ SUITE(registry) {
     RUN_TEST(resolve_qualified_callee_past_candidate_cap_issue2924);
     RUN_TEST(resolve_past_cap_rust_dependency_root_abstains_issue2924);
     RUN_TEST(resolve_past_cap_rust_sibling_namespace_and_import_resolve_issue2924);
+    RUN_TEST(resolve_past_cap_rust_project_import_name_resolves_issue2924);
+    RUN_TEST(resolve_past_cap_rust_method_call_abstains_issue2924);
     RUN_TEST(resolve_past_cap_go_external_package_abstains_issue2924);
     RUN_TEST(resolve_past_cap_ruby_external_constant_abstains_issue2924);
     RUN_TEST(resolve_past_cap_base_name_leaves_members_out_issue2924);
