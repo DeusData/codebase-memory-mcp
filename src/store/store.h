@@ -635,6 +635,17 @@ int cbm_store_find_nodes_by_name(cbm_store_t *s, const char *project, const char
 int cbm_store_find_nodes_by_name_any(cbm_store_t *s, const char *name, cbm_node_t **out,
                                      int *count);
 
+/* Existing nodes first. A lookup that resolves ONE node from a bare name, or
+ * from a QN suffix or base spelled by the caller, returns a node main already
+ * had: when a node without the typed-only mark (cbm.h CBM_PROP_TYPED_ONLY; a
+ * node main never had, such as a signature) is among its rows, the marked rows
+ * are dropped. A marked node is returned only when nothing else has the name,
+ * and its qualified name always reaches it. Listings show both and do not ask
+ * this; a marked row carries its mark. Frees the dropped rows' fields, keeps
+ * the order of the rest and returns their count (cbm_store_free_nodes takes
+ * it). */
+int cbm_store_nodes_prefer_unmarked(cbm_node_t *nodes, int count);
+
 /* Find nodes by label. */
 int cbm_store_find_nodes_by_label(cbm_store_t *s, const char *project, const char *label,
                                   cbm_node_t **out, int *count);

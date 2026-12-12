@@ -100,6 +100,7 @@ enum {
 #include "callable_sig.h"        /* cbm_qn_callable_base_len: base-match tier */
 #include "foundation/mem_core.h" /* cbm_alloc: pattern buffers */
 #include "foundation/str_util.h"
+#include "cbm.h" /* CBM_PROP_TYPED_ONLY: cbm_store_nodes_prefer_unmarked */
 
 #define XXH_INLINE_ALL
 #include "xxhash/xxhash.h"
@@ -12630,6 +12631,30 @@ void cbm_store_free_nodes(cbm_node_t *nodes, int count) {
         cbm_node_free_fields(&nodes[i]);
     }
     free(nodes);
+}
+
+static bool store_node_typed_only(const cbm_node_t *n) {
+    return n->properties_json &&
+           strstr(n->properties_json, "\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"");
+}
+
+int cbm_store_nodes_prefer_unmarked(cbm_node_t *nodes, int count) {
+    bool unmarked = false;
+    for (int i = 0; i < count && !unmarked; i++) {
+        unmarked = !store_node_typed_only(&nodes[i]);
+    }
+    if (!unmarked) {
+        return count;
+    }
+    int kept = 0;
+    for (int i = 0; i < count; i++) {
+        if (store_node_typed_only(&nodes[i])) {
+            cbm_node_free_fields(&nodes[i]);
+            continue;
+        }
+        nodes[kept++] = nodes[i];
+    }
+    return kept;
 }
 
 void cbm_store_free_edges(cbm_edge_t *edges, int count) {
