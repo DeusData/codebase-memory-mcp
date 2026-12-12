@@ -807,6 +807,75 @@ static const char *resolve_path_to_type_qn(RustLSPContext *ctx, const char *path
     return qn; /* may not be registered yet but caller can still wrap as NAMED */
 }
 
+/* Whether a bare type name reaches the parser through a `use` of THIS project:
+ * `crate::`, `self::`, `super::`, or a declared workspace member. A name mapped
+ * to an external crate is never probed -- binding `use reqwest::Client;` to the
+ * project's own `Client` is exactly the confident-but-wrong edge this guard
+ * exists to prevent. */
+static bool rust_use_names_project_crate(const RustLSPContext *ctx, const char *name) {
+    if (!ctx || !name) {
+        return false;
+    }
+    for (int i = 0; i < ctx->use_count; i++) {
+        const char *local = ctx->use_local_names[i];
+        const char *path = ctx->use_module_paths[i];
+        if (!local || !path || strcmp(local, name) != 0) {
+            continue;
+        }
+        if (strncmp(path, "crate::", 7) == 0 || strncmp(path, "self::", 6) == 0 ||
+            strncmp(path, "super::", 7) == 0) {
+            return true;
+        }
+        if (ctx->cargo_manifest) {
+            const char *sep = strstr(path, "::");
+            size_t head_len = sep ? (size_t)(sep - path) : strlen(path);
+            char head[128];
+            if (head_len > 0 && head_len < sizeof(head)) {
+                memcpy(head, path, head_len);
+                head[head_len] = '\0';
+                if (cbm_cargo_find_member(ctx->cargo_manifest, head)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+    return false;
+}
+
+/* The one registered type whose last QN segment is `name`, or NULL when the
+ * registry's short-name index has not been built, holds no such type, or holds
+ * two different QNs that share the segment. The registry index is a prefilter,
+ * so the last segment is compared exactly. This is the whole lookup: the index
+ * is built once per registry (cbm_registry_finalize), so probing a name costs
+ * its bucket, never a walk of the types. */
+static const char *rust_unique_registered_type(const CBMTypeRegistry *reg, const char *name) {
+    if (!reg || !name || !name[0] || reg->type_short_bucket_count <= 0) {
+        return NULL;
+    }
+    CBMTypeShortIter it;
+    cbm_registry_types_by_short_name(reg, name, &it);
+    const char *hit = NULL;
+    for (int p = cbm_type_short_iter_next(&it); p >= 0; p = cbm_type_short_iter_next(&it)) {
+        if (p >= reg->type_count) {
+            continue;
+        }
+        const char *qn = reg->types[p].qualified_name;
+        if (!qn) {
+            continue;
+        }
+        const char *dot = strrchr(qn, '.');
+        if (!dot || strcmp(dot + 1, name) != 0) {
+            continue;
+        }
+        if (hit && strcmp(hit, qn) != 0) {
+            return NULL;
+        }
+        hit = qn;
+    }
+    return hit;
+}
+
 const CBMType *rust_parse_type_node(RustLSPContext *ctx, TSNode node) {
     if (ts_node_is_null(node)) {
         return cbm_type_unknown();
@@ -835,6 +904,20 @@ const CBMType *rust_parse_type_node(RustLSPContext *ctx, TSNode node) {
             return cbm_type_named(ctx->arena, ctx->self_type_qn);
         }
         const char *qn = rust_resolve_path_expr(ctx, name);
+        /* A use-mapped spelling this project owns but the registry does not
+         * hold (a crate-rooted re-export: `use alpha::{Entry, Session};`)
+         * names its type by construction; the short-name index resolves it
+         * when exactly one registered type answers to the bare name. Only
+         * project-crate spellings are probed, and only against a finalized
+         * registry index -- an external import or an unindexed registry stays
+         * fail-closed. */
+        if (ctx->registry && !cbm_registry_lookup_type(ctx->registry, qn) &&
+            rust_use_names_project_crate(ctx, name)) {
+            const char *registered = rust_unique_registered_type(ctx->registry, name);
+            if (registered) {
+                qn = registered;
+            }
+        }
         return cbm_type_named(ctx->arena, qn);
     }
 

@@ -615,6 +615,115 @@ TEST(rustlsp_shared_registry_resolves_like_per_file) {
     PASS();
 }
 
+/* ── Project-crate short-name probe (#2605 follow-up) ───────────────────
+ *
+ * `use crate::{Entry, Session};` maps the bare name to a crate-rooted spelling
+ * that no registry entry matches, so the receiver stays untyped and the call
+ * falls to the textual fallback. The probe lifts it, but only when the use
+ * names this project and exactly one registered type answers to the bare name. */
+static void rustlsp_probe_lspdefs(const CBMRustLSPDef *src, CBMLSPDef *dst, int n) {
+    memset(dst, 0, sizeof(CBMLSPDef) * (size_t)n);
+    for (int i = 0; i < n; i++) {
+        dst[i].qualified_name = src[i].qualified_name;
+        dst[i].short_name = src[i].short_name;
+        dst[i].label = src[i].label;
+        dst[i].receiver_type = src[i].receiver_type;
+        dst[i].def_module_qn = src[i].def_module_qn;
+        dst[i].lang = CBM_LANG_RUST;
+    }
+}
+
+/* `Session` lives in another module of the project, so `crate::Session` is not
+ * the registered QN: only the short-name index can name it. */
+static void rustlsp_probe_defs(CBMRustLSPDef *defs) {
+    memset(defs, 0, sizeof(CBMRustLSPDef) * 2);
+    defs[0].qualified_name = "p.app.session.Session";
+    defs[0].short_name = "Session";
+    defs[0].label = "Struct";
+    defs[0].def_module_qn = "p.app.session";
+    defs[1].qualified_name = "p.app.session.Session.push_daily";
+    defs[1].short_name = "push_daily";
+    defs[1].label = "Method";
+    defs[1].receiver_type = "p.app.session.Session";
+    defs[1].def_module_qn = "p.app.session";
+}
+
+static int rustlsp_probe_case(CBMArena *arena, const char *caller, const char *import_path,
+                              CBMResolvedCallArray *out) {
+    CBMRustLSPDef rust_defs[2];
+    rustlsp_probe_defs(rust_defs);
+    CBMLSPDef defs[2];
+    rustlsp_probe_lspdefs(rust_defs, defs, 2);
+    CBMTypeRegistry *reg = cbm_rust_build_cross_registry(arena, defs, 2);
+    if (!reg) {
+        return -1;
+    }
+    const char *imp_names[] = {"Session"};
+    const char *imp_qns[] = {import_path};
+    memset(out, 0, sizeof(*out));
+    cbm_run_rust_lsp_cross_with_registry(arena, caller, (int)strlen(caller), "p.app.store", reg,
+                                         imp_names, imp_qns, 1, NULL, /*manifest=*/NULL, out,
+                                         /*synthetic_calls=*/NULL);
+    return 0;
+}
+
+static int rustlsp_find_call(const CBMResolvedCallArray *out, const char *caller,
+                             const char *callee) {
+    for (int i = 0; i < out->count; i++) {
+        const CBMResolvedCall *rc = &out->items[i];
+        if (rc->caller_qn && strstr(rc->caller_qn, caller) && rc->callee_qn &&
+            strstr(rc->callee_qn, callee)) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+TEST(rustlsp_project_crate_short_name_probe_lifts_unique_type) {
+    CBMArena a;
+    cbm_arena_init(&a);
+
+    const char *caller = "use crate::Session;\n"
+                         "\n"
+                         "pub fn run(s: &mut Session) {\n"
+                         "    s.push_daily();\n"
+                         "}\n";
+    CBMResolvedCallArray out;
+    ASSERT_EQ(rustlsp_probe_case(&a, caller, "crate::Session", &out), 0);
+
+    int hit = rustlsp_find_call(&out, "run", "Session.push_daily");
+    ASSERT_GTE(hit, 0);
+    ASSERT_TRUE(out.items[hit].strategy != NULL);
+    ASSERT_TRUE(strstr(out.items[hit].strategy, "lsp_") != NULL);
+
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+/* The precision guard: `reqwest` is not this project, so its `Session` must
+ * never be bound to the project's type by the probe. Whatever the textual
+ * fallback does, the typed dispatch must not fire. */
+TEST(rustlsp_external_short_name_is_not_probed) {
+    CBMArena a;
+    cbm_arena_init(&a);
+
+    const char *caller = "use reqwest::Session;\n"
+                         "\n"
+                         "pub fn run(s: &mut Session) {\n"
+                         "    s.push_daily();\n"
+                         "}\n";
+    CBMResolvedCallArray out;
+    ASSERT_EQ(rustlsp_probe_case(&a, caller, "reqwest::Session", &out), 0);
+
+    int hit = rustlsp_find_call(&out, "run", "Session.push_daily");
+    bool typed = hit >= 0 && out.items[hit].strategy != NULL &&
+                 strstr(out.items[hit].strategy, "lsp_") != NULL;
+    ASSERT_TRUE(!typed);
+
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
 static CBMTypeRegistry *rustlsp_default_trait_registry(CBMArena *arena, bool add_ambiguous_type) {
     CBMLSPDef defs[5];
     memset(defs, 0, sizeof(defs));
@@ -7266,6 +7375,9 @@ void suite_rust_lsp(void) {
     /* Cross-file */
     RUN_TEST(rustlsp_crossfile_method_dispatch);
     RUN_TEST(rustlsp_shared_registry_resolves_like_per_file);
+    /* #2605 follow-up: project-crate short-name probe */
+    RUN_TEST(rustlsp_project_crate_short_name_probe_lifts_unique_type);
+    RUN_TEST(rustlsp_external_short_name_is_not_probed);
     RUN_TEST(rustlsp_relative_type_requires_declared_module);
     RUN_TEST(rustlsp_relative_type_ambiguous_graph_paths_fail_closed);
     RUN_TEST(rustlsp_shared_registry_macro_hidden_call_has_carrier);
