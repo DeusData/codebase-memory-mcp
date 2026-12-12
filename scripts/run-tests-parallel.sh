@@ -58,6 +58,7 @@ mkdir -p "$LOGDIR"
 # setup. Two idempotent steps: protect the DIRECTORY (inheritance flags are
 # directory-only — a /T re-root leaves files with empty deny-all DACLs),
 # then /reset the children to re-inherit the clean set.
+WIN_STAMP_SID=""
 stamp_windows_build_dir() {
     local when="$1"
     case "$(uname -s 2>/dev/null)" in
@@ -66,33 +67,41 @@ stamp_windows_build_dir() {
     esac
     local runner_dir_w me norm_out stamp_out reset_out
     runner_dir_w="$(cygpath -w "$(dirname "$RUNNER")")"
-    # Qualify the account with its domain. Git Bash resolves `whoami` to
-    # coreutils, which prints a bare name, and icacls resolves a bare name
-    # against the machine first: on a host whose name equals the user's
-    # (COMPUTERNAME=BUILD, user build) the grant lands on an empty principal
-    # (BUILD\) and, combined with /inheritance:r above, locks this script out
-    # of its own log directory.
-    # Identify the account by SID, never by name. icacls resolves a bare name
-    # against the machine first, so a host whose name equals the user's grants
-    # to an empty principal (#1532); and a USERDOMAIN-qualified name is
-    # UNRESOLVABLE on a workgroup machine — "WORKGROUP\test: No mapping between
-    # account names and security IDs was done" — which fails the grant outright
-    # and silently leaves the tree writable by Authenticated Users. A SID has
-    # neither ambiguity, and the SYSTEM/Administrators grants below already use
-    # this form. Name lookup remains only as a fallback where PowerShell is
-    # unavailable.
-    me="$(powershell.exe -NoProfile -NonInteractive -Command \
-        '[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value' 2>/dev/null |
-        tr -d '\r\n')"
-    case "${me}" in
-    S-1-*) me="*${me}" ;;
-    *)
-        me="$(whoami | tr -d '\r')"
-        if [ -n "${USERDOMAIN:-}" ]; then
-            me="${USERDOMAIN}\\${me}"
+    # Identify the account by SID, never by name (see #1532). Cache the SID
+    # across pre-wave and pre-tail calls and prefer native Windows whoami.exe
+    # (~30 ms) over cold PowerShell (~3-4 s), falling back to PowerShell if
+    # whoami.exe is unavailable.
+    if [ -n "$WIN_STAMP_SID" ]; then
+        me="$WIN_STAMP_SID"
+    else
+        local win_whoami=""
+        if [ -n "${SYSTEMROOT:-}" ]; then
+            win_whoami="$(cygpath -u "$SYSTEMROOT")/System32/whoami.exe"
         fi
-        ;;
-    esac
+        if [ -n "$win_whoami" ] && [ -x "$win_whoami" ]; then
+            me="$("$win_whoami" /user /fo csv /nh 2>/dev/null | tr -d '\r\n' | sed -E 's/^"[^"]*","([^"]*)".*/\1/')"
+        else
+            me=""
+        fi
+        case "${me}" in
+        S-1-*) ;;
+        *)
+            me="$(powershell.exe -NoProfile -NonInteractive -Command \
+                '[System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value' 2>/dev/null |
+                tr -d '\r\n')"
+            ;;
+        esac
+        case "${me}" in
+        S-1-*) me="*${me}" ;;
+        *)
+            me="$(whoami | tr -d '\r')"
+            if [ -n "${USERDOMAIN:-}" ]; then
+                me="${USERDOMAIN}\\${me}"
+            fi
+            ;;
+        esac
+        WIN_STAMP_SID="$me"
+    fi
     # Normalize FIRST: some runner images stamp EXPLICIT (non-inherited)
     # Authenticated-Users ACEs onto the workspace tree, which /inheritance:r
     # cannot strip and /grant:r does not touch (it replaces only the granted
@@ -104,8 +113,11 @@ stamp_windows_build_dir() {
     stamp_out=$(MSYS2_ARG_CONV_EXCL='*' icacls "$runner_dir_w" /inheritance:r \
         /grant:r "${me}:(OI)(CI)F" '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' \
         /Q 2>&1) || echo "WARN: build-dir DACL stamp ($when) failed (user=$me dir=$runner_dir_w): $stamp_out"
-    reset_out=$(MSYS2_ARG_CONV_EXCL='*' icacls "${runner_dir_w}\\*" /reset /T /C /Q 2>&1) ||
-        echo "WARN: build-dir child DACL reset ($when) failed: $(printf '%s' "$reset_out" | tail -2)"
+    # Windows activation policy only checks the build directory itself and its
+    # executable candidates (*.exe); avoid recursing (/T) across ~1,500 .o/.d
+    # and log files in build/c/ subtrees on every shard.
+    reset_out=$(MSYS2_ARG_CONV_EXCL='*' icacls "${runner_dir_w}\\*.exe" /reset /C /Q 2>&1) ||
+        echo "WARN: build-dir exe DACL reset ($when) failed: $(printf '%s' "$reset_out" | tail -2)"
     # The stamp is load-bearing for the install-flow suites: verify it and say
     # so, in either direction — a silent stamp once cost a full CI round to
     # even see WHETHER it had run.
@@ -208,33 +220,142 @@ if [ -n "${CBM_TEST_SHARD:-}" ]; then
     fi
 fi
 
-# Deal the known-heavy suites round-robin FIRST so no shard receives a
-# second heavy suite before every shard holds one — shard wall time is
-# bounded by its heaviest member, and naive modulo can stack store_arch and
-# daemon_runtime (the two slowest sanitized suites) onto one job.
+# Assign suites to shards by deterministic Longest-Processing-Time-First (LPT)
+# greedy bin-packing using empirical cross-platform suite weights, and emit
+# each shard's slice in descending weight order so run-test-wave.py starts the
+# heaviest suites at t=0 rather than straggling on idle cores at wave end.
+# Because PAR, FLEX, and EXCL are sharded separately below, each phase uses a
+# phase-aware Shard-1 bias and tie-break direction so heavy suites do not stack
+# onto Shard 1 (which also runs Step 0 contracts and Step 5 prod guards).
 shard_filter() {
-    awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" '
+    local phase="${1:-par}"
+    awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" -v phase="$phase" -v skip_perf="${CBM_SKIP_PERF:-0}" '
         BEGIN {
-            nh = split("store_arch daemon_runtime incremental cli cli_b extraction " \
-                       "watcher daemon_ipc subprocess httpd py_lsp_stress " \
-                       "grammar_regression mcp mcp_supervisor daemon_frontend " \
-                       "pipeline pipeline_b pipeline_c pipeline_d " \
-                       "c_lsp c_lsp_b doc_mentions doc_mentions_b doc_mentions_d doc_mentions_e " \
-                       "test_impact_git test_impact_git_b test_impact_git_c " \
-                       "complexity complexity_b grammar_probe_f grammar_probe_f_b " \
-                       "java_type_scope java_type_scope_b pipeline_semantic_manifest_repro_b", h, " ")
+            # Empirical weights (calibrated from live cross-platform CI runs);
+            # unlisted suites get default weight 5. Pure deterministic function
+            # of (suite list, phase, idx, total, skip_perf) so every shard agrees identically.
+            w["incremental"] = (skip_perf == "1") ? 1 : 1200
+            w["php_member_walk"] = 325
+            w["doc_mentions_e"] = 240
+            w["c_lsp_b"] = 235
+            w["doc_mentions_b"] = 225
+            w["edge_types_probe"] = 220
+            w["complexity_b"] = 215
+            w["pipeline_b"] = 210
+            w["grammar_probe_f"] = 200
+            w["grammar_probe_f_b"] = 200
+            w["test_impact_engine"] = 200
+            w["pipeline_d"] = 195
+            w["pipeline"] = 185
+            w["java_type_scope_b"] = 185
+            w["pipeline_c"] = 180
+            w["lang_contract"] = 170
+            w["pipeline_semantic_manifest_repro"] = 155
+            w["java_type_scope"] = 155
+            w["pipeline_semantic_manifest_repro_b"] = 150
+            w["stack_overflow_c"] = 145
+            w["complexity"] = 120
+            w["test_impact_tree"] = 120
+            w["repro_reference_precision"] = 120
+            w["include_path"] = 115
+            w["doc_mentions"] = 115
+            w["doc_mentions_d"] = 115
+            w["edge_imports"] = 110
+            w["type_scope"] = 110
+            w["cli_b"] = 100
+            w["c_lsp"] = 100
+            w["lsp_resolution_probe"] = 95
+            w["node_creation_probe"] = 90
+            w["doc_mentions_jvm"] = 85
+            w["matrix_new_constructs"] = 80
+            w["mcp"] = 75
+            w["doc_mentions_rs"] = 75
+            w["grammar_probe_d"] = 75
+            w["stack_overflow_b"] = 65
+            w["daemon_frontend"] = 60
+            w["grammar_probe_e"] = 60
+            w["doc_mentions_go"] = 58
+            w["grammar_probe_a"] = 58
+            w["doc_mentions_cost"] = 56
+            w["pipeline_frozen"] = 54
+            w["edge_structural"] = 54
+            w["test_impact_classify"] = 52
+            w["cypher"] = 50
+            w["py_lsp"] = 48
+            w["convergence_probe"] = 48
+            w["pipeline_conventions"] = 48
+            w["doc_links_md"] = 48
+            w["artifact"] = 48
+            w["stack_overflow_a"] = 42
+            w["conditional_variants"] = 42
+            w["site_bind"] = 42
+            w["watcher"] = 40
+            w["grammar_probe_g"] = 38
+            w["grammar_probe_b"] = 38
+            w["test_impact_tree_read"] = 34
+            w["test_impact_inventory"] = 32
+            w["extraction"] = 30
+            w["httpd"] = 28
+            w["test_impact_git"] = 25
+            w["daemon_runtime"] = 20
+            w["cli"] = 20
+            w["test_impact_git_b"] = 20
+            w["test_impact_git_c"] = 20
+            w["subprocess"] = 18
+            w["mcp_supervisor"] = 10
+            w["index_supervisor"] = 10
+            w["daemon_bootstrap"] = 5
+            w["daemon_application"] = 5
+            w["daemon_ipc"] = 2
+            w["cs_lsp_bench"] = (skip_perf == "1") ? 1 : 25
+            w["py_lsp_bench"] = (skip_perf == "1") ? 1 : 25
+            w["py_lsp_scale"] = (skip_perf == "1") ? 1 : 25
         }
-        { present[$0] = NR; lines[NR] = $0 }
+        {
+            lines[NR] = $0
+            wt[NR] = ($0 in w) ? w[$0] : 5
+        }
         END {
-            # Deal heavies in WEIGHT order (the static list above), not file
-            # order: the point is that the two slowest suites land on
-            # different shards, which file-order dealing does not guarantee.
-            n = 0
-            for (i = 1; i <= nh; i++)
-                if (h[i] in present) { order[++n] = h[i]; taken[h[i]] = 1 }
-            for (i = 1; i <= NR; i++)
-                if (!(lines[i] in taken)) order[++n] = lines[i]
-            for (i = 1; i <= n; i++) if ((i - 1) % total == idx - 1) print order[i]
+            # Sort indices by descending weight, tie-breaking by original order
+            # (insertion sort on ~200 suites is instantaneous and portable across
+            # gawk/mawk/BSD awk without requiring gawk-specific asort).
+            for (i = 1; i <= NR; i++) {
+                ord[i] = i
+                k = i
+                while (k > 1 && wt[ord[k]] > wt[ord[k - 1]]) {
+                    tmp = ord[k]
+                    ord[k] = ord[k - 1]
+                    ord[k - 1] = tmp
+                    k--
+                }
+            }
+            for (s = 1; s <= total; s++) load[s] = 0
+            if (total > 1) {
+                # Offset Shard 1 for Step 0 contracts + Step 5 prod guards + ccache save (~70s wall * 4 cores).
+                if (phase == "par") load[1] = 240
+                else if (phase == "flex") load[1] = 35
+            }
+            for (i = 1; i <= NR; i++) {
+                if (phase == "flex") {
+                    best = total
+                    for (s = total - 1; s >= 1; s--) {
+                        if (load[s] < load[best]) best = s
+                    }
+                } else if (phase == "excl" && total > 1) {
+                    best = 2
+                    for (s = 3; s <= total; s++) {
+                        if (load[s] < load[best]) best = s
+                    }
+                    if (load[1] < load[best]) best = 1
+                } else {
+                    best = 1
+                    for (s = 2; s <= total; s++) {
+                        if (load[s] < load[best]) best = s
+                    }
+                }
+                load[best] += wt[ord[i]]
+                if (best == idx) print lines[ord[i]]
+            }
         }
     '
 }
@@ -274,26 +395,44 @@ SERIAL_SUITES="cli cli_b subprocess watcher incremental httpd ui index_resilienc
 is_serial() {
     case " $SERIAL_SUITES " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
+# Tail scheduling in two phases. The FLEX suites are timing-shaped but tolerate
+# a small fixed overlap (CBM_TAIL_JOBS, default 2). The EXCL group (daemon
+# family, cli/cli_b, mcp_supervisor, plus extraction's scaling-ratio guard)
+# runs strictly sequentially (jobs=1) so fixed 3 s readiness deadlines and
+# extraction's scaling measurement run on an idle machine.
+TAIL_EXCL="cli cli_b mcp_supervisor index_supervisor daemon_application daemon_runtime \
+    daemon_frontend daemon_bootstrap daemon_ipc extraction"
+is_tail_excl() {
+    case " $TAIL_EXCL " in *" $1 "*) return 0 ;; *) return 1 ;; esac
+}
 PAR_FILE="$LOGDIR/suites-parallel.txt"
-SER_FILE="$LOGDIR/suites-serial.txt"
+FLEX_FILE="$LOGDIR/suites-tail-flex.txt"
+EXCL_FILE="$LOGDIR/suites-tail-excl.txt"
 : > "$PAR_FILE"
-: > "$SER_FILE"
+: > "$FLEX_FILE"
+: > "$EXCL_FILE"
 while IFS= read -r sname; do
     if is_serial "$sname"; then
-        echo "$sname" >> "$SER_FILE"
+        if is_tail_excl "$sname"; then
+            echo "$sname" >> "$EXCL_FILE"
+        else
+            echo "$sname" >> "$FLEX_FILE"
+        fi
     else
         echo "$sname" >> "$PAR_FILE"
     fi
 done < "$SUITES_FILE"
 
-# The parallel wave and the serial tail are sharded separately: every shard
-# keeps its own quiet tail for the deadline-sensitive suites (its runner is
-# a whole machine, so the tail is at least as quiet as before sharding).
-shard_filter < "$PAR_FILE" > "$PAR_FILE.shard" && mv "$PAR_FILE.shard" "$PAR_FILE"
-shard_filter < "$SER_FILE" > "$SER_FILE.shard" && mv "$SER_FILE.shard" "$SER_FILE"
+# Shard the parallel wave, flex tail, and exclusive tail separately via LPT
+# bin-packing so every shard gets balanced work in all three phases and keeps
+# its own quiet tail for deadline-sensitive suites.
+shard_filter par < "$PAR_FILE" > "$PAR_FILE.shard" && mv "$PAR_FILE.shard" "$PAR_FILE"
+shard_filter flex < "$FLEX_FILE" > "$FLEX_FILE.shard" && mv "$FLEX_FILE.shard" "$FLEX_FILE"
+shard_filter excl < "$EXCL_FILE" > "$EXCL_FILE.shard" && mv "$EXCL_FILE.shard" "$EXCL_FILE"
 SHARD_EXPECT="$LOGDIR/suites-shard.txt"
-cat "$PAR_FILE" "$SER_FILE" > "$SHARD_EXPECT"
+cat "$PAR_FILE" "$FLEX_FILE" "$EXCL_FILE" > "$SHARD_EXPECT"
 NSHARD=$(wc -l < "$SHARD_EXPECT" | tr -d ' ')
+NTAIL=$(( $(wc -l < "$FLEX_FILE" | tr -d ' ') + $(wc -l < "$EXCL_FILE" | tr -d ' ') ))
 
 # Machine-checkable manifest for CI's cross-shard completeness job: it
 # proves at runtime that the shards of one leg agree on N and on the full
@@ -311,7 +450,7 @@ NSHARD=$(wc -l < "$SHARD_EXPECT" | tr -d ' ')
     echo "--- slice ---"
     cat "$SHARD_EXPECT"
 } > "$LOGDIR/shard-manifest.txt"
-echo "=== parallel test run: $NSHARD of $NSUITES suites (shard ${SHARD_INDEX}/${SHARD_TOTAL}, $(wc -l < "$SER_FILE" | tr -d ' ') serial-tail), $JOBS jobs ==="
+echo "=== parallel test run: $NSHARD of $NSUITES suites (shard ${SHARD_INDEX}/${SHARD_TOTAL}, $NTAIL serial-tail), $JOBS jobs ==="
 
 # Leave the logs of every non-green suite in $LOGDIR/failed for CI to upload
 # when the job fails. An EXIT trap rather than a call next to the summary
@@ -330,6 +469,7 @@ trap 'collect_failed_suite_logs "$LOGDIR" "$RESULTS_FILE" "$SHARD_EXPECT"' EXIT
 run_wave() {
     local suite_file="$1"
     local jobs="$2"
+    local worker_cap="${3:-0}"
     if ! python3 "$SCHEDULER" \
         --suite-file "$suite_file" \
         --log-dir "$LOGDIR" \
@@ -338,42 +478,24 @@ run_wave() {
         --timeout "${CBM_SUITE_TIMEOUT:-900}" \
         --slow-timeout "${CBM_SUITE_TIMEOUT_SLOW:-3600}" \
         --kill-grace 15 \
+        --worker-cap "$worker_cap" \
         "$RUNNER"; then
         echo "FAIL: parallel suite scheduler infrastructure failed" >&2
         exit 1
     fi
 }
 
-run_wave "$PAR_FILE" "$JOBS"
+# Cap per-suite internal worker threads during the full-width PAR wave so
+# N parallel suite processes do not oversubscribe cores (4*4=16 threads on
+# 4-core runners) while staying >= PL_PARALLEL_MIN_WORKERS (2) so parallel
+# pipeline paths stay 100% exercised. Suites asserting default core count are
+# exempted inside run-test-wave.py.
+PAR_WORKER_CAP="${CBM_PAR_WORKER_CAP:-2}"
+if [ "$JOBS" -le 1 ]; then
+    PAR_WORKER_CAP=0
+fi
+run_wave "$PAR_FILE" "$JOBS" "$PAR_WORKER_CAP"
 
-# Tail scheduling in two phases. The FLEX suites are timing-shaped but do
-# not rendezvous through the shared per-account daemon runtime namespace,
-# so a small fixed overlap (CBM_TAIL_JOBS, default 2) is safe and converts
-# idle cores into wall time — the old fully-serial tail ran them one at a
-# time on an idle machine. The EXCL group (daemon-family plus the suites
-# that drive daemon one-shots or supervisor rendezvous) then runs strictly
-# sequentially on a machine exactly as quiet as the old tail gave it.
-# extraction is in this group for a DIFFERENT reason than the rest: it does not
-# rendezvous through the daemon namespace, it measures a scaling ratio, and even
-# the FLEX group's small fixed overlap is load the measurement would absorb.
-# Strictly sequential is what makes its verdict a function of the code instead
-# of the scheduler.
-TAIL_EXCL="cli cli_b mcp_supervisor index_supervisor daemon_application daemon_runtime \
-    daemon_frontend daemon_bootstrap daemon_ipc extraction"
-is_tail_excl() {
-    case " $TAIL_EXCL " in *" $1 "*) return 0 ;; *) return 1 ;; esac
-}
-FLEX_FILE="$LOGDIR/suites-tail-flex.txt"
-EXCL_FILE="$LOGDIR/suites-tail-excl.txt"
-: > "$FLEX_FILE"
-: > "$EXCL_FILE"
-while IFS= read -r sname; do
-    if is_tail_excl "$sname"; then
-        echo "$sname" >> "$EXCL_FILE"
-    else
-        echo "$sname" >> "$FLEX_FILE"
-    fi
-done < "$SER_FILE"
 # Wave suites spawn Cygwin-family tooling that can rewrite the build
 # directory's DACL behind the first stamp (observed: an arm shard whose
 # tail held the install-flow suites failed the source-directory policy
@@ -381,8 +503,8 @@ done < "$SER_FILE"
 # Re-stamp at the tail boundary so the deadline-sensitive tail — which
 # hosts those suites — always starts from the verified-clean shape.
 stamp_windows_build_dir pre-tail
-run_wave "$FLEX_FILE" "${CBM_TAIL_JOBS:-2}"
-run_wave "$EXCL_FILE" 1
+run_wave "$FLEX_FILE" "${CBM_TAIL_JOBS:-2}" 0
+run_wave "$EXCL_FILE" 1 0
 
 # ── Union guard: every suite in this shard's slice produced exactly one
 # result. The slice is deterministic, so N green shard jobs = full coverage;
