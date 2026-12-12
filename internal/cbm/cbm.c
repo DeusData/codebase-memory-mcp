@@ -3458,10 +3458,6 @@ static uint64_t swift_error_lines(TSTree *tree, const char *source, int source_l
     return lines;
 }
 
-/* Masking can also make a file read worse: an `#error` line from a dropped
- * branch stays in a type body. Keep the re-parse only when its error regions
- * cover no more lines than the first parse's (#2061). Counting regions instead
- * would reject a re-parse that splits one large region into a few small ones. */
 /* The lines a tree reads as errors, as the parse-coverage report counts them:
  * a root that is itself ERROR is the whole file. */
 static uint64_t groovy_error_lines(TSTree *tree, const char *source, int source_len) {
@@ -3526,6 +3522,10 @@ static TSTree *groovy_retry_doc_parse(CBMArena *a, TSParser *parser, TSTree *tre
     return tree;
 }
 
+/* Masking can also make a file read worse: an `#error` line from a dropped
+ * branch stays in a type body. Keep the re-parse only when its error regions
+ * cover no more lines than the first parse's (#2061). Counting regions instead
+ * would reject a re-parse that splits one large region into a few small ones. */
 static TSTree *swift_retry_conditional_parse(CBMArena *a, TSParser *parser, TSTree *tree,
                                              CBMLanguage language, const char *source,
                                              int source_len, TSParseOptions opts) {
