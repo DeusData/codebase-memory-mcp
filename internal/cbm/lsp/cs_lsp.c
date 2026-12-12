@@ -801,10 +801,275 @@ static const CBMRegisteredFunc *cs_lookup_using_static_method(CSLSPContext *ctx,
 
 /* ── extension methods ──────────────────────────────────────────── */
 
-/* Search for a static extension method `M(this U self, ...)` accessible
- * via using-imported namespaces. Returns the func entry or NULL. */
+/* Whether two type names end in the same simple name, generic arguments
+ * aside: `Microsoft.Extensions.DependencyInjection.IServiceCollection` and
+ * `IServiceCollection`, `Base<int>` and `Ns.Base`. */
+static bool cs_same_simple_name(const char *a, const char *b) {
+    if (!a || !b)
+        return false;
+    const char *ea = strchr(a, '<');
+    const char *eb = strchr(b, '<');
+    size_t la = ea ? (size_t)(ea - a) : strlen(a);
+    size_t lb = eb ? (size_t)(eb - b) : strlen(b);
+    const char *sa = a;
+    const char *sb = b;
+    for (size_t k = 0; k < la; k++)
+        if (a[k] == '.')
+            sa = a + k + 1;
+    for (size_t k = 0; k < lb; k++)
+        if (b[k] == '.')
+            sb = b + k + 1;
+    size_t na = la - (size_t)(sa - a);
+    size_t nb = lb - (size_t)(sb - b);
+    return na > 0 && na == nb && strncmp(sa, sb, na) == 0;
+}
+
+/* How many type arguments a spelled type name carries: `Policy<TResult>` 1,
+ * `Dictionary<K, List<V>>` 2, `Policy` 0. */
+static int cs_spelled_arity(const char *name) {
+    const char *lt = name ? strchr(name, '<') : NULL;
+    if (!lt)
+        return 0;
+    int depth = 0;
+    int n = 1;
+    for (const char *p = lt; *p; p++) {
+        depth += *p == '<' ? 1 : *p == '>' ? -1 : 0;
+        if (*p == ',' && depth == 1)
+            n++;
+    }
+    return n;
+}
+
+/* The generic arity of a type as a call or a declaration has it: a template's
+ * arguments, else none. */
+static int cs_value_arity(const CBMType *t) {
+    return t && t->kind == CBM_TYPE_TEMPLATE ? t->data.template_type.arg_count : 0;
+}
+
+/* Whether a value of type `receiver_qn` (of `receiver_arity` type arguments,
+ * -1 for not known) is a `want` (of `want_arity`): the type itself or one it
+ * extends or implements, through every declaration of each (partial pieces)
+ * and transitively. A base is compared by the type the registry resolves it
+ * to when it holds `want`, else by simple name, since a type the project does
+ * not define has no bases here to walk; either way by the generic arity each
+ * side shows, `Policy` and `Policy<TResult>` being two types. A registration
+ * does not say its arity, so a type reached by QN shows none. */
+static bool cs_type_admits(CSLSPContext *ctx, const char *receiver_qn, int receiver_arity,
+                           const char *want, int want_arity) {
+    const CBMRegisteredType *want_t = cs_lookup_type_qn(ctx, want);
+    const char **todo = NULL;
+    const char **seen = NULL;
+    int todo_n = 0;
+    int todo_cap = 0;
+    int seen_n = 0;
+    int seen_cap = 0;
+#define CS_ADMITS_PUSH(list, n, cap, v)                                                            \
+    do {                                                                                           \
+        if ((n) == (cap)) {                                                                        \
+            int nc = (cap) ? (cap) * 2 : 16;                                                       \
+            const char **g = (const char **)cbm_arena_alloc(ctx->arena, (size_t)nc * sizeof(*g)); \
+            if (!g)                                                                                \
+                return false;                                                                      \
+            for (int q = 0; q < (n); q++)                                                          \
+                g[q] = (list)[q];                                                                  \
+            (list) = g;                                                                            \
+            (cap) = nc;                                                                            \
+        }                                                                                          \
+        (list)[(n)++] = (v);                                                                       \
+    } while (0)
+    CS_ADMITS_PUSH(todo, todo_n, todo_cap, receiver_qn);
+    while (todo_n > 0) {
+        const char *name = todo[--todo_n];
+        bool dup = false;
+        for (int v = 0; v < seen_n && !dup; v++)
+            dup = strcmp(seen[v], name) == 0;
+        if (dup)
+            continue;
+        CS_ADMITS_PUSH(seen, seen_n, seen_cap, name);
+        const CBMRegisteredType *t = cs_lookup_type_qn(ctx, name);
+        int arity = name == receiver_qn ? receiver_arity
+                    : strchr(name, '<')  ? cs_spelled_arity(name)
+                    : t && t->qualified_name && strcmp(t->qualified_name, name) == 0 ? -1
+                                                                                      : 0;
+        bool arity_ok = arity < 0 || want_arity < 0 || arity == want_arity;
+        /* One C# type: the same registration, or another partial piece of it
+         * (the same namespace and name; QNs follow file paths). */
+        if (arity_ok && want_t && t && t->qualified_name &&
+            (strcmp(t->qualified_name, want_t->qualified_name) == 0 ||
+             (t->short_name && want_t->short_name && strcmp(t->short_name, want_t->short_name) == 0 &&
+              ((!t->namespace_qn && !want_t->namespace_qn) ||
+               (t->namespace_qn && want_t->namespace_qn &&
+                strcmp(t->namespace_qn, want_t->namespace_qn) == 0)))))
+            return true;
+        /* A base spelled in its own file (`: ResiliencePipelineBuilderBase`)
+         * may not resolve from this one: then its name is all there is. */
+        if (arity_ok && (!want_t || !t) && cs_same_simple_name(name, want))
+            return true;
+        if (!t) {
+            /* A base spelled in another file's scope: it is one of the types
+             * of that simple name, so each one's bases are walked. */
+            const char *lt = strchr(name, '<');
+            size_t len = lt ? (size_t)(lt - name) : strlen(name);
+            size_t from = 0;
+            for (size_t q = 0; q < len; q++)
+                if (name[q] == '.')
+                    from = q + 1;
+            if (len <= from)
+                continue;
+            char *simple = (char *)cbm_arena_alloc(ctx->arena, len - from + 1);
+            if (!simple)
+                continue;
+            memcpy(simple, name + from, len - from);
+            simple[len - from] = '\0';
+            CBMTypeShortIter it;
+            cbm_registry_types_by_short_name_chain(ctx->registry, simple, &it);
+            int ti;
+            while ((ti = cbm_type_short_iter_next(&it)) >= 0) {
+                const CBMRegisteredType *cand = &it.reg->types[ti];
+                if (cand->qualified_name && cand->short_name && strcmp(cand->short_name, simple) == 0)
+                    CS_ADMITS_PUSH(todo, todo_n, todo_cap, cand->qualified_name);
+            }
+            continue;
+        }
+        const CBMRegisteredType *decls[CS_LSP_PARENT_WALK_MAX] = {0};
+        int nd = cs_namespace_twins(ctx, t, decls, CS_LSP_PARENT_WALK_MAX);
+        for (int k = -1; k < nd; k++) {
+            const CBMRegisteredType *d = k < 0 ? t : decls[k];
+            for (int i = 0; d->embedded_types && d->embedded_types[i]; i++)
+                CS_ADMITS_PUSH(todo, todo_n, todo_cap, d->embedded_types[i]);
+        }
+    }
+#undef CS_ADMITS_PUSH
+    return false;
+}
+
+/* Whether an argument of type `arg` plainly cannot be passed for a parameter
+ * of type `param`: the argument is a type the project defines and nothing it
+ * is, by its own bases, is that parameter's type. A builtin or framework
+ * argument fits (C# converts `0` to `double`, `T` to `T?`, and more), and so
+ * does anything not known on either side. */
+static bool cs_arg_misfits(CSLSPContext *ctx, const CBMType *arg, const CBMType *param) {
+    if (!arg || !param || cbm_type_is_unknown(arg) || cbm_type_is_unknown(param))
+        return false;
+    const char *pq = param->kind == CBM_TYPE_NAMED      ? param->data.named.qualified_name
+                     : param->kind == CBM_TYPE_TEMPLATE ? param->data.template_type.template_name
+                                                         : NULL;
+    if (!pq || strcmp(pq, "System.Object") == 0)
+        return false;
+    const char *aq = arg->kind == CBM_TYPE_NAMED      ? arg->data.named.qualified_name
+                     : arg->kind == CBM_TYPE_TEMPLATE ? arg->data.template_type.template_name
+                                                       : NULL;
+    if (arg->kind == CBM_TYPE_BUILTIN || !aq || strncmp(aq, "System.", 7) == 0 ||
+        !cs_lookup_type_qn(ctx, aq))
+        return false;
+    return !cs_same_simple_name(aq, pq) &&
+           !cs_type_admits(ctx, aq, cs_value_arity(arg), pq, cs_value_arity(param));
+}
+
+/* Whether extension `cand` can take the call's arguments `args` (an
+ * argument_list, or a null node for a method group, which says nothing). Its
+ * receiver is its first parameter; a call may pass fewer arguments than the
+ * rest (defaults) and more only into a last array parameter (`params`). Named
+ * arguments are counted, not placed. */
+static bool cs_extension_takes(CSLSPContext *ctx, const CBMRegisteredFunc *cand, TSNode args) {
+    if (ts_node_is_null(args))
+        return true;
+    const CBMType *const *pt = cand->signature->data.func.param_types;
+    int np = 0;
+    while (pt[np])
+        np++;
+    int rest = np - 1;
+    /* An array last parameter may be `params`; one read from text is a name
+     * ending in `[]`, and one not read at all may be too. */
+    const CBMType *last = rest > 0 ? pt[np - 1] : NULL;
+    const char *lq = last && last->kind == CBM_TYPE_NAMED ? last->data.named.qualified_name : NULL;
+    size_t ll = lq ? strlen(lq) : 0;
+    bool params_last = last && (last->kind == CBM_TYPE_SLICE || cbm_type_is_unknown(last) ||
+                                (ll > 2 && strcmp(lq + ll - 2, "[]") == 0) ||
+                                (last->kind == CBM_TYPE_TEMPLATE &&
+                                 last->data.template_type.template_name &&
+                                 strcmp(last->data.template_type.template_name, "System.Array") == 0));
+    int n = 0;
+    bool named = false;
+    for (uint32_t i = 0; i < ts_node_named_child_count(args); i++) {
+        TSNode a = ts_node_named_child(args, i);
+        if (strcmp(ts_node_type(a), "argument") != 0)
+            continue;
+        if (!ts_node_is_null(ts_node_child_by_field_name(a, "name", 4)))
+            named = true;
+        n++;
+    }
+    if (n > rest && !params_last)
+        return false;
+    if (named)
+        return true;
+    int k = 0;
+    for (uint32_t i = 0; i < ts_node_named_child_count(args) && k < rest; i++) {
+        TSNode a = ts_node_named_child(args, i);
+        if (strcmp(ts_node_type(a), "argument") != 0)
+            continue;
+        const CBMType *param = pt[k + 1];
+        k++;
+        if (params_last && k == rest)
+            break; /* the `params` slot takes an element or the array */
+        TSNode e = ts_node_named_child(a, ts_node_named_child_count(a) - 1);
+        if (ts_node_is_null(e))
+            continue;
+        if (cs_arg_misfits(ctx, cs_unwrap_nullable(cs_eval_expr_type(ctx, e)), param))
+            return false;
+    }
+    return true;
+}
+
+/* The class that declares extension `f`: its namespace and simple name, or
+ * its QN prefix when the registry holds no such type. Partial pieces of one
+ * static class share it. */
+static void cs_extension_home(CSLSPContext *ctx, const CBMRegisteredFunc *f, const char **ns,
+                              const char **cls) {
+    *ns = NULL;
+    *cls = NULL;
+    const char *dot = strrchr(f->qualified_name, '.');
+    if (!dot)
+        return;
+    size_t len = (size_t)(dot - f->qualified_name);
+    char *owner = (char *)cbm_arena_alloc(ctx->arena, len + 1);
+    if (!owner)
+        return;
+    memcpy(owner, f->qualified_name, len);
+    owner[len] = '\0';
+    const CBMRegisteredType *t = cs_lookup_type_qn(ctx, owner);
+    *ns = t ? t->namespace_qn : NULL;
+    *cls = t && t->short_name ? t->short_name : owner;
+}
+
+/* Whether namespace `ns` is in scope at the call: an enclosing namespace or
+ * one a `using` imports. */
+static bool cs_namespace_in_scope(CSLSPContext *ctx, const char *ns) {
+    if (!ns)
+        return false;
+    for (int i = 0; i < ctx->namespace_count; i++)
+        if (ctx->namespace_stack[i] && (strcmp(ctx->namespace_stack[i], ns) == 0 ||
+                                        (strncmp(ctx->namespace_stack[i], ns, strlen(ns)) == 0 &&
+                                         ctx->namespace_stack[i][strlen(ns)] == '.')))
+            return true;
+    for (int i = 0; i < ctx->using_count; i++)
+        if (ctx->usings[i].kind == CBM_CS_USING_NAMESPACE && ctx->usings[i].target_qn &&
+            strcmp(ctx->usings[i].target_qn, ns) == 0)
+            return true;
+    return false;
+}
+
+/* Search for a static extension method `M(this U self, ...)` whose receiver
+ * admits `receiver_qn` and which can take the call's arguments `args` (see
+ * cs_extension_takes). When the fitting ones are declared by more than one
+ * class, those whose namespace is in scope are preferred, as C# does; when
+ * more than one class is left, the earliest is returned with `*ambiguous`
+ * set: a lead, not a resolution. Returns the func or NULL. */
 static const CBMRegisteredFunc *cs_lookup_extension(CSLSPContext *ctx, const char *receiver_qn,
-                                                    const char *method_name) {
+                                                    int receiver_arity, const char *method_name,
+                                                    TSNode args, bool *ambiguous) {
+    if (ambiguous)
+        *ambiguous = false;
     if (!ctx->registry || !receiver_qn || !method_name)
         return NULL;
     /* Walk every static class accessible in scope. We approximate accessibility
@@ -822,13 +1087,12 @@ static const CBMRegisteredFunc *cs_lookup_extension(CSLSPContext *ctx, const cha
      * order). */
     CBMFreeFuncIter ext_it;
     cbm_registry_free_funcs_by_short_name_chain(ctx->registry, method_name, &ext_it);
-    const CBMRegisteredFunc *best = NULL;
-    int best_idx = -1;
-    /* A receiver that is a type parameter (`this TB b where TB : Base`) or a
-     * type the registry does not hold: callable on more than one type, so it
-     * is taken only when no candidate names the receiver's own type. */
-    const CBMRegisteredFunc *open = NULL;
-    int open_idx = -1;
+    const CBMRegisteredFunc **fits = NULL;
+    int *fit_idx = NULL;
+    bool *fit_loose = NULL;
+    bool *fit_sib = NULL;
+    int fit_n = 0;
+    int fit_cap = 0;
     int i;
     while ((i = cbm_free_func_iter_next(&ext_it)) >= 0) {
         const CBMRegisteredFunc *cand = &ext_it.reg->funcs[i];
@@ -859,59 +1123,114 @@ static const CBMRegisteredFunc *cs_lookup_extension(CSLSPContext *ctx, const cha
             first->data.named.qualified_name &&
             strcmp(first->data.named.qualified_name, "System.Object") == 0)
             continue;
-        if (cbm_type_is_unknown(first) || first->kind == CBM_TYPE_TYPE_PARAM) {
-            if (open_idx < 0 || i < open_idx) {
-                open = cand;
-                open_idx = i;
-            }
+        /* A receiver read as no type says nothing of what it admits. */
+        if (cbm_type_is_unknown(first) || first->kind == CBM_TYPE_TYPE_PARAM)
             continue;
-        }
 
         /* Receiver compatibility: NAMED receiver must match receiver_qn or
          * one of receiver_qn's bases. TEMPLATE receiver (e.g. IEnumerable<T>)
          * matches if receiver type or any base shares the template name. */
-        bool match = false;
-        if (first->kind == CBM_TYPE_NAMED && first->data.named.qualified_name) {
-            if (strcmp(first->data.named.qualified_name, receiver_qn) == 0)
-                match = true;
-            if (!match && strcmp(first->data.named.qualified_name, "System.Object") == 0)
-                match = true;
-            /* Walk receiver's bases. */
-            const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, receiver_qn);
-            if (rt && rt->embedded_types && !match) {
-                for (int j = 0; rt->embedded_types[j]; j++) {
-                    if (strcmp(rt->embedded_types[j], first->data.named.qualified_name) == 0) {
-                        match = true;
-                        break;
-                    }
-                }
-            }
-        } else if (first->kind == CBM_TYPE_TEMPLATE) {
-            const char *tn = first->data.template_type.template_name;
-            const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, receiver_qn);
-            if (rt && rt->embedded_types) {
-                for (int j = 0; rt->embedded_types[j]; j++) {
-                    if (strcmp(rt->embedded_types[j], tn) == 0) {
-                        match = true;
-                        break;
-                    }
-                }
-            }
-            if (!match && strcmp(receiver_qn, tn) == 0)
-                match = true;
-        }
-        if (!match)
+        const char *want = first->kind == CBM_TYPE_NAMED ? first->data.named.qualified_name
+                           : first->kind == CBM_TYPE_TEMPLATE
+                               ? first->data.template_type.template_name
+                               : NULL;
+        if (!want)
             continue;
+        bool match = strcmp(want, "System.Object") == 0 ||
+                     cs_type_admits(ctx, receiver_qn, receiver_arity, want, cs_value_arity(first));
+        /* A receiver that shows no type arguments may have lost them (a type
+         * read from text): an extension on a generic type of its name fits it
+         * too, and then the two are not told apart. */
+        /* A receiver that shows no type arguments may have lost them (a type
+         * read from text): an extension on a generic type of its name fits it
+         * as well, and when that one is another class's, the call is not told
+         * apart. */
+        bool sibling = !match && receiver_arity == 0 && cs_value_arity(first) > 0 &&
+                       cs_type_admits(ctx, receiver_qn, -1, want, cs_value_arity(first));
+        /* Neither type is the project's (`RouteGroupBuilder` and the
+         * `IEndpointRouteBuilder` it implements): nothing here can say whether
+         * one is the other, so the extension is a lead at most. */
+        bool outside = !match && !sibling && !cs_lookup_type_qn(ctx, receiver_qn) &&
+                       !cs_lookup_type_qn(ctx, want) && strcmp(want, "System.Object") != 0;
+        if (!match && !sibling && !outside)
+            continue;
+        bool loose = outside;
 
-        /* Accessibility check: the candidate's namespace must be in
-         * usings or namespace stack. We'll be lenient here — the user's
-         * project tree generally has consistent namespaces. */
-        if (best_idx < 0 || i < best_idx) {
-            best = cand;
-            best_idx = i;
+        if (!cs_extension_takes(ctx, cand, args))
+            continue;
+        if (fit_n == fit_cap) {
+            int nc = fit_cap ? fit_cap * 2 : 8;
+            const CBMRegisteredFunc **g =
+                (const CBMRegisteredFunc **)cbm_arena_alloc(ctx->arena, (size_t)nc * sizeof(*g));
+            int *gi = (int *)cbm_arena_alloc(ctx->arena, (size_t)nc * sizeof(*gi));
+            bool *gl = (bool *)cbm_arena_alloc(ctx->arena, (size_t)nc * sizeof(*gl));
+            bool *gs = (bool *)cbm_arena_alloc(ctx->arena, (size_t)nc * sizeof(*gs));
+            if (!g || !gi || !gl || !gs)
+                return NULL;
+            for (int q = 0; q < fit_n; q++) {
+                g[q] = fits[q];
+                gi[q] = fit_idx[q];
+                gl[q] = fit_loose[q];
+                gs[q] = fit_sib[q];
+            }
+            fits = g;
+            fit_idx = gi;
+            fit_loose = gl;
+            fit_sib = gs;
+            fit_cap = nc;
+        }
+        fits[fit_n] = cand;
+        fit_loose[fit_n] = loose;
+        fit_sib[fit_n] = sibling;
+        fit_idx[fit_n++] = i;
+    }
+    if (fit_n == 0)
+        return NULL;
+    /* Keep the fits of the classes in scope when some are; then one class
+     * must remain, or the answer is a lead. The earliest exact registration
+     * is the answer, a generic sibling's only when no exact one fits. */
+    const char **ns = (const char **)cbm_arena_alloc(ctx->arena, (size_t)fit_n * sizeof(*ns));
+    const char **cls = (const char **)cbm_arena_alloc(ctx->arena, (size_t)fit_n * sizeof(*cls));
+    bool *keep = (bool *)cbm_arena_alloc(ctx->arena, (size_t)fit_n * sizeof(*keep));
+    if (!ns || !cls || !keep)
+        return NULL;
+    bool any_in_scope = false;
+    for (int q = 0; q < fit_n; q++) {
+        cs_extension_home(ctx, fits[q], &ns[q], &cls[q]);
+        keep[q] = cs_namespace_in_scope(ctx, ns[q]);
+        any_in_scope |= keep[q];
+    }
+    const CBMRegisteredFunc *best = NULL;
+    int best_idx = -1;
+    bool best_sib = false;
+    int home = -1;
+    bool exact_left = false;
+    for (int q = 0; q < fit_n; q++)
+        exact_left |= !fit_loose[q] && (!any_in_scope || keep[q]);
+    /* A lead stands in only when no exact fit is left. */
+    if (!exact_left && ambiguous)
+        *ambiguous = true;
+    for (int q = 0; q < fit_n; q++) {
+        if (any_in_scope && !keep[q])
+            continue;
+        if (exact_left && fit_loose[q])
+            continue;
+        if (home >= 0 && !((ns[q] == ns[home] || (ns[q] && ns[home] && strcmp(ns[q], ns[home]) == 0)) &&
+                           cls[q] && cls[home] && strcmp(cls[q], cls[home]) == 0) &&
+            ambiguous)
+            *ambiguous = true;
+        if (home < 0)
+            home = q;
+        bool better = best_idx < 0 ||
+                      (best_sib && !fit_sib[q]) ||
+                      (best_sib == fit_sib[q] && fit_idx[q] < best_idx);
+        if (better) {
+            best = fits[q];
+            best_idx = fit_idx[q];
+            best_sib = fit_sib[q];
         }
     }
-    return best ? best : open;
+    return best;
 }
 
 /* ── type AST parsing ───────────────────────────────────────────── */
@@ -1387,12 +1706,22 @@ static const CBMType *cs_eval_invocation_type(CSLSPContext *ctx, TSNode call) {
 
         const CBMRegisteredFunc *f = cs_lookup_method(ctx, type_qn, bare_name);
         if (!f)
-            f = cs_lookup_extension(ctx, type_qn, bare_name);
+        {
+            bool amb = false;
+            f = cs_lookup_extension(ctx, type_qn, cs_value_arity(recv_type),
+                                    bare_name, cs_child_named_kind(call, "argument_list"), &amb);
+            if (amb)
+                f = NULL; /* an overload not told apart types nothing */
+        }
         if (!f || !f->signature)
             return cbm_type_unknown();
         if (f->signature->kind == CBM_TYPE_FUNC && f->signature->data.func.return_types &&
             f->signature->data.func.return_types[0]) {
             const CBMType *ret = f->signature->data.func.return_types[0];
+            /* A fluent extension `TB AddX<TB>(this TB b, ...)` returns its
+             * receiver's type: the call's type is the receiver's. */
+            if (f->flags & CBM_FUNC_FLAG_CS_FLUENT)
+                return recv_type;
             /* If receiver is templated and method's return type contains type
              * parameters, substitute. */
             if (recv_type && recv_type->kind == CBM_TYPE_TEMPLATE) {
@@ -1625,7 +1954,31 @@ static const CBMType *cs_substitute_type_params(CBMArena *arena, const CBMType *
 
 /* ── parameter binding ──────────────────────────────────────────── */
 
-static void cs_bind_parameters(CSLSPContext *ctx, TSNode params_node, bool is_extension) {
+/* The type a `where name : X` clause of `method` names first, or a null node:
+ * a value of type parameter `name` has the members of that type. */
+static TSNode cs_type_param_bound(CSLSPContext *ctx, TSNode method, const char *name) {
+    TSNode none = {0};
+    if (ts_node_is_null(method) || !name)
+        return none;
+    for (uint32_t i = 0; i < ts_node_named_child_count(method); i++) {
+        TSNode clause = ts_node_named_child(method, i);
+        if (strcmp(ts_node_type(clause), "type_parameter_constraints_clause") != 0)
+            continue;
+        TSNode target = ts_node_named_child(clause, 0);
+        char *t = ts_node_is_null(target) ? NULL : cs_node_text(ctx, target);
+        if (!t || strcmp(t, name) != 0)
+            continue;
+        for (uint32_t k = 1; k < ts_node_named_child_count(clause); k++) {
+            TSNode ty = ts_node_child_by_field_name(ts_node_named_child(clause, k), "type", 4);
+            if (!ts_node_is_null(ty))
+                return ty;
+        }
+    }
+    return none;
+}
+
+static void cs_bind_parameters(CSLSPContext *ctx, TSNode params_node, bool is_extension,
+                               TSNode method) {
     if (ts_node_is_null(params_node))
         return;
     uint32_t nc = ts_node_child_count(params_node);
@@ -1667,6 +2020,12 @@ static void cs_bind_parameters(CSLSPContext *ctx, TSNode params_node, bool is_ex
         const CBMType *ptype = cbm_type_unknown();
         if (!ts_node_is_null(tnode))
             ptype = cs_parse_type_node(ctx, tnode);
+        if (!ts_node_is_null(tnode) && strcmp(ts_node_type(tnode), "identifier") == 0) {
+            char *tname = cs_node_text(ctx, tnode);
+            TSNode bound = cs_type_param_bound(ctx, method, tname);
+            if (!ts_node_is_null(bound))
+                ptype = cs_parse_type_node(ctx, bound);
+        }
         cbm_scope_bind(ctx->current_scope, pname, ptype);
         (void)has_this;
         idx++;
@@ -1833,7 +2192,13 @@ static const char *cs_resolve_callable_value(CSLSPContext *ctx, TSNode node,
         return NULL;
     const CBMRegisteredFunc *f = cs_lookup_method(ctx, type_qn, member_name);
     if (!f)
-        f = cs_lookup_extension(ctx, type_qn, member_name);
+    {
+        bool amb = false;
+        f = cs_lookup_extension(ctx, type_qn, cs_value_arity(receiver_type),
+                                member_name, (TSNode){0}, &amb);
+        if (amb)
+            f = NULL;
+    }
     if (f && callable_leaf)
         *callable_leaf = cs_callable_name_leaf(member);
     return f ? f->qualified_name : NULL;
@@ -2259,9 +2624,14 @@ static void cs_resolve_invocation(CSLSPContext *ctx, TSNode call) {
             return;
         }
         /* Try extension method. */
-        f = cs_lookup_extension(ctx, type_qn, bare);
+        bool amb = false;
+        f = cs_lookup_extension(ctx, type_qn, cs_value_arity(recv_type), bare,
+                                cs_child_named_kind(call, "argument_list"), &amb);
         if (f) {
-            cs_emit_resolved(ctx, f->qualified_name, "cs_extension_method", 0.90f);
+            /* Extensions of more than one class fit: the earliest is a lead. */
+            cs_emit_resolved(ctx, f->qualified_name,
+                             amb ? "cs_extension_unresolved" : "cs_extension_method",
+                             amb ? 0.60f : 0.90f);
             return;
         }
         /* Type known, method missing — emit unindexed marker so the textual
@@ -2637,16 +3007,16 @@ static void cs_process_function_like(CSLSPContext *ctx, TSNode node) {
                 }
                 break;
             }
-            cs_bind_parameters(ctx, params, is_extension);
+            cs_bind_parameters(ctx, params, is_extension, node);
         }
     } else if (is_indexer) {
         TSNode params = cs_child_named_kind(node, "bracketed_parameter_list");
         if (!ts_node_is_null(params))
-            cs_bind_parameters(ctx, params, false);
+            cs_bind_parameters(ctx, params, false, (TSNode){0});
     } else if (is_ctor || is_op) {
         TSNode params = cs_child_named_kind(node, "parameter_list");
         if (!ts_node_is_null(params))
-            cs_bind_parameters(ctx, params, false);
+            cs_bind_parameters(ctx, params, false, (TSNode){0});
     }
 
     /* Walk body. */
@@ -2855,7 +3225,7 @@ static void cs_process_type_decl(CSLSPContext *ctx, TSNode node) {
             const char *prev_func = ctx->enclosing_func_qn;
             ctx->enclosing_func_qn =
                 cbm_arena_sprintf(ctx->arena, "%s..ctor", ctx->enclosing_class_qn);
-            cs_bind_parameters(ctx, pctor, false);
+            cs_bind_parameters(ctx, pctor, false, (TSNode){0});
             ctx->enclosing_func_qn = prev_func;
             ctx->current_scope = prev;
         }
@@ -3227,23 +3597,76 @@ static void cs_parse_signature(CBMArena *arena, const char *signature, CSLSPCont
     }
 }
 
+/* The receiver an extension's twin is registered with. `bound` is the
+ * definition's extension_bound and `bound_type` that bound read with the file's
+ * usings. A type-parameter receiver is its `where` bound, or `object` when it
+ * has none: any receiver fits it, so the lookup never takes it for a call
+ * whose method it cannot see. Any other receiver is the first parameter's
+ * type, named as written when the registry does not hold it. */
+static const CBMType *cs_extension_receiver(CBMArena *arena, const CBMType *param0,
+                                            const char *param0_text, const char *bound,
+                                            const CBMType *bound_type) {
+    if (bound) {
+        if (!bound[0] || !bound_type || cbm_type_is_unknown(bound_type) ||
+            bound_type->kind == CBM_TYPE_TYPE_PARAM)
+            return cbm_type_named(arena, "System.Object");
+        return bound_type;
+    }
+    /* `this PolicyBuilder<TResult> b` is read as the named type; its type
+     * arguments tell it from `this PolicyBuilder b` (cs_type_admits). */
+    int arity = cs_spelled_arity(param0_text);
+    if (param0 && param0->kind == CBM_TYPE_NAMED && arity > 0) {
+        const CBMType **args =
+            (const CBMType **)cbm_arena_alloc(arena, (size_t)(arity + 1) * sizeof(*args));
+        if (args) {
+            for (int k = 0; k < arity; k++)
+                args[k] = cbm_type_unknown();
+            args[arity] = NULL;
+            return cbm_type_template(arena, param0->data.named.qualified_name, args, arity);
+        }
+    }
+    return param0 ? param0 : cbm_type_unknown();
+}
+
+/* Whether an extension `TB M<TB>(this TB b, ...)` returns its own receiver:
+ * its receiver is a type parameter and its return type is written alike. */
+static bool cs_extension_is_fluent(const char *bound, const char *param0_text,
+                                   const char *return_text) {
+    return bound && param0_text && return_text && strcmp(param0_text, return_text) == 0;
+}
+
 /* An extension method is also registered as a free function, first parameter
- * named "this": the shape cs_lookup_extension reads. `first` is its receiver
- * type when known; unknown stands for a type parameter or an unresolved type. */
+ * named "this": the shape cs_lookup_extension reads, with `first` its
+ * receiver (cs_extension_receiver) and the method's other parameters after
+ * it, for the arguments a call passes (cs_extension_takes). */
 static void cs_register_extension_twin(CBMArena *arena, CBMTypeRegistry *reg,
-                                       const CBMRegisteredFunc *method, const CBMType *first) {
-    const char **names = (const char **)cbm_arena_alloc(arena, 2 * sizeof(*names));
-    const CBMType **types = (const CBMType **)cbm_arena_alloc(arena, 2 * sizeof(*types));
+                                       const CBMRegisteredFunc *method, const CBMType *first,
+                                       bool fluent) {
+    const CBMType *const *mp = method->signature && method->signature->kind == CBM_TYPE_FUNC
+                                   ? method->signature->data.func.param_types
+                                   : NULL;
+    int np = 0;
+    while (mp && mp[np])
+        np++;
+    if (np < 1)
+        np = 1;
+    const char **names = (const char **)cbm_arena_alloc(arena, (size_t)(np + 1) * sizeof(*names));
+    const CBMType **types =
+        (const CBMType **)cbm_arena_alloc(arena, (size_t)(np + 1) * sizeof(*types));
     if (!names || !types) {
         return;
     }
     names[0] = "this";
-    names[1] = NULL;
     types[0] = first ? first : cbm_type_unknown();
-    types[1] = NULL;
+    for (int k = 1; k < np; k++) {
+        names[k] = "";
+        types[k] = mp[k];
+    }
+    names[np] = NULL;
+    types[np] = NULL;
     CBMRegisteredFunc twin = *method;
     twin.receiver_type = NULL;
-    twin.flags |= CBM_FUNC_FLAG_CS_EXTENSION;
+    twin.flags |= CBM_FUNC_FLAG_CS_EXTENSION | (fluent ? CBM_FUNC_FLAG_CS_FLUENT : 0);
     const CBMType *const *rets = method->signature && method->signature->kind == CBM_TYPE_FUNC
                                      ? method->signature->data.func.return_types
                                      : NULL;
@@ -3828,18 +4251,8 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
             }
             rf.signature = cbm_type_func(arena, NULL, NULL, rets);
             cbm_registry_add_func(&reg, rf);
-            if (d->is_extension) {
-                /* The parameter types are read later, with the file's usings; only
-                 * an `object` receiver must be known now (cs_lookup_extension). */
-                const char *t0 = d->signature_param_count > 0 && d->signature_param_types
-                                     ? d->signature_param_types[0]
-                                     : NULL;
-                const CBMType *first =
-                    t0 && (strcmp(t0, "object") == 0 || strcmp(t0, "System.Object") == 0)
-                        ? cbm_type_named(arena, "System.Object")
-                        : NULL;
-                cs_register_extension_twin(arena, &reg, &rf, first);
-            }
+            /* An extension's twin is registered once its parameter and return
+             * types are read with the file's usings (below). */
         }
     }
 
@@ -3917,6 +4330,43 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
      * leaves CBMDefinition.return_type NULL for C# methods, so we walk the
      * AST ourselves to recover declared return types. */
     cbm_cs_refine_ast_return_types(&ctx, &reg, root);
+
+    /* Each extension method's twin, from its registration as now typed. The
+     * rows are found before any twin is added: the QN snapshot the lookup
+     * reads holds the registrations made so far. */
+    int *ext_rows = (int *)cbm_arena_alloc(&scratch, (size_t)(result->defs.count + 1) * sizeof(int));
+    for (int i = 0; ext_rows && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        ext_rows[i] = d->is_extension && d->qualified_name
+                          ? cs_first_func_row(&reg, &func_rows, &scratch, func_qns, d->qualified_name)
+                          : -1;
+    }
+    for (int i = 0; ext_rows && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        int first = ext_rows[i];
+        if (first < 0 || strcmp(reg.funcs[first].qualified_name, d->qualified_name) != 0)
+            continue;
+        CBMRegisteredFunc rf = reg.funcs[first];
+        const CBMType *sig = rf.signature;
+        const CBMType *p0 = sig && sig->kind == CBM_TYPE_FUNC && sig->data.func.param_types
+                                ? sig->data.func.param_types[0]
+                                : NULL;
+        const CBMType *bound_type = NULL;
+        if (d->extension_bound && d->extension_bound[0]) {
+            const char *bt[1] = {d->extension_bound};
+            const CBMType **b = cbm_type_materialize_signature_params(
+                arena, bt, 1, cs_signature_param_type_adapter, &ctx);
+            bound_type = b ? b[0] : NULL;
+        }
+        const char *t0 = d->signature_param_count > 0 && d->signature_param_types
+                             ? d->signature_param_types[0]
+                             : NULL;
+        cs_register_extension_twin(
+            arena, &reg, &rf, cs_extension_receiver(arena, p0, t0, d->extension_bound, bound_type),
+            cs_extension_is_fluent(d->extension_bound, t0,
+                                   d->return_types && d->return_types[0] ? d->return_types[0]
+                                                                         : d->return_type));
+    }
 
     /* Phase B.1: collect typed properties + fields. */
     {
@@ -4053,13 +4503,21 @@ static void cs_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDe
             rf.signature = cbm_type_func(arena, NULL, param_types, rets);
             cbm_registry_add_func(reg, rf);
             if (d->is_extension) {
-                const CBMType *first = param_types && param_types[0] ? param_types[0] : NULL;
-                /* A type parameter (`this TB b`) has no registered type: open. */
-                if (first && first->kind == CBM_TYPE_NAMED &&
-                    !cbm_registry_lookup_type(reg, first->data.named.qualified_name)) {
-                    first = NULL;
+                const char *t0 = d->signature_param_count > 0 && d->signature_param_types
+                                     ? d->signature_param_types[0]
+                                     : NULL;
+                const CBMType *bound_type = NULL;
+                if (d->extension_bound && d->extension_bound[0]) {
+                    const char *bt[1] = {d->extension_bound};
+                    const CBMType **b = cbm_type_materialize_signature_params(
+                        arena, bt, 1, cs_signature_param_type_adapter, &parser_ctx);
+                    bound_type = b ? b[0] : NULL;
                 }
-                cs_register_extension_twin(arena, reg, &rf, first);
+                cs_register_extension_twin(
+                    arena, reg, &rf,
+                    cs_extension_receiver(arena, param_types ? param_types[0] : NULL, t0,
+                                          d->extension_bound, bound_type),
+                    cs_extension_is_fluent(d->extension_bound, t0, d->return_types));
             }
         }
     }

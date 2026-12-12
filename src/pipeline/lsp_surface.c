@@ -72,8 +72,12 @@
  * it must be re-extracted.
  * 9: C# defs carry "ex", an extension method. A version-8 surface has none: a
  * dependent re-resolved against it would not bind `x.M()` to the project's
- * extension M; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 9 };
+ * extension M; it must be re-extracted.
+ * 10: a C# extension whose receiver is a type parameter carries "eb", the
+ * bound its `where` clause names ("" for none). A version-9 surface has none:
+ * a dependent re-resolved against it would take such an extension for any
+ * receiver, which a full index does not; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 10 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -875,6 +879,7 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "mr", d->member_rules);
         yyjson_mut_obj_add_bool(doc, o, "sg", d->is_singleton);
         yyjson_mut_obj_add_bool(doc, o, "ex", d->is_extension);
+        add_str_or_null(doc, o, "eb", d->extension_bound);
         add_str_or_null(doc, o, "mx", d->mixin_refs);
         /* Stored for the routes that resolve against this row without
          * re-extracting it; never hashed (see SURFACE_CODEC_VERSION). */
@@ -1293,6 +1298,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->alias_target = arena_str_or_null(arena, yyjson_obj_get(o, "al"));
         d->is_singleton = yyjson_get_bool(yyjson_obj_get(o, "sg"));
         d->is_extension = yyjson_get_bool(yyjson_obj_get(o, "ex"));
+        d->extension_bound = arena_str_or_null(arena, yyjson_obj_get(o, "eb"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
         d->supertype_kinds = arena_str_or_null(arena, yyjson_obj_get(o, "sk"));

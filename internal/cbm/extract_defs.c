@@ -8579,6 +8579,8 @@ static bool ruby_def_is_singleton(TSNode node) {
 }
 
 static bool csharp_first_param_is_this(TSNode params, const char *source);
+static const char *csharp_extension_bound(CBMArena *a, TSNode method, TSNode params,
+                                          const char *source);
 
 /* The node a definition's line range ends on. Dart's grammar leaves
  * `function_body` outside the signature: it follows the `function_signature`, or
@@ -8758,6 +8760,9 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
             a, params, ctx->source, ctx->language, false, &def.signature_param_count);
         if (ctx->language == CBM_LANG_CSHARP) {
             def.is_extension = csharp_first_param_is_this(params, ctx->source);
+            if (def.is_extension) {
+                def.extension_bound = csharp_extension_bound(a, func_node, params, ctx->source);
+            }
         }
     }
 
@@ -11351,6 +11356,9 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
             a, params, ctx->source, ctx->language, true, &def.signature_param_count);
         if (ctx->language == CBM_LANG_CSHARP) {
             def.is_extension = csharp_first_param_is_this(params, ctx->source);
+            if (def.is_extension) {
+                def.extension_bound = csharp_extension_bound(a, child, params, ctx->source);
+            }
         }
     }
 
@@ -11542,6 +11550,55 @@ static void extract_objc_impl_methods(CBMExtractCtx *ctx, TSNode impl_node, cons
 /* C#: the first parameter of the list carries the `this` modifier. Read from
  * the parameter's text (after any `[...]` attributes), so it holds however the
  * grammar nests the modifier token. */
+/* See CBMDefinition.extension_bound. */
+static const char *csharp_extension_bound(CBMArena *a, TSNode method, TSNode params,
+                                          const char *source) {
+    TSNode p = {0};
+    for (uint32_t i = 0; i < ts_node_named_child_count(params) && ts_node_is_null(p); i++) {
+        TSNode c = ts_node_named_child(params, i);
+        if (strcmp(ts_node_type(c), "parameter") == 0) {
+            p = c;
+        }
+    }
+    TSNode pt = ts_node_is_null(p) ? p : ts_node_child_by_field_name(p, TS_FIELD("type"));
+    TSNode tpl = ts_node_child_by_field_name(method, TS_FIELD("type_parameters"));
+    if (ts_node_is_null(pt) || ts_node_is_null(tpl) || strcmp(ts_node_type(pt), "identifier") != 0) {
+        return NULL;
+    }
+    char *name = cbm_node_text(a, pt, source);
+    bool own = false;
+    for (uint32_t i = 0; name && i < ts_node_named_child_count(tpl) && !own; i++) {
+        TSNode tp = ts_node_named_child(tpl, i);
+        TSNode tn = ts_node_child_by_field_name(tp, TS_FIELD("name"));
+        if (ts_node_is_null(tn)) {
+            tn = ts_node_named_child(tp, ts_node_named_child_count(tp) - 1);
+        }
+        char *t = ts_node_is_null(tn) ? NULL : cbm_node_text(a, tn, source);
+        own = t && strcmp(t, name) == 0;
+    }
+    if (!own) {
+        return NULL;
+    }
+    for (uint32_t i = 0; i < ts_node_named_child_count(method); i++) {
+        TSNode clause = ts_node_named_child(method, i);
+        if (strcmp(ts_node_type(clause), "type_parameter_constraints_clause") != 0) {
+            continue;
+        }
+        TSNode target = ts_node_named_child(clause, 0);
+        char *t = ts_node_is_null(target) ? NULL : cbm_node_text(a, target, source);
+        if (!t || strcmp(t, name) != 0) {
+            continue;
+        }
+        for (uint32_t k = 1; k < ts_node_named_child_count(clause); k++) {
+            TSNode ty = ts_node_child_by_field_name(ts_node_named_child(clause, k), TS_FIELD("type"));
+            if (!ts_node_is_null(ty)) {
+                return cbm_node_text(a, ty, source);
+            }
+        }
+    }
+    return "";
+}
+
 static bool csharp_first_param_is_this(TSNode params, const char *source) {
     TSNode p = {0};
     for (uint32_t i = 0; i < ts_node_named_child_count(params) && ts_node_is_null(p); i++) {
