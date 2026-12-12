@@ -89,6 +89,7 @@ enum {
 #define SLEN(s) (sizeof(s) - 1)
 #include "store/store.h"
 #include "store/graph_mem.h"
+#include "store/coverage_detail.h"
 
 #include <stdatomic.h>
 #include "foundation/compat_fs.h"
@@ -4650,6 +4651,9 @@ static void cov_dir_ids_free(CBMHashTable *ht) {
     cbm_ht_free(ht);
 }
 
+static int coverage_get_miss_rows(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
+                                  int *count);
+
 static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
     char covproj[CBM_SZ_512];
     cbm_store_coverage_shadow_project(covproj, sizeof(covproj), project);
@@ -4658,7 +4662,7 @@ static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
      * wipe entirely and the existing shadow stays byte-identical. */
     cbm_coverage_row_t *fp_rows = NULL;
     int fp_count = 0;
-    if (cbm_store_coverage_get(s, project, &fp_rows, &fp_count) != CBM_STORE_OK) {
+    if (coverage_get_miss_rows(s, project, &fp_rows, &fp_count) != CBM_STORE_OK) {
         cbm_store_free_coverage(fp_rows, fp_count);
         return CBM_STORE_ERR;
     }
@@ -4706,7 +4710,7 @@ static int cov_rebuild_shadow_graph(cbm_store_t *s, const char *project) {
 
     cbm_coverage_row_t *rows = NULL;
     int count = 0;
-    if (cbm_store_coverage_get(s, project, &rows, &count) != CBM_STORE_OK) {
+    if (coverage_get_miss_rows(s, project, &rows, &count) != CBM_STORE_OK) {
         cbm_store_free_coverage(rows, count);
         return CBM_STORE_ERR;
     }
@@ -4898,20 +4902,39 @@ static int index_checkout_write(cbm_store_t *s, const char *project, const char 
 
 /* Materialize once at publication, after replacement and deleted-file pruning.
  * json_each sees a safe marker array for malformed/legacy non-array payloads.
+ * A row in the compact form (store/coverage_detail.h) lists its distinct
+ * candidates in its header; of its other entries only a marker counts, and its
+ * header carries neither a candidate nor a marker key. A compact row whose
+ * header says it lists every candidate of its file ("all":1, also the dropped
+ * sites') needs no marker entry: its marker no longer means "may be any". Rows
+ * in the documented form read as before. The form is decided once per row (MATERIALIZED): a
+ * flattened subquery would parse the whole row again for each of its sites.
  * The side table cascades with its authoritative coverage rows. */
 static int coverage_index_unresolved_candidates(cbm_store_t *s, const char *project) {
     static const char sql[] =
+        "WITH r AS MATERIALIZED (SELECT n.project AS project, n.rel_path AS rel_path, "
+        "n.detail AS detail, (IFNULL(json_type(n.detail, '$[0].v'), '') = 'integer' AND "
+        "json_extract(n.detail, '$[0].v') = 2) AS compact, "
+        "(IFNULL(json_type(n.detail, '$[0].v'), '') = 'integer' AND "
+        "json_extract(n.detail, '$[0].v') = 2 AND "
+        "IFNULL(json_type(n.detail, '$[0].all'), '') = 'integer' AND "
+        "json_extract(n.detail, '$[0].all') = 1) AS complete "
+        "FROM (SELECT c.project AS project, c.rel_path AS rel_path, CASE "
+        "WHEN json_valid(c.detail) THEN CASE WHEN json_type(c.detail) = 'array' "
+        "THEN c.detail ELSE '[{\"truncated\":true}]' END "
+        "ELSE '[{\"truncated\":true}]' END AS detail "
+        "FROM index_coverage c WHERE c.project = ?1 AND c.kind = 'unresolved_calls') n) "
         "INSERT OR IGNORE INTO index_unresolved_candidates(project, candidate, rel_path) "
-        "SELECT c.project, CASE WHEN j.type != 'object' OR "
+        "SELECT r.project, h.value, r.rel_path FROM r, json_each(r.detail, '$[0].candidates') h "
+        "WHERE r.compact AND h.type = 'text' AND length(h.value) > 0 "
+        "UNION ALL "
+        "SELECT r.project, CASE WHEN j.type != 'object' OR "
         "json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.truncated') = 1 "
         "THEN '' "
         "ELSE json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.candidate') "
-        "END, c.rel_path "
-        "FROM index_coverage c, json_each(CASE "
-        "WHEN json_valid(c.detail) THEN CASE WHEN json_type(c.detail) = 'array' "
-        "THEN c.detail ELSE '[{\"truncated\":true}]' END "
-        "ELSE '[{\"truncated\":true}]' END) j "
-        "WHERE c.project = ?1 AND c.kind = 'unresolved_calls' AND "
+        "END, r.rel_path "
+        "FROM r, json_each(r.detail) j "
+        "WHERE (NOT r.compact OR (j.type = 'object' AND NOT r.complete)) AND "
         "(j.type != 'object' OR json_extract(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' "
         "END, '$.truncated') = 1 OR "
         "(json_type(CASE WHEN j.type = 'object' THEN j.value ELSE '{}' END, '$.candidate') = "
@@ -5151,6 +5174,17 @@ int cbm_store_coverage_replace(cbm_store_t *s, const char *project, const cbm_co
     return cbm_store_coverage_replace_ex(s, project, rows, count, NULL);
 }
 
+/* A targeted read returns an unresolved_calls row as its documented text
+ * (store/coverage_detail.h), whichever form it is stored in. */
+static char *coverage_documented_detail(const char *kind, const char *stored) {
+    char *documented = kind && stored && strcmp(kind, "unresolved_calls") == 0
+                           ? cbm_unresolved_detail_text(stored, CBM_MEM_CLASS_STORE, NULL)
+                           : NULL;
+    char *copy = heap_strdup(documented ? documented : stored);
+    cbm_free(CBM_MEM_CLASS_STORE, documented);
+    return copy;
+}
+
 static int coverage_query_rows(cbm_store_t *s, const char *project, const char *selector,
                                const char *sql, cbm_coverage_row_t **out, int *count) {
     if (!out || !count) {
@@ -5186,7 +5220,8 @@ static int coverage_query_rows(cbm_store_t *s, const char *project, const char *
         memset(&arr[n], 0, sizeof(arr[n]));
         arr[n].rel_path = heap_strdup((const char *)sqlite3_column_text(stmt, 0));
         arr[n].kind = heap_strdup((const char *)sqlite3_column_text(stmt, SKIP_ONE));
-        arr[n].detail = heap_strdup((const char *)sqlite3_column_text(stmt, ST_COL_2));
+        arr[n].detail = coverage_documented_detail(
+            arr[n].kind, (const char *)sqlite3_column_text(stmt, ST_COL_2));
         if (!arr[n].rel_path || !arr[n].kind || !arr[n].detail) {
             sqlite3_finalize(stmt);
             cbm_store_free_coverage(arr, n + 1);
@@ -5371,18 +5406,15 @@ int cbm_store_coverage_meta_get(cbm_store_t *s, const char *project, cbm_coverag
     return CBM_STORE_NOT_FOUND;
 }
 
-int cbm_store_coverage_get(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
-                           int *count) {
+static int coverage_get_rows(cbm_store_t *s, const char *project, const char *sql,
+                             cbm_coverage_row_t **out, int *count) {
     *out = NULL;
     *count = 0;
     if (!s || !s->db || !project) {
         return CBM_STORE_ERR;
     }
     sqlite3_stmt *stmt = NULL;
-    if (sqlite3_prepare_v2(s->db,
-                           "SELECT rel_path, kind, detail FROM index_coverage "
-                           "WHERE project = ?1 ORDER BY rel_path, kind;",
-                           CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "coverage get prepare");
         return CBM_STORE_ERR;
     }
@@ -5413,6 +5445,25 @@ int cbm_store_coverage_get(cbm_store_t *s, const char *project, cbm_coverage_row
     *out = arr;
     *count = n;
     return CBM_STORE_OK;
+}
+
+int cbm_store_coverage_get(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
+                           int *count) {
+    return coverage_get_rows(s, project,
+                             "SELECT rel_path, kind, detail FROM index_coverage "
+                             "WHERE project = ?1 ORDER BY rel_path, kind;",
+                             out, count);
+}
+
+/* The rows the shadow miss graph derives from: unresolved_calls rows never
+ * reach it (cov_kind_outside_miss_graph), so they are not read for it. */
+static int coverage_get_miss_rows(cbm_store_t *s, const char *project, cbm_coverage_row_t **out,
+                                  int *count) {
+    return coverage_get_rows(s, project,
+                             "SELECT rel_path, kind, detail FROM index_coverage "
+                             "WHERE project = ?1 AND kind != 'unresolved_calls' "
+                             "ORDER BY rel_path, kind;",
+                             out, count);
 }
 
 void cbm_store_free_coverage(cbm_coverage_row_t *rows, int count) {

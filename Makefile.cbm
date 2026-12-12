@@ -462,7 +462,7 @@ PREPROCESSOR_SRC = $(CBM_DIR)/preprocessor.cpp
 SQLITE_WRITER_SRC = $(CBM_DIR)/sqlite_writer.c
 
 # Store module (new)
-STORE_SRCS = src/store/store.c src/store/graph_mem.c src/store/architecture_projection.c src/store/store_impact.c src/store/store_graph_digest.c src/store/store_content_digest.c
+STORE_SRCS = src/store/store.c src/store/coverage_detail.c src/store/graph_mem.c src/store/architecture_projection.c src/store/store_impact.c src/store/store_graph_digest.c src/store/store_content_digest.c
 
 # Cypher module (new)
 CYPHER_SRCS = src/cypher/cypher.c
@@ -805,6 +805,7 @@ TEST_STORE_SRCS = \
     tests/test_store_arch.c \
     tests/test_architecture_projection.c \
     tests/test_store_bulk.c \
+    tests/test_coverage_detail.c \
     tests/test_store_pragmas.c \
     tests/test_store_checkpoint.c \
     tests/test_dump_verify_io.c

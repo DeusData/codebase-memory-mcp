@@ -11268,6 +11268,104 @@ TEST(tool_index_unresolved_nested_functions_are_indexed) {
     PASS();
 }
 
+/* One file with more unresolved call sites than its coverage row lists must not
+ * make every inbound trace of the project inexact. The row of such a file names
+ * every candidate its dropped sites may call, so no "may be any" entry is
+ * stored: an unrelated function keeps an exact caller count, and the method the
+ * dropped sites may call keeps its unknown one. */
+static int oversized_row_count(const char *db_path, const char *sql) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    int n = -1;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK && sqlite3_step(st) == SQLITE_ROW) {
+        n = sqlite3_column_int(st, 0);
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return n;
+}
+
+TEST(tool_trace_path_inbound_stays_exact_beside_an_oversized_unresolved_file) {
+    char tmp[256] = "/tmp/cbm-mcp-oversized-XXXXXX";
+    char cache[256] = "/tmp/cbm-mcp-oversized-cache-XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    ASSERT_NOT_NULL(cbm_mkdtemp(cache));
+    const char *saved = getenv("CBM_CACHE_DIR");
+    char *saved_copy = saved ? strdup(saved) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    /* More calls on an untyped parameter than one coverage row lists. */
+    enum { OVERSIZED_SITES = 1100, OVERSIZED_LINE = 32 };
+    size_t cap = 128 + (size_t)OVERSIZED_SITES * OVERSIZED_LINE;
+    char *noisy = malloc(cap);
+    ASSERT_NOT_NULL(noisy);
+    size_t len = (size_t)snprintf(noisy, cap,
+                                  "export class Client { buscar(id) { return id; } }\n"
+                                  "export function factory({ client }) {\n");
+    for (int i = 0; i < OVERSIZED_SITES; i++) {
+        len += (size_t)snprintf(noisy + len, cap - len, "  client.buscar(%d);\n", i);
+    }
+    snprintf(noisy + len, cap - len, "}\n");
+    ASSERT_EQ(th_write_file(TH_PATH(tmp, "service.js"), noisy), 0);
+    free(noisy);
+    ASSERT_EQ(th_write_file(TH_PATH(tmp, "lonely.js"),
+                            "export function lonely() { return 1; }\n"
+                            "export function useLonely() { return lonely(); }\n"),
+              0);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    char args[1024];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\",\"mode\":\"full\"}", tmp);
+    char *out = cbm_mcp_handle_tool(srv, "index_repository", args);
+    ASSERT_NOT_NULL(out);
+    ASSERT(response_contains_json_fragment(out, "\"status\":\"indexed\""));
+    free(out);
+    char *project = cbm_project_name_from_path(tmp);
+    ASSERT_NOT_NULL(project);
+    char db_path[1024];
+    snprintf(db_path, sizeof(db_path), "%s/%s.db", cache, project);
+    /* The file's row is cut at its limit. */
+    ASSERT_EQ(oversized_row_count(db_path, "SELECT count(*) FROM index_coverage WHERE kind = "
+                                           "'unresolved_calls' AND rel_path = 'service.js' AND "
+                                           "instr(detail, '\"truncated\":true') > 0"),
+              1);
+    /* The method its dropped sites may call stays unknown. */
+    snprintf(args, sizeof(args),
+             "{\"project\":\"%s\",\"function_name\":\"buscar\","
+             "\"direction\":\"inbound\",\"format\":\"json\"}",
+             project);
+    out = cbm_mcp_handle_tool(srv, "trace_path", args);
+    ASSERT_NOT_NULL(out);
+    ASSERT(response_contains_json_fragment(out, "\"callers_total_relation\":\"unknown\""));
+    free(out);
+    /* No "may be any" candidate is stored, and an unrelated function's callers
+     * stay exact. */
+    int empty = oversized_row_count(db_path, "SELECT count(*) FROM index_unresolved_candidates "
+                                             "WHERE candidate = ''");
+    snprintf(args, sizeof(args),
+             "{\"project\":\"%s\",\"function_name\":\"lonely\","
+             "\"direction\":\"inbound\",\"format\":\"json\"}",
+             project);
+    out = cbm_mcp_handle_tool(srv, "trace_path", args);
+    ASSERT_NOT_NULL(out);
+    bool exact = response_contains_json_fragment(out, "\"callers_total_relation\":\"eq\"");
+    if (empty != 0 || !exact) {
+        printf("\n  empty candidates: %d; inbound relation exact: %d\n  trace: %.400s\n", empty,
+               (int)exact, out);
+    }
+    ASSERT_EQ(empty, 0);
+    ASSERT(exact);
+    free(out);
+    cbm_mcp_server_free(srv);
+    cleanup_project_db(cache, project);
+    restore_cache_dir(saved_copy);
+    free(saved_copy);
+    free(project);
+    th_rmtree(tmp);
+    th_rmtree(cache);
+    PASS();
+}
+
 /* Edge-data lookup must follow the traversal direction and shortest-path hop.
  * The induced edge set contains a same-hop cross edge whose source is the row
  * node and sorts before its real inbound predecessor. An arbitrary incident-
@@ -29499,6 +29597,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_path_marks_unresolved_call_totals_unknown);
     RUN_TEST(tool_trace_path_outbound_requires_project_symbol);
     RUN_TEST(tool_index_unresolved_nested_functions_are_indexed);
+    RUN_TEST(tool_trace_path_inbound_stays_exact_beside_an_oversized_unresolved_file);
     RUN_TEST(tool_trace_path_evidence_columns_match_header_issue1542);
     RUN_TEST(tool_trace_path_unreadable_confidence_reports_not_recorded);
     RUN_TEST(tool_trace_path_edge_details_use_canonical_predecessor);
