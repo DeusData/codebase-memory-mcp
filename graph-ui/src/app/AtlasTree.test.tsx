@@ -254,6 +254,15 @@ describe('AtlasTree und die Coverage-Stufen', () => {
         expect(container.querySelector('[data-testid="atlas-tree-mark"]')).toBeNull();
     });
 
+    it('zeigt eine Datei mit unaufgeloesten Aufrufen als indiziert und nicht als uebersprungen', async () => {
+        await render(props({ rows: [withCoverage(file('src/Order.java'), 'unresolved')] }));
+        expect(rows()[0]?.getAttribute('data-coverage')).toBe('unresolved');
+        expect(container.querySelector('[data-testid="atlas-tree-dot"]')?.getAttribute('data-tone'))
+            .toBe('indexed');
+        expect(container.querySelector('[data-testid="atlas-tree-mark"]')?.textContent).toBe('?');
+        expect(rows()[0]?.getAttribute('data-hint')).not.toContain('skipped');
+    });
+
     it('legt den Grund des Servers in den Tooltip', async () => {
         await render(props({ rows: coveredRows }));
         expect(rows()[1]?.getAttribute('data-hint')).toContain('12-18');
