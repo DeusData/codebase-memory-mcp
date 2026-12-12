@@ -3147,7 +3147,8 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                                  WalkState *state, uint32_t depth,
                                  const CBMInvocationDescriptor *invocation) {
     const char *configured_body_qn = NULL;
-    if (ctx->language == CBM_LANG_C && strcmp(ts_node_type(node), "compound_statement") == 0)
+    if ((ctx->language == CBM_LANG_C || ctx->language == CBM_LANG_CPP) &&
+        strcmp(ts_node_type(node), "compound_statement") == 0)
         configured_body_qn = cbm_test_definition_qn(ctx, node);
     if (configured_body_qn) {
         (void)push_function_scope(state, depth, configured_body_qn, node);

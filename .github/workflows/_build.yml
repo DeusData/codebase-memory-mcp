@@ -302,9 +302,10 @@ jobs:
           if-no-files-found: error
 
   # One blocking join owns the security-sensitive transition from candidates
-  # to public artifacts. Each target tuple contributes exactly three behavior-
-  # equivalent candidates (unstripped/debug-stripped/stripped); the selector may
-  # only choose within that tuple. A hard result on ANY sibling blocks the
+  # to public artifacts. Each target tuple contributes its platform's fixed set
+  # of behavior-equivalent candidates (Linux unstripped/debug-stripped/stripped,
+  # macOS adds locals-stripped, Windows debug-stripped/stripped: 24 in all); the
+  # selector may only choose within that tuple. A hard result on ANY sibling blocks the
   # all-target release rather than selecting around a real detection - with
   # ONE exception (policy cbm-vt-candidate-selection-v2, SECURITY.md): a single
   # "isolated" candidate, flagged by one non-Microsoft engine that judged every

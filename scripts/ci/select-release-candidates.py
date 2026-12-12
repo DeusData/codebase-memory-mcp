@@ -30,7 +30,29 @@ TARGETS = (
     "windows-amd64",
     "windows-arm64",
 )
-VARIANTS = ("unstripped", "debug-stripped", "stripped")
+VARIANTS = ("unstripped", "debug-stripped", "locals-stripped", "stripped")
+# Fixed, content-independent preference: smallest artifact first.
+ORDER = ("stripped", "locals-stripped", "debug-stripped", "unstripped")
+
+
+# Candidate forms per platform (policy cbm-vt-candidate-selection-v2), each a
+# conventional copy/strip of one linker output, in VARIANTS order:
+# - macOS adds `strip -x` (local symbols removed, global symbols kept);
+# - Windows has no unstripped form: a COFF symbol table in a PE image is
+#   deprecated by the PE specification, and that form drew the same
+#   single-engine verdict in two release runs on bytes that never shipped.
+FORMS = {
+    "linux": ("unstripped", "debug-stripped", "stripped"),
+    "darwin": ("unstripped", "debug-stripped", "locals-stripped", "stripped"),
+    "windows": ("debug-stripped", "stripped"),
+}
+
+
+def target_variants(target: str) -> tuple[str, ...]:
+    return FORMS[target.split("-", 1)[0]]
+
+
+CANDIDATE_COUNT = sum(len(target_variants(target)) for target in TARGETS)
 PROVENANCE_FIELDS = (
     "target",
     "variant",
@@ -87,6 +109,11 @@ SELECTION_FIELDS = (
     "debug_stripped_classification",
     "debug_stripped_analysis_id",
     "debug_stripped_virustotal_url",
+    "locals_stripped_sha256",
+    "locals_stripped_scan_path",
+    "locals_stripped_classification",
+    "locals_stripped_analysis_id",
+    "locals_stripped_virustotal_url",
     "stripped_sha256",
     "stripped_scan_path",
     "stripped_classification",
@@ -222,6 +249,7 @@ def validate_candidate_row(row: dict[str, str], *, target: str, variant: str) ->
         "transform": {
             "unstripped": "copy",
             "debug-stripped": "strip-debug",
+            "locals-stripped": "strip-locals",
             "stripped": "strip",
         }[variant],
         "signature": "adhoc-verified" if target.startswith("darwin-") else "not-applicable",
@@ -257,9 +285,9 @@ def load_candidates(
         marker="cbm-release-candidates-v1",
         fields=CANDIDATE_FIELDS,
     )
-    if metadata != {"targets": str(len(TARGETS)), "candidates": str(len(TARGETS) * len(VARIANTS))}:
+    if metadata != {"targets": str(len(TARGETS)), "candidates": str(CANDIDATE_COUNT)}:
         raise ContractError("candidate metadata does not bind the exact canonical matrix")
-    expected_pairs = [(target, variant) for target in TARGETS for variant in VARIANTS]
+    expected_pairs = [(target, variant) for target in TARGETS for variant in target_variants(target)]
     if [(row["target"], row["variant"]) for row in rows] != expected_pairs:
         raise ContractError("candidate rows are not the exact canonical target/variant matrix")
 
@@ -295,7 +323,7 @@ def load_candidates(
         pair = [row for row in rows if row["target"] == target]
         if len({row["source_sha256"] for row in pair}) != 1:
             raise ContractError(f"candidate siblings do not share source provenance: {target}")
-        if pair[0]["pre_sign_sha256"] != pair[0]["source_sha256"]:
+        if pair[0]["variant"] == "unstripped" and pair[0]["pre_sign_sha256"] != pair[0]["source_sha256"]:
             raise ContractError(
                 f"unstripped pre-sign bytes do not match source provenance: {target}"
             )
@@ -503,7 +531,7 @@ def write_tsv(
     rows: Iterable[dict[str, object]],
 ) -> None:
     with path.open("x", encoding="utf-8", newline="") as handle:
-        handle.write("# cbm-release-selection-v1\n")
+        handle.write("# cbm-release-selection-v2\n")
         for key, value in metadata:
             handle.write(f"# {key}={value}\n")
         writer = csv.DictWriter(
@@ -589,18 +617,19 @@ def main(argv: Sequence[str]) -> None:
     try:
         for target in TARGETS:
             pair = {
-                variant: candidate_by_tuple[target, variant] for variant in VARIANTS
+                variant: candidate_by_tuple[target, variant]
+                for variant in target_variants(target)
             }
             if results is None:
                 classifications = {
-                    variant: "unscanned-dry-run" for variant in VARIANTS
+                    variant: "unscanned-dry-run" for variant in pair
                 }
                 selected_variant = "stripped"
                 decision = "stripped-unscanned-dry-run"
             else:
                 classifications = {
                     variant: results[pair[variant]["scan_path"]]["policy_classification"]
-                    for variant in VARIANTS
+                    for variant in pair
                 }
                 # Preference order is fixed and content-independent: the
                 # smallest artifact first, then progressively more metadata.
@@ -614,7 +643,7 @@ def main(argv: Sequence[str]) -> None:
                 # verdict alone: the first clean one in preference order, and
                 # only if EVERY candidate drew the tolerated verdict do we ship
                 # a flagged one (still the smallest).
-                order = ("stripped", "debug-stripped", "unstripped")
+                order = tuple(variant for variant in ORDER if variant in pair)
                 clean = [v for v in order if classifications[v] == "clean"]
                 if "isolated" in classifications.values() and not clean:
                     raise ContractError(f"isolated candidate without a clean sibling: {target}")
@@ -651,7 +680,12 @@ def main(argv: Sequence[str]) -> None:
             for variant in VARIANTS:
                 # Field prefixes use underscores; the variant name is the
                 # on-disk directory and keeps its hyphen ("debug-stripped").
+                # A form this product does not have leaves its cells empty.
                 key = variant.replace("-", "_")
+                if variant not in pair:
+                    for suffix in ("sha256", "scan_path", "classification", "analysis_id", "virustotal_url"):
+                        evidence[f"{key}_{suffix}"] = ""
+                    continue
                 candidate = pair[variant]
                 result = results[candidate["scan_path"]] if results is not None else None
                 evidence[f"{key}_sha256"] = candidate["sha256"]
