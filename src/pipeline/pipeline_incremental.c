@@ -325,39 +325,24 @@ static int semantic_manifest_add_digest(semantic_manifest_builder_t *builder, co
     return 0;
 }
 
-/* Both live and frozen manifests must see the same language-specific inputs. */
-static int semantic_manifest_add_language_inputs(semantic_manifest_builder_t *builder,
+/* A changed set of indexed include targets can affect unchanged importers.
+ * Both manifest routes use the discovered list for this dependency. */
+static int semantic_manifest_add_include_listing(semantic_manifest_builder_t *builder,
                                                  const char *project, const cbm_file_info_t *files,
                                                  int file_count) {
-    bool java = false;
-    bool include_listing = false;
-    for (int i = 0; i < file_count && !(java && include_listing); i++) {
+    for (int i = 0; i < file_count; i++) {
         if (cbm_pipeline_frozen_checkpoint(builder->frozen)) {
             return CBM_NOT_FOUND;
         }
-        java = java || files[i].language == CBM_LANG_JAVA;
-        include_listing = include_listing || cbm_include_path_row(files[i].language);
-    }
-    char digest[CBM_SHA256_HEX_LEN + 1];
-    if (java) {
-        /* Pre-#1409 indexes can retain parse_partial on unchanged record patterns.
-         * Version this input independently so other projects remain reusable. */
-        static const char grammar[] = "java-final-record-components-v1";
-        cbm_sha256_hex(grammar, sizeof(grammar) - 1, digest);
-        int rc = semantic_manifest_add_digest(builder, project, CBM_SEMANTIC_INPUT_JAVA_GRAMMAR,
-                                              digest, 0, 0);
-        if (rc != 0) {
-            return rc;
+        if (cbm_include_path_row(files[i].language)) {
+            char digest[CBM_SHA256_HEX_LEN + 1];
+            int rc = cbm_include_path_inventory_digest(files, file_count, digest);
+            if (rc != 0 || cbm_pipeline_frozen_checkpoint(builder->frozen)) {
+                return CBM_NOT_FOUND;
+            }
+            return semantic_manifest_add_digest(builder, project,
+                                                CBM_SEMANTIC_INPUT_INCLUDE_LISTING, digest, 0, 0);
         }
-    }
-    /* A changed set of indexed include targets can affect unchanged importers. */
-    if (include_listing) {
-        int rc = cbm_include_path_inventory_digest(files, file_count, digest);
-        if (rc != 0 || cbm_pipeline_frozen_checkpoint(builder->frozen)) {
-            return CBM_NOT_FOUND;
-        }
-        return semantic_manifest_add_digest(builder, project, CBM_SEMANTIC_INPUT_INCLUDE_LISTING,
-                                            digest, 0, 0);
     }
     return 0;
 }
@@ -610,7 +595,7 @@ int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *pr
                                           project_config_digest, 0, 0);
     }
     if (rc == 0) {
-        rc = semantic_manifest_add_language_inputs(&builder, project, files, file_count);
+        rc = semantic_manifest_add_include_listing(&builder, project, files, file_count);
     }
     struct timespec t_hash;
     cbm_clock_gettime(CLOCK_MONOTONIC, &t_hash);
@@ -852,7 +837,7 @@ int cbm_pipeline_build_frozen_manifest(cbm_pipeline_t *p, const cbm_file_info_t 
     if (rc == 0)
         rc = frozen_manifest_seed(&builder, p);
     if (rc == 0)
-        rc = semantic_manifest_add_language_inputs(&builder, cbm_pipeline_project_name(p), files,
+        rc = semantic_manifest_add_include_listing(&builder, cbm_pipeline_project_name(p), files,
                                                    file_count);
     if (rc == 0 && file_count > 0)
         cbm_pipeline_frozen_manifest_dispatch(p);
