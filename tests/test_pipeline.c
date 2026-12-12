@@ -41121,6 +41121,78 @@ TEST(pipeline_lsp_index_php_receiver_check_agrees_with_the_scan) {
     PASS();
 }
 
+/* #2883: axum `.route("/v1/responses", post(api::responses::handle))` must emit
+ * a HANDLES edge from `api::responses::handle` to the route rather than
+ * misinterpreting `::` as a PHP class::method reference. */
+TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_axum_qual_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/api/mod.rs", "pub mod responses;\n");
+    write_temp_file(tmp, "src/api/responses.rs",
+                    "pub async fn handle() -> &'static str { \"ok\" }\n");
+    write_temp_file(tmp, "src/main.rs",
+                    "mod api;\n"
+                    "use axum::{routing::post, Router};\n"
+                    "fn app() -> Router {\n"
+                    "    Router::new().route(\"/v1/responses\", post(api::responses::handle))\n"
+                    "}\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/axum.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "handle", "/v1/responses"), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+/* #2883: Go `g.GET("/accounts", adminAccountsList(d))` must emit a HANDLES
+ * edge from `adminAccountsList` to the `/accounts` route. */
+TEST(pipeline_go_factory_handler_handles_edge_issue2883) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_factory_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/srv\n\ngo 1.22\n");
+    write_temp_file(tmp, "ingress/admin.go",
+                    "package ingress\n"
+                    "import \"github.com/gin-gonic/gin\"\n"
+                    "type Deps struct{}\n"
+                    "func adminAccountsList(d *Deps) gin.HandlerFunc { return nil }\n"
+                    "func register(g *gin.RouterGroup, d *Deps) {\n"
+                    "    g.GET(\"/accounts\", adminAccountsList(d))\n"
+                    "}\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/go.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "adminAccountsList", "/accounts"), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
@@ -41365,6 +41437,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_arg_url_rejects_document_file_paths);
     RUN_TEST(pipeline_native_fetch_classified_as_http_calls);
     RUN_TEST(pipeline_native_fetch_template_base_url_makes_route);
+    RUN_TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883);
+    RUN_TEST(pipeline_go_factory_handler_handles_edge_issue2883);
 }
 
 /* The pipeline suite runs as two suites so each fits the parallel runner's

@@ -10151,6 +10151,52 @@ TEST(extract_rust_route_handler_other_calls_unbound_issue2883) {
     PASS();
 }
 
+/* #2883: axum method-router with a path-qualified handler such as
+ * `post(api::responses::handle)` passes a scoped_identifier to the constructor. */
+TEST(extract_rust_axum_route_handler_qualified_issue2883) {
+    CBMFileResult *r = extract("fn app() -> Router {\n"
+                               "    Router::new()\n"
+                               "        .route(\"/v1/responses\", post(api::responses::handle))\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/main.rs");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *resp = find_route_call(r, "/v1/responses");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(resp->second_arg_name);
+    ASSERT_STR_EQ(resp->second_arg_name, "api::responses::handle");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #2883: Go routers pass dependency-injected factory calls in handler position,
+ * e.g. `g.GET("/accounts", adminAccountsList(d))` or `g.POST("/orders", ctrl.Create(d))`.
+ * The factory function itself is the handler target, and earlier middleware calls
+ * are still overridden by the last eligible handler argument. */
+TEST(extract_go_route_handler_factory_call_issue2883) {
+    CBMFileResult *r = extract("package ingress\n"
+                               "func routes(g *Router, d *Deps, ctrl *Ctrl) {\n"
+                               "    g.GET(\"/accounts\", adminAccountsList(d))\n"
+                               "    g.POST(\"/orders\", ctrl.Create(d))\n"
+                               "    g.GET(\"/with-mw\", authMiddleware(), adminAccountsList(d))\n"
+                               "}\n",
+                               CBM_LANG_GO, "t", "ingress/admin.go");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *accounts = find_route_call(r, "/accounts");
+    ASSERT_NOT_NULL(accounts);
+    ASSERT_NOT_NULL(accounts->second_arg_name);
+    ASSERT_STR_EQ(accounts->second_arg_name, "adminAccountsList");
+    const CBMCall *orders = find_route_call(r, "/orders");
+    ASSERT_NOT_NULL(orders);
+    ASSERT_NOT_NULL(orders->second_arg_name);
+    ASSERT_STR_EQ(orders->second_arg_name, "ctrl.Create");
+    const CBMCall *with_mw = find_route_call(r, "/with-mw");
+    ASSERT_NOT_NULL(with_mw);
+    ASSERT_NOT_NULL(with_mw->second_arg_name);
+    ASSERT_STR_EQ(with_mw->second_arg_name, "adminAccountsList");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Issue #1009 (composed builders): a builder whose template inlines an earlier
  * builder's call plus a query string: `return \`${basePath(id)}?${params}\``.
  * The known-substitution is inlined and the query string is truncated, so the
@@ -19993,6 +20039,8 @@ SUITE(extraction) {
     RUN_TEST(extract_ts_route_handler_after_inline_middleware);
     RUN_TEST(extract_rust_axum_route_handler_in_method_router_issue2883);
     RUN_TEST(extract_rust_route_handler_other_calls_unbound_issue2883);
+    RUN_TEST(extract_rust_axum_route_handler_qualified_issue2883);
+    RUN_TEST(extract_go_route_handler_factory_call_issue2883);
     RUN_TEST(extract_ts_url_builder_composed_issue1009);
     RUN_TEST(extract_c_url_builder_gated_issue1009);
     RUN_TEST(extract_ts_url_builder_mixed_returns_issue1009);

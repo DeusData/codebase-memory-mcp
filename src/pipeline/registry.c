@@ -5626,7 +5626,7 @@ cbm_resolution_t cbm_registry_resolve_handler(const cbm_registry_t *r, const cha
                                               const char *module_qn, const char **import_map_keys,
                                               const char **import_map_vals, int import_map_count,
                                               const cbm_gbuf_t *gbuf, CBMLanguage lang) {
-    const char *sep = handler_ref ? strstr(handler_ref, "::") : NULL;
+    const char *sep = (handler_ref && lang == CBM_LANG_PHP) ? strstr(handler_ref, "::") : NULL;
     if (!r || !sep) {
         return cbm_registry_resolve_lang(r, handler_ref, module_qn, import_map_keys,
                                          import_map_vals, import_map_count, lang);

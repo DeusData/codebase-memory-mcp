@@ -3703,7 +3703,8 @@ static const char *rust_axum_route_handler(CBMExtractCtx *ctx, TSNode arg) {
         return NULL;
     }
     TSNode handler = ts_node_named_child(inner, 0);
-    return strcmp(ts_node_type(handler), "identifier") == 0
+    const char *hk = ts_node_type(handler);
+    return (strcmp(hk, "identifier") == 0 || strcmp(hk, "scoped_identifier") == 0)
                ? cbm_node_text(ctx->arena, handler, ctx->source)
                : NULL;
 }
@@ -3747,6 +3748,16 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
             strcmp(ak2, "field_expression") == 0 || strcmp(ak2, "name") == 0) {
             handler = cbm_node_text(ctx->arena, arg2, ctx->source);
             continue;
+        }
+        if (ctx->language == CBM_LANG_GO && strcmp(ak2, "call_expression") == 0) {
+            TSNode fn = ts_node_child_by_field_name(arg2, TS_FIELD("function"));
+            if (!ts_node_is_null(fn)) {
+                const char *fk = ts_node_type(fn);
+                if (strcmp(fk, "identifier") == 0 || strcmp(fk, "selector_expression") == 0) {
+                    handler = cbm_node_text(ctx->arena, fn, ctx->source);
+                    continue;
+                }
+            }
         }
         if (is_string_like(ak2)) {
             const char *h =
