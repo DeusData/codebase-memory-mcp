@@ -3739,13 +3739,6 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
         }
         non_comment_args++;
     }
-    /* Go route registrations pass a string-literal path right after the verb;
-     * calls like etcd's `cli.Get(ctx, key + "/waiters", opts...)` do not. */
-    if (ctx->language == CBM_LANG_GO &&
-        (non_comment_args < PAIR_LEN || !is_string_like(ts_node_type(first_arg)))) {
-        return NULL;
-    }
-
     const char *handler = NULL;
     for (uint32_t ai = HANDLER_START_IDX; ai < nc; ai++) {
         TSNode arg2 = ts_node_named_child(args, ai);
@@ -3790,11 +3783,15 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
     if (handler) {
         return handler;
     }
-    /* Go factory / wrapper fallback (#2883): only when a single call sits alone
-     * in handler position (`g.GET("/accounts", adminAccountsList(d))`), so
-     * multi-call Echo routes (`e.GET("/u", listUsers(d), mw.Logger())`) never
-     * pick the trailing middleware call. */
+    /* Go factory / wrapper fallback (#2883): only when a string-literal route
+     * path sits right after the verb and a single call sits alone in handler
+     * position (`g.GET("/accounts", adminAccountsList(d))`). Requiring the
+     * literal path only here keeps prefix-built plain-handler routes such as
+     * `r.HandleFunc(baseUrl+"/cart", svc.viewCartHandler)` intact while keeping
+     * non-route calls (`cli.Get(b.key+"/waiters", WithPrefix())`) and multi-call
+     * Echo routes (`e.GET("/u", listUsers(d), mw.Logger())`) out. */
     if (ctx->language == CBM_LANG_GO && non_comment_args == PAIR_LEN &&
+        !ts_node_is_null(first_arg) && is_string_like(ts_node_type(first_arg)) &&
         !ts_node_is_null(second_arg) && strcmp(ts_node_type(second_arg), "call_expression") == 0) {
         TSNode fn = ts_node_child_by_field_name(second_arg, TS_FIELD("function"));
         if (!ts_node_is_null(fn)) {

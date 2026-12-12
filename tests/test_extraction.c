@@ -10174,19 +10174,21 @@ TEST(extract_rust_axum_route_handler_qualified_issue2883) {
  * A call is accepted only when it sits alone in handler position and the route
  * path is a string literal right after the method, so multi-call Echo routes
  * (`e.GET("/echo-multi", listUsers(d), middleware.Logger())`) and non-route
- * calls (`cli.Get(b.ctx, b.key+"/waiters", ...)`) stay unbound, while Echo's
- * plain handler with trailing middleware (`g.GET("/users", getUsers, mw(...))`)
- * still binds `getUsers`. */
+ * 2-arg calls (`cli.Get(b.key+"/waiters", clientv3.WithPrefix())`) stay unbound,
+ * while plain handlers with prefix concatenation (`g.HandleFunc(baseUrl+"/cart", ctrl.ViewCart)`)
+ * and Echo's plain handler with trailing middleware (`g.GET("/users", getUsers, mw(...))`)
+ * still bind their handler. */
 TEST(extract_go_route_handler_factory_call_issue2883) {
     CBMFileResult *r = extract(
         "package ingress\n"
-        "func routes(g *Router, d *Deps, ctrl *Ctrl, cli *Client, b *Barrier) {\n"
+        "func routes(g *Router, d *Deps, ctrl *Ctrl, cli *Client, b *Barrier, baseUrl string) {\n"
         "    g.GET(\"/accounts\", adminAccountsList(d))\n"
         "    g.POST(\"/orders\", ctrl.Create(d))\n"
+        "    g.HandleFunc(baseUrl+\"/cart\", ctrl.ViewCart)\n"
         "    g.GET(\"/with-mw\", authMiddleware(), adminAccountsList(d))\n"
         "    g.GET(\"/echo-multi\", listUsers(d), middleware.Logger())\n"
         "    g.GET(\"/users\", getUsers, middleware.JWTWithConfig(cfg))\n"
-        "    cli.Get(b.ctx, b.key+\"/waiters\", clientv3.WithPrefix(), clientv3.WithSort())\n"
+        "    cli.Get(b.key+\"/waiters\", clientv3.WithPrefix())\n"
         "}\n",
         CBM_LANG_GO, "t", "ingress/admin.go");
     ASSERT_NOT_NULL(r);
@@ -10198,6 +10200,10 @@ TEST(extract_go_route_handler_factory_call_issue2883) {
     ASSERT_NOT_NULL(orders);
     ASSERT_NOT_NULL(orders->second_arg_name);
     ASSERT_STR_EQ(orders->second_arg_name, "ctrl.Create");
+    const CBMCall *cart = find_route_call(r, "/cart");
+    ASSERT_NOT_NULL(cart);
+    ASSERT_NOT_NULL(cart->second_arg_name);
+    ASSERT_STR_EQ(cart->second_arg_name, "ctrl.ViewCart");
     const CBMCall *with_mw = find_route_call(r, "/with-mw");
     ASSERT_NOT_NULL(with_mw);
     ASSERT_NULL(with_mw->second_arg_name);

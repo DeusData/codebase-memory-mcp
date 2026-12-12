@@ -861,6 +861,12 @@ static bool emit_classified_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
         target && res->qualified_name && strcmp(target->qualified_name, res->qualified_name) == 0
             ? ctx->project_name
             : NULL);
+    /* Match pass_parallel.c emit_service_edge: a route-verb call whose receiver
+     * could not be typed and weak-matched a project method (`r.Get(...)` when
+     * the repo defines a `Get` method) is still a route registration. */
+    if (svc == CBM_SVC_NONE && cbm_service_pattern_route_method(call->callee_name) != NULL) {
+        svc = CBM_SVC_ROUTE_REG;
+    }
     if (svc == CBM_SVC_ROUTE_REG && route_reg_path(call, lang) != NULL) {
         return handle_route_registration(ctx, call, source, module_qn, result, imp_keys, imp_vals,
                                          imp_count, route_mount, lang);

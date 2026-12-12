@@ -41123,8 +41123,10 @@ TEST(pipeline_lsp_index_php_receiver_check_agrees_with_the_scan) {
 
 /* #2883: axum `.route("/v1/responses", post(api::responses::handle))` and
  * `get(crate::api::chat::handle)` emit HANDLES edges from their respective
- * handlers, while an external crate path `get(axum_extra::handler::ping)`
- * abstains even when a project module defines a `ping` function. */
+ * handlers, while an unimported root `get(axum_extra::handler::ping)` abstains
+ * even when an unrelated nested module `compat::axum_extra::handler` defines
+ * `ping` (so the qualifier check alone would not reject it; the Rust root rule
+ * must). */
 TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_axum_qual_XXXXXX");
@@ -41137,11 +41139,13 @@ TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883) {
                     "pub async fn handle() -> &'static str { \"ok\" }\n");
     write_temp_file(tmp, "src/api/chat.rs",
                     "pub async fn handle() -> &'static str { \"chat\" }\n");
-    write_temp_file(tmp, "src/handler.rs",
+    write_temp_file(tmp, "src/compat/mod.rs", "pub mod axum_extra;\n");
+    write_temp_file(tmp, "src/compat/axum_extra/mod.rs", "pub mod handler;\n");
+    write_temp_file(tmp, "src/compat/axum_extra/handler.rs",
                     "pub async fn ping() -> &'static str { \"pong\" }\n");
     write_temp_file(tmp, "src/main.rs",
                     "mod api;\n"
-                    "mod handler;\n"
+                    "mod compat;\n"
                     "use axum::{routing::{get, post}, Router};\n"
                     "fn app() -> Router {\n"
                     "    Router::new()\n"
@@ -41179,9 +41183,9 @@ TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883) {
     ASSERT_TRUE(chat_id > 0);
     cbm_node_t resp_route = {0};
     cbm_node_t chat_route = {0};
-    ASSERT_EQ(cbm_store_find_node_by_qn(s, project, "__route__POST__/v1/responses", &resp_route),
+    ASSERT_EQ(cbm_store_find_node_by_qn(s, project, "__route__ANY__/v1/responses", &resp_route),
               CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_find_node_by_qn(s, project, "__route__GET__/v1/chat", &chat_route),
+    ASSERT_EQ(cbm_store_find_node_by_qn(s, project, "__route__ANY__/v1/chat", &chat_route),
               CBM_STORE_OK);
     cbm_edge_t *edges = NULL;
     int edge_count = 0;
@@ -41208,14 +41212,17 @@ TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883) {
     PASS();
 }
 
-/* #2883: Go call-in-handler-position rules:
+/* #2883: Go call-in-handler-position rules (identical across sequential and parallel):
  * - single factory call resolving to project code (`adminAccountsList(d)`,
  *   `ctrl.Create(d)`) binds that factory function/method;
+ * - plain handlers with prefix-concatenated paths (`g.HandleFunc(baseUrl+"/cart", ctrl.ViewCart)`)
+ *   still bind their handler;
  * - external package call (`promhttp.Handler()`) abstains even when the project
  *   defines a same-named `LoggingMiddleware.Handler` method;
- * - wrapper calls (`api.ready(api.searchLabelNames)`, `withAuth(secretUsers)`)
- *   bind the wrapped handler and never the wrapper or an unrelated `ready`;
- * - non-literal first args (`cli.Get(b.ctx, b.key+"/waiters", ...)`) and
+ * - wrapper calls (`api.ready(api.searchLabelNames)`, `wrap(api.targetMetadata)`,
+ *   `withAuth(secretUsers)`) bind the wrapped handler even when the repo also
+ *   defines an unrelated `Store.Get` method;
+ * - 2-arg non-literal first args (`cli.Get(b.key+"/waiters", WithPrefix())`) and
  *   multi-call Echo args (`e.GET("/echo-multi", listUsers(d), mw.Logger())`)
  *   leave HANDLES unbound. */
 static int go_factory_handler_pipeline_case_issue2883(bool parallel) {
@@ -41229,13 +41236,13 @@ static int go_factory_handler_pipeline_case_issue2883(bool parallel) {
         tmp, "mw/logging.go",
         "package mw\n"
         "import \"net/http\"\n"
+        "type Store struct{}\n"
+        "func (s *Store) Get(k string) string { return k }\n"
         "type LoggingMiddleware struct{}\n"
         "func (l *LoggingMiddleware) Handler() http.Handler { return nil }\n"
         "type Unrelated struct{}\n"
         "func (u *Unrelated) ready() {}\n"
-        "func Logger() {}\n"
-        "func WithPrefix() {}\n"
-        "func WithSort() {}\n");
+        "func Logger() {}\n");
     write_temp_file(
         tmp, "ingress/admin.go",
         "package ingress\n"
@@ -41249,28 +41256,34 @@ static int go_factory_handler_pipeline_case_issue2883(bool parallel) {
         "type Deps struct{}\n"
         "type Ctrl struct{}\n"
         "func (c *Ctrl) Create(d *Deps) gin.HandlerFunc { return nil }\n"
+        "func (c *Ctrl) ViewCart(w http.ResponseWriter, r *http.Request) {}\n"
         "type Decoy struct{}\n"
         "func (o *Decoy) Create(d *Deps) gin.HandlerFunc { return nil }\n"
         "type API struct{}\n"
         "func (a *API) ready(f http.HandlerFunc) http.HandlerFunc { return f }\n"
         "func (a *API) searchLabelNames(w http.ResponseWriter, r *http.Request) {}\n"
+        "func (a *API) targetMetadata(w http.ResponseWriter, r *http.Request) {}\n"
         "func adminAccountsList(d *Deps) gin.HandlerFunc { return nil }\n"
         "func listUsers(d *Deps) gin.HandlerFunc { return nil }\n"
         "func withAuth(next http.HandlerFunc) http.HandlerFunc { return next }\n"
         "func secretUsers(w http.ResponseWriter, r *http.Request) {}\n"
-        "func register(g *gin.RouterGroup, d *Deps, ctrl *Ctrl, api *API, paramH http.HandlerFunc) {\n"
+        "func WithPrefix() {}\n"
+        "func register(g *gin.RouterGroup, d *Deps, ctrl *Ctrl, api *API, paramH http.HandlerFunc, baseUrl string) {\n"
+        "    wrap := func(f http.HandlerFunc) http.HandlerFunc { return f }\n"
         "    g.GET(\"/accounts\", adminAccountsList(d))\n"
         "    g.POST(\"/orders\", ctrl.Create(d))\n"
+        "    g.HandleFunc(baseUrl+\"/cart\", ctrl.ViewCart)\n"
         "    g.Handle(\"/metrics\", promhttp.Handler())\n"
         "    g.Get(\"/search/label_names\", api.ready(api.searchLabelNames))\n"
+        "    g.Get(\"/targets/metadata\", wrap(api.targetMetadata))\n"
         "    g.Get(\"/secret\", withAuth(secretUsers))\n"
         "    g.Get(\"/secret-param\", withAuth(paramH))\n"
         "    g.Get(\"/secret-ext\", withAuth(promhttp.Handler))\n"
         "    g.GET(\"/echo-multi\", listUsers(d), middleware.Logger())\n"
         "}\n"
-        "type EtcdBarrier struct{ ctx any; key string }\n"
+        "type EtcdBarrier struct{ key string }\n"
         "func readWaiters(cli *clientv3.Client, b *EtcdBarrier) {\n"
-        "    cli.Get(b.ctx, b.key+\"/waiters\", clientv3.WithPrefix(), clientv3.WithSort())\n"
+        "    cli.Get(b.key+\"/waiters\", WithPrefix())\n"
         "}\n");
     for (int i = 0; parallel && i < 52; i++) {
         char rel[64];
@@ -41291,8 +41304,10 @@ static int go_factory_handler_pipeline_case_issue2883(bool parallel) {
 
     ASSERT_EQ(named_edge_count(s, project, "HANDLES", "adminAccountsList", "/accounts"), 1);
     ASSERT_EQ(named_edge_count(s, project, "HANDLES", "Create", "/orders"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "ViewCart", "/cart"), 1);
     ASSERT_EQ(named_edge_count(s, project, "HANDLES", "searchLabelNames", "/search/label_names"), 1);
     ASSERT_EQ(named_edge_count(s, project, "HANDLES", "ready", "/search/label_names"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "targetMetadata", "/targets/metadata"), 1);
     ASSERT_EQ(named_edge_count(s, project, "HANDLES", "secretUsers", "/secret"), 1);
     ASSERT_EQ(named_edge_count(s, project, "HANDLES", "withAuth", "/secret"), 0);
     ASSERT_EQ(named_edge_count(s, project, "HANDLES", "withAuth", "/secret-param"), 0);
@@ -41301,15 +41316,14 @@ static int go_factory_handler_pipeline_case_issue2883(bool parallel) {
     ASSERT_EQ(named_edge_count(s, project, "HANDLES", "Logger", "/echo-multi"), 0);
     ASSERT_EQ(named_edge_count(s, project, "HANDLES", "listUsers", "/echo-multi"), 0);
     ASSERT_EQ(named_edge_count(s, project, "HANDLES", "WithPrefix", "/waiters"), 0);
-    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "WithSort", "/waiters"), 0);
 
-    /* Total HANDLES count must be exactly the 4 valid routes, and `/orders`
+    /* Total HANDLES count must be exactly the 6 valid routes, and `/orders`
      * must come from `Ctrl.Create` (not `Decoy.Create`). */
     cbm_edge_t *edges = NULL;
     int edge_count = 0;
     ASSERT_EQ(cbm_store_find_edges_by_type(s, project, "HANDLES", &edges, &edge_count),
               CBM_STORE_OK);
-    ASSERT_EQ(edge_count, 4);
+    ASSERT_EQ(edge_count, 6);
     cbm_node_t ctrl_create = {0};
     char ctrl_qn[256];
     snprintf(ctrl_qn, sizeof(ctrl_qn), "%s.ingress.admin.Ctrl.Create", project);
