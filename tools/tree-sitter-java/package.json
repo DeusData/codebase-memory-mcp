@@ -1,0 +1,9 @@
+{
+  "name": "tree-sitter-java-cbm",
+  "version": "0.23.5-cbm.1",
+  "description": "Java record pattern components with final (#1409)",
+  "license": "MIT",
+  "devDependencies": {
+    "tree-sitter-cli": "0.24.4"
+  }
+}
