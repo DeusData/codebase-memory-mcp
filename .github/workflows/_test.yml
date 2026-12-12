@@ -202,8 +202,10 @@ jobs:
             echo "CBM_USERNS_AVAILABLE=no (namespace-dependent tests will skip)"
           fi
 
-      - name: Install ccache (macOS)
-        if: startsWith(matrix.os, 'macos')
+      # On Intel, Homebrew can spend the entire job building LLVM for ccache.
+      # scripts/env.sh already uses a preinstalled cache or builds without it.
+      - name: Install ccache (macOS ARM64)
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: command -v ccache >/dev/null 2>&1 || brew install ccache
 
       # Verified compiler cache: CCACHE_COMPILERCHECK=content keys every entry
@@ -386,7 +388,12 @@ jobs:
 
       - name: Install deps
         timeout-minutes: 10
-        run: APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev ccache
+        run: |
+          # Neither apt update needs the hosted runner's Microsoft feed, which can return 403.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0
+          sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update
+          sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev ccache
 
       - name: Install LLVM 21 (pinned diagnostic toolchain)
         timeout-minutes: 10
