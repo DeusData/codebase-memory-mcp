@@ -15396,6 +15396,216 @@ TEST(pipeline_rust_workspace_relative_import_stays_in_crate_parallel) {
     return rust_workspace_relative_import_case(52);
 }
 
+/* CALLS edges from a node named src_name to a node named tgt_name that lives
+ * in tgt_file and carries the given resolution strategy. -1 on a query
+ * failure. */
+static int rust_calls_into_file_by_strategy_count(cbm_store_t *s, const char *project,
+                                                  const char *src_name, const char *tgt_name,
+                                                  const char *tgt_file, const char *strategy) {
+    static const char sql[] =
+        "SELECT count(*) FROM edges e JOIN nodes f ON f.id=e.source_id "
+        "JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND e.type='CALLS' "
+        "AND f.name=?2 AND t.name=?3 AND t.file_path=?4 "
+        "AND json_extract(e.properties,'$.strategy')=?5";
+    sqlite3 *db = cbm_store_get_db(s);
+    sqlite3_stmt *st = NULL;
+    if (!db || sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    int count = -1;
+    if (sqlite3_bind_text(st, 1, project, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 2, src_name, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 3, tgt_name, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 4, tgt_file, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 5, strategy, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        count = sqlite3_column_int(st, 0);
+    }
+    sqlite3_finalize(st);
+    return count;
+}
+
+/* A module re-exports an item that two of its submodules both define:
+ * `sync::Semaphore` is `sync/semaphore.rs`'s, while
+ * `sync/batch_semaphore.rs` holds a private type of the same name. Which one
+ * the module re-exports is written in its `pub use` line, which the import
+ * resolver does not read; it took the smallest QN, the private one, and every
+ * call through the import followed it. Two definitions at the same depth are
+ * no target: no IMPORTS edge, and no edge to the private type's method that
+ * rests on the import. A name only one submodule defines keeps its edge.
+ * pad_files > 0 forces the parallel resolver. */
+static int rust_reexport_of_two_candidates_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_duo_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"duo\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod run;\npub mod sync;\n");
+    write_temp_file(tmp, "src/sync/mod.rs",
+                    "mod batch_semaphore;\nmod notify;\nmod semaphore;\n\n"
+                    "pub use notify::Notify;\npub use semaphore::Semaphore;\n");
+    write_temp_file(tmp, "src/sync/batch_semaphore.rs",
+                    "pub struct Semaphore;\n\nimpl Semaphore {\n"
+                    "    pub fn fresh() -> Semaphore {\n        Semaphore\n    }\n}\n");
+    write_temp_file(tmp, "src/sync/semaphore.rs",
+                    "pub struct Semaphore;\n\nimpl Semaphore {\n"
+                    "    pub fn fresh() -> Semaphore {\n        Semaphore\n    }\n}\n");
+    write_temp_file(tmp, "src/sync/notify.rs",
+                    "pub struct Notify;\n\nimpl Notify {\n"
+                    "    pub fn waker() -> Notify {\n        Notify\n    }\n}\n");
+    write_temp_file(tmp, "src/run.rs",
+                    "use crate::sync::Notify;\n"
+                    "use crate::sync::Semaphore;\n"
+                    "\n"
+                    "pub fn go() {\n"
+                    "    let _s = Semaphore::fresh();\n"
+                    "    let _n = Notify::waker();\n"
+                    "}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_duo.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char run_rs[] = "src/run.rs";
+    static const char private_rs[] = "src/sync/batch_semaphore.rs";
+    static const char notify_rs[] = "src/sync/notify.rs";
+
+    /* Two submodule definitions of the name: no target at all. */
+    ASSERT_EQ(rust_import_into_file_count(s, project, run_rs, "Semaphore", NULL), 0);
+    /* And nothing that rests on the import reaches the private type. */
+    ASSERT_EQ(rust_calls_into_file_by_strategy_count(s, project, "go", "fresh", private_rs,
+                                                     "import_map"),
+              0);
+    ASSERT_EQ(rust_calls_into_file_by_strategy_count(s, project, "go", "fresh", private_rs,
+                                                     "lsp_direct"),
+              0);
+    /* The partner: one submodule defines the name, the import and its call stay. */
+    ASSERT_EQ(rust_import_into_file_count(s, project, run_rs, "Notify", notify_rs), 1);
+    ASSERT_GTE(named_edge_to_file_count(s, project, "CALLS", "go", "waker", notify_rs), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_rust_reexport_of_two_candidates_is_no_import_target) {
+    return rust_reexport_of_two_candidates_case(0);
+}
+
+TEST(pipeline_rust_reexport_of_two_candidates_is_no_import_target_parallel) {
+    return rust_reexport_of_two_candidates_case(52);
+}
+
+/* IMPORTS edges from the file at src_file whose local_name is local and whose
+ * target node has the given label and lives in target_file. -1 on a query
+ * failure. */
+static int rust_import_to_label_count(cbm_store_t *s, const char *project, const char *src_file,
+                                      const char *local, const char *label,
+                                      const char *target_file) {
+    static const char sql[] =
+        "SELECT count(*) FROM edges e JOIN nodes f ON f.id=e.source_id "
+        "JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND e.type='IMPORTS' "
+        "AND f.file_path=?2 AND json_extract(e.properties,'$.local_name')=?3 "
+        "AND t.label=?4 AND t.file_path=?5";
+    sqlite3 *db = cbm_store_get_db(s);
+    sqlite3_stmt *st = NULL;
+    if (!db || sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    int count = -1;
+    if (sqlite3_bind_text(st, 1, project, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 2, src_file, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 3, local, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 4, label, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 5, target_file, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        count = sqlite3_column_int(st, 0);
+    }
+    sqlite3_finalize(st);
+    return count;
+}
+
+/* A `use` names an item of a module, never a method. Two shapes:
+ *   - a module file that holds a free function and a method of one name
+ *     (`fn process` beside `impl Project { fn process }`).
+ *     The smallest QN is the method's (`..Project.process` sorts before
+ *     `..process`), so `use crate::support::process` was drawn to the method;
+ *   - a method in the named module's own file and the free function in a
+ *     submodule (`impl Budget { fn unconstrained }` in `coop/mod.rs`,
+ *     `pub fn unconstrained` in `coop/unconstrained.rs`). The method sat at
+ *     the exact module and won over the function one level down.
+ * Both imports go to the function, and so does the call through them.
+ * pad_files > 0 forces the parallel resolver. */
+static int rust_use_never_targets_a_method_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_usefn_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"usefn\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod coop;\npub mod run;\npub mod support;\n");
+    write_temp_file(tmp, "src/support.rs",
+                    "pub struct Project;\n\nimpl Project {\n"
+                    "    pub fn process(&self) -> u32 {\n        1\n    }\n}\n\n"
+                    "pub fn process() -> u32 {\n    2\n}\n");
+    write_temp_file(tmp, "src/coop/mod.rs",
+                    "mod unconstrained;\n\npub use unconstrained::unconstrained;\n\n"
+                    "pub struct Budget;\n\nimpl Budget {\n"
+                    "    pub fn unconstrained() -> Budget {\n        Budget\n    }\n}\n");
+    write_temp_file(tmp, "src/coop/unconstrained.rs", "pub fn unconstrained() -> u32 {\n    3\n}\n");
+    write_temp_file(tmp, "src/run.rs",
+                    "use crate::coop::unconstrained;\n"
+                    "use crate::support::process;\n"
+                    "\n"
+                    "pub fn go() -> u32 {\n"
+                    "    process() + unconstrained()\n"
+                    "}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_usefn.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char run_rs[] = "src/run.rs";
+    static const char support_rs[] = "src/support.rs";
+    static const char coop_mod[] = "src/coop/mod.rs";
+    static const char coop_fn[] = "src/coop/unconstrained.rs";
+
+    /* The function beside a method of its name. */
+    ASSERT_EQ(rust_import_to_label_count(s, project, run_rs, "process", "Function", support_rs), 1);
+    ASSERT_EQ(rust_import_to_label_count(s, project, run_rs, "process", "Method", support_rs), 0);
+    /* The function a level below a method of its name. The path names the
+     * module `coop::unconstrained` as well as the function that module file
+     * holds, so the edge may go to either node of that file; never to the
+     * method in the file above. */
+    ASSERT_EQ(rust_import_into_file_count(s, project, run_rs, "unconstrained", coop_fn), 1);
+    ASSERT_EQ(rust_import_to_label_count(s, project, run_rs, "unconstrained", "Method", coop_mod),
+              0);
+    /* The calls follow the imports: to the functions, and not to the methods
+     * by an engine answer. */
+    ASSERT_GTE(named_edge_to_file_count(s, project, "CALLS", "go", "unconstrained", coop_fn), 1);
+    ASSERT_EQ(rust_calls_into_file_by_strategy_count(s, project, "go", "unconstrained", coop_mod,
+                                                     "lsp_direct"),
+              0);
+    ASSERT_EQ(rust_calls_into_file_by_strategy_count(s, project, "go", "unconstrained", coop_mod,
+                                                     "import_map"),
+              0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_rust_use_never_targets_a_method) {
+    return rust_use_never_targets_a_method_case(0);
+}
+
+TEST(pipeline_rust_use_never_targets_a_method_parallel) {
+    return rust_use_never_targets_a_method_case(52);
+}
+
 static int count_nodes_named(cbm_store_t *s, const char *project, const char *name);
 
 /* Fixture for the #1942 bare-reference-vs-Field probes: a Go struct field
@@ -41325,6 +41535,10 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_std_receiver_never_binds_project_method_parallel);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate_parallel);
+    RUN_TEST(pipeline_rust_reexport_of_two_candidates_is_no_import_target);
+    RUN_TEST(pipeline_rust_reexport_of_two_candidates_is_no_import_target_parallel);
+    RUN_TEST(pipeline_rust_use_never_targets_a_method);
+    RUN_TEST(pipeline_rust_use_never_targets_a_method_parallel);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field_parallel);
     RUN_TEST(pipeline_c_bare_ref_never_binds_field);
