@@ -3486,6 +3486,20 @@ static void process_namespace_member(TSLSPContext *ctx, TSNode node) {
     process_node(ctx, node);
 }
 
+/* The QN of a function declared inside a function (`holder` names it: a
+ * function_declaration or a variable_declarator), when the extractor made it a
+ * definition of its own, `module.name`; NULL otherwise. */
+static const char *ts_nested_function_qn(TSLSPContext *ctx, TSNode holder, TSNode fn) {
+    TSNode nm = ts_node_child_by_field_name(holder, "name", TS_LSP_FIELD_LEN("name"));
+    if (ts_node_is_null(fn) || !node_kind_is(nm, "identifier"))
+        return NULL;
+    char *name = node_text(ctx, nm);
+    if (!name)
+        return NULL;
+    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
+    return cbm_registry_lookup_func(ctx->registry, qn) ? qn : NULL;
+}
+
 static void process_node(TSLSPContext *ctx, TSNode node) {
     if (!ctx || ts_node_is_null(node))
         return;
@@ -3510,6 +3524,35 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
 
     // Scope-affecting statements bind first, then we recurse.
     ts_process_statement(ctx, node);
+
+    /* A function declared inside a function (`const hydrateNode = (..) => {..}`,
+     * `function inner() {}`) is a definition of its own, `module.name`, as the
+     * extractor names it: its calls are its own, not the outer function's, and
+     * it still sees the outer scope. Only where the extractor made that
+     * definition (registered; never inside a class, whose nested arrows are none). */
+    if (ctx->enclosing_func_qn && !ctx->enclosing_class_qn && ctx->module_qn) {
+        if (strcmp(kind, "function_declaration") == 0) {
+            const char *qn = ts_nested_function_qn(ctx, node, node);
+            if (qn) {
+                process_function_body(ctx, node, qn, NULL);
+                return;
+            }
+        } else if (strcmp(kind, "lexical_declaration") == 0 ||
+                   strcmp(kind, "variable_declaration") == 0) {
+            uint32_t nc = ts_node_named_child_count(node);
+            for (uint32_t i = 0; i < nc; i++) {
+                TSNode d = ts_node_named_child(node, i);
+                TSNode fn = ts_node_child_by_field_name(d, "value", TS_LSP_FIELD_LEN("value"));
+                const char *qn =
+                    node_kind_is(fn, "arrow_function") ? ts_nested_function_qn(ctx, d, fn) : NULL;
+                if (qn)
+                    process_function_body(ctx, fn, qn, NULL);
+                else
+                    process_node(ctx, d);
+            }
+            return;
+        }
+    }
 
     if (strcmp(kind, "call_expression") == 0) {
         resolve_call_at(ctx, node);

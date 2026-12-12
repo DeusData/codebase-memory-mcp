@@ -236,6 +236,23 @@ TEST(tslsp_scope_import_beats_same_named_member) {
     PASS();
 }
 
+/* A function declared inside a function is a definition of its own: its calls are
+ * attributed to it, and it still sees the outer scope. */
+TEST(tslsp_scope_nested_function_owns_calls) {
+    CBMFileResult *r =
+        extract_ts("class Opts { parentNode(n: string): string { return n; } }\n"
+                   "function outer(o: Opts) {\n"
+                   "  const arrowInner = (n: string) => { return o.parentNode(n); };\n"
+                   "  function fnInner(n: string) { o.parentNode(n); }\n"
+                   "  return [arrowInner, fnInner];\n"
+                   "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "main.arrowInner", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.fnInner", "Opts.parentNode"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(tslsp_param_multi) {
     CBMFileResult *r = extract_ts("class Logger { info(msg: string): void {} }\n"
                                   "class Config { get(key: string): string { return ''; } }\n"
@@ -5272,6 +5289,7 @@ SUITE(ts_lsp) {
     /* Category 1: param type inference */
     RUN_TEST(tslsp_param_simple);
     RUN_TEST(tslsp_scope_import_beats_same_named_member);
+    RUN_TEST(tslsp_scope_nested_function_owns_calls);
     RUN_TEST(tslsp_param_multi);
     RUN_TEST(tslsp_param_arrow);
     RUN_TEST(tslsp_param_optional);
