@@ -41131,9 +41131,11 @@ TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883) {
         FAIL("tmpdir");
     }
     write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n");
-    write_temp_file(tmp, "src/api/mod.rs", "pub mod responses;\n");
+    write_temp_file(tmp, "src/api/mod.rs", "pub mod responses;\npub mod chat;\n");
     write_temp_file(tmp, "src/api/responses.rs",
                     "pub async fn handle() -> &'static str { \"ok\" }\n");
+    write_temp_file(tmp, "src/api/chat.rs",
+                    "pub async fn handle() -> &'static str { \"chat\" }\n");
     write_temp_file(tmp, "src/main.rs",
                     "mod api;\n"
                     "use axum::{routing::post, Router};\n"
@@ -41151,6 +41153,30 @@ TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883) {
     ASSERT_NOT_NULL(s);
 
     ASSERT_EQ(named_edge_count(s, project, "HANDLES", "handle", "/v1/responses"), 1);
+    cbm_node_t *nodes = NULL;
+    int node_count = 0;
+    ASSERT_EQ(cbm_store_find_nodes_by_name(s, project, "handle", &nodes, &node_count), CBM_STORE_OK);
+    ASSERT_EQ(node_count, 2);
+    int64_t resp_id = 0;
+    int64_t chat_id = 0;
+    for (int i = 0; i < node_count; i++) {
+        if (nodes[i].file_path && strcmp(nodes[i].file_path, "src/api/responses.rs") == 0) {
+            resp_id = nodes[i].id;
+        } else if (nodes[i].file_path && strcmp(nodes[i].file_path, "src/api/chat.rs") == 0) {
+            chat_id = nodes[i].id;
+        }
+    }
+    ASSERT_TRUE(resp_id > 0);
+    ASSERT_TRUE(chat_id > 0);
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    ASSERT_EQ(cbm_store_find_edges_by_type(s, project, "HANDLES", &edges, &edge_count),
+              CBM_STORE_OK);
+    ASSERT_EQ(edge_count, 1);
+    ASSERT_EQ(edges[0].source_id, resp_id);
+    ASSERT_TRUE(edges[0].source_id != chat_id);
+    cbm_store_free_edges(edges, edge_count);
+    cbm_store_free_nodes(nodes, node_count);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);

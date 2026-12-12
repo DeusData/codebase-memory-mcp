@@ -3719,6 +3719,7 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
      * the kinds below. Nothing that follows a handler matches them either — an
      * options argument is an object node — so the last match is the handler. */
     const char *handler = NULL;
+    const char *go_call_handler = NULL;
     uint32_t nc = ts_node_named_child_count(args);
     for (uint32_t ai = HANDLER_START_IDX; ai < nc; ai++) {
         TSNode arg2 = ts_node_named_child(args, ai);
@@ -3754,7 +3755,7 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
             if (!ts_node_is_null(fn)) {
                 const char *fk = ts_node_type(fn);
                 if (strcmp(fk, "identifier") == 0 || strcmp(fk, "selector_expression") == 0) {
-                    handler = cbm_node_text(ctx->arena, fn, ctx->source);
+                    go_call_handler = cbm_node_text(ctx->arena, fn, ctx->source);
                     continue;
                 }
             }
@@ -3767,7 +3768,7 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
             }
         }
     }
-    return handler;
+    return handler ? handler : go_call_handler;
 }
 
 // Extract JSX component refs (uppercase tags) as CALLS edges.
