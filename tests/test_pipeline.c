@@ -16291,11 +16291,14 @@ static void write_scala_import_alias_fixture(const char *tmp) {
                     "}\n");
 }
 
+/* The renamed import's call: the shared layer's Scala row proves it through
+ * the explicit import (strategy import_scope; main's import map drew the same
+ * target as import_map before the row existed). */
 static bool scala_import_alias_edge_is_exact(cbm_store_t *s, const char *project) {
     cbm_edge_t *imports = NULL;
     int import_count = 0;
-    bool exact_call = cross_file_call_to_owner_has_strategy(s, project, "invokeAlias", "execute",
-                                                            "CorrectObject.execute", "import_map");
+    bool exact_call = cross_file_call_to_owner_has_strategy(
+        s, project, "invokeAlias", "execute", "CorrectObject.execute", "\"import_scope\"");
     cbm_store_find_edges_by_type(s, project, "IMPORTS", &imports, &import_count);
     if (imports) {
         cbm_store_free_edges(imports, import_count);
@@ -16354,8 +16357,10 @@ TEST(pipeline_scala_member_import_in_split_package_binds_owner_member) {
     ASSERT_EQ(cbm_pipeline_run(p), 0);
     cbm_store_t *s = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s);
+    /* proven by the shared layer's Scala row through the explicit import (was
+     * main's import_map, same target) */
     ASSERT_TRUE(cross_file_call_to_owner_has_strategy(s, cbm_pipeline_project_name(p), "validate",
-                                                      "check", "Parser.check", "import_map"));
+                                                      "check", "Parser.check", "\"import_scope\""));
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -16409,6 +16414,140 @@ TEST(pipeline_scala_index_built_only_for_scala_importers) {
     PASS();
 }
 
+/* The semantic index version from which a Scala file's calls are bound by the
+ * scope layer (strategy import_scope where it proves the target): set with
+ * the change's number; the upgrade test stamps the number before it. */
+enum { SCALA_SCOPE_SEMANTIC_VERSION = 25 };
+
+/* The CALLS edges of the fixture with their strategies, one line each, sorted. */
+static char *scala_scope_calls(const char *db_path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    char *out = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db,
+                           "SELECT group_concat(x, char(10)) FROM (SELECT s.qualified_name || ' -> ' "
+                           "|| t.qualified_name || ' ' || json_extract(e.properties,'$.strategy') "
+                           "AS x FROM edges e JOIN nodes s ON s.id = e.source_id JOIN nodes t ON "
+                           "t.id = e.target_id WHERE e.type = 'CALLS' ORDER BY x)",
+                           -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *text = sqlite3_column_text(st, 0);
+        out = strdup(text ? (const char *)text : "");
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return out;
+}
+
+/* An index the version before SCALA_SCOPE_SEMANTIC_VERSION wrote holds no
+ * call the scope layer bound: Shape.twice's `area()` is the trait's own member
+ * (strategy import_scope now), which the version before labelled by main's
+ * strategies. Control first: with the current stamp, an edit that adds no
+ * definition name (a body) is a closure repair. Then the published index is put
+ * back to what the version before wrote (its stamp, the layer's labels turned
+ * into main's), the same kind of edit is made, and that run rebuilds in full:
+ * its calls are a fresh index's of the same tree, and the one after it is a
+ * no-op. */
+TEST(pipeline_scala_scope_semantic_upgrade) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_scsup_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    static const char shape_v1[] = "package sh\n\ntrait Shape {\n  def area(): Int\n"
+                                   "  def twice(): Int = area() * 2\n}\n";
+    static const char square_v1[] = "package sh\n\nclass Square(val s: Int) extends Shape {\n"
+                                    "  def area(): Int = s * s\n}\n";
+    static const char square_v2[] = "package sh\n\nclass Square(val s: Int) extends Shape {\n"
+                                    "  def area(): Int = s * s + 0\n}\n";
+    write_temp_file(tmp, "src/main/scala/sh/Shape.scala", shape_v1);
+    write_temp_file(tmp, "src/main/scala/sh/Square.scala", square_v1);
+    char db_path[512];
+    char fresh_db[512];
+    snprintf(db_path, sizeof(db_path), "%s/scsup.db", tmp);
+    snprintf(fresh_db, sizeof(fresh_db), "%s/scsup_fresh.db", tmp);
+    static const char layer_calls[] = "SELECT COUNT(*) FROM edges WHERE type='CALLS' AND "
+                                      "json_extract(properties,'$.strategy') LIKE 'import_scope%'";
+
+    int rc_full = k8s_inc_index(tmp, db_path);
+    int layer_full = k8s_inc_count(db_path, layer_calls);
+
+    /* control: the current stamp, a body edit, a closure repair */
+    write_temp_file(tmp, "src/main/scala/sh/Square.scala", square_v2);
+    int rc_control = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t control_route = cbm_pipeline_incremental_test_last_route();
+
+    /* Put the published index back to what the version before wrote. */
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_row_t *coverage_rows = NULL;
+    int coverage_count = 0;
+    ASSERT_EQ(cbm_store_coverage_get(store, "k8sinc", &coverage_rows, &coverage_count),
+              CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &meta), CBM_STORE_OK);
+    cbm_coverage_meta_t old_meta = meta;
+    old_meta.coverage_version = SCALA_SCOPE_SEMANTIC_VERSION - 1;
+    ASSERT_EQ(
+        cbm_store_coverage_replace_ex(store, "k8sinc", coverage_rows, coverage_count, &old_meta),
+        CBM_STORE_OK);
+    cbm_store_free_coverage(coverage_rows, coverage_count);
+    cbm_store_coverage_meta_clear(&meta);
+    ASSERT_EQ(cbm_store_exec(store, "UPDATE edges SET properties = json_set(properties, "
+                                    "'$.strategy', 'same_module') WHERE type='CALLS' AND "
+                                    "json_extract(properties,'$.strategy') LIKE 'import_scope%';"),
+              CBM_STORE_OK);
+    cbm_store_close(store);
+    int layer_old = k8s_inc_count(db_path, layer_calls);
+
+    /* the same kind of edit on the stamped index: the version makes it full */
+    write_temp_file(tmp, "src/main/scala/sh/Square.scala", square_v1);
+    int rc_upgrade = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t upgrade_route = cbm_pipeline_incremental_test_last_route();
+    char *upgraded = scala_scope_calls(db_path);
+    store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_meta_t new_meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &new_meta), CBM_STORE_OK);
+    int stored_version = new_meta.coverage_version;
+    cbm_store_coverage_meta_clear(&new_meta);
+    cbm_store_close(store);
+    int rc_fresh = k8s_inc_index(tmp, fresh_db);
+    char *fresh = scala_scope_calls(fresh_db);
+    int rc_again = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t again_route = cbm_pipeline_incremental_test_last_route();
+    char *again = scala_scope_calls(db_path);
+    th_rmtree(tmp);
+
+    bool binds_member = fresh && strstr(fresh, "Shape.Shape.area import_scope") != NULL;
+    bool same_upgrade = fresh && upgraded && strcmp(fresh, upgraded) == 0;
+    bool same_again = fresh && again && strcmp(fresh, again) == 0;
+    if (!binds_member || !same_upgrade) {
+        printf("\n  fresh:\n%s\n  after the upgrade:\n%s\n", fresh ? fresh : "(none)",
+               upgraded ? upgraded : "(none)");
+    }
+    free(fresh);
+    free(upgraded);
+    free(again);
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_GTE(layer_full, 1);
+    ASSERT_EQ(rc_control, 0);
+    ASSERT_EQ(control_route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(layer_old, 0);
+    ASSERT_EQ(rc_upgrade, 0);
+    ASSERT_EQ(upgrade_route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_EQ(rc_fresh, 0);
+    ASSERT_TRUE(binds_member);
+    ASSERT_TRUE(same_upgrade);
+    ASSERT_EQ(stored_version, CBM_SEMANTIC_INDEX_VERSION);
+    ASSERT_EQ(rc_again, 0);
+    ASSERT_EQ(again_route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_TRUE(same_again);
+    ASSERT_GTE(CBM_SEMANTIC_INDEX_VERSION, SCALA_SCOPE_SEMANTIC_VERSION);
+    PASS();
+}
+
 static void write_scala_companion_fixture(const char *tmp) {
     write_temp_file(
         tmp, "rational.scala",
@@ -16428,11 +16567,13 @@ static void write_scala_companion_fixture(const char *tmp) {
                     "object MemberUser { def two: Rational = fromInt(2) }\n");
 }
 
+/* The two cross-file calls are proven by the shared layer, which answers a
+ * Scala call first wherever it proves the target: its label, import_scope. */
 static bool scala_companion_edges_are_exact(cbm_store_t *s, const char *project) {
     return cross_file_call_to_owner_has_strategy(s, project, "half", "make",
-                                                 "Rational#object.make", "import_map") &&
+                                                 "Rational#object.make", "\"import_scope\"") &&
            cross_file_call_to_owner_has_strategy(s, project, "two", "fromInt",
-                                                 "Rational#object.fromInt", "import_map") &&
+                                                 "Rational#object.fromInt", "\"import_scope\"") &&
            cross_file_call_to_owner_has_strategy(s, project, "fromInt", "make",
                                                  "Rational#object.make", "");
 }
@@ -16615,9 +16756,10 @@ static int scala_wildcard_operator_case(const char *tmpl, bool parallel) {
             cbm_store_free_edges(imports, import_count);
         }
         /* Both wildcards and the named import keep their IMPORTS edges, and a
-         * named import still binds its calls through the import map. */
+         * named import still binds its calls (proven by the shared layer's
+         * Scala row: import_scope; main's import map drew the same target). */
         bool named = cross_file_call_to_owner_has_strategy(s, project, "scaled", "run",
-                                                           "Helper.run", "import_map");
+                                                           "Helper.run", "\"import_scope\"");
         int operators = scala_operator_calls(s);
         if (import_count != 3 || !named || operators != 0) {
             fprintf(stderr, "  wildcard case parallel=%d: imports=%d named=%d operator_calls=%d\n",
@@ -41203,6 +41345,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_scala_index_built_only_for_scala_importers);
     RUN_TEST(pipeline_scala_companion_import_and_factory_call);
     RUN_TEST(pipeline_scala_companion_parallel_import_and_factory_call);
+    RUN_TEST(pipeline_scala_scope_semantic_upgrade);
     RUN_TEST(pipeline_scala_import_alias_parallel_resolves_exact_method);
     RUN_TEST(pipeline_scala_wildcard_import_binds_no_operator_call);
     RUN_TEST(pipeline_external_import_shadow_not_bound_to_local_homonym_issue1355);
