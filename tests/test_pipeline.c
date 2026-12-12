@@ -10647,9 +10647,8 @@ TEST(pipeline_non_utf8_source_keeps_surfaces_and_unresolved_capture) {
  * replacement must write current metadata so the next identical run is a
  * true no-op. Cheaper requests retain fuller published coverage separately. */
 static int pipeline_exact_inputs_migrate_metadata_and_mode(int legacy_version) {
-    char tmp[256];
-    snprintf(tmp, sizeof(tmp), "/tmp/cbm_manifest_metadata_XXXXXX");
-    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char *tmp = th_mktempdir("cbm_manifest_metadata");
+    ASSERT_NOT_NULL(tmp);
     write_temp_file(tmp, "generation.py", "def ExactMetadataGeneration():\n    return 1\n");
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/generation.db", tmp);
@@ -29772,8 +29771,8 @@ TEST(pipeline_nextjs_incremental_lifecycle_issue759) {
 /* #1233: both repositories declare Custom. A single-type import names its
  * owner even when the Java package does not mirror the source directory. */
 TEST(pipeline_java_nested_interface_import) {
-    char tmp[] = "/tmp/cbm_jnested_XXXXXX";
-    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char *tmp = th_mktempdir("cbm_jnested");
+    ASSERT_NOT_NULL(tmp);
     write_temp_file(tmp, "src/main/java/demo/repo/Alpha.java",
                     "package demo.repo; public interface Alpha { interface Custom {} }\n");
     write_temp_file(tmp, "src/main/java/demo/repo/Beta.java",

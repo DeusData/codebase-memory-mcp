@@ -4234,8 +4234,8 @@ TEST(parallel_cuda_preprocessed_coordinate_collision_preserves_hidden_target) {
 
 /* Exercise the fused resolver directly, independent of the file-count threshold. */
 TEST(parallel_java_nested_interface_import) {
-    char tmp[] = "/tmp/cbm_par_jnested_XXXXXX";
-    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char *tmp = th_mktempdir("cbm_par_jnested");
+    ASSERT_NOT_NULL(tmp);
     char alpha[512], beta[512], impl[512];
     snprintf(alpha, sizeof(alpha), "%s/Alpha.java", tmp);
     snprintf(beta, sizeof(beta), "%s/Beta.java", tmp);
