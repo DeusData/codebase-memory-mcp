@@ -1048,6 +1048,316 @@ TEST(java_qualified_type_list_bases) {
     PASS();
 }
 
+/* Kotlin declared return types and type parameters. The shapes compiled with
+ * kotlinc 2.2.20 (javap: plain()/nullable()/qualified()/block() rt.Foo,
+ * generic() java.util.List<rt.Foo>, fnType() Function1<Integer, rt.Foo>,
+ * ext(rt.Foo) rt.Bar, id(T) T, Box<T>.get() T, make() rt.Foo); inferred() and
+ * inferredMethod() compile to the inferred rt.Foo / rt.Bar, which the
+ * extractor does not infer: no declared type, nothing recorded. */
+static const char KT_RETURN_SHAPES[] =
+    "package rt\n\nclass Foo\nclass Bar\n\n"
+    "fun plain(): Foo = Foo()\n"
+    "fun nullable(): Foo? = null\n"
+    "fun generic(): List<Foo> = listOf(Foo())\n"
+    "fun qualified(): rt.Foo = Foo()\n"
+    "fun fnType(): (Int) -> Foo = { Foo() }\n"
+    "fun Foo.ext(): Bar = Bar()\n"
+    "fun inferred() = Foo()\n"
+    "fun block(): Foo {\n    return Foo()\n}\n"
+    "fun <T> id(x: T): T = x\n\n"
+    "class Box<out T : Any>(private val v: T) {\n"
+    "    fun get(): T = v\n"
+    "    fun make(): Foo = Foo()\n"
+    "    fun inferredMethod() = Bar()\n"
+    "}\n\n"
+    "class Cfg(val n: Int) {\n"
+    "    constructor(s: String) : this(s.length)\n"
+    "    fun copy(): Cfg = Cfg(n)\n"
+    "}\n";
+
+/* The definition named `name` with label `label`, or NULL. */
+static const CBMDefinition *kt_def_labelled(const CBMFileResult *r, const char *name,
+                                            const char *label) {
+    for (int i = 0; r && i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && d->label && strcmp(d->name, name) == 0 && strcmp(d->label, label) == 0) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
+static const CBMDefinition *kt_def_named(const CBMFileResult *r, const char *name) {
+    for (int i = 0; r && i < r->defs.count; i++) {
+        if (r->defs.items[i].name && strcmp(r->defs.items[i].name, name) == 0) {
+            return &r->defs.items[i];
+        }
+    }
+    return NULL;
+}
+
+/* The def's return_type is `raw` (NULL: none) and its return_types is the one
+ * entry `first` (NULL: none). */
+static int kt_return_is(const CBMFileResult *r, const char *name, const char *raw,
+                        const char *first) {
+    const CBMDefinition *d = kt_def_named(r, name);
+    if (!d) {
+        printf("\n  %s: no definition\n", name);
+        return 0;
+    }
+    bool raw_ok = raw ? d->return_type && strcmp(d->return_type, raw) == 0 : d->return_type == NULL;
+    bool first_ok = first ? d->return_types && d->return_types[0] &&
+                                strcmp(d->return_types[0], first) == 0 && !d->return_types[1]
+                          : d->return_types == NULL || d->return_types[0] == NULL;
+    if (raw_ok && first_ok) {
+        return 1;
+    }
+    printf("\n  %s: return_type %s, return_types[0] %s (want %s, %s)\n", name,
+           d->return_type ? d->return_type : "(none)",
+           d->return_types && d->return_types[0] ? d->return_types[0] : "(none)",
+           raw ? raw : "(none)", first ? first : "(none)");
+    return 0;
+}
+
+static int kt_type_params_are(const CBMFileResult *r, const char *name, const char *want) {
+    const CBMDefinition *d = kt_def_named(r, name);
+    const CBMDefTypeFacts *f = d ? (const CBMDefTypeFacts *)d->type_facts : NULL;
+    const char *got = f ? f->type_params : NULL;
+    if (got && want && strcmp(got, want) == 0) {
+        return 1;
+    }
+    printf("\n  %s: type_params %s (want %s)\n", name, got ? got : "(none)", want ? want : "(none)");
+    return 0;
+}
+
+TEST(kotlin_declared_return_types) {
+    CBMFileResult *r = extract(KT_RETURN_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Shapes.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int ok = kt_return_is(r, "plain", "Foo", "Foo");
+    ok &= kt_return_is(r, "nullable", "Foo?", "Foo");
+    ok &= kt_return_is(r, "generic", "List<Foo>", "List");
+    ok &= kt_return_is(r, "qualified", "rt.Foo", "rt.Foo");
+    ok &= kt_return_is(r, "fnType", "(Int) -> Foo", NULL);
+    ok &= kt_return_is(r, "ext", "Bar", "Bar");
+    ok &= kt_return_is(r, "inferred", NULL, NULL);
+    ok &= kt_return_is(r, "block", "Foo", "Foo");
+    ok &= kt_return_is(r, "id", "T", "T");
+    ok &= kt_return_is(r, "get", "T", "T");
+    ok &= kt_return_is(r, "make", "Foo", "Foo");
+    ok &= kt_return_is(r, "inferredMethod", NULL, NULL);
+    ok &= kt_return_is(r, "copy", "Cfg", "Cfg");
+    /* A secondary constructor's `: this(...)` is its delegation, no type. */
+    const CBMDefinition *ctor = kt_def_labelled(r, "Cfg", "Method");
+    if (!ctor || ctor->return_type || (ctor->return_types && ctor->return_types[0])) {
+        printf("\n  Cfg's secondary constructor: %s, return_type %s\n", ctor ? "found" : "missing",
+               ctor && ctor->return_type ? ctor->return_type : "(none)");
+        ok = 0;
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* kotlinc 2.2.20 (javap): `params(rt.Foo, rt.Foo, kotlin.jvm.functions.Function1<? super
+ * java.lang.Integer, rt.Foo>, int, java.util.List<rt.Foo>)`. A nullable
+ * parameter's slot is the user type inside it (as for a declared return
+ * type); a function type has no user type: unknown. */
+static const char KT_PARAM_SHAPES[] =
+    "package rt\n\n"
+    "class Foo\n\n"
+    "fun params(a: Foo, b: Foo?, c: (Int) -> Foo, d: Int, e: List<Foo>?): Int = d\n";
+
+TEST(kotlin_parameter_types) {
+    CBMFileResult *r = extract(KT_PARAM_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Params.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *d = kt_def_named(r, "params");
+    static const char *const want[] = {"Foo", "Foo", "?", "Int", "List<Foo>"};
+    int ok = d && d->signature_param_count == 5 && d->signature_param_types;
+    for (int i = 0; ok && i < 5; i++) {
+        ok = d->signature_param_types[i] && strcmp(d->signature_param_types[i], want[i]) == 0;
+    }
+    if (!ok) {
+        printf("\n  params:");
+        for (int i = 0; d && d->signature_param_types && i < d->signature_param_count; i++) {
+            printf(" %s", d->signature_param_types[i] ? d->signature_param_types[i] : "(null)");
+        }
+        printf("\n");
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* A parameter's modifiers (`vararg`, an annotation) and its default value,
+ * which tree-sitter-kotlin puts beside the parameter, are no parameters: one
+ * stored entry per parameter, and the marks name the defaulted ('d') and the
+ * vararg ('v') positions (NULL when every one is plain). A method and a
+ * top-level function, which the extractor reads on two paths. */
+static const char KT_PARAM_MARKS[] =
+    "package rt\n\n"
+    "class Marks {\n"
+    "    fun plain(x: Int, s: String) {}\n"
+    "    fun defaulted(x: Int, y: Int = 0) {}\n"
+    "    fun spread(vararg xs: Int) {}\n"
+    "    fun annotated(@Suppress(\"x\") x: Int, y: Int) {}\n"
+    "}\n\n"
+    "fun topDefault(a: String, b: Boolean = false) {}\n";
+
+static int kt_expect_params(const CBMFileResult *r, const char *name, int count,
+                            const char *const *types, const char *marks) {
+    const CBMDefinition *d = kt_def_named(r, name);
+    int ok = d && d->signature_param_count == count && d->signature_param_types;
+    for (int i = 0; ok && i < count; i++) {
+        ok = d->signature_param_types[i] && strcmp(d->signature_param_types[i], types[i]) == 0;
+    }
+    ok = ok && (marks ? d->signature_param_marks &&
+                            strcmp(d->signature_param_marks, marks) == 0
+                      : d->signature_param_marks == NULL);
+    if (!ok) {
+        printf("\n  %s: %d entries:", name, d ? d->signature_param_count : -1);
+        for (int i = 0; d && d->signature_param_types && i < d->signature_param_count; i++) {
+            printf(" %s", d->signature_param_types[i] ? d->signature_param_types[i] : "(null)");
+        }
+        printf(" marks %s\n", d && d->signature_param_marks ? d->signature_param_marks : "(none)");
+    }
+    return ok;
+}
+
+TEST(kotlin_parameter_marks) {
+    CBMFileResult *r = extract(KT_PARAM_MARKS, CBM_LANG_KOTLIN, "t", "rt/Marks.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const int_string[] = {"Int", "String"};
+    static const char *const int_int[] = {"Int", "Int"};
+    static const char *const one_int[] = {"Int"};
+    static const char *const string_boolean[] = {"String", "Boolean"};
+    int ok = kt_expect_params(r, "plain", 2, int_string, NULL);
+    ok &= kt_expect_params(r, "defaulted", 2, int_int, "pd");
+    ok &= kt_expect_params(r, "spread", 1, one_int, "v");
+    ok &= kt_expect_params(r, "annotated", 2, int_int, NULL);
+    ok &= kt_expect_params(r, "topDefault", 2, string_boolean, "pd");
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* `override` on a member function, whatever stands beside it (`final`,
+ * `suspend`, an annotation), sets CBMDefinition.is_override; the members it
+ * overrides, a member without it, a property declared `override` and a
+ * top-level function stay unflagged. */
+static const char KT_OVERRIDES[] =
+    "package rt\n\n"
+    "interface Shape {\n    fun area(): Int\n}\n\n"
+    "abstract class Base : Shape {\n"
+    "    open fun draw() {}\n"
+    "    open suspend fun load() {}\n"
+    "    open fun tag(): Int = 0\n"
+    "    open val label: String = \"b\"\n"
+    "}\n\n"
+    "class Square : Base() {\n"
+    "    override fun area(): Int = 4\n"
+    "    final override fun draw() {}\n"
+    "    override suspend fun load() {}\n"
+    "    @Suppress(\"x\") override fun tag(): Int = 1\n"
+    "    override val label: String = \"s\"\n"
+    "    fun plain() {}\n"
+    "}\n\n"
+    "fun topLevel() {}\n";
+
+/* The definition whose qualified name ends in `.tail` (`Square.area`). */
+static const CBMDefinition *kt_def_tail(const CBMFileResult *r, const char *tail) {
+    size_t tl = strlen(tail);
+    for (int i = 0; r && i < r->defs.count; i++) {
+        const char *qn = r->defs.items[i].qualified_name;
+        size_t ql = qn ? strlen(qn) : 0;
+        if (ql > tl && qn[ql - tl - 1] == '.' && strcmp(qn + ql - tl, tail) == 0) {
+            return &r->defs.items[i];
+        }
+    }
+    return NULL;
+}
+
+static int kt_expect_override(const CBMFileResult *r, const char *tail, bool want) {
+    const CBMDefinition *d = kt_def_tail(r, tail);
+    if (d && d->is_override == want) {
+        return 1;
+    }
+    printf("\n  %s: %s\n", tail, d ? (d->is_override ? "override" : "not override") : "no def");
+    return 0;
+}
+
+TEST(kotlin_override_modifier) {
+    CBMFileResult *r = extract(KT_OVERRIDES, CBM_LANG_KOTLIN, "t", "rt/Overrides.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int ok = kt_expect_override(r, "Square.area", true);
+    ok &= kt_expect_override(r, "Square.draw", true);
+    ok &= kt_expect_override(r, "Square.load", true);
+    ok &= kt_expect_override(r, "Square.tag", true);
+    ok &= kt_expect_override(r, "Shape.area", false);
+    ok &= kt_expect_override(r, "Base.draw", false);
+    ok &= kt_expect_override(r, "Base.load", false);
+    ok &= kt_expect_override(r, "Base.tag", false);
+    ok &= kt_expect_override(r, "Square.plain", false);
+    ok &= kt_expect_override(r, "topLevel", false);
+    /* A property: whichever definition the extractor makes of it, unflagged. */
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "label") == 0 && d->is_override) {
+            printf("\n  %s: a property flagged override\n", d->qualified_name);
+            ok = 0;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* kotlinc 2.2.20 (javap): `public final class rt.Sub extends a.b.Base
+ * implements rt.Outer$Inner, rt.Iface<java.lang.String>`. A supertype keeps
+ * every segment as written, its type arguments stripped (the first segment
+ * alone was `a` / `Outer`). */
+static const char KT_SUPER_SHAPES[] =
+    "package rt\n\n"
+    "class Outer {\n    interface Inner\n}\n\n"
+    "interface Iface<T>\n\n"
+    "class Sub : a.b.Base(), Outer.Inner, Iface<String>\n";
+
+TEST(kotlin_qualified_supertypes) {
+    CBMFileResult *r = extract(KT_SUPER_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Supers.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *d = kt_def_named(r, "Sub");
+    static const char *const want[] = {"a.b.Base", "Outer.Inner", "Iface"};
+    int ok = d && d->base_classes;
+    for (int i = 0; ok && i < 3; i++) {
+        ok = d->base_classes[i] && strcmp(d->base_classes[i], want[i]) == 0;
+    }
+    ok = ok && !d->base_classes[3];
+    if (!ok) {
+        printf("\n  Sub's bases:");
+        for (int i = 0; d && d->base_classes && d->base_classes[i]; i++) {
+            printf(" %s", d->base_classes[i]);
+        }
+        printf("\n");
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(kotlin_type_parameters) {
+    CBMFileResult *r = extract(KT_RETURN_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Shapes.kt");
+    ASSERT_NOT_NULL(r);
+    int ok = kt_type_params_are(r, "id", "T");
+    ok &= kt_type_params_are(r, "Box", "T");
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(java_class_extends_and_implements) {
     CBMFileResult *r = extract("public class DefaultLinkTool extends DefaultDiagramTool implements "
                                "ILinkTool, Closeable { }",
@@ -19604,6 +19914,12 @@ SUITE(extraction) {
     RUN_TEST(java_enum_dedup_preserves_calls_issue1234);
     RUN_TEST(java_class_extends_and_implements);
     RUN_TEST(java_qualified_type_list_bases);
+    RUN_TEST(kotlin_declared_return_types);
+    RUN_TEST(kotlin_parameter_types);
+    RUN_TEST(kotlin_parameter_marks);
+    RUN_TEST(kotlin_override_modifier);
+    RUN_TEST(kotlin_qualified_supertypes);
+    RUN_TEST(kotlin_type_parameters);
     RUN_TEST(python_class_base_extracted_bare);
     RUN_TEST(php_class);
     RUN_TEST(php_function);

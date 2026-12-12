@@ -94,6 +94,9 @@ typedef struct {
     const char* method_names_str; // "|"-separated method names for interfaces (e.g. "Get|Put|Delete")
     const char **signature_param_types; // borrowed ordered parameter type texts; "?" means unknown
     int signature_param_count;          // number of positional entries above
+    /* Kotlin: borrowed marks, one per entry above ('p' plain, 'd' default,
+     * 'v' vararg; CBMDefinition.signature_param_marks); NULL: all plain. */
+    const char *signature_param_marks;
     bool is_interface;
     CBMLanguage lang;           // language of the file that defined this — used by Tier 2 per-language registry build to filter all_defs
     const char* namespace_name; // declared namespace/package for source-root-independent JVM filtering
@@ -118,6 +121,9 @@ typedef struct {
      * class/module's mixin macros as "|"-separated "<k>:<Const>" pairs (k = i,
      * p or e). See CBMDefinition. */
     bool is_singleton;
+    /* Kotlin only: a function declared `override` (CBMDefinition.is_override).
+     * In is_singleton's padding: the record does not grow. */
+    bool is_override;
     const char *mixin_refs;
     /* Identities of the type names this def's declared types write, resolved
      * once in the scope of the file that wrote them (src/pipeline/type_scope.h):
@@ -133,6 +139,10 @@ typedef struct {
     /* The rules the type's mixin uses apply to their members, as
      * CBMDefTypeFacts.member_rules (PHP `insteadof` / `as`). NULL = none. */
     const char *member_rules;
+    /* JVM: the type's declaration meets a region its file did not parse
+     * (CBMFileResult.error_ranges), so its member types are not all listed
+     * (CBM_MEMBERS_TYPES_UNREAD). Kotlin today. */
+    bool members_unread;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

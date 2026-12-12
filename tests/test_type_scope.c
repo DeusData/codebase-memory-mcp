@@ -453,6 +453,19 @@ TEST(type_scope_engine_table_rows) {
            regs.by_engine[cbm_pxc_engine_of_lang(CBM_LANG_RUBY)]);
     ASSERT_NOT_NULL(cbm_pxc_registry_for_lang(&regs, CBM_LANG_RUBY));
     ASSERT_NULL(cbm_pxc_registry_for_lang(NULL, CBM_LANG_GO));
+    /* Kotlin builds its one registry for a run with Kotlin definitions. */
+    CBMLSPDef kdef;
+    memset(&kdef, 0, sizeof(kdef));
+    kdef.qualified_name = "p.k.K";
+    kdef.short_name = "K";
+    kdef.label = "Class";
+    kdef.def_module_qn = "p.k";
+    kdef.lang = CBM_LANG_KOTLIN;
+    CBMCrossLspRegistries kregs;
+    memset(&kregs, 0, sizeof(kregs));
+    ASSERT(cbm_pxc_build_engine_registry(cbm_pxc_engine_of_lang(CBM_LANG_KOTLIN), &arena, &kdef, 1,
+                                         &kregs));
+    ASSERT_NOT_NULL(cbm_pxc_registry_for_lang(&kregs, CBM_LANG_KOTLIN));
     cbm_arena_destroy(&arena);
     PASS();
 }
@@ -596,8 +609,8 @@ TEST(type_scope_nested_types_innermost_first) {
     /* The enclosing type declares Gizmo as a method: the module's Gizmo is
      * hidden, and a method is no type: nothing. */
     ASSERT_NULL(ts_row_attach(&u, &row, "p.app.Outer.m", "Method", "Gizmo", NULL, NULL, 0, NULL));
-    /* A row whose types have a namespace of their own (Java): the method
-     * declares no type, so the module's Gizmo answers. */
+    /* A row whose types have a namespace of their own (Java, Kotlin): the
+     * method declares no type, so the module's Gizmo answers. */
     row.types_own_namespace = true;
     ASSERT_STR_EQ(ts_row_attach(&u, &row, "p.app.Outer.m", "Method", "Gizmo", NULL, NULL, 0, NULL),
                   "Gizmo=p.app.Gizmo");
@@ -754,6 +767,42 @@ TEST(type_scope_calling_file_imports) {
     ASSERT_NOT_NULL(f);
     ASSERT_EQ(cbm_type_scope_file_imports(f, &locals, &qns), 1);
     ASSERT_STR_EQ(locals[0], "Store");
+    cbm_type_scope_file_end(f);
+    ts_unit_end(&u);
+    PASS();
+}
+
+/* types_own_namespace: a function of the own module named like an imported
+ * type leaves the name to the import, in a type position and in the calling
+ * file's table alike (only Java's runs read the table; a reader at value
+ * positions, where the function binds the name, needs a rule of its own).
+ * Without the flag the function binds the name: none in both. */
+TEST(type_scope_own_function_leaves_the_import) {
+    ts_unit_t u;
+    ts_unit_begin(&u);
+    cbm_registry_add(u.reg, "Thing", "p.app.Thing", "Function", false);
+    cbm_registry_add(u.reg, "Thing", "p.x.Thing", "Class", false);
+    cbm_type_scope_lang_t row = ts_row();
+    row.types_own_namespace = true;
+    const char *keys[] = {"Thing"};
+    const char *vals[] = {"p.x.Thing"};
+    ASSERT_STR_EQ(ts_row_attach(&u, &row, "p.app.f", "Function", "Thing", keys, vals, 1, NULL),
+                  "Thing=p.x.Thing");
+    cbm_type_scope_t scope = {
+        .reg = u.reg, .module_qn = "p.app", .imp_keys = keys, .imp_vals = vals, .imp_count = 1};
+    cbm_type_scope_file_t *f = cbm_type_scope_file_begin(&row, &scope);
+    ASSERT_NOT_NULL(f);
+    const char *const *locals = NULL;
+    const char *const *qns = NULL;
+    ASSERT_EQ(cbm_type_scope_file_imports(f, &locals, &qns), 1);
+    ASSERT_STR_EQ(locals[0], "Thing");
+    ASSERT_STR_EQ(qns[0], "p.x.Thing");
+    cbm_type_scope_file_end(f);
+    row.types_own_namespace = false;
+    ASSERT_NULL(ts_row_attach(&u, &row, "p.app.f", "Function", "Thing", keys, vals, 1, NULL));
+    f = cbm_type_scope_file_begin(&row, &scope);
+    ASSERT_NOT_NULL(f);
+    ASSERT_EQ(cbm_type_scope_file_imports(f, &locals, &qns), 0);
     cbm_type_scope_file_end(f);
     ts_unit_end(&u);
     PASS();
@@ -1069,19 +1118,19 @@ static uint64_t ts_decline_work(int n, const char **reason) {
     for (int i = 0; i < n; i++) {
         char *json = (char *)malloc(256);
         snprintf(json, 256,
-                 "{\"v\":8,\"lang\":%d,\"lsp\":[{\"qn\":\"p.f%d.New\",\"sn\":\"New\",\"lb\":"
+                 "{\"v\":9,\"lang\":%d,\"lsp\":[{\"qn\":\"p.f%d.New\",\"sn\":\"New\",\"lb\":"
                  "\"Function\",\"lg\":%d,\"ty\":\"store.T%d=p.store.T%d\"}],\"reg\":[],\"py\":null}",
                  (int)CBM_LANG_GO, i, (int)CBM_LANG_GO, i, i);
         rows[i].defs_json = json;
     }
     char before_row[256];
     snprintf(before_row, sizeof(before_row),
-             "{\"v\":8,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
+             "{\"v\":9,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
              "\"lg\":%d,\"al\":\"Impl\"}],\"reg\":[],\"py\":null}",
              (int)CBM_LANG_GO, n - 1, n - 1, (int)CBM_LANG_GO);
     char after_row[256];
     snprintf(after_row, sizeof(after_row),
-             "{\"v\":8,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
+             "{\"v\":9,\"lang\":%d,\"lsp\":[{\"qn\":\"p.store.T%d\",\"sn\":\"T%d\",\"lb\":\"Struct\","
              "\"lg\":%d,\"al\":null}],\"reg\":[],\"py\":null}",
              (int)CBM_LANG_GO, n - 1, n - 1, (int)CBM_LANG_GO);
     const char *old_rows[] = {before_row};
@@ -2939,6 +2988,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_lexical_nesting_source);
     RUN_TEST(type_scope_colon_paths);
     RUN_TEST(type_scope_calling_file_imports);
+    RUN_TEST(type_scope_own_function_leaves_the_import);
     RUN_TEST(type_scope_calling_file_scope_per_engine);
     RUN_TEST(type_scope_nested_and_open_work_grow_linearly);
     RUN_TEST(type_scope_field_fold_rows);

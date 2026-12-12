@@ -1926,8 +1926,18 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      file's surface row stores its scope facts (lsp_surface.c). An index
  *      built before holds the name chain's edges for those calls and no
  *      facts in its rows, so it rebuilds once on upgrade.
+ *  26: a Kotlin file's declared types resolve as a Java file's do (the
+ *      Kotlin row of type_scope.c): a call typed by a project class's
+ *      declared return, parameter or supertype type is an engine CALLS edge
+ *      through its identity, read by kotlinc's rules (a class's own name,
+ *      fully qualified names, explicit imports over the own package, no
+ *      equals call for a comparison with null); a supertype of several
+ *      segments keeps every one (`: a.b.Base()` no longer names `a`), and a
+ *      nullable parameter's type is its user type (extract_defs.c). An index
+ *      built before holds the edges and texts of the version before for its
+ *      unchanged Kotlin files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 25 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 26 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

@@ -29893,6 +29893,127 @@ TEST(pipeline_java_on_demand_imports_semantic_upgrade) {
     PASS();
 }
 
+/* The semantic index version from which a Kotlin file's declared types
+ * resolve through the declared-type step: set with the change's number. */
+enum { KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION = 26 };
+
+/* The engine CALLS edges of the fixture, one line each, sorted. */
+static char *kotlin_engine_calls(const char *db_path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    char *out = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db,
+                           "SELECT group_concat(x, char(10)) FROM (SELECT s.qualified_name || ' -> ' "
+                           "|| t.qualified_name || ' ' || json_extract(e.properties,'$.strategy') "
+                           "AS x FROM edges e JOIN nodes s ON s.id = e.source_id JOIN nodes t ON "
+                           "t.id = e.target_id WHERE e.type = 'CALLS' AND "
+                           "json_extract(e.properties,'$.strategy') LIKE 'lsp%' ORDER BY x)",
+                           -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *text = sqlite3_column_text(st, 0);
+        out = strdup(text ? (const char *)text : "");
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return out;
+}
+
+/* An index the version before KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION wrote
+ * holds no engine edge through a Kotlin declared type: Caller.kt's
+ * `Box().get().name()` is typed by Box.get()'s declared return type Widget,
+ * imported from another package, and binds kd.Widget.name through its
+ * identity now; the version before typed nothing there. The published index
+ * is put back to that (its stamp, no engine edge); with nothing in the tree
+ * changed the next index rebuilds in full, its engine edges are a fresh
+ * index's, and the one after it is a no-op. */
+TEST(pipeline_kotlin_declared_types_semantic_upgrade) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ktdup_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "src/main/kotlin/kd/Widget.kt",
+                    "package kd\n\nclass Widget {\n"
+                    "    fun name(): String = \"kd.Widget.name\"\n}\n");
+    write_temp_file(tmp, "src/main/kotlin/ke/Box.kt",
+                    "package ke\n\nimport kd.Widget\n\nclass Box {\n"
+                    "    fun get(): Widget = Widget()\n}\n");
+    write_temp_file(tmp, "src/main/kotlin/kc/Caller.kt",
+                    "package kc\n\nimport ke.Box\n\nclass Caller {\n"
+                    "    fun g2(): String = Box().get().name()\n}\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ktdup.db", tmp);
+    static const char engine_calls[] = "SELECT COUNT(*) FROM edges WHERE type='CALLS' AND "
+                                       "json_extract(properties,'$.strategy') LIKE 'lsp%'";
+
+    int rc_full = k8s_inc_index(tmp, db_path);
+    char *fresh = kotlin_engine_calls(db_path);
+    int engine_full = k8s_inc_count(db_path, engine_calls);
+    bool binds_widget = fresh && strstr(fresh, "kd.Widget.Widget.name") != NULL;
+
+    /* Put the published index back to what the version before wrote. */
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_row_t *coverage_rows = NULL;
+    int coverage_count = 0;
+    ASSERT_EQ(cbm_store_coverage_get(store, "k8sinc", &coverage_rows, &coverage_count),
+              CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &meta), CBM_STORE_OK);
+    cbm_coverage_meta_t old_meta = meta;
+    old_meta.coverage_version = KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION - 1;
+    ASSERT_EQ(
+        cbm_store_coverage_replace_ex(store, "k8sinc", coverage_rows, coverage_count, &old_meta),
+        CBM_STORE_OK);
+    cbm_store_free_coverage(coverage_rows, coverage_count);
+    cbm_store_coverage_meta_clear(&meta);
+    ASSERT_EQ(cbm_store_exec(store, "DELETE FROM edges WHERE type='CALLS' AND "
+                                    "json_extract(properties,'$.strategy') LIKE 'lsp%';"),
+              CBM_STORE_OK);
+    cbm_store_close(store);
+    int engine_old = k8s_inc_count(db_path, engine_calls);
+
+    /* Nothing in the tree changed: only the version says the index is stale. */
+    int rc_upgrade = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t upgrade_route = cbm_pipeline_incremental_test_last_route();
+    char *upgraded = kotlin_engine_calls(db_path);
+    store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_meta_t new_meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &new_meta), CBM_STORE_OK);
+    int stored_version = new_meta.coverage_version;
+    cbm_store_coverage_meta_clear(&new_meta);
+    cbm_store_close(store);
+    int rc_again = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t again_route = cbm_pipeline_incremental_test_last_route();
+    char *again = kotlin_engine_calls(db_path);
+    th_rmtree(tmp);
+
+    bool same_upgrade = fresh && upgraded && strcmp(fresh, upgraded) == 0;
+    bool same_again = fresh && again && strcmp(fresh, again) == 0;
+    if (!binds_widget || !same_upgrade) {
+        printf("\n  fresh:\n%s\n  after the upgrade:\n%s\n", fresh ? fresh : "(none)",
+               upgraded ? upgraded : "(none)");
+    }
+    free(fresh);
+    free(upgraded);
+    free(again);
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_TRUE(binds_widget);
+    ASSERT_GTE(engine_full, 1);
+    ASSERT_EQ(engine_old, 0);
+    ASSERT_EQ(rc_upgrade, 0);
+    ASSERT_EQ(upgrade_route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_TRUE(same_upgrade);
+    ASSERT_EQ(stored_version, CBM_SEMANTIC_INDEX_VERSION);
+    ASSERT_EQ(rc_again, 0);
+    ASSERT_EQ(again_route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_TRUE(same_again);
+    ASSERT_GTE(CBM_SEMANTIC_INDEX_VERSION, KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION);
+    PASS();
+}
+
 /* CBM_SEMANTIC_INDEX_VERSION 13 (#759): an index version 12 wrote has no route
  * metadata, Route or HANDLES for a Next.js route file, and an unchanged tree
  * is otherwise a no-op, so the version is what makes the new binary rebuild
@@ -36612,7 +36733,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":8,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":9,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -36743,24 +36864,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":8,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":8,\"v\":8,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":9,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":9,\"v\":9,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -36780,7 +36901,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -36808,7 +36929,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":8,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":9,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -36898,10 +37019,10 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
         ASSERT_TRUE(row_a->surface_sha && row_a->surface_sha[0]);
         if (round == 0) {
             snprintf(sha_baseline, sizeof(sha_baseline), "%s", row_a->surface_sha);
-            /* The row is the versioned codec envelope (codec version 8) with
+            /* The row is the versioned codec envelope (codec version 9) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":8") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":9") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -41782,6 +41903,7 @@ SUITE(pipeline_c) {
  * the default all-suite run still executes it. */
 SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(pipeline_java_on_demand_imports_semantic_upgrade);
+    RUN_TEST(pipeline_kotlin_declared_types_semantic_upgrade);
     RUN_TEST(incremental_downgrade_preserves_scope_and_artifact_across_change_noop_delete);
     RUN_TEST(pipeline_incremental_repoints_call_reference_without_stale_edge);
     RUN_TEST(pipeline_staged_publish_commits_below_full_sync_issue1419);

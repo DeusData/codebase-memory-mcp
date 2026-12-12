@@ -2626,12 +2626,14 @@ static void log_result_census(const char *tag, CBMFileResult **cache, int file_c
             for (int k = 0; k < def->signature_param_count; k++) {
                 str_def_lists += census_len(def->signature_param_types[k]) + sizeof(char *);
             }
+            str_def_lists += census_len(def->signature_param_marks);
             str_def_fp += def->fingerprint ? (size_t)def->fingerprint_k * sizeof(uint32_t) : 0;
             str_def_misc += census_len(def->route_path) + census_len(def->route_method) +
                             census_len(def->client_route_path) + census_len(def->impl_trait) +
                             census_len(def->http_base_url) + census_list(def->extra_props) +
-                            census_len(def->decl_namespace) + census_len(def->variant_key) +
-                            census_len(def->alias_target) + census_len(def->mixin_refs);
+                            census_len(def->decl_namespace) + census_len(def->decl_owner) +
+                            census_len(def->variant_key) + census_len(def->alias_target) +
+                            census_len(def->mixin_refs);
             if (def->type_facts) {
                 str_def_misc +=
                     sizeof(*def->type_facts) + census_len(def->type_facts->type_params) +
@@ -3153,7 +3155,7 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
      * engine table, pass_lsp_cross.c). Built ONCE here; shared READ-ONLY
      * across all files of that engine's languages during resolve. Per-file
      * work is then: parse + AST walk + O(1) lookups — no registry build, no
-     * Phase 1b mutations. Engines without one (Kotlin, PHP) take the per-file
+     * Phase 1b mutations. An engine without one (PHP) takes the per-file
      * path. Rust's is lazy: built on the first NULL-filter rust file (the
      * amplifier files) inside cbm_parallel_resolve — repos whose rust files
      * all filter to subsets never pay the build/RSS. */

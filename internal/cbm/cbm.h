@@ -240,9 +240,13 @@ typedef struct {
     const char **param_types;           // NULL-terminated array (NULL if none)
     const char **signature_param_types; // ordered internal signature types; "?" means unknown
     int signature_param_count;          // number of entries in signature_param_types
-    const char **return_types;          // NULL-terminated array (NULL if none)
-    const char *route_path;   // HTTP route path from decorator (e.g., "/api/users") or NULL
-    const char *route_method; // HTTP method from decorator (e.g., "POST") or NULL
+    /* Kotlin: one mark per signature_param_types entry, 'p' a plain parameter,
+     * 'd' one with a default value, 'v' a vararg; NULL when every entry is
+     * plain (and for every other language). */
+    const char *signature_param_marks;
+    const char **return_types; // NULL-terminated array (NULL if none)
+    const char *route_path;    // HTTP route path from decorator (e.g., "/api/users") or NULL
+    const char *route_method;  // HTTP method from decorator (e.g., "POST") or NULL
     // Path a client interface method requests (Retrofit @GET("v1/x")) or NULL;
     // route_method is then its verb.
     const char *client_route_path;
@@ -294,6 +298,10 @@ typedef struct {
      * singleton side of its class. False for every instance method and every
      * other language. */
     bool is_singleton;
+    /* Kotlin only: a function declared with the `override` modifier
+     * (cbm_kotlin_decl_is_override). False for every other definition and
+     * language. Kept in is_singleton's padding: the record does not grow. */
+    bool is_override;
     /* Ruby only, on a class/module def: the `include`/`prepend`/`extend`
      * macros of its body as "|"-separated "<k>:<Const>" pairs, k one of i, p,
      * e, in source order ("i:Auditable|e:Finders"). NULL when none. */
@@ -311,6 +319,12 @@ typedef struct {
      * unknown namespace and every other language. Per type, because the
      * file-level namespace_name records only a file's first namespace. */
     const char *decl_namespace;
+    /* Kotlin only: the QN of the class, interface or object whose body
+     * declares this type directly (a member type), NULL for a top-level or a
+     * local type and every other language. Kotlin's graph QN of a nested type
+     * does not nest; the JVM member-type walk reads this (as the owner of a
+     * cross-file definition), and no node property carries it. */
+    const char *decl_owner;
     CBMTestDefinitionRole test_role; /* NONE preserves legacy helper/test-file semantics */
     /* Configured raw definitions only; zero for all legacy rows. Exact spans
      * are bound to the owning result's source identity before cross-file use. */
@@ -1495,6 +1509,25 @@ const char *cbm_test_definition_qn(CBMExtractCtx *ctx, TSNode function);
 bool cbm_test_definition_owners_match(const CBMFileResult *owners, const char *source,
                                       int source_len, bool cpp_mode, const char *module_qn);
 const char *cbm_test_definition_owner_qn(const CBMFileResult *owners, TSNode function);
+
+/* The most Kotlin parameters the extractor stores for one declaration (the
+ * signature lists' cap). A list of this length may have been cut: its shape
+ * (minimum count, vararg) is unknown to every reader. */
+#define CBM_KOTLIN_PARAM_CAP 31
+
+/* Kotlin value parameters of `params` (function_value_parameters, or a primary
+ * constructor's class_parameters): up to `cap` of them, each parameter's node
+ * into `nodes` (when non-NULL) and its mark into `marks` ('p' plain, 'd' with a
+ * default value, 'v' vararg; CBMDefinition.signature_param_marks). The
+ * modifiers and the default value's expression that tree-sitter-kotlin puts
+ * beside a parameter are no parameters. Returns the number of parameters. */
+int cbm_kotlin_value_params(TSNode params, const char *source, TSNode *nodes, char *marks, int cap);
+
+/* Whether a Kotlin declaration (a function_declaration) carries the
+ * `override` modifier: a member_modifier of that text in its modifiers. The
+ * extractor (CBMDefinition.is_override) and the Kotlin engine's own run read
+ * it through this one function. */
+bool cbm_kotlin_decl_is_override(TSNode decl, const char *source);
 
 /* GoogleTest test-case macros (TEST, TEST_F, TEST_P, TYPED_TEST, TYPED_TEST_P)
  * parse as function definitions named by the bare macro. With the gtest preset

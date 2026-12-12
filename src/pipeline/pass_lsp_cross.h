@@ -215,6 +215,14 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
 /* Work counter for the growth tests: module-entry defs walked and identities
  * followed by the per-file selection's worklist. Test builds only. */
 uint64_t cbm_pxc_test_reach_work(void);
+/* Intervals the Kotlin reach lists keep, summed over runs. Test builds only. */
+uint64_t cbm_pxc_test_kt_intervals(void);
+/* Whether a Kotlin chain's head `name` counts as a top-level property of
+ * `package` (NULL: the default package) for the index: when the package
+ * declares one, and for every name when the set could not be built whole.
+ * Test builds only. */
+bool cbm_pxc_test_kt_package_value(const CBMModuleDefIndex *idx, const char *package,
+                                   const char *name);
 #endif
 
 /* ── Tier 2 full: pre-built per-engine cross-LSP registries ─────
@@ -237,7 +245,9 @@ typedef struct {
 } CBMCrossLspRegistries;
 
 /* Build one row's shared registry over all defs into out->by_engine[engine].
- * False (slot untouched) for a row without an eagerly built registry. */
+ * False (slot untouched) for a row without an eagerly built registry, and
+ * false (slot NULL) when the row builds none for these defs (Kotlin, for a
+ * run without Kotlin definitions). */
 bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs, int def_count,
                                    CBMCrossLspRegistries *out);
 /* Every row's, in row order. */

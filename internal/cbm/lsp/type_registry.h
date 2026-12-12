@@ -28,6 +28,12 @@ typedef enum {
      * and a bare `V` of another file have its declared type: the signature's
      * single result. Never a call target. */
     CBM_FUNC_FLAG_VALUE = 1 << 11,
+    /* Kotlin only: one parameter is a vararg, so a call may pass more
+     * arguments than the declared count (or one fewer). */
+    CBM_FUNC_FLAG_VARARG = 1 << 12,
+    /* Kotlin only: declared with the `override` modifier
+     * (CBMDefinition.is_override). */
+    CBM_FUNC_FLAG_OVERRIDE = 1 << 13,
 } CBMFuncFlags;
 
 // Registered function/method with full type signature.
@@ -48,6 +54,10 @@ typedef struct {
     /* Callable identity (#2061): this overload's signature suffix; its graph
      * QN is qualified_name + sig. NULL = none (always, until enabled). */
     const char *sig;
+    /* The file module of the definition this entry was registered from, in a
+     * registry that serves many files (CBMRegistryVisibility). NULL = visible
+     * to every file (builtins, seeds, the calling file's own overlay). */
+    const char *origin_module;
 } CBMRegisteredFunc;
 
 // Registered type with fields and method names.
@@ -90,7 +100,28 @@ typedef struct {
     // Renames the type applies to its mixins' members (PHP `insteadof` / `as`).
     const struct CBMMemberRename *renames;
     int rename_count;
+    // The definition's file module in a registry that serves many files
+    // (CBMRegistryVisibility); NULL = visible to every file.
+    const char *origin_module;
 } CBMRegisteredType;
+
+/* What one file may see of a registry that serves many (Kotlin's shared cross
+ * registry): `visible(ud, module)` answers for an entry's origin_module. Set
+ * on the head of a lookup chain (the file's own overlay); every exact lookup
+ * through that head (cbm_registry_lookup_type / _func / _method and what is
+ * built on them) skips an entry it rejects and goes on to the next entry of
+ * the same name, as if the rejected one were not registered. */
+typedef struct CBMRegistryVisibility {
+    bool (*visible)(const void *ud, const char *origin_module);
+    const void *ud;
+    /* Optional, for an index keyed by where a definition comes from: calls
+     * fn(arg, key, package) for every key the view admits wholesale (a file
+     * module, or a package key when `package`) and returns how many; with fn
+     * NULL it only counts. An entry is visible exactly when its module or
+     * that module's package is one of these keys. NULL: no such keys. */
+    size_t (*each_admitted)(const void *ud, void (*fn)(void *arg, const char *key, bool package),
+                            void *arg);
+} CBMRegistryVisibility;
 
 /* One entry of a type's ancestry (16 bytes). type_qn is the registered type's
  * qualified name when state is KNOWN, else the spelling as written. */
@@ -141,6 +172,10 @@ enum {
     CBM_MEMBERS_REOPENED_EXTERNAL = 1u << 2,
     /* Two declarations of the type disagree on its ancestry. */
     CBM_MEMBERS_DECLS_DISAGREE = 1u << 3,
+    /* JVM: the type's member types are not all listed (its declaration
+     * meets a region of its file the parser did not read): the member-type
+     * walk meets it as a project type it cannot see (rule i). */
+    CBM_MEMBERS_TYPES_UNREAD = 1u << 4,
 };
 
 /* A rename a type applies to the members its mixins bring in. */
@@ -205,6 +240,9 @@ typedef struct CBMTypeRegistry {
      * AST-refined types) chains to a shared, immutable base registry
      * (stdlib + all project defs) built once. NULL = no chaining. */
     const struct CBMTypeRegistry *fallback;
+    /* What the file looking up through this registry may see of the chain
+     * (CBMRegistryVisibility); read on the head only. NULL = everything. */
+    const struct CBMRegistryVisibility *visibility;
 
     // Hash indexes (built lazily by cbm_registry_finalize, NULL until then).
     // Lookups fall back to linear scan when these are NULL.
@@ -343,6 +381,14 @@ const CBMRegisteredType *cbm_registry_lookup_type(const CBMTypeRegistry *reg,
 // Look up a function by qualified name.
 const CBMRegisteredFunc *cbm_registry_lookup_func(const CBMTypeRegistry *reg,
                                                   const char *qualified_name);
+
+/* Every visible registration of `qualified_name` (a language that mints no
+ * signature suffix registers its overloads under one QN), from the first link
+ * of the chain that holds one, walked as cbm_registry_lookup_func walks it
+ * (the head's visibility): up to `cap` of them into `out`. Returns how many
+ * that link holds, which may exceed `cap` (the rest are not written). */
+int cbm_registry_lookup_funcs(const CBMTypeRegistry *reg, const char *qualified_name,
+                              const CBMRegisteredFunc **out, int cap);
 
 // Look up a symbol (type or function) in a package by short name.
 // package_qn is the package prefix (e.g., "proj.pkg").
