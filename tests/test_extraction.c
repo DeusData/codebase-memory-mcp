@@ -7251,6 +7251,222 @@ TEST(cpp_out_of_line_ctor_dtor_caller_attribution) {
     PASS();
 }
 
+TEST(cpp_template_out_of_line_method_is_a_method_of_its_class) {
+    CBMFileResult *r = extract("int helper(int x) { return x; }\n"
+                               "template <typename T> int Pool::Evict(T x) { return helper(1); }\n"
+                               "template <> inline void Pool::Begin(int x) { helper(2); }\n"
+                               "template <typename T> void Vec<T>::push(T x) { helper(3); }\n"
+                               "template <> void Vec<int>::clear() { helper(4); }\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Method", "Evict"));
+    ASSERT(has_def(r, "Method", "Begin"));
+    ASSERT(!has_def(r, "Function", "Evict"));
+    ASSERT(!has_def(r, "Function", "Begin"));
+    int attributed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *owner = r->calls.items[i].enclosing_func_qn;
+        if (strcmp(r->calls.items[i].callee_name, "helper") != 0 || !owner) {
+            continue;
+        }
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->label, "Method") == 0 && def->parent_class &&
+                strcmp(def->qualified_name, owner) == 0) {
+                attributed++;
+            }
+        }
+    }
+    ASSERT_EQ(attributed, 4);
+    const struct {
+        const char *name;
+        const char *parent;
+    } parents[] = {{"push", "t.m.Vec"}, {"clear", "t.m.Vec<int>"}};
+    for (size_t p = 0; p < sizeof(parents) / sizeof(parents[0]); p++) {
+        int found = 0;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->name, parents[p].name) == 0 && def->parent_class &&
+                strcmp(def->parent_class, parents[p].parent) == 0) {
+                found++;
+            }
+        }
+        ASSERT_EQ(found, 1);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_partial_specialization_out_of_line_method_belongs_to_its_specialization) {
+    CBMFileResult *r = extract("template <typename T> struct Box { void put(T x); };\n"
+                               "template <typename T> struct Box<T *> { void put(T *x); };\n"
+                               "template <typename T> void Box<T *>::put(T *x) {}\n"
+                               "template <typename T> void Box<T>::put(T x) {}\n"
+                               "template <typename T> template <typename U> "
+                               "void Box<T>::take(U u) {}\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *classes[2] = {NULL, NULL};
+    int class_count = 0;
+    for (int d = 0; d < r->defs.count; d++) {
+        if (strcmp(r->defs.items[d].label, "Class") == 0 && class_count < 2) {
+            classes[class_count++] = &r->defs.items[d];
+        }
+    }
+    ASSERT_EQ(class_count, 2);
+    const CBMDefinition *primary =
+        classes[0]->start_line < classes[1]->start_line ? classes[0] : classes[1];
+    const CBMDefinition *partial = primary == classes[0] ? classes[1] : classes[0];
+    const CBMDefinition *bodies[2] = {NULL, NULL};
+    int body_count = 0;
+    for (int d = 0; d < r->defs.count; d++) {
+        const CBMDefinition *def = &r->defs.items[d];
+        if (strcmp(def->label, "Method") == 0 && strcmp(def->name, "put") == 0 &&
+            def->start_line > partial->start_line && body_count < 2) {
+            bodies[body_count++] = def;
+        }
+    }
+    ASSERT_EQ(body_count, 2);
+    const CBMDefinition *first =
+        bodies[0]->start_line < bodies[1]->start_line ? bodies[0] : bodies[1];
+    const CBMDefinition *second = first == bodies[0] ? bodies[1] : bodies[0];
+    ASSERT_NOT_NULL(first->parent_class);
+    ASSERT_NOT_NULL(second->parent_class);
+    ASSERT_STR_EQ(first->parent_class, partial->qualified_name);
+    ASSERT_STR_EQ(second->parent_class, primary->qualified_name);
+    int take_in_primary = 0;
+    for (int d = 0; d < r->defs.count; d++) {
+        const CBMDefinition *def = &r->defs.items[d];
+        take_in_primary += strcmp(def->label, "Method") == 0 && strcmp(def->name, "take") == 0 &&
+                           def->parent_class &&
+                           strcmp(def->parent_class, primary->qualified_name) == 0;
+    }
+    ASSERT_EQ(take_in_primary, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_variadic_and_template_template_class_methods_belong_to_the_class) {
+    CBMFileResult *r = extract("template <typename... Ts> struct Tup { void f(); };\n"
+                               "template <typename... Ts> void Tup<Ts...>::f() {}\n"
+                               "template <template <class> class C> struct Hold { void g(); };\n"
+                               "template <template <class> class C> void Hold<C>::g() {}\n"
+                               "template <int N> struct Arr { void h(); };\n"
+                               "template <int N> void Arr<N>::h() {}\n"
+                               "template <typename K, typename V> struct Map { void k(); };\n"
+                               "template <typename K, typename V> void Map<K, V>::k() {}\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const struct {
+        const char *method;
+        const char *owner;
+    } cases[] = {{"f", "Tup"}, {"g", "Hold"}, {"h", "Arr"}, {"k", "Map"}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const char *owner_qn = NULL;
+        const char *parent = NULL;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->label, "Class") == 0 && strcmp(def->name, cases[c].owner) == 0) {
+                owner_qn = def->qualified_name;
+            }
+            if (strcmp(def->label, "Method") == 0 && strcmp(def->name, cases[c].method) == 0 &&
+                def->parent_class) {
+                parent = def->parent_class;
+            }
+        }
+        ASSERT_NOT_NULL(owner_qn);
+        ASSERT_NOT_NULL(parent);
+        ASSERT_STR_EQ(parent, owner_qn);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_namespace_qualified_definition_stays_a_function) {
+    CBMFileResult *r = extract("int helper(int x) { return x; }\n"
+                               "namespace ns {\n"
+                               "template <class T> void f(T x);\n"
+                               "void g();\n"
+                               "}\n"
+                               "namespace a::b { void h(); }\n"
+                               "template <class T> void ns::f(T x) { helper(1); }\n"
+                               "void ns::g() { helper(2); }\n"
+                               "void a::b::h() { helper(3); }\n",
+                               CBM_LANG_CPP, "t", "m.hpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const char *names[] = {"f", "g", "h"};
+    for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
+        ASSERT(has_def(r, "Function", names[n]));
+        ASSERT(!has_def(r, "Method", names[n]));
+    }
+    int attributed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *owner = r->calls.items[i].enclosing_func_qn;
+        if (strcmp(r->calls.items[i].callee_name, "helper") != 0 || !owner) {
+            continue;
+        }
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            attributed += strcmp(def->label, "Function") == 0 && strcmp(def->name, "helper") != 0 &&
+                          strcmp(def->qualified_name, owner) == 0;
+        }
+    }
+    ASSERT_EQ(attributed, 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class) {
+    CBMFileResult *r = extract("int helper(int x) { return x; }\n"
+                               "namespace ns2 { template <class T> struct Box { void put(T x); }; }\n"
+                               "struct Outer { struct Inner { void q(); }; };\n"
+                               "template <class T> void ns2::Box<T>::put(T x) { helper(1); }\n"
+                               "void Outer::Inner::q() { helper(2); }\n"
+                               "namespace ns { struct S { void m(); }; void S::m() { helper(3); } }\n",
+                               CBM_LANG_CPP, "t", "m.hpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const struct {
+        const char *method;
+        const char *owner;
+    } cases[] = {{"put", "Box"}, {"q", "Inner"}, {"m", "S"}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const char *owner_qn = NULL;
+        const char *parent = NULL;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->label, "Class") == 0 && strcmp(def->name, cases[c].owner) == 0) {
+                owner_qn = def->qualified_name;
+            }
+            if (strcmp(def->label, "Method") == 0 && strcmp(def->name, cases[c].method) == 0) {
+                parent = def->parent_class;
+            }
+        }
+        ASSERT_NOT_NULL(owner_qn);
+        ASSERT_NOT_NULL(parent);
+        ASSERT_STR_EQ(parent, owner_qn);
+    }
+    int attributed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *owner = r->calls.items[i].enclosing_func_qn;
+        if (strcmp(r->calls.items[i].callee_name, "helper") != 0 || !owner) {
+            continue;
+        }
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            attributed +=
+                strcmp(def->label, "Method") == 0 && strcmp(def->qualified_name, owner) == 0;
+        }
+    }
+    ASSERT_EQ(attributed, 3);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Wolfram parse (simple assignment) --- */
 TEST(wolfram_parse) {
     CBMFileResult *r = extract("x = 42;\ny = x + 1;\n", CBM_LANG_WOLFRAM, "t", "simple.wl");
@@ -19852,6 +20068,11 @@ SUITE(extraction) {
     RUN_TEST(c_caller_attribution);
     RUN_TEST(cpp_out_of_line_method_caller_attribution);
     RUN_TEST(cpp_out_of_line_ctor_dtor_caller_attribution);
+    RUN_TEST(cpp_template_out_of_line_method_is_a_method_of_its_class);
+    RUN_TEST(cpp_partial_specialization_out_of_line_method_belongs_to_its_specialization);
+    RUN_TEST(cpp_variadic_and_template_template_class_methods_belong_to_the_class);
+    RUN_TEST(cpp_namespace_qualified_definition_stays_a_function);
+    RUN_TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class);
     RUN_TEST(wolfram_parse);
     RUN_TEST(wolfram_import);
     RUN_TEST(wolfram_nested_def);

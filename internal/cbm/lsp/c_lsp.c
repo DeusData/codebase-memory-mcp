@@ -3184,12 +3184,16 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
      * a namespace-scoped factory used outside that namespace). Resolve by the
      * SHORT name (last segment) against the registry and retry with the full QN.
      * Reached only after the direct/module/alias/base lookups all miss; prefers
-     * an in-module match. Mirrors the C# short-name type fallback. */
+     * the candidate sharing the most trailing segments with the written name
+     * (Scalar.ExecInput, not Table.ExecInput), then an in-module match. Mirrors
+     * the C# short-name type fallback. */
     if (depth == 0 && ctx->registry) {
         const char *dot = strrchr(type_qn, '.');
         const char *shortn = dot ? dot + 1 : type_qn;
         size_t slen = strlen(shortn);
         const char *best_qn = NULL;
+        size_t best_shared = 0;
+        bool best_in_module = false;
         CBMTypeShortIter it;
         cbm_registry_types_by_short_name_chain(ctx->registry, shortn, &it);
         int i;
@@ -3206,10 +3210,15 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
             if (strcmp(q, type_qn) == 0) {
                 continue; // already tried as-is above
             }
-            best_qn = q;
-            if (ctx->module_qn && strncmp(q, ctx->module_qn, strlen(ctx->module_qn)) == 0) {
-                break; // prefer a match in the current module
+            size_t shared = cbm_qn_shared_tail(q, type_qn);
+            bool in_module =
+                ctx->module_qn && strncmp(q, ctx->module_qn, strlen(ctx->module_qn)) == 0;
+            if (shared < best_shared || (shared == best_shared && best_in_module)) {
+                continue;
             }
+            best_qn = q;
+            best_shared = shared;
+            best_in_module = in_module;
         }
         if (best_qn) {
             f = c_lookup_member_depth(ctx, best_qn, member_name, depth + 1);
@@ -3341,16 +3350,25 @@ static bool c_type_has_members(const CBMRegisteredType *t) {
 
 // One short-name scan of c_resolve_field_owner_type. *found says whether the
 // scan decided anything, including "ambiguous" (NULL with *found set).
-static const CBMRegisteredType *c_field_owner_by_short_name(CLSPContext *ctx, const char *shortn,
-                                                            bool members_only, bool *found) {
+static const CBMRegisteredType *c_field_owner_by_short_name(CLSPContext *ctx, const char *type_qn,
+                                                            const char *shortn, bool members_only,
+                                                            bool *found) {
     size_t slen = strlen(shortn);
     const CBMRegisteredType *included = NULL;
     const CBMRegisteredType *only = NULL;
     bool included_ambiguous = false;
     bool only_ambiguous = false;
+    size_t best = 0;
     CBMTypeShortIter it;
     cbm_registry_types_by_short_name_chain(ctx->registry, shortn, &it);
     int i;
+    while ((i = cbm_type_short_iter_next(&it)) >= 0) {
+        const CBMRegisteredType *cand = &it.reg->types[i];
+        size_t shared = cbm_qn_shared_tail(cand->qualified_name, type_qn);
+        if ((!members_only || c_type_has_members(cand)) && shared > best)
+            best = shared;
+    }
+    cbm_registry_types_by_short_name_chain(ctx->registry, shortn, &it);
     *found = false;
     while ((i = cbm_type_short_iter_next(&it)) >= 0) {
         const CBMRegisteredType *cand = &it.reg->types[i];
@@ -3359,6 +3377,8 @@ static const CBMRegisteredType *c_field_owner_by_short_name(CLSPContext *ctx, co
         if (qlen <= slen + 1 || q[qlen - slen - 1] != '.' || strcmp(q + qlen - slen, shortn) != 0)
             continue;
         if (members_only && !c_type_has_members(cand))
+            continue;
+        if (cbm_qn_shared_tail(q, type_qn) < best)
             continue;
         *found = true;
         if (c_qn_in_module(q, ctx->module_qn))
@@ -3395,12 +3415,13 @@ static const CBMRegisteredType *c_resolve_field_owner_type(CLSPContext *ctx, con
     const char *dot = strrchr(type_qn, '.');
     const char *shortn = dot ? dot + 1 : type_qn;
     bool found = false;
-    const CBMRegisteredType *owner = c_field_owner_by_short_name(ctx, shortn, true, &found);
+    const CBMRegisteredType *owner =
+        c_field_owner_by_short_name(ctx, type_qn, shortn, true, &found);
     if (found)
         return owner;
     if (rt)
         return rt;
-    return c_field_owner_by_short_name(ctx, shortn, false, &found);
+    return c_field_owner_by_short_name(ctx, type_qn, shortn, false, &found);
 }
 
 // The registered type that DECLARES field_name, reached from type_qn through
@@ -5664,6 +5685,8 @@ static void c_process_function(CLSPContext *ctx, TSNode func_node) {
     const char *saved_func_qn = ctx->enclosing_func_qn;
     TSNode params_node = (TSNode){0};
     TSNode macro_arg = (TSNode){0};
+    const char *owner_qn = NULL;
+    const char *owner_member = NULL;
 
     // Navigate declarator to find name and parameters
     TSNode cur = decl;
@@ -5714,22 +5737,27 @@ static void c_process_function(CLSPContext *ctx, TSNode func_node) {
         if (strcmp(dk, "qualified_identifier") == 0 || strcmp(dk, "scoped_identifier") == 0) {
             func_name = c_node_text(ctx, cur);
             // Check if this is a method (has Class:: prefix)
-            TSNode scope_node = ts_node_child_by_field_name(cur, "scope", 5);
-            if (!ts_node_is_null(scope_node)) {
-                char *scope_text = c_node_text(ctx, scope_node);
-                if (scope_text) {
-                    const char *scope_qn = c_build_qn(ctx, scope_text);
-                    // Try as a type for enclosing class
-                    const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, scope_qn);
-                    if (rt) {
-                        ctx->enclosing_class_qn = scope_qn;
-                    } else if (ctx->module_qn) {
-                        const char *fqn =
-                            cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, scope_qn);
-                        rt = cbm_registry_lookup_type(ctx->registry, fqn);
-                        if (rt)
-                            ctx->enclosing_class_qn = fqn;
-                    }
+            char *path = cbm_cpp_out_of_line_parent_class(ctx->arena, func_node, ctx->source);
+            TSNode last = cur;
+            for (TSNode inner = ts_node_child_by_field_name(last, "name", 4);
+                 !ts_node_is_null(inner) &&
+                 (strcmp(ts_node_type(inner), "qualified_identifier") == 0 ||
+                  strcmp(ts_node_type(inner), "scoped_identifier") == 0);
+                 inner = ts_node_child_by_field_name(last, "name", 4)) {
+                last = inner;
+            }
+            owner_member = c_node_text(ctx, ts_node_is_null(macro_arg)
+                                                ? ts_node_child_by_field_name(last, "name", 4)
+                                                : macro_arg);
+            if (path && owner_member) {
+                const char *base = ctx->current_namespace ? ctx->current_namespace : ctx->module_qn;
+                owner_qn = base ? cbm_arena_sprintf(ctx->arena, "%s.%s", base, path) : path;
+                // Try as a type for enclosing class
+                if (cbm_registry_lookup_type(ctx->registry, owner_qn)) {
+                    ctx->enclosing_class_qn = owner_qn;
+                } else if (cbm_registry_lookup_type(ctx->registry, path)) {
+                    ctx->enclosing_class_qn = path;
+                    owner_qn = path;
                 }
             }
             break;
@@ -5818,6 +5846,9 @@ static void c_process_function(CLSPContext *ctx, TSNode func_node) {
             if (scope) {
                 func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", scope, func_qn);
             }
+        }
+        if (owner_qn && owner_member) {
+            func_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", owner_qn, owner_member);
         }
     }
     ctx->enclosing_func_qn = func_qn;

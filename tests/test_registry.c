@@ -2001,38 +2001,55 @@ TEST(registry_scala_same_file_candidate_outranks_imported_namesake) {
 TEST(call_onto_field_follows_language_and_shape) {
     /* A call the registry resolved onto a Field node. */
     /* Another language: only the spelling connects them. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "command", "Field", "src/probe.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "command", "Field", "src/probe.h", NULL,
+                                         NULL),
               CBM_FIELD_CALL_DROP);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_PYTHON, "sorted", "Field", "src/pool.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_PYTHON, "sorted", "Field", "src/pool.c", NULL,
+                                         NULL),
               CBM_FIELD_CALL_DROP);
     /* A bare C call is never a struct member. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", "Field", "tests/t.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", "Field", "tests/t.c", NULL, NULL),
               CBM_FIELD_CALL_DROP);
     /* A C member call is decided by its object's type, in a .c or a .h. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "cb.close", "Field", "src/cb.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "cb.close", "Field", "src/cb.h", NULL, NULL),
               CBM_FIELD_CALL_BY_OWNER);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "w->svc->app.cancel", "Field", "src/a.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "w->svc->app.cancel", "Field", "src/a.c",
+                                         NULL, NULL),
               CBM_FIELD_CALL_BY_OWNER);
     /* C++ reaches its own members bare, so a bare call keeps its resolution;
      * a member call is typed like C's (`text.size()` is not some struct's
      * `size` member). */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "handler", "Field", "src/a.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "handler", "Field", "src/a.h",
+                                         "p.src.a.Box.run", "p.src.a.Box.handler"),
               CBM_FIELD_CALL_KEEP);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "text.size", "Field", "src/a.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "handler", "Field", "src/a.h",
+                                         "p.src.b.main", "p.src.a.Box.handler"),
+              CBM_FIELD_CALL_DROP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "Box::handler", "Field", "src/a.h",
+                                         "p.src.b.main", "p.src.a.Box.handler"),
+              CBM_FIELD_CALL_KEEP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "std::string", "Field", "src/a.h",
+                                         "p.src.b.main", "p.src.a.Literal.string"),
+              CBM_FIELD_CALL_DROP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "text.size", "Field", "src/a.h",
+                                         "p.src.b.main", "p.src.a.Box.size"),
               CBM_FIELD_CALL_BY_OWNER);
     /* The same language as the Field keeps its resolution too. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go", NULL, NULL),
               CBM_FIELD_CALL_KEEP);
     /* VB.NET writes indexing like a call: `items(0)` on a Field references it
      * (a USAGE, as C#'s `items[0]`), it calls nothing. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "items", "Field", "src/Form1.vb"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "items", "Field", "src/Form1.vb",
+                                         NULL, NULL),
               CBM_FIELD_CALL_AS_USAGE);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Run", "Method", "src/Form1.vb"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Run", "Method", "src/Form1.vb",
+                                         NULL, NULL),
               CBM_FIELD_CALL_KEEP);
     /* Not a Field target: not this rule's business. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "main", "Function", "src/main.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "main", "Function", "src/main.c", NULL,
+                                         NULL),
               CBM_FIELD_CALL_KEEP);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", NULL, "tests/t.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", NULL, "tests/t.c", NULL, NULL),
               CBM_FIELD_CALL_KEEP);
     PASS();
 }

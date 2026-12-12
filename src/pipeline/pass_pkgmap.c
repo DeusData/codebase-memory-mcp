@@ -4115,6 +4115,12 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
     if (header_target) {
         return header_target;
     }
+    if (is_c_family_source(source_rel)) {
+        const cbm_gbuf_node_t *t =
+            resolve_import_strategies(ctx, source_rel, source_file_qn, imp, namespace_map, src_lang,
+                                      false, language, scala_index);
+        return t && t->label && strcmp(t->label, "File") == 0 ? t : NULL;
+    }
 
     /* PHP class imports covered by a composer psr-4 prefix name exactly one
      * file; when it is absent the import stays unresolved (#1186). */

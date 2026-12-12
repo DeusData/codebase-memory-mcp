@@ -4245,7 +4245,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * object's type names. Mirrors the sequential twin (pass_calls.c). */
         if (target_node && source_node->id != target_node->id) {
             cbm_field_call_policy_t field_policy = cbm_call_onto_field_policy(
-                lang, call->callee_name, target_node->label, target_node->file_path);
+                lang, call->callee_name, target_node->label, target_node->file_path,
+                source_node->qualified_name, target_node->qualified_name);
             if (field_policy == CBM_FIELD_CALL_DROP) {
                 continue;
             }

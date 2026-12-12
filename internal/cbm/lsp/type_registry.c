@@ -491,6 +491,24 @@ void cbm_registry_types_by_short_name_chain(const CBMTypeRegistry *head, const c
     out->shadow = head;
 }
 
+size_t cbm_qn_shared_tail(const char *a, const char *b) {
+    if (!a || !b) {
+        return 0;
+    }
+    size_t alen = strlen(a);
+    size_t i = alen;
+    size_t j = strlen(b);
+    while (i > 0 && j > 0 && a[i - 1] == b[j - 1]) {
+        i--;
+        j--;
+    }
+    while (i < alen && ((i > 0 && a[i - 1] != '.') || (j > 0 && b[j - 1] != '.'))) {
+        i++;
+        j++;
+    }
+    return alen - i;
+}
+
 void cbm_registry_all_types_chain(const CBMTypeRegistry *head, CBMTypeShortIter *out) {
     type_short_open_linear(head, out);
     out->chain = true;

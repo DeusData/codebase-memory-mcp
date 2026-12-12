@@ -581,7 +581,8 @@ typedef enum {
 } cbm_field_call_policy_t;
 cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, const char *callee_text,
                                                    const char *target_label,
-                                                   const char *target_file_path);
+                                                   const char *target_file_path,
+                                                   const char *caller_qn, const char *target_qn);
 
 /* True for a C/C++ call spelled through an arrow (`p->open(fd)`). The
  * short-name registry splits a callee on `.` and `::` only, so such a call

@@ -171,6 +171,11 @@ struct cbm_registry {
 static const char *simple_name(const char *qn) {
     const char *dot = strrchr(qn, '.');
     const char *seg = dot ? dot + SKIP_ONE : qn;
+    static const char conversion[] = "operator ";
+    const char *op = strstr(seg, conversion);
+    if (op && (op == seg || (op - seg >= 2 && op[-1] == ':' && op[-2] == ':'))) {
+        return op;
+    }
     /* Find the last "::" and, if it sits after the last '.', use the
      * segment following it. */
     const char *colons = NULL;
@@ -1614,7 +1619,8 @@ bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access,
 
 cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, const char *callee_text,
                                                    const char *target_label,
-                                                   const char *target_file_path) {
+                                                   const char *target_file_path,
+                                                   const char *caller_qn, const char *target_qn) {
     /* The short-name registry holds Field nodes, so a call spelled like some
      * struct member can resolve onto that Field. Three shapes are decided here:
      *   - a caller in another language: nothing but the spelling connects a
@@ -1627,8 +1633,11 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
      *   - a C or C++ member call (`cb.close(ctx)`, `text.size()`): the type of
      *     the object decides which struct's member is called, never the
      *     member name alone. The C LSP publishes owners in both modes.
-     * A bare C++ call keeps its resolution (a method body reaches its own
-     * members without a selector), and so does every other language. */
+     * A bare C++ call keeps its resolution from a method of the member's class
+     * (a method body reaches its own members without a selector), and a
+     * qualified one when its qualifier is that class (`Box::handler(x)`);
+     * `handle(x)` in another class or `std::string(x)` names no member.
+     * Every other language keeps its resolution. */
     if (!target_label || strcmp(target_label, "Field") != 0) {
         return CBM_FIELD_CALL_KEEP;
     }
@@ -1647,7 +1656,40 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
     if (callee_text && (strchr(callee_text, '.') || strstr(callee_text, "->"))) {
         return CBM_FIELD_CALL_BY_OWNER;
     }
-    return caller_lang == CBM_LANG_C ? CBM_FIELD_CALL_DROP : CBM_FIELD_CALL_KEEP;
+    if (caller_lang == CBM_LANG_C) {
+        return CBM_FIELD_CALL_DROP;
+    }
+    const char *name_dot = target_qn ? strrchr(target_qn, '.') : NULL;
+    const char *owner = NULL;
+    size_t owner_len = 0;
+    if (name_dot) {
+        owner = name_dot;
+        while (owner > target_qn && owner[-1] != '.') {
+            owner--;
+        }
+        owner_len = (size_t)(name_dot - owner);
+    }
+    const char *colons = NULL;
+    for (const char *p = callee_text; p && (p = strstr(p, "::")) != NULL; p += 2) {
+        colons = p;
+    }
+    const char *scope = colons ? callee_text : caller_qn;
+    const char *scope_end = colons ? colons : (caller_qn ? caller_qn + strlen(caller_qn) : NULL);
+    for (const char *seg = scope; owner_len > 0 && seg && seg < scope_end;) {
+        const char *sep = seg;
+        while (sep < scope_end && *sep != '.' && *sep != ':') {
+            sep++;
+        }
+        if ((size_t)(sep - seg) == owner_len && strncmp(seg, owner, owner_len) == 0 &&
+            (!colons || sep == scope_end)) {
+            return CBM_FIELD_CALL_KEEP;
+        }
+        seg = sep;
+        while (seg < scope_end && (*seg == '.' || *seg == ':')) {
+            seg++;
+        }
+    }
+    return owner_len > 0 ? CBM_FIELD_CALL_DROP : CBM_FIELD_CALL_KEEP;
 }
 
 bool cbm_c_arrow_member_call(CBMLanguage caller_lang, const char *callee_text) {
@@ -3310,18 +3352,20 @@ static bool type_receiver_blind(const qn_array_t *arr, const char *callee_name, 
 }
 
 /* The same-name candidates without the members -- Field and Method nodes --
- * in `view` (backed by the caller's buffers, at most REG_MAX_CANDIDATES
+ * or, when `members` is false, without the free Function nodes, in `view`
+ * (backed by the caller's buffers, at most REG_MAX_CANDIDATES
  * entries). Every entry of a non-empty bucket has its stored verdict and
  * language (index_under_name), and the view carries them over. */
-static void candidates_without_members(const cbm_registry_t *r, const qn_array_t *arr,
-                                       qn_array_t *view, char **items, uint8_t *is_test,
-                                       uint8_t *lang) {
+static void candidates_without(const cbm_registry_t *r, const qn_array_t *arr, bool members,
+                               qn_array_t *view, char **items, uint8_t *is_test, uint8_t *lang) {
     const uint8_t *flags = qn_test_flags(arr);
     const uint8_t *langs = qn_lang_flags(arr);
     int n = 0;
     for (int i = 0; i < arr->count; i++) {
         const char *label = cbm_registry_label_of(r, arr->items[i]);
-        if (label && (strcmp(label, "Field") == 0 || strcmp(label, "Method") == 0)) {
+        bool member = label && (strcmp(label, "Field") == 0 || strcmp(label, "Method") == 0);
+        bool free_function = label && strcmp(label, "Function") == 0;
+        if (members ? member : free_function) {
             continue;
         }
         items[n] = arr->items[i];
@@ -3478,12 +3522,13 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
     if (arr->count > REG_MAX_CANDIDATES) {
         return empty_result(); /* unresolvably ambiguous — see REG_MAX_CANDIDATES */
     }
-    if (skip_members) {
+    bool member_call = (lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && strchr(callee_name, '.');
+    if (skip_members || member_call) {
         qn_array_t view;
         char *view_items[REG_MAX_CANDIDATES];
         uint8_t view_test[REG_MAX_CANDIDATES];
         uint8_t view_lang[REG_MAX_CANDIDATES];
-        candidates_without_members(r, arr, &view, view_items, view_test, view_lang);
+        candidates_without(r, arr, skip_members, &view, view_items, view_test, view_lang);
         if (view.count == 0) {
             return empty_result();
         }
@@ -5497,6 +5542,13 @@ static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *c
     if (lang == CBM_LANG_VISUALBASIC) {
         res = vb_resolve_folded(r, res, callee_name, module_qn, import_map_keys, import_map_vals,
                                 import_map_count, scope_len, skip_members, lang, caller_test);
+    }
+    const char *chosen_label = res.qualified_name && res.qualified_name[0]
+                                   ? cbm_registry_label_of(r, res.qualified_name)
+                                   : NULL;
+    if ((lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && callee_name &&
+        strchr(callee_name, '.') && chosen_label && strcmp(chosen_label, "Function") == 0) {
+        res = empty_result();
     }
     return res;
 }
