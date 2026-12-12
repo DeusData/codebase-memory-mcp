@@ -33306,6 +33306,373 @@ TEST(registry_receiver_chain_ignores_bare_name_issue1893) {
     PASS();
 }
 
+TEST(registry_receiver_chain_refuses_cpp_scope_missing_from_ancestry) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "move", "proj.common.helper.duckdb.move", "Function", false);
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "std::move", "proj.test.calls", NULL,
+                                                        NULL, 0, CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+
+    cbm_registry_add(reg, "move", "proj.common.other.duckdb.move", "Function", false);
+    r = cbm_registry_resolve_call_lang(reg, "std::move", "proj.test.calls", NULL, NULL, 0,
+                                       CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+
+    cbm_registry_add(reg, "Maximum", "proj.icu.duckdb_icu.NumericLimits.Maximum", "Function",
+                     false);
+    r = cbm_registry_resolve_call_lang(reg, "NumericLimits<uint64_t>::Maximum", "proj.core.math",
+                                       NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_receiver_chain_keeps_cpp_scope_found_in_ancestry) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add_lang_in_module(reg, "move", "proj.common.helper.duckdb.move", "Function",
+                                    CBM_LANG_CPP, strlen("proj.common.helper"), false);
+    cbm_registry_add_lang_in_module(reg, "swap", "proj.util.std.swap", "Function", CBM_LANG_CPP,
+                                    strlen("proj.util"), false);
+    cbm_registry_add_lang_in_module(reg, "printf", "proj.io.printf", "Function", CBM_LANG_CPP,
+                                    strlen("proj.io"), false);
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "duckdb::move", "proj.test.calls",
+                                                        NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.common.helper.duckdb.move");
+    r = cbm_registry_resolve_call_lang(reg, "std::swap", "proj.test.calls", NULL, NULL, 0,
+                                       CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.util.std.swap");
+    r = cbm_registry_resolve_call_lang(reg, "::printf", "proj.test.calls", NULL, NULL, 0,
+                                       CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.io.printf");
+
+    cbm_registry_add_lang_in_module(reg, "WithCapacity",
+                                    "proj.common.vector.duckdb.vector.WithCapacity", "Function",
+                                    CBM_LANG_CPP, strlen("proj.common.vector"), false);
+    cbm_registry_add_lang_in_module(reg, "TryToHugeint",
+                                    "proj.types.DecimalHelper<bignum_t>.TryToHugeint", "Function",
+                                    CBM_LANG_CPP, strlen("proj.types"), false);
+    r = cbm_registry_resolve_call_lang(reg, "vector<LogicalType>::WithCapacity", "proj.test.calls",
+                                       NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.common.vector.duckdb.vector.WithCapacity");
+    r = cbm_registry_resolve_call_lang(reg, "duckdb::DecimalHelper<duckdb::bignum_t>::TryToHugeint",
+                                       "proj.test.calls", NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.types.DecimalHelper<bignum_t>.TryToHugeint");
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_receiver_chain_keeps_cpp_member_chains_and_template_parameters) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "read_virt", "proj.thrift.TVirtualTransport.read_virt", "Function",
+                     false);
+    cbm_registry_add(reg, "Assign", "proj.agg.ArgMinMaxValueAssign.Assign", "Function", false);
+    cbm_registry_add(reg, "move", "proj.common.helper.duckdb.move", "Function", false);
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "this->TTransport::read_virt",
+                                                        "proj.thrift", NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.thrift.TVirtualTransport.read_virt");
+    r = cbm_registry_resolve_call_lang(reg, "VAL_TYPE::Assign", "proj.agg", NULL, NULL, 0,
+                                       CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.agg.ArgMinMaxValueAssign.Assign");
+    r = cbm_registry_resolve_call_lang(reg, "::std::move", "proj.test.calls", NULL, NULL, 0,
+                                       CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_receiver_chain_checks_std_scope_on_every_path) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "swap", "proj.queue.swap", "Function", false);
+    cbm_registry_add(reg, "close_socket", "proj.http.close_socket", "Function", false);
+    cbm_registry_add(reg, "to_string", "proj.catch.Catch.to_string", "Function", false);
+    cbm_registry_add(reg, "to_string", "proj.util.to_string", "Function", false);
+    const char *keys[] = {"catch"};
+    const char *vals[] = {"proj.catch"};
+
+    cbm_resolution_t r =
+        cbm_registry_resolve_call_lang(reg, "std::swap", "proj.queue", NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+    r = cbm_registry_resolve_call_lang(reg, "detail::close_socket", "proj.http", NULL, NULL, 0,
+                                       CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.http.close_socket");
+    r = cbm_registry_resolve_call_lang(reg, "std::to_string", "proj.bench", keys, vals, 1,
+                                       CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_receiver_chain_std_scope_binds_only_matching_specializations) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "min", "proj.common.std.numeric_limits<duckdb::CheckedInteger<T, E>>.min",
+                     "Function", false);
+    cbm_registry_add(reg, "epsilon",
+                     "proj.common.std.numeric_limits<duckdb::CheckedInteger<T, E>>.epsilon",
+                     "Function", false);
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "std::min", "proj.test.calls", NULL,
+                                                        NULL, 0, CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+    r = cbm_registry_resolve_call_lang(reg, "std::numeric_limits<double>::epsilon",
+                                       "proj.test.calls", NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+    r = cbm_registry_resolve_call_lang(reg, "std::numeric_limits<CheckedInteger<T, E>>::epsilon",
+                                       "proj.test.calls", NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name,
+                  "proj.common.std.numeric_limits<duckdb::CheckedInteger<T, E>>.epsilon");
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_receiver_chain_judges_a_scope_only_as_a_namespace_with_a_scoped_candidate) {
+    cbm_registry_t *reg = cbm_registry_new();
+    const struct {
+        const char *name;
+        const char *qn;
+        const char *label;
+        const char *module;
+    } defs[] = {
+        {"Visit", "proj.types.visitor.duckdb.TypeVisitor.Visit", "Method", "proj.types.visitor"},
+        {"Contains", "proj.catalog.deps.LogicalDependencyList.Contains", "Method", "proj.catalog.deps"},
+        {"pad", "proj.other.lib.other.shared.pad", "Function", "proj.other.lib"},
+        {"fill_n", "proj.fmt.format.fill_n", "Function", "proj.fmt.format"},
+        {"binary_format", "proj.ff.fast_float.duckdb_fast_float.binary_format", "Class",
+         "proj.ff.fast_float"},
+        {"smallest", "proj.ff.fast_float.duckdb_fast_float.smallest", "Function", "proj.ff.fast_float"},
+        {"GetEntryIndex", "proj.validity.mask.duckdb.TemplatedValidityMask.GetEntryIndex", "Method",
+         "proj.validity.mask"},
+    };
+    for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        cbm_registry_add_lang_in_module(reg, defs[i].name, defs[i].qn, defs[i].label, CBM_LANG_CPP,
+                                        strlen(defs[i].module), false);
+    }
+    const struct {
+        const char *callee;
+        const char *expected;
+    } calls[] = {
+        {"duckdb::TypeVisitor::Contains", NULL},
+        {"shared::fill_n", "proj.fmt.format.fill_n"},
+        {"binary_format<double>::smallest", "proj.ff.fast_float.duckdb_fast_float.smallest"},
+        {"occupied_mask::GetEntryIndex", "proj.validity.mask.duckdb.TemplatedValidityMask.GetEntryIndex"},
+        {"duckdb::TypeVisitor::Visit", "proj.types.visitor.duckdb.TypeVisitor.Visit"},
+        {"duckdb::TypeVisitor<int>::Visit", "proj.types.visitor.duckdb.TypeVisitor.Visit"},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, calls[i].callee, "proj.app.main", NULL,
+                                                            NULL, 0, CBM_LANG_CPP);
+        if (calls[i].expected) {
+            ASSERT_STR_EQ(r.qualified_name, calls[i].expected);
+        } else {
+            ASSERT_NULL(r.qualified_name);
+        }
+    }
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_cpp_same_file_single_candidate_keeps_a_scope_its_name_lost) {
+    cbm_registry_t *reg = cbm_registry_new();
+    const struct {
+        const char *name;
+        const char *qn;
+        const char *label;
+        const char *module;
+    } defs[] = {
+        {"Known", "proj.gtest.port.testing.internal.Known", "Function", "proj.gtest.port"},
+        {"MatcherBindSecond", "proj.gmock.gmock.testing.MatcherBindSecond", "Function",
+         "proj.gmock.gmock"},
+        {"isfinite", "proj.fmt.chrono.fmt.detail.isfinite", "Function", "proj.fmt.chrono"},
+        {"AssertHeld", "proj.gmock.gmock.testing.MutexBase.AssertHeld", "Method", "proj.gmock.gmock"},
+        {"Kill", "proj.gtest.port.testing.posix.Kill", "Function", "proj.gtest.port"},
+        {"Abort", "proj.gtest.all.testing.DeathTestImpl.Abort", "Method", "proj.gtest.all"},
+    };
+    for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        cbm_registry_add_lang_in_module(reg, defs[i].name, defs[i].qn, defs[i].label, CBM_LANG_CPP,
+                                        strlen(defs[i].module), false);
+    }
+    const struct {
+        const char *callee;
+        const char *module;
+        const char *expected;
+    } calls[] = {
+        {"internal::MatcherBindSecond", "proj.gmock.gmock",
+         "proj.gmock.gmock.testing.MatcherBindSecond"},
+        {"internal::MatcherBindSecond", "proj.app.main", NULL},
+        {"std::isfinite", "proj.fmt.chrono", NULL},
+        {"Other::AssertHeld", "proj.gmock.gmock", NULL},
+        {"posix::Abort", "proj.gtest.all", NULL},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, calls[i].callee, calls[i].module,
+                                                            NULL, NULL, 0, CBM_LANG_CPP);
+        if (calls[i].expected) {
+            ASSERT_STR_EQ(r.qualified_name, calls[i].expected);
+        } else {
+            ASSERT_NULL(r.qualified_name);
+        }
+    }
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_receiver_chain_admits_std_inline_namespaces_and_namespaced_objects) {
+    cbm_registry_t *reg = cbm_registry_new();
+    const struct {
+        const char *name;
+        const char *qn;
+        const char *label;
+        const char *module;
+    } defs[] = {
+        {"fill_fn", "proj.cxx.algo.std.__1.fill_fn", "Function", "proj.cxx.algo"},
+        {"ranges_fn", "proj.cxx.rng.std.ranges.ranges_fn", "Function", "proj.cxx.rng"},
+        {"_Tree", "proj.cxx.tree.std.__1._Tree", "Class", "proj.cxx.tree"},
+        {"tree_fn", "proj.cxx.tree.std.__1._Tree.tree_fn", "Method", "proj.cxx.tree"},
+        {"AssertHeld", "proj.gtest.port.testing.MutexBase.AssertHeld", "Method", "proj.gtest.port"},
+        {"Touch", "proj.gtest.port.testing.sync.Touch", "Function", "proj.gtest.port"},
+        {"flush", "proj.io.writer.duckdb.Writer.flush", "Method", "proj.io.writer"},
+        {"Value", "proj.cxx.value.cxx.Value", "Class", "proj.cxx.value"},
+        {"Create", "proj.cxx.value.cxx.Value.Create", "Method", "proj.cxx.value"},
+        {"ToText", "proj.tools.cpp.LogicalType.ToText", "Method", "proj.tools.cpp"},
+    };
+    for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        cbm_registry_add_lang_in_module(reg, defs[i].name, defs[i].qn, defs[i].label, CBM_LANG_CPP,
+                                        strlen(defs[i].module), false);
+    }
+    const struct {
+        const char *callee;
+        const char *expected;
+    } calls[] = {
+        {"std::fill_fn", "proj.cxx.algo.std.__1.fill_fn"},
+        {"std::__1::fill_fn", "proj.cxx.algo.std.__1.fill_fn"},
+        {"std::ranges_fn", NULL},
+        {"std::tree_fn", NULL},
+        {"sync::g_gmock_mutex.AssertHeld", "proj.gtest.port.testing.MutexBase.AssertHeld"},
+        {"sync::Other::AssertHeld", NULL},
+        {"std::cout.flush", NULL},
+        {"cxx::Value::Create(factory).ToText", NULL},
+        {"cxx::make_value(factory).ToText", NULL},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, calls[i].callee, "proj.app.main",
+                                                            NULL, NULL, 0, CBM_LANG_CPP);
+        if (calls[i].expected) {
+            ASSERT_STR_EQ(r.qualified_name, calls[i].expected);
+        } else {
+            ASSERT_NULL(r.qualified_name);
+        }
+    }
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(pipeline_cpp_std_inline_namespace_and_namespaced_object_calls_keep_their_edges) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_std_inline_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    const char *files[][2] = {
+        {"algo.hpp", "namespace std {\n"
+                     "inline namespace __1 {\n"
+                     "inline int fill_fn(int x) { return x; }\n"
+                     "}\n"
+                     "}\n"},
+        {"port.hpp", "namespace testing {\n"
+                     "class MutexBase {\n"
+                     " public:\n"
+                     "  void AssertHeld() const {}\n"
+                     "};\n"
+                     "namespace sync {\n"
+                     "inline void Touch() {}\n"
+                     "}\n"
+                     "}\n"},
+        {"use.cpp", "#include \"algo.hpp\"\n"
+                    "#include \"port.hpp\"\n"
+                    "int run_fill(int x) { return std::fill_fn(x); }\n"
+                    "namespace testing {\n"
+                    "void Use() { sync::g_gmock_mutex.AssertHeld(); }\n"
+                    "}\n"},
+    };
+    bool written = true;
+    for (size_t i = 0; written && i < sizeof(files) / sizeof(files[0]); i++) {
+        written = th_write_file(TH_PATH(tmp, files[i][0]), files[i][1]) == 0;
+    }
+    NamedEdgeObservation inline_ns = {.run_rc = -1, .edge_count = -1};
+    NamedEdgeObservation object = {.run_rc = -1, .edge_count = -1};
+    if (written) {
+        inline_ns = observe_named_edge(tmp, "std-inline.db", "CALLS", "run_fill", "fill_fn");
+        object = observe_named_edge(tmp, "ns-object.db", "CALLS", "Use", "AssertHeld");
+    }
+    th_rmtree(tmp);
+    ASSERT_TRUE(written);
+    ASSERT_EQ(inline_ns.run_rc, 0);
+    ASSERT_EQ(inline_ns.edge_count, 1);
+    ASSERT_EQ(object.run_rc, 0);
+    ASSERT_EQ(object.edge_count, 1);
+    PASS();
+}
+
+TEST(pipeline_cpp_macro_hidden_namespace_call_keeps_its_edge) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_macro_ns_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    const char *files[][2] = {
+        {"core.h", "#define FMT_BEGIN_SHARED namespace shared {\n"
+                   "#define FMT_END_SHARED }\n"},
+        {"format.cpp", "#include \"core.h\"\n"
+                       "FMT_BEGIN_SHARED\n"
+                       "int fill_n(int count) { return count; }\n"
+                       "FMT_END_SHARED\n"},
+        {"write.cpp", "#include \"core.h\"\n"
+                      "int write_padded(int count) { return shared::fill_n(count); }\n"},
+        {"other.cpp", "namespace other {\n"
+                      "namespace shared {\n"
+                      "int pad(int x) { return x; }\n"
+                      "}\n"
+                      "}\n"},
+    };
+    bool written = true;
+    for (size_t i = 0; written && i < sizeof(files) / sizeof(files[0]); i++) {
+        written = th_write_file(TH_PATH(tmp, files[i][0]), files[i][1]) == 0;
+    }
+    NamedEdgeObservation seen = {.run_rc = -1, .edge_count = -1};
+    if (written) {
+        seen = observe_named_edge(tmp, "macro-ns.db", "CALLS", "write_padded", "fill_n");
+    }
+    th_rmtree(tmp);
+    ASSERT_TRUE(written);
+    ASSERT_EQ(seen.run_rc, 0);
+    ASSERT_EQ(seen.edge_count, 1);
+    PASS();
+}
+
+TEST(registry_receiver_chain_keeps_keyword_scope_roots_outside_c_family) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "helper", "proj.util.helper", "Function", false);
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "self::helper", "proj.app", NULL, NULL,
+                                                        0, CBM_LANG_RUST);
+    ASSERT_STR_EQ(r.qualified_name, "proj.util.helper");
+    r = cbm_registry_resolve_call_lang(reg, "parent::helper", "proj.app", NULL, NULL, 0,
+                                       CBM_LANG_PHP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.util.helper");
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
 TEST(registry_fuzzy_confidence_single) {
     cbm_registry_t *reg = cbm_registry_new();
     cbm_registry_add(reg, "Handler", "proj.svc.Handler", "Function", false);
@@ -41647,6 +42014,17 @@ SUITE(pipeline_c) {
     RUN_TEST(registry_receiver_chain_keyword_list_gated_to_csharp_issue2121);
     RUN_TEST(registry_receiver_chain_csharp_dynamic_variable_still_binds_issue2121);
     RUN_TEST(registry_receiver_chain_ignores_bare_name_issue1893);
+    RUN_TEST(registry_receiver_chain_refuses_cpp_scope_missing_from_ancestry);
+    RUN_TEST(registry_receiver_chain_keeps_cpp_scope_found_in_ancestry);
+    RUN_TEST(registry_receiver_chain_keeps_keyword_scope_roots_outside_c_family);
+    RUN_TEST(registry_receiver_chain_judges_a_scope_only_as_a_namespace_with_a_scoped_candidate);
+    RUN_TEST(pipeline_cpp_macro_hidden_namespace_call_keeps_its_edge);
+    RUN_TEST(registry_receiver_chain_admits_std_inline_namespaces_and_namespaced_objects);
+    RUN_TEST(registry_cpp_same_file_single_candidate_keeps_a_scope_its_name_lost);
+    RUN_TEST(pipeline_cpp_std_inline_namespace_and_namespaced_object_calls_keep_their_edges);
+    RUN_TEST(registry_receiver_chain_keeps_cpp_member_chains_and_template_parameters);
+    RUN_TEST(registry_receiver_chain_checks_std_scope_on_every_path);
+    RUN_TEST(registry_receiver_chain_std_scope_binds_only_matching_specializations);
     RUN_TEST(registry_fuzzy_confidence_single);
     RUN_TEST(registry_fuzzy_confidence_distance);
     RUN_TEST(registry_negative_import_rejects);

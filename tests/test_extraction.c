@@ -348,6 +348,24 @@ TEST(extract_cpp_inc_linkage_and_callback) {
     PASS();
 }
 
+TEST(extract_cpp_namespace_alias_call_is_named_by_its_target) {
+    CBMFileResult *r = extract("namespace outer { namespace inner { int deep(int x); } }\n"
+                               "namespace al = outer::inner;\n"
+                               "namespace chained = al;\n"
+                               "int aliased() { return al::deep(1); }\n"
+                               "int through_chain() { return chained::deep(2); }\n"
+                               "int scoped() { namespace local = outer; return local::inner::deep(3); }\n"
+                               "int after_scope() { return local::inner::deep(4); }\n"
+                               "int other() { return elsewhere::deep(5); }\n",
+                               CBM_LANG_CPP, "proj", "src/alias.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_calls_named(r, "outer::inner::deep"), 3);
+    ASSERT_EQ(count_calls_named(r, "local::inner::deep"), 1);
+    ASSERT_EQ(count_calls_named(r, "elsewhere::deep"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(extract_cpp_macros_issue375) {
     CBMFileResult *r = extract("#define MAX(a, b) ((a) > (b) ? (a) : (b))\n"
                                "#define PI 3.14159\n"
@@ -19575,6 +19593,7 @@ SUITE(extraction) {
     RUN_TEST(extract_c_macro_hidden_call_survives_preprocessed_pass_issue2010);
     RUN_TEST(extract_c_macros_issue375);
     RUN_TEST(extract_cpp_inc_linkage_and_callback);
+    RUN_TEST(extract_cpp_namespace_alias_call_is_named_by_its_target);
     RUN_TEST(extract_cpp_macros_issue375);
     RUN_TEST(extract_cpp_functionlike_macro_type_arg_no_false_parse_partial_issue1071);
     RUN_TEST(extract_cpp_real_in_body_error_still_flagged_issue1071);

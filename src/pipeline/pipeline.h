@@ -623,6 +623,8 @@ bool cbm_call_never_names_data(CBMLanguage lang);
 
 /* Get the label of a qualified name, or NULL if not found. */
 const char *cbm_registry_label_of(const cbm_registry_t *r, const char *qn);
+bool cbm_registry_scope_judgeable(const cbm_registry_t *r, const char *scope, size_t len,
+                                  const char *candidate_qn);
 
 /* A read, a write or a plain value reference never denotes a call: when `qn`
  * is a Method whose class body also declares a same-named field (the extractor

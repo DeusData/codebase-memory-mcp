@@ -1155,11 +1155,9 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         /* Create nodes for each definition. A Python file's module QN bounds
          * the registry's function-local detection to this file. */
         const char *file_doc = result->module_doc; /* goes with the first def */
-        size_t py_prefix_len = lang == CBM_LANG_PYTHON
-                                   ? cbm_pipeline_fqn_symbol_prefix_len(ctx->project_name, rel)
-                                   : 0;
+        size_t symbol_prefix_len = cbm_pipeline_fqn_symbol_prefix_len(ctx->project_name, rel);
         for (int d = 0; d < result->defs.count; d++) {
-            process_def(ctx, &result->defs.items[d], rel, file_doc, lang, py_prefix_len,
+            process_def(ctx, &result->defs.items[d], rel, file_doc, lang, symbol_prefix_len,
                         !local_cache);
             file_doc = NULL;
             total_defs++;

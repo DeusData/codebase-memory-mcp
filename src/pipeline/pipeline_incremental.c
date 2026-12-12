@@ -1447,9 +1447,7 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
         }
     }
     /* Same per-file bound as the full index (pass_definitions.c). */
-    size_t prefix_len = lang == CBM_LANG_PYTHON
-                            ? cbm_pipeline_fqn_symbol_prefix_len(seed->project, node->file_path)
-                            : 0;
+    size_t prefix_len = cbm_pipeline_fqn_symbol_prefix_len(seed->project, node->file_path);
     /* The full index's verdict (pass_definitions.c): the extractor's (stored
      * as is_test) OR its file rule on the node's file and the language the
      * full index extracted it with OR the test-double path rule. */

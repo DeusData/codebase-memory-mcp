@@ -5159,9 +5159,39 @@ static TSNode js_receiver_root(TSNode obj) {
     return obj;
 }
 
+const char *cbm_ns_alias_expand(const WalkState *state, CBMArena *arena, const char *name,
+                                uint32_t at) {
+    for (int i = state->ns_alias_count - 1; name && i >= 0; i--) {
+        size_t n = strlen(state->ns_alias_names[i]);
+        if (at < state->ns_alias_scope_end[i] && strncmp(name, state->ns_alias_names[i], n) == 0 &&
+            (name[n] == '\0' || (name[n] == ':' && name[n + 1] == ':'))) {
+            return cbm_arena_sprintf(arena, "%s%s", state->ns_alias_targets[i], name + n);
+        }
+    }
+    return name;
+}
+
 CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                      WalkState *state) {
     CBMInvocationDescriptor invocation = {0};
+    if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
+        state->ns_alias_count < CBM_NS_ALIAS_MAX &&
+        strcmp(ts_node_type(node), "namespace_alias_definition") == 0 &&
+        ts_node_named_child_count(node) >= 2) {
+        char *alias = cbm_node_text(ctx->arena, ts_node_named_child(node, 0), ctx->source);
+        char *target = cbm_node_text(ctx->arena,
+                                     ts_node_named_child(node, ts_node_named_child_count(node) - 1),
+                                     ctx->source);
+        if (alias && alias[0] && target && target[0]) {
+            TSNode scope = ts_node_parent(node);
+            state->ns_alias_names[state->ns_alias_count] = alias;
+            state->ns_alias_targets[state->ns_alias_count] =
+                cbm_ns_alias_expand(state, ctx->arena, target, ts_node_start_byte(node));
+            state->ns_alias_scope_end[state->ns_alias_count] =
+                ts_node_is_null(scope) ? UINT32_MAX : ts_node_end_byte(scope);
+            state->ns_alias_count++;
+        }
+    }
     bool callable_reference = is_callable_reference_value(ctx->language, node);
     if (callable_reference) {
         invocation = describe_callable_reference(ctx, node);
@@ -5175,6 +5205,8 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
         if (primary_callee_name_is_allowed(ctx, &callee)) {
             CBMCall call = {0};
             call.callee_name = callee.name;
+            call.callee_name =
+                cbm_ns_alias_expand(state, ctx->arena, call.callee_name, ts_node_start_byte(node));
             call.enclosing_func_qn = state->enclosing_func_qn;
             call.loop_depth = state->loop_depth;     // enclosing loop nesting at this call
             call.branch_depth = state->branch_depth; // enclosing branch nesting at this call
