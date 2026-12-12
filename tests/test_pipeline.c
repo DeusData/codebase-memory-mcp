@@ -15396,6 +15396,81 @@ TEST(pipeline_rust_workspace_relative_import_stays_in_crate_parallel) {
     return rust_workspace_relative_import_case(52);
 }
 
+/* Keep a same-named Cursor in the consumer crate so bare method names cannot
+ * substitute for resolving the field type through the sibling crate's glob. */
+static int rust_workspace_typed_field_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_field_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/consumer\", \"crates/some-abi\"]\n");
+    write_temp_file(tmp, "crates/some-abi/Cargo.toml",
+                    "[package]\nname = \"some-abi\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/some-abi/src/lib.rs", "pub mod cursor;\n");
+    static const char cursor_file[] = "crates/some-abi/src/cursor.rs";
+    static const char decoy_file[] = "crates/consumer/src/decoy.rs";
+    static const char cursor_src[] = "pub struct Cursor;\n"
+                                     "impl Cursor {\n"
+                                     "    pub fn begin(&mut self) {}\n"
+                                     "    pub fn finish(&mut self) {}\n"
+                                     "    pub fn active(&self) -> bool { true }\n"
+                                     "}\n";
+    write_temp_file(tmp, cursor_file, cursor_src);
+    write_temp_file(tmp, decoy_file, cursor_src);
+    write_temp_file(tmp, "crates/consumer/Cargo.toml",
+                    "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n"
+                    "\n[dependencies]\nsome-abi = { path = \"../some-abi\" }\n");
+    write_temp_file(tmp, "crates/consumer/src/lib.rs",
+                    "pub mod decoy;\n"
+                    "use some_abi::cursor::*;\n"
+                    "\n"
+                    "pub struct Consumer {\n"
+                    "    cursor: Cursor,\n"
+                    "}\n"
+                    "\n"
+                    "pub fn drive(mut consumer: Consumer) -> bool {\n"
+                    "    consumer.cursor.begin();\n"
+                    "    consumer.cursor.finish();\n"
+                    "    consumer.cursor.active()\n"
+                    "}\n");
+
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_field.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char *const methods[] = {"begin", "finish", "active"};
+    enum { METHOD_COUNT = sizeof(methods) / sizeof(methods[0]) };
+    int exact[METHOD_COUNT];
+    int decoy[METHOD_COUNT];
+    bool typed[METHOD_COUNT];
+    for (int i = 0; i < METHOD_COUNT; i++) {
+        exact[i] = named_edge_to_file_count(s, project, "CALLS", "drive", methods[i], cursor_file);
+        decoy[i] = named_edge_to_file_count(s, project, "CALLS", "drive", methods[i], decoy_file);
+        typed[i] =
+            cross_file_call_has_strategy(s, project, "drive", methods[i], "lsp_method_dispatch");
+    }
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    for (int i = 0; i < METHOD_COUNT; i++) {
+        ASSERT_EQ(exact[i], 1);
+        ASSERT_EQ(decoy[i], 0);
+        ASSERT_TRUE(typed[i]);
+    }
+    PASS();
+}
+
+TEST(pipeline_rust_workspace_typed_field_calls) {
+    return rust_workspace_typed_field_case(0);
+}
+
+TEST(pipeline_rust_workspace_typed_field_calls_parallel) {
+    return rust_workspace_typed_field_case(52);
+}
+
 static int count_nodes_named(cbm_store_t *s, const char *project, const char *name);
 
 /* Fixture for the #1942 bare-reference-vs-Field probes: a Go struct field
@@ -41325,6 +41400,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_std_receiver_never_binds_project_method_parallel);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate);
     RUN_TEST(pipeline_rust_workspace_relative_import_stays_in_crate_parallel);
+    RUN_TEST(pipeline_rust_workspace_typed_field_calls);
+    RUN_TEST(pipeline_rust_workspace_typed_field_calls_parallel);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field_parallel);
     RUN_TEST(pipeline_c_bare_ref_never_binds_field);

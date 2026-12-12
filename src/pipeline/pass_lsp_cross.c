@@ -395,6 +395,7 @@ static bool pxc_base_strategy_is_weak(const char *strategy) {
  * path) keeps every base at its raw spelling. */
 typedef struct {
     const cbm_registry_t *reg;
+    const cbm_pipeline_ctx_t *pipeline;
     const char **imp_keys;
     const char **imp_vals;
     int imp_count;
@@ -2397,6 +2398,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
          * pipeline context (the surface-probe path passes NULL and keeps the
          * raw spelling). */
         pxc_base_scope_t bs = {.imports = &fr->imports,
+                               .pipeline = ctx,
                                .project_name = project_name,
                                .rel = files[fi].rel_path,
                                .lang = files[fi].language,
@@ -3885,6 +3887,8 @@ static const pxc_engine_t pxc_engines[] = {
      .registry_lazy = true,
      .run_with_registry = pxc_rust_run_registry,
      .run_one = pxc_rust_run_defs,
+     .field_source = PXC_FIELDS_DEFS,
+     .field_owner_label = "Struct",
      .unfiltered_defs = true},
 };
 
@@ -3991,6 +3995,68 @@ static bool pxc_engine_folds(const pxc_engine_t *e, CBMLanguage lang) {
     return listed;
 }
 
+static const char *pxc_rust_field_type(CBMArena *arena, const pxc_base_scope_t *scope,
+                                       const char *module_qn, const char *type) {
+    if (!scope->pipeline || strcspn(type, "<&*[() \t\r\n") != strlen(type)) {
+        return type;
+    }
+    const cbm_pipeline_ctx_t *ctx = scope->pipeline;
+    if (strstr(type, "::")) {
+        const cbm_gbuf_node_t *node = cbm_pipeline_resolve_rust_type_import(ctx, scope->rel, type);
+        return node ? node->qualified_name : type;
+    }
+    if (!scope->imports || scope->imports->count == 0) {
+        return type;
+    }
+    const char *named_path = NULL;
+    for (int i = 0; i < scope->imports->count; i++) {
+        const CBMImport *imp = &scope->imports->items[i];
+        if (imp->local_name && imp->module_path && strcmp(imp->local_name, type) == 0) {
+            if (named_path && strcmp(named_path, imp->module_path) != 0) {
+                return type;
+            }
+            named_path = imp->module_path;
+        }
+    }
+    if (named_path) {
+        const cbm_gbuf_node_t *node =
+            cbm_pipeline_resolve_rust_type_import(ctx, scope->rel, named_path);
+        return node ? node->qualified_name : type;
+    }
+
+    /* A local declaration takes precedence over names brought in by globs. */
+    const char *local = cbm_arena_sprintf(arena, "%s.%s", module_qn, type);
+    if (local && pxc_type_node(cbm_gbuf_find_by_qn(ctx->gbuf, local))) {
+        return type;
+    }
+    const char *found = NULL;
+    for (int i = 0; i < scope->imports->count; i++) {
+        const char *path = scope->imports->items[i].module_path;
+        const size_t length = path ? strlen(path) : 0;
+        const size_t suffix = sizeof("::*") - 1;
+        char item_path[CBM_SZ_1K];
+        if (length <= suffix || length >= sizeof(item_path) ||
+            strcmp(path + length - suffix, "::*") != 0) {
+            continue;
+        }
+        int written =
+            snprintf(item_path, sizeof(item_path), "%.*s%s", (int)(length - 1), path, type);
+        if (written < 0 || (size_t)written >= sizeof(item_path)) {
+            continue;
+        }
+        const cbm_gbuf_node_t *node =
+            cbm_pipeline_resolve_rust_type_import(ctx, scope->rel, item_path);
+        if (!node) {
+            continue;
+        }
+        if (found && strcmp(found, node->qualified_name) != 0) {
+            return type;
+        }
+        found = node->qualified_name;
+    }
+    return found ? found : type;
+}
+
 /* The fields of one file, whose owner is one of the file's owner definitions,
  * in source order; their count. */
 static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_engine_t *e,
@@ -4005,7 +4071,14 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
                 !cbm_ht_get(owners, fd->parent_class)) {
                 continue;
             }
-            items[n++] = (pxc_field_item_t){fd->parent_class, fd->name, fd->return_type, 0};
+            const char *type = fd->return_type;
+            if (bs && bs->lang == CBM_LANG_RUST) {
+                if (strchr(type, '|')) {
+                    continue;
+                }
+                type = pxc_rust_field_type(arena, bs, module_qn, type);
+            }
+            items[n++] = (pxc_field_item_t){fd->parent_class, fd->name, type, 0};
         }
         return n;
     }
