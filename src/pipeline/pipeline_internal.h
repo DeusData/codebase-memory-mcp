@@ -1920,8 +1920,26 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      import_scope (site_bind.c). An index built before holds the name
  *      chain's edges for those calls and usages of locals as references, so
  *      it rebuilds once on upgrade.
+ *  25: Scala: a file's calls are bound by Scala's scope rules from per-file
+ *      scope facts (extract_scope.c, scope_closure.c, site_bind.c); a proven
+ *      answer draws the CALLS edge with strategy import_scope, and a Scala
+ *      file's surface row stores its scope facts (lsp_surface.c). An index
+ *      built before holds the name chain's edges for those calls and no
+ *      facts in its rows, so it rebuilds once on upgrade.
+ *  26: Catch2 test macros are test Functions of C++ files (catch2 test
+ *      preset): a TEST_CASE, SCENARIO or TEMPLATE_TEST_CASE body is a
+ *      Function named after the macro and its first string argument, a
+ *      TEST_CASE_METHOD body after its second, the calls inside a body are
+ *      CALLS from that Function, and one unreadable TEST_CASE no longer
+ *      declines the file's other tests (extract_defs.c, extract_unified.c,
+ *      c_lsp.c, test_conventions.c). An index built before holds none of
+ *      these Functions or their CALLS for its unchanged C++ test files, so it
+ *      rebuilds once on upgrade. (The merges of 2026-12-10/11 that changed
+ *      extraction or resolution without an entry of their own, #3295, #3282,
+ *      #3189, #3196, #3257, #3274, #3192 and #3012, landed before version 25,
+ *      whose rebuild already covers them.)
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 24 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 26 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
