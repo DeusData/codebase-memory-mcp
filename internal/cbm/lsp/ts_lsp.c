@@ -1747,6 +1747,13 @@ static const CBMType *lookup_member_type_at(TSLSPContext *ctx, const CBMType *re
                 }
             }
         }
+        /* Not in the type's own lists (a type registered from another file carries
+         * no method list, and bases are not walked here): look the member up on the
+         * generic by name, as for a plain named type, unsubstituted. */
+        if (base->data.template_type.template_name)
+            return lookup_member_type_at(
+                ctx, cbm_type_named(ctx->arena, base->data.template_type.template_name), name,
+                depth + 1, state);
         return cbm_type_unknown();
     }
 
@@ -1977,6 +1984,12 @@ static const CBMRegisteredFunc *lookup_method_at(TSLSPContext *ctx, const CBMTyp
                 }
             }
         }
+        /* As for a named type: by receiver, then the bases (a type registered from
+         * another file carries no method list). */
+        if (base->data.template_type.template_name)
+            return lookup_method_at(
+                ctx, cbm_type_named(ctx->arena, base->data.template_type.template_name),
+                method_name, depth + 1, state);
     }
 
     if (base->kind == CBM_TYPE_UNION || base->kind == CBM_TYPE_INTERSECTION) {
@@ -2620,7 +2633,16 @@ static const CBMType *resolve_type_with_imports(TSLSPContext *ctx, const CBMType
             new_args[i] = resolve_type_with_imports(ctx, t->data.template_type.template_args[i]);
         }
         new_args[ac] = NULL;
-        return cbm_type_template(ctx->arena, t->data.template_type.template_name, new_args, ac);
+        /* The generic itself may be imported too: `Internals<string>` with
+         * `import { Internals } from './a'` names a.Internals, not this module's. */
+        const char *tname = t->data.template_type.template_name;
+        if (tname) {
+            const CBMType *named =
+                resolve_type_with_imports(ctx, cbm_type_named(ctx->arena, tname));
+            if (named && named->kind == CBM_TYPE_NAMED && named->data.named.qualified_name)
+                tname = named->data.named.qualified_name;
+        }
+        return cbm_type_template(ctx->arena, tname, new_args, ac);
     }
     if (t->kind == CBM_TYPE_UNION || t->kind == CBM_TYPE_INTERSECTION) {
         if (!t->data.union_type.members || t->data.union_type.count == 0)
