@@ -6740,8 +6740,10 @@ SUITE(daemon_ipc) {
     RUN_TEST(daemon_ipc_lifetime_reservation_survives_saturated_second_listen);
     RUN_TEST(daemon_ipc_listener_touch_detects_lost_runtime_files);
     RUN_TEST(daemon_ipc_listener_touch_refreshes_published_socket);
+#ifndef _WIN32
     RUN_TEST(daemon_ipc_posix_socket_refresh_recovers_from_crash);
     RUN_TEST(daemon_ipc_posix_socket_refresh_survives_failed_marker_write);
+#endif
     RUN_TEST(daemon_ipc_lifetime_reservation_transfers_without_unlock_window);
     RUN_TEST(daemon_ipc_local_frame_roundtrip);
     RUN_TEST(daemon_ipc_bounded_receive_rejects_oversize_before_payload);
