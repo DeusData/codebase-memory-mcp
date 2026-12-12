@@ -281,6 +281,33 @@ TEST(clsp_class_template_out_of_line_method_resolves_its_members) {
     PASS();
 }
 
+TEST(clsp_scoped_nested_type_resolves_its_own_class) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "namespace m {\n"
+                                   "class Table {\n"
+                                   "public:\n"
+                                   "    class ExecInput {\n"
+                                   "    public:\n"
+                                   "        int GetCount() const { return 1; }\n"
+                                   "    };\n"
+                                   "};\n"
+                                   "class Scalar {\n"
+                                   "public:\n"
+                                   "    class ExecInput {\n"
+                                   "    public:\n"
+                                   "        int GetCount() const { return 2; }\n"
+                                   "    };\n"
+                                   "};\n"
+                                   "}\n"
+                                   "using namespace m;\n"
+                                   "int count_scalar_rows(Scalar::ExecInput &input) { return input.GetCount(); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(find_resolved(r, "count_scalar_rows", "Scalar.ExecInput.GetCount"), 0);
+    ASSERT_EQ(find_resolved(r, "count_scalar_rows", "Table.ExecInput.GetCount"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(clsp_qualified_out_of_line_definitions_join_their_def_qn) {
     CBMFileResult *r = extract_cpp("\n"
                                    "int helper(int x) { return x; }\n"
@@ -17287,6 +17314,7 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_implicit_this);
     RUN_TEST(clsp_class_template_out_of_line_method_resolves_its_members);
     RUN_TEST(clsp_qualified_out_of_line_definitions_join_their_def_qn);
+    RUN_TEST(clsp_scoped_nested_type_resolves_its_own_class);
     RUN_TEST(clsp_explicit_this);
     RUN_TEST(clsp_type_alias);
     RUN_TEST(clsp_typedef);

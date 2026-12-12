@@ -3184,12 +3184,16 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
      * a namespace-scoped factory used outside that namespace). Resolve by the
      * SHORT name (last segment) against the registry and retry with the full QN.
      * Reached only after the direct/module/alias/base lookups all miss; prefers
-     * an in-module match. Mirrors the C# short-name type fallback. */
+     * the candidate sharing the most trailing segments with the written name
+     * (Scalar.ExecInput, not Table.ExecInput), then an in-module match. Mirrors
+     * the C# short-name type fallback. */
     if (depth == 0 && ctx->registry) {
         const char *dot = strrchr(type_qn, '.');
         const char *shortn = dot ? dot + 1 : type_qn;
         size_t slen = strlen(shortn);
         const char *best_qn = NULL;
+        size_t best_shared = 0;
+        bool best_in_module = false;
         CBMTypeShortIter it;
         cbm_registry_types_by_short_name_chain(ctx->registry, shortn, &it);
         int i;
@@ -3206,10 +3210,15 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
             if (strcmp(q, type_qn) == 0) {
                 continue; // already tried as-is above
             }
-            best_qn = q;
-            if (ctx->module_qn && strncmp(q, ctx->module_qn, strlen(ctx->module_qn)) == 0) {
-                break; // prefer a match in the current module
+            size_t shared = cbm_qn_shared_tail(q, type_qn);
+            bool in_module =
+                ctx->module_qn && strncmp(q, ctx->module_qn, strlen(ctx->module_qn)) == 0;
+            if (shared < best_shared || (shared == best_shared && best_in_module)) {
+                continue;
             }
+            best_qn = q;
+            best_shared = shared;
+            best_in_module = in_module;
         }
         if (best_qn) {
             f = c_lookup_member_depth(ctx, best_qn, member_name, depth + 1);
@@ -3341,16 +3350,25 @@ static bool c_type_has_members(const CBMRegisteredType *t) {
 
 // One short-name scan of c_resolve_field_owner_type. *found says whether the
 // scan decided anything, including "ambiguous" (NULL with *found set).
-static const CBMRegisteredType *c_field_owner_by_short_name(CLSPContext *ctx, const char *shortn,
-                                                            bool members_only, bool *found) {
+static const CBMRegisteredType *c_field_owner_by_short_name(CLSPContext *ctx, const char *type_qn,
+                                                            const char *shortn, bool members_only,
+                                                            bool *found) {
     size_t slen = strlen(shortn);
     const CBMRegisteredType *included = NULL;
     const CBMRegisteredType *only = NULL;
     bool included_ambiguous = false;
     bool only_ambiguous = false;
+    size_t best = 0;
     CBMTypeShortIter it;
     cbm_registry_types_by_short_name_chain(ctx->registry, shortn, &it);
     int i;
+    while ((i = cbm_type_short_iter_next(&it)) >= 0) {
+        const CBMRegisteredType *cand = &it.reg->types[i];
+        size_t shared = cbm_qn_shared_tail(cand->qualified_name, type_qn);
+        if ((!members_only || c_type_has_members(cand)) && shared > best)
+            best = shared;
+    }
+    cbm_registry_types_by_short_name_chain(ctx->registry, shortn, &it);
     *found = false;
     while ((i = cbm_type_short_iter_next(&it)) >= 0) {
         const CBMRegisteredType *cand = &it.reg->types[i];
@@ -3359,6 +3377,8 @@ static const CBMRegisteredType *c_field_owner_by_short_name(CLSPContext *ctx, co
         if (qlen <= slen + 1 || q[qlen - slen - 1] != '.' || strcmp(q + qlen - slen, shortn) != 0)
             continue;
         if (members_only && !c_type_has_members(cand))
+            continue;
+        if (cbm_qn_shared_tail(q, type_qn) < best)
             continue;
         *found = true;
         if (c_qn_in_module(q, ctx->module_qn))
@@ -3395,12 +3415,13 @@ static const CBMRegisteredType *c_resolve_field_owner_type(CLSPContext *ctx, con
     const char *dot = strrchr(type_qn, '.');
     const char *shortn = dot ? dot + 1 : type_qn;
     bool found = false;
-    const CBMRegisteredType *owner = c_field_owner_by_short_name(ctx, shortn, true, &found);
+    const CBMRegisteredType *owner =
+        c_field_owner_by_short_name(ctx, type_qn, shortn, true, &found);
     if (found)
         return owner;
     if (rt)
         return rt;
-    return c_field_owner_by_short_name(ctx, shortn, false, &found);
+    return c_field_owner_by_short_name(ctx, type_qn, shortn, false, &found);
 }
 
 // The registered type that DECLARES field_name, reached from type_qn through
