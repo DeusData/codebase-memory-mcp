@@ -5025,6 +5025,7 @@ TEST(fsharp_type_members) {
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT(has_def(r, "Method", "UseIt"));
+    ASSERT_FALSE(has_def(r, "Function", "UseIt"));
     ASSERT(has_def(r, "Method", "Describe"));
     ASSERT(has_def(r, "Method", "Twice"));
     ASSERT_EQ(count_defs_with_label(r, "Method"), 4); /* UseIt, Describe, ToString, Twice */
@@ -5033,6 +5034,28 @@ TEST(fsharp_type_members) {
     ASSERT_NOT_NULL(c);
     ASSERT_NOT_NULL(c->enclosing_func_qn);
     ASSERT(strstr(c->enclosing_func_qn, "Ext.UseIt") != NULL);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The member walk's stack grows: a type with more members than its first
+ * size (and more than the old fixed 256) keeps every one of them. */
+TEST(fsharp_type_many_members) {
+    enum { MEMBERS = 400 };
+    size_t cap = (size_t)MEMBERS * 48 + 64;
+    char *src = malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t used = (size_t)snprintf(src, cap, "module Big\ntype T() =\n");
+    for (int i = 0; i < MEMBERS; i++) {
+        used += (size_t)snprintf(src + used, cap - used, "    member this.M%d() = %d\n", i, i);
+    }
+    CBMFileResult *r = extract(src, CBM_LANG_FSHARP, "t", "Big.fs");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Method"), MEMBERS);
+    ASSERT(has_def(r, "Method", "M0"));
+    ASSERT(has_def(r, "Method", "M399"));
     cbm_free_result(r);
     PASS();
 }
@@ -19768,6 +19791,7 @@ SUITE(extraction) {
     /* v0.5 expansion */
     RUN_TEST(fsharp_function);
     RUN_TEST(fsharp_type_members);
+    RUN_TEST(fsharp_type_many_members);
     RUN_TEST(julia_function);
     RUN_TEST(elm_function);
     RUN_TEST(nix_function);

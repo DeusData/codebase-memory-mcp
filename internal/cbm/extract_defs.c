@@ -11633,14 +11633,37 @@ static void extract_csharp_extension_members(CBMExtractCtx *ctx, TSNode ext_node
  * `with ... end` on records and unions, interface implementations), none of which
  * find_class_body knows, so every member was dropped. Walk the type's subtree for
  * member_defn nodes; a nested type_definition or a member's own body is not entered. */
-#define FSHARP_MEMBER_STACK 256
+#define FSHARP_MEMBER_STACK 64 /* the stack's first size; it grows */
+
+/* Push onto the member walk's stack, growing it in the arena: a large type
+ * must not lose the members past a fixed depth. */
+static bool fsharp_member_push(CBMArena *a, TSNode **stack, int *top, int *cap, TSNode n) {
+    if (*top == *cap) {
+        int nc = *cap ? *cap * 2 : FSHARP_MEMBER_STACK;
+        TSNode *g = (TSNode *)cbm_arena_alloc(a, (size_t)nc * sizeof(*g));
+        if (!g) {
+            return false;
+        }
+        for (int i = 0; i < *top; i++) {
+            g[i] = (*stack)[i];
+        }
+        *stack = g;
+        *cap = nc;
+    }
+    (*stack)[(*top)++] = n;
+    return true;
+}
+
 static void extract_fsharp_members(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
                                    const CBMLangSpec *spec) {
-    TSNode stack[FSHARP_MEMBER_STACK];
+    TSNode *stack = NULL;
     int top = 0;
+    int cap = 0;
     uint32_t n = ts_node_named_child_count(class_node);
-    for (uint32_t i = n; i-- > 0 && top < FSHARP_MEMBER_STACK;) {
-        stack[top++] = ts_node_named_child(class_node, i);
+    for (uint32_t i = n; i-- > 0;) {
+        if (!fsharp_member_push(ctx->arena, &stack, &top, &cap, ts_node_named_child(class_node, i))) {
+            return;
+        }
     }
     while (top > 0) {
         TSNode cur = stack[--top];
@@ -11656,8 +11679,10 @@ static void extract_fsharp_members(CBMExtractCtx *ctx, TSNode class_node, const 
             continue;
         }
         uint32_t c = ts_node_named_child_count(cur);
-        for (uint32_t i = c; i-- > 0 && top < FSHARP_MEMBER_STACK;) {
-            stack[top++] = ts_node_named_child(cur, i);
+        for (uint32_t i = c; i-- > 0;) {
+            if (!fsharp_member_push(ctx->arena, &stack, &top, &cap, ts_node_named_child(cur, i))) {
+                return;
+            }
         }
     }
 }

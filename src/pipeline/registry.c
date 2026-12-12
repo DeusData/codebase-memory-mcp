@@ -752,6 +752,26 @@ bool cbm_suppress_weak_member_match(bool enabled, bool is_method, const char *st
     return weak_short_name_strategy(strategy);
 }
 
+/* F# has no type-aware member resolution, and every type member is a Method:
+ * `x.ToString()` on an int or a string would bind some project type's
+ * `override this.ToString()` by name alone. A member call named like a member
+ * every .NET value has is not bound by a short-name guess. */
+bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name,
+                                       const char *strategy) {
+    static const char *const members[] = {"ToString", "Equals",  "GetHashCode", "Dispose",
+                                          "GetType",  "CompareTo", "Finalize", "MemberwiseClone"};
+    const char *dot = enabled && callee_name ? strrchr(callee_name, '.') : NULL;
+    if (!dot || !weak_short_name_strategy(strategy)) {
+        return false;
+    }
+    for (size_t i = 0; i < sizeof(members) / sizeof(members[0]); i++) {
+        if (strcmp(dot + 1, members[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* ── Python builtin-type members ─────────────────────────────────────────
  * Methods of Python's builtin types (str, bytes, list, dict, set, file objects)
  * plus the builtin functions that appear as attribute calls. Like PERL_BUILTINS
