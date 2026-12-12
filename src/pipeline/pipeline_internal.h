@@ -1762,6 +1762,7 @@ bool cbm_pipeline_incremental_generation_exact(cbm_pipeline_t *p, cbm_store_t *s
 #define CBM_SEMANTIC_INPUT_GIT_CONTEXT CBM_SEMANTIC_INPUT_PREFIX "git-context-v1"
 #define CBM_SEMANTIC_INPUT_GLOBAL_CONFIG CBM_SEMANTIC_INPUT_PREFIX "global-extension-config-v1"
 #define CBM_SEMANTIC_INPUT_PROJECT_CONFIG CBM_SEMANTIC_INPUT_PREFIX "project-extension-config-v1"
+#define CBM_SEMANTIC_INPUT_JAVA_GRAMMAR CBM_SEMANTIC_INPUT_PREFIX "java-grammar-v1"
 /* The path rule's inventory (include_path.h): the indexed files named like
  * what a path row's import names; present only when a file of a path-row
  * language is discovered. A changed set of such names, anywhere, routes the
@@ -1926,11 +1927,8 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      file's surface row stores its scope facts (lsp_surface.c). An index
  *      built before holds the name chain's edges for those calls and no
  *      facts in its rows, so it rebuilds once on upgrade.
- *  26: Java record patterns with final components (#1409) used to produce
- *      incomplete syntax trees and persisted parse_partial ranges. Reparse
- *      unchanged sources once to replace those results.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 26 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 25 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
