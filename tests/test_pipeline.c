@@ -19397,6 +19397,99 @@ TEST(pipeline_route_prefix_bridge_is_order_free_and_root_bridges_nothing) {
     PASS();
 }
 
+/* The string property `key` of the first `label` node whose name contains
+ * `name_part`, copied into out. Returns 1 when found, 0 when no such node or
+ * no such string property, -1 when that node's properties are not JSON. */
+static int node_string_prop(cbm_store_t *s, const char *project, const char *label,
+                            const char *name_part, const char *key, char *out, size_t outsz) {
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    if (cbm_store_find_nodes_by_label(s, project, label, &nodes, &count) != CBM_STORE_OK) {
+        return 0;
+    }
+    int rc = 0;
+    for (int i = 0; i < count; i++) {
+        if (!nodes[i].name || !strstr(nodes[i].name, name_part)) {
+            continue;
+        }
+        const char *pj = nodes[i].properties_json ? nodes[i].properties_json : "{}";
+        yyjson_doc *doc = yyjson_read(pj, strlen(pj), 0);
+        if (!doc) {
+            rc = -1;
+            break;
+        }
+        yyjson_val *v = yyjson_obj_get(yyjson_doc_get_root(doc), key);
+        if (v && yyjson_is_str(v)) {
+            snprintf(out, outsz, "%s", yyjson_get_str(v));
+            rc = 1;
+        }
+        yyjson_doc_free(doc);
+        break;
+    }
+    cbm_store_free_nodes(nodes, count);
+    return rc;
+}
+
+/* A string ref's key path keeps a quoted YAML key's quotes as written
+ * (extract_unified.c joins keys as their text), and only the leaf after the
+ * last '.' decides whether a URL is an endpoint the service exposes, so a
+ * double-quoted parent key over a plain `webhook:` reaches the infra Route's
+ * props. They were built with the key path raw and were not JSON. In a full
+ * index the nested mapping's own walk re-emits the same URL under the bare leaf
+ * later and that write wins, which hides it there; the builder is checked
+ * directly. */
+TEST(pipeline_infra_route_props_escape_key_path) {
+    char props[CBM_SZ_512];
+    cbm_pipeline_infra_route_props(props, (int)sizeof(props), "\"notify\".we\\bhook");
+    yyjson_doc *doc = yyjson_read(props, strlen(props), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    const char *source = yyjson_get_str(yyjson_obj_get(root, "source"));
+    const char *key_path = yyjson_get_str(yyjson_obj_get(root, "key_path"));
+    char got_source[16] = "";
+    char got_key[64] = "";
+    snprintf(got_source, sizeof(got_source), "%s", source ? source : "");
+    snprintf(got_key, sizeof(got_key), "%s", key_path ? key_path : "");
+    yyjson_doc_free(doc);
+    ASSERT_STR_EQ(got_source, "infra");
+    ASSERT_STR_EQ(got_key, "\"notify\".we\\bhook");
+
+    cbm_pipeline_infra_route_props(props, (int)sizeof(props), NULL);
+    ASSERT_STR_EQ(props, "{\"source\":\"infra\"}");
+    PASS();
+}
+
+/* A POSIX file name may hold a quote after its last dot; a shebang makes the
+ * file indexed although its extension names no language. The File node's
+ * `extension` property was built raw and was not JSON. */
+TEST(pipeline_file_extension_with_quote_is_json) {
+#ifdef _WIN32
+    SKIP_PLATFORM("a quote is not a legal Windows path character");
+#else
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s", th_mktempdir("cbm_ext_quote"));
+    write_temp_file(tmp, "run.x\"y", "#!/bin/sh\necho hi\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/extquote.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    char project[256];
+    snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p));
+    cbm_pipeline_free(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    char ext[64] = "";
+    int rc = node_string_prop(s, project, "File", "run.x\"y", "extension", ext, sizeof(ext));
+    cbm_store_close(s);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(rc, 1);
+    ASSERT_STR_EQ(ext, ".x\"y");
+    PASS();
+#endif
+}
+
 /* Route nodes whose qualified name contains `part`. */
 static int route_nodes_containing(cbm_store_t *s, const char *project, const char *part) {
     cbm_node_t *routes = NULL;
@@ -41399,6 +41492,8 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_swift_incompatible_overload_parallel_fallback_issue2061);
     RUN_TEST(pipeline_swift_incremental_restores_default_signature_issue2061);
     RUN_TEST(pipeline_route_prefix_bridge_is_order_free_and_root_bridges_nothing);
+    RUN_TEST(pipeline_infra_route_props_escape_key_path);
+    RUN_TEST(pipeline_file_extension_with_quote_is_json);
     RUN_TEST(pipeline_proto_http_route_handles_issue3118);
     RUN_TEST(pipeline_go_servemux_method_patterns_issue2537);
     RUN_TEST(pipeline_native_fetch_parallel_classified_as_http_calls);
