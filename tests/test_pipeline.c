@@ -19397,9 +19397,11 @@ TEST(pipeline_route_prefix_bridge_is_order_free_and_root_bridges_nothing) {
     PASS();
 }
 
+#ifndef _WIN32
 /* The string property `key` of the first `label` node whose name contains
  * `name_part`, copied into out. Returns 1 when found, 0 when no such node or
- * no such string property, -1 when that node's properties are not JSON. */
+ * no such string property, -1 when that node's properties are not JSON.
+ * Only the POSIX quote-in-a-file-name test below uses it. */
 static int node_string_prop(cbm_store_t *s, const char *project, const char *label,
                             const char *name_part, const char *key, char *out, size_t outsz) {
     cbm_node_t *nodes = NULL;
@@ -19429,6 +19431,7 @@ static int node_string_prop(cbm_store_t *s, const char *project, const char *lab
     cbm_store_free_nodes(nodes, count);
     return rc;
 }
+#endif
 
 /* A string ref's key path keeps a quoted YAML key's quotes as written
  * (extract_unified.c joins keys as their text), and only the leaf after the
