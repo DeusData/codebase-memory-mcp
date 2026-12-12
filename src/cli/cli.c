@@ -12722,6 +12722,44 @@ static int cli_install_activate(void *opaque) {
     return CLI_OK;
 }
 
+/* #3337: resolve a home-rooted install dir before the activation transaction
+ * sees it. The transaction deliberately refuses symlink components in its
+ * O_NOFOLLOW walk, but ~/.local -> another volume is a user-owned arrangement,
+ * not an attack. Resolve the deepest existing ancestor and re-attach the rest
+ * so a first install (leaf not created yet) works too. Leaves the caller's
+ * path untouched when nothing resolves or the result would not fit.
+ * Windows reparse points follow a different policy and are out of scope here. */
+#ifndef _WIN32
+static bool cli_canonical_install_dir(const char *path, char *out, size_t out_sz) {
+    char work[4096];
+    char suffix[512] = "";
+    if (!path || !path[0] || !out || out_sz == 0 ||
+        snprintf(work, sizeof(work), "%s", path) >= (int)sizeof(work)) {
+        return false;
+    }
+    for (;;) {
+        char canonical[4096];
+        if (cbm_canonical_path(work, canonical, sizeof(canonical))) {
+            int written = snprintf(out, out_sz, "%s%s", canonical, suffix);
+            return written > 0 && (size_t)written < out_sz;
+        }
+        char *slash = strrchr(work, '/');
+        if (!slash || slash == work) {
+            return false;
+        }
+        size_t component_length = strlen(slash + 1);
+        size_t suffix_length = strlen(suffix);
+        if (component_length == 0 || component_length + suffix_length + 2 > sizeof(suffix)) {
+            return false;
+        }
+        memmove(suffix + component_length + 1, suffix, suffix_length + 1);
+        suffix[0] = '/';
+        memcpy(suffix + 1, slash + 1, component_length);
+        *slash = '\0';
+    }
+}
+#endif
+
 int cbm_cmd_install(int argc, char **argv) {
     parse_auto_answer(argc, argv);
     g_client_selection = NULL;
@@ -12811,6 +12849,13 @@ int cbm_cmd_install(int argc, char **argv) {
         return CLI_TRUE;
     }
     cbm_normalize_path_sep(bin_dir);
+#ifndef _WIN32
+    char canonical_bin_dir[4096];
+    if (cli_canonical_install_dir(bin_dir, canonical_bin_dir, sizeof(canonical_bin_dir)) &&
+        strlen(canonical_bin_dir) < sizeof(bin_dir)) {
+        (void)snprintf(bin_dir, sizeof(bin_dir), "%s", canonical_bin_dir);
+    }
+#endif
     char bin_target[CLI_BUF_1K];
 #ifdef _WIN32
     int target_length =
