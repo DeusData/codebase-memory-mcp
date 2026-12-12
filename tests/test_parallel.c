@@ -315,6 +315,8 @@ static int64_t g_harness_parked = -1;
 static bool g_harness_cs_registry = false;
 /* Opt-in: the same for the Tier-2 C/C++ registry. */
 static bool g_harness_c_registry = false;
+/* Opt-in: the same for the Tier-2 PHP registry. */
+static bool g_harness_php_registry = false;
 
 static cbm_gbuf_t *run_parallel_with_extract_opts_and_mutator(
     const char *project, const char *repo_path, cbm_file_info_t *files, int file_count,
@@ -400,9 +402,13 @@ static cbm_gbuf_t *run_parallel_with_extract_opts_and_mutator(
         (void)cbm_pxc_build_engine_registry(cbm_pxc_engine_of_lang(CBM_LANG_C), &cross_arena,
                                             all_defs, def_count, &harness_registries);
     }
+    if (g_harness_php_registry && all_defs) {
+        (void)cbm_pxc_build_engine_registry(cbm_pxc_engine_of_lang(CBM_LANG_PHP), &cross_arena,
+                                            all_defs, def_count, &harness_registries);
+    }
     cbm_parallel_resolve(&ctx, files, file_count, result_cache, &shared_ids, worker_count, all_defs,
                          def_count, def_modules, module_def_index,
-                         g_harness_cs_registry || g_harness_c_registry
+                         g_harness_cs_registry || g_harness_c_registry || g_harness_php_registry
                              ? &harness_registries
                              : NULL /* tests use per-file path */);
     cbm_gbuf_set_next_id(gbuf, atomic_load(&shared_ids));
@@ -6197,8 +6203,10 @@ TEST(parallel_php_same_namespace_property_type_without_use) {
     }
     cbm_gbuf_t *seq = run_sequential_with_lsp_cross_and_mutator("cbm_par_phpsamens", tmpdir, files,
                                                                 N_FILES, NULL, NULL, true);
+    g_harness_php_registry = true;
     cbm_gbuf_t *par = run_parallel_with_extract_opts_and_mutator(
         "cbm_par_phpsamens", tmpdir, files, N_FILES, 2, NULL, NULL, NULL, true);
+    g_harness_php_registry = false;
     int seq_n = -1;
     int par_n = -1;
     if (seq) {
@@ -6266,8 +6274,10 @@ TEST(parallel_php_use_overrides_same_namespace_class) {
     }
     cbm_gbuf_t *seq = run_sequential_with_lsp_cross_and_mutator("cbm_par_phpusewins", tmpdir, files,
                                                                 N_FILES, NULL, NULL, true);
+    g_harness_php_registry = true;
     cbm_gbuf_t *par = run_parallel_with_extract_opts_and_mutator(
         "cbm_par_phpusewins", tmpdir, files, N_FILES, 2, NULL, NULL, NULL, true);
+    g_harness_php_registry = false;
     int seq_ship = -1;
     int seq_pay = -1;
     int par_ship = -1;
@@ -6322,8 +6332,152 @@ TEST(parallel_php_use_overrides_same_namespace_class) {
     PASS();
 }
 
-/* C#, Scala, and Clojure defs live in the same namespace_ht. A PHP caller's
- * same-namespace selection must include only PHP defs. */
+/* An aliased `use Guzzle\Client as Outer;` in a namespace that also defines
+ * its own `Client` must route calls on `Outer`-typed values (properties and
+ * parameters) to `Guzzle\Client::send()`, while unqualified `Client` still
+ * resolves to the current namespace's `Client::send()`. */
+TEST(parallel_php_aliased_use_overrides_same_namespace_class) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_php_alias_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
+    char pay_dir[512];
+    char guz_dir[512];
+    snprintf(pay_dir, sizeof(pay_dir), "%s/app/Services/Payment", tmpdir);
+    snprintf(guz_dir, sizeof(guz_dir), "%s/app/Guzzle", tmpdir);
+    ASSERT_EQ(th_mkdir_p(pay_dir), 0);
+    ASSERT_EQ(th_mkdir_p(guz_dir), 0);
+
+    char p_pay[512];
+    char p_guz[512];
+    char p_chk[512];
+    snprintf(p_pay, sizeof(p_pay), "%s/Client.php", pay_dir);
+    snprintf(p_guz, sizeof(p_guz), "%s/Client.php", guz_dir);
+    snprintf(p_chk, sizeof(p_chk), "%s/Checkout.php", pay_dir);
+
+    ASSERT_EQ(th_write_file(p_pay, "<?php\nnamespace App\\Services\\Payment;\n"
+                                   "class Client {\n"
+                                   "    public function send(): void {}\n"
+                                   "}\n"),
+              0);
+    ASSERT_EQ(th_write_file(p_guz, "<?php\nnamespace Guzzle;\n"
+                                   "class Client {\n"
+                                   "    public function send(): void {}\n"
+                                   "}\n"),
+              0);
+    ASSERT_EQ(th_write_file(p_chk, "<?php\nnamespace App\\Services\\Payment;\n"
+                                   "use Guzzle\\Client as Outer;\n"
+                                   "class Checkout {\n"
+                                   "    private Outer $outer;\n"
+                                   "    private Client $local;\n"
+                                   "    public function runProp(): void {\n"
+                                   "        $this->outer->send();\n"
+                                   "    }\n"
+                                   "    public function runParam(Outer $p): void {\n"
+                                   "        $p->send();\n"
+                                   "    }\n"
+                                   "    public function runLocal(): void {\n"
+                                   "        $this->local->send();\n"
+                                   "    }\n"
+                                   "}\n"),
+              0);
+
+    cbm_file_info_t files[3] = {
+        {.path = p_pay,
+         .rel_path = "app/Services/Payment/Client.php",
+         .language = CBM_LANG_PHP,
+         .size = 90},
+        {.path = p_guz, .rel_path = "app/Guzzle/Client.php", .language = CBM_LANG_PHP, .size = 75},
+        {.path = p_chk,
+         .rel_path = "app/Services/Payment/Checkout.php",
+         .language = CBM_LANG_PHP,
+         .size = 280},
+    };
+    cbm_gbuf_t *seq = run_sequential_with_lsp_cross_and_mutator("p", tmpdir, files, 3, NULL, NULL,
+                                                                true);
+    g_harness_php_registry = true;
+    cbm_gbuf_t *par = run_parallel_with_extract_opts_and_mutator("p", tmpdir, files, 3, 2, NULL,
+                                                                 NULL, NULL, true);
+    g_harness_php_registry = false;
+    int seq_guz = -1;
+    int seq_pay = -1;
+    int par_guz = -1;
+    int par_pay = -1;
+    bool seq_prop_guz = false;
+    bool seq_param_guz = false;
+    bool seq_local_pay = false;
+    bool par_prop_guz = false;
+    bool par_param_guz = false;
+    bool par_local_pay = false;
+    if (seq) {
+        php_xfile_edge_count_t g = {seq,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Guzzle/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        php_xfile_edge_count_t p = {seq,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Services/Payment/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        cbm_gbuf_foreach_edge(seq, php_xfile_count_edge, &g);
+        cbm_gbuf_foreach_edge(seq, php_xfile_count_edge, &p);
+        seq_guz = g.with_strategy;
+        seq_pay = p.with_strategy;
+        seq_prop_guz = find_call_edge_to_target_fragment(seq, "Checkout.runProp",
+                                                         "Guzzle.Client.Client.send") != NULL;
+        seq_param_guz = find_call_edge_to_target_fragment(seq, "Checkout.runParam",
+                                                          "Guzzle.Client.Client.send") != NULL;
+        seq_local_pay = find_call_edge_to_target_fragment(seq, "Checkout.runLocal",
+                                                          "Payment.Client.Client.send") != NULL;
+    }
+    if (par) {
+        php_xfile_edge_count_t g = {par,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Guzzle/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        php_xfile_edge_count_t p = {par,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Services/Payment/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        cbm_gbuf_foreach_edge(par, php_xfile_count_edge, &g);
+        cbm_gbuf_foreach_edge(par, php_xfile_count_edge, &p);
+        par_guz = g.with_strategy;
+        par_pay = p.with_strategy;
+        par_prop_guz = find_call_edge_to_target_fragment(par, "Checkout.runProp",
+                                                         "Guzzle.Client.Client.send") != NULL;
+        par_param_guz = find_call_edge_to_target_fragment(par, "Checkout.runParam",
+                                                          "Guzzle.Client.Client.send") != NULL;
+        par_local_pay = find_call_edge_to_target_fragment(par, "Checkout.runLocal",
+                                                          "Payment.Client.Client.send") != NULL;
+    }
+    cbm_gbuf_free(seq);
+    cbm_gbuf_free(par);
+    th_rmtree(tmpdir);
+    ASSERT_EQ(seq_guz, 2);
+    ASSERT_EQ(seq_pay, 1);
+    ASSERT_TRUE(seq_prop_guz);
+    ASSERT_TRUE(seq_param_guz);
+    ASSERT_TRUE(seq_local_pay);
+    ASSERT_EQ(par_guz, 2);
+    ASSERT_EQ(par_pay, 1);
+    ASSERT_TRUE(par_prop_guz);
+    ASSERT_TRUE(par_param_guz);
+    ASSERT_TRUE(par_local_pay);
+    PASS();
+}
+
+/* C#, Scala, and Clojure defs share namespace names with PHP. The shared PHP
+ * cross-registry must index only PHP defs. */
 TEST(parallel_php_same_namespace_ignores_other_language_defs) {
     CBMLSPDef defs[] = {
         {.qualified_name = "proj.app.Foo.Foo",
@@ -6345,24 +6499,13 @@ TEST(parallel_php_same_namespace_ignores_other_language_defs) {
          .namespace_name = "App",
          .lang = CBM_LANG_CSHARP},
     };
-    CBMModuleDefIndex *index = cbm_pxc_build_module_def_index(defs, 3);
-    int count = 0;
-    bool succeeded = false;
-    CBMLSPDef *filtered = cbm_pxc_filter_defs_for_file(index, defs, CBM_LANG_PHP, "App",
-                                                       "proj.app.Foo", NULL, 0, &count, &succeeded);
-    bool has_php_peer = false;
-    bool has_csharp = false;
-    for (int i = 0; i < count; i++) {
-        if (strcmp(filtered[i].qualified_name, "proj.app.Peer.Peer") == 0) {
-            has_php_peer = true;
-        }
-        if (strcmp(filtered[i].qualified_name, "proj.cs.Foreign.Foreign") == 0) {
-            has_csharp = true;
-        }
-    }
-    free(filtered);
-    cbm_pxc_free_module_def_index(index);
-    ASSERT_TRUE(succeeded);
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMPHPCrossRegistry *sh = cbm_php_build_cross_registry(&arena, defs, 3);
+    bool has_php_peer = sh && cbm_registry_lookup_type(&sh->reg, "proj.app.Peer.Peer") != NULL;
+    bool has_csharp = sh && cbm_registry_lookup_type(&sh->reg, "proj.cs.Foreign.Foreign") != NULL;
+    cbm_arena_destroy(&arena);
+    ASSERT_NOT_NULL(sh);
     ASSERT_TRUE(has_php_peer);
     ASSERT_FALSE(has_csharp);
     PASS();
@@ -6485,6 +6628,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_php_lsp_types_imported_project_receivers_unknown_bindings_issue1186);
     RUN_TEST(parallel_php_same_namespace_property_type_without_use);
     RUN_TEST(parallel_php_use_overrides_same_namespace_class);
+    RUN_TEST(parallel_php_aliased_use_overrides_same_namespace_class);
     RUN_TEST(parallel_php_same_namespace_ignores_other_language_defs);
     RUN_TEST(usage_semantic_reference_candidate_trusts_marked_producer);
     RUN_TEST(lsp_bare_segment_skips_preprocessor_spacing);

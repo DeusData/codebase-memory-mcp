@@ -3436,12 +3436,6 @@ static bool pxc_cs_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── TypeScript, JavaScript, TSX ── */
 
-static CBMLSPDef *pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef *all_defs,
-                                           CBMLanguage caller_lang, const char *caller_namespace,
-                                           const char *own_module, const char *const *imp_keys,
-                                           const char *const *imp_qns, int imp_count,
-                                           int *out_count, bool *out_success);
-
 static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     bool js;
     bool jsx;
@@ -3455,9 +3449,9 @@ static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     if (f->module_def_index) {
         int fc = 0;
         bool filter_succeeded = false;
-        ts_filtered = pxc_filter_defs_for_file(f->module_def_index, f->all_defs, f->lang,
-                                               f->result->namespace_name, f->module_qn, f->imp_keys,
-                                               f->imp_vals, f->imp_count, &fc, &filter_succeeded);
+        ts_filtered = cbm_pxc_filter_defs_for_file(
+            f->module_def_index, f->all_defs, f->lang, f->result->namespace_name, f->module_qn,
+            f->imp_vals, f->imp_count, &fc, &filter_succeeded);
         if (filter_succeeded) {
             ts_defs = ts_filtered;
             ts_def_count = fc;
@@ -3743,6 +3737,39 @@ static bool pxc_java_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── PHP ── */
 
+/* The shared PHP registry is a CBMPHPCrossRegistry (stdlib + all PHP defs +
+ * arena FQN tables for O(1) same-namespace lookup). Its CBMTypeRegistry is at
+ * offset 0 so the engine slot holds it directly. Each file runs with an
+ * overlay containing only its own and explicitly imported defs. */
+static CBMTypeRegistry *pxc_php_build_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
+    CBMPHPCrossRegistry *r = cbm_php_build_cross_registry(arena, defs, def_count);
+    return r ? &r->reg : NULL;
+}
+
+static bool pxc_php_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    _Static_assert(offsetof(CBMPHPCrossRegistry, reg) == 0, "engine slot is the registry");
+    CBMLSPDef *php_defs = f->all_defs;
+    int php_def_count = f->all_def_count;
+    CBMLSPDef *php_filtered = NULL;
+    if (f->module_def_index) {
+        int fc = 0;
+        bool filter_succeeded = false;
+        php_filtered = cbm_pxc_filter_defs_for_file(
+            f->module_def_index, f->all_defs, f->lang, f->result->namespace_name, f->module_qn,
+            f->imp_vals, f->imp_count, &fc, &filter_succeeded);
+        if (filter_succeeded) {
+            php_defs = php_filtered;
+            php_def_count = fc;
+        }
+    }
+    cbm_run_php_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn, w->reg,
+                                        (const CBMPHPCrossRegistry *)w->shared, php_defs,
+                                        php_def_count, f->imp_keys, f->imp_vals, f->imp_count,
+                                        f->result->cached_tree, w->out, f->php_bindings);
+    free(php_filtered);
+    return true;
+}
+
 static bool pxc_php_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_php_lsp_cross_with_bindings(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
                                         w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
@@ -3882,7 +3909,12 @@ static const pxc_engine_t pxc_engines[] = {
      .run_with_registry = pxc_ruby_run_registry,
      .run_one = pxc_ruby_run_defs,
      .unfiltered_defs = true},
-    {.name = "php", .langs = {CBM_LANG_PHP}, .lang_count = 1, .run_one = pxc_php_run_defs},
+    {.name = "php",
+     .langs = {CBM_LANG_PHP},
+     .lang_count = 1,
+     .build_registry = pxc_php_build_registry,
+     .run_with_registry = pxc_php_run_registry,
+     .run_one = pxc_php_run_defs},
     {.name = "kotlin", .langs = {CBM_LANG_KOTLIN}, .lang_count = 1, .run_one = pxc_kotlin_run_defs},
     {.name = "rust",
      .langs = {CBM_LANG_RUST},
@@ -4305,9 +4337,9 @@ void cbm_pxc_dispatch_file_with_php_bindings(
     if (module_def_index && !(e && e->unfiltered_defs)) {
         int filtered_count = 0;
         bool filter_succeeded = false;
-        filtered = pxc_filter_defs_for_file(module_def_index, all_defs, lang,
-                                            result->namespace_name, def_module, imp_keys, imp_vals,
-                                            imp_count, &filtered_count, &filter_succeeded);
+        filtered = cbm_pxc_filter_defs_for_file(module_def_index, all_defs, lang,
+                                                result->namespace_name, def_module, imp_vals,
+                                                imp_count, &filtered_count, &filter_succeeded);
         if (filter_succeeded) {
             file_defs = filtered;
             file_def_count = filtered_count;
@@ -4660,21 +4692,8 @@ static void pxc_module_entry_add_index(pxc_module_entry_t *e, int index) {
 static bool pxc_is_jvm_lang(CBMLanguage lang);
 static bool pxc_def_lang_matches(CBMLanguage caller_lang, CBMLanguage def_lang);
 
-static bool pxc_name_in_list(const char *name, const char *const *names, int count) {
-    if (!name || !name[0] || !names || count <= 0) {
-        return false;
-    }
-    for (int i = 0; i < count; i++) {
-        if (names[i] && strcmp(names[i], name) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
-static int pxc_mark_entry_defs_except(bool *selected, const pxc_module_entry_t *e,
-                                      const CBMLSPDef *all_defs, CBMLanguage caller_lang,
-                                      const char *const *skip_names, int skip_count) {
+static int pxc_mark_entry_defs(bool *selected, const pxc_module_entry_t *e,
+                               const CBMLSPDef *all_defs, CBMLanguage caller_lang) {
     if (!selected || !e) {
         return 0;
     }
@@ -4682,20 +4701,13 @@ static int pxc_mark_entry_defs_except(bool *selected, const pxc_module_entry_t *
     for (int j = 0; j < e->count; j++) {
         int idx = e->indices[j];
         const CBMLSPDef *def = &all_defs[idx];
-        if (!pxc_def_lang_matches(caller_lang, def->lang) || selected[idx] ||
-            pxc_name_in_list(def->short_name, skip_names, skip_count) ||
-            pxc_name_in_list(pxc_qn_leaf(def->receiver_type), skip_names, skip_count)) {
+        if (!pxc_def_lang_matches(caller_lang, def->lang) || selected[idx]) {
             continue;
         }
         selected[idx] = true;
         added++;
     }
     return added;
-}
-
-static int pxc_mark_entry_defs(bool *selected, const pxc_module_entry_t *e,
-                               const CBMLSPDef *all_defs, CBMLanguage caller_lang) {
-    return pxc_mark_entry_defs_except(selected, e, all_defs, caller_lang, NULL, 0);
 }
 
 static bool pxc_is_jvm_lang(CBMLanguage lang) {
@@ -4714,9 +4726,6 @@ static const char *pxc_namespace_index_key(const char *namespace_name) {
 static bool pxc_def_lang_matches(CBMLanguage caller_lang, CBMLanguage def_lang) {
     if (pxc_is_jvm_lang(caller_lang)) {
         return pxc_is_jvm_lang(def_lang);
-    }
-    if (caller_lang == CBM_LANG_PHP) {
-        return def_lang == CBM_LANG_PHP;
     }
     return true;
 }
@@ -5141,11 +5150,10 @@ static void pxc_mark_reached_targets(const CBMModuleDefIndex *idx, bool *selecte
     cbm_free(CBM_MEM_CLASS_EXTRACT, entry_done);
 }
 
-static CBMLSPDef *pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef *all_defs,
-                                           CBMLanguage caller_lang, const char *caller_namespace,
-                                           const char *own_module, const char *const *imp_keys,
-                                           const char *const *imp_qns, int imp_count,
-                                           int *out_count, bool *out_success) {
+CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef *all_defs,
+                                        CBMLanguage caller_lang, const char *caller_namespace,
+                                        const char *own_module, const char *const *imp_qns,
+                                        int imp_count, int *out_count, bool *out_success) {
     if (out_count) {
         *out_count = 0;
     }
@@ -5169,17 +5177,10 @@ static CBMLSPDef *pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPD
             goto failed; /* out_success remains false: dispatcher uses all_defs */
         }
     }
-    /* A PHP class sees the other classes of its own namespace without a `use`,
-     * as a JVM class sees its own package. The global namespace is skipped: it
-     * shares the empty key with every other language's defs. Skip any def whose
-     * short name is explicitly imported with `use` so `use` wins over the
-     * current namespace. */
-    bool php_ns = caller_lang == CBM_LANG_PHP && caller_namespace && caller_namespace[0];
-    if ((pxc_is_jvm_lang(caller_lang) || php_ns) && idx->namespace_ht) {
+    if (pxc_is_jvm_lang(caller_lang) && idx->namespace_ht) {
         const char *namespace_key = pxc_namespace_index_key(caller_namespace);
         pxc_module_entry_t *e = (pxc_module_entry_t *)cbm_ht_get(idx->namespace_ht, namespace_key);
-        total += pxc_mark_entry_defs_except(selected, e, all_defs, caller_lang,
-                                            php_ns ? imp_keys : NULL, php_ns ? imp_count : 0);
+        total += pxc_mark_entry_defs(selected, e, all_defs, caller_lang);
     }
     if (caller_lang == CBM_LANG_PYTHON || cbm_pxc_wants_identities(caller_lang)) {
         pxc_mark_reached_targets(idx, selected, all_defs, caller_lang, &total);
@@ -5209,12 +5210,4 @@ static CBMLSPDef *pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPD
 failed:
     cbm_free(CBM_MEM_CLASS_EXTRACT, selected);
     return NULL;
-}
-
-CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef *all_defs,
-                                        CBMLanguage caller_lang, const char *caller_namespace,
-                                        const char *own_module, const char *const *imp_qns,
-                                        int imp_count, int *out_count, bool *out_success) {
-    return pxc_filter_defs_for_file(idx, all_defs, caller_lang, caller_namespace, own_module, NULL,
-                                    imp_qns, imp_count, out_count, out_success);
 }
