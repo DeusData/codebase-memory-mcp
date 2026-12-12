@@ -956,6 +956,11 @@ static bool cs_arg_misfits(CSLSPContext *ctx, const CBMType *arg, const CBMType 
                                                          : NULL;
     if (!pq || strcmp(pq, "System.Object") == 0)
         return false;
+    /* A parameter typed by a name nothing resolved (`TResult` of
+     * `M<TResult>(.., TResult value)`: a method's type parameter, read from
+     * text) may be any type. */
+    if (!strchr(pq, '.') && !cs_lookup_type_qn(ctx, pq))
+        return false;
     const char *aq = arg->kind == CBM_TYPE_NAMED      ? arg->data.named.qualified_name
                      : arg->kind == CBM_TYPE_TEMPLATE ? arg->data.template_type.template_name
                                                        : NULL;
@@ -1138,9 +1143,6 @@ static const CBMRegisteredFunc *cs_lookup_extension(CSLSPContext *ctx, const cha
             continue;
         bool match = strcmp(want, "System.Object") == 0 ||
                      cs_type_admits(ctx, receiver_qn, receiver_arity, want, cs_value_arity(first));
-        /* A receiver that shows no type arguments may have lost them (a type
-         * read from text): an extension on a generic type of its name fits it
-         * too, and then the two are not told apart. */
         /* A receiver that shows no type arguments may have lost them (a type
          * read from text): an extension on a generic type of its name fits it
          * as well, and when that one is another class's, the call is not told

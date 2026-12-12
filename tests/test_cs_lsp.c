@@ -445,6 +445,35 @@ TEST(cslsp_extension_overload_by_arguments) {
     PASS();
 }
 
+/* A method's type parameter read from its signature text is an unqualified
+ * name ("T"): a project value passed for it fits, while a framework
+ * parameter type keeps its check. */
+TEST(cslsp_extension_type_param_argument) {
+    const char *src =
+        "using System.Collections.Generic;\n"
+        "namespace N {\n"
+        "public class Item { }\n"
+        "public class Box<T> { }\n"
+        "public static class Plain {\n"
+        "    public static T Raise<T>(this Box<T> b, params T[] xs) { return default; }\n"
+        "}\n"
+        "public static class Contextual {\n"
+        "    public static T Raise<T>(this Box<T> b, IDictionary<string, object> c, params T[] xs) { return default; }\n"
+        "}\n"
+        "class Use {\n"
+        "    void Go(Box<Item> b) { b.Raise(new Item(), new Item()); }\n"
+        "}\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int go = require_resolved(r, "Use.Go", "Plain.Raise");
+    ASSERT(go >= 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[go].strategy, "cs_extension_method");
+    ASSERT(find_resolved(r, "Use.Go", "Contextual.Raise") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── 15. Property access typing ────────────────────────────────── */
 
 TEST(cslsp_property_chain) {
@@ -1570,6 +1599,7 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_generic_extension_receiver);
     RUN_TEST(cslsp_extension_receiver_admits);
     RUN_TEST(cslsp_extension_overload_by_arguments);
+    RUN_TEST(cslsp_extension_type_param_argument);
     RUN_TEST(cslsp_property_chain);
     RUN_TEST(cslsp_auto_property_field);
     RUN_TEST(cslsp_async_await);
