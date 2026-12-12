@@ -1927,7 +1927,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      built before holds the name chain's edges for those calls and no
  *      facts in its rows, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 25 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 26 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

@@ -10765,8 +10765,8 @@ TEST(pipeline_semantic_version_23_index_is_rebuilt_once) {
     return pipeline_exact_inputs_migrate_metadata_and_mode(23);
 }
 
-TEST(pipeline_semantic_version_24_index_is_rebuilt_once) {
-    return pipeline_exact_inputs_migrate_metadata_and_mode(24);
+TEST(pipeline_semantic_version_25_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(25);
 }
 
 /* Index `repo` into `db_path` (full mode); the route and the project name
@@ -42076,7 +42076,7 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_semantic_version_8_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_10_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_index_is_rebuilt_once);
-    RUN_TEST(pipeline_semantic_version_24_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_25_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_dart_index_is_rebuilt_once);
     RUN_TEST(pipeline_capture_failure_preserves_general_coverage_and_rebuilds);
     RUN_TEST(pipeline_non_utf8_source_keeps_surfaces_and_unresolved_capture);
