@@ -202,8 +202,16 @@ jobs:
             echo "CBM_USERNS_AVAILABLE=no (namespace-dependent tests will skip)"
           fi
 
+      # ccache only speeds the build up (scripts/env.sh enables it only when the
+      # binary exists), so a Homebrew that cannot install it in time must not
+      # cost the leg: on macos-15-intel it has built ccache's dependency chain
+      # from source (python, z3, llvm) until the 240-min job limit cancelled
+      # the job before any test ran. Bounded, and non-fatal: the build then
+      # simply runs without the cache.
       - name: Install ccache (macOS)
         if: startsWith(matrix.os, 'macos')
+        timeout-minutes: 10
+        continue-on-error: true
         run: command -v ccache >/dev/null 2>&1 || brew install ccache
 
       # Verified compiler cache: CCACHE_COMPILERCHECK=content keys every entry
@@ -566,6 +574,8 @@ jobs:
 
       - name: Install deps (macOS)
         if: runner.os == 'macOS'
+        timeout-minutes: 10
+        continue-on-error: true  # ccache only; the build runs without it (see "Install ccache (macOS)")
         run: brew install ccache
 
       - name: Compiler cache (content-verified)
