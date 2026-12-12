@@ -6476,6 +6476,152 @@ TEST(parallel_php_aliased_use_overrides_same_namespace_class) {
     PASS();
 }
 
+/* Group `use Guzzle\{Client, Other as Alias};` next to same-namespace `Client`
+ * and `Other`: `Client` wins over `Payment\Client`, `Alias` routes properties
+ * and parameters to `Guzzle\Other`, and unqualified `Other` still resolves to
+ * `Payment\Other`. */
+TEST(parallel_php_group_use_with_alias_and_same_namespace_classes) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_php_grp_alias_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
+    char pay_dir[512];
+    char guz_dir[512];
+    snprintf(pay_dir, sizeof(pay_dir), "%s/app/Services/Payment", tmpdir);
+    snprintf(guz_dir, sizeof(guz_dir), "%s/app/Guzzle", tmpdir);
+    ASSERT_EQ(th_mkdir_p(pay_dir), 0);
+    ASSERT_EQ(th_mkdir_p(guz_dir), 0);
+
+    char p_pay_cli[512];
+    char p_pay_oth[512];
+    char p_guz_cli[512];
+    char p_guz_oth[512];
+    char p_chk[512];
+    snprintf(p_pay_cli, sizeof(p_pay_cli), "%s/Client.php", pay_dir);
+    snprintf(p_pay_oth, sizeof(p_pay_oth), "%s/Other.php", pay_dir);
+    snprintf(p_guz_cli, sizeof(p_guz_cli), "%s/Client.php", guz_dir);
+    snprintf(p_guz_oth, sizeof(p_guz_oth), "%s/Other.php", guz_dir);
+    snprintf(p_chk, sizeof(p_chk), "%s/Checkout.php", pay_dir);
+
+    ASSERT_EQ(th_write_file(p_pay_cli, "<?php\nnamespace App\\Services\\Payment;\n"
+                                       "class Client {\n"
+                                       "    public function send(): void {}\n"
+                                       "}\n"),
+              0);
+    ASSERT_EQ(th_write_file(p_pay_oth, "<?php\nnamespace App\\Services\\Payment;\n"
+                                       "class Other {\n"
+                                       "    public function ping(): void {}\n"
+                                       "}\n"),
+              0);
+    ASSERT_EQ(th_write_file(p_guz_cli, "<?php\nnamespace Guzzle;\n"
+                                       "class Client {\n"
+                                       "    public function send(): void {}\n"
+                                       "}\n"),
+              0);
+    ASSERT_EQ(th_write_file(p_guz_oth, "<?php\nnamespace Guzzle;\n"
+                                       "class Other {\n"
+                                       "    public function ping(): void {}\n"
+                                       "}\n"),
+              0);
+    ASSERT_EQ(th_write_file(p_chk, "<?php\nnamespace App\\Services\\Payment;\n"
+                                   "use Guzzle\\{Client, Other as Alias};\n"
+                                   "class Checkout {\n"
+                                   "    private Client $imported;\n"
+                                   "    private Alias $aliased;\n"
+                                   "    private Other $local;\n"
+                                   "    public function runImported(): void {\n"
+                                   "        $this->imported->send();\n"
+                                   "    }\n"
+                                   "    public function runAliased(Alias $a): void {\n"
+                                   "        $this->aliased->ping();\n"
+                                   "        $a->ping();\n"
+                                   "    }\n"
+                                   "    public function runLocal(): void {\n"
+                                   "        $this->local->ping();\n"
+                                   "    }\n"
+                                   "}\n"),
+              0);
+
+    cbm_file_info_t files[5] = {
+        {.path = p_pay_cli,
+         .rel_path = "app/Services/Payment/Client.php",
+         .language = CBM_LANG_PHP,
+         .size = 90},
+        {.path = p_pay_oth,
+         .rel_path = "app/Services/Payment/Other.php",
+         .language = CBM_LANG_PHP,
+         .size = 90},
+        {.path = p_guz_cli,
+         .rel_path = "app/Guzzle/Client.php",
+         .language = CBM_LANG_PHP,
+         .size = 75},
+        {.path = p_guz_oth,
+         .rel_path = "app/Guzzle/Other.php",
+         .language = CBM_LANG_PHP,
+         .size = 75},
+        {.path = p_chk,
+         .rel_path = "app/Services/Payment/Checkout.php",
+         .language = CBM_LANG_PHP,
+         .size = 380},
+    };
+    cbm_gbuf_t *seq = run_sequential_with_lsp_cross_and_mutator("p", tmpdir, files, 5, NULL, NULL,
+                                                                true);
+    g_harness_php_registry = true;
+    cbm_gbuf_t *par = run_parallel_with_extract_opts_and_mutator("p", tmpdir, files, 5, 2, NULL,
+                                                                 NULL, NULL, true);
+    g_harness_php_registry = false;
+
+    bool seq_imp = false;
+    bool seq_imp_no_pay = false;
+    bool seq_alias = false;
+    bool seq_alias_no_pay = false;
+    bool seq_local = false;
+    bool seq_local_no_guz = false;
+    bool par_imp = false;
+    bool par_imp_no_pay = false;
+    bool par_alias = false;
+    bool par_alias_no_pay = false;
+    bool par_local = false;
+    bool par_local_no_guz = false;
+    if (seq) {
+        seq_imp = find_call_edge_to_target_fragment(seq, "Checkout.runImported",
+                                                    "Guzzle.Client.Client.send") != NULL;
+        seq_imp_no_pay = find_call_edge_to_target_fragment(seq, "Checkout.runImported",
+                                                           "Payment.Client.Client.send") == NULL;
+        seq_alias = find_call_edge_to_target_fragment(seq, "Checkout.runAliased",
+                                                      "Guzzle.Other.Other.ping") != NULL;
+        seq_alias_no_pay = find_call_edge_to_target_fragment(seq, "Checkout.runAliased",
+                                                             "Payment.Other.Other.ping") == NULL;
+        seq_local = find_call_edge_to_target_fragment(seq, "Checkout.runLocal",
+                                                      "Payment.Other.Other.ping") != NULL;
+        seq_local_no_guz = find_call_edge_to_target_fragment(seq, "Checkout.runLocal",
+                                                             "Guzzle.Other.Other.ping") == NULL;
+    }
+    if (par) {
+        par_imp = find_call_edge_to_target_fragment(par, "Checkout.runImported",
+                                                    "Guzzle.Client.Client.send") != NULL;
+        par_imp_no_pay = find_call_edge_to_target_fragment(par, "Checkout.runImported",
+                                                           "Payment.Client.Client.send") == NULL;
+        par_alias = find_call_edge_to_target_fragment(par, "Checkout.runAliased",
+                                                      "Guzzle.Other.Other.ping") != NULL;
+        par_alias_no_pay = find_call_edge_to_target_fragment(par, "Checkout.runAliased",
+                                                             "Payment.Other.Other.ping") == NULL;
+        par_local = find_call_edge_to_target_fragment(par, "Checkout.runLocal",
+                                                      "Payment.Other.Other.ping") != NULL;
+        par_local_no_guz = find_call_edge_to_target_fragment(par, "Checkout.runLocal",
+                                                             "Guzzle.Other.Other.ping") == NULL;
+    }
+    cbm_gbuf_free(seq);
+    cbm_gbuf_free(par);
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(seq_imp && seq_imp_no_pay);
+    ASSERT_TRUE(seq_alias && seq_alias_no_pay);
+    ASSERT_TRUE(seq_local && seq_local_no_guz);
+    ASSERT_TRUE(par_imp && par_imp_no_pay);
+    ASSERT_TRUE(par_alias && par_alias_no_pay);
+    ASSERT_TRUE(par_local && par_local_no_guz);
+    PASS();
+}
+
 /* C#, Scala, and Clojure defs share namespace names with PHP. The shared PHP
  * cross-registry must index only PHP defs. */
 TEST(parallel_php_same_namespace_ignores_other_language_defs) {
@@ -6629,6 +6775,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_php_same_namespace_property_type_without_use);
     RUN_TEST(parallel_php_use_overrides_same_namespace_class);
     RUN_TEST(parallel_php_aliased_use_overrides_same_namespace_class);
+    RUN_TEST(parallel_php_group_use_with_alias_and_same_namespace_classes);
     RUN_TEST(parallel_php_same_namespace_ignores_other_language_defs);
     RUN_TEST(usage_semantic_reference_candidate_trusts_marked_producer);
     RUN_TEST(lsp_bare_segment_skips_preprocessor_spacing);
