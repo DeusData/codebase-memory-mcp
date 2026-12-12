@@ -53,6 +53,13 @@ uint64_t cbm_daemon_runtime_peer_image_hashes_for_testing(void) {
 static void runtime_note_peer_image_hash(void) {
     (void)atomic_fetch_add(&runtime_peer_image_hash_count_seam, 1);
 }
+static atomic_int runtime_unproven_peer_image_seam;
+/* Four times the hook's 250 ms connect budget. */
+enum { RUNTIME_UNPROVEN_SEAM_SLOW_US = 1000 * 1000 };
+void cbm_daemon_runtime_force_unproven_peer_image_for_testing(
+    cbm_daemon_runtime_unproven_seam_t mode) {
+    atomic_store(&runtime_unproven_peer_image_seam, (int)mode);
+}
 /* The abandoned-request containment path ends in process termination, which an
  * in-process harness cannot observe. The timeout override makes the ceiling
  * reachable in test time; the hook replaces termination with a recordable
@@ -2440,6 +2447,17 @@ static void *runtime_connection_worker(void *opaque) {
     if (atomic_load(&runtime_force_peer_image_mismatch_seam)) {
         peer_image_verified = false;
         peer_image_fingerprinted = true;
+    }
+    int unproven_seam = claim_unproven ? atomic_load(&runtime_unproven_peer_image_seam)
+                                       : CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_OFF;
+    if (unproven_seam == CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_UNVERIFIABLE) {
+        peer_image_verified = false;
+        peer_image_fingerprinted = false;
+    } else if (unproven_seam == CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_MISMATCH) {
+        peer_image_verified = false;
+        peer_image_fingerprinted = true;
+    } else if (unproven_seam == CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_SLOW) {
+        cbm_usleep(RUNTIME_UNPROVEN_SEAM_SLOW_US);
     }
 #endif
     /* Two different failures wear the same "unverified" flag, and treating them

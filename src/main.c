@@ -2058,6 +2058,28 @@ static void main_hook_report_image_work(void) {
         (void)fclose(report);
     }
 }
+
+/* #2683 test seam: a process test makes this daemon answer a hook's
+ * HELLO_UNPROVEN as if the image were unverifiable, different, or slow to
+ * prove, so the hook's fallback and notices run against a real daemon. */
+static void main_daemon_apply_unproven_seam(void) {
+    char mode[32] = {0};
+    const char *value =
+        cbm_safe_getenv("CBM_TEST_DAEMON_UNPROVEN_PEER_IMAGE", mode, sizeof(mode), NULL);
+    if (!value) {
+        return;
+    }
+    if (strcmp(value, "unverifiable") == 0) {
+        cbm_daemon_runtime_force_unproven_peer_image_for_testing(
+            CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_UNVERIFIABLE);
+    } else if (strcmp(value, "mismatch") == 0) {
+        cbm_daemon_runtime_force_unproven_peer_image_for_testing(
+            CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_MISMATCH);
+    } else if (strcmp(value, "slow") == 0) {
+        cbm_daemon_runtime_force_unproven_peer_image_for_testing(
+            CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_SLOW);
+    }
+}
 #endif
 
 static void main_hook_report_absent_daemon(const char *hook_dialect) {
@@ -2068,6 +2090,34 @@ static void main_hook_report_absent_daemon(const char *hook_dialect) {
                           "augmentation is skipped. Start an MCP session or run "
                           "`codebase-memory-mcp daemon start` to enable it.\n");
     const char *notice = cbm_hook_admission_notice(CBM_HOOK_ADMISSION_DAEMON_ABSENT, hook_dialect);
+    if (notice) {
+        (void)fputs(notice, stdout);
+        (void)fflush(stdout);
+    }
+}
+
+/* #2683: a daemon that answered the HELLO, or holds the endpoint and went
+ * quiet, is running, so "no CBM daemon is running" would send the user after
+ * the wrong fix. The usual cause is a hook image the daemon could not prove
+ * within the connect budget: a file other than the daemon's own image (a
+ * second install path or copy) is hashed in full on first contact. */
+static void main_hook_report_unadmitted_daemon(const char *hook_dialect,
+                                               const cbm_daemon_runtime_connect_result_t *connect) {
+    if (connect->muted_endpoint_holder_pid != 0) {
+        (void)fprintf(stderr,
+                      "codebase-memory-mcp: the CBM daemon (pid %llu) did not admit this hook "
+                      "within %u ms\n",
+                      (unsigned long long)connect->muted_endpoint_holder_pid,
+                      (unsigned)MAIN_HOOK_CONNECT_TIMEOUT_MS);
+    } else {
+        (void)fprintf(stderr, "codebase-memory-mcp: the CBM daemon did not admit this hook: %s\n",
+                      connect->message[0] ? connect->message : "no reason given");
+    }
+    if (!main_hook_absent_notice_due()) {
+        return;
+    }
+    const char *notice =
+        cbm_hook_admission_notice(CBM_HOOK_ADMISSION_DAEMON_UNADMITTED, hook_dialect);
     if (notice) {
         (void)fputs(notice, stdout);
         (void)fflush(stdout);
@@ -3338,6 +3388,9 @@ int main(int argc, char **argv) {
 
     if (role == CBM_DAEMON_PROCESS_DAEMON) {
         setup_signal_handlers();
+#ifdef CBM_ENABLE_TEST_SEAMS
+        main_daemon_apply_unproven_seam();
+#endif
         cbm_daemon_host_config_t host_config = {
             .endpoint = endpoint,
             .identity = identity,
@@ -3453,6 +3506,10 @@ int main(int argc, char **argv) {
                     (void)fprintf(stderr, "codebase-memory-mcp: %s\n", conflict_detail);
                 }
                 main_hook_report_conflicted_daemon(hook_dialect);
+            } else if (hook_connect.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED ||
+                       hook_connect.status == CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED ||
+                       hook_connect.muted_endpoint_holder_pid != 0) {
+                main_hook_report_unadmitted_daemon(hook_dialect, &hook_connect);
             } else {
                 main_hook_report_absent_daemon(hook_dialect);
             }
