@@ -430,7 +430,8 @@ EXTRACTION_SRCS = \
     $(CBM_DIR)/service_patterns.c \
     $(CBM_DIR)/spawn_patterns.c \
     $(CBM_DIR)/resolve_stats.c \
-    $(CBM_DIR)/extract_scope.c
+    $(CBM_DIR)/extract_scope.c \
+    $(CBM_DIR)/st_dialect.c
 
 # LSP resolvers (compiled as one unity TU via lsp_all.c; its #included lsp/*.c,
 # generated/*.c, and headers are tracked automatically via -MMD -MP depfiles).
