@@ -4232,6 +4232,42 @@ TEST(parallel_cuda_preprocessed_coordinate_collision_preserves_hidden_target) {
     return assert_cpp_like_preprocessed_collision_graph(CBM_LANG_CUDA, "cu", "cbm_cuda_origin");
 }
 
+/* Exercise the fused resolver directly, independent of the file-count threshold. */
+TEST(parallel_java_nested_interface_import) {
+    char tmp[] = "/tmp/cbm_par_jnested_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char alpha[512], beta[512], impl[512];
+    snprintf(alpha, sizeof(alpha), "%s/Alpha.java", tmp);
+    snprintf(beta, sizeof(beta), "%s/Beta.java", tmp);
+    snprintf(impl, sizeof(impl), "%s/Impl.java", tmp);
+    ASSERT_EQ(
+        th_write_file(alpha, "package demo.repo; public interface Alpha { interface Custom {} }\n"),
+        0);
+    ASSERT_EQ(
+        th_write_file(beta, "package demo.repo; public interface Beta { interface Custom {} }\n"),
+        0);
+    ASSERT_EQ(th_write_file(impl, "package app; import demo.repo.Beta.Custom;\n"
+                                  "public class Impl implements Custom {}\n"),
+              0);
+    cbm_file_info_t files[] = {
+        {.path = alpha, .rel_path = "Alpha.java", .language = CBM_LANG_JAVA},
+        {.path = beta, .rel_path = "Beta.java", .language = CBM_LANG_JAVA},
+        {.path = impl, .rel_path = "Impl.java", .language = CBM_LANG_JAVA},
+    };
+    cbm_gbuf_t *gbuf = run_parallel_with_extract_opts_and_mutator("nested", tmp, files, 3, 1, NULL,
+                                                                  NULL, NULL, true);
+    const cbm_gbuf_node_t *src = cbm_gbuf_find_by_qn(gbuf, "nested.Impl");
+    const cbm_gbuf_node_t *right = cbm_gbuf_find_by_qn(gbuf, "nested.Beta.Custom");
+    const cbm_gbuf_node_t *wrong = cbm_gbuf_find_by_qn(gbuf, "nested.Alpha.Custom");
+    int hits = count_edges_between_nodes(gbuf, src, right, "IMPLEMENTS");
+    int misses = count_edges_between_nodes(gbuf, src, wrong, "IMPLEMENTS");
+    cbm_gbuf_free(gbuf);
+    th_rmtree(tmp);
+    ASSERT_EQ(hits, 1);
+    ASSERT_EQ(misses, 0);
+    PASS();
+}
+
 TEST(parallel_java_kotlin_lsp_override_cross_file_emits_lsp_strategy_edges) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_jvm_XXXXXX");
@@ -6348,6 +6384,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_go_cross_package_field_chain_resolves);
     RUN_TEST(parallel_cross_file_reread_preserves_unretained_edges);
     RUN_TEST(cross_file_cpp_lsp_after_crlf_string_splice_issue1546);
+    RUN_TEST(parallel_java_nested_interface_import);
     RUN_TEST(parallel_java_kotlin_lsp_override_cross_file_emits_lsp_strategy_edges);
     RUN_TEST(parallel_rust_external_target_contract);
     RUN_TEST(parallel_java_external_target_contract);
