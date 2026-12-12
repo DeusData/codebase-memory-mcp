@@ -3342,6 +3342,67 @@ static int closure_scope_row(CBMArena *a, const cbm_lsp_surface_row_t *row, CBMH
     return 0;
 }
 
+/* A row's symbol facts as one text (DEF, ASSIGN, PACKAGE, PARENT, MEMBER and
+ * ACCESS events, and INCLUDE events with their module path when the row has a
+ * parent: name, full name, flags, in stored order), or NULL when the row has
+ * none. A changed member, parent or import changes what an inheriting
+ * template in another file may prove. */
+static char *closure_symbol_facts(CBMArena *a, const cbm_lsp_surface_row_t *row) {
+    cbm_lsp_scope_facts_t facts;
+    if (!row || cbm_lsp_surface_scope_from_json(a, row->defs_json, &facts) != SKIP_ONE) {
+        return NULL;
+    }
+    size_t cap = CBM_SZ_256;
+    size_t len = 0;
+    char *buf = cbm_arena_alloc(a, cap);
+    /* the imports decide the names of the file's parents: they count when it
+     * has one an import may bind (not a root path such as a case class's
+     * implicit `_root_.scala.Product`, not an unknown one); otherwise an import
+     * changes the file alone, which re-resolves */
+    static const char root[] = "_root_.";
+    bool parents = false;
+    for (int i = 0; i < facts.event_count && !parents; i++) {
+        const CBMScopeEvent *e = &facts.events[i];
+        parents = e->kind == CBM_SCOPE_PARENT && e->name &&
+                  strncmp(e->name, root, sizeof(root) - SKIP_ONE) != 0;
+    }
+    for (int i = 0; buf && i < facts.event_count; i++) {
+        const CBMScopeEvent *e = &facts.events[i];
+        if (e->kind != CBM_SCOPE_DEF && e->kind != CBM_SCOPE_ASSIGN &&
+            e->kind != CBM_SCOPE_PACKAGE && e->kind != CBM_SCOPE_PARENT &&
+            e->kind != CBM_SCOPE_MEMBER && e->kind != CBM_SCOPE_ACCESS &&
+            (e->kind != CBM_SCOPE_INCLUDE || !parents)) {
+            continue;
+        }
+        const char *qual = e->qual;
+        if (e->kind == CBM_SCOPE_INCLUDE) {
+            qual = e->index >= 0 && e->index < facts.module_count ? facts.modules[e->index] : "";
+        }
+        size_t need = len + strlen(e->name ? e->name : "") + strlen(qual ? qual : "") + CBM_SZ_32;
+        if (need > cap) {
+            size_t ncap = need * PAIR_LEN;
+            char *nb = cbm_arena_alloc(a, ncap);
+            if (!nb) {
+                return NULL;
+            }
+            memcpy(nb, buf, len);
+            buf = nb;
+            cap = ncap;
+        }
+        int w = snprintf(buf + len, cap - len, "%d|%d|%s|%s\n", e->kind, e->flags,
+                         e->name ? e->name : "", qual ? qual : "");
+        /* snprintf returns what it would have written: advance by what it
+         * did write, so len stays inside the buffer */
+        if (w > 0) {
+            len += (size_t)w < cap - len ? (size_t)w : cap - len - SKIP_ONE;
+        }
+    }
+    if (buf) {
+        buf[len] = '\0';
+    }
+    return buf;
+}
+
 /* Whether a file may be what some re-export names (by its last path
  * component: never fewer than the path rule would resolve). */
 static bool closure_scope_reexported(CBMHashTable *names, const char *rel) {
@@ -3376,7 +3437,9 @@ static const char *closure_scope_decline(const cbm_lsp_surface_row_t *stored, in
             continue;
         }
         int rc = closure_scope_row(&a, &stored[i], reexported);
-        why = rc == CBM_NOT_FOUND ? "scope_facts_missing" : rc < 0 ? "scope_facts_malformed" : NULL;
+        why = rc == CBM_NOT_FOUND ? "scope_facts_missing"
+              : rc < 0            ? "scope_facts_unreadable"
+                                  : NULL;
     }
     for (int i = 0; i < fresh_count && !why; i++) {
         const cbm_file_info_t *info = cbm_ht_get(files_by_path, fresh[i].rel_path);
@@ -3384,7 +3447,49 @@ static const char *closure_scope_decline(const cbm_lsp_surface_row_t *stored, in
             continue;
         }
         int rc = closure_scope_row(&a, &fresh[i], reexported);
-        why = rc < 0 ? "scope_facts_malformed" : NULL;
+        why = rc < 0 ? "scope_facts_unreadable" : NULL;
+    }
+    /* A symbol-import row's (Scala's) definitions reach its package mates and
+     * the importers of its objects with no edge between the files: a change of
+     * them, or a deleted file of such a row, declines (an import added or
+     * removed changes the file alone, which re-resolves). The fresh rows by
+     * path: one lookup per changed file. */
+    CBMHashTable *fresh_rows = cbm_ht_create((uint32_t)fresh_count * PAIR_LEN + CBM_SZ_16);
+    if (!fresh_rows) {
+        why = why ? why : "alloc";
+    }
+    for (int j = 0; fresh_rows && j < fresh_count; j++) {
+        cbm_ht_set(fresh_rows, fresh[j].rel_path, (void *)&fresh[j]);
+    }
+    for (int i = 0; i < n_changed + n_deleted && !why; i++) {
+        const cbm_lsp_surface_row_t *old_row = cbm_ht_get(rows_by_path, changed[i]);
+        if (i >= n_changed) {
+            /* deleted: no longer discovered, its language the one its name is
+             * configured to (built-in extensions and the user's mappings) */
+            const char *slash = strrchr(changed[i], '/');
+            const cbm_closure_lang_t *gone =
+                cbm_closure_lang(cbm_language_for_filename(slash ? slash + SKIP_ONE : changed[i]));
+            if (gone && gone->symbol_imports && old_row) {
+                /* what it defined goes; facts that cannot be read are no
+                 * fewer names: unknown declines as a row without them does */
+                int rc = closure_scope_row(&a, old_row, NULL);
+                why = rc == CBM_NOT_FOUND ? "scope_facts_missing"
+                      : rc < 0            ? "scope_facts_unreadable"
+                                          : "scope_symbols_changed";
+            }
+            continue;
+        }
+        const cbm_file_info_t *info = cbm_ht_get(files_by_path, changed[i]);
+        const cbm_closure_lang_t *row = info ? cbm_closure_lang(info->language) : NULL;
+        if (!row || !row->symbol_imports) {
+            continue;
+        }
+        const cbm_lsp_surface_row_t *new_row = cbm_ht_get(fresh_rows, changed[i]);
+        char *old_facts = closure_symbol_facts(&a, old_row);
+        char *new_facts = closure_symbol_facts(&a, new_row);
+        if (!old_facts || !new_facts || strcmp(old_facts, new_facts) != 0) {
+            why = "scope_symbols_changed";
+        }
     }
     bool changed_scope = false;
     bool any = cbm_ht_count(reexported) > 0;
@@ -3414,6 +3519,9 @@ static const char *closure_scope_decline(const cbm_lsp_surface_row_t *stored, in
     }
     if (!why && changed_scope) {
         why = "scope_reexport_changed";
+    }
+    if (fresh_rows) {
+        cbm_ht_free(fresh_rows); /* keys borrowed from the rows */
     }
     cbm_ht_free(reexported); /* keys borrowed from the arena */
     cbm_arena_destroy(&a);
