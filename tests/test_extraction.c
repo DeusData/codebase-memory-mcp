@@ -10170,18 +10170,24 @@ TEST(extract_rust_axum_route_handler_qualified_issue2883) {
 
 /* #2883: Go routers pass dependency-injected factory calls in handler position,
  * e.g. `g.GET("/accounts", adminAccountsList(d))` or `g.POST("/orders", ctrl.Create(d))`.
- * The unwrapped call is only a fallback when no plain handler argument was
- * found, so Echo's trailing middleware `e.GET("/users", getUsers, middleware.JWTWithConfig(cfg))`
+ * A call is accepted only when it sits alone in handler position and the route
+ * path is a string literal right after the method, so multi-call Echo routes
+ * (`e.GET("/echo-multi", listUsers(d), middleware.Logger())`) and non-route
+ * calls (`cli.Get(b.ctx, b.key+"/waiters", ...)`) stay unbound, while Echo's
+ * plain handler with trailing middleware (`g.GET("/users", getUsers, mw(...))`)
  * still binds `getUsers`. */
 TEST(extract_go_route_handler_factory_call_issue2883) {
-    CBMFileResult *r = extract("package ingress\n"
-                               "func routes(g *Router, d *Deps, ctrl *Ctrl) {\n"
-                               "    g.GET(\"/accounts\", adminAccountsList(d))\n"
-                               "    g.POST(\"/orders\", ctrl.Create(d))\n"
-                               "    g.GET(\"/with-mw\", authMiddleware(), adminAccountsList(d))\n"
-                               "    g.GET(\"/users\", getUsers, middleware.JWTWithConfig(cfg))\n"
-                               "}\n",
-                               CBM_LANG_GO, "t", "ingress/admin.go");
+    CBMFileResult *r = extract(
+        "package ingress\n"
+        "func routes(g *Router, d *Deps, ctrl *Ctrl, cli *Client, b *Barrier) {\n"
+        "    g.GET(\"/accounts\", adminAccountsList(d))\n"
+        "    g.POST(\"/orders\", ctrl.Create(d))\n"
+        "    g.GET(\"/with-mw\", authMiddleware(), adminAccountsList(d))\n"
+        "    g.GET(\"/echo-multi\", listUsers(d), middleware.Logger())\n"
+        "    g.GET(\"/users\", getUsers, middleware.JWTWithConfig(cfg))\n"
+        "    cli.Get(b.ctx, b.key+\"/waiters\", clientv3.WithPrefix(), clientv3.WithSort())\n"
+        "}\n",
+        CBM_LANG_GO, "t", "ingress/admin.go");
     ASSERT_NOT_NULL(r);
     const CBMCall *accounts = find_route_call(r, "/accounts");
     ASSERT_NOT_NULL(accounts);
@@ -10193,12 +10199,17 @@ TEST(extract_go_route_handler_factory_call_issue2883) {
     ASSERT_STR_EQ(orders->second_arg_name, "ctrl.Create");
     const CBMCall *with_mw = find_route_call(r, "/with-mw");
     ASSERT_NOT_NULL(with_mw);
-    ASSERT_NOT_NULL(with_mw->second_arg_name);
-    ASSERT_STR_EQ(with_mw->second_arg_name, "adminAccountsList");
+    ASSERT_NULL(with_mw->second_arg_name);
+    const CBMCall *echo_multi = find_route_call(r, "/echo-multi");
+    ASSERT_NOT_NULL(echo_multi);
+    ASSERT_NULL(echo_multi->second_arg_name);
     const CBMCall *echo_users = find_route_call(r, "/users");
     ASSERT_NOT_NULL(echo_users);
     ASSERT_NOT_NULL(echo_users->second_arg_name);
     ASSERT_STR_EQ(echo_users->second_arg_name, "getUsers");
+    const CBMCall *etcd_get = find_route_call(r, "/waiters");
+    ASSERT_NOT_NULL(etcd_get);
+    ASSERT_NULL(etcd_get->second_arg_name);
     cbm_free_result(r);
     PASS();
 }
