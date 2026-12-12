@@ -3460,7 +3460,7 @@ static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_ts_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn, js, jsx,
                                        dts, w->reg, ts_defs, ts_def_count, f->imp_keys, f->imp_vals,
                                        f->imp_count, f->result->cached_tree, w->out);
-    free(ts_filtered);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, ts_filtered);
     return true;
 }
 
@@ -3766,7 +3766,7 @@ static bool pxc_php_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
                                         (const CBMPHPCrossRegistry *)w->shared, php_defs,
                                         php_def_count, f->imp_keys, f->imp_vals, f->imp_count,
                                         f->result->cached_tree, w->out, f->php_bindings);
-    free(php_filtered);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, php_filtered);
     return true;
 }
 
@@ -4363,7 +4363,7 @@ void cbm_pxc_dispatch_file_with_php_bindings(
     } else {
         pxc_walk_defs(e, &f, file_defs, file_def_count);
     }
-    free(filtered);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, filtered);
 }
 
 /* Parse the project's root Cargo.toml (if present) into `out_m`, using
@@ -5192,7 +5192,8 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
         return NULL;
     }
 
-    CBMLSPDef *out = (CBMLSPDef *)malloc((size_t)total * sizeof(CBMLSPDef));
+    CBMLSPDef *out =
+        (CBMLSPDef *)cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)total * sizeof(CBMLSPDef));
     if (!out) {
         goto failed;
     }

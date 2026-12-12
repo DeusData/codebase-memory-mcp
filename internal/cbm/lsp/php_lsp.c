@@ -5376,13 +5376,13 @@ static bool php_def_is_type_label(const char *label) {
 }
 
 CBMPHPCrossRegistry *cbm_php_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
-    if (!arena || !defs || def_count <= 0) {
+    if (!arena) {
         return NULL;
     }
     int php_count = 0;
     int ns_type_count = 0;
     int ns_func_count = 0;
-    for (int i = 0; i < def_count; i++) {
+    for (int i = 0; defs && i < def_count; i++) {
         const CBMLSPDef *d = &defs[i];
         if (d->lang != CBM_LANG_PHP) {
             continue;
@@ -5397,9 +5397,6 @@ CBMPHPCrossRegistry *cbm_php_build_cross_registry(CBMArena *arena, CBMLSPDef *de
             }
         }
     }
-    if (php_count == 0) {
-        return NULL;
-    }
     CBMPHPCrossRegistry *sh = (CBMPHPCrossRegistry *)cbm_arena_alloc(arena, sizeof(*sh));
     if (!sh) {
         return NULL;
@@ -5408,18 +5405,20 @@ CBMPHPCrossRegistry *cbm_php_build_cross_registry(CBMArena *arena, CBMLSPDef *de
     cbm_registry_init(&sh->reg, arena);
     cbm_php_stdlib_register(&sh->reg, arena);
 
-    CBMLSPDef *php_defs =
-        (CBMLSPDef *)cbm_arena_alloc(arena, (size_t)php_count * sizeof(*php_defs));
-    if (!php_defs) {
-        return NULL;
-    }
+    CBMLSPDef *php_defs = NULL;
     int n = 0;
-    for (int i = 0; i < def_count; i++) {
-        if (defs[i].lang == CBM_LANG_PHP) {
-            php_defs[n++] = defs[i];
+    if (php_count > 0) {
+        php_defs = (CBMLSPDef *)cbm_arena_alloc(arena, (size_t)php_count * sizeof(*php_defs));
+        if (!php_defs) {
+            return NULL;
         }
+        for (int i = 0; i < def_count; i++) {
+            if (defs[i].lang == CBM_LANG_PHP) {
+                php_defs[n++] = defs[i];
+            }
+        }
+        cbm_php_register_lsp_defs(arena, arena, &sh->reg, php_defs, n);
     }
-    cbm_php_register_lsp_defs(arena, arena, &sh->reg, php_defs, n);
     cbm_registry_finalize(&sh->reg);
 
     if (!php_fqn_table_init(arena, ns_type_count, &sh->type_fqn_keys, &sh->type_fqn_qns,
