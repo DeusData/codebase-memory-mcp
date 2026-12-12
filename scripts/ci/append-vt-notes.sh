@@ -38,8 +38,24 @@ TARGETS = (
     "windows-amd64",
     "windows-arm64",
 )
-VARIANTS = ("unstripped", "debug-stripped", "stripped")
+VARIANTS = ("unstripped", "debug-stripped", "locals-stripped", "stripped")
 FIELD_KEY = {variant: variant.replace("-", "_") for variant in VARIANTS}
+# Candidate forms per platform (policy cbm-vt-candidate-selection-v2), as
+# select-release-candidates.py defines them: macOS adds `strip -x`, Windows has
+# no unstripped form.
+FORMS = {
+    "linux": ("unstripped", "debug-stripped", "stripped"),
+    "darwin": ("unstripped", "debug-stripped", "locals-stripped", "stripped"),
+    "windows": ("debug-stripped", "stripped"),
+}
+ORDER = ("stripped", "locals-stripped", "debug-stripped", "unstripped")
+
+
+def target_variants(target: str) -> tuple:
+    return FORMS[target.split("-", 1)[0]]
+
+
+CANDIDATE_COUNT = sum(len(target_variants(target)) for target in TARGETS)
 CANDIDATE_FIELDS = (
     "target", "variant", "relative_path", "source_sha256", "pre_sign_sha256",
     "sha256", "size", "format", "architecture", "linkage", "transform",
@@ -60,6 +76,9 @@ SELECTION_FIELDS = (
     "debug_stripped_sha256", "debug_stripped_scan_path",
     "debug_stripped_classification", "debug_stripped_analysis_id",
     "debug_stripped_virustotal_url",
+    "locals_stripped_sha256", "locals_stripped_scan_path",
+    "locals_stripped_classification", "locals_stripped_analysis_id",
+    "locals_stripped_virustotal_url",
     "stripped_sha256", "stripped_scan_path",
     "stripped_classification", "stripped_analysis_id", "stripped_virustotal_url",
 )
@@ -113,24 +132,24 @@ result_meta, results = read_tsv(
     results_path, "cbm-virustotal-results-v3", RESULT_FIELDS
 )
 selection_meta, selections = read_tsv(
-    selection_path, "cbm-release-selection-v1", SELECTION_FIELDS
+    selection_path, "cbm-release-selection-v2", SELECTION_FIELDS
 )
-expected_pairs = [(target, variant) for target in TARGETS for variant in VARIANTS]
-if candidate_meta != {"targets": str(len(TARGETS)), "candidates": str(len(TARGETS) * len(VARIANTS))}:
+expected_pairs = [(target, variant) for target in TARGETS for variant in target_variants(target)]
+if candidate_meta != {"targets": str(len(TARGETS)), "candidates": str(CANDIDATE_COUNT)}:
     fail("candidate metadata does not bind the canonical target/variant matrix")
 if [(row["target"], row["variant"]) for row in candidates] != expected_pairs:
     fail("candidate rows are not the canonical target/variant matrix")
-expected_scans = str(len(TARGETS) * len(VARIANTS))
+expected_scans = str(CANDIDATE_COUNT)
 if result_meta.get("scan_objects") != expected_scans or result_meta.get("associations") != expected_scans:
     fail("VirusTotal results do not cover every candidate")
-if selection_meta != {"policy": "virustotal-v3", "targets": str(len(TARGETS)), "candidates": str(len(TARGETS) * len(VARIANTS))}:
+if selection_meta != {"policy": "virustotal-v3", "targets": str(len(TARGETS)), "candidates": str(CANDIDATE_COUNT)}:
     fail("selection was not produced by the scanned release policy")
 if [row["target"] for row in selections] != list(TARGETS):
     fail("selection rows are not the canonical target matrix")
 
 candidate_by_pair = {(row["target"], row["variant"]): row for row in candidates}
 candidate_by_path = {row["scan_path"]: row for row in candidates}
-expected_candidates = len(TARGETS) * len(VARIANTS)
+expected_candidates = CANDIDATE_COUNT
 if len(candidate_by_pair) != expected_candidates or len(candidate_by_path) != expected_candidates:
     fail("candidate evidence contains duplicates")
 
@@ -201,10 +220,11 @@ if len(isolated_paths) > 1:
 selection_by_target: dict[str, dict[str, str]] = {}
 for selection in selections:
     target = selection["target"]
-    pair = {variant: candidate_by_pair[target, variant] for variant in VARIANTS}
-    pair_results = {variant: results_by_path[pair[variant]["scan_path"]] for variant in VARIANTS}
-    classes = {v: pair_results[v]["policy_classification"] for v in VARIANTS}
-    order = ("stripped", "debug-stripped", "unstripped")
+    variants = target_variants(target)
+    pair = {variant: candidate_by_pair[target, variant] for variant in variants}
+    pair_results = {variant: results_by_path[pair[variant]["scan_path"]] for variant in variants}
+    classes = {v: pair_results[v]["policy_classification"] for v in variants}
+    order = tuple(variant for variant in ORDER if variant in variants)
     clean = [v for v in order if classes[v] == "clean"]
     expected_variant = clean[0] if clean else "stripped"
     selected = pair[expected_variant]
@@ -216,7 +236,14 @@ for selection in selections:
         or selection["selected_size"] != selected["size"]
     ):
         fail(f"selection contradicts candidate results: {target}")
-    for variant in VARIANTS:
+    if any(
+        selection[f"{FIELD_KEY[variant]}_{suffix}"]
+        for variant in VARIANTS
+        if variant not in variants
+        for suffix in ("sha256", "scan_path", "classification", "analysis_id", "virustotal_url")
+    ):
+        fail(f"selection carries evidence for a form {target} does not have")
+    for variant in variants:
         result = pair_results[variant]
         if (
             selection[f"{FIELD_KEY[variant]}_sha256"] != pair[variant]["sha256"]
