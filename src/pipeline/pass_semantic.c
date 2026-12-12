@@ -630,12 +630,54 @@ static void resolve_decorator(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *no
     }
 }
 
+static const cbm_gbuf_node_t *sem_resolve_base(const cbm_pipeline_ctx_t *ctx,
+                                               const CBMDefinition *def, int b,
+                                               const cbm_base_scope_t *scope) {
+    const char *name = def->base_classes[b];
+    if (cbm_pipeline_php_vendor_bound(scope->php_vendor, name)) {
+        return NULL;
+    }
+    /* A fully named PHP base (#3124) or Java import (#1233) may have no
+     * project target. Never replace it with a short-name guess. */
+    const cbm_gbuf_node_t *bound = NULL;
+    if (cbm_pipeline_php_base_type(ctx->gbuf, def, b, &bound) ||
+        (scope->lang == CBM_LANG_JAVA &&
+         cbm_pipeline_java_imported_base(ctx->gbuf, ctx->project_name, scope->imports, name,
+                                         &bound))) {
+        return bound;
+    }
+    /* An earlier sibling in a Python class body shadows imported names. */
+    const char *qn = cbm_registry_resolve_python_class_body_base(
+        ctx->registry, ctx->gbuf, def->qualified_name, name, scope->lang);
+    if (!qn) {
+        qn = resolve_as_class(ctx->registry, name, scope->module_qn, scope->imp_keys,
+                              scope->imp_vals, scope->imp_count, scope->lang);
+        if (!qn || cbm_python_external_base_contradicts(scope->lang, scope->imports, name, qn,
+                                                        ctx->gbuf, ctx->project_name, scope->rel)) {
+            return NULL;
+        }
+    }
+    return cbm_gbuf_find_by_qn(ctx->gbuf, qn);
+}
+
+int cbm_semantic_base_edges(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *edges,
+                            const CBMDefinition *def, const cbm_gbuf_node_t *node,
+                            const cbm_base_scope_t *scope) {
+    int count = 0;
+    for (int b = 0; def->base_classes && def->base_classes[b]; b++) {
+        const cbm_gbuf_node_t *base = sem_resolve_base(ctx, def, b, scope);
+        if (base && node->id != base->id) {
+            cbm_gbuf_insert_edge(edges, node->id, base->id, cbm_semantic_base_edge_type(base),
+                                 "{}");
+            count++;
+        }
+    }
+    return count;
+}
+
 static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def,
-                                  const cbm_file_info_t *fi, const CBMFileResult *result,
-                                  const char *module_qn, const char **imp_keys,
-                                  const char **imp_vals, int imp_count, int *inherits_count,
-                                  int *decorates_count, CBMLanguage lang,
-                                  const cbm_php_vendor_names_t *php_vendor) {
+                                  const cbm_base_scope_t *scope, int *inherits_count,
+                                  int *decorates_count) {
     if (!def->qualified_name) {
         return;
     }
@@ -643,58 +685,11 @@ static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *
     if (!node) {
         return;
     }
-    if (def->base_classes) {
-        for (int b = 0; def->base_classes[b]; b++) {
-            /* #1186: `extends Request` with `use Saloon\Http\Request` names the
-             * vendor class, never a same-named project class. Mirrors
-             * pass_parallel.c. */
-            if (cbm_pipeline_php_vendor_bound(php_vendor, def->base_classes[b])) {
-                continue;
-            }
-            /* #3124: a PHP base names one class by its full name; the short
-             * name would bind a same-named class of the child's namespace.
-             * Mirrors pass_parallel.c. */
-            const cbm_gbuf_node_t *php_base = NULL;
-            if (cbm_pipeline_php_base_type(ctx->gbuf, def, b, &php_base)) {
-                if (php_base && node->id != php_base->id) {
-                    cbm_gbuf_insert_edge(ctx->gbuf, node->id, php_base->id,
-                                         cbm_semantic_base_edge_type(php_base), "{}");
-                    (*inherits_count)++;
-                }
-                continue;
-            }
-            /* An earlier sibling of the class body shadows every module or
-             * imported name, so it needs no external-base gate. */
-            const char *base_qn = cbm_registry_resolve_python_class_body_base(
-                ctx->registry, ctx->gbuf, def->qualified_name, def->base_classes[b], lang);
-            if (!base_qn) {
-                base_qn = resolve_as_class(ctx->registry, def->base_classes[b], module_qn, imp_keys,
-                                           imp_vals, imp_count, lang);
-                if (!base_qn || cbm_python_external_base_contradicts(
-                                    fi->language, &result->imports, def->base_classes[b], base_qn,
-                                    ctx->gbuf, ctx->project_name, fi->rel_path)) {
-                    continue; /* unresolved, or an external base (`unittest.TestCase`) */
-                }
-            }
-            const cbm_gbuf_node_t *base_node = cbm_gbuf_find_by_qn(ctx->gbuf, base_qn);
-            if (base_node && node->id != base_node->id) {
-                /* A base that resolves to an Interface is an IMPLEMENTS relation
-                 * (Java `implements`, C# `: IFace`, TS `implements`); a Class/
-                 * Type/Enum base is plain INHERITS. Keyed off the target NODE's
-                 * label — the graph truth the edge attaches to — so the
-                 * sequential and parallel venues cannot diverge (the parallel
-                 * path once hardcoded INHERITS and demoted every explicit
-                 * implements at scale). */
-                cbm_gbuf_insert_edge(ctx->gbuf, node->id, base_node->id,
-                                     cbm_semantic_base_edge_type(base_node), "{}");
-                (*inherits_count)++;
-            }
-        }
-    }
+    *inherits_count += cbm_semantic_base_edges(ctx, ctx->gbuf, def, node, scope);
     if (def->decorators) {
         for (int dc = 0; def->decorators[dc]; dc++) {
-            resolve_decorator(ctx, node, def->decorators[dc], module_qn, imp_keys, imp_vals,
-                              imp_count, decorates_count, lang);
+            resolve_decorator(ctx, node, def->decorators[dc], scope->module_qn, scope->imp_keys,
+                              scope->imp_vals, scope->imp_count, decorates_count, scope->lang);
         }
     }
 }
@@ -804,10 +799,13 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
                                                       ps_module_is_dir(files[i].language));
 
         /* ── INHERITS + DECORATES from definitions ──────────────── */
+        const cbm_base_scope_t scope = {
+            &result->imports, rel,      files[i].language, module_qn,
+            imp_keys,         imp_vals, imp_count,         &php_vendor,
+        };
         for (int d = 0; d < result->defs.count; d++) {
-            sem_process_def_edges(ctx, &result->defs.items[d], &files[i], result, module_qn,
-                                  imp_keys, imp_vals, imp_count, &inherits_count, &decorates_count,
-                                  files[i].language, &php_vendor);
+            sem_process_def_edges(ctx, &result->defs.items[d], &scope, &inherits_count,
+                                  &decorates_count);
         }
 
         /* ── IMPLEMENTS from impl_traits (Rust) ─────────────────── */

@@ -10647,9 +10647,8 @@ TEST(pipeline_non_utf8_source_keeps_surfaces_and_unresolved_capture) {
  * replacement must write current metadata so the next identical run is a
  * true no-op. Cheaper requests retain fuller published coverage separately. */
 static int pipeline_exact_inputs_migrate_metadata_and_mode(int legacy_version) {
-    char tmp[256];
-    snprintf(tmp, sizeof(tmp), "/tmp/cbm_manifest_metadata_XXXXXX");
-    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char *tmp = th_mktempdir("cbm_manifest_metadata");
+    ASSERT_NOT_NULL(tmp);
     write_temp_file(tmp, "generation.py", "def ExactMetadataGeneration():\n    return 1\n");
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/generation.db", tmp);
@@ -10763,6 +10762,11 @@ TEST(pipeline_semantic_version_10_index_is_rebuilt_once) {
 /* Version 23 predates Dart's own-method call answers. */
 TEST(pipeline_semantic_version_23_index_is_rebuilt_once) {
     return pipeline_exact_inputs_migrate_metadata_and_mode(23);
+}
+
+/* Version 25 could bind a directly imported Java member type to another owner. */
+TEST(pipeline_semantic_version_25_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(25);
 }
 
 /* Index `repo` into `db_path` (full mode); the route and the project name
@@ -29764,6 +29768,45 @@ TEST(pipeline_nextjs_incremental_lifecycle_issue759) {
     PASS();
 }
 
+/* #1233: both repositories declare Custom. A single-type import names its
+ * owner even when the Java package does not mirror the source directory. */
+TEST(pipeline_java_nested_interface_import) {
+    char *tmp = th_mktempdir("cbm_jnested");
+    ASSERT_NOT_NULL(tmp);
+    write_temp_file(tmp, "src/main/java/demo/repo/Alpha.java",
+                    "package demo.repo; public interface Alpha { interface Custom {} }\n");
+    write_temp_file(tmp, "src/main/java/demo/repo/Beta.java",
+                    "package demo.repo; public interface Beta { interface Custom {} }\n");
+    write_temp_file(tmp, "alternate/Beta.java",
+                    "package other; public interface Beta { interface Custom {} }\n");
+    write_temp_file(tmp, "app/Impl.java",
+                    "package app; import demo.repo.Beta.Custom;\n"
+                    "public class Impl implements Custom {}\n");
+    write_temp_file(tmp, "app/Other.java",
+                    "package app; import other.Beta.Custom;\n"
+                    "public class Other implements Custom {}\n");
+    write_temp_file(tmp, "app/External.java",
+                    "package app; import vendor.Beta.Custom;\n"
+                    "public class External implements Custom {}\n");
+
+    char db[512];
+    snprintf(db, sizeof(db), "%s/java.db", tmp);
+    ASSERT_EQ(k8s_inc_index(tmp, db), 0);
+    cbm_store_t *store = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(store);
+    int impl = c1_edge_count_qn(store, "k8sinc", "IMPLEMENTS", "app.Impl",
+                                "src.main.java.demo.repo.Beta.Custom");
+    int other =
+        c1_edge_count_qn(store, "k8sinc", "IMPLEMENTS", "app.Other", "alternate.Beta.Custom");
+    cbm_store_close(store);
+    int total = k8s_inc_count(db, "SELECT COUNT(*) FROM edges WHERE type='IMPLEMENTS'");
+    th_rmtree(tmp);
+    ASSERT_EQ(impl, 1);
+    ASSERT_EQ(other, 1);
+    ASSERT_EQ(total, 2);
+    PASS();
+}
+
 /* The IMPORTS edges of the fixture's files, one line each, sorted. */
 static char *java_on_demand_imports(const char *db_path) {
     sqlite3 *db = NULL;
@@ -41781,6 +41824,7 @@ SUITE(pipeline_c) {
  * broad pipeline suite so RED/GREEN iterations exercise only this boundary;
  * the default all-suite run still executes it. */
 SUITE(pipeline_semantic_manifest_repro) {
+    RUN_TEST(pipeline_java_nested_interface_import);
     RUN_TEST(pipeline_java_on_demand_imports_semantic_upgrade);
     RUN_TEST(incremental_downgrade_preserves_scope_and_artifact_across_change_noop_delete);
     RUN_TEST(pipeline_incremental_repoints_call_reference_without_stale_edge);
@@ -41896,6 +41940,7 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_semantic_version_8_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_10_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_25_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_dart_index_is_rebuilt_once);
     RUN_TEST(pipeline_capture_failure_preserves_general_coverage_and_rebuilds);
     RUN_TEST(pipeline_non_utf8_source_keeps_surfaces_and_unresolved_capture);
