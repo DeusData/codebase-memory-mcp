@@ -3058,8 +3058,19 @@ static void resolve_call_at(TSLSPContext *ctx, TSNode call_node) {
         if (ts_scope_has_binding(ctx->current_scope, name))
             return;
 
+        /* An imported name is the import: a module cannot also declare it at its
+         * top level, so a module-local definition of that name is a member or a
+         * nested function (`{ mergeOptions: (..) => mergeOptions(..) }` beside
+         * `import { mergeOptions }`), not what the call binds. */
+        bool imported = false;
+        for (int i = ts_import_first(ctx, name); i >= 0 && !imported;
+             i = ts_import_next(ctx, name, i)) {
+            const char *lname = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
+            imported = lname && ctx->import_module_qns && ctx->import_module_qns[i] &&
+                       strcmp(lname, name) == 0;
+        }
         // Module-local function: ordered argument types first, then arity.
-        if (ctx->module_qn) {
+        if (ctx->module_qn && !imported) {
             const CBMRegisteredFunc *f = ts_lookup_symbol_for_call(ctx, ctx->module_qn, name, args);
             if (f) {
                 ts_emit_resolved_call_at(ctx, f->qualified_name, "lsp_ts_local", 0.95f, call_node);

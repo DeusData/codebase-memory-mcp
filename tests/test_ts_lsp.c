@@ -221,6 +221,21 @@ TEST(tslsp_param_simple) {
     PASS();
 }
 
+/* An imported name is the import: a module-local definition of that name is a member or a
+ * nested function, which a module cannot declare at its top level beside the import. */
+TEST(tslsp_scope_import_beats_same_named_member) {
+    CBMFileResult *r = extract_ts(
+        "import { mergeOptions } from './lib';\n"
+        "function useIt(a: object) { return mergeOptions(a, {}); }\n"
+        "export const api = { mergeOptions: (a: object, b: object) => mergeOptions(a, b) };\n");
+    ASSERT_NOT_NULL(r);
+    if (find_resolved(r, "useIt", "main.mergeOptions") >= 0)
+        (void)require_resolved(r, "useIt", "no-such-callee-shows-the-list");
+    ASSERT_LT(find_resolved(r, "useIt", "main.mergeOptions"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(tslsp_param_multi) {
     CBMFileResult *r = extract_ts("class Logger { info(msg: string): void {} }\n"
                                   "class Config { get(key: string): string { return ''; } }\n"
@@ -5256,6 +5271,7 @@ SUITE(ts_lsp) {
 
     /* Category 1: param type inference */
     RUN_TEST(tslsp_param_simple);
+    RUN_TEST(tslsp_scope_import_beats_same_named_member);
     RUN_TEST(tslsp_param_multi);
     RUN_TEST(tslsp_param_arrow);
     RUN_TEST(tslsp_param_optional);
