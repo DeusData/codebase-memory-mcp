@@ -1472,6 +1472,7 @@ typedef struct {
      * (extract_defs.c php_names_at); NULL until a class uses a trait;
      * allocated in `scratch`. */
     void *php_names;
+    const char *cpp_namespace_names;
 } CBMExtractCtx;
 
 /* Internal configured-definition seams. No declarations pointer enters a result. */

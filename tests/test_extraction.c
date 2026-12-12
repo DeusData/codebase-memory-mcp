@@ -7467,6 +7467,23 @@ TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class) {
     PASS();
 }
 
+TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function) {
+    char src[CBM_SZ_16K];
+    size_t used = 0;
+    const int blocks = 300;
+    for (int k = 0; k < blocks; k++) {
+        used += (size_t)snprintf(src + used, sizeof(src) - used, "namespace n%d {}\n", k);
+    }
+    snprintf(src + used, sizeof(src) - used, "void n%d::g() {}\n", blocks - 1);
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "g"));
+    ASSERT(!has_def(r, "Method", "g"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Wolfram parse (simple assignment) --- */
 TEST(wolfram_parse) {
     CBMFileResult *r = extract("x = 42;\ny = x + 1;\n", CBM_LANG_WOLFRAM, "t", "simple.wl");
@@ -20073,6 +20090,7 @@ SUITE(extraction) {
     RUN_TEST(cpp_variadic_and_template_template_class_methods_belong_to_the_class);
     RUN_TEST(cpp_namespace_qualified_definition_stays_a_function);
     RUN_TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class);
+    RUN_TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function);
     RUN_TEST(wolfram_parse);
     RUN_TEST(wolfram_import);
     RUN_TEST(wolfram_nested_def);

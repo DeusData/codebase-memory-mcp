@@ -578,36 +578,70 @@ static TSNode resolve_func_name_fp(TSNode node, CBMLanguage lang, const char *ki
     return null_node;
 }
 
-bool cbm_cpp_file_declares_namespace(TSNode root, const char *source, const char *name) {
-    size_t name_len = name ? strlen(name) : 0;
-    TSNode stack[CBM_SZ_256];
-    int top = 0;
-    if (name_len > 0 && !ts_node_is_null(root)) {
-        stack[top++] = root;
-    }
-    while (top > 0) {
-        TSNode node = stack[--top];
-        uint32_t count = ts_node_named_child_count(node);
-        for (uint32_t i = 0; i < count; i++) {
-            TSNode child = ts_node_named_child(node, i);
-            const char *kind = ts_node_type(child);
-            uint32_t start = ts_node_start_byte(child);
-            if (strcmp(kind, "namespace_identifier") == 0 &&
-                ts_node_end_byte(child) - start == name_len &&
-                memcmp(source + start, name, name_len) == 0) {
-                return true;
-            }
-            bool container = cbm_is_namespace_scope_kind(CBM_LANG_CPP, kind) ||
-                             strcmp(kind, "nested_namespace_specifier") == 0 ||
-                             strcmp(kind, "declaration_list") == 0 ||
-                             strcmp(kind, "linkage_specification") == 0 ||
-                             strncmp(kind, "preproc_", strlen("preproc_")) == 0;
-            if (container && top < CBM_SZ_256) {
-                stack[top++] = child;
-            }
+bool cbm_cpp_namespace_listed(const char *list, const char *name, size_t len) {
+    const char *entry = list;
+    while (entry && *entry) {
+        size_t entry_len = strlen(entry);
+        if (entry_len == len && memcmp(entry, name, len) == 0) {
+            return true;
         }
+        entry += entry_len + SKIP_ONE;
     }
     return false;
+}
+
+size_t cbm_cpp_namespace_names_fill(const CBMExtractCtx *ctx, char *out, size_t cap) {
+    size_t used = 0;
+    if (ts_node_is_null(ctx->root)) {
+        return used;
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    while (more) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "namespace_identifier") == 0) {
+            uint32_t start = ts_node_start_byte(node);
+            size_t len = ts_node_end_byte(node) - start;
+            const char *text = ctx->source + start;
+            if (!out) {
+                used += len + SKIP_ONE;
+            } else if (used + len + SKIP_ONE < cap && !cbm_cpp_namespace_listed(out, text, len)) {
+                memcpy(out + used, text, len);
+                used += len;
+                out[used++] = '\0';
+                out[used] = '\0';
+            }
+        }
+        bool container = cbm_is_namespace_scope_kind(CBM_LANG_CPP, kind) ||
+                         strcmp(kind, "nested_namespace_specifier") == 0 ||
+                         strcmp(kind, "declaration_list") == 0 ||
+                         strcmp(kind, "linkage_specification") == 0 ||
+                         strncmp(kind, "preproc_", strlen("preproc_")) == 0;
+        if (container && ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (more && !ts_tree_cursor_goto_next_sibling(&cursor)) {
+            more = ts_tree_cursor_goto_parent(&cursor);
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return used;
+}
+
+bool cbm_cpp_file_declares_namespace(CBMExtractCtx *ctx, const char *name) {
+    if (!ctx->cpp_namespace_names) {
+        CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
+        size_t cap = cbm_cpp_namespace_names_fill(ctx, NULL, 0) + SKIP_ONE;
+        char *list = cbm_arena_alloc(a, cap);
+        if (!list) {
+            return false;
+        }
+        list[0] = '\0';
+        cbm_cpp_namespace_names_fill(ctx, list, cap);
+        ctx->cpp_namespace_names = list;
+    }
+    return name && cbm_cpp_namespace_listed(ctx->cpp_namespace_names, name, strlen(name));
 }
 
 TSNode cbm_cpp_class_template_scope(TSNode scope, const char *source) {
@@ -8918,8 +8952,7 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
                     : cbm_fqn_compute(a, ctx->project, ctx->rel_path, scope_name);
             const char *last = strrchr(scope_name, '.');
             def.qualified_name = cbm_arena_sprintf(a, "%s.%s", class_qn, name);
-            if (!cbm_cpp_file_declares_namespace(ctx->root, ctx->source,
-                                                 last ? last + 1 : scope_name)) {
+            if (!cbm_cpp_file_declares_namespace(ctx, last ? last + 1 : scope_name)) {
                 def.label = "Method";
                 def.parent_class = class_qn;
             }
