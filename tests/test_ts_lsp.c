@@ -253,6 +253,25 @@ TEST(tslsp_scope_nested_function_owns_calls) {
     PASS();
 }
 
+/* An object literal's method or arrow-valued member is a definition of its own too,
+ * inside a function and at the top level. */
+TEST(tslsp_scope_object_literal_methods_own_calls) {
+    CBMFileResult *r =
+        extract_ts("class Opts { parentNode(n: string): string { return n; } }\n"
+                   "function makeBoundary(o: Opts) {\n"
+                   "  const b = { resolveIt() { o.parentNode('r'); } };\n"
+                   "  const p = { runIt: () => o.parentNode('p') };\n"
+                   "  return [b, p];\n"
+                   "}\n"
+                   "export const Impl = { processIt(o: Opts) { o.parentNode('t'); } };\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "main.resolveIt", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.runIt", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.processIt", "Opts.parentNode"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(tslsp_param_multi) {
     CBMFileResult *r = extract_ts("class Logger { info(msg: string): void {} }\n"
                                   "class Config { get(key: string): string { return ''; } }\n"
@@ -5290,6 +5309,7 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_param_simple);
     RUN_TEST(tslsp_scope_import_beats_same_named_member);
     RUN_TEST(tslsp_scope_nested_function_owns_calls);
+    RUN_TEST(tslsp_scope_object_literal_methods_own_calls);
     RUN_TEST(tslsp_param_multi);
     RUN_TEST(tslsp_param_arrow);
     RUN_TEST(tslsp_param_optional);

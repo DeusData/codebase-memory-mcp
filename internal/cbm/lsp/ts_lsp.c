@@ -3489,6 +3489,16 @@ static void process_namespace_member(TSLSPContext *ctx, TSNode node) {
 /* The QN of a function declared inside a function (`holder` names it: a
  * function_declaration or a variable_declarator), when the extractor made it a
  * definition of its own, `module.name`; NULL otherwise. */
+static const char *ts_nested_def_qn(TSLSPContext *ctx, TSNode nm) {
+    if (!node_kind_is(nm, "identifier") && !node_kind_is(nm, "property_identifier"))
+        return NULL;
+    char *name = node_text(ctx, nm);
+    if (!name)
+        return NULL;
+    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name);
+    return cbm_registry_lookup_func(ctx->registry, qn) ? qn : NULL;
+}
+
 static const char *ts_nested_function_qn(TSLSPContext *ctx, TSNode holder, TSNode fn) {
     TSNode nm = ts_node_child_by_field_name(holder, "name", TS_LSP_FIELD_LEN("name"));
     if (ts_node_is_null(fn) || !node_kind_is(nm, "identifier"))
@@ -3530,6 +3540,31 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
      * extractor names it: its calls are its own, not the outer function's, and
      * it still sees the outer scope. Only where the extractor made that
      * definition (registered; never inside a class, whose nested arrows are none). */
+    /* An object literal's method (`{ resolve() {..} }`) or arrow-valued member
+     * (`{ run: () => .. }`) is a definition of its own too, at any depth. */
+    if (!ctx->enclosing_class_qn && ctx->module_qn) {
+        TSNode parent = ts_node_parent(node);
+        if (strcmp(kind, "method_definition") == 0 && node_kind_is(parent, "object")) {
+            const char *qn = ts_nested_def_qn(
+                ctx, ts_node_child_by_field_name(node, "name", TS_LSP_FIELD_LEN("name")));
+            if (qn) {
+                process_function_body(ctx, node, qn, NULL);
+                return;
+            }
+        } else if (strcmp(kind, "pair") == 0) {
+            TSNode val = ts_node_child_by_field_name(node, "value", TS_LSP_FIELD_LEN("value"));
+            const char *qn =
+                node_kind_is(val, "arrow_function")
+                    ? ts_nested_def_qn(
+                          ctx, ts_node_child_by_field_name(node, "key", TS_LSP_FIELD_LEN("key")))
+                    : NULL;
+            if (qn) {
+                process_function_body(ctx, val, qn, NULL);
+                return;
+            }
+        }
+    }
+
     if (ctx->enclosing_func_qn && !ctx->enclosing_class_qn && ctx->module_qn) {
         if (strcmp(kind, "function_declaration") == 0) {
             const char *qn = ts_nested_function_qn(ctx, node, node);
@@ -3965,6 +4000,15 @@ static void process_function_body(TSLSPContext *ctx, TSNode func_node, const cha
     ctx->current_scope = saved_scope;
 }
 
+/* The members of a top-level object literal: process_node walks each method or
+ * arrow-valued member that is a definition as itself, and recurses into the
+ * other values (there, with no enclosing function, no call is attributed). */
+static void ts_walk_object_members(TSLSPContext *ctx, TSNode object) {
+    uint32_t n = ts_node_named_child_count(object);
+    for (uint32_t i = 0; i < n; i++)
+        process_node(ctx, ts_node_named_child(object, i));
+}
+
 static void process_top_level_variable_arrows(TSLSPContext *ctx, TSNode declaration) {
     if (!ctx || ts_node_is_null(declaration) || !ctx->module_qn)
         return;
@@ -3986,6 +4030,14 @@ static void process_top_level_variable_arrows(TSLSPContext *ctx, TSNode declarat
         const char *function_qn =
             cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, function_name);
         process_function_body(ctx, value, function_qn, NULL);
+    }
+    /* A top-level object literal's methods are definitions with calls of their
+     * own (`export const TeleportImpl = { process(..) {..} }`). */
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode declarator = ts_node_named_child(declaration, i);
+        TSNode value = ts_node_child_by_field_name(declarator, "value", TS_LSP_FIELD_LEN("value"));
+        if (node_kind_is(declarator, "variable_declarator") && node_kind_is(value, "object"))
+            ts_walk_object_members(ctx, value);
     }
 }
 
