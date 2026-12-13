@@ -490,7 +490,7 @@ static const char *cs_resolve_by_declared_namespace(CSLSPContext *ctx, const cha
  *       then `using` namespaces)
  *   9. short-name fallback, then the bare name (registry miss drops the call)
  */
-const char *cs_resolve_type_name(CSLSPContext *ctx, const char *raw) {
+static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw) {
     if (!raw || !*raw)
         return NULL;
     char *name = cs_normalize_name(ctx->arena, raw);
@@ -660,6 +660,54 @@ const char *cs_resolve_type_name(CSLSPContext *ctx, const char *raw) {
     /* 10. Last-resort: return bare so the caller can build a NAMED type even
      * if not registered. The registry-miss path simply drops the edge. */
     return bare;
+}
+
+/* The number of type arguments a reference writes (`Box<int>` 1,
+ * `Dictionary<K, Map<A, B>>` 2, `Box` 0): top-level commas of its first
+ * `<..>`, plus one. */
+static int cs_type_arity(const char *raw) {
+    const char *lt = raw ? strchr(raw, '<') : NULL;
+    if (!lt)
+        return 0;
+    int depth = 0;
+    int arity = 1;
+    for (const char *p = lt; *p; p++) {
+        if (*p == '<' || *p == '(' || *p == '[')
+            depth++;
+        else if (*p == '>' || *p == ')' || *p == ']') {
+            if (--depth == 0)
+                return arity;
+        } else if (*p == ',' && depth == 1)
+            arity++;
+    }
+    return arity;
+}
+
+/* A generic type's QN and short name carry its arity (`Box`1`, extracted so
+ * that `class Box` and `class Box<T>` in one file are two types). A reference
+ * with N type arguments binds the arity-N type first; an unregistered generic
+ * (`List<T>` of the framework) falls back to the plain name as before. */
+const char *cs_resolve_type_name(CSLSPContext *ctx, const char *raw) {
+    int arity = cs_type_arity(raw);
+    if (arity > 0) {
+        char *name = cs_normalize_name(ctx->arena, raw);
+        char *bare = name ? cs_strip_generic_args(ctx->arena, name) : NULL;
+        if (bare && *bare) {
+            const char *with_arity = cbm_arena_sprintf(ctx->arena, "%s`%d", bare, arity);
+            const char *hit = with_arity ? cs_resolve_type_name_plain(ctx, with_arity) : NULL;
+            if (hit && strchr(hit, '`') && cs_lookup_type_qn(ctx, hit))
+                return hit;
+        }
+    }
+    return cs_resolve_type_name_plain(ctx, raw);
+}
+
+/* The short name a type registers under: its QN's last segment when that
+ * carries an arity (`Box`1`), else its name. */
+static const char *cs_registered_short_name(const char *qn, const char *name) {
+    const char *dot = qn ? strrchr(qn, '.') : NULL;
+    const char *tail = dot ? dot + 1 : qn;
+    return tail && strchr(tail, '`') ? tail : name;
 }
 
 /* Other top-level declarations of the type `t` names: same simple name, same
@@ -963,7 +1011,7 @@ const CBMType *cs_parse_type_node(CSLSPContext *ctx, TSNode node) {
             args_node = cs_child_named_kind(node, "type_argument_list");
         if (ts_node_is_null(name_node))
             return cbm_type_unknown();
-        char *raw = cs_node_text(ctx, name_node);
+        char *raw = cs_node_text(ctx, ts_node_is_null(args_node) ? name_node : node);
         if (!raw)
             return cbm_type_unknown();
         const char *resolved = cs_resolve_type_name(ctx, raw);
@@ -2377,6 +2425,9 @@ static void cs_resolve_object_creation(CSLSPContext *ctx, TSNode call) {
      * Look it up by the class short name, mirroring the Java resolver. */
     const char *dot = strrchr(tqn, '.');
     const char *short_name = dot ? dot + 1 : tqn;
+    const char *tick = strchr(short_name, '`');
+    if (tick)
+        short_name = cbm_arena_strndup(ctx->arena, short_name, (size_t)(tick - short_name));
     const CBMRegisteredFunc *f = cs_lookup_method(ctx, tqn, short_name);
     if (f) {
         cs_emit_resolved(ctx, f->qualified_name, "cs_ctor", 0.95f);
@@ -2388,6 +2439,19 @@ static void cs_resolve_object_creation(CSLSPContext *ctx, TSNode call) {
      * always exists, so a CALLS edge forms carrying the strategy — rather than
      * the old `Foo..ctor`, whose ".ctor" short name joined nothing and resolved
      * to no node. */
+    /* Only to a type the registry holds: an unregistered name (a type of
+     * another file the per-file pass cannot see, `Box` for `Box<int>` before
+     * the cross-file pass binds Box`1) named no class node and was joined to
+     * a same-named module instead. */
+    if (!cs_lookup_type_qn(ctx, tqn))
+        return;
+    /* A generic type's leaf carries its arity (Box`1) and the call's does not
+     * (`new Box<int>()`): the written name is the reason the pipeline joins
+     * the call by. */
+    if (tick) {
+        cs_emit_resolved_reason(ctx, tqn, "cs_ctor_synthetic", 0.85f, short_name);
+        return;
+    }
     cs_emit_resolved(ctx, tqn, "cs_ctor_synthetic", 0.85f);
 }
 
@@ -2721,6 +2785,12 @@ static void cs_process_type_decl(CSLSPContext *ctx, TSNode node) {
     const char **tp_names = NULL;
     int tp_count = 0;
     cs_collect_type_params(ctx, node, &tp_names, &tp_count);
+    /* A generic type's QN carries its arity, as the extractor writes it
+     * (emit_class_def): `class Svc<T>` is Svc`1, so its own methods resolve. */
+    if (tp_count > 0 && ctx->enclosing_class_qn) {
+        ctx->enclosing_class_qn =
+            cbm_arena_sprintf(ctx->arena, "%s`%d", ctx->enclosing_class_qn, tp_count);
+    }
     if (tp_count > 0) {
         const CBMType **args =
             (const CBMType **)cbm_arena_alloc(ctx->arena, (size_t)(tp_count + 1) * sizeof(*args));
@@ -3562,6 +3632,12 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
                     TSNode pn = ts_node_child_by_field_name(p, "name", 4);
                     if (!ts_node_is_null(pn))
                         cls_short = cs_node_text(ctx, pn);
+                    /* A generic type's QN carries its arity (Box`1). */
+                    const char **tpn = NULL;
+                    int tpc = 0;
+                    cs_collect_type_params(ctx, p, &tpn, &tpc);
+                    if (cls_short && tpc > 0)
+                        cls_short = cbm_arena_sprintf(ctx->arena, "%s`%d", cls_short, tpc);
                     break;
                 }
                 p = ts_node_parent(p);
@@ -3737,9 +3813,9 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
             CBMRegisteredType rt;
             memset(&rt, 0, sizeof(rt));
             rt.qualified_name = d->qualified_name;
-            rt.short_name = d->name;
-            rt.namespace_qn =
-                cs_top_level_namespace(d->qualified_name, d->name, module_qn, d->decl_namespace);
+            rt.short_name = cs_registered_short_name(d->qualified_name, d->name);
+            rt.namespace_qn = cs_top_level_namespace(d->qualified_name, rt.short_name, module_qn,
+                                                     d->decl_namespace);
             rt.is_interface = (strcmp(d->label, "Interface") == 0);
             if (d->base_classes) {
                 int bc = 0;
@@ -3938,8 +4014,8 @@ static void cs_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDe
             CBMRegisteredType rt;
             memset(&rt, 0, sizeof(rt));
             rt.qualified_name = d->qualified_name;
-            rt.short_name = d->short_name;
-            rt.namespace_qn = cs_top_level_namespace(d->qualified_name, d->short_name,
+            rt.short_name = cs_registered_short_name(d->qualified_name, d->short_name);
+            rt.namespace_qn = cs_top_level_namespace(d->qualified_name, rt.short_name,
                                                      d->def_module_qn, d->namespace_name);
             rt.is_interface = d->is_interface || (strcmp(d->label, "Interface") == 0);
             if (d->embedded_types && *d->embedded_types) {
