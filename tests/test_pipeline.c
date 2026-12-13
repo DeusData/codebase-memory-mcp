@@ -12617,6 +12617,92 @@ TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354) {
     PASS();
 }
 
+/* An edge of `type` from `src` to `tgt` (QNs under `<project>.src.store.`)
+ * whose properties hold `fragment` (NULL: any). */
+static bool ts_store_edge(cbm_store_t *s, const char *project, const char *src, const char *tgt,
+                          const char *type, const char *fragment) {
+    char src_qn[512];
+    char tgt_qn[512];
+    snprintf(src_qn, sizeof(src_qn), "%s.src.store.%s", project, src);
+    snprintf(tgt_qn, sizeof(tgt_qn), "%s.src.store.%s", project, tgt);
+    cbm_node_t a = {0};
+    cbm_node_t b = {0};
+    bool found = false;
+    if (cbm_store_find_node_by_qn(s, project, src_qn, &a) == CBM_STORE_OK &&
+        cbm_store_find_node_by_qn(s, project, tgt_qn, &b) == CBM_STORE_OK) {
+        cbm_edge_t *edges = NULL;
+        int n = 0;
+        cbm_store_find_edges_by_source_type(s, a.id, type, &edges, &n);
+        for (int i = 0; i < n && !found; i++) {
+            found = edges[i].target_id == b.id &&
+                    (!fragment ||
+                     (edges[i].properties_json && strstr(edges[i].properties_json, fragment)));
+        }
+        cbm_store_free_edges(edges, n);
+    }
+    cbm_node_free_fields(&a);
+    cbm_node_free_fields(&b);
+    return found;
+}
+
+/* Interface methods and abstract methods are definitions: a call typed through
+ * the interface or the abstract class resolves to them, and an implementation
+ * OVERRIDEs them, both a class member and a member of an object literal assigned
+ * to a variable annotated with the interface. */
+TEST(pipeline_ts_interface_and_abstract_methods_are_definitions) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ts_iface_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "src/store.ts",
+                    "export interface Store {\n"
+                    "  saveUniqueKlm(x: number): void;\n"
+                    "}\n"
+                    "export abstract class Base {\n"
+                    "  abstract loadUniqueKlm(): void;\n"
+                    "}\n"
+                    "export class Impl implements Store {\n"
+                    "  saveUniqueKlm(x: number): void {}\n"
+                    "}\n"
+                    "export const literal: Store = {\n"
+                    "  saveUniqueKlm(x: number) {},\n"
+                    "};\n"
+                    "export function useStore(s: Store): void {\n"
+                    "  s.saveUniqueKlm(1);\n"
+                    "}\n"
+                    "export function useBase(b: Base): void {\n"
+                    "  b.loadUniqueKlm();\n"
+                    "}\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ts_iface.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    bool via_iface = ts_store_edge(s, project, "useStore", "Store.saveUniqueKlm", "CALLS",
+                                   "\"strategy\":\"lsp_");
+    bool via_abstract =
+        ts_store_edge(s, project, "useBase", "Base.loadUniqueKlm", "CALLS", "\"strategy\":\"lsp_");
+    bool class_override =
+        ts_store_edge(s, project, "Impl.saveUniqueKlm", "Store.saveUniqueKlm", "OVERRIDE", NULL);
+    bool literal_override =
+        ts_store_edge(s, project, "saveUniqueKlm", "Store.saveUniqueKlm", "OVERRIDE", NULL);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_TRUE(via_iface);
+    ASSERT_TRUE(via_abstract);
+    ASSERT_TRUE(class_override);
+    ASSERT_TRUE(literal_override);
+    PASS();
+}
+
 /* Issue #2297: a call through `import { foo as fooShared }` produced no CALLS
  * edge, so trace_path(foo, inbound) missed the caller. End to end through the
  * real pipeline: the renamed call, an app-local wrapper that shares the
@@ -41290,6 +41376,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_tsjs_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916);
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
+    RUN_TEST(pipeline_ts_interface_and_abstract_methods_are_definitions);
     RUN_TEST(pipeline_ts_renamed_import_call_issue2297);
     RUN_TEST(pipeline_ts_param_property_injection_issue514);
     RUN_TEST(pipeline_python_receiver_suppresses_weak_method_edge);

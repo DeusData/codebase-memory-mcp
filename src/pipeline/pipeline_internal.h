@@ -1188,6 +1188,14 @@ int cbm_pipeline_implements_go(cbm_pipeline_ctx_t *ctx);
  * parallel per-file resolve — the two venues must never diverge. */
 const char *cbm_semantic_base_edge_type(const cbm_gbuf_node_t *base_node);
 
+/* A function carrying a base type is a member of an object literal that a
+ * variable declares to be that type (TS `const ops: Ops = { m() {} }`,
+ * extract_defs.c ts_literal_member_type): it implements the type's method of
+ * its own name, an OVERRIDE edge read from `read` and written to `write`.
+ * Returns the edges written. Both venues call it. */
+int cbm_semantic_member_override(const cbm_gbuf_t *read, cbm_gbuf_t *write,
+                                 const cbm_gbuf_node_t *member, const cbm_gbuf_node_t *type);
+
 /* Explicit-language override detection on the full graph (serial tail).
  * For every IMPLEMENTS/INHERITS edge whose source is a non-Go class, matches
  * the class's DEFINES_METHOD children by name against the base's and creates
