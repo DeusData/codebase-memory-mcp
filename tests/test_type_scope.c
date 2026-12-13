@@ -443,12 +443,14 @@ TEST(type_scope_engine_table_rows) {
             ASSERT_NULL(regs.by_engine[e]);
         }
     }
-    ASSERT_STR_EQ(built, "go python c cs ts java ruby");
+    ASSERT_STR_EQ(built, "go python c cs ts java ruby php");
     ASSERT(cbm_pxc_registry_for_lang(&regs, CBM_LANG_CUDA) == regs.by_engine[c_row]);
     ASSERT(cbm_pxc_registry_for_lang(&regs, CBM_LANG_TSX) == regs.by_engine[js_row]);
     ASSERT_NULL(cbm_pxc_registry_for_lang(&regs, CBM_LANG_RUST)); /* lazy */
     ASSERT_NULL(cbm_pxc_registry_for_lang(&regs, CBM_LANG_KOTLIN));
-    ASSERT_NULL(cbm_pxc_registry_for_lang(&regs, CBM_LANG_PHP));
+    ASSERT(cbm_pxc_registry_for_lang(&regs, CBM_LANG_PHP) ==
+           regs.by_engine[cbm_pxc_engine_of_lang(CBM_LANG_PHP)]);
+    ASSERT_NOT_NULL(cbm_pxc_registry_for_lang(&regs, CBM_LANG_PHP));
     ASSERT(cbm_pxc_registry_for_lang(&regs, CBM_LANG_RUBY) ==
            regs.by_engine[cbm_pxc_engine_of_lang(CBM_LANG_RUBY)]);
     ASSERT_NOT_NULL(cbm_pxc_registry_for_lang(&regs, CBM_LANG_RUBY));
@@ -1041,7 +1043,7 @@ static uint64_t ts_reach_work(int n, bool fan) {
     CBMLSPDef *sel = cbm_pxc_filter_defs_for_file(idx, defs, CBM_LANG_GO, NULL, own,
                                                   fan ? imps : NULL, fan ? n : 0, &out, &ok);
     uint64_t work = cbm_pxc_test_reach_work() - before;
-    free(sel);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, sel);
     free(imps);
     cbm_pxc_free_module_def_index(idx);
     free(defs);

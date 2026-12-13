@@ -10728,15 +10728,27 @@ TEST(trace_evidence_strategy_class_vocabulary_is_closed) {
         ASSERT_NOT_NULL(cls);
         ASSERT_STR_EQ(cls, "lsp");
     }
-    static const char *const lang[] = {"php_self_static", "php_static_resolved",
-                                       "perl_method_static", "perl_method_typed"};
+    /* An engine that resolves by its own language's rules (one sample per
+     * engine prefix: PHP, Perl, Ruby, C#), and the PROVEN answers of the
+     * shared scope layer, bound by the language's scope rules
+     * (src/pipeline/site_bind.c writes both names). */
+    static const char *const lang[] = {
+        "php_self_static",    "php_static_resolved", "perl_method_static", "perl_method_typed",
+        "ruby_self_dispatch", "cs_method_typed",     "include_scope",      "import_scope"};
     for (size_t i = 0; i < sizeof(lang) / sizeof(lang[0]); i++) {
         const char *cls = cbm_mcp_edge_strategy_class(lang[i]);
         ASSERT_NOT_NULL(cls);
         ASSERT_STR_EQ(cls, "language_rule");
     }
-    static const char *const heur[] = {"callee_suffix", "field_type_hint", "service_pattern",
-                                       "fastapi_depends"};
+    /* Name and shape matches. Also: the scope layer's POSSIBLE answers; the
+     * C# engine's last resort (cs_free_func_fallback takes any free function
+     * of that short name in the registry, scored by a shared module prefix:
+     * a name guess, not a rule of the language, so it is the one cs_ name
+     * that is not a language rule); Python's lexical_scope, a lookup by name
+     * in the registry's chain. */
+    static const char *const heur[] = {
+        "callee_suffix",     "field_type_hint",  "service_pattern",       "fastapi_depends",
+        "include_scope_may", "import_scope_may", "cs_free_func_fallback", "lexical_scope"};
     for (size_t i = 0; i < sizeof(heur) / sizeof(heur[0]); i++) {
         const char *cls = cbm_mcp_edge_strategy_class(heur[i]);
         ASSERT_NOT_NULL(cls);
@@ -10927,6 +10939,80 @@ TEST(tool_trace_path_evidence_is_opt_in_and_class_mapped) {
     free(ev_json_txt);
     free(ev_json);
     cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* The evidence class of an answer of the shared scope layer, through the real
+ * pipeline. A Scala object's own member over a wildcard import is PROVEN by the
+ * language's scope rules (src/pipeline/site_bind.c writes the strategy
+ * import_scope), so trace_path publishes it as "language_rule", like a call an
+ * engine resolves by its language's rules. Were the scope layer's strategy
+ * renamed, the class would fall back to "heuristic" and this test would fail. */
+TEST(tool_trace_path_scope_layer_answer_is_language_rule) {
+    char tmp[256] = "/tmp/cbm-mcp-scope-class-XXXXXX";
+    char cache[256] = "/tmp/cbm-mcp-scope-class-cache-XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    ASSERT_NOT_NULL(cbm_mkdtemp(cache));
+    const char *saved = getenv("CBM_CACHE_DIR");
+    char *saved_copy = saved ? strdup(saved) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    ASSERT_EQ(th_write_file(TH_PATH(tmp, "src/a/b/Util.scala"),
+                            "package a.b\n\nobject Util {\n  def helper(x: Int): Int = x + 1\n"
+                            "  def twice(x: Int): Int = helper(helper(x))\n}\n"),
+              0);
+    ASSERT_EQ(th_write_file(TH_PATH(tmp, "src/c/Shadow.scala"),
+                            "package c\n\nimport a.b.Util._\n\nobject Shadow {\n"
+                            "  def helper(x: Int): Int = x - 1\n"
+                            "  def run(): Int = helper(1) + twice(2)\n}\n"),
+              0);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    char args[1024];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\",\"mode\":\"full\"}", tmp);
+    char *out = cbm_mcp_handle_tool(srv, "index_repository", args);
+    ASSERT_NOT_NULL(out);
+    ASSERT(response_contains_json_fragment(out, "\"status\":\"indexed\""));
+    free(out);
+    char *project = cbm_project_name_from_path(tmp);
+    ASSERT_NOT_NULL(project);
+    snprintf(args, sizeof(args),
+             "{\"project\":\"%s\",\"function_name\":\"run\",\"direction\":\"outbound\","
+             "\"include_evidence\":true,\"format\":\"json\"}",
+             project);
+    out = cbm_mcp_handle_tool(srv, "trace_path", args);
+    ASSERT_NOT_NULL(out);
+    char *txt = extract_text_content(out);
+    ASSERT_NOT_NULL(txt);
+    yyjson_doc *doc = yyjson_read(txt, strlen(txt), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *callees = yyjson_obj_get(yyjson_doc_get_root(doc), "callees");
+    ASSERT_NOT_NULL(callees);
+    yyjson_val *cols = yyjson_obj_get(callees, "cols");
+    ASSERT_NOT_NULL(cols);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_arr_get(cols, 2)), "strategy");
+    /* the object's own helper (bound by the scope layer; a lookup by name
+     * alone would pick Util.helper) and the wildcard import's twice: both
+     * proven */
+    static const char *const proven[] = {"helper", "twice"};
+    for (size_t i = 0; i < sizeof(proven) / sizeof(proven[0]); i++) {
+        const char *prefix = NULL;
+        yyjson_val *row = trace_grouped_row_named(callees, proven[i], &prefix);
+        ASSERT_NOT_NULL(row);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_arr_get(row, 2)), "language_rule");
+        ASSERT_EQ((int)(yyjson_get_real(yyjson_arr_get(row, 3)) * 100.0 + 0.5), 95);
+    }
+    /* the internal name never reaches the client */
+    ASSERT_NULL(strstr(txt, "import_scope"));
+    yyjson_doc_free(doc);
+    free(txt);
+    free(out);
+    cbm_mcp_server_free(srv);
+    cleanup_project_db(cache, project);
+    restore_cache_dir(saved_copy);
+    free(saved_copy);
+    free(project);
+    th_rmtree(tmp);
+    cbm_rmdir(cache);
     PASS();
 }
 
@@ -29493,6 +29579,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_call_path_resolves_cpp_scoped_name);
     RUN_TEST(tool_get_code_snippet_path_input_points_to_file_outline);
     RUN_TEST(trace_evidence_strategy_class_vocabulary_is_closed);
+    RUN_TEST(tool_trace_path_scope_layer_answer_is_language_rule);
     RUN_TEST(tool_trace_path_evidence_is_opt_in_and_class_mapped);
     RUN_TEST(tool_trace_path_reads_only_relevant_unresolved_evidence);
     RUN_TEST(tool_trace_path_truncated_evidence_is_conservative);
