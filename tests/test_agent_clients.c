@@ -1463,6 +1463,21 @@ TEST(client_adapter_opencode_bounds_a_hung_hook_augment_child) {
     PASS();
 }
 
+/* #3327: GUI hosts on Windows have no attached console, so child_process.spawn
+ * allocates a visible console window on every call unless windowsHide is set. */
+TEST(client_adapter_hides_windows_console_on_spawn_issue3327) {
+    char *oc = cbm_client_adapter_opencode("C:\\bin\\codebase-memory-mcp.exe");
+    ASSERT_NOT_NULL(oc);
+    ASSERT_NOT_NULL(strstr(oc, "windowsHide: true"));
+    free(oc);
+
+    char *pi = cbm_client_adapter_pi("C:\\bin\\codebase-memory-mcp.exe");
+    ASSERT_NOT_NULL(pi);
+    ASSERT_NOT_NULL(strstr(pi, "windowsHide: true"));
+    free(pi);
+    PASS();
+}
+
 /* Empty/NULL inputs must not produce a module at all. */
 TEST(client_adapter_rejects_missing_binary_path) {
     ASSERT_NULL(cbm_client_adapter_pi(NULL));
@@ -1514,5 +1529,6 @@ SUITE(agent_clients) {
     RUN_TEST(client_adapter_opencode_v2_adds_no_note_to_the_compaction);
     RUN_TEST(client_adapter_opencode_v2_append_result_never_creates_note_only_content);
     RUN_TEST(client_adapter_opencode_bounds_a_hung_hook_augment_child);
+    RUN_TEST(client_adapter_hides_windows_console_on_spawn_issue3327);
     RUN_TEST(client_adapter_rejects_missing_binary_path);
 }
