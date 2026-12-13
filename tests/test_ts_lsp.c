@@ -5365,6 +5365,100 @@ TEST(tslsp_scope_destructured_member_calls_method) {
     PASS();
 }
 
+TEST(tslsp_static_getter_chain_same_file) {
+    static const char source[] =
+        "class LocalService {\n"
+        "    private static shared: LocalService = new LocalService();\n"
+        "    static get instance(): LocalService { return this.shared; }\n"
+        "    static create(): LocalService { return this.shared; }\n"
+        "    runLocal(): void {}\n"
+        "}\n"
+        "export function localViaGetter(): void {\n"
+        "    LocalService.instance.runLocal();\n"
+        "}\n"
+        "export function localViaFactory(): void {\n"
+        "    LocalService.create().runLocal();\n"
+        "}\n"
+        "export function localViaTypedVariable(): void {\n"
+        "    const service: LocalService = LocalService.instance;\n"
+        "    service.runLocal();\n"
+        "}\n"
+        "export function localViaUntypedVariable(): void {\n"
+        "    const service = LocalService.instance;\n"
+        "    service.runLocal();\n"
+        "}\n";
+    CBMFileResult *r = extract_ts(source);
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "localViaGetter", "LocalService.runLocal"), 0);
+    ASSERT_GTE(require_resolved(r, "localViaFactory", "LocalService.runLocal"), 0);
+    ASSERT_GTE(require_resolved(r, "localViaTypedVariable", "LocalService.runLocal"), 0);
+    ASSERT_GTE(require_resolved(r, "localViaUntypedVariable", "LocalService.runLocal"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tslsp_static_getter_chain_cross_file) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.service.SharedService",
+         .short_name = "SharedService",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .method_names_str = "instance|runShared"},
+        {.qualified_name = "test.service.SharedService.instance",
+         .short_name = "instance",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.SharedService",
+         .return_types = "SharedService"},
+        {.qualified_name = "test.service.SharedService.runShared",
+         .short_name = "runShared",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.SharedService",
+         .return_types = "void"},
+        {.qualified_name = "test.consumer.crossViaGetter",
+         .short_name = "crossViaGetter",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.crossViaTypedVariable",
+         .short_name = "crossViaTypedVariable",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"SharedService"};
+    const char *imp_qns[] = {"test.service"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    ASSERT_NOT_NULL(reg);
+
+    static const char consumer_src[] =
+        "import { SharedService } from './service';\n"
+        "export function crossViaGetter(): void {\n"
+        "    SharedService.instance.runShared();\n"
+        "}\n"
+        "export function crossViaTypedVariable(): void {\n"
+        "    const service: SharedService = SharedService.instance;\n"
+        "    service.runShared();\n"
+        "}\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross_with_registry(&arena, consumer_src, (int)strlen(consumer_src),
+                                       "test.consumer", false, false, false, reg, defs, NDEFS,
+                                       imp_names, imp_qns, 1, NULL, &out);
+    ASSERT_TRUE(has_exact_resolved(&out, "test.consumer.crossViaGetter",
+                                   "test.service.SharedService.runShared", "lsp_ts_method"));
+    ASSERT_TRUE(has_exact_resolved(&out, "test.consumer.crossViaTypedVariable",
+                                   "test.service.SharedService.runShared", "lsp_ts_method"));
+    cbm_arena_destroy(&arena);
+    PASS();
+}
 /* ── Suite registration ────────────────────────────────────────────────────── */
 
 SUITE(ts_lsp) {
@@ -5861,4 +5955,6 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_ts_ordinary_same_leaf_calls_join_by_exact_site);
     RUN_TEST(tslsp_tsx_ordinary_same_leaf_calls_join_by_exact_site);
     RUN_TEST(tslsp_scope_destructured_member_calls_method);
+    RUN_TEST(tslsp_static_getter_chain_same_file);
+    RUN_TEST(tslsp_static_getter_chain_cross_file);
 }

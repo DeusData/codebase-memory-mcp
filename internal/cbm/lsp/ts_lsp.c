@@ -2210,6 +2210,26 @@ static const CBMType *ts_method_signature_for_receiver(TSLSPContext *ctx, const 
     return substituted ? substituted : method->signature;
 }
 
+static const CBMType *return_type_of(CBMArena *arena, const CBMType *sig);
+
+/* If a member receiver evaluated to a zero-arg function type (e.g. a cross-file
+ * static or instance getter whose AST is not in this file), unwrap its return
+ * type so chained accesses like `SharedService.instance.runShared()` resolve. */
+static const CBMType *ts_unwrap_getter_receiver(CBMArena *arena, const CBMType *recv,
+                                                const char *member_name) {
+    if (!recv || recv->kind != CBM_TYPE_FUNC)
+        return recv;
+    if (recv->data.func.param_types && recv->data.func.param_types[0])
+        return recv;
+    if (member_name &&
+        (strcmp(member_name, "call") == 0 || strcmp(member_name, "apply") == 0 ||
+         strcmp(member_name, "bind") == 0)) {
+        return recv;
+    }
+    const CBMType *ret = return_type_of(arena, recv);
+    return (ret && !cbm_type_is_unknown(ret)) ? ret : recv;
+}
+
 /* Return the function signature selected at this call site.  This is the
  * single boundary shared by chained return typing and contextual callback
  * typing; both must observe the same overload as edge resolution. */
@@ -2239,7 +2259,8 @@ static const CBMType *ts_signature_for_call(TSLSPContext *ctx, TSNode function, 
             }
         }
 
-        const CBMType *recv = ts_eval_expr_type(ctx, object);
+        const CBMType *recv =
+            ts_unwrap_getter_receiver(ctx->arena, ts_eval_expr_type(ctx, object), method_name);
         const CBMRegisteredFunc *method = ts_lookup_method_for_call(ctx, recv, method_name, args);
         const CBMType *signature = ts_method_signature_for_receiver(ctx, recv, method);
         /* Callable fields still use ordinary member typing. Reuse the receiver
@@ -2377,8 +2398,9 @@ const CBMType *ts_eval_expr_type(TSLSPContext *ctx, TSNode node) {
         TSNode obj = ts_node_child_by_field_name(node, "object", TS_LSP_FIELD_LEN("object"));
         TSNode prop = ts_node_child_by_field_name(node, "property", TS_LSP_FIELD_LEN("property"));
         if (!ts_node_is_null(obj) && !ts_node_is_null(prop)) {
-            const CBMType *recv = ts_eval_expr_type(ctx, obj);
             char *pname = node_text(ctx, prop);
+            const CBMType *recv =
+                ts_unwrap_getter_receiver(ctx->arena, ts_eval_expr_type(ctx, obj), pname);
             if (pname)
                 result = lookup_member_type(ctx, recv, pname);
         }
@@ -3062,7 +3084,8 @@ static void resolve_call_at(TSLSPContext *ctx, TSNode call_node) {
                     }
                 }
                 // Type-based dispatch.
-                const CBMType *recv = ts_eval_expr_type(ctx, obj);
+                const CBMType *recv =
+                    ts_unwrap_getter_receiver(ctx->arena, ts_eval_expr_type(ctx, obj), mname);
                 const CBMRegisteredFunc *f = ts_lookup_method_for_call(ctx, recv, mname, args);
 
                 if (f) {
@@ -6020,6 +6043,28 @@ static int ts_collect_param_properties(TSLSPContext *ctx, TSNode m, const char *
     return count;
 }
 
+/* Return the declared type of a getter `method_definition` (`get prop(): T`),
+ * or unknown for ordinary methods, setters, or untyped getters. */
+static const CBMType *ts_getter_return_type(TSLSPContext *ctx, TSNode m) {
+    uint32_t cc = ts_node_child_count(m);
+    bool is_getter = false;
+    for (uint32_t ci = 0; ci < cc; ci++) {
+        if (strcmp(ts_node_type(ts_node_child(m, ci)), "get") == 0) {
+            is_getter = true;
+            break;
+        }
+    }
+    if (!is_getter)
+        return cbm_type_unknown();
+    TSNode rnode = ts_node_child_by_field_name(m, "return_type", TS_LSP_FIELD_LEN("return_type"));
+    if (ts_node_is_null(rnode))
+        return cbm_type_unknown();
+    TSNode tn = strcmp(ts_node_type(rnode), "type_annotation") == 0
+                    ? ts_node_named_child(rnode, 0)
+                    : rnode;
+    return ts_node_is_null(tn) ? cbm_type_unknown() : ts_parse_type_node(ctx, tn);
+}
+
 // AST sweep: walk class/interface bodies to collect field names+types and refine
 // embedded_types / type_param_names.
 static void ast_sweep_shapes(TSLSPContext *ctx, TSNode root, CBMTypeRegistry *reg) {
@@ -6129,8 +6174,19 @@ static void ast_sweep_shapes(TSLSPContext *ctx, TSNode root, CBMTypeRegistry *re
                 continue;
             }
 
-            // Constructor parameter properties are class fields too (#514).
+            // Constructor parameter properties and typed getters are class fields too (#514, #3009).
             if (!is_interface && strcmp(mk, "method_definition") == 0) {
+                const CBMType *getter_type = ts_getter_return_type(ctx, m);
+                if (!cbm_type_is_unknown(getter_type)) {
+                    TSNode gname =
+                        ts_node_child_by_field_name(m, "name", TS_LSP_FIELD_LEN("name"));
+                    char *gnm = ts_node_is_null(gname) ? NULL : node_text(ctx, gname);
+                    if (gnm) {
+                        field_names[field_count] = gnm;
+                        field_types[field_count] = getter_type;
+                        field_count++;
+                    }
+                }
                 field_count =
                     ts_collect_param_properties(ctx, m, field_names, field_types, field_count, 63);
                 continue;
