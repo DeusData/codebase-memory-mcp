@@ -880,6 +880,10 @@ bool cbm_pipeline_http_client_call_url(const cbm_gbuf_t *gbuf, const char *proje
  * behind both passes' HTTP_CALLS / ASYNC_CALLS props (pass_parallel.c). */
 void cbm_pipeline_close_call_props(char *props, int n, const CBMCall *call, bool with_line);
 
+/* An infra Route node's props into `props` (`n` bytes): {"source":"infra"}
+ * plus the string ref's key path, JSON-escaped, when it has one. */
+void cbm_pipeline_infra_route_props(char *props, int n, const char *key_path);
+
 /* Go 1.22 ServeMux registrations may name a method and a host before the path
  * ("POST /v1/x", "GET api.example.com/v1/x", #2537). For a Go `Handle` /
  * `HandleFunc` call, the path inside its first argument; NULL for any other
