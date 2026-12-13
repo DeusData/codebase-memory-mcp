@@ -634,7 +634,7 @@ static const char *resolve_as_class(const cbm_registry_t *reg, const char *name,
                                     const char *module_qn, const char **imp_keys,
                                     const char **imp_vals, int imp_count, CBMLanguage lang) {
     cbm_resolution_t res =
-        cbm_registry_resolve_lang(reg, name, module_qn, imp_keys, imp_vals, imp_count, lang);
+        cbm_registry_resolve_base(reg, name, module_qn, imp_keys, imp_vals, imp_count, lang);
     if (!res.qualified_name || res.qualified_name[0] == '\0') {
         return NULL;
     }
@@ -2440,8 +2440,13 @@ static void emit_http_async_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t
                                          const CBMCall *call, const cbm_resolution_t *res,
                                          cbm_svc_kind_t svc, const char *arg) {
     const char *edge_type = (svc == CBM_SVC_HTTP) ? "HTTP_CALLS" : "ASYNC_CALLS";
-    const char *method =
-        (svc == CBM_SVC_HTTP) ? cbm_service_pattern_http_method(call->callee_name) : NULL;
+    const char *method = NULL;
+    if (svc == CBM_SVC_HTTP) {
+        method = cbm_service_pattern_http_method(call->callee_name);
+        if (!method && res && res->qualified_name) {
+            method = cbm_service_pattern_http_method(res->qualified_name);
+        }
+    }
     const char *broker =
         (svc == CBM_SVC_ASYNC) ? cbm_service_pattern_broker(res->qualified_name) : NULL;
 
@@ -4046,8 +4051,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                     /* Swift initializer calls only — see pass_calls.c */
                                     lang == CBM_LANG_SWIFT;
         /* Bare-call local-binding suppression — see the note in pass_calls.c.
-         * This gate MUST stay identical to the one there. */
-        bool suppress_weak_local_binding = lang == CBM_LANG_PYTHON;
+         * The shared helper keeps this gate identical to the one there. */
+        bool suppress_weak_local_binding = cbm_weak_local_binding_guard_lang(lang);
         /* The member guard's one exemption — MUST match pass_calls.c exactly. */
         /* #1355: same guard as pass_calls.c, and joined to drop_plain_call for
          * the same reason — a `continue` here would also skip route/HTTP/CONFIG
@@ -4106,12 +4111,14 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                          CBM_SVC_HTTP, client_url);
             continue;
         }
-        /* A PHP call on a proven vendor class is classified by that class
-         * (#1186): it skipped the registry above, so the route-verb fallback
-         * would otherwise mint a route registration for
-         * `GuzzleClient::get('/x')`. MUST match pass_calls.c. */
+        /* A PHP call on a proven vendor class (#1186) or a Rust call on a proven
+         * external crate client (#3114) is classified by that external QN: it
+         * skipped the registry above, so the route-verb fallback would otherwise
+         * mint a route registration for `GuzzleClient::get('/x')` or
+         * `client.get("/x")`. MUST match pass_calls.c. */
         cbm_svc_kind_t csvc;
-        const char *svc_name = cbm_pipeline_service_name(call, lsp_target ? NULL : lsp, &csvc);
+        const char *svc_name = cbm_pipeline_service_name(call, lsp_target ? NULL : lsp,
+                                                         !lsp_target && rust_external, &csvc);
         if (csvc == CBM_SVC_HTTP || csvc == CBM_SVC_ASYNC) {
             const char *cu = call->first_string_arg;
             bool chas_url = cu && cu[0] != '\0' &&
@@ -4187,12 +4194,19 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 /* The target here is the SOURCE itself (nothing resolved), so
                  * the plain-CALLS fall-through for a route-verb call without a
                  * route path (`cache.get(key)`) would be a self-loop; that holds
-                 * for #2053's LSP-external Rust calls too. Suppress it always;
-                 * route/HTTP/service classification is unchanged. */
-                site_evidence->calls_emitted |=
-                    emit_service_edge(ws->local_edge_buf, source_node, source_node, call, &fake_res,
-                                      module_qn, rc->project_name, rc->registry, rc->main_gbuf,
-                                      imp_keys, imp_vals, imp_count, true, route_mount, lang);
+                 * for #2053's LSP-external Rust calls too. Suppress it always.
+                 * For a proven non-HTTP Rust external symbol (e.g. HashMap::get),
+                 * skip route registration (assumes no router crate is seeded in
+                 * rust_crates_seed.c) while still allowing arg-URL folding
+                 * (e.g. reqwest::Client::post(make_url(...)), #3115). */
+                if (rust_external) {
+                    detect_url_in_args(ws->local_edge_buf, source_node, call, CBM_SVC_NONE, false);
+                } else {
+                    site_evidence->calls_emitted |= emit_service_edge(
+                        ws->local_edge_buf, source_node, source_node, call, &fake_res, module_qn,
+                        rc->project_name, rc->registry, rc->main_gbuf, imp_keys, imp_vals,
+                        imp_count, true, route_mount, lang);
+                }
             } else if (cbm_service_pattern_is_global_fetch(call->callee_name)) {
                 /* Native `fetch()` (#856): only the global API once resolution
                  * has failed to find a local/imported `fetch`. Call the low-level
@@ -5095,6 +5109,16 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         char *module_qn =
             cbm_pipeline_fqn_module_dir(rc->project_name, rel, pp_module_is_dir(lang));
 
+        const char *project_names[CBM_SZ_256];
+        if (lang == CBM_LANG_RUST) {
+            const cbm_pipeline_ctx_t view = {.gbuf = (cbm_gbuf_t *)rc->main_gbuf,
+                                             .project_name = rc->project_name};
+            /* Fill first, then publish (see pass_calls.c). */
+            int project_name_count = cbm_pipeline_rust_project_import_names(
+                &view, rel, &result->imports, project_names, CBM_SZ_256);
+            cbm_registry_project_names_begin(project_names, project_name_count);
+        }
+
         /* ── Cross-file LSP (FUSED) ─────────────────────────────
          * Runs BEFORE resolve_file_calls so its additions to
          * result->resolved_calls are picked up by
@@ -5260,6 +5284,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         cbm_registry_reach_cache_end();
         cbm_registry_import_map_cache_end();
         cbm_registry_resolve_cache_end();
+        cbm_registry_project_names_end();
 
         free(module_qn);
         cbm_pipeline_php_vendor_names_free(&php_vendor);

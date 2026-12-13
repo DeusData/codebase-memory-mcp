@@ -9,6 +9,7 @@
 #include "foundation/compat_fs.h"
 #include "foundation/log.h"
 #include "foundation/platform.h"
+#include "foundation/subprocess.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -22,7 +23,6 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include "foundation/subprocess.h"
 #include "foundation/win_utf8.h"
 #include <windows.h>
 #else
@@ -1307,17 +1307,8 @@ static bool bootstrap_production_spawn(void *context,
     return true;
 }
 #else
-static void bootstrap_child_close_fds(void) {
-    long open_max = sysconf(_SC_OPEN_MAX);
-    if (open_max < 0 || open_max > 1048576L) {
-        open_max = 65536L;
-    }
-    for (int fd = 3; fd < open_max; fd++) {
-        (void)close(fd);
-    }
-}
-
-static void bootstrap_daemon_grandchild(const cbm_daemon_bootstrap_launch_spec_t *spec) {
+static void bootstrap_daemon_grandchild(const cbm_daemon_bootstrap_launch_spec_t *spec,
+                                        long max_fd) {
     (void)umask(077);
     sigset_t empty;
     (void)sigemptyset(&empty);
@@ -1330,7 +1321,7 @@ static void bootstrap_daemon_grandchild(const cbm_daemon_bootstrap_launch_spec_t
     if (null_fd > STDERR_FILENO) {
         (void)close(null_fd);
     }
-    bootstrap_child_close_fds();
+    (void)cbm_posix_close_fds_from(STDERR_FILENO + 1, max_fd);
     execv(spec->executable_path, (char *const *)spec->argv);
     _exit(127);
 }
@@ -1341,6 +1332,11 @@ static bool bootstrap_production_spawn(void *context,
     if (!spec || !spec->detached || spec->inherit_standard_handles || spec->use_shell) {
         return false;
     }
+    /* Read the loop bound before fork(): the client relaunches its daemon
+     * from a worker thread (#1784), and sysconf() is not async-signal-safe in
+     * the fork child of a multi-threaded process. The sweep itself is the
+     * subprocess one: a single close_range(2) where the kernel has it. */
+    long max_fd = cbm_posix_fd_close_cap();
     pid_t first = fork();
     if (first < 0) {
         return false;
@@ -1356,7 +1352,7 @@ static bool bootstrap_production_spawn(void *context,
         if (daemon > 0) {
             _exit(0);
         }
-        bootstrap_daemon_grandchild(spec);
+        bootstrap_daemon_grandchild(spec, max_fd);
     }
 
     int status = 0;
@@ -1406,6 +1402,12 @@ void cbm_daemon_bootstrap_spawn_override_set_for_test(cbm_daemon_bootstrap_spawn
 static bool bootstrap_seam_spawn(void *context, const cbm_daemon_bootstrap_launch_spec_t *spec) {
     (void)context;
     return g_bootstrap_spawn_override_for_test(g_bootstrap_spawn_override_context_for_test, spec);
+}
+
+bool cbm_daemon_bootstrap_production_spawn_for_test(
+    const cbm_daemon_bootstrap_launch_spec_t *spec) {
+    bootstrap_production_context_t context = {0};
+    return bootstrap_production_spawn(&context, spec);
 }
 #endif
 

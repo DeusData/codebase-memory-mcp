@@ -532,12 +532,12 @@ echo "=== Step 5: parent-death watchdog regression (#406/#407) ==="
 make -j"$NPROC" -f Makefile.cbm cbm TEST_SEAMS=1 ${MAKE_ARGS[@]+"${MAKE_ARGS[@]}"}
 WATCHDOG_BINARY="$ROOT/$BUILD_DIR/codebase-memory-mcp"
 
-# Steps 5, 5-alloc, 5a, 5b, 5c, 5e, 5f, 6 are independent read-only-binary
+# Steps 5, 5-alloc, 5a, 5b, 5c, 5c2, 5e, 5f, 6 are independent read-only-binary
 # regression guards (each isolates its cache/runtime via cbm_test_runtime_init
 # or mktemp). Running them concurrently across $NPROC workers (LPT-ordered,
 # Step 5e first) cuts ~1m of serial tail on macOS/LSan/Intel while preserving
 # identical coverage and canonical deterministic banner output order.
-# Step 5d (#1388) remains deliberately non-gating — see tests/test_hook_conflict_notice.sh.
+# Step 5d (#1388) remains a non-gating record in the table, not a CI test.
 STEP5_JOBS="$NPROC"
 if [ "${CBM_CONTRACTS_SEQUENTIAL:-0}" = "1" ]; then
     STEP5_JOBS=1
@@ -556,7 +556,7 @@ import tempfile
 root, bash_bin, jobs_s, binary, build_dir = sys.argv[1:6]
 jobs = max(1, int(jobs_s))
 
-# (banner or None if already printed, cmd list, extra env dict, weight for LPT)
+# (banner or None if already printed, cmd list or None for a record, extra env, LPT weight)
 GUARDS = [
     (None, [bash_bin, f"{root}/tests/test_parent_watchdog.sh"], {"CBM_TEST_BINARY": binary}, 18),
     ("Step 5-alloc: production allocator contract (mimalloc #1341 + local patches)",
@@ -567,6 +567,15 @@ GUARDS = [
      [bash_bin, f"{root}/tests/test_worker_watchdog.sh"], {"CBM_TEST_BINARY": binary}, 12),
     ("Step 5c: worker error-response transport regression",
      [bash_bin, f"{root}/tests/test_worker_error_response.sh"], {"CBM_TEST_BINARY": binary}, 18),
+    # The seam-bearing binary must prove the hook image without self-hashing,
+    # fall back to hashing when necessary, and name the running daemon on refusal.
+    ("Step 5c2: hook client image proof and fallback (#2683)",
+     [bash_bin, f"{root}/tests/test_hook_no_self_hash.sh"], {"CBM_TEST_BINARY": binary}, 18),
+    # Deliberately non-gating: local runs pass but the forced build mismatch
+    # does not raise a cohort conflict in CI even with the seam and a distinct
+    # daemon fingerprint. Preserve the manual test record without hiding it.
+    ("Step 5d: hook conflict notice (#1388) — non-gating; run tests/test_hook_conflict_notice.sh manually",
+     None, {}, 0),
     ("Step 5e: watcher_enabled kill-switch regression (#335)",
      [bash_bin, f"{root}/tests/test_watcher_disabled.sh"], {"CBM_TEST_BINARY": binary}, 60),
     ("Step 5f: worker request-scope regression",
@@ -589,6 +598,8 @@ try:
 
     def run_one(item):
         idx, _banner, cmd, extra_env = item
+        if cmd is None:
+            return idx, 0, ""
         env = dict(os.environ)
         env.update(extra_env)
         popen_kw = {}

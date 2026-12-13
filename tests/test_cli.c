@@ -2760,6 +2760,53 @@ TEST(cli_install_dir_and_skip_config_stage_first_install_safely) {
     PASS();
 }
 
+#ifndef _WIN32
+TEST(cli_install_candidate_verification_names_execution_failure) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-install-verify-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    char *old_home = NULL;
+    char *old_cache = NULL;
+    cli_activation_save_env(&old_home, &old_cache);
+    cbm_setenv("HOME", tmpdir, 1);
+
+    char cache_dir[512];
+    char install_dir[512];
+    char fake_candidate[512];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    snprintf(install_dir, sizeof(install_dir), "%s/custom/new/bin", tmpdir);
+    snprintf(fake_candidate, sizeof(fake_candidate), "%s/candidate", tmpdir);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    bool setup_ok = write_test_file(fake_candidate, "#!/bin/sh\nexit 7\n") == 0 &&
+                    chmod(fake_candidate, 0755) == 0;
+
+    cli_fd_capture_t capture;
+    char *errors = NULL;
+    int rc = -1;
+    if (setup_ok) {
+        cbm_cli_set_self_path_override_for_test(fake_candidate);
+        cli_fd_capture_begin(&capture, stderr, STDERR_FILENO);
+        char *argv[] = {"--force", "--skip-config", "--yes", "--dir", install_dir};
+        rc = cli_test_cmd_install(5, argv);
+        errors = cli_fd_capture_end(&capture);
+        cbm_cli_set_self_path_override_for_test(NULL);
+    }
+
+    cli_activation_restore_env(old_home, old_cache);
+    test_rmdir_r(tmpdir);
+
+    ASSERT_TRUE(setup_ok);
+    ASSERT_EQ(rc, 1);
+    ASSERT_NOT_NULL(errors);
+    ASSERT_TRUE(strstr(errors, "while running it") != NULL);
+    ASSERT_TRUE(strstr(errors, "--version exited with status 7") != NULL);
+    free(errors);
+    PASS();
+}
+#endif
+
 TEST(cli_activation_commands_reject_malformed_and_unknown_flags) {
     cli_activation_fake_t fake = {
         .mutation_reserve_result = 1,
@@ -8644,17 +8691,18 @@ TEST(cli_supported_agent_surfaces_match_installers) {
         "Sourcegraph Cody",
         "Oh My Pi (omp)",
         "agentty",
+        "MiniMax Code",
     };
-    ASSERT_EQ(sizeof(required_agents) / sizeof(required_agents[0]), 46U);
+    ASSERT_EQ(sizeof(required_agents) / sizeof(required_agents[0]), 47U);
     /* The table-driven registry must carry agentty too — the legacy detector no
      * longer knows about it. */
     ASSERT_NOT_NULL(cbm_agent_client_by_stable_id("agentty"));
     char *data = read_test_file_alloc("README.md");
     if (!data)
         FAIL("could not read README.md for supported-agent contract");
-    if (!strstr(data, "46 supported automatic/conditional client surfaces")) {
+    if (!strstr(data, "47 supported automatic/conditional client surfaces")) {
         free(data);
-        FAIL("README must describe all 46 automatic/conditional client surfaces accurately");
+        FAIL("README must describe all 47 automatic/conditional client surfaces accurately");
     }
     for (size_t i = 0; i < sizeof(required_agents) / sizeof(required_agents[0]); i++) {
         if (!strstr(data, required_agents[i])) {
@@ -8667,9 +8715,9 @@ TEST(cli_supported_agent_surfaces_match_installers) {
     data = read_test_file_alloc("pkg/npm/README.md");
     if (!data)
         FAIL("could not read npm README for supported-agent contract");
-    if (!strstr(data, "46 supported automatic/conditional client surfaces")) {
+    if (!strstr(data, "47 supported automatic/conditional client surfaces")) {
         free(data);
-        FAIL("npm README must describe all 46 automatic/conditional client surfaces accurately");
+        FAIL("npm README must describe all 47 automatic/conditional client surfaces accurately");
     }
     for (size_t i = 0; i < sizeof(required_agents) / sizeof(required_agents[0]); i++) {
         if (!strstr(data, required_agents[i])) {
@@ -8682,9 +8730,9 @@ TEST(cli_supported_agent_surfaces_match_installers) {
     data = read_test_file_alloc("docs/index.html");
     if (!data)
         FAIL("could not read docs/index.html for supported-agent contract");
-    if (!strstr(data, "configures 46 automatic/conditional client surfaces")) {
+    if (!strstr(data, "configures 47 automatic/conditional client surfaces")) {
         free(data);
-        FAIL("landing page must describe all 46 automatic/conditional client surfaces accurately");
+        FAIL("landing page must describe all 47 automatic/conditional client surfaces accurately");
     }
     for (size_t i = 0; i < sizeof(required_agents) / sizeof(required_agents[0]); i++) {
         if (!strstr(data, required_agents[i])) {
@@ -8703,7 +8751,7 @@ TEST(cli_supported_agent_surfaces_match_installers) {
             FAIL("CLI help must list every automatic/conditional client surface");
         }
     }
-    if (!strstr(data, "Supported automatic/conditional client surfaces (46)")) {
+    if (!strstr(data, "Supported automatic/conditional client surfaces (47)")) {
         free(data);
         FAIL("CLI help must not describe all conditional surfaces as auto-detected");
     }
@@ -8712,10 +8760,10 @@ TEST(cli_supported_agent_surfaces_match_installers) {
     data = read_test_file_alloc("docs/llms.txt");
     if (!data)
         FAIL("could not read docs/llms.txt for supported-agent contract");
-    if (!strstr(data, "46 automatic/conditional client surfaces") ||
-        !strstr(data, "40 automatically detected") || !strstr(data, "6 conditional/explicit")) {
+    if (!strstr(data, "47 automatic/conditional client surfaces") ||
+        !strstr(data, "41 automatically detected") || !strstr(data, "6 conditional/explicit")) {
         free(data);
-        FAIL("llms.txt must describe the 46-surface 40+6 support matrix accurately");
+        FAIL("llms.txt must describe the 47-surface 41+6 support matrix accurately");
     }
     for (size_t i = 0; i < sizeof(required_agents) / sizeof(required_agents[0]); i++) {
         if (!strstr(data, required_agents[i])) {
@@ -9119,6 +9167,96 @@ TEST(cli_agentty_install_then_uninstall_roundtrip) {
     PASS();
 }
 
+/* MiniMax Code keeps its user mcp.json, global AGENTS.md and skills in
+ * $MINIMAX_DATA_DIR, or ~/.minimax when that is unset; while the variable is
+ * set it ignores ~/.minimax. */
+TEST(cli_minimax_code_install_follows_data_dir) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-minimax-code-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+
+    char *saved_home = save_test_env("HOME");
+    char *saved_path = save_test_env("PATH");
+    char *saved_cache = save_test_env("CBM_CACHE_DIR");
+    char *saved_data_dir = save_test_env("MINIMAX_DATA_DIR");
+    cbm_setenv("HOME", tmpdir, 1);
+    cbm_setenv("PATH", tmpdir, 1);
+
+    char default_dir[512];
+    char data_dir[512];
+    char binary[512];
+    snprintf(default_dir, sizeof(default_dir), "%s/.minimax", tmpdir);
+    snprintf(data_dir, sizeof(data_dir), "%s/mcode-data", tmpdir);
+#ifdef _WIN32
+    snprintf(binary, sizeof(binary), "%s/.local/bin/codebase-memory-mcp.exe", tmpdir);
+#else
+    snprintf(binary, sizeof(binary), "%s/.local/bin/codebase-memory-mcp", tmpdir);
+#endif
+    test_mkdirp(default_dir);
+    test_mkdirp(data_dir);
+    write_test_file(binary, "");
+    char default_mcp[640];
+    char data_mcp[640];
+    char data_instructions[640];
+    char data_skill[640];
+    snprintf(default_mcp, sizeof(default_mcp), "%s/mcp.json", default_dir);
+    snprintf(data_mcp, sizeof(data_mcp), "%s/mcp.json", data_dir);
+    snprintf(data_instructions, sizeof(data_instructions), "%s/AGENTS.md", data_dir);
+    snprintf(data_skill, sizeof(data_skill), "%s/skills/codebase-memory/SKILL.md", data_dir);
+    write_test_file(default_mcp, "{\"mcpServers\":{\"other-mcp\":{\"command\":\"/opt/other\"}}}\n");
+
+    cbm_setenv("MINIMAX_DATA_DIR", data_dir, 1);
+    cbm_install_agent_configs(tmpdir, binary, false, false);
+    struct stat state;
+    const char *const installed_markers[] = {"mcpServers", "codebase-memory-mcp", binary};
+    bool installed = test_file_contains_all(data_mcp, installed_markers, 3) &&
+                     stat(data_instructions, &state) == 0 && stat(data_skill, &state) == 0;
+    char *default_after_install = read_test_file_alloc(default_mcp);
+    bool default_untouched =
+        default_after_install && strstr(default_after_install, "codebase-memory-mcp") == NULL;
+    free(default_after_install);
+
+    char *argv[] = {"uninstall", "--yes"};
+    int uninstall_rc = cli_test_cmd_uninstall(2, argv);
+    char *data_after_uninstall = read_test_file_alloc(data_mcp);
+    char *instructions_after_uninstall = read_test_file_alloc(data_instructions);
+    bool removed =
+        data_after_uninstall && strstr(data_after_uninstall, "codebase-memory-mcp") == NULL &&
+        stat(data_skill, &state) != 0 &&
+        (!instructions_after_uninstall ||
+         strstr(instructions_after_uninstall, "<!-- codebase-memory-mcp:start -->") == NULL);
+    free(data_after_uninstall);
+    free(instructions_after_uninstall);
+
+    cbm_unsetenv("MINIMAX_DATA_DIR");
+    cbm_install_agent_configs(tmpdir, binary, false, false);
+    bool default_installed = test_file_contains_all(default_mcp, installed_markers, 3);
+    char *default_after_default_install = read_test_file_alloc(default_mcp);
+    bool foreign_kept = default_after_default_install &&
+                        strstr(default_after_default_install, "\"other-mcp\"") != NULL;
+    free(default_after_default_install);
+
+    restore_test_env("HOME", saved_home);
+    restore_test_env("PATH", saved_path);
+    restore_test_env("CBM_CACHE_DIR", saved_cache);
+    restore_test_env("MINIMAX_DATA_DIR", saved_data_dir);
+    test_rmdir_r(tmpdir);
+
+    if (!installed)
+        FAIL("install must register the MCP server, AGENTS.md and skill in $MINIMAX_DATA_DIR");
+    if (!default_untouched)
+        FAIL("install must not write ~/.minimax/mcp.json while MINIMAX_DATA_DIR is set");
+    if (!removed || uninstall_rc != 0)
+        FAIL("uninstall must remove the MiniMax Code MCP entry, skill and AGENTS.md block from "
+             "$MINIMAX_DATA_DIR");
+    if (!default_installed)
+        FAIL("install must register the MCP server in ~/.minimax/mcp.json by default");
+    if (!foreign_kept)
+        FAIL("default install must preserve a pre-existing foreign server in ~/.minimax/mcp.json");
+    PASS();
+}
+
 TEST(cli_agent_reinstall_preserves_foreign_policy_entries) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-agent-policy-XXXXXX");
@@ -9214,6 +9352,21 @@ TEST(cli_hook_conflict_emits_stdout_notice_issue1388) {
     /* Other dialects do not consume a bare stdout JSON object. */
     ASSERT_NULL(cbm_hook_admission_notice(CBM_HOOK_ADMISSION_BUILD_CONFLICT, "codex"));
     ASSERT_NULL(cbm_hook_admission_notice(CBM_HOOK_ADMISSION_DAEMON_ABSENT, "codex"));
+    PASS();
+}
+
+/* #2683: a running daemon that did not admit the hook (its image could not be
+ * proven in time, or was rejected) must not be reported as absent: `daemon
+ * start` cannot heal it, and the user would look for a daemon that is there. */
+TEST(cli_hook_unadmitted_notice_never_claims_absence_issue2683) {
+    const char *unadmitted =
+        cbm_hook_admission_notice(CBM_HOOK_ADMISSION_DAEMON_UNADMITTED, NULL);
+    ASSERT_NOT_NULL(unadmitted);
+    ASSERT_NOT_NULL(strstr(unadmitted, "systemMessage"));
+    ASSERT_NOT_NULL(strstr(unadmitted, "daemon is running but did not admit this hook"));
+    ASSERT_NOT_NULL(strstr(unadmitted, "daemon stop"));
+    ASSERT_NULL(strstr(unadmitted, "no CBM daemon is running"));
+    ASSERT_NULL(cbm_hook_admission_notice(CBM_HOOK_ADMISSION_DAEMON_UNADMITTED, "codex"));
     PASS();
 }
 #ifndef _WIN32
@@ -21898,6 +22051,9 @@ SUITE(cli) {
     RUN_TEST(cli_install_skip_binary_preserves_target_and_path_while_updating_config);
     RUN_TEST(cli_install_force_quiesces_active_cohort_before_replacing_binary);
     RUN_TEST(cli_install_dir_and_skip_config_stage_first_install_safely);
+#ifndef _WIN32
+    RUN_TEST(cli_install_candidate_verification_names_execution_failure);
+#endif
     RUN_TEST(cli_activation_commands_reject_malformed_and_unknown_flags);
     RUN_TEST(cli_install_hooks_preference_persists_and_migrates_owned_state);
     RUN_TEST(cli_no_hooks_plan_covers_every_hook_installer_family);
@@ -22093,12 +22249,14 @@ SUITE(cli_b) {
     RUN_TEST(cli_detect_agents_finds_agentty);
     RUN_TEST(cli_agentty_mcp_config_env_override);
     RUN_TEST(cli_agentty_install_then_uninstall_roundtrip);
+    RUN_TEST(cli_minimax_code_install_follows_data_dir);
     RUN_TEST(cli_install_plan_receipt_no_mutation_issue388);
     RUN_TEST(cli_supported_agent_surfaces_match_installers);
     RUN_TEST(cli_new_agent_install_plans_use_documented_paths);
     RUN_TEST(cli_new_agent_configs_use_documented_schemas);
     RUN_TEST(cli_agent_reinstall_preserves_foreign_policy_entries);
     RUN_TEST(cli_hook_conflict_emits_stdout_notice_issue1388);
+    RUN_TEST(cli_hook_unadmitted_notice_never_claims_absence_issue2683);
 #ifndef _WIN32
     RUN_TEST(cli_install_preserves_hook_entries_when_scripts_unowned_issue1387);
 #endif

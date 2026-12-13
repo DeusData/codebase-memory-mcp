@@ -2171,6 +2171,12 @@ const char *cbm_hook_admission_notice(cbm_hook_admission_t reason, const char *h
                "active CBM daemon runs a different build than this binary (usually an update was "
                "installed while the old daemon kept running). Run `codebase-memory-mcp daemon "
                "stop`, then retry - the next command starts a matching daemon.\"}";
+    case CBM_HOOK_ADMISSION_DAEMON_UNADMITTED:
+        return "{\"systemMessage\":\"codebase-memory-mcp: graph augmentation is skipped: the "
+               "CBM daemon is running but did not admit this hook (usually it could not verify "
+               "this binary in time, e.g. a second copy of the executable). If this persists, run "
+               "`codebase-memory-mcp daemon stop`, then retry - the next command starts a "
+               "matching daemon.\"}";
     default:
         return NULL;
     }

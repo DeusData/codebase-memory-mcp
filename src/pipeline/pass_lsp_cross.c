@@ -568,7 +568,7 @@ static const char *pxc_resolve_base_qn(const pxc_base_scope_t *bs, const char *r
     if (bound == CBM_PY_BASE_OWN_CLASS || bound == CBM_PY_BASE_NONE) {
         return own;
     }
-    cbm_resolution_t res = cbm_registry_resolve_lang(bs->reg, raw, module_qn, bs->imp_keys,
+    cbm_resolution_t res = cbm_registry_resolve_base(bs->reg, raw, module_qn, bs->imp_keys,
                                                      bs->imp_vals, bs->imp_count, bs->lang);
     if (!res.qualified_name || !res.qualified_name[0]) {
         return NULL;
@@ -3460,7 +3460,7 @@ static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_ts_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn, js, jsx,
                                        dts, w->reg, ts_defs, ts_def_count, f->imp_keys, f->imp_vals,
                                        f->imp_count, f->result->cached_tree, w->out);
-    free(ts_filtered);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, ts_filtered);
     return true;
 }
 
@@ -3737,6 +3737,39 @@ static bool pxc_java_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── PHP ── */
 
+/* The shared PHP registry is a CBMPHPCrossRegistry (stdlib + all PHP defs +
+ * arena FQN tables for O(1) same-namespace lookup). Its CBMTypeRegistry is at
+ * offset 0 so the engine slot holds it directly. Each file runs with an
+ * overlay containing only its own and explicitly imported defs. */
+static CBMTypeRegistry *pxc_php_build_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
+    CBMPHPCrossRegistry *r = cbm_php_build_cross_registry(arena, defs, def_count);
+    return r ? &r->reg : NULL;
+}
+
+static bool pxc_php_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    _Static_assert(offsetof(CBMPHPCrossRegistry, reg) == 0, "engine slot is the registry");
+    CBMLSPDef *php_defs = f->all_defs;
+    int php_def_count = f->all_def_count;
+    CBMLSPDef *php_filtered = NULL;
+    if (f->module_def_index) {
+        int fc = 0;
+        bool filter_succeeded = false;
+        php_filtered = cbm_pxc_filter_defs_for_file(
+            f->module_def_index, f->all_defs, f->lang, f->result->namespace_name, f->module_qn,
+            f->imp_vals, f->imp_count, &fc, &filter_succeeded);
+        if (filter_succeeded) {
+            php_defs = php_filtered;
+            php_def_count = fc;
+        }
+    }
+    cbm_run_php_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn, w->reg,
+                                        (const CBMPHPCrossRegistry *)w->shared, php_defs,
+                                        php_def_count, f->imp_keys, f->imp_vals, f->imp_count,
+                                        f->result->cached_tree, w->out, f->php_bindings);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, php_filtered);
+    return true;
+}
+
 static bool pxc_php_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_php_lsp_cross_with_bindings(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
                                         w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
@@ -3876,7 +3909,12 @@ static const pxc_engine_t pxc_engines[] = {
      .run_with_registry = pxc_ruby_run_registry,
      .run_one = pxc_ruby_run_defs,
      .unfiltered_defs = true},
-    {.name = "php", .langs = {CBM_LANG_PHP}, .lang_count = 1, .run_one = pxc_php_run_defs},
+    {.name = "php",
+     .langs = {CBM_LANG_PHP},
+     .lang_count = 1,
+     .build_registry = pxc_php_build_registry,
+     .run_with_registry = pxc_php_run_registry,
+     .run_one = pxc_php_run_defs},
     {.name = "kotlin", .langs = {CBM_LANG_KOTLIN}, .lang_count = 1, .run_one = pxc_kotlin_run_defs},
     {.name = "rust",
      .langs = {CBM_LANG_RUST},
@@ -4325,7 +4363,7 @@ void cbm_pxc_dispatch_file_with_php_bindings(
     } else {
         pxc_walk_defs(e, &f, file_defs, file_def_count);
     }
-    free(filtered);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, filtered);
 }
 
 /* Parse the project's root Cargo.toml (if present) into `out_m`, using
@@ -5154,7 +5192,8 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
         return NULL;
     }
 
-    CBMLSPDef *out = (CBMLSPDef *)malloc((size_t)total * sizeof(CBMLSPDef));
+    CBMLSPDef *out =
+        (CBMLSPDef *)cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)total * sizeof(CBMLSPDef));
     if (!out) {
         goto failed;
     }

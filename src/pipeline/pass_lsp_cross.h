@@ -28,6 +28,7 @@
 #define CBM_PIPELINE_PASS_LSP_CROSS_H
 
 #include "cbm.h"
+#include "foundation/mem_core.h"
 /* CBMLSPDef historically lives in lsp/go_lsp.h (not lsp/type_rep.h)
  * — type_rep.h covers the type-representation primitives while
  * go_lsp.h was where the project-wide def descriptor landed first. */
@@ -196,16 +197,17 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
 
 void cbm_pxc_free_module_def_index(CBMModuleDefIndex *idx);
 
-/* Return a malloc'd CBMLSPDef[] containing all defs whose
- * def_module_qn matches own_module OR any of imp_qns. For Java/Kotlin
+/* Return a CBM_MEM_CLASS_EXTRACT-allocated CBMLSPDef[] containing all defs
+ * whose def_module_qn matches own_module OR any of imp_qns. For Java/Kotlin
  * callers, also include defs from the same declared package/namespace:
  * JVM same-package references often cross `src/main/java` and
  * `src/main/kotlin` roots without import statements. String fields inside
  * each entry are borrowed from the original all_defs[] arena (caller keeps
- * it alive). Caller frees the returned array with free(). Writes the entry
- * count to *out_count and sets *out_success on every valid selection. A valid
- * empty selection returns NULL with *out_count = 0 and *out_success = true;
- * NULL with *out_success = false means invalid input or allocation failure. */
+ * it alive). Caller frees the returned array with
+ * cbm_free(CBM_MEM_CLASS_EXTRACT, ...). Writes the entry count to *out_count
+ * and sets *out_success on every valid selection. A valid empty selection
+ * returns NULL with *out_count = 0 and *out_success = true; NULL with
+ * *out_success = false means invalid input or allocation failure. */
 CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef *all_defs,
                                         CBMLanguage caller_lang, const char *caller_namespace,
                                         const char *own_module, const char *const *imp_qns,

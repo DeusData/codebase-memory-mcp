@@ -224,6 +224,34 @@ TEST(store_qn_suffix_is_literal) {
     PASS();
 }
 
+TEST(store_qn_suffix_treats_scope_operator_as_dot) {
+    cbm_store_t *s = cbm_store_open_memory();
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    qn_lookup_node(s, "run", "test.src.JobRunner.run");
+    qn_lookup_node(s, "step", "test.src.Outer::Inner.step");
+    static const struct {
+        const char *suffix;
+        const char *expect_qn;
+    } cases[] = {
+        {"JobRunner::run", "test.src.JobRunner.run"},
+        {"JobRunner.run", "test.src.JobRunner.run"},
+        {"Outer::Inner.step", "test.src.Outer::Inner.step"},
+        {"Outer.Inner.step", "test.src.Outer::Inner.step"},
+        {"Outer::Inner::step", "test.src.Outer::Inner.step"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_node_t *nodes = NULL;
+        int count = 0;
+        ASSERT_EQ(cbm_store_find_nodes_by_qn_suffix(s, "test", cases[i].suffix, &nodes, &count),
+                  CBM_STORE_OK);
+        ASSERT_EQ(count, 1);
+        ASSERT_STR_EQ(nodes[0].qualified_name, cases[i].expect_qn);
+        cbm_store_free_nodes(nodes, count);
+    }
+    cbm_store_close(s);
+    PASS();
+}
+
 /* A suffix longer than the old 512-byte pattern buffer is not truncated into
  * a pattern that matches nothing. */
 TEST(store_qn_suffix_is_unbounded) {
@@ -2777,6 +2805,7 @@ TEST(store_coverage_meta_indexed_checkout_sha_roundtrip_and_rollback) {
 
 SUITE(store_nodes) {
     RUN_TEST(store_qn_suffix_is_literal);
+    RUN_TEST(store_qn_suffix_treats_scope_operator_as_dot);
     RUN_TEST(store_qn_suffix_is_unbounded);
     RUN_TEST(store_qn_base_finds_overloads_only);
     RUN_TEST(store_coverage_roundtrip_prune_shadow);

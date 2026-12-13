@@ -1158,15 +1158,60 @@ static char *extract_wgsl_callee(CBMArena *a, TSNode node, const char *source, c
     return NULL;
 }
 
-// Dart: the invocation `selector` (the `(...)` part) follows the callee
-// identifier as a sibling; `new_expression`'s first named child is the type.
+static bool dart_selector_has_arguments(TSNode node) {
+    return !ts_node_is_null(node) && strcmp(ts_node_type(node), "selector") == 0 &&
+           !ts_node_is_null(cbm_find_child_by_kind(node, "argument_part"));
+}
+
+static bool dart_node_text_is(TSNode node, const char *source, const char *text) {
+    if (ts_node_is_null(node)) {
+        return false;
+    }
+    uint32_t start = ts_node_start_byte(node);
+    size_t len = strlen(text);
+    return ts_node_end_byte(node) - start == len && memcmp(source + start, text, len) == 0;
+}
+
+/* Dart has no call node: each `selector` follows what it applies to. The
+ * identifier before one is invoked when that selector is the argument list, or
+ * leads to it as `!(...)`, `.call(...)`, `?.call(...)` or `!.call(...)`. A type
+ * name also keeps its member selector (`Api.create()`, a static or
+ * named-constructor call). Any other member selector reads a field, or calls a
+ * method on the value, not the value (#3074). Null when nothing is invoked. */
+static TSNode dart_invoked_identifier(TSNode selector, const char *source) {
+    TSNode id = ts_node_prev_named_sibling(selector);
+    if (ts_node_is_null(id) || strcmp(ts_node_type(id), "identifier") != 0) {
+        return (TSNode){0};
+    }
+    if (dart_selector_has_arguments(selector)) {
+        return id;
+    }
+    TSNode step = selector;
+    bool passed = false;
+    if (dart_node_text_is(step, source, "!")) {
+        step = ts_node_next_named_sibling(step);
+        passed = true;
+    }
+    if (dart_node_text_is(step, source, ".call") || dart_node_text_is(step, source, "?.call")) {
+        step = ts_node_next_named_sibling(step);
+        passed = true;
+    }
+    if (passed && dart_selector_has_arguments(step)) {
+        return id;
+    }
+    const char *name = source + ts_node_start_byte(id);
+    while (*name == '_') {
+        name++;
+    }
+    return isupper((unsigned char)*name) ? id : (TSNode){0};
+}
+
+// Dart: the callee identifier precedes its `selector` as a sibling;
+// `new_expression`'s first named child is the type.
 static char *extract_dart_callee(CBMArena *a, TSNode node, const char *source, const char *nk) {
     if (strcmp(nk, "selector") == 0) {
-        TSNode prev = ts_node_prev_named_sibling(node);
-        if (!ts_node_is_null(prev) && strcmp(ts_node_type(prev), "identifier") == 0) {
-            return cbm_node_text(a, prev, source);
-        }
-        return NULL;
+        TSNode id = dart_invoked_identifier(node, source);
+        return ts_node_is_null(id) ? NULL : cbm_node_text(a, id, source);
     }
     if (strcmp(nk, "new_expression") == 0 && ts_node_named_child_count(node) > 0) {
         TSNode head = ts_node_named_child(node, 0);
@@ -3625,6 +3670,44 @@ static const char *php_class_route_handler(CBMExtractCtx *ctx, TSNode arg) {
     return php_is_identifier(method) ? cbm_arena_sprintf(ctx->arena, "%s::%s", cls, method) : NULL;
 }
 
+/* axum's method-router constructors (axum::routing::get, ...). */
+static bool rust_is_axum_method_router(const char *name) {
+    static const char *const verbs[] = {"get",  "post",    "put",   "delete",  "patch",
+                                        "head", "options", "trace", "connect", "any"};
+    for (size_t i = 0; name && i < sizeof(verbs) / sizeof(verbs[0]); i++) {
+        if (strcmp(name, verbs[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* #2883: axum registers `.route("/p", get(handler))`, so the handler sits
+ * inside a method-router call. Returns that call's single bare-identifier
+ * argument, or NULL for any other call (a factory, a layer, a chained
+ * `get(a).post(b)`), which keeps those unbound rather than guessed. */
+static const char *rust_axum_route_handler(CBMExtractCtx *ctx, TSNode arg) {
+    if (strcmp(ts_node_type(arg), "call_expression") != 0) {
+        return NULL;
+    }
+    TSNode fn = ts_node_child_by_field_name(arg, TS_FIELD("function"));
+    TSNode inner = ts_node_child_by_field_name(arg, TS_FIELD("arguments"));
+    if (ts_node_is_null(fn) || ts_node_is_null(inner) || ts_node_named_child_count(inner) != 1) {
+        return NULL;
+    }
+    if (strcmp(ts_node_type(fn), "scoped_identifier") == 0) {
+        fn = ts_node_child_by_field_name(fn, TS_FIELD("name"));
+    }
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "identifier") != 0 ||
+        !rust_is_axum_method_router(cbm_node_text(ctx->arena, fn, ctx->source))) {
+        return NULL;
+    }
+    TSNode handler = ts_node_named_child(inner, 0);
+    return strcmp(ts_node_type(handler), "identifier") == 0
+               ? cbm_node_text(ctx->arena, handler, ctx->source)
+               : NULL;
+}
+
 static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
     /* The LAST eligible argument wins, and every argument is examined.
      * Express, Fastify, gin and Laravel all put middleware between the route
@@ -3646,6 +3729,13 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
             const char *class_handler = php_class_route_handler(ctx, arg2);
             if (class_handler) {
                 handler = class_handler;
+                continue;
+            }
+        }
+        if (ctx->language == CBM_LANG_RUST) {
+            const char *axum_handler = rust_axum_route_handler(ctx, arg2);
+            if (axum_handler) {
+                handler = axum_handler;
                 continue;
             }
         }
@@ -4696,7 +4786,7 @@ static TSNode objectscript_callee_leaf(TSNode expr) {
     return (TSNode){0};
 }
 
-static TSNode language_specific_callee_expr(CBMLanguage language, TSNode node) {
+static TSNode language_specific_callee_expr(CBMLanguage language, TSNode node, const char *source) {
     const char *kind = ts_node_type(node);
 
     if (is_objectscript_language(language)) {
@@ -4711,10 +4801,7 @@ static TSNode language_specific_callee_expr(CBMLanguage language, TSNode node) {
 
     if (language == CBM_LANG_DART) {
         if (strcmp(kind, "selector") == 0) {
-            TSNode previous = ts_node_prev_named_sibling(node);
-            return !ts_node_is_null(previous) && strcmp(ts_node_type(previous), "identifier") == 0
-                       ? previous
-                       : (TSNode){0};
+            return dart_invoked_identifier(node, source);
         }
         if (strcmp(kind, "new_expression") == 0) {
             return primary_callee_expr(node);
@@ -4943,7 +5030,7 @@ static CBMPrimaryCalleeSelection select_primary_callee(CBMExtractCtx *ctx, TSNod
     }
 
     TSNode callee_node = ctx->language == CBM_LANG_SWIFT ? swift_call_base(node) : node;
-    selection.expr = language_specific_callee_expr(ctx->language, callee_node);
+    selection.expr = language_specific_callee_expr(ctx->language, callee_node, ctx->source);
     selection.expr = unwrap_await_callee(selection.expr);
     if (is_dynamic_callee_expr(ctx, selection.expr)) {
         selection.expr = (TSNode){0};

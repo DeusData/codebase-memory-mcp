@@ -5468,6 +5468,31 @@ TEST(phplsp_realistic_eloquent_model) {
     PASS();
 }
 
+/* #2388: the constructor-body walk kept its pending nodes in a 64-slot stack,
+ * so a field assigned after the first 64 statements was silently lost along
+ * with every call through it. */
+TEST(phplsp_long_constructor_keeps_late_field_issue2388) {
+    enum { STMTS = 100 };
+    size_t sz = (size_t)STMTS * 32 + 512;
+    char *src = malloc(sz);
+    ASSERT_NOT_NULL(src);
+    size_t pos = (size_t)snprintf(src, sz,
+                                  "<?php\nclass B { public function tap(): int { return 1; } }\n"
+                                  "class Ctor {\n    public function __construct(B $b) {\n");
+    for (int i = 0; i < STMTS; i++) {
+        pos += (size_t)snprintf(src + pos, sz - pos, "        $x%d = %d;\n", i, i);
+    }
+    snprintf(src + pos, sz - pos,
+             "        $this->late = $b;\n    }\n"
+             "    public function go(): void { $this->late->tap(); }\n}\n");
+    CBMFileResult *r = extract_php(src);
+    free(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Ctor.go", "B.tap") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Same-leaf typed dispatch must preserve occurrence identity through the PHP
  * semantic pass. Full parser-carrier spans and target-specific semantic spans
  * keep the two render calls from both joining the first resolved target. */
@@ -6192,4 +6217,5 @@ SUITE(php_lsp) {
     RUN_TEST(phplsp_realistic_carbon_chain_in_method);
     RUN_TEST(phplsp_realistic_eloquent_model);
     RUN_TEST(phplsp_ordinary_same_leaf_calls_join_by_exact_site);
+    RUN_TEST(phplsp_long_constructor_keeps_late_field_issue2388);
 }

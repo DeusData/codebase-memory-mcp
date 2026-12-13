@@ -3147,7 +3147,8 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                                  WalkState *state, uint32_t depth,
                                  const CBMInvocationDescriptor *invocation) {
     const char *configured_body_qn = NULL;
-    if (ctx->language == CBM_LANG_C && strcmp(ts_node_type(node), "compound_statement") == 0)
+    if ((ctx->language == CBM_LANG_C || ctx->language == CBM_LANG_CPP) &&
+        strcmp(ts_node_type(node), "compound_statement") == 0)
         configured_body_qn = cbm_test_definition_qn(ctx, node);
     if (configured_body_qn) {
         (void)push_function_scope(state, depth, configured_body_qn, node);
@@ -3448,6 +3449,7 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
     state.py_param_stack_count = 0;
     state.py_param_tracking_failed = false;
     state.usage_start_index = ctx->result->usages.count;
+    state.call_start_index = ctx->result->calls.count;
     state.root_lexical_scope_id = add_lexical_scope(&state, ctx->root, CBM_LEXICAL_SCOPE_MODULE);
     /* Base walk-state tuple (previously established by the first
      * recompute_state call): module scope, nothing else active. */
