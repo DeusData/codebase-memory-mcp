@@ -2760,6 +2760,126 @@ TEST(cli_install_dir_and_skip_config_stage_first_install_safely) {
     PASS();
 }
 
+/* #3337: a user-owned symlink in the install-dir path (the common "~/.local
+ * lives on another volume" layout) made 0.13.0 stage the candidate through an
+ * activation transaction that refuses symlink components, surfacing as a bare
+ * "activation transaction I/O failed". The installer must resolve a
+ * home-rooted --dir before the transaction sees it; the real-path run below
+ * is the non-symlinked control. */
+TEST(cli_install_stages_binary_through_symlinked_install_dir) {
+#ifndef _WIN32
+    char tmpdir[512];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-install-symlink-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    (void)chmod(tmpdir, 0700);
+
+    char real_local[640];
+    char real_bin[768];
+    char link_home[640];
+    char link_local[768];
+    char link_bin[896];
+    char real_target[1024];
+    char cache_dir[640];
+    char probe_dir[640];
+    char probe_copy[768];
+    char probe_src[1024];
+
+    snprintf(real_local, sizeof(real_local), "%s/vol/local", tmpdir);
+    snprintf(real_bin, sizeof(real_bin), "%s/bin", real_local);
+    snprintf(link_home, sizeof(link_home), "%s/home", tmpdir);
+    snprintf(link_local, sizeof(link_local), "%s/.local", link_home);
+    snprintf(link_bin, sizeof(link_bin), "%s/bin", link_local);
+    snprintf(real_target, sizeof(real_target), "%s/codebase-memory-mcp", real_bin);
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+
+    ASSERT_EQ(test_mkdirp(real_bin), 0);
+    ASSERT_EQ(chmod(real_bin, 0700), 0);
+    ASSERT_EQ(test_mkdirp(link_home), 0);
+    ASSERT_EQ(chmod(link_home, 0700), 0);
+    ASSERT_EQ(test_mkdirp(cache_dir), 0);
+    ASSERT_EQ(chmod(cache_dir, 0700), 0);
+    ASSERT_EQ(symlink(real_local, link_local), 0);
+
+    /* Private source image: a group-writable build dir would be refused by
+     * the source-side activation check for reasons unrelated to this bug. */
+    snprintf(probe_dir, sizeof(probe_dir), "%s/probe", tmpdir);
+    ASSERT_EQ(test_mkdirp(probe_dir), 0);
+    ASSERT_EQ(chmod(probe_dir, 0700), 0);
+    snprintf(probe_copy, sizeof(probe_copy), "%s/codebase-memory-mcp", probe_dir);
+    ASSERT_TRUE(th_image_probe_path(probe_src, sizeof(probe_src)));
+    ASSERT_EQ(cbm_clone_or_copy_file(probe_src, probe_copy), 0);
+    ASSERT_EQ(chmod(probe_copy, 0700), 0);
+
+    char *old_home = NULL;
+    char *old_cache = NULL;
+    cli_activation_save_env(&old_home, &old_cache);
+    const char *shell = getenv("SHELL");
+    char *old_shell = shell ? strdup(shell) : NULL;
+    cbm_setenv("HOME", link_home, 1);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    cbm_setenv("SHELL", "/bin/zsh", 1);
+    cbm_cli_set_self_path_override_for_test(probe_copy);
+
+    cli_activation_fake_t fake = {.mutation_reserve_result = 1};
+    cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
+    cbm_cli_set_activation_ops_for_test(&ops);
+
+    char control_arg[1024];
+    snprintf(control_arg, sizeof(control_arg), "--dir=%s", real_bin);
+    char *control_argv[] = {"--force", "--skip-config", "--yes", control_arg};
+    int control_rc = cli_test_cmd_install(4, control_argv);
+    struct stat target_status;
+    bool control_published =
+        control_rc == 0 && stat(real_target, &target_status) == 0 && S_ISREG(target_status.st_mode);
+
+    char symlink_arg[1024];
+    snprintf(symlink_arg, sizeof(symlink_arg), "--dir=%s", link_bin);
+    char *symlink_argv[] = {"--force", "--skip-config", "--yes", symlink_arg};
+    int symlink_rc = cli_test_cmd_install(4, symlink_argv);
+    bool symlink_published =
+        symlink_rc == 0 && stat(real_target, &target_status) == 0 && S_ISREG(target_status.st_mode);
+
+    /* First install: the leaf bin/ does not exist yet, so the canonicalizer
+     * must resolve the symlinked ancestor and re-attach the missing part. */
+    char fresh_local[640];
+    char fresh_link[768];
+    char fresh_bin[896];
+    char fresh_target[1024];
+    snprintf(fresh_local, sizeof(fresh_local), "%s/vol/fresh", tmpdir);
+    ASSERT_EQ(test_mkdirp(fresh_local), 0);
+    ASSERT_EQ(chmod(fresh_local, 0700), 0);
+    snprintf(fresh_link, sizeof(fresh_link), "%s/.local-fresh", link_home);
+    ASSERT_EQ(symlink(fresh_local, fresh_link), 0);
+    snprintf(fresh_bin, sizeof(fresh_bin), "%s/bin", fresh_link);
+    snprintf(fresh_target, sizeof(fresh_target), "%s/bin/codebase-memory-mcp", fresh_local);
+    char fresh_arg[1024];
+    snprintf(fresh_arg, sizeof(fresh_arg), "--dir=%s", fresh_bin);
+    char *fresh_argv[] = {"--force", "--skip-config", "--yes", fresh_arg};
+    int fresh_rc = cli_test_cmd_install(4, fresh_argv);
+    bool fresh_published =
+        fresh_rc == 0 && stat(fresh_target, &target_status) == 0 && S_ISREG(target_status.st_mode);
+
+    cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_cli_set_self_path_override_for_test(NULL);
+    cbm_set_auto_answer_for_test(0);
+    if (old_shell) {
+        cbm_setenv("SHELL", old_shell, 1);
+    } else {
+        cbm_unsetenv("SHELL");
+    }
+    free(old_shell);
+    cli_activation_restore_env(old_home, old_cache);
+    test_rmdir_r(tmpdir);
+
+    ASSERT_TRUE(control_published);
+    ASSERT_TRUE(symlink_published);
+    ASSERT_TRUE(fresh_published);
+#endif
+    PASS();
+}
+
 TEST(cli_activation_commands_reject_malformed_and_unknown_flags) {
     cli_activation_fake_t fake = {
         .mutation_reserve_result = 1,
@@ -21989,6 +22109,7 @@ SUITE(cli) {
     RUN_TEST(cli_install_skip_binary_preserves_target_and_path_while_updating_config);
     RUN_TEST(cli_install_force_quiesces_active_cohort_before_replacing_binary);
     RUN_TEST(cli_install_dir_and_skip_config_stage_first_install_safely);
+    RUN_TEST(cli_install_stages_binary_through_symlinked_install_dir);
     RUN_TEST(cli_activation_commands_reject_malformed_and_unknown_flags);
     RUN_TEST(cli_install_hooks_preference_persists_and_migrates_owned_state);
     RUN_TEST(cli_no_hooks_plan_covers_every_hook_installer_family);
