@@ -2760,6 +2760,53 @@ TEST(cli_install_dir_and_skip_config_stage_first_install_safely) {
     PASS();
 }
 
+#ifndef _WIN32
+TEST(cli_install_candidate_verification_names_execution_failure) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-install-verify-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    char *old_home = NULL;
+    char *old_cache = NULL;
+    cli_activation_save_env(&old_home, &old_cache);
+    cbm_setenv("HOME", tmpdir, 1);
+
+    char cache_dir[512];
+    char install_dir[512];
+    char fake_candidate[512];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    snprintf(install_dir, sizeof(install_dir), "%s/custom/new/bin", tmpdir);
+    snprintf(fake_candidate, sizeof(fake_candidate), "%s/candidate", tmpdir);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    bool setup_ok = write_test_file(fake_candidate, "#!/bin/sh\nexit 7\n") == 0 &&
+                    chmod(fake_candidate, 0755) == 0;
+
+    cli_fd_capture_t capture;
+    char *errors = NULL;
+    int rc = -1;
+    if (setup_ok) {
+        cbm_cli_set_self_path_override_for_test(fake_candidate);
+        cli_fd_capture_begin(&capture, stderr, STDERR_FILENO);
+        char *argv[] = {"--force", "--skip-config", "--yes", "--dir", install_dir};
+        rc = cli_test_cmd_install(5, argv);
+        errors = cli_fd_capture_end(&capture);
+        cbm_cli_set_self_path_override_for_test(NULL);
+    }
+
+    cli_activation_restore_env(old_home, old_cache);
+    test_rmdir_r(tmpdir);
+
+    ASSERT_TRUE(setup_ok);
+    ASSERT_EQ(rc, 1);
+    ASSERT_NOT_NULL(errors);
+    ASSERT_TRUE(strstr(errors, "while running it") != NULL);
+    ASSERT_TRUE(strstr(errors, "--version exited with status 7") != NULL);
+    free(errors);
+    PASS();
+}
+#endif
+
 TEST(cli_activation_commands_reject_malformed_and_unknown_flags) {
     cli_activation_fake_t fake = {
         .mutation_reserve_result = 1,
@@ -22004,6 +22051,9 @@ SUITE(cli) {
     RUN_TEST(cli_install_skip_binary_preserves_target_and_path_while_updating_config);
     RUN_TEST(cli_install_force_quiesces_active_cohort_before_replacing_binary);
     RUN_TEST(cli_install_dir_and_skip_config_stage_first_install_safely);
+#ifndef _WIN32
+    RUN_TEST(cli_install_candidate_verification_names_execution_failure);
+#endif
     RUN_TEST(cli_activation_commands_reject_malformed_and_unknown_flags);
     RUN_TEST(cli_install_hooks_preference_persists_and_migrates_owned_state);
     RUN_TEST(cli_no_hooks_plan_covers_every_hook_installer_family);
