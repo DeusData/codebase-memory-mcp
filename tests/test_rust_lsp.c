@@ -615,6 +615,145 @@ TEST(rustlsp_shared_registry_resolves_like_per_file) {
     PASS();
 }
 
+/* A file's `use crate::...` is collected as written, and a written path names
+ * no project definition ("crate.build.make" is nobody's QN). The pipeline also
+ * hands over the verified target of each import (the node its IMPORTS edge
+ * names). These tests give both, as the pipeline does: the same local names in
+ * the source text and in the import list.
+ *
+ * The registry for all of them: a module `build` with a type and its
+ * constructor, a free function `make`, and two free functions named `new` in
+ * two modules, so no call here can be answered by a unique short name. */
+static int rustlsp_use_defs(CBMRustLSPDef *defs) {
+    int n = 0;
+    defs[n].qualified_name = "proj.src.build.Builder";
+    defs[n].short_name = "Builder";
+    defs[n].label = "Type";
+    defs[n++].def_module_qn = "proj.src.build";
+
+    defs[n].qualified_name = "proj.src.build.Builder.new";
+    defs[n].short_name = "new";
+    defs[n].label = "Method";
+    defs[n].receiver_type = "proj.src.build.Builder";
+    defs[n].return_types = "Builder";
+    defs[n++].def_module_qn = "proj.src.build";
+
+    defs[n].qualified_name = "proj.src.build.Builder.widget";
+    defs[n].short_name = "widget";
+    defs[n].label = "Method";
+    defs[n].receiver_type = "proj.src.build.Builder";
+    defs[n].return_types = "u32";
+    defs[n++].def_module_qn = "proj.src.build";
+
+    defs[n].qualified_name = "proj.src.build.make";
+    defs[n].short_name = "make";
+    defs[n].label = "Function";
+    defs[n].return_types = "Builder";
+    defs[n++].def_module_qn = "proj.src.build";
+
+    defs[n].qualified_name = "proj.src.a.new";
+    defs[n].short_name = "new";
+    defs[n].label = "Function";
+    defs[n++].def_module_qn = "proj.src.a";
+
+    defs[n].qualified_name = "proj.src.b.new";
+    defs[n].short_name = "new";
+    defs[n].label = "Function";
+    defs[n++].def_module_qn = "proj.src.b";
+    return n;
+}
+
+static void rustlsp_use_run(CBMArena *a, const char *caller, const char **names, const char **qns,
+                            int count, CBMResolvedCallArray *out) {
+    CBMRustLSPDef defs[8];
+    memset(defs, 0, sizeof(defs));
+    int n = rustlsp_use_defs(defs);
+    memset(out, 0, sizeof(*out));
+    cbm_run_rust_lsp_cross(a, caller, (int)strlen(caller), "proj.src.app", defs, n, names, qns,
+                           count, NULL, out);
+}
+
+TEST(rustlsp_verified_import_replaces_written_crate_path) {
+    const char *caller = "use crate::build::{make, Builder};\n"
+                         "pub fn run() -> u32 {\n"
+                         "    let m = make();\n"
+                         "    let b = Builder::new();\n"
+                         "    m.widget();\n"
+                         "    b.widget()\n"
+                         "}\n";
+    const char *names[] = {"make", "Builder"};
+    const char *qns[] = {"proj.src.build.make", "proj.src.build.Builder"};
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMResolvedCallArray out;
+    rustlsp_use_run(&a, caller, names, qns, 2, &out);
+    /* The imported function and the imported type's constructor by their
+     * verified names, not by a unique short name; and the locals they type. */
+    ASSERT_GTE(find_confident(&out, "run", "build.make"), 0);
+    ASSERT_EQ(count_confident_strategy(&out, "lsp_short_name_unique"), 0);
+    ASSERT_GTE(find_confident(&out, "run", "Builder.new"), 0);
+    ASSERT_GTE(find_confident(&out, "run", "Builder.widget"), 0);
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+TEST(rustlsp_verified_import_replaces_written_path_of_an_alias) {
+    const char *caller = "use crate::build::Builder as B;\n"
+                         "pub fn run() -> u32 {\n"
+                         "    let b = B::new();\n"
+                         "    b.widget()\n"
+                         "}\n";
+    const char *names[] = {"B"};
+    const char *qns[] = {"proj.src.build.Builder"};
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMResolvedCallArray out;
+    rustlsp_use_run(&a, caller, names, qns, 1, &out);
+    ASSERT_GTE(find_confident(&out, "run", "Builder.new"), 0);
+    ASSERT_GTE(find_confident(&out, "run", "Builder.widget"), 0);
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+TEST(rustlsp_verified_module_import_binds_the_module) {
+    const char *caller = "use crate::a;\n"
+                         "pub fn run() {\n"
+                         "    a::new();\n"
+                         "}\n";
+    const char *names[] = {"a"};
+    const char *qns[] = {"proj.src.a"};
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMResolvedCallArray out;
+    rustlsp_use_run(&a, caller, names, qns, 1, &out);
+    ASSERT_GTE(find_confident(&out, "run", "src.a.new"), 0);
+    ASSERT_LT(find_confident(&out, "run", "src.b.new"), 0);
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+/* The negative partner: the IMPORTS edge of `use crate::a::Thing` fell back to
+ * the module `a` because no node `Thing` exists. Binding the local `Thing` to
+ * that module would turn `Thing::new()` into the free function `a.new`. The
+ * edge ends in another name than the written path, so it is left out and the
+ * call gets no engine answer. */
+TEST(rustlsp_import_edge_that_fell_back_to_the_module_is_not_bound) {
+    const char *caller = "use crate::a::Thing;\n"
+                         "pub fn run() {\n"
+                         "    Thing::new();\n"
+                         "}\n";
+    const char *names[] = {"Thing"};
+    const char *qns[] = {"proj.src.a"};
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMResolvedCallArray out;
+    rustlsp_use_run(&a, caller, names, qns, 1, &out);
+    ASSERT_LT(find_confident(&out, "run", "src.a.new"), 0);
+    ASSERT_LT(find_confident(&out, "run", "src.b.new"), 0);
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
 static CBMTypeRegistry *rustlsp_default_trait_registry(CBMArena *arena, bool add_ambiguous_type) {
     CBMLSPDef defs[5];
     memset(defs, 0, sizeof(defs));
@@ -7266,6 +7405,10 @@ void suite_rust_lsp(void) {
     /* Cross-file */
     RUN_TEST(rustlsp_crossfile_method_dispatch);
     RUN_TEST(rustlsp_shared_registry_resolves_like_per_file);
+    RUN_TEST(rustlsp_verified_import_replaces_written_crate_path);
+    RUN_TEST(rustlsp_verified_import_replaces_written_path_of_an_alias);
+    RUN_TEST(rustlsp_verified_module_import_binds_the_module);
+    RUN_TEST(rustlsp_import_edge_that_fell_back_to_the_module_is_not_bound);
     RUN_TEST(rustlsp_relative_type_requires_declared_module);
     RUN_TEST(rustlsp_relative_type_ambiguous_graph_paths_fail_closed);
     RUN_TEST(rustlsp_shared_registry_macro_hidden_call_has_carrier);
