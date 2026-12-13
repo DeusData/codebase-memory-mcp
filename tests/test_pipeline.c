@@ -10765,6 +10765,81 @@ TEST(pipeline_semantic_version_23_index_is_rebuilt_once) {
     return pipeline_exact_inputs_migrate_metadata_and_mode(23);
 }
 
+static int java_pattern_partial_count(cbm_store_t *store, const char *project) {
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    if (cbm_store_coverage_get_path(store, project, "Bazz.java", &rows, &count) != CBM_STORE_OK) {
+        return CBM_NOT_FOUND;
+    }
+    int partial = 0;
+    for (int i = 0; i < count; i++) {
+        if (strcmp(rows[i].kind, "parse_partial") == 0) {
+            partial++;
+        }
+    }
+    cbm_store_free_coverage(rows, count);
+    return partial;
+}
+
+/* Model a semantic version change at merge time without reserving a version
+ * here. Keep the source hashes intact so only the old metadata forces a rebuild. */
+TEST(pipeline_java_record_pattern_rebuilt_once) {
+    char *tmp = th_mktempdir("cbm_java_upgrade");
+    ASSERT_NOT_NULL(tmp);
+    char repo[320];
+    char db[320];
+    snprintf(repo, sizeof(repo), "%s/app", tmp);
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    write_temp_file(repo, "Bazz.java",
+                    "record Bazz(byte[] content) {\n"
+                    "  boolean test(Object o) { return o instanceof Bazz(final byte[] b); }\n"
+                    "}\n");
+    char *project = cbm_project_name_from_path(repo);
+    ASSERT_NOT_NULL(project);
+    cbm_incremental_route_t route;
+    ASSERT_EQ(live_noop_run(repo, db, &route), 0);
+    cbm_store_t *store = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_meta_t meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, project, &meta), CBM_STORE_OK);
+    meta.coverage_version = CBM_SEMANTIC_INDEX_VERSION - 1;
+    cbm_coverage_row_t stale = {.rel_path = "Bazz.java", .kind = "parse_partial", .detail = "2-2"};
+    ASSERT_EQ(cbm_store_coverage_replace_ex(store, project, &stale, 1, &meta), CBM_STORE_OK);
+    cbm_store_coverage_meta_clear(&meta);
+    int before = java_pattern_partial_count(store, project);
+    cbm_store_close(store);
+
+    ASSERT_EQ(live_noop_run(repo, db, &route), 0);
+    store = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(store);
+    int after = java_pattern_partial_count(store, project);
+    cbm_store_close(store);
+    cbm_incremental_route_t again;
+    ASSERT_EQ(live_noop_run(repo, db, &again), 0);
+    free(project);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(before, 1);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_EQ(after, 0);
+    ASSERT_EQ(again, CBM_INCREMENTAL_ROUTE_NOOP);
+    PASS();
+}
+
+TEST(pipeline_java_grammar_preserves_non_java_index) {
+    char *tmp = th_mktempdir("cbm_python_control");
+    ASSERT_NOT_NULL(tmp);
+    char db[320];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    write_temp_file(tmp, "control.py", "def unchanged(): return 1\n");
+    cbm_incremental_route_t route;
+    ASSERT_EQ(live_noop_run(tmp, db, &route), 0);
+    ASSERT_EQ(live_noop_run(tmp, db, &route), 0);
+    th_rmtree(tmp);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_NOOP);
+    PASS();
+}
+
 /* Index `repo` into `db_path` (full mode); the route and the project name
  * into the caller's slots when given. */
 static bool dart_upgrade_index(const char *repo, const char *db_path,
@@ -41995,6 +42070,8 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_semantic_version_10_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_dart_index_is_rebuilt_once);
+    RUN_TEST(pipeline_java_record_pattern_rebuilt_once);
+    RUN_TEST(pipeline_java_grammar_preserves_non_java_index);
     RUN_TEST(pipeline_capture_failure_preserves_general_coverage_and_rebuilds);
     RUN_TEST(pipeline_non_utf8_source_keeps_surfaces_and_unresolved_capture);
     RUN_TEST(pipeline_existing_artifact_refreshes_after_default_forced_full_reindex);
