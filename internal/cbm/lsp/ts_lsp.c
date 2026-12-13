@@ -2650,6 +2650,52 @@ const CBMType *ts_parse_type_node(TSLSPContext *ctx, TSNode node) {
 
 // ── Statement processing ──────────────────────────────────────────────────────
 
+/* Bind a name destructured from a typed receiver: `const { a: b } = recv`.
+ * When the member is a registered method, the name keeps that method's
+ * identity, so `b(x)` resolves to it (`const { insert: hostInsert } = options`
+ * with `options: RendererOptions`). */
+static void ts_bind_destructured(TSLSPContext *ctx, const char *local, const CBMType *recv,
+                                 const char *member) {
+    const CBMType *mt = lookup_member_type(ctx, recv, member);
+    const CBMRegisteredFunc *f = lookup_method(ctx, recv, member);
+    if (f && f->qualified_name)
+        cbm_scope_bind_callable(ctx->current_scope, local, mt, f->qualified_name);
+    else
+        cbm_scope_bind(ctx->current_scope, local, mt);
+}
+
+/* Bind every name of an object pattern destructured from `recv`, nested patterns
+ * included: `{ o: { insert, parentNode } }: RendererInternals` binds `insert` from
+ * `RendererInternals.o`'s type. */
+static void ts_bind_object_pattern(TSLSPContext *ctx, TSNode pattern, const CBMType *recv) {
+    uint32_t nc = ts_node_named_child_count(pattern);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode pn = ts_node_named_child(pattern, i);
+        if (ts_node_is_null(pn))
+            continue;
+        if (node_kind_is(pn, "shorthand_property_identifier_pattern")) {
+            char *pnm = node_text(ctx, pn);
+            if (pnm)
+                ts_bind_destructured(ctx, pnm, recv, pnm);
+        } else if (node_kind_is(pn, "pair_pattern")) {
+            TSNode key = ts_node_child_by_field_name(pn, "key", TS_LSP_FIELD_LEN("key"));
+            TSNode val = ts_node_child_by_field_name(pn, "value", TS_LSP_FIELD_LEN("value"));
+            if (ts_node_is_null(key) || ts_node_is_null(val))
+                continue;
+            char *knm = node_text(ctx, key);
+            if (!knm)
+                continue;
+            if (node_kind_is(val, "identifier")) {
+                char *vnm = node_text(ctx, val);
+                if (vnm)
+                    ts_bind_destructured(ctx, vnm, recv, knm);
+            } else if (node_kind_is(val, "object_pattern")) {
+                ts_bind_object_pattern(ctx, val, lookup_member_type(ctx, recv, knm));
+            }
+        }
+    }
+}
+
 // Bind a variable_declarator: `let x: T = init` / `const x = init` / `var x = ...`.
 static void bind_variable_declarator(TSLSPContext *ctx, TSNode decl) {
     TSNode name = ts_node_child_by_field_name(decl, "name", TS_LSP_FIELD_LEN("name"));
@@ -2675,30 +2721,7 @@ static void bind_variable_declarator(TSLSPContext *ctx, TSNode decl) {
             cbm_scope_bind(ctx->current_scope, nm, bound);
     } else if (node_kind_is(name, "object_pattern")) {
         // Destructure object: `const { a, b } = obj` — bind a and b to obj.a and obj.b types.
-        uint32_t nc = ts_node_named_child_count(name);
-        for (uint32_t i = 0; i < nc; i++) {
-            TSNode pn = ts_node_named_child(name, i);
-            if (ts_node_is_null(pn))
-                continue;
-            const char *pk = ts_node_type(pn);
-            if (strcmp(pk, "shorthand_property_identifier_pattern") == 0) {
-                char *pnm = node_text(ctx, pn);
-                if (pnm)
-                    cbm_scope_bind(ctx->current_scope, pnm, lookup_member_type(ctx, bound, pnm));
-            } else if (strcmp(pk, "pair_pattern") == 0) {
-                TSNode key = ts_node_child_by_field_name(pn, "key", TS_LSP_FIELD_LEN("key"));
-                TSNode val = ts_node_child_by_field_name(pn, "value", TS_LSP_FIELD_LEN("value"));
-                if (!ts_node_is_null(key) && !ts_node_is_null(val) &&
-                    node_kind_is(val, "identifier")) {
-                    char *knm = node_text(ctx, key);
-                    char *vnm = node_text(ctx, val);
-                    if (knm && vnm) {
-                        cbm_scope_bind(ctx->current_scope, vnm,
-                                       lookup_member_type(ctx, bound, knm));
-                    }
-                }
-            }
-        }
+        ts_bind_object_pattern(ctx, name, bound);
     } else if (node_kind_is(name, "array_pattern")) {
         // Destructure array / tuple: `const [a, b] = pair`.
         uint32_t nc = ts_node_named_child_count(name);
@@ -2825,26 +2848,7 @@ static void bind_parameter(TSLSPContext *ctx, TSNode param) {
         if (nm)
             cbm_scope_bind(ctx->current_scope, nm, t);
     } else if (node_kind_is(pattern, "object_pattern")) {
-        uint32_t nc = ts_node_named_child_count(pattern);
-        for (uint32_t i = 0; i < nc; i++) {
-            TSNode p = ts_node_named_child(pattern, i);
-            if (node_kind_is(p, "shorthand_property_identifier_pattern")) {
-                char *pnm = node_text(ctx, p);
-                if (pnm)
-                    cbm_scope_bind(ctx->current_scope, pnm, lookup_member_type(ctx, t, pnm));
-            } else if (node_kind_is(p, "pair_pattern")) {
-                TSNode key = ts_node_child_by_field_name(p, "key", TS_LSP_FIELD_LEN("key"));
-                TSNode val = ts_node_child_by_field_name(p, "value", TS_LSP_FIELD_LEN("value"));
-                if (!ts_node_is_null(key) && !ts_node_is_null(val) &&
-                    node_kind_is(val, "identifier")) {
-                    char *knm = node_text(ctx, key);
-                    char *vnm = node_text(ctx, val);
-                    if (knm && vnm) {
-                        cbm_scope_bind(ctx->current_scope, vnm, lookup_member_type(ctx, t, knm));
-                    }
-                }
-            }
-        }
+        ts_bind_object_pattern(ctx, pattern, t);
     } else if (node_kind_is(pattern, "array_pattern")) {
         uint32_t nc = ts_node_named_child_count(pattern);
         for (uint32_t i = 0; i < nc; i++) {
@@ -3055,8 +3059,20 @@ static void resolve_call_at(TSLSPContext *ctx, TSNode call_node) {
         char *name = node_text(ctx, fn);
         if (!name)
             return;
-        if (ts_scope_has_binding(ctx->current_scope, name))
+        if (ts_scope_has_binding(ctx->current_scope, name)) {
+            /* A name destructured from a typed member keeps that method's identity.
+             * A renamed one (`{ insert: hostInsert }`) joins its call site by the
+             * written name, as an alias. */
+            const char *target = cbm_scope_lookup_callable(ctx->current_scope, name);
+            const char *leaf = target ? strrchr(target, '.') : NULL;
+            if (target && strcmp(leaf ? leaf + 1 : target, name) == 0)
+                ts_emit_resolved_call_at(ctx, target, "lsp_ts_destructured_member", 0.95f,
+                                         call_node);
+            else if (target)
+                ts_emit_resolved_call_reason_at(ctx, target, "lsp_callable_alias", 0.95f, name,
+                                                call_node);
             return;
+        }
 
         // Module-local function: ordered argument types first, then arity.
         if (ctx->module_qn) {

@@ -5244,6 +5244,28 @@ TEST(tslsp_tsx_ordinary_same_leaf_calls_join_by_exact_site) {
     PASS();
 }
 
+/* A name destructured from a typed receiver keeps the member method's identity:
+ * shorthand (`{ insert }`), renamed (`{ remove: del }`) and nested in a typed
+ * parameter (`{ o: { insert } }: Internals`). */
+TEST(tslsp_scope_destructured_member_calls_method) {
+    CBMFileResult *r = extract_ts("class Ops { insert(x: number) {} remove(x: number) {} }\n"
+                                  "class Internals { o: Ops; }\n"
+                                  "function run(ops: Ops) {\n"
+                                  "    const { insert, remove: del } = ops;\n"
+                                  "    insert(1);\n"
+                                  "    del(2);\n"
+                                  "}\n"
+                                  "function walk({ o: { insert } }: Internals) {\n"
+                                  "    insert(3);\n"
+                                  "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "run", "Ops.insert"), 0);
+    ASSERT_GTE(require_resolved(r, "run", "Ops.remove"), 0);
+    ASSERT_GTE(require_resolved(r, "walk", "Ops.insert"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── Suite registration ────────────────────────────────────────────────────── */
 
 SUITE(ts_lsp) {
@@ -5734,4 +5756,5 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_js_ordinary_same_leaf_calls_join_by_exact_site);
     RUN_TEST(tslsp_ts_ordinary_same_leaf_calls_join_by_exact_site);
     RUN_TEST(tslsp_tsx_ordinary_same_leaf_calls_join_by_exact_site);
+    RUN_TEST(tslsp_scope_destructured_member_calls_method);
 }
