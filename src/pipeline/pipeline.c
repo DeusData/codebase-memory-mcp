@@ -3167,7 +3167,8 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
      * engine table, pass_lsp_cross.c). Built ONCE here; shared READ-ONLY
      * across all files of that engine's languages during resolve. Per-file
      * work is then: parse + AST walk + O(1) lookups — no registry build, no
-     * Phase 1b mutations. An engine without one (PHP) takes the per-file
+     * Phase 1b mutations. An engine without one (Kotlin in a run without
+     * Kotlin definitions, whose builder returns none) takes the per-file
      * path. Rust's is lazy: built on the first NULL-filter rust file (the
      * amplifier files) inside cbm_parallel_resolve — repos whose rust files
      * all filter to subsets never pay the build/RSS. */
