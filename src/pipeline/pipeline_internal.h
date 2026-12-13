@@ -1942,8 +1942,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      extraction or resolution without an entry of their own, #3295, #3282,
  *      #3189, #3196, #3257, #3274, #3192 and #3012, landed before version 25,
  *      whose rebuild already covers them.)
+ *  27: an `unresolved_calls` coverage row is stored in a compact form whose
+ *      header names the callees and candidates of the sites past the row's
+ *      limit (store/coverage_detail.c), so a row cut at its limit no longer
+ *      yields the empty "may be any" candidate (unless those names outgrow
+ *      their own budget). An index built before keeps that candidate for its
+ *      unchanged files, and an older build would read a compact row's sites
+ *      as that candidate, so the index rebuilds once on upgrade and on
+ *      downgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 26 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 27 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
