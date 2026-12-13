@@ -8713,6 +8713,66 @@ static TSNode def_end_node(CBMLanguage lang, TSNode def_node) {
     return def_node;
 }
 
+/* TS: the type an object literal's member implements, when the literal is a
+ * variable's value under a type annotation (`const ops: Ops = { m() {} }`,
+ * `insert: (..) => ..`). Omit, Pick, Partial, Required and Readonly name the
+ * type they wrap (`Omit<RendererOptions<Node>, 'patchProp'>`). Returns a
+ * one-name base list, or NULL. */
+static const char **ts_literal_member_type(CBMArena *a, TSNode node, const char *source) {
+    TSNode parent = ts_node_parent(node);
+    if (ts_node_is_null(parent)) {
+        return NULL;
+    }
+    TSNode obj = parent;
+    if (strcmp(ts_node_type(parent), "pair") == 0) {
+        obj = ts_node_parent(parent);
+    }
+    if (ts_node_is_null(obj) || strcmp(ts_node_type(obj), "object") != 0) {
+        return NULL;
+    }
+    TSNode decl = ts_node_parent(obj);
+    if (ts_node_is_null(decl) || strcmp(ts_node_type(decl), "variable_declarator") != 0) {
+        return NULL;
+    }
+    TSNode value = ts_node_child_by_field_name(decl, TS_FIELD("value"));
+    TSNode ann = ts_node_child_by_field_name(decl, TS_FIELD("type"));
+    if (ts_node_is_null(value) || !ts_node_eq(value, obj) || ts_node_is_null(ann)) {
+        return NULL;
+    }
+    TSNode t = ts_node_named_child_count(ann) > 0 ? ts_node_named_child(ann, 0) : ann;
+    for (int depth = 0; depth < 4 && !ts_node_is_null(t); depth++) {
+        const char *k = ts_node_type(t);
+        if (strcmp(k, "type_identifier") == 0 || strcmp(k, "nested_type_identifier") == 0) {
+            char *name = cbm_node_text(a, t, source);
+            const char **out = (const char **)cbm_arena_alloc(a, 2 * sizeof(*out));
+            if (!name || !out) {
+                return NULL;
+            }
+            out[0] = name;
+            out[1] = NULL;
+            return out;
+        }
+        if (strcmp(k, "generic_type") != 0) {
+            return NULL;
+        }
+        TSNode gname = ts_node_child_by_field_name(t, TS_FIELD("name"));
+        char *gn = ts_node_is_null(gname) ? NULL : cbm_node_text(a, gname, source);
+        if (!gn) {
+            return NULL;
+        }
+        if (strcmp(gn, "Omit") != 0 && strcmp(gn, "Pick") != 0 && strcmp(gn, "Partial") != 0 &&
+            strcmp(gn, "Required") != 0 && strcmp(gn, "Readonly") != 0) {
+            t = gname; /* `RendererOptions<Node, Element>` is a RendererOptions */
+            continue;
+        }
+        TSNode args = ts_node_child_by_field_name(t, TS_FIELD("type_arguments"));
+        t = ts_node_is_null(args) || ts_node_named_child_count(args) == 0
+                ? (TSNode){0}
+                : ts_node_named_child(args, 0);
+    }
+    return NULL;
+}
+
 static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {
     CBMArena *a = ctx->arena;
 
@@ -8853,6 +8913,9 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def.qualified_name = cbm_arena_sprintf(a, "%s.%s", ctx->enclosing_class_qn, qn_name);
     }
     def.label = "Function";
+    if (ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX) {
+        def.base_classes = ts_literal_member_type(a, node, ctx->source);
+    }
     def.file_path = ctx->rel_path;
     def.start_line = ts_node_start_point(configured_split ? name_node : node).row + TS_LINE_OFFSET;
     def.end_line = ts_node_end_point(def_end_node(ctx->language, node)).row + TS_LINE_OFFSET;

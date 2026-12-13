@@ -4773,6 +4773,24 @@ static int ts_receiver_row_next(const CBMTypeRegistry *reg, CBMNameRows *rows, C
     return -1;
 }
 
+// A bare type name the text parser left unqualified (a DOM name such as `Response` or
+// `Request` stays bare) that this file declares as its own class or interface: the
+// file's type, as a type annotation in the same file reads it.
+static const CBMType *ts_own_declared_type(CBMArena *arena, const CBMFileResult *result,
+                                           const char *module_qn, const CBMType *t) {
+    if (!t || t->kind != CBM_TYPE_NAMED || !t->data.named.qualified_name || !module_qn ||
+        strchr(t->data.named.qualified_name, '.'))
+        return t;
+    const char *qn = cbm_arena_sprintf(arena, "%s.%s", module_qn, t->data.named.qualified_name);
+    for (int i = 0; qn && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        if (d->label && d->qualified_name && strcmp(d->qualified_name, qn) == 0 &&
+            (strcmp(d->label, "Class") == 0 || strcmp(d->label, "Interface") == 0))
+            return cbm_type_named(arena, qn);
+    }
+    return t;
+}
+
 // Build a registry from result->defs: register Class/Interface as types; Function/Method
 // as funcs. Walks AST briefly for class fields/extends.
 static void register_file_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMFileResult *result,
@@ -4858,7 +4876,9 @@ static void register_file_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMFileRes
             if (d->return_type && d->return_type[0]) {
                 rets = (const CBMType **)cbm_arena_alloc(arena, 2 * sizeof(const CBMType *));
                 if (rets) {
-                    rets[0] = parse_ts_type_text(arena, d->return_type, module_qn);
+                    rets[0] =
+                        ts_own_declared_type(arena, result, module_qn,
+                                             parse_ts_type_text(arena, d->return_type, module_qn));
                     rets[1] = NULL;
                 }
             } else if (d->return_types) {
@@ -4870,7 +4890,9 @@ static void register_file_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMFileRes
                                                                         sizeof(const CBMType *));
                     if (rets) {
                         for (int j = 0; j < n; j++) {
-                            rets[j] = parse_ts_type_text(arena, d->return_types[j], module_qn);
+                            rets[j] = ts_own_declared_type(
+                                arena, result, module_qn,
+                                parse_ts_type_text(arena, d->return_types[j], module_qn));
                         }
                         rets[n] = NULL;
                     }

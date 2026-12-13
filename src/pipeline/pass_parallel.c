@@ -4683,6 +4683,12 @@ static void resolve_def_inherits(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             }
         }
         const cbm_gbuf_node_t *bn = cbm_gbuf_find_by_qn(rc->main_gbuf, bqn);
+        if (bn && def->label && strcmp(def->label, "Function") == 0) {
+            /* A member of a typed object literal: no class relation. */
+            ws->semantic_resolved +=
+                cbm_semantic_member_override(rc->main_gbuf, ws->local_edge_buf, node, bn);
+            continue;
+        }
         if (bn && node->id != bn->id) {
             /* Same Interface-label split as the sequential semantic pass —
              * hardcoding INHERITS here demoted every explicit `implements`
