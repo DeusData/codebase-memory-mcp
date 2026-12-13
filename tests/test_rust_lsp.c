@@ -455,6 +455,23 @@ TEST(rustlsp_vec_macro_with_inner_call) {
     PASS();
 }
 
+/* A call inside vec![..] resolves, in the list form and in the repeat form
+ * (`vec![x; n]`, which does not parse as a tuple). */
+TEST(rustlsp_vec_macro_list_and_repeat_resolve) {
+    CBMFileResult *r = extract_rust("fn make(n: i32) -> i32 { n }\n"
+                                    "fn in_list() {\n"
+                                    "    let v = vec![make(1), make(2)];\n"
+                                    "}\n"
+                                    "fn in_repeat() {\n"
+                                    "    let v = vec![make(3); 4];\n"
+                                    "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "in_list", "make"), 0);
+    ASSERT_GTE(require_resolved(r, "in_repeat", "make"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(rustlsp_format_returns_string) {
     CBMFileResult *r = extract_rust(
         "fn shout() -> String {\n"
@@ -7253,6 +7270,7 @@ void suite_rust_lsp(void) {
     /* Macros */
     RUN_TEST(rustlsp_println_macro);
     RUN_TEST(rustlsp_vec_macro_with_inner_call);
+    RUN_TEST(rustlsp_vec_macro_list_and_repeat_resolve);
     RUN_TEST(rustlsp_format_returns_string);
 
     /* Stdlib semantics */
