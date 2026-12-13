@@ -3492,6 +3492,21 @@ static rust_use_kind_t rust_use_scope(const cbm_pipeline_ctx_t *ctx, const char 
     return rust_use_finish(u, from) ? RUST_USE_SCOPED : RUST_USE_NO_TARGET;
 }
 
+int cbm_pipeline_rust_project_import_names(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                           const CBMImportArray *imports, const char **out,
+                                           int cap) {
+    int n = 0;
+    for (int i = 0; imports && i < imports->count && n < cap; i++) {
+        const CBMImport *imp = &imports->items[i];
+        rust_use_t use;
+        if (imp->local_name && imp->module_path && strcmp(imp->local_name, "*") != 0 &&
+            rust_use_scope(ctx, source_rel, imp->module_path, &use) == RUST_USE_SCOPED) {
+            out[n++] = imp->local_name;
+        }
+    }
+    return n;
+}
+
 /* How well a definition in the module cand_mod fits the module path
  * want[0..want_len): leading segments in common, and segments it adds. */
 static void rust_module_fit(const char *cand_mod, const char *want, size_t want_len, int *common,
