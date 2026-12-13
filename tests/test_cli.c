@@ -9307,6 +9307,21 @@ TEST(cli_hook_conflict_emits_stdout_notice_issue1388) {
     ASSERT_NULL(cbm_hook_admission_notice(CBM_HOOK_ADMISSION_DAEMON_ABSENT, "codex"));
     PASS();
 }
+
+/* #2683: a running daemon that did not admit the hook (its image could not be
+ * proven in time, or was rejected) must not be reported as absent: `daemon
+ * start` cannot heal it, and the user would look for a daemon that is there. */
+TEST(cli_hook_unadmitted_notice_never_claims_absence_issue2683) {
+    const char *unadmitted =
+        cbm_hook_admission_notice(CBM_HOOK_ADMISSION_DAEMON_UNADMITTED, NULL);
+    ASSERT_NOT_NULL(unadmitted);
+    ASSERT_NOT_NULL(strstr(unadmitted, "systemMessage"));
+    ASSERT_NOT_NULL(strstr(unadmitted, "daemon is running but did not admit this hook"));
+    ASSERT_NOT_NULL(strstr(unadmitted, "daemon stop"));
+    ASSERT_NULL(strstr(unadmitted, "no CBM daemon is running"));
+    ASSERT_NULL(cbm_hook_admission_notice(CBM_HOOK_ADMISSION_DAEMON_UNADMITTED, "codex"));
+    PASS();
+}
 #ifndef _WIN32
 /* Regression for #1387: installing over an existing setup whose hook scripts
  * are not byte-owned (manual install with a custom binary location, or a
@@ -22191,6 +22206,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_new_agent_configs_use_documented_schemas);
     RUN_TEST(cli_agent_reinstall_preserves_foreign_policy_entries);
     RUN_TEST(cli_hook_conflict_emits_stdout_notice_issue1388);
+    RUN_TEST(cli_hook_unadmitted_notice_never_claims_absence_issue2683);
 #ifndef _WIN32
     RUN_TEST(cli_install_preserves_hook_entries_when_scripts_unowned_issue1387);
 #endif

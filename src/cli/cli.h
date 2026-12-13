@@ -676,7 +676,10 @@ void cbm_hook_augment_prefetch_stdin(char *owned);
  * invisible in-session and reads as silent skips). */
 typedef enum {
     CBM_HOOK_ADMISSION_DAEMON_ABSENT = 0, /* no daemon running: `daemon start` heals it */
-    CBM_HOOK_ADMISSION_BUILD_CONFLICT     /* daemon runs another build: needs `daemon stop` */
+    CBM_HOOK_ADMISSION_BUILD_CONFLICT,    /* daemon runs another build: needs `daemon stop` */
+    /* #2683: a daemon runs but did not admit this hook, usually because it
+     * could not prove the hook's image within the connect budget. */
+    CBM_HOOK_ADMISSION_DAEMON_UNADMITTED
 } cbm_hook_admission_t;
 
 /* The JSON systemMessage a hook client must print on stdout for `reason`, or
