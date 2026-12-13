@@ -5113,9 +5113,10 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         if (lang == CBM_LANG_RUST) {
             const cbm_pipeline_ctx_t view = {.gbuf = (cbm_gbuf_t *)rc->main_gbuf,
                                              .project_name = rc->project_name};
-            cbm_registry_project_names_begin(
-                project_names, cbm_pipeline_rust_project_import_names(&view, rel, &result->imports,
-                                                                      project_names, CBM_SZ_256));
+            /* Fill first, then publish (see pass_calls.c). */
+            int project_name_count = cbm_pipeline_rust_project_import_names(
+                &view, rel, &result->imports, project_names, CBM_SZ_256);
+            cbm_registry_project_names_begin(project_names, project_name_count);
         }
 
         /* ── Cross-file LSP (FUSED) ─────────────────────────────
