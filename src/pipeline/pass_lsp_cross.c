@@ -1897,6 +1897,59 @@ static const char *pxc_py_annotation_type_name(CBMArena *arena, const char *text
     return cbm_arena_strndup(arena, text, n);
 }
 
+/* TypeScript: the one type a field annotation names, for the base-class
+ * resolver: `RendererOptions<HostNode, HostElement>` -> RendererOptions,
+ * `Foo | null` / `Foo | undefined` -> Foo. Anything else (a union of types,
+ * a function or object type, an array) names no single type: NULL. */
+static const char *pxc_ts_annotation_type_name(CBMArena *arena, const char *text) {
+    if (!text) {
+        return NULL;
+    }
+    while (*text == ' ' || *text == '\n' || *text == '\t') {
+        text++;
+    }
+    size_t n = 0;
+    while ((text[n] >= 'a' && text[n] <= 'z') || (text[n] >= 'A' && text[n] <= 'Z') ||
+           (text[n] >= '0' && text[n] <= '9') || text[n] == '_' || text[n] == '$' ||
+           text[n] == '.') {
+        n++;
+    }
+    if (n == 0 || text[0] == '.' || text[n - 1] == '.') {
+        return NULL;
+    }
+    const char *rest = text + n;
+    if (*rest == '<') { /* skip the balanced type arguments */
+        int depth = 0;
+        for (; *rest; rest++) {
+            if (*rest == '<') {
+                depth++;
+            } else if (*rest == '>' && --depth == 0) {
+                rest++;
+                break;
+            }
+        }
+        if (depth != 0) {
+            return NULL;
+        }
+    }
+    for (;;) {
+        while (*rest == ' ' || *rest == '\n' || *rest == '\t') {
+            rest++;
+        }
+        if (!*rest) {
+            break;
+        }
+        if (strncmp(rest, "| null", 6) == 0) {
+            rest += 6;
+        } else if (strncmp(rest, "| undefined", 11) == 0) {
+            rest += 11;
+        } else {
+            return NULL;
+        }
+    }
+    return cbm_arena_strndup(arena, text, n);
+}
+
 /* Go: a generic type's field_defs ("name:type|...") with its type parameters
  * masked in the type parts (pxc_go_mask_type_params), never in the names. */
 static const char *pxc_go_mask_field_types(CBMArena *arena, const char *field_defs,
@@ -3331,6 +3384,9 @@ struct pxc_engine {
      * ("name:type|..."), the text the registrars read (pxc_fold_fields). */
     pxc_field_source_t field_source;
     const char *field_owner_label; /* the owners' label */
+    const char *field_owner_label_alt; /* a second owners' label, or NULL */
+    /* PXC_FIELDS_ANNOTATIONS: the one type an annotation names (NULL: Python's) */
+    const char *(*field_type_name)(CBMArena *arena, const char *text);
     /* Only the last owner definition of a QN takes the fields (Python: a
      * class defined twice in one file); else every one of that QN does. */
     bool field_owner_last;
@@ -3851,7 +3907,13 @@ static const pxc_engine_t pxc_engines[] = {
      .lang_count = 3,
      .build_registry = cbm_ts_build_cross_registry,
      .run_with_registry = pxc_ts_run_registry,
-     .run_one = pxc_ts_run_defs},
+     .run_one = pxc_ts_run_defs,
+     .field_source = PXC_FIELDS_ANNOTATIONS,
+     .field_owner_label = "Class",
+     .field_owner_label_alt = "Interface",
+     .field_type_name = pxc_ts_annotation_type_name,
+     .field_langs = {CBM_LANG_TYPESCRIPT, CBM_LANG_TSX},
+     .field_lang_count = 2},
     /* The JVM def universe, Kotlin defs included. Its imports name members of
      * packages that span directories, and its IMPORTS edges name a file of
      * the package: the step's import map comes from the import rows. */
@@ -3980,6 +4042,12 @@ typedef struct {
     int next;         /* 1-based index of the owner's next field; 0 = its last */
 } pxc_field_item_t;
 
+/* Whether a definition of this label owns fields in the engine's fold. */
+static bool pxc_field_owner(const pxc_engine_t *e, const char *label) {
+    return label && ((e->field_owner_label && strcmp(label, e->field_owner_label) == 0) ||
+                     (e->field_owner_label_alt && strcmp(label, e->field_owner_label_alt) == 0));
+}
+
 static bool pxc_engine_folds(const pxc_engine_t *e, CBMLanguage lang) {
     if (!e || e->field_source == PXC_FIELDS_NONE || !e->field_owner_label) {
         return false;
@@ -4014,7 +4082,8 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
         if (!ft->class_qn || !cbm_ht_get(owners, ft->class_qn)) {
             continue;
         }
-        const char *name = pxc_py_annotation_type_name(arena, ft->type_text);
+        const char *name = e->field_type_name ? e->field_type_name(arena, ft->type_text)
+                                              : pxc_py_annotation_type_name(arena, ft->type_text);
         const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
         if (qn && ft->field_name && ft->field_name[0]) {
             items[n++] = (pxc_field_item_t){ft->class_qn, ft->field_name, qn, 0};
@@ -4051,8 +4120,7 @@ static void pxc_fold_fields(CBMArena *arena, const CBMFileResult *fr, CBMLSPDef 
         return;
     }
     for (int si = start; si < end; si++) {
-        if (defs[si].label && defs[si].qualified_name &&
-            strcmp(defs[si].label, e->field_owner_label) == 0) {
+        if (defs[si].label && defs[si].qualified_name && pxc_field_owner(e, defs[si].label)) {
             cbm_ht_set(owners, defs[si].qualified_name, (void *)(intptr_t)(si + 1));
         }
     }
@@ -4064,7 +4132,7 @@ static void pxc_fold_fields(CBMArena *arena, const CBMFileResult *fr, CBMLSPDef 
     }
     for (int si = start; si < end; si++) {
         CBMLSPDef *dst = &defs[si];
-        if (!dst->label || !dst->qualified_name || strcmp(dst->label, e->field_owner_label) != 0 ||
+        if (!dst->label || !dst->qualified_name || !pxc_field_owner(e, dst->label) ||
             (e->field_owner_last &&
              (int)(intptr_t)cbm_ht_get(owners, dst->qualified_name) != si + 1)) {
             continue;
