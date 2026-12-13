@@ -5053,6 +5053,16 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         char *module_qn =
             cbm_pipeline_fqn_module_dir(rc->project_name, rel, pp_module_is_dir(lang));
 
+        const char *project_names[CBM_SZ_256];
+        if (lang == CBM_LANG_RUST) {
+            const cbm_pipeline_ctx_t view = {.gbuf = (cbm_gbuf_t *)rc->main_gbuf,
+                                             .project_name = rc->project_name};
+            /* Fill first, then publish (see pass_calls.c). */
+            int project_name_count = cbm_pipeline_rust_project_import_names(
+                &view, rel, &result->imports, project_names, CBM_SZ_256);
+            cbm_registry_project_names_begin(project_names, project_name_count);
+        }
+
         /* ── Cross-file LSP (FUSED) ─────────────────────────────
          * Runs BEFORE resolve_file_calls so its additions to
          * result->resolved_calls are picked up by
@@ -5218,6 +5228,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         cbm_registry_reach_cache_end();
         cbm_registry_import_map_cache_end();
         cbm_registry_resolve_cache_end();
+        cbm_registry_project_names_end();
 
         free(module_qn);
         cbm_pipeline_php_vendor_names_free(&php_vendor);
