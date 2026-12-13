@@ -41,6 +41,8 @@ jobs:
 
       - name: Install ccache (macOS)
         if: startsWith(matrix.os, 'macos')
+        timeout-minutes: 10
+        continue-on-error: true  # ccache only speeds the build up; see _test.yml
         run: command -v ccache >/dev/null 2>&1 || brew install ccache
 
       - name: Compiler cache (restore)
