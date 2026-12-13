@@ -880,6 +880,10 @@ bool cbm_pipeline_http_client_call_url(const cbm_gbuf_t *gbuf, const char *proje
  * behind both passes' HTTP_CALLS / ASYNC_CALLS props (pass_parallel.c). */
 void cbm_pipeline_close_call_props(char *props, int n, const CBMCall *call, bool with_line);
 
+/* An infra Route node's props into `props` (`n` bytes): {"source":"infra"}
+ * plus the string ref's key path, JSON-escaped, when it has one. */
+void cbm_pipeline_infra_route_props(char *props, int n, const char *key_path);
+
 /* Go 1.22 ServeMux registrations may name a method and a host before the path
  * ("POST /v1/x", "GET api.example.com/v1/x", #2537). For a Go `Handle` /
  * `HandleFunc` call, the path inside its first argument; NULL for any other
@@ -1959,8 +1963,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      extraction or resolution without an entry of their own, #3295, #3282,
  *      #3189, #3196, #3257, #3274, #3192 and #3012, landed before version 25,
  *      whose rebuild already covers them.)
+ *  27: Rust: a name a `use` binds is resolved through the node its IMPORTS
+ *      edge names, not through the path as written (rust_lsp.c); a `use`
+ *      never names a method, and two definitions of the name at one depth
+ *      below the named module are no target (pass_pkgmap.c). An index built
+ *      before holds the old IMPORTS targets and the calls that followed
+ *      them, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 26 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 27 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
