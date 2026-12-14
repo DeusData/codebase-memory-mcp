@@ -1284,6 +1284,101 @@ static const char *gb_swift_merge_node_props(cbm_gbuf_node_t *existing, const ch
     return merged;
 }
 
+/* Partial-type declarations (VB.NET Partial Class, the common shape of
+ * generated code): one QN, several declarations in one file. The same-file
+ * collision rule keeps the LAST partial's span and properties, but the
+ * Inherits clause usually sits in an EARLIER partial — its base_classes
+ * would vanish with the losing JSON (real case: a generated RMHomeConst
+ * whose empty trailing partial shadowed the one carrying
+ * `Inherits RMHomeConstBase`, severing every receiver-ownership walk).
+ * Union the loser's base_classes into the winner's properties, mirroring
+ * the Swift extension merge above. */
+static char *gb_union_base_classes(const char *winner, const char *loser) {
+    if (!winner || !loser || !strstr(loser, "\"base_classes\"")) {
+        return NULL;
+    }
+    yyjson_doc *wd = yyjson_read_opts((char *)winner, strlen(winner), YYJSON_READ_NUMBER_AS_RAW,
+                                      &gb_yy_alc, NULL);
+    yyjson_doc *ld =
+        yyjson_read_opts((char *)loser, strlen(loser), YYJSON_READ_NUMBER_AS_RAW, &gb_yy_alc, NULL);
+    char *merged = NULL;
+    yyjson_val *lb = ld ? yyjson_obj_get(yyjson_doc_get_root(ld), "base_classes") : NULL;
+    if (!wd || !yyjson_is_arr(lb)) {
+        goto done;
+    }
+    yyjson_val *wb = yyjson_obj_get(yyjson_doc_get_root(wd), "base_classes");
+    {
+        /* Extraction caps base_classes at MAX_BASES per declaration; the union
+         * of two partials fits twice that. */
+        enum { GB_BASES_UNION_CAP = 32 };
+        const char *seen[GB_BASES_UNION_CAP];
+        int seen_count = 0;
+        size_t i, max;
+        yyjson_val *v;
+        if (yyjson_is_arr(wb)) {
+            yyjson_arr_foreach(wb, i, max, v) {
+                const char *s = yyjson_get_str(v);
+                if (s && seen_count < GB_BASES_UNION_CAP) {
+                    seen[seen_count++] = s;
+                }
+            }
+        }
+        yyjson_mut_doc *doc = yyjson_mut_doc_new(&gb_yy_alc);
+        if (!doc) {
+            goto done;
+        }
+        yyjson_mut_val *root = yyjson_val_mut_copy(doc, yyjson_doc_get_root(wd));
+        yyjson_mut_val *arr = yyjson_mut_arr(doc);
+        bool ok = root && arr;
+        for (int s = 0; ok && s < seen_count; s++) {
+            ok = yyjson_mut_arr_add_strcpy(doc, arr, seen[s]) && ok;
+        }
+        yyjson_arr_foreach(lb, i, max, v) {
+            const char *s = yyjson_get_str(v);
+            if (!s || !ok) {
+                continue;
+            }
+            bool dup = false;
+            for (int k = 0; k < seen_count; k++) {
+                if (strcmp(seen[k], s) == 0) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) {
+                ok = yyjson_mut_arr_add_strcpy(doc, arr, s) && ok;
+                if (seen_count < GB_BASES_UNION_CAP) {
+                    seen[seen_count++] = s;
+                }
+            }
+        }
+        if (ok && seen_count > 0) {
+            yyjson_mut_obj_remove_key(root, "base_classes");
+            if (yyjson_mut_obj_add_val(doc, root, "base_classes", arr)) {
+                yyjson_mut_doc_set_root(doc, root);
+                merged = yyjson_mut_write_opts(doc, 0, &gb_yy_alc, NULL, NULL);
+            }
+        }
+        yyjson_mut_doc_free(doc);
+    }
+done:
+    yyjson_doc_free(ld);
+    yyjson_doc_free(wd);
+    return merged;
+}
+
+static const char *gb_partial_merge_node_props(cbm_gbuf_node_t *existing, const char *arrival,
+                                               bool arrival_wins) {
+    char *merged = arrival_wins ? gb_union_base_classes(arrival, existing->properties_json)
+                                : gb_union_base_classes(existing->properties_json, arrival);
+    if (!merged) {
+        return arrival;
+    }
+    cbm_free(CBM_MEM_CLASS_GBUF_STRING, existing->properties_json);
+    existing->properties_json = merged;
+    return merged;
+}
+
 int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name,
                              const char *qualified_name, const char *file_path, int start_line,
                              int end_line, const char *properties_json) {
@@ -1346,6 +1441,7 @@ int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name
         gb_def_t arrival = {label, properties_json, file_path, start_line, end_line};
         gb_note_collision(gb, existing, &arrival, NULL);
         properties_json = gb_swift_merge_node_props(existing, properties_json, c <= 0);
+        properties_json = gb_partial_merge_node_props(existing, properties_json, c <= 0);
         if (c > 0) {
             return existing->id; /* existing entity is the canonical winner */
         }
