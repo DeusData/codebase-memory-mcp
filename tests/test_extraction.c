@@ -20,6 +20,7 @@
 #include "iris_export_xml.h"
 #include "helpers.h"    /* cbm_count_branching (walker stack cap) */
 #include "lang_specs.h" /* cbm_lang_spec, cbm_ts_language */
+#include "discover/test_conventions.h"
 
 /* Deep-nesting probes: extraction on a worker-sized stack, crash-isolated. */
 #include "pipeline/worker_pool.h"            /* CBM_WORKER_STACK_SIZE */
@@ -1710,8 +1711,10 @@ static const CBMCall *dart_call_at(const CBMFileResult *r, const char *callee, i
 
 /* --- Dart: a record says whether its name is a callee written bare. The
  * selector right after the identifier is the argument part (also with type
- * arguments); after any other selector the record names a receiver; a `new`
- * expression is no bare call. --- */
+ * arguments); a type name keeps its member selector (`Box.make()`, a static
+ * call, not bare); a `new` expression is no bare call. A name that is only
+ * read as a receiver (an import prefix, a variable, an indexed list) is no
+ * callee at all, so it gets no record (#3074). --- */
 TEST(dart_call_bare_shape) {
     CBMFileResult *r = extract("import 'package:app/tools.dart' as t;\n"
                                "class Box {\n"
@@ -1736,12 +1739,20 @@ TEST(dart_call_bare_shape) {
         int line;
         bool not_bare;
     } want[] = {{"Box", 3, false}, {"helper", 7, false}, {"helper", 8, false},
-                {"t", 9, true},    {"file", 10, true},   {"xs", 11, true},
                 {"Box", 12, true}, {"Box", 13, false},   {"Box", 14, true}};
     for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
         const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
         ASSERT_NOT_NULL(c);
         ASSERT_EQ(c->callee_not_bare, want[i].not_bare);
+    }
+    /* `t.helper()`, `file.value.clone()` and `xs[0]` call no `t`, `file` or
+     * `xs`: each is a receiver, so no record is named after it. */
+    static const struct {
+        const char *receiver;
+        int line;
+    } receivers[] = {{"t", 9}, {"file", 10}, {"xs", 11}};
+    for (size_t i = 0; i < sizeof(receivers) / sizeof(receivers[0]); i++) {
+        ASSERT_NULL(dart_call_at(r, receivers[i].receiver, receivers[i].line));
     }
     cbm_free_result(r);
     PASS();
@@ -2677,6 +2688,40 @@ TEST(dart_call_tracking_failure_leaves_no_class_fact) {
 }
 
 /* --- Groovy --- */
+/* A doc comment before a class member: tree-sitter-groovy reads it as
+ * a groovy_doc node its grammar does not admit there, and the error swallowed
+ * the class and every member (nextflow: about a fifth of its methods). It
+ * happens when the comment text does not end in a period. */
+TEST(groovy_doc_comment_in_class_body) {
+    CBMFileResult *r = extract("class A {\n"
+                               "    /** {@inheritDoc} */\n"
+                               "    @Override\n"
+                               "    String hello() { \"hi\" }\n"
+                               "    /** the answer */\n"
+                               "    boolean b() { true }\n"
+                               "}\n",
+                               CBM_LANG_GROOVY, "t", "A.groovy");
+    ASSERT_NOT_NULL(r);
+    /* The pipeline drops an unusable file's definitions: the whole file was
+     * one error region. */
+    ASSERT_FALSE(r->parse_unusable);
+    ASSERT_EQ(r->error_region_count, 0);
+    ASSERT(has_def(r, "Class", "A"));
+    ASSERT(has_def(r, "Method", "hello"));
+    ASSERT(has_def(r, "Method", "b"));
+    const CBMDefinition *hello = NULL;
+    for (int i = 0; i < r->defs.count; i++) {
+        if (strcmp(r->defs.items[i].name, "hello") == 0) {
+            hello = &r->defs.items[i];
+        }
+    }
+    ASSERT_NOT_NULL(hello);
+    ASSERT_NOT_NULL(hello->docstring);
+    ASSERT(strstr(hello->docstring, "inheritDoc") != NULL);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(groovy_class) {
     CBMFileResult *r =
         extract("class Greeter {\n    String name\n    String greet() { \"Hello, $name\" }\n    "
@@ -7605,6 +7650,40 @@ static int count_calls_in_func(CBMFileResult *r, const char *callee, const char 
         }
     }
     return n;
+}
+
+/* #3074: Dart writes member access and invocation alike as a `selector` after
+ * the identifier. Reading a field, or calling a method on its value, is no
+ * call of the field's name. */
+TEST(dart_member_access_is_not_a_call_issue3074) {
+    CBMFileResult *r = extract("class Holder {\n"
+                               "  void attach() { _send?.fire(); }\n"
+                               "  bool busy() => _send!.sending;\n"
+                               "  int size(List l) => l.length;\n"
+                               "  void go() => _send('/real');\n"
+                               "  void typed() => make<int>();\n"
+                               "  void nullable() { onTick?.call(); }\n"
+                               "  void forced() { onDone!(); }\n"
+                               "  void both() { onStop!.call(); }\n"
+                               "  void factory() => Api.create();\n"
+                               "  void hidden() => _Api.create();\n"
+                               "}\n",
+                               CBM_LANG_DART, "t", "holder.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_calls_in_func(r, "_send", "attach"), 0);
+    ASSERT_EQ(count_calls_in_func(r, "_send", "busy"), 0);
+    ASSERT_EQ(count_calls_in_func(r, "l", "size"), 0);
+    /* Real invocations, and a type's static or named-constructor call, stay. */
+    ASSERT_EQ(count_calls_in_func(r, "_send", "go"), 1);
+    ASSERT_EQ(count_calls_in_func(r, "make", "typed"), 1);
+    ASSERT_EQ(count_calls_in_func(r, "onTick", "nullable"), 1);
+    ASSERT_EQ(count_calls_in_func(r, "onDone", "forced"), 1);
+    ASSERT_EQ(count_calls_in_func(r, "onStop", "both"), 1);
+    ASSERT_EQ(count_calls_in_func(r, "Api", "factory"), 1);
+    ASSERT_EQ(count_calls_in_func(r, "_Api", "hidden"), 1);
+    cbm_free_result(r);
+    PASS();
 }
 
 /* #1260: calls in `func` whose callee is "Run" or ends in ".Run", whatever
@@ -12878,6 +12957,43 @@ TEST(extract_cpp_preproc_signature_gap_issue946) {
         ASSERT_EQ(composite->end_line, 31u);
         cbm_free_result(r);
     }
+    PASS();
+}
+
+TEST(extract_cpp_catch2_test_case_is_a_test_function) {
+    const char *src = "int f() { return 1; }\n"
+                      "TEST_CASE(\"a case\", \"[tag]\") {\n"
+                      "    REQUIRE(f() == 1);\n"
+                      "    SECTION(\"part\") {\n"
+                      "        f();\n"
+                      "    }\n"
+                      "}\n";
+    cbm_test_declarations_t *defaults = cbm_test_declarations_parse(NULL, 0, true);
+    CBMFileResult *r = cbm_extract_file_ex_with_tests(src, (int)strlen(src), CBM_LANG_CPP, "t",
+                                                      "case_tests.cpp", 0, NULL, NULL, NULL, NULL,
+                                                      defaults, NULL);
+    cbm_test_declarations_free(defaults);
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(r->parse_incomplete);
+    ASSERT_NOT_NULL(find_def(r, "f"));
+    const CBMDefinition *test = find_def(r, "TEST_CASE_a_case");
+    ASSERT_NOT_NULL(test);
+    ASSERT_EQ(test->test_role, CBM_TEST_ROLE_CASE);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_typescript_nul_byte_in_string_parses_cleanly) {
+    static const char src[] = "export function key(a: string, b: string): string {\n"
+                              "  return a + '\0' + b;\n"
+                              "}\n";
+    CBMFileResult *r =
+        cbm_extract_file(src, (int)(sizeof(src) - 1), CBM_LANG_TYPESCRIPT, "t", "key.ts", 0, NULL, NULL);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(r->error_region_count, 0);
+    ASSERT_NOT_NULL(find_def(r, "key"));
+    cbm_free_result(r);
     PASS();
 }
 
@@ -19589,6 +19705,7 @@ SUITE(extraction) {
     RUN_TEST(dart_call_class_fact_not_in_a_body_without_frame);
     RUN_TEST(dart_call_tracking_failure_leaves_no_class_fact);
     RUN_TEST(groovy_class);
+    RUN_TEST(groovy_doc_comment_in_class_body);
 
     /* Systems */
     RUN_TEST(rust_function);
@@ -19729,6 +19846,7 @@ SUITE(extraction) {
     RUN_TEST(objc_implementation);
     RUN_TEST(dart_top_level_function);
     RUN_TEST(dart_def_range_covers_body);
+    RUN_TEST(dart_member_access_is_not_a_call_issue3074);
     RUN_TEST(rust_enum);
     RUN_TEST(zig_struct);
     RUN_TEST(cpp_function);
@@ -19966,6 +20084,8 @@ SUITE(extraction) {
     RUN_TEST(yaml_infra_bindings_wide_sequence_exceed_old_stack_cap);
     RUN_TEST(extract_c_ifdef_split_brace_fn_recovered_issue961);
     RUN_TEST(extract_cpp_preproc_signature_gap_issue946);
+    RUN_TEST(extract_cpp_catch2_test_case_is_a_test_function);
+    RUN_TEST(extract_typescript_nul_byte_in_string_parses_cleanly);
     RUN_TEST(extract_cpp_preproc_macro_generated_callable_skipped_issue949);
     RUN_TEST(extract_c_ifdef_split_brace_after_include_remapped_issue949);
     RUN_TEST(extract_c_clean_file_no_recovery_duplicates_issue961);

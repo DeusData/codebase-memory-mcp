@@ -26,10 +26,23 @@
  *             stays alone and the disagreement is counted.
  *   NO_ANSWER main's chain, unchanged. A proven absence is counted only.
  *
- * Rows: the scope rows of scope_closure.h (Protobuf). A usage is answered
- * only at the last name of a type reference the scope facts recorded (a
- * QREF event ending where the usage ends), read as written. Calls of a row
- * language are not answered yet (Protobuf has none).
+ * Rows: the scope rows of scope_closure.h.
+ *   Protobuf: a usage is answered only at the last name of a type reference
+ *   the scope facts recorded (a QREF event ending where the usage ends), read
+ *   as written (strategies include_scope / include_scope_may).
+ *   Scala: a call `f(..)` or `Q.m(..)` (Q one name) is answered by Scala's
+ *   binding precedence (strategies import_scope / import_scope_may):
+ *   enclosing templates' own members, innermost first; the file's own
+ *   definitions; explicit imports; wildcard imports; the package's members
+ *   from other files (each package of a clause chain, innermost first); the
+ *   prelude never beats a project definition and is never proven. A binding
+ *   the facts do not read (a parameter, a local, a pattern, an import inside
+ *   a body) is no answer; a supertype, an export or a self type makes
+ *   inherited members possible, so what lies further out is at most
+ *   possible. `Q.m` takes Q's answer and m among Q's own static members
+ *   (an object's, a companion's; never inherited ones). Usages, and longer
+ *   paths, are not answered (Scala's usage records do not say whether a name
+ *   is the member half of a selection).
  *
  * Dart calls: one step of the language's lexical lookup, read from the
  * calling file's own facts. A bare call that no local binding hides, inside
@@ -86,6 +99,8 @@ typedef struct {
     const char *rel;
     CBMLanguage lang;
     bool active;                     /* false: no row covers this file, every site is NO_ANSWER */
+    bool symbol;                     /* a symbol-import row (Scala): import_scope strategies */
+    struct sb_lex *lex;              /* symbol rows: the file's lexical facts, made on first use */
     int file;                        /* the file in the run's scope (active only) */
     cbm_site_memo_t **memo;          /* the thread's memo slot */
     const CBMCallEvidence *evidence; /* per call: what main emitted (calls), or NULL */
@@ -163,6 +178,12 @@ void cbm_pipeline_site_bind_test_mark(const char *name, const char *target_qn,
  * definition taken into a file's table, one for each call looked up in it. */
 void cbm_pipeline_site_bind_test_dart_steps_reset(void);
 uint64_t cbm_pipeline_site_bind_test_dart_steps(void);
+/* Counted work of every symbol-row (Scala) lookup since the process started:
+ * each lookup and extent link followed, each search once. */
+uint64_t cbm_pipeline_site_bind_test_lookup_steps(void);
+/* Counted work of the Scala ancestry since the process started: each step of
+ * resolving a written parent and of the closure's ancestry seal. */
+uint64_t cbm_pipeline_site_bind_test_ancestry_steps(void);
 #endif
 
 #endif /* CBM_SITE_BIND_H */

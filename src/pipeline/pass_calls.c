@@ -821,8 +821,13 @@ static bool emit_http_async_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                call);
     }
     const char *edge_type = (svc == CBM_SVC_HTTP) ? "HTTP_CALLS" : "ASYNC_CALLS";
-    const char *method =
-        (svc == CBM_SVC_HTTP) ? cbm_service_pattern_http_method(call->callee_name) : NULL;
+    const char *method = NULL;
+    if (svc == CBM_SVC_HTTP) {
+        method = cbm_service_pattern_http_method(call->callee_name);
+        if (!method && res && res->qualified_name) {
+            method = cbm_service_pattern_http_method(res->qualified_name);
+        }
+    }
     const char *broker =
         (svc == CBM_SVC_ASYNC) ? cbm_service_pattern_broker(res->qualified_name) : NULL;
     int64_t route_id = create_svc_route_node(ctx, url_or_topic, svc, method, broker);
@@ -981,9 +986,12 @@ static int calls_emit_unresolved_service(cbm_pipeline_ctx_t *ctx, const CBMCall 
                                          const cbm_gbuf_node_t *source_node, const char *module_qn,
                                          const char **imp_keys, const char **imp_vals,
                                          int imp_count, const char *route_mount, CBMLanguage lang,
-                                         CBMCallEvidence *evidence) {
-    if (calls_emit_route_call(ctx, call, source_node, module_qn, imp_keys, imp_vals, imp_count,
-                              route_mount, lang, evidence)) {
+                                         bool rust_external, CBMCallEvidence *evidence) {
+    /* Proven non-HTTP Rust external targets (std/seeded crates like HashMap::get)
+     * are not route registrations; this assumes no router crate is seeded in
+     * rust_crates_seed.c. MUST match pass_parallel.c. */
+    if (!rust_external && calls_emit_route_call(ctx, call, source_node, module_qn, imp_keys,
+                                                imp_vals, imp_count, route_mount, lang, evidence)) {
         return SKIP_ONE;
     }
     cbm_svc_kind_t svc = cbm_service_pattern_match(call->callee_name);
@@ -1219,12 +1227,15 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
             emit_http_async_edge(ctx, &routed, source_node, NULL, &svc_res, CBM_SVC_HTTP, false);
         return SKIP_ONE;
     }
-    /* A PHP call on a proven vendor class is classified by that class
-     * (#1186): it skips the registry below, so the route-verb fallback would
-     * otherwise mint a route registration for `GuzzleClient::get('/x')`. An
-     * LSP row with a graph target returned above. MUST match pass_parallel.c. */
+    /* A PHP call on a proven vendor class (#1186) or a Rust call on a proven
+     * external crate client (#3114) is classified by that external QN: it skips
+     * the registry below, so the route-verb fallback would otherwise mint a
+     * route registration for `GuzzleClient::get('/x')` or `client.get("/x")`.
+     * An LSP row with a graph target returned above. MUST match pass_parallel.c. */
+    bool rust_external = lsp && cbm_pipeline_rust_external_target(
+                                    lang, lsp->strategy, lsp->callee_qn, ctx->project_name);
     cbm_svc_kind_t csvc;
-    const char *svc_name = cbm_pipeline_service_name(call, lsp, &csvc);
+    const char *svc_name = cbm_pipeline_service_name(call, lsp, rust_external, &csvc);
     cbm_resolution_t svc_res = {.qualified_name = svc_name,
                                 .confidence = PC_SVC_PATTERN_CONF,
                                 .strategy = "service_pattern",
@@ -1272,8 +1283,6 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
 
     /* A Rust call the LSP placed on an EXTERNAL symbol has no graph node. The
      * textual registry must not bind it to a same-named project method. */
-    bool rust_external = lsp && cbm_pipeline_rust_external_target(
-                                    lang, lsp->strategy, lsp->callee_qn, ctx->project_name);
     cbm_resolution_t res = {0};
     if (swift_candidates >= 0) {
         res =
@@ -1329,7 +1338,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
          * like the parallel path's callee_suffix fallback; without this the
          * sequential path minted zero Route nodes for such files. */
         if (calls_emit_unresolved_service(ctx, call, source_node, module_qn, imp_keys, imp_vals,
-                                          imp_count, route_mount, lang, evidence)) {
+                                          imp_count, route_mount, lang, rust_external, evidence)) {
             return SKIP_ONE;
         }
         return calls_emit_import_service(ctx, call, source_node, rel, lang, imports, ext_imports,
@@ -1688,7 +1697,19 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
                                      ctx->project_name,
                                      cbm_pipeline_lsp_allow_tail_match(files[i].language));
 
-        /* Resolve each call */
+        /* Resolve each call.
+         * WHY: the registry borrows project_names from _begin until
+         * cbm_registry_project_names_end() after the call loop, so the array
+         * must live in the loop body, not inside the Rust branch. */
+        // cppcheck-suppress variableScope
+        const char *project_names[CBM_SZ_256];
+        if (files[i].language == CBM_LANG_RUST) {
+            /* Fill first, then publish: one argument list must not both fill
+             * and pass the array (evaluation order is unspecified). */
+            int project_name_count = cbm_pipeline_rust_project_import_names(
+                ctx, rel, &result->imports, project_names, CBM_SZ_256);
+            cbm_registry_project_names_begin(project_names, project_name_count);
+        }
         cbm_external_import_index_t ext_imports = {0};
         cbm_spawn_file_begin(result->imports.items, result->imports.count);
         cbm_site_file_t site;
@@ -1712,6 +1733,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         }
         cbm_pipeline_site_bind_end(&site, ctx->gbuf);
         cbm_spawn_file_end();
+        cbm_registry_project_names_end();
         cbm_pipeline_external_import_index_free(&ext_imports);
         cbm_pipeline_lsp_index_free(&lsp_index);
 

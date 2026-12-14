@@ -5704,6 +5704,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     char *relationship = cbm_mcp_get_string_arg(args, "relationship");
     bool exclude_entry_points = cbm_mcp_get_bool_arg(args, "exclude_entry_points");
     bool include_connected = cbm_mcp_get_bool_arg(args, "include_connected");
+    bool prefer_definitions = cbm_mcp_get_bool_arg(args, "prefer_definitions");
     int min_degree = cbm_mcp_get_int_arg(args, "min_degree", CBM_NOT_FOUND);
     int max_degree = cbm_mcp_get_int_arg(args, "max_degree", CBM_NOT_FOUND);
 
@@ -5726,6 +5727,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         .relationship = relationship,
         .exclude_entry_points = exclude_entry_points,
         .include_connected = include_connected,
+        .prefer_definitions = prefer_definitions,
         .limit = limit,
         .offset = offset,
         .min_degree = min_degree,
@@ -9661,7 +9663,22 @@ const char *cbm_mcp_edge_strategy_class(const char *strategy) {
     if (strncmp(strategy, "lsp_", 4) == 0) {
         return "lsp";
     }
-    if (strncmp(strategy, "php_", 4) == 0 || strncmp(strategy, "perl_", 5) == 0) {
+    /* The C# engine's last resort (cs_lsp.c) takes any free function of that
+     * short name in the registry, scored by a shared module prefix: a name
+     * guess, not a rule of the language. */
+    if (strcmp(strategy, "cs_free_func_fallback") == 0) {
+        return "heuristic";
+    }
+    /* Engines that resolve by their own language's rules: PHP, Perl, Ruby, C#. */
+    if (strncmp(strategy, "php_", 4) == 0 || strncmp(strategy, "perl_", 5) == 0 ||
+        strncmp(strategy, "ruby_", 5) == 0 || strncmp(strategy, "cs_", 3) == 0) {
+        return "language_rule";
+    }
+    /* The PROVEN answers of the shared scope layer, bound by the language's
+     * scope rules. Both names are written by src/pipeline/site_bind.c; its
+     * possible answers (include_scope_may, import_scope_may) stay heuristic.
+     * A rename there fails tool_trace_path_scope_layer_answer_is_language_rule. */
+    if (strcmp(strategy, "include_scope") == 0 || strcmp(strategy, "import_scope") == 0) {
         return "language_rule";
     }
     /* Everything else is a name/shape heuristic: callee_suffix,
@@ -11173,6 +11190,16 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         cbm_store_free_nodes(nodes, 0);
         nodes = NULL;
         cbm_store_find_nodes_by_qn_base(store, project, func_name, false, &nodes, &node_count);
+    }
+    if (node_count == 0) {
+        cbm_store_free_nodes(nodes, 0);
+        nodes = NULL;
+        cbm_store_find_nodes_by_qn_suffix(store, project, func_name, &nodes, &node_count);
+    }
+    if (node_count == 0) {
+        cbm_store_free_nodes(nodes, 0);
+        nodes = NULL;
+        cbm_store_find_nodes_by_qn_base(store, project, func_name, true, &nodes, &node_count);
     }
 
     if (node_count == 0) {
@@ -13308,9 +13335,12 @@ static char *index_run_supervised_path(cbm_mcp_server_t *srv, const char *root_p
     return resp;
 }
 
-/* Public entry (see mcp.h): the watcher re-index in main.c has no MCP server, so
- * it reaches the supervised runner through this srv-less wrapper. */
+/* Public entry (see mcp.h): enforce the supervisor gate directly so embedders
+ * and active workers cannot bypass cbm_index_supervisor_should_wrap(). */
 char *cbm_mcp_index_run_supervised_path(const char *root_path) {
+    if (!cbm_index_supervisor_should_wrap()) {
+        return NULL;
+    }
     return index_run_supervised_path(NULL, root_path);
 }
 
@@ -14882,6 +14912,77 @@ static void file_doc_candidates_tree(cbm_sb_t *sb, cbm_store_t *store, const cha
     yyjson_mut_doc_free(doc);
 }
 
+static void mcp_count_newlines(const char *buf, size_t len, int *newlines) {
+    for (const char *p = buf, *end = buf + len; p < end;) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        if (!nl) {
+            break;
+        }
+        if (*newlines < INT_MAX - 1) {
+            (*newlines)++;
+        }
+        p = nl + 1;
+    }
+}
+
+static int mcp_count_bytes_lines(const char *buf, size_t len) {
+    if (!buf || len == 0) {
+        return 0;
+    }
+    int newlines = 0;
+    mcp_count_newlines(buf, len, &newlines);
+    return buf[len - 1U] == '\n' ? newlines : newlines + 1;
+}
+
+/* Count physical lines in an in-root file without heap allocation (-1 if outside/unreadable). */
+static int mcp_count_file_lines(const char *root_path, const char *file_path) {
+    if (!root_path || !root_path[0] || !file_path) {
+        return -1;
+    }
+    char abs_path[CBM_SZ_4K];
+    int n = snprintf(abs_path, sizeof(abs_path), "%s%s%s", root_path,
+                     root_path[strlen(root_path) - 1U] == '/' ? "" : "/", file_path);
+    if (n < 0 || (size_t)n >= sizeof(abs_path) || !cbm_path_within_root(root_path, abs_path)) {
+        return -1;
+    }
+    FILE *fp = cbm_fopen(abs_path, "rb");
+    if (!fp) {
+        return -1;
+    }
+    enum { COUNT_LINES_CHUNK = 16384 };
+    char chunk[COUNT_LINES_CHUNK];
+    int newlines = 0;
+    bool saw_any = false;
+    char last_byte = '\0';
+    size_t got;
+    while ((got = fread(chunk, 1, sizeof(chunk), fp)) > 0) {
+        saw_any = true;
+        last_byte = chunk[got - 1U];
+        mcp_count_newlines(chunk, got, &newlines);
+    }
+    bool err = ferror(fp) != 0;
+    if (fclose(fp) != 0 || err) {
+        return -1;
+    }
+    return !saw_any ? 0 : (last_byte == '\n' ? newlines : newlines + 1);
+}
+
+static const char *snippet_capture_freshness(cbm_mcp_server_t *srv, const cbm_node_t *node,
+                                             const char *root_path, bool *outside,
+                                             bool *content_verified, bool *drift,
+                                             cbm_sb_t *captured, bool *captured_ok) {
+    const char *freshness =
+        coverage_path_freshness_capture(srv->store, node->project, root_path, node->file_path,
+                                        outside, content_verified, captured, captured_ok);
+    *drift = *content_verified && !coverage_freshness_current(freshness, *content_verified);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (srv->snippet_capture_test_hook) {
+        srv->snippet_capture_test_hook(srv->snippet_capture_test_context, node->file_path);
+    }
+#endif
+    return freshness;
+}
+
 static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
                                     const char *match_method, bool include_neighbors,
                                     cbm_node_t *alternatives, int alt_count, const char *args) {
@@ -14896,12 +14997,50 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
     char *source_mode = cbm_mcp_get_string_arg(args, "source_mode");
     bool explicit_full = source_mode && strcmp(source_mode, "full") == 0;
     bool explicit_outline = source_mode && strcmp(source_mode, "outline") == 0;
+    free(source_mode);
+
+    bool is_file_node = node->label && strcmp(node->label, "File") == 0;
     bool container =
-        node->label && (strcmp(node->label, "File") == 0 || strcmp(node->label, "Module") == 0 ||
+        node->label && (is_file_node || strcmp(node->label, "Module") == 0 ||
                         strcmp(node->label, "Class") == 0 || strcmp(node->label, "Interface") == 0);
+    const char *source_freshness = NULL;
+    bool source_content_verified = false;
+    bool source_drift = false;
+    cbm_sb_t captured;
+    cbm_sb_init(&captured);
+    bool captured_ok = false;
+    bool capture_attempted = false;
+
+    /* File nodes are indexed with start_line=0, end_line=0. Measure the real
+     * in-root file length before computing outline/window bounds so File
+     * snippets never silently cap at 51 lines or clamp page 2 back to 1. */
+    if (is_file_node && node->end_line < original_start && !snippet_is_pdf(node->file_path) &&
+        root_path && node->file_path) {
+        int file_lines = -1;
+        if (!explicit_outline) {
+            bool outside = false;
+            source_freshness =
+                snippet_capture_freshness(srv, node, root_path, &outside, &source_content_verified,
+                                          &source_drift, &captured, &captured_ok);
+            capture_attempted = true;
+            if (!source_drift) {
+                if (captured_ok) {
+                    file_lines = mcp_count_bytes_lines(captured.buf, captured.len);
+                } else if (!outside &&
+                           (!source_freshness || strcmp(source_freshness, "missing") != 0)) {
+                    file_lines = mcp_count_file_lines(root_path, node->file_path);
+                }
+            }
+        } else {
+            file_lines = mcp_count_file_lines(root_path, node->file_path);
+        }
+        if (file_lines >= 0) {
+            original_end = file_lines >= original_start ? file_lines : original_start;
+        }
+    }
+
     bool outline =
         explicit_outline || (!explicit_full && container && original_end - original_start >= 200);
-    free(source_mode);
 
     int start = outline ? original_start : cbm_mcp_get_int_arg(args, "start_line", original_start);
     if (start < original_start || start > original_end) {
@@ -14943,24 +15082,12 @@ static char *build_snippet_response(cbm_mcp_server_t *srv, cbm_node_t *node,
      * bytes whose hash was checked, so a concurrent write cannot slip in
      * between. Unverifiable files keep the previous behavior and say so
      * through content_verified. */
-    const char *source_freshness = NULL;
-    bool source_content_verified = false;
-    bool source_drift = false;
-    cbm_sb_t captured;
-    cbm_sb_init(&captured);
-    bool captured_ok = false;
-    if (!outline && !snippet_is_pdf(node->file_path) && root_path && node->file_path) {
+    if (!capture_attempted && !outline && !snippet_is_pdf(node->file_path) && root_path &&
+        node->file_path) {
         bool outside = false;
-        source_freshness = coverage_path_freshness_capture(
-            srv->store, node->project, root_path, node->file_path, &outside,
-            &source_content_verified, &captured, &captured_ok);
-        source_drift = source_content_verified &&
-                       !coverage_freshness_current(source_freshness, source_content_verified);
-#ifdef CBM_ENABLE_TEST_SEAMS
-        if (srv->snippet_capture_test_hook) {
-            srv->snippet_capture_test_hook(srv->snippet_capture_test_context, node->file_path);
-        }
-#endif
+        source_freshness =
+            snippet_capture_freshness(srv, node, root_path, &outside, &source_content_verified,
+                                      &source_drift, &captured, &captured_ok);
     }
     char *abs_path = NULL;
     char *source = NULL;
@@ -15577,10 +15704,17 @@ static char *handle_get_code_snippet(cbm_mcp_server_t *srv, const char *args) {
                                        args);
         }
     }
+    bool path_like = strchr(qn, '/') != NULL || strchr(qn, '\\') != NULL;
     free(qn);
     free(project);
     if (result) {
         return result;
+    }
+    if (path_like) {
+        return cbm_mcp_text_result(
+            "symbol not found: qualified_name looks like a file path. Use get_file_outline for a "
+            "file, or search_graph(name_pattern=\"...\") to find a symbol's qualified_name.",
+            true);
     }
 
     /* Nothing found — guide the caller toward search_graph */
@@ -15727,8 +15861,9 @@ static int search_result_cmp(const void *a, const void *b) {
 
 #define SEARCH_CODE_PATH_HINT                                                            \
     "no results; a file_pattern with '/' must match the whole repo-relative path (e.g. " \
-    "src/**/*.c); to scope by folder you can also use path_filter (regex on the "        \
-    "repo-relative path, e.g. ^src/cli/)"
+    "src/**/*.c), and {a,b} alternatives are not part of its glob; to scope by folder "  \
+    "or alternatives use path_filter (regex on the repo-relative path, e.g. ^src/cli/ "  \
+    "or \\.(c|h)$)"
 
 /* A file_pattern containing '/' is matched against the whole repo-relative path, like
  * search_graph's file_pattern: '*' and '**' match any run of characters including '/', a
@@ -18297,7 +18432,8 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         free(project);
         free(file_pattern);
         return cbm_mcp_text_result(
-            root_ok ? "path or file_pattern contains invalid characters"
+            root_ok ? "path or file_pattern contains invalid characters; file_pattern is a glob "
+                      "(*, ?, **), so use path_filter for a regex on the repo-relative path"
                     : "project root_path contains characters search_code cannot pass to the scan "
                       "command",
             true);
@@ -18664,7 +18800,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         directory_output = directory_limit;
     }
     bool warn_literal_pipe = pat_has_pipe && !use_regex;
-    metrics.hint_path_filter = file_pattern && strchr(file_pattern, '/') && gm_count == 0;
+    metrics.hint_path_filter = file_pattern && strpbrk(file_pattern, "/{") && gm_count == 0;
     /* Every render below re-checks each result's file against the root; one
      * containment for the request keeps that to one resolution per file. */
     root_containment_t request_containment;

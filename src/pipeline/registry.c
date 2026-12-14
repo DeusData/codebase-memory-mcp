@@ -502,6 +502,21 @@ void cbm_registry_reach_cache_end(void) {
  * caller's import_map — they outlive the cache scope. */
 static CBM_TLS CBMHashTable *_import_map_cache = NULL;
 
+/* The names the current file's imports bind through a path that starts inside
+ * the project (cbm_registry_project_names_begin). Borrowed from the caller. */
+static CBM_TLS const char *const *_project_names = NULL;
+static CBM_TLS int _project_name_count = 0;
+
+void cbm_registry_project_names_begin(const char *const *names, int count) {
+    _project_names = names;
+    _project_name_count = names ? count : 0;
+}
+
+void cbm_registry_project_names_end(void) {
+    _project_names = NULL;
+    _project_name_count = 0;
+}
+
 void cbm_registry_import_map_cache_begin(const char **keys, const char **vals, int count) {
     if (_import_map_cache) {
         cbm_ht_free(_import_map_cache);
@@ -2644,7 +2659,8 @@ static bool object_twin_of(const char *fenced, const char *plain) {
            strcmp(fenced + owner_len + OBJECT_FENCE_LEN, last_dot) == 0;
 }
 
-static const char *qualified_suffix_match(const qn_array_t *arr, const char *callee_name) {
+static const char *qualified_suffix_match(const qn_array_t *arr, const char *callee_name,
+                                          const cbm_registry_t *skip_members_of) {
     /* Normalize "::" → "." so the tail composes with dotted candidate QNs. */
     char dotted[CBM_SZ_512];
     size_t w = 0;
@@ -2668,6 +2684,14 @@ static const char *qualified_suffix_match(const qn_array_t *arr, const char *cal
         const char *qn = arr->items[i];
         size_t qlen = strlen(qn);
         const char *tail = qlen >= w ? qn + (qlen - w) : NULL;
+        /* A lookup that cannot name a member leaves Field and Method
+         * candidates out of the count, as candidates_without_members does. */
+        if (skip_members_of) {
+            const char *label = cbm_registry_label_of(skip_members_of, qn);
+            if (label && (strcmp(label, "Field") == 0 || strcmp(label, "Method") == 0)) {
+                continue;
+            }
+        }
         /* Segment boundary: tail is the whole QN or is preceded by '.'. */
         if (!(tail && strcmp(tail, dotted) == 0 && (tail == qn || tail[-1] == '.')) &&
             !(strchr(qn, '#') && object_fenced_tail_matches(qn, qlen, dotted, w))) {
@@ -3399,7 +3423,7 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
      * candidates by full qualified tail, before bare-name scoring collapses
      * them onto a single winner. */
     if (arr->count > 1) {
-        const char *q = qualified_suffix_match(arr, callee_name);
+        const char *q = qualified_suffix_match(arr, callee_name, NULL);
         if (q) {
             return (cbm_resolution_t){q, "qualified_suffix", CONF_QUALIFIED_SUFFIX, REG_RESOLVED};
         }
@@ -3466,16 +3490,86 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
  * that the #725 guard then refused (.h is C++): kernel `put_page(page)`
  * 345 -> 9 callers (2026-10-13 graph audit). Dropping only the Fields made
  * libc `read()` the unique name of a C++ adapter's Method instead. */
+/* Whether a qualified callee names a namespace of this project, judged from
+ * what the registry knows. Its root segment, the part before the first `.` or
+ * `::`, must be one of:
+ *   - a name an import of this file binds through a path starting inside the
+ *     project (`use crate::loom::cell::UnsafeCell`, `use super::Thing`, a
+ *     workspace crate), whether or not that import resolved: a re-export
+ *     often does not. `use std::...` and a dependency's path never count;
+ *   - a name the import map holds (an import that resolved to project code);
+ *   - a namespace the caller sits in or under: the matched candidate's QN,
+ *     less the callee's own tail, is the caller's module or an ancestor of it
+ *     (`other::Other::new()` beside `mod other;`).
+ * Anything else may be a dependency's or the standard library's name that
+ * happens to end like a project definition (#2924). A `crate::` / `self::` /
+ * `super::` callee never reaches here: no QN has such a segment, so its whole
+ * tail matches no candidate. */
+static bool qualified_root_names_project(const char *callee_name, const char *candidate_qn,
+                                         const char *module_qn, const char **import_keys,
+                                         int import_count) {
+    size_t root_len = strcspn(callee_name, ".:");
+    if (root_len == 0) {
+        return false;
+    }
+    for (int i = 0; i < _project_name_count; i++) {
+        if (strlen(_project_names[i]) == root_len &&
+            strncmp(_project_names[i], callee_name, root_len) == 0) {
+            return true;
+        }
+    }
+    for (int i = 0; import_keys && i < import_count; i++) {
+        if (import_keys[i] && strlen(import_keys[i]) == root_len &&
+            strncmp(import_keys[i], callee_name, root_len) == 0) {
+            return true;
+        }
+    }
+    /* The callee's tail, normalized as qualified_suffix_match does: `::` is
+     * one character shorter than two. */
+    size_t tail_len = strlen(callee_name);
+    for (const char *s = strstr(callee_name, "::"); s; s = strstr(s + 2, "::")) {
+        tail_len--;
+    }
+    size_t qlen = strlen(candidate_qn);
+    if (!module_qn || strchr(candidate_qn, '#') || qlen < tail_len) {
+        return false;
+    }
+    size_t ns_len = qlen - tail_len;
+    if (ns_len == 0) {
+        return true;
+    }
+    ns_len--; /* the '.' before the tail */
+    size_t mlen = strlen(module_qn);
+    return mlen >= ns_len && strncmp(module_qn, candidate_qn, ns_len) == 0 &&
+           (mlen == ns_len || module_qn[ns_len] == '.');
+}
+
 static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char *callee_name,
-                                            const char *module_qn, const char **import_vals,
-                                            int import_count, bool skip_members, CBMLanguage lang,
-                                            bool caller_test) {
+                                            const char *module_qn, const char **import_keys,
+                                            const char **import_vals, int import_count,
+                                            bool skip_members, CBMLanguage lang, bool caller_test) {
     const char *lookup = simple_name(callee_name);
     const qn_array_t *arr = cbm_ht_get(r->by_name, lookup);
     if (!arr || arr->count == 0) {
         return empty_result();
     }
     if (arr->count > REG_MAX_CANDIDATES) {
+        /* Too many to weigh by name. A qualified callee whose whole tail names
+         * one candidate needs no weighing (#2924): one string comparison each,
+         * no reachability walk, and a bare name returns before the loop. It
+         * answers only when the callee's root names this project's own
+         * namespace; a dependency's name that ends alike abstains, as it did
+         * before. */
+        /* A Rust path is written with `::`; a `.` there is a method call on a
+         * value, whose name only happens to match a module or type. */
+        if (lang == CBM_LANG_RUST && strchr(callee_name, '.')) {
+            return empty_result();
+        }
+        const char *q = qualified_suffix_match(arr, callee_name, skip_members ? r : NULL);
+        if (q &&
+            qualified_root_names_project(callee_name, q, module_qn, import_keys, import_count)) {
+            return (cbm_resolution_t){q, "qualified_suffix", CONF_QUALIFIED_SUFFIX, REG_RESOLVED};
+        }
         return empty_result(); /* unresolvably ambiguous — see REG_MAX_CANDIDATES */
     }
     if (skip_members) {
@@ -3538,15 +3632,16 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
     }
     if (!(res.qualified_name && res.qualified_name[0])) {
         /* Strategy 3+4: name lookup */
-        res = resolve_name_lookup(r, callee_name, module_qn, import_map_vals, import_map_count,
-                                  skip_members, lang, caller_test);
+        res = resolve_name_lookup(r, callee_name, module_qn, import_map_keys, import_map_vals,
+                                  import_map_count, skip_members, lang, caller_test);
     }
     return res;
 }
 
 /* The recorded language of the registry entry `qn` (the owned key pointer a
  * resolution returns), or CBM_LANG_COUNT when unknown. The by-name bucket is
- * at most REG_MAX_CANDIDATES long whenever a name strategy produced `qn`. */
+ * at most REG_MAX_CANDIDATES long whenever a name strategy produced `qn`,
+ * except for a qualified_suffix answer from a longer one. */
 static CBMLanguage registry_entry_language(const cbm_registry_t *r, const char *qn) {
     const qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(qn));
     if (!arr) {
@@ -5434,19 +5529,35 @@ static cbm_resolution_t vb_resolve_folded(const cbm_registry_t *r, cbm_resolutio
                                    caller_test);
 }
 
+static cbm_resolution_t resolve_noncall_lang(const cbm_registry_t *r, const char *name,
+                                             const char *module_qn, const char **import_map_keys,
+                                             const char **import_map_vals, int import_map_count,
+                                             bool skip_members, CBMLanguage lang) {
+    size_t scope_len = lang_scope_len(module_qn, lang);
+    cbm_resolution_t res =
+        registry_resolve_scoped(r, name, module_qn, import_map_keys, import_map_vals,
+                                import_map_count, scope_len, skip_members, CBM_LANG_COUNT, false);
+    if (lang == CBM_LANG_VISUALBASIC) {
+        res = vb_resolve_folded(r, res, name, module_qn, import_map_keys, import_map_vals,
+                                import_map_count, scope_len, skip_members, CBM_LANG_COUNT, false);
+    }
+    return res;
+}
+
 cbm_resolution_t cbm_registry_resolve_lang(const cbm_registry_t *r, const char *callee_name,
                                            const char *module_qn, const char **import_map_keys,
                                            const char **import_map_vals, int import_map_count,
                                            CBMLanguage lang) {
-    size_t scope_len = lang_scope_len(module_qn, lang);
-    cbm_resolution_t res =
-        registry_resolve_scoped(r, callee_name, module_qn, import_map_keys, import_map_vals,
-                                import_map_count, scope_len, false, CBM_LANG_COUNT, false);
-    if (lang == CBM_LANG_VISUALBASIC) {
-        res = vb_resolve_folded(r, res, callee_name, module_qn, import_map_keys, import_map_vals,
-                                import_map_count, scope_len, false, CBM_LANG_COUNT, false);
-    }
-    return res;
+    return resolve_noncall_lang(r, callee_name, module_qn, import_map_keys, import_map_vals,
+                                import_map_count, false, lang);
+}
+
+cbm_resolution_t cbm_registry_resolve_base(const cbm_registry_t *r, const char *base_name,
+                                           const char *module_qn, const char **import_map_keys,
+                                           const char **import_map_vals, int import_map_count,
+                                           CBMLanguage lang) {
+    return resolve_noncall_lang(r, base_name, module_qn, import_map_keys, import_map_vals,
+                                import_map_count, true, lang);
 }
 
 cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *ref_name,
