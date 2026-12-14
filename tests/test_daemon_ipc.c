@@ -5624,6 +5624,7 @@ TEST(daemon_ipc_macos_private_directory_secures_inside_seatbelt_issue2916) {
     int symlink_rc = -1;
     int ww_rc = -1;
     int acl_fixture = -1;
+    int acl_entries_before = -1;
     int acl_rc = -1;
     bool sym_target_absent = false;
     bool ww_cache_absent = false;
@@ -5639,6 +5640,7 @@ TEST(daemon_ipc_macos_private_directory_secures_inside_seatbelt_issue2916) {
 
         acl_fixture = ipc_test_macos_set_mutating_acl(canonical_acl_denied, false);
         if (acl_fixture == 1) {
+            acl_entries_before = ipc_test_macos_extended_acl_entry_count(canonical_acl_denied);
             acl_rc = ipc_test_macos_run_seatbelt_probe(canonical_acl_denied, acl_cache);
             errno = 0;
             acl_cache_absent = lstat(acl_cache, &secured) != 0 && errno == ENOENT;
@@ -5669,10 +5671,13 @@ TEST(daemon_ipc_macos_private_directory_secures_inside_seatbelt_issue2916) {
     ASSERT_TRUE(sym_target_absent);
     ASSERT_EQ(1, ww_rc);
     ASSERT_TRUE(ww_cache_absent);
-    if (acl_fixture == 1) {
-        ASSERT_EQ(1, acl_rc);
-        ASSERT_TRUE(acl_cache_absent);
+    if (acl_fixture == 0) {
+        SKIP_PLATFORM("macOS fixture filesystem has no extended ACL support");
     }
+    ASSERT_EQ(1, acl_fixture);
+    ASSERT_TRUE(acl_entries_before > 0);
+    ASSERT_EQ(1, acl_rc);
+    ASSERT_TRUE(acl_cache_absent);
     PASS();
 }
 #endif
