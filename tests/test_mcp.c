@@ -13042,6 +13042,399 @@ TEST(tool_index_repository_reuses_existing_project_for_root_issue2134) {
     PASS();
 }
 
+typedef struct {
+    int calls;
+} i1578_executor_probe_t;
+
+static char *i1578_noop_executor(void *context, const char *repo_path, const char *args_json,
+                                 bool async_mode) {
+    (void)repo_path;
+    (void)args_json;
+    (void)async_mode;
+    i1578_executor_probe_t *probe = context;
+    probe->calls++;
+    return cbm_mcp_text_result("{\"status\":\"delegated\"}", false);
+}
+
+typedef struct {
+    char db_path[CBM_SZ_2K];
+    char project[CBM_SZ_128];
+    char owner_root[CBM_SZ_4K];
+    int begin_count;
+    int end_count;
+} i1578_lease_race_probe_t;
+
+static bool i1578_lease_race_begin(void *context, const char *project) {
+    i1578_lease_race_probe_t *probe = context;
+    probe->begin_count++;
+    if (strcmp(project, probe->project) == 0) {
+        cbm_store_t *st = cbm_store_open_path(probe->db_path);
+        if (!st) {
+            return false;
+        }
+        int rc = cbm_store_upsert_project(st, probe->project, probe->owner_root);
+        cbm_store_close(st);
+        if (rc != CBM_STORE_OK) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void i1578_lease_race_end(void *context, const char *project) {
+    (void)project;
+    i1578_lease_race_probe_t *probe = context;
+    probe->end_count++;
+}
+
+static char *i1578_call_index(cbm_mcp_server_t *srv, const char *repo_path, const char *name,
+                              const char *mode, bool async_mode) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : NULL;
+    if (!doc || !root) {
+        yyjson_mut_doc_free(doc);
+        return NULL;
+    }
+    yyjson_mut_doc_set_root(doc, root);
+    if (repo_path) {
+        yyjson_mut_obj_add_str(doc, root, "repo_path", repo_path);
+    }
+    if (name) {
+        yyjson_mut_obj_add_str(doc, root, "name", name);
+    }
+    if (mode) {
+        yyjson_mut_obj_add_str(doc, root, "mode", mode);
+    }
+    if (async_mode) {
+        yyjson_mut_obj_add_bool(doc, root, "async", true);
+    }
+    char *args = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    if (!args) {
+        return NULL;
+    }
+    char *resp = cbm_mcp_handle_tool(srv, "index_repository", args);
+    free(args);
+    return resp;
+}
+
+static bool i1578_search_contains(cbm_mcp_server_t *srv, const char *project,
+                                  const char *symbol_name) {
+    char args[CBM_SZ_512];
+    (void)snprintf(args, sizeof(args), "{\"project\":\"%s\",\"name_pattern\":\"^%s$\"}", project,
+                   symbol_name);
+    char *resp = cbm_mcp_handle_tool(srv, "search_graph", args);
+    bool found = resp && !strstr(resp, "\"isError\":true") && strstr(resp, symbol_name) != NULL;
+    free(resp);
+    return found;
+}
+
+/* #1578: index_repository with a `name` that already belongs to a different
+ * repository root must fail cleanly instead of silently replacing that index. */
+TEST(tool_index_repository_refuses_name_override_collision_issue1578) {
+    char repo_a[CBM_SZ_1K];
+    char repo_b[CBM_SZ_1K];
+    char cache[CBM_SZ_1K];
+    int len_a = snprintf(repo_a, sizeof(repo_a), "%s/cbm-i1578a-XXXXXX", cbm_tmpdir());
+    int len_b = snprintf(repo_b, sizeof(repo_b), "%s/cbm-i1578b-XXXXXX", cbm_tmpdir());
+    int len_c = snprintf(cache, sizeof(cache), "%s/cbm-i1578c-XXXXXX", cbm_tmpdir());
+    ASSERT_TRUE(len_a > 0 && (size_t)len_a < sizeof(repo_a));
+    ASSERT_TRUE(len_b > 0 && (size_t)len_b < sizeof(repo_b));
+    ASSERT_TRUE(len_c > 0 && (size_t)len_c < sizeof(cache));
+    if (!cbm_mkdtemp(repo_a) || !cbm_mkdtemp(repo_b) || !cbm_mkdtemp(cache)) {
+        FAIL("mkdtemp failed");
+    }
+    char canonical_a[CBM_SZ_4K];
+    char canonical_b[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(repo_a, canonical_a, sizeof(canonical_a)) != 0);
+    ASSERT_TRUE(cbm_canonical_path(repo_b, canonical_b, sizeof(canonical_b)) != 0);
+    cbm_normalize_path_sep(canonical_a);
+    cbm_normalize_path_sep(canonical_b);
+
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? cbm_strdup(saved_cache) : NULL;
+    const char *saved_sup = getenv("CBM_INDEX_SUPERVISOR");
+    char *saved_sup_copy = saved_sup ? cbm_strdup(saved_sup) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    cbm_setenv("CBM_INDEX_SUPERVISOR", "0", 1);
+
+    i1025_write_repo(repo_a, "func_a_1578");
+    i1025_write_repo(repo_b, "func_b_1578");
+
+    char sub_a[CBM_SZ_2K];
+    int len_sub = snprintf(sub_a, sizeof(sub_a), "%s/sub", repo_a);
+    ASSERT_TRUE(len_sub > 0 && (size_t)len_sub < sizeof(sub_a));
+    ASSERT_EQ(cbm_mkdir(sub_a), 0);
+    i1025_write_repo(sub_a, "func_sub_1578");
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+
+    /* 1. Index repo_a under explicit name "shared-alias". */
+    char *r = i1578_call_index(srv, repo_a, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_a_1578"));
+    ASSERT_FALSE(i1578_search_contains(srv, "shared-alias", "func_b_1578"));
+
+    /* 2. Colliding name override for repo_b must fail and preserve repo_a's index. */
+    r = i1578_call_index(srv, repo_b, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    ASSERT_NOT_NULL(strstr(r, canonical_a));
+    ASSERT_NOT_NULL(strstr(r, canonical_b));
+    ASSERT_NOT_NULL(strstr(r, "delete_project"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_a_1578"));
+    ASSERT_FALSE(i1578_search_contains(srv, "shared-alias", "func_b_1578"));
+
+    /* 3. Normalized alias ("shared alias" -> "shared-alias") must also collide. */
+    r = i1578_call_index(srv, repo_b, "shared alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_a_1578"));
+    ASSERT_FALSE(i1578_search_contains(srv, "shared-alias", "func_b_1578"));
+
+    /* 4. Traversal-shaped override ("../shared-alias") cannot escape or clobber. */
+    r = i1578_call_index(srv, repo_b, "../shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_a_1578"));
+    ASSERT_FALSE(i1578_search_contains(srv, "shared-alias", "func_b_1578"));
+
+    /* 5. A subdirectory of repo_a is a different root and must still collide. */
+    r = i1578_call_index(srv, sub_a, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_a_1578"));
+
+    /* 6. Daemon-backed mode must refuse BEFORE calling srv->index_executor. */
+    cbm_mcp_server_t *daemon_srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(daemon_srv);
+    i1578_executor_probe_t exec_probe = {0};
+    cbm_mcp_server_set_index_executor(daemon_srv, i1578_noop_executor, &exec_probe);
+    r = i1578_call_index(daemon_srv, repo_b, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_EQ(exec_probe.calls, 0);
+    free(r);
+    r = i1578_call_index(daemon_srv, repo_b, "shared-alias", "fast", true);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_EQ(exec_probe.calls, 0);
+    free(r);
+    cbm_mcp_server_free(daemon_srv);
+
+    /* 7. Positive control: re-indexing repo_a with trailing slash succeeds. */
+    i1025_write_repo(repo_a, "func_a_updated_1578");
+    char repo_a_slash[CBM_SZ_2K];
+    int len_slash = snprintf(repo_a_slash, sizeof(repo_a_slash), "%s/", repo_a);
+    ASSERT_TRUE(len_slash > 0 && (size_t)len_slash < sizeof(repo_a_slash));
+    r = i1578_call_index(srv, repo_a_slash, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_a_updated_1578"));
+
+    /* 8. Positive control: symlink to repo_a resolves to the same canonical root. */
+#ifndef _WIN32
+    char link_a[CBM_SZ_2K];
+    int len_link = snprintf(link_a, sizeof(link_a), "%s/link-to-a", cache);
+    ASSERT_TRUE(len_link > 0 && (size_t)len_link < sizeof(link_a));
+    ASSERT_EQ(symlink(repo_a, link_a), 0);
+    r = i1578_call_index(srv, link_a, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    free(r);
+    (void)cbm_unlink(link_a);
+#endif
+
+    /* 9. Positive control: non-ASCII override still works (#571) and blocks cross-root reuse. */
+    const char *cjk_name = "\xe4\xb8\xad\xe6\x96\x87\xe5\x88\xab\xe5\x90\x8d";
+    r = i1578_call_index(srv, repo_a, cjk_name, "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+    r = i1578_call_index(srv, repo_b, cjk_name, "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+
+    /* 10. Positive control: after delete_project, repo_b can claim "shared-alias". */
+    r = cbm_mcp_handle_tool(srv, "delete_project", "{\"project\":\"shared-alias\"}");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+    r = i1578_call_index(srv, repo_b, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_b_1578"));
+    ASSERT_FALSE(i1578_search_contains(srv, "shared-alias", "func_a_updated_1578"));
+
+    /* 11. Recovery control: an empty/corrupt .db does not block re-indexing. */
+    char corrupt_db[CBM_SZ_2K];
+    int len_corrupt = snprintf(corrupt_db, sizeof(corrupt_db), "%s/corrupt-1578.db", cache);
+    ASSERT_TRUE(len_corrupt > 0 && (size_t)len_corrupt < sizeof(corrupt_db));
+    FILE *cf = cbm_fopen(corrupt_db, "wb");
+    ASSERT_NOT_NULL(cf);
+    ASSERT_EQ(fclose(cf), 0);
+    r = i1578_call_index(srv, repo_b, "corrupt-1578", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "corrupt-1578", "func_b_1578"));
+
+    /* 12. Cross-repo mode validation of invalid name remains intact. */
+    r = i1578_call_index(srv, repo_b, "../escape", "cross-repo-intelligence", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "invalid project name"));
+    free(r);
+
+    cbm_mcp_server_free(srv);
+    if (saved_cache_copy) {
+        cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+        free(saved_cache_copy);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    if (saved_sup_copy) {
+        cbm_setenv("CBM_INDEX_SUPERVISOR", saved_sup_copy, 1);
+        free(saved_sup_copy);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SUPERVISOR");
+    }
+    th_rmtree(repo_a);
+    th_rmtree(repo_b);
+    th_rmtree(cache);
+    PASS();
+}
+
+/* #1578: path-derived name collisions (two distinct roots sanitizing to the
+ * same key) and concurrent lease-acquisition races must also fail closed. */
+TEST(tool_index_repository_refuses_derived_collision_and_lease_race_issue1578) {
+    char parent[CBM_SZ_1K];
+    char cache[CBM_SZ_1K];
+    int len_p = snprintf(parent, sizeof(parent), "%s/cbm-i1578d-XXXXXX", cbm_tmpdir());
+    int len_c = snprintf(cache, sizeof(cache), "%s/cbm-i1578dc-XXXXXX", cbm_tmpdir());
+    ASSERT_TRUE(len_p > 0 && (size_t)len_p < sizeof(parent));
+    ASSERT_TRUE(len_c > 0 && (size_t)len_c < sizeof(cache));
+    if (!cbm_mkdtemp(parent) || !cbm_mkdtemp(cache)) {
+        FAIL("mkdtemp failed");
+    }
+
+    char repo_dash[CBM_SZ_2K];
+    char repo_space[CBM_SZ_2K];
+    int len_dash = snprintf(repo_dash, sizeof(repo_dash), "%s/app-one", parent);
+    int len_space = snprintf(repo_space, sizeof(repo_space), "%s/app one", parent);
+    ASSERT_TRUE(len_dash > 0 && (size_t)len_dash < sizeof(repo_dash));
+    ASSERT_TRUE(len_space > 0 && (size_t)len_space < sizeof(repo_space));
+    ASSERT_EQ(cbm_mkdir(repo_dash), 0);
+    ASSERT_EQ(cbm_mkdir(repo_space), 0);
+
+    char canonical_dash[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(repo_dash, canonical_dash, sizeof(canonical_dash)) != 0);
+    cbm_normalize_path_sep(canonical_dash);
+
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? cbm_strdup(saved_cache) : NULL;
+    const char *saved_sup = getenv("CBM_INDEX_SUPERVISOR");
+    char *saved_sup_copy = saved_sup ? cbm_strdup(saved_sup) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    cbm_setenv("CBM_INDEX_SUPERVISOR", "0", 1);
+
+    i1025_write_repo(repo_dash, "derived_dash_fn");
+    i1025_write_repo(repo_space, "derived_space_fn");
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+
+    /* 1. Index "app-one" without an explicit name. */
+    char *derived_name = cbm_project_name_from_path(canonical_dash);
+    ASSERT_NOT_NULL(derived_name);
+    char *r = i1578_call_index(srv, repo_dash, NULL, "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, derived_name, "derived_dash_fn"));
+
+    /* 2. Indexing "app one" without a name derives the same key -> must refuse. */
+    r = i1578_call_index(srv, repo_space, NULL, "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, derived_name));
+    ASSERT_NOT_NULL(strstr(r, canonical_dash));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, derived_name, "derived_dash_fn"));
+    ASSERT_FALSE(i1578_search_contains(srv, derived_name, "derived_space_fn"));
+
+    /* 3. Passing an explicit distinct name for "app one" succeeds. */
+    r = i1578_call_index(srv, repo_space, "app-one-space", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "app-one-space", "derived_space_fn"));
+
+    /* 4. Lease-race re-check: if another writer publishes race-alias.db for
+     * repo_dash while this caller acquires the mutation lease, refuse under
+     * the lease and release it cleanly. */
+    i1578_lease_race_probe_t race_probe = {0};
+    int len_race =
+        snprintf(race_probe.db_path, sizeof(race_probe.db_path), "%s/race-alias.db", cache);
+    ASSERT_TRUE(len_race > 0 && (size_t)len_race < sizeof(race_probe.db_path));
+    (void)snprintf(race_probe.project, sizeof(race_probe.project), "race-alias");
+    (void)snprintf(race_probe.owner_root, sizeof(race_probe.owner_root), "%s", canonical_dash);
+    cbm_mcp_server_set_project_mutation_guard(srv, i1578_lease_race_begin, i1578_lease_race_end,
+                                              &race_probe);
+    r = i1578_call_index(srv, repo_space, "race-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "race-alias"));
+    ASSERT_NOT_NULL(strstr(r, canonical_dash));
+    ASSERT_EQ(race_probe.begin_count, 1);
+    ASSERT_EQ(race_probe.end_count, 1);
+    free(r);
+
+    cbm_store_t *after_race = cbm_store_open_path_query(race_probe.db_path);
+    ASSERT_NOT_NULL(after_race);
+    cbm_project_t stored = {0};
+    ASSERT_EQ(cbm_store_get_project(after_race, "race-alias", &stored), CBM_STORE_OK);
+    ASSERT_NOT_NULL(stored.root_path);
+    ASSERT_STR_EQ(stored.root_path, canonical_dash);
+    cbm_project_free_fields(&stored);
+    cbm_store_close(after_race);
+
+    free(derived_name);
+    cbm_mcp_server_free(srv);
+    if (saved_cache_copy) {
+        cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+        free(saved_cache_copy);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    if (saved_sup_copy) {
+        cbm_setenv("CBM_INDEX_SUPERVISOR", saved_sup_copy, 1);
+        free(saved_sup_copy);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SUPERVISOR");
+    }
+    th_rmtree(parent);
+    th_rmtree(cache);
+    PASS();
+}
+
 /* Regression for #604: path scopes architecture totals and content. */
 TEST(tool_get_architecture_path_scoping) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
@@ -29608,6 +30001,8 @@ SUITE(mcp) {
     RUN_TEST(tool_project_arg_resolves_unique_tail_issue1025);
     RUN_TEST(tool_project_arg_resolves_non_ascii_folder_issue1827);
     RUN_TEST(tool_index_repository_reuses_existing_project_for_root_issue2134);
+    RUN_TEST(tool_index_repository_refuses_name_override_collision_issue1578);
+    RUN_TEST(tool_index_repository_refuses_derived_collision_and_lease_race_issue1578);
     RUN_TEST(tool_get_architecture_path_scoping);
     RUN_TEST(tool_query_graph_missing_query);
 
