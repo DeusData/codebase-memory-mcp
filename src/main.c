@@ -2948,7 +2948,10 @@ int main(int argc, char **argv) {
         configure_stateless) {
         const char *settings_cache = cbm_resolve_cache_dir();
         if (settings_cache && !cbm_runtime_settings_init(settings_cache)) {
-            (void)fprintf(stderr, "codebase-memory-mcp: could not load saved runtime settings\n");
+            const char *why = cbm_daemon_ipc_validation_detail();
+            (void)fprintf(stderr,
+                          "codebase-memory-mcp: could not load saved runtime settings%s%s\n",
+                          (why && why[0]) ? ": " : "", (why && why[0]) ? why : "");
             return EXIT_FAILURE;
         }
     }
