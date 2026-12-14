@@ -4028,7 +4028,9 @@ TEST(watcher_unwatch_invalidates_remaining_poll_snapshot) {
     th_rmtree(second);
 
     ASSERT_EQ(ctx.calls, 1);
-    ASSERT_EQ(reindexed, 1);
+    /* The active project was also unwatched mid-callback, so its completion
+     * is rejected as retired rather than committed as reindexed. */
+    ASSERT_EQ(reindexed, 0);
     ASSERT_EQ(watches_after_callback, 0);
     PASS();
 }
@@ -4085,7 +4087,9 @@ TEST(watcher_replace_during_poll_defers_old_state_free) {
         th_append_file(wt_path(p, sizeof(p), original, "file.txt"), "dirty\n");
     }
     cbm_watcher_touch(w, "replace-repo");
-    ASSERT_EQ(cbm_watcher_poll_once(w), 1);
+    /* The callback replaced the project with a different root mid-flight, so
+     * its retired completion is rejected while old state free stays deferred. */
+    ASSERT_EQ(cbm_watcher_poll_once(w), 0);
     ASSERT_EQ(ctx.calls, 1);
     ASSERT_EQ(cbm_watcher_watch_count(w), 1);
 
@@ -4095,6 +4099,627 @@ TEST(watcher_replace_during_poll_defers_old_state_free) {
     cbm_store_close(store);
     th_rmtree(original);
     th_rmtree(replacement);
+    PASS();
+}
+
+/* Portable condition variable paired with cbm_mutex_t for deterministic
+ * cross-thread barriers (no sleep/timing loops). */
+typedef struct {
+#ifdef _WIN32
+    CONDITION_VARIABLE cv;
+#else
+    pthread_cond_t cv;
+#endif
+} wt_cond_t;
+
+static void wt_cond_init(wt_cond_t *c) {
+#ifdef _WIN32
+    InitializeConditionVariable(&c->cv);
+#else
+    pthread_cond_init(&c->cv, NULL);
+#endif
+}
+
+static void wt_cond_destroy(wt_cond_t *c) {
+#ifdef _WIN32
+    (void)c;
+#else
+    pthread_cond_destroy(&c->cv);
+#endif
+}
+
+static void wt_cond_wait(wt_cond_t *c, cbm_mutex_t *m) {
+#ifdef _WIN32
+    SleepConditionVariableCS(&c->cv, &m->cs, INFINITE);
+#else
+    pthread_cond_wait(&c->cv, &m->mtx);
+#endif
+}
+
+static void wt_cond_broadcast(wt_cond_t *c) {
+#ifdef _WIN32
+    WakeAllConditionVariable(&c->cv);
+#else
+    pthread_cond_broadcast(&c->cv);
+#endif
+}
+
+typedef struct {
+    cbm_watcher_t *watcher;
+    const char *old_root;
+    const char *new_root;
+    cbm_mutex_t lock;
+    wt_cond_t cond;
+    bool block_old_callback;
+    bool block_once_done;
+    bool entered_old_callback;
+    bool release_old_callback;
+    int return_rc_for_new;
+    int old_calls;
+    int new_calls;
+    int other_calls;
+    int accepted_publishes;
+    int rejected_publishes;
+    char published_root[512];
+} rewatch_race_ctx_t;
+
+static int rewatch_race_callback(const char *name, const char *path, void *ud) {
+    rewatch_race_ctx_t *ctx = ud;
+    cbm_mutex_lock(&ctx->lock);
+    bool is_old = ctx->old_root && strcmp(path, ctx->old_root) == 0;
+    bool is_new = ctx->new_root && strcmp(path, ctx->new_root) == 0;
+    int rc = 0;
+    if (is_old && ctx->block_old_callback && !ctx->block_once_done) {
+        ctx->old_calls++;
+        ctx->block_once_done = true;
+        ctx->entered_old_callback = true;
+        wt_cond_broadcast(&ctx->cond);
+        while (!ctx->release_old_callback) {
+            wt_cond_wait(&ctx->cond, &ctx->lock);
+        }
+    } else if (is_new) {
+        ctx->new_calls++;
+        rc = ctx->return_rc_for_new;
+    } else if (is_old) {
+        ctx->old_calls++;
+    } else {
+        ctx->other_calls++;
+    }
+    cbm_mutex_unlock(&ctx->lock);
+
+    /* Query the watcher outside ctx->lock to avoid lock-order inversion with
+     * projects_lock, mirroring a real indexer checking publication validity. */
+    bool current = cbm_watcher_registration_is_current(ctx->watcher, name, path);
+
+    cbm_mutex_lock(&ctx->lock);
+    if (current && rc == 0) {
+        ctx->accepted_publishes++;
+        snprintf(ctx->published_root, sizeof(ctx->published_root), "%s", path);
+    } else if (!current) {
+        ctx->rejected_publishes++;
+    }
+    cbm_mutex_unlock(&ctx->lock);
+    return rc;
+}
+
+typedef struct {
+    cbm_watcher_t *watcher;
+    int reindexed;
+} watcher_poll_thread_arg_t;
+
+static void *watcher_poll_once_thread(void *opaque) {
+    watcher_poll_thread_arg_t *arg = opaque;
+    arg->reindexed = cbm_watcher_poll_once(arg->watcher);
+    return NULL;
+}
+
+static bool wt_init_clean_git_repo(char *dir, size_t dir_size, const char *tmpl,
+                                   const char *content) {
+    int written = snprintf(dir, dir_size, "%s", tmpl);
+    if (written <= 0 || (size_t)written >= dir_size || !cbm_mkdtemp(dir)) {
+        dir[0] = '\0';
+        return false;
+    }
+    if (wt_git(dir, "init -q") != 0) {
+        th_rmtree(dir);
+        dir[0] = '\0';
+        return false;
+    }
+    char file_path[512];
+    th_write_file(wt_path(file_path, sizeof(file_path), dir, "file.txt"), content);
+    if (wt_git(dir, "add file.txt") != 0 || wt_git(dir, "commit -q -m init") != 0) {
+        th_rmtree(dir);
+        dir[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+/* Issue #1116: deterministically block inside the old callback, replace the
+ * registration with a different clean root, release the callback, and verify
+ * both that the retired result is rejected (at the publication check and in
+ * poll_once) and that the replacement root is synchronized on the next poll
+ * without needing new edits or touch. */
+TEST(watcher_rewatch_during_callback_rejects_retired_and_syncs_replacement) {
+    char root_a[256] = {0};
+    char root_b[256] = {0};
+    if (!wt_init_clean_git_repo(root_a, sizeof(root_a), "/tmp/cbm_watcher_race_a_XXXXXX",
+                                "alpha\n") ||
+        !wt_init_clean_git_repo(root_b, sizeof(root_b), "/tmp/cbm_watcher_race_b_XXXXXX",
+                                "beta\n")) {
+        if (root_a[0]) {
+            th_rmtree(root_a);
+        }
+        if (root_b[0]) {
+            th_rmtree(root_b);
+        }
+        FAIL("git repo fixture setup failed");
+    }
+
+    cbm_store_t *store = cbm_store_open_memory();
+    rewatch_race_ctx_t ctx = {
+        .old_root = root_a,
+        .new_root = root_b,
+        .block_old_callback = true,
+    };
+    cbm_mutex_init(&ctx.lock);
+    wt_cond_init(&ctx.cond);
+
+    cbm_watcher_t *w = cbm_watcher_new(store, rewatch_race_callback, &ctx);
+    ASSERT_NOT_NULL(w);
+    ctx.watcher = w;
+    ASSERT_TRUE(cbm_watcher_watch(w, "race-proj", root_a));
+    uint64_t gen_a = cbm_watcher_project_generation(w, "race-proj");
+    ASSERT_TRUE(gen_a > 0);
+    ASSERT_TRUE(cbm_watcher_registration_is_current(w, "race-proj", root_a));
+
+    /* Establish baseline on root_a, then make root_a dirty so next poll invokes index_fn. */
+    ASSERT_EQ(cbm_watcher_poll_once(w), 0);
+    {
+        char file_path[512];
+        th_append_file(wt_path(file_path, sizeof(file_path), root_a, "file.txt"), "dirty\n");
+    }
+    cbm_watcher_touch(w, "race-proj");
+
+    watcher_poll_thread_arg_t poll_arg = {.watcher = w, .reindexed = -1};
+    cbm_thread_t poll_thread;
+    ASSERT_EQ(cbm_thread_create(&poll_thread, 0, watcher_poll_once_thread, &poll_arg), 0);
+
+    /* Wait deterministically until poll_thread is inside the old root_a callback. */
+    cbm_mutex_lock(&ctx.lock);
+    while (!ctx.entered_old_callback) {
+        wt_cond_wait(&ctx.cond, &ctx.lock);
+    }
+    cbm_mutex_unlock(&ctx.lock);
+
+    /* Replace registration with clean root_b while root_a callback is blocked. */
+    ASSERT_TRUE(cbm_watcher_watch(w, "race-proj", root_b));
+    uint64_t gen_b = cbm_watcher_project_generation(w, "race-proj");
+    bool old_still_current = cbm_watcher_registration_is_current(w, "race-proj", root_a);
+    bool new_is_current = cbm_watcher_registration_is_current(w, "race-proj", root_b);
+
+    /* Release the blocked old callback and join poll_thread. */
+    cbm_mutex_lock(&ctx.lock);
+    ctx.release_old_callback = true;
+    wt_cond_broadcast(&ctx.cond);
+    cbm_mutex_unlock(&ctx.lock);
+    ASSERT_EQ(cbm_thread_join(&poll_thread), 0);
+
+    int retired_poll_reindexed = poll_arg.reindexed;
+    bool published_after_retired = ctx.published_root[0] != '\0';
+    int rejected_after_retired = ctx.rejected_publishes;
+
+    /* Next poll must synchronize the clean replacement root_b without new edits. */
+    int sync_poll_reindexed = cbm_watcher_poll_once(w);
+
+    /* A subsequent poll on unchanged clean root_b must not churn. */
+    cbm_watcher_touch(w, "race-proj");
+    int steady_poll_reindexed = cbm_watcher_poll_once(w);
+
+    int old_calls = ctx.old_calls;
+    int new_calls = ctx.new_calls;
+    int other_calls = ctx.other_calls;
+    int accepted_publishes = ctx.accepted_publishes;
+    int rejected_publishes = ctx.rejected_publishes;
+    bool published_matches_b = strcmp(ctx.published_root, root_b) == 0;
+
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    wt_cond_destroy(&ctx.cond);
+    cbm_mutex_destroy(&ctx.lock);
+    th_rmtree(root_a);
+    th_rmtree(root_b);
+
+    ASSERT_TRUE(gen_b > gen_a);
+    ASSERT_FALSE(old_still_current);
+    ASSERT_TRUE(new_is_current);
+    ASSERT_EQ(old_calls, 1);
+    ASSERT_EQ(retired_poll_reindexed, 0);
+    ASSERT_FALSE(published_after_retired);
+    ASSERT_EQ(rejected_after_retired, 1);
+    ASSERT_EQ(sync_poll_reindexed, 1);
+    ASSERT_EQ(new_calls, 1);
+    ASSERT_EQ(accepted_publishes, 1);
+    ASSERT_EQ(rejected_publishes, 1);
+    ASSERT_TRUE(published_matches_b);
+    ASSERT_EQ(steady_poll_reindexed, 0);
+    ASSERT_EQ(other_calls, 0);
+    PASS();
+}
+
+typedef struct {
+    cbm_watcher_t *watcher;
+    const char *proj_a;
+    const char *proj_b;
+    const char *replacement_for_a;
+    const char *replacement_for_b;
+    char replaced_project[64];
+    int calls;
+    int retired_root_calls;
+} replace_snapshot_ctx_t;
+
+static int replace_snapshot_callback(const char *name, const char *path, void *ud) {
+    (void)path;
+    replace_snapshot_ctx_t *ctx = ud;
+    ctx->calls++;
+    if (ctx->calls == 1) {
+        /* Both projects are already in poll_once's snapshot. Replacing the
+         * other project before its callback starts must skip its retired root. */
+        if (strcmp(name, ctx->proj_a) == 0) {
+            snprintf(ctx->replaced_project, sizeof(ctx->replaced_project), "%s", ctx->proj_b);
+            cbm_watcher_watch(ctx->watcher, ctx->proj_b, ctx->replacement_for_b);
+        } else {
+            snprintf(ctx->replaced_project, sizeof(ctx->replaced_project), "%s", ctx->proj_a);
+            cbm_watcher_watch(ctx->watcher, ctx->proj_a, ctx->replacement_for_a);
+        }
+    } else if (strcmp(name, ctx->replaced_project) == 0) {
+        ctx->retired_root_calls++;
+    }
+    return 0;
+}
+
+/* Case A: a project replaced while waiting in poll_once's snapshot must never
+ * invoke index_fn for its retired root, and its replacement baselines cleanly. */
+TEST(watcher_replace_invalidates_remaining_poll_snapshot) {
+    char root_a1[256] = {0};
+    char root_a2[256] = {0};
+    char root_b1[256] = {0};
+    char root_b2[256] = {0};
+    if (!wt_init_clean_git_repo(root_a1, sizeof(root_a1), "/tmp/cbm_watcher_rs_a1_XXXXXX",
+                                "a1\n") ||
+        !wt_init_clean_git_repo(root_a2, sizeof(root_a2), "/tmp/cbm_watcher_rs_a2_XXXXXX",
+                                "a2\n") ||
+        !wt_init_clean_git_repo(root_b1, sizeof(root_b1), "/tmp/cbm_watcher_rs_b1_XXXXXX",
+                                "b1\n") ||
+        !wt_init_clean_git_repo(root_b2, sizeof(root_b2), "/tmp/cbm_watcher_rs_b2_XXXXXX",
+                                "b2\n")) {
+        if (root_a1[0]) {
+            th_rmtree(root_a1);
+        }
+        if (root_a2[0]) {
+            th_rmtree(root_a2);
+        }
+        if (root_b1[0]) {
+            th_rmtree(root_b1);
+        }
+        if (root_b2[0]) {
+            th_rmtree(root_b2);
+        }
+        FAIL("git repo fixture setup failed");
+    }
+
+    cbm_store_t *store = cbm_store_open_memory();
+    replace_snapshot_ctx_t ctx = {
+        .proj_a = "replace-snap-a",
+        .proj_b = "replace-snap-b",
+        .replacement_for_a = root_a2,
+        .replacement_for_b = root_b2,
+    };
+    cbm_watcher_t *w = cbm_watcher_new(store, replace_snapshot_callback, &ctx);
+    ASSERT_NOT_NULL(w);
+    ctx.watcher = w;
+    ASSERT_TRUE(cbm_watcher_watch(w, ctx.proj_a, root_a1));
+    ASSERT_TRUE(cbm_watcher_watch(w, ctx.proj_b, root_b1));
+    ASSERT_EQ(cbm_watcher_poll_once(w), 0); /* baseline both */
+
+    char file_path[512];
+    th_append_file(wt_path(file_path, sizeof(file_path), root_a1, "file.txt"), "dirty\n");
+    th_append_file(wt_path(file_path, sizeof(file_path), root_b1, "file.txt"), "dirty\n");
+    cbm_watcher_touch(w, ctx.proj_a);
+    cbm_watcher_touch(w, ctx.proj_b);
+
+    int first_reindexed = cbm_watcher_poll_once(w);
+    /* The replaced project's old callback never started, so its clean
+     * replacement root only establishes a baseline without spurious sync. */
+    int second_reindexed = cbm_watcher_poll_once(w);
+
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    th_rmtree(root_a1);
+    th_rmtree(root_a2);
+    th_rmtree(root_b1);
+    th_rmtree(root_b2);
+
+    ASSERT_EQ(first_reindexed, 1);
+    ASSERT_EQ(ctx.calls, 1);
+    ASSERT_EQ(ctx.retired_root_calls, 0);
+    ASSERT_EQ(second_reindexed, 0);
+    PASS();
+}
+
+/* ABA + unwatch/rewatch + concurrent poll_once during blocked callback:
+ * 1. Unwatch + rewatch with the SAME path while old callback is blocked must
+ *    advance generation and mark the replacement for sync via pending_free.
+ * 2. A concurrent poll_once while old callback is still blocked must NOT free
+ *    the old state (in_poll pin) and can synchronize the replacement.
+ * 3. When the old callback wakes up, cbm_watcher_registration_is_current must
+ *    still reject it (ABA-safe via generation), poll_once must return 0, and
+ *    the late exit must schedule one more sync on the replacement so the
+ *    post-overlap state is authoritative. */
+TEST(watcher_unwatch_rewatch_aba_during_callback_rejects_and_resyncs) {
+    char root_a[256] = {0};
+    if (!wt_init_clean_git_repo(root_a, sizeof(root_a), "/tmp/cbm_watcher_aba_XXXXXX", "aba\n")) {
+        FAIL("git repo fixture setup failed");
+    }
+
+    cbm_store_t *store = cbm_store_open_memory();
+    rewatch_race_ctx_t ctx = {
+        .old_root = root_a,
+        .new_root = NULL,
+        .block_old_callback = true,
+    };
+    cbm_mutex_init(&ctx.lock);
+    wt_cond_init(&ctx.cond);
+
+    cbm_watcher_t *w = cbm_watcher_new(store, rewatch_race_callback, &ctx);
+    ASSERT_NOT_NULL(w);
+    ctx.watcher = w;
+    ASSERT_TRUE(cbm_watcher_watch(w, "aba-proj", root_a));
+    uint64_t gen1 = cbm_watcher_project_generation(w, "aba-proj");
+    ASSERT_EQ(cbm_watcher_poll_once(w), 0); /* baseline */
+
+    char file_path[512];
+    th_append_file(wt_path(file_path, sizeof(file_path), root_a, "file.txt"), "dirty\n");
+    cbm_watcher_touch(w, "aba-proj");
+
+    watcher_poll_thread_arg_t poll_arg = {.watcher = w, .reindexed = -1};
+    cbm_thread_t poll_thread;
+    ASSERT_EQ(cbm_thread_create(&poll_thread, 0, watcher_poll_once_thread, &poll_arg), 0);
+
+    cbm_mutex_lock(&ctx.lock);
+    while (!ctx.entered_old_callback) {
+        wt_cond_wait(&ctx.cond, &ctx.lock);
+    }
+    cbm_mutex_unlock(&ctx.lock);
+
+    /* Unwatch then re-watch the SAME path (ABA). */
+    cbm_watcher_unwatch(w, "aba-proj");
+    uint64_t gen_unwatched = cbm_watcher_project_generation(w, "aba-proj");
+    ASSERT_TRUE(cbm_watcher_watch(w, "aba-proj", root_a));
+    uint64_t gen2 = cbm_watcher_project_generation(w, "aba-proj");
+
+    /* Concurrent poll_once while old callback is still blocked: must keep the
+     * in-use old state parked on pending_free (no UAF) and sync gen2. */
+    int concurrent_poll_reindexed = cbm_watcher_poll_once(w);
+    int pending_while_blocked = cbm_watcher_test_pending_free_count(w);
+
+    /* Release the blocked gen1 callback and join. */
+    cbm_mutex_lock(&ctx.lock);
+    ctx.release_old_callback = true;
+    wt_cond_broadcast(&ctx.cond);
+    cbm_mutex_unlock(&ctx.lock);
+    ASSERT_EQ(cbm_thread_join(&poll_thread), 0);
+
+    int retired_poll_reindexed = poll_arg.reindexed;
+
+    /* Next poll drains the now-idle old state AND re-synchronizes gen2 after
+     * gen1's late exit. */
+    int resync_poll_reindexed = cbm_watcher_poll_once(w);
+    int pending_after_drain = cbm_watcher_test_pending_free_count(w);
+
+    /* Steady-state poll must not churn. */
+    cbm_watcher_touch(w, "aba-proj");
+    int steady_poll_reindexed = cbm_watcher_poll_once(w);
+
+    int total_old_path_calls = ctx.old_calls;
+    int accepted_publishes = ctx.accepted_publishes;
+    int rejected_publishes = ctx.rejected_publishes;
+
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    wt_cond_destroy(&ctx.cond);
+    cbm_mutex_destroy(&ctx.lock);
+    th_rmtree(root_a);
+
+    ASSERT_EQ(gen_unwatched, 0ULL);
+    ASSERT_TRUE(gen2 > gen1);
+    ASSERT_EQ(concurrent_poll_reindexed, 1);
+    ASSERT_EQ(pending_while_blocked, 1);
+    ASSERT_EQ(retired_poll_reindexed, 0);
+    ASSERT_EQ(rejected_publishes, 1);
+    ASSERT_EQ(resync_poll_reindexed, 1);
+    ASSERT_EQ(pending_after_drain, 0);
+    ASSERT_EQ(steady_poll_reindexed, 0);
+    ASSERT_EQ(total_old_path_calls, 3);
+    ASSERT_EQ(accepted_publishes, 2);
+    PASS();
+}
+
+/* Negative/disambiguation test: identical-root rewatch (idle or during an
+ * active callback) preserves generation, does not reject the active callback,
+ * and does not churn an unchanged clean root. Also checks NULL/empty guards. */
+TEST(watcher_same_root_rewatch_does_not_retire_or_churn) {
+    ASSERT_EQ(cbm_watcher_project_generation(NULL, "p"), 0ULL);
+    ASSERT_FALSE(cbm_watcher_registration_is_current(NULL, "p", "/tmp"));
+
+    char root_a[256] = {0};
+    if (!wt_init_clean_git_repo(root_a, sizeof(root_a), "/tmp/cbm_watcher_same_gen_XXXXXX",
+                                "same\n")) {
+        FAIL("git repo fixture setup failed");
+    }
+
+    cbm_store_t *store = cbm_store_open_memory();
+    rewatch_race_ctx_t ctx = {
+        .old_root = root_a,
+        .block_old_callback = true,
+    };
+    cbm_mutex_init(&ctx.lock);
+    wt_cond_init(&ctx.cond);
+
+    cbm_watcher_t *w = cbm_watcher_new(store, rewatch_race_callback, &ctx);
+    ASSERT_NOT_NULL(w);
+    ctx.watcher = w;
+
+    ASSERT_EQ(cbm_watcher_project_generation(w, NULL), 0ULL);
+    ASSERT_EQ(cbm_watcher_project_generation(w, ""), 0ULL);
+    ASSERT_EQ(cbm_watcher_project_generation(w, "missing"), 0ULL);
+    ASSERT_FALSE(cbm_watcher_registration_is_current(w, NULL, root_a));
+    ASSERT_FALSE(cbm_watcher_registration_is_current(w, "same-proj", NULL));
+    ASSERT_FALSE(cbm_watcher_registration_is_current(w, "same-proj", ""));
+
+    ASSERT_TRUE(cbm_watcher_watch(w, "same-proj", root_a));
+    uint64_t gen1 = cbm_watcher_project_generation(w, "same-proj");
+    ASSERT_TRUE(gen1 > 0);
+    ASSERT_EQ(cbm_watcher_poll_once(w), 0); /* baseline */
+
+    /* Identical rewatch on an idle clean repo: no generation change, no churn. */
+    ASSERT_TRUE(cbm_watcher_watch(w, "same-proj", root_a));
+    ASSERT_EQ(cbm_watcher_project_generation(w, "same-proj"), gen1);
+    cbm_watcher_touch(w, "same-proj");
+    ASSERT_EQ(cbm_watcher_poll_once(w), 0);
+    ASSERT_EQ(ctx.old_calls, 0);
+
+    /* Identical rewatch while callback is active: callback must NOT be retired. */
+    char file_path[512];
+    th_append_file(wt_path(file_path, sizeof(file_path), root_a, "file.txt"), "dirty\n");
+    cbm_watcher_touch(w, "same-proj");
+
+    watcher_poll_thread_arg_t poll_arg = {.watcher = w, .reindexed = -1};
+    cbm_thread_t poll_thread;
+    ASSERT_EQ(cbm_thread_create(&poll_thread, 0, watcher_poll_once_thread, &poll_arg), 0);
+
+    cbm_mutex_lock(&ctx.lock);
+    while (!ctx.entered_old_callback) {
+        wt_cond_wait(&ctx.cond, &ctx.lock);
+    }
+    cbm_mutex_unlock(&ctx.lock);
+
+    ASSERT_TRUE(cbm_watcher_watch(w, "same-proj", root_a));
+    uint64_t gen_during = cbm_watcher_project_generation(w, "same-proj");
+
+    cbm_mutex_lock(&ctx.lock);
+    ctx.release_old_callback = true;
+    wt_cond_broadcast(&ctx.cond);
+    cbm_mutex_unlock(&ctx.lock);
+    ASSERT_EQ(cbm_thread_join(&poll_thread), 0);
+
+    int active_reindexed = poll_arg.reindexed;
+    cbm_watcher_touch(w, "same-proj");
+    int steady_reindexed = cbm_watcher_poll_once(w);
+
+    int old_calls = ctx.old_calls;
+    int accepted_publishes = ctx.accepted_publishes;
+    int rejected_publishes = ctx.rejected_publishes;
+
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    wt_cond_destroy(&ctx.cond);
+    cbm_mutex_destroy(&ctx.lock);
+    th_rmtree(root_a);
+
+    ASSERT_EQ(gen_during, gen1);
+    ASSERT_EQ(active_reindexed, 1);
+    ASSERT_EQ(old_calls, 1);
+    ASSERT_EQ(accepted_publishes, 1);
+    ASSERT_EQ(rejected_publishes, 0);
+    ASSERT_EQ(steady_reindexed, 0);
+    PASS();
+}
+
+/* A busy-skip (rc > 0) during replacement synchronization must keep sync
+ * pending so the next poll retries and commits once rc == 0. */
+TEST(watcher_replacement_sync_retries_after_busy_skip) {
+    char root_a[256] = {0};
+    char root_b[256] = {0};
+    if (!wt_init_clean_git_repo(root_a, sizeof(root_a), "/tmp/cbm_watcher_retry_a_XXXXXX",
+                                "alpha\n") ||
+        !wt_init_clean_git_repo(root_b, sizeof(root_b), "/tmp/cbm_watcher_retry_b_XXXXXX",
+                                "beta\n")) {
+        if (root_a[0]) {
+            th_rmtree(root_a);
+        }
+        if (root_b[0]) {
+            th_rmtree(root_b);
+        }
+        FAIL("git repo fixture setup failed");
+    }
+
+    cbm_store_t *store = cbm_store_open_memory();
+    rewatch_race_ctx_t ctx = {
+        .old_root = root_a,
+        .new_root = root_b,
+        .block_old_callback = true,
+        .return_rc_for_new = 1, /* busy-skip on first replacement sync attempt */
+    };
+    cbm_mutex_init(&ctx.lock);
+    wt_cond_init(&ctx.cond);
+
+    cbm_watcher_t *w = cbm_watcher_new(store, rewatch_race_callback, &ctx);
+    ASSERT_NOT_NULL(w);
+    ctx.watcher = w;
+    ASSERT_TRUE(cbm_watcher_watch(w, "retry-sync-proj", root_a));
+    ASSERT_EQ(cbm_watcher_poll_once(w), 0);
+
+    char file_path[512];
+    th_append_file(wt_path(file_path, sizeof(file_path), root_a, "file.txt"), "dirty\n");
+    cbm_watcher_touch(w, "retry-sync-proj");
+
+    watcher_poll_thread_arg_t poll_arg = {.watcher = w, .reindexed = -1};
+    cbm_thread_t poll_thread;
+    ASSERT_EQ(cbm_thread_create(&poll_thread, 0, watcher_poll_once_thread, &poll_arg), 0);
+
+    cbm_mutex_lock(&ctx.lock);
+    while (!ctx.entered_old_callback) {
+        wt_cond_wait(&ctx.cond, &ctx.lock);
+    }
+    cbm_mutex_unlock(&ctx.lock);
+
+    ASSERT_TRUE(cbm_watcher_watch(w, "retry-sync-proj", root_b));
+
+    cbm_mutex_lock(&ctx.lock);
+    ctx.release_old_callback = true;
+    wt_cond_broadcast(&ctx.cond);
+    cbm_mutex_unlock(&ctx.lock);
+    ASSERT_EQ(cbm_thread_join(&poll_thread), 0);
+
+    /* First sync attempt returns busy-skip (1): must NOT clear needs_sync. */
+    int busy_reindexed = cbm_watcher_poll_once(w);
+
+    /* Next poll succeeds (0) and completes replacement synchronization. */
+    ctx.return_rc_for_new = 0;
+    cbm_watcher_touch(w, "retry-sync-proj");
+    int retry_reindexed = cbm_watcher_poll_once(w);
+
+    /* Steady-state poll must stay quiet. */
+    cbm_watcher_touch(w, "retry-sync-proj");
+    int steady_reindexed = cbm_watcher_poll_once(w);
+
+    int new_calls = ctx.new_calls;
+    int accepted_publishes = ctx.accepted_publishes;
+
+    cbm_watcher_free(w);
+    cbm_store_close(store);
+    wt_cond_destroy(&ctx.cond);
+    cbm_mutex_destroy(&ctx.lock);
+    th_rmtree(root_a);
+    th_rmtree(root_b);
+
+    ASSERT_EQ(poll_arg.reindexed, 0);
+    ASSERT_EQ(busy_reindexed, 0);
+    ASSERT_EQ(retry_reindexed, 1);
+    ASSERT_EQ(new_calls, 2);
+    ASSERT_EQ(accepted_publishes, 1);
+    ASSERT_EQ(steady_reindexed, 0);
     PASS();
 }
 
@@ -4262,6 +4887,11 @@ SUITE(watcher) {
     RUN_TEST(watcher_unwatch_drains_pending_free);
     RUN_TEST(watcher_unwatch_invalidates_remaining_poll_snapshot);
     RUN_TEST(watcher_replace_during_poll_defers_old_state_free);
+    RUN_TEST(watcher_rewatch_during_callback_rejects_retired_and_syncs_replacement);
+    RUN_TEST(watcher_replace_invalidates_remaining_poll_snapshot);
+    RUN_TEST(watcher_unwatch_rewatch_aba_during_callback_rejects_and_resyncs);
+    RUN_TEST(watcher_same_root_rewatch_does_not_retire_or_churn);
+    RUN_TEST(watcher_replacement_sync_retries_after_busy_skip);
     RUN_TEST(watcher_callback_data_passed);
     RUN_TEST(watcher_null_poll_once);
     RUN_TEST(watcher_null_watch_count);

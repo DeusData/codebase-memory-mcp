@@ -100,6 +100,39 @@ describe('Local diagnosis user boundary', () => {
         await act(async () => root.render(<DiagnosticsPanel {...props} coverage={buildCoverageIndex({ scopes: [{ scope: '.', requestedScope: '.', status: 'complete', total: 1, hasMore: false, entries: [{ path: 'vendor/', kind: 'not_indexed_dir', detail: 'gitignore' }] }] })} />));
         expect(container.textContent).toContain('Excluded by index rules'); expect(container.textContent).toContain('gitignore');
     });
+    it('renders unresolved_calls in its own category instead of unclassified', async () => {
+        const fixture = clientFixture(); const onNavigate = vi.fn();
+        const coverage = buildCoverageIndex({
+            scopes: [{
+                scope: '.', requestedScope: '.', status: 'complete', total: 2, hasMore: false,
+                entries: [
+                    { path: 'src/Order.java', kind: 'unresolved_calls', detail: '[{"leaf":"externalPay","line":14}]' },
+                    { path: 'vendor/', kind: 'not_indexed_dir', detail: 'gitignore' },
+                ],
+            }],
+        });
+        await act(async () => root.render(<DiagnosticsPanel project="fixture" client={fixture.client} coverage={coverage} active onNavigate={onNavigate} />));
+        const counts = [...container.querySelectorAll('.diagnostics-counts span')].map((span) => span.textContent);
+        expect(counts).toEqual([
+            'Partial parse: 0',
+            'Unresolved calls: 1',
+            'Excluded by index rules: 1',
+            'Unsupported language: 0',
+            'Indexing skipped: 0',
+            'Unclassified coverage record: 0',
+        ]);
+        expect(container.textContent).toContain('Unresolved calls mark indexed files with calls that name no definition in the project.');
+        const disclosure = [...container.querySelectorAll('details')].find((item) => item.querySelector('summary')?.textContent === 'Recorded paths · 2')!;
+        await act(async () => disclosure.querySelector('summary')!.click());
+        expect(container.querySelector('.diagnostics-record-unknown')).toBeNull();
+        const unresolvedItem = container.querySelector('.diagnostics-record-unresolved');
+        expect(unresolvedItem).not.toBeNull();
+        expect(unresolvedItem?.textContent).toContain('Unresolved calls');
+        expect(unresolvedItem?.textContent).toContain('[{"leaf":"externalPay","line":14}]');
+        expect(unresolvedItem?.textContent).toContain('this file is indexed');
+        await click('src/Order.java');
+        expect(onNavigate).toHaveBeenCalledExactlyOnceWith('src/Order.java');
+    });
     it('discards a diagnosis from a previous project and does not continue its path query', async () => {
         let resolve!: (data: unknown) => void;
         const fixture = clientFixture();

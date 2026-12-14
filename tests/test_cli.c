@@ -17001,6 +17001,37 @@ TEST(cli_hook_augment_bash_pattern_extractor) {
 
     PASS();
 }
+
+/* #2859: an assignment ended by a command separator is its own statement, not
+ * a prefix of the grep after it, and an inverted match names what is excluded. */
+TEST(cli_hook_augment_bash_log_filter_is_no_search) {
+    char out[256];
+    ASSERT_FALSE(cbm_hook_augment_parse_bash_pattern_for_testing(
+        "LOG=/repo/.agent-artifacts/run.log; grep -v '/.cache/uv/archive-v0/' $LOG | grep -v fnm",
+        out, sizeof(out)));
+    ASSERT_FALSE(cbm_hook_augment_parse_bash_pattern_for_testing("LOG=run.log && grep Foo $LOG",
+                                                                 out, sizeof(out)));
+    ASSERT_FALSE(cbm_hook_augment_parse_bash_pattern_for_testing("LOG=run.log\ngrep Foo $LOG", out,
+                                                                 sizeof(out)));
+    ASSERT_FALSE(
+        cbm_hook_augment_parse_bash_pattern_for_testing("grep -v fnm run.log", out, sizeof(out)));
+    ASSERT_FALSE(cbm_hook_augment_parse_bash_pattern_for_testing("rg -nv fnm .", out, sizeof(out)));
+    ASSERT_FALSE(cbm_hook_augment_parse_bash_pattern_for_testing("rg --invert-match fnm .", out,
+                                                                 sizeof(out)));
+
+    /* A search followed by a pipe or a list still reads its own pattern. */
+    ASSERT_TRUE(cbm_hook_augment_parse_bash_pattern_for_testing(
+        "rg -n CreateStripeCheckout src|head", out, sizeof(out)));
+    ASSERT_STR_EQ(out, "CreateStripeCheckout");
+    ASSERT_TRUE(cbm_hook_augment_parse_bash_pattern_for_testing(
+        "grep -e CreateStripeCheckout .; grep -e Other .", out, sizeof(out)));
+    ASSERT_STR_EQ(out, "CreateStripeCheckout");
+    ASSERT_TRUE(cbm_hook_augment_parse_bash_pattern_for_testing("rg 'Create;Stripe|Checkout' .",
+                                                                out, sizeof(out)));
+    ASSERT_STR_EQ(out, "Create;Stripe|Checkout");
+    PASS();
+}
+
 TEST(cli_hook_augment_coverage_requests_machine_json) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-hook-coverage-json-XXXXXX");
@@ -22640,6 +22671,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_hook_augment_drift_reminder_counts_searches);
     RUN_TEST(cli_hook_augment_bash_long_words);
     RUN_TEST(cli_hook_augment_bash_pattern_extractor);
+    RUN_TEST(cli_hook_augment_bash_log_filter_is_no_search);
     RUN_TEST(cli_hook_augment_coverage_requests_machine_json);
     RUN_TEST(cli_hook_augment_lifecycle_output_contract);
     RUN_TEST(cli_hook_augment_subagent_tier_router_contract);

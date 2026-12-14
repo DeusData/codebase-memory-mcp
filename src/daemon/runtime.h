@@ -483,6 +483,10 @@ void cbm_daemon_runtime_force_peer_image_mismatch_for_testing(bool force);
  * HELLO path has computed in this process. */
 void cbm_daemon_runtime_force_peer_image_distinct_copy_for_testing(bool force);
 uint64_t cbm_daemon_runtime_peer_image_hashes_for_testing(void);
+/* Fail the post-hash identity re-check of every fingerprinting image
+ * acquisition after its digest was computed (the in-process peer's re-check
+ * otherwise always holds). */
+void cbm_daemon_runtime_fail_image_recheck_after_hash_for_testing(bool fail);
 /* #2683 test seam: shape the answer to HELLO_UNPROVEN only, so the daemon's
  * own control and readiness HELLOs stay real. UNVERIFIABLE drives the hook's
  * PROOF_REQUIRED fallback, MISMATCH a rejected image, and SLOW a proof that
