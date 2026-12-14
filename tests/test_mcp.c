@@ -27827,6 +27827,355 @@ TEST(index_repository_honors_allowed_root) {
     PASS();
 }
 
+static const char *g_mcp_safe_allowed_root = NULL;
+
+static bool mcp_safe_allowed_root_resolver(const char *name, const char **value_out) {
+    if (strcmp(name, "CBM_ALLOWED_ROOT") == 0) {
+        *value_out = g_mcp_safe_allowed_root;
+        return true;
+    }
+    return false;
+}
+
+static char *mcp_safe_allowed_root_status_stub(void *context, const char *project) {
+    int *calls = context;
+    (*calls)++;
+    char json[512];
+    (void)snprintf(json, sizeof(json), "{\"project\":\"%s\",\"status\":\"running\"}",
+                   project ? project : "");
+    return cbm_mcp_text_result(json, false);
+}
+
+/* #1165: standalone handle_index_repository (no session policy) must read
+ * CBM_ALLOWED_ROOT via cbm_safe_getenv rather than narrow getenv(). Placing a
+ * competing decoy root in real process environ while the resolver supplies a
+ * non-ASCII root proves both positive acceptance and negative refusal. */
+TEST(index_repository_reads_allowed_root_via_safe_getenv) {
+    char *tmp = th_mktempdir("cbm_mcp_safe_idx");
+    ASSERT_NOT_NULL(tmp);
+    char base[256];
+    int n = snprintf(base, sizeof(base), "%s", tmp);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(base));
+    cbm_normalize_path_sep(base);
+
+    char cache[512];
+    char allowed_dir[512];
+    char in_root[640];
+    char in_src[700];
+    char decoy_dir[512];
+    char out_root[640];
+    char out_src[700];
+    char neutral_root[640];
+    char neutral_src[700];
+    n = snprintf(cache, sizeof(cache), "%s/cache", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(cache));
+    n = snprintf(allowed_dir, sizeof(allowed_dir),
+                 "%s/root_caf\xc3\xa9_\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(allowed_dir));
+    n = snprintf(in_root, sizeof(in_root), "%s/in_root", allowed_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(in_root));
+    n = snprintf(in_src, sizeof(in_src), "%s/main.py", in_root);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(in_src));
+    n = snprintf(decoy_dir, sizeof(decoy_dir), "%s/decoy_other", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(decoy_dir));
+    n = snprintf(out_root, sizeof(out_root), "%s/out_root", decoy_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(out_root));
+    n = snprintf(out_src, sizeof(out_src), "%s/main.py", out_root);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(out_src));
+    n = snprintf(neutral_root, sizeof(neutral_root), "%s/neutral/repo", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(neutral_root));
+    n = snprintf(neutral_src, sizeof(neutral_src), "%s/main.py", neutral_root);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(neutral_src));
+
+    ASSERT_EQ(th_mkdir_p(cache), 0);
+    ASSERT_EQ(th_write_file(in_src, "def in_root_fn():\n    return 1\n"), 0);
+    ASSERT_EQ(th_write_file(out_src, "def out_root_fn():\n    return 2\n"), 0);
+    ASSERT_EQ(th_write_file(neutral_src, "def neutral_fn():\n    return 3\n"), 0);
+
+    char canonical_allowed[CBM_SZ_4K];
+    char canonical_decoy[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(allowed_dir, canonical_allowed, sizeof(canonical_allowed)));
+    ASSERT_TRUE(cbm_canonical_path(decoy_dir, canonical_decoy, sizeof(canonical_decoy)));
+
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    const char *saved_supervisor = getenv("CBM_INDEX_SUPERVISOR");
+    char *saved_supervisor_copy = saved_supervisor ? strdup(saved_supervisor) : NULL;
+    const char *saved_allowed = getenv("CBM_ALLOWED_ROOT");
+    char *saved_allowed_copy = saved_allowed ? strdup(saved_allowed) : NULL;
+
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    cbm_setenv("CBM_INDEX_SUPERVISOR", "0", 1);
+    cbm_setenv("CBM_ALLOWED_ROOT", canonical_decoy, 1);
+
+    g_mcp_safe_allowed_root = canonical_allowed;
+    cbm_set_environment_resolver(mcp_safe_allowed_root_resolver);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    char in_args[1024];
+    char out_args[1024];
+    char neutral_args[1024];
+    n = snprintf(in_args, sizeof(in_args), "{\"repo_path\":\"%s\",\"mode\":\"fast\"}", in_root);
+    bool args_ok = n > 0 && (size_t)n < sizeof(in_args);
+    n = snprintf(out_args, sizeof(out_args), "{\"repo_path\":\"%s\",\"mode\":\"fast\"}", out_root);
+    args_ok = args_ok && n > 0 && (size_t)n < sizeof(out_args);
+    n = snprintf(neutral_args, sizeof(neutral_args), "{\"repo_path\":\"%s\",\"mode\":\"fast\"}",
+                 neutral_root);
+    args_ok = args_ok && n > 0 && (size_t)n < sizeof(neutral_args);
+
+    char *in_resp = (srv && args_ok) ? cbm_mcp_handle_tool(srv, "index_repository", in_args) : NULL;
+    char *out_resp =
+        (srv && args_ok) ? cbm_mcp_handle_tool(srv, "index_repository", out_args) : NULL;
+
+    /* Explicit unrestricted session policy (NULL) still overrides CBM_ALLOWED_ROOT. */
+    cbm_mcp_server_t *policy_srv = cbm_mcp_server_new(NULL);
+    bool policy_set = policy_srv && cbm_mcp_server_set_session_context(policy_srv, base, NULL);
+    char *policy_resp = (policy_set && args_ok)
+                            ? cbm_mcp_handle_tool(policy_srv, "index_repository", out_args)
+                            : NULL;
+
+    /* Empty CBM_ALLOWED_ROOT preserves unrestricted semantics for a root
+     * outside both the decoy and the previous allowed root. */
+    g_mcp_safe_allowed_root = "";
+    char *empty_resp =
+        (srv && args_ok) ? cbm_mcp_handle_tool(srv, "index_repository", neutral_args) : NULL;
+
+    cbm_set_environment_resolver(NULL);
+    g_mcp_safe_allowed_root = NULL;
+
+    bool in_accepted = in_resp && strstr(in_resp, "outside the allowed root") == NULL &&
+                       strstr(in_resp, "\"isError\":true") == NULL;
+    bool out_refused = out_resp && strstr(out_resp, "outside the allowed root") != NULL;
+    bool policy_accepted = policy_resp && strstr(policy_resp, "outside the allowed root") == NULL &&
+                           strstr(policy_resp, "\"isError\":true") == NULL;
+    bool empty_accepted = empty_resp && strstr(empty_resp, "outside the allowed root") == NULL &&
+                          strstr(empty_resp, "\"isError\":true") == NULL;
+
+    free(in_resp);
+    free(out_resp);
+    free(policy_resp);
+    free(empty_resp);
+    cbm_mcp_server_free(policy_srv);
+    cbm_mcp_server_free(srv);
+    if (saved_allowed_copy) {
+        cbm_setenv("CBM_ALLOWED_ROOT", saved_allowed_copy, 1);
+    } else {
+        cbm_unsetenv("CBM_ALLOWED_ROOT");
+    }
+    free(saved_allowed_copy);
+    if (saved_supervisor_copy) {
+        cbm_setenv("CBM_INDEX_SUPERVISOR", saved_supervisor_copy, 1);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SUPERVISOR");
+    }
+    free(saved_supervisor_copy);
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    th_rmtree(base);
+
+    ASSERT_TRUE(args_ok);
+    ASSERT_TRUE(in_accepted);
+    ASSERT_TRUE(out_refused);
+    ASSERT_TRUE(policy_set);
+    ASSERT_TRUE(policy_accepted);
+    ASSERT_TRUE(empty_accepted);
+    PASS();
+}
+
+/* #1165: index_status_project_key (index_repository status: true) must also
+ * read CBM_ALLOWED_ROOT via cbm_safe_getenv when no session policy is set. */
+TEST(index_repository_status_reads_allowed_root_via_safe_getenv) {
+    char *tmp = th_mktempdir("cbm_mcp_safe_stat");
+    ASSERT_NOT_NULL(tmp);
+    char base[256];
+    int n = snprintf(base, sizeof(base), "%s", tmp);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(base));
+    cbm_normalize_path_sep(base);
+
+    char allowed_dir[512];
+    char in_root[640];
+    char decoy_dir[512];
+    char out_root[640];
+    n = snprintf(allowed_dir, sizeof(allowed_dir),
+                 "%s/root_caf\xc3\xa9_\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(allowed_dir));
+    n = snprintf(in_root, sizeof(in_root), "%s/in_root", allowed_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(in_root));
+    n = snprintf(decoy_dir, sizeof(decoy_dir), "%s/decoy_other", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(decoy_dir));
+    n = snprintf(out_root, sizeof(out_root), "%s/out_root", decoy_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(out_root));
+
+    ASSERT_EQ(th_mkdir_p(in_root), 0);
+    ASSERT_EQ(th_mkdir_p(out_root), 0);
+
+    char canonical_allowed[CBM_SZ_4K];
+    char canonical_decoy[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(allowed_dir, canonical_allowed, sizeof(canonical_allowed)));
+    ASSERT_TRUE(cbm_canonical_path(decoy_dir, canonical_decoy, sizeof(canonical_decoy)));
+
+    const char *saved_allowed = getenv("CBM_ALLOWED_ROOT");
+    char *saved_allowed_copy = saved_allowed ? strdup(saved_allowed) : NULL;
+    cbm_setenv("CBM_ALLOWED_ROOT", canonical_decoy, 1);
+
+    g_mcp_safe_allowed_root = canonical_allowed;
+    cbm_set_environment_resolver(mcp_safe_allowed_root_resolver);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    int status_calls = 0;
+    if (srv) {
+        cbm_mcp_server_set_index_status_provider(srv, mcp_safe_allowed_root_status_stub,
+                                                 &status_calls);
+    }
+
+    char in_args[1024];
+    char out_args[1024];
+    n = snprintf(in_args, sizeof(in_args), "{\"status\":true,\"repo_path\":\"%s\"}", in_root);
+    bool args_ok = n > 0 && (size_t)n < sizeof(in_args);
+    n = snprintf(out_args, sizeof(out_args), "{\"status\":true,\"repo_path\":\"%s\"}", out_root);
+    args_ok = args_ok && n > 0 && (size_t)n < sizeof(out_args);
+
+    char *in_resp = (srv && args_ok) ? cbm_mcp_handle_tool(srv, "index_repository", in_args) : NULL;
+    int calls_after_in = status_calls;
+    char *out_resp =
+        (srv && args_ok) ? cbm_mcp_handle_tool(srv, "index_repository", out_args) : NULL;
+    int calls_after_out = status_calls;
+
+    cbm_set_environment_resolver(NULL);
+    g_mcp_safe_allowed_root = NULL;
+
+    bool in_ok = in_resp && strstr(in_resp, "running") != NULL &&
+                 strstr(in_resp, "outside the allowed root") == NULL;
+    bool out_refused = out_resp && strstr(out_resp, "outside the allowed root") != NULL;
+
+    free(in_resp);
+    free(out_resp);
+    cbm_mcp_server_free(srv);
+    if (saved_allowed_copy) {
+        cbm_setenv("CBM_ALLOWED_ROOT", saved_allowed_copy, 1);
+    } else {
+        cbm_unsetenv("CBM_ALLOWED_ROOT");
+    }
+    free(saved_allowed_copy);
+    th_rmtree(base);
+
+    ASSERT_TRUE(args_ok);
+    ASSERT_TRUE(in_ok);
+    ASSERT_EQ(calls_after_in, 1);
+    ASSERT_TRUE(out_refused);
+    ASSERT_EQ(calls_after_out, 1);
+    PASS();
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* #1165: standalone maybe_auto_index (no session policy) must also read
+ * CBM_ALLOWED_ROOT via cbm_safe_getenv. */
+TEST(maybe_auto_index_reads_allowed_root_via_safe_getenv) {
+    char *tmp = th_mktempdir("cbm_mcp_safe_auto");
+    ASSERT_NOT_NULL(tmp);
+    char base[256];
+    int n = snprintf(base, sizeof(base), "%s", tmp);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(base));
+    cbm_normalize_path_sep(base);
+
+    char cache[512];
+    char allowed_dir[512];
+    char in_root[640];
+    char decoy_dir[512];
+    char out_root[640];
+    n = snprintf(cache, sizeof(cache), "%s/cache", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(cache));
+    n = snprintf(allowed_dir, sizeof(allowed_dir), "%s/allowed_root", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(allowed_dir));
+    n = snprintf(in_root, sizeof(in_root), "%s/in_root", allowed_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(in_root));
+    n = snprintf(decoy_dir, sizeof(decoy_dir), "%s/decoy_other", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(decoy_dir));
+    n = snprintf(out_root, sizeof(out_root), "%s/out_root", decoy_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(out_root));
+
+    ASSERT_EQ(th_mkdir_p(cache), 0);
+    ASSERT_EQ(th_mkdir_p(in_root), 0);
+    ASSERT_EQ(th_mkdir_p(out_root), 0);
+
+    char canonical_allowed[CBM_SZ_4K];
+    char canonical_decoy[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(allowed_dir, canonical_allowed, sizeof(canonical_allowed)));
+    ASSERT_TRUE(cbm_canonical_path(decoy_dir, canonical_decoy, sizeof(canonical_decoy)));
+
+    char saved_cwd[CBM_SZ_4K];
+    ASSERT_NOT_NULL(cbm_getcwd(saved_cwd, sizeof(saved_cwd)));
+
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    const char *saved_allowed = getenv("CBM_ALLOWED_ROOT");
+    char *saved_allowed_copy = saved_allowed ? strdup(saved_allowed) : NULL;
+
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    cbm_setenv("CBM_ALLOWED_ROOT", canonical_decoy, 1);
+
+    cbm_config_t *cfg = cbm_config_open(cache);
+    int in_calls = -1;
+    int out_calls = -1;
+    if (cfg) {
+        cbm_config_set(cfg, CBM_CONFIG_AUTO_INDEX, "true");
+        cbm_config_set(cfg, CBM_CONFIG_AUTO_INDEX_LIMIT, "-1");
+
+        g_mcp_safe_allowed_root = canonical_allowed;
+        cbm_set_environment_resolver(mcp_safe_allowed_root_resolver);
+
+        if (cbm_chdir(in_root) == 0) {
+            cbm_mcp_server_t *srv_in = cbm_mcp_server_new(NULL);
+            if (srv_in) {
+                in_calls = 0;
+                cbm_mcp_server_set_config(srv_in, cfg);
+                cbm_mcp_server_set_auto_index_count_test_hook(srv_in, issue403_count_started,
+                                                              &in_calls);
+                char *resp = cbm_mcp_server_handle(
+                    srv_in,
+                    "{\"jsonrpc\":\"2.0\",\"id\":1165,\"method\":\"initialize\",\"params\":{}}");
+                free(resp);
+                cbm_mcp_server_free(srv_in);
+            }
+        }
+
+        if (cbm_chdir(out_root) == 0) {
+            cbm_mcp_server_t *srv_out = cbm_mcp_server_new(NULL);
+            if (srv_out) {
+                out_calls = 0;
+                cbm_mcp_server_set_config(srv_out, cfg);
+                cbm_mcp_server_set_auto_index_count_test_hook(srv_out, issue403_count_started,
+                                                              &out_calls);
+                char *resp = cbm_mcp_server_handle(
+                    srv_out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":1166,\"method\":\"initialize\",\"params\":{}}");
+                free(resp);
+                cbm_mcp_server_free(srv_out);
+            }
+        }
+
+        cbm_set_environment_resolver(NULL);
+        g_mcp_safe_allowed_root = NULL;
+        cbm_config_close(cfg);
+    }
+
+    (void)cbm_chdir(saved_cwd);
+    if (saved_allowed_copy) {
+        cbm_setenv("CBM_ALLOWED_ROOT", saved_allowed_copy, 1);
+    } else {
+        cbm_unsetenv("CBM_ALLOWED_ROOT");
+    }
+    free(saved_allowed_copy);
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    th_rmtree(base);
+
+    ASSERT_EQ(in_calls, 1);
+    ASSERT_EQ(out_calls, 0);
+    PASS();
+}
+#endif
+
 TEST(index_repository_relative_path_uses_explicit_session_root) {
     char session_root[512];
     char cache[512];
@@ -29351,6 +29700,11 @@ SUITE(mcp) {
     RUN_TEST(detect_changes_rejects_windows_cmd_metacharacters_in_project_root);
     RUN_TEST(index_repository_refuses_overbroad_roots_by_default);
     RUN_TEST(index_repository_honors_allowed_root);
+    RUN_TEST(index_repository_reads_allowed_root_via_safe_getenv);
+    RUN_TEST(index_repository_status_reads_allowed_root_via_safe_getenv);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(maybe_auto_index_reads_allowed_root_via_safe_getenv);
+#endif
     /* JSON-RPC parsing */
     RUN_TEST(jsonrpc_parse_request);
     RUN_TEST(jsonrpc_parse_notification);

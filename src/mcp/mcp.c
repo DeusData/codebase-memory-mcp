@@ -13664,6 +13664,18 @@ static bool index_call_mode_arg(const char *args, const char *key, bool *value_o
     return valid;
 }
 
+/* Effective CBM_ALLOWED_ROOT boundary for a server: explicit session policy
+ * wins (including explicit NULL meaning unrestricted); standalone servers fall
+ * back to the process environment via cbm_safe_getenv so Windows reads UTF-8
+ * from the wide environment rather than the lossy ANSI code page (#1165). */
+static const char *mcp_effective_allowed_root(const cbm_mcp_server_t *srv, char *buf,
+                                              size_t buf_sz) {
+    if (srv->allowed_root_policy_set) {
+        return srv->allowed_root;
+    }
+    return cbm_safe_getenv("CBM_ALLOWED_ROOT", buf, buf_sz, NULL);
+}
+
 /* The project key a status query names: an explicit name override wins (the
  * key the index call used), then repo_path resolved exactly as for indexing
  * (session root, canonical form, workspace boundary, and the #2134 root owner
@@ -13694,8 +13706,9 @@ static char *index_status_project_key(cbm_mcp_server_t *srv, const char *args, c
         return NULL;
     }
     repo_path = canonicalize_repo_path_if_exists(repo_path);
+    char allowed_root_buf[CBM_SZ_4K];
     const char *allowed_root =
-        srv->allowed_root_policy_set ? srv->allowed_root : getenv("CBM_ALLOWED_ROOT");
+        mcp_effective_allowed_root(srv, allowed_root_buf, sizeof(allowed_root_buf));
     if (repo_path && repo_path[0] &&
         !cbm_workspace_root_allowed(repo_path, cbm_workspace_home_dir(), cbm_workspace_cache_dir(),
                                     allowed_root, error_out, error_size)) {
@@ -13799,8 +13812,9 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
      * back to the process-wide CBM_ALLOWED_ROOT. The decision itself lives in one
      * shared function so this handler and the HTTP UI indexing route cannot drift
      * apart — they had, and the divergence was the defect. */
+    char allowed_root_buf[CBM_SZ_4K];
     const char *allowed_root =
-        srv->allowed_root_policy_set ? srv->allowed_root : getenv("CBM_ALLOWED_ROOT");
+        mcp_effective_allowed_root(srv, allowed_root_buf, sizeof(allowed_root_buf));
     /* repo_path is legitimately absent when the caller names an already-known
      * project instead; the root is resolved downstream. Only a path supplied here
      * is classified here — the previous check had the same tolerance. */
@@ -22710,8 +22724,9 @@ static void maybe_auto_index(cbm_mcp_server_t *srv) {
      * branch and before bounded discovery, so a refused session root begins no
      * automatic observation or indexing. An exact sensitive-root grant remains
      * the shared policy's authenticated override. */
+    char allowed_root_buf[CBM_SZ_4K];
     const char *allowed_root =
-        srv->allowed_root_policy_set ? srv->allowed_root : getenv("CBM_ALLOWED_ROOT");
+        mcp_effective_allowed_root(srv, allowed_root_buf, sizeof(allowed_root_buf));
     char boundary_err[CBM_SZ_1K];
     if (!cbm_workspace_root_allowed(srv->session_root, cbm_workspace_home_dir(),
                                     cbm_workspace_cache_dir(), allowed_root, boundary_err,

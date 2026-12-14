@@ -1992,6 +1992,92 @@ TEST(ui_server_index_start_refuses_root_outside_allowed) {
     PASS();
 }
 
+static const char *g_th_safe_allowed_root = NULL;
+
+static bool th_safe_allowed_root_resolver(const char *name, const char **value_out) {
+    if (strcmp(name, "CBM_ALLOWED_ROOT") == 0) {
+        *value_out = g_th_safe_allowed_root;
+        return true;
+    }
+    return false;
+}
+
+/* #1165: /api/index must read CBM_ALLOWED_ROOT through cbm_safe_getenv (wide
+ * UTF-8 on Windows, resolver-aware everywhere), not narrow getenv(). Put a
+ * competing decoy root in the real process environment while the resolver
+ * supplies a non-ASCII allowed root so narrow getenv() fails both the positive
+ * and negative assertions. */
+TEST(ui_server_index_start_reads_allowed_root_via_safe_getenv) {
+    char *tmp = th_mktempdir("cbm_httpd_safe_env");
+    ASSERT_NOT_NULL(tmp);
+    char base[256];
+    int n = snprintf(base, sizeof(base), "%s", tmp);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(base));
+    cbm_normalize_path_sep(base);
+
+    char allowed_dir[512];
+    char in_root_repo[640];
+    char decoy_dir[512];
+    char out_of_root_repo[640];
+    char neutral_repo[640];
+    n = snprintf(allowed_dir, sizeof(allowed_dir),
+                 "%s/root_caf\xc3\xa9_\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(allowed_dir));
+    n = snprintf(in_root_repo, sizeof(in_root_repo), "%s/repo", allowed_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(in_root_repo));
+    n = snprintf(decoy_dir, sizeof(decoy_dir), "%s/decoy_other", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(decoy_dir));
+    n = snprintf(out_of_root_repo, sizeof(out_of_root_repo), "%s/repo", decoy_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(out_of_root_repo));
+    n = snprintf(neutral_repo, sizeof(neutral_repo), "%s/neutral/repo", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(neutral_repo));
+
+    ASSERT_EQ(th_mkdir_p(in_root_repo), 0);
+    ASSERT_EQ(th_mkdir_p(out_of_root_repo), 0);
+    ASSERT_EQ(th_mkdir_p(neutral_repo), 0);
+
+    char canonical_allowed[4096];
+    char canonical_decoy[4096];
+    char canonical_in_root[4096];
+    ASSERT_TRUE(cbm_canonical_path(allowed_dir, canonical_allowed, sizeof(canonical_allowed)));
+    ASSERT_TRUE(cbm_canonical_path(decoy_dir, canonical_decoy, sizeof(canonical_decoy)));
+    ASSERT_TRUE(cbm_canonical_path(in_root_repo, canonical_in_root, sizeof(canonical_in_root)));
+
+    th_allowed_root_saved_t saved;
+    th_allowed_root_set(&saved, canonical_decoy);
+
+    g_th_safe_allowed_root = canonical_allowed;
+    cbm_set_environment_resolver(th_safe_allowed_root_resolver);
+    th_ui_index_probe_t in_probe;
+    th_ui_index_probe(&in_probe, in_root_repo, "in-root-nonascii");
+    th_ui_index_probe_t out_probe;
+    th_ui_index_probe(&out_probe, out_of_root_repo, "out-of-root-decoy");
+
+    /* Empty CBM_ALLOWED_ROOT must preserve unrestricted semantics even for a
+     * root outside both the decoy and the previous allowed root. */
+    g_th_safe_allowed_root = "";
+    th_ui_index_probe_t empty_probe;
+    th_ui_index_probe(&empty_probe, neutral_repo, "empty-allowed-root");
+
+    cbm_set_environment_resolver(NULL);
+    g_th_safe_allowed_root = NULL;
+    th_allowed_root_restore(&saved);
+    th_cleanup(base);
+
+    ASSERT_EQ(in_probe.status, 202);
+    ASSERT_TRUE(in_probe.executor_called);
+    ASSERT_STR_EQ(in_probe.executor.root_path, canonical_in_root);
+
+    ASSERT_EQ(out_probe.status, 403);
+    ASSERT_NOT_NULL(strstr(out_probe.response, "outside the allowed root"));
+    ASSERT_EQ(atomic_load(&out_probe.executor.calls), 0);
+    ASSERT_STR_EQ(th_response_body(out_probe.index_status), "[]");
+
+    ASSERT_EQ(empty_probe.status, 202);
+    ASSERT_TRUE(empty_probe.executor_called);
+    PASS();
+}
+
 TEST(ui_server_index_start_stores_resolved_root) {
     char *tmp = th_mktempdir("cbm_httpd_index_root");
     ASSERT_NOT_NULL(tmp);
@@ -4139,6 +4225,7 @@ SUITE(httpd) {
     RUN_TEST(ui_log_post_refuses_bad_bodies);
     RUN_TEST(ui_log_rotates_at_configured_size);
     RUN_TEST(ui_server_index_start_refuses_root_outside_allowed);
+    RUN_TEST(ui_server_index_start_reads_allowed_root_via_safe_getenv);
     RUN_TEST(ui_server_index_start_stores_resolved_root);
     RUN_TEST(ui_server_index_start_long_root_not_truncated);
     RUN_TEST(ui_server_index_start_reply_escapes_path);
