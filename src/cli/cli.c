@@ -2361,7 +2361,14 @@ int cbm_install_skills(const char *skills_dir, bool force, bool dry_run) {
         if (!force) {
             struct stat st;
             if (stat(file_path, &st) == 0) {
-                continue;
+                /* Only an exact released copy of the main skill is ours to refresh. */
+                if (skills[i].content != skill_content ||
+                    cbm_text_owned_document_status(file_path, skill_content, NULL, 0U) == CLI_OK ||
+                    cbm_text_owned_document_status(file_path, skill_content,
+                                                   released_skill_contents,
+                                                   RELEASED_SKILL_CONTENT_COUNT) != CLI_OK) {
+                    continue;
+                }
             }
         }
 
@@ -13002,15 +13009,30 @@ int cbm_cmd_install(int argc, char **argv) {
                 return CLI_TRUE;
             }
 #endif
-            has_binary_validator =
+            bool fingerprint_verified =
                 cbm_daemon_build_fingerprint_file(prepared_candidate, binary_validator.fingerprint);
+            has_binary_validator = fingerprint_verified;
+            int candidate_version_rc = CLI_OK;
             if (has_binary_validator && !g_cli_activation_test_ops_set) {
                 const char *candidate_argv[] = {prepared_candidate, "--version", NULL};
-                has_binary_validator = cbm_exec_no_shell(candidate_argv) == CLI_OK;
+                candidate_version_rc = cbm_exec_no_shell(candidate_argv);
+                has_binary_validator = candidate_version_rc == CLI_OK;
             }
             if (!has_binary_validator) {
-                (void)fprintf(stderr, "error: prepared install candidate could not be "
-                                      "verified\n");
+                if (!fingerprint_verified) {
+                    (void)fprintf(stderr, "error: prepared install candidate could not be "
+                                          "verified while fingerprinting it\n");
+                } else if (candidate_version_rc == CBM_NOT_FOUND) {
+                    (void)fprintf(stderr, "error: prepared install candidate could not be "
+                                          "verified while running it: it could not run or was "
+                                          "killed\n");
+                } else {
+                    (void)fprintf(stderr,
+                                  "error: prepared install candidate could not be "
+                                  "verified while running it: --version exited with "
+                                  "status %d\n",
+                                  candidate_version_rc);
+                }
                 (void)cbm_unlink(prepared_candidate);
                 (void)cbm_rmdir(prepared_dir);
                 return CLI_TRUE;

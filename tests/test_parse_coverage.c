@@ -2109,6 +2109,61 @@ TEST(pascal_broken_source_still_flagged_issue2211) {
     PASS();
 }
 
+TEST(java_final_record_pattern_instanceof_issue1409) {
+    const char *src = "import java.util.Arrays;\n"
+                      "record Bazz(byte[] content) {\n"
+                      "  @Override public boolean equals(final Object o) {\n"
+                      "    if (!(o instanceof Bazz(final byte[] otherContent))) return false;\n"
+                      "    return Arrays.equals(content, otherContent);\n"
+                      "  }\n"
+                      "}\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_JAVA, "Bazz.java");
+    ASSERT_NOT_NULL(r);
+    bool partial = r->parse_incomplete;
+    bool method = has_def(r, "equals");
+    bool call = has_call_named(r, "equals");
+    cbm_free_result(r);
+    ASSERT_FALSE(partial);
+    ASSERT_TRUE(method);
+    ASSERT_TRUE(call);
+    PASS();
+}
+
+TEST(java_final_record_pattern_switch_issue1409) {
+    const char *src = "record Point(int x, int y) {}\n"
+                      "record Box(Point p) {\n"
+                      "  int sum(Object o) {\n"
+                      "    return switch (o) {\n"
+                      "      case Box(Point(\n"
+                      "          int x, final var y)) -> x + y;\n"
+                      "      default -> 0;\n"
+                      "    };\n"
+                      "  }\n"
+                      "}\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_JAVA, "Box.java");
+    ASSERT_NOT_NULL(r);
+    bool partial = r->parse_incomplete;
+    bool method = has_def(r, "sum");
+    cbm_free_result(r);
+    ASSERT_FALSE(partial);
+    ASSERT_TRUE(method);
+    PASS();
+}
+
+TEST(java_final_record_pattern_missing_binding_issue1409) {
+    const char *src = "record Bazz(byte[] content) {\n"
+                      "  boolean test(Object o) { return o instanceof Bazz(final byte[]); }\n"
+                      "}\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_JAVA, "Bazz.java");
+    ASSERT_NOT_NULL(r);
+    bool partial = r->parse_incomplete;
+    bool has_ranges = r->error_ranges != NULL;
+    cbm_free_result(r);
+    ASSERT_TRUE(partial);
+    ASSERT_TRUE(has_ranges);
+    PASS();
+}
+
 /* ── VB.NET: the vendored grammar parses real VB.NET (#1178, #1179) ────────
  * tools/tree-sitter-vbnet (tree-sitter-vbnet + CodeGraph's real-world patch)
  * is vendored ahead of VB.NET extraction: no CBMLanguage routes to it yet, so
@@ -2877,6 +2932,11 @@ SUITE(parse_coverage) {
     RUN_TEST(pascal_cyrillic_procedure_name_extracted_issue2211);
     RUN_TEST(pascal_ascii_control_still_clean_issue2211);
     RUN_TEST(pascal_broken_source_still_flagged_issue2211);
+
+    RUN_TEST(java_final_record_pattern_instanceof_issue1409);
+    RUN_TEST(java_final_record_pattern_switch_issue1409);
+    RUN_TEST(java_final_record_pattern_missing_binding_issue1409);
+
     RUN_TEST(vbnet_vendored_grammar_parses_real_vb_clean);
     RUN_TEST(vbnet_vendored_grammar_parses_repeated_target_assembly_block);
     RUN_TEST(vbnet_vendored_grammar_parses_generated_code_quirks);

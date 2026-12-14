@@ -15,6 +15,7 @@
 #include "pipeline/include_path.h"
 #include "pipeline/pass_lsp_cross.h"
 #include "discover/discover.h"
+#include "cbm.h"
 #include "helpers.h" /* cbm_fqn_module_source_lang */
 #include "foundation/arena.h"
 #include "foundation/compat.h"
@@ -3492,6 +3493,21 @@ static rust_use_kind_t rust_use_scope(const cbm_pipeline_ctx_t *ctx, const char 
     return rust_use_finish(u, from) ? RUST_USE_SCOPED : RUST_USE_NO_TARGET;
 }
 
+int cbm_pipeline_rust_project_import_names(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                           const CBMImportArray *imports, const char **out,
+                                           int cap) {
+    int n = 0;
+    for (int i = 0; imports && i < imports->count && n < cap; i++) {
+        const CBMImport *imp = &imports->items[i];
+        rust_use_t use;
+        if (imp->local_name && imp->module_path && strcmp(imp->local_name, "*") != 0 &&
+            rust_use_scope(ctx, source_rel, imp->module_path, &use) == RUST_USE_SCOPED) {
+            out[n++] = imp->local_name;
+        }
+    }
+    return n;
+}
+
 /* How well a definition in the module cand_mod fits the module path
  * want[0..want_len): leading segments in common, and segments it adds. */
 static void rust_module_fit(const char *cand_mod, const char *want, size_t want_len, int *common,
@@ -3521,15 +3537,17 @@ static void rust_module_fit(const char *cand_mod, const char *want, size_t want_
 typedef struct {
     const cbm_gbuf_node_t *node;
     int extra; /* module segments below the named module */
+    bool tied; /* another definition of the name fits with the same extra */
 } rust_pick_t;
 
 /* The definition named c->name inside the module subtree the path names above
  * it (the module itself or a submodule that re-exports through it): fewest
- * extra segments, then smallest QN. type_only: a segment before the last
- * names a module or a type, never a function. */
+ * extra segments, then smallest QN; `tied` reports a second definition at
+ * the same depth. type_only: a segment before the last names a module or a
+ * type, never a function. */
 static rust_pick_t rust_use_pick(const cbm_pipeline_ctx_t *ctx, const char *source_file_qn,
                                  const rust_use_t *u, const rust_cand_t *c, bool type_only) {
-    rust_pick_t best = {NULL, 0};
+    rust_pick_t best = {NULL, 0, false};
     const cbm_gbuf_node_t **hits = NULL;
     int n = 0;
     if (cbm_gbuf_find_by_name(ctx->gbuf, c->name, &hits, &n) != 0 || !hits) {
@@ -3538,7 +3556,13 @@ static rust_pick_t rust_use_pick(const cbm_pipeline_ctx_t *ctx, const char *sour
     for (int i = 0; i < n; i++) {
         const cbm_gbuf_node_t *cand = hits[i];
         char cand_mod[PKGMAP_PATH_BUF];
+        /* A `use` names an item of a module; a method is reached through its
+         * type and is never a candidate. Without this a method of the name
+         * in the module's own file beat the function: `Project::process`
+         * sorts before `process`, and a `Budget::unconstrained` in `mod.rs`
+         * sits one level above the submodule's `fn unconstrained`. */
         if (!cand || !cand->qualified_name || !import_targetable_label(cand->label) ||
+            strcmp(cand->label, "Method") == 0 ||
             (type_only && !cbm_label_is_type_like(cand->label)) ||
             cbm_node_props_generated(cand->properties_json) ||
             (source_file_qn && strcmp(cand->qualified_name, source_file_qn) == 0) ||
@@ -3548,10 +3572,16 @@ static rust_pick_t rust_use_pick(const cbm_pipeline_ctx_t *ctx, const char *sour
         int common = 0;
         int extra = 0;
         rust_module_fit(cand_mod, u->path, c->mod_len, &common, &extra);
-        if (common == c->nmod && (!best.node || extra < best.extra ||
-                                  (extra == best.extra &&
-                                   strcmp(cand->qualified_name, best.node->qualified_name) < 0))) {
-            best = (rust_pick_t){cand, extra};
+        if (common != c->nmod) {
+            continue;
+        }
+        if (!best.node || extra < best.extra) {
+            best = (rust_pick_t){cand, extra, false};
+        } else if (extra == best.extra) {
+            best.tied = true;
+            if (strcmp(cand->qualified_name, best.node->qualified_name) < 0) {
+                best.node = cand;
+            }
         }
     }
     return best;
@@ -3561,15 +3591,24 @@ static rust_pick_t rust_use_pick(const cbm_pipeline_ctx_t *ctx, const char *sour
  * its module, else the module the full path names (`use crate::a::b;`, a
  * glob), else the item re-exported from a submodule of its module, else the
  * type an associated item or enum variant belongs to. Nothing else: an item
- * the crate re-exports from another crate is no item of this crate. */
+ * the crate re-exports from another crate is no item of this crate.
+ *
+ * A submodule item is taken only when it is the one definition of the name at
+ * its depth. Which of two the module re-exports is written in its `pub use`
+ * lines, which this does not read: `sync::Semaphore` can be
+ * `sync/semaphore.rs`'s while the smallest QN names a private type of that
+ * name in `sync/batch_semaphore.rs`. Two candidates are no target. */
 static const cbm_gbuf_node_t *rust_use_resolve(const cbm_pipeline_ctx_t *ctx,
                                                const char *source_rel, const char *source_file_qn,
                                                const rust_use_t *u) {
-    rust_pick_t leaf = {NULL, 0};
+    rust_pick_t leaf = {NULL, 0, false};
     if (u->has_leaf) {
         leaf = rust_use_pick(ctx, source_file_qn, u, &u->cands[0], false);
         if (leaf.node && leaf.extra == 0) {
             return leaf.node;
+        }
+        if (leaf.tied) {
+            leaf.node = NULL;
         }
     }
     char work[PKGMAP_PATH_BUF];
@@ -4206,6 +4245,75 @@ bool cbm_pipeline_php_base_type(const cbm_gbuf_t *gbuf, const CBMDefinition *def
         }
     }
     return true;
+}
+
+/* Java graph QNs start with the source directory. A single-type import
+ * starts with the declared package and keeps every enclosing type (#1233). */
+static bool java_import_matches(const cbm_gbuf_t *gbuf, const char *project,
+                                const cbm_gbuf_node_t *type, CBMLanguage lang, const char *path) {
+    const cbm_gbuf_node_t *file = cbm_pipeline_file_node(gbuf, project, type->file_path);
+    if (!file || !file->properties_json) {
+        return false;
+    }
+    yyjson_doc *doc = yyjson_read(file->properties_json, strlen(file->properties_json), 0);
+    const char *pkg = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "package"));
+    size_t len = pkg ? strlen(pkg) : 0;
+    bool matches = false;
+    if (len && strncmp(path, pkg, len) == 0 && path[len] == '.') {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        const char *module = cbm_fqn_module_source_lang(&arena, project, type->file_path, lang);
+        const char *qn = module ? cbm_arena_sprintf(&arena, "%s%s", module, path + len) : NULL;
+        matches = qn && strcmp(qn, type->qualified_name) == 0;
+        cbm_arena_destroy(&arena);
+    }
+    yyjson_doc_free(doc);
+    return matches;
+}
+
+bool cbm_pipeline_java_imported_base(const cbm_gbuf_t *gbuf, const char *project,
+                                     const CBMImportArray *imports, const char *name,
+                                     const cbm_gbuf_node_t **out) {
+    *out = NULL;
+    const char *path = NULL;
+    for (int i = 0; imports && i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->local_name && imp->module_path && strcmp(imp->local_name, name) == 0) {
+            if (path && strcmp(path, imp->module_path) != 0) {
+                return true;
+            }
+            path = imp->module_path;
+        }
+    }
+    if (!path) {
+        return false;
+    }
+    const cbm_gbuf_node_t **hits = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_by_name(gbuf, name, &hits, &count) != 0) {
+        return true;
+    }
+    bool jvm_candidate = false;
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *type = hits[i];
+        if (!type || !type->file_path || !type->qualified_name ||
+            !cbm_label_is_type_like(type->label)) {
+            continue;
+        }
+        CBMLanguage lang = cbm_language_for_filename(path_leaf(type->file_path));
+        if (lang != CBM_LANG_JAVA && lang != CBM_LANG_KOTLIN) {
+            continue;
+        }
+        jvm_candidate = true;
+        if (java_import_matches(gbuf, project, type, lang, path)) {
+            if (*out) {
+                *out = NULL;
+                return true;
+            }
+            *out = type;
+        }
+    }
+    return jvm_candidate;
 }
 
 /* PHP binding evidence is per File. The first field is canonical so its
