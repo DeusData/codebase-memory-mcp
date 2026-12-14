@@ -5704,6 +5704,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     char *relationship = cbm_mcp_get_string_arg(args, "relationship");
     bool exclude_entry_points = cbm_mcp_get_bool_arg(args, "exclude_entry_points");
     bool include_connected = cbm_mcp_get_bool_arg(args, "include_connected");
+    bool prefer_definitions = cbm_mcp_get_bool_arg(args, "prefer_definitions");
     int min_degree = cbm_mcp_get_int_arg(args, "min_degree", CBM_NOT_FOUND);
     int max_degree = cbm_mcp_get_int_arg(args, "max_degree", CBM_NOT_FOUND);
 
@@ -5726,6 +5727,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         .relationship = relationship,
         .exclude_entry_points = exclude_entry_points,
         .include_connected = include_connected,
+        .prefer_definitions = prefer_definitions,
         .limit = limit,
         .offset = offset,
         .min_degree = min_degree,
@@ -9661,7 +9663,22 @@ const char *cbm_mcp_edge_strategy_class(const char *strategy) {
     if (strncmp(strategy, "lsp_", 4) == 0) {
         return "lsp";
     }
-    if (strncmp(strategy, "php_", 4) == 0 || strncmp(strategy, "perl_", 5) == 0) {
+    /* The C# engine's last resort (cs_lsp.c) takes any free function of that
+     * short name in the registry, scored by a shared module prefix: a name
+     * guess, not a rule of the language. */
+    if (strcmp(strategy, "cs_free_func_fallback") == 0) {
+        return "heuristic";
+    }
+    /* Engines that resolve by their own language's rules: PHP, Perl, Ruby, C#. */
+    if (strncmp(strategy, "php_", 4) == 0 || strncmp(strategy, "perl_", 5) == 0 ||
+        strncmp(strategy, "ruby_", 5) == 0 || strncmp(strategy, "cs_", 3) == 0) {
+        return "language_rule";
+    }
+    /* The PROVEN answers of the shared scope layer, bound by the language's
+     * scope rules. Both names are written by src/pipeline/site_bind.c; its
+     * possible answers (include_scope_may, import_scope_may) stay heuristic.
+     * A rename there fails tool_trace_path_scope_layer_answer_is_language_rule. */
+    if (strcmp(strategy, "include_scope") == 0 || strcmp(strategy, "import_scope") == 0) {
         return "language_rule";
     }
     /* Everything else is a name/shape heuristic: callee_suffix,
