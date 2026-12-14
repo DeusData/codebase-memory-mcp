@@ -23419,6 +23419,394 @@ TEST(testdetect_is_test_function) {
     PASS();
 }
 
+TEST(testdetect_jvm_is_test_path_issue1556) {
+    /* JVM test suffixes: Test, Tests, Spec, and [a-z]IT */
+    ASSERT_TRUE(cbm_is_test_path("OrderServiceTest.java"));
+    ASSERT_TRUE(cbm_is_test_path("OrderServiceTests.java"));
+    ASSERT_TRUE(cbm_is_test_path("OrderServiceSpec.java"));
+    ASSERT_TRUE(cbm_is_test_path("OrderServiceIT.java"));
+    ASSERT_TRUE(cbm_is_test_path("AgendarUseCaseTest.kt"));
+    ASSERT_TRUE(cbm_is_test_path("AgendarUseCaseTests.kt"));
+    ASSERT_TRUE(cbm_is_test_path("AgendarUseCaseSpec.kt"));
+    ASSERT_TRUE(cbm_is_test_path("JooqCompromissoRepositoryIT.kt"));
+    ASSERT_TRUE(cbm_is_test_path("src/test/kotlin/com/app/AgendarUseCaseTest.kt"));
+    ASSERT_TRUE(cbm_is_test_path("backend/src/test/kotlin/com/app/JooqCompromissoRepositoryIT.kt"));
+    ASSERT_TRUE(cbm_is_test_path("src/integrationTest/kotlin/com/app/SyncWorkerIT.kt"));
+    ASSERT_TRUE(cbm_is_test_path("pkg/FooTest.kt"));
+    ASSERT_TRUE(cbm_is_test_path("pkg/FooIT.kt"));
+
+    /* Bare filenames inside /test/ still match the directory rule */
+    ASSERT_TRUE(cbm_is_test_path("src/test/kotlin/com/app/Test.kt"));
+    ASSERT_TRUE(cbm_is_test_path("src/test/java/com/app/IT.java"));
+
+    /* All-caps production names ending in IT must NOT false-positive */
+    ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/AUDIT.kt"));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/COMMIT.java"));
+    ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/UNIT.kt"));
+    ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/EDIT.kt"));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/SPLIT.java"));
+
+    /* Bare empty-stem names outside test directories must NOT match */
+    ASSERT_FALSE(cbm_is_test_path("IT.kt"));
+    ASSERT_FALSE(cbm_is_test_path("IT.java"));
+    ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/IT.kt"));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/IT.java"));
+    ASSERT_FALSE(cbm_is_test_path("Test.kt"));
+    ASSERT_FALSE(cbm_is_test_path("Tests.kt"));
+    ASSERT_FALSE(cbm_is_test_path("Spec.kt"));
+    ASSERT_FALSE(cbm_is_test_path("Test.java"));
+    ASSERT_FALSE(cbm_is_test_path("Tests.java"));
+    ASSERT_FALSE(cbm_is_test_path("Spec.java"));
+    ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/Test.kt"));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/Spec.java"));
+
+    PASS();
+}
+
+static int jvm_tests_file_edge_count(cbm_store_t *s, const char *project, const char *src_path,
+                                     const char *tgt_path) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    if (cbm_store_find_edges_by_type(s, project, "TESTS_FILE", &edges, &edge_count) !=
+        CBM_STORE_OK) {
+        return -1;
+    }
+
+    int matches = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t source = {0};
+        cbm_node_t target = {0};
+        int src_ok = cbm_store_find_node_by_id(s, edges[i].source_id, &source) == CBM_STORE_OK;
+        int tgt_ok = cbm_store_find_node_by_id(s, edges[i].target_id, &target) == CBM_STORE_OK;
+        if (src_ok && tgt_ok && source.file_path && target.file_path &&
+            strcmp(source.file_path, src_path) == 0 &&
+            (!tgt_path || strcmp(target.file_path, tgt_path) == 0)) {
+            matches++;
+        }
+        cbm_node_free_fields(&source);
+        cbm_node_free_fields(&target);
+    }
+    if (edges) {
+        cbm_store_free_edges(edges, edge_count);
+    }
+    return matches;
+}
+
+static int jvm_file_node_exists(cbm_store_t *s, const char *project, const char *rel_path) {
+    char *qn = cbm_pipeline_fqn_compute(project, rel_path, "__file__");
+    if (!qn) {
+        return 0;
+    }
+    cbm_node_t node = {0};
+    int found = cbm_store_find_node_by_qn(s, project, qn, &node) == CBM_STORE_OK && node.label &&
+                strcmp(node.label, "File") == 0;
+    cbm_node_free_fields(&node);
+    free(qn);
+    return found;
+}
+
+static int jvm_tests_file_case(int fillers) {
+    char tmp[256];
+    int n = snprintf(tmp, sizeof(tmp), "/tmp/cbm_jvm_tests_file_XXXXXX");
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(tmp));
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+
+    char db_path[512];
+    int dn = snprintf(db_path, sizeof(db_path), "%s/jvm_tests_file.db", tmp);
+    if (dn <= 0 || (size_t)dn >= sizeof(db_path)) {
+        th_rmtree(tmp);
+        FAIL("db_path truncated");
+    }
+
+    /* Production JVM files + competing same-named decoys in other packages */
+    write_temp_file(tmp, "src/main/kotlin/com/app/AgendarUseCase.kt",
+                    "package com.app\nclass AgendarUseCase { fun execute(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/kotlin/com/other/AgendarUseCase.kt",
+                    "package com.other\nclass AgendarUseCase { fun execute(): Int = 2 }\n");
+    write_temp_file(tmp, "backend/src/main/kotlin/com/app/JooqCompromissoRepository.kt",
+                    "package com.app\nclass JooqCompromissoRepository { fun find(): Int = 1 }\n");
+    write_temp_file(tmp, "backend/src/main/kotlin/com/other/JooqCompromissoRepository.kt",
+                    "package com.other\nclass JooqCompromissoRepository { fun find(): Int = 2 }\n");
+    write_temp_file(
+        tmp, "src/main/java/com/app/OrderService.java",
+        "package com.app;\npublic class OrderService { public int run() { return 1; } }\n");
+    write_temp_file(
+        tmp, "src/main/java/com/other/OrderService.java",
+        "package com.other;\npublic class OrderService { public int run() { return 2; } }\n");
+    write_temp_file(tmp, "src/main/kotlin/com/app/OrderService.kt",
+                    "package com.app\nclass OrderService { fun run(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/kotlin/com/app/SyncWorker.kt",
+                    "package com.app\nclass SyncWorker { fun sync(): Int = 1 }\n");
+    write_temp_file(tmp, "backend/src/main/kotlin/com/app/BatchRunner.kt",
+                    "package com.app\nclass BatchRunner { fun run(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/DirectRoot.kt", "class DirectRoot { fun ok(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/DirectJob.kt", "class DirectJob { fun ok(): Int = 1 }\n");
+    write_temp_file(tmp, "RootSvc.kt", "class RootSvc { fun ok(): Int = 1 }\n");
+    write_temp_file(tmp, "pkg/Foo.kt", "package pkg\nclass Foo { fun bar(): Int = 1 }\n");
+
+    /* Decoy prod files for negative controls */
+    write_temp_file(tmp, "src/main/kotlin/com/app/AUD.kt",
+                    "package com.app\nclass AUD { fun code(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/kotlin/com/app/AUDIT.kt",
+                    "package com.app\nclass AUDIT { fun check(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/java/com/app/COMMIT.java",
+                    "package com.app;\npublic class COMMIT { public int ok() { return 1; } }\n");
+    write_temp_file(tmp, "my_src/main/kotlin/com/app/NonStandard.kt",
+                    "package com.app\nclass NonStandard { fun run(): Int = 1 }\n");
+
+    /* JVM test files (positive cases) */
+    write_temp_file(tmp, "src/test/kotlin/com/app/AgendarUseCaseTest.kt",
+                    "package com.app\nclass AgendarUseCaseTest { fun testExecute() {} }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/AgendarUseCaseTests.kt",
+                    "package com.app\nclass AgendarUseCaseTests { fun testExecute() {} }\n");
+    write_temp_file(tmp, "backend/src/test/kotlin/com/app/JooqCompromissoRepositoryIT.kt",
+                    "package com.app\nclass JooqCompromissoRepositoryIT { fun testFind() {} }\n");
+    write_temp_file(
+        tmp, "src/test/java/com/app/OrderServiceTest.java",
+        "package com.app;\npublic class OrderServiceTest { public void testRun() {} }\n");
+    write_temp_file(
+        tmp, "src/test/java/com/app/OrderServiceTests.java",
+        "package com.app;\npublic class OrderServiceTests { public void testRun() {} }\n");
+    write_temp_file(
+        tmp, "src/test/java/com/app/OrderServiceSpec.java",
+        "package com.app;\npublic class OrderServiceSpec { public void testRun() {} }\n");
+    write_temp_file(tmp, "src/test/java/com/app/OrderServiceIT.java",
+                    "package com.app;\npublic class OrderServiceIT { public void testRun() {} }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/OrderServiceSpec.kt",
+                    "package com.app\nclass OrderServiceSpec { fun testRun() {} }\n");
+    write_temp_file(tmp, "src/integrationTest/kotlin/com/app/SyncWorkerIT.kt",
+                    "package com.app\nclass SyncWorkerIT { fun testSync() {} }\n");
+    write_temp_file(tmp, "backend/src/integrationTest/kotlin/com/app/BatchRunnerIT.kt",
+                    "package com.app\nclass BatchRunnerIT { fun testRun() {} }\n");
+    write_temp_file(tmp, "src/test/DirectRootTest.kt",
+                    "class DirectRootTest { fun testOk() {} }\n");
+    write_temp_file(tmp, "src/integrationTest/DirectJobIT.kt",
+                    "class DirectJobIT { fun testOk() {} }\n");
+    write_temp_file(tmp, "RootSvcTest.kt", "class RootSvcTest { fun testOk() {} }\n");
+    write_temp_file(tmp, "pkg/FooTest.kt", "package pkg\nclass FooTest { fun testBar() {} }\n");
+
+    /* JVM test files (negative/control cases) */
+    write_temp_file(tmp, "src/test/kotlin/com/app/MissingTest.kt",
+                    "package com.app\nclass MissingTest { fun testNone() {} }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/Test.kt",
+                    "package com.app\nclass Test { fun testBare() {} }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/Tests.kt",
+                    "package com.app\nclass Tests { fun testBare() {} }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/Spec.kt",
+                    "package com.app\nclass Spec { fun testBare() {} }\n");
+    write_temp_file(tmp, "src/test/java/com/app/IT.java",
+                    "package com.app;\npublic class IT { public void testBare() {} }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/AUDIT.kt",
+                    "package com.app\nclass AUDIT { fun testAudit() {} }\n");
+    write_temp_file(tmp, "my_src/test/kotlin/com/app/NonStandardTest.kt",
+                    "package com.app\nclass NonStandardTest { fun testRun() {} }\n");
+
+    /* Existing Go/Python/TS TESTS_FILE regression controls */
+    write_temp_file(tmp, "web/calc.ts", "export function add(a: number): number { return a; }\n");
+    write_temp_file(tmp, "web/calc.test.ts",
+                    "import { add } from './calc';\ntest('add', () => add(1));\n");
+    write_temp_file(tmp, "go_pkg/math.go", "package go_pkg\nfunc Add(a int) int { return a }\n");
+    write_temp_file(tmp, "go_pkg/math_test.go", "package go_pkg\nfunc TestAdd() { Add(1) }\n");
+    write_temp_file(tmp, "py_pkg/util.py", "def helper():\n    return 1\n");
+    write_temp_file(tmp, "py_pkg/test_util.py",
+                    "from util import helper\ndef test_helper():\n    return helper()\n");
+
+    for (int i = 0; i < fillers; i++) {
+        char name[96];
+        char body[128];
+        int nn = snprintf(name, sizeof(name), "src/main/kotlin/com/filler/Filler%d.kt", i);
+        int nb = snprintf(body, sizeof(body),
+                          "package com.filler\nclass Filler%d { fun v(): Int = %d }\n", i, i);
+        if (nn <= 0 || (size_t)nn >= sizeof(name) || nb <= 0 || (size_t)nb >= sizeof(body)) {
+            th_rmtree(tmp);
+            FAIL("filler buffer truncated");
+        }
+        write_temp_file(tmp, name, body);
+    }
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    if (fillers > 0) {
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    const char *project = p ? cbm_pipeline_project_name(p) : NULL;
+
+    int kt_usecase_test = -1;
+    int kt_usecase_test_decoy = -1;
+    int kt_usecase_tests = -1;
+    int kt_repo_it = -1;
+    int kt_repo_it_decoy = -1;
+    int java_order_test = -1;
+    int java_order_test_decoy = -1;
+    int java_order_tests = -1;
+    int java_order_spec = -1;
+    int java_order_it = -1;
+    int kt_order_spec = -1;
+    int kt_sync_it = -1;
+    int kt_batch_it = -1;
+    int kt_direct_root = -1;
+    int kt_direct_job = -1;
+    int kt_repo_root = -1;
+    int kt_colocated = -1;
+    int orphan_edges = -1;
+    int bare_test_kt_edges = -1;
+    int bare_tests_kt_edges = -1;
+    int bare_spec_kt_edges = -1;
+    int bare_it_java_edges = -1;
+    int audit_in_test_edges = -1;
+    int audit_in_main_edges = -1;
+    int commit_in_main_edges = -1;
+    int nonstandard_dir_edges = -1;
+    int ts_edges = -1;
+    int go_edges = -1;
+    int py_edges = -1;
+    int decoy_exists = 0;
+    int aud_exists = 0;
+
+    if (s && project) {
+        decoy_exists =
+            jvm_file_node_exists(s, project, "src/main/kotlin/com/other/AgendarUseCase.kt") &&
+            jvm_file_node_exists(s, project, "src/main/java/com/other/OrderService.java");
+        aud_exists = jvm_file_node_exists(s, project, "src/main/kotlin/com/app/AUD.kt");
+
+        kt_usecase_test =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/AgendarUseCaseTest.kt",
+                                      "src/main/kotlin/com/app/AgendarUseCase.kt");
+        kt_usecase_test_decoy =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/AgendarUseCaseTest.kt",
+                                      "src/main/kotlin/com/other/AgendarUseCase.kt");
+        kt_usecase_tests =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/AgendarUseCaseTests.kt",
+                                      "src/main/kotlin/com/app/AgendarUseCase.kt");
+        kt_repo_it = jvm_tests_file_edge_count(
+            s, project, "backend/src/test/kotlin/com/app/JooqCompromissoRepositoryIT.kt",
+            "backend/src/main/kotlin/com/app/JooqCompromissoRepository.kt");
+        kt_repo_it_decoy = jvm_tests_file_edge_count(
+            s, project, "backend/src/test/kotlin/com/app/JooqCompromissoRepositoryIT.kt",
+            "backend/src/main/kotlin/com/other/JooqCompromissoRepository.kt");
+        java_order_test =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/OrderServiceTest.java",
+                                      "src/main/java/com/app/OrderService.java");
+        java_order_test_decoy =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/OrderServiceTest.java",
+                                      "src/main/java/com/other/OrderService.java");
+        java_order_tests =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/OrderServiceTests.java",
+                                      "src/main/java/com/app/OrderService.java");
+        java_order_spec =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/OrderServiceSpec.java",
+                                      "src/main/java/com/app/OrderService.java");
+        java_order_it =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/OrderServiceIT.java",
+                                      "src/main/java/com/app/OrderService.java");
+        kt_order_spec =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/OrderServiceSpec.kt",
+                                      "src/main/kotlin/com/app/OrderService.kt");
+        kt_sync_it = jvm_tests_file_edge_count(s, project,
+                                               "src/integrationTest/kotlin/com/app/SyncWorkerIT.kt",
+                                               "src/main/kotlin/com/app/SyncWorker.kt");
+        kt_batch_it = jvm_tests_file_edge_count(
+            s, project, "backend/src/integrationTest/kotlin/com/app/BatchRunnerIT.kt",
+            "backend/src/main/kotlin/com/app/BatchRunner.kt");
+        kt_direct_root = jvm_tests_file_edge_count(s, project, "src/test/DirectRootTest.kt",
+                                                   "src/main/DirectRoot.kt");
+        kt_direct_job = jvm_tests_file_edge_count(s, project, "src/integrationTest/DirectJobIT.kt",
+                                                  "src/main/DirectJob.kt");
+        kt_repo_root = jvm_tests_file_edge_count(s, project, "RootSvcTest.kt", "RootSvc.kt");
+        kt_colocated = jvm_tests_file_edge_count(s, project, "pkg/FooTest.kt", "pkg/Foo.kt");
+
+        orphan_edges =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/MissingTest.kt", NULL);
+        bare_test_kt_edges =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/Test.kt", NULL);
+        bare_tests_kt_edges =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/Tests.kt", NULL);
+        bare_spec_kt_edges =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/Spec.kt", NULL);
+        bare_it_java_edges =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/IT.java", NULL);
+        audit_in_test_edges =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/AUDIT.kt", NULL);
+        audit_in_main_edges =
+            jvm_tests_file_edge_count(s, project, "src/main/kotlin/com/app/AUDIT.kt", NULL);
+        commit_in_main_edges =
+            jvm_tests_file_edge_count(s, project, "src/main/java/com/app/COMMIT.java", NULL);
+        nonstandard_dir_edges = jvm_tests_file_edge_count(
+            s, project, "my_src/test/kotlin/com/app/NonStandardTest.kt", NULL);
+
+        ts_edges = jvm_tests_file_edge_count(s, project, "web/calc.test.ts", "web/calc.ts");
+        go_edges = jvm_tests_file_edge_count(s, project, "go_pkg/math_test.go", "go_pkg/math.go");
+        py_edges = jvm_tests_file_edge_count(s, project, "py_pkg/test_util.py", "py_pkg/util.py");
+
+        cbm_store_close(s);
+    }
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(decoy_exists, 1);
+    ASSERT_EQ(aud_exists, 1);
+
+    /* Positive JVM TESTS_FILE edges */
+    ASSERT_EQ(kt_usecase_test, 1);
+    ASSERT_EQ(kt_usecase_test_decoy, 0);
+    ASSERT_EQ(kt_usecase_tests, 1);
+    ASSERT_EQ(kt_repo_it, 1);
+    ASSERT_EQ(kt_repo_it_decoy, 0);
+    ASSERT_EQ(java_order_test, 1);
+    ASSERT_EQ(java_order_test_decoy, 0);
+    ASSERT_EQ(java_order_tests, 1);
+    ASSERT_EQ(java_order_spec, 1);
+    ASSERT_EQ(java_order_it, 1);
+    ASSERT_EQ(kt_order_spec, 1);
+    ASSERT_EQ(kt_sync_it, 1);
+    ASSERT_EQ(kt_batch_it, 1);
+    ASSERT_EQ(kt_direct_root, 1);
+    ASSERT_EQ(kt_direct_job, 1);
+    ASSERT_EQ(kt_repo_root, 1);
+    ASSERT_EQ(kt_colocated, 1);
+
+    /* Negative / control cases */
+    ASSERT_EQ(orphan_edges, 0);
+    ASSERT_EQ(bare_test_kt_edges, 0);
+    ASSERT_EQ(bare_tests_kt_edges, 0);
+    ASSERT_EQ(bare_spec_kt_edges, 0);
+    ASSERT_EQ(bare_it_java_edges, 0);
+    ASSERT_EQ(audit_in_test_edges, 0);
+    ASSERT_EQ(audit_in_main_edges, 0);
+    ASSERT_EQ(commit_in_main_edges, 0);
+    ASSERT_EQ(nonstandard_dir_edges, 0);
+
+    /* Existing Go/Python/TS TESTS_FILE edges stay intact */
+    ASSERT_EQ(ts_edges, 1);
+    ASSERT_EQ(go_edges, 1);
+    ASSERT_EQ(py_edges, 1);
+
+    PASS();
+}
+
+TEST(pipeline_jvm_tests_file_edges_sequential_issue1556) {
+    return jvm_tests_file_case(0);
+}
+
+TEST(pipeline_jvm_tests_file_edges_parallel_issue1556) {
+    return jvm_tests_file_case(55);
+}
+
 /* ── Implements pass tests (graph buffer based) ────────────────── */
 
 TEST(implements_creates_override) {
@@ -41987,6 +42375,9 @@ SUITE(pipeline_b) {
     /* Test detection */
     RUN_TEST(testdetect_is_test_file);
     RUN_TEST(testdetect_is_test_function);
+    RUN_TEST(testdetect_jvm_is_test_path_issue1556);
+    RUN_TEST(pipeline_jvm_tests_file_edges_sequential_issue1556);
+    RUN_TEST(pipeline_jvm_tests_file_edges_parallel_issue1556);
     /* Implements pass (graph buffer based) */
     RUN_TEST(implements_creates_override);
     RUN_TEST(implements_no_match);

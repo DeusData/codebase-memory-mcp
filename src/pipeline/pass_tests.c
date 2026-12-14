@@ -30,6 +30,7 @@ enum {
 #include "graph_buffer/graph_buffer.h"
 #include "discover/discover.h"
 #include "foundation/log.h"
+#include "foundation/mem_core.h"
 #include "helpers.h" /* cbm_is_test_file */
 
 #include <stdio.h>
@@ -64,6 +65,59 @@ static bool str_ends_with(const char *s, size_t slen, const char *suffix) {
     return slen >= sflen && strcmp(s + slen - sflen, suffix) == 0;
 }
 
+static bool is_ascii_lower(char c) {
+    return c >= 'a' && c <= 'z';
+}
+
+/* Match a JVM (.kt / .java) test filename and extract its non-empty stem and
+ * extension. Accepts <Stem>Tests, <Stem>Test, <Stem>Spec, and <Stem>[a-z]IT
+ * so bare stems (Test.kt, IT.java) and all-caps names (AUDIT.kt, COMMIT.java)
+ * never match. Output pointers are optional. */
+static bool jvm_match_test_filename(const char *base, size_t base_len, size_t *out_stem_len,
+                                    const char **out_ext, size_t *out_ext_len) {
+    const char *ext = NULL;
+    size_t ext_len = 0;
+    if (str_ends_with(base, base_len, ".kt")) {
+        ext = ".kt";
+        ext_len = SLEN(".kt");
+    } else if (str_ends_with(base, base_len, ".java")) {
+        ext = ".java";
+        ext_len = SLEN(".java");
+    } else {
+        return false;
+    }
+
+    size_t noext_len = base_len - ext_len;
+    size_t stem_len = 0;
+    if (noext_len > SLEN("Tests") &&
+        memcmp(base + noext_len - SLEN("Tests"), "Tests", SLEN("Tests")) == 0) {
+        stem_len = noext_len - SLEN("Tests");
+    } else if (noext_len > SLEN("Test") &&
+               memcmp(base + noext_len - SLEN("Test"), "Test", SLEN("Test")) == 0) {
+        stem_len = noext_len - SLEN("Test");
+    } else if (noext_len > SLEN("Spec") &&
+               memcmp(base + noext_len - SLEN("Spec"), "Spec", SLEN("Spec")) == 0) {
+        stem_len = noext_len - SLEN("Spec");
+    } else if (noext_len > SLEN("IT") &&
+               memcmp(base + noext_len - SLEN("IT"), "IT", SLEN("IT")) == 0 &&
+               is_ascii_lower(base[noext_len - SLEN("IT") - SKIP_ONE])) {
+        stem_len = noext_len - SLEN("IT");
+    } else {
+        return false;
+    }
+
+    if (out_stem_len) {
+        *out_stem_len = stem_len;
+    }
+    if (out_ext) {
+        *out_ext = ext;
+    }
+    if (out_ext_len) {
+        *out_ext_len = ext_len;
+    }
+    return true;
+}
+
 /* Check if a file path looks like a test file (language-agnostic). */
 bool cbm_is_test_path(const char *path) {
     if (!path) {
@@ -72,6 +126,7 @@ bool cbm_is_test_path(const char *path) {
     const char *base = strrchr(path, '/');
     base = base ? base + SKIP_ONE : path;
     size_t len = strlen(path);
+    size_t base_len = len - (size_t)(base - path);
 
     /* Prefix-based: Python test_*.py */
     if (strncmp(base, "test_", SLEN("test_")) == 0) {
@@ -91,8 +146,8 @@ bool cbm_is_test_path(const char *path) {
         return true;
     }
 
-    /* Name ends with "Test" or "Spec" before extension (Java, Kotlin, C#, PHP, Scala) */
-    if (str_ends_with(path, len, "Test.java") || str_ends_with(path, len, "Test.kt") ||
+    /* Name ends with "Test", "Tests", "Spec", or "[a-z]IT" before extension */
+    if (jvm_match_test_filename(base, base_len, NULL, NULL, NULL) ||
         str_ends_with(path, len, "Test.cs") || str_ends_with(path, len, "Test.php") ||
         str_ends_with(path, len, "Spec.scala")) {
         return true;
@@ -176,6 +231,73 @@ static char *build_path(const char *test_path, size_t dir_len, const char *name,
     return result;
 }
 
+/* Find the rightmost occurrence of seg ("src/test/" or "src/integrationTest/")
+ * within path[0..dir_end) anchored at index 0 or immediately after '/'. */
+static const char *find_source_set_dir(const char *path, size_t dir_end, const char *seg,
+                                       size_t seg_len) {
+    if (dir_end < seg_len) {
+        return NULL;
+    }
+    const char *match = NULL;
+    for (size_t i = 0; i <= dir_end - seg_len; i++) {
+        if ((i == 0 || path[i - SKIP_ONE] == '/') && memcmp(path + i, seg, seg_len) == 0) {
+            match = path + i;
+        }
+    }
+    return match;
+}
+
+/* Derive production path for Kotlin/Java test files, mirroring standard
+ * Maven/Gradle source sets (src/test/ or src/integrationTest/ -> src/main/)
+ * and falling back to the same directory when no test source set is present. */
+static char *jvm_test_to_prod_path(const char *test_path, size_t dir_len, const char *base) {
+    size_t stem_len = 0;
+    const char *ext = NULL;
+    size_t ext_len = 0;
+    if (!jvm_match_test_filename(base, strlen(base), &stem_len, &ext, &ext_len)) {
+        return NULL;
+    }
+
+    size_t dir_end = (size_t)(base - test_path);
+    const char *match = find_source_set_dir(test_path, dir_end, "src/test/", SLEN("src/test/"));
+    size_t match_len = SLEN("src/test/");
+    const char *it_match = find_source_set_dir(test_path, dir_end, "src/integrationTest/",
+                                               SLEN("src/integrationTest/"));
+    if (it_match && (!match || it_match > match)) {
+        match = it_match;
+        match_len = SLEN("src/integrationTest/");
+    }
+
+    if (!match) {
+        return build_path(test_path, dir_len, base, stem_len, ext, ext_len);
+    }
+
+    size_t prefix_len = (size_t)(match - test_path);
+    size_t main_len = SLEN("src/main/");
+    size_t rest_offset = prefix_len + match_len;
+    size_t rest_len = dir_end - rest_offset;
+    /* prefix + "src/main/" + rest always ends with '/'; drop that final '/' for build_path(). */
+    size_t mirrored_total = prefix_len + main_len + rest_len;
+    size_t mirrored_dir_len = mirrored_total - SKIP_ONE;
+
+    char *mirrored_dir = cbm_alloc(CBM_MEM_CLASS_OTHER, mirrored_total);
+    if (!mirrored_dir) {
+        return NULL;
+    }
+    if (prefix_len > 0) {
+        memcpy(mirrored_dir, test_path, prefix_len);
+    }
+    memcpy(mirrored_dir + prefix_len, "src/main/", main_len);
+    if (rest_len > 0) {
+        memcpy(mirrored_dir + prefix_len + main_len, test_path + rest_offset, rest_len);
+    }
+    mirrored_dir[mirrored_dir_len] = '\0';
+
+    char *result = build_path(mirrored_dir, mirrored_dir_len, base, stem_len, ext, ext_len);
+    cbm_free(CBM_MEM_CLASS_OTHER, mirrored_dir);
+    return result;
+}
+
 /* Try to derive the production file path from a test file path.
  * Returns heap-allocated string or NULL. Caller must free(). */
 static char *test_to_prod_path(const char *test_path) {
@@ -212,7 +334,8 @@ static char *test_to_prod_path(const char *test_path) {
         }
     }
 
-    return NULL;
+    /* JVM (Kotlin/Java): FooTest.kt, FooTests.java, FooSpec.kt, FooIT.kt */
+    return jvm_test_to_prod_path(test_path, dir_len, base);
 }
 
 /* #1548: a def declared inside a Python test function (a closure, a local
