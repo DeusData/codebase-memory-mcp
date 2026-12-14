@@ -233,6 +233,8 @@ jobs:
 
       - name: Install ccache (macOS)
         if: matrix.os == 'macos-15'
+        timeout-minutes: 10
+        continue-on-error: true  # ccache only speeds the build up; see _test.yml
         run: command -v ccache >/dev/null 2>&1 || brew install ccache
 
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2

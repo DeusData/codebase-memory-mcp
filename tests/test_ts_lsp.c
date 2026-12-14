@@ -221,6 +221,67 @@ TEST(tslsp_param_simple) {
     PASS();
 }
 
+/* An imported name is the import: a module-local definition of that name is a member or a
+ * nested function, which a module cannot declare at its top level beside the import. */
+TEST(tslsp_scope_import_beats_same_named_member) {
+    CBMFileResult *r = extract_ts(
+        "import { mergeOptions } from './lib';\n"
+        "function useIt(a: object) { return mergeOptions(a, {}); }\n"
+        "export const api = { mergeOptions: (a: object, b: object) => mergeOptions(a, b) };\n");
+    ASSERT_NOT_NULL(r);
+    if (find_resolved(r, "useIt", "main.mergeOptions") >= 0)
+        (void)require_resolved(r, "useIt", "no-such-callee-shows-the-list");
+    ASSERT_LT(find_resolved(r, "useIt", "main.mergeOptions"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A function declared inside a function is a definition of its own: its calls are
+ * attributed to it, and it still sees the outer scope. */
+TEST(tslsp_scope_nested_function_owns_calls) {
+    CBMFileResult *r =
+        extract_ts("class Opts { parentNode(n: string): string { return n; } }\n"
+                   "function outer(o: Opts) {\n"
+                   "  const arrowInner = (n: string) => { return o.parentNode(n); };\n"
+                   "  function fnInner(n: string) { o.parentNode(n); }\n"
+                   "  return [arrowInner, fnInner];\n"
+                   "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "main.arrowInner", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.fnInner", "Opts.parentNode"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An object literal's method or arrow-valued member is a definition of its own too,
+ * inside a function and at the top level. */
+TEST(tslsp_scope_object_literal_methods_own_calls) {
+    CBMFileResult *r =
+        extract_ts("class Opts { parentNode(n: string): string { return n; } }\n"
+                   "function makeBoundary(o: Opts) {\n"
+                   "  const b = { resolveIt() { o.parentNode('r'); } };\n"
+                   "  const p = { runIt: () => o.parentNode('p') };\n"
+                   "  return [b, p];\n"
+                   "}\n"
+                   "export const Impl = { processIt(o: Opts) { o.parentNode('t'); } };\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "main.resolveIt", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.runIt", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.processIt", "Opts.parentNode"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Return-type inference must not memoize the receiver as unknown. */
+TEST(tslsp_param_receiver_in_unannotated_return) {
+    CBMFileResult *r = extract_ts("class Opts { parentNode(n: string): string { return n; } }\n"
+                                  "function viaReturn(o: Opts) { return o.parentNode('x'); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "viaReturn", "Opts.parentNode"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(tslsp_param_multi) {
     CBMFileResult *r = extract_ts("class Logger { info(msg: string): void {} }\n"
                                   "class Config { get(key: string): string { return ''; } }\n"
@@ -2278,6 +2339,44 @@ TEST(tslsp_crossfile_method_dispatch) {
                          imp_names, imp_qns, 1, NULL, &out);
 
     ASSERT_GTE(find_resolved_arr(&out, "go", "ping"), 0);
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+/* A receiver typed by an imported generic (`r: Repo<string>`): the generic's own name
+ * resolves through the imports like its arguments, and its methods are found by receiver,
+ * since a type registered from another file carries no method list. */
+TEST(tslsp_crossfile_imported_generic_method) {
+    const char *source = "import { Repo } from './repo';\n"
+                         "function go(r: Repo<string>) { r.find(); }\n";
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.go",
+         .short_name = "go",
+         .label = "Function",
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.repo.Repo",
+         .short_name = "Repo",
+         .label = "Class",
+         .def_module_qn = "test.repo"},
+        {.qualified_name = "test.repo.Repo.find",
+         .short_name = "find",
+         .label = "Method",
+         .def_module_qn = "test.repo",
+         .receiver_type = "test.repo.Repo"},
+    };
+    const char *imp_names[] = {"Repo"};
+    const char *imp_qns[] = {"test.repo"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+
+    cbm_run_ts_lsp_cross(&arena, source, (int)strlen(source), "test.main",
+                         /*js_mode=*/false, /*jsx_mode=*/false, /*dts_mode=*/false, defs, 3,
+                         imp_names, imp_qns, 1, NULL, &out);
+
+    ASSERT_GTE(find_resolved_arr(&out, "test.main.go", "test.repo.Repo.find"), 0);
 
     cbm_arena_destroy(&arena);
     PASS();
@@ -5244,6 +5343,28 @@ TEST(tslsp_tsx_ordinary_same_leaf_calls_join_by_exact_site) {
     PASS();
 }
 
+/* A name destructured from a typed receiver keeps the member method's identity:
+ * shorthand (`{ insert }`), renamed (`{ remove: del }`) and nested in a typed
+ * parameter (`{ o: { insert } }: Internals`). */
+TEST(tslsp_scope_destructured_member_calls_method) {
+    CBMFileResult *r = extract_ts("class Ops { insert(x: number) {} remove(x: number) {} }\n"
+                                  "class Internals { o: Ops; }\n"
+                                  "function run(ops: Ops) {\n"
+                                  "    const { insert, remove: del } = ops;\n"
+                                  "    insert(1);\n"
+                                  "    del(2);\n"
+                                  "}\n"
+                                  "function walk({ o: { insert } }: Internals) {\n"
+                                  "    insert(3);\n"
+                                  "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "run", "Ops.insert"), 0);
+    ASSERT_GTE(require_resolved(r, "run", "Ops.remove"), 0);
+    ASSERT_GTE(require_resolved(r, "walk", "Ops.insert"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── Suite registration ────────────────────────────────────────────────────── */
 
 SUITE(ts_lsp) {
@@ -5256,6 +5377,10 @@ SUITE(ts_lsp) {
 
     /* Category 1: param type inference */
     RUN_TEST(tslsp_param_simple);
+    RUN_TEST(tslsp_scope_import_beats_same_named_member);
+    RUN_TEST(tslsp_scope_nested_function_owns_calls);
+    RUN_TEST(tslsp_scope_object_literal_methods_own_calls);
+    RUN_TEST(tslsp_param_receiver_in_unannotated_return);
     RUN_TEST(tslsp_param_multi);
     RUN_TEST(tslsp_param_arrow);
     RUN_TEST(tslsp_param_optional);
@@ -5509,6 +5634,7 @@ SUITE(ts_lsp) {
 
     /* Cross-file resolution */
     RUN_TEST(tslsp_crossfile_method_dispatch);
+    RUN_TEST(tslsp_crossfile_imported_generic_method);
     RUN_TEST(tslsp_crossfile_new_expression_receiver_issue1354);
     RUN_TEST(tslsp_crossfile_same_name_file_receiver_issue1354);
     RUN_TEST(tslsp_param_property_this_dispatch_issue514);
@@ -5734,4 +5860,5 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_js_ordinary_same_leaf_calls_join_by_exact_site);
     RUN_TEST(tslsp_ts_ordinary_same_leaf_calls_join_by_exact_site);
     RUN_TEST(tslsp_tsx_ordinary_same_leaf_calls_join_by_exact_site);
+    RUN_TEST(tslsp_scope_destructured_member_calls_method);
 }
