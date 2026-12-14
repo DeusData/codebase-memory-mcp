@@ -26004,6 +26004,218 @@ TEST(index_bg_paths_route_through_supervisor_issue832) {
 #endif
 }
 
+/* #1118: cbm_mcp_index_run_supervised_path() must enforce should_wrap() directly. */
+enum {
+    IDX1118_OK = 0,
+    IDX1118_SPAWNED = 91,
+    IDX1118_NON_NULL = 92,
+    IDX1118_DB_CREATED = 93,
+    IDX1118_POLICY_ERROR = 94,
+    IDX1118_NO_SPAWN = 95,
+    IDX1118_BAD_RESP = 96,
+    IDX1118_NOT_INDEXED = 97,
+    IDX1118_SETUP_FAIL = 98,
+    IDX1118_SIGNALLED = 99,
+};
+
+typedef int (*idx1118_check_fn)(const char *repo_dir, const char *db_path, const char *arg);
+
+static int idx1118_expect_gated_null(const char *repo_dir, const char *db_path) {
+    int before = cbm_index_supervisor_spawn_count();
+    char *resp = cbm_mcp_index_run_supervised_path(repo_dir);
+    int after = cbm_index_supervisor_spawn_count();
+    bool non_null = resp != NULL;
+    free(resp);
+    if (after != before) {
+        return IDX1118_SPAWNED;
+    }
+    return non_null ? IDX1118_NON_NULL
+                    : (cbm_file_exists(db_path) ? IDX1118_DB_CREATED : IDX1118_OK);
+}
+
+static int idx1118_check_unmarked(const char *repo_dir, const char *db_path, const char *sv_val) {
+    const char *saved = getenv("CBM_INDEX_SUPERVISOR");
+    char *saved_copy = saved ? cbm_strdup(saved) : NULL;
+    (void)(sv_val ? cbm_setenv("CBM_INDEX_SUPERVISOR", sv_val, 1)
+                  : cbm_unsetenv("CBM_INDEX_SUPERVISOR"));
+    int code = idx1118_expect_gated_null(repo_dir, db_path);
+    (void)(saved_copy ? cbm_setenv("CBM_INDEX_SUPERVISOR", saved_copy, 1)
+                      : cbm_unsetenv("CBM_INDEX_SUPERVISOR"));
+    free(saved_copy);
+    return code;
+}
+
+#ifndef _WIN32
+static bool idx1118_saw_policy_error = false;
+static void idx1118_policy_sink(const char *line) {
+    if (line && strstr(line, "index.policy")) {
+        idx1118_saw_policy_error = true;
+    }
+}
+
+static int idx1118_check_active_worker(const char *repo_dir, const char *db_path, const char *arg) {
+    (void)arg;
+    cbm_index_supervisor_mark_host();
+    cbm_index_set_worker_role(true, NULL);
+    (void)cbm_unsetenv("CBM_INDEX_SUPERVISOR");
+    idx1118_saw_policy_error = false;
+    cbm_log_set_level(CBM_LOG_ERROR);
+    cbm_log_set_sink_ex(idx1118_policy_sink, CBM_LOG_SINK_REPLACE);
+    int code = idx1118_expect_gated_null(repo_dir, db_path);
+    cbm_log_set_sink(NULL);
+    return (code == IDX1118_OK && idx1118_saw_policy_error) ? IDX1118_POLICY_ERROR : code;
+}
+
+static int idx1118_check_marked_error(const char *repo_dir, const char *db_path,
+                                      const char *expected_outcome) {
+    bool disable_env = strstr(expected_outcome, "spawn_failed") != NULL;
+    cbm_index_supervisor_mark_host();
+    (void)cbm_setenv("CBM_INDEX_MAX_RESTARTS", "0", 1);
+    (void)cbm_setenv("CBM_INDEX_WORKER_TIMEOUT_S", "30", 1);
+    (void)(disable_env ? cbm_setenv("CBM_INDEX_SUPERVISOR", "0", 1)
+                       : cbm_unsetenv("CBM_INDEX_SUPERVISOR"));
+    (void)(disable_env ? cbm_unsetenv("CBM_TEST_EXIT_ON")
+                       : cbm_setenv("CBM_TEST_EXIT_ON", "idx1118_", 1));
+    int before = cbm_index_supervisor_spawn_count();
+    char *resp = cbm_mcp_index_run_supervised_path(repo_dir);
+    int after = cbm_index_supervisor_spawn_count();
+    (void)cbm_unsetenv("CBM_TEST_EXIT_ON");
+    bool ok = resp && response_contains_json_fragment(resp, "\"status\":\"error\"") &&
+              !response_contains_json_fragment(resp, "\"status\":\"indexed\"") &&
+              response_contains_json_fragment(resp, expected_outcome);
+    free(resp);
+    if (after <= before) {
+        return IDX1118_NO_SPAWN;
+    }
+    return !ok ? IDX1118_BAD_RESP : (cbm_file_exists(db_path) ? IDX1118_DB_CREATED : IDX1118_OK);
+}
+
+static int idx1118_check_marked_success(const char *repo_dir, const char *db_path,
+                                        const char *arg) {
+    (void)arg;
+    cbm_index_supervisor_mark_host();
+    (void)cbm_unsetenv("CBM_INDEX_SUPERVISOR");
+    (void)cbm_unsetenv("CBM_TEST_EXIT_ON");
+    (void)cbm_setenv("CBM_INDEX_MAX_RESTARTS", "1", 1);
+    (void)cbm_setenv("CBM_INDEX_WORKER_TIMEOUT_S", "30", 1);
+    int c_null = idx1118_expect_gated_null(NULL, db_path);
+    int c_empty = idx1118_expect_gated_null("", db_path);
+    if (c_null != IDX1118_OK || c_empty != IDX1118_OK) {
+        return c_null != IDX1118_OK ? c_null : c_empty;
+    }
+    int before = cbm_index_supervisor_spawn_count();
+    char *resp = cbm_mcp_index_run_supervised_path(repo_dir);
+    int after = cbm_index_supervisor_spawn_count();
+    bool indexed = resp && response_contains_json_fragment(resp, "\"status\":\"indexed\"");
+    free(resp);
+    if (after <= before || !indexed) {
+        return after <= before ? IDX1118_NO_SPAWN : IDX1118_BAD_RESP;
+    }
+    char *project = cbm_project_name_from_path(repo_dir);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    char query[CBM_SZ_512];
+    int qn = project ? snprintf(query, sizeof(query),
+                                "{\"project\":\"%s\",\"name_pattern\":\"idx1118_fn\","
+                                "\"label\":\"Function\"}",
+                                project)
+                     : -1;
+    int code = IDX1118_SETUP_FAIL;
+    if (srv && project && qn > 0 && (size_t)qn < sizeof(query)) {
+        char *sr = cbm_mcp_handle_tool(srv, "search_graph", query);
+        code = (sr && strstr(sr, "idx1118_fn")) ? IDX1118_OK : IDX1118_NOT_INDEXED;
+        free(sr);
+    }
+    if (srv) {
+        cbm_mcp_server_free(srv);
+    }
+    free(project);
+    return code;
+}
+#endif /* !_WIN32 */
+
+static int idx1118_run_case(idx1118_check_fn check_fn, const char *arg) {
+    char repo_dir[CBM_SZ_1K];
+    char cache_dir[CBM_SZ_1K];
+    int rn = snprintf(repo_dir, sizeof(repo_dir), "%s/cbm-idx1118-repo-XXXXXX", cbm_tmpdir());
+    int cn = snprintf(cache_dir, sizeof(cache_dir), "%s/cbm-idx1118-cache-XXXXXX", cbm_tmpdir());
+    if (rn <= 0 || (size_t)rn >= sizeof(repo_dir) || cn <= 0 || (size_t)cn >= sizeof(cache_dir) ||
+        !cbm_mkdtemp(repo_dir)) {
+        return IDX1118_SETUP_FAIL;
+    }
+    if (!cbm_mkdtemp(cache_dir)) {
+        (void)th_rmtree(repo_dir);
+        return IDX1118_SETUP_FAIL;
+    }
+    char src_path[CBM_SZ_4K];
+    int sn = snprintf(src_path, sizeof(src_path), "%s/idx1118_mod.py", repo_dir);
+    FILE *fp = (sn > 0 && (size_t)sn < sizeof(src_path)) ? cbm_fopen(src_path, "wb") : NULL;
+    bool wrote = fp && fputs("def idx1118_fn():\n    return 'ok'\n", fp) >= 0;
+    if (fp && fclose(fp) != 0) {
+        wrote = false;
+    }
+    char *project = wrote ? cbm_project_name_from_path(repo_dir) : NULL;
+    char db_path[CBM_SZ_4K];
+    int dn = project ? snprintf(db_path, sizeof(db_path), "%s/%s.db", cache_dir, project) : -1;
+    int code = IDX1118_SETUP_FAIL;
+    if (wrote && project && dn > 0 && (size_t)dn < sizeof(db_path)) {
+        const char *saved_cache = getenv("CBM_CACHE_DIR");
+        char *saved_cache_copy = saved_cache ? cbm_strdup(saved_cache) : NULL;
+        (void)cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+#ifdef _WIN32
+        code = check_fn(repo_dir, db_path, arg);
+#else
+        (void)fflush(NULL);
+        pid_t pid = fork();
+        if (pid == 0) {
+            alarm(60);
+            _exit(check_fn(repo_dir, db_path, arg));
+        }
+        int status = 0;
+        if (pid > 0 && waitpid(pid, &status, 0) == pid) {
+            code = WIFEXITED(status) ? WEXITSTATUS(status) : IDX1118_SIGNALLED;
+        }
+#endif
+        restore_cache_dir(saved_cache_copy);
+        free(saved_cache_copy);
+    }
+    free(project);
+    (void)th_rmtree(cache_dir);
+    (void)th_rmtree(repo_dir);
+    return code;
+}
+
+TEST(index_supervised_path_unmarked_host_returns_null_issue1118) {
+    ASSERT_EQ(idx1118_run_case(idx1118_check_unmarked, NULL), IDX1118_OK);
+    PASS();
+}
+
+TEST(index_supervised_path_unmarked_host_disabled_returns_null_issue1118) {
+    ASSERT_EQ(idx1118_run_case(idx1118_check_unmarked, "0"), IDX1118_OK);
+    PASS();
+}
+
+TEST(index_supervised_path_active_worker_returns_null_issue1118) {
+#ifdef _WIN32
+    SKIP_PLATFORM("supervisor-host guard needs fork isolation (POSIX-only)");
+#else
+    ASSERT_EQ(idx1118_run_case(idx1118_check_active_worker, NULL), IDX1118_OK);
+    PASS();
+#endif
+}
+
+TEST(index_supervised_path_marked_host_contract_issue1118) {
+#ifdef _WIN32
+    SKIP_PLATFORM("supervisor-host guard needs fork isolation (POSIX-only)");
+#else
+    ASSERT_EQ(idx1118_run_case(idx1118_check_marked_error, "\"outcome\":\"spawn_failed\""),
+              IDX1118_OK);
+    ASSERT_EQ(idx1118_run_case(idx1118_check_marked_error, "\"outcome\":\"exit_nonzero\""),
+              IDX1118_OK);
+    ASSERT_EQ(idx1118_run_case(idx1118_check_marked_success, NULL), IDX1118_OK);
+    PASS();
+#endif
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  Parallel-only crash recovery (ms-typescript cascade fix)
  * ══════════════════════════════════════════════════════════════════ */
@@ -29838,6 +30050,10 @@ SUITE(mcp_supervisor) {
     RUN_TEST(index_worker_limit_never_reported_after_its_own_publication);
     RUN_TEST(index_worker_resource_response_reports_preservation_for_the_request);
     RUN_TEST(index_bg_paths_route_through_supervisor_issue832);
+    RUN_TEST(index_supervised_path_unmarked_host_returns_null_issue1118);
+    RUN_TEST(index_supervised_path_unmarked_host_disabled_returns_null_issue1118);
+    RUN_TEST(index_supervised_path_active_worker_returns_null_issue1118);
+    RUN_TEST(index_supervised_path_marked_host_contract_issue1118);
     RUN_TEST(index_second_inprocess_run_survives_issue773);
     RUN_TEST(index_recovery_parallel_quarantines_crasher);
     RUN_TEST(index_recovery_quarantines_exit_nonzero);
