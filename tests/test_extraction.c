@@ -3559,6 +3559,44 @@ TEST(bash_function) {
     PASS();
 }
 
+/* A heredoc ends only at a line that IS its delimiter. The bash scanner
+ * compared just the first delimiter-length characters of each line, so a
+ * content line that merely began with the delimiter (`PYPI = ...` inside a
+ * `<<'PY'` heredoc) ended the heredoc there and the rest of the body was
+ * parsed as bash: tests/test_release_plan_contract.sh became parse_unusable,
+ * which refused the test-impact artifact's graph of every main commit. */
+TEST(bash_heredoc_line_starting_with_delimiter_is_content) {
+    CBMFileResult *r = extract("#!/usr/bin/env bash\n"
+                               "python3 - <<'PY'\n"
+                               "import sys\n"
+                               "PYPI = [\"0.12.0\", \"0.12.1\"]\n"
+                               "print(PYPI)\n"
+                               "PY\n"
+                               "\n"
+                               "cat <<-EOF\n"
+                               "\tEOFX is content, not the end\n"
+                               "\tEOF\n"
+                               "\n"
+                               "after_heredoc() {\n"
+                               "  echo ok\n"
+                               "}\n",
+                               CBM_LANG_BASH, "t", "contract.sh");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_FALSE(r->parse_unusable);
+    ASSERT(has_def(r, "Function", "after_heredoc"));
+    cbm_free_result(r);
+
+    /* The delimiter as the file's last line, without a newline, still ends it. */
+    r = extract("cat <<EOF\nEOFish line\nEOF", CBM_LANG_BASH, "t", "tail.sh");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Perl --- */
 TEST(perl_function) {
     CBMFileResult *r = extract("sub greet {\n    my ($name) = @_;\n    return \"Hello "
@@ -19739,6 +19777,7 @@ SUITE(extraction) {
     RUN_TEST(body_tokens_type_identifier);
     RUN_TEST(lua_function);
     RUN_TEST(bash_function);
+    RUN_TEST(bash_heredoc_line_starting_with_delimiter_is_content);
     RUN_TEST(perl_function);
     RUN_TEST(r_function);
 
