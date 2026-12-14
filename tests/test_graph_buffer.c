@@ -1563,6 +1563,426 @@ TEST(gbuf_worker_buffer_keeps_no_by_id_array) {
     PASS();
 }
 
+/* Helper: build a fixture graph with cross-file edges, shared names, multiple
+ * labels, multi-symbol IMPORTS, self-loops, and variant spans. */
+typedef struct {
+    int64_t f0_file, f0_init, f0_helper, f0_only;
+    int64_t f1_file, f1_init, f1_cls;
+    int64_t f2_file, f2_init, f2_helper;
+    int64_t f3_file, f3_init, f3_method;
+    int64_t f4_file, f4_init, f4_cls;
+    int64_t f5_file, f5_helper;
+} gbuf_batch_fixture_t;
+
+static void build_batch_delete_fixture(cbm_gbuf_t *gb, gbuf_batch_fixture_t *fx) {
+    fx->f0_file = cbm_gbuf_upsert_node(gb, "File", "f0.go", "p.f0.__file__", "f0.go", 0, 0, "{}");
+    fx->f0_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f0.init", "f0.go", 1, 5, "{}");
+    fx->f0_helper =
+        cbm_gbuf_upsert_node(gb, "Function", "Helper", "p.f0.Helper", "f0.go", 6, 12, "{}");
+    fx->f0_only = cbm_gbuf_upsert_node(gb, "Function", "OnlyDeleted", "p.f0.OnlyDeleted", "f0.go",
+                                       13, 18, "{}");
+
+    fx->f1_file = cbm_gbuf_upsert_node(gb, "File", "f1.go", "p.f1.__file__", "f1.go", 0, 0, "{}");
+    fx->f1_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f1.init", "f1.go", 1, 5, "{}");
+    fx->f1_cls = cbm_gbuf_upsert_node(gb, "Class", "Widget", "p.f1.Widget", "f1.go", 6, 20, "{}");
+    /* Variant span collision whose surviving winner lives in f1.go (deleted). */
+    cbm_gbuf_upsert_node(gb, "Function", "dup_del", "p.dup_del", "f1.go", 21, 25, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "dup_del", "p.dup_del", "f2.go", 21, 25, "{}");
+
+    fx->f2_file = cbm_gbuf_upsert_node(gb, "File", "f2.go", "p.f2.__file__", "f2.go", 0, 0, "{}");
+    fx->f2_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f2.init", "f2.go", 1, 5, "{}");
+    fx->f2_helper =
+        cbm_gbuf_upsert_node(gb, "Function", "Helper", "p.f2.Helper", "f2.go", 6, 12, "{}");
+
+    fx->f3_file = cbm_gbuf_upsert_node(gb, "File", "f3.go", "p.f3.__file__", "f3.go", 0, 0, "{}");
+    fx->f3_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f3.init", "f3.go", 1, 5, "{}");
+    fx->f3_method = cbm_gbuf_upsert_node(gb, "Method", "Run", "p.f3.Svc.Run", "f3.go", 6, 15, "{}");
+    /* Surviving variant span collision across f3.go and f4.go. */
+    cbm_gbuf_upsert_node(gb, "Function", "dup_keep", "p.dup_keep", "f3.go", 20, 24, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "dup_keep", "p.dup_keep", "f4.go", 20, 24, "{}");
+
+    fx->f4_file = cbm_gbuf_upsert_node(gb, "File", "f4.go", "p.f4.__file__", "f4.go", 0, 0, "{}");
+    fx->f4_init = cbm_gbuf_upsert_node(gb, "Function", "init", "p.f4.init", "f4.go", 1, 5, "{}");
+    fx->f4_cls = cbm_gbuf_upsert_node(gb, "Class", "Service", "p.f4.Service", "f4.go", 6, 20, "{}");
+
+    fx->f5_file = cbm_gbuf_upsert_node(gb, "File", "f5.go", "p.f5.__file__", "f5.go", 0, 0, "{}");
+    fx->f5_helper =
+        cbm_gbuf_upsert_node(gb, "Function", "Helper", "p.f5.Helper", "f5.go", 1, 8, "{}");
+
+    /* Intra-deleted and deleted-to-deleted edges */
+    cbm_gbuf_insert_edge(gb, fx->f0_init, fx->f0_helper, "CALLS", "{}");
+    cbm_gbuf_insert_edge(gb, fx->f0_init, fx->f1_init, "CALLS", "{}");
+    /* Self-loops on deleted and surviving nodes */
+    cbm_gbuf_insert_edge(gb, fx->f2_helper, fx->f2_helper, "CALLS", "{}");
+    cbm_gbuf_insert_edge(gb, fx->f5_helper, fx->f5_helper, "CALLS", "{}");
+    /* Deleted -> surviving (tests surviving target bucket compaction) */
+    cbm_gbuf_insert_edge(gb, fx->f1_init, fx->f3_init, "CALLS", "{}");
+    cbm_gbuf_insert_edge(gb, fx->f1_init, fx->f3_init, "USAGE", "{}");
+    /* Surviving -> deleted AND surviving -> surviving from same source (tests source bucket
+     * compaction) */
+    cbm_gbuf_insert_edge(gb, fx->f3_init, fx->f2_init, "CALLS", "{}");
+    cbm_gbuf_insert_edge(gb, fx->f3_init, fx->f4_init, "CALLS", "{}");
+    cbm_gbuf_insert_edge(gb, fx->f5_helper, fx->f3_init, "CALLS", "{}");
+    /* Multi-symbol IMPORTS edges: surviving->surviving and surviving->deleted */
+    cbm_gbuf_insert_edge(gb, fx->f3_file, fx->f4_file, "IMPORTS", "{\"local_name\":\"A\"}");
+    cbm_gbuf_insert_edge(gb, fx->f3_file, fx->f4_file, "IMPORTS", "{\"local_name\":\"B\"}");
+    cbm_gbuf_insert_edge(gb, fx->f4_file, fx->f2_file, "IMPORTS", "{\"local_name\":\"X\"}");
+    cbm_gbuf_insert_edge(gb, fx->f4_file, fx->f2_file, "IMPORTS", "{\"local_name\":\"Y\"}");
+}
+
+/* Batch deletion must leave the exact same nodes, edges, primary indexes,
+ * secondary indexes, dedup map, and dump output as per-file deletion. */
+TEST(gbuf_delete_by_files_matches_single_delete_parity) {
+    cbm_gbuf_t *single_gb = cbm_gbuf_new("proj", "/tmp/repo");
+    cbm_gbuf_t *batch_gb = cbm_gbuf_new("proj", "/tmp/repo");
+    ASSERT_NOT_NULL(single_gb);
+    ASSERT_NOT_NULL(batch_gb);
+
+    gbuf_batch_fixture_t sf = {0};
+    gbuf_batch_fixture_t bf = {0};
+    build_batch_delete_fixture(single_gb, &sf);
+    build_batch_delete_fixture(batch_gb, &bf);
+
+    const char *to_delete[] = {"f0.go", "f1.go", "f2.go"};
+    int single_del = 0;
+    for (int i = 0; i < 3; i++) {
+        int rc = cbm_gbuf_delete_by_file(single_gb, to_delete[i]);
+        ASSERT_GT(rc, 0);
+        single_del += rc;
+    }
+    int batch_del = cbm_gbuf_delete_by_files(batch_gb, to_delete, 3);
+
+    ASSERT_EQ(batch_del, single_del);
+    ASSERT_EQ(batch_del, 11);
+    ASSERT_EQ(cbm_gbuf_node_count(batch_gb), cbm_gbuf_node_count(single_gb));
+    ASSERT_EQ(cbm_gbuf_node_count(batch_gb), 9);
+    ASSERT_EQ(cbm_gbuf_edge_count(batch_gb), cbm_gbuf_edge_count(single_gb));
+    ASSERT_EQ(cbm_gbuf_edge_count(batch_gb), 5);
+
+    /* Primary QN & ID indexes: deleted nodes gone, surviving nodes intact. */
+    const char *gone_qns[] = {"p.f0.__file__", "p.f0.init", "p.f0.Helper", "p.f0.OnlyDeleted",
+                              "p.f1.__file__", "p.f1.init", "p.f1.Widget", "p.dup_del",
+                              "p.f2.__file__", "p.f2.init", "p.f2.Helper"};
+    for (size_t i = 0; i < sizeof(gone_qns) / sizeof(gone_qns[0]); i++) {
+        ASSERT_NULL(cbm_gbuf_find_by_qn(single_gb, gone_qns[i]));
+        ASSERT_NULL(cbm_gbuf_find_by_qn(batch_gb, gone_qns[i]));
+    }
+    ASSERT_NULL(cbm_gbuf_find_by_id(batch_gb, bf.f0_init));
+    ASSERT_NULL(cbm_gbuf_find_by_id(batch_gb, bf.f1_cls));
+    ASSERT_NULL(cbm_gbuf_find_by_id(batch_gb, bf.f2_helper));
+
+    const char *kept_qns[] = {"p.f3.__file__", "p.f3.init",     "p.f3.Svc.Run",
+                              "p.dup_keep",    "p.f4.__file__", "p.f4.init",
+                              "p.f4.Service",  "p.f5.__file__", "p.f5.Helper"};
+    for (size_t i = 0; i < sizeof(kept_qns) / sizeof(kept_qns[0]); i++) {
+        const cbm_gbuf_node_t *sn = cbm_gbuf_find_by_qn(single_gb, kept_qns[i]);
+        const cbm_gbuf_node_t *bn = cbm_gbuf_find_by_qn(batch_gb, kept_qns[i]);
+        ASSERT_NOT_NULL(sn);
+        ASSERT_NOT_NULL(bn);
+        ASSERT_EQ(bn->id, sn->id);
+        ASSERT_STR_EQ(bn->file_path, sn->file_path);
+        ASSERT_EQ(cbm_gbuf_find_by_id(batch_gb, bn->id), bn);
+    }
+
+    /* Secondary node indexes (by label and by name) match exactly. */
+    const char *labels[] = {"File", "Function", "Class", "Method"};
+    const int want_labels[] = {3, 4, 1, 1};
+    for (int i = 0; i < 4; i++) {
+        const cbm_gbuf_node_t **sn = NULL;
+        const cbm_gbuf_node_t **bn = NULL;
+        int sc = -1;
+        int bc = -1;
+        ASSERT_EQ(cbm_gbuf_find_by_label(single_gb, labels[i], &sn, &sc), 0);
+        ASSERT_EQ(cbm_gbuf_find_by_label(batch_gb, labels[i], &bn, &bc), 0);
+        ASSERT_EQ(sc, want_labels[i]);
+        ASSERT_EQ(bc, sc);
+    }
+
+    const char *names[] = {"init", "Helper", "OnlyDeleted", "Run"};
+    const int want_names[] = {2, 1, 0, 1};
+    for (int i = 0; i < 4; i++) {
+        const cbm_gbuf_node_t **sn = NULL;
+        const cbm_gbuf_node_t **bn = NULL;
+        int sc = -1;
+        int bc = -1;
+        ASSERT_EQ(cbm_gbuf_find_by_name(single_gb, names[i], &sn, &sc), 0);
+        ASSERT_EQ(cbm_gbuf_find_by_name(batch_gb, names[i], &bn, &bc), 0);
+        ASSERT_EQ(sc, want_names[i]);
+        ASSERT_EQ(bc, sc);
+    }
+
+    /* Edge type counts match exactly. */
+    ASSERT_EQ(cbm_gbuf_edge_count_by_type(batch_gb, "CALLS"), 3);
+    ASSERT_EQ(cbm_gbuf_edge_count_by_type(single_gb, "CALLS"), 3);
+    ASSERT_EQ(cbm_gbuf_edge_count_by_type(batch_gb, "IMPORTS"), 2);
+    ASSERT_EQ(cbm_gbuf_edge_count_by_type(single_gb, "IMPORTS"), 2);
+    ASSERT_EQ(cbm_gbuf_edge_count_by_type(batch_gb, "USAGE"), 0);
+    ASSERT_EQ(cbm_gbuf_edge_count_by_type(single_gb, "USAGE"), 0);
+
+    /* Edge source/target secondary indexes: deleted endpoints have 0 edges;
+     * surviving endpoints keep ONLY edges to surviving peers. */
+    const cbm_gbuf_edge_t **edges = NULL;
+    int ecount = -1;
+    ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(batch_gb, bf.f0_init, "CALLS", &edges, &ecount),
+              0);
+    ASSERT_EQ(ecount, 0);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_target_type(batch_gb, bf.f2_init, "CALLS", &edges, &ecount),
+              0);
+    ASSERT_EQ(ecount, 0);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(batch_gb, bf.f3_init, "CALLS", &edges, &ecount),
+              0);
+    ASSERT_EQ(ecount, 1);
+    ASSERT_EQ(edges[0]->target_id, bf.f4_init);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_target_type(batch_gb, bf.f3_init, "CALLS", &edges, &ecount),
+              0);
+    ASSERT_EQ(ecount, 1);
+    ASSERT_EQ(edges[0]->source_id, bf.f5_helper);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_target_type(batch_gb, bf.f3_init, "USAGE", &edges, &ecount),
+              0);
+    ASSERT_EQ(ecount, 0);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(batch_gb, bf.f4_file, "IMPORTS", &edges, &ecount),
+              0);
+    ASSERT_EQ(ecount, 0);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(batch_gb, bf.f3_file, "IMPORTS", &edges, &ecount),
+              0);
+    ASSERT_EQ(ecount, 2);
+
+    /* Re-inserting a previously deleted QN works cleanly and does not resurrect
+     * the old tombstoned node on store flush. */
+    int64_t fresh_id =
+        cbm_gbuf_upsert_node(batch_gb, "Function", "init", "p.f0.init", "f0.go", 10, 20, "{}");
+    ASSERT_GT(fresh_id, 0);
+    ASSERT_NEQ(fresh_id, bf.f0_init);
+    int64_t fresh_edge = cbm_gbuf_insert_edge(batch_gb, bf.f3_init, fresh_id, "CALLS", "{}");
+    ASSERT_GT(fresh_edge, 0);
+    ASSERT_EQ(cbm_gbuf_node_count(batch_gb), 10);
+    ASSERT_EQ(cbm_gbuf_edge_count(batch_gb), 6);
+
+    /* Also confirm edge_by_key dedup entry for (f3_init, f2_init, CALLS) was
+     * removed so re-inserting that tuple mints a new edge instead of hitting a
+     * stale pointer. */
+    int64_t reinserted_e = cbm_gbuf_insert_edge(batch_gb, bf.f3_init, bf.f2_init, "CALLS", "{}");
+    ASSERT_GT(reinserted_e, 0);
+    ASSERT_EQ(cbm_gbuf_edge_count(batch_gb), 7);
+
+    /* Flush both buffers to verify dump liveness matches. */
+    cbm_store_t *s_single = cbm_store_open_memory();
+    cbm_store_t *s_batch = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s_single);
+    ASSERT_NOT_NULL(s_batch);
+    ASSERT_EQ(cbm_gbuf_flush_to_store(single_gb, s_single), 0);
+    ASSERT_EQ(cbm_gbuf_flush_to_store(batch_gb, s_batch), 0);
+    ASSERT_EQ(cbm_store_count_nodes(s_single, "proj"), 9);
+    ASSERT_EQ(cbm_store_count_edges(s_single, "proj"), 5);
+    /* batch_gb has +1 fresh node, +1 valid edge (the orphan edge to deleted
+     * f2_init is dropped by flush). */
+    ASSERT_EQ(cbm_store_count_nodes(s_batch, "proj"), 10);
+    ASSERT_EQ(cbm_store_count_edges(s_batch, "proj"), 6);
+
+    cbm_store_close(s_single);
+    cbm_store_close(s_batch);
+    cbm_gbuf_free(single_gb);
+    cbm_gbuf_free(batch_gb);
+    PASS();
+}
+
+TEST(gbuf_delete_by_files_edge_cases) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/repo");
+    ASSERT_NOT_NULL(gb);
+
+    int64_t a1 = cbm_gbuf_upsert_node(gb, "Function", "fa", "p.fa", "a.go", 1, 5, "{}");
+    int64_t b1 = cbm_gbuf_upsert_node(gb, "Function", "fb", "p.fb", "b.go", 1, 5, "{}");
+    int64_t c1 = cbm_gbuf_upsert_node(gb, "Function", "fc", "p.fc", "c.go", 1, 5, "{}");
+    cbm_gbuf_insert_edge(gb, a1, b1, "CALLS", "{}");
+    cbm_gbuf_insert_edge(gb, b1, c1, "CALLS", "{}");
+
+    /* Invalid inputs return -1 (CBM_NOT_FOUND). */
+    const char *one[] = {"a.go"};
+    ASSERT_EQ(cbm_gbuf_delete_by_files(NULL, one, 1), -1);
+    ASSERT_EQ(cbm_gbuf_delete_by_files(gb, one, -1), -1);
+    ASSERT_EQ(cbm_gbuf_delete_by_files(gb, NULL, 2), -1);
+    ASSERT_EQ(cbm_gbuf_delete_by_file(NULL, "a.go"), -1);
+    ASSERT_EQ(cbm_gbuf_delete_by_file(gb, NULL), -1);
+
+    /* Zero count and all-NULL arrays are no-ops and scan zero nodes/edges. */
+    uint64_t ns0 = atomic_load_explicit(&g_gbuf_delete_node_scans, memory_order_relaxed);
+    uint64_t es0 = atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed);
+    const char *all_null[] = {NULL, NULL};
+    ASSERT_EQ(cbm_gbuf_delete_by_files(gb, NULL, 0), 0);
+    ASSERT_EQ(cbm_gbuf_delete_by_files(gb, one, 0), 0);
+    ASSERT_EQ(cbm_gbuf_delete_by_files(gb, all_null, 1), 0);
+    ASSERT_EQ(cbm_gbuf_delete_by_files(gb, all_null, 2), 0);
+    ASSERT_EQ(atomic_load_explicit(&g_gbuf_delete_node_scans, memory_order_relaxed) - ns0, 0);
+    ASSERT_EQ(atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed) - es0, 0);
+    ASSERT_EQ(cbm_gbuf_node_count(gb), 3);
+    ASSERT_EQ(cbm_gbuf_edge_count(gb), 2);
+
+    /* Non-existent paths only: scans nodes once, deletes 0, skips edge cascade. */
+    es0 = atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed);
+    const char *missing[] = {"nope1.go", "nope2.go"};
+    ASSERT_EQ(cbm_gbuf_delete_by_files(gb, missing, 2), 0);
+    ASSERT_EQ(atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed) - es0, 0);
+    ASSERT_EQ(cbm_gbuf_node_count(gb), 3);
+
+    /* Mix of NULL, duplicates, non-existent, and matching path. */
+    const char *mixed[] = {NULL, "a.go", "missing.go", "a.go", NULL};
+    ASSERT_EQ(cbm_gbuf_delete_by_files(gb, mixed, 5), 1);
+    ASSERT_EQ(cbm_gbuf_node_count(gb), 2);
+    ASSERT_EQ(cbm_gbuf_edge_count(gb), 1);
+    ASSERT_NULL(cbm_gbuf_find_by_qn(gb, "p.fa"));
+    ASSERT_NOT_NULL(cbm_gbuf_find_by_qn(gb, "p.fb"));
+
+    /* Idempotent second call deletes 0 and skips edge cascade. */
+    es0 = atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed);
+    ASSERT_EQ(cbm_gbuf_delete_by_files(gb, mixed, 5), 0);
+    ASSERT_EQ(atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed) - es0, 0);
+
+    /* Deleting all remaining files empties buffer and secondary indexes. */
+    const char *rest[] = {"b.go", "c.go"};
+    ASSERT_EQ(cbm_gbuf_delete_by_files(gb, rest, 2), 2);
+    ASSERT_EQ(cbm_gbuf_node_count(gb), 0);
+    ASSERT_EQ(cbm_gbuf_edge_count(gb), 0);
+    const cbm_gbuf_node_t **nodes = NULL;
+    int ncount = -1;
+    ASSERT_EQ(cbm_gbuf_find_by_label(gb, "Function", &nodes, &ncount), 0);
+    ASSERT_EQ(ncount, 0);
+    ASSERT_EQ(cbm_gbuf_edge_count_by_type(gb, "CALLS"), 0);
+    cbm_gbuf_free(gb);
+
+    /* Worker buffer (no secondary indexes, no by_id array) still batch-deletes cleanly. */
+    _Atomic int64_t ids;
+    atomic_init(&ids, 100);
+    cbm_gbuf_t *w = cbm_gbuf_new_worker("proj", "/tmp/repo", &ids);
+    ASSERT_NOT_NULL(w);
+    int64_t wa = cbm_gbuf_upsert_node(w, "Function", "wa", "p.wa", "wa.go", 1, 5, "{}");
+    int64_t wb = cbm_gbuf_upsert_node(w, "Function", "wb", "p.wb", "wb.go", 1, 5, "{}");
+    int64_t wc = cbm_gbuf_upsert_node(w, "Function", "wc", "p.wc", "wc.go", 1, 5, "{}");
+    cbm_gbuf_insert_edge(w, wa, wb, "CALLS", "{}");
+    cbm_gbuf_insert_edge(w, wb, wc, "CALLS", "{}");
+    const char *wdel[] = {"wa.go", "wb.go"};
+    ASSERT_EQ(cbm_gbuf_delete_by_files(w, wdel, 2), 2);
+    ASSERT_EQ(cbm_gbuf_node_count(w), 1);
+    ASSERT_EQ(cbm_gbuf_edge_count(w), 0);
+    ASSERT_NULL(cbm_gbuf_find_by_qn(w, "p.wa"));
+    ASSERT_NULL(cbm_gbuf_find_by_qn(w, "p.wb"));
+    ASSERT_NOT_NULL(cbm_gbuf_find_by_qn(w, "p.wc"));
+    cbm_gbuf_free(w);
+    PASS();
+}
+
+/* Deterministic complexity guard (#1172): deleting K=20 files from N=200 nodes
+ * and E=400 edges must scan exactly N nodes and E edges (1 pass), NOT K*N. */
+TEST(gbuf_delete_by_files_single_pass_scan_work) {
+    enum { N_FILES = 40, NODES_PER_FILE = 5, K_DEL = 20, N_NODES = N_FILES * NODES_PER_FILE };
+    cbm_gbuf_t *gb_loop = cbm_gbuf_new("proj", "/tmp/repo");
+    cbm_gbuf_t *gb_batch = cbm_gbuf_new("proj", "/tmp/repo");
+    ASSERT_NOT_NULL(gb_loop);
+    ASSERT_NOT_NULL(gb_batch);
+
+    int64_t loop_ids[N_NODES];
+    int64_t batch_ids[N_NODES];
+    char fp[32];
+    char name[32];
+    char qn[64];
+    int idx = 0;
+    for (int f = 0; f < N_FILES; f++) {
+        snprintf(fp, sizeof(fp), "src/f%02d.go", f);
+        for (int j = 0; j < NODES_PER_FILE; j++) {
+            snprintf(name, sizeof(name), "fn_%d", j);
+            snprintf(qn, sizeof(qn), "proj.f%02d.fn_%d", f, j);
+            loop_ids[idx] =
+                cbm_gbuf_upsert_node(gb_loop, "Function", name, qn, fp, j + 1, j + 2, "{}");
+            batch_ids[idx] =
+                cbm_gbuf_upsert_node(gb_batch, "Function", name, qn, fp, j + 1, j + 2, "{}");
+            idx++;
+        }
+    }
+    for (int i = 0; i < N_NODES; i++) {
+        int tgt1 = (i + 1) % N_NODES;
+        int tgt2 = (i + 7) % N_NODES;
+        cbm_gbuf_insert_edge(gb_loop, loop_ids[i], loop_ids[tgt1], "CALLS", "{}");
+        cbm_gbuf_insert_edge(gb_loop, loop_ids[i], loop_ids[tgt2], "USAGE", "{}");
+        cbm_gbuf_insert_edge(gb_batch, batch_ids[i], batch_ids[tgt1], "CALLS", "{}");
+        cbm_gbuf_insert_edge(gb_batch, batch_ids[i], batch_ids[tgt2], "USAGE", "{}");
+    }
+    int total_edges = cbm_gbuf_edge_count(gb_batch);
+    ASSERT_EQ(total_edges, N_NODES * 2);
+
+    char del_storage[K_DEL][32];
+    const char *del_paths[K_DEL];
+    for (int i = 0; i < K_DEL; i++) {
+        snprintf(del_storage[i], sizeof(del_storage[i]), "src/f%02d.go", i * 2);
+        del_paths[i] = del_storage[i];
+    }
+
+    uint64_t ns0 = atomic_load_explicit(&g_gbuf_delete_node_scans, memory_order_relaxed);
+    uint64_t es0 = atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed);
+    int loop_deleted = 0;
+    for (int i = 0; i < K_DEL; i++) {
+        loop_deleted += cbm_gbuf_delete_by_file(gb_loop, del_paths[i]);
+    }
+    uint64_t loop_node_scans =
+        atomic_load_explicit(&g_gbuf_delete_node_scans, memory_order_relaxed) - ns0;
+    uint64_t loop_edge_scans =
+        atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed) - es0;
+
+    ns0 = atomic_load_explicit(&g_gbuf_delete_node_scans, memory_order_relaxed);
+    es0 = atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed);
+    int batch_deleted = cbm_gbuf_delete_by_files(gb_batch, del_paths, K_DEL);
+    uint64_t batch_node_scans =
+        atomic_load_explicit(&g_gbuf_delete_node_scans, memory_order_relaxed) - ns0;
+    uint64_t batch_edge_scans =
+        atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed) - es0;
+
+    ASSERT_EQ(batch_deleted, loop_deleted);
+    ASSERT_EQ(batch_deleted, K_DEL * NODES_PER_FILE);
+    ASSERT_EQ(cbm_gbuf_node_count(gb_batch), cbm_gbuf_node_count(gb_loop));
+    ASSERT_EQ(cbm_gbuf_edge_count(gb_batch), cbm_gbuf_edge_count(gb_loop));
+
+    /* Per-file loop scanned K*N nodes and cascaded K times; batch scanned
+     * exactly N nodes and cascaded exactly E edges once. */
+    ASSERT_EQ(loop_node_scans, (uint64_t)K_DEL * N_NODES);
+    ASSERT_EQ(batch_node_scans, (uint64_t)N_NODES);
+    ASSERT_GT(loop_edge_scans, (uint64_t)total_edges * 5);
+    ASSERT_EQ(batch_edge_scans, (uint64_t)total_edges);
+
+    cbm_gbuf_free(gb_loop);
+    cbm_gbuf_free(gb_batch);
+    PASS();
+}
+
+TEST(gbuf_delete_by_files_summary_log) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/repo");
+    ASSERT_NOT_NULL(gb);
+    cbm_gbuf_upsert_node(gb, "Function", "a", "p.a", "a.go", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "b", "p.b", "b.go", 1, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "c", "p.c", "c.go", 1, 5, "{}");
+
+    /* Batch call emits one summary gbuf.delete_by_files line (unique file count). */
+    const char *batch[] = {"a.go", "b.go", "a.go"};
+    capture_logs_start();
+    int del = cbm_gbuf_delete_by_files(gb, batch, 3);
+    const char *logs = capture_logs_end();
+    ASSERT_EQ(del, 2);
+    ASSERT_NOT_NULL(strstr(logs, "msg=gbuf.delete_by_files "));
+    ASSERT_NOT_NULL(strstr(logs, "files=2 "));
+    ASSERT_NOT_NULL(strstr(logs, "scanned=3 "));
+    ASSERT_NOT_NULL(strstr(logs, "deleted=2"));
+    ASSERT_NULL(strstr(logs, "msg=gbuf.delete_by_file "));
+
+    /* Single-file API keeps its gbuf.delete_by_file log line unchanged. */
+    capture_logs_start();
+    del = cbm_gbuf_delete_by_file(gb, "c.go");
+    logs = capture_logs_end();
+    ASSERT_EQ(del, 1);
+    ASSERT_NOT_NULL(strstr(logs, "msg=gbuf.delete_by_file "));
+    ASSERT_NOT_NULL(strstr(logs, "file=c.go "));
+    ASSERT_NOT_NULL(strstr(logs, "deleted=1"));
+
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 SUITE(graph_buffer) {
     RUN_TEST(gbuf_worker_buffer_keeps_no_by_id_array);
     /* Original tests */
@@ -1647,4 +2067,10 @@ SUITE(graph_buffer) {
 
     /* Publish failure reporting */
     RUN_TEST(gbuf_dump_failure_logs_reason);
+
+    /* Batch stale-file deletion (#1172) */
+    RUN_TEST(gbuf_delete_by_files_matches_single_delete_parity);
+    RUN_TEST(gbuf_delete_by_files_edge_cases);
+    RUN_TEST(gbuf_delete_by_files_single_pass_scan_work);
+    RUN_TEST(gbuf_delete_by_files_summary_log);
 }
