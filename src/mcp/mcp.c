@@ -13335,9 +13335,12 @@ static char *index_run_supervised_path(cbm_mcp_server_t *srv, const char *root_p
     return resp;
 }
 
-/* Public entry (see mcp.h): the watcher re-index in main.c has no MCP server, so
- * it reaches the supervised runner through this srv-less wrapper. */
+/* Public entry (see mcp.h): enforce the supervisor gate directly so embedders
+ * and active workers cannot bypass cbm_index_supervisor_should_wrap(). */
 char *cbm_mcp_index_run_supervised_path(const char *root_path) {
+    if (!cbm_index_supervisor_should_wrap()) {
+        return NULL;
+    }
     return index_run_supervised_path(NULL, root_path);
 }
 
