@@ -5738,39 +5738,62 @@ enum { VB_BASE_WALK_CAP = 8 };
  * makes each class expand once; the cap bounds the worst case. */
 enum { VB_BASE_EXPAND_CAP = 256 };
 
+/* The receiver's ownership closure: the receiver leaf itself (or the
+ * caller's class for a self receiver) plus every class name reachable through
+ * Inherits chains — computed ONCE per reference, so a bucket of N same-named
+ * candidates costs one walk plus N cheap segment tests instead of N walks. */
+enum { VB_OWNER_LEAF_CAP = 64, VB_OWNER_LEAF_LEN = 128 };
+
 typedef struct {
     const cbm_registry_t *r;
     const cbm_gbuf_t *gbuf;
-    const char *candidate_qn;
+    char leaves[VB_OWNER_LEAF_CAP][VB_OWNER_LEAF_LEN];
+    int leaf_count;
     const char *visited[VB_BASE_EXPAND_CAP];
     int visited_count;
-} vb_own_walk_t;
+} vb_owner_closure_t;
 
-static bool vb_own_walk_seen(const vb_own_walk_t *w, const char *class_qn) {
-    for (int i = 0; i < w->visited_count; i++) {
-        if (strcmp(w->visited[i], class_qn) == 0) {
+static void vb_closure_add_leaf(vb_owner_closure_t *c, const char *leaf) {
+    if (!leaf || !leaf[0] || c->leaf_count >= VB_OWNER_LEAF_CAP) {
+        return;
+    }
+    size_t len = strlen(leaf);
+    if (len >= VB_OWNER_LEAF_LEN) {
+        return;
+    }
+    for (int i = 0; i < c->leaf_count; i++) {
+        if (strcasecmp(c->leaves[i], leaf) == 0) {
+            return;
+        }
+    }
+    memcpy(c->leaves[c->leaf_count], leaf, len + 1);
+    c->leaf_count++;
+}
+
+static bool vb_closure_seen(const vb_owner_closure_t *c, const char *class_qn) {
+    for (int i = 0; i < c->visited_count; i++) {
+        if (strcmp(c->visited[i], class_qn) == 0) {
             return true;
         }
     }
     return false;
 }
 
-static bool vb_class_owning_candidate(vb_own_walk_t *w, const char *class_qn, int depth) {
-    if (depth > VB_BASE_WALK_CAP || w->visited_count >= VB_BASE_EXPAND_CAP) {
-        return false;
+static void vb_closure_walk(vb_owner_closure_t *c, const char *class_qn, int depth) {
+    if (depth > VB_BASE_WALK_CAP || c->visited_count >= VB_BASE_EXPAND_CAP ||
+        vb_closure_seen(c, class_qn)) {
+        return;
     }
-    if (vb_own_walk_seen(w, class_qn)) {
-        return false;
-    }
-    w->visited[w->visited_count++] = class_qn;
-    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(w->gbuf, class_qn);
+    c->visited[c->visited_count++] = class_qn;
+    const char *leaf = strrchr(class_qn, '.');
+    vb_closure_add_leaf(c, leaf ? leaf + SKIP_ONE : class_qn);
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(c->gbuf, class_qn);
     if (!node || !node->properties_json) {
-        return false;
+        return;
     }
-    bool owns = false;
     yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
     if (!doc) {
-        return false;
+        return;
     }
     yyjson_val *bases = yyjson_obj_get(yyjson_doc_get_root(doc), "base_classes");
     size_t i, max;
@@ -5780,24 +5803,17 @@ static bool vb_class_owning_candidate(vb_own_walk_t *w, const char *class_qn, in
         if (!name || !name[0]) {
             continue;
         }
-        const char *leaf = strrchr(name, '.');
-        leaf = leaf ? leaf + SKIP_ONE : name;
-        if (vb_qn_owns_type(w->candidate_qn, leaf)) {
-            owns = true;
-            break;
-        }
-        const qn_array_t *barr = cbm_ht_get(w->r->by_name, leaf);
+        const char *bleaf = strrchr(name, '.');
+        bleaf = bleaf ? bleaf + SKIP_ONE : name;
+        vb_closure_add_leaf(c, bleaf);
+        const qn_array_t *barr = cbm_ht_get(c->r->by_name, bleaf);
         if (barr) {
-            for (int b = 0; b < barr->count && !owns; b++) {
-                owns = vb_class_owning_candidate(w, barr->items[b], depth + 1);
+            for (int b = 0; b < barr->count; b++) {
+                vb_closure_walk(c, barr->items[b], depth + 1);
             }
-        }
-        if (owns) {
-            break;
         }
     }
     yyjson_doc_free(doc);
-    return owns;
 }
 
 /* Case-insensitive prefix test with a boundary: `receiver` starts with
@@ -5814,60 +5830,130 @@ static bool vb_receiver_rooted_at(const char *receiver, const char *root) {
     return receiver[i] == '\0' || receiver[i] == '.';
 }
 
-bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
-                                    const char *receiver, const char *candidate_qn,
-                                    const char *caller_class) {
-    if (!receiver || !receiver[0] || !candidate_qn || !candidate_qn[0]) {
-        return false;
-    }
-    /* A receiver with a call in it carries no usable type name. */
-    if (strchr(receiver, '(') != NULL) {
-        return false;
+/* Fill `c` with the receiver's ownership closure; returns the leaf count
+ * (0 = nothing usable: no receiver, a call in it, or an unknown root). */
+static int vb_receiver_owner_closure(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                     const char *receiver, const char *caller_class,
+                                     vb_owner_closure_t *c) {
+    memset(c, 0, sizeof(*c));
+    c->r = r;
+    c->gbuf = gbuf;
+    if (!receiver || !receiver[0] || strchr(receiver, '(') != NULL) {
+        return 0;
     }
     /* Self receivers: the member belongs to the caller's own class (or its
      * bases — walk from the caller's class). */
     static const char *const self_roots[] = {"me", "myclass", "mybase"};
     for (size_t i = 0; i < sizeof(self_roots) / sizeof(self_roots[0]); i++) {
         if (vb_receiver_rooted_at(receiver, self_roots[i])) {
-            if (caller_class && vb_qn_owns_type(candidate_qn, caller_class)) {
-                return true;
-            }
             if (caller_class) {
-                vb_own_walk_t walk = {.r = r, .gbuf = gbuf, .candidate_qn = candidate_qn};
+                vb_closure_add_leaf(c, caller_class);
                 const qn_array_t *arr = cbm_ht_get(r->by_name, caller_class);
                 if (arr) {
-                    for (int c = 0; c < arr->count; c++) {
-                        if (vb_class_owning_candidate(&walk, arr->items[c], 0)) {
-                            return true;
-                        }
+                    for (int k = 0; k < arr->count; k++) {
+                        vb_closure_walk(c, arr->items[k], 0);
                     }
                 }
             }
-            return false;
+            return c->leaf_count;
         }
     }
     const char *leaf = strrchr(receiver, '.');
     leaf = leaf ? leaf + SKIP_ONE : receiver;
-    if (vb_qn_owns_type(candidate_qn, leaf)) {
-        return true;
-    }
+    vb_closure_add_leaf(c, leaf);
     /* A qualified reference through a derived class: the class named like the
      * receiver inherits the candidate's owner. */
     const qn_array_t *arr = cbm_ht_get(r->by_name, leaf);
     if (arr) {
-        vb_own_walk_t walk = {.r = r, .gbuf = gbuf, .candidate_qn = candidate_qn};
-        for (int c = 0; c < arr->count; c++) {
-            const char *label = cbm_registry_label_of(r, arr->items[c]);
+        for (int k = 0; k < arr->count; k++) {
+            const char *label = cbm_registry_label_of(r, arr->items[k]);
             if (!label || (strcmp(label, "Class") != 0 && strcmp(label, "Module") != 0 &&
                            strcmp(label, "Interface") != 0)) {
                 continue;
             }
-            if (vb_class_owning_candidate(&walk, arr->items[c], 0)) {
-                return true;
-            }
+            vb_closure_walk(c, arr->items[k], 0);
+        }
+    }
+    return c->leaf_count;
+}
+
+static bool vb_closure_owns(const vb_owner_closure_t *c, const char *candidate_qn) {
+    for (int i = 0; i < c->leaf_count; i++) {
+        if (vb_qn_owns_type(candidate_qn, c->leaves[i])) {
+            return true;
         }
     }
     return false;
+}
+
+bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                    const char *receiver, const char *candidate_qn,
+                                    const char *caller_class) {
+    if (!candidate_qn || !candidate_qn[0]) {
+        return false;
+    }
+    vb_owner_closure_t closure;
+    if (vb_receiver_owner_closure(r, gbuf, receiver, caller_class, &closure) == 0) {
+        return false;
+    }
+    return vb_closure_owns(&closure, candidate_qn);
+}
+
+#define CONF_VB_RECEIVER_MEMBER 0.85
+
+/* A VB member-access value reference (`RMHomeConst.ADD`, `Me.Cache`): pick
+ * the Field/Variable candidate the receiver's ownership closure owns,
+ * instead of any same-named Field in the project. The weak name-only pick
+ * binds the alphabetically/import-nearest candidate — on a generated-code
+ * corpus hundreds of unrelated classes share one constant name, so the pick
+ * lands anywhere and the suppression then drops the reference entirely
+ * (TZ member-access-resolution A2: `RMHomeConst.ADD` bound nothing). */
+cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                                    const char *ref_name, const char *receiver,
+                                                    const char *caller_class, const char *module_qn,
+                                                    const char **import_map_vals,
+                                                    int import_map_count, bool caller_test) {
+    if (!r || !ref_name || !ref_name[0]) {
+        return empty_result();
+    }
+    vb_owner_closure_t closure;
+    if (vb_receiver_owner_closure(r, gbuf, receiver, caller_class, &closure) == 0) {
+        return empty_result();
+    }
+    const qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(ref_name));
+    if (!arr || arr->count == 0) {
+        return empty_result();
+    }
+    char *matches[REG_MAX_CANDIDATES];
+    uint8_t match_test[REG_MAX_CANDIDATES];
+    uint8_t match_lang[REG_MAX_CANDIDATES];
+    const uint8_t *flags = qn_test_flags(arr);
+    const uint8_t *langs = qn_lang_flags(arr);
+    int n = 0;
+    for (int i = 0; i < arr->count && n < REG_MAX_CANDIDATES; i++) {
+        const char *label = cbm_registry_label_of(r, arr->items[i]);
+        if (!label || (strcmp(label, "Field") != 0 && strcmp(label, "Variable") != 0)) {
+            continue;
+        }
+        if (!vb_closure_owns(&closure, arr->items[i])) {
+            continue;
+        }
+        matches[n] = arr->items[i];
+        match_test[n] = flags[i];
+        match_lang[n] = langs ? langs[i] : (uint8_t)CBM_LANG_COUNT;
+        n++;
+    }
+    if (n == 0) {
+        return empty_result();
+    }
+    const char *best =
+        best_by_import_distance(r, (const char **)matches, match_test, langs ? match_lang : NULL, n,
+                                module_qn, caller_test);
+    if (!best) {
+        return empty_result();
+    }
+    double conf = candidate_count_penalty(CONF_VB_RECEIVER_MEMBER, n);
+    return (cbm_resolution_t){best, "vb_receiver_member", conf, n};
 }
 
 /* The caller's own class: the segment of `enclosing_func_qn` before its

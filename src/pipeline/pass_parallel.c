@@ -4529,16 +4529,29 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                 continue;
             }
             /* VB member-access ref: a weak name-only pick onto a Field is a
-             * phantom (TZ member-access-resolution R1). MUST match
+             * phantom (TZ member-access-resolution R1); the candidate the
+             * receiver owns is the binding instead (A2). MUST match
              * pass_usages.c. */
-            if (tgt && lang == CBM_LANG_VISUALBASIC && usage->is_member_access) {
+            if (lang == CBM_LANG_VISUALBASIC && usage->is_member_access && usage->receiver) {
                 char caller_class[CBM_SZ_256];
                 cbm_vb_caller_class(usage->enclosing_func_qn, caller_class, sizeof(caller_class));
-                if (cbm_vb_suppress_member_field_ref(
-                        true, tgt->label, res.strategy,
-                        cbm_vb_receiver_owns_candidate(rc->registry, rc->main_gbuf, usage->receiver,
-                                                       tgt->qualified_name,
-                                                       caller_class[0] ? caller_class : NULL))) {
+                cbm_resolution_t owned = cbm_registry_resolve_vb_member_ref(
+                    rc->registry, rc->main_gbuf, usage->ref_name, usage->receiver,
+                    caller_class[0] ? caller_class : NULL, module_qn, imp_vals, imp_count,
+                    cbm_pipeline_caller_is_test(src, rel, lang));
+                if (owned.qualified_name && owned.qualified_name[0]) {
+                    const cbm_gbuf_node_t *otgt =
+                        cbm_gbuf_find_by_qn(rc->main_gbuf, owned.qualified_name);
+                    if (otgt && otgt->id != src->id) {
+                        res = owned;
+                        tgt = otgt;
+                    }
+                }
+                if (tgt && cbm_vb_suppress_member_field_ref(
+                               true, tgt->label, res.strategy,
+                               cbm_vb_receiver_owns_candidate(
+                                   rc->registry, rc->main_gbuf, usage->receiver,
+                                   tgt->qualified_name, caller_class[0] ? caller_class : NULL))) {
                     continue;
                 }
             }
@@ -4698,10 +4711,22 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
             continue;
         }
         /* VB member-access write/read: as the USAGE path (TZ
-         * member-access-resolution R1). MUST match pass_usages.c. */
-        if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access) {
+         * member-access-resolution R1/A2). MUST match pass_usages.c. */
+        if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access && rw->receiver) {
             char caller_class[CBM_SZ_256];
             cbm_vb_caller_class(rw->enclosing_func_qn, caller_class, sizeof(caller_class));
+            cbm_resolution_t owned = cbm_registry_resolve_vb_member_ref(
+                rc->registry, rc->main_gbuf, rw->var_name, rw->receiver,
+                caller_class[0] ? caller_class : NULL, module_qn, imp_vals, imp_count,
+                cbm_pipeline_caller_is_test(src, rel, lang));
+            if (owned.qualified_name && owned.qualified_name[0]) {
+                const cbm_gbuf_node_t *otgt =
+                    cbm_gbuf_find_by_qn(rc->main_gbuf, owned.qualified_name);
+                if (otgt && otgt->id != src->id) {
+                    res = owned;
+                    tgt = otgt;
+                }
+            }
             if (cbm_vb_suppress_member_field_ref(
                     true, tgt->label, res.strategy,
                     cbm_vb_receiver_owns_candidate(rc->registry, rc->main_gbuf, rw->receiver,

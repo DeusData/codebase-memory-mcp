@@ -312,13 +312,24 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
 bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
                                     const char *receiver, const char *candidate_qn,
                                     const char *caller_class);
+/* VB.NET member-access value reference (TZ member-access-resolution A2):
+ * pick the Field/Variable candidate the receiver's ownership closure owns
+ * (strategy "vb_receiver_member"), empty when none — the caller keeps its
+ * suppression behavior then. */
+cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                                    const char *ref_name, const char *receiver,
+                                                    const char *caller_class, const char *module_qn,
+                                                    const char **import_map_vals,
+                                                    int import_map_count, bool caller_test);
 /* The caller's own class from its enclosing QN (see
  * cbm_vb_receiver_owns_candidate). Writes it into `out` (empty when none). */
-void cbm_vb_caller_class(const char *enclosing_func_qn, char *out, size_t cap);/* The registry step of BOTH call resolvers once the LSP has not answered:
- * for Python, the def or class `callee_name` binds in the nearest def enclosing
- * `scope_qn` (cbm_registry_resolve_lexical, "lexical_scope"); otherwise, or
- * when there is no such local, cbm_registry_resolve_call_lang. `caller_test`:
- * the calling definition's test verdict, as for cbm_registry_resolve_ref. */
+void cbm_vb_caller_class(
+    const char *enclosing_func_qn, char *out,
+    size_t cap); /* The registry step of BOTH call resolvers once the LSP has not answered:
+                  * for Python, the def or class `callee_name` binds in the nearest def enclosing
+                  * `scope_qn` (cbm_registry_resolve_lexical, "lexical_scope"); otherwise, or
+                  * when there is no such local, cbm_registry_resolve_call_lang. `caller_test`:
+                  * the calling definition's test verdict, as for cbm_registry_resolve_ref. */
 cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const char *callee_name,
                                                   const char *module_qn,
                                                   const char **import_map_keys,
