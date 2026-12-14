@@ -2275,6 +2275,73 @@ static bool js_var_binding(TSNode node) {
     return false;
 }
 
+static bool js_family_language(CBMLanguage language) {
+    return language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
+           language == CBM_LANG_TSX || language == CBM_LANG_ARKTS;
+}
+
+/* Does a JS/TS declarator's initializer clearly make a value no project
+ * definition is named for? A call or `new` (`useCallback(...)`, `useState()`),
+ * a literal, an object, array or template literal. Everything else may alias a
+ * real function and keeps the short-name match: an identifier
+ * (`const h = originalH`), a member access, `x.bind(...)`, and any
+ * parenthesised, cast, conditional or logical initializer (not looked into). */
+static bool js_value_makes_value(CBMExtractCtx *ctx, TSNode value) {
+    const char *kind = ts_node_type(value);
+    if (strcmp(kind, "call_expression") == 0) {
+        TSNode callee = ts_node_child_by_field_name(value, TS_FIELD("function"));
+        if (!ts_node_is_null(callee) && strcmp(ts_node_type(callee), "member_expression") == 0) {
+            return !text_equals(ctx, ts_node_child_by_field_name(callee, TS_FIELD("property")),
+                                "bind");
+        }
+        return true;
+    }
+    static const char *const value_kinds[] = {
+        "new_expression", "string",    "template_string", "number", "true",  "false",
+        "null",           "undefined", "regex",           "object", "array", NULL};
+    for (int k = 0; value_kinds[k]; k++) {
+        if (strcmp(kind, value_kinds[k]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* True when a JS/TS binding names no definition of the project: a parameter,
+ * a declarator whose initializer clearly makes a value (js_value_makes_value:
+ * `const save = useCallback(...)`), or an array-pattern element
+ * (`const [open, setOpen] = useState()`). The declaration chose the name, so a
+ * project function that merely shares it is unrelated.
+ *
+ * Deliberately NOT flagged: a nested function declaration and a function-valued
+ * declarator (real definitions), an initializer that may alias a function
+ * (`const h = originalH`, `x.bind(...)`, a wrapped or conditional one), a
+ * renamed object-pattern value and a declarator without initializer (assigned
+ * later, unknown). A shorthand
+ * object-pattern name (`const { removeItem } = useStore()`, a destructured
+ * prop) is no binding occurrence for this walk at all, so it is never flagged
+ * either; in a declarator that name is a member some definition does declare. */
+static bool js_binding_names_no_definition(CBMExtractCtx *ctx, TSNode node, bool parameter) {
+    if (parameter) {
+        return true;
+    }
+    TSNode parent = ts_node_parent(node);
+    if (ts_node_is_null(parent)) {
+        return false;
+    }
+    const char *kind = ts_node_type(parent);
+    if (strcmp(kind, "array_pattern") == 0) {
+        return true;
+    }
+    if (strcmp(kind, "variable_declarator") != 0) {
+        return false;
+    }
+    TSNode name = ts_node_child_by_field_name(parent, TS_FIELD("name"));
+    TSNode value = ts_node_child_by_field_name(parent, TS_FIELD("value"));
+    return !ts_node_is_null(name) && ts_node_eq(name, node) && !ts_node_is_null(value) &&
+           js_value_makes_value(ctx, value);
+}
+
 static bool import_kind_matches(TSNode node, const CBMLangSpec *spec) {
     /* Like the unified walker, preserve ordinary expressions in CFML tags. */
     return spec->language != CBM_LANG_CFML &&
@@ -2563,6 +2630,7 @@ static void append_lexical_binding(WalkState *state, uint32_t scope_id, uint32_t
     binding->name = name;
     binding->hides_reads = hides_reads;
     binding->hides_members = hides_members;
+    binding->names_no_definition = false;
 }
 
 static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode node,
@@ -2692,8 +2760,7 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     } else if (ctx->language == CBM_LANG_POWERSHELL) {
         scope_id = lexical_ancestor_of_kind(state, current_id, true, false);
         whole_scope = true;
-    } else if (ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
-               ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_ARKTS) {
+    } else if (js_family_language(ctx->language)) {
         bool is_var = js_var_binding(node);
         scope_id = lexical_ancestor_of_kind(state, current_id, is_var, !is_var);
         if (scope_id == 0) {
@@ -2731,9 +2798,16 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     /* An active end of zero means "the finalized end of this concrete scope".
      * Split signature/body languages extend the scope after parameters are
      * seen. Dart ends some bindings earlier (dart_local_binding_scope). */
+    int count_before = state->lexical_binding_count;
     append_lexical_binding(state, scope_id,
                            whole_scope ? scope->start_byte : ts_node_end_byte(node), active_end,
                            name, hides_reads, hides_members);
+    if (state->lexical_binding_count > count_before) {
+        state->lexical_bindings[count_before].names_no_definition =
+            !import_binding && ts_node_is_null(function_declaration) &&
+            js_family_language(ctx->language) &&
+            js_binding_names_no_definition(ctx, node, parameter);
+    }
 }
 
 static int compare_lexical_bindings(const void *left_ptr, const void *right_ptr) {
@@ -2822,6 +2896,87 @@ static const CBMLexicalScope *lexical_binding_scope_at(const WalkState *state, u
     return NULL;
 }
 
+/* Innermost lexical scope holding `position`, 0 when none does. Scopes are
+ * appended as the walk opens them, so their start bytes never decrease: the
+ * last one starting at or before the position is the innermost candidate, and
+ * each one that already closed hands over to its parent. */
+static uint32_t lexical_scope_at(const WalkState *state, uint32_t position) {
+    int low = 0;
+    int high = state->lexical_scope_count;
+    while (low < high) {
+        int middle = low + (high - low) / PAIR_LEN;
+        if (state->lexical_scopes[middle].start_byte <= position) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    uint32_t scope_id = (uint32_t)low;
+    int remaining = state->lexical_scope_count;
+    while (scope_id != 0 && remaining-- > 0) {
+        const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+        if (!scope || position < scope->end_byte) {
+            break;
+        }
+        scope_id = scope->parent_id;
+    }
+    return scope_id;
+}
+
+/* JS/TS: flag every bare call `name()` whose nearest binding of `name` is a
+ * local one that names no definition (js_binding_names_no_definition). The
+ * resolver then refuses a weak short-name match for it, as it does for a
+ * Python parameter: `const submit = useCallback(...)` followed by `submit()`
+ * must not become a CALLS edge to an unrelated `submit` in a file the caller
+ * never imports.
+ *
+ * Runs after the walk because let/const/var bind their whole scope: a handler
+ * may call a local that is declared further down. A scope that binds the name
+ * more than once is flagged only when every active binding agrees, so a real
+ * nested definition always keeps its edge. On an allocation failure nothing is
+ * flagged, which costs a suppression and never a true edge. */
+static void flag_js_locally_bound_callees(CBMExtractCtx *ctx, const WalkState *state) {
+    for (int i = state->call_start_index; i < ctx->result->calls.count; i++) {
+        CBMCall *call = &ctx->result->calls.items[i];
+        const char *name = call->callee_name;
+        if (!name || !name[0] || strchr(name, '.') || call->site_end_byte == 0) {
+            continue;
+        }
+        uint32_t scope_id = lexical_scope_at(state, call->site_start_byte);
+        int remaining = state->lexical_scope_count;
+        while (scope_id != 0 && remaining-- > 0) {
+            const CBMLexicalScope *scope = usage_lexical_scope(state, scope_id);
+            if (!scope) {
+                break;
+            }
+            bool bound = false;
+            bool no_definition = true;
+            for (int b = lexical_binding_lower_bound(state, scope_id, name);
+                 b < state->lexical_binding_count; b++) {
+                const CBMLexicalBinding *binding = &state->lexical_bindings[b];
+                if (binding->scope_id != scope_id || strcmp(binding->name, name) != 0) {
+                    break;
+                }
+                if (!binding->hides_reads) {
+                    continue;
+                }
+                uint32_t active_end = binding->active_end ? binding->active_end : scope->end_byte;
+                if (binding->active_start <= call->site_start_byte &&
+                    call->site_start_byte < active_end) {
+                    bound = true;
+                    no_definition = no_definition && binding->names_no_definition;
+                }
+            }
+            if (bound) {
+                call->callee_is_locally_bound =
+                    no_definition && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
+                break;
+            }
+            scope_id = scope->lookup_parent_id;
+        }
+    }
+}
+
 static const CBMLexicalScope *lexical_binding_scope_for_usage(const WalkState *state,
                                                               const CBMUsage *usage,
                                                               const char *name,
@@ -2869,6 +3024,9 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
     if (state->lexical_binding_count > 1) {
         qsort(state->lexical_bindings, (size_t)state->lexical_binding_count,
               sizeof(*state->lexical_bindings), compare_lexical_bindings);
+    }
+    if (js_family_language(ctx->language) && !state->lexical_binding_tracking_failed) {
+        flag_js_locally_bound_callees(ctx, state);
     }
     for (int i = state->usage_start_index; i < ctx->result->usages.count; i++) {
         CBMUsage *usage = &ctx->result->usages.items[i];

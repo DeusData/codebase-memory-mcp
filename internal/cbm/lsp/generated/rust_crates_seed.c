@@ -381,7 +381,19 @@ void cbm_rust_crates_register(CBMTypeRegistry* reg, CBMArena* arena) {
     CADD_FUNC("reqwest.Client",  "post",     "reqwest.Client.post",     cbm_type_named(arena, "reqwest.RequestBuilder"));
     CADD_FUNC("reqwest.Client",  "put",      "reqwest.Client.put",      cbm_type_named(arena, "reqwest.RequestBuilder"));
     CADD_FUNC("reqwest.Client",  "delete",   "reqwest.Client.delete",   cbm_type_named(arena, "reqwest.RequestBuilder"));
+    CADD_FUNC("reqwest.Client",  "patch",    "reqwest.Client.patch",    cbm_type_named(arena, "reqwest.RequestBuilder"));
+    CADD_FUNC("reqwest.Client",  "head",     "reqwest.Client.head",     cbm_type_named(arena, "reqwest.RequestBuilder"));
     CADD_FUNC("reqwest.Client",  "request",  "reqwest.Client.request",  cbm_type_named(arena, "reqwest.RequestBuilder"));
+    CADD_TYPE("reqwest.blocking.Client", "reqwest.blocking.Client", false);
+    CADD_FUNC("reqwest.blocking.Client", "new",     "reqwest.blocking.Client.new",     cbm_type_named(arena, "reqwest.blocking.Client"));
+    CADD_FUNC("reqwest.blocking.Client", "builder", "reqwest.blocking.Client.builder", cbm_type_unknown());
+    CADD_FUNC("reqwest.blocking.Client", "get",     "reqwest.blocking.Client.get",     cbm_type_named(arena, "reqwest.RequestBuilder"));
+    CADD_FUNC("reqwest.blocking.Client", "post",    "reqwest.blocking.Client.post",    cbm_type_named(arena, "reqwest.RequestBuilder"));
+    CADD_FUNC("reqwest.blocking.Client", "put",     "reqwest.blocking.Client.put",     cbm_type_named(arena, "reqwest.RequestBuilder"));
+    CADD_FUNC("reqwest.blocking.Client", "delete",  "reqwest.blocking.Client.delete",  cbm_type_named(arena, "reqwest.RequestBuilder"));
+    CADD_FUNC("reqwest.blocking.Client", "patch",   "reqwest.blocking.Client.patch",   cbm_type_named(arena, "reqwest.RequestBuilder"));
+    CADD_FUNC("reqwest.blocking.Client", "head",    "reqwest.blocking.Client.head",    cbm_type_named(arena, "reqwest.RequestBuilder"));
+    CADD_FUNC("reqwest.blocking.Client", "request", "reqwest.blocking.Client.request", cbm_type_named(arena, "reqwest.RequestBuilder"));
     CADD_FUNC("reqwest.RequestBuilder","header","reqwest.RequestBuilder.header", cbm_type_named(arena, "reqwest.RequestBuilder"));
     CADD_FUNC("reqwest.RequestBuilder","headers","reqwest.RequestBuilder.headers", cbm_type_named(arena, "reqwest.RequestBuilder"));
     CADD_FUNC("reqwest.RequestBuilder","body", "reqwest.RequestBuilder.body", cbm_type_named(arena, "reqwest.RequestBuilder"));
@@ -395,6 +407,57 @@ void cbm_rust_crates_register(CBMTypeRegistry* reg, CBMArena* arena) {
     CADD_FUNC("reqwest.Response","json",       "reqwest.Response.json",       cbm_type_unknown());
     CADD_FUNC("reqwest.Response","bytes",      "reqwest.Response.bytes",      cbm_type_unknown());
     CADD_FUNC("reqwest.Url",     "parse",      "reqwest.Url.parse",           cbm_type_unknown());
+
+    /* ── ureq / hyper / rocket::local — HTTP clients. ────── */
+    CADD_TYPE("ureq.Agent",   "Agent",   false);
+    CADD_TYPE("ureq.Request", "Request", false);
+    CADD_FUNC("ureq.Agent", "new",     "ureq.Agent.new",     cbm_type_named(arena, "ureq.Agent"));
+    CADD_FUNC("ureq.Agent", "get",     "ureq.Agent.get",     cbm_type_named(arena, "ureq.Request"));
+    CADD_FUNC("ureq.Agent", "post",    "ureq.Agent.post",    cbm_type_named(arena, "ureq.Request"));
+    CADD_FUNC("ureq.Agent", "put",     "ureq.Agent.put",     cbm_type_named(arena, "ureq.Request"));
+    CADD_FUNC("ureq.Agent", "delete",  "ureq.Agent.delete",  cbm_type_named(arena, "ureq.Request"));
+    CADD_FUNC("ureq.Agent", "patch",   "ureq.Agent.patch",   cbm_type_named(arena, "ureq.Request"));
+    CADD_FUNC("ureq.Agent", "head",    "ureq.Agent.head",    cbm_type_named(arena, "ureq.Request"));
+    CADD_FUNC("ureq.Agent", "request", "ureq.Agent.request", cbm_type_named(arena, "ureq.Request"));
+
+    CADD_TYPE("hyper.Client", "hyper.Client", false);
+    CADD_FUNC("hyper.Client", "new",     "hyper.Client.new",     cbm_type_named(arena, "hyper.Client"));
+    CADD_FUNC("hyper.Client", "get",     "hyper.Client.get",     cbm_type_unknown());
+    CADD_FUNC("hyper.Client", "request", "hyper.Client.request", cbm_type_unknown());
+
+    const CBMType *t_rocket_blocking = cbm_type_named(arena, "rocket.local.blocking.Client");
+    const CBMType *t_rocket_async = cbm_type_named(arena, "rocket.local.asynchronous.Client");
+    const CBMType *r_rocket_blocking_args[2] = {t_rocket_blocking, cbm_type_unknown()};
+    const CBMType *r_rocket_async_args[2] = {t_rocket_async, cbm_type_unknown()};
+    const CBMType *t_rocket_blocking_res =
+        cbm_type_template(arena, "core.result.Result", r_rocket_blocking_args, 2);
+    const CBMType *t_rocket_async_res =
+        cbm_type_template(arena, "core.result.Result", r_rocket_async_args, 2);
+
+    CADD_TYPE("rocket.local.blocking.Client",     "rocket.local.blocking.Client", false);
+    CADD_TYPE("rocket.local.asynchronous.Client", "rocket.local.asynchronous.Client", false);
+    CADD_FUNC("rocket.local.blocking.Client", "tracked",    "rocket.local.blocking.Client.tracked",    t_rocket_blocking_res);
+    CADD_FUNC("rocket.local.blocking.Client", "untracked",  "rocket.local.blocking.Client.untracked",  t_rocket_blocking_res);
+    CADD_FUNC("rocket.local.blocking.Client", "debug",      "rocket.local.blocking.Client.debug",      t_rocket_blocking_res);
+    CADD_FUNC("rocket.local.blocking.Client", "debug_with", "rocket.local.blocking.Client.debug_with", t_rocket_blocking_res);
+    CADD_FUNC("rocket.local.blocking.Client", "get",        "rocket.local.blocking.Client.get",        cbm_type_unknown());
+    CADD_FUNC("rocket.local.blocking.Client", "post",       "rocket.local.blocking.Client.post",       cbm_type_unknown());
+    CADD_FUNC("rocket.local.blocking.Client", "put",        "rocket.local.blocking.Client.put",        cbm_type_unknown());
+    CADD_FUNC("rocket.local.blocking.Client", "delete",     "rocket.local.blocking.Client.delete",     cbm_type_unknown());
+    CADD_FUNC("rocket.local.blocking.Client", "patch",      "rocket.local.blocking.Client.patch",      cbm_type_unknown());
+    CADD_FUNC("rocket.local.blocking.Client", "head",       "rocket.local.blocking.Client.head",       cbm_type_unknown());
+    CADD_FUNC("rocket.local.blocking.Client", "options",    "rocket.local.blocking.Client.options",    cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "tracked",    "rocket.local.asynchronous.Client.tracked",    t_rocket_async_res);
+    CADD_FUNC("rocket.local.asynchronous.Client", "untracked",  "rocket.local.asynchronous.Client.untracked",  t_rocket_async_res);
+    CADD_FUNC("rocket.local.asynchronous.Client", "debug",      "rocket.local.asynchronous.Client.debug",      t_rocket_async_res);
+    CADD_FUNC("rocket.local.asynchronous.Client", "debug_with", "rocket.local.asynchronous.Client.debug_with", t_rocket_async_res);
+    CADD_FUNC("rocket.local.asynchronous.Client", "get",        "rocket.local.asynchronous.Client.get",        cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "post",       "rocket.local.asynchronous.Client.post",       cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "put",        "rocket.local.asynchronous.Client.put",        cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "delete",     "rocket.local.asynchronous.Client.delete",     cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "patch",      "rocket.local.asynchronous.Client.patch",      cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "head",       "rocket.local.asynchronous.Client.head",       cbm_type_unknown());
+    CADD_FUNC("rocket.local.asynchronous.Client", "options",    "rocket.local.asynchronous.Client.options",    cbm_type_unknown());
 
     /* ── rayon — parallel iteration. ────────────────────── */
     CADD_TYPE("rayon.iter.ParallelIterator","ParallelIterator", true);

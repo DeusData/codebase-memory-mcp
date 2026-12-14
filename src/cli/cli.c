@@ -2361,7 +2361,14 @@ int cbm_install_skills(const char *skills_dir, bool force, bool dry_run) {
         if (!force) {
             struct stat st;
             if (stat(file_path, &st) == 0) {
-                continue;
+                /* Only an exact released copy of the main skill is ours to refresh. */
+                if (skills[i].content != skill_content ||
+                    cbm_text_owned_document_status(file_path, skill_content, NULL, 0U) == CLI_OK ||
+                    cbm_text_owned_document_status(file_path, skill_content,
+                                                   released_skill_contents,
+                                                   RELEASED_SKILL_CONTENT_COUNT) != CLI_OK) {
+                    continue;
+                }
             }
         }
 
@@ -10370,6 +10377,7 @@ typedef struct {
     char cody_config_path[CLI_BUF_1K];
     char omp_agent_dir[CLI_BUF_1K];
     char agentty_mcp_config[CLI_BUF_1K];
+    char minimax_data_dir[CLI_BUF_1K];
 } cbm_agent_registry_context_t;
 
 static const char *cbm_agent_registry_env_path(const char *env_name, const char *home,
@@ -10427,6 +10435,8 @@ static void cbm_init_agent_registry_context(const char *home,
     registry->options.agentty_mcp_config =
         cbm_agent_registry_env_path("AGENTTY_MCP_CONFIG", home, registry->agentty_mcp_config,
                                     sizeof(registry->agentty_mcp_config));
+    registry->options.minimax_data_dir = cbm_agent_registry_env_path(
+        "MINIMAX_DATA_DIR", home, registry->minimax_data_dir, sizeof(registry->minimax_data_dir));
 #ifdef _WIN32
     registry->options.is_windows = true;
 #else
@@ -10877,6 +10887,30 @@ static void install_omp_durable_context(const cbm_agent_registry_context_t *regi
         dry_run);
 }
 
+/* MiniMax Code reads its user mcp.json, global AGENTS.md and skills from one
+ * data directory: $MINIMAX_DATA_DIR, or ~/.minimax when that is unset. */
+static const char *minimax_code_data_dir(const cbm_agent_registry_context_t *registry,
+                                         char *default_dir, size_t default_dir_size) {
+    const char *data_dir = registry->options.minimax_data_dir;
+    if (!data_dir || !data_dir[0]) {
+        snprintf(default_dir, default_dir_size, "%s/.minimax", registry->options.home_dir);
+        data_dir = default_dir;
+    }
+    return data_dir;
+}
+
+static void install_minimax_code_durable_context(const cbm_agent_registry_context_t *registry,
+                                                 bool force, bool dry_run) {
+    char default_dir[CLI_BUF_1K];
+    const char *data_dir = minimax_code_data_dir(registry, default_dir, sizeof(default_dir));
+    char instructions_path[CLI_BUF_1K];
+    char skills_dir[CLI_BUF_1K];
+    snprintf(instructions_path, sizeof(instructions_path), "%s/AGENTS.md", data_dir);
+    snprintf(skills_dir, sizeof(skills_dir), "%s/skills", data_dir);
+    install_managed_agent_instructions("MiniMax Code", instructions_path, dry_run);
+    install_agent_skill("MiniMax Code", skills_dir, force, dry_run);
+}
+
 static void install_agent_client_registry(const char *home, const char *binary_path,
                                           bool inherit_claude_session, bool force, bool dry_run) {
     cbm_agent_registry_context_t registry;
@@ -10954,6 +10988,8 @@ static void install_agent_client_registry(const char *home, const char *binary_p
             char skills_dir[CLI_BUF_1K];
             snprintf(skills_dir, sizeof(skills_dir), "%s/.agentty/skills", home);
             install_agent_skill(profile->display_name, skills_dir, force, dry_run);
+        } else if (profile->id == CBM_AGENT_CLIENT_MINIMAX_CODE) {
+            install_minimax_code_durable_context(&registry, force, dry_run);
         }
     }
 }
@@ -12974,15 +13010,30 @@ int cbm_cmd_install(int argc, char **argv) {
                 return CLI_TRUE;
             }
 #endif
-            has_binary_validator =
+            bool fingerprint_verified =
                 cbm_daemon_build_fingerprint_file(prepared_candidate, binary_validator.fingerprint);
+            has_binary_validator = fingerprint_verified;
+            int candidate_version_rc = CLI_OK;
             if (has_binary_validator && !g_cli_activation_test_ops_set) {
                 const char *candidate_argv[] = {prepared_candidate, "--version", NULL};
-                has_binary_validator = cbm_exec_no_shell(candidate_argv) == CLI_OK;
+                candidate_version_rc = cbm_exec_no_shell(candidate_argv);
+                has_binary_validator = candidate_version_rc == CLI_OK;
             }
             if (!has_binary_validator) {
-                (void)fprintf(stderr, "error: prepared install candidate could not be "
-                                      "verified\n");
+                if (!fingerprint_verified) {
+                    (void)fprintf(stderr, "error: prepared install candidate could not be "
+                                          "verified while fingerprinting it\n");
+                } else if (candidate_version_rc == CBM_NOT_FOUND) {
+                    (void)fprintf(stderr, "error: prepared install candidate could not be "
+                                          "verified while running it: it could not run or was "
+                                          "killed\n");
+                } else {
+                    (void)fprintf(stderr,
+                                  "error: prepared install candidate could not be "
+                                  "verified while running it: --version exited with "
+                                  "status %d\n",
+                                  candidate_version_rc);
+                }
                 (void)cbm_unlink(prepared_candidate);
                 (void)cbm_rmdir(prepared_dir);
                 return CLI_TRUE;
@@ -13407,6 +13458,18 @@ static bool remove_cline_context_hooks(const char *cline_root, const char *binar
     return ok;
 }
 
+static void uninstall_minimax_code_durable_context(const cbm_agent_registry_context_t *registry,
+                                                   bool dry_run) {
+    char default_dir[CLI_BUF_1K];
+    const char *data_dir = minimax_code_data_dir(registry, default_dir, sizeof(default_dir));
+    char instructions_path[CLI_BUF_1K];
+    char skills_dir[CLI_BUF_1K];
+    snprintf(instructions_path, sizeof(instructions_path), "%s/AGENTS.md", data_dir);
+    snprintf(skills_dir, sizeof(skills_dir), "%s/skills", data_dir);
+    uninstall_managed_agent_instructions("MiniMax Code", instructions_path, dry_run);
+    uninstall_agent_skill("MiniMax Code", skills_dir, dry_run);
+}
+
 static void uninstall_kimi_durable_context(const cbm_agent_registry_context_t *registry,
                                            bool dry_run) {
     const char *kimi_home = registry->options.kimi_code_home;
@@ -13601,6 +13664,8 @@ static void uninstall_agent_client_registry(const char *home, const char *binary
             char skills_dir[CLI_BUF_1K];
             snprintf(skills_dir, sizeof(skills_dir), "%s/.agentty/skills", home);
             uninstall_agent_skill(profile->display_name, skills_dir, dry_run);
+        } else if (profile->id == CBM_AGENT_CLIENT_MINIMAX_CODE) {
+            uninstall_minimax_code_durable_context(&registry, dry_run);
         }
     }
 }
