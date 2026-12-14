@@ -339,6 +339,64 @@ TEST(gbuf_edge_props_unreadable_confidence_does_not_displace_absent) {
     PASS();
 }
 
+/* Repeat call sites of one callee collapse into one CALLS edge, and the kept
+ * blob carries that site's "line" and "args". On equal confidence the
+ * earliest call site must win, whatever the arrival order and whichever blob
+ * layout wrote it: the sequential pass (pass_calls.c calls_emit_edge) puts
+ * "line" before "args", the parallel pass (cbm_pipeline_close_call_props)
+ * after. A plain string compare kept "line":20 over "line":10 in the first
+ * layout and the call with the greater args in the second. */
+TEST(gbuf_calls_edge_keeps_earliest_call_site) {
+    const char *seq_10 = "{\"callee\":\"Helper\",\"confidence\":0.95,\"strategy\":\"same_module\","
+                         "\"candidates\":1,\"line\":10,\"args\":[{\"i\":0,\"e\":\"a\"}]}";
+    const char *seq_20 = "{\"callee\":\"Helper\",\"confidence\":0.95,\"strategy\":\"same_module\","
+                         "\"candidates\":1,\"line\":20,\"args\":[{\"i\":0,\"e\":\"b\"}]}";
+    const char *par_10 = "{\"callee\":\"Helper\",\"confidence\":0.95,\"strategy\":\"same_module\","
+                         "\"candidates\":1,\"args\":[{\"i\":0,\"e\":\"a\"}],\"line\":10}";
+    const char *par_20 = "{\"callee\":\"Helper\",\"confidence\":0.95,\"strategy\":\"same_module\","
+                         "\"candidates\":1,\"args\":[{\"i\":0,\"e\":\"b\"}],\"line\":20}";
+    const char *pairs[][2] = {{seq_10, seq_20}, {seq_20, seq_10}, {par_10, par_20}, {par_20, par_10}};
+    const char *want[] = {seq_10, seq_10, par_10, par_10};
+
+    for (int i = 0; i < 4; i++) {
+        cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+        int64_t a = cbm_gbuf_upsert_node(gb, "Function", "Main", "pkg.Main", "f.go", 1, 30, "{}");
+        int64_t b = cbm_gbuf_upsert_node(gb, "Function", "Helper", "pkg.Helper", "f.go", 31, 35,
+                                         "{}");
+        cbm_gbuf_insert_edge(gb, a, b, "CALLS", pairs[i][0]);
+        cbm_gbuf_insert_edge(gb, a, b, "CALLS", pairs[i][1]);
+
+        const cbm_gbuf_edge_t **edges = NULL;
+        int count = 0;
+        cbm_gbuf_find_edges_by_type(gb, "CALLS", &edges, &count);
+        ASSERT_EQ(count, 1);
+        ASSERT_STR_EQ(edges[0]->properties_json, want[i]);
+        cbm_gbuf_free(gb);
+    }
+    PASS();
+}
+
+/* A higher confidence still outranks an earlier line. */
+TEST(gbuf_calls_edge_confidence_outranks_line) {
+    const char *early = "{\"callee\":\"f\",\"confidence\":0.40,\"strategy\":\"registry\",\"line\":3}";
+    const char *late = "{\"callee\":\"f\",\"confidence\":0.95,\"strategy\":\"lsp\",\"line\":40}";
+
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    int64_t a = cbm_gbuf_upsert_node(gb, "Function", "a", "pkg.a", "f.go", 1, 50, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Function", "b", "pkg.b", "f.go", 51, 60, "{}");
+    cbm_gbuf_insert_edge(gb, a, b, "CALLS", late);
+    cbm_gbuf_insert_edge(gb, a, b, "CALLS", early);
+
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    cbm_gbuf_find_edges_by_type(gb, "CALLS", &edges, &count);
+    ASSERT_EQ(count, 1);
+    ASSERT_STR_EQ(edges[0]->properties_json, late);
+
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 /* An empty incoming blob must never displace real stored properties. */
 TEST(gbuf_edge_props_merge_keeps_existing_on_empty) {
     const char *lsp = "{\"callee\":\"f\",\"confidence\":0.95,\"strategy\":\"lsp\"}";
@@ -1577,6 +1635,8 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_edge_props_merge_is_order_independent);
     RUN_TEST(gbuf_edge_props_merge_prefers_higher_confidence);
     RUN_TEST(gbuf_edge_props_unreadable_confidence_does_not_displace_absent);
+    RUN_TEST(gbuf_calls_edge_keeps_earliest_call_site);
+    RUN_TEST(gbuf_calls_edge_confidence_outranks_line);
     RUN_TEST(gbuf_edge_props_merge_keeps_existing_on_empty);
 
     /* Shared ID tests */

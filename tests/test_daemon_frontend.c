@@ -2001,6 +2001,15 @@ TEST(daemon_local_participant_monitor_joins_before_manager_teardown) {
 }
 
 SUITE(daemon_frontend) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* Every daemon_frontend test runs in-process or forks this same runner;
+     * stubbing only the full-image SHA-256 avoids repeatedly hashing hundreds
+     * of MB per fork while keeping all kernel identity checks live. */
+    static const char frontend_stub_digest[CBM_DAEMON_BUILD_FINGERPRINT_SIZE] =
+        "3333333333333333333333333333333333333333333333333333333333333333";
+    cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+    cbm_daemon_runtime_fingerprint_cache_set_hash_stub_for_testing(frontend_stub_digest);
+#endif
     RUN_TEST(daemon_frontend_recognizes_exact_cancellation_notification);
     RUN_TEST(daemon_frontend_correlates_cancellation_to_exact_request);
     RUN_TEST(daemon_frontend_cancelled_index_reply_offers_async_issue2144);
@@ -2025,4 +2034,7 @@ SUITE(daemon_frontend) {
     RUN_TEST(daemon_frontend_stdout_backpressure_maintenance_stops_and_cancels_session);
 #endif
     RUN_TEST(daemon_local_participant_monitor_joins_before_manager_teardown);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+#endif
 }

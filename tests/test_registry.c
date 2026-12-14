@@ -847,6 +847,81 @@ TEST(resolve_unresolved) {
     PASS();
 }
 
+/* VB.NET names are case-insensitive: a call spelled CALCULATE reaches the
+ * Calculate method (shape from #2885). */
+TEST(visual_basic_call_resolution_is_case_insensitive) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "Calculate", "proj.Worker.Calculate", "Method",
+                          CBM_LANG_VISUALBASIC, false);
+    cbm_resolution_t res =
+        cbm_registry_resolve_call_scoped(r, "CALCULATE", "proj.Worker", NULL, NULL, 0,
+                                         CBM_LANG_VISUALBASIC, "proj.Worker.Run", false);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.Worker.Calculate");
+    /* Every segment of a qualified callee is respelled, not only the last. */
+    cbm_registry_add_lang(r, "Helpers", "proj.Helpers.Helpers", "Class", CBM_LANG_VISUALBASIC,
+                          false);
+    cbm_registry_add_lang(r, "Format", "proj.Helpers.Helpers.Format", "Method",
+                          CBM_LANG_VISUALBASIC, false);
+    res = cbm_registry_resolve_lang(r, "helpers.format", "proj.Worker", NULL, NULL, 0,
+                                    CBM_LANG_VISUALBASIC);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.Helpers.Helpers.Format");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* References (USAGE, READS, WRITES) fold as calls do: they resolve through
+ * cbm_registry_resolve_ref, for production and test code alike. */
+TEST(visual_basic_reference_resolution_is_case_insensitive) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "Helpers", "proj.Helpers.Helpers", "Class", CBM_LANG_VISUALBASIC,
+                          false);
+    cbm_resolution_t res = cbm_registry_resolve_ref(r, "helpers", "proj.Worker", NULL, NULL, 0,
+                                                    CBM_LANG_VISUALBASIC, false);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.Helpers.Helpers");
+    res = cbm_registry_resolve_ref(r, "HELPERS", "proj.WorkerTests", NULL, NULL, 0,
+                                   CBM_LANG_VISUALBASIC, true);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.Helpers.Helpers");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* The folded retry runs only when the spelling as written finds nothing, so
+ * an exact spelling keeps its own target. */
+TEST(visual_basic_exact_spelling_wins) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "run", "proj.Lower.run", "Method", CBM_LANG_VISUALBASIC, false);
+    cbm_registry_add_lang(r, "RUN", "proj.Upper.RUN", "Method", CBM_LANG_VISUALBASIC, false);
+    cbm_resolution_t res =
+        cbm_registry_resolve_lang(r, "RUN", "proj.Upper", NULL, NULL, 0, CBM_LANG_VISUALBASIC);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.Upper.RUN");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* Only VB.NET folds: C# stays case-sensitive, even next to VB.NET symbols. */
+TEST(case_folding_is_visual_basic_only) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "Calculate", "proj.Worker.Calculate", "Method", CBM_LANG_CSHARP,
+                          false);
+    cbm_registry_add_lang(r, "Total", "proj.Vb.Total", "Method", CBM_LANG_VISUALBASIC, false);
+    cbm_resolution_t res =
+        cbm_registry_resolve_lang(r, "CALCULATE", "proj.Worker", NULL, NULL, 0, CBM_LANG_CSHARP);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    res = cbm_registry_resolve_lang(r, "total", "proj.Worker", NULL, NULL, 0, CBM_LANG_CSHARP);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(resolve_many_nodes) {
     cbm_registry_t *r = cbm_registry_new();
     /* Add 500 functions */
@@ -926,6 +1001,172 @@ TEST(resolve_caps_unresolvably_ambiguous_names) {
     ASSERT_STR_EQ(res.qualified_name, "proj.mod7.flags");
     ASSERT_STR_EQ(res.strategy, "same_module");
 
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* #2924: the candidate cap is for names that would have to be weighed. A
+ * qualified callee whose whole tail names exactly one candidate needs none,
+ * so it resolves however crowded the bare name is. */
+TEST(resolve_qualified_callee_past_candidate_cap_issue2924) {
+    cbm_registry_t *r = cbm_registry_new();
+    for (int i = 0; i < 300; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "proj.mod%d.S.new", i);
+        cbm_registry_add(r, "new", qn, "Method", false);
+    }
+    cbm_registry_add(r, "new", "proj.other.Other.new", "Method", false);
+
+    cbm_resolution_t res =
+        cbm_registry_resolve(r, "other::Other::new", "proj.app.run", NULL, NULL, 0);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.other.Other.new");
+    ASSERT_STR_EQ(res.strategy, "qualified_suffix");
+
+    /* A tail several candidates share, one none has, and the bare name all
+     * stay unresolved. */
+    res = cbm_registry_resolve(r, "S::new", "proj.app.run", NULL, NULL, 0);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    res = cbm_registry_resolve(r, "Missing::new", "proj.app.run", NULL, NULL, 0);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    res = cbm_registry_resolve(r, "new", "proj.app.run", NULL, NULL, 0);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* Past the cap, the tail answers only for a qualifier that names this
+ * project's own namespace: a dependency's name that ends like a project
+ * definition abstains, as it did before the cap was lifted for tails. */
+static cbm_registry_t *crowded_registry(const char *name, const char *label) {
+    cbm_registry_t *r = cbm_registry_new();
+    for (int i = 0; i < 300; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "proj.pad%d.S.%s", i, name);
+        cbm_registry_add(r, name, qn, label, false);
+    }
+    return r;
+}
+
+static bool resolves_to(cbm_resolution_t res, const char *qn) {
+    return res.qualified_name && strcmp(res.qualified_name, qn) == 0 &&
+           strcmp(res.strategy, "qualified_suffix") == 0;
+}
+
+static bool unresolved(cbm_resolution_t res) {
+    return res.qualified_name == NULL || res.qualified_name[0] == '\0';
+}
+
+TEST(resolve_past_cap_rust_dependency_root_abstains_issue2924) {
+    /* tokio: `use std::sync::atomic::AtomicUsize;` then `AtomicUsize::new(0)`
+     * must not land on the project's own loom shim. */
+    cbm_registry_t *r = crowded_registry("new", "Method");
+    cbm_registry_add(r, "new", "proj.loom.shim.AtomicUsize.new", "Method", false);
+    cbm_registry_add(r, "new", "proj.shapes.Square.new", "Method", false);
+    /* The project's own namespaces, as the caller reaches them. */
+    ASSERT_TRUE(unresolved(
+        cbm_registry_resolve_lang(r, "AtomicUsize::new", "proj.sync.x", NULL, NULL, 0, CBM_LANG_RUST)));
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "atomic::AtomicUsize::new", "proj.sync.x",
+                                                     NULL, NULL, 0, CBM_LANG_RUST)));
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "shapes::Square::new", "proj.app.run",
+                                                      NULL, NULL, 0, CBM_LANG_RUST),
+                            "proj.shapes.Square.new"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_rust_sibling_namespace_and_import_resolve_issue2924) {
+    cbm_registry_t *r = crowded_registry("new", "Method");
+    cbm_registry_add(r, "new", "proj.loom.shim.AtomicUsize.new", "Method", false);
+    /* The same tail needs the caller beside it, or an import that bound its root. */
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "shim::AtomicUsize::new", "proj.sync.x",
+                                                     NULL, NULL, 0, CBM_LANG_RUST)));
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "shim::AtomicUsize::new", "proj.loom.x",
+                                                      NULL, NULL, 0, CBM_LANG_RUST),
+                            "proj.loom.shim.AtomicUsize.new"));
+    const char *keys[] = {"shim"};
+    const char *vals[] = {"proj.elsewhere.unrelated"};
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "shim::AtomicUsize::new", "proj.sync.x",
+                                                      keys, vals, 1, CBM_LANG_RUST),
+                            "proj.loom.shim.AtomicUsize.new"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_rust_project_import_name_resolves_issue2924) {
+    /* `use crate::loom::cell::UnsafeCell;` through a re-export: the import does
+     * not resolve, but its path starts in the project. */
+    cbm_registry_t *r = crowded_registry("new", "Method");
+    cbm_registry_add(r, "new", "proj.mocks.UnsafeCell.new", "Method", false);
+    const char *names[] = {"UnsafeCell"};
+    cbm_registry_project_names_begin(names, 1);
+    cbm_resolution_t res = cbm_registry_resolve_lang(r, "UnsafeCell::new", "proj.sync.x", NULL,
+                                                     NULL, 0, CBM_LANG_RUST);
+    cbm_registry_project_names_end();
+    ASSERT_TRUE(resolves_to(res, "proj.mocks.UnsafeCell.new"));
+    /* The names end with their file. */
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "UnsafeCell::new", "proj.sync.x", NULL,
+                                                     NULL, 0, CBM_LANG_RUST)));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_rust_method_call_abstains_issue2924) {
+    /* `server.index()` is a method call on a value, not a path into the module
+     * `server` that happens to sit beside the caller. */
+    cbm_registry_t *r = crowded_registry("index", "Method");
+    cbm_registry_add(r, "index", "proj.src.server.index", "Function", false);
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_call_lang(r, "server.index", "proj.src.sync", NULL,
+                                                          NULL, 0, CBM_LANG_RUST)));
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_call_lang(r, "server::index", "proj.src.sync",
+                                                           NULL, NULL, 0, CBM_LANG_RUST),
+                            "proj.src.server.index"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_go_external_package_abstains_issue2924) {
+    /* `http.Get` on net/http, with a project package of the same name. */
+    cbm_registry_t *r = crowded_registry("Get", "Function");
+    cbm_registry_add(r, "Get", "proj.internal.http.Get", "Function", false);
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "http.Get", "proj.cmd.main", NULL, NULL, 0,
+                                                     CBM_LANG_GO)));
+    /* From inside that package's own tree it is the project's. */
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "http.Get", "proj.internal.http.client",
+                                                      NULL, NULL, 0, CBM_LANG_GO),
+                            "proj.internal.http.Get"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_ruby_external_constant_abstains_issue2924) {
+    /* A gem's `Faraday::Connection.new` against a project shim that ends alike. */
+    cbm_registry_t *r = crowded_registry("new", "Method");
+    cbm_registry_add(r, "new", "proj.lib.shim.Faraday.Connection.new", "Method", false);
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "Faraday::Connection.new",
+                                                     "proj.app.client", NULL, NULL, 0,
+                                                     CBM_LANG_RUBY)));
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "Faraday::Connection.new",
+                                                      "proj.lib.shim.client", NULL, NULL, 0,
+                                                      CBM_LANG_RUBY),
+                            "proj.lib.shim.Faraday.Connection.new"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_base_name_leaves_members_out_issue2924) {
+    /* A qualified base-class name past the cap: a Method whose QN ends alike
+     * competes for it unless members are left out, as for a base elsewhere. */
+    cbm_registry_t *r = crowded_registry("Base", "Method");
+    cbm_registry_add(r, "Base", "proj.ns.Base", "Class", false);
+    cbm_registry_add(r, "Base", "proj.other.ns.Base", "Method", false);
+    ASSERT_TRUE(resolves_to(
+        cbm_registry_resolve_base(r, "ns::Base", "proj.app.run", NULL, NULL, 0, CBM_LANG_RUST),
+        "proj.ns.Base"));
+    /* An ordinary reference still counts the Method, so the tail is shared. */
+    ASSERT_TRUE(unresolved(
+        cbm_registry_resolve_lang(r, "ns::Base", "proj.app.run", NULL, NULL, 0, CBM_LANG_RUST)));
     cbm_registry_free(r);
     PASS();
 }
@@ -1887,6 +2128,42 @@ TEST(registry_receiver_gate_judges_type_roots_at_import_fallback) {
     PASS();
 }
 
+/* Scala: a method declared in the calling file outranks an imported namesake.
+ * Since Scala imports resolve (#2360), Strategy 4 keeps only the
+ * import-reachable candidates, and a method of the calling file itself is
+ * never import-reachable: in typelevel/cats a bare `bimap` in EitherT.scala
+ * bound Bifunctor's syntax class instead of EitherT's own bimap. */
+TEST(registry_scala_same_file_candidate_outranks_imported_namesake) {
+    const char *mod = "proj.core.src.main.scala.data.Pair";
+    const char *own = "proj.core.src.main.scala.data.Pair.Pair.bimap";
+    const char *imported = "proj.core.src.main.scala.other.Bi.Bi.bimap";
+    const char *keys[] = {"Bi"};
+    const char *vals[] = {"proj.core.src.main.scala.other.Bi.Bi"};
+
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "bimap", own, "Method", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "bimap", imported, "Method", CBM_LANG_SCALA, false);
+    cbm_resolution_t res =
+        cbm_registry_resolve_call_lang(r, "bimap", mod, keys, vals, 1, CBM_LANG_SCALA);
+    ASSERT_TRUE(gate_bound(&res, own));
+    res = cbm_registry_resolve_call_lang(r, "fab.bimap", mod, keys, vals, 1, CBM_LANG_SCALA);
+    ASSERT_TRUE(gate_bound(&res, own));
+    /* A caller with no namesake of its own still binds the imported one. */
+    res = cbm_registry_resolve_call_lang(r, "bimap", "proj.core.src.main.scala.app.Use", keys, vals,
+                                         1, CBM_LANG_SCALA);
+    ASSERT_TRUE(gate_bound(&res, imported));
+    cbm_registry_free(r);
+
+    /* Scala only: the shared path still keeps the import-reachable pick. */
+    r = cbm_registry_new();
+    cbm_registry_add_lang(r, "bimap", own, "Method", CBM_LANG_KOTLIN, false);
+    cbm_registry_add_lang(r, "bimap", imported, "Method", CBM_LANG_KOTLIN, false);
+    res = cbm_registry_resolve_call_lang(r, "bimap", mod, keys, vals, 1, CBM_LANG_KOTLIN);
+    ASSERT_TRUE(gate_bound(&res, imported));
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(call_onto_field_follows_language_and_shape) {
     /* A call the registry resolved onto a Field node. */
     /* Another language: only the spelling connects them. */
@@ -1911,6 +2188,12 @@ TEST(call_onto_field_follows_language_and_shape) {
               CBM_FIELD_CALL_BY_OWNER);
     /* The same language as the Field keeps its resolution too. */
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go"),
+              CBM_FIELD_CALL_KEEP);
+    /* VB.NET writes indexing like a call: `items(0)` on a Field references it
+     * (a USAGE, as C#'s `items[0]`), it calls nothing. */
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "items", "Field", "src/Form1.vb"),
+              CBM_FIELD_CALL_AS_USAGE);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Run", "Method", "src/Form1.vb"),
               CBM_FIELD_CALL_KEEP);
     /* Not a Field target: not this rule's business. */
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "main", "Function", "src/main.c"),
@@ -2019,6 +2302,18 @@ TEST(java_call_never_binds_data_member) {
     ASSERT_FALSE(cbm_java_suppress_call_to_data_member(false, "Variable"));
     /* Degenerate input → nothing to judge. */
     ASSERT_FALSE(cbm_java_suppress_call_to_data_member(true, NULL));
+    PASS();
+}
+
+/* The language gate both call resolvers share: Java, and VB.NET (whose
+ * Variables are enum members, never called). Languages with callable data
+ * keep their binds. */
+TEST(call_never_names_data_gate) {
+    ASSERT_TRUE(cbm_call_never_names_data(CBM_LANG_JAVA));
+    ASSERT_TRUE(cbm_call_never_names_data(CBM_LANG_VISUALBASIC));
+    ASSERT_FALSE(cbm_call_never_names_data(CBM_LANG_KOTLIN));
+    ASSERT_FALSE(cbm_call_never_names_data(CBM_LANG_C));
+    ASSERT_FALSE(cbm_call_never_names_data(CBM_LANG_CSHARP));
     PASS();
 }
 
@@ -2187,6 +2482,15 @@ TEST(local_binding_suppress_keeps_unshadowed_and_strong_strategies) {
     ASSERT_FALSE(cbm_suppress_weak_local_binding_call(true, true, "lsp_direct"));
     /* Languages outside the caller's gate are never affected. */
     ASSERT_FALSE(cbm_suppress_weak_local_binding_call(false, true, "suffix_match"));
+    /* The gate both resolvers share: the languages whose extractor sets the
+     * flag, and no other. */
+    ASSERT_TRUE(cbm_weak_local_binding_guard_lang(CBM_LANG_PYTHON));
+    ASSERT_TRUE(cbm_weak_local_binding_guard_lang(CBM_LANG_JAVASCRIPT));
+    ASSERT_TRUE(cbm_weak_local_binding_guard_lang(CBM_LANG_TYPESCRIPT));
+    ASSERT_TRUE(cbm_weak_local_binding_guard_lang(CBM_LANG_TSX));
+    ASSERT_TRUE(cbm_weak_local_binding_guard_lang(CBM_LANG_ARKTS));
+    ASSERT_FALSE(cbm_weak_local_binding_guard_lang(CBM_LANG_GO));
+    ASSERT_FALSE(cbm_weak_local_binding_guard_lang(CBM_LANG_VUE));
     /* No match (NULL/empty strategy) → nothing to suppress. */
     ASSERT_FALSE(cbm_suppress_weak_local_binding_call(true, true, NULL));
     ASSERT_FALSE(cbm_suppress_weak_local_binding_call(true, true, ""));
@@ -2702,6 +3006,157 @@ TEST(resolve_import_map_alias_with_suffix_hits_method) {
     ASSERT_STR_EQ(res.qualified_name, "proj.auth.signals.user_logged_in.send");
     ASSERT_STR_EQ(res.strategy, "import_map");
     cbm_registry_free(r);
+    PASS();
+}
+
+/* A Scala companion object is Owner#object (CBM_SCALA_OBJECT_QN_SUFFIX). A
+ * call written on the class name (`Rational.make`) must reach the companion
+ * member through every strategy that compares owner segments: import_map,
+ * same_module and the qualified-tail disambiguator. Unfenced QNs are matched
+ * exactly as before. */
+TEST(resolve_scala_companion_owner_matches_class_name) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "Rational", "proj.num.Rational.Rational", "Class", CBM_LANG_SCALA,
+                          false);
+    cbm_registry_add_lang(r, "Rational", "proj.num.Rational.Rational#object", "Class",
+                          CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "make", "proj.num.Rational.Rational#object.make", "Method",
+                          CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "make", "proj.other.Builder.Builder.make", "Method", CBM_LANG_SCALA,
+                          false);
+
+    /* import_map: the import binds the class; the method lives in Rational#object */
+    const char *keys[] = {"Rational"};
+    const char *vals[] = {"proj.num.Rational.Rational"};
+    cbm_resolution_t res = cbm_registry_resolve(r, "Rational.make", "proj.app.Main", keys, vals, 1);
+    ASSERT_STR_EQ(res.qualified_name, "proj.num.Rational.Rational#object.make");
+    ASSERT_STR_EQ(res.strategy, "import_map");
+
+    /* same_module: called from the declaring file */
+    res = cbm_registry_resolve(r, "Rational.make", "proj.num.Rational", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.num.Rational.Rational#object.make");
+    ASSERT_STR_EQ(res.strategy, "same_module");
+
+    /* qualified_suffix: two `make` candidates, the owner segment picks the object */
+    res = cbm_registry_resolve(r, "Rational.make", "proj.elsewhere.X", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.num.Rational.Rational#object.make");
+    ASSERT_STR_EQ(res.strategy, "qualified_suffix");
+
+    /* A plain owner does not match an unfenced candidate any more loosely. */
+    res = cbm_registry_resolve(r, "Builder.make", "proj.elsewhere.X", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.other.Builder.Builder.make");
+    ASSERT_STR_EQ(res.strategy, "qualified_suffix");
+    res = cbm_registry_resolve(r, "Other.make", "proj.elsewhere.X", NULL, NULL, 0);
+    ASSERT(res.strategy == NULL || strcmp(res.strategy, "qualified_suffix") != 0);
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* The class and its companion object both declare the member (cats Chain: the
+ * class's `concat(c)`, the object's `concat(c, c2)`). A call written on the
+ * name, `Chain.concat(a, b)`, is the object's even from inside the class: the
+ * term `Chain` is the object. import_map and same_module try Owner#object.m
+ * before Owner.m, and the qualified tail takes the object's twin instead of
+ * calling the pair ambiguous. */
+TEST(resolve_scala_companion_object_member_beats_class_twin) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "Chain", "proj.data.Chain.Chain", "Class", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "Chain", "proj.data.Chain.Chain#object", "Class", CBM_LANG_SCALA,
+                          false);
+    cbm_registry_add_lang(r, "concat", "proj.data.Chain.Chain.concat", "Method", CBM_LANG_SCALA,
+                          false);
+    cbm_registry_add_lang(r, "concat", "proj.data.Chain.Chain#object.concat", "Method",
+                          CBM_LANG_SCALA, false);
+
+    const char *keys[] = {"Chain"};
+    const char *vals[] = {"proj.data.Chain.Chain"};
+    cbm_resolution_t res = cbm_registry_resolve(r, "Chain.concat", "proj.app.Main", keys, vals, 1);
+    ASSERT_STR_EQ(res.qualified_name, "proj.data.Chain.Chain#object.concat");
+    ASSERT_STR_EQ(res.strategy, "import_map");
+
+    res = cbm_registry_resolve(r, "Chain.concat", "proj.data.Chain", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.data.Chain.Chain#object.concat");
+    ASSERT_STR_EQ(res.strategy, "same_module");
+
+    res = cbm_registry_resolve(r, "Chain.concat", "proj.elsewhere.X", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.data.Chain.Chain#object.concat");
+    ASSERT_STR_EQ(res.strategy, "qualified_suffix");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* The fence's '#' sorts before '.', so a plain strcmp tie-break would let any
+ * member nested in a companion object outrank its unfenced rivals. Ties order
+ * as if the fence were absent: `ev.abs` keeps the trait's abs over the abs of
+ * a trait nested in the companion (cats Signed, as before the fence existed),
+ * and of two twins (X.m, X#object.m) a call through a value takes the class
+ * member. */
+TEST(resolve_scala_object_fence_does_not_reorder_ties) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "Signed", "proj.ring.Signed.Signed", "Class", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "Signed", "proj.ring.Signed.Signed#object", "Class", CBM_LANG_SCALA,
+                          false);
+    cbm_registry_add_lang(r, "abs", "proj.ring.Signed.Signed.abs", "Method", CBM_LANG_SCALA,
+                          false);
+    cbm_registry_add_lang(r, "abs", "proj.ring.Signed.Signed#object.forGroup.abs", "Method",
+                          CBM_LANG_SCALA, false);
+    cbm_resolution_t res = cbm_registry_resolve(r, "ev.abs", "proj.laws.OrderLaws", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.ring.Signed.Signed.abs");
+
+    cbm_registry_add_lang(r, "concat", "proj.ring.Chain.Chain.concat", "Method", CBM_LANG_SCALA,
+                          false);
+    cbm_registry_add_lang(r, "concat", "proj.ring.Chain.Chain#object.concat", "Method",
+                          CBM_LANG_SCALA, false);
+    res = cbm_registry_resolve(r, "xs.concat", "proj.laws.OrderLaws", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.ring.Chain.Chain.concat");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* `$` is not special: it is a legal identifier character in Java and JS/TS
+ * (`user$` streams, `Foo$` helper classes), so a class `Foo$` next to `Foo` is
+ * an ordinary sibling there, and only the Scala object fence (`#object`)
+ * makes `Foo.m` read as a companion member. With both registered from a Java
+ * or a TypeScript file, `Foo.m` resolves exactly as it does on a registry
+ * without any companion rule: import_map, same_module and the qualified tail
+ * never reach the `$` owner's member, and the receiver chain does not admit it
+ * as a unique-name hit. */
+TEST(resolve_java_ts_dollar_class_next_to_class_is_unchanged) {
+    const CBMLanguage langs[] = {CBM_LANG_JAVA, CBM_LANG_TYPESCRIPT};
+    for (size_t li = 0; li < sizeof(langs) / sizeof(langs[0]); li++) {
+        CBMLanguage lang = langs[li];
+        cbm_registry_t *r = cbm_registry_new();
+        cbm_registry_add_lang(r, "Foo", "proj.a.Foo", "Class", lang, false);
+        cbm_registry_add_lang(r, "Foo$", "proj.a.Foo$", "Class", lang, false);
+        cbm_registry_add_lang(r, "m", "proj.a.Foo$.m", "Method", lang, false);
+        cbm_registry_add_lang(r, "m", "proj.b.Bar.m", "Method", CBM_LANG_JAVA, false);
+
+        const char *keys[] = {"Foo"};
+        const char *vals[] = {"proj.a.Foo"};
+        /* Without companion rules the import path gives up and the bare-name
+         * scorer picks the import-nearest candidate at suffix_match confidence;
+         * that verdict must stay exactly as it is. */
+        cbm_resolution_t res = cbm_registry_resolve(r, "Foo.m", "proj.app.Main", keys, vals, 1);
+        ASSERT_STR_EQ(res.strategy, "suffix_match");
+        ASSERT_STR_EQ(res.qualified_name, "proj.a.Foo$.m");
+
+        res = cbm_registry_resolve(r, "Foo.m", "proj.a", NULL, NULL, 0);
+        ASSERT_NULL(res.strategy);
+
+        res = cbm_registry_resolve(r, "Foo.m", "proj.elsewhere.X", NULL, NULL, 0);
+        ASSERT_NULL(res.strategy);
+        cbm_registry_free(r);
+
+        /* Unique candidate: the receiver chain `Foo` must not be read as the
+         * ancestor `Foo$`. */
+        r = cbm_registry_new();
+        cbm_registry_add_lang(r, "Foo", "proj.a.Foo", "Class", lang, false);
+        cbm_registry_add_lang(r, "Foo$", "proj.a.Foo$", "Class", lang, false);
+        cbm_registry_add_lang(r, "m", "proj.a.Foo$.m", "Method", lang, false);
+        res = cbm_registry_resolve(r, "Foo.m", "proj.elsewhere.X", NULL, NULL, 0);
+        ASSERT_NULL(res.strategy);
+        cbm_registry_free(r);
+    }
     PASS();
 }
 
@@ -3644,6 +4099,10 @@ SUITE(registry) {
     RUN_TEST(resolve_import_map_bare_alias);
     RUN_TEST(resolve_import_map_aliased_from_import);
     RUN_TEST(resolve_import_map_alias_with_suffix_hits_method);
+    RUN_TEST(resolve_scala_companion_owner_matches_class_name);
+    RUN_TEST(resolve_scala_companion_object_member_beats_class_twin);
+    RUN_TEST(resolve_scala_object_fence_does_not_reorder_ties);
+    RUN_TEST(resolve_java_ts_dollar_class_next_to_class_is_unchanged);
     RUN_TEST(swift_receiver_resolution_is_independent_of_registration_order);
     RUN_TEST(swift_manifest_root_targets_respect_nested_package_boundaries);
     RUN_TEST(swift_overload_labels_defaults_and_trailing_closure);
@@ -3655,6 +4114,10 @@ SUITE(registry) {
     RUN_TEST(resolve_unique_name);
     RUN_TEST(resolve_qualified_receiver_awareness);
     RUN_TEST(resolve_unresolved);
+    RUN_TEST(visual_basic_call_resolution_is_case_insensitive);
+    RUN_TEST(visual_basic_reference_resolution_is_case_insensitive);
+    RUN_TEST(visual_basic_exact_spelling_wins);
+    RUN_TEST(case_folding_is_visual_basic_only);
     RUN_TEST(resolve_many_nodes);
     /* Confidence band */
     RUN_TEST(confidence_band_high);
@@ -3663,6 +4126,14 @@ SUITE(registry) {
     /* Suffix match + import map suffix */
     RUN_TEST(resolve_suffix_match);
     RUN_TEST(resolve_caps_unresolvably_ambiguous_names);
+    RUN_TEST(resolve_qualified_callee_past_candidate_cap_issue2924);
+    RUN_TEST(resolve_past_cap_rust_dependency_root_abstains_issue2924);
+    RUN_TEST(resolve_past_cap_rust_sibling_namespace_and_import_resolve_issue2924);
+    RUN_TEST(resolve_past_cap_rust_project_import_name_resolves_issue2924);
+    RUN_TEST(resolve_past_cap_rust_method_call_abstains_issue2924);
+    RUN_TEST(resolve_past_cap_go_external_package_abstains_issue2924);
+    RUN_TEST(resolve_past_cap_ruby_external_constant_abstains_issue2924);
+    RUN_TEST(resolve_past_cap_base_name_leaves_members_out_issue2924);
     RUN_TEST(resolve_import_map_suffix);
     /* Import reachability */
     RUN_TEST(resolve_is_import_reachable);
@@ -3702,6 +4173,7 @@ SUITE(registry) {
     RUN_TEST(registry_receiver_gate_judges_value_receivers);
     RUN_TEST(registry_receiver_gate_runs_by_measured_language);
     RUN_TEST(registry_receiver_gate_judges_type_roots_at_import_fallback);
+    RUN_TEST(registry_scala_same_file_candidate_outranks_imported_namesake);
     RUN_TEST(call_onto_field_follows_language_and_shape);
     RUN_TEST(c_bare_call_does_not_weigh_field_namesakes);
     RUN_TEST(c_arrow_member_call_is_c_family_and_arrow_only);
@@ -3709,6 +4181,7 @@ SUITE(registry) {
     RUN_TEST(c_member_access_binds_by_owner_only);
     RUN_TEST(c_member_rule_covers_c_files_and_every_dot_h);
     RUN_TEST(java_call_never_binds_data_member);
+    RUN_TEST(call_never_names_data_gate);
     RUN_TEST(generated_member_registers_by_qn_only);
     RUN_TEST(generated_member_mark_on_defs_and_nodes);
     RUN_TEST(dynamic_suppress_drops_weak_method_matches);

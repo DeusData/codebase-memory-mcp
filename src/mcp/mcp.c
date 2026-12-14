@@ -571,17 +571,24 @@ static const tool_def_t TOOLS[] = {
 
     {"search_graph",
      "Find symbols via BM25 query, regex name/qn filters, or semantic_query. Rows keep "
-     "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS.",
+     "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS. "
+     "Known name, no label: omit query, use anchored name_pattern ^Name$.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
-     "\"query\":{\"type\":\"string\"},"
-     "\"label\":{\"type\":\"string\"},\"name_pattern\":{\"type\":\"string\"},\"qn_pattern\":{"
-     "\"type\":\"string\"},\"file_pattern\":{\"type\":\"string\"},"
+     "\"query\":{\"type\":\"string\",\"description\":\"BM25 full-text. Without label, Variable, "
+     "File, Folder, Project are excluded.\"},"
+     "\"label\":{\"type\":\"string\"},"
+     "\"name_pattern\":{\"type\":\"string\",\"description\":\"Symbol name regex; any label. "
+     "Anchor and escape literals: ^Name$.\"},"
+     "\"qn_pattern\":{\"type\":\"string\",\"description\":\"Qualified name regex.\"},"
+     "\"file_pattern\":{\"type\":\"string\",\"description\":\"Path glob: * and ? match "
+     "across /; without wildcards, matches a path substring. ASCII case-insensitive.\"},"
      "\"kind\":{\"type\":\"string\",\"description\":\"Resource kind, e.g. Deployment.\"},"
      "\"namespace\":{\"type\":\"string\",\"description\":\"Resource namespace.\"},"
      "\"relationship\":{\"type\":\"string\"},\"min_degree\":{\"type\":\"integer\"},"
      "\"max_degree\":{\"type\":\"integer\"},\"exclude_entry_points\":{\"type\":\"boolean\"},"
      "\"include_connected\":{\"type\":\"boolean\"},\"semantic_query\":{"
-     "\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Not with query.\"},"
+     "\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keywords; [] ignored; "
+     "else omit query.\"},"
      "\"semantic_limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":0,"
      "\"maximum\":500},"
      "\"semantic_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0,"
@@ -729,7 +736,7 @@ static const tool_def_t TOOLS[] = {
      "\"target_node_id\":{\"type\":\"integer\",\"minimum\":1,"
      "\"description\":\"Requires entry_node_id.\"},"
      "\"expected_generation\":{\"type\":\"string\",\"minLength\":1,"
-     "\"description\":\"Required generation.\"},"
+     "\"description\":\"Optional stale guard.\"},"
      "\"include_behavior_evidence\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"system_structure only.\"},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
@@ -797,7 +804,7 @@ static const tool_def_t TOOLS[] = {
      "\"project\"]}"},
 
     {"check_index_coverage",
-     "Best-effort exact-path/scope coverage and freshness, paged separately. full diagnostics "
+     "Best-effort exact-path/scope coverage and freshness; needs paths/scopes. full diagnostics "
      "adds raw detail. Clean is not proof of completeness.",
      "{\"type\":\"object\",\"properties\":{"
      "\"project\":{\"type\":\"string\"},"
@@ -1915,6 +1922,8 @@ struct cbm_mcp_server {
     void *snapshot_read_test_context;
     cbm_mcp_snippet_capture_test_hook_fn snippet_capture_test_hook;
     void *snippet_capture_test_context;
+    cbm_mcp_project_scan_test_hook_fn project_scan_test_hook;
+    void *project_scan_test_context;
 #endif
     bool read_batch_tool; /* this request's store reads run in a read batch */
     size_t search_output_limit_override;
@@ -2295,6 +2304,16 @@ void cbm_mcp_server_set_snippet_capture_test_hook(cbm_mcp_server_t *srv,
     srv->snippet_capture_test_hook = hook;
     srv->snippet_capture_test_context = context;
 }
+
+void cbm_mcp_server_set_project_scan_test_hook(cbm_mcp_server_t *srv,
+                                               cbm_mcp_project_scan_test_hook_fn hook,
+                                               void *context) {
+    if (!srv) {
+        return;
+    }
+    srv->project_scan_test_hook = hook;
+    srv->project_scan_test_context = context;
+}
 #endif
 
 /* ── Cache dir + project DB path helpers ───────────────────────── */
@@ -2337,7 +2356,7 @@ static bool db_internal_project_name(const char *full_path, char *name_out, size
  * equals `project`, returning an open store handle (caller owns it) or NULL.
  * Used only when <project>.db is absent or its internal name differs from the
  * passed name (drifted filename). Defined below. */
-static cbm_store_t *resolve_store_fallback_scan(const char *project);
+static cbm_store_t *resolve_store_fallback_scan(cbm_mcp_server_t *srv, const char *project);
 
 static bool reserve_unique_corrupt_pending(const char *path, char *pending, size_t pending_size,
                                            char *backup, size_t backup_size) {
@@ -2699,7 +2718,7 @@ static cbm_store_t *resolve_store_internal(cbm_mcp_server_t *srv, const char *pr
      * cache dir for the db whose sole internal project name equals `project` and
      * adopt it. Runs ONLY on the fallback — the common fast path is unchanged.
      * No match → NULL (a genuine typo stays not-found). */
-    cbm_store_t *scanned = resolve_store_fallback_scan(project);
+    cbm_store_t *scanned = resolve_store_fallback_scan(srv, project);
     if (scanned) {
         srv->store = scanned;
         srv->owns_store = true;
@@ -2722,9 +2741,15 @@ static cbm_store_t *resolve_store(cbm_mcp_server_t *srv, const char *project) {
 /* Forward decl — definition lives below in handle_trace_call_path's helpers. */
 static void free_node_contents(cbm_node_t *n);
 
+/* Forward decl: defined below with the other cache-directory scans. */
+static bool project_scan_should_stop(cbm_mcp_server_t *srv, const char *db_file);
+
 /* Scan cache dir for .db files, writing comma-separated quoted names into out.
- * Returns the number of projects found. */
-static int collect_db_project_names(const char *dir_path, char *out, size_t out_sz) {
+ * Returns the number of projects found. It opens every project database, so
+ * it stops like the other cache scans once the request is cancelled and sets
+ * *cancelled (#2796). srv may be NULL (no request scope). */
+static int collect_db_project_names(cbm_mcp_server_t *srv, const char *dir_path, char *out,
+                                    size_t out_sz, bool *cancelled) {
     int count = 0;
     int offset = 0;
     cbm_dir_t *d = cbm_opendir(dir_path);
@@ -2736,6 +2761,10 @@ static int collect_db_project_names(const char *dir_path, char *out, size_t out_
         const char *n = entry->name;
         if (!cbm_is_project_index_db(n)) {
             continue;
+        }
+        if (project_scan_should_stop(srv, n)) {
+            *cancelled = true;
+            break;
         }
         /* #704: advertise the db's INTERNAL project name, not its filename, and
          * skip ghost/empty/corrupt dbs — so the hint lists names the user can
@@ -2800,17 +2829,22 @@ static void add_git_context_json(yyjson_mut_doc *doc, yyjson_mut_val *obj, const
     cbm_git_context_free(&ctx);
 }
 
-/* Build a helpful error listing available projects. Caller must free() result. */
-static char *build_project_list_error(const char *reason) {
+/* Build a helpful error listing available projects. Caller must free() result.
+ * srv may be NULL (no request scope). A cancelled request gets the bare reason:
+ * a partial list would mislead, and nobody is waiting for it (#2796). */
+static char *build_project_list_error(cbm_mcp_server_t *srv, const char *reason) {
     char dir_path[CBM_SZ_1K];
     cache_dir(dir_path, sizeof(dir_path));
 
     char projects[CBM_SZ_4K] = "";
-    int count = collect_db_project_names(dir_path, projects, sizeof(projects));
+    bool cancelled = false;
+    int count = collect_db_project_names(srv, dir_path, projects, sizeof(projects), &cancelled);
 
     enum { ERR_BUF_SZ = 5120 };
     char buf[ERR_BUF_SZ];
-    if (count > 0) {
+    if (cancelled) {
+        snprintf(buf, sizeof(buf), "{\"error\":\"%s\"}", reason);
+    } else if (count > 0) {
         /* #1690: say how to pick the project, so an agent that guessed a repo
          * or folder name can recover instead of dropping the graph. */
         snprintf(buf, sizeof(buf),
@@ -2841,9 +2875,31 @@ static char *build_missing_project_error(void) {
 /* Pick the right no-store error: a NULL project means the argument was missing
  * (clearer message); a non-NULL project that didn't resolve means it's
  * unknown/unindexed (list the available ones). */
-static char *build_no_store_error(const char *project) {
-    return project ? build_project_list_error("project not found or not indexed")
+static char *build_no_store_error(cbm_mcp_server_t *srv, const char *project) {
+    return project ? build_project_list_error(srv, "project not found or not indexed")
                    : build_missing_project_error();
+}
+
+/* The state of the daemon's queued or running index job for `project`
+ * ("queued" or "running"), or NULL when there is none. The returned string
+ * points into a static table. */
+static const char *project_pending_index_state(cbm_mcp_server_t *srv, const char *project) {
+    if (!srv || !srv->index_status_provider || !project) {
+        return NULL;
+    }
+    char *status = srv->index_status_provider(srv->index_status_context, project);
+    yyjson_doc *doc = status ? yyjson_read(status, strlen(status), 0) : NULL;
+    const char *state =
+        yyjson_get_str(yyjson_ptr_get(yyjson_doc_get_root(doc), "/structuredContent/state"));
+    const char *pending = NULL;
+    if (state && strcmp(state, "queued") == 0) {
+        pending = "queued";
+    } else if (state && strcmp(state, "running") == 0) {
+        pending = "running";
+    }
+    yyjson_doc_free(doc);
+    safe_free(status); /* the provider's tool result, not a core block */
+    return pending;
 }
 
 /* Same contract as build_no_store_error, but when the query-only resolve
@@ -2853,9 +2909,22 @@ static char *build_no_store_error_checked(cbm_mcp_server_t *srv, const char *pro
     if (srv->readonly_resolve_hit_corrupt && project &&
         strcmp(project, srv->readonly_corrupt_project) == 0) {
         return build_project_list_error(
-            "project store is corrupt (left untouched); run index_repository to rebuild it");
+            srv, "project store is corrupt (left untouched); run index_repository to rebuild it");
     }
-    return build_no_store_error(project);
+    /* #3132: an index job still building the store is not "no projects
+     * indexed": point the caller at the poll instead of a second index call. */
+    const char *pending = project_pending_index_state(srv, project);
+    if (pending) {
+        char buf[CBM_SZ_1K];
+        snprintf(buf, sizeof(buf),
+                 "{\"error\":\"project is still being indexed\",\"state\":\"%s\",\"hint\":\"An "
+                 "index job for this project is %s. Call index_repository with the same "
+                 "repo_path (or name) and status: true until state is succeeded, failed or "
+                 "cancelled, then retry.\"}",
+                 pending, pending);
+        return heap_strdup(buf);
+    }
+    return build_no_store_error(srv, project);
 }
 
 /* Bail with the right error when no store is available. */
@@ -2932,8 +3001,27 @@ static bool db_internal_project_name(const char *full_path, char *name_out, size
     return ok;
 }
 
+/* A cache-directory scan opens and queries every project database, so its
+ * cost grows with the cache, not with the request. It is the longest
+ * uninterruptible stretch of a hook request: one hook from a directory with no
+ * index walks up to HA_MAX_WALKUP ancestors, each a name miss that lands in
+ * resolve_store_fallback_scan, then lists the registry. Poll before each
+ * database so an abandoned request returns inside the daemon's join ceiling
+ * instead of forcing the fail-stop that drops every other session (#2796).
+ * Returns true when the scan must stop. srv may be NULL (no request scope). */
+static bool project_scan_should_stop(cbm_mcp_server_t *srv, const char *db_file) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (srv && srv->project_scan_test_hook) {
+        srv->project_scan_test_hook(srv->project_scan_test_context, db_file);
+    }
+#else
+    (void)db_file;
+#endif
+    return mcp_request_cancelled(srv);
+}
+
 /* resolve_store_fallback_scan — see forward declaration above resolve_store. */
-static cbm_store_t *resolve_store_fallback_scan(const char *project) {
+static cbm_store_t *resolve_store_fallback_scan(cbm_mcp_server_t *srv, const char *project) {
     char dir_path[CBM_SZ_1K];
     cache_dir(dir_path, sizeof(dir_path));
     cbm_dir_t *d = cbm_opendir(dir_path);
@@ -2946,6 +3034,9 @@ static cbm_store_t *resolve_store_fallback_scan(const char *project) {
         const char *n = entry->name;
         if (!cbm_is_project_index_db(n)) {
             continue;
+        }
+        if (project_scan_should_stop(srv, n)) {
+            break; /* cancelled: not-found is the answer the caller discards */
         }
         char full_path[CBM_SZ_2K];
         snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, n);
@@ -3119,7 +3210,6 @@ static void add_project_record_json(yyjson_mut_doc *doc, yyjson_mut_val *arr,
 /* list_projects: scan cache directory for .db files.
  * Each project is a single .db file — no central registry needed. */
 static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
-    (void)srv;
     bool metadata_only = false;
     yyjson_doc *args_doc = args ? yyjson_read(args, strlen(args), 0) : NULL;
     yyjson_val *args_root = args_doc ? yyjson_doc_get_root(args_doc) : NULL;
@@ -3154,11 +3244,16 @@ static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
     int record_count = 0;
     int record_cap = 0;
     bool oom = false;
+    bool cancelled = false;
     cbm_dirent_t *entry;
     while ((entry = cbm_readdir(d)) != NULL) {
         const char *name = entry->name;
         if (!cbm_is_project_index_db(name)) {
             continue;
+        }
+        if (project_scan_should_stop(srv, name)) {
+            cancelled = true;
+            break;
         }
         char full_path[CBM_SZ_2K];
         snprintf(full_path, sizeof(full_path), "%s/%s", dir_path, name);
@@ -3191,12 +3286,14 @@ static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
     }
     cbm_closedir(d);
 
-    if (oom) {
+    if (oom || cancelled) {
         for (int i = 0; i < record_count; i++) {
             project_record_clear(&records[i]);
         }
         free(records);
-        return cbm_mcp_text_result("out of memory while listing projects", true);
+        return cbm_mcp_text_result(cancelled ? "list_projects cancelled for this request"
+                                             : "out of memory while listing projects",
+                                   true);
     }
     /* An empty cache never allocates the record array, and qsort's base is
      * declared nonnull (glibc): skip the sort when there is nothing to order. */
@@ -3218,18 +3315,26 @@ static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
     int end = start + limit < record_count ? start + limit : record_count;
     if (!metadata_only) {
         for (int i = start; i < end; i++) {
+            /* Populating a row reopens its database and asks git for the
+             * branch, so the page is polled like the scan above. */
+            if (mcp_request_cancelled(srv)) {
+                cancelled = true;
+                break;
+            }
             if (!populate_project_record(dir_path, include_stats, &records[i])) {
                 oom = true;
                 break;
             }
         }
     }
-    if (oom) {
+    if (oom || cancelled) {
         for (int i = 0; i < record_count; i++) {
             project_record_clear(&records[i]);
         }
         free(records);
-        return cbm_mcp_text_result("failed to populate project page", true);
+        return cbm_mcp_text_result(cancelled ? "list_projects cancelled for this request"
+                                             : "failed to populate project page",
+                                   true);
     }
 
     bool wants_json = mcp_wants_json(args);
@@ -3359,7 +3464,8 @@ static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
 static char *verify_project_indexed(cbm_store_t *store, const char *project) {
     cbm_project_t proj_check = {0};
     if (cbm_store_get_project(store, project, &proj_check) != CBM_STORE_OK) {
-        char *err = build_project_list_error("project not indexed — run index_repository first");
+        char *err =
+            build_project_list_error(NULL, "project not indexed — run index_repository first");
         char *res = cbm_mcp_text_result(err, true);
         free(err);
         return res;
@@ -3372,7 +3478,7 @@ static char *verify_project_indexed(cbm_store_t *store, const char *project) {
  * independently-owned request-scoped read handles, while resolve_store caches
  * one handle on the server. Direct-name lookup stays the fast path; the
  * existing internal-name fallback preserves legacy renamed databases. */
-static cbm_store_t *compare_open_project_store(const char *project) {
+static cbm_store_t *compare_open_project_store(cbm_mcp_server_t *srv, const char *project) {
     char path[CBM_SZ_1K];
     project_db_path(project, path, sizeof(path));
     cbm_store_t *store = path[0] ? cbm_store_open_path_query(path) : NULL;
@@ -3384,7 +3490,7 @@ static cbm_store_t *compare_open_project_store(const char *project) {
         }
         cbm_store_close(store);
     }
-    return resolve_store_fallback_scan(project);
+    return resolve_store_fallback_scan(srv, project);
 }
 
 typedef struct {
@@ -3669,13 +3775,13 @@ static char *handle_compare_graphs(cbm_mcp_server_t *server, const char *args) {
         return compare_graphs_error("cancelled", "compare_graphs cancelled for this request");
     }
 
-    cbm_store_t *base_store = compare_open_project_store(base_project);
+    cbm_store_t *base_store = compare_open_project_store(server, base_project);
     if (!base_store) {
         free(base_project);
         free(target_project);
         return compare_graphs_error("project_not_indexed", "base project is not indexed");
     }
-    cbm_store_t *target_store = compare_open_project_store(target_project);
+    cbm_store_t *target_store = compare_open_project_store(server, target_project);
     if (!target_store) {
         cbm_store_close(base_store);
         free(base_project);
@@ -4730,7 +4836,7 @@ static sq_run_status_t run_semantic_query_core(const char *args, cbm_store_t *st
     yyjson_doc *args_doc = yyjson_read(args, strlen(args), 0);
     yyjson_val *args_root = args_doc ? yyjson_doc_get_root(args_doc) : NULL;
     yyjson_val *sq_val = args_root ? yyjson_obj_get(args_root, "semantic_query") : NULL;
-    if (out_present && sq_val) {
+    if (out_present && sq_val && (!yyjson_is_arr(sq_val) || yyjson_arr_size(sq_val) > 0)) {
         *out_present = true;
     }
     sq_run_status_t status = SQ_RUN_OK;
@@ -4760,10 +4866,11 @@ static sq_run_status_t run_semantic_query_core(const char *args, cbm_store_t *st
     return status;
 }
 
-static bool search_graph_arg_present(const char *args, const char *name) {
+static bool search_graph_semantic_query_present(const char *args) {
     yyjson_doc *doc = yyjson_read(args, strlen(args), 0);
     yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
-    bool present = root && yyjson_is_obj(root) && yyjson_obj_get(root, name) != NULL;
+    yyjson_val *sq_val = root ? yyjson_obj_get(root, "semantic_query") : NULL;
+    bool present = sq_val && (!yyjson_is_arr(sq_val) || yyjson_arr_size(sq_val) > 0);
     if (doc) {
         yyjson_doc_free(doc);
     }
@@ -5555,13 +5662,14 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
      * and return early. If FTS5 is unavailable or the query is empty after
      * tokenization, fall through to the regex path. */
     char *query = cbm_mcp_get_string_arg(args, "query");
-    if (query && search_graph_arg_present(args, "semantic_query")) {
+    if (query && search_graph_semantic_query_present(args)) {
         free(query);
         free(project);
         return cbm_mcp_text_result(
-            "query and semantic_query are mutually exclusive — use query for BM25 full-text "
-            "ranking or semantic_query for vector ranking, then issue a separate request for "
-            "the other mode.",
+            "query and semantic_query are mutually exclusive. For BM25 search, remove the "
+            "semantic_query key (an empty array is also accepted). For vector search, remove the "
+            "query key entirely. To run both modes, send two separate requests; do not retry "
+            "unchanged arguments.",
             true);
     }
     if (query && query[0]) {
@@ -5596,6 +5704,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     char *relationship = cbm_mcp_get_string_arg(args, "relationship");
     bool exclude_entry_points = cbm_mcp_get_bool_arg(args, "exclude_entry_points");
     bool include_connected = cbm_mcp_get_bool_arg(args, "include_connected");
+    bool prefer_definitions = cbm_mcp_get_bool_arg(args, "prefer_definitions");
     int min_degree = cbm_mcp_get_int_arg(args, "min_degree", CBM_NOT_FOUND);
     int max_degree = cbm_mcp_get_int_arg(args, "max_degree", CBM_NOT_FOUND);
 
@@ -5618,6 +5727,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         .relationship = relationship,
         .exclude_entry_points = exclude_entry_points,
         .include_connected = include_connected,
+        .prefer_definitions = prefer_definitions,
         .limit = limit,
         .offset = offset,
         .min_degree = min_degree,
@@ -5693,7 +5803,11 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     if (semantic_only && vcount == 0) {
         diagnostic_hint = "No semantic matches; use a moderate/full index or broader keywords.";
     } else if (!semantic_only && out.total == 0) {
-        if (has_filters) {
+        if (file_pattern && strpbrk(file_pattern, "^$|()")) {
+            /* file_pattern is a glob; regex metacharacters match literally. */
+            diagnostic_hint = "No results; file_pattern is a glob (* ? **), not a regex, so ^ $ | "
+                              "( ) are literal characters (e.g. src/ui/* instead of ^src/ui/).";
+        } else if (has_filters) {
             diagnostic_hint =
                 "No results match the current filters; broaden or remove filters and retry.";
         }
@@ -6278,7 +6392,7 @@ static char *handle_query_graph(cbm_mcp_server_t *srv, const char *args) {
         return cbm_mcp_text_result("project is required when graph=\"missed\"", true);
     }
     if (!store) {
-        char *_err = build_project_list_error("project not found or not indexed");
+        char *_err = build_project_list_error(srv, "project not found or not indexed");
         char *_res = cbm_mcp_text_result(_err, true);
         free(_err);
         free(cursor_arg);
@@ -9336,9 +9450,12 @@ static yyjson_doc *resolve_trace_edge_types(const char *args, const char *mode,
     static const char *mode_topology[] = {"INFRA_MAPS", "USAGE",   "DEPENDS_ON", "HANDLES",
                                           "DEFINES",    "DEPLOYS", "CONNECTS_TO"};
     /* deploy: what a CI job, script or Make rule starts (SPAWNS: scripts,
-     * make targets, programs), calls (CALLS: shell functions) and puts on a
-     * cluster (DEPLOYS) -- outbound from the job, inbound from a chart */
-    static const char *mode_deploy[] = {"DEPLOYS", "SPAWNS", "CALLS"};
+     * make targets, programs), calls (CALLS: shell functions), needs first
+     * (DEPENDS_ON: the rules a Make rule's prerequisites name; like every
+     * edge of the type also a chart's dependencies, compose and Terraform
+     * depends_on, a Dockerfile's base image) and puts on a cluster (DEPLOYS)
+     * -- outbound from the job, inbound from a chart */
+    static const char *mode_deploy[] = {"DEPLOYS", "SPAWNS", "CALLS", "DEPENDS_ON"};
     /* run: what a Service or workload runs -- traffic to the workload
      * (INFRA_MAPS), the Image its container runs (USAGE), the Dockerfile
      * that builds it and what that builds on (DEPENDS_ON), the program the
@@ -9546,7 +9663,22 @@ const char *cbm_mcp_edge_strategy_class(const char *strategy) {
     if (strncmp(strategy, "lsp_", 4) == 0) {
         return "lsp";
     }
-    if (strncmp(strategy, "php_", 4) == 0 || strncmp(strategy, "perl_", 5) == 0) {
+    /* The C# engine's last resort (cs_lsp.c) takes any free function of that
+     * short name in the registry, scored by a shared module prefix: a name
+     * guess, not a rule of the language. */
+    if (strcmp(strategy, "cs_free_func_fallback") == 0) {
+        return "heuristic";
+    }
+    /* Engines that resolve by their own language's rules: PHP, Perl, Ruby, C#. */
+    if (strncmp(strategy, "php_", 4) == 0 || strncmp(strategy, "perl_", 5) == 0 ||
+        strncmp(strategy, "ruby_", 5) == 0 || strncmp(strategy, "cs_", 3) == 0) {
+        return "language_rule";
+    }
+    /* The PROVEN answers of the shared scope layer, bound by the language's
+     * scope rules. Both names are written by src/pipeline/site_bind.c; its
+     * possible answers (include_scope_may, import_scope_may) stay heuristic.
+     * A rename there fails tool_trace_path_scope_layer_answer_is_language_rule. */
+    if (strcmp(strategy, "include_scope") == 0 || strcmp(strategy, "import_scope") == 0) {
         return "language_rule";
     }
     /* Everything else is a name/shape heuristic: callee_suffix,
@@ -10930,7 +11062,7 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         return cbm_mcp_text_result("function_name is required", true);
     }
     if (!store) {
-        char *_err = build_project_list_error("project not found or not indexed");
+        char *_err = build_project_list_error(srv, "project not found or not indexed");
         char *_res = cbm_mcp_text_result(_err, true);
         free(_err);
         free(func_name);
@@ -11058,6 +11190,16 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         cbm_store_free_nodes(nodes, 0);
         nodes = NULL;
         cbm_store_find_nodes_by_qn_base(store, project, func_name, false, &nodes, &node_count);
+    }
+    if (node_count == 0) {
+        cbm_store_free_nodes(nodes, 0);
+        nodes = NULL;
+        cbm_store_find_nodes_by_qn_suffix(store, project, func_name, &nodes, &node_count);
+    }
+    if (node_count == 0) {
+        cbm_store_free_nodes(nodes, 0);
+        nodes = NULL;
+        cbm_store_find_nodes_by_qn_base(store, project, func_name, true, &nodes, &node_count);
     }
 
     if (node_count == 0) {
@@ -15225,7 +15367,7 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
 
     cbm_store_t *store = resolve_store(srv, project);
     if (!store) {
-        char *error = build_project_list_error("project not found or not indexed");
+        char *error = build_project_list_error(srv, "project not found or not indexed");
         char *result = cbm_mcp_text_result(error, true);
         free(error);
         free(project);
@@ -15389,7 +15531,7 @@ static char *handle_get_code_snippet(cbm_mcp_server_t *srv, const char *args) {
 
     cbm_store_t *store = resolve_store(srv, project);
     if (!store) {
-        char *_err = build_project_list_error("project not found or not indexed");
+        char *_err = build_project_list_error(srv, "project not found or not indexed");
         char *_res = cbm_mcp_text_result(_err, true);
         free(_err);
         free(qn);
@@ -15462,10 +15604,17 @@ static char *handle_get_code_snippet(cbm_mcp_server_t *srv, const char *args) {
                                        args);
         }
     }
+    bool path_like = strchr(qn, '/') != NULL || strchr(qn, '\\') != NULL;
     free(qn);
     free(project);
     if (result) {
         return result;
+    }
+    if (path_like) {
+        return cbm_mcp_text_result(
+            "symbol not found: qualified_name looks like a file path. Use get_file_outline for a "
+            "file, or search_graph(name_pattern=\"...\") to find a symbol's qualified_name.",
+            true);
     }
 
     /* Nothing found — guide the caller toward search_graph */
@@ -15612,8 +15761,9 @@ static int search_result_cmp(const void *a, const void *b) {
 
 #define SEARCH_CODE_PATH_HINT                                                            \
     "no results; a file_pattern with '/' must match the whole repo-relative path (e.g. " \
-    "src/**/*.c); to scope by folder you can also use path_filter (regex on the "        \
-    "repo-relative path, e.g. ^src/cli/)"
+    "src/**/*.c), and {a,b} alternatives are not part of its glob; to scope by folder "  \
+    "or alternatives use path_filter (regex on the repo-relative path, e.g. ^src/cli/ "  \
+    "or \\.(c|h)$)"
 
 /* A file_pattern containing '/' is matched against the whole repo-relative path, like
  * search_graph's file_pattern: '*' and '**' match any run of characters including '/', a
@@ -17436,14 +17586,20 @@ static bool validate_windows_cmd_interpolation_arg(const char *s) {
 #endif
 }
 
-static bool validate_search_args(const char *root_path, const char *file_pattern) {
-    if (!validate_search_path_arg(root_path)) {
-        return false;
-    }
-    if (file_pattern && !validate_search_path_arg(file_pattern)) {
-        return false;
-    }
-    return true;
+/* The stored project root reaches a command line only on Windows, where the
+ * unscoped fallback and a file_pattern the scanner cannot prefilter run
+ * through cmd/PowerShell with root_path spliced in. POSIX never hands it to a
+ * shell: an indexed project is scanned in process, and the unscoped fallback
+ * runs as find/sort/grep argv stages (#2634). So on POSIX a root containing
+ * '$', ';' or '|' that index_repository accepted stays searchable (#3151).
+ * Line breaks stay rejected because the scan file list is newline-separated.
+ * file_pattern keeps its own check either way. */
+static bool validate_search_root(const char *root_path) {
+#ifdef _WIN32
+    return validate_search_path_arg(root_path);
+#else
+    return root_path && !strpbrk(root_path, "\r\n");
+#endif
 }
 
 /* Private scratch for one search_code scan: the grep -f pattern file and the
@@ -18146,7 +18302,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         }
         free(pattern);
         free(file_pattern);
-        char *_err = build_project_list_error("project is required");
+        char *_err = build_project_list_error(srv, "project is required");
         char *_res = cbm_mcp_text_result(_err, true);
         free(_err);
         return _res;
@@ -18160,13 +18316,14 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         free(pattern);
         free(project);
         free(file_pattern);
-        char *_err = build_project_list_error("project not found or not indexed");
+        char *_err = build_project_list_error(srv, "project not found or not indexed");
         char *_res = cbm_mcp_text_result(_err, true);
         free(_err);
         return _res;
     }
 
-    if (!validate_search_args(root_path, file_pattern)) {
+    bool root_ok = validate_search_root(root_path);
+    if (!root_ok || (file_pattern && !validate_search_path_arg(file_pattern))) {
         if (has_path_filter) {
             cbm_regfree(&path_regex);
         }
@@ -18174,7 +18331,12 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         free(pattern);
         free(project);
         free(file_pattern);
-        return cbm_mcp_text_result("path or file_pattern contains invalid characters", true);
+        return cbm_mcp_text_result(
+            root_ok ? "path or file_pattern contains invalid characters; file_pattern is a glob "
+                      "(*, ?, **), so use path_filter for a regex on the repo-relative path"
+                    : "project root_path contains characters search_code cannot pass to the scan "
+                      "command",
+            true);
     }
 
     /* issue #283: when regex=true, a syntactically invalid pattern (e.g. an
@@ -18216,7 +18378,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     /* If pattern contains whitespace and is not already a regex, convert to a
      * regex that matches all words in order: "foo bar baz" → "foo.*bar.*baz".
      * This avoids requiring the exact phrase as a contiguous substring. */
-    if (!use_regex && strchr(pattern, ' ')) {
+    if (!use_regex && strpbrk(pattern, " \t")) {
         size_t plen = strlen(pattern);
         /* Worst case: every char is a space → ".*" between each char */
         char *regex_pat = malloc(plen * 3 + 1);
@@ -18538,7 +18700,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         directory_output = directory_limit;
     }
     bool warn_literal_pipe = pat_has_pipe && !use_regex;
-    metrics.hint_path_filter = file_pattern && strchr(file_pattern, '/') && gm_count == 0;
+    metrics.hint_path_filter = file_pattern && strpbrk(file_pattern, "/{") && gm_count == 0;
     /* Every render below re-checks each result's file against the root; one
      * containment for the request keeps that to one resolution per file. */
     root_containment_t request_containment;
@@ -20687,21 +20849,34 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
     int hunk_count = 0;
     if (!seed_rows.failed && (want_symbols || seed_req.list)) {
         char hunk_cmd[CBM_SZ_2K];
+        int hunk_len;
 #ifdef _WIN32
-        snprintf(hunk_cmd, sizeof(hunk_cmd),
-                 "git -C \"%s\" diff --relative --unified=0 \"%s\" \"%s\" -- 2>NUL && "
-                 "git -C \"%s\" diff --relative --unified=0 -- 2>NUL",
-                 root_path, merge_base, head_oid, root_path);
+        hunk_len =
+            snprintf(hunk_cmd, sizeof(hunk_cmd),
+                     "git -C \"%s\" " CBM_TEST_IMPACT_GIT_PINS
+                     " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " \"%s\" \"%s\" -- 2>NUL && "
+                     "git -C \"%s\" " CBM_TEST_IMPACT_GIT_PINS
+                     " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " -- 2>NUL",
+                     root_path, merge_base, head_oid, root_path);
 #else
-        snprintf(hunk_cmd, sizeof(hunk_cmd),
-                 "git -C '%s' diff --relative --unified=0 '%s' '%s' -- 2>/dev/null && "
-                 "git -C '%s' diff --relative --unified=0 -- 2>/dev/null",
-                 root_path, merge_base, head_oid, root_path);
+        hunk_len =
+            snprintf(hunk_cmd, sizeof(hunk_cmd),
+                     "git -C '%s' " CBM_TEST_IMPACT_GIT_PINS
+                     " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " '%s' '%s' -- 2>/dev/null && "
+                     "git -C '%s' " CBM_TEST_IMPACT_GIT_PINS
+                     " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " -- 2>/dev/null",
+                     root_path, merge_base, head_oid, root_path);
 #endif
+        /* A root path long enough to truncate the command would run a cut-off
+         * git command (an error, or a flag list without --unified=0): skip hunk
+         * scoping instead, which leaves whole-file seeding. */
+        bool hunk_cmd_fits = hunk_len > 0 && (size_t)hunk_len < sizeof(hunk_cmd);
         char hunk_output_path[CBM_SZ_2K] = {0};
         cbm_proc_result_t hunk_result = {0};
         int hunk_run =
-            mcp_run_shell_command_cancellable(srv, hunk_cmd, hunk_output_path, &hunk_result);
+            hunk_cmd_fits
+                ? mcp_run_shell_command_cancellable(srv, hunk_cmd, hunk_output_path, &hunk_result)
+                : -1;
         bool hunk_cancelled = hunk_result.cancellation_requested || mcp_request_cancelled(srv);
         FILE *hfp = (!hunk_cancelled && hunk_run == 0 && hunk_result.exit_code == 0)
                         ? cbm_fopen(hunk_output_path, "rb")

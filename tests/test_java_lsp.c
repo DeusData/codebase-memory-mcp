@@ -1806,6 +1806,107 @@ TEST(jlsp_real_corpus_parity_90_percent) {
     PASS();
 }
 
+static char *build_wide_holder_java(CBMArena *a, int num_fields) {
+    enum { SRC_CAP = 65536, NUM_ENUM_CONSTS = 200 };
+    char *src = (char *)cbm_arena_alloc(a, SRC_CAP);
+    if (!src) {
+        return NULL;
+    }
+    size_t pos = 0;
+#define APPEND_FMT(...)                                           \
+    do {                                                          \
+        int n_ = snprintf(src + pos, SRC_CAP - pos, __VA_ARGS__); \
+        if (n_ < 0 || (size_t)n_ >= (size_t)SRC_CAP - pos) {      \
+            return NULL;                                          \
+        }                                                         \
+        pos += (size_t)n_;                                        \
+    } while (0)
+
+    APPEND_FMT("public class Holder {\n");
+    for (int i = 0; i < num_fields - 2; i++) {
+        APPEND_FMT("  public String f%d;\n", i);
+    }
+    if (num_fields >= 2) {
+        APPEND_FMT("  public String f%d, f%d;\n", num_fields - 2, num_fields - 1);
+    }
+    APPEND_FMT("  public static class Inner {\n"
+               "    public String innerVal;\n"
+               "  }\n"
+               "}\n"
+               "enum Code {\n");
+    for (int i = 0; i < NUM_ENUM_CONSTS; i++) {
+        APPEND_FMT("  C%d%s\n", i, i + 1 < NUM_ENUM_CONSTS ? "," : ";");
+    }
+    if (num_fields >= 250) {
+        APPEND_FMT("  public String label() { return \"x\"; }\n"
+                   "}\n"
+                   "class Runner {\n"
+                   "  public int run(Holder h, Holder.Inner in, Code c) {\n"
+                   "    int a = h.f0.length();\n"
+                   "    int b = h.f249.length();\n"
+                   "    int d = h.f%d.length();\n"
+                   "    int e = h.f%d.length();\n"
+                   "    String u = in.innerVal.toUpperCase();\n"
+                   "    String t = c.label().trim();\n"
+                   "    return a + b + d + e + u.length() + t.length();\n"
+                   "  }\n"
+                   "}\n",
+                   num_fields - 2, num_fields - 1);
+    } else {
+        APPEND_FMT("  public String label() { return \"x\"; }\n"
+                   "}\n");
+    }
+#undef APPEND_FMT
+    return src;
+}
+
+/* Regression test: a wide Java class with many fields must populate registry
+ * field arrays in O(F) arena space (batching once per class instead of
+ * reallocating field_names/field_types on every field) and still resolve
+ * fields across the class, multi-declarator fields, nested classes, and wide
+ * enums. */
+TEST(jlsp_wide_class_fields_linear_arena) {
+    CBMArena src_arena;
+    cbm_arena_init(&src_arena);
+
+    char *src0 = build_wide_holder_java(&src_arena, 0);
+    char *src100 = build_wide_holder_java(&src_arena, 100);
+    char *src500 = build_wide_holder_java(&src_arena, 500);
+    ASSERT_NOT_NULL(src0);
+    ASSERT_NOT_NULL(src100);
+    ASSERT_NOT_NULL(src500);
+
+    CBMFileResult *r0 = extract_java(src0);
+    CBMFileResult *r100 = extract_java(src100);
+    CBMFileResult *r500 = extract_java(src500);
+    ASSERT_NOT_NULL(r0);
+    ASSERT_NOT_NULL(r100);
+    ASSERT_NOT_NULL(r500);
+
+    ASSERT_GTE(require_resolved(r500, "Runner.run", "String.length"), 0);
+    ASSERT_GTE(require_resolved(r500, "Runner.run", "String.toUpperCase"), 0);
+    ASSERT_GTE(require_resolved(r500, "Runner.run", "Code.label"), 0);
+    ASSERT_GTE(require_resolved(r500, "Runner.run", "String.trim"), 0);
+    /* 4 Holder field .length() + innerVal.toUpperCase() + c.label() + .trim()
+     * + u.length() + t.length() = 9 resolved calls. */
+    ASSERT_GTE(count_resolved(r500), 9);
+
+    /* Going from 100 to 500 fields (5x) must grow r->arena linearly (~5x),
+     * not quadratically (~12x+ with per-field append_field_to_class). */
+    size_t b0 = cbm_arena_total(&r0->arena);
+    size_t b100 = cbm_arena_total(&r100->arena);
+    size_t b500 = cbm_arena_total(&r500->arena);
+    ASSERT_GT(b100, b0);
+    ASSERT_GT(b500, b100);
+    ASSERT_LT(b500 - b0, 7 * (b100 - b0));
+
+    cbm_free_result(r0);
+    cbm_free_result(r100);
+    cbm_free_result(r500);
+    cbm_arena_destroy(&src_arena);
+    PASS();
+}
+
 /* ── Suite registration ──────────────────────────────────────────── */
 
 void suite_java_lsp(void) {
@@ -1958,6 +2059,7 @@ void suite_java_lsp(void) {
     /* User-class fields on non-this receivers. */
     RUN_TEST(jlsp_user_field_method);
     RUN_TEST(jlsp_user_field_chain);
+    RUN_TEST(jlsp_wide_class_fields_linear_arena);
 
     /* Real-corpus 90% parity benchmark (multi-class realistic Java). */
     RUN_TEST(jlsp_real_corpus_parity_90_percent);

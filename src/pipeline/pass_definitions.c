@@ -21,6 +21,7 @@ enum { PD_SWIFT_PROPS_MARGIN = 80 };
 #include <stdint.h>
 #include <ctype.h>
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/site_bind.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
 #include "foundation/mem_core.h" /* cbm_alloc/cbm_free: the grown properties buffer */
@@ -687,7 +688,9 @@ int cbm_pipeline_create_env_configures_for_file(cbm_pipeline_ctx_t *ctx,
 /* Create IMPORTS edges for one file's imports.  Mirrors the resolution
  * logic in pass_parallel.c register_and_link_def — keep the two in sync. */
 static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result,
-                                        const char *rel, CBMHashTable *namespace_map) {
+                                        const char *rel, CBMLanguage language,
+                                        CBMHashTable *namespace_map,
+                                        const cbm_scala_index_t *scala_index) {
     int count = 0;
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
     const cbm_gbuf_node_t *source_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
@@ -704,8 +707,8 @@ static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileRe
             if (!imp->module_path) {
                 continue;
             }
-            const cbm_gbuf_node_t *target =
-                cbm_pipeline_resolve_import_node(ctx, rel, file_qn, imp, namespace_map);
+            const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_node(
+                ctx, rel, file_qn, language, imp, namespace_map, scala_index);
             if (target && target->id != source_node->id) {
                 char esc_ln[CBM_SZ_128];
                 cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
@@ -1096,15 +1099,16 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
 
         /* Studio Export XML is transformed to one cacheable aggregate so later
          * passes see the same calls/usages/semantic carriers as native UDL. */
+        CBMIncludeScope include_scope = cbm_pipeline_include_scope(ctx);
         CBMFileResult *result =
             cbm_pipeline_test_force_extract_null(ctx, lang) ? NULL
             : lang == CBM_LANG_OBJECTSCRIPT_EXPORT
                 ? cbm_pipeline_extract_objectscript_export(source, source_len, ctx->project_name,
                                                            rel, ctx->macro_table, NULL)
-                : cbm_extract_file_ex_with_tests(source, source_len, lang, ctx->project_name, rel,
-                                                 CBM_EXTRACT_BUDGET, NULL,
-                                                 NULL /* no extra defines or include paths */,
-                                                 ctx->macro_table, NULL, ctx->test_declarations);
+                : cbm_extract_file_ex_with_tests(
+                      source, source_len, lang, ctx->project_name, rel, CBM_EXTRACT_BUDGET, NULL,
+                      NULL /* no extra defines or include paths */, ctx->macro_table, NULL,
+                      ctx->test_declarations, &include_scope);
         free(source);
 
         if (!cbm_pipeline_test_extraction_ok(ctx, lang, result)) {
@@ -1182,7 +1186,8 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
              * resolve to defs already in the graph, but the file's
              * own defs are now persisted before the lookup. No namespace
              * map is available without the cache (single-file scope). */
-            total_imports += create_import_edges_for_file(ctx, result, rel, NULL);
+            total_imports +=
+                create_import_edges_for_file(ctx, result, rel, files[i].language, NULL, NULL);
             create_channel_edges_for_file(ctx, result, rel);
             cbm_pipeline_diagram_arrows(ctx, result);
             cbm_pipeline_create_env_configures_for_file(ctx, result, rel);
@@ -1204,16 +1209,19 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
     if (local_cache) {
         /* Build a namespace/package → File-QN map so that namespace imports
          * (C# `using`, Java/Kotlin `import`, PHP `use`) resolve to the file
-         * that declares the namespace. */
-        const char **rels = (const char **)calloc((size_t)file_count, sizeof(char *));
-        if (rels) {
+         * that declares the namespace, and the Scala top-level index. */
+        CBMHashTable *namespace_map = NULL;
+        cbm_scala_index_t *scala_index = NULL;
+        const char **namespaces =
+            cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)file_count * sizeof(char *));
+        if (namespaces) {
             for (int i = 0; i < file_count; i++) {
-                rels[i] = files[i].rel_path;
+                namespaces[i] = local_cache[i] ? local_cache[i]->namespace_name : NULL;
             }
+            cbm_pipeline_import_maps_build(ctx, files, file_count, namespaces, &namespace_map,
+                                           &scala_index);
+            cbm_free(CBM_MEM_CLASS_OTHER, namespaces);
         }
-        CBMHashTable *namespace_map =
-            cbm_pipeline_namespace_map_build(ctx->project_name, local_cache, rels, file_count);
-        free(rels);
         for (int i = 0; i < file_count; i++) {
             if (cbm_pipeline_check_cancel(ctx)) {
                 break;
@@ -1222,13 +1230,33 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             if (!result) {
                 continue;
             }
-            total_imports +=
-                create_import_edges_for_file(ctx, result, files[i].rel_path, namespace_map);
+            total_imports += create_import_edges_for_file(
+                ctx, result, files[i].rel_path, files[i].language, namespace_map, scala_index);
             create_channel_edges_for_file(ctx, result, files[i].rel_path);
             cbm_pipeline_diagram_arrows(ctx, result);
             cbm_pipeline_create_env_configures_for_file(ctx, result, files[i].rel_path);
         }
-        /* Publish instead of free — see the twin in pass_parallel.c (#1355). */
+        /* The shared layer's scope (site_bind.h): every file is extracted and
+         * its IMPORTS made; built once, before any resolver. The route that
+         * runs the resolvers frees it. Mirrors pipeline.c's parallel route. */
+        if (!ctx->site_scope) {
+            struct timespec st;
+            cbm_clock_gettime(CLOCK_MONOTONIC, &st);
+            ctx->site_scope = cbm_pipeline_site_scope_build(ctx, files, file_count, local_cache,
+                                                            NULL, 0, NULL, 0);
+            if (ctx->site_scope) {
+                struct timespec now;
+                cbm_clock_gettime(CLOCK_MONOTONIC, &now);
+                long ms = (long)((now.tv_sec - st.tv_sec) * CBM_MSEC_PER_SEC +
+                                 (now.tv_nsec - st.tv_nsec) / CBM_NSEC_PER_MSEC);
+                char ms_buf[CBM_SZ_32];
+                snprintf(ms_buf, sizeof(ms_buf), "%ld", ms);
+                cbm_log_info("pass.timing", "pass", "site_scope", "elapsed_ms", ms_buf);
+            }
+        }
+        /* Publish instead of free — see the twin in pass_parallel.c (#1355).
+         * Only the Scala index is pass-local. */
+        cbm_pipeline_import_maps_free(NULL, scala_index);
         cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
         cbm_pipeline_set_nsmap(namespace_map);
         if (owns_local_cache) {
@@ -1239,6 +1267,13 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             }
             cbm_free(CBM_MEM_CLASS_EXTRACT, local_cache);
         }
+    } else if (!ctx->site_scope) {
+        /* No result cache (its allocation failed): no scope of the shared
+         * layer either, so every site keeps main's answer, as for a language
+         * without a row (never a wrong answer; the parallel route, which always
+         * has its cache, answers). Logged so a run that degraded shows it. */
+        cbm_log_warn("site_bind.scope_skipped", "reason", "no_result_cache", "effect",
+                     "main_decides_every_site");
     }
 
     cbm_registry_build_swift_owners(ctx->registry, ctx->gbuf, ctx->repo_path, ctx->excluded_dirs,

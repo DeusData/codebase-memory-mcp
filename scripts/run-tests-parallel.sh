@@ -215,9 +215,14 @@ fi
 shard_filter() {
     awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" '
         BEGIN {
-            nh = split("store_arch daemon_runtime incremental cli extraction " \
+            nh = split("store_arch daemon_runtime incremental cli cli_b extraction " \
                        "watcher daemon_ipc subprocess httpd py_lsp_stress " \
-                       "grammar_regression mcp daemon_frontend pipeline", h, " ")
+                       "grammar_regression mcp mcp_supervisor daemon_frontend " \
+                       "pipeline pipeline_b pipeline_c pipeline_d " \
+                       "c_lsp c_lsp_b doc_mentions doc_mentions_b doc_mentions_d doc_mentions_e " \
+                       "test_impact_git test_impact_git_b test_impact_git_c " \
+                       "complexity complexity_b grammar_probe_f grammar_probe_f_b " \
+                       "java_type_scope java_type_scope_b pipeline_semantic_manifest_repro_b", h, " ")
         }
         { present[$0] = NR; lines[NR] = $0 }
         END {
@@ -261,7 +266,7 @@ shard_filter() {
 # that 40 sits >=2x from both the linear and quadratic signals, so inflating it
 # would move the test toward the very thing it exists to catch. Quiet is the
 # fix, and at ~22s the suite is cheap to run alone.
-SERIAL_SUITES="cli subprocess watcher incremental httpd ui index_resilience mcp \
+SERIAL_SUITES="cli cli_b subprocess watcher incremental httpd ui index_resilience mcp_supervisor \
     extraction \
     stack_overflow_a stack_overflow_b stack_overflow_c \
     index_supervisor daemon_application daemon_runtime daemon_frontend \
@@ -353,7 +358,7 @@ run_wave "$PAR_FILE" "$JOBS"
 # the FLEX group's small fixed overlap is load the measurement would absorb.
 # Strictly sequential is what makes its verdict a function of the code instead
 # of the scheduler.
-TAIL_EXCL="cli mcp index_supervisor daemon_application daemon_runtime \
+TAIL_EXCL="cli cli_b mcp_supervisor index_supervisor daemon_application daemon_runtime \
     daemon_frontend daemon_bootstrap daemon_ipc extraction"
 is_tail_excl() {
     case " $TAIL_EXCL " in *" $1 "*) return 0 ;; *) return 1 ;; esac
@@ -399,7 +404,11 @@ TOTAL_SKIP=$(awk -F'skip=' '{split($2,a," "); s+=a[1]} END{print s+0}' "$RESULTS
 BAD_RC=$(grep -cv ' rc=0 ' "$RESULTS_FILE" || true)
 
 echo "── 8 slowest suites ──"
-sort -t= -k6 -rn "$RESULTS_FILE" | head -8
+# Field 6 of "name rc=N pass=N fail=N skip=N secs=N" split on '=' is secs.
+# The separator is its own argument: uutils sort (Rust coreutils, on newer
+# runner images) reads the attached form -t= as an inline "=value" with an
+# empty value and rejects it, which left this table empty.
+sort -t '=' -k6,6 -rn "$RESULTS_FILE" | head -8
 grep -v ' rc=0 ' "$RESULTS_FILE" || true
 for f in $(grep -v ' rc=0 ' "$RESULTS_FILE" | awk '{print $1}'); do
     suite_failure_summary "$f" "$LOGDIR/$f.log"

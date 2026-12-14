@@ -28,6 +28,7 @@
 #include "cpp_branch_views.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"  // cbm_fopen — crash-supervisor per-file marker write
+#include "foundation/limits.h"     // cbm_max_file_bytes — headers read by the #include lookup
 #include "foundation/hash_table.h" // CBMHashTable — crash-supervisor quarantine set
 #include "foundation/str_util.h"   // cbm_json_escape — variants file_path
 #include "tree_sitter/api.h" // TSParser, TSNode, TSTree, TSInput, TSLanguage, TSPoint, TSParseOptions, TSParseState
@@ -164,7 +165,8 @@ static bool py_namespace_fact_valid(const CBMPyNamespaceFact *f) {
     case CBM_PY_NS_UNKNOWN:
         return !f->local_name && !f->module_name && !f->member_name &&
                (f->reason == CBM_PY_NS_REASON_COMPOUND || f->reason == CBM_PY_NS_REASON_EFFECT ||
-                f->reason == CBM_PY_NS_REASON_UNSUPPORTED || f->reason == CBM_PY_NS_REASON_PARSE);
+                f->reason == CBM_PY_NS_REASON_UNSUPPORTED || f->reason == CBM_PY_NS_REASON_PARSE ||
+                f->reason == CBM_PY_NS_REASON_IMPORT);
     case CBM_PY_NS_ALL_UNKNOWN:
         return !f->local_name && !f->module_name && !f->member_name &&
                (f->reason == CBM_PY_NS_REASON_VALUE || f->reason == CBM_PY_NS_REASON_EFFECT ||
@@ -404,6 +406,11 @@ void cbm_imports_push(CBMImportArray *arr, CBMArena *a, CBMImport imp) {
     arr->items[arr->count++] = imp;
 }
 
+void cbm_scope_events_push(CBMScopeEventArray *arr, CBMArena *a, CBMScopeEvent ev) {
+    GROW_ARRAY(arr, a);
+    arr->items[arr->count++] = ev;
+}
+
 bool cbm_imports_local_span_binds_runtime_name(const CBMImportArray *imports, const char *name,
                                                size_t len) {
     if (!imports || !name) {
@@ -506,6 +513,7 @@ typedef struct {
     uint32_t length;
     /* #2078: serve one "\n" at offset `length` -- see cbm_parse_source. */
     bool virtual_newline;
+    bool has_nul;
 } CBMStringInput;
 
 static const char *cbm_string_read(void *payload, uint32_t byte, TSPoint point,
@@ -520,8 +528,20 @@ static const char *cbm_string_read(void *payload, uint32_t byte, TSPoint point,
         *bytes_read = 0;
         return "";
     }
-    *bytes_read = self->length - byte;
-    return self->string + byte;
+    const char *chunk = self->string + byte;
+    uint32_t remaining = self->length - byte;
+    if (self->has_nul) {
+        if (*chunk == '\0') {
+            *bytes_read = 1;
+            return "\x01";
+        }
+        const char *nul = memchr(chunk, '\0', remaining);
+        if (nul) {
+            remaining = (uint32_t)(nul - chunk);
+        }
+    }
+    *bytes_read = remaining;
+    return chunk;
 }
 
 /* Where the parser stands after reading all `len` real bytes. */
@@ -560,7 +580,8 @@ static TSPoint cbm_source_end_point(const char *source, uint32_t len) {
  * A file that is empty or already ends in "\n" is parsed exactly as before. */
 TSTree *cbm_parse_source(TSParser *parser, const char *source, uint32_t source_len,
                          TSParseOptions opts) {
-    CBMStringInput input = {source, source_len, source_len > 0 && source[source_len - 1] != '\n'};
+    CBMStringInput input = {source, source_len, source_len > 0 && source[source_len - 1] != '\n',
+                            source_len > 0 && memchr(source, '\0', source_len) != NULL};
     TSInput ts_input = {&input, cbm_string_read, TSInputEncodingUTF8, NULL};
     TSTree *tree = ts_parser_parse_with_options(parser, NULL, ts_input, opts);
     if (tree && input.virtual_newline) {
@@ -3319,14 +3340,58 @@ CBMFileResult *cbm_extract_file(const char *source, int source_len, CBMLanguage 
     return r;
 }
 
+/* The grammars built on tree-sitter-c: same set as cbm_conditional_block_types
+ * minus C#, which has no backslash line splices. */
+static bool c_splice_lang(CBMLanguage language) {
+    return language == CBM_LANG_C || language == CBM_LANG_CPP || language == CBM_LANG_CUDA ||
+           language == CBM_LANG_OBJC || language == CBM_LANG_GLSL || language == CBM_LANG_HLSL ||
+           language == CBM_LANG_ISPC || language == CBM_LANG_SLANG;
+}
+
+/* #1546: these grammars read a backslash line splice inside a string literal
+ * as an escape_sequence, `\` plus one character. With CRLF line endings that
+ * character is the CR, the LF then ends the literal, and the rest of the
+ * function, often the rest of the file, becomes one ERROR region.
+ * Each `\` CR LF becomes space `\` LF: the same length, the line break in the
+ * same place, so offsets and line numbers still refer to the file on disk and
+ * the next line is byte-identical. Copied only when a splice is found. The
+ * cross-file C/C++ LSP pass reads the file again and applies it too. */
+const char *cbm_c_mask_crlf_splices(CBMArena *a, const char *source, int source_len) {
+    if (!a || !source) {
+        return source;
+    }
+    char *out = NULL;
+    for (int i = 0; i + PAIR_LEN < source_len; i++) {
+        if (source[i] != '\\' || source[i + SKIP_ONE] != '\r' || source[i + PAIR_LEN] != '\n') {
+            continue;
+        }
+        if (!out) {
+            out = (char *)cbm_arena_alloc(a, (size_t)source_len + SKIP_ONE);
+            if (!out) {
+                return source;
+            }
+            memcpy(out, source, (size_t)source_len);
+            out[source_len] = '\0';
+        }
+        out[i] = ' ';
+        out[i + SKIP_ONE] = '\\';
+        i += PAIR_LEN;
+    }
+    return out ? out : source;
+}
+
 /* The bytes the grammar parses. PHP that leaves PHP mode (`?> markup <?php`)
- * is parsed with its markup blanked (#2000); the rewrite keeps the length and
- * every line break, so offsets and line numbers still refer to the file on
- * disk. Every other language parses the file as it is. */
+ * is parsed with its markup blanked (#2000), and a C-family line splice before
+ * a CRLF is rewritten (#1546); both rewrites keep the length and every line
+ * break, so offsets and line numbers still refer to the file on disk. Every
+ * other language parses the file as it is. */
 static const char *extract_parse_bytes(CBMArena *a, CBMLanguage language, const char *source,
                                        int source_len) {
     if (language == CBM_LANG_PHP) {
         return cbm_php_mask_inline_html(a, source, source_len);
+    }
+    if (c_splice_lang(language)) {
+        return cbm_c_mask_crlf_splices(a, source, source_len);
     }
     return source;
 }
@@ -3391,6 +3456,70 @@ static uint64_t swift_error_lines(TSTree *tree, const char *source, int source_l
         lines += regions.ends[i] - regions.starts[i] + SKIP_ONE;
     }
     return lines;
+}
+
+/* The lines a tree reads as errors, as the parse-coverage report counts them:
+ * a root that is itself ERROR is the whole file. */
+static uint64_t groovy_error_lines(TSTree *tree, const char *source, int source_len) {
+    TSNode root = ts_tree_root_node(tree);
+    if (strcmp(ts_node_type(root), "ERROR") == 0) {
+        return cbm_source_line_count(source, source_len);
+    }
+    return swift_error_lines(tree, source, source_len);
+}
+
+/* Groovy: tree-sitter-groovy reads a doc comment (one opened by a slash and
+ * two stars) as a groovy_doc node, which its grammar admits only in some
+ * places. Before a class member it is a syntax error that can cost the class
+ * and every member after it, when the comment text does not end in a period
+ * (`{@inheritDoc}`; nextflow: about a fifth of its methods). As a plain block
+ * comment it parses. The view replaces the second star of each such
+ * opener with a space: same length, so every byte offset and point is the
+ * source's own, and node text, read from the real source, keeps the doc opener
+ * (docstrings stay doc comments). An opener followed at once by a slash is the
+ * empty comment and is left alone. Returns `source` when nothing changes. */
+static const char *groovy_mask_doc_comments(CBMArena *a, const char *source, int source_len) {
+    char *view = NULL;
+    for (int i = 0; i + 2 < source_len; i++) {
+        if (source[i] != '/' || source[i + 1] != '*' || source[i + 2] != '*' ||
+            (i + 3 < source_len && source[i + 3] == '/')) {
+            continue;
+        }
+        if (!view) {
+            view = (char *)cbm_arena_alloc(a, (size_t)source_len + 1);
+            if (!view) {
+                return source;
+            }
+            memcpy(view, source, (size_t)source_len);
+            view[source_len] = '\0';
+        }
+        view[i + 2] = ' ';
+    }
+    return view ? view : source;
+}
+
+/* Keep the doc-comment view's parse only when it reads more of the file. */
+static TSTree *groovy_retry_doc_parse(CBMArena *a, TSParser *parser, TSTree *tree,
+                                      CBMLanguage language, const char *source, int source_len,
+                                      TSParseOptions opts) {
+    if (!tree || language != CBM_LANG_GROOVY || !ts_node_has_error(ts_tree_root_node(tree))) {
+        return tree;
+    }
+    const char *view = groovy_mask_doc_comments(a, source, source_len);
+    if (view == source) {
+        return tree;
+    }
+    ts_parser_reset(parser);
+    TSTree *retry = cbm_parse_source(parser, view, (uint32_t)source_len, opts);
+    if (retry && groovy_error_lines(retry, view, source_len) <
+                     groovy_error_lines(tree, source, source_len)) {
+        ts_tree_delete(tree);
+        return retry;
+    }
+    if (retry) {
+        ts_tree_delete(retry);
+    }
+    return tree;
 }
 
 /* Masking can also make a file read worse: an `#error` line from a dropped
@@ -3779,14 +3908,118 @@ static void cbm_swift_type_imports(CBMFileResult *result, CBMLanguage language) 
     }
 }
 
-static CBMFileResult *extract_file_ex_body(const char *source, int source_len, CBMLanguage language,
-                                           const char *project, const char *rel_path,
-                                           int64_t timeout_micros, const char **extra_defines,
-                                           const char **include_paths,
-                                           const CBMMacroTable *macro_table,
-                                           const CBMReturnTypeTable *return_type_table,
-                                           CBMArena *scratch,
-                                           const cbm_test_declarations_t *test_declarations) {
+/* ── #include lookup of the preprocessed pass (#2993) ──────────────
+ * Quoted #include names of the C-family second pass resolve against the
+ * indexed repository: preprocessor.cpp hands over a normalised, root-relative
+ * name, and the header is read only when it is one of the files the index run
+ * covers (CBMIncludeScope.is_indexed; discovery has already applied its rules:
+ * no symlinks or junctions, ignore files, skipped directories), within the
+ * per-file size cap. Every file the expansion depends on is therefore in the
+ * run's manifest. Paths are UTF-8, opened through cbm_fopen. */
+static char *include_tree_read(const void *userdata, const char *rel_path, size_t *out_len) {
+    const CBMIncludeScope *scope = (const CBMIncludeScope *)userdata;
+    if (!rel_path[0] || !scope->is_indexed || !scope->is_indexed(scope->userdata, rel_path)) {
+        return NULL;
+    }
+    size_t root_len = strlen(scope->root);
+    bool sep =
+        root_len > 0 && scope->root[root_len - 1] != '/' && scope->root[root_len - 1] != '\\';
+    char path[CBM_SZ_4K];
+    int written = snprintf(path, sizeof(path), "%s%s%s", scope->root, sep ? "/" : "", rel_path);
+    if (written < 0 || (size_t)written >= sizeof(path)) {
+        return NULL;
+    }
+    FILE *f = cbm_fopen(path, "rb");
+    if (!f) {
+        return NULL;
+    }
+    long size = fseek(f, 0, SEEK_END) == 0 ? ftell(f) : -1;
+    if (size < 0 || size > cbm_max_file_bytes() || fseek(f, 0, SEEK_SET) != 0) {
+        (void)fclose(f);
+        return NULL;
+    }
+    char *data = (char *)cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)size + 1);
+    size_t got = data && size > 0 ? fread(data, 1, (size_t)size, f) : 0;
+    (void)fclose(f);
+    if (data) {
+        data[got] = '\0';
+        *out_len = got;
+    }
+    return data;
+}
+
+static void include_tree_release(const void *userdata, char *data) {
+    (void)userdata;
+    cbm_free(CBM_MEM_CLASS_EXTRACT, data);
+}
+
+/* result->included_files from what the preprocessed pass's lookup read. An
+ * allocation failure marks the result as failed: a missing list would let an
+ * incremental refresh skip this file after one of its headers changed. */
+static void record_included_files(CBMArena *a, CBMFileResult *result,
+                                  const CBMPreprocessedSource *pp) {
+    if (!pp || pp->included_count <= 0) {
+        return;
+    }
+    const char **list =
+        (const char **)cbm_arena_alloc(a, ((size_t)pp->included_count + 1) * sizeof(char *));
+    for (int i = 0; list && i < pp->included_count; i++) {
+        list[i] = cbm_arena_strdup(a, pp->included_files[i]);
+        if (!list[i]) {
+            list = NULL;
+        }
+    }
+    if (!list) {
+        result->has_error = true;
+        return;
+    }
+    list[pp->included_count] = NULL;
+    result->included_files = list;
+}
+
+static int test_span_order(const void *left, const void *right) {
+    const CBMTestSpan *a = left;
+    const CBMTestSpan *b = right;
+    if (a->start_line != b->start_line) {
+        return a->start_line < b->start_line ? -1 : 1;
+    }
+    if (a->end_line != b->end_line) {
+        return a->end_line < b->end_line ? -1 : 1;
+    }
+    return strcmp(a->qualified_name, b->qualified_name);
+}
+
+/* The raw view's GoogleTest definitions (recorded by the def walk), sorted, the
+ * preprocessor's line map, and the index of the preprocessed view's top-level
+ * definitions that map onto them, for that view of the same file. NULL when
+ * the raw view named no test or the map is missing. */
+static const CBMTestSpanMap *pp_test_span_map(CBMTestSpanMap *map, CBMExtractCtx *raw,
+                                              const CBMPreprocessedSource *pp, TSNode pp_root) {
+    if (raw->test_span_count <= 0 || !pp->original_line_by_expanded_line ||
+        !pp->belongs_to_main_file) {
+        return NULL;
+    }
+    qsort(raw->test_spans, (size_t)raw->test_span_count, sizeof(CBMTestSpan), test_span_order);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    cbm_test_span_test_count((uint64_t)raw->test_span_count);
+#endif
+    *map = (CBMTestSpanMap){raw->test_spans,
+                            raw->test_span_count,
+                            pp->original_line_by_expanded_line,
+                            pp->belongs_to_main_file,
+                            pp->expanded_line_count,
+                            NULL,
+                            0};
+    cbm_test_span_index_view(map, raw->scratch ? raw->scratch : raw->arena, pp_root);
+    return map;
+}
+
+static CBMFileResult *extract_file_ex_body(
+    const char *source, int source_len, CBMLanguage language, const char *project,
+    const char *rel_path, int64_t timeout_micros, const char **extra_defines,
+    const char **include_paths, const CBMMacroTable *macro_table,
+    const CBMReturnTypeTable *return_type_table, CBMArena *scratch,
+    const cbm_test_declarations_t *test_declarations, const CBMIncludeScope *include_scope) {
     // Allocate result on heap (arena inside for all string data)
     CBMFileResult *result = cbm_result_alloc();
     if (!result) {
@@ -3799,6 +4032,7 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
         language == CBM_LANG_PYTHON ? CBM_PY_NS_NOT_CAPTURED : CBM_PY_NS_NOT_APPLICABLE;
     cbm_work_arena_take(&result->arena);
     CBMArena *a = &result->arena;
+    result->cpp_test_macro_names = cbm_cpp_test_macro_names_on(language, test_declarations);
     if (!cbm_test_declarations_validate(result, test_declarations)) {
         return result;
     }
@@ -3960,6 +4194,7 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
                       ts_parser_set_included_ranges(parser, sql_kept.items, sql_kept.count);
     TSTree *tree = cbm_parse_source(parser, source, (uint32_t)source_len, opts);
     tree = swift_retry_conditional_parse(a, parser, tree, language, source, source_len, opts);
+    tree = groovy_retry_doc_parse(a, parser, tree, language, source, source_len, opts);
     if (sql_ranged) {
         (void)ts_parser_set_included_ranges(parser, NULL, 0);
     }
@@ -4046,7 +4281,23 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
     cbm_test_declarations_finish(&ctx);
     cbm_extract_imports(&ctx);
     cbm_extract_python_namespace_facts(&ctx);
-    cbm_extract_unified(&ctx);
+    // The scope facts (extract_scope.c) step on the unified walk's cursor: one
+    // traversal of the tree for both. Begin reads the file's definitions and
+    // imports here, before the unified walk: nothing the unified walk runs may
+    // add or change a definition or an import.
+    CBMScopeWalk *scope = cbm_scope_begin(&ctx);
+    bool scope_alone = false;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* CBM_TEST_SCOPE_SOLO: the scope walk on its own after the unified walk,
+     * the other side of the tests that compare the two routes. */
+    const char *scope_solo = getenv("CBM_TEST_SCOPE_SOLO");
+    scope_alone = scope_solo && scope_solo[0];
+#endif
+    cbm_extract_unified_scoped(&ctx, scope_alone ? NULL : scope);
+    if (scope_alone) {
+        cbm_scope_walk_tree(scope);
+    }
+    cbm_scope_end(scope);
     cbm_swift_type_imports(result, language);
     if (cbm_lang_needs_cpp_branch_views(language)) {
         extract_cpp_branch_views(&ctx, ts_lang, timeout_micros);
@@ -4179,8 +4430,12 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
         char export_cands[CBM_EXPORT_MACRO_MAX][CBM_EXPORT_MACRO_NAME_MAX];
         int export_cand_count =
             cbm_export_macro_candidates(source, source_len, export_cands, CBM_EXPORT_MACRO_MAX);
+        CBMIncludeReader include_reader = {include_tree_read, include_tree_release, include_scope};
+        bool include_lookup = include_scope && include_scope->root && include_scope->root[0];
         CBMPreprocessedSource *preprocessed = cbm_preprocess_with_map(
-            source, source_len, rel_path, extra_defines, include_paths, language != CBM_LANG_C);
+            source, source_len, rel_path, extra_defines, include_paths, language != CBM_LANG_C,
+            include_lookup ? &include_reader : NULL);
+        record_included_files(a, result, preprocessed);
         if (preprocessed && preprocessed->source) {
             char *expanded = preprocessed->source;
             int expanded_len = (int)strlen(expanded);
@@ -4194,7 +4449,7 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
             TSParser *pp_parser = get_thread_parser(ts_lang, language);
             if (pp_parser) {
                 ts_parser_reset(pp_parser);
-                CBMStringInput pp_input = {expanded, (uint32_t)expanded_len, false};
+                CBMStringInput pp_input = {expanded, (uint32_t)expanded_len, false, false};
                 TSInput pp_ts_input = {
                     &pp_input,
                     cbm_string_read,
@@ -4208,6 +4463,12 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
                     TSNode pp_root = ts_tree_root_node(pp_tree);
 
                     // Build context for expanded source — extract only calls via unified extractor
+                    /* The raw view's GoogleTest definitions, so that this
+                     * view names their bodies the same way however the
+                     * expanded head reads (cbm_test_span_owner_qn). */
+                    CBMTestSpanMap pp_map;
+                    const CBMTestSpanMap *pp_spans =
+                        pp_test_span_map(&pp_map, &ctx, preprocessed, pp_root);
                     CBMExtractCtx pp_ctx = {
                         .arena = a,
                         .scratch = scratch,
@@ -4223,6 +4484,7 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
                          * cannot acquire a raw configured definition identity. */
                         .test_declarations = test_declarations,
                         .test_declarations_raw_source = false,
+                        .pp_test_spans = pp_spans,
                     };
                     // Re-run unified extraction on expanded source.
                     // This adds macro-expanded calls; duplicates with original calls are
@@ -4244,7 +4506,8 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
                     // block). Runs in every mode.
                     if (!result->lsp_skipped) {
                         cbm_run_c_lsp(a, result, expanded, expanded_len, pp_root,
-                                      language != CBM_LANG_C, CBM_SOURCE_ORIGIN_PREPROCESSED);
+                                      language != CBM_LANG_C, CBM_SOURCE_ORIGIN_PREPROCESSED,
+                                      pp_spans);
                     }
 
                     /* All C-LSP emitters stamp origin directly so rewrite-time
@@ -4695,6 +4958,7 @@ static CBMFileResult *extract_file_ex_body(const char *source, int source_len, C
      * miss, and a fully recovered file is not flagged at all. Detection aid
      * only: the absence of this flag is NOT a completeness guarantee. */
     if (ts_node_has_error(root)) {
+        result->tree_has_error = true; /* before any region counts as recovered */
         cbm_error_regions_t regs = {{0}, {0}, 0, 0};
         if (strcmp(ts_node_type(root), "ERROR") == 0) {
             cbm_error_regions_push(&regs, root); /* whole file unparseable */
@@ -4849,14 +5113,15 @@ CBMFileResult *cbm_extract_file_ex(const char *source, int source_len, CBMLangua
                                    const CBMReturnTypeTable *return_type_table) {
     return cbm_extract_file_ex_with_tests(source, source_len, language, project, rel_path,
                                           timeout_micros, extra_defines, include_paths, macro_table,
-                                          return_type_table, NULL);
+                                          return_type_table, NULL, NULL);
 }
 
 CBMFileResult *cbm_extract_file_ex_with_tests(
     const char *source, int source_len, CBMLanguage language, const char *project,
     const char *rel_path, int64_t timeout_micros, const char **extra_defines,
     const char **include_paths, const CBMMacroTable *macro_table,
-    const CBMReturnTypeTable *return_type_table, const cbm_test_declarations_t *test_declarations) {
+    const CBMReturnTypeTable *return_type_table, const cbm_test_declarations_t *test_declarations,
+    const CBMIncludeScope *include_scope) {
     CBMArena scratch;
     if (tl_scratch_live && tl_scratch_slot) {
         scratch = *tl_scratch_slot;
@@ -4867,7 +5132,7 @@ CBMFileResult *cbm_extract_file_ex_with_tests(
     }
     CBMFileResult *result = extract_file_ex_body(
         source, source_len, language, project, rel_path, timeout_micros, extra_defines,
-        include_paths, macro_table, return_type_table, &scratch, test_declarations);
+        include_paths, macro_table, return_type_table, &scratch, test_declarations, include_scope);
     /* Even early parse/quarantine exits publish conservative Python metadata.
      * No tree is reparsed, and existing best-effort extraction flags stay intact. */
     if (result && language == CBM_LANG_PYTHON &&

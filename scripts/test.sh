@@ -243,7 +243,7 @@ assert_test_runner_build_config() {
     fi
 }
 
-print_env "test.sh"
+print_env "test.sh" --cpu
 
 # ── TSan mode (--tsan): the data-race gate ──
 # One entry for every venue: CI's tsan jobs and the compose test-tsan service
@@ -351,6 +351,21 @@ bash "$ROOT/tests/test_vt_candidate_selection_contract.sh"
 
 echo "=== Step 0s: release gate-chain ordering contract ==="
 bash "$ROOT/tests/test_release_gate_chain_contract.sh"
+
+echo "=== Step 0s2: release plan (version, channel, environment) contract ==="
+bash "$ROOT/tests/test_release_plan_contract.sh"
+
+echo "=== Step 0s3: release-candidate reconcile contract ==="
+bash "$ROOT/tests/test_rc_reconcile_contract.sh"
+
+echo "=== Step 0s4: release retry policy contract ==="
+bash "$ROOT/tests/test_release_retry_policy_contract.sh"
+
+echo "=== Step 0s4b: release retry controller contract ==="
+bash "$ROOT/tests/test_release_retry_controller_contract.sh"
+
+echo "=== Step 0s5: release flow wiring contract ==="
+bash "$ROOT/tests/test_release_rc_flow_contract.sh"
 
 echo "=== Step 0t: test runtime isolation contract (#1691) ==="
 bash "$ROOT/tests/test_runtime_isolation_contract.sh"
@@ -533,6 +548,13 @@ CBM_TEST_BINARY="$WATCHDOG_BINARY" bash "$ROOT/tests/test_worker_watchdog.sh"
 # preserve that response instead of misreporting exit_nonzero as a file crash.
 echo "=== Step 5c: worker error-response transport regression ==="
 CBM_TEST_BINARY="$WATCHDOG_BINARY" bash "$ROOT/tests/test_worker_error_response.sh"
+
+# Step 5c2 (#2683): a hook client is admitted without hashing its own image,
+# falls back to hashing itself only when the daemon cannot examine it, and a
+# refused hook names the running daemon; asserted on the bytes-hashed count
+# and the notices the seam-bearing binary reports.
+echo "=== Step 5c2: hook client image proof and fallback (#2683) ==="
+CBM_TEST_BINARY="$WATCHDOG_BINARY" bash "$ROOT/tests/test_hook_no_self_hash.sh"
 
 # Step 5d (#1388) is DELIBERATELY NOT GATING HERE — see
 # tests/test_hook_conflict_notice.sh for the full what-was-tried record.

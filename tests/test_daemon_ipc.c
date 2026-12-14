@@ -53,6 +53,15 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sched.h> /* #1830 userns real smoke: unshare(CLONE_NEWUSER). */
+#if defined(__has_include) && __has_include(<linux/landlock.h>)
+#include <linux/landlock.h> /* #3014 Landlock real smoke. */
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#if defined(SYS_landlock_create_ruleset) && defined(SYS_landlock_add_rule) && \
+    defined(SYS_landlock_restrict_self)
+#define IPC_TEST_HAS_LANDLOCK 1
+#endif
+#endif
 #endif
 #ifdef __APPLE__
 #include <membership.h>
@@ -4023,11 +4032,16 @@ TEST(daemon_ipc_posix_record_publication_windows_recover_from_crash) {
         cbm_daemon_ipc_posix_publication_stage_t stage;
         bool marker;
         bool linked;
+        bool renumber;
     } cases[] = {
-        {CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_TEMP_SYNCED, false, false},
-        {CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_RECORD_LINKED, false, true},
-        {CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_TEMP_SYNCED, true, false},
-        {CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_RECORD_LINKED, true, true},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_TEMP_SYNCED, false, false, false},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_RECORD_LINKED, false, true, false},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_TEMP_SYNCED, true, false, false},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_RECORD_LINKED, true, true, false},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_TEMP_SYNCED, false, false, true},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_RECORD_LINKED, false, true, true},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_TEMP_SYNCED, true, false, true},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_RECORD_LINKED, true, true, true},
     };
     bool case_ok[sizeof(cases) / sizeof(cases[0])] = {0};
 
@@ -4108,6 +4122,20 @@ TEST(daemon_ipc_posix_record_publication_windows_recover_from_crash) {
                 ? lstat(pending_path, &pending_status) == 0 && S_ISREG(pending_status.st_mode) &&
                       pending_status.st_nlink == 1
                 : lstat(identity_path, &marker_status) != 0 && errno == ENOENT;
+
+        if (cases[index].renumber && temp_found && preceding_record_shape) {
+            const char *records[] = {temp_path, cases[index].marker ? pending_path : NULL};
+            for (size_t record = 0; record < 2 && records[record]; record++) {
+                int fd = open(records[record], O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+                ASSERT_GT(fd, -1);
+                unsigned char device_byte;
+                ASSERT_EQ(pread(fd, &device_byte, 1, 8), 1);
+                device_byte ^= 1;
+                ASSERT_EQ(pwrite(fd, &device_byte, 1, 8), 1);
+                ASSERT_EQ(fsync(fd), 0);
+                ASSERT_EQ(close(fd), 0);
+            }
+        }
 
         int startup_result =
             crashed ? cbm_daemon_ipc_startup_lock_try_acquire(endpoint, &startup) : -1;
@@ -5394,6 +5422,99 @@ TEST(daemon_ipc_posix_private_directory_rejects_world_writable_ancestor) {
     PASS();
 }
 
+/* #3014: a process confined by Landlock that may not list "/", or any other
+ * ancestor of its private directory, must still be able to secure that
+ * directory. The walk used to open every ancestor O_RDONLY|O_DIRECTORY, which
+ * Landlock counts as listing, so it failed at "/" in any sandbox that handles
+ * LANDLOCK_ACCESS_FS_READ_DIR without granting it on the root; the daemon then
+ * exited with "could not load saved runtime settings".
+ *
+ * The child handles READ_DIR only and is granted it beneath this test's own
+ * parent directory, then creates and secures a private directory below it.
+ * Exit protocol, as the userns smoke: 0 secured, 1 refused, 2 Landlock is not
+ * available in this kernel, 3 the harness could not build its sandbox. */
+TEST(daemon_ipc_linux_private_directory_secures_inside_landlock_issue3014) {
+#ifdef IPC_TEST_HAS_LANDLOCK
+    char parent[TEST_PATH_CAP] = {0};
+    char cache[TEST_PATH_CAP] = {0};
+    bool paths_ok = false;
+    if (ipc_test_parent_new(parent, "private-cache-landlock")) {
+        int cache_written = snprintf(cache, sizeof(cache), "%s/cache", parent);
+        paths_ok = cache_written > 0 && cache_written < (int)sizeof(cache);
+    }
+    if (!paths_ok) {
+        ipc_test_remove_flat_dir(parent);
+        FAIL("could not create the Landlock smoke's parent directory");
+    }
+
+    pid_t child = fork();
+    if (child == 0) {
+        struct landlock_ruleset_attr ruleset = {.handled_access_fs = LANDLOCK_ACCESS_FS_READ_DIR};
+        int ruleset_fd = (int)syscall(SYS_landlock_create_ruleset, &ruleset, sizeof(ruleset), 0U);
+        if (ruleset_fd < 0) {
+            /* 2: the kernel has no Landlock; 4: the environment refuses it
+             * (EPERM, e.g. a container's seccomp filter); 3: anything else. */
+            _exit(errno == ENOSYS || errno == EOPNOTSUPP ? 2 : errno == EPERM ? 4 : 3);
+        }
+        struct landlock_path_beneath_attr beneath = {
+            .allowed_access = LANDLOCK_ACCESS_FS_READ_DIR,
+            .parent_fd = open(parent, O_PATH | O_CLOEXEC),
+        };
+        if (beneath.parent_fd < 0 ||
+            syscall(SYS_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &beneath, 0U) !=
+                0 ||
+            prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+            syscall(SYS_landlock_restrict_self, ruleset_fd, 0U) != 0) {
+            _exit(3);
+        }
+        /* The sandbox must be real, or a pass below would prove nothing:
+         * listing "/" is refused from here on. */
+        int root_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (root_fd >= 0 || errno != EACCES) {
+            _exit(3);
+        }
+        _exit(cbm_daemon_ipc_private_directory_secure(cache) ? 0 : 1);
+    }
+    int status = 0;
+    if (child > 0) {
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    }
+    struct stat secured = {0};
+    bool hardened = lstat(cache, &secured) == 0 && S_ISDIR(secured.st_mode) &&
+                    secured.st_uid == geteuid() && (secured.st_mode & 07777) == 0700;
+    (void)rmdir(cache);
+    ipc_test_remove_flat_dir(parent);
+
+    if (child < 0) {
+        FAIL("fork failed for the Landlock smoke");
+    }
+    if (!WIFEXITED(status)) {
+        FAIL("Landlock probe did not exit normally (signalled) -- not a security verdict");
+    }
+    if (WEXITSTATUS(status) == 2) {
+        SKIP_PLATFORM("Landlock is not available in this Linux kernel");
+    }
+    if (WEXITSTATUS(status) == 4) {
+        SKIP_PLATFORM("this environment refuses Landlock (EPERM from landlock_create_ruleset, "
+                      "e.g. a container's seccomp filter); the sandbox cannot be built here");
+    }
+    if (WEXITSTATUS(status) == 3) {
+        FAIL("Landlock smoke could not build a sandbox that refuses listing /");
+    }
+    if (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 1) {
+        char unexpected[128];
+        (void)snprintf(unexpected, sizeof(unexpected),
+                       "Landlock probe exited %d -- not a security verdict", WEXITSTATUS(status));
+        FAIL(unexpected);
+    }
+    ASSERT_EQ(0, WEXITSTATUS(status));
+    ASSERT_TRUE(hardened);
+    PASS();
+#else
+    SKIP_PLATFORM("Landlock needs Linux with <linux/landlock.h> and the landlock syscall numbers");
+#endif
+}
+
 TEST(daemon_ipc_posix_private_log_rejects_symlinks_and_is_owner_only) {
     char parent[TEST_PATH_CAP] = {0};
     char logs[TEST_PATH_CAP] = {0};
@@ -6158,7 +6279,104 @@ TEST(daemon_ipc_listen_failure_names_errno_and_path) {
 }
 #endif
 
+/* #2931: a reboot can renumber the block device holding a persistent runtime
+ * directory. The retained socket keeps its inode and ctime but reports a new
+ * st_dev, so the persisted identity must be rebased before corroboration. */
+TEST(daemon_ipc_posix_stale_cleanup_after_device_renumbering_issue2931) {
+#ifdef _WIN32
+    PASS();
+#else
+    static const char key[] = "8f7e6d5c4b3a2910";
+    /* Committed pair, partial cleanup, pending before/after linking, then
+     * records with a wrong inode/ctime or conflicting device IDs. */
+    for (int scenario = 0; scenario < 8; scenario++) {
+        char parent[TEST_PATH_CAP] = {0};
+        char runtime_dir[TEST_PATH_CAP] = {0};
+        char socket_path[TEST_PATH_CAP] = {0};
+        char anchor_path[TEST_PATH_CAP] = {0};
+        char record_path[TEST_PATH_CAP] = {0};
+        cbm_daemon_ipc_posix_publication_stage_t stage =
+            scenario == 2   ? CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_DURABLE
+            : scenario == 3 ? CBM_DAEMON_IPC_POSIX_PUBLICATION_STABLE_DURABLE
+            : scenario >= 6 ? CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_DURABLE
+                            : CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_REMOVED;
+        ASSERT_TRUE(ipc_test_parent_new(parent, "device-renumber"));
+        cbm_daemon_ipc_endpoint_t *endpoint = cbm_daemon_ipc_endpoint_new(key, parent);
+        ASSERT_NOT_NULL(endpoint);
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+        ipc_test_copy_path(socket_path, cbm_daemon_ipc_endpoint_address(endpoint));
+        ASSERT_TRUE(ipc_test_socket_anchor_path(anchor_path, runtime_dir, key));
+        ASSERT_TRUE(scenario == 2 || scenario == 3
+                        ? ipc_test_socket_pending_path(record_path, socket_path)
+                        : ipc_test_socket_identity_path(record_path, socket_path));
+        cbm_daemon_ipc_posix_publication_hook_set_for_test(ipc_test_publication_crash_hook, &stage);
+        pid_t child = fork();
+        if (child == 0) {
+            (void)cbm_daemon_ipc_listen(endpoint);
+            _exit(99);
+        }
+        cbm_daemon_ipc_posix_publication_hook_set_for_test(NULL, NULL);
+        ASSERT_GT(child, 0);
+        int child_status = 0;
+        while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
+        ASSERT_TRUE(WIFEXITED(child_status));
+        ASSERT_EQ(WEXITSTATUS(child_status), 40 + (int)stage);
+
+        /* The v2 record stores little-endian device at byte 8, inode at 16,
+         * ctime seconds at 24. Change only the persisted device to simulate a
+         * remount; touching the socket would change the ctime under test. */
+        int fd = open(record_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        ASSERT_GT(fd, -1);
+        unsigned char bytes[104];
+        ASSERT_EQ(pread(fd, bytes, sizeof(bytes), 0), sizeof(bytes));
+        bytes[8] ^= 1;
+        if (scenario == 4) {
+            bytes[16] ^= 1;
+        } else if (scenario == 5) {
+            bytes[24] ^= 1;
+        }
+        ASSERT_EQ(pwrite(fd, bytes, sizeof(bytes), 0), sizeof(bytes));
+        ASSERT_EQ(fsync(fd), 0);
+        ASSERT_EQ(close(fd), 0);
+        if (scenario == 1) {
+            ASSERT_EQ(unlink(socket_path), 0);
+        }
+        if (scenario == 7) {
+            char pending_path[TEST_PATH_CAP] = {0};
+            ASSERT_TRUE(ipc_test_socket_pending_path(pending_path, socket_path));
+            fd = open(pending_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+            ASSERT_GT(fd, -1);
+            ASSERT_EQ(pread(fd, bytes, sizeof(bytes), 0), sizeof(bytes));
+            bytes[8] ^= 1;
+            ASSERT_EQ(pwrite(fd, bytes, sizeof(bytes), 0), sizeof(bytes));
+            ASSERT_EQ(fsync(fd), 0);
+            ASSERT_EQ(close(fd), 0);
+        }
+
+        cbm_daemon_ipc_startup_lock_t *startup = NULL;
+        ASSERT_EQ(cbm_daemon_ipc_startup_lock_try_acquire(endpoint, &startup), 1);
+        int result = cbm_daemon_ipc_stale_generation_cleanup(endpoint, startup);
+        cbm_daemon_ipc_startup_lock_release(&startup);
+        struct stat status;
+        bool anchor_exists = lstat(anchor_path, &status) == 0;
+        bool record_exists = lstat(record_path, &status) == 0;
+        bool stable_exists = lstat(socket_path, &status) == 0;
+        cbm_daemon_ipc_endpoint_free(endpoint);
+        ipc_test_remove_tree(runtime_dir, parent);
+        if (scenario >= 4 && scenario <= 6) {
+            ASSERT_EQ(result, scenario == 6 ? 0 : -1);
+            ASSERT_TRUE(anchor_exists && record_exists && stable_exists);
+        } else {
+            ASSERT_EQ(result, 1);
+            ASSERT_FALSE(anchor_exists || record_exists || stable_exists);
+        }
+    }
+    PASS();
+#endif
+}
+
 SUITE(daemon_ipc) {
+    RUN_TEST(daemon_ipc_posix_stale_cleanup_after_device_renumbering_issue2931);
     RUN_TEST(daemon_ipc_pending_timeout_race_returns_completed_io);
     RUN_TEST(daemon_ipc_pending_wait_failure_cancels_and_drains);
     RUN_TEST(daemon_ipc_pending_timeout_cancelled_returns_timeout);
@@ -6240,6 +6458,7 @@ SUITE(daemon_ipc) {
     RUN_TEST(daemon_ipc_posix_private_log_creates_first_ever_cache_tree_safely);
     RUN_TEST(daemon_ipc_posix_private_directory_hardens_existing_cache_root);
     RUN_TEST(daemon_ipc_posix_private_directory_rejects_world_writable_ancestor);
+    RUN_TEST(daemon_ipc_linux_private_directory_secures_inside_landlock_issue3014);
     RUN_TEST(daemon_ipc_posix_private_log_rejects_symlinks_and_is_owner_only);
     RUN_TEST(daemon_ipc_posix_rejects_non_socket_and_symlink_endpoints);
 #ifndef _WIN32

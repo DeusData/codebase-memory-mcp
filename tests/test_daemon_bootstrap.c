@@ -21,15 +21,27 @@
 #include <string.h>
 #include <time.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#if !defined(SYS_close_range) && (defined(__x86_64__) || defined(__aarch64__))
+#define SYS_close_range 436
+#endif
+#endif
 #endif
 
 enum {
     BOOTSTRAP_TEST_PATH_CAP = 1024,
     BOOTSTRAP_TEST_TIMEOUT_MS = 2000,
     BOOTSTRAP_TEST_SHORT_TIMEOUT_MS = 20,
+    /* Above every descriptor a test runner holds at startup, below every
+     * soft RLIMIT_NOFILE a supported platform ships (macOS: 256). */
+    BOOTSTRAP_PARKED_FD_FLOOR = 100,
 };
 
 static const char BOOTSTRAP_BUILD_A[] =
@@ -1088,6 +1100,14 @@ TEST(daemon_bootstrap_fails_fast_when_daemon_dies_at_publication) {
                              cbm_mkdir_p(cache, 0700) && cbm_setenv("CBM_CACHE_DIR", cache, 1) == 0;
 
     char self_build[CBM_DAEMON_BUILD_FINGERPRINT_SIZE] = {0};
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* Avoid full-image SHA-256 of the multi-hundred-MB sanitized runner in both
+     * parent and forked host; kernel identity checks still run unchanged. */
+    static const char enospc_stub_digest[CBM_DAEMON_BUILD_FINGERPRINT_SIZE] =
+        "2222222222222222222222222222222222222222222222222222222222222222";
+    cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+    cbm_daemon_runtime_fingerprint_cache_set_hash_stub_for_testing(enospc_stub_digest);
+#endif
     bool identity_ready = environment_ready && cbm_daemon_runtime_process_build_fingerprint(
                                                    (uint64_t)getpid(), self_build);
     static bootstrap_enospc_host_t host;
@@ -1115,6 +1135,9 @@ TEST(daemon_bootstrap_fails_fast_when_daemon_dies_at_publication) {
     }
     int nonzero_exits = 0;
     bootstrap_enospc_reap(&host, &nonzero_exits);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+#endif
 
     static char log[BOOTSTRAP_ENOSPC_LOG_CAP];
     log[0] = '\0';
@@ -1164,6 +1187,110 @@ TEST(daemon_bootstrap_fails_fast_when_daemon_dies_at_publication) {
     bootstrap_endpoint_fixture_finish(&fixture);
     PASS();
 }
+
+/* Where the production spawn's descriptor sweep has no upper bound: Darwin's
+ * posix_spawn closes by CLOEXEC_DEFAULT, the BSDs use closefrom(), and Linux
+ * uses close_range(2) when the kernel has it. Only the close() loop fallback
+ * is bounded by RLIMIT_NOFILE. */
+static bool bootstrap_fd_sweep_is_unbounded(void) {
+#if defined(__linux__) && defined(SYS_close_range)
+    /* An empty range: a kernel without close_range (< 5.9) or a seccomp
+     * filter that predates it answers ENOSYS/EPERM. */
+    long probe = syscall(SYS_close_range, ~0U, ~0U, 0U);
+    return probe == 0 || errno == EINVAL;
+#elif defined(__linux__)
+    return false;
+#else
+    return true;
+#endif
+}
+
+/* #2803/#2796: the detached daemon must not inherit a descriptor the launching
+ * client holds, wherever it sits in the table. The old grandchild sweep read
+ * sysconf(_SC_OPEN_MAX) after fork() -- not async-signal-safe in a client
+ * that now relaunches from a worker thread -- and called close() for every
+ * slot below it: O(RLIMIT_NOFILE) syscalls, and a descriptor at or above the
+ * soft limit survived into the daemon. A descriptor is parked AT the lowered
+ * soft limit, the real production spawn execs a shell probe in place of the
+ * product binary, and the probe reports through a FIFO whether it still sees
+ * the descriptor. The read blocks until the probe has answered: the verdict is
+ * the probe's report, never a timeout. */
+TEST(daemon_bootstrap_daemon_inherits_no_descriptor_at_or_above_open_max) {
+    if (!bootstrap_fd_sweep_is_unbounded()) {
+        SKIP_PLATFORM("Linux kernel without close_range: the close() loop fallback is bounded "
+                      "by RLIMIT_NOFILE");
+    }
+    char dir[BOOTSTRAP_TEST_PATH_CAP];
+    int written = snprintf(dir, sizeof(dir), "%s/cbm-bootstrap-fdcap-XXXXXX", cbm_tmpdir());
+    ASSERT(written > 0 && written < (int)sizeof(dir));
+    ASSERT_TRUE(cbm_mkdtemp(dir) != NULL);
+    char report[BOOTSTRAP_TEST_PATH_CAP];
+    written = snprintf(report, sizeof(report), "%s/report", dir);
+    ASSERT(written > 0 && written < (int)sizeof(report));
+    ASSERT_EQ(mkfifo(report, 0600), 0);
+
+    /* F_DUPFD clears FD_CLOEXEC: exactly a descriptor some library opened
+     * without it. */
+    int null_fd = open("/dev/null", O_RDONLY);
+    ASSERT_TRUE(null_fd >= 0);
+    int parked = fcntl(null_fd, F_DUPFD, BOOTSTRAP_PARKED_FD_FLOOR);
+    (void)close(null_fd);
+    ASSERT_TRUE(parked >= BOOTSTRAP_PARKED_FD_FLOOR);
+
+    char script[BOOTSTRAP_TEST_PATH_CAP];
+    written = snprintf(script, sizeof(script),
+                       "if [ -e /dev/fd/%d ]; then s=leaked; else s=closed; fi; "
+                       "printf %%s \"$s\" > '%s'",
+                       parked, report);
+    ASSERT(written > 0 && written < (int)sizeof(script));
+    cbm_daemon_bootstrap_launch_spec_t spec = {
+        .executable_path = "/bin/sh",
+        .argv = {"/bin/sh", "-c", script, NULL},
+        .argc = 3,
+        .detached = true,
+    };
+
+    /* The soft limit drops onto the parked descriptor, so a sweep bounded by
+     * sysconf(_SC_OPEN_MAX) stops one slot short of it. No assertion runs
+     * until the limit is restored. */
+    struct rlimit saved;
+    ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &saved), 0);
+    struct rlimit lowered = saved;
+    lowered.rlim_cur = (rlim_t)parked;
+    int lowered_rc = setrlimit(RLIMIT_NOFILE, &lowered);
+    bool spawned = lowered_rc == 0 && cbm_daemon_bootstrap_production_spawn_for_test(&spec);
+    int restored_rc = setrlimit(RLIMIT_NOFILE, &saved);
+    (void)close(parked);
+
+    char verdict[16] = {0};
+    size_t used = 0;
+    if (spawned) {
+        int report_fd;
+        do {
+            report_fd = open(report, O_RDONLY);
+        } while (report_fd < 0 && errno == EINTR);
+        while (report_fd >= 0 && used + 1 < sizeof(verdict)) {
+            ssize_t got = read(report_fd, verdict + used, sizeof(verdict) - 1 - used);
+            if (got < 0 && errno == EINTR) {
+                continue;
+            }
+            if (got <= 0) {
+                break;
+            }
+            used += (size_t)got;
+        }
+        if (report_fd >= 0) {
+            (void)close(report_fd);
+        }
+    }
+    (void)th_rmtree(dir);
+
+    ASSERT_EQ(lowered_rc, 0);
+    ASSERT_EQ(restored_rc, 0);
+    ASSERT_TRUE(spawned);
+    ASSERT_STR_EQ(verdict, "closed");
+    PASS();
+}
 #endif
 
 SUITE(daemon_bootstrap) {
@@ -1198,5 +1325,6 @@ SUITE(daemon_bootstrap) {
 #ifndef _WIN32
     RUN_TEST(daemon_bootstrap_start_failure_record_round_trip);
     RUN_TEST(daemon_bootstrap_fails_fast_when_daemon_dies_at_publication);
+    RUN_TEST(daemon_bootstrap_daemon_inherits_no_descriptor_at_or_above_open_max);
 #endif
 }

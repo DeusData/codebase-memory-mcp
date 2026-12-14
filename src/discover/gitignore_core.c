@@ -75,9 +75,10 @@ static bool glob_match_charclass(const char *pat, char ch, const char **pat_out,
             pat++;
         }
     }
-    if (*pat == ']') {
-        pat++;
+    if (*pat != ']') {
+        return false;
     }
+    pat++;
     *pat_out = pat;
     return negate_class ? !matched : matched;
 }

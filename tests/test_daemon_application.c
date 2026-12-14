@@ -2725,6 +2725,17 @@ TEST(daemon_application_sensitive_root_blocks_auto_index_but_preserves_controls)
     PASS();
 }
 
+/* Captures log lines emitted at WARN or above, so a test can prove an expected
+ * state does not read as a warning. */
+static char g_app_warn_capture[CBM_SZ_4K];
+
+static void app_warn_capture_sink(const char *line) {
+    size_t used = strlen(g_app_warn_capture);
+    if (used + 1 < sizeof(g_app_warn_capture)) {
+        (void)snprintf(g_app_warn_capture + used, sizeof(g_app_warn_capture) - used, "%s\n", line);
+    }
+}
+
 TEST(daemon_application_sensitive_root_blocks_watch_but_preserves_controls) {
     app_env_backup_t cache_environment;
     app_env_backup_t home_environment;
@@ -2784,10 +2795,35 @@ TEST(daemon_application_sensitive_root_blocks_watch_but_preserves_controls) {
         application ? app_test_open(&callbacks, 4034) : NULL;
     cbm_daemon_runtime_application_session_t *approved_session =
         application ? app_test_open(&callbacks, 4035) : NULL;
+    cbm_daemon_runtime_application_session_t *repeat_session =
+        application ? app_test_open(&callbacks, 4036) : NULL;
 
+    g_app_warn_capture[0] = '\0';
+    CBMLogLevel saved_level = cbm_log_get_level();
+    cbm_log_set_level(CBM_LOG_WARN);
+    cbm_log_set_sink(app_warn_capture_sink);
     bool sensitive_initialized = app_test_initialize_profile(
         &callbacks, sensitive_session, sensitive, CBM_MCP_TOOL_PROFILE_ALL, NULL, NULL);
+    cbm_log_set_sink(NULL);
+    cbm_log_set_level(saved_level);
     bool sensitive_blocked = sensitive_initialized && cbm_watcher_watch_count(watcher) == 0;
+    /* A session in a protected folder is an expected state, not a warning. */
+    bool skip_not_warning = strstr(g_app_warn_capture, "daemon.workspace.skipped") == NULL;
+    /* #2534: a refused root is logged once per session, not on every refresh. */
+    g_app_warn_capture[0] = '\0';
+    cbm_log_set_level(CBM_LOG_INFO);
+    cbm_log_set_sink(app_warn_capture_sink);
+    bool repeat_initialized = app_test_initialize_profile(&callbacks, repeat_session, sensitive,
+                                                          CBM_MCP_TOOL_PROFILE_ALL, NULL, NULL);
+    for (int i = 0; i < 2; i++) {
+        repeat_initialized =
+            repeat_initialized && app_test_initialize_existing_context(&callbacks, repeat_session);
+    }
+    cbm_log_set_sink(NULL);
+    cbm_log_set_level(saved_level);
+    const char *first_skip = strstr(g_app_warn_capture, "daemon.workspace.skipped");
+    bool skip_logged_once = repeat_initialized && first_skip &&
+                            strstr(first_skip + 1, "daemon.workspace.skipped") == NULL;
     bool ordinary_initialized = app_test_initialize_profile(&callbacks, ordinary_session, ordinary,
                                                             CBM_MCP_TOOL_PROFILE_ALL, NULL, NULL);
     bool ordinary_watched = ordinary_initialized && cbm_watcher_watch_count(watcher) == 1;
@@ -2808,6 +2844,9 @@ TEST(daemon_application_sensitive_root_blocks_watch_but_preserves_controls) {
 
     if (sensitive_session) {
         callbacks.session_close(callbacks.context, sensitive_session);
+    }
+    if (repeat_session) {
+        callbacks.session_close(callbacks.context, repeat_session);
     }
     if (approved_session) {
         callbacks.session_close(callbacks.context, approved_session);
@@ -2839,6 +2878,8 @@ TEST(daemon_application_sensitive_root_blocks_watch_but_preserves_controls) {
     ASSERT_TRUE(config_ready);
     ASSERT_TRUE(db_ready);
     ASSERT_TRUE(sensitive_blocked);
+    ASSERT_TRUE(skip_not_warning);
+    ASSERT_TRUE(skip_logged_once);
     ASSERT_TRUE(ordinary_watched);
     ASSERT_TRUE(ordinary_released);
     ASSERT_TRUE(approved);
