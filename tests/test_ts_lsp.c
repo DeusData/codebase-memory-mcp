@@ -2293,6 +2293,44 @@ TEST(tslsp_crossfile_method_dispatch) {
     PASS();
 }
 
+/* A receiver typed by an imported generic (`r: Repo<string>`): the generic's own name
+ * resolves through the imports like its arguments, and its methods are found by receiver,
+ * since a type registered from another file carries no method list. */
+TEST(tslsp_crossfile_imported_generic_method) {
+    const char *source = "import { Repo } from './repo';\n"
+                         "function go(r: Repo<string>) { r.find(); }\n";
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.go",
+         .short_name = "go",
+         .label = "Function",
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.repo.Repo",
+         .short_name = "Repo",
+         .label = "Class",
+         .def_module_qn = "test.repo"},
+        {.qualified_name = "test.repo.Repo.find",
+         .short_name = "find",
+         .label = "Method",
+         .def_module_qn = "test.repo",
+         .receiver_type = "test.repo.Repo"},
+    };
+    const char *imp_names[] = {"Repo"};
+    const char *imp_qns[] = {"test.repo"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+
+    cbm_run_ts_lsp_cross(&arena, source, (int)strlen(source), "test.main",
+                         /*js_mode=*/false, /*jsx_mode=*/false, /*dts_mode=*/false, defs, 3,
+                         imp_names, imp_qns, 1, NULL, &out);
+
+    ASSERT_GTE(find_resolved_arr(&out, "test.main.go", "test.repo.Repo.find"), 0);
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* Exact resolved-call probe: caller QN, callee QN and strategy all match. */
 static bool has_exact_resolved(const CBMResolvedCallArray *arr, const char *caller_qn,
                                const char *callee_qn, const char *strategy) {
@@ -5520,6 +5558,7 @@ SUITE(ts_lsp) {
 
     /* Cross-file resolution */
     RUN_TEST(tslsp_crossfile_method_dispatch);
+    RUN_TEST(tslsp_crossfile_imported_generic_method);
     RUN_TEST(tslsp_crossfile_new_expression_receiver_issue1354);
     RUN_TEST(tslsp_crossfile_same_name_file_receiver_issue1354);
     RUN_TEST(tslsp_param_property_this_dispatch_issue514);
