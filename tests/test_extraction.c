@@ -17169,6 +17169,24 @@ TEST(json_toplevel_description_promoted_to_module_issue519) {
     PASS();
 }
 
+TEST(json_array_first_object_description_promoted_issue519) {
+    /* One level down: a top-level array's first object element is the object
+     * whose description is promoted, and the first one wins. */
+    CBMFileResult *r = extract("[\n"
+                               "  {\"description\": \"First element prose.\"},\n"
+                               "  {\"description\": \"Second element prose.\"}\n"
+                               "]\n",
+                               CBM_LANG_JSON, "t", "list.json");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *mod = find_module_def(r);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_NOT_NULL(mod->docstring);
+    ASSERT_NOT_NULL(strstr(mod->docstring, "First element"));
+    ASSERT_NULL(strstr(mod->docstring, "Second element"));
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(config_description_only_at_top_level_issue519) {
     /* A nested `description` describes the nested thing, not the file. */
     CBMFileResult *r = extract("name: chart\n"
@@ -20163,6 +20181,7 @@ SUITE(extraction) {
     RUN_TEST(yaml_block_scalar_description_promoted_issue519);
     RUN_TEST(yaml_summary_promoted_when_no_description_issue519);
     RUN_TEST(json_toplevel_description_promoted_to_module_issue519);
+    RUN_TEST(json_array_first_object_description_promoted_issue519);
     RUN_TEST(config_description_only_at_top_level_issue519);
     RUN_TEST(non_config_language_module_has_no_promoted_description_issue519);
     RUN_TEST(extract_enclosing_sweep_matches_scan_issue1527);
