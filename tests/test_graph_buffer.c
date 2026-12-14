@@ -146,6 +146,45 @@ TEST(gbuf_partial_class_keeps_losing_partial_base_classes) {
     PASS();
 }
 
+TEST(gbuf_partial_class_merge_stress) {
+    /* Scale repro for the 3E crash: many same-QN collisions with and
+     * without base_classes, mixed spans and labels, one buffer. ASan
+     * catches a heap slip the happy-path test cannot see. */
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    ASSERT_NOT_NULL(gb);
+    char props[256];
+    for (int i = 0; i < 20000; i++) {
+        int qn = i % 97; /* ~206 collisions per QN */
+        char name[32];
+        snprintf(name, sizeof(name), "test.Mod.C%d", qn);
+        switch (i % 4) {
+        case 0:
+            snprintf(props, sizeof(props), "{\"base_classes\":[\"Base%d\"]}", qn % 5);
+            break;
+        case 1:
+            snprintf(props, sizeof(props),
+                     "{\"base_classes\":[\"Base%d\",\"IFoo\"],\"variants\":[]}", qn % 5);
+            break;
+        case 2:
+            snprintf(props, sizeof(props), "{\"lines\":%d}", i);
+            break;
+        default:
+            snprintf(props, sizeof(props), "{}");
+            break;
+        }
+        ASSERT_GT(cbm_gbuf_upsert_node(gb, "Class", name, name, "C.vb", i + 1, i + 2, props), 0);
+    }
+    for (int qn = 0; qn < 97; qn++) {
+        char name[32];
+        snprintf(name, sizeof(name), "test.Mod.C%d", qn);
+        const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gb, name);
+        ASSERT_NOT_NULL(n);
+        ASSERT_NOT_NULL(strstr(n->properties_json, "\"base_classes\""));
+    }
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 TEST(gbuf_find_by_id) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
     int64_t id = cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "foo.go", 1, 5, "{}");
@@ -1614,6 +1653,7 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_upsert_updates);
     RUN_TEST(gbuf_swift_declaration_and_extension_keep_both_markers);
     RUN_TEST(gbuf_partial_class_keeps_losing_partial_base_classes);
+    RUN_TEST(gbuf_partial_class_merge_stress);
     RUN_TEST(gbuf_find_by_id);
     RUN_TEST(gbuf_find_by_label);
     RUN_TEST(gbuf_find_by_name);

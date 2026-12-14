@@ -1293,77 +1293,196 @@ static const char *gb_swift_merge_node_props(cbm_gbuf_node_t *existing, const ch
  * `Inherits RMHomeConstBase`, severing every receiver-ownership walk).
  * Union the loser's base_classes into the winner's properties, mirroring
  * the Swift extension merge above. */
+/* String-level base_classes merge over the machine-written compact props
+ * JSON (no whitespace, elements are plain quoted type names). A yyjson
+ * mut-doc rewrite worked on Linux/ASan but access-violated the Windows
+ * resolve phase on the 3E corpus; the string splice avoids the mut API
+ * entirely. */
+
+/* The [start,end) span of key's value in a compact JSON object, key given as
+ * the quoted form ("\"base_classes\""). Value ends before the next top-level
+ * comma or the closing brace; strings are scanned escape-aware. */
+static bool gb_json_value_span(const char *json, const char *key_quoted, size_t *val_start,
+                               size_t *val_end) {
+    const char *hit = strstr(json, key_quoted);
+    if (!hit) {
+        return false;
+    }
+    const char *p = hit + strlen(key_quoted);
+    if (*p != ':') {
+        return false;
+    }
+    p++;
+    const char *start = p;
+    bool in_str = false, esc = false;
+    int depth = 0;
+    for (; *p; p++) {
+        char c = *p;
+        if (esc) {
+            esc = false;
+            continue;
+        }
+        if (in_str) {
+            if (c == '\\') {
+                esc = true;
+            } else if (c == '"') {
+                in_str = false;
+            }
+            continue;
+        }
+        if (c == '"') {
+            in_str = true;
+        } else if (c == '[' || c == '{') {
+            depth++;
+        } else if (c == ']' || c == '}') {
+            if (depth == 0) {
+                break; /* the object's own closing brace */
+            }
+            depth--;
+        } else if (c == ',' && depth == 0) {
+            break;
+        }
+    }
+    *val_start = (size_t)(start - json);
+    *val_end = (size_t)(p - json);
+    return true;
+}
+
+/* One quoted element's raw span inside a base_classes array body
+ * ([body_start, body_end) without the brackets). Advances *cursor past the
+ * element and its trailing comma. Raw text compares dedupe; VB type names
+ * carry no escapes in practice, so raw comparison is conservative only. */
+static bool gb_json_next_element(const char *json, size_t body_end, size_t *cursor,
+                                 size_t *el_start, size_t *el_end) {
+    size_t p = *cursor;
+    while (p < body_end && (json[p] == ',' || json[p] == ' ')) {
+        p++;
+    }
+    if (p >= body_end || json[p] != '"') {
+        return false;
+    }
+    size_t start = p;
+    p++;
+    bool esc = false;
+    while (p < body_end) {
+        if (esc) {
+            esc = false;
+        } else if (json[p] == '\\') {
+            esc = true;
+        } else if (json[p] == '"') {
+            p++;
+            *el_start = start;
+            *el_end = p;
+            *cursor = p;
+            return true;
+        }
+        p++;
+    }
+    return false;
+}
+
 static char *gb_union_base_classes(const char *winner, const char *loser) {
-    if (!winner || !loser || !strstr(loser, "\"base_classes\"")) {
+    static const char KEY[] = "\"base_classes\"";
+    if (!winner || !loser || !strstr(loser, KEY) || winner[0] != '{') {
         return NULL;
     }
-    yyjson_doc *wd = yyjson_read_opts((char *)winner, strlen(winner), YYJSON_READ_NUMBER_AS_RAW,
-                                      &gb_yy_alc, NULL);
-    yyjson_doc *ld =
-        yyjson_read_opts((char *)loser, strlen(loser), YYJSON_READ_NUMBER_AS_RAW, &gb_yy_alc, NULL);
-    char *merged = NULL;
-    yyjson_val *lb = ld ? yyjson_obj_get(yyjson_doc_get_root(ld), "base_classes") : NULL;
-    if (!wd || !yyjson_is_arr(lb)) {
-        goto done;
+    size_t lb_start, lb_end;
+    if (!gb_json_value_span(loser, KEY, &lb_start, &lb_end) || loser[lb_start] != '[' ||
+        lb_end <= lb_start + 1) {
+        return NULL;
     }
-    yyjson_val *wb = yyjson_obj_get(yyjson_doc_get_root(wd), "base_classes");
+    enum { GB_BASES_UNION_CAP = 32 };
+    size_t seen_off[GB_BASES_UNION_CAP][2];
+    const char *seen_src[GB_BASES_UNION_CAP];
+    int seen_count = 0;
+    size_t wb_start = 0, wb_end = 0;
+    bool winner_has = gb_json_value_span(winner, KEY, &wb_start, &wb_end) &&
+                      winner[wb_start] == '[' && wb_end > wb_start + 1;
+    if (winner_has) {
+        size_t cur = wb_start + 1, es, ee;
+        while (seen_count < GB_BASES_UNION_CAP &&
+               gb_json_next_element(winner, wb_end - 1, &cur, &es, &ee)) {
+            seen_off[seen_count][0] = es;
+            seen_off[seen_count][1] = ee;
+            seen_src[seen_count] = winner;
+            seen_count++;
+        }
+    }
+    /* The union is worth writing only when the loser adds a name. */
+    size_t union_extra = 0;
     {
-        /* Extraction caps base_classes at MAX_BASES per declaration; the union
-         * of two partials fits twice that. */
-        enum { GB_BASES_UNION_CAP = 32 };
-        const char *seen[GB_BASES_UNION_CAP];
-        int seen_count = 0;
-        size_t i, max;
-        yyjson_val *v;
-        if (yyjson_is_arr(wb)) {
-            yyjson_arr_foreach(wb, i, max, v) {
-                const char *s = yyjson_get_str(v);
-                if (s && seen_count < GB_BASES_UNION_CAP) {
-                    seen[seen_count++] = s;
-                }
-            }
-        }
-        yyjson_mut_doc *doc = yyjson_mut_doc_new(&gb_yy_alc);
-        if (!doc) {
-            goto done;
-        }
-        yyjson_mut_val *root = yyjson_val_mut_copy(doc, yyjson_doc_get_root(wd));
-        yyjson_mut_val *arr = yyjson_mut_arr(doc);
-        bool ok = root && arr;
-        for (int s = 0; ok && s < seen_count; s++) {
-            ok = yyjson_mut_arr_add_strcpy(doc, arr, seen[s]) && ok;
-        }
-        yyjson_arr_foreach(lb, i, max, v) {
-            const char *s = yyjson_get_str(v);
-            if (!s || !ok) {
-                continue;
-            }
+        size_t cur = lb_start + 1, es, ee;
+        bool adds = false;
+        while (gb_json_next_element(loser, lb_end - 1, &cur, &es, &ee)) {
             bool dup = false;
             for (int k = 0; k < seen_count; k++) {
-                if (strcmp(seen[k], s) == 0) {
+                size_t len = seen_off[k][1] - seen_off[k][0];
+                if (len == ee - es && strncmp(seen_src[k] + seen_off[k][0], loser + es, len) == 0) {
                     dup = true;
                     break;
                 }
             }
             if (!dup) {
-                ok = yyjson_mut_arr_add_strcpy(doc, arr, s) && ok;
-                if (seen_count < GB_BASES_UNION_CAP) {
-                    seen[seen_count++] = s;
+                if (seen_count >= GB_BASES_UNION_CAP) {
+                    return NULL; /* do not truncate inheritance evidence */
                 }
+                seen_off[seen_count][0] = es;
+                seen_off[seen_count][1] = ee;
+                seen_src[seen_count] = loser;
+                seen_count++;
+                union_extra += ee - es + 1;
+                adds = true;
             }
         }
-        if (ok && seen_count > 0) {
-            yyjson_mut_obj_remove_key(root, "base_classes");
-            if (yyjson_mut_obj_add_val(doc, root, "base_classes", arr)) {
-                yyjson_mut_doc_set_root(doc, root);
-                merged = yyjson_mut_write_opts(doc, 0, &gb_yy_alc, NULL, NULL);
-            }
+        if (!adds) {
+            return NULL;
         }
-        yyjson_mut_doc_free(doc);
     }
-done:
-    yyjson_doc_free(ld);
-    yyjson_doc_free(wd);
+    /* Splice: winner without its base_classes member, the union array
+     * appended before the closing brace. */
+    size_t wlen = strlen(winner);
+    size_t cut_start = 0, cut_end = 0;
+    if (winner_has) {
+        cut_start = wb_start;
+        cut_end = wb_end;
+        while (cut_start > 0 && winner[cut_start - 1] != '{' && winner[cut_start - 1] != ',') {
+            cut_start--;
+        }
+        if (cut_start > 0 && winner[cut_start - 1] == ',') {
+            cut_start--; /* drop the member's leading comma */
+        } else if (winner[cut_end] == ',') {
+            cut_end++; /* first member: drop the trailing comma instead */
+        }
+    }
+    size_t arr_cap = strlen(KEY) + 2 + union_extra + wlen + 2;
+    size_t cap = wlen - (cut_end - cut_start) + arr_cap + 2;
+    char *merged = cbm_alloc(CBM_MEM_CLASS_GBUF_STRING, cap);
+    if (!merged) {
+        return NULL;
+    }
+    size_t pos = 0;
+    memcpy(merged, winner, cut_start);
+    pos += cut_start;
+    memcpy(merged + pos, winner + cut_end, wlen - cut_end - 1); /* up to '}' */
+    pos += wlen - cut_end - 1;
+    if (pos > 1 && merged[pos - 1] != '{') {
+        merged[pos++] = ',';
+    }
+    memcpy(merged + pos, KEY, strlen(KEY));
+    pos += strlen(KEY);
+    merged[pos++] = ':';
+    merged[pos++] = '[';
+    for (int k = 0; k < seen_count; k++) {
+        if (k > 0) {
+            merged[pos++] = ',';
+        }
+        size_t len = seen_off[k][1] - seen_off[k][0];
+        memcpy(merged + pos, seen_src[k] + seen_off[k][0], len);
+        pos += len;
+    }
+    merged[pos++] = ']';
+    merged[pos++] = '}';
+    merged[pos] = '\0';
     return merged;
 }
 
