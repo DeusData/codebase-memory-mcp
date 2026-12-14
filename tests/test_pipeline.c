@@ -23420,20 +23420,29 @@ TEST(testdetect_is_test_function) {
 }
 
 TEST(testdetect_jvm_is_test_path_issue1556) {
-    /* JVM test suffixes: Test, Tests, Spec, and [a-z]IT */
+    /* JVM test suffixes: Test, Tests, and [a-z]IT match by filename anywhere;
+     * Spec matches only inside a test directory/source set so production *Spec
+     * classes (PodSpec.java, RetrySpec.kt) stay non-test files. */
     ASSERT_TRUE(cbm_is_test_path("OrderServiceTest.java"));
     ASSERT_TRUE(cbm_is_test_path("OrderServiceTests.java"));
-    ASSERT_TRUE(cbm_is_test_path("OrderServiceSpec.java"));
     ASSERT_TRUE(cbm_is_test_path("OrderServiceIT.java"));
     ASSERT_TRUE(cbm_is_test_path("AgendarUseCaseTest.kt"));
     ASSERT_TRUE(cbm_is_test_path("AgendarUseCaseTests.kt"));
-    ASSERT_TRUE(cbm_is_test_path("AgendarUseCaseSpec.kt"));
     ASSERT_TRUE(cbm_is_test_path("JooqCompromissoRepositoryIT.kt"));
+    ASSERT_TRUE(cbm_is_test_path("src/test/java/com/app/OrderServiceSpec.java"));
+    ASSERT_TRUE(cbm_is_test_path("src/test/kotlin/com/app/AgendarUseCaseSpec.kt"));
+    ASSERT_TRUE(cbm_is_test_path("src/integrationTest/kotlin/com/app/SyncWorkerSpec.kt"));
     ASSERT_TRUE(cbm_is_test_path("src/test/kotlin/com/app/AgendarUseCaseTest.kt"));
     ASSERT_TRUE(cbm_is_test_path("backend/src/test/kotlin/com/app/JooqCompromissoRepositoryIT.kt"));
     ASSERT_TRUE(cbm_is_test_path("src/integrationTest/kotlin/com/app/SyncWorkerIT.kt"));
     ASSERT_TRUE(cbm_is_test_path("pkg/FooTest.kt"));
     ASSERT_TRUE(cbm_is_test_path("pkg/FooIT.kt"));
+
+    /* Production *Spec classes outside test directories must NOT match */
+    ASSERT_FALSE(cbm_is_test_path("OrderServiceSpec.java"));
+    ASSERT_FALSE(cbm_is_test_path("AgendarUseCaseSpec.kt"));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/PodSpec.java"));
+    ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/RetrySpec.kt"));
 
     /* Bare filenames inside /test/ still match the directory rule */
     ASSERT_TRUE(cbm_is_test_path("src/test/kotlin/com/app/Test.kt"));
@@ -23463,12 +23472,11 @@ TEST(testdetect_jvm_is_test_path_issue1556) {
     PASS();
 }
 
-static int jvm_tests_file_edge_count(cbm_store_t *s, const char *project, const char *src_path,
-                                     const char *tgt_path) {
+static int jvm_edge_count_between_files(cbm_store_t *s, const char *project, const char *edge_type,
+                                        const char *src_path, const char *tgt_path) {
     cbm_edge_t *edges = NULL;
     int edge_count = 0;
-    if (cbm_store_find_edges_by_type(s, project, "TESTS_FILE", &edges, &edge_count) !=
-        CBM_STORE_OK) {
+    if (cbm_store_find_edges_by_type(s, project, edge_type, &edges, &edge_count) != CBM_STORE_OK) {
         return -1;
     }
 
@@ -23490,6 +23498,11 @@ static int jvm_tests_file_edge_count(cbm_store_t *s, const char *project, const 
         cbm_store_free_edges(edges, edge_count);
     }
     return matches;
+}
+
+static int jvm_tests_file_edge_count(cbm_store_t *s, const char *project, const char *src_path,
+                                     const char *tgt_path) {
+    return jvm_edge_count_between_files(s, project, "TESTS_FILE", src_path, tgt_path);
 }
 
 static int jvm_file_node_exists(cbm_store_t *s, const char *project, const char *rel_path) {
@@ -23603,6 +23616,26 @@ static int jvm_tests_file_case(int fillers) {
     write_temp_file(tmp, "my_src/test/kotlin/com/app/NonStandardTest.kt",
                     "package com.app\nclass NonStandardTest { fun testRun() {} }\n");
 
+    /* Production *Spec controls: PodSpec.java beside Pod.java and RetrySpec.kt
+     * beside Retry.kt must stay non-test production files with 0 TESTS_FILE edges,
+     * and a real test calling PodSpec must keep its TESTS edge. */
+    write_temp_file(tmp, "src/main/java/com/app/Pod.java",
+                    "package com.app;\npublic class Pod { public int id() { return 1; } }\n");
+    write_temp_file(
+        tmp, "src/main/java/com/app/PodSpec.java",
+        "package com.app;\npublic class PodSpec { public int validate() { return 1; } }\n");
+    write_temp_file(tmp, "src/test/java/com/app/PodSpecTest.java",
+                    "package com.app;\npublic class PodSpecTest {\n"
+                    "    public void testValidate() {\n"
+                    "        PodSpec spec = new PodSpec();\n"
+                    "        spec.validate();\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/main/kotlin/com/app/Retry.kt",
+                    "package com.app\nclass Retry { fun run(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/kotlin/com/app/RetrySpec.kt",
+                    "package com.app\nclass RetrySpec { fun maxAttempts(): Int = 3 }\n");
+
     /* Existing Go/Python/TS TESTS_FILE regression controls */
     write_temp_file(tmp, "web/calc.ts", "export function add(a: number): number { return a; }\n");
     write_temp_file(tmp, "web/calc.test.ts",
@@ -23663,6 +23696,10 @@ static int jvm_tests_file_case(int fillers) {
     int audit_in_main_edges = -1;
     int commit_in_main_edges = -1;
     int nonstandard_dir_edges = -1;
+    int pod_spec_tests_file_edges = -1;
+    int retry_spec_tests_file_edges = -1;
+    int pod_spec_test_to_podspec_file = -1;
+    int pod_spec_test_to_podspec_tests = -1;
     int ts_edges = -1;
     int go_edges = -1;
     int py_edges = -1;
@@ -23739,6 +23776,16 @@ static int jvm_tests_file_case(int fillers) {
             jvm_tests_file_edge_count(s, project, "src/main/java/com/app/COMMIT.java", NULL);
         nonstandard_dir_edges = jvm_tests_file_edge_count(
             s, project, "my_src/test/kotlin/com/app/NonStandardTest.kt", NULL);
+        pod_spec_tests_file_edges =
+            jvm_tests_file_edge_count(s, project, "src/main/java/com/app/PodSpec.java", NULL);
+        retry_spec_tests_file_edges =
+            jvm_tests_file_edge_count(s, project, "src/main/kotlin/com/app/RetrySpec.kt", NULL);
+        pod_spec_test_to_podspec_file =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/PodSpecTest.java",
+                                      "src/main/java/com/app/PodSpec.java");
+        pod_spec_test_to_podspec_tests = jvm_edge_count_between_files(
+            s, project, "TESTS", "src/test/java/com/app/PodSpecTest.java",
+            "src/main/java/com/app/PodSpec.java");
 
         ts_edges = jvm_tests_file_edge_count(s, project, "web/calc.test.ts", "web/calc.ts");
         go_edges = jvm_tests_file_edge_count(s, project, "go_pkg/math_test.go", "go_pkg/math.go");
@@ -23790,6 +23837,10 @@ static int jvm_tests_file_case(int fillers) {
     ASSERT_EQ(audit_in_main_edges, 0);
     ASSERT_EQ(commit_in_main_edges, 0);
     ASSERT_EQ(nonstandard_dir_edges, 0);
+    ASSERT_EQ(pod_spec_tests_file_edges, 0);
+    ASSERT_EQ(retry_spec_tests_file_edges, 0);
+    ASSERT_EQ(pod_spec_test_to_podspec_file, 1);
+    ASSERT_GTE(pod_spec_test_to_podspec_tests, 1);
 
     /* Existing Go/Python/TS TESTS_FILE edges stay intact */
     ASSERT_EQ(ts_edges, 1);
