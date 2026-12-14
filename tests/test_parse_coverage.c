@@ -2367,6 +2367,57 @@ TEST(vbnet_vendored_grammar_still_flags_broken_source) {
     PASS();
 }
 
+/* Generated-code statement forms from the 3E corpus (2026-12-14 audit): a
+ * column-0 `Return` (the REM comment extra used to merge the newline into an
+ * R-initial word), a REM line itself, `ReDim Preserve` of a member, a
+ * null-conditional `?` split from its `.` by a line continuation, `Group By`
+ * without an element list, `Group ... Into` followed by `Select`, the
+ * contextual keyword Aggregate used as a plain called method, a contextual
+ * keyword as an ordinary variable (`Dim x = From.UOMClass`, `From = addr`),
+ * and a relational operator split by whitespace (`< =`). */
+TEST(vbnet_vendored_grammar_parses_statement_and_query_forms) {
+    static const char src[] =
+        "Public Class C\n"
+        "    Public Sub M()\n"
+        "        ReDim Preserve calcSrc.seg(9)\n"
+        "        Dim y = xs.Where(Function(o) o.X = 1) _\n"
+        "            .FirstOrDefault()? _\n"
+        "            .Foo\n"
+        "        REM legacy comment\n"
+        "Return\n"
+        "    End Sub\n"
+        "    Public Sub New(Aggregates As Integer)\n"
+        "        Aggregate(Aggregates)\n"
+        "    End Sub\n"
+        "    Public Sub Q(items As List(Of Integer))\n"
+        "        Dim a = From m In items\n"
+        "                Group By m\n"
+        "                Into Items = Group\n"
+        "        Dim b = From m In items\n"
+        "                Group m By K = m\n"
+        "                Into Items = Group\n"
+        "                Select Items.Count()\n"
+        "    End Sub\n"
+        "    Public Sub R()\n"
+        "        Dim x = From.UOMClass\n"
+        "        From = addr\n"
+        "        f(From, other)\n"
+        "        If 1 < = 2 Then\n"
+        "        End If\n"
+        "    End Sub\n"
+        "End Class\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_FALSE(ts_node_has_error(root));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
 /* ── VB6 / VBA: the vendored grammar parses real VB6 and VBA (#2564, #721) ──
  * tools/tree-sitter-vba (harumiWeb/tree-sitter-vba v0.14.5, vba dialect) is
  * vendored ahead of VB6/VBA extraction: no CBMLanguage routes to it yet, so
@@ -2940,6 +2991,7 @@ SUITE(parse_coverage) {
     RUN_TEST(vbnet_vendored_grammar_parses_real_vb_clean);
     RUN_TEST(vbnet_vendored_grammar_parses_repeated_target_assembly_block);
     RUN_TEST(vbnet_vendored_grammar_parses_generated_code_quirks);
+    RUN_TEST(vbnet_vendored_grammar_parses_statement_and_query_forms);
     RUN_TEST(vbnet_vendored_grammar_still_flags_broken_source);
     RUN_TEST(vba_vendored_grammar_parses_dual_target_vb6_class_clean);
     RUN_TEST(vba_vendored_grammar_parses_vb6_form_clean);

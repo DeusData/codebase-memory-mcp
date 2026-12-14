@@ -95,6 +95,25 @@ module.exports = grammar({
     [$.select_clause],
     [$._primary_expression, $.group_element],
     [$._terminator, $._block_terminator],
+    [$.query_body_clause, $.select_or_group_clause],
+    [$._primary_expression, $.redim_clause],
+    /* A contextual query keyword doubles as a plain identifier
+     * (query_keyword in `identifier`), so it conflicts with every clause it
+     * can open. GLR resolves by what follows (`From x In xs` vs
+     * `From.UOMClass`). */
+    [$.query_keyword, $.from_clause],
+    [$.query_keyword, $.let_clause],
+    [$.query_keyword, $.where_clause],
+    [$.query_keyword, $.join_clause],
+    [$.query_keyword, $.order_by_clause],
+    [$.query_keyword, $.aggregate_clause],
+    [$.query_keyword, $.distinct_clause],
+    [$.query_keyword, $.skip_take_clause],
+    [$.query_keyword, $.group_by_clause],
+    [$.query_keyword, $.select_clause],
+    [$.query_keyword, $.select_or_group_clause],
+    [$.query_keyword, $.aggregate_function],
+    [$.query_keyword, $.aggregate_clause],
     [$.labeled_statement],
     [$.argument_list, $.array_rank_specifier],
     [$._argument, $.array_creation_expression],
@@ -215,7 +234,31 @@ module.exports = grammar({
     identifier: ($) =>
       choice(
         $._identifier_token,
+        // VB query keywords are contextual: they name plain identifiers
+        // everywhere (`Dim x = From.UOMClass`, `From = addr`, `f(From, …)`,
+        // `Order:=0`). The reserved words (By/As/In/To/…) are NOT here.
+        $.query_keyword,
         seq("[", /[^\]]+/, "]") // Bracketed identifier
+      ),
+
+    query_keyword: ($) =>
+      choice(
+        ci("Aggregate"),
+        ci("Ascending"),
+        ci("Descending"),
+        ci("Distinct"),
+        ci("Equals"),
+        ci("From"),
+        ci("Group"),
+        ci("Into"),
+        ci("Join"),
+        ci("Let"),
+        ci("On"),
+        ci("Order"),
+        ci("Select"),
+        ci("Skip"),
+        ci("Take"),
+        ci("Where")
       ),
 
     _implements_keyword: ($) => token(prec(10, ci("Implements"))),
@@ -364,7 +407,9 @@ module.exports = grammar({
         PRECEDENCE.MEMBER_ACCESS,
         seq(
           field("object", $._expression),
-          choice(".", "?."),
+          // `?.` lexes as two VB tokens, and generated code splits them
+          // across a line continuation: `FirstOrDefault()? _` / `.Foo`.
+          choice(".", "?.", seq("?", ".")),
           field("member", $.identifier)
         )
       ),
@@ -425,8 +470,13 @@ module.exports = grammar({
           [">", PRECEDENCE.RELATIONAL],
           ["<=", PRECEDENCE.RELATIONAL],
           [">=", PRECEDENCE.RELATIONAL],
+          /* VB lexes the operator as two tokens, so whitespace between them
+           * is legal: generated code writes `< =` (FAAssetBase). */
+          [seq("<", "="), PRECEDENCE.RELATIONAL],
+          [seq(">", "="), PRECEDENCE.RELATIONAL],
           ["=", PRECEDENCE.EQUALITY],
           ["<>", PRECEDENCE.EQUALITY],
+          [seq("<", ">"), PRECEDENCE.EQUALITY],
           [ci("Is"), PRECEDENCE.EQUALITY],
           [ci("IsNot"), PRECEDENCE.EQUALITY],
           [ci("Like"), PRECEDENCE.RELATIONAL],
@@ -1340,6 +1390,7 @@ module.exports = grammar({
         prec(2, $.select_statement),
         prec(2, $.try_statement),  // Give try_statement higher precedence
         $.declaration_statement,
+        $.rem_statement,
         $.expression_statement,
         $.assignment_statement,
         $.call_statement,
@@ -1829,7 +1880,10 @@ module.exports = grammar({
         $._terminator
       ),
     redim_clause: ($) =>
-      seq(field("array", $.identifier), "(", commaSep1($._expression), ")"),
+      // The array may be any lvalue: generated code ReDims a member
+      // (`ReDim Preserve calcSrc.seg(9)`), not only a bare identifier.
+      seq(field("array", choice($.identifier, $.member_access_expression)),
+          "(", commaSep1($._expression), ")"),
     erase_statement: ($) =>
       seq(ci("Erase"), commaSep1($.identifier), $._terminator),
     synclock_statement: ($) =>
@@ -1895,7 +1949,10 @@ module.exports = grammar({
         $.order_by_clause,
         $.aggregate_clause,
         $.distinct_clause,
-        $.skip_take_clause
+        $.skip_take_clause,
+        // A `Group ... Into x = Group` clause need not end the query: VB
+        // continues with Where/Select over the Into-bound aggregates.
+        $.group_by_clause
       ),
     distinct_clause: ($) => ci("Distinct"),
     skip_take_clause: ($) =>
@@ -1981,7 +2038,8 @@ module.exports = grammar({
       prec.right(
         seq(
           ci("Group"),
-          commaSep1($.group_element),
+          // VB allows `Group By keys Into ...` with no element list.
+          optional(commaSep1($.group_element)),
           ci("By"),
           commaSep1($.by_element),
           ci("Into"),
@@ -2009,12 +2067,16 @@ module.exports = grammar({
     into_element: ($) => prec.right(choice($.identifier, $.aggregate_element)),
 
     // Comments
-    comment: ($) => token(prec(100, choice(
+    comment: ($) => token(prec(100,
       // Single quote comment (including multiple quotes) - don't consume newline
-      /'+[^\n\r]*/,
-      // REM followed by whitespace - don't consume newline
-      /[Rr][Ee][Mm][ \t][^\n\r]*/
-    ))),
+      /'+[^\n\r]*/
+    )),
+
+    // REM comments are statement-initial in VB.NET (they may not trail code),
+    // not extras: as an extra, `REM` chained after the newline extra merged
+    // the line break and an R-initial word into one identifier token, eating
+    // the statement terminator (a col-0 `Return x` failed to parse).
+    rem_statement: ($) => seq(/[Rr][Ee][Mm][ \t][^\n\r]*/, $._terminator),
 
     // Preprocessor Directives
     preprocessor_directive: ($) => token(seq("#", /[ \t]*[A-Za-z][^\r\n]*/)),
