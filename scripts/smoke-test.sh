@@ -1020,23 +1020,18 @@ if ! python3 "$REPO_ROOT/scripts/test_mcp_interactive.py" \
 fi
 echo "OK: clean shutdown"
 
-# 4b: No residual processes (skip on Windows/MSYS2 where pgrep may not work)
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*) ;;
-  *)
-    if command -v pgrep &>/dev/null; then
-      # Give a moment for any child processes to clean up
-      sleep 1
-      RESIDUAL=$(pgrep -f "codebase-memory-mcp.*cli" 2>/dev/null | wc -l | tr -d ' \n' || echo "0")
-      RESIDUAL="${RESIDUAL:-0}"
-      if [ "$RESIDUAL" -gt 0 ]; then
-        echo "WARNING: $RESIDUAL residual codebase-memory-mcp process(es) found"
-      else
-        echo "OK: no residual processes"
-      fi
-    fi
-    ;;
-esac
+# 4b: No residual processes (only when pgrep is available)
+if command -v pgrep &>/dev/null; then
+  # Give a moment for any child processes to clean up
+  sleep 1
+  RESIDUAL=$(pgrep -f "codebase-memory-mcp.*cli" 2>/dev/null | wc -l | tr -d ' \n' || echo "0")
+  RESIDUAL="${RESIDUAL:-0}"
+  if [ "$RESIDUAL" -gt 0 ]; then
+    echo "WARNING: $RESIDUAL residual codebase-memory-mcp process(es) found"
+  else
+    echo "OK: no residual processes"
+  fi
+fi
 
 # 4c: Version integrity — output must be exactly one line matching version format
 VERSION_OUTPUT=$("$BINARY" --version 2>&1)
@@ -3575,18 +3570,13 @@ retire_account_daemon "9b-8-cleanup"
 smoke_rmtree "$DBL_HOME"
 
 # 9b-9: Non-interactive update must not hang (no variant prompt exists since #1538)
-case "$(uname -s)" in
-  MINGW*|MSYS*|CYGWIN*) ;;
-  *)
-    NONINT_OUT=$(echo "" | "$BINARY" update --dry-run 2>&1) || true
-    if echo "$NONINT_OUT" | grep -qi 'terminal\|requires.*flag\|error'; then
-      echo "OK 9b-9: non-interactive update fails with clear error"
-    else
-      # Dry-run may still complete if no variant prompt needed
-      echo "OK 9b-9: non-interactive update handled gracefully"
-    fi
-    ;;
-esac
+NONINT_OUT=$(echo "" | "$BINARY" update --dry-run 2>&1) || true
+if echo "$NONINT_OUT" | grep -qi 'terminal\|requires.*flag\|error'; then
+  echo "OK 9b-9: non-interactive update fails with clear error"
+else
+  # Dry-run may still complete if no variant prompt needed
+  echo "OK 9b-9: non-interactive update handled gracefully"
+fi
 
 retire_account_daemon "9-cleanup"
 smoke_rmtree "$FAKE_HOME" "$EMPTY_HOME"
