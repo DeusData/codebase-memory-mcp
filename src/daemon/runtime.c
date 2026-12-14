@@ -53,6 +53,20 @@ uint64_t cbm_daemon_runtime_peer_image_hashes_for_testing(void) {
 static void runtime_note_peer_image_hash(void) {
     (void)atomic_fetch_add(&runtime_peer_image_hash_count_seam, 1);
 }
+/* The in-process harness peer is this very process, so its post-hash identity
+ * re-check always holds. While armed, every fingerprinting image acquisition
+ * fails that re-check after its digest was computed. */
+static atomic_bool runtime_fail_image_recheck_after_hash_seam;
+void cbm_daemon_runtime_fail_image_recheck_after_hash_for_testing(bool fail) {
+    atomic_store(&runtime_fail_image_recheck_after_hash_seam, fail);
+}
+static atomic_int runtime_unproven_peer_image_seam;
+/* Four times the hook's 250 ms connect budget. */
+enum { RUNTIME_UNPROVEN_SEAM_SLOW_US = 1000 * 1000 };
+void cbm_daemon_runtime_force_unproven_peer_image_for_testing(
+    cbm_daemon_runtime_unproven_seam_t mode) {
+    atomic_store(&runtime_unproven_peer_image_seam, (int)mode);
+}
 /* The abandoned-request containment path ends in process termination, which an
  * in-process harness cannot observe. The timeout override makes the ceiling
  * reachable in test time; the hook replaces termination with a recordable
@@ -212,7 +226,8 @@ _Static_assert(CBM_DAEMON_RENDEZVOUS_MESSAGE_CAP == CBM_DAEMON_CONFLICT_MESSAGE_
                "service message capacity requires a new rendezvous strategy");
 _Static_assert(CBM_DAEMON_RUNTIME_CONNECT_ERROR == 0 && CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED == 1 &&
                    CBM_DAEMON_RUNTIME_CONNECT_CONFLICT == 2 &&
-                   CBM_DAEMON_RUNTIME_CONNECT_REJECTED == 3,
+                   CBM_DAEMON_RUNTIME_CONNECT_REJECTED == 3 &&
+                   CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED == 4,
                "rendezvous connect status values changed");
 _Static_assert(CBM_DAEMON_HELLO_INVALID == 0 && CBM_DAEMON_HELLO_COMPATIBLE == 1 &&
                    CBM_DAEMON_HELLO_VERSION_CONFLICT == 2 && CBM_DAEMON_HELLO_BUILD_CONFLICT == 3 &&
@@ -1097,10 +1112,18 @@ bool cbm_daemon_runtime_fingerprint_cache_resolve_for_testing(
 /* Acquire one process instance's mapped image as a native object. Supplying a
  * fingerprint hashes that same held object; NULL performs metadata-only
  * acquisition for the HELLO fast path. Every platform brackets the process
- * identity/image lookup before returning the retained reference. */
-static bool runtime_process_image_reference_acquire(
+ * identity/image lookup before returning the retained reference.
+ * `fingerprint` keeps the digest only when the whole bracket held. `observed`,
+ * when supplied, receives the digest that was computed even if the post-hash
+ * re-check then failed ("" when none was computed), so a caller can tell an
+ * image that was read and differed from one that could not be read. */
+static bool runtime_process_image_reference_acquire_observed(
     uint64_t process_id, runtime_process_image_reference_t *reference,
-    char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
+    char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE],
+    char observed[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
+    if (observed) {
+        observed[0] = '\0';
+    }
     if (!reference || process_id == 0) {
         return false;
     }
@@ -1282,10 +1305,26 @@ static bool runtime_process_image_reference_acquire(
     (void)process_id;
     bool ok = false;
 #endif
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (ok && fingerprint && atomic_load(&runtime_fail_image_recheck_after_hash_seam)) {
+        (void)runtime_process_image_reference_release(reference);
+        ok = false;
+    }
+#endif
+    if (observed && fingerprint) {
+        (void)snprintf(observed, CBM_DAEMON_BUILD_FINGERPRINT_SIZE, "%s", fingerprint);
+    }
     if (!ok && fingerprint) {
         fingerprint[0] = '\0';
     }
     return ok;
+}
+
+static bool runtime_process_image_reference_acquire(
+    uint64_t process_id, runtime_process_image_reference_t *reference,
+    char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
+    return runtime_process_image_reference_acquire_observed(process_id, reference, fingerprint,
+                                                            NULL);
 }
 
 /* True when a retained reference is still the unchanged image it captured AND
@@ -1401,10 +1440,12 @@ static runtime_peer_image_verdict_t runtime_peer_image_verify(cbm_daemon_runtime
     }
 
     char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
+    char observed[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
     runtime_process_image_reference_t hashed;
     runtime_process_image_reference_init(&hashed);
     runtime_note_peer_image_hash();
-    bool fingerprinted = runtime_process_image_reference_acquire(process_id, &hashed, fingerprint);
+    bool fingerprinted = runtime_process_image_reference_acquire_observed(process_id, &hashed,
+                                                                          fingerprint, observed);
     bool verified = fingerprinted && strcmp(fingerprint, requested_build) == 0 &&
                     strcmp(fingerprint, service->identity.build_fingerprint) == 0;
     if (verified) {
@@ -1420,7 +1461,15 @@ static runtime_peer_image_verdict_t runtime_peer_image_verify(cbm_daemon_runtime
     if (verified) {
         return RUNTIME_PEER_IMAGE_VERIFIED;
     }
-    return fingerprinted ? RUNTIME_PEER_IMAGE_MISMATCH : RUNTIME_PEER_IMAGE_UNVERIFIABLE;
+    /* A digest that was computed and differs from this build is a mismatch
+     * whatever the post-hash re-check concluded. Only an image that could not
+     * be hashed at all, or whose digest matched before its re-check failed,
+     * stays unverifiable. */
+    bool observed_differs = strcmp(observed, requested_build) != 0 ||
+                            strcmp(observed, service->identity.build_fingerprint) != 0;
+    bool observed_mismatch = observed[0] != '\0' && observed_differs;
+    return fingerprinted || observed_mismatch ? RUNTIME_PEER_IMAGE_MISMATCH
+                                              : RUNTIME_PEER_IMAGE_UNVERIFIABLE;
 }
 
 static void runtime_verified_peer_images_release(cbm_daemon_runtime_service_t *service) {
@@ -1510,7 +1559,8 @@ static bool runtime_hello_response_decode(
                cbm_daemon_conflict_format(&result->conflict, expected, sizeof(expected)) &&
                strcmp(result->message, expected) == 0;
     }
-    return result->status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED &&
+    return (result->status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED ||
+            result->status == CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED) &&
            result->hello_status == CBM_DAEMON_HELLO_INVALID &&
            result->conflict.status == CBM_DAEMON_HELLO_INVALID &&
            result->client_id == CBM_DAEMON_CLIENT_ID_INVALID &&
@@ -2387,7 +2437,10 @@ static void *runtime_connection_worker(void *opaque) {
         free(payload);
         return NULL;
     }
-    if (frame.flags != CBM_DAEMON_RUNTIME_OP_HELLO ||
+    /* #2683: an unproven claim was adopted from the cohort, not hashed by the
+     * client; admission then rests on this daemon proving the peer image. */
+    bool claim_unproven = frame.flags == CBM_DAEMON_RUNTIME_OP_HELLO_UNPROVEN;
+    if ((frame.flags != CBM_DAEMON_RUNTIME_OP_HELLO && !claim_unproven) ||
         frame.length != CBM_DAEMON_RENDEZVOUS_REQUEST_SIZE ||
         !runtime_rendezvous_request_decode(payload, requested_version, requested_build)) {
         free(payload);
@@ -2436,13 +2489,25 @@ static void *runtime_connection_worker(void *opaque) {
         peer_image_verified = false;
         peer_image_fingerprinted = true;
     }
+    int unproven_seam = claim_unproven ? atomic_load(&runtime_unproven_peer_image_seam)
+                                       : CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_OFF;
+    if (unproven_seam == CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_UNVERIFIABLE) {
+        peer_image_verified = false;
+        peer_image_fingerprinted = false;
+    } else if (unproven_seam == CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_MISMATCH) {
+        peer_image_verified = false;
+        peer_image_fingerprinted = true;
+    } else if (unproven_seam == CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_SLOW) {
+        cbm_usleep(RUNTIME_UNPROVEN_SEAM_SLOW_US);
+    }
 #endif
     /* Two different failures wear the same "unverified" flag, and treating them
      * alike broke every ephemeral-path client (#1539/#1383):
      *
      *   fingerprint_mismatch — the peer's image WAS read and hashes differently
      *     than the running daemon. That is the tamper/skew case the gate exists
-     *     for. Still rejected, hard.
+     *     for. Still rejected, hard, whatever the post-hash re-check concluded
+     *     (the digest was read).
      *   image_unverifiable — the peer's image could not be examined at all
      *     (ephemeral npx cache paths, ptrace_scope restrictions, sandboxed
      *     hosts). Nothing was contradicted; we simply could not look. The peer
@@ -2451,6 +2516,16 @@ static void *runtime_connection_worker(void *opaque) {
      *     top of that traded a real compatibility proof for an unavailable one,
      *     and made `npx codebase-memory-mcp` unusable with the daemon. Admit,
      *     and say so out loud so the weaker check is never invisible. */
+    if (!peer_image_verified && !peer_image_fingerprinted && claim_unproven) {
+        /* Nothing but the image can back an adopted claim: ask the client to
+         * prove its build itself rather than admitting it unexamined. */
+        cbm_log_warn("daemon.client_image_proof_required", "reason", "image_unverifiable");
+        runtime_result_rejected(&hello_result, "CBM daemon could not examine this client's image");
+        hello_result.status = CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED;
+        (void)runtime_send_hello_response(worker->connection, &hello_result);
+        runtime_worker_finish(worker);
+        return NULL;
+    }
     if (!peer_image_verified && !peer_image_fingerprinted) {
         cbm_log_warn("daemon.client_image_unverifiable_admitted", "reason", "image_unverifiable",
                      "basis", "rendezvous_hello_verified");
@@ -3429,9 +3504,10 @@ bool cbm_daemon_runtime_request_stop(const cbm_daemon_ipc_endpoint_t *endpoint,
     return true;
 }
 
-cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect(
+static cbm_daemon_runtime_client_t *runtime_client_connect_op(
     const cbm_daemon_ipc_endpoint_t *endpoint, const cbm_daemon_build_identity_t *identity,
-    uint32_t timeout_ms, cbm_daemon_runtime_connect_result_t *result_out) {
+    uint32_t timeout_ms, cbm_daemon_runtime_operation_t hello_op,
+    cbm_daemon_runtime_connect_result_t *result_out) {
     if (result_out) {
         memset(result_out, 0, sizeof(*result_out));
     }
@@ -3446,8 +3522,8 @@ cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect(
     }
     RUNTIME_HELLO_POINT(CLIENT_CONNECTED);
     bool hello_sent =
-        cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_REQUEST, CBM_DAEMON_RUNTIME_OP_HELLO,
-                                  request, (uint32_t)sizeof(request));
+        cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_REQUEST, (uint16_t)hello_op, request,
+                                  (uint32_t)sizeof(request));
     RUNTIME_HELLO_POINT(CLIENT_SENT);
     cbm_daemon_frame_t frame = {0};
     uint8_t *payload = NULL;
@@ -3500,6 +3576,20 @@ cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect(
     client->authenticated_process_id = result_out->authenticated_process_id;
     client->usable = true;
     return client;
+}
+
+cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect(
+    const cbm_daemon_ipc_endpoint_t *endpoint, const cbm_daemon_build_identity_t *identity,
+    uint32_t timeout_ms, cbm_daemon_runtime_connect_result_t *result_out) {
+    return runtime_client_connect_op(endpoint, identity, timeout_ms, CBM_DAEMON_RUNTIME_OP_HELLO,
+                                     result_out);
+}
+
+cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect_unproven(
+    const cbm_daemon_ipc_endpoint_t *endpoint, const cbm_daemon_build_identity_t *identity,
+    uint32_t timeout_ms, cbm_daemon_runtime_connect_result_t *result_out) {
+    return runtime_client_connect_op(endpoint, identity, timeout_ms,
+                                     CBM_DAEMON_RUNTIME_OP_HELLO_UNPROVEN, result_out);
 }
 
 cbm_daemon_client_id_t cbm_daemon_runtime_client_id(const cbm_daemon_runtime_client_t *client) {

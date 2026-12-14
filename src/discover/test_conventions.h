@@ -36,6 +36,7 @@ typedef enum {
     CBM_TEST_PRESET_GTEST,
     CBM_TEST_PRESET_RUST,
     CBM_TEST_PRESET_JEST,
+    CBM_TEST_PRESET_CATCH2,
     CBM_TEST_PRESET_COUNT
 } cbm_test_preset_t;
 
