@@ -1983,6 +1983,111 @@ TEST(gbuf_delete_by_files_summary_log) {
     PASS();
 }
 
+/* Stale node left in gb->nodes by delete_by_label sharing a QN with a later
+ * live node: purging only the stale node's file must leave the live node and
+ * its edges intact, and purging a batch covering both files (visiting the
+ * stale object first) must remove the live node and cascade its edges cleanly. */
+TEST(gbuf_delete_by_files_stale_same_qn_preserves_and_cascades_live) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/repo");
+    ASSERT_NOT_NULL(gb);
+
+    /* Stale object remains in gb->nodes[0] with non-NULL QN after delete_by_label. */
+    int64_t stale_id =
+        cbm_gbuf_upsert_node(gb, "Class", "OldSym", "p.Shared", "stale.go", 1, 5, "{}");
+    ASSERT_GT(stale_id, 0);
+    ASSERT_EQ(cbm_gbuf_delete_by_label(gb, "Class"), 0);
+    ASSERT_NULL(cbm_gbuf_find_by_qn(gb, "p.Shared"));
+
+    /* Live node inserted after stale object with the exact same QN. */
+    int64_t live_id =
+        cbm_gbuf_upsert_node(gb, "Function", "LiveSym", "p.Shared", "live.go", 10, 20, "{}");
+    ASSERT_GT(live_id, 0);
+    ASSERT_NEQ(live_id, stale_id);
+
+    /* Surviving peer and competing same-name decoy in another file. */
+    int64_t peer_id = cbm_gbuf_upsert_node(gb, "Function", "Peer", "p.Peer", "keep.go", 1, 5, "{}");
+    int64_t decoy_id =
+        cbm_gbuf_upsert_node(gb, "Function", "LiveSym", "p.Decoy", "keep.go", 6, 10, "{}");
+    ASSERT_GT(peer_id, 0);
+    ASSERT_GT(decoy_id, 0);
+
+    cbm_gbuf_insert_edge(gb, live_id, peer_id, "CALLS", "{}");
+    cbm_gbuf_insert_edge(gb, peer_id, live_id, "USAGE", "{}");
+    cbm_gbuf_insert_edge(gb, peer_id, decoy_id, "CALLS", "{}");
+    ASSERT_EQ(cbm_gbuf_node_count(gb), 3);
+    ASSERT_EQ(cbm_gbuf_edge_count(gb), 3);
+
+    /* Deleting only the stale node's file (both batch and single-file paths)
+     * must not strip the live node's QN mapping or touch its edges. */
+    const char *stale_only[] = {"stale.go", "missing.go"};
+    ASSERT_EQ(cbm_gbuf_delete_by_files(gb, stale_only, 2), 0);
+    ASSERT_EQ(cbm_gbuf_delete_by_file(gb, "stale.go"), 0);
+
+    const cbm_gbuf_node_t *live = cbm_gbuf_find_by_qn(gb, "p.Shared");
+    ASSERT_NOT_NULL(live);
+    ASSERT_EQ(live->id, live_id);
+    ASSERT_STR_EQ(live->file_path, "live.go");
+    ASSERT_EQ(cbm_gbuf_find_by_id(gb, live_id), live);
+    ASSERT_EQ(cbm_gbuf_node_count(gb), 3);
+    ASSERT_EQ(cbm_gbuf_edge_count(gb), 3);
+
+    const cbm_gbuf_edge_t **edges = NULL;
+    int ecount = -1;
+    ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(gb, live_id, "CALLS", &edges, &ecount), 0);
+    ASSERT_EQ(ecount, 1);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_target_type(gb, live_id, "USAGE", &edges, &ecount), 0);
+    ASSERT_EQ(ecount, 1);
+
+    /* Batch-purging both files visits the stale object before the live node:
+     * it must skip the stale object, delete the live node, clear its QN/ID and
+     * secondary entries, and cascade both of its edges while keeping peer->decoy. */
+    const char *both_files[] = {"stale.go", "live.go"};
+    ASSERT_EQ(cbm_gbuf_delete_by_files(gb, both_files, 2), 1);
+    ASSERT_NULL(cbm_gbuf_find_by_qn(gb, "p.Shared"));
+    ASSERT_NULL(cbm_gbuf_find_by_id(gb, live_id));
+    ASSERT_EQ(cbm_gbuf_node_count(gb), 2);
+    ASSERT_EQ(cbm_gbuf_edge_count(gb), 1);
+    ASSERT_EQ(cbm_gbuf_edge_count_by_type(gb, "CALLS"), 1);
+    ASSERT_EQ(cbm_gbuf_edge_count_by_type(gb, "USAGE"), 0);
+
+    ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(gb, live_id, "CALLS", &edges, &ecount), 0);
+    ASSERT_EQ(ecount, 0);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_target_type(gb, live_id, "USAGE", &edges, &ecount), 0);
+    ASSERT_EQ(ecount, 0);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_target_type(gb, peer_id, "CALLS", &edges, &ecount), 0);
+    ASSERT_EQ(ecount, 0);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(gb, peer_id, "USAGE", &edges, &ecount), 0);
+    ASSERT_EQ(ecount, 0);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_source_type(gb, peer_id, "CALLS", &edges, &ecount), 0);
+    ASSERT_EQ(ecount, 1);
+    ASSERT_EQ(edges[0]->target_id, decoy_id);
+
+    const cbm_gbuf_node_t **nodes = NULL;
+    int ncount = -1;
+    ASSERT_EQ(cbm_gbuf_find_by_label(gb, "Function", &nodes, &ncount), 0);
+    ASSERT_EQ(ncount, 2);
+    ASSERT_EQ(cbm_gbuf_find_by_name(gb, "LiveSym", &nodes, &ncount), 0);
+    ASSERT_EQ(ncount, 1);
+    ASSERT_EQ(nodes[0]->id, decoy_id);
+
+    /* Same-file case via single-file delete: stale object and live node share
+     * both QN and file_path, with stale visited first. */
+    int64_t s2 = cbm_gbuf_upsert_node(gb, "Class", "OldSame", "p.Same", "same.go", 1, 3, "{}");
+    ASSERT_GT(s2, 0);
+    ASSERT_EQ(cbm_gbuf_delete_by_label(gb, "Class"), 0);
+    int64_t l2 = cbm_gbuf_upsert_node(gb, "Function", "LiveSame", "p.Same", "same.go", 4, 8, "{}");
+    ASSERT_GT(l2, 0);
+    ASSERT_NEQ(l2, s2);
+    cbm_gbuf_insert_edge(gb, l2, peer_id, "CALLS", "{}");
+    ASSERT_EQ(cbm_gbuf_delete_by_file(gb, "same.go"), 1);
+    ASSERT_NULL(cbm_gbuf_find_by_qn(gb, "p.Same"));
+    ASSERT_NULL(cbm_gbuf_find_by_id(gb, l2));
+    ASSERT_EQ(cbm_gbuf_edge_count(gb), 1);
+
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 SUITE(graph_buffer) {
     RUN_TEST(gbuf_worker_buffer_keeps_no_by_id_array);
     /* Original tests */
@@ -2073,4 +2178,5 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_delete_by_files_edge_cases);
     RUN_TEST(gbuf_delete_by_files_single_pass_scan_work);
     RUN_TEST(gbuf_delete_by_files_summary_log);
+    RUN_TEST(gbuf_delete_by_files_stale_same_qn_preserves_and_cascades_live);
 }
