@@ -15,6 +15,7 @@
 #include "pipeline/include_path.h"
 #include "pipeline/pass_lsp_cross.h"
 #include "discover/discover.h"
+#include "cbm.h"
 #include "helpers.h" /* cbm_fqn_module_source_lang */
 #include "foundation/arena.h"
 #include "foundation/compat.h"
@@ -3492,6 +3493,21 @@ static rust_use_kind_t rust_use_scope(const cbm_pipeline_ctx_t *ctx, const char 
     return rust_use_finish(u, from) ? RUST_USE_SCOPED : RUST_USE_NO_TARGET;
 }
 
+int cbm_pipeline_rust_project_import_names(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                           const CBMImportArray *imports, const char **out,
+                                           int cap) {
+    int n = 0;
+    for (int i = 0; imports && i < imports->count && n < cap; i++) {
+        const CBMImport *imp = &imports->items[i];
+        rust_use_t use;
+        if (imp->local_name && imp->module_path && strcmp(imp->local_name, "*") != 0 &&
+            rust_use_scope(ctx, source_rel, imp->module_path, &use) == RUST_USE_SCOPED) {
+            out[n++] = imp->local_name;
+        }
+    }
+    return n;
+}
+
 /* How well a definition in the module cand_mod fits the module path
  * want[0..want_len): leading segments in common, and segments it adds. */
 static void rust_module_fit(const char *cand_mod, const char *want, size_t want_len, int *common,
@@ -4229,6 +4245,75 @@ bool cbm_pipeline_php_base_type(const cbm_gbuf_t *gbuf, const CBMDefinition *def
         }
     }
     return true;
+}
+
+/* Java graph QNs start with the source directory. A single-type import
+ * starts with the declared package and keeps every enclosing type (#1233). */
+static bool java_import_matches(const cbm_gbuf_t *gbuf, const char *project,
+                                const cbm_gbuf_node_t *type, CBMLanguage lang, const char *path) {
+    const cbm_gbuf_node_t *file = cbm_pipeline_file_node(gbuf, project, type->file_path);
+    if (!file || !file->properties_json) {
+        return false;
+    }
+    yyjson_doc *doc = yyjson_read(file->properties_json, strlen(file->properties_json), 0);
+    const char *pkg = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "package"));
+    size_t len = pkg ? strlen(pkg) : 0;
+    bool matches = false;
+    if (len && strncmp(path, pkg, len) == 0 && path[len] == '.') {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        const char *module = cbm_fqn_module_source_lang(&arena, project, type->file_path, lang);
+        const char *qn = module ? cbm_arena_sprintf(&arena, "%s%s", module, path + len) : NULL;
+        matches = qn && strcmp(qn, type->qualified_name) == 0;
+        cbm_arena_destroy(&arena);
+    }
+    yyjson_doc_free(doc);
+    return matches;
+}
+
+bool cbm_pipeline_java_imported_base(const cbm_gbuf_t *gbuf, const char *project,
+                                     const CBMImportArray *imports, const char *name,
+                                     const cbm_gbuf_node_t **out) {
+    *out = NULL;
+    const char *path = NULL;
+    for (int i = 0; imports && i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->local_name && imp->module_path && strcmp(imp->local_name, name) == 0) {
+            if (path && strcmp(path, imp->module_path) != 0) {
+                return true;
+            }
+            path = imp->module_path;
+        }
+    }
+    if (!path) {
+        return false;
+    }
+    const cbm_gbuf_node_t **hits = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_by_name(gbuf, name, &hits, &count) != 0) {
+        return true;
+    }
+    bool jvm_candidate = false;
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *type = hits[i];
+        if (!type || !type->file_path || !type->qualified_name ||
+            !cbm_label_is_type_like(type->label)) {
+            continue;
+        }
+        CBMLanguage lang = cbm_language_for_filename(path_leaf(type->file_path));
+        if (lang != CBM_LANG_JAVA && lang != CBM_LANG_KOTLIN) {
+            continue;
+        }
+        jvm_candidate = true;
+        if (java_import_matches(gbuf, project, type, lang, path)) {
+            if (*out) {
+                *out = NULL;
+                return true;
+            }
+            *out = type;
+        }
+    }
+    return jvm_candidate;
 }
 
 /* PHP binding evidence is per File. The first field is canonical so its

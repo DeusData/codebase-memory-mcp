@@ -10647,9 +10647,8 @@ TEST(pipeline_non_utf8_source_keeps_surfaces_and_unresolved_capture) {
  * replacement must write current metadata so the next identical run is a
  * true no-op. Cheaper requests retain fuller published coverage separately. */
 static int pipeline_exact_inputs_migrate_metadata_and_mode(int legacy_version) {
-    char tmp[256];
-    snprintf(tmp, sizeof(tmp), "/tmp/cbm_manifest_metadata_XXXXXX");
-    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char *tmp = th_mktempdir("cbm_manifest_metadata");
+    ASSERT_NOT_NULL(tmp);
     write_temp_file(tmp, "generation.py", "def ExactMetadataGeneration():\n    return 1\n");
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/generation.db", tmp);
@@ -10763,6 +10762,11 @@ TEST(pipeline_semantic_version_10_index_is_rebuilt_once) {
 /* Version 23 predates Dart's own-method call answers. */
 TEST(pipeline_semantic_version_23_index_is_rebuilt_once) {
     return pipeline_exact_inputs_migrate_metadata_and_mode(23);
+}
+
+/* Version 25 could bind a directly imported Java member type to another owner. */
+TEST(pipeline_semantic_version_25_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(25);
 }
 
 static int java_pattern_partial_count(cbm_store_t *store, const char *project) {
@@ -12689,6 +12693,67 @@ TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354) {
     ASSERT_TRUE(cross_chain);
     ASSERT_TRUE(same_name_new);
     ASSERT_TRUE(same_name_typed);
+    PASS();
+}
+
+/* A field typed in another file: `s.effect.stop()` where `Scope.effect: Effect`
+ * is declared in the imported module. Class fields and interface properties both
+ * carry their declared types across files, so the call through the field resolves
+ * to the field type's method. */
+TEST(pipeline_ts_crossfile_field_type_method_call) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ts_fields_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "lib/scope.ts",
+                    "export class Effect {\n"
+                    "  stopUniqueQrs(): void {}\n"
+                    "}\n"
+                    "export class Scope {\n"
+                    "  effect: Effect;\n"
+                    "  maybe: Effect | null;\n"
+                    "}\n"
+                    "export interface Holder {\n"
+                    "  effect: Effect;\n"
+                    "}\n");
+    write_temp_file(tmp, "app/use.ts",
+                    "import { Scope, Holder } from '../lib/scope';\n"
+                    "\n"
+                    "export function stopViaClassField(s: Scope): void {\n"
+                    "  s.effect.stopUniqueQrs();\n"
+                    "}\n"
+                    "\n"
+                    "export function stopViaNullableField(s: Scope): void {\n"
+                    "  s.maybe!.stopUniqueQrs();\n"
+                    "}\n"
+                    "\n"
+                    "export function stopViaInterfaceField(h: Holder): void {\n"
+                    "  h.effect.stopUniqueQrs();\n"
+                    "}\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ts_fields.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    bool class_field = cross_file_call_has_strategy(s, project, "stopViaClassField",
+                                                    "stopUniqueQrs", "\"strategy\":\"lsp_");
+    bool nullable_field = cross_file_call_has_strategy(s, project, "stopViaNullableField",
+                                                       "stopUniqueQrs", "\"strategy\":\"lsp_");
+    bool interface_field = cross_file_call_has_strategy(s, project, "stopViaInterfaceField",
+                                                        "stopUniqueQrs", "\"strategy\":\"lsp_");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_TRUE(class_field);
+    ASSERT_TRUE(nullable_field);
+    ASSERT_TRUE(interface_field);
     PASS();
 }
 
@@ -26290,6 +26355,72 @@ TEST(pipeline_base_with_constructor_inherits_parallel_issue2874) {
     return base_with_constructor_case(55);
 }
 
+/* #2924: past the registry's candidate cap (300 `new` / `index` definitions
+ * here), a Rust path still binds when its root is imported through a path that
+ * starts in the project, even where the import itself does not resolve (a
+ * re-export). A `.` callee is a method call on a value and stays unbound. Runs
+ * on both resolvers. */
+static int rust_past_cap_import_root_case(bool sequential) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_cap_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml", "[workspace]\nmembers = [\"app\"]\n");
+    write_temp_file(tmp, "app/Cargo.toml",
+                    "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "app/src/lib.rs", "mod sync;\nmod loom;\nmod mocks;\nmod server;\n");
+    write_temp_file(tmp, "app/src/loom.rs",
+                    "pub(crate) mod cell {\n    pub(crate) use crate::mocks::UnsafeCell;\n}\n");
+    write_temp_file(tmp, "app/src/mocks.rs",
+                    "pub struct UnsafeCell;\nimpl UnsafeCell {\n"
+                    "    pub fn new() -> Self { UnsafeCell }\n}\n");
+    write_temp_file(tmp, "app/src/server.rs", "pub fn index() {}\n");
+    write_temp_file(tmp, "app/src/sync.rs",
+                    "use crate::loom::cell::UnsafeCell;\n\n"
+                    "fn run_cell() {\n    UnsafeCell::new();\n}\n\n"
+                    "fn run_value(server: Remote) {\n    server.index();\n}\n");
+    for (int i = 0; i < 300; i++) {
+        char name[64];
+        char body[192];
+        snprintf(name, sizeof(name), "app/src/pad/p%d.rs", i);
+        snprintf(body, sizeof(body),
+                 "pub struct P%d;\nimpl P%d {\n    pub fn new() -> Self { P%d }\n"
+                 "    pub fn index(&self) {}\n}\n",
+                 i, i, i);
+        write_temp_file(tmp, name, body);
+    }
+    if (sequential) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/rust_cap.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    ASSERT_EQ(run_rc, 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    bool cell = pyn_edge(s, project, "app.src.sync.run_cell", "app.src.mocks.UnsafeCell.new",
+                         "CALLS");
+    bool value = pyn_edge(s, project, "app.src.sync.run_value", "app.src.server.index", "CALLS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_TRUE(cell);
+    ASSERT_FALSE(value);
+    PASS();
+}
+
+TEST(pipeline_rust_past_cap_import_root_sequential_issue2924) {
+    return rust_past_cap_import_root_case(true);
+}
+TEST(pipeline_rust_past_cap_import_root_parallel_issue2924) {
+    return rust_past_cap_import_root_case(false);
+}
+
 /* The fixtures of the #1548 pipeline tests. */
 static const char pyn_web_py[] = "from flask import Flask\n"
                                  "\n"
@@ -30142,6 +30273,45 @@ TEST(pipeline_nextjs_incremental_lifecycle_issue759) {
                   "app/api/products/[id]/route.ts nextjs.app.api.products.[id].route.PATCH");
     ASSERT_EQ(deleted.rc, 0);
     ASSERT_STR_EQ(deleted.tuples, health);
+    PASS();
+}
+
+/* #1233: both repositories declare Custom. A single-type import names its
+ * owner even when the Java package does not mirror the source directory. */
+TEST(pipeline_java_nested_interface_import) {
+    char *tmp = th_mktempdir("cbm_jnested");
+    ASSERT_NOT_NULL(tmp);
+    write_temp_file(tmp, "src/main/java/demo/repo/Alpha.java",
+                    "package demo.repo; public interface Alpha { interface Custom {} }\n");
+    write_temp_file(tmp, "src/main/java/demo/repo/Beta.java",
+                    "package demo.repo; public interface Beta { interface Custom {} }\n");
+    write_temp_file(tmp, "alternate/Beta.java",
+                    "package other; public interface Beta { interface Custom {} }\n");
+    write_temp_file(tmp, "app/Impl.java",
+                    "package app; import demo.repo.Beta.Custom;\n"
+                    "public class Impl implements Custom {}\n");
+    write_temp_file(tmp, "app/Other.java",
+                    "package app; import other.Beta.Custom;\n"
+                    "public class Other implements Custom {}\n");
+    write_temp_file(tmp, "app/External.java",
+                    "package app; import vendor.Beta.Custom;\n"
+                    "public class External implements Custom {}\n");
+
+    char db[512];
+    snprintf(db, sizeof(db), "%s/java.db", tmp);
+    ASSERT_EQ(k8s_inc_index(tmp, db), 0);
+    cbm_store_t *store = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(store);
+    int impl = c1_edge_count_qn(store, "k8sinc", "IMPLEMENTS", "app.Impl",
+                                "src.main.java.demo.repo.Beta.Custom");
+    int other =
+        c1_edge_count_qn(store, "k8sinc", "IMPLEMENTS", "app.Other", "alternate.Beta.Custom");
+    cbm_store_close(store);
+    int total = k8s_inc_count(db, "SELECT COUNT(*) FROM edges WHERE type='IMPLEMENTS'");
+    th_rmtree(tmp);
+    ASSERT_EQ(impl, 1);
+    ASSERT_EQ(other, 1);
+    ASSERT_EQ(total, 2);
     PASS();
 }
 
@@ -41792,6 +41962,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_tsjs_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916);
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
+    RUN_TEST(pipeline_ts_crossfile_field_type_method_call);
     RUN_TEST(pipeline_ts_renamed_import_call_issue2297);
     RUN_TEST(pipeline_ts_param_property_injection_issue514);
     RUN_TEST(pipeline_python_receiver_suppresses_weak_method_edge);
@@ -42048,6 +42219,8 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_modern);
     RUN_TEST(pipeline_base_with_constructor_inherits_sequential_issue2874);
     RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
+    RUN_TEST(pipeline_rust_past_cap_import_root_sequential_issue2924);
+    RUN_TEST(pipeline_rust_past_cap_import_root_parallel_issue2924);
     RUN_TEST(pipeline_csharp_local_function_calls_keep_enclosing_method_issue2964);
     RUN_TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964);
     RUN_TEST(pipeline_csharp_extension_member_calls_keep_method_issue2964);
@@ -42289,6 +42462,7 @@ SUITE(pipeline_c) {
  * broad pipeline suite so RED/GREEN iterations exercise only this boundary;
  * the default all-suite run still executes it. */
 SUITE(pipeline_semantic_manifest_repro) {
+    RUN_TEST(pipeline_java_nested_interface_import);
     RUN_TEST(pipeline_java_on_demand_imports_semantic_upgrade);
     RUN_TEST(pipeline_kotlin_declared_types_semantic_upgrade);
     RUN_TEST(incremental_downgrade_preserves_scope_and_artifact_across_change_noop_delete);
@@ -42405,6 +42579,7 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_semantic_version_8_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_10_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_25_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_dart_index_is_rebuilt_once);
     RUN_TEST(pipeline_java_record_pattern_rebuilt_once);
     RUN_TEST(pipeline_java_grammar_preserves_non_java_index);

@@ -3709,7 +3709,7 @@ static void rust_expand_user_macro(RustLSPContext *ctx, const char *mname, TSNod
  * makes. We wrap the args in a block so each comma-separated argument parses
  * as its own statement; the current scope (params/locals) is preserved so
  * typed receivers still resolve. */
-static void rust_resolve_macro_arg_exprs(RustLSPContext *ctx, TSNode invocation) {
+static void rust_resolve_macro_arg_exprs(RustLSPContext *ctx, TSNode invocation, bool array) {
     if (!ctx || ts_node_is_null(invocation))
         return;
     if (ctx->macro_expand_depth >= 8)
@@ -3758,8 +3758,12 @@ static void rust_resolve_macro_arg_exprs(RustLSPContext *ctx, TSNode invocation)
      * thing parses as one valid expression (a trailing format-spec arg like
      * `width = w` would otherwise break statement parsing). Calls inside any
      * element are still walked. */
+    /* `vec![a, b]` and `vec![x; n]` are array forms: wrapped as an array, both parse. */
     static const char macro_arg_prefix[] = "fn __cbm_macro_args() { let _ = (";
-    char *wrapped = cbm_arena_sprintf(ctx->arena, "%s%s); }\n", macro_arg_prefix, arg_text);
+    static const char macro_array_prefix[] = "fn __cbm_macro_args() { let _ = [";
+    char *wrapped = array
+                        ? cbm_arena_sprintf(ctx->arena, "%s%s]; }\n", macro_array_prefix, arg_text)
+                        : cbm_arena_sprintf(ctx->arena, "%s%s); }\n", macro_arg_prefix, arg_text);
     if (!wrapped)
         return;
 
@@ -4856,7 +4860,9 @@ static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node) {
                         strcmp(mname, "debug_assert_eq") == 0 ||
                         strcmp(mname, "debug_assert_ne") == 0 || strcmp(mname, "dbg") == 0;
                     if (expr_arg_macro) {
-                        rust_resolve_macro_arg_exprs(ctx, node);
+                        rust_resolve_macro_arg_exprs(ctx, node, false);
+                    } else if (strcmp(mname, "vec") == 0) {
+                        rust_resolve_macro_arg_exprs(ctx, node, true);
                     }
                     if (strcmp(mname, "println") == 0 || strcmp(mname, "eprintln") == 0 ||
                         strcmp(mname, "print") == 0 || strcmp(mname, "eprint") == 0 ||
