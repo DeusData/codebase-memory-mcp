@@ -1006,7 +1006,15 @@ void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t 
     char esc_ref[CBM_SZ_256];
     cbm_json_escape(esc_ref, sizeof(esc_ref), call->callee_name);
     char props[CBM_SZ_512];
-    snprintf(props, sizeof(props), "{\"callee\":\"%s\"}", esc_ref);
+    /* Evidence for the Field read (TZ member-access-resolution 3.3): the
+     * occurrence's shape (member-access or bare) and its line. */
+    /* member_access: a dotted receiver, or a Me.X() self-call reduced to the
+     * bare member name (its empty receiver_type marker). */
+    bool member_access =
+        (call->callee_name && strchr(call->callee_name, '.')) ||
+        (call->receiver_type && call->receiver_type[0] == '\0');
+    snprintf(props, sizeof(props), "{\"callee\":\"%s\",\"member_access\":%s,\"line\":%d}", esc_ref,
+             member_access ? "true" : "false", call->start_line);
     cbm_gbuf_insert_edge(gbuf, source->id, field->id, "USAGE", props);
 }
 
@@ -1018,7 +1026,7 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
                                                  const cbm_gbuf_node_t *target_node,
                                                  bool arrow_bound, cbm_resolution_t *res) {
     switch (cbm_call_onto_field_policy(lang, call->callee_name, target_node->label,
-                                       target_node->file_path)) {
+                                       target_node->file_path, res->strategy)) {
     case CBM_FIELD_CALL_DROP:
         return NULL;
     case CBM_FIELD_CALL_AS_USAGE:
@@ -1131,10 +1139,30 @@ static cbm_resolution_t calls_registry_resolution(
                 } else if (cbm_suppress_weak_member_match(true, true, res.strategy)) {
                     res = (cbm_resolution_t){0};
                 }
-            } else if (cbm_suppress_weak_member_match(true, true, res.strategy)) {
-                /* "" marks a Me.F.M chain whose member F the class does not
-                 * declare: F is external, so no same-named project member. */
-                res = (cbm_resolution_t){0};
+            } else {
+                /* "" marks a self-rooted call (Me.X() / MyClass.X() reduced
+                 * to the bare member, or a Me.F.M chain whose F the class
+                 * does not declare): the member belongs to the caller's own
+                 * class when it declares one (R2); a weak short-name pick
+                 * onto anything else (an unrelated Field/Const) is refused. */
+                bool self_bound = false;
+                char caller_class[CBM_SZ_256];
+                cbm_vb_caller_class(call->enclosing_func_qn, caller_class, sizeof(caller_class));
+                if (caller_class[0] && module_qn) {
+                    const char *leaf = strrchr(call->callee_name, '.');
+                    leaf = leaf ? leaf + SKIP_ONE : call->callee_name;
+                    char self_qn[CBM_SZ_512];
+                    snprintf(self_qn, sizeof(self_qn), "%s.%s.%s", module_qn, caller_class, leaf);
+                    const cbm_gbuf_node_t *self_node = cbm_gbuf_find_by_qn(ctx->gbuf, self_qn);
+                    if (self_node) {
+                        res = (cbm_resolution_t){self_node->qualified_name, "vb_self_member", 0.90,
+                                                 1};
+                        self_bound = true;
+                    }
+                }
+                if (!self_bound && cbm_suppress_weak_member_match(true, true, res.strategy)) {
+                    res = (cbm_resolution_t){0};
+                }
             }
         }
     }

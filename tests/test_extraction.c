@@ -17586,6 +17586,7 @@ TEST(extract_compact_keeps_every_field_and_shrinks_the_arena) {
         ASSERT_EQ(r->usages.items[i].kind, ref->usages.items[i].kind);
         ASSERT_EQ(r->usages.items[i].site_start_byte, ref->usages.items[i].site_start_byte);
         ASSERT_EQ(r->usages.items[i].is_member_access, ref->usages.items[i].is_member_access);
+        ASSERT(cmp_str_eq(r->usages.items[i].receiver, ref->usages.items[i].receiver));
     }
     ASSERT_EQ(r->imports.count, ref->imports.count);
     for (int i = 0; i < r->imports.count; i++) {
@@ -19407,6 +19408,66 @@ TEST(vb_receiver_type_mybase_without_inherits_absent) {
     PASS();
 }
 
+/* The member half of a VB member-access reference carries the selector shape
+ * (is_member_access) and the receiver text: the name alone must never bind a
+ * Field by short name (TZ member-access-resolution R1). */
+static const CBMUsage *vb_find_usage(CBMFileResult *r, const char *name) {
+    for (int i = 0; i < r->usages.count; i++) {
+        if (r->usages.items[i].ref_name && strcmp(r->usages.items[i].ref_name, name) == 0) {
+            return &r->usages.items[i];
+        }
+    }
+    return NULL;
+}
+
+TEST(vb_member_access_usage_marks_member_and_receiver) {
+    CBMFileResult *r = extract("Class C\n"
+                               "    Public Sub M()\n"
+                               "        Dim n = list.Count\n"
+                               "        Dim m = Total\n"
+                               "    End Sub\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "C.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMUsage *u = vb_find_usage(r, "Count");
+    ASSERT_NOT_NULL(u);
+    ASSERT_TRUE(u->is_member_access);
+    ASSERT_NOT_NULL(u->receiver);
+    ASSERT_STR_EQ(u->receiver, "list");
+    /* A bare identifier is not a member half and carries no receiver. */
+    u = vb_find_usage(r, "Total");
+    ASSERT_NOT_NULL(u);
+    ASSERT_FALSE(u->is_member_access);
+    ASSERT_NULL(u->receiver);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(vb_member_access_write_marks_member_and_receiver) {
+    CBMFileResult *r = extract("Class C\n"
+                               "    Public Sub M()\n"
+                               "        x.Count = 5\n"
+                               "    End Sub\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "C.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int found = 0;
+    for (int i = 0; i < r->rw.count; i++) {
+        if (r->rw.items[i].var_name && strcmp(r->rw.items[i].var_name, "Count") == 0) {
+            found = 1;
+            ASSERT_TRUE(r->rw.items[i].is_write);
+            ASSERT_TRUE(r->rw.items[i].is_member_access);
+            ASSERT_NOT_NULL(r->rw.items[i].receiver);
+            ASSERT_STR_EQ(r->rw.items[i].receiver, "x");
+        }
+    }
+    ASSERT_TRUE(found);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(vb_region_does_not_break_extraction) {
     CBMFileResult *r = extract("Module Helpers\n"
                                "#Region \"Utils\"\n"
@@ -19792,6 +19853,8 @@ SUITE(extraction) {
     RUN_TEST(vb_receiver_type_bare_call_absent);
     RUN_TEST(vb_receiver_type_mybase_from_inherits);
     RUN_TEST(vb_receiver_type_mybase_without_inherits_absent);
+    RUN_TEST(vb_member_access_usage_marks_member_and_receiver);
+    RUN_TEST(vb_member_access_write_marks_member_and_receiver);
     RUN_TEST(vb_region_does_not_break_extraction);
     RUN_TEST(vb_winforms_designer_shapes);
     RUN_TEST(vb_handles_and_addhandler_parse);

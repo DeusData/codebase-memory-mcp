@@ -186,6 +186,11 @@ static char *resolve_lhs_write_name(CBMExtractCtx *ctx, TSNode left, bool *is_me
         if (ts_node_is_null(fld)) {
             fld = ts_node_child_by_field_name(left, TS_FIELD("name"));
         }
+        /* VB.NET's member_access_expression names the written member in
+         * "member" (and the receiver in "object"). */
+        if (ts_node_is_null(fld)) {
+            fld = ts_node_child_by_field_name(left, TS_FIELD("member"));
+        }
         if (!ts_node_is_null(fld)) {
             if (is_member_out) {
                 *is_member_out = true;
@@ -265,6 +270,15 @@ static void try_emit_assignment_write(CBMExtractCtx *ctx, TSNode node, const cha
         rw.is_write = true;
         rw.enclosing_func_qn = func_qn;
         rw.is_member_access = is_member;
+        /* VB.NET member-access LHS: keep the receiver text for the Field
+         * guard (see CBMUsage.receiver). */
+        rw.receiver = NULL;
+        if (is_member && ctx->language == CBM_LANG_VISUALBASIC) {
+            TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
+            if (!ts_node_is_null(object)) {
+                rw.receiver = cbm_node_text(ctx->arena, object, ctx->source);
+            }
+        }
         cbm_rw_push(&ctx->result->rw, ctx->arena, rw);
     }
 }
@@ -345,6 +359,15 @@ void handle_readwrites(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                 rw.is_write = true;
                 rw.enclosing_func_qn = state->enclosing_func_qn;
                 rw.is_member_access = is_member;
+                /* VB.NET member-access LHS: keep the receiver text for the
+                 * Field guard (see CBMUsage.receiver). */
+                rw.receiver = NULL;
+                if (is_member && ctx->language == CBM_LANG_VISUALBASIC) {
+                    TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
+                    if (!ts_node_is_null(object)) {
+                        rw.receiver = cbm_node_text(ctx->arena, object, ctx->source);
+                    }
+                }
                 cbm_rw_push(&ctx->result->rw, ctx->arena, rw);
             }
         }

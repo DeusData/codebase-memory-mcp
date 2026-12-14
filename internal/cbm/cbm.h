@@ -697,8 +697,16 @@ typedef enum {
 typedef struct {
     const char *ref_name;          // referenced identifier
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
-    /* Fixed-width fields grouped so the record packs to 40 bytes (was 48; the
-     * Go corpus holds 4.68M of these). Field meanings unchanged. */
+    /* VB.NET member-access references: the receiver's source text (`x` in
+     * `x.Count`, `RMHomeConst` in `RMHomeConst.ADD`), recorded because a
+     * member name alone must never bind a Field by short name — only a
+     * receiver that names the candidate's owner (a qualified reference, or a
+     * self receiver) may. NULL when the reference is not a member half.
+     * VB.NET only today; other languages keep it NULL. */
+    const char *receiver;
+    /* Fixed-width fields grouped so the record packs to 48 bytes (was 40
+     * before `receiver`; the Go corpus holds 4.68M of these). Field meanings
+     * unchanged. */
     uint32_t lexical_scope_id;       // extraction-local scope instance; never graph identity
     uint32_t site_start_byte;        // exact reference-token span; end > start when present
     uint32_t site_end_byte;          // exclusive byte offset in the source file
@@ -721,6 +729,10 @@ typedef struct {
 typedef struct {
     const char *var_name;          // variable name
     const char *enclosing_func_qn; // QN of enclosing function
+    /* VB.NET: the receiver's source text when var_name is the member half of
+     * a member-access LHS (`x.Count = 5` → receiver "x"); see
+     * CBMUsage.receiver. NULL otherwise. */
+    const char *receiver;
     bool is_write;                 // true = write, false = read
     bool is_member_access;         // var_name is the field half of a selector/member LHS
                                    // (`t.err = x` → "err"); the receiver is stripped here,

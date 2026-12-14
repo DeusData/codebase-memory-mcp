@@ -3983,10 +3983,30 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 } else if (cbm_suppress_weak_member_match(true, true, res.strategy)) {
                     res = (cbm_resolution_t){0};
                 }
-            } else if (cbm_suppress_weak_member_match(true, true, res.strategy)) {
-                /* "" marks a Me.F.M chain whose member F the class does not
-                 * declare: F is external, so no same-named project member. */
-                res = (cbm_resolution_t){0};
+            } else {
+                /* "" marks a self-rooted call (Me.X() / MyClass.X() reduced
+                 * to the bare member, or a Me.F.M chain whose F the class
+                 * does not declare): the member belongs to the caller's own
+                 * class when it declares one (R2); a weak short-name pick
+                 * onto anything else is refused. MUST match pass_calls.c. */
+                bool self_bound = false;
+                char caller_class[CBM_SZ_256];
+                cbm_vb_caller_class(call->enclosing_func_qn, caller_class, sizeof(caller_class));
+                if (caller_class[0] && module_qn) {
+                    const char *leaf = strrchr(call->callee_name, '.');
+                    leaf = leaf ? leaf + SKIP_ONE : call->callee_name;
+                    char self_qn[CBM_SZ_512];
+                    snprintf(self_qn, sizeof(self_qn), "%s.%s.%s", module_qn, caller_class, leaf);
+                    const cbm_gbuf_node_t *self_node = cbm_gbuf_find_by_qn(rc->main_gbuf, self_qn);
+                    if (self_node) {
+                        res = (cbm_resolution_t){self_node->qualified_name, "vb_self_member", 0.90,
+                                                 1};
+                        self_bound = true;
+                    }
+                }
+                if (!self_bound && cbm_suppress_weak_member_match(true, true, res.strategy)) {
+                    res = (cbm_resolution_t){0};
+                }
             }
         }
         /* `p->open(fd)`: the registry does not split a callee on the arrow.
@@ -4268,7 +4288,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * object's type names. Mirrors the sequential twin (pass_calls.c). */
         if (target_node && source_node->id != target_node->id) {
             cbm_field_call_policy_t field_policy = cbm_call_onto_field_policy(
-                lang, call->callee_name, target_node->label, target_node->file_path);
+                lang, call->callee_name, target_node->label, target_node->file_path,
+                res.strategy);
             if (field_policy == CBM_FIELD_CALL_DROP) {
                 continue;
             }
@@ -4502,6 +4523,20 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             if (tgt && cbm_suppress_bare_field_ref(lang, usage->is_member_access, tgt->label)) {
                 continue;
             }
+            /* VB member-access ref: a weak name-only pick onto a Field is a
+             * phantom (TZ member-access-resolution R1). MUST match
+             * pass_usages.c. */
+            if (tgt && lang == CBM_LANG_VISUALBASIC && usage->is_member_access) {
+                char caller_class[CBM_SZ_256];
+                cbm_vb_caller_class(usage->enclosing_func_qn, caller_class, sizeof(caller_class));
+                if (cbm_vb_suppress_member_field_ref(
+                        true, tgt->label, res.strategy,
+                        cbm_vb_receiver_owns_candidate(rc->registry, rc->main_gbuf, usage->receiver,
+                                                       tgt->qualified_name,
+                                                       caller_class[0] ? caller_class : NULL))) {
+                    continue;
+                }
+            }
             /* A bare Go `init` names a local (cbm_go_suppress_bare_init_bind).
              * Mirrors the sequential twin (pass_usages.c). */
             if (tgt && cbm_go_suppress_bare_init_bind(lang == CBM_LANG_GO, usage->is_member_access,
@@ -4530,6 +4565,16 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             /* a proven answer of the shared layer names its strategy
              * (site_bind.h). MUST match pass_usages.c. */
             cbm_pipeline_site_usage_props(uprops, sizeof(uprops), usage, CBM_SITE_PROVEN);
+        } else if (usage->is_member_access && usage->receiver) {
+            /* Evidence for member-access references (TZ member-access-
+             * resolution 3.3). MUST match pass_usages.c. */
+            char esc_ref[CBM_SZ_256];
+            char esc_recv[CBM_SZ_256];
+            cbm_json_escape(esc_ref, sizeof(esc_ref), usage->ref_name);
+            cbm_json_escape(esc_recv, sizeof(esc_recv), usage->receiver);
+            snprintf(uprops, sizeof(uprops),
+                     "{\"callee\":\"%s\",\"member_access\":true,\"receiver\":\"%s\"}", esc_ref,
+                     esc_recv);
         } else {
             char esc_ref[CBM_SZ_256]; /* sliced source text: escape quotes/newlines */
             cbm_json_escape(esc_ref, sizeof(esc_ref), usage->ref_name);
@@ -4646,6 +4691,19 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
          * struct field; a selector-LHS write (`t.err = x`) may bind it. */
         if (cbm_suppress_bare_field_ref(lang, rw->is_member_access, tgt->label)) {
             continue;
+        }
+        /* VB member-access write/read: as the USAGE path (TZ
+         * member-access-resolution R1). MUST match pass_usages.c. */
+        if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access) {
+            char caller_class[CBM_SZ_256];
+            cbm_vb_caller_class(rw->enclosing_func_qn, caller_class, sizeof(caller_class));
+            if (cbm_vb_suppress_member_field_ref(
+                    true, tgt->label, res.strategy,
+                    cbm_vb_receiver_owns_candidate(rc->registry, rc->main_gbuf, rw->receiver,
+                                                   tgt->qualified_name,
+                                                   caller_class[0] ? caller_class : NULL))) {
+                continue;
+            }
         }
         /* A bare Go `init` names a local (cbm_go_suppress_bare_init_bind).
          * Mirrors the sequential twin (pass_usages.c). */

@@ -14609,6 +14609,112 @@ TEST(pipeline_vb_type_root_refuses_name_guess_parallel) {
     PASS();
 }
 
+/* ── VB.NET member-access never binds a Field by name (R1–R5) ──────────
+ * TZ member-access-resolution: `CmHomeConstBase.ADD` collected 6,115 bogus
+ * USAGE edges because `list.Add(x)` / `x.Count` member halves resolved to a
+ * project Field by bare name. The fixture pins every rule: R1 member-access
+ * call/ref never binds a Field by name, R2 a qualified receiver (direct or
+ * through Inherits) keeps its bind, R3 a bare const reference keeps its
+ * bind, R4 bare indexing of a Field keeps its USAGE. */
+
+static int count_usages_with(cbm_store_t *s, const char *project, const char *src_suffix,
+                             const char *tgt_suffix) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    cbm_store_find_edges_by_type(s, project, "USAGE", &edges, &edge_count);
+    int hits = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        if (cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK) {
+            size_t sl = strlen(src.qualified_name);
+            size_t tl = strlen(tgt.qualified_name);
+            size_t ss = strlen(src_suffix);
+            size_t ts = strlen(tgt_suffix);
+            if (sl >= ss && tl >= ts && strcmp(src.qualified_name + sl - ss, src_suffix) == 0 &&
+                strcmp(tgt.qualified_name + tl - ts, tgt_suffix) == 0) {
+                hits++;
+            }
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    if (edges)
+        cbm_store_free_edges(edges, edge_count);
+    return hits;
+}
+
+static int vb_assert_member_access_rules(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_member_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Const/ModConst.vb",
+                    "Public Class ModConst\n"
+                    "    Public Const ADD As String = \"Add \"\n"
+                    "    Public Const COUNT As String = \"Count \"\n"
+                    "End Class\n"
+                    "Public Class DerivedConst\n"
+                    "    Inherits ModConst\n"
+                    "End Class\n");
+    /* One sub per rule form: USAGE edges dedupe by (source, target), so the
+     * forms share one caller only through separate subs. */
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public items(2) As String\n"
+                    "    Public Sub GoBare()\n"
+                    "        Dim s = ADD & \"y\"\n"
+                    "        items(0) = \"z\"\n"
+                    "    End Sub\n"
+                    "    Public Sub GoQualified()\n"
+                    "        Dim q = ModConst.ADD\n"
+                    "    End Sub\n"
+                    "    Public Sub GoDerived()\n"
+                    "        Dim d = DerivedConst.ADD\n"
+                    "    End Sub\n"
+                    "    Public Sub GoPhantoms()\n"
+                    "        Dim list As New List(Of String)\n"
+                    "        list.Add(\"x\")\n"
+                    "        Dim n = list.Count\n"
+                    "        Me.Add(\"y\")\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+
+    /* R1: no member-access USAGE onto a Field by name. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoPhantoms", ".ModConst.COUNT"), 0);
+    ASSERT_EQ(count_usages_with(s, project, ".GoPhantoms", ".ModConst.ADD"), 0);
+    /* R3: a bare Const reference in an expression keeps its bind. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoBare", ".ModConst.ADD"), 1);
+    /* R2: qualified receivers keep theirs — directly and through Inherits. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoQualified", ".ModConst.ADD"), 1);
+    ASSERT_EQ(count_usages_with(s, project, ".GoDerived", ".ModConst.ADD"), 1);
+    /* R4: bare indexing of the caller's own Field keeps its USAGE. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoBare", ".Caller.items"), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_member_access_never_binds_field_by_name) {
+    ASSERT_EQ(vb_assert_member_access_rules(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_never_binds_field_by_name_parallel) {
+    ASSERT_EQ(vb_assert_member_access_rules(true), 0);
+    PASS();
+}
+
 /* Fixture for the #1928 cross-language reference-guard probes (sequential and
  * parallel twins). pad_files > 0 adds filler files to push the index over the
  * parallel-pipeline threshold, since USAGE/WRITES/READS have one resolver per
@@ -42040,6 +42146,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess_parallel);
     RUN_TEST(pipeline_vb_type_root_refuses_name_guess);
     RUN_TEST(pipeline_vb_type_root_refuses_name_guess_parallel);
+    RUN_TEST(pipeline_vb_member_access_never_binds_field_by_name);
+    RUN_TEST(pipeline_vb_member_access_never_binds_field_by_name_parallel);
     RUN_TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment);
     RUN_TEST(pipeline_go_multi_init_nodes_survive);
     RUN_TEST(pipeline_go_init_lsp_edges_per_file);

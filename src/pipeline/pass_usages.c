@@ -303,6 +303,21 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
             if (tgt && cbm_suppress_bare_field_ref(lang, usage->is_member_access, tgt->label)) {
                 continue;
             }
+            /* VB member-access ref (`x.Count`): a weak name-only pick onto a
+             * Field is a phantom — the member is the receiver type's business
+             * (TZ member-access-resolution R1). A receiver naming the owner
+             * (qualified/self) keeps the bind. MUST match pass_parallel.c. */
+            if (tgt && lang == CBM_LANG_VISUALBASIC && usage->is_member_access) {
+                char caller_class[CBM_SZ_256];
+                cbm_vb_caller_class(usage->enclosing_func_qn, caller_class, sizeof(caller_class));
+                if (cbm_vb_suppress_member_field_ref(
+                        true, tgt->label, res.strategy,
+                        cbm_vb_receiver_owns_candidate(ctx->registry, ctx->gbuf, usage->receiver,
+                                                       tgt->qualified_name,
+                                                       caller_class[0] ? caller_class : NULL))) {
+                    continue;
+                }
+            }
             /* A bare Go `init` names a local, never a package init or an init
              * method (cbm_go_suppress_bare_init_bind). Mirrors pass_parallel.c. */
             if (tgt && cbm_go_suppress_bare_init_bind(lang == CBM_LANG_GO, usage->is_member_access,
@@ -328,6 +343,17 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
         char uprops[CBM_SZ_512];
         if (scoped.verdict == CBM_SITE_PROVEN) {
             cbm_pipeline_site_usage_props(uprops, sizeof(uprops), usage, CBM_SITE_PROVEN);
+        } else if (usage->is_member_access && usage->receiver) {
+            /* Evidence for member-access references (TZ member-access-
+             * resolution 3.3): the receiver text next to the name. MUST match
+             * pass_parallel.c. */
+            char esc_ref[CBM_SZ_256];
+            char esc_recv[CBM_SZ_256];
+            cbm_json_escape(esc_ref, sizeof(esc_ref), usage->ref_name);
+            cbm_json_escape(esc_recv, sizeof(esc_recv), usage->receiver);
+            snprintf(uprops, sizeof(uprops),
+                     "{\"callee\":\"%s\",\"member_access\":true,\"receiver\":\"%s\"}", esc_ref,
+                     esc_recv);
         } else {
             char esc_ref[CBM_SZ_256];
             cbm_json_escape(esc_ref, sizeof(esc_ref), usage->ref_name);
@@ -451,6 +477,19 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
          * struct field; a selector-LHS write (`t.err = x`) may bind it. */
         if (cbm_suppress_bare_field_ref(lang, rw->is_member_access, tgt->label)) {
             continue;
+        }
+        /* VB member-access write/read (`x.Count = …`): as for the USAGE path
+         * above (TZ member-access-resolution R1). MUST match pass_parallel.c. */
+        if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access) {
+            char caller_class[CBM_SZ_256];
+            cbm_vb_caller_class(rw->enclosing_func_qn, caller_class, sizeof(caller_class));
+            if (cbm_vb_suppress_member_field_ref(
+                    true, tgt->label, res.strategy,
+                    cbm_vb_receiver_owns_candidate(ctx->registry, ctx->gbuf, rw->receiver,
+                                                   tgt->qualified_name,
+                                                   caller_class[0] ? caller_class : NULL))) {
+                continue;
+            }
         }
         /* `init := func(...)`: a bare Go `init` names a local, never a package
          * init or an init method (cbm_go_suppress_bare_init_bind). Mirrors

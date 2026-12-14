@@ -3343,6 +3343,25 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
          * the identifier of a `.x`, `?.x` or `..x` selector. */
         usage.is_member_access = strcmp(ts_node_type(node), "field_identifier") == 0 ||
                                  is_dart_member_half(ctx, state, node);
+        /* VB.NET: the member half of a member_access_expression
+         * (`x.Count`, `list.Add`) — with the receiver's source text, so the
+         * resolve passes can keep qualified references (`RMHomeConst.ADD`)
+         * and self receivers while refusing the weak short-name Field bind
+         * (TZ member-access-resolution R1/R2). */
+        if (ctx->language == CBM_LANG_VISUALBASIC && !usage.is_member_access) {
+            TSNode parent = ts_node_parent(node);
+            if (!ts_node_is_null(parent) &&
+                strcmp(ts_node_type(parent), "member_access_expression") == 0) {
+                TSNode member = ts_node_child_by_field_name(parent, TS_FIELD("member"));
+                if (!ts_node_is_null(member) && ts_node_eq(member, node)) {
+                    usage.is_member_access = true;
+                    TSNode object = ts_node_child_by_field_name(parent, TS_FIELD("object"));
+                    if (!ts_node_is_null(object)) {
+                        usage.receiver = cbm_node_text(ctx->arena, object, ctx->source);
+                    }
+                }
+            }
+        }
         stamp_usage_site(ctx, &usage, node, name, state);
         cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
     }

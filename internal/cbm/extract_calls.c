@@ -5688,6 +5688,28 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                 strchr(call.callee_name, '.')) {
                 call.receiver_type = vb_receiver_type(ctx, node);
             }
+            /* …and a Me.X()/MyClass.X() self-call, which vb_callee reduced
+             * to the bare member name: mark the self receiver (the empty
+             * marker) so a weak short-name bind onto a Field is refused
+             * instead of becoming a USAGE of an unrelated constant (TZ
+             * member-access-resolution: Me.Add(x) -> CmHomeConstBase.ADD).
+             * A strong same-module bind keeps working (R2). */
+            if (ctx->language == CBM_LANG_VISUALBASIC && call.callee_name &&
+                !strchr(call.callee_name, '.')) {
+                TSNode callee = ts_node_child_by_field_name(node, TS_FIELD("function"));
+                if (ts_node_is_null(callee)) {
+                    callee = ts_node_child_by_field_name(node, TS_FIELD("array"));
+                }
+                if (!ts_node_is_null(callee) &&
+                    strcmp(ts_node_type(callee), "member_access_expression") == 0) {
+                    TSNode object = ts_node_child_by_field_name(callee, TS_FIELD("object"));
+                    const char *object_kind = ts_node_is_null(object) ? "" : ts_node_type(object);
+                    if (strcmp(object_kind, "me_expression") == 0 ||
+                        strcmp(object_kind, "myclass_expression") == 0) {
+                        call.receiver_type = cbm_arena_strndup(ctx->arena, "", 0);
+                    }
+                }
+            }
 
             TSNode args = ts_node_child_by_field_name(node, TS_FIELD("arguments"));
             /* tree-sitter-elixir attaches NO field name to a call's arguments

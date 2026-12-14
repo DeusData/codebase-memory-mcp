@@ -1599,6 +1599,26 @@ bool cbm_suppress_cross_language_ref(CBMLanguage caller_lang, const char *target
     return true;
 }
 
+/* VB.NET: the member half of a member-access (`x.Count`, `list.Add`) is not
+ * a name in any project-wide scope — the receiver's type owns it. A weak
+ * name-only pick must not bind it to a Field (or a Variable: VB enum members
+ * are Variables). A receiver that names the candidate's owner (a qualified
+ * reference `RMHomeConst.ADD`, or the caller's own class for a self receiver)
+ * keeps its bind — that verdict is computed by the caller, which has the
+ * graph for the INHERITS walk. Bare references keep their binds: VB Modules
+ * open their members (TZ member-access-resolution, rules R1/R3). */
+bool cbm_vb_suppress_member_field_ref(bool is_member_access, const char *target_label,
+                                      const char *strategy, bool receiver_owns_candidate) {
+    if (!is_member_access || receiver_owns_candidate) {
+        return false;
+    }
+    if (!target_label ||
+        (strcmp(target_label, "Field") != 0 && strcmp(target_label, "Variable") != 0)) {
+        return false;
+    }
+    return weak_short_name_strategy(strategy);
+}
+
 bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access,
                                  const char *target_label) {
     /* #1942/#1962: a bare Go identifier can never denote a struct field —
@@ -1629,7 +1649,8 @@ bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access,
 
 cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, const char *callee_text,
                                                    const char *target_label,
-                                                   const char *target_file_path) {
+                                                   const char *target_file_path,
+                                                   const char *strategy) {
     /* The short-name registry holds Field nodes, so a call spelled like some
      * struct member can resolve onto that Field. Three shapes are decided here:
      *   - a caller in another language: nothing but the spelling connects a
@@ -1652,8 +1673,18 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
     }
     /* VB.NET writes indexing like a call (`items(0)`, `Me.Cache(key)`), so a
      * parenthesised name that lands on a Field indexes it or reads a property:
-     * it calls nothing, and it references the Field as C#'s `items[0]` does. */
+     * it calls nothing, and it references the Field as C#'s `items[0]` does.
+     * But a MEMBER-ACCESS call (`list.Add(x)`) that a weak name-only pick
+     * (`suffix_match` & co.) landed on a Field is a phantom: the member is the
+     * receiver type's business, not a project-wide name (TZ
+     * member-access-resolution: CmHomeConstBase.ADD collected 6,115 bogus
+     * USAGE edges). Bare names keep the indexing read; receiver- or
+     * module-aware strategies keep theirs. */
     if (caller_lang == CBM_LANG_VISUALBASIC) {
+        bool has_receiver = callee_text != NULL && strchr(callee_text, '.') != NULL;
+        if (has_receiver && cbm_suppress_weak_member_match(true, true, strategy)) {
+            return CBM_FIELD_CALL_DROP;
+        }
         return CBM_FIELD_CALL_AS_USAGE;
     }
     if (caller_lang != CBM_LANG_C && caller_lang != CBM_LANG_CPP) {
@@ -5688,6 +5719,152 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
     }
     double conf = candidate_count_penalty(CONF_VB_RECEIVER_TYPE, n);
     return (cbm_resolution_t){best, "vb_receiver_type", conf, n};
+}
+
+/* ── VB.NET member-access receiver ownership (TZ member-access-resolution) ──
+ * Whether the receiver of a member-access reference names an owner of the
+ * candidate: directly when the receiver's leaf is a segment of the
+ * candidate's ancestry (`RMHomeConst.ADD`), through the Inherits chain when a
+ * class named like the receiver leaf derives from the candidate's owner
+ * (`DerivedConst.ADD` with DerivedConst Inherits ModConst), or through the
+ * caller's own class for a self receiver (`Me.Cache`). */
+
+enum { VB_BASE_WALK_CAP = 8 };
+
+static bool vb_class_owning_candidate(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                      const char *class_qn, const char *candidate_qn, int depth) {
+    if (depth > VB_BASE_WALK_CAP) {
+        return false;
+    }
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gbuf, class_qn);
+    if (!node || !node->properties_json) {
+        return false;
+    }
+    bool owns = false;
+    yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+    if (!doc) {
+        return false;
+    }
+    yyjson_val *bases = yyjson_obj_get(yyjson_doc_get_root(doc), "base_classes");
+    size_t i, max;
+    yyjson_val *base;
+    yyjson_arr_foreach(bases, i, max, base) {
+        const char *name = yyjson_get_str(base);
+        if (!name || !name[0]) {
+            continue;
+        }
+        const char *leaf = strrchr(name, '.');
+        leaf = leaf ? leaf + SKIP_ONE : name;
+        if (vb_qn_owns_type(candidate_qn, leaf)) {
+            owns = true;
+            break;
+        }
+        const qn_array_t *barr = cbm_ht_get(r->by_name, leaf);
+        if (barr) {
+            for (int b = 0; b < barr->count && !owns; b++) {
+                owns = vb_class_owning_candidate(r, gbuf, barr->items[b], candidate_qn, depth + 1);
+            }
+        }
+        if (owns) {
+            break;
+        }
+    }
+    yyjson_doc_free(doc);
+    return owns;
+}
+
+/* Case-insensitive prefix test with a boundary: `receiver` starts with
+ * `root` (VB folds case) followed by '.' or the end. */
+static bool vb_receiver_rooted_at(const char *receiver, const char *root) {
+    size_t i = 0;
+    for (; root[i]; i++) {
+        char ca = receiver[i] >= 'A' && receiver[i] <= 'Z' ? receiver[i] - 'A' + 'a' : receiver[i];
+        char cb = root[i] >= 'A' && root[i] <= 'Z' ? root[i] - 'A' + 'a' : root[i];
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return receiver[i] == '\0' || receiver[i] == '.';
+}
+
+bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                    const char *receiver, const char *candidate_qn,
+                                    const char *caller_class) {
+    if (!receiver || !receiver[0] || !candidate_qn || !candidate_qn[0]) {
+        return false;
+    }
+    /* A receiver with a call in it carries no usable type name. */
+    if (strchr(receiver, '(') != NULL) {
+        return false;
+    }
+    /* Self receivers: the member belongs to the caller's own class (or its
+     * bases — walk from the caller's class). */
+    static const char *const self_roots[] = {"me", "myclass", "mybase"};
+    for (size_t i = 0; i < sizeof(self_roots) / sizeof(self_roots[0]); i++) {
+        if (vb_receiver_rooted_at(receiver, self_roots[i])) {
+            if (caller_class && vb_qn_owns_type(candidate_qn, caller_class)) {
+                return true;
+            }
+            if (caller_class) {
+                const qn_array_t *arr = cbm_ht_get(r->by_name, caller_class);
+                if (arr) {
+                    for (int c = 0; c < arr->count; c++) {
+                        if (vb_class_owning_candidate(r, gbuf, arr->items[c], candidate_qn, 0)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            return false;
+        }
+    }
+    const char *leaf = strrchr(receiver, '.');
+    leaf = leaf ? leaf + SKIP_ONE : receiver;
+    if (vb_qn_owns_type(candidate_qn, leaf)) {
+        return true;
+    }
+    /* A qualified reference through a derived class: the class named like the
+     * receiver inherits the candidate's owner. */
+    const qn_array_t *arr = cbm_ht_get(r->by_name, leaf);
+    if (arr) {
+        for (int c = 0; c < arr->count; c++) {
+            const char *label = cbm_registry_label_of(r, arr->items[c]);
+            if (!label ||
+                (strcmp(label, "Class") != 0 && strcmp(label, "Module") != 0 &&
+                 strcmp(label, "Interface") != 0)) {
+                continue;
+            }
+            if (vb_class_owning_candidate(r, gbuf, arr->items[c], candidate_qn, 0)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* The caller's own class: the segment of `enclosing_func_qn` before its
+ * final name (`<module>.<Class>.<method>` → Class). Writes it into `out`;
+ * empty when the QN has no class segment. Shared by both reference resolvers
+ * (pass_usages.c / pass_parallel.c). */
+void cbm_vb_caller_class(const char *enclosing_func_qn, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!enclosing_func_qn || cap < PAIR_LEN) {
+        return;
+    }
+    const char *last = strrchr(enclosing_func_qn, '.');
+    if (!last || last == enclosing_func_qn) {
+        return;
+    }
+    const char *prev = last - SKIP_ONE;
+    while (prev > enclosing_func_qn && prev[-SKIP_ONE] != '.') {
+        prev--;
+    }
+    size_t len = (size_t)(last - prev);
+    if (len == 0 || len >= cap) {
+        return;
+    }
+    memcpy(out, prev, len);
+    out[len] = '\0';
 }
 
 /* ── Class-qualified route handlers (PHP, #1146) ─────────────────── */

@@ -302,7 +302,19 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
                                                   const char *receiver_type, const char *module_qn,
                                                   const char **import_map_vals,
                                                   int import_map_count, bool caller_test);
-/* The registry step of BOTH call resolvers once the LSP has not answered:
+/* VB.NET member-access guards (TZ member-access-resolution): whether the
+ * receiver of a member-access reference names an owner of the candidate —
+ * directly (`RMHomeConst.ADD`), through Inherits (`DerivedConst.ADD`), or
+ * through the caller's own class for a self receiver (`Me.Cache`;
+ * `caller_class` is the caller's class from its enclosing QN). Used by both
+ * reference resolvers (pass_usages.c / pass_parallel.c — MUST stay in
+ * lockstep). */
+bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                    const char *receiver, const char *candidate_qn,
+                                    const char *caller_class);
+/* The caller's own class from its enclosing QN (see
+ * cbm_vb_receiver_owns_candidate). Writes it into `out` (empty when none). */
+void cbm_vb_caller_class(const char *enclosing_func_qn, char *out, size_t cap);/* The registry step of BOTH call resolvers once the LSP has not answered:
  * for Python, the def or class `callee_name` binds in the nearest def enclosing
  * `scope_qn` (cbm_registry_resolve_lexical, "lexical_scope"); otherwise, or
  * when there is no such local, cbm_registry_resolve_call_lang. `caller_test`:

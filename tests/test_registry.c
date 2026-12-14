@@ -2209,39 +2209,83 @@ TEST(registry_scala_same_file_candidate_outranks_imported_namesake) {
 TEST(call_onto_field_follows_language_and_shape) {
     /* A call the registry resolved onto a Field node. */
     /* Another language: only the spelling connects them. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "command", "Field", "src/probe.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "command", "Field", "src/probe.h", NULL),
               CBM_FIELD_CALL_DROP);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_PYTHON, "sorted", "Field", "src/pool.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_PYTHON, "sorted", "Field", "src/pool.c", NULL),
               CBM_FIELD_CALL_DROP);
     /* A bare C call is never a struct member. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", "Field", "tests/t.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", "Field", "tests/t.c", NULL),
               CBM_FIELD_CALL_DROP);
     /* A C member call is decided by its object's type, in a .c or a .h. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "cb.close", "Field", "src/cb.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "cb.close", "Field", "src/cb.h", NULL),
               CBM_FIELD_CALL_BY_OWNER);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "w->svc->app.cancel", "Field", "src/a.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "w->svc->app.cancel", "Field", "src/a.c", NULL),
               CBM_FIELD_CALL_BY_OWNER);
     /* C++ reaches its own members bare, so a bare call keeps its resolution;
      * a member call is typed like C's (`text.size()` is not some struct's
      * `size` member). */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "handler", "Field", "src/a.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "handler", "Field", "src/a.h", NULL),
               CBM_FIELD_CALL_KEEP);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "text.size", "Field", "src/a.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "text.size", "Field", "src/a.h", NULL),
               CBM_FIELD_CALL_BY_OWNER);
     /* The same language as the Field keeps its resolution too. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go", NULL),
               CBM_FIELD_CALL_KEEP);
     /* VB.NET writes indexing like a call: `items(0)` on a Field references it
      * (a USAGE, as C#'s `items[0]`), it calls nothing. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "items", "Field", "src/Form1.vb"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "items", "Field", "src/Form1.vb",
+                                             "suffix_match"),
               CBM_FIELD_CALL_AS_USAGE);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Run", "Method", "src/Form1.vb"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Run", "Method", "src/Form1.vb",
+                                             NULL),
               CBM_FIELD_CALL_KEEP);
     /* Not a Field target: not this rule's business. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "main", "Function", "src/main.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "main", "Function", "src/main.c", NULL),
               CBM_FIELD_CALL_KEEP);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", NULL, "tests/t.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", NULL, "tests/t.c", NULL),
               CBM_FIELD_CALL_KEEP);
+    PASS();
+}
+
+/* TZ member-access-resolution R1/R2/R4: a VB member-access call onto a Field
+ * by a weak name-only pick is a phantom (`list.Add(x)` bound
+ * CmHomeConstBase.ADD — 6,115 bogus USAGE edges); bare indexing and
+ * receiver/module-aware binds keep their USAGE. */
+TEST(visual_basic_member_call_onto_field_drops_weak_name_picks) {
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "list.Add", "Field", "src/a.vb",
+                                         "suffix_match"),
+              CBM_FIELD_CALL_DROP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "list.Add", "Field", "src/a.vb",
+                                         "unique_name"),
+              CBM_FIELD_CALL_DROP);
+    /* Bare indexing `items(0)` — the shape the AS_USAGE rule exists for. */
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "items", "Field", "src/a.vb",
+                                         "suffix_match"),
+              CBM_FIELD_CALL_AS_USAGE);
+    /* Receiver/module-aware binds keep the read: `Me.Cache(key)` resolved
+     * same-module, or the declared-owner pick of the receiver type. */
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Me.Cache", "Field", "src/a.vb",
+                                         "same_module"),
+              CBM_FIELD_CALL_AS_USAGE);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Me.Cache", "Field", "src/a.vb",
+                                         "vb_receiver_type"),
+              CBM_FIELD_CALL_AS_USAGE);
+    PASS();
+}
+
+/* R1 for references: the member half of a VB member-access never binds a
+ * Field by a weak short-name pick unless its receiver names the owner. */
+TEST(visual_basic_member_access_field_ref_suppression) {
+    /* `list.Count` — receiver is a variable, names no owner: suppressed. */
+    ASSERT_TRUE(cbm_vb_suppress_member_field_ref(true, "Field", "suffix_match", false));
+    ASSERT_TRUE(cbm_vb_suppress_member_field_ref(true, "Variable", "unique_name", false));
+    /* A qualified reference whose receiver names the owner survives. */
+    ASSERT_FALSE(cbm_vb_suppress_member_field_ref(true, "Field", "suffix_match", true));
+    /* Receiver/module-aware strategies are not weak picks. */
+    ASSERT_FALSE(cbm_vb_suppress_member_field_ref(true, "Field", "same_module", false));
+    /* Not a member access (bare `ADD` in an expression) or not data: kept. */
+    ASSERT_FALSE(cbm_vb_suppress_member_field_ref(false, "Field", "suffix_match", false));
+    ASSERT_FALSE(cbm_vb_suppress_member_field_ref(true, "Method", "suffix_match", false));
     PASS();
 }
 
@@ -4219,6 +4263,8 @@ SUITE(registry) {
     RUN_TEST(registry_receiver_gate_judges_type_roots_at_import_fallback);
     RUN_TEST(registry_scala_same_file_candidate_outranks_imported_namesake);
     RUN_TEST(call_onto_field_follows_language_and_shape);
+    RUN_TEST(visual_basic_member_call_onto_field_drops_weak_name_picks);
+    RUN_TEST(visual_basic_member_access_field_ref_suppression);
     RUN_TEST(c_bare_call_does_not_weigh_field_namesakes);
     RUN_TEST(c_arrow_member_call_is_c_family_and_arrow_only);
     RUN_TEST(unique_field_qn_needs_exactly_one_field_of_that_name);
