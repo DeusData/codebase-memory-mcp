@@ -3994,13 +3994,13 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         }
 
         _rc_t0 = extract_now_ns();
-        /* Not for Go (F-G9): the hint matches the capitalized receiver
-         * VARIABLE name as a substring of a candidate QN (`t.Run` -> any
-         * `...T...Run`), with no type evidence. The sequential resolver has no
-         * such step, so for Go it produced parallel-only edges (par/seq CALLS
-         * diverged), and the Go selector guard could not see them as the weak
-         * pick they are. SCIP precision of Go field_type_hint: 0.016. */
-        if (lang != CBM_LANG_GO) {
+        /* Not for Go (F-G9) or Rust (#3006): the hint matches the capitalized
+         * receiver VARIABLE name (`t.Run` -> `T`, `source.key` -> `Source`)
+         * with no type evidence, ignoring the declared type. The sequential
+         * resolver has no such step, so it caused parallel/sequential CALLS
+         * divergence (SCIP precision of Go field_type_hint: 0.016) and turned
+         * weak untyped-receiver picks into 0.85 guesses to unrelated types. */
+        if (lang != CBM_LANG_GO && lang != CBM_LANG_RUST) {
             try_field_type_hint(rc, &res, call->callee_name, source_node->id);
         }
         /* Cross-language veto — the same predicate as pass_calls.c, applied

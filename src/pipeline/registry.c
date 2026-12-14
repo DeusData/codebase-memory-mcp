@@ -3271,7 +3271,8 @@ static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
     if (gate_chain_any(callee_name, seg_names_ancestry, chosen)) {
         return false;
     }
-    if (!ctor && lang != CBM_LANG_GO) { /* the hint never runs for Go */
+    if (!ctor && lang != CBM_LANG_GO && lang != CBM_LANG_RUST) {
+        /* the hint never runs for Go or Rust */
         for (int i = 0; i < arr->count; i++) {
             if (arr->items[i] != chosen && seg_is_hint_owner(root, arr->items[i])) {
                 return false;

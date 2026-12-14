@@ -2101,6 +2101,37 @@ TEST(registry_receiver_gate_runs_by_measured_language) {
     PASS();
 }
 
+/* #3006: Rust (like Go) no longer runs parallel try_field_type_hint, so a
+ * blind suffix_match pick must not be spared merely because another candidate's
+ * owner matches the capitalized receiver variable name. C# still runs the hint
+ * and keeps the deferral so parallel re-picking stays intact. */
+TEST(registry_rust_receiver_gate_does_not_defer_to_field_type_hint) {
+    cbm_registry_t *r = cbm_registry_new();
+    const char *mod = "proj.src.ext_only";
+    const char *series = "proj.src.series.Series.key";
+    const char *source = "proj.src.source.Source.key";
+    cbm_registry_add_lang(r, "key", series, "Method", CBM_LANG_RUST, false);
+    cbm_registry_add_lang(r, "key", source, "Method", CBM_LANG_RUST, false);
+
+    cbm_resolution_t res =
+        cbm_registry_resolve_call_lang(r, "source.key", mod, NULL, NULL, 0, CBM_LANG_RUST);
+    ASSERT_TRUE(gate_empty(&res));
+
+    res = cbm_registry_resolve_call_lang(r, "source.key", mod, NULL, NULL, 0, CBM_LANG_GO);
+    ASSERT_TRUE(gate_empty(&res));
+
+    /* Control: C# still runs try_field_type_hint on the parallel path. */
+    cbm_registry_t *rcs = cbm_registry_new();
+    cbm_registry_add_lang(rcs, "key", series, "Method", CBM_LANG_CSHARP, false);
+    cbm_registry_add_lang(rcs, "key", source, "Method", CBM_LANG_CSHARP, false);
+    res = cbm_registry_resolve_call_lang(rcs, "source.key", mod, NULL, NULL, 0, CBM_LANG_CSHARP);
+    ASSERT_TRUE(gate_bound(&res, series));
+
+    cbm_registry_free(rcs);
+    cbm_registry_free(r);
+    PASS();
+}
+
 /* A chain rooted in a TYPE (`Future.exception`) in a file with imports: no
  * candidate is import-reachable, so the fallback ranks every candidate -- a
  * name-only guess that now passes the same type check as the other exits.
@@ -4172,6 +4203,7 @@ SUITE(registry) {
     RUN_TEST(c_bare_ref_never_binds_field);
     RUN_TEST(registry_receiver_gate_judges_value_receivers);
     RUN_TEST(registry_receiver_gate_runs_by_measured_language);
+    RUN_TEST(registry_rust_receiver_gate_does_not_defer_to_field_type_hint);
     RUN_TEST(registry_receiver_gate_judges_type_roots_at_import_fallback);
     RUN_TEST(registry_scala_same_file_candidate_outranks_imported_namesake);
     RUN_TEST(call_onto_field_follows_language_and_shape);

@@ -15746,6 +15746,238 @@ TEST(pipeline_rust_use_never_targets_a_method_parallel) {
     return rust_use_never_targets_a_method_case(52);
 }
 
+/* Snapshot of one caller's outgoing CALLS edges (sorted by target QN,
+ * strategy) into a fixed buffer, so sequential and parallel runs can assert
+ * exact edge parity without hard-coding non-target strategies. Returns 0 on
+ * success, -1 on SQLite or truncation error. */
+static int rust_caller_calls_signature(cbm_store_t *s, const char *project, const char *caller_name,
+                                       char *out, size_t out_cap) {
+    static const char sql[] =
+        "SELECT t.file_path, t.name, coalesce(json_extract(e.properties,'$.strategy'),'') "
+        "FROM edges e JOIN nodes f ON f.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+        "WHERE e.project=?1 AND e.type='CALLS' AND f.name=?2 "
+        "ORDER BY t.file_path, t.name, json_extract(e.properties,'$.strategy')";
+    sqlite3 *db = cbm_store_get_db(s);
+    sqlite3_stmt *st = NULL;
+    if (!db || !out || out_cap == 0 || sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    out[0] = '\0';
+    size_t pos = 0;
+    int rc = 0;
+    if (sqlite3_bind_text(st, 1, project, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
+        sqlite3_bind_text(st, 2, caller_name, -1, SQLITE_TRANSIENT) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const char *fp = (const char *)sqlite3_column_text(st, 0);
+        const char *nm = (const char *)sqlite3_column_text(st, 1);
+        const char *strat = (const char *)sqlite3_column_text(st, 2);
+        int wrote = snprintf(out + pos, out_cap - pos, "%s%s:%s:%s", pos > 0 ? ";" : "",
+                             fp ? fp : "", nm ? nm : "", strat ? strat : "");
+        if (wrote < 0 || (size_t)wrote >= out_cap - pos) {
+            rc = -1;
+            break;
+        }
+        pos += (size_t)wrote;
+    }
+    sqlite3_finalize(st);
+    return rc;
+}
+
+static void write_rust_no_field_type_hint_fixture(const char *tmp) {
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"repro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n"
+                    "[dependencies]\nextcrate = \"1\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "pub mod ext_only;\npub mod record;\npub mod series;\npub mod source;\n"
+                    "pub mod source_user;\npub mod target;\npub mod user;\n");
+    write_temp_file(tmp, "src/series.rs",
+                    "pub enum Series {\n"
+                    "    Bars(u32),\n"
+                    "}\n\n"
+                    "impl Series {\n"
+                    "    pub fn key(&self) -> u32 {\n"
+                    "        match self {\n"
+                    "            Self::Bars(n) => *n,\n"
+                    "        }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/source.rs",
+                    "pub struct Source(pub u32);\n\n"
+                    "impl Source {\n"
+                    "    pub fn key(&self) -> u32 {\n"
+                    "        self.0\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/record.rs",
+                    "pub struct Record(pub u32);\n\n"
+                    "impl Record {\n"
+                    "    pub fn tag(&self) -> u32 {\n"
+                    "        self.0\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/target.rs",
+                    "pub struct Target(pub u32);\n\n"
+                    "impl Target {\n"
+                    "    pub fn tag(&self) -> u32 {\n"
+                    "        self.0\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/user.rs",
+                    "use crate::record::Record;\n"
+                    "use crate::series::Series;\n"
+                    "use extcrate::Bar;\n\n"
+                    "pub fn declared_project_type(source: &Series) -> u32 {\n"
+                    "    source.key()\n"
+                    "}\n\n"
+                    "pub fn declared_struct_type(target: &Record) -> u32 {\n"
+                    "    target.tag()\n"
+                    "}\n\n"
+                    "pub fn declared_external_type(source: Bar) -> u32 {\n"
+                    "    source.key()\n"
+                    "}\n");
+    write_temp_file(tmp, "src/ext_only.rs",
+                    "use extcrate::Bar;\n\n"
+                    "pub fn external_only_type(source: Bar) -> u32 {\n"
+                    "    source.key()\n"
+                    "}\n");
+    write_temp_file(tmp, "src/source_user.rs",
+                    "use crate::source::Source;\n\n"
+                    "pub fn declared_source_type(source: &Source) -> u32 {\n"
+                    "    source.key()\n"
+                    "}\n");
+}
+
+/* #3006: Rust must not run parallel try_field_type_hint, which capitalizes
+ * the receiver variable name (`source` -> `Source`) and binds a decoy type at
+ * 0.85 regardless of the receiver's declared type (`&Series`, `extcrate::Bar`).
+ * pad_files > 0 crosses MIN_FILES_FOR_PARALLEL (50). */
+static int rust_skip_field_type_hint_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_fth_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_rust_no_field_type_hint_fixture(tmp);
+
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_fth.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+
+    /* Positive: declared project types resolve to Series.key / Record.tag /
+     * Source.key, never to decoys, and never via field_type_hint. */
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_project_type", "key",
+                                       "src/series.rs"),
+              1);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_project_type", "key",
+                                       "src/source.rs"),
+              0);
+    ASSERT_EQ(
+        rust_calls_by_strategy_count(s, project, "declared_project_type", "key", "field_type_hint"),
+        0);
+
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_struct_type", "tag",
+                                       "src/record.rs"),
+              1);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_struct_type", "tag",
+                                       "src/target.rs"),
+              0);
+    ASSERT_EQ(
+        rust_calls_by_strategy_count(s, project, "declared_struct_type", "tag", "field_type_hint"),
+        0);
+
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_source_type", "key",
+                                       "src/source.rs"),
+              1);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_source_type", "key",
+                                       "src/series.rs"),
+              0);
+    ASSERT_EQ(
+        rust_calls_by_strategy_count(s, project, "declared_source_type", "key", "field_type_hint"),
+        0);
+
+    /* Negative: an external receiver variable named `source` must never trigger
+     * field_type_hint or bind the decoy Source.key. */
+    ASSERT_EQ(rust_calls_by_strategy_count(s, project, "declared_external_type", "key",
+                                           "field_type_hint"),
+              0);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_external_type", "key",
+                                       "src/source.rs"),
+              0);
+    ASSERT_EQ(
+        rust_calls_by_strategy_count(s, project, "external_only_type", "key", "field_type_hint"),
+        0);
+    ASSERT_EQ(
+        named_edge_to_file_count(s, project, "CALLS", "external_only_type", "key", "src/source.rs"),
+        0);
+    ASSERT_EQ(
+        named_edge_to_file_count(s, project, "CALLS", "external_only_type", "key", "src/series.rs"),
+        0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_rust_skip_field_type_hint_issue3006) {
+    return rust_skip_field_type_hint_case(0);
+}
+
+TEST(pipeline_rust_skip_field_type_hint_parallel_issue3006) {
+    return rust_skip_field_type_hint_case(55);
+}
+
+TEST(pipeline_rust_skip_field_type_hint_parity_issue3006) {
+    char tmp_seq[256];
+    char tmp_par[256];
+    snprintf(tmp_seq, sizeof(tmp_seq), "/tmp/cbm_rust_fth_seq_XXXXXX");
+    snprintf(tmp_par, sizeof(tmp_par), "/tmp/cbm_rust_fth_par_XXXXXX");
+    if (!cbm_mkdtemp(tmp_seq)) {
+        FAIL("tmpdir seq");
+    }
+    if (!cbm_mkdtemp(tmp_par)) {
+        th_rmtree(tmp_seq);
+        FAIL("tmpdir par");
+    }
+    write_rust_no_field_type_hint_fixture(tmp_seq);
+    write_rust_no_field_type_hint_fixture(tmp_par);
+
+    cbm_pipeline_t *p_seq = NULL;
+    cbm_pipeline_t *p_par = NULL;
+    cbm_store_t *s_seq = rust_fixture_run(tmp_seq, 0, "rust_fth_seq.db", &p_seq);
+    cbm_store_t *s_par = rust_fixture_run(tmp_par, 55, "rust_fth_par.db", &p_par);
+    ASSERT_NOT_NULL(s_seq);
+    ASSERT_NOT_NULL(s_par);
+    const char *proj_seq = cbm_pipeline_project_name(p_seq);
+    const char *proj_par = cbm_pipeline_project_name(p_par);
+
+    static const char *const callers[] = {"declared_project_type", "declared_struct_type",
+                                          "declared_source_type", "declared_external_type",
+                                          "external_only_type"};
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        char seq_sig[256];
+        char par_sig[256];
+        ASSERT_EQ(
+            rust_caller_calls_signature(s_seq, proj_seq, callers[i], seq_sig, sizeof(seq_sig)), 0);
+        ASSERT_EQ(
+            rust_caller_calls_signature(s_par, proj_par, callers[i], par_sig, sizeof(par_sig)), 0);
+        ASSERT_STR_EQ(seq_sig, par_sig);
+    }
+
+    cbm_store_close(s_seq);
+    cbm_store_close(s_par);
+    cbm_pipeline_free(p_seq);
+    cbm_pipeline_free(p_par);
+    th_rmtree(tmp_seq);
+    th_rmtree(tmp_par);
+    PASS();
+}
+
 static int count_nodes_named(cbm_store_t *s, const char *project, const char *name);
 
 /* Fixture for the #1942 bare-reference-vs-Field probes: a Go struct field
@@ -41881,6 +42113,9 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_reexport_of_two_candidates_is_no_import_target_parallel);
     RUN_TEST(pipeline_rust_use_never_targets_a_method);
     RUN_TEST(pipeline_rust_use_never_targets_a_method_parallel);
+    RUN_TEST(pipeline_rust_skip_field_type_hint_issue3006);
+    RUN_TEST(pipeline_rust_skip_field_type_hint_parallel_issue3006);
+    RUN_TEST(pipeline_rust_skip_field_type_hint_parity_issue3006);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field_parallel);
     RUN_TEST(pipeline_c_bare_ref_never_binds_field);
