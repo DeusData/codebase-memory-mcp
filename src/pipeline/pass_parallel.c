@@ -2192,6 +2192,12 @@ typedef struct {
      * cbm_parallel_for synchronization barrier at the end. */
     _Atomic uint64_t time_ns_total_loop;
     _Atomic int total_files_visited;
+    /* Dispatched-file counter for the progress heartbeat below. Resolve is
+     * the only heavyweight pass with no per-batch log line, so a single
+     * pathological file looks exactly like a deadlock to the worker
+     * quiet-timeout; the heartbeat keeps the timeout honest and shows
+     * throughput. */
+    _Atomic int progress_files;
     /* Sub-breakdowns inside resolve_file_calls — finds the 553µs-per-
      * iteration hot path that the high-level resolve_calls counter
      * doesn't pinpoint. */
@@ -4288,8 +4294,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * object's type names. Mirrors the sequential twin (pass_calls.c). */
         if (target_node && source_node->id != target_node->id) {
             cbm_field_call_policy_t field_policy = cbm_call_onto_field_policy(
-                lang, call->callee_name, target_node->label, target_node->file_path,
-                res.strategy);
+                lang, call->callee_name, target_node->label, target_node->file_path, res.strategy);
             if (field_policy == CBM_FIELD_CALL_DROP) {
                 continue;
             }
@@ -4987,6 +4992,8 @@ static bool pp_has_unowned_c_member(const CBMFileResult *result, CBMLanguage lan
     return unowned;
 }
 
+enum { RESOLVE_PROGRESS_EVERY = 500 };
+
 static void resolve_worker(int worker_id, void *ctx_ptr) {
     resolve_ctx_t *rc = ctx_ptr;
     resolve_worker_state_t *ws = &rc->workers[worker_id];
@@ -5016,6 +5023,12 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         cbm_scale_tick(&rc->scale, file_idx);
         if (atomic_load_explicit(rc->cancelled, memory_order_relaxed)) {
             break;
+        }
+        int dispatched =
+            atomic_fetch_add_explicit(&rc->progress_files, 1, memory_order_relaxed) + 1;
+        if (dispatched % RESOLVE_PROGRESS_EVERY == 0) {
+            cbm_log_info("parallel.resolve.progress", "files_dispatched", itoa_log(dispatched),
+                         "files", itoa_log(rc->file_count));
         }
 
         uint64_t _loop_t0 = extract_now_ns();
@@ -5417,6 +5430,7 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
         .lsp_failures = lsp_failures,
     };
     atomic_init(&rc.next_file_idx, 0);
+    atomic_init(&rc.progress_files, 0);
     atomic_init(&rc.lsp_cross_processed, 0);
     atomic_init(&rc.lsp_cross_skipped_no_source, 0);
     /* F4 lazy shared Rust registry: mutex up before workers spawn. */

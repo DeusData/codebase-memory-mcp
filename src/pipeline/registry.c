@@ -5730,13 +5730,40 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
  * caller's own class for a self receiver (`Me.Cache`). */
 
 enum { VB_BASE_WALK_CAP = 8 };
+/* Hard cap on distinct classes one ownership walk may expand. Without it a
+ * popular base-leaf name (`Base`, `Helper`, …) fans the by_name recursion out
+ * exponentially — diamonds and cycles re-expand the same classes on every
+ * path — and a single phantom reference stalls parallel.resolve past the
+ * worker quiet-timeout (observed on a 2.1M-def VB.NET repo). The visited set
+ * makes each class expand once; the cap bounds the worst case. */
+enum { VB_BASE_EXPAND_CAP = 256 };
 
-static bool vb_class_owning_candidate(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
-                                      const char *class_qn, const char *candidate_qn, int depth) {
-    if (depth > VB_BASE_WALK_CAP) {
+typedef struct {
+    const cbm_registry_t *r;
+    const cbm_gbuf_t *gbuf;
+    const char *candidate_qn;
+    const char *visited[VB_BASE_EXPAND_CAP];
+    int visited_count;
+} vb_own_walk_t;
+
+static bool vb_own_walk_seen(const vb_own_walk_t *w, const char *class_qn) {
+    for (int i = 0; i < w->visited_count; i++) {
+        if (strcmp(w->visited[i], class_qn) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool vb_class_owning_candidate(vb_own_walk_t *w, const char *class_qn, int depth) {
+    if (depth > VB_BASE_WALK_CAP || w->visited_count >= VB_BASE_EXPAND_CAP) {
         return false;
     }
-    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gbuf, class_qn);
+    if (vb_own_walk_seen(w, class_qn)) {
+        return false;
+    }
+    w->visited[w->visited_count++] = class_qn;
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(w->gbuf, class_qn);
     if (!node || !node->properties_json) {
         return false;
     }
@@ -5755,14 +5782,14 @@ static bool vb_class_owning_candidate(const cbm_registry_t *r, const cbm_gbuf_t 
         }
         const char *leaf = strrchr(name, '.');
         leaf = leaf ? leaf + SKIP_ONE : name;
-        if (vb_qn_owns_type(candidate_qn, leaf)) {
+        if (vb_qn_owns_type(w->candidate_qn, leaf)) {
             owns = true;
             break;
         }
-        const qn_array_t *barr = cbm_ht_get(r->by_name, leaf);
+        const qn_array_t *barr = cbm_ht_get(w->r->by_name, leaf);
         if (barr) {
             for (int b = 0; b < barr->count && !owns; b++) {
-                owns = vb_class_owning_candidate(r, gbuf, barr->items[b], candidate_qn, depth + 1);
+                owns = vb_class_owning_candidate(w, barr->items[b], depth + 1);
             }
         }
         if (owns) {
@@ -5806,10 +5833,11 @@ bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *g
                 return true;
             }
             if (caller_class) {
+                vb_own_walk_t walk = {.r = r, .gbuf = gbuf, .candidate_qn = candidate_qn};
                 const qn_array_t *arr = cbm_ht_get(r->by_name, caller_class);
                 if (arr) {
                     for (int c = 0; c < arr->count; c++) {
-                        if (vb_class_owning_candidate(r, gbuf, arr->items[c], candidate_qn, 0)) {
+                        if (vb_class_owning_candidate(&walk, arr->items[c], 0)) {
                             return true;
                         }
                     }
@@ -5827,14 +5855,14 @@ bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *g
      * receiver inherits the candidate's owner. */
     const qn_array_t *arr = cbm_ht_get(r->by_name, leaf);
     if (arr) {
+        vb_own_walk_t walk = {.r = r, .gbuf = gbuf, .candidate_qn = candidate_qn};
         for (int c = 0; c < arr->count; c++) {
             const char *label = cbm_registry_label_of(r, arr->items[c]);
-            if (!label ||
-                (strcmp(label, "Class") != 0 && strcmp(label, "Module") != 0 &&
-                 strcmp(label, "Interface") != 0)) {
+            if (!label || (strcmp(label, "Class") != 0 && strcmp(label, "Module") != 0 &&
+                           strcmp(label, "Interface") != 0)) {
                 continue;
             }
-            if (vb_class_owning_candidate(r, gbuf, arr->items[c], candidate_qn, 0)) {
+            if (vb_class_owning_candidate(&walk, arr->items[c], 0)) {
                 return true;
             }
         }
