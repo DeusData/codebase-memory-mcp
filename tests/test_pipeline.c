@@ -12696,6 +12696,67 @@ TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354) {
     PASS();
 }
 
+/* A field typed in another file: `s.effect.stop()` where `Scope.effect: Effect`
+ * is declared in the imported module. Class fields and interface properties both
+ * carry their declared types across files, so the call through the field resolves
+ * to the field type's method. */
+TEST(pipeline_ts_crossfile_field_type_method_call) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ts_fields_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "lib/scope.ts",
+                    "export class Effect {\n"
+                    "  stopUniqueQrs(): void {}\n"
+                    "}\n"
+                    "export class Scope {\n"
+                    "  effect: Effect;\n"
+                    "  maybe: Effect | null;\n"
+                    "}\n"
+                    "export interface Holder {\n"
+                    "  effect: Effect;\n"
+                    "}\n");
+    write_temp_file(tmp, "app/use.ts",
+                    "import { Scope, Holder } from '../lib/scope';\n"
+                    "\n"
+                    "export function stopViaClassField(s: Scope): void {\n"
+                    "  s.effect.stopUniqueQrs();\n"
+                    "}\n"
+                    "\n"
+                    "export function stopViaNullableField(s: Scope): void {\n"
+                    "  s.maybe!.stopUniqueQrs();\n"
+                    "}\n"
+                    "\n"
+                    "export function stopViaInterfaceField(h: Holder): void {\n"
+                    "  h.effect.stopUniqueQrs();\n"
+                    "}\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ts_fields.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    bool class_field = cross_file_call_has_strategy(s, project, "stopViaClassField",
+                                                    "stopUniqueQrs", "\"strategy\":\"lsp_");
+    bool nullable_field = cross_file_call_has_strategy(s, project, "stopViaNullableField",
+                                                       "stopUniqueQrs", "\"strategy\":\"lsp_");
+    bool interface_field = cross_file_call_has_strategy(s, project, "stopViaInterfaceField",
+                                                        "stopUniqueQrs", "\"strategy\":\"lsp_");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_TRUE(class_field);
+    ASSERT_TRUE(nullable_field);
+    ASSERT_TRUE(interface_field);
+    PASS();
+}
+
 /* Issue #2297: a call through `import { foo as fooShared }` produced no CALLS
  * edge, so trace_path(foo, inbound) missed the caller. End to end through the
  * real pipeline: the renamed call, an app-local wrapper that shares the
@@ -41780,6 +41841,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_tsjs_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916);
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
+    RUN_TEST(pipeline_ts_crossfile_field_type_method_call);
     RUN_TEST(pipeline_ts_renamed_import_call_issue2297);
     RUN_TEST(pipeline_ts_param_property_injection_issue514);
     RUN_TEST(pipeline_python_receiver_suppresses_weak_method_edge);
