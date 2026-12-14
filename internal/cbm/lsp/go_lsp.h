@@ -133,6 +133,10 @@ typedef struct {
     /* The rules the type's mixin uses apply to their members, as
      * CBMDefTypeFacts.member_rules (PHP `insteadof` / `as`). NULL = none. */
     const char *member_rules;
+    /* JS/TS/TSX only: a `get prop(): T` accessor (`method_definition` with
+     * unnamed `get` keyword). False for ordinary methods, setters, and every
+     * other language. */
+    bool is_getter;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

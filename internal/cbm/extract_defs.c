@@ -10217,10 +10217,33 @@ static void py_extract_init_fields(CBMExtractCtx *ctx, const char *class_qn, TSN
     }
 }
 
+/* True when `node` is a JS/TS/TSX getter accessor (`get prop(): T` or
+ * `static get prop(): T`), identified by an unnamed `get` keyword child.
+ * Ordinary methods (including a method named `get()`), setters, and
+ * arrow-function fields return false. */
+static bool ts_method_is_getter(TSNode node) {
+    if (ts_node_is_null(node)) {
+        return false;
+    }
+    const char *k = ts_node_type(node);
+    if (strcmp(k, "method_definition") != 0 && strcmp(k, "method_signature") != 0 &&
+        strcmp(k, "abstract_method_signature") != 0) {
+        return false;
+    }
+    uint32_t cc = ts_node_child_count(node);
+    for (uint32_t i = 0; i < cc; i++) {
+        TSNode c = ts_node_child(node, i);
+        if (!ts_node_is_named(c) && strcmp(ts_node_type(c), "get") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* TypeScript: the typed members of a class or interface body (`o: T` as a
- * class field or an interface property) as result->field_types, so the
- * cross-file LSP can type `x.o` when x's type lives in another file. Never
- * graph nodes; untyped members are not guessed at. */
+ * class field, interface property, or getter `get o(): T`) as
+ * result->field_types, so the cross-file LSP can type `x.o` when x's type
+ * lives in another file. Never graph nodes; untyped members are not guessed at. */
 static void extract_ts_field_types(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn) {
     TSNode body = ts_node_child_by_field_name(class_node, TS_FIELD("body"));
     if (ts_node_is_null(body) || !class_qn) {
@@ -10230,11 +10253,15 @@ static void extract_ts_field_types(CBMExtractCtx *ctx, TSNode class_node, const 
     for (uint32_t i = 0; i < nc; i++) {
         TSNode m = ts_node_named_child(body, i);
         const char *k = ts_node_type(m);
-        if (strcmp(k, "public_field_definition") != 0 && strcmp(k, "property_signature") != 0) {
+        bool is_field =
+            strcmp(k, "public_field_definition") == 0 || strcmp(k, "property_signature") == 0;
+        bool is_getter = !is_field && ts_method_is_getter(m);
+        if (!is_field && !is_getter) {
             continue;
         }
         TSNode name = ts_node_child_by_field_name(m, TS_FIELD("name"));
-        TSNode ann = ts_node_child_by_field_name(m, TS_FIELD("type"));
+        TSNode ann = is_getter ? ts_node_child_by_field_name(m, TS_FIELD("return_type"))
+                               : ts_node_child_by_field_name(m, TS_FIELD("type"));
         if (ts_node_is_null(name) || ts_node_is_null(ann) ||
             strcmp(ts_node_type(name), "property_identifier") != 0) {
             continue;
@@ -11489,6 +11516,10 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
     }
     if (ctx->language == CBM_LANG_RUBY) {
         def.is_singleton = ruby_def_is_singleton(child);
+    }
+    if (ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+        ctx->language == CBM_LANG_TSX) {
+        def.is_getter = ts_method_is_getter(child);
     }
 
     TSNode params = find_function_params(child, ctx->language);

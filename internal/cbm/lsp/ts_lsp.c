@@ -207,6 +207,7 @@ extern const TSLanguage *tree_sitter_javascript(void);
 // ── Forward declarations ──────────────────────────────────────────────────────
 
 static const CBMType *parse_ts_type_text(CBMArena *arena, const char *text, const char *module_qn);
+static const CBMType *return_type_of(CBMArena *arena, const CBMType *sig);
 static void process_node(TSLSPContext *ctx, TSNode node);
 static void process_function_body(TSLSPContext *ctx, TSNode body, const char *func_qn,
                                   const char *class_qn);
@@ -1691,6 +1692,18 @@ static const CBMType *lookup_member_type(TSLSPContext *ctx, const CBMType *recv,
     return result;
 }
 
+/* A getter (`get prop(): T`) evaluates to its return type on property access;
+ * an ordinary method evaluates to its function signature. */
+static const CBMType *ts_member_func_type(CBMArena *arena, const CBMRegisteredFunc *f) {
+    if (!f || !f->signature)
+        return cbm_type_unknown();
+    if (f->flags & CBM_FUNC_FLAG_PROPERTY) {
+        const CBMType *ret = return_type_of(arena, f->signature);
+        return (ret && !cbm_type_is_unknown(ret)) ? ret : cbm_type_unknown();
+    }
+    return f->signature;
+}
+
 static const CBMType *lookup_member_type_at(TSLSPContext *ctx, const CBMType *recv,
                                             const char *name, int depth, TSLookupState *state) {
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -1738,9 +1751,9 @@ static const CBMType *lookup_member_type_at(TSLSPContext *ctx, const CBMType *re
                     if (strcmp(rt->method_names[i], name) == 0) {
                         const CBMRegisteredFunc *f =
                             cbm_registry_lookup_func(ctx->registry, rt->method_qns[i]);
-                        if (f && f->signature) {
-                            return cbm_type_substitute(ctx->arena, f->signature,
-                                                       rt->type_param_names,
+                        const CBMType *mt = ts_member_func_type(ctx->arena, f);
+                        if (!cbm_type_is_unknown(mt)) {
+                            return cbm_type_substitute(ctx->arena, mt, rt->type_param_names,
                                                        base->data.template_type.template_args);
                         }
                     }
@@ -1820,16 +1833,24 @@ static const CBMType *lookup_member_type_at(TSLSPContext *ctx, const CBMType *re
                 return rt->field_types[i];
         }
     }
-    // Method lookup → return the method's FUNC type.
+    // Method lookup -> getter return type for accessors, FUNC type otherwise.
     if (rt->method_qns && rt->method_names) {
         for (int i = 0; rt->method_names[i]; i++) {
             if (strcmp(rt->method_names[i], name) == 0) {
                 const CBMRegisteredFunc *f =
                     cbm_registry_lookup_func(ctx->registry, rt->method_qns[i]);
-                if (f && f->signature)
-                    return f->signature;
-                return cbm_type_unknown();
+                return ts_member_func_type(ctx->arena, f);
             }
+        }
+    }
+    /* Cross-file classes carry no method_names_str list; look up methods
+     * registered by receiver_type directly (mirrors lookup_method_at). */
+    {
+        const char *owner_qn = rt->qualified_name ? rt->qualified_name : recv_qn;
+        const CBMRegisteredFunc *f =
+            cbm_registry_lookup_method_aliased(ctx->registry, owner_qn, name);
+        if (f) {
+            return ts_member_func_type(ctx->arena, f);
         }
     }
     // Walk extends/implements.
@@ -2210,26 +2231,6 @@ static const CBMType *ts_method_signature_for_receiver(TSLSPContext *ctx, const 
     return substituted ? substituted : method->signature;
 }
 
-static const CBMType *return_type_of(CBMArena *arena, const CBMType *sig);
-
-/* If a member receiver evaluated to a zero-arg function type (e.g. a cross-file
- * static or instance getter whose AST is not in this file), unwrap its return
- * type so chained accesses like `SharedService.instance.runShared()` resolve. */
-static const CBMType *ts_unwrap_getter_receiver(CBMArena *arena, const CBMType *recv,
-                                                const char *member_name) {
-    if (!recv || recv->kind != CBM_TYPE_FUNC)
-        return recv;
-    if (recv->data.func.param_types && recv->data.func.param_types[0])
-        return recv;
-    if (member_name &&
-        (strcmp(member_name, "call") == 0 || strcmp(member_name, "apply") == 0 ||
-         strcmp(member_name, "bind") == 0)) {
-        return recv;
-    }
-    const CBMType *ret = return_type_of(arena, recv);
-    return (ret && !cbm_type_is_unknown(ret)) ? ret : recv;
-}
-
 /* Return the function signature selected at this call site.  This is the
  * single boundary shared by chained return typing and contextual callback
  * typing; both must observe the same overload as edge resolution. */
@@ -2259,9 +2260,13 @@ static const CBMType *ts_signature_for_call(TSLSPContext *ctx, TSNode function, 
             }
         }
 
-        const CBMType *recv =
-            ts_unwrap_getter_receiver(ctx->arena, ts_eval_expr_type(ctx, object), method_name);
+        const CBMType *recv = ts_eval_expr_type(ctx, object);
         const CBMRegisteredFunc *method = ts_lookup_method_for_call(ctx, recv, method_name, args);
+        /* A getter invoked with `()` calls the function returned by the getter,
+         * not the getter itself. Let member typing below unwrap it once. */
+        if (method && (method->flags & CBM_FUNC_FLAG_PROPERTY)) {
+            method = NULL;
+        }
         const CBMType *signature = ts_method_signature_for_receiver(ctx, recv, method);
         /* Callable fields still use ordinary member typing. Reuse the receiver
          * already evaluated above so deep fluent chains remain linear. */
@@ -2398,9 +2403,8 @@ const CBMType *ts_eval_expr_type(TSLSPContext *ctx, TSNode node) {
         TSNode obj = ts_node_child_by_field_name(node, "object", TS_LSP_FIELD_LEN("object"));
         TSNode prop = ts_node_child_by_field_name(node, "property", TS_LSP_FIELD_LEN("property"));
         if (!ts_node_is_null(obj) && !ts_node_is_null(prop)) {
+            const CBMType *recv = ts_eval_expr_type(ctx, obj);
             char *pname = node_text(ctx, prop);
-            const CBMType *recv =
-                ts_unwrap_getter_receiver(ctx->arena, ts_eval_expr_type(ctx, obj), pname);
             if (pname)
                 result = lookup_member_type(ctx, recv, pname);
         }
@@ -2702,7 +2706,7 @@ static void ts_bind_destructured(TSLSPContext *ctx, const char *local, const CBM
                                  const char *member) {
     const CBMType *mt = lookup_member_type(ctx, recv, member);
     const CBMRegisteredFunc *f = lookup_method(ctx, recv, member);
-    if (f && f->qualified_name)
+    if (f && f->qualified_name && !(f->flags & CBM_FUNC_FLAG_PROPERTY))
         cbm_scope_bind_callable(ctx->current_scope, local, mt, f->qualified_name);
     else
         cbm_scope_bind(ctx->current_scope, local, mt);
@@ -2998,7 +3002,7 @@ static void resolve_value_references_at(TSLSPContext *ctx, TSNode call_node) {
                 continue;
             }
             const CBMRegisteredFunc *target = lookup_method(ctx, receiver, method_name);
-            if (target && target->qualified_name) {
+            if (target && target->qualified_name && !(target->flags & CBM_FUNC_FLAG_PROPERTY)) {
                 ts_emit_resolved_reference(ctx, target->qualified_name,
                                            "lsp_ts_bound_method_value_reference", 0.95f, property);
             }
@@ -3084,8 +3088,7 @@ static void resolve_call_at(TSLSPContext *ctx, TSNode call_node) {
                     }
                 }
                 // Type-based dispatch.
-                const CBMType *recv =
-                    ts_unwrap_getter_receiver(ctx->arena, ts_eval_expr_type(ctx, obj), mname);
+                const CBMType *recv = ts_eval_expr_type(ctx, obj);
                 const CBMRegisteredFunc *f = ts_lookup_method_for_call(ctx, recv, mname, args);
 
                 if (f) {
@@ -5063,6 +5066,9 @@ static void register_file_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMFileRes
 
             // Methods: deduce receiver from QN ("module.Class.method" → receiver "module.Class").
             if (strcmp(d->label, "Method") == 0) {
+                if (d->is_getter) {
+                    rf.flags |= CBM_FUNC_FLAG_PROPERTY;
+                }
                 const char *dot = strrchr(d->qualified_name, '.');
                 if (dot && dot != d->qualified_name) {
                     char *recv = cbm_arena_strndup(arena, d->qualified_name,
@@ -6043,25 +6049,27 @@ static int ts_collect_param_properties(TSLSPContext *ctx, TSNode m, const char *
     return count;
 }
 
+static bool ts_node_is_getter(TSNode m) {
+    uint32_t cc = ts_node_child_count(m);
+    for (uint32_t ci = 0; ci < cc; ci++) {
+        TSNode c = ts_node_child(m, ci);
+        if (!ts_node_is_named(c) && strcmp(ts_node_type(c), "get") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Return the declared type of a getter `method_definition` (`get prop(): T`),
  * or unknown for ordinary methods, setters, or untyped getters. */
 static const CBMType *ts_getter_return_type(TSLSPContext *ctx, TSNode m) {
-    uint32_t cc = ts_node_child_count(m);
-    bool is_getter = false;
-    for (uint32_t ci = 0; ci < cc; ci++) {
-        if (strcmp(ts_node_type(ts_node_child(m, ci)), "get") == 0) {
-            is_getter = true;
-            break;
-        }
-    }
-    if (!is_getter)
+    if (!ts_node_is_getter(m))
         return cbm_type_unknown();
     TSNode rnode = ts_node_child_by_field_name(m, "return_type", TS_LSP_FIELD_LEN("return_type"));
     if (ts_node_is_null(rnode))
         return cbm_type_unknown();
-    TSNode tn = strcmp(ts_node_type(rnode), "type_annotation") == 0
-                    ? ts_node_named_child(rnode, 0)
-                    : rnode;
+    TSNode tn =
+        strcmp(ts_node_type(rnode), "type_annotation") == 0 ? ts_node_named_child(rnode, 0) : rnode;
     return ts_node_is_null(tn) ? cbm_type_unknown() : ts_parse_type_node(ctx, tn);
 }
 
@@ -6174,12 +6182,12 @@ static void ast_sweep_shapes(TSLSPContext *ctx, TSNode root, CBMTypeRegistry *re
                 continue;
             }
 
-            // Constructor parameter properties and typed getters are class fields too (#514, #3009).
+            // Constructor parameter properties and typed getters are class fields too (#514,
+            // #3009).
             if (!is_interface && strcmp(mk, "method_definition") == 0) {
                 const CBMType *getter_type = ts_getter_return_type(ctx, m);
                 if (!cbm_type_is_unknown(getter_type)) {
-                    TSNode gname =
-                        ts_node_child_by_field_name(m, "name", TS_LSP_FIELD_LEN("name"));
+                    TSNode gname = ts_node_child_by_field_name(m, "name", TS_LSP_FIELD_LEN("name"));
                     char *gnm = ts_node_is_null(gname) ? NULL : node_text(ctx, gname);
                     if (gnm) {
                         field_names[field_count] = gnm;
@@ -6221,6 +6229,9 @@ static void ast_sweep_shapes(TSLSPContext *ctx, TSNode root, CBMTypeRegistry *re
                 rf.receiver_type = class_qn;
                 rf.signature = sig;
                 rf.min_params = min_params;
+                if (ts_node_is_getter(m)) {
+                    rf.flags |= CBM_FUNC_FLAG_PROPERTY;
+                }
                 cbm_registry_add_func(reg, rf);
             }
         }
@@ -6458,6 +6469,9 @@ static void ts_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDe
             rf.signature = cbm_type_func(arena, NULL, params, rets);
             if (strcmp(d->label, "Method") == 0 && d->receiver_type) {
                 rf.receiver_type = d->receiver_type;
+            }
+            if (strcmp(d->label, "Method") == 0 && d->is_getter) {
+                rf.flags |= CBM_FUNC_FLAG_PROPERTY;
             }
             cbm_registry_add_func(reg, rf);
         }
@@ -6727,6 +6741,9 @@ void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
             rf.signature = cbm_type_func(arena, NULL, params, rets);
             if (strcmp(d->label, "Method") == 0 && d->receiver_type) {
                 rf.receiver_type = d->receiver_type;
+            }
+            if (strcmp(d->label, "Method") == 0 && d->is_getter) {
+                rf.flags |= CBM_FUNC_FLAG_PROPERTY;
             }
             cbm_registry_add_func(&reg, rf);
         }
