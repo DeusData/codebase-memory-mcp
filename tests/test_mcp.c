@@ -3769,6 +3769,312 @@ TEST(tool_get_code_snippet_clips_whole_file_node) {
     PASS();
 }
 
+static int write_lines_2791(const char *dir, const char *rel, const char *prefix, int count) {
+    char p[CBM_SZ_1K];
+    int n = snprintf(p, sizeof(p), "%s/%s", dir, rel);
+    FILE *fp = (n > 0 && (size_t)n < sizeof(p)) ? fopen(p, "wb") : NULL;
+    if (!fp) {
+        return -1;
+    }
+    for (int i = 1; i <= count; i++) {
+        if (fprintf(fp, "%s_%04d\n", prefix, i) < 0) {
+            fclose(fp);
+            return -1;
+        }
+    }
+    return fclose(fp) == 0 ? 0 : -1;
+}
+
+static int record_hash_2791(cbm_store_t *st, const char *proj, const char *dir, const char *rel,
+                            bool match) {
+    char p[CBM_SZ_1K];
+    int n = snprintf(p, sizeof(p), "%s/%s", dir, rel);
+    cbm_path_info_t info;
+    if (n < 0 || (size_t)n >= sizeof(p) || cbm_path_info_utf8(p, &info) != 0) {
+        return CBM_STORE_ERR;
+    }
+    FILE *fp = fopen(p, "rb");
+    char *buf = fp ? malloc((size_t)info.size + 1U) : NULL;
+    if (!fp || !buf) {
+        if (fp) {
+            fclose(fp);
+        }
+        free(buf);
+        return CBM_STORE_ERR;
+    }
+    size_t len = fread(buf, 1, (size_t)info.size, fp);
+    fclose(fp);
+    char sha[CBM_SHA256_HEX_LEN + 1];
+    cbm_sha256_hex(match ? buf : "drift", match ? len : 5U, sha);
+    free(buf);
+    return cbm_store_upsert_file_hash(st, proj, rel, sha, info.mtime_ns, info.size);
+}
+
+static int add_node_2791(cbm_store_t *st, const char *proj, const char *label, const char *qn,
+                         const char *file, int start, int end) {
+    cbm_node_t node = {.project = proj,
+                       .label = label,
+                       .name = file,
+                       .qualified_name = qn,
+                       .file_path = file,
+                       .start_line = start,
+                       .end_line = end};
+    return cbm_store_upsert_node(st, &node) > 0 ? 0 : -1;
+}
+
+static char *snippet_json_2791(cbm_mcp_server_t *srv, const char *proj, const char *qn,
+                               const char *extra, yyjson_doc **doc) {
+    char args[CBM_SZ_1K];
+    int n = snprintf(args, sizeof(args),
+                     "{\"project\":\"%s\",\"qualified_name\":\"%s\",\"format\":\"json\"%s}", proj,
+                     qn, extra ? extra : "");
+    *doc = NULL;
+    if (n < 0 || (size_t)n >= sizeof(args)) {
+        return NULL;
+    }
+    char *raw = cbm_mcp_handle_tool(srv, "get_code_snippet", args);
+    char *inner = raw ? extract_text_content(raw) : NULL;
+    free(raw);
+    if (inner) {
+        *doc = yyjson_read(inner, strlen(inner), 0);
+    }
+    return inner;
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+static void rewrite_file_2791(void *ctx, const char *rel) {
+    (void)rel;
+    FILE *fp = fopen((const char *)ctx, "wb");
+    if (fp) {
+        fputs("INTRUDER_1\nINTRUDER_2\n", fp);
+        fclose(fp);
+    }
+}
+#endif
+
+/* #2791: File nodes have start_line=0, end_line=0. Measure real in-root file
+ * length for File snippets, pagination, outline, drift, and containment. */
+TEST(tool_get_code_snippet_file_node_uses_actual_line_count_issue2791) {
+    char tmp[CBM_SZ_512], dir[CBM_SZ_512], sub[CBM_SZ_512], p[CBM_SZ_1K];
+    ASSERT_TRUE(snprintf(tmp, sizeof(tmp), "%s/cbm_2791_XXXXXX", cbm_tmpdir()) < (int)sizeof(tmp));
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    ASSERT_TRUE(snprintf(dir, sizeof(dir), "%s/project", tmp) < (int)sizeof(dir) &&
+                cbm_mkdir(dir) == 0);
+    ASSERT_TRUE(snprintf(sub, sizeof(sub), "%s/LogoTitleView", dir) < (int)sizeof(sub) &&
+                cbm_mkdir(sub) == 0);
+
+    ASSERT_EQ(write_lines_2791(dir, "LogoTitleView/index.css", ".css", 19), 0);
+    ASSERT_EQ(write_lines_2791(dir, "LogoTitleView/index.tsx", "tsx_line", 215), 0);
+    ASSERT_EQ(write_lines_2791(dir, "large.tsx", "big_line", 650), 0);
+    ASSERT_EQ(write_lines_2791(dir, "drifted.ts", "DRIFT_LINE", 220), 0);
+    ASSERT_EQ(write_lines_2791(dir, "raced.ts", "VERIFIED_LINE", 215), 0);
+    ASSERT_EQ(write_lines_2791(tmp, "secret.txt", "OUTSIDE_SECRET", 120), 0);
+    ASSERT_TRUE(snprintf(p, sizeof(p), "%s/empty.ts", dir) < (int)sizeof(p));
+    ASSERT_EQ(th_write_file(p, ""), 0);
+    ASSERT_TRUE(snprintf(p, sizeof(p), "%s/no_nl.ts", dir) < (int)sizeof(p));
+    ASSERT_EQ(th_write_file(p, "const a = 1;\nconst b = 2;\nconst c = 3;"), 0);
+#ifndef _WIN32
+    char esc[CBM_SZ_1K], out[CBM_SZ_1K];
+    ASSERT_TRUE(snprintf(out, sizeof(out), "%s/secret.txt", tmp) < (int)sizeof(out));
+    ASSERT_TRUE(snprintf(esc, sizeof(esc), "%s/escape.ts", dir) < (int)sizeof(esc));
+    ASSERT_EQ(symlink(out, esc), 0);
+#endif
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "p2791";
+    const char *full = ",\"source_mode\":\"full\"";
+    cbm_mcp_server_set_project(srv, proj);
+    ASSERT_EQ(cbm_store_upsert_project(st, proj, dir), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(st, proj, dir, "LogoTitleView/index.css", true), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(st, proj, dir, "LogoTitleView/index.tsx", true), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(st, proj, dir, "large.tsx", true), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(st, proj, dir, "empty.ts", true), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(st, proj, dir, "drifted.ts", false), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(st, proj, dir, "raced.ts", true), CBM_STORE_OK);
+
+    static const struct {
+        const char *label, *qn, *file;
+        int start, end;
+    } fixtures[] = {
+        {"File", "p2791.css.__file__", "LogoTitleView/index.css", 0, 0},
+        {"Module", "p2791.LogoTitleView.index", "LogoTitleView/index.css", 1, 19},
+        {"File", "p2791.LogoTitleView.index.tsx.__file__", "LogoTitleView/index.tsx", 0, 0},
+        {"Function", "p2791.LogoTitleView.index.tailFn", "LogoTitleView/index.tsx", 200, 202},
+        {"File", "p2791.large.tsx.__file__", "large.tsx", 0, 0},
+        {"File", "p2791.empty.ts.__file__", "empty.ts", 0, 0},
+        {"File", "p2791.no_nl.ts.__file__", "no_nl.ts", 0, 0},
+        {"File", "p2791.drifted.ts.__file__", "drifted.ts", 0, 0},
+        {"File", "p2791.raced.ts.__file__", "raced.ts", 0, 0},
+        {"File", "p2791.secret.__file__", "../secret.txt", 0, 0},
+        {"File", "p2791.escape.__file__", "escape.ts", 0, 0},
+    };
+    for (size_t i = 0; i < sizeof(fixtures) / sizeof(fixtures[0]); i++) {
+        ASSERT_EQ(add_node_2791(st, proj, fixtures[i].label, fixtures[i].qn, fixtures[i].file,
+                                fixtures[i].start, fixtures[i].end),
+                  0);
+    }
+
+    yyjson_doc *doc = NULL;
+    /* 1. 19-line File: truthful end_line=19, no truncation flags. */
+    char *s = snippet_json_2791(srv, proj, "p2791.css.__file__", full, &doc);
+    yyjson_val *r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "start_line")), 1);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 19);
+    ASSERT_NULL(yyjson_obj_get(r, "source_truncated"));
+    ASSERT_NULL(yyjson_obj_get(r, "next_start_line"));
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(r, "content_verified")));
+    ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), ".css_0019"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    /* 2. 215-line TSX File (with CSS Module decoy): full 1..215 & auto outline hits tailFn. */
+    s = snippet_json_2791(srv, proj, "p2791.LogoTitleView.index.tsx.__file__", full, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 215);
+    ASSERT_NULL(yyjson_obj_get(r, "source_truncated"));
+    ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "tsx_line_0215"));
+    ASSERT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), ".css_"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    s = snippet_json_2791(srv, proj, "p2791.LogoTitleView.index.tsx.__file__", NULL, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(r, "source_mode")), "outline");
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 215);
+    ASSERT_NOT_NULL(strstr(s, "p2791.LogoTitleView.index.tailFn"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    /* 3. 650-line File: page 1 (1..500 + continuation) & page 2 (501..650, no clamp). */
+    s = snippet_json_2791(srv, proj, "p2791.large.tsx.__file__", full, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 500);
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(r, "source_truncated")));
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(r, "source_clipped")));
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "next_start_line")), 501);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "original_end_line")), 650);
+    ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "big_line_0500"));
+    ASSERT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "big_line_0501"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    s = snippet_json_2791(srv, proj, "p2791.large.tsx.__file__",
+                          ",\"source_mode\":\"full\",\"start_line\":501,\"max_lines\":500", &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "start_line")), 501);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 650);
+    ASSERT_NULL(yyjson_obj_get(r, "source_truncated"));
+    ASSERT_NULL(yyjson_obj_get(r, "next_start_line"));
+    ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "big_line_0650"));
+    ASSERT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "big_line_0001"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    /* 4. Empty File, untracked no-newline File, and Module/Function controls. */
+    s = snippet_json_2791(srv, proj, "p2791.empty.ts.__file__", full, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 1);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(r, "source")), "(source not available)");
+    yyjson_doc_free(doc);
+    free(s);
+
+    s = snippet_json_2791(srv, proj, "p2791.no_nl.ts.__file__", full, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 3);
+    ASSERT_FALSE(yyjson_get_bool(yyjson_obj_get(r, "content_verified")));
+    ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "const c = 3;"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    s = snippet_json_2791(srv, proj, "p2791.LogoTitleView.index", full, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(r, "label")), "Module");
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 19);
+    yyjson_doc_free(doc);
+    free(s);
+
+    s = snippet_json_2791(srv, proj, "p2791.LogoTitleView.index.tailFn", NULL, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "start_line")), 200);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 202);
+    yyjson_doc_free(doc);
+    free(s);
+
+    /* 5. Security & #2585: drift, outside-root traversal/symlink, and capture race. */
+    s = snippet_json_2791(srv, proj, "p2791.drifted.ts.__file__", full, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(r, "source_drift")));
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(r, "content_verified")));
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(r, "source")), "(source not available)");
+    ASSERT_NEQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 220);
+    ASSERT_NULL(strstr(s, "DRIFT_LINE"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    const char *outside_qns[] = {"p2791.secret.__file__",
+#ifndef _WIN32
+                                 "p2791.escape.__file__"
+#endif
+    };
+    for (size_t i = 0; i < sizeof(outside_qns) / sizeof(outside_qns[0]); i++) {
+        s = snippet_json_2791(srv, proj, outside_qns[i], full, &doc);
+        r = doc ? yyjson_doc_get_root(doc) : NULL;
+        ASSERT_NOT_NULL(r);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(r, "source")), "(source not available)");
+        ASSERT_NEQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 120);
+        ASSERT_NULL(strstr(s, "OUTSIDE_SECRET"));
+        yyjson_doc_free(doc);
+        free(s);
+
+        s = snippet_json_2791(srv, proj, outside_qns[i], ",\"source_mode\":\"outline\"", &doc);
+        r = doc ? yyjson_doc_get_root(doc) : NULL;
+        ASSERT_NOT_NULL(r);
+        ASSERT_NEQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 120);
+        yyjson_doc_free(doc);
+        free(s);
+    }
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+    ASSERT_TRUE(snprintf(p, sizeof(p), "%s/raced.ts", dir) < (int)sizeof(p));
+    cbm_mcp_server_set_snippet_capture_test_hook(srv, rewrite_file_2791, p);
+    s = snippet_json_2791(srv, proj, "p2791.raced.ts.__file__", full, &doc);
+    cbm_mcp_server_set_snippet_capture_test_hook(srv, NULL, NULL);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(r, "content_verified")));
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 215);
+    ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "VERIFIED_LINE_0215"));
+    ASSERT_NULL(strstr(s, "INTRUDER_"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    s = snippet_json_2791(srv, proj, "p2791.raced.ts.__file__", full, &doc);
+    ASSERT_NOT_NULL(doc);
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(yyjson_doc_get_root(doc), "source_drift")));
+    yyjson_doc_free(doc);
+    free(s);
+#endif
+
+    cbm_mcp_server_free(srv);
+#ifndef _WIN32
+    (void)unlink(esc);
+#endif
+    th_rmtree(tmp);
+    PASS();
+}
+
 TEST(tool_get_code_snippet_pages_markdown_section_body) {
     char repo[512];
     snprintf(repo, sizeof(repo), "/tmp/cbm-mcp-section-XXXXXX");
@@ -29480,6 +29786,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_totals_respect_test_filter_tests_root_subtree_issue1294);
     RUN_TEST(tool_get_architecture_cycles_detects_scc);
     RUN_TEST(tool_get_code_snippet_clips_whole_file_node);
+    RUN_TEST(tool_get_code_snippet_file_node_uses_actual_line_count_issue2791);
     RUN_TEST(tool_get_code_snippet_pages_markdown_section_body);
     RUN_TEST(tool_get_code_snippet_omits_over_budget_whole_line);
     RUN_TEST(tool_get_code_snippet_pages_outline_rows_to_exact_budget);
