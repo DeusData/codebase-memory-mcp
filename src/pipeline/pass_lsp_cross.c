@@ -3383,7 +3383,7 @@ struct pxc_engine {
     /* The fold of a file's fields into their owner type's field_defs
      * ("name:type|..."), the text the registrars read (pxc_fold_fields). */
     pxc_field_source_t field_source;
-    const char *field_owner_label; /* the owners' label */
+    const char *field_owner_label;     /* the owners' label */
     const char *field_owner_label_alt; /* a second owners' label, or NULL */
     /* PXC_FIELDS_ANNOTATIONS: the one type an annotation names (NULL: Python's) */
     const char *(*field_type_name)(CBMArena *arena, const char *text);
