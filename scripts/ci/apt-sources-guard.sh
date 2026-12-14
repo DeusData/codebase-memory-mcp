@@ -20,3 +20,14 @@ if [ -e "$sources" ] && [ ! -s "$sources" ]; then
   echo "::error title=Runner has no Ubuntu package source::$sources is empty on this runner (actions/runner-images#15501); apt can only see packages.microsoft.com. Infrastructure failure, not a missing package: rerun on another runner."
   exit 100
 fi
+
+# The hosted Ubuntu images also carry Microsoft's apt feed
+# (/etc/apt/sources.list.d/microsoft-prod.list). No apt step here installs from it,
+# and when packages.microsoft.com answers 403, `apt-get update --error-on=any` fails
+# the step (#3338, #3339). Drop the feed before the update; a runner without it is
+# unchanged. APT_MS_LIST_FILE sets another path for tests.
+ms_list="${APT_MS_LIST_FILE:-/etc/apt/sources.list.d/microsoft-prod.list}"
+if [ -e "$ms_list" ]; then
+  if [ -w "$(dirname "$ms_list")" ]; then rm -f "$ms_list"; else sudo rm -f "$ms_list"; fi
+  echo "apt-sources-guard: removed the unused Microsoft apt feed ($ms_list)"
+fi
