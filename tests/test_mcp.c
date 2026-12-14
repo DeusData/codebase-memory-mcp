@@ -13186,7 +13186,9 @@ TEST(tool_index_repository_refuses_name_override_collision_issue1578) {
     ASSERT_NOT_NULL(strstr(r, "shared-alias"));
     ASSERT_NOT_NULL(strstr(r, canonical_a));
     ASSERT_NOT_NULL(strstr(r, canonical_b));
-    ASSERT_NOT_NULL(strstr(r, "delete_project"));
+    ASSERT_NOT_NULL(strstr(r, "delete_project('shared-alias') first "
+                              "(this also deletes its ADR; export it with manage_adr first if "
+                              "you want to keep it)."));
     free(r);
     ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_a_1578"));
     ASSERT_FALSE(i1578_search_contains(srv, "shared-alias", "func_b_1578"));
@@ -13303,6 +13305,35 @@ TEST(tool_index_repository_refuses_name_override_collision_issue1578) {
     ASSERT_NOT_NULL(strstr(r, "invalid project name"));
     free(r);
 
+    /* 13. Long stored root + long project name (>4 KB refusal message) must not
+     * truncate the trailing delete_project / ADR / manage_adr hint. */
+    char long_name[101];
+    memset(long_name, 'n', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    char long_db[CBM_SZ_2K];
+    int len_long_db = snprintf(long_db, sizeof(long_db), "%s/%s.db", cache, long_name);
+    ASSERT_TRUE(len_long_db > 0 && (size_t)len_long_db < sizeof(long_db));
+    char long_root[4101];
+    long_root[0] = '/';
+    memset(long_root + 1, 'r', sizeof(long_root) - 2);
+    long_root[sizeof(long_root) - 1] = '\0';
+    cbm_store_t *long_st = cbm_store_open_path(long_db);
+    ASSERT_NOT_NULL(long_st);
+    ASSERT_EQ(cbm_store_upsert_project(long_st, long_name, long_root), CBM_STORE_OK);
+    cbm_store_close(long_st);
+    char expected_long_hint[CBM_SZ_512];
+    int len_long_hint = snprintf(
+        expected_long_hint, sizeof(expected_long_hint),
+        "delete_project('%s') first "
+        "(this also deletes its ADR; export it with manage_adr first if you want to keep it).",
+        long_name);
+    ASSERT_TRUE(len_long_hint > 0 && (size_t)len_long_hint < sizeof(expected_long_hint));
+    r = i1578_call_index(srv, repo_b, long_name, "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, expected_long_hint));
+    free(r);
+
     cbm_mcp_server_free(srv);
     if (saved_cache_copy) {
         cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
@@ -13376,6 +13407,8 @@ TEST(tool_index_repository_refuses_derived_collision_and_lease_race_issue1578) {
     ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
     ASSERT_NOT_NULL(strstr(r, derived_name));
     ASSERT_NOT_NULL(strstr(r, canonical_dash));
+    ASSERT_NOT_NULL(strstr(r, "this also deletes its ADR; export it with manage_adr first if "
+                              "you want to keep it"));
     free(r);
     ASSERT_TRUE(i1578_search_contains(srv, derived_name, "derived_dash_fn"));
     ASSERT_FALSE(i1578_search_contains(srv, derived_name, "derived_space_fn"));
@@ -13403,6 +13436,9 @@ TEST(tool_index_repository_refuses_derived_collision_and_lease_race_issue1578) {
     ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
     ASSERT_NOT_NULL(strstr(r, "race-alias"));
     ASSERT_NOT_NULL(strstr(r, canonical_dash));
+    ASSERT_NOT_NULL(strstr(r, "delete_project('race-alias') first "
+                              "(this also deletes its ADR; export it with manage_adr first if "
+                              "you want to keep it)."));
     ASSERT_EQ(race_probe.begin_count, 1);
     ASSERT_EQ(race_probe.end_count, 1);
     free(r);

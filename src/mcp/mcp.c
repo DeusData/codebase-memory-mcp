@@ -13682,6 +13682,30 @@ static bool comparable_root_paths_equal(const char *left, const char *right) {
 #endif
 }
 
+/* Size the refusal message dynamically so long project names or root paths
+ * never truncate the trailing delete_project / ADR / manage_adr warning. */
+static char *format_index_collision_error(const char *existing_name, const char *existing_root,
+                                          const char *requested_root) {
+#define INDEX_COLLISION_FMT                                                        \
+    "project name '%s' already indexes '%s' and cannot be overwritten with '%s'. " \
+    "Pass a different name, or call delete_project('%s') first "                   \
+    "(this also deletes its ADR; export it with manage_adr first if you want to keep it)."
+    int needed = snprintf(NULL, 0, INDEX_COLLISION_FMT, existing_name, existing_root,
+                          requested_root, existing_name);
+    if (needed < 0) {
+        return NULL;
+    }
+    size_t cap = (size_t)needed + SKIP_ONE;
+    char *msg = cbm_alloc(CBM_MEM_CLASS_OTHER, cap);
+    if (!msg) {
+        return NULL;
+    }
+    (void)snprintf(msg, cap, INDEX_COLLISION_FMT, existing_name, existing_root, requested_root,
+                   existing_name);
+#undef INDEX_COLLISION_FMT
+    return msg;
+}
+
 /* #1578: refuse to replace an existing project database when it already owns a
  * different repository root. Unreadable, corrupt, or empty-root databases are
  * skipped consistently with index_root_owner_resolve so recovery re-indexing
@@ -13692,7 +13716,7 @@ static bool index_target_project_check_collision(const char *target_project, con
     char db_path[CBM_SZ_2K];
     project_db_path(target_project, db_path, sizeof(db_path));
     if (!db_path[0]) {
-        *error_out = heap_strdup("invalid project name");
+        *error_out = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, "invalid project name");
         return false;
     }
     if (!cbm_file_exists(db_path)) {
@@ -13704,14 +13728,15 @@ static bool index_target_project_check_collision(const char *target_project, con
     char db_file[CBM_SZ_1K];
     int db_file_len = snprintf(db_file, sizeof(db_file), "%s.db", target_project);
     if (db_file_len <= 0 || (size_t)db_file_len >= sizeof(db_file)) {
-        *error_out = heap_strdup("invalid project name");
+        *error_out = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, "invalid project name");
         return false;
     }
 
     mcp_project_record_t record = {0};
     project_record_status_t status = read_project_record_identity(dir_path, db_file, 0, &record);
     if (status == PROJECT_RECORD_OOM) {
-        *error_out = heap_strdup("out of memory while checking existing index ownership");
+        *error_out = cbm_mem_strdup(CBM_MEM_CLASS_OTHER,
+                                    "out of memory while checking existing index ownership");
         return false;
     }
     if (status != PROJECT_RECORD_OK || !record.root_path || !record.root_path[0]) {
@@ -13722,15 +13747,9 @@ static bool index_target_project_check_collision(const char *target_project, con
     bool same_root = comparable_root_paths_equal(record.root_path, repo_path);
     if (!same_root) {
         const char *existing_name = (record.name && record.name[0]) ? record.name : target_project;
-        char msg[CBM_SZ_4K];
-        (void)snprintf(
-            msg, sizeof(msg),
-            "project name '%s' already indexes '%s' and cannot be overwritten with '%s'. "
-            "Pass a different name, or call delete_project('%s') first.",
-            existing_name, record.root_path, repo_path, existing_name);
         cbm_log_warn("index.name_collision_refused", "project", existing_name, "existing_root",
                      record.root_path, "requested_root", repo_path);
-        *error_out = heap_strdup(msg);
+        *error_out = format_index_collision_error(existing_name, record.root_path, repo_path);
     }
     project_record_clear(&record);
     return same_root;
@@ -13741,7 +13760,7 @@ static bool index_project_name_check_collision(const char *project_source, const
     *error_out = NULL;
     char *target_project = cbm_project_name_from_path(project_source);
     if (!target_project) {
-        *error_out = heap_strdup("could not resolve index project name");
+        *error_out = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, "could not resolve index project name");
         return false;
     }
     bool ok = index_target_project_check_collision(target_project, repo_path, error_out);
@@ -13994,7 +14013,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
             char *result = cbm_mcp_text_result(
                 collision_error ? collision_error : "project name belongs to another repository",
                 true);
-            safe_free(collision_error);
+            cbm_free(CBM_MEM_CLASS_OTHER, collision_error);
             return result;
         }
     }
@@ -14086,7 +14105,7 @@ static char *handle_index_repository(cbm_mcp_server_t *srv, const char *args) {
             char *result = cbm_mcp_text_result(
                 collision_error ? collision_error : "project name belongs to another repository",
                 true);
-            safe_free(collision_error);
+            cbm_free(CBM_MEM_CLASS_OTHER, collision_error);
             return result;
         }
     }
