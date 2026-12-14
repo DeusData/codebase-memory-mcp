@@ -17253,6 +17253,152 @@ TEST(st_normalize_strips_type_extends_before_parsing) {
     PASS();
 }
 
+/* The EXTENDS clause a TYPE loses is recorded per type, in source order, with
+ * the line of the type name, the name and the base verbatim (dotted and
+ * lower-case keywords included); a TYPE without EXTENDS records nothing, and
+ * the normalized text equals what cbm_st_normalize produces, with or without
+ * a record to fill. */
+TEST(st_normalize_with_bases_records_removed_type_extends) {
+    static const char SRC[] = "(* types *)\n"                        /* 1 */
+                              "TYPE ST_Plain :\n"                    /* 2 */
+                              "STRUCT\n"                             /* 3 */
+                              "\tA : INT;\n"                         /* 4 */
+                              "END_STRUCT\n"                         /* 5 */
+                              "END_TYPE\n"                           /* 6 */
+                              "TYPE ST_Ext EXTENDS Ns_A.ST_Base :\n" /* 7 */
+                              "STRUCT\n"                             /* 8 */
+                              "\tB : BOOL;\n"                        /* 9 */
+                              "END_STRUCT\n"                         /* 10 */
+                              "END_TYPE\n"                           /* 11 */
+                              "\n"                                   /* 12 */
+                              "type ST_Lower extends ST_Plain :\n"   /* 13 */
+                              "struct\n"                             /* 14 */
+                              "\tC : INT;\n"                         /* 15 */
+                              "end_struct\n"                         /* 16 */
+                              "end_type\n";                          /* 17 */
+    int plain_len = 0;
+    char *plain = cbm_st_normalize(SRC, (int)strlen(SRC), &plain_len);
+    ASSERT_NOT_NULL(plain);
+
+    CBMStTypeBases bases = {0};
+    int len = 0;
+    char *out = cbm_st_normalize_with_bases(SRC, (int)strlen(SRC), &len, &bases);
+    ASSERT_NOT_NULL(out);
+    ASSERT_EQ(len, (int)strlen(out));
+    ASSERT_EQ(st_newlines(out), st_newlines(SRC));
+    ASSERT_STR_EQ(out, plain);
+    ASSERT(strstr(out, "EXTENDS") == NULL);
+    ASSERT(strstr(out, "extends") == NULL);
+    ASSERT(strstr(out, "TYPE ST_Ext :") != NULL);
+    ASSERT(strstr(out, "type ST_Lower :") != NULL);
+    ASSERT_EQ(bases.count, 2);
+    ASSERT_NOT_NULL(bases.items);
+    ASSERT_EQ(bases.items[0].line, 7);
+    ASSERT_STR_EQ(bases.items[0].type_name, "ST_Ext");
+    ASSERT_STR_EQ(bases.items[0].base, "Ns_A.ST_Base");
+    ASSERT_EQ(bases.items[1].line, 13);
+    ASSERT_STR_EQ(bases.items[1].type_name, "ST_Lower");
+    ASSERT_STR_EQ(bases.items[1].base, "ST_Plain");
+    cbm_st_type_bases_free(&bases);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, out);
+
+    int null_len = 0;
+    char *null_out = cbm_st_normalize_with_bases(SRC, (int)strlen(SRC), &null_len, NULL);
+    ASSERT_NOT_NULL(null_out);
+    ASSERT_EQ(null_len, plain_len);
+    ASSERT_STR_EQ(null_out, plain);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, null_out);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, plain);
+
+    CBMStTypeBases empty = {0};
+    cbm_st_type_bases_free(&empty);
+    PASS();
+}
+
+/* A DUT that extends another keeps the relation the normalizer strips: the
+ * extractor hands the base to the Type definition as base_classes (the input
+ * INHERITS is built from), reports the type on its original line, and the
+ * removed clause leaves no usage of the base behind. A TYPE without EXTENDS
+ * has no base. */
+TEST(st_type_extends_becomes_base_class) {
+    CBMFileResult *r = extract("TYPE ST_Base :\n"                         /* 1 */
+                               "STRUCT\n"                                 /* 2 */
+                               "\tA : INT;\n"                             /* 3 */
+                               "END_STRUCT\n"                             /* 4 */
+                               "END_TYPE\n"                               /* 5 */
+                               "\n"                                       /* 6 */
+                               "TYPE ST_Child EXTENDS ST_Base :\n"        /* 7 */
+                               "STRUCT\n"                                 /* 8 */
+                               "\tB : BOOL;\n"                            /* 9 */
+                               "END_STRUCT\n"                             /* 10 */
+                               "END_TYPE\n"                               /* 11 */
+                               "TYPE ST_Remote EXTENDS Ns_A.ST_Other :\n" /* 12 */
+                               "STRUCT\n"                                 /* 13 */
+                               "\tC : INT;\n"                             /* 14 */
+                               "END_STRUCT\n"                             /* 15 */
+                               "END_TYPE\n",                              /* 16 */
+                               CBM_LANG_ST, "t", "Types.st");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    const CBMDefinition *base = st_def(r, "ST_Base");
+    const CBMDefinition *child = st_def(r, "ST_Child");
+    const CBMDefinition *remote = st_def(r, "ST_Remote");
+    ASSERT_NOT_NULL(base);
+    ASSERT_NOT_NULL(child);
+    ASSERT_NOT_NULL(remote);
+    ASSERT_NULL(base->base_classes);
+    ASSERT_NOT_NULL(child->base_classes);
+    ASSERT_STR_EQ(child->base_classes[0], "ST_Base");
+    ASSERT_NULL(child->base_classes[1]);
+    ASSERT_NOT_NULL(remote->base_classes);
+    ASSERT_STR_EQ(remote->base_classes[0], "Ns_A.ST_Other");
+    ASSERT_NULL(remote->base_classes[1]);
+    ASSERT_EQ((int)base->start_line, 1);
+    ASSERT_EQ((int)child->start_line, 7);
+    ASSERT_EQ((int)remote->start_line, 12);
+    ASSERT_EQ(st_usage_count(r, "ST_Base"), 0);
+    ASSERT_EQ(st_usage_count(r, "Ns_A.ST_Other"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An EXTENDS header quoted in a comment is still rewritten, but recorded only
+ * when its TYPE opens the line: a comment after a real "TYPE ST_A :" must not
+ * hand ST_A the base the comment names. */
+TEST(st_type_extends_in_a_comment_is_no_base) {
+    static const char SRC[] = "TYPE ST_A : (* was: TYPE ST_A EXTENDS ST_Old *)\n" /* 1 */
+                              "STRUCT\n"                                          /* 2 */
+                              "\tA : INT;\n"                                      /* 3 */
+                              "END_STRUCT\n"                                      /* 4 */
+                              "END_TYPE\n"                                        /* 5 */
+                              "// TYPE ST_B EXTENDS ST_Old :\n"                   /* 6 */
+                              "TYPE ST_B :\n"                                     /* 7 */
+                              "STRUCT\n"                                          /* 8 */
+                              "\tB : INT;\n"                                      /* 9 */
+                              "END_STRUCT\n"                                      /* 10 */
+                              "END_TYPE\n";                                       /* 11 */
+    CBMStTypeBases bases = {0};
+    int len = 0;
+    char *out = cbm_st_normalize_with_bases(SRC, (int)strlen(SRC), &len, &bases);
+    ASSERT_NOT_NULL(out);
+    ASSERT(strstr(out, "EXTENDS") == NULL);
+    ASSERT_EQ(bases.count, 0);
+    cbm_st_type_bases_free(&bases);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, out);
+
+    CBMFileResult *r = extract(SRC, CBM_LANG_ST, "t", "Commented.st");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *a = st_def(r, "ST_A");
+    const CBMDefinition *b = st_def(r, "ST_B");
+    ASSERT_NOT_NULL(a);
+    ASSERT_NOT_NULL(b);
+    ASSERT_EQ((int)a->start_line, 1);
+    ASSERT_NULL(a->base_classes);
+    ASSERT_NULL(b->base_classes);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* The body line "cIdle : Start(a);" has the shape of a declaration with
  * constructor arguments; it must keep its call arguments whatever precedes
  * it. Returns 1 when the normalized text and the extraction keep the call. */
@@ -20474,6 +20620,9 @@ SUITE(extraction) {
     RUN_TEST(st_normalize_strips_persistent_before_parsing);
     RUN_TEST(st_normalize_rewrites_declaration_initializers_and_and_then_before_parsing);
     RUN_TEST(st_normalize_strips_type_extends_before_parsing);
+    RUN_TEST(st_normalize_with_bases_records_removed_type_extends);
+    RUN_TEST(st_type_extends_becomes_base_class);
+    RUN_TEST(st_type_extends_in_a_comment_is_no_base);
     RUN_TEST(st_declaration_region_stays_inside_its_block);
     RUN_TEST(st_normalize_rewrites_every_var_section);
     RUN_TEST(st_lowercase_end_program_becomes_function_block);

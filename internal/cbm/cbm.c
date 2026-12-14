@@ -26,7 +26,7 @@
 #include "preprocessor.h"
 #include "sql_values.h" // #1735: literal INSERT rows kept out of the SQL parse
 #include "cpp_branch_views.h"
-#include "st_dialect.h" // cbm_st_normalize -- vendor-dialect .st source normalized before parsing
+#include "st_dialect.h" // cbm_st_normalize_with_bases -- .st dialect normalized before parsing
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"  // cbm_fopen — crash-supervisor per-file marker write
 #include "foundation/limits.h"     // cbm_max_file_bytes — headers read by the #include lookup
@@ -5025,18 +5025,78 @@ void cbm_work_arena_give(CBMArena *from) {
  * the same normalized source without a pipeline special case. Points *source
  * at the copy and returns it (NULL for any other language). A normalization
  * failure (OOM) keeps the original source rather than losing the file; every
- * pass is line-preserving, so no line remap is needed either way. */
-static char *st_normalized_source(CBMLanguage language, const char **source, int *source_len) {
+ * pass is line-preserving, so no line remap is needed either way. The bases of
+ * the TYPE ... EXTENDS clauses it removes go to `bases`. */
+static char *st_normalized_source(CBMLanguage language, const char **source, int *source_len,
+                                  CBMStTypeBases *bases) {
     if (language != CBM_LANG_ST) {
         return NULL;
     }
     int st_len = 0;
-    char *st_buf = cbm_st_normalize(*source, *source_len, &st_len);
+    char *st_buf = cbm_st_normalize_with_bases(*source, *source_len, &st_len, bases);
     if (st_buf) {
         *source = st_buf;
         *source_len = st_len;
     }
     return st_buf;
+}
+
+/* Index of the first record on `line` or later; records are in line order. */
+static int st_bases_lower_bound(const CBMStTypeBases *bases, uint32_t line) {
+    int lo = 0;
+    int hi = bases->count;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) / PAIR_LEN);
+        if ((uint32_t)bases->items[mid].line < line) {
+            lo = mid + SKIP_ONE;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
+}
+
+/* Base recorded for the type `def` declares (same name, same line), or NULL. */
+static const char *st_recorded_base(const CBMStTypeBases *bases, const CBMDefinition *def) {
+    for (int k = st_bases_lower_bound(bases, def->start_line);
+         k < bases->count && (uint32_t)bases->items[k].line == def->start_line; k++) {
+        if (strcmp(bases->items[k].type_name, def->name) == 0) {
+            return bases->items[k].base;
+        }
+    }
+    return NULL;
+}
+
+/* A NULL-terminated list holding a copy of `base`, in `arena`, or NULL. */
+static const char **st_base_list(CBMArena *arena, const char *base) {
+    enum { ONE_BASE_SLOTS = 2 }; /* the base and the NULL */
+    const char **list = (const char **)cbm_arena_alloc(arena, ONE_BASE_SLOTS * sizeof(*list));
+    char *copy = cbm_arena_strdup(arena, base);
+    if (!list || !copy) {
+        return NULL;
+    }
+    list[0] = copy;
+    list[SKIP_ONE] = NULL;
+    return list;
+}
+
+/* The grammar rejects "TYPE X EXTENDS Base", so the normalizer removed the
+ * clause: hand each Base back to its type definition as base_classes, which
+ * INHERITS edges are built from, as for FUNCTION_BLOCK ... EXTENDS. */
+static void st_apply_type_bases(CBMFileResult *result, const CBMStTypeBases *bases) {
+    if (!result || bases->count == 0) {
+        return;
+    }
+    for (int d = 0; d < result->defs.count; d++) {
+        CBMDefinition *def = &result->defs.items[d];
+        if (def->base_classes || !def->name || !cbm_def_label_is_type(def->label)) {
+            continue;
+        }
+        const char *base = st_recorded_base(bases, def);
+        if (base) {
+            def->base_classes = st_base_list(&result->arena, base);
+        }
+    }
 }
 
 /* Frees the normalized copy; the result's tree indexes it, so it goes first. */
@@ -5075,7 +5135,8 @@ CBMFileResult *cbm_extract_file_ex_with_tests(
     const char **include_paths, const CBMMacroTable *macro_table,
     const CBMReturnTypeTable *return_type_table, const cbm_test_declarations_t *test_declarations,
     const CBMIncludeScope *include_scope) {
-    char *st_buf = st_normalized_source(language, &source, &source_len);
+    CBMStTypeBases st_bases = {0};
+    char *st_buf = st_normalized_source(language, &source, &source_len, &st_bases);
     CBMArena scratch;
     if (tl_scratch_live && tl_scratch_slot) {
         scratch = *tl_scratch_slot;
@@ -5137,6 +5198,8 @@ CBMFileResult *cbm_extract_file_ex_with_tests(
         cbm_arena_destroy(&scratch);
     }
     cbm_test_declarations_degrade(result);
+    st_apply_type_bases(result, &st_bases);
+    cbm_st_type_bases_free(&st_bases);
     st_release_source(result, st_buf);
     return result;
 }

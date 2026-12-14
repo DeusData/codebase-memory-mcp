@@ -5,13 +5,14 @@
  * design: pragmas, an enum's integer base type, REFERENCE TO, access
  * modifiers on POUs, constructor arguments and array initializers inside
  * declarations, PERSISTENT, AND_THEN/OR_ELSE, hardware address bindings
- * (AT %I*), ARRAY[*], sized STRING[n]/WSTRING[n], and TYPE ... EXTENDS. Each
- * pass is a hand-written scanner rather than a regex: compat_regex is
- * POSIX-only and has neither lookahead nor a portable \b. Keywords match
- * case-insensitively on word boundaries, where bytes >= 0x80 count as word
- * characters (UTF-8 letters). The keyword rewrites (UNION, REFERENCE TO,
- * AND_THEN/OR_ELSE, AT %I*, an enum base) do not skip comments or strings: a
- * rewrite there changes no definition, call or usage.
+ * (AT %I*), ARRAY[*], sized STRING[n]/WSTRING[n], and TYPE ... EXTENDS (its
+ * base is recorded for the extractor, which turns it into the type's base
+ * class). Each pass is a hand-written scanner rather than a regex:
+ * compat_regex is POSIX-only and has neither lookahead nor a portable \b.
+ * Keywords match case-insensitively on word boundaries, where bytes >= 0x80
+ * count as word characters (UTF-8 letters). The keyword rewrites (UNION,
+ * REFERENCE TO, AND_THEN/OR_ELSE, AT %I*, an enum base) do not skip comments
+ * or strings: a rewrite there changes no definition, call or usage.
  *
  * Declaration-level passes (array initializers, constructor arguments) run
  * only inside VAR ... END_VAR regions, where statements cannot live: applied
@@ -39,6 +40,8 @@ enum {
     ST_BUF_INIT = 4096,
     ST_BUF_GROWTH = 2,
     ST_UTF8_BYTE = 0x80,
+    ST_BASES_INIT = 4,
+    ST_FIRST_LINE = 1,
 };
 
 /* Length of a string literal without its NUL. */
@@ -1100,8 +1103,9 @@ static void pass_modifier(StBuf *out, const char *s, size_t n) {
     cp_flush(&c, n);
 }
 
-/* End of " EXTENDS Base" after the type name ending at k, or 0. */
-static size_t type_extends_end(const char *s, size_t n, size_t k) {
+/* End of " EXTENDS Base" after the type name ending at k, with the start of
+ * Base in *base, or 0. */
+static size_t type_extends_end(const char *s, size_t n, size_t k, size_t *base) {
     size_t m = need_blanks(s, n, k);
     size_t b = (m && ci_at(s, n, m, "EXTENDS")) ? need_blanks(s, n, m + ST_LIT_LEN("EXTENDS")) : 0;
     if (!b || b >= n || !is_alpha_(s[b])) {
@@ -1111,18 +1115,115 @@ static size_t type_extends_end(const char *s, size_t n, size_t k) {
     while (e < n && (is_word(s[e]) || s[e] == '.')) {
         e++;
     }
+    *base = b;
     return e;
 }
 
-/* "TYPE T_X EXTENDS T_Base :" -> "TYPE T_X :". */
-static void pass_type_extends(StBuf *out, const char *s, size_t n) {
+/* ── recorded TYPE ... EXTENDS bases ──────────────────────────────────────── */
+
+/* Records the bases pass_type_extends removes. Lines are counted
+ * incrementally: every match lies after the previous one. */
+typedef struct {
+    CBMStTypeBases *bases; /* NULL: record nothing */
+    size_t counted;        /* input offset the line count has reached */
+    int line;              /* 1-based line of `counted` */
+} StBaseRec;
+
+/* Heap copy of s[0, len) in the extract class, or NULL. */
+static char *st_strndup(const char *s, size_t len) {
+    char *p = (char *)cbm_alloc(CBM_MEM_CLASS_EXTRACT, len + SKIP_ONE);
+    if (p) {
+        memcpy(p, s, len);
+        p[len] = '\0';
+    }
+    return p;
+}
+
+/* Room for one more record; false on allocation failure. */
+static bool bases_reserve(CBMStTypeBases *b) {
+    if (b->count < b->cap) {
+        return true;
+    }
+    int cap = b->cap ? b->cap * ST_BUF_GROWTH : ST_BASES_INIT;
+    CBMStTypeBase *items =
+        (CBMStTypeBase *)cbm_realloc(CBM_MEM_CLASS_EXTRACT, b->items, (size_t)cap * sizeof(*items));
+    if (!items) {
+        return false;
+    }
+    b->items = items;
+    b->cap = cap;
+    return true;
+}
+
+/* Line of the input offset `at`, counting on from the last recorded one. */
+static int rec_line_at(StBaseRec *r, const char *s, size_t at) {
+    for (; r->counted < at; r->counted++) {
+        if (s[r->counted] == '\n') {
+            r->line++;
+        }
+    }
+    return r->line;
+}
+
+/* Record "TYPE s[name, name_end) EXTENDS s[base, base_end)"; false on
+ * allocation failure. */
+static bool rec_type_base(StBaseRec *r, const char *s, size_t name, size_t name_end, size_t base,
+                          size_t base_end) {
+    if (!r->bases) {
+        return true;
+    }
+    int line = rec_line_at(r, s, name);
+    if (!bases_reserve(r->bases)) {
+        return false;
+    }
+    char *type_name = st_strndup(s + name, name_end - name);
+    char *base_name = st_strndup(s + base, base_end - base);
+    if (!type_name || !base_name) {
+        cbm_free(CBM_MEM_CLASS_EXTRACT, type_name);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, base_name);
+        return false;
+    }
+    r->bases->items[r->bases->count++] = (CBMStTypeBase){line, type_name, base_name};
+    return true;
+}
+
+void cbm_st_type_bases_free(CBMStTypeBases *bases) {
+    if (!bases) {
+        return;
+    }
+    for (int k = 0; k < bases->count; k++) {
+        cbm_free(CBM_MEM_CLASS_EXTRACT, bases->items[k].type_name);
+        cbm_free(CBM_MEM_CLASS_EXTRACT, bases->items[k].base);
+    }
+    cbm_free(CBM_MEM_CLASS_EXTRACT, bases->items);
+    memset(bases, 0, sizeof(*bases));
+}
+
+/* True when only blanks stand before s[i] on its line. */
+static bool opens_line(const char *s, size_t i) {
+    while (i > 0 && is_blank(s[i - SKIP_ONE])) {
+        i--;
+    }
+    return i == 0 || s[i - SKIP_ONE] == '\n';
+}
+
+/* "TYPE T_X EXTENDS T_Base :" -> "TYPE T_X :", recording T_Base for T_X in
+ * `rec`. Only a TYPE that opens its line is recorded: the pass does not skip
+ * comments, and "TYPE T_X : (* was TYPE T_X EXTENDS T_Old *)" would otherwise
+ * hand T_X a base it does not have. A failed record marks `out` out of
+ * memory. */
+static void pass_type_extends(StBuf *out, const char *s, size_t n, StBaseRec *rec) {
     StCopy c = {out, s, 0};
-    for (size_t i = 0; i < n;) {
+    for (size_t i = 0; i < n && !out->oom;) {
         if (up(s[i]) == 'T' && starts_word(s, i) && ci_at(s, n, i, "TYPE")) {
             size_t j = need_blanks(s, n, i + ST_LIT_LEN("TYPE"));
             size_t k = (j && j < n && is_alpha_(s[j])) ? word_end(s, n, j + SKIP_ONE) : 0;
-            size_t e = k ? type_extends_end(s, n, k) : 0;
+            size_t b = 0;
+            size_t e = k ? type_extends_end(s, n, k, &b) : 0;
             if (e) {
+                if (opens_line(s, i) && !rec_type_base(rec, s, j, k, b, e)) {
+                    out->oom = true;
+                }
                 cp_replace(&c, k, e, "", 0);
                 i = e;
                 continue;
@@ -1133,34 +1234,67 @@ static void pass_type_extends(StBuf *out, const char *s, size_t n) {
     cp_flush(&c, n);
 }
 
-char *cbm_st_normalize(const char *src, int len, int *out_len) {
+/* ── driver ───────────────────────────────────────────────────────────────── */
+
+/* Output buffer for a pass over `cur`, presized to its input. */
+static StBuf pass_buffer(const StBuf *cur) {
+    StBuf next = {0};
+    tb_reserve(&next, cur->len);
+    return next;
+}
+
+/* Make the pass output `next` the current text. False, with both freed, when
+ * it ran out of memory. */
+static bool pass_commit(StBuf *cur, StBuf *next) {
+    tb_put(next, "", 0);
+    tb_free(cur);
+    if (next->oom) {
+        tb_free(next);
+        return false;
+    }
+    *cur = *next;
+    return true;
+}
+
+/* Run every pass over `cur`; false (cur freed) on allocation failure.
+ * pass_type_extends runs last and outside the table: it alone records. */
+static bool run_passes(StBuf *cur, StBaseRec *rec) {
     static const StPass PASSES[] = {
-        pass_pragma,       pass_union,        pass_struct_semi, pass_enum_base,  pass_at_address,
-        pass_reference_to, pass_var_stat,     pass_persistent,  pass_and_then,   pass_arr_init,
-        pass_ctor_args,    pass_array_star,   pass_str_len,     pass_pou_access, pass_program_as_fb,
-        pass_modifier,     pass_type_extends,
+        pass_pragma,     pass_union,        pass_struct_semi,   pass_enum_base,
+        pass_at_address, pass_reference_to, pass_var_stat,      pass_persistent,
+        pass_and_then,   pass_arr_init,     pass_ctor_args,     pass_array_star,
+        pass_str_len,    pass_pou_access,   pass_program_as_fb, pass_modifier,
     };
+    if (cur->oom) {
+        tb_free(cur);
+        return false;
+    }
+    for (size_t k = 0; k < sizeof(PASSES) / sizeof(PASSES[0]); k++) {
+        StBuf next = pass_buffer(cur);
+        PASSES[k](&next, cur->p, cur->len);
+        if (!pass_commit(cur, &next)) {
+            return false;
+        }
+    }
+    StBuf last = pass_buffer(cur);
+    pass_type_extends(&last, cur->p, cur->len, rec);
+    return pass_commit(cur, &last);
+}
+
+char *cbm_st_normalize_with_bases(const char *src, int len, int *out_len, CBMStTypeBases *bases) {
+    StBaseRec rec = {bases, 0, ST_FIRST_LINE};
     StBuf cur = {0};
     tb_put(&cur, src ? src : "", (src && len > 0) ? (size_t)len : 0);
-    for (size_t k = 0; k < sizeof(PASSES) / sizeof(PASSES[0]) && !cur.oom; k++) {
-        StBuf next = {0};
-        tb_reserve(&next, cur.len);
-        PASSES[k](&next, cur.p, cur.len);
-        tb_put(&next, "", 0);
-        if (next.oom) {
-            tb_free(&next);
-            tb_free(&cur);
-            return NULL;
-        }
-        tb_free(&cur);
-        cur = next;
-    }
-    if (cur.oom) {
-        tb_free(&cur);
+    if (!run_passes(&cur, &rec)) {
+        cbm_st_type_bases_free(bases);
         return NULL;
     }
     if (out_len) {
         *out_len = (int)cur.len;
     }
     return cur.p;
+}
+
+char *cbm_st_normalize(const char *src, int len, int *out_len) {
+    return cbm_st_normalize_with_bases(src, len, out_len, NULL);
 }

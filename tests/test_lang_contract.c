@@ -894,6 +894,49 @@ TEST(contract_visualbasic_call_never_lands_on_enum_member) {
     PASS();
 }
 
+/* Structured Text DUT inheritance: "TYPE X EXTENDS Base" becomes an INHERITS
+ * edge X -> Base, for a base in the same file and for one defined in another
+ * file, and the EXTENDS clause never turns into a USAGE of the base. */
+TEST(contract_st_type_extends_inherits_graph) {
+    static const LangFile f[] = {{"Base_Types.st", "TYPE ST_Base :\n"
+                                                   "STRUCT\n"
+                                                   "\tA : INT;\n"
+                                                   "END_STRUCT\n"
+                                                   "END_TYPE\n"},
+                                 {"Derived_Types.st", "TYPE ST_Local :\n"
+                                                      "STRUCT\n"
+                                                      "\tB : INT;\n"
+                                                      "END_STRUCT\n"
+                                                      "END_TYPE\n"
+                                                      "TYPE ST_Leaf EXTENDS ST_Local :\n"
+                                                      "STRUCT\n"
+                                                      "\tC : BOOL;\n"
+                                                      "END_STRUCT\n"
+                                                      "END_TYPE\n"
+                                                      "TYPE ST_Child EXTENDS ST_Base :\n"
+                                                      "STRUCT\n"
+                                                      "\tD : BOOL;\n"
+                                                      "END_STRUCT\n"
+                                                      "END_TYPE\n"}};
+    LangProj lp;
+    cbm_store_t *store = lang_index_files(&lp, f, 2);
+    ASSERT_TRUE(store != NULL);
+    int same_file = edges_between_names(store, lp.project, "ST_Leaf", "INHERITS", "ST_Local");
+    int cross_file = edges_between_names(store, lp.project, "ST_Child", "INHERITS", "ST_Base");
+    int wrong_base = edges_between_names(store, lp.project, "ST_Child", "INHERITS", "ST_Local");
+    int plain_base = edges_between_names(store, lp.project, "ST_Base", "INHERITS", "ST_Child");
+    int child_usage = edges_between_names(store, lp.project, "ST_Child", "USAGE", "ST_Base");
+    int leaf_usage = edges_between_names(store, lp.project, "ST_Leaf", "USAGE", "ST_Local");
+    lang_cleanup(&lp, store);
+    ASSERT_EQ(same_file, 1);
+    ASSERT_EQ(cross_file, 1);
+    ASSERT_EQ(wrong_base, 0);
+    ASSERT_EQ(plain_base, 0);
+    ASSERT_EQ(child_usage, 0);
+    ASSERT_EQ(leaf_usage, 0);
+    PASS();
+}
+
 TEST(contract_all_grammars_in_graph) {
     int n = (int)CBM_GRAMMAR_CASES_COUNT;
     if (n > GRAMMAR_BREADTH_MAX) {
@@ -2101,6 +2144,7 @@ SUITE(lang_contract) {
     RUN_TEST(contract_visualbasic_winforms_graph);
     RUN_TEST(contract_visualbasic_indexing_is_a_field_usage);
     RUN_TEST(contract_visualbasic_call_never_lands_on_enum_member);
+    RUN_TEST(contract_st_type_extends_inherits_graph);
     RUN_TEST(contract_all_grammars_in_graph);
 
     /* CALLS-edge breadth across non-LSP languages (P5). */
