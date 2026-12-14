@@ -3382,9 +3382,9 @@ static char *handle_list_projects(cbm_mcp_server_t *srv, const char *args) {
         const char **cells = cell_count > 0 && cell_count <= SIZE_MAX / sizeof(*cells)
                                  ? malloc(cell_count * sizeof(*cells))
                                  : NULL;
-        char(*numbers)[32] = include_stats && page_count > 0
-                                 ? malloc((size_t)page_count * 3U * sizeof(*numbers))
-                                 : NULL;
+        char (*numbers)[32] = include_stats && page_count > 0
+                                  ? malloc((size_t)page_count * 3U * sizeof(*numbers))
+                                  : NULL;
         if (cells && (!include_stats || numbers)) {
             for (int row = 0; row < page_count; row++) {
                 const mcp_project_record_t *record = &records[start + row];
@@ -9058,9 +9058,9 @@ static char *handle_get_architecture(cbm_mcp_server_t *srv, const char *args) {
             const char **cells = count <= SIZE_MAX / (3U * sizeof(*cells))
                                      ? malloc(count * 3U * sizeof(*cells))
                                      : NULL;
-            char(*child_values)[32] = count <= SIZE_MAX / sizeof(*child_values)
-                                          ? malloc(count * sizeof(*child_values))
-                                          : NULL;
+            char (*child_values)[32] = count <= SIZE_MAX / sizeof(*child_values)
+                                           ? malloc(count * sizeof(*child_values))
+                                           : NULL;
             if (cells && child_values) {
                 for (int i = 0; i < arch.file_tree_count; i++) {
                     snprintf(child_values[i], sizeof(child_values[i]), "%d",
@@ -16966,7 +16966,8 @@ static char *assemble_search_output_toon(search_result_t *sr, int sr_count, grep
                                             "match_fully_returned"};
         enum { RAW_COLS = 11, RAW_TEXT_FIELDS = 9 };
         const char **raw_cells = calloc((size_t)raw_output * RAW_COLS, sizeof(*raw_cells));
-        char(*raw_text)[RAW_TEXT_FIELDS][CBM_SZ_32] = calloc((size_t)raw_output, sizeof(*raw_text));
+        char (*raw_text)[RAW_TEXT_FIELDS][CBM_SZ_32] =
+            calloc((size_t)raw_output, sizeof(*raw_text));
         if (!raw_cells || !raw_text) {
             free(raw_text);
             free(raw_cells);
@@ -17025,7 +17026,7 @@ static char *assemble_search_output_toon(search_result_t *sr, int sr_count, grep
     if (directory_output > 0) {
         static const char *const dcols[] = {"dir", "hits"};
         const char **dir_cells = calloc((size_t)directory_output * 2U, sizeof(*dir_cells));
-        char(*count_text)[CBM_SZ_32] = calloc((size_t)directory_output, sizeof(*count_text));
+        char (*count_text)[CBM_SZ_32] = calloc((size_t)directory_output, sizeof(*count_text));
         if (!dir_cells || !count_text) {
             free(count_text);
             free(dir_cells);
@@ -20279,7 +20280,7 @@ static void detect_emit_impacted_tree(cbm_sb_t *sb, const cbm_traverse_result_t 
     static const char *const columns[] = {"qn", "label", "file", "hop", "via_qn", "via_edge"};
     size_t ncols = via_walk ? 6U : 4U;
     const char **cells = shown > 0 ? calloc((size_t)shown * ncols, sizeof(*cells)) : NULL;
-    char(*hop_text)[32] = shown > 0 ? calloc((size_t)shown, sizeof(*hop_text)) : NULL;
+    char (*hop_text)[32] = shown > 0 ? calloc((size_t)shown, sizeof(*hop_text)) : NULL;
     if (shown == 0 || (cells && hop_text)) {
         for (int i = 0; i < shown; i++) {
             size_t base = (size_t)i * ncols;
@@ -21923,7 +21924,7 @@ render_detect_output:;
             static const char *const columns[] = {"module", "count"};
             const char **cells =
                 module_returned > 0 ? calloc((size_t)module_returned * 2U, sizeof(*cells)) : NULL;
-            char(*count_text)[32] =
+            char (*count_text)[32] =
                 module_returned > 0 ? calloc((size_t)module_returned, sizeof(*count_text)) : NULL;
             if (module_returned == 0 || (cells && count_text)) {
                 for (int row = 0; row < module_returned; row++) {
