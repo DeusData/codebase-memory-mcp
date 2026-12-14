@@ -1900,6 +1900,10 @@ TEST(go_non_test_never_binds_test_file) {
                                                  "suffix_match"));
     ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "other/x_test.go",
                                                  "qualified_suffix"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
+                                                 "include_scope"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "other/x_test.go",
+                                                 "import_scope"));
     ASSERT_TRUE(
         cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go", NULL));
     /* Non-_test.go files inside a test/ directory are still non-test in Go. */

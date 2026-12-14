@@ -19,6 +19,7 @@
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/helm_template.h"
 #include "pipeline/artifact.h"
+#include "pipeline/site_bind.h"
 #include "store/store.h"
 #include "semantic/semantic.h"
 #include "git/git_context.h"
@@ -14228,16 +14229,16 @@ static void write_go_non_test_to_test_fixture(const char *tmp, int pad_files) {
     write_temp_file(tmp, "go.mod", "module example.com/fxnontest\n\ngo 1.22\n");
     write_temp_file(tmp, "pkg/prod.go",
                     "package pkg\n\nfunc Prod(x ExtClient) {\n"
-                    "\tx.TestHelper()\n\tx.MockOnly()\n\tRealFn()\n}\n");
+                    "\tx.TestHelper()\n\tx.MockOnly()\n\tx.ScopedTestTarget()\n\tRealFn()\n}\n");
     write_temp_file(tmp, "pkg/real.go", "package pkg\n\nfunc RealFn() {}\n");
     write_temp_file(tmp, "decoy/real.go",
                     "package decoy\n\nfunc RealFn() {}\n\nfunc OtherProd() {}\n");
     write_temp_file(tmp, "pkg/prod_test.go",
-                    "package pkg\n\nfunc TestHelper() {}\n\n"
+                    "package pkg\n\nfunc TestHelper() {}\n\nfunc ScopedTestTarget() {}\n\n"
                     "type fake struct{}\n\nfunc (*fake) MockOnly() {}\n");
     write_temp_file(tmp, "pkg/other_test.go",
-                    "package pkg\n\nfunc TestConsumer() {\n"
-                    "\tTestHelper()\n\t(&fake{}).MockOnly()\n}\n");
+                    "package pkg\n\nfunc TestConsumer(x ExtClient) {\n"
+                    "\tTestHelper()\n\t(&fake{}).MockOnly()\n\tx.ScopedTestTarget()\n}\n");
     write_temp_file(tmp, "other/other.go", "package other\n\nfunc OtherProd() {}\n");
     write_temp_file(tmp, "other/other_test.go", "package other\n\nfunc OtherTestOnly() {}\n");
     write_temp_file(tmp, "pkg/cross.go",
@@ -14255,7 +14256,8 @@ static void write_go_non_test_to_test_fixture(const char *tmp, int pad_files) {
 
 static int assert_go_non_test_to_test_edges(cbm_store_t *s, const char *project) {
     /* Verify _test.go target nodes exist so zero edges proves suppression. */
-    static const char *const targets[] = {"TestHelper", "MockOnly", "OtherTestOnly"};
+    static const char *const targets[] = {"TestHelper", "MockOnly", "ScopedTestTarget",
+                                          "OtherTestOnly"};
     for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
         cbm_node_t *nodes = NULL;
         int nc = 0;
@@ -14264,7 +14266,8 @@ static int assert_go_non_test_to_test_edges(cbm_store_t *s, const char *project)
         ASSERT_EQ(nc, 1);
     }
 
-    /* POSITIVE (suppression): zero CALLS edges from non-_test.go into _test.go. */
+    /* POSITIVE (suppression): zero CALLS edges from non-_test.go into _test.go,
+     * including a proven answer forced through the shared scope layer. */
     cbm_edge_t *edges = NULL;
     int edge_count = 0;
     cbm_store_find_edges_by_type(s, project, "CALLS", &edges, &edge_count);
@@ -14290,10 +14293,13 @@ static int assert_go_non_test_to_test_edges(cbm_store_t *s, const char *project)
     }
     ASSERT_EQ(bad_edges, 0);
 
-    /* NEGATIVE/CONTROL: _test.go -> _test.go and non-test -> non-test keep resolving,
-     * and competing same-name decoy symbols in decoy/ do not win. */
+    /* NEGATIVE/CONTROL: _test.go -> _test.go (including the proven scope mark)
+     * and non-test -> non-test keep resolving, and competing decoys do not win. */
     ASSERT_GTE(go_calls_between(s, project, ".pkg.TestConsumer", ".pkg.TestHelper", NULL), 1);
     ASSERT_GTE(go_calls_between(s, project, ".pkg.TestConsumer", ".pkg.fake.MockOnly", NULL), 1);
+    ASSERT_GTE(
+        go_calls_between(s, project, ".pkg.TestConsumer", ".pkg.ScopedTestTarget", "include_scope"),
+        1);
     ASSERT_GTE(go_calls_between(s, project, ".pkg.Prod", ".pkg.RealFn", NULL), 1);
     ASSERT_EQ(go_calls_between(s, project, ".pkg.Prod", ".decoy.RealFn", NULL), 0);
     ASSERT_GTE(go_calls_between(s, project, ".pkg.CrossProd", ".other.OtherProd", NULL), 1);
@@ -14319,7 +14325,16 @@ static int run_go_non_test_to_test_check(int pad_files) {
     snprintf(db_path, sizeof(db_path), "%s/go_nontest.db", tmp);
     cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
     ASSERT_NOT_NULL(p);
+    /* Force a proven shared-scope answer into a _test.go target: must be
+     * refused from pkg/prod.go and allowed from pkg/other_test.go on both
+     * sequential and parallel routes. Go QNs are directory-based (<proj>.pkg.<Sym>). */
+    char scoped_qn[512];
+    int sqn = snprintf(scoped_qn, sizeof(scoped_qn), "%s.pkg.ScopedTestTarget",
+                       cbm_pipeline_project_name(p));
+    ASSERT_TRUE(sqn > 0 && (size_t)sqn < sizeof(scoped_qn));
+    cbm_pipeline_site_bind_test_mark("x.ScopedTestTarget", scoped_qn, CBM_SITE_PROVEN);
     int run_rc = cbm_pipeline_run(p);
+    cbm_pipeline_site_bind_test_mark(NULL, NULL, CBM_SITE_NO_ANSWER);
     cbm_store_t *s = run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
     int check_rc =
         (s != NULL) ? assert_go_non_test_to_test_edges(s, cbm_pipeline_project_name(p)) : 1;
