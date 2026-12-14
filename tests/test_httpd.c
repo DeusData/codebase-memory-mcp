@@ -2979,6 +2979,132 @@ TEST(ui_server_ui_config_detects_zh_accept_language) {
     PASS();
 }
 
+TEST(ui_server_ui_config_negotiates_accept_language_qvalues) {
+    char *td = th_mktempdir("cbm_httpd_ui_lang");
+    ASSERT_NOT_NULL(td);
+
+    char saved_cache_dir[CBM_SZ_4K];
+    const char *env_cache = getenv("CBM_CACHE_DIR");
+    bool had_cache_dir = false;
+    if (env_cache) {
+        int written = snprintf(saved_cache_dir, sizeof(saved_cache_dir), "%s", env_cache);
+        ASSERT_TRUE(written >= 0 && (size_t)written < sizeof(saved_cache_dir));
+        had_cache_dir = true;
+    }
+    cbm_setenv("CBM_CACHE_DIR", td, 1);
+
+    th_server_t ts;
+    int started = th_server_start(&ts);
+    if (started != 0) {
+        if (had_cache_dir) {
+            cbm_setenv("CBM_CACHE_DIR", saved_cache_dir, 1);
+        } else {
+            cbm_unsetenv("CBM_CACHE_DIR");
+        }
+        th_cleanup(td);
+        ASSERT_EQ(started, 0);
+    }
+
+    static const struct {
+        const char *accept_language;
+        const char *want_lang;
+    } cases[] = {
+        {"en-US;q=0.95,zh-CN;q=0.5", "en"},
+        {"en-US,zh-CN;q=0", "en"},
+        {"zh-CN;q=0", "en"},
+        {"en-US;q=0.5,zh-CN;q=0.9", "zh"},
+        {"zh-TW,en-US;q=0.8", "zh"},
+        {"en-US;q=0.8,zh-CN;q=0.8", "en"},
+        {"zh-CN;q=0.8,en-US;q=0.8", "zh"},
+        {"fr-FR,x-zh;q=1", "en"},
+        {"english;q=0.9,zh-Hans;q=0.5", "zh"},
+        {"zh-CN;foo=bar;q=0.2, en;q=0.8", "en"},
+        {"zh-CN;q=abc", "en"},
+        {NULL, "en"},
+    };
+
+    bool ok = true;
+    size_t failed_index = 0;
+    char got_lang[32] = {0};
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char req[512];
+        int req_len = 0;
+        if (cases[i].accept_language) {
+            req_len = snprintf(req, sizeof(req),
+                               "GET /api/ui-config HTTP/1.1\r\n"
+                               "Accept-Language: %s\r\n"
+                               "\r\n",
+                               cases[i].accept_language);
+        } else {
+            req_len = snprintf(req, sizeof(req), "GET /api/ui-config HTTP/1.1\r\n\r\n");
+        }
+        if (req_len <= 0 || (size_t)req_len >= sizeof(req)) {
+            ok = false;
+            failed_index = i;
+            break;
+        }
+
+        char resp[4096];
+        int n = th_http(cbm_http_server_port(ts.srv), req, resp, sizeof(resp));
+        if (n <= 0 || th_status(resp) != 200) {
+            ok = false;
+            failed_index = i;
+            break;
+        }
+
+        const char *body = strstr(resp, "\r\n\r\n");
+        if (!body) {
+            ok = false;
+            failed_index = i;
+            break;
+        }
+        body += 4;
+
+        yyjson_doc *doc = yyjson_read(body, strlen(body), 0);
+        if (!doc) {
+            ok = false;
+            failed_index = i;
+            break;
+        }
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        yyjson_val *lang_val = yyjson_obj_get(root, "lang");
+        const char *lang_str = yyjson_get_str(lang_val);
+        if (!lang_str) {
+            yyjson_doc_free(doc);
+            ok = false;
+            failed_index = i;
+            break;
+        }
+        (void)snprintf(got_lang, sizeof(got_lang), "%s", lang_str);
+        yyjson_doc_free(doc);
+
+        if (strcmp(got_lang, cases[i].want_lang) != 0) {
+            ok = false;
+            failed_index = i;
+            break;
+        }
+    }
+
+    th_server_stop(&ts);
+    if (had_cache_dir) {
+        cbm_setenv("CBM_CACHE_DIR", saved_cache_dir, 1);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    th_cleanup(td);
+
+    if (!ok) {
+        fprintf(stderr, "ui-config Accept-Language case %zu ('%s'): want '%s', got '%s'\n",
+                failed_index,
+                cases[failed_index].accept_language ? cases[failed_index].accept_language
+                                                    : "<none>",
+                cases[failed_index].want_lang, got_lang);
+    }
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(ui_server_ui_config_includes_serving_version_issue1820) {
     th_server_t ts;
     ASSERT_EQ(th_server_start(&ts), 0);
@@ -3390,6 +3516,144 @@ TEST(repo_info_strips_credentials_from_remote) {
     free(scp);
 
     ASSERT_NULL(cbm_ui_git_strip_credentials(NULL));
+    PASS();
+}
+
+TEST(ui_detect_lang_accept_language_matrix) {
+    static const struct {
+        const char *header;
+        const char *want;
+    } cases[] = {
+        /* Reported ordering and q=0 regressions (#1829). */
+        {"en-US;q=0.95,zh-CN;q=0.5", "en"},
+        {"en-US,zh-CN;q=0", "en"},
+        {"zh-CN;q=0", "en"},
+        {"zh-CN;q=0.0", "en"},
+        {"zh-CN;q=0.00", "en"},
+        {"zh-CN;q=0.000", "en"},
+        {"zh-CN;q=0.", "en"},
+        {"en-US;q=0.5,zh-CN;q=0.9", "zh"},
+        {"zh-TW,en-US;q=0.8", "zh"},
+        {"en-US,zh-CN;q=0.8", "en"},
+        {"zh-CN;q=0.8,en-US", "en"},
+        {"en-US;q=0.8,zh-CN", "zh"},
+
+        /* Equal q-value ties break deterministically by order of appearance. */
+        {"en-US;q=0.8,zh-CN;q=0.8", "en"},
+        {"zh-CN;q=0.8,en-US;q=0.8", "zh"},
+        {"en,zh", "en"},
+        {"zh,en", "zh"},
+        {"en-US;q=1.000,zh-CN;q=1", "en"},
+        {"zh-CN;q=1.000,en-US;q=1", "zh"},
+        {"en-US;q=0.999,zh-CN;q=1", "zh"},
+        {"en-US;q=0.999,zh-CN;q=1.", "zh"},
+        {"en-US;q=0.999,zh-CN;q=1.0", "zh"},
+        {"en-US;q=0.999,zh-CN;q=1.00", "zh"},
+        {"en-US;q=0.999,zh-CN;q=1.000", "zh"},
+
+        /* Milli-weight decimal place-value precision (0.001..0.999). */
+        {"zh-CN;q=0.001", "zh"},
+        {"en-US;q=0.05,zh-CN;q=0.5", "zh"},
+        {"zh-CN;q=0.05,en-US;q=0.5", "en"},
+        {"en-US;q=0.005,zh-CN;q=0.05", "zh"},
+        {"en-US;q=0.123,zh-CN;q=0.124", "zh"},
+        {"en-US;q=0.124,zh-CN;q=0.123", "en"},
+
+        /* Tag boundary and BCP 47 subtag validation (negative and positive). */
+        {"z;q=1", "en"},
+        {"e;q=1,zh;q=0.5", "zh"},
+        {"fr-FR,x-zh;q=1", "en"},
+        {"fr-FR, x-zzh;q=0.9", "en"},
+        {"zzh-CN", "en"},
+        {"english;q=0.9,zh-Hans;q=0.5", "zh"},
+        {"zhx;q=1,en;q=0.5", "en"},
+        {"zh_CN;q=1", "en"},
+        {"zh-;q=1", "en"},
+        {"zh-CN-;q=1", "en"},
+        {"zh--CN;q=1", "en"},
+        {"en-;q=1,zh-CN;q=0.5", "zh"},
+        {"en-US-;q=1,zh-CN;q=0.5", "zh"},
+        {"zh-CN extra;q=1", "en"},
+        {"zh-CN!;q=1", "en"},
+        {"zh-CN\r", "en"},
+        {"ZH-Hans-TW;q=0.9,en-US;q=0.5", "zh"},
+        {"zH-cn;q=0.9,eN-us;q=0.5", "zh"},
+        {"EN-GB-oxendict;q=0.9,zh-CN;q=0.5", "en"},
+        {"zh-001;q=0.9,en-001;q=0.5", "zh"},
+        {"en-001;q=0.9,zh-001;q=0.5", "en"},
+
+        /* Whitespace, case-insensitive Q=, and multiple parameters. */
+        {"en-US ; Q = 0.9 , zh-CN ; q = 0.5", "en"},
+        {"\tzh-CN\t;\tQ\t=\t0.9\t,\ten-US\t;\tq\t=\t0.5\t", "zh"},
+        {"zh-CN;foo=bar;q=0.2, en;q=0.8", "en"},
+        {"zh-CN;q=0.9;foo=bar, en;q=0.5", "zh"},
+        {"zh-CN;quality=0.1, en;q=0.5", "zh"},
+        {"zh-CN;foo=q=0.1, en;q=0.5", "zh"},
+        {"zh-CN;ext;q=0.9, en;q=0.5", "zh"},
+        {"zh-CN;;q=0.2, en;q=0.8", "en"},
+        {"zh-CN;, en;q=0.8", "zh"},
+        {"zh-CN,", "zh"},
+        {"zh-CN;q=0.5,", "zh"},
+        {", , zh-CN , ,", "zh"},
+
+        /* Malformed or duplicate q-values ignore the malformed entry cleanly. */
+        {"zh-CN;q=abc", "en"},
+        {"zh-CN;q=1.5", "en"},
+        {"zh-CN;q=1.01", "en"},
+        {"zh-CN;q=1.001", "en"},
+        {"zh-CN;q=1.0a", "en"},
+        {"zh-CN;q=-1", "en"},
+        {"zh-CN;q=+0.5", "en"},
+        {"zh-CN;q=.5", "en"},
+        {"zh-CN;q=0.1234", "en"},
+        {"zh-CN;q=1.0000", "en"},
+        {"zh-CN;q=0.0000", "en"},
+        {"zh-CN;q=00.5", "en"},
+        {"zh-CN;q=10", "en"},
+        {"zh-CN;q=2", "en"},
+        {"zh-CN;q=0.5x", "en"},
+        {"zh-CN;q=0./", "en"},
+        {"zh-CN;q=0.:", "en"},
+        {"zh-CN;q=0.5\r", "en"},
+        {"zh-CN;q=0.5=0.9", "en"},
+        {"zh-CN;q=", "en"},
+        {"zh-CN;q=   ", "en"},
+        {"zh-CN;q", "en"},
+        {"zh-CN;q=0.5;q=0.9", "en"},
+        {"zh-CN;Q=0.5;q=0.9", "en"},
+        {"zh-CN;q=0.9;q=abc", "en"},
+        {"en-US;q=abc,zh-CN;q=0.5", "zh"},
+        {"en-US;q=0.9;q=0.8,zh-CN;q=0.5", "zh"},
+
+        /* Duplicate language tags across entries and exclusion behavior. */
+        {"zh-CN;q=0.2,en;q=0.5,zh-TW;q=0.9", "zh"},
+        {"en-US;q=0.2,zh;q=0.5,en-GB;q=0.9", "en"},
+        {"zh-CN;q=0,fr;q=0.9", "en"},
+        {"zh-CN;q=0,zh-TW;q=0.9", "zh"},
+        {"en-US;q=0,zh-CN;q=0", "en"},
+        {"en-US;q=0,zh-CN;q=0.1", "zh"},
+
+        /* Wildcard, unsupported, empty, and NULL fall back cleanly. */
+        {"*", "en"},
+        {"fr-FR,*;q=0.5", "en"},
+        {"zh-CN;q=0,*;q=0.5", "en"},
+        {"*;q=0.9,zh-CN;q=0.5", "zh"},
+        {"fr-FR,de-DE;q=0.9,ja;q=0.8", "en"},
+        {",,,", "en"},
+        {"", "en"},
+        {"   \t  ", "en"},
+        {NULL, "en"},
+    };
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *got = cbm_ui_detect_lang(cases[i].header);
+        ASSERT_NOT_NULL(got);
+        if (strcmp(got, cases[i].want) != 0) {
+            fprintf(stderr, "cbm_ui_detect_lang case %zu ('%s'): want '%s', got '%s'\n", i,
+                    cases[i].header ? cases[i].header : "<NULL>", cases[i].want, got);
+        }
+        ASSERT_STR_EQ(got, cases[i].want);
+    }
     PASS();
 }
 
@@ -4107,6 +4371,7 @@ SUITE(httpd) {
     RUN_TEST(httpd_deleted_self_spawn_path_follows_platform_ruling);
     RUN_TEST(repo_info_web_base_normalizes_to_https);
     RUN_TEST(repo_info_strips_credentials_from_remote);
+    RUN_TEST(ui_detect_lang_accept_language_matrix);
 
     /* Transport */
     RUN_TEST(httpd_listen_ephemeral_port);
@@ -4168,6 +4433,7 @@ SUITE(httpd) {
     RUN_TEST(ui_server_project_health_count_failure_not_healthy);
     RUN_TEST(ui_server_project_health_live_watcher_state);
     RUN_TEST(ui_server_ui_config_detects_zh_accept_language);
+    RUN_TEST(ui_server_ui_config_negotiates_accept_language_qvalues);
     RUN_TEST(ui_server_ui_config_includes_serving_version_issue1820);
     RUN_TEST(ui_server_ui_config_prefers_config_lang);
     RUN_TEST(ui_server_slow_request_hits_deadline);
