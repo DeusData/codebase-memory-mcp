@@ -852,8 +852,8 @@ TEST(resolve_unresolved) {
 TEST(visual_basic_call_resolution_is_case_insensitive) {
     cbm_registry_t *r = cbm_registry_new();
     ASSERT_NOT_NULL(r);
-    cbm_registry_add_lang(r, "Calculate", "proj.Worker.Calculate", "Method",
-                          CBM_LANG_VISUALBASIC, false);
+    cbm_registry_add_lang(r, "Calculate", "proj.Worker.Calculate", "Method", CBM_LANG_VISUALBASIC,
+                          false);
     cbm_resolution_t res =
         cbm_registry_resolve_call_scoped(r, "CALCULATE", "proj.Worker", NULL, NULL, 0,
                                          CBM_LANG_VISUALBASIC, "proj.Worker.Run", false);
@@ -902,6 +902,48 @@ TEST(visual_basic_exact_spelling_wins) {
         cbm_registry_resolve_lang(r, "RUN", "proj.Upper", NULL, NULL, 0, CBM_LANG_VISUALBASIC);
     ASSERT_NOT_NULL(res.qualified_name);
     ASSERT_STR_EQ(res.qualified_name, "proj.Upper.RUN");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* A VB.NET member call whose receiver's declared type is known binds the
+ * same-named member of THAT type, not the name-only pick among every class
+ * that shares the method name (the P1 shape of the 3E graph audit). */
+TEST(visual_basic_receiver_resolution_picks_declared_owner) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "Run", "proj.FileA.HelperA.Run", "Method", CBM_LANG_VISUALBASIC,
+                          false);
+    cbm_registry_add_lang(r, "Run", "proj.FileB.HelperB.Run", "Method", CBM_LANG_VISUALBASIC,
+                          false);
+    cbm_resolution_t res = cbm_registry_resolve_vb_receiver(r, "h.Run", "HelperB",
+                                                            "proj.FileC.Caller", NULL, 0, false);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.FileB.HelperB.Run");
+    ASSERT_STR_EQ(res.strategy, "vb_receiver_type");
+    /* VB.NET is case-insensitive, the declared type as written may differ in
+     * case from the definition's spelling. */
+    res = cbm_registry_resolve_vb_receiver(r, "h.Run", "helperb", "proj.FileC.Caller", NULL, 0,
+                                           false);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.FileB.HelperB.Run");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* A declared receiver type that no candidate's owner matches yields EMPTY:
+ * the name-only fallback would bind the member to an unrelated class. */
+TEST(visual_basic_receiver_resolution_refuses_unknown_owner) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "Debug", "proj.Tests.Fakes.FakeLogMgr.Debug", "Method",
+                          CBM_LANG_VISUALBASIC, false);
+    cbm_registry_add_lang(r, "Debug", "proj.Log.OtherLogger.Debug", "Method", CBM_LANG_VISUALBASIC,
+                          false);
+    /* The receiver's declared type LogMgr is a framework type: unindexed. */
+    cbm_resolution_t res = cbm_registry_resolve_vb_receiver(r, "Me.LogMgr.Debug", "LogMgr",
+                                                            "proj.Worker", NULL, 0, false);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
     cbm_registry_free(r);
     PASS();
 }
@@ -3096,8 +3138,7 @@ TEST(resolve_scala_object_fence_does_not_reorder_ties) {
     cbm_registry_add_lang(r, "Signed", "proj.ring.Signed.Signed", "Class", CBM_LANG_SCALA, false);
     cbm_registry_add_lang(r, "Signed", "proj.ring.Signed.Signed#object", "Class", CBM_LANG_SCALA,
                           false);
-    cbm_registry_add_lang(r, "abs", "proj.ring.Signed.Signed.abs", "Method", CBM_LANG_SCALA,
-                          false);
+    cbm_registry_add_lang(r, "abs", "proj.ring.Signed.Signed.abs", "Method", CBM_LANG_SCALA, false);
     cbm_registry_add_lang(r, "abs", "proj.ring.Signed.Signed#object.forGroup.abs", "Method",
                           CBM_LANG_SCALA, false);
     cbm_resolution_t res = cbm_registry_resolve(r, "ev.abs", "proj.laws.OrderLaws", NULL, NULL, 0);
@@ -4117,6 +4158,8 @@ SUITE(registry) {
     RUN_TEST(visual_basic_call_resolution_is_case_insensitive);
     RUN_TEST(visual_basic_reference_resolution_is_case_insensitive);
     RUN_TEST(visual_basic_exact_spelling_wins);
+    RUN_TEST(visual_basic_receiver_resolution_picks_declared_owner);
+    RUN_TEST(visual_basic_receiver_resolution_refuses_unknown_owner);
     RUN_TEST(case_folding_is_visual_basic_only);
     RUN_TEST(resolve_many_nodes);
     /* Confidence band */

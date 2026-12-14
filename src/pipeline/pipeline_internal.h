@@ -290,6 +290,18 @@ cbm_resolution_t cbm_registry_resolve_call_lang(const cbm_registry_t *r, const c
                                                 const char *module_qn, const char **import_map_keys,
                                                 const char **import_map_vals, int import_map_count,
                                                 CBMLanguage lang);
+/* VB.NET receiver-typed member resolution (CBMCall.receiver_type). Looks the
+ * member up by its simple name and keeps the candidates whose ancestry
+ * contains a segment equal to the receiver's declared type (compared without
+ * case: VB.NET identifiers are case-insensitive). With matches, ranks them as
+ * every multi-candidate pick (best_by_import_distance) and returns the
+ * "vb_receiver_type" resolution; with none, returns EMPTY — the caller then
+ * refuses a name-only guess instead of binding the member to whichever class
+ * happens to share the method name. */
+cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const char *callee_name,
+                                                  const char *receiver_type, const char *module_qn,
+                                                  const char **import_map_vals,
+                                                  int import_map_count, bool caller_test);
 /* The registry step of BOTH call resolvers once the LSP has not answered:
  * for Python, the def or class `callee_name` binds in the nearest def enclosing
  * `scope_qn` (cbm_registry_resolve_lexical, "lexical_scope"); otherwise, or

@@ -3966,6 +3966,29 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                     call->enclosing_func_qn, cbm_pipeline_caller_is_test(source_node, rel, lang));
             }
         }
+        /* VB.NET member call with receiver-type evidence
+         * (CBMCall.receiver_type, extract_calls.c): bind the declared owner,
+         * or refuse the weak name-only pick — a same-named method of an
+         * unrelated class or test double must not answer. MUST match
+         * pass_calls.c. The cross-language veto below leaves the
+         * receiver-aware "vb_receiver_type" strategy standing: its candidate
+         * filter is the VB-owned name bucket, the same shape as same_module. */
+        if (lang == CBM_LANG_VISUALBASIC && call->receiver_type) {
+            if (call->receiver_type[0]) {
+                cbm_resolution_t typed = cbm_registry_resolve_vb_receiver(
+                    rc->registry, call->callee_name, call->receiver_type, module_qn, imp_vals,
+                    imp_count, cbm_pipeline_caller_is_test(source_node, rel, lang));
+                if (typed.qualified_name) {
+                    res = typed;
+                } else if (cbm_suppress_weak_member_match(true, true, res.strategy)) {
+                    res = (cbm_resolution_t){0};
+                }
+            } else if (cbm_suppress_weak_member_match(true, true, res.strategy)) {
+                /* "" marks a Me.F.M chain whose member F the class does not
+                 * declare: F is external, so no same-named project member. */
+                res = (cbm_resolution_t){0};
+            }
+        }
         /* `p->open(fd)`: the registry does not split a callee on the arrow.
          * The object's type decides, as for the dot call handled further
          * down. Mirrors pass_calls.c. */
