@@ -17565,6 +17565,7 @@ TEST(extract_compact_keeps_every_field_and_shrinks_the_arena) {
         ASSERT(cmp_str_eq(a->callee_name, b->callee_name));
         ASSERT(cmp_str_eq(a->enclosing_func_qn, b->enclosing_func_qn));
         ASSERT(cmp_str_eq(a->first_string_arg, b->first_string_arg));
+        ASSERT(cmp_str_eq(a->http_method, b->http_method));
         ASSERT_EQ(a->arg_count, b->arg_count);
         ASSERT_EQ(a->start_line, b->start_line);
         ASSERT_EQ(a->site_start_byte, b->site_start_byte);
@@ -17726,6 +17727,7 @@ TEST(extract_spill_round_trip_keeps_every_field) {
         const CBMCall *b = &ref->calls.items[i];
         ASSERT(cmp_str_eq(a->callee_name, b->callee_name));
         ASSERT(cmp_str_eq(a->enclosing_func_qn, b->enclosing_func_qn));
+        ASSERT(cmp_str_eq(a->http_method, b->http_method));
         ASSERT_EQ(a->arg_count, b->arg_count);
         for (int k = 0; k < a->arg_count; k++) {
             ASSERT(cmp_str_eq(a->args[k].expr, b->args[k].expr));
@@ -17764,6 +17766,93 @@ TEST(extract_spill_round_trip_keeps_every_field) {
     cbm_free_result(again);
     cbm_free_result(back);
     cbm_free_result(ref);
+    cbm_result_spill_close(sp);
+    cbm_rmdir(dir);
+    PASS();
+}
+
+/* Issue #1611: literal `method:` inside JS/TS `fetch` and `axios` options
+ * objects populates CBMCall.http_method with a canonical uppercase verb,
+ * ignores dynamic/unknown/shorthand/computed/no-url/ineligible callees, and
+ * survives cbm_result_compact + cbm_result_spill round-trips. */
+TEST(extract_js_ts_options_http_method_survives_compact_and_spill_issue1611) {
+    const char *src =
+        "export function postCall() { return fetch('/api/orders', { method: 'post' }); }\n"
+        "export function putCall() { return axios({ url: '/api/orders', method: \"PUT\" }); }\n"
+        "export function patchCall() { return fetch('/api/orders', { 'method': `patch` }); }\n"
+        "export function delCall() { return fetch('/api/orders', { method: 'DELETE' as const }); "
+        "}\n"
+        "export function optCall() { return fetch('/api/orders', { method: 'OPTIONS' } as "
+        "RequestInit); }\n"
+        "export function headCall() { return fetch('/api/orders', { method: 'head' }); }\n"
+        "export function getCall() { return fetch('/api/orders', { method: 'GET' }); }\n"
+        "export function dynCall(m: string) { return fetch('/api/orders', { method: m }); }\n"
+        "export function shortCall(method: string) { return fetch('/api/orders', { method }); }\n"
+        "export function bogusCall() { return fetch('/api/orders', { method: 'BOGUS' }); }\n"
+        "export function interpCall(v: string) { return fetch('/api/orders', { method: `${v}` }); "
+        "}\n"
+        "export function noUrlCall() { return fetch(dynamicUrl, { method: 'POST' }); }\n"
+        "export function getUriCall() { return axios.getUri({ url: '/api/orders', method: 'POST' "
+        "}); }\n"
+        "export function routeCall() { return fastify.route({ url: '/api/orders', method: 'POST' "
+        "}); }\n";
+
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "client.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    static const struct {
+        const char *func;
+        const char *callee;
+        const char *expected;
+    } cases[] = {
+        {"postCall", "fetch", "POST"},        {"putCall", "axios", "PUT"},
+        {"patchCall", "fetch", "PATCH"},      {"delCall", "fetch", "DELETE"},
+        {"optCall", "fetch", "OPTIONS"},      {"headCall", "fetch", "HEAD"},
+        {"getCall", "fetch", "GET"},          {"dynCall", "fetch", NULL},
+        {"shortCall", "fetch", NULL},         {"bogusCall", "fetch", NULL},
+        {"interpCall", "fetch", NULL},        {"noUrlCall", "fetch", NULL},
+        {"getUriCall", "axios.getUri", NULL}, {"routeCall", "fastify.route", NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const CBMCall *c = find_call_in_func(r, cases[i].callee, cases[i].func);
+        ASSERT_NOT_NULL(c);
+        ASSERT(cmp_str_eq(c->http_method, cases[i].expected));
+    }
+
+    cbm_result_compact(r);
+    const CBMCall *compacted_post = find_call_in_func(r, "fetch", "postCall");
+    ASSERT_NOT_NULL(compacted_post);
+    ASSERT_NOT_NULL(compacted_post->http_method);
+    ASSERT_STR_EQ(compacted_post->http_method, "POST");
+    uintptr_t arena_lo = (uintptr_t)r->arena.blocks[0];
+    uintptr_t method_addr = (uintptr_t)compacted_post->http_method;
+    ASSERT(method_addr >= arena_lo);
+    ASSERT(method_addr - arena_lo < r->arena.used);
+
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s/cbm_spill1611_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    cbm_result_spill_t *sp = cbm_result_spill_open(dir, 1, 2);
+    ASSERT_NOT_NULL(sp);
+    ASSERT_TRUE(cbm_result_spill_park(sp, 0, 1, r));
+    r = NULL;
+
+    CBMFileResult *back = cbm_result_spill_load(sp, 1);
+    ASSERT_NOT_NULL(back);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const CBMCall *c = find_call_in_func(back, cases[i].callee, cases[i].func);
+        ASSERT_NOT_NULL(c);
+        ASSERT(cmp_str_eq(c->http_method, cases[i].expected));
+        if (cases[i].expected) {
+            uintptr_t back_lo = (uintptr_t)back->arena.blocks[0];
+            uintptr_t back_addr = (uintptr_t)c->http_method;
+            ASSERT(back_addr >= back_lo);
+            ASSERT(back_addr - back_lo < back->arena.used);
+        }
+    }
+
+    cbm_free_result(back);
     cbm_result_spill_close(sp);
     cbm_rmdir(dir);
     PASS();
@@ -20030,6 +20119,7 @@ SUITE(extraction) {
     RUN_TEST(extract_razor_layout_without_page_has_no_route);
     RUN_TEST(extract_ts_template_string_url_issue1006);
     RUN_TEST(extract_ts_config_object_url_issue2235);
+    RUN_TEST(extract_js_ts_options_http_method_survives_compact_and_spill_issue1611);
     RUN_TEST(extract_go_binary_concat_url_issue1249);
     RUN_TEST(extract_go_binary_concat_url_no_literal_suffix_issue1249);
     RUN_TEST(extract_go_servemux_method_pattern_handler_issue2537);

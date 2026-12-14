@@ -827,6 +827,9 @@ static bool emit_http_async_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
         if (!method && res && res->qualified_name) {
             method = cbm_service_pattern_http_method(res->qualified_name);
         }
+        if (!method) {
+            method = call->http_method;
+        }
     }
     const char *broker =
         (svc == CBM_SVC_ASYNC) ? cbm_service_pattern_broker(res->qualified_name) : NULL;
