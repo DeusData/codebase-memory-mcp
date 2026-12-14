@@ -797,25 +797,6 @@ TEST(handles_jaxrs_java_relative_path) {
     PASS();
 }
 
-/* Negative control: the relative-template acceptance is scoped to JAX-RS
- * @Path. A slash-less string on a Spring mapping annotation is still not read
- * as a route path, so the handler keeps the "/" fallback and no "/api/orders"
- * Route node appears. */
-TEST(handles_spring_java_relative_string_not_route) {
-    static const char *routes[] = {"/", NULL};
-    static const EtFile f[] = {
-        {"OrderController.java",
-         "package com.example;\n\n"
-         "import org.springframework.web.bind.annotation.RequestMapping;\n"
-         "import org.springframework.web.bind.annotation.GetMapping;\n\n"
-         "@RequestMapping(\"api\")\npublic class OrderController {\n"
-         "    @GetMapping(\"orders\")\n"
-         "    public String listOrders() {\n"
-         "        return \"orders\";\n    }\n}\n"}};
-    ASSERT_TRUE(et_routes_exact(f, 1, routes));
-    PASS();
-}
-
 /* JAX-RS (Scala): class-level @Path must be composed with both an empty
  * method path and a non-empty one.  Without the Scala branch in
  * push_method_def, unrelated resources collapse onto the global verb/root
@@ -1269,6 +1250,150 @@ static int et_handles_exact_routes(const EtFile *files, int nfiles, const EtHand
 
 static int et_handles_exact(const EtFile *files, int nfiles, const EtHandles *want, int parallel) {
     return et_handles_exact_routes(files, nfiles, want, parallel, NULL);
+}
+
+/* Issue #734: Spring MVC allows class- and method-level mapping paths without
+ * a leading slash (positional, named value/path, and array forms). Both
+ * sequential and parallel pipelines must emit the composed rooted Route nodes
+ * and canonical QNs rather than dropping the class prefix onto "/{id}". */
+TEST(handles_spring_java_relative_mapping_issue734) {
+    static const EtFile f[] = {
+        {"src/main/java/com/example/CheckController.java",
+         "package com.example;\n\n"
+         "import org.springframework.web.bind.annotation.*;\n\n"
+         "@RestController\n"
+         "@RequestMapping(\"api/check\")\n"
+         "public class CheckController {\n"
+         "    @GetMapping(\"/{id}\")\n"
+         "    public String getCheck(@PathVariable String id) { return id; }\n"
+         "}\n"},
+        {"src/main/java/com/example/ItemController.java",
+         "package com.example;\n\n"
+         "import org.springframework.web.bind.annotation.*;\n\n"
+         "@RestController\n"
+         "@RequestMapping(value = \"api/check\")\n"
+         "public class ItemController {\n"
+         "    @PostMapping(\"items\")\n"
+         "    public String createItem() { return \"created\"; }\n"
+         "}\n"},
+        {"src/main/java/com/example/UserController.java",
+         "package com.example;\n\n"
+         "import org.springframework.web.bind.annotation.*;\n\n"
+         "@RestController\n"
+         "@RequestMapping(path = {\"api/v1/users\"})\n"
+         "public class UserController {\n"
+         "    @GetMapping\n"
+         "    public String listUsers() { return \"[]\"; }\n"
+         "}\n"},
+        {"src/main/java/com/example/RootController.java",
+         "package com.example;\n\n"
+         "import org.springframework.web.bind.annotation.*;\n\n"
+         "@RestController\n"
+         "public class RootController {\n"
+         "    @GetMapping(\"items/{id}\")\n"
+         "    public String getItem(@PathVariable String id) { return id; }\n"
+         "}\n"}};
+    static const EtHandles want[] = {
+        {"CheckController.getCheck", "/api/check/{id}"},
+        {"ItemController.createItem", "/api/check/items"},
+        {"UserController.listUsers", "/api/v1/users"},
+        {"RootController.getItem", "/items/{id}"},
+        {NULL, NULL},
+    };
+    static const char *const qns[] = {
+        "__route__GET__/api/check/{}",
+        "__route__POST__/api/check/items",
+        "__route__GET__/api/v1/users",
+        "__route__GET__/items/{}",
+        NULL,
+    };
+    for (int parallel = 0; parallel <= 1; parallel++) {
+        ASSERT_TRUE(et_handles_exact_routes(f, 4, want, parallel, qns));
+    }
+    PASS();
+}
+
+/* Issue #734: Kotlin Spring controllers with relative paths and named
+ * produces/consumes attributes in both sequential and parallel pipelines. */
+TEST(handles_spring_kotlin_relative_mapping_issue734) {
+    static const EtFile f[] = {
+        {"src/main/kotlin/com/example/StatusController.kt",
+         "package com.example\n\n"
+         "import org.springframework.web.bind.annotation.*\n\n"
+         "@RestController\n"
+         "@RequestMapping(\"api/kotlin\")\n"
+         "class StatusController {\n"
+         "    @GetMapping(\"status\")\n"
+         "    fun status(): String = \"ok\"\n"
+         "}\n"},
+        {"src/main/kotlin/com/example/EventController.kt",
+         "package com.example\n\n"
+         "import org.springframework.web.bind.annotation.*\n\n"
+         "@RestController\n"
+         "@RequestMapping(produces = [\"application/json\"], path = [\"api/v2\"])\n"
+         "class EventController {\n"
+         "    @PostMapping(consumes = [\"application/json\"], value = [\"events\"])\n"
+         "    fun create(): String = \"created\"\n"
+         "}\n"}};
+    static const EtHandles want[] = {
+        {"StatusController.status", "/api/kotlin/status"},
+        {"EventController.create", "/api/v2/events"},
+        {NULL, NULL},
+    };
+    static const char *const qns[] = {
+        "__route__GET__/api/kotlin/status",
+        "__route__POST__/api/v2/events",
+        NULL,
+    };
+    for (int parallel = 0; parallel <= 1; parallel++) {
+        ASSERT_TRUE(et_handles_exact_routes(f, 2, want, parallel, qns));
+    }
+    PASS();
+}
+
+/* Negative control (#734): Spring non-path attributes (produces, consumes,
+ * name, headers, params) and bare verb annotations (@GET) must never turn
+ * relative strings into Route nodes. */
+TEST(handles_spring_java_non_path_attrs_control_issue734) {
+    static const EtFile f[] = {
+        {"src/main/java/com/example/OrderController.java",
+         "package com.example;\n\n"
+         "import org.springframework.web.bind.annotation.*;\n\n"
+         "@RequestMapping(produces = \"application/json\", consumes = \"application/xml\")\n"
+         "public class OrderController {\n"
+         "    @GetMapping(\"/orders\")\n"
+         "    public String listOrders() { return \"orders\"; }\n"
+         "}\n"},
+        {"src/main/java/com/example/AttrController.java",
+         "package com.example;\n\n"
+         "import org.springframework.web.bind.annotation.*;\n\n"
+         "public class AttrController {\n"
+         "    @GetMapping(produces = \"application/json\", value = \"items\")\n"
+         "    public String listItems() { return \"items\"; }\n"
+         "    @GetMapping(name = \"listReports\", headers = \"X-Api=1\", params = \"v=2\", path = "
+         "\"reports\")\n"
+         "    public String listReports() { return \"reports\"; }\n"
+         "    @GetMapping(produces = \"text/plain\")\n"
+         "    public String plainRoot() { return \"ok\"; }\n"
+         "    @GET(\"contacts\")\n"
+         "    public String bareVerb() { return \"contacts\"; }\n"
+         "}\n"}};
+    static const EtHandles want[] = {
+        {"OrderController.listOrders", "/orders"},  {"AttrController.listItems", "/items"},
+        {"AttrController.listReports", "/reports"}, {"AttrController.plainRoot", "/"},
+        {"AttrController.bareVerb", "/"},           {NULL, NULL},
+    };
+    static const char *const qns[] = {
+        "__route__GET__/orders",
+        "__route__GET__/items",
+        "__route__GET__/reports",
+        "__route__GET__/",
+        NULL,
+    };
+    for (int parallel = 0; parallel <= 1; parallel++) {
+        ASSERT_TRUE(et_handles_exact_routes(f, 2, want, parallel, qns));
+    }
+    PASS();
 }
 
 /* Retrofit (#2723): an interface method's @GET("...") declares a request the
@@ -3069,7 +3194,9 @@ SUITE(edge_types_probe) {
     RUN_TEST(handles_spring_kotlin);
     RUN_TEST(handles_jaxrs_java);
     RUN_TEST(handles_jaxrs_java_relative_path);
-    RUN_TEST(handles_spring_java_relative_string_not_route);
+    RUN_TEST(handles_spring_java_relative_mapping_issue734);
+    RUN_TEST(handles_spring_kotlin_relative_mapping_issue734);
+    RUN_TEST(handles_spring_java_non_path_attrs_control_issue734);
     RUN_TEST(handles_jaxrs_scala);
     RUN_TEST(http_calls_retrofit_kotlin_interface_issue2723);
     RUN_TEST(http_calls_retrofit_java_interface_issue2723);
