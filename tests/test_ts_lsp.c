@@ -221,6 +221,57 @@ TEST(tslsp_param_simple) {
     PASS();
 }
 
+/* An imported name is the import: a module-local definition of that name is a member or a
+ * nested function, which a module cannot declare at its top level beside the import. */
+TEST(tslsp_scope_import_beats_same_named_member) {
+    CBMFileResult *r = extract_ts(
+        "import { mergeOptions } from './lib';\n"
+        "function useIt(a: object) { return mergeOptions(a, {}); }\n"
+        "export const api = { mergeOptions: (a: object, b: object) => mergeOptions(a, b) };\n");
+    ASSERT_NOT_NULL(r);
+    if (find_resolved(r, "useIt", "main.mergeOptions") >= 0)
+        (void)require_resolved(r, "useIt", "no-such-callee-shows-the-list");
+    ASSERT_LT(find_resolved(r, "useIt", "main.mergeOptions"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A function declared inside a function is a definition of its own: its calls are
+ * attributed to it, and it still sees the outer scope. */
+TEST(tslsp_scope_nested_function_owns_calls) {
+    CBMFileResult *r =
+        extract_ts("class Opts { parentNode(n: string): string { return n; } }\n"
+                   "function outer(o: Opts) {\n"
+                   "  const arrowInner = (n: string) => { return o.parentNode(n); };\n"
+                   "  function fnInner(n: string) { o.parentNode(n); }\n"
+                   "  return [arrowInner, fnInner];\n"
+                   "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "main.arrowInner", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.fnInner", "Opts.parentNode"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An object literal's method or arrow-valued member is a definition of its own too,
+ * inside a function and at the top level. */
+TEST(tslsp_scope_object_literal_methods_own_calls) {
+    CBMFileResult *r =
+        extract_ts("class Opts { parentNode(n: string): string { return n; } }\n"
+                   "function makeBoundary(o: Opts) {\n"
+                   "  const b = { resolveIt() { o.parentNode('r'); } };\n"
+                   "  const p = { runIt: () => o.parentNode('p') };\n"
+                   "  return [b, p];\n"
+                   "}\n"
+                   "export const Impl = { processIt(o: Opts) { o.parentNode('t'); } };\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "main.resolveIt", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.runIt", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.processIt", "Opts.parentNode"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Return-type inference must not memoize the receiver as unknown. */
 TEST(tslsp_param_receiver_in_unannotated_return) {
     CBMFileResult *r = extract_ts("class Opts { parentNode(n: string): string { return n; } }\n"
@@ -5326,6 +5377,9 @@ SUITE(ts_lsp) {
 
     /* Category 1: param type inference */
     RUN_TEST(tslsp_param_simple);
+    RUN_TEST(tslsp_scope_import_beats_same_named_member);
+    RUN_TEST(tslsp_scope_nested_function_owns_calls);
+    RUN_TEST(tslsp_scope_object_literal_methods_own_calls);
     RUN_TEST(tslsp_param_receiver_in_unannotated_return);
     RUN_TEST(tslsp_param_multi);
     RUN_TEST(tslsp_param_arrow);
