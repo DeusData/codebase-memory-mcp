@@ -14560,6 +14560,7 @@ TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel) {
     PASS();
 }
 
+
 static int vb_assert_me_chain_refuses_name_guess(bool parallel) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_me_XXXXXX");
@@ -14756,6 +14757,78 @@ TEST(pipeline_vb_member_access_never_binds_field_by_name) {
 
 TEST(pipeline_vb_member_access_never_binds_field_by_name_parallel) {
     ASSERT_EQ(vb_assert_member_access_rules(true), 0);
+    PASS();
+}
+
+/* The nearest owner in the Inherits chain wins: a nearer Shadows member
+ * hides every same-named member further up (3E fan-in sinks: hundreds of
+ * MyBase.Add calls bound the alphabetically-first ancestor's Add instead
+ * of the nearest one). The fixture names the FAR ancestor Alpha* and the
+ * NEAR one Zeta*, so an alphabetical or import-distance pick between the
+ * two owned candidates picks the wrong one. */
+static int vb_assert_nearest_owner(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_near_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Colls.vb",
+                    "Public Class AlphaColl\n"
+                    "    Public Const TAG As String = \"a\"\n"
+                    "    Public Shadows Function Add(x As Object) As Object\n"
+                    "        Return x\n"
+                    "    End Function\n"
+                    "End Class\n"
+                    "Public Class ZetaColl\n"
+                    "    Inherits AlphaColl\n"
+                    "    Public Const TAG As String = \"z\"\n"
+                    "    Public Shadows Function Add(x As Object) As Object\n"
+                    "        Return x\n"
+                    "    End Function\n"
+                    "End Class\n"
+                    "Public Class LeafColl\n"
+                    "    Inherits ZetaColl\n"
+                    "    Public Shadows Function Add(x As Object) As Object\n"
+                    "        Return MyBase.Add(x)\n"
+                    "    End Function\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Go()\n"
+                    "        Dim c As New LeafColl()\n"
+                    "        c.Add(Nothing)\n"
+                    "        Dim v = LeafColl.TAG\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* MyBase.Add inside LeafColl.Add binds the NEAREST base Add (ZetaColl),
+     * never the far ancestor's. */
+    ASSERT_EQ(count_calls_with(s, project, ".LeafColl.Add", ".ZetaColl.Add", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".LeafColl.Add", ".AlphaColl.Add", NULL), 0);
+    /* A call on the variable binds the most-derived declaration. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".LeafColl.Add", NULL), 1);
+    /* A member reference through the class binds the nearest Const too. */
+    ASSERT_EQ(count_usages_with(s, project, ".Caller.Go", ".ZetaColl.TAG"), 1);
+    ASSERT_EQ(count_usages_with(s, project, ".Caller.Go", ".AlphaColl.TAG"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_receiver_type_binds_nearest_owner) {
+    ASSERT_EQ(vb_assert_nearest_owner(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_receiver_type_binds_nearest_owner_parallel) {
+    ASSERT_EQ(vb_assert_nearest_owner(true), 0);
     PASS();
 }
 
@@ -42253,6 +42326,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner);
     RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member);
     RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel);
+    RUN_TEST(pipeline_vb_receiver_type_binds_nearest_owner);
+    RUN_TEST(pipeline_vb_receiver_type_binds_nearest_owner_parallel);
     RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel);
     RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess);
     RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess_parallel);

@@ -141,10 +141,14 @@ _Static_assert(CBM_LANG_COUNT <= UINT8_MAX, "CBMLanguage must fit the per-entry 
  * class — its own name leaf plus every base-name leaf reachable through
  * base_classes, unresolved base names included. Built once per registry by
  * cbm_registry_build_vb_base_closures, which runs before the resolve phase
- * turns the registry read-only (parallel workers share it). */
+ * turns the registry read-only (parallel workers share it). Each leaf
+ * carries its Inherits distance from the cached class (own leaf = 0, a
+ * direct base = 1, …): the VB member lookup binds the NEAREST Shadows /
+ * Overrides member up the chain, so resolvers rank candidates by it. */
 enum { VB_BASE_LEAF_CAP = 64, VB_BASE_LEAF_LEN = 128, VB_BASE_WALK_DEPTH = 32 };
 typedef struct {
     char (*leaves)[VB_BASE_LEAF_LEN]; /* heap array, count entries */
+    uint8_t *depths;                  /* Inherits distance per leaf */
     int count;
     bool truncated; /* a cap stopped the walk: users must fail open */
 } vb_base_closure_t;
@@ -1837,6 +1841,7 @@ static void free_vb_base_closure(const char *key, void *value, void *ud) {
     vb_base_closure_t *bc = value;
     if (bc) {
         cbm_free(CBM_MEM_CLASS_OTHER, bc->leaves);
+        cbm_free(CBM_MEM_CLASS_OTHER, bc->depths);
         cbm_free(CBM_MEM_CLASS_OTHER, bc);
     }
     cbm_free(CBM_MEM_CLASS_OTHER, (void *)key);
@@ -5728,6 +5733,7 @@ typedef struct {
     const cbm_registry_t *r;
     const cbm_gbuf_t *gbuf;
     char leaves[VB_BASE_LEAF_CAP][VB_BASE_LEAF_LEN];
+    uint8_t depths[VB_BASE_LEAF_CAP]; /* Inherits distance of each leaf */
     int leaf_count;
     /* A cap stopped the walk: the closure may be partial, so users must
      * fail open (keep the binding) instead of trusting a negative. */
@@ -5736,12 +5742,8 @@ typedef struct {
     int visited_count;
 } vb_owner_closure_t;
 
-static void vb_closure_add_leaf(vb_owner_closure_t *c, const char *leaf) {
+static void vb_closure_add_leaf(vb_owner_closure_t *c, const char *leaf, int depth) {
     if (!leaf || !leaf[0]) {
-        return;
-    }
-    if (c->leaf_count >= VB_BASE_LEAF_CAP) {
-        c->truncated = true;
         return;
     }
     size_t len = strlen(leaf);
@@ -5750,10 +5752,19 @@ static void vb_closure_add_leaf(vb_owner_closure_t *c, const char *leaf) {
     }
     for (int i = 0; i < c->leaf_count; i++) {
         if (strcasecmp(c->leaves[i], leaf) == 0) {
+            /* Diamond ancestry: the shorter path to the leaf wins. */
+            if (depth < c->depths[i]) {
+                c->depths[i] = (uint8_t)depth;
+            }
             return;
         }
     }
+    if (c->leaf_count >= VB_BASE_LEAF_CAP) {
+        c->truncated = true;
+        return;
+    }
     memcpy(c->leaves[c->leaf_count], leaf, len + 1);
+    c->depths[c->leaf_count] = (uint8_t)depth;
     c->leaf_count++;
 }
 
@@ -5773,11 +5784,11 @@ static void vb_closure_walk(vb_owner_closure_t *c, const char *class_qn, int dep
         const vb_base_closure_t *bc = cbm_ht_get(c->r->vb_base_closures, class_qn);
         if (!bc) {
             const char *leaf = strrchr(class_qn, '.');
-            vb_closure_add_leaf(c, leaf ? leaf + SKIP_ONE : class_qn);
+            vb_closure_add_leaf(c, leaf ? leaf + SKIP_ONE : class_qn, 0);
             return;
         }
         for (int i = 0; i < bc->count; i++) {
-            vb_closure_add_leaf(c, bc->leaves[i]);
+            vb_closure_add_leaf(c, bc->leaves[i], bc->depths[i]);
         }
         c->truncated = c->truncated || bc->truncated;
         return;
@@ -5792,7 +5803,7 @@ static void vb_closure_walk(vb_owner_closure_t *c, const char *class_qn, int dep
     }
     c->visited[c->visited_count++] = class_qn;
     const char *leaf = strrchr(class_qn, '.');
-    vb_closure_add_leaf(c, leaf ? leaf + SKIP_ONE : class_qn);
+    vb_closure_add_leaf(c, leaf ? leaf + SKIP_ONE : class_qn, depth);
     const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(c->gbuf, class_qn);
     if (!node || !node->properties_json) {
         return;
@@ -5811,7 +5822,7 @@ static void vb_closure_walk(vb_owner_closure_t *c, const char *class_qn, int dep
         }
         const char *bleaf = strrchr(name, '.');
         bleaf = bleaf ? bleaf + SKIP_ONE : name;
-        vb_closure_add_leaf(c, bleaf);
+        vb_closure_add_leaf(c, bleaf, depth + 1);
         const qn_array_t *barr = cbm_ht_get(c->r->by_name, bleaf);
         if (barr) {
             for (int b = 0; b < barr->count; b++) {
@@ -5842,13 +5853,10 @@ static bool vb_bc_label_class_like(const char *label) {
                      strcmp(label, "Interface") == 0 || strcmp(label, "Structure") == 0);
 }
 
-static void vb_bc_add(char leaves[VB_BASE_LEAF_CAP][VB_BASE_LEAF_LEN], int *count, const char *leaf,
+static void vb_bc_add(char leaves[VB_BASE_LEAF_CAP][VB_BASE_LEAF_LEN],
+                      uint8_t depths[VB_BASE_LEAF_CAP], int *count, const char *leaf, int depth,
                       bool *truncated) {
     if (!leaf || !leaf[0]) {
-        return;
-    }
-    if (*count >= VB_BASE_LEAF_CAP) {
-        *truncated = true;
         return;
     }
     size_t len = strlen(leaf);
@@ -5857,10 +5865,18 @@ static void vb_bc_add(char leaves[VB_BASE_LEAF_CAP][VB_BASE_LEAF_LEN], int *coun
     }
     for (int i = 0; i < *count; i++) {
         if (strcasecmp(leaves[i], leaf) == 0) {
+            if (depth < depths[i]) {
+                depths[i] = (uint8_t)depth; /* the shorter ancestry path wins */
+            }
             return;
         }
     }
+    if (*count >= VB_BASE_LEAF_CAP) {
+        *truncated = true;
+        return;
+    }
     memcpy(leaves[*count], leaf, len + 1);
+    depths[*count] = (uint8_t)depth;
     (*count)++;
 }
 
@@ -5868,8 +5884,8 @@ static void vb_bc_compute(vb_bc_build_t *b, const char *class_qn, const char **s
 
 /* One def the base leaf names: compute (or reuse) its closure and merge. */
 static void vb_bc_expand(vb_bc_build_t *b, const char *base_qn, const char **stack, int depth,
-                         char leaves[VB_BASE_LEAF_CAP][VB_BASE_LEAF_LEN], int *count,
-                         bool *truncated) {
+                         char leaves[VB_BASE_LEAF_CAP][VB_BASE_LEAF_LEN],
+                         uint8_t depths[VB_BASE_LEAF_CAP], int *count, bool *truncated) {
     for (int i = 0; i < depth; i++) {
         if (strcmp(stack[i], base_qn) == 0) {
             return; /* an Inherits cycle: finite, not truncation */
@@ -5885,7 +5901,7 @@ static void vb_bc_expand(vb_bc_build_t *b, const char *base_qn, const char **sta
         return;
     }
     for (int i = 0; i < sub->count; i++) {
-        vb_bc_add(leaves, count, sub->leaves[i], truncated);
+        vb_bc_add(leaves, depths, count, sub->leaves[i], sub->depths[i] + 1, truncated);
     }
     *truncated = *truncated || sub->truncated;
 }
@@ -5896,13 +5912,16 @@ static void vb_bc_compute(vb_bc_build_t *b, const char *class_qn, const char **s
     }
     char (*leaves)[VB_BASE_LEAF_LEN] =
         cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)VB_BASE_LEAF_CAP * VB_BASE_LEAF_LEN);
-    if (!leaves) {
+    uint8_t *depths = cbm_alloc(CBM_MEM_CLASS_OTHER, VB_BASE_LEAF_CAP);
+    if (!leaves || !depths) {
+        cbm_free(CBM_MEM_CLASS_OTHER, leaves);
+        cbm_free(CBM_MEM_CLASS_OTHER, depths);
         return;
     }
     int count = 0;
     bool truncated = false;
     const char *leaf = strrchr(class_qn, '.');
-    vb_bc_add(leaves, &count, leaf ? leaf + SKIP_ONE : class_qn, &truncated);
+    vb_bc_add(leaves, depths, &count, leaf ? leaf + SKIP_ONE : class_qn, 0, &truncated);
     stack[depth] = class_qn;
     const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(b->gbuf, class_qn);
     yyjson_doc *doc = node && node->properties_json
@@ -5919,7 +5938,7 @@ static void vb_bc_compute(vb_bc_build_t *b, const char *class_qn, const char **s
             }
             const char *bleaf = strrchr(name, '.');
             bleaf = bleaf ? bleaf + SKIP_ONE : name;
-            vb_bc_add(leaves, &count, bleaf, &truncated);
+            vb_bc_add(leaves, depths, &count, bleaf, 1, &truncated);
             const qn_array_t *barr = cbm_ht_get(b->r->by_name, bleaf);
             if (!barr) {
                 continue;
@@ -5928,25 +5947,30 @@ static void vb_bc_compute(vb_bc_build_t *b, const char *class_qn, const char **s
                 if (!vb_bc_label_class_like(cbm_registry_label_of(b->r, barr->items[k]))) {
                     continue;
                 }
-                vb_bc_expand(b, barr->items[k], stack, depth, leaves, &count, &truncated);
+                vb_bc_expand(b, barr->items[k], stack, depth, leaves, depths, &count, &truncated);
             }
         }
         yyjson_doc_free(doc);
     }
     vb_base_closure_t *bc = cbm_alloc(CBM_MEM_CLASS_OTHER, sizeof(*bc));
     if (bc) {
-        bc->leaves =
-            cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)(count > 0 ? count : 1) * VB_BASE_LEAF_LEN);
-        if (bc->leaves) {
+        size_t n = (size_t)(count > 0 ? count : 1);
+        bc->leaves = cbm_alloc(CBM_MEM_CLASS_OTHER, n * VB_BASE_LEAF_LEN);
+        bc->depths = cbm_alloc(CBM_MEM_CLASS_OTHER, n);
+        if (bc->leaves && bc->depths) {
             memcpy(bc->leaves, leaves, (size_t)count * VB_BASE_LEAF_LEN);
+            memcpy(bc->depths, depths, (size_t)count);
             bc->count = count;
             bc->truncated = truncated;
             cbm_ht_set(b->r->vb_base_closures, strdup(class_qn), bc);
         } else {
+            cbm_free(CBM_MEM_CLASS_OTHER, bc->leaves);
+            cbm_free(CBM_MEM_CLASS_OTHER, bc->depths);
             cbm_free(CBM_MEM_CLASS_OTHER, bc);
         }
     }
     cbm_free(CBM_MEM_CLASS_OTHER, leaves);
+    cbm_free(CBM_MEM_CLASS_OTHER, depths);
 }
 
 static void vb_bc_build_bucket(const char *name, void *value, void *ud) {
@@ -6011,7 +6035,7 @@ static int vb_receiver_owner_closure(const cbm_registry_t *r, const cbm_gbuf_t *
     for (size_t i = 0; i < sizeof(self_roots) / sizeof(self_roots[0]); i++) {
         if (vb_receiver_rooted_at(receiver, self_roots[i])) {
             if (caller_class) {
-                vb_closure_add_leaf(c, caller_class);
+                vb_closure_add_leaf(c, caller_class, 0);
                 const qn_array_t *arr = cbm_ht_get(r->by_name, caller_class);
                 if (arr) {
                     for (int k = 0; k < arr->count; k++) {
@@ -6024,7 +6048,7 @@ static int vb_receiver_owner_closure(const cbm_registry_t *r, const cbm_gbuf_t *
     }
     const char *leaf = strrchr(receiver, '.');
     leaf = leaf ? leaf + SKIP_ONE : receiver;
-    vb_closure_add_leaf(c, leaf);
+    vb_closure_add_leaf(c, leaf, 0);
     /* A qualified reference through a derived class: the class named like the
      * receiver inherits the candidate's owner. */
     const qn_array_t *arr = cbm_ht_get(r->by_name, leaf);
@@ -6050,6 +6074,20 @@ static bool vb_closure_owns(const vb_owner_closure_t *c, const char *candidate_q
     return false;
 }
 
+/* The smallest Inherits distance of a closure leaf owning the candidate,
+ * or -1 when no leaf owns it. The VB member lookup binds the NEAREST
+ * Shadows/Overrides member up the chain: among owned candidates only those
+ * at this depth may answer (a nearer same-named member hides the rest). */
+static int vb_closure_owns_depth(const vb_owner_closure_t *c, const char *candidate_qn) {
+    int best = -1;
+    for (int i = 0; i < c->leaf_count; i++) {
+        if (vb_qn_owns_type(candidate_qn, c->leaves[i]) && (best < 0 || c->depths[i] < best)) {
+            best = c->depths[i];
+        }
+    }
+    return best;
+}
+
 /* The declared type's ownership closure for a receiver-typed call: the type
  * leaf plus its Inherits chain from the prebuilt cache, so `Dim d As
  * DerivedHelper` + `d.Run()` reaches a Run declared in BaseHelper. Without
@@ -6061,7 +6099,7 @@ static void vb_declared_type_closure(const cbm_registry_t *r, const char *type_l
     memset(c, 0, sizeof(*c));
     c->r = r;
     c->gbuf = NULL;
-    vb_closure_add_leaf(c, type_leaf);
+    vb_closure_add_leaf(c, type_leaf, 0);
     if (!r->vb_base_closures) {
         return;
     }
@@ -6097,28 +6135,52 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
     char *matches[REG_MAX_CANDIDATES];
     uint8_t match_test[REG_MAX_CANDIDATES];
     uint8_t match_lang[REG_MAX_CANDIDATES];
+    int match_depth[REG_MAX_CANDIDATES];
     const uint8_t *flags = qn_test_flags(arr);
     const uint8_t *langs = qn_lang_flags(arr);
     int n = 0;
+    int min_depth = -1;
     for (int i = 0; i < arr->count && n < REG_MAX_CANDIDATES; i++) {
-        /* The owner is the declared type or anything it inherits from. A
-         * truncated closure fails open, as everywhere else. */
-        if (!closure.truncated && !vb_closure_owns(&closure, arr->items[i])) {
-            continue;
-        }
         /* A call only ever targets a routine: same-named Fields/Variables or
          * the type itself must not displace the member. */
         const char *label = cbm_registry_label_of(r, arr->items[i]);
         if (label && strcmp(label, "Method") != 0 && strcmp(label, "Function") != 0) {
             continue;
         }
+        /* The owner is the NEAREST type in the receiver's Inherits chain
+         * declaring the member: a nearer Shadows/Overrides member hides
+         * every same-named member further up (verified on a 3E-style
+         * collection hierarchy: without the depth filter every MyBase.Add
+         * bound the alphabetically-first ancestor's Add — fan-in sinks of
+         * 1.3k+ phantom edges — instead of the nearest Shadows Add). A
+         * truncated closure fails open, as everywhere else. */
+        int depth = closure.truncated ? 0 : vb_closure_owns_depth(&closure, arr->items[i]);
+        if (depth < 0) {
+            continue;
+        }
         matches[n] = arr->items[i];
         match_test[n] = flags[i];
         match_lang[n] = langs ? langs[i] : (uint8_t)CBM_LANG_COUNT;
+        match_depth[n] = depth;
+        if (min_depth < 0 || depth < min_depth) {
+            min_depth = depth;
+        }
         n++;
     }
     if (n == 0) {
         return empty_result();
+    }
+    if (!closure.truncated) {
+        int w = 0;
+        for (int i = 0; i < n; i++) {
+            if (match_depth[i] == min_depth) {
+                matches[w] = matches[i];
+                match_test[w] = match_test[i];
+                match_lang[w] = match_lang[i];
+                w++;
+            }
+        }
+        n = w;
     }
     const char *best =
         best_by_import_distance(r, (const char **)matches, match_test, langs ? match_lang : NULL, n,
@@ -6174,26 +6236,47 @@ cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, con
     char *matches[REG_MAX_CANDIDATES];
     uint8_t match_test[REG_MAX_CANDIDATES];
     uint8_t match_lang[REG_MAX_CANDIDATES];
+    int match_depth[REG_MAX_CANDIDATES];
     const uint8_t *flags = qn_test_flags(arr);
     const uint8_t *langs = qn_lang_flags(arr);
     int n = 0;
+    int min_depth = -1;
     for (int i = 0; i < arr->count && n < REG_MAX_CANDIDATES; i++) {
         const char *label = cbm_registry_label_of(r, arr->items[i]);
         if (!label || (strcmp(label, "Field") != 0 && strcmp(label, "Variable") != 0)) {
             continue;
         }
-        /* Fail open on a truncated closure: the ownership filter may not
-         * drop the true owner, so fall back to the unfiltered name pick. */
-        if (!closure.truncated && !vb_closure_owns(&closure, arr->items[i])) {
+        /* The nearest owner wins, as for calls (a nearer Shadows member
+         * hides the rest). Fail open on a truncated closure: the ownership
+         * filter may not drop the true owner, so fall back to the
+         * unfiltered name pick. */
+        int depth = closure.truncated ? 0 : vb_closure_owns_depth(&closure, arr->items[i]);
+        if (depth < 0) {
             continue;
         }
         matches[n] = arr->items[i];
         match_test[n] = flags[i];
         match_lang[n] = langs ? langs[i] : (uint8_t)CBM_LANG_COUNT;
+        match_depth[n] = depth;
+        if (min_depth < 0 || depth < min_depth) {
+            min_depth = depth;
+        }
         n++;
     }
     if (n == 0) {
         return empty_result();
+    }
+    if (!closure.truncated) {
+        int w = 0;
+        for (int i = 0; i < n; i++) {
+            if (match_depth[i] == min_depth) {
+                matches[w] = matches[i];
+                match_test[w] = match_test[i];
+                match_lang[w] = match_lang[i];
+                w++;
+            }
+        }
+        n = w;
     }
     const char *best =
         best_by_import_distance(r, (const char **)matches, match_test, langs ? match_lang : NULL, n,
