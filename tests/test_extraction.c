@@ -8389,6 +8389,51 @@ TEST(html_embedded_structure_issue1807) {
     PASS();
 }
 
+/* #2388: the <script> search kept its pending nodes in a 1024-slot stack and
+ * stopped pushing once full, so on a page with more siblings than that the
+ * first scripts were never found. Both ends of the page must contribute; the
+ * text/x-template block beside the early script, which would add a Function
+ * if it were parsed, stays out. */
+TEST(html_embedded_scripts_past_wide_page_issue2388) {
+    enum { SIBLINGS = 1500 };
+    size_t sz = (size_t)SIBLINGS * 16 + 1024;
+    char *src = malloc(sz);
+    ASSERT_NOT_NULL(src);
+    int n = snprintf(src, sz,
+                     "<!DOCTYPE html>\n"
+                     "<script type=\"text/x-template\">function tmpl() { late(); }</script>\n"
+                     "<script>\nfunction early() { late(); }\n</script>\n");
+    ASSERT(n > 0 && (size_t)n < sz);
+    size_t pos = (size_t)n;
+    for (int i = 0; i < SIBLINGS; i++) {
+        n = snprintf(src + pos, sz - pos, "<p>%d</p>\n", i);
+        ASSERT(n > 0 && pos + (size_t)n < sz);
+        pos += (size_t)n;
+    }
+    n = snprintf(src + pos, sz - pos, "<script>\nfunction late() { early(); }\n</script>\n");
+    ASSERT(n > 0 && pos + (size_t)n < sz);
+    CBMFileResult *r = extract(src, CBM_LANG_HTML, "t", "index.html");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), 2);
+    ASSERT_EQ(count_defs_named(r, "Function", "early"), 1);
+    ASSERT_EQ(count_defs_named(r, "Function", "late"), 1);
+    ASSERT_EQ(count_defs_named(r, "Function", "tmpl"), 0);
+    ASSERT_EQ(count_calls_named(r, "early"), 1);
+    ASSERT_EQ(count_calls_named(r, "late"), 1);
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->name, "early") == 0) {
+            ASSERT_EQ(d->start_line, 4);
+        } else if (strcmp(d->name, "late") == 0) {
+            ASSERT_EQ(d->start_line, SIBLINGS + 7);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Astro's frontmatter fence and <script> bodies are TypeScript by default: an
  * interface and typed signatures parse, and both blocks contribute in
  * host-file coordinates. */
@@ -20049,6 +20094,7 @@ SUITE(extraction) {
     RUN_TEST(embedded_structure_inert_blocks_issue1807);
     RUN_TEST(svelte_embedded_structure_both_blocks_issue1807);
     RUN_TEST(html_embedded_structure_issue1807);
+    RUN_TEST(html_embedded_scripts_past_wide_page_issue2388);
     RUN_TEST(astro_embedded_structure_issue1807);
     RUN_TEST(html_imports_basic);
 
