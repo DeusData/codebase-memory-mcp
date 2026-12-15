@@ -1465,6 +1465,11 @@ typedef struct {
     /* Go: what each block's statements bind (extract_calls.c), NULL until a route call asks;
      * allocated in `scratch`. */
     void *go_block_bindings;
+    /* VB.NET: the per-method/per-class declared-type tables every member
+     * call's receiver lookup shares (extract_calls.c), NULL until the first
+     * VB member call asks; allocated in `arena` (the receiver_type strings
+     * outlive `scratch`). */
+    void *vb_scope_types;
     /* Scala: the companion-object answers (helpers.c cbm_scala_is_companion_object),
      * NULL until the first object asks; allocated in `scratch` (or `arena`) and
      * tied to the `source` it was built for, so a copy of this context with
