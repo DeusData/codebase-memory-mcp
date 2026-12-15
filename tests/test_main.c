@@ -130,6 +130,7 @@ static const char *const tf_client_home_overrides[] = {
     "VIBE_HOME",
     "GLAB_CONFIG_DIR",
     "KIMI_CODE_HOME",
+    "MINIMAX_DATA_DIR",
     "CBM_CONTINUE_CONFIG_PATH",
     "CBM_TRAE_CONFIG_PATH",
     "CBM_ROO_CONFIG_PATH",
@@ -2070,6 +2071,25 @@ static int tf_role_userns_secure_probe(int argc, char **argv) {
     return -1;
 }
 
+static int tf_role_macos_seatbelt_secure_probe(int argc, char **argv) {
+#if defined(__APPLE__) && defined(CBM_ENABLE_TEST_SEAMS)
+    if (argc == 4) {
+        int probe_fd = open(argv[2], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (probe_fd >= 0) {
+            (void)close(probe_fd);
+            _exit(3);
+        }
+        if (errno != EPERM) {
+            _exit(3);
+        }
+        _exit(cbm_daemon_ipc_private_directory_secure(argv[3]) ? 0 : 1);
+    }
+#endif
+    (void)argc;
+    (void)argv;
+    return -1;
+}
+
 /* The runner's subprocess roles: a test spawns this binary with argv[1] = the
  * literal, and main hands over to the handler at the entry's phase. A handler
  * returns the process's exit code, or -1 to let main continue.
@@ -2111,6 +2131,7 @@ static const tf_role_t tf_roles[] = {
     TF_ROLE(TF_PHASE_INSTALL, "--version", tf_role_version),
     TF_ROLE(TF_PHASE_INSTALL, "--build-config", tf_role_build_config),
     TF_ROLE(TF_PHASE_SEAMED, "--userns-secure-probe", tf_role_userns_secure_probe),
+    TF_ROLE(TF_PHASE_SEAMED, "--macos-seatbelt-secure-probe", tf_role_macos_seatbelt_secure_probe),
     TF_ROLE(TF_PHASE_SEAMED, "__cbm_mcp_idxfailclosed_probe", tf_maybe_run_mcp_idxfailclosed_probe),
     TF_ROLE(TF_PHASE_SEAMED, "__cbm_runtime_image_holder", tf_role_image_probe),
     TF_ROLE(TF_PHASE_PROBE, "__cbm_runtime_serve", tf_role_image_probe),

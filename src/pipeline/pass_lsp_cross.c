@@ -568,7 +568,7 @@ static const char *pxc_resolve_base_qn(const pxc_base_scope_t *bs, const char *r
     if (bound == CBM_PY_BASE_OWN_CLASS || bound == CBM_PY_BASE_NONE) {
         return own;
     }
-    cbm_resolution_t res = cbm_registry_resolve_lang(bs->reg, raw, module_qn, bs->imp_keys,
+    cbm_resolution_t res = cbm_registry_resolve_base(bs->reg, raw, module_qn, bs->imp_keys,
                                                      bs->imp_vals, bs->imp_count, bs->lang);
     if (!res.qualified_name || !res.qualified_name[0]) {
         return NULL;
@@ -1891,6 +1891,59 @@ static const char *pxc_py_annotation_type_name(CBMArena *arena, const char *text
         bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
                   c == '_' || c == '.';
         if (!ok) {
+            return NULL;
+        }
+    }
+    return cbm_arena_strndup(arena, text, n);
+}
+
+/* TypeScript: the one type a field annotation names, for the base-class
+ * resolver: `RendererOptions<HostNode, HostElement>` -> RendererOptions,
+ * `Foo | null` / `Foo | undefined` -> Foo. Anything else (a union of types,
+ * a function or object type, an array) names no single type: NULL. */
+static const char *pxc_ts_annotation_type_name(CBMArena *arena, const char *text) {
+    if (!text) {
+        return NULL;
+    }
+    while (*text == ' ' || *text == '\n' || *text == '\t') {
+        text++;
+    }
+    size_t n = 0;
+    while ((text[n] >= 'a' && text[n] <= 'z') || (text[n] >= 'A' && text[n] <= 'Z') ||
+           (text[n] >= '0' && text[n] <= '9') || text[n] == '_' || text[n] == '$' ||
+           text[n] == '.') {
+        n++;
+    }
+    if (n == 0 || text[0] == '.' || text[n - 1] == '.') {
+        return NULL;
+    }
+    const char *rest = text + n;
+    if (*rest == '<') { /* skip the balanced type arguments */
+        int depth = 0;
+        for (; *rest; rest++) {
+            if (*rest == '<') {
+                depth++;
+            } else if (*rest == '>' && --depth == 0) {
+                rest++;
+                break;
+            }
+        }
+        if (depth != 0) {
+            return NULL;
+        }
+    }
+    for (;;) {
+        while (*rest == ' ' || *rest == '\n' || *rest == '\t') {
+            rest++;
+        }
+        if (!*rest) {
+            break;
+        }
+        if (strncmp(rest, "| null", 6) == 0) {
+            rest += 6;
+        } else if (strncmp(rest, "| undefined", 11) == 0) {
+            rest += 11;
+        } else {
             return NULL;
         }
     }
@@ -3330,7 +3383,10 @@ struct pxc_engine {
     /* The fold of a file's fields into their owner type's field_defs
      * ("name:type|..."), the text the registrars read (pxc_fold_fields). */
     pxc_field_source_t field_source;
-    const char *field_owner_label; /* the owners' label */
+    const char *field_owner_label;     /* the owners' label */
+    const char *field_owner_label_alt; /* a second owners' label, or NULL */
+    /* PXC_FIELDS_ANNOTATIONS: the one type an annotation names (NULL: Python's) */
+    const char *(*field_type_name)(CBMArena *arena, const char *text);
     /* Only the last owner definition of a QN takes the fields (Python: a
      * class defined twice in one file); else every one of that QN does. */
     bool field_owner_last;
@@ -3460,7 +3516,7 @@ static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_ts_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn, js, jsx,
                                        dts, w->reg, ts_defs, ts_def_count, f->imp_keys, f->imp_vals,
                                        f->imp_count, f->result->cached_tree, w->out);
-    free(ts_filtered);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, ts_filtered);
     return true;
 }
 
@@ -3737,6 +3793,39 @@ static bool pxc_java_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── PHP ── */
 
+/* The shared PHP registry is a CBMPHPCrossRegistry (stdlib + all PHP defs +
+ * arena FQN tables for O(1) same-namespace lookup). Its CBMTypeRegistry is at
+ * offset 0 so the engine slot holds it directly. Each file runs with an
+ * overlay containing only its own and explicitly imported defs. */
+static CBMTypeRegistry *pxc_php_build_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
+    CBMPHPCrossRegistry *r = cbm_php_build_cross_registry(arena, defs, def_count);
+    return r ? &r->reg : NULL;
+}
+
+static bool pxc_php_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
+    _Static_assert(offsetof(CBMPHPCrossRegistry, reg) == 0, "engine slot is the registry");
+    CBMLSPDef *php_defs = f->all_defs;
+    int php_def_count = f->all_def_count;
+    CBMLSPDef *php_filtered = NULL;
+    if (f->module_def_index) {
+        int fc = 0;
+        bool filter_succeeded = false;
+        php_filtered = cbm_pxc_filter_defs_for_file(
+            f->module_def_index, f->all_defs, f->lang, f->result->namespace_name, f->module_qn,
+            f->imp_vals, f->imp_count, &fc, &filter_succeeded);
+        if (filter_succeeded) {
+            php_defs = php_filtered;
+            php_def_count = fc;
+        }
+    }
+    cbm_run_php_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn, w->reg,
+                                        (const CBMPHPCrossRegistry *)w->shared, php_defs,
+                                        php_def_count, f->imp_keys, f->imp_vals, f->imp_count,
+                                        f->result->cached_tree, w->out, f->php_bindings);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, php_filtered);
+    return true;
+}
+
 static bool pxc_php_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     cbm_run_php_lsp_cross_with_bindings(w->scratch, f->source, f->source_len, f->module_qn, w->defs,
                                         w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
@@ -3851,7 +3940,13 @@ static const pxc_engine_t pxc_engines[] = {
      .lang_count = 3,
      .build_registry = cbm_ts_build_cross_registry,
      .run_with_registry = pxc_ts_run_registry,
-     .run_one = pxc_ts_run_defs},
+     .run_one = pxc_ts_run_defs,
+     .field_source = PXC_FIELDS_ANNOTATIONS,
+     .field_owner_label = "Class",
+     .field_owner_label_alt = "Interface",
+     .field_type_name = pxc_ts_annotation_type_name,
+     .field_langs = {CBM_LANG_TYPESCRIPT, CBM_LANG_TSX},
+     .field_lang_count = 2},
     /* The JVM def universe, Kotlin defs included. Its imports name members of
      * packages that span directories, and its IMPORTS edges name a file of
      * the package: the step's import map comes from the import rows. */
@@ -3876,7 +3971,12 @@ static const pxc_engine_t pxc_engines[] = {
      .run_with_registry = pxc_ruby_run_registry,
      .run_one = pxc_ruby_run_defs,
      .unfiltered_defs = true},
-    {.name = "php", .langs = {CBM_LANG_PHP}, .lang_count = 1, .run_one = pxc_php_run_defs},
+    {.name = "php",
+     .langs = {CBM_LANG_PHP},
+     .lang_count = 1,
+     .build_registry = pxc_php_build_registry,
+     .run_with_registry = pxc_php_run_registry,
+     .run_one = pxc_php_run_defs},
     {.name = "kotlin", .langs = {CBM_LANG_KOTLIN}, .lang_count = 1, .run_one = pxc_kotlin_run_defs},
     {.name = "rust",
      .langs = {CBM_LANG_RUST},
@@ -3980,6 +4080,12 @@ typedef struct {
     int next;         /* 1-based index of the owner's next field; 0 = its last */
 } pxc_field_item_t;
 
+/* Whether a definition of this label owns fields in the engine's fold. */
+static bool pxc_field_owner(const pxc_engine_t *e, const char *label) {
+    return label && ((e->field_owner_label && strcmp(label, e->field_owner_label) == 0) ||
+                     (e->field_owner_label_alt && strcmp(label, e->field_owner_label_alt) == 0));
+}
+
 static bool pxc_engine_folds(const pxc_engine_t *e, CBMLanguage lang) {
     if (!e || e->field_source == PXC_FIELDS_NONE || !e->field_owner_label) {
         return false;
@@ -4014,7 +4120,8 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
         if (!ft->class_qn || !cbm_ht_get(owners, ft->class_qn)) {
             continue;
         }
-        const char *name = pxc_py_annotation_type_name(arena, ft->type_text);
+        const char *name = e->field_type_name ? e->field_type_name(arena, ft->type_text)
+                                              : pxc_py_annotation_type_name(arena, ft->type_text);
         const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
         if (qn && ft->field_name && ft->field_name[0]) {
             items[n++] = (pxc_field_item_t){ft->class_qn, ft->field_name, qn, 0};
@@ -4051,8 +4158,7 @@ static void pxc_fold_fields(CBMArena *arena, const CBMFileResult *fr, CBMLSPDef 
         return;
     }
     for (int si = start; si < end; si++) {
-        if (defs[si].label && defs[si].qualified_name &&
-            strcmp(defs[si].label, e->field_owner_label) == 0) {
+        if (defs[si].label && defs[si].qualified_name && pxc_field_owner(e, defs[si].label)) {
             cbm_ht_set(owners, defs[si].qualified_name, (void *)(intptr_t)(si + 1));
         }
     }
@@ -4064,7 +4170,7 @@ static void pxc_fold_fields(CBMArena *arena, const CBMFileResult *fr, CBMLSPDef 
     }
     for (int si = start; si < end; si++) {
         CBMLSPDef *dst = &defs[si];
-        if (!dst->label || !dst->qualified_name || strcmp(dst->label, e->field_owner_label) != 0 ||
+        if (!dst->label || !dst->qualified_name || !pxc_field_owner(e, dst->label) ||
             (e->field_owner_last &&
              (int)(intptr_t)cbm_ht_get(owners, dst->qualified_name) != si + 1)) {
             continue;
@@ -4325,7 +4431,7 @@ void cbm_pxc_dispatch_file_with_php_bindings(
     } else {
         pxc_walk_defs(e, &f, file_defs, file_def_count);
     }
-    free(filtered);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, filtered);
 }
 
 /* Parse the project's root Cargo.toml (if present) into `out_m`, using
@@ -5154,7 +5260,8 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
         return NULL;
     }
 
-    CBMLSPDef *out = (CBMLSPDef *)malloc((size_t)total * sizeof(CBMLSPDef));
+    CBMLSPDef *out =
+        (CBMLSPDef *)cbm_alloc(CBM_MEM_CLASS_EXTRACT, (size_t)total * sizeof(CBMLSPDef));
     if (!out) {
         goto failed;
     }

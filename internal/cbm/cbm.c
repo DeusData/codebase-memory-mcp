@@ -513,6 +513,7 @@ typedef struct {
     uint32_t length;
     /* #2078: serve one "\n" at offset `length` -- see cbm_parse_source. */
     bool virtual_newline;
+    bool has_nul;
 } CBMStringInput;
 
 static const char *cbm_string_read(void *payload, uint32_t byte, TSPoint point,
@@ -527,8 +528,20 @@ static const char *cbm_string_read(void *payload, uint32_t byte, TSPoint point,
         *bytes_read = 0;
         return "";
     }
-    *bytes_read = self->length - byte;
-    return self->string + byte;
+    const char *chunk = self->string + byte;
+    uint32_t remaining = self->length - byte;
+    if (self->has_nul) {
+        if (*chunk == '\0') {
+            *bytes_read = 1;
+            return "\x01";
+        }
+        const char *nul = memchr(chunk, '\0', remaining);
+        if (nul) {
+            remaining = (uint32_t)(nul - chunk);
+        }
+    }
+    *bytes_read = remaining;
+    return chunk;
 }
 
 /* Where the parser stands after reading all `len` real bytes. */
@@ -567,7 +580,8 @@ static TSPoint cbm_source_end_point(const char *source, uint32_t len) {
  * A file that is empty or already ends in "\n" is parsed exactly as before. */
 TSTree *cbm_parse_source(TSParser *parser, const char *source, uint32_t source_len,
                          TSParseOptions opts) {
-    CBMStringInput input = {source, source_len, source_len > 0 && source[source_len - 1] != '\n'};
+    CBMStringInput input = {source, source_len, source_len > 0 && source[source_len - 1] != '\n',
+                            source_len > 0 && memchr(source, '\0', source_len) != NULL};
     TSInput ts_input = {&input, cbm_string_read, TSInputEncodingUTF8, NULL};
     TSTree *tree = ts_parser_parse_with_options(parser, NULL, ts_input, opts);
     if (tree && input.virtual_newline) {
@@ -3444,6 +3458,70 @@ static uint64_t swift_error_lines(TSTree *tree, const char *source, int source_l
     return lines;
 }
 
+/* The lines a tree reads as errors, as the parse-coverage report counts them:
+ * a root that is itself ERROR is the whole file. */
+static uint64_t groovy_error_lines(TSTree *tree, const char *source, int source_len) {
+    TSNode root = ts_tree_root_node(tree);
+    if (strcmp(ts_node_type(root), "ERROR") == 0) {
+        return cbm_source_line_count(source, source_len);
+    }
+    return swift_error_lines(tree, source, source_len);
+}
+
+/* Groovy: tree-sitter-groovy reads a doc comment (one opened by a slash and
+ * two stars) as a groovy_doc node, which its grammar admits only in some
+ * places. Before a class member it is a syntax error that can cost the class
+ * and every member after it, when the comment text does not end in a period
+ * (`{@inheritDoc}`; nextflow: about a fifth of its methods). As a plain block
+ * comment it parses. The view replaces the second star of each such
+ * opener with a space: same length, so every byte offset and point is the
+ * source's own, and node text, read from the real source, keeps the doc opener
+ * (docstrings stay doc comments). An opener followed at once by a slash is the
+ * empty comment and is left alone. Returns `source` when nothing changes. */
+static const char *groovy_mask_doc_comments(CBMArena *a, const char *source, int source_len) {
+    char *view = NULL;
+    for (int i = 0; i + 2 < source_len; i++) {
+        if (source[i] != '/' || source[i + 1] != '*' || source[i + 2] != '*' ||
+            (i + 3 < source_len && source[i + 3] == '/')) {
+            continue;
+        }
+        if (!view) {
+            view = (char *)cbm_arena_alloc(a, (size_t)source_len + 1);
+            if (!view) {
+                return source;
+            }
+            memcpy(view, source, (size_t)source_len);
+            view[source_len] = '\0';
+        }
+        view[i + 2] = ' ';
+    }
+    return view ? view : source;
+}
+
+/* Keep the doc-comment view's parse only when it reads more of the file. */
+static TSTree *groovy_retry_doc_parse(CBMArena *a, TSParser *parser, TSTree *tree,
+                                      CBMLanguage language, const char *source, int source_len,
+                                      TSParseOptions opts) {
+    if (!tree || language != CBM_LANG_GROOVY || !ts_node_has_error(ts_tree_root_node(tree))) {
+        return tree;
+    }
+    const char *view = groovy_mask_doc_comments(a, source, source_len);
+    if (view == source) {
+        return tree;
+    }
+    ts_parser_reset(parser);
+    TSTree *retry = cbm_parse_source(parser, view, (uint32_t)source_len, opts);
+    if (retry && groovy_error_lines(retry, view, source_len) <
+                     groovy_error_lines(tree, source, source_len)) {
+        ts_tree_delete(tree);
+        return retry;
+    }
+    if (retry) {
+        ts_tree_delete(retry);
+    }
+    return tree;
+}
+
 /* Masking can also make a file read worse: an `#error` line from a dropped
  * branch stays in a type body. Keep the re-parse only when its error regions
  * cover no more lines than the first parse's (#2061). Counting regions instead
@@ -4116,6 +4194,7 @@ static CBMFileResult *extract_file_ex_body(
                       ts_parser_set_included_ranges(parser, sql_kept.items, sql_kept.count);
     TSTree *tree = cbm_parse_source(parser, source, (uint32_t)source_len, opts);
     tree = swift_retry_conditional_parse(a, parser, tree, language, source, source_len, opts);
+    tree = groovy_retry_doc_parse(a, parser, tree, language, source, source_len, opts);
     if (sql_ranged) {
         (void)ts_parser_set_included_ranges(parser, NULL, 0);
     }
@@ -4370,7 +4449,7 @@ static CBMFileResult *extract_file_ex_body(
             TSParser *pp_parser = get_thread_parser(ts_lang, language);
             if (pp_parser) {
                 ts_parser_reset(pp_parser);
-                CBMStringInput pp_input = {expanded, (uint32_t)expanded_len, false};
+                CBMStringInput pp_input = {expanded, (uint32_t)expanded_len, false, false};
                 TSInput pp_ts_input = {
                     &pp_input,
                     cbm_string_read,

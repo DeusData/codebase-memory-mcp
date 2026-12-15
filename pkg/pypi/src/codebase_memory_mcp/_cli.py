@@ -478,7 +478,7 @@ def _version() -> str:
         from importlib.metadata import version
         installed = version("codebase-memory-mcp")
     except Exception:
-        return "0.12.1"
+        return "0.13.0"
     candidate = _PEP440_RELEASE_CANDIDATE.fullmatch(installed)
     if candidate:
         return f"{candidate.group(1)}-rc.{candidate.group(2)}"

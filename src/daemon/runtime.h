@@ -87,6 +87,13 @@ typedef enum {
      * otherwise begins the normal stopping sequence — including for a
      * PERMANENT generation, which this op and process kill alone may end. */
     CBM_DAEMON_RUNTIME_OP_STOP = 11,
+    /* #2683: a HELLO whose build fingerprint was adopted from the cohort, not
+     * computed by hashing the client's own image. Same payload and response
+     * as HELLO; the daemon must prove the peer image itself, so an image it
+     * cannot examine is answered CONNECT_PROOF_REQUIRED instead of being
+     * admitted on the claim. A daemon that predates this op closes the
+     * connection without an answer. */
+    CBM_DAEMON_RUNTIME_OP_HELLO_UNPROVEN = 12,
 } cbm_daemon_runtime_operation_t;
 
 typedef enum {
@@ -206,6 +213,9 @@ typedef enum {
     CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED = 1,
     CBM_DAEMON_RUNTIME_CONNECT_CONFLICT = 2,
     CBM_DAEMON_RUNTIME_CONNECT_REJECTED = 3,
+    /* Answer to OP_HELLO_UNPROVEN when the daemon could not examine the peer
+     * image: retry with a plain HELLO carrying a self-computed fingerprint. */
+    CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED = 4,
 } cbm_daemon_runtime_connect_status_t;
 
 typedef struct {
@@ -389,6 +399,16 @@ cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect(
     const cbm_daemon_ipc_endpoint_t *endpoint, const cbm_daemon_build_identity_t *identity,
     uint32_t timeout_ms, cbm_daemon_runtime_connect_result_t *result_out);
 
+/* As cbm_daemon_runtime_client_connect, but identity->build_fingerprint was
+ * adopted from the active cohort instead of computed from this process's own
+ * image (#2683). Sends OP_HELLO_UNPROVEN: the daemon admits only a peer image
+ * it proves to be its own build (same file, a verified copy, or a full hash),
+ * and answers CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED when it cannot
+ * examine the image at all. */
+cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect_unproven(
+    const cbm_daemon_ipc_endpoint_t *endpoint, const cbm_daemon_build_identity_t *identity,
+    uint32_t timeout_ms, cbm_daemon_runtime_connect_result_t *result_out);
+
 cbm_daemon_client_id_t cbm_daemon_runtime_client_id(const cbm_daemon_runtime_client_t *client);
 uint64_t cbm_daemon_runtime_client_process_id(const cbm_daemon_runtime_client_t *client);
 
@@ -463,6 +483,23 @@ void cbm_daemon_runtime_force_peer_image_mismatch_for_testing(bool force);
  * HELLO path has computed in this process. */
 void cbm_daemon_runtime_force_peer_image_distinct_copy_for_testing(bool force);
 uint64_t cbm_daemon_runtime_peer_image_hashes_for_testing(void);
+/* Fail the post-hash identity re-check of every fingerprinting image
+ * acquisition after its digest was computed (the in-process peer's re-check
+ * otherwise always holds). */
+void cbm_daemon_runtime_fail_image_recheck_after_hash_for_testing(bool fail);
+/* #2683 test seam: shape the answer to HELLO_UNPROVEN only, so the daemon's
+ * own control and readiness HELLOs stay real. UNVERIFIABLE drives the hook's
+ * PROOF_REQUIRED fallback, MISMATCH a rejected image, and SLOW a proof that
+ * outlasts the hook's connect budget. A daemon process takes it from
+ * CBM_TEST_DAEMON_UNPROVEN_PEER_IMAGE (see main.c). */
+typedef enum {
+    CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_OFF = 0,
+    CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_UNVERIFIABLE = 1,
+    CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_MISMATCH = 2,
+    CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_SLOW = 3,
+} cbm_daemon_runtime_unproven_seam_t;
+void cbm_daemon_runtime_force_unproven_peer_image_for_testing(
+    cbm_daemon_runtime_unproven_seam_t mode);
 /* Abandoned-request containment seams (2026-08-29 zombie incident). The
  * timeout override shrinks the join ceiling to test scale; zero restores the
  * production constant. The hook replaces the terminal containment stop with a

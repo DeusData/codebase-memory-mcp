@@ -211,6 +211,11 @@ static const char *find_use(PHPLSPContext *ctx, const char *local_name, int kind
     return NULL;
 }
 
+static const CBMRegisteredType *php_fqn_type(PHPLSPContext *ctx, const char *fq);
+static const CBMRegisteredType *php_fqn_type_ns(PHPLSPContext *ctx, const char *ns,
+                                                const char *name);
+static const CBMRegisteredFunc *php_fqn_func(PHPLSPContext *ctx, const char *ns, const char *name);
+
 /* Resolve a class identifier to a fully-qualified registry key.
  *   - Fully-qualified ("\\Foo\\Bar"):       FOO.BAR — strip leading slash.
  *   - Aliased / single segment matches a use:  the use target.
@@ -266,11 +271,24 @@ const char *php_resolve_class_name(PHPLSPContext *ctx, const char *name) {
      * (defs are keyed by file path + class name), so building from
      * current_namespace_qn here would diverge and miss every same-file
      * lookup. */
-    if (ctx->module_qn && ctx->module_qn[0]) {
-        return cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn,
-                                 php_ns_to_dot(ctx->arena, name));
+    const char *dotted = php_ns_to_dot(ctx->arena, name);
+    const char *same_file_qn =
+        (ctx->module_qn && ctx->module_qn[0])
+            ? cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, dotted)
+            : dotted;
+    if (ctx->registry && cbm_registry_lookup_type(ctx->registry, same_file_qn)) {
+        return same_file_qn;
     }
-    return php_ns_to_dot(ctx->arena, name);
+    /* Same-namespace lookup without a `use` statement (non-global namespaces
+     * only): resolved in O(1) via the shared FQN table rather than copying
+     * every namespace def into every file. */
+    if (ctx->current_namespace_qn && ctx->current_namespace_qn[0]) {
+        const CBMRegisteredType *ns_rt = php_fqn_type_ns(ctx, ctx->current_namespace_qn, dotted);
+        if (ns_rt && ns_rt->qualified_name) {
+            return ns_rt->qualified_name;
+        }
+    }
+    return same_file_qn;
 }
 
 /* True when `qn` is, or lies under, the target of a class `use` the pipeline
@@ -307,6 +325,13 @@ static const CBMRegisteredType *lookup_type_with_project(PHPLSPContext *ctx, con
         return t;
     if (php_external_qn(ctx, qn))
         return NULL;
+
+    /* Namespace-qualified FQN lookup (handles aliased `use` targets, leading
+     * backslash FQNs, and cross-file return types qualified by their declaring
+     * file's namespace). */
+    t = php_fqn_type(ctx, qn);
+    if (t)
+        return t;
 
     if (ctx->module_qn && ctx->module_qn[0]) {
         const char *combo = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, qn);
@@ -366,6 +391,11 @@ static const CBMRegisteredType *lookup_type_with_project(PHPLSPContext *ctx, con
             best_score = score;
             best = cand;
         }
+    }
+    if (!best && ctx->registry) {
+        /* Stdlib types (whose QN equals short_name, e.g. DateTime, PDO) live
+         * in the shared fallback registry when running with an overlay. */
+        best = cbm_registry_lookup_type(ctx->registry, short_name);
     }
     return best;
 }
@@ -481,14 +511,113 @@ static void php_fqn_free(PHPLSPContext *ctx) {
     }
 }
 
-/* The registered type a namespace-qualified name denotes, or NULL. */
-static const CBMRegisteredType *php_fqn_type(PHPLSPContext *ctx, const char *fq) {
-    if (!ctx->type_fqns || !fq) {
+static uint32_t php_fqn_hash(const char *s) {
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        h ^= (uint32_t)*p;
+        h *= 16777619u;
+    }
+    return h;
+}
+
+static bool php_fqn_table_init(CBMArena *arena, int count, const char ***out_keys,
+                               const char ***out_qns, uint32_t *out_mask) {
+    *out_keys = NULL;
+    *out_qns = NULL;
+    *out_mask = 0;
+    if (count <= 0) {
+        return true;
+    }
+    uint32_t slots = 16;
+    while (slots < (uint32_t)count * 2u) {
+        slots <<= 1;
+    }
+    const char **keys = (const char **)cbm_arena_alloc(arena, (size_t)slots * sizeof(*keys));
+    const char **qns = (const char **)cbm_arena_alloc(arena, (size_t)slots * sizeof(*qns));
+    if (!keys || !qns) {
+        return false;
+    }
+    memset(keys, 0, (size_t)slots * sizeof(*keys));
+    memset(qns, 0, (size_t)slots * sizeof(*qns));
+    *out_keys = keys;
+    *out_qns = qns;
+    *out_mask = slots - 1;
+    return true;
+}
+
+static void php_fqn_table_add(const char **keys, const char **qns, uint32_t mask, const char *key,
+                              const char *qn) {
+    if (!keys || !qns || !key || !key[0] || !qn) {
+        return;
+    }
+    uint32_t slot = php_fqn_hash(key) & mask;
+    for (;;) {
+        if (!keys[slot]) {
+            keys[slot] = key;
+            qns[slot] = qn;
+            return;
+        }
+        if (strcmp(keys[slot], key) == 0) {
+            if (qns[slot][0] && strcmp(qns[slot], qn) != 0) {
+                qns[slot] = ""; /* two defs, one PHP FQN: ambiguous */
+            }
+            return;
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+static const char *php_fqn_table_get(const char *const *keys, const char *const *qns, uint32_t mask,
+                                     const char *key) {
+    if (!keys || !qns || !key || !key[0]) {
         return NULL;
     }
-    char *key = php_fqn_key(ctx->arena, NULL, fq);
-    const char *qn = key ? (const char *)cbm_ht_get(ctx->type_fqns, key) : NULL;
+    uint32_t slot = php_fqn_hash(key) & mask;
+    for (;;) {
+        if (!keys[slot]) {
+            return NULL;
+        }
+        if (strcmp(keys[slot], key) == 0) {
+            return qns[slot];
+        }
+        slot = (slot + 1) & mask;
+    }
+}
+
+/* The registered type a namespace-qualified name denotes, or NULL. */
+static const CBMRegisteredType *php_fqn_type_ns(PHPLSPContext *ctx, const char *ns,
+                                                const char *name) {
+    if (!name || !name[0] || (!ctx->type_fqns && !ctx->shared_cross)) {
+        return NULL;
+    }
+    char *key = php_fqn_key(ctx->arena, ns, name);
+    if (!key || !key[0]) {
+        return NULL;
+    }
+    const char *qn = ctx->type_fqns ? (const char *)cbm_ht_get(ctx->type_fqns, key) : NULL;
+    if (!qn && ctx->shared_cross && ctx->shared_cross->type_fqn_keys) {
+        qn = php_fqn_table_get(ctx->shared_cross->type_fqn_keys, ctx->shared_cross->type_fqn_qns,
+                               ctx->shared_cross->type_fqn_mask, key);
+    }
     return qn && qn[0] ? cbm_registry_lookup_type(ctx->registry, qn) : NULL;
+}
+
+static const CBMRegisteredType *php_fqn_type(PHPLSPContext *ctx, const char *fq) {
+    return php_fqn_type_ns(ctx, NULL, fq);
+}
+
+static const CBMRegisteredFunc *php_fqn_func(PHPLSPContext *ctx, const char *ns, const char *name) {
+    if (!name || !name[0] || !ctx->shared_cross || !ctx->shared_cross->func_fqn_keys) {
+        return NULL;
+    }
+    char *key = php_fqn_key(ctx->arena, ns, name);
+    if (!key || !key[0]) {
+        return NULL;
+    }
+    const char *qn =
+        php_fqn_table_get(ctx->shared_cross->func_fqn_keys, ctx->shared_cross->func_fqn_qns,
+                          ctx->shared_cross->func_fqn_mask, key);
+    return qn && qn[0] ? cbm_registry_lookup_func(ctx->registry, qn) : NULL;
 }
 
 static const char *php_settle_trait(PHPLSPContext *ctx, const char *self, const char *spelled,
@@ -1588,6 +1717,9 @@ static const CBMType *eval_function_call_type(PHPLSPContext *ctx, TSNode call_no
         qn = cbm_arena_strdup(ctx->arena, name);
     }
     const CBMRegisteredFunc *f = cbm_registry_lookup_func(ctx->registry, qn);
+    if (!f && qn) {
+        f = php_fqn_func(ctx, NULL, qn);
+    }
     if (!f && ctx->module_qn) {
         f = cbm_registry_lookup_func(ctx->registry,
                                      cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name));
@@ -1606,6 +1738,9 @@ static const CBMType *eval_function_call_type(PHPLSPContext *ctx, TSNode call_no
                 break;
             }
         }
+    }
+    if (!f && ctx->registry) {
+        f = cbm_registry_lookup_func(ctx->registry, name);
     }
     if (!f || !f->signature)
         return cbm_type_unknown();
@@ -2071,6 +2206,9 @@ static void resolve_function_call(PHPLSPContext *ctx, TSNode call, CBMResolvedKi
     const char *target = find_use(ctx, name, CBM_PHP_USE_FUNCTION);
     if (target) {
         const CBMRegisteredFunc *f = cbm_registry_lookup_func(ctx->registry, target);
+        if (!f) {
+            f = php_fqn_func(ctx, NULL, target);
+        }
         if (f) {
             emit_resolved_kind(ctx, f->qualified_name, "php_function_namespaced", 0.95f, kind);
             return;
@@ -2081,6 +2219,9 @@ static void resolve_function_call(PHPLSPContext *ctx, TSNode call, CBMResolvedKi
     if (ctx->current_namespace_qn && ctx->current_namespace_qn[0]) {
         const char *ns_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->current_namespace_qn, name);
         const CBMRegisteredFunc *f = cbm_registry_lookup_func(ctx->registry, ns_qn);
+        if (!f) {
+            f = php_fqn_func(ctx, ctx->current_namespace_qn, name);
+        }
         if (f) {
             emit_resolved_kind(ctx, f->qualified_name, "php_function_namespaced", 0.95f, kind);
             return;
@@ -2116,6 +2257,9 @@ static void resolve_function_call(PHPLSPContext *ctx, TSNode call, CBMResolvedKi
             best_score = score;
             best = cand;
         }
+    }
+    if (!best && ctx->registry) {
+        best = cbm_registry_lookup_func(ctx->registry, name);
     }
     if (best) {
         emit_resolved_kind(ctx, best->qualified_name, "php_function_global_fallback", 0.70f, kind);
@@ -3799,8 +3943,10 @@ static void extract_ctor_assignments(PHPLSPContext *ctx, TSNode ctor_method,
     TSNode body = ts_node_child_by_field_name(ctor_method, "body", 4);
     if (ts_node_is_null(body))
         return;
-    /* Iterative DFS. */
-    TSNode stack[64];
+    /* Iterative DFS; the stack grows, so a long body is never cut short (#2388). */
+    TSNode inline_stack[64];
+    TSNode *stack = inline_stack;
+    int cap = 64;
     int top = 0;
     stack[top++] = body;
     while (top > 0) {
@@ -3834,12 +3980,17 @@ static void extract_ctor_assignments(PHPLSPContext *ctx, TSNode ctor_method,
             }
         }
         uint32_t cnt = ts_node_child_count(n);
-        for (uint32_t i = 0; i < cnt && top < 64; i++) {
+        if (!cbm_walk_stack_reserve((void **)&stack, &cap, top + (int)cnt, sizeof(TSNode),
+                                    inline_stack, "php_ctor_fields")) {
+            break;
+        }
+        for (uint32_t i = 0; i < cnt; i++) {
             TSNode c = ts_node_child(n, i);
             if (!ts_node_is_null(c))
                 stack[top++] = c;
         }
     }
+    cbm_walk_stack_release(stack, inline_stack);
 }
 
 /* Parse a class-level docblock for @property / @method tags and register
@@ -4627,6 +4778,13 @@ void cbm_php_refine_lsp_registry(PHPLSPContext *ctx, CBMTypeRegistry *reg, TSNod
         CBMRegisteredType *rt =
             fields->declared ? (CBMRegisteredType *)cbm_registry_lookup_type(reg, fields->class_qn)
                              : NULL;
+        if (rt && reg->fallback && (rt < reg->types || rt >= reg->types + reg->type_count)) {
+            /* Never mutate a type living in the shared read-only fallback
+             * registry: copy it into the per-file overlay before refining. */
+            CBMRegisteredType copy = *rt;
+            cbm_registry_add_type(reg, copy);
+            rt = &reg->types[reg->type_count - 1];
+        }
         if (rt) {
             php_settle_declared(ctx, rt, fields);
             rt->renames = fields->renames;
@@ -5212,12 +5370,89 @@ void cbm_run_php_lsp_cross(CBMArena *arena, const char *source, int source_len,
                                         NULL);
 }
 
-void cbm_run_php_lsp_cross_with_bindings(CBMArena *arena, const char *source, int source_len,
-                                         const char *module_qn, CBMLSPDef *defs, int def_count,
-                                         const char **import_names, const char **import_qns,
-                                         int import_count, TSTree *cached_tree,
-                                         CBMResolvedCallArray *out,
-                                         const CBMPHPImportBindings *bindings) {
+static bool php_def_is_type_label(const char *label) {
+    return label && (strcmp(label, "Class") == 0 || strcmp(label, "Interface") == 0 ||
+                     strcmp(label, "Trait") == 0 || strcmp(label, "Enum") == 0);
+}
+
+CBMPHPCrossRegistry *cbm_php_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
+    if (!arena) {
+        return NULL;
+    }
+    int php_count = 0;
+    int ns_type_count = 0;
+    int ns_func_count = 0;
+    for (int i = 0; defs && i < def_count; i++) {
+        const CBMLSPDef *d = &defs[i];
+        if (d->lang != CBM_LANG_PHP) {
+            continue;
+        }
+        php_count++;
+        if (d->namespace_name && d->namespace_name[0] && d->short_name && d->short_name[0] &&
+            d->qualified_name) {
+            if (php_def_is_type_label(d->label)) {
+                ns_type_count++;
+            } else if (d->label && strcmp(d->label, "Function") == 0) {
+                ns_func_count++;
+            }
+        }
+    }
+    CBMPHPCrossRegistry *sh = (CBMPHPCrossRegistry *)cbm_arena_alloc(arena, sizeof(*sh));
+    if (!sh) {
+        return NULL;
+    }
+    memset(sh, 0, sizeof(*sh));
+    cbm_registry_init(&sh->reg, arena);
+    cbm_php_stdlib_register(&sh->reg, arena);
+
+    CBMLSPDef *php_defs = NULL;
+    int n = 0;
+    if (php_count > 0) {
+        php_defs = (CBMLSPDef *)cbm_arena_alloc(arena, (size_t)php_count * sizeof(*php_defs));
+        if (!php_defs) {
+            return NULL;
+        }
+        for (int i = 0; i < def_count; i++) {
+            if (defs[i].lang == CBM_LANG_PHP) {
+                php_defs[n++] = defs[i];
+            }
+        }
+        cbm_php_register_lsp_defs(arena, arena, &sh->reg, php_defs, n);
+    }
+    cbm_registry_finalize(&sh->reg);
+
+    if (!php_fqn_table_init(arena, ns_type_count, &sh->type_fqn_keys, &sh->type_fqn_qns,
+                            &sh->type_fqn_mask) ||
+        !php_fqn_table_init(arena, ns_func_count, &sh->func_fqn_keys, &sh->func_fqn_qns,
+                            &sh->func_fqn_mask)) {
+        return NULL;
+    }
+    for (int i = 0; i < n; i++) {
+        const CBMLSPDef *d = &php_defs[i];
+        if (!d->namespace_name || !d->namespace_name[0] || !d->short_name || !d->short_name[0] ||
+            !d->qualified_name) {
+            continue;
+        }
+        if (php_def_is_type_label(d->label)) {
+            char *key = php_fqn_key(arena, d->namespace_name, d->short_name);
+            php_fqn_table_add(sh->type_fqn_keys, sh->type_fqn_qns, sh->type_fqn_mask, key,
+                              d->qualified_name);
+        } else if (d->label && strcmp(d->label, "Function") == 0) {
+            char *key = php_fqn_key(arena, d->namespace_name, d->short_name);
+            php_fqn_table_add(sh->func_fqn_keys, sh->func_fqn_qns, sh->func_fqn_mask, key,
+                              d->qualified_name);
+        }
+    }
+    sh->reg.read_only = true;
+    return sh;
+}
+
+static void php_run_cross_impl(CBMArena *arena, const char *source, int source_len,
+                               const char *module_qn, CBMTypeRegistry *overlay_reg,
+                               const CBMPHPCrossRegistry *shared, CBMLSPDef *defs, int def_count,
+                               const char **import_names, const char **import_qns, int import_count,
+                               TSTree *cached_tree, CBMResolvedCallArray *out,
+                               const CBMPHPImportBindings *bindings) {
     if (!arena || !source || source_len <= 0 || !out)
         return;
     /* The retained source is the file on disk; read it the way the per-file
@@ -5241,29 +5476,31 @@ void cbm_run_php_lsp_cross_with_bindings(CBMArena *arena, const char *source, in
     }
     TSNode root = ts_tree_root_node(tree);
 
-    CBMTypeRegistry reg;
-    cbm_registry_init(&reg, arena);
-    cbm_php_stdlib_register(&reg, arena);
+    CBMTypeRegistry local_reg;
+    CBMTypeRegistry *reg = overlay_reg ? overlay_reg : &local_reg;
+    if (!overlay_reg) {
+        cbm_registry_init(reg, arena);
+        cbm_php_stdlib_register(reg, arena);
+    }
     /* Index allocations go to a per-call scratch arena: reg's arena is the
      * pipeline-lifetime result arena, and per-file bucket allocations there
      * accumulate GBs across a large repo. The scratch dies with this call. */
     CBMArena idx_arena;
     cbm_arena_init(&idx_arena);
-    cbm_php_register_lsp_defs(arena, &idx_arena, &reg, defs, def_count);
+    cbm_php_register_lsp_defs(arena, &idx_arena, reg, defs, def_count);
 
     /* Finalize registry — O(1) lookups. See go_lsp.c "3c. Finalize"
      * comment for the rationale. */
-    cbm_registry_finalize_into(&reg, &idx_arena);
+    cbm_registry_finalize_into(reg, &idx_arena);
 
     PHPLSPContext ctx;
-    php_lsp_init(&ctx, arena, source, source_len, &reg, module_qn, out);
+    php_lsp_init(&ctx, arena, source, source_len, reg, module_qn, out);
+    ctx.shared_cross = shared;
     /* The registry's types by their PHP names (each from the namespace of the
-     * file that declares it), for trait uses. */
+     * file that declares it), for trait uses and local/imported FQN lookups. */
     for (int i = 0; i < def_count; i++) {
         const CBMLSPDef *d = &defs[i];
-        if (d->qualified_name && d->short_name && d->label &&
-            (strcmp(d->label, "Class") == 0 || strcmp(d->label, "Interface") == 0 ||
-             strcmp(d->label, "Trait") == 0 || strcmp(d->label, "Enum") == 0)) {
+        if (d->qualified_name && d->short_name && php_def_is_type_label(d->label)) {
             php_fqn_add(&ctx, d->namespace_name, d->short_name, d->qualified_name);
         }
     }
@@ -5305,14 +5542,14 @@ void cbm_run_php_lsp_cross_with_bindings(CBMArena *arena, const char *source, in
             }
         }
         php_collect_external_uses(&ctx, bindings);
-        cbm_php_refine_lsp_registry(&ctx, &reg, root);
+        cbm_php_refine_lsp_registry(&ctx, reg, root);
         ctx.current_namespace_qn = "";
         /* Reset to caller-supplied uses only — process_file re-adds AST uses. */
         ctx.use_count = supplied_use_count;
         ctx.use_rows = (CBMNameRows){0};
     }
 
-    php_members_begin(&ctx, &reg);
+    php_members_begin(&ctx, reg);
     php_lsp_process_file(&ctx, root);
     php_members_end(&ctx);
     php_fqn_free(&ctx);
@@ -5322,6 +5559,27 @@ void cbm_run_php_lsp_cross_with_bindings(CBMArena *arena, const char *source, in
         ts_tree_delete(tree);
     if (parser)
         ts_parser_delete(parser);
+}
+
+void cbm_run_php_lsp_cross_with_bindings(CBMArena *arena, const char *source, int source_len,
+                                         const char *module_qn, CBMLSPDef *defs, int def_count,
+                                         const char **import_names, const char **import_qns,
+                                         int import_count, TSTree *cached_tree,
+                                         CBMResolvedCallArray *out,
+                                         const CBMPHPImportBindings *bindings) {
+    php_run_cross_impl(arena, source, source_len, module_qn, NULL, NULL, defs, def_count,
+                       import_names, import_qns, import_count, cached_tree, out, bindings);
+}
+
+void cbm_run_php_lsp_cross_with_registry(CBMArena *arena, const char *source, int source_len,
+                                         const char *module_qn, CBMTypeRegistry *overlay_reg,
+                                         const CBMPHPCrossRegistry *shared, CBMLSPDef *defs,
+                                         int def_count, const char **import_names,
+                                         const char **import_qns, int import_count,
+                                         TSTree *cached_tree, CBMResolvedCallArray *out,
+                                         const CBMPHPImportBindings *bindings) {
+    php_run_cross_impl(arena, source, source_len, module_qn, overlay_reg, shared, defs, def_count,
+                       import_names, import_qns, import_count, cached_tree, out, bindings);
 }
 
 void cbm_batch_php_lsp_cross(CBMArena *arena, CBMBatchPHPLSPFile *files, int file_count,
