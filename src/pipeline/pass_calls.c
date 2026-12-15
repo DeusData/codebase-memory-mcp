@@ -1010,9 +1010,8 @@ void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t 
      * occurrence's shape (member-access or bare) and its line. */
     /* member_access: a dotted receiver, or a Me.X() self-call reduced to the
      * bare member name (its empty receiver_type marker). */
-    bool member_access =
-        (call->callee_name && strchr(call->callee_name, '.')) ||
-        (call->receiver_type && call->receiver_type[0] == '\0');
+    bool member_access = (call->callee_name && strchr(call->callee_name, '.')) ||
+                         (call->receiver_type && call->receiver_type[0] == '\0');
     snprintf(props, sizeof(props), "{\"callee\":\"%s\",\"member_access\":%s,\"line\":%d}", esc_ref,
              member_access ? "true" : "false", call->start_line);
     cbm_gbuf_insert_edge(gbuf, source->id, field->id, "USAGE", props);

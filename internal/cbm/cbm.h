@@ -733,10 +733,10 @@ typedef struct {
      * a member-access LHS (`x.Count = 5` → receiver "x"); see
      * CBMUsage.receiver. NULL otherwise. */
     const char *receiver;
-    bool is_write;                 // true = write, false = read
-    bool is_member_access;         // var_name is the field half of a selector/member LHS
-                                   // (`t.err = x` → "err"); the receiver is stripped here,
-                                   // so this is the only record of selector shape (#1962)
+    bool is_write;         // true = write, false = read
+    bool is_member_access; // var_name is the field half of a selector/member LHS
+                           // (`t.err = x` → "err"); the receiver is stripped here,
+                           // so this is the only record of selector shape (#1962)
 } CBMReadWrite;
 
 typedef struct {
