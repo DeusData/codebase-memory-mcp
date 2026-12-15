@@ -3196,17 +3196,17 @@ typedef struct {
 
 static void embedded_collect_content_nodes(TSNode root, const CBMEmbeddedLangSpec *spec,
                                            CBMEmbeddedBlock *out, int *out_count, int max_out) {
-    /* Iterative DFS so deeply-nested script blocks are still found.  Cap the
-     * stack to a sane bound (host grammars do not have million-deep markup
-     * trees) — no need to introduce TSNodeStack here. */
-    enum { EMBED_STACK_CAP = 1024 };
-    TSNode stack[EMBED_STACK_CAP];
-    int top = 0;
-    stack[top++] = root;
-    while (top > 0 && *out_count < max_out) {
-        TSNode node = stack[--top];
-        const char *kind = ts_node_type(node);
-        if (strcmp(kind, spec->script_node_type) == 0) {
+    /* Iterative pre-order cursor walk: no pending-node stack, so a wide page
+     * never drops a block and deep nesting cannot exhaust the C stack
+     * (#2388). Siblings are visited in source order, as before. */
+    if (*out_count >= max_out) {
+        return;
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(root);
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        bool is_script = strcmp(ts_node_type(node), spec->script_node_type) == 0;
+        if (is_script) {
             uint32_t cc = ts_node_child_count(node);
             for (uint32_t k = 0; k < cc; k++) {
                 TSNode c = ts_node_child(node, k);
@@ -3214,17 +3214,22 @@ static void embedded_collect_content_nodes(TSNode root, const CBMEmbeddedLangSpe
                     out[*out_count] = (CBMEmbeddedBlock){.script = node, .content = c};
                     (*out_count)++;
                     if (*out_count >= max_out) {
+                        ts_tree_cursor_delete(&cursor);
                         return;
                     }
                     break; /* one content node per script element */
                 }
             }
-            /* Do not descend into <script>'s children — content already taken. */
+        }
+        /* Do not descend into <script>'s children: content already taken. */
+        if (!is_script && ts_tree_cursor_goto_first_child(&cursor)) {
             continue;
         }
-        uint32_t count = ts_node_child_count(node);
-        for (int i = (int)count - 1; i >= 0 && top < EMBED_STACK_CAP; i--) {
-            stack[top++] = ts_node_child(node, (uint32_t)i);
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                ts_tree_cursor_delete(&cursor);
+                return;
+            }
         }
     }
 }
