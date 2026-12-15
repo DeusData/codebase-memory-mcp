@@ -121,6 +121,20 @@ gate "a selection without the job list is red" 1 "$NEEDS_OK" "$T1" "$WORK/does-n
 gate "windows-guards is not the windows leg" 1 "$NEEDS_OK" '["lint","lint-mem","security-static","windows"]' "$WORK/guards-only"
 gate "pr-smoke matrix name maps to its lane" 0 "$NEEDS_OK" '["lint","lint-mem","security-static","smoke-mac","windows-guards"]' "$WORK/guards-only"
 
+# Sharded diag / msan matrix jobs must map to their lanes and fail if any shard skips.
+{
+    job "security / security-static" success
+    job "lint / lint" success
+    job "test / test-diag (1/2)" success
+    job "test / test-diag (2/2)" success
+    job "test / test-msan (1/2)" success
+    job "test / test-msan (2/2)" success
+} >"$WORK/sharded-san-ok"
+sed 's|"test / test-diag (2/2)","status":"completed","conclusion":"success"|"test / test-diag (2/2)","status":"completed","conclusion":"skipped"|' \
+    "$WORK/sharded-san-ok" >"$WORK/sharded-san-skip"
+gate "sharded diag and msan jobs succeed" 0 "$NEEDS_OK" '["lint","security-static","diag","msan"]' "$WORK/sharded-san-ok"
+gate "a skipped diag shard is red" 1 "$NEEDS_OK" '["lint","security-static","diag","msan"]' "$WORK/sharded-san-skip"
+
 # ── shard-completeness ───────────────────────────────────────────────────
 union() { # description want dir [--lanes value]
     local description="$1" want="$2" dir="$3" got
@@ -165,6 +179,9 @@ union "no manifests and no test leg selected" 0 "$WORK/empty" --lanes '["lint","
 union "no download dir at all and no test leg selected" 0 "$WORK/never-created" --lanes '["lint","lint-mem","security-static"]'
 union "no manifests but a unix leg selected" 1 "$WORK/empty" --lanes '["lint","security-static","unix-x86"]'
 union "no manifests but the windows leg selected" 1 "$WORK/empty" --lanes '["lint","security-static","windows"]'
+union "no manifests but diag selected" 1 "$WORK/empty" --lanes '["lint","security-static","diag"]'
+union "no manifests but lsan-macos selected" 1 "$WORK/empty" --lanes '["lint","security-static","lsan-macos"]'
+union "no manifests but msan selected" 1 "$WORK/empty" --lanes '["lint","security-static","msan"]'
 union "a complete 1/1 leg" 0 "$WORK/whole" --lanes '["lint","security-static","unix-x86"]'
 union "a lost slice is still a gate-quality loss" 1 "$WORK/lost" --lanes '["lint","security-static","unix-x86"]'
 union "a malformed selection is a usage error" 2 "$WORK/empty" --lanes 'lint,unix-x86'
