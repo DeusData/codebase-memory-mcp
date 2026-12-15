@@ -4048,6 +4048,27 @@ TEST(fqn_symbol_prefix_len_matches_fqn_compute) {
     PASS();
 }
 
+/* F# has no type-aware member resolution and every type member is a Method,
+ * so a member call named like a member every .NET value has (`x.ToString()`
+ * on an int) is not bound to a project override by a short-name guess. Other
+ * member names, and resolver-backed strategies, are untouched. */
+TEST(registry_fsharp_dotnet_member_guess_suppressed) {
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "x.ToString", "suffix_match"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "dt.ToString", "unique_name"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "a.Equals", "unique_name"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "h.GetHashCode", "suffix_match"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "conn.Dispose", "suffix_match"));
+    /* Not a standard member: a project method keeps its guess. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "ctx.GetLogger", "unique_name"));
+    /* A bare call has no receiver: not a member call on a value. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "ToString", "unique_name"));
+    /* Only a guess is refused. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "x.ToString", "same_module"));
+    /* Other languages are not asked. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(false, "x.ToString", "suffix_match"));
+    PASS();
+}
+
 SUITE(registry) {
     RUN_TEST(python_symbol_scope_len_preserves_file_identity);
     RUN_TEST(registry_python_package_scope_is_explicit);
@@ -4206,5 +4227,6 @@ SUITE(registry) {
     RUN_TEST(registry_python_function_local_is_exact_only_issue1548);
     RUN_TEST(registry_resolve_lexical_walks_enclosing_defs_issue1548);
     RUN_TEST(registry_python_local_bound_at_own_file_issue1548);
+    RUN_TEST(registry_fsharp_dotnet_member_guess_suppressed);
     RUN_TEST(fqn_symbol_prefix_len_matches_fqn_compute);
 }

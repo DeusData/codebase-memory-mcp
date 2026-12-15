@@ -777,6 +777,47 @@ static TSNode resolve_func_name_c_family(TSNode *node_ptr, CBMLanguage lang, con
 
 // Resolve the name node for a function, handling language-specific quirks.
 // Uses a loop to handle template_declaration unwrapping (avoids recursion).
+TSNode cbm_fsharp_member_name(TSNode member) {
+    TSNode none = {0};
+    TSNode poi;
+    TSNode pd = cbm_find_child_by_kind(member, "method_or_prop_defn");
+    if (!ts_node_is_null(pd)) {
+        poi = ts_node_child_by_field_name(pd, TS_FIELD("name"));
+    } else {
+        poi = cbm_find_child_by_kind(member, "property_or_ident"); /* member val */
+    }
+    if (ts_node_is_null(poi)) {
+        TSNode sig = cbm_find_child_by_kind(member, "member_signature"); /* abstract */
+        return ts_node_is_null(sig) ? none : cbm_find_child_by_kind(sig, "identifier");
+    }
+    TSNode m = ts_node_child_by_field_name(poi, TS_FIELD("method"));
+    if (!ts_node_is_null(m)) {
+        return m;
+    }
+    TSNode id = cbm_find_child_by_kind(poi, "identifier");
+    return ts_node_is_null(id) && ts_node_named_child_count(poi) > 0 ? ts_node_named_child(poi, 0)
+                                                                     : id;
+}
+
+char *cbm_fsharp_member_type_name(CBMArena *a, TSNode member, const char *source) {
+    for (TSNode cur = ts_node_parent(member); !ts_node_is_null(cur); cur = ts_node_parent(cur)) {
+        if (strcmp(ts_node_type(cur), "type_definition") != 0) {
+            continue;
+        }
+        /* The same lookup that names the type node (type_name > type_name field or identifier). */
+        TSNode tn = find_first_descendant_by_kind(cur, "type_name", CBM_DESCENDANT_MAX_DEPTH);
+        if (ts_node_is_null(tn)) {
+            return NULL;
+        }
+        TSNode id = ts_node_child_by_field_name(tn, "type_name", 9);
+        if (ts_node_is_null(id)) {
+            id = cbm_find_child_by_kind(tn, "identifier");
+        }
+        return ts_node_is_null(id) ? NULL : cbm_node_text(a, id, source);
+    }
+    return NULL;
+}
+
 TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang) {
     enum { MAX_TEMPLATE_DEPTH = 2 };
     for (int tmpl_depth = 0; tmpl_depth < MAX_TEMPLATE_DEPTH; tmpl_depth++) {
@@ -11741,9 +11782,71 @@ static void extract_csharp_extension_members(CBMExtractCtx *ctx, TSNode ext_node
     member_iter_done(&it);
 }
 
+/* F#: a type's members sit under one of several definition shapes (class body,
+ * `with ... end` on records and unions, interface implementations), none of which
+ * find_class_body knows, so every member was dropped. Walk the type's subtree for
+ * member_defn nodes; a nested type_definition or a member's own body is not entered. */
+#define FSHARP_MEMBER_STACK 64 /* the stack's first size; it grows */
+
+/* Push onto the member walk's stack, growing it in the arena: a large type
+ * must not lose the members past a fixed depth. */
+static bool fsharp_member_push(CBMArena *a, TSNode **stack, int *top, int *cap, TSNode n) {
+    if (*top == *cap) {
+        int nc = *cap ? *cap * 2 : FSHARP_MEMBER_STACK;
+        TSNode *g = (TSNode *)cbm_arena_alloc(a, (size_t)nc * sizeof(*g));
+        if (!g) {
+            return false;
+        }
+        for (int i = 0; i < *top; i++) {
+            g[i] = (*stack)[i];
+        }
+        *stack = g;
+        *cap = nc;
+    }
+    (*stack)[(*top)++] = n;
+    return true;
+}
+
+static void extract_fsharp_members(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
+                                   const CBMLangSpec *spec) {
+    TSNode *stack = NULL;
+    int top = 0;
+    int cap = 0;
+    uint32_t n = ts_node_named_child_count(class_node);
+    for (uint32_t i = n; i-- > 0;) {
+        if (!fsharp_member_push(ctx->arena, &stack, &top, &cap, ts_node_named_child(class_node, i))) {
+            return;
+        }
+    }
+    while (top > 0) {
+        TSNode cur = stack[--top];
+        const char *k = ts_node_type(cur);
+        if (strcmp(k, "member_defn") == 0) {
+            TSNode nm = cbm_fsharp_member_name(cur);
+            if (!ts_node_is_null(nm)) {
+                push_method_def(ctx, cur, class_node, class_qn, spec, nm);
+            }
+            continue;
+        }
+        if (strcmp(k, "type_definition") == 0 || strcmp(k, "function_or_value_defn") == 0) {
+            continue;
+        }
+        uint32_t c = ts_node_named_child_count(cur);
+        for (uint32_t i = c; i-- > 0;) {
+            if (!fsharp_member_push(ctx->arena, &stack, &top, &cap, ts_node_named_child(cur, i))) {
+                return;
+            }
+        }
+    }
+}
+
 // Extract methods inside a class body
 static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
                                   const CBMLangSpec *spec) {
+    if (ctx->language == CBM_LANG_FSHARP) {
+        extract_fsharp_members(ctx, class_node, class_qn, spec);
+        return;
+    }
     TSNode body = find_class_member_body(class_node, ctx->language);
     if (ts_node_is_null(body)) {
         return;
