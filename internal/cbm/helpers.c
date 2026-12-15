@@ -2265,6 +2265,26 @@ char *cbm_fqn_compute(CBMArena *a, const char *project, const char *rel_path, co
     return buf;
 }
 
+char *cbm_fqn_symbol_scope(CBMArena *a, const char *project, const char *rel_path) {
+    if (!project) {
+        project = "";
+    }
+    if (!rel_path) {
+        rel_path = "";
+    }
+    size_t proj_len = strlen(project);
+    size_t path_len = strlen(rel_path);
+    char *buf = (char *)cbm_arena_alloc(a, proj_len + SKIP_ONE + path_len + SKIP_ONE);
+    if (!buf) {
+        return NULL;
+    }
+    memcpy(buf, project, proj_len);
+    char *out =
+        append_path_segments(buf + proj_len, rel_path, strip_ext_len(rel_path, path_len), true);
+    *out = '\0';
+    return buf;
+}
+
 size_t cbm_fqn_symbol_scope_len(const char *module_qn) {
     if (!module_qn)
         return 0;

@@ -432,6 +432,115 @@ TEST(calls_jsx_component_via_tsconfig_alias_parallel_issue1085) {
     PASS();
 }
 
+/* #3407: JSX rendered FROM a nested views/index.tsx. The caller module keeps
+ * "index" while its symbol QNs drop it, so the caller of an imported component
+ * lost its CALLS edge although the same source in views/Screen.tsx resolved.
+ * Exact edge set (file + name on both ends, Function target for CALLS): the
+ * import-resolved Badge in Badge.tsx, never the same-named views.tsx Badge a
+ * module-local lookup under "proj.views" would pick; the Override(Badge)
+ * parameter shadows the import. */
+typedef struct {
+    const char *src_file;
+    const char *src_name;
+    const char *tgt_file;
+    const char *tgt_name;
+} EtLink;
+
+static int et_links_exact(cbm_store_t *store, const char *project, const char *edge,
+                          const char *tgt_label, const EtLink *want, int nwant) {
+    int found[ET_ROUTE_ASSERT_MAX] = {0};
+    cbm_edge_t *edges = NULL;
+    int n = 0;
+    int ok = store != NULL && nwant <= ET_ROUTE_ASSERT_MAX &&
+             cbm_store_find_edges_by_type(store, project, edge, &edges, &n) == CBM_STORE_OK &&
+             n == nwant;
+    for (int i = 0; store && i < n; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        int have = cbm_store_find_node_by_id(store, edges[i].source_id, &src) == CBM_STORE_OK &&
+                   cbm_store_find_node_by_id(store, edges[i].target_id, &tgt) == CBM_STORE_OK;
+        int matched = 0;
+        for (int w = 0; have && w < nwant; w++) {
+            if (!found[w] && src.file_path && tgt.file_path && src.name && tgt.name &&
+                strcmp(src.file_path, want[w].src_file) == 0 &&
+                strcmp(src.name, want[w].src_name) == 0 &&
+                strcmp(tgt.file_path, want[w].tgt_file) == 0 &&
+                strcmp(tgt.name, want[w].tgt_name) == 0 &&
+                (!tgt_label || (tgt.label && strcmp(tgt.label, tgt_label) == 0))) {
+                found[w] = matched = 1;
+                break;
+            }
+        }
+        if (!matched) {
+            ok = 0;
+            fprintf(
+                stderr, "  [3407-%s] unexpected %s:%s -> %s:%s\n", edge,
+                have && src.file_path ? src.file_path : "<?>", have && src.name ? src.name : "<?>",
+                have && tgt.file_path ? tgt.file_path : "<?>", have && tgt.name ? tgt.name : "<?>");
+        }
+        if (src.name)
+            cbm_node_free_fields(&src);
+        if (tgt.name)
+            cbm_node_free_fields(&tgt);
+    }
+    for (int w = 0; w < nwant; w++) {
+        if (!found[w]) {
+            ok = 0;
+            fprintf(stderr, "  [3407-%s] missing %s:%s -> %s:%s\n", edge, want[w].src_file,
+                    want[w].src_name, want[w].tgt_file, want[w].tgt_name);
+        }
+    }
+    if (edges)
+        cbm_store_free_edges(edges, n);
+    return ok;
+}
+
+static const EtFile et_tsx_index_caller[] = {
+    {"Badge.tsx", "export function Badge() { return <span/>; }\n"},
+    {"views.tsx", "export function Badge() { return <div/>; }\n"},
+    {"views/Other.tsx", "import { Badge } from '../Badge';\n"
+                        "export function Other() { return <Badge />; }\n"},
+    {"views/index.tsx", "import { Badge } from '../Badge';\n"
+                        "export function Main() { return <Badge />; }\n"
+                        "export const Compact = () => <Badge />;\n"
+                        "export function Override(Badge: any) { return <Badge />; }\n"},
+    /* Dotted control: a plain file whose module QN also ends in ".index". */
+    {"views/Panel.index.tsx", "import { Badge } from '../Badge';\n"
+                              "export function Dotted() { return <Badge />; }\n"}};
+
+static const EtLink et_tsx_index_caller_calls[] = {
+    {"views/Other.tsx", "Other", "Badge.tsx", "Badge"},
+    {"views/index.tsx", "Main", "Badge.tsx", "Badge"},
+    {"views/index.tsx", "Compact", "Badge.tsx", "Badge"},
+    {"views/Panel.index.tsx", "Dotted", "Badge.tsx", "Badge"}};
+
+static const EtLink et_tsx_index_caller_imports[] = {
+    {"views/Other.tsx", "Other.tsx", "Badge.tsx", "Badge.tsx"},
+    {"views/index.tsx", "index.tsx", "Badge.tsx", "Badge.tsx"},
+    {"views/Panel.index.tsx", "Panel.index.tsx", "Badge.tsx", "Badge.tsx"}};
+
+static int et_tsx_index_caller_run(int parallel) {
+    const int nf = (int)(sizeof(et_tsx_index_caller) / sizeof(et_tsx_index_caller[0]));
+    EtProj lp;
+    cbm_store_t *store = parallel ? et_index_parallel(&lp, et_tsx_index_caller, nf)
+                                  : et_index_files(&lp, et_tsx_index_caller, nf);
+    int ok = store != NULL &&
+             et_links_exact(store, lp.project, "CALLS", "Function", et_tsx_index_caller_calls, 4) &&
+             et_links_exact(store, lp.project, "IMPORTS", NULL, et_tsx_index_caller_imports, 3);
+    et_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(calls_jsx_from_nested_index_tsx_sequential_issue3407) {
+    ASSERT_TRUE(et_tsx_index_caller_run(0));
+    PASS();
+}
+
+TEST(calls_jsx_from_nested_index_tsx_parallel_issue3407) {
+    ASSERT_TRUE(et_tsx_index_caller_run(1));
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  HANDLES — route→handler across web frameworks
  *
@@ -3049,6 +3158,8 @@ TEST(routes_express_get_survives_xlang_guard_parallel) {
 SUITE(edge_types_probe) {
     /* HANDLES — route→handler across web frameworks */
     RUN_TEST(calls_jsx_component_via_tsconfig_alias_parallel_issue1085);
+    RUN_TEST(calls_jsx_from_nested_index_tsx_sequential_issue3407);
+    RUN_TEST(calls_jsx_from_nested_index_tsx_parallel_issue3407);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
     RUN_TEST(graphql_operation_identity_parser_issue598);
     RUN_TEST(handles_flask_python);

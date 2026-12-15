@@ -3492,6 +3492,16 @@ static bool pxc_cs_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── TypeScript, JavaScript, TSX ── */
 
+/* The prefix the file's function QNs (callers) carry. The module QN keeps an index stem
+ * that symbol QNs drop, so the path decides it; the cbm_pxc_run_one route has none.
+ * Lookups keep f->module_qn. */
+static const char *pxc_ts_symbol_scope(const pxc_file_t *f, CBMArena *arena) {
+    if (!f->ctx || !f->rel_path) {
+        return f->module_qn;
+    }
+    return cbm_fqn_symbol_scope(arena, f->ctx->project_name, f->rel_path);
+}
+
 static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     bool js;
     bool jsx;
@@ -3513,9 +3523,10 @@ static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
             ts_def_count = fc;
         }
     }
-    cbm_run_ts_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn, js, jsx,
-                                       dts, w->reg, ts_defs, ts_def_count, f->imp_keys, f->imp_vals,
-                                       f->imp_count, f->result->cached_tree, w->out);
+    cbm_run_ts_lsp_cross_with_registry_scoped(
+        w->scratch, f->source, f->source_len, f->module_qn, pxc_ts_symbol_scope(f, w->scratch), js,
+        jsx, dts, w->reg, ts_defs, ts_def_count, f->imp_keys, f->imp_vals, f->imp_count,
+        f->result->cached_tree, w->out);
     cbm_free(CBM_MEM_CLASS_EXTRACT, ts_filtered);
     return true;
 }
@@ -3525,9 +3536,10 @@ static bool pxc_ts_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     bool jsx;
     bool dts;
     cbm_pxc_ts_modes(f->lang, f->rel_path, &js, &jsx, &dts);
-    cbm_run_ts_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, js, jsx, dts, w->defs,
-                         w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
-                         f->result->cached_tree, w->out);
+    cbm_run_ts_lsp_cross_scoped(w->scratch, f->source, f->source_len, f->module_qn,
+                                pxc_ts_symbol_scope(f, w->scratch), js, jsx, dts, w->defs,
+                                w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
+                                f->result->cached_tree, w->out);
     return true;
 }
 
