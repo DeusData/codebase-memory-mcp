@@ -2592,6 +2592,74 @@ TEST(server_handle_logs_request_without_params) {
     PASS();
 }
 
+static bool mcp_logged_field_matches(yyjson_val *record, const char *key, yyjson_val *expected) {
+    yyjson_val *logged = yyjson_obj_get(record, key);
+    if (!expected) {
+        return logged == NULL;
+    }
+    char number[CBM_SZ_32];
+    const char *want = yyjson_get_str(expected);
+    if (yyjson_is_int(expected)) {
+        snprintf(number, sizeof(number), "%lld", (long long)yyjson_get_sint(expected));
+        want = number;
+    }
+    return want && yyjson_is_str(logged) && strcmp(yyjson_get_str(logged), want) == 0;
+}
+
+TEST(server_handle_failed_request_logs_its_error) {
+    static const struct {
+        const char *request;
+        const char *outer;
+        const char *inner;
+        const char *message_key;
+    } cases[] = {
+        {"{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":"
+         "\"trace_call_path\",\"arguments\":{\"function_name\":\"NonExistent\","
+         "\"project\":\"nonexistent\"}}}",
+         "result", "structuredContent", "error"},
+        {"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"unknown/method\"}", "error", NULL,
+         "message"},
+    };
+    CBMLogLevel prev_level = cbm_log_get_level();
+    CBMLogFormat prev_format = cbm_log_get_format();
+    cbm_log_set_level(CBM_LOG_DEBUG);
+    cbm_log_set_format(CBM_LOG_FORMAT_JSON);
+    cbm_log_set_sink_ex(mcp_capture_log, CBM_LOG_SINK_REPLACE);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        mcp_log_buf[0] = '\0';
+        char *resp = cbm_mcp_server_handle(srv, cases[i].request);
+        yyjson_doc *resp_doc = resp ? yyjson_read(resp, strlen(resp), 0) : NULL;
+        yyjson_doc *log_doc = yyjson_read(mcp_log_buf, strlen(mcp_log_buf), 0);
+        yyjson_val *outer = yyjson_obj_get(yyjson_doc_get_root(resp_doc), cases[i].outer);
+        yyjson_val *reason = cases[i].inner ? yyjson_obj_get(outer, cases[i].inner) : outer;
+        yyjson_val *message = yyjson_obj_get(reason, cases[i].message_key);
+        yyjson_val *record = yyjson_doc_get_root(log_doc);
+        ASSERT(yyjson_equals_str(yyjson_obj_get(record, "event"), "mcp.request"));
+        ASSERT_NOT_NULL(yyjson_get_str(message));
+        ASSERT(mcp_logged_field_matches(record, "error", message));
+        ASSERT(mcp_logged_field_matches(record, "error_code", yyjson_obj_get(reason, "code")));
+        yyjson_doc_free(log_doc);
+        yyjson_doc_free(resp_doc);
+        free(resp);
+    }
+
+    mcp_log_buf[0] = '\0';
+    char *ok = cbm_mcp_server_handle(srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}");
+    yyjson_doc *ok_log = yyjson_read(mcp_log_buf, strlen(mcp_log_buf), 0);
+    ASSERT(yyjson_equals_str(yyjson_obj_get(yyjson_doc_get_root(ok_log), "event"), "mcp.request"));
+    ASSERT_NULL(yyjson_obj_get(yyjson_doc_get_root(ok_log), "error"));
+    yyjson_doc_free(ok_log);
+    free(ok);
+
+    cbm_mcp_server_free(srv);
+    cbm_log_set_sink(NULL);
+    cbm_log_set_format(prev_format);
+    cbm_log_set_level(prev_level);
+    PASS();
+}
+
 TEST(server_handle_unknown_method) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
 
@@ -30509,6 +30577,7 @@ SUITE(mcp) {
     RUN_TEST(server_handle_logs_request_without_params);
     RUN_TEST(server_handle_unknown_method);
     RUN_TEST(server_handle_discover_probe_logs_info);
+    RUN_TEST(server_handle_failed_request_logs_its_error);
 
     /* Server handle — edge cases */
     RUN_TEST(server_handle_invalid_json);
