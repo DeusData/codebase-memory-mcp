@@ -747,6 +747,39 @@ static inline bool cbm_pipeline_rust_external_target(CBMLanguage lang, const cha
     return !(strncmp(callee_qn, project_name, proj_len) == 0 && callee_qn[proj_len] == '.');
 }
 
+/* Rust: true when the RAW call path is rooted in a standard-library crate
+ * (`std::path::absolute(p)`), so no project function can be its target. This
+ * reads the call text, not the LSP row, on purpose: the LSP emits such a call
+ * as an unresolved row with confidence 0.0, which cbm_pipeline_invocation_row
+ * drops below CBM_LSP_CONFIDENCE_FLOOR, so by the time the textual registry
+ * runs there is no `lsp` row left to inspect and an `lsp && ...` gate can never
+ * fire. Without this the registry bound the call to a same-named project
+ * function (`unique_name`). Boundary: `crate::`, `self::`, `super::` and any
+ * project or workspace-member root are untouched, so the #1085 registry
+ * fallback keeps working for them. Pure; unit-tested. */
+static inline bool cbm_pipeline_rust_external_call_path(CBMLanguage lang, const char *callee_name) {
+    if (lang != CBM_LANG_RUST || !callee_name) {
+        return false;
+    }
+    /* `::std::path::x` is always an external crate in Rust 2018+: skip exactly
+     * one leading separator (`::::x` stays rejected). */
+    if (callee_name[0] == ':' && callee_name[1] == ':') {
+        callee_name += 2;
+    }
+    const char *sep = strstr(callee_name, "::");
+    if (!sep || sep == callee_name) {
+        return false;
+    }
+    size_t len = (size_t)(sep - callee_name);
+    static const char *const std_roots[] = {"std", "core", "alloc", "proc_macro"};
+    for (size_t i = 0; i < sizeof(std_roots) / sizeof(std_roots[0]); i++) {
+        if (strlen(std_roots[i]) == len && strncmp(callee_name, std_roots[i], len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Resolvers may report one graph target both project-relative and already
  * project-prefixed. Raw string inequality is not ambiguity when both spellings
  * resolve to the same materialized node; conversely, if both nodes exist they

@@ -2357,6 +2357,31 @@ TEST(rustlsp_strict_short_name_unique_fallback) {
     PASS();
 }
 
+TEST(rustlsp_short_name_not_bound_for_std_path) {
+    /* `std::path::absolute` shares only its last segment with the local
+     * `fn absolute`; the short-name fallback must not bind it. */
+    CBMFileResult *r = extract_rust("use std::path::Path;\n"
+                                    "fn absolute(path: &Path) -> String { String::new() }\n"
+                                    "fn one_real_caller(path: &Path) -> String {\n"
+                                    "    absolute(path)\n"
+                                    "}\n"
+                                    "fn std_caller(path: &Path) {\n"
+                                    "    let _ = std::path::absolute(path);\n"
+                                    "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "one_real_caller", "absolute"), 0);
+    /* The std caller may resolve to the external `std.path.absolute`, but
+     * never to the local definition (its QN carries the module path). */
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        if (rc->caller_qn && strstr(rc->caller_qn, "std_caller") && rc->callee_qn) {
+            ASSERT(strstr(rc->callee_qn, "main.absolute") == NULL);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(rustlsp_strict_io_read_to_string) {
     CBMFileResult *r = extract_rust(
         "use std::fs;\n"
@@ -6940,6 +6965,39 @@ TEST(rustlsp_partial_cargo_parses_simple) {
     PASS();
 }
 
+TEST(rustlsp_cargo_qn_root_is_external) {
+    CBMArena a;
+    cbm_arena_init(&a);
+    const char *toml = "[package]\n"
+                       "name = \"myproj\"\n"
+                       "\n"
+                       "[dependencies]\n"
+                       "serde = \"1.0\"\n";
+    CBMCargoManifest m;
+    cbm_cargo_parse(&a, toml, (int)strlen(toml), &m);
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, "std.path.absolute"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, "core.fmt.write"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, "alloc.string.String.from"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, "serde.de.Deserialize"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "myproj.helper.absolute"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "stdx.helper.absolute"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "absolute"));
+    /* `::std::path::x` canonicalises to `.std.path.x`; exactly one leading dot is skipped. */
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, ".std.path.absolute"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, ".core.fmt.write"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, ".absolute"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "."));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "..std.x"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, ".myproj.helper.absolute"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "std"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(NULL, "std.x"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(NULL, "serde.x"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, NULL));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, ""));
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
 TEST(rustlsp_partial_cargo_parses_workspace) {
     CBMArena a; cbm_arena_init(&a);
     const char *toml =
@@ -7504,6 +7562,7 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_strict_string_chars_count);
     RUN_TEST(rustlsp_strict_str_split);
     RUN_TEST(rustlsp_strict_short_name_unique_fallback);
+    RUN_TEST(rustlsp_short_name_not_bound_for_std_path);
     RUN_TEST(rustlsp_strict_io_read_to_string);
     RUN_TEST(rustlsp_strict_env_var);
     RUN_TEST(rustlsp_strict_collect_into_vec);
@@ -7989,6 +8048,7 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_partial_gat_lifetime_stripped);
     RUN_TEST(rustlsp_partial_hrtb_stripped);
     RUN_TEST(rustlsp_partial_cargo_parses_simple);
+    RUN_TEST(rustlsp_cargo_qn_root_is_external);
     RUN_TEST(rustlsp_partial_cargo_parses_workspace);
     RUN_TEST(rustlsp_partial_cargo_handles_comments_and_quirks);
     RUN_TEST(rustlsp_partial_chalk_lite_clone_bound);
