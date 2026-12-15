@@ -27193,6 +27193,89 @@ TEST(pipeline_python_local_def_shadows_module_def_parallel_issue1548) {
     return pyn_run_shadowing(52);
 }
 
+/* OCaml: a bare call names the nearest binding outward from the caller's
+ * module. Two modules each define and call their own `g`, a third calls `g`
+ * without defining one, and the file has a top-level `g`; `let g x = g x`
+ * without `rec` names the outer g, not itself. Run serially and with the
+ * parallel pass, which resolve calls on separate paths. */
+static const char mlm_scopes_ml[] = "let g x = x + 1\n"
+                                    "module A = struct\n"
+                                    "  let g x = x * 2\n"
+                                    "  let f x = g x\n"
+                                    "end\n"
+                                    "module B = struct\n"
+                                    "  let g x = g x - 1\n"
+                                    "  let make x = g x\n"
+                                    "end\n"
+                                    "module C = struct\n"
+                                    "  let h x = g x\n"
+                                    "end\n";
+
+static int mlm_assert_scopes(cbm_store_t *s, const char *project) {
+    ASSERT_TRUE(pyn_edge(s, project, "scopes.A.f", "scopes.A.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.A.f", "scopes.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.A.f", "scopes.B.g", "CALLS"));
+    ASSERT_TRUE(pyn_edge(s, project, "scopes.B.make", "scopes.B.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.B.make", "scopes.A.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.B.make", "scopes.g", "CALLS"));
+    ASSERT_TRUE(pyn_edge(s, project, "scopes.C.h", "scopes.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.C.h", "scopes.A.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.C.h", "scopes.B.g", "CALLS"));
+    ASSERT_TRUE(pyn_edge(s, project, "scopes.B.g", "scopes.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.B.g", "scopes.B.g", "CALLS"));
+    return 0;
+}
+
+static int mlm_run_scopes(int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ml_scopes_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "scopes.ml", mlm_scopes_ml);
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.ml", i);
+        snprintf(body, sizeof(body), "let filler%d () = %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    if (fillers > 0) {
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/scopes.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    int verdict = s ? mlm_assert_scopes(s, cbm_pipeline_project_name(p)) : 1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    return verdict;
+}
+
+TEST(pipeline_ocaml_bare_call_binds_enclosing_module) {
+    return mlm_run_scopes(0);
+}
+
+TEST(pipeline_ocaml_bare_call_binds_enclosing_module_parallel) {
+    return mlm_run_scopes(52);
+}
+
 /* ── super() follows the C3 method resolution order ──────────────── */
 
 /* The home-assistant radarr shape: RadarrCalendarEntity(RadarrEntity,
@@ -42275,6 +42358,8 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_java_record_accessors_generated_qn_only_after_incremental);
     RUN_TEST(pipeline_python_local_def_shadows_module_def_issue1548);
     RUN_TEST(pipeline_python_local_def_shadows_module_def_parallel_issue1548);
+    RUN_TEST(pipeline_ocaml_bare_call_binds_enclosing_module);
+    RUN_TEST(pipeline_ocaml_bare_call_binds_enclosing_module_parallel);
     RUN_TEST(pipeline_python_super_follows_c3_mro);
     RUN_TEST(pipeline_python_super_follows_c3_mro_parallel);
     RUN_TEST(pipeline_python_base_reads_binding_at_class_statement);

@@ -6455,6 +6455,45 @@ cbm_resolution_t cbm_registry_resolve_lexical(const cbm_registry_t *r, const cha
     return empty_result();
 }
 
+/* OCaml looks a bare name up in the module that holds the caller, then in
+ * each module around it, and only then at the top of the file: inside
+ * `module B = struct module Inner = struct ... end end`, a bare `g` in
+ * file.B.Inner.create names file.B.Inner.g, else file.B.g, before file.g
+ * (which the same-module step finds) shadowed by them. Walks scope_qn outward
+ * and stops above the file's module; the caller itself is skipped. Empty
+ * unless such a def exists. */
+static cbm_resolution_t resolve_ocaml_enclosing(const cbm_registry_t *r, const char *callee_name,
+                                                const char *scope_qn, const char *module_qn) {
+    char scope[CBM_SZ_512];
+    char candidate[CBM_SZ_512];
+    size_t len = scope_qn ? strlen(scope_qn) : 0;
+    size_t floor = module_qn ? strlen(module_qn) : 0;
+    if (!r || !callee_name || !callee_name[0] || strchr(callee_name, '.') || len == 0 ||
+        len >= sizeof(scope) || floor == 0 || len <= floor ||
+        strncmp(scope_qn, module_qn, floor) != 0 || scope_qn[floor] != '.') {
+        return empty_result();
+    }
+    memcpy(scope, scope_qn, len + SKIP_ONE);
+    /* The caller itself is no module of its own: start at its parent. */
+    char *dot = strrchr(scope, '.');
+    while (dot && (size_t)(dot - scope) > floor) {
+        *dot = '\0';
+        int n = snprintf(candidate, sizeof(candidate), "%s.%s", scope, callee_name);
+        const char *stored_key =
+            n > 0 && (size_t)n < sizeof(candidate) ? cbm_ht_get_key(r->exact, candidate) : NULL;
+        const char *label = stored_key ? cbm_ht_get(r->exact, stored_key) : NULL;
+        /* `let f x = ... f ...` without `rec` names an outer f, not itself
+         * (`let resize t = ... resize t ...` in module Bytes is the file's). */
+        if (stored_key && label && registry_label_is_callable(label) &&
+            strcmp(stored_key, scope_qn) != 0) {
+            return (cbm_resolution_t){stored_key, "lexical_scope", CONF_LEXICAL_SCOPE,
+                                      REG_RESOLVED};
+        }
+        dot = strrchr(scope, '.');
+    }
+    return empty_result();
+}
+
 /* The registry step both call resolvers (pass_calls.c, pass_parallel.c) run
  * once the LSP has not answered: a Python bare name bound in an enclosing def
  * first (the LSP binds those locals itself; this covers the sites it did not
@@ -6471,6 +6510,12 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
             cbm_registry_resolve_lexical(r, callee_name, scope_qn, module_qn);
         if (lexical.qualified_name && lexical.qualified_name[0]) {
             return lexical;
+        }
+    }
+    if (lang == CBM_LANG_OCAML) {
+        cbm_resolution_t enclosing = resolve_ocaml_enclosing(r, callee_name, scope_qn, module_qn);
+        if (enclosing.qualified_name && enclosing.qualified_name[0]) {
+            return enclosing;
         }
     }
     return resolve_call_lang(r, callee_name, module_qn, import_map_keys, import_map_vals,

@@ -4048,6 +4048,48 @@ TEST(fqn_symbol_prefix_len_matches_fqn_compute) {
     PASS();
 }
 
+/* OCaml looks a bare name up in the module holding the caller, then in each
+ * module around it, then at the top of the file. Two modules each define and
+ * call their own `g`, a nested module has one too, and the file has a
+ * top-level `g`; a `let g = ... g ...` without `rec` names the outer g. */
+TEST(registry_resolve_ocaml_enclosing_modules) {
+    cbm_registry_t *r = cbm_registry_new();
+    static const char *const defs[][3] = {
+        {"g", "proj.t.g", "Function"},
+        {"g", "proj.t.A.g", "Function"},
+        {"f", "proj.t.A.f", "Function"},
+        {"g", "proj.t.B.g", "Function"},
+        {"make", "proj.t.B.make", "Function"},
+        {"g", "proj.t.B.Inner.g", "Function"},
+        {"create", "proj.t.B.Inner.create", "Function"},
+        {"h", "proj.t.C.h", "Function"},
+    };
+    for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        cbm_registry_add_lang_in_module(r, defs[i][0], defs[i][1], defs[i][2], CBM_LANG_OCAML,
+                                        strlen("proj.t"), false);
+    }
+    cbm_resolution_t res = cbm_registry_resolve_call_scoped(r, "g", "proj.t", NULL, NULL, 0,
+                                                            CBM_LANG_OCAML, "proj.t.A.f", false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.A.g");
+    res = cbm_registry_resolve_call_scoped(r, "g", "proj.t", NULL, NULL, 0, CBM_LANG_OCAML,
+                                           "proj.t.B.make", false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.B.g");
+    /* The innermost module first. */
+    res = cbm_registry_resolve_call_scoped(r, "g", "proj.t", NULL, NULL, 0, CBM_LANG_OCAML,
+                                           "proj.t.B.Inner.create", false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.B.Inner.g");
+    /* A module without its own g sees the file's. */
+    res = cbm_registry_resolve_call_scoped(r, "g", "proj.t", NULL, NULL, 0, CBM_LANG_OCAML,
+                                           "proj.t.C.h", false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.g");
+    /* `let g x = g x` in A, without rec: the file's g, not itself. */
+    res = cbm_registry_resolve_call_scoped(r, "g", "proj.t", NULL, NULL, 0, CBM_LANG_OCAML,
+                                           "proj.t.A.g", false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.g");
+    cbm_registry_free(r);
+    PASS();
+}
+
 SUITE(registry) {
     RUN_TEST(python_symbol_scope_len_preserves_file_identity);
     RUN_TEST(registry_python_package_scope_is_explicit);
@@ -4206,5 +4248,6 @@ SUITE(registry) {
     RUN_TEST(registry_python_function_local_is_exact_only_issue1548);
     RUN_TEST(registry_resolve_lexical_walks_enclosing_defs_issue1548);
     RUN_TEST(registry_python_local_bound_at_own_file_issue1548);
+    RUN_TEST(registry_resolve_ocaml_enclosing_modules);
     RUN_TEST(fqn_symbol_prefix_len_matches_fqn_compute);
 }
