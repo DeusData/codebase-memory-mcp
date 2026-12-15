@@ -3769,6 +3769,312 @@ TEST(tool_get_code_snippet_clips_whole_file_node) {
     PASS();
 }
 
+static int write_lines_2791(const char *dir, const char *rel, const char *prefix, int count) {
+    char p[CBM_SZ_1K];
+    int n = snprintf(p, sizeof(p), "%s/%s", dir, rel);
+    FILE *fp = (n > 0 && (size_t)n < sizeof(p)) ? fopen(p, "wb") : NULL;
+    if (!fp) {
+        return -1;
+    }
+    for (int i = 1; i <= count; i++) {
+        if (fprintf(fp, "%s_%04d\n", prefix, i) < 0) {
+            fclose(fp);
+            return -1;
+        }
+    }
+    return fclose(fp) == 0 ? 0 : -1;
+}
+
+static int record_hash_2791(cbm_store_t *st, const char *proj, const char *dir, const char *rel,
+                            bool match) {
+    char p[CBM_SZ_1K];
+    int n = snprintf(p, sizeof(p), "%s/%s", dir, rel);
+    cbm_path_info_t info;
+    if (n < 0 || (size_t)n >= sizeof(p) || cbm_path_info_utf8(p, &info) != 0) {
+        return CBM_STORE_ERR;
+    }
+    FILE *fp = fopen(p, "rb");
+    char *buf = fp ? malloc((size_t)info.size + 1U) : NULL;
+    if (!fp || !buf) {
+        if (fp) {
+            fclose(fp);
+        }
+        free(buf);
+        return CBM_STORE_ERR;
+    }
+    size_t len = fread(buf, 1, (size_t)info.size, fp);
+    fclose(fp);
+    char sha[CBM_SHA256_HEX_LEN + 1];
+    cbm_sha256_hex(match ? buf : "drift", match ? len : 5U, sha);
+    free(buf);
+    return cbm_store_upsert_file_hash(st, proj, rel, sha, info.mtime_ns, info.size);
+}
+
+static int add_node_2791(cbm_store_t *st, const char *proj, const char *label, const char *qn,
+                         const char *file, int start, int end) {
+    cbm_node_t node = {.project = proj,
+                       .label = label,
+                       .name = file,
+                       .qualified_name = qn,
+                       .file_path = file,
+                       .start_line = start,
+                       .end_line = end};
+    return cbm_store_upsert_node(st, &node) > 0 ? 0 : -1;
+}
+
+static char *snippet_json_2791(cbm_mcp_server_t *srv, const char *proj, const char *qn,
+                               const char *extra, yyjson_doc **doc) {
+    char args[CBM_SZ_1K];
+    int n = snprintf(args, sizeof(args),
+                     "{\"project\":\"%s\",\"qualified_name\":\"%s\",\"format\":\"json\"%s}", proj,
+                     qn, extra ? extra : "");
+    *doc = NULL;
+    if (n < 0 || (size_t)n >= sizeof(args)) {
+        return NULL;
+    }
+    char *raw = cbm_mcp_handle_tool(srv, "get_code_snippet", args);
+    char *inner = raw ? extract_text_content(raw) : NULL;
+    free(raw);
+    if (inner) {
+        *doc = yyjson_read(inner, strlen(inner), 0);
+    }
+    return inner;
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+static void rewrite_file_2791(void *ctx, const char *rel) {
+    (void)rel;
+    FILE *fp = fopen((const char *)ctx, "wb");
+    if (fp) {
+        fputs("INTRUDER_1\nINTRUDER_2\n", fp);
+        fclose(fp);
+    }
+}
+#endif
+
+/* #2791: File nodes have start_line=0, end_line=0. Measure real in-root file
+ * length for File snippets, pagination, outline, drift, and containment. */
+TEST(tool_get_code_snippet_file_node_uses_actual_line_count_issue2791) {
+    char tmp[CBM_SZ_512], dir[CBM_SZ_512], sub[CBM_SZ_512], p[CBM_SZ_1K];
+    ASSERT_TRUE(snprintf(tmp, sizeof(tmp), "%s/cbm_2791_XXXXXX", cbm_tmpdir()) < (int)sizeof(tmp));
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    ASSERT_TRUE(snprintf(dir, sizeof(dir), "%s/project", tmp) < (int)sizeof(dir) &&
+                cbm_mkdir(dir) == 0);
+    ASSERT_TRUE(snprintf(sub, sizeof(sub), "%s/LogoTitleView", dir) < (int)sizeof(sub) &&
+                cbm_mkdir(sub) == 0);
+
+    ASSERT_EQ(write_lines_2791(dir, "LogoTitleView/index.css", ".css", 19), 0);
+    ASSERT_EQ(write_lines_2791(dir, "LogoTitleView/index.tsx", "tsx_line", 215), 0);
+    ASSERT_EQ(write_lines_2791(dir, "large.tsx", "big_line", 650), 0);
+    ASSERT_EQ(write_lines_2791(dir, "drifted.ts", "DRIFT_LINE", 220), 0);
+    ASSERT_EQ(write_lines_2791(dir, "raced.ts", "VERIFIED_LINE", 215), 0);
+    ASSERT_EQ(write_lines_2791(tmp, "secret.txt", "OUTSIDE_SECRET", 120), 0);
+    ASSERT_TRUE(snprintf(p, sizeof(p), "%s/empty.ts", dir) < (int)sizeof(p));
+    ASSERT_EQ(th_write_file(p, ""), 0);
+    ASSERT_TRUE(snprintf(p, sizeof(p), "%s/no_nl.ts", dir) < (int)sizeof(p));
+    ASSERT_EQ(th_write_file(p, "const a = 1;\nconst b = 2;\nconst c = 3;"), 0);
+#ifndef _WIN32
+    char esc[CBM_SZ_1K], out[CBM_SZ_1K];
+    ASSERT_TRUE(snprintf(out, sizeof(out), "%s/secret.txt", tmp) < (int)sizeof(out));
+    ASSERT_TRUE(snprintf(esc, sizeof(esc), "%s/escape.ts", dir) < (int)sizeof(esc));
+    ASSERT_EQ(symlink(out, esc), 0);
+#endif
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "p2791";
+    const char *full = ",\"source_mode\":\"full\"";
+    cbm_mcp_server_set_project(srv, proj);
+    ASSERT_EQ(cbm_store_upsert_project(st, proj, dir), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(st, proj, dir, "LogoTitleView/index.css", true), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(st, proj, dir, "LogoTitleView/index.tsx", true), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(st, proj, dir, "large.tsx", true), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(st, proj, dir, "empty.ts", true), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(st, proj, dir, "drifted.ts", false), CBM_STORE_OK);
+    ASSERT_EQ(record_hash_2791(st, proj, dir, "raced.ts", true), CBM_STORE_OK);
+
+    static const struct {
+        const char *label, *qn, *file;
+        int start, end;
+    } fixtures[] = {
+        {"File", "p2791.css.__file__", "LogoTitleView/index.css", 0, 0},
+        {"Module", "p2791.LogoTitleView.index", "LogoTitleView/index.css", 1, 19},
+        {"File", "p2791.LogoTitleView.index.tsx.__file__", "LogoTitleView/index.tsx", 0, 0},
+        {"Function", "p2791.LogoTitleView.index.tailFn", "LogoTitleView/index.tsx", 200, 202},
+        {"File", "p2791.large.tsx.__file__", "large.tsx", 0, 0},
+        {"File", "p2791.empty.ts.__file__", "empty.ts", 0, 0},
+        {"File", "p2791.no_nl.ts.__file__", "no_nl.ts", 0, 0},
+        {"File", "p2791.drifted.ts.__file__", "drifted.ts", 0, 0},
+        {"File", "p2791.raced.ts.__file__", "raced.ts", 0, 0},
+        {"File", "p2791.secret.__file__", "../secret.txt", 0, 0},
+        {"File", "p2791.escape.__file__", "escape.ts", 0, 0},
+    };
+    for (size_t i = 0; i < sizeof(fixtures) / sizeof(fixtures[0]); i++) {
+        ASSERT_EQ(add_node_2791(st, proj, fixtures[i].label, fixtures[i].qn, fixtures[i].file,
+                                fixtures[i].start, fixtures[i].end),
+                  0);
+    }
+
+    yyjson_doc *doc = NULL;
+    /* 1. 19-line File: truthful end_line=19, no truncation flags. */
+    char *s = snippet_json_2791(srv, proj, "p2791.css.__file__", full, &doc);
+    yyjson_val *r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "start_line")), 1);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 19);
+    ASSERT_NULL(yyjson_obj_get(r, "source_truncated"));
+    ASSERT_NULL(yyjson_obj_get(r, "next_start_line"));
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(r, "content_verified")));
+    ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), ".css_0019"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    /* 2. 215-line TSX File (with CSS Module decoy): full 1..215 & auto outline hits tailFn. */
+    s = snippet_json_2791(srv, proj, "p2791.LogoTitleView.index.tsx.__file__", full, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 215);
+    ASSERT_NULL(yyjson_obj_get(r, "source_truncated"));
+    ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "tsx_line_0215"));
+    ASSERT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), ".css_"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    s = snippet_json_2791(srv, proj, "p2791.LogoTitleView.index.tsx.__file__", NULL, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(r, "source_mode")), "outline");
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 215);
+    ASSERT_NOT_NULL(strstr(s, "p2791.LogoTitleView.index.tailFn"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    /* 3. 650-line File: page 1 (1..500 + continuation) & page 2 (501..650, no clamp). */
+    s = snippet_json_2791(srv, proj, "p2791.large.tsx.__file__", full, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 500);
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(r, "source_truncated")));
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(r, "source_clipped")));
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "next_start_line")), 501);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "original_end_line")), 650);
+    ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "big_line_0500"));
+    ASSERT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "big_line_0501"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    s = snippet_json_2791(srv, proj, "p2791.large.tsx.__file__",
+                          ",\"source_mode\":\"full\",\"start_line\":501,\"max_lines\":500", &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "start_line")), 501);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 650);
+    ASSERT_NULL(yyjson_obj_get(r, "source_truncated"));
+    ASSERT_NULL(yyjson_obj_get(r, "next_start_line"));
+    ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "big_line_0650"));
+    ASSERT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "big_line_0001"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    /* 4. Empty File, untracked no-newline File, and Module/Function controls. */
+    s = snippet_json_2791(srv, proj, "p2791.empty.ts.__file__", full, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 1);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(r, "source")), "(source not available)");
+    yyjson_doc_free(doc);
+    free(s);
+
+    s = snippet_json_2791(srv, proj, "p2791.no_nl.ts.__file__", full, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 3);
+    ASSERT_FALSE(yyjson_get_bool(yyjson_obj_get(r, "content_verified")));
+    ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "const c = 3;"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    s = snippet_json_2791(srv, proj, "p2791.LogoTitleView.index", full, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(r, "label")), "Module");
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 19);
+    yyjson_doc_free(doc);
+    free(s);
+
+    s = snippet_json_2791(srv, proj, "p2791.LogoTitleView.index.tailFn", NULL, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "start_line")), 200);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 202);
+    yyjson_doc_free(doc);
+    free(s);
+
+    /* 5. Security & #2585: drift, outside-root traversal/symlink, and capture race. */
+    s = snippet_json_2791(srv, proj, "p2791.drifted.ts.__file__", full, &doc);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(r, "source_drift")));
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(r, "content_verified")));
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(r, "source")), "(source not available)");
+    ASSERT_NEQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 220);
+    ASSERT_NULL(strstr(s, "DRIFT_LINE"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    const char *outside_qns[] = {"p2791.secret.__file__",
+#ifndef _WIN32
+                                 "p2791.escape.__file__"
+#endif
+    };
+    for (size_t i = 0; i < sizeof(outside_qns) / sizeof(outside_qns[0]); i++) {
+        s = snippet_json_2791(srv, proj, outside_qns[i], full, &doc);
+        r = doc ? yyjson_doc_get_root(doc) : NULL;
+        ASSERT_NOT_NULL(r);
+        ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(r, "source")), "(source not available)");
+        ASSERT_NEQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 120);
+        ASSERT_NULL(strstr(s, "OUTSIDE_SECRET"));
+        yyjson_doc_free(doc);
+        free(s);
+
+        s = snippet_json_2791(srv, proj, outside_qns[i], ",\"source_mode\":\"outline\"", &doc);
+        r = doc ? yyjson_doc_get_root(doc) : NULL;
+        ASSERT_NOT_NULL(r);
+        ASSERT_NEQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 120);
+        yyjson_doc_free(doc);
+        free(s);
+    }
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+    ASSERT_TRUE(snprintf(p, sizeof(p), "%s/raced.ts", dir) < (int)sizeof(p));
+    cbm_mcp_server_set_snippet_capture_test_hook(srv, rewrite_file_2791, p);
+    s = snippet_json_2791(srv, proj, "p2791.raced.ts.__file__", full, &doc);
+    cbm_mcp_server_set_snippet_capture_test_hook(srv, NULL, NULL);
+    r = doc ? yyjson_doc_get_root(doc) : NULL;
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(r, "content_verified")));
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(r, "end_line")), 215);
+    ASSERT_NOT_NULL(strstr(yyjson_get_str(yyjson_obj_get(r, "source")), "VERIFIED_LINE_0215"));
+    ASSERT_NULL(strstr(s, "INTRUDER_"));
+    yyjson_doc_free(doc);
+    free(s);
+
+    s = snippet_json_2791(srv, proj, "p2791.raced.ts.__file__", full, &doc);
+    ASSERT_NOT_NULL(doc);
+    ASSERT_TRUE(yyjson_get_bool(yyjson_obj_get(yyjson_doc_get_root(doc), "source_drift")));
+    yyjson_doc_free(doc);
+    free(s);
+#endif
+
+    cbm_mcp_server_free(srv);
+#ifndef _WIN32
+    (void)unlink(esc);
+#endif
+    th_rmtree(tmp);
+    PASS();
+}
+
 TEST(tool_get_code_snippet_pages_markdown_section_body) {
     char repo[512];
     snprintf(repo, sizeof(repo), "/tmp/cbm-mcp-section-XXXXXX");
@@ -7506,7 +7812,7 @@ TEST(tool_check_index_coverage_finds_path_beyond_status_cap) {
     ASSERT_EQ(cbm_store_upsert_project(st, project, "/tmp/coverage-cap-regression"), CBM_STORE_OK);
     cbm_mcp_server_set_project(srv, project);
 
-    char (*paths)[64] = calloc(ROW_COUNT, sizeof(*paths));
+    char(*paths)[64] = calloc(ROW_COUNT, sizeof(*paths));
     cbm_coverage_row_t *rows = calloc(ROW_COUNT, sizeof(*rows));
     ASSERT_NOT_NULL(paths);
     ASSERT_NOT_NULL(rows);
@@ -8340,8 +8646,7 @@ TEST(tool_index_status_fails_closed_without_indexed_checkout_identity) {
     ASSERT_NOT_NULL(srv);
 
     char *resp = cbm_mcp_handle_tool(
-        srv, "index_status",
-        "{\"project\":\"test-project\",\"verbose\":true,\"format\":\"json\"}");
+        srv, "index_status", "{\"project\":\"test-project\",\"verbose\":true,\"format\":\"json\"}");
     ASSERT_NOT_NULL(resp);
     char *inner = extract_text_content(resp);
     ASSERT_NOT_NULL(inner);
@@ -8366,8 +8671,8 @@ TEST(tool_index_status_omits_freshness_by_default) {
     cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
     ASSERT_NOT_NULL(srv);
 
-    char *resp = cbm_mcp_handle_tool(
-        srv, "index_status", "{\"project\":\"test-project\",\"format\":\"json\"}");
+    char *resp = cbm_mcp_handle_tool(srv, "index_status",
+                                     "{\"project\":\"test-project\",\"format\":\"json\"}");
     ASSERT_NOT_NULL(resp);
     char *inner = extract_text_content(resp);
     ASSERT_NOT_NULL(inner);
@@ -8406,19 +8711,25 @@ static int mcp_git_run(const char *dir, const char *args) {
         return -1;
     }
     char drain[256];
-    while (fgets(drain, sizeof(drain), fp)) {
-    }
+    while (fgets(drain, sizeof(drain), fp)) {}
     return cbm_pclose(fp);
 }
 
 static int mcp_make_git_repo(const char *dir) {
-    if (th_mkdir_p(dir) != 0) return -1;
-    if (mcp_git_run(dir, "init -q") != 0) return -1;
-    if (mcp_git_run(dir, "config user.email test@example.com") != 0) return -1;
-    if (mcp_git_run(dir, "config user.name Test") != 0) return -1;
-    if (th_write_file(TH_PATH(dir, ".keep"), "") != 0) return -1;
-    if (mcp_git_run(dir, "add -A") != 0) return -1;
-    if (mcp_git_run(dir, "commit -qm init") != 0) return -1;
+    if (th_mkdir_p(dir) != 0)
+        return -1;
+    if (mcp_git_run(dir, "init -q") != 0)
+        return -1;
+    if (mcp_git_run(dir, "config user.email test@example.com") != 0)
+        return -1;
+    if (mcp_git_run(dir, "config user.name Test") != 0)
+        return -1;
+    if (th_write_file(TH_PATH(dir, ".keep"), "") != 0)
+        return -1;
+    if (mcp_git_run(dir, "add -A") != 0)
+        return -1;
+    if (mcp_git_run(dir, "commit -qm init") != 0)
+        return -1;
     return 0;
 }
 
@@ -8426,7 +8737,8 @@ static int mcp_make_git_repo(const char *dir) {
  * coverage metadata records indexed_checkout_sha = sha (may be NULL). */
 static cbm_mcp_server_t *mcp_freshness_server(const char *repo, const char *sha) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
-    if (!srv) return NULL;
+    if (!srv)
+        return NULL;
     cbm_store_t *st = cbm_mcp_server_store(srv);
     if (!st) {
         cbm_mcp_server_free(srv);
@@ -8452,7 +8764,8 @@ static cbm_mcp_server_t *mcp_freshness_server(const char *repo, const char *sha)
 
 TEST(tool_index_status_freshness_verdict_current_when_indexed_checkout_matches) {
     char *repo = th_mktempdir("cbm_fresh_git");
-    if (!repo) FAIL("th_mktempdir returned NULL");
+    if (!repo)
+        FAIL("th_mktempdir returned NULL");
     if (mcp_make_git_repo(repo) != 0) {
         th_rmtree(repo);
         SKIP_PLATFORM("git not available to init a repo");
@@ -8473,9 +8786,9 @@ TEST(tool_index_status_freshness_verdict_current_when_indexed_checkout_matches) 
         FAIL("mcp_freshness_server failed");
     }
 
-    char *resp = cbm_mcp_handle_tool(
-        srv, "index_status",
-        "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
+    char *resp =
+        cbm_mcp_handle_tool(srv, "index_status",
+                            "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
     ASSERT_NOT_NULL(resp);
     char *inner = extract_text_content(resp);
     ASSERT_NOT_NULL(inner);
@@ -8499,7 +8812,8 @@ TEST(tool_index_status_freshness_verdict_current_when_indexed_checkout_matches) 
 
 TEST(tool_index_status_freshness_verdict_stale_when_indexed_checkout_mismatches) {
     char *repo = th_mktempdir("cbm_fresh_git");
-    if (!repo) FAIL("th_mktempdir returned NULL");
+    if (!repo)
+        FAIL("th_mktempdir returned NULL");
     if (mcp_make_git_repo(repo) != 0) {
         th_rmtree(repo);
         SKIP_PLATFORM("git not available to init a repo");
@@ -8512,15 +8826,16 @@ TEST(tool_index_status_freshness_verdict_stale_when_indexed_checkout_mismatches)
         FAIL("mcp_freshness_server failed");
     }
 
-    char *resp = cbm_mcp_handle_tool(
-        srv, "index_status",
-        "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
+    char *resp =
+        cbm_mcp_handle_tool(srv, "index_status",
+                            "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
     ASSERT_NOT_NULL(resp);
     char *inner = extract_text_content(resp);
     ASSERT_NOT_NULL(inner);
     ASSERT_NOT_NULL(strstr(inner, "\"verdict\":\"stale\""));
     ASSERT_NOT_NULL(strstr(inner, "indexed_checkout_mismatch"));
-    ASSERT_NOT_NULL(strstr(inner, "\"indexed_checkout_sha\":\"0000000000000000000000000000000000000000\""));
+    ASSERT_NOT_NULL(
+        strstr(inner, "\"indexed_checkout_sha\":\"0000000000000000000000000000000000000000\""));
     ASSERT_NOT_NULL(strstr(inner, "\"checkout_sha\":\""));
     ASSERT_NOT_NULL(strstr(inner, "\"recommended_action\":\"reindex_to_match_checkout\""));
 
@@ -8535,7 +8850,8 @@ TEST(tool_index_status_freshness_verdict_stale_when_indexed_checkout_mismatches)
  * when the indexed SHA matches the live HEAD, with the sample surfaced. */
 TEST(tool_index_status_freshness_verdict_stale_when_tracked_changes) {
     char *repo = th_mktempdir("cbm_fresh_git");
-    if (!repo) FAIL("th_mktempdir returned NULL");
+    if (!repo)
+        FAIL("th_mktempdir returned NULL");
     if (mcp_make_git_repo(repo) != 0) {
         th_rmtree(repo);
         SKIP_PLATFORM("git not available to init a repo");
@@ -8569,9 +8885,9 @@ TEST(tool_index_status_freshness_verdict_stale_when_tracked_changes) {
         FAIL("mcp_freshness_server failed");
     }
 
-    char *resp = cbm_mcp_handle_tool(
-        srv, "index_status",
-        "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
+    char *resp =
+        cbm_mcp_handle_tool(srv, "index_status",
+                            "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
     ASSERT_NOT_NULL(resp);
     char *inner = extract_text_content(resp);
     ASSERT_NOT_NULL(inner);
@@ -8595,7 +8911,8 @@ TEST(tool_index_status_freshness_verdict_stale_when_tracked_changes) {
  * unknown (no stale reason), with the untracked_not_indexed reason. */
 TEST(tool_index_status_freshness_verdict_unknown_when_untracked_only) {
     char *repo = th_mktempdir("cbm_fresh_git");
-    if (!repo) FAIL("th_mktempdir returned NULL");
+    if (!repo)
+        FAIL("th_mktempdir returned NULL");
     if (mcp_make_git_repo(repo) != 0) {
         th_rmtree(repo);
         SKIP_PLATFORM("git not available to init a repo");
@@ -8621,9 +8938,9 @@ TEST(tool_index_status_freshness_verdict_unknown_when_untracked_only) {
         FAIL("mcp_freshness_server failed");
     }
 
-    char *resp = cbm_mcp_handle_tool(
-        srv, "index_status",
-        "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
+    char *resp =
+        cbm_mcp_handle_tool(srv, "index_status",
+                            "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
     ASSERT_NOT_NULL(resp);
     char *inner = extract_text_content(resp);
     ASSERT_NOT_NULL(inner);
@@ -8645,7 +8962,8 @@ TEST(tool_index_status_freshness_verdict_unknown_when_untracked_only) {
  * present but the verdict is stale, never unknown. */
 TEST(tool_index_status_freshness_verdict_stale_when_tracked_and_untracked) {
     char *repo = th_mktempdir("cbm_fresh_git");
-    if (!repo) FAIL("th_mktempdir returned NULL");
+    if (!repo)
+        FAIL("th_mktempdir returned NULL");
     if (mcp_make_git_repo(repo) != 0) {
         th_rmtree(repo);
         SKIP_PLATFORM("git not available to init a repo");
@@ -8680,9 +8998,9 @@ TEST(tool_index_status_freshness_verdict_stale_when_tracked_and_untracked) {
         FAIL("mcp_freshness_server failed");
     }
 
-    char *resp = cbm_mcp_handle_tool(
-        srv, "index_status",
-        "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
+    char *resp =
+        cbm_mcp_handle_tool(srv, "index_status",
+                            "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
     ASSERT_NOT_NULL(resp);
     char *inner = extract_text_content(resp);
     ASSERT_NOT_NULL(inner);
@@ -8702,7 +9020,8 @@ TEST(tool_index_status_freshness_verdict_stale_when_tracked_and_untracked) {
  * current — status availability must be false and the verdict unknown. */
 TEST(tool_index_status_freshness_status_unavailable_non_git) {
     char *repo = th_mktempdir("cbm_fresh_non_git");
-    if (!repo) FAIL("th_mktempdir returned NULL");
+    if (!repo)
+        FAIL("th_mktempdir returned NULL");
 
     /* Record an identity even though the root is not a git repository. */
     cbm_mcp_server_t *srv = mcp_freshness_server(repo, "0123456789012345678901234567890123456789");
@@ -8711,9 +9030,9 @@ TEST(tool_index_status_freshness_status_unavailable_non_git) {
         FAIL("mcp_freshness_server failed");
     }
 
-    char *resp = cbm_mcp_handle_tool(
-        srv, "index_status",
-        "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
+    char *resp =
+        cbm_mcp_handle_tool(srv, "index_status",
+                            "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
     ASSERT_NOT_NULL(resp);
     char *inner = extract_text_content(resp);
     ASSERT_NOT_NULL(inner);
@@ -8736,7 +9055,8 @@ TEST(tool_index_status_freshness_status_unavailable_non_git) {
  * surface the true count, a bounded paths array and truncated=true. */
 TEST(tool_index_status_freshness_sample_cap_truncates) {
     char *repo = th_mktempdir("cbm_fresh_git");
-    if (!repo) FAIL("th_mktempdir returned NULL");
+    if (!repo)
+        FAIL("th_mktempdir returned NULL");
     if (mcp_make_git_repo(repo) != 0) {
         th_rmtree(repo);
         SKIP_PLATFORM("git not available to init a repo");
@@ -8767,9 +9087,9 @@ TEST(tool_index_status_freshness_sample_cap_truncates) {
         FAIL("mcp_freshness_server failed");
     }
 
-    char *resp = cbm_mcp_handle_tool(
-        srv, "index_status",
-        "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
+    char *resp =
+        cbm_mcp_handle_tool(srv, "index_status",
+                            "{\"project\":\"fresh-project\",\"verbose\":true,\"format\":\"json\"}");
     ASSERT_NOT_NULL(resp);
     char *inner = extract_text_content(resp);
     ASSERT_NOT_NULL(inner);
@@ -10559,9 +10879,9 @@ TEST(tool_trace_call_path_resolves_partial_qualified_name) {
     ASSERT_GT(id_spawn, 0);
     cbm_edge_t e = {.project = proj, .source_id = id_run, .target_id = id_spawn, .type = "CALLS"};
     cbm_store_insert_edge(st, &e);
-    char *resp = cbm_mcp_handle_tool(
-        srv, "trace_call_path",
-        "{\"function_name\":\"JobRunner.run\",\"project\":\"partial-qn-proj\",\"direction\":\"outbound\"}");
+    char *resp = cbm_mcp_handle_tool(srv, "trace_call_path",
+                                     "{\"function_name\":\"JobRunner.run\",\"project\":\"partial-"
+                                     "qn-proj\",\"direction\":\"outbound\"}");
     char *inner = extract_text_content(resp);
     ASSERT_NOT_NULL(inner);
     ASSERT_NOT_NULL(strstr(inner, "spawn_child"));
@@ -10605,9 +10925,9 @@ TEST(tool_trace_call_path_resolves_cpp_scoped_name) {
     ASSERT_GT(id_spawn, 0);
     cbm_edge_t e = {.project = proj, .source_id = id_run, .target_id = id_spawn, .type = "CALLS"};
     cbm_store_insert_edge(st, &e);
-    char *resp = cbm_mcp_handle_tool(
-        srv, "trace_call_path",
-        "{\"function_name\":\"JobRunner::run\",\"project\":\"scoped-name-proj\",\"direction\":\"outbound\"}");
+    char *resp = cbm_mcp_handle_tool(srv, "trace_call_path",
+                                     "{\"function_name\":\"JobRunner::run\",\"project\":\"scoped-"
+                                     "name-proj\",\"direction\":\"outbound\"}");
     char *inner = extract_text_content(resp);
     ASSERT_NOT_NULL(inner);
     ASSERT_NOT_NULL(strstr(inner, "spawn_child"));
@@ -11075,27 +11395,39 @@ TEST(tool_trace_path_truncated_evidence_is_conservative) {
     const char *project = "truncated-trace";
     cbm_mcp_server_set_project(srv, project);
     ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/truncated-trace"), CBM_STORE_OK);
-    cbm_node_t root = {.project = project, .label = "Function", .name = "run",
-                      .qualified_name = "truncated-trace.run", .file_path = "clean.js",
-                      .start_line = 1, .end_line = 4};
+    cbm_node_t root = {.project = project,
+                       .label = "Function",
+                       .name = "run",
+                       .qualified_name = "truncated-trace.run",
+                       .file_path = "clean.js",
+                       .start_line = 1,
+                       .end_line = 4};
     ASSERT_GT(cbm_store_upsert_node(store, &root), 0);
-    ASSERT_EQ(cbm_store_upsert_file_hash(store, project, "unrelated.js", "fixture", 0, 0), CBM_STORE_OK);
-    ASSERT_EQ(cbm_store_upsert_file_hash(store, project, "clean.js", "fixture", 0, 0), CBM_STORE_OK);
-    cbm_coverage_meta_t meta = {.generation = "fixture", .index_mode = "full",
-        .recording_status = "complete", .coverage_version = CBM_UNRESOLVED_CALL_COVERAGE_VERSION,
-        .unresolved_calls_complete = true, .hash_records_complete = true};
+    ASSERT_EQ(cbm_store_upsert_file_hash(store, project, "unrelated.js", "fixture", 0, 0),
+              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_upsert_file_hash(store, project, "clean.js", "fixture", 0, 0),
+              CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {.generation = "fixture",
+                                .index_mode = "full",
+                                .recording_status = "complete",
+                                .coverage_version = CBM_UNRESOLVED_CALL_COVERAGE_VERSION,
+                                .unresolved_calls_complete = true,
+                                .hash_records_complete = true};
     const char *details[] = {"[{\"truncated\":true}]", "[null]", "broken json"};
     const char *directions[] = {"outbound", "inbound"};
     const char *fields[] = {"callees_total_relation", "callers_total_relation"};
     for (size_t detail = 0; detail < sizeof(details) / sizeof(details[0]); detail++) {
         for (int relevant = 0; relevant < 2; relevant++) {
             cbm_coverage_row_t row = {.rel_path = relevant ? "clean.js" : "unrelated.js",
-                                     .kind = "unresolved_calls", .detail = details[detail]};
+                                      .kind = "unresolved_calls",
+                                      .detail = details[detail]};
             ASSERT_EQ(cbm_store_coverage_replace_ex(store, project, &row, 1, &meta), CBM_STORE_OK);
             for (int direction = 0; direction < 2; direction++) {
                 char args[256], expected[80];
-                snprintf(args, sizeof(args), "{\"project\":\"%s\",\"function_name\":\"run\","
-                                             "\"direction\":\"%s\",\"format\":\"json\"}", project, directions[direction]);
+                snprintf(args, sizeof(args),
+                         "{\"project\":\"%s\",\"function_name\":\"run\","
+                         "\"direction\":\"%s\",\"format\":\"json\"}",
+                         project, directions[direction]);
                 char *out = cbm_mcp_handle_tool(srv, "trace_path", args);
                 ASSERT_NOT_NULL(out);
                 snprintf(expected, sizeof(expected), "\"%s\":\"%s\"", fields[direction],
@@ -15737,7 +16069,7 @@ TEST(search_code_unscoped_argv_scans_metachar_filenames_issue2634) {
     char hostile[CBM_SZ_1K];
     snprintf(hostile, sizeof(hostile), "%s/we'ird ;na`me$.go", tmp);
     ASSERT_EQ(th_write_file(hostile,
-                          "package main\n\nfunc HandleHostile2634() error {\n\treturn nil\n}\n"),
+                            "package main\n\nfunc HandleHostile2634() error {\n\treturn nil\n}\n"),
               0);
 
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
@@ -15778,7 +16110,7 @@ TEST(search_code_unscoped_argv_no_match_is_success_issue2634) {
     char src_path[CBM_SZ_1K];
     snprintf(src_path, sizeof(src_path), "%s/handler.go", tmp);
     ASSERT_EQ(th_write_file(src_path,
-                          "package main\n\nfunc HandlePresent2634() error {\n\treturn nil\n}\n"),
+                            "package main\n\nfunc HandlePresent2634() error {\n\treturn nil\n}\n"),
               0);
 
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
@@ -18989,8 +19321,8 @@ static int doccand_rows(const char *cache) {
         sqlite3_finalize(st);
         st = NULL;
         n = 0;
-        if (has_table && sqlite3_prepare_v2(db, "SELECT count(*) FROM doc_link_candidates", -1,
-                                            &st, NULL) == SQLITE_OK) {
+        if (has_table && sqlite3_prepare_v2(db, "SELECT count(*) FROM doc_link_candidates", -1, &st,
+                                            NULL) == SQLITE_OK) {
             n = sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int(st, 0) : -1;
             sqlite3_finalize(st);
         }
@@ -26004,6 +26336,218 @@ TEST(index_bg_paths_route_through_supervisor_issue832) {
 #endif
 }
 
+/* #1118: cbm_mcp_index_run_supervised_path() must enforce should_wrap() directly. */
+enum {
+    IDX1118_OK = 0,
+    IDX1118_SPAWNED = 91,
+    IDX1118_NON_NULL = 92,
+    IDX1118_DB_CREATED = 93,
+    IDX1118_POLICY_ERROR = 94,
+    IDX1118_NO_SPAWN = 95,
+    IDX1118_BAD_RESP = 96,
+    IDX1118_NOT_INDEXED = 97,
+    IDX1118_SETUP_FAIL = 98,
+    IDX1118_SIGNALLED = 99,
+};
+
+typedef int (*idx1118_check_fn)(const char *repo_dir, const char *db_path, const char *arg);
+
+static int idx1118_expect_gated_null(const char *repo_dir, const char *db_path) {
+    int before = cbm_index_supervisor_spawn_count();
+    char *resp = cbm_mcp_index_run_supervised_path(repo_dir);
+    int after = cbm_index_supervisor_spawn_count();
+    bool non_null = resp != NULL;
+    free(resp);
+    if (after != before) {
+        return IDX1118_SPAWNED;
+    }
+    return non_null ? IDX1118_NON_NULL
+                    : (cbm_file_exists(db_path) ? IDX1118_DB_CREATED : IDX1118_OK);
+}
+
+static int idx1118_check_unmarked(const char *repo_dir, const char *db_path, const char *sv_val) {
+    const char *saved = getenv("CBM_INDEX_SUPERVISOR");
+    char *saved_copy = saved ? cbm_strdup(saved) : NULL;
+    (void)(sv_val ? cbm_setenv("CBM_INDEX_SUPERVISOR", sv_val, 1)
+                  : cbm_unsetenv("CBM_INDEX_SUPERVISOR"));
+    int code = idx1118_expect_gated_null(repo_dir, db_path);
+    (void)(saved_copy ? cbm_setenv("CBM_INDEX_SUPERVISOR", saved_copy, 1)
+                      : cbm_unsetenv("CBM_INDEX_SUPERVISOR"));
+    free(saved_copy);
+    return code;
+}
+
+#ifndef _WIN32
+static bool idx1118_saw_policy_error = false;
+static void idx1118_policy_sink(const char *line) {
+    if (line && strstr(line, "index.policy")) {
+        idx1118_saw_policy_error = true;
+    }
+}
+
+static int idx1118_check_active_worker(const char *repo_dir, const char *db_path, const char *arg) {
+    (void)arg;
+    cbm_index_supervisor_mark_host();
+    cbm_index_set_worker_role(true, NULL);
+    (void)cbm_unsetenv("CBM_INDEX_SUPERVISOR");
+    idx1118_saw_policy_error = false;
+    cbm_log_set_level(CBM_LOG_ERROR);
+    cbm_log_set_sink_ex(idx1118_policy_sink, CBM_LOG_SINK_REPLACE);
+    int code = idx1118_expect_gated_null(repo_dir, db_path);
+    cbm_log_set_sink(NULL);
+    return (code == IDX1118_OK && idx1118_saw_policy_error) ? IDX1118_POLICY_ERROR : code;
+}
+
+static int idx1118_check_marked_error(const char *repo_dir, const char *db_path,
+                                      const char *expected_outcome) {
+    bool disable_env = strstr(expected_outcome, "spawn_failed") != NULL;
+    cbm_index_supervisor_mark_host();
+    (void)cbm_setenv("CBM_INDEX_MAX_RESTARTS", "0", 1);
+    (void)cbm_setenv("CBM_INDEX_WORKER_TIMEOUT_S", "30", 1);
+    (void)(disable_env ? cbm_setenv("CBM_INDEX_SUPERVISOR", "0", 1)
+                       : cbm_unsetenv("CBM_INDEX_SUPERVISOR"));
+    (void)(disable_env ? cbm_unsetenv("CBM_TEST_EXIT_ON")
+                       : cbm_setenv("CBM_TEST_EXIT_ON", "idx1118_", 1));
+    int before = cbm_index_supervisor_spawn_count();
+    char *resp = cbm_mcp_index_run_supervised_path(repo_dir);
+    int after = cbm_index_supervisor_spawn_count();
+    (void)cbm_unsetenv("CBM_TEST_EXIT_ON");
+    bool ok = resp && response_contains_json_fragment(resp, "\"status\":\"error\"") &&
+              !response_contains_json_fragment(resp, "\"status\":\"indexed\"") &&
+              response_contains_json_fragment(resp, expected_outcome);
+    free(resp);
+    if (after <= before) {
+        return IDX1118_NO_SPAWN;
+    }
+    return !ok ? IDX1118_BAD_RESP : (cbm_file_exists(db_path) ? IDX1118_DB_CREATED : IDX1118_OK);
+}
+
+static int idx1118_check_marked_success(const char *repo_dir, const char *db_path,
+                                        const char *arg) {
+    (void)arg;
+    cbm_index_supervisor_mark_host();
+    (void)cbm_unsetenv("CBM_INDEX_SUPERVISOR");
+    (void)cbm_unsetenv("CBM_TEST_EXIT_ON");
+    (void)cbm_setenv("CBM_INDEX_MAX_RESTARTS", "1", 1);
+    (void)cbm_setenv("CBM_INDEX_WORKER_TIMEOUT_S", "30", 1);
+    int c_null = idx1118_expect_gated_null(NULL, db_path);
+    int c_empty = idx1118_expect_gated_null("", db_path);
+    if (c_null != IDX1118_OK || c_empty != IDX1118_OK) {
+        return c_null != IDX1118_OK ? c_null : c_empty;
+    }
+    int before = cbm_index_supervisor_spawn_count();
+    char *resp = cbm_mcp_index_run_supervised_path(repo_dir);
+    int after = cbm_index_supervisor_spawn_count();
+    bool indexed = resp && response_contains_json_fragment(resp, "\"status\":\"indexed\"");
+    free(resp);
+    if (after <= before || !indexed) {
+        return after <= before ? IDX1118_NO_SPAWN : IDX1118_BAD_RESP;
+    }
+    char *project = cbm_project_name_from_path(repo_dir);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    char query[CBM_SZ_512];
+    int qn = project ? snprintf(query, sizeof(query),
+                                "{\"project\":\"%s\",\"name_pattern\":\"idx1118_fn\","
+                                "\"label\":\"Function\"}",
+                                project)
+                     : -1;
+    int code = IDX1118_SETUP_FAIL;
+    if (srv && project && qn > 0 && (size_t)qn < sizeof(query)) {
+        char *sr = cbm_mcp_handle_tool(srv, "search_graph", query);
+        code = (sr && strstr(sr, "idx1118_fn")) ? IDX1118_OK : IDX1118_NOT_INDEXED;
+        free(sr);
+    }
+    if (srv) {
+        cbm_mcp_server_free(srv);
+    }
+    free(project);
+    return code;
+}
+#endif /* !_WIN32 */
+
+static int idx1118_run_case(idx1118_check_fn check_fn, const char *arg) {
+    char repo_dir[CBM_SZ_1K];
+    char cache_dir[CBM_SZ_1K];
+    int rn = snprintf(repo_dir, sizeof(repo_dir), "%s/cbm-idx1118-repo-XXXXXX", cbm_tmpdir());
+    int cn = snprintf(cache_dir, sizeof(cache_dir), "%s/cbm-idx1118-cache-XXXXXX", cbm_tmpdir());
+    if (rn <= 0 || (size_t)rn >= sizeof(repo_dir) || cn <= 0 || (size_t)cn >= sizeof(cache_dir) ||
+        !cbm_mkdtemp(repo_dir)) {
+        return IDX1118_SETUP_FAIL;
+    }
+    if (!cbm_mkdtemp(cache_dir)) {
+        (void)th_rmtree(repo_dir);
+        return IDX1118_SETUP_FAIL;
+    }
+    char src_path[CBM_SZ_4K];
+    int sn = snprintf(src_path, sizeof(src_path), "%s/idx1118_mod.py", repo_dir);
+    FILE *fp = (sn > 0 && (size_t)sn < sizeof(src_path)) ? cbm_fopen(src_path, "wb") : NULL;
+    bool wrote = fp && fputs("def idx1118_fn():\n    return 'ok'\n", fp) >= 0;
+    if (fp && fclose(fp) != 0) {
+        wrote = false;
+    }
+    char *project = wrote ? cbm_project_name_from_path(repo_dir) : NULL;
+    char db_path[CBM_SZ_4K];
+    int dn = project ? snprintf(db_path, sizeof(db_path), "%s/%s.db", cache_dir, project) : -1;
+    int code = IDX1118_SETUP_FAIL;
+    if (wrote && project && dn > 0 && (size_t)dn < sizeof(db_path)) {
+        const char *saved_cache = getenv("CBM_CACHE_DIR");
+        char *saved_cache_copy = saved_cache ? cbm_strdup(saved_cache) : NULL;
+        (void)cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+#ifdef _WIN32
+        code = check_fn(repo_dir, db_path, arg);
+#else
+        (void)fflush(NULL);
+        pid_t pid = fork();
+        if (pid == 0) {
+            alarm(60);
+            _exit(check_fn(repo_dir, db_path, arg));
+        }
+        int status = 0;
+        if (pid > 0 && waitpid(pid, &status, 0) == pid) {
+            code = WIFEXITED(status) ? WEXITSTATUS(status) : IDX1118_SIGNALLED;
+        }
+#endif
+        restore_cache_dir(saved_cache_copy);
+        free(saved_cache_copy);
+    }
+    free(project);
+    (void)th_rmtree(cache_dir);
+    (void)th_rmtree(repo_dir);
+    return code;
+}
+
+TEST(index_supervised_path_unmarked_host_returns_null_issue1118) {
+    ASSERT_EQ(idx1118_run_case(idx1118_check_unmarked, NULL), IDX1118_OK);
+    PASS();
+}
+
+TEST(index_supervised_path_unmarked_host_disabled_returns_null_issue1118) {
+    ASSERT_EQ(idx1118_run_case(idx1118_check_unmarked, "0"), IDX1118_OK);
+    PASS();
+}
+
+TEST(index_supervised_path_active_worker_returns_null_issue1118) {
+#ifdef _WIN32
+    SKIP_PLATFORM("supervisor-host guard needs fork isolation (POSIX-only)");
+#else
+    ASSERT_EQ(idx1118_run_case(idx1118_check_active_worker, NULL), IDX1118_OK);
+    PASS();
+#endif
+}
+
+TEST(index_supervised_path_marked_host_contract_issue1118) {
+#ifdef _WIN32
+    SKIP_PLATFORM("supervisor-host guard needs fork isolation (POSIX-only)");
+#else
+    ASSERT_EQ(idx1118_run_case(idx1118_check_marked_error, "\"outcome\":\"spawn_failed\""),
+              IDX1118_OK);
+    ASSERT_EQ(idx1118_run_case(idx1118_check_marked_error, "\"outcome\":\"exit_nonzero\""),
+              IDX1118_OK);
+    ASSERT_EQ(idx1118_run_case(idx1118_check_marked_success, NULL), IDX1118_OK);
+    PASS();
+#endif
+}
+
 /* ══════════════════════════════════════════════════════════════════
  *  Parallel-only crash recovery (ms-typescript cascade fix)
  * ══════════════════════════════════════════════════════════════════ */
@@ -26791,7 +27335,8 @@ static void ignore_wt_fixture_cleanup(ignore_wt_fixture_t *fx) {
     }
     if (fx->main_repo[0]) {
         char prune[1024];
-        snprintf(prune, sizeof(prune), "git -C \"%s\" worktree prune >/dev/null 2>&1", fx->main_repo);
+        snprintf(prune, sizeof(prune), "git -C \"%s\" worktree prune >/dev/null 2>&1",
+                 fx->main_repo);
         (void)system(prune);
     }
     if (fx->cache[0]) {
@@ -29144,8 +29689,8 @@ static bool scan_fixture_list(const scan_fixture_t *fx, const char *extra) {
 /* Run the scan; returns the records it wrote (caller frees), CRs kept. */
 static char *scan_fixture_run(const scan_fixture_t *fx, const char *pattern, bool use_regex,
                               size_t output_limit, int *cause) {
-    *cause = cbm_mcp_search_scan_for_test(NULL, fx->list, pattern, use_regex, fx->out,
-                                          output_limit, UINT64_MAX);
+    *cause = cbm_mcp_search_scan_for_test(NULL, fx->list, pattern, use_regex, fx->out, output_limit,
+                                          UINT64_MAX);
     FILE *fp = cbm_fopen(fx->out, "rb");
     if (!fp) {
         return NULL;
@@ -29334,6 +29879,523 @@ TEST(search_code_scan_in_process_limits_and_failures) {
 #undef SCAN_FS
 #undef SCAN_RS
 
+TEST(trace_path_data_flow_filters_by_parameter_name_issue3281) {
+    const char *project = "trace-param-filter-3281";
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, cbm_tmpdir()), CBM_STORE_OK);
+
+    cbm_node_t fetch = {
+        .project = project,
+        .label = "Function",
+        .name = "fetch",
+        .qualified_name = "app.fetch",
+        .file_path = "app.py",
+        .start_line = 1,
+        .end_line = 2,
+        .properties_json = "{\"param_names\":[\"url\",\"token\"]}",
+    };
+    cbm_node_t handler_a = {
+        .project = project,
+        .label = "Function",
+        .name = "handler_a",
+        .qualified_name = "app.handler_a",
+        .file_path = "app.py",
+        .start_line = 4,
+        .end_line = 5,
+        .properties_json = "{\"param_names\":[\"u\",\"t\"]}",
+    };
+    cbm_node_t handler_kw = {
+        .project = project,
+        .label = "Function",
+        .name = "handler_kw",
+        .qualified_name = "app.handler_kw",
+        .file_path = "app.py",
+        .start_line = 7,
+        .end_line = 8,
+        .properties_json = "{\"param_names\":[\"t\"]}",
+    };
+    cbm_node_t outer2 = {
+        .project = project,
+        .label = "Function",
+        .name = "outer2",
+        .qualified_name = "app.outer2",
+        .file_path = "app.py",
+        .start_line = 10,
+        .end_line = 11,
+        .properties_json = "{\"param_names\":[\"v\"]}",
+    };
+    cbm_node_t handler_const = {
+        .project = project,
+        .label = "Function",
+        .name = "handler_const",
+        .qualified_name = "app.handler_const",
+        .file_path = "app.py",
+        .start_line = 13,
+        .end_line = 14,
+    };
+    cbm_node_t outer_const = {
+        .project = project,
+        .label = "Function",
+        .name = "outer_const",
+        .qualified_name = "app.outer_const",
+        .file_path = "app.py",
+        .start_line = 16,
+        .end_line = 17,
+    };
+    cbm_node_t relay = {
+        .project = project,
+        .label = "Function",
+        .name = "relay",
+        .qualified_name = "app.relay",
+        .file_path = "app.py",
+        .start_line = 19,
+        .end_line = 20,
+        .properties_json = "{\"param_names\":[\"token\",\"url\"]}",
+    };
+    cbm_node_t sink = {
+        .project = project,
+        .label = "Function",
+        .name = "sink",
+        .qualified_name = "app.sink",
+        .file_path = "app.py",
+        .start_line = 22,
+        .end_line = 23,
+        .properties_json = "{\"param_names\":[\"s_tok\",\"s_url\"]}",
+    };
+    int64_t fetch_id = cbm_store_upsert_node(store, &fetch);
+    int64_t a_id = cbm_store_upsert_node(store, &handler_a);
+    int64_t kw_id = cbm_store_upsert_node(store, &handler_kw);
+    int64_t outer2_id = cbm_store_upsert_node(store, &outer2);
+    int64_t hconst_id = cbm_store_upsert_node(store, &handler_const);
+    int64_t oconst_id = cbm_store_upsert_node(store, &outer_const);
+    int64_t relay_id = cbm_store_upsert_node(store, &relay);
+    int64_t sink_id = cbm_store_upsert_node(store, &sink);
+    ASSERT_GT(fetch_id, 0);
+    ASSERT_GT(a_id, 0);
+    ASSERT_GT(kw_id, 0);
+    ASSERT_GT(outer2_id, 0);
+    ASSERT_GT(hconst_id, 0);
+    ASSERT_GT(oconst_id, 0);
+    ASSERT_GT(relay_id, 0);
+    ASSERT_GT(sink_id, 0);
+
+    cbm_edge_t edges[] = {
+        {.project = project,
+         .source_id = a_id,
+         .target_id = fetch_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"e\":\"u\"},{\"i\":1,\"e\":\"t\"}]}"},
+        /* Real extractor shape: keyword arguments also carry positional index "i". */
+        {.project = project,
+         .source_id = kw_id,
+         .target_id = fetch_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"k\":\"token\",\"e\":\"t\"}]}"},
+        {.project = project,
+         .source_id = outer2_id,
+         .target_id = kw_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"e\":\"v\"}]}"},
+        {.project = project,
+         .source_id = hconst_id,
+         .target_id = fetch_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"k\":\"token\",\"e\":\"lit\"}]}"},
+        {.project = project,
+         .source_id = oconst_id,
+         .target_id = hconst_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"e\":\"1\"}]}"},
+        {.project = project,
+         .source_id = relay_id,
+         .target_id = fetch_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"e\":\"url\"},{\"i\":1,\"e\":\"token\"}]}"},
+        {.project = project,
+         .source_id = fetch_id,
+         .target_id = sink_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"e\":\"token\"},{\"i\":1,\"e\":\"url\"}]}"},
+    };
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        ASSERT_GT(cbm_store_insert_edge(store, &edges[i]), 0);
+    }
+
+    /* 1. Inbound positional "url" (index 0): handler_kw (i:0, k:"token") and outer2 must drop. */
+    char *resp_url = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"fetch\","
+        "\"direction\":\"inbound\",\"mode\":\"data_flow\",\"parameter_name\":\"url\","
+        "\"format\":\"json\"}");
+    char *in_url = extract_text_content(resp_url);
+    ASSERT_NOT_NULL(in_url);
+    yyjson_doc *doc_url = yyjson_read(in_url, strlen(in_url), 0);
+    ASSERT_NOT_NULL(doc_url);
+    yyjson_val *root_url = yyjson_doc_get_root(doc_url);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root_url, "callers_total")), 2);
+    yyjson_val *row_a =
+        trace_grouped_row_named(yyjson_obj_get(root_url, "callers"), "handler_a", NULL);
+    ASSERT_NOT_NULL(row_a);
+    yyjson_val *args_a = yyjson_arr_get(row_a, 2);
+    ASSERT_EQ(yyjson_arr_size(args_a), 1);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(args_a, 0), "e")), "u");
+    ASSERT_NOT_NULL(trace_grouped_row_named(yyjson_obj_get(root_url, "callers"), "relay", NULL));
+    ASSERT_NULL(trace_grouped_row_named(yyjson_obj_get(root_url, "callers"), "handler_kw", NULL));
+    ASSERT_NULL(trace_grouped_row_named(yyjson_obj_get(root_url, "callers"), "outer2", NULL));
+    yyjson_doc_free(doc_url);
+    free(in_url);
+    free(resp_url);
+
+    /* 2. Inbound "token": keeps hop-1 callers + hop-2 outer2 (via param t), prunes outer_const. */
+    char *resp_tok = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"fetch\","
+        "\"direction\":\"inbound\",\"mode\":\"data_flow\",\"parameter_name\":\"token\","
+        "\"format\":\"json\"}");
+    char *in_tok = extract_text_content(resp_tok);
+    ASSERT_NOT_NULL(in_tok);
+    yyjson_doc *doc_tok = yyjson_read(in_tok, strlen(in_tok), 0);
+    ASSERT_NOT_NULL(doc_tok);
+    yyjson_val *root_tok = yyjson_doc_get_root(doc_tok);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root_tok, "callers_total")), 5);
+    yyjson_val *row_kw =
+        trace_grouped_row_named(yyjson_obj_get(root_tok, "callers"), "handler_kw", NULL);
+    ASSERT_NOT_NULL(row_kw);
+    yyjson_val *row_o2 =
+        trace_grouped_row_named(yyjson_obj_get(root_tok, "callers"), "outer2", NULL);
+    ASSERT_NOT_NULL(row_o2);
+    ASSERT_EQ(yyjson_get_int(yyjson_arr_get(row_o2, 1)), 2);
+    yyjson_val *args_o2 = yyjson_arr_get(row_o2, 2);
+    ASSERT_EQ(yyjson_arr_size(args_o2), 1);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(args_o2, 0), "e")), "v");
+    ASSERT_NOT_NULL(
+        trace_grouped_row_named(yyjson_obj_get(root_tok, "callers"), "handler_const", NULL));
+    ASSERT_NULL(trace_grouped_row_named(yyjson_obj_get(root_tok, "callers"), "outer_const", NULL));
+    yyjson_doc_free(doc_tok);
+    free(in_tok);
+    free(resp_tok);
+
+    /* 3. Outbound "url" from relay(token, url): matches expression "e":"url", propagates to sink.
+     */
+    char *resp_out = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"relay\","
+        "\"direction\":\"outbound\",\"mode\":\"data_flow\",\"parameter_name\":\"url\","
+        "\"format\":\"json\"}");
+    char *in_out = extract_text_content(resp_out);
+    ASSERT_NOT_NULL(in_out);
+    yyjson_doc *doc_out = yyjson_read(in_out, strlen(in_out), 0);
+    ASSERT_NOT_NULL(doc_out);
+    yyjson_val *root_out = yyjson_doc_get_root(doc_out);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root_out, "callees_total")), 2);
+    yyjson_val *row_fetch =
+        trace_grouped_row_named(yyjson_obj_get(root_out, "callees"), "fetch", NULL);
+    ASSERT_NOT_NULL(row_fetch);
+    yyjson_val *args_fetch = yyjson_arr_get(row_fetch, 2);
+    ASSERT_EQ(yyjson_arr_size(args_fetch), 1);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_arr_get(args_fetch, 0), "i")), 0);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(args_fetch, 0), "e")), "url");
+    yyjson_val *row_sink =
+        trace_grouped_row_named(yyjson_obj_get(root_out, "callees"), "sink", NULL);
+    ASSERT_NOT_NULL(row_sink);
+    yyjson_val *args_sink = yyjson_arr_get(row_sink, 2);
+    ASSERT_EQ(yyjson_arr_size(args_sink), 1);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_arr_get(args_sink, 0), "i")), 1);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(args_sink, 0), "e")), "url");
+    yyjson_doc_free(doc_out);
+    free(in_out);
+    free(resp_out);
+
+    /* 4. Default tree (TOON) format exercises cbm_json_writer_allocator filtered args path. */
+    char *resp_tree = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"relay\","
+        "\"direction\":\"outbound\",\"mode\":\"data_flow\",\"parameter_name\":\"url\"}");
+    char *in_tree = extract_text_content(resp_tree);
+    ASSERT_NOT_NULL(in_tree);
+    ASSERT_NOT_NULL(strstr(in_tree, "callees_total: 2"));
+    ASSERT_NOT_NULL(strstr(in_tree, "app.fetch"));
+    ASSERT_NOT_NULL(strstr(in_tree, "app.sink"));
+    ASSERT_NOT_NULL(strstr(in_tree, "\\\"e\\\":\\\"url\\\""));
+    ASSERT_NULL(strstr(in_tree, "\\\"e\\\":\\\"token\\\""));
+    free(in_tree);
+    free(resp_tree);
+
+    /* 5. Nonexistent parameter "nosuchparam": 0 callers and 0 callees match. */
+    char *resp_none = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"fetch\","
+        "\"direction\":\"inbound\",\"mode\":\"data_flow\",\"parameter_name\":\"nosuchparam\","
+        "\"format\":\"json\"}");
+    char *in_none = extract_text_content(resp_none);
+    ASSERT_NOT_NULL(in_none);
+    yyjson_doc *doc_none = yyjson_read(in_none, strlen(in_none), 0);
+    ASSERT_NOT_NULL(doc_none);
+    yyjson_val *root_none = yyjson_doc_get_root(doc_none);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root_none, "callers_total")), 0);
+    yyjson_doc_free(doc_none);
+    free(in_none);
+    free(resp_none);
+
+    char *resp_out_none = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"relay\","
+        "\"direction\":\"outbound\",\"mode\":\"data_flow\",\"parameter_name\":\"nosuchparam\","
+        "\"format\":\"json\"}");
+    char *in_out_none = extract_text_content(resp_out_none);
+    ASSERT_NOT_NULL(in_out_none);
+    yyjson_doc *doc_out_none = yyjson_read(in_out_none, strlen(in_out_none), 0);
+    ASSERT_NOT_NULL(doc_out_none);
+    yyjson_val *root_out_none = yyjson_doc_get_root(doc_out_none);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root_out_none, "callees_total")), 0);
+    yyjson_doc_free(doc_out_none);
+    free(in_out_none);
+    free(resp_out_none);
+
+    /* 6. Python Method root/callee receiver shift (`self`/`cls` at param_names[0]). */
+    cbm_node_t client_fetch = {
+        .project = project,
+        .label = "Method",
+        .name = "fetch",
+        .qualified_name = "app.Client.fetch",
+        .file_path = "app.py",
+        .start_line = 30,
+        .end_line = 32,
+        .properties_json = "{\"param_names\":[\"self\",\"url\",\"token\"]}",
+    };
+    cbm_node_t m_caller = {
+        .project = project,
+        .label = "Function",
+        .name = "m_caller",
+        .qualified_name = "app.m_caller",
+        .file_path = "app.py",
+        .start_line = 34,
+        .end_line = 36,
+        .properties_json = "{\"param_names\":[\"c\",\"u\"]}",
+    };
+    cbm_node_t m_sink = {
+        .project = project,
+        .label = "Function",
+        .name = "m_sink",
+        .qualified_name = "app.m_sink",
+        .file_path = "app.py",
+        .start_line = 38,
+        .end_line = 39,
+        .properties_json = "{\"param_names\":[\"t\"]}",
+    };
+    cbm_node_t m_relay = {
+        .project = project,
+        .label = "Method",
+        .name = "run",
+        .qualified_name = "app.Runner.run",
+        .file_path = "app.py",
+        .start_line = 41,
+        .end_line = 43,
+        .properties_json = "{\"param_names\":[\"cls\",\"c\",\"u\",\"tok\"]}",
+    };
+    int64_t cfetch_id = cbm_store_upsert_node(store, &client_fetch);
+    int64_t mcaller_id = cbm_store_upsert_node(store, &m_caller);
+    int64_t msink_id = cbm_store_upsert_node(store, &m_sink);
+    int64_t mrelay_id = cbm_store_upsert_node(store, &m_relay);
+    ASSERT_GT(cfetch_id, 0);
+    ASSERT_GT(mcaller_id, 0);
+    ASSERT_GT(msink_id, 0);
+    ASSERT_GT(mrelay_id, 0);
+
+    cbm_edge_t method_edges[] = {
+        {.project = project,
+         .source_id = mcaller_id,
+         .target_id = cfetch_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"e\":\"u\"},{\"i\":1,\"e\":\"\\\"x\\\"\"}]}"},
+        {.project = project,
+         .source_id = mrelay_id,
+         .target_id = cfetch_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"e\":\"u\"},{\"i\":1,\"e\":\"tok\"}]}"},
+        {.project = project,
+         .source_id = cfetch_id,
+         .target_id = msink_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"e\":\"token\"}]}"},
+    };
+    for (size_t i = 0; i < sizeof(method_edges) / sizeof(method_edges[0]); i++) {
+        ASSERT_GT(cbm_store_insert_edge(store, &method_edges[i]), 0);
+    }
+
+    char *resp_m_url = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"app.Client.fetch\","
+        "\"direction\":\"inbound\",\"mode\":\"data_flow\",\"parameter_name\":\"url\","
+        "\"format\":\"json\"}");
+    char *in_m_url = extract_text_content(resp_m_url);
+    ASSERT_NOT_NULL(in_m_url);
+    yyjson_doc *doc_m_url = yyjson_read(in_m_url, strlen(in_m_url), 0);
+    ASSERT_NOT_NULL(doc_m_url);
+    yyjson_val *root_m_url = yyjson_doc_get_root(doc_m_url);
+    yyjson_val *row_mc_url =
+        trace_grouped_row_named(yyjson_obj_get(root_m_url, "callers"), "m_caller", NULL);
+    ASSERT_NOT_NULL(row_mc_url);
+    yyjson_val *args_mc_url = yyjson_arr_get(row_mc_url, 2);
+    ASSERT_EQ(yyjson_arr_size(args_mc_url), 1);
+    ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(yyjson_arr_get(args_mc_url, 0), "e")), "u");
+    yyjson_doc_free(doc_m_url);
+    free(in_m_url);
+    free(resp_m_url);
+
+    char *resp_m_tok = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"app.Client.fetch\","
+        "\"direction\":\"inbound\",\"mode\":\"data_flow\",\"parameter_name\":\"token\","
+        "\"format\":\"json\"}");
+    char *in_m_tok = extract_text_content(resp_m_tok);
+    ASSERT_NOT_NULL(in_m_tok);
+    yyjson_doc *doc_m_tok = yyjson_read(in_m_tok, strlen(in_m_tok), 0);
+    ASSERT_NOT_NULL(doc_m_tok);
+    yyjson_val *root_m_tok = yyjson_doc_get_root(doc_m_tok);
+    yyjson_val *row_mc_tok =
+        trace_grouped_row_named(yyjson_obj_get(root_m_tok, "callers"), "m_caller", NULL);
+    ASSERT_NOT_NULL(row_mc_tok);
+    yyjson_val *args_mc_tok = yyjson_arr_get(row_mc_tok, 2);
+    ASSERT_EQ(yyjson_arr_size(args_mc_tok), 1);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(yyjson_arr_get(args_mc_tok, 0), "i")), 1);
+    yyjson_doc_free(doc_m_tok);
+    free(in_m_tok);
+    free(resp_m_tok);
+
+    /* Outbound from cls method Runner.run(tok) -> Client.fetch(i:1 -> token) -> m_sink(token). */
+    char *resp_m_out = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"app.Runner.run\","
+        "\"direction\":\"outbound\",\"mode\":\"data_flow\",\"parameter_name\":\"tok\","
+        "\"format\":\"json\"}");
+    char *in_m_out = extract_text_content(resp_m_out);
+    ASSERT_NOT_NULL(in_m_out);
+    yyjson_doc *doc_m_out = yyjson_read(in_m_out, strlen(in_m_out), 0);
+    ASSERT_NOT_NULL(doc_m_out);
+    yyjson_val *root_m_out = yyjson_doc_get_root(doc_m_out);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root_m_out, "callees_total")), 2);
+    ASSERT_NOT_NULL(trace_grouped_row_named(yyjson_obj_get(root_m_out, "callees"), "fetch", NULL));
+    ASSERT_NOT_NULL(trace_grouped_row_named(yyjson_obj_get(root_m_out, "callees"), "m_sink", NULL));
+    yyjson_doc_free(doc_m_out);
+    free(in_m_out);
+    free(resp_m_out);
+
+    /* 7. Python *args makes later parameters keyword-only (not matched positionally). */
+    cbm_node_t gather = {
+        .project = project,
+        .label = "Function",
+        .name = "gather",
+        .qualified_name = "app.gather",
+        .file_path = "app.py",
+        .start_line = 50,
+        .end_line = 52,
+        .properties_json =
+            "{\"param_names\":[\"a\",\"token\"],\"signature\":\"(a, *args, token=None)\"}",
+    };
+    cbm_node_t g_pos = {
+        .project = project,
+        .label = "Function",
+        .name = "g_pos",
+        .qualified_name = "app.g_pos",
+        .file_path = "app.py",
+        .start_line = 54,
+        .end_line = 55,
+        .properties_json = "{\"param_names\":[\"t\"]}",
+    };
+    cbm_node_t g_kw = {
+        .project = project,
+        .label = "Function",
+        .name = "g_kw",
+        .qualified_name = "app.g_kw",
+        .file_path = "app.py",
+        .start_line = 57,
+        .end_line = 58,
+        .properties_json = "{\"param_names\":[\"t\"]}",
+    };
+    cbm_node_t g_sink = {
+        .project = project,
+        .label = "Function",
+        .name = "g_sink",
+        .qualified_name = "app.g_sink",
+        .file_path = "app.py",
+        .start_line = 60,
+        .end_line = 61,
+        .properties_json = "{\"param_names\":[\"s\"]}",
+    };
+    int64_t gather_id = cbm_store_upsert_node(store, &gather);
+    int64_t gpos_id = cbm_store_upsert_node(store, &g_pos);
+    int64_t gkw_id = cbm_store_upsert_node(store, &g_kw);
+    int64_t gsink_id = cbm_store_upsert_node(store, &g_sink);
+    ASSERT_GT(gather_id, 0);
+    ASSERT_GT(gpos_id, 0);
+    ASSERT_GT(gkw_id, 0);
+    ASSERT_GT(gsink_id, 0);
+
+    cbm_edge_t vararg_edges[] = {
+        {.project = project,
+         .source_id = gpos_id,
+         .target_id = gather_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"e\":\"1\"},{\"i\":1,\"e\":\"t\"}]}"},
+        {.project = project,
+         .source_id = gkw_id,
+         .target_id = gather_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"e\":\"1\"},{\"k\":\"token\",\"e\":\"t\"}]}"},
+        {.project = project,
+         .source_id = gather_id,
+         .target_id = gsink_id,
+         .type = "CALLS",
+         .properties_json = "{\"args\":[{\"i\":0,\"e\":\"token\"}]}"},
+    };
+    for (size_t i = 0; i < sizeof(vararg_edges) / sizeof(vararg_edges[0]); i++) {
+        ASSERT_GT(cbm_store_insert_edge(store, &vararg_edges[i]), 0);
+    }
+
+    char *resp_va_in = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"app.gather\","
+        "\"direction\":\"inbound\",\"mode\":\"data_flow\",\"parameter_name\":\"token\","
+        "\"format\":\"json\"}");
+    char *in_va_in = extract_text_content(resp_va_in);
+    ASSERT_NOT_NULL(in_va_in);
+    yyjson_doc *doc_va_in = yyjson_read(in_va_in, strlen(in_va_in), 0);
+    ASSERT_NOT_NULL(doc_va_in);
+    yyjson_val *root_va_in = yyjson_doc_get_root(doc_va_in);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root_va_in, "callers_total")), 1);
+    ASSERT_NOT_NULL(trace_grouped_row_named(yyjson_obj_get(root_va_in, "callers"), "g_kw", NULL));
+    ASSERT_NULL(trace_grouped_row_named(yyjson_obj_get(root_va_in, "callers"), "g_pos", NULL));
+    yyjson_doc_free(doc_va_in);
+    free(in_va_in);
+    free(resp_va_in);
+
+    char *resp_va_out = cbm_mcp_handle_tool(
+        srv, "trace_path",
+        "{\"project\":\"trace-param-filter-3281\",\"function_name\":\"app.g_pos\","
+        "\"direction\":\"outbound\",\"mode\":\"data_flow\",\"parameter_name\":\"t\","
+        "\"format\":\"json\"}");
+    char *in_va_out = extract_text_content(resp_va_out);
+    ASSERT_NOT_NULL(in_va_out);
+    yyjson_doc *doc_va_out = yyjson_read(in_va_out, strlen(in_va_out), 0);
+    ASSERT_NOT_NULL(doc_va_out);
+    yyjson_val *root_va_out = yyjson_doc_get_root(doc_va_out);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root_va_out, "callees_total")), 1);
+    ASSERT_NOT_NULL(
+        trace_grouped_row_named(yyjson_obj_get(root_va_out, "callees"), "gather", NULL));
+    ASSERT_NULL(trace_grouped_row_named(yyjson_obj_get(root_va_out, "callees"), "g_sink", NULL));
+    yyjson_doc_free(doc_va_out);
+    free(in_va_out);
+    free(resp_va_out);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 SUITE(mcp) {
     RUN_TEST(tool_check_index_coverage_parse_gap_precedes_unresolved_calls);
     RUN_TEST(index_repository_async_and_status_refused_without_daemon_issue2144);
@@ -29480,6 +30542,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_totals_respect_test_filter_tests_root_subtree_issue1294);
     RUN_TEST(tool_get_architecture_cycles_detects_scc);
     RUN_TEST(tool_get_code_snippet_clips_whole_file_node);
+    RUN_TEST(tool_get_code_snippet_file_node_uses_actual_line_count_issue2791);
     RUN_TEST(tool_get_code_snippet_pages_markdown_section_body);
     RUN_TEST(tool_get_code_snippet_omits_over_budget_whole_line);
     RUN_TEST(tool_get_code_snippet_pages_outline_rows_to_exact_budget);
@@ -29815,6 +30878,7 @@ SUITE(mcp) {
     /* search_code: every match resolves inside the project root */
     RUN_TEST(search_code_matches_stay_inside_project_root);
     RUN_TEST(search_code_drops_walker_hits_that_resolve_outside_root);
+    RUN_TEST(trace_path_data_flow_filters_by_parameter_name_issue3281);
 }
 
 /* Subprocess, fork, supervisor, recovery, and deadline-sensitive MCP tests.
@@ -29838,6 +30902,10 @@ SUITE(mcp_supervisor) {
     RUN_TEST(index_worker_limit_never_reported_after_its_own_publication);
     RUN_TEST(index_worker_resource_response_reports_preservation_for_the_request);
     RUN_TEST(index_bg_paths_route_through_supervisor_issue832);
+    RUN_TEST(index_supervised_path_unmarked_host_returns_null_issue1118);
+    RUN_TEST(index_supervised_path_unmarked_host_disabled_returns_null_issue1118);
+    RUN_TEST(index_supervised_path_active_worker_returns_null_issue1118);
+    RUN_TEST(index_supervised_path_marked_host_contract_issue1118);
     RUN_TEST(index_second_inprocess_run_survives_issue773);
     RUN_TEST(index_recovery_parallel_quarantines_crasher);
     RUN_TEST(index_recovery_quarantines_exit_nonzero);

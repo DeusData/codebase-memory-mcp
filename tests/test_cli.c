@@ -213,7 +213,11 @@ TEST(cli_quiet_suppresses_ordinary_diagnostics_but_preserves_errors) {
     size_t rendered_size = fread(rendered, 1, sizeof(rendered) - 1, out);
     (void)fclose(out);
     ASSERT_TRUE(rendered_size > 0);
-    ASSERT_STR_EQ(rendered, "level=error msg=quiet.error detail=keep\n");
+    char *ts = strstr(rendered, " ts=");
+    ASSERT_NOT_NULL(ts);
+    ASSERT_STR_EQ(strchr(ts, '\n'), "\n");
+    *ts = '\0';
+    ASSERT_STR_EQ(rendered, "level=error msg=quiet.error detail=keep");
     PASS();
 }
 
@@ -9510,11 +9514,19 @@ TEST(cli_existing_agents_install_durable_child_context) {
         snprintf(path, sizeof(path), "%s/%s", tmpdir, dirs[i]);
         test_mkdirp(path);
     }
+    /* #3298: OpenClaw retired TOOLS.md. A block left there by an older release
+     * must be removed on install while the user's own notes stay. */
+    snprintf(path, sizeof(path), "%s/.openclaw/workspace", tmpdir);
+    test_mkdirp(path);
+    snprintf(path, sizeof(path), "%s/.openclaw/workspace/TOOLS.md", tmpdir);
+    write_test_file(path, "# My notes\n\n<!-- codebase-memory-mcp:start -->\nold block\n"
+                          "<!-- codebase-memory-mcp:end -->\n");
 
     char *plan = cbm_build_install_plan_json(tmpdir, "/usr/local/bin/codebase-memory-mcp");
     const char *const planned[] = {
-        "/.openclaw/workspace/AGENTS.md",     "/.openclaw/workspace/TOOLS.md",
-        "/.kiro/steering/codebase-memory.md", "/.config/opencode/AGENTS.md",
+        "/.openclaw/workspace/AGENTS.md",
+        "/.kiro/steering/codebase-memory.md",
+        "/.config/opencode/AGENTS.md",
 #ifdef _WIN32
         "/AppData/Roaming/Zed/AGENTS.md",
 #else
@@ -9525,6 +9537,7 @@ TEST(cli_existing_agents_install_durable_child_context) {
     for (size_t i = 0; plan_ok && i < sizeof(planned) / sizeof(planned[0]); i++) {
         plan_ok = strstr(plan, planned[i]) != NULL;
     }
+    plan_ok = plan_ok && strstr(plan, "TOOLS.md") == NULL;
     free(plan);
 
     cbm_install_agent_configs(tmpdir, "/usr/local/bin/codebase-memory-mcp", false, false);
@@ -9533,7 +9546,9 @@ TEST(cli_existing_agents_install_durable_child_context) {
     snprintf(path, sizeof(path), "%s/.openclaw/workspace/AGENTS.md", tmpdir);
     files_ok = files_ok && test_file_contains_all(path, durable, 4);
     snprintf(path, sizeof(path), "%s/.openclaw/workspace/TOOLS.md", tmpdir);
-    files_ok = files_ok && test_file_contains_all(path, durable, 4);
+    const char *tools = read_test_file(path);
+    files_ok = files_ok && tools && strstr(tools, "# My notes") &&
+               !strstr(tools, "codebase-memory-mcp:start") && !strstr(tools, "old block");
     const char *const compaction[] = {"postCompactionSections",
                                       "Codebase Knowledge Graph (codebase-memory-mcp)"};
     snprintf(path, sizeof(path), "%s/.openclaw/openclaw.json", tmpdir);
@@ -17001,6 +17016,37 @@ TEST(cli_hook_augment_bash_pattern_extractor) {
 
     PASS();
 }
+
+/* #2859: an assignment ended by a command separator is its own statement, not
+ * a prefix of the grep after it, and an inverted match names what is excluded. */
+TEST(cli_hook_augment_bash_log_filter_is_no_search) {
+    char out[256];
+    ASSERT_FALSE(cbm_hook_augment_parse_bash_pattern_for_testing(
+        "LOG=/repo/.agent-artifacts/run.log; grep -v '/.cache/uv/archive-v0/' $LOG | grep -v fnm",
+        out, sizeof(out)));
+    ASSERT_FALSE(cbm_hook_augment_parse_bash_pattern_for_testing("LOG=run.log && grep Foo $LOG",
+                                                                 out, sizeof(out)));
+    ASSERT_FALSE(cbm_hook_augment_parse_bash_pattern_for_testing("LOG=run.log\ngrep Foo $LOG", out,
+                                                                 sizeof(out)));
+    ASSERT_FALSE(
+        cbm_hook_augment_parse_bash_pattern_for_testing("grep -v fnm run.log", out, sizeof(out)));
+    ASSERT_FALSE(cbm_hook_augment_parse_bash_pattern_for_testing("rg -nv fnm .", out, sizeof(out)));
+    ASSERT_FALSE(cbm_hook_augment_parse_bash_pattern_for_testing("rg --invert-match fnm .", out,
+                                                                 sizeof(out)));
+
+    /* A search followed by a pipe or a list still reads its own pattern. */
+    ASSERT_TRUE(cbm_hook_augment_parse_bash_pattern_for_testing(
+        "rg -n CreateStripeCheckout src|head", out, sizeof(out)));
+    ASSERT_STR_EQ(out, "CreateStripeCheckout");
+    ASSERT_TRUE(cbm_hook_augment_parse_bash_pattern_for_testing(
+        "grep -e CreateStripeCheckout .; grep -e Other .", out, sizeof(out)));
+    ASSERT_STR_EQ(out, "CreateStripeCheckout");
+    ASSERT_TRUE(cbm_hook_augment_parse_bash_pattern_for_testing("rg 'Create;Stripe|Checkout' .",
+                                                                out, sizeof(out)));
+    ASSERT_STR_EQ(out, "Create;Stripe|Checkout");
+    PASS();
+}
+
 TEST(cli_hook_augment_coverage_requests_machine_json) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-hook-coverage-json-XXXXXX");
@@ -22640,6 +22686,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_hook_augment_drift_reminder_counts_searches);
     RUN_TEST(cli_hook_augment_bash_long_words);
     RUN_TEST(cli_hook_augment_bash_pattern_extractor);
+    RUN_TEST(cli_hook_augment_bash_log_filter_is_no_search);
     RUN_TEST(cli_hook_augment_coverage_requests_machine_json);
     RUN_TEST(cli_hook_augment_lifecycle_output_contract);
     RUN_TEST(cli_hook_augment_subagent_tier_router_contract);

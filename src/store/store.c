@@ -12055,7 +12055,17 @@ char *cbm_adr_splice_section(const char *content, const char *name, const char *
             separator = adr_dominant_eol(doc, doc_len);
             ws_len = strlen(separator);
         }
-        size_t total = find.body_start + body_len + ws_len + (doc_len - find.body_end);
+        const char *heading_eol = "";
+        size_t heading_eol_len = 0;
+        /* An EOF heading with no trailing newline ends at body_start. Break
+         * before the new body so it does not fuse onto the heading line. */
+        if (body_len > 0 && find.body_start > 0 && doc[find.body_start - SKIP_ONE] != '\n') {
+            heading_eol =
+                (doc[find.body_start - SKIP_ONE] == '\r') ? "\n" : adr_dominant_eol(doc, doc_len);
+            heading_eol_len = strlen(heading_eol);
+        }
+        size_t total =
+            find.body_start + heading_eol_len + body_len + ws_len + (doc_len - find.body_end);
         out = malloc(total + SKIP_ONE);
         if (!out) {
             return NULL;
@@ -12063,6 +12073,8 @@ char *cbm_adr_splice_section(const char *content, const char *name, const char *
         size_t at = 0;
         memcpy(out, doc, find.body_start);
         at += find.body_start;
+        memcpy(out + at, heading_eol, heading_eol_len);
+        at += heading_eol_len;
         memcpy(out + at, body, body_len);
         at += body_len;
         memcpy(out + at, separator, ws_len);
