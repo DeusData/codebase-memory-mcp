@@ -4224,8 +4224,7 @@ static bool class_is_partial(TSNode decl, const char *source, CBMLanguage lang) 
     uint32_t n = ts_node_child_count(decl);
     for (uint32_t i = 0; i < n; i++) {
         TSNode m = ts_node_child(decl, i);
-        if (strcmp(ts_node_type(m), modifier_kind) == 0 &&
-            node_text_is_ci(m, source, "partial")) {
+        if (strcmp(ts_node_type(m), modifier_kind) == 0 && node_text_is_ci(m, source, "partial")) {
             return true;
         }
     }
