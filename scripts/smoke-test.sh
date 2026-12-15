@@ -1031,8 +1031,8 @@ if ! python3 "$REPO_ROOT/scripts/test_mcp_interactive.py" \
 fi
 echo "OK: clean shutdown"
 
-# 4b: No residual processes (skip on Windows/MSYS2 where pgrep may not work)
-if command -v pgrep &>/dev/null && [ "$(uname)" != "MINGW64_NT" ] 2>/dev/null; then
+# 4b: No residual processes (only when pgrep is available)
+if command -v pgrep &>/dev/null; then
   # Give a moment for any child processes to clean up
   sleep 1
   RESIDUAL=$(pgrep -f "codebase-memory-mcp.*cli" 2>/dev/null | wc -l | tr -d ' \n' || echo "0")
@@ -3585,14 +3585,12 @@ retire_account_daemon "9b-8-cleanup"
 smoke_rmtree "$DBL_HOME"
 
 # 9b-9: Non-interactive update must not hang (no variant prompt exists since #1538)
-if [ "$(uname -s)" != "MINGW64_NT" ] 2>/dev/null; then
-  NONINT_OUT=$(echo "" | "$BINARY" update --dry-run 2>&1) || true
-  if echo "$NONINT_OUT" | grep -qi 'terminal\|requires.*flag\|error'; then
-    echo "OK 9b-9: non-interactive update fails with clear error"
-  else
-    # Dry-run may still complete if no variant prompt needed
-    echo "OK 9b-9: non-interactive update handled gracefully"
-  fi
+NONINT_OUT=$(echo "" | "$BINARY" update --dry-run 2>&1) || true
+if echo "$NONINT_OUT" | grep -qi 'terminal\|requires.*flag\|error'; then
+  echo "OK 9b-9: non-interactive update fails with clear error"
+else
+  # Dry-run may still complete if no variant prompt needed
+  echo "OK 9b-9: non-interactive update handled gracefully"
 fi
 
 retire_account_daemon "9-cleanup"
