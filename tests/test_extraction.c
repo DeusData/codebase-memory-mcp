@@ -19433,6 +19433,45 @@ TEST(vb_receiver_type_chained_call_root_unknown) {
     PASS();
 }
 
+TEST(vb_receiver_type_self_named_root_resolves_member) {
+    /* Generated code spells the enclosing class instead of Me:
+     * `ARListBase.__attributes.Add(...)` inside class ARListBase goes through
+     * the field's declared type — never an Add of ARListBase's ancestry. */
+    ASSERT_EQ(vb_assert_receiver_type("Class ARListBase\n"
+                                      "    Private Shared __attributes As NxAttributeCollection\n"
+                                      "    Public Sub Init()\n"
+                                      "        ARListBase.__attributes.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "ARListBase.__attributes.Add", "NxAttributeCollection"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_self_named_root_unknown_member_is_empty) {
+    /* The class does not declare the member: external — empty marker. */
+    ASSERT_EQ(vb_assert_receiver_type("Class ARListBase\n"
+                                      "    Public Sub Init()\n"
+                                      "        ARListBase.__attributes.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "ARListBase.__attributes.Add", ""),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_foreign_root_deep_chain_absent) {
+    /* `Other.X.M(...)`: the intermediate member's type is unread here. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Other.Items.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "Other.Items.Add", NULL),
+              0);
+    PASS();
+}
+
 TEST(vb_receiver_type_bare_call_absent) {
     ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
                                       "    Public Sub Go()\n"
@@ -19913,6 +19952,9 @@ SUITE(extraction) {
     RUN_TEST(vb_receiver_type_me_chain_unknown_member_is_empty);
     RUN_TEST(vb_receiver_type_uppercase_root_is_type);
     RUN_TEST(vb_receiver_type_chained_call_root_unknown);
+    RUN_TEST(vb_receiver_type_self_named_root_resolves_member);
+    RUN_TEST(vb_receiver_type_self_named_root_unknown_member_is_empty);
+    RUN_TEST(vb_receiver_type_foreign_root_deep_chain_absent);
     RUN_TEST(vb_receiver_type_bare_call_absent);
     RUN_TEST(vb_receiver_type_mybase_from_inherits);
     RUN_TEST(vb_receiver_type_mybase_without_inherits_absent);

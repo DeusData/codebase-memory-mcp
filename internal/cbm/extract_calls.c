@@ -2192,7 +2192,41 @@ static char *vb_receiver_type(CBMExtractCtx *ctx, TSNode node) {
         }
         /* Nothing binds the root: an upper-case spelling names a type
          * (String.Format), a lower-case one an undeclared value — unknown. */
-        return (name[0] >= 'A' && name[0] <= 'Z') ? name : NULL;
+        if (name[0] < 'A' || name[0] > 'Z') {
+            return NULL;
+        }
+        if (ts_node_is_null(above)) {
+            return name; /* Root.Member(...) — a call on the type itself */
+        }
+        /* A deeper chain (Root.X.Member(...)) goes through an intermediate
+         * member, not the type. Generated code spells the enclosing class
+         * instead of Me (`ARListBase.__attributes.Add(...)` inside class
+         * ARListBase): resolve the member like a Me chain, so the declared
+         * type of __attributes (a framework collection, in that audit) is
+         * what the call binds — never an Add of the root's ancestry. On a
+         * foreign root the intermediate member's type is unread here. */
+        if (!ts_node_is_null(class_node)) {
+            TSNode class_name = ts_node_child_by_field_name(class_node, TS_FIELD("name"));
+            char *ctext = ts_node_is_null(class_name)
+                              ? NULL
+                              : cbm_node_text(ctx->arena, class_name, ctx->source);
+            if (vb_name_eq(ctext, name)) {
+                TSNode member = ts_node_child_by_field_name(above, TS_FIELD("member"));
+                if (ts_node_is_null(member)) {
+                    return NULL;
+                }
+                char *mtext = cbm_node_text(ctx->arena, member, ctx->source);
+                const vb_binding_t *b =
+                    vb_binding_find(vb_scope_types_for(ctx, class_node, true), mtext);
+                if (b && b->type) {
+                    return (char *)b->type;
+                }
+                /* The class does not declare the member: external, refuse
+                 * a name-only pick, as for a Me chain. */
+                return cbm_arena_strndup(ctx->arena, "", 0);
+            }
+        }
+        return NULL;
     }
     /* A call-result or other expression root carries no declared type. */
     return NULL;
