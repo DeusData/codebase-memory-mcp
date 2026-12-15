@@ -5696,13 +5696,13 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
              * A strong same-module bind keeps working (R2). */
             if (ctx->language == CBM_LANG_VISUALBASIC && call.callee_name &&
                 !strchr(call.callee_name, '.')) {
-                TSNode callee = ts_node_child_by_field_name(node, TS_FIELD("function"));
-                if (ts_node_is_null(callee)) {
-                    callee = ts_node_child_by_field_name(node, TS_FIELD("array"));
+                TSNode fn_callee = ts_node_child_by_field_name(node, TS_FIELD("function"));
+                if (ts_node_is_null(fn_callee)) {
+                    fn_callee = ts_node_child_by_field_name(node, TS_FIELD("array"));
                 }
-                if (!ts_node_is_null(callee) &&
-                    strcmp(ts_node_type(callee), "member_access_expression") == 0) {
-                    TSNode object = ts_node_child_by_field_name(callee, TS_FIELD("object"));
+                if (!ts_node_is_null(fn_callee) &&
+                    strcmp(ts_node_type(fn_callee), "member_access_expression") == 0) {
+                    TSNode object = ts_node_child_by_field_name(fn_callee, TS_FIELD("object"));
                     const char *object_kind = ts_node_is_null(object) ? "" : ts_node_type(object);
                     if (strcmp(object_kind, "me_expression") == 0 ||
                         strcmp(object_kind, "myclass_expression") == 0) {
