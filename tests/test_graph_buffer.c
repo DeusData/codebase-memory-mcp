@@ -191,9 +191,10 @@ TEST(gbuf_partial_class_merge_stress) {
                      qn % 5);
             break;
         case 1:
-            snprintf(props, sizeof(props),
-                     "{\"base_classes\":[\"Base%d\",\"IFoo\"],\"variants\":[],\"partial\":\"true\"}",
-                     qn % 5);
+            snprintf(
+                props, sizeof(props),
+                "{\"base_classes\":[\"Base%d\",\"IFoo\"],\"variants\":[],\"partial\":\"true\"}",
+                qn % 5);
             break;
         case 2:
             snprintf(props, sizeof(props), "{\"lines\":%d,\"partial\":\"true\"}", i);
