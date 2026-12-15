@@ -5702,55 +5702,6 @@ static bool vb_qn_owns_type(const char *qn, const char *leaf) {
     return false;
 }
 
-cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const char *callee_name,
-                                                  const char *receiver_type, const char *module_qn,
-                                                  const char **import_map_vals,
-                                                  int import_map_count, bool caller_test) {
-    if (!r || !callee_name || !receiver_type || !receiver_type[0]) {
-        return empty_result();
-    }
-    /* The declared type may be qualified (`A.B.Helper`): the leaf names the
-     * type, the segments qualify it within the project. */
-    const char *leaf = strrchr(receiver_type, '.');
-    leaf = leaf ? leaf + SKIP_ONE : receiver_type;
-    const qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(callee_name));
-    if (!arr || arr->count == 0) {
-        return empty_result();
-    }
-    char *matches[REG_MAX_CANDIDATES];
-    uint8_t match_test[REG_MAX_CANDIDATES];
-    uint8_t match_lang[REG_MAX_CANDIDATES];
-    const uint8_t *flags = qn_test_flags(arr);
-    const uint8_t *langs = qn_lang_flags(arr);
-    int n = 0;
-    for (int i = 0; i < arr->count && n < REG_MAX_CANDIDATES; i++) {
-        if (!vb_qn_owns_type(arr->items[i], leaf)) {
-            continue;
-        }
-        /* A call only ever targets a routine: same-named Fields/Variables or
-         * the type itself must not displace the member. */
-        const char *label = cbm_registry_label_of(r, arr->items[i]);
-        if (label && strcmp(label, "Method") != 0 && strcmp(label, "Function") != 0) {
-            continue;
-        }
-        matches[n] = arr->items[i];
-        match_test[n] = flags[i];
-        match_lang[n] = langs ? langs[i] : (uint8_t)CBM_LANG_COUNT;
-        n++;
-    }
-    if (n == 0) {
-        return empty_result();
-    }
-    const char *best =
-        best_by_import_distance(r, (const char **)matches, match_test, langs ? match_lang : NULL, n,
-                                module_qn, caller_test);
-    if (!best) {
-        return empty_result();
-    }
-    double conf = candidate_count_penalty(CONF_VB_RECEIVER_TYPE, n);
-    return (cbm_resolution_t){best, "vb_receiver_type", conf, n};
-}
-
 /* ── VB.NET member-access receiver ownership (TZ member-access-resolution) ──
  * Whether the receiver of a member-access reference names an owner of the
  * candidate: directly when the receiver's leaf is a segment of the
@@ -6097,6 +6048,86 @@ static bool vb_closure_owns(const vb_owner_closure_t *c, const char *candidate_q
         }
     }
     return false;
+}
+
+/* The declared type's ownership closure for a receiver-typed call: the type
+ * leaf plus its Inherits chain from the prebuilt cache, so `Dim d As
+ * DerivedHelper` + `d.Run()` reaches a Run declared in BaseHelper. Without
+ * the cache (registry tests, one-off tools) it is the declared type leaf
+ * alone — the fallback walk needs the graph buffer, which this resolver
+ * does not receive. */
+static void vb_declared_type_closure(const cbm_registry_t *r, const char *type_leaf,
+                                     vb_owner_closure_t *c) {
+    memset(c, 0, sizeof(*c));
+    c->r = r;
+    c->gbuf = NULL;
+    vb_closure_add_leaf(c, type_leaf);
+    if (!r->vb_base_closures) {
+        return;
+    }
+    const qn_array_t *arr = cbm_ht_get(r->by_name, type_leaf);
+    if (!arr) {
+        return;
+    }
+    for (int k = 0; k < arr->count; k++) {
+        if (!vb_bc_label_class_like(cbm_registry_label_of(r, arr->items[k]))) {
+            continue;
+        }
+        vb_closure_walk(c, arr->items[k], 0);
+    }
+}
+
+cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const char *callee_name,
+                                                  const char *receiver_type, const char *module_qn,
+                                                  const char **import_map_vals,
+                                                  int import_map_count, bool caller_test) {
+    if (!r || !callee_name || !receiver_type || !receiver_type[0]) {
+        return empty_result();
+    }
+    /* The declared type may be qualified (`A.B.Helper`): the leaf names the
+     * type, the segments qualify it within the project. */
+    const char *leaf = strrchr(receiver_type, '.');
+    leaf = leaf ? leaf + SKIP_ONE : receiver_type;
+    const qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(callee_name));
+    if (!arr || arr->count == 0) {
+        return empty_result();
+    }
+    vb_owner_closure_t closure;
+    vb_declared_type_closure(r, leaf, &closure);
+    char *matches[REG_MAX_CANDIDATES];
+    uint8_t match_test[REG_MAX_CANDIDATES];
+    uint8_t match_lang[REG_MAX_CANDIDATES];
+    const uint8_t *flags = qn_test_flags(arr);
+    const uint8_t *langs = qn_lang_flags(arr);
+    int n = 0;
+    for (int i = 0; i < arr->count && n < REG_MAX_CANDIDATES; i++) {
+        /* The owner is the declared type or anything it inherits from. A
+         * truncated closure fails open, as everywhere else. */
+        if (!closure.truncated && !vb_closure_owns(&closure, arr->items[i])) {
+            continue;
+        }
+        /* A call only ever targets a routine: same-named Fields/Variables or
+         * the type itself must not displace the member. */
+        const char *label = cbm_registry_label_of(r, arr->items[i]);
+        if (label && strcmp(label, "Method") != 0 && strcmp(label, "Function") != 0) {
+            continue;
+        }
+        matches[n] = arr->items[i];
+        match_test[n] = flags[i];
+        match_lang[n] = langs ? langs[i] : (uint8_t)CBM_LANG_COUNT;
+        n++;
+    }
+    if (n == 0) {
+        return empty_result();
+    }
+    const char *best =
+        best_by_import_distance(r, (const char **)matches, match_test, langs ? match_lang : NULL, n,
+                                module_qn, caller_test);
+    if (!best) {
+        return empty_result();
+    }
+    double conf = candidate_count_penalty(CONF_VB_RECEIVER_TYPE, n);
+    return (cbm_resolution_t){best, "vb_receiver_type", conf, n};
 }
 
 bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,

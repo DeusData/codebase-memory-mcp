@@ -14516,6 +14516,50 @@ TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel) {
     PASS();
 }
 
+/* The declared type alone is not enough: `Dim d As DerivedHelper` + `d.Run()`
+ * with Run declared in BaseHelper must still bind, through the declared
+ * type's Inherits closure. */
+static int vb_assert_inherited_receiver(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_inh_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Helpers.vb",
+                    "Public Class BaseHelper\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class DerivedHelper\n    Inherits BaseHelper\nEnd Class\n"
+                    "Public Class OtherHelper\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "FileC.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim d As DerivedHelper = New DerivedHelper()\n"
+                    "        d.Run(1)\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".BaseHelper.Run", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".OtherHelper.Run", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_receiver_type_binds_inherited_member) {
+    ASSERT_EQ(vb_assert_inherited_receiver(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel) {
+    ASSERT_EQ(vb_assert_inherited_receiver(true), 0);
+    PASS();
+}
+
 static int vb_assert_me_chain_refuses_name_guess(bool parallel) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_me_XXXXXX");
@@ -42207,6 +42251,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed_parallel);
     RUN_TEST(pipeline_go_parallel_field_hint_requires_owner_segment);
     RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner);
+    RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member);
+    RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel);
     RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel);
     RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess);
     RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess_parallel);
