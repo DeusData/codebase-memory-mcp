@@ -1488,6 +1488,17 @@ static char *gb_union_base_classes(const char *winner, const char *loser) {
 
 static const char *gb_partial_merge_node_props(cbm_gbuf_node_t *existing, const char *arrival,
                                                bool arrival_wins) {
+    /* The union is only valid between PARTS of one partial type (VB.NET
+     * Partial Class, C# partial class — extraction records the modifier as
+     * "partial":"true", and both languages require it on every part). Two
+     * same-named non-partial classes in one file (Python classes in
+     * try/except branches, C++ types under #if) must keep the winning
+     * declaration's own base list, not both. */
+    static const char PARTIAL[] = "\"partial\":\"true\"";
+    if (!arrival || !existing->properties_json || !strstr(arrival, PARTIAL) ||
+        !strstr(existing->properties_json, PARTIAL)) {
+        return arrival;
+    }
     char *merged = arrival_wins ? gb_union_base_classes(arrival, existing->properties_json)
                                 : gb_union_base_classes(existing->properties_json, arrival);
     if (!merged) {

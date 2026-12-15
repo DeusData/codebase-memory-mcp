@@ -110,9 +110,9 @@ TEST(gbuf_partial_class_keeps_losing_partial_base_classes) {
     /* VB.NET partial classes: the same-file collision rule keeps the LAST
      * partial's span/props; the Inherits clause usually sits in an earlier
      * partial. Its base_classes must survive on the winning node. */
-    const char *with_bases = "{\"base_classes\":[\"RMHomeConstBase\"]}";
-    const char *empty_partial = "{\"variants\":[]}";
-    const char *with_other = "{\"base_classes\":[\"ICloneable\"]}";
+    const char *with_bases = "{\"base_classes\":[\"RMHomeConstBase\"],\"partial\":\"true\"}";
+    const char *empty_partial = "{\"variants\":[],\"partial\":\"true\"}";
+    const char *with_other = "{\"base_classes\":[\"ICloneable\"],\"partial\":\"true\"}";
     /* 1. bases in the losing (earlier) partial → unioned into the winner */
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
     cbm_gbuf_upsert_node(gb, "Class", "RMHomeConst", "test.Mod.RMHomeConst", "RMHomeConst.vb", 34,
@@ -146,6 +146,34 @@ TEST(gbuf_partial_class_keeps_losing_partial_base_classes) {
     PASS();
 }
 
+TEST(gbuf_non_partial_collision_keeps_one_base) {
+    /* Two same-named classes in one file that are NOT partial parts (Python
+     * classes in try/except branches, C++ types under #if): the winner keeps
+     * only its own base list; the loser's base must not leak onto it. */
+    const char *first = "{\"base_classes\":[\"BaseA\"]}";
+    const char *second = "{\"base_classes\":[\"BaseB\"]}";
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    cbm_gbuf_upsert_node(gb, "Class", "Dup", "test.mod.Dup", "dup.py", 10, 20, first);
+    cbm_gbuf_upsert_node(gb, "Class", "Dup", "test.mod.Dup", "dup.py", 30, 40, second);
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gb, "test.mod.Dup");
+    ASSERT_NOT_NULL(n);
+    ASSERT_EQ(n->start_line, 30);
+    ASSERT_NOT_NULL(strstr(n->properties_json, "\"base_classes\":[\"BaseB\"]"));
+    ASSERT_NULL(strstr(n->properties_json, "BaseA"));
+    cbm_gbuf_free(gb);
+    /* One part marked partial, the other not: still no union. */
+    gb = cbm_gbuf_new("test", "/tmp");
+    cbm_gbuf_upsert_node(gb, "Class", "Dup", "test.mod.Dup", "dup.vb", 10, 20,
+                         "{\"base_classes\":[\"BaseA\"],\"partial\":\"true\"}");
+    cbm_gbuf_upsert_node(gb, "Class", "Dup", "test.mod.Dup", "dup.vb", 30, 40, second);
+    n = cbm_gbuf_find_by_qn(gb, "test.mod.Dup");
+    ASSERT_NOT_NULL(n);
+    ASSERT_NOT_NULL(strstr(n->properties_json, "\"base_classes\":[\"BaseB\"]"));
+    ASSERT_NULL(strstr(n->properties_json, "BaseA"));
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 TEST(gbuf_partial_class_merge_stress) {
     /* Scale repro for the 3E crash: many same-QN collisions with and
      * without base_classes, mixed spans and labels, one buffer. ASan
@@ -159,17 +187,19 @@ TEST(gbuf_partial_class_merge_stress) {
         snprintf(name, sizeof(name), "test.Mod.C%d", qn);
         switch (i % 4) {
         case 0:
-            snprintf(props, sizeof(props), "{\"base_classes\":[\"Base%d\"]}", qn % 5);
+            snprintf(props, sizeof(props), "{\"base_classes\":[\"Base%d\"],\"partial\":\"true\"}",
+                     qn % 5);
             break;
         case 1:
             snprintf(props, sizeof(props),
-                     "{\"base_classes\":[\"Base%d\",\"IFoo\"],\"variants\":[]}", qn % 5);
+                     "{\"base_classes\":[\"Base%d\",\"IFoo\"],\"variants\":[],\"partial\":\"true\"}",
+                     qn % 5);
             break;
         case 2:
-            snprintf(props, sizeof(props), "{\"lines\":%d}", i);
+            snprintf(props, sizeof(props), "{\"lines\":%d,\"partial\":\"true\"}", i);
             break;
         default:
-            snprintf(props, sizeof(props), "{}");
+            snprintf(props, sizeof(props), "{\"partial\":\"true\"}");
             break;
         }
         ASSERT_GT(cbm_gbuf_upsert_node(gb, "Class", name, name, "C.vb", i + 1, i + 2, props), 0);
@@ -1653,6 +1683,7 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_upsert_updates);
     RUN_TEST(gbuf_swift_declaration_and_extension_keep_both_markers);
     RUN_TEST(gbuf_partial_class_keeps_losing_partial_base_classes);
+    RUN_TEST(gbuf_non_partial_collision_keeps_one_base);
     RUN_TEST(gbuf_partial_class_merge_stress);
     RUN_TEST(gbuf_find_by_id);
     RUN_TEST(gbuf_find_by_label);

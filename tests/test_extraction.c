@@ -19203,6 +19203,67 @@ TEST(vb_qualified_base_dotted_name) {
     PASS();
 }
 
+static bool vb_def_has_prop(const CBMDefinition *def, const char *key, const char *value) {
+    for (const char **kv = def->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+        if (strcmp(kv[0], key) == 0 && strcmp(kv[1], value) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+TEST(vb_partial_class_marks_partial_prop) {
+    /* The partial modifier is recorded so the graph buffer can union
+     * base_classes across the parts of one partial type — and only those. */
+    CBMFileResult *r = extract("Partial Class Form1\n"
+                               "End Class\n"
+                               "Class Plain\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "Form1.Designer.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int partial = 0, plain = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (strcmp(def->name, "Form1") == 0 && strcmp(def->label, "Class") == 0) {
+            partial++;
+            ASSERT_TRUE(vb_def_has_prop(def, "partial", "true"));
+        }
+        if (strcmp(def->name, "Plain") == 0 && strcmp(def->label, "Class") == 0) {
+            plain++;
+            ASSERT_FALSE(vb_def_has_prop(def, "partial", "true"));
+        }
+    }
+    ASSERT_EQ(partial, 1);
+    ASSERT_EQ(plain, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cs_partial_class_marks_partial_prop) {
+    CBMFileResult *r = extract("partial class Form1 {}\n"
+                               "class Plain {}\n",
+                               CBM_LANG_CSHARP, "t", "Form1.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int partial = 0, plain = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (strcmp(def->name, "Form1") == 0) {
+            partial++;
+            ASSERT_TRUE(vb_def_has_prop(def, "partial", "true"));
+        }
+        if (strcmp(def->name, "Plain") == 0) {
+            plain++;
+            ASSERT_FALSE(vb_def_has_prop(def, "partial", "true"));
+        }
+    }
+    ASSERT_EQ(partial, 1);
+    ASSERT_EQ(plain, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(vb_constructor_extracted_as_new) {
     CBMFileResult *r = extract("Class Customer\n"
                                "    Public Sub New(name As String)\n"
@@ -19839,6 +19900,8 @@ SUITE(extraction) {
     RUN_TEST(vb_method_qn_scoped_to_class);
     RUN_TEST(vb_inherits_implements_next_line);
     RUN_TEST(vb_qualified_base_dotted_name);
+    RUN_TEST(vb_partial_class_marks_partial_prop);
+    RUN_TEST(cs_partial_class_marks_partial_prop);
     RUN_TEST(vb_constructor_extracted_as_new);
     RUN_TEST(vb_calls_bare_member_and_new);
     RUN_TEST(vb_receiver_type_from_dim_as);
