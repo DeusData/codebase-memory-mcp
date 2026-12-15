@@ -156,8 +156,8 @@ TEST(pipeline_background_worker_policy_preserves_overrides) {
                    cbm_pipeline_worker_count(background) == 3;
 
     cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
-    bool recovery_override =
-        cbm_pipeline_worker_count(foreground) == 1 && cbm_pipeline_worker_count(background) == 1;
+    bool recovery_override = cbm_pipeline_worker_count(foreground) == 1 &&
+                             cbm_pipeline_worker_count(background) == 1;
 
     cbm_pipeline_free(foreground);
     cbm_pipeline_free(background);
@@ -5253,11 +5253,10 @@ TEST(incremental_docker_context_pair_deleted_takes_the_full_route) {
     if (!cbm_mkdtemp(tmp)) {
         FAIL("tmpdir");
     }
-    write_temp_file(tmp, "svc/Dockerfile",
-                    "FROM alpine:3.20\n"
-                    "COPY both.sh /both.sh\n"
-                    "COPY entry.sh /entry.sh\n"
-                    "COPY twin.sh /twin.sh\n");
+    write_temp_file(tmp, "svc/Dockerfile", "FROM alpine:3.20\n"
+                                           "COPY both.sh /both.sh\n"
+                                           "COPY entry.sh /entry.sh\n"
+                                           "COPY twin.sh /twin.sh\n");
     write_temp_file(tmp, "svc/entry.sh", "#!/bin/sh\necho entry\n");
     write_temp_file(tmp, "svc/both.sh", "#!/bin/sh\necho svc\n");
     write_temp_file(tmp, "both.sh", "#!/bin/sh\necho root\n");
@@ -5336,20 +5335,18 @@ TEST(incremental_docker_context_directory_deleted_takes_the_full_route) {
     if (!cbm_mkdtemp(tmp)) {
         FAIL("tmpdir");
     }
-    write_temp_file(tmp, "svc/Dockerfile",
-                    "FROM alpine:3.20\n"
-                    "COPY conf.sh /etc/conf.sh\n"
-                    "COPY a.sh /a.sh\n"
-                    "COPY b.sh /b.sh\n");
+    write_temp_file(tmp, "svc/Dockerfile", "FROM alpine:3.20\n"
+                                           "COPY conf.sh /etc/conf.sh\n"
+                                           "COPY a.sh /a.sh\n"
+                                           "COPY b.sh /b.sh\n");
     write_temp_file(tmp, "conf.sh", "#!/bin/sh\necho root\n");
     write_temp_file(tmp, "a.sh", "#!/bin/sh\necho a\n");
     write_temp_file(tmp, "b.sh", "#!/bin/sh\necho b\n");
     write_temp_file(tmp, "svc/conf.sh/part.sh", "#!/bin/sh\necho part\n");
-    write_temp_file(tmp, "app/Dockerfile",
-                    "FROM alpine:3.20\n"
-                    "COPY tool.sh /etc/tool.sh\n"
-                    "COPY c.sh /c.sh\n"
-                    "COPY d.sh /d.sh\n");
+    write_temp_file(tmp, "app/Dockerfile", "FROM alpine:3.20\n"
+                                           "COPY tool.sh /etc/tool.sh\n"
+                                           "COPY c.sh /c.sh\n"
+                                           "COPY d.sh /d.sh\n");
     write_temp_file(tmp, "app/tool.sh", "#!/bin/sh\necho app\n");
     write_temp_file(tmp, "app/c.sh", "#!/bin/sh\necho c\n");
     write_temp_file(tmp, "app/d.sh", "#!/bin/sh\necho d\n");
@@ -5420,9 +5417,8 @@ TEST(incremental_docker_copy_reference_follows_edits) {
     if (!cbm_mkdtemp(tmp)) {
         FAIL("tmpdir");
     }
-    write_temp_file(tmp, "Dockerfile",
-                    "FROM alpine:3.20\n"
-                    "COPY entry.sh /entry.sh\n");
+    write_temp_file(tmp, "Dockerfile", "FROM alpine:3.20\n"
+                                       "COPY entry.sh /entry.sh\n");
     write_temp_file(tmp, "entry.sh", "#!/bin/sh\necho entry\n");
     write_temp_file(tmp, "tool.sh", "#!/bin/sh\necho tool\n");
     char db_path[512];
@@ -5444,19 +5440,17 @@ TEST(incremental_docker_copy_reference_follows_edits) {
     int refs_target = k8s_inc_count(db_path, refs);
     int entry_target = k8s_inc_count(db_path, to_entry);
 
-    write_temp_file(tmp, "Dockerfile",
-                    "FROM alpine:3.20\n"
-                    "COPY entry.sh /entry.sh\n"
-                    "COPY tool.sh /tool.sh\n");
+    write_temp_file(tmp, "Dockerfile", "FROM alpine:3.20\n"
+                                       "COPY entry.sh /entry.sh\n"
+                                       "COPY tool.sh /tool.sh\n");
     int rc_gain = k8s_inc_index(tmp, db_path);
     cbm_incremental_route_t gain_route = cbm_pipeline_incremental_test_last_route();
     int refs_gain = k8s_inc_count(db_path, refs);
     int entry_gain = k8s_inc_count(db_path, to_entry);
     int tool_gain = k8s_inc_count(db_path, to_tool);
 
-    write_temp_file(tmp, "Dockerfile",
-                    "FROM alpine:3.20\n"
-                    "COPY tool.sh /tool.sh\n");
+    write_temp_file(tmp, "Dockerfile", "FROM alpine:3.20\n"
+                                       "COPY tool.sh /tool.sh\n");
     int rc_lose = k8s_inc_index(tmp, db_path);
     cbm_incremental_route_t lose_route = cbm_pipeline_incremental_test_last_route();
     int refs_lose = k8s_inc_count(db_path, refs);
@@ -5493,12 +5487,11 @@ TEST(incremental_compose_file_reference_follows_edits) {
     if (!cbm_mkdtemp(tmp)) {
         FAIL("tmpdir");
     }
-    write_temp_file(tmp, "compose.yaml",
-                    "services:\n"
-                    "  web:\n"
-                    "    image: nginx:1.27\n"
-                    "    volumes:\n"
-                    "      - ./nginx.conf:/etc/nginx/nginx.conf:ro\n");
+    write_temp_file(tmp, "compose.yaml", "services:\n"
+                                         "  web:\n"
+                                         "    image: nginx:1.27\n"
+                                         "    volumes:\n"
+                                         "      - ./nginx.conf:/etc/nginx/nginx.conf:ro\n");
     write_temp_file(tmp, "nginx.conf", "worker_processes 1;\n");
     write_temp_file(tmp, "extra.conf", "gzip on;\n");
     char db_path[512];
@@ -5531,12 +5524,11 @@ TEST(incremental_compose_file_reference_follows_edits) {
     int refs_back = k8s_inc_count(db_path, refs);
     int nginx_back = k8s_inc_count(db_path, to_nginx);
 
-    write_temp_file(tmp, "compose.yaml",
-                    "services:\n"
-                    "  web:\n"
-                    "    image: nginx:1.27\n"
-                    "    volumes:\n"
-                    "      - ./extra.conf:/etc/nginx/extra.conf:ro\n");
+    write_temp_file(tmp, "compose.yaml", "services:\n"
+                                         "  web:\n"
+                                         "    image: nginx:1.27\n"
+                                         "    volumes:\n"
+                                         "      - ./extra.conf:/etc/nginx/extra.conf:ro\n");
     int rc_swap = k8s_inc_index(tmp, db_path);
     int refs_swap = k8s_inc_count(db_path, refs);
     int nginx_swap = k8s_inc_count(db_path, to_nginx);
@@ -5640,12 +5632,12 @@ TEST(incremental_compose_file_reference_follows_its_file) {
 /* A Terraform file function whose file appears after the module was indexed. */
 TEST(incremental_terraform_file_reference_follows_its_file) {
     int counts[4] = {-1, -1, -1, -1};
-    int rc =
-        incremental_file_reference_steps("infra/main.tf",
-                                         "locals {\n"
-                                         "  settings = file(\"${path.module}/late.properties\")\n"
-                                         "}\n",
-                                         NULL, NULL, "infra/late.properties", "file", counts);
+    int rc = incremental_file_reference_steps(
+        "infra/main.tf",
+        "locals {\n"
+        "  settings = file(\"${path.module}/late.properties\")\n"
+        "}\n",
+        NULL, NULL, "infra/late.properties", "file", counts);
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(counts[0], 0);
     ASSERT_EQ(counts[1], 1);
@@ -5666,8 +5658,8 @@ TEST(incremental_local_uses_reference_follows_its_file) {
                                               "    runs-on: ubuntu-latest\n"
                                               "    steps:\n"
                                               "      - uses: ./.github/actions/late\n",
-                                              NULL, NULL, ".github/actions/late/action.yml", "uses",
-                                              counts);
+                                              NULL, NULL, ".github/actions/late/action.yml",
+                                              "uses", counts);
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(counts[0], 0);
     ASSERT_EQ(counts[1], 1);
@@ -5686,14 +5678,13 @@ TEST(incremental_local_action_pair_deleted_takes_the_full_route) {
     if (!cbm_mkdtemp(tmp)) {
         FAIL("tmpdir");
     }
-    write_temp_file(tmp, ".github/workflows/ci.yml",
-                    "name: ci\n"
-                    "on: [push]\n"
-                    "jobs:\n"
-                    "  build:\n"
-                    "    runs-on: ubuntu-latest\n"
-                    "    steps:\n"
-                    "      - uses: ./.github/actions/both\n");
+    write_temp_file(tmp, ".github/workflows/ci.yml", "name: ci\n"
+                                                     "on: [push]\n"
+                                                     "jobs:\n"
+                                                     "  build:\n"
+                                                     "    runs-on: ubuntu-latest\n"
+                                                     "    steps:\n"
+                                                     "      - uses: ./.github/actions/both\n");
     static const char action[] = "name: both\nruns:\n  using: composite\n  steps: []\n";
     write_temp_file(tmp, ".github/actions/both/action.yml", action);
     write_temp_file(tmp, ".github/actions/both/action.yaml", action);
@@ -5738,24 +5729,24 @@ TEST(incremental_local_action_pair_deleted_takes_the_full_route) {
  * indexed. */
 TEST(incremental_kustomize_file_reference_follows_its_file) {
     int counts[4] = {-1, -1, -1, -1};
-    int rc =
-        incremental_file_reference_steps("deploy/kustomization.yaml",
-                                         "apiVersion: kustomize.config.k8s.io/v1beta1\n"
-                                         "kind: Kustomization\n"
-                                         "resources:\n"
-                                         "  - deployment.yaml\n"
-                                         "configMapGenerator:\n"
-                                         "  - name: app-config\n"
-                                         "    files:\n"
-                                         "      - late.properties\n",
-                                         "deploy/deployment.yaml",
-                                         "apiVersion: apps/v1\n"
-                                         "kind: Deployment\n"
-                                         "metadata:\n"
-                                         "  name: app\n"
-                                         "spec:\n"
-                                         "  replicas: 1\n",
-                                         "deploy/late.properties", "configMapGenerator", counts);
+    int rc = incremental_file_reference_steps("deploy/kustomization.yaml",
+                                              "apiVersion: kustomize.config.k8s.io/v1beta1\n"
+                                              "kind: Kustomization\n"
+                                              "resources:\n"
+                                              "  - deployment.yaml\n"
+                                              "configMapGenerator:\n"
+                                              "  - name: app-config\n"
+                                              "    files:\n"
+                                              "      - late.properties\n",
+                                              "deploy/deployment.yaml",
+                                              "apiVersion: apps/v1\n"
+                                              "kind: Deployment\n"
+                                              "metadata:\n"
+                                              "  name: app\n"
+                                              "spec:\n"
+                                              "  replicas: 1\n",
+                                              "deploy/late.properties", "configMapGenerator",
+                                              counts);
     ASSERT_EQ(rc, 0);
     ASSERT_EQ(counts[0], 0);
     ASSERT_EQ(counts[1], 1);
@@ -5855,26 +5846,24 @@ TEST(pipeline_config_references_semantic_upgrade) {
     }
     write_temp_file(tmp, "Dockerfile", "FROM alpine:3.20\nCOPY entry.sh /entry.sh\n");
     write_temp_file(tmp, "entry.sh", "#!/bin/sh\necho entry\n");
-    write_temp_file(tmp, "compose.yaml",
-                    "services:\n"
-                    "  web:\n"
-                    "    image: nginx:1.27\n"
-                    "    volumes:\n"
-                    "      - ./nginx.conf:/etc/nginx/nginx.conf\n");
+    write_temp_file(tmp, "compose.yaml", "services:\n"
+                                         "  web:\n"
+                                         "    image: nginx:1.27\n"
+                                         "    volumes:\n"
+                                         "      - ./nginx.conf:/etc/nginx/nginx.conf\n");
     write_temp_file(tmp, "nginx.conf", "worker_processes 1;\n");
     write_temp_file(tmp, "infra/main.tf",
                     "locals {\n"
                     "  settings = file(\"${path.module}/settings.properties\")\n"
                     "}\n");
     write_temp_file(tmp, "infra/settings.properties", "first = 1\n");
-    write_temp_file(tmp, ".github/workflows/ci.yml",
-                    "name: ci\n"
-                    "on: [push]\n"
-                    "jobs:\n"
-                    "  build:\n"
-                    "    runs-on: ubuntu-latest\n"
-                    "    steps:\n"
-                    "      - uses: ./.github/actions/setup\n");
+    write_temp_file(tmp, ".github/workflows/ci.yml", "name: ci\n"
+                                                     "on: [push]\n"
+                                                     "jobs:\n"
+                                                     "  build:\n"
+                                                     "    runs-on: ubuntu-latest\n"
+                                                     "    steps:\n"
+                                                     "      - uses: ./.github/actions/setup\n");
     write_temp_file(tmp, ".github/actions/setup/action.yml",
                     "name: setup\nruns:\n  using: composite\n  steps: []\n");
     write_temp_file(tmp, "deploy/kustomization.yaml",
@@ -5886,13 +5875,12 @@ TEST(pipeline_config_references_semantic_upgrade) {
                     "  - name: app-config\n"
                     "    files:\n"
                     "      - app.properties\n");
-    write_temp_file(tmp, "deploy/deployment.yaml",
-                    "apiVersion: apps/v1\n"
-                    "kind: Deployment\n"
-                    "metadata:\n"
-                    "  name: app\n"
-                    "spec:\n"
-                    "  replicas: 1\n");
+    write_temp_file(tmp, "deploy/deployment.yaml", "apiVersion: apps/v1\n"
+                                                   "kind: Deployment\n"
+                                                   "metadata:\n"
+                                                   "  name: app\n"
+                                                   "spec:\n"
+                                                   "  replicas: 1\n");
     write_temp_file(tmp, "deploy/app.properties", "first = 1\n");
     write_temp_file(tmp, "Makefile", "all: build\n\techo all\n\nbuild:\n\techo build\n");
     char db_path[512];
@@ -5932,11 +5920,12 @@ TEST(pipeline_config_references_semantic_upgrade) {
         CBM_STORE_OK);
     cbm_store_free_coverage(coverage_rows, coverage_count);
     cbm_store_coverage_meta_clear(&meta);
-    ASSERT_EQ(cbm_store_exec(store, "DELETE FROM edges WHERE (type='REFERENCES_FILE' AND "
-                                    "json_extract(properties,'$.via') IN "
-                                    "('copy','volume','file','uses','configMapGenerator')) OR "
-                                    "(type='DEPENDS_ON' AND "
-                                    "json_extract(properties,'$.via')='prerequisite');"),
+    ASSERT_EQ(cbm_store_exec(store,
+                             "DELETE FROM edges WHERE (type='REFERENCES_FILE' AND "
+                             "json_extract(properties,'$.via') IN "
+                             "('copy','volume','file','uses','configMapGenerator')) OR "
+                             "(type='DEPENDS_ON' AND "
+                             "json_extract(properties,'$.via')='prerequisite');"),
               CBM_STORE_OK);
     cbm_store_close(store);
     int refs_13 = k8s_inc_count(db_path, refs);
@@ -11770,8 +11759,8 @@ TEST(pipeline_semantic_manifest_skips_unreadable_subdirectory) {
 
     cbm_file_hash_t *manifest = NULL;
     int manifest_count = -1;
-    int rc = cbm_pipeline_build_semantic_manifest(NULL, "manifest-skip-locked", tmp, NULL, 0, NULL,
-                                                  0, NULL, NULL, &manifest, &manifest_count);
+    int rc = cbm_pipeline_build_semantic_manifest(NULL, "manifest-skip-locked", tmp, NULL, 0, NULL, 0,
+                                                  NULL, NULL, &manifest, &manifest_count);
 
     bool found_sibling_gitignore = false;
     for (int i = 0; i < manifest_count; i++) {
@@ -15228,7 +15217,8 @@ TEST(pipeline_rust_grouped_import_resolves_assoc_call_issue2922) {
     size_t off = 0;
     for (int i = 0; i < 300; i++) {
         int n = snprintf(many + off, MANY_BYTES - off,
-                         "pub struct S%d;\nimpl S%d { pub fn new() -> S%d { S%d } }\n", i, i, i, i);
+                         "pub struct S%d;\nimpl S%d { pub fn new() -> S%d { S%d } }\n", i, i, i,
+                         i);
         ASSERT_TRUE(n > 0 && (size_t)n < MANY_BYTES - off);
         off += (size_t)n;
     }
@@ -19740,7 +19730,8 @@ TEST(pipeline_native_fetch_template_base_url_makes_route) {
     cbm_store_t *s = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s);
     int http_call_count = cbm_store_count_edges_by_type(s, project, "HTTP_CALLS");
-    int matching_route_count = http_calls_to_route(s, project, "createPayment", "/v1/payments");
+    int matching_route_count =
+        http_calls_to_route(s, project, "createPayment", "/v1/payments");
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -31681,38 +31672,37 @@ TEST(pipeline_csharp_modern) {
  * site, instead of falling back to the file node (#2964). */
 TEST(pipeline_csharp_local_function_calls_keep_enclosing_method_issue2964) {
     const char *files[] = {"Repro.cs"};
-    const char *contents[] = {
-        "using System;\n"
-        "using System.Threading.Tasks;\n"
-        "namespace Repro;\n"
-        "public sealed class Queue {\n"
-        "    public Task<int> RunAsync(int n) => Task.FromResult(n);\n"
-        "}\n"
-        "public sealed class Caller {\n"
-        "    private readonly Queue _queue = new Queue();\n"
-        "    public async Task<int> FromMethod() {\n"
-        "        return await _queue.RunAsync(1);\n"
-        "    }\n"
-        "    public async Task<int> WithLocalFunction() {\n"
-        "        async Task<int> Inner(int n) {\n"
-        "            return await _queue.RunAsync(n);\n"
-        "        }\n"
-        "        return await Inner(2);\n"
-        "    }\n"
-        "    public async Task<int> WithLambda() {\n"
-        "        Func<int, Task<int>> f = async n => await _queue.RunAsync(n);\n"
-        "        return await f(3);\n"
-        "    }\n"
-        "    public async Task<int> WithNestedLocalFunction() {\n"
-        "        async Task<int> Outer(int n) {\n"
-        "            async Task<int> Deep(int m) {\n"
-        "                return await _queue.RunAsync(m);\n"
-        "            }\n"
-        "            return await Deep(n);\n"
-        "        }\n"
-        "        return await Outer(4);\n"
-        "    }\n"
-        "}\n"};
+    const char *contents[] = {"using System;\n"
+                              "using System.Threading.Tasks;\n"
+                              "namespace Repro;\n"
+                              "public sealed class Queue {\n"
+                              "    public Task<int> RunAsync(int n) => Task.FromResult(n);\n"
+                              "}\n"
+                              "public sealed class Caller {\n"
+                              "    private readonly Queue _queue = new Queue();\n"
+                              "    public async Task<int> FromMethod() {\n"
+                              "        return await _queue.RunAsync(1);\n"
+                              "    }\n"
+                              "    public async Task<int> WithLocalFunction() {\n"
+                              "        async Task<int> Inner(int n) {\n"
+                              "            return await _queue.RunAsync(n);\n"
+                              "        }\n"
+                              "        return await Inner(2);\n"
+                              "    }\n"
+                              "    public async Task<int> WithLambda() {\n"
+                              "        Func<int, Task<int>> f = async n => await _queue.RunAsync(n);\n"
+                              "        return await f(3);\n"
+                              "    }\n"
+                              "    public async Task<int> WithNestedLocalFunction() {\n"
+                              "        async Task<int> Outer(int n) {\n"
+                              "            async Task<int> Deep(int m) {\n"
+                              "                return await _queue.RunAsync(m);\n"
+                              "            }\n"
+                              "            return await Deep(n);\n"
+                              "        }\n"
+                              "        return await Outer(4);\n"
+                              "    }\n"
+                              "}\n"};
 
     if (setup_lang_repo(files, contents, 1) != 0)
         FAIL("tmpdir");
@@ -31730,7 +31720,8 @@ TEST(pipeline_csharp_local_function_calls_keep_enclosing_method_issue2964) {
     ASSERT_EQ(named_edge_count(store, project, "CALLS", "FromMethod", "RunAsync"), 1);
     ASSERT_EQ(named_edge_count(store, project, "CALLS", "WithLocalFunction", "RunAsync"), 1);
     ASSERT_EQ(named_edge_count(store, project, "CALLS", "WithLambda", "RunAsync"), 1);
-    ASSERT_EQ(named_edge_count(store, project, "CALLS", "WithNestedLocalFunction", "RunAsync"), 1);
+    ASSERT_EQ(named_edge_count(store, project, "CALLS", "WithNestedLocalFunction", "RunAsync"),
+              1);
 
     cbm_store_close(store);
     cbm_pipeline_free(p);
@@ -31792,23 +31783,22 @@ TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964) {
  * attributes to that member (#2964). */
 TEST(pipeline_csharp_extension_member_calls_keep_method_issue2964) {
     const char *files[] = {"NumberExtensions.cs"};
-    const char *contents[] = {
-        "using System.Collections.Generic;\n"
-        "namespace App;\n"
-        "public static class Calc {\n"
-        "    public static int Total(IEnumerable<int> xs) => 0;\n"
-        "    public static int Nothing() => 0;\n"
-        "    public static int One() => 1;\n"
-        "}\n"
-        "public static class NumberExtensions {\n"
-        "    extension(IEnumerable<int> numbers) {\n"
-        "        public int SumPositive() => Calc.Total(numbers);\n"
-        "#if FEATURE\n"
-        "        public static int Zero() => Calc.Nothing();\n"
-        "#endif\n"
-        "        public int Nest() { int Inner() => Calc.One(); return Inner(); }\n"
-        "    }\n"
-        "}\n"};
+    const char *contents[] = {"using System.Collections.Generic;\n"
+                              "namespace App;\n"
+                              "public static class Calc {\n"
+                              "    public static int Total(IEnumerable<int> xs) => 0;\n"
+                              "    public static int Nothing() => 0;\n"
+                              "    public static int One() => 1;\n"
+                              "}\n"
+                              "public static class NumberExtensions {\n"
+                              "    extension(IEnumerable<int> numbers) {\n"
+                              "        public int SumPositive() => Calc.Total(numbers);\n"
+                              "#if FEATURE\n"
+                              "        public static int Zero() => Calc.Nothing();\n"
+                              "#endif\n"
+                              "        public int Nest() { int Inner() => Calc.One(); return Inner(); }\n"
+                              "    }\n"
+                              "}\n"};
 
     if (setup_lang_repo(files, contents, 1) != 0)
         FAIL("tmpdir");
@@ -33891,8 +33881,8 @@ TEST(registry_receiver_chain_admits_factory_chain_into_nested_type) {
     /* The same shape through a value in between: RequestOptions.DEFAULT
      * .toBuilder().setWarningsHandler -> RequestOptions.Builder.setWarningsHandler. */
     cbm_registry_add(reg, "setWarningsHandler",
-                     "org.elasticsearch.client.RequestOptions.Builder.setWarningsHandler", "Method",
-                     false);
+                     "org.elasticsearch.client.RequestOptions.Builder.setWarningsHandler",
+                     "Method", false);
     r = cbm_registry_resolve(reg, "RequestOptions.DEFAULT.toBuilder().setWarningsHandler",
                              "org.elasticsearch.client.Rest", NULL, NULL, 0);
     ASSERT_STR_EQ(r.qualified_name,
@@ -33918,8 +33908,7 @@ TEST(registry_receiver_chain_still_refuses_foreign_root_with_ancestry_rule) {
      * org.elasticsearch.common.Math.toIntExact through "Math" appearing as an
      * ancestry segment ONLY IF that segment really is the type — here it is, and
      * that is the correct outcome (the project's own Math.toIntExact). */
-    cbm_registry_add(reg, "toIntExact", "org.elasticsearch.common.Math.toIntExact", "Method",
-                     false);
+    cbm_registry_add(reg, "toIntExact", "org.elasticsearch.common.Math.toIntExact", "Method", false);
     r = cbm_registry_resolve(reg, "Math.toIntExact", "org.elasticsearch.index.IndexSettings", NULL,
                              NULL, 0);
     ASSERT_STR_EQ(r.qualified_name, "org.elasticsearch.common.Math.toIntExact");
@@ -40359,17 +40348,16 @@ static void write_cpp_gtest_view_guard_fixture(const char *tmp, int pad_files) {
                     "int s01() { return 1; }\nint s02() { return 2; }\nint s03() { return 3; }\n"
                     "int s04() { return 4; }\nint s05() { return 5; }\nint s06() { return 6; }\n"
                     "int s07() { return 7; }\n");
-    write_temp_file(
-        tmp, "test/views_test.cc",
-        "#include \"../lib/sites.h\"\n"
-        "TEST(OneLine, Local) { struct L { int f() { return s01(); } }; L().f(); }\n"
-        "TEST(Span, Local) { struct L { int f() {\n"
-        "  return s02();\n"
-        "} }; L().f(); }\n"
-        "static int helper3() { return s03(); } TEST(Pair, Helper) { s04(); helper3(); }\n"
-        "#define MY_SUITE2 RealSuite2\n"
-        "TEST(MY_SUITE2, A) { s05(); } TEST(Other2, B) { s06(); }\n"
-        "TEST(Plain, One) { s07(); }\n");
+    write_temp_file(tmp, "test/views_test.cc",
+                    "#include \"../lib/sites.h\"\n"
+                    "TEST(OneLine, Local) { struct L { int f() { return s01(); } }; L().f(); }\n"
+                    "TEST(Span, Local) { struct L { int f() {\n"
+                    "  return s02();\n"
+                    "} }; L().f(); }\n"
+                    "static int helper3() { return s03(); } TEST(Pair, Helper) { s04(); helper3(); }\n"
+                    "#define MY_SUITE2 RealSuite2\n"
+                    "TEST(MY_SUITE2, A) { s05(); } TEST(Other2, B) { s06(); }\n"
+                    "TEST(Plain, One) { s07(); }\n");
     for (int i = 0; i < pad_files; i++) {
         char name[64];
         char body[128];
@@ -40445,9 +40433,12 @@ static int view_guard_edges(const ViewGuardEdge *edges, size_t n) {
  * one-line test's call is still at the test. */
 TEST(pipeline_cpp_gtest_view_guard_local_class_method) {
     static const ViewGuardEdge edges[] = {
-        {VG_TEST("OneLine_Local"), ".lib.sites.s01", 0}, {VG_FILE, ".lib.sites.s01", 1},
-        {VG_TEST("Span_Local"), ".lib.sites.s02", 0},    {VG_FILE, ".lib.sites.s02", 1},
-        {VG_TEST("Plain_One"), ".lib.sites.s07", 1},     {VG_FILE, ".lib.sites.s07", 0},
+        {VG_TEST("OneLine_Local"), ".lib.sites.s01", 0},
+        {VG_FILE, ".lib.sites.s01", 1},
+        {VG_TEST("Span_Local"), ".lib.sites.s02", 0},
+        {VG_FILE, ".lib.sites.s02", 1},
+        {VG_TEST("Plain_One"), ".lib.sites.s07", 1},
+        {VG_FILE, ".lib.sites.s07", 0},
     };
     ASSERT_EQ(view_guard_edges(edges, sizeof(edges) / sizeof(edges[0])), 0);
     PASS();
@@ -41313,9 +41304,9 @@ static uint64_t lsp_lookup_work_shape(lsp_work_shape_t shape, int n) {
                                   "}\n");
         len = (size_t)snprintf(body, cap, "package calc\n\n");
         for (int i = 0; i < n && len < cap; i++) {
-            len +=
-                (size_t)snprintf(body + len, cap - len,
-                                 "fun case%d(c: Calc, x: Int): Int = c.add(x, %d) + x * 2\n", i, i);
+            len += (size_t)snprintf(body + len, cap - len,
+                                    "fun case%d(c: Calc, x: Int): Int = c.add(x, %d) + x * 2\n", i,
+                                    i);
         }
         snprintf(path, sizeof(path), "%s/calc/Cases.kt", tmp);
     } else {
@@ -41324,9 +41315,9 @@ static uint64_t lsp_lookup_work_shape(lsp_work_shape_t shape, int n) {
                                "    int add(int a, int b) { return a + b; }\n"
                                "};\n\n");
         for (int i = 0; i < n && len < cap; i++) {
-            len += (size_t)snprintf(body + len, cap - len,
-                                    "int case%d(Calc &c, int x) { return c.add(x, %d) + x * 2; }\n",
-                                    i, i);
+            len += (size_t)snprintf(
+                body + len, cap - len,
+                "int case%d(Calc &c, int x) { return c.add(x, %d) + x * 2; }\n", i, i);
         }
         snprintf(path, sizeof(path), "%s/cases.cpp", tmp);
     }
@@ -41501,8 +41492,9 @@ TEST(pipeline_lsp_index_find_agrees_with_the_matcher) {
          * without a span, and through the bare name alone; an answer to a call
          * that needs the engine; two or more rows that are this call's. */
         answered += by_matcher != NULL;
-        bool tail_only = allow_tail && by_matcher &&
-                         !cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, false, NULL, NULL);
+        bool tail_only =
+            allow_tail && by_matcher &&
+            !cbm_pipeline_find_lsp_resolution_in_graph(&arr, &call, false, NULL, NULL);
         tail_answered += tail_only;
         if (tail_only) {
             bool at_occurrence = cbm_pipeline_source_site_present(by_matcher->site_start_byte,
@@ -41510,7 +41502,8 @@ TEST(pipeline_lsp_index_find_agrees_with_the_matcher) {
             tail_exact += at_occurrence;
             tail_legacy += !at_occurrence;
             tail_by_bare_name += !cbm_pipeline_qn_class_method_tail_eq(
-                by_matcher->caller_qn, cbm_pipeline_qn_class_method_tail(call.enclosing_func_qn));
+                by_matcher->caller_qn,
+                cbm_pipeline_qn_class_method_tail(call.enclosing_func_qn));
         }
         needs_engine_answered += by_matcher && call.requires_lsp_resolution;
         int mine = 0;
@@ -41622,7 +41615,8 @@ TEST(pipeline_lsp_index_own_caller_disagreement_ends_the_lookup) {
     /* Without the two disagreeing rows the same call takes the tail row. */
     CBMResolvedCallArray tail_only = {&rows[2], 1, 1};
     cbm_pipeline_lsp_index_build(&idx, &tail_only, NULL, NULL, true);
-    ASSERT_TRUE(cbm_pipeline_lsp_index_find(&idx, &tail_only, &call, true, NULL, NULL) == &rows[2]);
+    ASSERT_TRUE(cbm_pipeline_lsp_index_find(&idx, &tail_only, &call, true, NULL, NULL) ==
+                &rows[2]);
     cbm_pipeline_lsp_index_free(&idx);
     PASS();
 }

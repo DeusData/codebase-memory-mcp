@@ -852,8 +852,8 @@ TEST(resolve_unresolved) {
 TEST(visual_basic_call_resolution_is_case_insensitive) {
     cbm_registry_t *r = cbm_registry_new();
     ASSERT_NOT_NULL(r);
-    cbm_registry_add_lang(r, "Calculate", "proj.Worker.Calculate", "Method", CBM_LANG_VISUALBASIC,
-                          false);
+    cbm_registry_add_lang(r, "Calculate", "proj.Worker.Calculate", "Method",
+                          CBM_LANG_VISUALBASIC, false);
     cbm_resolution_t res =
         cbm_registry_resolve_call_scoped(r, "CALCULATE", "proj.Worker", NULL, NULL, 0,
                                          CBM_LANG_VISUALBASIC, "proj.Worker.Run", false);
@@ -3138,7 +3138,8 @@ TEST(resolve_scala_object_fence_does_not_reorder_ties) {
     cbm_registry_add_lang(r, "Signed", "proj.ring.Signed.Signed", "Class", CBM_LANG_SCALA, false);
     cbm_registry_add_lang(r, "Signed", "proj.ring.Signed.Signed#object", "Class", CBM_LANG_SCALA,
                           false);
-    cbm_registry_add_lang(r, "abs", "proj.ring.Signed.Signed.abs", "Method", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "abs", "proj.ring.Signed.Signed.abs", "Method", CBM_LANG_SCALA,
+                          false);
     cbm_registry_add_lang(r, "abs", "proj.ring.Signed.Signed#object.forGroup.abs", "Method",
                           CBM_LANG_SCALA, false);
     cbm_resolution_t res = cbm_registry_resolve(r, "ev.abs", "proj.laws.OrderLaws", NULL, NULL, 0);

@@ -3089,18 +3089,17 @@ TEST(jvm_csharp_is_exported_from_access_keywords) {
 /* Methods in an `impl` block publish their declared return type like a free
  * `fn` does; a method without `->` has none. */
 TEST(rust_impl_method_return_type) {
-    CBMFileResult *r =
-        extract("struct Matcher;\n"
-                "pub fn free() -> u8 { 0 }\n"
-                "impl Matcher {\n"
-                "    pub fn build(&self, p: &str) -> Result<Matcher, Error> { todo!() }\n"
-                "    fn name(&self) -> &'static str { \"m\" }\n"
-                "    fn reset(&mut self) {}\n"
-                "}\n"
-                "impl Clone for Matcher {\n"
-                "    fn clone(&self) -> Self { Matcher }\n"
-                "}\n",
-                CBM_LANG_RUST, "t", "matcher.rs");
+    CBMFileResult *r = extract("struct Matcher;\n"
+                               "pub fn free() -> u8 { 0 }\n"
+                               "impl Matcher {\n"
+                               "    pub fn build(&self, p: &str) -> Result<Matcher, Error> { todo!() }\n"
+                               "    fn name(&self) -> &'static str { \"m\" }\n"
+                               "    fn reset(&mut self) {}\n"
+                               "}\n"
+                               "impl Clone for Matcher {\n"
+                               "    fn clone(&self) -> Self { Matcher }\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "matcher.rs");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT_STR_EQ(def_return_type(r, "free"), "u8");
@@ -3909,19 +3908,19 @@ TEST(extract_elixir_guarded_def_head_guard_usages) {
  * of another name ends the group and two same-named functions in two modules
  * stay two nodes. */
 TEST(extract_elixir_clauses_fold_only_when_adjacent_in_one_module) {
-    CBMFileResult *r = extract("defmodule Roles do\n"                      /* 1 */
-                               "  def admin?(%{role: :admin}), do: true\n" /* 2 */
-                               "  def admin?(%{}), do: false\n"            /* 3 */
-                               "\n"                                        /* 4 */
-                               "  def promote(user), do: user\n"           /* 5 */
-                               "\n"                                        /* 6 */
-                               "  def admin?(_other), do: false\n"         /* 7 */
-                               "end\n"                                     /* 8 */
-                               "\n"                                        /* 9 */
-                               "defmodule Guests do\n"                     /* 10 */
-                               "  def admin?(:root), do: true\n"           /* 11 */
-                               "  def admin?(_any), do: false\n"           /* 12 */
-                               "end\n",                                    /* 13 */
+    CBMFileResult *r = extract("defmodule Roles do\n"                       /* 1 */
+                               "  def admin?(%{role: :admin}), do: true\n"  /* 2 */
+                               "  def admin?(%{}), do: false\n"             /* 3 */
+                               "\n"                                         /* 4 */
+                               "  def promote(user), do: user\n"            /* 5 */
+                               "\n"                                         /* 6 */
+                               "  def admin?(_other), do: false\n"          /* 7 */
+                               "end\n"                                      /* 8 */
+                               "\n"                                         /* 9 */
+                               "defmodule Guests do\n"                      /* 10 */
+                               "  def admin?(:root), do: true\n"            /* 11 */
+                               "  def admin?(_any), do: false\n"            /* 12 */
+                               "end\n",                                     /* 13 */
                                CBM_LANG_ELIXIR, "t", "roles.ex");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
@@ -3969,13 +3968,13 @@ TEST(extract_elixir_clauses_fold_only_when_adjacent_in_one_module) {
  * directly above Outer's own clause the two are adjacent in the extracted defs.
  * The fold is bounded to the module body as well, so they stay two nodes. */
 TEST(extract_elixir_nested_module_clauses_do_not_fold) {
-    CBMFileResult *r = extract("defmodule Outer do\n"      /* 1 */
-                               "  defmodule Inner do\n"    /* 2 */
-                               "    def run(a), do: a\n"   /* 3 */
-                               "  end\n"                   /* 4 */
-                               "\n"                        /* 5 */
-                               "  def run(b), do: b + 1\n" /* 6 */
-                               "end\n",                    /* 7 */
+    CBMFileResult *r = extract("defmodule Outer do\n"          /* 1 */
+                               "  defmodule Inner do\n"        /* 2 */
+                               "    def run(a), do: a\n"       /* 3 */
+                               "  end\n"                       /* 4 */
+                               "\n"                            /* 5 */
+                               "  def run(b), do: b + 1\n"     /* 6 */
+                               "end\n",                        /* 7 */
                                CBM_LANG_ELIXIR, "t", "nested.ex");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
@@ -4006,13 +4005,13 @@ TEST(extract_elixir_nested_module_clauses_do_not_fold) {
  * name is callable from outside if any clause exports it, and a wholly private
  * function stays unexported. */
 TEST(extract_elixir_folded_clause_is_exported_is_the_or) {
-    CBMFileResult *r = extract("defmodule Acc do\n"             /* 1 */
-                               "  def build(l), do: build(l)\n" /* 2 */
-                               "  defp build([]), do: []\n"     /* 3 */
-                               "\n"                             /* 4 */
-                               "  defp trim(nil), do: nil\n"    /* 5 */
-                               "  defp trim(s), do: s\n"        /* 6 */
-                               "end\n",                         /* 7 */
+    CBMFileResult *r = extract("defmodule Acc do\n"                                /* 1 */
+                               "  def build(l), do: build(l)\n"                    /* 2 */
+                               "  defp build([]), do: []\n"                        /* 3 */
+                               "\n"                                                /* 4 */
+                               "  defp trim(nil), do: nil\n"                       /* 5 */
+                               "  defp trim(s), do: s\n"                           /* 6 */
+                               "end\n",                                            /* 7 */
                                CBM_LANG_ELIXIR, "t", "acc.ex");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
@@ -4048,10 +4047,10 @@ TEST(extract_elixir_folded_clause_is_exported_is_the_or) {
      * right whenever the def comes last. Here the defp comes first and the def
      * second, so the surviving flag can only be true if the fold ORs rather
      * than assigns. */
-    CBMFileResult *o = extract("defmodule Ord do\n"   /* 1 */
-                               "  defp z(1), do: 1\n" /* 2 */
-                               "  def z(2), do: 2\n"  /* 3 */
-                               "end\n",               /* 4 */
+    CBMFileResult *o = extract("defmodule Ord do\n"           /* 1 */
+                               "  defp z(1), do: 1\n"         /* 2 */
+                               "  def z(2), do: 2\n"          /* 3 */
+                               "end\n",                       /* 4 */
                                CBM_LANG_ELIXIR, "t", "ord.ex");
     ASSERT_NOT_NULL(o);
     ASSERT_FALSE(o->has_error);
@@ -4093,12 +4092,12 @@ static const CBMDefinition *elixir_first_def(CBMFileResult *r, const char *name)
  * Recursion is a load-bearing signal: `recursive` is a queryable node property
  * and seeds the cycle detection in pass_complexity. */
 TEST(extract_elixir_guarded_clause_head_is_not_a_self_call) {
-    CBMFileResult *r = extract("defmodule Guarded do\n"                   /* 1 */
-                               "  def f(x) when is_integer(x), do: x\n"   /* 2 */
-                               "  def f(_x), do: 0\n"                     /* 3 */
-                               "\n"                                       /* 4 */
-                               "  def solo(x) when is_binary(x), do: x\n" /* 5 */
-                               "end\n",                                   /* 6 */
+    CBMFileResult *r = extract("defmodule Guarded do\n"                     /* 1 */
+                               "  def f(x) when is_integer(x), do: x\n"     /* 2 */
+                               "  def f(_x), do: 0\n"                       /* 3 */
+                               "\n"                                         /* 4 */
+                               "  def solo(x) when is_binary(x), do: x\n"   /* 5 */
+                               "end\n",                                     /* 6 */
                                CBM_LANG_ELIXIR, "t", "guard_call.ex");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
@@ -4174,15 +4173,15 @@ static int elixir_any_ref_count(CBMFileResult *r, const char *name) {
  * would hold at 1 == 1 on a build with the subtree skip removed but the calls
  * suppression left in place. */
 TEST(extract_elixir_declaration_head_mints_no_reference_of_any_kind) {
-    CBMFileResult *r = extract("defmodule Heads do\n"                         /* 1 */
-                               "  def guarded(x) when is_integer(x), do: x\n" /* 2 */
-                               "  def guarded(_x), do: 0\n"                   /* 3 */
-                               "\n"                                           /* 4 */
-                               "  defp bare(x), do: x\n"                      /* 5 */
-                               "\n"                                           /* 6 */
-                               "  @spec spec_subject(integer) :: integer\n"   /* 7 */
-                               "  def spec_subject(n), do: n\n"               /* 8 */
-                               "end\n",                                       /* 9 */
+    CBMFileResult *r = extract("defmodule Heads do\n"                              /* 1 */
+                               "  def guarded(x) when is_integer(x), do: x\n"      /* 2 */
+                               "  def guarded(_x), do: 0\n"                        /* 3 */
+                               "\n"                                                /* 4 */
+                               "  defp bare(x), do: x\n"                           /* 5 */
+                               "\n"                                                /* 6 */
+                               "  @spec spec_subject(integer) :: integer\n"        /* 7 */
+                               "  def spec_subject(n), do: n\n"                    /* 8 */
+                               "end\n",                                            /* 9 */
                                CBM_LANG_ELIXIR, "t", "heads.ex");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
@@ -4198,7 +4197,8 @@ TEST(extract_elixir_declaration_head_mints_no_reference_of_any_kind) {
      * and nothing has been relabelled into a usage, a read/write or a type
      * reference. */
     ASSERT_EQ(0, count_calls_named(r, "spec_subject"));
-    ASSERT_EQ(count_calls_named(r, "spec_subject"), elixir_any_ref_count(r, "spec_subject"));
+    ASSERT_EQ(count_calls_named(r, "spec_subject"),
+              elixir_any_ref_count(r, "spec_subject"));
 
     ASSERT_EQ(1, count_defs_named(r, "Function", "guarded"));
     const CBMDefinition *guarded = elixir_first_def(r, "guarded");
@@ -4216,10 +4216,10 @@ TEST(extract_elixir_declaration_head_mints_no_reference_of_any_kind) {
  * guarded second clause; exactly one call to `walk` is recorded (the body one,
  * not the two heads) and the folded node is recursive. */
 TEST(extract_elixir_real_recursion_survives_head_suppression) {
-    CBMFileResult *r = extract("defmodule Rec do\n"                                          /* 1 */
-                               "  def walk([]), do: []\n"                                    /* 2 */
+    CBMFileResult *r = extract("defmodule Rec do\n"                                        /* 1 */
+                               "  def walk([]), do: []\n"                                  /* 2 */
                                "  def walk([h | t]) when is_integer(h), do: [h | walk(t)]\n" /* 3 */
-                               "end\n",                                                      /* 4 */
+                               "end\n",                                                    /* 4 */
                                CBM_LANG_ELIXIR, "t", "rec.ex");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
@@ -4265,16 +4265,17 @@ TEST(extract_elixir_real_recursion_survives_head_suppression) {
 TEST(extract_elixir_typespec_attribute_is_not_code) {
     /* Names a typespec declares, plus the six attribute heads themselves.
      * Every one carries a reference on the pristine build. */
-    static const char *const declared[] = {"with_spec", "entry",         "secret", "handle",
-                                           "spec",      "type",          "typep",  "opaque",
+    static const char *const declared[] = {"with_spec", "entry",  "secret",  "handle",
+                                           "spec",      "type",   "typep",   "opaque",
                                            "callback",  "macrocallback", NULL};
     /* Accepted cost: these used to resolve onto the behaviour's implementors. */
     static const char *const behaviour_contract_names[] = {"handle_it", "expand_it", NULL};
     /* Pinned decision: type references are not indexed -- remote, bare-local
      * and builtin alike. */
-    static const char *const type_refs[] = {
-        "MyApp.User.t", "String.t", "MyApp.Vault.key", "Macro.t", "t", "key",
-        "term",         "integer",  "reference",       "atom",    NULL};
+    static const char *const type_refs[] = {"MyApp.User.t", "String.t", "MyApp.Vault.key",
+                                            "Macro.t",      "t",        "key",
+                                            "term",         "integer",  "reference",
+                                            "atom",         NULL};
     CBMFileResult *r = extract("defmodule Specced do\n"
                                "  @timeout Application.compile_env(:app, :timeout)\n"
                                "  @type entry :: String.t()\n"
@@ -4400,34 +4401,33 @@ TEST(elixir_channels_pubsub_and_handle_in) {
  * TYPES, so the generic complexity walk scored every Elixir function 0 and the
  * fingerprint was never computed at all — no similarity or duplicate detection. */
 TEST(elixir_complexity_and_fingerprint) {
-    CBMFileResult *r =
-        extract("defmodule Cx do\n"
-                "  def classify(x) do\n"
-                "    case x do\n"
-                "      0 -> :zero\n"
-                "      n when n > 0 -> :pos\n"
-                "      _ -> :neg\n"
-                "    end\n"
-                "  end\n"
-                "  def plain(a), do: a\n"
-                "  def summarize(orders, currency) do\n"
-                "    totals = Enum.map(orders, fn order -> order.amount * order.rate end)\n"
-                "    count = length(totals)\n"
-                "    sum = Enum.reduce(totals, 0, fn value, acc -> acc + value end)\n"
-                "    average = if count > 0, do: sum / count, else: 0\n"
-                "    label = String.upcase(currency) <> \" total\"\n"
-                "    %{label: label, sum: sum, count: count, average: average}\n"
-                "  end\n"
-                "  def tally(items, unit) do\n"
-                "    values = Enum.map(items, fn item -> item.price * item.qty end)\n"
-                "    n = length(values)\n"
-                "    total = Enum.reduce(values, 0, fn v, a -> a + v end)\n"
-                "    mean = if n > 0, do: total / n, else: 0\n"
-                "    tag = String.upcase(unit) <> \" total\"\n"
-                "    %{tag: tag, total: total, n: n, mean: mean}\n"
-                "  end\n"
-                "end\n",
-                CBM_LANG_ELIXIR, "t", "cx.ex");
+    CBMFileResult *r = extract("defmodule Cx do\n"
+                               "  def classify(x) do\n"
+                               "    case x do\n"
+                               "      0 -> :zero\n"
+                               "      n when n > 0 -> :pos\n"
+                               "      _ -> :neg\n"
+                               "    end\n"
+                               "  end\n"
+                               "  def plain(a), do: a\n"
+                               "  def summarize(orders, currency) do\n"
+                               "    totals = Enum.map(orders, fn order -> order.amount * order.rate end)\n"
+                               "    count = length(totals)\n"
+                               "    sum = Enum.reduce(totals, 0, fn value, acc -> acc + value end)\n"
+                               "    average = if count > 0, do: sum / count, else: 0\n"
+                               "    label = String.upcase(currency) <> \" total\"\n"
+                               "    %{label: label, sum: sum, count: count, average: average}\n"
+                               "  end\n"
+                               "  def tally(items, unit) do\n"
+                               "    values = Enum.map(items, fn item -> item.price * item.qty end)\n"
+                               "    n = length(values)\n"
+                               "    total = Enum.reduce(values, 0, fn v, a -> a + v end)\n"
+                               "    mean = if n > 0, do: total / n, else: 0\n"
+                               "    tag = String.upcase(unit) <> \" total\"\n"
+                               "    %{tag: tag, total: total, n: n, mean: mean}\n"
+                               "  end\n"
+                               "end\n",
+                               CBM_LANG_ELIXIR, "t", "cx.ex");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     CBMDefinition *cls = NULL;
@@ -7960,7 +7960,8 @@ static const CBMImport *rust_find_import(const CBMFileResult *r, const char *loc
     return NULL;
 }
 
-static int assert_rust_import(const CBMFileResult *r, const char *local, const char *module_path) {
+static int assert_rust_import(const CBMFileResult *r, const char *local,
+                              const char *module_path) {
     const CBMImport *imp = rust_find_import(r, local);
     ASSERT_NOT_NULL(imp);
     ASSERT_NOT_NULL(imp->module_path);
@@ -7969,14 +7970,15 @@ static int assert_rust_import(const CBMFileResult *r, const char *local, const c
 }
 
 TEST(rust_imports) {
-    CBMFileResult *r = extract("use std::collections::HashMap;\n"
-                               "use std::io::{self, Write};\n"
-                               "use serde::Serialize;\n"
-                               "use crate::h::{Handler, Other as O};\n"
-                               "use a::{b::{C, D}, E};\n"
-                               "use crate::ops::*;\n"
-                               "fn main() {}\n",
-                               CBM_LANG_RUST, "t", "main.rs");
+    CBMFileResult *r = extract(
+        "use std::collections::HashMap;\n"
+        "use std::io::{self, Write};\n"
+        "use serde::Serialize;\n"
+        "use crate::h::{Handler, Other as O};\n"
+        "use a::{b::{C, D}, E};\n"
+        "use crate::ops::*;\n"
+        "fn main() {}\n",
+        CBM_LANG_RUST, "t", "main.rs");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT_EQ(r->imports.count, 10);
@@ -9753,16 +9755,26 @@ TEST(extract_nextjs_rejects_nonroutes_issue759) {
     segment[CBM_SZ_256 - SKIP_ONE] = '\0';
     snprintf(long_file, sizeof(long_file), "app/%s/route.ts", segment);
     const char *files[] = {
-        "pages/api/route.ts",         "app/api/page.ts",
-        "app/api/route.test.ts",      "app/api/view/route.tsx",
-        "app/api/view/route.jsx",     "app/api/module/route.mjs",
-        "app/_private/route.ts",      "src/app/api/_lib/route.ts",
-        "app/@modal/route.ts",        "app/(.)photo/route.ts",
-        "app/(..)(..)photo/route.ts", "app/api/[[...opt]]/route.ts",
-        "app/api/[broken/route.ts",   "app/api/broken]/route.ts",
-        "app/api/[]/route.ts",        "app/api/[...]/route.ts",
-        "app/api/a[id]/route.ts",     "app/()/route.ts",
-        "apps/web/app/api/route.ts",  long_file,
+        "pages/api/route.ts",
+        "app/api/page.ts",
+        "app/api/route.test.ts",
+        "app/api/view/route.tsx",
+        "app/api/view/route.jsx",
+        "app/api/module/route.mjs",
+        "app/_private/route.ts",
+        "src/app/api/_lib/route.ts",
+        "app/@modal/route.ts",
+        "app/(.)photo/route.ts",
+        "app/(..)(..)photo/route.ts",
+        "app/api/[[...opt]]/route.ts",
+        "app/api/[broken/route.ts",
+        "app/api/broken]/route.ts",
+        "app/api/[]/route.ts",
+        "app/api/[...]/route.ts",
+        "app/api/a[id]/route.ts",
+        "app/()/route.ts",
+        "apps/web/app/api/route.ts",
+        long_file,
     };
     const struct {
         const char *file;
@@ -19417,18 +19429,17 @@ TEST(vb_region_does_not_break_extraction) {
 TEST(vb_winforms_designer_shapes) {
     /* Designer-generated file shapes: attribute with `_` continuation before
      * the class, Partial modifier, WithEvents fields, As New initializers. */
-    CBMFileResult *r =
-        extract("<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _\n"
-                "Partial Class Form1\n"
-                "    Inherits System.Windows.Forms.Form\n"
-                "    Private components As System.ComponentModel.IContainer\n"
-                "    Friend WithEvents Button1 As System.Windows.Forms.Button\n"
-                "    Private Sub InitializeComponent()\n"
-                "        Me.Button1 = New System.Windows.Forms.Button()\n"
-                "        Me.SuspendLayout()\n"
-                "    End Sub\n"
-                "End Class\n",
-                CBM_LANG_VISUALBASIC, "t", "Form1.Designer.vb");
+    CBMFileResult *r = extract("<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _\n"
+                               "Partial Class Form1\n"
+                               "    Inherits System.Windows.Forms.Form\n"
+                               "    Private components As System.ComponentModel.IContainer\n"
+                               "    Friend WithEvents Button1 As System.Windows.Forms.Button\n"
+                               "    Private Sub InitializeComponent()\n"
+                               "        Me.Button1 = New System.Windows.Forms.Button()\n"
+                               "        Me.SuspendLayout()\n"
+                               "    End Sub\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "Form1.Designer.vb");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT(has_def(r, "Class", "Form1"));
@@ -19442,15 +19453,14 @@ TEST(vb_winforms_designer_shapes) {
 TEST(vb_handles_and_addhandler_parse) {
     /* Handles clause + AddHandler/AddressOf statement must not break parsing;
      * the method defs and the AddressOf handler reference must survive. */
-    CBMFileResult *r =
-        extract("Class Form1\n"
-                "    Private Sub OnClick(sender As Object, e As EventArgs) Handles Button1.Click\n"
-                "    End Sub\n"
-                "    Private Sub Wire()\n"
-                "        AddHandler Button1.Click, AddressOf OnClick\n"
-                "    End Sub\n"
-                "End Class\n",
-                CBM_LANG_VISUALBASIC, "t", "Form1.vb");
+    CBMFileResult *r = extract("Class Form1\n"
+                               "    Private Sub OnClick(sender As Object, e As EventArgs) Handles Button1.Click\n"
+                               "    End Sub\n"
+                               "    Private Sub Wire()\n"
+                               "        AddHandler Button1.Click, AddressOf OnClick\n"
+                               "    End Sub\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "Form1.vb");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT(has_def(r, "Method", "OnClick"));
