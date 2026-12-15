@@ -137,6 +137,18 @@ typedef struct {
 } swift_owners_t;
 _Static_assert(CBM_LANG_COUNT <= UINT8_MAX, "CBMLanguage must fit the per-entry lang byte");
 
+/* VB.NET member-access ownership: the memoized Inherits closure of one
+ * class — its own name leaf plus every base-name leaf reachable through
+ * base_classes, unresolved base names included. Built once per registry by
+ * cbm_registry_build_vb_base_closures, which runs before the resolve phase
+ * turns the registry read-only (parallel workers share it). */
+enum { VB_BASE_LEAF_CAP = 64, VB_BASE_LEAF_LEN = 128, VB_BASE_WALK_DEPTH = 32 };
+typedef struct {
+    char (*leaves)[VB_BASE_LEAF_LEN]; /* heap array, count entries */
+    int count;
+    bool truncated; /* a cap stopped the walk: users must fail open */
+} vb_base_closure_t;
+
 struct cbm_registry {
     /* Interned label strings (<=~30 distinct labels; owned here, freed in
      * _free). The exact map's VALUES point into this pool instead of one
@@ -160,6 +172,10 @@ struct cbm_registry {
      * lookups that read `Owner.m` as `Owner#object.m` run only then, so every
      * registry without one resolves exactly as before. */
     bool scala_object_fences;
+    /* VB.NET: class QN -> its memoized Inherits closure (vb_base_closure_t,
+     * key and value owned). NULL until cbm_registry_build_vb_base_closures
+     * runs; the VB ownership walk falls back to a bounded live walk then. */
+    CBMHashTable *vb_base_closures;
 };
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
@@ -1816,6 +1832,16 @@ static void free_vb_folded(const char *key, void *value, void *ud) {
     cbm_free(CBM_MEM_CLASS_OTHER, (void *)key);
 }
 
+static void free_vb_base_closure(const char *key, void *value, void *ud) {
+    (void)ud;
+    vb_base_closure_t *bc = value;
+    if (bc) {
+        cbm_free(CBM_MEM_CLASS_OTHER, bc->leaves);
+        cbm_free(CBM_MEM_CLASS_OTHER, bc);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, (void *)key);
+}
+
 static void swift_owners_free(swift_owners_t *index) {
     if (!index) {
         return;
@@ -1851,6 +1877,10 @@ void cbm_registry_free(cbm_registry_t *r) {
     if (r->vb_folded) {
         cbm_ht_foreach(r->vb_folded, free_vb_folded, NULL);
         cbm_ht_free(r->vb_folded);
+    }
+    if (r->vb_base_closures) {
+        cbm_ht_foreach(r->vb_base_closures, free_vb_base_closure, NULL);
+        cbm_ht_free(r->vb_base_closures);
     }
     cbm_ht_foreach(r->exact, free_label, NULL);
     cbm_ht_free(r->exact);
@@ -5730,35 +5760,41 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
  * caller's own class for a self receiver (`Me.Cache`). */
 
 enum { VB_BASE_WALK_CAP = 8 };
-/* Hard cap on distinct classes one ownership walk may expand. Without it a
- * popular base-leaf name (`Base`, `Helper`, …) fans the by_name recursion out
- * exponentially — diamonds and cycles re-expand the same classes on every
- * path — and a single phantom reference stalls parallel.resolve past the
- * worker quiet-timeout (observed on a 2.1M-def VB.NET repo). The visited set
- * makes each class expand once; the cap bounds the worst case. */
+/* Hard caps on the FALLBACK ownership walk (used only when the prebuilt
+ * closure cache is absent — registry tests, one-off tools). Without them a
+ * popular base-leaf name (`Base`, `Helper`, …) fans the by_name recursion
+ * out exponentially and a single phantom reference stalls parallel.resolve
+ * past the worker quiet-timeout (observed on a 2.1M-def VB.NET repo). The
+ * production path memoizes each class's closure once per registry instead
+ * (cbm_registry_build_vb_base_closures), so these caps are cold. */
 enum { VB_BASE_EXPAND_CAP = 256 };
 
 /* The receiver's ownership closure: the receiver leaf itself (or the
  * caller's class for a self receiver) plus every class name reachable through
  * Inherits chains — computed ONCE per reference, so a bucket of N same-named
  * candidates costs one walk plus N cheap segment tests instead of N walks. */
-enum { VB_OWNER_LEAF_CAP = 64, VB_OWNER_LEAF_LEN = 128 };
-
 typedef struct {
     const cbm_registry_t *r;
     const cbm_gbuf_t *gbuf;
-    char leaves[VB_OWNER_LEAF_CAP][VB_OWNER_LEAF_LEN];
+    char leaves[VB_BASE_LEAF_CAP][VB_BASE_LEAF_LEN];
     int leaf_count;
+    /* A cap stopped the walk: the closure may be partial, so users must
+     * fail open (keep the binding) instead of trusting a negative. */
+    bool truncated;
     const char *visited[VB_BASE_EXPAND_CAP];
     int visited_count;
 } vb_owner_closure_t;
 
 static void vb_closure_add_leaf(vb_owner_closure_t *c, const char *leaf) {
-    if (!leaf || !leaf[0] || c->leaf_count >= VB_OWNER_LEAF_CAP) {
+    if (!leaf || !leaf[0]) {
+        return;
+    }
+    if (c->leaf_count >= VB_BASE_LEAF_CAP) {
+        c->truncated = true;
         return;
     }
     size_t len = strlen(leaf);
-    if (len >= VB_OWNER_LEAF_LEN) {
+    if (len >= VB_BASE_LEAF_LEN) {
         return;
     }
     for (int i = 0; i < c->leaf_count; i++) {
@@ -5780,8 +5816,27 @@ static bool vb_closure_seen(const vb_owner_closure_t *c, const char *class_qn) {
 }
 
 static void vb_closure_walk(vb_owner_closure_t *c, const char *class_qn, int depth) {
-    if (depth > VB_BASE_WALK_CAP || c->visited_count >= VB_BASE_EXPAND_CAP ||
-        vb_closure_seen(c, class_qn)) {
+    if (c->r->vb_base_closures) {
+        /* Production path: the class's Inherits closure was memoized before
+         * the read-only resolve phase; merging it is array copies. */
+        const vb_base_closure_t *bc = cbm_ht_get(c->r->vb_base_closures, class_qn);
+        if (!bc) {
+            const char *leaf = strrchr(class_qn, '.');
+            vb_closure_add_leaf(c, leaf ? leaf + SKIP_ONE : class_qn);
+            return;
+        }
+        for (int i = 0; i < bc->count; i++) {
+            vb_closure_add_leaf(c, bc->leaves[i]);
+        }
+        c->truncated = c->truncated || bc->truncated;
+        return;
+    }
+    if (depth > VB_BASE_WALK_CAP || vb_closure_seen(c, class_qn)) {
+        c->truncated = c->truncated || depth > VB_BASE_WALK_CAP;
+        return;
+    }
+    if (c->visited_count >= VB_BASE_EXPAND_CAP) {
+        c->truncated = true;
         return;
     }
     c->visited[c->visited_count++] = class_qn;
@@ -5814,6 +5869,164 @@ static void vb_closure_walk(vb_owner_closure_t *c, const char *class_qn, int dep
         }
     }
     yyjson_doc_free(doc);
+}
+
+/* ── Prebuilt per-class Inherits closures ──
+ * The resolve phase shares the registry read-only across workers, so the
+ * ownership walk cannot memoize lazily. cbm_registry_build_vb_base_closures
+ * runs next to cbm_registry_build_swift_owners (both pipelines, still
+ * single-threaded) and computes each VB/C# class's closure once. Only
+ * class-like defs expand (a Field or Method sharing a base's name used to
+ * drag the walk through its properties JSON), an in-progress stack makes
+ * Inherits cycles finite, and hitting a cap marks the closure truncated —
+ * fail-open, never a false negative. */
+
+typedef struct {
+    cbm_registry_t *r;
+    const cbm_gbuf_t *gbuf;
+} vb_bc_build_t;
+
+static bool vb_bc_label_class_like(const char *label) {
+    return label && (strcmp(label, "Class") == 0 || strcmp(label, "Module") == 0 ||
+                     strcmp(label, "Interface") == 0 || strcmp(label, "Structure") == 0);
+}
+
+static void vb_bc_add(char leaves[VB_BASE_LEAF_CAP][VB_BASE_LEAF_LEN], int *count, const char *leaf,
+                      bool *truncated) {
+    if (!leaf || !leaf[0]) {
+        return;
+    }
+    if (*count >= VB_BASE_LEAF_CAP) {
+        *truncated = true;
+        return;
+    }
+    size_t len = strlen(leaf);
+    if (len >= VB_BASE_LEAF_LEN) {
+        return;
+    }
+    for (int i = 0; i < *count; i++) {
+        if (strcasecmp(leaves[i], leaf) == 0) {
+            return;
+        }
+    }
+    memcpy(leaves[*count], leaf, len + 1);
+    (*count)++;
+}
+
+static void vb_bc_compute(vb_bc_build_t *b, const char *class_qn, const char **stack, int depth);
+
+/* One def the base leaf names: compute (or reuse) its closure and merge. */
+static void vb_bc_expand(vb_bc_build_t *b, const char *base_qn, const char **stack, int depth,
+                         char leaves[VB_BASE_LEAF_CAP][VB_BASE_LEAF_LEN], int *count,
+                         bool *truncated) {
+    for (int i = 0; i < depth; i++) {
+        if (strcmp(stack[i], base_qn) == 0) {
+            return; /* an Inherits cycle: finite, not truncation */
+        }
+    }
+    if (depth + 1 >= VB_BASE_WALK_DEPTH) {
+        *truncated = true;
+        return;
+    }
+    vb_bc_compute(b, base_qn, stack, depth + 1);
+    const vb_base_closure_t *sub = cbm_ht_get(b->r->vb_base_closures, base_qn);
+    if (!sub) {
+        return;
+    }
+    for (int i = 0; i < sub->count; i++) {
+        vb_bc_add(leaves, count, sub->leaves[i], truncated);
+    }
+    *truncated = *truncated || sub->truncated;
+}
+
+static void vb_bc_compute(vb_bc_build_t *b, const char *class_qn, const char **stack, int depth) {
+    if (cbm_ht_get(b->r->vb_base_closures, class_qn)) {
+        return; /* memoized */
+    }
+    char (*leaves)[VB_BASE_LEAF_LEN] =
+        cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)VB_BASE_LEAF_CAP * VB_BASE_LEAF_LEN);
+    if (!leaves) {
+        return;
+    }
+    int count = 0;
+    bool truncated = false;
+    const char *leaf = strrchr(class_qn, '.');
+    vb_bc_add(leaves, &count, leaf ? leaf + SKIP_ONE : class_qn, &truncated);
+    stack[depth] = class_qn;
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(b->gbuf, class_qn);
+    yyjson_doc *doc = node && node->properties_json
+                          ? yyjson_read(node->properties_json, strlen(node->properties_json), 0)
+                          : NULL;
+    if (doc) {
+        yyjson_val *bases = yyjson_obj_get(yyjson_doc_get_root(doc), "base_classes");
+        size_t i, max;
+        yyjson_val *base;
+        yyjson_arr_foreach(bases, i, max, base) {
+            const char *name = yyjson_get_str(base);
+            if (!name || !name[0]) {
+                continue;
+            }
+            const char *bleaf = strrchr(name, '.');
+            bleaf = bleaf ? bleaf + SKIP_ONE : name;
+            vb_bc_add(leaves, &count, bleaf, &truncated);
+            const qn_array_t *barr = cbm_ht_get(b->r->by_name, bleaf);
+            if (!barr) {
+                continue;
+            }
+            for (int k = 0; k < barr->count; k++) {
+                if (!vb_bc_label_class_like(cbm_registry_label_of(b->r, barr->items[k]))) {
+                    continue;
+                }
+                vb_bc_expand(b, barr->items[k], stack, depth, leaves, &count, &truncated);
+            }
+        }
+        yyjson_doc_free(doc);
+    }
+    vb_base_closure_t *bc = cbm_alloc(CBM_MEM_CLASS_OTHER, sizeof(*bc));
+    if (bc) {
+        bc->leaves =
+            cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)(count > 0 ? count : 1) * VB_BASE_LEAF_LEN);
+        if (bc->leaves) {
+            memcpy(bc->leaves, leaves, (size_t)count * VB_BASE_LEAF_LEN);
+            bc->count = count;
+            bc->truncated = truncated;
+            cbm_ht_set(b->r->vb_base_closures, strdup(class_qn), bc);
+        } else {
+            cbm_free(CBM_MEM_CLASS_OTHER, bc);
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, leaves);
+}
+
+static void vb_bc_build_bucket(const char *name, void *value, void *ud) {
+    (void)name;
+    vb_bc_build_t *b = ud;
+    qn_array_t *arr = value;
+    const uint8_t *langs = qn_lang_flags(arr);
+    for (int i = 0; i < arr->count; i++) {
+        if (langs && langs[i] != (uint8_t)CBM_LANG_VISUALBASIC &&
+            langs[i] != (uint8_t)CBM_LANG_CSHARP) {
+            continue;
+        }
+        if (!vb_bc_label_class_like(cbm_registry_label_of(b->r, arr->items[i]))) {
+            continue;
+        }
+        const char *stack[VB_BASE_WALK_DEPTH];
+        vb_bc_compute(b, arr->items[i], stack, 0);
+    }
+}
+
+void cbm_registry_build_vb_base_closures(cbm_registry_t *r, const cbm_gbuf_t *gbuf) {
+    /* vb_folded is filled only by VB.NET definitions: no VB, no work. */
+    if (!r || !gbuf || r->vb_base_closures || !r->vb_folded) {
+        return;
+    }
+    r->vb_base_closures = cbm_ht_create(CBM_SZ_1K);
+    if (!r->vb_base_closures) {
+        return;
+    }
+    vb_bc_build_t b = {r, gbuf};
+    cbm_ht_foreach(r->by_name, vb_bc_build_bucket, &b);
 }
 
 /* Case-insensitive prefix test with a boundary: `receiver` starts with
@@ -5896,6 +6109,9 @@ bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *g
     if (vb_receiver_owner_closure(r, gbuf, receiver, caller_class, &closure) == 0) {
         return false;
     }
+    if (closure.truncated) {
+        return true; /* fail open: a partial closure must not suppress */
+    }
     return vb_closure_owns(&closure, candidate_qn);
 }
 
@@ -5935,7 +6151,9 @@ cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, con
         if (!label || (strcmp(label, "Field") != 0 && strcmp(label, "Variable") != 0)) {
             continue;
         }
-        if (!vb_closure_owns(&closure, arr->items[i])) {
+        /* Fail open on a truncated closure: the ownership filter may not
+         * drop the true owner, so fall back to the unfiltered name pick. */
+        if (!closure.truncated && !vb_closure_owns(&closure, arr->items[i])) {
             continue;
         }
         matches[n] = arr->items[i];

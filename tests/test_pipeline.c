@@ -14715,6 +14715,72 @@ TEST(pipeline_vb_member_access_never_binds_field_by_name_parallel) {
     PASS();
 }
 
+/* The ownership closure is memoized per class before resolve: an Inherits
+ * chain deeper than the old per-reference walk cap (8) still binds, and a
+ * chain past the precomputed walk depth (32) marks the closure truncated,
+ * which must fail OPEN — a partial closure keeps the binding instead of
+ * suppressing it. */
+static void vb_write_inherits_chain(const char *tmp, const char *rel, const char *prefix,
+                                    int depth) {
+    char src[8192]; /* depth <= 40 fits with room */
+    size_t pos = (size_t)snprintf(src, sizeof(src),
+                                  "Public Class %s0\n    Public Const TAG As String = \"t\"\n"
+                                  "End Class\n",
+                                  prefix);
+    for (int i = 1; i <= depth; i++) {
+        pos += (size_t)snprintf(src + pos, sizeof(src) - pos,
+                                "Public Class %s%d\n    Inherits %s%d\nEnd Class\n", prefix, i,
+                                prefix, i - 1);
+    }
+    write_temp_file(tmp, rel, src);
+}
+
+static int vb_assert_deep_chain(bool parallel, int depth) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_deep_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    vb_write_inherits_chain(tmp, "Deep.vb", "D", depth);
+    char caller[256];
+    snprintf(caller, sizeof(caller),
+             "Public Class Caller\n    Public Sub Go()\n        Dim v = D%d.TAG\n    End Sub\n"
+             "End Class\n",
+             depth);
+    write_temp_file(tmp, "Caller.vb", caller);
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_usages_with(s, project, ".Go", ".D0.TAG"), 1);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_member_access_deep_inherits_chain) {
+    ASSERT_EQ(vb_assert_deep_chain(false, 10), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_deep_inherits_chain_parallel) {
+    ASSERT_EQ(vb_assert_deep_chain(true, 10), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_truncated_closure_fails_open) {
+    ASSERT_EQ(vb_assert_deep_chain(false, 40), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_truncated_closure_fails_open_parallel) {
+    ASSERT_EQ(vb_assert_deep_chain(true, 40), 0);
+    PASS();
+}
+
 /* Fixture for the #1928 cross-language reference-guard probes (sequential and
  * parallel twins). pad_files > 0 adds filler files to push the index over the
  * parallel-pipeline threshold, since USAGE/WRITES/READS have one resolver per
@@ -42148,6 +42214,10 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_type_root_refuses_name_guess_parallel);
     RUN_TEST(pipeline_vb_member_access_never_binds_field_by_name);
     RUN_TEST(pipeline_vb_member_access_never_binds_field_by_name_parallel);
+    RUN_TEST(pipeline_vb_member_access_deep_inherits_chain);
+    RUN_TEST(pipeline_vb_member_access_deep_inherits_chain_parallel);
+    RUN_TEST(pipeline_vb_member_access_truncated_closure_fails_open);
+    RUN_TEST(pipeline_vb_member_access_truncated_closure_fails_open_parallel);
     RUN_TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment);
     RUN_TEST(pipeline_go_multi_init_nodes_survive);
     RUN_TEST(pipeline_go_init_lsp_edges_per_file);

@@ -253,6 +253,12 @@ void cbm_registry_build_swift_owners(cbm_registry_t *registry, const cbm_gbuf_t 
                                      const char *repo_path, char **excluded_dirs,
                                      int excluded_count);
 
+/* Memoize every VB/C# class's Inherits closure for the member-access
+ * ownership walk, while the registry is still mutable (the resolve phase
+ * shares it read-only across workers). No-op without VB definitions; the
+ * walk falls back to a bounded live walk when this did not run. */
+void cbm_registry_build_vb_base_closures(cbm_registry_t *registry, const cbm_gbuf_t *graph);
+
 /* For the calls of ONE file, on this thread: the names its imports bind through
  * a path that starts inside the project. A qualified callee past the registry's
  * candidate cap may take one as its root (#2924). `names` is borrowed until
