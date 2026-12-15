@@ -33556,6 +33556,219 @@ TEST(pipeline_cpp_member_call_through_value_or_pointer_never_binds_a_free_functi
     PASS();
 }
 
+TEST(pipeline_c_include_targets_the_named_file_whatever_its_extension) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_csrcinc_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/alpha.c"), "int alpha_value(void) { return 1; }\n");
+    th_write_file(TH_PATH(tmp, "src/beta.c"), "int beta_value(void) { return 2; }\n");
+    th_write_file(TH_PATH(tmp, "src/one.c"),
+                  "#include \"alpha.c\"\n"
+                  "#include \"beta.c\"\n"
+                  "int all_values(void) { return alpha_value() + beta_value(); }\n");
+    th_write_file(TH_PATH(tmp, "src/part.cpp"), "int part_value() { return 3; }\n");
+    th_write_file(TH_PATH(tmp, "src/unity.cpp"),
+                  "#include \"part.cpp\"\nint unity_value() { return part_value(); }\n");
+    th_write_file(TH_PATH(tmp, "src/kernel.cuh"), "int kernel_value(void) { return 4; }\n");
+    th_write_file(TH_PATH(tmp, "src/host.cpp"),
+                  "#include \"kernel.cuh\"\nint host_value() { return kernel_value(); }\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/csrcinc.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int alpha = labeled_edge_count(store, project, "IMPORTS", "one.c", "alpha.c", "File");
+    int beta = labeled_edge_count(store, project, "IMPORTS", "one.c", "beta.c", "File");
+    int part = labeled_edge_count(store, project, "IMPORTS", "unity.cpp", "part.cpp", "File");
+    int kernel = labeled_edge_count(store, project, "IMPORTS", "host.cpp", "kernel.cuh", "File");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(alpha, 1);
+    ASSERT_EQ(beta, 1);
+    ASSERT_EQ(part, 1);
+    ASSERT_EQ(kernel, 1);
+    PASS();
+}
+
+TEST(pipeline_cpp_call_through_optional_pointer_reaches_the_out_of_line_method) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppoptptr_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/optional_ptr.hpp"), "namespace lib {\n"
+                                                       "template <class T>\n"
+                                                       "class optional_ptr {\n"
+                                                       "public:\n"
+                                                       "    optional_ptr(T *p) : ptr(p) {}\n"
+                                                       "    T *operator->() const { return ptr; }\n"
+                                                       "private:\n"
+                                                       "    T *ptr;\n"
+                                                       "};\n"
+                                                       "}\n");
+    th_write_file(TH_PATH(tmp, "src/pool.hpp"), "namespace lib {\n"
+                                               "class Pool {\n"
+                                               "public:\n"
+                                               "    bool Holds(const char *p) const;\n"
+                                               "};\n"
+                                               "}\n");
+    th_write_file(TH_PATH(tmp, "src/cache.cpp"),
+                  "#include \"optional_ptr.hpp\"\n"
+                  "#include \"pool.hpp\"\n"
+                  "namespace lib {\n"
+                  "class Cache {\n"
+                  "public:\n"
+                  "    bool Contains(const char *p, int size) const {\n"
+                  "        auto pool = Find(size);\n"
+                  "        return pool->Holds(p);\n"
+                  "    }\n"
+                  "private:\n"
+                  "    optional_ptr<Pool> Find(int size) const { return nullptr; }\n"
+                  "};\n"
+                  "bool Pool::Holds(const char *p) const { return p != nullptr; }\n"
+                  "}\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppoptptr.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int holds = labeled_edge_count(store, project, "CALLS", "Contains", "Holds", "Method");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(holds, 1);
+    PASS();
+}
+
+TEST(pipeline_cpp_signature_type_resolves_to_the_class_of_its_own_module) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cpporigin_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/api.hpp"), "namespace lib {\n"
+                                              "namespace cxx {\n"
+                                              "class Option {\n"
+                                              "public:\n"
+                                              "    const char *Name() const;\n"
+                                              "};\n"
+                                              "class Config {\n"
+                                              "public:\n"
+                                              "    Option Describe() const;\n"
+                                              "};\n"
+                                              "}\n"
+                                              "}\n");
+    th_write_file(TH_PATH(tmp, "src/api.cpp"), "#include \"api.hpp\"\n"
+                                              "namespace lib {\n"
+                                              "namespace cxx {\n"
+                                              "const char *Option::Name() const { return \"n\"; }\n"
+                                              "Option Config::Describe() const { return Option(); }\n"
+                                              "}\n"
+                                              "}\n");
+    th_write_file(TH_PATH(tmp, "src/zone.hpp"), "namespace api {\n"
+                                               "class Option {\n"
+                                               "public:\n"
+                                               "    const char *Name() const { return \"z\"; }\n"
+                                               "};\n"
+                                               "}\n");
+    th_write_file(TH_PATH(tmp, "src/use.cpp"),
+                  "#include \"api.hpp\"\n"
+                  "int use_option(const lib::cxx::Config &cfg) {\n"
+                  "    auto option = cfg.Describe();\n"
+                  "    return option.Name() != nullptr;\n"
+                  "}\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cpporigin.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int own = named_edge_to_file_count(store, project, "CALLS", "use_option", "Name", "src/api.cpp");
+    int other =
+        named_edge_to_file_count(store, project, "CALLS", "use_option", "Name", "src/zone.hpp");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(own, 1);
+    ASSERT_EQ(other, 0);
+    PASS();
+}
+
+TEST(pipeline_cpp_header_class_with_out_of_line_methods_dispatches_as_one_type) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppstatic_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/unit.hpp"), "namespace testing {\n"
+                                               "template <class T> class holder {\n"
+                                               "public:\n"
+                                               "    T *operator->() const { return ptr; }\n"
+                                               "private:\n"
+                                               "    T *ptr;\n"
+                                               "};\n"
+                                               "class UnitTest {\n"
+                                               "public:\n"
+                                               "    static UnitTest *GetInstance();\n"
+                                               "    static holder<UnitTest> Make();\n"
+                                               "    int Reset();\n"
+                                               "    int Count() const;\n"
+                                               "    int Total() const;\n"
+                                               "    int *Slot() { return slot_; }\n"
+                                               "    const int *Slot() const { return slot_; }\n"
+                                               "private:\n"
+                                               "    int *slot_;\n"
+                                               "};\n"
+                                               "}\n");
+    th_write_file(TH_PATH(tmp, "src/unit_store.cpp"),
+                  "#include \"unit.hpp\"\n"
+                  "namespace testing {\n"
+                  "UnitTest *UnitTest::GetInstance() { static UnitTest u; return &u; }\n"
+                  "int UnitTest::Count() const { return 1; }\n"
+                  "int UnitTest::Reset() { auto made = UnitTest::Make(); return made->Count(); }\n"
+                  "}\n"
+                  "namespace testing::report {\n"
+                  "int TotalCount() { return UnitTest::GetInstance()->Count() + *UnitTest::GetInstance()->Slot(); }\n"
+                  "}\n");
+    th_write_file(TH_PATH(tmp, "src/unit_make.cpp"),
+                  "#include \"unit.hpp\"\n"
+                  "namespace testing {\n"
+                  "holder<UnitTest> UnitTest::Make() { return holder<UnitTest>(); }\n"
+                  "int Tally() { UnitTest unit; return unit.Total(); }\n"
+                  "}\n");
+    th_write_file(TH_PATH(tmp, "src/unit.cpp"), "#include \"unit.hpp\"\n"
+                                               "namespace testing {\n"
+                                               "int UnitTest::Total() const { return 2; }\n"
+                                               "}\n");
+    py_write_padding(tmp, "cpad", true);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppstatic.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int count = labeled_edge_count(store, project, "CALLS", "TotalCount", "Count", "Method");
+    int slot = labeled_edge_count(store, project, "CALLS", "TotalCount", "Slot", "Method");
+    bool typed = cross_file_call_has_strategy(store, project, "TotalCount", "Count",
+                                              "lsp_type_dispatch");
+    int reset = labeled_edge_count(store, project, "CALLS", "Reset", "Count", "Method");
+    bool tally = cross_file_call_has_strategy(store, project, "Tally", "Total", "lsp_type_dispatch");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(count, 1);
+    ASSERT_EQ(slot, 1);
+    ASSERT_TRUE(typed);
+    ASSERT_EQ(reset, 1);
+    ASSERT_TRUE(tally);
+    PASS();
+}
+
 TEST(registry_find_by_name) {
     cbm_registry_t *reg = cbm_registry_new();
     cbm_registry_add(reg, "Foo", "proj.pkg.Foo", "Function", false);
@@ -41955,6 +42168,10 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_cpp_member_call_through_value_or_pointer_never_binds_a_free_function);
     RUN_TEST(pipeline_cpp_system_include_never_targets_a_project_symbol);
     RUN_TEST(pipeline_cpp_field_call_binds_only_from_its_own_class);
+    RUN_TEST(pipeline_c_include_targets_the_named_file_whatever_its_extension);
+    RUN_TEST(pipeline_cpp_call_through_optional_pointer_reaches_the_out_of_line_method);
+    RUN_TEST(pipeline_cpp_signature_type_resolves_to_the_class_of_its_own_module);
+    RUN_TEST(pipeline_cpp_header_class_with_out_of_line_methods_dispatches_as_one_type);
 }
 
 /* Focused semantic-manifest and publication contracts. Kept separate from the

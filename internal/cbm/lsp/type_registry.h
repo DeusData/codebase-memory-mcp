@@ -339,6 +339,8 @@ const CBMRegisteredFunc *cbm_registry_lookup_method(const CBMTypeRegistry *reg,
 // Look up a type by qualified name.
 const CBMRegisteredType *cbm_registry_lookup_type(const CBMTypeRegistry *reg,
                                                   const char *qualified_name);
+const char *cbm_registry_type_under(const CBMTypeRegistry *reg, CBMArena *arena, const char *prefix,
+                                    const char *name);
 
 // Look up a function by qualified name.
 const CBMRegisteredFunc *cbm_registry_lookup_func(const CBMTypeRegistry *reg,

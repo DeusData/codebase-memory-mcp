@@ -1,5 +1,6 @@
 #include "type_registry.h"
 #include "lsp_work.h"
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -1023,15 +1024,30 @@ static const CBMRegisteredType *lookup_type_self(const CBMTypeRegistry *reg,
     return row >= 0 ? &reg->types[row] : NULL;
 }
 
+typedef const void *(*registry_self_lookup_fn)(const CBMTypeRegistry *reg,
+                                               const char *qualified_name);
+
+static const void *registry_chain_lookup(const CBMTypeRegistry *reg, const char *qualified_name,
+                                         registry_self_lookup_fn self) {
+    if (!qualified_name) {
+        return NULL;
+    }
+    for (; reg; reg = reg->fallback) {
+        const void *r = self(reg, qualified_name);
+        if (r) {
+            return r;
+        }
+    }
+    return NULL;
+}
+
+static const void *type_self_any(const CBMTypeRegistry *reg, const char *qualified_name) {
+    return lookup_type_self(reg, qualified_name);
+}
+
 const CBMRegisteredType *cbm_registry_lookup_type(const CBMTypeRegistry *reg,
                                                   const char *qualified_name) {
-    if (!reg || !qualified_name)
-        return NULL;
-    const CBMRegisteredType *r = lookup_type_self(reg, qualified_name);
-    if (!r && reg->fallback) {
-        return cbm_registry_lookup_type(reg->fallback, qualified_name);
-    }
-    return r;
+    return registry_chain_lookup(reg, qualified_name, type_self_any);
 }
 
 static const CBMRegisteredFunc *lookup_func_self(const CBMTypeRegistry *reg,
@@ -1059,15 +1075,27 @@ static const CBMRegisteredFunc *lookup_func_self(const CBMTypeRegistry *reg,
     return row >= 0 ? &reg->funcs[row] : NULL;
 }
 
+static const void *func_self_any(const CBMTypeRegistry *reg, const char *qualified_name) {
+    return lookup_func_self(reg, qualified_name);
+}
+
 const CBMRegisteredFunc *cbm_registry_lookup_func(const CBMTypeRegistry *reg,
                                                   const char *qualified_name) {
-    if (!reg || !qualified_name)
+    return registry_chain_lookup(reg, qualified_name, func_self_any);
+}
+
+const char *cbm_registry_type_under(const CBMTypeRegistry *reg, CBMArena *arena, const char *prefix,
+                                    const char *name) {
+    enum { QN_BUF = 4096 };
+    char buf[QN_BUF];
+    if (!prefix || !prefix[0] || !name) {
         return NULL;
-    const CBMRegisteredFunc *r = lookup_func_self(reg, qualified_name);
-    if (!r && reg->fallback) {
-        return cbm_registry_lookup_func(reg->fallback, qualified_name);
     }
-    return r;
+    int n = snprintf(buf, sizeof(buf), "%s.%s", prefix, name);
+    if (n <= 0 || (size_t)n >= sizeof(buf) || !cbm_registry_lookup_type(reg, buf)) {
+        return NULL;
+    }
+    return cbm_arena_strdup(arena, buf);
 }
 
 const CBMRegisteredType *cbm_registry_resolve_alias(const CBMTypeRegistry *reg,

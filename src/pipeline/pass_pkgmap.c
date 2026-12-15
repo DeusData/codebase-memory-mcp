@@ -2215,21 +2215,6 @@ static bool node_in_php_file(const cbm_gbuf_node_t *n) {
     return n && n->file_path && cbm_language_for_filename(path_leaf(n->file_path)) == CBM_LANG_PHP;
 }
 
-static bool is_header_include(const char *path) {
-    if (!path || !path[0]) {
-        return false;
-    }
-    static const char *header_exts[] = {".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", NULL};
-    for (const char **ext = header_exts; *ext; ext++) {
-        size_t path_len = strlen(path);
-        size_t ext_len = strlen(*ext);
-        if (path_len > ext_len && strcmp(path + path_len - ext_len, *ext) == 0) {
-            return true;
-        }
-    }
-    return false;
-}
-
 static bool is_c_family_source(const char *source_rel) {
     if (!source_rel || !source_rel[0]) {
         return false;
@@ -2353,7 +2338,7 @@ static const cbm_gbuf_node_t *resolve_header_include(const cbm_pipeline_ctx_t *c
                                                      const char *source_rel,
                                                      const char *source_file_qn,
                                                      const char *module_path) {
-    if (!is_c_family_source(source_rel) || !is_header_include(module_path)) {
+    if (!is_c_family_source(source_rel)) {
         return NULL;
     }
 

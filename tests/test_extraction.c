@@ -199,6 +199,16 @@ static CBMFileResult *extract_with_macros(const char *src, CBMLanguage lang, con
     return r;
 }
 
+static CBMFileResult *extract_lines(const char *const *lines, CBMLanguage lang, const char *path) {
+    static char src[4096];
+    size_t used = 0;
+    src[0] = '\0';
+    for (const char *const *line = lines; *line && used < sizeof(src); line++) {
+        used += (size_t)snprintf(src + used, sizeof(src) - used, "%s\n", *line);
+    }
+    return extract(src, lang, "t", path);
+}
+
 /* ═══════════════════════════════════════════════════════════════════
  * Group A: OOP Languages
  * ═══════════════════════════════════════════════════════════════════ */
@@ -7416,6 +7426,32 @@ TEST(cpp_namespace_qualified_definition_stays_a_function) {
         }
     }
     ASSERT_EQ(attributed, 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_macro_before_a_scoped_return_type_keeps_a_function) {
+    static const char *const lines[] = {
+        "int width(const char *id) { return id != 0; }", "namespace lib {", "namespace text {",
+        "LIB_API_ std::string words(const char *id) { width(id); return id; }", "}", "}", NULL};
+    CBMFileResult *r = extract_lines(lines, CBM_LANG_CPP, "m.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Function", "words"));
+    ASSERT(!has_def(r, "Method", "words"));
+    const CBMDefinition *words = find_def_in_module(r, "lib.text.words");
+    ASSERT_NOT_NULL(words);
+    ASSERT_EQ(count_calls_from(r, "width", words->qualified_name), 1);
+    ASSERT_EQ(count_resolved_from(r, words->qualified_name, ".width"), 1);
+    cbm_free_result(r);
+    r = extract("namespace text {\n"
+                "template <typename Char> int sep(int x);\n"
+                "}\n"
+                "template <typename Char>\n"
+                "LIB_FUNC std::string text::sep(int x) { return \"\"; }\n",
+                CBM_LANG_CPP, "t", "m.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Function", "sep"));
+    ASSERT(!has_def(r, "Method", "sep"));
     cbm_free_result(r);
     PASS();
 }
@@ -16560,13 +16596,10 @@ TEST(objectscript_udl_trigger_member) {
 }
 
 TEST(objectscript_udl_trigger_body_quit) {
-    CBMFileResult *r = extract("Class MyApp.Patient Extends %Persistent\n"
-                               "{\n"
-                               "Trigger OnDeleteSQL [ Event = DELETE, Time = AFTER ] {\n"
-                               "    Quit\n"
-                               "}\n"
-                               "}\n",
-                               CBM_LANG_OBJECTSCRIPT_UDL, "t", "Patient.cls");
+    static const char *const lines[] = {"Class MyApp.Patient Extends %Persistent", "{",
+                                        "Trigger OnDeleteSQL [ Event = DELETE, Time = AFTER ] {",
+                                        "    Quit", "}", "}", NULL};
+    CBMFileResult *r = extract_lines(lines, CBM_LANG_OBJECTSCRIPT_UDL, "Patient.cls");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT(has_def(r, "Trigger", "OnDeleteSQL"));
@@ -20091,6 +20124,7 @@ SUITE(extraction) {
     RUN_TEST(cpp_namespace_qualified_definition_stays_a_function);
     RUN_TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class);
     RUN_TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function);
+    RUN_TEST(cpp_macro_before_a_scoped_return_type_keeps_a_function);
     RUN_TEST(wolfram_parse);
     RUN_TEST(wolfram_import);
     RUN_TEST(wolfram_nested_def);

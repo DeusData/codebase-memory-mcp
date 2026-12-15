@@ -731,9 +731,14 @@ char *cbm_cpp_out_of_line_parent_class(CBMArena *a, TSNode node, const char *sou
         if (ts_node_is_null(scope)) {
             break;
         }
-        char *segment = cbm_node_text(a, cbm_cpp_class_template_scope(scope, source), source);
-        if (segment && segment[0]) {
-            path = path ? cbm_arena_sprintf(a, "%s.%s", path, segment) : segment;
+        if (cbm_c_qualifier_is_recovered(qid) ||
+            !ts_node_is_null(cbm_find_child_by_kind(qid, "ERROR"))) {
+            path = NULL;
+        } else {
+            char *segment = cbm_node_text(a, cbm_cpp_class_template_scope(scope, source), source);
+            if (segment && segment[0]) {
+                path = path ? cbm_arena_sprintf(a, "%s.%s", path, segment) : segment;
+            }
         }
         TSNode name = ts_node_child_by_field_name(qid, TS_FIELD("name"));
         const char *nk = ts_node_is_null(name) ? "" : ts_node_type(name);
