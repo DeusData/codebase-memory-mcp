@@ -2418,6 +2418,38 @@ TEST(vbnet_vendored_grammar_parses_statement_and_query_forms) {
     PASS();
 }
 
+/* REM is a comment, valid everywhere a `'` comment is: at the top of a file,
+ * between two methods of a class, and between Case clauses of a Select — not
+ * only where a statement is allowed. */
+TEST(vbnet_vendored_grammar_parses_rem_comment_positions) {
+    static const char src[] =
+        "REM top of file\n"
+        "Public Class C\n"
+        "    Public Sub A()\n"
+        "    End Sub\n"
+        "REM between methods\n"
+        "    Public Sub M(x As Integer)\n"
+        "        Select Case x\n"
+        "            Case 1\n"
+        "                Foo()\n"
+        "REM between cases\n"
+        "            Case 2\n"
+        "                Bar()\n"
+        "        End Select\n"
+        "    End Sub\n"
+        "End Class\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_FALSE(ts_node_has_error(root));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
 /* ── VB6 / VBA: the vendored grammar parses real VB6 and VBA (#2564, #721) ──
  * tools/tree-sitter-vba (harumiWeb/tree-sitter-vba v0.14.5, vba dialect) is
  * vendored ahead of VB6/VBA extraction: no CBMLanguage routes to it yet, so
@@ -2992,6 +3024,7 @@ SUITE(parse_coverage) {
     RUN_TEST(vbnet_vendored_grammar_parses_repeated_target_assembly_block);
     RUN_TEST(vbnet_vendored_grammar_parses_generated_code_quirks);
     RUN_TEST(vbnet_vendored_grammar_parses_statement_and_query_forms);
+    RUN_TEST(vbnet_vendored_grammar_parses_rem_comment_positions);
     RUN_TEST(vbnet_vendored_grammar_still_flags_broken_source);
     RUN_TEST(vba_vendored_grammar_parses_dual_target_vb6_class_clean);
     RUN_TEST(vba_vendored_grammar_parses_vb6_form_clean);

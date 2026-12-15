@@ -208,6 +208,10 @@
         "named": true
       },
       {
+        "type": "rem_statement",
+        "named": true
+      },
+      {
         "type": "type_declaration_in_type",
         "named": true
       }
@@ -519,6 +523,10 @@
       },
       {
         "type": "redim_statement",
+        "named": true
+      },
+      {
+        "type": "rem_statement",
         "named": true
       },
       {
@@ -2176,6 +2184,10 @@
         },
         {
           "type": "enum_member_declaration",
+          "named": true
+        },
+        {
+          "type": "rem_statement",
           "named": true
         }
       ]
@@ -3959,6 +3971,10 @@
         },
         {
           "type": "imports_statement",
+          "named": true
+        },
+        {
+          "type": "rem_statement",
           "named": true
         }
       ]

@@ -5839,6 +5839,10 @@
               },
               {
                 "type": "SYMBOL",
+                "name": "rem_statement"
+              },
+              {
+                "type": "SYMBOL",
                 "name": "_declaration"
               }
             ]
@@ -6266,8 +6270,17 @@
         {
           "type": "REPEAT",
           "content": {
-            "type": "SYMBOL",
-            "name": "enum_member_declaration"
+            "type": "CHOICE",
+            "members": [
+              {
+                "type": "SYMBOL",
+                "name": "enum_member_declaration"
+              },
+              {
+                "type": "SYMBOL",
+                "name": "rem_statement"
+              }
+            ]
           }
         },
         {
@@ -6726,6 +6739,14 @@
           "content": {
             "type": "SYMBOL",
             "name": "yield_statement"
+          }
+        },
+        {
+          "type": "PREC",
+          "value": 200,
+          "content": {
+            "type": "SYMBOL",
+            "name": "rem_statement"
           }
         },
         {
@@ -8075,6 +8096,10 @@
         {
           "type": "SYMBOL",
           "name": "inherits_statement"
+        },
+        {
+          "type": "SYMBOL",
+          "name": "rem_statement"
         },
         {
           "type": "SYMBOL",

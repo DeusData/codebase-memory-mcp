@@ -940,7 +940,7 @@ module.exports = grammar({
         ci("Namespace"),
         field("name", $._name_reference),
         $._block_terminator,
-        repeat(choice($.imports_statement, $._declaration)),
+        repeat(choice($.imports_statement, $.rem_statement, $._declaration)),
         ci("End"),
         ci("Namespace"),
         $._terminator
@@ -1009,7 +1009,7 @@ module.exports = grammar({
         field("name", $.identifier),
         optional($.as_clause),
         $._block_terminator,
-        repeat($.enum_member_declaration),
+        repeat(choice($.enum_member_declaration, $.rem_statement)),
         ci("End"),
         ci("Enum"),
         $._terminator
@@ -1075,6 +1075,9 @@ module.exports = grammar({
         prec(200, $.remove_handler_statement),
         prec(200, $.call_statement),
         prec(200, $.yield_statement),
+        // A REM line between two members (a comment, not a statement, but
+        // keeping it out of extras: see rem_statement).
+        prec(200, $.rem_statement),
         prec(200, $.assignment_statement),
         prec(200, $.expression_statement),
         prec(200, $.declaration_statement),
@@ -1299,6 +1302,7 @@ module.exports = grammar({
       choice(
         prec(-1, $.empty_statement),
         $.inherits_statement,
+        $.rem_statement,
         $.interface_method_declaration,
         $.interface_property_declaration,
         $.interface_event_declaration,
@@ -2075,7 +2079,14 @@ module.exports = grammar({
     // REM comments are statement-initial in VB.NET (they may not trail code),
     // not extras: as an extra, `REM` chained after the newline extra merged
     // the line break and an R-initial word into one identifier token, eating
-    // the statement terminator (a col-0 `Return x` failed to parse).
+    // the statement terminator (a col-0 `Return x` failed to parse; verified
+    // on the 3E corpus: every R-initial word at a statement boundary after an
+    // unterminated line broke, 52 files). The rule is therefore a plain
+    // statement-level token, additionally accepted in the positions where a
+    // `'` comment extra is legal but no statement is: between type members,
+    // between namespace declarations, between enum members and between
+    // interface members (top-of-file and between-Case positions already work
+    // through `source_file` and the Case body).
     rem_statement: ($) => seq(/[Rr][Ee][Mm][ \t][^\n\r]*/, $._terminator),
 
     // Preprocessor Directives
