@@ -5888,7 +5888,11 @@ static void vb_bc_expand(vb_bc_build_t *b, const char *base_qn, const char **sta
                          uint8_t depths[VB_BASE_LEAF_CAP], int *count, bool *truncated) {
     for (int i = 0; i < depth; i++) {
         if (strcmp(stack[i], base_qn) == 0) {
-            return; /* an Inherits cycle: finite, not truncation */
+            /* An Inherits cycle (invalid VB, but a leaf name shared across
+             * namespaces can fake one): the cut makes the closure partial,
+             * so fail open downstream rather than refuse a true owner. */
+            *truncated = true;
+            return;
         }
     }
     if (depth + 1 >= VB_BASE_WALK_DEPTH) {

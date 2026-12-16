@@ -1801,6 +1801,13 @@ static bool vb_name_eq(const char *a, const char *b) {
     return a != NULL && b != NULL && strcasecmp(a, b) == 0;
 }
 
+/* Marker for a receiver known to be external to the project
+ * (`System.IO.File.Exists`, `My.Settings.Save`): a non-empty string no
+ * project type is ever named, so the typed receiver resolve finds no
+ * candidate and refuses the weak name-only pick (CBMCall.receiver_type
+ * contract, pass_calls.c / pass_parallel.c). */
+#define VB_RECEIVER_EXTERNAL "<external>"
+
 /* The member_access_expression of a VB call node (invocation `F(x)` reads
  * its callee in `function`, array_access `F(x)` in `array` — VB writes calls
  * and indexing alike), or NULL for a bare call / constructor. */
@@ -1895,6 +1902,8 @@ typedef struct {
     vb_scope_types_t *scopes;
     int count;
     int cap;
+    int mru; /* most recently returned table: calls arrive in document
+              * order, so the next lookup is usually the same method */
 } vb_scope_cache_t;
 
 /* Append `name`/`type` unless the table already holds the name (the earlier
@@ -1939,9 +1948,16 @@ static void vb_collect_local_bindings(CBMArena *a, TSNode scope, const char *sou
                 continue;
             }
             TSNode nm = ts_node_child_by_field_name(child, TS_FIELD("name"));
-            if (!ts_node_is_null(nm)) {
-                vb_binding_add(a, t, cbm_node_text(a, nm, source),
-                               vb_declarator_type(a, child, source), false);
+            if (ts_node_is_null(nm)) {
+                continue;
+            }
+            char *type = vb_declarator_type(a, child, source);
+            /* Only a typed declarator binds: an untyped one (`Dim x`, Object)
+             * answered the name with NULL and the search moved on, so a
+             * later typed declaration (or the class member) could still
+             * win — keeping it in the table would hide that later entry. */
+            if (type) {
+                vb_binding_add(a, t, cbm_node_text(a, nm, source), type, false);
             }
         }
     }
@@ -2024,8 +2040,16 @@ static const vb_scope_types_t *vb_scope_types_for(CBMExtractCtx *ctx, TSNode sco
                                                   bool class_scope) {
     vb_scope_cache_t *cache = ctx->vb_scope_types;
     if (cache) {
+        /* MRU first: member calls arrive in document order, so the next
+         * lookup almost always asks for the same method's table (review
+         * #3367: a linear scan here was calls x methods on huge files). */
+        if (cache->mru >= 0 && cache->mru < cache->count &&
+            ts_node_eq(cache->scopes[cache->mru].scope, scope)) {
+            return &cache->scopes[cache->mru];
+        }
         for (int i = 0; i < cache->count; i++) {
             if (ts_node_eq(cache->scopes[i].scope, scope)) {
+                cache->mru = i;
                 return &cache->scopes[i];
             }
         }
@@ -2041,6 +2065,7 @@ static const vb_scope_types_t *vb_scope_types_for(CBMExtractCtx *ctx, TSNode sco
         }
         cache->count = 0;
         cache->cap = 8;
+        cache->mru = -1;
         cache->scopes = cbm_arena_alloc(a, (size_t)cache->cap * sizeof(vb_scope_types_t));
         if (!cache->scopes) {
             return NULL;
@@ -2058,6 +2083,7 @@ static const vb_scope_types_t *vb_scope_types_for(CBMExtractCtx *ctx, TSNode sco
         cache->cap = want;
     }
     vb_scope_types_t *t = &cache->scopes[cache->count];
+    cache->mru = cache->count;
     t->scope = scope;
     t->items = NULL;
     t->count = 0;
@@ -2204,7 +2230,12 @@ static char *vb_receiver_type(CBMExtractCtx *ctx, TSNode node) {
          * ARListBase): resolve the member like a Me chain, so the declared
          * type of __attributes (a framework collection, in that audit) is
          * what the call binds — never an Add of the root's ancestry. On a
-         * foreign root the intermediate member's type is unread here. */
+         * foreign root (`System.IO.File.Exists`, `My.Settings.Save`) the
+         * intermediate member's type is unread here — but falling back to
+         * the weak name-only pick lets a same-named project method answer
+         * an external call, so mark the receiver explicitly external: no
+         * project owner is ever named that, and the resolve paths refuse
+         * the weak pick. */
         if (!ts_node_is_null(class_node)) {
             TSNode class_name = ts_node_child_by_field_name(class_node, TS_FIELD("name"));
             char *ctext = ts_node_is_null(class_name)
@@ -2226,7 +2257,8 @@ static char *vb_receiver_type(CBMExtractCtx *ctx, TSNode node) {
                 return cbm_arena_strndup(ctx->arena, "", 0);
             }
         }
-        return NULL;
+        return cbm_arena_strndup(ctx->arena, VB_RECEIVER_EXTERNAL,
+                                 sizeof(VB_RECEIVER_EXTERNAL) - 1);
     }
     /* A call-result or other expression root carries no declared type. */
     return NULL;
