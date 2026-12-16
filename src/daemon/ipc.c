@@ -3954,6 +3954,25 @@ void cbm_daemon_ipc_connection_drain(cbm_daemon_ipc_connection_t *connection, ui
     (void)timeout_ms;
 }
 
+bool cbm_daemon_ipc_connection_peek_empty_response(cbm_daemon_ipc_connection_t *connection,
+                                                   uint16_t flags) {
+    if (!connection || connection->fd < 0 ||
+        atomic_load_explicit(&connection->poisoned, memory_order_acquire)) {
+        return false;
+    }
+    uint8_t header[CBM_DAEMON_FRAME_HEADER_SIZE];
+    ssize_t available = recv(connection->fd, header, sizeof(header), MSG_PEEK | MSG_DONTWAIT);
+    if (available != (ssize_t)sizeof(header)) {
+        return false;
+    }
+    cbm_daemon_frame_t frame;
+    if (!cbm_daemon_frame_header_decode(header, &frame) ||
+        frame.type != CBM_DAEMON_FRAME_RESPONSE || frame.flags != flags || frame.length != 0) {
+        return false;
+    }
+    return true;
+}
+
 void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection) {
     if (connection && connection->fd >= 0) {
         (void)shutdown(connection->fd, SHUT_RDWR);
@@ -7026,6 +7045,23 @@ void cbm_daemon_ipc_connection_close(cbm_daemon_ipc_connection_t *connection) {
 
 static int win_io_once(cbm_daemon_ipc_connection_t *connection, void *buffer, DWORD length,
                        bool writing, uint64_t deadline_ms, DWORD *transferred_out);
+
+bool cbm_daemon_ipc_connection_peek_empty_response(cbm_daemon_ipc_connection_t *connection,
+                                                   uint16_t flags) {
+    if (!connection || connection->handle == INVALID_HANDLE_VALUE ||
+        atomic_load_explicit(&connection->poisoned, memory_order_acquire)) {
+        return false;
+    }
+    uint8_t header[CBM_DAEMON_FRAME_HEADER_SIZE];
+    cbm_daemon_frame_t frame;
+    DWORD transferred = 0;
+    if (!PeekNamedPipe(connection->handle, header, sizeof(header), &transferred, NULL, NULL) ||
+        transferred != sizeof(header) || !cbm_daemon_frame_header_decode(header, &frame) ||
+        frame.type != CBM_DAEMON_FRAME_RESPONSE || frame.flags != flags || frame.length != 0) {
+        return false;
+    }
+    return true;
+}
 
 void cbm_daemon_ipc_connection_drain(cbm_daemon_ipc_connection_t *connection, uint32_t timeout_ms) {
     if (!connection || connection->handle == INVALID_HANDLE_VALUE ||

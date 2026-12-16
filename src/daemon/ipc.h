@@ -253,6 +253,12 @@ void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection
  * reader observes its stop flag and must serialize this with future writes. */
 void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection);
 
+/* Check for a complete empty response with the requested flags without
+ * waiting for input or consuming data. Call only while no other operation is
+ * using the connection. */
+bool cbm_daemon_ipc_connection_peek_empty_response(cbm_daemon_ipc_connection_t *connection,
+                                                   uint16_t flags);
+
 #ifdef _WIN32
 /* Drain one bounded chunk from a parked, evicted pipe. True when the peer has
  * closed. Call only when no other operation is using the connection. */

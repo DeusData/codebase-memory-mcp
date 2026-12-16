@@ -3772,6 +3772,23 @@ uint64_t cbm_daemon_runtime_client_process_id(const cbm_daemon_runtime_client_t 
     return client ? client->authenticated_process_id : 0;
 }
 
+bool cbm_daemon_runtime_client_poll_evicted(cbm_daemon_runtime_client_t *client) {
+    if (!client) {
+        return false;
+    }
+    cbm_mutex_lock(&client->exchange_mutex);
+    cbm_mutex_lock(&client->state_mutex);
+    bool evicted = client->usable && !client->closing &&
+                   cbm_daemon_ipc_connection_peek_empty_response(client->connection,
+                                                                 CBM_DAEMON_RUNTIME_OP_EVICTED);
+    if (evicted) {
+        client->usable = false;
+    }
+    cbm_mutex_unlock(&client->state_mutex);
+    cbm_mutex_unlock(&client->exchange_mutex);
+    return evicted;
+}
+
 static bool runtime_client_exchange(cbm_daemon_runtime_client_t *client,
                                     cbm_daemon_runtime_operation_t operation, const void *request,
                                     uint32_t request_length, uint32_t timeout_ms,

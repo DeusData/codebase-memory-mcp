@@ -194,9 +194,10 @@ typedef struct {
     cbm_daemon_build_identity_t identity;
     const char *conflict_log_path;
     size_t conflict_log_cap_bytes;
-    /* Hard cap on accepted connection threads, including sockets that have not
-     * completed HELLO. request_timeout_ms bounds every unauthenticated slot
-     * and therefore must be finite, not CBM_DAEMON_IPC_WAIT_FOREVER. */
+    /* Maximum connections in the ordinary client pool, including connections
+     * that have not completed HELLO. reserve_control_connection adds one slot
+     * for daemon control requests. request_timeout_ms bounds unauthenticated
+     * slots and must be finite. */
     uint32_t max_clients;
     uint64_t lease_timeout_ms;
     uint32_t request_timeout_ms;
@@ -420,6 +421,11 @@ cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect_unproven(
 
 cbm_daemon_client_id_t cbm_daemon_runtime_client_id(const cbm_daemon_runtime_client_t *client);
 uint64_t cbm_daemon_runtime_client_process_id(const cbm_daemon_runtime_client_t *client);
+
+/* Poll an idle client connection for its eviction notice without sending a
+ * request. A valid notice marks the client unusable. The caller remains
+ * responsible for closing the client. */
+bool cbm_daemon_runtime_client_poll_evicted(cbm_daemon_runtime_client_t *client);
 
 cbm_daemon_subscription_result_t cbm_daemon_runtime_client_job_subscribe(
     cbm_daemon_runtime_client_t *client, const char *project_key,

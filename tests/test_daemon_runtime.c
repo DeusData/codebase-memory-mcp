@@ -3852,6 +3852,76 @@ TEST(daemon_runtime_capacity_evicts_oldest_idle_client) {
     PASS();
 }
 
+static bool runtime_test_wait_client_evicted(cbm_daemon_runtime_client_t *client,
+                                             uint32_t timeout_ms) {
+    uint64_t deadline = cbm_now_ms() + timeout_ms;
+    do {
+        if (cbm_daemon_runtime_client_poll_evicted(client)) {
+            return true;
+        }
+        cbm_usleep(1000);
+    } while (cbm_now_ms() < deadline);
+    return false;
+}
+
+TEST(daemon_runtime_idle_client_polls_eviction_and_releases_pipe) {
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_test_fixture_t fixture;
+    runtime_test_fixture_reserve_control_connection = true;
+    runtime_test_fixture_evict_idle_on_capacity = true;
+    bool started = runtime_test_fixture_start_limited(&fixture, "poll-eviction", &identity, 1);
+    runtime_test_fixture_evict_idle_on_capacity = false;
+    runtime_test_fixture_reserve_control_connection = false;
+
+    cbm_daemon_runtime_connect_result_t results[3] = {0};
+    cbm_daemon_runtime_client_t *clients[3] = {0};
+    if (started) {
+        clients[0] = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                       RUNTIME_TEST_TIMEOUT_MS, &results[0]);
+    }
+    bool first_connected = clients[0] != NULL;
+    if (first_connected) {
+        clients[1] = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                       RUNTIME_TEST_TIMEOUT_MS, &results[1]);
+    }
+    bool second_connected = clients[1] != NULL;
+    bool first_evicted =
+        second_connected && runtime_test_wait_client_evicted(clients[0], RUNTIME_TEST_TIMEOUT_MS);
+    bool first_closed = false;
+    if (first_evicted) {
+        /* An evicted connection has no disconnect acknowledgement to return. */
+        (void)cbm_daemon_runtime_client_close(clients[0], RUNTIME_TEST_TIMEOUT_MS);
+        first_closed = true;
+        clients[0] = NULL;
+    }
+
+    if (first_closed) {
+        clients[2] = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                       RUNTIME_TEST_TIMEOUT_MS, &results[2]);
+    }
+    bool third_connected = clients[2] != NULL;
+    bool second_evicted =
+        third_connected && runtime_test_wait_client_evicted(clients[1], RUNTIME_TEST_TIMEOUT_MS);
+
+    for (size_t i = 0; i < 3; i++) {
+        if (clients[i]) {
+            (void)cbm_daemon_runtime_client_close(clients[i], RUNTIME_TEST_TIMEOUT_MS);
+        }
+    }
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(first_connected);
+    ASSERT_TRUE(second_connected);
+    ASSERT_TRUE(first_evicted);
+    ASSERT_TRUE(first_closed);
+    ASSERT_TRUE(third_connected);
+    ASSERT_EQ(results[2].status, CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED);
+    ASSERT_TRUE(second_evicted);
+    PASS();
+}
+
 TEST(daemon_runtime_capacity_reserves_pending_eviction_slot) {
     static const uint8_t request[] = {'o', 'k'};
     cbm_daemon_build_identity_t identity =
@@ -6431,6 +6501,7 @@ SUITE(daemon_runtime) {
     RUN_TEST(daemon_runtime_rejects_forged_identity_extension);
     RUN_TEST(daemon_runtime_application_response_roundtrip_is_byte_exact);
     RUN_TEST(daemon_runtime_capacity_evicts_oldest_idle_client);
+    RUN_TEST(daemon_runtime_idle_client_polls_eviction_and_releases_pipe);
     RUN_TEST(daemon_runtime_capacity_reserves_pending_eviction_slot);
     RUN_TEST(daemon_runtime_capacity_rejects_when_all_clients_have_requests);
     RUN_TEST(daemon_runtime_final_disconnect_rejects_blocked_provisional_session);
