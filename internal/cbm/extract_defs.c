@@ -10217,11 +10217,11 @@ static void py_extract_init_fields(CBMExtractCtx *ctx, const char *class_qn, TSN
     }
 }
 
-/* True when `node` is a JS/TS/TSX getter accessor (`get prop(): T` or
- * `static get prop(): T`), identified by an unnamed `get` keyword child.
- * Ordinary methods (including a method named `get()`), setters, and
- * arrow-function fields return false. */
-static bool ts_method_is_getter(TSNode node) {
+/* True when `node` is a JS/TS/TSX getter or setter accessor (`get prop(): T` /
+ * `set prop(v: T)`), identified by an unnamed `keyword` child (`"get"` or
+ * `"set"`). Ordinary methods (including methods literally named `get()` or
+ * `set()`) and arrow-function fields return false. */
+static bool ts_method_has_accessor_keyword(TSNode node, const char *keyword) {
     if (ts_node_is_null(node)) {
         return false;
     }
@@ -10233,11 +10233,19 @@ static bool ts_method_is_getter(TSNode node) {
     uint32_t cc = ts_node_child_count(node);
     for (uint32_t i = 0; i < cc; i++) {
         TSNode c = ts_node_child(node, i);
-        if (!ts_node_is_named(c) && strcmp(ts_node_type(c), "get") == 0) {
+        if (!ts_node_is_named(c) && strcmp(ts_node_type(c), keyword) == 0) {
             return true;
         }
     }
     return false;
+}
+
+static bool ts_method_is_getter(TSNode node) {
+    return ts_method_has_accessor_keyword(node, "get");
+}
+
+static bool ts_method_is_setter(TSNode node) {
+    return ts_method_has_accessor_keyword(node, "set");
 }
 
 /* TypeScript: the typed members of a class or interface body (`o: T` as a
@@ -11520,6 +11528,7 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
     if (ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
         ctx->language == CBM_LANG_TSX) {
         def.is_getter = ts_method_is_getter(child);
+        def.is_setter = ts_method_is_setter(child);
     }
 
     TSNode params = find_function_params(child, ctx->language);

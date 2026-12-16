@@ -344,11 +344,13 @@ typedef struct {
      * so the other languages pay 8 bytes per definition. Tail field:
      * zero-init stays valid. */
     const struct CBMDefTypeFacts *type_facts;
-    /* JS/TS/TSX only: a `get prop(): T` accessor (`method_definition` with an
-     * unnamed `get` keyword child). False for ordinary methods, setters,
-     * arrow-function fields, and every other language. Tail field: zero-init
+    /* JS/TS/TSX only: a `get prop(): T` or `set prop(v: T)` accessor
+     * (`method_definition` with an unnamed `get` or `set` keyword child).
+     * False for ordinary methods (including methods literally named `get`/`set`),
+     * arrow-function fields, and every other language. Tail fields: zero-init
      * stays valid. */
     bool is_getter;
+    bool is_setter;
 } CBMDefinition;
 
 /* Facts of one Go, Python or PHP definition that no graph property carries;

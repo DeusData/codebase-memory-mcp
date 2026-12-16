@@ -12820,6 +12820,7 @@ static int run_ts_crossfile_getter_fixture(bool parallel_mode) {
                     "  private static shared: Svc = new Svc();\n"
                     "  static get instance(): Svc { return this.shared; }\n"
                     "  get clock(): Clock { return new Clock(); }\n"
+                    "  set clock(v: Clock) {}\n"
                     "  get meter(): Meter { return new Meter(); }\n"
                     "  tick(): Clock { return new Clock(); }\n"
                     "  stamp: () => Clock = () => new Clock();\n"
@@ -12851,6 +12852,14 @@ static int run_ts_crossfile_getter_fixture(bool parallel_mode) {
                     "}\n"
                     "export function viaFuncFieldFlush(): void {\n"
                     "  Svc.instance.stamp.flush();\n"
+                    "}\n"
+                    "export function viaPairedDestructure(): void {\n"
+                    "  const { clock } = Svc.instance;\n"
+                    "  clock();\n"
+                    "}\n"
+                    "export function viaPairedValueRef(): void {\n"
+                    "  const use = (v: unknown) => v;\n"
+                    "  use(Svc.instance.clock);\n"
                     "}\n");
     if (parallel_mode) {
         /* Exceed MIN_FILES_FOR_PARALLEL (50) so the parallel pipeline runs. */
@@ -12916,8 +12925,38 @@ static int run_ts_crossfile_getter_fixture(bool parallel_mode) {
     bool bad_flush =
         ts_getter_call_reaches_qn(s, project, "viaFuncFieldFlush", ".Clock.flush", NULL) ||
         ts_getter_call_reaches_qn(s, project, "viaFuncFieldFlush", ".OtherClock.flush", NULL);
+    bool bad_paired_destr = ts_getter_call_reaches_qn(
+        s, project, "viaPairedDestructure", ".Svc.clock", "lsp_ts_destructured_member");
+    bool bad_paired_ref = false;
+    {
+        cbm_node_t *srcs = NULL;
+        int sc = 0;
+        cbm_store_find_nodes_by_name(s, project, "viaPairedValueRef", &srcs, &sc);
+        for (int i = 0; i < sc && !bad_paired_ref; i++) {
+            cbm_edge_t *edges = NULL;
+            int ec = 0;
+            cbm_store_find_edges_by_source_type(s, srcs[i].id, "REFERENCES", &edges, &ec);
+            for (int j = 0; j < ec && !bad_paired_ref; j++) {
+                cbm_node_t tgt;
+                memset(&tgt, 0, sizeof(tgt));
+                if (cbm_store_find_node_by_id(s, edges[j].target_id, &tgt) == CBM_STORE_OK &&
+                    tgt.qualified_name && strstr(tgt.qualified_name, ".Svc.clock") &&
+                    edges[j].properties_json &&
+                    strstr(edges[j].properties_json, "lsp_ts_bound_method_value_reference")) {
+                    bad_paired_ref = true;
+                }
+                cbm_node_free_fields(&tgt);
+            }
+            if (edges) {
+                cbm_store_free_edges(edges, ec);
+            }
+        }
+        if (srcs) {
+            cbm_store_free_nodes(srcs, sc);
+        }
+    }
 
-    /* Confirm persisted LSP surface round-trips is_getter for lib/service.ts. */
+    /* Confirm persisted LSP surface round-trips is_getter and is_setter for lib/service.ts. */
     bool surface_ok = false;
     cbm_lsp_surface_row_t *rows = NULL;
     int row_count = 0;
@@ -12929,19 +12968,25 @@ static int run_ts_crossfile_getter_fixture(bool parallel_mode) {
                 cbm_arena_init(&surf_arena);
                 CBMLSPDef *decoded = NULL;
                 int nd = cbm_lsp_surface_defs_from_json(&surf_arena, rows[i].defs_json, &decoded);
-                bool got_inst = false, got_clock = false, got_tick = false;
+                bool got_inst = false, got_clock_get = false, got_clock_set = false,
+                     got_tick = false;
                 for (int d = 0; d < nd; d++) {
                     if (!decoded[d].qualified_name)
                         continue;
                     if (strstr(decoded[d].qualified_name, ".Svc.instance")) {
-                        got_inst = decoded[d].is_getter;
+                        got_inst = decoded[d].is_getter && !decoded[d].is_setter;
                     } else if (strstr(decoded[d].qualified_name, ".Svc.clock")) {
-                        got_clock = decoded[d].is_getter;
+                        if (decoded[d].is_getter && !decoded[d].is_setter) {
+                            got_clock_get = true;
+                        }
+                        if (decoded[d].is_setter && !decoded[d].is_getter) {
+                            got_clock_set = true;
+                        }
                     } else if (strstr(decoded[d].qualified_name, ".Svc.tick")) {
-                        got_tick = !decoded[d].is_getter;
+                        got_tick = !decoded[d].is_getter && !decoded[d].is_setter;
                     }
                 }
-                surface_ok = got_inst && got_clock && got_tick;
+                surface_ok = got_inst && got_clock_get && got_clock_set && got_tick;
                 cbm_arena_destroy(&surf_arena);
             }
         }
@@ -12970,6 +13015,10 @@ static int run_ts_crossfile_getter_fixture(bool parallel_mode) {
         return 8;
     if (!surface_ok)
         return 9;
+    if (bad_paired_destr)
+        return 10;
+    if (bad_paired_ref)
+        return 11;
     return 0;
 }
 

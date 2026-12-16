@@ -1784,6 +1784,7 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     }
     if (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX) {
         dst->is_getter = src->is_getter;
+        dst->is_setter = src->is_setter;
     }
     return 0;
 }

@@ -208,6 +208,7 @@ extern const TSLanguage *tree_sitter_javascript(void);
 
 static const CBMType *parse_ts_type_text(CBMArena *arena, const char *text, const char *module_qn);
 static const CBMType *return_type_of(CBMArena *arena, const CBMType *sig);
+static bool ts_node_is_setter(TSNode m);
 static void process_node(TSLSPContext *ctx, TSNode node);
 static void process_function_body(TSLSPContext *ctx, TSNode body, const char *func_qn,
                                   const char *class_qn);
@@ -5011,6 +5012,12 @@ static void register_file_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMFileRes
             }
             cbm_registry_add_type(reg, rt);
         } else if (strcmp(d->label, "Function") == 0 || strcmp(d->label, "Method") == 0) {
+            /* Setters (`set prop(v)`) are never callable methods or value reads;
+             * registering them shadows a paired getter sharing the same QN and
+             * lets destructuring / value-ref lookups treat them as methods. */
+            if (strcmp(d->label, "Method") == 0 && d->is_setter) {
+                continue;
+            }
             CBMRegisteredFunc rf;
             memset(&rf, 0, sizeof(rf));
             rf.qualified_name = d->qualified_name;
@@ -5378,6 +5385,8 @@ static void rebuild_signatures_from_ast(TSLSPContext *ctx, TSNode root, CBMTypeR
         bool is_method = (strcmp(k, "method_definition") == 0);
         if (!is_func && !is_method)
             continue;
+        if (is_method && ts_node_is_setter(n))
+            continue;
 
         TSNode name_node = ts_node_child_by_field_name(n, "name", TS_LSP_FIELD_LEN("name"));
         if (ts_node_is_null(name_node))
@@ -5539,6 +5548,8 @@ static void convert_signature_type_params(TSLSPContext *ctx, TSNode root, CBMTyp
         bool is_func = (strcmp(k, "function_declaration") == 0);
         bool is_method = (strcmp(k, "method_definition") == 0);
         if (!is_func && !is_method)
+            continue;
+        if (is_method && ts_node_is_setter(n))
             continue;
 
         TSNode tparams =
@@ -6049,15 +6060,23 @@ static int ts_collect_param_properties(TSLSPContext *ctx, TSNode m, const char *
     return count;
 }
 
-static bool ts_node_is_getter(TSNode m) {
+static bool ts_node_has_accessor_keyword(TSNode m, const char *keyword) {
     uint32_t cc = ts_node_child_count(m);
     for (uint32_t ci = 0; ci < cc; ci++) {
         TSNode c = ts_node_child(m, ci);
-        if (!ts_node_is_named(c) && strcmp(ts_node_type(c), "get") == 0) {
+        if (!ts_node_is_named(c) && strcmp(ts_node_type(c), keyword) == 0) {
             return true;
         }
     }
     return false;
+}
+
+static bool ts_node_is_getter(TSNode m) {
+    return ts_node_has_accessor_keyword(m, "get");
+}
+
+static bool ts_node_is_setter(TSNode m) {
+    return ts_node_has_accessor_keyword(m, "set");
 }
 
 /* Return the declared type of a getter `method_definition` (`get prop(): T`),
@@ -6203,7 +6222,7 @@ static void ast_sweep_shapes(TSLSPContext *ctx, TSNode root, CBMTypeRegistry *re
             // Interface method signature: `methodName(params): ReturnType;`
             // Or class method declaration in `.d.ts` ambient mode.
             if (is_interface && (strcmp(mk, "method_signature") == 0)) {
-                if (iface_method_count >= 63)
+                if (ts_node_is_setter(m) || iface_method_count >= 63)
                     continue;
                 TSNode mname = ts_node_child_by_field_name(m, "name", TS_LSP_FIELD_LEN("name"));
                 if (ts_node_is_null(mname))
@@ -6434,6 +6453,12 @@ static void ts_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDe
                 }
             }
         } else if (strcmp(d->label, "Function") == 0 || strcmp(d->label, "Method") == 0) {
+            /* Setters (`set prop(v)`) are never callable methods or value reads;
+             * registering them shadows a paired getter sharing the same QN and
+             * lets destructuring / value-ref lookups treat them as methods. */
+            if (strcmp(d->label, "Method") == 0 && d->is_setter) {
+                continue;
+            }
             CBMRegisteredFunc rf;
             memset(&rf, 0, sizeof(rf));
             rf.qualified_name = d->qualified_name;
@@ -6705,6 +6730,12 @@ void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
                 }
             }
         } else if (strcmp(d->label, "Function") == 0 || strcmp(d->label, "Method") == 0) {
+            /* Setters (`set prop(v)`) are never callable methods or value reads;
+             * registering them shadows a paired getter sharing the same QN and
+             * lets destructuring / value-ref lookups treat them as methods. */
+            if (strcmp(d->label, "Method") == 0 && d->is_setter) {
+                continue;
+            }
             CBMRegisteredFunc rf;
             memset(&rf, 0, sizeof(rf));
             rf.qualified_name = d->qualified_name;
