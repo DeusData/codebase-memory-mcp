@@ -3960,6 +3960,12 @@ void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection
     }
 }
 
+void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection) {
+    if (connection && connection->fd >= 0) {
+        (void)shutdown(connection->fd, SHUT_RD);
+    }
+}
+
 uint64_t cbm_daemon_ipc_connection_peer_pid(const cbm_daemon_ipc_connection_t *connection) {
     if (!connection || connection->fd < 0 || !socket_peer_is_current_user(connection->fd)) {
         return 0;
@@ -7055,6 +7061,42 @@ void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection
     }
 }
 
+void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection) {
+    if (connection && connection->handle != INVALID_HANDLE_VALUE) {
+        (void)CancelIoEx(connection->handle, NULL);
+    }
+}
+
+bool cbm_daemon_ipc_connection_drain_evicted(cbm_daemon_ipc_connection_t *connection) {
+    if (!connection || connection->handle == INVALID_HANDLE_VALUE ||
+        connection->role != CBM_DAEMON_IPC_PIPE_ROLE_ACCEPTED_SERVER) {
+        return true;
+    }
+    DWORD available = 0;
+    if (!PeekNamedPipe(connection->handle, NULL, 0, NULL, &available, NULL)) {
+        DWORD error = GetLastError();
+        return error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+               error == ERROR_PIPE_NOT_CONNECTED;
+    }
+    if (available == 0) {
+        return false;
+    }
+    uint8_t discard[8 * 1024];
+    DWORD length = available < sizeof(discard) ? available : (DWORD)sizeof(discard);
+    DWORD transferred = 0;
+    int result =
+        win_io_once(connection, discard, length, false, ipc_deadline_after(0), &transferred);
+    if (result == 1) {
+        return transferred == 0;
+    }
+    if (result == 0 || PeekNamedPipe(connection->handle, NULL, 0, NULL, NULL, NULL)) {
+        return false;
+    }
+    DWORD error = GetLastError();
+    return error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+           error == ERROR_PIPE_NOT_CONNECTED;
+}
+
 uint64_t cbm_daemon_ipc_connection_peer_pid(const cbm_daemon_ipc_connection_t *connection) {
     if (!connection || !connection->handle || connection->handle == INVALID_HANDLE_VALUE) {
         return 0;
@@ -7498,6 +7540,17 @@ bool cbm_daemon_ipc_send_frame(cbm_daemon_ipc_connection_t *connection,
         return false;
     }
     return true;
+}
+
+bool cbm_daemon_ipc_send_terminal_response(cbm_daemon_ipc_connection_t *connection,
+                                           uint16_t flags) {
+    if (!connection) {
+        return false;
+    }
+    atomic_store_explicit(&connection->poisoned, false, memory_order_release);
+    bool sent = cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_RESPONSE, flags, NULL, 0);
+    atomic_store_explicit(&connection->poisoned, true, memory_order_release);
+    return sent;
 }
 
 int cbm_daemon_ipc_receive_frame_bounded(cbm_daemon_ipc_connection_t *connection,
