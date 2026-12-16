@@ -503,6 +503,7 @@ static const EtFile et_tsx_index_caller[] = {
     {"views/index.tsx", "import { Badge } from '../Badge';\n"
                         "export function Main() { return <Badge />; }\n"
                         "export const Compact = () => <Badge />;\n"
+                        "export class Card { render() { return <Badge />; } }\n"
                         "export function Override(Badge: any) { return <Badge />; }\n"},
     /* Dotted control: a plain file whose module QN also ends in ".index". */
     {"views/Panel.index.tsx", "import { Badge } from '../Badge';\n"
@@ -512,6 +513,7 @@ static const EtLink et_tsx_index_caller_calls[] = {
     {"views/Other.tsx", "Other", "Badge.tsx", "Badge"},
     {"views/index.tsx", "Main", "Badge.tsx", "Badge"},
     {"views/index.tsx", "Compact", "Badge.tsx", "Badge"},
+    {"views/index.tsx", "render", "Badge.tsx", "Badge"},
     {"views/Panel.index.tsx", "Dotted", "Badge.tsx", "Badge"}};
 
 static const EtLink et_tsx_index_caller_imports[] = {
@@ -525,7 +527,7 @@ static int et_tsx_index_caller_run(int parallel) {
     cbm_store_t *store = parallel ? et_index_parallel(&lp, et_tsx_index_caller, nf)
                                   : et_index_files(&lp, et_tsx_index_caller, nf);
     int ok = store != NULL &&
-             et_links_exact(store, lp.project, "CALLS", "Function", et_tsx_index_caller_calls, 4) &&
+             et_links_exact(store, lp.project, "CALLS", "Function", et_tsx_index_caller_calls, 5) &&
              et_links_exact(store, lp.project, "IMPORTS", NULL, et_tsx_index_caller_imports, 3);
     et_cleanup(&lp, store);
     return ok;

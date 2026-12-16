@@ -3936,16 +3936,13 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
     // Class / interface declarations are walked by the registry pass; here we just dive
     // into method_definition bodies for inner call resolution.
     if (strcmp(kind, "class_declaration") == 0) {
-        // Find the class name to set enclosing_class_qn for methods.
+        // Keep the module prefix for `this` lookup, but use the definition's
+        // prefix for method callers: only the former keeps a nested index stem.
         TSNode name = ts_node_child_by_field_name(node, "name", TS_LSP_FIELD_LEN("name"));
-        const char *class_qn = NULL;
-        if (!ts_node_is_null(name) && ctx->module_qn) {
-            char *cn = node_text(ctx, name);
-            if (cn)
-                class_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, cn);
-        }
+        const char *cn = ts_node_is_null(name) ? NULL : node_text(ctx, name);
         TSNode body = ts_node_child_by_field_name(node, "body", TS_LSP_FIELD_LEN("body"));
-        if (!ts_node_is_null(body) && class_qn) {
+        if (!ts_node_is_null(body) && cn && ctx->module_qn) {
+            const char *class_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, cn);
             uint32_t nc = ts_node_named_child_count(body);
             for (uint32_t i = 0; i < nc; i++) {
                 TSNode m = ts_node_named_child(body, i);
@@ -3957,9 +3954,8 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
                 char *mn = node_text(ctx, mname);
                 if (!mn)
                     continue;
-                const char *mqn = strcmp(mn, "constructor") == 0
-                                      ? cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, mn)
-                                      : cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, mn);
+                const char *mqn =
+                    cbm_arena_sprintf(ctx->arena, "%s.%s.%s", ts_caller_scope(ctx), cn, mn);
                 process_function_body(ctx, m, mqn, class_qn);
             }
         }
