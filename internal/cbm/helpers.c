@@ -1566,10 +1566,6 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
  * edge names a source node that does not exist and is dropped at write, which is
  * precisely how the function-header bug manifested. */
 
-/* Bound on the interpolation scan below. An attrpath segment is an identifier or a
- * string, so its subtree is shallow; this only has to stop a pathological input. */
-enum { NIX_ATTR_SCAN_MAX = 32 };
-
 /* Strip one matching pair of surrounding double quotes, in place. */
 void cbm_nix_strip_attr_quotes(char *text) {
     if (!text) {
@@ -1583,26 +1579,37 @@ void cbm_nix_strip_attr_quotes(char *text) {
 }
 
 /* True when a segment contains a `${...}` interpolation, and therefore has no
- * statically knowable name. Iterative and bounded — the lint forbids unlisted
- * recursion, and an attrpath segment is shallow by construction. */
+ * statically knowable name. Iterative pre-order cursor walk: no pending-node
+ * stack, so a long quoted segment never hides its interpolation (#2388), and the
+ * lint forbids unlisted recursion. */
 bool cbm_nix_attr_is_interpolated(TSNode attr) {
     if (ts_node_is_null(attr)) {
         return false;
     }
-    TSNode stack[NIX_ATTR_SCAN_MAX];
-    int top = 0;
-    stack[top++] = attr;
-    while (top > 0) {
-        TSNode cur = stack[--top];
-        if (strcmp(ts_node_type(cur), "interpolation") == 0) {
-            return true;
+    TSTreeCursor cursor = ts_tree_cursor_new(attr);
+    bool found = false;
+    for (;;) {
+        TSNode cur = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_is_named(cur) && strcmp(ts_node_type(cur), "interpolation") == 0) {
+            found = true;
+            break;
         }
-        uint32_t n = ts_node_named_child_count(cur);
-        for (uint32_t i = 0; i < n && top < NIX_ATTR_SCAN_MAX; i++) {
-            stack[top++] = ts_node_named_child(cur, i);
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        bool done = false;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                done = true;
+                break;
+            }
+        }
+        if (done) {
+            break;
         }
     }
-    return false;
+    ts_tree_cursor_delete(&cursor);
+    return found;
 }
 
 /* The leaf segment of an attrpath — the name. `attr` is a FIELD in this grammar,

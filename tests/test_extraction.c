@@ -20,6 +20,7 @@
 #include "iris_export_xml.h"
 #include "helpers.h"    /* cbm_count_branching (walker stack cap) */
 #include "lang_specs.h" /* cbm_lang_spec, cbm_ts_language */
+#include "discover/test_conventions.h"
 
 /* Deep-nesting probes: extraction on a worker-sized stack, crash-isolated. */
 #include "pipeline/worker_pool.h"            /* CBM_WORKER_STACK_SIZE */
@@ -805,6 +806,45 @@ TEST(extract_cfml_embedded_cfscript_defs) {
         }
         if (strcmp(d->label, "Function") == 0 && strcmp(d->name, "addTwo") == 0) {
             ASSERT(d->start_line == 7);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #2388: a tag component with more than 16 <cfscript> blocks contributes the
+ * functions of every block, not only the first 16, in host-file lines. */
+TEST(extract_cfml_cfscript_past_block_cap_issue2388) {
+    enum { BLOCKS = 24 };
+    size_t sz = (size_t)BLOCKS * 96 + 64;
+    char *src = malloc(sz);
+    ASSERT_NOT_NULL(src);
+    int n = snprintf(src, sz, "<cfcomponent>\n");
+    ASSERT(n > 0 && (size_t)n < sz);
+    size_t pos = (size_t)n;
+    for (int i = 0; i < BLOCKS; i++) {
+        n = snprintf(src + pos, sz - pos,
+                     "<cfscript>\nfunction cf%d() { return shared(); }\n</cfscript>\n", i);
+        ASSERT(n > 0 && pos + (size_t)n < sz);
+        pos += (size_t)n;
+    }
+    n = snprintf(src + pos, sz - pos, "</cfcomponent>\n");
+    ASSERT(n > 0 && pos + (size_t)n < sz);
+    CBMFileResult *r = extract(src, CBM_LANG_CFML, "app", "Service.cfc");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), BLOCKS);
+    ASSERT_EQ(count_calls_named(r, "shared"), BLOCKS);
+    for (int i = 0; i < BLOCKS; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "cf%d", i);
+        ASSERT_EQ(count_defs_named(r, "Function", name), 1);
+    }
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        int block = -1;
+        if (sscanf(d->name, "cf%d", &block) == 1) {
+            ASSERT_EQ(d->start_line, 1 + 3 * block + 2);
         }
     }
     cbm_free_result(r);
@@ -2697,6 +2737,40 @@ TEST(dart_call_tracking_failure_leaves_no_class_fact) {
 }
 
 /* --- Groovy --- */
+/* A doc comment before a class member: tree-sitter-groovy reads it as
+ * a groovy_doc node its grammar does not admit there, and the error swallowed
+ * the class and every member (nextflow: about a fifth of its methods). It
+ * happens when the comment text does not end in a period. */
+TEST(groovy_doc_comment_in_class_body) {
+    CBMFileResult *r = extract("class A {\n"
+                               "    /** {@inheritDoc} */\n"
+                               "    @Override\n"
+                               "    String hello() { \"hi\" }\n"
+                               "    /** the answer */\n"
+                               "    boolean b() { true }\n"
+                               "}\n",
+                               CBM_LANG_GROOVY, "t", "A.groovy");
+    ASSERT_NOT_NULL(r);
+    /* The pipeline drops an unusable file's definitions: the whole file was
+     * one error region. */
+    ASSERT_FALSE(r->parse_unusable);
+    ASSERT_EQ(r->error_region_count, 0);
+    ASSERT(has_def(r, "Class", "A"));
+    ASSERT(has_def(r, "Method", "hello"));
+    ASSERT(has_def(r, "Method", "b"));
+    const CBMDefinition *hello = NULL;
+    for (int i = 0; i < r->defs.count; i++) {
+        if (strcmp(r->defs.items[i].name, "hello") == 0) {
+            hello = &r->defs.items[i];
+        }
+    }
+    ASSERT_NOT_NULL(hello);
+    ASSERT_NOT_NULL(hello->docstring);
+    ASSERT(strstr(hello->docstring, "inheritDoc") != NULL);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(groovy_class) {
     CBMFileResult *r =
         extract("class Greeter {\n    String name\n    String greet() { \"Hello, $name\" }\n    "
@@ -5190,6 +5264,44 @@ TEST(nix_interpolated_attr_mints_no_def) {
     ASSERT_FALSE(r->has_error);
     ASSERT(has_def(r, "Function", "fixed"));
     ASSERT(count_defs_with_label(r, "Function") == 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The interpolation scan used a 32-slot stack and stopped pushing once full, so
+ * a quoted segment with more than 32 parts before its `${...}` read as static
+ * and minted a def named after the raw string (#2388). Each `\t` is its own
+ * named escape_sequence node, so 40 of them push the interpolation past the old
+ * cap. A long static segment with no interpolation is the control: it must
+ * still mint, by its exact name, on both the Function and Variable paths. */
+TEST(nix_interpolated_attr_past_32_parts_mints_no_def) {
+    enum { NIX_ESCAPES = 40 };
+    char escapes[NIX_ESCAPES * 2 + 1];
+    for (int i = 0; i < NIX_ESCAPES; i++) {
+        escapes[i * 2] = '\\';
+        escapes[i * 2 + 1] = 't';
+    }
+    escapes[NIX_ESCAPES * 2] = '\0';
+    char src[1024];
+    int n = snprintf(src, sizeof(src),
+                     "{\n  \"%s${dynamic}\" = a: a;\n  \"%sstatic\" = c: c;\n  fixed = b: b;\n"
+                     "  \"%s${dynval}\" = 1;\n  \"%sval\" = 2;\n}\n",
+                     escapes, escapes, escapes, escapes);
+    ASSERT(n > 0 && (size_t)n < sizeof(src));
+    char static_name[NIX_ESCAPES * 2 + sizeof("static")];
+    n = snprintf(static_name, sizeof(static_name), "%sstatic", escapes);
+    ASSERT(n > 0 && (size_t)n < sizeof(static_name));
+    char val_name[NIX_ESCAPES * 2 + sizeof("val")];
+    n = snprintf(val_name, sizeof(val_name), "%sval", escapes);
+    ASSERT(n > 0 && (size_t)n < sizeof(val_name));
+    CBMFileResult *r = extract(src, CBM_LANG_NIX, "t", "w.nix");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "fixed"));
+    ASSERT(has_def(r, "Function", static_name));
+    ASSERT_EQ(count_defs_with_label(r, "Function"), 2);
+    ASSERT(has_def(r, "Variable", val_name));
+    ASSERT_EQ(count_defs_with_label(r, "Variable"), 1);
     cbm_free_result(r);
     PASS();
 }
@@ -8623,6 +8735,112 @@ TEST(html_embedded_structure_issue1807) {
     PASS();
 }
 
+/* #2388: the <script> search kept its pending nodes in a 1024-slot stack and
+ * stopped pushing once full, so on a page with more siblings than that the
+ * first scripts were never found. Both ends of the page must contribute; the
+ * text/x-template block beside the early script, which would add a Function
+ * if it were parsed, stays out. */
+TEST(html_embedded_scripts_past_wide_page_issue2388) {
+    enum { SIBLINGS = 1500 };
+    size_t sz = (size_t)SIBLINGS * 16 + 1024;
+    char *src = malloc(sz);
+    ASSERT_NOT_NULL(src);
+    int n = snprintf(src, sz,
+                     "<!DOCTYPE html>\n"
+                     "<script type=\"text/x-template\">function tmpl() { late(); }</script>\n"
+                     "<script>\nfunction early() { late(); }\n</script>\n");
+    ASSERT(n > 0 && (size_t)n < sz);
+    size_t pos = (size_t)n;
+    for (int i = 0; i < SIBLINGS; i++) {
+        n = snprintf(src + pos, sz - pos, "<p>%d</p>\n", i);
+        ASSERT(n > 0 && pos + (size_t)n < sz);
+        pos += (size_t)n;
+    }
+    n = snprintf(src + pos, sz - pos, "<script>\nfunction late() { early(); }\n</script>\n");
+    ASSERT(n > 0 && pos + (size_t)n < sz);
+    CBMFileResult *r = extract(src, CBM_LANG_HTML, "t", "index.html");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), 2);
+    ASSERT_EQ(count_defs_named(r, "Function", "early"), 1);
+    ASSERT_EQ(count_defs_named(r, "Function", "late"), 1);
+    ASSERT_EQ(count_defs_named(r, "Function", "tmpl"), 0);
+    ASSERT_EQ(count_calls_named(r, "early"), 1);
+    ASSERT_EQ(count_calls_named(r, "late"), 1);
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->name, "early") == 0) {
+            ASSERT_EQ(d->start_line, 4);
+        } else if (strcmp(d->name, "late") == 0) {
+            ASSERT_EQ(d->start_line, SIBLINGS + 7);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #2388: the caller kept only the first 16 <script> blocks, counted before the
+ * type= filter, so a page with 16 data or template blocks ahead of its
+ * programs lost every program, and a page with more than 16 programs lost the
+ * rest. Every JavaScript block contributes in host-file coordinates; the
+ * templates and the src= block, whose bodies would add Functions and calls if
+ * they were parsed, stay out. */
+TEST(html_embedded_scripts_past_block_cap_issue2388) {
+    enum { TEMPLATES = 20, PROGRAMS = 40 };
+    size_t sz = (size_t)(TEMPLATES + PROGRAMS) * 96 + 256;
+    char *src = malloc(sz);
+    ASSERT_NOT_NULL(src);
+    int n = snprintf(src, sz, "<!DOCTYPE html>\n");
+    ASSERT(n > 0 && (size_t)n < sz);
+    size_t pos = (size_t)n;
+    for (int i = 0; i < TEMPLATES; i++) {
+        n = snprintf(src + pos, sz - pos,
+                     "<script type=\"text/x-template\">function tmpl%d() { shared(); }</script>\n",
+                     i);
+        ASSERT(n > 0 && pos + (size_t)n < sz);
+        pos += (size_t)n;
+    }
+    n = snprintf(src + pos, sz - pos,
+                 "<script src=\"vendor.js\">function vendored() { shared(); }</script>\n");
+    ASSERT(n > 0 && pos + (size_t)n < sz);
+    pos += (size_t)n;
+    for (int i = 0; i < PROGRAMS; i++) {
+        n = snprintf(src + pos, sz - pos, "<script>\nfunction prog%d() { shared(); }\n</script>\n",
+                     i);
+        ASSERT(n > 0 && pos + (size_t)n < sz);
+        pos += (size_t)n;
+    }
+    CBMFileResult *r = extract(src, CBM_LANG_HTML, "t", "index.html");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), PROGRAMS);
+    ASSERT_EQ(count_calls_named(r, "shared"), PROGRAMS);
+    ASSERT_EQ(count_defs_named(r, "Function", "vendored"), 0);
+    for (int i = 0; i < TEMPLATES; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "tmpl%d", i);
+        ASSERT_EQ(count_defs_named(r, "Function", name), 0);
+    }
+    for (int i = 0; i < PROGRAMS; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "prog%d", i);
+        ASSERT_EQ(count_defs_named(r, "Function", name), 1);
+    }
+    /* Line 1 is the doctype, then one line per template and the src= block;
+     * program i opens on the line after its <script>. */
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        int prog = -1;
+        if (sscanf(d->name, "prog%d", &prog) == 1) {
+            ASSERT_EQ(d->start_line, 1 + TEMPLATES + 1 + 3 * prog + 2);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Astro's frontmatter fence and <script> bodies are TypeScript by default: an
  * interface and typed signatures parse, and both blocks contribute in
  * host-file coordinates. */
@@ -10416,6 +10634,75 @@ TEST(extract_rust_route_handler_other_calls_unbound_issue2883) {
     const CBMCall *chained = find_route_call(r, "/chained");
     ASSERT_NOT_NULL(chained);
     ASSERT_NULL(chained->second_arg_name);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #2883: axum method-router with a path-qualified handler such as
+ * `post(api::responses::handle)` passes a scoped_identifier to the constructor. */
+TEST(extract_rust_axum_route_handler_qualified_issue2883) {
+    CBMFileResult *r = extract("fn app() -> Router {\n"
+                               "    Router::new()\n"
+                               "        .route(\"/v1/responses\", post(api::responses::handle))\n"
+                               "}\n",
+                               CBM_LANG_RUST, "t", "src/main.rs");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *resp = find_route_call(r, "/v1/responses");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(resp->second_arg_name);
+    ASSERT_STR_EQ(resp->second_arg_name, "api::responses::handle");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #2883: Go routers pass dependency-injected factory calls in handler position,
+ * e.g. `g.GET("/accounts", adminAccountsList(d))` or `g.POST("/orders", ctrl.Create(d))`.
+ * A call is accepted only when it sits alone in handler position and the route
+ * path is a string literal right after the method, so multi-call Echo routes
+ * (`e.GET("/echo-multi", listUsers(d), middleware.Logger())`) and non-route
+ * 2-arg calls (`cli.Get(b.key+"/waiters", clientv3.WithPrefix())`) stay unbound,
+ * while plain handlers with prefix concatenation (`g.HandleFunc(baseUrl+"/cart", ctrl.ViewCart)`)
+ * and Echo's plain handler with trailing middleware (`g.GET("/users", getUsers, mw(...))`)
+ * still bind their handler. */
+TEST(extract_go_route_handler_factory_call_issue2883) {
+    CBMFileResult *r = extract(
+        "package ingress\n"
+        "func routes(g *Router, d *Deps, ctrl *Ctrl, cli *Client, b *Barrier, baseUrl string) {\n"
+        "    g.GET(\"/accounts\", adminAccountsList(d))\n"
+        "    g.POST(\"/orders\", ctrl.Create(d))\n"
+        "    g.HandleFunc(baseUrl+\"/cart\", ctrl.ViewCart)\n"
+        "    g.GET(\"/with-mw\", authMiddleware(), adminAccountsList(d))\n"
+        "    g.GET(\"/echo-multi\", listUsers(d), middleware.Logger())\n"
+        "    g.GET(\"/users\", getUsers, middleware.JWTWithConfig(cfg))\n"
+        "    cli.Get(b.key+\"/waiters\", clientv3.WithPrefix())\n"
+        "}\n",
+        CBM_LANG_GO, "t", "ingress/admin.go");
+    ASSERT_NOT_NULL(r);
+    const CBMCall *accounts = find_route_call(r, "/accounts");
+    ASSERT_NOT_NULL(accounts);
+    ASSERT_NOT_NULL(accounts->second_arg_name);
+    ASSERT_STR_EQ(accounts->second_arg_name, "adminAccountsList");
+    const CBMCall *orders = find_route_call(r, "/orders");
+    ASSERT_NOT_NULL(orders);
+    ASSERT_NOT_NULL(orders->second_arg_name);
+    ASSERT_STR_EQ(orders->second_arg_name, "ctrl.Create");
+    const CBMCall *cart = find_route_call(r, "/cart");
+    ASSERT_NOT_NULL(cart);
+    ASSERT_NOT_NULL(cart->second_arg_name);
+    ASSERT_STR_EQ(cart->second_arg_name, "ctrl.ViewCart");
+    const CBMCall *with_mw = find_route_call(r, "/with-mw");
+    ASSERT_NOT_NULL(with_mw);
+    ASSERT_NULL(with_mw->second_arg_name);
+    const CBMCall *echo_multi = find_route_call(r, "/echo-multi");
+    ASSERT_NOT_NULL(echo_multi);
+    ASSERT_NULL(echo_multi->second_arg_name);
+    const CBMCall *echo_users = find_route_call(r, "/users");
+    ASSERT_NOT_NULL(echo_users);
+    ASSERT_NOT_NULL(echo_users->second_arg_name);
+    ASSERT_STR_EQ(echo_users->second_arg_name, "getUsers");
+    const CBMCall *etcd_get = find_route_call(r, "/waiters");
+    ASSERT_NOT_NULL(etcd_get);
+    ASSERT_NULL(etcd_get->second_arg_name);
     cbm_free_result(r);
     PASS();
 }
@@ -13191,6 +13478,29 @@ TEST(extract_cpp_preproc_signature_gap_issue946) {
         ASSERT_EQ(composite->end_line, 31u);
         cbm_free_result(r);
     }
+    PASS();
+}
+
+TEST(extract_cpp_catch2_test_case_is_a_test_function) {
+    const char *src = "int f() { return 1; }\n"
+                      "TEST_CASE(\"a case\", \"[tag]\") {\n"
+                      "    REQUIRE(f() == 1);\n"
+                      "    SECTION(\"part\") {\n"
+                      "        f();\n"
+                      "    }\n"
+                      "}\n";
+    cbm_test_declarations_t *defaults = cbm_test_declarations_parse(NULL, 0, true);
+    CBMFileResult *r = cbm_extract_file_ex_with_tests(src, (int)strlen(src), CBM_LANG_CPP, "t",
+                                                      "case_tests.cpp", 0, NULL, NULL, NULL, NULL,
+                                                      defaults, NULL);
+    cbm_test_declarations_free(defaults);
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(r->parse_incomplete);
+    ASSERT_NOT_NULL(find_def(r, "f"));
+    const CBMDefinition *test = find_def(r, "TEST_CASE_a_case");
+    ASSERT_NOT_NULL(test);
+    ASSERT_EQ(test->test_role, CBM_TEST_ROLE_CASE);
+    cbm_free_result(r);
     PASS();
 }
 
@@ -17377,6 +17687,24 @@ TEST(json_toplevel_description_promoted_to_module_issue519) {
     PASS();
 }
 
+TEST(json_array_first_object_description_promoted_issue519) {
+    /* One level down: a top-level array's first object element is the object
+     * whose description is promoted, and the first one wins. */
+    CBMFileResult *r = extract("[\n"
+                               "  {\"description\": \"First element prose.\"},\n"
+                               "  {\"description\": \"Second element prose.\"}\n"
+                               "]\n",
+                               CBM_LANG_JSON, "t", "list.json");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *mod = find_module_def(r);
+    ASSERT_NOT_NULL(mod);
+    ASSERT_NOT_NULL(mod->docstring);
+    ASSERT_NOT_NULL(strstr(mod->docstring, "First element"));
+    ASSERT_NULL(strstr(mod->docstring, "Second element"));
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(config_description_only_at_top_level_issue519) {
     /* A nested `description` describes the nested thing, not the file. */
     CBMFileResult *r = extract("name: chart\n"
@@ -19857,6 +20185,7 @@ SUITE(extraction) {
     RUN_TEST(extract_cfml_tag_issue38);
     RUN_TEST(extract_cfml_template_imports);
     RUN_TEST(extract_cfml_embedded_cfscript_defs);
+    RUN_TEST(extract_cfml_cfscript_past_block_cap_issue2388);
     RUN_TEST(extract_helm_templates_issue338);
     RUN_TEST(extract_helm_values_toplevel_issue338);
 
@@ -19913,6 +20242,7 @@ SUITE(extraction) {
     RUN_TEST(dart_call_class_fact_not_in_a_body_without_frame);
     RUN_TEST(dart_call_tracking_failure_leaves_no_class_fact);
     RUN_TEST(groovy_class);
+    RUN_TEST(groovy_doc_comment_in_class_body);
 
     /* Systems */
     RUN_TEST(rust_function);
@@ -20011,6 +20341,7 @@ SUITE(extraction) {
     RUN_TEST(nix_dotted_attrpath_qualifies_like_nested);
     RUN_TEST(nix_quoted_attr_name_strips_quotes);
     RUN_TEST(nix_interpolated_attr_mints_no_def);
+    RUN_TEST(nix_interpolated_attr_past_32_parts_mints_no_def);
     RUN_TEST(nix_module_level_bindings_mint_variables);
     RUN_TEST(nix_nested_bindings_are_not_module_level);
     RUN_TEST(nix_lambda_binding_is_function_not_variable);
@@ -20176,6 +20507,8 @@ SUITE(extraction) {
     RUN_TEST(embedded_structure_inert_blocks_issue1807);
     RUN_TEST(svelte_embedded_structure_both_blocks_issue1807);
     RUN_TEST(html_embedded_structure_issue1807);
+    RUN_TEST(html_embedded_scripts_past_wide_page_issue2388);
+    RUN_TEST(html_embedded_scripts_past_block_cap_issue2388);
     RUN_TEST(astro_embedded_structure_issue1807);
     RUN_TEST(html_imports_basic);
 
@@ -20266,6 +20599,8 @@ SUITE(extraction) {
     RUN_TEST(extract_ts_route_handler_after_inline_middleware);
     RUN_TEST(extract_rust_axum_route_handler_in_method_router_issue2883);
     RUN_TEST(extract_rust_route_handler_other_calls_unbound_issue2883);
+    RUN_TEST(extract_rust_axum_route_handler_qualified_issue2883);
+    RUN_TEST(extract_go_route_handler_factory_call_issue2883);
     RUN_TEST(extract_ts_url_builder_composed_issue1009);
     RUN_TEST(extract_c_url_builder_gated_issue1009);
     RUN_TEST(extract_ts_url_builder_mixed_returns_issue1009);
@@ -20298,6 +20633,7 @@ SUITE(extraction) {
     RUN_TEST(yaml_infra_bindings_wide_sequence_exceed_old_stack_cap);
     RUN_TEST(extract_c_ifdef_split_brace_fn_recovered_issue961);
     RUN_TEST(extract_cpp_preproc_signature_gap_issue946);
+    RUN_TEST(extract_cpp_catch2_test_case_is_a_test_function);
     RUN_TEST(extract_typescript_nul_byte_in_string_parses_cleanly);
     RUN_TEST(extract_cpp_preproc_macro_generated_callable_skipped_issue949);
     RUN_TEST(extract_c_ifdef_split_brace_after_include_remapped_issue949);
@@ -20376,6 +20712,7 @@ SUITE(extraction) {
     RUN_TEST(yaml_block_scalar_description_promoted_issue519);
     RUN_TEST(yaml_summary_promoted_when_no_description_issue519);
     RUN_TEST(json_toplevel_description_promoted_to_module_issue519);
+    RUN_TEST(json_array_first_object_description_promoted_issue519);
     RUN_TEST(config_description_only_at_top_level_issue519);
     RUN_TEST(non_config_language_module_has_no_promoted_description_issue519);
     RUN_TEST(extract_enclosing_sweep_matches_scan_issue1527);

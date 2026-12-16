@@ -2108,9 +2108,13 @@ static int pass_structure(cbm_pipeline_t *p, const cbm_stem_marks_t *marks,
         const char *slash = strrchr(rel, '/');
         const char *basename = slash ? slash + SKIP_ONE : rel;
 
-        char props[CBM_SZ_256];
+        /* The extension is repository text: a POSIX file name may hold `"` or
+         * `\` after its last dot, so escape it before it goes into JSON. */
+        char ext_esc[CBM_SZ_128];
         const char *ext = strrchr(basename, '.');
-        snprintf(props, sizeof(props), "{\"extension\":\"%s\"}", ext ? ext : "");
+        cbm_json_escape(ext_esc, (int)sizeof(ext_esc), ext ? ext : "");
+        char props[CBM_SZ_256];
+        snprintf(props, sizeof(props), "{\"extension\":\"%s\"}", ext_esc);
 
         const char *qualified_name = file_qn;
         const char *file_path = rel;
@@ -2381,6 +2385,19 @@ static bool is_exposed_endpoint_key(const char *key_path) {
     return false;
 }
 
+/* An infra Route's properties. The key path is repository text and keeps a
+ * quoted YAML key's quotes as written (`"notify".webhook`), so it is escaped
+ * before it goes into JSON. */
+void cbm_pipeline_infra_route_props(char *props, int n, const char *key_path) {
+    if (!key_path) {
+        snprintf(props, (size_t)n, "{\"source\":\"infra\"}");
+        return;
+    }
+    char key_esc[CBM_SZ_256];
+    cbm_json_escape(key_esc, (int)sizeof(key_esc), key_path);
+    snprintf(props, (size_t)n, "{\"source\":\"infra\",\"key_path\":\"%s\"}", key_esc);
+}
+
 /* Try to create an infra Route node from one string_ref. */
 static void try_upsert_infra_route(cbm_gbuf_t *gbuf, const CBMStringRef *sr, const char *fp) {
     if (sr->kind != CBM_STRREF_URL || !sr->value || !strstr(sr->value, "://")) {
@@ -2395,12 +2412,7 @@ static void try_upsert_infra_route(cbm_gbuf_t *gbuf, const CBMStringRef *sr, con
     char route_qn[CBM_ROUTE_QN_SIZE];
     snprintf(route_qn, sizeof(route_qn), "__route__infra__%s", url);
     char route_props[CBM_SZ_512];
-    if (sr->key_path) {
-        snprintf(route_props, sizeof(route_props), "{\"source\":\"infra\",\"key_path\":\"%s\"}",
-                 sr->key_path);
-    } else {
-        snprintf(route_props, sizeof(route_props), "{\"source\":\"infra\"}");
-    }
+    cbm_pipeline_infra_route_props(route_props, (int)sizeof(route_props), sr->key_path);
     cbm_gbuf_upsert_node(gbuf, "Route", url, route_qn, fp, 0, 0, route_props);
 }
 

@@ -40,7 +40,9 @@ jobs:
         run: APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev ccache
 
       - name: Install ccache (macOS)
-        if: startsWith(matrix.os, 'macos')
+        if: startsWith(matrix.os, 'macos') && runner.arch == 'ARM64'  # Intel: see _test.yml (#3339)
+        timeout-minutes: 10
+        continue-on-error: true  # ccache only speeds the build up; see _test.yml
         run: command -v ccache >/dev/null 2>&1 || brew install ccache
 
       - name: Compiler cache (restore)
@@ -52,14 +54,14 @@ jobs:
             ccache-test-${{ matrix.os }}-${{ matrix.cc }}-${{ github.ref }}-
             ccache-test-${{ matrix.os }}-${{ matrix.cc }}-
 
-      - name: Build (test runner + product, no tests)
+      - name: Build (test runner + product with test seams, no tests)
         run: |
           source scripts/env.sh
           make -j"$(getconf _NPROCESSORS_ONLN)" -f Makefile.cbm \
-            build/c/test-runner cbm CC=${{ matrix.cc }} CXX=${{ matrix.cxx }}
+            build/c/test-runner cbm TEST_SEAMS=1 CC=${{ matrix.cc }} CXX=${{ matrix.cxx }}
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-          CCACHE_MAXSIZE: 1500M
+          CCACHE_MAXSIZE: 2500M
 
       - name: ccache stats
         run: ccache -sv || ccache -s
@@ -106,13 +108,13 @@ jobs:
             ccache-test-windows-latest-CLANG64-${{ github.ref }}-
             ccache-test-windows-latest-CLANG64-
 
-      - name: Build (test runner + product, no tests)
+      - name: Build (test runner + product with test seams, no tests)
         run: |
           source scripts/env.sh
-          make -j"$(nproc)" -f Makefile.cbm build/c/test-runner cbm CC=clang CXX=clang++
+          make -j"$(nproc)" -f Makefile.cbm build/c/test-runner cbm TEST_SEAMS=1 CC=clang CXX=clang++
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
-          CCACHE_MAXSIZE: 1500M
+          CCACHE_MAXSIZE: 2500M
 
       - name: ccache stats
         run: ccache -sv || ccache -s

@@ -75,8 +75,24 @@ jobs:
           persist-credentials: false
       - name: Check out the merge base's selection tooling
         run: git worktree add --detach "$RUNNER_TEMP/base-tooling" HEAD^1
-      - name: Build the merge base's engine
+      - name: Fetch the merge base's engine (verified main artifact)
+        id: engine
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          base_sha="$(git rev-parse HEAD^1)"
+          if "$RUNNER_TEMP/base-tooling/scripts/ci/test-impact-bundle.sh" --fetch-engine "$base_sha" "$RUNNER_TEMP/base-tooling/build/c"; then
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Build the merge base's engine (fallback when no main artifact exists)
+        if: ${{ steps.engine.outputs.hit != 'true' }}
         timeout-minutes: 20
+        env:
+          # Never use ccache in select-tests: the merge-base engine must come
+          # solely from a verified main artifact or a clean base-tooling build.
+          CBM_NO_CCACHE: "1"
         run: |
           APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev
           cd "$RUNNER_TEMP/base-tooling"
@@ -233,6 +249,8 @@ jobs:
 
       - name: Install ccache (macOS)
         if: matrix.os == 'macos-15'
+        timeout-minutes: 10
+        continue-on-error: true  # ccache only speeds the build up; see _test.yml
         run: command -v ccache >/dev/null 2>&1 || brew install ccache
 
       - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
