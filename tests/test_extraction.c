@@ -5219,6 +5219,44 @@ TEST(nix_interpolated_attr_mints_no_def) {
     PASS();
 }
 
+/* The interpolation scan used a 32-slot stack and stopped pushing once full, so
+ * a quoted segment with more than 32 parts before its `${...}` read as static
+ * and minted a def named after the raw string (#2388). Each `\t` is its own
+ * named escape_sequence node, so 40 of them push the interpolation past the old
+ * cap. A long static segment with no interpolation is the control: it must
+ * still mint, by its exact name, on both the Function and Variable paths. */
+TEST(nix_interpolated_attr_past_32_parts_mints_no_def) {
+    enum { NIX_ESCAPES = 40 };
+    char escapes[NIX_ESCAPES * 2 + 1];
+    for (int i = 0; i < NIX_ESCAPES; i++) {
+        escapes[i * 2] = '\\';
+        escapes[i * 2 + 1] = 't';
+    }
+    escapes[NIX_ESCAPES * 2] = '\0';
+    char src[1024];
+    int n = snprintf(src, sizeof(src),
+                     "{\n  \"%s${dynamic}\" = a: a;\n  \"%sstatic\" = c: c;\n  fixed = b: b;\n"
+                     "  \"%s${dynval}\" = 1;\n  \"%sval\" = 2;\n}\n",
+                     escapes, escapes, escapes, escapes);
+    ASSERT(n > 0 && (size_t)n < sizeof(src));
+    char static_name[NIX_ESCAPES * 2 + sizeof("static")];
+    n = snprintf(static_name, sizeof(static_name), "%sstatic", escapes);
+    ASSERT(n > 0 && (size_t)n < sizeof(static_name));
+    char val_name[NIX_ESCAPES * 2 + sizeof("val")];
+    n = snprintf(val_name, sizeof(val_name), "%sval", escapes);
+    ASSERT(n > 0 && (size_t)n < sizeof(val_name));
+    CBMFileResult *r = extract(src, CBM_LANG_NIX, "t", "w.nix");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "fixed"));
+    ASSERT(has_def(r, "Function", static_name));
+    ASSERT_EQ(count_defs_with_label(r, "Function"), 2);
+    ASSERT(has_def(r, "Variable", val_name));
+    ASSERT_EQ(count_defs_with_label(r, "Variable"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Nix Variables. `nix_var_types` has always declared `binding`, but no Nix name
  * resolver existed, so the count was unconditionally zero.
  *
@@ -19936,6 +19974,7 @@ SUITE(extraction) {
     RUN_TEST(nix_dotted_attrpath_qualifies_like_nested);
     RUN_TEST(nix_quoted_attr_name_strips_quotes);
     RUN_TEST(nix_interpolated_attr_mints_no_def);
+    RUN_TEST(nix_interpolated_attr_past_32_parts_mints_no_def);
     RUN_TEST(nix_module_level_bindings_mint_variables);
     RUN_TEST(nix_nested_bindings_are_not_module_level);
     RUN_TEST(nix_lambda_binding_is_function_not_variable);
