@@ -14873,6 +14873,93 @@ TEST(pipeline_vb_external_receiver_refuses_weak_pick_parallel) {
     PASS();
 }
 
+/* A deeper chain through a typed root (`Dim o As OrderColl` +
+ * `o.Items.Add(x)`) goes through a member OF OrderColl: it must not bind
+ * OrderColl's own Add, while `o.Add(x)` still binds it (review #3402). */
+static int vb_assert_typed_deep_chain(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_tdc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Colls.vb",
+                    "Public Class OrderColl\n"
+                    "    Public Items(9) As String\n"
+                    "    Public Sub Add(x As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim o As OrderColl = New OrderColl()\n"
+                    "        o.Items.Add(\"x\")\n"
+                    "        o.Add(\"y\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* Two Add calls in Go: the direct one binds, the deep-chain one must
+     * not — exactly one edge onto OrderColl.Add. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".OrderColl.Add", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_typed_root_deep_chain_is_external) {
+    ASSERT_EQ(vb_assert_typed_deep_chain(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_typed_root_deep_chain_is_external_parallel) {
+    ASSERT_EQ(vb_assert_typed_deep_chain(true), 0);
+    PASS();
+}
+
+/* A fake Inherits cycle marks the closure truncated and fails open: the
+ * true owner still binds (review #3402). */
+static int vb_assert_cycle_fails_open(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_cyc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cycle.vb",
+                    "Public Class CycA\n    Inherits CycB\nEnd Class\n"
+                    "Public Class CycB\n    Inherits CycA\n"
+                    "    Public Sub Run()\n    End Sub\nEnd Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim d As New CycA()\n"
+                    "        d.Run()\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".CycB.Run", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_inherits_cycle_fails_open) {
+    ASSERT_EQ(vb_assert_cycle_fails_open(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_inherits_cycle_fails_open_parallel) {
+    ASSERT_EQ(vb_assert_cycle_fails_open(true), 0);
+    PASS();
+}
+
 /* The ownership closure is memoized per class before resolve: an Inherits
  * chain deeper than the old per-reference walk cap (8) still binds, and a
  * chain past the precomputed walk depth (32) marks the closure truncated,
@@ -42371,6 +42458,10 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_receiver_type_binds_nearest_owner_parallel);
     RUN_TEST(pipeline_vb_external_receiver_refuses_weak_pick);
     RUN_TEST(pipeline_vb_external_receiver_refuses_weak_pick_parallel);
+    RUN_TEST(pipeline_vb_typed_root_deep_chain_is_external);
+    RUN_TEST(pipeline_vb_typed_root_deep_chain_is_external_parallel);
+    RUN_TEST(pipeline_vb_inherits_cycle_fails_open);
+    RUN_TEST(pipeline_vb_inherits_cycle_fails_open_parallel);
     RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel);
     RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess);
     RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess_parallel);

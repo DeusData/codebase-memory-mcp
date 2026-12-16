@@ -2205,7 +2205,12 @@ static char *vb_receiver_type(CBMExtractCtx *ctx, TSNode node) {
                 return (char *)b->type; /* an untyped parameter shadows */
             }
             if (b && b->type) {
-                return (char *)b->type;
+                /* o.M(...) binds o's type; a deeper chain (o.Items.Add(...))
+                 * goes through a member OF that type, whose declared type is
+                 * unread here — explicitly external (review #3402). */
+                return ts_node_is_null(above) ? (char *)b->type
+                                              : cbm_arena_strndup(ctx->arena, VB_RECEIVER_EXTERNAL,
+                                                                  sizeof(VB_RECEIVER_EXTERNAL) - 1);
             }
         }
         TSNode class_node = vb_enclosing_kind(node, vb_class_kinds);
@@ -2213,7 +2218,9 @@ static char *vb_receiver_type(CBMExtractCtx *ctx, TSNode node) {
             const vb_binding_t *b =
                 vb_binding_find(vb_scope_types_for(ctx, class_node, true), name);
             if (b && b->type) {
-                return (char *)b->type;
+                return ts_node_is_null(above) ? (char *)b->type
+                                              : cbm_arena_strndup(ctx->arena, VB_RECEIVER_EXTERNAL,
+                                                                  sizeof(VB_RECEIVER_EXTERNAL) - 1);
             }
         }
         /* Nothing binds the root: an upper-case spelling names a type

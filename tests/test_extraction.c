@@ -19489,6 +19489,32 @@ TEST(vb_receiver_type_untyped_dim_falls_to_class_member) {
     PASS();
 }
 
+TEST(vb_receiver_type_typed_root_deep_chain_is_external) {
+    /* `Dim o As OrderColl; o.Items.Add(x)` goes through a member OF
+     * OrderColl, unread here — external, not OrderColl's own Add. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim o As OrderColl = New OrderColl()\n"
+                                      "        o.Items.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "o.Items.Add", "<external>"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_typed_root_direct_call_keeps_type) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim o As OrderColl = New OrderColl()\n"
+                                      "        o.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "o.Add", "OrderColl"),
+              0);
+    PASS();
+}
+
 TEST(vb_receiver_type_untyped_dim_does_not_hide_typed_one) {
     /* An untyped declaration answers nothing, so the search moved on and a
      * later typed declaration of the same name could win (review #3367). */
@@ -19989,6 +20015,8 @@ SUITE(extraction) {
     RUN_TEST(vb_receiver_type_foreign_root_deep_chain_is_external);
     RUN_TEST(vb_receiver_type_untyped_dim_falls_to_class_member);
     RUN_TEST(vb_receiver_type_untyped_dim_does_not_hide_typed_one);
+    RUN_TEST(vb_receiver_type_typed_root_deep_chain_is_external);
+    RUN_TEST(vb_receiver_type_typed_root_direct_call_keeps_type);
     RUN_TEST(vb_receiver_type_bare_call_absent);
     RUN_TEST(vb_receiver_type_mybase_from_inherits);
     RUN_TEST(vb_receiver_type_mybase_without_inherits_absent);
