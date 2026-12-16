@@ -2890,6 +2890,125 @@ TEST(parallel_tsx_import_namespace_exact_parity) {
     PASS();
 }
 
+static int count_outgoing_edges(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                const char *edge_type) {
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (!gbuf || !source ||
+        cbm_gbuf_find_edges_by_source_type(gbuf, source->id, edge_type, &edges, &count) != 0) {
+        return -1;
+    }
+    return count;
+}
+
+/* #3406: both pipelines bind a flat destructured relative require by the
+ * exported member name, and only to the module that defines it. This harness
+ * runs no imports pass, so the IMPORTS edge stays with the contract test. */
+enum {
+    CJS_RUN_LIFT = 0,
+    CJS_RUN_SCALE,
+    CJS_RUN_TOTAL,
+    CJS_FILE_SCALE,
+    CJS_FILE_TOTAL,
+    CJS_ABSENT_TOTAL,
+    CJS_SHADOW_TOTAL,
+    CJS_DECOY,
+    CJS_COUNT
+};
+
+TEST(parallel_cjs_destructured_require_exact_parity) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_cjs_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
+    char paths[3][512];
+    static const char *const names[3] = {"entry.js", "lib.js", "other.js"};
+    static const char *const sources[3] = {
+        "const { lift, scale: triple } = require('./lib.js');\n"
+        "const { missing: wrong } = require('./lib.js');\n"
+        "triple(1);\n"
+        "function run(n) { return triple(lift(n)); }\n"
+        "function callAbsent() { return wrong(); }\n"
+        "function withCallback(lift) { return lift(1); }\n"
+        "function withAlias(triple) { return triple(1); }\n"
+        "module.exports = { run, callAbsent, withCallback, withAlias };\n",
+        "function lift(n) { return n + 1; }\n"
+        "function scale(n) { return 3 * n; }\n"
+        "function triple(n) { return 0; }\n"
+        "function wrong(n) { return 1; }\n"
+        "module.exports = { lift, scale, triple, wrong };\n",
+        "function lift() { return 99; }\nfunction triple() { return 123; }\n"
+        "function missing() { return 0; }\n"
+        "module.exports = { lift, triple, missing };\n"};
+    cbm_file_info_t files[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, names[i]);
+        ASSERT_EQ(th_write_file(paths[i], sources[i]), 0);
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)names[i];
+        files[i].language = CBM_LANG_JAVASCRIPT;
+    }
+
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cjs", tmpdir, files, 3, NULL, NULL, true),
+        run_parallel_with_extract_opts_and_mutator("cjs", tmpdir, files, 3, 2, NULL, NULL, NULL,
+                                                   true),
+    };
+    int got[2][CJS_COUNT];
+    for (int route = 0; route < 2; route++) {
+        cbm_gbuf_t *g = graphs[route];
+        for (int k = 0; k < CJS_COUNT; k++) {
+            got[route][k] = -1;
+        }
+        if (!g) {
+            continue;
+        }
+        const cbm_gbuf_node_t *run = cbm_gbuf_find_by_qn(g, "cjs.entry.run");
+        const cbm_gbuf_node_t *lift = cbm_gbuf_find_by_qn(g, "cjs.lib.lift");
+        const cbm_gbuf_node_t *scale = cbm_gbuf_find_by_qn(g, "cjs.lib.scale");
+        const cbm_gbuf_node_t *entry = cbm_gbuf_find_by_qn(g, "cjs.entry");
+        const cbm_gbuf_node_t *absent = cbm_gbuf_find_by_qn(g, "cjs.entry.callAbsent");
+        const cbm_gbuf_node_t *with_cb = cbm_gbuf_find_by_qn(g, "cjs.entry.withCallback");
+        const cbm_gbuf_node_t *with_alias = cbm_gbuf_find_by_qn(g, "cjs.entry.withAlias");
+        const cbm_gbuf_node_t *other_lift = cbm_gbuf_find_by_qn(g, "cjs.other.lift");
+        const cbm_gbuf_node_t *other_triple = cbm_gbuf_find_by_qn(g, "cjs.other.triple");
+        const cbm_gbuf_node_t *lib_triple = cbm_gbuf_find_by_qn(g, "cjs.lib.triple");
+        const cbm_gbuf_node_t *lib_wrong = cbm_gbuf_find_by_qn(g, "cjs.lib.wrong");
+        if (!run || !lift || !scale || !entry || !absent || !with_cb || !with_alias ||
+            !other_lift || !other_triple || !lib_triple || !lib_wrong) {
+            continue;
+        }
+        got[route][CJS_RUN_LIFT] = count_edges_between_nodes(g, run, lift, "CALLS");
+        got[route][CJS_RUN_SCALE] = count_edges_between_nodes(g, run, scale, "CALLS");
+        got[route][CJS_RUN_TOTAL] = count_outgoing_edges(g, run, "CALLS");
+        got[route][CJS_FILE_SCALE] = count_edges_between_nodes(g, entry, scale, "CALLS");
+        got[route][CJS_FILE_TOTAL] = count_outgoing_edges(g, entry, "CALLS");
+        got[route][CJS_ABSENT_TOTAL] = count_outgoing_edges(g, absent, "CALLS");
+        got[route][CJS_SHADOW_TOTAL] = count_outgoing_edges(g, with_cb, "CALLS") +
+                                       count_outgoing_edges(g, with_alias, "CALLS");
+        got[route][CJS_DECOY] = count_edges_between_nodes(g, run, other_lift, "CALLS") +
+                                count_edges_between_nodes(g, run, other_triple, "CALLS") +
+                                count_edges_between_nodes(g, run, lib_triple, "CALLS") +
+                                count_edges_between_nodes(g, entry, lib_triple, "CALLS") +
+                                count_edges_between_nodes(g, absent, lib_wrong, "CALLS");
+    }
+    static const int want[CJS_COUNT] = {1, 1, 2, 1, 1, 0, 0, 0};
+    bool ok = true;
+    for (int route = 0; route < 2; route++) {
+        for (int k = 0; k < CJS_COUNT; k++) {
+            if (got[route][k] != want[k]) {
+                printf("  CJS route=%d metric=%d got=%d want=%d\n", route, k, got[route][k],
+                       want[k]);
+                ok = false;
+            }
+        }
+    }
+    cbm_gbuf_free(graphs[0]);
+    cbm_gbuf_free(graphs[1]);
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 typedef struct {
     bool carrier;
     bool semantic;
@@ -6870,6 +6989,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_typescript_module_value_usage_respects_lexical_shadows);
     RUN_TEST(parallel_typescript_import_namespace_exact_parity);
     RUN_TEST(parallel_tsx_import_namespace_exact_parity);
+    RUN_TEST(parallel_cjs_destructured_require_exact_parity);
     RUN_TEST(parallel_csharp_same_name_class_binds_by_namespace);
     RUN_TEST(parallel_csharp_nested_type_and_global_namespace_binding);
     RUN_TEST(parallel_csharp_parse_damaged_namespace_is_not_global);
