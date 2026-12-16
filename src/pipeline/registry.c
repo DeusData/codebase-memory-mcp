@@ -1207,6 +1207,45 @@ static bool js_ts_family(CBMLanguage lang) {
            lang == CBM_LANG_ARKTS;
 }
 
+bool cbm_registry_resolve_require_member(const cbm_registry_t *r, const CBMCall *call,
+                                         CBMLanguage lang, const CBMImportArray *imports,
+                                         const char **import_map_keys, const char **import_map_vals,
+                                         int import_map_count, cbm_resolution_t *res) {
+    if (!js_ts_family(lang) || !r || !call || !call->callee_name || !imports ||
+        strpbrk(call->callee_name, ".:")) {
+        return false;
+    }
+    const CBMImport *bound = NULL;
+    for (int i = 0; i < imports->count && !bound; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->kind == CBM_IMPORT_KIND_REQUIRE_MEMBER && imp->member && imp->local_name &&
+            strcmp(imp->local_name, call->callee_name) == 0) {
+            bound = imp;
+        }
+    }
+    if (!bound) {
+        return false;
+    }
+    *res = empty_result();
+    if (call->callee_is_locally_bound) {
+        return true;
+    }
+    for (int i = 0; i < import_map_count && import_map_keys && import_map_vals; i++) {
+        char qn[CBM_SZ_512];
+        if (!import_map_keys[i] || strcmp(import_map_keys[i], call->callee_name) != 0 ||
+            snprintf(qn, sizeof(qn), "%s.%s", import_map_vals[i], bound->member) >=
+                (int)sizeof(qn)) {
+            continue;
+        }
+        const char *stored = cbm_ht_get_key(r->exact, qn);
+        if (stored) {
+            *res = (cbm_resolution_t){stored, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
+            break;
+        }
+    }
+    return true;
+}
+
 /* ── Same-module bound-receiver guard (#1128) ─────────────────────────────
  * Strategy 2 (same_module) looks a callee up in its own module twice: first the
  * whole callee (`Api.get` -> <module>.Api.get), then the name after the first
