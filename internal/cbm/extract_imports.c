@@ -3189,51 +3189,6 @@ static void parse_spec_imports(CBMExtractCtx *ctx) {
 // that the main parser uses.  Adding another host language is a one-line
 // declaration in lang_specs.c.
 
-typedef struct {
-    TSNode script;
-    TSNode content;
-} CBMEmbeddedBlock;
-
-static void embedded_collect_content_nodes(TSNode root, const CBMEmbeddedLangSpec *spec,
-                                           CBMEmbeddedBlock *out, int *out_count, int max_out) {
-    /* Iterative pre-order cursor walk: no pending-node stack, so a wide page
-     * never drops a block and deep nesting cannot exhaust the C stack
-     * (#2388). Siblings are visited in source order, as before. */
-    if (*out_count >= max_out) {
-        return;
-    }
-    TSTreeCursor cursor = ts_tree_cursor_new(root);
-    for (;;) {
-        TSNode node = ts_tree_cursor_current_node(&cursor);
-        bool is_script = strcmp(ts_node_type(node), spec->script_node_type) == 0;
-        if (is_script) {
-            uint32_t cc = ts_node_child_count(node);
-            for (uint32_t k = 0; k < cc; k++) {
-                TSNode c = ts_node_child(node, k);
-                if (strcmp(ts_node_type(c), spec->content_node_type) == 0) {
-                    out[*out_count] = (CBMEmbeddedBlock){.script = node, .content = c};
-                    (*out_count)++;
-                    if (*out_count >= max_out) {
-                        ts_tree_cursor_delete(&cursor);
-                        return;
-                    }
-                    break; /* one content node per script element */
-                }
-            }
-        }
-        /* Do not descend into <script>'s children: content already taken. */
-        if (!is_script && ts_tree_cursor_goto_first_child(&cursor)) {
-            continue;
-        }
-        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
-            if (!ts_tree_cursor_goto_parent(&cursor)) {
-                ts_tree_cursor_delete(&cursor);
-                return;
-            }
-        }
-    }
-}
-
 static bool ascii_trimmed_equals(const char *value, const char *expected) {
     if (!value || !expected) {
         return false;
@@ -3343,17 +3298,17 @@ static bool markup_script_host(CBMLanguage language) {
            language == CBM_LANG_ASTRO;
 }
 
-static void parse_one_embedded_block(CBMExtractCtx *ctx, const CBMEmbeddedBlock *block,
+static void parse_one_embedded_block(CBMExtractCtx *ctx, TSNode content,
                                      CBMLanguage embedded_language) {
     const TSLanguage *language = cbm_ts_language(embedded_language);
     if (!language || ctx->source_len < 0) {
         return;
     }
     TSRange range = {
-        .start_point = ts_node_start_point(block->content),
-        .end_point = ts_node_end_point(block->content),
-        .start_byte = ts_node_start_byte(block->content),
-        .end_byte = ts_node_end_byte(block->content),
+        .start_point = ts_node_start_point(content),
+        .end_point = ts_node_end_point(content),
+        .start_byte = ts_node_start_byte(content),
+        .end_byte = ts_node_end_byte(content),
     };
     if (range.end_byte <= range.start_byte || range.end_byte > (uint32_t)ctx->source_len) {
         return;
@@ -3574,24 +3529,59 @@ static void parse_cfml_imports(CBMExtractCtx *ctx) {
     }
 }
 
+/* Parse the first content node of one script element, unless its tag rules
+ * inline extraction out. */
+static void parse_script_element(CBMExtractCtx *ctx, const CBMEmbeddedLangSpec *spec,
+                                 TSNode script) {
+    uint32_t cc = ts_node_child_count(script);
+    for (uint32_t k = 0; k < cc; k++) {
+        TSNode c = ts_node_child(script, k);
+        if (strcmp(ts_node_type(c), spec->content_node_type) != 0) {
+            continue;
+        }
+        CBMLanguage embedded_language = spec->embedded_language;
+        if (markup_script_host(ctx->language) &&
+            !script_embedded_language(ctx, script, &embedded_language)) {
+            return;
+        }
+        parse_one_embedded_block(ctx, c, embedded_language);
+        return; /* one content node per script element */
+    }
+}
+
+/* Iterative pre-order cursor walk: no pending-node stack and no block cap, so
+ * neither a wide page nor a run of data or template blocks ahead of the
+ * programs drops a block, and deep nesting cannot exhaust the C stack
+ * (#2388). Each block is filtered and parsed as it is found, in source
+ * order. */
+static void parse_embedded_blocks(CBMExtractCtx *ctx, const CBMEmbeddedLangSpec *spec) {
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        bool is_script = strcmp(ts_node_type(node), spec->script_node_type) == 0;
+        if (is_script) {
+            parse_script_element(ctx, spec, node);
+        }
+        /* Do not descend into <script>'s children: content already taken. */
+        if (!is_script && ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                ts_tree_cursor_delete(&cursor);
+                return;
+            }
+        }
+    }
+}
+
 static void parse_embedded_imports(CBMExtractCtx *ctx) {
     const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
     if (!spec || !spec->embedded_imports) {
         return;
     }
     for (const CBMEmbeddedLangSpec *e = spec->embedded_imports; e->script_node_type != NULL; e++) {
-        enum { MAX_EMBEDDED_BLOCKS = 16 };
-        CBMEmbeddedBlock hits[MAX_EMBEDDED_BLOCKS];
-        int hit_count = 0;
-        embedded_collect_content_nodes(ctx->root, e, hits, &hit_count, MAX_EMBEDDED_BLOCKS);
-        for (int i = 0; i < hit_count; i++) {
-            CBMLanguage embedded_language = e->embedded_language;
-            if (markup_script_host(ctx->language) &&
-                !script_embedded_language(ctx, hits[i].script, &embedded_language)) {
-                continue;
-            }
-            parse_one_embedded_block(ctx, &hits[i], embedded_language);
-        }
+        parse_embedded_blocks(ctx, e);
     }
 }
 
