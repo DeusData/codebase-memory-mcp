@@ -14832,6 +14832,47 @@ TEST(pipeline_vb_receiver_type_binds_nearest_owner_parallel) {
     PASS();
 }
 
+/* A foreign deep chain (`My.Settings.Save()`, `System.IO.File.Exists(x)`)
+ * is known-external: it must NOT bind the same-named project method by a
+ * weak pick (review #3402). */
+static int vb_assert_external_receiver(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_ext_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Saver.vb",
+                    "Public Class Saver\n    Public Sub Save()\n    End Sub\nEnd Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        My.Settings.Save()\n"
+                    "        System.IO.File.Exists(\"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".Saver.Save", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".Saver", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_external_receiver_refuses_weak_pick) {
+    ASSERT_EQ(vb_assert_external_receiver(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_external_receiver_refuses_weak_pick_parallel) {
+    ASSERT_EQ(vb_assert_external_receiver(true), 0);
+    PASS();
+}
+
 /* The ownership closure is memoized per class before resolve: an Inherits
  * chain deeper than the old per-reference walk cap (8) still binds, and a
  * chain past the precomputed walk depth (32) marks the closure truncated,
@@ -42328,6 +42369,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel);
     RUN_TEST(pipeline_vb_receiver_type_binds_nearest_owner);
     RUN_TEST(pipeline_vb_receiver_type_binds_nearest_owner_parallel);
+    RUN_TEST(pipeline_vb_external_receiver_refuses_weak_pick);
+    RUN_TEST(pipeline_vb_external_receiver_refuses_weak_pick_parallel);
     RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel);
     RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess);
     RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess_parallel);

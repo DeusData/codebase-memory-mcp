@@ -19460,14 +19460,46 @@ TEST(vb_receiver_type_self_named_root_unknown_member_is_empty) {
     PASS();
 }
 
-TEST(vb_receiver_type_foreign_root_deep_chain_absent) {
-    /* `Other.X.M(...)`: the intermediate member's type is unread here. */
+TEST(vb_receiver_type_foreign_root_deep_chain_is_external) {
+    /* `Other.X.M(...)`: the intermediate member's type is unread here, but
+     * the call is known to be external — the marker refuses the weak
+     * name-only pick instead of binding a same-named project method. */
     ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
                                       "    Public Sub Go()\n"
-                                      "        Other.Items.Add(1)\n"
+                                      "        System.IO.File.Exists(1)\n"
                                       "    End Sub\n"
                                       "End Class\n",
-                                      "Other.Items.Add", NULL),
+                                      "System.IO.File.Exists", "<external>"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_untyped_dim_falls_to_class_member) {
+    /* An untyped `Dim x` (Object) does not answer the name — the class
+     * member does, as in the old walking search. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Private x As HelperA\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim x\n"
+                                      "        x.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "x.Run", "HelperA"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_untyped_dim_does_not_hide_typed_one) {
+    /* An untyped declaration answers nothing, so the search moved on and a
+     * later typed declaration of the same name could win (review #3367). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim x\n"
+                                      "        Dim x As HelperB\n"
+                                      "        x.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "x.Run", "HelperB"),
               0);
     PASS();
 }
@@ -19954,7 +19986,9 @@ SUITE(extraction) {
     RUN_TEST(vb_receiver_type_chained_call_root_unknown);
     RUN_TEST(vb_receiver_type_self_named_root_resolves_member);
     RUN_TEST(vb_receiver_type_self_named_root_unknown_member_is_empty);
-    RUN_TEST(vb_receiver_type_foreign_root_deep_chain_absent);
+    RUN_TEST(vb_receiver_type_foreign_root_deep_chain_is_external);
+    RUN_TEST(vb_receiver_type_untyped_dim_falls_to_class_member);
+    RUN_TEST(vb_receiver_type_untyped_dim_does_not_hide_typed_one);
     RUN_TEST(vb_receiver_type_bare_call_absent);
     RUN_TEST(vb_receiver_type_mybase_from_inherits);
     RUN_TEST(vb_receiver_type_mybase_without_inherits_absent);
