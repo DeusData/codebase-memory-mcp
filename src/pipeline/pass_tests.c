@@ -65,93 +65,6 @@ static bool str_ends_with(const char *s, size_t slen, const char *suffix) {
     return slen >= sflen && strcmp(s + slen - sflen, suffix) == 0;
 }
 
-static bool is_ascii_lower(char c) {
-    return c >= 'a' && c <= 'z';
-}
-
-/* Find the rightmost occurrence of seg ("src/test/" or "src/integrationTest/")
- * within path[0..dir_end) anchored at index 0 or immediately after '/'. */
-static const char *find_source_set_dir(const char *path, size_t dir_end, const char *seg,
-                                       size_t seg_len) {
-    if (dir_end < seg_len) {
-        return NULL;
-    }
-    const char *match = NULL;
-    for (size_t i = 0; i <= dir_end - seg_len; i++) {
-        if ((i == 0 || path[i - SKIP_ONE] == '/') && memcmp(path + i, seg, seg_len) == 0) {
-            match = path + i;
-        }
-    }
-    return match;
-}
-
-static bool path_in_test_dir(const char *path, size_t dir_end) {
-    /* Directory-based: __tests__/, tests/, test/, spec/, src/integrationTest/ */
-    if (strstr(path, "__tests__/") || strstr(path, "/tests/") || strstr(path, "/test/") ||
-        strstr(path, "/spec/")) {
-        return true;
-    }
-    if (strncmp(path, "tests/", SLEN("tests/")) == 0 ||
-        strncmp(path, "test/", SLEN("test/")) == 0 || strncmp(path, "spec/", SLEN("spec/")) == 0 ||
-        strncmp(path, "__tests__/", SLEN("__tests__/")) == 0) {
-        return true;
-    }
-    return find_source_set_dir(path, dir_end, "src/integrationTest/",
-                               SLEN("src/integrationTest/")) != NULL;
-}
-
-/* Match a JVM (.kt / .java) test filename and extract its non-empty stem and
- * extension. Accepts <Stem>Tests, <Stem>Test, <Stem>[a-z]IT, and (only when
- * allow_spec is true, i.e. inside a test directory/source set) <Stem>Spec.
- * Production classes like V1PodSpec.java / RetrySpec.kt stay non-test files,
- * and bare stems (Test.kt, IT.java) and all-caps names (AUDIT.kt, COMMIT.java)
- * never match. Output pointers are optional. */
-static bool jvm_match_test_filename(const char *base, size_t base_len, bool allow_spec,
-                                    size_t *out_stem_len, const char **out_ext,
-                                    size_t *out_ext_len) {
-    const char *ext = NULL;
-    size_t ext_len = 0;
-    if (str_ends_with(base, base_len, ".kt")) {
-        ext = ".kt";
-        ext_len = SLEN(".kt");
-    } else if (str_ends_with(base, base_len, ".java")) {
-        ext = ".java";
-        ext_len = SLEN(".java");
-    } else {
-        return false;
-    }
-
-    size_t noext_len = base_len - ext_len;
-    size_t stem_len = 0;
-    if (noext_len > SLEN("Tests") &&
-        memcmp(base + noext_len - SLEN("Tests"), "Tests", SLEN("Tests")) == 0) {
-        stem_len = noext_len - SLEN("Tests");
-    } else if (noext_len > SLEN("Test") &&
-               memcmp(base + noext_len - SLEN("Test"), "Test", SLEN("Test")) == 0) {
-        stem_len = noext_len - SLEN("Test");
-    } else if (allow_spec && noext_len > SLEN("Spec") &&
-               memcmp(base + noext_len - SLEN("Spec"), "Spec", SLEN("Spec")) == 0) {
-        stem_len = noext_len - SLEN("Spec");
-    } else if (noext_len > SLEN("IT") &&
-               memcmp(base + noext_len - SLEN("IT"), "IT", SLEN("IT")) == 0 &&
-               is_ascii_lower(base[noext_len - SLEN("IT") - SKIP_ONE])) {
-        stem_len = noext_len - SLEN("IT");
-    } else {
-        return false;
-    }
-
-    if (out_stem_len) {
-        *out_stem_len = stem_len;
-    }
-    if (out_ext) {
-        *out_ext = ext;
-    }
-    if (out_ext_len) {
-        *out_ext_len = ext_len;
-    }
-    return true;
-}
-
 /* Check if a file path looks like a test file (language-agnostic). */
 bool cbm_is_test_path(const char *path) {
     if (!path) {
@@ -184,13 +97,13 @@ bool cbm_is_test_path(const char *path) {
     /* Name ends with "Test", "Tests", or "[a-z]IT" before extension (JVM *Spec
      * is intentionally gated on test directories below so production classes
      * like PodSpec.java / RetrySpec.kt stay non-test files). */
-    if (jvm_match_test_filename(base, base_len, false, NULL, NULL, NULL) ||
+    if (cbm_jvm_match_test_filename(base, base_len, false, NULL, NULL, NULL) ||
         str_ends_with(path, len, "Test.cs") || str_ends_with(path, len, "Test.php") ||
         str_ends_with(path, len, "Spec.scala")) {
         return true;
     }
 
-    if (path_in_test_dir(path, dir_end)) {
+    if (cbm_path_in_test_dir(path, dir_end)) {
         return true;
     }
 
@@ -265,24 +178,27 @@ static char *build_path(const char *test_path, size_t dir_len, const char *name,
  * and falling back to the same directory when no test source set is present. */
 static char *jvm_test_to_prod_path(const char *test_path, size_t dir_len, const char *base) {
     size_t dir_end = (size_t)(base - test_path);
-    const char *match = find_source_set_dir(test_path, dir_end, "src/test/", SLEN("src/test/"));
+    const char *match = cbm_find_jvm_source_set(test_path, dir_end, "src/test/", SLEN("src/test/"));
     size_t match_len = SLEN("src/test/");
-    const char *it_match = find_source_set_dir(test_path, dir_end, "src/integrationTest/",
-                                               SLEN("src/integrationTest/"));
+    const char *it_match = cbm_find_jvm_source_set(test_path, dir_end, "src/integrationTest/",
+                                                   SLEN("src/integrationTest/"));
     if (it_match && (!match || it_match > match)) {
         match = it_match;
         match_len = SLEN("src/integrationTest/");
     }
+    const char *main_ss =
+        cbm_find_jvm_source_set(test_path, dir_end, "src/main/", SLEN("src/main/"));
+    bool in_main_ss = main_ss && (!match || main_ss > match);
 
-    bool allow_spec = match != NULL || path_in_test_dir(test_path, dir_end);
+    bool allow_spec = !in_main_ss && (match != NULL || cbm_path_in_test_dir(test_path, dir_end));
     size_t stem_len = 0;
     const char *ext = NULL;
     size_t ext_len = 0;
-    if (!jvm_match_test_filename(base, strlen(base), allow_spec, &stem_len, &ext, &ext_len)) {
+    if (!cbm_jvm_match_test_filename(base, strlen(base), allow_spec, &stem_len, &ext, &ext_len)) {
         return NULL;
     }
 
-    if (!match) {
+    if (!match || in_main_ss) {
         return build_path(test_path, dir_len, base, stem_len, ext, ext_len);
     }
 

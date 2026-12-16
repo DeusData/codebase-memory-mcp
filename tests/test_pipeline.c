@@ -16,6 +16,7 @@
 #include "pipeline/worker_pool.h"
 #include "pipeline/pass_lsp_cross.h"
 #include "pipeline/pipeline_internal.h"
+#include "helpers.h"
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/helm_template.h"
 #include "pipeline/artifact.h"
@@ -23422,52 +23423,111 @@ TEST(testdetect_is_test_function) {
 TEST(testdetect_jvm_is_test_path_issue1556) {
     /* JVM test suffixes: Test, Tests, and [a-z]IT match by filename anywhere;
      * Spec matches only inside a test directory/source set so production *Spec
-     * classes (PodSpec.java, RetrySpec.kt) stay non-test files. */
+     * classes (PodSpec.java, RetrySpec.kt) stay non-test files. Both
+     * cbm_is_test_path() and cbm_is_test_file() must agree on every case. */
     ASSERT_TRUE(cbm_is_test_path("OrderServiceTest.java"));
+    ASSERT_TRUE(cbm_is_test_file("OrderServiceTest.java", CBM_LANG_JAVA));
     ASSERT_TRUE(cbm_is_test_path("OrderServiceTests.java"));
+    ASSERT_TRUE(cbm_is_test_file("OrderServiceTests.java", CBM_LANG_JAVA));
     ASSERT_TRUE(cbm_is_test_path("OrderServiceIT.java"));
+    ASSERT_TRUE(cbm_is_test_file("OrderServiceIT.java", CBM_LANG_JAVA));
     ASSERT_TRUE(cbm_is_test_path("AgendarUseCaseTest.kt"));
+    ASSERT_TRUE(cbm_is_test_file("AgendarUseCaseTest.kt", CBM_LANG_KOTLIN));
     ASSERT_TRUE(cbm_is_test_path("AgendarUseCaseTests.kt"));
+    ASSERT_TRUE(cbm_is_test_file("AgendarUseCaseTests.kt", CBM_LANG_KOTLIN));
     ASSERT_TRUE(cbm_is_test_path("JooqCompromissoRepositoryIT.kt"));
+    ASSERT_TRUE(cbm_is_test_file("JooqCompromissoRepositoryIT.kt", CBM_LANG_KOTLIN));
     ASSERT_TRUE(cbm_is_test_path("src/test/java/com/app/OrderServiceSpec.java"));
+    ASSERT_TRUE(cbm_is_test_file("src/test/java/com/app/OrderServiceSpec.java", CBM_LANG_JAVA));
     ASSERT_TRUE(cbm_is_test_path("src/test/kotlin/com/app/AgendarUseCaseSpec.kt"));
+    ASSERT_TRUE(cbm_is_test_file("src/test/kotlin/com/app/AgendarUseCaseSpec.kt", CBM_LANG_KOTLIN));
     ASSERT_TRUE(cbm_is_test_path("src/integrationTest/kotlin/com/app/SyncWorkerSpec.kt"));
+    ASSERT_TRUE(
+        cbm_is_test_file("src/integrationTest/kotlin/com/app/SyncWorkerSpec.kt", CBM_LANG_KOTLIN));
     ASSERT_TRUE(cbm_is_test_path("src/test/kotlin/com/app/AgendarUseCaseTest.kt"));
+    ASSERT_TRUE(cbm_is_test_file("src/test/kotlin/com/app/AgendarUseCaseTest.kt", CBM_LANG_KOTLIN));
     ASSERT_TRUE(cbm_is_test_path("backend/src/test/kotlin/com/app/JooqCompromissoRepositoryIT.kt"));
+    ASSERT_TRUE(cbm_is_test_file("backend/src/test/kotlin/com/app/JooqCompromissoRepositoryIT.kt",
+                                 CBM_LANG_KOTLIN));
     ASSERT_TRUE(cbm_is_test_path("src/integrationTest/kotlin/com/app/SyncWorkerIT.kt"));
+    ASSERT_TRUE(
+        cbm_is_test_file("src/integrationTest/kotlin/com/app/SyncWorkerIT.kt", CBM_LANG_KOTLIN));
+    ASSERT_TRUE(cbm_is_test_path("src/test/java/com/app/spec/SpecPodSpec.java"));
+    ASSERT_TRUE(cbm_is_test_file("src/test/java/com/app/spec/SpecPodSpec.java", CBM_LANG_JAVA));
+    ASSERT_TRUE(cbm_is_test_path("tests/fixtures/app/src/main/java/com/app/Foo.java"));
+    ASSERT_TRUE(
+        cbm_is_test_file("tests/fixtures/app/src/main/java/com/app/Foo.java", CBM_LANG_JAVA));
     ASSERT_TRUE(cbm_is_test_path("pkg/FooTest.kt"));
+    ASSERT_TRUE(cbm_is_test_file("pkg/FooTest.kt", CBM_LANG_KOTLIN));
     ASSERT_TRUE(cbm_is_test_path("pkg/FooIT.kt"));
+    ASSERT_TRUE(cbm_is_test_file("pkg/FooIT.kt", CBM_LANG_KOTLIN));
 
     /* Production *Spec classes outside test directories must NOT match */
     ASSERT_FALSE(cbm_is_test_path("OrderServiceSpec.java"));
+    ASSERT_FALSE(cbm_is_test_file("OrderServiceSpec.java", CBM_LANG_JAVA));
     ASSERT_FALSE(cbm_is_test_path("AgendarUseCaseSpec.kt"));
+    ASSERT_FALSE(cbm_is_test_file("AgendarUseCaseSpec.kt", CBM_LANG_KOTLIN));
     ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/PodSpec.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/PodSpec.java", CBM_LANG_JAVA));
     ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/RetrySpec.kt"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/kotlin/com/app/RetrySpec.kt", CBM_LANG_KOTLIN));
+
+    /* Production subpackages named spec/test/tests inside src/main/ must NOT match */
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/spec/SpecPod.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/spec/SpecPod.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/spec/SpecPodSpec.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/spec/SpecPodSpec.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/test/PkgOrder.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/test/PkgOrder.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/test/PkgOrderSpec.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/test/PkgOrderSpec.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("backend/src/main/kotlin/com/app/tests/Helper.kt"));
+    ASSERT_FALSE(
+        cbm_is_test_file("backend/src/main/kotlin/com/app/tests/Helper.kt", CBM_LANG_KOTLIN));
 
     /* Bare filenames inside /test/ still match the directory rule */
     ASSERT_TRUE(cbm_is_test_path("src/test/kotlin/com/app/Test.kt"));
+    ASSERT_TRUE(cbm_is_test_file("src/test/kotlin/com/app/Test.kt", CBM_LANG_KOTLIN));
     ASSERT_TRUE(cbm_is_test_path("src/test/java/com/app/IT.java"));
+    ASSERT_TRUE(cbm_is_test_file("src/test/java/com/app/IT.java", CBM_LANG_JAVA));
 
     /* All-caps production names ending in IT must NOT false-positive */
     ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/AUDIT.kt"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/kotlin/com/app/AUDIT.kt", CBM_LANG_KOTLIN));
     ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/COMMIT.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/COMMIT.java", CBM_LANG_JAVA));
     ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/UNIT.kt"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/kotlin/com/app/UNIT.kt", CBM_LANG_KOTLIN));
     ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/EDIT.kt"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/kotlin/com/app/EDIT.kt", CBM_LANG_KOTLIN));
     ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/SPLIT.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/SPLIT.java", CBM_LANG_JAVA));
 
     /* Bare empty-stem names outside test directories must NOT match */
     ASSERT_FALSE(cbm_is_test_path("IT.kt"));
+    ASSERT_FALSE(cbm_is_test_file("IT.kt", CBM_LANG_KOTLIN));
     ASSERT_FALSE(cbm_is_test_path("IT.java"));
+    ASSERT_FALSE(cbm_is_test_file("IT.java", CBM_LANG_JAVA));
     ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/IT.kt"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/kotlin/com/app/IT.kt", CBM_LANG_KOTLIN));
     ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/IT.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/IT.java", CBM_LANG_JAVA));
     ASSERT_FALSE(cbm_is_test_path("Test.kt"));
+    ASSERT_FALSE(cbm_is_test_file("Test.kt", CBM_LANG_KOTLIN));
     ASSERT_FALSE(cbm_is_test_path("Tests.kt"));
+    ASSERT_FALSE(cbm_is_test_file("Tests.kt", CBM_LANG_KOTLIN));
     ASSERT_FALSE(cbm_is_test_path("Spec.kt"));
+    ASSERT_FALSE(cbm_is_test_file("Spec.kt", CBM_LANG_KOTLIN));
     ASSERT_FALSE(cbm_is_test_path("Test.java"));
+    ASSERT_FALSE(cbm_is_test_file("Test.java", CBM_LANG_JAVA));
     ASSERT_FALSE(cbm_is_test_path("Tests.java"));
+    ASSERT_FALSE(cbm_is_test_file("Tests.java", CBM_LANG_JAVA));
     ASSERT_FALSE(cbm_is_test_path("Spec.java"));
+    ASSERT_FALSE(cbm_is_test_file("Spec.java", CBM_LANG_JAVA));
     ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/Test.kt"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/kotlin/com/app/Test.kt", CBM_LANG_KOTLIN));
     ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/Spec.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/Spec.java", CBM_LANG_JAVA));
 
     PASS();
 }
@@ -23516,6 +23576,58 @@ static int jvm_file_node_exists(cbm_store_t *s, const char *project, const char 
     cbm_node_free_fields(&node);
     free(qn);
     return found;
+}
+
+static int jvm_method_is_test_flag(cbm_store_t *s, const char *project, const char *rel_path,
+                                   const char *method_name) {
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    if (cbm_store_find_nodes_by_name(s, project, method_name, &nodes, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    int found = -1;
+    for (int i = 0; i < count; i++) {
+        if (nodes[i].label && strcmp(nodes[i].label, "Method") == 0 && nodes[i].file_path &&
+            strcmp(nodes[i].file_path, rel_path) == 0) {
+            found = (nodes[i].properties_json &&
+                     strstr(nodes[i].properties_json, "\"is_test\":true") != NULL)
+                        ? 1
+                        : 0;
+            break;
+        }
+    }
+    if (nodes) {
+        cbm_store_free_nodes(nodes, count);
+    }
+    return found;
+}
+
+static int jvm_tests_edge_to_method_count(cbm_store_t *s, const char *project, const char *src_path,
+                                          const char *tgt_path, const char *method_name) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    if (cbm_store_find_edges_by_type(s, project, "TESTS", &edges, &edge_count) != CBM_STORE_OK) {
+        return -1;
+    }
+    int matches = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t source = {0};
+        cbm_node_t target = {0};
+        int src_ok = cbm_store_find_node_by_id(s, edges[i].source_id, &source) == CBM_STORE_OK;
+        int tgt_ok = cbm_store_find_node_by_id(s, edges[i].target_id, &target) == CBM_STORE_OK;
+        if (src_ok && tgt_ok && source.file_path && target.file_path && target.label &&
+            target.name && strcmp(source.file_path, src_path) == 0 &&
+            strcmp(target.file_path, tgt_path) == 0 && strcmp(target.label, "Method") == 0 &&
+            strcmp(target.name, method_name) == 0) {
+            matches++;
+        }
+        cbm_node_free_fields(&source);
+        cbm_node_free_fields(&target);
+    }
+    if (edges) {
+        cbm_store_free_edges(edges, edge_count);
+    }
+    return matches;
 }
 
 static int jvm_tests_file_case(int fillers) {
@@ -23590,7 +23702,11 @@ static int jvm_tests_file_case(int fillers) {
     write_temp_file(tmp, "src/test/kotlin/com/app/OrderServiceSpec.kt",
                     "package com.app\nclass OrderServiceSpec { fun testRun() {} }\n");
     write_temp_file(tmp, "src/integrationTest/kotlin/com/app/SyncWorkerIT.kt",
-                    "package com.app\nclass SyncWorkerIT { fun testSync() {} }\n");
+                    "package com.app\n"
+                    "class SyncWorkerIT {\n"
+                    "    fun testSync() {}\n"
+                    "    fun runSyncHelper() {}\n"
+                    "}\n");
     write_temp_file(tmp, "backend/src/integrationTest/kotlin/com/app/BatchRunnerIT.kt",
                     "package com.app\nclass BatchRunnerIT { fun testRun() {} }\n");
     write_temp_file(tmp, "src/test/DirectRootTest.kt",
@@ -23635,6 +23751,32 @@ static int jvm_tests_file_case(int fillers) {
                     "package com.app\nclass Retry { fun run(): Int = 1 }\n");
     write_temp_file(tmp, "src/main/kotlin/com/app/RetrySpec.kt",
                     "package com.app\nclass RetrySpec { fun maxAttempts(): Int = 3 }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/RetrySpecTest.kt",
+                    "package com.app\nclass RetrySpecTest {\n"
+                    "    fun testMaxAttempts() {\n"
+                    "        val spec = RetrySpec()\n"
+                    "        spec.maxAttempts()\n"
+                    "    }\n"
+                    "}\n");
+
+    /* Production packages literally named `spec` or `test` under `src/main/`
+     * must stay non-test production code with 0 TESTS_FILE edges, while
+     * `src/test/.../spec/SpecPodSpec.java` still mirrors to `src/main/`. */
+    write_temp_file(tmp, "src/main/java/com/app/spec/SpecPod.java",
+                    "package com.app.spec;\n"
+                    "public class SpecPod { public int id() { return 1; } }\n");
+    write_temp_file(tmp, "src/main/java/com/app/spec/SpecPodSpec.java",
+                    "package com.app.spec;\n"
+                    "public class SpecPodSpec { public int checkSpecPod() { return 1; } }\n");
+    write_temp_file(tmp, "src/test/java/com/app/spec/SpecPodSpec.java",
+                    "package com.app.spec;\n"
+                    "public class SpecPodSpec { public void testSpecPod() {} }\n");
+    write_temp_file(tmp, "src/main/java/com/app/test/PkgOrder.java",
+                    "package com.app.test;\n"
+                    "public class PkgOrder { public int id() { return 1; } }\n");
+    write_temp_file(tmp, "src/main/java/com/app/test/PkgOrderSpec.java",
+                    "package com.app.test;\n"
+                    "public class PkgOrderSpec { public int checkPkgOrder() { return 1; } }\n");
 
     /* Existing Go/Python/TS TESTS_FILE regression controls */
     write_temp_file(tmp, "web/calc.ts", "export function add(a: number): number { return a; }\n");
@@ -23700,6 +23842,16 @@ static int jvm_tests_file_case(int fillers) {
     int retry_spec_tests_file_edges = -1;
     int pod_spec_test_to_podspec_file = -1;
     int pod_spec_test_to_podspec_tests = -1;
+    int pod_spec_validate_is_test = -1;
+    int pod_spec_test_to_validate_method = -1;
+    int retry_spec_max_is_test = -1;
+    int retry_spec_test_to_max_method = -1;
+    int sync_worker_it_is_test = -1;
+    int main_spec_pkg_edges = -1;
+    int main_test_pkg_edges = -1;
+    int main_spec_pkg_is_test = -1;
+    int main_test_pkg_is_test = -1;
+    int test_spec_pkg_edges = -1;
     int ts_edges = -1;
     int go_edges = -1;
     int py_edges = -1;
@@ -23786,6 +23938,29 @@ static int jvm_tests_file_case(int fillers) {
         pod_spec_test_to_podspec_tests = jvm_edge_count_between_files(
             s, project, "TESTS", "src/test/java/com/app/PodSpecTest.java",
             "src/main/java/com/app/PodSpec.java");
+        pod_spec_validate_is_test =
+            jvm_method_is_test_flag(s, project, "src/main/java/com/app/PodSpec.java", "validate");
+        pod_spec_test_to_validate_method = jvm_tests_edge_to_method_count(
+            s, project, "src/test/java/com/app/PodSpecTest.java",
+            "src/main/java/com/app/PodSpec.java", "validate");
+        retry_spec_max_is_test = jvm_method_is_test_flag(
+            s, project, "src/main/kotlin/com/app/RetrySpec.kt", "maxAttempts");
+        retry_spec_test_to_max_method = jvm_tests_edge_to_method_count(
+            s, project, "src/test/kotlin/com/app/RetrySpecTest.kt",
+            "src/main/kotlin/com/app/RetrySpec.kt", "maxAttempts");
+        sync_worker_it_is_test = jvm_method_is_test_flag(
+            s, project, "src/integrationTest/kotlin/com/app/SyncWorkerIT.kt", "runSyncHelper");
+        main_spec_pkg_edges = jvm_tests_file_edge_count(
+            s, project, "src/main/java/com/app/spec/SpecPodSpec.java", NULL);
+        main_test_pkg_edges = jvm_tests_file_edge_count(
+            s, project, "src/main/java/com/app/test/PkgOrderSpec.java", NULL);
+        main_spec_pkg_is_test = jvm_method_is_test_flag(
+            s, project, "src/main/java/com/app/spec/SpecPodSpec.java", "checkSpecPod");
+        main_test_pkg_is_test = jvm_method_is_test_flag(
+            s, project, "src/main/java/com/app/test/PkgOrderSpec.java", "checkPkgOrder");
+        test_spec_pkg_edges = jvm_tests_file_edge_count(
+            s, project, "src/test/java/com/app/spec/SpecPodSpec.java",
+            "src/main/java/com/app/spec/SpecPod.java");
 
         ts_edges = jvm_tests_file_edge_count(s, project, "web/calc.test.ts", "web/calc.ts");
         go_edges = jvm_tests_file_edge_count(s, project, "go_pkg/math_test.go", "go_pkg/math.go");
@@ -23841,6 +24016,16 @@ static int jvm_tests_file_case(int fillers) {
     ASSERT_EQ(retry_spec_tests_file_edges, 0);
     ASSERT_EQ(pod_spec_test_to_podspec_file, 1);
     ASSERT_GTE(pod_spec_test_to_podspec_tests, 1);
+    ASSERT_EQ(pod_spec_validate_is_test, 0);
+    ASSERT_GTE(pod_spec_test_to_validate_method, 1);
+    ASSERT_EQ(retry_spec_max_is_test, 0);
+    ASSERT_GTE(retry_spec_test_to_max_method, 1);
+    ASSERT_EQ(sync_worker_it_is_test, 1);
+    ASSERT_EQ(main_spec_pkg_edges, 0);
+    ASSERT_EQ(main_test_pkg_edges, 0);
+    ASSERT_EQ(main_spec_pkg_is_test, 0);
+    ASSERT_EQ(main_test_pkg_is_test, 0);
+    ASSERT_EQ(test_spec_pkg_edges, 1);
 
     /* Existing Go/Python/TS TESTS_FILE edges stay intact */
     ASSERT_EQ(ts_edges, 1);

@@ -44,6 +44,23 @@ bool cbm_is_exported(const char *name, CBMLanguage lang);
 // Check if a file is a test file based on path and language.
 bool cbm_is_test_file(const char *rel_path, CBMLanguage lang);
 
+// Find the rightmost occurrence of a path-bounded JVM source-set segment
+// (e.g. "src/main/", "src/test/", "src/integrationTest/") inside path[0..dir_end).
+const char *cbm_find_jvm_source_set(const char *path, size_t dir_end, const char *seg,
+                                    size_t seg_len);
+
+// True when path[0..dir_end) contains a conventional test directory
+// (__tests__/, tests/, test/, spec/, src/integrationTest/). For .java/.kt files
+// whose rightmost JVM source set is src/main/, subpackages inside src/main/
+// (such as com.app.spec or com.app.test) are production packages and are skipped.
+bool cbm_path_in_test_dir(const char *path, size_t dir_end);
+
+// Match a JVM (.kt / .java) test filename (<Stem>Tests, <Stem>Test,
+// <Stem>[a-z]IT, and <Stem>Spec only when allow_spec is true). Shared by
+// cbm_is_test_file() and pass_tests.c so extraction and pipeline agree.
+bool cbm_jvm_match_test_filename(const char *base, size_t base_len, bool allow_spec,
+                                 size_t *out_stem_len, const char **out_ext, size_t *out_ext_len);
+
 // Find the innermost enclosing function node by walking parent chain.
 // Returns a null node if none found.
 TSNode cbm_find_enclosing_func(TSNode node, CBMLanguage lang);
