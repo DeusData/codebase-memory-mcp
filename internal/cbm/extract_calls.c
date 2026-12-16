@@ -2201,8 +2201,8 @@ static char *vb_receiver_type(CBMExtractCtx *ctx, TSNode node) {
             /* The table's strings are arena-owned, so the answer survives
              * the class-table build below growing the cache. */
             const vb_binding_t *b = vb_binding_find(vb_scope_types_for(ctx, method, false), name);
-            if (b && b->is_param) {
-                return (char *)b->type; /* an untyped parameter shadows */
+            if (b && b->is_param && !b->type) {
+                return NULL; /* an untyped parameter shadows */
             }
             if (b && b->type) {
                 /* o.M(...) binds o's type; a deeper chain (o.Items.Add(...))

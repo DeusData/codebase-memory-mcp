@@ -14919,6 +14919,49 @@ TEST(pipeline_vb_typed_root_deep_chain_is_external_parallel) {
     PASS();
 }
 
+/* The parameter form of the same shape (`Public Sub Go(o As OrderColl)`):
+ * a typed parameter root follows the Dim rule — `o.Add` binds,
+ * `o.Items.Add` does not (review #3402). */
+static int vb_assert_typed_param_deep_chain(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_tpc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Colls.vb",
+                    "Public Class OrderColl\n"
+                    "    Public Items(9) As String\n"
+                    "    Public Sub Add(x As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go(o As OrderColl)\n"
+                    "        o.Items.Add(\"x\")\n"
+                    "        o.Add(\"y\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".OrderColl.Add", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_typed_param_deep_chain_is_external) {
+    ASSERT_EQ(vb_assert_typed_param_deep_chain(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_typed_param_deep_chain_is_external_parallel) {
+    ASSERT_EQ(vb_assert_typed_param_deep_chain(true), 0);
+    PASS();
+}
+
 /* A fake Inherits cycle marks the closure truncated and fails open: the
  * true owner still binds (review #3402). */
 static int vb_assert_cycle_fails_open(bool parallel) {
@@ -42460,6 +42503,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_external_receiver_refuses_weak_pick_parallel);
     RUN_TEST(pipeline_vb_typed_root_deep_chain_is_external);
     RUN_TEST(pipeline_vb_typed_root_deep_chain_is_external_parallel);
+    RUN_TEST(pipeline_vb_typed_param_deep_chain_is_external);
+    RUN_TEST(pipeline_vb_typed_param_deep_chain_is_external_parallel);
     RUN_TEST(pipeline_vb_inherits_cycle_fails_open);
     RUN_TEST(pipeline_vb_inherits_cycle_fails_open_parallel);
     RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel);
