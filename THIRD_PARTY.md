@@ -77,8 +77,9 @@ License summary:
   smart-coin language, written for this project because no usable public
   grammar exists; its source and corpus tests live in
   `tools/tree-sitter-chialisp/`.
-- Fifteen further grammars (`arkts`, `assembly`, `cfml`, `cfscript`, `dotenv`,
-  `haskell`, `java`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`, `vba`, `vbnet`) are
+- Sixteen further grammars (`arkts`, `assembly`, `cfml`, `cfscript`, `dotenv`,
+  `haskell`, `java`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`,
+  `typescript`, `vba`, `vbnet`) are
   self-maintained forks that retain their original upstream authors' licenses —
   see the manifest for per-grammar provenance. `arkts` is a first-party derivative of
   [tree-sitter/tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript)
@@ -93,9 +94,11 @@ License summary:
   MIT, (c) 2014 Max Brunsfeld) and `tsx`
   ([tree-sitter/tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript)'s
   `tsx` dialect, MIT, (c) 2017 Max Brunsfeld, on the same javascript base) are
-  the upstream grammars with one (c) 2026 DeusData patch that lets a lone `&`
-  appear in JSX strings and text; their grammar sources live in
-  `tools/tree-sitter-javascript/` and `tools/tree-sitter-tsx/`. `pascal`
+  the upstream grammars with (c) 2026 DeusData patches: one lets a lone `&`
+  appear in JSX strings and text, and one makes a generic tagged template
+  (`db<Row[]>\`…\``) a call in both `typescript` and `tsx`. Their grammar
+  sources live in `tools/tree-sitter-javascript/`, `tools/tree-sitter-tsx/` and
+  `tools/tree-sitter-typescript/`. `pascal`
   ([Isopod/tree-sitter-pascal](https://github.com/Isopod/tree-sitter-pascal),
   MIT, (c) 2018 Benjamin Gray) is the upstream grammar with one (c) 2026
   DeusData patch that accepts non-ASCII letters in identifiers; its grammar

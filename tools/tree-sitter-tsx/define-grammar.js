@@ -176,6 +176,12 @@ module.exports = function defineGrammar(dialect) {
           field('type_arguments', optional($.type_arguments)),
           field('arguments', $.arguments),
         )),
+        // cbm fork (#1975): a typed tag takes type arguments and a template.
+        prec('call', seq(
+          field('function', $.expression),
+          field('type_arguments', $.type_arguments),
+          field('arguments', $.template_string),
+        )),
         prec('template_call', seq(
           field('function', choice($.primary_expression, $.new_expression)),
           field('arguments', $.template_string),

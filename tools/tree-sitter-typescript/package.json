@@ -1,0 +1,9 @@
+{
+  "name": "tree-sitter-typescript-cbm",
+  "version": "0.23.2-cbm.1",
+  "description": "TypeScript generic tagged templates (#1975)",
+  "license": "MIT",
+  "devDependencies": {
+    "tree-sitter-cli": "0.24.4"
+  }
+}

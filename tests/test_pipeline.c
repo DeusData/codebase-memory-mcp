@@ -10769,6 +10769,11 @@ TEST(pipeline_semantic_version_25_index_is_rebuilt_once) {
     return pipeline_exact_inputs_migrate_metadata_and_mode(25);
 }
 
+/* Version 27 could retain missing CALLS and partial parses for typed tags. */
+TEST(pipeline_semantic_version_27_index_is_rebuilt_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(27);
+}
+
 static int java_pattern_partial_count(cbm_store_t *store, const char *project) {
     cbm_coverage_row_t *rows = NULL;
     int count = 0;
@@ -12606,6 +12611,48 @@ TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916) {
     ASSERT_EQ(fresh2.wrapper_http_v3_inv, 1);
     ASSERT_EQ(fresh2.wrapper_http_v3, 0);
     ASSERT_MEM_EQ(&incr2, &fresh2, sizeof(fresh2));
+    PASS();
+}
+
+TEST(pipeline_ts_generic_tagged_template_calls_issue1975) {
+    char *tmp = th_mktempdir("cbm_ts_tag");
+    ASSERT_NOT_NULL(tmp);
+    write_temp_file(tmp, "lib.ts",
+                    "export function db<T>(s: TemplateStringsArray, ...args: unknown[]): T {\n"
+                    "  return args[0] as T;\n"
+                    "}\n"
+                    "export function userId() { return 1; }\n");
+    write_temp_file(tmp, "uses.ts",
+                    "import { db, userId } from './lib';\n"
+                    "type Row = { id: number };\n"
+                    "export function plain() { return db`SELECT 1`; }\n"
+                    "export async function generic() {\n"
+                    "  return await db<Row[]>`SELECT ${userId()}`;\n"
+                    "}\n"
+                    "export function scalar() { return db<Row>`SELECT 1`; }\n"
+                    "export function reference() { return db<Row[]>; }\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    bool plain = cross_file_call_exists(s, project, "plain", "db");
+    bool generic = cross_file_call_exists(s, project, "generic", "db");
+    bool nested = cross_file_call_exists(s, project, "generic", "userId");
+    bool scalar = cross_file_call_exists(s, project, "scalar", "db");
+    bool reference = cross_file_call_exists(s, project, "reference", "db");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_TRUE(plain);
+    ASSERT_TRUE(nested);
+    ASSERT_TRUE(generic);
+    ASSERT_TRUE(scalar);
+    ASSERT_FALSE(reference);
     PASS();
 }
 
@@ -42078,6 +42125,7 @@ SUITE(pipeline_d) {
 #endif
     RUN_TEST(pipeline_tsjs_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916);
+    RUN_TEST(pipeline_ts_generic_tagged_template_calls_issue1975);
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
     RUN_TEST(pipeline_ts_crossfile_field_type_method_call);
     RUN_TEST(pipeline_ts_renamed_import_call_issue2297);
@@ -42699,6 +42747,7 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_semantic_version_10_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_25_index_is_rebuilt_once);
+    RUN_TEST(pipeline_semantic_version_27_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_dart_index_is_rebuilt_once);
     RUN_TEST(pipeline_java_record_pattern_rebuilt_once);
     RUN_TEST(pipeline_java_grammar_preserves_non_java_index);

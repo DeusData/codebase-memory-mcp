@@ -1993,8 +1993,10 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      below the named module are no target (pass_pkgmap.c). An index built
  *      before holds the old IMPORTS targets and the calls that followed
  *      them, so it rebuilds once on upgrade.
+ *  28: TypeScript and TSX generic tagged templates are calls (#1975). Rebuild
+ *      unchanged files to restore CALLS edges and clear stale parse errors.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 27 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 28 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

@@ -1,0 +1,16 @@
+{
+  "grammars": [
+    {
+      "name": "typescript",
+      "camelcase": "TypeScript",
+      "scope": "source.ts",
+      "path": ".",
+      "file-types": ["ts"]
+    }
+  ],
+  "metadata": {
+    "version": "0.23.2-cbm.1",
+    "license": "MIT",
+    "description": "TypeScript grammar with generic tagged templates"
+  }
+}

@@ -1,0 +1,50 @@
+================================================================================
+Generic tags with array and scalar type arguments (#1975)
+================================================================================
+
+db<Row[]>`SELECT ${userId()}`;
+db<Row>`SELECT 1`;
+
+--------------------------------------------------------------------------------
+
+(program
+  (expression_statement
+    (call_expression
+      function: (identifier)
+      type_arguments: (type_arguments (array_type (type_identifier)))
+      arguments: (template_string
+        (string_fragment)
+        (template_substitution
+          (call_expression
+            function: (identifier)
+            arguments: (arguments))))))
+  (expression_statement
+    (call_expression
+      function: (identifier)
+      type_arguments: (type_arguments (type_identifier))
+      arguments: (template_string (string_fragment)))))
+
+================================================================================
+Plain tags, generic calls and instantiation expressions remain distinct
+================================================================================
+
+db`SELECT 1`;
+db<Row[]>('SELECT 1');
+db<Row[]>;
+
+--------------------------------------------------------------------------------
+
+(program
+  (expression_statement
+    (call_expression
+      function: (identifier)
+      arguments: (template_string (string_fragment))))
+  (expression_statement
+    (call_expression
+      function: (identifier)
+      type_arguments: (type_arguments (array_type (type_identifier)))
+      arguments: (arguments (string (string_fragment)))))
+  (expression_statement
+    (instantiation_expression
+      (identifier)
+      type_arguments: (type_arguments (array_type (type_identifier))))))
