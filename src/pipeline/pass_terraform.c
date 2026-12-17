@@ -233,7 +233,7 @@ static int64_t tf_block_node(const tf_t *t, const char *name) {
     char full[CBM_SZ_512];
     snprintf(full, sizeof(full), "resource.helm_release.%s", name);
     const char *qn = cbm_fqn_compute(t->arena, t->ctx->project_name, t->file, full);
-    const cbm_gbuf_node_t *n = qn ? cbm_gbuf_find_by_qn(t->ctx->gbuf, qn) : NULL;
+    const cbm_gbuf_node_t *n = qn ? cbm_gbuf_find_named_by_qn(t->ctx->gbuf, qn) : NULL;
     atomic_fetch_add_explicit(&g_tf_candidates, SKIP_ONE, memory_order_relaxed);
     return n && n->file_path && strcmp(n->file_path, t->file) == 0 ? n->id : 0;
 }
@@ -1300,7 +1300,7 @@ static void tf_mod_file(tf_mod_t *m, TSNode root) {
 /* The node of definition `name` in `file`, by the QN extract_defs gave it. */
 static int64_t tf_def_node(tf_mod_t *m, const char *file, const char *name) {
     const char *qn = cbm_fqn_compute(m->arena, m->ctx->project_name, file, name);
-    const cbm_gbuf_node_t *n = qn ? cbm_gbuf_find_by_qn(m->ctx->gbuf, qn) : NULL;
+    const cbm_gbuf_node_t *n = qn ? cbm_gbuf_find_named_by_qn(m->ctx->gbuf, qn) : NULL;
     atomic_fetch_add_explicit(&g_tf_candidates, SKIP_ONE, memory_order_relaxed);
     return n && n->file_path && strcmp(n->file_path, file) == 0 ? n->id : 0;
 }
@@ -1905,7 +1905,7 @@ static TSNode tg_attr(const tg_t *g, TSNode body, const char *key) {
 /* The node of definition `name` in `file`, by the QN extract_defs gave it. */
 static int64_t tg_def_node(const tg_t *g, const char *file, const char *name) {
     const char *qn = cbm_fqn_compute(g->arena, g->ctx->project_name, file, name);
-    const cbm_gbuf_node_t *n = qn ? cbm_gbuf_find_by_qn(g->ctx->gbuf, qn) : NULL;
+    const cbm_gbuf_node_t *n = qn ? cbm_gbuf_find_named_by_qn(g->ctx->gbuf, qn) : NULL;
     atomic_fetch_add_explicit(&g_tf_candidates, SKIP_ONE, memory_order_relaxed);
     return n && n->file_path && strcmp(n->file_path, file) == 0 ? n->id : 0;
 }
@@ -2510,7 +2510,7 @@ static void tf_k8s_block(cbm_pipeline_ctx_t *ctx, CBMArena *a, const char *src, 
         cbm_gbuf_insert_edge(ctx->gbuf, file_id, id, "DEFINES", "{}");
     }
     const char *bqn = cbm_fqn_compute(a, ctx->project_name, rel, bname);
-    const cbm_gbuf_node_t *bnode = bqn ? cbm_gbuf_find_by_qn(ctx->gbuf, bqn) : NULL;
+    const cbm_gbuf_node_t *bnode = bqn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, bqn) : NULL;
     if (bnode && bnode->id != id) {
         char eprops[CBM_SZ_64];
         snprintf(eprops, sizeof(eprops), "{\"via\":\"terraform\",\"line\":%d}",

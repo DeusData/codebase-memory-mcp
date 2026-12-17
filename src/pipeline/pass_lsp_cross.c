@@ -476,13 +476,16 @@ static const char *pxc_python_dotted_base_qn(const pxc_base_scope_t *bs, const c
         if (hits == 1) {
             char candidate[CBM_SZ_512];
             int n = snprintf(candidate, sizeof(candidate), "%s%s", module_qn, raw + path_len);
+            /* A spelled base names its type: never a node only typed rules
+             * reach (cbm.h CBM_PROP_TYPED_ONLY). */
             if (n > 0 && (size_t)n < sizeof(candidate)) {
-                node = pxc_type_node(cbm_gbuf_find_by_qn(bs->gbuf, candidate));
+                node = pxc_type_node(cbm_gbuf_find_named_by_qn(bs->gbuf, candidate));
             }
         }
         if (!node) {
-            node =
-                pxc_type_node(cbm_pipeline_lsp_target_node(bs->gbuf, bs->project_name, raw, false));
+            const cbm_gbuf_node_t *spelled =
+                cbm_pipeline_lsp_target_node(bs->gbuf, bs->project_name, raw, false);
+            node = pxc_type_node(cbm_gbuf_node_name_lookup(spelled) ? spelled : NULL);
         }
         if (node) {
             return node->qualified_name;
@@ -515,7 +518,9 @@ static CBMPyBaseBinding pxc_python_base_binding(const pxc_base_scope_t *bs, cons
     CBMPyBaseBinding b = cbm_py_base_binding_ix(ix, d, raw, &import);
     if (b == CBM_PY_BASE_OWN_CLASS) {
         /* The module's class of that name: the first in file order that the
-         * registry holds as a type. */
+         * registry holds as a type. The base is spelled by its name: never a
+         * class only typed rules reach (cbm.h CBM_PROP_TYPED_ONLY), as in
+         * registry.c's sibling class-body base. */
         const CBMDefinition *const *mods = NULL;
         int n = cbm_py_base_index_module_defs(ix, raw, &mods);
         const CBMDefinition *pick = NULL;
@@ -523,6 +528,7 @@ static CBMPyBaseBinding pxc_python_base_binding(const pxc_base_scope_t *bs, cons
             CBM_PY_BASE_VISIT(1);
             const CBMDefinition *c = mods[i];
             if ((!pick || c < pick) && c->label && strcmp(c->label, "Class") == 0 &&
+                !cbm_def_props_typed_only(c->extra_props) &&
                 cbm_label_is_type_like(cbm_registry_label_of(bs->reg, c->qualified_name))) {
                 pick = c;
             }
