@@ -57,23 +57,24 @@ static bool glob_match_charclass(const char *pat, char ch, const char **pat_out,
         if (!gi_work(guard, 1)) {
             return false;
         }
-        if (*pat == '-' && prev && pat[1] && pat[1] != ']') {
+        bool range = *pat == '-' && prev && pat[1] && pat[1] != ']';
+        if (range) {
             pat++;
             if (!gi_work(guard, 1)) {
                 return false;
             }
-            if (ch >= prev && ch <= *pat) {
-                matched = true;
-            }
-            prev = *pat;
-            pat++;
-        } else {
-            if (ch == *pat) {
-                matched = true;
-            }
-            prev = *pat;
-            pat++;
         }
+        if (*pat == '\\') {
+            pat++;
+            if (!*pat) {
+                return false;
+            }
+        }
+        if (range ? ch >= prev && ch <= *pat : ch == *pat) {
+            matched = true;
+        }
+        prev = *pat;
+        pat++;
     }
     if (*pat != ']') {
         return false;
@@ -137,6 +138,11 @@ static bool glob_match(const char *pat, const char *str, int *budget,
             pat = next;
             str++;
             continue;
+        }
+        /* A backslash makes the next character literal; a trailing one leaves
+         * the NUL here, which matches nothing. */
+        if (*pat == '\\') {
+            pat++;
         }
         if (*pat != *str) {
             goto done;
