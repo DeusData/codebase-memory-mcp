@@ -5,9 +5,11 @@
 set -euo pipefail
 ROOT="${1:-$(cd "$(dirname "$0")/.." && pwd)}"
 python3 - "$ROOT" "$BASH" <<'PY'
+import concurrent.futures
 import os
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -63,11 +65,13 @@ with tempfile.TemporaryDirectory(prefix="cbm-codeql-retrace-") as directory:
             raise RuntimeError(f"{args}: exit {proc.returncode}\n{proc.stdout}\n{proc.stderr}")
         return proc.stdout
 
-    make = ["make", "--no-print-directory", "-f", "Makefile.cbm", "cbm-third-party",
-            "BUILD_DIR=build/c", "CC=" + os.environ.get("CC", "cc")]
+    jobs = str(max(1, os.cpu_count() or 1))
+    make = ["make", f"-j{jobs}", "--no-print-directory", "-f", "Makefile.cbm",
+            "cbm-third-party", "BUILD_DIR=build/c",
+            "CC=" + os.environ.get("CC", "cc")]
 
-    def compiled(output):
-        return set(re.findall(r" -c -o build/c/([^\s]+\.o)(?:\s|$)", output))
+    def compiled(output, build_dir="build/c"):
+        return set(re.findall(rf" -c -o {re.escape(build_dir)}/([^\s]+\.o)(?:\s|$)", output))
 
     prebuilt = compiled(run(make))
     expected = {"prod_mimalloc.o", "prod_sqlite3.o", "prod_grammar_go.o",
@@ -94,15 +98,38 @@ with tempfile.TemporaryDirectory(prefix="cbm-codeql-retrace-") as directory:
         ("first-party only", ["src/main.c"], set()),
         ("duplicate changes", ["internal/cbm/grammar_go.c", "internal/cbm/grammar_go.c"], {"prod_grammar_go.o"}),
     ]
-    for label, paths, expected_objects in cases:
-        write("changed.txt", "\n".join(paths) + "\n")
-        run([bash, "scripts/ci/codeql-retrace-vendored.sh", "--changed", "changed.txt", "retrace.txt"])
-        retrace = (work / "retrace.txt").read_text(encoding="utf-8").splitlines()
-        actual = compiled(run(make + [arg for path in retrace for arg in ("-W", path)]))
+
+    # Run all 13 retrace cases concurrently into isolated build dirs seeded from
+    # the prebuilt objects so Make startup overhead overlaps across cores
+    # (especially on Windows MSYS2) while preserving real compilation + rules.
+    def run_case(item):
+        idx, label, paths, expected_objects = item
+        case_build = f"build/case-{idx}"
+        shutil.copytree(work / "build/c", work / case_build)
+        changed_file = f"changed-{idx}.txt"
+        retrace_file = f"retrace-{idx}.txt"
+        write(changed_file, "\n".join(paths) + "\n")
+        run([bash, "scripts/ci/codeql-retrace-vendored.sh", "--changed", changed_file, retrace_file])
+        retrace = (work / retrace_file).read_text(encoding="utf-8").splitlines()
+        case_make = ["make", "-j1", "--no-print-directory", "-f", "Makefile.cbm",
+                     "cbm-third-party", f"BUILD_DIR={case_build}",
+                     "CC=" + os.environ.get("CC", "cc")]
+        actual = compiled(run(case_make + [arg for path in retrace for arg in ("-W", path)]), case_build)
         if actual != expected_objects:
-            failures.append(f"{label}: expected {sorted(expected_objects)}, compiled {sorted(actual)}")
+            return idx, f"{label}: expected {sorted(expected_objects)}, compiled {sorted(actual)}", None
+        return idx, None, f"PASS {label}: {len(actual)}/{len(prebuilt)} third-party objects retraced"
+
+    workers = max(1, min(len(cases), int(jobs)))
+    results = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        for idx, err, msg in pool.map(run_case, [(i, l, p, e) for i, (l, p, e) in enumerate(cases)]):
+            results[idx] = (err, msg)
+    for idx in range(len(cases)):
+        err, msg = results[idx]
+        if err:
+            failures.append(err)
         else:
-            print(f"PASS {label}: {len(actual)}/{len(prebuilt)} third-party objects retraced")
+            print(msg)
 if failures:
     print("CODEQL RETRACE CONTRACT VIOLATED:\n  " + "\n  ".join(failures))
     sys.exit(1)

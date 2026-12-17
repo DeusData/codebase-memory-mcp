@@ -3566,6 +3566,290 @@ TEST(tool_swift_overload_presentation_issue2061) {
     PASS();
 }
 
+/* The maintainer's rule for bare-name lookups, existing nodes first: a
+ * lookup that resolves ONE node from a bare name or a spelled QN suffix
+ * returns the node main already had, not a typed-only node beside it (cbm.h
+ * CBM_PROP_TYPED_ONLY, stored as a node property in any language; a node main
+ * never had, such as a signature); the typed-only node is returned only when
+ * nothing else has the name, and its qualified name always reaches it. A
+ * listing (search_graph) shows both, the typed-only node with its mark. */
+static const char TOM_MARK[] = "{\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"}";
+
+static cbm_mcp_server_t *tom_server(char *tmp, size_t cap) {
+    snprintf(tmp, cap, "/tmp/cbm_tom_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    static const char *const files[] = {"impl.src", "port.src", "use.src"};
+    for (int i = 0; i < 3; i++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", tmp, files[i]);
+        FILE *fp = fopen(path, "wb");
+        if (fp) {
+            fputs("line one\nline two\nline three\nline four\n", fp);
+            fclose(fp);
+        }
+    }
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    if (!srv) {
+        return NULL;
+    }
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    cbm_mcp_server_set_project(srv, "tom");
+    cbm_store_upsert_project(store, "tom", tmp);
+    cbm_node_t nodes[] = {
+        {.project = "tom", .label = "Method", .name = "closeQz",
+         .qualified_name = "tom.impl.Impl.closeQz", .file_path = "impl.src",
+         .start_line = 2, .end_line = 3},
+        {.project = "tom", .label = "Method", .name = "closeQz",
+         .qualified_name = "tom.port.Port.closeQz", .file_path = "port.src",
+         .start_line = 2, .end_line = 3, .properties_json = TOM_MARK},
+        {.project = "tom", .label = "Method", .name = "onlyMarkedQz",
+         .qualified_name = "tom.port.Port.onlyMarkedQz", .file_path = "port.src",
+         .start_line = 4, .end_line = 4, .properties_json = TOM_MARK},
+        {.project = "tom", .label = "Function", .name = "useQz",
+         .qualified_name = "tom.use.useQz", .file_path = "use.src",
+         .start_line = 1, .end_line = 4},
+    };
+    int64_t ids[4];
+    for (int i = 0; i < 4; i++) {
+        ids[i] = cbm_store_upsert_node(store, &nodes[i]);
+    }
+    cbm_edge_t call = {.project = "tom", .source_id = ids[3], .target_id = ids[0],
+                       .type = "CALLS"};
+    cbm_store_insert_edge(store, &call);
+    return srv;
+}
+
+/* trace_path inbound from `name`: the response text (caller frees); *callers is
+ * its callers_total, -1 when the response has none (an error, a tie). */
+static char *tom_trace(cbm_mcp_server_t *srv, const char *name, int *callers) {
+    char args[256];
+    snprintf(args, sizeof(args),
+             "{\"project\":\"tom\",\"function_name\":\"%s\",\"direction\":\"inbound\","
+             "\"depth\":2,\"format\":\"json\"}",
+             name);
+    char *response = cbm_mcp_handle_tool(srv, "trace_path", args);
+    char *text = extract_text_content(response);
+    free(response);
+    *callers = -1;
+    yyjson_doc *doc = text ? yyjson_read(text, strlen(text), 0) : NULL;
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *total = root ? yyjson_obj_get(root, "callers_total") : NULL;
+    if (total) {
+        *callers = (int)yyjson_get_int(total);
+    }
+    if (doc) {
+        yyjson_doc_free(doc);
+    }
+    return text;
+}
+
+TEST(tool_one_node_lookups_prefer_unmarked) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = tom_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+
+    /* trace_path by bare name: the unmarked node, not a tie with the marked. */
+    int callers = 0;
+    char *text = tom_trace(srv, "closeQz", &callers);
+    ASSERT_NOT_NULL(text);
+    ASSERT_EQ(callers, 1);
+    ASSERT_NULL(strstr(text, "tom.port.Port.closeQz"));
+    free(text);
+    /* The marked node by its exact QN, and by a name nothing else has. */
+    text = tom_trace(srv, "tom.port.Port.closeQz", &callers);
+    ASSERT_NOT_NULL(text);
+    ASSERT_EQ(callers, 0);
+    ASSERT_NULL(strstr(text, "function not found"));
+    free(text);
+    text = tom_trace(srv, "onlyMarkedQz", &callers);
+    ASSERT_NOT_NULL(text);
+    ASSERT_EQ(callers, 0);
+    ASSERT_NULL(strstr(text, "function not found"));
+    free(text);
+
+    /* get_code_snippet by a bare name: the suffix tier finds both. */
+    char *response = cbm_mcp_handle_tool(
+        srv, "get_code_snippet",
+        "{\"project\":\"tom\",\"qualified_name\":\"closeQz\",\"format\":\"json\"}");
+    char *inner = extract_text_content(response);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\"qualified_name\":\"tom.impl.Impl.closeQz\""));
+    ASSERT_NULL(strstr(inner, "tom.port.Port.closeQz"));
+    free(inner);
+    free(response);
+    static const char *const marked_args[] = {
+        "{\"project\":\"tom\",\"qualified_name\":\"tom.port.Port.closeQz\",\"format\":\"json\"}",
+        "{\"project\":\"tom\",\"qualified_name\":\"onlyMarkedQz\",\"format\":\"json\"}",
+    };
+    static const char *const marked_qns[] = {"\"qualified_name\":\"tom.port.Port.closeQz\"",
+                                             "\"qualified_name\":\"tom.port.Port.onlyMarkedQz\""};
+    for (int i = 0; i < 2; i++) {
+        response = cbm_mcp_handle_tool(srv, "get_code_snippet", marked_args[i]);
+        inner = extract_text_content(response);
+        ASSERT_NOT_NULL(inner);
+        ASSERT_NOT_NULL(strstr(inner, marked_qns[i]));
+        free(inner);
+        free(response);
+    }
+    cbm_mcp_server_free(srv);
+    th_rmtree(tmp);
+    PASS();
+}
+
+/* trace_path's tiers after the name lookup each resolve ONE node from a QN
+ * spelling: the exact base of a signature-qualified callable (#2061), a QN
+ * suffix, and a base suffix. Each prefers the node main already had: with a
+ * marked twin beside it, the unmarked one is traced (its one caller), not a
+ * tie. Fixture: two `runQz` methods of two `Pair` classes (QN suffix
+ * `Pair.runQz`), and two overloads of `Sig.callQz` (one base), one of each
+ * pair marked; useQz2 calls the two unmarked ones. */
+static cbm_mcp_server_t *tom2_server(char *tmp, size_t cap) {
+    snprintf(tmp, cap, "/tmp/cbm_tom2_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    static const char *const files[] = {"a.src", "b.src", "use.src"};
+    for (int i = 0; i < 3; i++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", tmp, files[i]);
+        FILE *fp = fopen(path, "wb");
+        if (fp) {
+            fputs("line one\nline two\nline three\nline four\nline five\n", fp);
+            fclose(fp);
+        }
+    }
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    if (!srv) {
+        return NULL;
+    }
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    cbm_mcp_server_set_project(srv, "tom2");
+    cbm_store_upsert_project(store, "tom2", tmp);
+    cbm_node_t nodes[] = {
+        {.project = "tom2", .label = "Method", .name = "runQz",
+         .qualified_name = "tom2.a.Pair.runQz", .file_path = "a.src",
+         .start_line = 1, .end_line = 2},
+        {.project = "tom2", .label = "Method", .name = "runQz",
+         .qualified_name = "tom2.b.Pair.runQz", .file_path = "b.src",
+         .start_line = 1, .end_line = 2, .properties_json = TOM_MARK},
+        {.project = "tom2", .label = "Method", .name = "callQz",
+         .qualified_name = "tom2.a.Sig.callQz(int)", .file_path = "a.src",
+         .start_line = 3, .end_line = 4},
+        {.project = "tom2", .label = "Method", .name = "callQz",
+         .qualified_name = "tom2.a.Sig.callQz(String)", .file_path = "b.src",
+         .start_line = 3, .end_line = 4, .properties_json = TOM_MARK},
+        {.project = "tom2", .label = "Function", .name = "useQz2",
+         .qualified_name = "tom2.use.useQz2", .file_path = "use.src",
+         .start_line = 1, .end_line = 5},
+    };
+    int64_t ids[5];
+    for (int i = 0; i < 5; i++) {
+        ids[i] = cbm_store_upsert_node(store, &nodes[i]);
+    }
+    cbm_edge_t calls[] = {
+        {.project = "tom2", .source_id = ids[4], .target_id = ids[0], .type = "CALLS"},
+        {.project = "tom2", .source_id = ids[4], .target_id = ids[2], .type = "CALLS"},
+    };
+    for (int i = 0; i < 2; i++) {
+        cbm_store_insert_edge(store, &calls[i]);
+    }
+    return srv;
+}
+
+TEST(tool_trace_path_qn_tiers_prefer_unmarked) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = tom2_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    /* exact base, QN suffix, base suffix: each its own tier */
+    static const char *const spellings[] = {"tom2.a.Sig.callQz", "Pair.runQz", "Sig.callQz"};
+    static const char *const marked[] = {"callQz(String)", "tom2.b.Pair.runQz", "callQz(String)"};
+    int callers[3];
+    bool clean[3];
+    for (int i = 0; i < 3; i++) {
+        char args[256];
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"tom2\",\"function_name\":\"%s\",\"direction\":\"inbound\","
+                 "\"depth\":2,\"format\":\"json\"}",
+                 spellings[i]);
+        char *response = cbm_mcp_handle_tool(srv, "trace_path", args);
+        char *text = extract_text_content(response);
+        free(response);
+        callers[i] = -1;
+        yyjson_doc *doc = text ? yyjson_read(text, strlen(text), 0) : NULL;
+        yyjson_val *total = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "callers_total") : NULL;
+        if (total) {
+            callers[i] = (int)yyjson_get_int(total);
+        }
+        if (doc) {
+            yyjson_doc_free(doc);
+        }
+        clean[i] = text && !strstr(text, marked[i]);
+        if (callers[i] != 1 || !clean[i]) {
+            printf("\n  %s: callers_total %d (want 1); %s\n", spellings[i], callers[i],
+                   text ? text : "(no text)");
+        }
+        free(text);
+    }
+    cbm_mcp_server_free(srv);
+    th_rmtree(tmp);
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ(callers[i], 1);
+        ASSERT_TRUE(clean[i]);
+    }
+    PASS();
+}
+
+/* A guard, not a binding test: search_graph lists every node, typed-only ones
+ * too, with the mark as a column (cbm.h CBM_PROP_TYPED_ONLY). No production line
+ * of this change makes it pass; it fails if a later change starts to filter the
+ * listing by the mark. */
+TEST(tool_search_graph_lists_marked_nodes) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = tom_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    char *response = cbm_mcp_handle_tool(
+        srv, "search_graph",
+        "{\"project\":\"tom\",\"name_pattern\":\"^closeQz$\",\"fields\":[\"" CBM_PROP_TYPED_ONLY
+        "\"],\"format\":\"json\"}");
+    char *text = extract_text_content(response);
+    ASSERT_NOT_NULL(text);
+    yyjson_doc *doc = yyjson_read(text, strlen(text), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "total")), 2);
+    int marked_rows = 0;
+    int unmarked_rows = 0;
+    yyjson_val *groups = yyjson_obj_get(root, "groups");
+    size_t gi;
+    size_t gmax;
+    yyjson_val *group;
+    yyjson_arr_foreach(groups, gi, gmax, group) {
+        const char *prefix = yyjson_get_str(yyjson_obj_get(group, "qn_prefix"));
+        size_t ri;
+        size_t rmax;
+        yyjson_val *row;
+        yyjson_arr_foreach(yyjson_obj_get(group, "rows"), ri, rmax, row) {
+            const char *mark = yyjson_get_str(yyjson_arr_get(row, 5));
+            if (prefix && strcmp(prefix, "tom.port.Port") == 0 && mark &&
+                strcmp(mark, CBM_TYPED_ONLY_TRUE) == 0) {
+                marked_rows++;
+            } else if (prefix && strcmp(prefix, "tom.impl.Impl") == 0 && !mark) {
+                unmarked_rows++;
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    free(text);
+    free(response);
+    cbm_mcp_server_free(srv);
+    th_rmtree(tmp);
+    ASSERT_EQ(marked_rows, 1);
+    ASSERT_EQ(unmarked_rows, 1);
+    PASS();
+}
+
 /* callers_total/callees_total must count what the caller can enumerate: with
  * include_tests=false (default) test-file rows are hidden from the table, so
  * the totals must apply the same filter — a raw visited_count overstated the
@@ -11675,6 +11959,59 @@ TEST(tool_trace_path_marks_unresolved_call_totals_unknown) {
     PASS();
 }
 
+/* trace_path's coverage asks whether ANY project row named like an unresolved
+ * call's leaf could be its target (trace_coverage_may_target_project). A
+ * typed-only Function is such a row, also when an unmarked container of the
+ * same name stands beside it: the relation stays "unknown", never "eq". */
+TEST(tool_trace_unresolved_leaf_counts_a_marked_function) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "marked-leaf-trace";
+    cbm_mcp_server_set_project(srv, proj);
+    ASSERT_EQ(cbm_store_upsert_project(st, proj, "/tmp/marked-leaf-trace"), CBM_STORE_OK);
+    cbm_node_t caller = {.project = proj, .label = "Function", .name = "run",
+                         .qualified_name = "marked-leaf-trace.service.run",
+                         .file_path = "service.js", .start_line = 1, .end_line = 4};
+    cbm_node_t marked = {.project = proj, .label = "Function", .name = "helperQz",
+                         .qualified_name = "marked-leaf-trace.lib.Box.helperQz",
+                         .file_path = "lib.js", .properties_json = TOM_MARK};
+    cbm_node_t container = {.project = proj, .label = "Module", .name = "helperQz",
+                            .qualified_name = "marked-leaf-trace.helperQz"};
+    ASSERT_GT(cbm_store_upsert_node(st, &caller), 0);
+    ASSERT_GT(cbm_store_upsert_node(st, &marked), 0);
+    ASSERT_GT(cbm_store_upsert_node(st, &container), 0);
+    ASSERT_EQ(cbm_store_upsert_file_hash(st, proj, "service.js", "fixture", 0, 0), CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {.generation = "fixture",
+                                .index_mode = "full",
+                                .recorded_at = "2026-12-12T00:00:00Z",
+                                .recording_status = "complete",
+                                .coverage_version = CBM_UNRESOLVED_CALL_COVERAGE_VERSION,
+                                .unresolved_calls_complete = true,
+                                .hash_records_complete = true};
+    cbm_coverage_row_t row = {.rel_path = "service.js",
+                              .kind = "unresolved_calls",
+                              .detail = "[{\"caller\":\"marked-leaf-trace.service.run\","
+                                        "\"leaf\":\"helperQz\",\"start_byte\":42,\"end_byte\":59,"
+                                        "\"line\":3,\"reason\":\"method_not_in_registry\"}]"};
+    ASSERT_EQ(cbm_store_coverage_replace_ex(st, proj, &row, 1, &meta), CBM_STORE_OK);
+    char *out = cbm_mcp_server_handle(
+        srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+             "\"params\":{\"name\":\"trace_path\",\"arguments\":{\"project\":"
+             "\"marked-leaf-trace\",\"function_name\":\"run\","
+             "\"direction\":\"outbound\",\"format\":\"json\"}}}");
+    char *txt = extract_text_content(out);
+    bool unknown = txt && strstr(txt, "\"callees_total_relation\":\"unknown\"") != NULL;
+    if (!unknown) {
+        printf("\n  %s\n", txt ? txt : "(no text)");
+    }
+    free(txt);
+    free(out);
+    cbm_mcp_server_free(srv);
+    ASSERT_TRUE(unknown);
+    PASS();
+}
+
 TEST(tool_trace_path_outbound_requires_project_symbol) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     cbm_store_t *st = cbm_mcp_server_store(srv);
@@ -13501,6 +13838,435 @@ TEST(tool_index_repository_reuses_existing_project_for_root_issue2134) {
         cbm_unsetenv("CBM_INDEX_SUPERVISOR");
     }
     th_rmtree(repo);
+    th_rmtree(cache);
+    PASS();
+}
+
+typedef struct {
+    int calls;
+} i1578_executor_probe_t;
+
+static char *i1578_noop_executor(void *context, const char *repo_path, const char *args_json,
+                                 bool async_mode) {
+    (void)repo_path;
+    (void)args_json;
+    (void)async_mode;
+    i1578_executor_probe_t *probe = context;
+    probe->calls++;
+    return cbm_mcp_text_result("{\"status\":\"delegated\"}", false);
+}
+
+typedef struct {
+    char db_path[CBM_SZ_2K];
+    char project[CBM_SZ_128];
+    char owner_root[CBM_SZ_4K];
+    int begin_count;
+    int end_count;
+} i1578_lease_race_probe_t;
+
+static bool i1578_lease_race_begin(void *context, const char *project) {
+    i1578_lease_race_probe_t *probe = context;
+    probe->begin_count++;
+    if (strcmp(project, probe->project) == 0) {
+        cbm_store_t *st = cbm_store_open_path(probe->db_path);
+        if (!st) {
+            return false;
+        }
+        int rc = cbm_store_upsert_project(st, probe->project, probe->owner_root);
+        cbm_store_close(st);
+        if (rc != CBM_STORE_OK) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void i1578_lease_race_end(void *context, const char *project) {
+    (void)project;
+    i1578_lease_race_probe_t *probe = context;
+    probe->end_count++;
+}
+
+static char *i1578_call_index(cbm_mcp_server_t *srv, const char *repo_path, const char *name,
+                              const char *mode, bool async_mode) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : NULL;
+    if (!doc || !root) {
+        yyjson_mut_doc_free(doc);
+        return NULL;
+    }
+    yyjson_mut_doc_set_root(doc, root);
+    if (repo_path) {
+        yyjson_mut_obj_add_str(doc, root, "repo_path", repo_path);
+    }
+    if (name) {
+        yyjson_mut_obj_add_str(doc, root, "name", name);
+    }
+    if (mode) {
+        yyjson_mut_obj_add_str(doc, root, "mode", mode);
+    }
+    if (async_mode) {
+        yyjson_mut_obj_add_bool(doc, root, "async", true);
+    }
+    char *args = yyjson_mut_write(doc, 0, NULL);
+    yyjson_mut_doc_free(doc);
+    if (!args) {
+        return NULL;
+    }
+    char *resp = cbm_mcp_handle_tool(srv, "index_repository", args);
+    free(args);
+    return resp;
+}
+
+static bool i1578_search_contains(cbm_mcp_server_t *srv, const char *project,
+                                  const char *symbol_name) {
+    char args[CBM_SZ_512];
+    (void)snprintf(args, sizeof(args), "{\"project\":\"%s\",\"name_pattern\":\"^%s$\"}", project,
+                   symbol_name);
+    char *resp = cbm_mcp_handle_tool(srv, "search_graph", args);
+    bool found = resp && !strstr(resp, "\"isError\":true") && strstr(resp, symbol_name) != NULL;
+    free(resp);
+    return found;
+}
+
+/* #1578: index_repository with a `name` that already belongs to a different
+ * repository root must fail cleanly instead of silently replacing that index. */
+TEST(tool_index_repository_refuses_name_override_collision_issue1578) {
+    char repo_a[CBM_SZ_1K];
+    char repo_b[CBM_SZ_1K];
+    char cache[CBM_SZ_1K];
+    int len_a = snprintf(repo_a, sizeof(repo_a), "%s/cbm-i1578a-XXXXXX", cbm_tmpdir());
+    int len_b = snprintf(repo_b, sizeof(repo_b), "%s/cbm-i1578b-XXXXXX", cbm_tmpdir());
+    int len_c = snprintf(cache, sizeof(cache), "%s/cbm-i1578c-XXXXXX", cbm_tmpdir());
+    ASSERT_TRUE(len_a > 0 && (size_t)len_a < sizeof(repo_a));
+    ASSERT_TRUE(len_b > 0 && (size_t)len_b < sizeof(repo_b));
+    ASSERT_TRUE(len_c > 0 && (size_t)len_c < sizeof(cache));
+    if (!cbm_mkdtemp(repo_a) || !cbm_mkdtemp(repo_b) || !cbm_mkdtemp(cache)) {
+        FAIL("mkdtemp failed");
+    }
+    char canonical_a[CBM_SZ_4K];
+    char canonical_b[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(repo_a, canonical_a, sizeof(canonical_a)) != 0);
+    ASSERT_TRUE(cbm_canonical_path(repo_b, canonical_b, sizeof(canonical_b)) != 0);
+    cbm_normalize_path_sep(canonical_a);
+    cbm_normalize_path_sep(canonical_b);
+
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? cbm_strdup(saved_cache) : NULL;
+    const char *saved_sup = getenv("CBM_INDEX_SUPERVISOR");
+    char *saved_sup_copy = saved_sup ? cbm_strdup(saved_sup) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    cbm_setenv("CBM_INDEX_SUPERVISOR", "0", 1);
+
+    i1025_write_repo(repo_a, "func_a_1578");
+    i1025_write_repo(repo_b, "func_b_1578");
+
+    char sub_a[CBM_SZ_2K];
+    int len_sub = snprintf(sub_a, sizeof(sub_a), "%s/sub", repo_a);
+    ASSERT_TRUE(len_sub > 0 && (size_t)len_sub < sizeof(sub_a));
+    ASSERT_EQ(cbm_mkdir(sub_a), 0);
+    i1025_write_repo(sub_a, "func_sub_1578");
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+
+    /* 1. Index repo_a under explicit name "shared-alias". */
+    char *r = i1578_call_index(srv, repo_a, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_a_1578"));
+    ASSERT_FALSE(i1578_search_contains(srv, "shared-alias", "func_b_1578"));
+
+    /* 2. Colliding name override for repo_b must fail and preserve repo_a's index. */
+    r = i1578_call_index(srv, repo_b, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    ASSERT_NOT_NULL(strstr(r, canonical_a));
+    ASSERT_NOT_NULL(strstr(r, canonical_b));
+    ASSERT_NOT_NULL(strstr(r, "delete_project('shared-alias') first "
+                              "(this also deletes its ADR; export it with manage_adr first if "
+                              "you want to keep it)."));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_a_1578"));
+    ASSERT_FALSE(i1578_search_contains(srv, "shared-alias", "func_b_1578"));
+
+    /* 3. Normalized alias ("shared alias" -> "shared-alias") must also collide. */
+    r = i1578_call_index(srv, repo_b, "shared alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_a_1578"));
+    ASSERT_FALSE(i1578_search_contains(srv, "shared-alias", "func_b_1578"));
+
+    /* 4. Traversal-shaped override ("../shared-alias") cannot escape or clobber. */
+    r = i1578_call_index(srv, repo_b, "../shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_a_1578"));
+    ASSERT_FALSE(i1578_search_contains(srv, "shared-alias", "func_b_1578"));
+
+    /* 5. A subdirectory of repo_a is a different root and must still collide. */
+    r = i1578_call_index(srv, sub_a, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_a_1578"));
+
+    /* 6. Daemon-backed mode must refuse BEFORE calling srv->index_executor. */
+    cbm_mcp_server_t *daemon_srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(daemon_srv);
+    i1578_executor_probe_t exec_probe = {0};
+    cbm_mcp_server_set_index_executor(daemon_srv, i1578_noop_executor, &exec_probe);
+    r = i1578_call_index(daemon_srv, repo_b, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_EQ(exec_probe.calls, 0);
+    free(r);
+    r = i1578_call_index(daemon_srv, repo_b, "shared-alias", "fast", true);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_EQ(exec_probe.calls, 0);
+    free(r);
+    cbm_mcp_server_free(daemon_srv);
+
+    /* 7. Positive control: re-indexing repo_a with trailing slash succeeds. */
+    i1025_write_repo(repo_a, "func_a_updated_1578");
+    char repo_a_slash[CBM_SZ_2K];
+    int len_slash = snprintf(repo_a_slash, sizeof(repo_a_slash), "%s/", repo_a);
+    ASSERT_TRUE(len_slash > 0 && (size_t)len_slash < sizeof(repo_a_slash));
+    r = i1578_call_index(srv, repo_a_slash, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_a_updated_1578"));
+
+    /* 8. Positive control: symlink to repo_a resolves to the same canonical root. */
+#ifndef _WIN32
+    char link_a[CBM_SZ_2K];
+    int len_link = snprintf(link_a, sizeof(link_a), "%s/link-to-a", cache);
+    ASSERT_TRUE(len_link > 0 && (size_t)len_link < sizeof(link_a));
+    ASSERT_EQ(symlink(repo_a, link_a), 0);
+    r = i1578_call_index(srv, link_a, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    free(r);
+    (void)cbm_unlink(link_a);
+#endif
+
+    /* 9. Positive control: non-ASCII override still works (#571) and blocks cross-root reuse. */
+    const char *cjk_name = "\xe4\xb8\xad\xe6\x96\x87\xe5\x88\xab\xe5\x90\x8d";
+    r = i1578_call_index(srv, repo_a, cjk_name, "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+    r = i1578_call_index(srv, repo_b, cjk_name, "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+
+    /* 10. Positive control: after delete_project, repo_b can claim "shared-alias". */
+    r = cbm_mcp_handle_tool(srv, "delete_project", "{\"project\":\"shared-alias\"}");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+    r = i1578_call_index(srv, repo_b, "shared-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "shared-alias"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "shared-alias", "func_b_1578"));
+    ASSERT_FALSE(i1578_search_contains(srv, "shared-alias", "func_a_updated_1578"));
+
+    /* 11. Recovery control: an empty/corrupt .db does not block re-indexing. */
+    char corrupt_db[CBM_SZ_2K];
+    int len_corrupt = snprintf(corrupt_db, sizeof(corrupt_db), "%s/corrupt-1578.db", cache);
+    ASSERT_TRUE(len_corrupt > 0 && (size_t)len_corrupt < sizeof(corrupt_db));
+    FILE *cf = cbm_fopen(corrupt_db, "wb");
+    ASSERT_NOT_NULL(cf);
+    ASSERT_EQ(fclose(cf), 0);
+    r = i1578_call_index(srv, repo_b, "corrupt-1578", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "corrupt-1578", "func_b_1578"));
+
+    /* 12. Cross-repo mode validation of invalid name remains intact. */
+    r = i1578_call_index(srv, repo_b, "../escape", "cross-repo-intelligence", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "invalid project name"));
+    free(r);
+
+    /* 13. Long stored root + long project name (>4 KB refusal message) must not
+     * truncate the trailing delete_project / ADR / manage_adr hint. */
+    char long_name[101];
+    memset(long_name, 'n', sizeof(long_name) - 1);
+    long_name[sizeof(long_name) - 1] = '\0';
+    char long_db[CBM_SZ_2K];
+    int len_long_db = snprintf(long_db, sizeof(long_db), "%s/%s.db", cache, long_name);
+    ASSERT_TRUE(len_long_db > 0 && (size_t)len_long_db < sizeof(long_db));
+    char long_root[4101];
+    long_root[0] = '/';
+    memset(long_root + 1, 'r', sizeof(long_root) - 2);
+    long_root[sizeof(long_root) - 1] = '\0';
+    cbm_store_t *long_st = cbm_store_open_path(long_db);
+    ASSERT_NOT_NULL(long_st);
+    ASSERT_EQ(cbm_store_upsert_project(long_st, long_name, long_root), CBM_STORE_OK);
+    cbm_store_close(long_st);
+    char expected_long_hint[CBM_SZ_512];
+    int len_long_hint = snprintf(
+        expected_long_hint, sizeof(expected_long_hint),
+        "delete_project('%s') first "
+        "(this also deletes its ADR; export it with manage_adr first if you want to keep it).",
+        long_name);
+    ASSERT_TRUE(len_long_hint > 0 && (size_t)len_long_hint < sizeof(expected_long_hint));
+    r = i1578_call_index(srv, repo_b, long_name, "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, expected_long_hint));
+    free(r);
+
+    cbm_mcp_server_free(srv);
+    if (saved_cache_copy) {
+        cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+        free(saved_cache_copy);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    if (saved_sup_copy) {
+        cbm_setenv("CBM_INDEX_SUPERVISOR", saved_sup_copy, 1);
+        free(saved_sup_copy);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SUPERVISOR");
+    }
+    th_rmtree(repo_a);
+    th_rmtree(repo_b);
+    th_rmtree(cache);
+    PASS();
+}
+
+/* #1578: path-derived name collisions (two distinct roots sanitizing to the
+ * same key) and concurrent lease-acquisition races must also fail closed. */
+TEST(tool_index_repository_refuses_derived_collision_and_lease_race_issue1578) {
+    char parent[CBM_SZ_1K];
+    char cache[CBM_SZ_1K];
+    int len_p = snprintf(parent, sizeof(parent), "%s/cbm-i1578d-XXXXXX", cbm_tmpdir());
+    int len_c = snprintf(cache, sizeof(cache), "%s/cbm-i1578dc-XXXXXX", cbm_tmpdir());
+    ASSERT_TRUE(len_p > 0 && (size_t)len_p < sizeof(parent));
+    ASSERT_TRUE(len_c > 0 && (size_t)len_c < sizeof(cache));
+    if (!cbm_mkdtemp(parent) || !cbm_mkdtemp(cache)) {
+        FAIL("mkdtemp failed");
+    }
+
+    char repo_dash[CBM_SZ_2K];
+    char repo_space[CBM_SZ_2K];
+    int len_dash = snprintf(repo_dash, sizeof(repo_dash), "%s/app-one", parent);
+    int len_space = snprintf(repo_space, sizeof(repo_space), "%s/app one", parent);
+    ASSERT_TRUE(len_dash > 0 && (size_t)len_dash < sizeof(repo_dash));
+    ASSERT_TRUE(len_space > 0 && (size_t)len_space < sizeof(repo_space));
+    ASSERT_EQ(cbm_mkdir(repo_dash), 0);
+    ASSERT_EQ(cbm_mkdir(repo_space), 0);
+
+    char canonical_dash[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(repo_dash, canonical_dash, sizeof(canonical_dash)) != 0);
+    cbm_normalize_path_sep(canonical_dash);
+
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? cbm_strdup(saved_cache) : NULL;
+    const char *saved_sup = getenv("CBM_INDEX_SUPERVISOR");
+    char *saved_sup_copy = saved_sup ? cbm_strdup(saved_sup) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    cbm_setenv("CBM_INDEX_SUPERVISOR", "0", 1);
+
+    i1025_write_repo(repo_dash, "derived_dash_fn");
+    i1025_write_repo(repo_space, "derived_space_fn");
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+
+    /* 1. Index "app-one" without an explicit name. */
+    char *derived_name = cbm_project_name_from_path(canonical_dash);
+    ASSERT_NOT_NULL(derived_name);
+    char *r = i1578_call_index(srv, repo_dash, NULL, "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, derived_name, "derived_dash_fn"));
+
+    /* 2. Indexing "app one" without a name derives the same key -> must refuse. */
+    r = i1578_call_index(srv, repo_space, NULL, "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, derived_name));
+    ASSERT_NOT_NULL(strstr(r, canonical_dash));
+    ASSERT_NOT_NULL(strstr(r, "this also deletes its ADR; export it with manage_adr first if "
+                              "you want to keep it"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, derived_name, "derived_dash_fn"));
+    ASSERT_FALSE(i1578_search_contains(srv, derived_name, "derived_space_fn"));
+
+    /* 3. Passing an explicit distinct name for "app one" succeeds. */
+    r = i1578_call_index(srv, repo_space, "app-one-space", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+    ASSERT_TRUE(i1578_search_contains(srv, "app-one-space", "derived_space_fn"));
+
+    /* 4. Lease-race re-check: if another writer publishes race-alias.db for
+     * repo_dash while this caller acquires the mutation lease, refuse under
+     * the lease and release it cleanly. */
+    i1578_lease_race_probe_t race_probe = {0};
+    int len_race =
+        snprintf(race_probe.db_path, sizeof(race_probe.db_path), "%s/race-alias.db", cache);
+    ASSERT_TRUE(len_race > 0 && (size_t)len_race < sizeof(race_probe.db_path));
+    (void)snprintf(race_probe.project, sizeof(race_probe.project), "race-alias");
+    (void)snprintf(race_probe.owner_root, sizeof(race_probe.owner_root), "%s", canonical_dash);
+    cbm_mcp_server_set_project_mutation_guard(srv, i1578_lease_race_begin, i1578_lease_race_end,
+                                              &race_probe);
+    r = i1578_call_index(srv, repo_space, "race-alias", "fast", false);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(r, "race-alias"));
+    ASSERT_NOT_NULL(strstr(r, canonical_dash));
+    ASSERT_NOT_NULL(strstr(r, "delete_project('race-alias') first "
+                              "(this also deletes its ADR; export it with manage_adr first if "
+                              "you want to keep it)."));
+    ASSERT_EQ(race_probe.begin_count, 1);
+    ASSERT_EQ(race_probe.end_count, 1);
+    free(r);
+
+    cbm_store_t *after_race = cbm_store_open_path_query(race_probe.db_path);
+    ASSERT_NOT_NULL(after_race);
+    cbm_project_t stored = {0};
+    ASSERT_EQ(cbm_store_get_project(after_race, "race-alias", &stored), CBM_STORE_OK);
+    ASSERT_NOT_NULL(stored.root_path);
+    ASSERT_STR_EQ(stored.root_path, canonical_dash);
+    cbm_project_free_fields(&stored);
+    cbm_store_close(after_race);
+
+    free(derived_name);
+    cbm_mcp_server_free(srv);
+    if (saved_cache_copy) {
+        cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+        free(saved_cache_copy);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    if (saved_sup_copy) {
+        cbm_setenv("CBM_INDEX_SUPERVISOR", saved_sup_copy, 1);
+        free(saved_sup_copy);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SUPERVISOR");
+    }
+    th_rmtree(parent);
     th_rmtree(cache);
     PASS();
 }
@@ -28503,6 +29269,355 @@ TEST(index_repository_honors_allowed_root) {
     PASS();
 }
 
+static const char *g_mcp_safe_allowed_root = NULL;
+
+static bool mcp_safe_allowed_root_resolver(const char *name, const char **value_out) {
+    if (strcmp(name, "CBM_ALLOWED_ROOT") == 0) {
+        *value_out = g_mcp_safe_allowed_root;
+        return true;
+    }
+    return false;
+}
+
+static char *mcp_safe_allowed_root_status_stub(void *context, const char *project) {
+    int *calls = context;
+    (*calls)++;
+    char json[512];
+    (void)snprintf(json, sizeof(json), "{\"project\":\"%s\",\"status\":\"running\"}",
+                   project ? project : "");
+    return cbm_mcp_text_result(json, false);
+}
+
+/* #1165: standalone handle_index_repository (no session policy) must read
+ * CBM_ALLOWED_ROOT via cbm_safe_getenv rather than narrow getenv(). Placing a
+ * competing decoy root in real process environ while the resolver supplies a
+ * non-ASCII root proves both positive acceptance and negative refusal. */
+TEST(index_repository_reads_allowed_root_via_safe_getenv) {
+    char *tmp = th_mktempdir("cbm_mcp_safe_idx");
+    ASSERT_NOT_NULL(tmp);
+    char base[256];
+    int n = snprintf(base, sizeof(base), "%s", tmp);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(base));
+    cbm_normalize_path_sep(base);
+
+    char cache[512];
+    char allowed_dir[512];
+    char in_root[640];
+    char in_src[700];
+    char decoy_dir[512];
+    char out_root[640];
+    char out_src[700];
+    char neutral_root[640];
+    char neutral_src[700];
+    n = snprintf(cache, sizeof(cache), "%s/cache", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(cache));
+    n = snprintf(allowed_dir, sizeof(allowed_dir),
+                 "%s/root_caf\xc3\xa9_\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(allowed_dir));
+    n = snprintf(in_root, sizeof(in_root), "%s/in_root", allowed_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(in_root));
+    n = snprintf(in_src, sizeof(in_src), "%s/main.py", in_root);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(in_src));
+    n = snprintf(decoy_dir, sizeof(decoy_dir), "%s/decoy_other", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(decoy_dir));
+    n = snprintf(out_root, sizeof(out_root), "%s/out_root", decoy_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(out_root));
+    n = snprintf(out_src, sizeof(out_src), "%s/main.py", out_root);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(out_src));
+    n = snprintf(neutral_root, sizeof(neutral_root), "%s/neutral/repo", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(neutral_root));
+    n = snprintf(neutral_src, sizeof(neutral_src), "%s/main.py", neutral_root);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(neutral_src));
+
+    ASSERT_EQ(th_mkdir_p(cache), 0);
+    ASSERT_EQ(th_write_file(in_src, "def in_root_fn():\n    return 1\n"), 0);
+    ASSERT_EQ(th_write_file(out_src, "def out_root_fn():\n    return 2\n"), 0);
+    ASSERT_EQ(th_write_file(neutral_src, "def neutral_fn():\n    return 3\n"), 0);
+
+    char canonical_allowed[CBM_SZ_4K];
+    char canonical_decoy[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(allowed_dir, canonical_allowed, sizeof(canonical_allowed)));
+    ASSERT_TRUE(cbm_canonical_path(decoy_dir, canonical_decoy, sizeof(canonical_decoy)));
+
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    const char *saved_supervisor = getenv("CBM_INDEX_SUPERVISOR");
+    char *saved_supervisor_copy = saved_supervisor ? strdup(saved_supervisor) : NULL;
+    const char *saved_allowed = getenv("CBM_ALLOWED_ROOT");
+    char *saved_allowed_copy = saved_allowed ? strdup(saved_allowed) : NULL;
+
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    cbm_setenv("CBM_INDEX_SUPERVISOR", "0", 1);
+    cbm_setenv("CBM_ALLOWED_ROOT", canonical_decoy, 1);
+
+    g_mcp_safe_allowed_root = canonical_allowed;
+    cbm_set_environment_resolver(mcp_safe_allowed_root_resolver);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    char in_args[1024];
+    char out_args[1024];
+    char neutral_args[1024];
+    n = snprintf(in_args, sizeof(in_args), "{\"repo_path\":\"%s\",\"mode\":\"fast\"}", in_root);
+    bool args_ok = n > 0 && (size_t)n < sizeof(in_args);
+    n = snprintf(out_args, sizeof(out_args), "{\"repo_path\":\"%s\",\"mode\":\"fast\"}", out_root);
+    args_ok = args_ok && n > 0 && (size_t)n < sizeof(out_args);
+    n = snprintf(neutral_args, sizeof(neutral_args), "{\"repo_path\":\"%s\",\"mode\":\"fast\"}",
+                 neutral_root);
+    args_ok = args_ok && n > 0 && (size_t)n < sizeof(neutral_args);
+
+    char *in_resp = (srv && args_ok) ? cbm_mcp_handle_tool(srv, "index_repository", in_args) : NULL;
+    char *out_resp =
+        (srv && args_ok) ? cbm_mcp_handle_tool(srv, "index_repository", out_args) : NULL;
+
+    /* Explicit unrestricted session policy (NULL) still overrides CBM_ALLOWED_ROOT. */
+    cbm_mcp_server_t *policy_srv = cbm_mcp_server_new(NULL);
+    bool policy_set = policy_srv && cbm_mcp_server_set_session_context(policy_srv, base, NULL);
+    char *policy_resp = (policy_set && args_ok)
+                            ? cbm_mcp_handle_tool(policy_srv, "index_repository", out_args)
+                            : NULL;
+
+    /* Empty CBM_ALLOWED_ROOT preserves unrestricted semantics for a root
+     * outside both the decoy and the previous allowed root. */
+    g_mcp_safe_allowed_root = "";
+    char *empty_resp =
+        (srv && args_ok) ? cbm_mcp_handle_tool(srv, "index_repository", neutral_args) : NULL;
+
+    cbm_set_environment_resolver(NULL);
+    g_mcp_safe_allowed_root = NULL;
+
+    bool in_accepted = in_resp && strstr(in_resp, "outside the allowed root") == NULL &&
+                       strstr(in_resp, "\"isError\":true") == NULL;
+    bool out_refused = out_resp && strstr(out_resp, "outside the allowed root") != NULL;
+    bool policy_accepted = policy_resp && strstr(policy_resp, "outside the allowed root") == NULL &&
+                           strstr(policy_resp, "\"isError\":true") == NULL;
+    bool empty_accepted = empty_resp && strstr(empty_resp, "outside the allowed root") == NULL &&
+                          strstr(empty_resp, "\"isError\":true") == NULL;
+
+    free(in_resp);
+    free(out_resp);
+    free(policy_resp);
+    free(empty_resp);
+    cbm_mcp_server_free(policy_srv);
+    cbm_mcp_server_free(srv);
+    if (saved_allowed_copy) {
+        cbm_setenv("CBM_ALLOWED_ROOT", saved_allowed_copy, 1);
+    } else {
+        cbm_unsetenv("CBM_ALLOWED_ROOT");
+    }
+    free(saved_allowed_copy);
+    if (saved_supervisor_copy) {
+        cbm_setenv("CBM_INDEX_SUPERVISOR", saved_supervisor_copy, 1);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SUPERVISOR");
+    }
+    free(saved_supervisor_copy);
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    th_rmtree(base);
+
+    ASSERT_TRUE(args_ok);
+    ASSERT_TRUE(in_accepted);
+    ASSERT_TRUE(out_refused);
+    ASSERT_TRUE(policy_set);
+    ASSERT_TRUE(policy_accepted);
+    ASSERT_TRUE(empty_accepted);
+    PASS();
+}
+
+/* #1165: index_status_project_key (index_repository status: true) must also
+ * read CBM_ALLOWED_ROOT via cbm_safe_getenv when no session policy is set. */
+TEST(index_repository_status_reads_allowed_root_via_safe_getenv) {
+    char *tmp = th_mktempdir("cbm_mcp_safe_stat");
+    ASSERT_NOT_NULL(tmp);
+    char base[256];
+    int n = snprintf(base, sizeof(base), "%s", tmp);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(base));
+    cbm_normalize_path_sep(base);
+
+    char allowed_dir[512];
+    char in_root[640];
+    char decoy_dir[512];
+    char out_root[640];
+    n = snprintf(allowed_dir, sizeof(allowed_dir),
+                 "%s/root_caf\xc3\xa9_\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(allowed_dir));
+    n = snprintf(in_root, sizeof(in_root), "%s/in_root", allowed_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(in_root));
+    n = snprintf(decoy_dir, sizeof(decoy_dir), "%s/decoy_other", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(decoy_dir));
+    n = snprintf(out_root, sizeof(out_root), "%s/out_root", decoy_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(out_root));
+
+    ASSERT_EQ(th_mkdir_p(in_root), 0);
+    ASSERT_EQ(th_mkdir_p(out_root), 0);
+
+    char canonical_allowed[CBM_SZ_4K];
+    char canonical_decoy[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(allowed_dir, canonical_allowed, sizeof(canonical_allowed)));
+    ASSERT_TRUE(cbm_canonical_path(decoy_dir, canonical_decoy, sizeof(canonical_decoy)));
+
+    const char *saved_allowed = getenv("CBM_ALLOWED_ROOT");
+    char *saved_allowed_copy = saved_allowed ? strdup(saved_allowed) : NULL;
+    cbm_setenv("CBM_ALLOWED_ROOT", canonical_decoy, 1);
+
+    g_mcp_safe_allowed_root = canonical_allowed;
+    cbm_set_environment_resolver(mcp_safe_allowed_root_resolver);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    int status_calls = 0;
+    if (srv) {
+        cbm_mcp_server_set_index_status_provider(srv, mcp_safe_allowed_root_status_stub,
+                                                 &status_calls);
+    }
+
+    char in_args[1024];
+    char out_args[1024];
+    n = snprintf(in_args, sizeof(in_args), "{\"status\":true,\"repo_path\":\"%s\"}", in_root);
+    bool args_ok = n > 0 && (size_t)n < sizeof(in_args);
+    n = snprintf(out_args, sizeof(out_args), "{\"status\":true,\"repo_path\":\"%s\"}", out_root);
+    args_ok = args_ok && n > 0 && (size_t)n < sizeof(out_args);
+
+    char *in_resp = (srv && args_ok) ? cbm_mcp_handle_tool(srv, "index_repository", in_args) : NULL;
+    int calls_after_in = status_calls;
+    char *out_resp =
+        (srv && args_ok) ? cbm_mcp_handle_tool(srv, "index_repository", out_args) : NULL;
+    int calls_after_out = status_calls;
+
+    cbm_set_environment_resolver(NULL);
+    g_mcp_safe_allowed_root = NULL;
+
+    bool in_ok = in_resp && strstr(in_resp, "running") != NULL &&
+                 strstr(in_resp, "outside the allowed root") == NULL;
+    bool out_refused = out_resp && strstr(out_resp, "outside the allowed root") != NULL;
+
+    free(in_resp);
+    free(out_resp);
+    cbm_mcp_server_free(srv);
+    if (saved_allowed_copy) {
+        cbm_setenv("CBM_ALLOWED_ROOT", saved_allowed_copy, 1);
+    } else {
+        cbm_unsetenv("CBM_ALLOWED_ROOT");
+    }
+    free(saved_allowed_copy);
+    th_rmtree(base);
+
+    ASSERT_TRUE(args_ok);
+    ASSERT_TRUE(in_ok);
+    ASSERT_EQ(calls_after_in, 1);
+    ASSERT_TRUE(out_refused);
+    ASSERT_EQ(calls_after_out, 1);
+    PASS();
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* #1165: standalone maybe_auto_index (no session policy) must also read
+ * CBM_ALLOWED_ROOT via cbm_safe_getenv. */
+TEST(maybe_auto_index_reads_allowed_root_via_safe_getenv) {
+    char *tmp = th_mktempdir("cbm_mcp_safe_auto");
+    ASSERT_NOT_NULL(tmp);
+    char base[256];
+    int n = snprintf(base, sizeof(base), "%s", tmp);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(base));
+    cbm_normalize_path_sep(base);
+
+    char cache[512];
+    char allowed_dir[512];
+    char in_root[640];
+    char decoy_dir[512];
+    char out_root[640];
+    n = snprintf(cache, sizeof(cache), "%s/cache", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(cache));
+    n = snprintf(allowed_dir, sizeof(allowed_dir), "%s/allowed_root", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(allowed_dir));
+    n = snprintf(in_root, sizeof(in_root), "%s/in_root", allowed_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(in_root));
+    n = snprintf(decoy_dir, sizeof(decoy_dir), "%s/decoy_other", base);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(decoy_dir));
+    n = snprintf(out_root, sizeof(out_root), "%s/out_root", decoy_dir);
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(out_root));
+
+    ASSERT_EQ(th_mkdir_p(cache), 0);
+    ASSERT_EQ(th_mkdir_p(in_root), 0);
+    ASSERT_EQ(th_mkdir_p(out_root), 0);
+
+    char canonical_allowed[CBM_SZ_4K];
+    char canonical_decoy[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(allowed_dir, canonical_allowed, sizeof(canonical_allowed)));
+    ASSERT_TRUE(cbm_canonical_path(decoy_dir, canonical_decoy, sizeof(canonical_decoy)));
+
+    char saved_cwd[CBM_SZ_4K];
+    ASSERT_NOT_NULL(cbm_getcwd(saved_cwd, sizeof(saved_cwd)));
+
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    const char *saved_allowed = getenv("CBM_ALLOWED_ROOT");
+    char *saved_allowed_copy = saved_allowed ? strdup(saved_allowed) : NULL;
+
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    cbm_setenv("CBM_ALLOWED_ROOT", canonical_decoy, 1);
+
+    cbm_config_t *cfg = cbm_config_open(cache);
+    int in_calls = -1;
+    int out_calls = -1;
+    if (cfg) {
+        cbm_config_set(cfg, CBM_CONFIG_AUTO_INDEX, "true");
+        cbm_config_set(cfg, CBM_CONFIG_AUTO_INDEX_LIMIT, "-1");
+
+        g_mcp_safe_allowed_root = canonical_allowed;
+        cbm_set_environment_resolver(mcp_safe_allowed_root_resolver);
+
+        if (cbm_chdir(in_root) == 0) {
+            cbm_mcp_server_t *srv_in = cbm_mcp_server_new(NULL);
+            if (srv_in) {
+                in_calls = 0;
+                cbm_mcp_server_set_config(srv_in, cfg);
+                cbm_mcp_server_set_auto_index_count_test_hook(srv_in, issue403_count_started,
+                                                              &in_calls);
+                char *resp = cbm_mcp_server_handle(
+                    srv_in,
+                    "{\"jsonrpc\":\"2.0\",\"id\":1165,\"method\":\"initialize\",\"params\":{}}");
+                free(resp);
+                cbm_mcp_server_free(srv_in);
+            }
+        }
+
+        if (cbm_chdir(out_root) == 0) {
+            cbm_mcp_server_t *srv_out = cbm_mcp_server_new(NULL);
+            if (srv_out) {
+                out_calls = 0;
+                cbm_mcp_server_set_config(srv_out, cfg);
+                cbm_mcp_server_set_auto_index_count_test_hook(srv_out, issue403_count_started,
+                                                              &out_calls);
+                char *resp = cbm_mcp_server_handle(
+                    srv_out,
+                    "{\"jsonrpc\":\"2.0\",\"id\":1166,\"method\":\"initialize\",\"params\":{}}");
+                free(resp);
+                cbm_mcp_server_free(srv_out);
+            }
+        }
+
+        cbm_set_environment_resolver(NULL);
+        g_mcp_safe_allowed_root = NULL;
+        cbm_config_close(cfg);
+    }
+
+    (void)cbm_chdir(saved_cwd);
+    if (saved_allowed_copy) {
+        cbm_setenv("CBM_ALLOWED_ROOT", saved_allowed_copy, 1);
+    } else {
+        cbm_unsetenv("CBM_ALLOWED_ROOT");
+    }
+    free(saved_allowed_copy);
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    th_rmtree(base);
+
+    ASSERT_EQ(in_calls, 1);
+    ASSERT_EQ(out_calls, 0);
+    PASS();
+}
+#endif
+
 TEST(index_repository_relative_path_uses_explicit_session_root) {
     char session_root[512];
     char cache[512];
@@ -30544,6 +31659,11 @@ SUITE(mcp) {
     RUN_TEST(detect_changes_rejects_windows_cmd_metacharacters_in_project_root);
     RUN_TEST(index_repository_refuses_overbroad_roots_by_default);
     RUN_TEST(index_repository_honors_allowed_root);
+    RUN_TEST(index_repository_reads_allowed_root_via_safe_getenv);
+    RUN_TEST(index_repository_status_reads_allowed_root_via_safe_getenv);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    RUN_TEST(maybe_auto_index_reads_allowed_root_via_safe_getenv);
+#endif
     /* JSON-RPC parsing */
     RUN_TEST(jsonrpc_parse_request);
     RUN_TEST(jsonrpc_parse_notification);
@@ -30671,6 +31791,9 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_semantic_only_skips_structural_results_issue1295);
     RUN_TEST(tool_search_graph_grouped_dotless_qn_round_trips);
     RUN_TEST(tool_swift_overload_presentation_issue2061);
+    RUN_TEST(tool_one_node_lookups_prefer_unmarked);
+    RUN_TEST(tool_trace_path_qn_tiers_prefer_unmarked);
+    RUN_TEST(tool_search_graph_lists_marked_nodes);
     RUN_TEST(tool_trace_totals_respect_test_filter);
     RUN_TEST(tool_trace_totals_respect_test_filter_tests_root_subtree_issue1294);
     RUN_TEST(tool_get_architecture_cycles_detects_scc);
@@ -30781,6 +31904,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_path_truncated_evidence_is_conservative);
     RUN_TEST(tool_trace_path_marks_unresolved_call_totals_unknown);
     RUN_TEST(tool_trace_path_outbound_requires_project_symbol);
+    RUN_TEST(tool_trace_unresolved_leaf_counts_a_marked_function);
     RUN_TEST(tool_index_unresolved_nested_functions_are_indexed);
     RUN_TEST(tool_trace_path_evidence_columns_match_header_issue1542);
     RUN_TEST(tool_trace_path_unreadable_confidence_reports_not_recorded);
@@ -30804,6 +31928,8 @@ SUITE(mcp) {
     RUN_TEST(tool_project_arg_resolves_unique_tail_issue1025);
     RUN_TEST(tool_project_arg_resolves_non_ascii_folder_issue1827);
     RUN_TEST(tool_index_repository_reuses_existing_project_for_root_issue2134);
+    RUN_TEST(tool_index_repository_refuses_name_override_collision_issue1578);
+    RUN_TEST(tool_index_repository_refuses_derived_collision_and_lease_race_issue1578);
     RUN_TEST(tool_get_architecture_path_scoping);
     RUN_TEST(tool_query_graph_missing_query);
 

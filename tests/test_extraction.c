@@ -802,6 +802,45 @@ TEST(extract_cfml_embedded_cfscript_defs) {
     PASS();
 }
 
+/* #2388: a tag component with more than 16 <cfscript> blocks contributes the
+ * functions of every block, not only the first 16, in host-file lines. */
+TEST(extract_cfml_cfscript_past_block_cap_issue2388) {
+    enum { BLOCKS = 24 };
+    size_t sz = (size_t)BLOCKS * 96 + 64;
+    char *src = malloc(sz);
+    ASSERT_NOT_NULL(src);
+    int n = snprintf(src, sz, "<cfcomponent>\n");
+    ASSERT(n > 0 && (size_t)n < sz);
+    size_t pos = (size_t)n;
+    for (int i = 0; i < BLOCKS; i++) {
+        n = snprintf(src + pos, sz - pos,
+                     "<cfscript>\nfunction cf%d() { return shared(); }\n</cfscript>\n", i);
+        ASSERT(n > 0 && pos + (size_t)n < sz);
+        pos += (size_t)n;
+    }
+    n = snprintf(src + pos, sz - pos, "</cfcomponent>\n");
+    ASSERT(n > 0 && pos + (size_t)n < sz);
+    CBMFileResult *r = extract(src, CBM_LANG_CFML, "app", "Service.cfc");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), BLOCKS);
+    ASSERT_EQ(count_calls_named(r, "shared"), BLOCKS);
+    for (int i = 0; i < BLOCKS; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "cf%d", i);
+        ASSERT_EQ(count_defs_named(r, "Function", name), 1);
+    }
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        int block = -1;
+        if (sscanf(d->name, "cf%d", &block) == 1) {
+            ASSERT_EQ(d->start_line, 1 + 3 * block + 2);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Helm / Go template: named templates + include calls (#338) --- */
 TEST(extract_helm_templates_issue338) {
     CBMFileResult *r = extract("{{- define \"chart.fullname\" -}}\n"
@@ -3559,6 +3598,44 @@ TEST(bash_function) {
     PASS();
 }
 
+/* A heredoc ends only at a line that IS its delimiter. The bash scanner
+ * compared just the first delimiter-length characters of each line, so a
+ * content line that merely began with the delimiter (`PYPI = ...` inside a
+ * `<<'PY'` heredoc) ended the heredoc there and the rest of the body was
+ * parsed as bash: tests/test_release_plan_contract.sh became parse_unusable,
+ * which refused the test-impact artifact's graph of every main commit. */
+TEST(bash_heredoc_line_starting_with_delimiter_is_content) {
+    CBMFileResult *r = extract("#!/usr/bin/env bash\n"
+                               "python3 - <<'PY'\n"
+                               "import sys\n"
+                               "PYPI = [\"0.12.0\", \"0.12.1\"]\n"
+                               "print(PYPI)\n"
+                               "PY\n"
+                               "\n"
+                               "cat <<-EOF\n"
+                               "\tEOFX is content, not the end\n"
+                               "\tEOF\n"
+                               "\n"
+                               "after_heredoc() {\n"
+                               "  echo ok\n"
+                               "}\n",
+                               CBM_LANG_BASH, "t", "contract.sh");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_FALSE(r->parse_unusable);
+    ASSERT(has_def(r, "Function", "after_heredoc"));
+    cbm_free_result(r);
+
+    /* The delimiter as the file's last line, without a newline, still ends it. */
+    r = extract("cat <<EOF\nEOFish line\nEOF", CBM_LANG_BASH, "t", "tail.sh");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Perl --- */
 TEST(perl_function) {
     CBMFileResult *r = extract("sub greet {\n    my ($name) = @_;\n    return \"Hello "
@@ -5215,6 +5292,44 @@ TEST(nix_interpolated_attr_mints_no_def) {
     ASSERT_FALSE(r->has_error);
     ASSERT(has_def(r, "Function", "fixed"));
     ASSERT(count_defs_with_label(r, "Function") == 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The interpolation scan used a 32-slot stack and stopped pushing once full, so
+ * a quoted segment with more than 32 parts before its `${...}` read as static
+ * and minted a def named after the raw string (#2388). Each `\t` is its own
+ * named escape_sequence node, so 40 of them push the interpolation past the old
+ * cap. A long static segment with no interpolation is the control: it must
+ * still mint, by its exact name, on both the Function and Variable paths. */
+TEST(nix_interpolated_attr_past_32_parts_mints_no_def) {
+    enum { NIX_ESCAPES = 40 };
+    char escapes[NIX_ESCAPES * 2 + 1];
+    for (int i = 0; i < NIX_ESCAPES; i++) {
+        escapes[i * 2] = '\\';
+        escapes[i * 2 + 1] = 't';
+    }
+    escapes[NIX_ESCAPES * 2] = '\0';
+    char src[1024];
+    int n = snprintf(src, sizeof(src),
+                     "{\n  \"%s${dynamic}\" = a: a;\n  \"%sstatic\" = c: c;\n  fixed = b: b;\n"
+                     "  \"%s${dynval}\" = 1;\n  \"%sval\" = 2;\n}\n",
+                     escapes, escapes, escapes, escapes);
+    ASSERT(n > 0 && (size_t)n < sizeof(src));
+    char static_name[NIX_ESCAPES * 2 + sizeof("static")];
+    n = snprintf(static_name, sizeof(static_name), "%sstatic", escapes);
+    ASSERT(n > 0 && (size_t)n < sizeof(static_name));
+    char val_name[NIX_ESCAPES * 2 + sizeof("val")];
+    n = snprintf(val_name, sizeof(val_name), "%sval", escapes);
+    ASSERT(n > 0 && (size_t)n < sizeof(val_name));
+    CBMFileResult *r = extract(src, CBM_LANG_NIX, "t", "w.nix");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "fixed"));
+    ASSERT(has_def(r, "Function", static_name));
+    ASSERT_EQ(count_defs_with_label(r, "Function"), 2);
+    ASSERT(has_def(r, "Variable", val_name));
+    ASSERT_EQ(count_defs_with_label(r, "Variable"), 1);
     cbm_free_result(r);
     PASS();
 }
@@ -8386,6 +8501,205 @@ TEST(html_embedded_structure_issue1807) {
         }
     }
     cbm_free_result(r);
+    PASS();
+}
+
+/* #2388: the <script> search kept its pending nodes in a 1024-slot stack and
+ * stopped pushing once full, so on a page with more siblings than that the
+ * first scripts were never found. Both ends of the page must contribute; the
+ * text/x-template block beside the early script, which would add a Function
+ * if it were parsed, stays out. */
+TEST(html_embedded_scripts_past_wide_page_issue2388) {
+    enum { SIBLINGS = 1500 };
+    size_t sz = (size_t)SIBLINGS * 16 + 1024;
+    char *src = malloc(sz);
+    ASSERT_NOT_NULL(src);
+    int n = snprintf(src, sz,
+                     "<!DOCTYPE html>\n"
+                     "<script type=\"text/x-template\">function tmpl() { late(); }</script>\n"
+                     "<script>\nfunction early() { late(); }\n</script>\n");
+    ASSERT(n > 0 && (size_t)n < sz);
+    size_t pos = (size_t)n;
+    for (int i = 0; i < SIBLINGS; i++) {
+        n = snprintf(src + pos, sz - pos, "<p>%d</p>\n", i);
+        ASSERT(n > 0 && pos + (size_t)n < sz);
+        pos += (size_t)n;
+    }
+    n = snprintf(src + pos, sz - pos, "<script>\nfunction late() { early(); }\n</script>\n");
+    ASSERT(n > 0 && pos + (size_t)n < sz);
+    CBMFileResult *r = extract(src, CBM_LANG_HTML, "t", "index.html");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), 2);
+    ASSERT_EQ(count_defs_named(r, "Function", "early"), 1);
+    ASSERT_EQ(count_defs_named(r, "Function", "late"), 1);
+    ASSERT_EQ(count_defs_named(r, "Function", "tmpl"), 0);
+    ASSERT_EQ(count_calls_named(r, "early"), 1);
+    ASSERT_EQ(count_calls_named(r, "late"), 1);
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->name, "early") == 0) {
+            ASSERT_EQ(d->start_line, 4);
+        } else if (strcmp(d->name, "late") == 0) {
+            ASSERT_EQ(d->start_line, SIBLINGS + 7);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #2388: the caller kept only the first 16 <script> blocks, counted before the
+ * type= filter, so a page with 16 data or template blocks ahead of its
+ * programs lost every program, and a page with more than 16 programs lost the
+ * rest. Every JavaScript block contributes in host-file coordinates; the
+ * templates and the src= block, whose bodies would add Functions and calls if
+ * they were parsed, stay out. */
+TEST(html_embedded_scripts_past_block_cap_issue2388) {
+    enum { TEMPLATES = 20, PROGRAMS = 40 };
+    size_t sz = (size_t)(TEMPLATES + PROGRAMS) * 96 + 256;
+    char *src = malloc(sz);
+    ASSERT_NOT_NULL(src);
+    int n = snprintf(src, sz, "<!DOCTYPE html>\n");
+    ASSERT(n > 0 && (size_t)n < sz);
+    size_t pos = (size_t)n;
+    for (int i = 0; i < TEMPLATES; i++) {
+        n = snprintf(src + pos, sz - pos,
+                     "<script type=\"text/x-template\">function tmpl%d() { shared(); }</script>\n",
+                     i);
+        ASSERT(n > 0 && pos + (size_t)n < sz);
+        pos += (size_t)n;
+    }
+    n = snprintf(src + pos, sz - pos,
+                 "<script src=\"vendor.js\">function vendored() { shared(); }</script>\n");
+    ASSERT(n > 0 && pos + (size_t)n < sz);
+    pos += (size_t)n;
+    for (int i = 0; i < PROGRAMS; i++) {
+        n = snprintf(src + pos, sz - pos, "<script>\nfunction prog%d() { shared(); }\n</script>\n",
+                     i);
+        ASSERT(n > 0 && pos + (size_t)n < sz);
+        pos += (size_t)n;
+    }
+    CBMFileResult *r = extract(src, CBM_LANG_HTML, "t", "index.html");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), PROGRAMS);
+    ASSERT_EQ(count_calls_named(r, "shared"), PROGRAMS);
+    ASSERT_EQ(count_defs_named(r, "Function", "vendored"), 0);
+    for (int i = 0; i < TEMPLATES; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "tmpl%d", i);
+        ASSERT_EQ(count_defs_named(r, "Function", name), 0);
+    }
+    for (int i = 0; i < PROGRAMS; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "prog%d", i);
+        ASSERT_EQ(count_defs_named(r, "Function", name), 1);
+    }
+    /* Line 1 is the doctype, then one line per template and the src= block;
+     * program i opens on the line after its <script>. */
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        int prog = -1;
+        if (sscanf(d->name, "prog%d", &prog) == 1) {
+            ASSERT_EQ(d->start_line, 1 + TEMPLATES + 1 + 3 * prog + 2);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Build `<script data-a0 ... data-aN-1 LAST>BODY</script>\n` in a fresh
+ * heap buffer, so LAST sits past every data- attribute. */
+static char *wide_script_tag(int attrs, const char *last, const char *body) {
+    size_t sz = (size_t)attrs * 16 + strlen(last) + strlen(body) + 64;
+    char *src = malloc(sz);
+    if (!src) {
+        return NULL;
+    }
+    int n = snprintf(src, sz, "<script");
+    size_t pos = (size_t)n;
+    for (int i = 0; i < attrs; i++) {
+        n = snprintf(src + pos, sz - pos, " data-a%d", i);
+        if (n < 0 || pos + (size_t)n >= sz) {
+            free(src);
+            return NULL;
+        }
+        pos += (size_t)n;
+    }
+    n = snprintf(src + pos, sz - pos, "%s%s>%s</script>\n", last[0] ? " " : "", last, body);
+    if (n < 0 || pos + (size_t)n >= sz) {
+        free(src);
+        return NULL;
+    }
+    return src;
+}
+
+/* #2388: the <script> attribute walk kept its pending nodes in a 128-slot
+ * stack and refused the whole block once a start tag had about that many
+ * attributes, so its definitions and calls never reached the graph. 5000
+ * attributes leave no room for any fixed cap. Every attribute is still read:
+ * lang="ts" past them selects TypeScript (the interface only parses there),
+ * and src=, a non-program type= or an unknown lang= past them still keeps the
+ * body out. */
+TEST(embedded_script_wide_start_tag_issue2388) {
+    enum { ATTRS = 5000 };
+    static const struct {
+        CBMLanguage language;
+        const char *path;
+    } plain[] = {{CBM_LANG_HTML, "wide.html"}, {CBM_LANG_SVELTE, "Wide.svelte"}};
+    char *src = NULL;
+    CBMFileResult *r = NULL;
+    for (int i = 0; i < 2; i++) {
+        src = wide_script_tag(ATTRS, "", "function wide() { target(); }");
+        ASSERT_NOT_NULL(src);
+        r = extract(src, plain[i].language, "t", plain[i].path);
+        free(src);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_EQ(count_defs_with_label(r, "Function"), 1);
+        ASSERT_EQ(count_defs_named(r, "Function", "wide"), 1);
+        ASSERT_EQ(count_calls_named(r, "target"), 1);
+        cbm_free_result(r);
+    }
+
+    src = wide_script_tag(ATTRS, "lang=\"ts\"",
+                          "interface Shape { w: number }\n"
+                          "function typed(s: Shape): void { target(); }");
+    ASSERT_NOT_NULL(src);
+    r = extract(src, CBM_LANG_VUE, "t", "Wide.vue");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Interface"), 1);
+    ASSERT_EQ(count_defs_named(r, "Interface", "Shape"), 1);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), 1);
+    ASSERT_EQ(count_defs_named(r, "Function", "typed"), 1);
+    ASSERT_EQ(count_calls_named(r, "target"), 1);
+    cbm_free_result(r);
+
+    static const struct {
+        CBMLanguage language;
+        const char *path;
+        const char *last;
+    } refusing[] = {
+        {CBM_LANG_VUE, "Refused.vue", "src=\"vendor.js\""},
+        {CBM_LANG_VUE, "Refused.vue", "type=\"application/json\""},
+        {CBM_LANG_VUE, "Refused.vue", "lang=\"coffee\""},
+        {CBM_LANG_HTML, "refused.html", "type=\"application/json\""},
+    };
+    for (int i = 0; i < 4; i++) {
+        src = wide_script_tag(ATTRS, refusing[i].last, "function hidden() { forbidden(); }");
+        ASSERT_NOT_NULL(src);
+        r = extract(src, refusing[i].language, "t", refusing[i].path);
+        free(src);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_EQ(count_defs_with_label(r, "Function"), 0);
+        ASSERT_EQ(r->calls.count, 0);
+        cbm_free_result(r);
+    }
     PASS();
 }
 
@@ -19736,6 +20050,7 @@ SUITE(extraction) {
     RUN_TEST(extract_cfml_tag_issue38);
     RUN_TEST(extract_cfml_template_imports);
     RUN_TEST(extract_cfml_embedded_cfscript_defs);
+    RUN_TEST(extract_cfml_cfscript_past_block_cap_issue2388);
     RUN_TEST(extract_helm_templates_issue338);
     RUN_TEST(extract_helm_values_toplevel_issue338);
 
@@ -19826,6 +20141,7 @@ SUITE(extraction) {
     RUN_TEST(body_tokens_type_identifier);
     RUN_TEST(lua_function);
     RUN_TEST(bash_function);
+    RUN_TEST(bash_heredoc_line_starting_with_delimiter_is_content);
     RUN_TEST(perl_function);
     RUN_TEST(r_function);
 
@@ -19891,6 +20207,7 @@ SUITE(extraction) {
     RUN_TEST(nix_dotted_attrpath_qualifies_like_nested);
     RUN_TEST(nix_quoted_attr_name_strips_quotes);
     RUN_TEST(nix_interpolated_attr_mints_no_def);
+    RUN_TEST(nix_interpolated_attr_past_32_parts_mints_no_def);
     RUN_TEST(nix_module_level_bindings_mint_variables);
     RUN_TEST(nix_nested_bindings_are_not_module_level);
     RUN_TEST(nix_lambda_binding_is_function_not_variable);
@@ -20049,6 +20366,9 @@ SUITE(extraction) {
     RUN_TEST(embedded_structure_inert_blocks_issue1807);
     RUN_TEST(svelte_embedded_structure_both_blocks_issue1807);
     RUN_TEST(html_embedded_structure_issue1807);
+    RUN_TEST(html_embedded_scripts_past_wide_page_issue2388);
+    RUN_TEST(html_embedded_scripts_past_block_cap_issue2388);
+    RUN_TEST(embedded_script_wide_start_tag_issue2388);
     RUN_TEST(astro_embedded_structure_issue1807);
     RUN_TEST(html_imports_basic);
 

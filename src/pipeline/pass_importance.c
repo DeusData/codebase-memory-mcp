@@ -292,7 +292,8 @@ void cbm_pipeline_importance_append_prop(cbm_gbuf_node_t *node, double score) {
     if (!neu) {
         return;
     }
-    (void)cbm_gbuf_node_set_properties_json(node, neu);
+    /* Only the importance number is written: the typed-only mark is unchanged. */
+    (void)cbm_gbuf_node_set_properties_json_mark_unchanged(node, neu);
     free(neu);
 }
 
@@ -506,8 +507,12 @@ static const char *const kImportanceRecomputeSQL =
     "                    SUM(CASE WHEN type IN ('CALLS','USAGE') THEN 1 ELSE 0 END) AS refs,"
     "                    SUM(CASE WHEN type = 'TESTS' THEN 1 ELSE 0 END) AS tests"
     "             FROM edges WHERE project = ?1 GROUP BY target_id) d ON d.id = n.id"
+    /* The files a name occurs in, as the graph buffer's name index counts them:
+     * a node only typed rules reach is in no name lookup (cbm.h
+     * CBM_PROP_TYPED_ONLY), here as there. */
     "  LEFT JOIN (SELECT name, COUNT(DISTINCT file_path) AS files"
-    "             FROM nodes WHERE project = ?1 GROUP BY name) f ON f.name = n.name"
+    "             FROM nodes WHERE project = ?1 AND instr(properties, '\"" CBM_PROP_TYPED_ONLY
+    "\":\"" CBM_TYPED_ONLY_TRUE "\"') = 0 GROUP BY name) f ON f.name = n.name"
     "  WHERE n.project = ?1 AND n.label IN ('Function','Method','Class')"
     ")"
     "UPDATE nodes SET properties = COALESCE(cbm_imp_set(properties, agg.score), properties)"
