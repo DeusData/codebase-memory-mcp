@@ -23649,15 +23649,8 @@ typedef struct {
 } mcp_error_reason_t;
 
 static void mcp_copy_bounded_utf8(char *out, size_t size, const char *text) {
-    size_t len = strlen(text);
-    if (len >= size) {
-        len = size - 1;
-        while (len > 0 && utf8_is_cont((unsigned char)text[len])) {
-            len--;
-        }
-    }
-    memcpy(out, text, len);
-    out[len] = '\0';
+    snprintf(out, size, "%s", text);
+    cbm_utf8_trim_partial(out);
 }
 
 static mcp_error_reason_t mcp_error_reason(const char *json, const char *object_key) {

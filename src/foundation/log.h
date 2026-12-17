@@ -92,8 +92,12 @@ void cbm_log_control_record(const char *msg, ...);
 /* Log with integer value (avoids sprintf for common case). */
 void cbm_log_int(CBMLogLevel level, const char *msg, const char *key, int64_t value);
 
-/* Operational event helpers. They deliberately avoid request bodies, headers,
- * arguments, and query strings. */
+/* Operational event helpers. They never log request bodies, headers, full
+ * arguments or query strings. A failed MCP request's record adds its error
+ * code and message; the message can repeat short values the caller sent, so
+ * cbm_mcp_server_handle cuts it to at most 255 bytes on a UTF-8 character
+ * boundary. Every value is JSON-escaped, or has spaces and control bytes
+ * replaced with '_' in text format. */
 void cbm_log_mcp_request(const char *method, const char *tool_name, bool is_error,
                          int64_t duration_us, int64_t handler_duration_us,
                          int64_t response_serialization_us, bool cancelled, bool timed_out,
