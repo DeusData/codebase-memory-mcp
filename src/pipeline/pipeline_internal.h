@@ -1997,10 +1997,8 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      below the named module are no target (pass_pkgmap.c). An index built
  *      before holds the old IMPORTS targets and the calls that followed
  *      them, so it rebuilds once on upgrade.
- *  28: JS/TS local bindings constrain call guesses and JSX imports take
- *      precedence over sibling locals. Rebuild to remove stale CALLS.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 28 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 27 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
