@@ -316,6 +316,164 @@ TEST(cslsp_linq_extension) {
     PASS();
 }
 
+/* ── 14b. Extension method on a constrained type parameter ─────── */
+
+/* `AddX<TB>(this TB b) where TB : BuilderBase` is the .NET builder idiom
+ * (Polly's AddChaosBehavior, ASP.NET's Add* on IServiceCollection
+ * builders): the receiver is a type parameter, so the call binds through
+ * the parameter's constraint, not its name. */
+TEST(cslsp_generic_extension_receiver) {
+    const char *src =
+        "namespace N {\n"
+        "public class BuilderBase { }\n"
+        "public class Builder : BuilderBase { }\n"
+        "public static class Ext {\n"
+        "    public static TB AddX<TB>(this TB b, int n) where TB : BuilderBase { return b; }\n"
+        "    public static Builder AddY(this Builder b) { return b; }\n"
+        "    public static void Go(this object o) { }\n"
+        "}\n"
+        "class Use {\n"
+        "    void M() { var b = new Builder(); b.AddX(1); b.AddY(); }\n"
+        "    void Other() { var b = new Builder(); b.Go(); }\n"
+        "}\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int extensions = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].is_extension) {
+            extensions++;
+        }
+    }
+    ASSERT_EQ(extensions, 3); /* AddX, AddY, Go */
+    ASSERT(require_resolved(r, "Use.M", "Ext.AddY") >= 0);
+    ASSERT(require_resolved(r, "Use.M", "Ext.AddX") >= 0);
+    /* An extension on `object` is not drawn to a call the resolver could not
+     * bind: an instance method of that name may exist where it cannot see. */
+    ASSERT(find_resolved(r, "Use.Other", "Ext.Go") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* ── 14c. An extension binds only a receiver it admits ────────── */
+
+/* A type-parameter receiver is its `where` bound; an unconstrained `this T`
+ * applies to every receiver, like `object`, so it is never drawn to a call;
+ * an extension on a type the project does not define fits a receiver whose
+ * own type or declared base has that name, and no other. */
+TEST(cslsp_extension_receiver_admits) {
+    const char *src =
+        "namespace N {\n"
+        "public class BuilderBase { }\n"
+        "public class Builder : BuilderBase { }\n"
+        "public class Other { }\n"
+        "public class Ctx : ExternalContext { }\n"
+        "public class Repo : IExternalStore { }\n"
+        "public static class Ext {\n"
+        "    public static TB AddX<TB>(this TB b) where TB : BuilderBase { return b; }\n"
+        "    public static TB AddY<TB>(this TB b) where TB : BuilderBase { return b; }\n"
+        "    public static T Tap<T>(this T x) { return x; }\n"
+        "    public static void Save(this IExternalStore s) { }\n"
+        "}\n"
+        "class Use {\n"
+        "    void Bound() { var b = new Builder(); b.AddX(); }\n"
+        "    void Chain() { var b = new Builder(); b.AddX().AddY(); }\n"
+        "    void NotBound() { var o = new Other(); o.AddX(); }\n"
+        "    void Open() { var o = new Other(); o.Tap(); }\n"
+        "    void ByName() { var r = new Repo(); r.Save(); }\n"
+        "    void Unrelated() { var c = new Ctx(); c.Save(); }\n"
+        "}\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Use.Bound", "Ext.AddX") >= 0);
+    /* The fluent result has its receiver's type, so the chain goes on. */
+    ASSERT(require_resolved(r, "Use.Chain", "Ext.AddY") >= 0);
+    ASSERT(find_resolved(r, "Use.NotBound", "Ext.AddX") < 0);
+    ASSERT(find_resolved(r, "Use.Open", "Ext.Tap") < 0);
+    ASSERT(require_resolved(r, "Use.ByName", "Ext.Save") >= 0);
+    /* `Ctx : ExternalContext` says nothing of IExternalStore. */
+    ASSERT(find_resolved(r, "Use.Unrelated", "Ext.Save") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* ── 14d. Several extensions fit: the arguments choose ──────────── */
+
+/* Two classes each define `Raise` on the same receiver: the argument a
+ * project type fills tells them apart. When nothing does, the call is a
+ * lead, not a resolution. */
+TEST(cslsp_extension_overload_by_arguments) {
+    const char *src =
+        "namespace N {\n"
+        "public enum Outcome { Fault, Good }\n"
+        "public class Thing { }\n"
+        "public class Policy { }\n"
+        "public static class Plain {\n"
+        "    public static void Raise(this Policy p, params Outcome[] xs) { }\n"
+        "    public static void Do(this Policy p, Thing t) { }\n"
+        "}\n"
+        "public static class Contextual {\n"
+        "    public static void Raise(this Policy p, IDictionary<string, object> c, params Outcome[] xs) { }\n"
+        "    public static void Do(this Policy p, Policy q) { }\n"
+        "}\n"
+        "class Use {\n"
+        "    void One(Policy p) { Outcome o = Outcome.Fault; p.Raise(o); }\n"
+        "    void Typed(Policy p) { p.Do(new Thing()); }\n"
+        "    void Unknown(Policy p, object x) { p.Do(Make()); }\n"
+        "    static dynamic Make() { return null; }\n"
+        "}\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int one = require_resolved(r, "Use.One", "Plain.Raise");
+    ASSERT(one >= 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[one].strategy, "cs_extension_method");
+    ASSERT(find_resolved(r, "Use.One", "Contextual.Raise") < 0);
+    int typed = require_resolved(r, "Use.Typed", "Plain.Do");
+    ASSERT(typed >= 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[typed].strategy, "cs_extension_method");
+    /* Both classes fit an argument of no known type: a lead at most. */
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        if (rc->caller_qn && strstr(rc->caller_qn, "Use.Unknown") && rc->callee_qn &&
+            strstr(rc->callee_qn, ".Do")) {
+            ASSERT_STR_EQ(rc->strategy, "cs_extension_unresolved");
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A method's type parameter read from its signature text is an unqualified
+ * name ("T"): a project value passed for it fits, while a framework
+ * parameter type keeps its check. */
+TEST(cslsp_extension_type_param_argument) {
+    const char *src =
+        "using System.Collections.Generic;\n"
+        "namespace N {\n"
+        "public class Item { }\n"
+        "public class Box<T> { }\n"
+        "public static class Plain {\n"
+        "    public static T Raise<T>(this Box<T> b, params T[] xs) { return default; }\n"
+        "}\n"
+        "public static class Contextual {\n"
+        "    public static T Raise<T>(this Box<T> b, IDictionary<string, object> c, params T[] xs) { return default; }\n"
+        "}\n"
+        "class Use {\n"
+        "    void Go(Box<Item> b) { b.Raise(new Item(), new Item()); }\n"
+        "}\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int go = require_resolved(r, "Use.Go", "Plain.Raise");
+    ASSERT(go >= 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[go].strategy, "cs_extension_method");
+    ASSERT(find_resolved(r, "Use.Go", "Contextual.Raise") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── 15. Property access typing ────────────────────────────────── */
 
 TEST(cslsp_property_chain) {
@@ -1438,6 +1596,10 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_generic_list_foreach);
     RUN_TEST(cslsp_list_add_resolved);
     RUN_TEST(cslsp_linq_extension);
+    RUN_TEST(cslsp_generic_extension_receiver);
+    RUN_TEST(cslsp_extension_receiver_admits);
+    RUN_TEST(cslsp_extension_overload_by_arguments);
+    RUN_TEST(cslsp_extension_type_param_argument);
     RUN_TEST(cslsp_property_chain);
     RUN_TEST(cslsp_auto_property_field);
     RUN_TEST(cslsp_async_await);
