@@ -26,6 +26,7 @@ enum { REG_MAX_CANDIDATES = 256 };
 #define DEFAULT_CONFIDENCE 0.5
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/lsp_resolve.h"
 #include "cbm.h"               /* cbm_label_is_relation — the resolve-time relation veto */
 #include "discover/discover.h" /* cbm_language_is_build_config */
 #include "foundation/compat.h" /* CBM_TLS */
@@ -5783,12 +5784,108 @@ static const char *aligned_member_qn(const cbm_registry_t *r, const char *fqn, s
     return match;
 }
 
+static const char *rust_strip_rel_keywords(const char *ref, bool *had_kw) {
+    if (had_kw) {
+        *had_kw = false;
+    }
+    const char *p = ref;
+    while (p) {
+        if (strncmp(p, "crate::", 7) == 0) {
+            p += 7;
+        } else if (strncmp(p, "self::", 6) == 0) {
+            p += 6;
+        } else if (strncmp(p, "super::", 7) == 0) {
+            p += 7;
+        } else {
+            break;
+        }
+        if (had_kw) {
+            *had_kw = true;
+        }
+    }
+    return p;
+}
+
+static bool rust_seg_eq(const char *a, size_t alen, const char *b, size_t blen) {
+    if (alen == 0 || alen != blen) {
+        return false;
+    }
+    for (size_t i = 0; i < alen; i++) {
+        char ca = a[i] == '-' ? '_' : a[i];
+        char cb = b[i] == '-' ? '_' : b[i];
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Every `::`-separated qualifier before the leaf of `qualified_ref` must match
+ * an ancestry segment of `candidate_qn` in order (treating `-` and `_` alike so
+ * crate names match directory/package names). Prevents an external crate path
+ * such as `axum_extra::handler::ping` from falling back to a bare-name match on
+ * a project `ping`. */
+static bool rust_qualifiers_match_qn(const char *qualified_ref, const char *candidate_qn) {
+    if (!qualified_ref || !candidate_qn) {
+        return false;
+    }
+    const char *qn_last = strrchr(candidate_qn, '.');
+    if (!qn_last || qn_last == candidate_qn) {
+        return false;
+    }
+    const char *anc = candidate_qn;
+    const char *seg = qualified_ref;
+    for (;;) {
+        const char *next_colons = strstr(seg, "::");
+        if (!next_colons) {
+            return true;
+        }
+        size_t slen = (size_t)(next_colons - seg);
+        bool matched = false;
+        while (anc < qn_last) {
+            const char *dot = strchr(anc, '.');
+            if (!dot || dot > qn_last) {
+                dot = qn_last;
+            }
+            size_t alen = (size_t)(dot - anc);
+            anc = dot < qn_last ? dot + SKIP_ONE : qn_last;
+            if (rust_seg_eq(seg, slen, dot - alen, alen)) {
+                matched = true;
+                break;
+            }
+        }
+        if (!matched) {
+            return false;
+        }
+        seg = next_colons + PAIR_LEN;
+    }
+}
+
 cbm_resolution_t cbm_registry_resolve_handler(const cbm_registry_t *r, const char *handler_ref,
                                               const char *module_qn, const char **import_map_keys,
                                               const char **import_map_vals, int import_map_count,
                                               const cbm_gbuf_t *gbuf, CBMLanguage lang) {
-    const char *sep = handler_ref ? strstr(handler_ref, "::") : NULL;
-    if (!r || !sep) {
+    if (!r || !handler_ref || !handler_ref[0]) {
+        return empty_result();
+    }
+    if (lang == CBM_LANG_RUST && strstr(handler_ref, "::") != NULL) {
+        const char *trimmed = rust_strip_rel_keywords(handler_ref, NULL);
+        cbm_resolution_t res = cbm_registry_resolve_lang(r, trimmed, module_qn, import_map_keys,
+                                                         import_map_vals, import_map_count, lang);
+        if (!res.qualified_name || !res.qualified_name[0]) {
+            return empty_result();
+        }
+        if (strstr(trimmed, "::") != NULL && res.strategy &&
+            strcmp(res.strategy, "import_map") != 0 &&
+            strcmp(res.strategy, "import_map_suffix") != 0 &&
+            strcmp(res.strategy, "same_module") != 0 &&
+            !rust_qualifiers_match_qn(trimmed, res.qualified_name)) {
+            return empty_result();
+        }
+        return res;
+    }
+    const char *sep = lang == CBM_LANG_PHP ? strstr(handler_ref, "::") : NULL;
+    if (!sep) {
         return cbm_registry_resolve_lang(r, handler_ref, module_qn, import_map_keys,
                                          import_map_vals, import_map_count, lang);
     }
@@ -5821,6 +5918,546 @@ cbm_resolution_t cbm_registry_resolve_handler(const cbm_registry_t *r, const cha
                                   REG_RESOLVED};
     }
     return empty_result();
+}
+
+static bool route_key_in_import_map(const char *name, size_t len, const char **keys, int count) {
+    if (!name || len == 0 || !keys || count <= 0) {
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        if (keys[i] && strlen(keys[i]) == len && strncmp(keys[i], name, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool go_version_suffix_seg(const char *s, size_t len) {
+    if (len < PAIR_LEN || s[0] != 'v' || s[1] < '2' || s[1] > '9') {
+        return false;
+    }
+    for (size_t i = PAIR_LEN; i < len; i++) {
+        if (s[i] < '0' || s[i] > '9') {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool go_is_external_import_pkg(const char *name, size_t len, const CBMFileResult *fr,
+                                      const char **import_keys, int import_count) {
+    if (!name || len == 0 || !fr || route_key_in_import_map(name, len, import_keys, import_count)) {
+        return false;
+    }
+    for (int i = 0; i < fr->imports.count; i++) {
+        const CBMImport *imp = &fr->imports.items[i];
+        if (imp->local_name && strcmp(imp->local_name, ".") != 0 &&
+            strcmp(imp->local_name, "_") != 0 && strlen(imp->local_name) == len &&
+            strncmp(imp->local_name, name, len) == 0) {
+            return true;
+        }
+        if (imp->module_path) {
+            const char *last = strrchr(imp->module_path, '/');
+            if (last && go_version_suffix_seg(last + SKIP_ONE, strlen(last + SKIP_ONE))) {
+                const char *prev = last;
+                while (prev > imp->module_path && prev[-SKIP_ONE] != '/') {
+                    prev--;
+                }
+                if ((size_t)(last - prev) == len && strncmp(prev, name, len) == 0) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+static bool rust_is_project_crate(const char *name, size_t len, const char *project_name) {
+    if (!name || len == 0 || len >= CBM_SZ_256) {
+        return false;
+    }
+    if (project_name && rust_seg_eq(name, len, project_name, strlen(project_name))) {
+        return true;
+    }
+    CBMHashTable *pkgmap = cbm_pipeline_get_pkgmap();
+    if (!pkgmap) {
+        return false;
+    }
+    char buf[CBM_SZ_256];
+    memcpy(buf, name, len);
+    buf[len] = '\0';
+    if (cbm_ht_get(pkgmap, buf) != NULL) {
+        return true;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] == '_') {
+            buf[i] = '-';
+        }
+    }
+    return cbm_ht_get(pkgmap, buf) != NULL;
+}
+
+static bool rust_qn_under_child_module(const char *qn, const char *module_qn,
+                                       const char *enclosing_qn, const char *head, size_t hlen) {
+    if (!qn || !module_qn || !head || hlen == 0) {
+        return false;
+    }
+    static const char *const root_tails[] = {".main", ".lib", ".mod"};
+    size_t base_len = strlen(module_qn);
+    for (size_t i = 0; i < sizeof(root_tails) / sizeof(root_tails[0]); i++) {
+        size_t tlen = strlen(root_tails[i]);
+        if (base_len > tlen && strcmp(module_qn + base_len - tlen, root_tails[i]) == 0) {
+            base_len -= tlen;
+            break;
+        }
+    }
+    const char *prefixes[2] = {module_qn, enclosing_qn};
+    size_t lens[2] = {strlen(module_qn), enclosing_qn ? strlen(enclosing_qn) : 0};
+    /* Check `<base_qn>.<head>.` first (file child module of main.rs/lib.rs/mod.rs). */
+    if (strncmp(qn, module_qn, base_len) == 0 && qn[base_len] == '.' &&
+        rust_seg_eq(qn + base_len + SKIP_ONE, hlen, head, hlen) &&
+        qn[base_len + SKIP_ONE + hlen] == '.') {
+        return true;
+    }
+    /* Check `<module_qn>.<head>.` and inline module prefixes up to `enclosing_qn`. */
+    for (int p = 0; p < 2; p++) {
+        if (!prefixes[p] || lens[p] == 0) {
+            continue;
+        }
+        size_t plen = lens[p];
+        while (plen >= base_len) {
+            if (strncmp(qn, prefixes[p], plen) == 0 && qn[plen] == '.' &&
+                rust_seg_eq(qn + plen + SKIP_ONE, hlen, head, hlen) &&
+                qn[plen + SKIP_ONE + hlen] == '.') {
+                return true;
+            }
+            if (plen == base_len) {
+                break;
+            }
+            while (plen > base_len && prefixes[p][plen - SKIP_ONE] != '.') {
+                plen--;
+            }
+            if (plen > base_len && prefixes[p][plen - SKIP_ONE] == '.') {
+                plen--;
+            }
+        }
+    }
+    return false;
+}
+
+static bool rust_prepare_route_handler_ref(const char *handler_ref, const char *project_name,
+                                           const CBMFileResult *fr, const char **import_keys,
+                                           int import_count, const char **out_ref,
+                                           bool *out_need_child_check, const char **out_head,
+                                           size_t *out_hlen) {
+    *out_ref = handler_ref;
+    *out_need_child_check = false;
+    *out_head = NULL;
+    *out_hlen = 0;
+    bool global = strncmp(handler_ref, "::", PAIR_LEN) == 0;
+    const char *p = global ? handler_ref + PAIR_LEN : handler_ref;
+    bool had_kw = false;
+    if (!global) {
+        const char *after_kw = rust_strip_rel_keywords(p, &had_kw);
+        if (had_kw) {
+            *out_ref = after_kw;
+            return true;
+        }
+    }
+    const char *colons = strstr(p, "::");
+    if (!colons) {
+        *out_ref = p;
+        return !global;
+    }
+    size_t rlen = (size_t)(colons - p);
+    if (rlen == 0) {
+        return false;
+    }
+    if (rust_is_project_crate(p, rlen, project_name)) {
+        *out_ref = colons + PAIR_LEN;
+        return true;
+    }
+    if (global) {
+        return false; /* `::ext_crate::...` not matching any project crate */
+    }
+    if (route_key_in_import_map(p, rlen, import_keys, import_count)) {
+        *out_ref = p;
+        return true;
+    }
+    if (fr) {
+        for (int i = 0; i < fr->imports.count; i++) {
+            const CBMImport *imp = &fr->imports.items[i];
+            if (imp->local_name && strlen(imp->local_name) == rlen &&
+                strncmp(imp->local_name, p, rlen) == 0) {
+                return false; /* explicitly imported external root */
+            }
+        }
+    }
+    *out_ref = p;
+    *out_need_child_check = true;
+    *out_head = p;
+    *out_hlen = rlen;
+    return true;
+}
+
+static bool go_same_pkg_dir(const char *path_a, const char *path_b) {
+    if (!path_a || !path_b) {
+        return false;
+    }
+    const char *sa = strrchr(path_a, '/');
+    const char *sb = strrchr(path_b, '/');
+    size_t la = sa ? (size_t)(sa - path_a) : 0;
+    size_t lb = sb ? (size_t)(sb - path_b) : 0;
+    return la == lb && (la == 0 || strncmp(path_a, path_b, la) == 0);
+}
+
+static const cbm_gbuf_node_t *go_unique_pkg_callable(const cbm_registry_t *r,
+                                                     const cbm_gbuf_t *gbuf, const char *name,
+                                                     const char *rel_path, const char *want_label) {
+    if (!r || !gbuf || !name || !name[0] || !rel_path || !want_label) {
+        return NULL;
+    }
+    const qn_array_t *arr = cbm_ht_get(r->by_name, name);
+    const cbm_gbuf_node_t *found = NULL;
+    for (int i = 0; arr && i < arr->count; i++) {
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gbuf, arr->items[i]);
+        if (!node || !node->label || strcmp(node->label, want_label) != 0 ||
+            !go_same_pkg_dir(node->file_path, rel_path)) {
+            continue;
+        }
+        if (found && found->id != node->id) {
+            return NULL;
+        }
+        found = node;
+    }
+    return found;
+}
+
+static bool go_props_has_param_name(const cbm_gbuf_node_t *node, const char *ident) {
+    if (!node || !node->properties_json || !ident || !ident[0]) {
+        return false;
+    }
+    yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+    if (!doc) {
+        return false;
+    }
+    bool hit = false;
+    yyjson_val *arr = yyjson_obj_get(yyjson_doc_get_root(doc), "param_names");
+    if (yyjson_is_arr(arr)) {
+        size_t idx = 0;
+        size_t max = 0;
+        yyjson_val *val = NULL;
+        yyjson_arr_foreach(arr, idx, max, val) {
+            const char *s = yyjson_get_str(val);
+            if (s && strcmp(s, ident) == 0) {
+                hit = true;
+                break;
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    return hit;
+}
+
+static bool go_node_takes_handler_param(const cbm_gbuf_node_t *node) {
+    if (!node || !node->properties_json) {
+        return false;
+    }
+    yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+    if (!doc) {
+        return false;
+    }
+    bool wrapper = false;
+    yyjson_val *arr = yyjson_obj_get(yyjson_doc_get_root(doc), "param_types");
+    if (yyjson_is_arr(arr) && yyjson_arr_size(arr) == SKIP_ONE) {
+        const char *pt = yyjson_get_str(yyjson_arr_get_first(arr));
+        if (pt && (strstr(pt, "Handler") != NULL || strncmp(pt, "func(", 5) == 0)) {
+            wrapper = true;
+        }
+    }
+    yyjson_doc_free(doc);
+    return wrapper;
+}
+
+static bool go_is_ident_or_selector(const char *s, size_t len) {
+    if (!s || len == 0 || (s[0] >= '0' && s[0] <= '9') || s[0] == '.' || s[len - SKIP_ONE] == '.') {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
+        bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                  c == '_' || c == '.';
+        if (!ok || (c == '.' && i > 0 && s[i - SKIP_ONE] == '.')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static const cbm_gbuf_node_t *go_resolve_call_outer(
+    const cbm_registry_t *r, const cbm_gbuf_t *gbuf, const char *project_name, const char *rel_path,
+    const cbm_gbuf_node_t *source_node, const CBMCall *route_call, const char *callee_ref,
+    const CBMFileResult *fr, const char **import_keys, const char **import_vals, int import_count) {
+    const char *dot = strchr(callee_ref, '.');
+    if (dot && go_is_external_import_pkg(callee_ref, (size_t)(dot - callee_ref), fr, import_keys,
+                                         import_count)) {
+        return NULL;
+    }
+    if (fr && route_call) {
+        for (int i = 0; i < fr->calls.count; i++) {
+            const CBMCall *ic = &fr->calls.items[i];
+            if (ic == route_call || ic->site_start_byte < route_call->site_start_byte ||
+                ic->site_end_byte > route_call->site_end_byte || !ic->callee_name ||
+                strcmp(ic->callee_name, callee_ref) != 0) {
+                continue;
+            }
+            const CBMResolvedCall *lsp =
+                cbm_pipeline_find_lsp_resolution(&fr->resolved_calls, ic, false);
+            if (lsp && lsp->callee_qn) {
+                const cbm_gbuf_node_t *n =
+                    cbm_pipeline_lsp_target_node(gbuf, project_name, lsp->callee_qn, false);
+                if (n) {
+                    return n;
+                }
+            }
+        }
+    }
+    if (dot) {
+        if (strchr(dot + SKIP_ONE, '.') != NULL) {
+            return NULL;
+        }
+        char pkg[CBM_SZ_256];
+        size_t plen = (size_t)(dot - callee_ref);
+        if (plen == 0 || plen >= sizeof(pkg)) {
+            return NULL;
+        }
+        memcpy(pkg, callee_ref, plen);
+        pkg[plen] = '\0';
+        cbm_resolution_t res =
+            resolve_import_map(r, pkg, dot + SKIP_ONE, import_keys, import_vals, import_count);
+        if (res.qualified_name && res.qualified_name[0]) {
+            const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gbuf, res.qualified_name);
+            if (n && n->label && strcmp(n->label, "Function") == 0) {
+                return n;
+            }
+        }
+        return NULL;
+    }
+    if (go_props_has_param_name(source_node, callee_ref)) {
+        return NULL;
+    }
+    return go_unique_pkg_callable(r, gbuf, callee_ref, rel_path, "Function");
+}
+
+static const cbm_gbuf_node_t *go_resolve_wrapped_ref(
+    const cbm_registry_t *r, const cbm_gbuf_t *gbuf, const char *rel_path,
+    const cbm_gbuf_node_t *source_node, const char *outer_callee, const cbm_gbuf_node_t *outer_node,
+    const char *inner, const CBMFileResult *fr, const char **import_keys, const char **import_vals,
+    int import_count, bool *out_abstain) {
+    const char *first_dot = strchr(inner, '.');
+    if (!first_dot) {
+        if (go_props_has_param_name(source_node, inner)) {
+            return NULL;
+        }
+        return go_unique_pkg_callable(r, gbuf, inner, rel_path, "Function");
+    }
+    size_t root_len = (size_t)(first_dot - inner);
+    if (go_is_external_import_pkg(inner, root_len, fr, import_keys, import_count)) {
+        *out_abstain = true;
+        return NULL;
+    }
+    const char *last_dot = strrchr(inner, '.');
+    const char *member = last_dot + SKIP_ONE;
+    if (first_dot == last_dot &&
+        route_key_in_import_map(inner, root_len, import_keys, import_count)) {
+        char pkg[CBM_SZ_256];
+        if (root_len < sizeof(pkg)) {
+            memcpy(pkg, inner, root_len);
+            pkg[root_len] = '\0';
+            cbm_resolution_t res =
+                resolve_import_map(r, pkg, member, import_keys, import_vals, import_count);
+            const cbm_gbuf_node_t *n =
+                res.qualified_name ? cbm_gbuf_find_by_qn(gbuf, res.qualified_name) : NULL;
+            if (n && n->label && strcmp(n->label, "Function") == 0) {
+                return n;
+            }
+        }
+        return NULL;
+    }
+    size_t recv_len = (size_t)(last_dot - inner);
+    if (outer_node && outer_node->qualified_name && outer_callee &&
+        strncmp(outer_callee, inner, recv_len) == 0 && outer_callee[recv_len] == '.') {
+        const char *oqn_dot = strrchr(outer_node->qualified_name, '.');
+        if (oqn_dot) {
+            char sibling_qn[CBM_SZ_1K];
+            int n = snprintf(sibling_qn, sizeof(sibling_qn), "%.*s.%s",
+                             (int)(oqn_dot - outer_node->qualified_name),
+                             outer_node->qualified_name, member);
+            if (n > 0 && (size_t)n < sizeof(sibling_qn)) {
+                const cbm_gbuf_node_t *sib = cbm_gbuf_find_by_qn(gbuf, sibling_qn);
+                if (sib && sib->label && strcmp(sib->label, "Method") == 0) {
+                    return sib;
+                }
+            }
+        }
+    }
+    return go_unique_pkg_callable(r, gbuf, member, rel_path, "Method");
+}
+
+static const cbm_gbuf_node_t *go_resolve_call_handler(
+    const cbm_registry_t *r, const cbm_gbuf_t *gbuf, const char *project_name, const char *rel_path,
+    const cbm_gbuf_node_t *source_node, const CBMCall *call, const char *handler_ref,
+    const CBMFileResult *fr, const char **import_keys, const char **import_vals, int import_count) {
+    const cbm_gbuf_node_t *outer_node =
+        go_resolve_call_outer(r, gbuf, project_name, rel_path, source_node, call, handler_ref, fr,
+                              import_keys, import_vals, import_count);
+
+    /* Inspect the call's argument text (`api.ready(api.searchLabelNames)`,
+     * `withAuth(h)`): peel up to 4 nested 1-arg calls to check for a wrapped
+     * handler reference or an external inner call. */
+    const char *expr = call->args[SKIP_ONE].expr;
+    const char *cur = expr;
+    size_t cur_len = strlen(expr);
+    char cur_callee[CBM_SZ_256];
+    snprintf(cur_callee, sizeof(cur_callee), "%s", handler_ref);
+    enum { GO_MAX_WRAP_DEPTH = 4 };
+    for (int depth = 0; depth < GO_MAX_WRAP_DEPTH; depth++) {
+        while (cur_len > 0 && ascii_is_space(cur[0])) {
+            cur++;
+            cur_len--;
+        }
+        while (cur_len > 0 && ascii_is_space(cur[cur_len - SKIP_ONE])) {
+            cur_len--;
+        }
+        const char *lp = memchr(cur, '(', cur_len);
+        if (!lp || cur[cur_len - SKIP_ONE] != ')') {
+            break;
+        }
+        size_t fn_len = (size_t)(lp - cur);
+        while (fn_len > 0 && ascii_is_space(cur[fn_len - SKIP_ONE])) {
+            fn_len--;
+        }
+        if (!go_is_ident_or_selector(cur, fn_len) || fn_len >= sizeof(cur_callee)) {
+            break;
+        }
+        memcpy(cur_callee, cur, fn_len);
+        cur_callee[fn_len] = '\0';
+        const char *fn_dot = strchr(cur_callee, '.');
+        if (fn_dot && go_is_external_import_pkg(cur_callee, (size_t)(fn_dot - cur_callee), fr,
+                                                import_keys, import_count)) {
+            return NULL;
+        }
+        const char *inner = lp + SKIP_ONE;
+        size_t inner_len = (size_t)((cur + cur_len - SKIP_ONE) - inner);
+        while (inner_len > 0 && ascii_is_space(inner[0])) {
+            inner++;
+            inner_len--;
+        }
+        while (inner_len > 0 && ascii_is_space(inner[inner_len - SKIP_ONE])) {
+            inner_len--;
+        }
+        if (inner_len == 0) {
+            break; /* 0-arg call such as `makeHandler()` */
+        }
+        /* Reject multi-arg calls at top level of `inner`. */
+        int pdepth = 0;
+        bool has_top_comma = false;
+        for (size_t i = 0; i < inner_len; i++) {
+            char ch = inner[i];
+            if (ch == '(' || ch == '[' || ch == '{') {
+                pdepth++;
+            } else if ((ch == ')' || ch == ']' || ch == '}') && pdepth > 0) {
+                pdepth--;
+            } else if (ch == ',' && pdepth == 0) {
+                has_top_comma = true;
+                break;
+            }
+        }
+        if (has_top_comma) {
+            break;
+        }
+        if (go_is_ident_or_selector(inner, inner_len) && inner_len < CBM_SZ_256) {
+            char inner_buf[CBM_SZ_256];
+            memcpy(inner_buf, inner, inner_len);
+            inner_buf[inner_len] = '\0';
+            bool abstain = false;
+            const cbm_gbuf_node_t *inner_outer =
+                depth == 0
+                    ? outer_node
+                    : go_resolve_call_outer(r, gbuf, project_name, rel_path, source_node, call,
+                                            cur_callee, fr, import_keys, import_vals, import_count);
+            const cbm_gbuf_node_t *wrapped = go_resolve_wrapped_ref(
+                r, gbuf, rel_path, source_node, cur_callee, inner_outer, inner_buf, fr, import_keys,
+                import_vals, import_count, &abstain);
+            if (abstain) {
+                return NULL;
+            }
+            if (wrapped) {
+                return wrapped;
+            }
+            break;
+        }
+        cur = inner;
+        cur_len = inner_len;
+    }
+
+    if (outer_node && go_node_takes_handler_param(outer_node)) {
+        return NULL;
+    }
+    return outer_node;
+}
+
+const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
+    const cbm_registry_t *r, const cbm_gbuf_t *gbuf, const char *project_name,
+    const cbm_gbuf_node_t *source_node, const CBMCall *call, const char *handler_ref,
+    const char *module_qn, const CBMFileResult *file_result, const char **import_map_keys,
+    const char **import_map_vals, int import_map_count, CBMLanguage lang) {
+    if (!r || !gbuf || !handler_ref || !handler_ref[0]) {
+        return NULL;
+    }
+    bool rust_need_child_check = false;
+    const char *rust_head = NULL;
+    size_t rust_hlen = 0;
+    if (lang == CBM_LANG_RUST && strstr(handler_ref, "::") != NULL) {
+        if (!rust_prepare_route_handler_ref(handler_ref, project_name, file_result, import_map_keys,
+                                            import_map_count, &handler_ref, &rust_need_child_check,
+                                            &rust_head, &rust_hlen)) {
+            return NULL;
+        }
+    }
+    if (lang == CBM_LANG_GO) {
+        const char *dot = strchr(handler_ref, '.');
+        if (dot && go_is_external_import_pkg(handler_ref, (size_t)(dot - handler_ref), file_result,
+                                             import_map_keys, import_map_count)) {
+            return NULL;
+        }
+        bool is_go_call = call && call->arg_count == PAIR_LEN && call->args &&
+                          call->args[SKIP_ONE].expr &&
+                          strchr(call->args[SKIP_ONE].expr, '(') != NULL;
+        if (is_go_call) {
+            const char *rel_path = source_node ? source_node->file_path : NULL;
+            return go_resolve_call_handler(r, gbuf, project_name, rel_path, source_node, call,
+                                           handler_ref, file_result, import_map_keys,
+                                           import_map_vals, import_map_count);
+        }
+    }
+    cbm_resolution_t hres = {0};
+    if (lang == CBM_LANG_PYTHON && call) {
+        hres = cbm_registry_resolve_lexical(r, handler_ref, call->enclosing_func_qn, module_qn);
+    }
+    if (!hres.qualified_name) {
+        hres = cbm_registry_resolve_handler(r, handler_ref, module_qn, import_map_keys,
+                                            import_map_vals, import_map_count, gbuf, lang);
+    }
+    if (!hres.qualified_name || !hres.qualified_name[0]) {
+        return NULL;
+    }
+    if (rust_need_child_check &&
+        !rust_qn_under_child_module(hres.qualified_name, module_qn,
+                                    call ? call->enclosing_func_qn : NULL, rust_head, rust_hlen)) {
+        return NULL;
+    }
+    return cbm_gbuf_find_by_qn(gbuf, hres.qualified_name);
 }
 
 cbm_resolution_t cbm_registry_resolve_lineage(const cbm_registry_t *r, const char *callee_name,
