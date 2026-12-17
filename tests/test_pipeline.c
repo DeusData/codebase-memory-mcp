@@ -8714,8 +8714,8 @@ TEST(pipeline_script_module_identity) {
         "IMPORTS src/short.tsx:File -> src/Card/Meta.ts:Module meta\n";
     static const int fillers[] = {0, 60};
     for (int run = 0; run < 2; run++) {
-        char tmp[] = "/tmp/cbm_script_stem_XXXXXX";
-        ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+        char *tmp = th_mktempdir("cbm_script_stem");
+        ASSERT_NOT_NULL(tmp);
         write_temp_file(
             tmp, "tsconfig.json",
             "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@/*\":[\"src/*\"]}}}\n");
@@ -8761,8 +8761,8 @@ TEST(pipeline_script_module_identity) {
 /* Deleting the script frees the plain QN for the surviving style. The
  * reverse deletion must keep the script's Module and its import. */
 TEST(incremental_script_module_survivors) {
-    char tmp[] = "/tmp/cbm_script_del_XXXXXX";
-    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char *tmp = th_mktempdir("cbm_script_del");
+    ASSERT_NOT_NULL(tmp);
     closure_probe_repo(tmp);
     write_temp_file(tmp, "src/Card.tsx", "export const Card = () => null;\n");
     write_temp_file(tmp, "src/Card.scss", ".card { color: red; }\n");
