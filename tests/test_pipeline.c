@@ -41950,6 +41950,88 @@ TEST(pipeline_go_factory_handler_handles_edge_parallel_issue2883) {
     return go_factory_handler_pipeline_case_issue2883(true);
 }
 
+/* A wrapped Go handler (`api.ready(api.searchLabelNames)`) binds the sibling
+ * method whose qualified name is composed from the outer method's owner and
+ * the member name. That composed name is a name guess, so a method only typed
+ * rules reach (CBM_PROP_TYPED_ONLY, set here through the test seam
+ * cbm_extract_test_mark_typed_only) does not answer it, while an unmarked
+ * sibling of the same shape binds. Sequential and parallel. */
+static const char *const GO_WRAPPED_TYPED_ONLY_MARK[] = {"API.searchLabelNames", NULL};
+
+static int go_wrapped_handler_typed_only_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_wrapped_typed_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/srv\n\ngo 1.22\n");
+    write_temp_file(tmp, "ingress/api.go",
+                    "package ingress\n"
+                    "import (\n"
+                    "    \"net/http\"\n"
+                    "    \"github.com/gin-gonic/gin\"\n"
+                    ")\n"
+                    "type API struct{}\n"
+                    "func (a *API) ready(f http.HandlerFunc) http.HandlerFunc { return f }\n"
+                    "func (a *API) searchLabelNames(w http.ResponseWriter, r *http.Request) {}\n"
+                    "func (a *API) listTargets(w http.ResponseWriter, r *http.Request) {}\n"
+                    "func register(g *gin.RouterGroup, api *API) {\n"
+                    "    g.Get(\"/search/label_names\", api.ready(api.searchLabelNames))\n"
+                    "    g.Get(\"/targets\", api.ready(api.listTargets))\n"
+                    "}\n");
+    for (int i = 0; parallel && i < 52; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "2" : "1", 1);
+    cbm_pipeline_worker_count_test_reset();
+    cbm_extract_test_mark_typed_only(GO_WRAPPED_TYPED_ONLY_MARK);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/go.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_extract_test_mark_typed_only(NULL);
+    int workers = cbm_pipeline_worker_count_test_last();
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+
+    int marked = -1;
+    int unmarked = -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    if (s) {
+        const char *project = cbm_pipeline_project_name(p);
+        marked = named_edge_count(s, project, "HANDLES", "searchLabelNames", "/search/label_names");
+        unmarked = named_edge_count(s, project, "HANDLES", "listTargets", "/targets");
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(rc, 0);
+    if (parallel) {
+        /* The parallel resolver runs only past one worker and the 50-file
+         * floor; a run that stays sequential proves nothing about it. */
+        ASSERT_GT(workers, 1);
+    }
+    ASSERT_EQ(marked, 0);
+    ASSERT_EQ(unmarked, 1);
+    PASS();
+}
+
+TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound) {
+    return go_wrapped_handler_typed_only_case(false);
+}
+
+TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel) {
+    return go_wrapped_handler_typed_only_case(true);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
@@ -42203,6 +42285,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883);
     RUN_TEST(pipeline_go_factory_handler_handles_edge_issue2883);
     RUN_TEST(pipeline_go_factory_handler_handles_edge_parallel_issue2883);
+    RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound);
+    RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel);
 }
 
 /* The pipeline suite runs as two suites so each fits the parallel runner's
