@@ -8666,6 +8666,140 @@ static void stem_unlink(const char *tmp, const char *rel) {
     (void)cbm_unlink(path);
 }
 
+/* #3416: the two same-stem cases must agree across indexing routes.
+ * Include the endpoint labels: attributing a call to File instead of the
+ * child's Module would look correct in a file-pair projection. */
+static char *stem_script_edges(const char *path) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    char *rows = NULL;
+    size_t len = 0;
+    graph_listing_append(
+        db,
+        "SELECT e.type||' '||s.file_path||':'||s.label||' -> '||t.file_path||':'||t.label||"
+        "CASE WHEN e.type='IMPORTS' THEN ' '||json_extract(e.properties,'$.local_name') "
+        "WHEN t.label='Module' THEN ' '||t.qualified_name "
+        "WHEN t.label='Function' THEN ' '||t.name ELSE '' END FROM edges e "
+        "JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 "
+        "AND (e.type IN ('CALLS','IMPORTS') OR (e.type='DEFINES' AND s.file_path IN "
+        "('box.cjs','box/check.cjs','src/Card.tsx','src/Card.scss','src/Card/Meta.ts'))) "
+        "ORDER BY 1",
+        "stem", &rows, &len);
+    sqlite3_close(db);
+    return rows;
+}
+
+TEST(pipeline_script_module_identity) {
+    static const char want[] =
+        "CALLS app.cjs:Module -> box/check.cjs:Function work\n"
+        "CALLS box/check.cjs:Module -> sink.cjs:Function logVisit\n"
+        "DEFINES box.cjs:File -> box.cjs:Function check\n"
+        "DEFINES box.cjs:File -> box.cjs:Module stem.box\n"
+        "DEFINES box/check.cjs:File -> box/check.cjs:Function work\n"
+        "DEFINES box/check.cjs:File -> box/check.cjs:Module stem.box.check#module:cjs\n"
+        "DEFINES src/Card.scss:File -> src/Card.scss:Module stem.src.Card#module:scss\n"
+        "DEFINES src/Card.tsx:File -> src/Card.tsx:Function Card\n"
+        "DEFINES src/Card.tsx:File -> src/Card.tsx:Module stem.src.Card\n"
+        "DEFINES src/Card.tsx:File -> src/Card.tsx:Module stem.src.Card.Meta\n"
+        "DEFINES src/Card/Meta.ts:File -> src/Card/Meta.ts:Module stem.src.Card.Meta#module:ts\n"
+        "IMPORTS app.cjs:File -> box/check.cjs:Module child\n"
+        "IMPORTS box/check.cjs:File -> sink.cjs:Module sink\n"
+        "IMPORTS src/page.tsx:File -> src/Card.tsx:Module Card\n"
+        "IMPORTS src/paint.ts:File -> src/Card.scss:Module scss\n"
+        "IMPORTS src/relative.tsx:File -> src/Card.tsx:Module Card\n"
+        "IMPORTS src/short.tsx:File -> src/Card.tsx:Module Card\n"
+        "IMPORTS src/short.tsx:File -> src/Card/Meta.ts:Module meta\n";
+    static const int fillers[] = {0, 60};
+    for (int run = 0; run < 2; run++) {
+        char tmp[] = "/tmp/cbm_script_stem_XXXXXX";
+        ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+        write_temp_file(
+            tmp, "tsconfig.json",
+            "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@/*\":[\"src/*\"]}}}\n");
+        write_temp_file(tmp, "src/Card.tsx",
+                        "export const Card = () => null;\nexport namespace Meta {}\n");
+        write_temp_file(tmp, "src/Card/Meta.ts", "export {};\n");
+        write_temp_file(tmp, "src/Card.scss", ".card { color: red; }\n");
+        write_temp_file(tmp, "src/page.tsx", "import { Card } from '@/Card.tsx';\n");
+        write_temp_file(tmp, "src/relative.tsx", "import { Card } from './Card.tsx';\n");
+        write_temp_file(tmp, "src/short.tsx",
+                        "import { Card } from './Card';\nimport * as meta from './Card/Meta';\n");
+        write_temp_file(tmp, "src/paint.ts", "import '@/Card.scss';\n");
+        write_temp_file(tmp, "app.cjs",
+                        "const child = require('./box/check.cjs'); child.work();\n");
+        write_temp_file(tmp, "box.cjs", "module.exports = { check: () => 1 };\n");
+        write_temp_file(tmp, "box/check.cjs",
+                        "const sink = require('../sink.cjs'); sink.logVisit();\n"
+                        "function work() { return 42; } module.exports = { work };\n");
+        write_temp_file(tmp, "sink.cjs",
+                        "function logVisit() { return 1; } module.exports = { logVisit };\n");
+        write_temp_file(tmp, "decoy.cjs", "function work() {}\nfunction logVisit() {}\n");
+        for (int i = 0; i < fillers[run]; i++) {
+            char name[64];
+            snprintf(name, sizeof(name), "fill/mod%d.js", i);
+            write_temp_file(tmp, name, "export const x = 0;\n");
+        }
+        char db[512];
+        snprintf(db, sizeof(db), "%s/stem.db", tmp);
+        int rc = stem_index(tmp, db);
+        char *rows = stem_script_edges(db);
+        th_rmtree(tmp);
+        bool match = rows && strcmp(rows, want) == 0;
+        if (!match) {
+            printf("  fillers=%d: got:\n%s", fillers[run], rows ? rows : "(no rows)");
+        }
+        free(rows);
+        ASSERT_EQ(rc, 0);
+        ASSERT_TRUE(match);
+    }
+    PASS();
+}
+
+/* Deleting the script frees the plain QN for the surviving style. The
+ * reverse deletion must keep the script's Module and its import. */
+TEST(incremental_script_module_survivors) {
+    char tmp[] = "/tmp/cbm_script_del_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    closure_probe_repo(tmp);
+    write_temp_file(tmp, "src/Card.tsx", "export const Card = () => null;\n");
+    write_temp_file(tmp, "src/Card.scss", ".card { color: red; }\n");
+    write_temp_file(tmp, "src/App.ts", "export const App = 1;\n");
+    write_temp_file(tmp, "src/App.css", ".app { color: blue; }\n");
+    write_temp_file(tmp, "src/use.ts", "import './Card.scss'; import { App } from './App';\n");
+    char db[512], clean[512];
+    snprintf(db, sizeof(db), "%s/stem.db", tmp);
+    snprintf(clean, sizeof(clean), "%s/fresh.db", tmp);
+    int initial = stem_index(tmp, db);
+    int marked = k8s_inc_count(db, "SELECT COUNT(*) FROM nodes WHERE label='Module' AND "
+                                   "qualified_name='stem.src.Card#module:scss'");
+    stem_unlink(tmp, "src/Card.tsx");
+    int removed_script = stem_index(tmp, db);
+    int plain = k8s_inc_count(db, "SELECT COUNT(*) FROM nodes WHERE label='Module' AND "
+                                  "qualified_name='stem.src.Card' AND file_path='src/Card.scss'");
+    stem_unlink(tmp, "src/App.css");
+    int removed_style = stem_index(tmp, db);
+    int fresh = stem_index(tmp, clean);
+    char *actual = stem_script_edges(db);
+    char *expected = stem_script_edges(clean);
+    bool same = actual && expected && strcmp(actual, expected) == 0 &&
+                strstr(actual, "src/use.ts:File -> src/App.ts:Module App") &&
+                strstr(actual, "src/use.ts:File -> src/Card.scss:Module scss");
+    free(actual);
+    free(expected);
+    th_rmtree(tmp);
+    ASSERT_EQ(initial, 0);
+    ASSERT_EQ(marked, 1);
+    ASSERT_EQ(removed_script, 0);
+    ASSERT_EQ(plain, 1);
+    ASSERT_EQ(removed_style, 0);
+    ASSERT_EQ(fresh, 0);
+    ASSERT_TRUE(same);
+    PASS();
+}
+
 /* Every collision shape of cbm_stem_marks_t, plus `fillers` plain scripts. */
 static void stem_repo(const char *tmp, int fillers) {
     write_temp_file(tmp, "genproto.sh", "#!/bin/sh\ngen_all() {\n  echo all\n}\n");
@@ -41999,6 +42133,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_spill_resolves_namespace_imports_like_memory);
     RUN_TEST(pipeline_structure_nodes);
     RUN_TEST(pipeline_stem_folder_collision_keeps_both_nodes);
+    RUN_TEST(pipeline_script_module_identity);
     RUN_TEST(pipeline_kustomize_entry_beside_same_stem_file);
     RUN_TEST(pipeline_d_dep_info_leaves_no_nodes);
     RUN_TEST(pipeline_committed_counts_match_persisted);
@@ -42674,6 +42809,7 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_closure_repair_added_name_declines_to_full);
     RUN_TEST(pipeline_closure_repair_new_file_declines_to_full);
     RUN_TEST(incremental_stem_mark_deletion_rebuilds);
+    RUN_TEST(incremental_script_module_survivors);
     RUN_TEST(incremental_env_join_repair_keeps_unchanged_pairs);
     RUN_TEST(pipeline_closure_repair_budget_declines_to_full);
     RUN_TEST(pipeline_incremental_tsconfig_alias_change_matches_fresh_full);

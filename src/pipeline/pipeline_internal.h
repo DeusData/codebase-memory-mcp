@@ -349,6 +349,15 @@ void cbm_pxc_test_import_probe_fail_after(int successful_allocations);
 void cbm_pipeline_emit_def_route(cbm_gbuf_t *gb, int64_t func_id, const CBMDefinition *def,
                                  const char *rel);
 
+/* Marks the QN of a JS/TS-collision Module that yielded: `qn#module:<ext>`. */
+#define CBM_MODULE_MARK "#module:"
+
+/* TypeScript namespaces are Modules too. Only the file's own Module is
+ * named by its path (cbm_extract_definitions), and only it yields its QN. */
+static inline bool cbm_is_file_module(const char *label, const char *name, const char *path) {
+    return label && strcmp(label, "Module") == 0 && path && name && strcmp(name, path) == 0;
+}
+
 /* A file and the directory beside it share a stem (`pkg/foo.sh` beside
  * `pkg/foo/`): the file's Module QN equals the directory's Folder QN, and the
  * graph buffer keeps only the Folder. One side yields:
@@ -356,12 +365,18 @@ void cbm_pipeline_emit_def_route(cbm_gbuf_t *gb, int64_t func_id, const CBMDefin
  * - but a Java/Go package directory keeps its plain QN -- it IS their module,
  *   and their imports resolve to it -- so there the file's Module yields,
  *   spelled `proj.pkg.foo#sh` (cbm_stem_marks_module_qn).
+ * Two JS/TS collisions on the Module's QN yield the same way, spelled with
+ * CBM_MODULE_MARK, `proj.src.Card#module:scss`, `proj.box.check#module:cjs`:
+ * - a stylesheet beside a script of its stem (`Card.scss`, `Card.tsx`);
+ * - a script whose QN is a symbol QN of its parent script (`box/check.cjs`
+ *   beside `box.cjs`, which may define `check`).
  * Symbol QNs never change. Built from the discovered files once per run,
  * read-only while extraction workers consult it. */
 typedef struct {
-    CBMArena arena;               /* owns the QN keys of both tables */
-    CBMHashTable *module_qns;     /* Module QNs of files outside Java/Go */
-    CBMHashTable *dir_module_qns; /* Module QNs of Java/Go files: their package dirs */
+    CBMArena arena;                  /* owns the QN keys of the tables */
+    CBMHashTable *module_qns;        /* Module QNs of files outside Java/Go */
+    CBMHashTable *dir_module_qns;    /* Module QNs of Java/Go files: their package dirs */
+    CBMHashTable *script_module_qns; /* Module QNs of JS/TS files */
 } cbm_stem_marks_t;
 
 void cbm_stem_marks_init(cbm_stem_marks_t *m, const char *project, const cbm_file_info_t *files,
@@ -371,11 +386,20 @@ void cbm_stem_marks_free(cbm_stem_marks_t *m);
  * when it does not fit. */
 const char *cbm_stem_marks_folder_qn(const cbm_stem_marks_t *m, const char *project,
                                      const char *rel_dir, char *buf, size_t buf_size);
-/* The QN a file's Module definition takes: `qn#ext` when it must yield,
- * written into buf; qn itself otherwise (and when m is NULL). */
+/* Shared by the full build and the deletion planner (#3416). */
+bool cbm_stem_is_script(CBMLanguage lang);
+bool cbm_stem_script_parent(const CBMHashTable *scripts, const char *qn, char *scratch, size_t cap);
+bool cbm_stem_yields_to_script(const CBMHashTable *scripts, const char *qn, CBMLanguage lang,
+                               char *scratch, size_t cap);
+/* The QN a file's Module definition takes: `qn#ext` (CBM_MODULE_MARK `qn#module:ext`
+ * for the JS/TS collisions) when it must yield, written into buf; qn itself otherwise (and when m
+ * is NULL). */
 const char *cbm_stem_marks_module_qn(const cbm_stem_marks_t *m, const char *qn,
                                      const char *rel_path, CBMLanguage lang, char *buf,
                                      size_t buf_size);
+const char *cbm_stem_marks_caller_qn(const cbm_stem_marks_t *m, const char *enclosing_qn,
+                                     const char *module_qn, const char *rel_path, CBMLanguage lang,
+                                     char *buf, size_t buf_size);
 
 /* True when a graph node is a structural directory container (Folder/Project)
  * rather than a code node. In a directory-based-module language (Java/Go, see

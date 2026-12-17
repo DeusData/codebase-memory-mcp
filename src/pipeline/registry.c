@@ -2373,7 +2373,28 @@ int cbm_registry_size(const cbm_registry_t *r) {
 
 /* ── Resolution ──────────────────────────────────────────────────── */
 
-/* Callback context for import_map_suffix scan */
+/* A marked script Module still scopes its members by its plain QN.
+ * Keep the direct binding above the member lookup intact: a bare call
+ * must not resolve to a parent function with that unmarked name. */
+static const char *import_member_scope(const char *val, char *buf, size_t cap) {
+    const char *mark = strrchr(val, '#');
+    const size_t mark_len = sizeof(CBM_MODULE_MARK) - SKIP_ONE;
+    if (!mark || mark == val || strncmp(mark, CBM_MODULE_MARK, mark_len) != 0) {
+        return val;
+    }
+    char ext[CBM_SZ_32];
+    if (snprintf(ext, sizeof(ext), ".%s", mark + mark_len) >= (int)sizeof(ext)) {
+        return val;
+    }
+    size_t len = (size_t)(mark - val);
+    if (!cbm_stem_is_script(cbm_language_for_extension(ext)) || len >= cap) {
+        return val;
+    }
+    memcpy(buf, val, len);
+    buf[len] = '\0';
+    return buf;
+}
+
 /* Strategy 1: Import map lookup (exact → suffix fallback) */
 static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *prefix,
                                            const char *suffix, const char **keys, const char **vals,
@@ -2430,7 +2451,9 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
         }
     }
     char candidate[CBM_SZ_512];
+    char scope[CBM_SZ_512];
     const char *stored_key = NULL;
+    resolved = import_member_scope(resolved, scope, sizeof(scope));
     /* Scala: an import binds the class, but `Owner.m()` on the class's name is
      * a call into its companion object, Owner#object -- tried first, because
      * the term `Owner` is the object even where the class has a same-named

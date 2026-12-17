@@ -2678,11 +2678,25 @@ static es_specifier_t es_specifier_kind(const cbm_pipeline_ctx_t *ctx, const cha
     return ES_SPECIFIER_OTHER;
 }
 
+/* Look up a file Module by path, including names like .vitepress whose
+ * spelling differs from their QN segment. */
+static const cbm_gbuf_node_t *es_module_at(const cbm_pipeline_ctx_t *ctx, const char *file) {
+    const cbm_gbuf_node_t **hits = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_by_name(ctx->gbuf, file, &hits, &count) != 0 || !hits) {
+        return NULL;
+    }
+    for (int h = 0; h < count; h++) {
+        const cbm_gbuf_node_t *n = hits[h];
+        if (n && cbm_is_file_module(n->label, n->name, n->file_path)) {
+            return n;
+        }
+    }
+    return NULL;
+}
+
 /* The Module a module loader finds for `path`: path plus a script
- * extension, then path/index plus one. Looked up by the Module node's name,
- * which is its file path, so a directory whose QN segment is not its name
- * (`.vitepress` keeps its dot in the path, not in the Module QN) resolves
- * too. */
+ * extension, then path/index plus one. */
 static const cbm_gbuf_node_t *es_module_for_path(const cbm_pipeline_ctx_t *ctx, const char *path) {
     static const char suffixes[] = ".ts|.tsx|.mts|.cts|.js|.jsx|.mjs|.cjs|/index.ts|/index.tsx|/"
                                    "index.js|/index.jsx|/index.mjs";
@@ -2695,32 +2709,44 @@ static const cbm_gbuf_node_t *es_module_for_path(const cbm_pipeline_ctx_t *ctx, 
         if (w <= 0 || (size_t)w >= sizeof(candidate)) {
             continue;
         }
-        const cbm_gbuf_node_t **hits = NULL;
-        int count = 0;
-        if (cbm_gbuf_find_by_name(ctx->gbuf, candidate, &hits, &count) != 0 || !hits) {
-            continue;
-        }
-        for (int h = 0; h < count; h++) {
-            const cbm_gbuf_node_t *n = hits[h];
-            if (n && n->label && strcmp(n->label, "Module") == 0 && n->file_path &&
-                strcmp(n->file_path, candidate) == 0) {
-                return n;
-            }
+        const cbm_gbuf_node_t *module = es_module_at(ctx, candidate);
+        if (module) {
+            return module;
         }
     }
     return NULL;
 }
 
-/* The node of the one file an ES tree-path specifier names at `path`, once
- * Strategy 1 found none: for an explicit relative path, the module of the
- * file at exactly that path (`./App.vue`, whose Module QN drops the
- * extension Strategy 1 keeps) or that file's File node (Strategy 1c); then,
- * for any tree path, the module a loader finds for it by extension or index
- * file. Nothing else. */
+/* A file's plain QN can name its sibling script or a symbol in its
+ * parent. Prefer the marked Module at the resolved path (#3416). */
 static const cbm_gbuf_node_t *resolve_es_tree_file(const cbm_pipeline_ctx_t *ctx,
                                                    const char *source_rel,
                                                    const char *source_file_qn, const CBMImport *imp,
-                                                   const char *path) {
+                                                   char *path, const cbm_gbuf_node_t *target) {
+    if (path[0] && ctx->stem_marks) {
+        const cbm_gbuf_node_t *exact = es_module_at(ctx, path);
+        char *slash = strrchr(path, '/');
+        char *frag = strchr(slash ? slash + SKIP_ONE : path, '#');
+        if (!exact && frag) {
+            *frag = '\0'; /* alias_module_qn also discards a fragment */
+            exact = es_module_at(ctx, path);
+            *frag = '#';
+        }
+        if (exact && strstr(exact->qualified_name, CBM_MODULE_MARK)) {
+            return exact;
+        }
+        /* Extensionless and alias paths can still name the child script.
+         * An absent file must not bind to a parent function or namespace. */
+        char parent[CBM_SZ_4K];
+        if (target && !cbm_is_file_module(target->label, target->name, target->file_path) &&
+            cbm_stem_script_parent(ctx->stem_marks->script_module_qns, target->qualified_name,
+                                   parent, sizeof(parent))) {
+            return es_module_for_path(ctx, path);
+        }
+    }
+    if (target) {
+        return prefer_import_member(ctx, imp, target, false);
+    }
     if (!path[0]) {
         return NULL;
     }
@@ -3631,6 +3657,36 @@ static const cbm_gbuf_node_t *rust_use_resolve(const cbm_pipeline_ctx_t *ctx,
     return NULL;
 }
 
+/* A decided path may have no target; do not guess one. */
+static bool module_path_decides(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                const char *source_file_qn, const CBMImport *imp,
+                                CBMLanguage src_lang, bool php_only, const cbm_gbuf_node_t **out) {
+    /* Strategy 1: a Go/Java package can resolve directly to a Folder.
+     * Only Strategy 4 retries truncated paths and needs a label filter (#767). */
+    char *target_qn = cbm_pipeline_resolve_module(ctx, source_rel, imp->module_path);
+    const cbm_gbuf_node_t *target = target_qn ? cbm_gbuf_find_by_qn(ctx->gbuf, target_qn) : NULL;
+    free(target_qn);
+    /* Never guess names for unbound ES tree or external paths (#1934). */
+    if (!php_only && es_module_importer(src_lang)) {
+        char path[CBM_PATH_ALIAS_RESULT_MAX];
+        es_specifier_t kind =
+            es_specifier_kind(ctx, source_rel, imp->module_path, path, sizeof(path));
+        if (kind == ES_SPECIFIER_TREE_PATH) {
+            *out = resolve_es_tree_file(ctx, source_rel, source_file_qn, imp, path, target);
+            return true;
+        }
+        if (!target && kind == ES_SPECIFIER_EXTERNAL) {
+            *out = NULL;
+            return true;
+        }
+    }
+    if (target && (!php_only || node_in_php_file(target))) {
+        *out = prefer_import_member(ctx, imp, target, php_only);
+        return true;
+    }
+    return false;
+}
+
 /* Language-generic strategies retain their ordering. PHP name imports with
  * no namespace information (and global uses) restrict candidates before any
  * winner is selected, so a non-PHP collision cannot hide a later PHP hit.
@@ -3653,9 +3709,11 @@ static const cbm_gbuf_node_t *resolve_import_strategies(
     if (cbm_include_path_decides(ctx, source_rel, src_lang, imp, &by_path)) {
         return by_path;
     }
-    const cbm_gbuf_node_t *t =
-        resolve_import_after_path(ctx, source_rel, source_file_qn, imp, namespace_map, src_lang,
-                                  php_only, language, scala_index);
+    const cbm_gbuf_node_t *t = NULL;
+    if (!module_path_decides(ctx, source_rel, source_file_qn, imp, src_lang, php_only, &t)) {
+        t = resolve_import_after_path(ctx, source_rel, source_file_qn, imp, namespace_map, src_lang,
+                                      php_only, language, scala_index);
+    }
     return cbm_include_path_accepts(ctx, source_rel, src_lang, imp, t) ? t : NULL;
 }
 
@@ -3663,20 +3721,6 @@ static const cbm_gbuf_node_t *resolve_import_after_path(
     const cbm_pipeline_ctx_t *ctx, const char *source_rel, const char *source_file_qn,
     const CBMImport *imp, CBMHashTable *namespace_map, CBMLanguage src_lang, bool php_only,
     CBMLanguage language, const cbm_scala_index_t *scala_index) {
-    /* Strategy 1: module-path resolution → existing node (Python/TS/Go).
-     * No label filter here: directory-module languages (Go/Java packages)
-     * legitimately resolve straight to a Folder node -- that's the intended,
-     * correct import target, not a collision. The Folder-collision problem
-     * (#767) only shows up downstream, in Strategy 4's retry-with-truncated-
-     * path loop, which re-enters resolve_module with a DIFFERENT, shortened
-     * string that the original import never named. */
-    char *target_qn = cbm_pipeline_resolve_module(ctx, source_rel, imp->module_path);
-    const cbm_gbuf_node_t *target = target_qn ? cbm_gbuf_find_by_qn(ctx->gbuf, target_qn) : NULL;
-    free(target_qn);
-    if (target && (!php_only || node_in_php_file(target))) {
-        return prefer_import_member(ctx, imp, target, php_only);
-    }
-
     /* Rust: a `use` path names an item of one crate, never a same-named
      * definition of another crate (see rust_use_scope). */
     if (src_lang == CBM_LANG_RUST && !php_only) {
@@ -3687,24 +3731,6 @@ static const cbm_gbuf_node_t *resolve_import_after_path(
         case RUST_USE_SCOPED:
             return rust_use_resolve(ctx, source_rel, source_file_qn, &ru);
         case RUST_USE_UNSCOPED:
-            break;
-        }
-    }
-
-    /* ECMAScript: a specifier that names one file of the tree, or a module
-     * outside it, has one right target, which Strategy 1 has just missed. The
-     * name-guess fallbacks below would bind it to an unrelated definition
-     * (`./App.vue` absent -> a test's App, `ws` -> the ws.ts beside the
-     * importer, `node:assert/strict` -> a spec's assert), so such an import
-     * stays unbound, as a Go import does (#1934). */
-    if (!php_only && es_module_importer(src_lang)) {
-        char path[CBM_PATH_ALIAS_RESULT_MAX];
-        switch (es_specifier_kind(ctx, source_rel, imp->module_path, path, sizeof(path))) {
-        case ES_SPECIFIER_EXTERNAL:
-            return NULL;
-        case ES_SPECIFIER_TREE_PATH:
-            return resolve_es_tree_file(ctx, source_rel, source_file_qn, imp, path);
-        case ES_SPECIFIER_OTHER:
             break;
         }
     }

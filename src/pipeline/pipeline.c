@@ -1971,12 +1971,39 @@ static bool stem_module_is_dir(CBMLanguage lang) {
     return lang == CBM_LANG_JAVA || lang == CBM_LANG_GO;
 }
 
+/* The stem a script could take from this file. A style yields its own
+ * stem; a child script yields a name that might be a parent symbol. */
+bool cbm_stem_is_script(CBMLanguage lang) {
+    return lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
+}
+
+bool cbm_stem_script_parent(const CBMHashTable *scripts, const char *qn, char *scratch,
+                            size_t cap) {
+    const char *dot = strrchr(qn, '.');
+    size_t len = dot ? (size_t)(dot - qn) : 0;
+    if (len == 0 || len >= cap) {
+        return false;
+    }
+    memcpy(scratch, qn, len);
+    scratch[len] = '\0';
+    return cbm_ht_has(scripts, scratch);
+}
+
+bool cbm_stem_yields_to_script(const CBMHashTable *scripts, const char *qn, CBMLanguage lang,
+                               char *scratch, size_t cap) {
+    if (lang == CBM_LANG_CSS || lang == CBM_LANG_SCSS) {
+        return cbm_ht_has(scripts, qn);
+    }
+    return cbm_stem_is_script(lang) && cbm_stem_script_parent(scripts, qn, scratch, cap);
+}
+
 /* Each file's Module QN, computed as extraction computes it. */
 void cbm_stem_marks_init(cbm_stem_marks_t *m, const char *project, const cbm_file_info_t *files,
                          int file_count) {
     cbm_arena_init(&m->arena);
     m->module_qns = cbm_ht_create(CBM_SZ_256);
     m->dir_module_qns = cbm_ht_create(CBM_SZ_64);
+    m->script_module_qns = cbm_ht_create(CBM_SZ_64);
     for (int i = 0; i < file_count; i++) {
         if (!files[i].rel_path) {
             continue;
@@ -1986,6 +2013,9 @@ void cbm_stem_marks_init(cbm_stem_marks_t *m, const char *project, const cbm_fil
         if (qn) {
             cbm_ht_set(stem_module_is_dir(files[i].language) ? m->dir_module_qns : m->module_qns,
                        qn, qn);
+            if (cbm_stem_is_script(files[i].language)) {
+                cbm_ht_set(m->script_module_qns, qn, qn);
+            }
         }
     }
 }
@@ -1993,6 +2023,7 @@ void cbm_stem_marks_init(cbm_stem_marks_t *m, const char *project, const cbm_fil
 void cbm_stem_marks_free(cbm_stem_marks_t *m) {
     cbm_ht_free(m->module_qns);
     cbm_ht_free(m->dir_module_qns);
+    cbm_ht_free(m->script_module_qns);
     cbm_arena_destroy(&m->arena);
 }
 
@@ -2008,11 +2039,30 @@ static const char *stem_mark_suffix(const char *rel_path) {
 const char *cbm_stem_marks_module_qn(const cbm_stem_marks_t *m, const char *qn,
                                      const char *rel_path, CBMLanguage lang, char *buf,
                                      size_t buf_size) {
-    if (!m || !qn || !rel_path || stem_module_is_dir(lang) || !cbm_ht_get(m->dir_module_qns, qn)) {
+    if (!m || !qn || !rel_path || stem_module_is_dir(lang)) {
         return qn;
     }
-    int n = snprintf(buf, buf_size, "%s#%s", qn, stem_mark_suffix(rel_path));
+    /* buf doubles as the scratch of the script test: it is rewritten below. */
+    bool dir = cbm_ht_get(m->dir_module_qns, qn) != NULL;
+    if (!dir && !cbm_stem_yields_to_script(m->script_module_qns, qn, lang, buf, buf_size)) {
+        return qn;
+    }
+    int n = snprintf(buf, buf_size, "%s%s%s", qn, dir ? "#" : CBM_MODULE_MARK,
+                     stem_mark_suffix(rel_path));
     return n > 0 && (size_t)n < buf_size ? buf : qn;
+}
+
+/* #3416: a top-level script call carries the unmarked module scope. Use the
+ * same graph name as DEFINES for its source, not a parent's same-named
+ * function. The callee still resolves in the original scope. */
+const char *cbm_stem_marks_caller_qn(const cbm_stem_marks_t *m, const char *enclosing_qn,
+                                     const char *module_qn, const char *rel_path, CBMLanguage lang,
+                                     char *buf, size_t buf_size) {
+    if (!cbm_stem_is_script(lang) || !enclosing_qn || !module_qn ||
+        strcmp(enclosing_qn, module_qn) != 0) {
+        return enclosing_qn;
+    }
+    return cbm_stem_marks_module_qn(m, module_qn, rel_path, lang, buf, buf_size);
 }
 
 const char *cbm_stem_marks_folder_qn(const cbm_stem_marks_t *m, const char *project,

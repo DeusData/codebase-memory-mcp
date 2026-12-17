@@ -29,6 +29,7 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "store/store.h"
 #include "graph_buffer/graph_buffer.h"
 #include "discover/discover.h"
+#include "cbm.h"
 #include "foundation/log.h"
 #include "foundation/hash_table.h"
 #include "foundation/mem_core.h"
@@ -3110,13 +3111,41 @@ static char *closure_prefix_folder_qn(CBMArena *a, const char *project, const ch
     return dir ? cbm_fqn_folder(a, project, dir) : NULL;
 }
 
-/* A deleted file that took part in a stem collision (cbm_stem_marks_t)
- * changes which side carries the mark: its own Module QN was a Folder's, or
- * a directory above it -- which it may empty, or leave without its last
- * Java/Go file -- holds another file's Module QN. Only a full rebuild
- * re-spells the survivors. Both sides are read from the files before the
- * deletion (discovered plus deleted); a deleted file's language is unknown,
- * so it counts as a stem file either way. */
+/* Record a path as it was before deletion. A Java/Go module represents
+ * its directory, not a file stem. */
+static char *closure_record_stem(CBMArena *a, const char *project, const char *rel, bool dir_module,
+                                 CBMHashTable *folders, CBMHashTable *stems) {
+    for (const char *s = strchr(rel, '/'); s; s = strchr(s + SKIP_ONE, '/')) {
+        char *fqn = closure_prefix_folder_qn(a, project, rel, (size_t)(s - rel));
+        if (fqn) {
+            cbm_ht_set(folders, fqn, fqn);
+        }
+    }
+    char *qn = dir_module ? NULL : cbm_fqn_module(a, project, rel);
+    if (qn) {
+        cbm_ht_set(stems, qn, qn);
+    }
+    return qn;
+}
+
+/* A deleted file can free a folder name, or empty a directory that
+ * previously shared its name with a file (including a Java/Go package). */
+static bool closure_deleted_stem_collides(CBMArena *a, const char *project, const char *rel,
+                                          const CBMHashTable *folders, const CBMHashTable *stems) {
+    char *own = cbm_fqn_module(a, project, rel);
+    if (own && cbm_ht_get(folders, own)) {
+        return true;
+    }
+    for (const char *s = strchr(rel, '/'); s; s = strchr(s + SKIP_ONE, '/')) {
+        char *fqn = closure_prefix_folder_qn(a, project, rel, (size_t)(s - rel));
+        if (fqn && cbm_ht_get(stems, fqn)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Only a full rebuild re-spells surviving modules and folders. */
 static const char *closure_stem_mark_decline(const char *project, const cbm_file_info_t *files,
                                              int file_count, char **deleted, int n_deleted) {
     if (n_deleted <= 0) {
@@ -3126,36 +3155,37 @@ static const char *closure_stem_mark_decline(const char *project, const cbm_file
     cbm_arena_init(&a);
     CBMHashTable *folders = cbm_ht_create(CBM_SZ_256); /* plain Folder QNs */
     CBMHashTable *stems = cbm_ht_create(CBM_SZ_256);   /* Module QNs outside Java/Go */
-    for (int i = 0; i < file_count + n_deleted; i++) {
-        const char *rel = i < file_count ? files[i].rel_path : deleted[i - file_count];
-        if (!rel) {
-            continue;
-        }
-        bool dir_module = i < file_count &&
-                          (files[i].language == CBM_LANG_JAVA || files[i].language == CBM_LANG_GO);
-        char *qn = dir_module ? NULL : cbm_fqn_module(&a, project, rel);
-        if (qn) {
-            cbm_ht_set(stems, qn, qn);
-        }
-        for (const char *s = strchr(rel, '/'); s; s = strchr(s + SKIP_ONE, '/')) {
-            char *fqn = closure_prefix_folder_qn(&a, project, rel, (size_t)(s - rel));
-            if (fqn) {
-                cbm_ht_set(folders, fqn, fqn);
-            }
+    CBMHashTable *removed = cbm_ht_create((uint32_t)n_deleted);
+    /* Deleted paths come from the stored manifest. Count them as file
+     * stems even when their former language is unknown. */
+    for (int i = 0; i < n_deleted; i++) {
+        const char *rel = deleted[i];
+        char *qn = closure_record_stem(&a, project, rel, false, folders, stems);
+        const char *slash = strrchr(rel, '/');
+        const char *name = slash ? slash + SKIP_ONE : rel;
+        if (qn && cbm_stem_is_script(cbm_language_for_filename(name))) {
+            cbm_ht_set(removed, qn, qn);
         }
     }
     const char *decline = NULL;
-    for (int i = 0; i < n_deleted && !decline; i++) {
-        const char *rel = deleted[i];
-        char *own = cbm_fqn_module(&a, project, rel);
-        if (own && cbm_ht_get(folders, own)) {
-            decline = "stem_mark_changed";
+    for (int i = 0; i < file_count; i++) {
+        if (!files[i].rel_path) {
+            continue;
         }
-        for (const char *s = strchr(rel, '/'); s && !decline; s = strchr(s + SKIP_ONE, '/')) {
-            char *fqn = closure_prefix_folder_qn(&a, project, rel, (size_t)(s - rel));
-            if (fqn && cbm_ht_get(stems, fqn)) {
-                decline = "stem_mark_changed";
-            }
+        CBMLanguage lang = files[i].language;
+        bool dir_module = lang == CBM_LANG_JAVA || lang == CBM_LANG_GO;
+        char *qn = closure_record_stem(&a, project, files[i].rel_path, dir_module, folders, stems);
+        char parent[CBM_SZ_4K];
+        if (qn && cbm_ht_count(removed) &&
+            cbm_stem_yields_to_script(removed, qn, lang, parent, sizeof(parent))) {
+            decline = "stem_mark_changed";
+            break;
+        }
+    }
+    cbm_ht_free(removed);
+    for (int i = 0; i < n_deleted && !decline; i++) {
+        if (closure_deleted_stem_collides(&a, project, deleted[i], folders, stems)) {
+            decline = "stem_mark_changed";
         }
     }
     cbm_ht_free(folders);

@@ -1154,7 +1154,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                const cbm_pipeline_lsp_index_t *lsp_index, CBMCallEvidence *evidence,
                                cbm_site_file_t *site) {
     const CBMResolvedCallArray *lsp_calls = &result->resolved_calls;
-    const cbm_gbuf_node_t *source_node = calls_find_source(ctx, rel, call->enclosing_func_qn);
+    char marked[CBM_SZ_4K];
+    const char *caller_qn = cbm_stem_marks_caller_qn(ctx->stem_marks, call->enclosing_func_qn,
+                                                     module_qn, rel, lang, marked, sizeof(marked));
+    const cbm_gbuf_node_t *source_node = calls_find_source(ctx, rel, caller_qn);
     if (!source_node) {
         return 0;
     }

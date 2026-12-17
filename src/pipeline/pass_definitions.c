@@ -503,7 +503,7 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
     build_def_props(props, props_size, def);
     const char *def_rel = def->file_path ? def->file_path : rel;
     char marked[CBM_SZ_4K];
-    const char *qn = def->label && strcmp(def->label, "Module") == 0
+    const char *qn = cbm_is_file_module(def->label, def->name, def_rel)
                          ? cbm_stem_marks_module_qn(ctx->stem_marks, def->qualified_name, def_rel,
                                                     lang, marked, sizeof(marked))
                          : def->qualified_name;

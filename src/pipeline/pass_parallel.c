@@ -844,7 +844,7 @@ static void insert_def_into_gbuf(extract_worker_state_t *ws, const cbm_stem_mark
     build_def_props(props, props_size, def);
     const char *rel = def->file_path ? def->file_path : fi->rel_path;
     char marked[CBM_SZ_4K];
-    const char *qn = def->label && strcmp(def->label, "Module") == 0
+    const char *qn = cbm_is_file_module(def->label, def->name, rel)
                          ? cbm_stem_marks_module_qn(marks, def->qualified_name, rel, fi->language,
                                                     marked, sizeof(marked))
                          : def->qualified_name;
@@ -1863,7 +1863,7 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
         (*reg_entries)++;
     }
     char marked[CBM_SZ_4K];
-    const char *qn = strcmp(def->label, "Module") == 0
+    const char *qn = cbm_is_file_module(def->label, def->name, def->file_path)
                          ? cbm_stem_marks_module_qn(ctx->stem_marks, def->qualified_name,
                                                     def->file_path, lang, marked, sizeof(marked))
                          : def->qualified_name;
@@ -3862,8 +3862,12 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             continue;
         }
         uint64_t _rc_t0 = extract_now_ns();
+        char marked[CBM_SZ_4K];
+        const char *caller_qn =
+            cbm_stem_marks_caller_qn(rc->pctx->stem_marks, call->enclosing_func_qn, module_qn, rel,
+                                     lang, marked, sizeof(marked));
         const cbm_gbuf_node_t *source_node =
-            find_source_node(rc->main_gbuf, rc->project_name, rel, call->enclosing_func_qn);
+            find_source_node(rc->main_gbuf, rc->project_name, rel, caller_qn);
         atomic_fetch_add_explicit(&rc->time_ns_rc_source, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);
         if (!source_node) {
