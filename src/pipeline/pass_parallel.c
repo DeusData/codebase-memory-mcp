@@ -4057,6 +4057,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                  call->callee_name, res.strategy)) ||
             cbm_suppress_weak_local_binding_call(suppress_weak_local_binding,
                                                  call->callee_is_locally_bound, res.strategy) ||
+            cbm_js_binding_contradicts(rc->registry, lang, call, &result->calls, &res, imp_keys,
+                                       imp_vals, imp_count) ||
             cbm_go_suppress_weak_method_match(lang == CBM_LANG_GO, call->is_method, res.strategy,
                                               res.confidence) ||
             /* Import-binding suppression (#2127) — see pass_calls.c; this gate

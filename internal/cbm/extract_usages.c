@@ -2275,6 +2275,13 @@ static bool js_var_binding(TSNode node) {
     return false;
 }
 
+static uint32_t js_binding_scope(const WalkState *state, uint32_t current, bool is_var) {
+    uint32_t scope = lexical_ancestor_of_kind(state, current, is_var, !is_var);
+    if (!scope && !is_var)
+        scope = lexical_ancestor_of_kind(state, current, true, false);
+    return scope ? scope : state->root_lexical_scope_id;
+}
+
 static bool js_family_language(CBMLanguage language) {
     return language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
            language == CBM_LANG_TSX || language == CBM_LANG_ARKTS;
@@ -2317,10 +2324,8 @@ static bool js_value_makes_value(CBMExtractCtx *ctx, TSNode value) {
  * declarator (real definitions), an initializer that may alias a function
  * (`const h = originalH`, `x.bind(...)`, a wrapped or conditional one), a
  * renamed object-pattern value and a declarator without initializer (assigned
- * later, unknown). A shorthand
- * object-pattern name (`const { removeItem } = useStore()`, a destructured
- * prop) is no binding occurrence for this walk at all, so it is never flagged
- * either; in a declarator that name is a member some definition does declare. */
+ * later, unknown). A shorthand from a factory call can name a real
+ * member in the factory's module (js_bind_factory_calls). */
 static bool js_binding_names_no_definition(CBMExtractCtx *ctx, TSNode node, bool parameter) {
     if (parameter) {
         return true;
@@ -2761,14 +2766,7 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
         scope_id = lexical_ancestor_of_kind(state, current_id, true, false);
         whole_scope = true;
     } else if (js_family_language(ctx->language)) {
-        bool is_var = js_var_binding(node);
-        scope_id = lexical_ancestor_of_kind(state, current_id, is_var, !is_var);
-        if (scope_id == 0) {
-            scope_id = lexical_ancestor_of_kind(state, current_id, true, false);
-        }
-        if (scope_id == 0) {
-            scope_id = state->root_lexical_scope_id;
-        }
+        scope_id = js_binding_scope(state, current_id, js_var_binding(node));
         whole_scope = true; /* var hoisting and let/const TDZ */
     } else if (ctx->language == CBM_LANG_RUST && import_binding) {
         scope_id = lexical_import_scope(state, current_id);
@@ -2923,6 +2921,155 @@ static uint32_t lexical_scope_at(const WalkState *state, uint32_t position) {
     return scope_id;
 }
 
+/* Each factory call owns the scope of its object pattern until the walk ends.
+ * Keep a file index, never a pointer into a growable call array. */
+static void js_note_factory(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    CBMCallArray *calls = &ctx->result->calls;
+    if (calls->count <= state->call_start_index)
+        return;
+    CBMCall *call = &calls->items[calls->count - 1];
+    if (call->site_start_byte != ts_node_start_byte(node) ||
+        call->site_end_byte != ts_node_end_byte(node) || !call->callee_name ||
+        strcmp(call->callee_name, "require") == 0)
+        return;
+    TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
+    TSNode decl = climb_parent(cursor, node);
+    if (ts_node_is_null(decl) || strcmp(ts_node_type(decl), "variable_declarator") != 0 ||
+        !ts_node_eq(ts_node_child_by_field_name(decl, TS_FIELD("value")), node))
+        return;
+    TSNode pattern = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+    TSNode fn = ts_node_child_by_field_name(node, TS_FIELD("function"));
+    if (ts_node_is_null(pattern) || strcmp(ts_node_type(pattern), "object_pattern") != 0 ||
+        ts_node_is_null(fn) || strcmp(ts_node_type(fn), "identifier") != 0)
+        return;
+    TSNode declaration = climb_parent(cursor, decl);
+    bool is_var = !ts_node_is_null(declaration) &&
+                  strcmp(ts_node_type(declaration), "variable_declaration") == 0;
+    uint32_t scope = js_binding_scope(state, active_lexical_scope_id(state), is_var);
+    if (scope && scope != state->root_lexical_scope_id)
+        call->js_producer_call = -(int)scope;
+}
+
+static bool js_call_before(const CBMCall *a, const CBMCall *b) {
+    int by_name = strcmp(a->callee_name, b->callee_name);
+    return by_name < 0 || (by_name == 0 && a->site_start_byte < b->site_start_byte);
+}
+
+/* In-place heapsort keeps the file context on the stack and does not need
+ * qsort's implementation-dependent scratch buffer or a TLS comparator. */
+static void js_sift_calls(const CBMCall *calls, uint32_t *order, int root, int count) {
+    uint32_t saved = order[root];
+    while (root < count / PAIR_LEN) {
+        int child = root * PAIR_LEN + 1;
+        if (child + 1 < count && js_call_before(&calls[order[child]], &calls[order[child + 1]]))
+            ++child;
+        if (!js_call_before(&calls[saved], &calls[order[child]]))
+            break;
+        order[root] = order[child];
+        root = child;
+    }
+    order[root] = saved;
+}
+
+/* Seek the first occurrence in this scope, then prefer the innermost
+ * declaring scope. Scope IDs increase in walk order. */
+static void js_bind_factory_member(CBMExtractCtx *ctx, TSNode key, const CBMLexicalScope *scope,
+                                   int producer, const uint32_t *owners, const uint32_t *order,
+                                   int count) {
+    CBMCallArray *calls = &ctx->result->calls;
+    uint32_t start = ts_node_start_byte(key), end = ts_node_end_byte(key);
+    if (start >= end || end > (uint32_t)ctx->source_len)
+        return;
+    const char *name = ctx->source + start;
+    size_t length = end - start;
+    int lo = 0, hi = count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / PAIR_LEN;
+        const CBMCall *site = &calls->items[order[mid]];
+        int cmp = strncmp(site->callee_name, name, length);
+        if (cmp < 0 ||
+            (!cmp && !site->callee_name[length] && site->site_start_byte < scope->start_byte))
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    for (; lo < count; ++lo) {
+        CBMCall *site = &calls->items[order[lo]];
+        if (site->site_start_byte >= scope->end_byte || strncmp(site->callee_name, name, length) ||
+            site->callee_name[length])
+            break;
+        if (!site->js_producer_call || owners[site->js_producer_call - 1] < scope->id)
+            site->js_producer_call = producer + 1;
+    }
+}
+
+/* Use the existing call names as the dictionary. A pattern with a thousand
+ * unused properties costs exactly as much as a pattern with one. */
+static uint32_t *js_bind_factory_calls(CBMExtractCtx *ctx, const WalkState *state) {
+    CBMCallArray *calls = &ctx->result->calls;
+    int first = state->call_start_index;
+    while (first < calls->count && calls->items[first].js_producer_call >= 0)
+        first++;
+    if (first == calls->count)
+        return NULL;
+    /* Embedded scripts append to one file. Allocate and number producers
+     * only within this walk, or the scratch space grows quadratically. */
+    const int base = state->call_start_index;
+    size_t n = (size_t)(calls->count - base);
+    /* Together these fit in the eight bytes per call freed by packing CBMCall. */
+    uint32_t *owners = cbm_arena_calloc(ctx->arena, n * PAIR_LEN * sizeof(*owners));
+    uint32_t *order = owners ? owners + n : NULL;
+    int count = 0;
+    for (int i = state->call_start_index; i < calls->count; ++i) {
+        CBMCall *call = &calls->items[i];
+        if (call->js_producer_call < 0) {
+            if (owners)
+                owners[i - base] = (uint32_t)-call->js_producer_call;
+            call->js_producer_call = 0;
+        }
+        if (order && call->callee_name && *call->callee_name && call->site_end_byte &&
+            !strchr(call->callee_name, '.'))
+            order[count++] = (uint32_t)i;
+    }
+    if (!owners)
+        return NULL;
+    for (int i = count / PAIR_LEN; i > 0; --i)
+        js_sift_calls(calls->items, order, i - 1, count);
+    for (int end = count; end > 1; --end) {
+        uint32_t largest = order[0];
+        order[0] = order[end - 1];
+        order[end - 1] = largest;
+        js_sift_calls(calls->items, order, 0, end - 1);
+    }
+    for (int i = first; i < calls->count; ++i) {
+        const CBMLexicalScope *scope = usage_lexical_scope(state, owners[i - base]);
+        if (!scope)
+            continue;
+        const CBMCall *factory = &calls->items[i];
+        TSNode value = ts_node_named_descendant_for_byte_range(ctx->root, factory->site_start_byte,
+                                                               factory->site_end_byte);
+        if (ts_node_is_null(value))
+            continue;
+        TSNode decl = ts_node_parent(value);
+        if (ts_node_is_null(decl))
+            continue;
+        TSNode pattern = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+        if (ts_node_is_null(pattern))
+            continue;
+        TSTreeCursor keys = ts_tree_cursor_new(pattern);
+        if (ts_tree_cursor_goto_first_child(&keys)) {
+            do {
+                TSNode key = ts_tree_cursor_current_node(&keys);
+                if (strcmp(ts_node_type(key), "shorthand_property_identifier_pattern") != 0)
+                    continue;
+                js_bind_factory_member(ctx, key, scope, i - base, owners, order, count);
+            } while (ts_tree_cursor_goto_next_sibling(&keys));
+        }
+        ts_tree_cursor_delete(&keys);
+    }
+    return owners;
+}
+
 /* JS/TS: flag every bare call `name()` whose nearest binding of `name` is a
  * local one that names no definition (js_binding_names_no_definition). The
  * resolver then refuses a weak short-name match for it, as it does for a
@@ -2936,6 +3083,7 @@ static uint32_t lexical_scope_at(const WalkState *state, uint32_t position) {
  * nested definition always keeps its edge. On an allocation failure nothing is
  * flagged, which costs a suppression and never a true edge. */
 static void flag_js_locally_bound_callees(CBMExtractCtx *ctx, const WalkState *state) {
+    const uint32_t *owners = js_bind_factory_calls(ctx, state);
     for (int i = state->call_start_index; i < ctx->result->calls.count; i++) {
         CBMCall *call = &ctx->result->calls.items[i];
         const char *name = call->callee_name;
@@ -2968,12 +3116,18 @@ static void flag_js_locally_bound_callees(CBMExtractCtx *ctx, const WalkState *s
                 }
             }
             if (bound) {
+                call->js_producer_call = 0;
                 call->callee_is_locally_bound =
                     no_definition && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
                 break;
             }
+            if (owners && call->js_producer_call && owners[call->js_producer_call - 1] == scope_id)
+                break;
             scope_id = scope->lookup_parent_id;
         }
+        /* Publish a file-wide call index after all block-local lookups. */
+        if (call->js_producer_call)
+            call->js_producer_call += state->call_start_index;
     }
 }
 
@@ -3025,8 +3179,13 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
         qsort(state->lexical_bindings, (size_t)state->lexical_binding_count,
               sizeof(*state->lexical_bindings), compare_lexical_bindings);
     }
-    if (js_family_language(ctx->language) && !state->lexical_binding_tracking_failed) {
-        flag_js_locally_bound_callees(ctx, state);
+    if (js_family_language(ctx->language)) {
+        if (state->lexical_binding_tracking_failed) {
+            for (int i = state->call_start_index; i < ctx->result->calls.count; ++i)
+                ctx->result->calls.items[i].js_producer_call = 0;
+        } else {
+            flag_js_locally_bound_callees(ctx, state);
+        }
     }
     for (int i = state->usage_start_index; i < ctx->result->usages.count; i++) {
         CBMUsage *usage = &ctx->result->usages.items[i];
@@ -3248,6 +3407,8 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
     if (inside_direct_perl_coderef(ctx, node)) {
         return;
     }
+    if (js_family_language(ctx->language) && strcmp(ts_node_type(node), "call_expression") == 0)
+        js_note_factory(ctx, state, node);
     bool reference_node = is_reference_node(node, ctx->language);
     const CBMOccurrenceSpec *occurrence = &occurrence_specs[ctx->language];
     bool possible_binding_leaf =

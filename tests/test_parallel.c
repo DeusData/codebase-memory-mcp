@@ -2416,6 +2416,97 @@ TEST(parallel_call_reference_lookup_rows_grow_linearly) {
 }
 #endif
 
+/* Keep the hook's real member and the unshadowed import in both resolvers. */
+TEST(parallel_tsx_lexical_calls_issue3213) {
+    static const struct {
+        char *file;
+        CBMLanguage lang;
+        const char *source;
+    } inputs[] = {
+        {"hooks.ts", CBM_LANG_TYPESCRIPT,
+         "import {useCallback} from 'react';\n"
+         "export function useToggle(){const setMode=useCallback((x:string)=>x,[]);\n"
+         "  return {setMode, reset:()=>true};}\n"},
+        {"widget.tsx", CBM_LANG_TSX,
+         "import {useCallback} from 'react';\n"
+         "import {useToggle as useMode} from './hooks';\n"
+         "import {save} from './other';\n"
+         "export function Widget(){const {setMode,reset}=useMode();\n"
+         "  const change=useCallback((x:string)=>{setMode(x);reset()},[setMode]);\n"
+         "  return <button onClick={()=>change('on')}/>;}\n"
+         "export function Free(){save();}\n"
+         "export function Local(){const save=useCallback(()=>true,[]);save();}\n"},
+        {"other.tsx", CBM_LANG_TSX,
+         "export function save(){return false;}\n"
+         "export function Other(){const change=(x:string)=>x; return change('x');}\n"
+         "export const service={setMode(x:string){return x;}};\n"
+         "export function Panel(){return <aside/>;}\n"},
+        {"missing.tsx", CBM_LANG_TSX,
+         "import {Card} from './absent';\n"
+         "export function Missing(){return <Card/>;}\n"
+         "export function Sibling(){const Card=()=> <span/>; return <Card/>;}\n"},
+        {"component.tsx", CBM_LANG_TSX, "export function Panel(){return <div/>;}\n"},
+        {"view.tsx", CBM_LANG_TSX,
+         "import {Panel} from './component';\n"
+         "export function View(){return <Panel/>;}\n"
+         "export function Shadow(){const Panel=()=> <span/>; return <Panel/>;}\n"},
+    };
+    static const struct {
+        const char *from;
+        const char *to;
+        int expected;
+    } edges[] = {
+        {"app.widget.Widget", "app.hooks.useToggle", 1},
+        {"app.widget.Widget", "app.hooks.reset", 1},
+        {"app.widget.Widget", "app.other.setMode", 0},
+        {"app.widget.Widget", "app.other.change", 0},
+        {"app.widget.Free", "app.other.save", 1},
+        {"app.widget.Local", "app.other.save", 0},
+        {"app.missing.Missing", "app.missing.Card", 0},
+        {"app.view.View", "app.component.Panel", 1},
+        {"app.view.View", "app.view.Panel", 0},
+        {"app.view.Shadow", "app.component.Panel", 0},
+        {"app.view.Shadow", "app.other.Panel", 0},
+    };
+    char *dir = th_mktempdir("cbm_tsx_3213");
+    ASSERT_NOT_NULL(dir);
+    enum { N = sizeof(inputs) / sizeof(inputs[0]) };
+    char paths[N][512];
+    cbm_file_info_t files[N] = {0};
+    for (int i = 0; i < N; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", dir, inputs[i].file);
+        if (th_write_file(paths[i], inputs[i].source) != 0) {
+            th_rmtree(dir);
+            FAIL("cannot write TSX fixture");
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = inputs[i].file;
+        files[i].language = inputs[i].lang;
+    }
+    cbm_gbuf_t *graphs[] = {
+        run_sequential_with_lsp_cross_and_mutator("app", dir, files, N, NULL, NULL, true),
+        run_parallel_with_extract_opts_and_mutator("app", dir, files, N, 1, NULL, NULL, NULL, true),
+    };
+    bool ok = true;
+    for (int g = 0; g < 2; g++) {
+        cbm_gbuf_t *graph = graphs[g];
+        for (size_t i = 0; graph && i < sizeof(edges) / sizeof(edges[0]); i++) {
+            int count = count_edges_between_nodes(graph, cbm_gbuf_find_by_qn(graph, edges[i].from),
+                                                  cbm_gbuf_find_by_qn(graph, edges[i].to), "CALLS");
+            if (count != edges[i].expected) {
+                printf("  %s: %s -> %s expected %d, got %d\n", g ? "parallel" : "sequential",
+                       edges[i].from, edges[i].to, edges[i].expected, count);
+                ok = false;
+            }
+        }
+        ok = ok && graph != NULL;
+        cbm_gbuf_free(graph);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* A lexical callable named like a module component owns the JSX occurrence.
  * Keep a direct component call as a positive control, and require both graph
  * builders to reject textual fallback for the shadowed tag. */
@@ -6865,6 +6956,7 @@ SUITE(parallel) {
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
     RUN_TEST(parallel_call_reference_lookup_rows_grow_linearly);
 #endif
+    RUN_TEST(parallel_tsx_lexical_calls_issue3213);
     RUN_TEST(parallel_tsx_local_component_shadow_has_no_false_call);
     RUN_TEST(parallel_exact_semantic_noncallable_target_stays_usage);
     RUN_TEST(parallel_typescript_module_value_usage_respects_lexical_shadows);

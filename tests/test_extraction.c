@@ -12433,8 +12433,8 @@ TEST(extract_python_bare_call_flags_locally_bound_callee) {
  * An initializer that may alias a function (an identifier, a member access,
  * `x.bind(...)`, a cast or conditional) keeps the guess. Pins both
  * directions, and the whole-scope rule: `lateBound` is declared after the
- * handler that calls it. A shorthand object-pattern name is not a binding
- * occurrence of the walk, so `removeItem` stays unflagged. */
+ * handler that calls it. A shorthand member keeps the name of its producer
+ * rather than the no-definition flag. */
 TEST(extract_tsx_bare_call_flags_locally_bound_callee) {
     CBMFileResult *r = extract("import { useCallback, useState } from 'react';\n"
                                "import { imported } from './lib';\n"
@@ -12484,6 +12484,7 @@ TEST(extract_tsx_bare_call_flags_locally_bound_callee) {
                                CBM_LANG_TSX, "t", "Panel.tsx");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
+    cbm_result_compact(r);
 
     struct {
         const char *callee;
@@ -12521,6 +12522,13 @@ TEST(extract_tsx_bare_call_flags_locally_bound_callee) {
                 continue;
             }
             cases[c].seen++;
+            if (strcmp(cn, "removeItem") == 0) {
+                int producer = r->calls.items[i].js_producer_call;
+                ASSERT_TRUE(producer > 0 && producer <= r->calls.count);
+                ASSERT_STR_EQ(r->calls.items[producer - 1].callee_name, "useStore");
+            } else {
+                ASSERT_EQ(r->calls.items[i].js_producer_call, 0);
+            }
             if (r->calls.items[i].callee_is_locally_bound != cases[c].expect_bound) {
                 printf("  bare-call flag mismatch for %s(): got %d, expected %d\n", cases[c].callee,
                        r->calls.items[i].callee_is_locally_bound ? 1 : 0,
@@ -18039,6 +18047,73 @@ TEST(extract_spill_round_trip_keeps_every_field) {
     PASS();
 }
 
+/* The later declaration binds earlier closures, but not a closer parameter
+ * or a sibling. The factory reference must survive both moves of the array. */
+TEST(extract_js_factory_origin_survives_spill) {
+    ASSERT_LTE(CBM_MAX_CALL_ARGS, INT16_MAX);
+    if (sizeof(void *) == 8) {
+        ASSERT_LTE(sizeof(CBMCall), 88);
+        ASSERT_LTE(sizeof(CBMUsage), 40);
+    }
+    CBMFileResult *r =
+        extract("export function Outer() {\n"
+                "  const before = () => dispatch();\n"
+                "  const { dispatch, other } = useActions();\n"
+                /* Grow the call array after recording the outer producer. */
+                "  a();b();c();d();e();f();g();h();a();b();c();d();e();f();g();h();\n"
+                "  a();b();c();d();e();f();g();h();a();b();c();d();e();f();g();h();\n"
+                "  {const { dispatch } = innerActions(); dispatch();}\n"
+                "  function Param(dispatch) {dispatch();}\n"
+                "  other(); dispatch();\n"
+                "}\n"
+                "export function Sibling() {dispatch();}\n",
+                CBM_LANG_JAVASCRIPT, "t", "caller.js");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    cbm_result_compact(r);
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s/cbm_factory_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    cbm_result_spill_t *sp = cbm_result_spill_open(dir, 1, 1);
+    ASSERT_NOT_NULL(sp);
+    ASSERT_TRUE(cbm_result_spill_park(sp, 0, 0, r));
+    r = cbm_result_spill_load(sp, 0);
+    ASSERT_NOT_NULL(r);
+    cbm_result_spill_close(sp);
+    cbm_rmdir(dir);
+    const char *want[] = {"useActions", "innerActions", NULL, "useActions", "useActions", NULL};
+    size_t seen = 0;
+    for (int i = 0; i < r->calls.count; ++i) {
+        const CBMCall *call = &r->calls.items[i];
+        if (strcmp(call->callee_name, "dispatch") && strcmp(call->callee_name, "other"))
+            continue;
+        ASSERT_TRUE(seen < sizeof(want) / sizeof(want[0]));
+        int index = call->js_producer_call;
+        if (want[seen]) {
+            ASSERT_TRUE(index > 0 && index <= r->calls.count);
+            ASSERT_STR_EQ(r->calls.items[index - 1].callee_name, want[seen]);
+        } else {
+            ASSERT_EQ(index, 0);
+        }
+        seen++;
+    }
+    ASSERT_EQ(seen, sizeof(want) / sizeof(want[0]));
+    cbm_free_result(r);
+
+    /* The second walk starts after an unrelated call in the first script. */
+    r = extract("<script>function one(){init();}</script>\n"
+                "<script>function two(){const {run}=load();run();}</script>\n",
+                CBM_LANG_HTML, "t", "page.html");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, 3);
+    ASSERT_STR_EQ(r->calls.items[1].callee_name, "load");
+    ASSERT_STR_EQ(r->calls.items[2].callee_name, "run");
+    ASSERT_EQ(r->calls.items[2].js_producer_call, 2);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(swift_trailing_closure_boundaries_survive_compact_and_spill) {
     const char *src = "func eight() { service.eight { } first: { } second: { } third: { } "
                       "fourth: { } fifth: { } sixth: { } seventh: { } }\n"
@@ -19780,6 +19855,7 @@ SUITE(extraction) {
     RUN_TEST(extract_compact_keeps_every_field_and_shrinks_the_arena);
     RUN_TEST(extract_compact_is_idempotent_and_survives_empty_results);
     RUN_TEST(extract_spill_round_trip_keeps_every_field);
+    RUN_TEST(extract_js_factory_origin_survives_spill);
     RUN_TEST(extract_spill_refuses_below_the_free_disk_floor);
     RUN_TEST(extract_lsp_skipped_file_gets_no_walk);
     RUN_TEST(extract_walk_truncated_when_a_node_budget_is_set);

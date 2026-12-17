@@ -301,6 +301,10 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
                                                   const char *scope_qn, bool caller_test);
+/* JS/TS lexical ownership check for the plain CALLS fallback in both resolvers. */
+bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const CBMCall *call,
+                                const CBMCallArray *calls, const cbm_resolution_t *res,
+                                const char **keys, const char **vals, int count);
 /* The test verdict of the code making a reference, by the same three rules the
  * registry ranks candidates with: the extractor's verdict stored on the
  * caller's node (cbm_node_is_test), the extractor's file rule
@@ -1993,8 +1997,10 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      below the named module are no target (pass_pkgmap.c). An index built
  *      before holds the old IMPORTS targets and the calls that followed
  *      them, so it rebuilds once on upgrade.
+ *  28: JS/TS local bindings constrain call guesses and JSX imports take
+ *      precedence over sibling locals. Rebuild to remove stale CALLS.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 27 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 28 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
