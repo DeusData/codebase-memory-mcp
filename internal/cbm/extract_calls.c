@@ -1783,6 +1783,421 @@ static char *vb_callee(CBMArena *a, TSNode node, const char *source, const char 
     return cbm_node_text(a, callee, source);
 }
 
+/* ── VB.NET receiver-type evidence (CBMCall.receiver_type) ──────────
+ * A member call x.M(...) resolves by its method name alone today, so a call
+ * on a typed variable lands on any class that shares the method name (the
+ * 3E generated-code audit, BUG-cbm-vbnet-call-resolution: same-named
+ * Execute/Run/Debug methods of unrelated classes and test doubles). The
+ * resolve paths (pass_calls.c / pass_parallel.c) instead bind the candidate
+ * whose owner the receiver's DECLARED type names, and refuse a weak
+ * name-only pick when no candidate matches it. This block reads the declared
+ * type from the one file: a Dim/As or As New declaration, a New-typed
+ * initializer, a parameter, a class field or property, and the member after
+ * Me in a Me.F.M chain. An upper-case root that nothing binds names the type
+ * itself (String.Format). Everything else keeps NULL, as before. */
+
+/* VB.NET identifiers fold: `Calculate` and `CALCULATE` are one name. */
+static bool vb_name_eq(const char *a, const char *b) {
+    return a != NULL && b != NULL && strcasecmp(a, b) == 0;
+}
+
+/* The member_access_expression of a VB call node (invocation `F(x)` reads
+ * its callee in `function`, array_access `F(x)` in `array` — VB writes calls
+ * and indexing alike), or NULL for a bare call / constructor. */
+static TSNode vb_call_member_access(TSNode node) {
+    const char *nk = ts_node_type(node);
+    TSNode callee = (TSNode){0};
+    if (strcmp(nk, "invocation_expression") == 0) {
+        callee = ts_node_child_by_field_name(node, TS_FIELD("function"));
+    } else if (strcmp(nk, "array_access_expression") == 0) {
+        callee = ts_node_child_by_field_name(node, TS_FIELD("array"));
+    }
+    if (ts_node_is_null(callee) || strcmp(ts_node_type(callee), "member_access_expression") != 0) {
+        return (TSNode){0};
+    }
+    return callee;
+}
+
+/* The declared type of an as_clause: `As T`, `As New T(...)` and
+ * `As <Attr(...)> T` alike; generic/array suffixes cut (vb_strip_type_suffix). */
+static char *vb_as_clause_type(CBMArena *a, TSNode as_clause, const char *source) {
+    TSNode ty = ts_node_child_by_field_name(as_clause, TS_FIELD("declared_type"));
+    if (ts_node_is_null(ty)) {
+        TSNode creation = cbm_find_child_by_kind(as_clause, "object_creation_expression");
+        if (!ts_node_is_null(creation)) {
+            ty = ts_node_child_by_field_name(creation, TS_FIELD("type"));
+        }
+    }
+    return ts_node_is_null(ty) ? NULL : vb_strip_type_suffix(cbm_node_text(a, ty, source));
+}
+
+/* The type a variable_declarator binds its name to: its as_clause, else a
+ * New-typed initializer (`Dim h = New HelperB()`). */
+static char *vb_declarator_type(CBMArena *a, TSNode declarator, const char *source) {
+    TSNode as_clause = cbm_find_child_by_kind(declarator, "as_clause");
+    if (!ts_node_is_null(as_clause)) {
+        return vb_as_clause_type(a, as_clause, source);
+    }
+    TSNode init = ts_node_child_by_field_name(declarator, TS_FIELD("initializer"));
+    if (!ts_node_is_null(init) && strcmp(ts_node_type(init), "object_creation_expression") == 0) {
+        TSNode ty = ts_node_child_by_field_name(init, TS_FIELD("type"));
+        return ts_node_is_null(ty) ? NULL : vb_strip_type_suffix(cbm_node_text(a, ty, source));
+    }
+    return NULL;
+}
+
+/* The first ancestor of `node` whose kind is in `kinds` (a method or class
+ * container), or a NULL node. Ancestor walks stay inside the file's method. */
+static TSNode vb_enclosing_kind(TSNode node, const char *const *kinds) {
+    for (TSNode p = ts_node_parent(node); !ts_node_is_null(p); p = ts_node_parent(p)) {
+        const char *pk = ts_node_type(p);
+        for (int i = 0; kinds[i]; i++) {
+            if (strcmp(pk, kinds[i]) == 0) {
+                return p;
+            }
+        }
+    }
+    return (TSNode){0};
+}
+
+static const char *const vb_method_kinds[] = {"method_declaration",
+                                              "constructor_declaration",
+                                              "property_declaration",
+                                              "abstract_method_declaration",
+                                              "external_method_declaration",
+                                              "interface_method_declaration",
+                                              NULL};
+static const char *const vb_class_kinds[] = {"class_declaration", "module_declaration",
+                                             "structure_declaration", NULL};
+
+/* Per-scope declared-type tables (review #3367): the receiver of every VB
+ * member call looked the name up by walking the WHOLE enclosing method (and
+ * the class) and copying each declarator's name before comparing, so a
+ * method with many declarations and many calls grew quadratically. The same
+ * bindings are now collected once per method (parameters, then Dim/for-each
+ * declarators in the same pre-order the search used, so the same name wins)
+ * and once per class (fields and auto-properties), and each call does a
+ * case-folded scan of a small table. */
+typedef struct {
+    const char *name;
+    const char *type; /* NULL = declared without a type (Object) */
+    bool is_param;    /* a parameter shadows class members even when untyped */
+} vb_binding_t;
+
+typedef struct {
+    TSNode scope; /* the method or class node the table was built from */
+    vb_binding_t *items;
+    int count;
+    int cap;
+} vb_scope_types_t;
+
+typedef struct {
+    vb_scope_types_t *scopes;
+    int count;
+    int cap;
+} vb_scope_cache_t;
+
+/* Append `name`/`type` unless the table already holds the name (the earlier
+ * entry wins: parameters come before locals, and the pre-order Dim walk
+ * keeps the first declaration of a shadowed name). */
+static void vb_binding_add(CBMArena *a, vb_scope_types_t *t, const char *name, const char *type,
+                           bool is_param) {
+    if (!name || !name[0]) {
+        return;
+    }
+    for (int i = 0; i < t->count; i++) {
+        if (vb_name_eq(t->items[i].name, name)) {
+            return;
+        }
+    }
+    if (t->count >= t->cap) {
+        int want = t->cap > 0 ? t->cap * 2 : 8;
+        vb_binding_t *grown = cbm_arena_alloc(a, (size_t)want * sizeof(vb_binding_t));
+        if (!grown) {
+            return;
+        }
+        if (t->count > 0) {
+            memcpy(grown, t->items, (size_t)t->count * sizeof(vb_binding_t));
+        }
+        t->items = grown;
+        t->cap = want;
+    }
+    t->items[t->count++] = (vb_binding_t){name, type, is_param};
+}
+
+/* A Dim/for-each binding anywhere in the scope's subtree, in the pre-order
+ * the per-call search used (VB Dim declarations are block-scoped but
+ * hoisted to the method for name lookup purposes here). */
+static void vb_collect_local_bindings(CBMArena *a, TSNode scope, const char *source,
+                                      vb_scope_types_t *t) {
+    const char *nk = ts_node_type(scope);
+    if (strcmp(nk, "declaration_statement") == 0) {
+        uint32_t n = ts_node_named_child_count(scope);
+        for (uint32_t i = 0; i < n; i++) {
+            TSNode child = ts_node_named_child(scope, i);
+            if (strcmp(ts_node_type(child), "variable_declarator") != 0) {
+                continue;
+            }
+            TSNode nm = ts_node_child_by_field_name(child, TS_FIELD("name"));
+            if (!ts_node_is_null(nm)) {
+                vb_binding_add(a, t, cbm_node_text(a, nm, source),
+                               vb_declarator_type(a, child, source), false);
+            }
+        }
+    }
+    if (strcmp(nk, "for_each_statement") == 0 || strcmp(nk, "for_statement") == 0) {
+        TSNode as_clause = cbm_find_child_by_kind(scope, "as_clause");
+        TSNode nm = ts_node_child_by_field_name(scope, TS_FIELD("name"));
+        /* Only a typed loop variable binds: an untyped one matched the name
+         * without answering it, and the search moved on. */
+        if (!ts_node_is_null(nm) && !ts_node_is_null(as_clause)) {
+            vb_binding_add(a, t, cbm_node_text(a, nm, source),
+                           vb_as_clause_type(a, as_clause, source), false);
+        }
+    }
+    uint32_t n = ts_node_named_child_count(scope);
+    for (uint32_t i = 0; i < n; i++) {
+        vb_collect_local_bindings(a, ts_node_named_child(scope, i), source, t);
+    }
+}
+
+static void vb_collect_method_types(CBMArena *a, TSNode method, const char *source,
+                                    vb_scope_types_t *t) {
+    TSNode params = ts_node_child_by_field_name(method, TS_FIELD("parameters"));
+    if (!ts_node_is_null(params)) {
+        uint32_t n = ts_node_named_child_count(params);
+        for (uint32_t i = 0; i < n; i++) {
+            TSNode param = ts_node_named_child(params, i);
+            if (strcmp(ts_node_type(param), "parameter") != 0) {
+                continue;
+            }
+            TSNode nm = ts_node_child_by_field_name(param, TS_FIELD("name"));
+            if (ts_node_is_null(nm)) {
+                continue;
+            }
+            TSNode as_clause = cbm_find_child_by_kind(param, "as_clause");
+            vb_binding_add(
+                a, t, cbm_node_text(a, nm, source),
+                ts_node_is_null(as_clause) ? NULL : vb_as_clause_type(a, as_clause, source), true);
+        }
+    }
+    vb_collect_local_bindings(a, method, source, t);
+}
+
+/* The class-level fields and auto-properties (unqualified access inside the
+ * class's own methods). */
+static void vb_collect_class_types(CBMArena *a, TSNode class_node, const char *source,
+                                   vb_scope_types_t *t) {
+    uint32_t n = ts_node_named_child_count(class_node);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode child = ts_node_named_child(class_node, i);
+        const char *ck = ts_node_type(child);
+        if (strcmp(ck, "field_declaration") == 0) {
+            uint32_t dn = ts_node_named_child_count(child);
+            for (uint32_t d = 0; d < dn; d++) {
+                TSNode decl = ts_node_named_child(child, d);
+                if (strcmp(ts_node_type(decl), "variable_declarator") != 0) {
+                    continue;
+                }
+                TSNode nm = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+                if (!ts_node_is_null(nm)) {
+                    vb_binding_add(a, t, cbm_node_text(a, nm, source),
+                                   vb_declarator_type(a, decl, source), false);
+                }
+            }
+        } else if (strcmp(ck, "property_declaration") == 0) {
+            TSNode nm = ts_node_child_by_field_name(child, TS_FIELD("name"));
+            if (!ts_node_is_null(nm)) {
+                TSNode as_clause = cbm_find_child_by_kind(child, "as_clause");
+                vb_binding_add(a, t, cbm_node_text(a, nm, source),
+                               ts_node_is_null(as_clause) ? NULL
+                                                          : vb_as_clause_type(a, as_clause, source),
+                               false);
+            }
+        }
+    }
+}
+
+/* The type table of `scope`, built once and shared by every member call in
+ * the file. */
+static const vb_scope_types_t *vb_scope_types_for(CBMExtractCtx *ctx, TSNode scope,
+                                                  bool class_scope) {
+    vb_scope_cache_t *cache = ctx->vb_scope_types;
+    if (cache) {
+        for (int i = 0; i < cache->count; i++) {
+            if (ts_node_eq(cache->scopes[i].scope, scope)) {
+                return &cache->scopes[i];
+            }
+        }
+    }
+    /* Everything — the cache, the tables and the name/type strings — lives
+     * in ctx->arena: receiver_type strings are read by result_compact after
+     * the scratch arena is already destroyed. */
+    CBMArena *a = ctx->arena;
+    if (!cache) {
+        cache = cbm_arena_alloc(a, sizeof(*cache));
+        if (!cache) {
+            return NULL;
+        }
+        cache->count = 0;
+        cache->cap = 8;
+        cache->scopes = cbm_arena_alloc(a, (size_t)cache->cap * sizeof(vb_scope_types_t));
+        if (!cache->scopes) {
+            return NULL;
+        }
+        ctx->vb_scope_types = cache;
+    }
+    if (cache->count >= cache->cap) {
+        int want = cache->cap * 2;
+        vb_scope_types_t *grown = cbm_arena_alloc(a, (size_t)want * sizeof(vb_scope_types_t));
+        if (!grown) {
+            return NULL;
+        }
+        memcpy(grown, cache->scopes, (size_t)cache->count * sizeof(vb_scope_types_t));
+        cache->scopes = grown;
+        cache->cap = want;
+    }
+    vb_scope_types_t *t = &cache->scopes[cache->count];
+    t->scope = scope;
+    t->items = NULL;
+    t->count = 0;
+    t->cap = 0;
+    if (class_scope) {
+        vb_collect_class_types(a, scope, ctx->source, t);
+    } else {
+        vb_collect_method_types(a, scope, ctx->source, t);
+    }
+    cache->count++;
+    return t;
+}
+
+static const vb_binding_t *vb_binding_find(const vb_scope_types_t *t, const char *name) {
+    if (!t) {
+        return NULL;
+    }
+    for (int i = 0; i < t->count; i++) {
+        if (vb_name_eq(t->items[i].name, name)) {
+            return &t->items[i];
+        }
+    }
+    return NULL;
+}
+
+/* The base type of a class_declaration's Inherits statement (its first name
+ * reference), with generic/array suffixes cut. */
+static char *vb_class_base_type(CBMArena *a, TSNode class_node, const char *source) {
+    uint32_t n = ts_node_named_child_count(class_node);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode child = ts_node_named_child(class_node, i);
+        if (strcmp(ts_node_type(child), "inherits_statement") != 0) {
+            continue;
+        }
+        uint32_t nn = ts_node_named_child_count(child);
+        for (uint32_t j = 0; j < nn; j++) {
+            TSNode ref = ts_node_named_child(child, j);
+            const char *rk = ts_node_type(ref);
+            if (strstr(rk, "name") != NULL || strstr(rk, "type") != NULL ||
+                strcmp(rk, "identifier") == 0) {
+                return vb_strip_type_suffix(cbm_node_text(a, ref, source));
+            }
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
+/* The receiver's declared type of a VB member call, or NULL when nothing in
+ * the file states it. An EMPTY string marks a Me.F.M chain whose member F
+ * the class does not declare: F is external (framework), so no same-named
+ * project member may answer the call. */
+static char *vb_receiver_type(CBMExtractCtx *ctx, TSNode node) {
+    TSNode access = vb_call_member_access(node);
+    if (ts_node_is_null(access)) {
+        return NULL;
+    }
+    TSNode obj = ts_node_child_by_field_name(access, TS_FIELD("object"));
+    if (ts_node_is_null(obj)) {
+        return NULL;
+    }
+    /* Walk the access chain to its root, remembering the access one step
+     * above it: on a Me root, that access's member is the property/field the
+     * chain goes through (Me.LogMgr.Debug -> LogMgr). */
+    TSNode above = (TSNode){0};
+    TSNode root = obj;
+    while (!ts_node_is_null(root) && strcmp(ts_node_type(root), "member_access_expression") == 0) {
+        above = root;
+        root = ts_node_child_by_field_name(root, TS_FIELD("object"));
+    }
+    if (ts_node_is_null(root)) {
+        return NULL;
+    }
+    const char *rk = ts_node_type(root);
+    if (strcmp(rk, "me_expression") == 0 || strcmp(rk, "myclass_expression") == 0) {
+        TSNode member = ts_node_child_by_field_name(above, TS_FIELD("member"));
+        if (ts_node_is_null(member)) {
+            return NULL;
+        }
+        char *name = cbm_node_text(ctx->arena, member, ctx->source);
+        TSNode class_node = vb_enclosing_kind(node, vb_class_kinds);
+        if (!ts_node_is_null(class_node)) {
+            const vb_binding_t *b =
+                vb_binding_find(vb_scope_types_for(ctx, class_node, true), name);
+            if (b && b->type) {
+                return (char *)b->type;
+            }
+        }
+        /* The class does not declare the member: its type is external, so a
+         * name-only candidate must not answer. Empty string, not NULL — see
+         * the CBMCall.receiver_type contract. */
+        return cbm_arena_strndup(ctx->arena, "", 0);
+    }
+    if (strcmp(rk, "mybase_expression") == 0) {
+        /* MyBase.M(...) calls the base implementation: the base type is the
+         * enclosing class's Inherits. A longer chain (MyBase.X.M()) goes
+         * through a member of the base — its type is not read here. Without
+         * an Inherits nothing is known — keep the previous name-only
+         * behavior rather than refusing it. */
+        if (!ts_node_is_null(above)) {
+            return NULL;
+        }
+        TSNode class_node = vb_enclosing_kind(node, vb_class_kinds);
+        return ts_node_is_null(class_node)
+                   ? NULL
+                   : vb_class_base_type(ctx->arena, class_node, ctx->source);
+    }
+    if (strcmp(rk, "identifier") == 0) {
+        char *name = cbm_node_text(ctx->arena, root, ctx->source);
+        if (!name || !name[0]) {
+            return NULL;
+        }
+        TSNode method = vb_enclosing_kind(node, vb_method_kinds);
+        if (!ts_node_is_null(method)) {
+            /* The table's strings are arena-owned, so the answer survives
+             * the class-table build below growing the cache. */
+            const vb_binding_t *b = vb_binding_find(vb_scope_types_for(ctx, method, false), name);
+            if (b && b->is_param) {
+                return (char *)b->type; /* an untyped parameter shadows */
+            }
+            if (b && b->type) {
+                return (char *)b->type;
+            }
+        }
+        TSNode class_node = vb_enclosing_kind(node, vb_class_kinds);
+        if (!ts_node_is_null(class_node)) {
+            const vb_binding_t *b =
+                vb_binding_find(vb_scope_types_for(ctx, class_node, true), name);
+            if (b && b->type) {
+                return (char *)b->type;
+            }
+        }
+        /* Nothing binds the root: an upper-case spelling names a type
+         * (String.Format), a lower-case one an undeclared value — unknown. */
+        return (name[0] >= 'A' && name[0] <= 'Z') ? name : NULL;
+    }
+    /* A call-result or other expression root carries no declared type. */
+    return NULL;
+}
+
 /* Callee container of a routine_tag_call / extrinsic_function. Older routine
  * grammars always wrapped the target in line_ref. Newer ones emit a bare
  * label as method_name (`Do accept`) and a bare routine as routine_ref
@@ -5308,6 +5723,37 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             // No other Swift call carries the flag.
             if (ctx->language == CBM_LANG_SWIFT && swift_callee_is_initializer(call.callee_name)) {
                 call.is_method = true;
+            }
+            /* VB.NET member call (a dotted callee): the receiver's declared
+             * type, when the file states it. The resolve paths bind the owner
+             * that type names and refuse the weak name-only pick otherwise —
+             * same-named methods of unrelated classes and test doubles must
+             * not answer (BUG-cbm-vbnet-call-resolution). */
+            if (ctx->language == CBM_LANG_VISUALBASIC && call.callee_name &&
+                strchr(call.callee_name, '.')) {
+                call.receiver_type = vb_receiver_type(ctx, node);
+            }
+            /* …and a Me.X()/MyClass.X() self-call, which vb_callee reduced
+             * to the bare member name: mark the self receiver (the empty
+             * marker) so a weak short-name bind onto a Field is refused
+             * instead of becoming a USAGE of an unrelated constant (TZ
+             * member-access-resolution: Me.Add(x) -> CmHomeConstBase.ADD).
+             * A strong same-module bind keeps working (R2). */
+            if (ctx->language == CBM_LANG_VISUALBASIC && call.callee_name &&
+                !strchr(call.callee_name, '.')) {
+                TSNode fn_callee = ts_node_child_by_field_name(node, TS_FIELD("function"));
+                if (ts_node_is_null(fn_callee)) {
+                    fn_callee = ts_node_child_by_field_name(node, TS_FIELD("array"));
+                }
+                if (!ts_node_is_null(fn_callee) &&
+                    strcmp(ts_node_type(fn_callee), "member_access_expression") == 0) {
+                    TSNode object = ts_node_child_by_field_name(fn_callee, TS_FIELD("object"));
+                    const char *object_kind = ts_node_is_null(object) ? "" : ts_node_type(object);
+                    if (strcmp(object_kind, "me_expression") == 0 ||
+                        strcmp(object_kind, "myclass_expression") == 0) {
+                        call.receiver_type = cbm_arena_strndup(ctx->arena, "", 0);
+                    }
+                }
             }
 
             TSNode args = ts_node_child_by_field_name(node, TS_FIELD("arguments"));

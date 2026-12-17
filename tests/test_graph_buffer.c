@@ -106,6 +106,116 @@ TEST(gbuf_swift_declaration_and_extension_keep_both_markers) {
     PASS();
 }
 
+TEST(gbuf_partial_class_keeps_losing_partial_base_classes) {
+    /* VB.NET partial classes: the same-file collision rule keeps the LAST
+     * partial's span/props; the Inherits clause usually sits in an earlier
+     * partial. Its base_classes must survive on the winning node. */
+    const char *with_bases = "{\"base_classes\":[\"RMHomeConstBase\"],\"partial\":\"true\"}";
+    const char *empty_partial = "{\"variants\":[],\"partial\":\"true\"}";
+    const char *with_other = "{\"base_classes\":[\"ICloneable\"],\"partial\":\"true\"}";
+    /* 1. bases in the losing (earlier) partial → unioned into the winner */
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    cbm_gbuf_upsert_node(gb, "Class", "RMHomeConst", "test.Mod.RMHomeConst", "RMHomeConst.vb", 34,
+                         41, with_bases);
+    cbm_gbuf_upsert_node(gb, "Class", "RMHomeConst", "test.Mod.RMHomeConst", "RMHomeConst.vb", 45,
+                         54, empty_partial);
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gb, "test.Mod.RMHomeConst");
+    ASSERT_NOT_NULL(n);
+    ASSERT_EQ(n->start_line, 45); /* last partial wins the span */
+    ASSERT_NOT_NULL(strstr(n->properties_json, "\"base_classes\":[\"RMHomeConstBase\"]"));
+    cbm_gbuf_free(gb);
+    /* 2. both partials carry bases → union without duplicates */
+    gb = cbm_gbuf_new("test", "/tmp");
+    cbm_gbuf_upsert_node(gb, "Class", "C", "test.Mod.C", "C.vb", 10, 20, with_bases);
+    cbm_gbuf_upsert_node(gb, "Class", "C", "test.Mod.C", "C.vb", 30, 40, with_other);
+    cbm_gbuf_upsert_node(gb, "Class", "C", "test.Mod.C", "C.vb", 50, 60, with_bases);
+    n = cbm_gbuf_find_by_qn(gb, "test.Mod.C");
+    ASSERT_NOT_NULL(n);
+    ASSERT_NOT_NULL(strstr(n->properties_json, "\"RMHomeConstBase\""));
+    ASSERT_NOT_NULL(strstr(n->properties_json, "\"ICloneable\""));
+    ASSERT_NULL(strstr(n->properties_json, "\"RMHomeConstBase\",\"RMHomeConstBase\""));
+    cbm_gbuf_free(gb);
+    /* 3. winner already has the only bases → props unchanged in content */
+    gb = cbm_gbuf_new("test", "/tmp");
+    cbm_gbuf_upsert_node(gb, "Class", "C", "test.Mod.C", "C.vb", 10, 20, empty_partial);
+    cbm_gbuf_upsert_node(gb, "Class", "C", "test.Mod.C", "C.vb", 30, 40, with_bases);
+    n = cbm_gbuf_find_by_qn(gb, "test.Mod.C");
+    ASSERT_NOT_NULL(n);
+    ASSERT_NOT_NULL(strstr(n->properties_json, "\"base_classes\":[\"RMHomeConstBase\"]"));
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+TEST(gbuf_non_partial_collision_keeps_one_base) {
+    /* Two same-named classes in one file that are NOT partial parts (Python
+     * classes in try/except branches, C++ types under #if): the winner keeps
+     * only its own base list; the loser's base must not leak onto it. */
+    const char *first = "{\"base_classes\":[\"BaseA\"]}";
+    const char *second = "{\"base_classes\":[\"BaseB\"]}";
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    cbm_gbuf_upsert_node(gb, "Class", "Dup", "test.mod.Dup", "dup.py", 10, 20, first);
+    cbm_gbuf_upsert_node(gb, "Class", "Dup", "test.mod.Dup", "dup.py", 30, 40, second);
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gb, "test.mod.Dup");
+    ASSERT_NOT_NULL(n);
+    ASSERT_EQ(n->start_line, 30);
+    ASSERT_NOT_NULL(strstr(n->properties_json, "\"base_classes\":[\"BaseB\"]"));
+    ASSERT_NULL(strstr(n->properties_json, "BaseA"));
+    cbm_gbuf_free(gb);
+    /* One part marked partial, the other not: still no union. */
+    gb = cbm_gbuf_new("test", "/tmp");
+    cbm_gbuf_upsert_node(gb, "Class", "Dup", "test.mod.Dup", "dup.vb", 10, 20,
+                         "{\"base_classes\":[\"BaseA\"],\"partial\":\"true\"}");
+    cbm_gbuf_upsert_node(gb, "Class", "Dup", "test.mod.Dup", "dup.vb", 30, 40, second);
+    n = cbm_gbuf_find_by_qn(gb, "test.mod.Dup");
+    ASSERT_NOT_NULL(n);
+    ASSERT_NOT_NULL(strstr(n->properties_json, "\"base_classes\":[\"BaseB\"]"));
+    ASSERT_NULL(strstr(n->properties_json, "BaseA"));
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+TEST(gbuf_partial_class_merge_stress) {
+    /* Scale repro for the 3E crash: many same-QN collisions with and
+     * without base_classes, mixed spans and labels, one buffer. ASan
+     * catches a heap slip the happy-path test cannot see. */
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    ASSERT_NOT_NULL(gb);
+    char props[256];
+    for (int i = 0; i < 20000; i++) {
+        int qn = i % 97; /* ~206 collisions per QN */
+        char name[32];
+        snprintf(name, sizeof(name), "test.Mod.C%d", qn);
+        switch (i % 4) {
+        case 0:
+            snprintf(props, sizeof(props), "{\"base_classes\":[\"Base%d\"],\"partial\":\"true\"}",
+                     qn % 5);
+            break;
+        case 1:
+            snprintf(
+                props, sizeof(props),
+                "{\"base_classes\":[\"Base%d\",\"IFoo\"],\"variants\":[],\"partial\":\"true\"}",
+                qn % 5);
+            break;
+        case 2:
+            snprintf(props, sizeof(props), "{\"lines\":%d,\"partial\":\"true\"}", i);
+            break;
+        default:
+            snprintf(props, sizeof(props), "{\"partial\":\"true\"}");
+            break;
+        }
+        ASSERT_GT(cbm_gbuf_upsert_node(gb, "Class", name, name, "C.vb", i + 1, i + 2, props), 0);
+    }
+    for (int qn = 0; qn < 97; qn++) {
+        char name[32];
+        snprintf(name, sizeof(name), "test.Mod.C%d", qn);
+        const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gb, name);
+        ASSERT_NOT_NULL(n);
+        ASSERT_NOT_NULL(strstr(n->properties_json, "\"base_classes\""));
+    }
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 TEST(gbuf_find_by_id) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
     int64_t id = cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "foo.go", 1, 5, "{}");
@@ -355,14 +465,15 @@ TEST(gbuf_calls_edge_keeps_earliest_call_site) {
                          "\"candidates\":1,\"args\":[{\"i\":0,\"e\":\"a\"}],\"line\":10}";
     const char *par_20 = "{\"callee\":\"Helper\",\"confidence\":0.95,\"strategy\":\"same_module\","
                          "\"candidates\":1,\"args\":[{\"i\":0,\"e\":\"b\"}],\"line\":20}";
-    const char *pairs[][2] = {{seq_10, seq_20}, {seq_20, seq_10}, {par_10, par_20}, {par_20, par_10}};
+    const char *pairs[][2] = {
+        {seq_10, seq_20}, {seq_20, seq_10}, {par_10, par_20}, {par_20, par_10}};
     const char *want[] = {seq_10, seq_10, par_10, par_10};
 
     for (int i = 0; i < 4; i++) {
         cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
         int64_t a = cbm_gbuf_upsert_node(gb, "Function", "Main", "pkg.Main", "f.go", 1, 30, "{}");
-        int64_t b = cbm_gbuf_upsert_node(gb, "Function", "Helper", "pkg.Helper", "f.go", 31, 35,
-                                         "{}");
+        int64_t b =
+            cbm_gbuf_upsert_node(gb, "Function", "Helper", "pkg.Helper", "f.go", 31, 35, "{}");
         cbm_gbuf_insert_edge(gb, a, b, "CALLS", pairs[i][0]);
         cbm_gbuf_insert_edge(gb, a, b, "CALLS", pairs[i][1]);
 
@@ -378,7 +489,8 @@ TEST(gbuf_calls_edge_keeps_earliest_call_site) {
 
 /* A higher confidence still outranks an earlier line. */
 TEST(gbuf_calls_edge_confidence_outranks_line) {
-    const char *early = "{\"callee\":\"f\",\"confidence\":0.40,\"strategy\":\"registry\",\"line\":3}";
+    const char *early =
+        "{\"callee\":\"f\",\"confidence\":0.40,\"strategy\":\"registry\",\"line\":3}";
     const char *late = "{\"callee\":\"f\",\"confidence\":0.95,\"strategy\":\"lsp\",\"line\":40}";
 
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
@@ -1571,6 +1683,9 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_upsert_node);
     RUN_TEST(gbuf_upsert_updates);
     RUN_TEST(gbuf_swift_declaration_and_extension_keep_both_markers);
+    RUN_TEST(gbuf_partial_class_keeps_losing_partial_base_classes);
+    RUN_TEST(gbuf_non_partial_collision_keeps_one_base);
+    RUN_TEST(gbuf_partial_class_merge_stress);
     RUN_TEST(gbuf_find_by_id);
     RUN_TEST(gbuf_find_by_label);
     RUN_TEST(gbuf_find_by_name);

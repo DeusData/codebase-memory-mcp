@@ -14430,6 +14430,401 @@ TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment) {
     PASS();
 }
 
+/* ── VB.NET receiver-type call resolution ──────────────────────────
+ * The 3E generated-code audit (BUG-cbm-vbnet-call-resolution): a VB.NET
+ * member call binds by its bare method name, so a call on a typed variable
+ * lands on a same-named method of an unrelated class (P1), a framework
+ * receiver lands on a test double (P2) and System.String.Format lands on a
+ * project DisplayFormatter.Format (P3). Extraction records the receiver's
+ * declared type (CBMCall.receiver_type); the resolve paths bind the owner
+ * that type names or refuse the name-only guess. Sequential and parallel
+ * twins keep pass_calls.c / pass_parallel.c in parity. */
+
+static void vb_write_pad_files(const char *tmp, int count) {
+    for (int i = 0; i < count; i++) {
+        char name[64];
+        char body[192];
+        snprintf(name, sizeof(name), "pad/Pad%d.vb", i);
+        snprintf(body, sizeof(body),
+                 "Public Class Pad%d\n    Public Function Get%d() As Integer\n        Return %d\n"
+                 "    End Function\nEnd Class\n",
+                 i, i, i);
+        write_temp_file(tmp, name, body);
+    }
+}
+
+static cbm_store_t *vb_run_fixture(const char *tmp, char *db_path, size_t db_path_cap,
+                                   const char **project_out, cbm_pipeline_t **pipe_out,
+                                   bool parallel) {
+    if (parallel) {
+        vb_write_pad_files(tmp, 56);
+    }
+    snprintf(db_path, db_path_cap, "%s/vb.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return NULL;
+    }
+    if (cbm_pipeline_run(p) != 0) {
+        cbm_pipeline_free(p);
+        return NULL;
+    }
+    *project_out = cbm_pipeline_project_name(p);
+    *pipe_out = p;
+    return cbm_store_open_path(db_path);
+}
+
+static int vb_assert_receiver_repro(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_recv_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* The acceptance repro: two classes with a same-named method, the caller
+     * declares its receiver As HelperB. The edge must name HelperB.Run. */
+    write_temp_file(tmp, "FileA.vb",
+                    "Public Class HelperA\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "FileB.vb",
+                    "Public Class HelperB\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "FileC.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim h As HelperB = New HelperB()\n"
+                    "        h.Run(1)\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".HelperB.Run", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".HelperA.Run", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_receiver_type_binds_declared_owner) {
+    ASSERT_EQ(vb_assert_receiver_repro(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel) {
+    ASSERT_EQ(vb_assert_receiver_repro(true), 0);
+    PASS();
+}
+
+/* The declared type alone is not enough: `Dim d As DerivedHelper` + `d.Run()`
+ * with Run declared in BaseHelper must still bind, through the declared
+ * type's Inherits closure. */
+static int vb_assert_inherited_receiver(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_inh_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Helpers.vb",
+                    "Public Class BaseHelper\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class DerivedHelper\n    Inherits BaseHelper\nEnd Class\n"
+                    "Public Class OtherHelper\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "FileC.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim d As DerivedHelper = New DerivedHelper()\n"
+                    "        d.Run(1)\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".BaseHelper.Run", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".OtherHelper.Run", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_receiver_type_binds_inherited_member) {
+    ASSERT_EQ(vb_assert_inherited_receiver(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel) {
+    ASSERT_EQ(vb_assert_inherited_receiver(true), 0);
+    PASS();
+}
+
+static int vb_assert_me_chain_refuses_name_guess(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_me_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* P2: Me.LogMgr.Debug(...) — LogMgr is a framework type (unindexed), the
+     * class declares no such member. Two project Debug methods exist, one a
+     * test double: NO Debug edge may be written, unresolved beats wrong.
+     * Imports System makes the file's import map non-empty, the shape that
+     * took the resolve_multi_with_imports path in the live graph. */
+    write_temp_file(tmp, "Tests/Fakes.vb",
+                    "Public Class FakeLogMgr\n    Public Sub Debug(msg As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Other/OtherLogger.vb",
+                    "Public Class OtherLogger\n    Public Sub Debug(msg As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Worker.vb",
+                    "Imports System\n"
+                    "Public Class Worker\n    Public Sub Go()\n"
+                    "        Me.LogMgr.Debug(\"x\")\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".FakeLogMgr.Debug", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".OtherLogger.Debug", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess) {
+    ASSERT_EQ(vb_assert_me_chain_refuses_name_guess(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess_parallel) {
+    ASSERT_EQ(vb_assert_me_chain_refuses_name_guess(true), 0);
+    PASS();
+}
+
+static int vb_assert_type_root_refuses_name_guess(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_tyroot_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* P3: String.Format(...) — the root names System.String, not a project
+     * class. Two project Format methods exist: the call must stay unresolved
+     * rather than bind whichever Format the name pick ranks first. Imports
+     * System reproduces the import-reachable fallback of the live graph. */
+    write_temp_file(tmp, "Fmt/DisplayFormatter.vb",
+                    "Public Class DisplayFormatter\n"
+                    "    Public Shared Function Format(value As String) As String\n"
+                    "        Return value\n    End Function\nEnd Class\n");
+    write_temp_file(tmp, "Fmt2/OtherFormatter.vb",
+                    "Public Class OtherFormatter\n"
+                    "    Public Shared Function Format(value As Integer) As String\n"
+                    "        Return \"\"\n    End Function\nEnd Class\n");
+    write_temp_file(tmp, "App.vb",
+                    "Imports System\n"
+                    "Public Class App\n    Public Sub Go()\n"
+                    "        Dim s As String = String.Format(\"x\")\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".App.Go", ".DisplayFormatter.Format", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".App.Go", ".OtherFormatter.Format", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_type_root_refuses_name_guess) {
+    ASSERT_EQ(vb_assert_type_root_refuses_name_guess(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_type_root_refuses_name_guess_parallel) {
+    ASSERT_EQ(vb_assert_type_root_refuses_name_guess(true), 0);
+    PASS();
+}
+
+/* ── VB.NET member-access never binds a Field by name (R1–R5) ──────────
+ * TZ member-access-resolution: `CmHomeConstBase.ADD` collected 6,115 bogus
+ * USAGE edges because `list.Add(x)` / `x.Count` member halves resolved to a
+ * project Field by bare name. The fixture pins every rule: R1 member-access
+ * call/ref never binds a Field by name, R2 a qualified receiver (direct or
+ * through Inherits) keeps its bind, R3 a bare const reference keeps its
+ * bind, R4 bare indexing of a Field keeps its USAGE. */
+
+static int count_usages_with(cbm_store_t *s, const char *project, const char *src_suffix,
+                             const char *tgt_suffix) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    cbm_store_find_edges_by_type(s, project, "USAGE", &edges, &edge_count);
+    int hits = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        if (cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK) {
+            size_t sl = strlen(src.qualified_name);
+            size_t tl = strlen(tgt.qualified_name);
+            size_t ss = strlen(src_suffix);
+            size_t ts = strlen(tgt_suffix);
+            if (sl >= ss && tl >= ts && strcmp(src.qualified_name + sl - ss, src_suffix) == 0 &&
+                strcmp(tgt.qualified_name + tl - ts, tgt_suffix) == 0) {
+                hits++;
+            }
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    if (edges)
+        cbm_store_free_edges(edges, edge_count);
+    return hits;
+}
+
+static int vb_assert_member_access_rules(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_member_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Const/ModConst.vb",
+                    "Public Class ModConst\n"
+                    "    Public Const ADD As String = \"Add \"\n"
+                    "    Public Const COUNT As String = \"Count \"\n"
+                    "End Class\n"
+                    "Public Class DerivedConst\n"
+                    "    Inherits ModConst\n"
+                    "End Class\n");
+    /* One sub per rule form: USAGE edges dedupe by (source, target), so the
+     * forms share one caller only through separate subs. */
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public items(2) As String\n"
+                    "    Public Sub GoBare()\n"
+                    "        Dim s = ADD & \"y\"\n"
+                    "        items(0) = \"z\"\n"
+                    "    End Sub\n"
+                    "    Public Sub GoQualified()\n"
+                    "        Dim q = ModConst.ADD\n"
+                    "    End Sub\n"
+                    "    Public Sub GoDerived()\n"
+                    "        Dim d = DerivedConst.ADD\n"
+                    "    End Sub\n"
+                    "    Public Sub GoPhantoms()\n"
+                    "        Dim list As New List(Of String)\n"
+                    "        list.Add(\"x\")\n"
+                    "        Dim n = list.Count\n"
+                    "        Me.Add(\"y\")\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+
+    /* R1: no member-access USAGE onto a Field by name. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoPhantoms", ".ModConst.COUNT"), 0);
+    ASSERT_EQ(count_usages_with(s, project, ".GoPhantoms", ".ModConst.ADD"), 0);
+    /* R3: a bare Const reference in an expression keeps its bind. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoBare", ".ModConst.ADD"), 1);
+    /* R2: qualified receivers keep theirs — directly and through Inherits. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoQualified", ".ModConst.ADD"), 1);
+    ASSERT_EQ(count_usages_with(s, project, ".GoDerived", ".ModConst.ADD"), 1);
+    /* R4: bare indexing of the caller's own Field keeps its USAGE. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoBare", ".Caller.items"), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_member_access_never_binds_field_by_name) {
+    ASSERT_EQ(vb_assert_member_access_rules(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_never_binds_field_by_name_parallel) {
+    ASSERT_EQ(vb_assert_member_access_rules(true), 0);
+    PASS();
+}
+
+/* The ownership closure is memoized per class before resolve: an Inherits
+ * chain deeper than the old per-reference walk cap (8) still binds, and a
+ * chain past the precomputed walk depth (32) marks the closure truncated,
+ * which must fail OPEN — a partial closure keeps the binding instead of
+ * suppressing it. */
+static void vb_write_inherits_chain(const char *tmp, const char *rel, const char *prefix,
+                                    int depth) {
+    char src[8192]; /* depth <= 40 fits with room */
+    size_t pos = (size_t)snprintf(src, sizeof(src),
+                                  "Public Class %s0\n    Public Const TAG As String = \"t\"\n"
+                                  "End Class\n",
+                                  prefix);
+    for (int i = 1; i <= depth; i++) {
+        pos += (size_t)snprintf(src + pos, sizeof(src) - pos,
+                                "Public Class %s%d\n    Inherits %s%d\nEnd Class\n", prefix, i,
+                                prefix, i - 1);
+    }
+    write_temp_file(tmp, rel, src);
+}
+
+static int vb_assert_deep_chain(bool parallel, int depth) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_deep_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    vb_write_inherits_chain(tmp, "Deep.vb", "D", depth);
+    char caller[256];
+    snprintf(caller, sizeof(caller),
+             "Public Class Caller\n    Public Sub Go()\n        Dim v = D%d.TAG\n    End Sub\n"
+             "End Class\n",
+             depth);
+    write_temp_file(tmp, "Caller.vb", caller);
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_usages_with(s, project, ".Go", ".D0.TAG"), 1);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_member_access_deep_inherits_chain) {
+    ASSERT_EQ(vb_assert_deep_chain(false, 10), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_deep_inherits_chain_parallel) {
+    ASSERT_EQ(vb_assert_deep_chain(true, 10), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_truncated_closure_fails_open) {
+    ASSERT_EQ(vb_assert_deep_chain(false, 40), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_truncated_closure_fails_open_parallel) {
+    ASSERT_EQ(vb_assert_deep_chain(true, 40), 0);
+    PASS();
+}
+
 /* Fixture for the #1928 cross-language reference-guard probes (sequential and
  * parallel twins). pad_files > 0 adds filler files to push the index over the
  * parallel-pipeline threshold, since USAGE/WRITES/READS have one resolver per
@@ -41494,8 +41889,8 @@ TEST(pipeline_lsp_index_empty_leaf_row_keeps_the_index_complete) {
 /* PHP's check for a receiver typed as a class the index does not hold read
  * every row of the file for every call it was asked about. It now reads the
  * per-file index. php_receiver_check_work counts index lookups plus rows read
- * by a scan (counted inside the scan) for one PHP method of `n` calls on such a receiver, each of which
- * the name resolver would bind to the one project method of that name. */
+ * by a scan (counted inside the scan) for one PHP method of `n` calls on such a receiver, each of
+ * which the name resolver would bind to the one project method of that name. */
 static uint64_t php_receiver_check_work(int n, int *edges_to_project_method) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_php_check_XXXXXX");
@@ -42093,6 +42488,20 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed);
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed_parallel);
     RUN_TEST(pipeline_go_parallel_field_hint_requires_owner_segment);
+    RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner);
+    RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member);
+    RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel);
+    RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel);
+    RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess);
+    RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess_parallel);
+    RUN_TEST(pipeline_vb_type_root_refuses_name_guess);
+    RUN_TEST(pipeline_vb_type_root_refuses_name_guess_parallel);
+    RUN_TEST(pipeline_vb_member_access_never_binds_field_by_name);
+    RUN_TEST(pipeline_vb_member_access_never_binds_field_by_name_parallel);
+    RUN_TEST(pipeline_vb_member_access_deep_inherits_chain);
+    RUN_TEST(pipeline_vb_member_access_deep_inherits_chain_parallel);
+    RUN_TEST(pipeline_vb_member_access_truncated_closure_fails_open);
+    RUN_TEST(pipeline_vb_member_access_truncated_closure_fails_open_parallel);
     RUN_TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment);
     RUN_TEST(pipeline_go_multi_init_nodes_survive);
     RUN_TEST(pipeline_go_init_lsp_edges_per_file);

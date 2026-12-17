@@ -4200,6 +4200,37 @@ static bool node_text_is(TSNode n, const char *source, const char *word) {
            memcmp(source + ts_node_start_byte(n), word, len) == 0;
 }
 
+/* Case-insensitive node_text_is (VB keywords come in any case). */
+static bool node_text_is_ci(TSNode n, const char *source, const char *word) {
+    size_t len = strlen(word);
+    if (ts_node_end_byte(n) - ts_node_start_byte(n) != len) {
+        return false;
+    }
+    const char *text = source + ts_node_start_byte(n);
+    for (size_t i = 0; i < len; i++) {
+        if (tolower((unsigned char)text[i]) != tolower((unsigned char)word[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* The declaration carries the partial-type modifier: VB `Partial Class`
+ * (member_modifier children, any case) or C# `partial class` (modifier
+ * children). Extraction records it as the "partial" extra prop so the graph
+ * buffer unions base_classes only across parts of one partial type. */
+static bool class_is_partial(TSNode decl, const char *source, CBMLanguage lang) {
+    const char *modifier_kind = lang == CBM_LANG_CSHARP ? "modifier" : "member_modifier";
+    uint32_t n = ts_node_child_count(decl);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode m = ts_node_child(decl, i);
+        if (strcmp(ts_node_type(m), modifier_kind) == 0 && node_text_is_ci(m, source, "partial")) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Java / C# visibility is a keyword on the declaration, not the case of its
  * first letter. Exported = reachable from another package (Java) or assembly
  * (C#): `public`, or `protected` (C# `protected internal` too, but not
@@ -10932,6 +10963,16 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
         }
     }
     def.base_classes = class_base_names(a, node, ctx->source, ctx->language);
+    if ((ctx->language == CBM_LANG_VISUALBASIC || ctx->language == CBM_LANG_CSHARP) &&
+        class_is_partial(node, ctx->source, ctx->language)) {
+        const char **props = cbm_arena_alloc(a, (PAIR_LEN + SKIP_ONE) * sizeof(*props));
+        if (props) {
+            props[0] = "partial";
+            props[1] = "true";
+            props[2] = NULL;
+            def.extra_props = props;
+        }
+    }
     if (ctx->language == CBM_LANG_PHP) {
         extract_php_member_bases(ctx, a, node, &def);
     }
