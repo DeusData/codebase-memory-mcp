@@ -6294,7 +6294,10 @@ static const cbm_gbuf_node_t *go_resolve_wrapped_ref(
                              (int)(oqn_dot - outer_node->qualified_name),
                              outer_node->qualified_name, member);
             if (n > 0 && (size_t)n < sizeof(sibling_qn)) {
-                const cbm_gbuf_node_t *sib = cbm_gbuf_find_by_qn(gbuf, sibling_qn);
+                /* A composed QN is a name guess: a typed-only node is absent
+                 * here, so the package fallback below decides as on a graph
+                 * without it (cbm_registry_add_typed_only). */
+                const cbm_gbuf_node_t *sib = cbm_gbuf_find_named_by_qn(gbuf, sibling_qn);
                 if (sib && sib->label && strcmp(sib->label, "Method") == 0) {
                     return sib;
                 }
