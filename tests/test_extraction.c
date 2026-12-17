@@ -8610,6 +8610,99 @@ TEST(html_embedded_scripts_past_block_cap_issue2388) {
     PASS();
 }
 
+/* Build `<script data-a0 ... data-aN-1 LAST>BODY</script>\n` in a fresh
+ * heap buffer, so LAST sits past every data- attribute. */
+static char *wide_script_tag(int attrs, const char *last, const char *body) {
+    size_t sz = (size_t)attrs * 16 + strlen(last) + strlen(body) + 64;
+    char *src = malloc(sz);
+    if (!src) {
+        return NULL;
+    }
+    int n = snprintf(src, sz, "<script");
+    size_t pos = (size_t)n;
+    for (int i = 0; i < attrs; i++) {
+        n = snprintf(src + pos, sz - pos, " data-a%d", i);
+        if (n < 0 || pos + (size_t)n >= sz) {
+            free(src);
+            return NULL;
+        }
+        pos += (size_t)n;
+    }
+    n = snprintf(src + pos, sz - pos, "%s%s>%s</script>\n", last[0] ? " " : "", last, body);
+    if (n < 0 || pos + (size_t)n >= sz) {
+        free(src);
+        return NULL;
+    }
+    return src;
+}
+
+/* #2388: the <script> attribute walk kept its pending nodes in a 128-slot
+ * stack and refused the whole block once a start tag had about that many
+ * attributes, so its definitions and calls never reached the graph. 5000
+ * attributes leave no room for any fixed cap. Every attribute is still read:
+ * lang="ts" past them selects TypeScript (the interface only parses there),
+ * and src=, a non-program type= or an unknown lang= past them still keeps the
+ * body out. */
+TEST(embedded_script_wide_start_tag_issue2388) {
+    enum { ATTRS = 5000 };
+    static const struct {
+        CBMLanguage language;
+        const char *path;
+    } plain[] = {{CBM_LANG_HTML, "wide.html"}, {CBM_LANG_SVELTE, "Wide.svelte"}};
+    char *src = NULL;
+    CBMFileResult *r = NULL;
+    for (int i = 0; i < 2; i++) {
+        src = wide_script_tag(ATTRS, "", "function wide() { target(); }");
+        ASSERT_NOT_NULL(src);
+        r = extract(src, plain[i].language, "t", plain[i].path);
+        free(src);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_EQ(count_defs_with_label(r, "Function"), 1);
+        ASSERT_EQ(count_defs_named(r, "Function", "wide"), 1);
+        ASSERT_EQ(count_calls_named(r, "target"), 1);
+        cbm_free_result(r);
+    }
+
+    src = wide_script_tag(ATTRS, "lang=\"ts\"",
+                          "interface Shape { w: number }\n"
+                          "function typed(s: Shape): void { target(); }");
+    ASSERT_NOT_NULL(src);
+    r = extract(src, CBM_LANG_VUE, "t", "Wide.vue");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Interface"), 1);
+    ASSERT_EQ(count_defs_named(r, "Interface", "Shape"), 1);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), 1);
+    ASSERT_EQ(count_defs_named(r, "Function", "typed"), 1);
+    ASSERT_EQ(count_calls_named(r, "target"), 1);
+    cbm_free_result(r);
+
+    static const struct {
+        CBMLanguage language;
+        const char *path;
+        const char *last;
+    } refusing[] = {
+        {CBM_LANG_VUE, "Refused.vue", "src=\"vendor.js\""},
+        {CBM_LANG_VUE, "Refused.vue", "type=\"application/json\""},
+        {CBM_LANG_VUE, "Refused.vue", "lang=\"coffee\""},
+        {CBM_LANG_HTML, "refused.html", "type=\"application/json\""},
+    };
+    for (int i = 0; i < 4; i++) {
+        src = wide_script_tag(ATTRS, refusing[i].last, "function hidden() { forbidden(); }");
+        ASSERT_NOT_NULL(src);
+        r = extract(src, refusing[i].language, "t", refusing[i].path);
+        free(src);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_EQ(count_defs_with_label(r, "Function"), 0);
+        ASSERT_EQ(r->calls.count, 0);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 /* Astro's frontmatter fence and <script> bodies are TypeScript by default: an
  * interface and typed signatures parse, and both blocks contribute in
  * host-file coordinates. */
@@ -20275,6 +20368,7 @@ SUITE(extraction) {
     RUN_TEST(html_embedded_structure_issue1807);
     RUN_TEST(html_embedded_scripts_past_wide_page_issue2388);
     RUN_TEST(html_embedded_scripts_past_block_cap_issue2388);
+    RUN_TEST(embedded_script_wide_start_tag_issue2388);
     RUN_TEST(astro_embedded_structure_issue1807);
     RUN_TEST(html_imports_basic);
 
