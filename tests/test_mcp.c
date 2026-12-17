@@ -2592,6 +2592,137 @@ TEST(server_handle_logs_request_without_params) {
     PASS();
 }
 
+static bool mcp_logged_field_matches(yyjson_val *record, const char *key, yyjson_val *expected) {
+    yyjson_val *logged = yyjson_obj_get(record, key);
+    if (!expected) {
+        return logged == NULL;
+    }
+    char number[CBM_SZ_32];
+    const char *want = yyjson_get_str(expected);
+    if (yyjson_is_int(expected)) {
+        snprintf(number, sizeof(number), "%lld", (long long)yyjson_get_sint(expected));
+        want = number;
+    }
+    return want && yyjson_is_str(logged) && strcmp(yyjson_get_str(logged), want) == 0;
+}
+
+TEST(server_handle_failed_request_logs_its_error) {
+    static const struct {
+        const char *request;
+        const char *outer;
+        const char *inner;
+        const char *message_key;
+    } cases[] = {
+        {"{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"tools/call\",\"params\":{\"name\":"
+         "\"trace_call_path\",\"arguments\":{\"function_name\":\"NonExistent\","
+         "\"project\":\"nonexistent\"}}}",
+         "result", "structuredContent", "error"},
+        {"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"unknown/method\"}", "error", NULL,
+         "message"},
+    };
+    CBMLogLevel prev_level = cbm_log_get_level();
+    CBMLogFormat prev_format = cbm_log_get_format();
+    cbm_log_set_level(CBM_LOG_DEBUG);
+    cbm_log_set_format(CBM_LOG_FORMAT_JSON);
+    cbm_log_set_sink_ex(mcp_capture_log, CBM_LOG_SINK_REPLACE);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        mcp_log_buf[0] = '\0';
+        char *resp = cbm_mcp_server_handle(srv, cases[i].request);
+        yyjson_doc *resp_doc = resp ? yyjson_read(resp, strlen(resp), 0) : NULL;
+        yyjson_doc *log_doc = yyjson_read(mcp_log_buf, strlen(mcp_log_buf), 0);
+        yyjson_val *outer = yyjson_obj_get(yyjson_doc_get_root(resp_doc), cases[i].outer);
+        yyjson_val *reason = cases[i].inner ? yyjson_obj_get(outer, cases[i].inner) : outer;
+        yyjson_val *message = yyjson_obj_get(reason, cases[i].message_key);
+        yyjson_val *record = yyjson_doc_get_root(log_doc);
+        ASSERT(yyjson_equals_str(yyjson_obj_get(record, "event"), "mcp.request"));
+        ASSERT_NOT_NULL(yyjson_get_str(message));
+        ASSERT(mcp_logged_field_matches(record, "error", message));
+        ASSERT(mcp_logged_field_matches(record, "error_code", yyjson_obj_get(reason, "code")));
+        yyjson_doc_free(log_doc);
+        yyjson_doc_free(resp_doc);
+        free(resp);
+    }
+
+    mcp_log_buf[0] = '\0';
+    char *ok = cbm_mcp_server_handle(srv, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/list\"}");
+    yyjson_doc *ok_log = yyjson_read(mcp_log_buf, strlen(mcp_log_buf), 0);
+    ASSERT(yyjson_equals_str(yyjson_obj_get(yyjson_doc_get_root(ok_log), "event"), "mcp.request"));
+    ASSERT_NULL(yyjson_obj_get(yyjson_doc_get_root(ok_log), "error"));
+    yyjson_doc_free(ok_log);
+    free(ok);
+
+    cbm_mcp_server_free(srv);
+    cbm_log_set_sink(NULL);
+    cbm_log_set_format(prev_format);
+    cbm_log_set_level(prev_level);
+    PASS();
+}
+
+TEST(server_handle_failed_request_log_cut_keeps_whole_characters) {
+    static const char two_byte_char[] = "\xc3\xa9";
+    const size_t width = sizeof(two_byte_char) - 1;
+    CBMLogLevel prev_level = cbm_log_get_level();
+    CBMLogFormat prev_format = cbm_log_get_format();
+    cbm_log_set_level(CBM_LOG_DEBUG);
+    cbm_log_set_format(CBM_LOG_FORMAT_JSON);
+    cbm_log_set_sink_ex(mcp_capture_log, CBM_LOG_SINK_REPLACE);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(st);
+    cbm_mcp_server_set_project(srv, "logcut");
+    cbm_store_upsert_project(st, "logcut", "/tmp/logcut");
+
+    bool straddled = false;
+    for (size_t pad = 0; pad < width; pad++) {
+        char aspect[CBM_SZ_512];
+        size_t len = pad;
+        memset(aspect, 'a', pad);
+        while (len < CBM_SZ_256 + pad) {
+            memcpy(aspect + len, two_byte_char, width);
+            len += width;
+        }
+        aspect[len] = '\0';
+        char request[CBM_SZ_1K];
+        snprintf(request, sizeof(request),
+                 "{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"tools/call\",\"params\":{"
+                 "\"name\":\"get_architecture\",\"arguments\":{\"project\":\"logcut\","
+                 "\"aspects\":[\"%s\"]}}}",
+                 aspect);
+        mcp_log_buf[0] = '\0';
+        char *resp = cbm_mcp_server_handle(srv, request);
+        yyjson_doc *resp_doc = resp ? yyjson_read(resp, strlen(resp), 0) : NULL;
+        yyjson_doc *log_doc = yyjson_read(mcp_log_buf, strlen(mcp_log_buf), 0);
+        yyjson_val *result = yyjson_obj_get(yyjson_doc_get_root(resp_doc), "result");
+        yyjson_val *structured = yyjson_obj_get(result, "structuredContent");
+        yyjson_val *record = yyjson_doc_get_root(log_doc);
+        const char *full = yyjson_get_str(yyjson_obj_get(structured, "error"));
+        const char *logged = yyjson_get_str(yyjson_obj_get(record, "error"));
+        ASSERT(yyjson_equals_str(yyjson_obj_get(record, "event"), "mcp.request"));
+        ASSERT_NOT_NULL(full);
+        ASSERT_NOT_NULL(logged);
+        size_t cut = strlen(logged);
+        ASSERT(strlen(full) >= CBM_SZ_256);
+        ASSERT(cut < CBM_SZ_256);
+        ASSERT(cut + width >= CBM_SZ_256);
+        ASSERT(strncmp(full, logged, cut) == 0);
+        ASSERT(((unsigned char)full[cut] & 0xC0) != 0x80);
+        straddled = straddled || ((unsigned char)full[CBM_SZ_256 - 1] & 0xC0) == 0x80;
+        yyjson_doc_free(log_doc);
+        yyjson_doc_free(resp_doc);
+        free(resp);
+    }
+    ASSERT(straddled);
+
+    cbm_mcp_server_free(srv);
+    cbm_log_set_sink(NULL);
+    cbm_log_set_format(prev_format);
+    cbm_log_set_level(prev_level);
+    PASS();
+}
+
 TEST(server_handle_unknown_method) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
 
@@ -31629,6 +31760,8 @@ SUITE(mcp) {
     RUN_TEST(server_handle_logs_request_without_params);
     RUN_TEST(server_handle_unknown_method);
     RUN_TEST(server_handle_discover_probe_logs_info);
+    RUN_TEST(server_handle_failed_request_logs_its_error);
+    RUN_TEST(server_handle_failed_request_log_cut_keeps_whole_characters);
 
     /* Server handle — edge cases */
     RUN_TEST(server_handle_invalid_json);

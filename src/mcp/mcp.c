@@ -23844,6 +23844,38 @@ static long long mcp_elapsed_us(struct timespec start, struct timespec end) {
            ((long long)(end.tv_nsec - start.tv_nsec) / MCP_MS_TO_US);
 }
 
+typedef struct {
+    char code[CBM_SZ_64];
+    char message[CBM_SZ_256];
+} mcp_error_reason_t;
+
+static void mcp_copy_bounded_utf8(char *out, size_t size, const char *text) {
+    snprintf(out, size, "%s", text);
+    cbm_utf8_trim_partial(out);
+}
+
+static mcp_error_reason_t mcp_error_reason(const char *json, const char *object_key) {
+    mcp_error_reason_t reason = {0};
+    yyjson_doc *doc = json ? yyjson_read(json, strlen(json), 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *holder = object_key ? yyjson_obj_get(root, object_key) : root;
+    yyjson_val *code = yyjson_obj_get(holder, "code");
+    yyjson_val *message = yyjson_obj_get(holder, "error");
+    if (!yyjson_is_str(message)) {
+        message = yyjson_obj_get(holder, "message");
+    }
+    if (yyjson_is_str(code)) {
+        mcp_copy_bounded_utf8(reason.code, sizeof(reason.code), yyjson_get_str(code));
+    } else if (yyjson_is_int(code)) {
+        snprintf(reason.code, sizeof(reason.code), "%lld", (long long)yyjson_get_sint(code));
+    }
+    if (yyjson_is_str(message)) {
+        mcp_copy_bounded_utf8(reason.message, sizeof(reason.message), yyjson_get_str(message));
+    }
+    yyjson_doc_free(doc);
+    return reason;
+}
+
 char *cbm_mcp_server_handle(cbm_mcp_server_t *srv, const char *line) {
     cbm_jsonrpc_request_t req = {0};
     if (cbm_jsonrpc_parse(line, &req) < 0) {
@@ -23879,6 +23911,7 @@ char *cbm_mcp_server_handle(cbm_mcp_server_t *srv, const char *line) {
     bool request_is_error = false;
     bool request_cancelled = false;
     bool request_timed_out = false;
+    mcp_error_reason_t request_error = {0};
 
     if (strcmp(req.method, "initialize") == 0) {
         result_json = cbm_mcp_initialize_response_for_profile(req.params_raw, srv->tool_profile);
@@ -23923,6 +23956,9 @@ char *cbm_mcp_server_handle(cbm_mcp_server_t *srv, const char *line) {
         cbm_diag_record_query(dur_us, is_err);
         handler_duration_us = mcp_elapsed_us(req_t0, t1);
         request_is_error = is_err;
+        if (is_err) {
+            request_error = mcp_error_reason(result_json, "structuredContent");
+        }
         request_cancelled = mcp_request_cancelled(srv);
         request_timed_out =
             result_json && strstr(result_json, "\"code\":\"request_timeout\"") != NULL;
@@ -23950,8 +23986,10 @@ char *cbm_mcp_server_handle(cbm_mcp_server_t *srv, const char *line) {
         long long duration_us = mcp_elapsed_us(req_t0, serialize_t1);
         /* server/discover is the modern connect probe. -32601 stays so the
          * client falls back to initialize; that miss is not an error (#2433). */
+        mcp_error_reason_t reason = mcp_error_reason(err_obj, NULL);
         cbm_log_mcp_request(req.method, NULL, strcmp(req.method, "server/discover") != 0,
-                            duration_us, handler_us, serialization_us, false, false);
+                            duration_us, handler_us, serialization_us, false, false, reason.code,
+                            reason.message);
         cbm_mcp_server_request_scope_end(srv);
         cbm_jsonrpc_request_free(&req);
         return err;
@@ -23971,8 +24009,9 @@ char *cbm_mcp_server_handle(cbm_mcp_server_t *srv, const char *line) {
         long long handler_us = mcp_elapsed_us(req_t0, serialize_t0);
         long long serialization_us = mcp_elapsed_us(serialize_t0, serialize_t1);
         long long duration_us = mcp_elapsed_us(req_t0, serialize_t1);
+        mcp_error_reason_t reason = mcp_error_reason(request_error_json, NULL);
         cbm_log_mcp_request(req.method, NULL, true, duration_us, handler_us, serialization_us,
-                            false, false);
+                            false, false, reason.code, reason.message);
         free(request_error_json);
         cbm_mcp_server_request_scope_end(srv);
         cbm_jsonrpc_request_free(&req);
@@ -23996,8 +24035,8 @@ char *cbm_mcp_server_handle(cbm_mcp_server_t *srv, const char *line) {
         handler_duration_us = duration_us - serialization_us;
     }
     cbm_log_mcp_request(req.method, request_tool_name, request_is_error, duration_us,
-                        handler_duration_us, serialization_us, request_cancelled,
-                        request_timed_out);
+                        handler_duration_us, serialization_us, request_cancelled, request_timed_out,
+                        request_error.code, request_error.message);
     free(request_tool_name);
     free(result_json);
     cbm_mcp_server_request_scope_end(srv);
