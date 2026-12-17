@@ -91,6 +91,11 @@ void cbm_daemon_runtime_service_set_ephemeral_linger_timeout_for_testing(uint32_
     atomic_store(&runtime_ephemeral_linger_timeout_seam, timeout_ms);
 }
 
+static atomic_bool runtime_skip_worker_drain_seam;
+void cbm_daemon_runtime_skip_worker_drain_for_testing(bool skip) {
+    atomic_store(&runtime_skip_worker_drain_seam, skip);
+}
+
 /* Connection-cap seams (flaky-ledger item 12): see runtime.h. */
 static atomic_bool runtime_hold_peer_waits_seam;
 void cbm_daemon_runtime_hold_peer_waits_for_testing(bool hold) {
@@ -274,6 +279,8 @@ struct cbm_daemon_runtime_service {
     size_t active_connections;
     bool control_slot_in_use;
     cbm_daemon_runtime_worker_t *eviction_victim;
+    /* Orders frame activity across workers under the service mutex. */
+    uint64_t frame_sequence;
 #ifdef _WIN32
     /* Only transport handles remain after the session and worker are freed. */
     cbm_daemon_ipc_connection_t *evicted_pipes[RUNTIME_MAX_CLIENTS_HARD];
@@ -337,7 +344,7 @@ struct cbm_daemon_runtime_worker {
     bool control_only;
     /* Shared with the overflow worker under service->mutex. */
     bool waiting_for_request;
-    uint64_t last_frame_ms;
+    uint64_t last_frame_sequence;
     atomic_bool done;
     cbm_daemon_ipc_connection_t *connection;
     cbm_daemon_client_id_t client_id;
@@ -2140,7 +2147,13 @@ static void runtime_worker_finish(cbm_daemon_runtime_worker_t *worker) {
         /* Off the service mutex: a peer that just received its final response
          * (hello rejection, disconnect acknowledgement) must be able to read
          * it before the handle closes; see cbm_daemon_ipc_connection_drain. */
-        cbm_daemon_ipc_connection_drain(worker->connection, RUNTIME_WORKER_DRAIN_TIMEOUT_MS);
+        uint32_t drain_timeout_ms = RUNTIME_WORKER_DRAIN_TIMEOUT_MS;
+#ifdef CBM_ENABLE_TEST_SEAMS
+        if (atomic_load(&runtime_skip_worker_drain_seam)) {
+            drain_timeout_ms = 0;
+        }
+#endif
+        cbm_daemon_ipc_connection_drain(worker->connection, drain_timeout_ms);
     }
     cbm_mutex_lock(&service->mutex);
     if (worker->connection) {
@@ -2463,9 +2476,7 @@ static bool runtime_worker_make_room(cbm_daemon_runtime_worker_t *worker) {
             if (candidate->admission_committed && candidate->waiting_for_request &&
                 !atomic_load_explicit(&candidate->application_response_inflight,
                                       memory_order_acquire) &&
-                (!victim || candidate->last_frame_ms < victim->last_frame_ms ||
-                 (candidate->last_frame_ms == victim->last_frame_ms &&
-                  candidate->client_id < victim->client_id))) {
+                (!victim || candidate->last_frame_sequence < victim->last_frame_sequence)) {
                 victim = candidate;
             }
         }
@@ -2507,12 +2518,14 @@ static void *runtime_connection_worker(void *opaque) {
     int received = cbm_daemon_ipc_receive_frame_bounded(
         worker->connection, runtime_first_frame_timeout_ms(service),
         CBM_DAEMON_ACTIVATION_SHUTDOWN_REQUEST_SIZE, &frame, &payload);
-    uint64_t first_frame_ms = cbm_now_ms();
     if (received != 1 || frame.type != CBM_DAEMON_FRAME_REQUEST) {
         free(payload);
         runtime_worker_finish(worker);
         return NULL;
     }
+    cbm_mutex_lock(&service->mutex);
+    worker->last_frame_sequence = ++service->frame_sequence;
+    cbm_mutex_unlock(&service->mutex);
     if (frame.flags == CBM_DAEMON_RUNTIME_OP_ACTIVATION_SHUTDOWN) {
         runtime_worker_handle_activation_shutdown(worker, payload, frame.length);
         free(payload);
@@ -2704,7 +2717,6 @@ static void *runtime_connection_worker(void *opaque) {
         return NULL;
     }
 
-    worker->last_frame_ms = first_frame_ms;
     bool keep_running = true;
     while (keep_running && runtime_worker_service_running(worker)) {
         memset(&frame, 0, sizeof(frame));
@@ -2718,7 +2730,7 @@ static void *runtime_connection_worker(void *opaque) {
         worker->waiting_for_request = false;
         bool evicted = service->eviction_victim == worker;
         if (received == 1) {
-            worker->last_frame_ms = cbm_now_ms();
+            worker->last_frame_sequence = ++service->frame_sequence;
         }
         cbm_mutex_unlock(&service->mutex);
         if (evicted) {
@@ -2796,7 +2808,7 @@ static void runtime_worker_reset_after_join(cbm_daemon_runtime_worker_t *worker)
     worker->in_use = false;
     worker->joining = false;
     worker->waiting_for_request = false;
-    worker->last_frame_ms = 0;
+    worker->last_frame_sequence = 0;
     worker->connection = NULL;
     worker->client_id = CBM_DAEMON_CLIENT_ID_INVALID;
     worker->peer_process_id = 0;

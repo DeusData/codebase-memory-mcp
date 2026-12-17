@@ -1148,8 +1148,14 @@ static int frontend_eviction_replay_child_run(const char *parent) {
     bool old_session_evicted =
         cbm_daemon_frontend_test_idle_evictions() == idle_evictions_before + 1U &&
         atomic_load_explicit(&fixture.application.session_cancels, memory_order_acquire) == 1;
-    cbm_usleep(100U * 1000U);
+    uint64_t idle_cycles = cbm_daemon_frontend_test_worker_idle_cycles();
+    idle_deadline = cbm_now_ms() + FRONTEND_EOF_TEST_REQUEST_TIMEOUT_MS;
+    while (old_session_evicted && cbm_daemon_frontend_test_worker_idle_cycles() == idle_cycles &&
+           cbm_now_ms() < idle_deadline) {
+        cbm_usleep(1000);
+    }
     bool no_idle_reconnect =
+        cbm_daemon_frontend_test_worker_idle_cycles() > idle_cycles &&
         atomic_load_explicit(&fixture.application.sessions_opened, memory_order_acquire) == 2 &&
         atomic_load_explicit(&fixture.application.session_cancels, memory_order_acquire) == 1 &&
         atomic_load_explicit(&fixture.application.initialize_requests, memory_order_acquire) == 1;

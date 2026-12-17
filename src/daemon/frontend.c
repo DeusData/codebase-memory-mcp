@@ -81,7 +81,7 @@ typedef struct {
     cbm_daemon_runtime_client_t *client;
     cbm_version_cohort_manager_t *cohort_manager;
     const cbm_daemon_frontend_session_config_t *session;
-    char *initialize_message;
+    frontend_item_t initialize_request;
     FILE *out;
     frontend_item_t queue[FRONTEND_QUEUE_CAPACITY];
     size_t head;
@@ -300,6 +300,12 @@ static void frontend_item_free(frontend_item_t *item) {
         free(item->id_str);
         memset(item, 0, sizeof(*item));
     }
+}
+
+static void frontend_response_reset(uint8_t **response, uint32_t *response_length) {
+    free(*response);
+    *response = NULL;
+    *response_length = 0;
 }
 
 static bool frontend_should_stop(frontend_state_t *state) {
@@ -584,18 +590,18 @@ static bool frontend_configure_client(cbm_daemon_runtime_client_t *client,
             CBM_DAEMON_RUNTIME_APPLICATION_OK) {
         return false;
     }
-    if (!state->initialize_message) {
+    if (!state->initialize_request.message) {
         return true;
     }
     /* The MCP client already received its initialize reply. Replay it only
      * on the daemon connection so the new session restores background work. */
     uint8_t *response = NULL;
     uint32_t length = 0;
-    bool initialized =
-        cbm_daemon_application_client_mcp(client, state->initialize_message, &response, &length,
-                                          timeout_ms) == CBM_DAEMON_RUNTIME_APPLICATION_OK &&
-        frontend_initialize_succeeded(response, length);
-    free(response);
+    bool initialized = cbm_daemon_application_client_mcp(client, state->initialize_request.message,
+                                                         &response, &length, timeout_ms) ==
+                           CBM_DAEMON_RUNTIME_APPLICATION_OK &&
+                       frontend_initialize_succeeded(response, length);
+    frontend_response_reset(&response, &length);
     return initialized;
 }
 
@@ -655,12 +661,6 @@ static bool frontend_recover_client(frontend_state_t *state, frontend_item_t *it
         (void)cbm_daemon_runtime_client_close(replacement, FRONTEND_CLOSE_TIMEOUT_MS);
     }
     return usable;
-}
-
-static void frontend_response_reset(uint8_t **response, uint32_t *response_length) {
-    free(*response);
-    *response = NULL;
-    *response_length = 0;
 }
 
 static void frontend_release_evicted_client(frontend_state_t *state) {
@@ -738,9 +738,9 @@ static void *frontend_worker(void *opaque) {
                                                   item.content_length_framed);
                 if (!failed && item.initialize &&
                     frontend_initialize_succeeded(response, response_length)) {
-                    free(state->initialize_message);
-                    state->initialize_message = item.message;
-                    item.message = NULL;
+                    frontend_item_free(&state->initialize_request);
+                    state->initialize_request = item;
+                    item = (frontend_item_t){0};
                 }
             }
         }
@@ -999,7 +999,7 @@ int cbm_daemon_frontend_mcp_run(cbm_daemon_runtime_client_t *client,
     for (size_t i = 0; i < FRONTEND_QUEUE_CAPACITY; i++) {
         frontend_item_free(&state.queue[i]);
     }
-    free(state.initialize_message);
+    frontend_item_free(&state.initialize_request);
     if (state.failed) {
         result = -1;
     }

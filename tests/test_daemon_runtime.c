@@ -3795,11 +3795,9 @@ TEST(daemon_runtime_capacity_evicts_oldest_idle_client) {
     }
     /* Refresh the oldest connection so eviction follows last activity, not
      * admission order. */
-    if (connected) {
-        cbm_usleep(10000);
-    }
     bool oldest_refreshed =
         connected && cbm_daemon_runtime_client_heartbeat(clients[0], RUNTIME_TEST_TIMEOUT_MS);
+    cbm_daemon_runtime_skip_worker_drain_for_testing(true);
     if (oldest_refreshed) {
         clients[3] = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
                                                        RUNTIME_TEST_TIMEOUT_MS, &results[3]);
@@ -3807,15 +3805,16 @@ TEST(daemon_runtime_capacity_evicts_oldest_idle_client) {
     } else {
         connected = false;
     }
+    /* The replacement can only claim the slot after victim cleanup. Its
+     * notice must still be readable even with an immediate drain deadline. */
+    bool victim_released = connected && cbm_daemon_runtime_service_wait_for_connections(
+                                            fixture.service, 3, RUNTIME_TEST_TIMEOUT_MS);
+    cbm_daemon_runtime_skip_worker_drain_for_testing(false);
 
     uint8_t *response = NULL;
     uint32_t response_length = 0;
     cbm_daemon_runtime_application_status_t evicted_status = CBM_DAEMON_RUNTIME_APPLICATION_OK;
-    if (connected) {
-#ifdef _WIN32
-        /* The next request may come after the normal two-second pipe drain. */
-        cbm_usleep(2100000);
-#endif
+    if (victim_released) {
         evicted_status = cbm_daemon_runtime_client_application_request(
             clients[1], request, sizeof(request), &response, &response_length,
             RUNTIME_TEST_TIMEOUT_MS);
@@ -3845,6 +3844,7 @@ TEST(daemon_runtime_capacity_evicts_oldest_idle_client) {
     ASSERT_TRUE(connected);
     ASSERT_EQ(results[3].status, CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED);
     ASSERT_TRUE(oldest_refreshed);
+    ASSERT_TRUE(victim_released);
     ASSERT_EQ(evicted_status, CBM_DAEMON_RUNTIME_APPLICATION_EVICTED);
     ASSERT_TRUE(survivor_usable);
     ASSERT_EQ(atomic_load(&context.opened), 4);

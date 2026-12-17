@@ -530,6 +530,9 @@ void cbm_daemon_runtime_set_containment_hook_for_testing(
  * in test time. UINT32_MAX restores the production constant; any other value
  * (0 = expire immediately) overrides. Process-global; reset it after use. */
 void cbm_daemon_runtime_service_set_ephemeral_linger_timeout_for_testing(uint32_t timeout_ms);
+/* Set the worker's final-response drain deadline to zero. Process-global;
+ * reset it after use. Parked eviction notices outlive this deadline. */
+void cbm_daemon_runtime_skip_worker_drain_for_testing(bool skip);
 /* Connection-cap seams (flaky-ledger item 12). While held, the two bounded
  * waits on a peer in the connection-cap path end only on that peer: a
  * connection that has not sent its first frame keeps its worker slot until it
