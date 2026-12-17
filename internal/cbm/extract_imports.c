@@ -3266,29 +3266,36 @@ static bool apply_script_attribute(CBMExtractCtx *ctx, TSNode attribute, CBMLang
  * whether and how an inline program is parsed off the <script> start tag.
  * *language enters holding the spec row's default and leaves holding the
  * grammar to parse with; an attribute-free block (Astro's frontmatter fence)
- * keeps the row's language rather than falling through to JavaScript. */
+ * keeps the row's language rather than falling through to JavaScript.
+ * Pre-order cursor walk that does not descend into an attribute: no
+ * pending-node stack, so a start tag with many attributes is still read in
+ * full instead of dropping the block (#2388). */
 static bool script_embedded_language(CBMExtractCtx *ctx, TSNode script, CBMLanguage *language) {
-    enum { SCRIPT_ATTR_STACK_CAP = 128 };
-    TSNode stack[SCRIPT_ATTR_STACK_CAP];
-    int top = 0;
-    stack[top++] = script;
-    while (top > 0) {
-        TSNode node = stack[--top];
-        if (strcmp(ts_node_type(node), "attribute") == 0) {
-            if (!apply_script_attribute(ctx, node, language)) {
-                return false;
-            }
+    TSTreeCursor cursor = ts_tree_cursor_new(script);
+    bool parse = true;
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        bool is_attribute = ts_node_is_named(node) && strcmp(ts_node_type(node), "attribute") == 0;
+        if (is_attribute && !apply_script_attribute(ctx, node, language)) {
+            parse = false;
+            break;
+        }
+        if (!is_attribute && ts_tree_cursor_goto_first_child(&cursor)) {
             continue;
         }
-        uint32_t count = ts_node_named_child_count(node);
-        if ((int)count > SCRIPT_ATTR_STACK_CAP - top) {
-            return false;
+        bool done = false;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                done = true;
+                break;
+            }
         }
-        for (int i = (int)count - 1; i >= 0; i--) {
-            stack[top++] = ts_node_named_child(node, (uint32_t)i);
+        if (done) {
+            break;
         }
     }
-    return true;
+    ts_tree_cursor_delete(&cursor);
+    return parse;
 }
 
 /* CFML's <cfscript> carries no attributes and its embedded language is fixed

@@ -628,11 +628,10 @@ static char *delta_generated_props(const char *props, const char *generated) {
  * failure. The incremental registry seed reads the verdict back
  * (cbm_node_is_test) so a re-resolved caller ranks a test definition below
  * real code exactly as the full build does; an absent key reads as false. */
-static char *delta_test_props(const char *props) {
-    static const char member[] = "\"is_test\":true";
+static char *delta_props_with(const char *props, const char *member) {
     size_t pl = props ? strlen(props) : 0;
     bool has_members = pl > PAIR_LEN && props[0] == '{' && props[pl - SKIP_ONE] == '}';
-    size_t cap = pl + sizeof(member) + CBM_SZ_4;
+    size_t cap = pl + strlen(member) + CBM_SZ_4;
     char *out = (char *)cbm_alloc(CBM_MEM_CLASS_OTHER, cap);
     if (!out) {
         return NULL;
@@ -643,6 +642,18 @@ static char *delta_test_props(const char *props) {
         snprintf(out, cap, "{%s}", member);
     }
     return out;
+}
+
+static char *delta_test_props(const char *props) {
+    return delta_props_with(props, "\"is_test\":true");
+}
+
+/* `props` with the name-strategy exclusion (cbm.h CBM_PROP_TYPED_ONLY), which
+ * the registry seed reads back (cbm_node_props_typed_only) so the proxy stays
+ * out of main's name strategies as its definition does in a full build. Same
+ * ownership as delta_test_props. */
+static char *delta_typed_only_props(const char *props) {
+    return delta_props_with(props, "\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"");
 }
 
 int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf) {
@@ -731,7 +742,8 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " CASE WHEN label = 'Method'"
             " AND instr(properties, '\"" CBM_PROP_GENERATED "\"') > 0"
             " THEN json_extract(properties, '$." CBM_PROP_GENERATED "') END,"
-            " instr(properties, '\"is_test\":true') > 0"
+            " instr(properties, '\"is_test\":true') > 0,"
+            " instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"') > 0"
             " FROM nodes"
             " WHERE project = ?1 AND label NOT IN"
             " ('Macro','Comment','Section','Branch','Commit','Tag')"
@@ -757,15 +769,21 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         const char *parent = (const char *)sqlite3_column_text(stmt, 8);
         const char *generated = (const char *)sqlite3_column_text(stmt, 9);
         bool is_test = sqlite3_column_int(stmt, 10) != 0;
+        bool typed_only = sqlite3_column_int(stmt, 11) != 0;
         char *owner_props =
             parent ? delta_owner_props(project, name, qn, parent, client_props) : NULL;
         const char *props = owner_props ? owner_props : (client_props ? client_props : "{}");
         char *generated_props = delta_generated_props(props, generated);
-        const char *seed_props = generated_props ? generated_props : props;
+        const char *marked_props = generated_props ? generated_props : props;
+        char *typed_props = typed_only ? delta_typed_only_props(marked_props) : NULL;
+        const char *seed_props = typed_props ? typed_props : marked_props;
         char *test_props = is_test ? delta_test_props(seed_props) : NULL;
-        if (is_test && !test_props) {
-            /* A proxy without its verdict would rank as production code;
-             * the run cannot be trusted, as with an id mismatch below. */
+        if ((is_test && !test_props) || (typed_only && !typed_props)) {
+            /* A proxy without its verdict would rank as production code, one
+             * without its exclusion would join the name strategies; the run
+             * cannot be trusted, as with an id mismatch below. */
+            cbm_free(CBM_MEM_CLASS_OTHER, test_props);
+            cbm_free(CBM_MEM_CLASS_OTHER, typed_props);
             cbm_free(CBM_MEM_CLASS_OTHER, generated_props);
             cbm_free(CBM_MEM_CLASS_OTHER, owner_props);
             sqlite3_finalize(stmt);
@@ -777,6 +795,7 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         int64_t got = cbm_gbuf_upsert_node(gbuf, label, name, qn, fp ? fp : "", start_line,
                                            end_line, test_props ? test_props : seed_props);
         cbm_free(CBM_MEM_CLASS_OTHER, test_props);
+        cbm_free(CBM_MEM_CLASS_OTHER, typed_props);
         cbm_free(CBM_MEM_CLASS_OTHER, generated_props);
         cbm_free(CBM_MEM_CLASS_OTHER, owner_props);
         if (got != id) {

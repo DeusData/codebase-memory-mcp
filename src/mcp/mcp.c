@@ -11501,7 +11501,10 @@ static bool trace_coverage_may_target_project(const trace_coverage_match_t *matc
     int count = 0;
     int rc = cbm_store_find_nodes_by_name(match->store, match->project, name, &nodes, &count);
     /* An unsuccessful lookup cannot prove that the callee is outside the
-     * project. Free the allocated result even when it contains zero rows. */
+     * project. Free the allocated result even when it contains zero rows.
+     * Every row is asked, typed-only ones too (cbm.h CBM_PROP_TYPED_ONLY): the
+     * question is whether ANY row could be the target, and its safe answer is
+     * yes, so no row is dropped first. */
     bool possible = rc != CBM_STORE_OK;
     for (int i = 0; i < count && !possible; i++) {
         const char *label = nodes[i].label;
@@ -11856,6 +11859,7 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
     cbm_node_t *nodes = NULL;
     int node_count = 0;
     cbm_store_find_nodes_by_name(store, project, func_name, &nodes, &node_count);
+    node_count = cbm_store_nodes_prefer_unmarked(nodes, node_count);
 
     if (node_count == 0) {
         cbm_node_t qn_node = {0};
@@ -11878,16 +11882,19 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         cbm_store_free_nodes(nodes, 0);
         nodes = NULL;
         cbm_store_find_nodes_by_qn_base(store, project, func_name, false, &nodes, &node_count);
+        node_count = cbm_store_nodes_prefer_unmarked(nodes, node_count);
     }
     if (node_count == 0) {
         cbm_store_free_nodes(nodes, 0);
         nodes = NULL;
         cbm_store_find_nodes_by_qn_suffix(store, project, func_name, &nodes, &node_count);
+        node_count = cbm_store_nodes_prefer_unmarked(nodes, node_count);
     }
     if (node_count == 0) {
         cbm_store_free_nodes(nodes, 0);
         nodes = NULL;
         cbm_store_find_nodes_by_qn_base(store, project, func_name, true, &nodes, &node_count);
+        node_count = cbm_store_nodes_prefer_unmarked(nodes, node_count);
     }
 
     if (node_count == 0) {
@@ -16495,10 +16502,13 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
  * the tier found nothing. One match answers directly; several prefer the real
  * definition (a .c body over a .h declaration, a Function over a Module) so
  * an unambiguous-by-preference match resolves without a disambiguation round
- * trip; only a genuine tie returns suggestions. */
+ * trip; only a genuine tie returns suggestions. Existing nodes first: a
+ * typed-only node (one main never had) is a candidate only when no other node
+ * answers the spelling (cbm_store_nodes_prefer_unmarked). */
 static char *snippet_from_tier(cbm_mcp_server_t *srv, cbm_node_t *nodes, int count,
                                const char *input, const char *match_method, bool include_neighbors,
                                const char *args) {
+    count = cbm_store_nodes_prefer_unmarked(nodes, count);
     if (count <= 0) {
         cbm_store_free_nodes(nodes, count);
         return NULL;

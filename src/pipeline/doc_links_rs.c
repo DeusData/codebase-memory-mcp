@@ -3978,7 +3978,7 @@ static const char *rs_label_name(char code) {
  * file's module). */
 static const cbm_gbuf_node_t *rs_node(const rs_index_t *ix, const cbm_gbuf_t *graph, int fi,
                                       const char *label, const char *qn) {
-    const cbm_gbuf_node_t *n = (label && qn) ? cbm_gbuf_find_by_qn(graph, qn) : NULL;
+    const cbm_gbuf_node_t *n = (label && qn) ? cbm_gbuf_find_named_by_qn(graph, qn) : NULL;
     if (!n || !n->label || !n->file_path || !rs_is(n->label, label) ||
         !rs_is(n->file_path, ix->files[fi].rel_path)) {
         return NULL;

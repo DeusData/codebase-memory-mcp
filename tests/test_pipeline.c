@@ -12609,6 +12609,46 @@ TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916) {
     PASS();
 }
 
+/* Name-strategy exclusion on the client receiver's import: the import map's
+ * value is a spelled name, so a client Variable only typed rules reach (cbm.h
+ * CBM_PROP_TYPED_ONLY) is absent there, as before it existed, and the call
+ * composes no client URL. The same Variable unmarked composes /v2/items. */
+static bool typed_only_client_url(bool marked, char *out, size_t out_sz) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("p", "/tmp");
+    const char *props = marked ? "{\"http_client\":\"axios\",\"http_base_url\":\"/v2/\","
+                                 "\"typed_only\":\"true\"}"
+                               : "{\"http_client\":\"axios\",\"http_base_url\":\"/v2/\"}";
+    cbm_gbuf_upsert_node(gb, "Variable", "http", "p.src.nclient.http", "src/nclient.ts", 1, 1,
+                         props);
+    CBMImport imp;
+    memset(&imp, 0, sizeof(imp));
+    imp.local_name = "http";
+    imp.module_path = "./nclient";
+    CBMFileResult result;
+    memset(&result, 0, sizeof(result));
+    result.imports.items = &imp;
+    result.imports.count = 1;
+    CBMCall call;
+    memset(&call, 0, sizeof(call));
+    call.callee_name = "http.post";
+    call.first_string_arg = "/items";
+    const char *keys[] = {"http"};
+    const char *vals[] = {"p.src.nclient.http"};
+    out[0] = '\0';
+    bool hit = cbm_pipeline_http_client_call_url(gb, "p", "src/caller.ts", &result, keys, vals, 1,
+                                                 &call, out, out_sz);
+    cbm_gbuf_free(gb);
+    return hit;
+}
+
+TEST(pipeline_http_client_import_skips_a_typed_only_variable) {
+    char url[256];
+    ASSERT_TRUE(typed_only_client_url(false, url, sizeof(url)));
+    ASSERT_STR_EQ(url, "/v2/items");
+    ASSERT_FALSE(typed_only_client_url(true, url, sizeof(url)));
+    PASS();
+}
+
 /* Issue #1354: a method call on an instance built with `new ImportedClass()`
  * produced no CALLS edge (only the constructor edge), while the identical
  * shape in the class's own file resolved via lsp_ts_method. End to end:
@@ -30444,6 +30484,127 @@ TEST(pipeline_java_on_demand_imports_semantic_upgrade) {
     PASS();
 }
 
+/* The semantic index version from which a Kotlin file's declared types
+ * resolve through the declared-type step: set with the change's number. */
+enum { KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION = 28 };
+
+/* The engine CALLS edges of the fixture, one line each, sorted. */
+static char *kotlin_engine_calls(const char *db_path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    char *out = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db,
+                           "SELECT group_concat(x, char(10)) FROM (SELECT s.qualified_name || ' -> ' "
+                           "|| t.qualified_name || ' ' || json_extract(e.properties,'$.strategy') "
+                           "AS x FROM edges e JOIN nodes s ON s.id = e.source_id JOIN nodes t ON "
+                           "t.id = e.target_id WHERE e.type = 'CALLS' AND "
+                           "json_extract(e.properties,'$.strategy') LIKE 'lsp%' ORDER BY x)",
+                           -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *text = sqlite3_column_text(st, 0);
+        out = strdup(text ? (const char *)text : "");
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return out;
+}
+
+/* An index the version before KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION wrote
+ * holds no engine edge through a Kotlin declared type: Caller.kt's
+ * `Box().get().name()` is typed by Box.get()'s declared return type Widget,
+ * imported from another package, and binds kd.Widget.name through its
+ * identity now; the version before typed nothing there. The published index
+ * is put back to that (its stamp, no engine edge); with nothing in the tree
+ * changed the next index rebuilds in full, its engine edges are a fresh
+ * index's, and the one after it is a no-op. */
+TEST(pipeline_kotlin_declared_types_semantic_upgrade) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ktdup_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "src/main/kotlin/kd/Widget.kt",
+                    "package kd\n\nclass Widget {\n"
+                    "    fun name(): String = \"kd.Widget.name\"\n}\n");
+    write_temp_file(tmp, "src/main/kotlin/ke/Box.kt",
+                    "package ke\n\nimport kd.Widget\n\nclass Box {\n"
+                    "    fun get(): Widget = Widget()\n}\n");
+    write_temp_file(tmp, "src/main/kotlin/kc/Caller.kt",
+                    "package kc\n\nimport ke.Box\n\nclass Caller {\n"
+                    "    fun g2(): String = Box().get().name()\n}\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ktdup.db", tmp);
+    static const char engine_calls[] = "SELECT COUNT(*) FROM edges WHERE type='CALLS' AND "
+                                       "json_extract(properties,'$.strategy') LIKE 'lsp%'";
+
+    int rc_full = k8s_inc_index(tmp, db_path);
+    char *fresh = kotlin_engine_calls(db_path);
+    int engine_full = k8s_inc_count(db_path, engine_calls);
+    bool binds_widget = fresh && strstr(fresh, "kd.Widget.Widget.name") != NULL;
+
+    /* Put the published index back to what the version before wrote. */
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_row_t *coverage_rows = NULL;
+    int coverage_count = 0;
+    ASSERT_EQ(cbm_store_coverage_get(store, "k8sinc", &coverage_rows, &coverage_count),
+              CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &meta), CBM_STORE_OK);
+    cbm_coverage_meta_t old_meta = meta;
+    old_meta.coverage_version = KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION - 1;
+    ASSERT_EQ(
+        cbm_store_coverage_replace_ex(store, "k8sinc", coverage_rows, coverage_count, &old_meta),
+        CBM_STORE_OK);
+    cbm_store_free_coverage(coverage_rows, coverage_count);
+    cbm_store_coverage_meta_clear(&meta);
+    ASSERT_EQ(cbm_store_exec(store, "DELETE FROM edges WHERE type='CALLS' AND "
+                                    "json_extract(properties,'$.strategy') LIKE 'lsp%';"),
+              CBM_STORE_OK);
+    cbm_store_close(store);
+    int engine_old = k8s_inc_count(db_path, engine_calls);
+
+    /* Nothing in the tree changed: only the version says the index is stale. */
+    int rc_upgrade = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t upgrade_route = cbm_pipeline_incremental_test_last_route();
+    char *upgraded = kotlin_engine_calls(db_path);
+    store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_meta_t new_meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &new_meta), CBM_STORE_OK);
+    int stored_version = new_meta.coverage_version;
+    cbm_store_coverage_meta_clear(&new_meta);
+    cbm_store_close(store);
+    int rc_again = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t again_route = cbm_pipeline_incremental_test_last_route();
+    char *again = kotlin_engine_calls(db_path);
+    th_rmtree(tmp);
+
+    bool same_upgrade = fresh && upgraded && strcmp(fresh, upgraded) == 0;
+    bool same_again = fresh && again && strcmp(fresh, again) == 0;
+    if (!binds_widget || !same_upgrade) {
+        printf("\n  fresh:\n%s\n  after the upgrade:\n%s\n", fresh ? fresh : "(none)",
+               upgraded ? upgraded : "(none)");
+    }
+    free(fresh);
+    free(upgraded);
+    free(again);
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_TRUE(binds_widget);
+    ASSERT_GTE(engine_full, 1);
+    ASSERT_EQ(engine_old, 0);
+    ASSERT_EQ(rc_upgrade, 0);
+    ASSERT_EQ(upgrade_route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_TRUE(same_upgrade);
+    ASSERT_EQ(stored_version, CBM_SEMANTIC_INDEX_VERSION);
+    ASSERT_EQ(rc_again, 0);
+    ASSERT_EQ(again_route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_TRUE(same_again);
+    ASSERT_GTE(CBM_SEMANTIC_INDEX_VERSION, KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION);
+    PASS();
+}
+
 /* CBM_SEMANTIC_INDEX_VERSION 13 (#759): an index version 12 wrote has no route
  * metadata, Route or HANDLES for a Next.js route file, and an unchanged tree
  * is otherwise a no-op, so the version is what makes the new binary rebuild
@@ -37547,7 +37708,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":8,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":9,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -37678,24 +37839,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":8,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":8,\"v\":8,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":9,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":9,\"v\":9,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -37715,7 +37876,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":9,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -37743,7 +37904,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":8,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":9,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -37833,10 +37994,10 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
         ASSERT_TRUE(row_a->surface_sha && row_a->surface_sha[0]);
         if (round == 0) {
             snprintf(sha_baseline, sizeof(sha_baseline), "%s", row_a->surface_sha);
-            /* The row is the versioned codec envelope (codec version 8) with
+            /* The row is the versioned codec envelope (codec version 9) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":8") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":9") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -42294,6 +42455,88 @@ TEST(pipeline_go_factory_handler_handles_edge_parallel_issue2883) {
     return go_factory_handler_pipeline_case_issue2883(true);
 }
 
+/* A wrapped Go handler (`api.ready(api.searchLabelNames)`) binds the sibling
+ * method whose qualified name is composed from the outer method's owner and
+ * the member name. That composed name is a name guess, so a method only typed
+ * rules reach (CBM_PROP_TYPED_ONLY, set here through the test seam
+ * cbm_extract_test_mark_typed_only) does not answer it, while an unmarked
+ * sibling of the same shape binds. Sequential and parallel. */
+static const char *const GO_WRAPPED_TYPED_ONLY_MARK[] = {"API.searchLabelNames", NULL};
+
+static int go_wrapped_handler_typed_only_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_wrapped_typed_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/srv\n\ngo 1.22\n");
+    write_temp_file(tmp, "ingress/api.go",
+                    "package ingress\n"
+                    "import (\n"
+                    "    \"net/http\"\n"
+                    "    \"github.com/gin-gonic/gin\"\n"
+                    ")\n"
+                    "type API struct{}\n"
+                    "func (a *API) ready(f http.HandlerFunc) http.HandlerFunc { return f }\n"
+                    "func (a *API) searchLabelNames(w http.ResponseWriter, r *http.Request) {}\n"
+                    "func (a *API) listTargets(w http.ResponseWriter, r *http.Request) {}\n"
+                    "func register(g *gin.RouterGroup, api *API) {\n"
+                    "    g.Get(\"/search/label_names\", api.ready(api.searchLabelNames))\n"
+                    "    g.Get(\"/targets\", api.ready(api.listTargets))\n"
+                    "}\n");
+    for (int i = 0; parallel && i < 52; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "2" : "1", 1);
+    cbm_pipeline_worker_count_test_reset();
+    cbm_extract_test_mark_typed_only(GO_WRAPPED_TYPED_ONLY_MARK);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/go.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_extract_test_mark_typed_only(NULL);
+    int workers = cbm_pipeline_worker_count_test_last();
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+
+    int marked = -1;
+    int unmarked = -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    if (s) {
+        const char *project = cbm_pipeline_project_name(p);
+        marked = named_edge_count(s, project, "HANDLES", "searchLabelNames", "/search/label_names");
+        unmarked = named_edge_count(s, project, "HANDLES", "listTargets", "/targets");
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(rc, 0);
+    if (parallel) {
+        /* The parallel resolver runs only past one worker and the 50-file
+         * floor; a run that stays sequential proves nothing about it. */
+        ASSERT_GT(workers, 1);
+    }
+    ASSERT_EQ(marked, 0);
+    ASSERT_EQ(unmarked, 1);
+    PASS();
+}
+
+TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound) {
+    return go_wrapped_handler_typed_only_case(false);
+}
+
+TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel) {
+    return go_wrapped_handler_typed_only_case(true);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
@@ -42462,6 +42705,7 @@ SUITE(pipeline_d) {
 #endif
     RUN_TEST(pipeline_tsjs_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916);
+    RUN_TEST(pipeline_http_client_import_skips_a_typed_only_variable);
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
     RUN_TEST(pipeline_ts_crossfile_field_type_method_call);
     RUN_TEST(pipeline_ts_renamed_import_call_issue2297);
@@ -42546,6 +42790,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883);
     RUN_TEST(pipeline_go_factory_handler_handles_edge_issue2883);
     RUN_TEST(pipeline_go_factory_handler_handles_edge_parallel_issue2883);
+    RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound);
+    RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel);
 }
 
 /* The pipeline suite runs as two suites so each fits the parallel runner's
@@ -42977,6 +43223,7 @@ SUITE(pipeline_c) {
 SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(pipeline_java_nested_interface_import);
     RUN_TEST(pipeline_java_on_demand_imports_semantic_upgrade);
+    RUN_TEST(pipeline_kotlin_declared_types_semantic_upgrade);
     RUN_TEST(incremental_downgrade_preserves_scope_and_artifact_across_change_noop_delete);
     RUN_TEST(pipeline_incremental_repoints_call_reference_without_stale_edge);
     RUN_TEST(pipeline_staged_publish_commits_below_full_sync_issue1419);

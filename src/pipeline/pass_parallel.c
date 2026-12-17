@@ -1846,7 +1846,9 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
      * test verdict (the extractor's, its file rule, the test-double path
      * rule), judged on the path the def's node stores. */
     if (cbm_label_is_registry_symbol(def->label)) {
-        if (cbm_def_props_generated(def->extra_props)) {
+        if (cbm_def_props_typed_only(def->extra_props)) {
+            cbm_registry_add_typed_only(ctx->registry, def->qualified_name, def->label);
+        } else if (cbm_def_props_generated(def->extra_props)) {
             cbm_registry_add_qn_only(ctx->registry, def->qualified_name, def->label);
         } else {
             const char *def_rel = def->file_path ? def->file_path : rel;
@@ -1886,7 +1888,7 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
 
 /* Add a file's own doc (Go package comment, Rust inner docs) to its File
  * node as "docstring". Twin of pass_definitions.c -- keep both in sync. */
-static void pp_add_file_doc(const cbm_gbuf_node_t *file_node, const char *doc) {
+static void pp_add_file_doc(cbm_gbuf_t *gb, const cbm_gbuf_node_t *file_node, const char *doc) {
     if (!file_node || !doc || !doc[0]) {
         return;
     }
@@ -1911,7 +1913,7 @@ static void pp_add_file_doc(const cbm_gbuf_node_t *file_node, const char *doc) {
     }
     neu[pos++] = '}';
     neu[pos] = '\0';
-    (void)cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)file_node, neu);
+    (void)cbm_gbuf_node_set_properties_json(gb, (cbm_gbuf_node_t *)file_node, neu);
     cbm_free(CBM_MEM_CLASS_GBUF_STRING, neu);
 }
 
@@ -2060,7 +2062,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             const cbm_gbuf_node_t *file_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
             int64_t file_node_id = file_node ? file_node->id : 0;
             free(file_qn);
-            pp_add_file_doc(file_node, result->module_doc);
+            pp_add_file_doc(ctx->gbuf, file_node, result->module_doc);
             /* Bounds the function-local detection to this file (pass_definitions.c). */
             size_t py_prefix_len = files[i].language == CBM_LANG_PYTHON
                                        ? cbm_pipeline_fqn_symbol_prefix_len(ctx->project_name, rel)
