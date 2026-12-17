@@ -3435,11 +3435,11 @@ TEST(tool_swift_overload_presentation_issue2061) {
     PASS();
 }
 
-/* The maintainer's rule for bare-name lookups, existing nodes first: a
- * lookup that resolves ONE node from a bare name or a spelled QN suffix
- * returns the node main already had, not a typed-only node beside it (cbm.h
- * CBM_PROP_TYPED_ONLY, stored as a node property in any language; a node main
- * never had, such as a signature); the typed-only node is returned only when
+/* The rule for bare-name lookups, unmarked nodes first: a lookup that
+ * resolves ONE node from a bare name or a spelled QN suffix returns the
+ * unmarked node, not a typed-only node beside it (cbm.h CBM_PROP_TYPED_ONLY,
+ * stored as a node property in any language; a node only typed rules reach,
+ * such as a signature); the typed-only node is returned only when
  * nothing else has the name, and its qualified name always reaches it. A
  * listing (search_graph) shows both, the typed-only node with its mark. */
 static const char TOM_MARK[] = "{\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"}";
@@ -3569,7 +3569,7 @@ TEST(tool_one_node_lookups_prefer_unmarked) {
 
 /* trace_path's tiers after the name lookup each resolve ONE node from a QN
  * spelling: the exact base of a signature-qualified callable (#2061), a QN
- * suffix, and a base suffix. Each prefers the node main already had: with a
+ * suffix, and a base suffix. Each prefers the unmarked node: with a
  * marked twin beside it, the unmarked one is traced (its one caller), not a
  * tie. Fixture: two `runQz` methods of two `Pair` classes (QN suffix
  * `Pair.runQz`), and two overloads of `Sig.callQz` (one base), one of each

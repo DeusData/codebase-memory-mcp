@@ -2347,7 +2347,7 @@ TEST(generated_member_registers_by_qn_only) {
 }
 
 TEST(typed_only_definition_answers_no_name_strategy) {
-    /* Name-strategy exclusion: a definition main had no node for is held for
+    /* Name-strategy exclusion: a definition only typed rules reach is held for
      * exact lookups (a typed resolver's target) and is no answer of any name
      * strategy: not same module, not the import map, and no second candidate
      * that makes a unique name ambiguous. */
@@ -2382,7 +2382,7 @@ TEST(typed_only_mark_on_defs_and_nodes) {
     static const char *const record[] = {"generated", "record", NULL};
     static const char *const off[] = {"typed_only", "false", NULL};
     ASSERT_TRUE(cbm_def_props_typed_only(added));
-    ASSERT_FALSE(cbm_def_props_typed_only(record)); /* main's generated member keeps main's rules */
+    ASSERT_FALSE(cbm_def_props_typed_only(record)); /* a generated member alone is not typed-only */
     ASSERT_FALSE(cbm_def_props_typed_only(off));
     ASSERT_FALSE(cbm_def_props_typed_only(NULL));
     ASSERT_TRUE(cbm_node_props_typed_only("{\"generated\":\"local\",\"typed_only\":\"true\"}"));
@@ -2392,8 +2392,8 @@ TEST(typed_only_mark_on_defs_and_nodes) {
     PASS();
 }
 
-/* Main's definitions for typed_only_definition_leaves_fallbacks; `extra` adds
- * three more: 0 none, 1 typed-only, 2 qn-only (generated members main has). */
+/* The unmarked definitions of typed_only_definition_leaves_fallbacks; `extra`
+ * adds three more: 0 none, 1 typed-only, 2 qn-only (generated members). */
 static cbm_registry_t *typed_only_main_defs(int extra) {
     static const char *const qns[] = {
         "proj.m.close",   /* the import map's candidate */
@@ -2419,11 +2419,11 @@ TEST(typed_only_definition_leaves_fallbacks) {
     /* Name-strategy exclusion: an exact lookup of a textual strategy that lands
      * on a typed-only definition is a miss inside the strategy, so the strategy
      * goes on to its own fallback (import_map_suffix, the same-module suffix
-     * retry) exactly as before the definition existed. Each case resolves once
-     * on main's definitions and once with the typed-only ones added; the answers
-     * are the same, and are main's fallback answers. The same definitions
-     * registered qn-only (generated members main has, cbm_registry_add_qn_only)
-     * are main's own nodes, and the import map and same module answer with them. */
+     * retry) exactly as it does without the definition. Each case resolves once
+     * on the unmarked definitions and once with the typed-only ones added; the
+     * answers are the same, and are the fallback answers. The same definitions
+     * registered qn-only (generated members, cbm_registry_add_qn_only) are
+     * ordinary candidates, and the import map and same module answer with them. */
     static const struct {
         const char *callee, *module_qn, *key, *val, *qn, *strategy, *generated_qn;
     } cases[] = {
@@ -2460,7 +2460,7 @@ TEST(typed_only_definition_leaves_fallbacks) {
 
 /* Once the registry holds a Scala companion object, the import map and same
  * module try Owner#object.m before Owner.m. A typed-only companion member is a
- * miss in both probes, as before it existed: the class's own member answers.
+ * miss in both probes, as if it were not defined: the class's own member answers.
  * The unmarked partner's companion member wins as it does without any mark. */
 TEST(typed_only_companion_member_is_a_miss_in_scala_probes) {
     cbm_registry_t *r = cbm_registry_new();
@@ -4136,7 +4136,7 @@ TEST(registry_resolve_lexical_walks_enclosing_defs_issue1548) {
 }
 
 /* Name-strategy exclusion on the Python lexical walk, through the entry both
- * call resolvers use: a typed-only nested def is a miss, as before it existed,
+ * call resolvers use: a typed-only nested def is a miss, as if it were not defined,
  * and the walk goes on outward to the next enclosing def. The same def unmarked
  * is the lexical_scope answer. */
 static cbm_registry_t *typed_only_lexical_defs(bool marked) {
@@ -4620,12 +4620,12 @@ TEST(typed_only_mark_blinds_import_targets) {
 /* ── The mark leaves the shared scope layer open (deliberate) ────────────
  * The mark closes name guesses only. The shared scope layer (scope_closure.c,
  * site_bind.c) names its target from the file's own scope facts, so its
- * proven and its possible answers both reach a marked definition. Scala row,
- * as main has it: topFn is a Scala 3 top-level definition, marked by the
+ * proven and its possible answers both reach a marked definition. Scala
+ * row: topFn is a Scala 3 top-level definition, marked by the
  * seam; topOther beside it is not. Far imports both explicitly (proven);
  * Use3 is their package mate behind a given import, whose names are not read
  * (possible); Inner4 imports them inside a body, where the layer gives no
- * answer and main's name chain decides: blind to the marked topFn, it binds
+ * answer and the name chain decides: blind to the marked topFn, it binds
  * the unmarked topOther. */
 static const char *const TMB_SCALA[][2] = {
     {"src3/s3/Top.scala", "package s3\n\ndef topFn(): Int = 1\n\ndef topOther(): Int = 2\n\n"
@@ -4685,7 +4685,7 @@ static int tmb_scala_index(char *dir, size_t dir_cap, char *db, size_t db_cap) {
     return rc;
 }
 
-/* The marked node exists, and main's name chain, deciding where the layer
+/* The marked node exists, and the name chain, deciding where the layer
  * gives no answer (Inner4), is blind to it and binds its unmarked partner. */
 static bool tmb_scala_names_blind(const char *db) {
     int marked = tmb_int(db,
@@ -4728,8 +4728,8 @@ TEST(typed_only_mark_reached_by_a_possible_scope_answer) {
     char dir[256];
     char db[320];
     int rc = tmb_scala_index(dir, sizeof(dir), db, sizeof(db));
-    /* Possible: main's chain, blind to the marked topFn, draws nothing there,
-     * so the layer's own possible edge is the one edge; at topOther main's
+    /* Possible: the name chain, blind to the marked topFn, draws nothing there,
+     * so the layer's own possible edge is the one edge; at topOther the name
      * chain draws, and the layer adds nothing. */
     int use_marked = tmb_calls_by(db, "Use3.go", "topFn", "import_scope_may");
     int use_marked_any = tmb_calls_by(db, "Use3.go", "topFn", NULL);

@@ -1542,7 +1542,7 @@ static CBMReturnTypeTable *build_return_type_table(const cbm_gbuf_t *gbuf) {
 
     for (int i = 0; i < method_count && rtt->count < CBM_RETURN_TYPE_TABLE_CAP; i++) {
         const cbm_gbuf_node_t *n = method_nodes[i];
-        /* A bounded table main's methods fill: never a node only typed rules reach. */
+        /* A bounded table for methods found by name: never a node only typed rules reach. */
         if (!n->qualified_name || !n->properties_json || !cbm_gbuf_node_name_lookup(n)) {
             continue;
         }

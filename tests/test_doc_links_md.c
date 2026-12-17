@@ -1583,7 +1583,7 @@ static const char MD_TYPED_ONLY_DOC[] = "# Notes\n"
 /* Resolve `raw` (a token of MD_TYPED_ONLY_DOC) with the Markdown resolver over
  * port.ts's definitions. `twins` adds two more (a function inside `outer`, and
  * a `close` inside it): 0 none, 1 marked as only typed rules reach them (cbm.h
- * CBM_PROP_TYPED_ONLY), 2 marked as generated members main has (CBM_PROP_GENERATED
+ * CBM_PROP_TYPED_ONLY), 2 marked as generated members (CBM_PROP_GENERATED
  * alone, a record accessor's mark). */
 static bool md_typed_only_answer(int twins, const char *raw, md_typed_only_answer_t *a) {
     const char *marked = twins == 1 ? "{\"generated\":\"local\",\"typed_only\":\"true\"}"
@@ -1640,12 +1640,13 @@ static bool md_typed_only_answer(int twins, const char *raw, md_typed_only_answe
 TEST(doc_links_md_typed_only_definitions_not_named) {
     /* Name-strategy exclusion: a definition only typed rules reach (cbm.h
      * CBM_PROP_TYPED_ONLY) is no candidate of a Markdown reference that names
-     * a member or a line of a file: each reference resolves as before the
-     * definition existed. Before, the member was ambiguous with the local
-     * class's `close`, the line went to the innermost local definition, and the
-     * local's own name resolved (main names the file). The same definitions marked as generated
-     * members main has (a record's accessors, qn-only in the registry) are
-     * main's own nodes and stay candidates: they change all three answers. */
+     * a member or a line of a file: each reference resolves as it does without
+     * the definition. Were they candidates, the member would be ambiguous with
+     * the local class's `close`, the line would go to the innermost local
+     * definition, and the local's own name would resolve instead of naming the
+     * file. The same definitions marked as generated members (a record's
+     * accessors, qn-only in the registry) stay candidates: they change all
+     * three answers. */
     static const char *const raws[] = {"src/port.ts::close", "src/port.ts#L8",
                                        "src/port.ts::inner"};
     for (size_t i = 0; i < sizeof(raws) / sizeof(raws[0]); i++) {
@@ -1667,7 +1668,7 @@ TEST(doc_links_md_typed_only_definitions_not_named) {
         } else if (i == 1) {
             ASSERT_EQ(before.kind, CBM_DOCLINK_EDGE);
             ASSERT_STR_EQ(before.target, "p.src.port.outer");
-        } else { /* a member the file does not define: main names the file */
+        } else { /* a member the file does not define: the reference names the file */
             ASSERT_EQ(before.kind, CBM_DOCLINK_EDGE);
             ASSERT_TRUE(md_ends_with(before.target, ".__file__"));
         }
