@@ -291,7 +291,10 @@ static bool collect_code_entries(cbm_gbuf_t *gb, cl_entries_t *out, CBMArena *ar
         const cbm_gbuf_node_t *const *scan = sorted ? sorted : nodes;
 
         for (int i = 0; i < count && ok; i++) {
-            if (cbm_has_config_extension(scan[i]->file_path)) {
+            /* A key names a definition by its name: never one that only typed
+             * rules reach (cbm.h CBM_PROP_TYPED_ONLY). */
+            if (cbm_has_config_extension(scan[i]->file_path) ||
+                !cbm_gbuf_node_name_lookup(scan[i])) {
                 continue;
             }
 

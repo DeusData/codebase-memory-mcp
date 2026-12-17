@@ -152,6 +152,9 @@ struct cbm_registry {
     CBMHashTable *swift_signatures; /* borrowed exact-map keys; owned values */
     CBMHashTable *swift_overloads;  /* base callable QN -> overloads */
     swift_owners_t *swift_owners;
+    /* Definitions only typed rules reach (cbm_registry_add_typed_only): borrowed
+     * exact-map keys; created on the first one. */
+    CBMHashTable *typed_only;
     /* VB.NET: ASCII-folded name -> the by_name spelling it was registered
      * under (key and value owned). Filled only by VB.NET definitions and read
      * only by a VB.NET lookup that found nothing under its own spelling, so
@@ -1818,6 +1821,7 @@ void cbm_registry_free(cbm_registry_t *r) {
         cbm_ht_free(r->swift_overloads);
     }
     swift_owners_free(r->swift_owners);
+    cbm_ht_free(r->typed_only); /* keys borrowed from exact */
     if (r->vb_folded) {
         cbm_ht_foreach(r->vb_folded, free_vb_folded, NULL);
         cbm_ht_free(r->vb_folded);
@@ -2224,6 +2228,53 @@ void cbm_registry_add_qn_only(cbm_registry_t *r, const char *qualified_name, con
     (void)registry_add_exact(r, qualified_name, label);
 }
 
+/* ── Name-strategy exclusion ─────────────────────────────────────────
+ * A definition a change adds where main had no node (cbm.h CBM_PROP_TYPED_ONLY)
+ * is reached through that change's typed rules only. It is held in the exact
+ * map, so a typed resolver's target resolves to its node, and in this set; it
+ * is never in the short-name index, so unique_name, suffix_match,
+ * qualified_suffix, field_type_hint and fuzzy never see it, and in the textual
+ * strategies that read the exact map (import map, same module) a lookup that
+ * lands on it is a miss, so each goes on to its own fallback
+ * (import_map_suffix, the suffix retry). Main's name strategies therefore answer exactly as
+ * they did before the node existed, in every language. */
+void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label) {
+    if (!r || !qualified_name || !label) {
+        return;
+    }
+    const char *owned = registry_add_exact(r, qualified_name, label);
+    if (!owned) {
+        return;
+    }
+    if (!r->typed_only) {
+        r->typed_only = cbm_ht_create(CBM_SZ_64);
+        if (!r->typed_only) {
+            return;
+        }
+    }
+    cbm_ht_set(r->typed_only, owned, (void *)owned);
+}
+
+static bool registry_is_typed_only(const cbm_registry_t *r, const char *qualified_name) {
+    return r->typed_only && qualified_name && cbm_ht_get(r->typed_only, qualified_name) != NULL;
+}
+
+bool cbm_def_props_typed_only(const char *const *extra_props) {
+    for (const char *const *kv = extra_props; kv && kv[0] && kv[SKIP_ONE]; kv += PAIR_LEN) {
+        if (strcmp(kv[0], CBM_PROP_TYPED_ONLY) == 0 &&
+            strcmp(kv[SKIP_ONE], CBM_TYPED_ONLY_TRUE) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cbm_node_props_typed_only(const char *properties_json) {
+    /* The key as the definition passes write it: "typed_only":"true". */
+    return properties_json && strstr(properties_json, "\"" CBM_PROP_TYPED_ONLY
+                                                      "\":\"" CBM_TYPED_ONLY_TRUE "\"") != NULL;
+}
+
 bool cbm_def_props_generated(const char *const *extra_props) {
     for (const char *const *kv = extra_props; kv && kv[0] && kv[SKIP_ONE]; kv += PAIR_LEN) {
         if (strcmp(kv[0], CBM_PROP_GENERATED) == 0) {
@@ -2297,7 +2348,10 @@ const char *cbm_registry_resolve_python_class_body_base(const cbm_registry_t *r,
         return NULL;
     }
     const char *owned = cbm_ht_get_key(r->exact, sibling);
-    if (!owned || !cbm_label_is_type_like(cbm_registry_label_of(r, owned))) {
+    /* The base is spelled by its name: never a definition only typed rules
+     * reach (CBM_PROP_TYPED_ONLY). */
+    if (!owned || !cbm_label_is_type_like(cbm_registry_label_of(r, owned)) ||
+        registry_is_typed_only(r, owned)) {
         return NULL;
     }
     const cbm_gbuf_node_t *cls = cbm_gbuf_find_by_qn(gb, class_qn);
@@ -2425,7 +2479,7 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
      * degraded to edges onto the signal variables themselves). #1000 */
     if (!suffix || !suffix[0]) {
         const char *direct = cbm_ht_get_key(r->exact, resolved);
-        if (direct) {
+        if (direct && !registry_is_typed_only(r, direct)) {
             return (cbm_resolution_t){direct, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
         }
     }
@@ -2440,7 +2494,8 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
                          resolved, suffix);
         stored_key =
             n > 0 && n < (int)sizeof(candidate) ? cbm_ht_get_key(r->exact, candidate) : NULL;
-        if (stored_key) {
+        /* A typed-only companion member is a miss, as below. */
+        if (stored_key && !registry_is_typed_only(r, stored_key)) {
             return (cbm_resolution_t){stored_key, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
         }
     }
@@ -2449,9 +2504,11 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
     } else {
         snprintf(candidate, sizeof(candidate), "%s.%s", resolved, prefix);
     }
-    /* Use cbm_ht_get_key to get the persistent heap-owned key string */
+    /* Use cbm_ht_get_key to get the persistent heap-owned key string. A
+     * typed-only definition (cbm_registry_add_typed_only) is a miss here, as
+     * before it existed: the suffix fallback below still runs. */
     stored_key = cbm_ht_get_key(r->exact, candidate);
-    if (stored_key) {
+    if (stored_key && !registry_is_typed_only(r, stored_key)) {
         return (cbm_resolution_t){stored_key, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
     }
 
@@ -2503,7 +2560,10 @@ static const char *same_module_candidate(const cbm_registry_t *r, const char *mo
         memcpy(candidate, module_qn, scope_len);
         candidate[scope_len] = '.';
         memcpy(candidate + scope_len + 1, name, name_len + 1);
-        return cbm_ht_get_key(r->exact, candidate);
+        /* A typed-only definition is a miss, as before it existed: the
+         * suffix retry still runs (cbm_registry_add_typed_only). */
+        const char *hit = cbm_ht_get_key(r->exact, candidate);
+        return hit && !registry_is_typed_only(r, hit) ? hit : NULL;
     }
     qn_array_t *arr = (qn_array_t *)cbm_ht_get(r->by_name, simple_name(name));
     if (!arr)
@@ -3624,7 +3684,10 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
         snprintf(prefix, sizeof(prefix), "%s", callee_name);
     }
 
-    /* Strategy 1: import map */
+    /* Strategy 1: import map. Strategies 1 and 2 read the exact map, which
+     * holds typed-only definitions for the typed resolvers: inside both, a
+     * lookup that lands on one is a miss, so each goes on to its own fallback
+     * exactly as before the definition existed (cbm_registry_add_typed_only). */
     cbm_resolution_t res =
         resolve_import_map(r, prefix, suffix, import_map_keys, import_map_vals, import_map_count);
     if (!(res.qualified_name && res.qualified_name[0])) {
@@ -4282,6 +4345,9 @@ static void swift_return_type_collect(const cbm_gbuf_node_t *node, swift_owners_
 
 static void swift_owner_collect(const cbm_gbuf_node_t *node, void *userdata) {
     swift_owners_t *index = userdata;
+    if (!cbm_gbuf_node_name_lookup(node)) {
+        return; /* owners are found by their spelled type path: never a typed-only node */
+    }
     swift_return_type_collect(node, index);
     if (!node->file_path || !node->properties_json ||
         (!strstr(node->properties_json, "\"swift_type_path\"") &&
@@ -6441,7 +6507,9 @@ cbm_resolution_t cbm_registry_resolve_lexical(const cbm_registry_t *r, const cha
             int n = snprintf(candidate, sizeof(candidate), "%s.%s", scope, callee_name);
             const char *stored_key =
                 n > 0 && (size_t)n < sizeof(candidate) ? cbm_ht_get_key(r->exact, candidate) : NULL;
-            if (stored_key) {
+            /* A typed-only definition is a miss, as before it existed: the
+             * walk goes on outward (cbm_registry_add_typed_only). */
+            if (stored_key && !registry_is_typed_only(r, stored_key)) {
                 return (cbm_resolution_t){stored_key, "lexical_scope", CONF_LEXICAL_SCOPE,
                                           REG_RESOLVED};
             }

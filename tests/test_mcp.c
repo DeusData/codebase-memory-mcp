@@ -3435,6 +3435,290 @@ TEST(tool_swift_overload_presentation_issue2061) {
     PASS();
 }
 
+/* The maintainer's rule for bare-name lookups, existing nodes first: a
+ * lookup that resolves ONE node from a bare name or a spelled QN suffix
+ * returns the node main already had, not a typed-only node beside it (cbm.h
+ * CBM_PROP_TYPED_ONLY, stored as a node property in any language; a node main
+ * never had, such as a signature); the typed-only node is returned only when
+ * nothing else has the name, and its qualified name always reaches it. A
+ * listing (search_graph) shows both, the typed-only node with its mark. */
+static const char TOM_MARK[] = "{\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"}";
+
+static cbm_mcp_server_t *tom_server(char *tmp, size_t cap) {
+    snprintf(tmp, cap, "/tmp/cbm_tom_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    static const char *const files[] = {"impl.src", "port.src", "use.src"};
+    for (int i = 0; i < 3; i++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", tmp, files[i]);
+        FILE *fp = fopen(path, "wb");
+        if (fp) {
+            fputs("line one\nline two\nline three\nline four\n", fp);
+            fclose(fp);
+        }
+    }
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    if (!srv) {
+        return NULL;
+    }
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    cbm_mcp_server_set_project(srv, "tom");
+    cbm_store_upsert_project(store, "tom", tmp);
+    cbm_node_t nodes[] = {
+        {.project = "tom", .label = "Method", .name = "closeQz",
+         .qualified_name = "tom.impl.Impl.closeQz", .file_path = "impl.src",
+         .start_line = 2, .end_line = 3},
+        {.project = "tom", .label = "Method", .name = "closeQz",
+         .qualified_name = "tom.port.Port.closeQz", .file_path = "port.src",
+         .start_line = 2, .end_line = 3, .properties_json = TOM_MARK},
+        {.project = "tom", .label = "Method", .name = "onlyMarkedQz",
+         .qualified_name = "tom.port.Port.onlyMarkedQz", .file_path = "port.src",
+         .start_line = 4, .end_line = 4, .properties_json = TOM_MARK},
+        {.project = "tom", .label = "Function", .name = "useQz",
+         .qualified_name = "tom.use.useQz", .file_path = "use.src",
+         .start_line = 1, .end_line = 4},
+    };
+    int64_t ids[4];
+    for (int i = 0; i < 4; i++) {
+        ids[i] = cbm_store_upsert_node(store, &nodes[i]);
+    }
+    cbm_edge_t call = {.project = "tom", .source_id = ids[3], .target_id = ids[0],
+                       .type = "CALLS"};
+    cbm_store_insert_edge(store, &call);
+    return srv;
+}
+
+/* trace_path inbound from `name`: the response text (caller frees); *callers is
+ * its callers_total, -1 when the response has none (an error, a tie). */
+static char *tom_trace(cbm_mcp_server_t *srv, const char *name, int *callers) {
+    char args[256];
+    snprintf(args, sizeof(args),
+             "{\"project\":\"tom\",\"function_name\":\"%s\",\"direction\":\"inbound\","
+             "\"depth\":2,\"format\":\"json\"}",
+             name);
+    char *response = cbm_mcp_handle_tool(srv, "trace_path", args);
+    char *text = extract_text_content(response);
+    free(response);
+    *callers = -1;
+    yyjson_doc *doc = text ? yyjson_read(text, strlen(text), 0) : NULL;
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *total = root ? yyjson_obj_get(root, "callers_total") : NULL;
+    if (total) {
+        *callers = (int)yyjson_get_int(total);
+    }
+    if (doc) {
+        yyjson_doc_free(doc);
+    }
+    return text;
+}
+
+TEST(tool_one_node_lookups_prefer_unmarked) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = tom_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+
+    /* trace_path by bare name: the unmarked node, not a tie with the marked. */
+    int callers = 0;
+    char *text = tom_trace(srv, "closeQz", &callers);
+    ASSERT_NOT_NULL(text);
+    ASSERT_EQ(callers, 1);
+    ASSERT_NULL(strstr(text, "tom.port.Port.closeQz"));
+    free(text);
+    /* The marked node by its exact QN, and by a name nothing else has. */
+    text = tom_trace(srv, "tom.port.Port.closeQz", &callers);
+    ASSERT_NOT_NULL(text);
+    ASSERT_EQ(callers, 0);
+    ASSERT_NULL(strstr(text, "function not found"));
+    free(text);
+    text = tom_trace(srv, "onlyMarkedQz", &callers);
+    ASSERT_NOT_NULL(text);
+    ASSERT_EQ(callers, 0);
+    ASSERT_NULL(strstr(text, "function not found"));
+    free(text);
+
+    /* get_code_snippet by a bare name: the suffix tier finds both. */
+    char *response = cbm_mcp_handle_tool(
+        srv, "get_code_snippet",
+        "{\"project\":\"tom\",\"qualified_name\":\"closeQz\",\"format\":\"json\"}");
+    char *inner = extract_text_content(response);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\"qualified_name\":\"tom.impl.Impl.closeQz\""));
+    ASSERT_NULL(strstr(inner, "tom.port.Port.closeQz"));
+    free(inner);
+    free(response);
+    static const char *const marked_args[] = {
+        "{\"project\":\"tom\",\"qualified_name\":\"tom.port.Port.closeQz\",\"format\":\"json\"}",
+        "{\"project\":\"tom\",\"qualified_name\":\"onlyMarkedQz\",\"format\":\"json\"}",
+    };
+    static const char *const marked_qns[] = {"\"qualified_name\":\"tom.port.Port.closeQz\"",
+                                             "\"qualified_name\":\"tom.port.Port.onlyMarkedQz\""};
+    for (int i = 0; i < 2; i++) {
+        response = cbm_mcp_handle_tool(srv, "get_code_snippet", marked_args[i]);
+        inner = extract_text_content(response);
+        ASSERT_NOT_NULL(inner);
+        ASSERT_NOT_NULL(strstr(inner, marked_qns[i]));
+        free(inner);
+        free(response);
+    }
+    cbm_mcp_server_free(srv);
+    th_rmtree(tmp);
+    PASS();
+}
+
+/* trace_path's tiers after the name lookup each resolve ONE node from a QN
+ * spelling: the exact base of a signature-qualified callable (#2061), a QN
+ * suffix, and a base suffix. Each prefers the node main already had: with a
+ * marked twin beside it, the unmarked one is traced (its one caller), not a
+ * tie. Fixture: two `runQz` methods of two `Pair` classes (QN suffix
+ * `Pair.runQz`), and two overloads of `Sig.callQz` (one base), one of each
+ * pair marked; useQz2 calls the two unmarked ones. */
+static cbm_mcp_server_t *tom2_server(char *tmp, size_t cap) {
+    snprintf(tmp, cap, "/tmp/cbm_tom2_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    static const char *const files[] = {"a.src", "b.src", "use.src"};
+    for (int i = 0; i < 3; i++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", tmp, files[i]);
+        FILE *fp = fopen(path, "wb");
+        if (fp) {
+            fputs("line one\nline two\nline three\nline four\nline five\n", fp);
+            fclose(fp);
+        }
+    }
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    if (!srv) {
+        return NULL;
+    }
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    cbm_mcp_server_set_project(srv, "tom2");
+    cbm_store_upsert_project(store, "tom2", tmp);
+    cbm_node_t nodes[] = {
+        {.project = "tom2", .label = "Method", .name = "runQz",
+         .qualified_name = "tom2.a.Pair.runQz", .file_path = "a.src",
+         .start_line = 1, .end_line = 2},
+        {.project = "tom2", .label = "Method", .name = "runQz",
+         .qualified_name = "tom2.b.Pair.runQz", .file_path = "b.src",
+         .start_line = 1, .end_line = 2, .properties_json = TOM_MARK},
+        {.project = "tom2", .label = "Method", .name = "callQz",
+         .qualified_name = "tom2.a.Sig.callQz(int)", .file_path = "a.src",
+         .start_line = 3, .end_line = 4},
+        {.project = "tom2", .label = "Method", .name = "callQz",
+         .qualified_name = "tom2.a.Sig.callQz(String)", .file_path = "b.src",
+         .start_line = 3, .end_line = 4, .properties_json = TOM_MARK},
+        {.project = "tom2", .label = "Function", .name = "useQz2",
+         .qualified_name = "tom2.use.useQz2", .file_path = "use.src",
+         .start_line = 1, .end_line = 5},
+    };
+    int64_t ids[5];
+    for (int i = 0; i < 5; i++) {
+        ids[i] = cbm_store_upsert_node(store, &nodes[i]);
+    }
+    cbm_edge_t calls[] = {
+        {.project = "tom2", .source_id = ids[4], .target_id = ids[0], .type = "CALLS"},
+        {.project = "tom2", .source_id = ids[4], .target_id = ids[2], .type = "CALLS"},
+    };
+    for (int i = 0; i < 2; i++) {
+        cbm_store_insert_edge(store, &calls[i]);
+    }
+    return srv;
+}
+
+TEST(tool_trace_path_qn_tiers_prefer_unmarked) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = tom2_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    /* exact base, QN suffix, base suffix: each its own tier */
+    static const char *const spellings[] = {"tom2.a.Sig.callQz", "Pair.runQz", "Sig.callQz"};
+    static const char *const marked[] = {"callQz(String)", "tom2.b.Pair.runQz", "callQz(String)"};
+    int callers[3];
+    bool clean[3];
+    for (int i = 0; i < 3; i++) {
+        char args[256];
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"tom2\",\"function_name\":\"%s\",\"direction\":\"inbound\","
+                 "\"depth\":2,\"format\":\"json\"}",
+                 spellings[i]);
+        char *response = cbm_mcp_handle_tool(srv, "trace_path", args);
+        char *text = extract_text_content(response);
+        free(response);
+        callers[i] = -1;
+        yyjson_doc *doc = text ? yyjson_read(text, strlen(text), 0) : NULL;
+        yyjson_val *total = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "callers_total") : NULL;
+        if (total) {
+            callers[i] = (int)yyjson_get_int(total);
+        }
+        if (doc) {
+            yyjson_doc_free(doc);
+        }
+        clean[i] = text && !strstr(text, marked[i]);
+        if (callers[i] != 1 || !clean[i]) {
+            printf("\n  %s: callers_total %d (want 1); %s\n", spellings[i], callers[i],
+                   text ? text : "(no text)");
+        }
+        free(text);
+    }
+    cbm_mcp_server_free(srv);
+    th_rmtree(tmp);
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ(callers[i], 1);
+        ASSERT_TRUE(clean[i]);
+    }
+    PASS();
+}
+
+/* A guard, not a binding test: search_graph lists every node, typed-only ones
+ * too, with the mark as a column (cbm.h CBM_PROP_TYPED_ONLY). No production line
+ * of this change makes it pass; it fails if a later change starts to filter the
+ * listing by the mark. */
+TEST(tool_search_graph_lists_marked_nodes) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = tom_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    char *response = cbm_mcp_handle_tool(
+        srv, "search_graph",
+        "{\"project\":\"tom\",\"name_pattern\":\"^closeQz$\",\"fields\":[\"" CBM_PROP_TYPED_ONLY
+        "\"],\"format\":\"json\"}");
+    char *text = extract_text_content(response);
+    ASSERT_NOT_NULL(text);
+    yyjson_doc *doc = yyjson_read(text, strlen(text), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    ASSERT_EQ(yyjson_get_int(yyjson_obj_get(root, "total")), 2);
+    int marked_rows = 0;
+    int unmarked_rows = 0;
+    yyjson_val *groups = yyjson_obj_get(root, "groups");
+    size_t gi;
+    size_t gmax;
+    yyjson_val *group;
+    yyjson_arr_foreach(groups, gi, gmax, group) {
+        const char *prefix = yyjson_get_str(yyjson_obj_get(group, "qn_prefix"));
+        size_t ri;
+        size_t rmax;
+        yyjson_val *row;
+        yyjson_arr_foreach(yyjson_obj_get(group, "rows"), ri, rmax, row) {
+            const char *mark = yyjson_get_str(yyjson_arr_get(row, 5));
+            if (prefix && strcmp(prefix, "tom.port.Port") == 0 && mark &&
+                strcmp(mark, CBM_TYPED_ONLY_TRUE) == 0) {
+                marked_rows++;
+            } else if (prefix && strcmp(prefix, "tom.impl.Impl") == 0 && !mark) {
+                unmarked_rows++;
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    free(text);
+    free(response);
+    cbm_mcp_server_free(srv);
+    th_rmtree(tmp);
+    ASSERT_EQ(marked_rows, 1);
+    ASSERT_EQ(unmarked_rows, 1);
+    PASS();
+}
+
 /* callers_total/callees_total must count what the caller can enumerate: with
  * include_tests=false (default) test-file rows are hidden from the table, so
  * the totals must apply the same filter — a raw visited_count overstated the
@@ -11541,6 +11825,59 @@ TEST(tool_trace_path_marks_unresolved_call_totals_unknown) {
     free(txt);
     free(out);
     cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* trace_path's coverage asks whether ANY project row named like an unresolved
+ * call's leaf could be its target (trace_coverage_may_target_project). A
+ * typed-only Function is such a row, also when an unmarked container of the
+ * same name stands beside it: the relation stays "unknown", never "eq". */
+TEST(tool_trace_unresolved_leaf_counts_a_marked_function) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "marked-leaf-trace";
+    cbm_mcp_server_set_project(srv, proj);
+    ASSERT_EQ(cbm_store_upsert_project(st, proj, "/tmp/marked-leaf-trace"), CBM_STORE_OK);
+    cbm_node_t caller = {.project = proj, .label = "Function", .name = "run",
+                         .qualified_name = "marked-leaf-trace.service.run",
+                         .file_path = "service.js", .start_line = 1, .end_line = 4};
+    cbm_node_t marked = {.project = proj, .label = "Function", .name = "helperQz",
+                         .qualified_name = "marked-leaf-trace.lib.Box.helperQz",
+                         .file_path = "lib.js", .properties_json = TOM_MARK};
+    cbm_node_t container = {.project = proj, .label = "Module", .name = "helperQz",
+                            .qualified_name = "marked-leaf-trace.helperQz"};
+    ASSERT_GT(cbm_store_upsert_node(st, &caller), 0);
+    ASSERT_GT(cbm_store_upsert_node(st, &marked), 0);
+    ASSERT_GT(cbm_store_upsert_node(st, &container), 0);
+    ASSERT_EQ(cbm_store_upsert_file_hash(st, proj, "service.js", "fixture", 0, 0), CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {.generation = "fixture",
+                                .index_mode = "full",
+                                .recorded_at = "2026-12-12T00:00:00Z",
+                                .recording_status = "complete",
+                                .coverage_version = CBM_UNRESOLVED_CALL_COVERAGE_VERSION,
+                                .unresolved_calls_complete = true,
+                                .hash_records_complete = true};
+    cbm_coverage_row_t row = {.rel_path = "service.js",
+                              .kind = "unresolved_calls",
+                              .detail = "[{\"caller\":\"marked-leaf-trace.service.run\","
+                                        "\"leaf\":\"helperQz\",\"start_byte\":42,\"end_byte\":59,"
+                                        "\"line\":3,\"reason\":\"method_not_in_registry\"}]"};
+    ASSERT_EQ(cbm_store_coverage_replace_ex(st, proj, &row, 1, &meta), CBM_STORE_OK);
+    char *out = cbm_mcp_server_handle(
+        srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+             "\"params\":{\"name\":\"trace_path\",\"arguments\":{\"project\":"
+             "\"marked-leaf-trace\",\"function_name\":\"run\","
+             "\"direction\":\"outbound\",\"format\":\"json\"}}}");
+    char *txt = extract_text_content(out);
+    bool unknown = txt && strstr(txt, "\"callees_total_relation\":\"unknown\"") != NULL;
+    if (!unknown) {
+        printf("\n  %s\n", txt ? txt : "(no text)");
+    }
+    free(txt);
+    free(out);
+    cbm_mcp_server_free(srv);
+    ASSERT_TRUE(unknown);
     PASS();
 }
 
@@ -31321,6 +31658,9 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_semantic_only_skips_structural_results_issue1295);
     RUN_TEST(tool_search_graph_grouped_dotless_qn_round_trips);
     RUN_TEST(tool_swift_overload_presentation_issue2061);
+    RUN_TEST(tool_one_node_lookups_prefer_unmarked);
+    RUN_TEST(tool_trace_path_qn_tiers_prefer_unmarked);
+    RUN_TEST(tool_search_graph_lists_marked_nodes);
     RUN_TEST(tool_trace_totals_respect_test_filter);
     RUN_TEST(tool_trace_totals_respect_test_filter_tests_root_subtree_issue1294);
     RUN_TEST(tool_get_architecture_cycles_detects_scc);
@@ -31431,6 +31771,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_path_truncated_evidence_is_conservative);
     RUN_TEST(tool_trace_path_marks_unresolved_call_totals_unknown);
     RUN_TEST(tool_trace_path_outbound_requires_project_symbol);
+    RUN_TEST(tool_trace_unresolved_leaf_counts_a_marked_function);
     RUN_TEST(tool_index_unresolved_nested_functions_are_indexed);
     RUN_TEST(tool_trace_path_evidence_columns_match_header_issue1542);
     RUN_TEST(tool_trace_path_unreadable_confidence_reports_not_recorded);

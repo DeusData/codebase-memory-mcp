@@ -12609,6 +12609,46 @@ TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916) {
     PASS();
 }
 
+/* Name-strategy exclusion on the client receiver's import: the import map's
+ * value is a spelled name, so a client Variable only typed rules reach (cbm.h
+ * CBM_PROP_TYPED_ONLY) is absent there, as before it existed, and the call
+ * composes no client URL. The same Variable unmarked composes /v2/items. */
+static bool typed_only_client_url(bool marked, char *out, size_t out_sz) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("p", "/tmp");
+    const char *props = marked ? "{\"http_client\":\"axios\",\"http_base_url\":\"/v2/\","
+                                 "\"typed_only\":\"true\"}"
+                               : "{\"http_client\":\"axios\",\"http_base_url\":\"/v2/\"}";
+    cbm_gbuf_upsert_node(gb, "Variable", "http", "p.src.nclient.http", "src/nclient.ts", 1, 1,
+                         props);
+    CBMImport imp;
+    memset(&imp, 0, sizeof(imp));
+    imp.local_name = "http";
+    imp.module_path = "./nclient";
+    CBMFileResult result;
+    memset(&result, 0, sizeof(result));
+    result.imports.items = &imp;
+    result.imports.count = 1;
+    CBMCall call;
+    memset(&call, 0, sizeof(call));
+    call.callee_name = "http.post";
+    call.first_string_arg = "/items";
+    const char *keys[] = {"http"};
+    const char *vals[] = {"p.src.nclient.http"};
+    out[0] = '\0';
+    bool hit = cbm_pipeline_http_client_call_url(gb, "p", "src/caller.ts", &result, keys, vals, 1,
+                                                 &call, out, out_sz);
+    cbm_gbuf_free(gb);
+    return hit;
+}
+
+TEST(pipeline_http_client_import_skips_a_typed_only_variable) {
+    char url[256];
+    ASSERT_TRUE(typed_only_client_url(false, url, sizeof(url)));
+    ASSERT_STR_EQ(url, "/v2/items");
+    ASSERT_FALSE(typed_only_client_url(true, url, sizeof(url)));
+    PASS();
+}
+
 /* Issue #1354: a method call on an instance built with `new ImportedClass()`
  * produced no CALLS edge (only the constructor edge), while the identical
  * shape in the class's own file resolved via lsp_ts_method. End to end:
@@ -42078,6 +42118,7 @@ SUITE(pipeline_d) {
 #endif
     RUN_TEST(pipeline_tsjs_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916);
+    RUN_TEST(pipeline_http_client_import_skips_a_typed_only_variable);
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
     RUN_TEST(pipeline_ts_crossfile_field_type_method_call);
     RUN_TEST(pipeline_ts_renamed_import_call_issue2297);

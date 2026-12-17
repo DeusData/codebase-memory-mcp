@@ -358,6 +358,38 @@ bool cbm_def_props_generated(const char *const *extra_props);
  * string property. Pure; unit-tested in test_registry.c. */
 bool cbm_node_props_generated(const char *properties_json);
 
+/* Name-strategy exclusion: register a definition only typed rules reach
+ * (cbm_def_props_typed_only, cbm.h CBM_PROP_TYPED_ONLY). It is held for exact
+ * lookups by the typed resolvers; no name strategy answers with it, neither
+ * the short-name ones nor the textual exact ones (import map, same module), in
+ * any language. The registration sites route such a definition here before
+ * every other check.
+ *
+ * Against cbm_registry_add_qn_only (a `generated` member): both keep the
+ * definition out of the short-name strategies. A generated member is main's own
+ * node, a member the compiler writes for something the source declares (a Java
+ * record's accessor for its component), so everything else main does by name
+ * still reaches it: the import map and same-module lookups, and every lookup
+ * by name outside the registry (cbm_gbuf_find_by_name: documentation
+ * references such as Markdown's `geo/Point.java::x`, the package and shell
+ * resolvers). A typed-only definition is a node main never had, so it is
+ * reached by none of these either: an import map or same-module lookup that
+ * lands on it is a miss inside the strategy, whose own fallback
+ * (import_map_suffix, the suffix retry) then answers as before the node
+ * existed, and the graph buffer never lists it by name
+ * (cbm_gbuf_node_name_lookup). Main's answers are then exactly those of a graph
+ * without the node. The two stay apart because the stronger rule would take
+ * main's correct edges to generated members away (a record accessor named in
+ * a document loses its MENTIONS edge). */
+void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label);
+
+/* True when a definition's extra_props carry CBM_PROP_TYPED_ONLY set to
+ * CBM_TYPED_ONLY_TRUE. Pure. */
+bool cbm_def_props_typed_only(const char *const *extra_props);
+
+/* The stored-node twin, for the incremental registry seeds. Pure. */
+bool cbm_node_props_typed_only(const char *properties_json);
+
 /* True when code in `caller` can call a symbol defined in `target` by bare
  * name: same language, same interop family (JS/TS + script hosts, C/C++/CUDA/
  * ObjC, JVM, .NET, ...; the table lives in registry.c), or Swift with the C
