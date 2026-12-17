@@ -63,7 +63,7 @@ if [ "$MODE" = "--fetch-engine" ]; then
         echo "test-impact-bundle: run $run has no artifact test-impact-engine-$SHA" >&2
         exit 3
     fi
-    if ! python3 - "$DIR/engine.json" "$DIR/codebase-memory-mcp" "$SHA" <<'PY'
+    if ! python3 -I - "$DIR/engine.json" "$DIR/codebase-memory-mcp" "$SHA" <<'PY'
 import hashlib, json, os, sys
 meta_path, bin_path, want_sha = sys.argv[1], sys.argv[2], sys.argv[3]
 if not os.path.isfile(meta_path) or not os.path.isfile(bin_path):
@@ -94,7 +94,7 @@ if ! "$GH" run download "$run" --repo "$REPO" --name "test-impact-$SHA" --dir "$
     exit 3
 fi
 # The receipt must name the commit the run was for; the engine checks the rest.
-if ! python3 - "$DIR/receipt.json" "$SHA" <<'PY'
+if ! python3 -I - "$DIR/receipt.json" "$SHA" <<'PY'
 import json, sys
 receipt = json.load(open(sys.argv[1]))
 sys.exit(0 if receipt.get("commit") == sys.argv[2] else 1)
