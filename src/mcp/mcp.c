@@ -1791,18 +1791,17 @@ static char *resolve_project_tail(char *project) {
  * "project_name" is the usual guess; "project_id" / "projectName" are accepted
  * too. NOT bare "name" — index_repository uses "name" for an explicit
  * project-name override. Caller must free() the result. */
+static char *named_project_arg(const char *args_json) {
+    static const char *const keys[] = {"project", "project_name", "project_id", "projectName"};
+    char *p = NULL;
+    for (size_t i = 0; !p && i < sizeof(keys) / sizeof(keys[0]); i++) {
+        p = cbm_mcp_get_string_arg(args_json, keys[i]);
+    }
+    return p;
+}
+
 static char *get_project_arg(const char *args_json) {
-    char *p = cbm_mcp_get_string_arg(args_json, "project");
-    if (!p) {
-        p = cbm_mcp_get_string_arg(args_json, "project_name");
-    }
-    if (!p) {
-        p = cbm_mcp_get_string_arg(args_json, "project_id");
-    }
-    if (!p) {
-        p = cbm_mcp_get_string_arg(args_json, "projectName");
-    }
-    return resolve_project_tail(normalize_project_arg(p));
+    return resolve_project_tail(normalize_project_arg(named_project_arg(args_json)));
 }
 
 int cbm_mcp_get_int_arg(const char *args_json, const char *key, int default_val) {
@@ -23367,6 +23366,10 @@ release_request:
 
 /* ── Tool dispatch ────────────────────────────────────────────── */
 
+static const char *mcp_canonical_tool_name(const char *tool_name) {
+    return tool_name && strcmp(tool_name, "trace_call_path") == 0 ? "trace_path" : tool_name;
+}
+
 static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const char *args_json) {
     if (!tool_name) {
         return cbm_mcp_text_result("missing tool name", true);
@@ -23402,7 +23405,7 @@ static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const c
     if (strcmp(tool_name, "delete_project") == 0) {
         return handle_delete_project(srv, args_json);
     }
-    if (strcmp(tool_name, "trace_path") == 0 || strcmp(tool_name, "trace_call_path") == 0) {
+    if (strcmp(mcp_canonical_tool_name(tool_name), "trace_path") == 0) {
         return handle_trace_call_path(srv, args_json);
     }
     if (strcmp(tool_name, "get_architecture") == 0) {
@@ -23476,6 +23479,105 @@ static void release_request_store(cbm_mcp_server_t *srv) {
     cbm_mem_collect();
 }
 
+static bool mcp_prepend_content_notice(char **response_io, const char *notice,
+                                       const char *holder_key) {
+    if (!response_io || !*response_io || !notice || !notice[0]) {
+        return false;
+    }
+    yyjson_doc *document = yyjson_read(*response_io, strlen(*response_io), 0);
+    if (!document) {
+        return false;
+    }
+    yyjson_mut_doc *mutable_document = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root =
+        mutable_document ? yyjson_val_mut_copy(mutable_document, yyjson_doc_get_root(document))
+                         : NULL;
+    yyjson_doc_free(document);
+    if (!mutable_document || !root) {
+        yyjson_mut_doc_free(mutable_document);
+        return false;
+    }
+    yyjson_mut_doc_set_root(mutable_document, root);
+    yyjson_mut_val *holder =
+        holder_key && yyjson_mut_is_obj(root) ? yyjson_mut_obj_get(root, holder_key) : root;
+    yyjson_mut_val *content =
+        holder && yyjson_mut_is_obj(holder) ? yyjson_mut_obj_get(holder, "content") : NULL;
+    yyjson_mut_val *item =
+        content && yyjson_mut_is_arr(content) ? yyjson_mut_obj(mutable_document) : NULL;
+    bool added = item && yyjson_mut_obj_add_str(mutable_document, item, "type", "text") &&
+                 yyjson_mut_obj_add_str(mutable_document, item, "text", notice) &&
+                 yyjson_mut_arr_prepend(content, item);
+    if (!added) {
+        yyjson_mut_doc_free(mutable_document);
+        return false;
+    }
+    /* The response was already normalized at its JSON-RPC boundary; preserve
+     * those strings while adding the valid UTF-8 notice. */
+    char *replacement = yyjson_mut_write(mutable_document, 0, NULL);
+    yyjson_mut_doc_free(mutable_document);
+    if (!replacement) {
+        return false;
+    }
+    free(*response_io);
+    *response_io = replacement;
+    return true;
+}
+
+static bool mcp_tool_reads_project(const char *tool_name) {
+    const char *name = mcp_canonical_tool_name(tool_name);
+    const tool_annotation_def_t *def = name ? mcp_tool_annotations(name) : NULL;
+    for (int i = 0; def && def->read_only && i < TOOL_COUNT; i++) {
+        if (strcmp(TOOLS[i].name, name) == 0) {
+            yyjson_doc *schema =
+                yyjson_read(TOOLS[i].input_schema, strlen(TOOLS[i].input_schema), 0);
+            yyjson_val *properties = yyjson_obj_get(yyjson_doc_get_root(schema), "properties");
+            bool reads = yyjson_obj_get(properties, "project") != NULL;
+            yyjson_doc_free(schema);
+            return reads;
+        }
+    }
+    return false;
+}
+
+static char *mcp_session_project(const cbm_mcp_server_t *srv, const char *tool_name,
+                                 const char *args_json) {
+    if (!srv || !srv->session_root[0] || !args_json || !mcp_tool_reads_project(tool_name)) {
+        return NULL;
+    }
+    char *named = named_project_arg(args_json);
+    if (named) {
+        safe_free(named);
+        return NULL;
+    }
+    char *project = normalize_project_arg(heap_strdup(srv->session_root));
+    char db_path[CBM_SZ_1K] = "";
+    if (project) {
+        project_db_path(project, db_path, sizeof(db_path));
+    }
+    if (!db_path[0] || !cbm_file_exists(db_path)) {
+        safe_free(project);
+        return NULL;
+    }
+    return project;
+}
+
+static char *mcp_args_with_project(const char *args_json, const char *project) {
+    yyjson_doc *doc = yyjson_read(args_json, strlen(args_json), 0);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_mut_doc *edited = yyjson_is_obj(root) ? yyjson_mut_doc_new(NULL) : NULL;
+    yyjson_mut_val *copy = edited ? yyjson_val_mut_copy(edited, root) : NULL;
+    char *out = NULL;
+    if (copy) {
+        yyjson_mut_doc_set_root(edited, copy);
+        if (yyjson_mut_obj_add_strcpy(edited, copy, "project", project)) {
+            out = yyjson_mut_write(edited, 0, NULL);
+        }
+    }
+    yyjson_mut_doc_free(edited);
+    yyjson_doc_free(doc);
+    return out;
+}
+
 char *cbm_mcp_handle_tool(cbm_mcp_server_t *srv, const char *tool_name, const char *args_json) {
     /* Phase marks bracket the WHOLE request with no unlabelled gap, so growth
      * cannot hide between them (CBM_MEM_PHASES=1; see foundation/mem.h). The
@@ -23492,7 +23594,17 @@ char *cbm_mcp_handle_tool(cbm_mcp_server_t *srv, const char *tool_name, const ch
     if (srv) {
         srv->read_batch_tool = mcp_tool_reads_in_batch(tool_name);
     }
-    char *result = dispatch_tool(srv, tool_name, args_json);
+    char *session_project = mcp_session_project(srv, tool_name, args_json);
+    char *session_args = session_project ? mcp_args_with_project(args_json, session_project) : NULL;
+    char *result = dispatch_tool(srv, tool_name, session_args ? session_args : args_json);
+    if (session_args) {
+        char notice[CBM_SZ_512];
+        snprintf(notice, sizeof(notice), "project: %s (taken from the working folder)",
+                 session_project);
+        (void)mcp_prepend_content_notice(&result, notice, NULL);
+    }
+    safe_free(session_args);
+    safe_free(session_project);
     if (srv) {
         /* An embedded store outlives the request: end its batch here. */
         srv->read_batch_tool = false;
@@ -23788,45 +23900,7 @@ static void maybe_auto_index(cbm_mcp_server_t *srv) {
 /* ── Server request handler ───────────────────────────────────── */
 
 bool cbm_mcp_jsonrpc_response_prepend_notice(char **response_io, const char *notice) {
-    if (!response_io || !*response_io || !notice || !notice[0]) {
-        return false;
-    }
-    yyjson_doc *document = yyjson_read(*response_io, strlen(*response_io), 0);
-    if (!document) {
-        return false;
-    }
-    yyjson_mut_doc *mutable_document = yyjson_mut_doc_new(NULL);
-    yyjson_mut_val *root =
-        mutable_document ? yyjson_val_mut_copy(mutable_document, yyjson_doc_get_root(document))
-                         : NULL;
-    yyjson_doc_free(document);
-    if (!mutable_document || !root) {
-        yyjson_mut_doc_free(mutable_document);
-        return false;
-    }
-    yyjson_mut_doc_set_root(mutable_document, root);
-    yyjson_mut_val *result = yyjson_mut_is_obj(root) ? yyjson_mut_obj_get(root, "result") : NULL;
-    yyjson_mut_val *content =
-        result && yyjson_mut_is_obj(result) ? yyjson_mut_obj_get(result, "content") : NULL;
-    yyjson_mut_val *item =
-        content && yyjson_mut_is_arr(content) ? yyjson_mut_obj(mutable_document) : NULL;
-    bool added = item && yyjson_mut_obj_add_str(mutable_document, item, "type", "text") &&
-                 yyjson_mut_obj_add_str(mutable_document, item, "text", notice) &&
-                 yyjson_mut_arr_prepend(content, item);
-    if (!added) {
-        yyjson_mut_doc_free(mutable_document);
-        return false;
-    }
-    /* The response was already normalized at its JSON-RPC boundary; preserve
-     * those strings while adding the valid UTF-8 notice. */
-    char *replacement = yyjson_mut_write(mutable_document, 0, NULL);
-    yyjson_mut_doc_free(mutable_document);
-    if (!replacement) {
-        return false;
-    }
-    free(*response_io);
-    *response_io = replacement;
-    return true;
+    return mcp_prepend_content_notice(response_io, notice, "result");
 }
 
 static long long mcp_elapsed_us(struct timespec start, struct timespec end) {
