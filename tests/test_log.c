@@ -227,7 +227,7 @@ TEST(log_operational_helpers) {
     cbm_log_set_format(CBM_LOG_FORMAT_TEXT);
     capture_start();
     cbm_log_mcp_request("tools/call", "search_graph", false, 1250000, 1000000, 250000, false,
-                        false);
+                        false, NULL, NULL);
     cbm_log_http_request("graph_ui", "GET", "/api/layout", 200, 7, 0, 42);
     const char *output = capture_end();
     cbm_log_set_level(CBM_LOG_INFO);
@@ -249,7 +249,8 @@ TEST(log_operational_helpers) {
      * tool result itself is an error. */
     cbm_log_set_level(CBM_LOG_DEBUG);
     capture_start();
-    cbm_log_mcp_request("tools/call", "search_code", true, 2000000, 2000000, 0, false, true);
+    cbm_log_mcp_request("tools/call", "search_code", true, 2000000, 2000000, 0, false, true, NULL,
+                        NULL);
     output = capture_end();
     cbm_log_set_level(CBM_LOG_INFO);
 

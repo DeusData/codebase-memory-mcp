@@ -240,9 +240,13 @@ typedef struct {
     const char **param_types;           // NULL-terminated array (NULL if none)
     const char **signature_param_types; // ordered internal signature types; "?" means unknown
     int signature_param_count;          // number of entries in signature_param_types
-    const char **return_types;          // NULL-terminated array (NULL if none)
-    const char *route_path;   // HTTP route path from decorator (e.g., "/api/users") or NULL
-    const char *route_method; // HTTP method from decorator (e.g., "POST") or NULL
+    /* Kotlin: one mark per signature_param_types entry, 'p' a plain parameter,
+     * 'd' one with a default value, 'v' a vararg; NULL when every entry is
+     * plain (and for every other language). */
+    const char *signature_param_marks;
+    const char **return_types; // NULL-terminated array (NULL if none)
+    const char *route_path;    // HTTP route path from decorator (e.g., "/api/users") or NULL
+    const char *route_method;  // HTTP method from decorator (e.g., "POST") or NULL
     // Path a client interface method requests (Retrofit @GET("v1/x")) or NULL;
     // route_method is then its verb.
     const char *client_route_path;
@@ -294,6 +298,10 @@ typedef struct {
      * singleton side of its class. False for every instance method and every
      * other language. */
     bool is_singleton;
+    /* Kotlin only: a function declared with the `override` modifier
+     * (cbm_kotlin_decl_is_override). False for every other definition and
+     * language. Kept in is_singleton's padding: the record does not grow. */
+    bool is_override;
     /* Ruby only, on a class/module def: the `include`/`prepend`/`extend`
      * macros of its body as "|"-separated "<k>:<Const>" pairs, k one of i, p,
      * e, in source order ("i:Auditable|e:Finders"). NULL when none. */
@@ -311,6 +319,12 @@ typedef struct {
      * unknown namespace and every other language. Per type, because the
      * file-level namespace_name records only a file's first namespace. */
     const char *decl_namespace;
+    /* Kotlin only: the QN of the class, interface or object whose body
+     * declares this type directly (a member type), NULL for a top-level or a
+     * local type and every other language. Kotlin's graph QN of a nested type
+     * does not nest; the JVM member-type walk reads this (as the owner of a
+     * cross-file definition), and no node property carries it. */
+    const char *decl_owner;
     CBMTestDefinitionRole test_role; /* NONE preserves legacy helper/test-file semantics */
     /* Configured raw definitions only; zero for all legacy rows. Exact spans
      * are bound to the owning result's source identity before cross-file use. */
@@ -344,6 +358,13 @@ typedef struct {
      * so the other languages pay 8 bytes per definition. Tail field:
      * zero-init stays valid. */
     const struct CBMDefTypeFacts *type_facts;
+    /* JS/TS/TSX only: a `get prop(): T` or `set prop(v: T)` accessor
+     * (`method_definition` with an unnamed `get` or `set` keyword child).
+     * False for ordinary methods (including methods literally named `get`/`set`),
+     * arrow-function fields, and every other language. Tail fields: zero-init
+     * stays valid. */
+    bool is_getter;
+    bool is_setter;
 } CBMDefinition;
 
 /* Facts of one Go, Python or PHP definition that no graph property carries;
@@ -398,8 +419,37 @@ typedef struct CBMDefTypeFacts {
  * source never spells: a Java record's implicit accessor carries
  * `generated: record`. The node keeps the property, and the pipeline registers
  * such a definition by qualified name only, so no short-name guess can land on
- * it (pipeline.h cbm_def_props_generated). */
+ * it (pipeline.h cbm_def_props_generated). An extractor may also name here
+ * the kind of a definition only typed rules reach (`generated: signature`,
+ * `generated: local`); such a definition carries CBM_PROP_TYPED_ONLY as well,
+ * and that stronger rule decides how it is registered. */
 #define CBM_PROP_GENERATED "generated"
+
+/* extra_props key of a definition an extractor adds for typed rules alone (a
+ * signature, a member-local declaration). Any language may set it (value
+ * CBM_TYPED_ONLY_TRUE); the node keeps the property.
+ *
+ * The principle: the name strategies and by-name lookups treat a marked
+ * definition as absent, so every answer they give is the one they give
+ * without the node; rules that name an exact qualified name from typed or
+ * scope facts reach it. Those routes are:
+ *   - the shared scope layer (scope_closure.c, site_bind.c), its proven and
+ *     its possible answers alike;
+ *   - the declared-type step (the registry's exact map, type_scope.c);
+ *   - the Java package type index;
+ *   - a typed answer that names the definition's exact qualified name, from
+ *     any engine (cbm_pipeline_lsp_target_node, the gateway the marking
+ *     change's own typed rules use too; the Python import-from binding).
+ *
+ * The name strategies are every short-name one (unique name, suffix match,
+ * qualified suffix, field type hint, fuzzy, and the tail-match and
+ * unique-callable fallbacks of cbm_pipeline_lsp_target_node) and every textual
+ * exact one (import map, same module, Python lexical_scope); the by-name
+ * lookups are the graph buffer's (cbm_gbuf_find_by_name,
+ * cbm_gbuf_find_named_by_qn). pipeline.h cbm_registry_add_typed_only also
+ * says why a CBM_PROP_GENERATED member keeps the weaker qn-only rule. */
+#define CBM_PROP_TYPED_ONLY "typed_only"
+#define CBM_TYPED_ONLY_TRUE "true"
 
 /* Argument captured from a call expression */
 typedef struct {
@@ -1472,6 +1522,7 @@ typedef struct {
      * (extract_defs.c php_names_at); NULL until a class uses a trait;
      * allocated in `scratch`. */
     void *php_names;
+    const char *cpp_namespace_names;
 } CBMExtractCtx;
 
 /* Internal configured-definition seams. No declarations pointer enters a result. */
@@ -1495,6 +1546,25 @@ const char *cbm_test_definition_qn(CBMExtractCtx *ctx, TSNode function);
 bool cbm_test_definition_owners_match(const CBMFileResult *owners, const char *source,
                                       int source_len, bool cpp_mode, const char *module_qn);
 const char *cbm_test_definition_owner_qn(const CBMFileResult *owners, TSNode function);
+
+/* The most Kotlin parameters the extractor stores for one declaration (the
+ * signature lists' cap). A list of this length may have been cut: its shape
+ * (minimum count, vararg) is unknown to every reader. */
+#define CBM_KOTLIN_PARAM_CAP 31
+
+/* Kotlin value parameters of `params` (function_value_parameters, or a primary
+ * constructor's class_parameters): up to `cap` of them, each parameter's node
+ * into `nodes` (when non-NULL) and its mark into `marks` ('p' plain, 'd' with a
+ * default value, 'v' vararg; CBMDefinition.signature_param_marks). The
+ * modifiers and the default value's expression that tree-sitter-kotlin puts
+ * beside a parameter are no parameters. Returns the number of parameters. */
+int cbm_kotlin_value_params(TSNode params, const char *source, TSNode *nodes, char *marks, int cap);
+
+/* Whether a Kotlin declaration (a function_declaration) carries the
+ * `override` modifier: a member_modifier of that text in its modifiers. The
+ * extractor (CBMDefinition.is_override) and the Kotlin engine's own run read
+ * it through this one function. */
+bool cbm_kotlin_decl_is_override(TSNode decl, const char *source);
 
 /* GoogleTest test-case macros (TEST, TEST_F, TEST_P, TYPED_TEST, TYPED_TEST_P)
  * parse as function definitions named by the bare macro. With the gtest preset
@@ -1777,6 +1847,11 @@ void cbm_extract_test_scope_reentry_fail_after(int successful_pushes);
 /* Work of building Go structs' embedded-type texts (field-list entries
  * visited plus spelling bytes): the growth test counts it at three sizes. */
 uint64_t cbm_extract_test_go_embedded_work(void);
+/* Mark every definition with one of these short names, or whose qualified name
+ * ends in an entry that has a '.' (at a '.' boundary), CBM_PROP_TYPED_ONLY as
+ * extraction ends, in any language (NULL-terminated list, borrowed until reset
+ * with NULL). */
+void cbm_extract_test_mark_typed_only(const char *const *names);
 #endif
 
 // Growable array push functions (arena-allocated, no individual free needed).

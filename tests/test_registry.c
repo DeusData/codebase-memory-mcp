@@ -8,7 +8,10 @@
 #include "test_helpers.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h" /* cbm_python_import_binding_contradicts (#2127) */
+#include "cbm.h"     /* cbm_extract_test_mark_typed_only */
+#include "sqlite3.h" /* the indexed graph, read back */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -2228,38 +2231,55 @@ TEST(registry_scala_same_file_candidate_outranks_imported_namesake) {
 TEST(call_onto_field_follows_language_and_shape) {
     /* A call the registry resolved onto a Field node. */
     /* Another language: only the spelling connects them. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "command", "Field", "src/probe.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "command", "Field", "src/probe.h", NULL,
+                                         NULL),
               CBM_FIELD_CALL_DROP);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_PYTHON, "sorted", "Field", "src/pool.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_PYTHON, "sorted", "Field", "src/pool.c", NULL,
+                                         NULL),
               CBM_FIELD_CALL_DROP);
     /* A bare C call is never a struct member. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", "Field", "tests/t.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", "Field", "tests/t.c", NULL, NULL),
               CBM_FIELD_CALL_DROP);
     /* A C member call is decided by its object's type, in a .c or a .h. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "cb.close", "Field", "src/cb.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "cb.close", "Field", "src/cb.h", NULL, NULL),
               CBM_FIELD_CALL_BY_OWNER);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "w->svc->app.cancel", "Field", "src/a.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "w->svc->app.cancel", "Field", "src/a.c",
+                                         NULL, NULL),
               CBM_FIELD_CALL_BY_OWNER);
     /* C++ reaches its own members bare, so a bare call keeps its resolution;
      * a member call is typed like C's (`text.size()` is not some struct's
      * `size` member). */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "handler", "Field", "src/a.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "handler", "Field", "src/a.h",
+                                         "p.src.a.Box.run", "p.src.a.Box.handler"),
               CBM_FIELD_CALL_KEEP);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "text.size", "Field", "src/a.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "handler", "Field", "src/a.h",
+                                         "p.src.b.main", "p.src.a.Box.handler"),
+              CBM_FIELD_CALL_DROP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "Box::handler", "Field", "src/a.h",
+                                         "p.src.b.main", "p.src.a.Box.handler"),
+              CBM_FIELD_CALL_KEEP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "std::string", "Field", "src/a.h",
+                                         "p.src.b.main", "p.src.a.Literal.string"),
+              CBM_FIELD_CALL_DROP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "text.size", "Field", "src/a.h",
+                                         "p.src.b.main", "p.src.a.Box.size"),
               CBM_FIELD_CALL_BY_OWNER);
     /* The same language as the Field keeps its resolution too. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go", NULL, NULL),
               CBM_FIELD_CALL_KEEP);
     /* VB.NET writes indexing like a call: `items(0)` on a Field references it
      * (a USAGE, as C#'s `items[0]`), it calls nothing. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "items", "Field", "src/Form1.vb"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "items", "Field", "src/Form1.vb",
+                                         NULL, NULL),
               CBM_FIELD_CALL_AS_USAGE);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Run", "Method", "src/Form1.vb"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Run", "Method", "src/Form1.vb",
+                                         NULL, NULL),
               CBM_FIELD_CALL_KEEP);
     /* Not a Field target: not this rule's business. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "main", "Function", "src/main.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "main", "Function", "src/main.c", NULL,
+                                         NULL),
               CBM_FIELD_CALL_KEEP);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", NULL, "tests/t.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", NULL, "tests/t.c", NULL, NULL),
               CBM_FIELD_CALL_KEEP);
     PASS();
 }
@@ -2400,6 +2420,152 @@ TEST(generated_member_registers_by_qn_only) {
     cbm_registry_add_qn_only(r, "proj.geo.Point.Point.z", NULL);
     cbm_registry_add_qn_only(NULL, "proj.geo.Point.Point.z", "Method");
     ASSERT_EQ(cbm_registry_size(r), 2);
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(typed_only_definition_answers_no_name_strategy) {
+    /* Name-strategy exclusion: a definition only typed rules reach is held for
+     * exact lookups (a typed resolver's target) and is no answer of any name
+     * strategy: not same module, not the import map, and no second candidate
+     * that makes a unique name ambiguous. */
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_typed_only(r, "proj.mod.helper", "Function");
+    cbm_registry_add_typed_only(r, "proj.mod.Box.each", "Method");
+    ASSERT_TRUE(cbm_registry_exists(r, "proj.mod.helper"));
+    ASSERT_STR_EQ(cbm_registry_label_of(r, "proj.mod.helper"), "Function");
+    cbm_resolution_t res = cbm_registry_resolve(r, "helper", "proj.mod", NULL, NULL, 0);
+    ASSERT_NULL(res.qualified_name);
+    const char *keys[] = {"m"};
+    const char *vals[] = {"proj.mod"};
+    res = cbm_registry_resolve(r, "m.helper", "proj.other", keys, vals, 1);
+    ASSERT_NULL(res.qualified_name);
+    res = cbm_registry_resolve(r, "m.Box.each", "proj.other", keys, vals, 1);
+    ASSERT_NULL(res.qualified_name);
+    cbm_registry_add(r, "each", "proj.lib.List.each", "Method", false);
+    res = cbm_registry_resolve(r, "xs.each", "proj.app", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.lib.List.each");
+    ASSERT_STR_EQ(res.strategy, "unique_name");
+    /* Degenerate input registers nothing. */
+    cbm_registry_add_typed_only(r, NULL, "Method");
+    cbm_registry_add_typed_only(r, "proj.mod.z", NULL);
+    cbm_registry_add_typed_only(NULL, "proj.mod.z", "Method");
+    ASSERT_EQ(cbm_registry_size(r), 3);
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(typed_only_mark_on_defs_and_nodes) {
+    static const char *const added[] = {"generated", "signature", "typed_only", "true", NULL};
+    static const char *const record[] = {"generated", "record", NULL};
+    static const char *const off[] = {"typed_only", "false", NULL};
+    ASSERT_TRUE(cbm_def_props_typed_only(added));
+    ASSERT_FALSE(cbm_def_props_typed_only(record)); /* a generated member alone is not typed-only */
+    ASSERT_FALSE(cbm_def_props_typed_only(off));
+    ASSERT_FALSE(cbm_def_props_typed_only(NULL));
+    ASSERT_TRUE(cbm_node_props_typed_only("{\"generated\":\"local\",\"typed_only\":\"true\"}"));
+    ASSERT_FALSE(cbm_node_props_typed_only("{\"generated\":\"record\"}"));
+    ASSERT_FALSE(cbm_node_props_typed_only("{\"docstring\":\"typed_only true\"}"));
+    ASSERT_FALSE(cbm_node_props_typed_only(NULL));
+    PASS();
+}
+
+/* The unmarked definitions of typed_only_definition_leaves_fallbacks; `extra`
+ * adds three more: 0 none, 1 typed-only, 2 qn-only (generated members). */
+static cbm_registry_t *typed_only_main_defs(int extra) {
+    static const char *const qns[] = {
+        "proj.m.close",   /* the import map's candidate */
+        "proj.mod.x.run", /* same module's callee */
+        "proj.m.f",       /* the import map's direct hit */
+    };
+    static const char *const labels[] = {"Method", "Method", "Function"};
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "close", "proj.m.Real.close", "Method", false);
+    cbm_registry_add(r, "run", "proj.mod.run", "Function", false);
+    cbm_registry_add(r, "g", "proj.app.g", "Function", false);
+    for (int i = 0; extra != 0 && i < 3; i++) {
+        if (extra == 1) {
+            cbm_registry_add_typed_only(r, qns[i], labels[i]);
+        } else {
+            cbm_registry_add_qn_only(r, qns[i], labels[i]);
+        }
+    }
+    return r;
+}
+
+TEST(typed_only_definition_leaves_fallbacks) {
+    /* Name-strategy exclusion: an exact lookup of a textual strategy that lands
+     * on a typed-only definition is a miss inside the strategy, so the strategy
+     * goes on to its own fallback (import_map_suffix, the same-module suffix
+     * retry) exactly as it does without the definition. Each case resolves once
+     * on the unmarked definitions and once with the typed-only ones added; the
+     * answers are the same, and are the fallback answers. The same definitions
+     * registered qn-only (generated members, cbm_registry_add_qn_only) are
+     * ordinary candidates, and the import map and same module answer with them. */
+    static const struct {
+        const char *callee, *module_qn, *key, *val, *qn, *strategy, *generated_qn;
+    } cases[] = {
+        {"m.close", "proj.app", "m", "proj.m", "proj.m.Real.close", "import_map_suffix",
+         "proj.m.close"},
+        {"x.run", "proj.mod", NULL, NULL, "proj.mod.run", "same_module", "proj.mod.x.run"},
+        {"g", "proj.app", "g", "proj.m.f", "proj.app.g", "same_module", "proj.m.f"},
+    };
+    cbm_registry_t *main_defs = typed_only_main_defs(0);
+    cbm_registry_t *both = typed_only_main_defs(1);
+    cbm_registry_t *generated = typed_only_main_defs(2);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *keys[] = {cases[i].key};
+        const char *vals[] = {cases[i].val};
+        int n = cases[i].key ? 1 : 0;
+        cbm_resolution_t before =
+            cbm_registry_resolve(main_defs, cases[i].callee, cases[i].module_qn, keys, vals, n);
+        cbm_resolution_t after =
+            cbm_registry_resolve(both, cases[i].callee, cases[i].module_qn, keys, vals, n);
+        cbm_resolution_t gen =
+            cbm_registry_resolve(generated, cases[i].callee, cases[i].module_qn, keys, vals, n);
+        ASSERT_STR_EQ(before.qualified_name, cases[i].qn);
+        ASSERT_STR_EQ(before.strategy, cases[i].strategy);
+        ASSERT_STR_EQ(after.qualified_name, before.qualified_name);
+        ASSERT_STR_EQ(after.strategy, before.strategy);
+        ASSERT_TRUE(after.confidence == before.confidence);
+        ASSERT_STR_EQ(gen.qualified_name, cases[i].generated_qn);
+    }
+    cbm_registry_free(generated);
+    cbm_registry_free(both);
+    cbm_registry_free(main_defs);
+    PASS();
+}
+
+/* Once the registry holds a Scala companion object, the import map and same
+ * module try Owner#object.m before Owner.m. A typed-only companion member is a
+ * miss in both probes, as if it were not defined: the class's own member answers.
+ * The unmarked partner's companion member wins as it does without any mark. */
+TEST(typed_only_companion_member_is_a_miss_in_scala_probes) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "Owner", "proj.m.Owner.Owner", "Class", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "make", "proj.m.Owner.Owner.make", "Method", CBM_LANG_SCALA, false);
+    cbm_registry_add_typed_only(r, "proj.m.Owner.Owner#object.make", "Method");
+    cbm_registry_add_lang(r, "Pal", "proj.m.Pal.Pal", "Class", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "Pal", "proj.m.Pal.Pal#object", "Class", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "make", "proj.m.Pal.Pal.make", "Method", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "make", "proj.m.Pal.Pal#object.make", "Method", CBM_LANG_SCALA,
+                          false);
+    const char *keys[] = {"Owner", "Pal"};
+    const char *vals[] = {"proj.m.Owner.Owner", "proj.m.Pal.Pal"};
+    /* import map */
+    cbm_resolution_t res = cbm_registry_resolve(r, "Owner.make", "proj.app.Main", keys, vals, 2);
+    ASSERT_STR_EQ(res.qualified_name, "proj.m.Owner.Owner.make");
+    ASSERT_STR_EQ(res.strategy, "import_map");
+    res = cbm_registry_resolve(r, "Pal.make", "proj.app.Main", keys, vals, 2);
+    ASSERT_STR_EQ(res.qualified_name, "proj.m.Pal.Pal#object.make");
+    ASSERT_STR_EQ(res.strategy, "import_map");
+    /* same module, from each declaring file */
+    res = cbm_registry_resolve(r, "Owner.make", "proj.m.Owner", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.m.Owner.Owner.make");
+    ASSERT_STR_EQ(res.strategy, "same_module");
+    res = cbm_registry_resolve(r, "Pal.make", "proj.m.Pal", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.m.Pal.Pal#object.make");
+    ASSERT_STR_EQ(res.strategy, "same_module");
     cbm_registry_free(r);
     PASS();
 }
@@ -4047,6 +4213,47 @@ TEST(registry_resolve_lexical_walks_enclosing_defs_issue1548) {
     PASS();
 }
 
+/* Name-strategy exclusion on the Python lexical walk, through the entry both
+ * call resolvers use: a typed-only nested def is a miss, as if it were not defined,
+ * and the walk goes on outward to the next enclosing def. The same def unmarked
+ * is the lexical_scope answer. */
+static cbm_registry_t *typed_only_lexical_defs(bool marked) {
+    cbm_registry_t *r = cbm_registry_new();
+    static const char *const defs[][3] = {
+        {"factory", "proj.m.factory", "Function"},
+        {"inner", "proj.m.factory.inner", "Function"},
+        {"helper", "proj.m.factory.helper", "Function"},
+    };
+    for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        cbm_registry_add_lang_in_module(r, defs[i][0], defs[i][1], defs[i][2], CBM_LANG_PYTHON,
+                                        strlen("proj.m"), false);
+    }
+    if (marked) {
+        cbm_registry_add_typed_only(r, "proj.m.factory.inner.helper", "Function");
+    } else {
+        cbm_registry_add_lang_in_module(r, "helper", "proj.m.factory.inner.helper", "Function",
+                                        CBM_LANG_PYTHON, strlen("proj.m"), false);
+    }
+    return r;
+}
+
+TEST(typed_only_nested_def_is_no_lexical_scope_answer) {
+    cbm_registry_t *plain = typed_only_lexical_defs(false);
+    cbm_resolution_t res = cbm_registry_resolve_call_scoped(
+        plain, "helper", "proj.m", NULL, NULL, 0, CBM_LANG_PYTHON, "proj.m.factory.inner", false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.m.factory.inner.helper");
+    ASSERT_STR_EQ(res.strategy, "lexical_scope");
+    cbm_registry_free(plain);
+
+    cbm_registry_t *marked = typed_only_lexical_defs(true);
+    res = cbm_registry_resolve_call_scoped(marked, "helper", "proj.m", NULL, NULL, 0,
+                                           CBM_LANG_PYTHON, "proj.m.factory.inner", false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.m.factory.helper");
+    ASSERT_STR_EQ(res.strategy, "lexical_scope");
+    cbm_registry_free(marked);
+    PASS();
+}
+
 /* A package __init__.py function can share a submodule's QN: poetry's
  * layouts/__init__.py `def layout` is proj.pkg.layout, the QN prefix of every
  * symbol in layouts/layout.py. Bounded at its own file, class Layout and its
@@ -4106,6 +4313,515 @@ TEST(fqn_symbol_prefix_len_matches_fqn_compute) {
     }
     ASSERT_EQ(cbm_pipeline_fqn_symbol_prefix_len("proj", "pkg/__init__.py"), strlen("proj.pkg"));
     ASSERT_EQ(cbm_pipeline_fqn_symbol_prefix_len(NULL, "a.py"), 0);
+    PASS();
+}
+
+/* ── The mark through the pipeline, at every registration site ───────────
+ * A definition marked CBM_PROP_TYPED_ONLY -- here by a language-neutral test
+ * seam, cbm_extract_test_mark_typed_only, not by any extractor -- answers no
+ * name strategy on every route that registers definitions: the sequential
+ * definitions pass (pass_definitions.c process_def), the parallel one
+ * (pass_parallel.c register_and_link_def), the incremental registry built from
+ * the stored graph (pipeline_incremental.c registry_visitor) and the
+ * closure-delta route's proxies (pipeline_delta.c cbm_delta_preseed, then
+ * registry_visitor). The fixture is Lua, which no type-aware resolver serves:
+ * a bare call is bound by name strategies alone. The unmarked partner
+ * tmb_other, called the same way beside it, shows the strategy binds there. */
+enum { TMB_FILLER = 60 }; /* past the parallel route's 50-file floor */
+
+static void tmb_write(const char *dir, const char *rel, const char *text) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", dir, rel);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+static const char TMB_USE[] = "function tmb_use()\n  return tmb_helper() + tmb_other()\nend\n";
+
+static bool tmb_repo(char *dir, size_t cap, int filler) {
+    snprintf(dir, cap, "/tmp/cbm_tmb_XXXXXX");
+    if (!cbm_mkdtemp(dir)) {
+        return false;
+    }
+    tmb_write(dir, "a.lua",
+              "function tmb_helper()\n  return 1\nend\n\nfunction tmb_other()\n  return 2\nend\n");
+    tmb_write(dir, "b.lua", TMB_USE);
+    for (int i = 0; i < filler; i++) {
+        char name[64];
+        char text[128];
+        snprintf(name, sizeof(name), "fill_%02d.lua", i);
+        snprintf(text, sizeof(text), "function fill_%02d()\n  return %d\nend\n", i, i);
+        tmb_write(dir, name, text);
+    }
+    return true;
+}
+
+/* Index `dir` into `db` with CBM_WORKERS=`workers` (restored after). */
+static int tmb_index(const char *dir, const char *db, const char *workers) {
+    const char *saved = getenv("CBM_WORKERS");
+    char *keep = saved ? strdup(saved) : NULL;
+    cbm_setenv("CBM_WORKERS", workers, 1);
+    cbm_pipeline_t *p = cbm_pipeline_new(dir, db, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    if (keep) {
+        cbm_setenv("CBM_WORKERS", keep, 1);
+        free(keep);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    return rc;
+}
+
+/* One integer the query answers (its ?1, ?2 bound to a, b), -1 on failure. */
+static int tmb_int(const char *db, const char *sql, const char *a, const char *b) {
+    sqlite3 *h = NULL;
+    sqlite3_stmt *st = NULL;
+    int n = -1;
+    if (sqlite3_open_v2(db, &h, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(h, sql, -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, a, -1, SQLITE_STATIC);
+        if (b) {
+            sqlite3_bind_text(st, 2, b, -1, SQLITE_STATIC);
+        }
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            n = sqlite3_column_int(st, 0);
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    return n;
+}
+
+static int tmb_calls(const char *db, const char *src, const char *dst) {
+    return tmb_int(db,
+                   "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+                   "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'CALLS' AND "
+                   "s.name = ?1 AND t.name = ?2",
+                   src, dst);
+}
+
+/* The marked node is there and carries the mark; no CALLS edge reaches it by
+ * name; the partner's does. */
+static bool tmb_expect(const char *db, const char *when) {
+    int marked = tmb_int(db,
+                         "SELECT count(*) FROM nodes WHERE name = ?1 AND "
+                         "instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE
+                         "\"') > 0",
+                         "tmb_helper", NULL);
+    int helper = tmb_calls(db, "tmb_use", "tmb_helper");
+    int other = tmb_calls(db, "tmb_use", "tmb_other");
+    bool ok = marked == 1 && helper == 0 && other == 1;
+    if (!ok) {
+        printf("\n  %s: marked node %d (want 1), tmb_use -> tmb_helper %d (want 0), "
+               "tmb_use -> tmb_other %d (want 1)",
+               when, marked, helper, other);
+    }
+    return ok;
+}
+
+static void tmb_rm_db(const char *db) {
+    char side[600];
+    remove(db);
+    snprintf(side, sizeof(side), "%s-wal", db);
+    remove(side);
+    snprintf(side, sizeof(side), "%s-shm", db);
+    remove(side);
+}
+
+static const char *const TMB_MARK[] = {"tmb_helper", NULL};
+
+TEST(typed_only_mark_holds_on_full_routes) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    snprintf(db, sizeof(db), "%s.db", dir);
+    cbm_extract_test_mark_typed_only(TMB_MARK);
+    int seq_rc = tmb_index(dir, db, "1"); /* sequential: process_def */
+    bool seq = seq_rc == 0 && tmb_expect(db, "sequential");
+    tmb_rm_db(db);
+    cbm_pipeline_worker_count_test_reset();
+    int par_rc = tmb_index(dir, db, "4"); /* parallel: register_and_link_def */
+    /* The parallel route runs only past one worker and the 50-file floor
+     * (pipeline.c MIN_FILES_FOR_PARALLEL); a run that did not take it proves
+     * nothing about register_and_link_def. */
+    int par_workers = cbm_pipeline_worker_count_test_last();
+    int par_files = tmb_int(db, "SELECT count(*) FROM nodes WHERE label = ?1", "File", NULL);
+    bool par = par_rc == 0 && tmb_expect(db, "parallel");
+    tmb_rm_db(db);
+    cbm_extract_test_mark_typed_only(NULL);
+    th_rmtree(dir);
+    ASSERT_EQ(seq_rc, 0);
+    ASSERT_EQ(par_rc, 0);
+    ASSERT_GT(par_workers, 1);
+    ASSERT_GT(par_files, 50);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
+TEST(typed_only_mark_holds_on_incremental_routes) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), 0));
+    snprintf(db, sizeof(db), "%s.db", dir);
+    cbm_extract_test_mark_typed_only(TMB_MARK);
+    /* The closure-delta route: proxies preseeded from the store, a body edit.
+     * a.lua is not extracted again in either route below, so its node's stored
+     * mark is all the route has. */
+    int full_rc = tmb_index(dir, db, "1");
+    tmb_write(dir, "b.lua", "function tmb_use()\n  local x = 0\n"
+                            "  return tmb_helper() + tmb_other() + x\nend\n");
+    int delta_rc = tmb_index(dir, db, "1");
+    cbm_incremental_route_t delta_route = cbm_pipeline_incremental_test_last_route();
+    bool delta = delta_rc == 0 && tmb_expect(db, "incremental, closure delta");
+    /* The stored graph's registry (registry_visitor), forced. */
+    tmb_write(dir, "b.lua", "-- edited\n" "function tmb_use()\n"
+                            "  return tmb_helper() + tmb_other()\nend\n");
+    cbm_pipeline_incremental_test_force_legacy_partial_once();
+    int legacy_rc = tmb_index(dir, db, "1");
+    cbm_incremental_route_t legacy_route = cbm_pipeline_incremental_test_last_route();
+    bool legacy = legacy_rc == 0 && tmb_expect(db, "incremental, stored graph");
+    cbm_extract_test_mark_typed_only(NULL);
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(full_rc, 0);
+    ASSERT_EQ(legacy_rc, 0);
+    ASSERT_EQ(delta_rc, 0);
+    ASSERT_EQ(legacy_route, CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL);
+    ASSERT_EQ(delta_route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_TRUE(legacy);
+    ASSERT_TRUE(delta);
+    PASS();
+}
+
+/* Outside the registry: a config key names code by its name (pass_configlink.c
+ * collect_code_entries), and never a node only typed rules reach. The marked
+ * function of a key's name gets no CONFIGURES edge; its unmarked neighbour of
+ * another key's name does. */
+TEST(typed_only_mark_blinds_config_keys) {
+    char dir[256];
+    char db[320];
+    snprintf(dir, sizeof(dir), "/tmp/cbm_tmbc_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    char cfg[300];
+    snprintf(cfg, sizeof(cfg), "%s/config", dir);
+    ASSERT_EQ(cbm_mkdir(cfg), 0);
+    tmb_write(dir, "config/app.yaml", "max_retry_count: 3\ncache_size_limit: 10\n");
+    tmb_write(dir, "k.lua",
+              "function max_retry_count()\n  return 1\nend\n\n"
+              "function cache_size_limit()\n  return 9\nend\n");
+    snprintf(db, sizeof(db), "%s.db", dir);
+    static const char *const mark[] = {"max_retry_count", NULL};
+    cbm_extract_test_mark_typed_only(mark);
+    int rc = tmb_index(dir, db, "1");
+    cbm_extract_test_mark_typed_only(NULL);
+    static const char sql[] = "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+                              "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'CONFIGURES' "
+                              "AND s.name = ?1 AND s.label = 'Function' AND t.name = ?2";
+    int marked = tmb_int(db, sql, "max_retry_count", "max_retry_count");
+    int partner = tmb_int(db, sql, "cache_size_limit", "cache_size_limit");
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(marked, 0);
+    ASSERT_EQ(partner, 1);
+    PASS();
+}
+
+static int tmb_overrides(const char *db, const char *src_suffix, const char *dst_suffix) {
+    return tmb_int(db,
+                   "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+                   "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'OVERRIDE' AND "
+                   "s.qualified_name LIKE '%' || ?1 AND t.qualified_name LIKE '%' || ?2",
+                   src_suffix, dst_suffix);
+}
+
+/* The class OVERRIDE pass (pass_semantic.c ovr_match_ancestor) matches a
+ * method to the nearest ancestor's same-named method by name. A marked method
+ * nearer in the hierarchy is as if absent on either side: Impl.run binds to
+ * Base.run as it does with no Mid.run at all, and the marked Mid.run gets no
+ * edge by name. The unmarked partner `stop` binds to the nearest level. */
+TEST(typed_only_mark_blinds_override_matching) {
+    char dir[256];
+    char db[320];
+    snprintf(dir, sizeof(dir), "/tmp/cbm_tmbo_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    tmb_write(dir, "ovr.py",
+              "class Base:\n    def run(self):\n        return 1\n\n"
+              "    def stop(self):\n        return 2\n\n\n"
+              "class Mid(Base):\n    def run(self):\n        return 3\n\n"
+              "    def stop(self):\n        return 4\n\n\n"
+              "class Impl(Mid):\n    def run(self):\n        return 5\n\n"
+              "    def stop(self):\n        return 6\n");
+    snprintf(db, sizeof(db), "%s.db", dir);
+    static const char *const mark[] = {"Mid.run", NULL};
+    cbm_extract_test_mark_typed_only(mark);
+    int rc = tmb_index(dir, db, "1");
+    cbm_extract_test_mark_typed_only(NULL);
+    int marked = tmb_int(db,
+                         "SELECT count(*) FROM nodes WHERE qualified_name LIKE '%' || ?1 AND "
+                         "instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE
+                         "\"') > 0",
+                         ".Mid.run", NULL);
+    int impl_base = tmb_overrides(db, ".Impl.run", ".Base.run");
+    int impl_mid = tmb_overrides(db, ".Impl.run", ".Mid.run");
+    int mid_base = tmb_overrides(db, ".Mid.run", ".Base.run");
+    int stop_mid = tmb_overrides(db, ".Impl.stop", ".Mid.stop");
+    int stop_base = tmb_overrides(db, ".Impl.stop", ".Base.stop");
+    int mid_stop_base = tmb_overrides(db, ".Mid.stop", ".Base.stop");
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(marked, 1);
+    ASSERT_EQ(impl_mid, 0);
+    ASSERT_EQ(impl_base, 1);
+    ASSERT_EQ(mid_base, 0);
+    ASSERT_EQ(stop_mid, 1);
+    ASSERT_EQ(stop_base, 0);
+    ASSERT_EQ(mid_stop_base, 1);
+    PASS();
+}
+
+/* A Python class body's bare base names a sibling class of the enclosing
+ * class (cbm_registry_resolve_python_class_body_base): a marked sibling is as
+ * if absent, so no INHERITS edge reaches it by that name; the unmarked
+ * partner's base is bound. */
+TEST(typed_only_mark_blinds_class_body_bases) {
+    char dir[256];
+    char db[320];
+    snprintf(dir, sizeof(dir), "/tmp/cbm_tmbb_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    tmb_write(dir, "adapter.py",
+              "class Outer:\n    class TmbBase(Exception):\n        pass\n\n"
+              "    class TmbChild(TmbBase):\n        pass\n\n\n"
+              "class Outer2:\n    class TmbBase2(Exception):\n        pass\n\n"
+              "    class TmbChild2(TmbBase2):\n        pass\n");
+    snprintf(db, sizeof(db), "%s.db", dir);
+    static const char *const mark[] = {"Outer.TmbBase", NULL};
+    cbm_extract_test_mark_typed_only(mark);
+    int rc = tmb_index(dir, db, "1");
+    cbm_extract_test_mark_typed_only(NULL);
+    static const char sql[] = "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+                              "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'INHERITS' AND "
+                              "s.name = ?1 AND t.name = ?2";
+    int marked = tmb_int(db, sql, "TmbChild", "TmbBase");
+    int partner = tmb_int(db, sql, "TmbChild2", "TmbBase2");
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(marked, 0);
+    ASSERT_EQ(partner, 1);
+    PASS();
+}
+
+/* A SvelteKit server file's handler is the file's definition of that name,
+ * reached through its DEFINES edges (pass_route_nodes.c
+ * sveltekit_file_visitor): a marked `load` handles no route; the unmarked
+ * `load` of the other route file does. */
+TEST(typed_only_mark_blinds_route_handlers) {
+    char dir[256];
+    char db[320];
+    snprintf(dir, sizeof(dir), "/tmp/cbm_tmbr_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    static const char *const dirs[] = {"src", "src/routes", "src/routes/blog", "src/routes/about"};
+    for (int i = 0; i < 4; i++) {
+        char sub[320];
+        snprintf(sub, sizeof(sub), "%s/%s", dir, dirs[i]);
+        ASSERT_EQ(cbm_mkdir(sub), 0);
+    }
+    tmb_write(dir, "src/routes/blog/+page.server.js", "export function load() {\n  return 1;\n}\n");
+    tmb_write(dir, "src/routes/about/+page.server.js", "export function load() {\n  return 2;\n}\n");
+    snprintf(db, sizeof(db), "%s.db", dir);
+    static const char *const mark[] = {"blog.+page.server.load", NULL};
+    cbm_extract_test_mark_typed_only(mark);
+    int rc = tmb_index(dir, db, "1");
+    cbm_extract_test_mark_typed_only(NULL);
+    static const char sql[] = "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+                              "WHERE e.type = 'HANDLES' AND s.name = 'load' AND s.file_path = ?1";
+    int marked = tmb_int(db, sql, "src/routes/blog/+page.server.js", NULL);
+    int partner = tmb_int(db, sql, "src/routes/about/+page.server.js", NULL);
+    int marked_nodes = tmb_int(db,
+                               "SELECT count(*) FROM nodes WHERE file_path = ?1 AND name = 'load' "
+                               "AND instr(properties, '\"" CBM_PROP_TYPED_ONLY
+                               "\":\"" CBM_TYPED_ONLY_TRUE "\"') > 0",
+                               "src/routes/blog/+page.server.js", NULL);
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(marked_nodes, 1);
+    ASSERT_EQ(marked, 0);
+    ASSERT_EQ(partner, 1);
+    PASS();
+}
+
+/* An import names its target (pass_pkgmap.c resolve_import_module_path and
+ * its siblings build the target's QN from the import text): a marked
+ * definition at that QN is as if absent, so no IMPORTS edge reaches it; the
+ * unmarked partner imported the same way is the target. */
+TEST(typed_only_mark_blinds_import_targets) {
+    char dir[256];
+    char db[320];
+    snprintf(dir, sizeof(dir), "/tmp/cbm_tmbi_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    char pkg[300];
+    snprintf(pkg, sizeof(pkg), "%s/pkg", dir);
+    ASSERT_EQ(cbm_mkdir(pkg), 0);
+    tmb_write(dir, "pkg/__init__.py", "");
+    tmb_write(dir, "pkg/mod.py",
+              "def tmb_marked():\n    return 1\n\n\ndef tmb_plain():\n    return 2\n");
+    tmb_write(dir, "use.py",
+              "from pkg.mod import tmb_marked\nfrom pkg.mod import tmb_plain\n\n\n"
+              "def tmb_use():\n    return tmb_marked() + tmb_plain()\n");
+    snprintf(db, sizeof(db), "%s.db", dir);
+    static const char *const mark[] = {"mod.tmb_marked", NULL};
+    cbm_extract_test_mark_typed_only(mark);
+    int rc = tmb_index(dir, db, "1");
+    cbm_extract_test_mark_typed_only(NULL);
+    static const char sql[] = "SELECT count(*) FROM edges e JOIN nodes t ON t.id = e.target_id "
+                              "WHERE e.type = 'IMPORTS' AND t.name = ?1 AND t.label = 'Function'";
+    int marked = tmb_int(db, sql, "tmb_marked", NULL);
+    int partner = tmb_int(db, sql, "tmb_plain", NULL);
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(marked, 0);
+    ASSERT_EQ(partner, 1);
+    PASS();
+}
+
+/* ── The mark leaves the shared scope layer open (deliberate) ────────────
+ * The mark closes name guesses only. The shared scope layer (scope_closure.c,
+ * site_bind.c) names its target from the file's own scope facts, so its
+ * proven and its possible answers both reach a marked definition. Scala
+ * row: topFn is a Scala 3 top-level definition, marked by the
+ * seam; topOther beside it is not. Far imports both explicitly (proven);
+ * Use3 is their package mate behind a given import, whose names are not read
+ * (possible); Inner4 imports them inside a body, where the layer gives no
+ * answer and the name chain decides: blind to the marked topFn, it binds
+ * the unmarked topOther. */
+static const char *const TMB_SCALA[][2] = {
+    {"src3/s3/Top.scala", "package s3\n\ndef topFn(): Int = 1\n\ndef topOther(): Int = 2\n\n"
+                          "object Gv {\n  given gi: Int = 4\n}\n"},
+    {"src3/u3/Far.scala", "package u3\n\nimport s3.topFn\nimport s3.topOther\n\nobject Far {\n"
+                          "  def go(): Int = topFn() + topOther()\n}\n"},
+    {"src3/s3/Use3.scala", "package s3\n\nimport s3.Gv.given\n\nobject Use3 {\n"
+                           "  def go(): Int = topFn() + topOther()\n}\n"},
+    {"src3/u4/Inner4.scala", "package u4\n\nobject Inner4 {\n  def go(): Int = {\n"
+                             "    import s3._\n    topFn() + topOther()\n  }\n}\n"},
+};
+
+/* CALLS edges from the node whose QN ends in `src` to the node named `dst`
+ * with strategy `strategy` (NULL: any strategy). */
+static int tmb_calls_by(const char *db, const char *src, const char *dst, const char *strategy) {
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+             "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'CALLS' AND "
+             "s.qualified_name LIKE '%%.' || ?1 AND t.name = ?2%s",
+             strategy ? " AND json_extract(e.properties, '$.strategy') = ?3" : "");
+    sqlite3 *h = NULL;
+    sqlite3_stmt *st = NULL;
+    int n = -1;
+    if (sqlite3_open_v2(db, &h, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(h, sql, -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, src, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, dst, -1, SQLITE_STATIC);
+        if (strategy) {
+            sqlite3_bind_text(st, 3, strategy, -1, SQLITE_STATIC);
+        }
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            n = sqlite3_column_int(st, 0);
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    return n;
+}
+
+/* Index the Scala fixture with topFn marked into `db` (dir and db filled). */
+static int tmb_scala_index(char *dir, size_t dir_cap, char *db, size_t db_cap) {
+    snprintf(dir, dir_cap, "/tmp/cbm_tmbs_XXXXXX");
+    if (!cbm_mkdtemp(dir)) {
+        return -1;
+    }
+    for (size_t i = 0; i < sizeof(TMB_SCALA) / sizeof(TMB_SCALA[0]); i++) {
+        if (th_write_file(TH_PATH(dir, TMB_SCALA[i][0]), TMB_SCALA[i][1]) != 0) {
+            return -1;
+        }
+    }
+    snprintf(db, db_cap, "%s.db", dir);
+    static const char *const mark[] = {"topFn", NULL};
+    cbm_extract_test_mark_typed_only(mark);
+    int rc = tmb_index(dir, db, "1");
+    cbm_extract_test_mark_typed_only(NULL);
+    return rc;
+}
+
+/* The marked node exists, and the name chain, deciding where the layer
+ * gives no answer (Inner4), is blind to it and binds its unmarked partner. */
+static bool tmb_scala_names_blind(const char *db) {
+    int marked = tmb_int(db,
+                         "SELECT count(*) FROM nodes WHERE name = ?1 AND "
+                         "instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE
+                         "\"') > 0",
+                         "topFn", NULL);
+    int inner_marked = tmb_calls_by(db, "Inner4.go", "topFn", NULL);
+    int inner_other = tmb_calls_by(db, "Inner4.go", "topOther", NULL);
+    int inner_other_layer = tmb_calls_by(db, "Inner4.go", "topOther", "import_scope") +
+                            tmb_calls_by(db, "Inner4.go", "topOther", "import_scope_may");
+    bool ok = marked == 1 && inner_marked == 0 && inner_other == 1 && inner_other_layer == 0;
+    if (!ok) {
+        printf("\n  marked node %d (want 1), Inner4.go -> topFn %d (want 0), -> topOther %d "
+               "(want 1, %d of them the layer's, want 0)",
+               marked, inner_marked, inner_other, inner_other_layer);
+    }
+    return ok;
+}
+
+TEST(typed_only_mark_reached_by_a_proven_scope_answer) {
+    char dir[256];
+    char db[320];
+    int rc = tmb_scala_index(dir, sizeof(dir), db, sizeof(db));
+    int far_marked = tmb_calls_by(db, "Far.go", "topFn", "import_scope");
+    int far_marked_any = tmb_calls_by(db, "Far.go", "topFn", NULL);
+    int far_other = tmb_calls_by(db, "Far.go", "topOther", "import_scope");
+    bool blind = rc == 0 && tmb_scala_names_blind(db);
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(far_marked, 1); /* proven: reaches the marked definition */
+    ASSERT_EQ(far_marked_any, 1);
+    ASSERT_EQ(far_other, 1);
+    ASSERT_TRUE(blind);
+    PASS();
+}
+
+TEST(typed_only_mark_reached_by_a_possible_scope_answer) {
+    char dir[256];
+    char db[320];
+    int rc = tmb_scala_index(dir, sizeof(dir), db, sizeof(db));
+    /* Possible: the name chain, blind to the marked topFn, draws nothing there,
+     * so the layer's own possible edge is the one edge; at topOther the name
+     * chain draws, and the layer adds nothing. */
+    int use_marked = tmb_calls_by(db, "Use3.go", "topFn", "import_scope_may");
+    int use_marked_any = tmb_calls_by(db, "Use3.go", "topFn", NULL);
+    int use_other = tmb_calls_by(db, "Use3.go", "topOther", NULL);
+    int use_other_proven = tmb_calls_by(db, "Use3.go", "topOther", "import_scope");
+    bool blind = rc == 0 && tmb_scala_names_blind(db);
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(use_marked, 1); /* possible: reaches the marked definition */
+    ASSERT_EQ(use_marked_any, 1);
+    ASSERT_EQ(use_other, 1);
+    ASSERT_EQ(use_other_proven, 0);
+    ASSERT_TRUE(blind);
     PASS();
 }
 
@@ -4246,6 +4962,19 @@ SUITE(registry) {
     RUN_TEST(call_never_names_data_gate);
     RUN_TEST(generated_member_registers_by_qn_only);
     RUN_TEST(generated_member_mark_on_defs_and_nodes);
+    RUN_TEST(typed_only_definition_answers_no_name_strategy);
+    RUN_TEST(typed_only_mark_on_defs_and_nodes);
+    RUN_TEST(typed_only_definition_leaves_fallbacks);
+    RUN_TEST(typed_only_companion_member_is_a_miss_in_scala_probes);
+    RUN_TEST(typed_only_mark_holds_on_full_routes);
+    RUN_TEST(typed_only_mark_holds_on_incremental_routes);
+    RUN_TEST(typed_only_mark_blinds_config_keys);
+    RUN_TEST(typed_only_mark_blinds_override_matching);
+    RUN_TEST(typed_only_mark_blinds_import_targets);
+    RUN_TEST(typed_only_mark_blinds_route_handlers);
+    RUN_TEST(typed_only_mark_blinds_class_body_bases);
+    RUN_TEST(typed_only_mark_reached_by_a_proven_scope_answer);
+    RUN_TEST(typed_only_mark_reached_by_a_possible_scope_answer);
     RUN_TEST(dynamic_suppress_drops_weak_method_matches);
     RUN_TEST(dynamic_suppress_keeps_high_confidence_and_non_methods);
     RUN_TEST(python_builtin_member_table_matches_builtin_type_methods);
@@ -4267,6 +4996,7 @@ SUITE(registry) {
     RUN_TEST(go_suppress_keeps_typed_and_import_aware_matches);
     RUN_TEST(registry_python_function_local_is_exact_only_issue1548);
     RUN_TEST(registry_resolve_lexical_walks_enclosing_defs_issue1548);
+    RUN_TEST(typed_only_nested_def_is_no_lexical_scope_answer);
     RUN_TEST(registry_python_local_bound_at_own_file_issue1548);
     RUN_TEST(fqn_symbol_prefix_len_matches_fqn_compute);
 }
