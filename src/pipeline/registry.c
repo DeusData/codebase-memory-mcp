@@ -6107,13 +6107,15 @@ static void vb_bc_compute(vb_bc_build_t *b, const char *class_qn, const char **s
         size_t n = (size_t)(count > 0 ? count : 1);
         bc->leaves = cbm_alloc(CBM_MEM_CLASS_OTHER, n * VB_BASE_LEAF_LEN);
         bc->depths = cbm_alloc(CBM_MEM_CLASS_OTHER, n);
-        if (bc->leaves && bc->depths) {
+        char *key = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, class_qn);
+        if (bc->leaves && bc->depths && key) {
             memcpy(bc->leaves, leaves, (size_t)count * VB_BASE_LEAF_LEN);
             memcpy(bc->depths, depths, (size_t)count);
             bc->count = count;
             bc->truncated = truncated;
-            cbm_ht_set(b->r->vb_base_closures, strdup(class_qn), bc);
+            cbm_ht_set(b->r->vb_base_closures, key, bc);
         } else {
+            cbm_free(CBM_MEM_CLASS_OTHER, key);
             cbm_free(CBM_MEM_CLASS_OTHER, bc->leaves);
             cbm_free(CBM_MEM_CLASS_OTHER, bc->depths);
             cbm_free(CBM_MEM_CLASS_OTHER, bc);
