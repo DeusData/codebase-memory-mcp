@@ -2193,18 +2193,21 @@ static const CBMRegisteredFunc *ts_lookup_namespace_call(TSLSPContext *ctx, cons
          * Ambiguous imports and missing imported symbols both fail closed. */
         if (!import_module)
             return NULL;
-        const CBMRegisteredFunc *f =
-            ts_lookup_symbol_for_call(ctx, import_module, method_name, args);
-        if (f)
-            return f;
         /* `import { C } from "./m"; C.create()`: a static member of the
-         * imported class. Look it up in the class the binding names, as the
-         * local lookup below does for a class declared in this file. */
+         * imported class. When the binding names a registered class, its
+         * member comes first, as the local lookup below does for a class
+         * declared in this file, so a free `create` the module also exports
+         * is not taken for it. A namespace import names no type and keeps
+         * module semantics. */
         const char *class_qn =
             ts_import_symbol_qn(ctx, import_module, ts_import_export_name(ctx, object_name));
-        if (class_qn && cbm_registry_lookup_type(ctx->registry, class_qn))
-            return ts_lookup_symbol_for_call(ctx, class_qn, method_name, args);
-        return NULL;
+        if (class_qn && cbm_registry_lookup_type(ctx->registry, class_qn)) {
+            const CBMRegisteredFunc *m =
+                ts_lookup_symbol_for_call(ctx, class_qn, method_name, args);
+            if (m)
+                return m;
+        }
+        return ts_lookup_symbol_for_call(ctx, import_module, method_name, args);
     }
     /* TypeScript namespaces are module-like lexical scopes. Inside `namespace
      * App`, `Utils.fn()` addresses App.Utils.fn, not a typed instance named
