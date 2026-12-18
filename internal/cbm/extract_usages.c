@@ -3080,10 +3080,13 @@ static TSNode js_call_site(CBMExtractCtx *ctx, TSTreeCursor *cursor, const CBMCa
                     break;
                 continue;
             }
+            /* A semicolon-free statement (or the whole script) can span exactly
+             * its expression. Descend through those wrappers for the actual site. */
+            const char *kind = ts_node_type(node);
             if (ts_node_start_byte(node) == start && ts_node_end_byte(node) == end &&
-                !strcmp(ts_node_type(node), "call_expression"))
+                strcmp(kind, "expression_statement") && strcmp(kind, "program"))
                 return node;
-            if (!strcmp(ts_node_type(node), "variable_declarator"))
+            if (!strcmp(kind, "variable_declarator"))
                 *decl = node;
             if (!ts_tree_cursor_goto_first_child(cursor))
                 break;

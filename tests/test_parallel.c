@@ -2271,7 +2271,8 @@ TEST(parallel_lsp_exact_index_handles_repeated_synthetic_occurrences_without_lin
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
 extern uint64_t cbm_js_walk_test_take(uint64_t *roots);
 
-TEST(parallel_js_wide_body_work) {
+static int check_js_wide_body(bool tsx) {
+    const char *path = tsx ? "wide.tsx" : "wide.js";
     uint64_t prev = 0;
     for (int n = 1024; n <= 4096; n *= 2) {
         char *src = malloc(512 + n * 96);
@@ -2280,7 +2281,7 @@ TEST(parallel_js_wide_body_work) {
         out += sprintf(
             out, "function run(){ function load(){ function invoke(cb){ cb(); } function cb(){} ");
         for (int i = 0; i < n; i++)
-            out += sprintf(out, "plain(); invoke(cb); ");
+            out += sprintf(out, "plain(); %s invoke(cb)\n", tsx ? "<Widget />;" : "new C();");
         out += sprintf(out, "return require('./source'); } const {open}=load(); open(); "
                             "function small(){return require('./source');} ");
         for (int i = 0; i < n; i++)
@@ -2289,15 +2290,18 @@ TEST(parallel_js_wide_body_work) {
                        "function make(){const end=()=>1; return end;} const end=make(); end(); }");
         uint64_t roots;
         cbm_js_walk_test_take(&roots);
-        CBMFileResult *r = cbm_extract_file(src, (int)(out - src), CBM_LANG_JAVASCRIPT, "test",
-                                            "wide.js", 0, NULL, NULL);
+        CBMFileResult *r =
+            cbm_extract_file(src, (int)(out - src), tsx ? CBM_LANG_TSX : CBM_LANG_JAVASCRIPT,
+                             "test", path, 0, NULL, NULL);
         uint64_t work = cbm_js_walk_test_take(&roots);
         ASSERT_NOT_NULL(r);
-        int callbacks = 0, ends = 0, invokes = 0, loads = 0;
+        int callbacks = 0, ends = 0, invokes = 0, loads = 0, sites = 0;
         for (int i = 0; i < r->calls.count; i++) {
             const CBMCall *c = &r->calls.items[i];
             if (!c->callee_name)
                 continue;
+            if (!strcmp(c->callee_name, tsx ? "Widget" : "C"))
+                sites++;
             if (!strcmp(c->callee_name, "invoke"))
                 invokes++;
             if (!strcmp(c->callee_name, "cb") && c->js_local_target)
@@ -2309,8 +2313,10 @@ TEST(parallel_js_wide_body_work) {
         }
         cbm_free_result(r);
         free(src);
-        printf("JS wide n=%d work=%llu roots=%llu callbacks=%d ends=%d loads=%d\n", n,
-               (unsigned long long)work, (unsigned long long)roots, callbacks, ends, loads);
+        printf("JS wide %s n=%d work=%llu roots=%llu callbacks=%d ends=%d loads=%d sites=%d\n",
+               path, n, (unsigned long long)work, (unsigned long long)roots, callbacks, ends, loads,
+               sites);
+        ASSERT_EQ(sites, n);
         ASSERT_EQ(invokes, n);
         ASSERT_EQ(callbacks, 1);
         ASSERT_EQ(ends, 1);
@@ -2322,6 +2328,14 @@ TEST(parallel_js_wide_body_work) {
         prev = work;
     }
     PASS();
+}
+
+TEST(parallel_js_wide_body_work) {
+    return check_js_wide_body(false);
+}
+
+TEST(parallel_tsx_wide_body_work) {
+    return check_js_wide_body(true);
 }
 
 enum { CALL_REFERENCE_SCALE_OCCURRENCES = 128 };
@@ -7073,6 +7087,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_lsp_exact_index_handles_repeated_synthetic_occurrences_without_linear_scan);
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
     RUN_TEST(parallel_js_wide_body_work);
+    RUN_TEST(parallel_tsx_wide_body_work);
     RUN_TEST(parallel_call_reference_lookup_rows_grow_linearly);
 #endif
     RUN_TEST(parallel_tsx_lexical_calls_issue3213);
