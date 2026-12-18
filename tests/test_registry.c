@@ -4928,6 +4928,80 @@ TEST(crossfile_deploy) {
     PASS();
 }
 
+TEST(crossfile_qualified_type) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "kit.hpp", "namespace kit {struct Client {void send() {}};}\n");
+    tmb_write(dir, "other.hpp", "namespace kit {struct Client {};}\n");
+    tmb_write(dir, "decoy.cpp", "namespace other {struct Client {void send() {}};}\n");
+    tmb_write(dir, "app.cpp", "#include \"kit.hpp\"\nvoid run(kit::Client& item){item.send();}\n");
+    tmb_write(dir, "bad.cpp", "#include \"kit.hpp\"\nvoid wrong(absent::Client& item){}\n");
+    tmb_write(
+        dir, "both.cpp",
+        "#include \"kit.hpp\"\n#include \"other.hpp\"\nvoid ambiguous(kit::Client& item){}\n");
+    tmb_write(dir, "middle.hpp", "#include \"deep.hpp\"\n");
+    tmb_write(dir, "probe.cpp",
+              "#if __has_include(\"kit.hpp\")\n#endif\nvoid probe(kit::Client& x){}\n");
+    tmb_write(dir, "later.cpp", "void before(kit::Client& x){}\n#include \"kit.hpp\"\n");
+    tmb_write(dir, "inactive.cpp",
+              "#if 0\n#include \"kit.hpp\"\n#endif\nvoid inactive(kit::Client& x){}\n");
+    tmb_write(dir, "deep.cpp", "#include \"middle.hpp\"\nvoid deep_run(deep::Client& item){}\n");
+    tmb_write(dir, "shadow.hpp", "namespace local {struct Client {};}\n");
+    char src[320];
+    snprintf(src, sizeof(src), "%s/src", dir);
+    ASSERT_EQ(cbm_mkdir(src), 0);
+    tmb_write(dir, "src/shadow.hpp", "namespace local {struct Client {};}\n");
+    tmb_write(dir, "src/client.cpp",
+              "#include \"shadow.hpp\"\nvoid local_run(local::Client& item){}\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        tmb_write(dir, "deep.hpp", "namespace deep {struct Client {};}\n");
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                          "nodes t ON t.id=e.target_id WHERE e.type='USAGE' AND t.name='Client' "
+                          "AND s.file_path=?1 AND t.file_path LIKE ?2";
+        int direct = tmb_int(db, sql, "app.cpp", "kit.hpp");
+        int near = tmb_int(db, sql, "src/client.cpp", "src/shadow.hpp");
+        int bad = tmb_int(db, sql, "bad.cpp", "%") + tmb_int(db, sql, "both.cpp", "%") +
+                  tmb_int(db, sql, "app.cpp", "decoy.cpp");
+        int imported =
+            tmb_int(db,
+                    "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+                    "t.id=e.target_id WHERE e.type='IMPORTS' AND s.file_path=?1 AND t.file_path=?2",
+                    "src/client.cpp", "src/shadow.hpp");
+        int called = tmb_int(db,
+                             "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                             "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND t.name='send' "
+                             "AND s.file_path=?1 AND t.file_path=?2",
+                             "app.cpp", "kit.hpp");
+        bad += tmb_int(db, sql, "probe.cpp", "%") + tmb_int(db, sql, "later.cpp", "%") +
+               tmb_int(db, sql, "inactive.cpp", "%");
+        int deep = tmb_int(db, sql, "deep.cpp", "deep.hpp");
+        tmb_write(dir, "deep.hpp", "namespace changed {struct Client {};}\n");
+        int refresh = tmb_index(dir, db, parallel ? "4" : "1");
+        int stale = tmb_int(db, sql, "deep.cpp", "%");
+        tmb_write(dir, "deep.hpp",
+                  "#pragma once\n#include \"middle.hpp\"\nnamespace deep {struct Client {};}\n");
+        int rebuilt = tmb_index(dir, db, parallel ? "4" : "1");
+        int restored = tmb_int(db, sql, "deep.cpp", "deep.hpp");
+        if (rc || refresh || rebuilt || restored != 1 || deep != 1 || stale ||
+            (parallel && workers <= 1) || direct != 1 || near != 1 || imported != 1 ||
+            called != 1 || bad) {
+            printf("\n qualified workers %d direct %d near %d imported %d called %d bad %d deep %d "
+                   "stale %d restored %d\n",
+                   workers, direct, near, imported, called, bad, deep, stale, restored);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_module_identity) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -6146,6 +6220,7 @@ SUITE(registry) {
     RUN_TEST(crossfile_nested_package_base);
     RUN_TEST(crossfile_matrix);
     RUN_TEST(crossfile_deploy);
+    RUN_TEST(crossfile_qualified_type);
     RUN_TEST(crossfile_module_identity);
     RUN_TEST(crossfile_bare_call);
     RUN_TEST(crossfile_weak_owner);

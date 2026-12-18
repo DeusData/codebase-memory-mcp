@@ -3423,6 +3423,21 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
          * the identifier of a `.x`, `?.x` or `..x` selector. */
         usage.is_member_access = strcmp(ts_node_type(node), "field_identifier") == 0 ||
                                  is_dart_member_half(ctx, state, node);
+        if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
+            !strcmp(ts_node_type(node), "type_identifier")) {
+            TSNode parent = ts_node_parent(node);
+            if (!ts_node_is_null(parent) && !strcmp(ts_node_type(parent), "qualified_identifier") &&
+                ts_node_end_byte(parent) == ts_node_end_byte(node)) {
+                TSNode outer = ts_node_parent(parent);
+                while (!ts_node_is_null(outer) &&
+                       !strcmp(ts_node_type(outer), "qualified_identifier") &&
+                       ts_node_end_byte(outer) == ts_node_end_byte(node)) {
+                    parent = outer;
+                    outer = ts_node_parent(parent);
+                }
+                usage.ref_name = cbm_node_text(ctx->arena, parent, ctx->source);
+            }
+        }
         if (ctx->language == CBM_LANG_LUA || ctx->language == CBM_LANG_ZIG) {
             qualify_member_usage(ctx, state, node, &usage);
         }

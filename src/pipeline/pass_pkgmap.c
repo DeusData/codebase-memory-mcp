@@ -2337,6 +2337,33 @@ static const cbm_gbuf_node_t *resolve_exact_file_node(const cbm_pipeline_ctx_t *
     return best;
 }
 
+const char *cbm_pipeline_quoted_path(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                     const CBMImport *imp) {
+    if (!ctx || !ctx->indexed_files || !source_rel || !imp ||
+        imp->kind != CBM_IMPORT_KIND_QUOTED_HEADER || !imp->module_path)
+        return NULL;
+    const char *slash = strrchr(source_rel, '/');
+    const char *path = imp->module_path;
+    if (!strncmp(path, "./", 2))
+        path += 2;
+    char rel[PKGMAP_PATH_BUF];
+    size_t dir = slash ? (size_t)(slash + 1 - source_rel) : 0;
+    if (dir >= sizeof(rel) || !*path || *path == '/' || strlen(path) >= sizeof(rel) - dir)
+        return NULL;
+    memcpy(rel, source_rel, dir);
+    memcpy(rel + dir, path, strlen(path) + 1);
+    return strcmp(rel, source_rel) ? cbm_ht_get_key(ctx->indexed_files, rel) : NULL;
+}
+
+const cbm_gbuf_node_t *cbm_pipeline_quoted_header(const cbm_pipeline_ctx_t *ctx,
+                                                  const char *source_rel, const CBMImport *imp) {
+    const char *rel = cbm_pipeline_quoted_path(ctx, source_rel, imp);
+    if (!rel)
+        return NULL;
+    const cbm_gbuf_node_t *file = cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, rel);
+    return file && file->file_path && !strcmp(file->file_path, rel) ? file : NULL;
+}
+
 static const cbm_gbuf_node_t *resolve_header_include(const cbm_pipeline_ctx_t *ctx,
                                                      const char *source_rel,
                                                      const char *source_file_qn,
@@ -4382,6 +4409,11 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
         return resolve_jvm_namespace_import(ctx, source_file_qn, imp, namespace_map, jvm_index,
                                             src_lang);
 
+    if (imp->kind == CBM_IMPORT_KIND_QUOTED_HEADER) {
+        const cbm_gbuf_node_t *local = cbm_pipeline_quoted_header(ctx, source_rel, imp);
+        if (local)
+            return local;
+    }
     /* Prefer exact header-file nodes for C/C++ includes so same-stem source or
      * module nodes do not steal the edge target. */
     const cbm_gbuf_node_t *header_target =

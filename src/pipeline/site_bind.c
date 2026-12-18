@@ -2573,6 +2573,132 @@ static cbm_site_answer_t sb_module_member(cbm_site_file_t *sf, const char *name,
     return answer;
 }
 
+/* The preprocessor's dependency list includes probes and inactive branches.
+ * Follow only direct, unconditional, source-relative quoted IMPORTS. A file
+ * enters the work list once. Its first visible offset is the offset of the
+ * first direct include reaching it, since those are processed in order. */
+typedef struct sb_header {
+    const cbm_gbuf_node_t *file;
+    const char *prefix;
+    uint32_t pos;
+    struct sb_header *next;
+} sb_header_t;
+
+struct sb_headers {
+    CBMArena arena;
+    CBMHashTable *seen;
+    sb_header_t *first, *last;
+    bool complete;
+};
+
+static bool sb_header_add(struct sb_headers *h, const char *project, const cbm_gbuf_node_t *file,
+                          uint32_t pos) {
+    if (!file || !file->file_path || cbm_ht_has(h->seen, file->file_path))
+        return true;
+    sb_header_t *entry = cbm_arena_calloc(&h->arena, sizeof(*entry));
+    if (!entry || !(entry->prefix = cbm_fqn_module(&h->arena, project, file->file_path)))
+        return false;
+    entry->file = file;
+    entry->pos = pos;
+    cbm_ht_set(h->seen, file->file_path, entry);
+    if (!cbm_ht_has(h->seen, file->file_path))
+        return false;
+    if (h->last)
+        h->last->next = entry;
+    else
+        h->first = entry;
+    h->last = entry;
+    return true;
+}
+
+static bool sb_header_scope(cbm_site_file_t *sf) {
+    if (sf->headers)
+        return sf->headers->complete;
+    struct sb_headers *h = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*h));
+    if (!h)
+        return false;
+    sf->headers = h;
+    cbm_arena_init_lazy(&h->arena, CBM_SZ_4K);
+    h->seen = cbm_ht_create(16);
+    if (!h->seen)
+        return false;
+    const char *project = sf->ctx->project_name;
+    cbm_ht_set(h->seen, sf->rel, h);
+    for (int i = 0; i < sf->result->imports.count; i++) {
+        const CBMImport *imp = &sf->result->imports.items[i];
+        const cbm_gbuf_node_t *file = cbm_pipeline_quoted_header(sf->ctx, sf->rel, imp);
+        sb_header_t *prior = h->last;
+        if (!sb_header_add(h, project, file, imp->start_byte))
+            return false;
+        for (sb_header_t *p = prior ? prior->next : h->first; p; p = p->next) {
+            const cbm_gbuf_edge_t **edges = NULL;
+            int n = 0;
+            if (cbm_gbuf_find_edges_by_source_type(sf->graph, p->file->id, "IMPORTS", &edges, &n))
+                return false;
+            for (int j = 0; j < n; j++) {
+                if (!edges[j]->properties_json ||
+                    !strstr(edges[j]->properties_json, "\"quoted_local\":true"))
+                    continue;
+                if (!sb_header_add(h, project, cbm_gbuf_find_by_id(sf->graph, edges[j]->target_id),
+                                   p->pos))
+                    return false;
+            }
+        }
+    }
+    h->complete = true;
+    return true;
+}
+
+/* A namespace-qualified type cannot be bound by its leaf. */
+static cbm_site_answer_t sb_cpp_type(cbm_site_file_t *sf, const CBMUsage *usage) {
+    cbm_site_answer_t blocked = {.verdict = CBM_SITE_BLOCKED};
+    char type[SB_PATH_BUF];
+    const char *name = usage->ref_name;
+    if (!sf->ctx || !sf->graph || !sf->rel || !*name || strlen(name) >= sizeof(type) ||
+        usage->source_origin != CBM_SOURCE_ORIGIN_RAW)
+        return blocked;
+    if (name[0] == ':' && name[1] == ':')
+        name += 2;
+    size_t n = 0;
+    for (; *name; name++) {
+        if (*name == ':' && name[1] == ':') {
+            type[n++] = '.';
+            name++;
+        } else if ((*name >= 'a' && *name <= 'z') || (*name >= 'A' && *name <= 'Z') ||
+                   (*name >= '0' && *name <= '9') || *name == '_') {
+            type[n++] = *name;
+        } else {
+            return blocked;
+        }
+    }
+    type[n] = '\0';
+    if (!sf->result->module_qn || !sb_header_scope(sf))
+        return blocked;
+    const cbm_gbuf_node_t *target = NULL;
+    const char *prefix = sf->result->module_qn;
+    const char *path = sf->rel;
+    sb_header_t *entry = sf->headers->first;
+    for (;;) {
+        char qn[SB_PATH_BUF];
+        int size = snprintf(qn, sizeof(qn), "%s.%s", prefix, type);
+        if (size <= 0 || (size_t)size >= sizeof(qn))
+            return blocked;
+        const cbm_gbuf_node_t *hit = cbm_gbuf_find_named_by_qn(sf->graph, qn);
+        if (hit && hit->file_path && !strcmp(hit->file_path, path) &&
+            cbm_label_is_type_like(hit->label)) {
+            if (target && target != hit)
+                return blocked;
+            target = hit;
+        }
+        if (!entry || entry->pos >= usage->site_start_byte)
+            break;
+        path = entry->file->file_path;
+        prefix = entry->prefix;
+        entry = entry->next;
+    }
+    return target ? sb_proven(sf, target) : blocked;
+}
+
 static cbm_site_answer_t sb_receiver(cbm_site_file_t *sf, const char *scope, const char *name,
                                      uint32_t pos, bool call) {
     if (!call && name && (sf->lang == CBM_LANG_ERLANG || sf->lang == CBM_LANG_ELIXIR))
@@ -2670,6 +2796,9 @@ cbm_site_answer_t cbm_pipeline_site_bind_usage(cbm_site_file_t *sf, const CBMUsa
                          cbm_gbuf_find_by_qn(sf->graph, g_marks[mark].target), index, false);
     }
 #endif
+    if ((sf->lang == CBM_LANG_CPP || sf->lang == CBM_LANG_CUDA) && usage->kind == CBM_USAGE_VALUE &&
+        strstr(usage->ref_name, "::"))
+        return sb_cpp_type(sf, usage);
     if ((sf->lang == CBM_LANG_ERLANG || sf->lang == CBM_LANG_ELIXIR) &&
         usage->kind != CBM_USAGE_CALL_REFERENCE)
         return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
@@ -2857,6 +2986,12 @@ void cbm_pipeline_site_bind_end(cbm_site_file_t *sf, cbm_gbuf_t *edges) {
     sf->pending = NULL;
     sf->npending = 0;
     sf->cap_pending = 0;
+    if (sf->headers) {
+        cbm_ht_free(sf->headers->seen);
+        cbm_arena_destroy(&sf->headers->arena);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, sf->headers);
+        sf->headers = NULL;
+    }
     cbm_ht_free(sf->module_names);
     sf->module_names = NULL;
     cbm_free(CBM_MEM_CLASS_RESOLVE, sf->dart_methods);

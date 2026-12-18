@@ -769,6 +769,12 @@ void cbm_pipeline_spill_close(cbm_pipeline_ctx_t *ctx);
 const cbm_gbuf_node_t *cbm_pipeline_file_node(const cbm_gbuf_t *gbuf, const char *project,
                                               const char *rel);
 
+/* Exact source-relative file for a quoted include. No suffix search. */
+const char *cbm_pipeline_quoted_path(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                     const CBMImport *imp);
+const cbm_gbuf_node_t *cbm_pipeline_quoted_header(const cbm_pipeline_ctx_t *ctx,
+                                                  const char *source_rel, const CBMImport *imp);
+
 /* Shared by imports and call/reference sites. Returns the unique file
  * declaring this literal BEAM module, never a basename match. */
 const cbm_gbuf_node_t *cbm_pipeline_beam_module(const cbm_gbuf_t *graph, const char *project,

@@ -3242,74 +3242,84 @@ static bool closure_metadata_current(bool metadata_current, const cbm_file_hash_
     return current && old_count == new_count;
 }
 
-/* Does `list` (one repository path per line, as lsp_surface.included_files
- * stores it) name a file of `delta`? Every listed file must have been tracked
- * by the previous generation: a file it did not hash cannot be proven
- * unchanged, which *untracked reports. */
-static bool closure_list_names_delta(const char *list, const CBMHashTable *delta,
-                                     const CBMHashTable *stored_by_path, bool *untracked) {
-    bool hit = false;
+typedef struct closure_includer {
+    char *rel;
+    struct closure_includer *next;
+} closure_includer_t;
+
+/* Reverse the stored dependency lists once. Includes read by the
+ * preprocessor can already be transitive, but raw quoted directives are
+ * direct only. Walk back from the delta even through an unresolved file.
+ * Paths and hash keys are borrowed from the stored generation. */
+static const char *closure_index_includes(CBMArena *arena, CBMHashTable *reverse,
+                                          const CBMHashTable *stored_by_path,
+                                          const cbm_lsp_surface_row_t *row) {
     char name[CBM_SZ_4K];
-    for (const char *at = list; at && *at;) {
+    for (const char *at = row->included_files; at && *at;) {
         const char *end = strchr(at, '\n');
         size_t n = end ? (size_t)(end - at) : strlen(at);
         if (n > 0) {
-            if (n >= sizeof(name)) {
-                *untracked = true;
-                return hit;
-            }
+            if (n >= sizeof(name))
+                return "include_untracked";
             memcpy(name, at, n);
             name[n] = '\0';
-            if (!cbm_ht_get(stored_by_path, name)) {
-                *untracked = true;
-            }
-            if (cbm_ht_get(delta, name)) {
-                hit = true;
-            }
+            const char *key = cbm_ht_get_key(stored_by_path, name);
+            if (!key)
+                return "include_untracked";
+            closure_includer_t *entry = cbm_arena_alloc(arena, sizeof(*entry));
+            if (!entry)
+                return "alloc";
+            entry->rel = (char *)row->rel_path;
+            entry->next = cbm_ht_get(reverse, key);
+            cbm_ht_set(reverse, key, entry);
+            if (cbm_ht_get(reverse, key) != entry)
+                return "alloc";
         }
         at = end ? end + 1 : at + n;
     }
-    return hit;
+    return NULL;
 }
 
-/* The includers of a changed or deleted file (#2993). A C-family file's
- * preprocessed pass reads the repository files its #include lines name, so
- * its graph changes with their bytes even when its own bytes do not. Every
- * stored surface row lists the files its file's lookup read, transitively
- * (the headers a header includes are on the includer's own list), so one pass
- * over the rows finds every includer. Each joins the delta as a changed file
- * and goes through the same surface comparison as the others. `paths` holds
- * the changed files, then the deleted ones; the includers are inserted after
- * the changed files. Linear in the total length of the lists. Returns a
- * decline reason, or NULL. */
 static const char *closure_add_includers(const cbm_lsp_surface_row_t *rows, int row_count,
                                          const CBMHashTable *stored_by_path,
                                          const CBMHashTable *files_by_path, char **paths,
                                          int *n_changed, int n_deleted) {
     int changed = *n_changed;
-    CBMHashTable *delta =
-        cbm_ht_create((uint32_t)((size_t)(changed + n_deleted) * PAIR_LEN + CBM_SZ_64));
+    int initial = changed + n_deleted;
+    CBMArena arena;
+    cbm_arena_init_lazy(&arena, CBM_SZ_4K);
+    CBMHashTable *reverse = cbm_ht_create(CBM_SZ_64);
+    CBMHashTable *delta = cbm_ht_create((uint32_t)((size_t)initial * PAIR_LEN + CBM_SZ_64));
     char **found = (char **)cbm_alloc(CBM_MEM_CLASS_OTHER,
                                       (size_t)(row_count > 0 ? row_count : 1) * sizeof(char *));
-    const char *why = !delta || !found ? "alloc" : NULL;
-    for (int i = 0; !why && i < changed + n_deleted; i++) {
+    const char *why = !reverse || !delta || !found ? "alloc" : NULL;
+    for (int i = 0; !why && i < initial; i++) {
         cbm_ht_set(delta, paths[i], paths[i]);
+        if (!cbm_ht_has(delta, paths[i]))
+            why = "alloc";
     }
+    for (int i = 0; !why && i < row_count; i++)
+        why = closure_index_includes(&arena, reverse, stored_by_path, &rows[i]);
     int found_count = 0;
-    for (int i = 0; !why && i < row_count; i++) {
-        bool untracked = false;
-        bool hit =
-            closure_list_names_delta(rows[i].included_files, delta, stored_by_path, &untracked);
-        if (untracked) {
-            why = "include_untracked";
-        } else if (hit && !cbm_ht_get(delta, rows[i].rel_path)) {
-            if (!cbm_ht_get(files_by_path, rows[i].rel_path)) {
+    for (int i = 0; !why && i < initial + found_count; i++) {
+        const char *key = i < initial ? paths[i] : found[i - initial];
+        for (closure_includer_t *entry = cbm_ht_get(reverse, key); entry; entry = entry->next) {
+            if (cbm_ht_has(delta, entry->rel))
+                continue;
+            if (!cbm_ht_has(files_by_path, entry->rel)) {
                 why = "includer_not_discovered";
-            } else {
-                found[found_count++] = (char *)rows[i].rel_path;
+                break;
             }
+            cbm_ht_set(delta, entry->rel, entry->rel);
+            if (!cbm_ht_has(delta, entry->rel) || found_count >= row_count) {
+                why = "alloc";
+                break;
+            }
+            found[found_count++] = entry->rel;
         }
     }
+    cbm_ht_free(reverse);
+    cbm_arena_destroy(&arena);
     if (!why && found_count > 0) {
         memmove(paths + changed + found_count, paths + changed, (size_t)n_deleted * sizeof(char *));
         memcpy(paths + changed, found, (size_t)found_count * sizeof(char *));
@@ -3547,6 +3557,7 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     CBMHashTable *files_by_path = cbm_ht_create((size_t)file_count * PAIR_LEN + CBM_SZ_64);
     CBMHashTable *stored_by_path = cbm_ht_create((size_t)stored_count * PAIR_LEN + CBM_SZ_64);
     CBMHashTable *closure_set = cbm_ht_create(CBM_SZ_64);
+    CBMHashTable *probes = NULL;
     char **changed_paths = NULL;
     char **dependents = NULL;
     int dependent_count = 0;
@@ -3771,6 +3782,17 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         goto done;
     }
 
+    /* A shared header can invalidate many sources at once. Join probes
+     * by path without rescanning the entire changed set for each source. */
+    probes = cbm_ht_create((uint32_t)probe_count + CBM_SZ_64);
+    if (!probes) {
+        cbm_ht_free(rows_by_path);
+        decline = "alloc";
+        goto done;
+    }
+    for (int i = 0; i < probe_count; i++)
+        cbm_ht_set(probes, probe_rows[i].rel_path, &probe_rows[i]);
+
     /* Validate Python namespace metadata before any hash cutoff or dependent
      * query. Python changes require a full rebuild; other surface changes and
      * deletions seed the dependent query. */
@@ -3797,13 +3819,7 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     const char *why = NULL;
     for (int i = 0; i < n_changed && !why; i++) {
         const cbm_lsp_surface_row_t *stored_row = cbm_ht_get(rows_by_path, changed_paths[i]);
-        const cbm_lsp_surface_row_t *fresh_row = NULL;
-        for (int j = 0; j < probe_count; j++) {
-            if (strcmp(probe_rows[j].rel_path, changed_paths[i]) == 0) {
-                fresh_row = &probe_rows[j];
-                break;
-            }
-        }
+        const cbm_lsp_surface_row_t *fresh_row = cbm_ht_get(probes, changed_paths[i]);
         if (!stored_row || !fresh_row) {
             why = "missing_surface_row";
             break;
@@ -3970,6 +3986,7 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
 done:
     cbm_path_alias_collection_free(plan_aliases);
     free(probe_files);
+    cbm_ht_free(probes);
     cbm_store_free_lsp_surfaces(probe_rows, probe_count);
     cbm_store_free_dependent_files(dependents, dependent_count);
     cbm_store_free_dependent_files(line_docs, line_doc_count);

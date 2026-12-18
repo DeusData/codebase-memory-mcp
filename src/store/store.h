@@ -43,7 +43,8 @@ typedef struct cbm_store_read_scope cbm_store_read_scope_t;
  *   7  #2993: lsp_surface rows record the repository files a C-family file's
  *      #include lookup read (`included_files`); an incremental run
  *      re-extracts the file when one of them changes.
- *   8  Erlang function and caller identities include arity. */
+ *   8  Erlang identities include arity. Quoted includes carry exact paths\n *      in the
+ * dependency list even when the preprocessor skips a file. */
 #define CBM_INDEX_FORMAT_VERSION 8
 #define CBM_STORE_CANCELLED (-3)
 #define CBM_STORE_SCAN_LIMIT (-4)

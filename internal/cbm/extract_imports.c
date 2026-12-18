@@ -2293,6 +2293,9 @@ static void parse_c_imports_in(CBMExtractCtx *ctx, TSNode parent, int depth) {
         }
 
         CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
+        imp.start_byte = ts_node_start_byte(node);
+        if (depth == 0 && !strcmp(ts_node_type(path_node), "string_literal"))
+            imp.kind = CBM_IMPORT_KIND_QUOTED_HEADER;
         cbm_imports_push(&ctx->result->imports, a, imp);
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);

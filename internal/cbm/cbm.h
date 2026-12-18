@@ -587,10 +587,11 @@ typedef struct {
 // `use function` / `use const` set a non-default kind today: they name a
 // namespace MEMBER, so they must never be mapped to a class file (#1186).
 typedef enum {
-    CBM_IMPORT_KIND_DEFAULT = 0, // module / class / namespace (language default)
-    CBM_IMPORT_KIND_FUNCTION,    // PHP `use function A\b`
-    CBM_IMPORT_KIND_CONST,       // PHP `use const A\B`
-    CBM_IMPORT_KIND_TEMPLATE,    // CFML tag with a template attribute
+    CBM_IMPORT_KIND_DEFAULT = 0,   // module / class / namespace (language default)
+    CBM_IMPORT_KIND_FUNCTION,      // PHP `use function A\b`
+    CBM_IMPORT_KIND_CONST,         // PHP `use const A\B`
+    CBM_IMPORT_KIND_TEMPLATE,      // CFML tag with a template attribute
+    CBM_IMPORT_KIND_QUOTED_HEADER, // direct #include "path" at file scope
 } CBMImportKind;
 
 typedef struct {

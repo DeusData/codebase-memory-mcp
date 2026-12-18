@@ -117,6 +117,7 @@ typedef struct {
     sb_dart_method_t *dart_methods;
     int dart_method_count;
     int dart_methods_state;
+    struct sb_headers *headers; /* exact quoted include closure, built lazily per source */
     CBMHashTable *module_names; /* literal alias or imported function -> import row */
 } cbm_site_file_t;
 

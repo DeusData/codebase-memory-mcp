@@ -717,7 +717,10 @@ static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileRe
                 char esc_ln[CBM_SZ_128];
                 cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
                 char imp_props[CBM_SZ_256];
-                snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"}", esc_ln);
+                const char *path = cbm_pipeline_quoted_path(ctx, rel, imp);
+                bool quoted_local = path && target->file_path && !strcmp(path, target->file_path);
+                snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"%s}", esc_ln,
+                         quoted_local ? ",\"quoted_local\":true" : "");
                 cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, target->id, "IMPORTS", imp_props);
                 count++;
             }

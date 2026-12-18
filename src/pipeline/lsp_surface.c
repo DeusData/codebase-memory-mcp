@@ -1072,9 +1072,17 @@ static char *surface_row_strdup(const char *s) {
     return copy;
 }
 
-/* CBMFileResult.included_files, one file per line ("" when none). */
-static char *surface_row_included_files(const CBMFileResult *fr) {
+/* Preprocessor reads plus unconditional quoted includes. The preprocessor
+ * can skip an include-only file. Keep its direct dependencies even when no
+ * reference resolved, so a later declaration can repair that miss. */
+static char *surface_row_included_files(const cbm_pipeline_ctx_t *ctx, const char *rel,
+                                        const CBMFileResult *fr) {
     size_t len = 0;
+    for (int i = 0; i < fr->imports.count; i++) {
+        const char *path = cbm_pipeline_quoted_path(ctx, rel, &fr->imports.items[i]);
+        if (path)
+            len += strlen(path) + 1;
+    }
     for (const char *const *f = fr->included_files; f && *f; f++) {
         len += strlen(*f) + 1;
     }
@@ -1083,6 +1091,15 @@ static char *surface_row_included_files(const CBMFileResult *fr) {
         return NULL;
     }
     size_t at = 0;
+    for (int i = 0; i < fr->imports.count; i++) {
+        const char *path = cbm_pipeline_quoted_path(ctx, rel, &fr->imports.items[i]);
+        if (path) {
+            size_t n = strlen(path);
+            memcpy(out + at, path, n);
+            at += n;
+            out[at++] = '\n';
+        }
+    }
     for (const char *const *f = fr->included_files; f && *f; f++) {
         size_t n = strlen(*f);
         memcpy(out + at, *f, n);
@@ -1132,7 +1149,7 @@ static void surface_row_build(int i, void *arg) {
         cbm_free(CBM_MEM_CLASS_OTHER, json);
         json = stored;
     }
-    char *included = surface_row_included_files(fr);
+    char *included = surface_row_included_files(job->ctx, job->files[i].rel_path, fr);
     cbm_pipeline_result_release(fr, loaded);
     if (!json || !included) {
         free(json);
