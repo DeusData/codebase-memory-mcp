@@ -12611,7 +12611,7 @@ TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916) {
 
 /* Name-strategy exclusion on the client receiver's import: the import map's
  * value is a spelled name, so a client Variable only typed rules reach (cbm.h
- * CBM_PROP_TYPED_ONLY) is absent there, as before it existed, and the call
+ * CBM_PROP_TYPED_ONLY) is absent there, as if it were not defined, and the call
  * composes no client URL. The same Variable unmarked composes /v2/items. */
 static bool typed_only_client_url(bool marked, char *out, size_t out_sz) {
     cbm_gbuf_t *gb = cbm_gbuf_new("p", "/tmp");

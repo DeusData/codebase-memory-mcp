@@ -547,11 +547,11 @@ TEST(test_impact_engine_chained_roles_select_both_spawners) {
 /* A role's handler is found by its bare name (te_role_handler): the one
  * Function of that name in a test or runner file. A second function of that
  * name in another test file makes it ambiguous and every test runs. The
- * maintainer's rule for bare-name lookups, existing nodes first: when that
- * second function is a typed-only node (cbm.h CBM_PROP_TYPED_ONLY, one main
- * never had; here set by the language-neutral extraction seam), the lookup
- * returns the node main already had: the handler is found and the change
- * selects the role's spawners, as without the namesake. */
+ * rule for bare-name lookups, unmarked nodes first: when that second
+ * function is a typed-only node (cbm.h CBM_PROP_TYPED_ONLY; here set by the
+ * language-neutral extraction seam), the lookup returns the unmarked node:
+ * the handler is found and the change selects the role's spawners, as
+ * without the namesake. */
 static const char tie_roles_matrix_namesake[] =
     "int spawn_probe_helper(void) {\n"
     "    const char *argv1 = \"__fx_probe_role\";\n"

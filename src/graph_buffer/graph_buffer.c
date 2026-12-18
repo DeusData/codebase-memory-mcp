@@ -442,7 +442,7 @@ static void remove_edge_from_ptr_array(edge_ptr_array_t *arr, int64_t edge_id) {
 /* Name-strategy exclusion (cbm.h CBM_PROP_TYPED_ONLY): a node only typed rules
  * reach is not in the by-name index, so every lookup by name outside the
  * registry (documentation references, package and shell resolvers, importance)
- * answers as before the node existed. Lookups by qualified name still find it.
+ * answers as it does without the node. Lookups by qualified name still find it.
  *
  * The mark is searched in the text once, where the text is written
  * (gb_node_set_props; in a worker buffer too, so in the parallel part), and

@@ -650,7 +650,7 @@ static char *delta_test_props(const char *props) {
 
 /* `props` with the name-strategy exclusion (cbm.h CBM_PROP_TYPED_ONLY), which
  * the registry seed reads back (cbm_node_props_typed_only) so the proxy stays
- * out of main's name strategies as its definition does in a full build. Same
+ * out of the name strategies as its definition does in a full build. Same
  * ownership as delta_test_props. */
 static char *delta_typed_only_props(const char *props) {
     return delta_props_with(props, "\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"");
