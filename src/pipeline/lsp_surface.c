@@ -79,8 +79,13 @@
  * member types are not all listed). A
  * version-8 surface holds a Kotlin file's defs without them: a dependent
  * re-resolved against it would lose the engine answers a full index gives
- * through that file's declared types; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 9 };
+ * through that file's declared types; it must be re-extracted.
+ * 10: every def carries "gt" and "st", true for a JavaScript or TypeScript
+ * `get` or `set` accessor. A version-9 surface has neither: a dependent
+ * re-resolved against it would take that file's getters for ordinary methods
+ * and register its setters, and lose the calls a full index resolves through
+ * a typed getter (`this.a.b()`); it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 10 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
