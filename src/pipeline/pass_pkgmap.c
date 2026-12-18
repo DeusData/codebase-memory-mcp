@@ -1705,12 +1705,12 @@ static char *resolve_backslash_prefix(CBMHashTable *map, const char *module_path
 static char *undecorated_path_end(char *path) {
     const char *base = path_basename(path);
     const char *dot = strchr(base, '.');
-    char *query = strchr(base, '?');
-    char *fragment = dot ? strchr(dot, '#') : NULL;
+    const char *query = strchr(base, '?');
+    const char *fragment = dot ? strchr(dot, '#') : NULL;
     if (fragment && (!query || fragment < query)) {
-        return fragment;
+        return path + (fragment - path);
     }
-    return query ? query : path + strlen(path);
+    return query ? path + (query - path) : path + strlen(path);
 }
 
 static const char *file_module_path(const cbm_gbuf_node_t *node) {
