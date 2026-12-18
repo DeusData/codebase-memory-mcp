@@ -241,6 +241,9 @@ TSNode cbm_find_child_by_kind(TSNode parent, const char *kind);
 // for every other node and language.
 TSNode cbm_dart_mixin_name(CBMLanguage lang, TSNode node);
 
+/* Both the definition walk and the occurrence walk must name the same owner. */
+TSNode cbm_zig_container_name(TSNode node);
+
 // ObjectScript `Do obj.M()` / `Job obj.M()`: grammar v1.9.15+ hides the old
 // `method_call` wrapper, so its receiver and `oref_method` sit directly under
 // `do_parameter` / `job_argument`. True for `method_call` itself or for one of

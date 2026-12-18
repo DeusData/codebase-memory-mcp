@@ -265,6 +265,7 @@ typedef struct {
     uint32_t *fingerprint;    // MinHash fingerprint (arena-allocated, K values) or NULL
     int fingerprint_k;        // number of hash values (CBM_MINHASH_K or 0)
     bool is_exported;
+    bool js_named_export; /* ES value exported under its own name, unlike default. */
     bool is_abstract;
     bool is_test;
     bool is_entry_point;
@@ -417,6 +418,8 @@ typedef struct CBMDefTypeFacts {
  * `generated: local`); such a definition carries CBM_PROP_TYPED_ONLY as well,
  * and that stronger rule decides how it is registered. */
 #define CBM_PROP_GENERATED "generated"
+/* A TypeScript or JavaScript method declared on the class itself. */
+#define CBM_PROP_STATIC_METHOD "static_method"
 
 /* extra_props key of a definition main had no node for, which an extractor
  * change adds. Any language may set it (value CBM_TYPED_ONLY_TRUE); the node
@@ -595,6 +598,8 @@ typedef struct {
      * re-export, bare `require('x').y`), so local_name is the path's last segment,
      * not a binding the file can call through (#1128). Default false. */
     bool local_name_synthesized;
+    bool py_optional_module; /* Guarded receiver. Require a matching .py module. */
+    bool py_module_alias;    /* import a.b as c binds the entire module, unlike import a.b. */
     /* Byte offset of the import statement in the source, recorded by the
      * spec-driven import parser (parse_spec_imports); 0 where no parser sets
      * it. Scope facts (CBMScopeEvent INCLUDE) find their row by it. Fills
@@ -778,6 +783,7 @@ typedef struct {
     uint32_t value_end_byte;       // exclusive; zero when no initializer call was recorded
     uint32_t decl_end_byte;        // Swift: the binding is in scope from the end of its
     uint32_t scope_end_byte;       // declaration to the end of its block; zero = unknown
+    bool declared_receiver;        // Explicit annotation with a known lexical extent and owner
     bool constructed;              // Swift: type_name is the type the initializer call
                                    // constructs (`Foo(...)`), not an annotation or parameter
 } CBMTypeAssign;
@@ -1753,6 +1759,9 @@ void cbm_free_tree_ptr(TSTree *tree);
 // Test-only: source bytes this thread has read to locate lines for the #1071
 // macro-invocation check, cumulative (#1735).
 uint64_t cbm_test_macro_line_scan_bytes(void);
+// Test-only: definitions and comparisons this thread has spent agreeing the
+// owner-only mark of TypeScript members per qualified name, cumulative.
+uint64_t cbm_test_ts_mark_unify_work(void);
 #endif
 
 // Reset the thread-local parser's internal state, releasing slab-allocated

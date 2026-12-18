@@ -2261,6 +2261,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         /* Cross results borrow these registries/module strings through the
          * last consumer above, exactly as in the full sequential driver. */
         if (ctx->seq_cross_arena_live) {
+            ctx->seq_python_exports = NULL;
             cbm_arena_destroy(&ctx->seq_cross_arena);
             ctx->seq_cross_arena_live = false;
         }

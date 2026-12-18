@@ -1263,7 +1263,9 @@ static const cbm_gbuf_node_t *dk_gomain(dk_t *d, const dk_build_t *b, int stage)
         if (!dk_origin(d, stage, dk_absolute(d, pkg, b->workdir), DK_WANT_FILE, 0, &f) || !f.repo) {
             return NULL;
         }
-        return dk_gomain_node(d, dk_dir(d, f.repo));
+        /* A file-list build does not compile sibling sources. */
+        const cbm_gbuf_node_t *main = dk_gomain_node(d, dk_dir(d, f.repo));
+        return main && !strcmp(main->file_path, f.repo) ? main : NULL;
     }
     const char *cdir = dk_absolute(d, pkg, b->workdir);
     if (dk_origin(d, stage, cdir, DK_WANT_GOMAIN, 0, &f) && f.repo) {
@@ -2413,11 +2415,6 @@ static int dk_link_build_args(cbm_pipeline_ctx_t *ctx, CBMArena *a) {
     return edges;
 }
 
-static bool dk_node_before(const cbm_gbuf_node_t *a, const cbm_gbuf_node_t *b) {
-    int c = strcmp(a->file_path, b->file_path);
-    return c < 0 || (c == 0 && a->start_line < b->start_line);
-}
-
 /* Every directory above repository path `p` into `dirs`. */
 static void dk_index_dirs(CBMArena *a, CBMHashTable *dirs, const char *p) {
     for (const char *s = strchr(p, '/'); s; s = strchr(s + SKIP_ONE, '/')) {
@@ -2465,10 +2462,9 @@ static void dk_index_build(cbm_pipeline_ctx_t *ctx, CBMArena *a, dk_index_t *ix)
         size_t dl = slash ? (size_t)(slash - fp) : 0;
         memcpy(dir, fp, dl);
         dir[dl] = '\0';
-        const cbm_gbuf_node_t *have = cbm_ht_get(ix->gomain, dir);
-        if (!have || dk_node_before(fn, have)) {
-            cbm_ht_set(ix->gomain, dir, (void *)fn);
-        }
+        /* Multiple entry points need build-tag evidence. Keep the key
+         * present on conflict so later registrations cannot revive it. */
+        cbm_ht_set(ix->gomain, dir, cbm_ht_has(ix->gomain, dir) ? NULL : (void *)fn);
     }
 }
 

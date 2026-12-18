@@ -1251,6 +1251,35 @@ TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes) {
     PASS();
 }
 
+TEST(pipeline_missing_graph_target_counts) {
+    char tmp[256] = "/tmp/cbm_target_count_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    CBMCall calls[4] = {{0}};
+    CBMFileResult file = {.calls = {.count = 4, .items = calls}};
+    CBMCallEvidence sites[4] = {{.missing_graph_target = true},
+                                {.missing_graph_target = true, .calls_emitted = true},
+                                {.calls_emitted = true},
+                                {0}};
+    cbm_pipeline_record_unresolved_calls(p, "file.ts", &file, sites);
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    bool complete = false;
+    cbm_pipeline_get_unresolved_calls(p, &rows, &count, &complete);
+    int missing = cbm_pipeline_missing_graph_targets(p, false);
+    int recovered = cbm_pipeline_missing_graph_targets(p, true);
+    cbm_pipeline_free(p);
+    rm_rf(tmp);
+    ASSERT_TRUE(complete);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(missing, 1);
+    ASSERT_EQ(recovered, 1);
+    PASS();
+}
+
 TEST(pipeline_unresolved_review_sequential) {
     return pipeline_unresolved_review_case(0, false);
 }
@@ -10769,6 +10798,11 @@ TEST(pipeline_semantic_version_25_index_is_rebuilt_once) {
     return pipeline_exact_inputs_migrate_metadata_and_mode(25);
 }
 
+/* A stale import guess can survive an unchanged-file incremental run. */
+TEST(pipeline_import_binding_upgrade_rebuilds_once) {
+    return pipeline_exact_inputs_migrate_metadata_and_mode(29);
+}
+
 static int java_pattern_partial_count(cbm_store_t *store, const char *project) {
     cbm_coverage_row_t *rows = NULL;
     int count = 0;
@@ -14378,24 +14412,15 @@ static int count_calls_with(cbm_store_t *s, const char *project, const char *cal
                             const char *callee_suffix, const char *fragment);
 
 TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment) {
-    /* #1927, non-Go twin. Go no longer runs try_field_type_hint (e554a2ab),
-     * but every other language on the parallel path still does, and C# is the
-     * hint's intended consumer (it strips the _ / m_ field prefixes). C#
-     * method names are PascalCase, so a one-letter receiver hints a letter
-     * that every candidate QN already contains in the METHOD name: `w.Write()`
-     * hints "W", and a raw substring test accepts "...FileStore.Write" and
-     * "...Conn.Write" alike, whichever the registry lists first. The hint must
-     * bind only a candidate whose OWNING segment equals the hinted type.
-     * >= 50 files forces pass_parallel.c, the only path with the hint. */
+    /* #1927. Neither a one-letter receiver nor a variable named after
+     * an owner proves a type. The annotated parameter is the positive
+     * control. Exercise the parallel path with more than 50 files. */
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_cs_fth_XXXXXX");
     if (!cbm_mkdtemp(tmp)) {
         FAIL("tmpdir");
     }
 
-    /* Two project methods named Write: an untyped receiver resolves as an
-     * ambiguous short-name match (candidate_count 2), the shape the hint
-     * upgrades. */
     write_temp_file(tmp, "Storage/FileStore.cs",
                     "namespace Storage {\n"
                     "    public class FileStore {\n"
@@ -14411,10 +14436,6 @@ TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment) {
                     "        public void Write(int v) { sent += v; }\n"
                     "    }\n"
                     "}\n");
-    /* Two project methods named Put, one owned by Store: the receiver `store`
-     * names its type, the case the hint exists for. FileStore's QN also
-     * contains "Store", so only segment equality picks Store.Put whatever
-     * the candidate order. */
     write_temp_file(tmp, "Repo/Store.cs",
                     "namespace Repo {\n"
                     "    public class Store {\n"
@@ -14423,11 +14444,13 @@ TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment) {
                     "    }\n"
                     "}\n");
     write_temp_file(tmp, "App/Worker.cs",
+                    "using Repo;\n"
                     "namespace App {\n"
                     "    public class Worker {\n"
                     "        public void Log(System.IO.StreamWriter w) {\n"
                     "            w.Write(1);\n"
                     "        }\n"
+                    "        public void Typed(Store target) { target.Put(1); }\n"
                     "        public void Keep() {\n"
                     "            var store = Services.Resolve();\n"
                     "            store.Put(2);\n"
@@ -14455,14 +14478,12 @@ TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment) {
     cbm_store_t *s = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s);
 
-    /* (1) Reproduce-first: RED before the fix. "W" is a substring of every
-     * Write candidate, so the old hint upgraded the StreamWriter call to an
-     * arbitrary project Write at PP_FIELD_HINT_CONF. No owner segment is "W",
-     * so the fixed hint must not fire at all. */
-    ASSERT_FALSE(cross_file_call_has_strategy(s, project, "Log", "Write", "field_type_hint"));
-    /* (2) The intended hint case binds the owner it names, never FileStore. */
-    ASSERT_EQ(count_calls_with(s, project, ".Keep", ".Store.Put", "field_type_hint"), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Log", ".FileStore.Write", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Log", ".Conn.Write", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Keep", ".Store.Put", NULL), 0);
     ASSERT_EQ(count_calls_with(s, project, ".Keep", ".FileStore.Put", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Typed", ".Store.Put", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Typed", ".FileStore.Put", NULL), 0);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -16758,12 +16779,10 @@ TEST(pipeline_scala_member_import_in_split_package_binds_owner_member) {
     PASS();
 }
 
-/* Only the Scala resolver reads the top-level index, so a pass whose files
- * hold no Scala importer must not pay the node walk and per-symbol keys for
- * it: Java/Kotlin/C#/PHP corpora get exactly the namespace map, as before.
- * One Scala file among the importers builds it, whether or not that file
- * declares a package (a default-package Scala file still imports). */
-TEST(pipeline_scala_index_built_only_for_scala_importers) {
+/* A Java or Kotlin caller needs the same declaration index as a Scala
+ * caller, even when it imports from the default package. A non-JVM batch
+ * still pays only for the namespace map. */
+TEST(pipeline_jvm_index_built_only_for_jvm_importers) {
     cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/proj");
     ASSERT_NOT_NULL(gb);
     ASSERT_GT(cbm_gbuf_upsert_node(gb, "File", "Codec.java", "proj.core.Codec.__file__",
@@ -16786,19 +16805,30 @@ TEST(pipeline_scala_index_built_only_for_scala_importers) {
     cbm_file_info_t java_only[] = {{.rel_path = "core/Codec.java", .language = CBM_LANG_JAVA}};
     const char *java_ns[] = {"com.acme.core"};
     CBMHashTable *namespace_map = NULL;
-    cbm_scala_index_t *scala_index = NULL;
-    cbm_pipeline_import_maps_build(&ctx, java_only, 1, java_ns, &namespace_map, &scala_index);
+    cbm_jvm_index_t *jvm_index = NULL;
+    cbm_pipeline_import_maps_build(&ctx, java_only, 1, java_ns, &namespace_map, &jvm_index);
     ASSERT_NOT_NULL(namespace_map);
-    ASSERT_NULL(scala_index);
-    cbm_pipeline_import_maps_free(namespace_map, scala_index);
+    ASSERT_NOT_NULL(jvm_index);
+    cbm_pipeline_import_maps_free(namespace_map, jvm_index);
+
+    cbm_file_info_t kotlin[] = {{.rel_path = "core/App.kt", .language = CBM_LANG_KOTLIN}};
+    cbm_pipeline_import_maps_build(&ctx, kotlin, 1, java_ns, &namespace_map, &jvm_index);
+    ASSERT_NOT_NULL(jvm_index);
+    cbm_pipeline_import_maps_free(namespace_map, jvm_index);
+
+    cbm_file_info_t other[] = {{.rel_path = "core/App.cs", .language = CBM_LANG_CSHARP}};
+    cbm_pipeline_import_maps_build(&ctx, other, 1, java_ns, &namespace_map, &jvm_index);
+    ASSERT_NOT_NULL(namespace_map);
+    ASSERT_NULL(jvm_index);
+    cbm_pipeline_import_maps_free(namespace_map, jvm_index);
 
     cbm_file_info_t mixed[] = {{.rel_path = "core/Codec.java", .language = CBM_LANG_JAVA},
                                {.rel_path = "app/App.scala", .language = CBM_LANG_SCALA}};
     const char *mixed_ns[] = {"com.acme.core", NULL};
-    cbm_pipeline_import_maps_build(&ctx, mixed, 2, mixed_ns, &namespace_map, &scala_index);
+    cbm_pipeline_import_maps_build(&ctx, mixed, 2, mixed_ns, &namespace_map, &jvm_index);
     ASSERT_NOT_NULL(namespace_map);
-    ASSERT_NOT_NULL(scala_index);
-    cbm_pipeline_import_maps_free(namespace_map, scala_index);
+    ASSERT_NOT_NULL(jvm_index);
+    cbm_pipeline_import_maps_free(namespace_map, jvm_index);
 
     cbm_gbuf_free(gb);
     PASS();
@@ -25574,7 +25604,7 @@ TEST(pipeline_python_package_reexports_resolve_by_lsp) {
 /* Bind the external-import veto specifically to #1277's typed-field fold.
  * No base classes or CALLS edges participate: a name-only call fallback
  * cannot turn this metadata assertion into a false positive. The unguarded
- * registry deliberately has a same-module TestCase candidate in both cases. */
+ * registry without the import map has a same-module TestCase candidate. */
 static int python_typed_field_scope_case(bool external) {
     char source[512];
     snprintf(source, sizeof(source),
@@ -25604,9 +25634,21 @@ static int python_typed_field_scope_case(bool external) {
         cbm_resolution_t raw =
             cbm_registry_resolve(reg, external ? "unittest.TestCase" : "TestCase", "proj.models",
                                  keys, vals, import_count);
-        bool candidate = raw.qualified_name && raw.strategy &&
-                         strcmp(raw.qualified_name, "proj.models.TestCase") == 0 &&
-                         strcmp(raw.strategy, "same_module") == 0;
+        cbm_resolution_t local =
+            cbm_registry_resolve(reg, "unittest.TestCase", "proj.models", NULL, NULL, 0);
+        bool candidate = local.qualified_name && local.strategy &&
+                         strcmp(local.qualified_name, "proj.models.TestCase") == 0 &&
+                         strcmp(local.strategy, "same_module") == 0;
+        if (external) {
+            candidate = candidate && !raw.qualified_name &&
+                        cbm_python_external_base_contradicts(
+                            CBM_LANG_PYTHON, &result->imports, "unittest.TestCase",
+                            local.qualified_name, gbuf, "proj", "models.py");
+        } else {
+            candidate = candidate && raw.qualified_name && raw.strategy &&
+                        strcmp(raw.qualified_name, local.qualified_name) == 0 &&
+                        strcmp(raw.strategy, "same_module") == 0;
+        }
         cbm_pxc_free_import_map(keys, vals, import_count);
         cbm_pipeline_ctx_t ctx = {.project_name = "proj", .gbuf = gbuf, .registry = reg};
         cbm_file_info_t files[1] = {{.rel_path = "models.py", .language = CBM_LANG_PYTHON}};
@@ -25804,6 +25846,46 @@ TEST(override_explicit_walks_to_nearest_declaring_ancestor) {
     ASSERT_EQ(first_count, 9);
     ASSERT_EQ(second_count, 9);
     ASSERT_TRUE(second_ties_ok);
+    PASS();
+}
+
+/* The typed OVERRIDE to a member signature binds only where the implementing
+ * class and the signature both sit in TypeScript or JavaScript files: a class
+ * of another language that reaches a TypeScript interface through an explicit
+ * base edge draws no edge to its signatures. */
+TEST(override_signature_rule_stays_in_its_language) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("test-proj", "/tmp/test");
+    ASSERT_NOT_NULL(gb);
+    const char *sig = "{\"generated\":\"signature\",\"typed_only\":\"true\"}";
+    int64_t port = cbm_gbuf_upsert_node(gb, "Interface", "Port", "p.Port", "p.ts", 1, 3, "{}");
+    int64_t port_stop =
+        cbm_gbuf_upsert_node(gb, "Method", "stop", "p.Port.stop", "p.ts", 2, 2, sig);
+    cbm_gbuf_insert_edge(gb, port, port_stop, "DEFINES_METHOD", "{}");
+    int64_t py = cbm_gbuf_upsert_node(gb, "Class", "PyImpl", "m.PyImpl", "m.py", 1, 5, "{}");
+    int64_t py_stop =
+        cbm_gbuf_upsert_node(gb, "Method", "stop", "m.PyImpl.stop", "m.py", 2, 3, "{}");
+    cbm_gbuf_insert_edge(gb, py, py_stop, "DEFINES_METHOD", "{}");
+    cbm_gbuf_insert_edge(gb, py, port, "INHERITS", "{}");
+    int64_t ts = cbm_gbuf_upsert_node(gb, "Class", "TsImpl", "t.TsImpl", "t.ts", 1, 5, "{}");
+    int64_t ts_stop =
+        cbm_gbuf_upsert_node(gb, "Method", "stop", "t.TsImpl.stop", "t.ts", 2, 3, "{}");
+    cbm_gbuf_insert_edge(gb, ts, ts_stop, "DEFINES_METHOD", "{}");
+    cbm_gbuf_insert_edge(gb, ts, port, "IMPLEMENTS", "{}");
+    atomic_int cancelled = 0;
+    cbm_pipeline_ctx_t ctx = {
+        .project_name = "test-proj",
+        .repo_path = "/tmp/test",
+        .gbuf = gb,
+        .cancelled = &cancelled,
+    };
+    (void)cbm_pipeline_override_explicit(&ctx);
+    int64_t target = 0;
+    int py_out = ovr_out(gb, py_stop, &target);
+    int ts_out = ovr_out(gb, ts_stop, &target);
+    bool ts_to_port = ts_out == 1 && target == port_stop;
+    cbm_gbuf_free(gb);
+    ASSERT_EQ(py_out, 0);
+    ASSERT_TRUE(ts_to_port);
     PASS();
 }
 
@@ -28757,14 +28839,11 @@ static int pyr_run(int fillers) {
     int rc = pyb_index(tmp, db, fillers > 0 ? "4" : NULL, project, sizeof(project));
     atomic_store(&cbm_py_walk_hit_hook, (cbm_py_walk_hit_hook_fn)NULL);
     cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
-    /* The two routes answer differently (cross: a.Generic.visit proven; per
-     * file: Visitor.visit, only possible), so the pipeline's disagreement rule
-     * ends the engine lookup and the name chain draws the edge, as on the base
-     * branch: the graph reaches a.Generic.visit and holds no engine edge to
-     * Visitor.visit. */
-    bool a_edge = s && pyn_edge(s, project, "b.Typed.go", "a.Generic.visit", "CALLS");
-    bool visitor_edge = s && pyn_edge_with(s, project, "b.Typed.go", "b.Visitor.visit", "CALLS",
-                                           "\"strategy\":\"lsp_");
+    /* Only the cross-file registry holds the first direct base. The
+     * engine itself must bind its method, without a name fallback. */
+    bool a_edge = s && pyn_edge_with(s, project, "b.Typed.go", "a.Generic.visit", "CALLS",
+                                     "\"strategy\":\"lsp_method\"");
+    bool visitor_edge = s && pyn_edge(s, project, "b.Typed.go", "b.Visitor.visit", "CALLS");
     if (s) {
         cbm_store_close(s);
     }
@@ -30380,15 +30459,10 @@ static char *java_on_demand_imports(const char *db_path) {
  * an open import: set with the change's number. */
 enum { JAVA_ON_DEMAND_SEMANTIC_VERSION = 22 };
 
-/* An index the version before JAVA_ON_DEMAND_SEMANTIC_VERSION wrote holds one
- * IMPORTS edge per on-demand import of a file, its local_name the last segment
- * of the package or type; now a file's on-demand imports with one target are
- * one edge, local_name "*". U.java's `import p.*;`, `import static p.A.*;` and
- * `import static p.B.*;` all resolve to one file of package p: three edges
- * before ("p", "A", "B"), one now. The published index is put back to what
- * the version before wrote (its stamp and those three edges); with nothing in
- * the tree changed the next index rebuilds in full, its IMPORTS edges are a
- * fresh index's, and the one after it is a no-op. */
+/* The legacy index collapsed all three imports onto one package file,
+ * with three different local names. The two static wildcards name A and B
+ * independently. The package wildcard has no unique file. Upgrading must
+ * replace the old edges, match a fresh run and then become a no-op. */
 TEST(pipeline_java_on_demand_imports_semantic_upgrade) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_jodup_XXXXXX");
@@ -30414,6 +30488,11 @@ TEST(pipeline_java_on_demand_imports_semantic_upgrade) {
     int open_full = k8s_inc_count(db_path, open_imports);
     int imports_full = k8s_inc_count(db_path, all_imports);
 
+    int owners = k8s_inc_count(
+        db_path, "SELECT count(DISTINCT t.name) FROM edges e JOIN nodes t ON e.target_id=t.id "
+                 "WHERE e.type='IMPORTS' AND t.label='Class' AND t.name IN ('A','B') "
+                 "AND json_extract(e.properties,'$.local_name')='*'");
+
     /* Put the published index back to what the version before wrote. */
     cbm_store_t *store = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(store);
@@ -30430,14 +30509,17 @@ TEST(pipeline_java_on_demand_imports_semantic_upgrade) {
         CBM_STORE_OK);
     cbm_store_free_coverage(coverage_rows, coverage_count);
     cbm_store_coverage_meta_clear(&meta);
-    ASSERT_EQ(cbm_store_exec(store,
-                             "INSERT INTO edges (project, source_id, target_id, type, properties) "
-                             "SELECT e.project, e.source_id, e.target_id, e.type, "
-                             "json_object('local_name', v.name) FROM edges e, (SELECT 'p' AS name "
-                             "UNION ALL SELECT 'A' UNION ALL SELECT 'B') v WHERE e.type='IMPORTS' "
-                             "AND json_extract(e.properties,'$.local_name')='*';"
-                             "DELETE FROM edges WHERE type='IMPORTS' AND "
-                             "json_extract(properties,'$.local_name')='*';"),
+    ASSERT_EQ(cbm_store_exec(
+                  store, "INSERT INTO edges (project, source_id, target_id, type, properties) "
+                         "SELECT e.project, e.source_id, f.id, e.type, "
+                         "json_object('local_name', v.name) FROM edges e JOIN nodes f ON "
+                         "f.project=e.project AND f.label='File' AND "
+                         "f.file_path='src/main/java/p/A.java', (SELECT 'p' AS name "
+                         "UNION ALL SELECT 'A' UNION ALL SELECT 'B') v WHERE e.type='IMPORTS' "
+                         "AND json_extract(e.properties,'$.local_name')='*' "
+                         "AND e.target_id=(SELECT MIN(target_id) FROM edges WHERE type='IMPORTS');"
+                         "DELETE FROM edges WHERE type='IMPORTS' AND "
+                         "json_extract(properties,'$.local_name')='*';"),
               CBM_STORE_OK);
     cbm_store_close(store);
     int imports_old = k8s_inc_count(db_path, all_imports);
@@ -30469,8 +30551,9 @@ TEST(pipeline_java_on_demand_imports_semantic_upgrade) {
     free(upgraded);
     free(again);
     ASSERT_EQ(rc_full, 0);
-    ASSERT_EQ(open_full, 1);
-    ASSERT_EQ(imports_full, 1);
+    ASSERT_EQ(open_full, 2);
+    ASSERT_EQ(imports_full, 2);
+    ASSERT_EQ(owners, 2);
     ASSERT_EQ(imports_old, 3);
     ASSERT_EQ(open_old, 0);
     ASSERT_EQ(rc_upgrade, 0);
@@ -42633,6 +42716,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_export_error_snapshot_on_artifact_failure);
     RUN_TEST(pipeline_records_unresolved_injected_call_sites);
     RUN_TEST(pipeline_unresolved_review_sequential);
+    RUN_TEST(pipeline_missing_graph_target_counts);
     RUN_TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes);
     RUN_TEST(pipeline_unresolved_review_parallel);
     RUN_TEST(pipeline_unresolved_review_spill);
@@ -42764,7 +42848,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_python_bare_local_binding_parallel_suppresses_weak_edge);
     RUN_TEST(pipeline_scala_import_alias_resolves_exact_method);
     RUN_TEST(pipeline_scala_member_import_in_split_package_binds_owner_member);
-    RUN_TEST(pipeline_scala_index_built_only_for_scala_importers);
+    RUN_TEST(pipeline_jvm_index_built_only_for_jvm_importers);
     RUN_TEST(pipeline_scala_companion_import_and_factory_call);
     RUN_TEST(pipeline_scala_companion_parallel_import_and_factory_call);
     RUN_TEST(pipeline_scala_scope_semantic_upgrade);
@@ -42863,6 +42947,7 @@ SUITE(pipeline_b) {
     RUN_TEST(implements_no_match);
     /* Usages pass (full pipeline integration) */
     RUN_TEST(override_explicit_walks_to_nearest_declaring_ancestor);
+    RUN_TEST(override_signature_rule_stays_in_its_language);
     RUN_TEST(override_python_through_intermediate_class);
     RUN_TEST(python_crossfile_typed_field_calls_issue1277);
     RUN_TEST(python_crossfile_typed_field_calls_issue1277_parallel);
@@ -43339,6 +43424,7 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_semantic_version_10_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_25_index_is_rebuilt_once);
+    RUN_TEST(pipeline_import_binding_upgrade_rebuilds_once);
     RUN_TEST(pipeline_semantic_version_23_dart_index_is_rebuilt_once);
     RUN_TEST(pipeline_java_record_pattern_rebuilt_once);
     RUN_TEST(pipeline_java_grammar_preserves_non_java_index);

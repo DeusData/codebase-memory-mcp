@@ -2094,6 +2094,11 @@ static const CBMRegisteredFunc *ts_lookup_symbol_for_call(TSLSPContext *ctx, con
         selected = cbm_registry_lookup_symbol_by_args(ctx->registry, lookup_module, symbol_name,
                                                       arg_count);
     }
+    /* A member access on a name in value position resolves among values: a
+     * member declared without a body is reached through a receiver whose
+     * declared type is its owner, never through the owner's name itself. */
+    if (selected && (selected->flags & CBM_FUNC_FLAG_SIGNATURE))
+        return NULL;
     return selected;
 }
 
@@ -3064,6 +3069,16 @@ static void resolve_call_at(TSLSPContext *ctx, TSNode call_node) {
                 // Type-based dispatch.
                 const CBMType *recv = ts_eval_expr_type(ctx, obj);
                 const CBMRegisteredFunc *f = ts_lookup_method_for_call(ctx, recv, mname, args);
+                /* A member declared without a body is reached through a receiver
+                 * whose declared type is its owner. A bare name that no scope
+                 * around the call binds is no such receiver: it names a type or
+                 * a value whose type this walk does not know (an exported
+                 * module variable), so it reaches no signature. */
+                if (f && (f->flags & CBM_FUNC_FLAG_SIGNATURE) && node_kind_is(obj, "identifier")) {
+                    char *on = node_text(ctx, obj);
+                    if (!on || !ts_scope_has_binding(ctx->current_scope, on))
+                        f = NULL;
+                }
 
                 if (f) {
                     ts_emit_resolved_call_at(ctx, f->qualified_name, "lsp_ts_method", 0.95f,
@@ -4917,10 +4932,45 @@ static int ts_receiver_row_next(const CBMTypeRegistry *reg, CBMNameRows *rows, C
     return -1;
 }
 
+/* The qualified names of `result`'s functions and methods that have a body. A
+ * member declared without a body is a signature (CBM_FUNC_FLAG_SIGNATURE,
+ * reached through a receiver of its owner's type only) unless the file also
+ * implements that qualified name: a member of an interface, and an abstract
+ * member, has a node of its own (marked); a class's overload signatures share
+ * their implementation's node. pass_lsp_cross.c pxc_mark_signatures marks the
+ * cross-file defs the same way. NULL when the file has no member without a
+ * body; *all_marked is set when memory ran out (every such member then keeps
+ * the mark). */
+static CBMHashTable *ts_implemented_qns(const CBMFileResult *result, bool *all_marked) {
+    *all_marked = false;
+    bool any = false;
+    for (int i = 0; i < result->defs.count && !any; i++) {
+        any = result->defs.items[i].is_abstract;
+    }
+    if (!any) {
+        return NULL;
+    }
+    CBMHashTable *implemented = cbm_ht_create((uint32_t)result->defs.count);
+    if (!implemented) {
+        *all_marked = true;
+        return NULL;
+    }
+    for (int i = 0; i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        if (!d->is_abstract && d->label && d->qualified_name &&
+            (strcmp(d->label, "Method") == 0 || strcmp(d->label, "Function") == 0)) {
+            cbm_ht_set(implemented, d->qualified_name, (void *)d->qualified_name);
+        }
+    }
+    return implemented;
+}
+
 // Build a registry from result->defs: register Class/Interface as types; Function/Method
 // as funcs. Walks AST briefly for class fields/extends.
 static void register_file_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMFileResult *result,
                                const char *module_qn) {
+    bool all_signatures = false;
+    CBMHashTable *implemented = ts_implemented_qns(result, &all_signatures);
     for (int i = 0; i < result->defs.count; i++) {
         CBMDefinition *d = &result->defs.items[i];
         if (!d->qualified_name || !d->name || !d->label)
@@ -4990,6 +5040,10 @@ static void register_file_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMFileRes
             rf.qualified_name = d->qualified_name;
             rf.short_name = d->name;
             rf.min_params = -1;
+            if (d->is_abstract && (all_signatures || !implemented ||
+                                   cbm_ht_get(implemented, d->qualified_name) == NULL)) {
+                rf.flags |= CBM_FUNC_FLAG_SIGNATURE;
+            }
 
             // Build return type list.
             //
@@ -5062,6 +5116,7 @@ static void register_file_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMFileRes
             cbm_registry_add_func(reg, rf);
         }
     }
+    cbm_ht_free(implemented);
 
     // Second pass: attach method_names / method_qns to each registered type from
     // the registered methods. Lets dispatch find them via lookup_member_type.
@@ -6102,6 +6157,7 @@ static void ast_sweep_shapes(TSLSPContext *ctx, TSNode root, CBMTypeRegistry *re
         const char *iface_method_names[64] = {0};
         const char *iface_method_qns[64] = {0};
         const CBMType *iface_method_sigs[64] = {0};
+        bool iface_method_from_defs[64] = {false};
         int iface_method_count = 0;
         bool is_interface = (strcmp(k, "interface_declaration") == 0);
 
@@ -6152,12 +6208,34 @@ static void ast_sweep_shapes(TSLSPContext *ctx, TSNode root, CBMTypeRegistry *re
                 const CBMType *sig = interface_method_signature_from_ast(ctx, m, &min_params);
 
                 const char *mqn = cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, mnm);
+                int first = -1;
+                for (int prev = 0; prev < iface_method_count && first < 0; prev++)
+                    if (strcmp(iface_method_names[prev], mnm) == 0)
+                        first = prev;
+
+                // Register a CBMRegisteredFunc so cbm_registry_lookup_method picks it
+                // up. When the member is a Method definition of this registry too, it
+                // is registered already, from its text: this AST signature reads its
+                // types through the file's imports and declarations, so it replaces
+                // that registration's signature rather than adding a weaker twin
+                // behind it, and an overload past the first keeps its definition's
+                // registration, as a class method's does (refine_ast_signatures
+                // patches the first one). Without such definitions, every overload is
+                // registered here.
+                CBMRegisteredFunc *own = first < 0 ? cbm_registry_first_own_func(reg, mqn) : NULL;
+                bool from_defs = first < 0 ? own != NULL : iface_method_from_defs[first];
                 iface_method_names[iface_method_count] = mnm;
                 iface_method_qns[iface_method_count] = mqn;
                 iface_method_sigs[iface_method_count] = sig;
+                iface_method_from_defs[iface_method_count] = from_defs;
                 iface_method_count++;
-
-                // Also register a CBMRegisteredFunc so cbm_registry_lookup_method picks it up.
+                if (from_defs) {
+                    if (own) {
+                        own->signature = sig;
+                        own->min_params = min_params;
+                    }
+                    continue;
+                }
                 CBMRegisteredFunc rf;
                 memset(&rf, 0, sizeof(rf));
                 rf.qualified_name = mqn;
@@ -6372,6 +6450,9 @@ static void ts_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDe
             rf.qualified_name = d->qualified_name;
             rf.short_name = d->short_name;
             rf.min_params = -1;
+            if (d->is_abstract) {
+                rf.flags |= CBM_FUNC_FLAG_SIGNATURE;
+            }
             const CBMType **rets = NULL;
             if (d->return_types && d->return_types[0]) {
                 int n = 1;
@@ -6640,6 +6721,9 @@ void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
             rf.qualified_name = d->qualified_name;
             rf.short_name = d->short_name;
             rf.min_params = -1;
+            if (d->is_abstract) {
+                rf.flags |= CBM_FUNC_FLAG_SIGNATURE;
+            }
             // Return types from pipe-separated return_types text.
             const CBMType **rets = NULL;
             if (d->return_types && d->return_types[0]) {

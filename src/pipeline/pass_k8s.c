@@ -1984,55 +1984,92 @@ static void k8s_effective_ns(const cbm_gbuf_node_t *n, char *out, size_t out_sz)
     }
 }
 
-/* Does the target at `tgt` answer `ref` from `src`: one bundle, and the
- * namespace the reference asks for (explicit, else the source's own there)
- * agrees with the target's there? A cluster-scoped kind has no namespace. */
-static bool k8s_ref_meets(k8s_bundles_t *b, const k8s_ref_t *ref, const cbm_gbuf_node_t *src,
-                          const cbm_gbuf_node_t *tgt) {
-    k8s_member_t one_s[SKIP_ONE];
-    k8s_member_t one_t[SKIP_ONE];
-    k8s_members_t single_s = {.items = one_s, .cap = SKIP_ONE};
-    k8s_members_t single_t = {.items = one_t, .cap = SKIP_ONE};
-    const k8s_members_t *ms = k8s_bundles_of(b, src->file_path, &single_s);
-    const k8s_members_t *mt = k8s_bundles_of(b, tgt->file_path, &single_t);
+/* A named reference selects one object per deployment or bundle. A file
+ * deployed in several overlays can therefore still have several targets.
+ * Selectors (which legitimately select sets) do not use this lookup. */
+typedef struct {
+    int64_t id;
+    bool own;
+} k8s_choice_t;
+
+static void k8s_consider_ref(k8s_choice_t *choices, const k8s_members_t *sources,
+                             const k8s_members_t *targets, const k8s_ref_t *ref,
+                             const cbm_gbuf_node_t *src, const cbm_gbuf_node_t *tgt,
+                             bool deployed) {
+    if (!sources || !targets) {
+        return;
+    }
     char src_ns[K8S_LABEL_LEN];
     char tgt_ns[K8S_LABEL_LEN];
-    k8s_declared_ns(src->qualified_name, src_ns, sizeof(src_ns));
-    k8s_declared_ns(tgt->qualified_name, tgt_ns, sizeof(tgt_ns));
+    if (deployed) {
+        k8s_effective_ns(src, src_ns, sizeof(src_ns));
+        k8s_effective_ns(tgt, tgt_ns, sizeof(tgt_ns));
+    } else {
+        k8s_declared_ns(src->qualified_name, src_ns, sizeof(src_ns));
+        k8s_declared_ns(tgt->qualified_name, tgt_ns, sizeof(tgt_ns));
+    }
+    bool own = strcmp(src->file_path, tgt->file_path) == 0;
     bool cluster = k8s_cluster_scoped(ref->kind);
-    for (int i = 0; i < ms->count; i++) {
-        for (int j = 0; j < mt->count; j++) {
-            if (ms->items[i].bundle != mt->items[j].bundle) {
+    for (int i = 0; i < sources->count; i++) {
+        const k8s_member_t *from = &sources->items[i];
+        const char *want = ref->ns ? ref->ns : from->ns ? from->ns : src_ns;
+        k8s_choice_t *choice = &choices[i];
+        if (choice->own && !own) {
+            continue;
+        }
+        for (int j = 0; j < targets->count; j++) {
+            const k8s_member_t *to = &targets->items[j];
+            const char *have = to->ns ? to->ns : tgt_ns;
+            if (from->bundle != to->bundle ||
+                (!cluster && *want && *have && strcmp(want, have) != 0)) {
                 continue;
             }
-            const char *want = ref->ns ? ref->ns : ms->items[i].ns ? ms->items[i].ns : src_ns;
-            const char *have = mt->items[j].ns ? mt->items[j].ns : tgt_ns;
-            if (cluster || !want[0] || !have[0] || strcmp(want, have) == 0) {
-                return true;
+            if (!choice->id || (own && !choice->own)) {
+                *choice = (k8s_choice_t){tgt->id, own};
+            } else if (choice->id != tgt->id) {
+                choice->id = -1;
             }
+            break;
         }
     }
-    /* or one deploy scope: the cluster a Flux / Argo root deploys */
+}
+
+static int k8s_emit_ref(cbm_pipeline_ctx_t *ctx, k8s_bundles_t *b, const k8s_ref_t *ref,
+                        const cbm_gbuf_node_t *src, int64_t from, const char *props,
+                        const k8s_ids_t *found) {
+    if (!src || !src->file_path || !found->count)
+        return 0;
+    k8s_member_t one;
+    k8s_members_t single = {.items = &one, .cap = SKIP_ONE};
+    const k8s_members_t *ms = k8s_bundles_of(b, src->file_path, &single);
     const k8s_members_t *ds = b->deploys ? cbm_ht_get(b->deploys, src->file_path) : NULL;
-    const k8s_members_t *dt = ds ? cbm_ht_get(b->deploys, tgt->file_path) : NULL;
-    if (!dt) {
-        return false;
+    int count = ms->count + (ds ? ds->count : 0);
+    k8s_choice_t local[4] = {0};
+    k8s_choice_t *choices =
+        count <= 4 ? local : cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)count * sizeof(*choices));
+    if (!choices)
+        return 0;
+    for (int c = 0; c < found->count; c++) {
+        const cbm_gbuf_node_t *t = cbm_gbuf_find_by_id(ctx->gbuf, found->items[c]);
+        if (!t || t == src || !t->label || strcmp(t->label, "Resource") || !t->file_path)
+            continue;
+        k8s_member_t other;
+        k8s_members_t target = {.items = &other, .cap = SKIP_ONE};
+        k8s_consider_ref(choices, ms, k8s_bundles_of(b, t->file_path, &target), ref, src, t, false);
+        if (ds)
+            k8s_consider_ref(choices + ms->count, ds, cbm_ht_get(b->deploys, t->file_path), ref,
+                             src, t, true);
     }
-    k8s_effective_ns(src, src_ns, sizeof(src_ns));
-    k8s_effective_ns(tgt, tgt_ns, sizeof(tgt_ns));
-    for (int i = 0; i < ds->count; i++) {
-        for (int j = 0; j < dt->count; j++) {
-            if (ds->items[i].bundle != dt->items[j].bundle) {
-                continue;
-            }
-            const char *want = ref->ns ? ref->ns : ds->items[i].ns ? ds->items[i].ns : src_ns;
-            const char *have = dt->items[j].ns ? dt->items[j].ns : tgt_ns;
-            if (cluster || !want[0] || !have[0] || strcmp(want, have) == 0) {
-                return true;
-            }
+    int hits = 0;
+    for (int i = 0; i < count; i++) {
+        if (choices[i].id > 0) {
+            cbm_gbuf_insert_edge(ctx->gbuf, from, choices[i].id, ref->edge, props);
+            hits++;
         }
     }
-    return false;
+    if (choices != local)
+        cbm_free(CBM_MEM_CLASS_OTHER, choices);
+    return hits;
 }
 
 /* The Route node of a route `src` (an Ingress, an HTTPRoute) exposes, which
@@ -2073,8 +2110,6 @@ static void k8s_resolve_refs(cbm_pipeline_ctx_t *ctx, k8s_bundles_t *b, const k8
     int unresolved = 0;
     CBMHashTable *ix = f->ref_n > 0 ? k8s_index_objects(ctx, b, true) : NULL;
     k8s_ids_t found = {0};
-    const cbm_gbuf_node_t **cands = NULL;
-    int cand_cap = 0;
     for (int i = 0; ix && i < f->ref_n; i++) {
         const k8s_ref_t *ref = &f->refs[i];
         const cbm_gbuf_node_t *src = cbm_gbuf_find_by_id(ctx->gbuf, ref->src);
@@ -2087,17 +2122,11 @@ static void k8s_resolve_refs(cbm_pipeline_ctx_t *ctx, k8s_bundles_t *b, const k8
         }
         char name[CBM_SZ_1K];
         snprintf(name, sizeof(name), "%s/%s", ref->kind, ref->name);
-        int n = 0;
+        found.count = 0;
         if (src && src->file_path) {
             k8s_find_in_scopes(b, ix, src->file_path, name, true, &found);
-            for (int c = 0; c < found.count; c++) {
-                const cbm_gbuf_node_t *t = cbm_gbuf_find_by_id(ctx->gbuf, found.items[c]);
-                if (t && k8s_grow((void **)&cands, &cand_cap, n, sizeof(*cands))) {
-                    cands[n++] = t;
-                }
-            }
         }
-        atomic_fetch_add_explicit(&g_k8s_candidates, (uint64_t)(n), memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_k8s_candidates, (uint64_t)found.count, memory_order_relaxed);
         char props[CBM_SZ_1K];
         if (ref->key) { /* CONNECTS_TO: the variable and container, never the value */
             char kesc[CBM_SZ_256];
@@ -2113,31 +2142,10 @@ static void k8s_resolve_refs(cbm_pipeline_ctx_t *ctx, k8s_bundles_t *b, const k8
                                                             : "ref",
                      ref->via);
         }
-        /* A name is one object per kind and namespace, so two declarations
-         * of it in one bundle are alternatives (versioned manifests side by
-         * side): the declaration in the reference's own file, when there is
-         * one, is the one it means. */
-        bool own_file = false;
-        for (int c = 0; c < n && !own_file; c++) {
-            const cbm_gbuf_node_t *t = cands[c];
-            own_file = t != src && t->label && strcmp(t->label, "Resource") == 0 && t->file_path &&
-                       strcmp(t->file_path, src->file_path) == 0 && k8s_ref_meets(b, ref, src, t);
-        }
-        int hits = 0;
-        for (int c = 0; c < n; c++) {
-            const cbm_gbuf_node_t *t = cands[c];
-            if (t == src || !t->label || strcmp(t->label, "Resource") != 0 || !t->file_path ||
-                (own_file && strcmp(t->file_path, src->file_path) != 0) ||
-                !k8s_ref_meets(b, ref, src, t)) {
-                continue;
-            }
-            cbm_gbuf_insert_edge(ctx->gbuf, from, t->id, ref->edge, props);
-            hits++;
-        }
+        int hits = k8s_emit_ref(ctx, b, ref, src, from, props, &found);
         edges += hits;
         unresolved += hits == 0;
     }
-    cbm_free(CBM_MEM_CLASS_OTHER, (void *)cands);
     cbm_free(CBM_MEM_CLASS_OTHER, found.items);
     if (ix) {
         cbm_ht_foreach(ix, k8s_free_ids_entry, NULL);
@@ -2248,31 +2256,26 @@ static void k8s_link_crds(cbm_pipeline_ctx_t *ctx, k8s_bundles_t *b, const k8s_f
                 continue;
             }
             k8s_find_in_scopes(b, in_bundle, nodes[i]->file_path, type, false, &beside);
-            if (beside.count > 0) {
+            /* A schema reference is singular. Prefer the bundle, then
+             * accept a repository-wide group/kind only if unique. The
+             * sorted index needs at most one lookahead to reject ties. */
+            int64_t schema = 0;
+            if (beside.count) {
                 atomic_fetch_add_explicit(&g_k8s_candidates, (uint64_t)beside.count,
                                           memory_order_relaxed);
-                for (int r = 0; r < beside.count; r++) {
-                    if (beside.items[r] != nodes[i]->id) {
-                        cbm_gbuf_insert_edge(ctx->gbuf, nodes[i]->id, beside.items[r], "USAGE",
-                                             "{\"ref\":\"crd\"}");
-                        edges++;
-                    }
-                }
-                continue;
+                if (beside.count == SKIP_ONE)
+                    schema = beside.items[0];
+            } else {
+                bool duplicate =
+                    first + SKIP_ONE < f->crd_n && !strcmp(order[first + SKIP_ONE].key, type);
+                atomic_fetch_add_explicit(&g_k8s_candidates, duplicate ? PAIR_LEN : SKIP_ONE,
+                                          memory_order_relaxed);
+                if (!duplicate)
+                    schema = f->crds[order[first].crd].node;
             }
-            int end = first;
-            while (end < f->crd_n && strcmp(order[end].key, type) == 0) {
-                end++;
-            }
-            atomic_fetch_add_explicit(&g_k8s_candidates, (uint64_t)(end - first),
-                                      memory_order_relaxed);
-            for (int r = first; r < end; r++) {
-                int64_t crd_id = f->crds[order[r].crd].node;
-                if (crd_id != nodes[i]->id) {
-                    cbm_gbuf_insert_edge(ctx->gbuf, nodes[i]->id, crd_id, "USAGE",
-                                         "{\"ref\":\"crd\"}");
-                    edges++;
-                }
+            if (schema > 0 && schema != nodes[i]->id) {
+                cbm_gbuf_insert_edge(ctx->gbuf, nodes[i]->id, schema, "USAGE", "{\"ref\":\"crd\"}");
+                edges++;
             }
         }
     }
@@ -3550,7 +3553,8 @@ static void k8s_inc_call(k8s_inc_t *s, const char *name, int line, const char *v
     }
     k8s_ids_sort_unique(&s->found);
     atomic_fetch_add_explicit(&g_k8s_candidates, (uint64_t)s->found.count, memory_order_relaxed);
-    int64_t src = s->found.count > 0 ? k8s_inc_source(s, line) : 0;
+    /* Without a proven load order, competing chart helpers are ambiguous. */
+    int64_t src = s->found.count == SKIP_ONE ? k8s_inc_source(s, line) : 0;
     if (src <= 0) {
         s->unresolved++;
         return;
@@ -3560,11 +3564,9 @@ static void k8s_inc_call(k8s_inc_t *s, const char *name, int line, const char *v
     char props[CBM_SZ_1K];
     snprintf(props, sizeof(props),
              "{\"callee\":\"%s\",\"strategy\":\"helm_include\",\"via\":\"%s\"}", esc, via);
-    for (int i = 0; i < s->found.count; i++) {
-        if (s->found.items[i] != src) {
-            cbm_gbuf_insert_edge(s->ctx->gbuf, src, s->found.items[i], "CALLS", props);
-            s->edges++;
-        }
+    if (s->found.items[0] != src) {
+        cbm_gbuf_insert_edge(s->ctx->gbuf, src, s->found.items[0], "CALLS", props);
+        s->edges++;
     }
 }
 

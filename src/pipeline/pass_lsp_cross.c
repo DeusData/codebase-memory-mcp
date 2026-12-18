@@ -20,6 +20,7 @@
 #include "result_spill.h"
 #include "resolve_stats.h"
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/import_binding.h"
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/type_scope.h"
 #include "callable_sig.h"
@@ -1860,7 +1861,47 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     if (lang == CBM_LANG_KOTLIN) {
         dst->is_override = src->is_override;
     }
+    if (lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX || lang == CBM_LANG_JAVASCRIPT) {
+        /* A member declared without a body: the TS resolver reaches it through
+         * a receiver of its owner's type only (CBM_FUNC_FLAG_SIGNATURE). */
+        dst->is_abstract = src->is_abstract;
+    }
     return 0;
+}
+
+/* JS/TS: a member declared without a body is a signature, reached through a
+ * receiver of its owner's type only (CBM_FUNC_FLAG_SIGNATURE), unless the file
+ * also implements that qualified name: a member of an interface, and an
+ * abstract member, has a node of its own (marked); a class's overload
+ * signatures share their implementation's node. One file's defs,
+ * defs[start..end). Without memory for the set the marks stay (ts_lsp.c
+ * ts_implemented_qns: the same rule). */
+static void pxc_mark_signatures(CBMLSPDef *defs, int start, int end) {
+    bool any = false;
+    for (int i = start; i < end && !any; i++) {
+        any = defs[i].is_abstract;
+    }
+    if (!any) {
+        return;
+    }
+    CBMHashTable *implemented = cbm_ht_create((uint32_t)(end - start));
+    if (!implemented) {
+        return;
+    }
+    for (int i = start; i < end; i++) {
+        const char *label = defs[i].label;
+        if (!defs[i].is_abstract && label && defs[i].qualified_name &&
+            (strcmp(label, "Method") == 0 || strcmp(label, "Function") == 0)) {
+            cbm_ht_set(implemented, defs[i].qualified_name, (void *)defs[i].qualified_name);
+        }
+    }
+    for (int i = start; i < end; i++) {
+        if (defs[i].is_abstract) {
+            defs[i].is_abstract =
+                defs[i].qualified_name && cbm_ht_get(implemented, defs[i].qualified_name) == NULL;
+        }
+    }
+    cbm_ht_free(implemented);
 }
 
 /* The file's fields onto their owner types (field_defs "name:type|...", the
@@ -2571,6 +2612,10 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
                 idx++;
             }
         }
+        if (files[fi].language == CBM_LANG_TYPESCRIPT || files[fi].language == CBM_LANG_TSX ||
+            files[fi].language == CBM_LANG_JAVASCRIPT) {
+            pxc_mark_signatures(defs, file_start, idx);
+        }
         /* The file's fields onto their owner types, as the engine row says. */
         pxc_fold_fields(arena, fr, defs, file_start, idx, files[fi].language, &bs, def_modules[fi]);
         cbm_py_base_index_free(py_ix.ix);
@@ -2693,14 +2738,20 @@ static char *pxc_kotlin_import_from_metadata(const CBMFileResult *result, const 
  * Reattach that member only when the raw metadata proves one unique,
  * non-aliased path. The shared Python registry must still materialize the
  * resulting exact QN before it earns CALL_REFERENCE. */
-static char *pxc_import_value_qn(CBMLanguage lang, const CBMFileResult *result,
-                                 const char *local_name, const cbm_gbuf_node_t *target) {
+static char *pxc_import_value_qn(const cbm_gbuf_t *gbuf, const char *project, CBMLanguage lang,
+                                 const CBMFileResult *result, const char *local_name,
+                                 const cbm_gbuf_node_t *target) {
     if (!target || !target->qualified_name)
         return NULL;
     if (lang == CBM_LANG_KOTLIN)
         return pxc_kotlin_import_from_metadata(result, local_name);
-    if (lang != CBM_LANG_PYTHON)
+    /* PHP needs the module identity to check import completeness. A
+     * definition with the same spelling cannot discharge that check. */
+    if (lang == CBM_LANG_PHP || lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT ||
+        lang == CBM_LANG_TSX || lang == CBM_LANG_ARKTS)
         return strdup(target->qualified_name);
+    if (lang != CBM_LANG_PYTHON)
+        return strdup(cbm_import_target(gbuf, project, target, local_name, NULL));
 
     bool ambiguous = false;
     const char *path = pxc_unique_import_path(result, local_name, &ambiguous);
@@ -2866,7 +2917,8 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
         /* An annotation-only import (#1277) binds no CALLS name: it gets no value. */
         bool binds = include_type_only ||
                      cbm_imports_local_binds_runtime_name(result ? &result->imports : NULL, local);
-        char *value = binds ? pxc_import_value_qn(lang, result, local, target) : NULL;
+        char *value =
+            binds ? pxc_import_value_qn(gbuf, project_name, lang, result, local, target) : NULL;
         if (!value) {
             free(local);
             continue;
@@ -4766,6 +4818,7 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
             ctx->seq_cross_arena_live = true;
         }
         cbm_pxc_build_cross_registries(xa, all_defs, def_count, &cross_registries);
+        ctx->seq_python_exports = cbm_pxc_registry_for_lang(&cross_registries, CBM_LANG_PYTHON);
     }
 
     int processed = 0;

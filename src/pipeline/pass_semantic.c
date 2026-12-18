@@ -81,7 +81,7 @@ static const char *itoa_log(int val) {
 }
 
 /* Build per-file import map from cached extraction result or graph buffer edges. */
-static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
+static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLanguage lang,
                             const CBMFileResult *result, const char ***out_keys,
                             const char ***out_vals, int *out_count) {
     *out_keys = NULL;
@@ -103,7 +103,15 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
             if (!imp->local_name || !imp->local_name[0] || !imp->module_path) {
                 continue;
             }
-            char *target_qn = cbm_pipeline_fqn_module(ctx->project_name, imp->module_path);
+            /* Python's import a.b.c binds a. A module constructor treats
+             * the final segment as a file extension, losing the root. */
+            size_t len = strlen(imp->local_name);
+            const char *module = imp->module_path;
+            if (lang == CBM_LANG_PYTHON && strncmp(module, imp->local_name, len) == 0 &&
+                module[len] == '.') {
+                module = imp->local_name;
+            }
+            char *target_qn = cbm_pipeline_fqn_module(ctx->project_name, module);
             /* An import names its target: never a node only typed rules
              * reach (cbm.h CBM_PROP_TYPED_ONLY), as in pass_pkgmap.c. */
             const cbm_gbuf_node_t *target = cbm_gbuf_find_named_by_qn(ctx->gbuf, target_qn);
@@ -807,12 +815,15 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
         const char **imp_keys = NULL;
         const char **imp_vals = NULL;
         int imp_count = 0;
-        build_import_map(ctx, rel, result, &imp_keys, &imp_vals, &imp_count);
+        build_import_map(ctx, rel, files[i].language, result, &imp_keys, &imp_vals, &imp_count);
         cbm_php_vendor_names_t php_vendor;
         cbm_pipeline_php_vendor_names_build(ctx->gbuf, ctx->project_name, rel, result, &php_vendor);
 
         char *module_qn = cbm_pipeline_fqn_module_dir(ctx->project_name, rel,
                                                       ps_module_is_dir(files[i].language));
+
+        cbm_registry_file_imports_begin(ctx->seq_python_exports, ctx->gbuf, ctx->project_name,
+                                        files[i].language, result, imp_keys, imp_vals, imp_count);
 
         /* ── INHERITS + DECORATES from definitions ──────────────── */
         const cbm_base_scope_t scope = {
@@ -830,6 +841,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
 
         free(module_qn);
         cbm_pipeline_php_vendor_names_free(&php_vendor);
+        cbm_registry_import_map_cache_end();
         free_import_map(imp_keys, imp_vals, imp_count);
         if (result_owned) {
             cbm_free_result(result);
@@ -972,12 +984,101 @@ static int ovr_match_ancestor(cbm_gbuf_t *gb, const cbm_gbuf_edge_t **cls_dm, in
     return created;
 }
 
+/* -- Typed OVERRIDE to a member signature (TypeScript/JavaScript) --
+ *
+ * A member declared without a body -- an interface's, an abstract one -- is a
+ * node only typed rules reach (extract_defs.c: `generated: signature` with
+ * CBM_PROP_TYPED_ONLY), so the matcher above treats it as absent and an
+ * implementation binds past it. This rule ADDS the edge
+ * to the signature, inside the matcher's own walk (ovr_class_overrides): at each
+ * ancestor the walk visits, after the matcher, a class member gets an edge to
+ * the same-named marked member signature of that ancestor when the member is
+ * not a signature itself, the matcher had not bound it at a NEARER level, and
+ * no nearer level gave it a signature edge. The nearest declaration wins:
+ *  - an ordinary method nearer and a signature farther: the matcher's edge
+ *    only;
+ *  - a signature nearer and an ordinary method farther: both edges (the
+ *    matcher is blind to the signature);
+ *  - both on one level: both edges.
+ * It only ever adds edges; its target is always a marked member signature (an
+ * unmarked target is the matcher's; a mark without `generated: signature` is
+ * never one). Its language bound: it runs only for a class in a TypeScript or
+ * JavaScript file, decided once per class, and binds only a signature in such a
+ * file: a class of any other language pays nothing and gets nothing.
+ * Names decide, as in the matcher: of several same-named signatures of one
+ * ancestor the first DEFINES_METHOD edge's binds, and one node per qualified
+ * name carries a member's overloads. Class and instance members occupy
+ * separate namespaces even when their names match. */
+
+static bool ovr_static_method(const cbm_gbuf_node_t *node) {
+    return node->properties_json &&
+           strstr(node->properties_json, "\"" CBM_PROP_STATIC_METHOD "\":\"true\"") != NULL;
+}
+
+/* A marked member signature: the flag first (a bit), the text only then. */
+static bool ovr_is_marked_signature(const cbm_gbuf_node_t *node) {
+    return node && !cbm_gbuf_node_name_lookup(node) && node->properties_json &&
+           strstr(node->properties_json, "\"" CBM_PROP_GENERATED "\":\"signature\"") != NULL;
+}
+
+/* A TypeScript or JavaScript source file, by its extension. */
+static bool ovr_is_ts_js_file(const char *path) {
+    static const char *const exts[] = {".ts", ".tsx", ".mts", ".cts",
+                                       ".js", ".jsx", ".mjs", ".cjs"};
+    if (!path) {
+        return false;
+    }
+    for (size_t i = 0; i < sizeof(exts) / sizeof(exts[0]); i++) {
+        if (fp_ends_with(path, exts[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* At one ancestor of a TypeScript/JavaScript class, after the matcher: each
+ * member the matcher had not bound at a nearer level (`bound`) and that got no
+ * signature edge at a nearer level (`sig_bound`) binds the first same-named
+ * marked member signature the ancestor defines, unless it is a signature
+ * itself. Marks sig_bound_now; the caller commits a level's marks after it. */
+static int ovr_match_signatures(cbm_gbuf_t *gb, const cbm_gbuf_edge_t **cls_dm, int cls_dm_count,
+                                const bool *bound, const bool *sig_bound, bool *sig_bound_now,
+                                int64_t ancestor) {
+    const cbm_gbuf_edge_t **base_dm = NULL;
+    int base_dm_count = 0;
+    cbm_gbuf_find_edges_by_source_type(gb, ancestor, "DEFINES_METHOD", &base_dm, &base_dm_count);
+    int created = 0;
+    for (int c = 0; c < cls_dm_count; c++) {
+        if (bound[c] || sig_bound[c]) {
+            continue;
+        }
+        const cbm_gbuf_node_t *cm = cbm_gbuf_find_by_id(gb, cls_dm[c]->target_id);
+        if (!cm || !cm->name || ovr_is_marked_signature(cm)) {
+            continue;
+        }
+        for (int b = 0; b < base_dm_count; b++) {
+            const cbm_gbuf_node_t *bm = cbm_gbuf_find_by_id(gb, base_dm[b]->target_id);
+            if (bm && bm->name && cm->id != bm->id && strcmp(cm->name, bm->name) == 0 &&
+                ovr_is_marked_signature(bm) && ovr_is_ts_js_file(bm->file_path) &&
+                ovr_static_method(cm) == ovr_static_method(bm)) {
+                cbm_gbuf_insert_edge(gb, cm->id, bm->id, "OVERRIDE", "{}");
+                sig_bound_now[c] = true;
+                created++;
+                break;
+            }
+        }
+    }
+    return created;
+}
+
 typedef struct {
     ovr_id_list_t visited; /* sorted */
     ovr_id_list_t level;
     ovr_id_list_t next;
     bool *bound;
     bool *bound_now;
+    bool *sig_bound;     /* the signature rule's bindings, nearer levels */
+    bool *sig_bound_now; /* ... this level */
     int flags_cap;
 } ovr_walk_t;
 
@@ -987,22 +1088,22 @@ static void ovr_walk_free(ovr_walk_t *w) {
     cbm_free(CBM_MEM_CLASS_SEMANTIC, w->next.ids);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, w->bound);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, w->bound_now);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, w->sig_bound);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, w->sig_bound_now);
 }
 
 static bool ovr_walk_reserve_flags(ovr_walk_t *w, int n) {
     if (n <= w->flags_cap) {
         return true;
     }
-    bool *b = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, w->bound, (size_t)n * sizeof(bool));
-    if (!b) {
-        return false;
+    bool **flags[] = {&w->bound, &w->bound_now, &w->sig_bound, &w->sig_bound_now};
+    for (size_t i = 0; i < sizeof(flags) / sizeof(flags[0]); i++) {
+        bool *grown = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, *flags[i], (size_t)n * sizeof(bool));
+        if (!grown) {
+            return false;
+        }
+        *flags[i] = grown;
     }
-    w->bound = b;
-    bool *bn = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, w->bound_now, (size_t)n * sizeof(bool));
-    if (!bn) {
-        return false;
-    }
-    w->bound_now = bn;
     w->flags_cap = n;
     return true;
 }
@@ -1028,8 +1129,11 @@ static bool ovr_walk_advance(ovr_walk_t *w) {
 }
 
 /* All OVERRIDE edges of one class: walk its ancestors level by level until
- * every method is bound or the ancestors run out. */
-static int ovr_class_overrides(cbm_gbuf_t *gb, int64_t cls_id, ovr_walk_t *w) {
+ * every method is bound or the ancestors run out. With `signatures` (a class
+ * in a TypeScript/JavaScript file) the signature rule above runs at each
+ * ancestor the walk visits, after the matcher; the walk's extent and the
+ * matcher's answers are the same either way. */
+static int ovr_class_overrides(cbm_gbuf_t *gb, int64_t cls_id, ovr_walk_t *w, bool signatures) {
     const cbm_gbuf_edge_t **cls_dm = NULL;
     int cls_dm_count = 0;
     cbm_gbuf_find_edges_by_source_type(gb, cls_id, "DEFINES_METHOD", &cls_dm, &cls_dm_count);
@@ -1038,6 +1142,8 @@ static int ovr_class_overrides(cbm_gbuf_t *gb, int64_t cls_id, ovr_walk_t *w) {
     }
     memset(w->bound, 0, (size_t)cls_dm_count * sizeof(bool));
     memset(w->bound_now, 0, (size_t)cls_dm_count * sizeof(bool));
+    memset(w->sig_bound, 0, (size_t)cls_dm_count * sizeof(bool));
+    memset(w->sig_bound_now, 0, (size_t)cls_dm_count * sizeof(bool));
     w->visited.count = 0;
     w->next.count = 0;
     if (!ovr_ids_push(&w->visited, cls_id) || !ovr_push_bases(gb, cls_id, &w->next) ||
@@ -1051,6 +1157,10 @@ static int ovr_class_overrides(cbm_gbuf_t *gb, int64_t cls_id, ovr_walk_t *w) {
         for (int i = 0; i < w->level.count; i++) {
             created += ovr_match_ancestor(gb, cls_dm, cls_dm_count, w->bound, w->bound_now,
                                           w->level.ids[i]);
+            if (signatures) {
+                created += ovr_match_signatures(gb, cls_dm, cls_dm_count, w->bound, w->sig_bound,
+                                                w->sig_bound_now, w->level.ids[i]);
+            }
             if (!ovr_push_bases(gb, w->level.ids[i], &w->next)) {
                 return created;
             }
@@ -1060,6 +1170,7 @@ static int ovr_class_overrides(cbm_gbuf_t *gb, int64_t cls_id, ovr_walk_t *w) {
                 w->bound[c] = true;
                 unbound--;
             }
+            w->sig_bound[c] = w->sig_bound[c] || w->sig_bound_now[c];
         }
         if (!ovr_walk_advance(w)) {
             return created;
@@ -1096,7 +1207,9 @@ int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx) {
         if (!cls || (cls->file_path && fp_ends_with(cls->file_path, ".go"))) {
             continue;
         }
-        created += ovr_class_overrides(ctx->gbuf, cls->id, &walk);
+        /* The signature rule's language bound, once per class (above). */
+        created +=
+            ovr_class_overrides(ctx->gbuf, cls->id, &walk, ovr_is_ts_js_file(cls->file_path));
     }
     ovr_walk_free(&walk);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, classes.ids);

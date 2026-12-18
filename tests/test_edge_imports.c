@@ -1550,7 +1550,7 @@ TEST(ei_scala_package_imports_ignore_physical_layout) {
     int edge_count = 0;
     ASSERT_EQ(cbm_store_find_edges_by_source_type(store, source_id, "IMPORTS", &edges, &edge_count),
               CBM_STORE_OK);
-    ASSERT_EQ(edge_count, 2);
+    ASSERT_EQ(edge_count, 1); /* the named object, no arbitrary wildcard file */
 
     bool saw_target_symbol = false;
     for (int i = 0; i < edge_count; i++) {
@@ -1602,9 +1602,9 @@ TEST(ei_java_import_ignores_scala_package_prefix) {
 
 /* Index `files`, return the IMPORTS edges leaving `source_file` and, when
  * exactly one is expected, the name and file of its target. */
-static int ei_scala_single_import_target(const EILangFile *files, int nfiles,
-                                         const char *source_file, char *target_name, size_t name_sz,
-                                         char *target_file, size_t file_sz) {
+static int ei_single_import_target(const EILangFile *files, int nfiles, const char *source_file,
+                                   char *target_name, size_t name_sz, char *target_file,
+                                   size_t file_sz) {
     EILangProj lp;
     cbm_store_t *store = ei_index_files(&lp, files, nfiles);
     if (!store) {
@@ -1645,12 +1645,43 @@ TEST(ei_scala_imports_java_class_from_mixed_package) {
          "object Consumer { def run(): Int = Codec.size() }\n"}};
     char name[64] = "";
     char file[256] = "";
-    ASSERT_EQ(ei_scala_single_import_target(f, 3,
-                                            "client/src/main/scala/com/acme/client/Consumer.scala",
-                                            name, sizeof(name), file, sizeof(file)),
+    ASSERT_EQ(ei_single_import_target(f, 3, "client/src/main/scala/com/acme/client/Consumer.scala",
+                                      name, sizeof(name), file, sizeof(file)),
               1);
     ASSERT_STR_EQ(name, "Codec");
     ASSERT_TRUE(strstr(file, "Codec.java") != NULL);
+    PASS();
+}
+
+/* A single-type import names a declaration. Neither a sibling of the
+ * declaration nor an unrelated class with the right spelling is evidence. */
+TEST(ei_java_declared_package_import) {
+    EILangFile files[] = {
+        {"src/App.java", "package app;\nimport lib.Client;\npublic class App { Client c; }\n"},
+        {"lib/Alpha.java", "package lib;\npublic class Alpha {}\n"},
+        {"other/Client.java", "package other;\npublic class Client {}\n"},
+        {"src/lib/Client.java", "package lib;\npublic class Client {}\n"},
+        {"dup/lib/Client.java", "package lib;\npublic class Client {}\n"}};
+    char name[64], file[256];
+    int missing =
+        ei_single_import_target(files, 3, "src/App.java", name, sizeof(name), file, sizeof(file));
+    int duplicate =
+        ei_single_import_target(files, 5, "src/App.java", name, sizeof(name), file, sizeof(file));
+    int exact = 0;
+    for (int i = 0; i < 2; i++) {
+        file[0] = '\0';
+        if (ei_single_import_target(files, 4, "src/App.java", name, sizeof(name), file,
+                                    sizeof(file)) == 1 &&
+            !strcmp(file, "src/lib/Client.java"))
+            exact++;
+        EILangFile swap = files[1];
+        files[1] = files[3];
+        files[3] = swap;
+    }
+    printf("\n JVM package imports missing %d duplicate %d exact %d\n", missing, duplicate, exact);
+    ASSERT_EQ(missing, 0);
+    ASSERT_EQ(duplicate, 0);
+    ASSERT_EQ(exact, 2);
     PASS();
 }
 
@@ -1666,8 +1697,8 @@ TEST(ei_java_import_of_mixed_package_binds_java_file) {
                                     "class App { Shared s; }\n"}};
     char name[64] = "";
     char file[256] = "";
-    ASSERT_EQ(ei_scala_single_import_target(f, 3, "c/src/main/java/com/acme/app/App.java", name,
-                                            sizeof(name), file, sizeof(file)),
+    ASSERT_EQ(ei_single_import_target(f, 3, "c/src/main/java/com/acme/app/App.java", name,
+                                      sizeof(name), file, sizeof(file)),
               1);
     ASSERT_TRUE(strstr(file, "Shared.java") != NULL);
     PASS();
@@ -1686,8 +1717,8 @@ TEST(ei_scala_split_package_same_name_top_level_is_ambiguous) {
                                     "object Consumer { def run(): Int = Codec.a() }\n"}};
     char name[64] = "";
     char file[256] = "";
-    ASSERT_EQ(ei_scala_single_import_target(f, 3, "client/src/Consumer.scala", name, sizeof(name),
-                                            file, sizeof(file)),
+    ASSERT_EQ(ei_single_import_target(f, 3, "client/src/Consumer.scala", name, sizeof(name), file,
+                                      sizeof(file)),
               0);
     PASS();
 }
@@ -1704,8 +1735,8 @@ TEST(ei_scala_import_ignores_nested_same_name) {
                                       "object Consumer { def run(): Int = Codec.a() }\n"}};
     char name[64] = "";
     char file[256] = "";
-    ASSERT_EQ(ei_scala_single_import_target(f, 3, "client/src/Consumer.scala", name, sizeof(name),
-                                            file, sizeof(file)),
+    ASSERT_EQ(ei_single_import_target(f, 3, "client/src/Consumer.scala", name, sizeof(name), file,
+                                      sizeof(file)),
               1);
     ASSERT_STR_EQ(name, "Codec");
     ASSERT_TRUE(strstr(file, "model/src/Codec.scala") != NULL);
@@ -1785,8 +1816,8 @@ TEST(ei_scala_chained_package_clauses_resolve) {
                                       "object Consumer { def run(): Int = Target.build() }\n"}};
     char name[64] = "";
     char file[256] = "";
-    ASSERT_EQ(ei_scala_single_import_target(f, 2, "client/src/Consumer.scala", name, sizeof(name),
-                                            file, sizeof(file)),
+    ASSERT_EQ(ei_single_import_target(f, 2, "client/src/Consumer.scala", name, sizeof(name), file,
+                                      sizeof(file)),
               1);
     ASSERT_STR_EQ(name, "Target");
     ASSERT_TRUE(strstr(file, "Target.scala") != NULL);
@@ -1812,8 +1843,8 @@ TEST(ei_scala_import_ignores_java_nested_type_of_same_name) {
                                       "object Consumer { def run(): Int = Builder.make() }\n"}};
     char name[64] = "";
     char file[256] = "";
-    ASSERT_EQ(ei_scala_single_import_target(f, 3, "client/src/Consumer.scala", name, sizeof(name),
-                                            file, sizeof(file)),
+    ASSERT_EQ(ei_single_import_target(f, 3, "client/src/Consumer.scala", name, sizeof(name), file,
+                                      sizeof(file)),
               1);
     ASSERT_STR_EQ(name, "Builder");
     ASSERT_TRUE(strstr(file, "Builder.scala") != NULL);
@@ -1821,8 +1852,7 @@ TEST(ei_scala_import_ignores_java_nested_type_of_same_name) {
 }
 
 /* The Scala IMPORTS of client/src/Consumer.scala in the incremental fixture
- * below: exactly the symbol import of `Target` and the wildcard bound to the
- * package's smallest declaring file, plus the `run() -> build()` CALLS edge
+ * below: the named Target, no arbitrary wildcard file, and the CALLS edge
  * the import map yields. */
 static int ei_scala_incr_consumer_edges_ok(cbm_store_t *store, const char *project) {
     int64_t source_id =
@@ -1856,7 +1886,7 @@ static int ei_scala_incr_consumer_edges_ok(cbm_store_t *store, const char *proje
         cbm_store_free_nodes(target, 1);
     }
     cbm_store_free_edges(edges, edge_count);
-    if (edge_count != 2 || !saw_target || !saw_wildcard) {
+    if (edge_count != 1 || !saw_target || saw_wildcard) {
         fprintf(stderr, "  Consumer IMPORTS: count=%d target=%d wildcard=%d\n", edge_count,
                 saw_target, saw_wildcard);
         return 0;
@@ -2094,7 +2124,22 @@ TEST(ei_kotlin_object_member_import) {
         {"Config.kt", "package com.example\n\nobject Config {\n    const val DEFAULT = 42\n}\n"},
         {"Main.kt", "package com.example\n\nimport com.example.Config.DEFAULT\n\n"
                     "fun run() = DEFAULT\n"}};
-    ASSERT_TRUE(ei_edge_present(f, 2, "IMPORTS", 1));
+    char name[64] = "", file[128] = "";
+    ASSERT_EQ(ei_single_import_target(f, 2, "Main.kt", name, sizeof(name), file, sizeof(file)), 1);
+    ASSERT_STR_EQ(name, "DEFAULT");
+    ASSERT_STR_EQ(file, "Config.kt");
+    EILangFile rejected[] = {f[0], f[1]};
+    const char *invalid[] = {
+        "package com.example\nobject Config {}\nobject Other { const val DEFAULT=1 }\n",
+        "package com.example\nclass Config { val DEFAULT=1 }\n",
+        "package com.example\nobject Config { private const val DEFAULT=1 }\n",
+        "package com.example\nprivate object Config { const val DEFAULT=1 }\n"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        rejected[0].content = invalid[i];
+        ASSERT_EQ(
+            ei_single_import_target(rejected, 2, "Main.kt", name, sizeof(name), file, sizeof(file)),
+            0);
+    }
     PASS();
 }
 
@@ -3607,6 +3652,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_scala_package_imports_ignore_physical_layout);
     RUN_TEST(ei_java_import_ignores_scala_package_prefix);
     RUN_TEST(ei_scala_imports_java_class_from_mixed_package);
+    RUN_TEST(ei_java_declared_package_import);
     RUN_TEST(ei_java_import_of_mixed_package_binds_java_file);
     RUN_TEST(ei_scala_split_package_same_name_top_level_is_ambiguous);
     RUN_TEST(ei_scala_import_ignores_nested_same_name);

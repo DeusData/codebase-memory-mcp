@@ -3327,14 +3327,6 @@ TEST(parallel_csharp_nested_type_and_global_namespace_binding) {
         ok[g][10] = has_edge_from_callable_to_qn(gb, "NsUsingUser.Run3", other_check, "CALLS");
         ok[g][11] = !has_edge_from_callable_to_qn(gb, "NsUsingUser.Run3", global_check, "CALLS");
         for (int k = 0; k < N_CHECKS; k++) {
-            /* The ctor-edge checks 2/3 gate the parallel path only. In the
-             * sequential path the `new GrainCommand.Result(true)` edge is
-             * still drawn by the textual ctor carrier, not by the resolved
-             * type (the out-of-scope carrier join above); on current main it
-             * lands on the BackOffice Result already with the nested-type
-             * resolution alone. The diagnostic below still prints both. */
-            if (g == 0 && (k == 2 || k == 3))
-                continue;
             all = all && ok[g][k];
         }
     }

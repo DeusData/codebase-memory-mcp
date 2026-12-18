@@ -2817,6 +2817,30 @@ static char *extract_callee_name(CBMArena *a, TSNode node, const char *source, C
         }
     }
 
+    /* D's parser uses a type node for a dotted invocation. GDScript
+     * puts the receiver beside the attribute_call, not inside it. */
+    if (lang == CBM_LANG_DLANG && !strcmp(ts_node_type(node), "call_expression")) {
+        TSNode head = ts_node_named_child(node, 0);
+        if (!ts_node_is_null(head) && !strcmp(ts_node_type(head), "type") &&
+            ts_node_named_child_count(head) == 2 &&
+            !strcmp(ts_node_type(ts_node_named_child(head, 0)), "identifier") &&
+            !strcmp(ts_node_type(ts_node_named_child(head, 1)), "identifier"))
+            return cbm_node_text(a, head, source);
+    }
+    if (lang == CBM_LANG_GDSCRIPT && !strcmp(ts_node_type(node), "attribute_call")) {
+        TSNode parent = ts_node_parent(node);
+        if (!ts_node_is_null(parent) && !strcmp(ts_node_type(parent), "attribute") &&
+            ts_node_named_child_count(parent) == 2 &&
+            ts_node_eq(ts_node_named_child(parent, 1), node)) {
+            TSNode root = ts_node_named_child(parent, 0);
+            TSNode method = ts_node_named_child(node, 0);
+            if (!ts_node_is_null(method) && !strcmp(ts_node_type(root), "identifier") &&
+                !strcmp(ts_node_type(method), "identifier"))
+                return cbm_arena_strndup(a, source + ts_node_start_byte(root),
+                                         ts_node_end_byte(method) - ts_node_start_byte(root));
+        }
+    }
+
     // Try common field-based resolution first
     char *name = extract_callee_from_fields(a, node, source, lang);
     if (name) {

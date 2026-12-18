@@ -25,6 +25,7 @@
 #include "foundation/json_writer.h" /* cbm_json_writer_allocator */
 #include "graph_buffer/graph_buffer.h"
 #include "pipeline/helm_template.h"
+#include "pipeline/import_binding.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
 #include "cbm.h"
@@ -780,6 +781,7 @@ static void tf_helm_release(tf_t *t, TSNode block, const char *name) {
     }
     char chart[CBM_SZ_1K] = "";
     bool has_chart = false;
+    char repo[CBM_SZ_1K] = "";
     bool has_repo = false; /* a repository, even of unknown value: not a local chart */
     for (uint32_t i = 0; i < ts_node_named_child_count(body); i++) {
         TSNode a = ts_node_named_child(body, i);
@@ -795,6 +797,12 @@ static void tf_helm_release(tf_t *t, TSNode block, const char *name) {
             has_chart = tf_string(t->src, t->mdir, val, chart, sizeof(chart));
         } else if (kl == strlen("repository") && strncmp(t->src + kb, "repository", kl) == 0) {
             has_repo = true;
+            /* Only literal publishers pass the same URL validation as Chart.yaml. */
+            char raw[CBM_SZ_1K];
+            if (!tf_string(t->src, t->mdir, val, raw, sizeof(raw)) ||
+                !cbm_chart_repo_url(raw, repo, sizeof(repo))) {
+                repo[0] = '\0';
+            }
         }
     }
     if (!has_chart) {
@@ -803,9 +811,6 @@ static void tf_helm_release(tf_t *t, TSNode block, const char *name) {
     int64_t src = tf_block_node(t, name);
     int64_t tgt = 0;
     bool external = false;
-    /* the repository of an oci:// reference; "" when unknown (a
-     * `repository =` value is not read) */
-    char repo[CBM_SZ_1K] = "";
     char path[CBM_SZ_1K] = "";
     static const char OCI[] = "oci://";
     if (strncmp(chart, OCI, sizeof(OCI) - SKIP_ONE) == 0) {
@@ -819,7 +824,7 @@ static void tf_helm_release(tf_t *t, TSNode block, const char *name) {
             }
         }
     } else if (has_repo) {
-        if (tf_plain_name(chart)) {
+        if (repo[0] && tf_plain_name(chart)) {
             snprintf(path, sizeof(path), "%s", chart);
             external = true;
         }
@@ -1278,7 +1283,7 @@ static void tf_mod_file(tf_mod_t *m, TSNode root) {
         if (!name) {
             continue;
         }
-        cbm_ht_set(m->decls, name, (void *)m->file); /* `{}` declares too */
+        cbm_crossfile_declare(m->decls, name, m->file); /* `{}` declares too */
         if (ts_node_is_null(bb)) {
             continue;
         }
@@ -1287,7 +1292,7 @@ static void tf_mod_file(tf_mod_t *m, TSNode root) {
                 TSNode at = ts_node_named_child(bb, j);
                 if (tf_type(at, "attribute") && ts_node_named_child_count(at) > 0) {
                     const char *key = tf_text(a, m->src, ts_node_named_child(at, 0));
-                    cbm_ht_set(m->decls, cbm_arena_sprintf(a, "local.%s", key), (void *)m->file);
+                    cbm_crossfile_declare(m->decls, cbm_arena_sprintf(a, "local.%s", key), m->file);
                 }
             }
         } else if (strncmp(name, TF_MODULE_PREFIX, sizeof(TF_MODULE_PREFIX) - SKIP_ONE) == 0) {
@@ -1351,14 +1356,14 @@ static int tf_mod_link(tf_mod_t *m, CBMHashTable *mods, CBMHashTable *folders,
     int edges = 0;
     for (int i = 0; i < m->ref_n; i++) {
         const tf_ref_t *r = &m->refs[i];
-        const char *tfile = cbm_ht_get(m->decls, r->key);
+        const char *tfile = cbm_import_lookup(m->decls, r->key).target;
         const char *oname = NULL;
         const char *ofile = NULL;
-        if (r->out) {
+        if (tfile && r->out) {
             const char *cdir = cbm_ht_get(m->calls, r->key);
             const tf_mod_t *callee = cdir ? cbm_ht_get(mods, cdir) : NULL;
             oname = callee ? cbm_arena_sprintf(m->arena, "output.%s", r->out) : NULL;
-            ofile = oname ? cbm_ht_get(callee->decls, oname) : NULL;
+            ofile = oname ? cbm_import_lookup(callee->decls, oname).target : NULL;
         }
         if (!tfile && !ofile) {
             continue;
@@ -1540,7 +1545,7 @@ static int tf_link_tfvars(CBMArena *arena, TSParser *parser, CBMHashTable *mods,
     tf_mod_t *m = n > 0 ? tf_tfvars_module(mods, d, vnames, n) : NULL;
     int edges = 0;
     for (int k = 0; m && k < n; k++) {
-        const char *vfile = vnames[k] ? cbm_ht_get(m->decls, vnames[k]) : NULL;
+        const char *vfile = vnames[k] ? cbm_import_lookup(m->decls, vnames[k]).target : NULL;
         const char *key = vfile ? vnames[k] + sizeof("variable.") - SKIP_ONE : NULL;
         int64_t from = key ? tf_def_node(m, rel, key) : 0;
         int64_t to = from > 0 ? tf_def_node(m, vfile, vnames[k]) : 0;

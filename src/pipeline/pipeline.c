@@ -302,6 +302,8 @@ struct cbm_pipeline {
     int unresolved_count;
     int unresolved_capacity;
     atomic_bool unresolved_capture_failed;
+    atomic_int missing_graph_targets;
+    atomic_int recovered_graph_targets;
     cbm_mutex_t unresolved_mutex; /* one append per file, after parallel resolution */
 
     /* This run's doc_link_unresolved rows (doc_links.h), handed over by the
@@ -681,6 +683,8 @@ static cbm_pipeline_frozen_status_t frozen_allocate_pipeline(
     if (!p)
         return CBM_PIPELINE_FROZEN_OOM;
     atomic_init(&p->unresolved_capture_failed, false);
+    atomic_init(&p->missing_graph_targets, 0);
+    atomic_init(&p->recovered_graph_targets, 0);
     cbm_mutex_init(&p->unresolved_mutex);
     owner->pipeline = p;
     p->frozen = owner;
@@ -906,6 +910,8 @@ cbm_pipeline_t *cbm_pipeline_new(const char *repo_path, const char *db_path,
     p->committed_edges = -1;
     atomic_init(&p->cancelled_storage, 0);
     atomic_init(&p->unresolved_capture_failed, false);
+    atomic_init(&p->missing_graph_targets, 0);
+    atomic_init(&p->recovered_graph_targets, 0);
     cbm_mutex_init(&p->unresolved_mutex);
     p->cancelled = &p->cancelled_storage;
 
@@ -1364,12 +1370,42 @@ static bool unresolved_append_row(cbm_pipeline_t *p, const char *path, const cha
     return true;
 }
 
+/* A typed invocation that lacks a graph node is distinct from an
+ * unresolved invocation. Preserve that distinction without expanding the
+ * bounded per-file unresolved_calls payload. Count each call once, after
+ * any fallback has had the opportunity to emit an edge. */
+int cbm_pipeline_missing_graph_targets(const cbm_pipeline_t *p, bool recovered) {
+    if (!p)
+        return 0;
+    return atomic_load_explicit(recovered ? &p->recovered_graph_targets : &p->missing_graph_targets,
+                                memory_order_relaxed);
+}
+
+static void count_graph_misses(cbm_pipeline_t *p, const CBMFileResult *result,
+                               const CBMCallEvidence *evidence) {
+    int missing = 0;
+    int recovered = 0;
+    for (int i = 0; evidence && i < result->calls.count; i++) {
+        if (evidence[i].missing_graph_target) {
+            if (evidence[i].calls_emitted)
+                recovered++;
+            else
+                missing++;
+        }
+    }
+    if (missing)
+        atomic_fetch_add_explicit(&p->missing_graph_targets, missing, memory_order_relaxed);
+    if (recovered)
+        atomic_fetch_add_explicit(&p->recovered_graph_targets, recovered, memory_order_relaxed);
+}
+
 void cbm_pipeline_record_unresolved_calls(cbm_pipeline_t *p, const char *rel_path,
                                           const CBMFileResult *result,
                                           const CBMCallEvidence *evidence) {
     if (!p || !rel_path || !result || p->unresolved_capture_failed) {
         return;
     }
+    count_graph_misses(p, result, evidence);
     if (!unresolved_has_missing_calls(result)) {
         return;
     }
@@ -2983,6 +3019,7 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
      * module-QN strings the registries borrow (parked on the ctx by the pass
      * for exactly this lifetime) go with them. */
     if (ctx->seq_cross_arena_live) {
+        ctx->seq_python_exports = NULL;
         cbm_arena_destroy(&ctx->seq_cross_arena);
         ctx->seq_cross_arena_live = false;
     }
@@ -4645,6 +4682,9 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         goto cleanup;
     }
 
+    cbm_log_info("pipeline.call_targets", "missing_graph_targets",
+                 itoa_buf(cbm_pipeline_missing_graph_targets(p, false)), "fallback_calls",
+                 itoa_buf(cbm_pipeline_missing_graph_targets(p, true)));
     cbm_log_info("pipeline.done", "nodes", itoa_buf(p->committed_nodes), "edges",
                  itoa_buf(p->committed_edges), "elapsed_ms", itoa_buf((int)elapsed_ms(t0)));
     CBM_PROF_END("pipeline", "TOTAL", t_pipeline_total);

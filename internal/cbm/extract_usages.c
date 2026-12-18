@@ -1903,6 +1903,28 @@ static TSNode call_reference_candidate_site(CBMExtractCtx *ctx, TSNode node, con
     return paren_wrapped_direct_argument_site(node, parent, cursor, state);
 }
 
+/* Keep a simple Lua selector qualified for the import map. The site still
+ * records only the member token. Do not copy arbitrary receiver expressions. */
+static void qualify_member_usage(CBMExtractCtx *ctx, WalkState *state, TSNode node,
+                                 CBMUsage *usage) {
+    TSNode parent;
+    const char *field = NULL;
+    bool zig = ctx->language == CBM_LANG_ZIG;
+    if (!occurrence_parent(reset_occurrence_cursor(state, node), node, &parent, &field) || !field ||
+        strcmp(field, zig ? "member" : "field") != 0 ||
+        strcmp(ts_node_type(parent), zig ? "field_expression" : "dot_index_expression") != 0) {
+        return;
+    }
+    TSNode table = zig ? ts_node_child_by_field_name(parent, TS_FIELD("object"))
+                       : ts_node_child_by_field_name(parent, TS_FIELD("table"));
+    if (ts_node_is_null(table) || strcmp(ts_node_type(table), "identifier") != 0) {
+        return;
+    }
+    const char *root = cbm_node_text(ctx->arena, table, ctx->source);
+    usage->ref_name = root ? cbm_arena_sprintf(ctx->arena, "%s.%s", root, usage->ref_name) : NULL;
+    usage->is_member_access = true;
+}
+
 static char *reference_name(CBMExtractCtx *ctx, TSNode node) {
     char *name = cbm_node_text(ctx->arena, node, ctx->source);
     if (!name || ctx->language != CBM_LANG_MAKEFILE ||
@@ -3343,6 +3365,9 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
          * the identifier of a `.x`, `?.x` or `..x` selector. */
         usage.is_member_access = strcmp(ts_node_type(node), "field_identifier") == 0 ||
                                  is_dart_member_half(ctx, state, node);
+        if (ctx->language == CBM_LANG_LUA || ctx->language == CBM_LANG_ZIG) {
+            qualify_member_usage(ctx, state, node, &usage);
+        }
         stamp_usage_site(ctx, &usage, node, name, state);
         cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
     }

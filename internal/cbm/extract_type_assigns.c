@@ -257,11 +257,120 @@ static const char *swift_constructor_type(CBMExtractCtx *ctx, TSNode value) {
     return type;
 }
 
+/* A parameter's name and type must come from the same syntax node. The
+ * signature arrays omit different slots (implicit receivers, destructuring).
+ * Never zip them. The common shape is name/pattern + type, with adapters for
+ * grammars whose fields are unnamed. */
+static bool receiver_parameter(TSNode param, TSNode *name, TSNode *type) {
+    *name = ts_node_child_by_field_name(param, TS_FIELD("name"));
+    if (ts_node_is_null(*name))
+        *name = ts_node_child_by_field_name(param, TS_FIELD("pattern"));
+    *type = ts_node_child_by_field_name(param, TS_FIELD("type"));
+    if (ts_node_is_null(*type))
+        *type = cbm_find_child_by_kind(param, "user_type");
+    if (ts_node_is_null(*type))
+        *type = cbm_find_child_by_kind(param, "type");
+    if (ts_node_is_null(*type))
+        return false;
+    if (ts_node_is_null(*name) && ts_node_named_child_count(param) == 2) {
+        TSNode first = ts_node_named_child(param, 0);
+        *name = ts_node_eq(first, *type) ? ts_node_named_child(param, 1) : first;
+    }
+    if (ts_node_is_null(*name))
+        return false;
+    const char *kind = ts_node_type(*name);
+    return !strcmp(kind, "identifier") || !strcmp(kind, "simple_identifier");
+}
+
+/* Until the grammar supplies lexical shadow events, accept only an
+ * uninterrupted chain of statement wrappers ending in one invocation.
+ * A local declaration, reassignment, nested function or branch ends proof.
+ * Limit the fact to the callee, excluding closures inside the arguments. */
+static uint32_t receiver_extent(TSNode fn, CBMLanguage lang) {
+    if (lang == CBM_LANG_ZIG)
+        return ts_node_end_byte(fn); /* immutable, no shadowing */
+    TSNode n = ts_node_child_by_field_name(fn, TS_FIELD("body"));
+    if (ts_node_is_null(n))
+        n = cbm_find_child_by_kind(fn, "function_body");
+    for (int depth = 0; depth < 8 && !ts_node_is_null(n); depth++) {
+        const char *k = ts_node_type(n);
+        if (!strcmp(k, "call") || !strcmp(k, "call_expression") ||
+            !strcmp(k, "method_invocation") || !strcmp(k, "invocation_expression") ||
+            !strcmp(k, "attribute")) {
+            TSNode first = ts_node_named_child(n, 0);
+            if (ts_node_is_null(first))
+                return 0;
+            if (!strcmp(k, "attribute") && ts_node_named_child_count(n) == 2) {
+                TSNode method = ts_node_named_child(ts_node_named_child(n, 1), 0);
+                return ts_node_is_null(method) ? 0 : ts_node_end_byte(method);
+            }
+            TSNode name = ts_node_child_by_field_name(n, TS_FIELD("name"));
+            return ts_node_end_byte(ts_node_is_null(name) ? first : name);
+        }
+        if (ts_node_named_child_count(n) != 1 ||
+            (strcmp(k, "block") && strcmp(k, "body") && strcmp(k, "function_body") &&
+             strcmp(k, "block_statement") && strcmp(k, "statement_block") &&
+             strcmp(k, "statements") && strcmp(k, "statement_list") &&
+             strcmp(k, "expression_statement") && strcmp(k, "expression_list") &&
+             strcmp(k, "return_statement") && strcmp(k, "return") && strcmp(k, "expression")))
+            return 0;
+        n = ts_node_named_child(n, 0);
+    }
+    return 0;
+}
+
+static void declared_parameters(CBMExtractCtx *ctx, TSNode list, const CBMLangSpec *spec,
+                                const WalkState *state) {
+    const char *scope = state->enclosing_func_qn;
+    const char *k = ts_node_type(list);
+    if (!scope || (strcmp(k, "parameters") && strcmp(k, "formal_parameters") &&
+                   strcmp(k, "function_value_parameters") && strcmp(k, "parameter_list")))
+        return;
+    TSNode fn = ts_node_parent(list);
+    if (ts_node_is_null(fn) || !spec->function_node_types ||
+        !cbm_kind_in_set(fn, spec->function_node_types) || ts_node_has_error(fn) ||
+        !ts_node_is_null(ts_node_child_by_field_name(fn, TS_FIELD("type_parameters"))) ||
+        !ts_node_is_null(cbm_find_child_by_kind(fn, "type_parameters")) ||
+        (!ts_node_is_null(state->enclosing_class_node) &&
+         !ts_node_is_null(cbm_find_child_by_kind(state->enclosing_class_node, "type_parameters"))))
+        return;
+    uint32_t end = receiver_extent(fn, ctx->language);
+    if (end <= ts_node_end_byte(list))
+        return;
+    uint32_t count = ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode param = ts_node_named_child(list, i);
+        TSNode name, type;
+        if (!receiver_parameter(param, &name, &type))
+            continue;
+        const char *text = cbm_node_text(ctx->arena, type, ctx->source);
+        if (!text)
+            continue;
+        if (text[0] == ':') {
+            text++;
+            while (isspace((unsigned char)*text))
+                text++;
+        }
+        if (!*text ||
+            strspn(text, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.") !=
+                strlen(text))
+            continue;
+        CBMTypeAssign fact = {.var_name = cbm_node_text(ctx->arena, name, ctx->source),
+                              .type_name = text,
+                              .enclosing_func_qn = scope,
+                              .decl_end_byte = ts_node_end_byte(list),
+                              .scope_end_byte = end,
+                              .declared_receiver = true};
+        cbm_typeassign_push(&ctx->result->type_assigns, ctx->arena, fact);
+    }
+}
+
 // --- Unified handler ---
 
 void handle_type_assigns(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                          WalkState *state) {
     process_type_assign_node(ctx, node, spec, state->enclosing_func_qn);
+    declared_parameters(ctx, node, spec, state);
     if (ctx->language != CBM_LANG_SWIFT) {
         return;
     }

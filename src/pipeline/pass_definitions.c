@@ -321,6 +321,8 @@ static void build_def_props(char *buf, size_t bufsize, const CBMDefinition *def)
     append_json_string(buf, bufsize, &pos, "docstring", def->docstring);
     /* The buffer is sized for every field below (pd_props_buf), so none can be
      * squeezed out. */
+    if (def->js_named_export)
+        append_json_raw(buf, bufsize, &pos, "js_named_export", "true");
     append_json_raw(buf, bufsize, &pos, "variants", def->variants);
     append_json_string(buf, bufsize, &pos, "variant_key", def->variant_key);
     append_json_string(buf, bufsize, &pos, "signature", def->signature);
@@ -692,7 +694,7 @@ int cbm_pipeline_create_env_configures_for_file(cbm_pipeline_ctx_t *ctx,
 static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result,
                                         const char *rel, CBMLanguage language,
                                         CBMHashTable *namespace_map,
-                                        const cbm_scala_index_t *scala_index) {
+                                        const cbm_jvm_index_t *jvm_index) {
     int count = 0;
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
     const cbm_gbuf_node_t *source_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
@@ -710,7 +712,7 @@ static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileRe
                 continue;
             }
             const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_node(
-                ctx, rel, file_qn, language, imp, namespace_map, scala_index);
+                ctx, rel, file_qn, language, imp, namespace_map, jvm_index);
             if (target && target->id != source_node->id) {
                 char esc_ln[CBM_SZ_128];
                 cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
@@ -1211,9 +1213,9 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
     if (local_cache) {
         /* Build a namespace/package → File-QN map so that namespace imports
          * (C# `using`, Java/Kotlin `import`, PHP `use`) resolve to the file
-         * that declares the namespace, and the Scala top-level index. */
+         * that declares the namespace, and the JVM top-level index. */
         CBMHashTable *namespace_map = NULL;
-        cbm_scala_index_t *scala_index = NULL;
+        cbm_jvm_index_t *jvm_index = NULL;
         const char **namespaces =
             cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)file_count * sizeof(char *));
         if (namespaces) {
@@ -1221,7 +1223,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
                 namespaces[i] = local_cache[i] ? local_cache[i]->namespace_name : NULL;
             }
             cbm_pipeline_import_maps_build(ctx, files, file_count, namespaces, &namespace_map,
-                                           &scala_index);
+                                           &jvm_index);
             cbm_free(CBM_MEM_CLASS_OTHER, namespaces);
         }
         for (int i = 0; i < file_count; i++) {
@@ -1233,7 +1235,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
                 continue;
             }
             total_imports += create_import_edges_for_file(
-                ctx, result, files[i].rel_path, files[i].language, namespace_map, scala_index);
+                ctx, result, files[i].rel_path, files[i].language, namespace_map, jvm_index);
             create_channel_edges_for_file(ctx, result, files[i].rel_path);
             cbm_pipeline_diagram_arrows(ctx, result);
             cbm_pipeline_create_env_configures_for_file(ctx, result, files[i].rel_path);
@@ -1258,7 +1260,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         }
         /* Publish instead of free — see the twin in pass_parallel.c (#1355).
          * Only the Scala index is pass-local. */
-        cbm_pipeline_import_maps_free(NULL, scala_index);
+        cbm_pipeline_import_maps_free(NULL, jvm_index);
         cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
         cbm_pipeline_set_nsmap(namespace_map);
         if (owns_local_cache) {

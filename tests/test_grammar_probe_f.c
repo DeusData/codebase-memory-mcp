@@ -6242,6 +6242,40 @@ TEST(probe_docker_long_build_args_kept_whole) {
  * family -- the chart and its subcharts share one template namespace -- never
  * a same-named define of an unrelated chart; a define may also be written in
  * the template itself (deckhouse, gardener). */
+TEST(probe_helm_include_conflicting_definitions) {
+    static const GpfFile files[] = {
+        {"app/Chart.yaml", "apiVersion: v2\nname: app\nversion: 0.1.0\n"},
+        {"app/templates/_a.tpl", "{{- define \"app.name\" -}}a{{- end }}\n"},
+        {"app/templates/_b.tpl", "{{- define \"app.name\" -}}b{{- end }}\n"},
+        {"app/templates/_unique.tpl", "{{- define \"app.owner\" -}}ops{{- end }}\n"},
+        {"app/templates/app.yaml", "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: app\n"
+                                   "  labels:\n    title: {{ include \"app.name\" . }}\n    owner: "
+                                   "{{ include \"app.owner\" . }}\n"}};
+    ASSERT_EQ(gpf_edges_into_file(files, 5, "CALLS", "app/templates/_unique.tpl"), 1);
+    ASSERT_EQ(gpf_edges_into_file(files, 5, "CALLS", "app/templates/_a.tpl"), 0);
+    ASSERT_EQ(gpf_edges_into_file(files, 5, "CALLS", "app/templates/_b.tpl"), 0);
+    PASS();
+}
+
+TEST(probe_docker_go_file_entrypoint) {
+    static const GpfFile files[] = {
+        {"go.mod", "module example.com/svc\n\ngo 1.22\n"},
+        {"cmd/main.go", "package main\nfunc main() {}\n"},
+        {"cmd/helper.go", "package main\nfunc helper() {}\n"},
+        {"Dockerfile", "FROM golang:1.22 AS build\nWORKDIR /src\nCOPY . .\n"
+                       "RUN go build -o /out/server ./cmd/helper.go\nFROM alpine:3.20\n"
+                       "COPY --from=build /out/server /server\nENTRYPOINT [\"/server\"]\n"}};
+    ASSERT_EQ(gpf_edges_into_file(files, 4, "SPAWNS", "cmd/main.go"), 0);
+    GpfFile positive[4];
+    memcpy(positive, files, sizeof(files));
+    positive[3] = (GpfFile){"Dockerfile",
+                            "FROM golang:1.22 AS build\nWORKDIR /src\nCOPY . .\n"
+                            "RUN go build -o /out/server ./cmd/main.go\nFROM alpine:3.20\n"
+                            "COPY --from=build /out/server /server\nENTRYPOINT [\"/server\"]\n"};
+    ASSERT_EQ(gpf_edges_into_file(positive, 4, "SPAWNS", "cmd/main.go"), 1);
+    PASS();
+}
+
 TEST(probe_helm_include_resolves_in_the_chart_family) {
     static const GpfFile files[] = {
         {"app/Chart.yaml", "apiVersion: v2\nname: app\nversion: 0.1.0\n"},
@@ -6270,8 +6304,8 @@ TEST(probe_helm_include_resolves_in_the_chart_family) {
 }
 
 /* A CRD vendored twice (gardener: example/seed-crds and a chart): a custom
- * resource is an instance of the copy deployed with it; only when no copy
- * shares its bundle does it stand for all of them. */
+ * resource is an instance of the copy deployed with it; a resource outside both bundles
+ * cannot identify which copy provides its schema. */
 TEST(probe_k8s_cr_prefers_the_crd_in_its_bundle) {
     static const char crd[] =
         "apiVersion: apiextensions.k8s.io/v1\nkind: CustomResourceDefinition\n"
@@ -6282,8 +6316,8 @@ TEST(probe_k8s_cr_prefers_the_crd_in_its_bundle) {
                                     {"app/widget.yaml", cr},
                                     {"vendor-chart/crds/crd.yaml", crd},
                                     {"other/widget.yaml", cr}};
-    /* app/widget -> app/crd only; other/widget (no copy beside it) -> both */
-    ASSERT_EQ(gpf_resource_edges(files, 4, "USAGE", "\"ref\":\"crd\""), 3);
+    /* app/widget -> app/crd only. The other resource has two possible schemas. */
+    ASSERT_EQ(gpf_resource_edges(files, 4, "USAGE", "\"ref\":\"crd\""), 1);
     PASS();
 }
 
@@ -6722,9 +6756,8 @@ TEST(probe_external_chart_identity_is_its_publisher) {
         "local <p>.__helm_dep__.local - in=1\n"
         "nats __chart__oci://registry.example.com/charts/nats oci://registry.example.com/charts "
         "in=3\n"
-        "redis <p>.__helm_dep__.redis - in=1\n"
         "redis __chart__https://charts.example.com/stable/redis https://charts.example.com/stable "
-        "in=2\n"
+        "in=3\n"
         "templated <p>.__helm_dep__.templated - in=1\n"
         "tokened <p>.__helm_dep__.tokened - in=1\n"
         "vault <p>.__helm_dep__.vault - in=1";
@@ -8247,6 +8280,8 @@ SUITE(grammar_probe_f_b) {
     RUN_TEST(probe_helm_terraform_values_symlink_not_followed);
     RUN_TEST(probe_docker_build_args_keep_no_secret);
     RUN_TEST(probe_docker_long_build_args_kept_whole);
+    RUN_TEST(probe_helm_include_conflicting_definitions);
+    RUN_TEST(probe_docker_go_file_entrypoint);
     RUN_TEST(probe_helm_include_resolves_in_the_chart_family);
     RUN_TEST(probe_k8s_selector_stays_in_its_directory);
     RUN_TEST(probe_k8s_selector_within_kustomize_build);

@@ -68,6 +68,7 @@
 
 typedef enum {
     CBM_SITE_NO_ANSWER = 0, /* main's chain decides, unchanged */
+    CBM_SITE_BLOCKED,       /* bound receiver without an exact accessible graph member */
     CBM_SITE_PROVEN,        /* replaces main's chain at this site */
     CBM_SITE_POSSIBLE,      /* main's chain decides; an own edge may follow at the file's end */
 } cbm_site_verdict_t;

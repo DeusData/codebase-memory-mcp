@@ -1831,15 +1831,18 @@ static const CBMRegisteredFunc *py_walk_method(PyLSPContext *ctx, const char *ty
         hook(type_qn, member_name, after, hit.owner_qn, hit.prefix_complete);
     }
 #endif
+    /* The first direct base precedes every later base in a valid C3
+     * linearization. If it is absent here, a method in a later base
+     * cannot settle the call. A cross-file walk may supply that base.
+     * typing's marker bases can disappear before linearization. */
+    if (!hit.prefix_complete) {
+        const CBMRegisteredType *type = cbm_registry_lookup_type(ctx->registry, type_qn);
+        const char *first = type && type->embedded_types ? type->embedded_types[0] : NULL;
+        if (first && !py_typing_kind(first, false) &&
+            !cbm_registry_lookup_type(ctx->registry, first))
+            return NULL;
+    }
     return hit.func;
-}
-
-/* Whether the class has an order on the walk (false: no C3 order). */
-static bool py_walk_has_order(PyLSPContext *ctx, const char *class_qn) {
-    struct py_members *m = (struct py_members *)ctx->members;
-    const CBMMemberStep *steps = NULL;
-    int count = 0;
-    return m && class_qn && cbm_member_orders_get(&m->orders, class_qn, 0, &steps, &count);
 }
 
 /* Attribute lookup along the class's C3 order: the class itself, then each
@@ -3671,7 +3674,7 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
                         // RadarrCalendarEntity(RadarrEntity, CalendarEntity) reaches
                         // CalendarEntity before Entity, which the first base reaches
                         // through its own ancestry. The base-by-base walk below stays for
-                        // a hierarchy without a C3 order and for an undeclared __init__.
+                        // a hierarchy without a C3 order when no shared walk is available.
                         bool have_mro = false;
                         const CBMRegisteredFunc *sf = py_lookup_super_attribute(
                             ctx, ctx->enclosing_class_qn, attr_name, &have_mro);
@@ -3682,34 +3685,12 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
                                                   is_init ? 0.90f : 0.88f, call_node);
                             return;
                         }
-                        if (ctx->members && !py_walk_has_order(ctx, ctx->enclosing_class_qn)) {
-                            return; /* no C3 order: super() fails closed, no base-by-base guess */
-                        }
+                        /* A completed walk with no declaration is a miss. Never
+                         * fabricate Base.__init__: a later class may provide it
+                         * when the cross-file registry sees the whole diamond. */
+                        if (have_mro)
+                            return;
                         for (int i = 0; enclosing->embedded_types[i]; i++) {
-                            // super().__init__() is a constructor delegation:
-                            // lsp_super_init is the MORE SPECIFIC, more accurate
-                            // strategy than the generic lsp_super. Resolve __init__
-                            // first and emit lsp_super_init — when the base both
-                            // registers __init__ (py_lookup_attribute hits) and the
-                            // generic super() proxy resolution applies, the generic
-                            // lsp_super used to also be emitted at 0.88, outranking
-                            // lsp_super_init (0.85) in the highest-confidence join so
-                            // the specific strategy never landed on the edge. Handle
-                            // __init__ BEFORE the generic lsp_super and rank it at
-                            // least as high (0.90) so the constructor-delegation
-                            // strategy wins. The plain super().method() form below is
-                            // unchanged — it still emits lsp_super.
-                            if (strcmp(attr_name, "__init__") == 0) {
-                                const CBMRegisteredFunc *fi = py_lookup_attribute(
-                                    ctx, enclosing->embedded_types[i], attr_name);
-                                const char *init_qn =
-                                    fi ? fi->qualified_name
-                                       : cbm_arena_sprintf(ctx->arena, "%s.__init__",
-                                                           enclosing->embedded_types[i]);
-                                py_emit_resolved_call(ctx, init_qn, "lsp_super_init", 0.90f,
-                                                      call_node);
-                                return;
-                            }
                             const CBMRegisteredFunc *f =
                                 py_lookup_attribute(ctx, enclosing->embedded_types[i], attr_name);
                             if (f) {

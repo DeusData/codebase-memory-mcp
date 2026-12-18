@@ -252,16 +252,6 @@ static int jt_expect_none_to(jt_index_t *ix, const char *caller, const char *lea
     return 0;
 }
 
-/* At least one CALLS edge for (caller, leaf). */
-static int jt_expect_some_edge(jt_index_t *ix, const char *caller, const char *leaf) {
-    char got[4096];
-    if (jt_targets(ix, caller, leaf, got, sizeof(got)) > 0) {
-        return 1;
-    }
-    printf("\n  %s -> %s: want an edge, have none\n", caller, leaf);
-    return 0;
-}
-
 /* No CALLS edge at all for (caller, leaf). */
 static int jt_expect_no_edge(jt_index_t *ix, const char *caller, const char *leaf) {
     char got[4096];
@@ -302,7 +292,7 @@ static char *jt_edge_set(jt_index_t *ix) {
 
 /* ── Tests ───────────────────────────────────────────────────────── */
 
-static int jt_check_external(jt_index_t *ix, int sequential) {
+static int jt_check_external(jt_index_t *ix) {
     int ok = 1;
     /* JDK and library receivers never bind a project method by name... */
     ok &= jt_expect_none_to(ix, "numbers", "filter", "Filters");
@@ -313,16 +303,13 @@ static int jt_check_external(jt_index_t *ix, int sequential) {
     ok &= jt_expect_no_edge(ix, "numbers", "filter");
     ok &= jt_expect_no_edge(ix, "touch", "select");
     ok &= jt_expect_no_edge(ix, "touch", "size");
-    /* A project receiver keeps its edge. Its type comes from an import, which
-     * only the name guess reads here, as on main; on Windows the parallel
-     * path's guess can pick Filters.getName. */
-    ok &= sequential ? jt_expect(ix, "customerName", "getName", "com.acme.model.Customer.getName")
-                     : jt_expect_some_edge(ix, "customerName", "getName");
+    /* The imported owner must win in both worker modes. */
+    ok &= jt_expect(ix, "customerName", "getName", "com.acme.model.Customer.getName");
     /* A project type spelled with its package and not imported binds by its
      * type, where the name guess picks the caller's own label(). */
     ok &= jt_expect(ix, "qualifiedName", "label", "com.acme.other.Filters.label");
-    /* An unknown type in a project package is not proven external. */
-    ok &= jt_expect_some_edge(ix, "branchCity", "getCity");
+    /* Branch is absent. The only getCity belongs to the unrelated Filters type. */
+    ok &= jt_expect_no_edge(ix, "branchCity", "getCity");
     /* A project type named like a java.lang one, in the caller's package. */
     /* `new` on a project type binds its class node, as for any project type. */
     ok &= jt_expect(ix, "run", "Process", "com.acme.svc.Process");
@@ -389,7 +376,7 @@ static int jt_run_check(int filler, int enum_only) {
         jt_close(&ix);
         return 0;
     }
-    int ok = enum_only ? jt_check_own_package_enum(&ix) : jt_check_external(&ix, filler == 0);
+    int ok = enum_only ? jt_check_own_package_enum(&ix) : jt_check_external(&ix);
     jt_close(&ix);
     return ok;
 }

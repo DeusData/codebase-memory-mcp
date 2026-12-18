@@ -34,6 +34,11 @@ typedef enum {
     /* Kotlin only: declared with the `override` modifier
      * (CBMDefinition.is_override). */
     CBM_FUNC_FLAG_OVERRIDE = 1 << 13,
+    /* TS only: a member declared without a body (an interface or abstract
+     * member). A receiver whose declared type is its owner reaches it; the
+     * owner's name in value position never does (`Status.close()` where
+     * `Status` is also a value names the value's member). */
+    CBM_FUNC_FLAG_SIGNATURE = 1 << 14,
 } CBMFuncFlags;
 
 // Registered function/method with full type signature.

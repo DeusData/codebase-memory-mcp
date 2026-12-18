@@ -248,6 +248,14 @@ bool cbm_pipeline_frozen_manifests_equal(cbm_pipeline_t *p, const cbm_file_hash_
                                          int left_count, const cbm_file_hash_t *right,
                                          int right_count);
 
+struct CBMTypeRegistry;
+/* Per-file import cache with module exports. The engine and distance
+ * scoring retain the unmodified source paths. Pair with import_map_cache_end. */
+void cbm_registry_file_imports_begin(const struct CBMTypeRegistry *exports, const cbm_gbuf_t *gbuf,
+                                     const char *project, CBMLanguage lang,
+                                     const CBMFileResult *result, const char **keys,
+                                     const char **vals, int count);
+
 /* Freeze Swift declaration/extension ownership after all definitions are registered. */
 void cbm_registry_build_swift_owners(cbm_registry_t *registry, const cbm_gbuf_t *graph,
                                      const char *repo_path, char **excluded_dirs,
@@ -426,8 +434,8 @@ typedef struct {
     char *namespace_name; /* heap, raw (un-normalized) clause */
 } cbm_file_namespace_t;
 
-/* Scala top-level index (pass_pkgmap.c); see cbm_pipeline_import_maps_build. */
-typedef struct cbm_scala_index cbm_scala_index_t;
+/* JVM top-level index (pass_pkgmap.c); see cbm_pipeline_import_maps_build. */
+typedef struct cbm_jvm_index cbm_jvm_index_t;
 
 /* The env join's inputs held by the unchanged files of an incremental
  * repair (pass_envjoin.c), read from the store before the K8s pass; ids are
@@ -547,6 +555,8 @@ typedef struct {
      * resolve. */
     CBMArena seq_cross_arena;
     bool seq_cross_arena_live;
+    /* Borrowed from seq_cross_arena through the last import consumer. */
+    const struct CBMTypeRegistry *seq_python_exports;
     /* Sequential lsp_cross only: the per-file module-QN strings the collected
      * defs (and through them the shared cross registries in seq_cross_arena)
      * borrow. The registries outlive the pass so pass_calls can read borrowed
@@ -883,6 +893,10 @@ void cbm_pipeline_set_nsmap(CBMHashTable *map);
 char *cbm_pipeline_resolve_module(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
                                   const char *module_path);
 
+/* Preserve independent URL evidence when a receiver vetoes a method guess. */
+void cbm_pipeline_blocked_call_url(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                   const CBMCall *call, CBMLanguage lang);
+
 /* #1916: HTTP client-instance calls. When `call` is `<recv>.<verb>(url)` with
  * an HTTP verb suffix and a path/URL first argument, and `recv` is bound —
  * in the calling module itself, or via an ES import (named or default) — to a
@@ -1002,8 +1016,8 @@ void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t 
  *      in-graph definition node of the same simple name in a different file
  *      (Rust `use crate::util::helper`, Java `import com.example.Util`, ...).
  *
- * `namespace_map` may be NULL (skips step 2).  `scala_index` is the Scala
- * top-level index from cbm_pipeline_import_maps_build (NULL when no Scala
+ * `namespace_map` may be NULL (skips step 2).  `jvm_index` is the JVM
+ * top-level index from cbm_pipeline_import_maps_build (NULL when no JVM
  * file is among the importers).  `source_file_qn` is the importing file's
  * __file__ QN, used to avoid self-imports in step 3. */
 const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t *ctx,
@@ -1011,7 +1025,7 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
                                                         const char *source_file_qn,
                                                         CBMLanguage language, const CBMImport *imp,
                                                         CBMHashTable *namespace_map,
-                                                        const cbm_scala_index_t *scala_index);
+                                                        const cbm_jvm_index_t *jvm_index);
 
 /* The import-resolution maps of one definitions/registry pass, built after
  * all definition nodes are in the graph buffer:
@@ -1019,12 +1033,11 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
  *   namespace_map: namespace → '\n'-separated File-node QNs of every file
  *     declaring it (e.g. "App.Utils", "com.example"), for C# `using`, Java/
  *     Kotlin `import`, PHP `use`. NULL when no file declares a namespace.
- *   scala_index: "<package>.<Name>" → the node declaring a top-level `Name`
+ *   jvm_index: "<package>.<Name>" → the node declaring a top-level `Name`
  *     in a file whose package clause is `<package>`, plus the package's
- *     wildcard target, so the Scala resolver does every step in O(1). A name
+ *     wildcard target, so the JVM resolver does every step in O(1). A name
  *     declared at top level by two files of a split package is recorded as
- *     ambiguous and never binds. NULL unless a Scala file is among `files`
- *     (only the Scala resolver reads it).
+ *     ambiguous and never binds. Built for Scala, Kotlin and Java importers.
  *
  * `namespaces[i]` is the clause of files[i] or NULL — a caller that spilled
  * results must still supply it (cbm_result_spill_namespace): a file missing
@@ -1036,8 +1049,8 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
  * cbm_pipeline_import_maps_free. */
 void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                     int file_count, const char *const *namespaces,
-                                    CBMHashTable **namespace_map, cbm_scala_index_t **scala_index);
-void cbm_pipeline_import_maps_free(CBMHashTable *namespace_map, cbm_scala_index_t *scala_index);
+                                    CBMHashTable **namespace_map, cbm_jvm_index_t **jvm_index);
+void cbm_pipeline_import_maps_free(CBMHashTable *namespace_map, cbm_jvm_index_t *jvm_index);
 
 /* PHP binding arrays borrow current result and graph strings. Free before
  * releasing/reloading the result; never cache this state across files. */
@@ -2003,8 +2016,24 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      nullable parameter's type is its user type (extract_defs.c). An index
  *      built before holds the edges and texts of the version before for its
  *      unchanged Kotlin files, so it rebuilds once on upgrade.
+ *  29: TypeScript: a member declared without a body (an interface's method
+ *      signature, an abstract method, a method signature of an ambient
+ *      class) is a Method node of its container, marked `generated:
+ *      signature` and typed only: a call through a receiver of the
+ *      container's type binds it, no name strategy and no lookup by name
+ *      answers with it, and the member that implements it OVERRIDEs it
+ *      (extract_defs.c, ts_lsp.c, pass_semantic.c). An incremental run
+ *      seeds its registry from the stored nodes of the files it does not
+ *      re-extract, so an index built before would lack these nodes for
+ *      every unchanged TypeScript file: it rebuilds once on upgrade.
+ *  30: Named imports reject conflicting bindings, ambiguous descendants
+ *      and unrelated members. Lua records the local alias and keeps simple
+ *      selectors qualified. Rebuild once to replace stale import, reference
+ *      and call edges for unchanged files. Includes scoped receiver
+ *      binding, Zig container ownership and exact file imports, and
+ *      deployment reference and chart publisher identity changes.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 28 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 30 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2166,7 +2195,9 @@ void cbm_pipeline_set_lsp_surfaces(cbm_pipeline_t *p, cbm_lsp_surface_row_t *row
 typedef struct {
     const char *candidate_qn;
     bool calls_emitted;
+    bool missing_graph_target;
 } CBMCallEvidence;
+int cbm_pipeline_missing_graph_targets(const cbm_pipeline_t *p, bool recovered);
 void cbm_pipeline_record_unresolved_calls(cbm_pipeline_t *p, const char *rel_path,
                                           const CBMFileResult *result,
                                           const CBMCallEvidence *evidence);

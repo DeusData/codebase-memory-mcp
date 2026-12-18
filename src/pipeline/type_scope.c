@@ -10,6 +10,7 @@
  * bytes of declared type text and of the file's definition names.
  */
 #include "pipeline/type_scope.h"
+#include "pipeline/import_binding.h"
 
 #include "foundation/constants.h"
 #include "graph_buffer/graph_buffer.h" /* the module check of a target */
@@ -141,9 +142,7 @@ uint64_t cbm_type_scope_test_work(void) {
 
 /* ── Per-file state ───────────────────────────────────────────────── */
 
-/* Distinct, never-dereferenced values: "two imports bind this local to
- * different targets", a memoized miss, and the two nesting verdicts. */
-static char g_ambiguous_mark;
+/* Distinct, never-dereferenced memo values. */
 static char g_miss_mark;
 static char g_nest_open_mark;
 static char g_nest_local_mark;
@@ -153,7 +152,6 @@ static char g_overload_mark;
 static char g_overload_differ_mark;
 #define TYPE_SCOPE_BOUND_ONCE ((void *)&g_bound_once_mark)
 #define TYPE_SCOPE_BOUND_MANY ((void *)&g_bound_many_mark)
-#define TYPE_SCOPE_AMBIGUOUS ((void *)&g_ambiguous_mark)
 #define TYPE_SCOPE_MISS ((void *)&g_miss_mark)
 #define TYPE_SCOPE_NEST_OPEN ((void *)&g_nest_open_mark)   /* module or class bodies only */
 #define TYPE_SCOPE_NEST_LOCAL ((void *)&g_nest_local_mark) /* inside a function */
@@ -165,7 +163,7 @@ struct cbm_type_scope_file {
     const cbm_type_scope_lang_t *lang;
     cbm_type_scope_t scope;
     size_t scope_len;      /* the module's symbol scope (a package without __init__) */
-    CBMHashTable *imports; /* local -> import QN, or TYPE_SCOPE_AMBIGUOUS */
+    CBMHashTable *imports; /* named import bindings */
     CBMHashTable *memo;    /* spelling -> QN, or TYPE_SCOPE_MISS */
     CBMHashTable *seen;    /* spelling -> serial of the last def that wrote it */
     /* lexical scopes only */
@@ -466,12 +464,7 @@ cbm_type_scope_file_t *cbm_type_scope_file_begin(const cbm_type_scope_lang_t *la
             }
             continue;
         }
-        void *prev = cbm_ht_get(f->imports, key);
-        if (!prev) {
-            cbm_ht_set(f->imports, key, (void *)val);
-        } else if (prev != TYPE_SCOPE_AMBIGUOUS && strcmp((const char *)prev, val) != 0) {
-            cbm_ht_set(f->imports, key, TYPE_SCOPE_AMBIGUOUS);
-        }
+        cbm_import_bind(f->imports, key, val);
     }
     return f;
 }
@@ -538,16 +531,13 @@ static const char *type_scope_via_import(cbm_type_scope_file_t *f, const char *d
     memcpy(head, dotted, head_len);
     head[head_len] = '\0';
     TYPE_SCOPE_WORK(1);
-    void *v = cbm_ht_get(f->imports, head);
-    if (!v) {
+    cbm_import_binding_t imported = cbm_import_lookup(f->imports, head);
+    *bound = imported.state != CBM_IMPORT_UNBOUND;
+    *ambiguous = imported.state == CBM_IMPORT_CONFLICT;
+    if (!imported.target) {
         return NULL;
     }
-    *bound = true;
-    if (v == TYPE_SCOPE_AMBIGUOUS) {
-        *ambiguous = true;
-        return NULL;
-    }
-    const char *val = (const char *)v;
+    const char *val = imported.target;
     if (dot) {
         /* `pkg.T`: the import binds the module, the rest names inside it. */
         const char *qn = cbm_arena_sprintf(&f->keys, "%s.%s", val, dot + 1);

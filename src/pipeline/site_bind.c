@@ -21,6 +21,7 @@
 #include "foundation/str_util.h"
 #include "graph_buffer/graph_buffer.h"
 #include "pipeline/include_path.h"
+#include "pipeline/import_binding.h"
 #include "pipeline/lsp_surface.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
@@ -2460,6 +2461,18 @@ static cbm_site_answer_t sb_scala_call(cbm_site_file_t *sf, const CBMCall *call,
                      source, target, (int)(call - sf->result->calls.items), true);
 }
 
+static cbm_site_answer_t sb_receiver(cbm_site_file_t *sf, const char *scope, const char *name,
+                                     uint32_t pos, bool call) {
+    const cbm_gbuf_node_t *target = NULL;
+    if (!cbm_registry_receiver_target(sf->graph, sf->lang, scope, name, pos, call, &target))
+        return sb_no_answer();
+    if (!target)
+        return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
+    cbm_site_answer_t answer = sb_proven(sf, target);
+    answer.res.strategy = "receiver_scope";
+    return answer;
+}
+
 cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall *call,
                                               const cbm_gbuf_node_t *source) {
     if (!sf || !call || !source || !sf->result) {
@@ -2481,8 +2494,7 @@ cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall
     if (sf->active && sf->symbol) {
         return sb_scala_call(sf, call, source);
     }
-    /* No other row answers calls (Protobuf has none). */
-    return sb_no_answer();
+    return sb_receiver(sf, call->enclosing_func_qn, call->callee_name, call->site_start_byte, true);
 }
 
 /* The type reference (a QREF event) that the site [start, end) is the last
@@ -2543,7 +2555,8 @@ cbm_site_answer_t cbm_pipeline_site_bind_usage(cbm_site_file_t *sf, const CBMUsa
     }
 #endif
     if (!sf->active || sf->symbol || usage->site_end_byte <= usage->site_start_byte) {
-        return sb_no_answer(); /* Scala usages are not answered (site_bind.h) */
+        return sb_receiver(sf, usage->enclosing_func_qn, usage->ref_name, usage->site_start_byte,
+                           false);
     }
     const CBMScopeEvent *qref =
         sb_qref_ending(sf->result, usage->site_start_byte, usage->site_end_byte);

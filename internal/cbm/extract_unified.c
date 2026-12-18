@@ -1464,6 +1464,9 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
         return cbm_nix_binding_scope_qn(ctx, node, state ? state->enclosing_class_qn : NULL);
     }
     TSNode name_node = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    if (ctx->language == CBM_LANG_ZIG) {
+        name_node = cbm_zig_container_name(node);
+    }
     /* Newer tree-sitter-kotlin: class/object name is a type_identifier child. */
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_KOTLIN) {
         name_node = cbm_find_child_by_kind(node, "type_identifier");

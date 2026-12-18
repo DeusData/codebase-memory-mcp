@@ -26,6 +26,7 @@ static const double PC_SWIFT_AMBIGUOUS_CONF = 0.55;
 #include "pipeline/pipeline.h"
 #include <stdint.h>
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/import_binding.h"
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/laravel_routing.h"
 #include "pipeline/site_bind.h"
@@ -134,6 +135,60 @@ static const cbm_gbuf_node_t *pc_find_by_computed_qn(const cbm_gbuf_t *gbuf, con
     return n;
 }
 
+static bool pc_importable_member(const cbm_gbuf_node_t *def) {
+    if (!cbm_gbuf_node_name_lookup(def) || !def->file_path || !def->label)
+        return false;
+    return def->properties_json && strstr(def->properties_json, "\"js_named_export\":true");
+}
+
+bool cbm_import_alias_rejected(CBMLanguage lang, const char *strategy,
+                               const cbm_gbuf_node_t *target) {
+    return (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX ||
+            lang == CBM_LANG_ARKTS) &&
+           strategy && strcmp(strategy, "lsp_import_alias") == 0 && !pc_importable_member(target);
+}
+
+const char *cbm_import_target(const cbm_gbuf_t *gbuf, const char *project,
+                              const cbm_gbuf_node_t *target, const char *local,
+                              const char *member) {
+    const char *qn = target->qualified_name;
+    if (member && target->label && target->file_path && strcmp(target->label, "Folder") == 0) {
+        char file[CBM_SZ_1K];
+        int len = snprintf(file, sizeof(file), "%s/index.ts", target->file_path);
+        if (len < 0 || (size_t)len >= sizeof(file))
+            return "";
+        const cbm_gbuf_node_t *def = pc_find_by_computed_qn(gbuf, project, file, member);
+        if (!pc_importable_member(def))
+            return "";
+        size_t prefix = strlen(target->file_path);
+        if (strncmp(def->file_path, target->file_path, prefix) != 0 ||
+            strncmp(def->file_path + prefix, "/index.", strlen("/index.")) != 0)
+            return "";
+        const char *ext = def->file_path + prefix + strlen("/index.");
+        if (strcmp(ext, "ts") && strcmp(ext, "tsx") && strcmp(ext, "js") && strcmp(ext, "jsx") &&
+            strcmp(ext, "mjs") && strcmp(ext, "cjs"))
+            return "";
+        return def->qualified_name;
+    }
+    if (!local || !*local || !target->file_path || !target->label || !qn ||
+        (strcmp(target->label, "File") != 0 && strcmp(target->label, "Module") != 0)) {
+        return qn;
+    }
+    /* File QNs include the extension. Module QNs retain index and __init__,
+     * while definitions in those modules use their directory as owner. */
+    const char *leaf = strrchr(qn, '.');
+    if (!member && strcmp(target->label, "Module") == 0 &&
+        (!leaf || (strcmp(leaf, ".index") != 0 && strcmp(leaf, ".__init__") != 0))) {
+        return qn;
+    }
+    const cbm_gbuf_node_t *def =
+        pc_find_by_computed_qn(gbuf, project, target->file_path, member ? member : local);
+    if (!cbm_gbuf_node_name_lookup(def) || !def->file_path ||
+        strcmp(def->file_path, target->file_path) != 0)
+        return member ? "" : qn;
+    return member && !pc_importable_member(def) ? "" : def->qualified_name;
+}
+
 static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLanguage language,
                             const CBMFileResult *result, const char ***out_keys,
                             const char ***out_vals, int *out_count) {
@@ -163,7 +218,9 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLa
                 continue;
             }
             keys[count] = strdup(imp->local_name);
-            vals[count] = target->qualified_name; /* borrowed from gbuf */
+            vals[count] = imp->member ? target->qualified_name
+                                      : cbm_import_target(ctx->gbuf, ctx->project_name, target,
+                                                          imp->local_name, NULL);
             count++;
         }
         free(file_qn);
@@ -217,7 +274,7 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLa
         char *key = cbm_strndup(name, name_len);
         if (key) {
             keys[count] = key;
-            vals[count] = target->qualified_name;
+            vals[count] = cbm_import_target(ctx->gbuf, ctx->project_name, target, key, NULL);
             count++;
         }
     }
@@ -1066,9 +1123,12 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                                                       lsp->callee_qn, allow_tail)
                                 : cbm_pipeline_lsp_target_node(ctx->gbuf, ctx->project_name,
                                                                lsp->callee_qn, allow_tail);
+    evidence->missing_graph_target = target_node == NULL;
     if (!target_node || source_node->id == target_node->id) {
         return false;
     }
+    if (cbm_import_alias_rejected(lang, lsp->strategy, target_node))
+        return true;
     /* LSP textual fallbacks can also name data, as with static imports. The
      * call is handled: no edge, and no registry fallback after it. */
     if (cbm_java_suppress_call_to_data_member(cbm_call_never_names_data(lang),
@@ -1106,7 +1166,7 @@ static cbm_resolution_t calls_registry_resolution(
     cbm_resolution_t res = {0};
     if (!rust_external && !php_vendor_call && !java_external) {
         /* MUST match pass_parallel.c. */
-        if (scoped->verdict == CBM_SITE_PROVEN) {
+        if (scoped->verdict == CBM_SITE_PROVEN || scoped->verdict == CBM_SITE_BLOCKED) {
             return scoped->res;
         }
         /* Python LEGB fallback first (MUST match pass_parallel.c). */
@@ -1348,6 +1408,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                           evidence)) {
             return SKIP_ONE;
         }
+        if (scoped.verdict == CBM_SITE_BLOCKED)
+            cbm_pipeline_blocked_call_url(ctx->gbuf, source_node, call, lang);
         return calls_emit_import_service(ctx, call, source_node, rel, lang, imports, ext_imports,
                                          evidence);
     }
@@ -1693,6 +1755,9 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         char *module_qn = cbm_pipeline_fqn_module_dir(ctx->project_name, rel,
                                                       pc_module_is_dir(files[i].language));
 
+        cbm_registry_file_imports_begin(ctx->seq_python_exports, ctx->gbuf, ctx->project_name,
+                                        files[i].language, result, imp_keys, imp_vals, imp_count);
+
         /* Framework mount of this file's routes (Laravel 11+ withRouting, #1146). */
         char route_mount[CBM_SZ_128];
         cbm_laravel_file_route_mount(ctx->repo_path, rel, files[i].language, result, route_mount,
@@ -1749,6 +1814,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         cbm_free(CBM_MEM_CLASS_RESOLVE, evidence);
         free(module_qn);
         cbm_pipeline_php_vendor_names_free(&php_vendor);
+        cbm_registry_import_map_cache_end();
         free_import_map(imp_keys, imp_vals, imp_count);
         if (result_owned) {
             cbm_free_result(result);

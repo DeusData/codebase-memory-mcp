@@ -7,6 +7,7 @@
 #include "test_framework.h"
 #include "test_helpers.h"
 #include "pipeline/pipeline.h"
+#include "pipeline/import_binding.h"
 #include "pipeline/pipeline_internal.h" /* cbm_python_import_binding_contradicts (#2127) */
 #include "cbm.h"     /* cbm_extract_test_mark_typed_only */
 #include "sqlite3.h" /* the indexed graph, read back */
@@ -578,15 +579,14 @@ TEST(resolve_qualified_receiver_awareness) {
         ASSERT_TRUE(cbm_suppress_weak_member_match(true, true, res.strategy));
     }
 
-    /* Test Case B: Unrelated receiver that is an imported receiver -> name-only
-     * guess, dropped by the member guard */
-    /* other_service.get called, other_service is an imported alias/key mapping to OtherService */
+    /* The imported OtherService has no get. Service.get is unrelated. */
     {
         const char *keys[] = {"other_service"};
         const char *vals[] = {"proj.pkg.OtherService"};
         cbm_resolution_t res =
             cbm_registry_resolve(r, "other_service.get", "proj.app", keys, vals, 1);
-        ASSERT_TRUE(cbm_suppress_weak_member_match(true, true, res.strategy));
+        ASSERT_NULL(res.qualified_name);
+        ASSERT_NULL(res.strategy);
     }
 
     /* Test Case B2: Related receiver that is an imported receiver -> should resolve */
@@ -1090,9 +1090,13 @@ TEST(resolve_past_cap_rust_sibling_namespace_and_import_resolve_issue2924) {
                             "proj.loom.shim.AtomicUsize.new"));
     const char *keys[] = {"shim"};
     const char *vals[] = {"proj.elsewhere.unrelated"};
-    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "shim::AtomicUsize::new", "proj.sync.x",
-                                                      keys, vals, 1, CBM_LANG_RUST),
-                            "proj.loom.shim.AtomicUsize.new"));
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "shim::AtomicUsize::new", "proj.sync.x",
+                                                     keys, vals, 1, CBM_LANG_RUST)));
+    vals[0] = "proj.loom.shim";
+    cbm_resolution_t bound = cbm_registry_resolve_lang(r, "shim::AtomicUsize::new", "proj.sync.x",
+                                                       keys, vals, 1, CBM_LANG_RUST);
+    ASSERT_STR_EQ(bound.qualified_name, "proj.loom.shim.AtomicUsize.new");
+    ASSERT_STR_EQ(bound.strategy, "import_map");
     cbm_registry_free(r);
     PASS();
 }
@@ -1175,6 +1179,105 @@ TEST(resolve_past_cap_base_name_leaves_members_out_issue2924) {
 }
 
 /* ── Import map suffix resolution ─────────────────────────────── */
+
+/* A qualified import can identify a target or rule out a guess. Both paths
+ * must agree even when the file's cached map sees the bindings in reverse. */
+static bool import_answer_matches(cbm_resolution_t res, const char *want) {
+    return want ? res.qualified_name && strcmp(res.qualified_name, want) == 0 : unresolved(res);
+}
+
+static bool check_import_answers(cbm_registry_t *r, const char **keys, const char **vals, int n,
+                                 const char *callee, const char *want) {
+    bool ok = true;
+    for (int cached = 0; cached < 2; cached++) {
+        if (cached) {
+            cbm_registry_import_map_cache_begin(keys, vals, n);
+            cbm_registry_resolve_cache_begin(8);
+        }
+        cbm_resolution_t call =
+            cbm_registry_resolve_call_lang(r, callee, "proj.app", keys, vals, n, CBM_LANG_ZIG);
+        cbm_resolution_t ref =
+            cbm_registry_resolve_ref(r, callee, "proj.app", keys, vals, n, CBM_LANG_ZIG, false);
+        cbm_resolution_t generic = cbm_registry_resolve(r, callee, "proj.app", keys, vals, n);
+        cbm_registry_resolve_cache_end();
+        cbm_registry_import_map_cache_end();
+        ok = import_answer_matches(call, want) && import_answer_matches(ref, want) &&
+             import_answer_matches(generic, want) && ok;
+    }
+    return ok;
+}
+
+TEST(resolve_import_conflicting_bindings_abstain) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "read", "proj.a.read", "Function", false);
+    cbm_registry_add(r, "read", "proj.b.read", "Function", false);
+    const char *keys[] = {"io", "io", "io"};
+    const char *same[] = {"proj.a", "proj.a", "proj.a"};
+    const char *aba[] = {"proj.a", "proj.b", "proj.a"};
+    const char *ba[] = {"proj.b", "proj.a"};
+    bool identical = check_import_answers(r, keys, same, 3, "io.read", "proj.a.read");
+    bool conflict = check_import_answers(r, keys, aba, 3, "io.read", NULL);
+    bool reverse = check_import_answers(r, keys, ba, 2, "io::read", NULL);
+    cbm_registry_add(r, "io", "proj.app.io", "Function", false);
+    bool bare = check_import_answers(r, keys, ba, 2, "io", NULL);
+    cbm_registry_free(r);
+    ASSERT_TRUE(identical);
+    ASSERT_TRUE(conflict);
+    ASSERT_TRUE(reverse);
+    ASSERT_TRUE(bare);
+    PASS();
+}
+
+TEST(resolve_import_ambiguous_suffix_abstains) {
+    const char *keys[] = {"io"};
+    const char *vals[] = {"proj.lib"};
+    const char *defs[] = {"proj.lib.a.read", "proj.lib.b.read"};
+    for (int first = 0; first < 2; first++) {
+        cbm_registry_t *r = cbm_registry_new();
+        cbm_registry_add(r, "read", "proj.library.read", "Function", false);
+        cbm_registry_add(r, "read", defs[first], "Function", false);
+        bool single = check_import_answers(r, keys, vals, 1, "io.read", defs[first]);
+        cbm_registry_add(r, "read", defs[1 - first], "Function", false);
+        cbm_registry_add(r, "read", "proj.app.read", "Function", false);
+        bool ambiguous = check_import_answers(r, keys, vals, 1, "io.read", NULL);
+        cbm_registry_add(r, "read", "proj.lib.read", "Function", false);
+        bool exact = check_import_answers(r, keys, vals, 1, "io.read", "proj.lib.read");
+        cbm_registry_free(r);
+        ASSERT_TRUE(single);
+        ASSERT_TRUE(ambiguous);
+        ASSERT_TRUE(exact);
+    }
+    PASS();
+}
+
+TEST(resolve_import_missing_member_rejects_namesake) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "read", "proj.other.read", "Function", false);
+    const char *keys[] = {"io"};
+    const char *vals[] = {"proj.lib"};
+    bool missing = check_import_answers(r, keys, vals, 1, "io.read", NULL);
+    cbm_registry_free(r);
+    ASSERT_TRUE(missing);
+    PASS();
+}
+
+TEST(resolve_import_long_path_preserves_identity) {
+    char module[510];
+    memset(module, 'm', sizeof(module) - 1);
+    module[sizeof(module) - 1] = '\0';
+    char exact[530], truncated[530];
+    snprintf(exact, sizeof(exact), "%s.read", module);
+    snprintf(truncated, sizeof(truncated), "%s.r", module);
+    const char *keys[] = {"io"};
+    const char *vals[] = {module};
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "r", truncated, "Function", false);
+    cbm_registry_add(r, "read", exact, "Function", false);
+    bool ok = check_import_answers(r, keys, vals, 1, "io.read", exact);
+    cbm_registry_free(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
 
 TEST(resolve_import_map_suffix) {
     cbm_registry_t *r = cbm_registry_new();
@@ -3299,12 +3402,10 @@ TEST(resolve_java_ts_dollar_class_next_to_class_is_unchanged) {
 
         const char *keys[] = {"Foo"};
         const char *vals[] = {"proj.a.Foo"};
-        /* Without companion rules the import path gives up and the bare-name
-         * scorer picks the import-nearest candidate at suffix_match confidence;
-         * that verdict must stay exactly as it is. */
+        /* Foo$ is a sibling, so a member missing on imported Foo stays missing. */
         cbm_resolution_t res = cbm_registry_resolve(r, "Foo.m", "proj.app.Main", keys, vals, 1);
-        ASSERT_STR_EQ(res.strategy, "suffix_match");
-        ASSERT_STR_EQ(res.qualified_name, "proj.a.Foo$.m");
+        ASSERT_NULL(res.strategy);
+        ASSERT_NULL(res.qualified_name);
 
         res = cbm_registry_resolve(r, "Foo.m", "proj.a", NULL, NULL, 0);
         ASSERT_NULL(res.strategy);
@@ -4375,6 +4476,710 @@ static void tmb_rm_db(const char *db) {
 
 static const char *const TMB_MARK[] = {"tmb_helper", NULL};
 
+TEST(resolve_import_named_alias) {
+    char dir[256], db[320], pkg[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    snprintf(pkg, sizeof(pkg), "%s/pkg", dir);
+    ASSERT_EQ(cbm_mkdir(pkg), 0);
+    tmb_write(dir, "pkg/index.ts",
+              "export function actual() { return 1; }\n"
+              "export function local() { return 2; }\n"
+              "const secret = 7;\nconst listed = 4;\nexport { listed };\nexport const limit = "
+              "8;\nexport const renamed = 3;\n");
+    tmb_write(dir, "consumer.ts",
+              "import { actual as local, limit as renamed, secret as hidden, listed as shown } "
+              "from './pkg';\n"
+              "export function invoke() { return local(); }\n"
+              "export function capture() { return renamed + hidden + shown; }\n");
+    bool ok = true;
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+                      "JOIN nodes t ON t.id=e.target_id WHERE "
+                      "((s.name='invoke' AND t.name=?1 AND e.type='CALLS') OR "
+                      "(s.name='capture' AND t.name=?2 AND e.type='USAGE'))";
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int good = tmb_int(db, sql, "actual", "limit");
+        int bad = tmb_int(db, sql, "local", "renamed");
+        int hidden = tmb_int(db, sql, "absent", "secret");
+        int listed = tmb_int(db, sql, "absent", "listed");
+        if (rc || (parallel && workers <= 1) || good != 2 || bad || hidden || listed != 1) {
+            printf("\n  private %d listed %d\n", hidden, listed);
+            printf("\n  Named alias workers %d, correct %d, decoy %d\n", workers, good, bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* General JS visibility does not prove a named export. The engine can
+ * resolve function aliases and the registry can resolve constructor aliases. */
+TEST(resolve_import_private_alias) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "lib.ts",
+              "function hidden() {}\nfunction listed() {}\nexport { listed };\n"
+              "class Secret {}\nexport default class OnlyDefault {}\n"
+              "export class Visible {}\n");
+    tmb_write(dir, "consumer.ts",
+              "import { hidden as h, listed as l, Secret as S, OnlyDefault as D, "
+              "Visible as V } from './lib';\n"
+              "export function demo() { h(); l(); new S(); new D(); new V(); }\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int good = tmb_calls(db, "demo", "listed") + tmb_calls(db, "demo", "Visible");
+        int bad = tmb_calls(db, "demo", "hidden") + tmb_calls(db, "demo", "Secret") +
+                  tmb_calls(db, "demo", "OnlyDefault");
+        if (rc || (parallel && workers <= 1) || good != 2 || bad) {
+            printf("\n  Export workers %d, correct %d, private/default %d\n", workers, good, bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* An optional dependency guards a module import. Only the successful
+ * branch binds the name. A fallback or parameter makes it unsafe file-wide. */
+TEST(resolve_import_guarded_module) {
+    char dir[256], db[320], pkg[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    snprintf(pkg, sizeof(pkg), "%s/pkg", dir);
+    ASSERT_EQ(cbm_mkdir(pkg), 0);
+    tmb_write(dir, "pkg/__init__.py", "\n");
+    tmb_write(dir, "pkg/images.py", "def measure():\n    return 1\n");
+    tmb_write(dir, "pkg/other.py", "def measure():\n    return 2\n");
+    tmb_write(dir, "consumer.py",
+              "try:\n    import optional\nexcept ImportError:\n    optional = None\n"
+              "else:\n    from pkg import images as reader\n"
+              "def check():\n    return reader.measure()\n");
+    tmb_write(
+        dir, "fallback.py",
+        "try:\n    import optional\nexcept ImportError:\n    from pkg import other as reader\n"
+        "else:\n    from pkg import images as reader\n"
+        "def fallback():\n    return reader.measure()\n");
+    tmb_write(dir, "shadow.py",
+              "try:\n    import optional\nexcept ImportError:\n    pass\n"
+              "else:\n    from pkg import images as reader\n"
+              "def shadow(reader):\n    return reader.measure()\n");
+    bool ok = true;
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+                      "JOIN nodes t ON t.id=e.target_id WHERE s.file_path=?1 AND "
+                      "t.file_path='pkg/images.py' AND e.type=?2";
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int imports = tmb_int(db, sql, "consumer.py", "IMPORTS");
+        int calls = tmb_int(db, sql, "consumer.py", "CALLS");
+        int fallback = tmb_int(db, sql, "fallback.py", "IMPORTS");
+        int shadow = tmb_int(db, sql, "shadow.py", "IMPORTS");
+        int wrong =
+            tmb_int(db, sql, "fallback.py", "CALLS") + tmb_int(db, sql, "shadow.py", "CALLS");
+        if (rc || wrong || (parallel && workers <= 1) || imports != 1 || calls != 1 || fallback ||
+            shadow) {
+            printf(
+                "\n  Guarded workers %d, imports %d, calls %d, fallback %d, shadow %d wrong %d\n",
+                workers, imports, calls, fallback, shadow, wrong);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(resolve_import_package_method_decoy) {
+    char dir[256], db[320], pkg[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    snprintf(pkg, sizeof(pkg), "%s/pkg", dir);
+    ASSERT_EQ(cbm_mkdir(pkg), 0);
+    tmb_write(dir, "pkg/__init__.py", "from pkg.impl import status\n");
+    tmb_write(dir, "pkg/impl.py", "def status():\n    return 1\n");
+    tmb_write(dir, "pkg/decoy.py",
+              "class Other:\n    def status(self): pass\n"
+              "    def reset_all(self): pass\n"
+              "class reset_all: pass\n");
+    tmb_write(dir, "consumer.py",
+              "import pkg\ndef use_pkg():\n    pkg.reset_all()\n    return pkg.status()\n");
+    bool ok = true;
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+                      "JOIN nodes t ON t.id=e.target_id WHERE t.file_path=?1 AND "
+                      "s.name='use_pkg' AND e.type='CALLS'";
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int good = tmb_int(db, sql, "pkg/impl.py", NULL);
+        int bad = tmb_int(db, sql, "pkg/decoy.py", NULL);
+        if (rc || (parallel && workers <= 1) || good != 1 || bad) {
+            printf("\n  Module workers %d, correct %d, decoy %d\n", workers, good, bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(resolve_import_package_exports) {
+    char dir[256], db[320], pkg[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    snprintf(pkg, sizeof(pkg), "%s/pkg", dir);
+    ASSERT_EQ(cbm_mkdir(pkg), 0);
+    tmb_write(dir, "pkg/__init__.py", "from pkg.impl import Base, run_job\n");
+    const char *defs =
+        "class Base:\n    def __init__(self): pass\n\ndef run_job():\n    return 1\n";
+    tmb_write(dir, "pkg/impl.py", defs);
+    tmb_write(dir, "pkg/decoy.py", defs);
+    tmb_write(dir, "consumer.py",
+              "from pkg import Base, run_job\nclass Derived(Base):\n    pass\n\n"
+              "def submit():\n    Base()\n    return run_job()\n");
+    bool ok = true;
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+                      "JOIN nodes t ON t.id=e.target_id WHERE t.file_path=?1 AND "
+                      "((s.name='Derived' AND e.type='INHERITS' AND t.name='Base') OR "
+                      "(s.name='submit' AND e.type='CALLS' AND t.name='run_job'))";
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int good = tmb_int(db, sql, "pkg/impl.py", NULL);
+        int init = tmb_int(
+            db,
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+            "JOIN nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND "
+            "s.name='submit' AND t.file_path=?1 AND t.qualified_name LIKE '%.Base.__init__'",
+            "pkg/impl.py", NULL);
+        int bad = tmb_int(db, sql, "pkg/decoy.py", NULL);
+        if (rc || (parallel && workers <= 1) || good != 2 || bad || init != 1) {
+            printf("\n  Package exports workers %d, correct %d, decoy %d, init %d\n", workers, good,
+                   bad, init);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* Both modules are imported. Only the qualifier selects one of them.
+ * Lua exercises the generic registry without a dedicated typed engine. */
+TEST(resolve_import_lua_full_routes) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "tools.lua", "local T = {}\nfunction T.good() return 1 end\nreturn T\n");
+    tmb_write(dir, "other.lua", "local O = {}\nfunction O.bad() return 2 end\nreturn O\n");
+    tmb_write(dir, "lazy.lua", "return {}\n");
+    tmb_write(dir, "noise.lua", "return {}\n");
+    tmb_write(dir, "consumer.lua",
+              "-- require('noise')\nlocal example = \"require('noise')\"\n"
+              "function lazy_load() local hidden = require('lazy') return hidden end\n"
+              "local kit = require('tools')\nlocal other = require('other')\n"
+              "function use_tools() return kit.good() + kit.bad() end\n"
+              "function use_other() return other.bad() end\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int imports = tmb_int(db, "SELECT count(*) FROM edges WHERE type = ?1", "IMPORTS", NULL);
+        int lazy = tmb_int(db,
+                           "SELECT count(*) FROM edges e JOIN nodes t ON e.target_id=t.id "
+                           "WHERE e.type='IMPORTS' AND t.file_path=?1 AND "
+                           "coalesce(json_extract(e.properties,'$.local_name'),'')=''",
+                           "lazy.lua", NULL);
+        int alias = tmb_int(db,
+                            "SELECT count(*) FROM edges WHERE type = 'IMPORTS' AND "
+                            "json_extract(properties,'$.local_name') = ?1",
+                            "kit", NULL);
+        int good = tmb_calls(db, "use_tools", "T.good");
+        int bad = tmb_calls(db, "use_tools", "O.bad");
+        int other = tmb_calls(db, "use_other", "O.bad");
+        const char *usage = "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+                            "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'USAGE' AND "
+                            "s.name = ?1 AND t.name = ?2";
+        int good_ref = tmb_int(db, usage, "use_tools", "T.good");
+        int bad_ref = tmb_int(db, usage, "use_tools", "O.bad");
+        int other_ref = tmb_int(db, usage, "use_other", "O.bad");
+        if (rc || (parallel && workers <= 1) || imports != 3 || lazy != 1 || alias != 1 ||
+            good != 1 || bad || other != 1 || good_ref != 1 || bad_ref || other_ref != 1) {
+            printf("\n  Lua imports %d, alias %d, workers %d, calls %d/%d/%d, usages %d/%d/%d\n",
+                   imports, alias, workers, good, bad, other, good_ref, bad_ref, other_ref);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_hint) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "actual.lua",
+              "local Actual = {}\nfunction Actual.send() return 1 end\nreturn Actual\n");
+    tmb_write(dir, "unrelated.lua",
+              "local Client = {}\nfunction Client.send() return 2 end\nreturn Client\n");
+    tmb_write(dir, "app.lua",
+              "local api = require('actual')\nfunction execute() local client = api; return "
+              "client.send() end\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int good = tmb_calls(db, "execute", "Actual.send");
+        int bad = tmb_calls(db, "execute", "Client.send");
+        if (rc || (parallel && workers <= 1) || good != 1 || bad) {
+            printf("\n hint workers %d actual %d decoy %d\n", workers, good, bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_constructed_field) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "service.py",
+              "class Sender:\n    def deliver(self): return 1\n"
+              "class Other:\n    def deliver(self): return 2\n"
+              "def factory(): return Other()\n"
+              "class Service:\n    transport = Sender()\n    dynamic = factory()\n");
+    tmb_write(dir, "entry.py",
+              "from service import Service\n"
+              "def ship(): return Service.transport.deliver()\n"
+              "def unknown(): return Service.dynamic.deliver()\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 AND t.qualified_name LIKE ?2";
+        int good = tmb_int(db, sql, "ship", "%.Sender.deliver");
+        int bad =
+            tmb_int(db, sql, "ship", "%.Other.deliver") + tmb_int(db, sql, "unknown", "%.deliver");
+        if (rc || (parallel && workers <= 1) || good != 1 || bad) {
+            printf("\n class field workers %d picked %d decoy %d\n", workers, good, bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_matrix) {
+    const char *keys[] = {"item", "item"};
+    const char *vals[] = {"proj.lib.Widget", "proj.other.Widget"};
+    int failed = 0;
+    for (int i = 0; i < CBM_LANG_COUNT; i++) {
+        CBMLanguage lang = (CBMLanguage)i;
+        cbm_registry_t *r = cbm_registry_new();
+        cbm_registry_add_lang(r, "Widget", vals[0], "Class", lang, false);
+        cbm_registry_add_lang(r, "start", "proj.lib.Widget.start", "Method", lang, false);
+        cbm_registry_add_lang(r, "start", "proj.other.Widget.start", "Method", lang, false);
+        cbm_registry_add_lang(r, "missing", "proj.other.Widget.missing", "Method", lang, false);
+        cbm_resolution_t call = cbm_registry_resolve_call_scoped(
+            r, "item.start", "proj.app", keys, vals, 1, lang, "proj.app.run", false);
+        cbm_resolution_t ref =
+            cbm_registry_resolve_ref(r, "item.start", "proj.app", keys, vals, 1, lang, false);
+        cbm_resolution_t absent = cbm_registry_resolve_call_scoped(
+            r, "item.missing", "proj.app", keys, vals, 1, lang, "proj.app.run", false);
+        cbm_resolution_t conflict =
+            cbm_registry_resolve_ref(r, "item.start", "proj.app", keys, vals, 2, lang, false);
+        if (!call.qualified_name || strcmp(call.qualified_name, "proj.lib.Widget.start") ||
+            !ref.qualified_name || strcmp(ref.qualified_name, "proj.lib.Widget.start") ||
+            (absent.qualified_name && *absent.qualified_name) ||
+            (conflict.qualified_name && *conflict.qualified_name)) {
+            if (++failed <= 5)
+                printf("\n binding failed for language %d\n", i);
+        }
+        cbm_registry_free(r);
+    }
+    ASSERT_EQ(failed, 0);
+    PASS();
+}
+
+TEST(crossfile_deploy) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "vars.tf", "variable \"dup\" {}\nvariable \"safe\" {}\n");
+    tmb_write(dir, "more.tf", "variable \"dup\" {}\n");
+    tmb_write(dir, "use.tf",
+              "output \"bad\" {\n value = var.dup\n}\noutput \"good\" {\n value = var.safe\n}\n");
+    tmb_write(dir, "charts.tf",
+              "resource \"helm_release\" \"a\" {\n chart = \"cache\"\n repository = "
+              "\"https://one.example/charts\"\n}\n"
+              "resource \"helm_release\" \"b\" {\n chart = \"cache\"\n repository = "
+              "\"https://two.example/charts\"\n}\n");
+    const char *dup = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: dup\n";
+    tmb_write(dir, "one.yaml", dup);
+    tmb_write(dir, "two.yaml", dup);
+    tmb_write(dir, "only.yaml", "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: safe\n");
+    tmb_write(dir, "app.yaml",
+              "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: app\nspec:\n"
+              "  template:\n    spec:\n      containers:\n        - name: app\n          image: "
+              "acme/web\n"
+              "          envFrom:\n            - configMapRef:\n                name: dup\n"
+              "            - configMapRef:\n                name: safe\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *uses =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type='USAGE' AND s.name=?1 AND t.name=?2";
+        int bad = tmb_int(db, uses, "output.bad", "variable.dup");
+        int good = tmb_int(db, uses, "output.good", "variable.safe");
+        const char *refs =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE s.file_path=?1 AND t.label='Resource' AND t.name=?2";
+        int amb = tmb_int(db, refs, "app.yaml", "ConfigMap/dup");
+        int unique = tmb_int(db, refs, "app.yaml", "ConfigMap/safe");
+        int charts = tmb_int(db,
+                             "SELECT count(DISTINCT e.target_id) FROM edges e JOIN nodes s ON "
+                             "s.id=e.source_id WHERE e.type='DEPLOYS' AND s.file_path=?1",
+                             "charts.tf", NULL);
+        if (rc || (parallel && workers <= 1) || bad || good != 1 || amb || unique != 1 ||
+            charts != 2) {
+            printf("\n deployment workers %d tf %d/%d k8s %d/%d charts %d\n", workers, good, bad,
+                   unique, amb, charts);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_zig) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "tools.zig", "pub fn good() void {}\nfn hidden() void {}\n");
+    tmb_write(dir, "other.zig", "pub fn good() void {}\npub fn bad() void {}\n");
+    tmb_write(dir, "use.zig",
+              "const kit = @import(\"tools.zig\");\npub fn use_tools() void { kit.good(); "
+              "kit.bad(); kit.hidden(); _ = kit.good; _ = kit.bad; _ = kit.hidden; }\n"
+              "const absent = @import(\"missing.zig\");\n"
+              "pub fn missing() void { absent.bad(); _ = absent.bad; }\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *edges =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE s.file_path='use.zig' AND e.type=?1 AND t.file_path=?2";
+        int imp = tmb_int(db, edges, "IMPORTS", "tools.zig");
+        int calls = tmb_int(db, edges, "CALLS", "tools.zig");
+        int refs = tmb_int(db, edges, "USAGE", "tools.zig");
+        int wrong =
+            tmb_int(db, edges, "CALLS", "other.zig") + tmb_int(db, edges, "USAGE", "other.zig");
+        if (rc || (parallel && workers <= 1) || imp != 1 || calls != 1 || refs != 1 || wrong) {
+            printf("\n zig workers %d imports %d calls %d usage %d wrong %d\n", workers, imp, calls,
+                   refs, wrong);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_import_conflict) {
+    cbm_gbuf_t *graph = cbm_gbuf_new("proj", "/tmp");
+    ASSERT_NOT_NULL(graph);
+    cbm_pipeline_ctx_t ctx = {.project_name = "proj", .gbuf = graph};
+    CBMImport imp = {.local_name = "Thing", .module_path = "lib.Thing"};
+    CBMHashTable *saved = cbm_pipeline_get_pkgmap();
+    cbm_pipeline_set_pkgmap(NULL);
+    int64_t foreign =
+        cbm_gbuf_upsert_node(graph, "Class", "Thing", "proj.a.Thing", "a.py", 1, 2, "{}");
+    const cbm_gbuf_node_t *wrong = cbm_pipeline_resolve_import_node(
+        &ctx, "Use.java", "proj.Use.__file__", CBM_LANG_JAVA, &imp, NULL, NULL);
+    bool rejected = wrong == NULL;
+    int64_t first =
+        cbm_gbuf_upsert_node(graph, "Class", "Thing", "proj.b.Thing", "b.java", 1, 2, "{}");
+    bool unrelated = !cbm_pipeline_resolve_import_node(&ctx, "Use.java", "proj.Use.__file__",
+                                                       CBM_LANG_JAVA, &imp, NULL, NULL);
+    int64_t second =
+        cbm_gbuf_upsert_node(graph, "Class", "Thing", "proj.c.Thing", "c.java", 1, 2, "{}");
+    const cbm_gbuf_node_t *ambiguous = cbm_pipeline_resolve_import_node(
+        &ctx, "Use.java", "proj.Use.__file__", CBM_LANG_JAVA, &imp, NULL, NULL);
+    bool abstained = ambiguous == NULL;
+    cbm_pipeline_set_pkgmap(saved);
+    cbm_gbuf_free(graph);
+    ASSERT_TRUE(foreign > 0 && first > 0 && second > 0);
+    ASSERT_TRUE(rejected);
+    ASSERT_TRUE(unrelated);
+    ASSERT_TRUE(abstained);
+    PASS();
+}
+
+/* Exercise the shared receiver contract independently of which grammars
+ * currently publish exact parameter facts. */
+TEST(crossfile_ambiguous_receiver) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "send", "proj.a.Client.send", "Method", CBM_LANG_CPP, false);
+    cbm_registry_add_lang(r, "send", "proj.b.Service.send", "Method", CBM_LANG_CPP, false);
+    const char *keys[] = {"a", "b"}, *vals[] = {"proj.a", "proj.b"};
+    cbm_resolution_t res = cbm_registry_resolve_call_scoped(
+        r, "client.send", "proj.use", keys, vals, 2, CBM_LANG_CPP, "proj.use.run", false);
+    bool guessed = res.qualified_name && *res.qualified_name;
+    cbm_registry_free(r);
+    ASSERT_FALSE(guessed);
+    PASS();
+}
+
+TEST(crossfile_receiver_limits) {
+    const char *src =
+        "import { Client } from './lib';\n"
+        "function changed(item: Client) {item = other; item.send();}\n"
+        "function generic<Client>(item: Client) {item.send();}\n"
+        "function inner(item: Client) {item.send(() => {const item = other; item.send();});}\n";
+    CBMFileResult *f = cbm_extract_file(src, (int)strlen(src), CBM_LANG_TYPESCRIPT, "proj",
+                                        "app.ts", 0, NULL, NULL);
+    ASSERT_NOT_NULL(f);
+    int matched = 0, unsafe = 0;
+    for (int i = 0; i < f->type_assigns.count; i++) {
+        const CBMTypeAssign *x = &f->type_assigns.items[i];
+        if (!x->declared_receiver)
+            continue;
+        const char *outer = strstr(strstr(src, "function inner"), "item.send");
+        if (x->enclosing_func_qn && strstr(x->enclosing_func_qn, ".inner") &&
+            x->scope_end_byte == (uint32_t)(outer - src + strlen("item.send")))
+            matched++;
+        else
+            unsafe++;
+    }
+    cbm_free_result(f);
+    ASSERT_EQ(unsafe, 0);
+    ASSERT_EQ(matched, 1);
+    PASS();
+}
+
+TEST(crossfile_blocked_service) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "client.ts",
+              "export function read(dev: unknown) { return dev.load('/api/data'); }\n"
+              "export function local(router: unknown) { return router.push('/api/list'); }\n");
+    bool ok = true;
+    for (int i = 0; i < 2; i++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, i);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, i ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type=?1 AND s.name=?2 AND s.file_path='client.ts'";
+        int urls = tmb_int(db, sql, "HTTP_CALLS", "read");
+        int bad = tmb_int(db, sql, "CALLS", "read") + tmb_int(db, sql, "HTTP_CALLS", "local");
+        if (rc || (i && workers <= 1) || urls != 1 || bad) {
+            printf("\n blocked service workers %d urls %d wrong %d\n", workers, urls, bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_parameter_sources) {
+    static const struct {
+        CBMLanguage lang;
+        const char *path;
+        const char *code;
+    } cases[] = {
+        {CBM_LANG_JAVA, "App.java",
+         "import lib.Client;\nclass App { void run(Client item){item.send();} }"},
+        {CBM_LANG_CSHARP, "App.cs",
+         "using Client = Lib.Client;\nclass App { void Run(Client item){item.Send();} }"},
+        {CBM_LANG_TYPESCRIPT, "app.ts",
+         "import { Client } from './lib';\nfunction run(item: Client) {item.send();}"},
+        {CBM_LANG_TSX, "app.tsx",
+         "import { Client } from './lib';\nfunction run(item: Client) {item.send();}"},
+        {CBM_LANG_RUST, "app.rs", "use crate::lib::Client;\nfn run(item: Client) {item.send();}"},
+        {CBM_LANG_KOTLIN, "app.kt", "import lib.Client\nfun run(item: Client) {item.send()}\n"},
+        {CBM_LANG_SCALA, "app.scala",
+         "import lib.Client\nobject App { def run(item: Client): Unit = {item.send()} }\n"},
+        {CBM_LANG_PYTHON, "app.py",
+         "from lib import Client\ndef run(item: Client):\n    item.send()\n"},
+        {CBM_LANG_GO, "app.go",
+         "package app\nimport \"lib\"\nfunc run(item lib.Client) {item.Send()}\n"},
+        {CBM_LANG_DLANG, "app.d", "import lib;\nvoid run(Client item) {item.send();}\n"},
+        {CBM_LANG_GDSCRIPT, "app.gd", "func run(item: Client):\n    item.send()\n"},
+        {CBM_LANG_ZIG, "app.zig",
+         "const lib = @import(\"lib.zig\");\nfn run(item: lib.Client) void {item.send();}"}};
+    int failed = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *s = cases[i].code;
+        CBMFileResult *f = cbm_extract_file(s, (int)strlen(s), cases[i].lang, "proj", cases[i].path,
+                                            0, NULL, NULL);
+        ASSERT_NOT_NULL(f);
+        const char *site = strstr(s, "item.");
+        const char *expected = strstr(s, "lib.Client)") ? "lib.Client" : "Client";
+        int hits = 0;
+        for (int j = 0; j < f->type_assigns.count; j++) {
+            const CBMTypeAssign *x = &f->type_assigns.items[j];
+            if (x->declared_receiver && x->enclosing_func_qn && x->var_name &&
+                !strcmp(x->var_name, "item") && x->type_name && !strcmp(x->type_name, expected) &&
+                x->decl_end_byte <= (uint32_t)(site - s) &&
+                x->scope_end_byte > (uint32_t)(site - s))
+                hits++;
+        }
+        bool qualified = false;
+        for (int j = 0; j < f->calls.count; j++) {
+            const CBMCall *call = &f->calls.items[j];
+            if (call->callee_name && !strncmp(call->callee_name, "item.", 5))
+                qualified = true;
+        }
+        if (hits != 1 || !qualified) {
+            printf("\n parameter source %s facts %d hits %d calls %d qualified %d\n", cases[i].path,
+                   f->type_assigns.count, hits, f->calls.count, qualified);
+            failed++;
+        }
+        cbm_free_result(f);
+    }
+    ASSERT_EQ(failed, 0);
+    PASS();
+}
+
+TEST(crossfile_type_matrix) {
+    cbm_gbuf_t *graph = cbm_gbuf_new("proj", "/tmp");
+    ASSERT_NOT_NULL(graph);
+    const char *props = "{\"is_exported\":true}";
+    ASSERT_GT(
+        cbm_gbuf_upsert_node(graph, "Class", "Client", "proj.Client", "lib.fixture", 1, 3, props),
+        0);
+    int64_t method = cbm_gbuf_upsert_node(graph, "Method", "send", "proj.Client.send",
+                                          "lib.fixture", 2, 3, props);
+    ASSERT_GT(method, 0);
+    CBMTypeAssign facts[] = {{.var_name = "x",
+                              .type_name = "T",
+                              .declared_receiver = true,
+                              .enclosing_func_qn = "proj.run",
+                              .decl_end_byte = 10,
+                              .scope_end_byte = 50},
+                             {.var_name = "x",
+                              .type_name = "Unknown",
+                              .declared_receiver = true,
+                              .enclosing_func_qn = "proj.other",
+                              .decl_end_byte = 70,
+                              .scope_end_byte = 90}};
+    CBMFileResult file = {.type_assigns = {.items = facts, .count = 2}};
+    const char *keys[] = {"T", "T"}, *vals[] = {"proj.Client", "proj.Other"};
+    int failed = 0;
+    for (int id = 0; id < CBM_LANG_COUNT; id++) {
+        CBMLanguage lang = (CBMLanguage)id;
+        const cbm_gbuf_node_t *node = NULL;
+        cbm_registry_file_imports_begin(NULL, graph, "proj", lang, &file, keys, vals, 1);
+        bool ok =
+            cbm_registry_receiver_target(graph, lang, "proj.run", "x.send", 20, true, &node) &&
+            node && node->id == method;
+        ok = ok &&
+             cbm_registry_receiver_target(graph, lang, "proj.run", "x.send", 20, false, &node) &&
+             node && node->id == method;
+        ok = ok &&
+             cbm_registry_receiver_target(graph, lang, "proj.run", "x.send", 50, true, &node) &&
+             !node;
+        ok = ok &&
+             cbm_registry_receiver_target(graph, lang, "proj.other", "x.send", 80, true, &node) &&
+             !node;
+        ok = ok &&
+             cbm_registry_receiver_target(graph, lang, "proj.run", "x.missing", 24, true, &node) &&
+             !node;
+        cbm_registry_import_map_cache_end();
+        cbm_registry_file_imports_begin(NULL, graph, "proj", lang, &file, keys, vals, 2);
+        ok = ok &&
+             cbm_registry_receiver_target(graph, lang, "proj.run", "x.send", 20, true, &node) &&
+             !node;
+        cbm_registry_import_map_cache_end();
+        if (!ok)
+            failed++;
+    }
+    cbm_gbuf_free(graph);
+    ASSERT_EQ(failed, 0);
+    PASS();
+}
+
+TEST(crossfile_receiver) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "tools.zig",
+              "pub const Client = struct { pub fn send(self: Client) void { _ = self; } };\n");
+    tmb_write(dir, "other.zig",
+              "pub const Decoy = struct { pub fn send(self: Decoy) void { _ = self; } pub fn "
+              "absent(self: Decoy) void { _ = self; } };\n");
+    tmb_write(dir, "use.zig",
+              "const kit = @import(\"tools.zig\");\npub fn use_tools(client: kit.Client) void { "
+              "client.send(); client.absent(); }\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *edges =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE s.file_path='use.zig' AND e.type=?1 AND t.file_path=?2";
+        int imp = tmb_int(db, edges, "IMPORTS", "tools.zig");
+        int calls = tmb_int(db, edges, "CALLS", "tools.zig");
+        int refs =
+            tmb_int(db,
+                    "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+                    "t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 AND t.label='Method' AND "
+                    "t.qualified_name LIKE '%.Client.send' AND t.file_path=?2",
+                    "use_tools", "tools.zig");
+        int wrong =
+            tmb_int(db, edges, "CALLS", "other.zig") + tmb_int(db, edges, "USAGE", "other.zig");
+        if (rc || (parallel && workers <= 1) || imp != 1 || calls != 1 || refs != 1 || wrong) {
+            printf("\n receiver workers %d imports %d calls %d owner %d wrong %d\n", workers, imp,
+                   calls, refs, wrong);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(typed_only_mark_holds_on_full_routes) {
     char dir[256];
     char db[320];
@@ -4850,6 +5655,10 @@ SUITE(registry) {
     RUN_TEST(resolve_past_cap_go_external_package_abstains_issue2924);
     RUN_TEST(resolve_past_cap_ruby_external_constant_abstains_issue2924);
     RUN_TEST(resolve_past_cap_base_name_leaves_members_out_issue2924);
+    RUN_TEST(resolve_import_conflicting_bindings_abstain);
+    RUN_TEST(resolve_import_ambiguous_suffix_abstains);
+    RUN_TEST(resolve_import_missing_member_rejects_namesake);
+    RUN_TEST(resolve_import_long_path_preserves_identity);
     RUN_TEST(resolve_import_map_suffix);
     /* Import reachability */
     RUN_TEST(resolve_is_import_reachable);
@@ -4904,6 +5713,24 @@ SUITE(registry) {
     RUN_TEST(typed_only_mark_on_defs_and_nodes);
     RUN_TEST(typed_only_definition_leaves_fallbacks);
     RUN_TEST(typed_only_companion_member_is_a_miss_in_scala_probes);
+    RUN_TEST(resolve_import_named_alias);
+    RUN_TEST(resolve_import_private_alias);
+    RUN_TEST(resolve_import_guarded_module);
+    RUN_TEST(resolve_import_package_method_decoy);
+    RUN_TEST(resolve_import_package_exports);
+    RUN_TEST(resolve_import_lua_full_routes);
+    RUN_TEST(crossfile_hint);
+    RUN_TEST(crossfile_constructed_field);
+    RUN_TEST(crossfile_matrix);
+    RUN_TEST(crossfile_deploy);
+    RUN_TEST(crossfile_zig);
+    RUN_TEST(crossfile_receiver);
+    RUN_TEST(crossfile_import_conflict);
+    RUN_TEST(crossfile_ambiguous_receiver);
+    RUN_TEST(crossfile_receiver_limits);
+    RUN_TEST(crossfile_blocked_service);
+    RUN_TEST(crossfile_parameter_sources);
+    RUN_TEST(crossfile_type_matrix);
     RUN_TEST(typed_only_mark_holds_on_full_routes);
     RUN_TEST(typed_only_mark_holds_on_incremental_routes);
     RUN_TEST(typed_only_mark_blinds_config_keys);

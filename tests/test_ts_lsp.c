@@ -5365,6 +5365,218 @@ TEST(tslsp_scope_destructured_member_calls_method) {
     PASS();
 }
 
+/* ── Members declared without a body are definitions ───────────────────────── */
+
+/* The definitions named `qn`: how many, and the label, parent and start line
+ * of the last one. */
+static int ts_defs_named(const CBMFileResult *r, const char *qn, const CBMDefinition **last) {
+    int n = 0;
+    *last = NULL;
+    for (int i = 0; r && i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->qualified_name && strcmp(d->qualified_name, qn) == 0) {
+            n++;
+            *last = d;
+        }
+    }
+    return n;
+}
+
+/* Exactly one Method `qn` under `parent`, starting on `line`. */
+static bool ts_member_def(const CBMFileResult *r, const char *qn, const char *parent,
+                          uint32_t line) {
+    const CBMDefinition *d = NULL;
+    int n = ts_defs_named(r, qn, &d);
+    bool ok = n == 1 && d && d->label && strcmp(d->label, "Method") == 0 && d->parent_class &&
+              strcmp(d->parent_class, parent) == 0 && d->start_line == line;
+    if (!ok) {
+        printf("  def %s: %d found, label=%s parent=%s line=%u (want Method under %s on %u)\n", qn,
+               n, d && d->label ? d->label : "(none)",
+               d && d->parent_class ? d->parent_class : "(none)", d ? d->start_line : 0, parent,
+               line);
+    }
+    return ok;
+}
+
+TEST(tsdef_interface_method_signature) {
+    CBMFileResult *r = extract_ts("export interface Port {\n"
+                                  "  send(m: string): void;\n"
+                                  "  close?(): void;\n"
+                                  "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(ts_member_def(r, "test.main.Port.send", "test.main.Port", 2));
+    ASSERT_TRUE(ts_member_def(r, "test.main.Port.close", "test.main.Port", 3));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tsdef_abstract_method) {
+    CBMFileResult *r = extract_ts("export abstract class Shape {\n"
+                                  "  abstract area(): number;\n"
+                                  "  describe(): string { return ''; }\n"
+                                  "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(ts_member_def(r, "test.main.Shape.area", "test.main.Shape", 2));
+    ASSERT_TRUE(ts_member_def(r, "test.main.Shape.describe", "test.main.Shape", 3));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tsdef_inline_type_literal_member_is_no_definition) {
+    /* An anonymous object type has no name to hold its members. */
+    CBMFileResult *r = extract_ts("class Use {\n"
+                                  "  go(o: { cb(): void }): void { o.cb(); }\n"
+                                  "}\n"
+                                  "function f(o: { cb2(): void }): void { o.cb2(); }\n");
+    ASSERT_NOT_NULL(r);
+    for (int i = 0; i < r->defs.count; i++) {
+        const char *name = r->defs.items[i].name;
+        ASSERT_FALSE(name && (strcmp(name, "cb") == 0 || strcmp(name, "cb2") == 0));
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tsdef_class_overload_signature_before_implementation) {
+    /* Overload signatures share the implementation's name, and the graph keeps
+     * the later definition of a name in a file: the implementation. */
+    CBMFileResult *r = extract_ts("class Svc {\n"
+                                  "  run(): number;\n"
+                                  "  run(n?: number): number { return n ?? 1; }\n"
+                                  "}\n");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *d = NULL;
+    ASSERT_EQ(ts_defs_named(r, "test.main.Svc.run", &d), 2);
+    ASSERT_NOT_NULL(d);
+    ASSERT_EQ(d->start_line, 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tsdef_interface_overload_chains_with_member_definitions) {
+    /* The members are definitions, so the file's registry holds them twice
+     * over: from their definitions and from the AST sweep. Each overload must
+     * still type its own return chain (the sweep-only twin is
+     * repro_lsp_ordered_local_*_interface_overload_return_chains). */
+    CBMFileResult *r = extract_ts("interface Reversed { reversedOnly(): void; }\n"
+                                  "interface Empty { emptyOnly(): void; }\n"
+                                  "interface Pair { pairOnly(): void; }\n"
+                                  "interface Factory {\n"
+                                  "  pick(s: string, n: number): Reversed;\n"
+                                  "  pick(): Empty;\n"
+                                  "  pick(n: number, s: string): Pair;\n"
+                                  "}\n"
+                                  "function run(f: Factory): void {\n"
+                                  "  f.pick().emptyOnly();\n"
+                                  "  f.pick(1, 'x').pairOnly();\n"
+                                  "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, ".run", "test.main.Empty.emptyOnly"), 0);
+    ASSERT_GTE(require_resolved(r, ".run", "test.main.Pair.pairOnly"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Every definition named `qn` carries the owner-only mark (want=true) or none
+ * does (want=false); at least one exists. */
+static bool ts_marks_named(const CBMFileResult *r, const char *qn, bool want) {
+    int n = 0;
+    int marked = 0;
+    for (int i = 0; r && i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (!d->qualified_name || strcmp(d->qualified_name, qn) != 0)
+            continue;
+        n++;
+        const char *const *kv = d->extra_props;
+        marked += kv && kv[0] && kv[1] && strcmp(kv[0], CBM_PROP_GENERATED) == 0 &&
+                  strcmp(kv[1], "signature") == 0;
+    }
+    bool ok = n > 0 && marked == (want ? n : 0);
+    if (!ok)
+        printf("  %s: %d definitions, %d marked (want %s)\n", qn, n, marked, want ? "all" : "none");
+    return ok;
+}
+
+TEST(tsdef_owner_only_members_are_marked) {
+    /* Interface, abstract and ambient class members are reached through their
+     * owner's type only; a class's overload signature shares the
+     * implementation's name and keeps no mark. */
+    CBMFileResult *r = extract_ts("interface Port { send(m: string): void; }\n"
+                                  "abstract class Shape { abstract area(): number; }\n"
+                                  "declare class Ext { open(): void; }\n"
+                                  "class Svc {\n"
+                                  "  run(): number;\n"
+                                  "  run(n?: number): number { return n ?? 1; }\n"
+                                  "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(ts_marks_named(r, "test.main.Port.send", true));
+    ASSERT_TRUE(ts_marks_named(r, "test.main.Shape.area", true));
+    ASSERT_TRUE(ts_marks_named(r, "test.main.Ext.open", true));
+    ASSERT_TRUE(ts_marks_named(r, "test.main.Svc.run", false));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tsdef_merged_declarations_agree_on_the_mark) {
+    /* An interface merged with a class of the same name declares a member the
+     * class implements: one qualified name, so no definition of it keeps the
+     * mark, whichever comes first. A member only the interface has keeps it. */
+    CBMFileResult *a = extract_ts("interface Foo { bar(): void; only(): void; }\n"
+                                  "class Foo { bar(): void {} }\n");
+    CBMFileResult *b = extract_ts("class Foo { bar(): void {} }\n"
+                                  "interface Foo { bar(): void; only(): void; }\n");
+    ASSERT_NOT_NULL(a);
+    ASSERT_NOT_NULL(b);
+    ASSERT_TRUE(ts_marks_named(a, "test.main.Foo.bar", false));
+    ASSERT_TRUE(ts_marks_named(b, "test.main.Foo.bar", false));
+    ASSERT_TRUE(ts_marks_named(a, "test.main.Foo.only", true));
+    ASSERT_TRUE(ts_marks_named(b, "test.main.Foo.only", true));
+    cbm_free_result(a);
+    cbm_free_result(b);
+    PASS();
+}
+
+/* Work agreeing the marks of a file with `count` merged interface/class pairs. */
+static uint64_t ts_mark_unify_work_for(int count) {
+    size_t cap = (size_t)count * 96 + 1;
+    char *src = malloc(cap);
+    if (!src)
+        return 0;
+    size_t used = 0;
+    src[0] = '\0';
+    for (int i = 0; i < count; i++)
+        used += (size_t)snprintf(
+            src + used, cap - used,
+            "interface T%d { m(): void; s(): void; }\nclass T%d { m(): void {} }\n", i, i);
+    uint64_t before = cbm_test_ts_mark_unify_work();
+    CBMFileResult *r = extract_ts(src);
+    uint64_t work = cbm_test_ts_mark_unify_work() - before;
+    cbm_free_result(r);
+    free(src);
+    return work;
+}
+
+TEST(tsdef_mark_unify_work_is_n_log_n) {
+    uint64_t small = ts_mark_unify_work_for(500);
+    uint64_t large = ts_mark_unify_work_for(1000);
+    printf("  mark unify work %llu -> %llu (ratio %.2f; n log n ~2.2, quadratic ~4)\n",
+           (unsigned long long)small, (unsigned long long)large,
+           small ? (double)large / (double)small : 0.0);
+    ASSERT_GT((long long)small, 0);
+    ASSERT_LT((long long)large, (long long)small * 3);
+    PASS();
+}
+
+TEST(tsdef_js_has_no_signature_members) {
+    /* JavaScript has neither interfaces nor abstract members: nothing new. */
+    CBMFileResult *r = extract_js("class Svc { run() { return 1; } }\n");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *d = NULL;
+    ASSERT_EQ(ts_defs_named(r, "test.main.Svc.run", &d), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── Suite registration ────────────────────────────────────────────────────── */
 
 SUITE(ts_lsp) {
@@ -5861,4 +6073,15 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_ts_ordinary_same_leaf_calls_join_by_exact_site);
     RUN_TEST(tslsp_tsx_ordinary_same_leaf_calls_join_by_exact_site);
     RUN_TEST(tslsp_scope_destructured_member_calls_method);
+
+    /* Members declared without a body are definitions. */
+    RUN_TEST(tsdef_interface_method_signature);
+    RUN_TEST(tsdef_abstract_method);
+    RUN_TEST(tsdef_inline_type_literal_member_is_no_definition);
+    RUN_TEST(tsdef_class_overload_signature_before_implementation);
+    RUN_TEST(tsdef_interface_overload_chains_with_member_definitions);
+    RUN_TEST(tsdef_owner_only_members_are_marked);
+    RUN_TEST(tsdef_merged_declarations_agree_on_the_mark);
+    RUN_TEST(tsdef_mark_unify_work_is_n_log_n);
+    RUN_TEST(tsdef_js_has_no_signature_members);
 }

@@ -1607,6 +1607,7 @@ extern void suite_py_lsp_bench(void);
 extern void suite_py_lsp_stress(void);
 extern void suite_py_lsp_scale(void);
 extern void suite_ts_lsp(void);
+extern void suite_ts_typed_calls(void);
 extern void suite_java_lsp(void);
 extern void suite_java_lsp_coverage(void);
 extern void suite_java_typed_calls(void);
@@ -2530,6 +2531,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(py_lsp_stress);
     RUN_SELECTED_SUITE_PERF(py_lsp_scale);
     RUN_SELECTED_SUITE(ts_lsp);
+    RUN_SELECTED_SUITE(ts_typed_calls);
     RUN_SELECTED_SUITE(java_lsp);
     RUN_SELECTED_SUITE(java_lsp_coverage);
     RUN_SELECTED_SUITE(java_typed_calls);

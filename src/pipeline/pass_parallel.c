@@ -42,8 +42,6 @@ enum {
 #define PP_HALF_CONF 0.5
 static const double PP_SWIFT_SINGLE_CONF = 0.90;
 static const double PP_SWIFT_AMBIGUOUS_CONF = 0.55;
-#define PP_FIELD_HINT_CONF 0.85
-enum { PP_CSHARP_M_PREFIX_LEN = 2 };
 
 /* Absolute source-retention ceilings for the parallel extract pipeline.
  *
@@ -78,6 +76,7 @@ enum { PP_CSHARP_M_PREFIX_LEN = 2 };
 #include "foundation/platform.h"     /* cbm_resolve_cache_dir */
 #include "pipeline/pass_lsp_cross.h" /* cbm_pxc_* helpers for fused cross-file LSP */
 #include "pipeline/lsp_resolve.h"
+#include "pipeline/import_binding.h"
 #include "pipeline/laravel_routing.h"
 #include "pipeline/site_bind.h"
 #include "lsp/rust_cargo.h"
@@ -567,6 +566,8 @@ static void build_def_props(char *buf, size_t bufsize, const CBMDefinition *def)
     append_json_string(buf, bufsize, &pos, "docstring", def->docstring);
     /* The buffer is sized for every field below (pp_props_buf), so none can be
      * squeezed out. */
+    if (def->js_named_export)
+        append_json_raw(buf, bufsize, &pos, "js_named_export", "true");
     append_json_raw(buf, bufsize, &pos, "variants", def->variants);
     append_json_string(buf, bufsize, &pos, "variant_key", def->variant_key);
     append_json_string(buf, bufsize, &pos, "signature", def->signature);
@@ -1920,7 +1921,7 @@ static void pp_add_file_doc(cbm_gbuf_t *gb, const cbm_gbuf_node_t *file_node, co
 /* Create IMPORTS edges for one file's imports (parallel path). */
 static int create_imports_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result,
                                 const char *rel, CBMLanguage language, CBMHashTable *namespace_map,
-                                const cbm_scala_index_t *scala_index) {
+                                const cbm_jvm_index_t *jvm_index) {
     int count = 0;
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
     const cbm_gbuf_node_t *source_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
@@ -1938,7 +1939,7 @@ static int create_imports_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *re
                 continue;
             }
             const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_node(
-                ctx, rel, file_qn, language, imp, namespace_map, scala_index);
+                ctx, rel, file_qn, language, imp, namespace_map, jvm_index);
             if (target && target->id != source_node->id) {
                 char esc_ln[CBM_SZ_128];
                 cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
@@ -2006,7 +2007,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
     int imports_edges = 0;
 
     /* Namespace/package → File-QN map for namespace imports (C# `using`,
-     * Java/Kotlin `import`, PHP `use`) and the Scala top-level index. Built
+     * Java/Kotlin `import`, PHP `use`) and the JVM top-level index. Built
      * from the full result cache so every declaring file is visible
      * regardless of loop order, including the files already parked on disk:
      * their results are NULL in result_cache, and a file absent from this map
@@ -2016,20 +2017,20 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
      * the same binary and corpus (2026-09-18), differing in both directions. */
     const char **namespaces = cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)file_count * sizeof(char *));
     CBMHashTable *namespace_map = NULL;
-    cbm_scala_index_t *scala_index = NULL;
+    cbm_jvm_index_t *jvm_index = NULL;
     if (namespaces) {
         for (int i = 0; i < file_count; i++) {
             namespaces[i] = result_cache[i] ? result_cache[i]->namespace_name
                                             : cbm_result_spill_namespace(ctx->spill, i);
         }
         cbm_pipeline_import_maps_build(ctx, files, file_count, namespaces, &namespace_map,
-                                       &scala_index);
+                                       &jvm_index);
         cbm_free(CBM_MEM_CLASS_OTHER, namespaces);
     }
 
     for (int i = 0; i < file_count; i++) {
         if (cbm_pipeline_check_cancel(ctx)) {
-            cbm_pipeline_import_maps_free(namespace_map, scala_index);
+            cbm_pipeline_import_maps_free(namespace_map, jvm_index);
             return CBM_NOT_FOUND;
         }
 
@@ -2040,7 +2041,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             loaded = result != NULL;
             if (!cbm_pipeline_test_extraction_ok(ctx, files[i].language, result)) {
                 cbm_pipeline_result_release(result, loaded);
-                cbm_pipeline_import_maps_free(namespace_map, scala_index);
+                cbm_pipeline_import_maps_free(namespace_map, jvm_index);
                 return CBM_PIPELINE_ABORT_PRESERVE_DB;
             }
         }
@@ -2050,7 +2051,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
 
         if (!cbm_pipeline_test_result_ok(ctx, result)) {
             cbm_pipeline_result_release(result, loaded);
-            cbm_pipeline_import_maps_free(namespace_map, scala_index);
+            cbm_pipeline_import_maps_free(namespace_map, jvm_index);
             return CBM_PIPELINE_ABORT_PRESERVE_DB;
         }
 
@@ -2075,7 +2076,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         }
 
         imports_edges +=
-            create_imports_edges(ctx, result, rel, files[i].language, namespace_map, scala_index);
+            create_imports_edges(ctx, result, rel, files[i].language, namespace_map, jvm_index);
         create_channel_edges(ctx, result, rel);
         cbm_pipeline_diagram_arrows(ctx, result);
         cbm_pipeline_create_env_configures_for_file(ctx, result, rel);
@@ -2088,7 +2089,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
      * set to tell an in-tree package path from a third-party one (#1355).
      * The pipeline owns it from here and frees it in its cleanup. Only the
      * Scala index is pass-local. */
-    cbm_pipeline_import_maps_free(NULL, scala_index);
+    cbm_pipeline_import_maps_free(NULL, jvm_index);
     cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
     cbm_pipeline_set_nsmap(namespace_map);
 
@@ -2199,7 +2200,7 @@ typedef struct {
      * doesn't pinpoint. */
     _Atomic uint64_t time_ns_rc_lsp_lookup; /* lsp_idx + fallback scan */
     _Atomic uint64_t time_ns_rc_resolve;    /* lsp_target_node OR registry_resolve */
-    _Atomic uint64_t time_ns_rc_hint;       /* try_field_type_hint */
+    _Atomic uint64_t time_ns_rc_veto;       /* cross-language veto */
     _Atomic uint64_t time_ns_rc_target;     /* gbuf_find_by_qn for target */
     _Atomic uint64_t time_ns_rc_emit;       /* emit_service_edge */
     _Atomic uint64_t time_ns_rc_source;     /* find_source_node */
@@ -2697,6 +2698,12 @@ static void detect_url_in_args(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, 
     }
 }
 
+void cbm_pipeline_blocked_call_url(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                   const CBMCall *call, CBMLanguage lang) {
+    if (pp_client_navigation_lang(lang) && call->is_method)
+        detect_url_in_args(gbuf, source, call, CBM_SVC_NONE, true);
+}
+
 /* Extract gRPC service and method from a callee name.
  * Handles patterns like: pb.NewFooServiceClient(conn).GetBar → Foo/GetBar
  * Also: FooServiceGrpc.newBlockingStub(ch).getBar → FooService/getBar */
@@ -3044,84 +3051,6 @@ static const cbm_gbuf_node_t *find_source_node(const cbm_gbuf_t *gbuf, const cha
         src = file_node_for(gbuf, project, rel);
     }
     return src;
-}
-
-/* Field type hint resolution for obj.Method() with multiple candidates.
- * Strips C# field prefixes (_ / m_), capitalizes to get type name, and
- * checks if TypeName.Method or ITypeName.Method exists among candidates. */
-/* #1927: the hint may only bind a candidate whose OWNING dot-segment — the
- * segment immediately before the method name — EQUALS the hinted type. The
- * previous raw strstr() accepted the hinted name anywhere in the QN, so a
- * single-letter receiver (`f.Close()` → hint "F") matched nearly every
- * candidate ("F" ⊂ "…FileStore.Close", the method name included) and rebound
- * a call whose resolution had already failed to an arbitrary project symbol
- * at PP_FIELD_HINT_CONF. Segment equality keeps the intended
- * variable-named-after-its-type case (`repo.Find()` → `Repo.Find`,
- * lrp_go_s8_field_type_hint) and picks the candidate whose owner actually
- * carries the name instead of whichever QN contains the letters. */
-static bool fth_owner_segment_is(const char *candidate_qn, const char *type_name) {
-    const char *last_dot = strrchr(candidate_qn, '.');
-    if (!last_dot || last_dot == candidate_qn) {
-        return false;
-    }
-    const char *seg_start = last_dot;
-    while (seg_start > candidate_qn && seg_start[-1] != '.') {
-        seg_start--;
-    }
-    size_t seg_len = (size_t)(last_dot - seg_start);
-    return seg_len > 0 && strncmp(seg_start, type_name, seg_len) == 0 && type_name[seg_len] == '\0';
-}
-
-static void try_field_type_hint(resolve_ctx_t *rc, cbm_resolution_t *res, const char *callee_name,
-                                int64_t source_id) {
-    if (!res->qualified_name || res->candidate_count <= SKIP_ONE) {
-        return;
-    }
-    const char *dot = strchr(callee_name, '.');
-    if (!dot) {
-        return;
-    }
-    size_t plen = (size_t)(dot - callee_name);
-    char obj_name[CBM_SZ_256];
-    if (plen >= sizeof(obj_name)) {
-        return;
-    }
-    memcpy(obj_name, callee_name, plen);
-    obj_name[plen] = '\0';
-
-    const char *type_hint = obj_name;
-    if (type_hint[0] == '_') {
-        type_hint++;
-    }
-    if (type_hint[0] == 'm' && type_hint[SKIP_ONE] == '_') {
-        type_hint += PP_CSHARP_M_PREFIX_LEN;
-    }
-
-    char type_name[CBM_SZ_256];
-    snprintf(type_name, sizeof(type_name), "%s", type_hint);
-    if (type_name[0] >= 'a' && type_name[0] <= 'z') {
-        type_name[0] -= ('a' - 'A');
-    }
-
-    char iface_name[CBM_SZ_256];
-    snprintf(iface_name, sizeof(iface_name), "I%s", type_name);
-
-    const char *method = dot + SKIP_ONE;
-    const char **cands = NULL;
-    int cand_count = 0;
-    cbm_registry_find_by_name(rc->registry, method, &cands, &cand_count);
-    for (int ci = 0; ci < cand_count; ci++) {
-        if (fth_owner_segment_is(cands[ci], type_name) ||
-            fth_owner_segment_is(cands[ci], iface_name)) {
-            const cbm_gbuf_node_t *better = cbm_gbuf_find_by_qn(rc->main_gbuf, cands[ci]);
-            if (better && better->id != source_id) {
-                res->qualified_name = cands[ci];
-                res->confidence = PP_FIELD_HINT_CONF;
-                res->strategy = "field_type_hint";
-                return;
-            }
-        }
-    }
 }
 
 /* Free a key stored in a per-file lsp_idx hash table. Keys are allocated
@@ -3902,6 +3831,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                                    lsp->callee_qn, allow_tail)
                              : cbm_pipeline_lsp_target_node(rc->main_gbuf, rc->project_name,
                                                             lsp->callee_qn, allow_tail);
+            site_evidence->missing_graph_target = lsp_target == NULL;
+            if (lsp_target && cbm_import_alias_rejected(lang, lsp->strategy, lsp_target))
+                continue;
             if (lsp_target) {
                 res.qualified_name = lsp_target->qualified_name;
                 res.strategy = lsp->strategy ? lsp->strategy : "lsp_override";
@@ -3950,7 +3882,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         }
         if ((!res.qualified_name || !res.qualified_name[0]) && !call->requires_lsp_resolution &&
             !rust_external && !php_vendor_call && !java_external && count == 0) {
-            if (scoped.verdict == CBM_SITE_PROVEN) {
+            if (scoped.verdict == CBM_SITE_PROVEN || scoped.verdict == CBM_SITE_BLOCKED) {
                 res = scoped.res;
             } else {
                 /* Python LEGB fallback first (MUST match pass_calls.c). */
@@ -3987,23 +3919,12 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         }
 
         _rc_t0 = extract_now_ns();
-        /* Not for Go (F-G9): the hint matches the capitalized receiver
-         * VARIABLE name as a substring of a candidate QN (`t.Run` -> any
-         * `...T...Run`), with no type evidence. The sequential resolver has no
-         * such step, so for Go it produced parallel-only edges (par/seq CALLS
-         * diverged), and the Go selector guard could not see them as the weak
-         * pick they are. SCIP precision of Go field_type_hint: 0.016. */
-        if (lang != CBM_LANG_GO) {
-            try_field_type_hint(rc, &res, call->callee_name, source_node->id);
-        }
-        /* Cross-language veto — the same predicate as pass_calls.c, applied
-         * AFTER the field-type hint so the hint may still re-pick a compatible
-         * candidate first, and BEFORE the empty-resolution fallbacks below so a
-         * vetoed call still reaches route/HTTP classification. */
+        /* Keep the same answer as the sequential pass. Capitalizing a
+         * receiver cannot justify replacing an import-supported target. */
         if (cbm_registry_name_guess_vetoed(rc->registry, lang, &res)) {
             res = (cbm_resolution_t){0};
         }
-        atomic_fetch_add_explicit(&rc->time_ns_rc_hint, extract_now_ns() - _rc_t0,
+        atomic_fetch_add_explicit(&rc->time_ns_rc_veto, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);
 
         /* Perl call-graph noise guard (#476), mirroring the sequential pass
@@ -4011,8 +3932,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * keys/...) and method calls ($obj->m, unresolved receiver), suppress
          * only WEAK cross-file short-name matches and keep the high-confidence
          * same_module / import_map strategies so a genuine same-file or
-         * imported call to a builtin-named sub still resolves. Placed after the
-         * field-type hint so a hint cannot re-introduce a suppressed edge.
+         * imported call to a builtin-named sub still resolves.
          * Gated to Perl — other languages are unaffected. */
         if (cbm_perl_suppress_generic_match(lang == CBM_LANG_PERL, call->is_method,
                                             call->callee_name, res.strategy)) {
@@ -4215,15 +4135,15 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                  CBM_SVC_HTTP, u);
                 }
             } else {
+                if (scoped.verdict == CBM_SITE_BLOCKED)
+                    cbm_pipeline_blocked_call_url(ws->local_edge_buf, source_node, call, lang);
                 (void)emit_import_binding_edge(rc, ws, &ext_imports, result, rel, lang, source_node,
                                                call);
             }
             continue;
         }
         /* Reuse lsp_target as target_node when LSP resolved — avoids a
-         * second cbm_gbuf_find_by_qn lookup. try_field_type_hint may have
-         * upgraded res.qualified_name to a different candidate, in which
-         * case we must re-resolve. */
+         * second cbm_gbuf_find_by_qn lookup. */
         _rc_t0 = extract_now_ns();
         const cbm_gbuf_node_t *target_node;
         if (lsp_target && res.qualified_name == lsp_target->qualified_name) {
@@ -4422,6 +4342,8 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
         cbm_site_answer_t scoped = {.verdict = CBM_SITE_NO_ANSWER};
         if (!tgt && !semantic_reference && !property_read) {
             scoped = cbm_pipeline_site_bind_usage(&site, usage, src);
+            if (scoped.verdict == CBM_SITE_BLOCKED)
+                continue;
         }
         if (scoped.verdict == CBM_SITE_PROVEN) {
             tgt = scoped.target;
@@ -5035,7 +4957,9 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
          * was doing O(imports) linear strcmp per call; with this it
          * becomes O(1). Keys/values borrowed from imp_keys/imp_vals
          * which outlive this scope. */
-        cbm_registry_import_map_cache_begin(imp_keys, imp_vals, imp_count);
+        cbm_registry_file_imports_begin(cbm_pxc_registry_for_lang(rc->cross_registries, lang),
+                                        rc->main_gbuf, rc->project_name, lang, result, imp_keys,
+                                        imp_vals, imp_count);
 
         /* THE BIG ONE: per-file cache of cbm_registry_resolve results.
          * Same callee_name in multiple call sites resolves identically
@@ -5513,7 +5437,7 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
     cbm_log_info("parallel.resolve.phase_ms_b", "resolve_usages", use_buf, "resolve_throws",
                  thr_buf, "resolve_rw", rw_buf, "resolve_semantic", sem_buf);
 
-    char src_buf[32], lsp_buf[32], rsv_buf[32], hnt_buf[32], tgt_buf[32], emt_buf[32];
+    char src_buf[32], lsp_buf[32], rsv_buf[32], veto_buf[32], tgt_buf[32], emt_buf[32];
     snprintf(
         src_buf, sizeof(src_buf), "%llu",
         (unsigned long long)(atomic_load_explicit(&rc.time_ns_rc_source, memory_order_relaxed) /
@@ -5526,8 +5450,8 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
         rsv_buf, sizeof(rsv_buf), "%llu",
         (unsigned long long)(atomic_load_explicit(&rc.time_ns_rc_resolve, memory_order_relaxed) /
                              1000000ULL));
-    snprintf(hnt_buf, sizeof(hnt_buf), "%llu",
-             (unsigned long long)(atomic_load_explicit(&rc.time_ns_rc_hint, memory_order_relaxed) /
+    snprintf(veto_buf, sizeof(veto_buf), "%llu",
+             (unsigned long long)(atomic_load_explicit(&rc.time_ns_rc_veto, memory_order_relaxed) /
                                   1000000ULL));
     snprintf(
         tgt_buf, sizeof(tgt_buf), "%llu",
@@ -5538,8 +5462,8 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
                                   1000000ULL));
     cbm_log_info("parallel.resolve.calls_breakdown", "find_source", src_buf, "lsp_lookup", lsp_buf,
                  "resolve", rsv_buf);
-    cbm_log_info("parallel.resolve.calls_breakdown2", "field_hint", hnt_buf, "find_target", tgt_buf,
-                 "emit_edge", emt_buf);
+    cbm_log_info("parallel.resolve.calls_breakdown2", "language_veto", veto_buf, "find_target",
+                 tgt_buf, "emit_edge", emt_buf);
 
     /* Candidate-scan cost (#1669). `per_lookup` is the diagnostic that matters:
      * it is a property of the CORPUS, not of the machine, so it is comparable

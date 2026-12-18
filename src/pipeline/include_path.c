@@ -126,6 +126,7 @@ uint64_t cbm_include_path_test_probes(void) {
 
 /* ── Rows ────────────────────────────────────────────────────────────── */
 
+static const char *const IP_ZIG_SUFFIXES[] = {".zig", NULL};
 static const char *const IP_PROTO_SUFFIXES[] = {".proto", NULL};
 static const char *const IP_MAKE_SUFFIXES[] = {".mk", ".make", NULL};
 static const char *const IP_MAKE_PREFIXES[] = {"Makefile", "makefile", "GNUmakefile", NULL};
@@ -134,6 +135,12 @@ static const char *const IP_DART_ROOTS[] = {"pubspec.yaml", "pubspec_overrides.y
 static const char IP_PUB_OVERRIDES[] = "pubspec_overrides.yaml";
 
 static const cbm_include_path_row_t IP_ROWS[] = {
+    /* Zig file imports are relative to the importing file. Package names
+     * need build-system facts and cannot name a file by coincidence. */
+    {.lang = CBM_LANG_ZIG,
+     .suffixes = IP_ZIG_SUFFIXES,
+     .base_file_dir = true,
+     .path_needs_suffix = true},
     /* Protobuf: `import "a/b.proto"` names the one indexed file that is that
      * path or ends with it. When several do, the file beside the importer is
      * only a guess (protoc reads the one under its -I root). A row that names
@@ -2352,7 +2359,8 @@ cbm_include_path_verdict_t cbm_include_path_resolve(const cbm_include_universe_t
          * path: the one beside the importer is an assumption about the include
          * root. Below the root, a base is an assumption about the directory
          * the tool runs in. Only a makefile at the root decides. */
-        return row->whole_path_tail || dir[0] ? CBM_INCLUDE_PATH_GUESS : CBM_INCLUDE_PATH_FILE;
+        return row->whole_path_tail || (dir[0] && row->base_root) ? CBM_INCLUDE_PATH_GUESS
+                                                                  : CBM_INCLUDE_PATH_FILE;
     }
     /* Proof of "no file": no indexed file is the path or ends with it, so no
      * include root or run directory inside the index can supply one (absence
@@ -2383,7 +2391,8 @@ bool cbm_include_path_decides(const cbm_pipeline_ctx_t *ctx, const char *rel, CB
                               const CBMImport *imp, const cbm_gbuf_node_t **out) {
     *out = NULL;
     bool template = imp && lang == CBM_LANG_CFML && imp->kind == CBM_IMPORT_KIND_TEMPLATE;
-    if (!ctx || (!ctx->include_universe && !template) || !cbm_include_path_row(lang)) {
+    if (!ctx || (!ctx->include_universe && !template && lang != CBM_LANG_ZIG) ||
+        !cbm_include_path_row(lang)) {
         return false;
     }
     char buf[IP_PATH_MAX];
@@ -2400,7 +2409,7 @@ bool cbm_include_path_decides(const cbm_pipeline_ctx_t *ctx, const char *rel, CB
      * unknown) main's strategies propose the target, and
      * cbm_include_path_accepts judges it. A template path never falls
      * through to the symbol strategies. */
-    return template || v == CBM_INCLUDE_PATH_NO_FILE;
+    return template || lang == CBM_LANG_ZIG || v == CBM_INCLUDE_PATH_NO_FILE;
 }
 
 /* `s` ends with `tail` at a '/' boundary (or is it). */

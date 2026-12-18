@@ -1437,16 +1437,15 @@ static int jts_check_interface_call(jts_index_t *ix) {
  * edge drawn at the site afterwards never reaches the nearer method. Where
  * the count leaves one method (h35), or the nearer one overrides (k35; g35,
  * whose farther parameter is a type variable and proves nothing), the rule
- * answers. A varargs method called with more arguments (v35): the shared
- * registrar's signature does not mark varargs, so the count does not fit and
- * the rule gives no answer; the edge drawn there reaches the method. */
+ * answers. The shared registrar retains the spread parameter of v35,
+ * so the inherited method also accepts the extra arguments. */
 static int jts_check_inherited_overload(jts_index_t *ix) {
     int ok = jts_expect_none_to(ix, "viaObject35", "f35", "p35.B35.f35");
     ok &= jts_expect_none_to(ix, "viaArity35", "m35", "p35.B35.m35");
     ok &= jts_expect_engine(ix, "viaPair35", "h35", "p35.B35.h35");
     ok &= jts_expect_engine(ix, "viaOverride35", "k35", "p35.B35.k35");
     ok &= jts_expect_engine(ix, "viaGeneric35", "g35", "p35.H35.g35");
-    ok &= jts_expect_edge_to(ix, "viaVarargs35", "v35", "p35.B35.v35");
+    ok &= jts_expect_engine(ix, "viaVarargs35", "v35", "p35.B35.v35");
     return ok;
 }
 
@@ -1494,7 +1493,7 @@ static int jts_check_jvm_packages_only(jts_index_t *ix) {
 
 /* 40: a Scala file's package is a project package, so a Java call on a Scala
  * class is no library call: the engine, whose registry holds no Scala type,
- * gives no answer and the name chain draws the call as on main (runS40). A
+ * gives no answer and the exact imported receiver binds the call (runS40). A
  * class of a package no file declares stays a library type: no edge, though
  * the project has a method of the call's name (runL40). */
 static int jts_check_scala_receiver(jts_index_t *ix) {

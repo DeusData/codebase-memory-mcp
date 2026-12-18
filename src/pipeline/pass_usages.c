@@ -247,6 +247,8 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
         cbm_site_answer_t scoped = {.verdict = CBM_SITE_NO_ANSWER};
         if (!tgt && !semantic_reference && !property_read) {
             scoped = cbm_pipeline_site_bind_usage(&site, usage, src);
+            if (scoped.verdict == CBM_SITE_BLOCKED)
+                continue;
         }
 
         /* A syntactically explicit reference remains useful when exact semantic
@@ -554,6 +556,9 @@ static int pass_usages_files(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *fil
         char *module_qn = cbm_pipeline_fqn_module_dir(ctx->project_name, rel,
                                                       pu_module_is_dir(files[i].language));
 
+        cbm_registry_file_imports_begin(ctx->seq_python_exports, ctx->gbuf, ctx->project_name,
+                                        files[i].language, result, imp_keys, imp_vals, imp_count);
+
         usage_resolved += resolve_usage_edges(ctx, result, rel, module_qn, imp_keys, imp_vals,
                                               imp_count, files[i].language, site_memo);
         throw_resolved += resolve_throw_edges(ctx, result, rel, module_qn, imp_keys, imp_vals,
@@ -562,6 +567,7 @@ static int pass_usages_files(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *fil
                                         files[i].language);
 
         free(module_qn);
+        cbm_registry_import_map_cache_end();
         free_import_map(imp_keys, imp_vals, imp_count);
         if (result_owned) {
             cbm_free_result(result);

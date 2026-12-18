@@ -2881,3 +2881,14 @@ const char *cbm_template_string_text(CBMArena *a, TSNode node, const char *sourc
     }
     return cbm_arena_strndup(a, buf, pos);
 }
+
+TSNode cbm_zig_container_name(TSNode node) {
+    TSNode decl = ts_node_parent(node);
+    if (!ts_node_is_null(decl) && strcmp(ts_node_type(decl), "variable_declaration") == 0 &&
+        ts_node_named_child_count(decl) >= 2) {
+        TSNode name = ts_node_named_child(decl, 0);
+        if (strcmp(ts_node_type(name), "identifier") == 0)
+            return name;
+    }
+    return (TSNode){0};
+}

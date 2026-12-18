@@ -4,6 +4,7 @@
 #include "lang_specs.h"      // CBMLangSpec, CBMEmbeddedLangSpec, cbm_lang_spec, cbm_ts_language
 #include "tree_sitter/api.h" // TSNode, ts_node_*
 #include "foundation/constants.h"
+#include "foundation/hash_table.h"
 #include "foundation/compat.h" /* CBM_TLS */
 #include "extract_node_stack.h"
 #include <stdint.h> // uint32_t
@@ -224,7 +225,9 @@ static void emit_py_aliased_import(CBMExtractCtx *ctx, TSNode child, const char 
     const char *local = !ts_node_is_null(alias_node) ? cbm_node_text(a, alias_node, ctx->source)
                                                      : path_last(a, name);
     const char *full = mod_prefix ? python_join_from_import(a, mod_prefix, name) : name;
-    CBMImport imp = {.local_name = local, .module_path = full};
+    CBMImport imp = {.local_name = local,
+                     .module_path = full,
+                     .py_module_alias = !mod_prefix && strchr(name, '.') != NULL};
     cbm_imports_push(&ctx->result->imports, a, imp);
 }
 
@@ -468,21 +471,142 @@ static void process_py_type_checking_block(CBMExtractCtx *ctx, TSNode if_node) {
     py_drop_rebound_imports(&ctx->result->imports, first, mark, star);
 }
 
+/* An optional import in the success branch can explain a selector only
+ * when no other spelling in the file could bind the same name. Restrict
+ * this to a single direct from-import and a single ImportError handler. */
+static TSNode py_optional_import(CBMExtractCtx *ctx, TSNode stmt) {
+    TSNode none = {0};
+    TSNode branch = cbm_find_child_by_kind(stmt, "else_clause");
+    if (ts_node_is_null(branch) || ts_node_named_child_count(stmt) != 3)
+        return none;
+    TSNode handler = ts_node_named_child(stmt, 1);
+    if (strcmp(ts_node_type(handler), "except_clause") != 0 ||
+        ts_node_named_child_count(handler) != 2)
+        return none;
+    TSNode exception = ts_node_named_child(handler, 0);
+    if (strcmp(ts_node_type(exception), "identifier") != 0 ||
+        ts_node_end_byte(exception) - ts_node_start_byte(exception) != sizeof("ImportError") - 1 ||
+        memcmp(ctx->source + ts_node_start_byte(exception), "ImportError",
+               sizeof("ImportError") - 1))
+        return none;
+    TSNode block = cbm_find_child_by_kind(branch, "block");
+    if (ts_node_is_null(block) || ts_node_named_child_count(block) != 1)
+        return none;
+    TSNode imp = ts_node_named_child(block, 0);
+    return strcmp(ts_node_type(imp), "import_from_statement") == 0 &&
+                   ts_node_named_child_count(imp) == 2 && !py_import_is_wildcard(imp)
+               ? imp
+               : none;
+}
+
+typedef struct {
+    TSNode stmt;
+    bool used;
+} PyOptionalImport;
+
+/* Scan once for the file, never once per import. A parameter, assignment,
+ * competing import or any use outside an attribute receiver vetoes the
+ * file-wide binding. Neither a wildcard nor a parse error proves uniqueness. */
+static bool py_optional_check(CBMExtractCtx *ctx, CBMHashTable *names) {
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool valid = !ts_node_has_error(ctx->root);
+    while (valid) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "wildcard_import") == 0) {
+            valid = false;
+            break;
+        }
+        if (strcmp(kind, "identifier") == 0) {
+            const char *name = cbm_node_text(ctx->arena, node, ctx->source);
+            PyOptionalImport *opt = name ? cbm_ht_get(names, name) : NULL;
+            if (opt && (ts_node_start_byte(node) < ts_node_start_byte(opt->stmt) ||
+                        ts_node_start_byte(node) >= ts_node_end_byte(opt->stmt))) {
+                const char *field = ts_tree_cursor_current_field_name(&cursor);
+                if (field && strcmp(field, "object") == 0 &&
+                    strcmp(ts_node_type(ts_node_parent(node)), "attribute") == 0 &&
+                    ts_node_start_byte(node) >= ts_node_end_byte(opt->stmt))
+                    opt->used = true;
+                else
+                    cbm_ht_delete(names, name);
+            }
+        }
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor))
+                goto done;
+        }
+    }
+done:
+    ts_tree_cursor_delete(&cursor);
+    return valid;
+}
+
+static void py_optional_imports(CBMExtractCtx *ctx) {
+    CBMHashTable *names = cbm_ht_create(8);
+    if (!names)
+        return;
+    CBMImportArray *imports = &ctx->result->imports;
+    int first = imports->count;
+    bool collected = false;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode stmt = ts_tree_cursor_current_node(&cursor);
+            if (strcmp(ts_node_type(stmt), "try_statement") != 0)
+                continue;
+            TSNode imp = py_optional_import(ctx, stmt);
+            if (ts_node_is_null(imp))
+                continue;
+            int before = imports->count;
+            process_py_import_from(ctx, imp);
+            if (imports->count != before + 1)
+                continue;
+            const char *name = imports->items[before].local_name;
+            PyOptionalImport *opt = cbm_arena_alloc(ctx->arena, sizeof(*opt));
+            if (name && opt) {
+                *opt = (PyOptionalImport){.stmt = imp};
+                cbm_ht_set(names, name, opt);
+                collected = true;
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    int keep = first;
+    if (collected && py_optional_check(ctx, names)) {
+        for (int i = first; i < imports->count; i++) {
+            PyOptionalImport *opt = cbm_ht_get(names, imports->items[i].local_name);
+            if (opt && opt->used) {
+                imports->items[i].py_optional_module = true;
+                imports->items[keep++] = imports->items[i];
+            }
+        }
+    }
+    imports->count = keep;
+    cbm_ht_free(names);
+}
+
 static void parse_python_imports(CBMExtractCtx *ctx) {
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
     if (!ts_tree_cursor_goto_first_child(&cursor)) {
         ts_tree_cursor_delete(&cursor);
         return;
     }
+    bool has_try = false;
     do {
         TSNode node = ts_tree_cursor_current_node(&cursor);
         if (strcmp(ts_node_type(node), "if_statement") == 0) {
             process_py_type_checking_block(ctx, node);
+        } else if (strcmp(ts_node_type(node), "try_statement") == 0) {
+            has_try = true;
         } else {
             process_py_import_node(ctx, node, false);
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
     ts_tree_cursor_delete(&cursor);
+    if (has_try)
+        py_optional_imports(ctx);
 }
 
 /* A proven same-module function (its OWN_DEF fact and definition), and
@@ -2253,62 +2377,66 @@ static void parse_ruby_imports(CBMExtractCtx *ctx) {
 // --- Lua imports ---
 // function_call: require("X")
 
-static void parse_lua_imports(CBMExtractCtx *ctx) {
-    CBMArena *a = ctx->arena;
+/* A literal require anywhere in a file is a dependency. Only a direct
+ * assignment at file scope makes its alias available to this file's map. */
+static const char *lua_require_alias(CBMExtractCtx *ctx, TSNode call) {
+    TSNode exprs = ts_node_parent(call);
+    if (ts_node_is_null(exprs) || strcmp(ts_node_type(exprs), "expression_list") != 0 ||
+        ts_node_named_child_count(exprs) != 1)
+        return NULL;
+    TSNode assignment = ts_node_parent(exprs);
+    if (ts_node_is_null(assignment) ||
+        strcmp(ts_node_type(assignment), "assignment_statement") != 0)
+        return NULL;
+    TSNode owner = ts_node_parent(assignment);
+    if (!ts_node_is_null(owner) && strcmp(ts_node_type(owner), "variable_declaration") == 0)
+        owner = ts_node_parent(owner);
+    if (!ts_node_eq(owner, ctx->root))
+        return NULL;
+    TSNode vars = cbm_find_child_by_kind(assignment, "variable_list");
+    if (ts_node_is_null(vars) || ts_node_named_child_count(vars) != 1)
+        return NULL;
+    TSNode alias = ts_node_named_child(vars, 0);
+    return strcmp(ts_node_type(alias), "identifier") == 0
+               ? cbm_node_text(ctx->arena, alias, ctx->source)
+               : NULL;
+}
 
-    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
-    if (!ts_tree_cursor_goto_first_child(&cursor)) {
-        ts_tree_cursor_delete(&cursor);
+static void lua_import(CBMExtractCtx *ctx, TSNode node) {
+    TSNode name = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    TSNode args = ts_node_child_by_field_name(node, TS_FIELD("arguments"));
+    if (ts_node_is_null(name) || ts_node_is_null(args) || ts_node_named_child_count(args) != 1 ||
+        strcmp(ts_node_type(name), "identifier") != 0) {
         return;
     }
-    do {
+    const char *callee = cbm_node_text(ctx->arena, name, ctx->source);
+    TSNode arg = ts_node_named_child(args, 0);
+    if (!callee || strcmp(callee, "require") != 0 || strcmp(ts_node_type(arg), "string") != 0) {
+        return;
+    }
+    const char *path = strip_quotes(ctx->arena, cbm_node_text(ctx->arena, arg, ctx->source));
+    if (!path || !*path) {
+        return;
+    }
+    CBMImport imp = {.local_name = lua_require_alias(ctx, node), .module_path = path};
+    cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+}
+
+static void parse_lua_imports(CBMExtractCtx *ctx) {
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (;;) {
         TSNode node = ts_tree_cursor_current_node(&cursor);
-        // Lua: local X = require("Y") → assignment_statement or variable_declaration
-        // containing function_call(require, "Y")
-        char *text = cbm_node_text(a, node, ctx->source);
-        if (!text) {
+        if (strcmp(ts_node_type(node), "function_call") == 0)
+            lua_import(ctx, node);
+        if (ts_tree_cursor_goto_first_child(&cursor))
             continue;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                ts_tree_cursor_delete(&cursor);
+                return;
+            }
         }
-        if (strstr(text, "require") == NULL) {
-            continue;
-        }
-
-        // Simple extraction: find require("...") pattern in node text
-        const char *req = strstr(text, "require");
-        if (!req) {
-            continue;
-        }
-
-        // Find the string argument
-        const char *open = strchr(req, '(');
-        if (!open) {
-            open = strchr(req, '"');
-        }
-        if (!open) {
-            open = strchr(req, '\'');
-        }
-        if (!open) {
-            continue;
-        }
-
-        const char *q1 = strchr(open, '"');
-        const char *q2 = strchr(open, '\'');
-        if (!q1 && !q2) {
-            continue;
-        }
-        const char *start = q1 && (!q2 || q1 < q2) ? q1 : q2;
-        char delim = *start;
-        start++;
-        const char *end = strchr(start, delim);
-        if (!end) {
-            continue;
-        }
-
-        char *mod = cbm_arena_strndup(a, start, (size_t)(end - start));
-        CBMImport imp = {.local_name = path_last(a, mod), .module_path = mod};
-        cbm_imports_push(&ctx->result->imports, a, imp);
-    } while (ts_tree_cursor_goto_next_sibling(&cursor));
-    ts_tree_cursor_delete(&cursor);
+    }
 }
 
 // --- R imports: library()/require()/source() + box::use() (#218) ---
@@ -2823,6 +2951,20 @@ static void parse_haskell_imports(CBMExtractCtx *ctx) {
 // nested inside a variable_declaration, NOT a root child. The old dispatch scanned
 // root for "builtin_function" -> 0. DFS the whole tree for builtin_function nodes
 // whose text starts with @import/@cImport and take their first string argument.
+/* Only a direct file-level initializer introduces a module qualifier.
+ * Nested imports and @import("x").member still declare dependencies. */
+static const char *zig_module_alias(CBMExtractCtx *ctx, TSNode node) {
+    TSNode decl = ts_node_parent(node);
+    if (ts_node_is_null(decl) || strcmp(ts_node_type(decl), "variable_declaration") ||
+        !ts_node_eq(ts_node_parent(decl), ctx->root) || ts_node_named_child_count(decl) != 2 ||
+        !ts_node_eq(ts_node_named_child(decl, 1), node))
+        return NULL;
+    TSNode name = ts_node_named_child(decl, 0);
+    if (strcmp(ts_node_type(name), "identifier"))
+        return NULL;
+    return cbm_node_text(ctx->arena, name, ctx->source);
+}
+
 static void parse_zig_imports(CBMExtractCtx *ctx) {
     CBMArena *a = ctx->arena;
     TSNodeStack stack;
@@ -2838,7 +2980,9 @@ static void parse_zig_imports(CBMExtractCtx *ctx) {
                 if (find_first_descendant_of(node, "string", &str)) {
                     char *path = strip_quotes(a, cbm_node_text(a, str, ctx->source));
                     if (path && path[0]) {
-                        CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
+                        CBMImport imp = {.local_name =
+                                             bf[1] == 'i' ? zig_module_alias(ctx, node) : NULL,
+                                         .module_path = path};
                         cbm_imports_push(&ctx->result->imports, a, imp);
                     }
                 }
