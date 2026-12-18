@@ -170,9 +170,9 @@ static int gbuf_named(const cbm_gbuf_t *gb, const char *name) {
 TEST(gbuf_typed_only_node_not_found_by_name) {
     /* Name-strategy exclusion (cbm.h CBM_PROP_TYPED_ONLY): a node only typed
      * rules reach is found by qualified name and by label, never by name, so a
-     * resolver that looks names up in the buffer answers as before the node
-     * existed. The mark is followed through insertion, an upsert that clears or
-     * sets it, and a merge that clears or sets it or adds a marked node. */
+     * resolver that looks names up in the buffer answers as it does without
+     * the node. The mark is followed through insertion, an upsert that clears
+     * or sets it, and a merge that clears or sets it or adds a marked node. */
     const char *marked = "{\"generated\":\"local\",\"typed_only\":\"true\"}";
     const char *const in_text[] = {"{\"docstring\":\"typed_only true\"}",
                                    "{\"note\":\"\\\"typed_only\\\":\\\"true\\\"\"}"};
@@ -200,8 +200,8 @@ TEST(gbuf_typed_only_node_not_found_by_name) {
                   0);
     }
     ASSERT_EQ(gbuf_named(gb, "close"), 3);
-    /* A generated member main has (a record's accessor, qn-only in the
-     * registry) is main's own node: it stays listed by name. */
+    /* A generated member (a record's accessor, qn-only in the registry)
+     * stays listed by name. */
     ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "close", "m.Rec.close", "m.ts", 12, 12,
                                    "{\"generated\":\"record\"}"),
               0);
