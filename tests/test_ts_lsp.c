@@ -2479,6 +2479,87 @@ TEST(tslsp_crossfile_new_expression_receiver_issue1354) {
     PASS();
 }
 
+/* `import { Svc } from './svc'; Svc.create()`: a static method of an imported
+ * class. The import binding names the class, not a namespace, so the method
+ * lives under `test.svc.Svc` rather than `test.svc`. The call and the method
+ * called on its declared return type must resolve as they do when the class is
+ * declared in the calling file; a namespace import keeps module semantics. */
+TEST(tslsp_crossfile_imported_class_static_method) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.svc.Svc",
+         .short_name = "Svc",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .method_names_str = "run|create"},
+        {.qualified_name = "test.svc.Svc.run",
+         .short_name = "run",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .receiver_type = "test.svc.Svc",
+         .return_types = "string"},
+        {.qualified_name = "test.svc.Svc.create",
+         .short_name = "create",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .receiver_type = "test.svc.Svc",
+         .return_types = "test.svc.Svc"},
+        {.qualified_name = "test.svc.helper",
+         .short_name = "helper",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc"},
+        {.qualified_name = "test.main.viaLocal",
+         .short_name = "viaLocal",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaChain",
+         .short_name = "viaChain",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaNamespace",
+         .short_name = "viaNamespace",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"Svc", "M"};
+    const char *imp_qns[] = {"test.svc", "test.svc"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    ASSERT_NOT_NULL(reg);
+
+    const char *main_src = "import { Svc } from './svc';\n"
+                           "import * as M from './svc';\n"
+                           "export function viaLocal() { const s = Svc.create(); s.run(); }\n"
+                           "export function viaChain() { Svc.create().run(); }\n"
+                           "export function viaNamespace() { M.helper(); }\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross_with_registry(&arena, main_src, (int)strlen(main_src), "test.main", false,
+                                       false, false, reg, defs, NDEFS, imp_names, imp_qns, 2, NULL,
+                                       &out);
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaLocal", "test.svc.Svc.create", "lsp_ts_namespace"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaLocal", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaChain", "test.svc.Svc.create", "lsp_ts_namespace"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaChain", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaNamespace", "test.svc.helper", "lsp_ts_namespace"));
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* Issue #1354, file named after its class: `Conn.ts` exports `class Conn`, so
  * the imported module QN `test.Conn` already ends in `.Conn`. The spelling was
  * read as an already-qualified symbol QN and the receiver typed as the MODULE,
@@ -6478,6 +6559,7 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_crossfile_imported_generic_method);
     RUN_TEST(tslsp_crossfile_new_expression_receiver_issue1354);
     RUN_TEST(tslsp_crossfile_same_name_file_receiver_issue1354);
+    RUN_TEST(tslsp_crossfile_imported_class_static_method);
     RUN_TEST(tslsp_param_property_this_dispatch_issue514);
     RUN_TEST(tslsp_field_new_initializer_issue514);
     RUN_TEST(tslsp_crossfile_param_property_issue514);
