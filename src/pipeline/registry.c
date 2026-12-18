@@ -2521,12 +2521,51 @@ static const char *same_module_candidate(const cbm_registry_t *r, const char *mo
     return NULL;
 }
 
+/* Compare the actual target file, including the directory of relative
+ * imports. A bare package name alone cannot justify an arbitrary suffix hit. */
+static bool js_module_matches(const char *rel, const char *path, const char *target) {
+    if (!rel || !path || !*path || !target)
+        return false;
+    if (specifier_is_relative(path)) {
+        const char *slash = strrchr(rel, '/');
+        size_t prefix = slash ? (size_t)(slash - rel + 1) : 0;
+        while (strncmp(path, "../", 3) == 0 || strcmp(path, "..") == 0) {
+            if (!prefix)
+                return false;
+            --prefix;
+            while (prefix && rel[prefix - 1] != '/')
+                --prefix;
+            path += path[2] ? 3 : 2;
+        }
+        if (strncmp(path, "./", 2) == 0)
+            path += 2;
+        if (strncmp(rel, target, prefix))
+            return false;
+        target += prefix;
+    } else {
+        target = path_basename(target);
+    }
+    size_t n = strlen(path);
+    if (strncmp(target, path, n))
+        return false;
+    const char *tail = target + n;
+    if (!*tail)
+        return true;
+    if (!strncmp(tail, "/index.", 7))
+        tail += 6;
+    else if (!n && !strncmp(tail, "index.", 6))
+        tail += 5;
+    return !strcmp(tail, ".js") || !strcmp(tail, ".ts") || !strcmp(tail, ".cjs") ||
+           !strcmp(tail, ".mjs") || !strcmp(tail, ".tsx") || !strcmp(tail, ".jsx");
+}
+
 /* A file-level match cannot see a shadowing local. A destructured member
  * can keep a name guess only in its producer's own module (#3213). Never
  * veto a semantic answer, such as a method on a typed return value. */
 bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const CBMCall *call,
-                                const CBMCallArray *calls, const cbm_resolution_t *res,
-                                const char **keys, const char **vals, int count) {
+                                const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
+                                const cbm_resolution_t *res, const char **keys, const char **vals,
+                                int count) {
     int index = call->js_producer_call;
     if ((!index && !call->callee_is_locally_bound) || !js_ts_family(lang) || !res->qualified_name ||
         !res->strategy) {
@@ -2535,9 +2574,28 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
     bool same_file = strcmp(res->strategy, "same_module") == 0;
     bool file_match = same_file || strcmp(res->strategy, "import_map") == 0 ||
                       strcmp(res->strategy, "import_map_suffix") == 0;
+    const CBMCallArray *calls = &file->calls;
+    if (call->js_loader && (file_match || weak_short_name_strategy(res->strategy))) {
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(graph, res->qualified_name);
+        if (!node || !node->file_path)
+            return true;
+        if (index < 0 && index >= -file->imports.count)
+            return !js_module_matches(rel, file->imports.items[-index - 1].module_path,
+                                      node->file_path);
+        if (index > 0 && index <= calls->count)
+            return !js_module_matches(rel, calls->items[index - 1].first_string_arg,
+                                      node->file_path);
+        for (int i = 0; i < file->imports.count; i++) {
+            const CBMImport *imp = &file->imports.items[i];
+            if (imp->local_name && !strcmp(imp->local_name, call->callee_name) &&
+                js_module_matches(rel, imp->module_path, node->file_path))
+                return false;
+        }
+        return true;
+    }
     if (!index) {
         /* Keep the weak-name guard even when we know a local callback or import. */
-        return file_match && !(same_file ? call->js_local_target : call->js_loader);
+        return file_match && !(same_file && call->js_local_target);
     }
     if (!file_match && !weak_short_name_strategy(res->strategy))
         return false;

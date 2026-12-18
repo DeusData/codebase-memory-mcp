@@ -2423,6 +2423,32 @@ TEST(parallel_tsx_lexical_calls_issue3213) {
         CBMLanguage lang;
         const char *source;
     } inputs[] = {
+        {"origins.ts", CBM_LANG_TYPESCRIPT,
+         "function builder(){ const emit = () => 1; return emit; }\n"
+         "function invoke(done: () => void){ done(); }\n"
+         "function done() {}\n"
+         "function load(){return require('./source');}\n"
+         "function reload(){const p = require.resolve('./source'); return require(p);}\n"
+         "function hidden(){let exports; run(() => {const exports = require('./source');}); return "
+         "exports;}\n"
+         "function indirect(){let exports; run(() => { exports = require('./source'); }); return "
+         "exports;}\n"
+         "export function Run(){ const emit = builder(); emit(); invoke(done);\n"
+         " const {open, stray} = load(); open(); stray();\n"
+         " const {close} = reload(); close(); const {reset} = indirect(); reset(); }\n"
+         "export function Hidden(){ const {open} = hidden(); open(); }\n"
+         "export function Shadow(done: () => void){const emit = other(); emit(); done();}\n"},
+        {"source.js", CBM_LANG_JAVASCRIPT,
+         "exports.open = function open() {}; exports.close = function close() {};\n"
+         "exports.reset = function reset() {};\n"},
+        {"unrelated.js", CBM_LANG_JAVASCRIPT, "function stray() {} function outsider() {}\n"},
+        {"consumer.js", CBM_LANG_JAVASCRIPT,
+         "function use(){const outsider = require('outsider'); outsider();}\n"},
+        {"helpers.js", CBM_LANG_JAVASCRIPT,
+         "function build(){ function tick() {} return {tick}; } module.exports.build = build;\n"},
+        {"use.js", CBM_LANG_JAVASCRIPT,
+         "const {build} = require('./helpers');\n"
+         "function consume(){ const {tick} = build(); tick(); }\n"},
         {"factory.ts", CBM_LANG_TYPESCRIPT,
          "const createApp = () => { return function destroy() {} };\n"
          "function makeClass() { class Gateway {} return Gateway; }\n"
@@ -2474,6 +2500,17 @@ TEST(parallel_tsx_lexical_calls_issue3213) {
         const char *to;
         int expected;
     } edges[] = {
+        {"app.origins.Run", "app.origins.emit", 1},
+        {"app.origins.invoke", "app.origins.done", 1},
+        {"app.origins.Shadow", "app.origins.emit", 0},
+        {"app.origins.Shadow", "app.origins.done", 0},
+        {"app.origins.Run", "app.source.open", 1},
+        {"app.origins.Hidden", "app.source.open", 0},
+        {"app.origins.Run", "app.source.close", 1},
+        {"app.origins.Run", "app.source.reset", 1},
+        {"app.origins.Run", "app.unrelated.stray", 0},
+        {"app.consumer.use", "app.unrelated.outsider", 0},
+        {"app.use.consume", "app.helpers.tick", 1},
         {"app.factory.Run", "app.factory.destroy", 1},
         {"app.factory.Run", "app.factory.Gateway", 1},
         {"app.factory.Run", "app.factory.wrong", 0},

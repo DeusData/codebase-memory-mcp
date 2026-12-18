@@ -3166,10 +3166,204 @@ static TSNode js_module_function(CBMExtractCtx *ctx, const char *name, uint32_t 
     return found;
 }
 
+static bool js_identifier_name(CBMExtractCtx *ctx, TSNode id, char name[CBM_SZ_256]) {
+    if (ts_node_is_null(id) || strcmp(ts_node_type(id), "identifier") != 0)
+        return false;
+    uint32_t start = ts_node_start_byte(id), end = ts_node_end_byte(id);
+    if (end > (uint32_t)ctx->source_len || end - start >= CBM_SZ_256)
+        return false;
+    memcpy(name, ctx->source + start, end - start);
+    name[end - start] = 0;
+    return true;
+}
+
+static CBMLexicalBinding *js_identifier_binding(CBMExtractCtx *ctx, const WalkState *state,
+                                                TSNode id) {
+    char name[CBM_SZ_256];
+    return js_identifier_name(ctx, id, name) ? js_binding_at(state, name, ts_node_start_byte(id))
+                                             : NULL;
+}
+
+static bool js_same_binding(CBMExtractCtx *ctx, const WalkState *state, TSNode a, TSNode b) {
+    const CBMLexicalBinding *binding = js_identifier_binding(ctx, state, a);
+    return binding && binding == js_identifier_binding(ctx, state, b);
+}
+
+/* Keep a reference to an existing literal, never a copy of the path.
+ * Negative indices name imports, positive indices name require.resolve calls. */
+static int js_require_origin(CBMExtractCtx *ctx, const WalkState *state, TSNode call,
+                             TSNode resolved, uint32_t *budget) {
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (ts_node_is_null(args))
+        return 0;
+    TSNode arg = ts_node_named_child(args, 0);
+    if (ts_node_is_null(arg))
+        return 0;
+    if (!strcmp(ts_node_type(arg), "string")) {
+        uint32_t start = ts_node_start_byte(arg), end = ts_node_end_byte(arg);
+        if (end <= start + 2 || end > (uint32_t)ctx->source_len)
+            return 0;
+        for (int i = 0; *budget && i < ctx->result->imports.count; i++) {
+            --*budget;
+            const char *path = ctx->result->imports.items[i].module_path;
+            if (path && strlen(path) == end - start - 2 &&
+                !memcmp(ctx->source + start + 1, path, end - start - 2))
+                return -(i + 1);
+        }
+    } else if (!ts_node_is_null(resolved) && !strcmp(ts_node_type(arg), "identifier")) {
+        TSNode decl = ts_node_parent(resolved);
+        TSNode id = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+        if (ts_node_is_null(id) || !js_same_binding(ctx, state, id, arg))
+            return 0;
+        for (int i = 0; *budget && i < ctx->result->calls.count; i++) {
+            --*budget;
+            const CBMCall *site = &ctx->result->calls.items[i];
+            if (site->site_start_byte == ts_node_start_byte(resolved) && site->first_string_arg)
+                return i + 1;
+        }
+    }
+    return 0;
+}
+
+static bool js_next_node(TSTreeCursor *cursor, bool descend) {
+    if (descend && ts_tree_cursor_goto_first_child(cursor))
+        return true;
+    while (!ts_tree_cursor_goto_next_sibling(cursor))
+        if (!ts_tree_cursor_goto_parent(cursor))
+            return false;
+    return true;
+}
+
+/* Built-in names can be declared locally but are filtered out of the binding
+ * table. Reuse the cursor to prove a single unshadowed local without storing
+ * more bindings. Decline any other use that could hide or replace the value. */
+static bool js_returned_assignment(CBMExtractCtx *ctx, const WalkState *state, TSNode body,
+                                   TSNode assigned, TSNode returned, TSTreeCursor *cursor,
+                                   uint32_t *budget) {
+    if (ts_node_is_null(returned) || strcmp(ts_node_type(returned), "identifier") ||
+        strcmp(ts_node_type(assigned), "identifier"))
+        return false;
+    const CBMLexicalBinding *binding = js_identifier_binding(ctx, state, assigned);
+    if (binding)
+        return binding == js_identifier_binding(ctx, state, returned);
+    char name[CBM_SZ_256];
+    if (!js_identifier_name(ctx, returned, name) || !cbm_is_keyword(name, ctx->language) ||
+        !js_matches_name(ctx, assigned, name))
+        return false;
+    bool declared = false;
+    ts_tree_cursor_reset(cursor, body);
+    while (js_next_node(cursor, true)) {
+        if (!*budget)
+            return false;
+        --*budget;
+        TSNode node = ts_tree_cursor_current_node(cursor);
+        if (ts_node_eq(node, returned) || !ts_node_is_named(node) || ts_node_child_count(node) ||
+            !js_matches_name(ctx, node, name))
+            continue;
+        TSNode parent = ts_node_parent(node);
+        if (ts_node_eq(node, assigned) && !strcmp(ts_node_type(parent), "assignment_expression"))
+            continue;
+        if (declared || strcmp(ts_node_type(parent), "variable_declarator") ||
+            !ts_node_eq(ts_node_child_by_field_name(parent, TS_FIELD("name")), node) ||
+            !ts_node_eq(ts_node_parent(ts_node_parent(parent)), body) ||
+            ts_node_start_byte(node) > ts_node_start_byte(assigned))
+            return false;
+        declared = true;
+    }
+    return declared;
+}
+
+/* Trace direct returns and one local assignment. Ignore unrelated requires
+ * and reject ambiguous results rather than treating a wrapper name as proof. */
+static int js_factory_module(CBMExtractCtx *ctx, const WalkState *state, TSNode fn,
+                             const char *producer, uint32_t *budget) {
+    TSNode body =
+        ts_node_is_null(fn) ? ctx->root : ts_node_child_by_field_name(fn, TS_FIELD("body"));
+    if (ts_node_is_null(body))
+        return 0;
+    TSNode resolved = {0}, assigned = {0}, returned = {0}, required = {0};
+    TSTreeCursor cursor = ts_tree_cursor_new(body);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    while (more && *budget) {
+        --*budget;
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        if (ts_node_is_null(fn) && !strcmp(kind, "variable_declarator")) {
+            TSNode pattern = ts_node_child_by_field_name(node, TS_FIELD("name"));
+            if (!ts_node_is_null(pattern) && !strcmp(ts_node_type(pattern), "object_pattern")) {
+                TSNode value = ts_node_child_by_field_name(node, TS_FIELD("value"));
+                if (!ts_node_is_null(value) && !strcmp(ts_node_type(value), "call_expression") &&
+                    js_matches_name(ctx, ts_node_child_by_field_name(value, TS_FIELD("function")),
+                                    "require")) {
+                    for (uint32_t i = 0; *budget && i < ts_node_named_child_count(pattern); ++i) {
+                        --*budget;
+                        TSNode key = ts_node_named_child(pattern, i);
+                        if (js_matches_name(ctx, key, producer)) {
+                            required = value;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (!ts_node_is_null(required))
+                break;
+        }
+        if (!ts_node_is_null(fn) && !strcmp(kind, "return_statement") &&
+            ts_node_eq(ts_node_parent(node), body)) {
+            if (!ts_node_is_null(returned)) {
+                required = (TSNode){0};
+                break;
+            }
+            returned = ts_node_named_child(node, 0);
+        }
+        if (!ts_node_is_null(fn) && !strcmp(kind, "call_expression")) {
+            TSNode callee = ts_node_child_by_field_name(node, TS_FIELD("function"));
+            TSNode parent = ts_node_parent(node);
+            if (js_matches_name(ctx, callee, "require.resolve") &&
+                !strcmp(ts_node_type(parent), "variable_declarator"))
+                resolved = node;
+            if (js_matches_name(ctx, callee, "require") &&
+                !js_binding_at(state, "require", ts_node_start_byte(callee))) {
+                TSNode value = node;
+                if (!strcmp(ts_node_type(parent), "as_expression")) {
+                    value = parent;
+                    parent = ts_node_parent(parent);
+                }
+                if (ts_node_eq(returned, value)) {
+                    required = node;
+                    assigned = (TSNode){0};
+                } else if (!strcmp(ts_node_type(parent), "assignment_expression") ||
+                           !strcmp(ts_node_type(parent), "variable_declarator")) {
+                    if (!ts_node_is_null(required)) {
+                        required = (TSNode){0};
+                        break;
+                    }
+                    required = node;
+                    assigned = ts_node_named_child(parent, 0);
+                    if (ts_node_is_null(assigned)) {
+                        required = (TSNode){0};
+                        break;
+                    }
+                }
+            }
+        }
+        bool descend = !ts_node_is_null(fn) || !strcmp(kind, "lexical_declaration") ||
+                       !strcmp(kind, "variable_declaration") || !strcmp(kind, "export_statement");
+        more = js_next_node(&cursor, descend);
+    }
+    bool valid = !ts_node_is_null(required) &&
+                 (ts_node_is_null(assigned) ||
+                  js_returned_assignment(ctx, state, body, assigned, returned, &cursor, budget));
+    ts_tree_cursor_delete(&cursor);
+    if (!valid)
+        return 0;
+    return js_require_origin(ctx, state, required, resolved, budget);
+}
+
 /* Accept a direct returned definition, or a returned identifier declared in
  * this body. A same-named helper somewhere inside the factory is insufficient. */
-static bool js_returns_definition(CBMExtractCtx *ctx, TSNode fn, const char *name,
-                                  uint32_t *budget) {
+static bool js_returns_definition(CBMExtractCtx *ctx, const WalkState *state, TSNode fn,
+                                  const char *name, uint32_t *budget) {
     TSNode body = ts_node_child_by_field_name(fn, TS_FIELD("body"));
     if (ts_node_is_null(body))
         return false;
@@ -3190,8 +3384,14 @@ static bool js_returns_definition(CBMExtractCtx *ctx, TSNode fn, const char *nam
                 defined = returned = true;
                 break;
             }
-            if (strcmp(type, "identifier") == 0 && js_matches_name(ctx, value, name))
+            if (strcmp(type, "identifier") == 0 && js_matches_name(ctx, value, name)) {
                 returned = true;
+                const CBMLexicalBinding *local =
+                    js_binding_at(state, name, ts_node_start_byte(value));
+                TSNode def = js_binding_function(ctx, local);
+                if (!ts_node_is_null(def) && node_contains(body, def))
+                    defined = true;
+            }
         } else if ((strcmp(kind, "class_declaration") == 0 ||
                     strcmp(kind, "function_declaration") == 0) &&
                    js_matches_name(ctx, ts_node_child_by_field_name(stmt, TS_FIELD("name")), name))
@@ -3208,19 +3408,12 @@ static CBMLexicalBinding *js_result_binding(CBMExtractCtx *ctx, const WalkState 
         !ts_node_eq(value, ts_node_child_by_field_name(decl, TS_FIELD("value"))))
         return NULL;
     TSNode id = ts_node_child_by_field_name(decl, TS_FIELD("name"));
-    if (ts_node_is_null(id) || strcmp(ts_node_type(id), "identifier") != 0)
-        return NULL;
-    uint32_t start = ts_node_start_byte(id), end = ts_node_end_byte(id);
-    char name[CBM_SZ_256];
-    if (end > (uint32_t)ctx->source_len || end - start >= sizeof(name))
-        return NULL;
-    memcpy(name, ctx->source + start, end - start);
-    name[end - start] = 0;
-    CBMLexicalBinding *target = js_binding_at(state, name, start);
-    return target && target->js_name_byte == start + 1 ? target : NULL;
+    CBMLexicalBinding *target = js_identifier_binding(ctx, state, id);
+    return target && target->js_name_byte == ts_node_start_byte(id) + 1 ? target : NULL;
 }
 
-static void js_note_local_targets(CBMExtractCtx *ctx, const WalkState *state) {
+static void js_note_local_targets(CBMExtractCtx *ctx, const WalkState *state,
+                                  const uint32_t *owners, int32_t *origins) {
     /* Bound repeated sibling scans to linear work per script. On exhaustion
      * retain the ordinary shadowing rules for unproven targets. */
     uint32_t budget = ts_node_end_byte(ctx->root) - ts_node_start_byte(ctx->root);
@@ -3236,20 +3429,26 @@ static void js_note_local_targets(CBMExtractCtx *ctx, const WalkState *state) {
                                                                call->site_end_byte);
         if (ts_node_is_null(value) || strcmp(ts_node_type(value), "call_expression") != 0)
             continue;
+        int local = i - state->call_start_index;
+        if (owners && owners[local]) {
+            if (ts_node_is_null(fn))
+                fn = js_module_function(ctx, call->callee_name, &budget);
+            origins[local] = js_factory_module(ctx, state, fn, call->callee_name, &budget);
+        }
         CBMLexicalBinding *target = js_result_binding(ctx, state, value);
         if (target && target->names_no_definition && !target->js_loader &&
             target->scope_id != state->root_lexical_scope_id) {
             if (ts_node_is_null(fn))
                 fn = js_module_function(ctx, call->callee_name, &budget);
-            if (!ts_node_is_null(fn) && js_returns_definition(ctx, fn, target->name, &budget))
+            if (!ts_node_is_null(fn) &&
+                js_returns_definition(ctx, state, fn, target->name, &budget))
                 target->js_local_target = true;
         }
         for (int j = 0; call->args && j < call->arg_count; ++j) {
             const char *arg = call->args[j].expr;
-            if (!arg || !*arg)
-                continue;
-            CBMLexicalBinding *actual = js_binding_at(state, arg, call->site_start_byte);
-            if (ts_node_is_null(js_binding_function(ctx, actual)))
+            if (!arg || !*arg ||
+                !(isalpha((unsigned char)*arg) || *arg == '_' || *arg == '$' ||
+                  (unsigned char)*arg >= 128))
                 continue;
             if (ts_node_is_null(fn))
                 fn = js_module_function(ctx, call->callee_name, &budget);
@@ -3265,6 +3464,11 @@ static void js_note_local_targets(CBMExtractCtx *ctx, const WalkState *state) {
             if (ts_node_is_null(id))
                 id = param;
             if (!js_matches_name(ctx, id, arg))
+                continue;
+            CBMLexicalBinding *actual = js_binding_at(state, arg, call->site_start_byte);
+            TSNode callback =
+                actual ? js_binding_function(ctx, actual) : js_module_function(ctx, arg, &budget);
+            if (ts_node_is_null(callback))
                 continue;
             CBMLexicalBinding *formal = js_binding_at(state, arg, ts_node_start_byte(id));
             if (formal && formal->js_name_byte == ts_node_start_byte(id) + 1)
@@ -3286,8 +3490,13 @@ static void js_note_local_targets(CBMExtractCtx *ctx, const WalkState *state) {
  * nested definition always keeps its edge. On an allocation failure nothing is
  * flagged, which costs a suppression and never a true edge. */
 static void flag_js_locally_bound_callees(CBMExtractCtx *ctx, const WalkState *state) {
-    js_note_local_targets(ctx, state);
-    const uint32_t *owners = js_bind_factory_calls(ctx, state);
+    uint32_t *owners = js_bind_factory_calls(ctx, state);
+    /* Sorting is finished. Reuse the order array for module origins. */
+    size_t count = ctx->result->calls.count - state->call_start_index;
+    int32_t *origins = owners ? (int32_t *)(owners + count) : NULL;
+    if (origins)
+        memset(origins, 0, count * sizeof(*origins));
+    js_note_local_targets(ctx, state, owners, origins);
     for (int i = state->call_start_index; i < ctx->result->calls.count; i++) {
         CBMCall *call = &ctx->result->calls.items[i];
         const char *name = call->callee_name;
@@ -3332,8 +3541,15 @@ static void flag_js_locally_bound_callees(CBMExtractCtx *ctx, const WalkState *s
             scope_id = scope->lookup_parent_id;
         }
         /* Publish a file-wide call index after all block-local lookups. */
-        if (call->js_producer_call)
-            call->js_producer_call += state->call_start_index;
+        if (call->js_producer_call) {
+            int origin = origins ? origins[call->js_producer_call - 1] : 0;
+            if (origin) {
+                call->js_loader = true;
+                call->js_producer_call = origin;
+            } else {
+                call->js_producer_call += state->call_start_index;
+            }
+        }
     }
 }
 

@@ -1422,8 +1422,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                              res.strategy)) ||
         cbm_suppress_weak_local_binding_call(suppress_weak_local_binding,
                                              call->callee_is_locally_bound, res.strategy) ||
-        cbm_js_binding_contradicts(ctx->registry, lang, call, &result->calls, &res, imp_keys,
-                                   imp_vals, imp_count) ||
+        cbm_js_binding_contradicts(ctx->registry, lang, call, result, ctx->gbuf, rel, &res,
+                                   imp_keys, imp_vals, imp_count) ||
         cbm_go_suppress_weak_method_match(lang == CBM_LANG_GO, call->is_method, res.strategy,
                                           res.confidence) ||
         /* Import-binding suppression (#2127): an external `from m import f`

@@ -303,8 +303,9 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   const char *scope_qn, bool caller_test);
 /* JS/TS lexical ownership check for the plain CALLS fallback in both resolvers. */
 bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const CBMCall *call,
-                                const CBMCallArray *calls, const cbm_resolution_t *res,
-                                const char **keys, const char **vals, int count);
+                                const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
+                                const cbm_resolution_t *res, const char **keys, const char **vals,
+                                int count);
 /* The test verdict of the code making a reference, by the same three rules the
  * registry ranks candidates with: the extractor's verdict stored on the
  * caller's node (cbm_node_is_test), the extractor's file rule
