@@ -55,6 +55,48 @@ enum {
  * step's implicit external scope for Java). */
 bool cbm_java_lang_type(const char *name, size_t len);
 
+/* ── The JVM member-type walk (JLS 8.5), shared by the Java and Kotlin
+ * engines (cbm_jvm_inherited_member) ── */
+
+/* The kinds of supertype a walk met that the registry does not hold. */
+enum {
+    /* Rule (i): a spelling that cannot be read as a type name, or on a
+     * closure run a qualified spelling of a type the run's index holds and
+     * the closure's registry lacks (CBM_JVM_UNSEEN_CLOSURE as well). No answer
+     * rests on it. */
+    CBM_JVM_UNSEEN_PROJECT = 1u << 0,
+    /* Rule (ii), known outside the project: a qualified spelling in another
+     * package (an import's target, a full qualification), or a java.lang name. */
+    CBM_JVM_UNSEEN_EXTERNAL = 1u << 1,
+    /* Rule (ii), no project type, package unknown: a bare spelling no scope
+     * of its file placed (an on-demand import's, or a library's). */
+    CBM_JVM_UNSEEN_UNKNOWN = 1u << 2,
+    /* With CBM_JVM_UNSEEN_PROJECT: a type the index holds, the closure lacks. */
+    CBM_JVM_UNSEEN_CLOSURE = 1u << 3,
+    /* Rule (ii), in a project package outside the index: a qualified spelling
+     * of a project package whose type the index does not hold (a library type
+     * in a split package, a generated or excluded source). A full run's
+     * registry holds every indexed type, so there it is every such spelling. */
+    CBM_JVM_UNSEEN_PACKAGE = 1u << 4,
+};
+
+/* The memos of cbm_jvm_inherited_member for one file's run (an engine context
+ * holds one and frees it with cbm_jvm_member_walk_done): CBMHashTables made
+ * once the registry is complete and dropped when its type count changes.
+ * walk_memo: the walk's answer per (class, simple name). unseen_memo: the
+ * unseen kinds of a class's ancestry, per class, for a name no type declares
+ * as a member. Both are functions of the registry the run reads (the file's
+ * own overlay chained to the shared registry), so they live and die with the
+ * file's context and no file sees another's. */
+typedef struct CBMJvmMemberWalk {
+    void *walk_memo;
+    int walk_memo_types;
+    void *unseen_memo;
+    int unseen_memo_types;
+} CBMJvmMemberWalk;
+
+void cbm_jvm_member_walk_done(CBMJvmMemberWalk *w);
+
 /* Per-file resolution context. */
 typedef struct {
     CBMArena *arena;
@@ -97,18 +139,13 @@ typedef struct {
     int step0_memo_types;
     unsigned class_epoch; /* changes with every push and pop of the enclosing classes */
     bool step0_ready;
-    /* java_inherited_member per (class, simple name), for this file only
+    /* The member-type walk's memos, for this file only
      * (java_inherited_member_ctx): made and dropped as step0_memo. */
-    void *walk_memo;
-    int walk_memo_types;
+    CBMJvmMemberWalk member_walk;
     /* The inherited rule's answer per (declaring class, method name, argument
-     * count) (java_inherited_unique): made and dropped as walk_memo. */
+     * count) (java_inherited_unique): made and dropped as the walk's memo. */
     void *inherit_memo;
     int inherit_memo_types;
-    /* The unseen kinds of a class's ancestry (java_class_unseen): made and
-     * dropped as walk_memo. */
-    void *unseen_memo;
-    int unseen_memo_types;
 
     /* While signatures are patched: the registered functions' QNs, by name
      * (overloads share a QN). NULL func_names: a scan answers instead. */
@@ -245,6 +282,32 @@ typedef struct CBMJavaProjectPackages {
      * by the receiver's library check only. NULL: none. */
     bool (*jvm_declared)(const void *ud, const char *package, size_t len);
 } CBMJavaProjectPackages;
+
+/* The member type `name` that the type `cls` inherits from a supertype (JLS
+ * 8.5), with the memos of `w` once `ready` (the registry is complete).
+ * *unnamed: the name is a member whose QN two types share (no answer can
+ * name it). *unseen: the kinds (CBM_JVM_UNSEEN_*) of the supertypes met that
+ * `reg` does not hold, judged with `packages` (NULL: the packages `reg`
+ * records). NULL when no supertype declares the name. */
+const char *cbm_jvm_inherited_member(CBMJvmMemberWalk *w, bool ready, const CBMTypeRegistry *reg,
+                                     CBMArena *arena, const char *cls, const char *name,
+                                     const CBMJavaProjectPackages *packages, bool *unnamed,
+                                     unsigned *unseen);
+
+/* The member-type index entries of a nested type definition whose owner the
+ * collector named (its receiver_type): the member under its owner and the
+ * owner under the member. Nothing for any other definition. */
+void cbm_jvm_register_member_links(CBMArena *arena, CBMTypeRegistry *reg, const CBMLSPDef *d);
+
+/* The packages the types of `defs` are declared in, recorded in `reg` (the
+ * judge of an unseen supertype reads them when no package table is given). */
+void cbm_jvm_register_packages(CBMArena *arena, CBMTypeRegistry *reg, const CBMLSPDef *defs,
+                               int def_count);
+
+/* The member-type names of the types registered in `reg` from `from` on
+ * (cbm_jvm_inherited_member skips its walk for any other name); with `seal`,
+ * the mark that `reg` records every such name. */
+void cbm_jvm_mark_member_names(CBMTypeRegistry *reg, CBMArena *arena, int from, bool seal);
 
 /* cbm_run_java_lsp_cross with the run's project packages (NULL: as
  * cbm_run_java_lsp_cross), so a receiver of a library type is told apart

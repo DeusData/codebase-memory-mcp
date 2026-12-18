@@ -277,6 +277,10 @@ bool cbm_ti_graph_has_name(cbm_ti_graph_t *g, const char *name, bool *ok) {
         *ok = false;
         return false;
     }
+    /* Unmarked nodes first (cbm_store_nodes_prefer_unmarked) would only drop
+     * typed-only rows beside an unmarked one, so whether any row is left
+     * never changes: not asked. A name only a typed-only node carries is
+     * still a name the head defines. */
     cbm_store_free_nodes(rows, count);
     const char *key = cbm_arena_strdup(&g->arena, name);
     if (!key) {

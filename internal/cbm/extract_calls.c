@@ -3703,9 +3703,15 @@ static const char *rust_axum_route_handler(CBMExtractCtx *ctx, TSNode arg) {
         return NULL;
     }
     TSNode handler = ts_node_named_child(inner, 0);
-    return strcmp(ts_node_type(handler), "identifier") == 0
+    const char *hk = ts_node_type(handler);
+    return (strcmp(hk, "identifier") == 0 || strcmp(hk, "scoped_identifier") == 0)
                ? cbm_node_text(ctx->arena, handler, ctx->source)
                : NULL;
+}
+
+static bool is_comment_arg_kind(const char *kind) {
+    return kind && (strcmp(kind, "comment") == 0 || strcmp(kind, "line_comment") == 0 ||
+                    strcmp(kind, "block_comment") == 0);
 }
 
 static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
@@ -3717,10 +3723,28 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
      * middleware was written inline, because an arrow function matches none of
      * the kinds below. Nothing that follows a handler matches them either — an
      * options argument is an object node — so the last match is the handler. */
-    const char *handler = NULL;
     uint32_t nc = ts_node_named_child_count(args);
+    uint32_t non_comment_args = 0;
+    TSNode first_arg = {0};
+    TSNode second_arg = {0};
+    for (uint32_t ai = 0; ai < nc; ai++) {
+        TSNode child = ts_node_named_child(args, ai);
+        if (is_comment_arg_kind(ts_node_type(child))) {
+            continue;
+        }
+        if (non_comment_args == 0) {
+            first_arg = child;
+        } else if (non_comment_args == SKIP_ONE) {
+            second_arg = child;
+        }
+        non_comment_args++;
+    }
+    const char *handler = NULL;
     for (uint32_t ai = HANDLER_START_IDX; ai < nc; ai++) {
         TSNode arg2 = ts_node_named_child(args, ai);
+        if (is_comment_arg_kind(ts_node_type(arg2))) {
+            continue;
+        }
         /* PHP wraps each argument in an `argument` node — unwrap to the value. */
         if (strcmp(ts_node_type(arg2), "argument") == 0 && ts_node_named_child_count(arg2) > 0) {
             arg2 = ts_node_named_child(arg2, 0);
@@ -3756,7 +3780,28 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
             }
         }
     }
-    return handler;
+    if (handler) {
+        return handler;
+    }
+    /* Go factory / wrapper fallback (#2883): only when a string-literal route
+     * path sits right after the verb and a single call sits alone in handler
+     * position (`g.GET("/accounts", adminAccountsList(d))`). Requiring the
+     * literal path only here keeps prefix-built plain-handler routes such as
+     * `r.HandleFunc(baseUrl+"/cart", svc.viewCartHandler)` intact while keeping
+     * non-route calls (`cli.Get(b.key+"/waiters", WithPrefix())`) and multi-call
+     * Echo routes (`e.GET("/u", listUsers(d), mw.Logger())`) out. */
+    if (ctx->language == CBM_LANG_GO && non_comment_args == PAIR_LEN &&
+        !ts_node_is_null(first_arg) && is_string_like(ts_node_type(first_arg)) &&
+        !ts_node_is_null(second_arg) && strcmp(ts_node_type(second_arg), "call_expression") == 0) {
+        TSNode fn = ts_node_child_by_field_name(second_arg, TS_FIELD("function"));
+        if (!ts_node_is_null(fn)) {
+            const char *fk = ts_node_type(fn);
+            if (strcmp(fk, "identifier") == 0 || strcmp(fk, "selector_expression") == 0) {
+                return cbm_node_text(ctx->arena, fn, ctx->source);
+            }
+        }
+    }
+    return NULL;
 }
 
 // Extract JSX component refs (uppercase tags) as CALLS edges.

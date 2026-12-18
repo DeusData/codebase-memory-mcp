@@ -5106,6 +5106,67 @@ void cbm_work_arena_give(CBMArena *from) {
  * 512 KB blocks were never read or written on the Go corpus (waste sanitizer,
  * 2026-09-17). If the block cannot be allocated, the stack's allocation fails
  * and it stops growing, exactly as on any later out-of-memory. */
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Definitions named in this NULL-terminated list leave extraction marked
+ * CBM_PROP_TYPED_ONLY, in any language: the mark an extractor sets on a
+ * definition only typed rules reach, without that extractor. An entry without a
+ * '.' names a short name; one with a '.' names the end of a qualified name at a
+ * '.' boundary ("Base.run" marks that one method, not every `run`). Set before
+ * an index runs and read-only while it does (workers read it). NULL: none. */
+static const char *const *g_test_typed_only_names = NULL;
+
+void cbm_extract_test_mark_typed_only(const char *const *names) {
+    g_test_typed_only_names = names;
+}
+
+static bool test_typed_only_named(const char *name, const char *qn) {
+    for (const char *const *n = g_test_typed_only_names; name && n && *n; n++) {
+        if (!strchr(*n, '.')) {
+            if (strcmp(*n, name) == 0) {
+                return true;
+            }
+            continue;
+        }
+        size_t ql = qn ? strlen(qn) : 0;
+        size_t el = strlen(*n);
+        if (ql >= el && strcmp(qn + ql - el, *n) == 0 && (ql == el || qn[ql - el - 1] == '.')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Append the mark to each named definition's extra_props (copied into the
+ * result's arena; the list stays NULL-terminated). */
+static void test_mark_typed_only(CBMFileResult *result) {
+    if (!result || !g_test_typed_only_names) {
+        return;
+    }
+    for (int i = 0; i < result->defs.count; i++) {
+        CBMDefinition *d = &result->defs.items[i];
+        if (!test_typed_only_named(d->name, d->qualified_name)) {
+            continue;
+        }
+        int n = 0;
+        while (d->extra_props && d->extra_props[n]) {
+            n++;
+        }
+        const char **kv =
+            (const char **)cbm_arena_alloc(&result->arena, (size_t)(n + 3) * sizeof(char *));
+        if (!kv) {
+            continue;
+        }
+        for (int k = 0; k < n; k++) {
+            kv[k] = d->extra_props[k];
+        }
+        kv[n] = CBM_PROP_TYPED_ONLY;
+        kv[n + 1] = CBM_TYPED_ONLY_TRUE;
+        kv[n + 2] = NULL;
+        d->extra_props = kv;
+    }
+}
+#endif
+
 CBMFileResult *cbm_extract_file_ex(const char *source, int source_len, CBMLanguage language,
                                    const char *project, const char *rel_path,
                                    int64_t timeout_micros, const char **extra_defines,
@@ -5183,6 +5244,9 @@ CBMFileResult *cbm_extract_file_ex_with_tests(
         cbm_arena_destroy(&scratch);
     }
     cbm_test_declarations_degrade(result);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    test_mark_typed_only(result);
+#endif
     return result;
 }
 

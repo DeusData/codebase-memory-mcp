@@ -2126,7 +2126,7 @@ static const cbm_gbuf_node_t *member_node_at(const cbm_gbuf_t *g, const cs_membe
     }
     qn[type_len] = '.';
     memcpy(qn + type_len + SKIP_ONE, m->name, nl + SKIP_ONE);
-    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(g, qn);
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_named_by_qn(g, qn);
     qn[type_len] = '\0';
     if (!n) {
         return NULL;
@@ -2231,7 +2231,7 @@ static bool bind_nodes(cs_index_t *ix, cs_file_t *f, const cbm_gbuf_t *g, cs_nod
     for (int t = 0; t < f->ntypes; t++) {
         cs_type_t *ty = &f->types[t];
         if (ty->owns_node && ty->kind != 'd' && type_qn(f, t, qn, sizeof(qn), &len)) {
-            const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(g, qn);
+            const cbm_gbuf_node_t *n = cbm_gbuf_find_named_by_qn(g, qn);
             ty->node = (n && cbm_label_is_type_like(n->label)) ? n : NULL;
         }
     }
