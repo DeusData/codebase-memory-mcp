@@ -2142,6 +2142,31 @@ static const char *ts_import_module_for_local(TSLSPContext *ctx, const char *loc
     return matched;
 }
 
+/* The registered type a dotted name reaches through an import binding:
+ * `M.Svc` with `import * as M from "./m"` names m.Svc, as `Svc` alone does
+ * with `import { Svc } from "./m"`. A namespace import binds the module
+ * itself; a named import binds the symbol it names. NULL when the head is
+ * not an unambiguous import binding, names an imported function, or the
+ * result is not a registered type, so callers keep their own spelling. */
+static const char *ts_import_qualified_type_qn(TSLSPContext *ctx, const char *dotted) {
+    const char *dot = dotted ? strchr(dotted, '.') : NULL;
+    if (!ctx || !dot || dot == dotted || !dot[1])
+        return NULL;
+    char *head = cbm_arena_strndup(ctx->arena, dotted, (size_t)(dot - dotted));
+    if (!head || ts_scope_has_binding(ctx->current_scope, head))
+        return NULL;
+    const char *module = ts_import_module_for_local(ctx, head, NULL);
+    if (!module)
+        return NULL;
+    const char *base = ts_import_symbol_qn(ctx, module, ts_import_export_name(ctx, head));
+    if (base && cbm_registry_lookup_func(ctx->registry, base))
+        return NULL; /* an imported function value, not a namespace */
+    if (!base || !cbm_registry_lookup_type(ctx->registry, base))
+        base = module;
+    const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", base, dot + 1);
+    return qn && cbm_registry_lookup_type(ctx->registry, qn) ? qn : NULL;
+}
+
 /* Type of `new C()` for a bare class name, in TS scoping order: a class
  * declared in this module, else the class an unambiguous import binding
  * names, else the historical current-module spelling. Without the import
@@ -2164,8 +2189,9 @@ static const CBMType *ts_new_bare_class_type(TSLSPContext *ctx, const char *cnam
 }
 
 /* Type of a `new_expression`: a bare constructor name follows TS scoping
- * (ts_new_bare_class_type), a dotted one is taken as spelled. NULL when the
- * node carries no constructor. Shared by expression evaluation and by the
+ * (ts_new_bare_class_type), a dotted one through an import binding
+ * (ts_import_qualified_type_qn), else as spelled. NULL when the node carries
+ * no constructor. Shared by expression evaluation and by the
  * field-initializer inference in ast_sweep_shapes, so `const t = new C()`
  * and `private t = new C()` type the instance identically. */
 static const CBMType *ts_new_expression_type(TSLSPContext *ctx, TSNode node) {
@@ -2175,8 +2201,10 @@ static const CBMType *ts_new_expression_type(TSLSPContext *ctx, TSNode node) {
     char *cname = node_text(ctx, ctor);
     if (!cname)
         return NULL;
-    return strchr(cname, '.') == NULL ? ts_new_bare_class_type(ctx, cname)
-                                      : cbm_type_named(ctx->arena, cname);
+    if (strchr(cname, '.') == NULL)
+        return ts_new_bare_class_type(ctx, cname);
+    const char *imported = ts_import_qualified_type_qn(ctx, cname);
+    return cbm_type_named(ctx->arena, imported ? imported : cname);
 }
 
 static const CBMRegisteredFunc *ts_lookup_namespace_call(TSLSPContext *ctx, const char *object_name,
@@ -2408,6 +2436,18 @@ const CBMType *ts_eval_expr_type(TSLSPContext *ctx, TSNode node) {
             char *pname = node_text(ctx, prop);
             if (pname)
                 result = lookup_member_type(ctx, recv, pname);
+            /* `M.Svc` on a namespace import is the class itself, so a static
+             * call on it (`M.Svc.create()`) resolves as `Svc.create()` does. */
+            if (pname && (!result || cbm_type_is_unknown(result)) &&
+                node_kind_is(obj, "identifier") && strcmp(kind, "member_expression") == 0) {
+                char *oname = node_text(ctx, obj);
+                const char *imported =
+                    oname ? ts_import_qualified_type_qn(
+                                ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", oname, pname))
+                          : NULL;
+                if (imported)
+                    result = cbm_type_named(ctx->arena, imported);
+            }
         }
     } else if (strcmp(kind, "new_expression") == 0) {
         const CBMType *nt = ts_new_expression_type(ctx, node);
@@ -2625,6 +2665,13 @@ static const CBMType *resolve_type_with_imports(TSLSPContext *ctx, const CBMType
         const char *qn = t->data.named.qualified_name;
         const char *dot = strrchr(qn, '.');
         const char *bare = dot ? dot + 1 : qn;
+
+        /* `M.Svc` with `import * as M`: the type the import reaches. */
+        if (dot && !cbm_registry_lookup_type(ctx->registry, qn)) {
+            const char *imported = ts_import_qualified_type_qn(ctx, qn);
+            if (imported)
+                return cbm_type_named(ctx->arena, imported);
+        }
 
         // TS semantics: locally-declared types shadow ambient/stdlib types with the
         // same name. parse_ts_type_text leaves stdlib names bare to match the stdlib

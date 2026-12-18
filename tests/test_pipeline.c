@@ -2971,6 +2971,67 @@ static int named_node_count(cbm_store_t *s, const char *project, const char *nam
     return count;
 }
 
+/* `import * as M from './svc'`: `M.Svc` as a parameter type, in `new M.Svc()`
+ * and in the static `M.Svc.create()` names the imported class, so the
+ * instance call `run()` resolves across files. padding > 0 takes the
+ * parallel path. */
+static int pipeline_ts_namespace_qualified_class_case(int padding) {
+    char tmp[256] = "/tmp/cbm_ts_ns_class_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "svc.ts",
+                    "export class Svc {\n"
+                    "  run(): string { return 'x'; }\n"
+                    "  static create(): Svc { return new Svc(); }\n"
+                    "}\n");
+    write_temp_file(tmp, "main.ts",
+                    "import * as M from './svc';\n"
+                    "export function viaParam(s: M.Svc): void {\n"
+                    "  s.run();\n"
+                    "}\n"
+                    "export function viaNew(): void {\n"
+                    "  const s = new M.Svc();\n"
+                    "  s.run();\n"
+                    "}\n"
+                    "export function viaStatic(): void {\n"
+                    "  M.Svc.create().run();\n"
+                    "}\n");
+    for (int i = 0; i < padding; i++) {
+        char name[64], body[128];
+        snprintf(name, sizeof(name), "pad%d.ts", i);
+        snprintf(body, sizeof(body), "export function pad%d(): number { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    char project[256];
+    snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p));
+    cbm_pipeline_free(p);
+    cbm_store_t *st = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(st);
+    int param_run = named_edge_to_file_count(st, project, "CALLS", "viaParam", "run", "svc.ts");
+    int new_run = named_edge_to_file_count(st, project, "CALLS", "viaNew", "run", "svc.ts");
+    int static_create =
+        named_edge_to_file_count(st, project, "CALLS", "viaStatic", "create", "svc.ts");
+    int static_run = named_edge_to_file_count(st, project, "CALLS", "viaStatic", "run", "svc.ts");
+    cbm_store_close(st);
+    rm_rf(tmp);
+    ASSERT_EQ(static_create, 1);
+    ASSERT_EQ(param_run, 1);
+    ASSERT_EQ(new_run, 1);
+    ASSERT_EQ(static_run, 1);
+    PASS();
+}
+
+TEST(pipeline_ts_namespace_qualified_class_sequential) {
+    return pipeline_ts_namespace_qualified_class_case(0);
+}
+TEST(pipeline_ts_namespace_qualified_class_parallel) {
+    return pipeline_ts_namespace_qualified_class_case(55);
+}
+
 static int fixture_node_count(cbm_store_t *store, const char *project, const char *path,
                               const char *name, const char *label) {
     cbm_node_t *nodes = NULL;
@@ -43708,6 +43769,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes);
     RUN_TEST(pipeline_unresolved_review_parallel);
     RUN_TEST(pipeline_unresolved_review_spill);
+    RUN_TEST(pipeline_ts_namespace_qualified_class_sequential);
+    RUN_TEST(pipeline_ts_namespace_qualified_class_parallel);
     RUN_TEST(pipeline_structure_edges);
     RUN_TEST(pipeline_branch_root_structure);
     RUN_TEST(pipeline_project_name_derived);

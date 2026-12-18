@@ -2540,6 +2540,86 @@ TEST(tslsp_crossfile_same_name_file_receiver_issue1354) {
     PASS();
 }
 
+/* `import * as M from './svc'`: `M.Svc` names test.svc.Svc wherever a class
+ * name can stand, as `Svc` does with `import { Svc }`. A parameter annotated
+ * `M.Svc`, an instance from `new M.Svc()`, and the result of the static
+ * `M.Svc.create()` all call test.svc.Svc.run. A name the module does not
+ * declare stays unresolved. */
+TEST(tslsp_crossfile_namespace_import_qualified_class) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.svc.Svc",
+         .short_name = "Svc",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .method_names_str = "run|create"},
+        {.qualified_name = "test.svc.Svc.run",
+         .short_name = "run",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .receiver_type = "test.svc.Svc",
+         .return_types = "string"},
+        {.qualified_name = "test.svc.Svc.create",
+         .short_name = "create",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .receiver_type = "test.svc.Svc",
+         .return_types = "test.svc.Svc"},
+        {.qualified_name = "test.main.viaParam",
+         .short_name = "viaParam",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaNew",
+         .short_name = "viaNew",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaStatic",
+         .short_name = "viaStatic",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaMissing",
+         .short_name = "viaMissing",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"M"};
+    const char *imp_qns[] = {"test.svc"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    ASSERT_NOT_NULL(reg);
+
+    const char *main_src = "import * as M from './svc';\n"
+                           "export function viaParam(s: M.Svc) { s.run(); }\n"
+                           "export function viaNew() { const s = new M.Svc(); s.run(); }\n"
+                           "export function viaStatic() { M.Svc.create().run(); }\n"
+                           "export function viaMissing() { const s = new M.Nope(); s.run(); }\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross_with_registry(&arena, main_src, (int)strlen(main_src), "test.main", false,
+                                       false, false, reg, defs, NDEFS, imp_names, imp_qns, 1, NULL,
+                                       &out);
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaParam", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_TRUE(has_exact_resolved(&out, "test.main.viaNew", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaStatic", "test.svc.Svc.create", "lsp_ts_method"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaStatic", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_FALSE(
+        has_exact_resolved(&out, "test.main.viaMissing", "test.svc.Svc.run", "lsp_ts_method"));
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* #514: parameter properties participate in this-dispatch for each modifier
  * form, while an unmarked constructor parameter remains a local parameter. */
 TEST(tslsp_param_property_this_dispatch_issue514) {
@@ -6479,6 +6559,7 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_crossfile_new_expression_receiver_issue1354);
     RUN_TEST(tslsp_crossfile_same_name_file_receiver_issue1354);
     RUN_TEST(tslsp_param_property_this_dispatch_issue514);
+    RUN_TEST(tslsp_crossfile_namespace_import_qualified_class);
     RUN_TEST(tslsp_field_new_initializer_issue514);
     RUN_TEST(tslsp_crossfile_param_property_issue514);
     RUN_TEST(tslsp_scale_many_defs_no_crash_issue344);
