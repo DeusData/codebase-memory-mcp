@@ -1289,6 +1289,12 @@ static bool is_c_terminal_name(const char *dk) {
 static TSNode resolve_qualified_name(TSNode decl) {
     static const char *name_kinds[] = {"operator_name", "operator_cast",    "destructor_name",
                                        "identifier",    "field_identifier", NULL};
+    for (TSNode inner = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+         !ts_node_is_null(inner) && (strcmp(ts_node_type(inner), "qualified_identifier") == 0 ||
+                                     strcmp(ts_node_type(inner), "scoped_identifier") == 0);
+         inner = ts_node_child_by_field_name(decl, TS_FIELD("name"))) {
+        decl = inner;
+    }
     for (const char **k = name_kinds; *k; k++) {
         TSNode found = cbm_find_child_by_kind(decl, *k);
         if (!ts_node_is_null(found)) {
