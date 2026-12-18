@@ -100,7 +100,8 @@ typedef struct {
     int nstar_as;
     tr_rec_t *froms; /* F: a = name, spec, b = orig */
     int nfroms;
-    tr_rec_t *locals; /* L: a = name, b = local */
+    CBMHashTable *forwarded; /* explicit JS export name -> unique from record */
+    tr_rec_t *locals;        /* L: a = name, b = local */
     int nlocals;
     tr_rec_t *decls; /* D: a = name, kind e/d flags: 'e', 'd', 'b' (both), '-' */
     int ndecls;
@@ -274,6 +275,8 @@ static void tr_destroy(void *index) {
     if (!ix) {
         return;
     }
+    for (int i = 0; ix->files && i < ix->nfiles; i++)
+        cbm_ht_free(ix->files[i].forwarded);
     cbm_ht_free(ix->by_path);
     cbm_ht_free(ix->globals);
     cbm_ht_free(ix->by_module);
@@ -306,6 +309,47 @@ static bool tr_add_globals(tr_index_t *ix) {
             cbm_ht_set(ix->globals, f->decls[k].a, g);
         }
     }
+    return true;
+}
+
+static void tr_unique_binding(CBMHashTable *map, const char *name, tr_rec_t *binding) {
+    cbm_ht_set(map, name, cbm_ht_has(map, name) ? NULL : binding);
+}
+
+/* Index only files with forwarding declarations, after the record arrays
+ * stop growing. Repeated names never regain a unique target. */
+static bool tr_index_forwarded(tr_file_t *f) {
+    if ((!f->nfroms && !f->nlocals) || tr_lang(f->path) != CBM_LANG_JAVASCRIPT)
+        return true;
+    f->forwarded =
+        cbm_ht_create_in(CBM_MEM_CLASS_OTHER, (uint32_t)f->nfroms + (uint32_t)f->nlocals);
+    if (!f->forwarded)
+        return false;
+    for (int i = 0; i < f->nfroms; i++) {
+        tr_rec_t *r = &f->froms[i];
+        tr_unique_binding(f->forwarded, r->a, r);
+    }
+    /* Join a local export to its named import once, including either alias.
+     * A local declaration or duplicate import invalidates the association. */
+    if (f->nlocals) {
+        CBMHashTable *imports = cbm_ht_create_in(CBM_MEM_CLASS_OTHER, (uint32_t)f->nimps + 1);
+        if (!imports)
+            return false;
+        for (int i = 0; i < f->nimps; i++) {
+            tr_rec_t *im = &f->imps[i];
+            tr_unique_binding(imports, im->a, im->kind == 'n' ? im : NULL);
+        }
+        for (int i = 0; i < f->ndecls; i++)
+            cbm_ht_set(imports, f->decls[i].a, NULL);
+        for (int i = 0; i < f->nlocals; i++) {
+            tr_rec_t *local = &f->locals[i];
+            tr_unique_binding(f->forwarded, local->a, cbm_ht_get(imports, local->b));
+        }
+        cbm_ht_free(imports);
+    }
+    for (int i = 0; i < f->ndecls; i++)
+        if (f->decls[i].kind == 'e')
+            cbm_ht_set(f->forwarded, f->decls[i].a, NULL);
     return true;
 }
 
@@ -356,6 +400,7 @@ static void *tr_build(const cbm_doclink_build_in_t *in) {
         }
         if (src->scope) {
             tr_read_blob(ix, f, src->scope);
+            ok = !ix->oom && tr_index_forwarded(f);
         }
     }
     ok = ok && !ix->oom && tr_add_globals(ix);
@@ -684,6 +729,41 @@ static tr_res_t tr_export_of(tr_ctx_t *c, int file, const char *name, int depth)
         }
     }
     return found;
+}
+
+/* Direct JS exports and explicit forwarding to an exported function in a
+ * relative module. TS scope records can also describe type-only exports.
+ * Do not consult globals, guess through star exports or walk cycles. */
+const cbm_gbuf_node_t *cbm_js_named_export(const void *index, const cbm_gbuf_t *graph,
+                                           const char *path, const char *name) {
+    const tr_index_t *ix = index;
+    if (!ix || !path || !name || tr_lang(path) != CBM_LANG_JAVASCRIPT)
+        return NULL;
+    int file = tr_file_at(ix, path);
+    if (file < 0)
+        return NULL;
+    const tr_file_t *f = &ix->files[file];
+    tr_ctx_t c = {.ix = ix, .g = graph, .src = file};
+    /* File QNs preserve leading dots in hidden paths. Use the declaration
+     * prefix from extraction, and check that the node belongs to this file. */
+    const cbm_gbuf_node_t *direct = tr_decl_res(&c, f, name).node;
+    if (direct && direct->properties_json &&
+        strstr(direct->properties_json, "\"js_named_export\":true"))
+        return direct;
+    const tr_rec_t *hit = f->forwarded ? cbm_ht_get(f->forwarded, name) : NULL;
+    if (!hit || !hit->b || (strncmp(hit->spec, "./", 2) && strncmp(hit->spec, "../", 3)) ||
+        !strcmp(hit->b, "default"))
+        return NULL;
+    bool external = false;
+    int dest = tr_spec_file(ix, file, hit->spec, &external);
+    if (dest < 0 || dest == file || tr_lang(ix->files[dest].path) != CBM_LANG_JAVASCRIPT)
+        return NULL;
+    const tr_file_t *to = &ix->files[dest];
+    const cbm_gbuf_node_t *node = tr_decl_res(&c, to, hit->b).node;
+    return node && !strcmp(node->label, "Function") && node->properties_json &&
+                   strstr(node->properties_json, "\"js_named_export\":true")
+               ? node
+               : NULL;
 }
 
 /* ECMAScript, DOM and Node.js globals: external. Sorted. */

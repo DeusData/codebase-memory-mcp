@@ -5112,6 +5112,73 @@ TEST(crossfile_module_identity) {
     PASS();
 }
 
+TEST(crossfile_named_exports) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    char hidden[320];
+    snprintf(hidden, sizeof(hidden), "%s/.github", dir);
+    ASSERT_EQ(cbm_mkdir(hidden), 0);
+    tmb_write(dir, ".github/util.mjs", "export function deploy(){}\nexport const PORT=42;\n");
+    tmb_write(dir, ".github/wrapper.mjs",
+              "import {deploy as build} from './util.mjs';\nexport {build as publish};\n");
+    tmb_write(dir, ".github/caller.mjs",
+              "import {publish} from './wrapper.mjs';\nexport function runBuild(){publish();}\n");
+    tmb_write(dir, ".github/release.mjs",
+              "import {deploy, PORT} from './util.mjs';\nexport function ship(){deploy(PORT);}\n");
+    tmb_write(dir, "client.py",
+              "from kit import send, keep\nfrom bridge import via\n"
+              "def run():\n    send()\n    keep()\n    via()\n");
+    tmb_write(dir, "kit.py", "def keep(): pass\n");
+    tmb_write(dir, "bridge.py", "from origin import via\n");
+    tmb_write(dir, "origin.py", "def via(): pass\n");
+    tmb_write(dir, "other.py", "def send(): pass\n");
+    tmb_write(dir, "app.js",
+              "import {post, stay} from './lib.js';\nimport {relay, hidden} from './index.js';\n"
+              "export function main(){post(); stay(); relay(); hidden();}\n");
+    tmb_write(dir, "lib.js", "export function stay(){}\n");
+    tmb_write(dir, "index.js", "export {relay, hidden} from './service.js';\n");
+    tmb_write(dir, "service.js", "export function relay(){}\nfunction hidden(){}\n");
+    tmb_write(dir, "other.js", "export function post(){}\nexport function relay(){}\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 AND t.file_path=?2";
+        int mjs = tmb_int(db, sql, ".github/release.mjs", ".github/util.mjs");
+        int wrapper = tmb_int(db, sql, ".github/caller.mjs", ".github/util.mjs");
+        int port = tmb_int(db,
+                           "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                           "nodes t ON t.id=e.target_id WHERE e.type='USAGE' AND s.file_path=?1 "
+                           "AND t.file_path=?2 AND t.name='PORT'",
+                           ".github/release.mjs", ".github/util.mjs");
+        int py = tmb_int(db, sql, "client.py", "other.py");
+        int js = tmb_int(db, sql, "app.js", "other.js");
+        int direct = tmb_int(db, sql, "client.py", "kit.py") + tmb_int(db, sql, "app.js", "lib.js");
+        int via = tmb_int(db, sql, "client.py", "origin.py");
+        int relay = tmb_int(db, sql, "app.js", "service.js");
+        int linked = tmb_int(db,
+                             "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                             "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+                             "AND t.file_path='service.js' AND t.name=?2",
+                             "app.js", "relay");
+        if (rc || (parallel && workers <= 1) || py || js || direct != 2 || via != 1 ||
+            relay != 1 || linked != 1 || mjs != 1 || port != 1 || wrapper != 1) {
+            printf(" mjs %d port %d wrapper %d ", mjs, port, wrapper);
+            printf("\n named exports workers %d bad %d/%d direct %d via %d/%d\n", workers, py, js,
+                   direct, via, relay);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_bare_call) {
     cbm_registry_t *r = cbm_registry_new();
     cbm_registry_add_lang(r, "render", "proj.api.View.render", "Method", CBM_LANG_PYTHON, false);
@@ -5634,7 +5701,7 @@ TEST(crossfile_type_matrix) {
     for (int id = 0; id < CBM_LANG_COUNT; id++) {
         CBMLanguage lang = (CBMLanguage)id;
         const cbm_gbuf_node_t *node = NULL;
-        cbm_registry_file_imports_begin(NULL, graph, "proj", lang, &file, keys, vals, 1);
+        cbm_registry_file_imports_begin(NULL, NULL, graph, "proj", lang, &file, keys, vals, 1);
         bool ok =
             cbm_registry_receiver_target(graph, lang, "proj.run", "x.send", 20, true, &node) &&
             node && node->id == method;
@@ -5651,7 +5718,7 @@ TEST(crossfile_type_matrix) {
              cbm_registry_receiver_target(graph, lang, "proj.run", "x.missing", 24, true, &node) &&
              !node;
         cbm_registry_import_map_cache_end();
-        cbm_registry_file_imports_begin(NULL, graph, "proj", lang, &file, keys, vals, 2);
+        cbm_registry_file_imports_begin(NULL, NULL, graph, "proj", lang, &file, keys, vals, 2);
         ok = ok &&
              cbm_registry_receiver_target(graph, lang, "proj.run", "x.send", 20, true, &node) &&
              !node;
@@ -6262,6 +6329,7 @@ SUITE(registry) {
     RUN_TEST(crossfile_deploy);
     RUN_TEST(crossfile_qualified_type);
     RUN_TEST(crossfile_module_identity);
+    RUN_TEST(crossfile_named_exports);
     RUN_TEST(crossfile_bare_call);
     RUN_TEST(crossfile_weak_owner);
     RUN_TEST(crossfile_rust_call_kind);

@@ -2231,6 +2231,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
             rc = cbm_pipeline_pass_lsp_cross(ctx, changed_files, ci, cache);
         }
         if (rc == 0) {
+            cbm_doclinks_begin(ctx, changed_files, ci, cache);
             rc = cbm_pipeline_pass_calls(ctx, changed_files, ci);
         }
         if (rc == 0) {
@@ -2250,6 +2251,8 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         }
         if (rc == 0) {
             (void)cbm_pipeline_pass_doc_links(ctx, changed_files, ci);
+        } else if (ctx->doc_links) {
+            cbm_doclinks_end(ctx);
         }
         /* the definitions pass built the shared layer's scope */
         cbm_pipeline_site_scope_free(ctx->site_scope);

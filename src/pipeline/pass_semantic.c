@@ -16,6 +16,7 @@
 #include "foundation/str_util.h" // cbm_json_escape
 #include "pipeline/pipeline.h"
 #include <stdint.h>
+#include "pipeline/doc_links.h"
 #include "pipeline/pipeline_internal.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
@@ -822,7 +823,8 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
         char *module_qn = cbm_pipeline_fqn_module_dir(ctx->project_name, rel,
                                                       ps_module_is_dir(files[i].language));
 
-        cbm_registry_file_imports_begin(ctx->seq_python_exports, ctx->gbuf, ctx->project_name,
+        cbm_registry_file_imports_begin(cbm_doclinks_ts_index(ctx->doc_links),
+                                        ctx->seq_python_exports, ctx->gbuf, ctx->project_name,
                                         files[i].language, result, imp_keys, imp_vals, imp_count);
 
         /* ── INHERITS + DECORATES from definitions ──────────────── */

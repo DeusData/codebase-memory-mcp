@@ -25,6 +25,7 @@ static const double PC_SWIFT_AMBIGUOUS_CONF = 0.55;
 #define PC_SVC_PATTERN_CONF 0.5
 #include "pipeline/pipeline.h"
 #include <stdint.h>
+#include "pipeline/doc_links.h"
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/import_binding.h"
 #include "pipeline/lsp_resolve.h"
@@ -1768,7 +1769,8 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         char *module_qn = cbm_pipeline_fqn_module_dir(ctx->project_name, rel,
                                                       pc_module_is_dir(files[i].language));
 
-        cbm_registry_file_imports_begin(ctx->seq_python_exports, ctx->gbuf, ctx->project_name,
+        cbm_registry_file_imports_begin(cbm_doclinks_ts_index(ctx->doc_links),
+                                        ctx->seq_python_exports, ctx->gbuf, ctx->project_name,
                                         files[i].language, result, imp_keys, imp_vals, imp_count);
 
         /* Framework mount of this file's routes (Laravel 11+ withRouting, #1146). */

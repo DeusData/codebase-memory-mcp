@@ -223,6 +223,11 @@ struct cbm_doclinks {
     _Atomic int64_t resolved_tokens; /* references handed to a resolver */
 };
 
+const void *cbm_doclinks_ts_index(const cbm_doclinks_t *dl) {
+    int slot = resolver_slot(CBM_LANG_JAVASCRIPT);
+    return dl && slot >= 0 ? dl->index[slot] : NULL;
+}
+
 static const char *itoa64(int64_t v, char *buf, size_t n) {
     snprintf(buf, n, "%lld", (long long)v);
     return buf;
@@ -756,7 +761,8 @@ int cbm_pipeline_pass_doc_links(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
     if (!ctx) {
         return 0;
     }
-    cbm_doclinks_begin(ctx, files, file_count, ctx->result_cache);
+    if (!ctx->doc_links && !ctx->doc_links_failed)
+        cbm_doclinks_begin(ctx, files, file_count, ctx->result_cache);
     if (file_count > 0 && !ctx->result_cache) {
         /* Without the result cache this route has nothing to read back. */
         cbm_log_error("doc_links.error", "phase", "sequential", "reason", "no_result_cache");

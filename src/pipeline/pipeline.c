@@ -2980,6 +2980,9 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     int rc = 0;
     for (int si = 0; si < PL_SEQ_PASSES && rc == 0; si++) {
         cbm_clock_gettime(CLOCK_MONOTONIC, t);
+        /* As in parallel resolution, build the shared module index once. */
+        if (seq_passes[si].fn == cbm_pipeline_pass_calls)
+            cbm_doclinks_begin(ctx, files, file_count, ctx->result_cache);
         int pr = seq_passes[si].fn(ctx, files, file_count);
         if (pr == CBM_PIPELINE_ABORT_PRESERVE_DB || atomic_load(&ctx->test_declarations_failed)) {
             rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
@@ -2993,6 +2996,8 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
             rc = CBM_NOT_FOUND;
         }
     }
+    if (ctx->doc_links)
+        cbm_doclinks_end(ctx);
     /* The definitions pass built the shared layer's scope; the resolvers
      * are done with it. */
     cbm_pipeline_site_scope_free(ctx->site_scope);

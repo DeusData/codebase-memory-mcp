@@ -81,6 +81,11 @@ typedef struct cbm_doclink_scope {
 
 typedef struct cbm_doclinks cbm_doclinks_t;
 
+/* Borrow the immutable module index during call resolution. */
+const void *cbm_doclinks_ts_index(const cbm_doclinks_t *dl);
+const cbm_gbuf_node_t *cbm_js_named_export(const void *index, const cbm_gbuf_t *graph,
+                                           const char *path, const char *name);
+
 /* The resolve-phase bracket every pipeline route uses: begin builds the run
  * state into ctx->doc_links (over ctx->doc_link_base for an incremental run);
  * resolve_worker / the sequential pass call cbm_doclinks_resolve_file; end

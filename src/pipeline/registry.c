@@ -10,6 +10,7 @@
  *   4. Suffix match with import distance scoring
  */
 #include "foundation/constants.h"
+#include "pipeline/doc_links.h"
 #include "pipeline/import_binding.h"
 #include "lsp/type_registry.h"
 
@@ -513,6 +514,7 @@ void cbm_registry_reach_cache_end(void) {
  * caller's import_map — they outlive the cache scope. */
 static CBM_TLS CBMHashTable *_import_map_cache = NULL;
 static CBM_TLS CBMHashTable *_python_modules;
+static CBM_TLS CBMHashTable *named_imports;
 static CBM_TLS const CBMTypeRegistry *_python_exports;
 static CBM_TLS CBMArena _python_roots;
 static CBM_TLS bool _python_roots_live;
@@ -647,7 +649,7 @@ void cbm_registry_import_map_cache_begin(const char **keys, const char **vals, i
 
 /* Join the exported spelling to its module once per file. The engine
  * still gets its original module QNs for namespace and JSX resolution. */
-static void registry_es_members(const cbm_gbuf_t *gbuf, const char *project,
+static void registry_es_members(const void *ts_index, const cbm_gbuf_t *gbuf, const char *project,
                                 const CBMFileResult *result, const char **keys, const char **vals,
                                 int count) {
     CBMHashTable *members = cbm_ht_create((uint32_t)count);
@@ -662,11 +664,17 @@ static void registry_es_members(const cbm_gbuf_t *gbuf, const char *project,
         if (member.state == CBM_IMPORT_UNBOUND ||
             cbm_import_lookup(_import_map_cache, keys[i]).state != CBM_IMPORT_BOUND)
             continue;
-        /* Identity imports already name their member. A module can expose
-         * it through a barrel, so absence from that file is inconclusive. */
+        if (named_imports)
+            cbm_ht_set(named_imports, keys[i], (void *)keys[i]);
+        const cbm_gbuf_node_t *target = cbm_gbuf_find_named_by_qn(gbuf, vals[i]);
+        const cbm_gbuf_node_t *forwarded =
+            target ? cbm_js_named_export(ts_index, gbuf, target->file_path, member.target) : NULL;
+        if (forwarded) {
+            cbm_ht_set(_import_map_cache, keys[i], (void *)forwarded->qualified_name);
+            continue;
+        }
         if (member.target && strcmp(member.target, keys[i]) == 0)
             continue;
-        const cbm_gbuf_node_t *target = cbm_gbuf_find_named_by_qn(gbuf, vals[i]);
         const char *qn = member.target && target
                              ? cbm_import_target(gbuf, project, target, keys[i], member.target)
                              : "";
@@ -675,8 +683,8 @@ static void registry_es_members(const cbm_gbuf_t *gbuf, const char *project,
     cbm_ht_free(members);
 }
 
-void cbm_registry_file_imports_begin(const struct CBMTypeRegistry *exports, const cbm_gbuf_t *gbuf,
-                                     const char *project, CBMLanguage lang,
+void cbm_registry_file_imports_begin(const void *ts_index, const struct CBMTypeRegistry *exports,
+                                     const cbm_gbuf_t *gbuf, const char *project, CBMLanguage lang,
                                      const CBMFileResult *result, const char **keys,
                                      const char **vals, int count) {
     cbm_registry_import_map_cache_begin(keys, vals, count);
@@ -694,9 +702,12 @@ void cbm_registry_file_imports_begin(const struct CBMTypeRegistry *exports, cons
     }
     if (!_import_map_cache || !result)
         return;
+    if (lang == CBM_LANG_PYTHON || lang == CBM_LANG_JAVASCRIPT)
+        named_imports = cbm_ht_create((uint32_t)count);
     if (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX ||
         lang == CBM_LANG_ARKTS) {
-        registry_es_members(gbuf, project, result, keys, vals, count);
+        registry_es_members(lang == CBM_LANG_JAVASCRIPT ? ts_index : NULL, gbuf, project, result,
+                            keys, vals, count);
         return;
     }
     if (lang != CBM_LANG_PYTHON || result->py_namespace.status != CBM_PY_NS_COMPLETE)
@@ -731,9 +742,6 @@ void cbm_registry_file_imports_begin(const struct CBMTypeRegistry *exports, cons
         if (root)
             cbm_ht_set(_import_map_cache, fact->local_name, (void *)root);
     }
-    if (!exports || !exports->export_count)
-        return;
-
     /* Only a named from-import proves which member to look up. A module
      * alias is not a request for a same-named member of that module. */
     CBMHashTable *members = cbm_ht_create((uint32_t)count);
@@ -755,6 +763,18 @@ void cbm_registry_file_imports_begin(const struct CBMTypeRegistry *exports, cons
             dot && strcmp(dot + 1, member) == 0 && !cbm_registry_is_module(exports, vals[i])
                 ? cbm_strndup(vals[i], (size_t)(dot - vals[i]))
                 : NULL;
+        /* A package or a module importing other files can expose names
+         * from elsewhere. Only close a leaf module to bare name guesses. */
+        const cbm_gbuf_node_t *target = cbm_gbuf_find_named_by_qn(gbuf, scope ? scope : vals[i]);
+        if (named_imports && target && target->label && !strcmp(target->label, "Module") &&
+            target->file_path && !strstr(target->file_path, "__init__.py")) {
+            const cbm_gbuf_node_t *file = cbm_pipeline_file_node(gbuf, project, target->file_path);
+            const cbm_gbuf_edge_t **edges = NULL;
+            int n = 0;
+            if (file &&
+                !cbm_gbuf_find_edges_by_source_type(gbuf, file->id, "IMPORTS", &edges, &n) && !n)
+                cbm_ht_set(named_imports, keys[i], (void *)keys[i]);
+        }
         const char *qn = cbm_registry_lookup_export(exports, scope ? scope : vals[i], member);
         free(scope);
         if (qn)
@@ -769,6 +789,8 @@ void cbm_registry_import_map_cache_end(void) {
         receivers = NULL;
         cbm_arena_destroy(&receiver_keys);
     }
+    cbm_ht_free(named_imports);
+    named_imports = NULL;
     cbm_ht_free(_python_modules);
     _python_modules = NULL;
     _python_exports = NULL;
@@ -3983,6 +4005,11 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
     }
     /* A local bare definition can shadow a module import. */
     cbm_resolution_t res = resolve_same_module(r, callee_name, suffix, module_qn, scope_len);
+    /* A named import has already selected the module. Neither a missing
+     * export nor an unresolved re-export makes a namesake visible. */
+    if (!res.qualified_name && !suffix && state == CBM_IMPORT_BOUND &&
+        cbm_ht_get(named_imports, callee_name))
+        return empty_result();
     if (!res.qualified_name) {
         /* Strategy 3+4: name lookup */
         res = resolve_name_lookup(r, callee_name, module_qn, import_map_keys, import_map_vals,

@@ -4963,7 +4963,8 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
          * was doing O(imports) linear strcmp per call; with this it
          * becomes O(1). Keys/values borrowed from imp_keys/imp_vals
          * which outlive this scope. */
-        cbm_registry_file_imports_begin(cbm_pxc_registry_for_lang(rc->cross_registries, lang),
+        cbm_registry_file_imports_begin(cbm_doclinks_ts_index(rc->pctx->doc_links),
+                                        cbm_pxc_registry_for_lang(rc->cross_registries, lang),
                                         rc->main_gbuf, rc->project_name, lang, result, imp_keys,
                                         imp_vals, imp_count);
 

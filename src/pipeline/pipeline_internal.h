@@ -251,8 +251,8 @@ bool cbm_pipeline_frozen_manifests_equal(cbm_pipeline_t *p, const cbm_file_hash_
 struct CBMTypeRegistry;
 /* Per-file import cache with module exports. The engine and distance
  * scoring retain the unmodified source paths. Pair with import_map_cache_end. */
-void cbm_registry_file_imports_begin(const struct CBMTypeRegistry *exports, const cbm_gbuf_t *gbuf,
-                                     const char *project, CBMLanguage lang,
+void cbm_registry_file_imports_begin(const void *ts_index, const struct CBMTypeRegistry *exports,
+                                     const cbm_gbuf_t *gbuf, const char *project, CBMLanguage lang,
                                      const CBMFileResult *result, const char **keys,
                                      const char **vals, int count);
 
