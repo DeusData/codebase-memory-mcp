@@ -547,6 +547,17 @@ typedef struct {
                                      // (self.compiler.apply_converters()). An object the
                                      // class owns, not a parameter: read by the weak-member
                                      // guard's unique-name exemption. Default false.
+    /* VB.NET member call (x.M(...) / Me.F.M(...)) whose receiver's DECLARED
+     * type is known from the source: a Dim/As declaration, an As New or
+     * New-typed initializer, a parameter, a class field or property, or an
+     * unbound upper-case root (String.Format, where the root IS the type).
+     * The simple type name is recorded (List(Of T) -> List); the dotted
+     * form is not kept. An EMPTY string marks a self-rooted chain
+     * (Me.F.M(...)) whose member F the class does not declare: the type is
+     * external, so a name-only bind must be refused, not guessed. NULL when
+     * no receiver type is known. VB.NET only; read by the resolve paths in
+     * pass_calls.c / pass_parallel.c. Default NULL. */
+    const char *receiver_type;
     bool has_trailing_closure;
     bool args_truncated;
     /* Swift multi-trailing-closure capture (#2061). `has_trailing_closure`
@@ -736,8 +747,16 @@ typedef enum {
 typedef struct {
     const char *ref_name;          // referenced identifier
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
-    /* Fixed-width fields grouped so the record packs to 40 bytes (was 48; the
-     * Go corpus holds 4.68M of these). Field meanings unchanged. */
+    /* VB.NET member-access references: the receiver's source text (`x` in
+     * `x.Count`, `RMHomeConst` in `RMHomeConst.ADD`), recorded because a
+     * member name alone must never bind a Field by short name — only a
+     * receiver that names the candidate's owner (a qualified reference, or a
+     * self receiver) may. NULL when the reference is not a member half.
+     * VB.NET only today; other languages keep it NULL. */
+    const char *receiver;
+    /* Fixed-width fields grouped so the record packs to 48 bytes (was 40
+     * before `receiver`; the Go corpus holds 4.68M of these). Field meanings
+     * unchanged. */
     uint32_t lexical_scope_id;       // extraction-local scope instance; never graph identity
     uint32_t site_start_byte;        // exact reference-token span; end > start when present
     uint32_t site_end_byte;          // exclusive byte offset in the source file
@@ -760,10 +779,14 @@ typedef struct {
 typedef struct {
     const char *var_name;          // variable name
     const char *enclosing_func_qn; // QN of enclosing function
-    bool is_write;                 // true = write, false = read
-    bool is_member_access;         // var_name is the field half of a selector/member LHS
-                                   // (`t.err = x` → "err"); the receiver is stripped here,
-                                   // so this is the only record of selector shape (#1962)
+    /* VB.NET: the receiver's source text when var_name is the member half of
+     * a member-access LHS (`x.Count = 5` → receiver "x"); see
+     * CBMUsage.receiver. NULL otherwise. */
+    const char *receiver;
+    bool is_write;         // true = write, false = read
+    bool is_member_access; // var_name is the field half of a selector/member LHS
+                           // (`t.err = x` → "err"); the receiver is stripped here,
+                           // so this is the only record of selector shape (#1962)
 } CBMReadWrite;
 
 typedef struct {
@@ -1504,6 +1527,11 @@ typedef struct {
     /* Go: what each block's statements bind (extract_calls.c), NULL until a route call asks;
      * allocated in `scratch`. */
     void *go_block_bindings;
+    /* VB.NET: the per-method/per-class declared-type tables every member
+     * call's receiver lookup shares (extract_calls.c), NULL until the first
+     * VB member call asks; allocated in `arena` (the receiver_type strings
+     * outlive `scratch`). */
+    void *vb_scope_types;
     /* Scala: the companion-object answers (helpers.c cbm_scala_is_companion_object),
      * NULL until the first object asks; allocated in `scratch` (or `arena`) and
      * tied to the `source` it was built for, so a copy of this context with

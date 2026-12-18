@@ -18870,6 +18870,7 @@ TEST(extract_compact_keeps_every_field_and_shrinks_the_arena) {
         ASSERT_EQ(r->usages.items[i].kind, ref->usages.items[i].kind);
         ASSERT_EQ(r->usages.items[i].site_start_byte, ref->usages.items[i].site_start_byte);
         ASSERT_EQ(r->usages.items[i].is_member_access, ref->usages.items[i].is_member_access);
+        ASSERT(cmp_str_eq(r->usages.items[i].receiver, ref->usages.items[i].receiver));
     }
     ASSERT_EQ(r->imports.count, ref->imports.count);
     for (int i = 0; i < r->imports.count; i++) {
@@ -20486,6 +20487,67 @@ TEST(vb_qualified_base_dotted_name) {
     PASS();
 }
 
+static bool vb_def_has_prop(const CBMDefinition *def, const char *key, const char *value) {
+    for (const char **kv = def->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+        if (strcmp(kv[0], key) == 0 && strcmp(kv[1], value) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+TEST(vb_partial_class_marks_partial_prop) {
+    /* The partial modifier is recorded so the graph buffer can union
+     * base_classes across the parts of one partial type — and only those. */
+    CBMFileResult *r = extract("Partial Class Form1\n"
+                               "End Class\n"
+                               "Class Plain\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "Form1.Designer.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int partial = 0, plain = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (strcmp(def->name, "Form1") == 0 && strcmp(def->label, "Class") == 0) {
+            partial++;
+            ASSERT_TRUE(vb_def_has_prop(def, "partial", "true"));
+        }
+        if (strcmp(def->name, "Plain") == 0 && strcmp(def->label, "Class") == 0) {
+            plain++;
+            ASSERT_FALSE(vb_def_has_prop(def, "partial", "true"));
+        }
+    }
+    ASSERT_EQ(partial, 1);
+    ASSERT_EQ(plain, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cs_partial_class_marks_partial_prop) {
+    CBMFileResult *r = extract("partial class Form1 {}\n"
+                               "class Plain {}\n",
+                               CBM_LANG_CSHARP, "t", "Form1.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int partial = 0, plain = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (strcmp(def->name, "Form1") == 0) {
+            partial++;
+            ASSERT_TRUE(vb_def_has_prop(def, "partial", "true"));
+        }
+        if (strcmp(def->name, "Plain") == 0) {
+            plain++;
+            ASSERT_FALSE(vb_def_has_prop(def, "partial", "true"));
+        }
+    }
+    ASSERT_EQ(partial, 1);
+    ASSERT_EQ(plain, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(vb_constructor_extracted_as_new) {
     CBMFileResult *r = extract("Class Customer\n"
                                "    Public Sub New(name As String)\n"
@@ -20515,6 +20577,359 @@ TEST(vb_calls_bare_member_and_new) {
     ASSERT(has_call(r, "Customer")); /* As New Customer() constructor call */
     ASSERT(has_call(r, "c.Save"));
     ASSERT(has_call(r, "Helper")); /* Me.Helper() self-call, receiver stripped */
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The VB.NET receiver-type evidence (CBMCall.receiver_type) of a member call:
+ * the declared type of the receiver variable/member when the source states
+ * it, the root itself when it names a type, an empty string for a self-rooted
+ * chain whose member the class does not declare, NULL when nothing is known. */
+static const CBMCall *vb_find_call(CBMFileResult *r, const char *callee) {
+    for (int i = 0; i < r->calls.count; i++) {
+        if (r->calls.items[i].callee_name && strcmp(r->calls.items[i].callee_name, callee) == 0) {
+            return &r->calls.items[i];
+        }
+    }
+    return NULL;
+}
+
+static int vb_assert_receiver_type(const char *src, const char *callee, const char *want) {
+    CBMFileResult *r = extract(src, CBM_LANG_VISUALBASIC, "t", "Caller.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMCall *call = vb_find_call(r, callee);
+    ASSERT_NOT_NULL(call);
+    if (want) {
+        ASSERT_NOT_NULL(call->receiver_type);
+        ASSERT_STR_EQ(call->receiver_type, want);
+    } else {
+        ASSERT_NULL(call->receiver_type);
+    }
+    cbm_free_result(r);
+    return 0;
+}
+
+TEST(vb_receiver_type_from_dim_as) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim h As HelperB = New HelperB()\n"
+                                      "        h.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "h.Run", "HelperB"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_from_dim_as_new) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim h As New HelperB()\n"
+                                      "        h.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "h.Run", "HelperB"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_from_new_initializer) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim h = New HelperB()\n"
+                                      "        h.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "h.Run", "HelperB"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_from_parameter) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(h As HelperB)\n"
+                                      "        h.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "h.Run", "HelperB"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_from_class_field) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Private _helper As HelperB\n"
+                                      "    Public Sub Go()\n"
+                                      "        _helper.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "_helper.Run", "HelperB"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_from_me_property) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public ReadOnly Property LogMgr As LogMgr\n"
+                                      "    Public Sub Go()\n"
+                                      "        Me.LogMgr.Debug(\"x\")\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "Me.LogMgr.Debug", "LogMgr"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_me_chain_unknown_member_is_empty) {
+    /* Me.F.M(...) where the class declares no F: the member's type is
+     * external. Empty string, not NULL — the resolve paths must refuse a
+     * name-only guess instead of binding any same-named project member. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Me.LogMgr.Debug(\"x\")\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "Me.LogMgr.Debug", ""),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_uppercase_root_is_type) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim s As String = String.Format(\"x\")\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "String.Format", "String"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_chained_call_root_unknown) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim s As String = a.Build().Trim()\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "a.Build().Trim", NULL),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_self_named_root_resolves_member) {
+    /* Generated code spells the enclosing class instead of Me:
+     * `ARListBase.__attributes.Add(...)` inside class ARListBase goes through
+     * the field's declared type — never an Add of ARListBase's ancestry. */
+    ASSERT_EQ(vb_assert_receiver_type("Class ARListBase\n"
+                                      "    Private Shared __attributes As NxAttributeCollection\n"
+                                      "    Public Sub Init()\n"
+                                      "        ARListBase.__attributes.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "ARListBase.__attributes.Add", "NxAttributeCollection"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_self_named_root_unknown_member_is_empty) {
+    /* The class does not declare the member: external — empty marker. */
+    ASSERT_EQ(vb_assert_receiver_type("Class ARListBase\n"
+                                      "    Public Sub Init()\n"
+                                      "        ARListBase.__attributes.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "ARListBase.__attributes.Add", ""),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_foreign_root_deep_chain_is_external) {
+    /* `Other.X.M(...)`: the intermediate member's type is unread here, but
+     * the call is known to be external — the marker refuses the weak
+     * name-only pick instead of binding a same-named project method. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        System.IO.File.Exists(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "System.IO.File.Exists", "<external>"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_untyped_dim_falls_to_class_member) {
+    /* An untyped `Dim x` (Object) does not answer the name — the class
+     * member does, as in the old walking search. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Private x As HelperA\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim x\n"
+                                      "        x.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "x.Run", "HelperA"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_typed_root_deep_chain_is_external) {
+    /* `Dim o As OrderColl; o.Items.Add(x)` goes through a member OF
+     * OrderColl, unread here — external, not OrderColl's own Add. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim o As OrderColl = New OrderColl()\n"
+                                      "        o.Items.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "o.Items.Add", "<external>"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_typed_root_direct_call_keeps_type) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim o As OrderColl = New OrderColl()\n"
+                                      "        o.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "o.Add", "OrderColl"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_typed_param_deep_chain_is_external) {
+    /* `Public Sub Go(o As OrderColl)` + `o.Items.Add(x)`: the same deep
+     * chain rule as a typed Dim — external, not OrderColl's own Add. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(o As OrderColl)\n"
+                                      "        o.Items.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "o.Items.Add", "<external>"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_typed_param_direct_call_keeps_type) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(o As OrderColl)\n"
+                                      "        o.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "o.Add", "OrderColl"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_untyped_dim_does_not_hide_typed_one) {
+    /* An untyped declaration answers nothing, so the search moved on and a
+     * later typed declaration of the same name could win (review #3367). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim x\n"
+                                      "        Dim x As HelperB\n"
+                                      "        x.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "x.Run", "HelperB"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_bare_call_absent) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "Run", NULL),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_mybase_from_inherits) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Base\n"
+                                      "End Class\n"
+                                      "Class Caller\n"
+                                      "    Inherits Base\n"
+                                      "    Public Sub Go()\n"
+                                      "        MyBase.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "MyBase.Run", "Base"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_mybase_without_inherits_absent) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        MyBase.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "MyBase.Run", NULL),
+              0);
+    PASS();
+}
+
+/* The member half of a VB member-access reference carries the selector shape
+ * (is_member_access) and the receiver text: the name alone must never bind a
+ * Field by short name (TZ member-access-resolution R1). */
+static const CBMUsage *vb_find_usage(CBMFileResult *r, const char *name) {
+    for (int i = 0; i < r->usages.count; i++) {
+        if (r->usages.items[i].ref_name && strcmp(r->usages.items[i].ref_name, name) == 0) {
+            return &r->usages.items[i];
+        }
+    }
+    return NULL;
+}
+
+TEST(vb_member_access_usage_marks_member_and_receiver) {
+    CBMFileResult *r = extract("Class C\n"
+                               "    Public Sub M()\n"
+                               "        Dim n = list.Count\n"
+                               "        Dim m = Total\n"
+                               "    End Sub\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "C.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMUsage *u = vb_find_usage(r, "Count");
+    ASSERT_NOT_NULL(u);
+    ASSERT_TRUE(u->is_member_access);
+    ASSERT_NOT_NULL(u->receiver);
+    ASSERT_STR_EQ(u->receiver, "list");
+    /* A bare identifier is not a member half and carries no receiver. */
+    u = vb_find_usage(r, "Total");
+    ASSERT_NOT_NULL(u);
+    ASSERT_FALSE(u->is_member_access);
+    ASSERT_NULL(u->receiver);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(vb_member_access_write_marks_member_and_receiver) {
+    CBMFileResult *r = extract("Class C\n"
+                               "    Public Sub M()\n"
+                               "        x.Count = 5\n"
+                               "    End Sub\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "C.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int found = 0;
+    for (int i = 0; i < r->rw.count; i++) {
+        if (r->rw.items[i].var_name && strcmp(r->rw.items[i].var_name, "Count") == 0) {
+            found = 1;
+            ASSERT_TRUE(r->rw.items[i].is_write);
+            ASSERT_TRUE(r->rw.items[i].is_member_access);
+            ASSERT_NOT_NULL(r->rw.items[i].receiver);
+            ASSERT_STR_EQ(r->rw.items[i].receiver, "x");
+        }
+    }
+    ASSERT_TRUE(found);
     cbm_free_result(r);
     PASS();
 }
@@ -20890,8 +21305,33 @@ SUITE(extraction) {
     RUN_TEST(vb_method_qn_scoped_to_class);
     RUN_TEST(vb_inherits_implements_next_line);
     RUN_TEST(vb_qualified_base_dotted_name);
+    RUN_TEST(vb_partial_class_marks_partial_prop);
+    RUN_TEST(cs_partial_class_marks_partial_prop);
     RUN_TEST(vb_constructor_extracted_as_new);
     RUN_TEST(vb_calls_bare_member_and_new);
+    RUN_TEST(vb_receiver_type_from_dim_as);
+    RUN_TEST(vb_receiver_type_from_dim_as_new);
+    RUN_TEST(vb_receiver_type_from_new_initializer);
+    RUN_TEST(vb_receiver_type_from_parameter);
+    RUN_TEST(vb_receiver_type_from_class_field);
+    RUN_TEST(vb_receiver_type_from_me_property);
+    RUN_TEST(vb_receiver_type_me_chain_unknown_member_is_empty);
+    RUN_TEST(vb_receiver_type_uppercase_root_is_type);
+    RUN_TEST(vb_receiver_type_chained_call_root_unknown);
+    RUN_TEST(vb_receiver_type_self_named_root_resolves_member);
+    RUN_TEST(vb_receiver_type_self_named_root_unknown_member_is_empty);
+    RUN_TEST(vb_receiver_type_foreign_root_deep_chain_is_external);
+    RUN_TEST(vb_receiver_type_untyped_dim_falls_to_class_member);
+    RUN_TEST(vb_receiver_type_untyped_dim_does_not_hide_typed_one);
+    RUN_TEST(vb_receiver_type_typed_root_deep_chain_is_external);
+    RUN_TEST(vb_receiver_type_typed_root_direct_call_keeps_type);
+    RUN_TEST(vb_receiver_type_typed_param_deep_chain_is_external);
+    RUN_TEST(vb_receiver_type_typed_param_direct_call_keeps_type);
+    RUN_TEST(vb_receiver_type_bare_call_absent);
+    RUN_TEST(vb_receiver_type_mybase_from_inherits);
+    RUN_TEST(vb_receiver_type_mybase_without_inherits_absent);
+    RUN_TEST(vb_member_access_usage_marks_member_and_receiver);
+    RUN_TEST(vb_member_access_write_marks_member_and_receiver);
     RUN_TEST(vb_region_does_not_break_extraction);
     RUN_TEST(vb_winforms_designer_shapes);
     RUN_TEST(vb_handles_and_addhandler_parse);

@@ -2094,6 +2094,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
 
     cbm_registry_build_swift_owners(ctx->registry, ctx->gbuf, ctx->repo_path, ctx->excluded_dirs,
                                     ctx->excluded_count);
+    cbm_registry_build_vb_base_closures(ctx->registry, ctx->gbuf);
 
     cbm_log_info("parallel.registry.done", "entries", itoa_log(reg_entries), "defines",
                  itoa_log(defines_edges), "imports", itoa_log(imports_edges));
@@ -2194,6 +2195,12 @@ typedef struct {
      * cbm_parallel_for synchronization barrier at the end. */
     _Atomic uint64_t time_ns_total_loop;
     _Atomic int total_files_visited;
+    /* Dispatched-file counter for the progress heartbeat below. Resolve is
+     * the only heavyweight pass with no per-batch log line, so a single
+     * pathological file looks exactly like a deadlock to the worker
+     * quiet-timeout; the heartbeat keeps the timeout honest and shows
+     * throughput. */
+    _Atomic int progress_files;
     /* Sub-breakdowns inside resolve_file_calls — finds the 553µs-per-
      * iteration hot path that the high-level resolve_calls counter
      * doesn't pinpoint. */
@@ -3959,6 +3966,49 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                     call->enclosing_func_qn, cbm_pipeline_caller_is_test(source_node, rel, lang));
             }
         }
+        /* VB.NET member call with receiver-type evidence
+         * (CBMCall.receiver_type, extract_calls.c): bind the declared owner,
+         * or refuse the weak name-only pick — a same-named method of an
+         * unrelated class or test double must not answer. MUST match
+         * pass_calls.c. The cross-language veto below leaves the
+         * receiver-aware "vb_receiver_type" strategy standing: its candidate
+         * filter is the VB-owned name bucket, the same shape as same_module. */
+        if (lang == CBM_LANG_VISUALBASIC && call->receiver_type) {
+            if (call->receiver_type[0]) {
+                cbm_resolution_t typed = cbm_registry_resolve_vb_receiver(
+                    rc->registry, call->callee_name, call->receiver_type, module_qn, imp_vals,
+                    imp_count, cbm_pipeline_caller_is_test(source_node, rel, lang));
+                if (typed.qualified_name) {
+                    res = typed;
+                } else if (cbm_suppress_weak_member_match(true, true, res.strategy)) {
+                    res = (cbm_resolution_t){0};
+                }
+            } else {
+                /* "" marks a self-rooted call (Me.X() / MyClass.X() reduced
+                 * to the bare member, or a Me.F.M chain whose F the class
+                 * does not declare): the member belongs to the caller's own
+                 * class when it declares one (R2); a weak short-name pick
+                 * onto anything else is refused. MUST match pass_calls.c. */
+                bool self_bound = false;
+                char caller_class[CBM_SZ_256];
+                cbm_vb_caller_class(call->enclosing_func_qn, caller_class, sizeof(caller_class));
+                if (caller_class[0] && module_qn) {
+                    const char *leaf = strrchr(call->callee_name, '.');
+                    leaf = leaf ? leaf + SKIP_ONE : call->callee_name;
+                    char self_qn[CBM_SZ_512];
+                    snprintf(self_qn, sizeof(self_qn), "%s.%s.%s", module_qn, caller_class, leaf);
+                    const cbm_gbuf_node_t *self_node = cbm_gbuf_find_by_qn(rc->main_gbuf, self_qn);
+                    if (self_node) {
+                        res = (cbm_resolution_t){self_node->qualified_name, "vb_self_member", 0.90,
+                                                 1};
+                        self_bound = true;
+                    }
+                }
+                if (!self_bound && cbm_suppress_weak_member_match(true, true, res.strategy)) {
+                    res = (cbm_resolution_t){0};
+                }
+            }
+        }
         /* `p->open(fd)`: the registry does not split a callee on the arrow.
          * The object's type decides, as for the dot call handled further
          * down. Mirrors pass_calls.c. */
@@ -4239,7 +4289,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         if (target_node && source_node->id != target_node->id) {
             cbm_field_call_policy_t field_policy = cbm_call_onto_field_policy(
                 lang, call->callee_name, target_node->label, target_node->file_path,
-                source_node->qualified_name, target_node->qualified_name);
+                source_node->qualified_name, target_node->qualified_name, res.strategy);
             if (field_policy == CBM_FIELD_CALL_DROP) {
                 continue;
             }
@@ -4482,6 +4532,33 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             if (tgt && cbm_suppress_bare_field_ref(lang, usage->is_member_access, tgt->label)) {
                 continue;
             }
+            /* VB member-access ref: a weak name-only pick onto a Field is a
+             * phantom (TZ member-access-resolution R1); the candidate the
+             * receiver owns is the binding instead (A2). MUST match
+             * pass_usages.c. */
+            if (lang == CBM_LANG_VISUALBASIC && usage->is_member_access && usage->receiver) {
+                char caller_class[CBM_SZ_256];
+                cbm_vb_caller_class(usage->enclosing_func_qn, caller_class, sizeof(caller_class));
+                cbm_resolution_t owned = cbm_registry_resolve_vb_member_ref(
+                    rc->registry, rc->main_gbuf, usage->ref_name, usage->receiver,
+                    caller_class[0] ? caller_class : NULL, module_qn, imp_vals, imp_count,
+                    cbm_pipeline_caller_is_test(src, rel, lang));
+                if (owned.qualified_name && owned.qualified_name[0]) {
+                    const cbm_gbuf_node_t *otgt =
+                        cbm_gbuf_find_by_qn(rc->main_gbuf, owned.qualified_name);
+                    if (otgt && otgt->id != src->id) {
+                        res = owned;
+                        tgt = otgt;
+                    }
+                }
+                if (tgt && cbm_vb_suppress_member_field_ref(
+                               true, tgt->label, res.strategy,
+                               cbm_vb_receiver_owns_candidate(
+                                   rc->registry, rc->main_gbuf, usage->receiver,
+                                   tgt->qualified_name, caller_class[0] ? caller_class : NULL))) {
+                    continue;
+                }
+            }
             /* A bare Go `init` names a local (cbm_go_suppress_bare_init_bind).
              * Mirrors the sequential twin (pass_usages.c). */
             if (tgt && cbm_go_suppress_bare_init_bind(lang == CBM_LANG_GO, usage->is_member_access,
@@ -4510,6 +4587,16 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             /* a proven answer of the shared layer names its strategy
              * (site_bind.h). MUST match pass_usages.c. */
             cbm_pipeline_site_usage_props(uprops, sizeof(uprops), usage, CBM_SITE_PROVEN);
+        } else if (usage->is_member_access && usage->receiver) {
+            /* Evidence for member-access references (TZ member-access-
+             * resolution 3.3). MUST match pass_usages.c. */
+            char esc_ref[CBM_SZ_256];
+            char esc_recv[CBM_SZ_256];
+            cbm_json_escape(esc_ref, sizeof(esc_ref), usage->ref_name);
+            cbm_json_escape(esc_recv, sizeof(esc_recv), usage->receiver);
+            snprintf(uprops, sizeof(uprops),
+                     "{\"callee\":\"%s\",\"member_access\":true,\"receiver\":\"%s\"}", esc_ref,
+                     esc_recv);
         } else {
             char esc_ref[CBM_SZ_256]; /* sliced source text: escape quotes/newlines */
             cbm_json_escape(esc_ref, sizeof(esc_ref), usage->ref_name);
@@ -4626,6 +4713,31 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
          * struct field; a selector-LHS write (`t.err = x`) may bind it. */
         if (cbm_suppress_bare_field_ref(lang, rw->is_member_access, tgt->label)) {
             continue;
+        }
+        /* VB member-access write/read: as the USAGE path (TZ
+         * member-access-resolution R1/A2). MUST match pass_usages.c. */
+        if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access && rw->receiver) {
+            char caller_class[CBM_SZ_256];
+            cbm_vb_caller_class(rw->enclosing_func_qn, caller_class, sizeof(caller_class));
+            cbm_resolution_t owned = cbm_registry_resolve_vb_member_ref(
+                rc->registry, rc->main_gbuf, rw->var_name, rw->receiver,
+                caller_class[0] ? caller_class : NULL, module_qn, imp_vals, imp_count,
+                cbm_pipeline_caller_is_test(src, rel, lang));
+            if (owned.qualified_name && owned.qualified_name[0]) {
+                const cbm_gbuf_node_t *otgt =
+                    cbm_gbuf_find_by_qn(rc->main_gbuf, owned.qualified_name);
+                if (otgt && otgt->id != src->id) {
+                    res = owned;
+                    tgt = otgt;
+                }
+            }
+            if (cbm_vb_suppress_member_field_ref(
+                    true, tgt->label, res.strategy,
+                    cbm_vb_receiver_owns_candidate(rc->registry, rc->main_gbuf, rw->receiver,
+                                                   tgt->qualified_name,
+                                                   caller_class[0] ? caller_class : NULL))) {
+                continue;
+            }
         }
         /* A bare Go `init` names a local (cbm_go_suppress_bare_init_bind).
          * Mirrors the sequential twin (pass_usages.c). */
@@ -4909,6 +5021,8 @@ static bool pp_has_unowned_c_member(const CBMFileResult *result, CBMLanguage lan
     return unowned;
 }
 
+enum { RESOLVE_PROGRESS_EVERY = 500 };
+
 static void resolve_worker(int worker_id, void *ctx_ptr) {
     resolve_ctx_t *rc = ctx_ptr;
     resolve_worker_state_t *ws = &rc->workers[worker_id];
@@ -4938,6 +5052,12 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         cbm_scale_tick(&rc->scale, file_idx);
         if (atomic_load_explicit(rc->cancelled, memory_order_relaxed)) {
             break;
+        }
+        int dispatched =
+            atomic_fetch_add_explicit(&rc->progress_files, 1, memory_order_relaxed) + 1;
+        if (dispatched % RESOLVE_PROGRESS_EVERY == 0) {
+            cbm_log_info("parallel.resolve.progress", "files_dispatched", itoa_log(dispatched),
+                         "files", itoa_log(rc->file_count));
         }
 
         uint64_t _loop_t0 = extract_now_ns();
@@ -5339,6 +5459,7 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
         .lsp_failures = lsp_failures,
     };
     atomic_init(&rc.next_file_idx, 0);
+    atomic_init(&rc.progress_files, 0);
     atomic_init(&rc.lsp_cross_processed, 0);
     atomic_init(&rc.lsp_cross_skipped_no_source, 0);
     /* F4 lazy shared Rust registry: mutex up before workers spawn. */
