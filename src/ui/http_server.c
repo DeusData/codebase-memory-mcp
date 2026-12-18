@@ -1898,9 +1898,12 @@ static void handle_index_start(cbm_http_server_t *server, cbm_http_conn_t *c,
         cbm_http_replyf(c, 400, g_cors_json, "{\"error\":\"cannot resolve root_path\"}");
         return;
     }
+    char allowed_root_buf[INDEX_JOB_ROOT_CAP];
+    const char *allowed_root =
+        cbm_safe_getenv("CBM_ALLOWED_ROOT", allowed_root_buf, sizeof(allowed_root_buf), NULL);
     if (!cbm_workspace_root_allowed(canonical_root, cbm_workspace_home_dir(),
-                                    cbm_workspace_cache_dir(), getenv("CBM_ALLOWED_ROOT"),
-                                    boundary_err, sizeof(boundary_err))) {
+                                    cbm_workspace_cache_dir(), allowed_root, boundary_err,
+                                    sizeof(boundary_err))) {
         yyjson_doc_free(doc);
         char escaped[1024];
         cbm_json_escape(escaped, (int)sizeof(escaped), boundary_err);

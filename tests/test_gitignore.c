@@ -158,6 +158,45 @@ TEST(gi_unclosed_bracket_class) {
     PASS();
 }
 
+/* Git: "A backslash can be used to escape any character". Expected values checked
+ * with `git check-ignore --no-index`. */
+TEST(gi_backslash_escapes) {
+    const struct {
+        const char *pattern, *path;
+        bool is_dir, ignored;
+    } rows[] = {
+        {"Generated\\ Files/", "src/Generated Files", true, true},
+        {"\\#*\\#", "#main.c#", false, true},
+        {"\\!keep.c", "!keep.c", false, true},
+        {"app/\\[id\\]/page.tsx", "app/[id]/page.tsx", false, true},
+        {"app/\\[id\\]/page.tsx", "app/i/page.tsx", false, false},
+        {"a\\*b", "a*b", false, true},
+        {"a\\*b", "axb", false, false},
+        {"a\\b", "ab", false, true},
+        {"a\\\\b", "a\\b", false, true},
+        {"a\\", "a\\", false, false},
+        {"x[\\]]", "x]", false, true},
+        {"x[a\\-c]", "xb", false, false},
+        {"x[a\\-c]", "x-", false, true},
+        {"x[a\\]", "xa", false, false},
+        {"tail\\ ", "tail ", false, true},
+        {"tail\\  ", "tail ", false, true},
+        {"tail\\\\ ", "tail\\", false, true},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        cbm_gitignore_t *gi = cbm_gitignore_parse(rows[i].pattern);
+        ASSERT_NOT_NULL(gi);
+        bool ignored = cbm_gitignore_matches(gi, rows[i].path, rows[i].is_dir);
+        cbm_gitignore_free(gi);
+        if (ignored != rows[i].ignored) {
+            fprintf(stderr, "pattern %s path %s: ignored=%d\n", rows[i].pattern, rows[i].path,
+                    ignored);
+        }
+        ASSERT_EQ(ignored, rows[i].ignored);
+    }
+    PASS();
+}
+
 TEST(gi_multiple_patterns) {
     cbm_gitignore_t *gi = cbm_gitignore_parse("*.pyc\n"
                                               "__pycache__/\n"
@@ -382,6 +421,7 @@ SUITE(gitignore) {
     RUN_TEST(gi_question_mark);
     RUN_TEST(gi_bracket_range);
     RUN_TEST(gi_unclosed_bracket_class);
+    RUN_TEST(gi_backslash_escapes);
     RUN_TEST(gi_multiple_patterns);
     RUN_TEST(gi_null_safe_free);
     RUN_TEST(gi_load_file);

@@ -33,6 +33,7 @@ comments, and trailing whitespace is trimmed.
 | trailing `/` | pattern matches **directories only** |
 | `/` anywhere else | anchors the pattern to the repo root |
 | no `/` in pattern | matches the file/directory name at **any depth** |
+| `\` | takes the next character literally (`\#notes`, `\[draft\]`); `\ ` keeps a trailing space |
 | leading `!` | negation — re-includes a previously matched path; the **last matching pattern wins** |
 
 Examples:
