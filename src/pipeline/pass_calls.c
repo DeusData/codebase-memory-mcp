@@ -1070,6 +1070,17 @@ void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t 
     cbm_gbuf_insert_edge(gbuf, source->id, field->id, "USAGE", props);
 }
 
+bool cbm_pipeline_wrong_rust_call(CBMLanguage lang, const char *callee, const char *strategy,
+                                  const cbm_gbuf_node_t *target) {
+    if (lang != CBM_LANG_RUST || !callee || !target || !target->label || !strategy ||
+        (strcmp(strategy, "suffix_match") && strcmp(strategy, "unique_name")))
+        return false;
+    /* A field is a value, and free functions are accessed by paths. Neither
+     * proves a dot-method call. Leave typed answers and value reads intact. */
+    return !strcmp(target->label, "Field") ||
+           (strchr(callee, '.') && !strcmp(target->label, "Function"));
+}
+
 /* Apply the field-call policy after a registry target has been found. */
 static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                                  const CBMResolvedCallArray *lsp_calls,
@@ -1077,6 +1088,8 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
                                                  const cbm_gbuf_node_t *source_node,
                                                  const cbm_gbuf_node_t *target_node,
                                                  bool arrow_bound, cbm_resolution_t *res) {
+    if (cbm_pipeline_wrong_rust_call(lang, call->callee_name, res->strategy, target_node))
+        return NULL;
     switch (cbm_call_onto_field_policy(lang, call->callee_name, target_node->label,
                                        target_node->file_path, source_node->qualified_name,
                                        target_node->qualified_name)) {

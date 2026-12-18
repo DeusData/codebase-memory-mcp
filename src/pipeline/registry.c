@@ -3728,7 +3728,9 @@ static bool rust_owner_competes(const cbm_registry_t *r, const qn_array_t *arr, 
             memcmp(owner + 1, callee + 1, len - 1))
             continue;
         const char *label = cbm_registry_label_of(r, qn);
-        if (label && !strcmp(label, "Method"))
+        /* A field may have registered the same QN before its method.
+         * Neither label licenses a different owner's method. */
+        if (label && (!strcmp(label, "Method") || !strcmp(label, "Field")))
             return true;
     }
     return false;

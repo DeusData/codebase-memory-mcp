@@ -769,6 +769,11 @@ void cbm_pipeline_spill_close(cbm_pipeline_ctx_t *ctx);
 const cbm_gbuf_node_t *cbm_pipeline_file_node(const cbm_gbuf_t *gbuf, const char *project,
                                               const char *rel);
 
+/* Check the actual graph target after lookup. A registry label may
+ * predate the method that shares the field's qualified name. */
+bool cbm_pipeline_wrong_rust_call(CBMLanguage lang, const char *callee, const char *strategy,
+                                  const cbm_gbuf_node_t *target);
+
 /* Exact source-relative file for a quoted include. No suffix search. */
 const char *cbm_pipeline_quoted_path(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
                                      const CBMImport *imp);

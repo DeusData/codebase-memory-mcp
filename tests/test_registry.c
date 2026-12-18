@@ -5155,7 +5155,47 @@ TEST(crossfile_weak_owner) {
     res = cbm_registry_resolve_call_lang(r, "store.fetch", "proj.client", keys, vals, 1,
                                          CBM_LANG_RUST);
     ASSERT_TRUE(gate_empty(&res));
+    /* A field and method can share the same qualified name. The first
+     * label registered may be Field even though the graph keeps Method. */
+    cbm_registry_add_lang(r, "query", "proj.types.Search.query", "Field", CBM_LANG_RUST, false);
+    cbm_registry_add_lang(r, "query", "proj.types.Search.query", "Method", CBM_LANG_RUST, false);
+    cbm_registry_add_lang(r, "query", "proj.store.Store.query", "Method", CBM_LANG_RUST, false);
+    res = cbm_registry_resolve_call_lang(r, "search.query", "proj.client", keys, vals, 1,
+                                         CBM_LANG_RUST);
+    ASSERT_TRUE(gate_empty(&res));
     cbm_registry_free(r);
+    PASS();
+}
+
+TEST(crossfile_rust_call_kind) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "client.rs",
+              "fn run(x: External) { x.threshold(); x.update(); threshold(); }\n");
+    tmb_write(dir, "provider.rs",
+              "pub struct Config { pub threshold: usize }\npub fn update() {}\n");
+    tmb_write(dir, "good.rs",
+              "struct Service { value: i32 }\nimpl Service { fn value(&self) -> i32 { self.value } "
+              "}\nfn check(x: Service) { x.value(); }\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 AND t.file_path=?2";
+        int bad = tmb_int(db, sql, "run", "provider.rs");
+        int good = tmb_int(db, sql, "check", "good.rs");
+        if (rc || (parallel && workers <= 1) || bad || good != 1) {
+            printf("\n rust call kind workers %d bad %d good %d\n", workers, bad, good);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
     PASS();
 }
 
@@ -6224,6 +6264,7 @@ SUITE(registry) {
     RUN_TEST(crossfile_module_identity);
     RUN_TEST(crossfile_bare_call);
     RUN_TEST(crossfile_weak_owner);
+    RUN_TEST(crossfile_rust_call_kind);
     RUN_TEST(crossfile_impl_owner);
     RUN_TEST(crossfile_rust_path);
     RUN_TEST(crossfile_kotlin_owner);
