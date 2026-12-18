@@ -3120,10 +3120,10 @@ static const char *decorator_method_name(const char *attr_text) {
     return NULL;
 }
 
-/* HTTP method for a Spring/JAX-RS style annotation name (e.g. "GetMapping" →
- * "GET", "RequestMapping" → "ANY", JAX-RS "GET" → "GET"). Returns NULL when the
- * annotation is not a route-mapping annotation. */
-static const char *annotation_route_method(const char *name) {
+/* HTTP method for a Spring MVC mapping annotation (@RequestMapping,
+ * @GetMapping, @PostMapping, @PutMapping, @DeleteMapping, @PatchMapping).
+ * Returns NULL for bare JAX-RS verbs and non-route annotations. */
+static const char *spring_mapping_route_method(const char *name) {
     if (!name) {
         return NULL;
     }
@@ -3145,7 +3145,21 @@ static const char *annotation_route_method(const char *name) {
     if (strcmp(name, "RequestMapping") == 0) {
         return "ANY";
     }
-    /* JAX-RS bare-verb annotations (@GET/@POST/...) — path comes from @Path. */
+    return NULL;
+}
+
+/* HTTP method for a Spring/JAX-RS style annotation name (e.g. "GetMapping" ->
+ * "GET", "RequestMapping" -> "ANY", JAX-RS "GET" -> "GET"). Returns NULL when
+ * the annotation is not a route-mapping annotation. */
+static const char *annotation_route_method(const char *name) {
+    const char *spring = spring_mapping_route_method(name);
+    if (spring) {
+        return spring;
+    }
+    if (!name) {
+        return NULL;
+    }
+    /* JAX-RS bare-verb annotations (@GET/@POST/...) -- path comes from @Path. */
     if (strcmp(name, "GET") == 0 || strcmp(name, "POST") == 0 || strcmp(name, "PUT") == 0 ||
         strcmp(name, "DELETE") == 0 || strcmp(name, "PATCH") == 0 || strcmp(name, "HEAD") == 0 ||
         strcmp(name, "OPTIONS") == 0) {
@@ -3247,6 +3261,267 @@ static const char *extract_route_path_from_args(CBMArena *a, TSNode args, const 
         }
     }
     return NULL;
+}
+
+static bool is_spring_path_attr_name(const char *name) {
+    return name && (strcmp(name, "value") == 0 || strcmp(name, "path") == 0);
+}
+
+/* Common MIME media types that must never become relative route paths if
+ * passed positionally. Exact type/subtype match keeps real route prefixes
+ * like "application/status" or "text/search" intact. */
+static bool is_common_media_type(const char *s) {
+    static const char *const media_types[] = {
+        "application/json",
+        "application/xml",
+        "application/octet-stream",
+        "application/x-www-form-urlencoded",
+        "application/pdf",
+        "text/plain",
+        "text/html",
+        "text/xml",
+        "text/csv",
+        "text/event-stream",
+        "multipart/form-data",
+    };
+    for (size_t i = 0; i < sizeof(media_types) / sizeof(media_types[0]); i++) {
+        if (strcmp(s, media_types[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool string_node_has_interpolation(TSNode node) {
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    if (!ts_tree_cursor_goto_first_child(&cursor)) {
+        ts_tree_cursor_delete(&cursor);
+        return false;
+    }
+    bool interp = false;
+    do {
+        TSNode ch = ts_tree_cursor_current_node(&cursor);
+        if (!ts_node_is_named(ch)) {
+            continue;
+        }
+        const char *ck = ts_node_type(ch);
+        if (strcmp(ck, "interpolated_identifier") == 0 ||
+            strcmp(ck, "interpolated_expression") == 0 || strcmp(ck, "string_interpolation") == 0) {
+            interp = true;
+        }
+    } while (!interp && ts_tree_cursor_goto_next_sibling(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    return interp;
+}
+
+/* Extract a static Spring route path from a single string literal node.
+ * Spring prepends '/' to patterns without a leading slash, so relative values
+ * are normalized to start with '/'. Empty strings, interpolated templates,
+ * strings with whitespace/control chars, full URLs, and common media types
+ * return NULL so the caller falls back to "/" or the class prefix. */
+static const char *spring_route_path_from_string_node(CBMArena *a, TSNode node,
+                                                      const char *source) {
+    if (ts_node_is_null(node) || !is_route_string_kind(ts_node_type(node)) ||
+        string_node_has_interpolation(node)) {
+        return NULL;
+    }
+    char *path = cbm_node_text(a, node, source);
+    if (!path) {
+        return NULL;
+    }
+    size_t plen = strlen(path);
+    if (plen < PAIR_CHARS || (path[0] != '"' && path[0] != '\'')) {
+        return NULL;
+    }
+    path = cbm_arena_strndup(a, path + SKIP_CHAR, plen - PAIR_CHARS);
+    if (!path || !path[0]) {
+        return NULL;
+    }
+    if (path[0] == '/') {
+        return path;
+    }
+    if (path[0] == '"' || path[0] == '\'' || strstr(path, "://") != NULL ||
+        is_common_media_type(path)) {
+        return NULL;
+    }
+    for (const char *p = path; *p; p++) {
+        if (isspace((unsigned char)*p) || iscntrl((unsigned char)*p)) {
+            return NULL;
+        }
+    }
+    return cbm_arena_sprintf(a, "/%s", path);
+}
+
+static TSNode skip_comment_prev_named(TSNode node) {
+    while (!ts_node_is_null(node) && is_comment_node(ts_node_type(node))) {
+        node = ts_node_prev_named_sibling(node);
+    }
+    return node;
+}
+
+static TSNode skip_comment_next_named(TSNode node) {
+    while (!ts_node_is_null(node) && is_comment_node(ts_node_type(node))) {
+        node = ts_node_next_named_sibling(node);
+    }
+    return node;
+}
+
+/* Unwrap a Kotlin `value_argument`: named args (`name = expr`) are kept only
+ * when `name` is `value` or `path`; positional args return their expression. */
+static TSNode kotlin_spring_arg_value(CBMArena *a, TSNode arg, const char *source) {
+    TSNode null_node = {0};
+    TSTreeCursor cursor = ts_tree_cursor_new(arg);
+    if (!ts_tree_cursor_goto_first_child(&cursor)) {
+        ts_tree_cursor_delete(&cursor);
+        return null_node;
+    }
+    TSNode first_val = {0};
+    do {
+        TSNode ch = ts_tree_cursor_current_node(&cursor);
+        if (!ts_node_is_named(ch) && strcmp(ts_node_type(ch), "=") == 0) {
+            TSNode key = skip_comment_prev_named(ts_node_prev_named_sibling(ch));
+            TSNode val = skip_comment_next_named(ts_node_next_named_sibling(ch));
+            ts_tree_cursor_delete(&cursor);
+            if (ts_node_is_null(key) || !is_spring_path_attr_name(cbm_node_text(a, key, source))) {
+                return null_node;
+            }
+            return val;
+        }
+        if (ts_node_is_null(first_val) && ts_node_is_named(ch) &&
+            !is_comment_node(ts_node_type(ch))) {
+            first_val = ch;
+        }
+    } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    return first_val;
+}
+
+/* Return the value node of one Spring annotation argument if it can carry a
+ * route path (positional, or named `value` / `path`), or a null node for
+ * non-path attributes (`produces`, `consumes`, `name`, `headers`, `params`). */
+static TSNode spring_path_arg_value(CBMArena *a, TSNode arg, const char *source) {
+    TSNode null_node = {0};
+    const char *kind = ts_node_type(arg);
+    if (is_comment_node(kind)) {
+        return null_node;
+    }
+    if (strcmp(kind, "element_value_pair") == 0) {
+        /* Java: `key = value` */
+        TSNode key = ts_node_child_by_field_name(arg, TS_FIELD("key"));
+        if (ts_node_is_null(key) || !is_spring_path_attr_name(cbm_node_text(a, key, source))) {
+            return null_node;
+        }
+        return ts_node_child_by_field_name(arg, TS_FIELD("value"));
+    }
+    if (strcmp(kind, "value_argument") == 0) {
+        return kotlin_spring_arg_value(a, arg, source);
+    }
+    if (strcmp(kind, "assignment_expression") == 0) {
+        /* Scala: `path = Array("...")` */
+        TSNode left = ts_node_child_by_field_name(arg, TS_FIELD("left"));
+        if (ts_node_is_null(left) || !is_spring_path_attr_name(cbm_node_text(a, left, source))) {
+            return null_node;
+        }
+        return ts_node_child_by_field_name(arg, TS_FIELD("right"));
+    }
+    return arg;
+}
+
+/* Unwrap Kotlin `arrayOf(...)` or Scala `Array(...)` to its argument list;
+ * return a null node for any other call expression. */
+static TSNode spring_array_ctor_args(CBMArena *a, TSNode call, const char *source) {
+    TSNode null_node = {0};
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    if (ts_node_is_null(fn)) {
+        fn = ts_node_named_child(call, 0);
+    }
+    const char *callee = ts_node_is_null(fn) ? NULL : cbm_node_text(a, fn, source);
+    if (!callee || (strcmp(callee, "arrayOf") != 0 && strcmp(callee, "Array") != 0)) {
+        return null_node;
+    }
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (!ts_node_is_null(args)) {
+        return args;
+    }
+    TSNode suffix = cbm_find_child_by_kind(call, "call_suffix");
+    if (!ts_node_is_null(suffix)) {
+        return cbm_find_child_by_kind(suffix, "value_arguments");
+    }
+    return null_node;
+}
+
+/* Extract the first static Spring route path from a path-bearing expression:
+ * either a direct string literal, a Java/Kotlin array/collection literal, or
+ * a Kotlin `arrayOf(...)` / Scala `Array(...)` constructor. For other
+ * expressions (e.g. `BASE + "/orders"`), preserve the existing leading-slash
+ * fallback without admitting relative fragments like `BASE + "orders"`. */
+static const char *spring_route_path_from_value(CBMArena *a, TSNode val, const char *source) {
+    if (ts_node_is_null(val)) {
+        return NULL;
+    }
+    const char *kind = ts_node_type(val);
+    if (is_route_string_kind(kind)) {
+        return spring_route_path_from_string_node(a, val, source);
+    }
+    TSNode list = {0};
+    if (strcmp(kind, "element_value_array_initializer") == 0 ||
+        strcmp(kind, "collection_literal") == 0) {
+        list = val;
+    } else if (strcmp(kind, "call_expression") == 0) {
+        list = spring_array_ctor_args(a, val, source);
+    }
+    if (ts_node_is_null(list)) {
+        return find_route_path_literal(a, val, source, CBM_DESCENDANT_MAX_DEPTH, false);
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(list);
+    if (!ts_tree_cursor_goto_first_child(&cursor)) {
+        ts_tree_cursor_delete(&cursor);
+        return NULL;
+    }
+    uint32_t seen = 0;
+    const char *found = NULL;
+    do {
+        TSNode elem = ts_tree_cursor_current_node(&cursor);
+        if (!ts_node_is_named(elem) || is_comment_node(ts_node_type(elem))) {
+            continue;
+        }
+        if (strcmp(ts_node_type(elem), "value_argument") == 0) {
+            elem = kotlin_spring_arg_value(a, elem, source);
+        }
+        found = spring_route_path_from_string_node(a, elem, source);
+        seen++;
+    } while (!found && seen < DECORATOR_SCAN_LIMIT && ts_tree_cursor_goto_next_sibling(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    if (!found) {
+        found = find_route_path_literal(a, list, source, CBM_DESCENDANT_MAX_DEPTH, false);
+    }
+    return found;
+}
+
+/* Extract a Spring MVC route path from a mapping annotation's argument list.
+ * Only positional arguments and named `value` / `path` attributes are read so
+ * non-path attributes (`produces`, `consumes`, `name`, `headers`, `params`)
+ * cannot be mistaken for relative routes. */
+static const char *extract_spring_route_path_from_args(CBMArena *a, TSNode args,
+                                                       const char *source) {
+    TSTreeCursor cursor = ts_tree_cursor_new(args);
+    if (!ts_tree_cursor_goto_first_child(&cursor)) {
+        ts_tree_cursor_delete(&cursor);
+        return NULL;
+    }
+    const char *found = NULL;
+    do {
+        TSNode arg = ts_tree_cursor_current_node(&cursor);
+        if (!ts_node_is_named(arg)) {
+            continue;
+        }
+        TSNode val = spring_path_arg_value(a, arg, source);
+        if (!ts_node_is_null(val)) {
+            found = spring_route_path_from_value(a, val, source);
+        }
+    } while (!found && ts_tree_cursor_goto_next_sibling(&cursor));
+    ts_tree_cursor_delete(&cursor);
+    return found;
 }
 
 // Find a keyword argument by name in an argument_list node and return its value child.
@@ -3609,7 +3884,9 @@ static bool try_route_from_annotation(CBMArena *a, TSNode annotation, const char
     TSNode args = annotation_args_node(annotation);
     const char *path = NULL;
     if (!ts_node_is_null(args)) {
-        path = extract_route_path_from_args(a, args, source, false);
+        path = spring_mapping_route_method(name)
+                   ? extract_spring_route_path_from_args(a, args, source)
+                   : extract_route_path_from_args(a, args, source, false);
     }
     *out_path = path ? path : "/";
     *out_method = method;
@@ -3669,7 +3946,9 @@ static void scan_route_annotations(CBMArena *a, TSNode owner, const char *source
                     *out_method = method;
                     TSNode args = annotation_args_node(child);
                     if (!ts_node_is_null(args)) {
-                        *out_map_path = extract_route_path_from_args(a, args, source, false);
+                        *out_map_path = spring_mapping_route_method(name)
+                                            ? extract_spring_route_path_from_args(a, args, source)
+                                            : extract_route_path_from_args(a, args, source, false);
                     }
                 }
             }

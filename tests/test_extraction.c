@@ -10468,27 +10468,334 @@ TEST(extract_java_jaxrs_empty_path_means_class_path) {
     PASS();
 }
 
-/* Negative control: relative templates are accepted for JAX-RS @Path only.
- * A slash-less string on a non-JAX-RS mapping annotation must keep the
- * previous behaviour (the literal is not read as a route path), so the
- * relaxation cannot broaden route extraction for other frameworks. */
-TEST(extract_java_spring_relative_string_not_route_path) {
-    CBMFileResult *r = extract("import org.springframework.web.bind.annotation.GetMapping;\n"
-                               "import org.springframework.web.bind.annotation.RequestMapping;\n"
-                               "@RequestMapping(\"api\")\n"
-                               "public class OrderController {\n"
-                               "  @GetMapping(\"orders\")\n"
-                               "  public String listOrders() { return \"\"; }\n"
+/* Issue #734: Spring MVC treats @RequestMapping / @GetMapping / etc. patterns
+ * without a leading slash as relative to the root (or class prefix) and
+ * prepends '/' automatically. Class and method relative paths in positional,
+ * named (value/path), and array forms must compose to rooted Route paths. */
+TEST(extract_java_spring_relative_request_mapping_issue734) {
+    CBMFileResult *r = extract("import org.springframework.web.bind.annotation.*;\n"
+                               "@RestController\n"
+                               "@RequestMapping(\"api/check\")\n"
+                               "public class CheckController {\n"
+                               "  @GetMapping(\"/{id}\")\n"
+                               "  public String getCheck(String id) { return id; }\n"
+                               "  @PatchMapping(\"\")\n"
+                               "  public String patchCheck() { return \"\"; }\n"
+                               "}\n"
+                               "@RequestMapping(value = \"api/check\")\n"
+                               "public class ItemController {\n"
+                               "  @PostMapping(\"items\")\n"
+                               "  public String createItem() { return \"\"; }\n"
+                               "}\n"
+                               "@RequestMapping(path = {\"api/v1/users\"})\n"
+                               "public class UserController {\n"
+                               "  @GetMapping\n"
+                               "  public String listUsers() { return \"\"; }\n"
+                               "}\n"
+                               "@RequestMapping({\"api/v2/items\"})\n"
+                               "public class V2Controller {\n"
+                               "  @PutMapping(\"{id}\")\n"
+                               "  public String updateItem(String id) { return id; }\n"
+                               "}\n"
+                               "@RequestMapping(\"/api/check\")\n"
+                               "public class SlashClassController {\n"
+                               "  @DeleteMapping(\"items\")\n"
+                               "  public String deleteItem() { return \"\"; }\n"
+                               "}\n"
+                               "@RequestMapping(\"api/check/\")\n"
+                               "public class TrailingSlashController {\n"
+                               "  @GetMapping(\"items\")\n"
+                               "  public String getTrailingItem() { return \"\"; }\n"
+                               "}\n"
+                               "@RequestMapping(\"application/status\")\n"
+                               "public class AppStatusController {\n"
+                               "  @GetMapping\n"
+                               "  public String status() { return \"ok\"; }\n"
+                               "}\n"
+                               "public class RootController {\n"
+                               "  @GetMapping(\"items/{id}\")\n"
+                               "  public String getItem(String id) { return id; }\n"
                                "}\n",
-                               CBM_LANG_JAVA, "t", "OrderController.java");
+                               CBM_LANG_JAVA, "t", "SpringRelativeControllers.java");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
-    const CBMDefinition *list = find_def_by_name(r, "listOrders");
-    ASSERT_NOT_NULL(list);
-    ASSERT_NOT_NULL(list->route_path);
-    ASSERT_STR_EQ(list->route_path, "/");
-    ASSERT_STR_EQ(list->route_method, "GET");
+
+    const CBMDefinition *get_check = find_def_by_name(r, "getCheck");
+    ASSERT_NOT_NULL(get_check);
+    ASSERT_NOT_NULL(get_check->route_path);
+    ASSERT_STR_EQ(get_check->route_path, "/api/check/{id}");
+    ASSERT_STR_EQ(get_check->route_method, "GET");
+
+    const CBMDefinition *patch_check = find_def_by_name(r, "patchCheck");
+    ASSERT_NOT_NULL(patch_check);
+    ASSERT_NOT_NULL(patch_check->route_path);
+    ASSERT_STR_EQ(patch_check->route_path, "/api/check");
+    ASSERT_STR_EQ(patch_check->route_method, "PATCH");
+
+    const CBMDefinition *create_item = find_def_by_name(r, "createItem");
+    ASSERT_NOT_NULL(create_item);
+    ASSERT_NOT_NULL(create_item->route_path);
+    ASSERT_STR_EQ(create_item->route_path, "/api/check/items");
+    ASSERT_STR_EQ(create_item->route_method, "POST");
+
+    const CBMDefinition *list_users = find_def_by_name(r, "listUsers");
+    ASSERT_NOT_NULL(list_users);
+    ASSERT_NOT_NULL(list_users->route_path);
+    ASSERT_STR_EQ(list_users->route_path, "/api/v1/users");
+    ASSERT_STR_EQ(list_users->route_method, "GET");
+
+    const CBMDefinition *update_item = find_def_by_name(r, "updateItem");
+    ASSERT_NOT_NULL(update_item);
+    ASSERT_NOT_NULL(update_item->route_path);
+    ASSERT_STR_EQ(update_item->route_path, "/api/v2/items/{id}");
+    ASSERT_STR_EQ(update_item->route_method, "PUT");
+
+    const CBMDefinition *delete_item = find_def_by_name(r, "deleteItem");
+    ASSERT_NOT_NULL(delete_item);
+    ASSERT_NOT_NULL(delete_item->route_path);
+    ASSERT_STR_EQ(delete_item->route_path, "/api/check/items");
+    ASSERT_STR_EQ(delete_item->route_method, "DELETE");
+
+    const CBMDefinition *trailing_item = find_def_by_name(r, "getTrailingItem");
+    ASSERT_NOT_NULL(trailing_item);
+    ASSERT_NOT_NULL(trailing_item->route_path);
+    ASSERT_STR_EQ(trailing_item->route_path, "/api/check/items");
+    ASSERT_STR_EQ(trailing_item->route_method, "GET");
+
+    const CBMDefinition *status = find_def_by_name(r, "status");
+    ASSERT_NOT_NULL(status);
+    ASSERT_NOT_NULL(status->route_path);
+    ASSERT_STR_EQ(status->route_path, "/application/status");
+    ASSERT_STR_EQ(status->route_method, "GET");
+
+    const CBMDefinition *get_item = find_def_by_name(r, "getItem");
+    ASSERT_NOT_NULL(get_item);
+    ASSERT_NOT_NULL(get_item->route_path);
+    ASSERT_STR_EQ(get_item->route_path, "/items/{id}");
+    ASSERT_STR_EQ(get_item->route_method, "GET");
+
     cbm_free_result(r);
+    PASS();
+}
+
+/* Issue #734: Kotlin Spring controllers with positional, collection-literal,
+ * and arrayOf relative paths, plus non-path named args and interpolation guard. */
+TEST(extract_kotlin_spring_relative_request_mapping_issue734) {
+    CBMFileResult *r =
+        extract("import org.springframework.web.bind.annotation.*\n"
+                "@RequestMapping(\"api/kotlin\")\n"
+                "class StatusController {\n"
+                "  @GetMapping(\"status\")\n"
+                "  fun status(): String = \"ok\"\n"
+                "}\n"
+                "@RequestMapping(/* base */ value = /* path */ [\"api/v1\"])\n"
+                "class OrderController {\n"
+                "  @PostMapping(path = [\"orders/{id}\"])\n"
+                "  fun createOrder(id: String): String = id\n"
+                "}\n"
+                "@RequestMapping(path = arrayOf(\"api/v2\"))\n"
+                "class V2Controller {\n"
+                "  @GetMapping(produces = [\"application/json\"], path = [\"items\"])\n"
+                "  fun listItems(): String = \"\"\n"
+                "}\n"
+                "@RequestMapping(produces = [\"application/json\"])\n"
+                "class ProducesOnlyController {\n"
+                "  @GetMapping(\"health\")\n"
+                "  fun health(): String = \"ok\"\n"
+                "}\n"
+                "const val BASE = \"v3\"\n"
+                "@RequestMapping(\"$BASE/check\")\n"
+                "class InterpController {\n"
+                "  @GetMapping(\"ping\")\n"
+                "  fun ping(): String = \"pong\"\n"
+                "}\n",
+                CBM_LANG_KOTLIN, "t", "SpringRelativeControllers.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    const CBMDefinition *status = find_def_by_name(r, "status");
+    ASSERT_NOT_NULL(status);
+    ASSERT_NOT_NULL(status->route_path);
+    ASSERT_STR_EQ(status->route_path, "/api/kotlin/status");
+    ASSERT_STR_EQ(status->route_method, "GET");
+
+    const CBMDefinition *create_order = find_def_by_name(r, "createOrder");
+    ASSERT_NOT_NULL(create_order);
+    ASSERT_NOT_NULL(create_order->route_path);
+    ASSERT_STR_EQ(create_order->route_path, "/api/v1/orders/{id}");
+    ASSERT_STR_EQ(create_order->route_method, "POST");
+
+    const CBMDefinition *list_items = find_def_by_name(r, "listItems");
+    ASSERT_NOT_NULL(list_items);
+    ASSERT_NOT_NULL(list_items->route_path);
+    ASSERT_STR_EQ(list_items->route_path, "/api/v2/items");
+    ASSERT_STR_EQ(list_items->route_method, "GET");
+
+    const CBMDefinition *health = find_def_by_name(r, "health");
+    ASSERT_NOT_NULL(health);
+    ASSERT_NOT_NULL(health->route_path);
+    ASSERT_STR_EQ(health->route_path, "/health");
+    ASSERT_STR_EQ(health->route_method, "GET");
+
+    const CBMDefinition *ping = find_def_by_name(r, "ping");
+    ASSERT_NOT_NULL(ping);
+    ASSERT_NOT_NULL(ping->route_path);
+    ASSERT_STR_EQ(ping->route_path, "/ping");
+    ASSERT_STR_EQ(ping->route_method, "GET");
+
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Issue #734: Scala Spring controller with named produces/path Array args. */
+TEST(extract_scala_spring_relative_request_mapping_issue734) {
+    CBMFileResult *r = extract(
+        "import org.springframework.web.bind.annotation._\n"
+        "@RequestMapping(produces = Array(\"application/json\"), path = Array(\"api/scala\"))\n"
+        "class HealthController {\n"
+        "  @GetMapping(\"health\")\n"
+        "  def health(): String = \"ok\"\n"
+        "}\n",
+        CBM_LANG_SCALA, "t", "HealthController.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    const CBMDefinition *health = find_def_by_name(r, "health");
+    ASSERT_NOT_NULL(health);
+    ASSERT_NOT_NULL(health->route_path);
+    ASSERT_STR_EQ(health->route_path, "/api/scala/health");
+    ASSERT_STR_EQ(health->route_method, "GET");
+
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Issue #734 negative controls: non-path Spring attributes (produces, consumes,
+ * name, headers, params), common MIME media types, whitespace strings,
+ * concatenations, bare verb annotations, and Python decorators must not become
+ * relative route paths. */
+TEST(extract_java_spring_non_path_attrs_not_route_issue734) {
+    CBMFileResult *r =
+        extract("import org.springframework.web.bind.annotation.*;\n"
+                "@RequestMapping(produces = \"application/json\", consumes = \"application/xml\")\n"
+                "public class MediaController {\n"
+                "  @GetMapping(\"/orders\")\n"
+                "  public String orders() { return \"\"; }\n"
+                "}\n"
+                "public class AttrController {\n"
+                "  static final String BASE = \"v1\";\n"
+                "  @GetMapping(produces = \"application/json\", value = \"orders\")\n"
+                "  public String prodAndVal() { return \"\"; }\n"
+                "  @GetMapping(name = \"listOrders\", headers = \"X-Api=1\", params = \"v=2\", "
+                "path = \"orders\")\n"
+                "  public String manyAttrs() { return \"\"; }\n"
+                "  @GetMapping(produces = \"text/plain\")\n"
+                "  public String textOnly() { return \"\"; }\n"
+                "  @GetMapping(\"application/json\")\n"
+                "  public String posJson() { return \"\"; }\n"
+                "  @PostMapping(\"multipart/form-data\")\n"
+                "  public String posMultipart() { return \"\"; }\n"
+                "  @GetMapping(\"text/plain\")\n"
+                "  public String posText() { return \"\"; }\n"
+                "  @GetMapping(\"hello world\")\n"
+                "  public String withSpace() { return \"\"; }\n"
+                "  @GetMapping(\"   \")\n"
+                "  public String blankOnly() { return \"\"; }\n"
+                "  @GetMapping(\"https://example.com/api\")\n"
+                "  public String fullUrl() { return \"\"; }\n"
+                "  @GetMapping(BASE + \"/orders\")\n"
+                "  public String concatSlashExpr() { return \"\"; }\n"
+                "  @GetMapping(value = {BASE + \"/orders\"})\n"
+                "  public String concatArraySlashExpr() { return \"\"; }\n"
+                "  @GetMapping(BASE + \"orders\")\n"
+                "  public String concatExpr() { return \"\"; }\n"
+                "  @GetMapping(headers = \"/weird\")\n"
+                "  public String slashHeaderOnly() { return \"\"; }\n"
+                "  @GET(\"orders\")\n"
+                "  public String bareVerb() { return \"\"; }\n"
+                "}\n",
+                CBM_LANG_JAVA, "t", "SpringNegativeControls.java");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    const CBMDefinition *orders = find_def_by_name(r, "orders");
+    ASSERT_NOT_NULL(orders);
+    ASSERT_STR_EQ(orders->route_path, "/orders");
+    ASSERT_STR_EQ(orders->route_method, "GET");
+
+    const CBMDefinition *prod_and_val = find_def_by_name(r, "prodAndVal");
+    ASSERT_NOT_NULL(prod_and_val);
+    ASSERT_STR_EQ(prod_and_val->route_path, "/orders");
+    ASSERT_STR_EQ(prod_and_val->route_method, "GET");
+
+    const CBMDefinition *many_attrs = find_def_by_name(r, "manyAttrs");
+    ASSERT_NOT_NULL(many_attrs);
+    ASSERT_STR_EQ(many_attrs->route_path, "/orders");
+    ASSERT_STR_EQ(many_attrs->route_method, "GET");
+
+    const CBMDefinition *text_only = find_def_by_name(r, "textOnly");
+    ASSERT_NOT_NULL(text_only);
+    ASSERT_STR_EQ(text_only->route_path, "/");
+    ASSERT_STR_EQ(text_only->route_method, "GET");
+
+    const CBMDefinition *pos_json = find_def_by_name(r, "posJson");
+    ASSERT_NOT_NULL(pos_json);
+    ASSERT_STR_EQ(pos_json->route_path, "/");
+
+    const CBMDefinition *pos_multipart = find_def_by_name(r, "posMultipart");
+    ASSERT_NOT_NULL(pos_multipart);
+    ASSERT_STR_EQ(pos_multipart->route_path, "/");
+
+    const CBMDefinition *pos_text = find_def_by_name(r, "posText");
+    ASSERT_NOT_NULL(pos_text);
+    ASSERT_STR_EQ(pos_text->route_path, "/");
+
+    const CBMDefinition *with_space = find_def_by_name(r, "withSpace");
+    ASSERT_NOT_NULL(with_space);
+    ASSERT_STR_EQ(with_space->route_path, "/");
+
+    const CBMDefinition *blank_only = find_def_by_name(r, "blankOnly");
+    ASSERT_NOT_NULL(blank_only);
+    ASSERT_STR_EQ(blank_only->route_path, "/");
+
+    const CBMDefinition *full_url = find_def_by_name(r, "fullUrl");
+    ASSERT_NOT_NULL(full_url);
+    ASSERT_STR_EQ(full_url->route_path, "/");
+
+    const CBMDefinition *concat_slash = find_def_by_name(r, "concatSlashExpr");
+    ASSERT_NOT_NULL(concat_slash);
+    ASSERT_STR_EQ(concat_slash->route_path, "/orders");
+
+    const CBMDefinition *concat_array_slash = find_def_by_name(r, "concatArraySlashExpr");
+    ASSERT_NOT_NULL(concat_array_slash);
+    ASSERT_STR_EQ(concat_array_slash->route_path, "/orders");
+
+    const CBMDefinition *concat_expr = find_def_by_name(r, "concatExpr");
+    ASSERT_NOT_NULL(concat_expr);
+    ASSERT_STR_EQ(concat_expr->route_path, "/");
+
+    const CBMDefinition *slash_header = find_def_by_name(r, "slashHeaderOnly");
+    ASSERT_NOT_NULL(slash_header);
+    ASSERT_STR_EQ(slash_header->route_path, "/");
+
+    const CBMDefinition *bare_verb = find_def_by_name(r, "bareVerb");
+    ASSERT_NOT_NULL(bare_verb);
+    ASSERT_STR_EQ(bare_verb->route_path, "/");
+
+    cbm_free_result(r);
+
+    /* Non-Spring Python decorators keep requiring a leading slash. */
+    CBMFileResult *py = extract("@app.get(\"orders\")\n"
+                                "def list_orders():\n"
+                                "    return []\n",
+                                CBM_LANG_PYTHON, "t", "routes.py");
+    ASSERT_NOT_NULL(py);
+    ASSERT_FALSE(py->has_error);
+    const CBMDefinition *py_fn = find_def_by_name(py, "list_orders");
+    ASSERT_NOT_NULL(py_fn);
+    ASSERT_NULL(py_fn->route_path);
+    cbm_free_result(py);
+
     PASS();
 }
 
@@ -21016,7 +21323,10 @@ SUITE(extraction) {
     RUN_TEST(extract_java_jaxrs_path_composition_issue1005);
     RUN_TEST(extract_java_jaxrs_relative_path_templates);
     RUN_TEST(extract_java_jaxrs_empty_path_means_class_path);
-    RUN_TEST(extract_java_spring_relative_string_not_route_path);
+    RUN_TEST(extract_java_spring_relative_request_mapping_issue734);
+    RUN_TEST(extract_kotlin_spring_relative_request_mapping_issue734);
+    RUN_TEST(extract_scala_spring_relative_request_mapping_issue734);
+    RUN_TEST(extract_java_spring_non_path_attrs_not_route_issue734);
     RUN_TEST(extract_ts_nestjs_controller_routes_issue1428);
     RUN_TEST(extract_nextjs_route_metadata_contract_issue759);
     RUN_TEST(extract_nextjs_rejects_nonroutes_issue759);
