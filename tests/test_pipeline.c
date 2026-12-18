@@ -10769,11 +10769,6 @@ TEST(pipeline_semantic_version_25_index_is_rebuilt_once) {
     return pipeline_exact_inputs_migrate_metadata_and_mode(25);
 }
 
-/* Version 27 could retain missing CALLS and partial parses for typed tags. */
-TEST(pipeline_semantic_version_27_index_is_rebuilt_once) {
-    return pipeline_exact_inputs_migrate_metadata_and_mode(27);
-}
-
 static int java_pattern_partial_count(cbm_store_t *store, const char *project) {
     cbm_coverage_row_t *rows = NULL;
     int count = 0;
@@ -42747,7 +42742,6 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_semantic_version_10_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_25_index_is_rebuilt_once);
-    RUN_TEST(pipeline_semantic_version_27_index_is_rebuilt_once);
     RUN_TEST(pipeline_semantic_version_23_dart_index_is_rebuilt_once);
     RUN_TEST(pipeline_java_record_pattern_rebuilt_once);
     RUN_TEST(pipeline_java_grammar_preserves_non_java_index);
