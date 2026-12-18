@@ -22,6 +22,7 @@
 #include "foundation/log.h"
 #include "foundation/mem.h"
 #include "foundation/slab_alloc.h"
+#include "foundation/str_util.h"
 #include "cbm.h"
 #include "helpers.h" /* cbm_kind_in_set_free_cache */
 #include "result_spill.h"
@@ -2275,24 +2276,29 @@ static int check_js_wide_body(bool tsx) {
     const char *path = tsx ? "wide.tsx" : "wide.js";
     uint64_t prev = 0;
     for (int n = 1024; n <= 4096; n *= 2) {
-        char *src = malloc(512 + n * 96);
+        const int capacity = 512 + n * 96;
+        char *src = malloc(capacity);
         ASSERT_NOT_NULL(src);
-        char *out = src;
-        out += sprintf(
-            out, "function run(){ function load(){ function invoke(cb){ cb(); } function cb(){} ");
+        int len = 0;
+        CBM_SNPRINTF_APPEND(
+            src, capacity, len,
+            "function run(){ function load(){ function invoke(cb){ cb(); } function cb(){} ");
         for (int i = 0; i < n; i++)
-            out += sprintf(out, "plain(); %s invoke(cb)\n", tsx ? "<Widget />;" : "new C();");
-        out += sprintf(out, "return require('./source'); } const {open}=load(); open(); "
+            CBM_SNPRINTF_APPEND(src, capacity, len, "plain(); %s invoke(cb)\n",
+                                tsx ? "<Widget />;" : "new C();");
+        CBM_SNPRINTF_APPEND(src, capacity, len,
+                            "return require('./source'); } const {open}=load(); open(); "
                             "function small(){return require('./source');} ");
         for (int i = 0; i < n; i++)
-            out += sprintf(out, "const {f%d}=small(); f%d(); ", i, i);
-        out += sprintf(out,
-                       "function make(){const end=()=>1; return end;} const end=make(); end(); }");
+            CBM_SNPRINTF_APPEND(src, capacity, len, "const {f%d}=small(); f%d(); ", i, i);
+        CBM_SNPRINTF_APPEND(
+            src, capacity, len,
+            "function make(){const end=()=>1; return end;} const end=make(); end(); }");
+        ASSERT_LTE(len, capacity - 2);
         uint64_t roots;
         cbm_js_walk_test_take(&roots);
-        CBMFileResult *r =
-            cbm_extract_file(src, (int)(out - src), tsx ? CBM_LANG_TSX : CBM_LANG_JAVASCRIPT,
-                             "test", path, 0, NULL, NULL);
+        CBMFileResult *r = cbm_extract_file(src, len, tsx ? CBM_LANG_TSX : CBM_LANG_JAVASCRIPT,
+                                            "test", path, 0, NULL, NULL);
         uint64_t work = cbm_js_walk_test_take(&roots);
         ASSERT_NOT_NULL(r);
         int callbacks = 0, ends = 0, invokes = 0, loads = 0, sites = 0;
