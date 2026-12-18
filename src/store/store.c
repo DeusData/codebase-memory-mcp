@@ -100,6 +100,7 @@ enum {
 #include "callable_sig.h"        /* cbm_qn_callable_base_len: base-match tier */
 #include "foundation/mem_core.h" /* cbm_alloc: pattern buffers */
 #include "foundation/str_util.h"
+#include "cbm.h" /* CBM_PROP_TYPED_ONLY: cbm_store_nodes_prefer_unmarked */
 
 #define XXH_INLINE_ALL
 #include "xxhash/xxhash.h"
@@ -12055,7 +12056,17 @@ char *cbm_adr_splice_section(const char *content, const char *name, const char *
             separator = adr_dominant_eol(doc, doc_len);
             ws_len = strlen(separator);
         }
-        size_t total = find.body_start + body_len + ws_len + (doc_len - find.body_end);
+        const char *heading_eol = "";
+        size_t heading_eol_len = 0;
+        /* An EOF heading with no trailing newline ends at body_start. Break
+         * before the new body so it does not fuse onto the heading line. */
+        if (body_len > 0 && find.body_start > 0 && doc[find.body_start - SKIP_ONE] != '\n') {
+            heading_eol =
+                (doc[find.body_start - SKIP_ONE] == '\r') ? "\n" : adr_dominant_eol(doc, doc_len);
+            heading_eol_len = strlen(heading_eol);
+        }
+        size_t total =
+            find.body_start + heading_eol_len + body_len + ws_len + (doc_len - find.body_end);
         out = malloc(total + SKIP_ONE);
         if (!out) {
             return NULL;
@@ -12063,6 +12074,8 @@ char *cbm_adr_splice_section(const char *content, const char *name, const char *
         size_t at = 0;
         memcpy(out, doc, find.body_start);
         at += find.body_start;
+        memcpy(out + at, heading_eol, heading_eol_len);
+        at += heading_eol_len;
         memcpy(out + at, body, body_len);
         at += body_len;
         memcpy(out + at, separator, ws_len);
@@ -12915,6 +12928,30 @@ void cbm_store_free_nodes(cbm_node_t *nodes, int count) {
         cbm_node_free_fields(&nodes[i]);
     }
     free(nodes);
+}
+
+static bool store_node_typed_only(const cbm_node_t *n) {
+    return n->properties_json &&
+           strstr(n->properties_json, "\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"");
+}
+
+int cbm_store_nodes_prefer_unmarked(cbm_node_t *nodes, int count) {
+    bool unmarked = false;
+    for (int i = 0; i < count && !unmarked; i++) {
+        unmarked = !store_node_typed_only(&nodes[i]);
+    }
+    if (!unmarked) {
+        return count;
+    }
+    int kept = 0;
+    for (int i = 0; i < count; i++) {
+        if (store_node_typed_only(&nodes[i])) {
+            cbm_node_free_fields(&nodes[i]);
+            continue;
+        }
+        nodes[kept++] = nodes[i];
+    }
+    return kept;
 }
 
 void cbm_store_free_edges(cbm_edge_t *edges, int count) {

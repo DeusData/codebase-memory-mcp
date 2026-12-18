@@ -578,9 +578,121 @@ static TSNode resolve_func_name_fp(TSNode node, CBMLanguage lang, const char *ki
     return null_node;
 }
 
+bool cbm_cpp_namespace_listed(const char *list, const char *name, size_t len) {
+    const char *entry = list;
+    while (entry && *entry) {
+        size_t entry_len = strlen(entry);
+        if (entry_len == len && memcmp(entry, name, len) == 0) {
+            return true;
+        }
+        entry += entry_len + SKIP_ONE;
+    }
+    return false;
+}
+
+size_t cbm_cpp_namespace_names_fill(const CBMExtractCtx *ctx, char *out, size_t cap) {
+    size_t used = 0;
+    if (ts_node_is_null(ctx->root)) {
+        return used;
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    while (more) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        if (strcmp(kind, "namespace_identifier") == 0) {
+            uint32_t start = ts_node_start_byte(node);
+            size_t len = ts_node_end_byte(node) - start;
+            const char *text = ctx->source + start;
+            if (!out) {
+                used += len + SKIP_ONE;
+            } else if (used + len + SKIP_ONE < cap && !cbm_cpp_namespace_listed(out, text, len)) {
+                memcpy(out + used, text, len);
+                used += len;
+                out[used++] = '\0';
+                out[used] = '\0';
+            }
+        }
+        bool container = cbm_is_namespace_scope_kind(CBM_LANG_CPP, kind) ||
+                         strcmp(kind, "nested_namespace_specifier") == 0 ||
+                         strcmp(kind, "declaration_list") == 0 ||
+                         strcmp(kind, "linkage_specification") == 0 ||
+                         strncmp(kind, "preproc_", strlen("preproc_")) == 0;
+        if (container && ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (more && !ts_tree_cursor_goto_next_sibling(&cursor)) {
+            more = ts_tree_cursor_goto_parent(&cursor);
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return used;
+}
+
+bool cbm_cpp_file_declares_namespace(CBMExtractCtx *ctx, const char *name) {
+    if (!ctx->cpp_namespace_names) {
+        CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
+        size_t cap = cbm_cpp_namespace_names_fill(ctx, NULL, 0) + SKIP_ONE;
+        char *list = cbm_arena_alloc(a, cap);
+        if (!list) {
+            return false;
+        }
+        list[0] = '\0';
+        cbm_cpp_namespace_names_fill(ctx, list, cap);
+        ctx->cpp_namespace_names = list;
+    }
+    return name && cbm_cpp_namespace_listed(ctx->cpp_namespace_names, name, strlen(name));
+}
+
+TSNode cbm_cpp_class_template_scope(TSNode scope, const char *source) {
+    TSNode primary = ts_node_child_by_field_name(scope, TS_FIELD("name"));
+    TSNode args = ts_node_child_by_field_name(scope, TS_FIELD("arguments"));
+    TSNode def = scope;
+    while (!ts_node_is_null(def) && strcmp(ts_node_type(def), "function_definition") != 0) {
+        def = ts_node_parent(def);
+    }
+    TSNode outer = ts_node_is_null(def) ? def : ts_node_parent(def);
+    while (!ts_node_is_null(outer) && !ts_node_is_null(ts_node_parent(outer)) &&
+           strcmp(ts_node_type(ts_node_parent(outer)), "template_declaration") == 0) {
+        outer = ts_node_parent(outer);
+    }
+    TSNode params =
+        ts_node_is_null(outer) || strcmp(ts_node_type(outer), "template_declaration") != 0
+            ? outer
+            : ts_node_child_by_field_name(outer, TS_FIELD("parameters"));
+    uint32_t count = ts_node_is_null(params) || ts_node_eq(params, outer)
+                         ? 0
+                         : ts_node_named_child_count(params);
+    bool own_parameters = count > 0 && strcmp(ts_node_type(scope), "template_type") == 0 &&
+                          !ts_node_is_null(primary) && !ts_node_is_null(args) &&
+                          ts_node_named_child_count(args) == count;
+    for (uint32_t i = 0; own_parameters && i < count; i++) {
+        TSNode param = ts_node_named_child(params, i);
+        TSNode name = ts_node_child_by_field_name(param, TS_FIELD("name"));
+        name = ts_node_is_null(name) ? ts_node_child_by_field_name(param, TS_FIELD("declarator"))
+                                     : name;
+        name = ts_node_is_null(name) ? param : name;
+        while (ts_node_named_child_count(name) > 0 &&
+               strcmp(ts_node_type(name), "identifier") != 0 &&
+               strcmp(ts_node_type(name), "type_identifier") != 0) {
+            name = ts_node_named_child(name, ts_node_named_child_count(name) - 1);
+        }
+        TSNode arg = ts_node_named_child(args, i);
+        arg = strcmp(ts_node_type(arg), "parameter_pack_expansion") == 0
+                  ? ts_node_named_child(arg, 0)
+                  : arg;
+        uint32_t len = ts_node_end_byte(name) - ts_node_start_byte(name);
+        own_parameters =
+            !ts_node_is_null(name) && len > 0 &&
+            ts_node_end_byte(arg) - ts_node_start_byte(arg) == len &&
+            memcmp(source + ts_node_start_byte(arg), source + ts_node_start_byte(name), len) == 0;
+    }
+    return own_parameters ? primary : scope;
+}
+
 // C++/CUDA: out-of-line method definitions name the function with a qualified
-// declarator (`Foo::bar`, or `ns::Foo::bar`). Return the immediate enclosing
-// class name (the scope segment directly left of the function name, e.g. "Foo"),
+// declarator (`Foo::bar`, or `ns::Foo::bar`). Return every scope segment left
+// of the function name, joined by '.' ("Foo", "ns.Foo"),
 // or NULL when the declarator is unqualified (a plain free function). Without
 // this, an out-of-line definition — whose class body lives declaration-only in a
 // header — would be recorded as a free Function with no link to its class.
@@ -613,26 +725,29 @@ char *cbm_cpp_out_of_line_parent_class(CBMArena *a, TSNode node, const char *sou
     if (ts_node_is_null(qid)) {
         return NULL;
     }
-    // The qualified_identifier's `scope` is the parent. For a nested scope
-    // (`ns::Foo`) descend through its `name` field to the innermost segment so
-    // the direct parent ("Foo") is returned, not the outer namespace.
-    TSNode scope = ts_node_child_by_field_name(qid, TS_FIELD("scope"));
-    if (ts_node_is_null(scope)) {
-        return NULL;
-    }
-    for (int depth = 0; depth < DECLARATOR_DEPTH_LIMIT; depth++) {
-        const char *sk = ts_node_type(scope);
-        if (strcmp(sk, "qualified_identifier") != 0 && strcmp(sk, "scoped_identifier") != 0) {
+    char *path = NULL;
+    for (int depth = 0; depth < DECLARATOR_DEPTH_LIMIT && !ts_node_is_null(qid); depth++) {
+        TSNode scope = ts_node_child_by_field_name(qid, TS_FIELD("scope"));
+        if (ts_node_is_null(scope)) {
             break;
         }
-        TSNode name = ts_node_child_by_field_name(scope, TS_FIELD("name"));
-        if (ts_node_is_null(name)) {
-            break;
+        if (cbm_c_qualifier_is_recovered(qid) ||
+            !ts_node_is_null(cbm_find_child_by_kind(qid, "ERROR"))) {
+            path = NULL;
+        } else {
+            char *segment = cbm_node_text(a, cbm_cpp_class_template_scope(scope, source), source);
+            if (segment && segment[0]) {
+                path = path ? cbm_arena_sprintf(a, "%s.%s", path, segment) : segment;
+            }
         }
-        scope = name;
+        TSNode name = ts_node_child_by_field_name(qid, TS_FIELD("name"));
+        const char *nk = ts_node_is_null(name) ? "" : ts_node_type(name);
+        bool nested =
+            strcmp(nk, "qualified_identifier") == 0 || strcmp(nk, "scoped_identifier") == 0;
+        TSNode none = {0};
+        qid = nested ? name : none;
     }
-    char *text = cbm_node_text(a, scope, source);
-    return (text && text[0]) ? text : NULL;
+    return path;
 }
 
 // R: resolve function_definition name from parent binary_operator lhs.
@@ -5482,7 +5597,9 @@ static void extract_php_member_bases(CBMExtractCtx *ctx, CBMArena *a, TSNode nod
 
 /* Kotlin: supertypes live in `delegation_specifier` children.  Each holds
  * either a bare `user_type` (interface) or a `constructor_invocation` whose
- * `user_type` is the superclass.  Descend to the `type_identifier`. */
+ * `user_type` is the superclass.  The base is the user type as written, its
+ * type arguments stripped: `a.b.Base` and `Outer.Inner` keep every segment
+ * (the first `type_identifier` alone named `a` / `Outer`). */
 static const char **extract_kotlin_bases(CBMArena *a, TSNode node, const char *source) {
     const char *bases[MAX_BASES];
     int count = 0;
@@ -5500,12 +5617,7 @@ static const char **extract_kotlin_bases(CBMArena *a, TSNode node, const char *s
         if (ts_node_is_null(ut)) {
             continue;
         }
-        /* user_type → type_identifier (first child); strip generic args. */
-        TSNode ti = ut;
-        if (strcmp(ts_node_type(ut), "user_type") == 0 && ts_node_named_child_count(ut) > 0) {
-            ti = ts_node_named_child(ut, 0);
-        }
-        push_base_text(a, ti, source, bases, MAX_BASES_MINUS_1, &count);
+        push_base_text(a, ut, source, bases, MAX_BASES_MINUS_1, &count);
     }
     if (count == 0) {
         return NULL;
@@ -6235,6 +6347,61 @@ static const char **build_type_array(CBMArena *a, const char **types, int count)
     return result;
 }
 
+/* Kotlin: a function's declared return type, the type after the `:` that
+ * follows its value parameters (`fun make(): Foo`, `fun f(): Foo? = x`); the
+ * grammar names no field. A null node when none is written (an expression
+ * body's inferred type is no declared one). */
+static TSNode kotlin_return_type_node(TSNode func) {
+    TSNode none = {0};
+    /* Only a function declares one: the `:` of a secondary constructor
+     * (`constructor(x: Int) : this(x)`) introduces its delegation call. */
+    if (strcmp(ts_node_type(func), "function_declaration") != 0) {
+        return none;
+    }
+    uint32_t nc = ts_node_child_count(func);
+    bool after_params = false;
+    bool after_colon = false;
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_child(func, i);
+        const char *kind = ts_node_type(c);
+        if (strcmp(kind, "function_value_parameters") == 0) {
+            after_params = true;
+        } else if (after_params && !after_colon && strcmp(kind, ":") == 0) {
+            after_colon = true;
+        } else if (after_colon && ts_node_is_named(c)) {
+            return c;
+        } else if (strcmp(kind, "function_body") == 0 || strcmp(kind, "type_constraints") == 0) {
+            break;
+        }
+    }
+    return none;
+}
+
+static const char **extract_return_types(CBMArena *a, TSNode rt_node, const char *source,
+                                         CBMLanguage lang);
+
+/* Kotlin: the declared return type as written (return_type), and as the
+ * receiver class of a call on the result (return_types): a plain type
+ * (`Foo`, `a.b.Foo`, `List<Foo>` as List) or the non-null part of a
+ * nullable one (`Foo?`). A function type, a parenthesized or a dynamic one
+ * names no class: return_types stays empty for it. */
+static void kotlin_set_return_type(CBMArena *a, CBMDefinition *def, TSNode rt, const char *source) {
+    if (ts_node_is_null(rt)) {
+        return;
+    }
+    def->return_type = cbm_node_text(a, rt, source);
+    const char *kind = ts_node_type(rt);
+    TSNode named = rt;
+    if (strcmp(kind, "nullable_type") == 0) {
+        named = cbm_find_child_by_kind(rt, "user_type");
+    } else if (strcmp(kind, "user_type") != 0) {
+        return;
+    }
+    if (!ts_node_is_null(named)) {
+        def->return_types = extract_return_types(a, named, source, CBM_LANG_KOTLIN);
+    }
+}
+
 static const char **extract_return_types(CBMArena *a, TSNode rt_node, const char *source,
                                          CBMLanguage lang) {
     (void)lang;
@@ -6297,6 +6464,12 @@ static char *resolve_jvm_param_type(CBMArena *a, TSNode param, const char *pk, c
             return cbm_node_text(a, tn, source);
         }
         TSNode ut = cbm_find_child_by_kind(param, "user_type");
+        if (ts_node_is_null(ut)) {
+            /* `t: Thing?`: the type of a nullable parameter is the user type
+             * inside it, as for a declared return type. */
+            TSNode nt = cbm_find_child_by_kind(param, "nullable_type");
+            ut = ts_node_is_null(nt) ? nt : cbm_find_child_by_kind(nt, "user_type");
+        }
         return ts_node_is_null(ut) ? NULL : cbm_node_text(a, ut, source);
     }
     if (lang == CBM_LANG_SCALA || lang == CBM_LANG_DART) {
@@ -6581,11 +6754,138 @@ static char *resolve_signature_param_type_text(CBMArena *a, TSNode param, const 
     return resolve_param_type_text(a, param, source, lang);
 }
 
+/* Whether a Kotlin modifier list holds `vararg` (a parameter_modifier child of
+ * that text). */
+static bool kotlin_modifiers_have_vararg(TSNode mods, const char *source) {
+    uint32_t mc = ts_node_named_child_count(mods);
+    for (uint32_t m = 0; m < mc; m++) {
+        TSNode mod = ts_node_named_child(mods, m);
+        uint32_t s = ts_node_start_byte(mod);
+        uint32_t e = ts_node_end_byte(mod);
+        if (strcmp(ts_node_type(mod), "parameter_modifier") == 0 && e - s == 6 &&
+            strncmp(source + s, "vararg", 6) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cbm_kotlin_decl_is_override(TSNode decl, const char *source) {
+    uint32_t nc = ts_node_is_null(decl) ? 0 : ts_node_named_child_count(decl);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode mods = ts_node_named_child(decl, i);
+        if (strcmp(ts_node_type(mods), "modifiers") != 0) {
+            continue;
+        }
+        uint32_t mc = ts_node_named_child_count(mods);
+        for (uint32_t m = 0; m < mc; m++) {
+            TSNode mod = ts_node_named_child(mods, m);
+            uint32_t s = ts_node_start_byte(mod);
+            uint32_t e = ts_node_end_byte(mod);
+            if (strcmp(ts_node_type(mod), "member_modifier") == 0 && e - s == 8 &&
+                strncmp(source + s, "override", 8) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+int cbm_kotlin_value_params(TSNode params, const char *source, TSNode *nodes, char *marks,
+                            int cap) {
+    int n = 0;
+    bool vararg_next = false;
+    uint32_t nc = ts_node_is_null(params) ? 0 : ts_node_child_count(params);
+    for (uint32_t i = 0; i < nc && n < cap; i++) {
+        TSNode c = ts_node_child(params, i);
+        if (ts_node_is_null(c) || ts_node_is_extra(c)) {
+            continue;
+        }
+        const char *k = ts_node_type(c);
+        if (!ts_node_is_named(c)) {
+            if (strcmp(k, "=") == 0 && n > 0 && marks[n - 1] == 'p') {
+                marks[n - 1] = 'd';
+            }
+            continue;
+        }
+        if (strcmp(k, "parameter_modifiers") == 0) {
+            vararg_next = vararg_next || kotlin_modifiers_have_vararg(c, source);
+            continue;
+        }
+        if (strcmp(k, "parameter") != 0 && strcmp(k, "class_parameter") != 0) {
+            continue; /* a default value's expression, or anything else that is no parameter */
+        }
+        char mark = vararg_next ? 'v' : 'p';
+        vararg_next = false;
+        if (strcmp(k, "class_parameter") == 0) {
+            uint32_t pc = ts_node_child_count(c);
+            for (uint32_t j = 0; j < pc; j++) {
+                TSNode pj = ts_node_child(c, j);
+                const char *pk = ts_node_type(pj);
+                if (!ts_node_is_named(pj) && strcmp(pk, "=") == 0 && mark == 'p') {
+                    mark = 'd';
+                } else if ((strcmp(pk, "modifiers") == 0 ||
+                            strcmp(pk, "parameter_modifiers") == 0) &&
+                           kotlin_modifiers_have_vararg(pj, source)) {
+                    mark = 'v';
+                }
+            }
+        }
+        if (nodes) {
+            nodes[n] = c;
+        }
+        marks[n++] = mark;
+    }
+    return n;
+}
+
+/* The Kotlin list's buffers below hold MAX_PARAMS entries, the cap's
+ * entries and the marks' terminator. */
+_Static_assert(CBM_KOTLIN_PARAM_CAP < MAX_PARAMS,
+               "CBM_KOTLIN_PARAM_CAP must leave room in the MAX_PARAMS buffers");
+
+/* Kotlin's stored parameter list (cbm_kotlin_value_params): one entry per
+ * parameter, its type as written; *out_marks stays NULL when every entry is
+ * plain. */
+static const char **extract_kotlin_signature_params(CBMArena *a, TSNode params, const char *source,
+                                                    int *out_count, const char **out_marks) {
+    TSNode nodes[MAX_PARAMS];
+    char marks[MAX_PARAMS];
+    int n = cbm_kotlin_value_params(params, source, nodes, marks, CBM_KOTLIN_PARAM_CAP);
+    if (n == 0) {
+        return NULL;
+    }
+    const char **result =
+        (const char **)cbm_arena_alloc(a, (size_t)(n + NULL_TERM) * sizeof(const char *));
+    if (!result) {
+        return NULL;
+    }
+    bool any_mark = false;
+    for (int i = 0; i < n; i++) {
+        char *type_text = resolve_signature_param_type_text(a, nodes[i], source, CBM_LANG_KOTLIN);
+        result[i] = type_text && type_text[0] ? type_text : signature_unknown_type;
+        any_mark = any_mark || marks[i] != 'p';
+    }
+    result[n] = NULL;
+    *out_count = n;
+    if (any_mark && out_marks) {
+        *out_marks = cbm_arena_strndup(a, marks, (size_t)n);
+    }
+    return result;
+}
+
 static const char **extract_signature_param_types(CBMArena *a, TSNode params, const char *source,
-                                                  CBMLanguage lang, bool method, int *out_count) {
+                                                  CBMLanguage lang, bool method, int *out_count,
+                                                  const char **out_marks) {
     *out_count = 0;
+    if (out_marks) {
+        *out_marks = NULL;
+    }
     if (ts_node_is_null(params)) {
         return NULL;
+    }
+    if (lang == CBM_LANG_KOTLIN) {
+        return extract_kotlin_signature_params(a, params, source, out_count, out_marks);
     }
 
     const char *types[MAX_PARAMS];
@@ -8372,12 +8672,35 @@ static const char *py_type_param_names(CBMArena *a, TSNode node, const char *sou
     return at ? out : NULL;
 }
 
+static const char *type_param_list_names(CBMArena *a, TSNode list, const char *source);
+
 /* Java: the names a class, interface, record, method or constructor
  * declares in its type parameter list (`<K, V extends Base>`), '|'-joined, or
  * NULL. A type_parameter's name is its first type_identifier (annotations may
  * precede it). */
 static const char *java_type_param_names(CBMArena *a, TSNode node, const char *source) {
-    TSNode list = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
+    return type_param_list_names(a, ts_node_child_by_field_name(node, TS_FIELD("type_parameters")),
+                                 source);
+}
+
+/* Kotlin: the same for a class, interface, object or function (`class
+ * Box<out T : Any>`, `fun <reified R> f()`). The grammar names no field: the
+ * list is the declaration's `type_parameters` child; a parameter's name is
+ * its first type_identifier (modifiers such as `reified` or `out` precede
+ * it). */
+static const char *kotlin_type_param_names(CBMArena *a, TSNode node, const char *source) {
+    uint32_t nc = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_named_child(node, i);
+        if (strcmp(ts_node_type(c), "type_parameters") == 0) {
+            return type_param_list_names(a, c, source);
+        }
+    }
+    return NULL;
+}
+
+/* A type parameter list's names, '|'-joined, or NULL (a NULL list: none). */
+static const char *type_param_list_names(CBMArena *a, TSNode list, const char *source) {
     uint32_t n = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
     /* Two passes over the list (length, then copy): every parameter, no cap. */
     size_t total = 0;
@@ -9144,6 +9467,9 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     if (ctx->language == CBM_LANG_RUBY) {
         def.is_singleton = ruby_def_is_singleton(node);
     }
+    if (ctx->language == CBM_LANG_KOTLIN) {
+        def.is_override = cbm_kotlin_decl_is_override(node, ctx->source);
+    }
 
     // Parameters — use func_node (inner function for templates)
     TSNode params = configured_split ? (TSNode){0} : find_function_params(func_node, ctx->language);
@@ -9151,8 +9477,9 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def.signature = cbm_node_text(a, params, ctx->source);
         def.param_names = extract_param_names(a, params, ctx->source, ctx->language);
         def.param_types = extract_param_types(a, params, ctx->source, ctx->language);
-        def.signature_param_types = extract_signature_param_types(
-            a, params, ctx->source, ctx->language, false, &def.signature_param_count);
+        def.signature_param_types =
+            extract_signature_param_types(a, params, ctx->source, ctx->language, false,
+                                          &def.signature_param_count, &def.signature_param_marks);
     }
 
     // Return type — use func_node (inner function for templates)
@@ -9167,6 +9494,9 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
             def.return_types = extract_return_types(a, rt, ctx->source, ctx->language);
             break;
         }
+    }
+    if (!def.return_type && ctx->language == CBM_LANG_KOTLIN) {
+        kotlin_set_return_type(a, &def, kotlin_return_type_node(func_node), ctx->source);
     }
 
     // C++: trailing return type (auto f() -> Type)
@@ -9232,13 +9562,19 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     // is scoped to its class and whose parent_class links it back (matching the
     // class node QN computed the same way) so DEFINES_METHOD edges resolve.
     if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
-        strcmp(ts_node_type(node), "function_definition") == 0) {
-        char *scope_name = cbm_cpp_out_of_line_parent_class(a, node, ctx->source);
+        strcmp(ts_node_type(func_node), "function_definition") == 0) {
+        char *scope_name = cbm_cpp_out_of_line_parent_class(a, func_node, ctx->source);
         if (scope_name && scope_name[0]) {
-            const char *class_qn = cbm_fqn_compute(a, ctx->project, ctx->rel_path, scope_name);
+            const char *class_qn =
+                ctx->enclosing_class_qn
+                    ? cbm_arena_sprintf(a, "%s.%s", ctx->enclosing_class_qn, scope_name)
+                    : cbm_fqn_compute(a, ctx->project, ctx->rel_path, scope_name);
+            const char *last = strrchr(scope_name, '.');
             def.qualified_name = cbm_arena_sprintf(a, "%s.%s", class_qn, name);
-            def.label = "Method";
-            def.parent_class = class_qn;
+            if (!cbm_cpp_file_declares_namespace(ctx, last ? last + 1 : scope_name)) {
+                def.label = "Method";
+                def.parent_class = class_qn;
+            }
         }
     }
 
@@ -9284,6 +9620,8 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def_set_type_params(a, &def, go_type_param_names(a, node, ctx->source));
     } else if (ctx->language == CBM_LANG_JAVA) {
         def_set_type_params(a, &def, java_type_param_names(a, node, ctx->source));
+    } else if (ctx->language == CBM_LANG_KOTLIN) {
+        def_set_type_params(a, &def, kotlin_type_param_names(a, node, ctx->source));
     }
 
     // Rust: cfg-gated twins (#[cfg(windows)] fn f / #[cfg(not(windows))] fn f)
@@ -10496,10 +10834,41 @@ static void py_extract_init_fields(CBMExtractCtx *ctx, const char *class_qn, TSN
     }
 }
 
+/* True when `node` is a JS/TS/TSX getter or setter accessor (`get prop(): T` /
+ * `set prop(v: T)`), identified by an unnamed `keyword` child (`"get"` or
+ * `"set"`). Ordinary methods (including methods literally named `get()` or
+ * `set()`) and arrow-function fields return false. */
+static bool ts_method_has_accessor_keyword(TSNode node, const char *keyword) {
+    if (ts_node_is_null(node)) {
+        return false;
+    }
+    const char *k = ts_node_type(node);
+    if (strcmp(k, "method_definition") != 0 && strcmp(k, "method_signature") != 0 &&
+        strcmp(k, "abstract_method_signature") != 0) {
+        return false;
+    }
+    uint32_t cc = ts_node_child_count(node);
+    for (uint32_t i = 0; i < cc; i++) {
+        TSNode c = ts_node_child(node, i);
+        if (!ts_node_is_named(c) && strcmp(ts_node_type(c), keyword) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool ts_method_is_getter(TSNode node) {
+    return ts_method_has_accessor_keyword(node, "get");
+}
+
+static bool ts_method_is_setter(TSNode node) {
+    return ts_method_has_accessor_keyword(node, "set");
+}
+
 /* TypeScript: the typed members of a class or interface body (`o: T` as a
- * class field or an interface property) as result->field_types, so the
- * cross-file LSP can type `x.o` when x's type lives in another file. Never
- * graph nodes; untyped members are not guessed at. */
+ * class field, interface property, or getter `get o(): T`) as
+ * result->field_types, so the cross-file LSP can type `x.o` when x's type
+ * lives in another file. Never graph nodes; untyped members are not guessed at. */
 static void extract_ts_field_types(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn) {
     TSNode body = ts_node_child_by_field_name(class_node, TS_FIELD("body"));
     if (ts_node_is_null(body) || !class_qn) {
@@ -10509,11 +10878,15 @@ static void extract_ts_field_types(CBMExtractCtx *ctx, TSNode class_node, const 
     for (uint32_t i = 0; i < nc; i++) {
         TSNode m = ts_node_named_child(body, i);
         const char *k = ts_node_type(m);
-        if (strcmp(k, "public_field_definition") != 0 && strcmp(k, "property_signature") != 0) {
+        bool is_field =
+            strcmp(k, "public_field_definition") == 0 || strcmp(k, "property_signature") == 0;
+        bool is_getter = !is_field && ts_method_is_getter(m);
+        if (!is_field && !is_getter) {
             continue;
         }
         TSNode name = ts_node_child_by_field_name(m, TS_FIELD("name"));
-        TSNode ann = ts_node_child_by_field_name(m, TS_FIELD("type"));
+        TSNode ann = is_getter ? ts_node_child_by_field_name(m, TS_FIELD("return_type"))
+                               : ts_node_child_by_field_name(m, TS_FIELD("type"));
         if (ts_node_is_null(name) || ts_node_is_null(ann) ||
             strcmp(ts_node_type(name), "property_identifier") != 0) {
             continue;
@@ -11085,6 +11458,36 @@ static const char *ruby_class_mixin_refs(CBMArena *a, TSNode node, const char *s
  * members, methods, fields, class variables). Split from extract_class_def so a
  * C `typedef struct { ... } Name;` can name its anonymous struct after the
  * typedef (extract_c_typedef). */
+/* Kotlin: the class, interface or object whose body declares the type at
+ * `node` directly (a member type), as the QN this file mints for it; NULL for
+ * a top-level type, and for a local one: a function, an accessor, an
+ * initializer block, a property's initializer or a lambda lies between. Read
+ * from the syntax tree because Kotlin's graph QN of a nested type does not
+ * nest (CBMDefinition.decl_owner). */
+static const char *kt_member_type_owner(CBMExtractCtx *ctx, TSNode node) {
+    for (TSNode p = ts_node_parent(node); !ts_node_is_null(p); p = ts_node_parent(p)) {
+        const char *k = ts_node_type(p);
+        if (strcmp(k, "class_body") == 0 || strcmp(k, "enum_class_body") == 0) {
+            continue;
+        }
+        if (strcmp(k, "class_declaration") != 0 && strcmp(k, "object_declaration") != 0 &&
+            strcmp(k, "companion_object") != 0) {
+            return NULL;
+        }
+        TSNode name = ts_node_child_by_field_name(p, TS_FIELD("name"));
+        if (ts_node_is_null(name)) {
+            name = cbm_find_child_by_kind(p, "type_identifier");
+        }
+        char *owner = ts_node_is_null(name) ? NULL : cbm_node_text(ctx->arena, name, ctx->source);
+        if (!owner || !owner[0]) {
+            return NULL;
+        }
+        return cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path, owner,
+                                           ctx->language);
+    }
+    return NULL;
+}
+
 static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                            const char *kind, char *name) {
     CBMArena *a = ctx->arena;
@@ -11194,6 +11597,9 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     if (ctx->language == CBM_LANG_CSHARP && !ctx->enclosing_class_qn) {
         def.decl_namespace = cs_type_decl_namespace(ctx, node);
     }
+    if (ctx->language == CBM_LANG_KOTLIN) {
+        def.decl_owner = kt_member_type_owner(ctx, node);
+    }
     if (ctx->language == CBM_LANG_SWIFT && ctx->module_qn) {
         TSNode kind_node = ts_node_child_by_field_name(node, TS_FIELD("declaration_kind"));
         size_t module_len = strlen(ctx->module_qn);
@@ -11239,6 +11645,9 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     }
     if (ctx->language == CBM_LANG_JAVA) {
         def_set_type_params(a, &def, java_type_param_names(a, node, ctx->source));
+    }
+    if (ctx->language == CBM_LANG_KOTLIN) {
+        def_set_type_params(a, &def, kotlin_type_param_names(a, node, ctx->source));
     }
     if (ctx->language == CBM_LANG_GO) {
         def_set_type_params(a, &def, go_type_param_names(a, node, ctx->source));
@@ -11769,13 +12178,22 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
     if (ctx->language == CBM_LANG_RUBY) {
         def.is_singleton = ruby_def_is_singleton(child);
     }
+    if (ctx->language == CBM_LANG_KOTLIN) {
+        def.is_override = cbm_kotlin_decl_is_override(child, ctx->source);
+    }
+    if (ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TYPESCRIPT ||
+        ctx->language == CBM_LANG_TSX) {
+        def.is_getter = ts_method_is_getter(child);
+        def.is_setter = ts_method_is_setter(child);
+    }
 
     TSNode params = find_function_params(child, ctx->language);
     if (!ts_node_is_null(params)) {
         def.signature = cbm_node_text(a, params, ctx->source);
         def.param_types = extract_param_types(a, params, ctx->source, ctx->language);
-        def.signature_param_types = extract_signature_param_types(
-            a, params, ctx->source, ctx->language, true, &def.signature_param_count);
+        def.signature_param_types =
+            extract_signature_param_types(a, params, ctx->source, ctx->language, true,
+                                          &def.signature_param_count, &def.signature_param_marks);
     }
 
     // Return type (same fields as extract_func_def)
@@ -11790,6 +12208,9 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
                 break;
             }
         }
+    }
+    if (!def.return_type && ctx->language == CBM_LANG_KOTLIN) {
+        kotlin_set_return_type(a, &def, kotlin_return_type_node(child), ctx->source);
     }
 
     // ObjectScript: return type is method_definition -> return_type -> typename.
@@ -11823,6 +12244,8 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
         def_set_type_params(a, &def, go_type_param_names(a, child, ctx->source));
     } else if (ctx->language == CBM_LANG_JAVA) {
         def_set_type_params(a, &def, java_type_param_names(a, child, ctx->source));
+    } else if (ctx->language == CBM_LANG_KOTLIN) {
+        def_set_type_params(a, &def, kotlin_type_param_names(a, child, ctx->source));
     }
     const char *client_path = NULL;
     const char *client_method = NULL;
@@ -12235,7 +12658,8 @@ static void extract_rust_impl(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec
             def.signature = cbm_node_text(a, params, ctx->source);
             def.param_types = extract_param_types(a, params, ctx->source, ctx->language);
             def.signature_param_types = extract_signature_param_types(
-                a, params, ctx->source, ctx->language, true, &def.signature_param_count);
+                a, params, ctx->source, ctx->language, true, &def.signature_param_count,
+                &def.signature_param_marks);
         }
 
         // Return type, as extract_func_def reads it for a free `fn`.
@@ -14167,24 +14591,52 @@ static TSNode find_yaml_toplevel_mapping(TSNode root) {
     return bm;
 }
 
-// Descend to a JSON document's top-level object. Returns a null node if absent.
+/* From the cursor's node on through its later siblings: the first node of
+ * kind `kind`, or a null node. One step per sibling; ts_node_child(n, i) and
+ * ts_node_named_child(n, i) restart at the first child on every call, so a
+ * node scanned by index costs the square of its width. */
+static TSNode json_sibling_of_kind(TSTreeCursor *cur, const char *kind) {
+    do {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_SYNTAX_CHILD_STEPS, 1);
+        TSNode node = ts_tree_cursor_current_node(cur);
+        if (strcmp(ts_node_type(node), kind) == 0) {
+            return node;
+        }
+    } while (ts_tree_cursor_goto_next_sibling(cur));
+    TSNode null_node = {0};
+    return null_node;
+}
+
+// Descend to a JSON document's top-level object: the root itself, else its
+// first `object` child, else the first `object` child of one of its named
+// children, in order. Returns a null node if absent.
+//
+// A malformed document parses into one flat ERROR root that holds every token
+// (yojson's compliance fixtures: 100,000 unclosed `[`, or 50,000 `[{"":`), so
+// both levels are walked with one cursor. Scanned by index, those two files
+// took 52 s and 244 s to index.
 static TSNode find_json_toplevel_object(TSNode root) {
     if (strcmp(ts_node_type(root), "object") == 0) {
         return root;
     }
-    TSNode obj = cbm_find_child_by_kind(root, "object");
-    if (!ts_node_is_null(obj)) {
-        return obj;
+    TSNode obj = {0};
+    TSTreeCursor cur = ts_tree_cursor_new(root);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        obj = json_sibling_of_kind(&cur, "object");
     }
-    uint32_t n = ts_node_named_child_count(root);
-    for (uint32_t i = 0; i < n; i++) {
-        TSNode inner = cbm_find_child_by_kind(ts_node_named_child(root, i), "object");
-        if (!ts_node_is_null(inner)) {
-            return inner;
+    ts_tree_cursor_reset(&cur, root);
+    bool more = ts_node_is_null(obj) && ts_tree_cursor_goto_first_child(&cur);
+    while (more) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_SYNTAX_CHILD_STEPS, 1);
+        if (ts_node_is_named(ts_tree_cursor_current_node(&cur)) &&
+            ts_tree_cursor_goto_first_child(&cur)) {
+            obj = json_sibling_of_kind(&cur, "object");
+            ts_tree_cursor_goto_parent(&cur);
         }
+        more = ts_node_is_null(obj) && ts_tree_cursor_goto_next_sibling(&cur);
     }
-    TSNode null_node = {0};
-    return null_node;
+    ts_tree_cursor_delete(&cur);
+    return obj;
 }
 
 /* #519: a config file's own prose sits in a top-level `description` (or one of
@@ -16326,7 +16778,8 @@ static void recover_kotlin_error_classes(CBMExtractCtx *ctx, TSNode err_node) {
                 continue;
             }
             /* delegation_specifier → user_type (directly or under
-             * constructor_invocation) → type_identifier; strip generic args. */
+             * constructor_invocation), every segment, type arguments stripped
+             * (extract_kotlin_bases). */
             TSNode ut = ts_node_named_child(sib, 0);
             if (!ts_node_is_null(ut) && strcmp(ts_node_type(ut), "constructor_invocation") == 0) {
                 ut = ts_node_named_child(ut, 0);
@@ -16334,11 +16787,7 @@ static void recover_kotlin_error_classes(CBMExtractCtx *ctx, TSNode err_node) {
             if (ts_node_is_null(ut)) {
                 continue;
             }
-            TSNode ti = ut;
-            if (strcmp(ts_node_type(ut), "user_type") == 0 && ts_node_named_child_count(ut) > 0) {
-                ti = ts_node_named_child(ut, 0);
-            }
-            push_base_text(a, ti, ctx->source, bases, MAX_BASES_MINUS_1, &bcount);
+            push_base_text(a, ut, ctx->source, bases, MAX_BASES_MINUS_1, &bcount);
         }
 
         CBMDefinition def;

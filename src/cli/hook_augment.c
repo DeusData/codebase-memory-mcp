@@ -1221,13 +1221,19 @@ static bool ha_dialect_event_supported(ha_lifecycle_dialect_t dialect, const cha
 #define HA_BASH_TOK_MAX 32
 #define HA_BASH_TOK_SZ 256
 
+/* An unquoted ;, &, | or newline ends the first statement: a NAME=value before
+ * it is its own command, not a prefix of the search after it. */
+static bool ha_is_cmd_sep(char c) {
+    return c == ';' || c == '&' || c == '|' || c == '\n';
+}
+
 static int ha_tokenize(const char *cmd, char toks[][HA_BASH_TOK_SZ], int max) {
     int n = 0;
     const char *p = cmd;
     while (*p && n < max) {
-        while (*p && isspace((unsigned char)*p))
+        while (*p && isspace((unsigned char)*p) && (*p != '\n' || n == 0))
             p++;
-        if (!*p)
+        if (!*p || ha_is_cmd_sep(*p))
             break;
         char *d = toks[n];
         int dlen = 0;
@@ -1252,6 +1258,8 @@ static int ha_tokenize(const char *cmd, char toks[][HA_BASH_TOK_SZ], int max) {
                 if (dlen < HA_BASH_TOK_SZ - 1)
                     d[dlen++] = *p;
                 p++;
+            } else if (ha_is_cmd_sep(*p)) {
+                break;
             } else {
                 if (dlen < HA_BASH_TOK_SZ - 1)
                     d[dlen++] = *p;
@@ -1374,7 +1382,8 @@ static bool ha_parse_bash_search_pattern(const char *cmd, char *out, size_t out_
                 (nlen == 7 && strncmp(name, "pattern", 7) == 0)) {
                 pattern = eq ? eq + 1 : (i + 1 < n ? toks[++i] : NULL);
                 e_count++;
-            } else if (nlen == 4 && strncmp(name, "file", 4) == 0) {
+            } else if ((nlen == 4 && strncmp(name, "file", 4) == 0) ||
+                       (nlen == 12 && strncmp(name, "invert-match", 12) == 0)) {
                 return false;
             }
             continue;
@@ -1393,7 +1402,8 @@ static bool ha_parse_bash_search_pattern(const char *cmd, char *out, size_t out_
                     consumed_next = true;
                 }
                 e_count++;
-            } else if (flag == 'f') {
+            } else if (flag == 'f' || flag == 'v') {
+                /* -v names the text being excluded, not a symbol being sought. */
                 return false;
             } else if (rtk && bin == HA_BIN_GREP && flag == 'l') {
                 return false;
