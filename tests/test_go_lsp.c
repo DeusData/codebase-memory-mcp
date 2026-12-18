@@ -1685,6 +1685,285 @@ TEST(golsp_crossfile_init_caller_qn_per_file) {
     PASS();
 }
 
+/* -- Issue #2032: local variable shadows imported package name -- */
+
+static int count_resolved_arr_confident(const CBMResolvedCallArray *arr, const char *callerSub,
+                                        const char *calleeSub) {
+    int n = 0;
+    for (int i = 0; i < arr->count; i++) {
+        const CBMResolvedCall *rc = &arr->items[i];
+        if (rc->confidence > 0 && rc->caller_qn && strstr(rc->caller_qn, callerSub) &&
+            rc->callee_qn && strstr(rc->callee_qn, calleeSub)) {
+            n++;
+        }
+    }
+    return n;
+}
+
+static CBMLSPDef go_shadow_import_defs[] = {
+    {.qualified_name = "fx/pkg/metav1.Object",
+     .short_name = "Object",
+     .label = "Interface",
+     .def_module_qn = "fx/pkg/metav1",
+     .is_interface = true,
+     .method_names_str = "SetNamespace",
+     .lang = CBM_LANG_GO},
+    {.qualified_name = "fx/pkg/metav1.Object.SetNamespace",
+     .short_name = "SetNamespace",
+     .label = "Method",
+     .def_module_qn = "fx/pkg/metav1",
+     .receiver_type = "fx/pkg/metav1.Object",
+     .lang = CBM_LANG_GO},
+    {.qualified_name = "fx/pkg/meta.Accessor",
+     .short_name = "Accessor",
+     .label = "Function",
+     .def_module_qn = "fx/pkg/meta",
+     .return_types = "metav1.Object|error",
+     .type_scope = "metav1.Object=fx/pkg/metav1.Object",
+     .lang = CBM_LANG_GO},
+    {.qualified_name = "fx/pkg/meta.Other",
+     .short_name = "Other",
+     .label = "Function",
+     .def_module_qn = "fx/pkg/meta",
+     .lang = CBM_LANG_GO},
+    {.qualified_name = "fx/pkg/meta.Helper",
+     .short_name = "Helper",
+     .label = "Function",
+     .def_module_qn = "fx/pkg/meta",
+     .lang = CBM_LANG_GO},
+    {.qualified_name = "fx/pkg/meta.Items",
+     .short_name = "Items",
+     .label = "Function",
+     .def_module_qn = "fx/pkg/meta",
+     .return_types = "[]metav1.Object",
+     .type_scope = "metav1.Object=fx/pkg/metav1.Object",
+     .lang = CBM_LANG_GO},
+    /* Decoy same-name interface method in pkg/meta (Kubernetes MetadataAccessor shape). */
+    {.qualified_name = "fx/pkg/meta.MetadataAccessor",
+     .short_name = "MetadataAccessor",
+     .label = "Interface",
+     .def_module_qn = "fx/pkg/meta",
+     .is_interface = true,
+     .method_names_str = "SetNamespace",
+     .lang = CBM_LANG_GO},
+    {.qualified_name = "fx/pkg/meta.MetadataAccessor.SetNamespace",
+     .short_name = "SetNamespace",
+     .label = "Method",
+     .def_module_qn = "fx/pkg/meta",
+     .receiver_type = "fx/pkg/meta.MetadataAccessor",
+     .lang = CBM_LANG_GO},
+    /* Decoy package-level function in imported pkg (for local-struct shadow check). */
+    {.qualified_name = "fx/pkg/pkg.Do",
+     .short_name = "Do",
+     .label = "Function",
+     .def_module_qn = "fx/pkg/pkg",
+     .lang = CBM_LANG_GO},
+    {.qualified_name = "test.main.Other",
+     .short_name = "Other",
+     .label = "Struct",
+     .def_module_qn = "test.main",
+     .lang = CBM_LANG_GO},
+    {.qualified_name = "test.main.Other.Do",
+     .short_name = "Do",
+     .label = "Method",
+     .def_module_qn = "test.main",
+     .receiver_type = "test.main.Other",
+     .lang = CBM_LANG_GO},
+};
+
+static int go_shadow_import_check(const CBMResolvedCallArray *out) {
+    /* Positive 1: meta, err := meta.Accessor(obj); meta.SetNamespace("ns") */
+    int acc = find_resolved_arr_confident(out, "setObjectMeta", "fx/pkg/meta.Accessor");
+    ASSERT_GTE(acc, 0);
+    ASSERT_STR_EQ(out->items[acc].strategy, "lsp_direct");
+    int set_ns =
+        find_resolved_arr_confident(out, "setObjectMeta", "fx/pkg/metav1.Object.SetNamespace");
+    ASSERT_GTE(set_ns, 0);
+    ASSERT_STR_EQ(out->items[set_ns].strategy, "lsp_interface_dispatch");
+    ASSERT_EQ(find_resolved_arr_confident(out, "setObjectMeta", "MetadataAccessor.SetNamespace"),
+              -1);
+
+    /* Positive 2: if meta, err := meta.Accessor(obj); err == nil { meta.SetNamespace("ns") };
+     * meta.Other() */
+    int if_acc = find_resolved_arr_confident(out, "ifInitShadow", "fx/pkg/meta.Accessor");
+    ASSERT_GTE(if_acc, 0);
+    ASSERT_STR_EQ(out->items[if_acc].strategy, "lsp_direct");
+    ASSERT_EQ(count_resolved_arr_confident(out, "ifInitShadow", "fx/pkg/meta.Accessor"), 1);
+    int if_set =
+        find_resolved_arr_confident(out, "ifInitShadow", "fx/pkg/metav1.Object.SetNamespace");
+    ASSERT_GTE(if_set, 0);
+    ASSERT_EQ(find_resolved_arr_confident(out, "ifInitShadow", "MetadataAccessor.SetNamespace"),
+              -1);
+    int after_other = find_resolved_arr_confident(out, "ifInitShadow", "fx/pkg/meta.Other");
+    ASSERT_GTE(after_other, 0);
+    ASSERT_STR_EQ(out->items[after_other].strategy, "lsp_direct");
+
+    /* Positive 3a: multi-return reassignment '=' unpacking tuple into `var meta any` */
+    int re_acc = find_resolved_arr_confident(out, "reassignTuple", "fx/pkg/meta.Accessor");
+    ASSERT_GTE(re_acc, 0);
+    int re_set =
+        find_resolved_arr_confident(out, "reassignTuple", "fx/pkg/metav1.Object.SetNamespace");
+    ASSERT_GTE(re_set, 0);
+    ASSERT_EQ(find_resolved_arr_confident(out, "reassignTuple", "MetadataAccessor.SetNamespace"),
+              -1);
+
+    /* Positive 3b: callable-value ref through shadowed local */
+    int cb_acc = find_resolved_arr_confident(out, "callableRef", "fx/pkg/meta.Accessor");
+    ASSERT_GTE(cb_acc, 0);
+    int cb_fn =
+        find_resolved_arr_confident(out, "callableRef", "fx/pkg/metav1.Object.SetNamespace");
+    ASSERT_GTE(cb_fn, 0);
+    ASSERT_STR_EQ(out->items[cb_fn].strategy, "lsp_callable_alias");
+
+    /* Positive 3c: local struct shadowing imported package with same-name package func decoy */
+    int st_do = find_resolved_arr_confident(out, "structShadow", "test.main.Other.Do");
+    ASSERT_GTE(st_do, 0);
+    ASSERT_STR_EQ(out->items[st_do].strategy, "lsp_type_dispatch");
+    ASSERT_EQ(find_resolved_arr_confident(out, "structShadow", "fx/pkg/pkg.Do"), -1);
+
+    /* Positive 4: for-range and switch-init shadowing + scope restoration */
+    ASSERT_GTE(find_resolved_arr_confident(out, "rangeShadow", "fx/pkg/meta.Items"), 0);
+    ASSERT_GTE(find_resolved_arr_confident(out, "rangeShadow", "fx/pkg/metav1.Object.SetNamespace"),
+               0);
+    ASSERT_GTE(find_resolved_arr_confident(out, "rangeShadow", "fx/pkg/meta.Other"), 0);
+    ASSERT_GTE(find_resolved_arr_confident(out, "switchShadow", "fx/pkg/meta.Accessor"), 0);
+    ASSERT_GTE(
+        find_resolved_arr_confident(out, "switchShadow", "fx/pkg/metav1.Object.SetNamespace"), 0);
+    ASSERT_GTE(find_resolved_arr_confident(out, "switchShadow", "fx/pkg/meta.Other"), 0);
+    ASSERT_GTE(find_resolved_arr_confident(out, "typeSwitchShadow", "fx/pkg/meta.Accessor"), 0);
+    ASSERT_GTE(
+        find_resolved_arr_confident(out, "typeSwitchShadow", "fx/pkg/metav1.Object.SetNamespace"),
+        0);
+    ASSERT_GTE(find_resolved_arr_confident(out, "typeSwitchShadow", "fx/pkg/meta.Other"), 0);
+
+    /* Negative: local of untyped `any` shadowing import must NOT bind to package func */
+    ASSERT_EQ(find_resolved_arr_confident(out, "unknownShadow", "fx/pkg/meta.Helper"), -1);
+
+    /* Negative/control: sibling function without local meta resolves package meta cleanly */
+    int ctrl_acc = find_resolved_arr_confident(out, "usePackageMeta", "fx/pkg/meta.Accessor");
+    ASSERT_GTE(ctrl_acc, 0);
+    ASSERT_STR_EQ(out->items[ctrl_acc].strategy, "lsp_direct");
+    int ctrl_help = find_resolved_arr_confident(out, "usePackageMeta", "fx/pkg/meta.Helper");
+    ASSERT_GTE(ctrl_help, 0);
+    ASSERT_STR_EQ(out->items[ctrl_help].strategy, "lsp_direct");
+    return 0;
+}
+
+TEST(golsp_local_shadows_import) {
+    const char *source = "package main\n\n"
+                         "import (\n"
+                         "\t\"fx/pkg/meta\"\n"
+                         "\tapimeta \"fx/pkg/meta\"\n"
+                         "\t\"fx/pkg/metav1\"\n"
+                         "\t\"fx/pkg/pkg\"\n"
+                         ")\n\n"
+                         "type Other struct{}\n"
+                         "func (o *Other) Do() {}\n\n"
+                         "func setObjectMeta(obj any) {\n"
+                         "\tmeta, err := meta.Accessor(obj)\n"
+                         "\t_ = err\n"
+                         "\tmeta.SetNamespace(\"ns\")\n"
+                         "}\n\n"
+                         "func ifInitShadow(obj any) {\n"
+                         "\tif meta, err := meta.Accessor(obj); err == nil {\n"
+                         "\t\tmeta.SetNamespace(\"ns\")\n"
+                         "\t}\n"
+                         "\tmeta.Other()\n"
+                         "}\n\n"
+                         "func reassignTuple(obj any) {\n"
+                         "\tvar meta any\n"
+                         "\tvar err error\n"
+                         "\tmeta, err = apimeta.Accessor(obj)\n"
+                         "\t_ = err\n"
+                         "\tmeta.SetNamespace(\"ns\")\n"
+                         "}\n\n"
+                         "func callableRef(obj any) {\n"
+                         "\tmeta, err := meta.Accessor(obj)\n"
+                         "\t_ = err\n"
+                         "\tfn := meta.SetNamespace\n"
+                         "\tfn(\"ns\")\n"
+                         "}\n\n"
+                         "func structShadow() {\n"
+                         "\tpkg := &Other{}\n"
+                         "\tpkg.Do()\n"
+                         "}\n\n"
+                         "func rangeShadow() {\n"
+                         "\tfor _, meta := range meta.Items() {\n"
+                         "\t\tmeta.SetNamespace(\"ns\")\n"
+                         "\t}\n"
+                         "\tmeta.Other()\n"
+                         "}\n\n"
+                         "func switchShadow(obj any) {\n"
+                         "\tswitch meta, err := meta.Accessor(obj); err == nil {\n"
+                         "\tcase true:\n"
+                         "\t\tmeta.SetNamespace(\"ns\")\n"
+                         "\t}\n"
+                         "\tmeta.Other()\n"
+                         "}\n\n"
+                         "func typeSwitchShadow(obj any) {\n"
+                         "\tswitch meta, err := meta.Accessor(obj); v := meta.(type) {\n"
+                         "\tcase metav1.Object:\n"
+                         "\t\t_ = err\n"
+                         "\t\tv.SetNamespace(\"ns\")\n"
+                         "\t}\n"
+                         "\tmeta.Other()\n"
+                         "}\n\n"
+                         "func unknownShadow(meta any) {\n"
+                         "\tmeta.Helper()\n"
+                         "}\n\n"
+                         "func usePackageMeta(obj any) {\n"
+                         "\t_, _ = meta.Accessor(obj)\n"
+                         "\tmeta.Helper()\n"
+                         "}\n";
+
+    const char *imp_names[] = {"meta", "apimeta", "metav1", "pkg"};
+    const char *imp_qns[] = {"fx/pkg/meta", "fx/pkg/meta", "fx/pkg/metav1", "fx/pkg/pkg"};
+    int def_count = (int)(sizeof(go_shadow_import_defs) / sizeof(go_shadow_import_defs[0]));
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+
+    CBMResolvedCallArray out = {0};
+    cbm_run_go_lsp_cross(&arena, source, (int)strlen(source), "test.main", NULL,
+                         go_shadow_import_defs, def_count, imp_names, imp_qns, 4, NULL, &out);
+    if (go_shadow_import_check(&out) != 0) {
+        cbm_arena_destroy(&arena);
+        return 1;
+    }
+
+    CBMResolvedCallArray prebuilt_out = {0};
+    CBMTypeRegistry *reg = cbm_go_build_cross_registry(&arena, go_shadow_import_defs, def_count);
+    ASSERT_NOT_NULL(reg);
+    cbm_run_go_lsp_cross_with_registry(&arena, source, (int)strlen(source), "test.main", NULL, reg,
+                                       imp_names, imp_qns, 4, NULL, &prebuilt_out);
+    if (go_shadow_import_check(&prebuilt_out) != 0) {
+        cbm_arena_destroy(&arena);
+        return 1;
+    }
+
+    /* Fast cross-file resolver must NOT bind an unknown_receiver_type entry
+     * (emitted when a local shadows an import whose type requires cross-file
+     * inference) to the shadowed package's decoy function. */
+    CBMFileResult fast_res = {0};
+    cbm_arena_init(&fast_res.arena);
+    fast_res.module_qn = "test.main";
+    CBMResolvedCall unresolved_shadow = {0};
+    unresolved_shadow.caller_qn = "test.main.structShadow";
+    unresolved_shadow.callee_qn = "pkg.Do";
+    unresolved_shadow.strategy = "lsp_unresolved";
+    unresolved_shadow.confidence = 0.0f;
+    unresolved_shadow.reason = "unknown_receiver_type";
+    unresolved_shadow.kind = CBM_RESOLVED_INVOCATION;
+    cbm_resolvedcall_push(&fast_res.resolved_calls, &fast_res.arena, unresolved_shadow);
+    cbm_go_fast_resolve_qualified_calls(&fast_res, reg, imp_names, imp_qns, 4);
+    ASSERT_EQ(
+        find_resolved_arr_confident(&fast_res.resolved_calls, "structShadow", "fx/pkg/pkg.Do"), -1);
+    cbm_arena_destroy(&fast_res.arena);
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* ── Suite ─────────────────────────────────────────────────────── */
 
 SUITE(go_lsp) {
@@ -1803,4 +2082,7 @@ SUITE(go_lsp) {
     /* Go init(): per-file caller QN (#1910) */
     RUN_TEST(golsp_init_caller_qn_matches_def);
     RUN_TEST(golsp_crossfile_init_caller_qn_per_file);
+
+    /* Local variable shadowing imported package name (#2032) */
+    RUN_TEST(golsp_local_shadows_import);
 }

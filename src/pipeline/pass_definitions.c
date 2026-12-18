@@ -443,7 +443,7 @@ static char *pd_props_buf(const CBMDefinition *def, char *stack, size_t *size) {
 
 /* Add a file's own doc (Go package comment, Rust inner docs) to its File
  * node as "docstring". Twin of pass_parallel.c -- keep both in sync. */
-static void pd_add_file_doc(const cbm_gbuf_node_t *file_node, const char *doc) {
+static void pd_add_file_doc(cbm_gbuf_t *gb, const cbm_gbuf_node_t *file_node, const char *doc) {
     if (!file_node || !doc || !doc[0]) {
         return;
     }
@@ -468,7 +468,7 @@ static void pd_add_file_doc(const cbm_gbuf_node_t *file_node, const char *doc) {
     }
     neu[pos++] = '}';
     neu[pos] = '\0';
-    (void)cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)file_node, neu);
+    (void)cbm_gbuf_node_set_properties_json(gb, (cbm_gbuf_node_t *)file_node, neu);
     cbm_free(CBM_MEM_CLASS_GBUF_STRING, neu);
 }
 
@@ -533,7 +533,9 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
      * code it beat production candidates on proximity. Ranking only: the
      * stored is_test property is untouched. */
     if (node_id > 0 && cbm_label_is_registry_symbol(def->label)) {
-        if (cbm_def_props_generated(def->extra_props)) {
+        if (cbm_def_props_typed_only(def->extra_props)) {
+            cbm_registry_add_typed_only(ctx->registry, def->qualified_name, def->label);
+        } else if (cbm_def_props_generated(def->extra_props)) {
             cbm_registry_add_qn_only(ctx->registry, def->qualified_name, def->label);
         } else {
             bool is_test = def->is_test || cbm_is_test_file(def_rel, lang) ||
@@ -549,7 +551,7 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
     }
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
     const cbm_gbuf_node_t *file_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
-    pd_add_file_doc(file_node, file_doc);
+    pd_add_file_doc(ctx->gbuf, file_node, file_doc);
     if (file_node && node_id > 0) {
         cbm_gbuf_insert_edge(ctx->gbuf, file_node->id, node_id, "DEFINES", "{}");
     }

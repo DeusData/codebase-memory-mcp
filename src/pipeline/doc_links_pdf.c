@@ -275,8 +275,9 @@ static const char *rel_qn(const pdfr_index_t *x, const char *qn) {
 }
 
 static bool code_node(const pdfr_index_t *x, const cbm_gbuf_node_t *n) {
+    /* A document names code by its name: never a node only typed rules reach. */
     if (!n->label || in_list(n->label, PDFR_EXCLUDED_LABELS) || !n->qualified_name ||
-        !n->qualified_name[0]) {
+        !n->qualified_name[0] || !cbm_gbuf_node_name_lookup(n)) {
         return false;
     }
     if (n->file_path && n->file_path[0] == '<') {
