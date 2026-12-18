@@ -15096,6 +15096,183 @@ TEST(pipeline_go_crossfile_type_alias_method_parallel) {
     return go_crossfile_type_alias_case(52);
 }
 
+/* #2032: a local variable whose name equals an imported package name shadows
+ * the package from the point of declaration onward (never on the RHS of its
+ * own initializer, and never after leaving an if/for/switch init scope).
+ * Exercises the exact Kubernetes shape (`meta, err := meta.Accessor(obj);
+ * meta.SetNamespace("ns")`), if-init + post-if restoration, multi-return `=`,
+ * callable-value alias, local-struct shadow with same-name package function
+ * decoy, and an unshadowed sibling control function in both sequential and
+ * parallel modes. */
+static int go_local_shadows_import_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_shadow_imp_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/fx\n\ngo 1.22\n");
+    write_temp_file(tmp, "pkg/metav1/object.go",
+                    "package metav1\n"
+                    "\n"
+                    "type Object interface {\n"
+                    "\tSetNamespace(ns string)\n"
+                    "}\n");
+    write_temp_file(tmp, "pkg/meta/meta.go",
+                    "package meta\n"
+                    "\n"
+                    "import \"example.com/fx/pkg/metav1\"\n"
+                    "\n"
+                    "type MetadataAccessor interface {\n"
+                    "\tSetNamespace(obj any, ns string)\n"
+                    "}\n"
+                    "\n"
+                    "func Accessor(obj any) (metav1.Object, error) {\n"
+                    "\treturn nil, nil\n"
+                    "}\n"
+                    "\n"
+                    "func Other() {}\n"
+                    "\n"
+                    "func Helper() {}\n");
+    write_temp_file(tmp, "pkg/pkg/pkg.go",
+                    "package pkg\n"
+                    "\n"
+                    "func Do() {}\n");
+    write_temp_file(tmp, "cmd/app/other.go",
+                    "package app\n"
+                    "\n"
+                    "type Other struct{}\n"
+                    "\n"
+                    "func (o *Other) Do() {}\n");
+    write_temp_file(tmp, "cmd/app/app.go",
+                    "package app\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"example.com/fx/pkg/meta\"\n"
+                    "\tapimeta \"example.com/fx/pkg/meta\"\n"
+                    "\t\"example.com/fx/pkg/pkg\"\n"
+                    ")\n"
+                    "\n"
+                    "func SetObjectMeta(obj any) {\n"
+                    "\tmeta, err := meta.Accessor(obj)\n"
+                    "\t_ = err\n"
+                    "\tmeta.SetNamespace(\"ns\")\n"
+                    "}\n"
+                    "\n"
+                    "func IfInitShadow(obj any) {\n"
+                    "\tif meta, err := meta.Accessor(obj); err == nil {\n"
+                    "\t\tmeta.SetNamespace(\"ns\")\n"
+                    "\t}\n"
+                    "\tmeta.Other()\n"
+                    "}\n"
+                    "\n"
+                    "func ReassignTuple(obj any) {\n"
+                    "\tvar meta any\n"
+                    "\tvar err error\n"
+                    "\tmeta, err = apimeta.Accessor(obj)\n"
+                    "\t_ = err\n"
+                    "\tmeta.SetNamespace(\"ns\")\n"
+                    "}\n"
+                    "\n"
+                    "func CallableRef(obj any) {\n"
+                    "\tmeta, err := meta.Accessor(obj)\n"
+                    "\t_ = err\n"
+                    "\tfn := meta.SetNamespace\n"
+                    "\tfn(\"ns\")\n"
+                    "}\n"
+                    "\n"
+                    "func StructShadow() {\n"
+                    "\tpkg := &Other{}\n"
+                    "\tpkg.Do()\n"
+                    "}\n"
+                    "\n"
+                    "func UsePackageMeta(obj any) {\n"
+                    "\t_, _ = meta.Accessor(obj)\n"
+                    "\tmeta.Helper()\n"
+                    "\tpkg.Do()\n"
+                    "}\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler/filler%d.go", i);
+        snprintf(body, sizeof(body), "package filler\n\nfunc Filler%d() int { return %d }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char *saved = NULL;
+    if (pad_files > 0) {
+        char *old_workers = getenv("CBM_WORKERS");
+        saved = old_workers ? strdup(old_workers) : NULL;
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/go_shadow_imp.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    if (pad_files > 0) {
+        if (saved) {
+            cbm_setenv("CBM_WORKERS", saved, 1);
+            free(saved);
+        } else {
+            cbm_unsetenv("CBM_WORKERS");
+        }
+    }
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(rc, 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    static const struct {
+        const char *caller;
+        const char *callee;
+        const char *want_file;
+        const char *decoy_file;
+    } cases[] = {
+        {"SetObjectMeta", "Accessor", "pkg/meta/meta.go", NULL},
+        {"SetObjectMeta", "SetNamespace", "pkg/metav1/object.go", "pkg/meta/meta.go"},
+        {"IfInitShadow", "Accessor", "pkg/meta/meta.go", NULL},
+        {"IfInitShadow", "SetNamespace", "pkg/metav1/object.go", "pkg/meta/meta.go"},
+        {"IfInitShadow", "Other", "pkg/meta/meta.go", NULL},
+        {"ReassignTuple", "Accessor", "pkg/meta/meta.go", NULL},
+        {"ReassignTuple", "SetNamespace", "pkg/metav1/object.go", "pkg/meta/meta.go"},
+        {"CallableRef", "Accessor", "pkg/meta/meta.go", NULL},
+        {"CallableRef", "SetNamespace", "pkg/metav1/object.go", "pkg/meta/meta.go"},
+        {"StructShadow", "Do", "cmd/app/other.go", "pkg/pkg/pkg.go"},
+        {"UsePackageMeta", "Accessor", "pkg/meta/meta.go", NULL},
+        {"UsePackageMeta", "Helper", "pkg/meta/meta.go", NULL},
+        {"UsePackageMeta", "Do", "pkg/pkg/pkg.go", "cmd/app/other.go"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int right = named_edge_to_file_count(s, project, "CALLS", cases[i].caller, cases[i].callee,
+                                             cases[i].want_file);
+        int decoy = cases[i].decoy_file
+                        ? named_edge_to_file_count(s, project, "CALLS", cases[i].caller,
+                                                   cases[i].callee, cases[i].decoy_file)
+                        : 0;
+        if (right != 1 || decoy != 0) {
+            printf("  [pad=%d] %s -> %s: right=%d (%s) decoy=%d (%s)\n", pad_files, cases[i].caller,
+                   cases[i].callee, right, cases[i].want_file, decoy,
+                   cases[i].decoy_file ? cases[i].decoy_file : "-");
+            cbm_store_close(s);
+            cbm_pipeline_free(p);
+            th_rmtree(tmp);
+            FAIL("local shadowing imported package name resolved wrongly");
+        }
+    }
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_go_local_shadows_import) {
+    return go_local_shadows_import_case(0);
+}
+
+TEST(pipeline_go_local_shadows_import_parallel) {
+    return go_local_shadows_import_case(52);
+}
+
 TEST(pipeline_go_rw_usage_never_cross_into_c) {
     /* #1928: USAGE and WRITES/READS resolve through the same short-name
      * registry as CALLS but never consulted the #725 cross-language guard.
@@ -43001,6 +43178,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_bare_init_binds_nothing_parallel);
     RUN_TEST(pipeline_go_crossfile_type_alias_method);
     RUN_TEST(pipeline_go_crossfile_type_alias_method_parallel);
+    RUN_TEST(pipeline_go_local_shadows_import);
+    RUN_TEST(pipeline_go_local_shadows_import_parallel);
     RUN_TEST(pipeline_go_rw_usage_never_cross_into_c);
     RUN_TEST(pipeline_go_rw_usage_never_cross_into_c_parallel);
     RUN_TEST(pipeline_rust_call_never_binds_another_language);
