@@ -4298,14 +4298,53 @@ static char *gpf_ansible_deploys(const GpfFile *files, int nfiles) {
     return out;
 }
 
+TEST(probe_ansible_renderer_conflicts) {
+    static const GpfFile files[] = {
+        {"roles/app/tasks/main.yml",
+         "- name: Register\n  template: {src: good.j2, dest: \"one/{{ item.file }}\"}\n"
+         "  loop:\n    - {file: unique.yml}\n  register: files\n"
+         "- name: Mismatch\n  kube:\n    filename: \"other/{{ item.item.file }}\"\n"
+         "  loop: \"{{ files.results }}\"\n"
+         "- name: Too early\n  kube: {filename: next.yml}\n"
+         "- name: Render\n  template: {src: good.j2, dest: next.yml}\n"
+         "- name: After\n  kube: {filename: next.yml}\n"
+         "- name: Local\n  template: {src: good.j2, dest: remote.yml}\n"
+         "- name: Remote\n  copy: {src: other.yml, dest: remote.yml, remote_src: true}\n"
+         "- name: Apply remote\n  kube: {filename: remote.yml}\n"
+         "- name: First\n  template: {src: first.j2, dest: one.yml}\n  register: res\n"
+         "  loop:\n    - {file: one.yml}\n"
+         "- name: Second\n  template: {src: second.j2, dest: two.yml}\n  register: res\n"
+         "  loop:\n    - {file: two.yml}\n"
+         "- name: Apply register\n  kube:\n    filename: \"{{ item.item.file }}\"\n"
+         "  loop: \"{{ res.results }}\"\n"
+         "- name: Loop\n  template: {src: first.j2, dest: \"{{ item.file }}\"}\n"
+         "  loop:\n    - {file: shared.yml}\n    - {file: only.yml}\n"
+         "- name: Also local\n  template: {src: second.j2, dest: shared.yml}\n"
+         "- name: Apply collision\n  kube: {filename: shared.yml}\n"
+         "- name: Apply unique\n  kube: {filename: only.yml}\n"},
+        {"roles/app/templates/good.j2", "kind: Secret\n"},
+        {"roles/app/templates/first.j2", "kind: Service\n"},
+        {"roles/app/templates/second.j2", "kind: ConfigMap\n"}};
+    char *got = gpf_ansible_deploys(files, (int)(sizeof(files) / sizeof(files[0])));
+    static const char want[] = "After DEPLOYS roles/app/templates/good.j2 [kube]\n"
+                               "Apply unique DEPLOYS roles/app/templates/first.j2 [kube]\n"
+                               "deploys 2";
+    bool ok = got && !strcmp(got, want);
+    if (!ok)
+        fprintf(stderr, "renderer conflict result:\n%s\n", got ? got : "(null)");
+    free(got);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* A kube / k8s task DEPLOYS {via: ansible, module, line} the repository file
  * it applies, traced to the template (or copied file) its play rendered it
  * from: a renderer whose dest is the very filename; {{ item.item.K }} over
  * "{{ R.results }}" -> each item of the renderer registering R (its list
  * literal, a set_fact's or the role defaults'); {{ item.K }} -> each of the
  * task's own items through the renderer of that dest; a literal filename a
- * looped renderer renders to; a k8s template: argument. A template is found
- * before a copy to the same dest. A remote copy (even of a name the role's
+ * looped renderer renders to; a k8s template: argument. Competing writers to
+ * the same dest are ambiguous. A remote copy (even of a name the role's
  * files/ holds), a delete by name, apply nothing in the repository. */
 TEST(probe_ansible_kube_tasks_deploy_their_templates) {
     static const GpfFile files[] = {
@@ -4362,7 +4401,6 @@ TEST(probe_ansible_kube_tasks_deploy_their_templates) {
     int n = (int)(sizeof(files) / sizeof(files[0]));
     char *got = gpf_ansible_deploys(files, n);
     static const char want[] =
-        "Apply dup DEPLOYS roles/app/templates/dup.yml.j2 [kube]\n"
         "Apply from defaults DEPLOYS roles/app/templates/d.yml.j2 [kube]\n"
         "Apply literal DEPLOYS roles/app/templates/ipam.yml.j2 [kube]\n"
         "Apply manifests DEPLOYS roles/app/templates/a.yml.j2 [kube]\n"
@@ -4372,7 +4410,7 @@ TEST(probe_ansible_kube_tasks_deploy_their_templates) {
         "Apply single DEPLOYS roles/app/templates/single.yml.j2 [kube]\n"
         "Apply static DEPLOYS roles/app/files/static.yml [kube]\n"
         "k8s template DEPLOYS roles/app/templates/tpl.yml.j2 [kubernetes.core.k8s]\n"
-        "deploys 10";
+        "deploys 9";
     if (!got || strcmp(got, want) != 0) {
         fprintf(stderr, "ansible deploys got:\n%s\nwant:\n%s\n", got ? got : "(null)", want);
         free(got);
@@ -8240,6 +8278,7 @@ SUITE(grammar_probe_f_b) {
     RUN_TEST(probe_kustomize_name_prefix_makes_variants);
     RUN_TEST(probe_ansible_tasks_are_functions);
     RUN_TEST(probe_ansible_kube_tasks_deploy_their_templates);
+    RUN_TEST(probe_ansible_renderer_conflicts);
     RUN_TEST(probe_image_hub_splits_by_component);
     RUN_TEST(probe_gitops_objects_deploy_their_units);
     RUN_TEST(probe_shell_kubectl_deploys_what_it_applies);

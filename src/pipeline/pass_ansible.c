@@ -50,8 +50,8 @@
  *   a literal filename (R)              the src of each looped renderer item
  *                                       whose dest renders to it.
  * A loop is a literal list, or "{{ V }}": a set_fact of the file, else the
- * role's defaults/ or vars/ main.yml. Templates are searched before copies,
- * each in file order. The incremental repair declines on a change to a
+ * role's defaults/ or vars/ main.yml. Only a unique earlier writer may supply
+ * a destination or register. The incremental repair declines on a change to a
  * role's defaults / vars main file (closure_ansible_decline), and when a
  * task file would join it as a dependent -- a deleted template it applies --
  * since the repair would walk it without its role's other files
@@ -67,6 +67,7 @@
 #include "foundation/str_util.h" /* cbm_json_escape */
 #include "graph_buffer/graph_buffer.h"
 #include "pipeline/pipeline.h"
+#include "pipeline/import_binding.h"
 #include "pipeline/pipeline_internal.h"
 #include "cbm.h"
 #include "helpers.h"
@@ -179,11 +180,11 @@ static bool an_scalar(const an_t *a, TSNode n, char *out, size_t sz) {
     return out[0] != '\0';
 }
 
-/* Is `n` an Ansible boolean that holds true -- y / yes / on / 1 / true / t,
- * any case (Ansible's boolean()), a YAML boolean or a string? an_scalar
- * reads strings only: `remote_src: true` is a boolean_scalar. */
-static bool an_true(const an_t *a, TSNode n) {
-    static const char *const TRUE_WORDS[] = {"y", "yes", "on", "1", "true", "t"};
+/* An unknown remote_src expression is not evidence of a repository copy. */
+static bool an_local_copy(const an_t *a, TSNode n) {
+    if (ts_node_is_null(n))
+        return true;
+    static const char *const FALSE_WORDS[] = {"n", "no", "off", "0", "false", "f"};
     while ((an_type(n, "flow_node") || an_type(n, "block_node") || an_type(n, "plain_scalar")) &&
            ts_node_named_child_count(n) == SKIP_ONE) {
         n = ts_node_named_child(n, 0);
@@ -203,8 +204,8 @@ static bool an_true(const an_t *a, TSNode n) {
     for (char *c = v; *c; c++) {
         *c = (char)(*c >= 'A' && *c <= 'Z' ? *c - 'A' + 'a' : *c);
     }
-    for (size_t i = 0; i < sizeof(TRUE_WORDS) / sizeof(TRUE_WORDS[0]); i++) {
-        if (strcmp(v, TRUE_WORDS[i]) == 0) {
+    for (size_t i = 0; i < sizeof(FALSE_WORDS) / sizeof(FALSE_WORDS[0]); i++) {
+        if (strcmp(v, FALSE_WORDS[i]) == 0) {
             return true;
         }
     }
@@ -226,17 +227,25 @@ static bool an_key(const an_t *a, TSNode pair, char *out, size_t sz) {
     return true;
 }
 
-/* The value of `key` in a block mapping (under its block_node), or a null node. */
-static TSNode an_get(const an_t *a, TSNode value, const char *key) {
-    while (an_type(value, "block_node") && ts_node_named_child_count(value) == SKIP_ONE) {
-        value = ts_node_named_child(value, 0);
+/* A value node without its block_node / flow_node wrappers. */
+static TSNode an_bare(TSNode v) {
+    while ((an_type(v, "block_node") || an_type(v, "flow_node")) &&
+           ts_node_named_child_count(v) == SKIP_ONE) {
+        v = ts_node_named_child(v, 0);
     }
-    for (uint32_t i = 0; an_type(value, "block_mapping") && i < ts_node_named_child_count(value);
-         i++) {
-        TSNode pair = ts_node_named_child(value, i);
+    return v;
+}
+
+/* Module arguments accept both block and inline YAML mappings. */
+static TSNode an_get(const an_t *a, TSNode value, const char *key) {
+    TSNode map = an_bare(value);
+    if (!an_type(map, "block_mapping") && !an_type(map, "flow_mapping"))
+        return (TSNode){0};
+    for (uint32_t i = 0; i < ts_node_named_child_count(map); i++) {
+        TSNode pair = ts_node_named_child(map, i);
         char k[CBM_SZ_64];
-        if (an_type(pair, "block_mapping_pair") && an_key(a, pair, k, sizeof(k)) &&
-            strcmp(k, key) == 0) {
+        if ((an_type(pair, "block_mapping_pair") || an_type(pair, "flow_pair")) &&
+            an_key(a, pair, k, sizeof(k)) && strcmp(k, key) == 0) {
             return ts_node_child_by_field_name(pair, "value", sizeof("value") - SKIP_ONE);
         }
     }
@@ -675,6 +684,7 @@ typedef struct {
 /* A task rendering a file: template (src in the role's templates/) or copy
  * of a repository file (its files/). */
 typedef struct an_render {
+    int line;
     char *src;
     char *dest;
     char *reg;
@@ -716,15 +726,6 @@ static void *an_grow(void *items, int *cap, int count, size_t elem) {
 
 static char *an_dup(const char *s) {
     return s ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, s) : NULL;
-}
-
-/* A value node without its block_node / flow_node wrappers. */
-static TSNode an_bare(TSNode v) {
-    while ((an_type(v, "block_node") || an_type(v, "flow_node")) &&
-           ts_node_named_child_count(v) == SKIP_ONE) {
-        v = ts_node_named_child(v, 0);
-    }
-    return v;
 }
 
 /* A loop item: a scalar, or the scalar pairs of a block / flow mapping. */
@@ -844,17 +845,16 @@ static void an_collect(an_t *a, TSNode m, int64_t id) {
             if (!an_type(args, "block_mapping") && !an_type(args, "flow_mapping")) {
                 continue;
             }
-            if (copy && an_true(a, an_get(a, value, "remote_src"))) {
-                continue;
-            }
+            bool local = !copy || an_local_copy(a, an_get(a, value, "remote_src"));
             an_render_t *r = an_grow(a->renders, &a->render_cap, a->render_n, sizeof(*r));
             if (!r) {
                 continue;
             }
             a->renders = r;
             r = &a->renders[a->render_n++];
-            *r = (an_render_t){.copy = copy};
-            r->src = an_scalar(a, an_get(a, value, "src"), v, sizeof(v)) ? an_dup(v) : NULL;
+            *r = (an_render_t){.copy = copy, .line = (int)ts_node_start_point(m).row + SKIP_ONE};
+            r->src =
+                local && an_scalar(a, an_get(a, value, "src"), v, sizeof(v)) ? an_dup(v) : NULL;
             r->dest = an_scalar(a, an_get(a, value, "dest"), v, sizeof(v)) ? an_dup(v) : NULL;
             r->reg = an_scalar(a, an_get(a, m, "register"), v, sizeof(v)) ? an_dup(v) : NULL;
             an_task_loop(a, m, &r->loop);
@@ -934,7 +934,8 @@ static bool an_item_ref(const char *b, size_t n, const char **key, size_t *kl) {
 
 /* `pattern` with each {{ item }} / {{ item.K }} replaced from `it`; false
  * when one cannot be, or -- `strict` -- when any other {{ }} is left. */
-static bool an_subst(const char *pattern, const an_item_t *it, bool strict, char *out, size_t sz) {
+static bool an_subst(const char *pattern, const an_item_t *it, bool strict, bool registered,
+                     char *out, size_t sz) {
     size_t w = 0;
     for (const char *p = pattern; p && *p;) {
         const char *end = p[0] == '{' && p[SKIP_ONE] == '{' ? strstr(p + PAIR_LEN, "}}") : NULL;
@@ -951,6 +952,14 @@ static bool an_subst(const char *pattern, const an_item_t *it, bool strict, char
             }
             const char *key = NULL;
             size_t kl = 0;
+            /* A registered result wraps the original item under item.item. */
+            if (registered && n >= sizeof("item.item") - 1 &&
+                !strncmp(b, "item.item", sizeof("item.item") - 1)) {
+                b += sizeof("item.") - 1;
+                n -= sizeof("item.") - 1;
+            } else if (registered && an_item_ref(b, n, &key, &kl)) {
+                return false;
+            }
             if (an_item_ref(b, n, &key, &kl)) {
                 piece = kl == 0 ? it->scalar : NULL;
                 for (int k = 0; kl > 0 && k < it->n && !piece; k++) {
@@ -1125,37 +1134,68 @@ static void an_deploy(an_t *a, const an_apply_t *p, const cbm_gbuf_node_t *targe
     a->deploys++;
 }
 
-/* The renderer `src` of each item of `items`, substituted (strict). */
-static int an_deploy_items(an_t *a, const an_apply_t *p, const an_render_t *r,
-                           const an_loop_t *items) {
-    int made = 0;
-    char path[CBM_SZ_1K];
-    for (int i = 0; r && items && i < items->n; i++) {
-        const cbm_gbuf_node_t *t =
-            r->src && an_subst(r->src, &items->items[i], true, path, sizeof(path))
-                ? an_src_file(a, path, r->copy)
-                : NULL;
-        if (t) {
-            an_deploy(a, p, t);
-            made++;
-        }
-    }
-    return made;
+/* Each file has distinct destination and register namespaces. Retain even
+ * remote or unknown writers as conflicts. The map borrows its keys. */
+typedef struct {
+    CBMHashTable *writers;
+    CBMHashTable *names;
+} an_writers_t;
+
+static void an_writer_add(an_writers_t index, const char *key, an_render_t *r) {
+    if (!key || !*key)
+        return;
+    cbm_crossfile_declare(index.names, key, key);
+    cbm_ht_set(index.writers, key, r);
 }
 
-/* The first renderer (templates before copies, each in file order) whose
- * `dest` -- or, with `reg`, whose register -- is the very string. */
-static const an_render_t *an_render_find(const an_t *a, const char *dest, const char *reg) {
-    for (int pass = 0; pass < PAIR_LEN; pass++) {
-        for (int i = 0; i < a->render_n; i++) {
-            const an_render_t *r = &a->renders[i];
-            const char *v = reg ? r->reg : r->dest;
-            if (r->copy == (pass == SKIP_ONE) && v && strcmp(v, reg ? reg : dest) == 0) {
-                return r;
-            }
-        }
+static const an_render_t *an_writer(an_writers_t index, const char *key, int before) {
+    if (cbm_import_lookup(index.names, key).state != CBM_IMPORT_BOUND)
+        return NULL;
+    const an_render_t *r = cbm_ht_get(index.writers, key);
+    return r && r->line < before ? r : NULL;
+}
+
+/* Index loop-expanded destinations alongside literal ones. A render from
+ * an unknown source still prevents selecting a different writer. */
+static void an_expand_writer(an_t *a, an_writers_t dest, CBMArena *arena, an_render_t *r) {
+    if (!r->dest || !strstr(r->dest, "{{") || (!r->loop.expr && !r->loop.items))
+        return;
+    an_loop_t scratch = {0};
+    const an_loop_t *items = an_items(a, &r->loop, &scratch);
+    for (int i = 0; items && i < items->n; i++) {
+        char path[CBM_SZ_1K];
+        const an_item_t *it = &items->items[i];
+        if (!an_subst(r->dest, it, false, false, path, sizeof(path)) || !strcmp(path, r->dest))
+            continue;
+        an_render_t *out = cbm_arena_alloc(arena, sizeof(*out));
+        if (!out)
+            continue;
+        *out =
+            (an_render_t){.copy = r->copy, .line = r->line, .dest = cbm_arena_strdup(arena, path)};
+        if (r->src && an_subst(r->src, it, true, false, path, sizeof(path)))
+            out->src = cbm_arena_strdup(arena, path);
+        an_writer_add(dest, out->dest, out);
     }
-    return NULL;
+    an_loop_free(&scratch);
+}
+
+/* A register identifies the loop, not the file being applied. Require the
+ * expanded filename to refer to that writer as well. */
+static void an_apply_items(an_t *a, const an_apply_t *p, const an_render_t *r, an_writers_t dest,
+                           bool registered) {
+    if (!r || !r->dest || !r->src)
+        return;
+    an_loop_t scratch = {0};
+    const an_loop_t *items = an_items(a, registered ? &r->loop : &p->loop, &scratch);
+    for (int i = 0; items && i < items->n; i++) {
+        char path[CBM_SZ_1K];
+        if (!an_subst(p->fname, &items->items[i], false, registered, path, sizeof(path)))
+            continue;
+        const an_render_t *writer = an_writer(dest, path, p->line);
+        if (writer && writer->line == r->line)
+            an_deploy(a, p, an_src_file(a, writer->src, writer->copy));
+    }
+    an_loop_free(&scratch);
 }
 
 /* kube / k8s -> DEPLOYS {via: ansible, module, line} the repository file it
@@ -1166,10 +1206,20 @@ static const an_render_t *an_render_find(const an_t *a, const char *dest, const 
  * the renderer of that dest (S); a literal filename a looped renderer's dest
  * renders to (R). */
 static void an_link_applies(an_t *a) {
+    if (!a->apply_n)
+        return;
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    an_writers_t dest = {cbm_ht_create(0), cbm_ht_create(0)};
+    an_writers_t regs = {cbm_ht_create(0), cbm_ht_create(0)};
+    for (int i = 0; i < a->render_n; i++) {
+        an_render_t *r = &a->renders[i];
+        an_writer_add(dest, r->dest, r);
+        an_writer_add(regs, r->reg, r);
+        an_expand_writer(a, dest, &arena, r);
+    }
     for (int i = 0; i < a->apply_n; i++) {
         const an_apply_t *p = &a->applies[i];
-        an_loop_t scratch = {0};
-        int made = 0;
         if (p->tmpl) {
             an_deploy(a, p, an_src_file(a, p->tmpl, false));
             continue;
@@ -1177,7 +1227,7 @@ static void an_link_applies(an_t *a) {
         if (!p->fname) {
             continue;
         }
-        const an_render_t *r = an_render_find(a, p->fname, NULL);
+        const an_render_t *r = an_writer(dest, p->fname, p->line);
         const cbm_gbuf_node_t *d = r ? an_src_file(a, r->src, r->copy) : NULL;
         if (d) {
             an_deploy(a, p, d);
@@ -1185,30 +1235,17 @@ static void an_link_applies(an_t *a) {
         }
         char reg[CBM_SZ_128];
         if (strstr(p->fname, "item.item") && an_results_of(p->loop.expr, reg, sizeof(reg))) {
-            const an_render_t *g = an_render_find(a, NULL, reg);
-            made = g ? an_deploy_items(a, p, g, an_items(a, &g->loop, &scratch)) : 0;
+            const an_render_t *g = an_writer(regs, reg, p->line);
+            an_apply_items(a, p, g, dest, true);
+        } else if (an_has_item_key(p->fname) && (p->loop.expr || p->loop.items)) {
+            an_apply_items(a, p, r, dest, false);
         }
-        if (!made && an_has_item_key(p->fname) && (p->loop.expr || p->loop.items)) {
-            an_loop_free(&scratch);
-            made = an_deploy_items(a, p, r, an_items(a, &p->loop, &scratch));
-        }
-        if (!made && !strstr(p->fname, "{{ item")) {
-            char path[CBM_SZ_1K];
-            for (int j = 0; j < a->render_n; j++) {
-                const an_render_t *x = &a->renders[j];
-                an_loop_free(&scratch);
-                const an_loop_t *items = an_items(a, &x->loop, &scratch);
-                for (int k = 0; items && x->dest && k < items->n; k++) {
-                    if (an_subst(x->dest, &items->items[k], false, path, sizeof(path)) &&
-                        strcmp(path, p->fname) == 0 && x->src &&
-                        an_subst(x->src, &items->items[k], true, path, sizeof(path))) {
-                        an_deploy(a, p, an_src_file(a, path, x->copy));
-                    }
-                }
-            }
-        }
-        an_loop_free(&scratch);
     }
+    cbm_ht_free(dest.writers);
+    cbm_ht_free(dest.names);
+    cbm_ht_free(regs.writers);
+    cbm_ht_free(regs.names);
+    cbm_arena_destroy(&arena);
 }
 
 /* The per-file render / apply / set_fact records, freed. */
