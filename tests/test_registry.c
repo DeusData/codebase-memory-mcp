@@ -5112,6 +5112,88 @@ TEST(crossfile_module_identity) {
     PASS();
 }
 
+TEST(crossfile_haskell_modules) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "Client.hs",
+              "module Client where\nimport Data.Real.Config qualified as C\n"
+              "import qualified Missing.Config as M\nimport Duplicate\n"
+              "import \"external\" Local\nrun n = C.readSetting n\n"
+              "bad n = M.readSetting n\nuse n = map C.readSetting n\n");
+    tmb_write(dir, "Provider.hs",
+              "module Data.Real.Config (readSetting) where\nreadSetting n = n\n");
+    tmb_write(dir, "Shadow.hs", "module Shadow where\nreadSetting n = n + 1\n");
+    tmb_write(dir, "Named.hs",
+              "module Named where\nimport Data.Real.Config (readSetting)\n"
+              "selected = readSetting 1\nshadow readSetting = readSetting 2\n");
+    tmb_write(dir, "Missing.hs",
+              "module Missing where\nimport Private (absent)\n"
+              "fails = absent 1\n");
+    tmb_write(dir, "Other.hs", "module Other where\nabsent n = n\n");
+    tmb_write(
+        dir, "Restricted.hs",
+        "module Restricted where\nimport qualified Data.Real.Config as X hiding (readSetting)\n"
+        "import qualified Private as P\nblocked n = X.readSetting (P.secret n)\n");
+    tmb_write(dir, "Private.hs", "module Private (public) where\npublic n = n\nsecret n = n\n");
+    tmb_write(dir, "Wrapped.hs",
+              "module Wrapped where\nimport Library.Result qualified as Result\n"
+              "newtype Result = Result Int\nwrap n = Result (n + 1)\n");
+    tmb_write(dir, "Lib.hs", "module Library.Result where\nnewtype Result = Result Int\n");
+    tmb_write(dir, "Config.hs", "module Other.Config where\ndata Config = Config\n");
+    tmb_write(dir, "One.hs", "module Duplicate where\nfirst = 1\n");
+    tmb_write(dir, "Two.hs", "module Duplicate where\nsecond = 2\n");
+    tmb_write(dir, "Local.hs", "module Local where\nvalue = 1\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type='IMPORTS' AND s.file_path=?1 AND "
+            "(?2 IS NULL OR (t.file_path=?2 AND t.label='File' AND "
+            "json_extract(e.properties,'$.local_name')='C'))";
+        int good = tmb_int(db, sql, "Client.hs", "Provider.hs");
+        int total = tmb_int(db, sql, "Client.hs", NULL);
+        int wrong = tmb_int(db,
+                            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                            "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+                            "AND t.file_path=?2",
+                            "Wrapped.hs", "Lib.hs");
+        const char *member =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type=?1 AND s.name=?2 AND t.name='readSetting' AND "
+            "t.file_path='Provider.hs'";
+        int calls = tmb_int(db, member, "CALLS", "run");
+        int refs = tmb_int(db, member, "USAGE", "use");
+        int selected = tmb_int(db, member, "CALLS", "selected");
+        wrong += tmb_int(db,
+                         "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                         "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND "
+                         "(s.name IN ('fails','shadow') OR (s.name='selected' AND "
+                         "(t.file_path<>?1 OR json_extract(e.properties,'$.strategy')<>?2)))",
+                         "Provider.hs", "declared_module");
+        wrong +=
+            tmb_int(db,
+                    "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                    "nodes t ON t.id=e.target_id WHERE e.type IN ('CALLS','USAGE') AND "
+                    "s.name IN ('bad','blocked','use','run') AND t.name IN ('readSetting','secret')"
+                    " AND (s.name IN ('bad','blocked') OR t.file_path<>?1)",
+                    "Provider.hs", NULL);
+        if (rc || (parallel && workers <= 1) || good != 1 || total != 1 || wrong || calls != 1 ||
+            refs != 1 || selected != 1) {
+            printf(" wrong %d calls %d refs %d selected %d ", wrong, calls, refs, selected);
+            printf("\n Haskell imports workers %d good %d total %d\n", workers, good, total);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_named_exports) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -6329,6 +6411,7 @@ SUITE(registry) {
     RUN_TEST(crossfile_deploy);
     RUN_TEST(crossfile_qualified_type);
     RUN_TEST(crossfile_module_identity);
+    RUN_TEST(crossfile_haskell_modules);
     RUN_TEST(crossfile_named_exports);
     RUN_TEST(crossfile_bare_call);
     RUN_TEST(crossfile_weak_owner);

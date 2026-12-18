@@ -380,7 +380,8 @@ static bool fp_is_apply_kind(const char *kind) {
            strcmp(kind, "exp_apply") == 0;
 }
 
-static char *extract_fp_callee(CBMArena *a, TSNode node, const char *source, const char *nk) {
+static char *extract_fp_callee(CBMArena *a, TSNode node, const char *source, const char *nk,
+                               CBMLanguage lang) {
     /* Curried application `f a b …` nests one apply node per argument on the
      * function head. Walk that left spine iteratively: recursing once per
      * application makes stack use follow the parse-tree depth of the indexed
@@ -392,7 +393,8 @@ static char *extract_fp_callee(CBMArena *a, TSNode node, const char *source, con
     while (fp_is_apply_kind(nk) && ts_node_child_count(node) > 0) {
         TSNode callee = ts_node_child(node, 0);
         const char *ck = ts_node_type(callee);
-        if (strcmp(ck, "identifier") == 0 || strcmp(ck, "variable") == 0 ||
+        if ((lang == CBM_LANG_HASKELL && !strcmp(ck, "qualified")) ||
+            strcmp(ck, "identifier") == 0 || strcmp(ck, "variable") == 0 ||
             strcmp(ck, "constructor") == 0 || strcmp(ck, "value_path") == 0 ||
             /* PureScript: exp_apply's function head is an `exp_name` whose
              * text is the (possibly qualified) function name. */
@@ -1919,7 +1921,7 @@ static char *extract_callee_lang_specific(CBMArena *a, TSNode node, const char *
     }
     if (lang == CBM_LANG_HASKELL || lang == CBM_LANG_OCAML || lang == CBM_LANG_PURESCRIPT ||
         lang == CBM_LANG_SCALA) {
-        return extract_fp_callee(a, node, source, nk);
+        return extract_fp_callee(a, node, source, nk, lang);
     }
     if (lang == CBM_LANG_WOLFRAM && strcmp(nk, "apply") == 0) {
         return extract_wolfram_callee(a, node, source);

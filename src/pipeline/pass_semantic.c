@@ -88,6 +88,10 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLa
     *out_keys = NULL;
     *out_vals = NULL;
     *out_count = 0;
+    /* Haskell module qualifiers are not value bindings. An unqualified
+     * constructor can be local even when a module has the same alias. */
+    if (lang == CBM_LANG_HASKELL)
+        return 0;
 
     /* Fast path: build from cached extraction result (no JSON parsing) */
     if (result && result->imports.count > 0) {

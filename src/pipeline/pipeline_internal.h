@@ -781,10 +781,10 @@ const cbm_gbuf_node_t *cbm_pipeline_quoted_header(const cbm_pipeline_ctx_t *ctx,
                                                   const char *source_rel, const CBMImport *imp);
 
 /* Shared by imports and call/reference sites. Returns the unique file
- * declaring this literal BEAM module, never a basename match. */
-const cbm_gbuf_node_t *cbm_pipeline_beam_module(const cbm_gbuf_t *graph, const char *project,
-                                                const CBMHashTable *map, CBMLanguage lang,
-                                                const char *module);
+ * declaring this literal module, never a basename match. */
+const cbm_gbuf_node_t *cbm_pipeline_declared_module(const cbm_gbuf_t *graph, const char *project,
+                                                    const CBMHashTable *map, CBMLanguage lang,
+                                                    const char *module);
 
 /* Transcode an ObjectScript Studio Export XML file and compose every generated
  * UDL class into one cacheable result. The returned result owns all child

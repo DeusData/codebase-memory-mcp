@@ -3001,6 +3001,10 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
     *out_keys = NULL;
     *out_vals = NULL;
     *out_count = 0;
+    /* Haskell module qualifiers are not value bindings. An unqualified
+     * constructor can be local even when a module has the same alias. */
+    if (lang == CBM_LANG_HASKELL)
+        return 0;
 
     const cbm_gbuf_edge_t **edges = NULL;
     int edge_count = 0;

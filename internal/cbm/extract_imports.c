@@ -2923,8 +2923,64 @@ static void parse_dart_imports(CBMExtractCtx *ctx) {
 // tree-sitter-haskell nests imports under an `imports` container (and/or lists
 // `import` nodes); each `import` carries a `module` field. parse_generic_imports
 // only scanned root children for "import", missing the container -> 0 imports.
-// Descend into `imports` (and accept a root-level `import`) and reuse the generic
-// path extractors, which pick up the "module" field.
+// Both headers and imports identify modules by their complete declared name.
+static void haskell_import(CBMExtractCtx *ctx, TSNode node) {
+    TSNode module = ts_node_child_by_field_name(node, TS_FIELD("module"));
+    if (ts_node_is_null(module) || ts_node_has_error(node) ||
+        !ts_node_is_null(ts_node_child_by_field_name(node, TS_FIELD("package"))))
+        return;
+    TSNode alias = ts_node_child_by_field_name(node, TS_FIELD("alias"));
+    char *path = cbm_node_text(ctx->arena, module, ctx->source);
+    if (!path || !*path)
+        return;
+    const char *local =
+        ts_node_is_null(alias) ? path : cbm_node_text(ctx->arena, alias, ctx->source);
+    CBMImport imp = {.local_name = local, .module_path = path};
+    TSNode list = cbm_find_child_by_kind(node, "import_list");
+    if (ts_node_is_null(list))
+        imp.vis = CBM_VIS_NAMED;
+    cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+    /* Lists prove only the listed values. A qualified or hiding import
+     * never introduces those names as bare values. */
+    if (ts_node_is_null(list) || !ts_node_is_null(cbm_find_child_by_kind(node, "qualified")) ||
+        !ts_node_is_null(cbm_find_child_by_kind(node, "hiding")))
+        return;
+    for (uint32_t i = 0; i < ts_node_named_child_count(list); i++) {
+        TSNode item = ts_node_named_child(list, i);
+        if (strcmp(ts_node_type(item), "import_name"))
+            continue;
+        TSNode value = cbm_find_child_by_kind(item, "variable");
+        if (ts_node_is_null(value) || ts_node_start_byte(value) != ts_node_start_byte(item) ||
+            ts_node_end_byte(value) != ts_node_end_byte(item))
+            continue;
+        imp.local_name = cbm_node_text(ctx->arena, value, ctx->source);
+        imp.vis = CBM_VIS_NAMED;
+        if (imp.local_name)
+            cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+    }
+}
+
+static void haskell_exports(CBMExtractCtx *ctx, TSNode header) {
+    TSNode list = ts_node_child_by_field_name(header, TS_FIELD("exports"));
+    if (ts_node_is_null(list))
+        return;
+    CBMHashTable *exports = cbm_ht_create(16);
+    for (uint32_t i = 0; exports && i < ts_node_named_child_count(list); i++) {
+        TSNode item = ts_node_named_child(list, i);
+        if (!strcmp(ts_node_type(item), "export")) {
+            char *name = cbm_node_text(ctx->arena, item, ctx->source);
+            if (name)
+                cbm_ht_set(exports, name, name);
+        }
+    }
+    for (int i = 0; i < ctx->result->defs.count; i++) {
+        CBMDefinition *d = &ctx->result->defs.items[i];
+        if (d->name && d->label && !strcmp(d->label, "Function"))
+            d->is_exported = exports && cbm_ht_has(exports, d->name);
+    }
+    cbm_ht_free(exports);
+}
+
 static void parse_haskell_imports(CBMExtractCtx *ctx) {
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
     if (!ts_tree_cursor_goto_first_child(&cursor)) {
@@ -2934,14 +2990,19 @@ static void parse_haskell_imports(CBMExtractCtx *ctx) {
     do {
         TSNode node = ts_tree_cursor_current_node(&cursor);
         const char *kind = ts_node_type(node);
-        if (strcmp(kind, "import") == 0) {
-            extract_one_import_header(ctx, node);
+        if (strcmp(kind, "header") == 0 && !ts_node_has_error(node)) {
+            haskell_exports(ctx, node);
+            TSNode module = ts_node_child_by_field_name(node, TS_FIELD("module"));
+            if (!ts_node_is_null(module))
+                ctx->result->namespace_name = cbm_node_text(ctx->arena, module, ctx->source);
+        } else if (strcmp(kind, "import") == 0) {
+            haskell_import(ctx, node);
         } else if (strcmp(kind, "imports") == 0) {
             uint32_t nc = ts_node_child_count(node);
             for (uint32_t j = 0; j < nc; j++) {
                 TSNode child = ts_node_child(node, j);
                 if (strcmp(ts_node_type(child), "import") == 0) {
-                    extract_one_import_header(ctx, child);
+                    haskell_import(ctx, child);
                 }
             }
         }

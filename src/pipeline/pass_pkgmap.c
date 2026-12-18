@@ -4315,9 +4315,19 @@ static const cbm_gbuf_node_t *python_exact_module(const cbm_pipeline_ctx_t *ctx,
     return strcmp(file, ".py") == 0 ? node : NULL;
 }
 
-const cbm_gbuf_node_t *cbm_pipeline_beam_module(const cbm_gbuf_t *graph, const char *project,
-                                                const CBMHashTable *map, CBMLanguage lang,
-                                                const char *module) {
+static const cbm_gbuf_node_t *declared_module_file(const cbm_gbuf_t *graph, const CBMHashTable *map,
+                                                   CBMLanguage lang, const char *module) {
+    const char *file = map ? cbm_ht_get(map, module) : NULL;
+    if (!file || strchr(file, '\n'))
+        return NULL;
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(graph, file);
+    return node && node->file_path && cbm_language_for_filename(node->file_path) == lang ? node
+                                                                                         : NULL;
+}
+
+const cbm_gbuf_node_t *cbm_pipeline_declared_module(const cbm_gbuf_t *graph, const char *project,
+                                                    const CBMHashTable *map, CBMLanguage lang,
+                                                    const char *module) {
     if (!graph || !project || !module || !*module)
         return NULL;
     if (lang == CBM_LANG_ELIXIR) {
@@ -4340,12 +4350,7 @@ const cbm_gbuf_node_t *cbm_pipeline_beam_module(const cbm_gbuf_t *graph, const c
         }
         return path ? cbm_pipeline_file_node(graph, project, path) : NULL;
     }
-    const char *file = map ? cbm_ht_get(map, module) : NULL;
-    if (!file || strchr(file, '\n'))
-        return NULL;
-    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(graph, file);
-    return node && node->file_path && cbm_language_for_filename(node->file_path) == lang ? node
-                                                                                         : NULL;
+    return declared_module_file(graph, map, lang, module);
 }
 
 const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t *ctx,
@@ -4358,8 +4363,9 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
         return NULL;
     }
 
-    if (language == CBM_LANG_ERLANG || language == CBM_LANG_ELIXIR) {
-        const cbm_gbuf_node_t *node = cbm_pipeline_beam_module(
+    if (language == CBM_LANG_ERLANG || language == CBM_LANG_ELIXIR ||
+        language == CBM_LANG_HASKELL) {
+        const cbm_gbuf_node_t *node = cbm_pipeline_declared_module(
             ctx->gbuf, ctx->project_name, namespace_map, language, imp->module_path);
         return node && (!source_rel || strcmp(node->file_path, source_rel)) ? node : NULL;
     }

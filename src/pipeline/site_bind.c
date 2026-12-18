@@ -548,7 +548,9 @@ void cbm_pipeline_site_bind_begin(cbm_site_file_t *sf, const cbm_pipeline_ctx_t 
     sf->memo = memo;
     sf->evidence = evidence;
     sf->file = CBM_NOT_FOUND;
-    if (result && (lang == CBM_LANG_ELIXIR || lang == CBM_LANG_ERLANG) && result->imports.count) {
+    if (result &&
+        (lang == CBM_LANG_ELIXIR || lang == CBM_LANG_ERLANG || lang == CBM_LANG_HASKELL) &&
+        result->imports.count) {
         sf->module_names = cbm_ht_create((uint32_t)result->imports.count);
         for (int i = 0; sf->module_names && i < result->imports.count; i++) {
             const CBMImport *imp = &result->imports.items[i];
@@ -2481,7 +2483,7 @@ static const cbm_gbuf_node_t *sb_module_target(const cbm_site_file_t *sf, const 
                                                const char *member) {
     if (!sf->ctx)
         return NULL;
-    const cbm_gbuf_node_t *decl = cbm_pipeline_beam_module(
+    const cbm_gbuf_node_t *decl = cbm_pipeline_declared_module(
         sf->graph, sf->ctx->project_name, cbm_pipeline_get_nsmap(), sf->lang, module);
     if (!decl)
         return NULL;
@@ -2518,7 +2520,7 @@ static const cbm_gbuf_node_t *sb_module_bare(const cbm_site_file_t *sf, const ch
                        !strcmp(local->label, "Function")
                    ? local
                    : NULL;
-    if (sf->lang == CBM_LANG_ERLANG)
+    if (sf->lang == CBM_LANG_ERLANG || sf->lang == CBM_LANG_HASKELL)
         return imp ? sb_module_target(sf, imp->module_path, member) : NULL;
     const cbm_gbuf_node_t *target = NULL;
     for (int i = 0; i < sf->result->imports.count; i++) {
@@ -2562,6 +2564,9 @@ static cbm_site_answer_t sb_module_member(cbm_site_file_t *sf, const char *name,
         literal[len] = '\0';
         const CBMImport *alias =
             !erl && sf->module_names ? cbm_ht_get(sf->module_names, literal) : NULL;
+        if (sf->lang == CBM_LANG_HASKELL &&
+            (!alias || !alias->module_path || *member < 'a' || *member > 'z'))
+            return blocked;
         if (alias && pos < alias->start_byte)
             return blocked;
         target = sb_module_target(sf, alias ? alias->module_path : literal, member);
@@ -2699,9 +2704,16 @@ static cbm_site_answer_t sb_cpp_type(cbm_site_file_t *sf, const CBMUsage *usage)
     return target ? sb_proven(sf, target) : blocked;
 }
 
+static bool sb_has_module_binding(const cbm_site_file_t *sf, const char *name) {
+    return name && (sf->lang == CBM_LANG_ERLANG || sf->lang == CBM_LANG_ELIXIR ||
+                    (sf->lang == CBM_LANG_HASKELL &&
+                     (strchr(name, '.') || ((*name >= 'a' && *name <= 'z') && sf->module_names &&
+                                            cbm_ht_has(sf->module_names, name)))));
+}
+
 static cbm_site_answer_t sb_receiver(cbm_site_file_t *sf, const char *scope, const char *name,
                                      uint32_t pos, bool call) {
-    if (!call && name && (sf->lang == CBM_LANG_ERLANG || sf->lang == CBM_LANG_ELIXIR))
+    if (!call && sb_has_module_binding(sf, name))
         return sb_module_member(sf, name, pos, NULL);
     const cbm_gbuf_node_t *target = NULL;
     if (!cbm_registry_receiver_target(sf->graph, sf->lang, scope, name, pos, call, &target))
@@ -2734,8 +2746,11 @@ cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall
     if (sf->active && sf->symbol) {
         return sb_scala_call(sf, call, source);
     }
-    if (call->callee_name && (sf->lang == CBM_LANG_ERLANG || sf->lang == CBM_LANG_ELIXIR))
+    if (sb_has_module_binding(sf, call->callee_name)) {
+        if (sf->lang == CBM_LANG_HASKELL && call->callee_is_locally_bound)
+            return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
         return sb_module_member(sf, call->callee_name, call->site_start_byte, call);
+    }
     return sb_receiver(sf, call->enclosing_func_qn, call->callee_name, call->site_start_byte, true);
 }
 
@@ -2796,6 +2811,9 @@ cbm_site_answer_t cbm_pipeline_site_bind_usage(cbm_site_file_t *sf, const CBMUsa
                          cbm_gbuf_find_by_qn(sf->graph, g_marks[mark].target), index, false);
     }
 #endif
+    if (sf->lang == CBM_LANG_HASKELL && usage->semantic_reference_local_shadow &&
+        sb_has_module_binding(sf, usage->ref_name))
+        return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
     if ((sf->lang == CBM_LANG_CPP || sf->lang == CBM_LANG_CUDA) && usage->kind == CBM_USAGE_VALUE &&
         strstr(usage->ref_name, "::"))
         return sb_cpp_type(sf, usage);

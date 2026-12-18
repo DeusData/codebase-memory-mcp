@@ -3007,7 +3007,7 @@ static const CBMLexicalScope *lexical_binding_scope_for_usage(const WalkState *s
                                     member_access);
 }
 
-/* Dart: a bare call whose name a local binding hides at the call is locally
+/* Dart and Haskell: a bare call whose name a local binding hides at the call is locally
  * bound (CBMCall.callee_is_locally_bound); a binding of the module is none.
  * When binding tracking failed (an allocation or a push failed, or too many
  * signatures nested), every kept call counts as bound, and no call of the file
@@ -3015,14 +3015,16 @@ static const CBMLexicalScope *lexical_binding_scope_for_usage(const WalkState *s
  * reader could answer from: a call that could not be kept is not among the
  * kept ones, and its class fact would otherwise stand. Other languages record
  * no class fact, so the clearing changes nothing for them. */
-static void dart_finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
+static void finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
     if (state->lexical_binding_tracking_failed) {
         for (int i = 0; i < ctx->result->calls.count; i++) {
             ctx->result->calls.items[i].enclosing_class = CBM_CALL_CLASS_UNKNOWN;
+            if (ctx->language == CBM_LANG_HASKELL)
+                ctx->result->calls.items[i].callee_is_locally_bound = true;
         }
     }
-    for (int i = 0; i < state->dart_call_site_count; i++) {
-        const CBMDartCallSite *site = &state->dart_call_sites[i];
+    for (int i = 0; i < state->lexical_call_site_count; i++) {
+        const CBMLexicalCallSite *site = &state->lexical_call_sites[i];
         if (site->call_index < 0 || site->call_index >= ctx->result->calls.count) {
             continue;
         }
@@ -3068,7 +3070,7 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
         usage->semantic_reference_local_shadow = binding_scope->kind != CBM_LEXICAL_SCOPE_MODULE;
     }
 
-    dart_finalize_call_bindings(ctx, state);
+    finalize_call_bindings(ctx, state);
 
     /* Allocation failure must never widen textual fallback. Exact semantic
      * occurrence proof still runs first, but every unproven value fails closed
@@ -3415,6 +3417,12 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
     if (name && name[0] && !cbm_is_keyword(name, ctx->language)) {
         CBMUsage usage = {0};
         usage.ref_name = name;
+        if (ctx->language == CBM_LANG_HASKELL) {
+            TSNode parent = ts_node_parent(node);
+            if (!ts_node_is_null(parent) && !strcmp(ts_node_type(parent), "qualified") &&
+                ts_node_end_byte(parent) == ts_node_end_byte(node))
+                usage.ref_name = cbm_node_text(ctx->arena, parent, ctx->source);
+        }
         usage.enclosing_func_qn = state->enclosing_func_qn;
         usage.lexical_scope_id = usage_lexical_scope_id_for_node(ctx, state, node);
         /* The member half of a selector is its own reference node

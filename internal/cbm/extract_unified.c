@@ -3053,17 +3053,18 @@ void cbm_dart_test_call_site_fail_after(int successful_allocations) {
 }
 #endif
 
-/* Dart: keep a bare call for the end of the walk (CBMDartCallSite). A failed
+/* Dart and Haskell: keep a bare call for the end of the walk (CBMLexicalCallSite). A failed
  * allocation stops binding tracking, and the end of the walk then leaves no
- * class fact on any call of the file (dart_finalize_call_bindings), the call
+ * class fact on any call of the file (finalize_call_bindings), the call
  * that could not be kept among them: a failure can only cost an answer, never
  * give a wrong one. */
-static void dart_note_call_site(WalkState *state, int call_index, uint32_t position,
-                                const char *name) {
-    if (state->dart_call_site_count == state->dart_call_site_capacity) {
-        int capacity =
-            state->dart_call_site_capacity ? state->dart_call_site_capacity * PAIR_LEN : CBM_SZ_64;
-        CBMDartCallSite *grown = NULL;
+static void note_lexical_call_site(WalkState *state, int call_index, uint32_t position,
+                                   const char *name) {
+    if (state->lexical_call_site_count == state->lexical_call_site_capacity) {
+        int capacity = state->lexical_call_site_capacity
+                           ? state->lexical_call_site_capacity * PAIR_LEN
+                           : CBM_SZ_64;
+        CBMLexicalCallSite *grown = NULL;
         bool seam_fails = false;
 #ifdef CBM_ENABLE_TEST_SEAMS
         seam_fails = dart_call_site_alloc_left == 0;
@@ -3072,22 +3073,22 @@ static void dart_note_call_site(WalkState *state, int call_index, uint32_t posit
         }
 #endif
         if (!seam_fails) {
-            grown =
-                (CBMDartCallSite *)cbm_arena_alloc(state->arena, (size_t)capacity * sizeof(*grown));
+            grown = (CBMLexicalCallSite *)cbm_arena_alloc(state->arena,
+                                                          (size_t)capacity * sizeof(*grown));
         }
         if (!grown) {
             state->lexical_binding_tracking_failed = true;
             return;
         }
-        if (state->dart_call_site_count) {
-            memcpy(grown, state->dart_call_sites,
-                   (size_t)state->dart_call_site_count * sizeof(*grown));
+        if (state->lexical_call_site_count) {
+            memcpy(grown, state->lexical_call_sites,
+                   (size_t)state->lexical_call_site_count * sizeof(*grown));
         }
-        state->dart_call_sites = grown;
-        state->dart_call_site_capacity = capacity;
+        state->lexical_call_sites = grown;
+        state->lexical_call_site_capacity = capacity;
     }
-    state->dart_call_sites[state->dart_call_site_count++] =
-        (CBMDartCallSite){call_index, walk_active_lexical_scope_id(state), position, name};
+    state->lexical_call_sites[state->lexical_call_site_count++] =
+        (CBMLexicalCallSite){call_index, walk_active_lexical_scope_id(state), position, name};
 }
 
 /* Dart: the facts of the calls the walk just recorded for `node`
@@ -3103,7 +3104,7 @@ static void dart_call_facts(CBMExtractCtx *ctx, TSNode node, WalkState *state, i
         call->callee_not_bare = !bare;
         call->enclosing_class = enclosing;
         if (bare && call->callee_name) {
-            dart_note_call_site(state, i, position, call->callee_name);
+            note_lexical_call_site(state, i, position, call->callee_name);
         }
     }
 }
@@ -3533,6 +3534,12 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
                 tf_module ? (CBMInvocationDescriptor){0} : handle_calls(ctx, node, spec, &state);
             if (ctx->language == CBM_LANG_DART && ctx->result->calls.count > calls_before) {
                 dart_call_facts(ctx, node, &state, calls_before);
+            } else if (ctx->language == CBM_LANG_HASKELL) {
+                for (int i = calls_before; i < ctx->result->calls.count; i++) {
+                    CBMCall *call = &ctx->result->calls.items[i];
+                    if (call->callee_name && !strchr(call->callee_name, '.'))
+                        note_lexical_call_site(&state, i, call->site_start_byte, call->callee_name);
+                }
             }
             if (!tf_module) {
                 state.walk_depth = depth;
