@@ -522,6 +522,9 @@ typedef struct {
      * shorthand are no bare call either. Read by the site hook's Dart answers
      * (site_bind.c). */
     bool callee_not_bare : 1;
+    /* Only the corresponding file-local or import strategy may use this evidence. */
+    bool js_local_target : 1;
+    bool js_loader : 1;
     /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
      * class-like declaration around a call inside one of its members' bodies,
      * whatever node the call is later sourced to (a method, a local function

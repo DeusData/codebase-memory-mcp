@@ -2423,6 +2423,24 @@ TEST(parallel_tsx_lexical_calls_issue3213) {
         CBMLanguage lang;
         const char *source;
     } inputs[] = {
+        {"factory.ts", CBM_LANG_TYPESCRIPT,
+         "const createApp = () => { return function destroy() {} };\n"
+         "function makeClass() { class Gateway {} return Gateway; }\n"
+         "function unrelated() { function wrong() {} return () => 1; }\n"
+         "export function Run() { const destroy = createApp(); destroy();\n"
+         "  const Gateway = makeClass(); new Gateway();\n"
+         "  const wrong = unrelated(); wrong(); }\n"
+         "function finish(x: number, resolve: () => void) { resolve(); }\n"
+         "function ignore(resolve: () => void) { resolve(); }\n"
+         "export function Send() { const resolve = () => {}; finish(1, resolve);\n"
+         "  ignore(() => {}); }\n"},
+        {"loader.ts", CBM_LANG_TYPESCRIPT,
+         "export function Load() { const { Service } = loadPackageCached('service');\n"
+         "  new Service(); const { fake } = makeResult(); fake(); }\n"},
+        {"service.ts", CBM_LANG_TYPESCRIPT, "export class Service {} export function fake() {}\n"},
+        {"client.js", CBM_LANG_JAVASCRIPT,
+         "function Connect() { var Daemon = require('./Daemon.js'); new Daemon({}); }\n"},
+        {"Daemon.js", CBM_LANG_JAVASCRIPT, "function Daemon() {} module.exports = Daemon;\n"},
         {"hooks.ts", CBM_LANG_TYPESCRIPT,
          "import {useCallback} from 'react';\n"
          "export function useToggle(){const setMode=useCallback((x:string)=>x,[]);\n"
@@ -2456,6 +2474,14 @@ TEST(parallel_tsx_lexical_calls_issue3213) {
         const char *to;
         int expected;
     } edges[] = {
+        {"app.factory.Run", "app.factory.destroy", 1},
+        {"app.factory.Run", "app.factory.Gateway", 1},
+        {"app.factory.Run", "app.factory.wrong", 0},
+        {"app.factory.finish", "app.factory.resolve", 1},
+        {"app.factory.ignore", "app.factory.resolve", 0},
+        {"app.loader.Load", "app.service.Service", 1},
+        {"app.loader.Load", "app.service.fake", 0},
+        {"app.client.Connect", "app.Daemon.Daemon", 1},
         {"app.widget.Widget", "app.hooks.useToggle", 1},
         {"app.widget.Widget", "app.hooks.reset", 1},
         {"app.widget.Widget", "app.other.setMode", 0},

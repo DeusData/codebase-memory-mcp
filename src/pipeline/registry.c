@@ -2535,8 +2535,10 @@ bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const
     bool same_file = strcmp(res->strategy, "same_module") == 0;
     bool file_match = same_file || strcmp(res->strategy, "import_map") == 0 ||
                       strcmp(res->strategy, "import_map_suffix") == 0;
-    if (!index)
-        return file_match; /* Weak guesses are covered by the bare-call guard. */
+    if (!index) {
+        /* Keep the weak-name guard even when we know a local callback or import. */
+        return file_match && !(same_file ? call->js_local_target : call->js_loader);
+    }
     if (!file_match && !weak_short_name_strategy(res->strategy))
         return false;
 
