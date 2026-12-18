@@ -346,6 +346,13 @@ static void declared_parameters(CBMExtractCtx *ctx, TSNode list, const CBMLangSp
         const char *text = cbm_node_text(ctx->arena, type, ctx->source);
         if (!text)
             continue;
+        /* Zig auto-dereferences a single-item pointer on member access.
+         * Optional, slice and many-item pointers need separate evidence. */
+        if (ctx->language == CBM_LANG_ZIG && text[0] == '*') {
+            text++;
+            if (!strncmp(text, "const ", 6))
+                text += 6;
+        }
         if (text[0] == ':') {
             text++;
             while (isspace((unsigned char)*text))

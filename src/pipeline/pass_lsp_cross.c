@@ -2443,6 +2443,130 @@ static int pxc_build_py_namespace_records(CBMArena *arena, const CBMFileResult *
     return written;
 }
 
+static const char *pxc_rust_imported_type(const cbm_gbuf_t *graph, const CBMHashTable *imports,
+                                          const char *name) {
+    const char *qn = imports ? cbm_import_lookup(imports, name).target : NULL;
+    if (!qn || !*qn)
+        return NULL;
+    const cbm_gbuf_node_t *type = cbm_gbuf_find_named_by_qn(graph, qn);
+    if (!type || !type->file_path || cbm_language_for_filename(type->file_path) != CBM_LANG_RUST ||
+        (strcmp(type->label, "Struct") && strcmp(type->label, "Enum")) || strcmp(type->name, name))
+        return NULL;
+    return qn;
+}
+
+/* Qualify a nominal return in the declaring file. Preserve the reference,
+ * lifetime and arguments for the Rust parser. */
+static void pxc_rust_return(CBMArena *arena, const cbm_gbuf_t *graph, const CBMHashTable *imports,
+                            CBMLSPDef *def, const CBMDefTypeFacts *facts) {
+    const char *text = def->return_types;
+    if (!text || !*text)
+        return;
+    const char *letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789";
+    const char *head = text;
+    if (*head == '&') {
+        head++;
+        if (*head == '\'') {
+            head++;
+            head += strspn(head, letters);
+        }
+        head += strspn(head, " \t");
+        if (!strncmp(head, "mut ", 4))
+            head += 4;
+    }
+    size_t len = strspn(head, letters);
+    const char *tail = head + len;
+    if (!len || (*tail && (*tail != '<' || tail[strlen(tail) - 1] != '>')) ||
+        (facts && pxc_pipe_list_has(facts->type_params, head, len)))
+        return;
+    const char *qn = def->receiver_type;
+    const char *leaf = qn ? strrchr(qn, '.') : NULL;
+    if (!leaf || strlen(leaf + 1) != len || strncmp(leaf + 1, head, len)) {
+        if (*tail) {
+            size_t count = tail[1] == '\'' ? strspn(tail + 2, letters) : 0;
+            if (!count || strcmp(tail + 2 + count, ">"))
+                return;
+        }
+        char *name = cbm_arena_strndup(arena, head, len);
+        qn = name ? pxc_rust_imported_type(graph, imports, name) : NULL;
+    }
+    if (qn)
+        def->return_types =
+            cbm_arena_sprintf(arena, "%.*s%s%s", (int)(head - text), text, qn, tail);
+}
+
+/* An inherent impl can live outside the type's defining file. Keep the
+ * method's graph identity at its source, but register the receiver under
+ * the declared type imported by the impl file. */
+static void pxc_rust_owner(CBMArena *arena, const cbm_gbuf_t *graph, const char *module,
+                           const CBMHashTable *imports, CBMLSPDef *def) {
+    const char *owner = def->receiver_type;
+    if (!module || !owner || def->trait_qn || strcmp(def->label, "Method"))
+        return;
+    size_t len = strlen(module);
+    if (strncmp(owner, module, len) || owner[len] != '.' || strchr(owner + len + 1, '.'))
+        return;
+    const char *qn = pxc_rust_imported_type(graph, imports, owner + len + 1);
+    if (qn && strcmp(qn, owner))
+        def->receiver_type = cbm_arena_strdup(arena, qn);
+}
+
+/* Distinct cfg branches can each implement the same inherent method.
+ * Count declarations before publishing any imported receiver. A conflict
+ * keeps the original file identities and supplies no cross-file alias. */
+static void pxc_rust_unique_owners(const cbm_pipeline_ctx_t *ctx, CBMArena *arena, CBMLSPDef *defs,
+                                   int count) {
+    CBMArena scratch;
+    cbm_arena_init_lazy(&scratch, CBM_SZ_4K);
+    CBMHashTable *methods = cbm_ht_create(128);
+    CBMHashTable *unresolved = cbm_ht_create(32);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < count; i++) {
+            CBMLSPDef *d = &defs[i];
+            if (d->lang != CBM_LANG_RUST || d->trait_qn || !d->receiver_type || !d->short_name ||
+                !d->qualified_name || !d->label || strcmp(d->label, "Method"))
+                continue;
+            const char *end = strrchr(d->qualified_name, '.');
+            if (!end)
+                continue;
+            size_t len = (size_t)(end - d->qualified_name);
+            bool original = strlen(d->receiver_type) == len &&
+                            !strncmp(d->qualified_name, d->receiver_type, len);
+            if (pass && original)
+                continue;
+            /* A nested module may have no import row. Its impl still
+             * competes inside this crate, never across dependencies. */
+            const char *unknown = NULL;
+            if ((original && !cbm_gbuf_find_named_by_qn(ctx->gbuf, d->receiver_type)) ||
+                (!original && pass)) {
+                const cbm_gbuf_node_t *node =
+                    cbm_gbuf_find_named_by_qn(ctx->gbuf, d->qualified_name);
+                const char *leaf = strrchr(d->receiver_type, '.');
+                char dir[CBM_SZ_1K];
+                if (leaf && node && node->file_path &&
+                    cbm_pipeline_rust_crate_dir(ctx, node->file_path, dir, sizeof(dir)))
+                    unknown = cbm_arena_sprintf(&scratch, "%s/%s.%s", dir, leaf + 1, d->short_name);
+                if (original && unknown && unresolved)
+                    cbm_ht_set(unresolved, unknown, (void *)unknown);
+            }
+            const char *key =
+                original ? d->qualified_name
+                         : cbm_arena_sprintf(&scratch, "%s.%s", d->receiver_type, d->short_name);
+            if (!pass) {
+                if (methods && key)
+                    cbm_crossfile_declare(methods, key, d->qualified_name);
+            } else if (!methods || !key || !unresolved ||
+                       (unknown && cbm_ht_get(unresolved, unknown)) ||
+                       cbm_import_lookup(methods, key).target != d->qualified_name) {
+                d->receiver_type = cbm_arena_strndup(arena, d->qualified_name, len);
+            }
+        }
+    }
+    cbm_ht_free(unresolved);
+    cbm_ht_free(methods);
+    cbm_arena_destroy(&scratch);
+}
+
 /* Collect a project-wide CBMLSPDef[] from all cached results. Returns a
  * malloc'd array (caller frees) of length *out_count. String fields are
  * borrowed from cache[i]->arena and from def_modules[i] (also borrowed).
@@ -2511,6 +2635,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
     }
     int capacity = total;
     int idx = 0;
+    bool rust_aliases = false;
     /* The run's package table, once, before any def: a row that reads the
      * step's import map from import rows needs every file's package. */
     const cbm_pxc_packages_t *packages = NULL;
@@ -2581,7 +2706,8 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
                 : NULL;
         bool resolve_bases = ctx && ctx->registry && pxc_lang_resolves_base_qns(files[fi].language);
         bool scope_rows = scope_lang && pxc_scope_rows(files[fi].language, NULL);
-        if (resolve_bases || (scope_lang && !scope_rows)) {
+        bool rust_impl = ctx && ctx->gbuf && files[fi].language == CBM_LANG_RUST;
+        if (resolve_bases || (scope_lang && !scope_rows) || rust_impl) {
             /* Bases and field annotations resolve through annotation-only
              * imports too: `if TYPE_CHECKING:` exists for them (#1277). */
             cbm_pxc_build_import_map_ex(ctx->gbuf, project_name, files[fi].rel_path,
@@ -2599,10 +2725,22 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
             def_modules[fi]) {
             bs.py_ix = &py_ix;
         }
+        CBMHashTable *rust_imports =
+            rust_impl && bs.imp_count ? cbm_ht_create((uint32_t)bs.imp_count) : NULL;
+        for (int j = 0; rust_imports && j < bs.imp_count; j++)
+            cbm_import_bind(rust_imports, bs.imp_keys[j], bs.imp_vals[j]);
         for (int di = 0; di < fr->defs.count; di++) {
             const CBMDefinition *src = &fr->defs.items[di];
             if (pxc_build_lsp_def(arena, src, def_modules[fi], namespace_name, files[fi].language,
                                   &defs[idx], bs.reg ? &bs : NULL) == 0) {
+                if (rust_impl) {
+                    if (rust_imports) {
+                        const char *before = defs[idx].receiver_type;
+                        pxc_rust_owner(arena, ctx->gbuf, def_modules[fi], rust_imports, &defs[idx]);
+                        rust_aliases |= before != defs[idx].receiver_type;
+                    }
+                    pxc_rust_return(arena, ctx->gbuf, rust_imports, &defs[idx], src->type_facts);
+                }
                 /* A Kotlin type whose declaration the parser broke (a class
                  * recovered from an ERROR region, or one around it) lists
                  * no reliable member types: the walk meets it as unseen. */
@@ -2616,6 +2754,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
             files[fi].language == CBM_LANG_JAVASCRIPT) {
             pxc_mark_signatures(defs, file_start, idx);
         }
+        cbm_ht_free(rust_imports);
         /* The file's fields onto their owner types, as the engine row says. */
         pxc_fold_fields(arena, fr, defs, file_start, idx, files[fi].language, &bs, def_modules[fi]);
         cbm_py_base_index_free(py_ix.ix);
@@ -2676,6 +2815,8 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
     if (out_def_starts) {
         out_def_starts[file_count] = idx;
     }
+    if (rust_aliases)
+        pxc_rust_unique_owners(ctx, arena, defs, idx);
     *out_count = idx;
     return defs;
 }

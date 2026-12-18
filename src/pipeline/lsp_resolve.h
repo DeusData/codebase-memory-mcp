@@ -246,6 +246,9 @@ static inline int cbm_pipeline_qn_class_method_tail_eq(const char *qn, const cha
     return qt && tail && strcmp(qt, tail) == 0;
 }
 
+bool cbm_pipeline_jvm_declared_target(const cbm_gbuf_t *graph, const char *qn,
+                                      const cbm_gbuf_node_t **out);
+
 static inline const cbm_gbuf_node_t *cbm_pipeline_lsp_target_node_policy(
     const cbm_gbuf_t *gbuf, const char *project_name, const char *callee_qn, bool allow_tail_match,
     bool allow_unique_callable_fallback);
@@ -1283,6 +1286,9 @@ static inline const cbm_gbuf_node_t *cbm_pipeline_lsp_target_node_policy(
     if (!gbuf || !callee_qn) {
         return NULL;
     }
+    const cbm_gbuf_node_t *declared = NULL;
+    if (allow_tail_match && cbm_pipeline_jvm_declared_target(gbuf, callee_qn, &declared))
+        return declared;
     const cbm_gbuf_node_t *direct = cbm_gbuf_find_by_qn(gbuf, callee_qn);
     if (direct) {
         return direct;

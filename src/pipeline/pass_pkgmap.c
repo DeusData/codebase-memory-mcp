@@ -13,6 +13,8 @@
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/include_path.h"
+#include "pipeline/doc_links.h"
+#include "doclink.h"
 #include "pipeline/pass_lsp_cross.h"
 #include "discover/discover.h"
 #include "cbm.h"
@@ -3300,8 +3302,8 @@ static bool rust_path_split(const char *module_path, rust_path_t *out) {
 
 /* The directory of the nearest Cargo.toml above source_rel ("" = the
  * repository root). False when no manifest is indexed above the file. */
-static bool rust_crate_dir(const cbm_pipeline_ctx_t *ctx, const char *source_rel, char *out,
-                           size_t outsz) {
+bool cbm_pipeline_rust_crate_dir(const cbm_pipeline_ctx_t *ctx, const char *source_rel, char *out,
+                                 size_t outsz) {
     int n = snprintf(out, outsz, "%s", source_rel);
     if (n < 0 || (size_t)n >= outsz) {
         return false;
@@ -3452,6 +3454,125 @@ static bool rust_use_finish(rust_use_t *u, int from) {
     return true;
 }
 
+/* The namespace map outlives the import pass. Keep owned strings only,
+ * never graph pointers that could move before parallel resolution. */
+static void namespace_record_target(CBMHashTable *map, const char *key, const char *target) {
+    char *prior = cbm_ht_get(map, key);
+    if (prior) {
+        prior[0] = '\0';
+        return;
+    }
+    char *stored = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, key);
+    char *value = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, target);
+    if (stored && value) {
+        cbm_ht_set(map, stored, value);
+        if (cbm_ht_get(map, stored) == value)
+            return;
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, stored);
+    cbm_free(CBM_MEM_CLASS_OTHER, value);
+}
+
+/* Rust's file scope already records external module declarations as
+ * D, owner, flags, name, path. Share that extraction with the import pass.
+ * The slash in these keys cannot occur in a normalized namespace. */
+static void rust_path_record(CBMHashTable *map, const char *root, const char *module,
+                             const char *file, const char *line, size_t size) {
+    char row[PKGMAP_PATH_BUF];
+    if (size < 8 || size >= sizeof(row) || memcmp(line, "D\t0\t", 4))
+        return;
+    if (snprintf(row, sizeof(row), "%.*s", (int)size, line) != (int)size)
+        return;
+    char *flags = row + 4;
+    char *name = strchr(flags, '\t');
+    if (!name || name == flags)
+        return;
+    *name++ = '\0';
+    char *path = strchr(name, '\t');
+    if (!path || path == name)
+        return;
+    *path++ = '\0';
+    bool conditional = strchr(flags + 1, 'c') != NULL;
+    char key[PKGMAP_PATH_BUF];
+    int n = snprintf(key, sizeof(key), "rs/%s/%s%s%s", root, module, *module ? "/" : "", name);
+    if (n <= 0 || (size_t)n >= sizeof(key))
+        return;
+    const char *slash = strrchr(file, '/');
+    char dest[PKGMAP_PATH_BUF];
+    n = snprintf(dest, sizeof(dest), "%.*s%s", slash ? (int)(slash - file + 1) : 0, file, path);
+    if (conditional || n <= 0 || (size_t)n >= sizeof(dest) || !ends_with(path, ".rs") ||
+        strpbrk(path, "/\\:\t") || strstr(path, ".."))
+        dest[0] = '\0';
+    namespace_record_target(map, key, !conditional && !strcmp(path, "-") ? "-" : dest);
+}
+
+static void rust_path_file(const cbm_pipeline_ctx_t *ctx, CBMHashTable *map, const char *file,
+                           const char *scope) {
+    if (!scope || !file || !ends_with(file, ".rs") ||
+        strncmp(scope, CBM_DOCLINK_RS_SCOPE_TAG "\n", sizeof(CBM_DOCLINK_RS_SCOPE_TAG)) ||
+        !strstr(scope, "\nD\t0\t") || strstr(scope, "\nB\n"))
+        return;
+    char dir[PKGMAP_PATH_BUF], root[PKGMAP_PATH_BUF], module[PKGMAP_PATH_BUF];
+    bool is_root;
+    if (!cbm_pipeline_rust_crate_dir(ctx, file, dir, sizeof(dir)) ||
+        !rust_module_root(file, dir, root, sizeof(root), &is_root) ||
+        !rust_file_module(file, root, module, sizeof(module)))
+        return;
+    const char *p = scope;
+    while ((p = strstr(p, "\nD\t0\t")) != NULL) {
+        p++;
+        const char *end = strchr(p, '\n');
+        if (!end)
+            break;
+        rust_path_record(map, root, module, file, p, (size_t)(end - p));
+        p = end;
+    }
+}
+
+void cbm_pipeline_rust_paths(const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int count,
+                             CBMFileResult **cache, CBMHashTable *map) {
+    if (!map)
+        return;
+    for (int i = 0; i < count; i++) {
+        if (files[i].language != CBM_LANG_RUST)
+            continue;
+        bool loaded = false;
+        CBMFileResult *fr = cbm_pipeline_result_acquire(ctx, cache, i, NULL, &loaded);
+        if (fr)
+            rust_path_file(ctx, map, files[i].rel_path, fr->doc_scope);
+        cbm_pipeline_result_release(fr, loaded);
+    }
+    for (int i = 0; i < ctx->doc_link_base_count; i++)
+        rust_path_file(ctx, map, ctx->doc_link_base[i].rel_path, ctx->doc_link_base[i].scope);
+}
+
+/* An explicit module file wins over conventional layout. A missing or
+ * conflicting file blocks the ordinary subtree and suffix fallbacks. */
+static bool rust_path_target(const cbm_pipeline_ctx_t *ctx, const rust_use_t *u, CBMHashTable *map,
+                             const cbm_gbuf_node_t **out) {
+    if (!map || !u->has_leaf || !u->ncands || !u->cands[0].mod_len)
+        return false;
+    const rust_cand_t *leaf = &u->cands[0];
+    char key[PKGMAP_PATH_BUF];
+    int n = snprintf(key, sizeof(key), "rs/%s/%.*s", u->root, (int)leaf->mod_len, u->path);
+    if (n <= 0 || (size_t)n >= sizeof(key))
+        return false;
+    const char *path = cbm_ht_get(map, key);
+    if (!path || !strcmp(path, "-"))
+        return false;
+    *out = NULL;
+    if (*path) {
+        char *qn = cbm_pipeline_fqn_compute(ctx->project_name, path, leaf->name);
+        const cbm_gbuf_node_t *node = qn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, qn) : NULL;
+        free(qn);
+        if (node && node->file_path && !strcmp(node->file_path, path) &&
+            import_targetable_label(node->label) && strcmp(node->label, "Method") &&
+            !cbm_node_props_generated(node->properties_json))
+            *out = node;
+    }
+    return true;
+}
+
 /* Classify one Rust import of source_rel and, for SCOPED, fill *u. */
 static rust_use_kind_t rust_use_scope(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
                                       const char *module_path, rust_use_t *u) {
@@ -3459,7 +3580,7 @@ static rust_use_kind_t rust_use_scope(const cbm_pipeline_ctx_t *ctx, const char 
     char own[PKGMAP_PATH_BUF] = "";
     bool is_root = false;
     if (!source_rel || !rust_path_split(module_path, &u->p) ||
-        !rust_crate_dir(ctx, source_rel, crate_dir, sizeof(crate_dir)) ||
+        !cbm_pipeline_rust_crate_dir(ctx, source_rel, crate_dir, sizeof(crate_dir)) ||
         !rust_module_root(source_rel, crate_dir, u->root, sizeof(u->root), &is_root) ||
         (!is_root && !rust_file_module(source_rel, u->root, own, sizeof(own)))) {
         return RUST_USE_UNSCOPED;
@@ -4177,6 +4298,13 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
         return NULL;
     }
 
+    if (language == CBM_LANG_RUST && namespace_map) {
+        rust_use_t use;
+        const cbm_gbuf_node_t *target = NULL;
+        if (rust_use_scope(ctx, source_rel, imp->module_path, &use) == RUST_USE_SCOPED &&
+            rust_path_target(ctx, &use, namespace_map, &target))
+            return target;
+    }
     if (language == CBM_LANG_PYTHON) {
         const cbm_gbuf_node_t *sibling = python_package_sibling(ctx, source_rel, imp);
         if (sibling)
@@ -4940,7 +5068,9 @@ static CBMHashTable *namespace_map_build(const cbm_pipeline_ctx_t *ctx, const ch
         bool ok = false;
         if (!rels[i])
             goto item_done;
-        file_qn = cbm_pipeline_fqn_compute(project_name, rels[i], "__file__");
+        char *path = cbm_pipeline_fqn_compute(project_name, rels[i], "__file__");
+        file_qn = path ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, path) : NULL;
+        free(path);
         if (!file_qn) {
             goto item_done;
         }
@@ -4961,8 +5091,7 @@ static CBMHashTable *namespace_map_build(const cbm_pipeline_ctx_t *ctx, const ch
         }
         /* Store ALL files declaring a namespace as a '\n'-delimited list so the
          * resolver can pick a non-importer sibling (see resolve loop). The hash
-         * table does not copy keys. The map owns memory-core keys and libc
-         * values from fqn_compute or the combined allocation below. */
+         * table does not copy keys. The map owns both its keys and values. */
         if (!cbm_ht_has(map, key)) {
             cbm_ht_set(map, key, file_qn); /* map owns key + file_qn */
             /* set returns NULL for both insertion and allocation failure.
@@ -4988,15 +5117,15 @@ static CBMHashTable *namespace_map_build(const cbm_pipeline_ctx_t *ctx, const ch
                     goto item_done;
                 }
                 size_t need = cur_len + 1 + file_len + 1;
-                combined = malloc(need);
+                combined = cbm_calloc(CBM_MEM_CLASS_OTHER, need);
                 if (combined) {
                     snprintf(combined, need, "%s\n%s", cur, file_qn);
                     (void)cbm_ht_set(map, stored_key, combined);
                     if (cbm_ht_get(map, stored_key) != combined) {
-                        free(combined);
+                        cbm_free(CBM_MEM_CLASS_OTHER, combined);
                         combined = NULL;
                     } else {
-                        free((void *)cur); /* replaced value string */
+                        cbm_free(CBM_MEM_CLASS_OTHER, (void *)cur); /* replaced value */
                     }
                 }
             }
@@ -5004,7 +5133,7 @@ static CBMHashTable *namespace_map_build(const cbm_pipeline_ctx_t *ctx, const ch
         }
     item_done:
         cbm_free(CBM_MEM_CLASS_OTHER, key);
-        free(file_qn);
+        cbm_free(CBM_MEM_CLASS_OTHER, file_qn);
         if (!ok) {
             cbm_pipeline_namespace_map_free(map);
             return NULL;
@@ -5046,7 +5175,7 @@ CBMHashTable *cbm_pipeline_namespace_map_build(const char *project_name,
 static void ns_map_free_entry(const char *key, void *value, void *ud) {
     (void)ud;
     cbm_free(CBM_MEM_CLASS_OTHER, (void *)key);
-    free(value);
+    cbm_free(CBM_MEM_CLASS_OTHER, value);
 }
 
 void cbm_pipeline_namespace_map_free(CBMHashTable *map) {
@@ -5067,6 +5196,7 @@ typedef struct {
 typedef struct {
     CBMHashTable *files; /* rel path -> jvm_file_entry_t (build-time only) */
     cbm_jvm_index_t *index;
+    CBMHashTable *members;
 } jvm_index_build_t;
 
 /* The language whose module QN a file's top-level symbols hang off.
@@ -5137,12 +5267,17 @@ static void jvm_index_visit_node(const cbm_gbuf_node_t *node, void *ud) {
     }
     size_t mod_len = strlen(fe->module_qn);
     const char *qn = node->qualified_name;
-    if (strncmp(qn, fe->module_qn, mod_len) != 0 || qn[mod_len] != '.' || !qn[mod_len + 1] ||
-        strchr(qn + mod_len + 1, '.')) {
+    if (strncmp(qn, fe->module_qn, mod_len) != 0 || qn[mod_len] != '.' || !qn[mod_len + 1])
         return;
-    }
     const char *tail = qn + mod_len + 1;
     char key[PKGMAP_PATH_BUF];
+    if (b->members && (!strcmp(node->label, "Method") || !strcmp(node->label, "Function"))) {
+        int n = snprintf(key, sizeof(key), "jvm/%s.%s", fe->namespace_name, tail);
+        if (n > 0 && (size_t)n < sizeof(key))
+            namespace_record_target(b->members, key, qn);
+    }
+    if (strchr(tail, '.'))
+        return;
     if (snprintf(key, sizeof(key), "%s.%s", fe->namespace_name, tail) >= (int)sizeof(key)) {
         return;
     }
@@ -5204,8 +5339,8 @@ static void jvm_index_free(cbm_jvm_index_t *index) {
  * JVM class, or make a valid class in a mixed JVM package ambiguous. */
 static cbm_jvm_index_t *jvm_index_build(const cbm_pipeline_ctx_t *ctx,
                                         const char *const *namespaces, const char *const *rels,
-                                        int count) {
-    jvm_index_build_t b = {0};
+                                        int count, CBMHashTable *members) {
+    jvm_index_build_t b = {.members = members};
     b.index = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*b.index));
     if (!b.index) {
         return NULL;
@@ -5260,6 +5395,22 @@ static cbm_jvm_index_t *jvm_index_build(const cbm_pipeline_ctx_t *ctx,
 
 /* ── Import maps ─────────────────────────────────────────────────── */
 
+/* Use a package-qualified member before any JVM tail fallback. A duplicate
+ * member has an explicit empty entry, never a registration-order winner. */
+bool cbm_pipeline_jvm_declared_target(const cbm_gbuf_t *graph, const char *qn,
+                                      const cbm_gbuf_node_t **out) {
+    const CBMHashTable *map = cbm_pipeline_get_nsmap();
+    if (!map)
+        return false;
+    char key[PKGMAP_PATH_BUF];
+    int n = snprintf(key, sizeof(key), "jvm/%s", qn);
+    const char *target = n > 0 && (size_t)n < sizeof(key) ? cbm_ht_get(map, key) : NULL;
+    if (!target)
+        return false;
+    *out = *target ? cbm_gbuf_find_by_qn(graph, target) : NULL;
+    return true;
+}
+
 void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                     int file_count, const char *const *namespaces,
                                     CBMHashTable **namespace_map, cbm_jvm_index_t **jvm_index) {
@@ -5294,7 +5445,7 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
     *namespace_map = namespace_map_build(ctx, ctx->project_name, all_ns, all_rels, (int)total);
     /* One declaration index, shared across importers and worker modes. */
     if (jvm_importer) {
-        *jvm_index = jvm_index_build(ctx, all_ns, all_rels, (int)total);
+        *jvm_index = jvm_index_build(ctx, all_ns, all_rels, (int)total, *namespace_map);
     }
     cbm_free(CBM_MEM_CLASS_OTHER, all_ns);
     cbm_free(CBM_MEM_CLASS_OTHER, all_rels);

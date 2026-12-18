@@ -618,7 +618,11 @@ bool cbm_registry_receiver_target(const cbm_gbuf_t *graph, CBMLanguage lang, con
     if (fact) {
         if (sep)
             owner = receiver_member(graph, imp.target, sep + 1);
-        if (!receiver_visible(lang, owner) || !cbm_label_is_type_like(owner->label) ||
+        /* A Zig source file is itself a struct. Its methods are public
+         * top-level functions on the imported module. */
+        bool file_type = lang == CBM_LANG_ZIG && !sep && !strcmp(root->label, "Module");
+        if (!receiver_visible(lang, owner) ||
+            (!file_type && !cbm_label_is_type_like(owner->label)) ||
             strcmp(owner->file_path, root->file_path))
             return true;
     }
@@ -3700,6 +3704,36 @@ static cbm_resolution_t scala_local_first(const cbm_registry_t *r, const qn_arra
     return (cbm_resolution_t){local, "suffix_match", conf, arr->count};
 }
 
+/* An imported type is not evidence that an untyped value is an instance
+ * of it. If another method owner could explain the receiver just as well,
+ * decline the proximity pick. Spelling can only veto, never select a type.
+ * This is the already bounded simple-name bucket, after exact resolution. */
+static bool rust_owner_competes(const cbm_registry_t *r, const qn_array_t *arr, const char *callee,
+                                const char *chosen) {
+    if (!chosen || *callee < 'a' || *callee > 'z')
+        return false;
+    const char *dot = strchr(callee, '.');
+    if (!dot || strchr(dot + 1, '.') || strstr(callee, "::"))
+        return false;
+    size_t len = (size_t)(dot - callee);
+    for (int i = 0; i < arr->count; i++) {
+        const char *qn = arr->items[i];
+        if (arr->lang[i] != CBM_LANG_RUST || !strcmp(qn, chosen))
+            continue;
+        const char *end = strrchr(qn, '.');
+        if (!end || (size_t)(end - qn) <= len)
+            continue;
+        const char *owner = end - len;
+        if (owner[-1] != '.' || *owner != *callee - 'a' + 'A' ||
+            memcmp(owner + 1, callee + 1, len - 1))
+            continue;
+        const char *label = cbm_registry_label_of(r, qn);
+        if (label && !strcmp(label, "Method"))
+            return true;
+    }
+    return false;
+}
+
 /* Strategies 3.5, 3 and 4 over one same-name candidate set. `lang` reaches
  * receiver_chain_admits and value_receiver_blind only (see there): it is the
  * calling file's language on the CALLS path and CBM_LANG_COUNT on every other
@@ -3754,6 +3788,8 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
     if (import_vals && import_count > 0) {
         cbm_resolution_t res =
             resolve_multi_with_imports(r, arr, module_qn, import_vals, import_count, caller_test);
+        if (lang == CBM_LANG_RUST && rust_owner_competes(r, arr, callee_name, res.qualified_name))
+            return empty_result();
         /* An answer the file's imports do not reach came from the fallback
          * that ranks every candidate: a name-only guess like the exits here,
          * so on the CALLS path it passes the same receiver gates. */
@@ -3770,7 +3806,8 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
         best_by_import_distance(r, (const char **)arr->items, qn_test_flags(arr),
                                 qn_lang_flags(arr), arr->count, module_qn, caller_test);
     if (best) {
-        if (!receiver_chain_admits(callee_name, best, lang) ||
+        if ((lang == CBM_LANG_RUST && rust_owner_competes(r, arr, callee_name, best)) ||
+            !receiver_chain_admits(callee_name, best, lang) ||
             (gate != GATE_OFF &&
              value_receiver_blind(r, callee_name, best, module_qn, NULL, 0, lang))) {
             return empty_result();
@@ -5892,6 +5929,30 @@ cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *r
     return res;
 }
 
+/* Applied only after the dedicated engine and explicit bindings. A bare
+ * Python call cannot see another class's methods by name. PHP requires
+ * variable syntax to invoke a variable. A Java call result has no lexical
+ * owner, and a Zig value needs an import or receiver proof across files. */
+static bool weak_call_incompatible(const cbm_registry_t *r, CBMLanguage lang, const char *callee,
+                                   const char *module, const cbm_resolution_t *res,
+                                   const char *label) {
+    if (!callee || !label || !res->strategy ||
+        (strcmp(res->strategy, "suffix_match") && strcmp(res->strategy, "unique_name")))
+        return false;
+    const char *dot = strrchr(callee, '.');
+    if (lang == CBM_LANG_JAVA)
+        return dot && dot > callee && dot[-1] == ')';
+    bool bare = !dot && !strchr(callee, ':') && !strchr(callee, '$') && !strstr(callee, "->");
+    if (lang == CBM_LANG_PHP)
+        return bare && !strcmp(label, "Variable");
+    if (!(lang == CBM_LANG_PYTHON && bare && !strcmp(label, "Method")) &&
+        !(lang == CBM_LANG_ZIG && dot &&
+          registry_entry_language(r, res->qualified_name) == CBM_LANG_ZIG))
+        return false;
+    size_t len = module ? strlen(module) : 0;
+    return !len || strncmp(module, res->qualified_name, len) || res->qualified_name[len] != '.';
+}
+
 static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *callee_name,
                                           const char *module_qn, const char **import_map_keys,
                                           const char **import_map_vals, int import_map_count,
@@ -5913,6 +5974,8 @@ static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *c
     const char *chosen_label = res.qualified_name && res.qualified_name[0]
                                    ? cbm_registry_label_of(r, res.qualified_name)
                                    : NULL;
+    if (weak_call_incompatible(r, lang, callee_name, module_qn, &res, chosen_label))
+        return empty_result();
     if ((lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && callee_name &&
         strchr(callee_name, '.') && chosen_label && strcmp(chosen_label, "Function") == 0) {
         res = empty_result();

@@ -4928,16 +4928,274 @@ TEST(crossfile_deploy) {
     PASS();
 }
 
+TEST(crossfile_bare_call) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "render", "proj.api.View.render", "Method", CBM_LANG_PYTHON, false);
+    cbm_registry_add_lang(r, "encode", "proj.config.encode", "Variable", CBM_LANG_PHP, false);
+    for (int i = 0; i < 2; i++) {
+        cbm_resolution_t method = cbm_registry_resolve_call_lang(r, "render", "proj.client", NULL,
+                                                                 NULL, 0, CBM_LANG_PYTHON);
+        cbm_resolution_t variable =
+            cbm_registry_resolve_call_lang(r, "encode", "proj.client", NULL, NULL, 0, CBM_LANG_PHP);
+        ASSERT_TRUE(gate_empty(&method));
+        ASSERT_TRUE(gate_empty(&variable));
+        const char *names[] = {"View"};
+        const char *values[] = {"proj.api.View"};
+        cbm_resolution_t explicit_call = cbm_registry_resolve_call_lang(
+            r, "View.render", "proj.client", names, values, 1, CBM_LANG_PYTHON);
+        ASSERT_TRUE(gate_bound(&explicit_call, "proj.api.View.render"));
+        if (!i) {
+            cbm_registry_add_lang(r, "render", "proj.other.Widget.render", "Method",
+                                  CBM_LANG_PYTHON, false);
+            cbm_registry_add_lang(r, "encode", "proj.other.encode", "Variable", CBM_LANG_PHP,
+                                  false);
+        }
+    }
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(crossfile_weak_owner) {
+    cbm_registry_t *r = cbm_registry_new();
+    const char *keys[] = {"Store"};
+    const char *vals[] = {"proj.store.Store"};
+    cbm_registry_add_lang(r, "fetch", "proj.types.Item.fetch", "Method", CBM_LANG_RUST, false);
+    cbm_registry_add_lang(r, "fetch", "proj.store.Store.fetch", "Method", CBM_LANG_RUST, false);
+    cbm_resolution_t res = cbm_registry_resolve_call_lang(r, "item.fetch", "proj.client", keys,
+                                                          vals, 1, CBM_LANG_RUST);
+    ASSERT_TRUE(gate_empty(&res));
+    res = cbm_registry_resolve_call_lang(r, "Store::fetch", "proj.client", keys, vals, 1,
+                                         CBM_LANG_RUST);
+    ASSERT_TRUE(gate_bound(&res, "proj.store.Store.fetch"));
+    cbm_registry_add_lang(r, "fetch", "proj.other.Store.fetch", "Method", CBM_LANG_RUST, false);
+    res = cbm_registry_resolve_call_lang(r, "store.fetch", "proj.client", keys, vals, 1,
+                                         CBM_LANG_RUST);
+    ASSERT_TRUE(gate_empty(&res));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(crossfile_impl_owner) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    char src[320];
+    snprintf(src, sizeof(src), "%s/src", dir);
+    ASSERT_EQ(cbm_mkdir(src), 0);
+    tmb_write(dir, "Cargo.toml", "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n");
+    tmb_write(dir, "src/lib.rs",
+              "mod types;\nmod extra;\nmod client;\nmod decoy;\nmod factory;\n"
+              "#[cfg(unix)] mod unix;\n#[cfg(not(unix))] mod other;\n");
+    const char *conditional =
+        "use crate::types::Service;\nimpl Service { pub fn clash(&self) {} }\n";
+    tmb_write(dir, "src/unix.rs", conditional);
+    tmb_write(dir, "src/other.rs",
+              "pub mod api {\nuse crate::types::Service;\n"
+              "impl Service { pub fn clash(&self) {} }\n}\n");
+    tmb_write(dir, "src/types.rs",
+              "pub struct Service;\npub struct Ticket<'a>(pub &'a str);\n"
+              "impl<'a> Ticket<'a> { pub fn consume(&self) {} }\n");
+    tmb_write(dir, "src/factory.rs",
+              "use crate::types::Ticket;\npub struct Factory;\n"
+              "pub struct Pool<T>(pub T);\nimpl Pool<u8> {\n"
+              "pub fn shared() -> &'static Pool<u8> { &Pool(0) }\n"
+              "pub fn inspect(&self) {} }\n"
+              "impl Factory { pub fn issue(&self) -> Ticket<'_> { Ticket(\"ok\") } }\n");
+    tmb_write(dir, "src/extra.rs",
+              "use crate::types::Service;\nimpl Service { pub fn create() -> Self { Service }\n"
+              "pub fn fetch(&self) {} }\n");
+    tmb_write(
+        dir, "src/decoy.rs",
+        "pub struct Other;\nimpl Other { pub fn consume(&self) {} pub fn inspect(&self) {} }\n"
+        "pub struct Service;\nimpl Service { pub fn create() -> Self { Service }\n"
+        "pub fn fetch(&self) {} }\n");
+    tmb_write(dir, "src/client.rs",
+              "use crate::factory::{Factory, Pool};\nuse crate::types::Service;\n"
+              "pub fn visit() { let x = Pool::shared(); x.inspect(); }\n"
+              "pub fn issue(factory: &Factory) { let t = factory.issue(); t.consume(); }\n"
+              "pub fn conditional(service: &Service) { service.clash(); }\n"
+              "pub fn run(item: &Service) {\n"
+              "    let _ = Service::create();\n    item.fetch();\n}\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type='CALLS' AND s.file_path='src/client.rs' "
+            "AND t.file_path=?1 AND t.name=?2";
+        const char *typed =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type='CALLS' AND s.file_path='src/client.rs' "
+            "AND t.file_path=?1 AND t.name=?2 AND json_extract(e.properties,'$.strategy') "
+            "LIKE 'lsp_%'";
+        int pool = tmb_int(db, typed, "src/factory.rs", "inspect");
+        int ticket = tmb_int(db, typed, "src/types.rs", "consume");
+        int ctor = tmb_int(db, sql, "src/extra.rs", "create");
+        int call = tmb_int(db, sql, "src/extra.rs", "fetch");
+        int bad =
+            tmb_int(db, sql, "src/decoy.rs", "create") + tmb_int(db, sql, "src/decoy.rs", "fetch");
+        bad += tmb_int(db, sql, "src/decoy.rs", "consume");
+        bad += tmb_int(db, sql, "src/decoy.rs", "inspect");
+        bad += tmb_int(db, sql, "src/unix.rs", "clash");
+        bad += tmb_int(db, sql, "src/other.rs", "clash");
+        if (rc || (parallel && workers <= 1) || ctor != 1 || call != 1 || ticket != 1 ||
+            pool != 1 || bad) {
+            printf("\n returned ticket %d pool %d", ticket, pool);
+            printf("\n impl workers %d ctor %d call %d decoy %d\n", workers, ctor, call, bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_rust_path) {
+    char dir[256], db[320], src[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    snprintf(src, sizeof(src), "%s/src", dir);
+    ASSERT_EQ(cbm_mkdir(src), 0);
+    tmb_write(dir, "Cargo.toml", "[package]\nname = \"sample\"\nversion = \"0.1.0\"\n");
+    tmb_write(dir, "src/lib.rs", "mod parent;\nmod client;\nmod other;\n");
+    tmb_write(dir, "src/parent.rs",
+              "#[path = \"alternate.rs\"]\npub mod tools;\n"
+              "#[path = \"missing.rs\"]\npub mod absent;\n"
+              "#[cfg(unix)]\n#[path = \"alternate.rs\"]\npub mod conflict;\n"
+              "#[cfg(not(unix))]\npub mod conflict;\n");
+    tmb_write(dir, "src/alternate.rs",
+              "pub struct Task;\npub struct Ambiguous;\nimpl Task { pub fn begin(&self) {} }\n");
+    tmb_write(dir, "src/other.rs",
+              "pub struct Task;\nimpl Task { pub fn begin(&self) {} }\npub struct Absent;\n");
+    tmb_write(dir, "src/client.rs",
+              "use crate::parent::tools::Task;\nuse crate::parent::absent::Absent;\nuse "
+              "crate::parent::conflict::Ambiguous;\n"
+              "fn make() -> Task { Task }\npub fn run() { let x = make(); x.begin(); }\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE s.file_path='src/client.rs' AND t.file_path=?1 "
+            "AND t.name=?2 AND (e.type='IMPORTS' OR (e.type='CALLS' AND "
+            "(t.file_path='src/other.rs' OR json_extract(e.properties,'$.strategy') "
+            "LIKE 'lsp_%')))";
+        int imp = tmb_int(db, sql, "src/alternate.rs", "Task");
+        int method = tmb_int(db, sql, "src/alternate.rs", "begin");
+        int bad = tmb_int(db, sql, "src/other.rs", "Task") +
+                  tmb_int(db, sql, "src/other.rs", "begin") +
+                  tmb_int(db, sql, "src/other.rs", "Absent") +
+                  tmb_int(db, sql, "src/alternate.rs", "Ambiguous");
+        if (rc || (parallel && workers <= 1) || imp != 1 || method != 1 || bad) {
+            printf("\n path workers %d import %d method %d decoy %d\n", workers, imp, method, bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_kotlin_owner) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "helper.ts", "export function localHelper() { return 7; }\n");
+    tmb_write(dir, "Flow.kt", "package diagrams\ninternal class Flow { fun parse() = 1 }\n");
+    tmb_write(dir, "Other.kt", "package diagrams\nprivate class Flow\n");
+    tmb_write(dir, "History.kt", "package diagrams\nclass History { fun parse() = 2 }\n");
+    tmb_write(dir, "Client.kt",
+              "package diagrams\nprivate fun localHelper() = 0\nfun run() = Flow().parse() + "
+              "localHelper()\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE s.file_path='Client.kt' AND e.type='CALLS' AND "
+            "t.file_path=?1 AND t.name=?2 AND json_extract(e.properties,'$.strategy') LIKE 'lsp_%'";
+        int good = tmb_int(db, sql, "Flow.kt", "parse");
+        int bad =
+            tmb_calls(db, "run", "History.parse") + tmb_int(db, sql, "helper.ts", "localHelper");
+        int local = tmb_int(db, sql, "Client.kt", "localHelper");
+        if (local != 1)
+            ok = false;
+        if (rc || (parallel && workers <= 1) || good != 1 || bad) {
+            printf("\n kotlin workers %d flow %d wrong %d\n", workers, good, bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_java_owner) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "Form.java",
+              "package play.data;\npublic class Form<T> {\n"
+              " public int errors(String key) { return 1; }\n"
+              " public int errors() { return 2; }\n"
+              " public class Field { public int errors() { return 3; } }\n}\n");
+    char sub[320];
+    snprintf(sub, sizeof(sub), "%s/other", dir);
+    ASSERT_EQ(cbm_mkdir(sub), 0);
+    tmb_write(dir, "other/Form.java",
+              "package other;\npublic class Form { public int errors() { return 0; } }\n");
+    tmb_write(dir, "Client.java",
+              "package play.data;\nclass Client {\n"
+              " void inspect(Form<?> form) { assertThat(form.errors(\"k\")).isEmpty(); }\n"
+              " void local() { Form<String> form = bind(); assertThat(form.errors()).isEmpty(); }\n"
+              "}\n");
+    tmb_write(dir, "Unrelated.java",
+              "package other;\nclass Unrelated { boolean isEmpty() { return true; } }\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE s.file_path='Client.java' AND e.type='CALLS' AND "
+            "t.file_path=?1 AND t.qualified_name LIKE ?2";
+        int good = tmb_int(db, sql, "Form.java", "%.Form.errors");
+        int bad = tmb_int(db, sql, "Form.java", "%.Field.errors") +
+                  tmb_int(db, sql, "Unrelated.java", "%.isEmpty") +
+                  tmb_int(db, sql, "other/Form.java", "%.errors");
+        if (rc || (parallel && workers <= 1) || good != 2 || bad) {
+            printf("\n java workers %d form %d wrong %d\n", workers, good, bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_zig) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
     tmb_write(dir, "tools.zig", "pub fn good() void {}\nfn hidden() void {}\n");
     tmb_write(dir, "other.zig", "pub fn good() void {}\npub fn bad() void {}\n");
-    tmb_write(dir, "use.zig",
-              "const kit = @import(\"tools.zig\");\npub fn use_tools() void { kit.good(); "
-              "kit.bad(); kit.hidden(); _ = kit.good; _ = kit.bad; _ = kit.hidden; }\n"
-              "const absent = @import(\"missing.zig\");\n"
-              "pub fn missing() void { absent.bad(); _ = absent.bad; }\n");
+    tmb_write(
+        dir, "use.zig",
+        "const kit = @import(\"tools.zig\");\npub fn use_tools() void { kit.good(); "
+        "kit.bad(); kit.hidden(); _ = kit.good; _ = kit.bad; _ = kit.hidden; }\n"
+        "const absent = @import(\"missing.zig\");\n"
+        "pub fn missing() void { absent.bad(); _ = absent.bad; }\n"
+        "pub fn unknown() void { const builder = getBuilder(); builder.good(); builder.bad(); }\n");
     bool ok = true;
     for (int parallel = 0; parallel < 2; parallel++) {
         snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
@@ -5186,13 +5444,16 @@ TEST(crossfile_receiver) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
     tmb_write(dir, "tools.zig",
-              "pub const Client = struct { pub fn send(self: Client) void { _ = self; } };\n");
+              "pub const Client = struct { pub fn send(self: Client) void { _ = self; } };\n"
+              "pub fn ping(server: *@This()) void { _ = server; }\n");
     tmb_write(dir, "other.zig",
               "pub const Decoy = struct { pub fn send(self: Decoy) void { _ = self; } pub fn "
               "absent(self: Decoy) void { _ = self; } };\n");
     tmb_write(dir, "use.zig",
               "const kit = @import(\"tools.zig\");\npub fn use_tools(client: kit.Client) void { "
-              "client.send(); client.absent(); }\n");
+              "client.send(); client.absent(); }\n"
+              "pub fn indirect(client: *const kit.Client) void { client.send(); }\n"
+              "pub fn direct(server: *kit) void { server.ping(); }\n");
     bool ok = true;
     for (int parallel = 0; parallel < 2; parallel++) {
         snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
@@ -5204,6 +5465,12 @@ TEST(crossfile_receiver) {
             "t.id=e.target_id WHERE s.file_path='use.zig' AND e.type=?1 AND t.file_path=?2";
         int imp = tmb_int(db, edges, "IMPORTS", "tools.zig");
         int calls = tmb_int(db, edges, "CALLS", "tools.zig");
+        int typed =
+            tmb_int(db,
+                    "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+                    "t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 AND t.file_path=?2 "
+                    "AND json_extract(e.properties,'$.strategy')='receiver_scope'",
+                    "use.zig", "tools.zig");
         int refs =
             tmb_int(db,
                     "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
@@ -5212,7 +5479,8 @@ TEST(crossfile_receiver) {
                     "use_tools", "tools.zig");
         int wrong =
             tmb_int(db, edges, "CALLS", "other.zig") + tmb_int(db, edges, "USAGE", "other.zig");
-        if (rc || (parallel && workers <= 1) || imp != 1 || calls != 1 || refs != 1 || wrong) {
+        if (rc || (parallel && workers <= 1) || imp != 1 || calls != 3 || typed != 3 || refs != 1 ||
+            wrong) {
             printf("\n receiver workers %d imports %d calls %d owner %d wrong %d\n", workers, imp,
                    calls, refs, wrong);
             ok = false;
@@ -5768,6 +6036,12 @@ SUITE(registry) {
     RUN_TEST(crossfile_nested_package_base);
     RUN_TEST(crossfile_matrix);
     RUN_TEST(crossfile_deploy);
+    RUN_TEST(crossfile_bare_call);
+    RUN_TEST(crossfile_weak_owner);
+    RUN_TEST(crossfile_impl_owner);
+    RUN_TEST(crossfile_rust_path);
+    RUN_TEST(crossfile_kotlin_owner);
+    RUN_TEST(crossfile_java_owner);
     RUN_TEST(crossfile_zig);
     RUN_TEST(crossfile_receiver);
     RUN_TEST(crossfile_import_conflict);

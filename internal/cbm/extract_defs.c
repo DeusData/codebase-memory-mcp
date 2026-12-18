@@ -9404,6 +9404,17 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     // now; the old per-twin `f#cfg(...)` QNs left the bodies' calls without a
     // source node (calls are scoped to the plain QN).
     if (ctx->language == CBM_LANG_RUST) {
+        TSNode list = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
+        const char *local = type_param_list_names(a, list, ctx->source);
+        TSNode block = ts_node_parent(node);
+        TSNode owner = ts_node_is_null(block) ? (TSNode){0} : ts_node_parent(block);
+        const char *outer = NULL;
+        if (!ts_node_is_null(owner) && !strcmp(ts_node_type(owner), "impl_item"))
+            outer = type_param_list_names(
+                a, ts_node_child_by_field_name(owner, TS_FIELD("type_parameters")), ctx->source);
+        def_set_type_params(a, &def,
+                            local && outer ? cbm_arena_sprintf(a, "%s|%s", local, outer)
+                                           : (local ? local : outer));
         def.is_test = rust_def_is_test(def.decorators);
     }
 

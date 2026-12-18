@@ -1224,6 +1224,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             }
             cbm_pipeline_import_maps_build(ctx, files, file_count, namespaces, &namespace_map,
                                            &jvm_index);
+            cbm_pipeline_rust_paths(ctx, files, file_count, local_cache, namespace_map);
             cbm_free(CBM_MEM_CLASS_OTHER, namespaces);
         }
         for (int i = 0; i < file_count; i++) {

@@ -1050,6 +1050,10 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
 void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                     int file_count, const char *const *namespaces,
                                     CBMHashTable **namespace_map, cbm_jvm_index_t **jvm_index);
+bool cbm_pipeline_rust_crate_dir(const cbm_pipeline_ctx_t *ctx, const char *source_rel, char *out,
+                                 size_t outsz);
+void cbm_pipeline_rust_paths(const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int count,
+                             CBMFileResult **cache, CBMHashTable *map);
 void cbm_pipeline_import_maps_free(CBMHashTable *namespace_map, cbm_jvm_index_t *jvm_index);
 
 /* PHP binding arrays borrow current result and graph strings. Free before
