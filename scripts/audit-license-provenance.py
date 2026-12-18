@@ -53,6 +53,10 @@ FORKS = {  # self-maintained forks: vendored LICENSE must match the original ups
     # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
     "sql": "DerekStride/tree-sitter-sql",
     "tsx": "tree-sitter/tree-sitter-typescript",
+    # typescript: our generic-tagged-template fork (#1975) of the pin we vendored
+    # before, sharing tools/tree-sitter-tsx/define-grammar.js with tsx; same routing
+    # rule as arkts -- upstream's MIT verbatim, byte-verified.
+    "typescript": "tree-sitter/tree-sitter-typescript",
     # vba: tree-sitter-vba's vba dialect, generated here because upstream tracks
     # no parser.c; no local patch. Same routing rule as arkts -- upstream's MIT
     # verbatim, byte-verified.
