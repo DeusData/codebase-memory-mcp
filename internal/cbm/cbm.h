@@ -413,18 +413,18 @@ typedef struct CBMDefTypeFacts {
  * `generated: record`. The node keeps the property, and the pipeline registers
  * such a definition by qualified name only, so no short-name guess can land on
  * it (pipeline.h cbm_def_props_generated). An extractor may also name here
- * the kind of a definition main had no node for (`generated: signature`,
+ * the kind of a definition only typed rules reach (`generated: signature`,
  * `generated: local`); such a definition carries CBM_PROP_TYPED_ONLY as well,
  * and that stronger rule decides how it is registered. */
 #define CBM_PROP_GENERATED "generated"
 
-/* extra_props key of a definition main had no node for, which an extractor
- * change adds. Any language may set it (value CBM_TYPED_ONLY_TRUE); the node
- * keeps the property.
+/* extra_props key of a definition an extractor adds for typed rules alone (a
+ * signature, a member-local declaration). Any language may set it (value
+ * CBM_TYPED_ONLY_TRUE); the node keeps the property.
  *
- * The principle: main's name strategies and by-name lookups treat a marked
- * definition as absent, so every answer they give is the one they gave before
- * the node existed; rules that name an exact qualified name from typed or
+ * The principle: the name strategies and by-name lookups treat a marked
+ * definition as absent, so every answer they give is the one they give
+ * without the node; rules that name an exact qualified name from typed or
  * scope facts reach it. Those routes are:
  *   - the shared scope layer (scope_closure.c, site_bind.c), its proven and
  *     its possible answers alike;
@@ -440,8 +440,7 @@ typedef struct CBMDefTypeFacts {
  * exact one (import map, same module, Python lexical_scope); the by-name
  * lookups are the graph buffer's (cbm_gbuf_find_by_name,
  * cbm_gbuf_find_named_by_qn). pipeline.h cbm_registry_add_typed_only also
- * says why a CBM_PROP_GENERATED member, main's own node, keeps the weaker
- * qn-only rule. */
+ * says why a CBM_PROP_GENERATED member keeps the weaker qn-only rule. */
 #define CBM_PROP_TYPED_ONLY "typed_only"
 #define CBM_TYPED_ONLY_TRUE "true"
 
