@@ -200,6 +200,16 @@ static CBMFileResult *extract_with_macros(const char *src, CBMLanguage lang, con
     return r;
 }
 
+static CBMFileResult *extract_lines(const char *const *lines, CBMLanguage lang, const char *path) {
+    static char src[4096];
+    size_t used = 0;
+    src[0] = '\0';
+    for (const char *const *line = lines; *line && used < sizeof(src); line++) {
+        used += (size_t)snprintf(src + used, sizeof(src) - used, "%s\n", *line);
+    }
+    return extract(src, lang, "t", path);
+}
+
 /* ═══════════════════════════════════════════════════════════════════
  * Group A: OOP Languages
  * ═══════════════════════════════════════════════════════════════════ */
@@ -802,6 +812,45 @@ TEST(extract_cfml_embedded_cfscript_defs) {
     PASS();
 }
 
+/* #2388: a tag component with more than 16 <cfscript> blocks contributes the
+ * functions of every block, not only the first 16, in host-file lines. */
+TEST(extract_cfml_cfscript_past_block_cap_issue2388) {
+    enum { BLOCKS = 24 };
+    size_t sz = (size_t)BLOCKS * 96 + 64;
+    char *src = malloc(sz);
+    ASSERT_NOT_NULL(src);
+    int n = snprintf(src, sz, "<cfcomponent>\n");
+    ASSERT(n > 0 && (size_t)n < sz);
+    size_t pos = (size_t)n;
+    for (int i = 0; i < BLOCKS; i++) {
+        n = snprintf(src + pos, sz - pos,
+                     "<cfscript>\nfunction cf%d() { return shared(); }\n</cfscript>\n", i);
+        ASSERT(n > 0 && pos + (size_t)n < sz);
+        pos += (size_t)n;
+    }
+    n = snprintf(src + pos, sz - pos, "</cfcomponent>\n");
+    ASSERT(n > 0 && pos + (size_t)n < sz);
+    CBMFileResult *r = extract(src, CBM_LANG_CFML, "app", "Service.cfc");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), BLOCKS);
+    ASSERT_EQ(count_calls_named(r, "shared"), BLOCKS);
+    for (int i = 0; i < BLOCKS; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "cf%d", i);
+        ASSERT_EQ(count_defs_named(r, "Function", name), 1);
+    }
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        int block = -1;
+        if (sscanf(d->name, "cf%d", &block) == 1) {
+            ASSERT_EQ(d->start_line, 1 + 3 * block + 2);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Helm / Go template: named templates + include calls (#338) --- */
 TEST(extract_helm_templates_issue338) {
     CBMFileResult *r = extract("{{- define \"chart.fullname\" -}}\n"
@@ -1046,6 +1095,316 @@ TEST(java_qualified_type_list_bases) {
     ASSERT_TRUE(java_bases_are("interface I8 extends a.b.Box<String>, I1 { }", "I8", gen));
     ASSERT_TRUE(java_bases_are("class C extends d1.Top1 implements i1.I1, java.io.Closeable { }", "C",
                                cls));
+    PASS();
+}
+
+/* Kotlin declared return types and type parameters. The shapes compiled with
+ * kotlinc 2.2.20 (javap: plain()/nullable()/qualified()/block() rt.Foo,
+ * generic() java.util.List<rt.Foo>, fnType() Function1<Integer, rt.Foo>,
+ * ext(rt.Foo) rt.Bar, id(T) T, Box<T>.get() T, make() rt.Foo); inferred() and
+ * inferredMethod() compile to the inferred rt.Foo / rt.Bar, which the
+ * extractor does not infer: no declared type, nothing recorded. */
+static const char KT_RETURN_SHAPES[] =
+    "package rt\n\nclass Foo\nclass Bar\n\n"
+    "fun plain(): Foo = Foo()\n"
+    "fun nullable(): Foo? = null\n"
+    "fun generic(): List<Foo> = listOf(Foo())\n"
+    "fun qualified(): rt.Foo = Foo()\n"
+    "fun fnType(): (Int) -> Foo = { Foo() }\n"
+    "fun Foo.ext(): Bar = Bar()\n"
+    "fun inferred() = Foo()\n"
+    "fun block(): Foo {\n    return Foo()\n}\n"
+    "fun <T> id(x: T): T = x\n\n"
+    "class Box<out T : Any>(private val v: T) {\n"
+    "    fun get(): T = v\n"
+    "    fun make(): Foo = Foo()\n"
+    "    fun inferredMethod() = Bar()\n"
+    "}\n\n"
+    "class Cfg(val n: Int) {\n"
+    "    constructor(s: String) : this(s.length)\n"
+    "    fun copy(): Cfg = Cfg(n)\n"
+    "}\n";
+
+/* The definition named `name` with label `label`, or NULL. */
+static const CBMDefinition *kt_def_labelled(const CBMFileResult *r, const char *name,
+                                            const char *label) {
+    for (int i = 0; r && i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && d->label && strcmp(d->name, name) == 0 && strcmp(d->label, label) == 0) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
+static const CBMDefinition *kt_def_named(const CBMFileResult *r, const char *name) {
+    for (int i = 0; r && i < r->defs.count; i++) {
+        if (r->defs.items[i].name && strcmp(r->defs.items[i].name, name) == 0) {
+            return &r->defs.items[i];
+        }
+    }
+    return NULL;
+}
+
+/* The def's return_type is `raw` (NULL: none) and its return_types is the one
+ * entry `first` (NULL: none). */
+static int kt_return_is(const CBMFileResult *r, const char *name, const char *raw,
+                        const char *first) {
+    const CBMDefinition *d = kt_def_named(r, name);
+    if (!d) {
+        printf("\n  %s: no definition\n", name);
+        return 0;
+    }
+    bool raw_ok = raw ? d->return_type && strcmp(d->return_type, raw) == 0 : d->return_type == NULL;
+    bool first_ok = first ? d->return_types && d->return_types[0] &&
+                                strcmp(d->return_types[0], first) == 0 && !d->return_types[1]
+                          : d->return_types == NULL || d->return_types[0] == NULL;
+    if (raw_ok && first_ok) {
+        return 1;
+    }
+    printf("\n  %s: return_type %s, return_types[0] %s (want %s, %s)\n", name,
+           d->return_type ? d->return_type : "(none)",
+           d->return_types && d->return_types[0] ? d->return_types[0] : "(none)",
+           raw ? raw : "(none)", first ? first : "(none)");
+    return 0;
+}
+
+static int kt_type_params_are(const CBMFileResult *r, const char *name, const char *want) {
+    const CBMDefinition *d = kt_def_named(r, name);
+    const CBMDefTypeFacts *f = d ? (const CBMDefTypeFacts *)d->type_facts : NULL;
+    const char *got = f ? f->type_params : NULL;
+    if (got && want && strcmp(got, want) == 0) {
+        return 1;
+    }
+    printf("\n  %s: type_params %s (want %s)\n", name, got ? got : "(none)", want ? want : "(none)");
+    return 0;
+}
+
+TEST(kotlin_declared_return_types) {
+    CBMFileResult *r = extract(KT_RETURN_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Shapes.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int ok = kt_return_is(r, "plain", "Foo", "Foo");
+    ok &= kt_return_is(r, "nullable", "Foo?", "Foo");
+    ok &= kt_return_is(r, "generic", "List<Foo>", "List");
+    ok &= kt_return_is(r, "qualified", "rt.Foo", "rt.Foo");
+    ok &= kt_return_is(r, "fnType", "(Int) -> Foo", NULL);
+    ok &= kt_return_is(r, "ext", "Bar", "Bar");
+    ok &= kt_return_is(r, "inferred", NULL, NULL);
+    ok &= kt_return_is(r, "block", "Foo", "Foo");
+    ok &= kt_return_is(r, "id", "T", "T");
+    ok &= kt_return_is(r, "get", "T", "T");
+    ok &= kt_return_is(r, "make", "Foo", "Foo");
+    ok &= kt_return_is(r, "inferredMethod", NULL, NULL);
+    ok &= kt_return_is(r, "copy", "Cfg", "Cfg");
+    /* A secondary constructor's `: this(...)` is its delegation, no type. */
+    const CBMDefinition *ctor = kt_def_labelled(r, "Cfg", "Method");
+    if (!ctor || ctor->return_type || (ctor->return_types && ctor->return_types[0])) {
+        printf("\n  Cfg's secondary constructor: %s, return_type %s\n", ctor ? "found" : "missing",
+               ctor && ctor->return_type ? ctor->return_type : "(none)");
+        ok = 0;
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* kotlinc 2.2.20 (javap): `params(rt.Foo, rt.Foo, kotlin.jvm.functions.Function1<? super
+ * java.lang.Integer, rt.Foo>, int, java.util.List<rt.Foo>)`. A nullable
+ * parameter's slot is the user type inside it (as for a declared return
+ * type); a function type has no user type: unknown. */
+static const char KT_PARAM_SHAPES[] =
+    "package rt\n\n"
+    "class Foo\n\n"
+    "fun params(a: Foo, b: Foo?, c: (Int) -> Foo, d: Int, e: List<Foo>?): Int = d\n";
+
+TEST(kotlin_parameter_types) {
+    CBMFileResult *r = extract(KT_PARAM_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Params.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *d = kt_def_named(r, "params");
+    static const char *const want[] = {"Foo", "Foo", "?", "Int", "List<Foo>"};
+    int ok = d && d->signature_param_count == 5 && d->signature_param_types;
+    for (int i = 0; ok && i < 5; i++) {
+        ok = d->signature_param_types[i] && strcmp(d->signature_param_types[i], want[i]) == 0;
+    }
+    if (!ok) {
+        printf("\n  params:");
+        for (int i = 0; d && d->signature_param_types && i < d->signature_param_count; i++) {
+            printf(" %s", d->signature_param_types[i] ? d->signature_param_types[i] : "(null)");
+        }
+        printf("\n");
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* A parameter's modifiers (`vararg`, an annotation) and its default value,
+ * which tree-sitter-kotlin puts beside the parameter, are no parameters: one
+ * stored entry per parameter, and the marks name the defaulted ('d') and the
+ * vararg ('v') positions (NULL when every one is plain). A method and a
+ * top-level function, which the extractor reads on two paths. */
+static const char KT_PARAM_MARKS[] =
+    "package rt\n\n"
+    "class Marks {\n"
+    "    fun plain(x: Int, s: String) {}\n"
+    "    fun defaulted(x: Int, y: Int = 0) {}\n"
+    "    fun spread(vararg xs: Int) {}\n"
+    "    fun annotated(@Suppress(\"x\") x: Int, y: Int) {}\n"
+    "}\n\n"
+    "fun topDefault(a: String, b: Boolean = false) {}\n";
+
+static int kt_expect_params(const CBMFileResult *r, const char *name, int count,
+                            const char *const *types, const char *marks) {
+    const CBMDefinition *d = kt_def_named(r, name);
+    int ok = d && d->signature_param_count == count && d->signature_param_types;
+    for (int i = 0; ok && i < count; i++) {
+        ok = d->signature_param_types[i] && strcmp(d->signature_param_types[i], types[i]) == 0;
+    }
+    ok = ok && (marks ? d->signature_param_marks &&
+                            strcmp(d->signature_param_marks, marks) == 0
+                      : d->signature_param_marks == NULL);
+    if (!ok) {
+        printf("\n  %s: %d entries:", name, d ? d->signature_param_count : -1);
+        for (int i = 0; d && d->signature_param_types && i < d->signature_param_count; i++) {
+            printf(" %s", d->signature_param_types[i] ? d->signature_param_types[i] : "(null)");
+        }
+        printf(" marks %s\n", d && d->signature_param_marks ? d->signature_param_marks : "(none)");
+    }
+    return ok;
+}
+
+TEST(kotlin_parameter_marks) {
+    CBMFileResult *r = extract(KT_PARAM_MARKS, CBM_LANG_KOTLIN, "t", "rt/Marks.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const int_string[] = {"Int", "String"};
+    static const char *const int_int[] = {"Int", "Int"};
+    static const char *const one_int[] = {"Int"};
+    static const char *const string_boolean[] = {"String", "Boolean"};
+    int ok = kt_expect_params(r, "plain", 2, int_string, NULL);
+    ok &= kt_expect_params(r, "defaulted", 2, int_int, "pd");
+    ok &= kt_expect_params(r, "spread", 1, one_int, "v");
+    ok &= kt_expect_params(r, "annotated", 2, int_int, NULL);
+    ok &= kt_expect_params(r, "topDefault", 2, string_boolean, "pd");
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* `override` on a member function, whatever stands beside it (`final`,
+ * `suspend`, an annotation), sets CBMDefinition.is_override; the members it
+ * overrides, a member without it, a property declared `override` and a
+ * top-level function stay unflagged. */
+static const char KT_OVERRIDES[] =
+    "package rt\n\n"
+    "interface Shape {\n    fun area(): Int\n}\n\n"
+    "abstract class Base : Shape {\n"
+    "    open fun draw() {}\n"
+    "    open suspend fun load() {}\n"
+    "    open fun tag(): Int = 0\n"
+    "    open val label: String = \"b\"\n"
+    "}\n\n"
+    "class Square : Base() {\n"
+    "    override fun area(): Int = 4\n"
+    "    final override fun draw() {}\n"
+    "    override suspend fun load() {}\n"
+    "    @Suppress(\"x\") override fun tag(): Int = 1\n"
+    "    override val label: String = \"s\"\n"
+    "    fun plain() {}\n"
+    "}\n\n"
+    "fun topLevel() {}\n";
+
+/* The definition whose qualified name ends in `.tail` (`Square.area`). */
+static const CBMDefinition *kt_def_tail(const CBMFileResult *r, const char *tail) {
+    size_t tl = strlen(tail);
+    for (int i = 0; r && i < r->defs.count; i++) {
+        const char *qn = r->defs.items[i].qualified_name;
+        size_t ql = qn ? strlen(qn) : 0;
+        if (ql > tl && qn[ql - tl - 1] == '.' && strcmp(qn + ql - tl, tail) == 0) {
+            return &r->defs.items[i];
+        }
+    }
+    return NULL;
+}
+
+static int kt_expect_override(const CBMFileResult *r, const char *tail, bool want) {
+    const CBMDefinition *d = kt_def_tail(r, tail);
+    if (d && d->is_override == want) {
+        return 1;
+    }
+    printf("\n  %s: %s\n", tail, d ? (d->is_override ? "override" : "not override") : "no def");
+    return 0;
+}
+
+TEST(kotlin_override_modifier) {
+    CBMFileResult *r = extract(KT_OVERRIDES, CBM_LANG_KOTLIN, "t", "rt/Overrides.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int ok = kt_expect_override(r, "Square.area", true);
+    ok &= kt_expect_override(r, "Square.draw", true);
+    ok &= kt_expect_override(r, "Square.load", true);
+    ok &= kt_expect_override(r, "Square.tag", true);
+    ok &= kt_expect_override(r, "Shape.area", false);
+    ok &= kt_expect_override(r, "Base.draw", false);
+    ok &= kt_expect_override(r, "Base.load", false);
+    ok &= kt_expect_override(r, "Base.tag", false);
+    ok &= kt_expect_override(r, "Square.plain", false);
+    ok &= kt_expect_override(r, "topLevel", false);
+    /* A property: whichever definition the extractor makes of it, unflagged. */
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "label") == 0 && d->is_override) {
+            printf("\n  %s: a property flagged override\n", d->qualified_name);
+            ok = 0;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* kotlinc 2.2.20 (javap): `public final class rt.Sub extends a.b.Base
+ * implements rt.Outer$Inner, rt.Iface<java.lang.String>`. A supertype keeps
+ * every segment as written, its type arguments stripped (the first segment
+ * alone was `a` / `Outer`). */
+static const char KT_SUPER_SHAPES[] =
+    "package rt\n\n"
+    "class Outer {\n    interface Inner\n}\n\n"
+    "interface Iface<T>\n\n"
+    "class Sub : a.b.Base(), Outer.Inner, Iface<String>\n";
+
+TEST(kotlin_qualified_supertypes) {
+    CBMFileResult *r = extract(KT_SUPER_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Supers.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *d = kt_def_named(r, "Sub");
+    static const char *const want[] = {"a.b.Base", "Outer.Inner", "Iface"};
+    int ok = d && d->base_classes;
+    for (int i = 0; ok && i < 3; i++) {
+        ok = d->base_classes[i] && strcmp(d->base_classes[i], want[i]) == 0;
+    }
+    ok = ok && !d->base_classes[3];
+    if (!ok) {
+        printf("\n  Sub's bases:");
+        for (int i = 0; d && d->base_classes && d->base_classes[i]; i++) {
+            printf(" %s", d->base_classes[i]);
+        }
+        printf("\n");
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(kotlin_type_parameters) {
+    CBMFileResult *r = extract(KT_RETURN_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Shapes.kt");
+    ASSERT_NOT_NULL(r);
+    int ok = kt_type_params_are(r, "id", "T");
+    ok &= kt_type_params_are(r, "Box", "T");
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
     PASS();
 }
 
@@ -3559,6 +3918,44 @@ TEST(bash_function) {
     PASS();
 }
 
+/* A heredoc ends only at a line that IS its delimiter. The bash scanner
+ * compared just the first delimiter-length characters of each line, so a
+ * content line that merely began with the delimiter (`PYPI = ...` inside a
+ * `<<'PY'` heredoc) ended the heredoc there and the rest of the body was
+ * parsed as bash: tests/test_release_plan_contract.sh became parse_unusable,
+ * which refused the test-impact artifact's graph of every main commit. */
+TEST(bash_heredoc_line_starting_with_delimiter_is_content) {
+    CBMFileResult *r = extract("#!/usr/bin/env bash\n"
+                               "python3 - <<'PY'\n"
+                               "import sys\n"
+                               "PYPI = [\"0.12.0\", \"0.12.1\"]\n"
+                               "print(PYPI)\n"
+                               "PY\n"
+                               "\n"
+                               "cat <<-EOF\n"
+                               "\tEOFX is content, not the end\n"
+                               "\tEOF\n"
+                               "\n"
+                               "after_heredoc() {\n"
+                               "  echo ok\n"
+                               "}\n",
+                               CBM_LANG_BASH, "t", "contract.sh");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_FALSE(r->parse_unusable);
+    ASSERT(has_def(r, "Function", "after_heredoc"));
+    cbm_free_result(r);
+
+    /* The delimiter as the file's last line, without a newline, still ends it. */
+    r = extract("cat <<EOF\nEOFish line\nEOF", CBM_LANG_BASH, "t", "tail.sh");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Perl --- */
 TEST(perl_function) {
     CBMFileResult *r = extract("sub greet {\n    my ($name) = @_;\n    return \"Hello "
@@ -5215,6 +5612,44 @@ TEST(nix_interpolated_attr_mints_no_def) {
     ASSERT_FALSE(r->has_error);
     ASSERT(has_def(r, "Function", "fixed"));
     ASSERT(count_defs_with_label(r, "Function") == 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The interpolation scan used a 32-slot stack and stopped pushing once full, so
+ * a quoted segment with more than 32 parts before its `${...}` read as static
+ * and minted a def named after the raw string (#2388). Each `\t` is its own
+ * named escape_sequence node, so 40 of them push the interpolation past the old
+ * cap. A long static segment with no interpolation is the control: it must
+ * still mint, by its exact name, on both the Function and Variable paths. */
+TEST(nix_interpolated_attr_past_32_parts_mints_no_def) {
+    enum { NIX_ESCAPES = 40 };
+    char escapes[NIX_ESCAPES * 2 + 1];
+    for (int i = 0; i < NIX_ESCAPES; i++) {
+        escapes[i * 2] = '\\';
+        escapes[i * 2 + 1] = 't';
+    }
+    escapes[NIX_ESCAPES * 2] = '\0';
+    char src[1024];
+    int n = snprintf(src, sizeof(src),
+                     "{\n  \"%s${dynamic}\" = a: a;\n  \"%sstatic\" = c: c;\n  fixed = b: b;\n"
+                     "  \"%s${dynval}\" = 1;\n  \"%sval\" = 2;\n}\n",
+                     escapes, escapes, escapes, escapes);
+    ASSERT(n > 0 && (size_t)n < sizeof(src));
+    char static_name[NIX_ESCAPES * 2 + sizeof("static")];
+    n = snprintf(static_name, sizeof(static_name), "%sstatic", escapes);
+    ASSERT(n > 0 && (size_t)n < sizeof(static_name));
+    char val_name[NIX_ESCAPES * 2 + sizeof("val")];
+    n = snprintf(val_name, sizeof(val_name), "%sval", escapes);
+    ASSERT(n > 0 && (size_t)n < sizeof(val_name));
+    CBMFileResult *r = extract(src, CBM_LANG_NIX, "t", "w.nix");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "fixed"));
+    ASSERT(has_def(r, "Function", static_name));
+    ASSERT_EQ(count_defs_with_label(r, "Function"), 2);
+    ASSERT(has_def(r, "Variable", val_name));
+    ASSERT_EQ(count_defs_with_label(r, "Variable"), 1);
     cbm_free_result(r);
     PASS();
 }
@@ -7286,6 +7721,265 @@ TEST(cpp_out_of_line_ctor_dtor_caller_attribution) {
     PASS();
 }
 
+TEST(cpp_template_out_of_line_method_is_a_method_of_its_class) {
+    CBMFileResult *r = extract("int helper(int x) { return x; }\n"
+                               "template <typename T> int Pool::Evict(T x) { return helper(1); }\n"
+                               "template <> inline void Pool::Begin(int x) { helper(2); }\n"
+                               "template <typename T> void Vec<T>::push(T x) { helper(3); }\n"
+                               "template <> void Vec<int>::clear() { helper(4); }\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Method", "Evict"));
+    ASSERT(has_def(r, "Method", "Begin"));
+    ASSERT(!has_def(r, "Function", "Evict"));
+    ASSERT(!has_def(r, "Function", "Begin"));
+    int attributed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *owner = r->calls.items[i].enclosing_func_qn;
+        if (strcmp(r->calls.items[i].callee_name, "helper") != 0 || !owner) {
+            continue;
+        }
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->label, "Method") == 0 && def->parent_class &&
+                strcmp(def->qualified_name, owner) == 0) {
+                attributed++;
+            }
+        }
+    }
+    ASSERT_EQ(attributed, 4);
+    const struct {
+        const char *name;
+        const char *parent;
+    } parents[] = {{"push", "t.m.Vec"}, {"clear", "t.m.Vec<int>"}};
+    for (size_t p = 0; p < sizeof(parents) / sizeof(parents[0]); p++) {
+        int found = 0;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->name, parents[p].name) == 0 && def->parent_class &&
+                strcmp(def->parent_class, parents[p].parent) == 0) {
+                found++;
+            }
+        }
+        ASSERT_EQ(found, 1);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_partial_specialization_out_of_line_method_belongs_to_its_specialization) {
+    CBMFileResult *r = extract("template <typename T> struct Box { void put(T x); };\n"
+                               "template <typename T> struct Box<T *> { void put(T *x); };\n"
+                               "template <typename T> void Box<T *>::put(T *x) {}\n"
+                               "template <typename T> void Box<T>::put(T x) {}\n"
+                               "template <typename T> template <typename U> "
+                               "void Box<T>::take(U u) {}\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *classes[2] = {NULL, NULL};
+    int class_count = 0;
+    for (int d = 0; d < r->defs.count; d++) {
+        if (strcmp(r->defs.items[d].label, "Class") == 0 && class_count < 2) {
+            classes[class_count++] = &r->defs.items[d];
+        }
+    }
+    ASSERT_EQ(class_count, 2);
+    const CBMDefinition *primary =
+        classes[0]->start_line < classes[1]->start_line ? classes[0] : classes[1];
+    const CBMDefinition *partial = primary == classes[0] ? classes[1] : classes[0];
+    const CBMDefinition *bodies[2] = {NULL, NULL};
+    int body_count = 0;
+    for (int d = 0; d < r->defs.count; d++) {
+        const CBMDefinition *def = &r->defs.items[d];
+        if (strcmp(def->label, "Method") == 0 && strcmp(def->name, "put") == 0 &&
+            def->start_line > partial->start_line && body_count < 2) {
+            bodies[body_count++] = def;
+        }
+    }
+    ASSERT_EQ(body_count, 2);
+    const CBMDefinition *first =
+        bodies[0]->start_line < bodies[1]->start_line ? bodies[0] : bodies[1];
+    const CBMDefinition *second = first == bodies[0] ? bodies[1] : bodies[0];
+    ASSERT_NOT_NULL(first->parent_class);
+    ASSERT_NOT_NULL(second->parent_class);
+    ASSERT_STR_EQ(first->parent_class, partial->qualified_name);
+    ASSERT_STR_EQ(second->parent_class, primary->qualified_name);
+    int take_in_primary = 0;
+    for (int d = 0; d < r->defs.count; d++) {
+        const CBMDefinition *def = &r->defs.items[d];
+        take_in_primary += strcmp(def->label, "Method") == 0 && strcmp(def->name, "take") == 0 &&
+                           def->parent_class &&
+                           strcmp(def->parent_class, primary->qualified_name) == 0;
+    }
+    ASSERT_EQ(take_in_primary, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_variadic_and_template_template_class_methods_belong_to_the_class) {
+    CBMFileResult *r = extract("template <typename... Ts> struct Tup { void f(); };\n"
+                               "template <typename... Ts> void Tup<Ts...>::f() {}\n"
+                               "template <template <class> class C> struct Hold { void g(); };\n"
+                               "template <template <class> class C> void Hold<C>::g() {}\n"
+                               "template <int N> struct Arr { void h(); };\n"
+                               "template <int N> void Arr<N>::h() {}\n"
+                               "template <typename K, typename V> struct Map { void k(); };\n"
+                               "template <typename K, typename V> void Map<K, V>::k() {}\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const struct {
+        const char *method;
+        const char *owner;
+    } cases[] = {{"f", "Tup"}, {"g", "Hold"}, {"h", "Arr"}, {"k", "Map"}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const char *owner_qn = NULL;
+        const char *parent = NULL;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->label, "Class") == 0 && strcmp(def->name, cases[c].owner) == 0) {
+                owner_qn = def->qualified_name;
+            }
+            if (strcmp(def->label, "Method") == 0 && strcmp(def->name, cases[c].method) == 0 &&
+                def->parent_class) {
+                parent = def->parent_class;
+            }
+        }
+        ASSERT_NOT_NULL(owner_qn);
+        ASSERT_NOT_NULL(parent);
+        ASSERT_STR_EQ(parent, owner_qn);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_namespace_qualified_definition_stays_a_function) {
+    CBMFileResult *r = extract("int helper(int x) { return x; }\n"
+                               "namespace ns {\n"
+                               "template <class T> void f(T x);\n"
+                               "void g();\n"
+                               "}\n"
+                               "namespace a::b { void h(); }\n"
+                               "template <class T> void ns::f(T x) { helper(1); }\n"
+                               "void ns::g() { helper(2); }\n"
+                               "void a::b::h() { helper(3); }\n",
+                               CBM_LANG_CPP, "t", "m.hpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const char *names[] = {"f", "g", "h"};
+    for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
+        ASSERT(has_def(r, "Function", names[n]));
+        ASSERT(!has_def(r, "Method", names[n]));
+    }
+    int attributed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *owner = r->calls.items[i].enclosing_func_qn;
+        if (strcmp(r->calls.items[i].callee_name, "helper") != 0 || !owner) {
+            continue;
+        }
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            attributed += strcmp(def->label, "Function") == 0 && strcmp(def->name, "helper") != 0 &&
+                          strcmp(def->qualified_name, owner) == 0;
+        }
+    }
+    ASSERT_EQ(attributed, 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_macro_before_a_scoped_return_type_keeps_a_function) {
+    static const char *const lines[] = {
+        "int width(const char *id) { return id != 0; }", "namespace lib {", "namespace text {",
+        "LIB_API_ std::string words(const char *id) { width(id); return id; }", "}", "}", NULL};
+    CBMFileResult *r = extract_lines(lines, CBM_LANG_CPP, "m.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Function", "words"));
+    ASSERT(!has_def(r, "Method", "words"));
+    const CBMDefinition *words = find_def_in_module(r, "lib.text.words");
+    ASSERT_NOT_NULL(words);
+    ASSERT_EQ(count_calls_from(r, "width", words->qualified_name), 1);
+    ASSERT_EQ(count_resolved_from(r, words->qualified_name, ".width"), 1);
+    cbm_free_result(r);
+    r = extract("namespace text {\n"
+                "template <typename Char> int sep(int x);\n"
+                "}\n"
+                "template <typename Char>\n"
+                "LIB_FUNC std::string text::sep(int x) { return \"\"; }\n",
+                CBM_LANG_CPP, "t", "m.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Function", "sep"));
+    ASSERT(!has_def(r, "Method", "sep"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class) {
+    CBMFileResult *r = extract("int helper(int x) { return x; }\n"
+                               "namespace ns2 { template <class T> struct Box { void put(T x); }; }\n"
+                               "struct Outer { struct Inner { void q(); }; };\n"
+                               "template <class T> void ns2::Box<T>::put(T x) { helper(1); }\n"
+                               "void Outer::Inner::q() { helper(2); }\n"
+                               "namespace ns { struct S { void m(); }; void S::m() { helper(3); } }\n",
+                               CBM_LANG_CPP, "t", "m.hpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const struct {
+        const char *method;
+        const char *owner;
+    } cases[] = {{"put", "Box"}, {"q", "Inner"}, {"m", "S"}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const char *owner_qn = NULL;
+        const char *parent = NULL;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->label, "Class") == 0 && strcmp(def->name, cases[c].owner) == 0) {
+                owner_qn = def->qualified_name;
+            }
+            if (strcmp(def->label, "Method") == 0 && strcmp(def->name, cases[c].method) == 0) {
+                parent = def->parent_class;
+            }
+        }
+        ASSERT_NOT_NULL(owner_qn);
+        ASSERT_NOT_NULL(parent);
+        ASSERT_STR_EQ(parent, owner_qn);
+    }
+    int attributed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *owner = r->calls.items[i].enclosing_func_qn;
+        if (strcmp(r->calls.items[i].callee_name, "helper") != 0 || !owner) {
+            continue;
+        }
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            attributed +=
+                strcmp(def->label, "Method") == 0 && strcmp(def->qualified_name, owner) == 0;
+        }
+    }
+    ASSERT_EQ(attributed, 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function) {
+    char src[CBM_SZ_16K];
+    size_t used = 0;
+    const int blocks = 300;
+    for (int k = 0; k < blocks; k++) {
+        used += (size_t)snprintf(src + used, sizeof(src) - used, "namespace n%d {}\n", k);
+    }
+    snprintf(src + used, sizeof(src) - used, "void n%d::g() {}\n", blocks - 1);
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "g"));
+    ASSERT(!has_def(r, "Method", "g"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Wolfram parse (simple assignment) --- */
 TEST(wolfram_parse) {
     CBMFileResult *r = extract("x = 42;\ny = x + 1;\n", CBM_LANG_WOLFRAM, "t", "simple.wl");
@@ -8431,6 +9125,160 @@ TEST(html_embedded_scripts_past_wide_page_issue2388) {
         }
     }
     cbm_free_result(r);
+    PASS();
+}
+
+/* #2388: the caller kept only the first 16 <script> blocks, counted before the
+ * type= filter, so a page with 16 data or template blocks ahead of its
+ * programs lost every program, and a page with more than 16 programs lost the
+ * rest. Every JavaScript block contributes in host-file coordinates; the
+ * templates and the src= block, whose bodies would add Functions and calls if
+ * they were parsed, stay out. */
+TEST(html_embedded_scripts_past_block_cap_issue2388) {
+    enum { TEMPLATES = 20, PROGRAMS = 40 };
+    size_t sz = (size_t)(TEMPLATES + PROGRAMS) * 96 + 256;
+    char *src = malloc(sz);
+    ASSERT_NOT_NULL(src);
+    int n = snprintf(src, sz, "<!DOCTYPE html>\n");
+    ASSERT(n > 0 && (size_t)n < sz);
+    size_t pos = (size_t)n;
+    for (int i = 0; i < TEMPLATES; i++) {
+        n = snprintf(src + pos, sz - pos,
+                     "<script type=\"text/x-template\">function tmpl%d() { shared(); }</script>\n",
+                     i);
+        ASSERT(n > 0 && pos + (size_t)n < sz);
+        pos += (size_t)n;
+    }
+    n = snprintf(src + pos, sz - pos,
+                 "<script src=\"vendor.js\">function vendored() { shared(); }</script>\n");
+    ASSERT(n > 0 && pos + (size_t)n < sz);
+    pos += (size_t)n;
+    for (int i = 0; i < PROGRAMS; i++) {
+        n = snprintf(src + pos, sz - pos, "<script>\nfunction prog%d() { shared(); }\n</script>\n",
+                     i);
+        ASSERT(n > 0 && pos + (size_t)n < sz);
+        pos += (size_t)n;
+    }
+    CBMFileResult *r = extract(src, CBM_LANG_HTML, "t", "index.html");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), PROGRAMS);
+    ASSERT_EQ(count_calls_named(r, "shared"), PROGRAMS);
+    ASSERT_EQ(count_defs_named(r, "Function", "vendored"), 0);
+    for (int i = 0; i < TEMPLATES; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "tmpl%d", i);
+        ASSERT_EQ(count_defs_named(r, "Function", name), 0);
+    }
+    for (int i = 0; i < PROGRAMS; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "prog%d", i);
+        ASSERT_EQ(count_defs_named(r, "Function", name), 1);
+    }
+    /* Line 1 is the doctype, then one line per template and the src= block;
+     * program i opens on the line after its <script>. */
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        int prog = -1;
+        if (sscanf(d->name, "prog%d", &prog) == 1) {
+            ASSERT_EQ(d->start_line, 1 + TEMPLATES + 1 + 3 * prog + 2);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Build `<script data-a0 ... data-aN-1 LAST>BODY</script>\n` in a fresh
+ * heap buffer, so LAST sits past every data- attribute. */
+static char *wide_script_tag(int attrs, const char *last, const char *body) {
+    size_t sz = (size_t)attrs * 16 + strlen(last) + strlen(body) + 64;
+    char *src = malloc(sz);
+    if (!src) {
+        return NULL;
+    }
+    int n = snprintf(src, sz, "<script");
+    size_t pos = (size_t)n;
+    for (int i = 0; i < attrs; i++) {
+        n = snprintf(src + pos, sz - pos, " data-a%d", i);
+        if (n < 0 || pos + (size_t)n >= sz) {
+            free(src);
+            return NULL;
+        }
+        pos += (size_t)n;
+    }
+    n = snprintf(src + pos, sz - pos, "%s%s>%s</script>\n", last[0] ? " " : "", last, body);
+    if (n < 0 || pos + (size_t)n >= sz) {
+        free(src);
+        return NULL;
+    }
+    return src;
+}
+
+/* #2388: the <script> attribute walk kept its pending nodes in a 128-slot
+ * stack and refused the whole block once a start tag had about that many
+ * attributes, so its definitions and calls never reached the graph. 5000
+ * attributes leave no room for any fixed cap. Every attribute is still read:
+ * lang="ts" past them selects TypeScript (the interface only parses there),
+ * and src=, a non-program type= or an unknown lang= past them still keeps the
+ * body out. */
+TEST(embedded_script_wide_start_tag_issue2388) {
+    enum { ATTRS = 5000 };
+    static const struct {
+        CBMLanguage language;
+        const char *path;
+    } plain[] = {{CBM_LANG_HTML, "wide.html"}, {CBM_LANG_SVELTE, "Wide.svelte"}};
+    char *src = NULL;
+    CBMFileResult *r = NULL;
+    for (int i = 0; i < 2; i++) {
+        src = wide_script_tag(ATTRS, "", "function wide() { target(); }");
+        ASSERT_NOT_NULL(src);
+        r = extract(src, plain[i].language, "t", plain[i].path);
+        free(src);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_EQ(count_defs_with_label(r, "Function"), 1);
+        ASSERT_EQ(count_defs_named(r, "Function", "wide"), 1);
+        ASSERT_EQ(count_calls_named(r, "target"), 1);
+        cbm_free_result(r);
+    }
+
+    src = wide_script_tag(ATTRS, "lang=\"ts\"",
+                          "interface Shape { w: number }\n"
+                          "function typed(s: Shape): void { target(); }");
+    ASSERT_NOT_NULL(src);
+    r = extract(src, CBM_LANG_VUE, "t", "Wide.vue");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Interface"), 1);
+    ASSERT_EQ(count_defs_named(r, "Interface", "Shape"), 1);
+    ASSERT_EQ(count_defs_with_label(r, "Function"), 1);
+    ASSERT_EQ(count_defs_named(r, "Function", "typed"), 1);
+    ASSERT_EQ(count_calls_named(r, "target"), 1);
+    cbm_free_result(r);
+
+    static const struct {
+        CBMLanguage language;
+        const char *path;
+        const char *last;
+    } refusing[] = {
+        {CBM_LANG_VUE, "Refused.vue", "src=\"vendor.js\""},
+        {CBM_LANG_VUE, "Refused.vue", "type=\"application/json\""},
+        {CBM_LANG_VUE, "Refused.vue", "lang=\"coffee\""},
+        {CBM_LANG_HTML, "refused.html", "type=\"application/json\""},
+    };
+    for (int i = 0; i < 4; i++) {
+        src = wide_script_tag(ATTRS, refusing[i].last, "function hidden() { forbidden(); }");
+        ASSERT_NOT_NULL(src);
+        r = extract(src, refusing[i].language, "t", refusing[i].path);
+        free(src);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_EQ(count_defs_with_label(r, "Function"), 0);
+        ASSERT_EQ(r->calls.count, 0);
+        cbm_free_result(r);
+    }
     PASS();
 }
 
@@ -16499,13 +17347,10 @@ TEST(objectscript_udl_trigger_member) {
 }
 
 TEST(objectscript_udl_trigger_body_quit) {
-    CBMFileResult *r = extract("Class MyApp.Patient Extends %Persistent\n"
-                               "{\n"
-                               "Trigger OnDeleteSQL [ Event = DELETE, Time = AFTER ] {\n"
-                               "    Quit\n"
-                               "}\n"
-                               "}\n",
-                               CBM_LANG_OBJECTSCRIPT_UDL, "t", "Patient.cls");
+    static const char *const lines[] = {"Class MyApp.Patient Extends %Persistent", "{",
+                                        "Trigger OnDeleteSQL [ Event = DELETE, Time = AFTER ] {",
+                                        "    Quit", "}", "}", NULL};
+    CBMFileResult *r = extract_lines(lines, CBM_LANG_OBJECTSCRIPT_UDL, "Patient.cls");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT(has_def(r, "Trigger", "OnDeleteSQL"));
@@ -19781,6 +20626,7 @@ SUITE(extraction) {
     RUN_TEST(extract_cfml_tag_issue38);
     RUN_TEST(extract_cfml_template_imports);
     RUN_TEST(extract_cfml_embedded_cfscript_defs);
+    RUN_TEST(extract_cfml_cfscript_past_block_cap_issue2388);
     RUN_TEST(extract_helm_templates_issue338);
     RUN_TEST(extract_helm_values_toplevel_issue338);
 
@@ -19794,6 +20640,12 @@ SUITE(extraction) {
     RUN_TEST(java_enum_dedup_preserves_calls_issue1234);
     RUN_TEST(java_class_extends_and_implements);
     RUN_TEST(java_qualified_type_list_bases);
+    RUN_TEST(kotlin_declared_return_types);
+    RUN_TEST(kotlin_parameter_types);
+    RUN_TEST(kotlin_parameter_marks);
+    RUN_TEST(kotlin_override_modifier);
+    RUN_TEST(kotlin_qualified_supertypes);
+    RUN_TEST(kotlin_type_parameters);
     RUN_TEST(python_class_base_extracted_bare);
     RUN_TEST(php_class);
     RUN_TEST(php_function);
@@ -19871,6 +20723,7 @@ SUITE(extraction) {
     RUN_TEST(body_tokens_type_identifier);
     RUN_TEST(lua_function);
     RUN_TEST(bash_function);
+    RUN_TEST(bash_heredoc_line_starting_with_delimiter_is_content);
     RUN_TEST(perl_function);
     RUN_TEST(r_function);
 
@@ -19936,6 +20789,7 @@ SUITE(extraction) {
     RUN_TEST(nix_dotted_attrpath_qualifies_like_nested);
     RUN_TEST(nix_quoted_attr_name_strips_quotes);
     RUN_TEST(nix_interpolated_attr_mints_no_def);
+    RUN_TEST(nix_interpolated_attr_past_32_parts_mints_no_def);
     RUN_TEST(nix_module_level_bindings_mint_variables);
     RUN_TEST(nix_nested_bindings_are_not_module_level);
     RUN_TEST(nix_lambda_binding_is_function_not_variable);
@@ -20043,6 +20897,13 @@ SUITE(extraction) {
     RUN_TEST(c_caller_attribution);
     RUN_TEST(cpp_out_of_line_method_caller_attribution);
     RUN_TEST(cpp_out_of_line_ctor_dtor_caller_attribution);
+    RUN_TEST(cpp_template_out_of_line_method_is_a_method_of_its_class);
+    RUN_TEST(cpp_partial_specialization_out_of_line_method_belongs_to_its_specialization);
+    RUN_TEST(cpp_variadic_and_template_template_class_methods_belong_to_the_class);
+    RUN_TEST(cpp_namespace_qualified_definition_stays_a_function);
+    RUN_TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class);
+    RUN_TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function);
+    RUN_TEST(cpp_macro_before_a_scoped_return_type_keeps_a_function);
     RUN_TEST(wolfram_parse);
     RUN_TEST(wolfram_import);
     RUN_TEST(wolfram_nested_def);
@@ -20095,6 +20956,8 @@ SUITE(extraction) {
     RUN_TEST(svelte_embedded_structure_both_blocks_issue1807);
     RUN_TEST(html_embedded_structure_issue1807);
     RUN_TEST(html_embedded_scripts_past_wide_page_issue2388);
+    RUN_TEST(html_embedded_scripts_past_block_cap_issue2388);
+    RUN_TEST(embedded_script_wide_start_tag_issue2388);
     RUN_TEST(astro_embedded_structure_issue1807);
     RUN_TEST(html_imports_basic);
 

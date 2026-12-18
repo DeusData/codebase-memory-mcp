@@ -3241,12 +3241,12 @@ TEST(ei_php_binding_snapshot_requires_current_complete_evidence) {
     cbm_pipeline_php_vendor_names_build(gb, "p", "main.php", &stale, &names);
     ASSERT_NULL(names.targets); /* even removal invalidates the full manifest */
 
-    ASSERT_EQ(
-        cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)file, "{\"php_imports_complete\":1}"),
-        0);
+    ASSERT_EQ(cbm_gbuf_node_set_properties_json(gb, (cbm_gbuf_node_t *)file,
+                                                "{\"php_imports_complete\":1}"),
+              0);
     cbm_pipeline_php_vendor_names_build(gb, "p", "main.php", r, &names);
     ASSERT_NULL(names.targets);
-    ASSERT_EQ(cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)file, "{invalid"), 0);
+    ASSERT_EQ(cbm_gbuf_node_set_properties_json(gb, (cbm_gbuf_node_t *)file, "{invalid"), 0);
     cbm_pipeline_php_vendor_names_build(gb, "p", "main.php", r, &names);
     ASSERT_NULL(names.targets);
     cbm_pipeline_namespace_map_free(ns);
@@ -3329,7 +3329,7 @@ TEST(ei_php_binding_snapshot_groups_kinds_and_invalidates_failed_rebuild) {
         const cbm_gbuf_node_t *legacy_target = cbm_gbuf_find_by_qn(legacy, target_qn);
         ASSERT_NOT_NULL(legacy_file);
         ASSERT_NOT_NULL(legacy_target);
-        ASSERT_EQ(cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)legacy_file,
+        ASSERT_EQ(cbm_gbuf_node_set_properties_json(legacy, (cbm_gbuf_node_t *)legacy_file,
                                                     file->properties_json),
                   0);
         cbm_gbuf_insert_edge(legacy, legacy_file->id,

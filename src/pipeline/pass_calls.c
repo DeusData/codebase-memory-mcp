@@ -288,7 +288,11 @@ static const cbm_gbuf_node_t *pc_module_var(const cbm_gbuf_t *gbuf, const char *
         return NULL;
     }
     const cbm_gbuf_node_t *n = pc_find_by_computed_qn(gbuf, project, file_rel, name);
-    return (n && n->label && strcmp(n->label, "Variable") == 0) ? n : NULL;
+    /* The receiver's name names the Variable: never a node only typed rules
+     * reach (cbm.h CBM_PROP_TYPED_ONLY). */
+    return (n && n->label && strcmp(n->label, "Variable") == 0 && cbm_gbuf_node_name_lookup(n))
+               ? n
+               : NULL;
 }
 
 /* Resolve the binding `recv` names in the calling file to a client node:
@@ -316,7 +320,9 @@ static bool pc_receiver_client_base(const cbm_gbuf_t *gbuf, const char *project,
         if (!imp_keys[i] || strcmp(imp_keys[i], recv) != 0 || !imp_vals[i]) {
             continue;
         }
-        const cbm_gbuf_node_t *t = cbm_gbuf_find_by_qn(gbuf, imp_vals[i]);
+        /* The import value is a spelled name: a node only typed rules reach is
+         * absent here (cbm.h CBM_PROP_TYPED_ONLY). */
+        const cbm_gbuf_node_t *t = cbm_gbuf_find_named_by_qn(gbuf, imp_vals[i]);
         if (!t || !t->label) {
             return false;
         }
@@ -1015,7 +1021,8 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
                                                  const cbm_gbuf_node_t *target_node,
                                                  bool arrow_bound, cbm_resolution_t *res) {
     switch (cbm_call_onto_field_policy(lang, call->callee_name, target_node->label,
-                                       target_node->file_path)) {
+                                       target_node->file_path, source_node->qualified_name,
+                                       target_node->qualified_name)) {
     case CBM_FIELD_CALL_DROP:
         return NULL;
     case CBM_FIELD_CALL_AS_USAGE:
@@ -1536,7 +1543,8 @@ static CBMReturnTypeTable *build_return_type_table(const cbm_gbuf_t *gbuf) {
 
     for (int i = 0; i < method_count && rtt->count < CBM_RETURN_TYPE_TABLE_CAP; i++) {
         const cbm_gbuf_node_t *n = method_nodes[i];
-        if (!n->qualified_name || !n->properties_json) {
+        /* A bounded table main's methods fill: never a node only typed rules reach. */
+        if (!n->qualified_name || !n->properties_json || !cbm_gbuf_node_name_lookup(n)) {
             continue;
         }
 

@@ -1229,7 +1229,7 @@ static void k8s_apply_effective_namespaces(cbm_pipeline_ctx_t *ctx, k8s_bundles_
             k8s_resource_props(n->qualified_name, agree ? eff : "?", version, labels, ecosystem);
         cbm_free(CBM_MEM_CLASS_OTHER, labels);
         if (props) {
-            (void)cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)n, props);
+            (void)cbm_gbuf_node_set_properties_json(ctx->gbuf, (cbm_gbuf_node_t *)n, props);
             cbm_free(CBM_MEM_CLASS_OTHER, props);
         }
     }
@@ -2184,7 +2184,7 @@ static void k8s_mark_crd(cbm_pipeline_ctx_t *ctx, const k8s_crd_t *crd) {
     if (out) {
         snprintf(out, n_out, "%.*s,\"crd_group\":\"%s\",\"crd_kind\":\"%s\"}", (int)(pl - SKIP_ONE),
                  props, group, kind);
-        (void)cbm_gbuf_node_set_properties_json(n, out);
+        (void)cbm_gbuf_node_set_properties_json(ctx->gbuf, n, out);
         cbm_free(CBM_MEM_CLASS_OTHER, out);
     }
 }
@@ -3742,6 +3742,7 @@ static void k8s_includes_run(k8s_inc_t *s, const cbm_file_info_t *files, int fil
             const char *fp = fns[i]->file_path;
             if (!fp || !fns[i]->name ||
                 !(k8s_has_suffix(fp, ".tpl") || k8s_has_suffix(fp, ".gotmpl")) ||
+                !cbm_gbuf_node_name_lookup(fns[i]) ||
                 !k8s_chart_of(s->b, fp, chart, sizeof(chart))) {
                 continue;
             }

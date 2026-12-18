@@ -617,6 +617,11 @@ static watcher_git_status_t git_tracks_anything_here(cbm_watcher_t *w, project_s
     const char *argv[] = {"git", "-C", state->root_path, "ls-files", "-z", "--", ".", NULL};
     watcher_git_output_t output;
     watcher_git_status_t status = watcher_git_run(w, state, argv, WATCHER_GIT_HEAD_MAX, &output);
+    if (status == WATCHER_GIT_OUTPUT_LIMIT) {
+        /* More output than the cap is still a non-empty listing (#3420). */
+        *tracked_out = true;
+        return WATCHER_GIT_OK;
+    }
     if (status != WATCHER_GIT_OK) {
         return status;
     }
