@@ -152,6 +152,9 @@ struct cbm_registry {
     CBMHashTable *swift_signatures; /* borrowed exact-map keys; owned values */
     CBMHashTable *swift_overloads;  /* base callable QN -> overloads */
     swift_owners_t *swift_owners;
+    /* Definitions only typed rules reach (cbm_registry_add_typed_only): borrowed
+     * exact-map keys; created on the first one. */
+    CBMHashTable *typed_only;
     /* VB.NET: ASCII-folded name -> the by_name spelling it was registered
      * under (key and value owned). Filled only by VB.NET definitions and read
      * only by a VB.NET lookup that found nothing under its own spelling, so
@@ -172,6 +175,11 @@ struct cbm_registry {
 static const char *simple_name(const char *qn) {
     const char *dot = strrchr(qn, '.');
     const char *seg = dot ? dot + SKIP_ONE : qn;
+    static const char conversion[] = "operator ";
+    const char *op = strstr(seg, conversion);
+    if (op && (op == seg || (op - seg >= 2 && op[-1] == ':' && op[-2] == ':'))) {
+        return op;
+    }
     /* Find the last "::" and, if it sits after the last '.', use the
      * segment following it. */
     const char *colons = NULL;
@@ -1186,6 +1194,33 @@ bool cbm_go_suppress_bare_init_bind(bool is_go, bool is_member, const char *name
     return false;
 }
 
+static bool go_is_test_file_path(const char *path) {
+    if (!path) {
+        return false;
+    }
+    const size_t suffix_len = strlen("_test.go");
+    size_t len = strlen(path);
+    return len >= suffix_len && strcmp(path + len - suffix_len, "_test.go") == 0;
+}
+
+bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
+                                      const char *target_file, const char *strategy) {
+    /* Go's go/build model compiles *_test.go files only into the package's
+     * test binary: a non-*_test.go file can never reference any definition
+     * declared in a *_test.go file (same package or cross-package).
+     * lsp_* answers are untouched: the sequential resolver emits them before
+     * its registry guards run (so refusing one here would split seq/parallel),
+     * and dropping a sole-mock lsp_interface_resolve without falling back to
+     * lsp_interface_dispatch would lose the interface call. */
+    if (lang != CBM_LANG_GO || !caller_file || !caller_file[0] || !target_file || !target_file[0]) {
+        return false;
+    }
+    if (strategy && strncmp(strategy, "lsp_", strlen("lsp_")) == 0) {
+        return false;
+    }
+    return go_is_test_file_path(target_file) && !go_is_test_file_path(caller_file);
+}
+
 /* Import-binding counterpart of the parameter guard above (#2127). An import
  * binds the identifier for the whole module; when that import is external it
  * never materializes, and the chain falls through to project-wide short-name
@@ -1630,7 +1665,8 @@ bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access,
 
 cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, const char *callee_text,
                                                    const char *target_label,
-                                                   const char *target_file_path) {
+                                                   const char *target_file_path,
+                                                   const char *caller_qn, const char *target_qn) {
     /* The short-name registry holds Field nodes, so a call spelled like some
      * struct member can resolve onto that Field. Three shapes are decided here:
      *   - a caller in another language: nothing but the spelling connects a
@@ -1643,8 +1679,11 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
      *   - a C or C++ member call (`cb.close(ctx)`, `text.size()`): the type of
      *     the object decides which struct's member is called, never the
      *     member name alone. The C LSP publishes owners in both modes.
-     * A bare C++ call keeps its resolution (a method body reaches its own
-     * members without a selector), and so does every other language. */
+     * A bare C++ call keeps its resolution from a method of the member's class
+     * (a method body reaches its own members without a selector), and a
+     * qualified one when its qualifier is that class (`Box::handler(x)`);
+     * `handle(x)` in another class or `std::string(x)` names no member.
+     * Every other language keeps its resolution. */
     if (!target_label || strcmp(target_label, "Field") != 0) {
         return CBM_FIELD_CALL_KEEP;
     }
@@ -1663,7 +1702,40 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
     if (callee_text && (strchr(callee_text, '.') || strstr(callee_text, "->"))) {
         return CBM_FIELD_CALL_BY_OWNER;
     }
-    return caller_lang == CBM_LANG_C ? CBM_FIELD_CALL_DROP : CBM_FIELD_CALL_KEEP;
+    if (caller_lang == CBM_LANG_C) {
+        return CBM_FIELD_CALL_DROP;
+    }
+    const char *name_dot = target_qn ? strrchr(target_qn, '.') : NULL;
+    const char *owner = NULL;
+    size_t owner_len = 0;
+    if (name_dot) {
+        owner = name_dot;
+        while (owner > target_qn && owner[-1] != '.') {
+            owner--;
+        }
+        owner_len = (size_t)(name_dot - owner);
+    }
+    const char *colons = NULL;
+    for (const char *p = callee_text; p && (p = strstr(p, "::")) != NULL; p += 2) {
+        colons = p;
+    }
+    const char *scope = colons ? callee_text : caller_qn;
+    const char *scope_end = colons ? colons : (caller_qn ? caller_qn + strlen(caller_qn) : NULL);
+    for (const char *seg = scope; owner_len > 0 && seg && seg < scope_end;) {
+        const char *sep = seg;
+        while (sep < scope_end && *sep != '.' && *sep != ':') {
+            sep++;
+        }
+        if ((size_t)(sep - seg) == owner_len && strncmp(seg, owner, owner_len) == 0 &&
+            (!colons || sep == scope_end)) {
+            return CBM_FIELD_CALL_KEEP;
+        }
+        seg = sep;
+        while (seg < scope_end && (*seg == '.' || *seg == ':')) {
+            seg++;
+        }
+    }
+    return owner_len > 0 ? CBM_FIELD_CALL_DROP : CBM_FIELD_CALL_KEEP;
 }
 
 bool cbm_c_arrow_member_call(CBMLanguage caller_lang, const char *callee_text) {
@@ -1818,6 +1890,7 @@ void cbm_registry_free(cbm_registry_t *r) {
         cbm_ht_free(r->swift_overloads);
     }
     swift_owners_free(r->swift_owners);
+    cbm_ht_free(r->typed_only); /* keys borrowed from exact */
     if (r->vb_folded) {
         cbm_ht_foreach(r->vb_folded, free_vb_folded, NULL);
         cbm_ht_free(r->vb_folded);
@@ -2224,6 +2297,53 @@ void cbm_registry_add_qn_only(cbm_registry_t *r, const char *qualified_name, con
     (void)registry_add_exact(r, qualified_name, label);
 }
 
+/* ── Name-strategy exclusion ─────────────────────────────────────────
+ * A definition an extractor adds for typed rules alone (cbm.h
+ * CBM_PROP_TYPED_ONLY) is reached through typed rules only. It is held in the exact
+ * map, so a typed resolver's target resolves to its node, and in this set; it
+ * is never in the short-name index, so unique_name, suffix_match,
+ * qualified_suffix, field_type_hint and fuzzy never see it, and in the textual
+ * strategies that read the exact map (import map, same module) a lookup that
+ * lands on it is a miss, so each goes on to its own fallback
+ * (import_map_suffix, the suffix retry). The name strategies therefore answer
+ * exactly as they do without the node, in every language. */
+void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label) {
+    if (!r || !qualified_name || !label) {
+        return;
+    }
+    const char *owned = registry_add_exact(r, qualified_name, label);
+    if (!owned) {
+        return;
+    }
+    if (!r->typed_only) {
+        r->typed_only = cbm_ht_create(CBM_SZ_64);
+        if (!r->typed_only) {
+            return;
+        }
+    }
+    cbm_ht_set(r->typed_only, owned, (void *)owned);
+}
+
+static bool registry_is_typed_only(const cbm_registry_t *r, const char *qualified_name) {
+    return r->typed_only && qualified_name && cbm_ht_get(r->typed_only, qualified_name) != NULL;
+}
+
+bool cbm_def_props_typed_only(const char *const *extra_props) {
+    for (const char *const *kv = extra_props; kv && kv[0] && kv[SKIP_ONE]; kv += PAIR_LEN) {
+        if (strcmp(kv[0], CBM_PROP_TYPED_ONLY) == 0 &&
+            strcmp(kv[SKIP_ONE], CBM_TYPED_ONLY_TRUE) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cbm_node_props_typed_only(const char *properties_json) {
+    /* The key as the definition passes write it: "typed_only":"true". */
+    return properties_json && strstr(properties_json, "\"" CBM_PROP_TYPED_ONLY
+                                                      "\":\"" CBM_TYPED_ONLY_TRUE "\"") != NULL;
+}
+
 bool cbm_def_props_generated(const char *const *extra_props) {
     for (const char *const *kv = extra_props; kv && kv[0] && kv[SKIP_ONE]; kv += PAIR_LEN) {
         if (strcmp(kv[0], CBM_PROP_GENERATED) == 0) {
@@ -2297,7 +2417,10 @@ const char *cbm_registry_resolve_python_class_body_base(const cbm_registry_t *r,
         return NULL;
     }
     const char *owned = cbm_ht_get_key(r->exact, sibling);
-    if (!owned || !cbm_label_is_type_like(cbm_registry_label_of(r, owned))) {
+    /* The base is spelled by its name: never a definition only typed rules
+     * reach (CBM_PROP_TYPED_ONLY). */
+    if (!owned || !cbm_label_is_type_like(cbm_registry_label_of(r, owned)) ||
+        registry_is_typed_only(r, owned)) {
         return NULL;
     }
     const cbm_gbuf_node_t *cls = cbm_gbuf_find_by_qn(gb, class_qn);
@@ -2425,7 +2548,7 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
      * degraded to edges onto the signal variables themselves). #1000 */
     if (!suffix || !suffix[0]) {
         const char *direct = cbm_ht_get_key(r->exact, resolved);
-        if (direct) {
+        if (direct && !registry_is_typed_only(r, direct)) {
             return (cbm_resolution_t){direct, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
         }
     }
@@ -2440,7 +2563,8 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
                          resolved, suffix);
         stored_key =
             n > 0 && n < (int)sizeof(candidate) ? cbm_ht_get_key(r->exact, candidate) : NULL;
-        if (stored_key) {
+        /* A typed-only companion member is a miss, as below. */
+        if (stored_key && !registry_is_typed_only(r, stored_key)) {
             return (cbm_resolution_t){stored_key, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
         }
     }
@@ -2449,9 +2573,11 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
     } else {
         snprintf(candidate, sizeof(candidate), "%s.%s", resolved, prefix);
     }
-    /* Use cbm_ht_get_key to get the persistent heap-owned key string */
+    /* Use cbm_ht_get_key to get the persistent heap-owned key string. A
+     * typed-only definition (cbm_registry_add_typed_only) is a miss here, as
+     * if it were not defined: the suffix fallback below still runs. */
     stored_key = cbm_ht_get_key(r->exact, candidate);
-    if (stored_key) {
+    if (stored_key && !registry_is_typed_only(r, stored_key)) {
         return (cbm_resolution_t){stored_key, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
     }
 
@@ -2503,7 +2629,10 @@ static const char *same_module_candidate(const cbm_registry_t *r, const char *mo
         memcpy(candidate, module_qn, scope_len);
         candidate[scope_len] = '.';
         memcpy(candidate + scope_len + 1, name, name_len + 1);
-        return cbm_ht_get_key(r->exact, candidate);
+        /* A typed-only definition is a miss, as if it were not defined: the
+         * suffix retry still runs (cbm_registry_add_typed_only). */
+        const char *hit = cbm_ht_get_key(r->exact, candidate);
+        return hit && !registry_is_typed_only(r, hit) ? hit : NULL;
     }
     qn_array_t *arr = (qn_array_t *)cbm_ht_get(r->by_name, simple_name(name));
     if (!arr)
@@ -3335,18 +3464,20 @@ static bool type_receiver_blind(const qn_array_t *arr, const char *callee_name, 
 }
 
 /* The same-name candidates without the members -- Field and Method nodes --
- * in `view` (backed by the caller's buffers, at most REG_MAX_CANDIDATES
+ * or, when `members` is false, without the free Function nodes, in `view`
+ * (backed by the caller's buffers, at most REG_MAX_CANDIDATES
  * entries). Every entry of a non-empty bucket has its stored verdict and
  * language (index_under_name), and the view carries them over. */
-static void candidates_without_members(const cbm_registry_t *r, const qn_array_t *arr,
-                                       qn_array_t *view, char **items, uint8_t *is_test,
-                                       uint8_t *lang) {
+static void candidates_without(const cbm_registry_t *r, const qn_array_t *arr, bool members,
+                               qn_array_t *view, char **items, uint8_t *is_test, uint8_t *lang) {
     const uint8_t *flags = qn_test_flags(arr);
     const uint8_t *langs = qn_lang_flags(arr);
     int n = 0;
     for (int i = 0; i < arr->count; i++) {
         const char *label = cbm_registry_label_of(r, arr->items[i]);
-        if (label && (strcmp(label, "Field") == 0 || strcmp(label, "Method") == 0)) {
+        bool member = label && (strcmp(label, "Field") == 0 || strcmp(label, "Method") == 0);
+        bool free_function = label && strcmp(label, "Function") == 0;
+        if (members ? member : free_function) {
             continue;
         }
         items[n] = arr->items[i];
@@ -3573,12 +3704,13 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
         }
         return empty_result(); /* unresolvably ambiguous — see REG_MAX_CANDIDATES */
     }
-    if (skip_members) {
+    bool member_call = (lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && strchr(callee_name, '.');
+    if (skip_members || member_call) {
         qn_array_t view;
         char *view_items[REG_MAX_CANDIDATES];
         uint8_t view_test[REG_MAX_CANDIDATES];
         uint8_t view_lang[REG_MAX_CANDIDATES];
-        candidates_without_members(r, arr, &view, view_items, view_test, view_lang);
+        candidates_without(r, arr, skip_members, &view, view_items, view_test, view_lang);
         if (view.count == 0) {
             return empty_result();
         }
@@ -3624,7 +3756,10 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
         snprintf(prefix, sizeof(prefix), "%s", callee_name);
     }
 
-    /* Strategy 1: import map */
+    /* Strategy 1: import map. Strategies 1 and 2 read the exact map, which
+     * holds typed-only definitions for the typed resolvers: inside both, a
+     * lookup that lands on one is a miss, so each goes on to its own fallback
+     * exactly as it does without the definition (cbm_registry_add_typed_only). */
     cbm_resolution_t res =
         resolve_import_map(r, prefix, suffix, import_map_keys, import_map_vals, import_map_count);
     if (!(res.qualified_name && res.qualified_name[0])) {
@@ -4282,6 +4417,9 @@ static void swift_return_type_collect(const cbm_gbuf_node_t *node, swift_owners_
 
 static void swift_owner_collect(const cbm_gbuf_node_t *node, void *userdata) {
     swift_owners_t *index = userdata;
+    if (!cbm_gbuf_node_name_lookup(node)) {
+        return; /* owners are found by their spelled type path: never a typed-only node */
+    }
     swift_return_type_collect(node, index);
     if (!node->file_path || !node->properties_json ||
         (!strstr(node->properties_json, "\"swift_type_path\"") &&
@@ -5594,6 +5732,13 @@ static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *c
         res = vb_resolve_folded(r, res, callee_name, module_qn, import_map_keys, import_map_vals,
                                 import_map_count, scope_len, skip_members, lang, caller_test);
     }
+    const char *chosen_label = res.qualified_name && res.qualified_name[0]
+                                   ? cbm_registry_label_of(r, res.qualified_name)
+                                   : NULL;
+    if ((lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && callee_name &&
+        strchr(callee_name, '.') && chosen_label && strcmp(chosen_label, "Function") == 0) {
+        res = empty_result();
+    }
     return res;
 }
 
@@ -6228,7 +6373,10 @@ static const cbm_gbuf_node_t *go_resolve_wrapped_ref(
                              (int)(oqn_dot - outer_node->qualified_name),
                              outer_node->qualified_name, member);
             if (n > 0 && (size_t)n < sizeof(sibling_qn)) {
-                const cbm_gbuf_node_t *sib = cbm_gbuf_find_by_qn(gbuf, sibling_qn);
+                /* A composed QN is a name guess: a typed-only node is absent
+                 * here, so the package fallback below decides as on a graph
+                 * without it (cbm_registry_add_typed_only). */
+                const cbm_gbuf_node_t *sib = cbm_gbuf_find_named_by_qn(gbuf, sibling_qn);
                 if (sib && sib->label && strcmp(sib->label, "Method") == 0) {
                     return sib;
                 }
@@ -6441,7 +6589,9 @@ cbm_resolution_t cbm_registry_resolve_lexical(const cbm_registry_t *r, const cha
             int n = snprintf(candidate, sizeof(candidate), "%s.%s", scope, callee_name);
             const char *stored_key =
                 n > 0 && (size_t)n < sizeof(candidate) ? cbm_ht_get_key(r->exact, candidate) : NULL;
-            if (stored_key) {
+            /* A typed-only definition is a miss, as if it were not defined: the
+             * walk goes on outward (cbm_registry_add_typed_only). */
+            if (stored_key && !registry_is_typed_only(r, stored_key)) {
                 return (cbm_resolution_t){stored_key, "lexical_scope", CONF_LEXICAL_SCOPE,
                                           REG_RESOLVED};
             }

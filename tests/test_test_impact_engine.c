@@ -10,6 +10,7 @@
 #include "test_framework.h"
 #include "test_helpers.h"
 
+#include "cbm.h" /* cbm_extract_test_mark_typed_only */
 #include "cli/cli.h"
 #include "foundation/compat.h"
 #include "foundation/platform.h"
@@ -540,6 +541,63 @@ TEST(test_impact_engine_chained_roles_select_both_spawners) {
     ASSERT_FALSE(tie_suite_has(json, "alpha", "STATIC"));
     free(json);
     tie_close(&fx);
+    PASS();
+}
+
+/* A role's handler is found by its bare name (te_role_handler): the one
+ * Function of that name in a test or runner file. A second function of that
+ * name in another test file makes it ambiguous and every test runs. The
+ * rule for bare-name lookups, unmarked nodes first: when that second
+ * function is a typed-only node (cbm.h CBM_PROP_TYPED_ONLY; here set by the
+ * language-neutral extraction seam), the lookup returns the unmarked node:
+ * the handler is found and the change selects the role's spawners, as
+ * without the namesake. */
+static const char tie_roles_matrix_namesake[] =
+    "int spawn_probe_helper(void) {\n"
+    "    const char *argv1 = \"__fx_probe_role\";\n"
+    "    return argv1[0] == '_' ? 0 : 1;\n"
+    "}\n"
+    "static int role_probe(int argc, char **argv) {\n"
+    "    return argc;\n"
+    "}\n"
+    "TEST(matrix_via_helper) {\n"
+    "    return spawn_probe_helper() + role_probe(0, 0);\n"
+    "}\n"
+    "SUITE(matrix) {\n"
+    "    RUN_TEST(matrix_via_helper);\n"
+    "}\n";
+
+TEST(test_impact_engine_role_handler_ignores_a_typed_only_namesake) {
+    static const char *const mark[] = {"test_matrix.role_probe", NULL};
+    bool run_all[2] = {false, false};
+    bool beta[2] = {false, false};
+    for (int marked = 0; marked < 2; marked++) {
+        tie_fixture_t fx;
+        const char *const files[] = {"tests/test_main.c",   tie_roles_main,
+                                     "tests/test_beta.c",   tie_roles_beta,
+                                     "tests/test_matrix.c", tie_roles_matrix_namesake,
+                                     "src/lib.c",           tie_roles_lib};
+        ASSERT_TRUE(tie_open_files(&fx, files, 4));
+        ASSERT_TRUE(tie_write(&fx, "src/lib.c",
+                              "int lib_value(void) {\n    return 1 + 0;\n}\n"
+                              "int lib_other(void) {\n    return 2;\n}\n"
+                              "int lib_third(void) {\n    return 3;\n}\n"));
+        ASSERT_TRUE(tie_commit(&fx, "change lib_value"));
+        cbm_extract_test_mark_typed_only(marked ? mark : NULL);
+        char *json = tie_answer(&fx);
+        cbm_extract_test_mark_typed_only(NULL);
+        ASSERT_NOT_NULL(json);
+        run_all[marked] = tie_top_decision(json, "run_all");
+        beta[marked] = tie_suite_has(json, "beta", "STATIC");
+        if (marked && (run_all[1] || !beta[1])) {
+            printf("  %.1600s\n", json);
+        }
+        free(json);
+        tie_close(&fx);
+    }
+    ASSERT_TRUE(run_all[0]); /* unmarked namesake: the handler is ambiguous */
+    ASSERT_FALSE(run_all[1]);
+    ASSERT_TRUE(beta[1]); /* spawns the probe role */
     PASS();
 }
 
@@ -1455,15 +1513,46 @@ TEST(test_impact_engine_spawning_tests_follow_main) {
     PASS();
 }
 
+/* The spawn lift asks whether ANY `main` the walk reached is the product's
+ * entry (te_spawn_lift: more, never fewer). A typed-only production main (here
+ * marked by the language-neutral extraction seam) is such a main, also when an
+ * unmarked `main` the walk never reaches stands beside it: the spawning test is
+ * still selected. */
+TEST(test_impact_engine_spawn_lift_counts_a_typed_only_main) {
+    static const char *const mark[] = {"src.main.main", NULL};
+    const char *const extra[] = {"src/main.c", tie_spawn_main, "tests/test_beta.c", tie_spawn_beta,
+                                 "tools/gen.c", "int main(void) {\n    return 0;\n}\n"};
+    tie_fixture_t fx;
+    ASSERT_TRUE(tie_open_files(&fx, extra, 3));
+    ASSERT_TRUE(tie_write(&fx, "src/lib.c",
+                          "int lib_value(void) {\n    return 1 + 0;\n}\n"
+                          "int lib_other(void) {\n    return 2;\n}\n"));
+    ASSERT_TRUE(tie_commit(&fx, "change lib_value"));
+    cbm_extract_test_mark_typed_only(mark);
+    char *json = tie_answer(&fx);
+    cbm_extract_test_mark_typed_only(NULL);
+    ASSERT_NOT_NULL(json);
+    bool beta = tie_suite_has(json, "beta", "STATIC");
+    if (!beta) {
+        printf("  %.900s\n", json);
+    }
+    free(json);
+    tie_close(&fx);
+    ASSERT_TRUE(beta);
+    PASS();
+}
+
 SUITE(test_impact_engine) {
     RUN_TEST(test_impact_engine_variant_tests_are_one_test);
     RUN_TEST(test_impact_engine_platform_variants_reach_each_others_callers);
     RUN_TEST(test_impact_engine_spawning_tests_follow_main);
+    RUN_TEST(test_impact_engine_spawn_lift_counts_a_typed_only_main);
     RUN_TEST(test_impact_engine_reached_suites_carry_static);
     RUN_TEST(test_impact_engine_macro_registered_tests_select_their_suite);
     RUN_TEST(test_impact_engine_rules_unmapped_and_empty);
     RUN_TEST(test_impact_engine_path_key_selects_naming_tests_or_ignores);
     RUN_TEST(test_impact_engine_role_reach_selects_its_spawners);
+    RUN_TEST(test_impact_engine_role_handler_ignores_a_typed_only_namesake);
     RUN_TEST(test_impact_engine_chained_roles_select_both_spawners);
     RUN_TEST(test_impact_engine_unspawned_role_and_main_still_run_all);
     RUN_TEST(test_impact_engine_role_with_two_literals_selects_both_spawners);

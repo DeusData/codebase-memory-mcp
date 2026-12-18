@@ -2117,7 +2117,7 @@ static bool python_import_module_in_project(const cbm_pipeline_ctx_t *ctx, const
     }
     *dot = '\0';
     char *qn = cbm_pipeline_resolve_module(ctx, source_rel, part);
-    bool found = qn && cbm_gbuf_find_by_qn(ctx->gbuf, qn) != NULL;
+    bool found = qn && cbm_gbuf_find_named_by_qn(ctx->gbuf, qn) != NULL;
     safe_free(qn);
     return found;
 }
@@ -2214,21 +2214,6 @@ static const char *path_leaf(const char *path) {
 
 static bool node_in_php_file(const cbm_gbuf_node_t *n) {
     return n && n->file_path && cbm_language_for_filename(path_leaf(n->file_path)) == CBM_LANG_PHP;
-}
-
-static bool is_header_include(const char *path) {
-    if (!path || !path[0]) {
-        return false;
-    }
-    static const char *header_exts[] = {".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", NULL};
-    for (const char **ext = header_exts; *ext; ext++) {
-        size_t path_len = strlen(path);
-        size_t ext_len = strlen(*ext);
-        if (path_len > ext_len && strcmp(path + path_len - ext_len, *ext) == 0) {
-            return true;
-        }
-    }
-    return false;
 }
 
 static bool is_c_family_source(const char *source_rel) {
@@ -2354,7 +2339,7 @@ static const cbm_gbuf_node_t *resolve_header_include(const cbm_pipeline_ctx_t *c
                                                      const char *source_rel,
                                                      const char *source_file_qn,
                                                      const char *module_path) {
-    if (!is_c_family_source(source_rel) || !is_header_include(module_path)) {
+    if (!is_c_family_source(source_rel)) {
         return NULL;
     }
 
@@ -2466,7 +2451,7 @@ static const cbm_gbuf_node_t *resolve_sibling_file(const cbm_pipeline_ctx_t *ctx
         if (!qn) {
             continue;
         }
-        const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(ctx->gbuf, qn);
+        const cbm_gbuf_node_t *n = cbm_gbuf_find_named_by_qn(ctx->gbuf, qn);
         free(qn);
         if (n && (!php_only || node_in_php_file(n)) && import_targetable_label(n->label) &&
             (!source_file_qn || !n->qualified_name ||
@@ -2538,7 +2523,7 @@ static const cbm_gbuf_node_t *prefer_import_member(const cbm_pipeline_ctx_t *ctx
     }
     char member_qn[CBM_SZ_512];
     snprintf(member_qn, sizeof(member_qn), "%s.%s", target->qualified_name, sym);
-    const cbm_gbuf_node_t *member = cbm_gbuf_find_by_qn(ctx->gbuf, member_qn);
+    const cbm_gbuf_node_t *member = cbm_gbuf_find_named_by_qn(ctx->gbuf, member_qn);
     if (member && (!php_only || node_in_php_file(member)) &&
         import_targetable_label(member->label) && strcmp(member->label, "Module") != 0 &&
         strcmp(member->label, "File") != 0) {
@@ -2953,7 +2938,7 @@ static const cbm_gbuf_node_t *resolve_scala_namespace_import(const cbm_pipeline_
                 }
                 return NULL;
             }
-            const cbm_gbuf_node_t *scoped = cbm_gbuf_find_by_qn(ctx->gbuf, member_qn);
+            const cbm_gbuf_node_t *scoped = cbm_gbuf_find_named_by_qn(ctx->gbuf, member_qn);
             if (scoped && scoped->label && import_targetable_label(scoped->label)) {
                 return scoped;
             }
@@ -3005,7 +2990,7 @@ static const char *psr4_member_in_file(const cbm_gbuf_t *gbuf, const char *file_
         if (w <= 0 || (size_t)w >= sizeof(qn)) {
             return NULL;
         }
-        const cbm_gbuf_node_t *m = cbm_gbuf_find_by_qn(gbuf, qn);
+        const cbm_gbuf_node_t *m = cbm_gbuf_find_named_by_qn(gbuf, qn);
         return m ? m->qualified_name : NULL;
     }
     return NULL;
@@ -3124,7 +3109,7 @@ static const cbm_gbuf_node_t *resolve_module_prefixes(const cbm_pipeline_ctx_t *
             const char *path = form ? mod_rs : work;
             char *rqn = rust_tree ? cbm_pipeline_fqn_module(ctx->project_name, path)
                                   : cbm_pipeline_resolve_module(ctx, source_rel, path);
-            const cbm_gbuf_node_t *n = rqn ? cbm_gbuf_find_by_qn(ctx->gbuf, rqn) : NULL;
+            const cbm_gbuf_node_t *n = rqn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, rqn) : NULL;
             free(rqn);
             if (n && (!php_only || node_in_php_file(n)) && import_targetable_label(n->label) &&
                 (!source_file_qn || !n->qualified_name ||
@@ -3671,7 +3656,9 @@ static const cbm_gbuf_node_t *resolve_import_after_path(
      * path loop, which re-enters resolve_module with a DIFFERENT, shortened
      * string that the original import never named. */
     char *target_qn = cbm_pipeline_resolve_module(ctx, source_rel, imp->module_path);
-    const cbm_gbuf_node_t *target = target_qn ? cbm_gbuf_find_by_qn(ctx->gbuf, target_qn) : NULL;
+    /* An import names its target: never a node only typed rules reach. */
+    const cbm_gbuf_node_t *target =
+        target_qn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, target_qn) : NULL;
     free(target_qn);
     if (target && (!php_only || node_in_php_file(target))) {
         return prefer_import_member(ctx, imp, target, php_only);
@@ -4153,6 +4140,12 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
         resolve_header_include(ctx, source_rel, source_file_qn, imp->module_path);
     if (header_target) {
         return header_target;
+    }
+    if (is_c_family_source(source_rel)) {
+        const cbm_gbuf_node_t *t =
+            resolve_import_strategies(ctx, source_rel, source_file_qn, imp, namespace_map, src_lang,
+                                      false, language, scala_index);
+        return t && t->label && strcmp(t->label, "File") == 0 ? t : NULL;
     }
 
     /* PHP class imports covered by a composer psr-4 prefix name exactly one
@@ -4681,7 +4674,7 @@ int cbm_pipeline_php_create_import_edges(cbm_pipeline_ctx_t *ctx, const CBMFileR
         cbm_php_vendor_names_t check = {0};
         if (props && php_read_binding_snapshot(ctx->gbuf, file, result, props, &check)) {
             /* Failure leaves the earlier completion bit disabled. */
-            (void)cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)file, props);
+            (void)cbm_gbuf_node_set_properties_json(ctx->gbuf, (cbm_gbuf_node_t *)file, props);
         }
         cbm_pipeline_php_vendor_names_free(&check);
         free(props);
@@ -4831,7 +4824,7 @@ static void file_node_set_package(const cbm_pipeline_ctx_t *ctx, const char *fil
     if (n < 0 || n >= (int)sizeof(json)) {
         return;
     }
-    cbm_gbuf_node_set_properties_json(node, json);
+    cbm_gbuf_node_set_properties_json(ctx->gbuf, node, json);
 }
 
 /* ── Namespace map ───────────────────────────────────────────────── */
@@ -5050,7 +5043,8 @@ static void scala_index_note_package_file(cbm_scala_index_t *index, const char *
 static void scala_index_visit_node(const cbm_gbuf_node_t *node, void *ud) {
     scala_index_build_t *b = ud;
     if (!node || !node->qualified_name || !node->file_path || !node->name ||
-        !import_targetable_label(node->label) || strcmp(node->label, "Module") == 0) {
+        !import_targetable_label(node->label) || strcmp(node->label, "Module") == 0 ||
+        !cbm_gbuf_node_name_lookup(node)) { /* imports name it: never a typed-only node */
         return;
     }
     const scala_file_entry_t *fe =
