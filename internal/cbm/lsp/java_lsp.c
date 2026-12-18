@@ -1386,14 +1386,10 @@ static const char *java_resolve_type_name_in(JavaLSPContext *ctx, const char *na
     }
 
     /* 1. Same package — registry types whose QN ends with .name. */
-    if (ctx->module_qn && ctx->module_qn[0]) {
-        char buf[JAVA_LSP_BUF];
-        int n = snprintf(buf, sizeof(buf), "%s.%s", ctx->module_qn, name);
-        if (n > 0 && (size_t)n < sizeof(buf)) {
-            if (cbm_registry_lookup_type(ctx->registry, buf)) {
-                return cbm_arena_strdup(ctx->arena, buf);
-            }
-        }
+    const char *same_package =
+        cbm_registry_type_under(ctx->registry, ctx->arena, ctx->module_qn, name);
+    if (same_package) {
+        return same_package;
     }
 
     /* 2. Single-type imports: an import binds the name, so nothing below
@@ -1422,14 +1418,10 @@ static const char *java_resolve_type_name_in(JavaLSPContext *ctx, const char *na
 
     /* 3. Java package prefix. A type of the own package shadows every
      * on-demand import, java.lang's included (JLS 6.4.1). */
-    if (ctx->package_name && ctx->package_name[0]) {
-        char buf[JAVA_LSP_BUF];
-        int n = snprintf(buf, sizeof(buf), "%s.%s", ctx->package_name, name);
-        if (n > 0 && (size_t)n < sizeof(buf)) {
-            if (cbm_registry_lookup_type(ctx->registry, buf)) {
-                return cbm_arena_strdup(ctx->arena, buf);
-            }
-        }
+    const char *own_package =
+        cbm_registry_type_under(ctx->registry, ctx->arena, ctx->package_name, name);
+    if (own_package) {
+        return own_package;
     }
 
     /* 4. java.lang auto-import. Try registered first, then the conventional QN. */

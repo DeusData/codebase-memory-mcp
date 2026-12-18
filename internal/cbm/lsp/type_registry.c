@@ -1,5 +1,6 @@
 #include "type_registry.h"
 #include "lsp_work.h"
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -489,6 +490,24 @@ void cbm_registry_types_by_short_name_chain(const CBMTypeRegistry *head, const c
     cbm_registry_types_by_short_name(head, short_name, out);
     out->chain = true;
     out->shadow = head;
+}
+
+size_t cbm_qn_shared_tail(const char *a, const char *b) {
+    if (!a || !b) {
+        return 0;
+    }
+    size_t alen = strlen(a);
+    size_t i = alen;
+    size_t j = strlen(b);
+    while (i > 0 && j > 0 && a[i - 1] == b[j - 1]) {
+        i--;
+        j--;
+    }
+    while (i < alen && ((i > 0 && a[i - 1] != '.') || (j > 0 && b[j - 1] != '.'))) {
+        i++;
+        j++;
+    }
+    return alen - i;
 }
 
 void cbm_registry_all_types_chain(const CBMTypeRegistry *head, CBMTypeShortIter *out) {
@@ -1164,6 +1183,20 @@ int cbm_registry_lookup_funcs(const CBMTypeRegistry *reg, const char *qualified_
         }
     }
     return 0;
+}
+
+const char *cbm_registry_type_under(const CBMTypeRegistry *reg, CBMArena *arena, const char *prefix,
+                                    const char *name) {
+    enum { QN_BUF = 4096 };
+    char buf[QN_BUF];
+    if (!prefix || !prefix[0] || !name) {
+        return NULL;
+    }
+    int n = snprintf(buf, sizeof(buf), "%s.%s", prefix, name);
+    if (n <= 0 || (size_t)n >= sizeof(buf) || !cbm_registry_lookup_type(reg, buf)) {
+        return NULL;
+    }
+    return cbm_arena_strdup(arena, buf);
 }
 
 const CBMRegisteredType *cbm_registry_resolve_alias(const CBMTypeRegistry *reg,
