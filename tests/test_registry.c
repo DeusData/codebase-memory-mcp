@@ -4762,6 +4762,50 @@ TEST(crossfile_hint) {
     PASS();
 }
 
+TEST(crossfile_nested_package_base) {
+    char dir[256], db[320], pkg[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    const char *dirs[] = {"suite", "suite/checks", "elsewhere", "elsewhere/checks"};
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        snprintf(pkg, sizeof(pkg), "%s/%s", dir, dirs[i]);
+        ASSERT_EQ(cbm_mkdir(pkg), 0);
+    }
+    tmb_write(dir, "suite/checks/__init__.py", "# package\n");
+    tmb_write(dir, "elsewhere/checks/__init__.py", "# different package\n");
+    const char *base = "import unittest\nclass Report(unittest.TestResult):\n"
+                       "    def record(self): return 1\n";
+    tmb_write(dir, "suite/checks/result.py", base);
+    tmb_write(dir, "elsewhere/checks/result.py", base);
+    tmb_write(dir, "suite/checks/runner.py",
+              "from checks import result\n"
+              "class Reporter(result.Report):\n"
+              "    def dispatch(self): return super(Reporter, self).record()\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type=?1 AND s.file_path='suite/checks/runner.py' "
+            "AND t.file_path=?2";
+        int imp = tmb_int(db, sql, "IMPORTS", "suite/checks/result.py");
+        int good = tmb_int(db, sql, "CALLS", "suite/checks/result.py");
+        int bad = tmb_int(db, sql, "CALLS", "elsewhere/checks/result.py") +
+                  tmb_int(db, sql, "IMPORTS", "elsewhere/checks/result.py");
+        if (rc || (parallel && workers <= 1) || imp != 1 || good != 1 || bad) {
+            printf("\n nested workers %d imports %d methods %d decoy %d\n", workers, imp, good,
+                   bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_constructed_field) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -5721,6 +5765,7 @@ SUITE(registry) {
     RUN_TEST(resolve_import_lua_full_routes);
     RUN_TEST(crossfile_hint);
     RUN_TEST(crossfile_constructed_field);
+    RUN_TEST(crossfile_nested_package_base);
     RUN_TEST(crossfile_matrix);
     RUN_TEST(crossfile_deploy);
     RUN_TEST(crossfile_zig);

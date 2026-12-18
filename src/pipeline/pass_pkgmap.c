@@ -4113,6 +4113,42 @@ static const cbm_gbuf_node_t *resolve_php_declared_use(const cbm_pipeline_ctx_t 
     return hit;
 }
 
+/* In a nested package the import spelling omits its source root.
+ * For "from pkg import part" inside pkg, require both the package
+ * initializer and the exact sibling module. Never match a bare stem. */
+static const cbm_gbuf_node_t *python_package_sibling(const cbm_pipeline_ctx_t *ctx,
+                                                     const char *source, const CBMImport *imp) {
+    const char *slash = source ? strrchr(source, '/') : NULL;
+    const char *dot = strchr(imp->module_path, '.');
+    if (!slash || !dot || dot == imp->module_path || !dot[1] || !imp->local_name ||
+        strcmp(dot + 1, imp->local_name) || strpbrk(dot + 1, "./\\") || imp->py_optional_module)
+        return NULL;
+    size_t dir = (size_t)(slash - source);
+    size_t pkg = (size_t)(dot - imp->module_path);
+    char file[CBM_SZ_1K];
+    if (dir >= sizeof(file) || dir <= pkg || source[dir - pkg - 1] != '/' ||
+        memcmp(source + dir - pkg, imp->module_path, pkg))
+        return NULL;
+    int n = snprintf(file, sizeof(file), "%.*s/__init__.py", (int)dir, source);
+    if (n <= 0 || (size_t)n >= sizeof(file))
+        return NULL;
+    char *qn = cbm_pipeline_fqn_compute(ctx->project_name, file, "__file__");
+    const cbm_gbuf_node_t *init = qn ? cbm_gbuf_find_by_qn(ctx->gbuf, qn) : NULL;
+    safe_free(qn);
+    if (!init || !init->file_path || strcmp(init->file_path, file))
+        return NULL;
+    n = snprintf(file, sizeof(file), "%.*s/%s.py", (int)dir, source, dot + 1);
+    if (n <= 0 || (size_t)n >= sizeof(file) || !strcmp(file, source))
+        return NULL;
+    qn = cbm_pipeline_fqn_module(ctx->project_name, file);
+    const cbm_gbuf_node_t *module = qn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, qn) : NULL;
+    safe_free(qn);
+    return module && module->file_path && !strcmp(module->file_path, file) &&
+                   !strcmp(module->label, "Module")
+               ? module
+               : NULL;
+}
+
 /* Match a complete dotted module spelling against its source path.
  * Relative and search-path imports need separate evidence. */
 static const cbm_gbuf_node_t *python_exact_module(const cbm_pipeline_ctx_t *ctx, const char *path) {
@@ -4141,6 +4177,11 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
         return NULL;
     }
 
+    if (language == CBM_LANG_PYTHON) {
+        const cbm_gbuf_node_t *sibling = python_package_sibling(ctx, source_rel, imp);
+        if (sibling)
+            return sibling;
+    }
     if (language == CBM_LANG_PYTHON && (imp->py_optional_module || imp->py_module_alias)) {
         const cbm_gbuf_node_t *module = python_exact_module(ctx, imp->module_path);
         /* A guarded import cannot fall through to a guess. A regular
