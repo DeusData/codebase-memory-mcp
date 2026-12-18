@@ -2269,6 +2269,61 @@ TEST(parallel_lsp_exact_index_handles_repeated_synthetic_occurrences_without_lin
 }
 
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+extern uint64_t cbm_js_walk_test_take(uint64_t *roots);
+
+TEST(parallel_js_wide_body_work) {
+    uint64_t prev = 0;
+    for (int n = 1024; n <= 4096; n *= 2) {
+        char *src = malloc(512 + n * 96);
+        ASSERT_NOT_NULL(src);
+        char *out = src;
+        out += sprintf(
+            out, "function run(){ function load(){ function invoke(cb){ cb(); } function cb(){} ");
+        for (int i = 0; i < n; i++)
+            out += sprintf(out, "plain(); invoke(cb); ");
+        out += sprintf(out, "return require('./source'); } const {open}=load(); open(); "
+                            "function small(){return require('./source');} ");
+        for (int i = 0; i < n; i++)
+            out += sprintf(out, "const {f%d}=small(); f%d(); ", i, i);
+        out += sprintf(out,
+                       "function make(){const end=()=>1; return end;} const end=make(); end(); }");
+        uint64_t roots;
+        cbm_js_walk_test_take(&roots);
+        CBMFileResult *r = cbm_extract_file(src, (int)(out - src), CBM_LANG_JAVASCRIPT, "test",
+                                            "wide.js", 0, NULL, NULL);
+        uint64_t work = cbm_js_walk_test_take(&roots);
+        ASSERT_NOT_NULL(r);
+        int callbacks = 0, ends = 0, invokes = 0, loads = 0;
+        for (int i = 0; i < r->calls.count; i++) {
+            const CBMCall *c = &r->calls.items[i];
+            if (!c->callee_name)
+                continue;
+            if (!strcmp(c->callee_name, "invoke"))
+                invokes++;
+            if (!strcmp(c->callee_name, "cb") && c->js_local_target)
+                callbacks++;
+            if (!strcmp(c->callee_name, "end") && c->js_local_target)
+                ends++;
+            if (c->js_loader && c->js_producer_call < 0)
+                loads++;
+        }
+        cbm_free_result(r);
+        free(src);
+        printf("JS wide n=%d work=%llu roots=%llu callbacks=%d ends=%d loads=%d\n", n,
+               (unsigned long long)work, (unsigned long long)roots, callbacks, ends, loads);
+        ASSERT_EQ(invokes, n);
+        ASSERT_EQ(callbacks, 1);
+        ASSERT_EQ(ends, 1);
+        ASSERT_EQ(loads, n + 1);
+        ASSERT_LTE(roots, 16);
+        ASSERT_LTE(2 * n, work);
+        if (prev)
+            ASSERT_LTE(work * 10, prev * 23);
+        prev = work;
+    }
+    PASS();
+}
+
 enum { CALL_REFERENCE_SCALE_OCCURRENCES = 128 };
 
 typedef struct {
@@ -7017,6 +7072,7 @@ SUITE(parallel) {
     RUN_TEST(parallel_lsp_long_exact_key_never_yields_legacy_target);
     RUN_TEST(parallel_lsp_exact_index_handles_repeated_synthetic_occurrences_without_linear_scan);
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+    RUN_TEST(parallel_js_wide_body_work);
     RUN_TEST(parallel_call_reference_lookup_rows_grow_linearly);
 #endif
     RUN_TEST(parallel_tsx_lexical_calls_issue3213);
