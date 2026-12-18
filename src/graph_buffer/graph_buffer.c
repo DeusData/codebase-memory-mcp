@@ -1565,14 +1565,14 @@ static const char *gb_partial_merge_node_props(cbm_gbuf_node_t *existing, const 
     if (!merged) {
         return arrival;
     }
-    cbm_free(CBM_MEM_CLASS_GBUF_STRING, existing->properties_json);
-    existing->properties_json = merged;
+    gb_node_set_props(existing, merged);
     return merged;
 }
 
 /* Keep the name index in step with the typed-only flag (cbm.h
  * CBM_PROP_TYPED_ONLY) of a node whose properties were replaced in place
- * (gb_swift_merge_node_props, cbm_gbuf_node_set_properties_json) while its
+ * (gb_swift_merge_node_props, gb_partial_merge_node_props,
+ * cbm_gbuf_node_set_properties_json) while its
  * name stayed. `was_named` is what gb_name_indexed said BEFORE the
  * replacement. */
 static void gb_name_index_resync(cbm_gbuf_t *gb, cbm_gbuf_node_t *node, bool was_named) {
