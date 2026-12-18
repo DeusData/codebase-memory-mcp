@@ -62,6 +62,9 @@ enum { CBM_CALLABLE_SIG_MAX = 200 };
  * -Wmissing-field-initializers. */
 CBMCallableIdentity cbm_callable_identity(CBMLanguage lang);
 
+/* Number of Erlang arguments or patterns, or -1 for an incomplete list. */
+int cbm_erlang_arity(TSNode node);
+
 /* Swift parameter defaults are call-resolution metadata, not graph identity.
  * Returns a bit per parameter; count > 64 is reported as 255. */
 uint64_t cbm_swift_default_mask(TSNode func_node, const char *source, uint8_t *count);

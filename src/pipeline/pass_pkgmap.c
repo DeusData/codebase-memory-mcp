@@ -4288,6 +4288,39 @@ static const cbm_gbuf_node_t *python_exact_module(const cbm_pipeline_ctx_t *ctx,
     return strcmp(file, ".py") == 0 ? node : NULL;
 }
 
+const cbm_gbuf_node_t *cbm_pipeline_beam_module(const cbm_gbuf_t *graph, const char *project,
+                                                const CBMHashTable *map, CBMLanguage lang,
+                                                const char *module) {
+    if (!graph || !project || !module || !*module)
+        return NULL;
+    if (lang == CBM_LANG_ELIXIR) {
+        /* Elixir can declare several modules per file. The graph indexes
+         * defmodule by its full name, including the namespace. */
+        const cbm_gbuf_node_t **hits = NULL;
+        int n = 0;
+        if (cbm_gbuf_find_by_name(graph, module, &hits, &n) != 0)
+            return NULL;
+        const char *path = NULL;
+        for (int i = 0; i < n; i++) {
+            const cbm_gbuf_node_t *hit = hits[i];
+            if (!hit || !hit->file_path || !hit->label || strcmp(hit->label, "Class") ||
+                cbm_language_for_filename(hit->file_path) != lang || !hit->properties_json ||
+                !strstr(hit->properties_json, "\"is_exported\":true"))
+                continue;
+            if (path)
+                return NULL;
+            path = hit->file_path;
+        }
+        return path ? cbm_pipeline_file_node(graph, project, path) : NULL;
+    }
+    const char *file = map ? cbm_ht_get(map, module) : NULL;
+    if (!file || strchr(file, '\n'))
+        return NULL;
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(graph, file);
+    return node && node->file_path && cbm_language_for_filename(node->file_path) == lang ? node
+                                                                                         : NULL;
+}
+
 const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t *ctx,
                                                         const char *source_rel,
                                                         const char *source_file_qn,
@@ -4298,6 +4331,11 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
         return NULL;
     }
 
+    if (language == CBM_LANG_ERLANG || language == CBM_LANG_ELIXIR) {
+        const cbm_gbuf_node_t *node = cbm_pipeline_beam_module(
+            ctx->gbuf, ctx->project_name, namespace_map, language, imp->module_path);
+        return node && (!source_rel || strcmp(node->file_path, source_rel)) ? node : NULL;
+    }
     if (language == CBM_LANG_RUST && namespace_map) {
         rust_use_t use;
         const cbm_gbuf_node_t *target = NULL;

@@ -42,8 +42,9 @@ typedef struct cbm_store_read_scope cbm_store_read_scope_t;
  *      re-extract.
  *   7  #2993: lsp_surface rows record the repository files a C-family file's
  *      #include lookup read (`included_files`); an incremental run
- *      re-extracts the file when one of them changes. */
-#define CBM_INDEX_FORMAT_VERSION 7
+ *      re-extracts the file when one of them changes.
+ *   8  Erlang function and caller identities include arity. */
+#define CBM_INDEX_FORMAT_VERSION 8
 #define CBM_STORE_CANCELLED (-3)
 #define CBM_STORE_SCAN_LIMIT (-4)
 #define CBM_STORE_CALLBACK_ERR (-5)

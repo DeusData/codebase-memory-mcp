@@ -22,6 +22,8 @@
 #include "graph_buffer/graph_buffer.h"
 #include "pipeline/include_path.h"
 #include "pipeline/import_binding.h"
+#include "discover/discover.h"
+#include "helpers.h"
 #include "pipeline/lsp_surface.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
@@ -546,6 +548,20 @@ void cbm_pipeline_site_bind_begin(cbm_site_file_t *sf, const cbm_pipeline_ctx_t 
     sf->memo = memo;
     sf->evidence = evidence;
     sf->file = CBM_NOT_FOUND;
+    if (result && (lang == CBM_LANG_ELIXIR || lang == CBM_LANG_ERLANG) && result->imports.count) {
+        sf->module_names = cbm_ht_create((uint32_t)result->imports.count);
+        for (int i = 0; sf->module_names && i < result->imports.count; i++) {
+            const CBMImport *imp = &result->imports.items[i];
+            if (imp->vis != CBM_VIS_NAMED || !imp->local_name || !imp->module_path)
+                continue;
+            const CBMImport *prior = cbm_ht_get(sf->module_names, imp->local_name);
+            if (!prior || (prior->module_path && strcmp(prior->module_path, imp->module_path))) {
+                static const CBMImport conflict;
+                cbm_ht_set(sf->module_names, imp->local_name,
+                           prior ? (void *)&conflict : (void *)imp);
+            }
+        }
+    }
     const cbm_site_scope_t *sc = ctx ? ctx->site_scope : NULL;
     const cbm_closure_lang_t *row = cbm_closure_lang(lang);
     if (sc && result && graph && rel && row) {
@@ -2461,8 +2477,106 @@ static cbm_site_answer_t sb_scala_call(cbm_site_file_t *sf, const CBMCall *call,
                      source, target, (int)(call - sf->result->calls.items), true);
 }
 
+static const cbm_gbuf_node_t *sb_module_target(const cbm_site_file_t *sf, const char *module,
+                                               const char *member) {
+    if (!sf->ctx)
+        return NULL;
+    const cbm_gbuf_node_t *decl = cbm_pipeline_beam_module(
+        sf->graph, sf->ctx->project_name, cbm_pipeline_get_nsmap(), sf->lang, module);
+    if (!decl)
+        return NULL;
+    CBMArena arena;
+    cbm_arena_init_lazy(&arena, CBM_SZ_4K);
+    const char *qn = cbm_fqn_compute(&arena, sf->ctx->project_name, decl->file_path, member);
+    const cbm_gbuf_node_t *target = qn ? cbm_gbuf_find_named_by_qn(sf->graph, qn) : NULL;
+    cbm_arena_destroy(&arena);
+    if (!target || !target->file_path || strcmp(target->file_path, decl->file_path) ||
+        strcmp(target->label, "Function") || !target->properties_json ||
+        !strstr(target->properties_json, "\"is_exported\":true"))
+        return NULL;
+    if (sf->lang == CBM_LANG_ELIXIR) {
+        char owner[SB_PATH_BUF];
+        int n = snprintf(owner, sizeof(owner), "\"parent_class\":\"%s\"", module);
+        if (n <= 0 || (size_t)n >= sizeof(owner) || !strstr(target->properties_json, owner))
+            return NULL;
+    }
+    return target;
+}
+
+static const cbm_gbuf_node_t *sb_module_bare(const cbm_site_file_t *sf, const char *member,
+                                             uint32_t pos) {
+    if (!sf->graph || !sf->result || !sf->result->module_qn)
+        return NULL;
+    char qn[SB_PATH_BUF];
+    int n = snprintf(qn, sizeof(qn), "%s.%s", sf->result->module_qn, member);
+    if (n <= 0 || (size_t)n >= sizeof(qn))
+        return NULL;
+    const cbm_gbuf_node_t *local = cbm_gbuf_find_named_by_qn(sf->graph, qn);
+    const CBMImport *imp = sf->module_names ? cbm_ht_get(sf->module_names, member) : NULL;
+    if (local)
+        return !imp && local->file_path && sf->rel && !strcmp(local->file_path, sf->rel) &&
+                       !strcmp(local->label, "Function")
+                   ? local
+                   : NULL;
+    if (sf->lang == CBM_LANG_ERLANG)
+        return imp ? sb_module_target(sf, imp->module_path, member) : NULL;
+    const cbm_gbuf_node_t *target = NULL;
+    for (int i = 0; i < sf->result->imports.count; i++) {
+        const CBMImport *row = &sf->result->imports.items[i];
+        if (row->vis != CBM_VIS_OPEN || row->start_byte > pos)
+            continue;
+        const cbm_gbuf_node_t *hit = sb_module_target(sf, row->module_path, member);
+        if (hit && target && target != hit)
+            return NULL;
+        if (hit)
+            target = hit;
+    }
+    return target;
+}
+
+/* Literal module calls and member references share one proof. A remote
+ * module name never falls through to a project-wide member guess. */
+static cbm_site_answer_t sb_module_member(cbm_site_file_t *sf, const char *name, uint32_t pos,
+                                          const CBMCall *call) {
+    bool erl = sf->lang == CBM_LANG_ERLANG;
+    const char *sep = strrchr(name, erl ? ':' : '.');
+    cbm_site_answer_t blocked = {.verdict = CBM_SITE_BLOCKED};
+    const char *member = sep ? sep + 1 : name;
+    char signature[SB_PATH_BUF];
+    if (erl && call) {
+        int n = snprintf(signature, sizeof(signature), "%s(%d)", member, call->arg_count);
+        if (call->args_truncated || n <= 0 || (size_t)n >= sizeof(signature))
+            return blocked;
+        member = signature;
+    }
+    const cbm_gbuf_node_t *target = NULL;
+    if (!sep) {
+        target = sb_module_bare(sf, member, pos);
+    } else {
+        char literal[SB_PATH_BUF];
+        size_t len = (size_t)(sep - name);
+        if (!len || len >= sizeof(literal) || !sep[1] ||
+            (erl ? (*name < 'a' || *name > 'z') : (*name < 'A' || *name > 'Z')))
+            return blocked;
+        memcpy(literal, name, len);
+        literal[len] = '\0';
+        const CBMImport *alias =
+            !erl && sf->module_names ? cbm_ht_get(sf->module_names, literal) : NULL;
+        if (alias && pos < alias->start_byte)
+            return blocked;
+        target = sb_module_target(sf, alias ? alias->module_path : literal, member);
+    }
+    if (!target)
+        return blocked;
+    cbm_site_answer_t answer = sb_proven(sf, target);
+    answer.res.strategy = "declared_module";
+    return answer;
+}
+
 static cbm_site_answer_t sb_receiver(cbm_site_file_t *sf, const char *scope, const char *name,
                                      uint32_t pos, bool call) {
+    if (!call && name && (sf->lang == CBM_LANG_ERLANG || sf->lang == CBM_LANG_ELIXIR))
+        return sb_module_member(sf, name, pos, NULL);
     const cbm_gbuf_node_t *target = NULL;
     if (!cbm_registry_receiver_target(sf->graph, sf->lang, scope, name, pos, call, &target))
         return sb_no_answer();
@@ -2494,6 +2608,8 @@ cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall
     if (sf->active && sf->symbol) {
         return sb_scala_call(sf, call, source);
     }
+    if (call->callee_name && (sf->lang == CBM_LANG_ERLANG || sf->lang == CBM_LANG_ELIXIR))
+        return sb_module_member(sf, call->callee_name, call->site_start_byte, call);
     return sb_receiver(sf, call->enclosing_func_qn, call->callee_name, call->site_start_byte, true);
 }
 
@@ -2554,6 +2670,9 @@ cbm_site_answer_t cbm_pipeline_site_bind_usage(cbm_site_file_t *sf, const CBMUsa
                          cbm_gbuf_find_by_qn(sf->graph, g_marks[mark].target), index, false);
     }
 #endif
+    if ((sf->lang == CBM_LANG_ERLANG || sf->lang == CBM_LANG_ELIXIR) &&
+        usage->kind != CBM_USAGE_CALL_REFERENCE)
+        return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
     if (!sf->active || sf->symbol || usage->site_end_byte <= usage->site_start_byte) {
         return sb_receiver(sf, usage->enclosing_func_qn, usage->ref_name, usage->site_start_byte,
                            false);
@@ -2738,6 +2857,8 @@ void cbm_pipeline_site_bind_end(cbm_site_file_t *sf, cbm_gbuf_t *edges) {
     sf->pending = NULL;
     sf->npending = 0;
     sf->cap_pending = 0;
+    cbm_ht_free(sf->module_names);
+    sf->module_names = NULL;
     cbm_free(CBM_MEM_CLASS_RESOLVE, sf->dart_methods);
     sf->dart_methods = NULL;
     sf->dart_method_count = 0;

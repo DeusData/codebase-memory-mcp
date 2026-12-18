@@ -769,6 +769,12 @@ void cbm_pipeline_spill_close(cbm_pipeline_ctx_t *ctx);
 const cbm_gbuf_node_t *cbm_pipeline_file_node(const cbm_gbuf_t *gbuf, const char *project,
                                               const char *rel);
 
+/* Shared by imports and call/reference sites. Returns the unique file
+ * declaring this literal BEAM module, never a basename match. */
+const cbm_gbuf_node_t *cbm_pipeline_beam_module(const cbm_gbuf_t *graph, const char *project,
+                                                const CBMHashTable *map, CBMLanguage lang,
+                                                const char *module);
+
 /* Transcode an ObjectScript Studio Export XML file and compose every generated
  * UDL class into one cacheable result. The returned result owns all child
  * extraction arenas and is released with the ordinary cbm_free_result(). */

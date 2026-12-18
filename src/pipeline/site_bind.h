@@ -117,6 +117,7 @@ typedef struct {
     sb_dart_method_t *dart_methods;
     int dart_method_count;
     int dart_methods_state;
+    CBMHashTable *module_names; /* literal alias or imported function -> import row */
 } cbm_site_file_t;
 
 /* Build the run's scope from every discovered file of a row language: its

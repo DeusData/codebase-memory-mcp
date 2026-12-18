@@ -9233,6 +9233,13 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     def.end_line = ts_node_end_point(def_end_node(ctx->language, node)).row + TS_LINE_OFFSET;
     def.lines = (int)(def.end_line - def.start_line + TS_LINE_OFFSET);
     def.is_exported = def_is_exported(ctx, node, name);
+    if (ctx->language == CBM_LANG_ERLANG) {
+        TSNode args = ts_node_child_by_field_name(node, TS_FIELD("args"));
+        if (!ts_node_is_null(args)) {
+            def.signature = cbm_node_text(a, args, ctx->source);
+            def.param_count = cbm_erlang_arity(node);
+        }
+    }
     if (ctx->language == CBM_LANG_RUST &&
         strcmp(ts_node_type(node), "function_signature_item") == 0) {
         def.is_abstract = true;
@@ -9418,7 +9425,7 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def.is_test = rust_def_is_test(def.decorators);
     }
 
-    if (ctx->language == CBM_LANG_SWIFT) {
+    if (cbm_callable_identity(ctx->language) != CBM_CALLABLE_ID_NONE) {
         if (!def.qualified_name) {
             return;
         }
@@ -9428,6 +9435,8 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
             def.qn_sig_off = (uint32_t)strlen(def.qualified_name);
             def.qualified_name = qualified;
         }
+    }
+    if (ctx->language == CBM_LANG_SWIFT) {
         def.param_default_mask =
             cbm_swift_default_mask(func_node, ctx->source, &def.selector_param_count);
         def.call_selector = cbm_swift_selector(ctx->arena, func_node, ctx->source);
@@ -12977,6 +12986,19 @@ static void extract_elixir_func_def(CBMExtractCtx *ctx, TSNode node, const char 
     def.start_line = start_line;
     def.end_line = end_line;
     def.is_exported = is_exported;
+    /* Only a direct child of the outer module can be addressed through
+     * the file's literal module name. Nested modules have their own exports. */
+    TSNode owner = ts_node_is_null(*scope) ? (TSNode){0} : ts_node_parent(*scope);
+    if (!ts_node_is_null(owner) && ts_node_eq(ts_node_parent(owner), ctx->root)) {
+        TSNode head = ts_node_child_by_field_name(owner, TS_FIELD("target"));
+        TSNode module_args = elixir_call_args(owner);
+        if (!ts_node_is_null(head) && elixir_node_text_is(head, ctx->source, "defmodule") &&
+            !ts_node_is_null(module_args) && ts_node_named_child_count(module_args)) {
+            TSNode module = ts_node_named_child(module_args, 0);
+            if (!strcmp(ts_node_type(module), "alias"))
+                def.parent_class = cbm_node_text(a, module, ctx->source);
+        }
+    }
     def.lines = (int)(def.end_line - def.start_line + TS_LINE_OFFSET);
     def.complexity = cx.cyclomatic;
     def.cognitive = cx.cognitive;
@@ -13017,7 +13039,10 @@ static TSNode emit_elixir_module_class(CBMExtractCtx *ctx, TSNode cur) {
     def.file_path = ctx->rel_path;
     def.start_line = ts_node_start_point(cur).row + TS_LINE_OFFSET;
     def.end_line = ts_node_end_point(cur).row + TS_LINE_OFFSET;
-    def.is_exported = true;
+    /* Only a top-level literal is addressable by this exact name.
+     * A nested module needs its enclosing namespace. */
+    def.is_exported =
+        !strcmp(ts_node_type(name_node), "alias") && ts_node_eq(ts_node_parent(cur), ctx->root);
     cbm_defs_push(&ctx->result->defs, a, def);
     return cbm_find_child_by_kind(cur, "do_block");
 }

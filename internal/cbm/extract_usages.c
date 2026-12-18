@@ -3262,7 +3262,65 @@ void cbm_extract_usages(CBMExtractCtx *ctx) {
 // --- Unified handler: called once per node by the cursor walk ---
 // Uses WalkState flags instead of parent-chain walks for O(1) context checks.
 
+/* A function value has its own occurrence. Do not copy invocation tokens
+ * into USAGE or promote ordinary atoms and lexical variables to functions. */
+static void beam_capture(CBMExtractCtx *ctx, TSNode node, const WalkState *state) {
+    const char *kind = ts_node_type(node);
+    const char *name = NULL;
+    if (ctx->language == CBM_LANG_ERLANG) {
+        bool remote = !strcmp(kind, "external_fun");
+        if (!remote && strcmp(kind, "internal_fun"))
+            return;
+        TSNode fun = ts_node_child_by_field_name(node, TS_FIELD("fun"));
+        TSNode arity = ts_node_child_by_field_name(node, TS_FIELD("arity"));
+        if (ts_node_is_null(fun) || strcmp(ts_node_type(fun), "atom") || ts_node_is_null(arity))
+            return;
+        TSNode value = ts_node_child_by_field_name(arity, TS_FIELD("value"));
+        if (ts_node_is_null(value) || strcmp(ts_node_type(value), "integer"))
+            return;
+        const char *member = cbm_node_text(ctx->arena, fun, ctx->source);
+        const char *count = cbm_node_text(ctx->arena, value, ctx->source);
+        if (!member || !count)
+            return;
+        if (remote) {
+            TSNode mod = ts_node_child_by_field_name(node, TS_FIELD("module"));
+            if (ts_node_is_null(mod))
+                return;
+            mod = ts_node_child_by_field_name(mod, TS_FIELD("name"));
+            if (ts_node_is_null(mod) || strcmp(ts_node_type(mod), "atom"))
+                return;
+            const char *module = cbm_node_text(ctx->arena, mod, ctx->source);
+            if (module)
+                name = cbm_arena_sprintf(ctx->arena, "%s:%s(%s)", module, member, count);
+        } else {
+            name = cbm_arena_sprintf(ctx->arena, "%s(%s)", member, count);
+        }
+    } else {
+        if (strcmp(kind, "unary_operator") || ctx->source[ts_node_start_byte(node)] != '&')
+            return;
+        TSNode expr = ts_node_child_by_field_name(node, TS_FIELD("operand"));
+        if (ts_node_is_null(expr) || strcmp(ts_node_type(expr), "binary_operator"))
+            return;
+        TSNode op = ts_node_child_by_field_name(expr, TS_FIELD("operator"));
+        TSNode left = ts_node_child_by_field_name(expr, TS_FIELD("left"));
+        TSNode right = ts_node_child_by_field_name(expr, TS_FIELD("right"));
+        if (ts_node_is_null(op) || strcmp(ts_node_type(op), "/") || ts_node_is_null(left) ||
+            ts_node_is_null(right) || strcmp(ts_node_type(right), "integer"))
+            return;
+        name = cbm_node_text(ctx->arena, left, ctx->source);
+    }
+    if (name && *name)
+        cbm_usages_push(&ctx->result->usages, ctx->arena,
+                        (CBMUsage){.ref_name = name,
+                                   .enclosing_func_qn = state->enclosing_func_qn,
+                                   .kind = CBM_USAGE_CALL_REFERENCE,
+                                   .site_start_byte = ts_node_start_byte(node),
+                                   .site_end_byte = ts_node_end_byte(node)});
+}
+
 void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, WalkState *state) {
+    if (ctx->language == CBM_LANG_ERLANG || ctx->language == CBM_LANG_ELIXIR)
+        beam_capture(ctx, node, state);
     if (emit_direct_perl_coderef_usage(ctx, node, state->enclosing_func_qn,
                                        active_lexical_scope_id(state))) {
         return;

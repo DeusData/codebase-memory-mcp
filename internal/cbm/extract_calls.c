@@ -828,6 +828,18 @@ static bool elixir_call_head_in(TSNode call, const char *source, const char *con
 static bool elixir_call_is_definition_role(TSNode node, const char *source) {
     static const char *const structural_heads[] = {"def", "defp", "defmacro", "defmodule", NULL};
     static const char *const function_heads[] = {"def", "defp", "defmacro", NULL};
+    /* &Mod.fun/arity contains a call-shaped left operand but does not invoke it. */
+    TSNode binary = ts_node_parent(node);
+    if (!ts_node_is_null(binary) && !strcmp(ts_node_type(binary), "binary_operator") &&
+        ts_node_eq(ts_node_child_by_field_name(binary, TS_FIELD("left")), node) &&
+        call_node_text_equals(source, ts_node_child_by_field_name(binary, TS_FIELD("operator")),
+                              "/")) {
+        TSNode outer = ts_node_parent(binary);
+        if (!ts_node_is_null(outer) && !strcmp(ts_node_type(outer), "unary_operator") &&
+            call_node_text_equals(source, ts_node_child_by_field_name(outer, TS_FIELD("operator")),
+                                  "&"))
+            return true;
+    }
     if (elixir_call_head_in(node, source, structural_heads)) {
         return true;
     }
@@ -5335,6 +5347,11 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             }
 
             TSNode args = ts_node_child_by_field_name(node, TS_FIELD("arguments"));
+            if (ctx->language == CBM_LANG_ERLANG) {
+                args = ts_node_child_by_field_name(node, TS_FIELD("args"));
+                call.args_truncated =
+                    ts_node_is_null(args) || ts_node_named_child_count(args) > CBM_MAX_CALL_ARGS;
+            }
             /* tree-sitter-elixir attaches NO field name to a call's arguments
              * node — its whole field set is key, left, operand, operator,
              * quoted_start, quoted_end, right, target, value — so the lookup

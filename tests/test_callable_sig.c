@@ -302,14 +302,16 @@ TEST(callable_sig_cap_keeps_identity) {
     PASS();
 }
 
-/* Swift is enabled; the other languages keep their historical QNs. */
-TEST(callable_sig_only_swift_enabled) {
+/* Only languages with a matching index format migration change QNs. */
+TEST(callable_sig_enabled_languages) {
     CBMArena a;
     cbm_arena_init(&a);
     const char *src = "class A { void f(int x) {} }";
     for (int lang = 0; lang < CBM_LANG_COUNT; lang++) {
         ASSERT_EQ(cbm_callable_identity((CBMLanguage)lang),
-                  lang == CBM_LANG_SWIFT ? CBM_CALLABLE_ID_LABELED_TYPED : CBM_CALLABLE_ID_NONE);
+                  lang == CBM_LANG_SWIFT    ? CBM_CALLABLE_ID_LABELED_TYPED
+                  : lang == CBM_LANG_ERLANG ? CBM_CALLABLE_ID_ARITY
+                                            : CBM_CALLABLE_ID_NONE);
     }
     TSParser *parser = ts_parser_new();
     ts_parser_set_language(parser, cbm_ts_language(CBM_LANG_JAVA));
@@ -451,7 +453,7 @@ TEST(callable_sig_registry_by_name_uses_base_leaf) {
 SUITE(callable_sig) {
     RUN_TEST(callable_sig_golden_table);
     RUN_TEST(callable_sig_cap_keeps_identity);
-    RUN_TEST(callable_sig_only_swift_enabled);
+    RUN_TEST(callable_sig_enabled_languages);
     RUN_TEST(callable_sig_swift_default_parameters);
     RUN_TEST(callable_sig_base_len_unsuffixed_is_full);
     RUN_TEST(callable_sig_base_len_suffixed);

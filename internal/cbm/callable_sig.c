@@ -43,6 +43,9 @@ CBMCallableIdentity cbm_callable_identity(CBMLanguage lang) {
     if (lang == CBM_LANG_SWIFT) {
         return CBM_CALLABLE_ID_LABELED_TYPED;
     }
+    if (lang == CBM_LANG_ERLANG) {
+        return CBM_CALLABLE_ID_ARITY;
+    }
     /* Other languages keep their historical QN until their own enable changes
      * land with an index-format bump. Planned modes: Java/Kotlin/C#/C++/CUDA/
      * Scala TYPED, ObjC LABELED, dynamic tier-2 languages ARITY. */
@@ -1314,10 +1317,28 @@ const char *cbm_swift_selector(CBMArena *a, TSNode node, const char *source) {
     return c.buf;
 }
 
+int cbm_erlang_arity(TSNode node) {
+    if (ts_node_is_null(node))
+        return -1;
+    TSNode args = sig_field(node, "args");
+    if (ts_node_is_null(args) || ts_node_has_error(args))
+        return -1;
+    int count = 0;
+    for (uint32_t i = 0; i < ts_node_named_child_count(args); i++) {
+        if (!ts_node_is_extra(ts_node_named_child(args, i)))
+            count++;
+    }
+    return count;
+}
+
 const char *cbm_callable_sig_mode(CBMArena *a, TSNode func_node, const char *source,
                                   CBMLanguage lang, CBMCallableIdentity mode) {
     if (!a || !source || ts_node_is_null(func_node) || mode == CBM_CALLABLE_ID_NONE) {
         return NULL;
+    }
+    if (lang == CBM_LANG_ERLANG && mode == CBM_CALLABLE_ID_ARITY) {
+        int arity = cbm_erlang_arity(func_node);
+        return arity < 0 ? NULL : cbm_arena_sprintf(a, "(%d)", arity);
     }
     sig_ctx_t c;
     memset(&c, 0, sizeof(c));

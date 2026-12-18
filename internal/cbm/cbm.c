@@ -4884,6 +4884,9 @@ static CBMFileResult *extract_file_ex_body(
     // for languages (e.g. C) that populate only the signature.
     for (int di = 0; di < def_count; di++) {
         CBMDefinition *d = &result->defs.items[di];
+        /* Erlang patterns can contain nested commas. Counted on the clause. */
+        if (language == CBM_LANG_ERLANG && d->signature)
+            continue;
         int pc = 0;
         if (d->param_names) {
             while (d->param_names[pc]) {

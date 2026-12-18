@@ -1407,7 +1407,7 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
      * an in-body call sources to a QN one or more segments short of the def, and
      * the edge is dropped at write. */
     const char *qn_name = name;
-    if (ctx->language == CBM_LANG_SWIFT) {
+    if (cbm_callable_identity(ctx->language) != CBM_CALLABLE_ID_NONE) {
         const char *sig = cbm_callable_sig(ctx->arena, node, ctx->source, ctx->language);
         const char *qualified = sig ? cbm_arena_sprintf(ctx->arena, "%s%s", name, sig) : NULL;
         if (qualified) {

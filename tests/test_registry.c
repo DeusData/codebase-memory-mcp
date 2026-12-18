@@ -4928,6 +4928,116 @@ TEST(crossfile_deploy) {
     PASS();
 }
 
+TEST(crossfile_module_identity) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(
+        dir, "client.erl",
+        "-module(client).\n-import(kit,[send/0]).\n-export([run/0]).\nrun() -> kit:send(), "
+        "kit:hidden(), absent:send(), clash:send().\nlocal() -> send().\ntake() -> fun "
+        "kit:send/0.\nwrong() -> kit:send(1), stray(), send(2, 3), fun kit:send/1.\nagain() -> "
+        "kit:send(1,2), helpers:open({a,b}), helpers:open(one,two), here().\nhere() -> ok.\n");
+    tmb_write(dir, "left.erl", "-module(clash).\n-export([send/0]).\nsend() -> ok.\n");
+    tmb_write(dir, "right.erl", "-module(clash).\n-export([send/0]).\nsend() -> ok.\n");
+    tmb_write(dir, "provider.erl",
+              "-module(kit).\n-compile(nowarn_export_all).\n-export([send/0,send/2]).\nsend() -> "
+              "ok.\nsend(A,B) -> {A,B}.\nhidden() -> ok.\n");
+    tmb_write(
+        dir, "helpers.erl",
+        "-module(helpers).\n-compile(export_all).\nopen({A,B}) -> {A,B}.\nopen(A,B) -> {A,B}.\n");
+    tmb_write(dir, "decoy.erl",
+              "-module(other).\n-export([send/0, stray/0]).\nsend() -> ok.\nstray() -> ok.\n");
+    tmb_write(dir, "consumer.ex",
+              "defmodule Consumer do\n alias My.Tools, as: Tools\n import My.Shared\n def run(), "
+              "do: Tools.deliver()\n def inner(), do: shared()\n def take(), do: {&shared/0, "
+              "&Tools.deliver/0}\n def stray(), do: invented()\n def nested(), do: {Tools.other(), "
+              "My.Shared.outer_only()}\n "
+              "def missing(), do: Tools.hidden()\nend\n");
+    tmb_write(dir, "provider_ex.ex",
+              "defmodule My.Tools do\n defmodule Error do\n  def other(), do: :oops\n end\n def "
+              "deliver(), do: :ok\n defp hidden(), do: :ok\nend\n");
+    tmb_write(dir, "ambiguous.ex",
+              "defmodule Ambiguous do\n import My.Shared\n import My.More\n def run(), do: "
+              "shared()\nend\n");
+    tmb_write(dir, "more.ex", "defmodule My.More do\n def shared(), do: :oops\nend\n");
+    tmb_write(dir, "shared.ex",
+              "defmodule My.First do\n def outer_only(), do: :oops\nend\ndefmodule My.Shared do\n "
+              "def shared(), do: :ok\nend\n");
+    tmb_write(dir, "decoy_ex.ex",
+              "defmodule Tools do\n def invented(), do: :oops\n def deliver(), do: :ok\nend\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql = "SELECT count(DISTINCT e.type) FROM edges e JOIN nodes s ON "
+                          "s.id=e.source_id JOIN nodes t ON "
+                          "t.id=e.target_id WHERE s.file_path=?1 AND e.type IN "
+                          "('CALLS','USAGE','IMPORTS') AND t.file_path=?2";
+        int erl = tmb_int(db, sql, "client.erl", "provider.erl");
+        int ex = tmb_int(db, sql, "consumer.ex", "provider_ex.ex");
+        int bad = tmb_int(db, sql, "client.erl", "decoy.erl") +
+                  tmb_int(db, sql, "consumer.ex", "decoy_ex.ex");
+        bad += tmb_int(db, sql, "client.erl", "left.erl") +
+               tmb_int(db, sql, "client.erl", "right.erl");
+        bad += tmb_int(
+            db,
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type IN ('CALLS','USAGE') AND s.name=?1 AND t.file_path=?2",
+            "wrong", "provider.erl");
+        int direct = tmb_int(
+            db,
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 AND t.file_path=?2 AND "
+            "t.name='send' AND json_extract(e.properties,'$.strategy')='declared_module'",
+            "client.erl", "provider.erl");
+        const char *private_edge =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE s.file_path=?1 AND t.file_path<>s.file_path AND t.name=?2 AND "
+            "e.type IN ('CALLS','USAGE')";
+        bad += tmb_int(db, private_edge, "client.erl", "hidden") +
+               tmb_int(db, private_edge, "consumer.ex", "hidden");
+        bad += tmb_int(db, private_edge, "consumer.ex", "other");
+        bad += tmb_int(db, private_edge, "consumer.ex", "outer_only");
+        int shared = tmb_int(db, sql, "consumer.ex", "shared.ex");
+        const char *refs =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type='USAGE' AND s.name=?1 AND t.file_path=?2";
+        int captures = tmb_int(db, refs, "take", "shared.ex") +
+                       tmb_int(db, refs, "take", "provider_ex.ex") +
+                       tmb_int(db, refs, "take", "provider.erl");
+        bad += tmb_int(db, refs, "run", "provider.erl") +
+               tmb_int(db, refs, "run", "provider_ex.ex") + tmb_int(db, refs, "inner", "shared.ex");
+        bad += tmb_int(db, private_edge, "ambiguous.ex", "shared");
+        bad += tmb_int(db,
+                       "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t "
+                       "ON t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 AND s.file_path=?2",
+                       "take", "consumer.ex");
+        int overloads = tmb_int(db,
+                                "SELECT count(DISTINCT t.id) FROM edges e JOIN nodes s ON "
+                                "s.id=e.source_id JOIN nodes t ON t.id=e.target_id WHERE "
+                                "e.type='CALLS' AND s.name=?1 AND t.file_path=?2 AND t.name='open'",
+                                "again", "helpers.erl");
+        int local = tmb_int(db,
+                            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                            "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 AND "
+                            "t.name=?2 AND s.file_path=t.file_path",
+                            "again", "here");
+        if (rc || (parallel && workers <= 1) || captures != 3 || shared != 3 || overloads != 2 ||
+            local != 1 || direct != 3 || erl != 3 || ex != 3 || bad) {
+            printf("\n module workers %d erl %d ex %d wrong %d direct %d overload %d local %d "
+                   "shared %d refs %d\n",
+                   workers, erl, ex, bad, direct, overloads, local, shared, captures);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_bare_call) {
     cbm_registry_t *r = cbm_registry_new();
     cbm_registry_add_lang(r, "render", "proj.api.View.render", "Method", CBM_LANG_PYTHON, false);
@@ -6036,6 +6146,7 @@ SUITE(registry) {
     RUN_TEST(crossfile_nested_package_base);
     RUN_TEST(crossfile_matrix);
     RUN_TEST(crossfile_deploy);
+    RUN_TEST(crossfile_module_identity);
     RUN_TEST(crossfile_bare_call);
     RUN_TEST(crossfile_weak_owner);
     RUN_TEST(crossfile_impl_owner);

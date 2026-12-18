@@ -5127,6 +5127,163 @@ static void parse_hyprlang_imports(CBMExtractCtx *ctx) {
 
 // --- Main dispatch ---
 
+/* BEAM declarations and imports are different facts. A module attribute
+ * only names the current file. Literal remote calls need no -import. */
+static const char *erlang_member(CBMExtractCtx *ctx, TSNode fa) {
+    if (strcmp(ts_node_type(fa), "fa"))
+        return NULL;
+    TSNode fn = ts_node_child_by_field_name(fa, TS_FIELD("fun"));
+    TSNode arity = ts_node_child_by_field_name(fa, TS_FIELD("arity"));
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "atom") || ts_node_is_null(arity))
+        return NULL;
+    TSNode value = ts_node_child_by_field_name(arity, TS_FIELD("value"));
+    if (ts_node_is_null(value) || strcmp(ts_node_type(value), "integer"))
+        return NULL;
+    const char *name = cbm_node_text(ctx->arena, fn, ctx->source);
+    const char *number = cbm_node_text(ctx->arena, value, ctx->source);
+    return name && number ? cbm_arena_sprintf(ctx->arena, "%s(%s)", name, number) : NULL;
+}
+
+static void erlang_modules(CBMExtractCtx *ctx) {
+    CBMHashTable *exports = cbm_ht_create(16);
+    const char *module = NULL;
+    bool export_all = false;
+    uint32_t count = ts_node_named_child_count(ctx->root);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode node = ts_node_named_child(ctx->root, i);
+        const char *kind = ts_node_type(node);
+        if (!strcmp(kind, "compile_options_attribute")) {
+            TSNode option = cbm_find_child_by_kind(node, "atom");
+            if (!ts_node_is_null(option) && !ts_node_has_error(node) &&
+                ts_node_end_byte(option) - ts_node_start_byte(option) == sizeof("export_all") - 1 &&
+                !memcmp(ctx->source + ts_node_start_byte(option), "export_all",
+                        sizeof("export_all") - 1))
+                export_all = true;
+            continue;
+        }
+        if (!strcmp(kind, "export_attribute")) {
+            for (uint32_t j = 0; exports && j < ts_node_named_child_count(node); j++) {
+                const char *key = erlang_member(ctx, ts_node_named_child(node, j));
+                if (key)
+                    cbm_ht_set(exports, key, (void *)key);
+            }
+            continue;
+        }
+        bool decl = !strcmp(kind, "module_attribute");
+        if (!decl && strcmp(kind, "import_attribute"))
+            continue;
+        TSNode atom = decl ? ts_node_child_by_field_name(node, TS_FIELD("name"))
+                           : ts_node_child_by_field_name(node, TS_FIELD("module"));
+        if (ts_node_is_null(atom) || strcmp(ts_node_type(atom), "atom"))
+            continue;
+        char *name = cbm_node_text(ctx->arena, atom, ctx->source);
+        if (!name || name[0] < 'a' || name[0] > 'z')
+            continue;
+        if (decl) {
+            module = module ? "" : name;
+            continue;
+        }
+        for (uint32_t j = 0; j < ts_node_named_child_count(node); j++) {
+            const char *member = erlang_member(ctx, ts_node_named_child(node, j));
+            if (member)
+                cbm_imports_push(
+                    &ctx->result->imports, ctx->arena,
+                    (CBMImport){.local_name = member, .module_path = name, .vis = CBM_VIS_NAMED});
+        }
+    }
+    ctx->result->namespace_name = module;
+    for (int i = 0; i < ctx->result->defs.count; i++) {
+        CBMDefinition *d = &ctx->result->defs.items[i];
+        if (d->name && d->label && !strcmp(d->label, "Function")) {
+            const char *key = cbm_arena_sprintf(ctx->arena, "%s(%d)", d->name, d->param_count);
+            d->is_exported = export_all || (exports && key && cbm_ht_has(exports, key));
+        }
+    }
+    cbm_ht_free(exports);
+}
+
+/* A nested defmodule does not hide its enclosing module. Multiple top-level
+ * modules cannot share a file-wide name or alias environment. */
+static void elixir_modules(CBMExtractCtx *ctx) {
+    TSNode decl = {0};
+    for (uint32_t i = 0; i < ts_node_named_child_count(ctx->root); i++) {
+        TSNode node = ts_node_named_child(ctx->root, i);
+        if (strcmp(ts_node_type(node), "call"))
+            continue;
+        TSNode head = ts_node_child_by_field_name(node, TS_FIELD("target"));
+        if (ts_node_is_null(head) ||
+            ts_node_end_byte(head) - ts_node_start_byte(head) != sizeof("defmodule") - 1 ||
+            memcmp(ctx->source + ts_node_start_byte(head), "defmodule", sizeof("defmodule") - 1))
+            continue;
+        if (!ts_node_is_null(decl))
+            return;
+        decl = node;
+    }
+    if (ts_node_is_null(decl)) {
+        parse_generic_imports(ctx, "call");
+        return;
+    }
+    TSNode module_args = cbm_find_child_by_kind(decl, "arguments");
+    if (ts_node_is_null(module_args) || !ts_node_named_child_count(module_args))
+        return;
+    TSNode module = ts_node_named_child(module_args, 0);
+    if (strcmp(ts_node_type(module), "alias"))
+        return;
+    ctx->result->namespace_name = cbm_node_text(ctx->arena, module, ctx->source);
+    TSNode body = cbm_find_child_by_kind(decl, "do_block");
+    if (ts_node_is_null(body))
+        return;
+    for (uint32_t i = 0; i < ts_node_named_child_count(body); i++) {
+        TSNode node = ts_node_named_child(body, i);
+        if (strcmp(ts_node_type(node), "call"))
+            continue;
+        TSNode head = ts_node_child_by_field_name(node, TS_FIELD("target"));
+        TSNode args = cbm_find_child_by_kind(node, "arguments");
+        if (ts_node_is_null(head) || ts_node_is_null(args) || !ts_node_named_child_count(args))
+            continue;
+        TSNode alias = ts_node_named_child(args, 0);
+        if (strcmp(ts_node_type(alias), "alias"))
+            continue;
+        const char *op = cbm_node_text(ctx->arena, head, ctx->source);
+        const char *name = cbm_node_text(ctx->arena, alias, ctx->source);
+        if (!op || !name)
+            continue;
+        const char *local = path_last(ctx->arena, name);
+        if (!strcmp(op, "import") || !strcmp(op, "require") || !strcmp(op, "use")) {
+            /* Filtered imports are dependencies but do not grant blanket access. */
+            bool open = !strcmp(op, "import") && ts_node_named_child_count(args) == 1;
+            cbm_imports_push(&ctx->result->imports, ctx->arena,
+                             (CBMImport){.local_name = local,
+                                         .module_path = name,
+                                         .vis = open ? CBM_VIS_OPEN : CBM_VIS_DEFAULT,
+                                         .start_byte = ts_node_start_byte(node)});
+            continue;
+        }
+        if (strcmp(op, "alias"))
+            continue;
+        if (ts_node_named_child_count(args) > 1) {
+            TSNode options = ts_node_named_child(args, 1);
+            TSNode pair = cbm_find_child_by_kind(options, "pair");
+            if (ts_node_is_null(pair))
+                continue;
+            TSNode key = ts_node_child_by_field_name(pair, TS_FIELD("key"));
+            TSNode value = ts_node_child_by_field_name(pair, TS_FIELD("value"));
+            if (ts_node_is_null(key) || ts_node_is_null(value) ||
+                strcmp(ts_node_type(value), "alias") ||
+                ts_node_end_byte(key) - ts_node_start_byte(key) < 3 ||
+                memcmp(ctx->source + ts_node_start_byte(key), "as:", 3))
+                continue;
+            local = cbm_node_text(ctx->arena, value, ctx->source);
+        }
+        if (local)
+            cbm_imports_push(&ctx->result->imports, ctx->arena,
+                             (CBMImport){.local_name = local,
+                                         .module_path = name,
+                                         .vis = CBM_VIS_NAMED,
+                                         .start_byte = ts_node_start_byte(node)});
+    }
+}
+
 void cbm_extract_imports(CBMExtractCtx *ctx) {
     switch (ctx->language) {
     case CBM_LANG_JAVA:
@@ -5191,8 +5348,7 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
         parse_r_imports(ctx);
         break;
     case CBM_LANG_ELIXIR:
-        // Elixir: import/use/alias/require are call nodes
-        parse_generic_imports(ctx, "call");
+        elixir_modules(ctx);
         break;
     case CBM_LANG_BASH:
         parse_shell_source_imports(ctx);
@@ -5204,7 +5360,7 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
         parse_zig_imports(ctx);
         break;
     case CBM_LANG_ERLANG:
-        parse_generic_imports(ctx, "module_attribute");
+        erlang_modules(ctx);
         break;
     case CBM_LANG_HASKELL:
         parse_haskell_imports(ctx);
