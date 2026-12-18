@@ -1889,6 +1889,67 @@ TEST(go_bare_init_never_binds_init_namesake) {
     PASS();
 }
 
+TEST(go_non_test_never_binds_test_file) {
+    /* #2037: non-_test.go files cannot reference symbols in _test.go files. */
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
+                                                 "same_module"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
+                                                 "unique_name"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "other/x_test.go",
+                                                 "import_map"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "other/x_test.go",
+                                                 "import_map_suffix"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "other/x_test.go",
+                                                 "suffix_match"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "other/x_test.go",
+                                                 "qualified_suffix"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
+                                                 "include_scope"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "other/x_test.go",
+                                                 "import_scope"));
+    ASSERT_TRUE(
+        cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go", NULL));
+    /* Non-_test.go files inside a test/ directory are still non-test in Go. */
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "test/e2e/helper.go",
+                                                 "test/e2e/suite_test.go", "same_module"));
+    /* Exact 8-byte "_test.go" target boundary. */
+    ASSERT_TRUE(
+        cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "_test.go", "same_module"));
+
+    /* _test.go -> _test.go and _test.go -> non-_test.go are allowed. */
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod_test.go",
+                                                  "pkg/other_test.go", "same_module"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod_test.go",
+                                                  "pkg/other_test.go", "unique_name"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod_test.go", "pkg/prod.go",
+                                                  "same_module"));
+    /* non-_test.go -> non-_test.go (including test.go without underscore) allowed. */
+    ASSERT_FALSE(
+        cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/real.go", "same_module"));
+    ASSERT_FALSE(
+        cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/test.go", "same_module"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go",
+                                                  "pkg/prod_test.go.bak", "same_module"));
+    /* Non-Go languages are untouched. */
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_PYTHON, "pkg/prod.go",
+                                                  "pkg/prod_test.go", "same_module"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_RUST, "pkg/prod.go", "pkg/prod_test.go",
+                                                  "unique_name"));
+    /* lsp_* strategies are untouched for seq/parallel parity and sole-mock dispatch. */
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
+                                                  "lsp_interface_resolve"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
+                                                  "lsp_direct"));
+    /* Degenerate inputs. */
+    ASSERT_FALSE(
+        cbm_go_suppress_non_test_to_test(CBM_LANG_GO, NULL, "pkg/prod_test.go", "same_module"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", NULL, "same_module"));
+    ASSERT_FALSE(
+        cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "", "pkg/prod_test.go", "same_module"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "", "same_module"));
+    PASS();
+}
+
 TEST(c_bare_ref_never_binds_field) {
     /* #2666: a C struct member is named only as the member half of `a.b`,
      * `a->b` or a designator `.b` (field_identifier → is_member_access). A
@@ -4885,6 +4946,7 @@ SUITE(registry) {
     RUN_TEST(cross_language_ref_drops_go_vs_c);
     RUN_TEST(go_bare_ref_never_binds_field);
     RUN_TEST(go_bare_init_never_binds_init_namesake);
+    RUN_TEST(go_non_test_never_binds_test_file);
     RUN_TEST(c_bare_ref_never_binds_field);
     RUN_TEST(registry_receiver_gate_judges_value_receivers);
     RUN_TEST(registry_receiver_gate_runs_by_measured_language);
