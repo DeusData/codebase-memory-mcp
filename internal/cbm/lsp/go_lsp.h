@@ -143,6 +143,11 @@ typedef struct {
      * (CBMFileResult.error_ranges), so its member types are not all listed
      * (CBM_MEMBERS_TYPES_UNREAD). Kotlin today. */
     bool members_unread;
+    /* JS/TS/TSX only: a `get prop(): T` or `set prop(v: T)` accessor
+     * (`method_definition` with an unnamed `get` or `set` keyword). False for
+     * ordinary methods (including `get()`/`set()`) and every other language. */
+    bool is_getter;
+    bool is_setter;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

@@ -12797,6 +12797,277 @@ TEST(pipeline_ts_crossfile_field_type_method_call) {
     PASS();
 }
 
+static bool ts_getter_call_reaches_qn(cbm_store_t *s, const char *project, const char *src_name,
+                                      const char *tgt_qn_sub, const char *strategy_sub) {
+    cbm_node_t *srcs = NULL;
+    int sc = 0;
+    cbm_store_find_nodes_by_name(s, project, src_name, &srcs, &sc);
+    bool found = false;
+    for (int i = 0; i < sc && !found; i++) {
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        cbm_store_find_edges_by_source_type(s, srcs[i].id, "CALLS", &edges, &ec);
+        for (int j = 0; j < ec && !found; j++) {
+            cbm_node_t tgt;
+            memset(&tgt, 0, sizeof(tgt));
+            if (cbm_store_find_node_by_id(s, edges[j].target_id, &tgt) == CBM_STORE_OK &&
+                tgt.qualified_name && strstr(tgt.qualified_name, tgt_qn_sub) &&
+                (!strategy_sub ||
+                 (edges[j].properties_json && strstr(edges[j].properties_json, strategy_sub)))) {
+                found = true;
+            }
+            cbm_node_free_fields(&tgt);
+        }
+        if (edges) {
+            cbm_store_free_edges(edges, ec);
+        }
+    }
+    if (srcs) {
+        cbm_store_free_nodes(srcs, sc);
+    }
+    return found;
+}
+
+static int run_ts_crossfile_getter_fixture(bool parallel_mode) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ts_getters_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    write_temp_file(tmp, "lib/meter.ts",
+                    "export class Meter {\n"
+                    "  readMeterUnique(): void {}\n"
+                    "}\n");
+    write_temp_file(tmp, "lib/other.ts",
+                    "export class OtherClock {\n"
+                    "  toString(): string { return 'other'; }\n"
+                    "  restore(): void {}\n"
+                    "  flush(): void {}\n"
+                    "  read(): void {}\n"
+                    "}\n"
+                    "export class OtherMeter {\n"
+                    "  readMeterUnique(): void {}\n"
+                    "}\n");
+    write_temp_file(tmp, "lib/service.ts",
+                    "import { Meter } from './meter';\n"
+                    "export class Clock {\n"
+                    "  toString(): string { return 'clock'; }\n"
+                    "  restore(): void {}\n"
+                    "  flush(): void {}\n"
+                    "  read(): void {}\n"
+                    "}\n"
+                    "export class Svc {\n"
+                    "  private static shared: Svc = new Svc();\n"
+                    "  static get instance(): Svc { return this.shared; }\n"
+                    "  get clock(): Clock { return new Clock(); }\n"
+                    "  set clock(v: Clock) {}\n"
+                    "  get meter(): Meter { return new Meter(); }\n"
+                    "  tick(): Clock { return new Clock(); }\n"
+                    "  stamp: () => Clock = () => new Clock();\n"
+                    "  runShared(): void {}\n"
+                    "}\n");
+    write_temp_file(tmp, "app/use.ts",
+                    "import { Svc } from '../lib/service';\n"
+                    "export function viaStaticGetter(): void {\n"
+                    "  Svc.instance.runShared();\n"
+                    "}\n"
+                    "export function viaUntypedLocal(): void {\n"
+                    "  const s = Svc.instance;\n"
+                    "  s.runShared();\n"
+                    "}\n"
+                    "export function viaChainedGetters(): void {\n"
+                    "  Svc.instance.clock.read();\n"
+                    "}\n"
+                    "export function viaImportedGetterType(): void {\n"
+                    "  Svc.instance.meter.readMeterUnique();\n"
+                    "}\n"
+                    "export function viaTickCall(): void {\n"
+                    "  Svc.instance.tick().read();\n"
+                    "}\n"
+                    "export function viaMethodToString(): void {\n"
+                    "  Svc.instance.tick.toString();\n"
+                    "}\n"
+                    "export function viaMethodRestore(): void {\n"
+                    "  Svc.instance.tick.restore();\n"
+                    "}\n"
+                    "export function viaFuncFieldFlush(): void {\n"
+                    "  Svc.instance.stamp.flush();\n"
+                    "}\n"
+                    "export function viaPairedDestructure(): void {\n"
+                    "  const { clock } = Svc.instance;\n"
+                    "  clock();\n"
+                    "}\n"
+                    "export function viaPairedValueRef(): void {\n"
+                    "  const use = (v: unknown) => v;\n"
+                    "  use(Svc.instance.clock);\n"
+                    "}\n");
+    if (parallel_mode) {
+        /* Exceed MIN_FILES_FOR_PARALLEL (50) so the parallel pipeline runs. */
+        for (int i = 0; i < 52; i++) {
+            char rel[64];
+            char body[64];
+            int rn = snprintf(rel, sizeof(rel), "pad/pad_%02d.ts", i);
+            int bn = snprintf(body, sizeof(body),
+                              "export function pad_%02d(): number { return %d; }\n", i, i);
+            if (rn <= 0 || (size_t)rn >= sizeof(rel) || bn <= 0 || (size_t)bn >= sizeof(body)) {
+                th_rmtree(tmp);
+                return -2;
+            }
+            write_temp_file(tmp, rel, body);
+        }
+    }
+
+    char db_path[512];
+    int dn = snprintf(db_path, sizeof(db_path), "%s/ts_getters.db", tmp);
+    if (dn <= 0 || (size_t)dn >= sizeof(db_path)) {
+        th_rmtree(tmp);
+        return -3;
+    }
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    if (!p) {
+        th_rmtree(tmp);
+        return -4;
+    }
+    int rc = cbm_pipeline_run(p);
+    if (rc != 0) {
+        cbm_pipeline_free(p);
+        th_rmtree(tmp);
+        return -5;
+    }
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        cbm_pipeline_free(p);
+        th_rmtree(tmp);
+        return -6;
+    }
+
+    bool ok_static = ts_getter_call_reaches_qn(s, project, "viaStaticGetter", ".Svc.runShared",
+                                               "\"strategy\":\"lsp_");
+    bool ok_untyped = ts_getter_call_reaches_qn(s, project, "viaUntypedLocal", ".Svc.runShared",
+                                                "\"strategy\":\"lsp_");
+    bool ok_chained = ts_getter_call_reaches_qn(s, project, "viaChainedGetters", ".Clock.read",
+                                                "\"strategy\":\"lsp_");
+    bool bad_chained =
+        ts_getter_call_reaches_qn(s, project, "viaChainedGetters", ".OtherClock.read", NULL);
+    bool ok_imported = ts_getter_call_reaches_qn(s, project, "viaImportedGetterType",
+                                                 ".Meter.readMeterUnique", "\"strategy\":\"lsp_");
+    bool bad_imported = ts_getter_call_reaches_qn(s, project, "viaImportedGetterType",
+                                                  ".OtherMeter.readMeterUnique", NULL);
+    bool ok_tick_call =
+        ts_getter_call_reaches_qn(s, project, "viaTickCall", ".Clock.read", "\"strategy\":\"lsp_");
+    bool bad_tostring =
+        ts_getter_call_reaches_qn(s, project, "viaMethodToString", ".Clock.toString", NULL) ||
+        ts_getter_call_reaches_qn(s, project, "viaMethodToString", ".OtherClock.toString", NULL);
+    bool bad_restore =
+        ts_getter_call_reaches_qn(s, project, "viaMethodRestore", ".Clock.restore", NULL) ||
+        ts_getter_call_reaches_qn(s, project, "viaMethodRestore", ".OtherClock.restore", NULL);
+    bool bad_flush =
+        ts_getter_call_reaches_qn(s, project, "viaFuncFieldFlush", ".Clock.flush", NULL) ||
+        ts_getter_call_reaches_qn(s, project, "viaFuncFieldFlush", ".OtherClock.flush", NULL);
+    bool bad_paired_destr = ts_getter_call_reaches_qn(
+        s, project, "viaPairedDestructure", ".Svc.clock", "lsp_ts_destructured_member");
+    bool bad_paired_ref = false;
+    {
+        cbm_node_t *srcs = NULL;
+        int sc = 0;
+        cbm_store_find_nodes_by_name(s, project, "viaPairedValueRef", &srcs, &sc);
+        for (int i = 0; i < sc && !bad_paired_ref; i++) {
+            cbm_edge_t *edges = NULL;
+            int ec = 0;
+            cbm_store_find_edges_by_source_type(s, srcs[i].id, "REFERENCES", &edges, &ec);
+            for (int j = 0; j < ec && !bad_paired_ref; j++) {
+                cbm_node_t tgt;
+                memset(&tgt, 0, sizeof(tgt));
+                if (cbm_store_find_node_by_id(s, edges[j].target_id, &tgt) == CBM_STORE_OK &&
+                    tgt.qualified_name && strstr(tgt.qualified_name, ".Svc.clock") &&
+                    edges[j].properties_json &&
+                    strstr(edges[j].properties_json, "lsp_ts_bound_method_value_reference")) {
+                    bad_paired_ref = true;
+                }
+                cbm_node_free_fields(&tgt);
+            }
+            if (edges) {
+                cbm_store_free_edges(edges, ec);
+            }
+        }
+        if (srcs) {
+            cbm_store_free_nodes(srcs, sc);
+        }
+    }
+
+    /* Confirm persisted LSP surface round-trips is_getter and is_setter for lib/service.ts. */
+    bool surface_ok = false;
+    cbm_lsp_surface_row_t *rows = NULL;
+    int row_count = 0;
+    if (cbm_store_get_lsp_surfaces(s, project, &rows, &row_count) == CBM_STORE_OK) {
+        for (int i = 0; i < row_count; i++) {
+            if (rows[i].rel_path && strcmp(rows[i].rel_path, "lib/service.ts") == 0 &&
+                rows[i].defs_json) {
+                CBMArena surf_arena;
+                cbm_arena_init(&surf_arena);
+                CBMLSPDef *decoded = NULL;
+                int nd = cbm_lsp_surface_defs_from_json(&surf_arena, rows[i].defs_json, &decoded);
+                bool got_inst = false, got_clock_get = false, got_clock_set = false,
+                     got_tick = false;
+                for (int d = 0; d < nd; d++) {
+                    if (!decoded[d].qualified_name)
+                        continue;
+                    if (strstr(decoded[d].qualified_name, ".Svc.instance")) {
+                        got_inst = decoded[d].is_getter && !decoded[d].is_setter;
+                    } else if (strstr(decoded[d].qualified_name, ".Svc.clock")) {
+                        if (decoded[d].is_getter && !decoded[d].is_setter) {
+                            got_clock_get = true;
+                        }
+                        if (decoded[d].is_setter && !decoded[d].is_getter) {
+                            got_clock_set = true;
+                        }
+                    } else if (strstr(decoded[d].qualified_name, ".Svc.tick")) {
+                        got_tick = !decoded[d].is_getter && !decoded[d].is_setter;
+                    }
+                }
+                surface_ok = got_inst && got_clock_get && got_clock_set && got_tick;
+                cbm_arena_destroy(&surf_arena);
+            }
+        }
+        cbm_store_free_lsp_surfaces(rows, row_count);
+    }
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    if (!ok_static)
+        return 1;
+    if (!ok_untyped)
+        return 2;
+    if (!ok_chained || bad_chained)
+        return 3;
+    if (!ok_imported || bad_imported)
+        return 4;
+    if (!ok_tick_call)
+        return 5;
+    if (bad_tostring)
+        return 6;
+    if (bad_restore)
+        return 7;
+    if (bad_flush)
+        return 8;
+    if (!surface_ok)
+        return 9;
+    if (bad_paired_destr)
+        return 10;
+    if (bad_paired_ref)
+        return 11;
+    return 0;
+}
+
+TEST(pipeline_ts_crossfile_getter_chain_and_method_negative) {
+    ASSERT_EQ(run_ts_crossfile_getter_fixture(false), 0);
+    ASSERT_EQ(run_ts_crossfile_getter_fixture(true), 0);
+    PASS();
+}
+
 /* Issue #2297: a call through `import { foo as fooShared }` produced no CALLS
  * edge, so trace_path(foo, inbound) missed the caller. End to end through the
  * real pipeline: the renamed call, an app-local wrapper that shares the
@@ -37708,7 +37979,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":9,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":10,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -37839,24 +38110,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":9,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":9,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":9,\"v\":9,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":10,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":10,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":10,\"v\":10,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":9,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -37876,7 +38147,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":9,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":10,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -37904,7 +38175,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":9,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":10,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -37994,10 +38265,10 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
         ASSERT_TRUE(row_a->surface_sha && row_a->surface_sha[0]);
         if (round == 0) {
             snprintf(sha_baseline, sizeof(sha_baseline), "%s", row_a->surface_sha);
-            /* The row is the versioned codec envelope (codec version 9) with
+            /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":9") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":10") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -42708,6 +42979,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_http_client_import_skips_a_typed_only_variable);
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
     RUN_TEST(pipeline_ts_crossfile_field_type_method_call);
+    RUN_TEST(pipeline_ts_crossfile_getter_chain_and_method_negative);
     RUN_TEST(pipeline_ts_renamed_import_call_issue2297);
     RUN_TEST(pipeline_ts_param_property_injection_issue514);
     RUN_TEST(pipeline_python_receiver_suppresses_weak_method_edge);

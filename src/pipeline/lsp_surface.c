@@ -79,8 +79,13 @@
  * member types are not all listed). A
  * version-8 surface holds a Kotlin file's defs without them: a dependent
  * re-resolved against it would lose the engine answers a full index gives
- * through that file's declared types; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 9 };
+ * through that file's declared types; it must be re-extracted.
+ * 10: every def carries "gt" and "st", true for a JavaScript or TypeScript
+ * `get` or `set` accessor. A version-9 surface has neither: a dependent
+ * re-resolved against it would take that file's getters for ordinary methods
+ * and register its setters, and lose the calls a full index resolves through
+ * a typed getter (`this.a.b()`); it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 10 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -929,6 +934,8 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
             yyjson_mut_obj_add_bool(doc, o, "ov", true);
         }
         add_str_or_null(doc, o, "mx", d->mixin_refs);
+        yyjson_mut_obj_add_bool(doc, o, "gt", d->is_getter);
+        yyjson_mut_obj_add_bool(doc, o, "st", d->is_setter);
         /* Stored for the routes that resolve against this row without
          * re-extracting it; never hashed (see SURFACE_CODEC_VERSION). */
         if (identities && d->type_scope) {
@@ -1354,6 +1361,8 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
         d->supertype_kinds = arena_str_or_null(arena, yyjson_obj_get(o, "sk"));
         d->member_rules = arena_str_or_null(arena, yyjson_obj_get(o, "mr"));
+        d->is_getter = yyjson_get_bool(yyjson_obj_get(o, "gt"));
+        d->is_setter = yyjson_get_bool(yyjson_obj_get(o, "st"));
         if (!d->qualified_name || !d->short_name || !d->label) {
             /* A def the writer could not have produced: qn/sn/label are
              * unconditionally present in build_lsp_def output. Corrupt row. */
