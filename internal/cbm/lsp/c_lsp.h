@@ -289,4 +289,9 @@ typedef struct {
 bool cbm_batch_c_lsp_cross(CBMArena *arena, CBMBatchCLSPFile *files, int file_count,
                            CBMResolvedCallArray *out);
 
+TSNode cbm_c_member_name_node(TSNode field);
+
+const CBMType *cbm_c_func_with_explicit_args(CLSPContext *ctx, const CBMRegisteredFunc *f,
+                                             TSNode args_node);
+
 #endif // CBM_LSP_C_LSP_H

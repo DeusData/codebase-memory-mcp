@@ -143,6 +143,7 @@ typedef struct {
      * (CBMFileResult.error_ranges), so its member types are not all listed
      * (CBM_MEMBERS_TYPES_UNREAD). Kotlin today. */
     bool members_unread;
+    const char *type_params;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

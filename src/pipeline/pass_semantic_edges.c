@@ -10,6 +10,7 @@
  * Runs in moderate and full modes (not fast). Controlled by pipeline mode.
  */
 #include "foundation/constants.h"
+#include "foundation/str_util.h"
 #include "foundation/mem.h"
 #include "foundation/mem_core.h"
 #include "pipeline/pipeline.h"
@@ -141,60 +142,46 @@ static int push_pattern_token(char **tokens, int count, int max_tokens, const ch
     return tokens[count] ? count + SKIP_ONE : count;
 }
 
-/* True if `s` contains any of the space-separated substrings in `needles`. */
-static bool has_any(const char *s, const char *const *needles) {
-    if (!s) {
-        return false;
-    }
-    for (const char *const *n = needles; *n; n++) {
-        if (strstr(s, *n)) {
-            return true;
+#define SEM_LIST(...) ((const char *const[]){__VA_ARGS__, NULL})
+
+typedef struct {
+    cbm_sem_pattern_source_t source;
+    const char *const *needles;
+    const char *const *tokens;
+} sem_pattern_rule_t;
+
+static const sem_pattern_rule_t SEM_PATTERN_RULES[] = {
+    {CBM_SEM_PATTERN_BODY, SEM_LIST("except", "catch", "rescue"),
+     SEM_LIST("error", "handling", "exception")},
+    {CBM_SEM_PATTERN_BODY, SEM_LIST("raise", "throw"), SEM_LIST("error", "exception", "throw")},
+    {CBM_SEM_PATTERN_BODY, SEM_LIST("logger", "logging", "log_"), SEM_LIST("logging", "log")},
+    {CBM_SEM_PATTERN_CALLEE, SEM_LIST("log", "Log", "warn", "debug", "info"),
+     SEM_LIST("logging", "log")},
+    {CBM_SEM_PATTERN_CALLEE, SEM_LIST("Error", "error", "Errorf", "panic"),
+     SEM_LIST("error", "handling")},
+    {CBM_SEM_PATTERN_CALLEE, SEM_LIST("open", "read", "write", "close", "Open", "Read"),
+     SEM_LIST("io", "file")},
+    {CBM_SEM_PATTERN_DECORATOR, SEM_LIST("route", "Route", "app."),
+     SEM_LIST("routing", "endpoint", "handler")},
+    {CBM_SEM_PATTERN_DECORATOR, SEM_LIST("middleware", "Middleware"), SEM_LIST("middleware")},
+    {CBM_SEM_PATTERN_DECORATOR, SEM_LIST("test", "Test", "pytest"), SEM_LIST("test", "testing")},
+    {CBM_SEM_PATTERN_NAME, SEM_LIST("test_", "Test"), SEM_LIST("test", "testing")},
+    {CBM_SEM_PATTERN_NAME, SEM_LIST("middleware", "Middleware"), SEM_LIST("middleware")},
+    {CBM_SEM_PATTERN_NAME, SEM_LIST("handler", "Handler"), SEM_LIST("handler")},
+    {CBM_SEM_PATTERN_NAME, SEM_LIST("validator", "Validator", "validate", "Validate"),
+     SEM_LIST("validation")},
+};
+
+int cbm_sem_inject_pattern_rules(cbm_sem_pattern_source_t source, const char *text, char **tokens,
+                                 int count, int max_tokens) {
+    for (size_t r = 0; r < sizeof(SEM_PATTERN_RULES) / sizeof(SEM_PATTERN_RULES[0]); r++) {
+        const sem_pattern_rule_t *rule = &SEM_PATTERN_RULES[r];
+        if (rule->source != source || !cbm_str_in_list_by(text, rule->needles, cbm_str_contains)) {
+            continue;
         }
-    }
-    return false;
-}
-
-/* Inject tokens derived from body-text patterns (try/catch, raise, log). */
-static int inject_body_pattern_tokens(const char *bt, char **tokens, int count, int max_tokens) {
-    if (!bt) {
-        return count;
-    }
-    static const char *const ERR_HANDLING[] = {"except", "catch", "rescue", NULL};
-    if (has_any(bt, ERR_HANDLING)) {
-        count = push_pattern_token(tokens, count, max_tokens, "error");
-        count = push_pattern_token(tokens, count, max_tokens, "handling");
-        count = push_pattern_token(tokens, count, max_tokens, "exception");
-    }
-    static const char *const ERR_THROW[] = {"raise", "throw", NULL};
-    if (has_any(bt, ERR_THROW)) {
-        count = push_pattern_token(tokens, count, max_tokens, "error");
-        count = push_pattern_token(tokens, count, max_tokens, "exception");
-        count = push_pattern_token(tokens, count, max_tokens, "throw");
-    }
-    static const char *const LOGGING[] = {"logger", "logging", "log_", NULL};
-    if (has_any(bt, LOGGING)) {
-        count = push_pattern_token(tokens, count, max_tokens, "logging");
-        count = push_pattern_token(tokens, count, max_tokens, "log");
-    }
-    return count;
-}
-
-/* Inject tokens for one CALLS-target name based on keyword groups. */
-static int inject_callee_tokens(const char *name, char **tokens, int count, int max_tokens) {
-    static const char *const LOG_FNS[] = {"log", "Log", "warn", "debug", "info", NULL};
-    static const char *const ERR_FNS[] = {"Error", "error", "Errorf", "panic", NULL};
-    static const char *const IO_FNS[] = {"open", "read", "write", "close", "Open", "Read", NULL};
-    if (has_any(name, LOG_FNS)) {
-        count = push_pattern_token(tokens, count, max_tokens, "logging");
-        count = push_pattern_token(tokens, count, max_tokens, "log");
-    }
-    if (has_any(name, ERR_FNS)) {
-        count = push_pattern_token(tokens, count, max_tokens, "error");
-        count = push_pattern_token(tokens, count, max_tokens, "handling");
-    }
-    if (has_any(name, IO_FNS)) {
-        count = push_pattern_token(tokens, count, max_tokens, "io");
-        count = push_pattern_token(tokens, count, max_tokens, "file");
+        for (const char *const *token = rule->tokens; *token; token++) {
+            count = push_pattern_token(tokens, count, max_tokens, *token);
+        }
     }
     return count;
 }
@@ -224,57 +211,10 @@ static int inject_calls_pattern_tokens(const cbm_gbuf_node_t *n, const cbm_gbuf_
         return count;
     }
     for (int e = 0; e < nn && count < max_tokens; e++) {
-        count = inject_callee_tokens(names[e], tokens, count, max_tokens);
+        count = cbm_sem_inject_pattern_rules(CBM_SEM_PATTERN_CALLEE, names[e], tokens, count,
+                                             max_tokens);
     }
     cbm_free(CBM_MEM_CLASS_SEMANTIC, (void *)names);
-    return count;
-}
-
-/* Inject tokens from decorator annotations (@route, @middleware, @pytest.*). */
-static int inject_decorator_tokens(const char *decs, char **tokens, int count, int max_tokens) {
-    if (!decs) {
-        return count;
-    }
-    static const char *const ROUTING[] = {"route", "Route", "app.", NULL};
-    if (has_any(decs, ROUTING)) {
-        count = push_pattern_token(tokens, count, max_tokens, "routing");
-        count = push_pattern_token(tokens, count, max_tokens, "endpoint");
-        count = push_pattern_token(tokens, count, max_tokens, "handler");
-    }
-    static const char *const MIDDLEWARE[] = {"middleware", "Middleware", NULL};
-    if (has_any(decs, MIDDLEWARE)) {
-        count = push_pattern_token(tokens, count, max_tokens, "middleware");
-    }
-    static const char *const TEST[] = {"test", "Test", "pytest", NULL};
-    if (has_any(decs, TEST)) {
-        count = push_pattern_token(tokens, count, max_tokens, "test");
-        count = push_pattern_token(tokens, count, max_tokens, "testing");
-    }
-    return count;
-}
-
-/* Inject tokens keyed off the node's own name (test_*, *Handler, validator). */
-static int inject_name_pattern_tokens(const char *name, char **tokens, int count, int max_tokens) {
-    if (!name) {
-        return count;
-    }
-    static const char *const TEST[] = {"test_", "Test", NULL};
-    if (has_any(name, TEST)) {
-        count = push_pattern_token(tokens, count, max_tokens, "test");
-        count = push_pattern_token(tokens, count, max_tokens, "testing");
-    }
-    static const char *const MIDDLEWARE[] = {"middleware", "Middleware", NULL};
-    if (has_any(name, MIDDLEWARE)) {
-        count = push_pattern_token(tokens, count, max_tokens, "middleware");
-    }
-    static const char *const HANDLER[] = {"handler", "Handler", NULL};
-    if (has_any(name, HANDLER)) {
-        count = push_pattern_token(tokens, count, max_tokens, "handler");
-    }
-    static const char *const VALIDATOR[] = {"validator", "Validator", "validate", "Validate", NULL};
-    if (has_any(name, VALIDATOR)) {
-        count = push_pattern_token(tokens, count, max_tokens, "validation");
-    }
     return count;
 }
 
@@ -293,10 +233,11 @@ static int inject_pattern_tokens(const cbm_gbuf_node_t *n, const cbm_gbuf_t *gbu
                                                            dec_buf, sizeof(dec_buf))
                                           : NULL;
 
-    count = inject_body_pattern_tokens(bt, tokens, count, max_tokens);
+    count = cbm_sem_inject_pattern_rules(CBM_SEM_PATTERN_BODY, bt, tokens, count, max_tokens);
     count = inject_calls_pattern_tokens(n, gbuf, tokens, count, max_tokens);
-    count = inject_decorator_tokens(decs, tokens, count, max_tokens);
-    count = inject_name_pattern_tokens(n->name, tokens, count, max_tokens);
+    count =
+        cbm_sem_inject_pattern_rules(CBM_SEM_PATTERN_DECORATOR, decs, tokens, count, max_tokens);
+    count = cbm_sem_inject_pattern_rules(CBM_SEM_PATTERN_NAME, n->name, tokens, count, max_tokens);
     return count;
 }
 

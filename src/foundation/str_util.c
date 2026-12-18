@@ -6,6 +6,7 @@
 #include "foundation/constants.h"
 #include <string.h>
 #include <ctype.h>
+#include <strings.h>
 #include <stdio.h>
 
 enum {
@@ -153,6 +154,44 @@ bool cbm_str_contains(const char *s, const char *sub) {
         return true;
     }
     return strstr(s, sub) != NULL;
+}
+
+bool cbm_str_eq(const char *a, const char *b) {
+    return a && b && strcmp(a, b) == 0;
+}
+
+bool cbm_str_istarts_with(const char *s, const char *prefix) {
+    return s && prefix && strncasecmp(s, prefix, strlen(prefix)) == 0;
+}
+
+bool cbm_str_ieq(const char *a, const char *b) {
+    return a && b && strcasecmp(a, b) == 0;
+}
+
+const char *cbm_str_list_find_by(const char *s, const char *const *list,
+                                 bool (*match)(const char *, const char *)) {
+    if (!s || !list) {
+        return NULL;
+    }
+    for (const char *const *item = list; *item; item++) {
+        if (match(s, *item)) {
+            return *item;
+        }
+    }
+    return NULL;
+}
+
+bool cbm_str_in_list_by(const char *s, const char *const *list,
+                        bool (*match)(const char *, const char *)) {
+    return cbm_str_list_find_by(s, list, match) != NULL;
+}
+
+bool cbm_str_in_list(const char *s, const char *const *list) {
+    return cbm_str_in_list_by(s, list, cbm_str_eq);
+}
+
+bool cbm_str_in_list_nocase(const char *s, const char *const *list) {
+    return cbm_str_in_list_by(s, list, cbm_str_ieq);
 }
 
 char *cbm_str_tolower(CBMArena *a, const char *s) {

@@ -7043,6 +7043,69 @@ TEST(clsp_call_edge_base_class_method_via_using) {
     PASS();
 }
 
+TEST(clsp_auto_from_member_template_explicit_args_is_typed) {
+    CBMFileResult *r = extract_cpp("namespace db {\n"
+                                   "struct FunctionData {\n"
+                                   "    void ToSql() {}\n"
+                                   "};\n"
+                                   "struct LogicalGet {\n"
+                                   "    FunctionData function;\n"
+                                   "};\n"
+                                   "struct LogicalOperator {\n"
+                                   "    template <class TARGET>\n"
+                                   "    TARGET &Cast() { return *(TARGET *)this; }\n"
+                                   "};\n"
+                                   "inline void ByType(LogicalOperator *op) {\n"
+                                   "    LogicalGet &get = op->Cast<LogicalGet>();\n"
+                                   "    get.function.ToSql();\n"
+                                   "}\n"
+                                   "inline void ByAuto(LogicalOperator *op) {\n"
+                                   "    auto &get = op->Cast<LogicalGet>();\n"
+                                   "    get.function.ToSql();\n"
+                                   "}\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    static const char *const callers[] = {"ByType", "ByAuto"};
+    static const char *const callees[] = {"FunctionData.ToSql", "LogicalOperator.Cast"};
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        for (size_t j = 0; j < sizeof(callees) / sizeof(callees[0]); j++) {
+            ASSERT_GTE(find_resolved(r, callers[i], callees[j]), 0);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(clsp_unnamed_defaulted_template_param_keeps_declared_type) {
+    CBMFileResult *r = extract_cpp("struct Foo {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "struct Bar {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "template <class = Foo>\n"
+                                   "Foo *make() { return nullptr; }\n"
+                                   "template <class = Foo>\n"
+                                   "struct Box {\n"
+                                   "    Foo *get() { return nullptr; }\n"
+                                   "};\n"
+                                   "void UseMake() {\n"
+                                   "    make<Bar>()->run();\n"
+                                   "}\n"
+                                   "void UseBox() {\n"
+                                   "    Box<Bar> box;\n"
+                                   "    box.get()->run();\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    static const char *const callers[] = {"UseMake", "UseBox"};
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        ASSERT_GTE(find_resolved(r, callers[i], "Foo.run"), 0);
+        ASSERT_LT(find_resolved(r, callers[i], "Bar.run"), 0);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(clsp_call_edge_template_method_explicit_args) {
     CBMFileResult *r = extract_cpp("\n"
                                    "struct Converter {\n"
@@ -17639,6 +17702,8 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_call_edge_method_call_on_this);
     RUN_TEST(clsp_call_edge_base_class_method_via_using);
     RUN_TEST(clsp_call_edge_template_method_explicit_args);
+    RUN_TEST(clsp_auto_from_member_template_explicit_args_is_typed);
+    RUN_TEST(clsp_unnamed_defaulted_template_param_keeps_declared_type);
     RUN_TEST(clsp_call_edge_recursive_mutual_call);
     RUN_TEST(clsp_call_edge_overloaded_func_diff_arg_count);
     RUN_TEST(clsp_call_edge_global_func_from_method);

@@ -11,6 +11,7 @@
 #include "cbm.h" // CBMLanguage, CBM_LANG_*
 
 #include "foundation/constants.h"
+#include "foundation/str_util.h"
 #include "foundation/compat.h" // cbm_strcasestr
 #include "foundation/compat_fs.h"
 
@@ -1785,16 +1786,6 @@ CBMLanguage cbm_disambiguate_inc(const char *path) {
     return lang_inc_text(buf);
 }
 
-/* Case-insensitive prefix match (portable — no strncasecmp dependency). */
-static bool starts_with_ci(const char *s, const char *prefix) {
-    for (; *prefix; s++, prefix++) {
-        if (tolower((unsigned char)*s) != tolower((unsigned char)*prefix)) {
-            return false;
-        }
-    }
-    return true;
-}
-
 /* Disambiguate .cfc files: a ColdFusion component may be written in the script
  * dialect ("component { ... }", parsed by the JS-like cfscript grammar) or the
  * tag dialect ("<cfcomponent> ... <cffunction>", parsed by the HTML-derived cfml
@@ -1822,7 +1813,7 @@ static CBMLanguage lang_cfc_text(const char *buf) {
         while (*p && isspace((unsigned char)*p)) {
             p++;
         }
-        if (starts_with_ci(p, "<!---")) {
+        if (cbm_str_istarts_with(p, "<!---")) {
             const char *end = strstr(p + SLEN("<!---"), "--->");
             if (!end) {
                 break; /* comment runs past the buffer — treat as no token */
@@ -1835,7 +1826,7 @@ static CBMLanguage lang_cfc_text(const char *buf) {
     if (*p == '<') {
         /* A leading <cfscript> wrapper is script content; any other leading tag
          * (bare-tag file) is tag content. */
-        return starts_with_ci(p, "<cfscript") ? CBM_LANG_CFSCRIPT : CBM_LANG_CFML;
+        return cbm_str_istarts_with(p, "<cfscript") ? CBM_LANG_CFSCRIPT : CBM_LANG_CFML;
     }
     return CBM_LANG_CFSCRIPT;
 }
@@ -1918,7 +1909,7 @@ static bool st_head_is_declaration(const char *p) {
     for (size_t i = 0; i < sizeof(ST_HEAD_KEYWORDS) / sizeof(ST_HEAD_KEYWORDS[0]); i++) {
         const char *kw = ST_HEAD_KEYWORDS[i].keyword;
         size_t len = strlen(kw);
-        if (!starts_with_ci(p, kw) || st_ident_char(p[len])) {
+        if (!cbm_str_istarts_with(p, kw) || st_ident_char(p[len])) {
             continue;
         }
         const char *next = st_skip_trivia(p + len, ST_HEAD_KEYWORDS[i].pragma_may_follow);

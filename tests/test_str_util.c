@@ -105,6 +105,28 @@ TEST(str_contains) {
     PASS();
 }
 
+TEST(str_case_compare) {
+    ASSERT_TRUE(cbm_str_eq("Get", "Get"));
+    ASSERT_FALSE(cbm_str_eq("Get", "get"));
+    ASSERT_TRUE(cbm_str_ieq("Get", "gET"));
+    ASSERT_FALSE(cbm_str_ieq("Get", "Gets"));
+    ASSERT_TRUE(cbm_str_istarts_with("Makefile.am", "makefile"));
+    ASSERT_FALSE(cbm_str_istarts_with("make", "makefile"));
+    ASSERT_TRUE(cbm_str_istarts_with("abc", ""));
+    PASS();
+}
+
+TEST(str_in_list) {
+    static const char *const names[] = {"head", "Tail", NULL};
+    ASSERT_TRUE(cbm_str_in_list("head", names));
+    ASSERT_FALSE(cbm_str_in_list("tail", names));
+    ASSERT_TRUE(cbm_str_in_list_nocase("TAIL", names));
+    ASSERT_STR_EQ(cbm_str_list_find_by("tail", names, cbm_str_ieq), "Tail");
+    ASSERT_NULL(cbm_str_list_find_by("neck", names, cbm_str_ieq));
+    ASSERT_TRUE(cbm_str_in_list_by("the head line", names, cbm_str_contains));
+    PASS();
+}
+
 TEST(str_tolower) {
     setup();
     ASSERT_STR_EQ(cbm_str_tolower(&a, "Hello World"), "hello world");
@@ -213,6 +235,25 @@ TEST(str_ends_with_null) {
 TEST(str_contains_null) {
     ASSERT_FALSE(cbm_str_contains(NULL, "sub"));
     ASSERT_FALSE(cbm_str_contains("hello", NULL));
+    PASS();
+}
+
+TEST(str_case_compare_null) {
+    ASSERT_FALSE(cbm_str_eq(NULL, "a"));
+    ASSERT_FALSE(cbm_str_eq("a", NULL));
+    ASSERT_FALSE(cbm_str_ieq(NULL, "a"));
+    ASSERT_FALSE(cbm_str_ieq("a", NULL));
+    ASSERT_FALSE(cbm_str_istarts_with(NULL, "a"));
+    ASSERT_FALSE(cbm_str_istarts_with("a", NULL));
+    PASS();
+}
+
+TEST(str_in_list_null) {
+    static const char *const names[] = {"a", NULL};
+    ASSERT_FALSE(cbm_str_in_list(NULL, names));
+    ASSERT_FALSE(cbm_str_in_list("a", NULL));
+    ASSERT_FALSE(cbm_str_in_list_nocase(NULL, names));
+    ASSERT_NULL(cbm_str_list_find_by(NULL, names, cbm_str_eq));
     PASS();
 }
 
@@ -566,6 +607,8 @@ SUITE(str_util) {
     RUN_TEST(str_starts_with);
     RUN_TEST(str_ends_with);
     RUN_TEST(str_contains);
+    RUN_TEST(str_case_compare);
+    RUN_TEST(str_in_list);
     RUN_TEST(str_tolower);
     RUN_TEST(str_replace_char);
     RUN_TEST(str_strip_ext);
@@ -581,6 +624,8 @@ SUITE(str_util) {
     RUN_TEST(str_starts_with_null_prefix);
     RUN_TEST(str_ends_with_null);
     RUN_TEST(str_contains_null);
+    RUN_TEST(str_case_compare_null);
+    RUN_TEST(str_in_list_null);
     RUN_TEST(str_tolower_null);
     RUN_TEST(str_replace_char_null);
     RUN_TEST(str_strip_ext_null);

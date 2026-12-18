@@ -2302,12 +2302,7 @@ static bool is_path_keyword(const char *keyword) {
     static const char *path_keywords[] = {"prefix",     "path",     "route", "pattern",
                                           "url",        "endpoint", "rule",  "mount_path",
                                           "route_path", "url_path", NULL};
-    for (const char **kw = path_keywords; *kw; kw++) {
-        if (strcmp(keyword, *kw) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return cbm_str_in_list(keyword, path_keywords);
 }
 
 /* A route path is one line that opens with a slash. A block or line comment

@@ -2199,15 +2199,6 @@ static const char *sh_url_template(sh_t *s, const sh_argv_t *a, int i) {
     return raw ? sh_url_norm(s->a, raw) : NULL; /* a `{}` host is no literal one */
 }
 
-static bool sh_ieq(const char *a, const char *b) {
-    for (; *a && *b; a++, b++) {
-        if (toupper((unsigned char)*a) != toupper((unsigned char)*b)) {
-            return false;
-        }
-    }
-    return *a == *b;
-}
-
 /* Options whose value is a URL that is not the request: a proxy, a referer. */
 static bool sh_http_url_option(const char *o) {
     static const char *const OPTS[] = {"-x",        "--proxy",   "--preproxy", "-e",
@@ -2236,10 +2227,9 @@ static const char *sh_http_method(const sh_argv_t *a, int from) {
         } else if (sh_starts(w, "--request=") || sh_starts(w, "--method=")) {
             named = strchr(w, '=') + SKIP_ONE;
         }
-        for (int m = 0; named && METHODS[m]; m++) {
-            if (sh_ieq(named, METHODS[m])) {
-                return METHODS[m];
-            }
+        const char *listed = cbm_str_list_find_by(named, METHODS, cbm_str_ieq);
+        if (listed) {
+            return listed;
         }
         if (sh_eq(w, "-G") || sh_eq(w, "--get")) {
             get = true;

@@ -18,6 +18,7 @@
 #include "foundation/log.h"
 #include "foundation/mem_core.h"
 #include "foundation/sha256.h"
+#include "foundation/str_util.h"
 #include "graph_buffer/graph_buffer.h"
 #include "pipeline/pipeline_internal.h"
 
@@ -194,12 +195,7 @@ static bool ip_row_names(const cbm_include_path_row_t *row, const char *name) {
             return true;
         }
     }
-    for (const char *const *r = row->root_names; r && *r; r++) {
-        if (strcmp(name, *r) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return cbm_str_in_list(name, row->root_names);
 }
 
 bool cbm_include_path_listed_name(const char *name) {
@@ -214,10 +210,8 @@ bool cbm_include_path_listed_name(const char *name) {
 /* A root name of some row ("pubspec.yaml"). */
 static bool ip_root_name(const char *name) {
     for (size_t i = 0; name && i < sizeof(IP_ROWS) / sizeof(IP_ROWS[0]); i++) {
-        for (const char *const *r = IP_ROWS[i].root_names; r && *r; r++) {
-            if (strcmp(name, *r) == 0) {
-                return true;
-            }
+        if (cbm_str_in_list(name, IP_ROWS[i].root_names)) {
+            return true;
         }
     }
     return false;

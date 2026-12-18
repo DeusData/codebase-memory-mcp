@@ -4,6 +4,7 @@
 #include "lang_specs.h"
 #include "tree_sitter/api.h" // TSNode, ts_node_*
 #include "foundation/constants.h"
+#include "foundation/str_util.h"
 #include "foundation/compat.h"   // CBM_TLS
 #include "foundation/log.h"      // cbm_log_error -- walker stack allocation failure
 #include "foundation/mem_core.h" // cbm_alloc/cbm_realloc/cbm_free -- walker stacks
@@ -589,12 +590,7 @@ bool cbm_is_keyword(const char *name, CBMLanguage lang) {
         break;
     }
 
-    for (const char **kw = keywords; *kw; kw++) {
-        if (strcmp(name, *kw) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return cbm_str_in_list(name, keywords);
 }
 
 // Builtins that appear in the keyword set above (so they are suppressed as bare
@@ -612,12 +608,7 @@ bool cbm_is_resolvable_builtin(const char *name, CBMLanguage lang) {
     if (lang != CBM_LANG_PYTHON) {
         return false;
     }
-    for (const char **b = python_resolvable_builtins; *b; b++) {
-        if (strcmp(name, *b) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return cbm_str_in_list(name, python_resolvable_builtins);
 }
 
 // --- Export detection ---
@@ -743,15 +734,8 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
 // --- AST traversal helpers ---
 
 TSNode cbm_find_child_by_kind(TSNode parent, const char *kind) {
-    uint32_t count = ts_node_child_count(parent);
-    for (uint32_t i = 0; i < count; i++) {
-        TSNode child = ts_node_child(parent, i);
-        if (strcmp(ts_node_type(child), kind) == 0) {
-            return child;
-        }
-    }
-    TSNode null_node = {0};
-    return null_node;
+    const char *const kinds[] = {kind, NULL};
+    return cbm_find_child_by_kinds(parent, kinds);
 }
 
 TSNode cbm_dart_mixin_name(CBMLanguage lang, TSNode node) {
@@ -805,13 +789,18 @@ int cbm_find_children_by_kind(TSNode parent, const char *kind, TSNode *out, int 
  * set (exact=false) and we fall back to the exact strcmp behavior — so the
  * result is always identical to the original, only faster. */
 static bool kind_in_set_strcmp(TSNode node, const char *const *types) {
-    const char *kind = ts_node_type(node);
-    for (const char *const *t = types; *t; t++) {
-        if (strcmp(kind, *t) == 0) {
-            return true;
+    return cbm_str_in_list(ts_node_type(node), types);
+}
+
+TSNode cbm_find_child_by_kinds(TSNode parent, const char *const *kinds) {
+    uint32_t count = ts_node_child_count(parent);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_child(parent, i);
+        if (kind_in_set_strcmp(child, kinds)) {
+            return child;
         }
     }
-    return false;
+    return (TSNode){0};
 }
 
 typedef struct {
@@ -1032,12 +1021,7 @@ bool cbm_is_loop_node_type(const char *kind) {
         "repeat_while_statement",
         // Pkl: `for (x in xs) { ... }` inside an object body.
         "forGenerator", "until", "while_modifier", "until_modifier", "for", "while", NULL};
-    for (const char *const *l = loops; *l; l++) {
-        if (strcmp(kind, *l) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return cbm_str_in_list(kind, loops);
 }
 
 // Is `kind` a chained member/subscript access node? Language-agnostic generic
@@ -1057,12 +1041,7 @@ static bool is_member_access_node(const char *kind) {
                                          "element_access_expression",
                                          "scoped_identifier",
                                          NULL};
-    for (const char *const *a = access; *a; a++) {
-        if (strcmp(kind, *a) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return cbm_str_in_list(kind, access);
 }
 
 // One traversal computing cyclomatic + cognitive + loop-nesting + access-depth
@@ -1473,21 +1452,12 @@ static bool c_declarator_lang(CBMLanguage lang) {
            lang == CBM_LANG_SLANG || lang == CBM_LANG_OBJC;
 }
 
+static const char *const c_reserved_func_names[] = {
+    "if",     "else",  "for",      "while", "do",     "switch",  "case", "default",
+    "return", "break", "continue", "goto",  "sizeof", "typedef", NULL};
+
 bool cbm_c_reserved_func_name(const char *name) {
-    /* Statement/operator keywords: error recovery over preprocessor-split code
-     * reads `else if (a) (b) {` as a definition `else if(...) {...}`. */
-    static const char *const kw[] = {"if",       "else", "for",     "while",   "do",
-                                     "switch",   "case", "default", "return",  "break",
-                                     "continue", "goto", "sizeof",  "typedef", NULL};
-    if (!name) {
-        return false;
-    }
-    for (const char *const *k = kw; *k; k++) {
-        if (strcmp(name, *k) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return cbm_str_in_list(name, c_reserved_func_names);
 }
 
 bool cbm_is_c_preprocessor_lang(CBMLanguage lang) {
@@ -2133,15 +2103,7 @@ bool cbm_is_module_level_p(TSNode parent, CBMLanguage lang) {
     }
 
     // Table lookup for the rest
-    const char **parents = get_module_parents(lang);
-    if (parents) {
-        for (const char **p = parents; *p; p++) {
-            if (strcmp(pk, *p) == 0) {
-                return true;
-            }
-        }
-    }
-    return false;
+    return cbm_str_in_list(pk, get_module_parents(lang));
 }
 
 /* Back-compat wrapper: computes the parent via ts_node_parent (O(n)).

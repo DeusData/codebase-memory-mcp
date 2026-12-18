@@ -6,6 +6,7 @@
 #include "extract_unified.h"
 #include "extract_url_fold.h" // URL constant folding (#706, #1147)
 #include "foundation/constants.h"
+#include "foundation/str_util.h"
 #include "extract_node_stack.h"
 #include "service_patterns.h" // cbm_service_pattern_route_method (#952)
 #include "tree_sitter/api.h"  // TSNode, ts_node_*
@@ -299,6 +300,16 @@ static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *so
         }
         if (strcmp(fk, "selector_expression") == 0) {
             return resolve_chained_selector(a, func_node, source);
+        }
+        TSNode member = strcmp(fk, "field_expression") == 0
+                            ? ts_node_child_by_field_name(func_node, TS_FIELD("field"))
+                            : (TSNode){0};
+        if (!ts_node_is_null(member) && strcmp(ts_node_type(member), "template_method") == 0) {
+            TSNode mname = ts_node_child_by_field_name(member, TS_FIELD("name"));
+            if (!ts_node_is_null(mname)) {
+                uint32_t start = ts_node_start_byte(func_node);
+                return cbm_arena_strndup(a, source + start, ts_node_end_byte(mname) - start);
+            }
         }
         if (strcmp(fk, "identifier") == 0 || strcmp(fk, "simple_identifier") == 0 ||
             strcmp(fk, "attribute") == 0 || strcmp(fk, "member_expression") == 0 ||
@@ -4750,13 +4761,7 @@ typedef struct {
 } CBMPrimaryCalleeSelection;
 
 static bool node_kind_is_one_of(TSNode node, const char *const *kinds) {
-    const char *kind = ts_node_type(node);
-    for (const char *const *candidate = kinds; *candidate; candidate++) {
-        if (strcmp(kind, *candidate) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return cbm_str_in_list(ts_node_type(node), kinds);
 }
 
 static TSNode first_named_descendant_of_kind(TSNode node, const char *const *kinds,

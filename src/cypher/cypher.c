@@ -1535,19 +1535,6 @@ static cbm_case_expr_t *parse_case_expr(parser_t *p) {
 /* Parse a single RETURN/WITH item (aggregate, string func, CASE, or plain var.prop).
  * Returns 0 on success, -1 on error. */
 /* Parse var[.prop] into item->variable and item->property. Returns -1 on error. */
-/* ASCII case-insensitive string equality. */
-static bool cyp_ci_eq(const char *a, const char *b) {
-    if (!a || !b) {
-        return false;
-    }
-    for (; *a && *b; a++, b++) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
-            return false;
-        }
-    }
-    return *a == '\0' && *b == '\0';
-}
-
 /* Canonical name for a single-argument scalar / entity-introspection function
  * invoked by identifier — labels/type/id/keys/properties and the numeric/bool
  * casts toInteger/toFloat/toBoolean — or NULL if unrecognised (case-insensitive).
@@ -1556,12 +1543,7 @@ static const char *scalar_func_canonical(const char *s) {
     static const char *const names[] = {
         "labels", "type",   "id",   "keys",  "properties", "toInteger", "toFloat", "toBoolean",
         "size",   "length", "trim", "ltrim", "rtrim",      "reverse",   NULL};
-    for (int i = 0; names[i]; i++) {
-        if (cyp_ci_eq(s, names[i])) {
-            return names[i];
-        }
-    }
-    return NULL;
+    return cbm_str_list_find_by(s, names, cbm_str_ieq);
 }
 
 /* True for single-argument functions that transform a scalar string value
@@ -1617,12 +1599,7 @@ static int parse_named_func_item(parser_t *p, cbm_return_item_t *item) {
 /* Canonical name for a multi-argument scalar function, or NULL. */
 static const char *multiarg_func_canonical(const char *s) {
     static const char *const names[] = {"coalesce", "substring", "replace", "left", "right", NULL};
-    for (int i = 0; names[i]; i++) {
-        if (cyp_ci_eq(s, names[i])) {
-            return names[i];
-        }
-    }
-    return NULL;
+    return cbm_str_list_find_by(s, names, cbm_str_ieq);
 }
 
 static bool is_multiarg_func_call(parser_t *p) {
@@ -3463,10 +3440,10 @@ static const char *apply_string_func(const char *func, const char *val, char *bu
         return buf;
     }
     if (strcmp(func, "toBoolean") == 0) {
-        if (cyp_ci_eq(val, "true")) {
+        if (cbm_str_ieq(val, "true")) {
             return "true";
         }
-        if (cyp_ci_eq(val, "false")) {
+        if (cbm_str_ieq(val, "false")) {
             return "false";
         }
         return ""; /* not a boolean → null */

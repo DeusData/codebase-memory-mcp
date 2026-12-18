@@ -35,6 +35,22 @@ bool cbm_str_ends_with(const char *s, const char *suffix);
 /* Check if string contains substring. */
 bool cbm_str_contains(const char *s, const char *sub);
 
+bool cbm_str_eq(const char *a, const char *b);
+
+bool cbm_str_istarts_with(const char *s, const char *prefix);
+
+bool cbm_str_ieq(const char *a, const char *b);
+
+const char *cbm_str_list_find_by(const char *s, const char *const *list,
+                                 bool (*match)(const char *, const char *));
+
+bool cbm_str_in_list_by(const char *s, const char *const *list,
+                        bool (*match)(const char *, const char *));
+
+bool cbm_str_in_list(const char *s, const char *const *list);
+
+bool cbm_str_in_list_nocase(const char *s, const char *const *list);
+
 /* Convert to lowercase (arena-allocated copy). */
 char *cbm_str_tolower(CBMArena *a, const char *s);
 

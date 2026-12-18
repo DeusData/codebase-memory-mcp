@@ -284,16 +284,6 @@ static const char *dk_names_member(dk_t *d, const char *key, const char *list) {
     return out ? cbm_arena_sprintf(d->a, "%s]", out) : "";
 }
 
-/* ASCII case-insensitive equality (stage names, `scratch`). */
-static bool dk_ieq(const char *a, const char *b) {
-    for (; *a && *b; a++, b++) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
-            return false;
-        }
-    }
-    return *a == *b;
-}
-
 static bool dk_name_char(char c) {
     return isalnum((unsigned char)c) || c == '_';
 }
@@ -452,7 +442,7 @@ static bool dk_is_stage(const dk_t *d, const char *ref) {
         return true;
     }
     for (int i = 0; i < d->stage && i < DK_MAX_STAGES; i++) {
-        if (d->stages[i] && dk_ieq(d->stages[i], ref)) {
+        if (d->stages[i] && cbm_str_ieq(d->stages[i], ref)) {
             return true;
         }
     }
@@ -474,7 +464,7 @@ static int dk_stage_of(const dk_t *d, const char *ref) {
     }
     int found = -1;
     for (int i = 0; i <= d->stage && i < DK_MAX_STAGES; i++) {
-        if (d->stages[i] && dk_ieq(d->stages[i], ref)) {
+        if (d->stages[i] && cbm_str_ieq(d->stages[i], ref)) {
             found = i;
         }
     }
@@ -617,7 +607,7 @@ bool cbm_image_ref_valid(const char *ref) {
 int64_t cbm_pipeline_image_node(cbm_pipeline_ctx_t *ctx, const char *ref) {
     char repo[CBM_SZ_512];
     char reg[CBM_SZ_512];
-    if (!ref || dk_ieq(ref, "scratch") ||
+    if (!ref || cbm_str_ieq(ref, "scratch") ||
         !dk_normalize(ref, repo, sizeof(repo), reg, sizeof(reg))) {
         return 0;
     }

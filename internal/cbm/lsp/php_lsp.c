@@ -24,6 +24,7 @@
 #include "../cbm.h"
 #include "../helpers.h"
 #include "../../../src/foundation/hash_table.h"
+#include "../../../src/foundation/str_util.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -637,16 +638,6 @@ static const char *php_settle_trait(PHPLSPContext *ctx, const char *self, const 
     return spelled;
 }
 
-/* PHP class names compare without case. */
-static bool php_same_name(const char *a, const char *b) {
-    for (; *a && *b; a++, b++) {
-        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
-            return false;
-        }
-    }
-    return *a == *b;
-}
-
 /* A rename's trait (`T::m insteadof U`, `T::m as n`): resolved as a trait use;
  * else the one trait the class uses under that short name (the clause can only
  * name a trait of the class's own `use`). */
@@ -671,7 +662,7 @@ static const char *php_settle_rename_trait(PHPLSPContext *ctx, const CBMRegister
             continue;
         }
         const CBMRegisteredType *tr = cbm_registry_lookup_type(ctx->registry, s->type_qn);
-        if (tr && tr->short_name && php_same_name(tr->short_name, tail)) {
+        if (tr && tr->short_name && cbm_str_ieq(tr->short_name, tail)) {
             if (match && strcmp(match, s->type_qn) != 0) {
                 return spelled; /* two of the class's traits: neither */
             }
