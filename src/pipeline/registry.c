@@ -1194,6 +1194,33 @@ bool cbm_go_suppress_bare_init_bind(bool is_go, bool is_member, const char *name
     return false;
 }
 
+static bool go_is_test_file_path(const char *path) {
+    if (!path) {
+        return false;
+    }
+    const size_t suffix_len = strlen("_test.go");
+    size_t len = strlen(path);
+    return len >= suffix_len && strcmp(path + len - suffix_len, "_test.go") == 0;
+}
+
+bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
+                                      const char *target_file, const char *strategy) {
+    /* Go's go/build model compiles *_test.go files only into the package's
+     * test binary: a non-*_test.go file can never reference any definition
+     * declared in a *_test.go file (same package or cross-package).
+     * lsp_* answers are untouched: the sequential resolver emits them before
+     * its registry guards run (so refusing one here would split seq/parallel),
+     * and dropping a sole-mock lsp_interface_resolve without falling back to
+     * lsp_interface_dispatch would lose the interface call. */
+    if (lang != CBM_LANG_GO || !caller_file || !caller_file[0] || !target_file || !target_file[0]) {
+        return false;
+    }
+    if (strategy && strncmp(strategy, "lsp_", strlen("lsp_")) == 0) {
+        return false;
+    }
+    return go_is_test_file_path(target_file) && !go_is_test_file_path(caller_file);
+}
+
 /* Import-binding counterpart of the parameter guard above (#2127). An import
  * binds the identifier for the whole module; when that import is external it
  * never materializes, and the chain falls through to project-wide short-name

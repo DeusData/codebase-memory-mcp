@@ -20,6 +20,7 @@
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/helm_template.h"
 #include "pipeline/artifact.h"
+#include "pipeline/site_bind.h"
 #include "store/store.h"
 #include "semantic/semantic.h"
 #include "git/git_context.h"
@@ -14524,6 +14525,157 @@ TEST(pipeline_go_bare_init_binds_nothing_parallel) {
         cbm_unsetenv("CBM_WORKERS");
     }
     th_rmtree(tmp);
+    PASS();
+}
+
+static bool go_path_ends_with_test(const char *path) {
+    if (!path) {
+        return false;
+    }
+    const size_t sl = strlen("_test.go");
+    size_t pl = strlen(path);
+    return pl >= sl && strcmp(path + pl - sl, "_test.go") == 0;
+}
+
+static void write_go_non_test_to_test_fixture(const char *tmp, int pad_files) {
+    write_temp_file(tmp, "go.mod", "module example.com/fxnontest\n\ngo 1.22\n");
+    write_temp_file(tmp, "pkg/prod.go",
+                    "package pkg\n\nfunc Prod(x ExtClient) {\n"
+                    "\tx.TestHelper()\n\tx.MockOnly()\n\tx.ScopedTestTarget()\n\tRealFn()\n}\n");
+    write_temp_file(tmp, "pkg/real.go", "package pkg\n\nfunc RealFn() {}\n");
+    write_temp_file(tmp, "decoy/real.go",
+                    "package decoy\n\nfunc RealFn() {}\n\nfunc OtherProd() {}\n");
+    write_temp_file(tmp, "pkg/prod_test.go",
+                    "package pkg\n\nfunc TestHelper() {}\n\nfunc ScopedTestTarget() {}\n\n"
+                    "type fake struct{}\n\nfunc (*fake) MockOnly() {}\n");
+    write_temp_file(tmp, "pkg/other_test.go",
+                    "package pkg\n\nfunc TestConsumer(x ExtClient) {\n"
+                    "\tTestHelper()\n\t(&fake{}).MockOnly()\n\tx.ScopedTestTarget()\n}\n");
+    write_temp_file(tmp, "other/other.go", "package other\n\nfunc OtherProd() {}\n");
+    write_temp_file(tmp, "other/other_test.go", "package other\n\nfunc OtherTestOnly() {}\n");
+    write_temp_file(tmp, "pkg/cross.go",
+                    "package pkg\n\nimport \"example.com/fxnontest/other\"\n\n"
+                    "func CrossProd(x ExtClient) {\n"
+                    "\tx.OtherTestOnly()\n\tother.OtherProd()\n}\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "pad/filler%d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc filler%d() int { return %d }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+}
+
+static int assert_go_non_test_to_test_edges(cbm_store_t *s, const char *project) {
+    /* Verify _test.go target nodes exist so zero edges proves suppression. */
+    static const char *const targets[] = {"TestHelper", "MockOnly", "ScopedTestTarget",
+                                          "OtherTestOnly"};
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        cbm_node_t *nodes = NULL;
+        int nc = 0;
+        cbm_store_find_nodes_by_name(s, project, targets[i], &nodes, &nc);
+        cbm_store_free_nodes(nodes, nc);
+        ASSERT_EQ(nc, 1);
+    }
+
+    /* POSITIVE (suppression): zero CALLS edges from non-_test.go into _test.go,
+     * including a proven answer forced through the shared scope layer. */
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    cbm_store_find_edges_by_type(s, project, "CALLS", &edges, &edge_count);
+    int bad_edges = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        if (cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK &&
+            !go_path_ends_with_test(src.file_path) && go_path_ends_with_test(tgt.file_path)) {
+            printf(
+                "  non-test->test CALLS: %s (%s) -> %s (%s) props=%s\n",
+                src.qualified_name ? src.qualified_name : "?", src.file_path ? src.file_path : "?",
+                tgt.qualified_name ? tgt.qualified_name : "?", tgt.file_path ? tgt.file_path : "?",
+                edges[i].properties_json ? edges[i].properties_json : "{}");
+            bad_edges++;
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    if (edges) {
+        cbm_store_free_edges(edges, edge_count);
+    }
+    ASSERT_EQ(bad_edges, 0);
+
+    /* NEGATIVE/CONTROL: _test.go -> _test.go (including the proven scope mark)
+     * and non-test -> non-test keep resolving, and competing decoys do not win. */
+    ASSERT_GTE(go_calls_between(s, project, ".pkg.TestConsumer", ".pkg.TestHelper", NULL), 1);
+    ASSERT_GTE(go_calls_between(s, project, ".pkg.TestConsumer", ".pkg.fake.MockOnly", NULL), 1);
+    ASSERT_GTE(
+        go_calls_between(s, project, ".pkg.TestConsumer", ".pkg.ScopedTestTarget", "include_scope"),
+        1);
+    ASSERT_GTE(go_calls_between(s, project, ".pkg.Prod", ".pkg.RealFn", NULL), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".pkg.Prod", ".decoy.RealFn", NULL), 0);
+    ASSERT_GTE(go_calls_between(s, project, ".pkg.CrossProd", ".other.OtherProd", NULL), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".pkg.CrossProd", ".decoy.OtherProd", NULL), 0);
+    return 0;
+}
+
+static int run_go_non_test_to_test_check(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_nontest_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_go_non_test_to_test_fixture(tmp, pad_files);
+
+    char *old_workers = pad_files > 0 ? getenv("CBM_WORKERS") : NULL;
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    if (pad_files > 0) {
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/go_nontest.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    /* Force a proven shared-scope answer into a _test.go target: must be
+     * refused from pkg/prod.go and allowed from pkg/other_test.go on both
+     * sequential and parallel routes. Go QNs are directory-based (<proj>.pkg.<Sym>). */
+    char scoped_qn[512];
+    int sqn = snprintf(scoped_qn, sizeof(scoped_qn), "%s.pkg.ScopedTestTarget",
+                       cbm_pipeline_project_name(p));
+    ASSERT_TRUE(sqn > 0 && (size_t)sqn < sizeof(scoped_qn));
+    cbm_pipeline_site_bind_test_mark("x.ScopedTestTarget", scoped_qn, CBM_SITE_PROVEN);
+    int run_rc = cbm_pipeline_run(p);
+    cbm_pipeline_site_bind_test_mark(NULL, NULL, CBM_SITE_NO_ANSWER);
+    cbm_store_t *s = run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    int check_rc =
+        (s != NULL) ? assert_go_non_test_to_test_edges(s, cbm_pipeline_project_name(p)) : 1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    if (pad_files > 0) {
+        if (saved) {
+            cbm_setenv("CBM_WORKERS", saved, 1);
+            free(saved);
+        } else {
+            cbm_unsetenv("CBM_WORKERS");
+        }
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_EQ(check_rc, 0);
+    return 0;
+}
+
+/* #2037: non-_test.go files never emit CALLS edges into _test.go definitions. */
+TEST(pipeline_go_non_test_never_calls_test) {
+    ASSERT_EQ(run_go_non_test_to_test_check(0), 0);
+    PASS();
+}
+
+TEST(pipeline_go_non_test_never_calls_test_parallel) {
+    ASSERT_EQ(run_go_non_test_to_test_check(52), 0);
     PASS();
 }
 
@@ -43800,6 +43952,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_init_lsp_edges_per_file_parallel);
     RUN_TEST(pipeline_go_bare_init_binds_nothing);
     RUN_TEST(pipeline_go_bare_init_binds_nothing_parallel);
+    RUN_TEST(pipeline_go_non_test_never_calls_test);
+    RUN_TEST(pipeline_go_non_test_never_calls_test_parallel);
     RUN_TEST(pipeline_go_crossfile_type_alias_method);
     RUN_TEST(pipeline_go_crossfile_type_alias_method_parallel);
     RUN_TEST(pipeline_go_local_shadows_import);

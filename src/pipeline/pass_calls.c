@@ -1510,6 +1510,14 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                        res.strategy, target_node->label)) {
         return 0;
     }
+    /* Go's go/build model forbids non-_test.go files from calling definitions
+     * declared in _test.go files (#2037). A route registration whose verb
+     * collided with a _test.go helper still gets its Route node. MUST match
+     * pass_parallel.c exactly. */
+    if (cbm_go_suppress_non_test_to_test(lang, rel, target_node->file_path, res.strategy)) {
+        return calls_emit_route_call(ctx, call, source_node, module_qn, result, imp_keys, imp_vals,
+                                     imp_count, route_mount, lang, evidence);
+    }
     evidence->candidate_qn = target_node->qualified_name;
     evidence->calls_emitted |=
         emit_classified_edge(ctx, call, source_node, target_node, &res, module_qn, result, imp_keys,
