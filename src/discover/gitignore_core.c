@@ -84,15 +84,32 @@ static bool glob_match_charclass(const char *pat, char ch, const char **pat_out,
     return negate_class ? !matched : matched;
 }
 
-static bool glob_match_doublestar(const char *pat, const char *str, int *budget,
+/* pat is at a '*'. As in git, a run of two or more stars crosses '/' only when
+ * it is a whole path component; any other run is an ordinary '*'. Like git, an
+ * escaped '/' also ends the component, but the run then matches at least up to
+ * a '/' and never zero directories. */
+static bool glob_match_doublestar(const char *pat, const char *str, bool component_start,
+                                  int *budget,
                                   gi_guard_t *guard) { // NOLINT(misc-no-recursion)
-    if (pat[2] == '/') {
-        return glob_match_doublestar_slash(pat + 3, str, budget, guard);
+    const char *end = pat;
+    while (*end == '*') {
+        if (!gi_work(guard, 1)) {
+            return false;
+        }
+        end++;
     }
-    if (pat[2] == '\0') {
-        return true;
+    if (component_start && end - pat > 1) {
+        if (*end == '\0') {
+            return true;
+        }
+        if (*end == '/') {
+            return glob_match_doublestar_slash(end + 1, str, budget, guard);
+        }
+        if (*end == '\\' && end[1] == '/') {
+            return glob_match_doublestar_any(end, str, budget, guard);
+        }
     }
-    return glob_match_doublestar_any(pat + 2, str, budget, guard);
+    return glob_match_star(end, str, budget, guard);
 }
 
 static bool glob_match(const char *pat, const char *str, int *budget,
@@ -109,17 +126,17 @@ static bool glob_match(const char *pat, const char *str, int *budget,
         }
         guard->depth++;
     }
+    const char *start = pat;
     bool matched = false;
     while (*pat && *str) {
         if (!gi_work(guard, 1)) {
             goto done;
         }
-        if (pat[0] == '*' && pat[1] == '*') {
-            matched = glob_match_doublestar(pat, str, budget, guard);
-            goto done;
-        }
         if (*pat == '*') {
-            matched = glob_match_star(pat + 1, str, budget, guard);
+            /* A recursive call never starts inside a run of stars, so a run at
+             * `start` follows a '/' or begins the pattern. */
+            matched =
+                glob_match_doublestar(pat, str, pat == start || pat[-1] == '/', budget, guard);
             goto done;
         }
         if (*pat == '?') {
