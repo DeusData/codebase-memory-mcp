@@ -1461,6 +1461,17 @@ static const char *ts_import_export_name(const TSLSPContext *ctx, const char *lo
     return local;
 }
 
+/* True when `local` is bound by a namespace import (`import * as local`). */
+static bool ts_is_namespace_import(const TSLSPContext *ctx, const char *local) {
+    if (!ctx || !local)
+        return false;
+    for (int i = 0; i < ctx->namespace_import_count; i++) {
+        if (strcmp(ctx->namespace_import_locals[i], local) == 0)
+            return true;
+    }
+    return false;
+}
+
 /* Full QN of an imported symbol. An import value is normally the module QN
  * (symbol = module + "." + name), but may already be the symbol QN. When the
  * module QN ends in ".name" the spelling is ambiguous: `Foo.ts` exporting
@@ -2145,8 +2156,9 @@ static const char *ts_import_module_for_local(TSLSPContext *ctx, const char *loc
 /* The registered type a dotted name reaches through an import binding:
  * `M.Svc` with `import * as M from "./m"` names m.Svc, as `Svc` alone does
  * with `import { Svc } from "./m"`. A namespace import binds the module
- * itself; a named import binds the symbol it names. NULL when the head is
- * not an unambiguous import binding, names an imported function, or the
+ * itself; a named import binds the symbol it names, which must then be a
+ * registered type. NULL when the head is not an unambiguous import binding,
+ * is shadowed by a local, names neither a namespace nor a class, or the
  * result is not a registered type, so callers keep their own spelling. */
 static const char *ts_import_qualified_type_qn(TSLSPContext *ctx, const char *dotted) {
     const char *dot = dotted ? strchr(dotted, '.') : NULL;
@@ -2159,10 +2171,13 @@ static const char *ts_import_qualified_type_qn(TSLSPContext *ctx, const char *do
     if (!module)
         return NULL;
     const char *base = ts_import_symbol_qn(ctx, module, ts_import_export_name(ctx, head));
-    if (base && cbm_registry_lookup_func(ctx->registry, base))
-        return NULL; /* an imported function value, not a namespace */
-    if (!base || !cbm_registry_lookup_type(ctx->registry, base))
+    if (!base || !cbm_registry_lookup_type(ctx->registry, base)) {
+        /* Only a namespace import names the module itself: `new api.Client()`
+         * on `import { api }` is a member of a value, not the module's class. */
+        if (!ts_is_namespace_import(ctx, head))
+            return NULL;
         base = module;
+    }
     const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", base, dot + 1);
     return qn && cbm_registry_lookup_type(ctx->registry, qn) ? qn : NULL;
 }
@@ -4313,13 +4328,29 @@ static void ts_lsp_add_import_alias(TSLSPContext *ctx, const char *local, const 
     ctx->import_alias_count++;
 }
 
+static void ts_lsp_add_namespace_import(TSLSPContext *ctx, const char *local) {
+    if ((size_t)ctx->namespace_import_count == ctx->namespace_import_capacity) {
+        size_t capacity = ctx->namespace_import_capacity ? ctx->namespace_import_capacity * 2 : 4;
+        const char **locals =
+            (const char **)cbm_arena_alloc(ctx->arena, capacity * sizeof(const char *));
+        if (!locals)
+            return;
+        for (int i = 0; i < ctx->namespace_import_count; i++)
+            locals[i] = ctx->namespace_import_locals[i];
+        ctx->namespace_import_locals = locals;
+        ctx->namespace_import_capacity = capacity;
+    }
+    ctx->namespace_import_locals[ctx->namespace_import_count++] = local;
+}
+
 /* Record each `import { foo as bar }` binding of the file (#2297). The import
  * map holds only local bindings, so a renamed binding spelled `<module>.bar`,
  * named nothing, and every call through it lost its CALLS edge. Reading the
  * file's own import statements serves the per-file and both cross-file entry
  * points alike. `default as x` keeps today's local-name lookup (a default
  * import binds no exported member name); string export names and identity
- * aliases need no entry. Must run before the type passes, which resolve
+ * aliases need no entry. The same walk records `import * as M` bindings
+ * (ts_is_namespace_import). Must run before the type passes, which resolve
  * imported type names. */
 static void ts_lsp_collect_import_aliases(TSLSPContext *ctx, TSNode root) {
     if (!ctx || !ctx->arena || ts_node_is_null(root) || ctx->import_count == 0)
@@ -4329,7 +4360,14 @@ static void ts_lsp_collect_import_aliases(TSLSPContext *ctx, TSNode root) {
     for (uint32_t i = 0; i < kn; i++) {
         if (!node_kind_is(kids[i], "import_statement"))
             continue;
-        TSNode named = find_first_kind(find_first_kind(kids[i], "import_clause"), "named_imports");
+        TSNode clause = find_first_kind(kids[i], "import_clause");
+        TSNode ns_id = find_first_kind(find_first_kind(clause, "namespace_import"), "identifier");
+        if (!ts_node_is_null(ns_id)) {
+            char *ns_local = node_text(ctx, ns_id);
+            if (ns_local)
+                ts_lsp_add_namespace_import(ctx, ns_local);
+        }
+        TSNode named = find_first_kind(clause, "named_imports");
         if (ts_node_is_null(named))
             continue;
         uint32_t sn = 0;

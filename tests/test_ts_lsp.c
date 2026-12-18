@@ -2544,7 +2544,8 @@ TEST(tslsp_crossfile_same_name_file_receiver_issue1354) {
  * name can stand, as `Svc` does with `import { Svc }`. A parameter annotated
  * `M.Svc`, an instance from `new M.Svc()`, and the result of the static
  * `M.Svc.create()` all call test.svc.Svc.run. A name the module does not
- * declare stays unresolved. */
+ * declare, a local `M` that shadows the import, and a member of a named
+ * value import (`import { api }`, `new api.Svc()`) stay unresolved. */
 TEST(tslsp_crossfile_namespace_import_qualified_class) {
     CBMLSPDef defs[] = {
         {.qualified_name = "test.svc.Svc",
@@ -2587,10 +2588,20 @@ TEST(tslsp_crossfile_namespace_import_qualified_class) {
          .label = "Function",
          .lang = CBM_LANG_TYPESCRIPT,
          .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaShadow",
+         .short_name = "viaShadow",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaValue",
+         .short_name = "viaValue",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
     };
     enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
-    const char *imp_names[] = {"M"};
-    const char *imp_qns[] = {"test.svc"};
+    const char *imp_names[] = {"M", "api"};
+    const char *imp_qns[] = {"test.svc", "test.svc"};
 
     CBMArena arena;
     cbm_arena_init(&arena);
@@ -2598,13 +2609,19 @@ TEST(tslsp_crossfile_namespace_import_qualified_class) {
     ASSERT_NOT_NULL(reg);
 
     const char *main_src = "import * as M from './svc';\n"
+                           "import { api } from './svc';\n"
                            "export function viaParam(s: M.Svc) { s.run(); }\n"
                            "export function viaNew() { const s = new M.Svc(); s.run(); }\n"
                            "export function viaStatic() { M.Svc.create().run(); }\n"
-                           "export function viaMissing() { const s = new M.Nope(); s.run(); }\n";
+                           "export function viaMissing() { const s = new M.Nope(); s.run(); }\n"
+                           "export function viaShadow() {\n"
+                           "  const M = { Svc: Object };\n"
+                           "  const s = new M.Svc(); s.run();\n"
+                           "}\n"
+                           "export function viaValue() { const s = new api.Svc(); s.run(); }\n";
     CBMResolvedCallArray out = {0};
     cbm_run_ts_lsp_cross_with_registry(&arena, main_src, (int)strlen(main_src), "test.main", false,
-                                       false, false, reg, defs, NDEFS, imp_names, imp_qns, 1, NULL,
+                                       false, false, reg, defs, NDEFS, imp_names, imp_qns, 2, NULL,
                                        &out);
     ASSERT_TRUE(
         has_exact_resolved(&out, "test.main.viaParam", "test.svc.Svc.run", "lsp_ts_method"));
@@ -2615,6 +2632,10 @@ TEST(tslsp_crossfile_namespace_import_qualified_class) {
         has_exact_resolved(&out, "test.main.viaStatic", "test.svc.Svc.run", "lsp_ts_method"));
     ASSERT_FALSE(
         has_exact_resolved(&out, "test.main.viaMissing", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_FALSE(
+        has_exact_resolved(&out, "test.main.viaShadow", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_FALSE(
+        has_exact_resolved(&out, "test.main.viaValue", "test.svc.Svc.run", "lsp_ts_method"));
 
     cbm_arena_destroy(&arena);
     PASS();
