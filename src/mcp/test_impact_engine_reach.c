@@ -486,6 +486,7 @@ static bool te_role_handler(te_ctx_t *c, const char *name, int64_t *id) {
         return te_fallback(c, CBM_TEST_RESULT_FALLBACK_GRAPH_UNAVAILABLE, "graph read failed") &&
                false;
     }
+    n = cbm_store_nodes_prefer_unmarked(nodes, n);
     int found = 0;
     int runners = 0;
     const cbm_test_runner_suite_t *runner = cbm_test_model_runner_suites(c->model, &runners);
@@ -1051,6 +1052,9 @@ static bool te_spawn_lift(te_ctx_t *c, cbm_impact_walk_t *walk) {
         return te_fallback(c, CBM_TEST_RESULT_FALLBACK_GRAPH_UNAVAILABLE, "graph read failed") &&
                false;
     }
+    /* Every `main` is asked, typed-only ones too (cbm.h CBM_PROP_TYPED_ONLY):
+     * the question is whether ANY of them is the product's entry the walk
+     * reached, and its safe answer is yes (more, never fewer). */
     bool product_main = false;
     for (int i = 0; i < main_count && !product_main; i++) {
         product_main = mains[i].label && strcmp(mains[i].label, "Function") == 0 &&

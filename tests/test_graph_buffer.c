@@ -160,6 +160,166 @@ TEST(gbuf_find_by_name) {
     PASS();
 }
 
+/* How many nodes cbm_gbuf_find_by_name lists for `name`. */
+static int gbuf_named(const cbm_gbuf_t *gb, const char *name) {
+    const cbm_gbuf_node_t **nodes = NULL;
+    int count = -1;
+    return cbm_gbuf_find_by_name(gb, name, &nodes, &count) == 0 ? count : -1;
+}
+
+TEST(gbuf_typed_only_node_not_found_by_name) {
+    /* Name-strategy exclusion (cbm.h CBM_PROP_TYPED_ONLY): a node only typed
+     * rules reach is found by qualified name and by label, never by name, so a
+     * resolver that looks names up in the buffer answers as it does without
+     * the node. The mark is followed through insertion, an upsert that clears
+     * or sets it, and a merge that clears or sets it or adds a marked node. */
+    const char *marked = "{\"generated\":\"local\",\"typed_only\":\"true\"}";
+    const char *const in_text[] = {"{\"docstring\":\"typed_only true\"}",
+                                   "{\"note\":\"\\\"typed_only\\\":\\\"true\\\"\"}"};
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "close", "m.Real.close", "m.ts", 1, 3, "{}"), 0);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "close", "m.close", "m.ts", 5, 6, marked), 0);
+    ASSERT_EQ(gbuf_named(gb, "close"), 1);
+    const cbm_gbuf_node_t **nodes = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_gbuf_find_by_name(gb, "close", &nodes, &count), 0);
+    ASSERT_STR_EQ(nodes[0]->qualified_name, "m.Real.close");
+    ASSERT_TRUE(cbm_gbuf_node_name_lookup(nodes[0]));
+    const cbm_gbuf_node_t *local = cbm_gbuf_find_by_qn(gb, "m.close");
+    ASSERT_NOT_NULL(local);
+    ASSERT_FALSE(cbm_gbuf_node_name_lookup(local));
+    ASSERT_FALSE(cbm_gbuf_node_name_lookup(NULL));
+    ASSERT_EQ(cbm_gbuf_find_by_label(gb, "Method", &nodes, &count), 0);
+    ASSERT_EQ(count, 2);
+    /* The mark is a property, not text inside one. */
+    for (int i = 0; i < 2; i++) {
+        char qn[32];
+        snprintf(qn, sizeof(qn), "m.text%d.close", i);
+        ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "close", qn, "m.ts", 10 + i, 10 + i,
+                                       in_text[i]),
+                  0);
+    }
+    ASSERT_EQ(gbuf_named(gb, "close"), 3);
+    /* A generated member (a record's accessor, qn-only in the registry)
+     * stays listed by name. */
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "close", "m.Rec.close", "m.ts", 12, 12,
+                                   "{\"generated\":\"record\"}"),
+              0);
+    ASSERT_EQ(gbuf_named(gb, "close"), 4);
+    ASSERT_TRUE(cbm_gbuf_node_name_lookup(cbm_gbuf_find_by_qn(gb, "m.Rec.close")));
+    /* Upsert: clearing the mark lists the node, setting it again unlists it. */
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "close", "m.close", "m.ts", 5, 6, "{}"), 0);
+    ASSERT_EQ(gbuf_named(gb, "close"), 5);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Method", "close", "m.close", "m.ts", 5, 6, marked), 0);
+    ASSERT_EQ(gbuf_named(gb, "close"), 4);
+    /* Merge: the same, and a marked node the worker adds stays unlisted. */
+    const char *const arrivals[] = {"{}", NULL, NULL};
+    const char *const qns[] = {"m.close", "m.close", "m.Box.close"};
+    const int want[] = {5, 4, 4};
+    for (int i = 0; i < 3; i++) {
+        cbm_gbuf_t *worker = cbm_gbuf_new("test", "/tmp");
+        ASSERT_NOT_NULL(worker);
+        ASSERT_GT(cbm_gbuf_upsert_node(worker, "Method", "close", qns[i], "m.ts", 5, 6,
+                                       arrivals[i] ? arrivals[i] : marked),
+                  0);
+        ASSERT_EQ(cbm_gbuf_merge(gb, worker), 0);
+        cbm_gbuf_free(worker);
+        ASSERT_EQ(gbuf_named(gb, "close"), want[i]);
+    }
+    ASSERT_NOT_NULL(cbm_gbuf_find_by_qn(gb, "m.Box.close"));
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+/* A Swift declaration and its extension share one QN, and the survivor keeps
+ * the declaration's properties whichever wins the span
+ * (gb_swift_type_props), so the declaration's typed-only mark is the
+ * survivor's mark. The name index follows it in every arrival order, on
+ * upsert and on merge, also when the existing node wins and its properties
+ * are replaced in place: a marked declaration leaves the node unlisted by
+ * name, a marked extension beside an unmarked declaration leaves it listed. */
+TEST(gbuf_swift_merge_keeps_the_name_index_on_the_mark) {
+    const char *const declarations[] = {
+        "{\"swift_type_path\":\"Service\",\"swift_extension\":null,\"typed_only\":\"true\"}",
+        "{\"swift_type_path\":\"Service\",\"swift_extension\":null}"};
+    const char *const extensions[] = {
+        "{\"swift_extension\":\"Service\",\"swift_type_path\":null}",
+        "{\"swift_extension\":\"Service\",\"swift_type_path\":null,\"typed_only\":\"true\"}"};
+    const int want[] = {0, 1};
+    for (int marked = 0; marked < 2; marked++) {
+        for (int merge = 0; merge < 2; merge++) {
+            for (int reverse = 0; reverse < 2; reverse++) {
+                for (int extension_first = 0; extension_first < 2; extension_first++) {
+                    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+                    cbm_gbuf_t *worker = merge ? cbm_gbuf_new("test", "/tmp") : NULL;
+                    ASSERT_NOT_NULL(gb);
+                    for (int i = 0; i < 2; i++) {
+                        bool is_extension = (i == reverse);
+                        int line = (is_extension == (extension_first != 0)) ? 1 : 10;
+                        cbm_gbuf_t *target = merge && i ? worker : gb;
+                        ASSERT_GT(cbm_gbuf_upsert_node(
+                                      target, "Class", "Service", "test.Types.Service",
+                                      "Types.swift", line, line + 2,
+                                      is_extension ? extensions[marked] : declarations[marked]),
+                                  0);
+                    }
+                    if (merge) {
+                        ASSERT_EQ(cbm_gbuf_merge(gb, worker), 0);
+                    }
+                    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, "test.Types.Service");
+                    ASSERT_NOT_NULL(node);
+                    ASSERT_EQ(cbm_gbuf_node_name_lookup(node) ? 1 : 0, want[marked]);
+                    ASSERT_EQ(gbuf_named(gb, "Service"), want[marked]);
+                    cbm_gbuf_free(worker);
+                    cbm_gbuf_free(gb);
+                }
+            }
+        }
+    }
+    PASS();
+}
+
+/* The typed-only mark is kept as the node's flag, set with its properties
+ * text: the property setter moves the node out of the name index when the
+ * mark appears and back when it goes, and a worker buffer's flag survives the
+ * merge (copied, not searched again). */
+TEST(gbuf_property_setter_keeps_the_name_index_on_the_mark) {
+    const char *marked = "{\"generated\":\"local\",\"typed_only\":\"true\"}";
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    ASSERT_NOT_NULL(gb);
+    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "relay", "m.relay", "m.ts", 1, 2, "{}");
+    ASSERT_GT(id, 0);
+    cbm_gbuf_node_t *n = (cbm_gbuf_node_t *)cbm_gbuf_find_by_id(gb, id);
+    ASSERT_NOT_NULL(n);
+    ASSERT_EQ(gbuf_named(gb, "relay"), 1);
+    ASSERT_EQ(cbm_gbuf_node_set_properties_json(gb, n, marked), 0);
+    ASSERT_TRUE(n->typed_only);
+    ASSERT_FALSE(cbm_gbuf_node_name_lookup(n));
+    ASSERT_EQ(gbuf_named(gb, "relay"), 0);
+    ASSERT_EQ(cbm_gbuf_node_set_properties_json(gb, n, "{\"importance\":0.5}"), 0);
+    ASSERT_FALSE(n->typed_only);
+    ASSERT_TRUE(cbm_gbuf_node_name_lookup(n));
+    ASSERT_EQ(gbuf_named(gb, "relay"), 1);
+    /* The same text again changes nothing: one entry, not two. */
+    ASSERT_EQ(cbm_gbuf_node_set_properties_json(gb, n, "{\"importance\":0.6}"), 0);
+    ASSERT_EQ(gbuf_named(gb, "relay"), 1);
+    /* A worker buffer (no name index) flags its node; the merge copies it. */
+    _Atomic int64_t ids;
+    atomic_init(&ids, (int64_t)1000);
+    cbm_gbuf_t *w = cbm_gbuf_new_worker("test", "/tmp", &ids);
+    ASSERT_NOT_NULL(w);
+    ASSERT_GT(cbm_gbuf_upsert_node(w, "Function", "relay", "m.other.relay", "m.ts", 5, 6, marked),
+              0);
+    ASSERT_EQ(cbm_gbuf_merge(gb, w), 0);
+    cbm_gbuf_free(w);
+    const cbm_gbuf_node_t *merged = cbm_gbuf_find_by_qn(gb, "m.other.relay");
+    ASSERT_NOT_NULL(merged);
+    ASSERT_TRUE(merged->typed_only);
+    ASSERT_EQ(gbuf_named(gb, "relay"), 1);
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 TEST(gbuf_delete_by_label) {
     cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
     int64_t f1 = cbm_gbuf_upsert_node(gb, "Function", "foo", "pkg.foo", "f.go", 1, 5, "{}");
@@ -909,7 +1069,7 @@ TEST(gbuf_variants_written_once_at_export) {
         char buf[512];
         snprintf(buf, sizeof(buf), "%.*s,\"importance\":0.000000}",
                  (int)strlen(n->properties_json) - 1, n->properties_json);
-        ASSERT_EQ(cbm_gbuf_node_set_properties_json(n, buf), 0);
+        ASSERT_EQ(cbm_gbuf_node_set_properties_json(main_gb, n, buf), 0);
         cbm_gbuf_settle_variants(main_gb);
         snprintf(props[via_worker], sizeof(props[0]), "%s", n->properties_json);
         cbm_gbuf_free(main_gb);
@@ -1574,6 +1734,9 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_find_by_id);
     RUN_TEST(gbuf_find_by_label);
     RUN_TEST(gbuf_find_by_name);
+    RUN_TEST(gbuf_typed_only_node_not_found_by_name);
+    RUN_TEST(gbuf_swift_merge_keeps_the_name_index_on_the_mark);
+    RUN_TEST(gbuf_property_setter_keeps_the_name_index_on_the_mark);
     RUN_TEST(gbuf_delete_by_label);
     RUN_TEST(gbuf_insert_edge);
 #if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API

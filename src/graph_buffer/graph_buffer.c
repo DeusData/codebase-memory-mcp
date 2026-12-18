@@ -27,6 +27,7 @@ enum {
  * blob that states one outranks a blob that does not. */
 #define CBM_EDGE_CONF_ABSENT (-1.0)
 #include "graph_buffer/graph_buffer.h"
+#include "cbm.h"           /* CBM_PROP_TYPED_ONLY */
 #include <yyjson/yyjson.h> // url_path extraction must match json_extract semantics
 #include "store/store.h"
 #include "sqlite_writer.h"
@@ -438,6 +439,62 @@ static void remove_edge_from_ptr_array(edge_ptr_array_t *arr, int64_t edge_id) {
     }
 }
 
+/* Name-strategy exclusion (cbm.h CBM_PROP_TYPED_ONLY): a node only typed rules
+ * reach is not in the by-name index, so every lookup by name outside the
+ * registry (documentation references, package and shell resolvers, importance)
+ * answers as it does without the node. Lookups by qualified name still find it.
+ *
+ * The mark is searched in the text once, where the text is written
+ * (gb_node_set_props; in a worker buffer too, so in the parallel part), and
+ * kept as the node's flag: every name-index decision and every
+ * cbm_gbuf_node_name_lookup reads the flag, and a merge copies it. The node
+ * does not grow: the flag is the spare bit beside end_line. */
+
+/* The node as it would be without the flag: the same fields, with a plain int
+ * end_line. Only for the size comparison below. */
+typedef struct {
+    int64_t id;
+    char *label;
+    char *name;
+    char *qualified_name;
+    char *file_path;
+    int start_line;
+    int end_line;
+    char *properties_json;
+} gb_node_without_flag_t;
+_Static_assert(sizeof(cbm_gbuf_node_t) == sizeof(gb_node_without_flag_t),
+               "the typed-only flag does not grow the node");
+
+/* The key as the definition passes write it, as cbm_node_props_typed_only. */
+static bool gb_props_typed_only(const char *properties_json) {
+    return properties_json &&
+           strstr(properties_json, "\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"");
+}
+
+/* Whether the by-name index holds (or should hold) this node. */
+static bool gb_name_indexed(const cbm_gbuf_node_t *node) {
+    return !node->typed_only;
+}
+
+/* The one writer of a node's properties text: `owned` (buffer-owned, or NULL)
+ * replaces the old text, which is freed, and the typed-only flag is set to
+ * `typed_only`, which must describe `owned`. The name index is the caller's:
+ * a caller that can change the flag of an indexed node resyncs it
+ * (gb_name_index_resync). */
+static void gb_node_put_props(cbm_gbuf_node_t *node, char *owned, bool typed_only) {
+    if (node->properties_json != owned) {
+        cbm_free(CBM_MEM_CLASS_GBUF_STRING, node->properties_json);
+    }
+    node->properties_json = owned;
+    node->typed_only = typed_only ? 1U : 0U;
+}
+
+/* gb_node_put_props with the flag read from the text: the one search per
+ * write. */
+static void gb_node_set_props(cbm_gbuf_node_t *node, char *owned) {
+    gb_node_put_props(node, owned, gb_props_typed_only(owned));
+}
+
 /* Swap-remove a node from a node_ptr_array by ID. */
 static void remove_node_from_ptr_array(node_ptr_array_t *arr, int64_t node_id) {
     if (!arr) {
@@ -518,9 +575,12 @@ static void register_node_in_indexes(cbm_gbuf_t *gb, cbm_gbuf_node_t *node) {
         get_or_create_node_array(gb->nodes_by_label, node->label ? node->label : "");
     node_array_push(by_label, node);
 
-    node_ptr_array_t *by_name =
-        get_or_create_node_array(gb->nodes_by_name, node->name ? node->name : "");
-    node_array_push(by_name, node);
+    /* A worker buffer has no name index; the flag was set with the text. */
+    if (gb->nodes_by_name && gb_name_indexed(node)) {
+        node_ptr_array_t *by_name =
+            get_or_create_node_array(gb->nodes_by_name, node->name ? node->name : "");
+        node_array_push(by_name, node);
+    }
 }
 
 /* Per-key index arrays start at two slots: on the kernel the secondary
@@ -1144,8 +1204,8 @@ static void gb_write_variants(cbm_gbuf_node_t *node, gb_span_vec_t *vec) {
         yyjson_mut_doc_set_root(mut, root);
         char *out = yyjson_mut_write_opts(mut, 0, &gb_yy_alc, NULL, NULL);
         if (out) {
-            cbm_free(CBM_MEM_CLASS_GBUF_STRING, node->properties_json);
-            node->properties_json = out;
+            /* Only "variants" changed: the mark, and so the flag, stay. */
+            gb_node_put_props(node, out, node->typed_only);
         }
     }
     yyjson_mut_doc_free(mut);
@@ -1279,9 +1339,28 @@ static const char *gb_swift_merge_node_props(cbm_gbuf_node_t *existing, const ch
     if (!merged) {
         return arrival;
     }
-    cbm_free(CBM_MEM_CLASS_GBUF_STRING, existing->properties_json);
-    existing->properties_json = merged;
+    /* New text built from both sides: its mark is searched (a Swift
+     * declaration/extension pair only). */
+    gb_node_set_props(existing, merged);
     return merged;
+}
+
+/* Keep the name index in step with the typed-only flag (cbm.h
+ * CBM_PROP_TYPED_ONLY) of a node whose properties were replaced in place
+ * (gb_swift_merge_node_props, cbm_gbuf_node_set_properties_json) while its
+ * name stayed. `was_named` is what gb_name_indexed said BEFORE the
+ * replacement. */
+static void gb_name_index_resync(cbm_gbuf_t *gb, cbm_gbuf_node_t *node, bool was_named) {
+    bool now_named = gb_name_indexed(node);
+    if (!gb || !gb->nodes_by_name || was_named == now_named) {
+        return;
+    }
+    const char *key = node->name ? node->name : "";
+    if (was_named) {
+        remove_node_from_ptr_array(cbm_ht_get(gb->nodes_by_name, key), node->id);
+    } else {
+        node_array_push(get_or_create_node_array(gb->nodes_by_name, key), node);
+    }
 }
 
 int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name,
@@ -1345,9 +1424,15 @@ int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name
         }
         gb_def_t arrival = {label, properties_json, file_path, start_line, end_line};
         gb_note_collision(gb, existing, &arrival, NULL);
+        /* The name index holds the node by the mark it had: read it before the
+         * Swift merge, which may replace the properties in place. */
+        bool was_named = gb_name_indexed(existing);
         properties_json = gb_swift_merge_node_props(existing, properties_json, c <= 0);
         if (c > 0) {
-            return existing->id; /* existing entity is the canonical winner */
+            /* existing entity is the canonical winner; the merge may still
+             * have changed its mark */
+            gb_name_index_resync(gb, existing, was_named);
+            return existing->id;
         }
         /* The arrival wins: its properties; the variant spans both carry are
          * written on export (cbm_gbuf_settle_variants). */
@@ -1365,12 +1450,15 @@ int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name
         bool label_changed = !existing->label || !new_label_interned ||
                              strcmp(existing->label, new_label_interned) != 0;
         bool name_changed = !existing->name || !new_name || strcmp(existing->name, new_name) != 0;
+        /* The arrival's mark: searched once here, put with its text below. */
+        bool new_typed_only = new_props ? gb_props_typed_only(new_props) : existing->typed_only;
+        bool now_named = !new_typed_only;
         if (label_changed) {
             remove_node_from_ptr_array(
                 cbm_ht_get(gb->nodes_by_label, existing->label ? existing->label : ""),
                 existing->id);
         }
-        if (name_changed) {
+        if (name_changed || was_named != now_named) {
             remove_node_from_ptr_array(
                 cbm_ht_get(gb->nodes_by_name, existing->name ? existing->name : ""), existing->id);
         }
@@ -1381,15 +1469,14 @@ int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name
         existing->start_line = start_line;
         existing->end_line = end_line;
         if (new_props) {
-            cbm_free(CBM_MEM_CLASS_GBUF_STRING, existing->properties_json);
-            existing->properties_json = new_props;
+            gb_node_put_props(existing, new_props, new_typed_only);
         }
         if (label_changed) {
             node_ptr_array_t *by_label = get_or_create_node_array(
                 gb->nodes_by_label, existing->label ? existing->label : "");
             node_array_push(by_label, existing);
         }
-        if (name_changed) {
+        if ((name_changed || was_named != now_named) && now_named) {
             node_ptr_array_t *by_name =
                 get_or_create_node_array(gb->nodes_by_name, existing->name ? existing->name : "");
             node_array_push(by_name, existing);
@@ -1411,7 +1498,9 @@ int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name
     node->file_path = (char *)gb_intern(gb, file_path);
     node->start_line = start_line;
     node->end_line = end_line;
-    node->properties_json = heap_strdup(properties_json);
+    /* The one search for the mark, where the text is written (in a worker
+     * buffer this is the parallel part). */
+    gb_node_set_props(node, heap_strdup(properties_json));
 
     /* Store pointer in array and register in all indexes */
     cbm_da_push(&gb->nodes, node);
@@ -1420,7 +1509,7 @@ int64_t cbm_gbuf_upsert_node(cbm_gbuf_t *gb, const char *label, const char *name
     return id;
 }
 
-int cbm_gbuf_node_set_properties_json(cbm_gbuf_node_t *node, const char *json) {
+int cbm_gbuf_node_set_properties_json(cbm_gbuf_t *gb, cbm_gbuf_node_t *node, const char *json) {
     if (!node) {
         return GB_ERR;
     }
@@ -1428,8 +1517,34 @@ int cbm_gbuf_node_set_properties_json(cbm_gbuf_node_t *node, const char *json) {
     if (!copy) {
         return GB_ERR;
     }
-    cbm_free(CBM_MEM_CLASS_GBUF_STRING, node->properties_json);
-    node->properties_json = copy;
+    bool was_named = gb_name_indexed(node);
+    gb_node_set_props(node, copy);
+    /* The node leaves gb's name index when the mark appears, returns when it
+     * goes. */
+    gb_name_index_resync(gb, node, was_named);
+    return 0;
+}
+
+int cbm_gbuf_node_set_properties_json_mark_unchanged(cbm_gbuf_node_t *node, const char *json) {
+    if (!node) {
+        return GB_ERR;
+    }
+    char *copy = heap_strdup(json);
+    if (!copy) {
+        return GB_ERR;
+    }
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+    /* Test builds hold the caller to its promise: the kept flag must be what a
+     * search of the new text says. */
+    if (gb_props_typed_only(copy) != (node->typed_only != 0U)) {
+        (void)fprintf(stderr,
+                      "cbm_gbuf_node_set_properties_json_mark_unchanged: the new text %s "
+                      "the typed-only mark\n",
+                      node->typed_only ? "drops" : "adds");
+        abort();
+    }
+#endif
+    gb_node_put_props(node, copy, node->typed_only != 0U);
     return 0;
 }
 
@@ -1461,6 +1576,15 @@ int cbm_gbuf_find_by_label(const cbm_gbuf_t *gb, const char *label, const cbm_gb
         *count = 0;
     }
     return 0;
+}
+
+bool cbm_gbuf_node_name_lookup(const cbm_gbuf_node_t *node) {
+    return node && gb_name_indexed(node);
+}
+
+const cbm_gbuf_node_t *cbm_gbuf_find_named_by_qn(const cbm_gbuf_t *gb, const char *qn) {
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, qn);
+    return cbm_gbuf_node_name_lookup(node) ? node : NULL;
 }
 
 int cbm_gbuf_find_by_name(const cbm_gbuf_t *gb, const char *name, const cbm_gbuf_node_t ***out,
@@ -2166,7 +2290,14 @@ static void merge_update_existing(cbm_gbuf_t *dst, cbm_gbuf_node_t *existing,
         gb_def_t src_def = {sn->label, sn->properties_json, sn->file_path, sn->start_line,
                             sn->end_line};
         gb_note_collision(dst, existing, &src_def, sn_spans);
+        /* The name index holds the node by the mark it had: read it before the
+         * Swift merge, which may replace the properties in place. */
+        bool was_named = gb_name_indexed(existing);
         const char *properties = gb_swift_merge_node_props(existing, sn->properties_json, sn_wins);
+        if (!sn_wins) {
+            /* existing stays; the merge may still have changed its mark */
+            gb_name_index_resync(dst, existing, was_named);
+        }
         if (sn_wins) {
             /* src's properties; the variant spans both carry are written on
              * export (cbm_gbuf_settle_variants). */
@@ -2178,12 +2309,17 @@ static void merge_update_existing(cbm_gbuf_t *dst, cbm_gbuf_node_t *existing,
                 !existing->label || !new_label || strcmp(existing->label, new_label) != 0;
             bool name_changed =
                 !existing->name || !sn->name || strcmp(existing->name, sn->name) != 0;
+            /* The surviving text's flag is copied, never searched: src's own,
+             * or the Swift-merged text's, set when that text was built. */
+            bool props_typed_only =
+                properties == sn->properties_json ? sn->typed_only : existing->typed_only;
+            bool now_named = sn->properties_json ? !props_typed_only : gb_name_indexed(existing);
             if (label_changed) {
                 remove_node_from_ptr_array(
                     cbm_ht_get(dst->nodes_by_label, existing->label ? existing->label : ""),
                     existing->id);
             }
-            if (name_changed) {
+            if (name_changed || was_named != now_named) {
                 remove_node_from_ptr_array(
                     cbm_ht_get(dst->nodes_by_name, existing->name ? existing->name : ""),
                     existing->id);
@@ -2195,14 +2331,17 @@ static void merge_update_existing(cbm_gbuf_t *dst, cbm_gbuf_node_t *existing,
             existing->start_line = sn->start_line;
             existing->end_line = sn->end_line;
             if (sn->properties_json) {
-                (void)cbm_gbuf_node_set_properties_json(existing, properties);
+                char *copy = heap_strdup(properties);
+                if (copy) {
+                    gb_node_put_props(existing, copy, props_typed_only);
+                }
             }
             if (label_changed) {
                 node_ptr_array_t *by_label = get_or_create_node_array(
                     dst->nodes_by_label, existing->label ? existing->label : "");
                 node_array_push(by_label, existing);
             }
-            if (name_changed) {
+            if ((name_changed || was_named != now_named) && now_named) {
                 node_ptr_array_t *by_name = get_or_create_node_array(
                     dst->nodes_by_name, existing->name ? existing->name : "");
                 node_array_push(by_name, existing);
@@ -2236,7 +2375,9 @@ static void merge_copy_new_node(cbm_gbuf_t *dst, const cbm_gbuf_node_t *sn) {
     node->file_path = (char *)gb_intern(dst, sn->file_path);
     node->start_line = sn->start_line;
     node->end_line = sn->end_line;
-    node->properties_json = heap_strdup(sn->properties_json);
+    /* The worker searched the mark when it wrote the text: copied here, so the
+     * sequential merge searches nothing. */
+    gb_node_put_props(node, heap_strdup(sn->properties_json), sn->typed_only);
 
     cbm_da_push(&dst->nodes, node);
     register_node_in_indexes(dst, node);
@@ -2663,8 +2804,8 @@ int cbm_gbuf_dump_to_sqlite(cbm_gbuf_t *gb, const char *path) {
         free_heavy = free_heavy || (cbm_mem_budget() > 0 && cbm_mem_should_relieve());
         if (free_heavy && src_nodes) {
             for (int j = off; j < off + chunk; j++) {
-                cbm_free(CBM_MEM_CLASS_GBUF_STRING, src_nodes[j]->properties_json);
-                src_nodes[j]->properties_json = NULL;
+                /* The text goes; the flag stays what the written row says. */
+                gb_node_put_props(src_nodes[j], NULL, src_nodes[j]->typed_only);
                 dump_nodes[j].properties = NULL;
             }
             cbm_mem_collect();
