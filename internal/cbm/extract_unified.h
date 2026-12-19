@@ -18,6 +18,7 @@
 #define INLINE_LEXICAL_SCOPES 64
 #define INLINE_LEXICAL_BINDINGS 64
 #define INLINE_PYTHON_DIRECTIVES 16
+#define CBM_NS_ALIAS_MAX 16
 #define INLINE_PY_PARAM_SLOTS 64
 #define INLINE_PY_PARAM_STACK 64
 #define FLAT_LOOKBACK_LEVELS 4
@@ -262,6 +263,10 @@ typedef struct {
     CBMPythonDirective inline_python_directives[INLINE_PYTHON_DIRECTIVES];
     int python_directive_capacity;
     int python_directive_count;
+    const char *ns_alias_names[CBM_NS_ALIAS_MAX];
+    const char *ns_alias_targets[CBM_NS_ALIAS_MAX];
+    uint32_t ns_alias_scope_end[CBM_NS_ALIAS_MAX];
+    int ns_alias_count;
     /* #1912 -- Python bare-call shadowing. A name bound as a parameter by ANY
      * enclosing function or lambda shadows every project function, so a bare
      * `run()` under `def outer(run)` cannot honestly resolve by short name.
@@ -301,6 +306,9 @@ typedef struct {
 
     os_type_map_t os_type_map; // ObjectScript variable → type mapping
 } WalkState;
+
+const char *cbm_ns_alias_expand(const WalkState *state, CBMArena *arena, const char *name,
+                                uint32_t at);
 
 /* #1912: is `name` bound as a parameter by a Python function or lambda scope
  * currently open on the walk stack? O(1). Answers false on any failure, so a
