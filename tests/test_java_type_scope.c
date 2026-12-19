@@ -938,6 +938,47 @@ static const jts_file_t JTS_FILES[] = {
      "public class X42 {\n"
      "    public String ping42() { return \"p42.X42.ping42\"; }\n"
      "}\n"},
+    /* 43 */
+    {"src/main/java/hit43/Right43.java",
+     "package hit43;\n\n"
+     "public class Right43 {\n"
+     "    public String hit43() { return \"hit43.Right43.hit43\"; }\n"
+     "}\n"},
+    {"src/main/java/hit43/Wrong43.java",
+     "package hit43;\n\n"
+     "public class Wrong43 {\n"
+     "    public String hit43() { return \"hit43.Wrong43.hit43\"; }\n"
+     "}\n"},
+    {"src/main/java/base43/Base43.java",
+     "package base43;\n\n"
+     "import hit43.*;\n\n"
+     "public class Base43 {\n"
+     "    public static class Key43 {\n"
+     "        public Right43 pick43() { return new Right43(); }\n"
+     "    }\n\n"
+     "    int bad43() { return 1 +; }\n"
+     "}\n"},
+    {"src/main/java/twin43/Key43.java",
+     "package twin43;\n\n"
+     "import hit43.*;\n\n"
+     "public class Key43 {\n"
+     "    public Wrong43 pick43() { return new Wrong43(); }\n"
+     "}\n"},
+    {"src/main/java/twin43/Imp43.java",
+     "package twin43;\n\n"
+     "import hit43.*;\n\n"
+     "public class Imp43 {\n"
+     "    public Right43 pick43() { return new Right43(); }\n"
+     "}\n"},
+    {"src/main/java/sub43/Sub43.java",
+     "package sub43;\n\n"
+     "import base43.Base43;\n"
+     "import twin43.Imp43;\n"
+     "import twin43.Key43;\n\n"
+     "public class Sub43 extends Base43 {\n"
+     "    String inh43() { return new Key43().pick43().hit43(); }\n\n"
+     "    String imp43() { return new Imp43().pick43().hit43(); }\n"
+     "}\n"},
 };
 
 static void jts_write_fixture(const char *tmp, int filler) {
@@ -1486,6 +1527,19 @@ static int jts_check_member_beside_method(jts_index_t *ix) {
     return ok;
 }
 
+/* 43: Base43's file has a region the parser does not read (bad43). Java never
+ * marks a type whose declaration meets one (CBM_MEMBERS_TYPES_UNREAD is
+ * Kotlin's: its parser loses nested types there, Java's keeps them), so its
+ * answers are as before: Base43's member Key43 over the single-type import
+ * twin43.Key43, and the import twin43.Imp43, which no type declares as a
+ * member (a Base43 marked as unread would withhold that one). Both calls
+ * reach Right43. */
+static int jts_check_parse_broken_base(jts_index_t *ix) {
+    int ok = jts_expect_engine(ix, "inh43", "hit43", "hit43.Right43.hit43");
+    ok &= jts_expect_engine(ix, "imp43", "hit43", "hit43.Right43.hit43");
+    return ok;
+}
+
 /* Both routes draw the same engine edges for the fixture. Name-chain edges
  * are left out: their strategy and pick already differ between the routes on
  * main. */
@@ -1670,17 +1724,29 @@ static char *jts_surface_row(const char *db_path, const char *rel) {
     return out;
 }
 
-/* Repo.java's stored surface rewritten as a version-7 binary wrote it: codec
- * version 7, no "ty" on its defs. Then the edit of the import test, which
- * re-parses Main.java only. A version-7 surface is not reused: Repo.java's
- * row afterwards is a full index's, and Main's genericReturn, which needs the
- * lib2.Item identity of Repo.all()'s List<Item>, keeps its engine answer; the
- * graph's engine edges are a full index's of the edited tree. Reused, the row
- * would keep no identity and genericReturn would lose lib2.Item.weigh. */
-TEST(java_type_scope_old_codec_surface_not_reused) {
+/* What one run of jts_old_codec_run left. */
+typedef struct {
+    cbm_incremental_route_t route; /* of the run on the rewritten store */
+    bool row_same;                 /* Repo.java's row is a fresh index's */
+    bool edges_same;               /* the engine edges are a fresh index's */
+    bool engine_answer;            /* genericReturn's one edge to weigh: lib2.Item's, engine */
+    bool engine_edge;              /* genericReturn has an engine edge to a weigh at all */
+} jts_old_codec_t;
+
+/* Repo.java's stored surface with "ty" removed from its defs, as a version-7
+ * binary wrote them; with `old_envelope` the envelope's codec version is 7
+ * as well, without it the envelope stays as this binary wrote it. Then the
+ * edit of the import test, which declares no new name and re-parses Main.java
+ * only: the edited tree indexed again on that store and fresh into another.
+ * False when a step of that did not happen; what the run left is in *out. */
+static bool jts_old_codec_run(bool old_envelope, jts_old_codec_t *out) {
+    memset(out, 0, sizeof(*out));
+    out->route = CBM_INCREMENTAL_ROUTE_NONE;
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_jtsv_XXXXXX");
-    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    if (!cbm_mkdtemp(tmp)) {
+        return false;
+    }
     char repo[512];
     char inc_db[512];
     char full_db[512];
@@ -1691,13 +1757,15 @@ TEST(java_type_scope_old_codec_surface_not_reused) {
     cbm_pipeline_incremental_test_reset_faults();
     bool ok = jts_pipeline(repo, inc_db, NULL);
     const char *repo_rel = "src/main/java/lib/Repo.java";
-    bool rewritten =
-        ok && jts_exec_one(inc_db,
-                           "UPDATE lsp_surface SET defs_json = json_set(defs_json, '$.v', 7, "
-                           "'$.lsp', json((SELECT json_group_array(json(json_remove(e.value, "
-                           "'$.ty'))) FROM json_each(lsp_surface.defs_json, '$.lsp') AS e))) "
-                           "WHERE project = 'jtsinc' AND rel_path = 'src/main/java/lib/Repo.java' "
-                           "AND instr(defs_json, '\"ty\":') > 0");
+    char sql[1024];
+    snprintf(sql, sizeof(sql),
+             "UPDATE lsp_surface SET defs_json = json_set(defs_json, %s"
+             "'$.lsp', json((SELECT json_group_array(json(json_remove(e.value, "
+             "'$.ty'))) FROM json_each(lsp_surface.defs_json, '$.lsp') AS e))) "
+             "WHERE project = 'jtsinc' AND rel_path = 'src/main/java/lib/Repo.java' "
+             "AND instr(defs_json, '\"ty\":') > 0",
+             old_envelope ? "'$.v', 7, " : "");
+    bool rewritten = ok && jts_exec_one(inc_db, sql);
     if (!rewritten) {
         printf("\n  Repo.java's stored surface was not rewritten\n");
         ok = false;
@@ -1715,14 +1783,14 @@ TEST(java_type_scope_old_codec_surface_not_reused) {
         th_write_file(main_path, edited);
     }
     free(text);
-    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
-    ok = ok && jts_pipeline(repo, inc_db, &route) && jts_pipeline(repo, full_db, NULL);
-    printf("  after a version-7 surface: route %d\n", (int)route);
+    ok = ok && jts_pipeline(repo, inc_db, &out->route) && jts_pipeline(repo, full_db, NULL);
     char *inc_row = jts_surface_row(inc_db, repo_rel);
     char *full_row = jts_surface_row(full_db, repo_rel);
-    bool row_same = inc_row && full_row && strcmp(inc_row, full_row) == 0;
-    if (!row_same) {
-        printf("\n  route %d; Repo.java's row:\n  incremental: %s\n  full: %s\n", (int)route,
+    out->row_same = inc_row && full_row && strcmp(inc_row, full_row) == 0;
+    /* The control is expected to differ from the fresh index: only the run
+     * under test prints what differs. */
+    if (!out->row_same && old_envelope) {
+        printf("\n  route %d; Repo.java's row:\n  incremental: %s\n  full: %s\n", (int)out->route,
                inc_row ? inc_row : "(none)", full_row ? full_row : "(none)");
     }
     free(inc_row);
@@ -1734,18 +1802,50 @@ TEST(java_type_scope_old_codec_surface_not_reused) {
     bool opened = inc_open && full_open;
     char *a = opened ? jts_engine_edges(&inc) : NULL;
     char *b = opened ? jts_engine_edges(&full) : NULL;
-    bool same = a && b && strcmp(a, b) == 0;
-    if (!same) {
+    out->edges_same = a && b && strcmp(a, b) == 0;
+    if (!out->edges_same && old_envelope) {
         printf("\n  incremental:\n%s\n  full:\n%s\n", a ? a : "(none)", b ? b : "(none)");
     }
-    ok = ok && row_same && same && opened &&
-         jts_expect_engine(&inc, "genericReturn", "weigh", "lib2.Item.weigh");
+    char got[4096] = "";
+    int n = opened ? jts_targets(&inc, "genericReturn", "weigh", got, sizeof(got)) : -1;
+    static const char want[] = "lib2.Item.weigh|lsp_";
+    out->engine_answer = n == 1 && strncmp(got, want, sizeof(want) - 1) == 0;
+    out->engine_edge = n > 0 && strstr(got, "|lsp_") != NULL;
+    printf("  envelope %s: route %d, row equal %d, engine edges equal %d, genericReturn -> weigh "
+           "%d edge(s), engine %d\n",
+           old_envelope ? "7" : "as written", (int)out->route, (int)out->row_same,
+           (int)out->edges_same, n, (int)out->engine_edge);
+    ok = ok && opened && n >= 0;
     free(a);
     free(b);
     sqlite3_close(inc.db);
     sqlite3_close(full.db);
     th_cleanup(tmp);
-    ASSERT_TRUE(ok);
+    return ok;
+}
+
+/* A version-7 surface is not reused. The control: the same row without "ty"
+ * under this binary's own envelope, and the same edit. That run takes the
+ * closure repair and reuses the row, and Main's genericReturn, which needs the
+ * lib2.Item identity of Repo.all()'s List<Item>, has no engine answer: so the
+ * edit is no reason for a full rebuild, and a reused row shows. With the
+ * envelope at 7 the version alone sends the run to a full rebuild: Repo.java's
+ * row afterwards is a full index's, the graph's engine edges are a full
+ * index's of the edited tree, and genericReturn keeps lib2.Item.weigh. */
+TEST(java_type_scope_old_codec_surface_not_reused) {
+    jts_old_codec_t control;
+    jts_old_codec_t run;
+    bool control_ran = jts_old_codec_run(false, &control);
+    bool ran = jts_old_codec_run(true, &run);
+    ASSERT_TRUE(control_ran);
+    ASSERT_EQ(control.route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_FALSE(control.row_same);
+    ASSERT_FALSE(control.engine_edge);
+    ASSERT_TRUE(ran);
+    ASSERT_EQ(run.route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_TRUE(run.row_same);
+    ASSERT_TRUE(run.edges_same);
+    ASSERT_TRUE(run.engine_answer);
     PASS();
 }
 
@@ -2798,6 +2898,7 @@ JTS_ROUTES(jvm_packages_only, jts_check_jvm_packages_only)
 JTS_ROUTES(scala_receiver, jts_check_scala_receiver)
 JTS_ROUTES(groovy_receiver_is_a_stated_limit, jts_check_groovy_receiver_limit)
 JTS_ROUTES(member_beside_method, jts_check_member_beside_method)
+JTS_ROUTES(parse_broken_base_unchanged, jts_check_parse_broken_base)
 
 SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_single_import_sequential);
@@ -2844,6 +2945,11 @@ SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_owner_spelled_supertype_parallel);
     RUN_TEST(java_type_scope_library_split_package_sequential);
     RUN_TEST(java_type_scope_library_split_package_parallel);
+}
+
+/* Second half of java_type_scope, split so both halves run concurrently across
+ * workers and shards (matches pipeline_b). */
+SUITE(java_type_scope_b) {
     RUN_TEST(java_type_scope_interface_call_sequential);
     RUN_TEST(java_type_scope_interface_call_parallel);
     RUN_TEST(java_type_scope_inherited_overload_sequential);
@@ -2860,6 +2966,8 @@ SUITE(java_type_scope) {
     RUN_TEST(java_type_scope_groovy_receiver_is_a_stated_limit_parallel);
     RUN_TEST(java_type_scope_member_beside_method_sequential);
     RUN_TEST(java_type_scope_member_beside_method_parallel);
+    RUN_TEST(java_type_scope_parse_broken_base_unchanged_sequential);
+    RUN_TEST(java_type_scope_parse_broken_base_unchanged_parallel);
     RUN_TEST(java_type_scope_routes_agree);
     RUN_TEST(java_type_scope_incremental_import_edit);
     RUN_TEST(java_type_scope_old_codec_surface_not_reused);

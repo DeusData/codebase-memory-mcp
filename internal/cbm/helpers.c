@@ -65,6 +65,75 @@ char *cbm_node_text(CBMArena *a, TSNode node, const char *source) {
     return cbm_arena_strndup(a, source + start, end - start);
 }
 
+bool cbm_cjs_flat_pattern_entry(TSNode entry, TSNode *member, TSNode *local) {
+    const char *kind = ts_node_type(entry);
+    if (strcmp(kind, "shorthand_property_identifier_pattern") == 0) {
+        *member = entry;
+        *local = entry;
+        return true;
+    }
+    if (strcmp(kind, "pair_pattern") == 0) {
+        *member = ts_node_child_by_field_name(entry, TS_FIELD("key"));
+        *local = ts_node_child_by_field_name(entry, TS_FIELD("value"));
+        return !ts_node_is_null(*member) && !ts_node_is_null(*local) &&
+               strcmp(ts_node_type(*member), "property_identifier") == 0 &&
+               strcmp(ts_node_type(*local), "identifier") == 0;
+    }
+    return false;
+}
+
+bool cbm_cjs_flat_require_pattern(TSNode declarator, const char *source) {
+    if (ts_node_is_null(declarator) ||
+        strcmp(ts_node_type(declarator), "variable_declarator") != 0) {
+        return false;
+    }
+    TSNode decl = ts_node_parent(declarator);
+    TSNode prog = ts_node_is_null(decl) ? decl : ts_node_parent(decl);
+    if (ts_node_is_null(prog) || strcmp(ts_node_type(prog), "program") != 0) {
+        return false;
+    }
+    TSNode pattern = ts_node_child_by_field_name(declarator, TS_FIELD("name"));
+    TSNode call = ts_node_child_by_field_name(declarator, TS_FIELD("value"));
+    if (ts_node_is_null(pattern) || ts_node_is_null(call) ||
+        strcmp(ts_node_type(pattern), "object_pattern") != 0 ||
+        strcmp(ts_node_type(call), "call_expression") != 0) {
+        return false;
+    }
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (ts_node_is_null(fn) || ts_node_is_null(args) ||
+        strcmp(ts_node_type(fn), "identifier") != 0 ||
+        ts_node_end_byte(fn) - ts_node_start_byte(fn) != strlen("require") ||
+        memcmp(source + ts_node_start_byte(fn), "require", strlen("require")) != 0 ||
+        ts_node_named_child_count(args) != SKIP_ONE) {
+        return false;
+    }
+    TSNode arg = ts_node_named_child(args, 0);
+    uint32_t len = ts_node_end_byte(arg) - ts_node_start_byte(arg);
+    const char *text = source + ts_node_start_byte(arg);
+    /* "./x" or "../x", quoted: at least quote + "./" + one char + quote. */
+    if (strcmp(ts_node_type(arg), "string") != 0 || len < SLEN("'./x'") ||
+        !(strncmp(text + SKIP_ONE, "./", SLEN("./")) == 0 ||
+          strncmp(text + SKIP_ONE, "../", SLEN("../")) == 0)) {
+        return false;
+    }
+    int entries = 0;
+    uint32_t n = ts_node_named_child_count(pattern);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode entry = ts_node_named_child(pattern, i);
+        TSNode member;
+        TSNode local;
+        if (strcmp(ts_node_type(entry), "comment") == 0) {
+            continue;
+        }
+        if (!cbm_cjs_flat_pattern_entry(entry, &member, &local)) {
+            return false;
+        }
+        entries++;
+    }
+    return entries > 0;
+}
+
 // --- Keyword sets per language ---
 
 static const char *go_keywords[] = {
@@ -676,22 +745,117 @@ static void strip_ext(const char *base, char *buf, size_t buflen) {
     }
 }
 
+static bool is_ascii_lower_char(char c) {
+    return c >= 'a' && c <= 'z';
+}
+
+const char *cbm_find_jvm_source_set(const char *path, size_t dir_end, const char *seg,
+                                    size_t seg_len) {
+    if (!path || dir_end < seg_len) {
+        return NULL;
+    }
+    const char *match = NULL;
+    for (size_t i = 0; i <= dir_end - seg_len; i++) {
+        if ((i == 0 || path[i - SKIP_ONE] == '/') && memcmp(path + i, seg, seg_len) == 0) {
+            match = path + i;
+        }
+    }
+    return match;
+}
+
+bool cbm_path_in_test_dir(const char *path, size_t dir_end) {
+    if (!path || dir_end == 0) {
+        return false;
+    }
+    size_t scan_end = dir_end;
+    const char *base = path + dir_end;
+    if (has_suffix(base, ".java") || has_suffix(base, ".kt")) {
+        const char *main_ss =
+            cbm_find_jvm_source_set(path, dir_end, "src/main/", SLEN("src/main/"));
+        if (main_ss) {
+            const char *test_ss =
+                cbm_find_jvm_source_set(path, dir_end, "src/test/", SLEN("src/test/"));
+            const char *it_ss = cbm_find_jvm_source_set(path, dir_end, "src/integrationTest/",
+                                                        SLEN("src/integrationTest/"));
+            bool has_later_test_ss = (test_ss && test_ss > main_ss) || (it_ss && it_ss > main_ss);
+            if (!has_later_test_ss) {
+                scan_end = (size_t)(main_ss - path);
+            }
+        }
+    }
+    if (scan_end == 0) {
+        return false;
+    }
+    if (cbm_memmem(path, scan_end, "__tests__/", SLEN("__tests__/")) != NULL ||
+        cbm_find_jvm_source_set(path, scan_end, "tests/", SLEN("tests/")) != NULL ||
+        cbm_find_jvm_source_set(path, scan_end, "test/", SLEN("test/")) != NULL ||
+        cbm_find_jvm_source_set(path, scan_end, "spec/", SLEN("spec/")) != NULL) {
+        return true;
+    }
+    return cbm_find_jvm_source_set(path, scan_end, "src/integrationTest/",
+                                   SLEN("src/integrationTest/")) != NULL;
+}
+
+bool cbm_jvm_match_test_filename(const char *base, size_t base_len, bool allow_spec,
+                                 size_t *out_stem_len, const char **out_ext, size_t *out_ext_len) {
+    if (!base) {
+        return false;
+    }
+    const char *ext = NULL;
+    size_t ext_len = 0;
+    if (base_len >= SLEN(".kt") && memcmp(base + base_len - SLEN(".kt"), ".kt", SLEN(".kt")) == 0) {
+        ext = ".kt";
+        ext_len = SLEN(".kt");
+    } else if (base_len >= SLEN(".java") &&
+               memcmp(base + base_len - SLEN(".java"), ".java", SLEN(".java")) == 0) {
+        ext = ".java";
+        ext_len = SLEN(".java");
+    } else {
+        return false;
+    }
+
+    size_t noext_len = base_len - ext_len;
+    size_t stem_len = 0;
+    if (noext_len > SLEN("Tests") &&
+        memcmp(base + noext_len - SLEN("Tests"), "Tests", SLEN("Tests")) == 0) {
+        stem_len = noext_len - SLEN("Tests");
+    } else if (noext_len > SLEN("Test") &&
+               memcmp(base + noext_len - SLEN("Test"), "Test", SLEN("Test")) == 0) {
+        stem_len = noext_len - SLEN("Test");
+    } else if (allow_spec && noext_len > SLEN("Spec") &&
+               memcmp(base + noext_len - SLEN("Spec"), "Spec", SLEN("Spec")) == 0) {
+        stem_len = noext_len - SLEN("Spec");
+    } else if (noext_len > SLEN("IT") &&
+               memcmp(base + noext_len - SLEN("IT"), "IT", SLEN("IT")) == 0 &&
+               is_ascii_lower_char(base[noext_len - SLEN("IT") - SKIP_ONE])) {
+        stem_len = noext_len - SLEN("IT");
+    } else {
+        return false;
+    }
+
+    if (out_stem_len) {
+        *out_stem_len = stem_len;
+    }
+    if (out_ext) {
+        *out_ext = ext;
+    }
+    if (out_ext_len) {
+        *out_ext_len = ext_len;
+    }
+    return true;
+}
+
 bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
     if (!rel_path) {
         return false;
     }
     const char *base = path_basename(rel_path);
+    size_t dir_end = (size_t)(base - rel_path);
 
-    /* Directory-based, language-agnostic: a file under a conventional test
-     * directory is a test file regardless of its own basename (e.g.
-     * tests/helpers/fixtures.c, which no per-language suffix/prefix rule
-     * below would otherwise catch). Mirrors the directory set cbm_is_test_path
-     * (src/pipeline/pass_tests.c) already uses for TESTS-edge detection, so
-     * the extraction-time is_test_file flag agrees with it (#1294). */
-    if (strstr(rel_path, "__tests__/") || strstr(rel_path, "/tests/") ||
-        strstr(rel_path, "/test/") || strstr(rel_path, "/spec/") ||
-        has_prefix(rel_path, "tests/") || has_prefix(rel_path, "test/") ||
-        has_prefix(rel_path, "spec/") || has_prefix(rel_path, "__tests__/")) {
+    /* Directory-based, language-agnostic: shared with cbm_is_test_path
+     * (src/pipeline/pass_tests.c) so the extraction-time is_test_file flag
+     * agrees with TESTS-edge detection (#1294, #1556). */
+    if (cbm_path_in_test_dir(rel_path, dir_end)) {
         return true;
     }
 
@@ -712,11 +876,9 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
     }
     case CBM_LANG_JAVA:
     case CBM_LANG_KOTLIN:
+        return cbm_jvm_match_test_filename(base, strlen(base), false, NULL, NULL, NULL);
     case CBM_LANG_SCALA:
-        return has_suffix(base, "Test.java") || has_suffix(base, "Tests.java") ||
-               has_suffix(base, "Spec.java") || has_suffix(base, "Test.kt") ||
-               has_suffix(base, "Spec.kt") || has_suffix(base, "Test.scala") ||
-               has_suffix(base, "Spec.scala");
+        return has_suffix(base, "Test.scala") || has_suffix(base, "Spec.scala");
     case CBM_LANG_RUST:
         // Rust tests are typically mod tests inside the file, but test files too
         return has_suffix(base, "_test.rs") || has_prefix(base, "test_");
@@ -752,6 +914,13 @@ TSNode cbm_find_child_by_kind(TSNode parent, const char *kind) {
     }
     TSNode null_node = {0};
     return null_node;
+}
+
+TSNode cbm_dart_mixin_name(CBMLanguage lang, TSNode node) {
+    if (lang != CBM_LANG_DART || strcmp(ts_node_type(node), "mixin_declaration") != 0) {
+        return (TSNode){0};
+    }
+    return cbm_find_child_by_kind(node, "identifier");
 }
 
 bool cbm_objectscript_is_instance_call(TSNode node) {
@@ -1282,6 +1451,12 @@ static bool is_c_terminal_name(const char *dk) {
 static TSNode resolve_qualified_name(TSNode decl) {
     static const char *name_kinds[] = {"operator_name", "operator_cast",    "destructor_name",
                                        "identifier",    "field_identifier", NULL};
+    for (TSNode inner = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+         !ts_node_is_null(inner) && (strcmp(ts_node_type(inner), "qualified_identifier") == 0 ||
+                                     strcmp(ts_node_type(inner), "scoped_identifier") == 0);
+         inner = ts_node_child_by_field_name(decl, TS_FIELD("name"))) {
+        decl = inner;
+    }
     for (const char **k = name_kinds; *k; k++) {
         TSNode found = cbm_find_child_by_kind(decl, *k);
         if (!ts_node_is_null(found)) {
@@ -1553,10 +1728,6 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
  * edge names a source node that does not exist and is dropped at write, which is
  * precisely how the function-header bug manifested. */
 
-/* Bound on the interpolation scan below. An attrpath segment is an identifier or a
- * string, so its subtree is shallow; this only has to stop a pathological input. */
-enum { NIX_ATTR_SCAN_MAX = 32 };
-
 /* Strip one matching pair of surrounding double quotes, in place. */
 void cbm_nix_strip_attr_quotes(char *text) {
     if (!text) {
@@ -1570,26 +1741,37 @@ void cbm_nix_strip_attr_quotes(char *text) {
 }
 
 /* True when a segment contains a `${...}` interpolation, and therefore has no
- * statically knowable name. Iterative and bounded — the lint forbids unlisted
- * recursion, and an attrpath segment is shallow by construction. */
+ * statically knowable name. Iterative pre-order cursor walk: no pending-node
+ * stack, so a long quoted segment never hides its interpolation (#2388), and the
+ * lint forbids unlisted recursion. */
 bool cbm_nix_attr_is_interpolated(TSNode attr) {
     if (ts_node_is_null(attr)) {
         return false;
     }
-    TSNode stack[NIX_ATTR_SCAN_MAX];
-    int top = 0;
-    stack[top++] = attr;
-    while (top > 0) {
-        TSNode cur = stack[--top];
-        if (strcmp(ts_node_type(cur), "interpolation") == 0) {
-            return true;
+    TSTreeCursor cursor = ts_tree_cursor_new(attr);
+    bool found = false;
+    for (;;) {
+        TSNode cur = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_is_named(cur) && strcmp(ts_node_type(cur), "interpolation") == 0) {
+            found = true;
+            break;
         }
-        uint32_t n = ts_node_named_child_count(cur);
-        for (uint32_t i = 0; i < n && top < NIX_ATTR_SCAN_MAX; i++) {
-            stack[top++] = ts_node_named_child(cur, i);
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        bool done = false;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                done = true;
+                break;
+            }
+        }
+        if (done) {
+            break;
         }
     }
-    return false;
+    ts_tree_cursor_delete(&cursor);
+    return found;
 }
 
 /* The leaf segment of an attrpath — the name. `attr` is a FIELD in this grammar,
@@ -2254,6 +2436,26 @@ char *cbm_fqn_compute(CBMArena *a, const char *project, const char *rel_path, co
         memcpy(out, name, name_len);
         out += name_len;
     }
+    *out = '\0';
+    return buf;
+}
+
+char *cbm_fqn_symbol_scope(CBMArena *a, const char *project, const char *rel_path) {
+    if (!project) {
+        project = "";
+    }
+    if (!rel_path) {
+        rel_path = "";
+    }
+    size_t proj_len = strlen(project);
+    size_t path_len = strlen(rel_path);
+    char *buf = (char *)cbm_arena_alloc(a, proj_len + SKIP_ONE + path_len + SKIP_ONE);
+    if (!buf) {
+        return NULL;
+    }
+    memcpy(buf, project, proj_len);
+    char *out =
+        append_path_segments(buf + proj_len, rel_path, strip_ext_len(rel_path, path_len), true);
     *out = '\0';
     return buf;
 }

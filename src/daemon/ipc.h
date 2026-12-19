@@ -80,13 +80,15 @@ void cbm_daemon_ipc_listener_close(cbm_daemon_ipc_listener_t *listener);
  * lifetime reservation, the listener's participant guard (if it owns one),
  * external_guard (optional, a guard the caller retains beside this listener),
  * the published identity marker, and the published rendezvous socket so an
- * age-based temp cleaner never deletes them (#2178, #3188). Returns 1 when
- * all were refreshed, 0 once any no longer names the inode this listener owns
- * (a lost lifetime file lets a peer start a second generation; a lost identity
- * marker makes listener close leave the socket pair behind; a lost published
- * name is a rendezvous no client can open), and -1 when a still-valid file
- * could not be refreshed (transient). Only the thread that closes the listener
- * may call it while the listener is open. */
+ * age-based temp cleaner never deletes them (#2178, #3188). Also verifies
+ * that .sock and .anc both name this listener's socket inode with
+ * nlink == 2. Returns 1 when all were refreshed, 0 once any no longer names
+ * the inode this listener owns (a lost lifetime file lets a peer start a
+ * second generation; a lost identity marker makes listener close leave the
+ * socket pair behind; a lost published name is a rendezvous no client can
+ * open; a changed link count or socket identity), and -1 when a still-valid
+ * file could not be refreshed or a lookup failed (transient). Only the
+ * thread that closes the listener may call it while the listener is open. */
 int cbm_daemon_ipc_listener_touch(cbm_daemon_ipc_listener_t *listener,
                                   cbm_daemon_ipc_participant_guard_t *external_guard);
 
@@ -249,6 +251,23 @@ void cbm_daemon_ipc_connection_drain(cbm_daemon_ipc_connection_t *connection, ui
  * owning worker must still call connection_close after its I/O unwinds. */
 void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection);
 
+/* Wake an idle server reader while leaving the write side available. On
+ * Windows this only cancels pending I/O, so the caller must retry until the
+ * reader observes its stop flag and must serialize this with future writes. */
+void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection);
+
+/* Check for a complete empty response with the requested flags without
+ * waiting for input or consuming data. Call only while no other operation is
+ * using the connection. */
+bool cbm_daemon_ipc_connection_peek_empty_response(cbm_daemon_ipc_connection_t *connection,
+                                                   uint16_t flags);
+
+#ifdef _WIN32
+/* Drain one bounded chunk from a parked, evicted pipe. True when the peer has
+ * closed. Call only when no other operation is using the connection. */
+bool cbm_daemon_ipc_connection_drain_evicted(cbm_daemon_ipc_connection_t *connection);
+#endif
+
 /* Kernel-reported peer process ID for this established socket/pipe. Returns
  * zero when the platform cannot provide an authenticated peer PID. The daemon
  * uses this as the anchor for executable identity verification; protocol
@@ -260,6 +279,9 @@ uint64_t cbm_daemon_ipc_connection_peer_pid(const cbm_daemon_ipc_connection_t *c
 bool cbm_daemon_ipc_send_frame(cbm_daemon_ipc_connection_t *connection,
                                cbm_daemon_frame_type_t type, uint16_t flags, const void *payload,
                                uint32_t length);
+/* Send an empty terminal response after a receive-side failure. The outbound
+ * frame boundary must still be intact. The connection remains poisoned. */
+bool cbm_daemon_ipc_send_terminal_response(cbm_daemon_ipc_connection_t *connection, uint16_t flags);
 int cbm_daemon_ipc_receive_frame(cbm_daemon_ipc_connection_t *connection, uint32_t timeout_ms,
                                  cbm_daemon_frame_t *frame_out, uint8_t **payload_out);
 

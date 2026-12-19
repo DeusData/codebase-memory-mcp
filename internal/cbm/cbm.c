@@ -513,6 +513,7 @@ typedef struct {
     uint32_t length;
     /* #2078: serve one "\n" at offset `length` -- see cbm_parse_source. */
     bool virtual_newline;
+    bool has_nul;
 } CBMStringInput;
 
 static const char *cbm_string_read(void *payload, uint32_t byte, TSPoint point,
@@ -527,8 +528,20 @@ static const char *cbm_string_read(void *payload, uint32_t byte, TSPoint point,
         *bytes_read = 0;
         return "";
     }
-    *bytes_read = self->length - byte;
-    return self->string + byte;
+    const char *chunk = self->string + byte;
+    uint32_t remaining = self->length - byte;
+    if (self->has_nul) {
+        if (*chunk == '\0') {
+            *bytes_read = 1;
+            return "\x01";
+        }
+        const char *nul = memchr(chunk, '\0', remaining);
+        if (nul) {
+            remaining = (uint32_t)(nul - chunk);
+        }
+    }
+    *bytes_read = remaining;
+    return chunk;
 }
 
 /* Where the parser stands after reading all `len` real bytes. */
@@ -567,7 +580,8 @@ static TSPoint cbm_source_end_point(const char *source, uint32_t len) {
  * A file that is empty or already ends in "\n" is parsed exactly as before. */
 TSTree *cbm_parse_source(TSParser *parser, const char *source, uint32_t source_len,
                          TSParseOptions opts) {
-    CBMStringInput input = {source, source_len, source_len > 0 && source[source_len - 1] != '\n'};
+    CBMStringInput input = {source, source_len, source_len > 0 && source[source_len - 1] != '\n',
+                            source_len > 0 && memchr(source, '\0', source_len) != NULL};
     TSInput ts_input = {&input, cbm_string_read, TSInputEncodingUTF8, NULL};
     TSTree *tree = ts_parser_parse_with_options(parser, NULL, ts_input, opts);
     if (tree && input.virtual_newline) {
@@ -3444,6 +3458,70 @@ static uint64_t swift_error_lines(TSTree *tree, const char *source, int source_l
     return lines;
 }
 
+/* The lines a tree reads as errors, as the parse-coverage report counts them:
+ * a root that is itself ERROR is the whole file. */
+static uint64_t groovy_error_lines(TSTree *tree, const char *source, int source_len) {
+    TSNode root = ts_tree_root_node(tree);
+    if (strcmp(ts_node_type(root), "ERROR") == 0) {
+        return cbm_source_line_count(source, source_len);
+    }
+    return swift_error_lines(tree, source, source_len);
+}
+
+/* Groovy: tree-sitter-groovy reads a doc comment (one opened by a slash and
+ * two stars) as a groovy_doc node, which its grammar admits only in some
+ * places. Before a class member it is a syntax error that can cost the class
+ * and every member after it, when the comment text does not end in a period
+ * (`{@inheritDoc}`; nextflow: about a fifth of its methods). As a plain block
+ * comment it parses. The view replaces the second star of each such
+ * opener with a space: same length, so every byte offset and point is the
+ * source's own, and node text, read from the real source, keeps the doc opener
+ * (docstrings stay doc comments). An opener followed at once by a slash is the
+ * empty comment and is left alone. Returns `source` when nothing changes. */
+static const char *groovy_mask_doc_comments(CBMArena *a, const char *source, int source_len) {
+    char *view = NULL;
+    for (int i = 0; i + 2 < source_len; i++) {
+        if (source[i] != '/' || source[i + 1] != '*' || source[i + 2] != '*' ||
+            (i + 3 < source_len && source[i + 3] == '/')) {
+            continue;
+        }
+        if (!view) {
+            view = (char *)cbm_arena_alloc(a, (size_t)source_len + 1);
+            if (!view) {
+                return source;
+            }
+            memcpy(view, source, (size_t)source_len);
+            view[source_len] = '\0';
+        }
+        view[i + 2] = ' ';
+    }
+    return view ? view : source;
+}
+
+/* Keep the doc-comment view's parse only when it reads more of the file. */
+static TSTree *groovy_retry_doc_parse(CBMArena *a, TSParser *parser, TSTree *tree,
+                                      CBMLanguage language, const char *source, int source_len,
+                                      TSParseOptions opts) {
+    if (!tree || language != CBM_LANG_GROOVY || !ts_node_has_error(ts_tree_root_node(tree))) {
+        return tree;
+    }
+    const char *view = groovy_mask_doc_comments(a, source, source_len);
+    if (view == source) {
+        return tree;
+    }
+    ts_parser_reset(parser);
+    TSTree *retry = cbm_parse_source(parser, view, (uint32_t)source_len, opts);
+    if (retry && groovy_error_lines(retry, view, source_len) <
+                     groovy_error_lines(tree, source, source_len)) {
+        ts_tree_delete(tree);
+        return retry;
+    }
+    if (retry) {
+        ts_tree_delete(retry);
+    }
+    return tree;
+}
+
 /* Masking can also make a file read worse: an `#error` line from a dropped
  * branch stays in a type body. Keep the re-parse only when its error regions
  * cover no more lines than the first parse's (#2061). Counting regions instead
@@ -4116,6 +4194,7 @@ static CBMFileResult *extract_file_ex_body(
                       ts_parser_set_included_ranges(parser, sql_kept.items, sql_kept.count);
     TSTree *tree = cbm_parse_source(parser, source, (uint32_t)source_len, opts);
     tree = swift_retry_conditional_parse(a, parser, tree, language, source, source_len, opts);
+    tree = groovy_retry_doc_parse(a, parser, tree, language, source, source_len, opts);
     if (sql_ranged) {
         (void)ts_parser_set_included_ranges(parser, NULL, 0);
     }
@@ -4202,8 +4281,23 @@ static CBMFileResult *extract_file_ex_body(
     cbm_test_declarations_finish(&ctx);
     cbm_extract_imports(&ctx);
     cbm_extract_python_namespace_facts(&ctx);
-    cbm_extract_unified(&ctx);
-    cbm_extract_scope(&ctx);
+    // The scope facts (extract_scope.c) step on the unified walk's cursor: one
+    // traversal of the tree for both. Begin reads the file's definitions and
+    // imports here, before the unified walk: nothing the unified walk runs may
+    // add or change a definition or an import.
+    CBMScopeWalk *scope = cbm_scope_begin(&ctx);
+    bool scope_alone = false;
+#ifdef CBM_ENABLE_TEST_SEAMS
+    /* CBM_TEST_SCOPE_SOLO: the scope walk on its own after the unified walk,
+     * the other side of the tests that compare the two routes. */
+    const char *scope_solo = getenv("CBM_TEST_SCOPE_SOLO");
+    scope_alone = scope_solo && scope_solo[0];
+#endif
+    cbm_extract_unified_scoped(&ctx, scope_alone ? NULL : scope);
+    if (scope_alone) {
+        cbm_scope_walk_tree(scope);
+    }
+    cbm_scope_end(scope);
     cbm_swift_type_imports(result, language);
     if (cbm_lang_needs_cpp_branch_views(language)) {
         extract_cpp_branch_views(&ctx, ts_lang, timeout_micros);
@@ -4293,7 +4387,8 @@ static CBMFileResult *extract_file_ex_body(
                 if (rl >= 5 && strcmp(rel_path + rl - 5, ".d.ts") == 0)
                     dts_mode = true;
             }
-            cbm_run_ts_lsp(a, result, source, source_len, root, js_mode, jsx_mode, dts_mode);
+            cbm_run_ts_lsp(a, result, source, source_len, root, js_mode, jsx_mode, dts_mode,
+                           cbm_fqn_symbol_scope(a, project, rel_path));
         }
         if (language == CBM_LANG_CSHARP) {
             cbm_run_cs_lsp(a, result, source, source_len, root);
@@ -4355,7 +4450,7 @@ static CBMFileResult *extract_file_ex_body(
             TSParser *pp_parser = get_thread_parser(ts_lang, language);
             if (pp_parser) {
                 ts_parser_reset(pp_parser);
-                CBMStringInput pp_input = {expanded, (uint32_t)expanded_len, false};
+                CBMStringInput pp_input = {expanded, (uint32_t)expanded_len, false, false};
                 TSInput pp_ts_input = {
                     &pp_input,
                     cbm_string_read,
@@ -4864,6 +4959,7 @@ static CBMFileResult *extract_file_ex_body(
      * miss, and a fully recovered file is not flagged at all. Detection aid
      * only: the absence of this flag is NOT a completeness guarantee. */
     if (ts_node_has_error(root)) {
+        result->tree_has_error = true; /* before any region counts as recovered */
         cbm_error_regions_t regs = {{0}, {0}, 0, 0};
         if (strcmp(ts_node_type(root), "ERROR") == 0) {
             cbm_error_regions_push(&regs, root); /* whole file unparseable */
@@ -5011,6 +5107,67 @@ void cbm_work_arena_give(CBMArena *from) {
  * 512 KB blocks were never read or written on the Go corpus (waste sanitizer,
  * 2026-09-17). If the block cannot be allocated, the stack's allocation fails
  * and it stops growing, exactly as on any later out-of-memory. */
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Definitions named in this NULL-terminated list leave extraction marked
+ * CBM_PROP_TYPED_ONLY, in any language: the mark an extractor sets on a
+ * definition only typed rules reach, without that extractor. An entry without a
+ * '.' names a short name; one with a '.' names the end of a qualified name at a
+ * '.' boundary ("Base.run" marks that one method, not every `run`). Set before
+ * an index runs and read-only while it does (workers read it). NULL: none. */
+static const char *const *g_test_typed_only_names = NULL;
+
+void cbm_extract_test_mark_typed_only(const char *const *names) {
+    g_test_typed_only_names = names;
+}
+
+static bool test_typed_only_named(const char *name, const char *qn) {
+    for (const char *const *n = g_test_typed_only_names; name && n && *n; n++) {
+        if (!strchr(*n, '.')) {
+            if (strcmp(*n, name) == 0) {
+                return true;
+            }
+            continue;
+        }
+        size_t ql = qn ? strlen(qn) : 0;
+        size_t el = strlen(*n);
+        if (ql >= el && strcmp(qn + ql - el, *n) == 0 && (ql == el || qn[ql - el - 1] == '.')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Append the mark to each named definition's extra_props (copied into the
+ * result's arena; the list stays NULL-terminated). */
+static void test_mark_typed_only(CBMFileResult *result) {
+    if (!result || !g_test_typed_only_names) {
+        return;
+    }
+    for (int i = 0; i < result->defs.count; i++) {
+        CBMDefinition *d = &result->defs.items[i];
+        if (!test_typed_only_named(d->name, d->qualified_name)) {
+            continue;
+        }
+        int n = 0;
+        while (d->extra_props && d->extra_props[n]) {
+            n++;
+        }
+        const char **kv =
+            (const char **)cbm_arena_alloc(&result->arena, (size_t)(n + 3) * sizeof(char *));
+        if (!kv) {
+            continue;
+        }
+        for (int k = 0; k < n; k++) {
+            kv[k] = d->extra_props[k];
+        }
+        kv[n] = CBM_PROP_TYPED_ONLY;
+        kv[n + 1] = CBM_TYPED_ONLY_TRUE;
+        kv[n + 2] = NULL;
+        d->extra_props = kv;
+    }
+}
+#endif
+
 CBMFileResult *cbm_extract_file_ex(const char *source, int source_len, CBMLanguage language,
                                    const char *project, const char *rel_path,
                                    int64_t timeout_micros, const char **extra_defines,
@@ -5088,6 +5245,9 @@ CBMFileResult *cbm_extract_file_ex_with_tests(
         cbm_arena_destroy(&scratch);
     }
     cbm_test_declarations_degrade(result);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    test_mark_typed_only(result);
+#endif
     return result;
 }
 

@@ -1435,6 +1435,10 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     }
     /* A generated member stays out of the short-name index here as in the
      * full index (pass_definitions.c); its node carries the mark. */
+    if (cbm_node_props_typed_only(node->properties_json)) {
+        cbm_registry_add_typed_only(seed->registry, node->qualified_name, node->label);
+        return;
+    }
     if (cbm_node_props_generated(node->properties_json)) {
         cbm_registry_add_qn_only(seed->registry, node->qualified_name, node->label);
         return;
@@ -2529,11 +2533,12 @@ static int closure_probe_surfaces(cbm_pipeline_t *p, const char *project,
 }
 
 /* Is this manifest row a path-alias config (tsconfig/jsconfig class)? Exact
- * match against the loaded alias collection's config paths, plus a basename
- * fallback so a REMOVED config (absent from the fresh collection) still
- * classifies. Alias configs are the one config class whose effect is
- * per-scope rather than global, which is what makes governed-closure repair
- * sound for them and for nothing else. */
+ * match against the loaded alias collection's config paths and the sibling
+ * configs a solution tsconfig explicitly references (kept even when that
+ * sibling is gone or yields no map), plus a basename fallback so a REMOVED
+ * tsconfig.json/jsconfig.json still classifies. Alias configs are the one
+ * config class whose effect is per-scope rather than global, which is what
+ * makes governed-closure repair sound for them and for nothing else. */
 static bool closure_is_alias_config(const cbm_path_alias_collection_t *aliases,
                                     const char *rel_path) {
     if (!rel_path) {
@@ -2543,6 +2548,11 @@ static bool closure_is_alias_config(const cbm_path_alias_collection_t *aliases,
         for (int i = 0; i < aliases->count; i++) {
             if (aliases->scopes[i].source_rel_path &&
                 strcmp(aliases->scopes[i].source_rel_path, rel_path) == 0) {
+                return true;
+            }
+        }
+        for (int i = 0; i < aliases->solution_ref_count; i++) {
+            if (strcmp(aliases->solution_refs[i], rel_path) == 0) {
                 return true;
             }
         }
@@ -2568,6 +2578,18 @@ static void closure_seed_governed(CBMHashTable *closure_set, const cbm_file_info
         if (!cbm_ht_get(closure_set, files[i].rel_path)) {
             cbm_ht_set(closure_set, files[i].rel_path, (void *)files[i].rel_path);
         }
+    }
+}
+
+/* If rel_path is an alias config, seed the files it governs and note that a
+ * config delta alone is a real delta. Independent of whether the config is
+ * also a discovered source, which the caller handles as an ordinary delta. */
+static void closure_seed_alias_config(const cbm_path_alias_collection_t *aliases,
+                                      CBMHashTable *closure_set, const cbm_file_info_t *files,
+                                      int file_count, const char *rel_path, bool *governed_seeded) {
+    if (closure_is_alias_config(aliases, rel_path)) {
+        closure_seed_governed(closure_set, files, file_count, rel_path);
+        *governed_seeded = true;
     }
 }
 
@@ -3342,6 +3364,67 @@ static int closure_scope_row(CBMArena *a, const cbm_lsp_surface_row_t *row, CBMH
     return 0;
 }
 
+/* A row's symbol facts as one text (DEF, ASSIGN, PACKAGE, PARENT, MEMBER and
+ * ACCESS events, and INCLUDE events with their module path when the row has a
+ * parent: name, full name, flags, in stored order), or NULL when the row has
+ * none. A changed member, parent or import changes what an inheriting
+ * template in another file may prove. */
+static char *closure_symbol_facts(CBMArena *a, const cbm_lsp_surface_row_t *row) {
+    cbm_lsp_scope_facts_t facts;
+    if (!row || cbm_lsp_surface_scope_from_json(a, row->defs_json, &facts) != SKIP_ONE) {
+        return NULL;
+    }
+    size_t cap = CBM_SZ_256;
+    size_t len = 0;
+    char *buf = cbm_arena_alloc(a, cap);
+    /* the imports decide the names of the file's parents: they count when it
+     * has one an import may bind (not a root path such as a case class's
+     * implicit `_root_.scala.Product`, not an unknown one); otherwise an import
+     * changes the file alone, which re-resolves */
+    static const char root[] = "_root_.";
+    bool parents = false;
+    for (int i = 0; i < facts.event_count && !parents; i++) {
+        const CBMScopeEvent *e = &facts.events[i];
+        parents = e->kind == CBM_SCOPE_PARENT && e->name &&
+                  strncmp(e->name, root, sizeof(root) - SKIP_ONE) != 0;
+    }
+    for (int i = 0; buf && i < facts.event_count; i++) {
+        const CBMScopeEvent *e = &facts.events[i];
+        if (e->kind != CBM_SCOPE_DEF && e->kind != CBM_SCOPE_ASSIGN &&
+            e->kind != CBM_SCOPE_PACKAGE && e->kind != CBM_SCOPE_PARENT &&
+            e->kind != CBM_SCOPE_MEMBER && e->kind != CBM_SCOPE_ACCESS &&
+            (e->kind != CBM_SCOPE_INCLUDE || !parents)) {
+            continue;
+        }
+        const char *qual = e->qual;
+        if (e->kind == CBM_SCOPE_INCLUDE) {
+            qual = e->index >= 0 && e->index < facts.module_count ? facts.modules[e->index] : "";
+        }
+        size_t need = len + strlen(e->name ? e->name : "") + strlen(qual ? qual : "") + CBM_SZ_32;
+        if (need > cap) {
+            size_t ncap = need * PAIR_LEN;
+            char *nb = cbm_arena_alloc(a, ncap);
+            if (!nb) {
+                return NULL;
+            }
+            memcpy(nb, buf, len);
+            buf = nb;
+            cap = ncap;
+        }
+        int w = snprintf(buf + len, cap - len, "%d|%d|%s|%s\n", e->kind, e->flags,
+                         e->name ? e->name : "", qual ? qual : "");
+        /* snprintf returns what it would have written: advance by what it
+         * did write, so len stays inside the buffer */
+        if (w > 0) {
+            len += (size_t)w < cap - len ? (size_t)w : cap - len - SKIP_ONE;
+        }
+    }
+    if (buf) {
+        buf[len] = '\0';
+    }
+    return buf;
+}
+
 /* Whether a file may be what some re-export names (by its last path
  * component: never fewer than the path rule would resolve). */
 static bool closure_scope_reexported(CBMHashTable *names, const char *rel) {
@@ -3376,7 +3459,9 @@ static const char *closure_scope_decline(const cbm_lsp_surface_row_t *stored, in
             continue;
         }
         int rc = closure_scope_row(&a, &stored[i], reexported);
-        why = rc == CBM_NOT_FOUND ? "scope_facts_missing" : rc < 0 ? "scope_facts_malformed" : NULL;
+        why = rc == CBM_NOT_FOUND ? "scope_facts_missing"
+              : rc < 0            ? "scope_facts_unreadable"
+                                  : NULL;
     }
     for (int i = 0; i < fresh_count && !why; i++) {
         const cbm_file_info_t *info = cbm_ht_get(files_by_path, fresh[i].rel_path);
@@ -3384,7 +3469,49 @@ static const char *closure_scope_decline(const cbm_lsp_surface_row_t *stored, in
             continue;
         }
         int rc = closure_scope_row(&a, &fresh[i], reexported);
-        why = rc < 0 ? "scope_facts_malformed" : NULL;
+        why = rc < 0 ? "scope_facts_unreadable" : NULL;
+    }
+    /* A symbol-import row's (Scala's) definitions reach its package mates and
+     * the importers of its objects with no edge between the files: a change of
+     * them, or a deleted file of such a row, declines (an import added or
+     * removed changes the file alone, which re-resolves). The fresh rows by
+     * path: one lookup per changed file. */
+    CBMHashTable *fresh_rows = cbm_ht_create((uint32_t)fresh_count * PAIR_LEN + CBM_SZ_16);
+    if (!fresh_rows) {
+        why = why ? why : "alloc";
+    }
+    for (int j = 0; fresh_rows && j < fresh_count; j++) {
+        cbm_ht_set(fresh_rows, fresh[j].rel_path, (void *)&fresh[j]);
+    }
+    for (int i = 0; i < n_changed + n_deleted && !why; i++) {
+        const cbm_lsp_surface_row_t *old_row = cbm_ht_get(rows_by_path, changed[i]);
+        if (i >= n_changed) {
+            /* deleted: no longer discovered, its language the one its name is
+             * configured to (built-in extensions and the user's mappings) */
+            const char *slash = strrchr(changed[i], '/');
+            const cbm_closure_lang_t *gone =
+                cbm_closure_lang(cbm_language_for_filename(slash ? slash + SKIP_ONE : changed[i]));
+            if (gone && gone->symbol_imports && old_row) {
+                /* what it defined goes; facts that cannot be read are no
+                 * fewer names: unknown declines as a row without them does */
+                int rc = closure_scope_row(&a, old_row, NULL);
+                why = rc == CBM_NOT_FOUND ? "scope_facts_missing"
+                      : rc < 0            ? "scope_facts_unreadable"
+                                          : "scope_symbols_changed";
+            }
+            continue;
+        }
+        const cbm_file_info_t *info = cbm_ht_get(files_by_path, changed[i]);
+        const cbm_closure_lang_t *row = info ? cbm_closure_lang(info->language) : NULL;
+        if (!row || !row->symbol_imports) {
+            continue;
+        }
+        const cbm_lsp_surface_row_t *new_row = cbm_ht_get(fresh_rows, changed[i]);
+        char *old_facts = closure_symbol_facts(&a, old_row);
+        char *new_facts = closure_symbol_facts(&a, new_row);
+        if (!old_facts || !new_facts || strcmp(old_facts, new_facts) != 0) {
+            why = "scope_symbols_changed";
+        }
     }
     bool changed_scope = false;
     bool any = cbm_ht_count(reexported) > 0;
@@ -3414,6 +3541,9 @@ static const char *closure_scope_decline(const cbm_lsp_surface_row_t *stored, in
     }
     if (!why && changed_scope) {
         why = "scope_reexport_changed";
+    }
+    if (fresh_rows) {
+        cbm_ht_free(fresh_rows); /* keys borrowed from the rows */
     }
     cbm_ht_free(reexported); /* keys borrowed from the arena */
     cbm_arena_destroy(&a);
@@ -3505,6 +3635,10 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
                 goto done;
             }
             changed_paths[n_changed++] = (char *)fresh[i].rel_path;
+            /* A sibling tsconfig a solution config references is also a
+             * discovered file; the sources it governs still re-resolve. */
+            closure_seed_alias_config(plan_aliases, closure_set, files, file_count,
+                                      fresh[i].rel_path, &governed_seeded);
             continue;
         }
         if (closure_is_alias_config(plan_aliases, fresh[i].rel_path)) {
@@ -4981,19 +5115,41 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_log_info("incremental.edge_snapshot", "captured", itoa_buf(edge_cap.count), "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
 
-    /* Step 2: Purge stale nodes */
+    /* Step 2: Purge stale nodes in a single linear pass over the loaded graph. */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     int purge_total = ci + deleted_count;
     cbm_log_info("incremental.purge.start", "changed", itoa_buf(ci), "deleted",
                  itoa_buf(deleted_count));
-    for (int i = 0; i < ci; i++) {
-        cbm_gbuf_delete_by_file(existing, changed_files[i].rel_path);
-        incr_purge_progress(i + SKIP_ONE, purge_total, t);
+    if (purge_total > 0) {
+        bool purged = false;
+        const char **purge_paths =
+            (const char **)cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)purge_total * sizeof(char *));
+        if (purge_paths) {
+            for (int i = 0; i < ci; i++) {
+                purge_paths[i] = changed_files[i].rel_path;
+            }
+            for (int i = 0; i < deleted_count; i++) {
+                purge_paths[ci + i] = deleted[i];
+            }
+            purged = cbm_gbuf_delete_by_files(existing, purge_paths, purge_total) >= 0;
+            cbm_free(CBM_MEM_CLASS_OTHER, purge_paths);
+            if (purged) {
+                incr_purge_progress(purge_total, purge_total, t);
+            }
+        }
+        if (!purged) {
+            for (int i = 0; i < ci; i++) {
+                (void)cbm_gbuf_delete_by_file(existing, changed_files[i].rel_path);
+                incr_purge_progress(i + SKIP_ONE, purge_total, t);
+            }
+            for (int i = 0; i < deleted_count; i++) {
+                (void)cbm_gbuf_delete_by_file(existing, deleted[i]);
+                incr_purge_progress(ci + i + SKIP_ONE, purge_total, t);
+            }
+        }
     }
     for (int i = 0; i < deleted_count; i++) {
-        cbm_gbuf_delete_by_file(existing, deleted[i]);
         free(deleted[i]);
-        incr_purge_progress(ci + i + SKIP_ONE, purge_total, t);
     }
     free(deleted);
     cbm_log_info("incremental.purge", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));

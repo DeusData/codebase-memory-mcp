@@ -544,10 +544,31 @@ TEST(subprocess_spawn_backoff_resumes_after_eintr) {
     cbm_proc_result_t result = run_sh("exit 0", 0);
     uint64_t elapsed_ms = cbm_now_ms() - started_at;
 
+    /* Block SIGALRM before disarming the interval timer so no asynchronous
+     * delivery can race with teardown; then set SIG_IGN (POSIX mandates
+     * discarding any kernel-pending SIGALRM immediately) and unblock SIGALRM
+     * (flushing any TSan user-space pending SIGALRM against SIG_IGN) before
+     * restoring previous_action. Fully deterministic, zero sleep. */
+    sigset_t alrm_mask;
+    sigset_t saved_mask;
+    (void)sigemptyset(&alrm_mask);
+    (void)sigaddset(&alrm_mask, SIGALRM);
+    bool masked = sigprocmask(SIG_BLOCK, &alrm_mask, &saved_mask) == 0;
     struct itimerval disabled = {0};
     (void)setitimer(ITIMER_REAL, &disabled, NULL);
     if (handler_installed) {
+        struct sigaction ignore_action = {0};
+        ignore_action.sa_handler = SIG_IGN;
+        (void)sigemptyset(&ignore_action.sa_mask);
+        (void)sigaction(SIGALRM, &ignore_action, NULL);
+        if (masked) {
+            (void)sigprocmask(SIG_UNBLOCK, &alrm_mask, NULL);
+            (void)sigprocmask(SIG_BLOCK, &alrm_mask, NULL);
+        }
         (void)sigaction(SIGALRM, &previous_action, NULL);
+    }
+    if (masked) {
+        (void)sigprocmask(SIG_SETMASK, &saved_mask, NULL);
     }
 
     ASSERT_TRUE(handler_installed);
@@ -1721,6 +1742,20 @@ TEST(subprocess_child_close_fds_uses_one_syscall_not_rlimit_loop) {
         }
         ASSERT_EQ((int)used, (int)expected);
     }
+    PASS();
+#endif
+}
+
+TEST(subprocess_fd_close_cap_is_bounded_for_fork_children) {
+#ifdef _WIN32
+    SKIP_PLATFORM("POSIX descriptor sweep cap; Windows uses a handle allow-list");
+#else
+    long cap = cbm_posix_fd_close_cap();
+    /* The cap bounds the close() fallback in the fork child. A non-positive
+     * or oversized value would either skip the sweep (leaking inherited
+     * descriptors into the exec'd program) or make the int loop wrap. */
+    ASSERT_TRUE(cap > STDERR_FILENO);
+    ASSERT_TRUE(cap <= 1048576L);
     PASS();
 #endif
 }
@@ -2980,6 +3015,7 @@ SUITE(subprocess) {
     RUN_TEST(subprocess_final_log_drain_error_is_terminal_and_preserves_classification);
     RUN_TEST(subprocess_posix_child_closes_unrelated_descriptors);
     RUN_TEST(subprocess_child_close_fds_uses_one_syscall_not_rlimit_loop);
+    RUN_TEST(subprocess_fd_close_cap_is_bounded_for_fork_children);
     RUN_TEST(subprocess_root_exit_drains_surviving_descendant);
     RUN_TEST(subprocess_strip_git_repo_env_is_per_child);
     RUN_TEST(popen_git_strips_repo_env_and_reports_exit_status);

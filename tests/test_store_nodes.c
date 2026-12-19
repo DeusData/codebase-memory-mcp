@@ -46,6 +46,7 @@ TEST(sql_label_allowlists_match_cbm_label_is_type_like) {
         snprintf(quoted, sizeof(quoted), "'%s'", type_like[i]);
         ASSERT_NOT_NULL(strstr(CBM_SQL_TYPE_LIKE_LABELS, quoted));
         ASSERT_NOT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, quoted));
+        ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, quoted));
     }
     /* And nothing the predicate rejects may be smuggled into the type-like
      * fragment — otherwise the SQL would widen past the C contract. */
@@ -56,10 +57,17 @@ TEST(sql_label_allowlists_match_cbm_label_is_type_like) {
         char quoted[64];
         snprintf(quoted, sizeof(quoted), "'%s'", not_type_like[i]);
         ASSERT_NULL(strstr(CBM_SQL_TYPE_LIKE_LABELS, quoted));
+        if (strcmp(not_type_like[i], "Function") != 0 && strcmp(not_type_like[i], "Method") != 0) {
+            ASSERT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, quoted));
+        }
     }
     /* The callable fragment carries exactly Function and Method on top. */
     ASSERT_NOT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, "'Function'"));
     ASSERT_NOT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, "'Method'"));
+    ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, "'Function'"));
+    ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, "'Method'"));
+    ASSERT_NOT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, "'Route'"));
+    ASSERT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, "'Route'"));
     PASS();
 }
 
@@ -79,6 +87,7 @@ TEST(sql_relation_labels_match_cbm_label_is_relation) {
         /* Relations must NOT ride in the callable/type fragments — the arch
          * queries opt in explicitly by appending CBM_SQL_RELATION_LABELS. */
         ASSERT_NULL(strstr(CBM_SQL_CALLABLE_OR_TYPE_LABELS, quoted));
+        ASSERT_NULL(strstr(CBM_SQL_DEFINITION_LABELS, quoted));
     }
     /* cbm_label_is_registry_symbol covers exactly the seeded families. */
     ASSERT_TRUE(cbm_label_is_registry_symbol("Function"));
@@ -220,6 +229,34 @@ TEST(store_qn_suffix_is_literal) {
     ASSERT_EQ(count, 1);
     ASSERT_STR_EQ(nodes[0].qualified_name, "test.a.my_func");
     cbm_store_free_nodes(nodes, count);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(store_qn_suffix_treats_scope_operator_as_dot) {
+    cbm_store_t *s = cbm_store_open_memory();
+    cbm_store_upsert_project(s, "test", "/tmp/test");
+    qn_lookup_node(s, "run", "test.src.JobRunner.run");
+    qn_lookup_node(s, "step", "test.src.Outer::Inner.step");
+    static const struct {
+        const char *suffix;
+        const char *expect_qn;
+    } cases[] = {
+        {"JobRunner::run", "test.src.JobRunner.run"},
+        {"JobRunner.run", "test.src.JobRunner.run"},
+        {"Outer::Inner.step", "test.src.Outer::Inner.step"},
+        {"Outer.Inner.step", "test.src.Outer::Inner.step"},
+        {"Outer::Inner::step", "test.src.Outer::Inner.step"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        cbm_node_t *nodes = NULL;
+        int count = 0;
+        ASSERT_EQ(cbm_store_find_nodes_by_qn_suffix(s, "test", cases[i].suffix, &nodes, &count),
+                  CBM_STORE_OK);
+        ASSERT_EQ(count, 1);
+        ASSERT_STR_EQ(nodes[0].qualified_name, cases[i].expect_qn);
+        cbm_store_free_nodes(nodes, count);
+    }
     cbm_store_close(s);
     PASS();
 }
@@ -2777,6 +2814,7 @@ TEST(store_coverage_meta_indexed_checkout_sha_roundtrip_and_rollback) {
 
 SUITE(store_nodes) {
     RUN_TEST(store_qn_suffix_is_literal);
+    RUN_TEST(store_qn_suffix_treats_scope_operator_as_dot);
     RUN_TEST(store_qn_suffix_is_unbounded);
     RUN_TEST(store_qn_base_finds_overloads_only);
     RUN_TEST(store_coverage_roundtrip_prune_shadow);
