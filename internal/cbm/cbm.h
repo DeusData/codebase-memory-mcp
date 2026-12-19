@@ -519,7 +519,7 @@ typedef struct {
      * Zero for ordinary calls. Indices survive growth, compaction and spill. */
     int js_producer_call;
     int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
-    CBMSourceOrigin source_origin : 8;   // raw source or C-family preprocessed buffer
+    uint8_t source_origin;               // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
     bool is_method : 1;                  // method/member call with an UNRESOLVED receiver. Perl:
                                          // arrow/method call ($obj->m). TS/JS/TSX: member call
                                          // x.foo() whose receiver is not this/super. Python:
