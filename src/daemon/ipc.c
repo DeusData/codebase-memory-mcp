@@ -3674,6 +3674,27 @@ static int posix_path_names_inode(int directory_fd, const char *base_name, dev_t
     return S_ISREG(by_path.st_mode) && by_path.st_dev == device && by_path.st_ino == inode ? 1 : 0;
 }
 
+/* utimensat changes the socket ctime recorded in .sock.identity for close and
+ * stale cleanup. futimens on the listening fd fails on macOS and does not
+ * refresh the published filesystem entry on Linux. */
+static int posix_touch_verify_socket_pair(const cbm_daemon_ipc_listener_t *listener) {
+    const char *names[] = {listener->socket_name, listener->socket_anchor_name};
+    int result = 1;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        struct stat status;
+        posix_socket_identity_t identity;
+        int intact;
+        if (fstatat(listener->dir_fd, names[i], &status, AT_SYMLINK_NOFOLLOW) != 0) {
+            intact = errno == ENOENT || errno == ENOTDIR ? 0 : -1;
+        } else {
+            intact = status.st_nlink == 2 && posix_socket_identity_from_stat(&status, &identity) &&
+                     posix_socket_identity_equal(&identity, &listener->socket_identity);
+        }
+        result = posix_touch_fold(result, intact);
+    }
+    return result;
+}
+
 static int posix_held_file_touch(int directory_fd, const char *base_name, int fd) {
     struct stat by_handle;
     if (fstat(fd, &by_handle) != 0) {
@@ -3738,7 +3759,8 @@ int cbm_daemon_ipc_listener_touch(cbm_daemon_ipc_listener_t *listener,
                                                                     guards[i]->legacy_fd));
         }
     }
-    return posix_touch_fold(result, posix_identity_marker_touch(listener));
+    result = posix_touch_fold(result, posix_identity_marker_touch(listener));
+    return posix_touch_fold(result, posix_touch_verify_socket_pair(listener));
 }
 
 int cbm_daemon_ipc_accept(cbm_daemon_ipc_listener_t *listener, uint32_t timeout_ms,
@@ -3954,9 +3976,34 @@ void cbm_daemon_ipc_connection_drain(cbm_daemon_ipc_connection_t *connection, ui
     (void)timeout_ms;
 }
 
+bool cbm_daemon_ipc_connection_peek_empty_response(cbm_daemon_ipc_connection_t *connection,
+                                                   uint16_t flags) {
+    if (!connection || connection->fd < 0 ||
+        atomic_load_explicit(&connection->poisoned, memory_order_acquire)) {
+        return false;
+    }
+    uint8_t header[CBM_DAEMON_FRAME_HEADER_SIZE];
+    ssize_t available = recv(connection->fd, header, sizeof(header), MSG_PEEK | MSG_DONTWAIT);
+    if (available != (ssize_t)sizeof(header)) {
+        return false;
+    }
+    cbm_daemon_frame_t frame;
+    if (!cbm_daemon_frame_header_decode(header, &frame) ||
+        frame.type != CBM_DAEMON_FRAME_RESPONSE || frame.flags != flags || frame.length != 0) {
+        return false;
+    }
+    return true;
+}
+
 void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection) {
     if (connection && connection->fd >= 0) {
         (void)shutdown(connection->fd, SHUT_RDWR);
+    }
+}
+
+void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection) {
+    if (connection && connection->fd >= 0) {
+        (void)shutdown(connection->fd, SHUT_RD);
     }
 }
 
@@ -7021,6 +7068,23 @@ void cbm_daemon_ipc_connection_close(cbm_daemon_ipc_connection_t *connection) {
 static int win_io_once(cbm_daemon_ipc_connection_t *connection, void *buffer, DWORD length,
                        bool writing, uint64_t deadline_ms, DWORD *transferred_out);
 
+bool cbm_daemon_ipc_connection_peek_empty_response(cbm_daemon_ipc_connection_t *connection,
+                                                   uint16_t flags) {
+    if (!connection || connection->handle == INVALID_HANDLE_VALUE ||
+        atomic_load_explicit(&connection->poisoned, memory_order_acquire)) {
+        return false;
+    }
+    uint8_t header[CBM_DAEMON_FRAME_HEADER_SIZE];
+    cbm_daemon_frame_t frame;
+    DWORD transferred = 0;
+    if (!PeekNamedPipe(connection->handle, header, sizeof(header), &transferred, NULL, NULL) ||
+        transferred != sizeof(header) || !cbm_daemon_frame_header_decode(header, &frame) ||
+        frame.type != CBM_DAEMON_FRAME_RESPONSE || frame.flags != flags || frame.length != 0) {
+        return false;
+    }
+    return true;
+}
+
 void cbm_daemon_ipc_connection_drain(cbm_daemon_ipc_connection_t *connection, uint32_t timeout_ms) {
     if (!connection || connection->handle == INVALID_HANDLE_VALUE ||
         connection->role != CBM_DAEMON_IPC_PIPE_ROLE_ACCEPTED_SERVER ||
@@ -7053,6 +7117,42 @@ void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection
     if (connection->role == CBM_DAEMON_IPC_PIPE_ROLE_ACCEPTED_SERVER) {
         (void)DisconnectNamedPipe(connection->handle);
     }
+}
+
+void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection) {
+    if (connection && connection->handle != INVALID_HANDLE_VALUE) {
+        (void)CancelIoEx(connection->handle, NULL);
+    }
+}
+
+bool cbm_daemon_ipc_connection_drain_evicted(cbm_daemon_ipc_connection_t *connection) {
+    if (!connection || connection->handle == INVALID_HANDLE_VALUE ||
+        connection->role != CBM_DAEMON_IPC_PIPE_ROLE_ACCEPTED_SERVER) {
+        return true;
+    }
+    DWORD available = 0;
+    if (!PeekNamedPipe(connection->handle, NULL, 0, NULL, &available, NULL)) {
+        DWORD error = GetLastError();
+        return error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+               error == ERROR_PIPE_NOT_CONNECTED;
+    }
+    if (available == 0) {
+        return false;
+    }
+    uint8_t discard[8 * 1024];
+    DWORD length = available < sizeof(discard) ? available : (DWORD)sizeof(discard);
+    DWORD transferred = 0;
+    int result =
+        win_io_once(connection, discard, length, false, ipc_deadline_after(0), &transferred);
+    if (result == 1) {
+        return transferred == 0;
+    }
+    if (result == 0 || PeekNamedPipe(connection->handle, NULL, 0, NULL, NULL, NULL)) {
+        return false;
+    }
+    DWORD error = GetLastError();
+    return error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+           error == ERROR_PIPE_NOT_CONNECTED;
 }
 
 uint64_t cbm_daemon_ipc_connection_peer_pid(const cbm_daemon_ipc_connection_t *connection) {
@@ -7498,6 +7598,17 @@ bool cbm_daemon_ipc_send_frame(cbm_daemon_ipc_connection_t *connection,
         return false;
     }
     return true;
+}
+
+bool cbm_daemon_ipc_send_terminal_response(cbm_daemon_ipc_connection_t *connection,
+                                           uint16_t flags) {
+    if (!connection) {
+        return false;
+    }
+    atomic_store_explicit(&connection->poisoned, false, memory_order_release);
+    bool sent = cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_RESPONSE, flags, NULL, 0);
+    atomic_store_explicit(&connection->poisoned, true, memory_order_release);
+    return sent;
 }
 
 int cbm_daemon_ipc_receive_frame_bounded(cbm_daemon_ipc_connection_t *connection,
