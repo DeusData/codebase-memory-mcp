@@ -4649,8 +4649,17 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
          * QN starts with the current crate prefix. This gives `mod
          * foo; use foo::bar; bar()` a chance to resolve when the
          * intermediate module wasn't tracked through an explicit
-         * use-map entry. */
-        if (!assoc_call && tail && *tail && ctx->module_qn) {
+         * use-map entry.
+         *
+         * A short name is not evidence that the target is local when the
+         * path is rooted in a crate the project does not define: `std::path::
+         * absolute(p)` must not bind to a local `fn absolute`. Paths whose head
+         * is an untracked INTERNAL module are canonicalised to a root that is
+         * neither a std root nor a declared dependency, so they keep this
+         * fallback. */
+        const bool external_root = cbm_cargo_qn_root_is_external(
+            (const CBMCargoManifest *)ctx->cargo_manifest, qn);
+        if (!assoc_call && !external_root && tail && *tail && ctx->module_qn) {
             /* Crate prefix is the first dotted segment of module_qn after
              * the project name, but for simplicity we just match on
              * "starts with first dot-segment". */
@@ -4686,7 +4695,8 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
         }
 
         /* Last-ditch: emit with the resolved path. */
-        rust_emit_unresolved_call(ctx, qn, "function_not_in_registry");
+        rust_emit_unresolved_call(ctx, qn,
+                                  external_root ? "external_crate_path" : "function_not_in_registry");
         return;
     }
 }

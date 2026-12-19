@@ -306,6 +306,33 @@ bool cbm_cargo_is_known_dep(const CBMCargoManifest* m, const char* head) {
     return false;
 }
 
+bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn) {
+    if (!qn || !*qn) return false;
+    /* `::std::path::x` canonicalises to `.std.path.x`: the leading separator
+     * means "external crate", so skip exactly one (`..x` stays rejected). */
+    if (qn[0] == '.') qn++;
+    const char* dot = strchr(qn, '.');
+    if (!dot || dot == qn) return false;
+    size_t len = (size_t)(dot - qn);
+    /* Standard-library roots are external even when no manifest is known. */
+    static const char* const std_roots[] = {"std", "core", "alloc", "proc_macro"};
+    for (size_t i = 0; i < sizeof(std_roots) / sizeof(std_roots[0]); i++) {
+        if (strlen(std_roots[i]) == len && memcmp(qn, std_roots[i], len) == 0) {
+            return true;
+        }
+    }
+    if (!m) return false;
+    for (int i = 0; i < m->dep_count; i++) {
+        const char* n = m->deps[i].name;
+        if (n && strlen(n) == len && memcmp(n, qn, len) == 0) {
+            return true;
+        }
+    }
+    /* Workspace members are the project's own code (they have graph nodes), so
+     * only declared dependencies count as external here. */
+    return false;
+}
+
 const CBMCargoMember* cbm_cargo_find_member(const CBMCargoManifest* m,
     const char* name) {
     if (!m || !name) return NULL;

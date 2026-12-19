@@ -4395,6 +4395,117 @@ TEST(parallel_rust_external_target_contract) {
     PASS();
 }
 
+/* Contract for cbm_pipeline_rust_external_call_path: only a Rust call whose raw
+ * path root is a std crate is external; crate/self/super and project roots keep
+ * the #1085 registry fallback. */
+TEST(parallel_rust_external_call_path_contract) {
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "std::path::absolute"));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::fmt::write"));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "alloc::string::String::from"));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "proc_macro::x::y"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "crate::helper::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "self::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "super::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "myproj::helper::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "stdx::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::absolute"));
+    /* One leading `::` means "external crate" (Rust 2018+); more is garbage. */
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::std::path::absolute"));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::core::fmt::write"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::::std::x"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::crate::helper::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, ""));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_GO, "std::path::absolute"));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, NULL));
+    PASS();
+}
+
+/* End-to-end proof that cbm_pipeline_rust_external_call_path is wired into BOTH
+ * registry resolvers (pass_calls.c sequential, pass_parallel.c parallel): a
+ * `std::path::absolute(p)` call must not bind to a project function that only
+ * shares the last path segment, while the real bare `absolute(p)` caller keeps
+ * its single CALLS edge. */
+TEST(parallel_rust_std_path_call_never_binds_same_named_local_fn) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_std_path_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char src_dir[512];
+    char lib_path[512];
+    char helper_path[512];
+    char other_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(helper_path, sizeof(helper_path), "%s/src/helper.rs", tmpdir);
+    snprintf(other_path, sizeof(other_path), "%s/src/other.rs", tmpdir);
+    cbm_mkdir(src_dir);
+    if (th_write_file(cargo_path, "[package]\nname = \"repro\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n") != 0 ||
+        th_write_file(lib_path, "pub mod helper;\npub mod other;\n") != 0 ||
+        th_write_file(helper_path, "use std::path::Path;\n\n"
+                                   "pub(crate) fn absolute(path: &Path) -> String {\n"
+                                   "    path.display().to_string()\n}\n\n"
+                                   "pub fn one_real_caller(path: &Path) -> String {\n"
+                                   "    absolute(path)\n}\n") != 0 ||
+        th_write_file(
+            other_path,
+            "use std::path::{Path, PathBuf};\n\n"
+            "pub fn not_a_caller(path: &Path) -> PathBuf {\n"
+            "    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())\n}\n\n"
+            "pub fn also_not_a_caller(path: &Path) -> PathBuf {\n"
+            "    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[3] = {0};
+    files[0].path = lib_path;
+    files[0].rel_path = (char *)"src/lib.rs";
+    files[0].language = CBM_LANG_RUST;
+    files[1].path = helper_path;
+    files[1].rel_path = (char *)"src/helper.rs";
+    files[1].language = CBM_LANG_RUST;
+    files[2].path = other_path;
+    files[2].rel_path = (char *)"src/other.rs";
+    files[2].language = CBM_LANG_RUST;
+
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cbm_rust_std_path", tmpdir, files, 3, NULL, NULL,
+                                                  true),
+        run_parallel_with_extract_opts_and_mutator("cbm_rust_std_path", tmpdir, files, 3, 2, NULL,
+                                                   NULL, NULL, true),
+    };
+    int incoming[2] = {-1, -1};
+    bool from_real_caller[2] = {false, false};
+    for (int route = 0; route < 2; route++) {
+        if (!graphs[route]) {
+            continue;
+        }
+        incoming[route] = count_calls_edges_to_tail(graphs[route], "helper.absolute");
+        const cbm_gbuf_node_t *target =
+            find_unique_callable_node_by_tail(graphs[route], "helper.absolute");
+        from_real_caller[route] = has_edge_from_callable_to_node(
+            graphs[route], "helper.one_real_caller", target, "CALLS");
+    }
+    if (incoming[0] != 1 || incoming[1] != 1 || !from_real_caller[0] || !from_real_caller[1]) {
+        printf("  Rust std-path diagnostic: incoming seq=%d par=%d real_caller seq=%d par=%d\n",
+               incoming[0], incoming[1], from_real_caller[0], from_real_caller[1]);
+    }
+    cbm_gbuf_free(graphs[0]);
+    cbm_gbuf_free(graphs[1]);
+    th_rmtree(tmpdir);
+    ASSERT_EQ(incoming[0], 1);
+    ASSERT_EQ(incoming[1], 1);
+    ASSERT_TRUE(from_real_caller[0]);
+    ASSERT_TRUE(from_real_caller[1]);
+    PASS();
+}
+
 /* Contract for cbm_pipeline_java_external_target: only a Java row the
  * resolver marked lsp_external, naming a qualified member, is external. The
  * end-to-end probes live in test_java_typed_calls.c. */
@@ -6894,6 +7005,8 @@ SUITE(parallel) {
     RUN_TEST(parallel_java_nested_interface_import);
     RUN_TEST(parallel_java_kotlin_lsp_override_cross_file_emits_lsp_strategy_edges);
     RUN_TEST(parallel_rust_external_target_contract);
+    RUN_TEST(parallel_rust_external_call_path_contract);
+    RUN_TEST(parallel_rust_std_path_call_never_binds_same_named_local_fn);
     RUN_TEST(parallel_java_external_target_contract);
     RUN_TEST(parallel_lsp_tail_match_fallbacks_gated_to_jvm);
     RUN_TEST(parallel_calls_parity);
