@@ -1782,6 +1782,26 @@ static const char *commonjs_require_bound_name(CBMExtractCtx *ctx, TSNode parent
     return cbm_node_text(ctx->arena, name, ctx->source);
 }
 
+/* #3406: `const { a, b: c } = require('./m')` binds `a` and `c`; `c` keeps the
+ * exported member `b`, as `import { b as c }` does. */
+static void push_commonjs_pattern_imports(CBMExtractCtx *ctx, TSNode pattern, const char *path) {
+    uint32_t n = ts_node_named_child_count(pattern);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode member;
+        TSNode local;
+        if (!cbm_cjs_flat_pattern_entry(ts_node_named_child(pattern, i), &member, &local)) {
+            continue;
+        }
+        CBMImport imp = {
+            .local_name = cbm_node_text(ctx->arena, local, ctx->source),
+            .module_path = path,
+            .member = cbm_node_text(ctx->arena, member, ctx->source),
+            .kind = CBM_IMPORT_KIND_REQUIRE_MEMBER,
+        };
+        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+    }
+}
+
 /* Handle CommonJS `require("path")` call_expression nodes.  The local name
  * is derived from the enclosing variable_declarator / assignment when
  * possible (so `const foo = require('./foo')` emits local_name="foo"),
@@ -1853,6 +1873,10 @@ static bool process_commonjs_require(CBMExtractCtx *ctx, TSNode call) {
     CBMImport imp = {
         .local_name = local_name, .module_path = path, .local_name_synthesized = synthesized};
     cbm_imports_push(&ctx->result->imports, a, imp);
+    if (!ts_node_is_null(parent) && cbm_cjs_flat_require_pattern(parent, ctx->source)) {
+        push_commonjs_pattern_imports(ctx, ts_node_child_by_field_name(parent, TS_FIELD("name")),
+                                      path);
+    }
     return true;
 }
 
