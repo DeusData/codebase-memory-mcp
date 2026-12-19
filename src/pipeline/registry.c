@@ -1194,6 +1194,33 @@ bool cbm_go_suppress_bare_init_bind(bool is_go, bool is_member, const char *name
     return false;
 }
 
+static bool go_is_test_file_path(const char *path) {
+    if (!path) {
+        return false;
+    }
+    const size_t suffix_len = strlen("_test.go");
+    size_t len = strlen(path);
+    return len >= suffix_len && strcmp(path + len - suffix_len, "_test.go") == 0;
+}
+
+bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
+                                      const char *target_file, const char *strategy) {
+    /* Go's go/build model compiles *_test.go files only into the package's
+     * test binary: a non-*_test.go file can never reference any definition
+     * declared in a *_test.go file (same package or cross-package).
+     * lsp_* answers are untouched: the sequential resolver emits them before
+     * its registry guards run (so refusing one here would split seq/parallel),
+     * and dropping a sole-mock lsp_interface_resolve without falling back to
+     * lsp_interface_dispatch would lose the interface call. */
+    if (lang != CBM_LANG_GO || !caller_file || !caller_file[0] || !target_file || !target_file[0]) {
+        return false;
+    }
+    if (strategy && strncmp(strategy, "lsp_", strlen("lsp_")) == 0) {
+        return false;
+    }
+    return go_is_test_file_path(target_file) && !go_is_test_file_path(caller_file);
+}
+
 /* Import-binding counterpart of the parameter guard above (#2127). An import
  * binds the identifier for the whole module; when that import is external it
  * never materializes, and the chain falls through to project-wide short-name
@@ -1213,6 +1240,45 @@ bool cbm_suppress_weak_import_bound_call(bool enabled, bool import_binding_contr
 static bool js_ts_family(CBMLanguage lang) {
     return lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX ||
            lang == CBM_LANG_ARKTS;
+}
+
+bool cbm_registry_resolve_require_member(const cbm_registry_t *r, const CBMCall *call,
+                                         CBMLanguage lang, const CBMImportArray *imports,
+                                         const char **import_map_keys, const char **import_map_vals,
+                                         int import_map_count, cbm_resolution_t *res) {
+    if (!js_ts_family(lang) || !r || !call || !call->callee_name || !imports ||
+        strpbrk(call->callee_name, ".:")) {
+        return false;
+    }
+    const CBMImport *bound = NULL;
+    for (int i = 0; i < imports->count && !bound; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->kind == CBM_IMPORT_KIND_REQUIRE_MEMBER && imp->member && imp->local_name &&
+            strcmp(imp->local_name, call->callee_name) == 0) {
+            bound = imp;
+        }
+    }
+    if (!bound) {
+        return false;
+    }
+    *res = empty_result();
+    if (call->callee_is_locally_bound) {
+        return true;
+    }
+    for (int i = 0; i < import_map_count && import_map_keys && import_map_vals; i++) {
+        char qn[CBM_SZ_512];
+        if (!import_map_keys[i] || strcmp(import_map_keys[i], call->callee_name) != 0 ||
+            snprintf(qn, sizeof(qn), "%s.%s", import_map_vals[i], bound->member) >=
+                (int)sizeof(qn)) {
+            continue;
+        }
+        const char *stored = cbm_ht_get_key(r->exact, qn);
+        if (stored) {
+            *res = (cbm_resolution_t){stored, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
+            break;
+        }
+    }
+    return true;
 }
 
 /* ── Same-module bound-receiver guard (#1128) ─────────────────────────────

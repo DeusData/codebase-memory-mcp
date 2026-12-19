@@ -502,6 +502,7 @@ typedef struct {
     const char *callee_name;       // raw callee text ("pkg.Func", "foo")
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
     const char *first_string_arg;  // first string literal argument (URL, topic, key) or NULL
+    const char *http_method;       // literal HTTP verb from JS/TS options object, or NULL
     const char *second_arg_name;   // second argument identifier (handler ref) or NULL
     /* First arg_count captured arguments, arena-allocated on first capture;
      * NULL when arg_count == 0. Was an inline args[CBM_MAX_CALL_ARGS] (256 of
@@ -594,6 +595,9 @@ typedef enum {
     CBM_IMPORT_KIND_FUNCTION,    // PHP `use function A\b`
     CBM_IMPORT_KIND_CONST,       // PHP `use const A\B`
     CBM_IMPORT_KIND_TEMPLATE,    // CFML tag with a template attribute
+    /* JS `const { m, n: c } = require('./x')` (flat, relative; #3406): one row per
+     * name, CBMImport.member is the exported m or n; the module row is kept. */
+    CBM_IMPORT_KIND_REQUIRE_MEMBER,
 } CBMImportKind;
 
 typedef struct {
@@ -608,12 +612,14 @@ typedef struct {
     uint32_t start_byte;
     const char *local_name;  // local alias or name
     const char *module_path; // resolved module path / QN
-    const char *member;      // ES named import: the exported name the local binds (`get` in
-                             // `import { get as navigate } from "axios"`); NULL otherwise
+    const char *member;      // JS named import or flat require member: the exported name the
+                             // local binds (`get` in `import { get as navigate } from "axios"`,
+                             // `n` in `const { n: c } = require("./x")`); NULL otherwise
     bool is_default;         // ES default import (`import X from "Y"`), JS/TS only (#1916)
     bool type_checking_only; // Python: inside a module-level `if TYPE_CHECKING:` block --
                              // binds the name for annotations, never at runtime (#1277)
     CBMImportKind kind;      // syntax-specific import kind, when needed for resolution
+                             // (CBM_IMPORT_KIND_REQUIRE_MEMBER: bound at the call, not by name)
     /* The shared cross-file layer's view of the row (site_bind.h), in this
      * order so the three take 16 bytes (the struct grows from 40 to 56). */
     /* OPEN: the names it does not bring (Scala `{A => _, _}`), hidden_count

@@ -568,6 +568,16 @@ bool cbm_go_suppress_weak_method_match(bool is_go, bool is_method, const char *s
 bool cbm_go_suppress_bare_init_bind(bool is_go, bool is_member, const char *name,
                                     const char *strategy, const char *target_label);
 
+/* #2037: Go's go/build model compiles *_test.go files only into the package's
+ * test binary, so a non-*_test.go file can never reference any definition
+ * declared in a *_test.go file (same package or cross-package). True when
+ * lang is Go, target_file ends with "_test.go", caller_file does not, and
+ * strategy is not an lsp_* strategy (keeping seq/parallel parity and leaving
+ * sole-mock lsp_interface_resolve intact). Pure; unit-tested in
+ * test_registry.c; wired in pass_calls.c and pass_parallel.c. */
+bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
+                                      const char *target_file, const char *strategy);
+
 /* Import-binding counterpart (#2127). True when the callee's root identifier
  * is bound by an import of this file whose module chain contradicts the
  * resolved target (`from unittest.mock import patch; patch()` must not bind a

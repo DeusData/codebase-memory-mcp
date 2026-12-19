@@ -5115,19 +5115,41 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_log_info("incremental.edge_snapshot", "captured", itoa_buf(edge_cap.count), "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
 
-    /* Step 2: Purge stale nodes */
+    /* Step 2: Purge stale nodes in a single linear pass over the loaded graph. */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     int purge_total = ci + deleted_count;
     cbm_log_info("incremental.purge.start", "changed", itoa_buf(ci), "deleted",
                  itoa_buf(deleted_count));
-    for (int i = 0; i < ci; i++) {
-        cbm_gbuf_delete_by_file(existing, changed_files[i].rel_path);
-        incr_purge_progress(i + SKIP_ONE, purge_total, t);
+    if (purge_total > 0) {
+        bool purged = false;
+        const char **purge_paths =
+            (const char **)cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)purge_total * sizeof(char *));
+        if (purge_paths) {
+            for (int i = 0; i < ci; i++) {
+                purge_paths[i] = changed_files[i].rel_path;
+            }
+            for (int i = 0; i < deleted_count; i++) {
+                purge_paths[ci + i] = deleted[i];
+            }
+            purged = cbm_gbuf_delete_by_files(existing, purge_paths, purge_total) >= 0;
+            cbm_free(CBM_MEM_CLASS_OTHER, purge_paths);
+            if (purged) {
+                incr_purge_progress(purge_total, purge_total, t);
+            }
+        }
+        if (!purged) {
+            for (int i = 0; i < ci; i++) {
+                (void)cbm_gbuf_delete_by_file(existing, changed_files[i].rel_path);
+                incr_purge_progress(i + SKIP_ONE, purge_total, t);
+            }
+            for (int i = 0; i < deleted_count; i++) {
+                (void)cbm_gbuf_delete_by_file(existing, deleted[i]);
+                incr_purge_progress(ci + i + SKIP_ONE, purge_total, t);
+            }
+        }
     }
     for (int i = 0; i < deleted_count; i++) {
-        cbm_gbuf_delete_by_file(existing, deleted[i]);
         free(deleted[i]);
-        incr_purge_progress(ci + i + SKIP_ONE, purge_total, t);
     }
     free(deleted);
     cbm_log_info("incremental.purge", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));

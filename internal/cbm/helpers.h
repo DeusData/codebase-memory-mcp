@@ -12,6 +12,18 @@ void *cbm_memmem(const void *haystack, size_t haystack_len, const void *needle, 
 // Extract text of a node from source. Returns arena-allocated string.
 char *cbm_node_text(CBMArena *a, TSNode node, const char *source);
 
+// #3406: true for the declarator of a module-level `const|let|var { a, b: c } =
+// require('./rel')`: a flat object pattern of shorthand names and
+// identifier-to-identifier aliases bound to one string-literal relative path.
+// Anything else (nested, default, computed, rest, dynamic or package path)
+// is false, so import extraction, definition extraction and the TS resolver
+// agree on exactly one shape.
+bool cbm_cjs_flat_require_pattern(TSNode declarator, const char *source);
+
+// One entry of such a pattern: the exported member and the local binding
+// (equal for shorthand). False for a comment child.
+bool cbm_cjs_flat_pattern_entry(TSNode entry, TSNode *member, TSNode *local);
+
 // Check if a string is a language keyword (should be skipped as callee/usage).
 bool cbm_is_keyword(const char *name, CBMLanguage lang);
 
@@ -388,6 +400,10 @@ char *cbm_fqn_compute(CBMArena *a, const char *project, const char *rel_path, co
 
 // Module QN (file without name): project.rel_path_parts
 char *cbm_fqn_module(CBMArena *a, const char *project, const char *rel_path);
+
+// The QN prefix symbols of this file carry: cbm_fqn_compute(project, rel_path, name)
+// without the ".name". Unlike the module QN it drops an index / __init__ stem.
+char *cbm_fqn_symbol_scope(CBMArena *a, const char *project, const char *rel_path);
 
 // Language-aware module QN. For directory-module languages (Java package, Go
 // package) the module is derived from the CONTAINING DIRECTORY (the filename

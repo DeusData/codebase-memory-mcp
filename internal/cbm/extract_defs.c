@@ -13754,29 +13754,32 @@ static void extract_js_vars(CBMExtractCtx *ctx, TSNode node, CBMArena *a) {
             is_require = is_require_import_call(value, ctx->source, a);
         }
         TSNode vname = ts_node_child_by_field_name(child, TS_FIELD("name"));
-        if (!ts_node_is_null(vname)) {
-            const char *nk = ts_node_type(vname);
-            /* Destructured patterns: emit individual identifiers instead of
-             * the raw "{A, B, C}" text as a single Variable node. */
-            if (strcmp(nk, "object_pattern") == 0 || strcmp(nk, "array_pattern") == 0) {
+        if (ts_node_is_null(vname)) {
+            continue;
+        }
+        const char *nk = ts_node_type(vname);
+        /* Destructured patterns: emit individual identifiers instead of
+         * the raw "{A, B, C}" text as a single Variable node. A flat relative
+         * require binds imports (#3406), like `import {..}`, so it emits none. */
+        if (strcmp(nk, "object_pattern") == 0 || strcmp(nk, "array_pattern") == 0) {
+            if (!cbm_cjs_flat_require_pattern(child, ctx->source)) {
                 extract_destructured_vars(ctx, vname, child, a);
-            } else {
-                /* `const foo = require('./foo')` is an import binding, not a
-                 * definition — extract_imports records local_name="foo". A
-                 * Variable node here shadows call resolution onto the alias
-                 * and orphans the imported callee (#871); ESM `import`
-                 * bindings emit no Variable either. Destructured requires
-                 * keep theirs: the import row only records the module. */
-                if (is_require) {
-                    continue;
-                }
-                int before = ctx->result->defs.count;
-                push_var_def(ctx, cbm_node_text(a, vname, ctx->source), child);
-                if (ctx->result->defs.count > before &&
-                    js_is_axios_create_call(value, ctx->source)) {
-                    js_mark_axios_client(a, &ctx->result->defs.items[before], value, ctx->source);
-                }
             }
+            continue;
+        }
+        /* `const foo = require('./foo')` is an import binding, not a
+         * definition — extract_imports records local_name="foo". A
+         * Variable node here shadows call resolution onto the alias
+         * and orphans the imported callee (#871); ESM `import`
+         * bindings emit no Variable either. Other destructured requires
+         * keep theirs. */
+        if (is_require) {
+            continue;
+        }
+        int before = ctx->result->defs.count;
+        push_var_def(ctx, cbm_node_text(a, vname, ctx->source), child);
+        if (ctx->result->defs.count > before && js_is_axios_create_call(value, ctx->source)) {
+            js_mark_axios_client(a, &ctx->result->defs.items[before], value, ctx->source);
         }
     }
 }
