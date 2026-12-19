@@ -459,7 +459,8 @@ TEST(cslsp_generic_method) {
         "}\n";
     CBMFileResult *r = extract_cs(src);
     ASSERT(r);
-    ASSERT(require_resolved(r, "C.Use", "Box.Get") >= 0);
+    /* A generic type's QN carries its arity (Box`1). */
+    ASSERT(require_resolved(r, "C.Use", "Box`1.Get") >= 0);
     cbm_free_result(r);
     PASS();
 }

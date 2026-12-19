@@ -32932,6 +32932,126 @@ TEST(pipeline_csharp_modern) {
     PASS();
 }
 
+/* An edge of `type` from `<project>.<src>` to `<project>.<tgt>`. */
+static bool cs_arity_edge(cbm_store_t *s, const char *proj, const char *src, const char *tgt,
+                          const char *type) {
+    char src_qn[512];
+    char tgt_qn[512];
+    snprintf(src_qn, sizeof(src_qn), "%s.%s", proj, src);
+    snprintf(tgt_qn, sizeof(tgt_qn), "%s.%s", proj, tgt);
+    cbm_node_t a = {0};
+    cbm_node_t b = {0};
+    bool found = false;
+    if (cbm_store_find_node_by_qn(s, proj, src_qn, &a) == CBM_STORE_OK &&
+        cbm_store_find_node_by_qn(s, proj, tgt_qn, &b) == CBM_STORE_OK) {
+        cbm_edge_t *edges = NULL;
+        int n = 0;
+        cbm_store_find_edges_by_source_type(s, a.id, type, &edges, &n);
+        for (int i = 0; i < n && !found; i++) {
+            found = edges[i].target_id == b.id;
+        }
+        cbm_store_free_edges(edges, n);
+    }
+    cbm_node_free_fields(&a);
+    cbm_node_free_fields(&b);
+    return found;
+}
+
+/* `class Box` and `class Box<T>` in one file are two types. A generic type's QN
+ * carries its arity (Box`1); its members, its bases, the calls on it and its
+ * own calls follow. */
+TEST(pipeline_csharp_generic_arity_types_are_distinct) {
+    const char *files[] = {"Box.cs", "Derived.cs", "Svc.cs"};
+    const char *contents[] = {"namespace Demo\n"
+                              "{\n"
+                              "    public class Box\n"
+                              "    {\n"
+                              "        public void Put() { }\n"
+                              "        public void Shared() { }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class Box<T> : Box\n"
+                              "    {\n"
+                              "        public void Take() { }\n"
+                              "        public new void Shared() { }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class Use\n"
+                              "    {\n"
+                              "        public void Run(Box b, Box<int> g)\n"
+                              "        {\n"
+                              "            b.Put();\n"
+                              "            g.Take();\n"
+                              "            g.Shared();\n"
+                              "            b.Shared();\n"
+                              "        }\n"
+                              "    }\n"
+                              "}\n",
+
+                              "namespace Demo\n"
+                              "{\n"
+                              "    public class Derived : Box<string>\n"
+                              "    {\n"
+                              "    }\n"
+                              "\n"
+                              "    public class User2\n"
+                              "    {\n"
+                              "        public void Q(Derived d)\n"
+                              "        {\n"
+                              "            d.Take();\n"
+                              "            var made = new Box<int>();\n"
+                              "            made.Take();\n"
+                              "        }\n"
+                              "    }\n"
+                              "}\n",
+
+                              "namespace Demo\n"
+                              "{\n"
+                              "    public class Svc<TContext>\n"
+                              "    {\n"
+                              "        public void Mark() { Update(); }\n"
+                              "        private void Update() { }\n"
+                              "    }\n"
+                              "}\n"};
+
+    if (setup_lang_repo(files, contents, 3) != 0)
+        FAIL("tmpdir");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *proj = cbm_pipeline_project_name(p);
+
+    bool generic_inherits = cs_arity_edge(s, proj, "Box.Box`1", "Box.Box", "INHERITS");
+    bool derived_inherits = cs_arity_edge(s, proj, "Derived.Derived", "Box.Box`1", "INHERITS");
+    bool shared_overrides =
+        cs_arity_edge(s, proj, "Box.Box`1.Shared", "Box.Box.Shared", "OVERRIDE");
+    bool take = cs_arity_edge(s, proj, "Box.Use.Run", "Box.Box`1.Take", "CALLS");
+    bool generic_shared = cs_arity_edge(s, proj, "Box.Use.Run", "Box.Box`1.Shared", "CALLS");
+    bool plain_shared = cs_arity_edge(s, proj, "Box.Use.Run", "Box.Box.Shared", "CALLS");
+    bool made_take = cs_arity_edge(s, proj, "Derived.User2.Q", "Box.Box`1.Take", "CALLS");
+    bool self_call = cs_arity_edge(s, proj, "Svc.Svc`1.Mark", "Svc.Svc`1.Update", "CALLS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+
+    ASSERT_TRUE(generic_inherits);
+    ASSERT_TRUE(derived_inherits);
+    ASSERT_TRUE(shared_overrides);
+    ASSERT_TRUE(take);
+    ASSERT_TRUE(generic_shared);
+    ASSERT_TRUE(plain_shared);
+    ASSERT_TRUE(made_take);
+    ASSERT_TRUE(self_call);
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -44260,6 +44380,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_kotlin_project);
     RUN_TEST(pipeline_lua_anonymous_functions);
     RUN_TEST(pipeline_csharp_modern);
+    RUN_TEST(pipeline_csharp_generic_arity_types_are_distinct);
     RUN_TEST(pipeline_base_with_constructor_inherits_sequential_issue2874);
     RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
     RUN_TEST(pipeline_rust_past_cap_import_root_sequential_issue2924);
