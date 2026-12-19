@@ -1063,6 +1063,17 @@ static char *phpdoc_clean(CBMArena *a, const char *raw) {
     return out;
 }
 
+/* The cleaned text of `c` when it is a PHPDoc comment (a comment that opens
+ * with slash, star, star), else NULL. */
+static char *php_doc_from_comment(PHPLSPContext *ctx, TSNode c) {
+    if (ts_node_is_null(c) || strcmp(ts_node_type(c), "comment") != 0)
+        return NULL;
+    char *raw = php_node_text(ctx, c);
+    if (raw && raw[0] == '/' && raw[1] == '*' && raw[2] == '*')
+        return phpdoc_clean(ctx->arena, raw);
+    return NULL;
+}
+
 /* (next_tag helper not currently needed — phpdoc parsers use strstr inline.) */
 
 /* Resolve a PHPDoc-style type spec (e.g. "App\\Foo|null", "?App\\Foo",
@@ -1324,17 +1335,6 @@ static void bind_phpdoc_var(PHPLSPContext *ctx, const char *docstring) {
             cbm_scope_bind(ctx->current_scope, vname, t);
         }
     }
-}
-
-/* The cleaned text of `c` when it is a PHPDoc comment (a comment that opens
- * with slash, star, star), else NULL. */
-static char *php_doc_from_comment(PHPLSPContext *ctx, TSNode c) {
-    if (ts_node_is_null(c) || strcmp(ts_node_type(c), "comment") != 0)
-        return NULL;
-    char *raw = php_node_text(ctx, c);
-    if (raw && raw[0] == '/' && raw[1] == '*' && raw[2] == '*')
-        return phpdoc_clean(ctx->arena, raw);
-    return NULL;
 }
 
 /* Walk siblings backwards from `node` to find a leading PHPDoc comment
