@@ -2170,13 +2170,16 @@ static const char *ts_import_qualified_type_qn(TSLSPContext *ctx, const char *do
     const char *module = ts_import_module_for_local(ctx, head, NULL);
     if (!module)
         return NULL;
-    const char *base = ts_import_symbol_qn(ctx, module, ts_import_export_name(ctx, head));
-    if (!base || !cbm_registry_lookup_type(ctx->registry, base)) {
-        /* Only a namespace import names the module itself: `new api.Client()`
-         * on `import { api }` is a member of a value, not the module's class. */
-        if (!ts_is_namespace_import(ctx, head))
+    /* A namespace import names the module itself, even when the module also
+     * exports a class of the same name (`import * as Svc` over Svc.ts with
+     * `export class Svc`). Any other binding names a symbol, which must be a
+     * registered type: `new api.Client()` on `import { api }` is a member of a
+     * value, not the module's class. */
+    const char *base = module;
+    if (!ts_is_namespace_import(ctx, head)) {
+        base = ts_import_symbol_qn(ctx, module, ts_import_export_name(ctx, head));
+        if (!base || !cbm_registry_lookup_type(ctx->registry, base))
             return NULL;
-        base = module;
     }
     const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", base, dot + 1);
     return qn && cbm_registry_lookup_type(ctx->registry, qn) ? qn : NULL;

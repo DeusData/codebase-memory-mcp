@@ -2641,6 +2641,59 @@ TEST(tslsp_crossfile_namespace_import_qualified_class) {
     PASS();
 }
 
+/* `import * as Svc from './Svc'` over a module that also exports a class
+ * `Svc`: the namespace binding names the module, so `Svc.Svc` is the class
+ * test.Svc.Svc, not a member of the same-name class. */
+TEST(tslsp_crossfile_namespace_import_same_name_class) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.Svc.Svc",
+         .short_name = "Svc",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.Svc",
+         .method_names_str = "run"},
+        {.qualified_name = "test.Svc.Svc.run",
+         .short_name = "run",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.Svc",
+         .receiver_type = "test.Svc.Svc",
+         .return_types = "string"},
+        {.qualified_name = "test.main.viaNew",
+         .short_name = "viaNew",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaParam",
+         .short_name = "viaParam",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"Svc"};
+    const char *imp_qns[] = {"test.Svc"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    ASSERT_NOT_NULL(reg);
+
+    const char *main_src = "import * as Svc from './Svc';\n"
+                           "export function viaNew() { const s = new Svc.Svc(); s.run(); }\n"
+                           "export function viaParam(s: Svc.Svc) { s.run(); }\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross_with_registry(&arena, main_src, (int)strlen(main_src), "test.main", false,
+                                       false, false, reg, defs, NDEFS, imp_names, imp_qns, 1, NULL,
+                                       &out);
+    ASSERT_TRUE(has_exact_resolved(&out, "test.main.viaNew", "test.Svc.Svc.run", "lsp_ts_method"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaParam", "test.Svc.Svc.run", "lsp_ts_method"));
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* #514: parameter properties participate in this-dispatch for each modifier
  * form, while an unmarked constructor parameter remains a local parameter. */
 TEST(tslsp_param_property_this_dispatch_issue514) {
@@ -6581,6 +6634,7 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_crossfile_same_name_file_receiver_issue1354);
     RUN_TEST(tslsp_param_property_this_dispatch_issue514);
     RUN_TEST(tslsp_crossfile_namespace_import_qualified_class);
+    RUN_TEST(tslsp_crossfile_namespace_import_same_name_class);
     RUN_TEST(tslsp_field_new_initializer_issue514);
     RUN_TEST(tslsp_crossfile_param_property_issue514);
     RUN_TEST(tslsp_scale_many_defs_no_crash_issue344);
