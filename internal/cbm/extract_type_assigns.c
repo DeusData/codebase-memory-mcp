@@ -261,7 +261,7 @@ static const char *swift_constructor_type(CBMExtractCtx *ctx, TSNode value) {
  * signature arrays omit different slots (implicit receivers, destructuring).
  * Never zip them. The common shape is name/pattern + type, with adapters for
  * grammars whose fields are unnamed. */
-static bool receiver_parameter(TSNode param, TSNode *name, TSNode *type) {
+static bool receiver_parameter(CBMLanguage lang, TSNode param, TSNode *name, TSNode *type) {
     *name = ts_node_child_by_field_name(param, TS_FIELD("name"));
     if (ts_node_is_null(*name))
         *name = ts_node_child_by_field_name(param, TS_FIELD("pattern"));
@@ -279,14 +279,15 @@ static bool receiver_parameter(TSNode param, TSNode *name, TSNode *type) {
     if (ts_node_is_null(*name))
         return false;
     const char *kind = ts_node_type(*name);
-    return !strcmp(kind, "identifier") || !strcmp(kind, "simple_identifier");
+    return !strcmp(kind, "identifier") || !strcmp(kind, "simple_identifier") ||
+           (lang == CBM_LANG_PHP && !strcmp(kind, "variable_name"));
 }
 
 /* Until the grammar supplies lexical shadow events, accept only an
  * uninterrupted chain of statement wrappers ending in one invocation.
  * A local declaration, reassignment, nested function or branch ends proof.
  * Limit the fact to the callee, excluding closures inside the arguments. */
-static uint32_t receiver_extent(TSNode fn, CBMLanguage lang) {
+static uint32_t receiver_extent(TSNode fn, CBMLanguage lang, TSNode *rust_receiver) {
     if (lang == CBM_LANG_ZIG)
         return ts_node_end_byte(fn); /* immutable, no shadowing */
     TSNode n = ts_node_child_by_field_name(fn, TS_FIELD("body"));
@@ -296,10 +297,16 @@ static uint32_t receiver_extent(TSNode fn, CBMLanguage lang) {
         const char *k = ts_node_type(n);
         if (!strcmp(k, "call") || !strcmp(k, "call_expression") ||
             !strcmp(k, "method_invocation") || !strcmp(k, "invocation_expression") ||
-            !strcmp(k, "attribute")) {
+            !strcmp(k, "attribute") ||
+            (lang == CBM_LANG_PHP && (!strcmp(k, "member_call_expression") ||
+                                      !strcmp(k, "nullsafe_member_call_expression")))) {
             TSNode first = ts_node_named_child(n, 0);
             if (ts_node_is_null(first))
                 return 0;
+            /* A wrapper such as Ok(x.size()) ends its own callee before x.
+             * It cannot supply an extent for a borrowed receiver inside it. */
+            if (lang == CBM_LANG_RUST && !strcmp(ts_node_type(first), "field_expression"))
+                *rust_receiver = ts_node_child_by_field_name(first, TS_FIELD("value"));
             if (!strcmp(k, "attribute") && ts_node_named_child_count(n) == 2) {
                 TSNode method = ts_node_named_child(ts_node_named_child(n, 1), 0);
                 return ts_node_is_null(method) ? 0 : ts_node_end_byte(method);
@@ -309,6 +316,7 @@ static uint32_t receiver_extent(TSNode fn, CBMLanguage lang) {
         }
         if (ts_node_named_child_count(n) != 1 ||
             (strcmp(k, "block") && strcmp(k, "body") && strcmp(k, "function_body") &&
+             (lang != CBM_LANG_PHP || strcmp(k, "compound_statement")) &&
              strcmp(k, "block_statement") && strcmp(k, "statement_block") &&
              strcmp(k, "statements") && strcmp(k, "statement_list") &&
              strcmp(k, "expression_statement") && strcmp(k, "expression_list") &&
@@ -334,15 +342,30 @@ static void declared_parameters(CBMExtractCtx *ctx, TSNode list, const CBMLangSp
         (!ts_node_is_null(state->enclosing_class_node) &&
          !ts_node_is_null(cbm_find_child_by_kind(state->enclosing_class_node, "type_parameters"))))
         return;
-    uint32_t end = receiver_extent(fn, ctx->language);
+    TSNode rust_receiver = {0};
+    uint32_t end = receiver_extent(fn, ctx->language, &rust_receiver);
     if (end <= ts_node_end_byte(list))
         return;
     uint32_t count = ts_node_named_child_count(list);
     for (uint32_t i = 0; i < count; i++) {
         TSNode param = ts_node_named_child(list, i);
         TSNode name, type;
-        if (!receiver_parameter(param, &name, &type))
+        if (!receiver_parameter(ctx->language, param, &name, &type))
             continue;
+        if (ctx->language == CBM_LANG_RUST && !strcmp(ts_node_type(type), "reference_type")) {
+            /* Unwrap only a direct call on this named, borrowed parameter.
+             * Other parameters may be used inside the arguments. */
+            if (ts_node_is_null(rust_receiver) || strcmp(ts_node_type(rust_receiver), "identifier"))
+                continue;
+            uint32_t len = ts_node_end_byte(name) - ts_node_start_byte(name);
+            if (ts_node_end_byte(rust_receiver) - ts_node_start_byte(rust_receiver) != len ||
+                memcmp(ctx->source + ts_node_start_byte(name),
+                       ctx->source + ts_node_start_byte(rust_receiver), len))
+                continue;
+            type = ts_node_child_by_field_name(type, TS_FIELD("type"));
+            if (ts_node_is_null(type) || strcmp(ts_node_type(type), "type_identifier"))
+                continue;
+        }
         const char *text = cbm_node_text(ctx->arena, type, ctx->source);
         if (!text)
             continue;
@@ -362,6 +385,8 @@ static void declared_parameters(CBMExtractCtx *ctx, TSNode list, const CBMLangSp
             strspn(text, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.") !=
                 strlen(text))
             continue;
+        if (ctx->language == CBM_LANG_PHP)
+            text = cbm_php_receiver_fqn(ctx, param, text);
         CBMTypeAssign fact = {.var_name = cbm_node_text(ctx->arena, name, ctx->source),
                               .type_name = text,
                               .enclosing_func_qn = scope,

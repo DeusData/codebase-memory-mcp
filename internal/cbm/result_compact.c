@@ -304,6 +304,7 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
 
 static void cr_walk_call(cr_ctx_t *c, CBMCall *call) {
     cr_str(c, &call->callee_name);
+    cr_str(c, &call->php_static_scope);
     cr_str(c, &call->enclosing_func_qn);
     cr_str(c, &call->first_string_arg);
     cr_str(c, &call->second_arg_name);

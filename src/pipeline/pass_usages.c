@@ -558,7 +558,7 @@ static int pass_usages_files(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *fil
         char *module_qn = cbm_pipeline_fqn_module_dir(ctx->project_name, rel,
                                                       pu_module_is_dir(files[i].language));
 
-        cbm_registry_file_imports_begin(cbm_doclinks_ts_index(ctx->doc_links),
+        cbm_registry_file_imports_begin(ctx->registry, cbm_doclinks_ts_index(ctx->doc_links),
                                         ctx->seq_python_exports, ctx->gbuf, ctx->project_name,
                                         files[i].language, result, imp_keys, imp_vals, imp_count);
 

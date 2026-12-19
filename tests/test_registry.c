@@ -5438,6 +5438,132 @@ TEST(crossfile_weak_owner) {
     PASS();
 }
 
+TEST(crossfile_call_owners) {
+    char dir[256], db[320], src[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    snprintf(src, sizeof(src), "%s/src", dir);
+    ASSERT_EQ(cbm_mkdir(src), 0);
+    tmb_write(dir, "Cargo.toml", "[package]\nname=\"sample\"\nversion=\"0.1.0\"\n");
+    tmb_write(dir, "src/lib.rs", "mod app;\nmod kit;\nmod decoy;\n");
+    tmb_write(dir, "src/app.rs",
+              "use crate::kit::Client;\n"
+              "pub fn missing(item: &Client) { item.send(); }\n"
+              "pub fn borrowed(item: &mut Client) { item.fetch(); }\n"
+              "pub fn foreign() { serde_json::from_slice(); }\n"
+              "pub fn valid() { Client::open(); }\n");
+    tmb_write(dir, "src/kit.rs",
+              "pub struct Client;\nimpl Client { pub fn fetch(&self) {} pub fn open() {} }\n");
+    tmb_write(dir, "src/decoy.rs",
+              "pub struct Client;\nimpl Client { pub fn send(&self) {} }\n"
+              "pub struct Parser;\nimpl Parser { pub fn from_slice() {} }\n");
+    tmb_write(dir, "app.php",
+              "<?php\nnamespace App;\nuse Kit\\Client;\n"
+              "function absent(Client $x) { $x->post(); }\n"
+              "function present(Client $x) { $x->read(); }\n"
+              "function helper() { collect(); }\n"
+              "function factory() { Client::create(); }\n"
+              "function sibling() { Client::redirect(); }\n"
+              "function inherited() { Client::viaBase(); }\n"
+              "function mixed() { Client::viaTrait(); }\n"
+              "function instance(Client $x) { $x->fromTrait(); }\n"
+              "function unrelated(Client $x) { $x->elsewhere(); }\n");
+    tmb_write(dir, "alias.php",
+              "<?php\nnamespace App;\nuse Kit\\Client as Renamed;\n"
+              "function aliased(Renamed $x) { $x->fromTrait(); }\n"
+              "function wrongAlias() { Renamed::redirect(); }\n");
+    tmb_write(
+        dir, "conflict.php",
+        "<?php\nnamespace Kit;\nclass Conflict { use SharedMethods, \\Other\\SharedMethods; }\n"
+        "function conflict(Conflict $x) { $x->fromTrait(); }\n");
+    tmb_write(dir, "local.php",
+              "<?php\nnamespace Kit;\nfunction local(Client $x) { $x->fromTrait(); }\n");
+    tmb_write(dir, "kit.php",
+              "<?php\nnamespace Kit;\nclass Client extends Base { use SharedMethods; "
+              "public function read() {} public static function create() {} }\n");
+    tmb_write(dir, "base.php",
+              "<?php\nnamespace Kit;\nclass Base { public static function viaBase() {} }\n");
+    tmb_write(dir, "trait.php",
+              "<?php\nnamespace Kit;\ntrait SharedMethods { public static function viaTrait() {} "
+              "public function fromTrait() {} }\n");
+    tmb_write(dir, "other.php",
+              "<?php\nnamespace Other;\ntrait SharedMethods { public function fromTrait() {} "
+              "public function elsewhere() {} }\n");
+    tmb_write(dir, "decoy.php",
+              "<?php\nnamespace Other;\nclass Client { public function post() {} "
+              "public function collect() {} }\n"
+              "class Unrelated extends \\Kit\\Base { public static function redirect() {} }\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+            "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 AND t.file_path=?2";
+        int rust = tmb_int(db, sql, "missing", "src/decoy.rs");
+        int path = tmb_int(db, sql, "foreign", "src/decoy.rs");
+        int php = tmb_int(db, sql, "absent", "decoy.php");
+        int bare = tmb_int(db, sql, "helper", "decoy.php");
+        int sibling = tmb_int(db, sql, "sibling", "decoy.php");
+        int parent = tmb_int(db, sql, "inherited", "base.php");
+        int trait = tmb_int(db, sql, "mixed", "trait.php");
+        int direct = tmb_int(db, sql, "instance", "trait.php");
+        int local = tmb_int(db, sql, "local", "trait.php");
+        int alias = tmb_int(db, sql, "aliased", "trait.php");
+        int conflict =
+            tmb_int(db, sql, "conflict", "trait.php") + tmb_int(db, sql, "conflict", "other.php");
+        int wrong_alias = tmb_int(db, sql, "wrongAlias", "decoy.php");
+        int other = tmb_int(db, sql, "unrelated", "other.php") +
+                    tmb_int(db, sql, "instance", "other.php") +
+                    tmb_int(db, sql, "local", "other.php");
+        int good = tmb_int(db, sql, "borrowed", "src/kit.rs") == 1 &&
+                   tmb_int(db, sql, "valid", "src/kit.rs") == 1 &&
+                   tmb_int(db, sql, "present", "kit.php") == 1 &&
+                   tmb_int(db, sql, "factory", "kit.php") == 1;
+        if (rc || (parallel && workers <= 1) || rust || path || php || bare || !good || sibling ||
+            parent != 1 || trait != 1 || direct != 1 || local != 1 || other || alias != 1 ||
+            conflict || wrong_alias) {
+            printf("\n direct %d local %d other %d alias %d conflict %d wrong alias %d", direct,
+                   local, other, alias, conflict, wrong_alias);
+            printf("\n sibling %d parent %d trait %d", sibling, parent, trait);
+            printf("\n owners workers %d rust %d path %d php %d bare %d good %d\n", workers, rust,
+                   path, php, bare, good);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_borrowed_extent) {
+    const char *src = "fn nested(index: &Index) { Ok(index.size()) }\n"
+                      "fn convert(value: Input) { Output::Text(value.into()) }\n"
+                      "fn direct(index: &Index) { index.size() }\n";
+    CBMFileResult *f =
+        cbm_extract_file(src, (int)strlen(src), CBM_LANG_RUST, "proj", "lib.rs", 0, NULL, NULL);
+    ASSERT_NOT_NULL(f);
+    int direct = 0, extra = 0, existing = 0;
+    for (int i = 0; i < f->type_assigns.count; i++) {
+        const CBMTypeAssign *x = &f->type_assigns.items[i];
+        if (!x->declared_receiver)
+            continue;
+        if (x->enclosing_func_qn && strstr(x->enclosing_func_qn, ".direct"))
+            direct++;
+        else if (x->enclosing_func_qn && strstr(x->enclosing_func_qn, ".convert"))
+            existing++;
+        else
+            extra++;
+    }
+    cbm_free_result(f);
+    ASSERT_EQ(direct, 1);
+    ASSERT_EQ(existing, 1);
+    ASSERT_EQ(extra, 0);
+    PASS();
+}
+
 TEST(crossfile_rust_call_kind) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -5831,6 +5957,9 @@ TEST(crossfile_parameter_sources) {
          "import { Client } from './lib';\nfunction run(item: Client) {item.send();}"},
         {CBM_LANG_TSX, "app.tsx",
          "import { Client } from './lib';\nfunction run(item: Client) {item.send();}"},
+        {CBM_LANG_PHP, "app.php",
+         "<?php\nuse Kit\\Client;\nfunction run(Client $item) { $item->send(); }"},
+        {CBM_LANG_RUST, "borrow.rs", "fn run(item: &mut Client) {item.send();}"},
         {CBM_LANG_RUST, "app.rs", "use crate::lib::Client;\nfn run(item: Client) {item.send();}"},
         {CBM_LANG_KOTLIN, "app.kt", "import lib.Client\nfun run(item: Client) {item.send()}\n"},
         {CBM_LANG_SCALA, "app.scala",
@@ -5849,21 +5978,25 @@ TEST(crossfile_parameter_sources) {
         CBMFileResult *f = cbm_extract_file(s, (int)strlen(s), cases[i].lang, "proj", cases[i].path,
                                             0, NULL, NULL);
         ASSERT_NOT_NULL(f);
-        const char *site = strstr(s, "item.");
-        const char *expected = strstr(s, "lib.Client)") ? "lib.Client" : "Client";
+        bool php = cases[i].lang == CBM_LANG_PHP;
+        const char *site = strstr(s, php ? "$item->" : "item.");
+        const char *expected = php                        ? "\\Kit\\Client"
+                               : strstr(s, "lib.Client)") ? "lib.Client"
+                                                          : "Client";
         int hits = 0;
         for (int j = 0; j < f->type_assigns.count; j++) {
             const CBMTypeAssign *x = &f->type_assigns.items[j];
             if (x->declared_receiver && x->enclosing_func_qn && x->var_name &&
-                !strcmp(x->var_name, "item") && x->type_name && !strcmp(x->type_name, expected) &&
-                x->decl_end_byte <= (uint32_t)(site - s) &&
+                !strcmp(x->var_name, php ? "$item" : "item") && x->type_name &&
+                !strcmp(x->type_name, expected) && x->decl_end_byte <= (uint32_t)(site - s) &&
                 x->scope_end_byte > (uint32_t)(site - s))
                 hits++;
         }
         bool qualified = false;
         for (int j = 0; j < f->calls.count; j++) {
             const CBMCall *call = &f->calls.items[j];
-            if (call->callee_name && !strncmp(call->callee_name, "item.", 5))
+            if (call->callee_name &&
+                !strncmp(call->callee_name, php ? "$item." : "item.", php ? 6 : 5))
                 qualified = true;
         }
         if (hits != 1 || !qualified) {
@@ -5905,7 +6038,8 @@ TEST(crossfile_type_matrix) {
     for (int id = 0; id < CBM_LANG_COUNT; id++) {
         CBMLanguage lang = (CBMLanguage)id;
         const cbm_gbuf_node_t *node = NULL;
-        cbm_registry_file_imports_begin(NULL, NULL, graph, "proj", lang, &file, keys, vals, 1);
+        cbm_registry_file_imports_begin(NULL, NULL, NULL, graph, "proj", lang, &file, keys, vals,
+                                        1);
         bool ok =
             cbm_registry_receiver_target(graph, lang, "proj.run", "x.send", 20, true, &node) &&
             node && node->id == method;
@@ -5922,7 +6056,8 @@ TEST(crossfile_type_matrix) {
              cbm_registry_receiver_target(graph, lang, "proj.run", "x.missing", 24, true, &node) &&
              !node;
         cbm_registry_import_map_cache_end();
-        cbm_registry_file_imports_begin(NULL, NULL, graph, "proj", lang, &file, keys, vals, 2);
+        cbm_registry_file_imports_begin(NULL, NULL, NULL, graph, "proj", lang, &file, keys, vals,
+                                        2);
         ok = ok &&
              cbm_registry_receiver_target(graph, lang, "proj.run", "x.send", 20, true, &node) &&
              !node;
@@ -6539,6 +6674,8 @@ SUITE(registry) {
     RUN_TEST(crossfile_named_exports);
     RUN_TEST(crossfile_bare_call);
     RUN_TEST(crossfile_weak_owner);
+    RUN_TEST(crossfile_call_owners);
+    RUN_TEST(crossfile_borrowed_extent);
     RUN_TEST(crossfile_rust_call_kind);
     RUN_TEST(crossfile_impl_owner);
     RUN_TEST(crossfile_rust_path);

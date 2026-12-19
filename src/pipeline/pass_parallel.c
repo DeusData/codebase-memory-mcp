@@ -1858,6 +1858,8 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
             cbm_registry_add_lang_in_module(ctx->registry, def->name, def->qualified_name,
                                             def->label, lang, module_prefix_len, is_test);
         }
+        if (lang == CBM_LANG_PHP)
+            cbm_registry_php_declare(ctx->registry, def);
         if (def->qn_sig_off) {
             cbm_registry_set_swift_signature(ctx->registry, def->qualified_name,
                                              def->param_default_mask, def->selector_param_count,
@@ -3837,6 +3839,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                                    lsp->callee_qn, allow_tail)
                              : cbm_pipeline_lsp_target_node(rc->main_gbuf, rc->project_name,
                                                             lsp->callee_qn, allow_tail);
+            if (!lsp_target && lang == CBM_LANG_PHP)
+                lsp_target = cbm_registry_php_trait_target(rc->main_gbuf, lsp);
             site_evidence->missing_graph_target = lsp_target == NULL;
             if (lsp_target && cbm_import_alias_rejected(lang, lsp->strategy, lsp_target))
                 continue;
@@ -4163,7 +4167,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * and for a bare C call; a C/C++ member call takes the Field its
          * object's type names. Mirrors the sequential twin (pass_calls.c). */
         if (target_node && source_node->id != target_node->id) {
-            if (cbm_pipeline_wrong_rust_call(lang, call->callee_name, res.strategy, target_node))
+            if (cbm_pipeline_wrong_call_kind(rc->main_gbuf, lang, call, res.strategy, target_node))
                 continue;
             cbm_field_call_policy_t field_policy = cbm_call_onto_field_policy(
                 lang, call->callee_name, target_node->label, target_node->file_path,
@@ -4967,7 +4971,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
          * was doing O(imports) linear strcmp per call; with this it
          * becomes O(1). Keys/values borrowed from imp_keys/imp_vals
          * which outlive this scope. */
-        cbm_registry_file_imports_begin(cbm_doclinks_ts_index(rc->pctx->doc_links),
+        cbm_registry_file_imports_begin(rc->registry, cbm_doclinks_ts_index(rc->pctx->doc_links),
                                         cbm_pxc_registry_for_lang(rc->cross_registries, lang),
                                         rc->main_gbuf, rc->project_name, lang, result, imp_keys,
                                         imp_vals, imp_count);

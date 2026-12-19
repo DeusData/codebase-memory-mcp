@@ -407,6 +407,9 @@ typedef struct CBMDefTypeFacts {
     const char **mixins;
     const char *mixin_kinds;
     const char *member_rules;
+    bool php_trait;
+    bool php_class;
+    bool php_no_parent;
 } CBMDefTypeFacts;
 
 /* extra_props key of a generated member, one the compiler writes and the
@@ -544,6 +547,7 @@ typedef struct {
                                      // (self.compiler.apply_converters()). An object the
                                      // class owns, not a parameter: read by the weak-member
                                      // guard's unique-name exemption. Default false.
+    bool php_function_call;          // PHP function_call_expression, excluding variable calls.
     bool has_trailing_closure;
     bool args_truncated;
     /* Swift multi-trailing-closure capture (#2061). `has_trailing_closure`
@@ -581,6 +585,7 @@ typedef struct {
      * hook's Dart answers (site_bind.c). */
     uint16_t enclosing_class;
     const char **trailing_closure_labels;
+    const char *php_static_scope; // PHP FQN of the literal class in Alias::member(), if any.
 } CBMCall;
 
 // What an import statement names, when the syntax says so. Only PHP's

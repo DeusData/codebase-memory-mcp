@@ -141,7 +141,21 @@ typedef struct {
 } swift_owners_t;
 _Static_assert(CBM_LANG_COUNT <= UINT8_MAX, "CBMLanguage must fit the per-entry lang byte");
 
+typedef struct {
+    const char *parent;
+    const char **traits;
+    bool is_trait;
+} php_owner_t;
+
+typedef struct {
+    CBMArena arena;
+    CBMHashTable *names; /* PHP FQN -> unique graph QN */
+    CBMHashTable *owners;
+    CBMHashTable *abstract;
+} php_decls_t;
+
 struct cbm_registry {
+    php_decls_t *php;
     /* Interned label strings (<=~30 distinct labels; owned here, freed in
      * _free). The exact map's VALUES point into this pool instead of one
      * strdup per registered definition (~8.5M strdups on the kernel). */
@@ -537,6 +551,64 @@ void cbm_registry_project_names_end(void) {
 /* Per-file facts only. Never cache a receiver answer by callee alone: the
  * same spelling can have a different type in each enclosing definition. */
 static CBM_TLS CBMHashTable *receivers;
+static CBM_TLS const php_decls_t *php_decls;
+
+/* Collect declarations during registration, then borrow the sealed maps in
+ * both call passes. Registry keys outlive every per-file extraction arena. */
+void cbm_registry_php_declare(cbm_registry_t *r, const CBMDefinition *def) {
+    const CBMDefTypeFacts *f = def->type_facts;
+    if (!def->is_abstract && (!f || (!f->php_class && !f->php_trait)))
+        return;
+    const char *qn = cbm_ht_get_key(r->exact, def->qualified_name);
+    if (!qn)
+        return;
+    if (!r->php) {
+        r->php = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*r->php));
+        if (!r->php)
+            return;
+        cbm_arena_init(&r->php->arena);
+        r->php->names = cbm_ht_create(0);
+        r->php->owners = cbm_ht_create(0);
+        r->php->abstract = cbm_ht_create(0);
+    }
+    php_decls_t *d = r->php;
+    if (!d->names || !d->owners || !d->abstract)
+        return;
+    if (def->is_abstract) {
+        cbm_ht_set(d->abstract, qn, (void *)qn);
+        return;
+    }
+    if (!def->decl_namespace || !def->name)
+        return;
+    CBMArena *a = &d->arena;
+    const char *ns = def->decl_namespace;
+    const char *key = cbm_arena_sprintf(a, "\\%s%s%s", ns, *ns ? "\\" : "", def->name);
+    cbm_crossfile_declare(d->names, key, qn);
+    php_owner_t *owner = cbm_arena_calloc(a, sizeof(*owner));
+    if (!owner)
+        return;
+    owner->is_trait = f->php_trait;
+    if (f->php_class && f->php_no_parent)
+        owner->parent = "-";
+    else if (f->php_class && f->base_kinds && f->base_kinds[0] == 'e' && f->base_fqns &&
+             f->base_fqns[0])
+        owner->parent = cbm_arena_strdup(a, f->base_fqns[0]);
+    if (f->mixins && !f->member_rules) {
+        size_t count = 0;
+        while (f->mixins[count])
+            count++;
+        owner->traits = cbm_arena_calloc(a, (count + 1) * sizeof(*owner->traits));
+        for (size_t i = 0; owner->traits && i < count; i++)
+            owner->traits[i] = cbm_arena_strdup(a, f->mixins[i]);
+    }
+    cbm_ht_set(d->owners, qn, owner);
+}
+
+static cbm_import_binding_t receiver_import(CBMLanguage lang, const char *name) {
+    if (lang == CBM_LANG_PHP && php_decls && name[0] == '\\')
+        return cbm_import_lookup(php_decls->names, name);
+    return cbm_import_lookup(_import_map_cache, name);
+}
 static CBM_TLS CBMArena receiver_keys;
 static const CBMTypeAssign duplicate_receiver;
 
@@ -564,6 +636,74 @@ static const cbm_gbuf_node_t *receiver_member(const cbm_gbuf_t *graph, const cha
     char qn[CBM_SZ_1K];
     int n = snprintf(qn, sizeof(qn), "%s.%s", owner, member);
     return n > 0 && (size_t)n < sizeof(qn) ? cbm_gbuf_find_named_by_qn(graph, qn) : NULL;
+}
+
+/* A copied PHP member belongs to the using class for type inference, but
+ * only the trait has a source node. Require an explicit, unadapted use and
+ * one concrete declaration. Never search a bucket by method name. */
+static const cbm_gbuf_node_t *php_trait_method(const cbm_gbuf_t *graph, const char *class_qn,
+                                               const char *name) {
+    const php_owner_t *owner = php_decls ? cbm_ht_get(php_decls->owners, class_qn) : NULL;
+    if (!owner || !owner->traits || owner->is_trait)
+        return NULL;
+    const cbm_gbuf_node_t *hit = NULL;
+    for (int i = 0; owner->traits[i]; i++) {
+        cbm_import_binding_t trait = cbm_import_lookup(php_decls->names, owner->traits[i]);
+        if (trait.state == CBM_IMPORT_CONFLICT)
+            return NULL;
+        const php_owner_t *type = cbm_ht_get(php_decls->owners, trait.target);
+        if (!type || !type->is_trait)
+            continue;
+        const cbm_gbuf_node_t *candidate = receiver_member(graph, trait.target, name);
+        if (!candidate || strcmp(candidate->label, "Method") ||
+            cbm_ht_has(php_decls->abstract, candidate->qualified_name))
+            continue;
+        if (hit && hit != candidate)
+            return NULL;
+        hit = candidate;
+    }
+    return hit;
+}
+
+const cbm_gbuf_node_t *cbm_registry_php_trait_target(const cbm_gbuf_t *graph,
+                                                     const CBMResolvedCall *row) {
+    if (!row || !row->callee_qn || !row->strategy ||
+        (strcmp(row->strategy, "php_method_typed") &&
+         strcmp(row->strategy, "php_method_inherited")))
+        return NULL;
+    const char *dot = strrchr(row->callee_qn, '.');
+    char owner[CBM_SZ_1K];
+    if (!dot || (size_t)(dot - row->callee_qn) >= sizeof(owner))
+        return NULL;
+    memcpy(owner, row->callee_qn, (size_t)(dot - row->callee_qn));
+    owner[dot - row->callee_qn] = '\0';
+    return php_trait_method(graph, owner, dot + 1);
+}
+
+/* Static dispatch follows a single parent chain. Two distinct classes
+ * with the same immediate parent cannot inherit from each other. Keep
+ * unproven ancestry and traits out of this rejection rule. */
+bool cbm_registry_php_owner_conflict(const cbm_gbuf_t *graph, const char *scope,
+                                     const cbm_gbuf_node_t *method) {
+    if (!php_decls || !scope || !method || !method->qualified_name)
+        return false;
+    cbm_import_binding_t imp = receiver_import(CBM_LANG_PHP, scope);
+    if (imp.state != CBM_IMPORT_BOUND)
+        return imp.state == CBM_IMPORT_CONFLICT;
+    const cbm_gbuf_node_t *decl = cbm_gbuf_find_named_by_qn(graph, imp.target);
+    const char *dot = strrchr(method->qualified_name, '.');
+    if (!decl || !dot || dot - method->qualified_name >= CBM_SZ_1K)
+        return false;
+    char owner[CBM_SZ_1K];
+    memcpy(owner, method->qualified_name, (size_t)(dot - method->qualified_name));
+    owner[dot - method->qualified_name] = '\0';
+    const cbm_gbuf_node_t *other = cbm_gbuf_find_named_by_qn(graph, owner);
+    if (!other || other->id == decl->id)
+        return false;
+    const php_owner_t *a = cbm_ht_get(php_decls->owners, decl->qualified_name);
+    const php_owner_t *b = cbm_ht_get(php_decls->owners, owner);
+    return a && b && a->parent && b->parent &&
+           (!strcmp(a->parent, "-") || !strcmp(a->parent, b->parent));
 }
 
 static bool receiver_visible(CBMLanguage lang, const cbm_gbuf_node_t *target) {
@@ -608,7 +748,7 @@ bool cbm_registry_receiver_target(const cbm_gbuf_t *graph, CBMLanguage lang, con
         return true;
     memcpy(key, type, len);
     key[len] = '\0';
-    cbm_import_binding_t imp = cbm_import_lookup(_import_map_cache, key);
+    cbm_import_binding_t imp = receiver_import(lang, key);
     if (imp.state == CBM_IMPORT_UNBOUND)
         return fact != NULL;
     if (!imp.target || !*imp.target || strchr(dot + 1, '.'))
@@ -629,6 +769,10 @@ bool cbm_registry_receiver_target(const cbm_gbuf_t *graph, CBMLanguage lang, con
             return true;
     }
     const cbm_gbuf_node_t *target = receiver_member(graph, owner->qualified_name, dot + 1);
+    if (!target && call && lang == CBM_LANG_PHP) {
+        *out = php_trait_method(graph, owner->qualified_name, dot + 1);
+        return true;
+    }
     if (receiver_visible(lang, target) && !strcmp(owner->file_path, target->file_path) &&
         (!call || !strcmp(target->label, "Method") || !strcmp(target->label, "Function")))
         *out = target;
@@ -683,12 +827,14 @@ static void registry_es_members(const void *ts_index, const cbm_gbuf_t *gbuf, co
     cbm_ht_free(members);
 }
 
-void cbm_registry_file_imports_begin(const void *ts_index, const struct CBMTypeRegistry *exports,
-                                     const cbm_gbuf_t *gbuf, const char *project, CBMLanguage lang,
+void cbm_registry_file_imports_begin(const cbm_registry_t *registry, const void *ts_index,
+                                     const struct CBMTypeRegistry *exports, const cbm_gbuf_t *gbuf,
+                                     const char *project, CBMLanguage lang,
                                      const CBMFileResult *result, const char **keys,
                                      const char **vals, int count) {
     cbm_registry_import_map_cache_begin(keys, vals, count);
     receiver_index(result);
+    php_decls = lang == CBM_LANG_PHP && registry ? registry->php : NULL;
     /* Preserve an explicit but unresolved namespace. Without this entry a
      * missing file or build-provided package leaks to short-name lookup. */
     if (lang == CBM_LANG_ZIG && result && result->imports.count) {
@@ -789,6 +935,7 @@ void cbm_registry_import_map_cache_end(void) {
         receivers = NULL;
         cbm_arena_destroy(&receiver_keys);
     }
+    php_decls = NULL;
     cbm_ht_free(named_imports);
     named_imports = NULL;
     cbm_ht_free(_python_modules);
@@ -2124,6 +2271,13 @@ void cbm_registry_free(cbm_registry_t *r) {
         cbm_ht_free(r->vb_folded);
     }
     cbm_ht_foreach(r->exact, free_label, NULL);
+    if (r->php) {
+        cbm_ht_free(r->php->names);
+        cbm_ht_free(r->php->owners);
+        cbm_ht_free(r->php->abstract);
+        cbm_arena_destroy(&r->php->arena);
+        cbm_free(CBM_MEM_CLASS_OTHER, r->php);
+    }
     cbm_ht_free(r->exact);
     for (int i = 0; i < r->label_pool_n; i++) {
         free(r->label_pool[i]);
@@ -5996,6 +6150,40 @@ cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *r
     return res;
 }
 
+/* A Rust path names an owner. A module function such as codec::decode
+ * cannot be proved by an unrelated Parser::decode. Leave trait dispatch
+ * and explicit aliases to their own evidence. */
+static bool rust_path_mismatch(const cbm_registry_t *r, const char *callee, const char *qn) {
+    const char *last = strrchr(callee, ':');
+    if (!last || last <= callee || last[-1] != ':' || strpbrk(callee, ".()<>"))
+        return false;
+    const char *end = last - 1;
+    const char *start = end;
+    while (start > callee && (isalnum((unsigned char)start[-1]) || start[-1] == '_'))
+        start--;
+    size_t len = (size_t)(end - start);
+    if (!len || len >= CBM_SZ_1K || (len == 4 && !memcmp(start, "Self", 4)))
+        return false;
+    const char *method = strrchr(qn, '.');
+    if (!method || (size_t)(method - qn) >= CBM_SZ_1K)
+        return false;
+    char owner[CBM_SZ_1K];
+    memcpy(owner, qn, (size_t)(method - qn));
+    owner[method - qn] = '\0';
+    const char *label = cbm_registry_label_of(r, owner);
+    if (!label || (strcmp(label, "Struct") && strcmp(label, "Enum")))
+        return false;
+    const char *leaf = strrchr(owner, '.');
+    leaf = leaf ? leaf + 1 : owner;
+    if (strlen(leaf) == len && !memcmp(start, leaf, len))
+        return false;
+    char written[CBM_SZ_1K];
+    memcpy(written, start, len);
+    written[len] = '\0';
+    cbm_import_binding_t imp = cbm_import_lookup(_import_map_cache, written);
+    return !imp.target || strcmp(imp.target, owner);
+}
+
 /* Applied only after the dedicated engine and explicit bindings. A bare
  * Python call cannot see another class's methods by name. PHP requires
  * variable syntax to invoke a variable. A Java call result has no lexical
@@ -6007,6 +6195,8 @@ static bool weak_call_incompatible(const cbm_registry_t *r, CBMLanguage lang, co
         (strcmp(res->strategy, "suffix_match") && strcmp(res->strategy, "unique_name")))
         return false;
     const char *dot = strrchr(callee, '.');
+    if (lang == CBM_LANG_RUST && !strcmp(label, "Method"))
+        return rust_path_mismatch(r, callee, res->qualified_name);
     if (lang == CBM_LANG_LUA)
         return lua_receiver_mismatch(r, module, callee, res);
     if (lang == CBM_LANG_JAVA)

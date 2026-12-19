@@ -32,6 +32,10 @@ bool cbm_import_alias_rejected(CBMLanguage lang, const char *strategy,
 const char *cbm_import_target(const cbm_gbuf_t *gbuf, const char *project,
                               const cbm_gbuf_node_t *target, const char *local, const char *member);
 
+/* A named static call cannot select a sibling class's method. */
+bool cbm_registry_php_owner_conflict(const cbm_gbuf_t *graph, const char *scope,
+                                     const cbm_gbuf_node_t *method);
+
 /* True means a bound receiver. A NULL target then forbids weaker guesses. */
 bool cbm_registry_receiver_target(const cbm_gbuf_t *graph, CBMLanguage lang, const char *scope,
                                   const char *name, uint32_t pos, bool call,

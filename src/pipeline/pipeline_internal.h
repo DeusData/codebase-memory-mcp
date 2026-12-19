@@ -251,8 +251,12 @@ bool cbm_pipeline_frozen_manifests_equal(cbm_pipeline_t *p, const cbm_file_hash_
 struct CBMTypeRegistry;
 /* Per-file import cache with module exports. The engine and distance
  * scoring retain the unmodified source paths. Pair with import_map_cache_end. */
-void cbm_registry_file_imports_begin(const void *ts_index, const struct CBMTypeRegistry *exports,
-                                     const cbm_gbuf_t *gbuf, const char *project, CBMLanguage lang,
+void cbm_registry_php_declare(cbm_registry_t *r, const CBMDefinition *def);
+const cbm_gbuf_node_t *cbm_registry_php_trait_target(const cbm_gbuf_t *graph,
+                                                     const CBMResolvedCall *row);
+void cbm_registry_file_imports_begin(const cbm_registry_t *registry, const void *ts_index,
+                                     const struct CBMTypeRegistry *exports, const cbm_gbuf_t *gbuf,
+                                     const char *project, CBMLanguage lang,
                                      const CBMFileResult *result, const char **keys,
                                      const char **vals, int count);
 
@@ -771,8 +775,8 @@ const cbm_gbuf_node_t *cbm_pipeline_file_node(const cbm_gbuf_t *gbuf, const char
 
 /* Check the actual graph target after lookup. A registry label may
  * predate the method that shares the field's qualified name. */
-bool cbm_pipeline_wrong_rust_call(CBMLanguage lang, const char *callee, const char *strategy,
-                                  const cbm_gbuf_node_t *target);
+bool cbm_pipeline_wrong_call_kind(const cbm_gbuf_t *graph, CBMLanguage lang, const CBMCall *call,
+                                  const char *strategy, const cbm_gbuf_node_t *target);
 
 /* Exact source-relative file for a quoted include. No suffix search. */
 const char *cbm_pipeline_quoted_path(const cbm_pipeline_ctx_t *ctx, const char *source_rel,

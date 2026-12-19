@@ -5136,6 +5136,12 @@ static const char *php_fq_class(CBMArena *a, const php_names_t *n, const char *s
                              : cbm_arena_sprintf(a, "\\%s", spelled);
 }
 
+const char *cbm_php_receiver_fqn(CBMExtractCtx *ctx, TSNode node, const char *type) {
+    php_names_t names;
+    php_names_at(ctx, node, &names);
+    return php_fq_class(ctx->arena, &names, type);
+}
+
 static void php_rule_append(CBMArena *a, char **rules, const char *kind, const char *trait,
                             const char *method, const char *other) {
     if (!method || !method[0] || !other || !other[0]) {
@@ -11487,6 +11493,14 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     def.base_classes = class_base_names(a, node, ctx->source, ctx->language);
     if (ctx->language == CBM_LANG_PHP) {
         extract_php_member_bases(ctx, a, node, &def);
+        /* Both declarations have graph label Class. Preserve the distinction
+         * for locating a copied method at its source declaration. */
+        CBMDefTypeFacts *facts = def_type_facts(a, &def);
+        if (facts) {
+            facts->php_trait = !strcmp(kind, "trait_declaration");
+            facts->php_class = !strcmp(kind, "class_declaration");
+            facts->php_no_parent = ts_node_is_null(cbm_find_child_by_kind(node, "base_clause"));
+        }
     }
     if (ctx->language == CBM_LANG_RUBY) {
         def.mixin_refs = ruby_class_mixin_refs(a, node, ctx->source);

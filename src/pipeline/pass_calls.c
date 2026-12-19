@@ -1086,11 +1086,27 @@ void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t 
     cbm_gbuf_insert_edge(gbuf, source->id, field->id, "USAGE", props);
 }
 
-bool cbm_pipeline_wrong_rust_call(CBMLanguage lang, const char *callee, const char *strategy,
-                                  const cbm_gbuf_node_t *target) {
-    if (lang != CBM_LANG_RUST || !callee || !target || !target->label || !strategy ||
+bool cbm_pipeline_wrong_call_kind(const cbm_gbuf_t *graph, CBMLanguage lang, const CBMCall *call,
+                                  const char *strategy, const cbm_gbuf_node_t *target) {
+    if ((lang != CBM_LANG_RUST && lang != CBM_LANG_PHP) || !call || !call->callee_name || !target ||
+        !target->label || !strategy ||
         (strcmp(strategy, "suffix_match") && strcmp(strategy, "unique_name")))
         return false;
+    /* A dedicated row with no graph node can still reach the name chain.
+     * Do not substitute an unrelated method for the declared receiver.
+     * A concrete dedicated answer never takes this path. */
+    const cbm_gbuf_node_t *member = NULL;
+    if (cbm_registry_receiver_target(graph, lang, call->enclosing_func_qn, call->callee_name,
+                                     call->site_start_byte, true, &member) &&
+        (!member || member->id != target->id))
+        return true;
+    /* PHP static calls can have the same extracted leaf as a plain function.
+     * Only the syntax of a direct function call excludes method targets. */
+    if (lang == CBM_LANG_PHP)
+        return !strcmp(target->label, "Method") &&
+               (call->php_function_call ||
+                cbm_registry_php_owner_conflict(graph, call->php_static_scope, target));
+    const char *callee = call->callee_name;
     /* A field is a value, and free functions are accessed by paths. Neither
      * proves a dot-method call. Leave typed answers and value reads intact. */
     return !strcmp(target->label, "Field") ||
@@ -1104,7 +1120,7 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
                                                  const cbm_gbuf_node_t *source_node,
                                                  const cbm_gbuf_node_t *target_node,
                                                  bool arrow_bound, cbm_resolution_t *res) {
-    if (cbm_pipeline_wrong_rust_call(lang, call->callee_name, res->strategy, target_node))
+    if (cbm_pipeline_wrong_call_kind(ctx->gbuf, lang, call, res->strategy, target_node))
         return NULL;
     switch (cbm_call_onto_field_policy(lang, call->callee_name, target_node->label,
                                        target_node->file_path, source_node->qualified_name,
@@ -1152,6 +1168,8 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                                                       lsp->callee_qn, allow_tail)
                                 : cbm_pipeline_lsp_target_node(ctx->gbuf, ctx->project_name,
                                                                lsp->callee_qn, allow_tail);
+    if (!target_node && lang == CBM_LANG_PHP)
+        target_node = cbm_registry_php_trait_target(ctx->gbuf, lsp);
     evidence->missing_graph_target = target_node == NULL;
     if (!target_node || source_node->id == target_node->id) {
         return false;
@@ -1785,7 +1803,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         char *module_qn = cbm_pipeline_fqn_module_dir(ctx->project_name, rel,
                                                       pc_module_is_dir(files[i].language));
 
-        cbm_registry_file_imports_begin(cbm_doclinks_ts_index(ctx->doc_links),
+        cbm_registry_file_imports_begin(ctx->registry, cbm_doclinks_ts_index(ctx->doc_links),
                                         ctx->seq_python_exports, ctx->gbuf, ctx->project_name,
                                         files[i].language, result, imp_keys, imp_vals, imp_count);
 

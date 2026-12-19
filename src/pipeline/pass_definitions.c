@@ -545,6 +545,8 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
             cbm_registry_add_lang_in_module(ctx->registry, def->name, def->qualified_name,
                                             def->label, lang, module_prefix_len, is_test);
         }
+        if (lang == CBM_LANG_PHP)
+            cbm_registry_php_declare(ctx->registry, def);
         if (def->qn_sig_off) {
             cbm_registry_set_swift_signature(ctx->registry, def->qualified_name,
                                              def->param_default_mask, def->selector_param_count,

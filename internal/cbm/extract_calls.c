@@ -5242,6 +5242,22 @@ static TSNode js_receiver_root(TSNode obj) {
     return obj;
 }
 
+/* Preserve the dedicated engine's callee spelling. A bare leaf alone
+ * cannot distinguish a function from a class-scoped method. */
+static void php_call_form(CBMExtractCtx *ctx, TSNode node, CBMCall *call) {
+    if (!strcmp(ts_node_type(node), "function_call_expression")) {
+        TSNode fn = ts_node_child_by_field_name(node, TS_FIELD("function"));
+        call->php_function_call = !ts_node_is_null(fn) && !strcmp(ts_node_type(fn), "name");
+    } else if (!strcmp(ts_node_type(node), "scoped_call_expression")) {
+        TSNode scope = ts_node_child_by_field_name(node, TS_FIELD("scope"));
+        TSNode name = ts_node_child_by_field_name(node, TS_FIELD("name"));
+        if (!ts_node_is_null(scope) && !ts_node_is_null(name) &&
+            !strcmp(ts_node_type(scope), "name") && !strcmp(ts_node_type(name), "name"))
+            call->php_static_scope =
+                cbm_php_receiver_fqn(ctx, scope, cbm_node_text(ctx->arena, scope, ctx->source));
+    }
+}
+
 CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                      WalkState *state) {
     CBMInvocationDescriptor invocation = {0};
@@ -5258,6 +5274,8 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
         if (primary_callee_name_is_allowed(ctx, &callee)) {
             CBMCall call = {0};
             call.callee_name = callee.name;
+            if (ctx->language == CBM_LANG_PHP)
+                php_call_form(ctx, node, &call);
             call.enclosing_func_qn = state->enclosing_func_qn;
             call.loop_depth = state->loop_depth;     // enclosing loop nesting at this call
             call.branch_depth = state->branch_depth; // enclosing branch nesting at this call
