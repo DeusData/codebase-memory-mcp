@@ -389,6 +389,10 @@ char *cbm_fqn_compute(CBMArena *a, const char *project, const char *rel_path, co
 // Module QN (file without name): project.rel_path_parts
 char *cbm_fqn_module(CBMArena *a, const char *project, const char *rel_path);
 
+// The QN prefix symbols of this file carry: cbm_fqn_compute(project, rel_path, name)
+// without the ".name". Unlike the module QN it drops an index / __init__ stem.
+char *cbm_fqn_symbol_scope(CBMArena *a, const char *project, const char *rel_path);
+
 // Language-aware module QN. For directory-module languages (Java package, Go
 // package) the module is derived from the CONTAINING DIRECTORY (the filename
 // stem is NOT baked in): `Outer.java` at root -> "proj", `myapp/db/conn.go` ->
