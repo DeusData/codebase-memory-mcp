@@ -1700,71 +1700,124 @@ static char *resolve_backslash_prefix(CBMHashTable *map, const char *module_path
     return NULL;
 }
 
-/* Map an alias-resolved file path to its module QN. Explicit JS/TS and
- * JSON extensions name a module even when a dotted-name module also exists.
- * For another indexed extension a QN alone proves nothing: filename dots and
- * path separators both become dots. So the file path decides, in this order:
- * a module at exactly that path (styles.css, also beside styles.css.ts), then
- * a dotted-name module at that path plus a module extension (theme.css.ts
- * imported as ~/theme.css), then the extension drops. A bundler ?query or a
- * #fragment on the basename is not part of the extension; a `?` in a folder
- * name is part of the path. Unknown suffixes such as cat.service stay intact. The shared alias
- * resolver is unchanged, so doc links keep the file identity they had. */
-static char *alias_module_qn(const cbm_pipeline_ctx_t *ctx, const char *module_path,
-                             char *aliased) {
+/* End of the file path, before any basename query or fragment. A leading '#'
+ * is part of the name; only look for a fragment after the first dot. */
+static char *undecorated_path_end(char *path) {
+    const char *base = path_basename(path);
+    const char *dot = strchr(base, '.');
+    const char *query = strchr(base, '?');
+    const char *fragment = dot ? strchr(dot, '#') : NULL;
+    if (fragment && (!query || fragment < query)) {
+        return path + (fragment - path);
+    }
+    return query ? path + (query - path) : path + strlen(path);
+}
+
+static const char *file_module_path(const cbm_gbuf_node_t *node) {
+    return node && node->label && strcmp(node->label, "Module") == 0 ? node->file_path : NULL;
+}
+
+/* An explicit stylesheet names its file Module, which can carry #ext.
+ * The name index is keyed by the file path and excludes typed-only nodes. */
+static const cbm_gbuf_node_t *style_module_at(const cbm_pipeline_ctx_t *ctx, const char *path) {
+    const cbm_gbuf_node_t **hits = NULL;
+    int count = 0;
+    cbm_gbuf_find_by_name(ctx->gbuf, path, &hits, &count);
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *n = hits[i];
+        if (strcmp(n->label, "Module") == 0 && n->file_path && strcmp(n->file_path, path) == 0) {
+            return n;
+        }
+    }
+    return NULL;
+}
+
+static bool alias_module_extension(const char *ext) {
     static const char *const module_exts[] = {".ts",  ".tsx", ".js",  ".jsx", ".mjs",
                                               ".cjs", ".mts", ".cts", ".json"};
-    /* The import spelled a module extension and the alias resolver removed
-     * it: what is left is the whole file stem, dots included
-     * (~/tokens.css.ts names tokens.css.ts, never tokens.css). */
-    size_t mlen = strlen(module_path);
-    size_t alen = strlen(aliased);
+    if (!ext) {
+        return false;
+    }
     for (size_t i = 0; i < sizeof(module_exts) / sizeof(module_exts[0]); i++) {
-        size_t elen = strlen(module_exts[i]);
-        bool spelled = mlen > elen && strcmp(module_path + mlen - elen, module_exts[i]) == 0;
-        bool still_there = alen > elen && strcmp(aliased + alen - elen, module_exts[i]) == 0;
-        if (spelled && !still_there) {
+        if (strcmp(ext, module_exts[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Map an alias-resolved path to a Module QN. For an indexed non-script
+ * extension, prefer the exact file, then a dotted script at path + extension.
+ * Unknown suffixes such as cat.service stay intact. */
+static char *alias_module_qn(const cbm_pipeline_ctx_t *ctx, const char *module_path,
+                             char *aliased) {
+    const char *base = path_basename(aliased);
+    char *end = undecorated_path_end(aliased);
+    bool decorated = *end != '\0';
+    *end = '\0';
+    const char *ext = strrchr(base, '.');
+    /* Keep the whole stem if the alias resolver removed the spelled script
+     * extension: ~/tokens.css.ts names tokens.css.ts, never tokens.css. */
+    if (!decorated) {
+        const char *spelled = strrchr(module_path, '.');
+        if (spelled != module_path && alias_module_extension(spelled) &&
+            (!ext || ext == aliased || strcmp(ext, spelled) != 0)) {
             return cbm_pipeline_fqn_folder(ctx->project_name, aliased);
         }
     }
-    char *slash = strrchr(aliased, '/');
-    char *base = slash ? slash + SKIP_ONE : aliased;
-    char *query = strchr(base, '?');
-    if (query) {
-        *query = '\0';
+    if (alias_module_extension(ext)) {
+        return cbm_pipeline_fqn_module(ctx->project_name, aliased);
     }
-    char *ext = strrchr(base, '.');
-    char *fragment = ext ? strchr(ext, '#') : NULL;
-    if (fragment) {
-        *fragment = '\0';
-    }
-    for (size_t i = 0; ext && i < sizeof(module_exts) / sizeof(module_exts[0]); i++) {
-        if (strcmp(ext, module_exts[i]) == 0) {
-            return cbm_pipeline_fqn_module(ctx->project_name, aliased);
+    bool stylesheet = cbm_stem_is_style(cbm_language_for_filename(base));
+    if (stylesheet) {
+        const cbm_gbuf_node_t *style = style_module_at(ctx, aliased);
+        if (style) {
+            return cbm_strdup(style->qualified_name);
         }
     }
     char *kept = cbm_pipeline_fqn_folder(ctx->project_name, aliased);
-    if (!kept || !ext || ext == base || cbm_language_for_extension(ext) == CBM_LANG_COUNT) {
+    if (!kept || (!stylesheet &&
+                  (!ext || ext == base || cbm_language_for_extension(ext) == CBM_LANG_COUNT))) {
         return kept;
     }
-    char *stripped = cbm_pipeline_fqn_module(ctx->project_name, aliased);
-    const cbm_gbuf_node_t *node =
-        ctx->gbuf && stripped ? cbm_gbuf_find_by_qn(ctx->gbuf, stripped) : NULL;
-    bool exact = node && node->label && strcmp(node->label, "Module") == 0 && node->file_path &&
-                 strcmp(node->file_path, aliased) == 0;
-    node = ctx->gbuf && !exact ? cbm_gbuf_find_by_qn(ctx->gbuf, kept) : NULL;
-    size_t len = strlen(aliased);
-    if (node && node->label && strcmp(node->label, "Module") == 0 && node->file_path &&
-        strncmp(node->file_path, aliased, len) == 0) {
-        for (size_t i = 0; i < sizeof(module_exts) / sizeof(module_exts[0]); i++) {
-            if (strcmp(node->file_path + len, module_exts[i]) == 0) {
-                safe_free(stripped);
-                return kept;
-            }
-        }
+    /* A missing stylesheet may have a dotted script beside it (theme.css.ts),
+     * but stripping .css would let the other script (theme.ts) steal it. */
+    char *stripped = stylesheet ? NULL : cbm_pipeline_fqn_module(ctx->project_name, aliased);
+    const char *exact_path = file_module_path(cbm_gbuf_find_by_qn(ctx->gbuf, stripped));
+    if (exact_path && strcmp(exact_path, aliased) == 0) {
+        safe_free(kept);
+        return stripped;
+    }
+    const char *dotted_path = file_module_path(cbm_gbuf_find_by_qn(ctx->gbuf, kept));
+    size_t len = (size_t)(end - aliased);
+    if (dotted_path && strncmp(dotted_path, aliased, len) == 0 &&
+        alias_module_extension(dotted_path + len)) {
+        safe_free(stripped);
+        return kept;
     }
     safe_free(kept);
     return stripped;
+}
+
+/* The relative resolver removes explicit JS/TS extensions. Only an unchanged
+ * basename can name a style: tokens.css from tokens.css.ts is a script stem. */
+static char *relative_module_qn(const cbm_pipeline_ctx_t *ctx, const char *module_path,
+                                char *resolved) {
+    const char *base = path_basename(resolved);
+    const char *original = path_basename(module_path);
+    char *end = undecorated_path_end(resolved);
+    char saved = *end;
+    *end = '\0';
+    size_t len = (size_t)(end - base);
+    const cbm_gbuf_node_t *style = NULL;
+    if (strncmp(base, original, len) == 0 && original[len] == saved &&
+        cbm_stem_is_style(cbm_language_for_filename(base))) {
+        style = style_module_at(ctx, resolved);
+    }
+    *end = saved;
+    /* Keep dots in the resolved stem, and leave non-style decorations as-is. */
+    return style ? cbm_strdup(style->qualified_name)
+                 : cbm_pipeline_fqn_folder(ctx->project_name, resolved);
 }
 
 char *cbm_pipeline_resolve_module(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
@@ -1776,11 +1829,7 @@ char *cbm_pipeline_resolve_module(const cbm_pipeline_ctx_t *ctx, const char *sou
     /* 1. Try relative import resolution (existing logic) */
     char *resolved = cbm_pipeline_resolve_relative_import(source_rel, module_path);
     if (resolved) {
-        /* The relative resolver has already removed an explicit JS/TS file
-         * extension.  Treat the remaining path as a module path verbatim so a
-         * dotted extensionless basename such as `featureX.engine` is not
-         * stripped a second time by cbm_pipeline_fqn_module. */
-        char *qn = cbm_pipeline_fqn_folder(ctx->project_name, resolved);
+        char *qn = relative_module_qn(ctx, module_path, resolved);
         free(resolved);
         return qn;
     }
@@ -3616,6 +3665,40 @@ static const cbm_gbuf_node_t *rust_use_resolve(const cbm_pipeline_ctx_t *ctx,
     return NULL;
 }
 
+/* Strategy 1: an existing named node at the module QN decides the import.
+ * Go/Java packages can resolve directly to a Folder; only Strategy 4 filters
+ * Folders when retrying with a truncated path (#767). */
+static bool direct_module_path_decides(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                       const char *source_file_qn, const CBMImport *imp,
+                                       CBMLanguage src_lang, bool php_only,
+                                       const cbm_gbuf_node_t **out) {
+    char *target_qn = cbm_pipeline_resolve_module(ctx, source_rel, imp->module_path);
+    /* An import names its target: never a node only typed rules reach. */
+    const cbm_gbuf_node_t *target = cbm_gbuf_find_named_by_qn(ctx->gbuf, target_qn);
+    free(target_qn);
+    if (!target || (php_only && !node_in_php_file(target))) {
+        return false;
+    }
+
+    /* A plain QN can name a stylesheet after its sibling script was removed.
+     * ES tree paths must name that stylesheet explicitly to bind to it. */
+    const char *file = file_module_path(target);
+    if (!php_only && es_module_importer(src_lang) && file &&
+        cbm_stem_is_style(cbm_language_for_filename(path_leaf(file)))) {
+        char path[CBM_PATH_ALIAS_RESULT_MAX];
+        if (es_specifier_kind(ctx, source_rel, imp->module_path, path, sizeof(path)) ==
+            ES_SPECIFIER_TREE_PATH) {
+            size_t len = (size_t)(undecorated_path_end(path) - path);
+            *out = strncmp(path, file, len) == 0 && file[len] == '\0'
+                       ? target
+                       : resolve_es_tree_file(ctx, source_rel, source_file_qn, imp, path);
+            return true;
+        }
+    }
+    *out = prefer_import_member(ctx, imp, target, php_only);
+    return true;
+}
+
 /* Language-generic strategies retain their ordering. PHP name imports with
  * no namespace information (and global uses) restrict candidates before any
  * winner is selected, so a non-PHP collision cannot hide a later PHP hit.
@@ -3638,9 +3721,11 @@ static const cbm_gbuf_node_t *resolve_import_strategies(
     if (cbm_include_path_decides(ctx, source_rel, src_lang, imp, &by_path)) {
         return by_path;
     }
-    const cbm_gbuf_node_t *t =
-        resolve_import_after_path(ctx, source_rel, source_file_qn, imp, namespace_map, src_lang,
-                                  php_only, language, scala_index);
+    const cbm_gbuf_node_t *t = NULL;
+    if (!direct_module_path_decides(ctx, source_rel, source_file_qn, imp, src_lang, php_only, &t)) {
+        t = resolve_import_after_path(ctx, source_rel, source_file_qn, imp, namespace_map, src_lang,
+                                      php_only, language, scala_index);
+    }
     return cbm_include_path_accepts(ctx, source_rel, src_lang, imp, t) ? t : NULL;
 }
 
@@ -3648,22 +3733,6 @@ static const cbm_gbuf_node_t *resolve_import_after_path(
     const cbm_pipeline_ctx_t *ctx, const char *source_rel, const char *source_file_qn,
     const CBMImport *imp, CBMHashTable *namespace_map, CBMLanguage src_lang, bool php_only,
     CBMLanguage language, const cbm_scala_index_t *scala_index) {
-    /* Strategy 1: module-path resolution → existing node (Python/TS/Go).
-     * No label filter here: directory-module languages (Go/Java packages)
-     * legitimately resolve straight to a Folder node -- that's the intended,
-     * correct import target, not a collision. The Folder-collision problem
-     * (#767) only shows up downstream, in Strategy 4's retry-with-truncated-
-     * path loop, which re-enters resolve_module with a DIFFERENT, shortened
-     * string that the original import never named. */
-    char *target_qn = cbm_pipeline_resolve_module(ctx, source_rel, imp->module_path);
-    /* An import names its target: never a node only typed rules reach. */
-    const cbm_gbuf_node_t *target =
-        target_qn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, target_qn) : NULL;
-    free(target_qn);
-    if (target && (!php_only || node_in_php_file(target))) {
-        return prefer_import_member(ctx, imp, target, php_only);
-    }
-
     /* Rust: a `use` path names an item of one crate, never a same-named
      * definition of another crate (see rust_use_scope). */
     if (src_lang == CBM_LANG_RUST && !php_only) {
