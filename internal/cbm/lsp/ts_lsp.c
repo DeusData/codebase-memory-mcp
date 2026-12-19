@@ -3497,53 +3497,29 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
     if (ts_scope_has_binding(ctx->current_scope, tag_name))
         return;
 
-    // Resolve as a free-function/component call.
-    if (ctx->module_qn) {
-        const CBMRegisteredFunc *f =
-            cbm_registry_lookup_symbol(ctx->registry, ctx->module_qn, tag_name);
-        if (f) {
-            ts_emit_resolved_call_at(ctx, f->qualified_name, "lsp_ts_jsx", 0.95f, tag);
-            return;
-        }
+    /* A sibling's nested arrow can be registered under this module's QN.
+     * A visible import owns the tag even before its target is available. */
+    bool imported = false;
+    const char *module = ts_import_module_for_local(ctx, tag_name, &imported);
+    if (imported && module && module[0] == '.') {
+        /* Only the cross-file pass has the resolved relative module QN. */
+        ts_emit_unresolved_call_at(ctx, tag_name, "jsx_import_unresolved_path", tag);
+        return;
     }
-    // Try imports.
-    for (int i = ts_import_first(ctx, tag_name); i >= 0; i = ts_import_next(ctx, tag_name, i)) {
-        const char *lname = ctx->import_local_names ? ctx->import_local_names[i] : NULL;
-        const char *mqn = ctx->import_module_qns ? ctx->import_module_qns[i] : NULL;
-        if (lname && mqn && strcmp(lname, tag_name) == 0) {
-            /* A relative module path ("./widget") is unresolved at the per-file
-             * stage — it is the raw specifier, not a module QN, so "./widget.Widget"
-             * matches no node and (winning the join on equal confidence) would drop
-             * the edge. The cross-file pass re-runs with the path resolved to the
-             * real module QN and emits the correct resolution, so skip the per-file
-             * emission for relative specifiers and let that one stand. */
-            if (mqn[0] == '.') {
-                ts_emit_unresolved_call_at(ctx, tag_name, "jsx_import_unresolved_path", tag);
-                return;
-            }
-            /* The import establishes lexical ownership, but a raw package or
-             * tsconfig-alias specifier is not a semantic target.  Require the
-             * current (per-file or cross-file overlay) registry to materialize
-             * the exact component before emitting CALLS.  An unresolved
-             * per-file row deliberately keeps the file eligible for the
-             * cross-file pass, where resolved import QNs and project defs are
-             * available. */
-            const char *member = ts_import_export_name(ctx, tag_name);
-            const CBMRegisteredFunc *f = cbm_registry_lookup_symbol(ctx->registry, mqn, member);
-            if (f && member != tag_name) {
-                ts_emit_resolved_call_reason_at(ctx, f->qualified_name, "lsp_import_alias", 0.95f,
-                                                tag_name, tag);
-                return;
-            }
-            if (f) {
-                ts_emit_resolved_call_at(ctx, f->qualified_name, "lsp_ts_jsx_import", 0.95f, tag);
-                return;
-            }
-            ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
-            return;
-        }
+    if (!imported)
+        module = ctx->module_qn;
+    const char *member = imported ? ts_import_export_name(ctx, tag_name) : tag_name;
+    const CBMRegisteredFunc *f =
+        module ? cbm_registry_lookup_symbol(ctx->registry, module, member) : NULL;
+    if (!f) {
+        ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
+    } else if (member != tag_name) {
+        ts_emit_resolved_call_reason_at(ctx, f->qualified_name, "lsp_import_alias", 0.95f, tag_name,
+                                        tag);
+    } else {
+        ts_emit_resolved_call_at(ctx, f->qualified_name,
+                                 imported ? "lsp_ts_jsx_import" : "lsp_ts_jsx", 0.95f, tag);
     }
-    ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
 }
 
 /* The prefix of this file's own function QNs (callers); lookups use ctx->module_qn. */

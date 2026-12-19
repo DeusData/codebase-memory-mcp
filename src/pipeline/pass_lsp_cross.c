@@ -3590,6 +3590,35 @@ static bool pxc_cs_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── TypeScript, JavaScript, TSX ── */
 
+/* A missing IMPORTS edge does not unbind the local JSX name. The cross
+ * map only knows resolved modules, but the file already owns every import. */
+static void pxc_ts_check_jsx_locals(const CBMImportArray *imports, CBMResolvedCallArray *out) {
+    if (!imports->count)
+        return;
+    int kept = 0;
+    for (int i = 0; i < out->count; ++i) {
+        const CBMResolvedCall *row = &out->items[i];
+        if (row->strategy && strcmp(row->strategy, "lsp_ts_jsx") == 0 && row->callee_qn) {
+            const char *name = pxc_import_leaf(row->callee_qn);
+            bool imported = false;
+            for (int j = 0; name && j < imports->count; ++j) {
+                const CBMImport *imp = &imports->items[j];
+                if (!imp->local_name_synthesized && imp->local_name &&
+                    strcmp(imp->local_name, name) == 0) {
+                    imported = true;
+                    break;
+                }
+            }
+            if (imported)
+                continue;
+        }
+        if (kept != i)
+            out->items[kept] = *row;
+        ++kept;
+    }
+    out->count = kept;
+}
+
 /* The prefix the file's function QNs (callers) carry. The module QN keeps an index stem
  * that symbol QNs drop, so the path decides it; the cbm_pxc_run_one route has none.
  * Lookups keep f->module_qn. */
@@ -3626,6 +3655,8 @@ static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
         jsx, dts, w->reg, ts_defs, ts_def_count, f->imp_keys, f->imp_vals, f->imp_count,
         f->result->cached_tree, w->out);
     cbm_free(CBM_MEM_CLASS_EXTRACT, ts_filtered);
+    if (jsx)
+        pxc_ts_check_jsx_locals(&f->result->imports, w->out);
     return true;
 }
 
@@ -3638,6 +3669,8 @@ static bool pxc_ts_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
                                 pxc_ts_symbol_scope(f, w->scratch), js, jsx, dts, w->defs,
                                 w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
                                 f->result->cached_tree, w->out);
+    if (jsx)
+        pxc_ts_check_jsx_locals(&f->result->imports, w->out);
     return true;
 }
 
