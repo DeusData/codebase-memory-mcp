@@ -44,6 +44,13 @@ typedef struct {
     int import_alias_count;
     size_t import_alias_capacity;
 
+    // Namespace imports (`import * as M from "./m"`): the local bindings that
+    // name the module itself rather than one of its exports. The import table
+    // above records both kinds alike. Length namespace_import_count.
+    const char **namespace_import_locals;
+    int namespace_import_count;
+    size_t namespace_import_capacity;
+
     // File / surrounding context.
     // QN of this file's module; every registry and import lookup uses it.
     const char *module_qn;
