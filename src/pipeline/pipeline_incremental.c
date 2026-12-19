@@ -4419,8 +4419,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
             const char *slash = strrchr(rel, '/');
             const char *basename = slash ? slash + SKIP_ONE : rel;
             char props[CBM_SZ_256];
-            const char *ext = strrchr(basename, '.');
-            snprintf(props, sizeof(props), "{\"extension\":\"%s\"}", ext ? ext : "");
+            cbm_pipeline_file_props(props, sizeof(props), basename, changed_files[i].size);
             cbm_gbuf_upsert_node(gbuf, "File", basename, file_qn, rel, 0, 0, props);
             free(file_qn);
         }
@@ -5185,8 +5184,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
             const char *slash = strrchr(rel, '/');
             const char *basename = slash ? slash + SKIP_ONE : rel;
             char props[CBM_SZ_256];
-            const char *ext = strrchr(basename, '.');
-            snprintf(props, sizeof(props), "{\"extension\":\"%s\"}", ext ? ext : "");
+            cbm_pipeline_file_props(props, sizeof(props), basename, changed_files[i].size);
             cbm_gbuf_upsert_node(existing, "File", basename, file_qn, rel, 0, 0, props);
             free(file_qn);
         }

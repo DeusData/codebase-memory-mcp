@@ -41,10 +41,9 @@ typedef struct {
 
 static const KtsFile KTS_FILES[] = {
     /* 1: `import k21.b.Foo` in package k21.a, which declares its own Foo:
-     * the explicit import wins (go: k21.b.Foo.f). Both Foos declare f, and
-     * the call join keys on the Class.method tail (Foo.f names both), so no
-     * engine answer survives the join here: the engine must never bind the
-     * own package's Foo. 1b (g8) is the same import rule with tails apart. */
+     * the explicit import wins (go: k21.b.Foo.f). Both Foos declare f.
+     * Their package-qualified members differ even though the Foo.f tails
+     * coincide. 1b (g8) uses the same import rule with distinct tails. */
     {"src/main/kotlin/k21/b/Foo.kt",
      "package k21.b\n\nclass Foo {\n    fun f(): String = \"k21.b.Foo.f\"\n}\n"},
     {"src/main/kotlin/k21/a/Foo.kt",
@@ -477,12 +476,11 @@ static int kts_expect_no_engine_to(KtsIndex *ix, const char *caller, const char 
     return 1;
 }
 
-/* 1: no engine edge for go at all: both Foos' f have the tail Foo.f, so the
- * call join keeps no engine answer there, and which Foo the engine chose is
- * not seen here. 1b: the explicit import wins where the join can tell the
- * targets apart, which is where the import rule is tested. */
+/* Maker.make returns the explicitly imported Foo. Require exactly one
+ * engine edge even when a sibling class has the same method tail. */
 static int kts_check_explicit_import(KtsIndex *ix) {
-    int ok = kts_expect_no_engine_to(ix, "go", "f", "");
+    int ok = kts_expect_engine(ix, "go", "f", "k21.b.Foo.Foo.f");
+    ok &= kts_expect_none_to(ix, "go", "f", "k21.a.Foo");
     ok &= kts_expect_engine(ix, "g8", "f", "k21.n.Zed.Zed.f");
     ok &= kts_expect_none_to(ix, "g8", "f", "k21.m.Own");
     return ok;

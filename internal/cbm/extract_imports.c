@@ -1721,6 +1721,263 @@ static bool py_ns_statement(PyNamespaceBuilder *b, TSNode node) {
     return false;
 }
 
+/* Receiver identities are persisted with their definitions. Each name must
+ * have one binding, and each constructor must precede its use. A package
+ * may expose a submodule through a self-import. Keep its star sources so
+ * resolution can check literal __all__ lists against the assembled graph. */
+static void py_receiver_prop(CBMExtractCtx *ctx, CBMDefinition *d, const char *key,
+                             const char *value) {
+    if (!value || d->extra_props)
+        return;
+    const char **props = cbm_arena_calloc(ctx->arena, 3 * sizeof(*props));
+    if (props) {
+        props[0] = key;
+        props[1] = value;
+        d->extra_props = props;
+    }
+}
+
+static const char *py_receiver_type(CBMExtractCtx *ctx, const CBMHashTable *bindings,
+                                    const CBMHashTable *classes, const CBMPyNamespaceFact *use,
+                                    TSNode node) {
+    if (ts_node_is_null(node) || strcmp(ts_node_type(node), "identifier"))
+        return NULL;
+    const char *name = cbm_node_text(ctx->arena, node, ctx->source);
+    const CBMPyNamespaceFact *f = name ? cbm_ht_get(bindings, name) : NULL;
+    if (!f || f == (const void *)bindings || f >= use)
+        return NULL;
+    if (f->kind == CBM_PY_NS_IMPORT_NAME && f->module_name && f->member_name && !f->relative_level)
+        return cbm_arena_sprintf(ctx->arena, "%s.%s.%s", ctx->project, f->module_name,
+                                 f->member_name);
+    return cbm_ht_get(classes, name);
+}
+
+static bool py_plain_methods(CBMExtractCtx *ctx, TSNode cls) {
+    TSNode body = ts_node_child_by_field_name(cls, TS_FIELD("body"));
+    if (ts_node_is_null(body))
+        return false;
+    bool ok = true;
+    CBMHashTable *names = cbm_ht_create(8);
+    if (!names)
+        return false;
+    TSTreeCursor cursor = ts_tree_cursor_new(body);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode stmt = ts_tree_cursor_current_node(&cursor);
+            if (!ts_node_is_named(stmt) || ts_node_is_extra(stmt))
+                continue;
+            const char *kind = ts_node_type(stmt);
+            if (!strcmp(kind, "pass_statement") ||
+                (!strcmp(kind, "expression_statement") && ts_node_named_child_count(stmt) == 1 &&
+                 py_ns_literal_string(ts_node_named_child(stmt, 0))))
+                continue;
+            if (!strcmp(kind, "decorated_definition")) {
+                stmt = ts_node_child_by_field_name(stmt, TS_FIELD("definition"));
+                if (ts_node_is_null(stmt)) {
+                    ok = false;
+                    break;
+                }
+                kind = ts_node_type(stmt);
+            }
+            TSNode id = ts_node_child_by_field_name(stmt, TS_FIELD("name"));
+            char *name = !strcmp(kind, "function_definition") && !ts_node_is_null(id)
+                             ? cbm_node_text(ctx->arena, id, ctx->source)
+                             : NULL;
+            if (!name || !strcmp(name, "__new__") || !strcmp(name, "__getattribute__") ||
+                cbm_ht_set(names, name, name)) {
+                ok = false;
+                break;
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    cbm_ht_free(names);
+    return ok;
+}
+
+static bool py_receiver_args(PyNamespaceBuilder *b, TSNode call) {
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (ts_node_is_null(args) || strcmp(ts_node_type(args), "argument_list"))
+        return false;
+    uint32_t count = ts_node_named_child_count(args);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode arg = ts_node_named_child(args, i);
+        if (!strcmp(ts_node_type(arg), "keyword_argument"))
+            arg = ts_node_child_by_field_name(arg, TS_FIELD("value"));
+        if (!py_ns_safe_expr(b, arg, 0))
+            return false;
+    }
+    return true;
+}
+
+/* Index top-level definitions once. Never rescan a class for each call. */
+static void py_receiver_defs(PyNamespaceBuilder *b, CBMHashTable *bindings) {
+    CBMExtractCtx *ctx = b->ctx;
+    CBMHashTable *defs = cbm_ht_create(8);
+    CBMHashTable *classes = cbm_ht_create(8);
+    if (!defs || !classes)
+        goto done;
+    for (int i = 1; i < ctx->result->defs.count; i++) {
+        CBMDefinition *d = &ctx->result->defs.items[i];
+        if (!d->name || d->parent_class ||
+            (strcmp(d->label, "Class") && strcmp(d->label, "Variable")))
+            continue;
+        if (cbm_ht_set(defs, d->name, d))
+            cbm_ht_set(defs, d->name, defs);
+    }
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode stmt = ts_tree_cursor_current_node(&cursor);
+            bool cls = !strcmp(ts_node_type(stmt), "class_definition");
+            if (!cls) {
+                if (strcmp(ts_node_type(stmt), "expression_statement") ||
+                    !ts_node_named_child_count(stmt))
+                    continue;
+                stmt = ts_node_named_child(stmt, 0);
+                if (strcmp(ts_node_type(stmt), "assignment"))
+                    continue;
+            }
+            TSNode id = cls ? ts_node_child_by_field_name(stmt, TS_FIELD("name"))
+                            : ts_node_child_by_field_name(stmt, TS_FIELD("left"));
+            if (ts_node_is_null(id) || strcmp(ts_node_type(id), "identifier"))
+                continue;
+            const char *name = cbm_node_text(ctx->arena, id, ctx->source);
+            CBMDefinition *d = name ? cbm_ht_get(defs, name) : NULL;
+            const CBMPyNamespaceFact *use = name ? cbm_ht_get(bindings, name) : NULL;
+            if (!d || d == (void *)defs || !use || use == (const void *)bindings)
+                continue;
+            if (cls && !strcmp(d->label, "Class") && py_plain_methods(ctx, stmt)) {
+                TSNode bases = ts_node_child_by_field_name(stmt, TS_FIELD("superclasses"));
+                const char *base = "-";
+                if (!ts_node_is_null(bases) && ts_node_named_child_count(bases)) {
+                    if (ts_node_named_child_count(bases) != 1)
+                        continue;
+                    base = py_receiver_type(ctx, bindings, classes, use,
+                                            ts_node_named_child(bases, 0));
+                }
+                if (base) {
+                    py_receiver_prop(ctx, d, "python_base", base);
+                    cbm_ht_set(classes, d->name, (void *)d->qualified_name);
+                }
+            } else if (!cls && !strcmp(d->label, "Variable")) {
+                TSNode rhs = ts_node_child_by_field_name(stmt, TS_FIELD("right"));
+                if (ts_node_is_null(rhs) || strcmp(ts_node_type(rhs), "call") ||
+                    !py_receiver_args(b, rhs))
+                    continue;
+                TSNode fn = ts_node_child_by_field_name(rhs, TS_FIELD("function"));
+                py_receiver_prop(ctx, d, "python_instance",
+                                 py_receiver_type(ctx, bindings, classes, use, fn));
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+done:
+    cbm_ht_free(defs);
+    cbm_ht_free(classes);
+}
+
+/* Identifiers and dotted paths cannot contain '|'. Cap both serialized
+ * lists and work per lookup, declining larger or dynamic export sets. */
+static bool py_receiver_append(char *buf, size_t cap, size_t *used, const char *name) {
+    if (!name || strchr(name, '|') || strlen(name) + 2 > cap - *used)
+        return false;
+    size_t n = strlen(name);
+    memcpy(buf + *used, name, n);
+    *used += n;
+    buf[(*used)++] = '|';
+    buf[*used] = '\0';
+    return true;
+}
+
+/* One-hop re-exports for small repairs that have no project-wide Python
+ * registry. Only pure, absolute import lists can provide this shortcut. */
+static void py_receiver_aliases(PyNamespaceBuilder *b, CBMHashTable *bindings) {
+    char aliases[CBM_SZ_2K] = "|";
+    size_t n = 1;
+    for (int i = 0; i < b->facts.count; i++) {
+        const CBMPyNamespaceFact *f = &b->facts.items[i];
+        if (f->kind != CBM_PY_NS_IMPORT_NAME || !f->local_name || !f->module_name ||
+            !f->member_name || f->relative_level || cbm_ht_get(bindings, f->local_name) != f)
+            return;
+        const char *entry = cbm_arena_sprintf(b->ctx->arena, "%s=%s.%s.%s", f->local_name,
+                                              b->ctx->project, f->module_name, f->member_name);
+        if (!py_receiver_append(aliases, sizeof(aliases), &n, entry))
+            return;
+    }
+    if (n > 1)
+        py_receiver_prop(b->ctx, &b->ctx->result->defs.items[0], "python_aliases",
+                         cbm_arena_strdup(b->ctx->arena, aliases));
+}
+
+static void py_receiver_facts(PyNamespaceBuilder *b) {
+    CBMExtractCtx *ctx = b->ctx;
+    if (b->facts.status != CBM_PY_NS_COMPLETE || !ctx->result->defs.count || !ctx->project ||
+        !ctx->module_qn || ts_node_is_null(ctx->root) || ts_node_has_error(ctx->root))
+        return;
+    CBMDefinition *module = &ctx->result->defs.items[0];
+    if (!module->label || strcmp(module->label, "Module"))
+        return;
+    CBMHashTable *bindings = cbm_ht_create(8);
+    if (!bindings)
+        return;
+    const char *relative = strchr(ctx->module_qn, '.');
+    size_t scope = cbm_fqn_symbol_scope_len(ctx->module_qn);
+    bool package = relative && scope < strlen(ctx->module_qn);
+    bool simple = true, literal = false, stars = false, duplicate = false;
+    char exports[CBM_SZ_2K] = "|", children[CBM_SZ_2K] = "|";
+    size_t used = 1, n = 1;
+    for (int i = 0; i < b->facts.count; i++) {
+        const CBMPyNamespaceFact *f = &b->facts.items[i];
+        if (f->local_name && cbm_ht_set(bindings, f->local_name, (void *)f)) {
+            cbm_ht_set(bindings, f->local_name, bindings);
+            duplicate = true;
+        }
+        if (f->kind == CBM_PY_NS_ALL_SET) {
+            literal = true;
+            used = 1;
+            exports[1] = '\0';
+            for (int j = 0; j < f->name_count; j++)
+                if (!py_receiver_append(exports, sizeof(exports), &used, f->names[j]))
+                    literal = false;
+        } else if (f->kind >= CBM_PY_NS_ALL_APPEND)
+            literal = false;
+        if (f->kind == CBM_PY_NS_IMPORT_STAR) {
+            stars = true;
+            if (f->relative_level || !f->module_name || n + 1 >= sizeof(children)) {
+                package = false;
+                continue;
+            }
+            children[n++] = '*';
+            if (!py_receiver_append(children, sizeof(children), &n, f->module_name))
+                package = false;
+        } else if (f->kind == CBM_PY_NS_UNKNOWN) {
+            if (f->reason != CBM_PY_NS_REASON_EFFECT) {
+                literal = false;
+                simple = false;
+                package = false;
+            }
+        } else if (package && f->kind == CBM_PY_NS_IMPORT_NAME && f->module_name &&
+                   !f->relative_level && f->local_name && f->member_name &&
+                   !strcmp(f->local_name, f->member_name) &&
+                   (size_t)(relative + 1 - ctx->module_qn) + strlen(f->module_name) == scope &&
+                   !strncmp(relative + 1, f->module_name, strlen(f->module_name))) {
+            if (!py_receiver_append(children, sizeof(children), &n, f->member_name))
+                package = false;
+        }
+    }
+    if (package && !duplicate && (!b->facts.count || n > 1))
+        py_receiver_prop(ctx, module, "python_children",
+                         b->facts.count ? cbm_arena_strdup(ctx->arena, children) : "-");
+    if (literal)
+        py_receiver_prop(ctx, module, "python_exports", cbm_arena_strdup(ctx->arena, exports));
+    if (!module->extra_props)
+        py_receiver_aliases(b, bindings);
+    if (simple && !stars)
+        py_receiver_defs(b, bindings);
+    cbm_ht_free(bindings);
+}
+
 CBMPyNamespaceStatus cbm_extract_python_namespace_facts(CBMExtractCtx *ctx) {
     if (!ctx || !ctx->result)
         return CBM_PY_NS_INCOMPLETE;
@@ -1760,6 +2017,7 @@ CBMPyNamespaceStatus cbm_extract_python_namespace_facts(CBMExtractCtx *ctx) {
                                         .status = CBM_PY_NS_INCOMPLETE,
                                         .failure = b.failure};
     }
+    py_receiver_facts(&b);
     ctx->result->py_namespace = b.facts;
     return b.facts.status;
 }

@@ -132,14 +132,14 @@ typedef struct {
     bool names_no_definition;
     const char *name;
     /* What the binding hides: a plain read of its name, and the name of a
-     * member access. Both for every language but Dart, whose member accesses
-     * are hidden only by the bindings that hid them before its local names
-     * were bound (record_lexical_binding). */
+     * member access. Dart hides member accesses only for its original
+     * binding set. Python attribute writes leave the receiver visible
+     * to dotted calls (record_lexical_binding). */
     bool hides_reads;
     bool hides_members;
 } CBMLexicalBinding;
 
-/* Dart and Haskell bare calls and Lua receivers, for the walk to set the
+/* Dart and Haskell bare calls and Lua and Python receivers, for the walk to set the
  * locally-bound flag once every binding is known: the call's index in the
  * file's calls, the lexical scope and byte position of its name. */
 typedef struct {

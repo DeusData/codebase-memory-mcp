@@ -4928,6 +4928,156 @@ TEST(crossfile_nested_package_base) {
     PASS();
 }
 
+static bool module_instance_edges(const char *db, int workers, bool edited) {
+    const char *sql =
+        "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+        "t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 AND t.file_path='kit/events.py' "
+        "AND t.qualified_name LIKE '%.events.Channel.%' AND t.name=?2 "
+        "AND json_extract(e.properties,'$.strategy')='receiver_scope'";
+    int wrong_usage = tmb_int(
+        db,
+        "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+        "JOIN nodes t ON t.id=e.target_id WHERE e.type='USAGE' AND s.name=?1 AND t.file_path=?2",
+        "configure", "decoy.py");
+    if (wrong_usage) {
+        printf("\n Python instance unrelated usage %d\n", wrong_usage);
+        return false;
+    }
+    int direct = tmb_int(db, sql, "direct", "attach");
+    int module = tmb_int(db, sql, "qualified", "detach");
+    int named = tmb_int(db, sql, "named", "attach");
+    int extra = tmb_int(db, sql, "extra", edited ? "detach" : "attach");
+    int inherited = tmb_int(
+        db,
+        "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t "
+        "ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path='entry.py' "
+        "AND s.name IN (?1,?2,'empty_package') AND t.file_path='transport.py' AND t.name='deliver' "
+        "AND json_extract(e.properties,'$.strategy')='receiver_scope'",
+        "inherited", "external");
+    int bad =
+        tmb_int(db,
+                "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t "
+                "ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path='entry.py' "
+                "AND ((t.name IN (?1,?2) AND (s.name NOT IN ('direct','qualified','named',"
+                "'extra') OR t.file_path!='kit/events.py' OR t.qualified_name NOT LIKE "
+                "'%.events.Channel.%')) OR (s.name='extra' AND t.name!=?2) OR t.name='hidden')",
+                edited ? "attach" : "detach", edited ? "detach" : "attach");
+    int uncertain = tmb_int(db,
+                            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+                            "WHERE e.type='CALLS' AND s.name IN (?1,?2)",
+                            "too_early", "ambiguous");
+    if (direct == 1 && module == 1 && named == 1 && extra == 1 && inherited == 3 && !bad &&
+        !uncertain)
+        return true;
+    printf("\n Python instances workers %d edited %d direct %d module %d named %d extra %d "
+           "inherited %d bad %d uncertain %d\n",
+           workers, edited, direct, module, named, extra, inherited, bad, uncertain);
+    return false;
+}
+
+TEST(crossfile_module_instances) {
+    char dir[256], db[320], kit[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    snprintf(kit, sizeof(kit), "%s/kit", dir);
+    ASSERT_EQ(cbm_mkdir(kit), 0);
+    tmb_write(dir, "transport.py", "class Transport:\n    def deliver(self): pass\n");
+    tmb_write(dir, "bridge.py", "from transport import Transport\n");
+    tmb_write(dir, "decoy.py", "class Unrelated:\n    def label(self): pass\n");
+    tmb_write(dir, "exports.py", "__all__ = ['other']\nother = None\n");
+    tmb_write(dir, "kit/__init__.py", "from kit import events\nfrom exports import *\n");
+    const char *provider = "from bridge import Transport as Base\n"
+                           "class Channel(Base):\n"
+                           "    def __init__(self, active=True): pass\n"
+                           "    def attach(self): pass\n"
+                           "    def detach(self): pass\n"
+                           "    @property\n    def hidden(self): pass\n"
+                           "class Other:\n"
+                           "    def attach(self): pass\n"
+                           "    def detach(self): pass\n"
+                           "first = %s()\nsecond = Channel(active=True)\n"
+                           "item = Channel()\nitem = None\nplain = Base()\n";
+    snprintf(kit, sizeof(kit), "%s/empty", dir);
+    ASSERT_EQ(cbm_mkdir(kit), 0);
+    tmb_write(dir, "empty/__init__.py", "");
+    tmb_write(dir, "empty/events.py", "from transport import Transport\nbus = Transport()\n");
+    tmb_write(dir, "wild.py",
+              "from kit.events import first as events\n"
+              "from conflict import *\ndef ambiguous(): events.attach()\n");
+    tmb_write(dir, "late.py", "instance = Transport()\nfrom transport import Transport\n");
+    tmb_write(dir, "swapped.py",
+              "class Changed:\n    def __new__(cls): return None\n    def attach(self): pass\n"
+              "item = Changed()\n");
+    tmb_write(dir, "conflict.py", "__all__ = ['events']\nevents = None\n");
+    snprintf(kit, sizeof(kit), "%s/other", dir);
+    ASSERT_EQ(cbm_mkdir(kit), 0);
+    tmb_write(dir, "other/__init__.py", "from other import events\nfrom conflict import *\n");
+    tmb_write(dir, "other/events.py",
+              "class Decoy:\n    def attach(self): pass\nfirst = Decoy()\n");
+    tmb_write(dir, "unknown.py",
+              "class Channel:\n    def attach(self): pass\n    def detach(self): pass\n"
+              "def factory(): return Channel()\nvalue = factory()\n");
+    const char *entry =
+        "from kit.events import first as imported\n"
+        "import kit.events as ev\nfrom kit import events as hub\nfrom unknown import value\n"
+        "from other import events as bad\nfrom swapped import item\n"
+        "from late import instance\nfrom empty import events as empty_events\n"
+        "def empty_package(): empty_events.bus.deliver()\n"
+        "def too_early(): instance.deliver()\n"
+        "def overwritten(): bad.first.attach()\n"
+        "def custom(): item.attach()\n"
+        "def decorated(): imported.hidden()\n"
+        "class Config:\n    def configure(self):\n        self.label = 'x'\n"
+        "        return self.label.title()\n"
+        "def external(): ev.plain.deliver()\n"
+        "def inherited(): imported.deliver()\n"
+        "def direct(): imported.attach()\n"
+        "def qualified():\n    ev.second.active = True\n    ev.second.detach()\n"
+        "def named(): hub.first.attach()\n"
+        "def shadow(ev): ev.second.attach()\n"
+        "def later():\n    ev.second.attach()\n    ev = None\n"
+        "def changed():\n    imported = None\n    imported.attach()\n"
+        "def dynamic(): value.attach()\n"
+        "def rebound(): ev.item.detach()\n";
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        const char *workers = parallel ? "4" : "1";
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        char edited[2048];
+        snprintf(edited, sizeof(edited), provider, "Channel");
+        tmb_write(dir, "kit/events.py", edited);
+        snprintf(edited, sizeof(edited), "%sdef extra(): ev.first.attach()\n", entry);
+        tmb_write(dir, "entry.py", edited);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, workers);
+        int n = cbm_pipeline_worker_count_test_last();
+        if (rc || (parallel && n <= 1) || !module_instance_edges(db, n, false))
+            ok = false;
+        snprintf(edited, sizeof(edited), "%sdef extra(): ev.first.detach()\n", entry);
+        tmb_write(dir, "entry.py", edited);
+        if (tmb_index(dir, db, workers) ||
+            cbm_pipeline_incremental_test_last_route() != CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR ||
+            !module_instance_edges(db, n, true))
+            ok = false;
+        /* Only the right-hand side changes. A stale constructor would
+         * leave both direct and inherited edges on the old class. */
+        snprintf(edited, sizeof(edited), provider, "Other");
+        tmb_write(dir, "kit/events.py", edited);
+        const char *changed =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t "
+            "ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path='entry.py' "
+            "AND s.name IN ('direct','named','extra','inherited') "
+            "AND t.qualified_name LIKE ?1 AND t.name LIKE ?2";
+        if (tmb_index(dir, db, workers) || tmb_int(db, changed, "%.events.Other.%", "%") != 3 ||
+            tmb_int(db, changed, "%.events.Channel.%", "%") != 0 ||
+            tmb_int(db, changed, "%", "deliver") != 0)
+            ok = false;
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_constructed_field) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -6664,6 +6814,7 @@ SUITE(registry) {
     RUN_TEST(crossfile_lua_module);
     RUN_TEST(crossfile_lua_factory);
     RUN_TEST(crossfile_hint);
+    RUN_TEST(crossfile_module_instances);
     RUN_TEST(crossfile_constructed_field);
     RUN_TEST(crossfile_nested_package_base);
     RUN_TEST(crossfile_matrix);

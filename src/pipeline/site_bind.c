@@ -2776,6 +2776,16 @@ cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall
     if (sf->active && sf->symbol) {
         return sb_scala_call(sf, call, source);
     }
+    if (sf->lang == CBM_LANG_PYTHON) {
+        const cbm_gbuf_node_t *target = NULL;
+        if (cbm_registry_python_instance(sf->graph, call, &target)) {
+            if (!target)
+                return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
+            cbm_site_answer_t answer = sb_proven(sf, target);
+            answer.res.strategy = "receiver_scope";
+            return answer;
+        }
+    }
     if (sb_has_module_binding(sf, call->callee_name)) {
         if ((sf->lang == CBM_LANG_HASKELL || sf->lang == CBM_LANG_LUA) &&
             call->callee_is_locally_bound)

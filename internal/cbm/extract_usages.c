@@ -2767,6 +2767,13 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
             hides_members = false;
         }
     } else if (ctx->language == CBM_LANG_PYTHON) {
+        /* Keep the write suppression for ordinary usage matching. In a
+         * dotted call, assigning to an attribute or subscript does not
+         * rebind its receiver. Real locals still shadow the import. */
+        TSNode parent = ts_node_parent(node);
+        if (!ts_node_is_null(parent) && (!strcmp(ts_node_type(parent), "attribute") ||
+                                         !strcmp(ts_node_type(parent), "subscript")))
+            hides_members = false;
         uint32_t namespace_id = python_nearest_namespace(state, current_id);
         const CBMLexicalScope *namespace_scope = usage_lexical_scope(state, namespace_id);
         uint32_t function_id =
@@ -3028,6 +3035,8 @@ static void finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
     if (state->lexical_binding_tracking_failed) {
         for (int i = 0; i < ctx->result->calls.count; i++) {
             ctx->result->calls.items[i].enclosing_class = CBM_CALL_CLASS_UNKNOWN;
+            if (ctx->language == CBM_LANG_PYTHON)
+                ctx->result->calls.items[i].python_receiver_local = true;
             if (ctx->language == CBM_LANG_HASKELL || ctx->language == CBM_LANG_LUA)
                 ctx->result->calls.items[i].callee_is_locally_bound = true;
         }
@@ -3039,14 +3048,21 @@ static void finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
         }
         CBMCall *call = &ctx->result->calls.items[site->call_index];
         if (state->lexical_binding_tracking_failed) {
+            if (ctx->language == CBM_LANG_PYTHON)
+                continue;
             call->callee_is_locally_bound = true;
             continue;
         }
         const char *name = lexical_binding_key(ctx, state, site->name);
         const CBMLexicalScope *scope =
-            name ? lexical_binding_scope_at(state, site->scope_id, name, site->position, false)
+            name ? lexical_binding_scope_at(state, site->scope_id, name, site->position,
+                                            ctx->language == CBM_LANG_PYTHON)
                  : NULL;
-        call->callee_is_locally_bound = scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
+        bool local = scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
+        if (ctx->language == CBM_LANG_PYTHON)
+            call->python_receiver_local = local;
+        else
+            call->callee_is_locally_bound = local;
     }
 }
 

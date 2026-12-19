@@ -528,6 +528,8 @@ void cbm_registry_reach_cache_end(void) {
  * caller's import_map — they outlive the cache scope. */
 static CBM_TLS CBMHashTable *_import_map_cache = NULL;
 static CBM_TLS CBMHashTable *_python_modules;
+static CBM_TLS CBMHashTable *python_bindings;
+static CBM_TLS const CBMPyNamespaceFact *python_last_star;
 static CBM_TLS CBMHashTable *named_imports;
 static CBM_TLS const CBMTypeRegistry *_python_exports;
 static CBM_TLS CBMArena _python_roots;
@@ -636,6 +638,203 @@ static const cbm_gbuf_node_t *receiver_member(const cbm_gbuf_t *graph, const cha
     char qn[CBM_SZ_1K];
     int n = snprintf(qn, sizeof(qn), "%s.%s", owner, member);
     return n > 0 && (size_t)n < sizeof(qn) ? cbm_gbuf_find_named_by_qn(graph, qn) : NULL;
+}
+
+static bool python_prop(const cbm_gbuf_node_t *node, const char *key, char *out, size_t cap) {
+    if (!node || !node->properties_json || !strstr(node->properties_json, key))
+        return false;
+    yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+    const char *value = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), key));
+    bool ok = value && *value && strlen(value) < cap;
+    if (ok)
+        memcpy(out, value, strlen(value) + 1);
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+static bool python_submodule(const cbm_gbuf_t *graph, const char *root, const char *member) {
+    const cbm_gbuf_node_t *init = receiver_member(graph, root, "__init__");
+    char names[CBM_SZ_2K], token[CBM_SZ_1K];
+    if (!init) {
+        const cbm_gbuf_node_t *file = receiver_member(graph, root, "__init__.py.__file__");
+        return file && !strcmp(file->label, "File") && file->properties_json &&
+               strstr(file->properties_json, "\"python_empty\":true");
+    }
+    if (strcmp(init->label, "Module") ||
+        !python_prop(init, "python_children", names, sizeof(names)))
+        return false;
+    if (!strcmp(names, "-"))
+        return true;
+    int k = snprintf(token, sizeof(token), "|%s|", member);
+    const char *dot = strchr(root, '.');
+    if (!dot || k <= 0 || (size_t)k >= sizeof(token) || !strstr(names, token))
+        return false;
+    /* A later wildcard can replace a self-import even with a non-callable.
+     * Only literal export lists excluding this name rule that out. */
+    for (char *p = names; (p = strstr(p, "|*"));) {
+        char *end = strchr(p + 2, '|');
+        if (!end)
+            return false;
+        *end = '\0';
+        char path[CBM_SZ_1K], exports[CBM_SZ_2K];
+        k = snprintf(path, sizeof(path), "%.*s.%s", (int)(dot - root), root, p + 2);
+        if (k <= 0 || (size_t)k >= sizeof(path))
+            return false;
+        const cbm_gbuf_node_t *src = cbm_gbuf_find_named_by_qn(graph, path);
+        if (!src || !strcmp(src->label, "Folder"))
+            src = receiver_member(graph, path, "__init__");
+        if (!src || strcmp(src->label, "Module") ||
+            !python_prop(src, "python_exports", exports, sizeof(exports)) || strstr(exports, token))
+            return false;
+        *end = '|';
+        p = end;
+    }
+    return true;
+}
+
+static const cbm_gbuf_node_t *python_class(const cbm_gbuf_t *graph, char *qn) {
+    char *dot = strrchr(qn, '.');
+    if (!dot)
+        return NULL;
+    *dot = '\0';
+    const char *alias = cbm_registry_lookup_export(_python_exports, qn, dot + 1);
+    char aliases[CBM_SZ_2K], key[CBM_SZ_1K];
+    if (!alias) {
+        const cbm_gbuf_node_t *module = cbm_gbuf_find_named_by_qn(graph, qn);
+        if (!module || !strcmp(module->label, "Folder"))
+            module = receiver_member(graph, qn, "__init__");
+        int k = snprintf(key, sizeof(key), "|%s=", dot + 1);
+        if (k > 0 && (size_t)k < sizeof(key) &&
+            python_prop(module, "python_aliases", aliases, sizeof(aliases))) {
+            char *entry = strstr(aliases, key);
+            char *end = entry ? strchr(entry + k, '|') : NULL;
+            if (end) {
+                *end = '\0';
+                alias = entry + k;
+            }
+        }
+    }
+    *dot = '.';
+    const cbm_gbuf_node_t *owner = cbm_gbuf_find_named_by_qn(graph, alias ? alias : qn);
+    return owner && !strcmp(owner->label, "Class") && owner->file_path &&
+                   cbm_language_for_filename(owner->file_path) == CBM_LANG_PYTHON
+               ? owner
+               : NULL;
+}
+
+static const cbm_gbuf_node_t *python_instance_method(const cbm_gbuf_t *graph,
+                                                     const cbm_gbuf_node_t *value,
+                                                     const char *method, bool *proxy) {
+    char qn[CBM_SZ_1K];
+    if (!python_prop(value, "python_instance", qn, sizeof(qn)))
+        return NULL;
+    const cbm_gbuf_node_t *owner = python_class(graph, qn);
+    if (!python_prop(owner, "python_base", qn, sizeof(qn)))
+        return NULL;
+    const cbm_gbuf_node_t *base = NULL;
+    if (strcmp(qn, "-")) {
+        base = python_class(graph, qn);
+        /* An inherited __getattribute__ can delegate to an instance
+         * supplied at runtime. This rule can neither resolve nor veto
+         * that dispatch. Leave it to the existing resolver. */
+        if (base && receiver_member(graph, base->qualified_name, "__getattribute__")) {
+            *proxy = true;
+            return NULL;
+        }
+        if (!python_prop(base, "python_base", qn, sizeof(qn)) || strcmp(qn, "-"))
+            return NULL;
+    }
+    const cbm_gbuf_node_t *target = receiver_member(graph, owner->qualified_name, method);
+    if (!target && base) {
+        owner = base;
+        target = receiver_member(graph, owner->qualified_name, method);
+    }
+    return target && !strcmp(target->label, "Method") && target->file_path &&
+                   (!target->properties_json ||
+                    !strstr(target->properties_json, "\"decorators\"")) &&
+                   !strcmp(target->file_path, owner->file_path)
+               ? target
+               : NULL;
+}
+
+/* A value imported from a module is not a class with the same leaf.
+ * Resolve only an explicit module path and a directly constructed value
+ * in that module. A missing method must not restart descendant search. */
+bool cbm_registry_python_instance(const cbm_gbuf_t *graph, const CBMCall *call,
+                                  const cbm_gbuf_node_t **out) {
+    *out = NULL;
+    const char *name = call->callee_name;
+    if (!python_bindings || !name || strpbrk(name, "()[]"))
+        return false;
+    const char *dot = strchr(name, '.');
+    char local[CBM_SZ_1K];
+    if (!dot || dot == name || strlen(name) >= sizeof(local))
+        return false;
+    memcpy(local, name, (size_t)(dot - name));
+    local[dot - name] = '\0';
+    const CBMPyNamespaceFact *fact = cbm_ht_get(python_bindings, local);
+    if (!fact || fact == (void *)python_bindings || !fact->module_name || fact->relative_level ||
+        (fact->kind != CBM_PY_NS_IMPORT_MODULE && fact->kind != CBM_PY_NS_IMPORT_NAME))
+        return false;
+    cbm_import_binding_t imp = cbm_import_lookup(_import_map_cache, local);
+    if (!imp.target)
+        return false;
+    const char *method = strrchr(name, '.');
+    const char *member = fact->member_name;
+    const char *module = fact->module_name;
+    const char *root = imp.target;
+    /* The parallel map may include the member. Compare the entire
+     * project-relative path before accepting either representation. */
+    const char *relative = strchr(root, '.');
+    if (!relative)
+        return false;
+    relative++;
+    char parent[CBM_SZ_1K];
+    if (strcmp(relative, module)) {
+        size_t len = strlen(module);
+        if (!member || strncmp(relative, module, len) || relative[len] != '.' ||
+            strcmp(relative + len + 1, member))
+            return false;
+        size_t n = (size_t)(relative - root) + len;
+        if (n >= sizeof(parent))
+            return false;
+        memcpy(parent, root, n);
+        parent[n] = '\0';
+        root = parent;
+    }
+    const char *package = root;
+    char path[CBM_SZ_1K];
+    char variable[CBM_SZ_1K];
+    if (method != dot) {
+        if (strchr(dot + 1, '.') != method)
+            return false;
+        if (member) {
+            int k = snprintf(path, sizeof(path), "%s.%s", root, member);
+            if (k <= 0 || (size_t)k >= sizeof(path))
+                return false;
+            root = path;
+        }
+        memcpy(variable, dot + 1, (size_t)(method - dot - 1));
+        variable[method - dot - 1] = '\0';
+        member = variable;
+    }
+    if (!member || !*member)
+        return false;
+    const cbm_gbuf_node_t *provider = cbm_gbuf_find_named_by_qn(graph, root);
+    const cbm_gbuf_node_t *value = receiver_member(graph, root, member);
+    if (!provider || strcmp(provider->label, "Module") || !value ||
+        strcmp(value->label, "Variable") || !provider->file_path || !value->file_path ||
+        strcmp(provider->file_path, value->file_path) ||
+        cbm_language_for_filename(value->file_path) != CBM_LANG_PYTHON)
+        return false;
+    if (python_last_star && fact < python_last_star)
+        return true;
+    if (method != dot && fact->member_name && !python_submodule(graph, package, fact->member_name))
+        return true;
+    bool proxy = false;
+    if (!call->python_receiver_local)
+        *out = python_instance_method(graph, value, method + 1, &proxy);
+    return !proxy;
 }
 
 /* A copied PHP member belongs to the using class for type inference, but
@@ -859,12 +1058,20 @@ void cbm_registry_file_imports_begin(const cbm_registry_t *registry, const void 
     if (lang != CBM_LANG_PYTHON || result->py_namespace.status != CBM_PY_NS_COMPLETE)
         return;
 
+    python_bindings = cbm_ht_create((uint32_t)count);
     _python_modules = cbm_ht_create((uint32_t)count);
     _python_exports = exports;
     /* An unaliased dotted import binds the top-level module. Preserve
      * the dependency path for reachability and engine-specific lookups. */
     for (int i = 0; i < result->py_namespace.count; i++) {
         const CBMPyNamespaceFact *fact = &result->py_namespace.items[i];
+        if (fact->kind == CBM_PY_NS_IMPORT_STAR)
+            python_last_star = fact;
+        if (python_bindings && fact->local_name) {
+            void *row = cbm_ht_has(python_bindings, fact->local_name) ? (void *)python_bindings
+                                                                      : (void *)fact;
+            cbm_ht_set(python_bindings, fact->local_name, row);
+        }
         if (fact->kind != CBM_PY_NS_IMPORT_MODULE || !fact->local_name)
             continue;
         if (_python_modules)
@@ -938,6 +1145,9 @@ void cbm_registry_import_map_cache_end(void) {
     php_decls = NULL;
     cbm_ht_free(named_imports);
     named_imports = NULL;
+    cbm_ht_free(python_bindings);
+    python_bindings = NULL;
+    python_last_star = NULL;
     cbm_ht_free(_python_modules);
     _python_modules = NULL;
     _python_exports = NULL;

@@ -556,6 +556,17 @@ bool cbm_pipeline_frozen_has_file_list(const cbm_pipeline_t *p) {
     return cbm_pipeline_is_frozen(p) && p->frozen->has_list;
 }
 
+/* Empty package initializers have no Module node. Record positive evidence
+ * of an empty file, so a skipped or unreadable module cannot impersonate it. */
+void cbm_pipeline_file_props(char *out, size_t cap, const char *basename, int64_t size) {
+    char escaped[CBM_SZ_128];
+    const char *ext = strrchr(basename, '.');
+    cbm_json_escape(escaped, (int)sizeof(escaped), ext ? ext : "");
+    const char *empty =
+        size == 0 && !strcmp(basename, "__init__.py") ? ",\"python_empty\":true" : "";
+    snprintf(out, cap, "{\"extension\":\"%s\"%s}", escaped, empty);
+}
+
 int cbm_pipeline_frozen_listed_files(cbm_pipeline_t *p, cbm_file_info_t **out, int *count) {
     *out = NULL;
     *count = 0;
@@ -2144,13 +2155,8 @@ static int pass_structure(cbm_pipeline_t *p, const cbm_stem_marks_t *marks,
         const char *slash = strrchr(rel, '/');
         const char *basename = slash ? slash + SKIP_ONE : rel;
 
-        /* The extension is repository text: a POSIX file name may hold `"` or
-         * `\` after its last dot, so escape it before it goes into JSON. */
-        char ext_esc[CBM_SZ_128];
-        const char *ext = strrchr(basename, '.');
-        cbm_json_escape(ext_esc, (int)sizeof(ext_esc), ext ? ext : "");
         char props[CBM_SZ_256];
-        snprintf(props, sizeof(props), "{\"extension\":\"%s\"}", ext_esc);
+        cbm_pipeline_file_props(props, sizeof(props), basename, files[i].size);
 
         const char *qualified_name = file_qn;
         const char *file_path = rel;

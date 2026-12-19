@@ -547,6 +547,7 @@ typedef struct {
                                      // (self.compiler.apply_converters()). An object the
                                      // class owns, not a parameter: read by the weak-member
                                      // guard's unique-name exemption. Default false.
+    bool python_receiver_local;      // Root of a dotted call is bound in a non-module scope.
     bool php_function_call;          // PHP function_call_expression, excluding variable calls.
     bool has_trailing_closure;
     bool args_truncated;

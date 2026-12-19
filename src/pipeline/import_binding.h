@@ -32,6 +32,10 @@ bool cbm_import_alias_rejected(CBMLanguage lang, const char *strategy,
 const char *cbm_import_target(const cbm_gbuf_t *gbuf, const char *project,
                               const cbm_gbuf_node_t *target, const char *local, const char *member);
 
+/* True claims the call. A NULL target then vetoes weaker name matching. */
+bool cbm_registry_python_instance(const cbm_gbuf_t *graph, const CBMCall *call,
+                                  const cbm_gbuf_node_t **out);
+
 /* A named static call cannot select a sibling class's method. */
 bool cbm_registry_php_owner_conflict(const cbm_gbuf_t *graph, const char *scope,
                                      const cbm_gbuf_node_t *method);

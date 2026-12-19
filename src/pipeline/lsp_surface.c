@@ -178,6 +178,22 @@ static bool surface_add_python_namespace(yyjson_mut_doc *doc, yyjson_mut_val *ro
             return false;
         }
     }
+    /* Importers depend on the constructed type even when a provider edit
+     * leaves its binding names and method signatures unchanged. */
+    yyjson_mut_val *receivers = NULL;
+    for (int i = 0; i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        if (!d->extra_props || !d->extra_props[0] || strncmp(d->extra_props[0], "python_", 7))
+            continue;
+        if (!receivers)
+            receivers = yyjson_mut_obj_add_arr(doc, root, "py_receivers");
+        if (!receivers || !d->qualified_name ||
+            !yyjson_mut_arr_add_str(doc, receivers, d->qualified_name))
+            return false;
+        for (int k = 0; d->extra_props[k]; k++)
+            if (!yyjson_mut_arr_add_str(doc, receivers, d->extra_props[k]))
+                return false;
+    }
     return yyjson_mut_obj_add_val(doc, py, "events", events) &&
            yyjson_mut_obj_add_val(doc, root, "py", py);
 }

@@ -127,6 +127,8 @@ cbm_pipeline_frozen_status_t cbm_pipeline_frozen_create(const cbm_pipeline_froze
  */
 cbm_pipeline_frozen_status_t cbm_pipeline_frozen_build(cbm_pipeline_frozen_t *owner);
 
+void cbm_pipeline_file_props(char *out, size_t cap, const char *basename, int64_t size);
+
 /* Inside a frozen build: whether the owner was given a file list, and that
  * list as discovery records (absolute path under the source root, the listed
  * language, the size on disk), sorted by relative path, files without a
@@ -2061,8 +2063,10 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      and call edges for unchanged files. Includes scoped receiver
  *      binding, Zig container ownership and exact file imports, and
  *      deployment reference and chart publisher identity changes.
+ *  31: Unchanged Python providers must carry constructor, base class,
+ *      package and export evidence for caller-only repairs.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 30 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 31 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
