@@ -526,7 +526,7 @@ int cbm_pipeline_githistory_apply(cbm_pipeline_ctx_t *ctx, const cbm_githistory_
         char *merged = githistory_merge_file_props(node->properties_json, ext ? ext : "",
                                                    ft->last_modified, ft->change_count);
         if (merged) {
-            (void)cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)node, merged);
+            (void)cbm_gbuf_node_set_properties_json(ctx->gbuf, (cbm_gbuf_node_t *)node, merged);
             cbm_free(CBM_MEM_CLASS_OTHER, merged);
             continue;
         }

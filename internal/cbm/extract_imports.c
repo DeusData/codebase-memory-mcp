@@ -1782,6 +1782,26 @@ static const char *commonjs_require_bound_name(CBMExtractCtx *ctx, TSNode parent
     return cbm_node_text(ctx->arena, name, ctx->source);
 }
 
+/* #3406: `const { a, b: c } = require('./m')` binds `a` and `c`; `c` keeps the
+ * exported member `b`, as `import { b as c }` does. */
+static void push_commonjs_pattern_imports(CBMExtractCtx *ctx, TSNode pattern, const char *path) {
+    uint32_t n = ts_node_named_child_count(pattern);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode member;
+        TSNode local;
+        if (!cbm_cjs_flat_pattern_entry(ts_node_named_child(pattern, i), &member, &local)) {
+            continue;
+        }
+        CBMImport imp = {
+            .local_name = cbm_node_text(ctx->arena, local, ctx->source),
+            .module_path = path,
+            .member = cbm_node_text(ctx->arena, member, ctx->source),
+            .kind = CBM_IMPORT_KIND_REQUIRE_MEMBER,
+        };
+        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+    }
+}
+
 /* Handle CommonJS `require("path")` call_expression nodes.  The local name
  * is derived from the enclosing variable_declarator / assignment when
  * possible (so `const foo = require('./foo')` emits local_name="foo"),
@@ -1853,6 +1873,10 @@ static bool process_commonjs_require(CBMExtractCtx *ctx, TSNode call) {
     CBMImport imp = {
         .local_name = local_name, .module_path = path, .local_name_synthesized = synthesized};
     cbm_imports_push(&ctx->result->imports, a, imp);
+    if (!ts_node_is_null(parent) && cbm_cjs_flat_require_pattern(parent, ctx->source)) {
+        push_commonjs_pattern_imports(ctx, ts_node_child_by_field_name(parent, TS_FIELD("name")),
+                                      path);
+    }
     return true;
 }
 
@@ -3266,29 +3290,36 @@ static bool apply_script_attribute(CBMExtractCtx *ctx, TSNode attribute, CBMLang
  * whether and how an inline program is parsed off the <script> start tag.
  * *language enters holding the spec row's default and leaves holding the
  * grammar to parse with; an attribute-free block (Astro's frontmatter fence)
- * keeps the row's language rather than falling through to JavaScript. */
+ * keeps the row's language rather than falling through to JavaScript.
+ * Pre-order cursor walk that does not descend into an attribute: no
+ * pending-node stack, so a start tag with many attributes is still read in
+ * full instead of dropping the block (#2388). */
 static bool script_embedded_language(CBMExtractCtx *ctx, TSNode script, CBMLanguage *language) {
-    enum { SCRIPT_ATTR_STACK_CAP = 128 };
-    TSNode stack[SCRIPT_ATTR_STACK_CAP];
-    int top = 0;
-    stack[top++] = script;
-    while (top > 0) {
-        TSNode node = stack[--top];
-        if (strcmp(ts_node_type(node), "attribute") == 0) {
-            if (!apply_script_attribute(ctx, node, language)) {
-                return false;
-            }
+    TSTreeCursor cursor = ts_tree_cursor_new(script);
+    bool parse = true;
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        bool is_attribute = ts_node_is_named(node) && strcmp(ts_node_type(node), "attribute") == 0;
+        if (is_attribute && !apply_script_attribute(ctx, node, language)) {
+            parse = false;
+            break;
+        }
+        if (!is_attribute && ts_tree_cursor_goto_first_child(&cursor)) {
             continue;
         }
-        uint32_t count = ts_node_named_child_count(node);
-        if ((int)count > SCRIPT_ATTR_STACK_CAP - top) {
-            return false;
+        bool done = false;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                done = true;
+                break;
+            }
         }
-        for (int i = (int)count - 1; i >= 0; i--) {
-            stack[top++] = ts_node_named_child(node, (uint32_t)i);
+        if (done) {
+            break;
         }
     }
-    return true;
+    ts_tree_cursor_delete(&cursor);
+    return parse;
 }
 
 /* CFML's <cfscript> carries no attributes and its embedded language is fixed

@@ -288,7 +288,11 @@ static const cbm_gbuf_node_t *pc_module_var(const cbm_gbuf_t *gbuf, const char *
         return NULL;
     }
     const cbm_gbuf_node_t *n = pc_find_by_computed_qn(gbuf, project, file_rel, name);
-    return (n && n->label && strcmp(n->label, "Variable") == 0) ? n : NULL;
+    /* The receiver's name names the Variable: never a node only typed rules
+     * reach (cbm.h CBM_PROP_TYPED_ONLY). */
+    return (n && n->label && strcmp(n->label, "Variable") == 0 && cbm_gbuf_node_name_lookup(n))
+               ? n
+               : NULL;
 }
 
 /* Resolve the binding `recv` names in the calling file to a client node:
@@ -316,7 +320,9 @@ static bool pc_receiver_client_base(const cbm_gbuf_t *gbuf, const char *project,
         if (!imp_keys[i] || strcmp(imp_keys[i], recv) != 0 || !imp_vals[i]) {
             continue;
         }
-        const cbm_gbuf_node_t *t = cbm_gbuf_find_by_qn(gbuf, imp_vals[i]);
+        /* The import value is a spelled name: a node only typed rules reach is
+         * absent here (cbm.h CBM_PROP_TYPED_ONLY). */
+        const cbm_gbuf_node_t *t = cbm_gbuf_find_named_by_qn(gbuf, imp_vals[i]);
         if (!t || !t->label) {
             return false;
         }
@@ -816,6 +822,9 @@ static bool emit_http_async_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
         if (!method && res && res->qualified_name) {
             method = cbm_service_pattern_http_method(res->qualified_name);
         }
+        if (!method) {
+            method = call->http_method;
+        }
     }
     const char *broker =
         (svc == CBM_SVC_ASYNC) ? cbm_service_pattern_broker(res->qualified_name) : NULL;
@@ -1015,7 +1024,8 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
                                                  const cbm_gbuf_node_t *target_node,
                                                  bool arrow_bound, cbm_resolution_t *res) {
     switch (cbm_call_onto_field_policy(lang, call->callee_name, target_node->label,
-                                       target_node->file_path)) {
+                                       target_node->file_path, source_node->qualified_name,
+                                       target_node->qualified_name)) {
     case CBM_FIELD_CALL_DROP:
         return NULL;
     case CBM_FIELD_CALL_AS_USAGE:
@@ -1087,15 +1097,37 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     return true;
 }
 
+/* The one binding-precedence choice of both call resolvers (MUST match
+ * pass_parallel.c): a flat `require` member binding (#3406) before generic name
+ * resolution, else cbm_registry_resolve_call_scoped. */
+cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const CBMCall *call,
+                                                 const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang, const CBMImportArray *imports,
+                                                 bool caller_test) {
+    cbm_resolution_t member = {0};
+    if (cbm_registry_resolve_require_member(r, call, lang, imports, import_map_keys,
+                                            import_map_vals, import_map_count, &member)) {
+        return member;
+    }
+    return cbm_registry_resolve_call_scoped(r, call->callee_name, module_qn, import_map_keys,
+                                            import_map_vals, import_map_count, lang,
+                                            call->enclosing_func_qn, caller_test);
+}
+
 /* Vendor receivers, Java library receivers and cross-language name guesses
  * cannot bind project calls. Keep the registry policy shared with the
  * parallel resolver. `caller_test`: cbm_pipeline_caller_is_test of the
  * calling definition. `scoped`: the shared layer's answer at this site
  * (site_bind.h); a proven one takes the place of the name chain. */
-static cbm_resolution_t calls_registry_resolution(
-    cbm_pipeline_ctx_t *ctx, const CBMCall *call, const char *module_qn, const char **imp_keys,
-    const char **imp_vals, int imp_count, CBMLanguage lang, bool rust_external,
-    bool php_vendor_call, bool java_external, bool caller_test, const cbm_site_answer_t *scoped) {
+static cbm_resolution_t calls_registry_resolution(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
+                                                  const char *module_qn, const char **imp_keys,
+                                                  const char **imp_vals, int imp_count,
+                                                  CBMLanguage lang, bool rust_external,
+                                                  bool php_vendor_call, bool java_external,
+                                                  bool caller_test, const cbm_site_answer_t *scoped,
+                                                  const CBMImportArray *imports) {
     cbm_resolution_t res = {0};
     if (!rust_external && !php_vendor_call && !java_external) {
         /* MUST match pass_parallel.c. */
@@ -1103,9 +1135,8 @@ static cbm_resolution_t calls_registry_resolution(
             return scoped->res;
         }
         /* Python LEGB fallback first (MUST match pass_parallel.c). */
-        res = cbm_registry_resolve_call_scoped(ctx->registry, call->callee_name, module_qn,
-                                               imp_keys, imp_vals, imp_count, lang,
-                                               call->enclosing_func_qn, caller_test);
+        res = cbm_pipeline_resolve_bound_call(ctx->registry, call, module_qn, imp_keys, imp_vals,
+                                              imp_count, lang, imports, caller_test);
         /* Cross-language veto: a name-only guess never binds another
          * language's symbol (a JS app.get must not become Python's
          * builtins.dict.get). The vetoed answer becomes EMPTY here, before
@@ -1284,10 +1315,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * textual registry must not bind it to a same-named project method. */
     cbm_resolution_t res = {0};
     if (swift_candidates >= 0) {
-        res =
-            calls_registry_resolution(ctx, call, module_qn, imp_keys, imp_vals, imp_count, lang,
-                                      rust_external, php_vendor_call, java_external,
-                                      cbm_pipeline_caller_is_test(source_node, rel, lang), &scoped);
+        res = calls_registry_resolution(ctx, call, module_qn, imp_keys, imp_vals, imp_count, lang,
+                                        rust_external, php_vendor_call, java_external,
+                                        cbm_pipeline_caller_is_test(source_node, rel, lang),
+                                        &scoped, imports);
     }
     /* `p->open(fd)`: the registry does not split a callee on the arrow, and a
      * member is not a name it could resolve anyway. The object's type decides,
@@ -1505,6 +1536,14 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                        res.strategy, target_node->label)) {
         return 0;
     }
+    /* Go's go/build model forbids non-_test.go files from calling definitions
+     * declared in _test.go files (#2037). A route registration whose verb
+     * collided with a _test.go helper still gets its Route node. MUST match
+     * pass_parallel.c exactly. */
+    if (cbm_go_suppress_non_test_to_test(lang, rel, target_node->file_path, res.strategy)) {
+        return calls_emit_route_call(ctx, call, source_node, module_qn, result, imp_keys, imp_vals,
+                                     imp_count, route_mount, lang, evidence);
+    }
     evidence->candidate_qn = target_node->qualified_name;
     evidence->calls_emitted |=
         emit_classified_edge(ctx, call, source_node, target_node, &res, module_qn, result, imp_keys,
@@ -1538,7 +1577,8 @@ static CBMReturnTypeTable *build_return_type_table(const cbm_gbuf_t *gbuf) {
 
     for (int i = 0; i < method_count && rtt->count < CBM_RETURN_TYPE_TABLE_CAP; i++) {
         const cbm_gbuf_node_t *n = method_nodes[i];
-        if (!n->qualified_name || !n->properties_json) {
+        /* A bounded table for methods found by name: never a node only typed rules reach. */
+        if (!n->qualified_name || !n->properties_json || !cbm_gbuf_node_name_lookup(n)) {
             continue;
         }
 
