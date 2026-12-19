@@ -13496,6 +13496,82 @@ TEST(tool_project_path_resolves_owning_project_issue1690) {
     PASS();
 }
 
+TEST(tool_without_project_uses_the_project_holding_the_session_root) {
+    mcp_search_cache_t cache;
+    ASSERT_TRUE(mcp_search_cache_open(&cache, "cbm-session-cache"));
+    mcp_test_env_backup_t supervisor = {.name = "CBM_INDEX_SUPERVISOR"};
+    const char *supervisor_value = getenv(supervisor.name);
+    supervisor.present = supervisor_value != NULL;
+    supervisor.value = supervisor_value ? strdup(supervisor_value) : NULL;
+    ASSERT_EQ(cbm_setenv(supervisor.name, "0", 1), 0);
+
+    char tmp[CBM_SZ_512];
+    snprintf(tmp, sizeof(tmp), "%s/cbm-session-repo-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char repo[CBM_SZ_4K];
+    ASSERT_TRUE(cbm_canonical_path(tmp, repo, sizeof(repo)));
+    cbm_normalize_path_sep(repo);
+    char pkg[CBM_SZ_4K];
+    snprintf(pkg, sizeof(pkg), "%s/pkg", repo);
+    static const char source[] = "def session_probe_fn():\n    return session_helper_fn()\n\n\n"
+                                 "def session_helper_fn():\n    return 1\n";
+    ASSERT_EQ(th_write_file(TH_PATH(pkg, "app.py"), source), 0);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    ASSERT_TRUE(cbm_mcp_server_set_session_context(srv, pkg, NULL));
+    char *indexed = i1690_index(srv, repo, "session_owner");
+    ASSERT_NOT_NULL(indexed);
+    ASSERT_NULL(strstr(indexed, "\"isError\":true"));
+    free(indexed);
+
+    static const char search_args[] = "{\"name_pattern\":\"session_probe_fn\"}";
+    static const struct {
+        const char *tool;
+        const char *args;
+    } reads[] = {
+        {"search_graph", search_args},
+        {"trace_call_path", "{\"function_name\":\"session_probe_fn\"}"},
+    };
+    for (size_t i = 0; i < sizeof(reads) / sizeof(reads[0]); i++) {
+        char *found = cbm_mcp_handle_tool(srv, reads[i].tool, reads[i].args);
+        yyjson_doc *found_doc = found ? yyjson_read(found, strlen(found), 0) : NULL;
+        yyjson_val *found_root = yyjson_doc_get_root(found_doc);
+        yyjson_val *content = yyjson_obj_get(found_root, "content");
+        const char *notice = yyjson_get_str(yyjson_obj_get(yyjson_arr_get(content, 0), "text"));
+        const char *answer = yyjson_get_str(yyjson_obj_get(yyjson_arr_get(content, 1), "text"));
+        ASSERT_FALSE(yyjson_get_bool(yyjson_obj_get(found_root, "isError")));
+        ASSERT_NOT_NULL(notice);
+        ASSERT_NOT_NULL(strstr(notice, "session_owner"));
+        ASSERT_NOT_NULL(answer);
+        ASSERT_NOT_NULL(strstr(answer, "session_probe_fn"));
+        yyjson_doc_free(found_doc);
+        free(found);
+    }
+
+    char *deleted = cbm_mcp_handle_tool(srv, "delete_project", "{}");
+    ASSERT_NOT_NULL(deleted);
+    ASSERT_NOT_NULL(strstr(deleted, "\"isError\":true"));
+    free(deleted);
+    char owner_db[CBM_SZ_1K];
+    snprintf(owner_db, sizeof(owner_db), "%s/session_owner.db", cache.path);
+    ASSERT_TRUE(cbm_file_exists(owner_db));
+
+    indexed = i1690_index(srv, repo, "session_twin");
+    ASSERT_NOT_NULL(indexed);
+    free(indexed);
+    char *tied = cbm_mcp_handle_tool(srv, "search_graph", search_args);
+    ASSERT_NOT_NULL(tied);
+    ASSERT_NOT_NULL(strstr(tied, "\"isError\":true"));
+    free(tied);
+
+    cbm_mcp_server_free(srv);
+    mcp_test_restore_env(&supervisor, 1);
+    th_rmtree(tmp);
+    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    PASS();
+}
+
 /* #3132: while an async index job for a project is queued or running, its
  * store does not exist yet. A read tool must say so and point at the status
  * poll, not claim that nothing was ever indexed. */
@@ -31924,6 +32000,7 @@ SUITE(mcp) {
     RUN_TEST(tool_get_architecture_accepts_project_name_alias_issue640);
     RUN_TEST(tool_search_graph_accepts_project_name_alias_issue640);
     RUN_TEST(tool_project_path_resolves_owning_project_issue1690);
+    RUN_TEST(tool_without_project_uses_the_project_holding_the_session_root);
     RUN_TEST(tool_read_before_async_index_reports_pending_job_issue3132);
     RUN_TEST(tool_project_arg_resolves_unique_tail_issue1025);
     RUN_TEST(tool_project_arg_resolves_non_ascii_folder_issue1827);
