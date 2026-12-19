@@ -67,6 +67,11 @@
  * <cache_dir>/logs/hook-augment-timeouts.log (by default
  * ~/.cache/codebase-memory-mcp/logs) and to stderr (fd and message prepared at
  * arm time — only async-signal-safe write/_exit in the handler). */
+/* Whether snprintf wrote the whole string into a buffer of `cap` bytes. */
+static bool ha_fits(int written, size_t cap) {
+    return written > 0 && (size_t)written < cap;
+}
+
 #ifndef _WIN32
 #define HA_DEADLINE_DEFAULT_MS 2000 /* in-process budget; see ha_deadline_ms()  */
 #define HA_DEADLINE_MIN_MS 50
@@ -114,11 +119,6 @@ static void ha_deadline_exit(int sig) {
         (void)e;
     }
     _exit(0);
-}
-
-/* Whether snprintf wrote the whole string into a buffer of `cap` bytes. */
-static bool ha_fits(int written, size_t cap) {
-    return written > 0 && (size_t)written < cap;
 }
 
 static void ha_open_crumb_log(int deadline_ms) {
@@ -679,8 +679,8 @@ static char *ha_resolve_indexed_project_with_root(cbm_mcp_server_t *srv, const c
 
 /* Walk up from the file's parent directory to find the indexed project, then
  * check whether the file (repo-relative) is listed in its coverage report.
- * Mirrors ha_resolve_and_query: an MCP error means "not indexed here" →
- * climb; a valid project with no entry for this file → stop, no output. */
+ * An MCP error means "not indexed here" -> climb; a valid project with no
+ * entry for this file -> stop, no output. */
 static char *ha_resolve_coverage(cbm_mcp_server_t *srv, const char *file_path) {
     char dir[4096];
     snprintf(dir, sizeof(dir), "%s", file_path);
@@ -837,20 +837,6 @@ static char *ha_query_project(cbm_mcp_server_t *srv, const char *project, const 
     return context;
 }
 
-/* Walk up from `start`, deriving a project name at each level and querying
- * search_graph until an indexed project is found (or the walk is exhausted).
- * Stops at the first non-error result: a valid project with zero hits is a
- * legitimate "no match" and must NOT cause a parent-directory probe. */
-static char *ha_resolve_and_query(cbm_mcp_server_t *srv, const char *start, const char *token) {
-    char *project = ha_resolve_indexed_project_with_root(srv, start, NULL, 0U);
-    if (!project) {
-        return NULL;
-    }
-    char *context = ha_query_project(srv, project, token);
-    free(project);
-    return context;
-}
-
 static bool ha_envelope_succeeded(const char *envelope) {
     yyjson_doc *doc = envelope ? yyjson_read(envelope, strlen(envelope), 0) : NULL;
     if (!doc) {
@@ -863,28 +849,163 @@ static bool ha_envelope_succeeded(const char *envelope) {
     return succeeded;
 }
 
-static bool ha_canonical_path(const char *input, char *output, size_t output_size) {
+static size_t ha_path_root_len(const char *path) {
+    if (!path || !path[0]) {
+        return 0U;
+    }
+    if (isalpha((unsigned char)path[0]) && path[1] == ':') {
+        return path[2] == '/' ? 3U : 2U;
+    }
+#ifdef _WIN32
+    if (path[0] == '/' && path[1] == '/' && path[2] != '/' && path[2] != '\0') {
+        const char *p = path + 2;
+        while (*p && *p != '/') {
+            p++;
+        }
+        if (*p == '/' && p[1] && p[1] != '/') {
+            p++;
+            while (*p && *p != '/') {
+                p++;
+            }
+            return (size_t)(p - path) + (*p == '/' ? 1U : 0U);
+        }
+    }
+#endif
+    return path[0] == '/' ? 1U : 0U;
+}
+
+/* Collapse '.', '..', and duplicate '/' without crossing root (/, X:/, or
+ * Windows //server/share). Safe in-place when output == input and input does
+ * not grow (i.e., already has a slash after any drive letter). */
+static bool ha_lexical_normalize_path(const char *input, char *output, size_t output_size) {
     if (!input || !output || output_size == 0U || !cbm_hook_path_is_abs(input)) {
         return false;
     }
-    char resolved[4096];
-#ifdef _WIN32
-    const char *source = _fullpath(resolved, input, sizeof(resolved)) ? resolved : input;
-#else
-    const char *source = realpath(input, resolved) ? resolved : input;
-#endif
-    int written = snprintf(output, output_size, "%s", source);
-    if (written < 0 || (size_t)written >= output_size) {
+    size_t root_len = ha_path_root_len(input);
+    if (root_len == 0U) {
         return false;
     }
-    for (char *cursor = output; *cursor; cursor++) {
-        if (*cursor == '\\') {
-            *cursor = '/';
-        }
+    bool add_drive_slash = root_len == 2U && isalpha((unsigned char)input[0]) && input[1] == ':';
+    size_t dst_root = root_len + (add_drive_slash ? 1U : 0U);
+    if (dst_root + 1U > output_size) {
+        return false;
     }
-    size_t length = strlen(output);
-    while (length > 1U && output[length - 1U] == '/' && !(length == 3U && output[1] == ':')) {
-        output[--length] = '\0';
+    if (output != input) {
+        memcpy(output, input, root_len);
+    }
+    if (add_drive_slash) {
+        output[2] = '/';
+    }
+    const char *p = input + root_len;
+    size_t out_len = dst_root;
+    while (*p) {
+        while (*p == '/') {
+            p++;
+        }
+        const char *seg = p;
+        while (*p && *p != '/') {
+            p++;
+        }
+        size_t slen = (size_t)(p - seg);
+        if (slen == 0U || (slen == 1U && seg[0] == '.')) {
+            continue;
+        }
+        if (slen == 2U && seg[0] == '.' && seg[1] == '.') {
+            while (out_len > dst_root && output[out_len - 1U] != '/') {
+                out_len--;
+            }
+            if (out_len > dst_root) {
+                out_len--;
+            }
+            continue;
+        }
+        size_t sep = out_len > dst_root ? 1U : 0U;
+        if (out_len + sep + slen >= output_size) {
+            return false;
+        }
+        if (sep) {
+            output[out_len++] = '/';
+        }
+        memmove(output + out_len, seg, slen);
+        out_len += slen;
+    }
+    output[out_len] = '\0';
+    return cbm_hook_path_is_abs(output);
+}
+
+/* Resolve an existing path, or peel trailing non-dot segments so an existing
+ * symlinked ancestor (e.g. macOS /tmp -> /private/tmp, or repo/link/missing)
+ * resolves through cbm_canonical_path before re-attaching the missing tail. */
+static bool ha_resolve_with_tail(const char *path, char *output, size_t output_size) {
+    char resolved[4096], prefix[4096];
+    if (cbm_canonical_path(path, resolved, sizeof(resolved))) {
+        cbm_normalize_path_sep(resolved);
+        return ha_lexical_normalize_path(resolved, output, output_size);
+    }
+    int pw = snprintf(prefix, sizeof(prefix), "%s", path);
+    if (!ha_fits(pw, sizeof(prefix))) {
+        return false;
+    }
+    size_t root_len = ha_path_root_len(prefix);
+    size_t len = (size_t)pw;
+    for (;;) {
+        while (len > root_len && prefix[len - 1U] == '/') {
+            prefix[--len] = '\0';
+        }
+        if (len <= root_len) {
+            return false;
+        }
+        char *slash = strrchr(prefix, '/');
+        if (!slash || slash[1] == '\0' || strcmp(slash + 1, ".") == 0 ||
+            strcmp(slash + 1, "..") == 0) {
+            return false;
+        }
+        size_t cut = (size_t)(slash - prefix);
+        if (cut + 1U < root_len) {
+            return false;
+        }
+        bool at_root = cut + 1U == root_len;
+        prefix[at_root ? root_len : cut] = '\0';
+        if (cbm_canonical_path(prefix, resolved, sizeof(resolved))) {
+            cbm_normalize_path_sep(resolved);
+            size_t rlen = strlen(resolved);
+            const char *tail = path + cut + (rlen > 0U && resolved[rlen - 1U] == '/' ? 1U : 0U);
+            if (!ha_fits(snprintf(output, output_size, "%s%s", resolved, tail), output_size)) {
+                return false;
+            }
+            return ha_lexical_normalize_path(output, output, output_size);
+        }
+        if (at_root) {
+            return false;
+        }
+        len = cut;
+    }
+}
+
+static bool ha_canonical_path(const char *input, char *output, size_t output_size) {
+    if (!input || !output || output_size == 0U) {
+        return false;
+    }
+    char norm[4096];
+    if (!ha_fits(snprintf(norm, sizeof(norm), "%s", input), sizeof(norm))) {
+        return false;
+    }
+    cbm_normalize_path_sep(norm);
+    if (!cbm_hook_path_is_abs(norm)) {
+        return false;
+    }
+    if (ha_resolve_with_tail(norm, output, output_size)) {
+        return true;
+    }
+    if (!ha_lexical_normalize_path(norm, output, output_size)) {
+        return false;
+    }
+    if (strcmp(output, norm) != 0) {
+        char retry[4096];
+        if (ha_resolve_with_tail(output, retry, sizeof(retry)) &&
+            ha_fits(snprintf(output, output_size, "%s", retry), output_size)) {
+            return true;
+        }
     }
     return cbm_hook_path_is_abs(output);
 }
@@ -1221,56 +1342,279 @@ static bool ha_dialect_event_supported(ha_lifecycle_dialect_t dialect, const cha
 #define HA_BASH_TOK_MAX 32
 #define HA_BASH_TOK_SZ 256
 
+typedef struct {
+    char text[HA_BASH_TOK_SZ];
+    uint16_t text_off;
+    int16_t glob_pos; /* byte offset in text of first unquoted glob/brace char, or -1 */
+    bool quoted;
+    bool leading_quoted;
+    bool has_var;
+    bool is_redir;
+    bool truncated;
+} ha_bash_tok_t;
+
+typedef struct {
+    ha_bash_tok_t toks[HA_BASH_TOK_MAX];
+    int path_idx[HA_BASH_TOK_MAX];
+    int path_count;
+    bool paths_complete;
+} ha_bash_paths_t;
+
 /* An unquoted ;, &, | or newline ends the first statement: a NAME=value before
  * it is its own command, not a prefix of the search after it. */
 static bool ha_is_cmd_sep(char c) {
     return c == ';' || c == '&' || c == '|' || c == '\n';
 }
 
-static int ha_tokenize(const char *cmd, char toks[][HA_BASH_TOK_SZ], int max) {
+static bool ha_all_digits(const char *s, int len) {
+    if (len <= 0) {
+        return false;
+    }
+    for (int i = 0; i < len; i++) {
+        if (!isdigit((unsigned char)s[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void ha_tok_append(ha_bash_tok_t *tok, int *dlen, char c) {
+    if (*dlen < HA_BASH_TOK_SZ - 1) {
+        tok->text[(*dlen)++] = c;
+    } else {
+        tok->truncated = true;
+    }
+}
+
+static bool ha_skip_line_cont(const char **pp) {
+    const char *p = *pp;
+    if (p[0] == '\\' && p[1] == '\n') {
+        *pp = p + 2;
+        return true;
+    }
+    if (p[0] == '\\' && p[1] == '\r' && p[2] == '\n') {
+        *pp = p + 3;
+        return true;
+    }
+    return false;
+}
+
+static int ha_tokenize(const char *cmd, ha_bash_tok_t *toks, int max, bool *more_tokens) {
     int n = 0;
     const char *p = cmd;
-    while (*p && n < max) {
-        while (*p && isspace((unsigned char)*p) && (*p != '\n' || n == 0))
-            p++;
-        if (!*p || ha_is_cmd_sep(*p))
+    if (more_tokens) {
+        *more_tokens = false;
+    }
+    while (*p) {
+        while (*p) {
+            if (ha_skip_line_cont(&p)) {
+                continue;
+            }
+            if (isspace((unsigned char)*p) && (*p != '\n' || n == 0)) {
+                p++;
+                continue;
+            }
             break;
-        char *d = toks[n];
+        }
+        if (!*p || (ha_is_cmd_sep(*p) && !(*p == '&' && p[1] == '>')))
+            break;
+        if ((*p == '>' || *p == '<') && p[1] == '(') {
+            /* Process substitution >(cmd) / <(cmd): stop path parsing conservatively. */
+            if (more_tokens) {
+                *more_tokens = true;
+            }
+            break;
+        }
+        if (n >= max) {
+            if (more_tokens) {
+                *more_tokens = true;
+            }
+            break;
+        }
+        ha_bash_tok_t *tok = &toks[n];
+        memset(tok, 0, sizeof(*tok));
+        tok->glob_pos = -1;
         int dlen = 0;
+        bool in_redir = false;
+        bool redir_op_done = false;
         while (*p && !isspace((unsigned char)*p)) {
+            if (ha_skip_line_cont(&p)) {
+                continue;
+            }
             if (*p == '\'') {
+                if (dlen == 0 || (in_redir && !redir_op_done)) {
+                    tok->leading_quoted = true;
+                }
+                if (in_redir) {
+                    redir_op_done = true;
+                }
+                tok->quoted = true;
                 for (p++; *p && *p != '\''; p++)
-                    if (dlen < HA_BASH_TOK_SZ - 1)
-                        d[dlen++] = *p;
+                    ha_tok_append(tok, &dlen, *p);
                 if (*p == '\'')
                     p++;
             } else if (*p == '"') {
+                if (dlen == 0 || (in_redir && !redir_op_done)) {
+                    tok->leading_quoted = true;
+                }
+                if (in_redir) {
+                    redir_op_done = true;
+                }
+                tok->quoted = true;
                 for (p++; *p && *p != '"'; p++) {
-                    if (*p == '\\' && p[1] && strchr("\\\"$`", p[1]))
+                    if (*p == '\\' && p[1] && strchr("\\\"$`", p[1])) {
                         p++;
-                    if (dlen < HA_BASH_TOK_SZ - 1)
-                        d[dlen++] = *p;
+                    } else if (*p == '$' || *p == '`') {
+                        tok->has_var = true;
+                    }
+                    ha_tok_append(tok, &dlen, *p);
                 }
                 if (*p == '"')
                     p++;
             } else if (*p == '\\' && p[1]) {
+                if (dlen == 0 || (in_redir && !redir_op_done)) {
+                    tok->leading_quoted = true;
+                }
+                if (in_redir) {
+                    redir_op_done = true;
+                }
+                tok->quoted = true;
                 p++;
-                if (dlen < HA_BASH_TOK_SZ - 1)
-                    d[dlen++] = *p;
+                ha_tok_append(tok, &dlen, *p);
                 p++;
+            } else if (*p == '>' || *p == '<') {
+                if (p[1] == '(') {
+                    if (dlen == 0 && more_tokens) {
+                        *more_tokens = true;
+                    }
+                    break;
+                }
+                if (!in_redir) {
+                    if (dlen == 0 || (!tok->quoted && ha_all_digits(tok->text, dlen))) {
+                        in_redir = true;
+                    } else {
+                        break;
+                    }
+                } else if (redir_op_done) {
+                    break;
+                }
+                ha_tok_append(tok, &dlen, *p);
+                p++;
+            } else if (*p == '&') {
+                if (dlen == 0 && p[1] == '>') {
+                    in_redir = true;
+                    ha_tok_append(tok, &dlen, *p);
+                    p++;
+                } else if (in_redir && !redir_op_done && dlen > 0 &&
+                           (tok->text[dlen - 1] == '>' || tok->text[dlen - 1] == '<')) {
+                    ha_tok_append(tok, &dlen, *p);
+                    p++;
+                } else {
+                    break;
+                }
+            } else if (*p == '|') {
+                if (in_redir && !redir_op_done && dlen > 0 && tok->text[dlen - 1] == '>') {
+                    ha_tok_append(tok, &dlen, *p);
+                    p++;
+                } else {
+                    break;
+                }
             } else if (ha_is_cmd_sep(*p)) {
                 break;
             } else {
-                if (dlen < HA_BASH_TOK_SZ - 1)
-                    d[dlen++] = *p;
+                if (in_redir && !redir_op_done) {
+                    bool is_heredoc_dash = *p == '-' && dlen >= 2 && tok->text[dlen - 1] == '<' &&
+                                           tok->text[dlen - 2] == '<';
+                    if (!is_heredoc_dash) {
+                        redir_op_done = true;
+                    }
+                }
+                if (*p == '$' || *p == '`') {
+                    tok->has_var = true;
+                } else if (tok->glob_pos < 0 &&
+                           (*p == '*' || *p == '?' || *p == '[' || *p == '{')) {
+                    tok->glob_pos = (int16_t)dlen;
+                }
+                ha_tok_append(tok, &dlen, *p);
                 p++;
             }
         }
-        d[dlen] = '\0';
-        if (dlen > 0)
+        tok->text[dlen] = '\0';
+        tok->is_redir = in_redir;
+        if (dlen > 0 || tok->quoted)
             n++;
     }
     return n;
+}
+
+/* Consume a redirection token at toks[*idx]. Returns the token index holding an
+ * input-redirect path for stdin (< / 0<), or -1 for output/heredoc/other-fd
+ * redirections. */
+static int ha_consume_redir(ha_bash_tok_t *toks, int n, int *idx) {
+    ha_bash_tok_t *tok = &toks[*idx];
+    const char *p = tok->text;
+    while (isdigit((unsigned char)*p)) {
+        p++;
+    }
+    bool is_stdin_fd = p == tok->text || (p == tok->text + 1 && tok->text[0] == '0');
+    if (p[0] == '>' || (p[0] == '&' && p[1] == '>')) {
+        p += (p[0] == '&') ? 2 : 1;
+        if (*p == '>' || *p == '|' || *p == '&') {
+            p++;
+        }
+        if (*p == '\0' && *idx + 1 < n && !toks[*idx + 1].is_redir) {
+            (*idx)++;
+        }
+        return -1;
+    }
+    if (p[1] == '<' || p[1] == '&' || p[1] == '>') {
+        p += 2 + (p[1] == '<' && (p[2] == '<' || p[2] == '-') ? 1 : 0);
+        if (*p == '\0' && *idx + 1 < n && !toks[*idx + 1].is_redir) {
+            (*idx)++;
+        }
+        return -1;
+    }
+    if (!is_stdin_fd) {
+        if (p[1] == '\0' && *idx + 1 < n && !toks[*idx + 1].is_redir) {
+            (*idx)++;
+        }
+        return -1;
+    }
+    if (p[1] != '\0') {
+        tok->text_off = (uint16_t)((p + 1) - tok->text);
+        return *idx;
+    }
+    if (*idx + 1 < n && !toks[*idx + 1].is_redir) {
+        return ++(*idx);
+    }
+    return -1;
+}
+
+typedef enum { HA_BIN_GREP, HA_BIN_RG, HA_BIN_AG, HA_BIN_ACK, HA_BIN_UGREP } ha_bin_t;
+
+static bool ha_is_long_val_flag(ha_bin_t bin, const char *name, size_t nlen) {
+    static const char *const flags[] = {
+        "after-context", "before-context", "binary-files",
+        "context",       "devices",        "directories",
+        "encoding",      "engine",         "exclude",
+        "exclude-dir",   "exclude-from",   "glob",
+        "iglob",         "ignore-file",    "include",
+        "label",         "max-columns",    "max-count",
+        "max-depth",     "max-filesize",   "path-separator",
+        "pre",           "pre-glob",       "replace",
+        "sort",          "sortr",          "threads",
+        "type",          "type-add",       "type-not",
+    };
+    if (bin == HA_BIN_RG && ((nlen == 5 && strncmp(name, "color", 5) == 0) ||
+                             (nlen == 6 && strncmp(name, "colors", 6) == 0))) {
+        return true;
+    }
+    for (size_t i = 0U; i < sizeof(flags) / sizeof(flags[0]); i++) {
+        if (strlen(flags[i]) == nlen && strncmp(name, flags[i], nlen) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static bool ha_is_env_assign(const char *t) {
@@ -1284,12 +1628,10 @@ static bool ha_is_env_assign(const char *t) {
     return *p == '=';
 }
 
-typedef enum { HA_BIN_GREP, HA_BIN_RG, HA_BIN_AG, HA_BIN_ACK, HA_BIN_UGREP } ha_bin_t;
-
 static const char *ha_search_bin_val_flags(ha_bin_t bin) {
     switch (bin) {
     case HA_BIN_RG:
-        return "ABCmtTgMP";
+        return "ABCmtTgMPjdE";
     case HA_BIN_AG:
         return "ABCmpG";
     default:
@@ -1297,41 +1639,47 @@ static const char *ha_search_bin_val_flags(ha_bin_t bin) {
     }
 }
 
-static bool ha_parse_bash_search_pattern(const char *cmd, char *out, size_t out_sz) {
-    if (!cmd || !out || out_sz == 0)
+static bool ha_parse_bash_search(const char *cmd, char *pat_out, size_t pat_sz, ha_bash_tok_t *toks,
+                                 ha_bash_paths_t *paths_out) {
+    if (!cmd || !pat_out || pat_sz == 0U || !toks)
         return false;
-    char toks[HA_BASH_TOK_MAX][HA_BASH_TOK_SZ];
-    int n = ha_tokenize(cmd, toks, HA_BASH_TOK_MAX);
+    if (paths_out) {
+        paths_out->path_count = 0;
+        paths_out->paths_complete = false;
+    }
+
+    bool more_tokens = false;
+    int n = ha_tokenize(cmd, toks, HA_BASH_TOK_MAX, &more_tokens);
     if (n == 0)
         return false;
 
     int i = 0;
-    while (i < n && ha_is_env_assign(toks[i]))
+    while (i < n && ha_is_env_assign(toks[i].text))
         i++;
     if (i >= n)
         return false;
 
     bool rtk = false;
     for (;;) {
-        const char *t = toks[i];
+        const char *t = toks[i].text;
         if (strcmp(t, "env") == 0 || strcmp(t, "nice") == 0 || strcmp(t, "time") == 0 ||
             strcmp(t, "command") == 0) {
             i++;
         } else if (strcmp(t, "rtk") == 0) {
             rtk = true;
             i++;
-        } else if (strcmp(t, "tokf") == 0 && i + 1 < n && strcmp(toks[i + 1], "run") == 0) {
+        } else if (strcmp(t, "tokf") == 0 && i + 1 < n && strcmp(toks[i + 1].text, "run") == 0) {
             i += 2;
         } else {
             break;
         }
-        while (i < n && ha_is_env_assign(toks[i]))
+        while (i < n && ha_is_env_assign(toks[i].text))
             i++;
         if (i >= n)
             return false;
     }
 
-    const char *bin_tok = toks[i++];
+    const char *bin_tok = toks[i++].text;
     ha_bin_t bin;
 
     if (strcmp(bin_tok, "grep") == 0 || strcmp(bin_tok, "egrep") == 0 ||
@@ -1346,7 +1694,7 @@ static bool ha_parse_bash_search_pattern(const char *cmd, char *out, size_t out_
     } else if (strcmp(bin_tok, "ugrep") == 0 || strcmp(bin_tok, "ug") == 0) {
         bin = HA_BIN_UGREP;
     } else if (strcmp(bin_tok, "git") == 0) {
-        if (i >= n || strcmp(toks[i], "grep") != 0)
+        if (i >= n || strcmp(toks[i].text, "grep") != 0)
             return false;
         i++;
         bin = HA_BIN_GREP;
@@ -1358,15 +1706,25 @@ static bool ha_parse_bash_search_pattern(const char *cmd, char *out, size_t out_
     const char *pattern = NULL;
     int e_count = 0;
     bool end_of_flags = false;
+    int pos_idx[HA_BASH_TOK_MAX];
+    int pos_count = 0;
+    int redir_idx[HA_BASH_TOK_MAX];
+    int redir_count = 0;
 
     for (; i < n; i++) {
-        const char *t = toks[i];
+        if (toks[i].is_redir) {
+            int ri = ha_consume_redir(toks, n, &i);
+            if (ri >= 0 && redir_count < HA_BASH_TOK_MAX) {
+                redir_idx[redir_count++] = ri;
+            }
+            continue;
+        }
+        const char *t = toks[i].text;
 
         if (end_of_flags || t[0] != '-' || t[1] == '\0') {
-            if (!pattern)
-                pattern = t;
-            else
-                break;
+            if (pos_count < HA_BASH_TOK_MAX) {
+                pos_idx[pos_count++] = i;
+            }
             continue;
         }
 
@@ -1380,11 +1738,15 @@ static bool ha_parse_bash_search_pattern(const char *cmd, char *out, size_t out_
             size_t nlen = eq ? (size_t)(eq - name) : strlen(name);
             if ((nlen == 6 && strncmp(name, "regexp", 6) == 0) ||
                 (nlen == 7 && strncmp(name, "pattern", 7) == 0)) {
-                pattern = eq ? eq + 1 : (i + 1 < n ? toks[++i] : NULL);
+                pattern =
+                    eq ? eq + 1 : (i + 1 < n && !toks[i + 1].is_redir ? toks[++i].text : NULL);
                 e_count++;
             } else if ((nlen == 4 && strncmp(name, "file", 4) == 0) ||
                        (nlen == 12 && strncmp(name, "invert-match", 12) == 0)) {
                 return false;
+            } else if (!eq && ha_is_long_val_flag(bin, name, nlen) && i + 1 < n &&
+                       !toks[i + 1].is_redir) {
+                i++;
             }
             continue;
         }
@@ -1397,8 +1759,8 @@ static bool ha_parse_bash_search_pattern(const char *cmd, char *out, size_t out_
                 if (*f) {
                     pattern = f;
                     f += strlen(f);
-                } else if (!consumed_next && i + 1 < n) {
-                    pattern = toks[++i];
+                } else if (!consumed_next && i + 1 < n && !toks[i + 1].is_redir) {
+                    pattern = toks[++i].text;
                     consumed_next = true;
                 }
                 e_count++;
@@ -1410,7 +1772,7 @@ static bool ha_parse_bash_search_pattern(const char *cmd, char *out, size_t out_
             } else if (strchr(val_flags, flag)) {
                 if (*f) {
                     f += strlen(f);
-                } else if (!consumed_next && i + 1 < n) {
+                } else if (!consumed_next && i + 1 < n && !toks[i + 1].is_redir) {
                     i++;
                     consumed_next = true;
                 }
@@ -1418,10 +1780,134 @@ static bool ha_parse_bash_search_pattern(const char *cmd, char *out, size_t out_
         }
     }
 
-    if (e_count > 1 || !pattern || !pattern[0])
+    if (e_count > 1)
         return false;
-    int w = snprintf(out, out_sz, "%s", pattern);
-    return w > 0 && (size_t)w < out_sz;
+    int path_start = 0;
+    if (e_count == 0) {
+        if (pos_count == 0)
+            return false;
+        pattern = toks[pos_idx[0]].text;
+        path_start = 1;
+    }
+    if (!pattern || !pattern[0])
+        return false;
+    if (!ha_fits(snprintf(pat_out, pat_sz, "%s", pattern), pat_sz))
+        return false;
+    if (paths_out) {
+        for (int pi = path_start; pi < pos_count && paths_out->path_count < HA_BASH_TOK_MAX; pi++) {
+            paths_out->path_idx[paths_out->path_count++] = pos_idx[pi];
+        }
+        for (int ri = 0; ri < redir_count && paths_out->path_count < HA_BASH_TOK_MAX; ri++) {
+            paths_out->path_idx[paths_out->path_count++] = redir_idx[ri];
+        }
+        paths_out->paths_complete = !more_tokens;
+    }
+    return true;
+}
+
+static bool ha_parse_bash_search_pattern(const char *cmd, char *out, size_t out_sz) {
+    ha_bash_tok_t toks[HA_BASH_TOK_MAX];
+    return ha_parse_bash_search(cmd, out, out_sz, toks, NULL);
+}
+
+/* True only when raw_path is proven to resolve outside project_root. Uncertain
+ * inputs (unexpanded shell vars, truncated tokens, unresolved ~user, drive-
+ * relative Windows paths, or globs whose static prefix is an ancestor of
+ * project_root) return false so real project searches are never suppressed. */
+static bool ha_target_path_outside_project(const char *project_root, const char *cwd,
+                                           const char *raw_path, bool expand_tilde, bool has_var,
+                                           bool truncated, int glob_pos) {
+    if (!project_root || !cwd || !raw_path || !raw_path[0] || has_var || truncated) {
+        return false;
+    }
+    char combined[4096], canonical_target[4096];
+    /* For an unquoted glob/brace token, only the static directory prefix before
+     * the first expansion metacharacter can bound where the expansion lands. */
+    size_t raw_len = strlen(raw_path);
+    bool is_glob = glob_pos >= 0 && (size_t)glob_pos < raw_len;
+    if (is_glob) {
+        size_t cut = (size_t)glob_pos;
+        while (cut > 0U && raw_path[cut - 1U] != '/' && raw_path[cut - 1U] != '\\') {
+            cut--;
+        }
+        if (cut == 0U) {
+            return false;
+        }
+        raw_len = cut;
+    }
+    if (raw_len >= sizeof(canonical_target)) {
+        return false;
+    }
+    memcpy(canonical_target, raw_path, raw_len);
+    canonical_target[raw_len] = '\0';
+    cbm_normalize_path_sep(canonical_target);
+    if (isalpha((unsigned char)canonical_target[0]) && canonical_target[1] == ':' &&
+        canonical_target[2] != '/') {
+        return false;
+    }
+    if (expand_tilde && canonical_target[0] == '~') {
+        if (canonical_target[1] != '\0' && canonical_target[1] != '/') {
+            return false;
+        }
+        char home_buf[4096];
+        const char *home = cbm_safe_getenv("HOME", home_buf, sizeof(home_buf), NULL);
+#ifdef _WIN32
+        if (!home || !home[0]) {
+            home = cbm_safe_getenv("USERPROFILE", home_buf, sizeof(home_buf), NULL);
+        }
+#endif
+        if (!home || !home[0]) {
+            return false;
+        }
+        cbm_normalize_path_sep(home_buf);
+        if (!cbm_hook_path_is_abs(home_buf) ||
+            !ha_fits(snprintf(combined, sizeof(combined), "%s%s", home_buf, canonical_target + 1),
+                     sizeof(combined))) {
+            return false;
+        }
+    } else if (cbm_hook_path_is_abs(canonical_target)) {
+#ifdef _WIN32
+        /* On Windows, a POSIX-style /... path (such as Git Bash /c/Users/...)
+         * against a drive-rooted project cannot be safely mapped when absent. */
+        if (canonical_target[0] == '/' && canonical_target[1] != '/' &&
+            isalpha((unsigned char)project_root[0]) && project_root[1] == ':' &&
+            !cbm_canonical_path(canonical_target, combined, sizeof(combined))) {
+            return false;
+        }
+#endif
+        if (!ha_fits(snprintf(combined, sizeof(combined), "%s", canonical_target),
+                     sizeof(combined))) {
+            return false;
+        }
+    } else if (!ha_fits(snprintf(combined, sizeof(combined), "%s/%s", cwd, canonical_target),
+                        sizeof(combined))) {
+        return false;
+    }
+    if (!ha_canonical_path(combined, canonical_target, sizeof(canonical_target))) {
+        return false;
+    }
+    if (is_glob && ha_path_contains(canonical_target, project_root)) {
+        return false;
+    }
+    return !ha_path_contains(project_root, canonical_target);
+}
+
+static bool ha_bash_paths_all_outside(const ha_bash_paths_t *paths, const char *project_root,
+                                      const char *cwd) {
+    if (!paths || !paths->paths_complete || paths->path_count <= 0) {
+        return false;
+    }
+    for (int i = 0; i < paths->path_count; i++) {
+        const ha_bash_tok_t *pt = &paths->toks[paths->path_idx[i]];
+        const char *text = pt->text + pt->text_off;
+        int glob_pos =
+            pt->glob_pos >= (int16_t)pt->text_off ? (int)pt->glob_pos - (int)pt->text_off : -1;
+        if (!ha_target_path_outside_project(project_root, cwd, text, !pt->leading_quoted,
+                                            pt->has_var, pt->truncated, glob_pos)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* One tool call as its dialect reports it. Copilot's postToolUse payload may
@@ -2054,10 +2540,14 @@ static char *ha_process(cbm_mcp_server_t *srv, const char *input_json, const cha
     }
 
     char bash_pattern[HA_BASH_TOK_SZ];
-    const char *pattern;
-    if (strcmp(tool, "Bash") == 0) {
+    ha_bash_paths_t bash_paths;
+    bool is_bash = strcmp(tool, "Bash") == 0;
+    const char *pattern = NULL;
+    const char *tool_path = NULL;
+    if (is_bash) {
         const char *cmd = ha_obj_str(tin, "command");
-        if (!ha_parse_bash_search_pattern(cmd, bash_pattern, sizeof(bash_pattern))) {
+        if (!ha_parse_bash_search(cmd, bash_pattern, sizeof(bash_pattern), bash_paths.toks,
+                                  &bash_paths)) {
             ha_tool_call_free(&call);
             yyjson_doc_free(doc);
             return NULL;
@@ -2065,11 +2555,12 @@ static char *ha_process(cbm_mcp_server_t *srv, const char *input_json, const cha
         pattern = bash_pattern;
     } else {
         pattern = ha_obj_str(tin, "pattern");
+        tool_path = ha_obj_str(tin, "path");
     }
     char token[HA_MAX_TOKEN + 1];
     bool have_token = ha_extract_token(pattern, token, sizeof(token));
-    ha_tool_call_free(&call);
     if (!have_token) {
+        ha_tool_call_free(&call);
         yyjson_doc_free(doc);
         return NULL;
     }
@@ -2077,11 +2568,33 @@ static char *ha_process(cbm_mcp_server_t *srv, const char *input_json, const cha
     char cwdbuf[4096];
     const char *cwd = ha_normalized_cwd_with_server(root, srv, cwdbuf, sizeof(cwdbuf));
     if (!cwd) {
+        ha_tool_call_free(&call);
         yyjson_doc_free(doc);
         return NULL;
     }
 
-    char *ctx = ha_resolve_and_query(srv, cwd, token);
+    char *ctx = NULL;
+    char project_root[4096];
+    char *project =
+        ha_resolve_indexed_project_with_root(srv, cwd, project_root, sizeof(project_root));
+    bool out_of_project = false;
+    if (project) {
+        if (is_bash) {
+            out_of_project = ha_bash_paths_all_outside(&bash_paths, project_root, cwd);
+        } else if (tool_path && tool_path[0]) {
+            out_of_project = ha_target_path_outside_project(project_root, cwd, tool_path, true,
+                                                            false, false, -1);
+        }
+        if (!out_of_project) {
+            ctx = ha_query_project(srv, project, token);
+        }
+        free(project);
+    }
+    ha_tool_call_free(&call);
+    if (out_of_project) {
+        yyjson_doc_free(doc);
+        return NULL;
+    }
     unsigned searches = 0U;
     char drift_context[HA_DRIFT_CONTEXT_CAP];
     const char *text = ctx;
