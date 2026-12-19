@@ -12710,6 +12710,48 @@ TEST(pipeline_http_client_import_skips_a_typed_only_variable) {
     PASS();
 }
 
+TEST(pipeline_ts_generic_tagged_template_calls_issue1975) {
+    char *tmp = th_mktempdir("cbm_ts_tag");
+    ASSERT_NOT_NULL(tmp);
+    write_temp_file(tmp, "lib.ts",
+                    "export function db<T>(s: TemplateStringsArray, ...args: unknown[]): T {\n"
+                    "  return args[0] as T;\n"
+                    "}\n"
+                    "export function userId() { return 1; }\n");
+    write_temp_file(tmp, "uses.ts",
+                    "import { db, userId } from './lib';\n"
+                    "type Row = { id: number };\n"
+                    "export function plain() { return db`SELECT 1`; }\n"
+                    "export async function generic() {\n"
+                    "  return await db<Row[]>`SELECT ${userId()}`;\n"
+                    "}\n"
+                    "export function scalar() { return db<Row>`SELECT 1`; }\n"
+                    "export function reference() { return db<Row[]>; }\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    bool plain = cross_file_call_exists(s, project, "plain", "db");
+    bool generic = cross_file_call_exists(s, project, "generic", "db");
+    bool nested = cross_file_call_exists(s, project, "generic", "userId");
+    bool scalar = cross_file_call_exists(s, project, "scalar", "db");
+    bool reference = cross_file_call_exists(s, project, "reference", "db");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_TRUE(plain);
+    ASSERT_TRUE(nested);
+    ASSERT_TRUE(generic);
+    ASSERT_TRUE(scalar);
+    ASSERT_FALSE(reference);
+    PASS();
+}
+
 /* Issue #1354: a method call on an instance built with `new ImportedClass()`
  * produced no CALLS edge (only the constructor edge), while the identical
  * shape in the class's own file resolved via lsp_ts_method. End to end:
@@ -43991,6 +44033,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_tsjs_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916);
     RUN_TEST(pipeline_http_client_import_skips_a_typed_only_variable);
+    RUN_TEST(pipeline_ts_generic_tagged_template_calls_issue1975);
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
     RUN_TEST(pipeline_ts_crossfile_field_type_method_call);
     RUN_TEST(pipeline_ts_crossfile_getter_chain_and_method_negative);

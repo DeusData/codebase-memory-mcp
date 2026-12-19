@@ -1610,6 +1610,43 @@ TEST(jsx_broken_markup_still_parse_partial_issue1736) {
     PASS();
 }
 
+/* #1975: Row[] triggered error recovery, while Row could silently parse as
+ * a pair of comparisons. Check the extracted calls as well as the flag. */
+TEST(ts_generic_tagged_templates_issue1975) {
+    const char *src = "type Row = { id: string };\n"
+                      "declare const db: any;\n"
+                      "async function query() {\n"
+                      "  await db<Row[]>`SELECT id FROM widgets`;\n"
+                      "  db<Row>`SELECT 1`;\n"
+                      "  db`SELECT 2`;\n"
+                      "  await db<Row[]>('SELECT 3');\n"
+                      "}\n";
+    const CBMLanguage langs[] = {CBM_LANG_TYPESCRIPT, CBM_LANG_TSX};
+    for (size_t i = 0; i < sizeof(langs) / sizeof(langs[0]); i++) {
+        CBMFileResult *r = do_extract(src, langs[i], langs[i] == CBM_LANG_TSX ? "q.tsx" : "q.ts");
+        ASSERT_NOT_NULL(r);
+        bool partial = r->parse_incomplete;
+        int calls = count_calls_named(r, "db");
+        cbm_free_result(r);
+        ASSERT_FALSE(partial);
+        ASSERT_EQ(calls, 4);
+    }
+    PASS();
+}
+
+TEST(ts_broken_tagged_template_still_partial_issue1975) {
+    CBMFileResult *r = do_extract("const bad = db<Row[]>`SELECT ${1 + }`;\n"
+                                  "function after() { return ok(); }\n",
+                                  CBM_LANG_TYPESCRIPT, "q.ts");
+    ASSERT_NOT_NULL(r);
+    bool partial = r->parse_incomplete;
+    int after = count_calls_named(r, "ok");
+    cbm_free_result(r);
+    ASSERT_TRUE(partial);
+    ASSERT_EQ(after, 1);
+    PASS();
+}
+
 /* ── #1748: C# 12 collection expressions in conditional branches ─────────────
  * The vendored tree-sitter-c-sharp (pin 88366631d598) predated upstream's
  * collection-expression support (#402, first released in v0.23.4): `[...]` was
@@ -2919,6 +2956,8 @@ SUITE(parse_coverage) {
     RUN_TEST(sql_dump_of_many_megabytes_is_indexed_not_timed_out_issue1735);
     RUN_TEST(jsx_lone_ampersand_is_not_parse_partial_issue1736);
     RUN_TEST(jsx_broken_markup_still_parse_partial_issue1736);
+    RUN_TEST(ts_generic_tagged_templates_issue1975);
+    RUN_TEST(ts_broken_tagged_template_still_partial_issue1975);
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);
