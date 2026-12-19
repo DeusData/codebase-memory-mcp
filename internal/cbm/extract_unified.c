@@ -3534,10 +3534,12 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
                 tf_module ? (CBMInvocationDescriptor){0} : handle_calls(ctx, node, spec, &state);
             if (ctx->language == CBM_LANG_DART && ctx->result->calls.count > calls_before) {
                 dart_call_facts(ctx, node, &state, calls_before);
-            } else if (ctx->language == CBM_LANG_HASKELL) {
+            } else if (ctx->language == CBM_LANG_HASKELL || ctx->language == CBM_LANG_LUA) {
                 for (int i = calls_before; i < ctx->result->calls.count; i++) {
                     CBMCall *call = &ctx->result->calls.items[i];
-                    if (call->callee_name && !strchr(call->callee_name, '.'))
+                    if (call->callee_name &&
+                        (ctx->language == CBM_LANG_LUA ? strchr(call->callee_name, '.') != NULL
+                                                       : !strchr(call->callee_name, '.')))
                         note_lexical_call_site(&state, i, call->site_start_byte, call->callee_name);
                 }
             }

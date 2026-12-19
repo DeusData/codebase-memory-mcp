@@ -553,6 +553,8 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
     }
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
     const cbm_gbuf_node_t *file_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
+    if (lang == CBM_LANG_LUA && def->label && !strcmp(def->label, "Module"))
+        cbm_pipeline_lua_file_export(ctx->gbuf, file_node, def);
     pd_add_file_doc(ctx->gbuf, file_node, file_doc);
     if (file_node && node_id > 0) {
         cbm_gbuf_insert_edge(ctx->gbuf, file_node->id, node_id, "DEFINES", "{}");

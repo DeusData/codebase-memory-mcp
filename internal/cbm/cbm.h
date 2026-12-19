@@ -608,7 +608,8 @@ typedef struct {
     uint32_t start_byte;
     const char *local_name;  // local alias or name
     const char *module_path; // resolved module path / QN
-    const char *member;      // ES named import: the exported name the local binds (`get` in
+    const char *member;      // Lua: literal require expression when used inline.
+                             // ES named import: the exported name the local binds (`get` in
                              // `import { get as navigate } from "axios"`); NULL otherwise
     bool is_default;         // ES default import (`import X from "Y"`), JS/TS only (#1916)
     bool type_checking_only; // Python: inside a module-level `if TYPE_CHECKING:` block --

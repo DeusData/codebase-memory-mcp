@@ -153,6 +153,17 @@ const char *cbm_import_target(const cbm_gbuf_t *gbuf, const char *project,
                               const cbm_gbuf_node_t *target, const char *local,
                               const char *member) {
     const char *qn = target->qualified_name;
+    /* The dependency is a Lua File, but propagated aliases need the
+     * definition prefix. A variable may already occupy that module QN. */
+    if (!member && target->label && !strcmp(target->label, "File") && target->file_path &&
+        cbm_language_for_filename(target->file_path) == CBM_LANG_LUA) {
+        const cbm_gbuf_node_t *decl =
+            pc_find_by_computed_qn(gbuf, project, target->file_path, NULL);
+        return decl && decl->file_path && decl->label && !strcmp(decl->label, "Module") &&
+                       !strcmp(decl->file_path, target->file_path)
+                   ? decl->qualified_name
+                   : "";
+    }
     if (member && target->label && target->file_path && strcmp(target->label, "Folder") == 0) {
         char file[CBM_SZ_1K];
         int len = snprintf(file, sizeof(file), "%s/index.ts", target->file_path);
@@ -1563,7 +1574,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     /* #725: suffix_match is language-agnostic and will attach a Python
      * Store.commit() call to a JS function named commit (or a Bash main
      * to a Python main). Drop that weak cross-language edge. */
-    if (cbm_suppress_cross_language_suffix_match(lang, target_node->file_path, res.strategy)) {
+    if (cbm_suppress_cross_language_suffix_match(lang, target_node->file_path, res.strategy) ||
+        cbm_pipeline_lua_private(lang, rel, target_node)) {
         /* Refusing the binding leaves the callee unresolved, and an
          * unresolved route-registration callee is still a registration:
          * `Route::get('/x', ...)` beside a JS `get`, `app.get('/x', h)`

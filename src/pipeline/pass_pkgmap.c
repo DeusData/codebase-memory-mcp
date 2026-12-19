@@ -4325,11 +4325,82 @@ static const cbm_gbuf_node_t *declared_module_file(const cbm_gbuf_t *graph, cons
                                                                                          : NULL;
 }
 
+/* Repository-relative Lua search roots. Never collapse a dotted name to
+ * its parent folder. Two different package layouts mean no unique answer. */
+static const cbm_gbuf_node_t *lua_module(const cbm_gbuf_t *graph, const char *project,
+                                         const char *module) {
+    char stem[CBM_SZ_1K], path[CBM_SZ_2K];
+    size_t len = strlen(module);
+    if (!len || len >= sizeof(stem) || module[0] == '.' || module[len - 1] == '.')
+        return NULL;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)module[i];
+        if (c == '.' && module[i + 1] != '.')
+            stem[i] = '/';
+        else if (isalnum(c) || c == '_' || c == '-')
+            stem[i] = (char)c;
+        else
+            return NULL;
+    }
+    stem[len] = '\0';
+    const char *roots[] = {"", "lua/", "runtime/lua/", NULL};
+    const char *tails[] = {".lua", "/init.lua", NULL};
+    const cbm_gbuf_node_t *found = NULL;
+    for (int i = 0; roots[i]; i++) {
+        for (int j = 0; tails[j]; j++) {
+            int n = snprintf(path, sizeof(path), "%s%s%s", roots[i], stem, tails[j]);
+            if (n <= 0 || (size_t)n >= sizeof(path))
+                return NULL;
+            const cbm_gbuf_node_t *file = cbm_pipeline_file_node(graph, project, path);
+            if (!file || !file->file_path || strcmp(file->file_path, path))
+                continue;
+            if (found)
+                return NULL;
+            found = file;
+        }
+    }
+    return found;
+}
+
+/* Reject the selected target without promoting a second namesake. */
+bool cbm_pipeline_lua_private(CBMLanguage lang, const char *rel, const cbm_gbuf_node_t *target) {
+    return lang == CBM_LANG_LUA && rel && target && target->label &&
+           !strcmp(target->label, "Function") && target->file_path &&
+           strcmp(rel, target->file_path) && target->properties_json &&
+           strstr(target->properties_json, "\"is_exported\":false");
+}
+
+/* A variable in pkg.lua may own the very same QN as pkg/client.lua's
+ * Module node. Persist the literal returned table on its unambiguous File. */
+void cbm_pipeline_lua_file_export(cbm_gbuf_t *graph, const cbm_gbuf_node_t *file,
+                                  const CBMDefinition *module) {
+    const char **kv = module->extra_props;
+    if (!file || !file->properties_json || !kv || !kv[0] || strcmp(kv[0], "lua_return_table") ||
+        !kv[1] || !kv[1][0])
+        return;
+    const char *props = file->properties_json;
+    size_t len = strlen(props);
+    if (len < 2 || len >= PKGMAP_PATH_BUF || props[len - 1] != '}' ||
+        strstr(props, "\"lua_return_table\""))
+        return;
+    /* Tree-sitter's bare Lua identifier needs no JSON escaping. */
+    for (const char *p = kv[1]; *p; p++)
+        if (!isalnum((unsigned char)*p) && *p != '_')
+            return;
+    char json[PKGMAP_PATH_BUF * 2];
+    int n = snprintf(json, sizeof(json), "%.*s%s\"lua_return_table\":\"%s\"}", (int)len - 1, props,
+                     len > 2 ? "," : "", kv[1]);
+    if (n > 0 && (size_t)n < sizeof(json))
+        cbm_gbuf_node_set_properties_json(graph, (cbm_gbuf_node_t *)file, json);
+}
+
 const cbm_gbuf_node_t *cbm_pipeline_declared_module(const cbm_gbuf_t *graph, const char *project,
                                                     const CBMHashTable *map, CBMLanguage lang,
                                                     const char *module) {
     if (!graph || !project || !module || !*module)
         return NULL;
+    if (lang == CBM_LANG_LUA)
+        return lua_module(graph, project, module);
     if (lang == CBM_LANG_ELIXIR) {
         /* Elixir can declare several modules per file. The graph indexes
          * defmodule by its full name, including the namespace. */
@@ -4364,7 +4435,7 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
     }
 
     if (language == CBM_LANG_ERLANG || language == CBM_LANG_ELIXIR ||
-        language == CBM_LANG_HASKELL) {
+        language == CBM_LANG_HASKELL || language == CBM_LANG_LUA) {
         const cbm_gbuf_node_t *node = cbm_pipeline_declared_module(
             ctx->gbuf, ctx->project_name, namespace_map, language, imp->module_path);
         return node && (!source_rel || strcmp(node->file_path, source_rel)) ? node : NULL;

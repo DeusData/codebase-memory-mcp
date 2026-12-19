@@ -298,7 +298,8 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
             /* #1928: the registry fallback is a bare-name guess — never let it
              * bind a reference across a language boundary (the LSP-backed
              * semantic branch above is not affected). */
-            if (tgt && cbm_suppress_cross_language_ref(lang, tgt->file_path)) {
+            if (tgt && (cbm_suppress_cross_language_ref(lang, tgt->file_path) ||
+                        cbm_pipeline_lua_private(lang, rel, tgt))) {
                 continue;
             }
             /* #1942/#1962/#2666: a bare Go or C reference can never denote

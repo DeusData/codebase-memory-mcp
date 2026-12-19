@@ -2067,6 +2067,8 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             const cbm_gbuf_node_t *file_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
             int64_t file_node_id = file_node ? file_node->id : 0;
             free(file_qn);
+            if (files[i].language == CBM_LANG_LUA)
+                cbm_pipeline_lua_file_export(ctx->gbuf, file_node, &result->defs.items[0]);
             pp_add_file_doc(ctx->gbuf, file_node, result->module_doc);
             /* Bounds the function-local detection to this file (pass_definitions.c). */
             size_t py_prefix_len = files[i].language == CBM_LANG_PYTHON
@@ -4190,7 +4192,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             }
         }
         if (target_node && source_node->id != target_node->id &&
-            cbm_suppress_cross_language_suffix_match(lang, target_node->file_path, res.strategy)) {
+            (cbm_suppress_cross_language_suffix_match(lang, target_node->file_path, res.strategy) ||
+             cbm_pipeline_lua_private(lang, rel, target_node))) {
             /* #725: same guard as pass_calls.c — do not emit a suffix_match
              * CALLS edge across a language boundary. A route registration
              * behind the refused binding still gets its Route. */
@@ -4393,7 +4396,8 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             /* #1928: the registry fallback is a bare-name guess — never let it
              * bind a reference across a language boundary. Mirrors the
              * sequential twin (pass_usages.c). */
-            if (tgt && cbm_suppress_cross_language_ref(lang, tgt->file_path)) {
+            if (tgt && (cbm_suppress_cross_language_ref(lang, tgt->file_path) ||
+                        cbm_pipeline_lua_private(lang, rel, tgt))) {
                 continue;
             }
             /* #1942/#1962/#2666: a bare Go or C reference can never denote

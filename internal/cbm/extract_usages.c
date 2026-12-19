@@ -1964,6 +1964,15 @@ static const char *lexical_binding_key(CBMExtractCtx *ctx, WalkState *state, con
     if (ctx->language == CBM_LANG_TCL && name[0] == '$') {
         name++;
     }
+    if (ctx->language == CBM_LANG_LUA) {
+        const char *dot = strchr(name, '.');
+        if (dot) {
+            char *receiver = cbm_arena_strndup(ctx->arena, name, (size_t)(dot - name));
+            if (!receiver && state)
+                state->lexical_binding_tracking_failed = true;
+            return receiver;
+        }
+    }
     if (!lexical_identifier_case_insensitive(ctx->language)) {
         return name;
     }
@@ -3007,7 +3016,7 @@ static const CBMLexicalScope *lexical_binding_scope_for_usage(const WalkState *s
                                     member_access);
 }
 
-/* Dart and Haskell: a bare call whose name a local binding hides at the call is locally
+/* A bare name or Lua receiver hidden by a local binding at the call is locally
  * bound (CBMCall.callee_is_locally_bound); a binding of the module is none.
  * When binding tracking failed (an allocation or a push failed, or too many
  * signatures nested), every kept call counts as bound, and no call of the file
@@ -3019,7 +3028,7 @@ static void finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
     if (state->lexical_binding_tracking_failed) {
         for (int i = 0; i < ctx->result->calls.count; i++) {
             ctx->result->calls.items[i].enclosing_class = CBM_CALL_CLASS_UNKNOWN;
-            if (ctx->language == CBM_LANG_HASKELL)
+            if (ctx->language == CBM_LANG_HASKELL || ctx->language == CBM_LANG_LUA)
                 ctx->result->calls.items[i].callee_is_locally_bound = true;
         }
     }
@@ -3066,7 +3075,10 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
         if (!binding_scope) {
             continue;
         }
-        usage->semantic_reference_blocked = true;
+        /* Lua receiver shadows veto a declared import only. The receiver
+         * can itself be a local alias of an exact qualified reference. */
+        if (ctx->language != CBM_LANG_LUA || !usage->is_member_access)
+            usage->semantic_reference_blocked = true;
         usage->semantic_reference_local_shadow = binding_scope->kind != CBM_LEXICAL_SCOPE_MODULE;
     }
 
@@ -3392,7 +3404,10 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
 
     bool python_scope_directive =
         ctx->language == CBM_LANG_PYTHON && python_scope_directive_kind(ctx, state, node) != 0;
-    if (python_scope_directive || is_binding_occurrence(ctx, node, spec, state)) {
+    bool lua_binding = ctx->language == CBM_LANG_LUA && !strcmp(ts_node_type(node), "identifier") &&
+                       !ts_node_is_null(ts_node_parent(node)) &&
+                       !strcmp(ts_node_type(ts_node_parent(node)), "variable_list");
+    if (python_scope_directive || lua_binding || is_binding_occurrence(ctx, node, spec, state)) {
         char *binding_name = reference_name(ctx, node);
         if (binding_name && binding_name[0] && !cbm_is_keyword(binding_name, ctx->language)) {
             record_lexical_binding(ctx, state, node, spec, binding_name, false);

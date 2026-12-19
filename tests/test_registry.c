@@ -4733,6 +4733,74 @@ TEST(resolve_import_lua_full_routes) {
     PASS();
 }
 
+TEST(crossfile_lua_module) {
+    char dir[256], db[320], path[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    snprintf(path, sizeof(path), "%s/pkg", dir);
+    ASSERT_EQ(cbm_mkdir(path), 0);
+    snprintf(path, sizeof(path), "%s/pkg/dup", dir);
+    ASSERT_EQ(cbm_mkdir(path), 0);
+    const char *provider = "local M = {}\nlocal Private = {}\nfunction M.open() end\n"
+                           "function Private.hidden() end\nreturn M\n";
+    tmb_write(dir, "pkg/client.lua", provider);
+    tmb_write(dir, "unrelated.lua",
+              "local inspect = 1\nfunction min(a,b) return b end\n"
+              "local function privateHelper() end\nfunction sameFile() privateHelper() end\n");
+    tmb_write(dir, "pkg.lua", "local client = {}\nreturn client\n");
+    tmb_write(dir, "pkg/dup.lua", provider);
+    tmb_write(dir, "pkg/dup/init.lua", provider);
+    tmb_write(
+        dir, "app.lua",
+        "local api = require('pkg.client')\nlocal dup = require('pkg.dup')\n"
+        "function smallest() return math.min(1,2) end\n"
+        "function accidental() return inspect() end\nfunction outside() privateHelper() end\n"
+        "function request() api.open() end\nfunction direct() require('pkg.client').open() end\n"
+        "function hidden() api.hidden() end\nfunction ambiguous() dup.open() end\n"
+        "function ref() return api.open end\n"
+        "function shadow(api) api.open() end\nfunction rebound() local api = {} api.open() end\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+            "nodes t ON t.id=e.target_id WHERE s.file_path='app.lua' AND "
+            "t.file_path='pkg/client.lua' AND e.type=?1 AND (?1<>'IMPORTS' OR t.label='File') AND "
+            "(?2 IS NULL OR (s.name=?2 AND t.name='M.open' AND "
+            "(?1<>'CALLS' OR json_extract(e.properties,'$.strategy')='declared_module')))";
+        int imports = tmb_int(db, sql, "IMPORTS", NULL);
+        int aliases = tmb_int(
+            db,
+            "SELECT count(DISTINCT coalesce(json_extract(e.properties,'$.local_name'),'')) "
+            "FROM edges e JOIN nodes t ON t.id=e.target_id WHERE e.type='IMPORTS' AND "
+            "t.file_path=?1 AND coalesce(json_extract(e.properties,'$.local_name'),'') IN ('',?2)",
+            "pkg/client.lua", "api");
+        int local = tmb_calls(db, "sameFile", "privateHelper");
+        int named = tmb_int(db, sql, "CALLS", "request");
+        int direct = tmb_int(db, sql, "CALLS", "direct");
+        int ref = tmb_int(db, sql, "USAGE", "ref");
+        int wrong = tmb_int(
+            db,
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+            "nodes t ON t.id=e.target_id WHERE s.file_path=?1 AND s.file_path<>t.file_path "
+            "AND ((e.type='IMPORTS' AND t.file_path<>?2) OR (e.type IN ('CALLS','USAGE') "
+            "AND (s.name IN ('hidden','ambiguous','shadow','rebound') OR t.file_path<>?2)))",
+            "app.lua", "pkg/client.lua");
+        if (rc || (parallel && workers <= 1) || local != 1 || imports != 2 || aliases != 2 || named != 1 ||
+            direct != 1 || ref != 1 || wrong) {
+            printf("\n Lua modules workers %d imports %d named %d direct %d ref %d wrong %d\n",
+                   workers, imports, named, direct, ref, wrong);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_hint) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -6404,6 +6472,7 @@ SUITE(registry) {
     RUN_TEST(resolve_import_package_method_decoy);
     RUN_TEST(resolve_import_package_exports);
     RUN_TEST(resolve_import_lua_full_routes);
+    RUN_TEST(crossfile_lua_module);
     RUN_TEST(crossfile_hint);
     RUN_TEST(crossfile_constructed_field);
     RUN_TEST(crossfile_nested_package_base);

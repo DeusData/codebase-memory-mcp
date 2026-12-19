@@ -5943,6 +5943,42 @@ cbm_resolution_t cbm_registry_resolve_base(const cbm_registry_t *r, const char *
                                 import_map_count, true, lang);
 }
 
+/* Literal module bindings run first. A name-only fallback cannot
+ * change the receiver, e.g. math.min to X.min. */
+static bool lua_receiver_mismatch(const cbm_registry_t *r, const char *module, const char *name,
+                                  const cbm_resolution_t *res) {
+    if (!name || !res->qualified_name || !res->strategy ||
+        (strcmp(res->strategy, "suffix_match") && strcmp(res->strategy, "unique_name")))
+        return false;
+    /* A local variable of a different file cannot supply a missing
+     * callable or reference. Preserve exact bindings and same-file names. */
+    const char *label = cbm_registry_label_of(r, res->qualified_name);
+    if (label && !strcmp(label, "Variable")) {
+        const char *sep = strrchr(res->qualified_name, '.');
+        size_t len = module ? strlen(module) : 0;
+        return !sep || !len || (size_t)(sep - res->qualified_name) != len ||
+               strncmp(module, res->qualified_name, len);
+    }
+    if (!strchr(name, '.'))
+        return false;
+    /* A third-party library may publish M.func as package.func.
+     * Without export evidence, restrict this veto to the standard tables. */
+    static const char *const libs[] = {"math.",      "string.",  "table.", "io.",   "os.",
+                                       "coroutine.", "package.", "debug.", "utf8.", NULL};
+    bool standard = false;
+    for (int i = 0; libs[i]; i++)
+        if (!strncmp(name, libs[i], strlen(libs[i]))) {
+            standard = true;
+            break;
+        }
+    if (!standard)
+        return false;
+    size_t len = strlen(res->qualified_name);
+    size_t tail = strlen(name);
+    return len <= tail || res->qualified_name[len - tail - 1] != '.' ||
+           strcmp(res->qualified_name + len - tail, name);
+}
+
 cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *ref_name,
                                           const char *module_qn, const char **import_map_keys,
                                           const char **import_map_vals, int import_map_count,
@@ -5955,6 +5991,8 @@ cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *r
         res = vb_resolve_folded(r, res, ref_name, module_qn, import_map_keys, import_map_vals,
                                 import_map_count, scope_len, false, CBM_LANG_COUNT, caller_test);
     }
+    if (lang == CBM_LANG_LUA && lua_receiver_mismatch(r, module_qn, ref_name, &res))
+        return empty_result();
     return res;
 }
 
@@ -5969,6 +6007,8 @@ static bool weak_call_incompatible(const cbm_registry_t *r, CBMLanguage lang, co
         (strcmp(res->strategy, "suffix_match") && strcmp(res->strategy, "unique_name")))
         return false;
     const char *dot = strrchr(callee, '.');
+    if (lang == CBM_LANG_LUA)
+        return lua_receiver_mismatch(r, module, callee, res);
     if (lang == CBM_LANG_JAVA)
         return dot && dot > callee && dot[-1] == ')';
     bool bare = !dot && !strchr(callee, ':') && !strchr(callee, '$') && !strstr(callee, "->");

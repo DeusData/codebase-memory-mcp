@@ -139,7 +139,7 @@ typedef struct {
     bool hides_members;
 } CBMLexicalBinding;
 
-/* Dart and Haskell: a bare call as the walk met it, for the end of the walk to set its
+/* Dart and Haskell bare calls and Lua receivers, for the walk to set the
  * locally-bound flag once every binding is known: the call's index in the
  * file's calls, the lexical scope and byte position of its name. */
 typedef struct {
@@ -247,7 +247,7 @@ typedef struct {
     int usage_start_index;
     int call_start_index;
     bool lexical_binding_tracking_failed;
-    /* Bare calls of this walk (CBMLexicalCallSite), and the Dart file's
+    /* Call sites of this walk (CBMLexicalCallSite), and the Dart file's
      * class-like definitions sorted by QN with the last QN looked up and its
      * fact (CBMCall.enclosing_class), built at the first call in a class. */
     CBMLexicalCallSite *lexical_call_sites;

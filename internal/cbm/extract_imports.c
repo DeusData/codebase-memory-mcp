@@ -2421,11 +2421,41 @@ static void lua_import(CBMExtractCtx *ctx, TSNode node) {
     if (!path || !*path) {
         return;
     }
-    CBMImport imp = {.local_name = lua_require_alias(ctx, node), .module_path = path};
+    CBMImport imp = {.local_name = lua_require_alias(ctx, node),
+                     .module_path = path,
+                     .start_byte = ts_node_start_byte(node),
+                     .vis = CBM_VIS_NAMED};
+    TSNode parent = ts_node_parent(node);
+    if (!imp.local_name && !ts_node_is_null(parent) &&
+        !strcmp(ts_node_type(parent), "dot_index_expression"))
+        imp.member = cbm_node_text(ctx->arena, node, ctx->source);
     cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
 }
 
+/* Only a top-level return of one identifier identifies the exported table.
+ * A similarly named function on another table in the file is private. */
+static void lua_return_table(CBMExtractCtx *ctx) {
+    TSNode ret = cbm_find_child_by_kind(ctx->root, "return_statement");
+    if (ts_node_is_null(ret) || ts_node_has_error(ret) || !ctx->result->defs.count)
+        return;
+    TSNode list = cbm_find_child_by_kind(ret, "expression_list");
+    if (ts_node_is_null(list) || ts_node_named_child_count(list) != 1)
+        return;
+    TSNode id = ts_node_named_child(list, 0);
+    CBMDefinition *module = &ctx->result->defs.items[0];
+    if (strcmp(ts_node_type(id), "identifier") || !module->label ||
+        strcmp(module->label, "Module") || module->extra_props)
+        return;
+    const char **props = cbm_arena_calloc(ctx->arena, 3 * sizeof(*props));
+    if (props) {
+        props[0] = "lua_return_table";
+        props[1] = cbm_node_text(ctx->arena, id, ctx->source);
+        module->extra_props = props;
+    }
+}
+
 static void parse_lua_imports(CBMExtractCtx *ctx) {
+    lua_return_table(ctx);
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
     for (;;) {
         TSNode node = ts_tree_cursor_current_node(&cursor);

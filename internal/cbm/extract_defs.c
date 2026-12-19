@@ -4380,8 +4380,11 @@ static bool jvm_cs_is_exported(TSNode decl, const char *source, CBMLanguage lang
 }
 
 /* is_exported of a definition declared by `decl`: Java and C# read the access
- * keywords, every other language keeps the name rule of cbm_is_exported. */
+ * keywords. Lua local functions are private to the file. */
 static bool def_is_exported(const CBMExtractCtx *ctx, TSNode decl, const char *name) {
+    if (ctx->language == CBM_LANG_LUA && !strcmp(ts_node_type(decl), "function_declaration") &&
+        !ts_node_is_null(cbm_find_child_by_kind(decl, "local")))
+        return false;
     if (ctx->language == CBM_LANG_ZIG) {
         if (!ts_node_is_null(cbm_zig_container_name(decl)))
             decl = ts_node_parent(decl);
