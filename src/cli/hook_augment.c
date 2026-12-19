@@ -1366,11 +1366,11 @@ static bool ha_is_cmd_sep(char c) {
     return c == ';' || c == '&' || c == '|' || c == '\n';
 }
 
-static bool ha_all_digits(const char *s, int len) {
-    if (len <= 0) {
+static bool ha_all_digits(const char *s, size_t len) {
+    if (len == 0U) {
         return false;
     }
-    for (int i = 0; i < len; i++) {
+    for (size_t i = 0U; i < len; i++) {
         if (!isdigit((unsigned char)s[i])) {
             return false;
         }
@@ -1378,8 +1378,8 @@ static bool ha_all_digits(const char *s, int len) {
     return true;
 }
 
-static void ha_tok_append(ha_bash_tok_t *tok, int *dlen, char c) {
-    if (*dlen < HA_BASH_TOK_SZ - 1) {
+static void ha_tok_append(ha_bash_tok_t *tok, size_t *dlen, char c) {
+    if (*dlen < HA_BASH_TOK_SZ - 1U) {
         tok->text[(*dlen)++] = c;
     } else {
         tok->truncated = true;
@@ -1434,7 +1434,7 @@ static int ha_tokenize(const char *cmd, ha_bash_tok_t *toks, int max, bool *more
         ha_bash_tok_t *tok = &toks[n];
         memset(tok, 0, sizeof(*tok));
         tok->glob_pos = -1;
-        int dlen = 0;
+        size_t dlen = 0U;
         bool in_redir = false;
         bool redir_op_done = false;
         while (*p && !isspace((unsigned char)*p)) {
@@ -1539,9 +1539,9 @@ static int ha_tokenize(const char *cmd, ha_bash_tok_t *toks, int max, bool *more
                 p++;
             }
         }
-        tok->text[dlen] = '\0';
+        tok->text[dlen < HA_BASH_TOK_SZ ? dlen : HA_BASH_TOK_SZ - 1U] = '\0';
         tok->is_redir = in_redir;
-        if (dlen > 0 || tok->quoted)
+        if (dlen > 0U || tok->quoted)
             n++;
     }
     return n;
