@@ -3674,6 +3674,27 @@ static int posix_path_names_inode(int directory_fd, const char *base_name, dev_t
     return S_ISREG(by_path.st_mode) && by_path.st_dev == device && by_path.st_ino == inode ? 1 : 0;
 }
 
+/* utimensat changes the socket ctime recorded in .sock.identity for close and
+ * stale cleanup. futimens on the listening fd fails on macOS and does not
+ * refresh the published filesystem entry on Linux. */
+static int posix_touch_verify_socket_pair(const cbm_daemon_ipc_listener_t *listener) {
+    const char *names[] = {listener->socket_name, listener->socket_anchor_name};
+    int result = 1;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        struct stat status;
+        posix_socket_identity_t identity;
+        int intact;
+        if (fstatat(listener->dir_fd, names[i], &status, AT_SYMLINK_NOFOLLOW) != 0) {
+            intact = errno == ENOENT || errno == ENOTDIR ? 0 : -1;
+        } else {
+            intact = status.st_nlink == 2 && posix_socket_identity_from_stat(&status, &identity) &&
+                     posix_socket_identity_equal(&identity, &listener->socket_identity);
+        }
+        result = posix_touch_fold(result, intact);
+    }
+    return result;
+}
+
 static int posix_held_file_touch(int directory_fd, const char *base_name, int fd) {
     struct stat by_handle;
     if (fstat(fd, &by_handle) != 0) {
@@ -3738,7 +3759,8 @@ int cbm_daemon_ipc_listener_touch(cbm_daemon_ipc_listener_t *listener,
                                                                     guards[i]->legacy_fd));
         }
     }
-    return posix_touch_fold(result, posix_identity_marker_touch(listener));
+    result = posix_touch_fold(result, posix_identity_marker_touch(listener));
+    return posix_touch_fold(result, posix_touch_verify_socket_pair(listener));
 }
 
 int cbm_daemon_ipc_accept(cbm_daemon_ipc_listener_t *listener, uint32_t timeout_ms,
