@@ -301,6 +301,11 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
                                                   const char *scope_qn, bool caller_test);
+/* JS/TS lexical ownership check for the plain CALLS fallback in both resolvers. */
+bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const CBMCall *call,
+                                const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
+                                const cbm_resolution_t *res, const char **keys, const char **vals,
+                                int count);
 /* JS/TS #3406: a bare callee a flat `const { m: c } = require('./x')` binds (in
  * `imports`) is member `m` of `x` or nothing. True when it claims the call, with
  * the answer in `res` (empty when the member is absent or `c` is shadowed). */
