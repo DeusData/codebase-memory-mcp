@@ -3598,6 +3598,39 @@ static const char *extract_positional_url(CBMExtractCtx *ctx, TSNode arg, const 
 }
 
 // Extract URL/topic from keyword or positional args.
+/* sarama's NewConsumerGroup / NewConsumerGroupFromClient take a consumer group
+ * ID, never a topic (#2539). True for such a call on a package this file
+ * imports from a sarama module, under whatever name. A project package's
+ * function of the same name is another matter. */
+static bool go_consumer_group_id_call(const CBMExtractCtx *ctx, const char *callee) {
+    static const char *const names[] = {".NewConsumerGroup", ".NewConsumerGroupFromClient"};
+    if (ctx->language != CBM_LANG_GO || !callee) {
+        return false;
+    }
+    const char *dot = strchr(callee, '.');
+    if (!dot || strchr(dot + 1, '.')) {
+        return false;
+    }
+    bool named = false;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        named = named || strcmp(dot, names[i]) == 0;
+    }
+    if (!named) {
+        return false;
+    }
+    size_t root_len = (size_t)(dot - callee);
+    const CBMImportArray *imports = &ctx->result->imports;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->local_name && imp->module_path && strlen(imp->local_name) == root_len &&
+            strncmp(imp->local_name, callee, root_len) == 0 &&
+            strstr(imp->module_path, "sarama") != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static const char *extract_url_or_topic_arg(CBMExtractCtx *ctx, TSNode args,
                                             const char *callee_name) {
     url_context_t uc = {callee_name, -1};
@@ -5490,7 +5523,9 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                 }
             }
             if (!ts_node_is_null(args)) {
-                call.first_string_arg = extract_url_or_topic_arg(ctx, args, call.callee_name);
+                call.first_string_arg = go_consumer_group_id_call(ctx, call.callee_name)
+                                            ? NULL
+                                            : extract_url_or_topic_arg(ctx, args, call.callee_name);
                 if (call.first_string_arg) {
                     call.http_method = js_config_object_method(ctx, args, call.callee_name);
                 }
