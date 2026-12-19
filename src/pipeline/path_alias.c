@@ -182,11 +182,10 @@ static int cmp_scope_by_specificity(const void *a, const void *b) {
 
 /* ── tsconfig.json / jsconfig.json loader ──────────────────────── */
 
-/* Parse compilerOptions.paths and compilerOptions.baseUrl into an alias map.
- * dir_prefix is the directory of the config file relative to the repo root
- * (e.g. "apps/manager", or "" for repo root). Returns NULL if the file is
- * missing, malformed, or has neither a usable paths block nor a baseUrl. */
-static cbm_path_alias_map_t *load_tsconfig_file(const char *abs_path, const char *dir_prefix) {
+/* Read a tsconfig/jsconfig (JSONC: comments, trailing commas) into a
+ * document the caller frees, or NULL when it is missing, empty, too large or
+ * malformed. */
+static yyjson_doc *read_config_doc(const char *abs_path) {
     FILE *f = cbm_fopen(abs_path, "r");
     if (!f) {
         return NULL;
@@ -210,26 +209,97 @@ static cbm_path_alias_map_t *load_tsconfig_file(const char *abs_path, const char
     yyjson_read_flag flg = YYJSON_READ_ALLOW_COMMENTS | YYJSON_READ_ALLOW_TRAILING_COMMAS;
     yyjson_doc *doc = yyjson_read(buf, nread, flg);
     cbm_free(ALIAS_MEM, buf);
-    if (!doc) {
-        return NULL;
+    return doc;
+}
+
+/* Fill one alias entry from a "paths" key and its first target. */
+static void fill_alias_entry(cbm_path_alias_t *entry, const char *alias_pattern,
+                             const char *target_pattern, const char *dir_prefix) {
+    const char *star = strchr(alias_pattern, '*');
+    if (star) {
+        entry->has_wildcard = true;
+        entry->alias_prefix = alias_strndup(alias_pattern, (size_t)(star - alias_pattern));
+        entry->alias_suffix = cbm_mem_strdup(ALIAS_MEM, star + SKIP_ONE);
+    } else {
+        entry->has_wildcard = false;
+        entry->alias_prefix = cbm_mem_strdup(ALIAS_MEM, alias_pattern);
+        entry->alias_suffix = cbm_mem_strdup(ALIAS_MEM, "");
     }
+    const char *tstar = strchr(target_pattern, '*');
+    if (tstar) {
+        char *pre = alias_strndup(target_pattern, (size_t)(tstar - target_pattern));
+        entry->target_prefix = resolve_target_relative(dir_prefix, pre);
+        cbm_free(ALIAS_MEM, pre);
+        entry->target_suffix = cbm_mem_strdup(ALIAS_MEM, tstar + SKIP_ONE);
+    } else {
+        entry->target_prefix = resolve_target_relative(dir_prefix, target_pattern);
+        entry->target_suffix = cbm_mem_strdup(ALIAS_MEM, "");
+    }
+}
+
+/* Populate map->entries from a compilerOptions.paths object. False only on
+ * allocation failure; the caller then frees the map. */
+static bool fill_alias_entries(cbm_path_alias_map_t *map, yyjson_val *paths_obj,
+                               const char *abs_path, const char *dir_prefix) {
+    if (!paths_obj || !yyjson_is_obj(paths_obj)) {
+        return true;
+    }
+    size_t obj_size = yyjson_obj_size(paths_obj);
+    bool capped = obj_size > CBM_PATH_ALIAS_MAX_ENTRIES;
+    int capacity = (int)(capped ? (size_t)CBM_PATH_ALIAS_MAX_ENTRIES : obj_size);
+    if (capacity <= 0) {
+        return true;
+    }
+    map->entries = cbm_calloc(ALIAS_MEM, (size_t)capacity * sizeof(cbm_path_alias_t));
+    if (!map->entries) {
+        return false;
+    }
+    yyjson_val *key;
+    yyjson_obj_iter iter = yyjson_obj_iter_with(paths_obj);
+    while ((key = yyjson_obj_iter_next(&iter)) != NULL && map->count < capacity) {
+        yyjson_val *val = yyjson_obj_iter_get_val(key);
+        const char *alias_pattern = yyjson_get_str(key);
+        if (!alias_pattern || !yyjson_is_arr(val) || yyjson_arr_size(val) == 0) {
+            continue;
+        }
+        const char *target_pattern = yyjson_get_str(yyjson_arr_get_first(val));
+        if (!target_pattern) {
+            continue;
+        }
+        fill_alias_entry(&map->entries[map->count], alias_pattern, target_pattern, dir_prefix);
+        map->count++;
+    }
+    if (capped) {
+        cbm_log_warn("path_alias.entries.cap_hit", "config", abs_path, "kept",
+                     /* itoa via thread-local buffer would be tidier; keep simple */
+                     "256_of_more");
+    }
+    qsort(map->entries, (size_t)map->count, sizeof(cbm_path_alias_t),
+          cmp_alias_entry_by_specificity);
+    return true;
+}
+
+/* Parse compilerOptions.paths and compilerOptions.baseUrl of an already read
+ * config into an alias map. dir_prefix is the directory of the config file
+ * relative to the repo root (e.g. "apps/manager", or "" for repo root).
+ * Returns NULL if the config has neither a usable paths block nor a baseUrl.
+ * The caller keeps ownership of doc. */
+static cbm_path_alias_map_t *load_tsconfig_doc(yyjson_doc *doc, const char *abs_path,
+                                               const char *dir_prefix) {
     yyjson_val *root = yyjson_doc_get_root(doc);
     yyjson_val *compiler_opts = yyjson_obj_get(root, "compilerOptions");
     if (!compiler_opts) {
-        yyjson_doc_free(doc);
         return NULL;
     }
     yyjson_val *base_url_val = yyjson_obj_get(compiler_opts, "baseUrl");
     const char *base_url_str = base_url_val ? yyjson_get_str(base_url_val) : NULL;
     yyjson_val *paths_obj = yyjson_obj_get(compiler_opts, "paths");
     if (!paths_obj && !base_url_str) {
-        yyjson_doc_free(doc);
         return NULL;
     }
 
     cbm_path_alias_map_t *map = cbm_calloc(ALIAS_MEM, sizeof(*map));
     if (!map) {
-        yyjson_doc_free(doc);
         return NULL;
     }
 
@@ -240,64 +310,22 @@ static cbm_path_alias_map_t *load_tsconfig_file(const char *abs_path, const char
         map->base_url = cbm_mem_strdup(ALIAS_MEM, dir_prefix);
     }
 
-    if (paths_obj && yyjson_is_obj(paths_obj)) {
-        size_t obj_size = yyjson_obj_size(paths_obj);
-        bool capped = obj_size > CBM_PATH_ALIAS_MAX_ENTRIES;
-        int capacity = (int)(capped ? (size_t)CBM_PATH_ALIAS_MAX_ENTRIES : obj_size);
-        if (capacity > 0) {
-            map->entries = cbm_calloc(ALIAS_MEM, (size_t)capacity * sizeof(cbm_path_alias_t));
-            if (!map->entries) {
-                cbm_free(ALIAS_MEM, map->base_url);
-                cbm_free(ALIAS_MEM, map);
-                yyjson_doc_free(doc);
-                return NULL;
-            }
-            yyjson_val *key;
-            yyjson_obj_iter iter = yyjson_obj_iter_with(paths_obj);
-            while ((key = yyjson_obj_iter_next(&iter)) != NULL && map->count < capacity) {
-                yyjson_val *val = yyjson_obj_iter_get_val(key);
-                const char *alias_pattern = yyjson_get_str(key);
-                if (!alias_pattern || !yyjson_is_arr(val) || yyjson_arr_size(val) == 0) {
-                    continue;
-                }
-                const char *target_pattern = yyjson_get_str(yyjson_arr_get_first(val));
-                if (!target_pattern) {
-                    continue;
-                }
-                cbm_path_alias_t *entry = &map->entries[map->count];
-                const char *star = strchr(alias_pattern, '*');
-                if (star) {
-                    entry->has_wildcard = true;
-                    entry->alias_prefix =
-                        alias_strndup(alias_pattern, (size_t)(star - alias_pattern));
-                    entry->alias_suffix = cbm_mem_strdup(ALIAS_MEM, star + 1);
-                } else {
-                    entry->has_wildcard = false;
-                    entry->alias_prefix = cbm_mem_strdup(ALIAS_MEM, alias_pattern);
-                    entry->alias_suffix = cbm_mem_strdup(ALIAS_MEM, "");
-                }
-                const char *tstar = strchr(target_pattern, '*');
-                if (tstar) {
-                    char *pre = alias_strndup(target_pattern, (size_t)(tstar - target_pattern));
-                    entry->target_prefix = resolve_target_relative(dir_prefix, pre);
-                    cbm_free(ALIAS_MEM, pre);
-                    entry->target_suffix = cbm_mem_strdup(ALIAS_MEM, tstar + 1);
-                } else {
-                    entry->target_prefix = resolve_target_relative(dir_prefix, target_pattern);
-                    entry->target_suffix = cbm_mem_strdup(ALIAS_MEM, "");
-                }
-                map->count++;
-            }
-            if (capped) {
-                cbm_log_warn("path_alias.entries.cap_hit", "config", abs_path, "kept",
-                             /* itoa via thread-local buffer would be tidier; keep simple */
-                             "256_of_more");
-            }
-            qsort(map->entries, (size_t)map->count, sizeof(cbm_path_alias_t),
-                  cmp_alias_entry_by_specificity);
-        }
+    if (!fill_alias_entries(map, paths_obj, abs_path, dir_prefix)) {
+        cbm_free(ALIAS_MEM, map->base_url);
+        cbm_free(ALIAS_MEM, map);
+        return NULL;
     }
+    return map;
+}
 
+/* Load one config file's alias map, or NULL when it is missing, malformed or
+ * has no usable map. */
+static cbm_path_alias_map_t *load_tsconfig_file(const char *abs_path, const char *dir_prefix) {
+    yyjson_doc *doc = read_config_doc(abs_path);
+    if (!doc) {
+        return NULL;
+    }
+    cbm_path_alias_map_t *map = load_tsconfig_doc(doc, abs_path, dir_prefix);
     yyjson_doc_free(doc);
     return map;
 }
@@ -329,6 +357,10 @@ void cbm_path_alias_collection_free(cbm_path_alias_collection_t *coll) {
         free_alias_map(coll->scopes[i].map);
     }
     cbm_free(ALIAS_MEM, coll->scopes);
+    for (int i = 0; i < coll->solution_ref_count; i++) {
+        cbm_free(ALIAS_MEM, coll->solution_refs[i]);
+    }
+    cbm_free(ALIAS_MEM, coll->solution_refs);
     cbm_free(ALIAS_MEM, coll);
 }
 
@@ -460,6 +492,241 @@ static void find_alias_files(const char *abs_dir, const char *rel_dir, alias_con
     cbm_closedir(d);
 }
 
+/* ── Solution-style tsconfig references ────────────────────────── */
+
+/* A root config with "files": [] and "references" to sibling configs owns no
+ * sources itself. Each referenced sibling that has a paths map governs the
+ * single literal directory it includes, nothing else. A literal file include
+ * that does not exist in the snapshot (vite.config.ts without that file)
+ * claims nothing yet still proves the sibling cannot own another path. Any
+ * other unproven shape (glob, exclude, files, extends, several includes, a
+ * backslash in an include, overlap, a missing or unreadable sibling config,
+ * a link or an unreadable include path) yields no reference-derived scope
+ * for the whole solution: ownership is never guessed or taken from reference
+ * order. Only forward-slash spellings are accepted. The names
+ * of the referenced siblings are recorded regardless, so a later edit or
+ * removal of one is recognised as an alias config change. */
+enum { ALIAS_MAX_REFS = 16, ALIAS_ONE_INCLUDE = 1, JSON_EXT_LEN = sizeof(".json") - SKIP_ONE };
+
+/* INC_ABSENT: a literal include that is proven not to exist. */
+typedef enum { INC_DIR, INC_FILE, INC_ABSENT } alias_include_kind_t;
+
+typedef struct {
+    alias_include_kind_t kind;
+    char include_rel[CBM_SZ_256]; /* repo-relative literal include, no trailing '/' */
+    char config_rel[CBM_SZ_256];  /* repo-relative sibling config */
+    cbm_path_alias_map_t *map;    /* sibling's own map (targets relative to its config) */
+} alias_ref_t;
+
+static bool is_path_under(const char *path, const char *dir) {
+    size_t n = strlen(dir);
+    return strncmp(path, dir, n) == 0 && (path[n] == '/' || path[n] == '\0');
+}
+
+/* Classify an include that exists, or is proven absent, as a plain directory
+ * or regular file; unknown for a link or anything else. */
+static bool include_kind_of(const char *abs, alias_include_kind_t *kind) {
+    cbm_path_info_t info;
+    int status = cbm_path_info_utf8(abs, &info);
+    if (status == CBM_PATH_INFO_ABSENT) {
+        *kind = INC_ABSENT;
+        return true;
+    }
+    if (status != CBM_PATH_INFO_OK || info.is_symlink) {
+        return false;
+    }
+    *kind = info.is_directory ? INC_DIR : INC_FILE;
+    return info.is_directory || info.is_regular;
+}
+
+/* Record the one literal include of a sibling config in ref (kind and
+ * include_rel). False when the shape is unsupported or ownership unprovable. */
+static bool classify_sibling_include(const char *repo_path, const char *dir_rel, yyjson_val *root,
+                                     char *const *excluded_dirs, int excluded_count,
+                                     alias_ref_t *ref) {
+    yyjson_val *include = yyjson_obj_get(root, "include");
+    const char *inc = yyjson_arr_size(include) == ALIAS_ONE_INCLUDE
+                          ? yyjson_get_str(yyjson_arr_get_first(include))
+                          : NULL;
+    if (!inc || inc[0] == '/' || strstr(inc, "..") || strpbrk(inc, "*?[{\\") ||
+        yyjson_obj_get(root, "files") || yyjson_obj_get(root, "exclude") ||
+        yyjson_obj_get(root, "extends")) {
+        return false;
+    }
+    char *rel = resolve_target_relative(dir_rel, inc);
+    size_t len = rel ? strlen(rel) : 0;
+    while (len > 0 && rel[len - SKIP_ONE] == '/') {
+        rel[--len] = '\0';
+    }
+    bool ok = len > 0 && len < sizeof(ref->include_rel) &&
+              !cbm_pipeline_relpath_is_excluded(rel, excluded_dirs, excluded_count);
+    if (ok) {
+        char inc_abs[CBM_SZ_512];
+        snprintf(inc_abs, sizeof(inc_abs), "%s/%s", repo_path, rel);
+        ok = include_kind_of(inc_abs, &ref->kind);
+        snprintf(ref->include_rel, sizeof(ref->include_rel), "%s", rel);
+    }
+    cbm_free(ALIAS_MEM, rel);
+    return ok;
+}
+
+/* Fill ref from a referenced sibling. False when ownership is not provable:
+ * a missing or malformed config, an unsupported shape, an include that is a
+ * link or cannot be inspected. A literal include that is proven absent is
+ * recorded as INC_ABSENT and claims nothing. */
+static bool read_sibling_ref(const char *repo_path, const char *dir_rel, const char *name,
+                             char *const *excluded_dirs, int excluded_count, alias_ref_t *ref) {
+    char abs[CBM_SZ_512];
+    snprintf(ref->config_rel, sizeof(ref->config_rel), "%s%s%s", dir_rel, dir_rel[0] ? "/" : "",
+             name);
+    snprintf(abs, sizeof(abs), "%s/%s", repo_path, ref->config_rel);
+    yyjson_doc *doc = read_config_doc(abs);
+    if (!doc) {
+        return false;
+    }
+    bool ok = classify_sibling_include(repo_path, dir_rel, yyjson_doc_get_root(doc), excluded_dirs,
+                                       excluded_count, ref);
+    if (ok) {
+        ref->map = load_tsconfig_doc(doc, abs, dir_rel);
+    }
+    yyjson_doc_free(doc);
+    return ok;
+}
+
+/* The claims must be disjoint: no equal or nested paths. An existing file
+ * only conflicts inside a claimed directory; an absent include may still
+ * become either kind, so it conflicts in both directions. */
+static bool alias_refs_disjoint(const alias_ref_t *refs, int n) {
+    for (int i = 0; i < n; i++) {
+        for (int j = i + SKIP_ONE; j < n; j++) {
+            bool i_wide = refs[i].kind != INC_FILE;
+            bool j_wide = refs[j].kind != INC_FILE;
+            if (strcmp(refs[i].include_rel, refs[j].include_rel) == 0 ||
+                (i_wide && is_path_under(refs[j].include_rel, refs[i].include_rel)) ||
+                (j_wide && is_path_under(refs[i].include_rel, refs[j].include_rel))) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Append a scope, taking ownership of map on success. A NULL map only
+ * records config_rel as a semantic input (a solution config whose edit can
+ * change what its siblings own); lookups skip it. */
+static bool add_scope(cbm_path_alias_collection_t *coll, const char *dir_prefix,
+                      const char *config_rel, cbm_path_alias_map_t *map) {
+    cbm_path_alias_scope_t *grown = cbm_realloc(
+        ALIAS_MEM, coll->scopes, (size_t)(coll->count + CBM_ALLOC_ONE) * sizeof(*coll->scopes));
+    if (!grown) {
+        return false;
+    }
+    coll->scopes = grown;
+    char *dir_copy = cbm_mem_strdup(ALIAS_MEM, dir_prefix);
+    char *config_copy = cbm_mem_strdup(ALIAS_MEM, config_rel);
+    if (!dir_copy || !config_copy) {
+        cbm_free(ALIAS_MEM, dir_copy);
+        cbm_free(ALIAS_MEM, config_copy);
+        return false;
+    }
+    coll->scopes[coll->count].dir_prefix = dir_copy;
+    coll->scopes[coll->count].source_rel_path = config_copy;
+    coll->scopes[coll->count].map = map;
+    coll->count++;
+    return true;
+}
+
+/* Record a referenced sibling config (repo-relative) for change
+ * classification. Best effort: an allocation failure only loses the record. */
+static void add_solution_ref(cbm_path_alias_collection_t *coll, const char *dir_rel,
+                             const char *name) {
+    char rel[CBM_SZ_512];
+    snprintf(rel, sizeof(rel), "%s%s%s", dir_rel, dir_rel[0] ? "/" : "", name);
+    char **grown = cbm_realloc(ALIAS_MEM, coll->solution_refs,
+                               (size_t)(coll->solution_ref_count + CBM_ALLOC_ONE) * sizeof(*grown));
+    if (!grown) {
+        return;
+    }
+    coll->solution_refs = grown;
+    char *copy = cbm_mem_strdup(ALIAS_MEM, rel);
+    if (copy) {
+        coll->solution_refs[coll->solution_ref_count++] = copy;
+    }
+}
+
+/* Append a scope per mapped directory include of the solution config at
+ * config_abs/dir_rel. Scope ownership is the include directory; the map's
+ * targets stay relative to the sibling config. A config already scoped at or
+ * above the included directory (below the solution root) is nearer and wins. */
+static void add_solution_scopes(cbm_path_alias_collection_t *coll, const char *repo_path,
+                                const char *config_abs, const char *config_rel, const char *dir_rel,
+                                char *const *excluded_dirs, int excluded_count) {
+    yyjson_doc *doc = read_config_doc(config_abs);
+    if (!doc) {
+        return;
+    }
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *files = yyjson_obj_get(root, "files");
+    yyjson_val *refs_val = yyjson_obj_get(root, "references");
+    size_t nrefs = yyjson_arr_size(refs_val);
+    if (nrefs > 0) {
+        add_scope(coll, dir_rel, config_rel, NULL);
+    }
+    alias_ref_t refs[ALIAS_MAX_REFS] = {0};
+    int n = 0;
+    bool ok = yyjson_is_arr(files) && yyjson_arr_size(files) == 0 && nrefs > 0 &&
+              nrefs <= ALIAS_MAX_REFS && !yyjson_obj_get(root, "include") &&
+              !yyjson_obj_get(root, "extends");
+    size_t idx;
+    size_t max;
+    yyjson_val *item;
+    yyjson_arr_foreach(refs_val, idx, max, item) {
+        const char *path = yyjson_get_str(yyjson_obj_get(item, "path"));
+        if (path && strncmp(path, "./", PAIR_LEN) == 0) {
+            path += PAIR_LEN;
+        }
+        size_t plen = path ? strlen(path) : 0;
+        bool named = plen > JSON_EXT_LEN && strcmp(path + plen - JSON_EXT_LEN, ".json") == 0 &&
+                     !strpbrk(path, "/\\");
+        if (named) {
+            add_solution_ref(coll, dir_rel, path);
+        }
+        ok = ok && named &&
+             read_sibling_ref(repo_path, dir_rel, path, excluded_dirs, excluded_count, &refs[n]);
+        if (ok) {
+            n++;
+        }
+    }
+    yyjson_doc_free(doc);
+    ok = ok && alias_refs_disjoint(refs, n);
+
+    size_t dir_len = strlen(dir_rel);
+    for (int i = 0; i < n; i++) {
+        bool take = ok && refs[i].kind == INC_DIR && refs[i].map;
+        for (int s = 0; take && s < coll->count; s++) {
+            const char *prefix = coll->scopes[s].dir_prefix;
+            take = !(strlen(prefix) > dir_len && is_path_under(refs[i].include_rel, prefix));
+        }
+        if (!take || !add_scope(coll, refs[i].include_rel, refs[i].config_rel, refs[i].map)) {
+            free_alias_map(refs[i].map);
+        }
+    }
+}
+
+/* A config without a usable map (or with an empty one) may be a solution
+ * config whose references own sources; it is expanded after the plain scopes. */
+static bool is_solution_candidate(const cbm_path_alias_map_t *map) {
+    return !map || (map->count == 0 && !map->base_url);
+}
+
+/* Repo-relative path of the config file a hit selected into out. */
+static const char *hit_config_rel(const alias_config_hit_t *hit, char *out) {
+    const char *name = strrchr(hit->abs, '/');
+    name = name ? name + SKIP_ONE : hit->abs;
+    snprintf(out, CBM_SZ_512, "%s%s%s", hit->rel, hit->rel[0] ? "/" : "", name);
+    return out;
+}
+
 cbm_path_alias_collection_t *cbm_load_path_aliases_excluded(const char *repo_path,
                                                             char **excluded_dirs,
                                                             int excluded_count) {
@@ -493,31 +760,20 @@ cbm_path_alias_collection_t *cbm_load_path_aliases_excluded(const char *repo_pat
         return NULL;
     }
 
+    bool solution[CBM_PATH_ALIAS_MAX_FILES] = {false};
+    char config_rel[CBM_SZ_512];
     for (int i = 0; i < count; i++) {
         cbm_path_alias_map_t *map = load_tsconfig_file(hits[i].abs, hits[i].rel);
-        if (!map) {
-            continue;
-        }
-        const char *base = strrchr(hits[i].abs, '/');
-        base = base ? base + 1 : hits[i].abs;
-        char selected_rel[CBM_SZ_512];
-        if (hits[i].rel[0]) {
-            snprintf(selected_rel, sizeof(selected_rel), "%s/%s", hits[i].rel, base);
-        } else {
-            snprintf(selected_rel, sizeof(selected_rel), "%s", base);
-        }
-        char *dir_prefix = cbm_mem_strdup(ALIAS_MEM, hits[i].rel);
-        char *source_rel_path = cbm_mem_strdup(ALIAS_MEM, selected_rel);
-        if (!dir_prefix || !source_rel_path) {
-            cbm_free(ALIAS_MEM, dir_prefix);
-            cbm_free(ALIAS_MEM, source_rel_path);
+        solution[i] = is_solution_candidate(map);
+        if (map && !add_scope(coll, hits[i].rel, hit_config_rel(&hits[i], config_rel), map)) {
             free_alias_map(map);
-            continue;
         }
-        coll->scopes[coll->count].dir_prefix = dir_prefix;
-        coll->scopes[coll->count].source_rel_path = source_rel_path;
-        coll->scopes[coll->count].map = map;
-        coll->count++;
+    }
+    for (int i = 0; i < count; i++) {
+        if (solution[i]) {
+            add_solution_scopes(coll, repo_path, hits[i].abs, hit_config_rel(&hits[i], config_rel),
+                                hits[i].rel, excluded_dirs, excluded_count);
+        }
     }
     cbm_free(ALIAS_MEM, hits);
 
@@ -544,6 +800,9 @@ const cbm_path_alias_map_t *cbm_path_alias_find_for_file(const cbm_path_alias_co
     for (int i = 0; i < coll->count; i++) {
         const char *prefix = coll->scopes[i].dir_prefix;
         size_t plen = strlen(prefix);
+        if (!coll->scopes[i].map) {
+            continue;
+        }
         if (plen == 0) {
             return coll->scopes[i].map;
         }
