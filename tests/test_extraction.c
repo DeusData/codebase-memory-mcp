@@ -9001,6 +9001,34 @@ TEST(embedded_structure_inert_blocks_issue1807) {
 /* Svelte's module-level block (<script context="module">, or <script module>
  * since Svelte 5) is a second block in the same file: both contribute, each
  * honouring its own lang=, in host-file coordinates. */
+/* #3125: a call written only in a Svelte component's markup (an event
+ * attribute, a `{...}` tag, an {#if} condition, an {#each} collection) is a
+ * call of the component, as one in its <script> is. Names a block binds are no
+ * calls, and the <style> body is not scanned. */
+TEST(svelte_markup_calls_are_extracted_issue3125) {
+    CBMFileResult *r = extract("<script lang=\"ts\">\n"
+                               "  import { exportRows, cond, items, each, onTap } from './export';\n"
+                               "</script>\n"
+                               "<button onclick={() => exportRows(rows)}>Export</button>\n"
+                               "<p>{tag(rows)}</p>\n"
+                               "{#if cond(x)}<b on:click={onTap}>a</b>{/if}\n"
+                               "{#each items(y) as it}<i class:a={each(it)}>{it}</i>{/each}\n"
+                               "<style>.a { color: red; }</style>\n",
+                               CBM_LANG_SVELTE, "t", "InMarkup.svelte");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_calls_named(r, "exportRows"), 1);
+    ASSERT_EQ(count_calls_named(r, "tag"), 1);
+    ASSERT_EQ(count_calls_named(r, "cond"), 1);
+    ASSERT_EQ(count_calls_named(r, "items"), 1);
+    ASSERT_EQ(count_calls_named(r, "each"), 1);
+    /* `{it}`, the handler reference and the loop variable call nothing. */
+    ASSERT_EQ(count_calls_named(r, "it"), 0);
+    ASSERT_EQ(count_calls_named(r, "onTap"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(svelte_embedded_structure_both_blocks_issue1807) {
     static const char *sources[] = {
         "<script context=\"module\" lang=\"ts\">\n"
@@ -9028,7 +9056,8 @@ TEST(svelte_embedded_structure_both_blocks_issue1807) {
         ASSERT_EQ(count_defs_named(r, "Function", "fromModule"), 1);
         ASSERT_EQ(count_defs_named(r, "Function", "fromInstance"), 1);
         ASSERT_EQ(count_calls_named(r, "shared"), 2);
-        ASSERT_EQ(count_calls_named(r, "fromModule"), 1);
+        /* the call in fromInstance, and the `{fromModule()}` of the markup (#3125) */
+        ASSERT_EQ(count_calls_named(r, "fromModule"), 2);
         ASSERT_EQ(r->imports.count, 1);
         ASSERT(has_import(r, "shared"));
         for (int d = 0; d < r->defs.count; d++) {
@@ -21426,6 +21455,7 @@ SUITE(extraction) {
     RUN_TEST(embedded_structure_sibling_hosts_issue1807);
     RUN_TEST(embedded_structure_inert_blocks_issue1807);
     RUN_TEST(svelte_embedded_structure_both_blocks_issue1807);
+    RUN_TEST(svelte_markup_calls_are_extracted_issue3125);
     RUN_TEST(html_embedded_structure_issue1807);
     RUN_TEST(html_embedded_scripts_past_wide_page_issue2388);
     RUN_TEST(html_embedded_scripts_past_block_cap_issue2388);

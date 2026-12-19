@@ -3606,6 +3606,100 @@ static void parse_embedded_blocks(CBMExtractCtx *ctx, const CBMEmbeddedLangSpec 
     }
 }
 
+/* Whether the Svelte node is an expression of the markup: a `{...}` tag or
+ * attribute value (`expression`), an `{#if}` condition or the collection of an
+ * `{#each}`. Its parameter and name fields bind names, they call nothing. */
+static bool svelte_markup_expression(TSNode raw) {
+    TSNode parent = ts_node_parent(raw);
+    if (ts_node_is_null(parent)) {
+        return false;
+    }
+    const char *kind = ts_node_type(parent);
+    if (strcmp(kind, "expression") == 0) {
+        return true;
+    }
+    if (strcmp(kind, "if_start") != 0 && strcmp(kind, "else_if_start") != 0 &&
+        strcmp(kind, "each_start") != 0) {
+        return false;
+    }
+    TSNode cond = ts_node_child_by_field_name(parent, TS_FIELD("condition"));
+    TSNode coll = ts_node_child_by_field_name(parent, TS_FIELD("identifier"));
+    return (!ts_node_is_null(cond) && ts_node_eq(cond, raw)) ||
+           (!ts_node_is_null(coll) && ts_node_eq(coll, raw));
+}
+
+/* Parse one markup expression as TypeScript (JavaScript parses unchanged) and
+ * extract its calls and usages, sourced to the component like a call at the
+ * top level of its <script>. A fresh parse per expression: the pieces are not
+ * one program. */
+static void parse_markup_expression(CBMExtractCtx *ctx, TSParser *parser, TSNode raw) {
+    TSRange range = {
+        .start_point = ts_node_start_point(raw),
+        .end_point = ts_node_end_point(raw),
+        .start_byte = ts_node_start_byte(raw),
+        .end_byte = ts_node_end_byte(raw),
+    };
+    if (range.end_byte <= range.start_byte || range.end_byte > (uint32_t)ctx->source_len ||
+        !ts_parser_set_included_ranges(parser, &range, 1)) {
+        return;
+    }
+    TSTree *tree = ts_parser_parse_string(parser, NULL, ctx->source, (uint32_t)ctx->source_len);
+    if (!tree) {
+        return;
+    }
+    CBMExtractCtx sub_ctx = {
+        .arena = ctx->arena,
+        .result = ctx->result,
+        .source = ctx->source,
+        .source_len = ctx->source_len,
+        .language = CBM_LANG_TYPESCRIPT,
+        .project = ctx->project,
+        .rel_path = ctx->rel_path,
+        .module_qn = ctx->module_qn,
+        .root = ts_tree_root_node(tree),
+        .macro_table = ctx->macro_table,
+        .return_type_table = ctx->return_type_table,
+    };
+    cbm_extract_unified(&sub_ctx);
+    ts_tree_delete(tree);
+}
+
+/* Svelte calls from its markup (#3125): the host grammar keeps each expression
+ * as svelte_raw_text, so they are re-parsed one by one, like a <script> body. */
+static void parse_svelte_markup_expressions(CBMExtractCtx *ctx) {
+    const TSLanguage *language = cbm_ts_language(CBM_LANG_TYPESCRIPT);
+    if (!language || ctx->source_len < 0) {
+        return;
+    }
+    TSParser *parser = ts_parser_new();
+    if (!parser) {
+        return;
+    }
+    if (ts_parser_set_language(parser, language)) {
+        TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+        for (;;) {
+            TSNode node = ts_tree_cursor_current_node(&cursor);
+            const char *kind = ts_node_type(node);
+            /* The <script> and <style> bodies are no markup. */
+            bool skip = strcmp(kind, "script_element") == 0 || strcmp(kind, "style_element") == 0;
+            if (strcmp(kind, "svelte_raw_text") == 0 && svelte_markup_expression(node)) {
+                parse_markup_expression(ctx, parser, node);
+            }
+            if (!skip && ts_tree_cursor_goto_first_child(&cursor)) {
+                continue;
+            }
+            while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+                if (!ts_tree_cursor_goto_parent(&cursor)) {
+                    ts_tree_cursor_delete(&cursor);
+                    ts_parser_delete(parser);
+                    return;
+                }
+            }
+        }
+    }
+    ts_parser_delete(parser);
+}
+
 static void parse_embedded_imports(CBMExtractCtx *ctx) {
     const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
     if (!spec || !spec->embedded_imports) {
@@ -3613,6 +3707,9 @@ static void parse_embedded_imports(CBMExtractCtx *ctx) {
     }
     for (const CBMEmbeddedLangSpec *e = spec->embedded_imports; e->script_node_type != NULL; e++) {
         parse_embedded_blocks(ctx, e);
+    }
+    if (ctx->language == CBM_LANG_SVELTE) {
+        parse_svelte_markup_expressions(ctx);
     }
 }
 
