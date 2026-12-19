@@ -5750,6 +5750,92 @@ cbm_resolution_t cbm_registry_resolve_call_lang(const cbm_registry_t *r, const c
                              import_map_count, lang, false);
 }
 
+#define CONF_VB_RECEIVER_TYPE 0.90
+
+/* A dot-segment of `qn` before its final name equals `leaf`, compared without
+ * case (VB.NET identifiers fold). Mirrors receiver_chain_admits' ancestry
+ * walk: the owner class of a method is SOME segment of the QN, not only the
+ * immediate parent (a nested class or a namespace tail may sit between). */
+static bool vb_qn_owns_type(const char *qn, const char *leaf) {
+    size_t tlen = strlen(leaf);
+    const char *last = strrchr(qn, '.');
+    if (!last || last == qn) {
+        return false;
+    }
+    for (const char *seg = qn; seg < last;) {
+        const char *end = strchr(seg, '.');
+        if (!end || end > last) {
+            end = last;
+        }
+        size_t len = (size_t)(end - seg);
+        if (len == tlen) {
+            bool eq = true;
+            for (size_t i = 0; i < len; i++) {
+                char ca = seg[i] >= 'A' && seg[i] <= 'Z' ? seg[i] - 'A' + 'a' : seg[i];
+                char cb = leaf[i] >= 'A' && leaf[i] <= 'Z' ? leaf[i] - 'A' + 'a' : leaf[i];
+                if (ca != cb) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq) {
+                return true;
+            }
+        }
+        seg = end + SKIP_ONE;
+    }
+    return false;
+}
+
+cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const char *callee_name,
+                                                  const char *receiver_type, const char *module_qn,
+                                                  const char **import_map_vals,
+                                                  int import_map_count, bool caller_test) {
+    if (!r || !callee_name || !receiver_type || !receiver_type[0]) {
+        return empty_result();
+    }
+    /* The declared type may be qualified (`A.B.Helper`): the leaf names the
+     * type, the segments qualify it within the project. */
+    const char *leaf = strrchr(receiver_type, '.');
+    leaf = leaf ? leaf + SKIP_ONE : receiver_type;
+    const qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(callee_name));
+    if (!arr || arr->count == 0) {
+        return empty_result();
+    }
+    char *matches[REG_MAX_CANDIDATES];
+    uint8_t match_test[REG_MAX_CANDIDATES];
+    uint8_t match_lang[REG_MAX_CANDIDATES];
+    const uint8_t *flags = qn_test_flags(arr);
+    const uint8_t *langs = qn_lang_flags(arr);
+    int n = 0;
+    for (int i = 0; i < arr->count && n < REG_MAX_CANDIDATES; i++) {
+        if (!vb_qn_owns_type(arr->items[i], leaf)) {
+            continue;
+        }
+        /* A call only ever targets a routine: same-named Fields/Variables or
+         * the type itself must not displace the member. */
+        const char *label = cbm_registry_label_of(r, arr->items[i]);
+        if (label && strcmp(label, "Method") != 0 && strcmp(label, "Function") != 0) {
+            continue;
+        }
+        matches[n] = arr->items[i];
+        match_test[n] = flags[i];
+        match_lang[n] = langs ? langs[i] : (uint8_t)CBM_LANG_COUNT;
+        n++;
+    }
+    if (n == 0) {
+        return empty_result();
+    }
+    const char *best =
+        best_by_import_distance(r, (const char **)matches, match_test, langs ? match_lang : NULL, n,
+                                module_qn, caller_test);
+    if (!best) {
+        return empty_result();
+    }
+    double conf = candidate_count_penalty(CONF_VB_RECEIVER_TYPE, n);
+    return (cbm_resolution_t){best, "vb_receiver_type", conf, n};
+}
+
 /* ── Class-qualified route handlers (PHP, #1146) ─────────────────── */
 
 /* Method QNs are path-based: <project>.<dirs>.<file stem>.<Class>.<method>.

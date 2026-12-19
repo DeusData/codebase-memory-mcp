@@ -1121,6 +1121,27 @@ static cbm_resolution_t calls_registry_resolution(
         if (cbm_registry_name_guess_vetoed(ctx->registry, lang, &res)) {
             res = (cbm_resolution_t){0};
         }
+        /* VB.NET member call with receiver-type evidence
+         * (CBMCall.receiver_type, extract_calls.c): bind the declared owner,
+         * or refuse the weak name-only pick — a same-named method of an
+         * unrelated class or test double must not answer. MUST match
+         * pass_parallel.c. */
+        if (lang == CBM_LANG_VISUALBASIC && call->receiver_type) {
+            if (call->receiver_type[0]) {
+                cbm_resolution_t typed = cbm_registry_resolve_vb_receiver(
+                    ctx->registry, call->callee_name, call->receiver_type, module_qn, imp_vals,
+                    imp_count, caller_test);
+                if (typed.qualified_name) {
+                    res = typed;
+                } else if (cbm_suppress_weak_member_match(true, true, res.strategy)) {
+                    res = (cbm_resolution_t){0};
+                }
+            } else if (cbm_suppress_weak_member_match(true, true, res.strategy)) {
+                /* "" marks a Me.F.M chain whose member F the class does not
+                 * declare: F is external, so no same-named project member. */
+                res = (cbm_resolution_t){0};
+            }
+        }
     }
     return res;
 }

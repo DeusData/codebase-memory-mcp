@@ -547,6 +547,17 @@ typedef struct {
                                      // (self.compiler.apply_converters()). An object the
                                      // class owns, not a parameter: read by the weak-member
                                      // guard's unique-name exemption. Default false.
+    /* VB.NET member call (x.M(...) / Me.F.M(...)) whose receiver's DECLARED
+     * type is known from the source: a Dim/As declaration, an As New or
+     * New-typed initializer, a parameter, a class field or property, or an
+     * unbound upper-case root (String.Format, where the root IS the type).
+     * The simple type name is recorded (List(Of T) -> List); the dotted
+     * form is not kept. An EMPTY string marks a self-rooted chain
+     * (Me.F.M(...)) whose member F the class does not declare: the type is
+     * external, so a name-only bind must be refused, not guessed. NULL when
+     * no receiver type is known. VB.NET only; read by the resolve paths in
+     * pass_calls.c / pass_parallel.c. Default NULL. */
+    const char *receiver_type;
     bool has_trailing_closure;
     bool args_truncated;
     /* Swift multi-trailing-closure capture (#2061). `has_trailing_closure`
@@ -1504,6 +1515,11 @@ typedef struct {
     /* Go: what each block's statements bind (extract_calls.c), NULL until a route call asks;
      * allocated in `scratch`. */
     void *go_block_bindings;
+    /* VB.NET: the per-method/per-class declared-type tables every member
+     * call's receiver lookup shares (extract_calls.c), NULL until the first
+     * VB member call asks; allocated in `arena` (the receiver_type strings
+     * outlive `scratch`). */
+    void *vb_scope_types;
     /* Scala: the companion-object answers (helpers.c cbm_scala_is_companion_object),
      * NULL until the first object asks; allocated in `scratch` (or `arena`) and
      * tied to the `source` it was built for, so a copy of this context with

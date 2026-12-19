@@ -14953,6 +14953,185 @@ TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment) {
     PASS();
 }
 
+/* ── VB.NET receiver-type call resolution ──────────────────────────
+ * The 3E generated-code audit (BUG-cbm-vbnet-call-resolution): a VB.NET
+ * member call binds by its bare method name, so a call on a typed variable
+ * lands on a same-named method of an unrelated class (P1), a framework
+ * receiver lands on a test double (P2) and System.String.Format lands on a
+ * project DisplayFormatter.Format (P3). Extraction records the receiver's
+ * declared type (CBMCall.receiver_type); the resolve paths bind the owner
+ * that type names or refuse the name-only guess. Sequential and parallel
+ * twins keep pass_calls.c / pass_parallel.c in parity. */
+
+static void vb_write_pad_files(const char *tmp, int count) {
+    for (int i = 0; i < count; i++) {
+        char name[64];
+        char body[192];
+        snprintf(name, sizeof(name), "pad/Pad%d.vb", i);
+        snprintf(body, sizeof(body),
+                 "Public Class Pad%d\n    Public Function Get%d() As Integer\n        Return %d\n"
+                 "    End Function\nEnd Class\n",
+                 i, i, i);
+        write_temp_file(tmp, name, body);
+    }
+}
+
+static cbm_store_t *vb_run_fixture(const char *tmp, char *db_path, size_t db_path_cap,
+                                   const char **project_out, cbm_pipeline_t **pipe_out,
+                                   bool parallel) {
+    if (parallel) {
+        vb_write_pad_files(tmp, 56);
+    }
+    snprintf(db_path, db_path_cap, "%s/vb.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return NULL;
+    }
+    if (cbm_pipeline_run(p) != 0) {
+        cbm_pipeline_free(p);
+        return NULL;
+    }
+    *project_out = cbm_pipeline_project_name(p);
+    *pipe_out = p;
+    return cbm_store_open_path(db_path);
+}
+
+static int vb_assert_receiver_repro(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_recv_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* The acceptance repro: two classes with a same-named method, the caller
+     * declares its receiver As HelperB. The edge must name HelperB.Run. */
+    write_temp_file(tmp, "FileA.vb",
+                    "Public Class HelperA\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "FileB.vb",
+                    "Public Class HelperB\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "FileC.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim h As HelperB = New HelperB()\n"
+                    "        h.Run(1)\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".HelperB.Run", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".HelperA.Run", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_receiver_type_binds_declared_owner) {
+    ASSERT_EQ(vb_assert_receiver_repro(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel) {
+    ASSERT_EQ(vb_assert_receiver_repro(true), 0);
+    PASS();
+}
+
+static int vb_assert_me_chain_refuses_name_guess(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_me_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* P2: Me.LogMgr.Debug(...) — LogMgr is a framework type (unindexed), the
+     * class declares no such member. Two project Debug methods exist, one a
+     * test double: NO Debug edge may be written, unresolved beats wrong.
+     * Imports System makes the file's import map non-empty, the shape that
+     * took the resolve_multi_with_imports path in the live graph. */
+    write_temp_file(tmp, "Tests/Fakes.vb",
+                    "Public Class FakeLogMgr\n    Public Sub Debug(msg As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Other/OtherLogger.vb",
+                    "Public Class OtherLogger\n    Public Sub Debug(msg As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Worker.vb",
+                    "Imports System\n"
+                    "Public Class Worker\n    Public Sub Go()\n"
+                    "        Me.LogMgr.Debug(\"x\")\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".FakeLogMgr.Debug", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".OtherLogger.Debug", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess) {
+    ASSERT_EQ(vb_assert_me_chain_refuses_name_guess(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess_parallel) {
+    ASSERT_EQ(vb_assert_me_chain_refuses_name_guess(true), 0);
+    PASS();
+}
+
+static int vb_assert_type_root_refuses_name_guess(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_tyroot_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* P3: String.Format(...) — the root names System.String, not a project
+     * class. Two project Format methods exist: the call must stay unresolved
+     * rather than bind whichever Format the name pick ranks first. Imports
+     * System reproduces the import-reachable fallback of the live graph. */
+    write_temp_file(tmp, "Fmt/DisplayFormatter.vb",
+                    "Public Class DisplayFormatter\n"
+                    "    Public Shared Function Format(value As String) As String\n"
+                    "        Return value\n    End Function\nEnd Class\n");
+    write_temp_file(tmp, "Fmt2/OtherFormatter.vb",
+                    "Public Class OtherFormatter\n"
+                    "    Public Shared Function Format(value As Integer) As String\n"
+                    "        Return \"\"\n    End Function\nEnd Class\n");
+    write_temp_file(tmp, "App.vb",
+                    "Imports System\n"
+                    "Public Class App\n    Public Sub Go()\n"
+                    "        Dim s As String = String.Format(\"x\")\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".App.Go", ".DisplayFormatter.Format", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".App.Go", ".OtherFormatter.Format", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_type_root_refuses_name_guess) {
+    ASSERT_EQ(vb_assert_type_root_refuses_name_guess(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_type_root_refuses_name_guess_parallel) {
+    ASSERT_EQ(vb_assert_type_root_refuses_name_guess(true), 0);
+    PASS();
+}
+
 /* Fixture for the #1928 cross-language reference-guard probes (sequential and
  * parallel twins). pad_files > 0 adds filler files to push the index over the
  * parallel-pipeline threshold, since USAGE/WRITES/READS have one resolver per
@@ -43322,8 +43501,8 @@ TEST(pipeline_lsp_index_empty_leaf_row_keeps_the_index_complete) {
 /* PHP's check for a receiver typed as a class the index does not hold read
  * every row of the file for every call it was asked about. It now reads the
  * per-file index. php_receiver_check_work counts index lookups plus rows read
- * by a scan (counted inside the scan) for one PHP method of `n` calls on such a receiver, each of which
- * the name resolver would bind to the one project method of that name. */
+ * by a scan (counted inside the scan) for one PHP method of `n` calls on such a receiver, each of
+ * which the name resolver would bind to the one project method of that name. */
 static uint64_t php_receiver_check_work(int n, int *edges_to_project_method) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_php_check_XXXXXX");
@@ -44007,6 +44186,12 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed);
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed_parallel);
     RUN_TEST(pipeline_go_parallel_field_hint_requires_owner_segment);
+    RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner);
+    RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel);
+    RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess);
+    RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess_parallel);
+    RUN_TEST(pipeline_vb_type_root_refuses_name_guess);
+    RUN_TEST(pipeline_vb_type_root_refuses_name_guess_parallel);
     RUN_TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment);
     RUN_TEST(pipeline_go_multi_init_nodes_survive);
     RUN_TEST(pipeline_go_init_lsp_edges_per_file);
