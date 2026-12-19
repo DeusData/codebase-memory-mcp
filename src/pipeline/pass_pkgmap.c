@@ -2513,26 +2513,25 @@ static const cbm_gbuf_node_t *resolve_sibling_file(const cbm_pipeline_ctx_t *ctx
     return found;
 }
 
-/* The repository path an explicit relative import (`./x`, `../x`) names,
- * joined into `out` in stack buffers by cbm_repo_rel_join, which refuses a
- * path above the repository root. False when there is none. */
+/* Join a path from the source file's directory without allocating it. */
+static bool join_source_dir(const char *source_rel, const char *path, char *out, size_t cap) {
+    char dir[CBM_SZ_4K];
+    const char *slash = strrchr(source_rel, '/');
+    size_t len = slash ? (size_t)(slash - source_rel) : 0;
+    if (len >= sizeof(dir)) {
+        return false;
+    }
+    memcpy(dir, source_rel, len);
+    dir[len] = '\0';
+    return cbm_repo_rel_join(dir, path, out, cap);
+}
+
+/* Explicit relative imports (`./x`, `../x`) require the source path to fit. */
 static bool relative_import_path(const char *source_rel, const char *module_path, char *out,
                                  size_t cap) {
-    if (!source_rel || !module_path || !explicit_relative_path(module_path)) {
-        return false;
-    }
-    char dir[PKGMAP_PATH_BUF];
-    int dir_len = snprintf(dir, sizeof(dir), "%s", source_rel);
-    if (dir_len < 0 || (size_t)dir_len >= sizeof(dir)) {
-        return false;
-    }
-    char *slash = strrchr(dir, '/');
-    if (slash) {
-        *slash = '\0';
-    } else {
-        dir[0] = '\0';
-    }
-    return cbm_repo_rel_join(dir, module_path, out, cap);
+    return source_rel && module_path && explicit_relative_path(module_path) &&
+           strlen(source_rel) < PKGMAP_PATH_BUF &&
+           join_source_dir(source_rel, module_path, out, cap);
 }
 
 /* The File an explicit relative import (`./x`, `../x`) names exactly, for
@@ -3665,6 +3664,42 @@ static const cbm_gbuf_node_t *rust_use_resolve(const cbm_pipeline_ctx_t *ctx,
     return NULL;
 }
 
+/* Match a local HTML stylesheet URL by its full path relative to the page.
+ * A URL starting with one slash can also name a file at the repository root. */
+static bool html_stylesheet_decides(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                    const char *spec, const cbm_gbuf_node_t **out) {
+    bool root_relative = spec[0] == '/';
+    if ((root_relative && spec[SKIP_ONE] == '/') || spec[strcspn(spec, "/:?#")] == ':') {
+        return false;
+    }
+    const char *relative = root_relative ? spec + SKIP_ONE : spec;
+    char path[PKGMAP_PATH_BUF];
+    size_t len = strcspn(relative, "?#");
+    if (len >= sizeof(path)) {
+        return false;
+    }
+    memcpy(path, relative, len);
+    path[len] = '\0';
+    if (!cbm_stem_is_style(cbm_language_for_filename(path_basename(path)))) {
+        return false;
+    }
+
+    char root_path[PKGMAP_PATH_BUF];
+    *out = NULL;
+    if (root_relative && !cbm_repo_rel_join("", path, root_path, sizeof(root_path))) {
+        return true;
+    }
+    char candidate[PKGMAP_PATH_BUF];
+    const char *local = root_relative ? root_path : path;
+    if (join_source_dir(source_rel, local, candidate, sizeof(candidate))) {
+        *out = style_module_at(ctx, candidate);
+    }
+    if (!*out && root_relative) {
+        *out = style_module_at(ctx, root_path);
+    }
+    return true;
+}
+
 /* Strategy 1: an existing named node at the module QN decides the import.
  * Go/Java packages can resolve directly to a Folder; only Strategy 4 filters
  * Folders when retrying with a truncated path (#767). */
@@ -3672,6 +3707,11 @@ static bool direct_module_path_decides(const cbm_pipeline_ctx_t *ctx, const char
                                        const char *source_file_qn, const CBMImport *imp,
                                        CBMLanguage src_lang, bool php_only,
                                        const cbm_gbuf_node_t **out) {
+    if (imp->kind == CBM_IMPORT_KIND_HTML_URL &&
+        html_stylesheet_decides(ctx, source_rel, imp->module_path, out)) {
+        return true;
+    }
+
     char *target_qn = cbm_pipeline_resolve_module(ctx, source_rel, imp->module_path);
     /* An import names its target: never a node only typed rules reach. */
     const cbm_gbuf_node_t *target = cbm_gbuf_find_named_by_qn(ctx->gbuf, target_qn);

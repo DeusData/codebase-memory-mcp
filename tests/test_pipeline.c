@@ -8704,6 +8704,10 @@ TEST(pipeline_script_module_identity) {
         "IMPORTS File:src/alias-short.tsx -> Module:src/Card.tsx stem.src.Card\n"
         "IMPORTS File:src/alias.tsx -> Module:src/Card.tsx stem.src.Card\n"
         "IMPORTS File:src/dotted.tsx -> Module:src/Card.css.tsx stem.src.Card.css\n"
+        "IMPORTS File:src/pages/relative.html -> Module:src/Card.css stem.src.Card#css\n"
+        "IMPORTS File:src/pages/relative.html -> Module:src/pages/main.css "
+        "stem.src.pages.main#css\n"
+        "IMPORTS File:src/pages/zeroJS.html -> Module:src/pages/main.css stem.src.pages.main#css\n"
         "IMPORTS File:src/paint.ts -> Module:src/Card.css stem.src.Card#css\n"
         "IMPORTS File:src/paint.ts -> Module:src/Card.less stem.src.Card#less\n"
         "IMPORTS File:src/paint.ts -> Module:src/Card.module.styl stem.src.Card.module#styl\n"
@@ -8739,6 +8743,13 @@ TEST(pipeline_script_module_identity) {
                         "import './Card.css?url'; import '@/Card.scss#theme.dark';\n"
                         "import './Card.less'; import '@/Card.sass';\n"
                         "import '@/Card.module.styl';\n");
+        write_temp_file(tmp, "src/pages/main.js", "export const main = 0;\n");
+        write_temp_file(tmp, "src/pages/main.css", "body { color: red; }\n");
+        write_temp_file(tmp, "src/pages/zeroJS.html",
+                        "<!doctype html><link rel=\"stylesheet\" href=\"/main.css\" />\n");
+        write_temp_file(tmp, "src/pages/relative.html",
+                        "<!doctype html><link rel=\"stylesheet\" href=\"main.css\" />\n"
+                        "<script type=\"module\">import \"@/Card.css\";</script>\n");
         for (int i = 0; i < fillers[run]; i++) {
             char name[64];
             snprintf(name, sizeof(name), "fill/mod%d.js", i);
