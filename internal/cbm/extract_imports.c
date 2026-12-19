@@ -2426,29 +2426,90 @@ static void lua_import(CBMExtractCtx *ctx, TSNode node) {
                      .start_byte = ts_node_start_byte(node),
                      .vis = CBM_VIS_NAMED};
     TSNode parent = ts_node_parent(node);
+    if (!ts_node_is_null(parent) && !strcmp(ts_node_type(parent), "function_call") &&
+        ts_node_eq(ts_node_child_by_field_name(parent, TS_FIELD("name")), node)) {
+        TSNode outer_args = ts_node_child_by_field_name(parent, TS_FIELD("arguments"));
+        if (!ts_node_is_null(outer_args) && !ts_node_named_child_count(outer_args) &&
+            !ts_node_has_error(parent)) {
+            /* The alias names the result, not the imported module. Keep it
+             * out of the ordinary import map and bind it only at member sites. */
+            imp.member = lua_require_alias(ctx, parent);
+            imp.kind = CBM_IMPORT_KIND_LUA_FACTORY;
+        }
+    }
     if (!imp.local_name && !ts_node_is_null(parent) &&
         !strcmp(ts_node_type(parent), "dot_index_expression"))
         imp.member = cbm_node_text(ctx->arena, node, ctx->source);
     cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
 }
 
-/* Only a top-level return of one identifier identifies the exported table.
- * A similarly named function on another table in the file is private. */
-static void lua_return_table(CBMExtractCtx *ctx) {
-    TSNode ret = cbm_find_child_by_kind(ctx->root, "return_statement");
-    if (ts_node_is_null(ret) || ts_node_has_error(ret) || !ctx->result->defs.count)
-        return;
+static TSNode lua_return_value(TSNode block) {
+    TSNode ret = cbm_find_child_by_kind(block, "return_statement");
+    if (ts_node_is_null(ret) || ts_node_has_error(ret))
+        return (TSNode){0};
     TSNode list = cbm_find_child_by_kind(ret, "expression_list");
     if (ts_node_is_null(list) || ts_node_named_child_count(list) != 1)
+        return (TSNode){0};
+    return ts_node_named_child(list, 0);
+}
+
+/* Admit only a nullary factory with a single unconditional return of an
+ * outer table. Even a nested return or assignment to that name vetoes it. */
+static TSNode lua_factory_table(CBMExtractCtx *ctx, TSNode fn) {
+    TSNode params = ts_node_child_by_field_name(fn, TS_FIELD("parameters"));
+    TSNode body = ts_node_child_by_field_name(fn, TS_FIELD("body"));
+    if (ts_node_is_null(params) || ts_node_named_child_count(params) || ts_node_is_null(body))
+        return (TSNode){0};
+    TSNode id = lua_return_value(body);
+    if (ts_node_is_null(id) || strcmp(ts_node_type(id), "identifier"))
+        return (TSNode){0};
+    TSNode ret = cbm_find_child_by_kind(body, "return_statement");
+    uint32_t len = ts_node_end_byte(id) - ts_node_start_byte(id);
+    const char *table = ctx->source + ts_node_start_byte(id);
+    TSTreeCursor cursor = ts_tree_cursor_new(body);
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *type = ts_node_type(node);
+        bool reject = !strcmp(type, "return_statement") && !ts_node_eq(node, ret);
+        if (!strcmp(type, "identifier") && !ts_node_eq(node, id)) {
+            uint32_t start = ts_node_start_byte(node);
+            reject =
+                ts_node_end_byte(node) - start == len && !memcmp(ctx->source + start, table, len);
+        }
+        if (reject) {
+            ts_tree_cursor_delete(&cursor);
+            return (TSNode){0};
+        }
+        if (ts_tree_cursor_goto_first_child(&cursor))
+            continue;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                ts_tree_cursor_delete(&cursor);
+                return id;
+            }
+        }
+    }
+}
+
+static void lua_return_table(CBMExtractCtx *ctx) {
+    if (!ctx->result->defs.count)
         return;
-    TSNode id = ts_node_named_child(list, 0);
+    TSNode id = lua_return_value(ctx->root);
+    if (ts_node_is_null(id))
+        return;
+    bool factory = !strcmp(ts_node_type(id), "function_definition");
+    if (factory) {
+        id = lua_factory_table(ctx, id);
+        if (ts_node_is_null(id))
+            return;
+    }
     CBMDefinition *module = &ctx->result->defs.items[0];
     if (strcmp(ts_node_type(id), "identifier") || !module->label ||
         strcmp(module->label, "Module") || module->extra_props)
         return;
     const char **props = cbm_arena_calloc(ctx->arena, 3 * sizeof(*props));
     if (props) {
-        props[0] = "lua_return_table";
+        props[0] = factory ? "lua_factory_table" : "lua_return_table";
         props[1] = cbm_node_text(ctx->arena, id, ctx->source);
         module->extra_props = props;
     }

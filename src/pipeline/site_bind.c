@@ -560,7 +560,8 @@ void cbm_pipeline_site_bind_begin(cbm_site_file_t *sf, const cbm_pipeline_ctx_t 
             if (imp->vis != CBM_VIS_NAMED || !key || !imp->module_path)
                 continue;
             const CBMImport *prior = cbm_ht_get(sf->module_names, key);
-            if (!prior || (prior->module_path && strcmp(prior->module_path, imp->module_path))) {
+            if (!prior || (prior->module_path && (strcmp(prior->module_path, imp->module_path) ||
+                                                  prior->kind != imp->kind))) {
                 static const CBMImport conflict;
                 cbm_ht_set(sf->module_names, key, prior ? (void *)&conflict : (void *)imp);
             }
@@ -2482,7 +2483,7 @@ static cbm_site_answer_t sb_scala_call(cbm_site_file_t *sf, const CBMCall *call,
 }
 
 static const cbm_gbuf_node_t *sb_module_target(const cbm_site_file_t *sf, const char *module,
-                                               const char *member) {
+                                               const char *member, bool factory) {
     if (!sf->ctx)
         return NULL;
     const cbm_gbuf_node_t *decl = cbm_pipeline_declared_module(
@@ -2492,9 +2493,9 @@ static const cbm_gbuf_node_t *sb_module_target(const cbm_site_file_t *sf, const 
     CBMArena arena;
     cbm_arena_init_lazy(&arena, CBM_SZ_4K);
     if (sf->lang == CBM_LANG_LUA) {
-        static const char key[] = "\"lua_return_table\":\"";
+        const char *key = factory ? "\"lua_factory_table\":\"" : "\"lua_return_table\":\"";
         const char *table = decl->properties_json ? strstr(decl->properties_json, key) : NULL;
-        table = table ? table + sizeof(key) - 1 : NULL;
+        table = table ? table + strlen(key) : NULL;
         const char *end = table ? strchr(table, '"') : NULL;
         if (!end || end <= table || end - table >= SB_PATH_BUF) {
             cbm_arena_destroy(&arena);
@@ -2535,13 +2536,13 @@ static const cbm_gbuf_node_t *sb_module_bare(const cbm_site_file_t *sf, const ch
                    ? local
                    : NULL;
     if (sf->lang == CBM_LANG_ERLANG || sf->lang == CBM_LANG_HASKELL)
-        return imp ? sb_module_target(sf, imp->module_path, member) : NULL;
+        return imp ? sb_module_target(sf, imp->module_path, member, false) : NULL;
     const cbm_gbuf_node_t *target = NULL;
     for (int i = 0; i < sf->result->imports.count; i++) {
         const CBMImport *row = &sf->result->imports.items[i];
         if (row->vis != CBM_VIS_OPEN || row->start_byte > pos)
             continue;
-        const cbm_gbuf_node_t *hit = sb_module_target(sf, row->module_path, member);
+        const cbm_gbuf_node_t *hit = sb_module_target(sf, row->module_path, member, false);
         if (hit && target && target != hit)
             return NULL;
         if (hit)
@@ -2586,9 +2587,10 @@ static cbm_site_answer_t sb_module_member(cbm_site_file_t *sf, const char *name,
         if (sf->lang == CBM_LANG_HASKELL &&
             (!alias || !alias->module_path || *member < 'a' || *member > 'z'))
             return blocked;
-        if (alias && pos < alias->start_byte)
+        if (alias && (pos < alias->start_byte || !alias->module_path))
             return blocked;
-        target = sb_module_target(sf, alias ? alias->module_path : literal, member);
+        target = sb_module_target(sf, alias ? alias->module_path : literal, member,
+                                  lua && alias && alias->kind == CBM_IMPORT_KIND_LUA_FACTORY);
     }
     if (!target)
         return blocked;

@@ -4375,21 +4375,22 @@ bool cbm_pipeline_lua_private(CBMLanguage lang, const char *rel, const cbm_gbuf_
 void cbm_pipeline_lua_file_export(cbm_gbuf_t *graph, const cbm_gbuf_node_t *file,
                                   const CBMDefinition *module) {
     const char **kv = module->extra_props;
-    if (!file || !file->properties_json || !kv || !kv[0] || strcmp(kv[0], "lua_return_table") ||
-        !kv[1] || !kv[1][0])
+    if (!file || !file->properties_json || !kv || !kv[0] ||
+        (strcmp(kv[0], "lua_return_table") && strcmp(kv[0], "lua_factory_table")) || !kv[1] ||
+        !kv[1][0])
         return;
     const char *props = file->properties_json;
     size_t len = strlen(props);
     if (len < 2 || len >= PKGMAP_PATH_BUF || props[len - 1] != '}' ||
-        strstr(props, "\"lua_return_table\""))
+        strstr(props, "\"lua_return_table\"") || strstr(props, "\"lua_factory_table\""))
         return;
     /* Tree-sitter's bare Lua identifier needs no JSON escaping. */
     for (const char *p = kv[1]; *p; p++)
         if (!isalnum((unsigned char)*p) && *p != '_')
             return;
     char json[PKGMAP_PATH_BUF * 2];
-    int n = snprintf(json, sizeof(json), "%.*s%s\"lua_return_table\":\"%s\"}", (int)len - 1, props,
-                     len > 2 ? "," : "", kv[1]);
+    int n = snprintf(json, sizeof(json), "%.*s%s\"%s\":\"%s\"}", (int)len - 1, props,
+                     len > 2 ? "," : "", kv[0], kv[1]);
     if (n > 0 && (size_t)n < sizeof(json))
         cbm_gbuf_node_set_properties_json(graph, (cbm_gbuf_node_t *)file, json);
 }

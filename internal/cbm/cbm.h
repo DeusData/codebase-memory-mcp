@@ -592,6 +592,7 @@ typedef enum {
     CBM_IMPORT_KIND_CONST,         // PHP `use const A\B`
     CBM_IMPORT_KIND_TEMPLATE,      // CFML tag with a template attribute
     CBM_IMPORT_KIND_QUOTED_HEADER, // direct #include "path" at file scope
+    CBM_IMPORT_KIND_LUA_FACTORY,   // local alias = require("module")()
 } CBMImportKind;
 
 typedef struct {
@@ -608,7 +609,7 @@ typedef struct {
     uint32_t start_byte;
     const char *local_name;  // local alias or name
     const char *module_path; // resolved module path / QN
-    const char *member;      // Lua: literal require expression when used inline.
+    const char *member;      // Lua: inline require expression or factory result alias.
                              // ES named import: the exported name the local binds (`get` in
                              // `import { get as navigate } from "axios"`); NULL otherwise
     bool is_default;         // ES default import (`import X from "Y"`), JS/TS only (#1916)

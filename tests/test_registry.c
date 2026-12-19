@@ -4801,6 +4801,60 @@ TEST(crossfile_lua_module) {
     PASS();
 }
 
+TEST(crossfile_lua_factory) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "factory.lua",
+              "local M = {}\nfunction M.run() end\n"
+              "return function()\n if log then log() end\n return M\nend\n");
+    tmb_write(dir, "either.lua",
+              "local T = {}\nfunction T.choose() end\n"
+              "return function()\n if alt then return alt end\n return T\nend\n");
+    tmb_write(dir, "plain.lua", "local P = {}\nfunction P.exec() end\nreturn P\n");
+    tmb_write(dir, "main.lua",
+              "local f = require('factory')()\nlocal plain = require('factory')\n"
+              "local bad = require('either')()\nlocal p = require('plain')()\n"
+              "function good() f.run() end\nfunction capture() return f.run end\n"
+              "function shadow(f) f.run() end\nfunction missing() plain.run() end\n"
+              "function maybe() bad.choose() end\nfunction extra() p.exec() end\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+            "nodes t ON t.id=e.target_id WHERE s.file_path='main.lua' AND "
+            "t.file_path='factory.lua' AND t.name='M.run' AND s.name=?1 AND e.type=?2 AND "
+            "(?2<>'CALLS' OR json_extract(e.properties,'$.strategy')='declared_module')";
+        int calls = tmb_int(db, sql, "good", "CALLS");
+        int refs = tmb_int(db, sql, "capture", "USAGE");
+        /* f holds the result, not the module. Advertising it to the ordinary
+         * import map changes unrelated bare-name suffix matches. */
+        int leaks = tmb_int(db,
+                            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+                            "WHERE s.file_path=?1 AND e.type='IMPORTS' AND "
+                            "json_extract(e.properties,'$.local_name')=?2",
+                            "main.lua", "f");
+        int wrong =
+            tmb_int(db,
+                    "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                    "nodes t ON t.id=e.target_id WHERE s.file_path=?1 AND t.file_path<>?1 AND "
+                    "s.name IN ('maybe','extra','missing','shadow') AND e.type IN ('CALLS',?2)",
+                    "main.lua", "USAGE");
+        if (rc || (parallel && workers <= 1) || calls != 1 || refs != 1 || wrong || leaks) {
+            printf("\n Lua factory workers %d calls %d refs %d wrong %d leaks %d\n", workers, calls,
+                   refs, wrong, leaks);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_hint) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -6473,6 +6527,7 @@ SUITE(registry) {
     RUN_TEST(resolve_import_package_exports);
     RUN_TEST(resolve_import_lua_full_routes);
     RUN_TEST(crossfile_lua_module);
+    RUN_TEST(crossfile_lua_factory);
     RUN_TEST(crossfile_hint);
     RUN_TEST(crossfile_constructed_field);
     RUN_TEST(crossfile_nested_package_base);
