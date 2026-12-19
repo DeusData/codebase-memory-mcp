@@ -65,6 +65,75 @@ char *cbm_node_text(CBMArena *a, TSNode node, const char *source) {
     return cbm_arena_strndup(a, source + start, end - start);
 }
 
+bool cbm_cjs_flat_pattern_entry(TSNode entry, TSNode *member, TSNode *local) {
+    const char *kind = ts_node_type(entry);
+    if (strcmp(kind, "shorthand_property_identifier_pattern") == 0) {
+        *member = entry;
+        *local = entry;
+        return true;
+    }
+    if (strcmp(kind, "pair_pattern") == 0) {
+        *member = ts_node_child_by_field_name(entry, TS_FIELD("key"));
+        *local = ts_node_child_by_field_name(entry, TS_FIELD("value"));
+        return !ts_node_is_null(*member) && !ts_node_is_null(*local) &&
+               strcmp(ts_node_type(*member), "property_identifier") == 0 &&
+               strcmp(ts_node_type(*local), "identifier") == 0;
+    }
+    return false;
+}
+
+bool cbm_cjs_flat_require_pattern(TSNode declarator, const char *source) {
+    if (ts_node_is_null(declarator) ||
+        strcmp(ts_node_type(declarator), "variable_declarator") != 0) {
+        return false;
+    }
+    TSNode decl = ts_node_parent(declarator);
+    TSNode prog = ts_node_is_null(decl) ? decl : ts_node_parent(decl);
+    if (ts_node_is_null(prog) || strcmp(ts_node_type(prog), "program") != 0) {
+        return false;
+    }
+    TSNode pattern = ts_node_child_by_field_name(declarator, TS_FIELD("name"));
+    TSNode call = ts_node_child_by_field_name(declarator, TS_FIELD("value"));
+    if (ts_node_is_null(pattern) || ts_node_is_null(call) ||
+        strcmp(ts_node_type(pattern), "object_pattern") != 0 ||
+        strcmp(ts_node_type(call), "call_expression") != 0) {
+        return false;
+    }
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (ts_node_is_null(fn) || ts_node_is_null(args) ||
+        strcmp(ts_node_type(fn), "identifier") != 0 ||
+        ts_node_end_byte(fn) - ts_node_start_byte(fn) != strlen("require") ||
+        memcmp(source + ts_node_start_byte(fn), "require", strlen("require")) != 0 ||
+        ts_node_named_child_count(args) != SKIP_ONE) {
+        return false;
+    }
+    TSNode arg = ts_node_named_child(args, 0);
+    uint32_t len = ts_node_end_byte(arg) - ts_node_start_byte(arg);
+    const char *text = source + ts_node_start_byte(arg);
+    /* "./x" or "../x", quoted: at least quote + "./" + one char + quote. */
+    if (strcmp(ts_node_type(arg), "string") != 0 || len < SLEN("'./x'") ||
+        !(strncmp(text + SKIP_ONE, "./", SLEN("./")) == 0 ||
+          strncmp(text + SKIP_ONE, "../", SLEN("../")) == 0)) {
+        return false;
+    }
+    int entries = 0;
+    uint32_t n = ts_node_named_child_count(pattern);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode entry = ts_node_named_child(pattern, i);
+        TSNode member;
+        TSNode local;
+        if (strcmp(ts_node_type(entry), "comment") == 0) {
+            continue;
+        }
+        if (!cbm_cjs_flat_pattern_entry(entry, &member, &local)) {
+            return false;
+        }
+        entries++;
+    }
+    return entries > 0;
+}
+
 // --- Keyword sets per language ---
 
 static const char *go_keywords[] = {

@@ -2767,6 +2767,9 @@ static void bind_variable_declarator(TSLSPContext *ctx, TSNode decl) {
     TSNode value = ts_node_child_by_field_name(decl, "value", TS_LSP_FIELD_LEN("value"));
     if (ts_node_is_null(name))
         return;
+    /* #3406: a flat relative require binds imports, not local values. */
+    if (cbm_cjs_flat_require_pattern(decl, ctx->source))
+        return;
 
     const CBMType *declared = NULL;
     if (!ts_node_is_null(tann)) {
@@ -2814,6 +2817,14 @@ static void bind_variable_declarator(TSLSPContext *ctx, TSNode decl) {
 // variations: tries `pattern`, `name`, then falls back to first named child of the param.
 static void bind_parameter(TSLSPContext *ctx, TSNode param) {
     const char *pk = ts_node_type(param);
+    /* The JS grammar has no required_parameter wrapper: an untyped `(lift)` is a
+     * bare identifier. It still hides a module-level name of that spelling. */
+    if (strcmp(pk, "identifier") == 0) {
+        char *nm = node_text(ctx, param);
+        if (nm)
+            cbm_scope_bind(ctx->current_scope, nm, cbm_type_unknown());
+        return;
+    }
     if (strcmp(pk, "required_parameter") != 0 && strcmp(pk, "optional_parameter") != 0 &&
         strcmp(pk, "tuple_parameter") != 0 && strcmp(pk, "optional_tuple_parameter") != 0)
         return;
@@ -4303,6 +4314,29 @@ static void ts_lsp_collect_import_aliases(TSLSPContext *ctx, TSNode root) {
     uint32_t kn = 0;
     TSNode *kids = collect_children(ctx->arena, root, &kn);
     for (uint32_t i = 0; i < kn; i++) {
+        /* #3406: `const { b: c } = require('./m')` binds `c` to member `b`. */
+        if (node_kind_is(kids[i], "lexical_declaration") ||
+            node_kind_is(kids[i], "variable_declaration")) {
+            uint32_t dn = 0;
+            TSNode *decls = collect_children(ctx->arena, kids[i], &dn);
+            for (uint32_t d = 0; d < dn; d++) {
+                if (!cbm_cjs_flat_require_pattern(decls[d], ctx->source))
+                    continue;
+                TSNode pat =
+                    ts_node_child_by_field_name(decls[d], "name", TS_LSP_FIELD_LEN("name"));
+                for (uint32_t p = 0; p < ts_node_named_child_count(pat); p++) {
+                    TSNode member;
+                    TSNode local;
+                    if (!cbm_cjs_flat_pattern_entry(ts_node_named_child(pat, p), &member, &local))
+                        continue;
+                    char *exported = node_text(ctx, member);
+                    char *lname = node_text(ctx, local);
+                    if (exported && lname && strcmp(exported, lname) != 0)
+                        ts_lsp_add_import_alias(ctx, lname, exported);
+                }
+            }
+            continue;
+        }
         if (!node_kind_is(kids[i], "import_statement"))
             continue;
         TSNode named = find_first_kind(find_first_kind(kids[i], "import_clause"), "named_imports");

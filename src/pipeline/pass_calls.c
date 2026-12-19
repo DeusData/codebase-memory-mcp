@@ -1097,15 +1097,37 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     return true;
 }
 
+/* The one binding-precedence choice of both call resolvers (MUST match
+ * pass_parallel.c): a flat `require` member binding (#3406) before generic name
+ * resolution, else cbm_registry_resolve_call_scoped. */
+cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const CBMCall *call,
+                                                 const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang, const CBMImportArray *imports,
+                                                 bool caller_test) {
+    cbm_resolution_t member = {0};
+    if (cbm_registry_resolve_require_member(r, call, lang, imports, import_map_keys,
+                                            import_map_vals, import_map_count, &member)) {
+        return member;
+    }
+    return cbm_registry_resolve_call_scoped(r, call->callee_name, module_qn, import_map_keys,
+                                            import_map_vals, import_map_count, lang,
+                                            call->enclosing_func_qn, caller_test);
+}
+
 /* Vendor receivers, Java library receivers and cross-language name guesses
  * cannot bind project calls. Keep the registry policy shared with the
  * parallel resolver. `caller_test`: cbm_pipeline_caller_is_test of the
  * calling definition. `scoped`: the shared layer's answer at this site
  * (site_bind.h); a proven one takes the place of the name chain. */
-static cbm_resolution_t calls_registry_resolution(
-    cbm_pipeline_ctx_t *ctx, const CBMCall *call, const char *module_qn, const char **imp_keys,
-    const char **imp_vals, int imp_count, CBMLanguage lang, bool rust_external,
-    bool php_vendor_call, bool java_external, bool caller_test, const cbm_site_answer_t *scoped) {
+static cbm_resolution_t calls_registry_resolution(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
+                                                  const char *module_qn, const char **imp_keys,
+                                                  const char **imp_vals, int imp_count,
+                                                  CBMLanguage lang, bool rust_external,
+                                                  bool php_vendor_call, bool java_external,
+                                                  bool caller_test, const cbm_site_answer_t *scoped,
+                                                  const CBMImportArray *imports) {
     cbm_resolution_t res = {0};
     if (!rust_external && !php_vendor_call && !java_external) {
         /* MUST match pass_parallel.c. */
@@ -1113,9 +1135,8 @@ static cbm_resolution_t calls_registry_resolution(
             return scoped->res;
         }
         /* Python LEGB fallback first (MUST match pass_parallel.c). */
-        res = cbm_registry_resolve_call_scoped(ctx->registry, call->callee_name, module_qn,
-                                               imp_keys, imp_vals, imp_count, lang,
-                                               call->enclosing_func_qn, caller_test);
+        res = cbm_pipeline_resolve_bound_call(ctx->registry, call, module_qn, imp_keys, imp_vals,
+                                              imp_count, lang, imports, caller_test);
         /* Cross-language veto: a name-only guess never binds another
          * language's symbol (a JS app.get must not become Python's
          * builtins.dict.get). The vetoed answer becomes EMPTY here, before
@@ -1294,10 +1315,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * textual registry must not bind it to a same-named project method. */
     cbm_resolution_t res = {0};
     if (swift_candidates >= 0) {
-        res =
-            calls_registry_resolution(ctx, call, module_qn, imp_keys, imp_vals, imp_count, lang,
-                                      rust_external, php_vendor_call, java_external,
-                                      cbm_pipeline_caller_is_test(source_node, rel, lang), &scoped);
+        res = calls_registry_resolution(ctx, call, module_qn, imp_keys, imp_vals, imp_count, lang,
+                                        rust_external, php_vendor_call, java_external,
+                                        cbm_pipeline_caller_is_test(source_node, rel, lang),
+                                        &scoped, imports);
     }
     /* `p->open(fd)`: the registry does not split a callee on the arrow, and a
      * member is not a name it could resolve anyway. The object's type decides,
