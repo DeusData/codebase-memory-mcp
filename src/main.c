@@ -1930,55 +1930,69 @@ static char *main_local_cli_daemon_execute(const char *tool_name, const char *ar
         .connect_timeout_ms = MAIN_CONNECT_TIMEOUT_MS,
         .startup_timeout_ms = main_startup_timeout_ms(),
     };
-    cbm_daemon_bootstrap_result_t bootstrap;
-    cbm_daemon_bootstrap_status_t status =
-        main_client_bootstrap_with_upgrade(&config, &bootstrap, !quiet_requested);
-    cbm_daemon_ipc_endpoint_free(endpoint);
-    if (status != CBM_DAEMON_BOOTSTRAP_CONNECTED || !bootstrap.client) {
-        (void)fprintf(stderr, "error: %s\n",
-                      bootstrap.message[0] ? bootstrap.message
-                                           : "no CBM daemon connection for CLI execution");
-        if (bootstrap.remedy[0]) {
-            (void)fprintf(stderr, "hint: %s\n", bootstrap.remedy);
-        }
-        return NULL;
-    }
-    if (bootstrap.daemon_spawned && cbm_log_get_level() <= CBM_LOG_INFO) {
-        /* Routine cold-start advice is informational. Default one-shot CLI
-         * output stays pipe-clean; `cli --verbose ...` (or CBM_LOG_LEVEL=info)
-         * opts into this detail. It is advice for a person, so it is a plain
-         * stderr line rather than a structured record whose value escaping
-         * would turn `daemon start` into `daemon_start`. */
-        (void)fprintf(stderr, "hint: this command started a temporary CBM daemon. "
-                              "`codebase-memory-mcp daemon start` keeps one warm and removes this "
-                              "startup cost from every CLI command.\n");
-    }
-    char session_root[MAIN_PATH_CAP];
-    char allowed_root[MAIN_PATH_CAP];
-    const char *allowed_root_ptr = NULL;
     char *result = NULL;
-    uint8_t *response = NULL;
-    uint32_t response_length = 0;
-    bool context_ok =
-        main_session_context(NULL, session_root, allowed_root, &allowed_root_ptr) &&
-        main_set_client_context(bootstrap.client, session_root, CBM_MCP_TOOL_PROFILE_ALL, NULL,
-                                NULL, MAIN_CONNECT_TIMEOUT_MS);
-    if (context_ok &&
-        cbm_daemon_application_client_tool(bootstrap.client, tool_name, args_json, &response,
-                                           &response_length, MAIN_REQUEST_TIMEOUT_MS) ==
-            CBM_DAEMON_RUNTIME_APPLICATION_OK &&
-        response && response_length > 0) {
-        result = malloc((size_t)response_length + 1U);
-        if (result) {
-            memcpy(result, response, response_length);
-            result[response_length] = '\0';
+    for (int attempt = 0; attempt < 2; attempt++) {
+        cbm_daemon_bootstrap_result_t bootstrap;
+        cbm_daemon_bootstrap_status_t status =
+            main_client_bootstrap_with_upgrade(&config, &bootstrap, !quiet_requested);
+        if (status != CBM_DAEMON_BOOTSTRAP_CONNECTED || !bootstrap.client) {
+            (void)fprintf(stderr, "error: %s\n",
+                          bootstrap.message[0] ? bootstrap.message
+                                               : "no CBM daemon connection for CLI execution");
+            if (bootstrap.remedy[0]) {
+                (void)fprintf(stderr, "hint: %s\n", bootstrap.remedy);
+            }
+            cbm_daemon_ipc_endpoint_free(endpoint);
+            return NULL;
+        }
+        if (bootstrap.daemon_spawned && cbm_log_get_level() <= CBM_LOG_INFO) {
+            /* Routine cold-start advice is informational. Default one-shot CLI
+             * output stays pipe-clean; `cli --verbose ...` (or CBM_LOG_LEVEL=info)
+             * opts into this detail. It is advice for a person, so it is a plain
+             * stderr line rather than a structured record whose value escaping
+             * would turn `daemon start` into `daemon_start`. */
+            (void)fprintf(stderr,
+                          "hint: this command started a temporary CBM daemon. "
+                          "`codebase-memory-mcp daemon start` keeps one warm and removes this "
+                          "startup cost from every CLI command.\n");
+        }
+
+        char session_root[MAIN_PATH_CAP];
+        char allowed_root[MAIN_PATH_CAP];
+        const char *allowed_root_ptr = NULL;
+        uint8_t *response = NULL;
+        uint32_t response_length = 0;
+        cbm_daemon_runtime_application_status_t request_status =
+            CBM_DAEMON_RUNTIME_APPLICATION_REJECTED;
+        if (main_session_context(NULL, session_root, allowed_root, &allowed_root_ptr)) {
+            request_status = cbm_daemon_application_client_set_context(
+                bootstrap.client, session_root, allowed_root_ptr, CBM_MCP_TOOL_PROFILE_ALL, NULL,
+                NULL, MAIN_CONNECT_TIMEOUT_MS);
+        }
+        if (request_status == CBM_DAEMON_RUNTIME_APPLICATION_OK) {
+            request_status = cbm_daemon_application_client_tool(
+                bootstrap.client, tool_name, args_json, &response, &response_length,
+                MAIN_REQUEST_TIMEOUT_MS);
+        }
+        if (request_status == CBM_DAEMON_RUNTIME_APPLICATION_OK && response &&
+            response_length > 0) {
+            result = malloc((size_t)response_length + 1U);
+            if (result) {
+                memcpy(result, response, response_length);
+                result[response_length] = '\0';
+            }
+        }
+        free(response);
+        (void)cbm_daemon_runtime_client_close(bootstrap.client, MAIN_CLOSE_TIMEOUT_MS);
+        /* Retry after a confirmed eviction before dispatch. */
+        if (request_status != CBM_DAEMON_RUNTIME_APPLICATION_EVICTED) {
+            break;
         }
     }
-    free(response);
     if (!result) {
         (void)fprintf(stderr, "error: daemon-backed CLI execution failed\n");
     }
-    (void)cbm_daemon_runtime_client_close(bootstrap.client, MAIN_CLOSE_TIMEOUT_MS);
+    cbm_daemon_ipc_endpoint_free(endpoint);
     return result;
 }
 
@@ -2948,7 +2962,10 @@ int main(int argc, char **argv) {
         configure_stateless) {
         const char *settings_cache = cbm_resolve_cache_dir();
         if (settings_cache && !cbm_runtime_settings_init(settings_cache)) {
-            (void)fprintf(stderr, "codebase-memory-mcp: could not load saved runtime settings\n");
+            const char *why = cbm_daemon_ipc_validation_detail();
+            (void)fprintf(stderr,
+                          "codebase-memory-mcp: could not load saved runtime settings%s%s\n",
+                          (why && why[0]) ? ": " : "", (why && why[0]) ? why : "");
             return EXIT_FAILURE;
         }
     }

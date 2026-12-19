@@ -301,6 +301,27 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
                                                   const char *scope_qn, bool caller_test);
+/* JS/TS lexical ownership check for the plain CALLS fallback in both resolvers. */
+bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const CBMCall *call,
+                                const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
+                                const cbm_resolution_t *res, const char **keys, const char **vals,
+                                int count);
+/* JS/TS #3406: a bare callee a flat `const { m: c } = require('./x')` binds (in
+ * `imports`) is member `m` of `x` or nothing. True when it claims the call, with
+ * the answer in `res` (empty when the member is absent or `c` is shadowed). */
+bool cbm_registry_resolve_require_member(const cbm_registry_t *r, const CBMCall *call,
+                                         CBMLanguage lang, const CBMImportArray *imports,
+                                         const char **import_map_keys, const char **import_map_vals,
+                                         int import_map_count, cbm_resolution_t *res);
+/* The one binding-precedence choice of BOTH call resolvers, before generic name
+ * resolution: the require-member answer when it claims the call, otherwise
+ * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope. */
+cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const CBMCall *call,
+                                                 const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang, const CBMImportArray *imports,
+                                                 bool caller_test);
 /* The test verdict of the code making a reference, by the same three rules the
  * registry ranks candidates with: the extractor's verdict stored on the
  * caller's node (cbm_node_is_test), the extractor's file rule
@@ -836,6 +857,15 @@ cbm_resolution_t cbm_registry_resolve_handler(const cbm_registry_t *r, const cha
                                               const char *module_qn, const char **import_map_keys,
                                               const char **import_map_vals, int import_map_count,
                                               const cbm_gbuf_t *gbuf, CBMLanguage lang);
+
+/* Shared route-handler node resolver for pass_calls.c and pass_parallel.c:
+ * applies Python lexical resolution, Rust non-project crate abstention, and Go
+ * call-handler project/wrapper rules (#2883). */
+const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
+    const cbm_registry_t *r, const cbm_gbuf_t *gbuf, const char *project_name,
+    const cbm_gbuf_node_t *source_node, const CBMCall *call, const char *handler_ref,
+    const char *module_qn, const CBMFileResult *file_result, const char **import_map_keys,
+    const char **import_map_vals, int import_map_count, CBMLanguage lang);
 
 /* Where composer's PSR-4 autoloader places a PHP class member. Tri-state, so
  * "no prefix covers the class" (another strategy may answer) is never
@@ -1984,8 +2014,18 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      below the named module are no target (pass_pkgmap.c). An index built
  *      before holds the old IMPORTS targets and the calls that followed
  *      them, so it rebuilds once on upgrade.
+ *  28: a Kotlin file's declared types resolve as a Java file's do (the
+ *      Kotlin row of type_scope.c): a call typed by a project class's
+ *      declared return, parameter or supertype type is an engine CALLS edge
+ *      through its identity, read by kotlinc's rules (a class's own name,
+ *      fully qualified names, explicit imports over the own package, no
+ *      equals call for a comparison with null); a supertype of several
+ *      segments keeps every one (`: a.b.Base()` no longer names `a`), and a
+ *      nullable parameter's type is its user type (extract_defs.c). An index
+ *      built before holds the edges and texts of the version before for its
+ *      unchanged Kotlin files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 27 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 28 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
