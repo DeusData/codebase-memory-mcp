@@ -169,8 +169,16 @@ static const stage *obligation(composition *m, int i) {
 
 static bool check_one(composition *m, int i) {
     const stage *s = obligation(m, i);
-    hv_answer a = m->replay ? hv_check_certificate(&s->program, &s->contract, m->parts[i])
-                            : hv_solve(&s->program, &s->contract, NULL);
+    hv_answer a;
+    if (m->replay)
+        a = hv_check_certificate(&s->program, &s->contract, m->parts[i]);
+#ifdef CBM_VERIFY_REPLAY_ONLY
+    else
+        return reject(m, "input_error", "replay build requires a certificate");
+#else
+    else
+        a = hv_solve(&s->program, &s->contract, NULL);
+#endif
     m->steps += a.steps;
     if (a.verdict != HV_PROVEN || !a.certificate) {
         cbm_free(CBM_MEM_CLASS_OTHER, a.certificate);

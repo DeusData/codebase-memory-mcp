@@ -135,7 +135,29 @@ TEST(verify_ledger_foreign_db) {
     PASS();
 }
 
+#define LOOP_CLAIM(hint)                                                                         \
+    "{\"id\":\"counter\",\"request\":{\"action\":\"check\",\"language\":\"c\",\"symbol\":\"f\"," \
+    "\"source\":\"int f(int x,int y){while(x<y){x+=1;}return x;}\","                             \
+    "\"ensures\":\"result >= y\",\"invariant\":\"" hint "\"}}"
+
+TEST(verify_ledger_loop_policy) {
+    char *dir = th_mktempdir("cbm_hv");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "ledger.db");
+    ASSERT(run_ledger(path, "{\"run\":\"base\",\"claims\":[" LOOP_CLAIM("current >= x") "]}", 0,
+                      "\"proven\":1"));
+    ASSERT(run_ledger(
+        path, "{\"run\":\"same\",\"base\":\"base\",\"claims\":[" LOOP_CLAIM("current >= x") "]}", 0,
+        "\"replayed\":1"));
+    ASSERT(run_ledger(
+        path, "{\"run\":\"edit\",\"base\":\"same\",\"claims\":[" LOOP_CLAIM("current <= y") "]}", 2,
+        "policy_drift"));
+    ASSERT_EQ(th_rmtree(dir), 0);
+    PASS();
+}
+
 SUITE(verify_ledger) {
+    RUN_TEST(verify_ledger_loop_policy);
     RUN_TEST(verify_ledger_replay_and_invalidate);
     RUN_TEST(verify_ledger_atomic_and_bounded);
     RUN_TEST(verify_ledger_foreign_db);

@@ -313,7 +313,11 @@ static bool verify(graph_run *r) {
         if (memcmp(replay + 4, r->binding, CBM_SHA256_HEX_LEN))
             return fail(r, "stale", "Certificate binding differs from the graph or claim");
     }
-    char *derived = replay ? NULL : hv_graph_derive(&r->g);
+    char *derived = NULL;
+#ifndef CBM_VERIFY_REPLAY_ONLY
+    if (!replay)
+        derived = hv_graph_derive(&r->g);
+#endif
     const char *payload = replay ? replay + HEADER : derived;
     if (!payload)
         return fail(r, "unavailable", "Cannot construct a graph certificate");

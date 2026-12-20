@@ -9,6 +9,7 @@
  * integral finite numbers, both restricted to i32 (equal signed zeros).
  */
 #include "vir.h"
+#include "loop.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -58,7 +59,7 @@ static size_t token_width(const reader *r) {
             n++;
         }
     } else if (s + 1 < r->end) {
-        if (s[1] == '=' && strchr("<>=!", *s)) {
+        if (s[1] == '=' && strchr("<>=!+-", *s)) {
             n = 2;
             if (r->lang == TS_LANG && (*s == '=' || *s == '!') && s + 2 < r->end && s[2] == '=') {
                 n++;
@@ -180,12 +181,17 @@ static bool declaration(reader *r) {
     return false;
 }
 
-static bool signature(reader *r, const char *symbol) {
+static bool signature(reader *r, const char *symbol, int *mutable_param) {
     if (!declaration(r) || !identifier(r) || !take(r, symbol) || !take(r, "(")) {
         return fail(r, "expected one standalone function with the requested name");
     }
     if (!at(r, ")") && !(r->lang == C_LANG && take(r, "void"))) {
         do {
+            if (mutable_param && r->lang == RS_LANG && take(r, "mut")) {
+                if (*mutable_param >= 0)
+                    return fail(r, "only the counter may be mutable");
+                *mutable_param = r->program->params;
+            }
             if (!parameter(r)) {
                 return fail(r, "unsupported parameter type");
             }
@@ -422,7 +428,7 @@ static bool read_function(reader *r, const char *symbol) {
     advance(r);
     int line = r->line;
     bool tail = false;
-    if (!signature(r, symbol)) {
+    if (!signature(r, symbol, NULL)) {
         return fail(r, "unsupported scalar signature");
     }
     if (!suite(r, line, 0, 0, &tail)) {
@@ -431,8 +437,94 @@ static bool read_function(reader *r, const char *symbol) {
     return !r->width || fail(r, "unexpected trailing input");
 }
 
-bool hv_lower(const char *language, const char *source, size_t length, const char *symbol,
-              hv_program *program, char *reason, size_t reason_size) {
+/* A loop has its own model. No scalar blocks are emitted, so an ordinary
+ * check cannot accidentally reason about just one pass through the body. */
+static bool loop_header(reader *r, const char *symbol, hv_loop *loop, int *indent) {
+    advance(r);
+    int line = r->line;
+    int mutable_param = -1;
+    if (!signature(r, symbol, &mutable_param) || r->program->params < 1 ||
+        r->program->params >= HV_PARAMS)
+        return fail(r, "expected one to seven scalar parameters");
+    if (r->lang == PY_LANG) {
+        if (!take(r, ":") || r->last_line != line || r->line == line || !r->column)
+            return fail(r, "expected indented loop");
+    } else if (!take(r, "{")) {
+        return fail(r, "expected braced function");
+    }
+    loop->guard_line = r->line;
+    *indent = r->column;
+    hv_pred *g = &loop->guard;
+    if (!take(r, "while") || !comparison(r, g, true) || g->left.var == HV_CONST ||
+        g->left.var == g->right.var || g->op == HV_EQ || g->op == HV_NE)
+        return fail(r, "expected while comparing the counter to a distinct bound");
+    if (r->lang == RS_LANG && mutable_param != g->left.var)
+        return fail(r, "expected mut on the Rust counter");
+    return true;
+}
+
+/* The compound operators are single tokens. A spaced '+ =' must never
+ * become an increment, and neither operand can rebind the counter. */
+static bool loop_update(reader *r, const char *counter, hv_loop *loop) {
+    loop->update_line = r->line;
+    if (!take(r, counter))
+        return false;
+    bool expanded = take(r, "=");
+    if (expanded && !take(r, counter))
+        return false;
+    bool subtract = take(r, expanded ? "-" : "-=");
+    if (!subtract && !take(r, expanded ? "+" : "+="))
+        return false;
+    int32_t magnitude;
+    if (!decimal(r, false, &magnitude) || !magnitude)
+        return false;
+    loop->delta = subtract ? -magnitude : magnitude;
+    return true;
+}
+
+static bool loop_body(reader *r, const char *counter, hv_loop *loop, int indent) {
+    if (r->lang == PY_LANG) {
+        if (!take(r, ":") || r->last_line != loop->guard_line ||
+            (r->line != loop->guard_line && r->column <= indent))
+            return false;
+        return loop_update(r, counter, loop) && r->last_line == loop->update_line &&
+               r->line > loop->update_line && r->column == indent;
+    }
+    if (!take(r, "{") || !loop_update(r, counter, loop))
+        return false;
+    if (!take(r, ";") && r->lang == C_LANG)
+        return false;
+    return take(r, "}");
+}
+
+static bool loop_return(reader *r, const char *counter, hv_loop *loop) {
+    loop->return_line = r->line;
+    bool tail = !take(r, "return");
+    if ((tail && r->lang != RS_LANG) || (r->lang == TS_LANG && r->line != loop->return_line))
+        return false;
+    bool paren = take(r, "(");
+    if (!take(r, counter) || (paren && !take(r, ")")))
+        return false;
+    if (r->lang == PY_LANG)
+        return r->last_line == loop->return_line && !r->width;
+    if (!tail && !take(r, ";") && r->lang == C_LANG)
+        return false;
+    return take(r, "}") && !r->width;
+}
+
+static bool read_loop(reader *r, const char *symbol, hv_loop *loop) {
+    int indent = 0;
+    if (!loop_header(r, symbol, loop, &indent))
+        return false;
+    const char *counter = r->program->names[loop->guard.left.var];
+    if (!loop_body(r, counter, loop, indent))
+        return fail(r, "expected one positive decimal increment or decrement of the counter");
+    return loop_return(r, counter, loop) || fail(r, "expected final return of the counter");
+}
+
+static bool lower_source(const char *language, const char *source, size_t length,
+                         const char *symbol, hv_program *program, hv_loop *loop, char *reason,
+                         size_t reason_size) {
     if (reason && reason_size) {
         reason[0] = 0;
     }
@@ -445,7 +537,8 @@ bool hv_lower(const char *language, const char *source, size_t length, const cha
     }
     *program = (hv_program){0};
     reader r = {.program = program, .token = source, .end = source + length, .line = 1};
-    if (select_profile(&r, language) && read_function(&r, symbol)) {
+    if (select_profile(&r, language) &&
+        (loop ? read_loop(&r, symbol, loop) : read_function(&r, symbol))) {
         return true;
     }
     *program = (hv_program){0};
@@ -453,4 +546,23 @@ bool hv_lower(const char *language, const char *source, size_t length, const cha
         snprintf(reason, reason_size, "line %d, column %d: %s", r.line, r.column + 1, r.error);
     }
     return false;
+}
+
+bool hv_lower(const char *language, const char *source, size_t length, const char *symbol,
+              hv_program *program, char *reason, size_t reason_size) {
+    return lower_source(language, source, length, symbol, program, NULL, reason, reason_size);
+}
+
+bool hv_lower_loop(const char *language, const char *source, size_t length, const char *symbol,
+                   hv_program *program, hv_loop *loop, char *reason, size_t reason_size) {
+    if (!loop) {
+        if (reason && reason_size)
+            snprintf(reason, reason_size, "missing loop output");
+        return false;
+    }
+    hv_loop candidate = {0};
+    bool ok =
+        lower_source(language, source, length, symbol, program, &candidate, reason, reason_size);
+    *loop = ok ? candidate : (hv_loop){0};
+    return ok;
 }

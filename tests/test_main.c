@@ -1500,6 +1500,7 @@ extern void suite_verify_slice(void);
 extern void suite_verify_ledger(void);
 extern void suite_verify_bounds(void);
 extern void suite_verify_protocol(void);
+extern void suite_verify_induction(void);
 extern void suite_verify_scale(void);
 extern void suite_verify_compose(void);
 extern void suite_verify(void);
@@ -2387,6 +2388,7 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(verify_ledger);
     RUN_SELECTED_SUITE(verify_bounds);
     RUN_SELECTED_SUITE(verify_protocol);
+    RUN_SELECTED_SUITE(verify_induction);
     RUN_SELECTED_SUITE(verify_scale);
     RUN_SELECTED_SUITE(verify_compose);
     RUN_SELECTED_SUITE(verify);

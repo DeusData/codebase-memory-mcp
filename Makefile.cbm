@@ -491,7 +491,7 @@ CYPHER_SRCS = src/cypher/cypher.c
 VERIFY_SRCS = src/verify/service.c src/verify/source.c src/verify/contract.c src/verify/slice.c \
     src/verify/bounds.c src/verify/protocol.c src/verify/compose.c \
     src/verify/batch.c src/verify/ledger.c \
-    src/verify/kernel.c src/verify/prove.c src/verify/lang.c \
+    src/verify/kernel.c src/verify/prove.c src/verify/loop.c src/verify/lang.c \
     src/verify/graph.c src/verify/graph_kernel.c src/verify/graph_prove.c
 
 # MCP server module (new)
@@ -840,7 +840,7 @@ TEST_CYPHER_SRCS = \
     tests/test_cypher.c
 
 TEST_MCP_SRCS = \
-    tests/test_verify_scale.c tests/test_verify_bounds.c tests/test_verify_protocol.c \
+    tests/test_verify_induction.c tests/test_verify_scale.c tests/test_verify_bounds.c tests/test_verify_protocol.c \
     tests/test_verify_ledger.c tests/test_verify_slice.c tests/test_verify_compose.c \
     tests/test_verify.c tests/test_verify_kernel.c tests/test_verify_graph.c tests/test_verify_lang.c \
     tests/test_mcp.c \
@@ -1544,6 +1544,26 @@ $(BUILD_DIR)/codebase-memory-mcp: $(PROD_BIN_OBJS) $(OBJS_VENDORED_PROD) $(BUILD
 cbm: $(BUILD_DIR)/codebase-memory-mcp
 	@echo "Built: $(BUILD_DIR)/codebase-memory-mcp"
 
+# Optional replay verifier. Use separate objects for every translation unit
+# with a producer call site. A new search dependency fails at link time.
+REPLAY_UNITS = service graph protocol compose
+REPLAY_DROP = $(addprefix $(BUILD_DIR)/p/src/verify/,$(addsuffix .o,$(REPLAY_UNITS) prove graph_prove))
+REPLAY_OBJS = $(addprefix $(BUILD_DIR)/replay/src/verify/,$(addsuffix .o,$(REPLAY_UNITS)))
+REPLAY_BIN_OBJS = $(filter-out $(REPLAY_DROP),$(PROD_BIN_OBJS)) $(REPLAY_OBJS)
+
+.PHONY: cbm-replay test-verify-replay
+test-verify-replay: cbm cbm-replay
+	python3 tests/test_verify_replay.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+
+cbm-replay: $(BUILD_DIR)/codebase-memory-mcp-replay
+	@echo "Built: $(BUILD_DIR)/codebase-memory-mcp-replay"
+
+$(BUILD_DIR)/codebase-memory-mcp-replay: $(REPLAY_BIN_OBJS) $(OBJS_VENDORED_PROD) $(BUILD_DIR)/.build-config $(PROJECT_HDRS) | $(BUILD_DIR)
+	$(CC) -O2 $(TEST_COVERAGE_FLAGS) -o $@ \
+		$(REPLAY_BIN_OBJS) \
+		$(OBJS_VENDORED_PROD) \
+		$(LDFLAGS)
+
 # ── Build with embedded UI (requires Node.js) ───────────────────
 
 # Swap embedded_stub.c for the generated embedded_assets.c
@@ -1901,7 +1921,7 @@ security: cbm
 ALL_FIRST_PARTY_OBJS = $(sort $(TEST_RUNNER_OBJS) $(TEST_FOUNDATION_OBJS) \
                        $(TEST_REPRO_OBJS) $(FUZZ_OBJ) \
                        $(IMAGE_PROBE_TEST_OBJS) $(IMAGE_PROBE_TSAN_OBJS) \
-                       $(TSAN_RUNNER_OBJS) $(PROD_BIN_OBJS) $(PROD_UI_BIN_OBJS))
+                       $(TSAN_RUNNER_OBJS) $(PROD_BIN_OBJS) $(PROD_UI_BIN_OBJS) $(REPLAY_OBJS))
 OBJ_SUBDIRS = $(patsubst %/,%,$(sort $(dir $(ALL_FIRST_PARTY_OBJS))))
 
 $(OBJ_SUBDIRS):
@@ -1928,6 +1948,9 @@ $(BUILD_DIR)/s/tests/%.o: tests/%.c $(BUILD_DIR)/.tsan-build-config | $$(@D)
 
 $(BUILD_DIR)/s/%.o: %.c $(BUILD_DIR)/.tsan-build-config | $$(@D)
 	$(CC) $(CFLAGS_TSAN) -Itests -Itests/repro -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+
+$(BUILD_DIR)/replay/%.o: %.c $(BUILD_DIR)/.build-config | $$(@D)
+	$(CC) $(CFLAGS_PROD) -DCBM_VERIFY_REPLAY_ONLY=1 -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
 $(BUILD_DIR)/p/%.o: %.c $(BUILD_DIR)/.build-config | $$(@D)
 	$(CC) $(CFLAGS_PROD) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<

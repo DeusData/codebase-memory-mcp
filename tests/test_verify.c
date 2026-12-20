@@ -65,6 +65,79 @@ TEST(verify_conditional_fallback) {
     PASS();
 }
 
+TEST(verify_inductive_source) {
+    const char *profiles[] = {
+        "\"language\":\"c\",\"source\":\"int f(int i,int n){while(i<n){i+=1;}return i;}\"",
+        "\"language\":\"python\",\"source\":\"def f(i,n):\\n    while i<n:\\n        i=i+1\\n    "
+        "return i\"",
+        "\"language\":\"rust\",\"source\":\"fn f(mut i:i32,n:i32)->i32 {while i<n { i+=1; } i}\"",
+        "\"language\":\"typescript\",\"source\":\"function f(i:number,n:number):number "
+        "{while(i<n){i+=1;}return i;}\""};
+    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); i++) {
+        char args[4096];
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"check\",%s,\"symbol\":\"f\",\"ensures\":\"result == n\"}",
+                 profiles[i]);
+        ASSERT(verdict_is(NULL, args, "verdict", "DISPROVEN"));
+        const char *spec = "\"symbol\":\"f\",\"requires\":\"i <= n\",\"ensures\":\"result == "
+                           "n\",\"invariant\":\"current <= n && current >= i\"";
+        snprintf(args, sizeof(args), "{\"action\":\"check\",%s,%s}", profiles[i], spec);
+        char *out = cbm_verify(NULL, NULL, args);
+        ASSERT_NOT_NULL(out);
+        yyjson_doc *doc = yyjson_read(out, strlen(out), 0);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        ASSERT(yyjson_equals_str(yyjson_obj_get(root, "verdict"), "PROVEN"));
+        const char *cert = yyjson_get_str(yyjson_obj_get(root, "certificate"));
+        ASSERT(cert && !strncmp(cert, "HL1.", 4));
+        snprintf(args, sizeof(args), "{\"action\":\"explain\",%s,%s,\"certificate\":\"%s\"}",
+                 profiles[i], spec, cert);
+        ASSERT(verdict_is(NULL, args, "termination", "proven"));
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"replay\",%s,\"symbol\":\"f\",\"requires\":\"i <= "
+                 "n\",\"ensures\":\"result == n\",\"certificate\":\"%s\"}",
+                 profiles[i], cert);
+        ASSERT(verdict_is(NULL, args, "status", "stale"));
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"check\",%s,\"symbol\":\"f\",\"ensures\":\"result > "
+                 "n\",\"invariant\":\"current > n\"}",
+                 profiles[i]);
+        ASSERT(verdict_is(NULL, args, "verdict", "UNKNOWN"));
+        yyjson_doc_free(doc);
+        cbm_free(CBM_MEM_CLASS_OTHER, out);
+    }
+    PASS();
+}
+
+TEST(verify_loop_open_obligations) {
+    const char *prefix =
+        "{\"action\":\"check\",\"language\":\"c\",\"symbol\":\"f\",\"ensures\":\"result >= n\",";
+    const char *body = "\"source\":\"int f(int i,int n){while(i<n){i+=1;}return i;}\"";
+    const char *invalid[] = {
+        "", "result == current", "missing > i", "current == i &&",
+        "i==i && i==i && i==i && i==i && i==i && i==i && i==i && i==i && i==i"};
+    char args[2048];
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        snprintf(args, sizeof(args), "%s%s,\"invariant\":\"%s\"}", prefix, body, invalid[i]);
+        ASSERT(verdict_is(NULL, args, "status", "input_error"));
+    }
+    snprintf(args, sizeof(args),
+             "%s\"source\":\"int f(int current,int n){while(current<n){current+=1;}return "
+             "current;}\",\"invariant\":\"current <= n\"}",
+             prefix);
+    ASSERT(verdict_is(NULL, args, "status", "input_error"));
+    snprintf(args, sizeof(args),
+             "%s\"source\":\"int f(int i,int n){return i;}\",\"invariant\":\"i == i\"}", prefix);
+    ASSERT(verdict_is(NULL, args, "status", "input_error"));
+    snprintf(args, sizeof(args),
+             "%s\"source\":\"int f(int i,int n){while(i<=n){i+=1;}return i;}\"}", prefix);
+    ASSERT(verdict_is(NULL, args, "status", "definedness_unknown"));
+    snprintf(args, sizeof(args), "%s%s,\"invariant\":\"current == i\"}", prefix, body);
+    ASSERT(verdict_is(NULL, args, "status", "open"));
+    snprintf(args, sizeof(args), "%s%s,\"requires\":\"i < n && i >= n\"}", prefix, body);
+    ASSERT(verdict_is(NULL, args, "status", "open"));
+    PASS();
+}
+
 TEST(verify_parameter_drift) {
     const char *args = "{\"action\":\"compare\",\"language\":\"c\",\"symbol\":\"f\","
                        "\"base_source\":\"int f(int x,int y){return x;}\","
@@ -191,6 +264,8 @@ TEST(verify_indexed_snapshot) {
 SUITE(verify) {
     RUN_TEST(verify_profiles_and_source);
     RUN_TEST(verify_conditional_fallback);
+    RUN_TEST(verify_inductive_source);
+    RUN_TEST(verify_loop_open_obligations);
     RUN_TEST(verify_parameter_drift);
     RUN_TEST(verify_compare_invalid_contract);
     RUN_TEST(verify_four_profiles_replay);

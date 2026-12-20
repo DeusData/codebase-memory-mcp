@@ -4,7 +4,7 @@
  * split a disequality into strict orders or add a list of inequalities whose
  * variables cancel, leaving a positive constant <= 0. No search in replay.
  */
-#include "kernel_internal.h"
+#include "loop_internal.h"
 #include "foundation/mem_core.h"
 
 #include <stdio.h>
@@ -141,7 +141,7 @@ static bool bind_term(hv_buffer *b, hv_term term) {
     return term.var == HV_RESULT ? hv_emit(b, 'R') : hv_emit_hex(b, (uint32_t)term.var, 1);
 }
 
-static bool bind_pred(hv_buffer *b, hv_pred p) {
+bool hv_bind_pred(hv_buffer *b, hv_pred p) {
     return hv_emit_hex(b, (uint32_t)p.op, 1) && bind_term(b, p.left) && bind_term(b, p.right);
 }
 
@@ -150,7 +150,7 @@ static bool bind_block(hv_buffer *b, const hv_block *block) {
         return false;
     if (block->is_return)
         return hv_emit(b, 'R') && bind_term(b, block->result);
-    return hv_emit(b, 'B') && bind_pred(b, block->test) &&
+    return hv_emit(b, 'B') && hv_bind_pred(b, block->test) &&
            hv_emit_hex(b, (uint32_t)block->yes, 2) && hv_emit_hex(b, (uint32_t)block->no, 2);
 }
 
@@ -174,9 +174,9 @@ static bool bind_request(hv_buffer *b, const hv_program *p, const hv_contract *c
     if (!hv_emit_hex(b, (uint32_t)c->count, 2))
         return false;
     for (int i = 0; i < c->count; i++)
-        if (!bind_pred(b, c->requires_list[i]))
+        if (!hv_bind_pred(b, c->requires_list[i]))
             return false;
-    return bind_pred(b, c->ensures) && hv_emit(b, ':');
+    return hv_bind_pred(b, c->ensures) && hv_emit(b, ':');
 }
 
 typedef struct {
@@ -207,7 +207,7 @@ static int32_t eval_term(hv_term t, const hv_answer *a) {
     return t.var == HV_RESULT ? a->result : a->inputs[t.var];
 }
 
-static bool eval_pred(hv_pred pred, const hv_answer *a) {
+bool hv_eval_pred(hv_pred pred, const hv_answer *a) {
     int32_t l = eval_term(pred.left, a);
     int32_t r = eval_term(pred.right, a);
     switch (pred.op) {
@@ -230,15 +230,21 @@ static bool eval_pred(hv_pred pred, const hv_answer *a) {
 /* Every certificate contains a concrete legal input. For a proof this guards
  * against vacuity. For a refutation we compute the trace, never trust an
  * asserted failing line, and need no universal argument. */
-static bool check_input(hv_reader *r, const hv_program *p, const hv_contract *c, hv_answer *a) {
-    for (int i = 0; i < p->params; i++) {
+static bool read_input(hv_reader *r, int params, hv_answer *a) {
+    for (int i = 0; i < params; i++) {
         uint32_t n = 0;
         if (!read_hex(r, 8, &n))
             return false;
         a->inputs[i] = n <= INT32_MAX ? (int32_t)n : -1 - (int32_t)(UINT32_MAX - n);
     }
+    return true;
+}
+
+static bool check_input(hv_reader *r, const hv_program *p, const hv_contract *c, hv_answer *a) {
+    if (!read_input(r, p->params, a))
+        return false;
     for (int i = 0; i < c->count; i++)
-        if (!eval_pred(c->requires_list[i], a))
+        if (!hv_eval_pred(c->requires_list[i], a))
             return false;
     int id = p->entry;
     for (int i = 0; i < p->count; i++) {
@@ -254,7 +260,7 @@ static bool check_input(hv_reader *r, const hv_program *p, const hv_contract *c,
             a->result = (int32_t)value;
             return true;
         }
-        id = eval_pred(block->test, a) ? block->yes : block->no;
+        id = hv_eval_pred(block->test, a) ? block->yes : block->no;
     }
     return false;
 }
@@ -372,7 +378,7 @@ static bool verify_body(hv_reader *r, const hv_program *p, const hv_contract *c,
     if ((tag != 'P' && tag != 'D') || !check_input(r, p, c, a))
         return false;
     bool proof = tag == 'P';
-    if (proof != eval_pred(c->ensures, a) || (proof && !check_paths(r, p, c)))
+    if (proof != hv_eval_pred(c->ensures, a) || (proof && !check_paths(r, p, c)))
         return false;
     if (r->cursor != r->end)
         return false;
@@ -403,23 +409,81 @@ const char *hv_bind_statement(hv_buffer *binding, const hv_program *p, const hv_
     return NULL;
 }
 
+static const char *read_certificate(hv_buffer *output, const char *replay, hv_reader *reader) {
+    size_t header = output->size;
+    if (!replay || strncmp(replay, output->data, header) != 0)
+        return "certificate binding mismatch";
+    for (const char *s = replay + header; *s; s++) {
+        if (!hv_emit(output, *s))
+            return "certificate budget exceeded";
+    }
+    *reader = (hv_reader){.cursor = output->data + header, .end = output->data + output->size};
+    return NULL;
+}
+
 hv_answer hv_check_certificate(const hv_program *p, const hv_contract *c, const char *replay) {
     hv_buffer output = {0};
     const char *error = hv_bind_statement(&output, p, c);
+    hv_reader r;
+    if (!error)
+        error = read_certificate(&output, replay, &r);
     if (error)
         return hv_unknown(&output, error);
-    size_t header = output.size;
-    if (!replay || strncmp(replay, output.data, header) != 0)
-        return hv_unknown(&output, "certificate binding mismatch");
-    for (const char *s = replay + header; *s; s++) {
-        if (!hv_emit(&output, *s))
-            return hv_unknown(&output, "certificate budget exceeded");
-    }
-    hv_reader r = {.cursor = output.data + header, .end = output.data + output.size};
     hv_answer answer = {0};
     if (!verify_body(&r, p, c, &answer))
         return hv_unknown(&output,
                           r.steps > HV_VISITS ? "replay budget exceeded" : "invalid certificate");
+    answer.certificate = output.data;
+    return answer;
+}
+
+static bool verify_loop_body(hv_reader *r, int params, const hv_contract *c,
+                             const hv_induction *spec, hv_answer *a, hv_loop_detail *detail) {
+    if (r->cursor == r->end)
+        return false;
+    char tag = *r->cursor++;
+    bool holds = false;
+    uint64_t trips = 0;
+    if ((tag != 'P' && tag != 'D') || !read_input(r, params, a) ||
+        !hv_loop_trace(&spec->loop, c, a, &trips, &holds) || holds != (tag == 'P'))
+        return false;
+    int goals = holds ? hv_obligation_count(spec) : 0;
+    for (int i = 0; i < goals; i++) {
+        hv_context ctx;
+        (void)hv_induction_goal(&ctx, params, c, spec, i);
+        if (!check_leaf(r, &ctx))
+            return false;
+    }
+    if (r->cursor != r->end)
+        return false;
+    a->steps = r->steps + 1;
+    a->verdict = holds ? HV_PROVEN : HV_DISPROVEN;
+    if (holds)
+        snprintf(a->reason, sizeof(a->reason),
+                 "Checked %d induction obligations including termination", goals);
+    else
+        snprintf(a->reason, sizeof(a->reason),
+                 "Concrete loop execution violates the postcondition at line %d", a->line);
+    if (detail)
+        *detail = (hv_loop_detail){.obligations = goals, .iterations = holds ? 0 : trips};
+    return true;
+}
+
+hv_answer hv_check_loop(const hv_program *p, const hv_contract *c, const hv_induction *spec,
+                        const char *replay, hv_loop_detail *detail) {
+    if (detail)
+        *detail = (hv_loop_detail){0};
+    hv_buffer output = {0};
+    const char *error = hv_bind_induction(&output, p, c, spec);
+    hv_reader r;
+    if (!error)
+        error = read_certificate(&output, replay, &r);
+    if (error)
+        return hv_unknown(&output, error);
+    hv_answer answer = {0};
+    if (!verify_loop_body(&r, p->params, c, spec, &answer, detail))
+        return hv_unknown(&output, r.steps > HV_VISITS ? "replay budget exceeded"
+                                                       : "invalid loop certificate");
     answer.certificate = output.data;
     return answer;
 }

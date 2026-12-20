@@ -2,6 +2,7 @@
  * exercise the boundary where a seemingly similar program changes semantics. */
 #include "test_framework.h"
 #include <verify/vir.h>
+#include <verify/loop.h>
 
 typedef struct {
     const char *language;
@@ -219,6 +220,146 @@ TEST(verify_lang_bounded_input) {
     PASS();
 }
 
+TEST(verify_lang_loop_profiles) {
+    const lang_case cases[] = {
+        {"c", "static int count(int n, int i) {\n while (i < n) {\n  i = i + 2; }\n return i; }"},
+        {"python",
+         "def count(n: int, i: int) -> int:\r\n    while i < n:\r\n        i += 2\r\n    return i"},
+        {"rust", "pub fn count(n: i32, mut i: i32) -> i32 {\n while i < n {\n i += 2; }\n i }"},
+        {"typescript", "export function count(n: number, i: number): number {\n while (i < n) {\n "
+                       "i=i+2; }\n return i; }"},
+    };
+    for (size_t j = 0; j < sizeof(cases) / sizeof(*cases); j++) {
+        hv_program p;
+        hv_loop loop;
+        char reason[128];
+        const char *s = cases[j].source;
+        ASSERT(!hv_lower(cases[j].language, s, strlen(s), "count", &p, reason, sizeof(reason)));
+        ASSERT(hv_lower_loop(cases[j].language, s, strlen(s), "count", &p, &loop, reason,
+                             sizeof(reason)));
+        ASSERT_EQ(p.params, 2);
+        ASSERT_STR_EQ(p.names[0], "n");
+        ASSERT_STR_EQ(p.names[1], "i");
+        ASSERT_EQ(p.count, 0);
+        ASSERT_EQ(loop.guard.left.var, 1);
+        ASSERT_EQ(loop.guard.right.var, 0);
+        ASSERT_EQ(loop.guard.op, HV_LT);
+        ASSERT_EQ(loop.delta, 2);
+        ASSERT_EQ(loop.guard_line, 2);
+        ASSERT_EQ(loop.update_line, 3);
+        ASSERT_EQ(loop.return_line, 4);
+    }
+    PASS();
+}
+
+TEST(verify_lang_loop_literals) {
+    const lang_case cases[] = {
+        {"c", "int count(int i){while(i>=-2147483648){i-=2147483647;}return i;}"},
+        {"python", "def count(i):\n while i > -2147483648: i = i - 2147483647\n return i"},
+        {"rust", "fn count(mut i:i32)->i32 {while i <= -2147483648 { i=i-2147483647; } return i;}"},
+        {"typescript", "function count(i:number){while(i>=-2147483648){i-=2147483647}return i}"},
+    };
+    const hv_op ops[] = {HV_GE, HV_GT, HV_LE, HV_GE};
+    for (size_t j = 0; j < sizeof(cases) / sizeof(*cases); j++) {
+        hv_program p;
+        hv_loop loop;
+        char reason[128];
+        ASSERT(hv_lower_loop(cases[j].language, cases[j].source, strlen(cases[j].source), "count",
+                             &p, &loop, reason, sizeof(reason)));
+        ASSERT_EQ(p.params, 1);
+        ASSERT_EQ(loop.guard.left.var, 0);
+        ASSERT_EQ(loop.guard.right.var, HV_CONST);
+        ASSERT_EQ(loop.guard.right.value, INT32_MIN);
+        ASSERT_EQ(loop.guard.op, ops[j]);
+        ASSERT_EQ(loop.delta, -INT32_MAX);
+    }
+    PASS();
+}
+
+TEST(verify_lang_loop_limits) {
+    const char seven[] = "int count(int a,int b,int c,int d,int e,int f,int g){"
+                         "while (g<a) {g+=1;} return g;}";
+    const char embedded[] = "int count(int i){while(i>0){i-=1;}return i;}\0extra";
+    hv_program p;
+    hv_loop loop;
+    ASSERT(hv_lower_loop("c", seven, sizeof(seven) - 1, "count", &p, &loop, NULL, 0));
+    ASSERT_EQ(p.params, 7);
+    ASSERT_EQ(p.count, 0);
+    ASSERT_EQ(loop.guard.left.var, 6);
+    ASSERT_EQ(loop.guard.right.var, 0);
+    ASSERT(!hv_lower_loop("c", seven, sizeof(seven) - 1, "wrong", &p, &loop, NULL, 0));
+    ASSERT(!hv_lower_loop("c", seven, sizeof(seven) - 1, "count", &p, NULL, NULL, 0));
+    ASSERT(!hv_lower_loop("c", embedded, sizeof(embedded) - 1, "count", &p, &loop, NULL, 0));
+    PASS();
+}
+
+TEST(verify_lang_loop_rejects_unmodeled_flow) {
+    const lang_case cases[] = {
+        {"c", "int count(int i){return i;}"},
+        {"c", "int count(int i){while (i<i) {i+=1;} return i;}"},
+        {"c", "int count(int i){while (0<i) {i+=1;} return i;}"},
+        {"c", "int count(int i){while (i!=0) {i-=1;} return i;}"},
+        {"c", "int count(int i){while (i<9) i+=1; return i;}"},
+        {"c", "int count(int i){while (i<9) {i+=1} return i;}"},
+        {"c", "int count(int i){while (i<9) {i+=1; break;} return i;}"},
+        {"c", "int count(int i,int n){while (i<n) {n+=1;} return i;}"},
+        {"c", "int count(int i,int n){while (i<n) {i=n+1;} return i;}"},
+        {"c", "int count(int i,int n){while (i<n) {i+=1;} return n;}"},
+        {"c", "int count(int i){while (i<9) {int i=0;i+=1;} return i;}"},
+        {"c", "int count(int i){while (i<9) {i+=1;} return i+0;}"},
+        {"c", "int count(int i){while (i<9) {i+=1;} return i;} int x;"},
+        {"c", "int count(int a,int b,int c,int d,int e,int f,int g,int h){while (a<b) {a+=1;} "
+              "return a;}"},
+        {"python", "def count(i):\n while i<10:\n i+=1\n return i"},
+        {"python", "def count(i):\n while i<10:\n  i+=1\n  return i"},
+        {"python", "def count(i):\n while i<10:\n  i +=\n   1\n return i"},
+        {"python", "def count(i):\n while i<10:\n  i+=1\n return\n i"},
+        {"rust", "fn count(i:i32)->i32{while i<9 {i+=1;} i}"},
+        {"rust", "fn count(i:i32,mut n:i32)->i32{while i<n {i+=1;} i}"},
+        {"rust", "fn count(mut i:i32,mut n:i32)->i32{while i<n {i+=1;} i}"},
+        {"rust", "fn count(mut i:i32)->i32{while i<9 {i+=1;} i;}"},
+        {"typescript", "function count(i:number){while (i<9) {i+=1;} return\ni;}"},
+        {"typescript", "function count(i:number){while (i<9) {i+=1;} return i; i+=1;}"},
+    };
+    hv_program p;
+    hv_loop loop;
+    char reason[128];
+    for (size_t j = 0; j < sizeof(cases) / sizeof(*cases); j++) {
+        if (hv_lower_loop(cases[j].language, cases[j].source, strlen(cases[j].source), "count", &p,
+                          &loop, reason, sizeof(reason)))
+            FAIL(cases[j].source);
+        ASSERT(reason[0]);
+    }
+    PASS();
+}
+
+TEST(verify_lang_loop_exact_updates) {
+    const lang_case forms[] = {
+        {"c", "int count(int i,int n){while(i<n){%s;}return i;}"},
+        {"python", "def count(i,n):\n while i<n:\n  %s\n return i"},
+        {"rust", "fn count(mut i:i32,n:i32)->i32{while i<n {%s;} i}"},
+        {"typescript", "function count(i:number,n:number){while(i<n){%s;}return i;}"},
+    };
+    const char *bad[] = {"i++",   "i+=0",  "i += -1", "i+ =1",  "i -= 2147483648", "i+=1.0",
+                         "i+=01", "i+=1u", "i += n",  "i=i--1", "i=i+1+1",         "i+=1; i+=2"};
+    for (size_t k = 0; k < sizeof(forms) / sizeof(*forms); k++) {
+        hv_program p;
+        hv_loop loop;
+        char source[128], reason[128];
+        snprintf(source, sizeof(source), forms[k].source, "i+=1");
+        ASSERT(hv_lower_loop(forms[k].language, source, strlen(source), "count", &p, &loop, reason,
+                             sizeof(reason)));
+        for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); i++) {
+            snprintf(source, sizeof(source), forms[k].source, bad[i]);
+            if (hv_lower_loop(forms[k].language, source, strlen(source), "count", &p, &loop, reason,
+                              sizeof(reason)))
+                FAIL(source);
+            ASSERT(reason[0]);
+        }
+    }
+    PASS();
+}
+
 SUITE(verify_lang) {
     RUN_TEST(verify_lang_same_ir);
     RUN_TEST(verify_lang_nested_branches);
@@ -227,4 +368,9 @@ SUITE(verify_lang) {
     RUN_TEST(verify_lang_offset_grammar);
     RUN_TEST(verify_lang_declines_unsound_models);
     RUN_TEST(verify_lang_bounded_input);
+    RUN_TEST(verify_lang_loop_profiles);
+    RUN_TEST(verify_lang_loop_literals);
+    RUN_TEST(verify_lang_loop_limits);
+    RUN_TEST(verify_lang_loop_rejects_unmodeled_flow);
+    RUN_TEST(verify_lang_loop_exact_updates);
 }

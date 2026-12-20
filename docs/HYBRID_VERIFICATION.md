@@ -74,6 +74,19 @@ codebase-memory-mcp cli --json verify --args-file limit.json |
   codebase-memory-mcp cli verify
 ~~~
 
+### Replay with proof search removed
+
+An optional build links the same native checker without the scalar, loop and graph proof producers. It also compiles out lifecycle proof generation. The regular binary can produce the certificate. Save the original request with `action` changed to `replay` and the certificate added as `replay.json`.
+
+~~~sh
+make -f Makefile.cbm cbm-replay
+build/c/codebase-memory-mcp-replay cli verify --args-file replay.json
+~~~
+
+This build accepts `capabilities`, `replay` and source `explain` requests. Its CLI uses CBM's normal daemon admission rules. Use an isolated runtime and cache for inline claims if another build is running. Indexed claims require the matching project snapshot. The checker validates the graph projection again from the index. It does not import a graph from the certificate.
+
+Run `make -f Makefile.cbm test-verify-replay` to build both executables and exercise the handoff in separate processes. The test driver uses the Python standard library. The checker itself runs natively.
+
 ## Scalar functions
 
 The `scalar.i32.v1` profile accepts a single complete, pure function. Each example below can replace `language` and `source` in `limit.json`.
@@ -98,6 +111,28 @@ The `scalar.i32.v1` profile accepts a single complete, pure function. Each examp
 ~~~
 
 The kernel checks the return range before accepting the inequality. Removing the precondition makes the largest input exceed the profile. The result is `UNKNOWN` with `status` set to `definedness_unknown`. An inferred interval in an explanation can flag `possible_i32_overflow` even where a stronger, path-sensitive proof succeeded. No wrapping, panic or undefined execution is treated as an ordinary return.
+
+### Prove a counter loop terminates
+
+The `loop.i32.v1` profile accepts one `while` loop followed by a return of the counter. This example proves both termination and the final value for every allowed pair of inputs.
+
+~~~json
+{
+  "action": "check",
+  "language": "c",
+  "symbol": "advance",
+  "source": "int advance(int i, int n) { while (i < n) { i += 1; } return i; }",
+  "requires": "i <= n",
+  "invariant": "current >= i && current <= n",
+  "ensures": "result == n"
+}
+~~~
+
+Here `i` and `n` refer to the entry values. Only `current` changes. Once the loop starts, each update increases the counter by one and keeps it at or below `n`. The remaining distance `max(0, n - current)` decreases on each iteration. At exit, the counter is both at least and at most `n`. The checker also covers the path that bypasses the loop. Remove `requires` and an input with `i > n` refutes the claim. Look for `witness.iterations` equal to zero.
+
+- Use one to seven parameters. Compare the counter on the left with a distinct unchanged parameter or a signed constant using `<`, `<=`, `>` or `>=`. Use a single update toward the bound, such as `i += 2` or `i = i - 1`. Its magnitude must be a positive decimal literal no larger than 2147483647. Use braces for C, Rust and TypeScript. Rust needs `mut` on the counter. Python uses indentation.
+- The verifier derives monotonicity and a bound on overshoot. An optional `invariant` adds up to eight comparisons joined with `&&`, with a total limit of 4,096 bytes. Reserve the name `current` when using this field. The checker proves each comparison at entry to the taken loop and after an arbitrary iteration. No invariant is assumed on the zero-iteration path.
+- A proof reports `termination` and an `induction` object with the source lines, signed step, decreasing rank and count of checked obligations. Search returns `UNKNOWN` when it cannot prove an induction step or rule out an out-of-range update. Replaying a concrete refutation checks the input, execution and failed postcondition independently of any hints. For a larger stride the invariant can admit unreachable exit values. Only a concrete counterexample replayed from the original inputs earns `DISPROVEN`.
 
 ### Indexed input
 
@@ -226,6 +261,7 @@ Use unique run and claim IDs of 1–64 ASCII letters, digits, periods, underscor
 | Certificate | Replay rule | Binding dependencies |
 |---|---|---|
 | `HV1` | Check a feasible input. Check any return offset for definedness. At every return, substitute the returned term into the negated goal. Split disequalities and check that directed integer inequalities sum to a contradiction. For a refutation, replay the concrete input through the typed blocks | Source bytes, language, symbol, contract, profile, typed blocks and indexed input identity when present |
+| `HL1` | Check a feasible input, invariant initiation and preservation, update range, progress and both exit cases. Replay a witness using its first exit and the preceding guard when present | Source identity, contract, exact invariant text, typed guard, signed step and line numbers |
 | `HG1` | Check closure under selected edges, increasing ranks or incoming-edge restrictions. Refutations must trace actual connected edges | Project, generation, rule, endpoints, node ordering and selected edge topology |
 | `HC1` | Replay both stage contracts and one implication per required consumer premise | Exact serialized composition model and all scalar proof terms |
 | `HP1` | Check reachable blocks and inductive state sets per object, or replay a path to a forbidden transition or exit | Exact serialized lifecycle model |

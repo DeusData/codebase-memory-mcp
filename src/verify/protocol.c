@@ -201,6 +201,7 @@ static bool parse_model(result *r, yyjson_val *root) {
 /* Evidence format HP1.<model digest>.<block discovery order>[p|w]<payload>.
  * All indices occupy two lowercase hex digits, state masks eight. The order
  * certifies reachability from block zero for every block, including exits. */
+#ifndef CBM_VERIFY_REPLAY_ONLY
 static void encode(char *dst, unsigned value, unsigned digits) {
     while (digits) {
         dst[--digits] = "0123456789abcdef"[value & 15];
@@ -311,6 +312,8 @@ static char *derive(result *r) {
 
 /* Replay only. This side consumes the original model and proof bytes. It
  * never uses the searcher's predecessor map, worklist, or reachable sets. */
+#endif
+
 static bool decode(const char *p, unsigned digits, unsigned *out) {
     unsigned x = 0;
     for (unsigned i = 0; i < digits; i++) {
@@ -530,8 +533,13 @@ char *hv_protocol_check(const char *model, const char *certificate) {
                "Expected a JSON model of at most 64 KiB");
     else if (parse_model(r, yyjson_doc_get_root(doc))) {
         cbm_sha256_hex(model, n, r->digest);
-        if (!certificate)
+        if (!certificate) {
+#ifdef CBM_VERIFY_REPLAY_ONLY
+            reject(r, "input_error", "replay build requires a certificate");
+#else
             generated = derive(r);
+#endif
+        }
         if (!r->status)
             replay(r, certificate ? certificate : generated);
     }

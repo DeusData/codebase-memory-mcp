@@ -3,7 +3,7 @@
  * feasible assignment or a negative cycle in integer difference constraints.
  * The kernel checks the resulting addition proof without running this solver.
  */
-#include "kernel_internal.h"
+#include "loop_internal.h"
 #include "foundation/mem_core.h"
 
 enum { HV_RELAX_LIMIT = 24000000 };
@@ -247,6 +247,87 @@ hv_answer hv_solve(const hv_program *p, const hv_contract *c, const char *replay
     if (err)
         return hv_unknown(&candidate, err);
     hv_answer checked = hv_check_certificate(p, c, candidate.data);
+    cbm_free(CBM_MEM_CLASS_OTHER, candidate.data);
+    return checked;
+}
+
+static const char *check_open_goal(hv_search *s, const hv_contract *c, const hv_induction *spec,
+                                   hv_obligation kind) {
+    switch (kind) {
+    case HV_INITIATION:
+        return "invariant not established on entry";
+    case HV_DEFINEDNESS:
+        return "possible update outside signed i32 range";
+    case HV_PRESERVATION:
+        return "invariant not preserved";
+    case HV_PROGRESS:
+        return "termination not established";
+    case HV_ZERO_EXIT:
+    case HV_INDUCTIVE_EXIT: {
+        /* A model at an abstract loop head may be unreachable. Only a
+         * complete execution from the original arguments can refute. */
+        hv_answer input = {0};
+        for (int i = 0; i < s->params - 1; ++i)
+            input.inputs[i] = s->model[i];
+        uint64_t trips;
+        bool holds;
+        if (!hv_loop_trace(&spec->loop, c, &input, &trips, &holds) || holds)
+            return "inductive invariant too weak to prove postcondition";
+        return NULL;
+    }
+    default:
+        return "unrecognized induction obligation";
+    }
+}
+
+static const char *produce_loop(hv_search *s, int params, const hv_contract *c,
+                                const hv_induction *spec, hv_buffer *output) {
+    const char *limit = "induction proof budget exceeded";
+    size_t binding = output->size;
+    hv_context ctx;
+    s->params = params;
+    hv_init_context(&ctx, params, c);
+    hv_status feasible = solve_conjunction(s, &ctx, NULL);
+    if (feasible == CONTRADICTION)
+        return "inconsistent preconditions";
+    if (feasible != WITNESS || !emit_input(output, s, 'P'))
+        return limit;
+    s->params = params + 1;
+    for (int i = 0; i < hv_obligation_count(spec); ++i) {
+        hv_obligation kind = hv_induction_goal(&ctx, params, c, spec, i);
+        hv_status status = solve_conjunction(s, &ctx, output);
+        if (status == CONTRADICTION)
+            continue;
+        if (status != WITNESS)
+            return limit;
+        const char *error = check_open_goal(s, c, spec, kind);
+        if (error)
+            return error;
+        output->size = binding;
+        s->params = params;
+        return emit_input(output, s, 'D') ? NULL : limit;
+    }
+    return NULL;
+}
+
+hv_answer hv_solve_loop(const hv_program *p, const hv_contract *c, const hv_induction *spec,
+                        const char *replay, hv_loop_detail *detail) {
+    if (replay)
+        return hv_check_loop(p, c, spec, replay, detail);
+    if (detail)
+        *detail = (hv_loop_detail){0};
+    hv_buffer candidate = {0};
+    const char *err = hv_bind_induction(&candidate, p, c, spec);
+    if (err)
+        return hv_unknown(&candidate, err);
+    hv_search *s = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*s));
+    if (!s)
+        return hv_unknown(&candidate, "proof search allocation failed");
+    err = produce_loop(s, p->params, c, spec, &candidate);
+    cbm_free(CBM_MEM_CLASS_OTHER, s);
+    if (err)
+        return hv_unknown(&candidate, err);
+    hv_answer checked = hv_check_loop(p, c, spec, candidate.data, detail);
     cbm_free(CBM_MEM_CLASS_OTHER, candidate.data);
     return checked;
 }

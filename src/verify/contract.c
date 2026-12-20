@@ -1,7 +1,7 @@
 /* Contracts share the scalar IR across all languages. This is a closed grammar:
  * a conjunction of parameter comparisons and one result comparison. Never
  * evaluate a fragment with the project's own toolchain. */
-#include "verify/vir.h"
+#include "verify/loop.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -121,4 +121,23 @@ bool hv_parse_contract(const hv_program *p, const char *pre, const char *post, h
     snprintf(reason, size,
              "ensures requires a single comparison involving result and known i32 terms");
     return false;
+}
+
+/* Original parameters denote entry values. Give the changing counter a
+ * distinct name only while parsing the invariant. */
+bool hv_parse_invariant(hv_program *p, const char *text, hv_induction *spec) {
+    if (!p || !spec || !text || p->params < 1 || p->params >= HV_PARAMS)
+        return false;
+    for (int i = 0; i < p->params; ++i)
+        if (!strcmp(p->names[i], "current"))
+            return false;
+    hv_contract hints = {0};
+    memcpy(p->names[p->params++], "current", sizeof("current"));
+    bool ok = parse_requires(p, text, &hints);
+    memset(p->names[--p->params], 0, HV_NAME);
+    if (!ok || hints.count > HV_LOOP_HINTS)
+        return false;
+    spec->count = hints.count;
+    memcpy(spec->hints, hints.requires_list, sizeof(hv_pred) * hints.count);
+    return true;
 }

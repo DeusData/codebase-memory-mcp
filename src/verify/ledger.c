@@ -287,6 +287,12 @@ static void policy_hash(batch *b, claim *c, char *out) {
             value = "true";
         hash_part(&hash, value);
     }
+    const char *hint = str(c->request, "invariant");
+    if (hint) {
+        /* The tag cannot be a dependency ID. Older scalar policy hashes stay stable. */
+        hash_part(&hash, "@invariant");
+        hash_part(&hash, hint);
+    }
     for (size_t i = 0; i < b->count; i++) {
         if (c->needs & (UINT64_C(1) << i))
             hash_part(&hash, b->items[i].id);

@@ -805,9 +805,8 @@ static const tool_def_t TOOLS[] = {
      "\"project\"]}"},
 
     {"verify",
-     "Native proofs. Source or project/file + language, symbol, ensures, optional requires. "
-     "Graph rules use indexed edges and qualified names. Protocol and composition take JSON "
-     "strings.",
+     "Prove source or project/file contracts, counter loops, indexed graph rules, "
+     "or JSON protocol and composition models.",
      "{\"type\":\"object\",\"properties\":{"
      "\"action\":{\"type\":\"string\",\"enum\":[\"capabilities\",\"check\",\"replay\",\"explain\","
      "\"compare\"]},"
@@ -817,6 +816,7 @@ static const tool_def_t TOOLS[] = {
      "\"language\":{\"type\":\"string\",\"enum\":[\"c\",\"python\",\"rust\",\"typescript\"]},"
      "\"symbol\":{\"type\":\"string\"},"
      "\"source\":{\"type\":\"string\"},"
+     "\"invariant\":{\"type\":\"string\"},"
      "\"requires\":{\"type\":\"string\"},"
      "\"ensures\":{\"type\":\"string\"},"
      "\"certificate\":{\"type\":\"string\"},"

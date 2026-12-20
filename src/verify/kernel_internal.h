@@ -26,6 +26,8 @@ typedef struct {
 bool hv_valid_request(const hv_program *p, const hv_contract *c);
 bool hv_emit(hv_buffer *buffer, char tag);
 bool hv_emit_hex(hv_buffer *buffer, uint32_t value, int width);
+bool hv_bind_pred(hv_buffer *buffer, hv_pred predicate);
+bool hv_eval_pred(hv_pred predicate, const hv_answer *input);
 hv_pred hv_negate(hv_pred predicate);
 hv_pred hv_bad_return(const hv_contract *contract, hv_term result);
 void hv_init_context(hv_context *context, int params, const hv_contract *contract);
