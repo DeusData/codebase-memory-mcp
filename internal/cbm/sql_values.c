@@ -172,6 +172,37 @@ static bool sqlv_skip_any_quoted(sqlv_scan_t *sc) {
     return c == '$' && sqlv_skip_dollar(sc);
 }
 
+bool cbm_sql_plpgsql_final_statement(const char *src, TSPoint begin, uint32_t begin_byte,
+                                     uint32_t end_byte, TSRange *statement) {
+    sqlv_scan_t sc = {src, end_byte, begin_byte, begin.row, begin_byte - begin.column};
+    while (sc.i < sc.len) {
+        sqlv_skip_trivia(&sc, NULL);
+        uint32_t start = sc.i;
+        TSPoint start_point = sqlv_point(&sc);
+        while (sc.i < sc.len && sqlv_word_char(sqlv_at(&sc, 0))) {
+            sqlv_step(&sc);
+        }
+        bool supported = sqlv_word_is(src + start, sc.i - start, "perform") ||
+                         sqlv_word_is(src + start, sc.i - start, "raise");
+        while (sc.i < sc.len && sqlv_at(&sc, 0) != ';') {
+            if (!sqlv_skip_comment(&sc) && !sqlv_skip_any_quoted(&sc)) {
+                sqlv_step(&sc);
+            }
+        }
+        if (sc.i == sc.len) {
+            return false;
+        }
+        TSRange candidate = {start_point, sqlv_point(&sc), start, sc.i};
+        sqlv_step(&sc);
+        sqlv_skip_trivia(&sc, NULL);
+        if (sc.i == sc.len && supported) {
+            *statement = candidate;
+            return true;
+        }
+    }
+    return false;
+}
+
 /* From inside an open parenthesis, consume through its matching ')'. */
 static bool sqlv_skip_balanced(sqlv_scan_t *sc) {
     int depth = 1;

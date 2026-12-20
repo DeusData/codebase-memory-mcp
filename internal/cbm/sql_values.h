@@ -37,4 +37,8 @@ bool cbm_sql_values_kept_ranges(const char *src, uint32_t len, CBMSqlKeptRanges 
 
 void cbm_sql_kept_ranges_free(CBMSqlKeptRanges *ranges);
 
+/* Find a final PERFORM or RAISE between the supplied BEGIN and END offsets. */
+bool cbm_sql_plpgsql_final_statement(const char *src, TSPoint begin, uint32_t begin_byte,
+                                     uint32_t end_byte, TSRange *statement);
+
 #endif /* CBM_SQL_VALUES_H */
