@@ -1127,6 +1127,23 @@ TEST(agent_clients_deep_same_name_json_fails_closed_byte_identically) {
     PASS();
 }
 
+/* Uninstall reports CBM_AGENT_EDIT_NOT_APPLICABLE as "no managed entry to
+ * remove" (#2099), so only a MISSING Continue config may return it. One that
+ * exists but cannot be read is an error and must keep failing the uninstall. */
+TEST(agent_clients_continue_unreadable_config_is_an_error) {
+    char *dir = th_mktempdir("cbm_agent_clients_continue_unreadable");
+    ASSERT_NOT_NULL(dir);
+    char missing[1024];
+    ASSERT(snprintf(missing, sizeof(missing), "%s/absent.yaml", dir) > 0);
+    ASSERT_EQ(cbm_agent_client_remove_mcp(CBM_AGENT_CLIENT_CONTINUE, missing, "/opt/cbm"),
+              CBM_AGENT_EDIT_NOT_APPLICABLE);
+    /* The temp directory stands in for a config path that is not a regular file. */
+    ASSERT_EQ(cbm_agent_client_remove_mcp(CBM_AGENT_CLIENT_CONTINUE, dir, "/opt/cbm"),
+              CBM_AGENT_EDIT_ERROR);
+    th_cleanup(dir);
+    PASS();
+}
+
 TEST(agent_clients_continue_uses_owned_yaml_sequence_item) {
     const char *initial = "name: Local\nmcpServers:\n  - name: other\n    command: other\n";
     char *dir = NULL;
@@ -1588,6 +1605,7 @@ SUITE(agent_clients) {
     RUN_TEST(agent_clients_registry_callbacks_apply_the_selected_schema);
     RUN_TEST(agent_clients_malformed_json_fails_byte_identically);
     RUN_TEST(agent_clients_deep_same_name_json_fails_closed_byte_identically);
+    RUN_TEST(agent_clients_continue_unreadable_config_is_an_error);
     RUN_TEST(agent_clients_continue_uses_owned_yaml_sequence_item);
     RUN_TEST(agent_clients_continue_refuses_foreign_same_name_and_nonsequence_section);
     RUN_TEST(client_adapter_pi_registers_every_registry_tool);
