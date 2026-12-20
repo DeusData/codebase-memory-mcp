@@ -722,6 +722,7 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " AND instr(properties, '\"decorators\"')>0 THEN '{\"decorators\":true}'"
             " WHEN label IN ('Module','Variable','Class','File')"
             " AND instr(properties, '\"python_') > 0 THEN properties"
+            " WHEN label IN ('Class','Method') AND instr(properties, '\"php_') > 0 THEN properties"
             " WHEN label IN ('Module','Variable')"
             " AND instr(properties, '\"http_client\"') > 0"
             " THEN json_object('http_client', json_extract(properties, '$.http_client'),"

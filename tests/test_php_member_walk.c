@@ -782,8 +782,8 @@ TEST(phpmw_same_file_is_exact) {
 
 /* A 40,000-deep chain of traits using traits (F1, fx/deep40k): no worker
  * crashes, the file is indexed on both routes; the member at the bottom is the
- * using class's copy (main's guess draws the call, as on main) and its return
- * type types the chained call (php: Zd::spin runs; main guessed the pair). */
+ * source of the using class's typed copy. Both the member and the chained
+ * call must be typed, even when another class declares m0. */
 TEST(phpmw_trait_chain_40k) {
     enum { DEPTH = 40000 };
     size_t cap = (size_t)DEPTH * 40 + 1024;
@@ -797,16 +797,18 @@ TEST(phpmw_trait_chain_40k) {
         used += (size_t)snprintf(src + used, cap - used, "trait T%d { use T%d; }\n", i, i - 1);
     }
     snprintf(src + used, cap - used,
+             "class Decoy { public function m0() {} }\n"
              "class D { use T%d; public function run() { return $this->m0()->spin(); } }\n"
              "class DCaller { public function go(D $d) { return $d->m0()->spin(); } }\n",
              DEPTH);
     PmwFile f[] = {{"src/Deep.php", src}};
     static const PmwExpect want[] = {
-        {"D.run", "T0.m0", true, false},
+        {"D.run", "T0.m0", true, true},
+        {"D.run", "Decoy.m0", false, false},
         {"D.run", "Zd.spin", true, true},
         {"DCaller.go", "Zd.spin", true, true},
     };
-    int failures = pmw_check(f, 1, want, 3);
+    int failures = pmw_check(f, 1, want, 4);
     free(src);
     ASSERT_EQ(failures, 0);
     PASS();

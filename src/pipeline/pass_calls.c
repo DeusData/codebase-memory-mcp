@@ -1088,6 +1088,8 @@ void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t 
 
 bool cbm_pipeline_wrong_call_kind(const cbm_gbuf_t *graph, CBMLanguage lang, const CBMCall *call,
                                   const char *strategy, const cbm_gbuf_node_t *target) {
+    if (lang == CBM_LANG_PHP && cbm_registry_php_private_conflict(graph, call, target))
+        return true;
     if ((lang != CBM_LANG_RUST && lang != CBM_LANG_PHP) || !call || !call->callee_name || !target ||
         !target->label || !strategy ||
         (strcmp(strategy, "suffix_match") && strcmp(strategy, "unique_name")))
@@ -1174,6 +1176,8 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     if (!target_node || source_node->id == target_node->id) {
         return false;
     }
+    if (lang == CBM_LANG_PHP && cbm_registry_php_private_conflict(ctx->gbuf, call, target_node))
+        return true;
     if (cbm_import_alias_rejected(lang, lsp->strategy, target_node))
         return true;
     /* LSP textual fallbacks can also name data, as with static imports. The

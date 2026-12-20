@@ -253,6 +253,9 @@ bool cbm_pipeline_frozen_manifests_equal(cbm_pipeline_t *p, const cbm_file_hash_
 struct CBMTypeRegistry;
 /* Per-file import cache with module exports. The engine and distance
  * scoring retain the unmodified source paths. Pair with import_map_cache_end. */
+bool cbm_registry_php_private_conflict(const cbm_gbuf_t *graph, const CBMCall *call,
+                                       const cbm_gbuf_node_t *target);
+void cbm_registry_php_restore(cbm_registry_t *r, const cbm_gbuf_node_t *node);
 void cbm_registry_php_declare(cbm_registry_t *r, const CBMDefinition *def);
 const cbm_gbuf_node_t *cbm_registry_php_trait_target(const cbm_gbuf_t *graph,
                                                      const CBMResolvedCall *row);
@@ -2064,7 +2067,8 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      binding, Zig container ownership and exact file imports, and
  *      deployment reference and chart publisher identity changes.
  *  31: Unchanged Python providers must carry constructor, base class,
- *      package and export evidence for caller-only repairs.
+ *      package and export evidence for caller-only repairs. PHP retains
+ *      exact class, parent, trait and abstract method identities.
  * The unresolved-call coverage threshold remains independent. */
 enum { CBM_SEMANTIC_INDEX_VERSION = 31 };
 

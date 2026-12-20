@@ -5357,6 +5357,53 @@ static void extract_php_member_bases(CBMExtractCtx *ctx, CBMArena *a, TSNode nod
     f->member_rules = rules;
 }
 
+/* The incremental registry sees unchanged providers only through their
+ * nodes. Keep fully qualified identities: base_classes contains short
+ * names, and a trait use is not an INHERITS relationship. */
+static void php_owner_props(CBMArena *a, CBMDefinition *def, const CBMDefTypeFacts *f) {
+    if ((!f->php_class && !f->php_trait) || !def->decl_namespace || !def->name)
+        return;
+    const char *ns = def->decl_namespace;
+    const char *fqn = cbm_arena_sprintf(a, "\\%s%s%s", ns, *ns ? "\\" : "", def->name);
+    const char **props = cbm_arena_calloc(a, 9 * sizeof(*props));
+    if (!props || !fqn)
+        return;
+    int i = 0;
+    props[i++] = f->php_trait ? "php_trait" : "php_class";
+    props[i++] = fqn;
+    if (f->php_class && f->php_no_parent) {
+        props[i++] = "php_parent";
+        props[i++] = "-";
+    } else if (f->php_class && f->base_kinds && f->base_kinds[0] == 'e' && f->base_fqns &&
+               f->base_fqns[0]) {
+        props[i++] = "php_parent";
+        props[i++] = f->base_fqns[0];
+    }
+    if (f->mixins && f->mixins[0]) {
+        /* A PHP qualified name cannot contain a pipe. */
+        size_t size = 0;
+        for (size_t j = 0; f->mixins[j]; j++)
+            size += strlen(f->mixins[j]) + 1;
+        char *joined = cbm_arena_alloc(a, size);
+        if (!joined)
+            return;
+        char *to = joined;
+        for (size_t j = 0; f->mixins[j]; j++) {
+            size_t n = strlen(f->mixins[j]);
+            memcpy(to, f->mixins[j], n);
+            to += n;
+            *to++ = f->mixins[j + 1] ? '|' : '\0';
+        }
+        props[i++] = "php_traits";
+        props[i++] = joined;
+    }
+    if (f->member_rules) {
+        props[i++] = "php_rules";
+        props[i++] = f->member_rules;
+    }
+    def->extra_props = props;
+}
+
 /* Kotlin: supertypes live in `delegation_specifier` children.  Each holds
  * either a bare `user_type` (interface) or a `constructor_invocation` whose
  * `user_type` is the superclass.  The base is the user type as written, its
@@ -11500,6 +11547,7 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
             facts->php_trait = !strcmp(kind, "trait_declaration");
             facts->php_class = !strcmp(kind, "class_declaration");
             facts->php_no_parent = ts_node_is_null(cbm_find_child_by_kind(node, "base_clause"));
+            php_owner_props(a, &def, facts);
         }
     }
     if (ctx->language == CBM_LANG_RUBY) {
@@ -12109,11 +12157,20 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
         strcmp(ts_node_type(child), "function_signature_item") == 0) {
         def.is_abstract = true;
     }
-    /* PHP: a method without a body (`abstract function`, an interface's) is a
-     * declaration; the member lookup lets a trait's be satisfied further on. */
-    if (ctx->language == CBM_LANG_PHP && strcmp(ts_node_type(child), "method_declaration") == 0 &&
-        ts_node_is_null(ts_node_child_by_field_name(child, TS_FIELD("body")))) {
-        def.is_abstract = true;
+    /* Preserve PHP requirements and private visibility for the shared
+     * receiver check, including when a later repair reuses this method. */
+    if (ctx->language == CBM_LANG_PHP && !strcmp(ts_node_type(child), "method_declaration")) {
+        def.is_abstract = ts_node_is_null(ts_node_child_by_field_name(child, TS_FIELD("body")));
+        TSNode access = cbm_find_child_by_kind(child, "visibility_modifier");
+        bool priv = !ts_node_is_null(access) && node_text_is(access, ctx->source, "private");
+        if (def.is_abstract || priv) {
+            const char **props = cbm_arena_calloc(a, 3 * sizeof(*props));
+            if (props) {
+                props[0] = def.is_abstract ? "php_abstract" : "php_private";
+                props[1] = "true";
+                def.extra_props = props;
+            }
+        }
     }
     if (ctx->language == CBM_LANG_RUBY) {
         def.is_singleton = ruby_def_is_singleton(child);

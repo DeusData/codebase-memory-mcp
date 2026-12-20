@@ -144,6 +144,8 @@ _Static_assert(CBM_LANG_COUNT <= UINT8_MAX, "CBMLanguage must fit the per-entry 
 typedef struct {
     const char *parent;
     const char **traits;
+    const char *rules;
+    const char *fqn;
     bool is_trait;
 } php_owner_t;
 
@@ -152,6 +154,7 @@ typedef struct {
     CBMHashTable *names; /* PHP FQN -> unique graph QN */
     CBMHashTable *owners;
     CBMHashTable *abstract;
+    CBMHashTable *consumers; /* trait FQN -> unique direct user, or conflict */
 } php_decls_t;
 
 struct cbm_registry {
@@ -557,11 +560,10 @@ static CBM_TLS const php_decls_t *php_decls;
 
 /* Collect declarations during registration, then borrow the sealed maps in
  * both call passes. Registry keys outlive every per-file extraction arena. */
-void cbm_registry_php_declare(cbm_registry_t *r, const CBMDefinition *def) {
-    const CBMDefTypeFacts *f = def->type_facts;
-    if (!def->is_abstract && (!f || (!f->php_class && !f->php_trait)))
+static void php_declare_props(cbm_registry_t *r, const char *qualified_name, const char **props) {
+    if (!props || !props[0] || strncmp(props[0], "php_", 4))
         return;
-    const char *qn = cbm_ht_get_key(r->exact, def->qualified_name);
+    const char *qn = cbm_ht_get_key(r->exact, qualified_name);
     if (!qn)
         return;
     if (!r->php) {
@@ -572,38 +574,70 @@ void cbm_registry_php_declare(cbm_registry_t *r, const CBMDefinition *def) {
         r->php->names = cbm_ht_create(0);
         r->php->owners = cbm_ht_create(0);
         r->php->abstract = cbm_ht_create(0);
+        r->php->consumers = cbm_ht_create(0);
     }
     php_decls_t *d = r->php;
-    if (!d->names || !d->owners || !d->abstract)
+    if (!d->names || !d->owners || !d->abstract || !d->consumers)
         return;
-    if (def->is_abstract) {
+    if (!strcmp(props[0], "php_abstract")) {
         cbm_ht_set(d->abstract, qn, (void *)qn);
         return;
     }
-    if (!def->decl_namespace || !def->name)
+    if (!props[1] || (strcmp(props[0], "php_class") && strcmp(props[0], "php_trait")))
         return;
     CBMArena *a = &d->arena;
-    const char *ns = def->decl_namespace;
-    const char *key = cbm_arena_sprintf(a, "\\%s%s%s", ns, *ns ? "\\" : "", def->name);
-    cbm_crossfile_declare(d->names, key, qn);
     php_owner_t *owner = cbm_arena_calloc(a, sizeof(*owner));
     if (!owner)
         return;
-    owner->is_trait = f->php_trait;
-    if (f->php_class && f->php_no_parent)
-        owner->parent = "-";
-    else if (f->php_class && f->base_kinds && f->base_kinds[0] == 'e' && f->base_fqns &&
-             f->base_fqns[0])
-        owner->parent = cbm_arena_strdup(a, f->base_fqns[0]);
-    if (f->mixins && !f->member_rules) {
-        size_t count = 0;
-        while (f->mixins[count])
-            count++;
-        owner->traits = cbm_arena_calloc(a, (count + 1) * sizeof(*owner->traits));
-        for (size_t i = 0; owner->traits && i < count; i++)
-            owner->traits[i] = cbm_arena_strdup(a, f->mixins[i]);
+    owner->fqn = cbm_arena_strdup(a, props[1]);
+    owner->is_trait = !strcmp(props[0], "php_trait");
+    cbm_crossfile_declare(d->names, owner->fqn, qn);
+    for (const char **kv = props + 2; kv[0] && kv[1]; kv += 2) {
+        if (!strcmp(kv[0], "php_parent"))
+            owner->parent = cbm_arena_strdup(a, kv[1]);
+        else if (!strcmp(kv[0], "php_rules"))
+            owner->rules = cbm_arena_strdup(a, kv[1]);
+        else if (!strcmp(kv[0], "php_traits")) {
+            size_t count = 1;
+            for (const char *p = kv[1]; *p; p++)
+                count += *p == '|';
+            char *part = cbm_arena_strdup(a, kv[1]);
+            owner->traits = cbm_arena_calloc(a, (count + 1) * sizeof(*owner->traits));
+            for (size_t i = 0; owner->traits && part && i < count; i++) {
+                char *next = strchr(part, '|');
+                if (next)
+                    *next++ = '\0';
+                owner->traits[i] = part;
+                cbm_import_bind(d->consumers, part, qn);
+                part = next;
+            }
+        }
     }
     cbm_ht_set(d->owners, qn, owner);
+}
+
+void cbm_registry_php_declare(cbm_registry_t *r, const CBMDefinition *def) {
+    php_declare_props(r, def->qualified_name, def->extra_props);
+}
+
+void cbm_registry_php_restore(cbm_registry_t *r, const cbm_gbuf_node_t *node) {
+    if (!node->properties_json || !strstr(node->properties_json, "\"php_"))
+        return;
+    yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+    yyjson_val *obj = yyjson_doc_get_root(doc);
+    static const char *const keys[] = {"php_abstract", "php_class",  "php_trait",
+                                       "php_parent",   "php_traits", "php_rules"};
+    const char *props[2 * (sizeof(keys) / sizeof(keys[0])) + 1] = {0};
+    int n = 0;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        const char *v = yyjson_get_str(yyjson_obj_get(obj, keys[i]));
+        if (v) {
+            props[n++] = keys[i];
+            props[n++] = v;
+        }
+    }
+    php_declare_props(r, node->qualified_name, props);
+    yyjson_doc_free(doc);
 }
 
 static cbm_import_binding_t receiver_import(CBMLanguage lang, const char *name) {
@@ -837,31 +871,163 @@ bool cbm_registry_python_instance(const cbm_gbuf_t *graph, const CBMCall *call,
     return !proxy;
 }
 
+/* Per-method trait adaptations. A rename elsewhere in the class does not
+ * invalidate an unrelated direct use. Leave adapted names to the PHP LSP.
+ * extract_php_member_bases serializes "kind trait method other" rows. */
+static bool php_adapted_name(const char *rules, const char *name) {
+    for (const char *row = rules; row && *row;) {
+        const char *end = row + strcspn(row, ";");
+        const char *word = row;
+        for (int field = 0; field < 4; field++) {
+            size_t len = strcspn(word, " ;");
+            if (!len || (field < 3 && word + len >= end))
+                return true;
+            if ((field == 2 || (field == 3 && *row == 'a')) && strlen(name) == len &&
+                !strncasecmp(word, name, len))
+                return true;
+            word += len + 1;
+        }
+        row = *end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+/* Follow only explicitly named traits. A chain of single uses can be
+ * arbitrarily deep. Iterate with constant stack and a cycle check. A
+ * nested branch or adaptation needs the dedicated PHP member walk. */
+static bool php_trait_branch(const cbm_gbuf_t *graph, const char *fqn, const char *name,
+                             const cbm_gbuf_node_t **hit, const cbm_gbuf_node_t **requirement) {
+    const php_owner_t *checkpoint = NULL;
+    size_t interval = 1, distance = 0;
+    while (fqn) {
+        cbm_import_binding_t trait = cbm_import_lookup(php_decls->names, fqn);
+        if (!trait.target)
+            return trait.state != CBM_IMPORT_CONFLICT;
+        const php_owner_t *type = cbm_ht_get(php_decls->owners, trait.target);
+        if (!type || !type->is_trait || type == checkpoint)
+            return false;
+        if (!checkpoint || distance == interval) {
+            checkpoint = type;
+            interval *= 2;
+            distance = 0;
+        }
+        distance++;
+        const cbm_gbuf_node_t *candidate = receiver_member(graph, trait.target, name);
+        if (candidate && !strcmp(candidate->label, "Method")) {
+            bool abstract = cbm_ht_has(php_decls->abstract, candidate->qualified_name);
+            const cbm_gbuf_node_t **slot = abstract ? requirement : hit;
+            if (slot) {
+                if (*slot && *slot != candidate)
+                    return false;
+                *slot = candidate;
+            }
+            if (!abstract)
+                return true;
+        }
+        if (!type->traits)
+            return true;
+        if (type->traits[1] || php_adapted_name(type->rules, name))
+            return false;
+        fqn = type->traits[0];
+    }
+    return true;
+}
+
+static bool php_direct_traits(const cbm_gbuf_t *graph, const php_owner_t *owner, const char *name,
+                              const cbm_gbuf_node_t **hit, const cbm_gbuf_node_t **requirement) {
+    if (php_adapted_name(owner->rules, name))
+        return false;
+    for (int i = 0; owner->traits && owner->traits[i]; i++) {
+        if (!php_trait_branch(graph, owner->traits[i], name, hit, requirement))
+            return false;
+    }
+    return true;
+}
+
 /* A copied PHP member belongs to the using class for type inference, but
  * only the trait has a source node. Require an explicit, unadapted use and
  * one concrete declaration. Never search a bucket by method name. */
 static const cbm_gbuf_node_t *php_trait_method(const cbm_gbuf_t *graph, const char *class_qn,
                                                const char *name) {
     const php_owner_t *owner = php_decls ? cbm_ht_get(php_decls->owners, class_qn) : NULL;
-    if (!owner || !owner->traits || owner->is_trait)
-        return NULL;
     const cbm_gbuf_node_t *hit = NULL;
-    for (int i = 0; owner->traits[i]; i++) {
-        cbm_import_binding_t trait = cbm_import_lookup(php_decls->names, owner->traits[i]);
-        if (trait.state == CBM_IMPORT_CONFLICT)
+    return owner && !owner->is_trait && php_direct_traits(graph, owner, name, &hit, NULL) ? hit
+                                                                                          : NULL;
+}
+
+static bool php_private_method(const cbm_gbuf_node_t *node) {
+    return node && node->properties_json &&
+           strstr(node->properties_json, "\"php_private\":\"true\"") != NULL;
+}
+
+/* An untyped $this is still bound by its containing method. Look only in
+ * that owner, its explicit traits and its declared parent chain. Bound the
+ * walk even on incomplete or cyclic source. */
+static const cbm_gbuf_node_t *php_this_method(const cbm_gbuf_t *graph, const char *scope,
+                                              const char *name) {
+    const char *dot = strrchr(scope, '.');
+    char qn[CBM_SZ_1K];
+    if (!php_decls || !dot || (size_t)(dot - scope) >= sizeof(qn) || !*name || strchr(name, '.'))
+        return NULL;
+    memcpy(qn, scope, (size_t)(dot - scope));
+    qn[dot - scope] = '\0';
+    const char *key = qn;
+    const php_owner_t *source = cbm_ht_get(php_decls->owners, key);
+    if (!source || !source->fqn)
+        return NULL;
+    if (source->is_trait) {
+        /* Inside a trait, $this belongs to its consuming class. A second
+         * consumer or a duplicate declaration makes that target ambiguous. */
+        if (cbm_import_lookup(php_decls->names, source->fqn).state != CBM_IMPORT_BOUND)
             return NULL;
-        const php_owner_t *type = cbm_ht_get(php_decls->owners, trait.target);
-        if (!type || !type->is_trait)
-            continue;
-        const cbm_gbuf_node_t *candidate = receiver_member(graph, trait.target, name);
-        if (!candidate || strcmp(candidate->label, "Method") ||
-            cbm_ht_has(php_decls->abstract, candidate->qualified_name))
-            continue;
-        if (hit && hit != candidate)
-            return NULL;
-        hit = candidate;
+        key = cbm_import_lookup(php_decls->consumers, source->fqn).target;
     }
-    return hit;
+    const cbm_gbuf_node_t *requirement = NULL;
+    enum { PHP_MAX_PARENTS = 32 };
+    for (int depth = 0; key && depth <= PHP_MAX_PARENTS; depth++) {
+        const php_owner_t *owner = cbm_ht_get(php_decls->owners, key);
+        if (!owner || owner->is_trait || !owner->fqn ||
+            cbm_import_lookup(php_decls->names, owner->fqn).state != CBM_IMPORT_BOUND)
+            return NULL;
+        const cbm_gbuf_node_t *hit = receiver_member(graph, key, name);
+        if (!hit && !php_direct_traits(graph, owner, name, &hit, &requirement))
+            return NULL;
+        if (hit) {
+            if (depth && php_private_method(hit))
+                return NULL;
+            return !strcmp(hit->label, "Method") ? hit : NULL;
+        }
+        /* Match member_walk: a trait requirement names a declaration.
+         * A concrete parent implementation takes precedence when known. */
+        if (!owner->parent || !strcmp(owner->parent, "-"))
+            return requirement;
+        cbm_import_binding_t parent = cbm_import_lookup(php_decls->names, owner->parent);
+        if (parent.state != CBM_IMPORT_BOUND)
+            return parent.state == CBM_IMPORT_CONFLICT ? NULL : requirement;
+        key = parent.target;
+    }
+    return NULL;
+}
+
+/* Private methods belong to the declaring class, including the traits
+ * composed into it. A child cannot inherit that private scope. */
+bool cbm_registry_php_private_conflict(const cbm_gbuf_t *graph, const CBMCall *call,
+                                       const cbm_gbuf_node_t *target) {
+    if (!call || !call->callee_name || strncmp(call->callee_name, "$this.", 6) ||
+        !php_private_method(target))
+        return false;
+    /* A dedicated answer inside the same trait does not require
+     * identifying a unique consumer. Its private scope already matches. */
+    const char *src = call->enclosing_func_qn;
+    const char *dst = target->qualified_name;
+    const char *from = src ? strrchr(src, '.') : NULL;
+    const char *to = dst ? strrchr(dst, '.') : NULL;
+    if (from && to && from - src == to - dst && !strncmp(src, dst, (size_t)(from - src)))
+        return false;
+    const cbm_gbuf_node_t *local = NULL;
+    if (call->enclosing_func_qn)
+        local = php_this_method(graph, call->enclosing_func_qn, call->callee_name + 6);
+    return !local || local->id != target->id;
 }
 
 const cbm_gbuf_node_t *cbm_registry_php_trait_target(const cbm_gbuf_t *graph,
@@ -925,7 +1091,13 @@ bool cbm_registry_receiver_target(const cbm_gbuf_t *graph, CBMLanguage lang, con
                                   const char *name, uint32_t pos, bool call,
                                   const cbm_gbuf_node_t **out) {
     *out = NULL;
-    if (!name || !scope || !graph || (!receivers && lang != CBM_LANG_ZIG))
+    if (!name || !scope || !graph)
+        return false;
+    if (lang == CBM_LANG_PHP && call && !strncmp(name, "$this.", 6)) {
+        *out = php_this_method(graph, scope, name + 6);
+        return true;
+    }
+    if (!receivers && lang != CBM_LANG_ZIG)
         return false;
     const char *dot = strchr(name, '.');
     if (!dot || dot == name || !dot[1])
@@ -2485,6 +2657,7 @@ void cbm_registry_free(cbm_registry_t *r) {
         cbm_ht_free(r->php->names);
         cbm_ht_free(r->php->owners);
         cbm_ht_free(r->php->abstract);
+        cbm_ht_free(r->php->consumers);
         cbm_arena_destroy(&r->php->arena);
         cbm_free(CBM_MEM_CLASS_OTHER, r->php);
     }

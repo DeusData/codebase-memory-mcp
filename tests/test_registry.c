@@ -5588,6 +5588,166 @@ TEST(crossfile_weak_owner) {
     PASS();
 }
 
+TEST(crossfile_php_this_owner) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "page.php",
+              "<?php\nnamespace Web;\nuse Forms\\Request;\nuse Mix\\Shared as Tools;\n"
+              "class Page extends BasePage { use Tools { helper as renamed; }\n"
+              " public function submit() { $this->authorize(); }\n"
+              " public function check(Request $form) { $form->authorize(); }\n"
+              " public function show() { $this->render(); $this->title(); }\n"
+              " public function fromBase() { $this->inherited(); }\n"
+              " public function hidden() { $this->secret(); }\n"
+              " public function unknown() { $this->missing(); }\n}\n");
+    tmb_write(dir, "form.php",
+              "<?php\nnamespace Forms;\nclass Request { public function authorize() {} }\n");
+    tmb_write(dir, "base.php",
+              "<?php\nnamespace Web;\nclass BasePage { use \\Mix\\Requests; public function "
+              "title() {} private function secret() {} public function inside() { $this->secret(); "
+              "} }\n");
+    tmb_write(dir, "shared.php",
+              "<?php\nnamespace Mix;\ntrait Shared { public function helper() {} public function "
+              "render() {} }\n");
+    tmb_write(dir, "requests.php",
+              "<?php\nnamespace Mix;\ntrait Requests { public function inherited() {} }\n");
+    tmb_write(dir, "other.php",
+              "<?php\nnamespace Other;\nclass Other { public function missing() {} public function "
+              "inherited() {} "
+              "public function render() {} public function title() {} }\n");
+    bool ok = true;
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                      "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 "
+                      "AND t.file_path=?2";
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int wrong = tmb_int(db, sql, "unknown", "other.php");
+        int hidden = tmb_int(db, sql, "hidden", "base.php");
+        int other = tmb_int(db, sql, "show", "other.php");
+        int request = tmb_int(db, sql, "submit", "form.php");
+        int form = tmb_int(db, sql, "check", "form.php");
+        int trait = tmb_int(db, sql, "show", "shared.php");
+        int base = tmb_int(db, sql, "show", "base.php");
+        int inherited = tmb_int(db, sql, "fromBase", "requests.php");
+        int decoy = tmb_int(db, sql, "fromBase", "other.php");
+        int present = tmb_int(db, "SELECT count(*) FROM nodes WHERE file_path=?1 AND name=?2",
+                              "base.php", "secret");
+        int local = tmb_int(db, sql, "inside", "base.php");
+        if (local != 1 || present != 1 || hidden || inherited != 1 || decoy || rc ||
+            (parallel && workers <= 1) || wrong || request || other || form != 1 || trait != 1 ||
+            base != 1) {
+            printf("\nworkers %d wrong %d request %d other %d form %d trait %d base %d\n", workers,
+                   wrong, request, other, form, trait, base);
+            printf("local %d ", local);
+            printf("inherited %d decoy %d hidden %d present %d\n", inherited, decoy, hidden,
+                   present);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_php_this_traits) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "actions.php",
+              "<?php\nnamespace Mix;\ntrait Actions { public function delegate() { "
+              "$this->items(); } }\n"
+              "trait Common { public function uncertain() { $this->ambiguous(); } "
+              "private function helper() {} public function localCall() { $this->helper(); } }\n");
+    tmb_write(dir, "base.php",
+              "<?php\nnamespace Web;\nabstract class BasePage extends \\Vendor\\Page { "
+              "use \\Mix\\Needs; }\n");
+    const char *page =
+        "<?php\nnamespace Web;\nabstract class Page extends BasePage { "
+        "use \\Mix\\Actions, \\Mix\\Common; public function items() {} "
+        "public function ambiguous() {} public function ask() { %s$this->required(); } }\n";
+    tmb_write(dir, "impl.php",
+              "<?php\nnamespace Web;\nclass ParentPage { public function provided() {} }\n");
+    tmb_write(dir, "second.php",
+              "<?php\nnamespace Web;\nabstract class Second extends ParentPage { "
+              "use \\Mix\\Needs, \\Mix\\Common; public function ambiguous() {} "
+              "public function checkParent() { $this->provided(); } }\n");
+    tmb_write(dir, "decoy.php",
+              "<?php\nnamespace Other;\nclass Other { public function items() {} "
+              "public function required() {} public function provided() {} }\n");
+    bool ok = true;
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                      "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 "
+                      "AND t.file_path=?2";
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        tmb_write(dir, "needs.php",
+                  "<?php\nnamespace Mix;\ntrait Needs { abstract public function required(); "
+                  "abstract public function provided(); }\n");
+        tmb_write(dir, "more.php",
+                  "<?php\nnamespace Web;\nclass More { public function items() {} }\n");
+        char edited[1024];
+        snprintf(edited, sizeof(edited), page, "");
+        tmb_write(dir, "page.php", edited);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int host = tmb_int(db, sql, "delegate", "page.php");
+        int req = tmb_int(db, sql, "ask", "needs.php");
+        int impl = tmb_int(db, sql, "checkParent", "impl.php");
+        int wrong = tmb_int(db, sql, "delegate", "decoy.php") +
+                    tmb_int(db, sql, "ask", "decoy.php") +
+                    tmb_int(db, sql, "uncertain", "page.php") +
+                    tmb_int(db, sql, "uncertain", "second.php") +
+                    tmb_int(db, sql, "checkParent", "needs.php");
+        int local = tmb_int(db, sql, "localCall", "actions.php");
+        if (local != 1 || rc || (parallel && workers <= 1) || host != 1 || req != 1 || impl != 1 ||
+            wrong) {
+            printf("\nlocal %d", local);
+            printf("\nworkers %d host %d requirement %d implementation %d wrong %d\n", workers,
+                   host, req, impl, wrong);
+            ok = false;
+        }
+        snprintf(edited, sizeof(edited), page, "/* caller only */ ");
+        tmb_write(dir, "page.php", edited);
+        int delta = tmb_index(dir, db, parallel ? "4" : "1");
+        int after = tmb_int(db, sql, "ask", "needs.php");
+        const char *abstract_sql = "SELECT count(*) FROM nodes WHERE file_path=?1 AND name=?2 "
+                                   "AND json_extract(properties, '$.php_abstract')='true'";
+        if (delta || after != 1 || tmb_int(db, sql, "ask", "decoy.php") != 0 ||
+            cbm_pipeline_incremental_test_last_route() != CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR ||
+            tmb_int(db, abstract_sql, "needs.php", "provided") != 1) {
+            printf("\nworkers %d incremental %d requirement %d route %d\n", workers, delta, after,
+                   (int)cbm_pipeline_incremental_test_last_route());
+            ok = false;
+        }
+        tmb_write(dir, "needs.php",
+                  "<?php\nnamespace Mix;\ntrait Needs { abstract public function provided(); }\n");
+        if (tmb_index(dir, db, parallel ? "4" : "1") || tmb_int(db, sql, "ask", "needs.php") != 0 ||
+            tmb_int(db, sql, "ask", "decoy.php") != 0 ||
+            tmb_int(db, abstract_sql, "needs.php", "provided") != 1) {
+            printf("\nworkers %d retained a removed requirement or guessed a replacement\n",
+                   workers);
+            ok = false;
+        }
+        tmb_write(dir, "more.php",
+                  "<?php\nnamespace Web;\nclass More { use \\Mix\\Actions; public function items() "
+                  "{} }\n");
+        if (tmb_index(dir, db, parallel ? "4" : "1") ||
+            tmb_int(db, sql, "delegate", "page.php") != 0 ||
+            tmb_int(db, sql, "delegate", "more.php") != 0) {
+            printf("\nworkers %d kept an ambiguous trait consumer\n", workers);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_call_owners) {
     char dir[256], db[320], src[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -6825,6 +6985,8 @@ SUITE(registry) {
     RUN_TEST(crossfile_named_exports);
     RUN_TEST(crossfile_bare_call);
     RUN_TEST(crossfile_weak_owner);
+    RUN_TEST(crossfile_php_this_owner);
+    RUN_TEST(crossfile_php_this_traits);
     RUN_TEST(crossfile_call_owners);
     RUN_TEST(crossfile_borrowed_extent);
     RUN_TEST(crossfile_rust_call_kind);
