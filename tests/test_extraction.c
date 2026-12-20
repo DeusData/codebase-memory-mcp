@@ -6492,6 +6492,185 @@ TEST(objc_implementation) {
     PASS();
 }
 
+static bool objc_has_method_qn(const CBMFileResult *r, const char *parent_qn, const char *name,
+                               const char *qn) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Method") == 0 && d->parent_class &&
+            strcmp(d->parent_class, parent_qn) == 0 && strcmp(d->name, name) == 0 &&
+            strcmp(d->qualified_name, qn) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int objc_count_methods_on(const CBMFileResult *r, const char *parent_qn) {
+    int n = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Method") == 0 && d->parent_class &&
+            strcmp(d->parent_class, parent_qn) == 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Build an ObjC @implementation with a single `#if` block containing `count`
+ * methods (each wrapped by tree-sitter-objc in its own child
+ * `implementation_definition`), an optional `#else` branch with `else_count`
+ * methods, and a separate decoy class sharing the last method name. */
+static bool objc_check_if_block_methods(int count, int else_count, const char *nl_even,
+                                        const char *nl_odd, const char *impl_header,
+                                        const char *decoy_header) {
+    if (count <= 0 || else_count < 0) {
+        return false;
+    }
+    size_t cap =
+        (size_t)(count + else_count + 16) * 48 + strlen(impl_header) + strlen(decoy_header);
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "@implementation %s%s#if TARGET_OS_IPHONE%s",
+                     impl_header, nl_even, nl_odd);
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < count && ok; i++) {
+        const char *nl = (i % 2 == 0) ? nl_even : nl_odd;
+        w = snprintf(buf + pos, cap - pos, "- (void)m_%d {}%s", i, nl);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (else_count > 0 && ok) {
+        w = snprintf(buf + pos, cap - pos, "#else%s", nl_even);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+        for (int i = 0; i < else_count && ok; i++) {
+            const char *nl = (i % 2 == 0) ? nl_odd : nl_even;
+            w = snprintf(buf + pos, cap - pos, "- (void)e_%d {}%s", i, nl);
+            ok = (w > 0 && pos + (size_t)w < cap);
+            if (ok) {
+                pos += (size_t)w;
+            }
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos,
+                     "#endif%s@end%s@implementation %s%s- (void)m_%d {}%s@end%s", nl_even, nl_odd,
+                     decoy_header, nl_even, count - 1, nl_odd, nl_even);
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_OBJC, "t", "Widget.m");
+    free(buf);
+    if (!r || r->has_error) {
+        fprintf(stderr, "objc parse error (r=%p)\n", (void *)r);
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int want = count + else_count;
+    int widget_methods = objc_count_methods_on(r, "t.Widget.Widget");
+    int decoy_methods = objc_count_methods_on(r, "t.Widget.Decoy");
+    ok = (widget_methods == want && decoy_methods == 1);
+    if (!ok) {
+        fprintf(stderr,
+                "objc #if methods: widget_methods=%d (want %d), decoy_methods=%d (want 1)\n",
+                widget_methods, want, decoy_methods);
+    }
+    for (int i = 0; i < count && ok; i++) {
+        char name[32];
+        char qn[96];
+        int nw = snprintf(name, sizeof(name), "m_%d", i);
+        int qw = snprintf(qn, sizeof(qn), "t.Widget.Widget.m_%d", i);
+        if (nw <= 0 || (size_t)nw >= sizeof(name) || qw <= 0 || (size_t)qw >= sizeof(qn) ||
+            !objc_has_method_qn(r, "t.Widget.Widget", name, qn)) {
+            fprintf(stderr, "missing method %s\n", qn);
+            ok = false;
+        }
+    }
+    for (int i = 0; i < else_count && ok; i++) {
+        char name[32];
+        char qn[96];
+        int nw = snprintf(name, sizeof(name), "e_%d", i);
+        int qw = snprintf(qn, sizeof(qn), "t.Widget.Widget.e_%d", i);
+        if (nw <= 0 || (size_t)nw >= sizeof(name) || qw <= 0 || (size_t)qw >= sizeof(qn) ||
+            !objc_has_method_qn(r, "t.Widget.Widget", name, qn)) {
+            fprintf(stderr, "missing method %s\n", qn);
+            ok = false;
+        }
+    }
+    if (ok) {
+        char name[32];
+        char qn[96];
+        int nw = snprintf(name, sizeof(name), "m_%d", count - 1);
+        int qw = snprintf(qn, sizeof(qn), "t.Widget.Decoy.m_%d", count - 1);
+        ok = (nw > 0 && (size_t)nw < sizeof(name) && qw > 0 && (size_t)qw < sizeof(qn) &&
+              objc_has_method_qn(r, "t.Widget.Decoy", name, qn));
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+TEST(objc_impl_methods_past_16_if_block) {
+    /* Exactly 16 fits the old inline worklist; 17 (one past), 12+12 (#if/#else),
+     * mixed LF/CRLF, category @implementation, and 600 methods (multiple stack
+     * doublings) must all keep every method on Widget while leaving Decoy
+     * separate. */
+    ASSERT_TRUE(objc_check_if_block_methods(16, 0, "\n", "\n", "Widget", "Decoy"));
+    ASSERT_TRUE(objc_check_if_block_methods(17, 0, "\n", "\n", "Widget", "Decoy"));
+    ASSERT_TRUE(objc_check_if_block_methods(12, 12, "\n", "\n", "Widget", "Decoy"));
+    ASSERT_TRUE(objc_check_if_block_methods(24, 0, "\r\n", "\n", "Widget", "Decoy"));
+    ASSERT_TRUE(
+        objc_check_if_block_methods(18, 0, "\n", "\n", "Widget (Extras)", "Decoy (Extras)"));
+    ASSERT_TRUE(objc_check_if_block_methods(600, 0, "\n", "\n", "Widget", "Decoy"));
+    /* Negative control: empty #if block produces zero methods and no error. */
+    CBMFileResult *empty = extract("@implementation EmptyIf\n#if TARGET_OS_IPHONE\n#endif\n@end\n",
+                                   CBM_LANG_OBJC, "t", "EmptyIf.m");
+    ASSERT_NOT_NULL(empty);
+    ASSERT_FALSE(empty->has_error);
+    ASSERT_EQ(objc_count_methods_on(empty, "t.EmptyIf.EmptyIf"), 0);
+    cbm_free_result(empty);
+    /* #if / #elif / #else spanning past 16 methods total. */
+    CBMFileResult *elif_r = extract(
+        "@implementation ElifWidget\n"
+        "#if A\n"
+        "- (void)a0 {}\n- (void)a1 {}\n- (void)a2 {}\n- (void)a3 {}\n- (void)a4 {}\n- (void)a5 {}\n"
+        "#elif B\n"
+        "- (void)b0 {}\n- (void)b1 {}\n- (void)b2 {}\n- (void)b3 {}\n- (void)b4 {}\n- (void)b5 {}\n"
+        "#else\n"
+        "- (void)c0 {}\n- (void)c1 {}\n- (void)c2 {}\n- (void)c3 {}\n- (void)c4 {}\n- (void)c5 {}\n"
+        "#endif\n@end\n"
+        "@implementation Decoy\n- (void)c5 {}\n@end\n",
+        CBM_LANG_OBJC, "t", "ElifWidget.m");
+    ASSERT_NOT_NULL(elif_r);
+    ASSERT_FALSE(elif_r->has_error);
+    ASSERT_EQ(objc_count_methods_on(elif_r, "t.ElifWidget.ElifWidget"), 18);
+    ASSERT_EQ(objc_count_methods_on(elif_r, "t.ElifWidget.Decoy"), 1);
+    ASSERT_TRUE(
+        objc_has_method_qn(elif_r, "t.ElifWidget.ElifWidget", "a0", "t.ElifWidget.ElifWidget.a0"));
+    ASSERT_TRUE(
+        objc_has_method_qn(elif_r, "t.ElifWidget.ElifWidget", "b5", "t.ElifWidget.ElifWidget.b5"));
+    ASSERT_TRUE(
+        objc_has_method_qn(elif_r, "t.ElifWidget.ElifWidget", "c5", "t.ElifWidget.ElifWidget.c5"));
+    ASSERT_TRUE(objc_has_method_qn(elif_r, "t.ElifWidget.Decoy", "c5", "t.ElifWidget.Decoy.c5"));
+    cbm_free_result(elif_r);
+    PASS();
+}
+
 /* --- Dart top-level function --- */
 TEST(dart_top_level_function) {
     CBMFileResult *r = extract(
@@ -8344,6 +8523,37 @@ static int count_calls_in_func(CBMFileResult *r, const char *callee, const char 
         }
     }
     return n;
+}
+
+/* #2539: sarama's NewConsumerGroup takes a consumer group ID, never a topic,
+ * so its string argument must not be offered as the call's topic. */
+TEST(go_sarama_consumer_group_id_is_not_a_topic_issue2539) {
+    CBMFileResult *r = extract("package main\n\n"
+                               "import (\n"
+                               "\t\"github.com/IBM/sarama\"\n"
+                               "\tsar \"github.com/Shopify/sarama\"\n"
+                               "\t\"example.com/app/other\"\n"
+                               ")\n\n"
+                               "func run() {\n"
+                               "\tsarama.NewConsumerGroup(nil, \"ledger-group\", nil)\n"
+                               "\tsar.NewConsumerGroupFromClient(\"audit-group\", nil)\n"
+                               "\tother.NewConsumerGroup(nil, \"not-sarama\", nil)\n"
+                               "}\n",
+                               CBM_LANG_GO, "t", "main.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMCall *own = find_call_by_callee(r, "sarama.NewConsumerGroup");
+    const CBMCall *aliased = find_call_by_callee(r, "sar.NewConsumerGroupFromClient");
+    const CBMCall *other = find_call_by_callee(r, "other.NewConsumerGroup");
+    ASSERT_NOT_NULL(own);
+    ASSERT_NOT_NULL(aliased);
+    ASSERT_NOT_NULL(other);
+    ASSERT_NULL(own->first_string_arg);
+    ASSERT_NULL(aliased->first_string_arg);
+    /* A project package's function of that name keeps its argument. */
+    ASSERT_NOT_NULL(other->first_string_arg);
+    cbm_free_result(r);
+    PASS();
 }
 
 /* #3074: Dart writes member access and invocation alike as a `selector` after
@@ -21302,9 +21512,11 @@ SUITE(extraction) {
     RUN_TEST(swift_labeled_call_string_arg_issue1892);
     RUN_TEST(objc_interface);
     RUN_TEST(objc_implementation);
+    RUN_TEST(objc_impl_methods_past_16_if_block);
     RUN_TEST(dart_top_level_function);
     RUN_TEST(dart_def_range_covers_body);
     RUN_TEST(dart_member_access_is_not_a_call_issue3074);
+    RUN_TEST(go_sarama_consumer_group_id_is_not_a_topic_issue2539);
     RUN_TEST(rust_enum);
     RUN_TEST(zig_struct);
     RUN_TEST(cpp_function);

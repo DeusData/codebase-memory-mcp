@@ -593,9 +593,8 @@ typedef struct {
     const char **trailing_closure_labels;
 } CBMCall;
 
-// What an import statement names, when the syntax says so. Only PHP's
-// `use function` / `use const` set a non-default kind today: they name a
-// namespace MEMBER, so they must never be mapped to a class file (#1186).
+// Syntax-specific import kinds. PHP's `use function` / `use const` name
+// namespace members and must never be mapped to a class file (#1186).
 typedef enum {
     CBM_IMPORT_KIND_DEFAULT = 0, // module / class / namespace (language default)
     CBM_IMPORT_KIND_FUNCTION,    // PHP `use function A\b`
@@ -604,6 +603,7 @@ typedef enum {
     /* JS `const { m, n: c } = require('./x')` (flat, relative; #3406): one row per
      * name, CBMImport.member is the exported m or n; the module row is kept. */
     CBM_IMPORT_KIND_REQUIRE_MEMBER,
+    CBM_IMPORT_KIND_HTML_URL, // HTML src/href attribute, not an inline JS import
 } CBMImportKind;
 
 typedef struct {
