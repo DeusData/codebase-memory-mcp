@@ -17498,6 +17498,76 @@ TEST(cli_hook_augment_skips_out_of_project_paths) {
             ok = false;
         }
     }
+
+    /* Truncated all-digit redirect token must not over-read tok->text under ASan,
+     * and an ambiguous truncated redirect keeps path scope uncertain. */
+    if (ok) {
+        size_t p = (size_t)snprintf(cmd, sizeof(cmd), "grep someIndexedSymbol ");
+        memset(cmd + p, '2', 260U);
+        p += 260U;
+        snprintf(cmd + p, sizeof(cmd) - p, ">/dev/null");
+        if (!test_hook_augment_hits_repo(srv, NULL, "Bash", repo, cmd, NULL, NULL, NULL)) {
+            snprintf(diag, sizeof(diag), "truncated digit redirect broke augmentation");
+            ok = false;
+        }
+    }
+    if (ok) {
+        size_t p = (size_t)snprintf(cmd, sizeof(cmd), "grep someIndexedSymbol ");
+        memset(cmd + p, '2', 260U);
+        p += 260U;
+        snprintf(cmd + p, sizeof(cmd) - p, "> \"%s\"", outside_log);
+        if (!test_hook_augment_hits_repo(srv, NULL, "Bash", repo, cmd, NULL, NULL, NULL)) {
+            snprintf(diag, sizeof(diag), "truncated digit redirect with spaced target suppressed");
+            ok = false;
+        }
+    }
+
+#ifdef _WIN32
+    /* Network shares and Win32 device paths stay uncertain without touching the filesystem. */
+    if (ok && !test_hook_augment_hits_repo(srv, NULL, "Grep", repo, NULL, "someIndexedSymbol",
+                                           "\\\\nonexistent-cbm-host\\share\\run.log", NULL)) {
+        snprintf(diag, sizeof(diag), "Windows UNC \\\\ path must stay augmented");
+        ok = false;
+    }
+    if (ok &&
+        !test_hook_augment_hits_repo(srv, NULL, "Bash", repo,
+                                     "grep someIndexedSymbol //nonexistent-cbm-host/share/run.log",
+                                     NULL, NULL, NULL)) {
+        snprintf(diag, sizeof(diag), "Windows UNC // path must stay augmented");
+        ok = false;
+    }
+    if (ok && !test_hook_augment_hits_repo(srv, NULL, "Grep", repo, NULL, "someIndexedSymbol",
+                                           "//./NUL", NULL)) {
+        snprintf(diag, sizeof(diag), "Windows //./ device path must stay augmented");
+        ok = false;
+    }
+    if (ok && !test_hook_augment_hits_repo(srv, NULL, "Grep", repo, NULL, "someIndexedSymbol",
+                                           "\\\\?\\C:\\outside\\run.log", NULL)) {
+        snprintf(diag, sizeof(diag), "Windows \\\\?\\ device path must stay augmented");
+        ok = false;
+    }
+#elif defined(__APPLE__)
+    /* macOS automount roots (/net/, /Network/) stay uncertain without touching the filesystem. */
+    if (ok &&
+        !test_hook_augment_hits_repo(
+            srv, NULL, "Bash", repo,
+            "grep someIndexedSymbol /net/nonexistent-cbm-host/share/run.log", NULL, NULL, NULL)) {
+        snprintf(diag, sizeof(diag), "macOS /net/ path must stay augmented");
+        ok = false;
+    }
+    if (ok && !test_hook_augment_hits_repo(srv, NULL, "Grep", repo, NULL, "someIndexedSymbol",
+                                           "/Network/Servers/nonexistent-cbm-host/run.log", NULL)) {
+        snprintf(diag, sizeof(diag), "macOS /Network/ path must stay augmented");
+        ok = false;
+    }
+    if (ok && !test_hook_augment_hits_repo(
+                  srv, NULL, "Bash", repo,
+                  "grep someIndexedSymbol ../../../../../../net/nonexistent-cbm-host/run.log", NULL,
+                  NULL, NULL)) {
+        snprintf(diag, sizeof(diag), "macOS relative -> /net/ path must stay augmented");
+        ok = false;
+    }
+#endif
     snprintf(cmd, sizeof(cmd), "rg --ignore-file \"%s\" someIndexedSymbol", outside_ignore);
     if (ok && !test_hook_augment_hits_repo(srv, NULL, "Bash", repo, cmd, NULL, NULL, NULL)) {
         snprintf(diag, sizeof(diag), "--ignore-file outside path lost augmentation");

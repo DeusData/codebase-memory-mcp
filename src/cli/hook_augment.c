@@ -1552,6 +1552,9 @@ static int ha_tokenize(const char *cmd, ha_bash_tok_t *toks, int max, bool *more
  * redirections. */
 static int ha_consume_redir(ha_bash_tok_t *toks, int n, int *idx) {
     ha_bash_tok_t *tok = &toks[*idx];
+    if (tok->truncated) {
+        return -1;
+    }
     const char *p = tok->text;
     while (isdigit((unsigned char)*p)) {
         p++;
@@ -1565,6 +1568,9 @@ static int ha_consume_redir(ha_bash_tok_t *toks, int n, int *idx) {
         if (*p == '\0' && *idx + 1 < n && !toks[*idx + 1].is_redir) {
             (*idx)++;
         }
+        return -1;
+    }
+    if (p[0] != '<') {
         return -1;
     }
     if (p[1] == '<' || p[1] == '&' || p[1] == '>') {
@@ -1710,9 +1716,13 @@ static bool ha_parse_bash_search(const char *cmd, char *pat_out, size_t pat_sz, 
     int pos_count = 0;
     int redir_idx[HA_BASH_TOK_MAX];
     int redir_count = 0;
+    bool paths_uncertain = more_tokens;
 
     for (; i < n; i++) {
         if (toks[i].is_redir) {
+            if (toks[i].truncated) {
+                paths_uncertain = true;
+            }
             int ri = ha_consume_redir(toks, n, &i);
             if (ri >= 0 && redir_count < HA_BASH_TOK_MAX) {
                 redir_idx[redir_count++] = ri;
@@ -1800,7 +1810,7 @@ static bool ha_parse_bash_search(const char *cmd, char *pat_out, size_t pat_sz, 
         for (int ri = 0; ri < redir_count && paths_out->path_count < HA_BASH_TOK_MAX; ri++) {
             paths_out->path_idx[paths_out->path_count++] = redir_idx[ri];
         }
-        paths_out->paths_complete = !more_tokens;
+        paths_out->paths_complete = !paths_uncertain;
     }
     return true;
 }
@@ -1810,10 +1820,45 @@ static bool ha_parse_bash_search_pattern(const char *cmd, char *out, size_t out_
     return ha_parse_bash_search(cmd, out, out_sz, toks, NULL);
 }
 
+#if defined(_WIN32) || defined(__APPLE__)
+/* Network shares and device/automount namespaces must stay uncertain without
+ * touching the filesystem: a hook must never block on a remote share. */
+static bool ha_is_network_or_device_path(const char *path) {
+    if (!path) {
+        return false;
+    }
+#ifdef _WIN32
+    /* After separator normalization, UNC shares (//server/share, \\server\share)
+     * and Win32 device namespaces (//./, //?/, \\.\, \\?\) all start with "//". */
+    return path[0] == '/' && path[1] == '/';
+#else
+    if (path[0] != '/') {
+        return false;
+    }
+    static const char *const roots[] = {"net", "network"};
+    for (size_t i = 0U; i < sizeof(roots) / sizeof(roots[0]); i++) {
+        size_t len = strlen(roots[i]);
+        bool match = true;
+        for (size_t j = 0U; j < len; j++) {
+            if ((char)tolower((unsigned char)path[1U + j]) != roots[i][j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match && (path[1U + len] == '/' || path[1U + len] == '\0')) {
+            return true;
+        }
+    }
+    return false;
+#endif
+}
+#endif
+
 /* True only when raw_path is proven to resolve outside project_root. Uncertain
  * inputs (unexpanded shell vars, truncated tokens, unresolved ~user, drive-
- * relative Windows paths, or globs whose static prefix is an ancestor of
- * project_root) return false so real project searches are never suppressed. */
+ * relative Windows paths, network-share/device paths, or globs whose static
+ * prefix is an ancestor of project_root) return false so real project searches
+ * are never suppressed. */
 static bool ha_target_path_outside_project(const char *project_root, const char *cwd,
                                            const char *raw_path, bool expand_tilde, bool has_var,
                                            bool truncated, int glob_pos) {
@@ -1883,6 +1928,13 @@ static bool ha_target_path_outside_project(const char *project_root, const char 
                         sizeof(combined))) {
         return false;
     }
+#if defined(_WIN32) || defined(__APPLE__)
+    if (ha_is_network_or_device_path(combined) ||
+        (ha_lexical_normalize_path(combined, canonical_target, sizeof(canonical_target)) &&
+         ha_is_network_or_device_path(canonical_target))) {
+        return false;
+    }
+#endif
     if (!ha_canonical_path(combined, canonical_target, sizeof(canonical_target))) {
         return false;
     }
