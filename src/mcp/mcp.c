@@ -805,11 +805,15 @@ static const tool_def_t TOOLS[] = {
      "\"project\"]}"},
 
     {"verify",
+#ifdef CBM_VERIFY_REPLAY_ONLY
+     "Replay existing certificates or explain source proofs. Requires the original claim and "
+     "evidence.",
+#else
      "Prove source or project/file contracts, counter loops, indexed graph rules, "
      "or JSON protocol and composition models.",
+#endif
      "{\"type\":\"object\",\"properties\":{"
-     "\"action\":{\"type\":\"string\",\"enum\":[\"capabilities\",\"check\",\"replay\",\"explain\","
-     "\"compare\"]},"
+     "\"action\":{\"type\":\"string\",\"enum\":" CBM_VERIFY_ACTIONS_JSON "},"
      "\"project\":{\"type\":\"string\"},"
      "\"file\":{\"type\":\"string\"},"
      "\"qualified_name\":{\"type\":\"string\"},"
@@ -820,7 +824,9 @@ static const tool_def_t TOOLS[] = {
      "\"requires\":{\"type\":\"string\"},"
      "\"ensures\":{\"type\":\"string\"},"
      "\"certificate\":{\"type\":\"string\"},"
+#ifndef CBM_VERIFY_REPLAY_ONLY
      "\"base_source\":{\"type\":\"string\"},"
+#endif
      "\"protocol\":{\"type\":\"string\"},"
      "\"composition\":{\"type\":\"string\"},"
      "\"rule\":{\"type\":\"string\",\"enum\":[\"no_path\",\"via\",\"direct\",\"acyclic\"]},"

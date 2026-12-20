@@ -1544,11 +1544,11 @@ $(BUILD_DIR)/codebase-memory-mcp: $(PROD_BIN_OBJS) $(OBJS_VENDORED_PROD) $(BUILD
 cbm: $(BUILD_DIR)/codebase-memory-mcp
 	@echo "Built: $(BUILD_DIR)/codebase-memory-mcp"
 
-# Optional replay verifier. Use separate objects for every translation unit
-# with a producer call site. A new search dependency fails at link time.
-REPLAY_UNITS = service graph protocol compose
-REPLAY_DROP = $(addprefix $(BUILD_DIR)/p/src/verify/,$(addsuffix .o,$(REPLAY_UNITS) prove graph_prove))
-REPLAY_OBJS = $(addprefix $(BUILD_DIR)/replay/src/verify/,$(addsuffix .o,$(REPLAY_UNITS)))
+# Keep the replay-only capability list and all producer call sites in
+# separate objects. A new search dependency fails at link time.
+REPLAY_UNITS = src/mcp/mcp $(addprefix src/verify/,service graph protocol compose)
+REPLAY_DROP = $(addprefix $(BUILD_DIR)/p/,$(addsuffix .o,$(REPLAY_UNITS) src/verify/prove src/verify/graph_prove))
+REPLAY_OBJS = $(addprefix $(BUILD_DIR)/replay/,$(addsuffix .o,$(REPLAY_UNITS)))
 REPLAY_BIN_OBJS = $(filter-out $(REPLAY_DROP),$(PROD_BIN_OBJS)) $(REPLAY_OBJS)
 
 .PHONY: cbm-replay test-verify-replay

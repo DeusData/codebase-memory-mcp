@@ -48,7 +48,45 @@ def claims():
     yield "HG1", dict(rule="acyclic", edge_type="CALLS", project="fixture"), 0
 
 
+def check_discovery(binary, root, expected):
+    """Compare the public stdio schema to the actions accepted by this build."""
+    root.mkdir()
+    cache = root / "cache"
+    cache.mkdir()
+    env = dict(os.environ, CBM_RUNTIME_DIR=str(root), CBM_CACHE_DIR=str(cache),
+               CBM_TEST_DAEMON_RUNTIME_PARENT=str(root))
+    messages = [
+        dict(id=1, method="initialize", params=dict(
+            protocolVersion="2025-06-18", capabilities={},
+            clientInfo=dict(name="verify-replay-test", version="1"))),
+        dict(method="notifications/initialized"),
+        dict(id=2, method="tools/list", params={}),
+        dict(id=3, method="tools/call", params=dict(
+            name="verify", arguments=dict(action="capabilities"))),
+    ]
+    stream = "".join(json.dumps(dict(item, jsonrpc="2.0")) + "\n" for item in messages)
+    result = subprocess.run([str(binary)], cwd=root, env=env, input=stream, text=True,
+                            capture_output=True, timeout=60, check=True)
+    replies = {}
+    for line in result.stdout.splitlines():
+        item = json.loads(line)
+        if "id" in item and "result" in item:
+            replies[item["id"]] = item["result"]
+    verify, = [t for t in replies[2]["tools"] if t["name"] == "verify"]
+    fields = verify["inputSchema"]["properties"]
+    advertised = fields["action"]["enum"]
+    supported = replies[3]["structuredContent"]["actions"]
+    if advertised != supported or set(advertised) != expected:
+        raise AssertionError(f"{binary.name} advertises {advertised} but supports {supported}")
+    if ("base_source" in fields) != ("compare" in expected):
+        raise AssertionError("comparison inputs disagree with the available actions")
+    print(binary.name, "MCP discovery matches capabilities", flush=True)
+
+
 def exercise(root, producer, verifier):
+    actions = {"capabilities", "replay", "explain"}
+    check_discovery(verifier, root / "checker", actions)
+    check_discovery(producer, root / "producer", actions | {"check", "compare"})
     cache = root / "index"
     output = root / "generate"
     replay = root / "replay"

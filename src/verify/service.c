@@ -30,10 +30,9 @@ static const char capabilities[] =
     "\"protocol\":\"protocol.v1 explicit JSON finite-state model\","
     "\"composition\":\"composition.v1 explicit provider and consumer scalar model\","
     "\"graph_rules\":[\"no_path\",\"via\",\"direct\",\"acyclic\"],"
+    "\"actions\":" CBM_VERIFY_ACTIONS_JSON ","
 #ifdef CBM_VERIFY_REPLAY_ONLY
-    "\"actions\":[\"capabilities\",\"replay\",\"explain\"],\"replay_only\":true,"
-#else
-    "\"actions\":[\"capabilities\",\"check\",\"replay\",\"explain\",\"compare\"],"
+    "\"replay_only\":true,"
 #endif
     "\"limits\":{\"source_bytes\":65536,\"parameters\":8,\"blocks\":128,\"preconditions\":16},"
     "\"trust\":\"source parser and lowering, input domain, graph projection, native checker\"}";
