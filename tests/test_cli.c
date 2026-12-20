@@ -15428,7 +15428,13 @@ TEST(cli_vscode_only_installs_copilot_durable_context) {
     char *saved_copilot = save_test_env("COPILOT_HOME");
     char *saved_xdg = save_test_env("XDG_CONFIG_HOME");
     char *saved_appdata = save_test_env("APPDATA");
-    cbm_setenv("HOME", tmpdir, 1);
+    /* Keep the process home separate from the install target. Equal homes
+     * enable system-wide CLI discovery even with an empty fixture PATH.
+     * Both installs must still detect clients from the target itself. */
+    char process_home[640];
+    snprintf(process_home, sizeof(process_home), "%s/process-home", tmpdir);
+    test_mkdirp(process_home);
+    cbm_setenv("HOME", process_home, 1);
     cbm_setenv("PATH", tmpdir, 1);
     cbm_unsetenv("COPILOT_HOME");
 #if !defined(__APPLE__) && !defined(_WIN32)
@@ -15479,6 +15485,8 @@ TEST(cli_vscode_only_installs_copilot_durable_context) {
 
     const char *modified = "user-modified-vscode-agent\n";
     write_test_file(agent_path, modified);
+    /* Uninstall takes its target from HOME. */
+    cbm_setenv("HOME", tmpdir, 1);
     char *argv[] = {"uninstall", "--yes"};
     int rc = cli_test_cmd_uninstall(2, argv);
     struct stat removed_hook;
