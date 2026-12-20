@@ -9315,6 +9315,33 @@ static TSNode def_end_node(CBMLanguage lang, TSNode def_node) {
     return def_node;
 }
 
+/* new Client({ onRead: value => ... }) supplies one constructor argument.
+ * Its property name isn't a method of every Client, or a file-level binding.
+ * Keep the function (and the calls inside it), but not as a name guess. */
+static const char **js_constructor_option_props(CBMLanguage lang, TSNode node) {
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX &&
+        lang != CBM_LANG_ARKTS) {
+        return NULL;
+    }
+    if (!doc_kind_is(node, "arrow_function")) {
+        return NULL;
+    }
+    TSNode pair = ts_node_parent(node);
+    if (!doc_kind_is(pair, "pair")) {
+        return NULL;
+    }
+    TSNode object = ts_node_parent(pair);
+    if (!doc_kind_is(object, "object")) {
+        return NULL;
+    }
+    TSNode args = ts_node_parent(object);
+    if (!doc_kind_is(args, "arguments") || !doc_kind_is(ts_node_parent(args), "new_expression")) {
+        return NULL;
+    }
+    static const char *option_props[] = {CBM_PROP_TYPED_ONLY, CBM_TYPED_ONLY_TRUE, NULL};
+    return option_props;
+}
+
 static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {
     CBMArena *a = ctx->arena;
 
@@ -9405,6 +9432,7 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     memset(&def, 0, sizeof(def));
 
     def.name = name;
+    def.extra_props = js_constructor_option_props(ctx->language, node);
     def.test_role = configured ? configured_rule.role : CBM_TEST_ROLE_NONE;
     if (configured) {
         TSNode candidate_name, body;
