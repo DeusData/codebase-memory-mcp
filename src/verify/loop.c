@@ -11,7 +11,7 @@ _Static_assert(2 * HV_PARAMS + HV_REQUIRES + BUILT_IN + HV_LOOP_HINTS + 3 <= HV_
                "every loop premise must fit the scalar proof context");
 
 static bool strict_guard(hv_op op) {
-    return op == HV_LT || op == HV_GT;
+    return op == HV_LT || op == HV_GT || op == HV_NE;
 }
 
 static bool valid_hint(hv_term t, int fresh) {
@@ -26,8 +26,11 @@ const char *hv_bind_induction(hv_buffer *out, const hv_program *p, const hv_cont
         return "invalid induction signature";
     const hv_loop *l = &spec->loop;
     hv_pred test = l->guard;
-    bool ascending = test.op == HV_LT || test.op == HV_LE;
-    bool descending = test.op == HV_GT || test.op == HV_GE;
+    /* For != a unit step cannot cross the bound. Initiation must prove
+     * the starting side and preservation must keep the counter on it.
+     * The guard itself says nothing about which direction is safe. */
+    bool ascending = test.op == HV_LT || test.op == HV_LE || (test.op == HV_NE && l->delta == 1);
+    bool descending = test.op == HV_GT || test.op == HV_GE || (test.op == HV_NE && l->delta == -1);
     if (test.left.var < 0 || test.left.var == test.right.var ||
         !((ascending && l->delta > 0) || (descending && l->delta < 0 && l->delta != INT32_MIN)))
         return "loop requires a nonzero step toward a stable bound";

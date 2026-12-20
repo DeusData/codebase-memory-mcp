@@ -2,6 +2,7 @@
 #include "test_framework.h"
 #include "foundation/mem_core.h"
 #include "verify/vir.h"
+#include "verify/kernel_internal.h"
 
 static hv_term param(int index) {
     return (hv_term){.var = index};
@@ -193,6 +194,76 @@ TEST(kernel_replays_external_derivation) {
     PASS();
 }
 
+/* The two leaves have different local facts. Index 1 always denotes
+ * the negated postcondition, with the current return substituted. */
+TEST(kernel_scoped_order_lemma) {
+    hv_program p = {.count = 3};
+    p.blocks[0] = (hv_block){.test = claim(number(1), HV_EQ, number(1)), .yes = 1, .no = 2};
+    p.blocks[1] = p.blocks[2] = (hv_block){.is_return = true, .result = number(42)};
+    hv_contract c = {.ensures = claim(param(HV_RESULT), HV_LE, number(42))};
+    const char prefix[] = "HV20030000000000B0K00000001K000000010102"
+                          "00000000RK0000002a00000000RK0000002a003RK0000002a:P";
+    char proof[160];
+    snprintf(proof, sizeof(proof), "%sC1003L0", prefix);
+    ASSERT(replay_as(&p, &c, proof, HV_PROVEN));
+    hv_answer a = hv_solve(&p, &c, NULL);
+    ASSERT_EQ(a.verdict, HV_PROVEN);
+    ASSERT_STR_EQ(a.certificate, proof);
+    cbm_free(CBM_MEM_CLASS_OTHER, a.certificate);
+    proof[2] = '1';
+    ASSERT(replay_as(&p, &c, proof, HV_UNKNOWN));
+    snprintf(proof, sizeof(proof), "%sC1003C1003", prefix);
+    proof[2] = '1';
+    ASSERT(replay_as(&p, &c, proof, HV_PROVEN));
+    const char *invalid[] = {"L0L0", "C1003L1", "C1003L", "C1003L!", "C1003L00"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i) {
+        snprintf(proof, sizeof(proof), "%s%s", prefix, invalid[i]);
+        ASSERT(replay_as(&p, &c, proof, HV_UNKNOWN));
+    }
+    snprintf(proof, sizeof(proof), "%sC1003L0", prefix);
+    char *second = strstr(proof, "2a003R");
+    ASSERT_NOT_NULL(second);
+    second[1] = 'b';
+    p.blocks[2].result = number(43);
+    ASSERT(replay_as(&p, &c, proof, HV_UNKNOWN));
+    PASS();
+}
+
+/* Only the first branch holds for the witness x=0. On the other
+ * branch x=1 refutes 2 <= x, so its slot cannot borrow x <= x. */
+TEST(kernel_lemma_reachable_sibling) {
+    hv_program p = {.params = 1, .count = 3, .names = {"x"}};
+    p.blocks[0] = (hv_block){.test = claim(param(0), HV_LE, number(0)), .yes = 1, .no = 2};
+    p.blocks[1] = (hv_block){.is_return = true, .result = param(0)};
+    p.blocks[2] = (hv_block){.is_return = true, .result = number(2)};
+    hv_contract c = {.ensures = claim(param(HV_RESULT), HV_LE, param(0))};
+    hv_buffer header = {0};
+    ASSERT_NULL(hv_bind_statement(&header, &p, &c));
+    header.data[2] = '2';
+    char proof[512];
+    snprintf(proof, sizeof(proof), "%sP00000000C1007L0", header.data);
+    cbm_free(CBM_MEM_CLASS_OTHER, header.data);
+    ASSERT(replay_as(&p, &c, proof, HV_UNKNOWN));
+    ASSERT(replay_as(&p, &c, NULL, HV_DISPROVEN));
+    PASS();
+}
+
+TEST(kernel_lemma_slot_rollover) {
+    hv_program p = {.params = 1, .count = 18, .names = {"x"}};
+    for (int i = 0; i < 17; ++i)
+        p.blocks[i] = (hv_block){.test = claim(param(0), HV_EQ, number(i)), .yes = 17, .no = i + 1};
+    p.blocks[17] = (hv_block){.is_return = true, .result = param(0)};
+    hv_contract c = {.ensures = claim(param(HV_RESULT), HV_LE, param(0))};
+    hv_answer a = hv_solve(&p, &c, NULL);
+    ASSERT_EQ(a.verdict, HV_PROVEN);
+    ASSERT_STR_EQ(a.certificate + strlen(a.certificate) - 7, "C1027L0");
+    ASSERT(replay_as(&p, &c, a.certificate, HV_PROVEN));
+    a.certificate[strlen(a.certificate) - 1] = 'f';
+    ASSERT(replay_as(&p, &c, a.certificate, HV_UNKNOWN));
+    cbm_free(CBM_MEM_CLASS_OTHER, a.certificate);
+    PASS();
+}
+
 static bool holds(hv_op op, int x, int y) {
     const bool truth[] = {[HV_EQ] = x == y,
                           [HV_NE] = x != y,
@@ -235,6 +306,34 @@ TEST(kernel_exhaustive_four_bit_domain) {
             }
         }
     }
+    PASS();
+}
+
+/* 16,384 deep paths fit the visit budget. Re-solving the same contradiction
+ * with nine rounds of relaxation on every path exceeds the work limit. */
+TEST(kernel_reuses_order_derivation) {
+    enum { PREFIX = 80, SPLITS = 14, END = PREFIX + SPLITS };
+    hv_program p = {.params = HV_PARAMS, .count = END + 1};
+    hv_contract c = {.ensures = claim(param(HV_RESULT), HV_LE, param(0))};
+    for (int i = 0; i < END; ++i) {
+        p.blocks[i] = (hv_block){
+            .test = claim(param(1), HV_EQ, param(1)), .yes = i + 1, .no = i < PREFIX ? END : i + 1};
+    }
+    p.blocks[END] = (hv_block){.is_return = true, .result = param(0)};
+    hv_answer a = hv_solve(&p, &c, NULL);
+    ASSERT_EQ(a.verdict, HV_PROVEN);
+    ASSERT(replay_as(&p, &c, a.certificate, HV_PROVEN));
+    cbm_free(CBM_MEM_CLASS_OTHER, a.certificate);
+    PASS();
+}
+
+/* Same premise positions in both arms. Substitution changes the last
+ * inequality from y > y to x > y. Reusing the first proof would be wrong. */
+TEST(kernel_rechecks_order_substitution) {
+    hv_program p = limit_function();
+    hv_contract c = limit_contract();
+    p.blocks[0].test = claim(param(0), HV_LE, param(1));
+    ASSERT(replay_as(&p, &c, NULL, HV_DISPROVEN));
     PASS();
 }
 
@@ -332,6 +431,9 @@ TEST(kernel_exhaustive_offsets) {
 }
 
 SUITE(verify_kernel) {
+    RUN_TEST(kernel_scoped_order_lemma);
+    RUN_TEST(kernel_lemma_reachable_sibling);
+    RUN_TEST(kernel_lemma_slot_rollover);
     RUN_TEST(kernel_checked_offset);
     RUN_TEST(kernel_exhaustive_offsets);
     RUN_TEST(kernel_proves_and_refutes_clamp);
@@ -342,6 +444,8 @@ SUITE(verify_kernel) {
     RUN_TEST(kernel_rejects_bad_evidence);
     RUN_TEST(kernel_replays_external_derivation);
     RUN_TEST(kernel_exhaustive_four_bit_domain);
+    RUN_TEST(kernel_reuses_order_derivation);
+    RUN_TEST(kernel_rechecks_order_substitution);
     RUN_TEST(kernel_budget_stops_exponential_cfg);
 #if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API
     RUN_TEST(kernel_allocation_failure_stays_unknown);

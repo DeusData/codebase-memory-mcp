@@ -39,13 +39,15 @@ typedef struct {
 } scorecard;
 
 typedef struct {
-    const char *run, *base, *project;
+    const char *run, *base, *project, *claim_id;
     cbm_store_t *store;
     claim items[CLAIM_LIMIT];
     size_t count, bytes;
     sqlite3 *db;
     yyjson_mut_doc *out;
     yyjson_mut_val *rows, *removed;
+    bool overlay, ephemeral;
+    yyjson_mut_val *nodes, *edges;
     scorecard score;
     int proven, blocked, replayed, exit_code;
     char *generation;
@@ -66,8 +68,8 @@ static bool valid_id(const char *id) {
 }
 
 /* Check keys before lookup, including duplicate fields and decoded NULs. */
-static bool fields(yyjson_val *o, const char *a, const char *b, const char *c) {
-    if (!yyjson_is_obj(o) || yyjson_obj_size(o) > (a ? 3 : 16))
+static bool fields(yyjson_val *o, const char *a, const char *b, const char *c, const char *extra) {
+    if (!yyjson_is_obj(o) || yyjson_obj_size(o) > (a ? (extra ? 4 : 3) : 16))
         return false;
     size_t i, n;
     yyjson_val *k, *v;
@@ -75,7 +77,7 @@ static bool fields(yyjson_val *o, const char *a, const char *b, const char *c) {
         const char *name = yyjson_get_str(k);
         if (!name || strlen(name) != yyjson_get_len(k) || yyjson_obj_get(o, name) != v)
             return false;
-        if (a && !eq(name, a) && !eq(name, b) && !eq(name, c))
+        if (a && !eq(name, a) && !eq(name, b) && !eq(name, c) && !eq(name, extra))
             return false;
         if (!a && !yyjson_is_str(v))
             return false;
@@ -118,25 +120,29 @@ static bool dependencies(batch *b, claim *c) {
 }
 
 static bool parse(batch *b, yyjson_val *root) {
-    if (!fields(root, "run", "base", "claims"))
+    yyjson_val *overlay = yyjson_obj_get(root, "overlay");
+    b->overlay = yyjson_is_true(overlay);
+    if (!fields(root, "run", "base", "claims", "overlay") || (overlay && !yyjson_is_bool(overlay)))
         return false;
     b->run = str(root, "run");
     b->base = str(root, "base");
     yyjson_val *rows = yyjson_obj_get(root, "claims");
-    if (!valid_id(b->run) || (yyjson_obj_get(root, "base") && !valid_id(b->base)) ||
-        !yyjson_is_arr(rows) || !yyjson_arr_size(rows) || yyjson_arr_size(rows) > CLAIM_LIMIT)
+    if ((b->ephemeral && b->base) || !valid_id(b->run) ||
+        (yyjson_obj_get(root, "base") && !valid_id(b->base)) || !yyjson_is_arr(rows) ||
+        !yyjson_arr_size(rows) || yyjson_arr_size(rows) > CLAIM_LIMIT)
         return false;
     size_t i, n;
     yyjson_val *v;
     yyjson_arr_foreach(rows, i, n, v) {
-        if (!fields(v, "id", "request", "depends_on"))
+        if (!fields(v, "id", "request", "depends_on", NULL))
             return false;
         claim *c = &b->items[b->count++];
         c->id = str(v, "id");
         c->deps = yyjson_obj_get(v, "depends_on");
         c->request = yyjson_obj_get(v, "request");
-        if (!valid_id(c->id) || !fields(c->request, NULL, NULL, NULL) ||
+        if (!valid_id(c->id) || !fields(c->request, NULL, NULL, NULL, NULL) ||
             !eq(str(c->request, "action"), "check") || str(c->request, "certificate") ||
+            yyjson_obj_get(c->request, "manifest") || yyjson_obj_get(c->request, "base_manifest") ||
             (str(c->request, "project") && !eq(str(c->request, "project"), b->project)))
             return false;
     }
@@ -191,13 +197,15 @@ static bool connect_db(sqlite3 **db, const char *path, int flags) {
 
 /* Probe an existing file read-only before requesting write access. Recheck
  * the complete schema inside the transaction. New files are exclusive. */
-static bool open_ledger(batch *b, const char *path) {
+static bool open_ledger(batch *b, const char *path, bool readonly) {
     if (!path || !*path || *path == ':' || !strncmp(path, "file:", 5) || !strncmp(path, "//", 2) ||
         !strncmp(path, "\\\\", 2))
         return false;
     cbm_path_info_t info = {0};
     int status = cbm_path_info_utf8(path, &info);
     bool create = status == CBM_PATH_INFO_ABSENT;
+    if (create && readonly)
+        return false;
     if (create) {
         FILE *f = cbm_fopen(path, "wbx");
         if (!f || fclose(f) != 0)
@@ -211,6 +219,9 @@ static bool open_ledger(batch *b, const char *path) {
         (create ? info.size != 0 : info.size <= 0) || info.size > DB_LIMIT ||
         !cbm_canonical_path(path, real, sizeof(real)) || !strncmp(real, "\\\\", 2))
         return false;
+    if (readonly)
+        return connect_db(&b->db, real, SQLITE_OPEN_READONLY) && exec_fixed(b->db, "BEGIN") &&
+               ledger_schema(b->db);
     if (!create) {
         sqlite3 *ro = NULL;
         bool ok = connect_db(&ro, real, SQLITE_OPEN_READONLY) && ledger_schema(ro);
@@ -281,6 +292,103 @@ static void digest(cbm_sha256_ctx *ctx, char *out) {
     cbm_sha256_hex(bytes, sizeof(bytes), out);
 }
 
+/* Each export reads one snapshot and returns one historical claim. Verify
+ * the complete bounded run on every page, including rows after the cursor.
+ * These are stored bytes. Only independent replay can certify a verdict. */
+enum { CURSOR_SIZE = CBM_SHA256_HEX_LEN + 4 };
+
+static void page_cursor(cbm_sha256_ctx state, int offset, char *out) {
+    snprintf(out, CURSOR_SIZE, "%02d.", offset);
+    hash_part(&state, out);
+    digest(&state, out + 3);
+}
+
+static bool export_row(batch *b, sqlite3_stmt *st, cbm_sha256_ctx *hash, bool selected) {
+    static const char *const keys[] = {
+        "id", "policy", "trust", "dependencies", "stored_verdict", "certificate", "base"};
+    yyjson_mut_val *page = yyjson_mut_doc_get_root(b->out);
+    for (int i = 0; i < 7; ++i) {
+        if ((i == 5 || i == 6) && sqlite3_column_type(st, i) == SQLITE_NULL) {
+            hash_part(hash, "");
+            continue;
+        }
+        const char *value = column(st, i);
+        if (!value || sqlite3_column_type(st, i) != SQLITE_TEXT)
+            return false;
+        size_t n = strlen(value);
+        if (((i == 0 || i == 6) && !valid_id(value)) ||
+            ((i == 1 || i == 2) && n != CBM_SHA256_HEX_LEN) ||
+            (i == 3 && n > CLAIM_LIMIT * (ID_LIMIT + 1)) ||
+            (i == 4 && !eq(value, "PROVEN") && !eq(value, "DISPROVEN") && !eq(value, "UNKNOWN")))
+            return false;
+        if (i == 5) {
+            if (!n || n > HV_PUBLIC_CERT_BYTES || n > RUN_LIMIT - b->bytes)
+                return false;
+            b->bytes += n;
+        }
+        hash_part(hash, value);
+        if (selected && !yyjson_mut_obj_add_strcpy(b->out, page, keys[i], value))
+            return false;
+    }
+    return true;
+}
+
+static int scan_export(batch *b, int offset, cbm_sha256_ctx *hash) {
+    const char *sql = "SELECT id,policy,trust,dependencies,verdict,certificate,base,n "
+                      "FROM hv_claims JOIN hv_runs USING(run) WHERE run=? ORDER BY id LIMIT 65";
+    sqlite3_stmt *st = NULL;
+    bool ok =
+        sqlite3_prepare_v2(b->db, sql, -1, &st, NULL) == SQLITE_OK && bind_text(st, 1, b->run);
+    int rc = 0, count = 0;
+    sqlite3_int64 expected = 0;
+    while (ok && (rc = sqlite3_step(st)) == SQLITE_ROW) {
+        expected = sqlite3_column_int64(st, 7);
+        ok = sqlite3_column_type(st, 7) == SQLITE_INTEGER && count < CLAIM_LIMIT &&
+             export_row(b, st, hash, count == offset);
+        ++count;
+    }
+    sqlite3_finalize(st);
+    return ok && rc == SQLITE_DONE && count == expected && offset < count ? count : 0;
+}
+
+static char *export_page(batch *b, const char *path, yyjson_val *request) {
+    b->run = str(request, "export");
+    const char *cursor = str(request, "cursor");
+    if (b->project || !fields(request, "export", "cursor", NULL, NULL) || !valid_id(b->run) ||
+        (yyjson_obj_get(request, "cursor") &&
+         (!cursor || strlen(cursor) != CURSOR_SIZE - 1 || strspn(cursor, "0123456789") != 2 ||
+          cursor[2] != '.')))
+        return NULL;
+    int offset = cursor ? (cursor[0] - '0') * 10 + cursor[1] - '0' : 0;
+    b->error = "missing_or_incomplete_export";
+    yyjson_mut_val *page = yyjson_mut_obj(b->out);
+    if (!page || !open_ledger(b, path, true))
+        return NULL;
+    yyjson_mut_doc_set_root(b->out, page);
+    cbm_sha256_ctx hash;
+    cbm_sha256_init(&hash);
+    hash_part(&hash, "ledger-export-v1");
+    hash_part(&hash, b->run);
+    int total = scan_export(b, offset, &hash);
+    if (!total)
+        return NULL;
+    char token[CURSOR_SIZE];
+    page_cursor(hash, offset, token);
+    if (cursor && (!offset || !eq(cursor, token))) {
+        b->error = "stale_cursor";
+        return NULL;
+    }
+    int remaining = total - offset - 1;
+    page_cursor(hash, offset + 1, token);
+    if (!yyjson_mut_obj_add_str(b->out, page, "run", b->run) ||
+        !yyjson_mut_obj_add_bool(b->out, page, "verified", false) ||
+        !yyjson_mut_obj_add_int(b->out, page, "total", total) ||
+        !yyjson_mut_obj_add_int(b->out, page, "remaining", remaining) ||
+        (remaining && !yyjson_mut_obj_add_str(b->out, page, "next_cursor", token)))
+        return NULL;
+    return yyjson_mut_write_opts(b->out, 0, cbm_json_writer_allocator(), NULL, NULL);
+}
+
 static void policy_hash(batch *b, claim *c, char *out) {
     static const char *const keys[] = {"language",   "symbol",  "file", "qualified_name",
                                        "requires",   "ensures", "rule", "edge_type",
@@ -338,7 +446,7 @@ typedef struct {
     char policy[CBM_SHA256_HEX_LEN + 1], trust[CBM_SHA256_HEX_LEN + 1];
     const char *before, *old_trust, *old_certificate;
     const char *verdict, *status, *change, *certificate;
-    bool drift, blocked, replayed;
+    bool drift, blocked, replayed, invalidated;
 } evaluation;
 
 static yyjson_doc *verify_request(batch *b, claim *c, const char *certificate) {
@@ -365,6 +473,8 @@ static bool persist(batch *b, claim *c, const evaluation *e) {
     if (size > HV_PUBLIC_CERT_BYTES || b->bytes + size > RUN_LIMIT)
         return false;
     b->bytes += size;
+    if (!b->db)
+        return true;
     char deps[CLAIM_LIMIT * (ID_LIMIT + 1) + 1] = {0};
     size_t used = 0;
     for (size_t i = 0; i < b->count; i++) {
@@ -444,11 +554,86 @@ static bool report(batch *b, claim *c, evaluation *e, yyjson_val *o) {
            yyjson_mut_obj_add_strcpy(b->out, row, "verdict", e->verdict) &&
            yyjson_mut_obj_add_strcpy(b->out, row, "status", e->status) &&
            yyjson_mut_obj_add_str(b->out, row, "change", e->change) &&
+           (!e->before || !b->ephemeral ||
+            yyjson_mut_obj_add_strcpy(b->out, row, "before", e->before)) &&
            yyjson_mut_obj_add_bool(b->out, row, "replayed", e->replayed) &&
            yyjson_mut_obj_add_bool(b->out, row, "eligible", c->eligible) &&
            (!reason || yyjson_mut_obj_add_strcpy(b->out, row, "reason", reason)) &&
            (!str(o, "binding") ||
             yyjson_mut_obj_add_strcpy(b->out, row, "binding", str(o, "binding")));
+}
+
+/* A projection of live evaluations only. Never infer proof authority from a
+ * stored verdict. IDs are local to the run and ':' is outside valid_id(). */
+static bool overlay_node(batch *b, const claim *c, const char *role, const char *kind,
+                         const char *value) {
+    char id[ID_LIMIT + 32];
+    snprintf(id, sizeof(id), "%s:%s", c->id, role);
+    yyjson_mut_doc *d = b->out;
+    yyjson_mut_val *node = yyjson_mut_arr_add_obj(d, b->nodes);
+    return node && yyjson_mut_obj_add_strcpy(d, node, "id", id) &&
+           yyjson_mut_obj_add_str(d, node, "kind", kind) &&
+           yyjson_mut_obj_add_str(d, node, "statement", c->id) &&
+           (!eq(role, "goal") || yyjson_mut_obj_add_bool(d, node, "eligible", c->eligible)) &&
+           (!value || yyjson_mut_obj_add_strcpy(d, node, "value", value));
+}
+
+static bool overlay_edge(batch *b, const claim *c, const char *from, const char *type,
+                         const claim *target, const char *to) {
+    char src[ID_LIMIT + 32], dst[ID_LIMIT + 32];
+    snprintf(src, sizeof(src), "%s:%s", c->id, from);
+    snprintf(dst, sizeof(dst), "%s:%s", target->id, to);
+    yyjson_mut_doc *d = b->out;
+    yyjson_mut_val *edge = yyjson_mut_arr_add_obj(d, b->edges);
+    return edge && yyjson_mut_obj_add_str(d, edge, "run", b->run) &&
+           yyjson_mut_obj_add_str(d, edge, "statement", c->id) &&
+           yyjson_mut_obj_add_strcpy(d, edge, "from", src) &&
+           yyjson_mut_obj_add_str(d, edge, "type", type) &&
+           yyjson_mut_obj_add_strcpy(d, edge, "to", dst);
+}
+
+static bool overlay_claim(batch *b, claim *c, const evaluation *e, yyjson_val *o) {
+    if (!overlay_node(b, c, "contract", "Contract", e->policy) ||
+        !overlay_node(b, c, "goal", "Obligation", e->verdict) ||
+        !overlay_edge(b, c, "contract", "ENSURES", c, "goal"))
+        return false;
+    for (size_t i = 0; i < b->count; i++) {
+        if (!(c->needs & (UINT64_C(1) << i)))
+            continue;
+        if (!overlay_edge(b, c, "goal", "DEPENDS_ON", &b->items[i], "goal"))
+            return false;
+        if (e->invalidated && b->items[i].dirty &&
+            !overlay_edge(b, c, "goal", "INVALIDATED_BY", &b->items[i], "goal"))
+            return false;
+    }
+    if (eq(e->verdict, "UNKNOWN"))
+        return true;
+    const char *pre = str(c->request, "requires"), *inv = str(c->request, "invariant");
+    const char *assumption = str(o, "assumption");
+    if (pre && (!overlay_node(b, c, "pre", "Assumption", pre) ||
+                !overlay_edge(b, c, "contract", "REQUIRES", c, "pre")))
+        return false;
+    if (inv && (!overlay_node(b, c, "invariant", "Invariant", inv) ||
+                !overlay_edge(b, c, "goal", "REQUIRES", c, "invariant")))
+        return false;
+    if (assumption && (!overlay_node(b, c, "model", "Assumption", assumption) ||
+                       !overlay_edge(b, c, "goal", "ASSUMES", c, "model")))
+        return false;
+    bool proof = eq(e->verdict, "PROVEN");
+    return overlay_node(b, c, "evidence", proof ? "Proof" : "Counterexample", str(o, "binding")) &&
+           overlay_edge(b, c, "goal", proof ? "PROVEN_BY" : "REFUTED_BY", c, "evidence");
+}
+
+/* The response document for each claim is freed after evaluation. Copy exactly
+ * one selected result, including its original certificate or open reason. */
+static bool selected_detail(batch *b, claim *c, yyjson_val *o) {
+    if (!eq(c->id, b->claim_id))
+        return true;
+    yyjson_mut_val *detail =
+        yyjson_mut_obj_add_obj(b->out, yyjson_mut_doc_get_root(b->out), "detail");
+    yyjson_mut_val *result = yyjson_val_mut_copy(b->out, o);
+    return detail && result && yyjson_mut_obj_add_str(b->out, detail, "id", c->id) &&
+           yyjson_mut_obj_add_val(b->out, detail, "result", result);
 }
 
 static bool accept(batch *b, claim *c, evaluation *e, yyjson_val *o) {
@@ -473,7 +658,8 @@ static bool accept(batch *b, claim *c, evaluation *e, yyjson_val *o) {
         }
     } else if (!eq(e->verdict, "UNKNOWN"))
         return false;
-    return report(b, c, e, o) && persist(b, c, e);
+    return report(b, c, e, o) && selected_detail(b, c, o) &&
+           (!b->overlay || overlay_claim(b, c, e, o)) && persist(b, c, e);
 }
 
 static bool evaluate(batch *b, claim *c, evaluation *e) {
@@ -491,7 +677,8 @@ static bool evaluate(batch *b, claim *c, evaluation *e) {
      * Count each skipped cache candidate once, excluding new claims, absent
      * certificates and policy edits that already preclude replay. */
     bool candidate = e->old_certificate && !e->drift;
-    if (candidate && dirty)
+    e->invalidated = candidate && dirty;
+    if (e->invalidated)
         b->score.dependency_invalidations++;
     if (candidate && !dirty) {
         b->score.replay_attempts++;
@@ -584,6 +771,16 @@ static bool publish_scorecard(batch *b, yyjson_mut_val *root) {
 static char *execute(batch *b, const char *path) {
     yyjson_mut_val *root = yyjson_mut_obj(b->out);
     yyjson_mut_doc_set_root(b->out, root);
+    yyjson_mut_val *graph = NULL;
+    if (b->overlay) {
+        graph = yyjson_mut_obj_add_obj(b->out, root, "overlay");
+        if (!graph || !yyjson_mut_obj_add_str(b->out, graph, "run", b->run))
+            return NULL;
+        b->nodes = yyjson_mut_obj_add_arr(b->out, graph, "nodes");
+        b->edges = yyjson_mut_obj_add_arr(b->out, graph, "edges");
+        if (!b->nodes || !b->edges)
+            return NULL;
+    }
     b->rows = yyjson_mut_obj_add_arr(b->out, root, "claims");
     b->removed = yyjson_mut_obj_add_arr(b->out, root, "removed");
     b->score.statuses = yyjson_mut_obj(b->out);
@@ -591,15 +788,24 @@ static char *execute(batch *b, const char *path) {
     b->score.subjects = yyjson_mut_obj(b->out);
     b->error = "ledger_unavailable_or_incompatible";
     if (!b->rows || !b->removed || !b->score.statuses || !b->score.unknown_by_status ||
-        !b->score.subjects || !open_ledger(b, path))
+        !b->score.subjects || (!b->ephemeral && !open_ledger(b, path, false)))
         return NULL;
     b->error = "missing_or_incomplete_base";
     if (!baseline(b))
         return NULL;
     b->error = "run_exists_or_write_failed";
-    if (!begin_run(b) || !process_all(b))
+    if ((b->db && !begin_run(b)) || !process_all(b))
         return NULL;
     b->error = "publication_failed";
+    if (b->ephemeral && !yyjson_mut_obj_add_bool(b->out, root, "ephemeral", true))
+        return NULL;
+    if (graph && b->base && !yyjson_mut_obj_add_str(b->out, graph, "base", b->base))
+        return NULL;
+    if (graph && b->project && !yyjson_mut_obj_add_str(b->out, graph, "project", b->project))
+        return NULL;
+    if (graph && b->generation &&
+        !yyjson_mut_obj_add_str(b->out, graph, "generation", b->generation))
+        return NULL;
     if (!yyjson_mut_obj_add_str(b->out, root, "run", b->run) ||
         (b->base && !yyjson_mut_obj_add_str(b->out, root, "base", b->base)) ||
         (b->generation && !yyjson_mut_obj_add_str(b->out, root, "generation", b->generation)) ||
@@ -610,10 +816,66 @@ static char *execute(batch *b, const char *path) {
         !publish_scorecard(b, root))
         return NULL;
     char *out = yyjson_mut_write_opts(b->out, 0, cbm_json_writer_allocator(), NULL, NULL);
-    if (out && !exec_fixed(b->db, "COMMIT")) {
+    if (out && !b->ephemeral && !exec_fixed(b->db, "COMMIT")) {
         cbm_free(CBM_MEM_CLASS_OTHER, out);
         return NULL;
     }
+    return out;
+}
+
+/* A comparison has one private connection for the duration of this call.
+ * No filename or database identifier is derived from either manifest. */
+static bool live_baseline(batch *b, yyjson_val *root) {
+    batch prior = {
+        .store = b->store, .project = b->project, .ephemeral = true, .error = "invalid_baseline"};
+    if (!parse(&prior, root) || eq(prior.run, b->run)) {
+        b->error = prior.error;
+        return false;
+    }
+    b->error = "baseline_unavailable";
+    if (!connect_db(&b->db,
+                    ":memory:", SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_MEMORY) ||
+        !exec_fixed(b->db, "PRAGMA temp_store=MEMORY;" RUN_TABLE ";" CLAIM_TABLE))
+        return false;
+    prior.db = b->db;
+    prior.overlay = false;
+    prior.out = yyjson_mut_doc_new(NULL);
+    char *result = prior.out ? execute(&prior, NULL) : NULL;
+    bool ok = result != NULL;
+    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    yyjson_mut_doc_free(prior.out);
+    if (ok) {
+        b->base = prior.run;
+        b->generation = prior.generation;
+    } else {
+        b->error = prior.error;
+        cbm_free(CBM_MEM_CLASS_OTHER, prior.generation);
+    }
+    return ok;
+}
+
+char *hv_live_batch(cbm_store_t *store, const char *project, const char *manifest, const char *base,
+                    const char *claim_id, const char **error) {
+    batch b = {.store = store,
+               .project = project,
+               .claim_id = claim_id,
+               .ephemeral = true,
+               .error = "invalid_manifest_or_dependency"};
+    size_t n = manifest ? strlen(manifest) : 0;
+    yyjson_doc *input = n && n <= MANIFEST_LIMIT ? yyjson_read(manifest, n, 0) : NULL;
+    yyjson_doc *prior = base ? yyjson_read(base, strlen(base), 0) : NULL;
+    b.out = yyjson_mut_doc_new(NULL);
+    char *out = NULL;
+    if (input && b.out && parse(&b, yyjson_doc_get_root(input)) &&
+        (!claim_id || (valid_id(claim_id) && lookup(&b, claim_id))) &&
+        (!base || (prior && live_baseline(&b, yyjson_doc_get_root(prior)))))
+        out = execute(&b, NULL);
+    *error = b.error;
+    sqlite3_close(b.db);
+    yyjson_mut_doc_free(b.out);
+    yyjson_doc_free(input);
+    yyjson_doc_free(prior);
+    cbm_free(CBM_MEM_CLASS_OTHER, b.generation);
     return out;
 }
 
@@ -624,7 +886,9 @@ char *hv_ledger_run(const char *path, const char *manifest, cbm_store_t *store, 
     yyjson_doc *input = n && n <= MANIFEST_LIMIT ? yyjson_read(manifest, n, 0) : NULL;
     b.out = yyjson_mut_doc_new(NULL);
     char *out = NULL;
-    if (input && b.out && parse(&b, yyjson_doc_get_root(input)))
+    if (input && b.out && yyjson_obj_get(yyjson_doc_get_root(input), "export"))
+        out = export_page(&b, path, yyjson_doc_get_root(input));
+    else if (input && b.out && parse(&b, yyjson_doc_get_root(input)))
         out = execute(&b, path);
     if (b.db && !sqlite3_get_autocommit(b.db))
         exec_fixed(b.db, "ROLLBACK");

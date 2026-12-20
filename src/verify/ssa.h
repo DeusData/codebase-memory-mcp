@@ -28,6 +28,7 @@ typedef struct {
 bool hv_read_ssa(const char *language, const char *source, size_t length, const char *symbol,
                  hv_program *p, hv_ssa *ir, char *reason, size_t size);
 bool hv_validate_ssa(hv_ssa *ir, hv_program *p, char *reason, size_t size);
+bool hv_conflicting_bounds(const hv_contract *c);
 bool hv_defined_guards(const hv_ssa *ir, const hv_program *p, const hv_contract *c);
 bool hv_describe_ssa(const hv_ssa *ir, yyjson_mut_doc *d, yyjson_mut_val *o);
 #endif

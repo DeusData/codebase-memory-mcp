@@ -4,6 +4,7 @@
  * substitution is total and effect free. Arithmetic stays on returns where
  * the ordinary kernel checks definedness, including unused proof branches. */
 #include "ssa.h"
+#include "kernel_internal.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -51,7 +52,8 @@ static bool edge(hv_ssa *ir, int from, int to) {
 
 static bool validate_step(hv_ssa *ir, int i) {
     const hv_step *s = &ir->steps[i];
-    if (s->line <= 0 || (i && !ir->predecessors[i]))
+    if (s->line <= 0 || (i && !ir->predecessors[i]) ||
+        (s->difference && (s->kind != HV_BRANCH || s->guard.op != HV_GT)))
         return false;
     switch (s->kind) {
     case HV_RETURN:
@@ -265,20 +267,26 @@ static void constrain(differences d, hv_term a, hv_term b, bool strict) {
         d[i][j] = bound;
 }
 
-static bool close_bounds(differences d, const hv_contract *c) {
+static void add_bounds(differences d, const hv_pred *facts, int count) {
+    for (int i = 0; i < count; ++i) {
+        hv_pred a = facts[i];
+        if (a.op == HV_EQ || a.op == HV_LT || a.op == HV_LE)
+            constrain(d, a.left, a.right, a.op == HV_LT);
+        if (a.op == HV_EQ || a.op == HV_GT || a.op == HV_GE)
+            constrain(d, a.right, a.left, a.op == HV_GT);
+    }
+}
+
+static bool close_bounds(differences d, const hv_contract *c, const hv_pred *path, int depth) {
     for (int i = 0; i <= ZERO; i++)
         for (int j = 0; j <= ZERO; j++)
             d[i][j] = i == j      ? 0
                       : i == ZERO ? -(int64_t)INT32_MIN
                       : j == ZERO ? INT32_MAX
                                   : UINT32_MAX;
-    for (int i = 0; i < c->count; i++) {
-        hv_pred a = c->requires_list[i];
-        if (a.op == HV_EQ || a.op == HV_LT || a.op == HV_LE)
-            constrain(d, a.left, a.right, a.op == HV_LT);
-        if (a.op == HV_EQ || a.op == HV_GT || a.op == HV_GE)
-            constrain(d, a.right, a.left, a.op == HV_GT);
-    }
+    add_bounds(d, c->requires_list, c->count);
+    if (depth)
+        add_bounds(d, path, depth);
     for (int k = 0; k <= ZERO; k++) {
         if (d[k][k] < 0)
             return false;
@@ -296,24 +304,59 @@ static bool close_bounds(differences d, const hv_contract *c) {
     return true;
 }
 
-/* Requires a validated SSA program and scalar contract. Disallow use of
- * the entry bounds for a local, a later write or a merged version. */
-bool hv_defined_guards(const hv_ssa *ir, const hv_program *p, const hv_contract *c) {
-    differences d;
-    bool closed = false;
-    for (int i = 0; i < ir->count; i++) {
-        const hv_step *s = &ir->steps[i];
-        if (!s->difference)
-            continue;
+/* Walk the specialized tree and the original CFG together. The former
+ * resolves each predicate to entry values. The latter records which
+ * comparisons actually evaluate a subtraction. Do not import any fact
+ * from a skipped operand or from the comparison being justified. */
+typedef struct {
+    const hv_ssa *ir;
+    const hv_program *p;
+    const hv_contract *c;
+    hv_pred path[HV_NESTING];
+} guard_path;
+
+static bool check_paths(guard_path *g, int index, int block, int depth) {
+    const hv_step *s = &g->ir->steps[index];
+    while (s->kind == HV_COPY) {
+        index = s->yes;
+        s = &g->ir->steps[index];
+    }
+    const hv_block *b = &g->p->blocks[block];
+    if (s->kind == HV_RETURN)
+        return b->is_return;
+    if (b->is_return || depth >= HV_NESTING)
+        return false;
+    if (s->difference) {
         int x = s->guard.left.var, y = s->guard.right.var;
-        if (s->kind != HV_BRANCH || s->guard.op != HV_GT || x < 0 || y < 0 || x >= p->params ||
-            y >= p->params || ir->incoming[i][x] != x + 1 || ir->incoming[i][y] != y + 1)
+        if (s->guard.op != HV_GT || x < 0 || y < 0 || x >= g->p->params || y >= g->p->params ||
+            g->ir->incoming[index][x] != x + 1 || g->ir->incoming[index][y] != y + 1)
             return false;
-        if (!closed && !close_bounds(d, c))
-            return false;
-        closed = true;
+        differences d;
+        /* A negative cycle discharges just this unreachable path. Every
+         * accepted proof must separately witness a feasible initial input. */
+        if (!close_bounds(d, g->c, g->path, depth))
+            return true;
         if (d[x][y] > INT32_MAX || d[y][x] > -(int64_t)INT32_MIN)
             return false;
     }
+    g->path[depth] = b->test;
+    if (!check_paths(g, s->yes, b->yes, depth + 1))
+        return false;
+    g->path[depth] = hv_negate(b->test);
+    return check_paths(g, s->no, b->no, depth + 1);
+}
+
+/* Requires a validated SSA program and scalar contract. */
+bool hv_defined_guards(const hv_ssa *ir, const hv_program *p, const hv_contract *c) {
+    for (int i = 0; i < ir->count; i++) {
+        if (ir->steps[i].difference) {
+            guard_path g = {.ir = ir, .p = p, .c = c};
+            return !hv_conflicting_bounds(c) && check_paths(&g, 0, p->entry, 0);
+        }
+    }
     return true;
+}
+bool hv_conflicting_bounds(const hv_contract *c) {
+    differences d;
+    return !close_bounds(d, c, NULL, 0);
 }

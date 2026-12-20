@@ -2,6 +2,7 @@
 #include "test_helpers.h"
 #include "foundation/mem_core.h"
 #include "verify/ledger.h"
+#include "verify/api.h"
 #include <sqlite3.h>
 #include <yyjson/yyjson.h>
 
@@ -51,6 +52,188 @@ TEST(verify_ledger_replay_and_invalidate) {
                       "\"symbol\":\"sample\",\"source\":\"int sample(int d) { return d; }\","
                       "\"ensures\":\"result == result\"}}]}",
                       2, "policy_drift"));
+    ASSERT_EQ(th_rmtree(dir), 0);
+    PASS();
+}
+
+static bool selected(const char *base, const char *manifest, const char *id, int expected,
+                     const char *marker) {
+    yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, o);
+    yyjson_mut_obj_add_str(d, o, "action", base ? "compare" : "check");
+    if (base)
+        yyjson_mut_obj_add_str(d, o, "base_manifest", base);
+    yyjson_mut_obj_add_str(d, o, "manifest", manifest);
+    if (id)
+        yyjson_mut_obj_add_str(d, o, "claim_id", id);
+    char *args = yyjson_mut_write(d, 0, NULL);
+    char *result = cbm_verify(NULL, NULL, args);
+    char wrapped[32768];
+    int n =
+        snprintf(wrapped, sizeof(wrapped), "{\"structuredContent\":%s}", result ? result : "null");
+    bool ok = n > 0 && (size_t)n < sizeof(wrapped) && result && strstr(result, marker) &&
+              cbm_verify_exit_status(wrapped) == expected;
+    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    free(args);
+    yyjson_mut_doc_free(d);
+    return ok;
+}
+
+static bool live_pair(const char *base, const char *manifest, int expected, const char *marker) {
+    return selected(base, manifest, NULL, expected, marker);
+}
+
+TEST(verify_ledger_selected_evidence) {
+    const char *edited = "{\"run\":\"new\",\"claims\":[" CHAIN A_CLAIM("return 0;") "]}";
+    ASSERT(selected(NULL, BASE, "a", 0, "\"certificate\":\"HV1."));
+    ASSERT(selected(BASE, edited, "a", 1, "\"witness\":"));
+    ASSERT(selected(BASE, edited, "b", 1, "\"detail\":{\"id\":\"b\",\"result\":{"));
+    ASSERT(selected(BASE, edited, "missing", 3, "input_error"));
+    ASSERT(selected(NULL, BASE, "", 3, "input_error"));
+    PASS();
+}
+
+static bool live_request(const char *manifest, int expected, const char *marker) {
+    return live_pair(NULL, manifest, expected, marker);
+}
+
+TEST(verify_ledger_live_compare) {
+    const char *same = "{\"run\":\"new\",\"claims\":[" CHAIN A_CLAIM("return d;") "]}";
+    const char *changed =
+        "{\"run\":\"new\",\"overlay\":true,\"claims\":[" CHAIN A_CLAIM("return 0;") "]}";
+    const char *subset = "{\"run\":\"new\",\"claims\":[" A_CLAIM("return d;") "]}";
+    ASSERT(live_pair(BASE, same, 0, "\"replayed\":3"));
+    ASSERT(live_pair(BASE, changed, 1, "\"change\":\"regressed\""));
+    ASSERT(live_pair(BASE, changed, 1, "\"blocked\":2"));
+    ASSERT(live_pair(BASE, changed, 1, "INVALIDATED_BY"));
+    ASSERT(live_pair(BASE, subset, 2, "\"removed\":[\"b\",\"c\"]"));
+    ASSERT(live_pair("{}", same, 3, "input_error"));
+    ASSERT(live_pair(BASE, BASE, 3, "input_error"));
+    ASSERT(live_pair(BASE,
+                     "{\"run\":\"new\",\"base\":\"other\",\"claims\":[" A_CLAIM("return d;") "]}",
+                     3, "input_error"));
+    PASS();
+}
+
+TEST(verify_ledger_ephemeral) {
+    const char *view =
+        "{\"run\":\"view\",\"overlay\":true,\"claims\":[" CHAIN A_CLAIM("return d;") "]}";
+    ASSERT(live_request(view, 0, "\"ephemeral\":true"));
+    ASSERT(live_request(view, 0, "DEPENDS_ON"));
+    ASSERT(
+        live_request("{\"run\":\"view\",\"claims\":[" A_CLAIM("return 0;") "]}", 1, "DISPROVEN"));
+    ASSERT(
+        live_request("{\"run\":\"view\",\"claims\":[" A_CLAIM("return d + d;") "]}", 2, "UNKNOWN"));
+    PASS();
+}
+
+TEST(verify_ledger_ephemeral_limits) {
+    ASSERT(live_request("{\"export\":\"view\"}", 3, "input_error"));
+    ASSERT(live_request("{\"run\":\"view\",\"base\":\"old\",\"claims\":[" A_CLAIM("return d;") "]}",
+                        3, "input_error"));
+    ASSERT(live_request("{\"run\":\"view\",\"claims\":[{\"id\":\"x\",\"request\":{\"action\":"
+                        "\"check\",\"manifest\":\"{}\"}}]}",
+                        3, "input_error"));
+    ASSERT(live_request("{\"run\":\"view\",\"claims\":[{\"id\":\"x\",\"request\":{\"action\":"
+                        "\"check\",\"manifest\":\"{}\"}}]}",
+                        3, "invalid_manifest_or_dependency"));
+    PASS();
+}
+
+TEST(verify_ledger_live_overlay) {
+    char *dir = th_mktempdir("cbm_hv");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "ledger.db");
+    const char *manifest =
+        "{\"run\":\"live\",\"base\":\"first\",\"overlay\":true,\"claims\":[" CHAIN A_CLAIM(
+            "return 0;") "]}";
+    int code;
+    char *raw = hv_ledger_run(path, BASE, NULL, NULL, &code);
+    bool plain = raw && !strstr(raw, "\"overlay\"") && code == 0;
+    cbm_free(CBM_MEM_CLASS_OTHER, raw);
+    ASSERT(plain);
+    raw = hv_ledger_run(path, manifest, NULL, NULL, &code);
+    yyjson_doc *doc = raw ? yyjson_read(raw, strlen(raw), 0) : NULL;
+    yyjson_val *graph = yyjson_obj_get(yyjson_doc_get_root(doc), "overlay");
+    bool ok = code == 1 && yyjson_is_arr(yyjson_obj_get(graph, "nodes")) &&
+              yyjson_is_arr(yyjson_obj_get(graph, "edges")) && strstr(raw, "REFUTED_BY") &&
+              strstr(raw, "DEPENDS_ON") && strstr(raw, "Counterexample") &&
+              !strstr(raw, "int sample");
+    size_t i, n;
+    yyjson_val *node;
+    int goals = 0;
+    yyjson_arr_foreach(yyjson_obj_get(graph, "nodes"), i, n, node) {
+        if (yyjson_equals_str(yyjson_obj_get(node, "kind"), "Obligation")) {
+            goals++;
+            ok = ok && yyjson_is_false(yyjson_obj_get(node, "eligible"));
+        }
+    }
+    ok = ok && goals == 3 && !yyjson_obj_get(graph, "generation");
+    yyjson_doc_free(doc);
+    cbm_free(CBM_MEM_CLASS_OTHER, raw);
+    ASSERT(ok);
+    ASSERT(run_ledger(path, "{\"export\":\"live\",\"overlay\":true}", 3, "error"));
+    ASSERT(run_ledger(
+        path, "{\"run\":\"bad\",\"overlay\":\"true\",\"claims\":[" A_CLAIM("return d;") "]}", 3,
+        "error"));
+    ASSERT(run_ledger(path,
+                      "{\"run\":\"bad\",\"overlay\":false,\"overlay\":true,\"claims\":[" A_CLAIM(
+                          "return d;") "]}",
+                      3, "error"));
+    ASSERT_EQ(th_rmtree(dir), 0);
+    PASS();
+}
+
+TEST(verify_ledger_overlay_unknown) {
+    char *dir = th_mktempdir("cbm_hv");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "ledger.db");
+    int code;
+    char *raw = hv_ledger_run(
+        path, "{\"run\":\"gap\",\"overlay\":true,\"claims\":[" A_CLAIM("return d + d;") "]}", NULL,
+        NULL, &code);
+    bool ok = code == 2 && raw && strstr(raw, "Obligation") && !strstr(raw, "PROVEN_BY") &&
+              !strstr(raw, "REFUTED_BY");
+    cbm_free(CBM_MEM_CLASS_OTHER, raw);
+    ASSERT(ok);
+    ASSERT_EQ(th_rmtree(dir), 0);
+    PASS();
+}
+
+TEST(verify_ledger_export_pages) {
+    char *dir = th_mktempdir("cbm_hv");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "ledger.db");
+    const char *first = "{\"export\":\"first\"}";
+    ASSERT(run_ledger(path, first, 3, "error"));
+    ASSERT(run_ledger(path, BASE, 0, "\"proven\":3"));
+    int code;
+    char *raw = hv_ledger_run(path, first, NULL, NULL, &code);
+    yyjson_doc *doc = raw ? yyjson_read(raw, strlen(raw), 0) : NULL;
+    yyjson_val *page = yyjson_doc_get_root(doc);
+    const char *cursor = yyjson_get_str(yyjson_obj_get(page, "next_cursor"));
+    char next[256] = {0};
+    if (cursor)
+        snprintf(next, sizeof(next), "{\"export\":\"first\",\"cursor\":\"%s\"}", cursor);
+    bool ok = code == 0 && cursor && yyjson_equals_str(yyjson_obj_get(page, "id"), "a") &&
+              yyjson_get_uint(yyjson_obj_get(page, "total")) == 3 &&
+              yyjson_get_uint(yyjson_obj_get(page, "remaining")) == 2 &&
+              yyjson_is_str(yyjson_obj_get(page, "certificate")) &&
+              yyjson_is_false(yyjson_obj_get(page, "verified"));
+    yyjson_doc_free(doc);
+    cbm_free(CBM_MEM_CLASS_OTHER, raw);
+    ASSERT(ok);
+    ASSERT(run_ledger(path, next, 0, "\"id\":\"b\""));
+    ASSERT(run_ledger(path, "{\"export\":\"first\",\"cursor\":\"1\"}", 3, "error"));
+    ASSERT(run_ledger(path, "{\"export\":\"first\",\"run\":\"other\"}", 3, "error"));
+    sqlite3 *db = NULL;
+    ASSERT_EQ(sqlite3_open(path, &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "UPDATE hv_claims SET certificate='changed' WHERE id='c'", NULL,
+                           NULL, NULL),
+              SQLITE_OK);
+    sqlite3_close(db);
+    ASSERT(run_ledger(path, next, 3, "stale_cursor"));
     ASSERT_EQ(th_rmtree(dir), 0);
     PASS();
 }
@@ -168,6 +351,15 @@ static bool graph_run(cbm_store_t *s, const char *path, const char *run, const c
     int status;
     char *result = hv_ledger_run(path, input, s, "p", &status);
     bool ok = status == expected && result && strstr(result, marker);
+    if (ok && strstr(run, "\"overlay\"")) {
+        yyjson_doc *doc = yyjson_read(result, strlen(result), 0);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        yyjson_val *graph = yyjson_obj_get(root, "overlay");
+        const char *gen = yyjson_get_str(yyjson_obj_get(root, "generation"));
+        ok = gen && yyjson_equals_str(yyjson_obj_get(graph, "generation"), gen) &&
+             yyjson_equals_str(yyjson_obj_get(graph, "project"), "p");
+        yyjson_doc_free(doc);
+    }
     if (!ok)
         printf("ledger exit %d: %s\n", status, result ? result : "(null)");
     cbm_free(CBM_MEM_CLASS_OTHER, result);
@@ -194,6 +386,8 @@ TEST(verify_ledger_graph_policy) {
     ASSERT(graph_run(s, path, "\"run\":\"base\"", "A", 0, "\"proven\":1"));
     ASSERT(graph_run(s, path, "\"run\":\"same\",\"base\":\"base\"", "A", 0, "\"replayed\":1"));
     ASSERT(graph_run(s, path, "\"run\":\"edit\",\"base\":\"same\"", "B", 2, "policy_drift"));
+    ASSERT(graph_run(s, path, "\"run\":\"projection\",\"base\":\"base\",\"overlay\":true", "A", 0,
+                     "\"replayed\":1"));
     cbm_store_close(s);
     ASSERT_EQ(th_rmtree(dir), 0);
     PASS();
@@ -291,6 +485,44 @@ TEST(verify_ledger_scorecard_cold_warm_and_mutations) {
     PASS();
 }
 
+/* A diamond and one independent claim. Reordering both the rows and
+ * the two incoming edges must preserve the baseline's policy identity. */
+TEST(verify_ledger_shared_provider) {
+    char *dir = th_mktempdir("cbm_hv");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "ledger.db");
+    const char *left = "{\"id\":\"b\",\"depends_on\":[\"a\"],\"request\":" GOOD_CHECK "}";
+    const char *right = "{\"id\":\"c\",\"depends_on\":[\"a\"],\"request\":" GOOD_CHECK "}";
+    const char *other = "{\"id\":\"e\",\"request\":" GOOD_CHECK "}";
+    char input[2048];
+    snprintf(input, sizeof(input),
+             "{\"run\":\"base\",\"claims\":[" A_CLAIM(
+                 "return d;") ",%s,%s,"
+                              "{\"id\":\"d\",\"depends_on\":[\"b\",\"c\"],\"request\":" GOOD_CHECK
+                              "},%s]}",
+             left, right, other);
+    score_expect clean = {.requested = 5, .proven = 5, .eligible = 5};
+    ASSERT(scored(path, input, 0, clean));
+    const char *ordered =
+        "{\"run\":\"%s\",\"base\":\"base\",\"claims\":[%s,"
+        "{\"id\":\"d\",\"depends_on\":[\"c\",\"b\"],\"request\":" GOOD_CHECK "},%s,%s,%s]}";
+    snprintf(input, sizeof(input), ordered, "warm", other, right, left, A_CLAIM("return d;"));
+    clean.attempts = clean.successes = 5;
+    ASSERT(scored(path, input, 0, clean));
+    snprintf(input, sizeof(input), ordered, "edit", other, right, left, A_CLAIM("return 0;"));
+    score_expect changed = {.requested = 5,
+                            .proven = 4,
+                            .refuted = 1,
+                            .eligible = 1,
+                            .blocked = 3,
+                            .attempts = 2,
+                            .successes = 1,
+                            .invalidations = 3};
+    ASSERT(scored(path, input, 1, changed));
+    ASSERT_EQ(th_rmtree(dir), 0);
+    PASS();
+}
+
 TEST(verify_ledger_scorecard_drift_and_missing_cache) {
     char *dir = th_mktempdir("cbm_hv");
     ASSERT_NOT_NULL(dir);
@@ -341,7 +573,15 @@ SUITE(verify_ledger) {
     RUN_TEST(verify_ledger_scorecard_drift_and_missing_cache);
     RUN_TEST(verify_ledger_graph_policy);
     RUN_TEST(verify_ledger_loop_policy);
+    RUN_TEST(verify_ledger_shared_provider);
     RUN_TEST(verify_ledger_replay_and_invalidate);
+    RUN_TEST(verify_ledger_selected_evidence);
+    RUN_TEST(verify_ledger_live_compare);
+    RUN_TEST(verify_ledger_ephemeral);
+    RUN_TEST(verify_ledger_ephemeral_limits);
+    RUN_TEST(verify_ledger_live_overlay);
+    RUN_TEST(verify_ledger_overlay_unknown);
+    RUN_TEST(verify_ledger_export_pages);
     RUN_TEST(verify_ledger_atomic_and_bounded);
     RUN_TEST(verify_ledger_foreign_db);
     RUN_TEST(verify_ledger_trust_and_bad_cache);

@@ -16,10 +16,11 @@
 #include <string.h>
 
 enum { SOURCE_LIMIT = 65536 };
-typedef enum { C_LANG, PY_LANG, RS_LANG, TS_LANG } profile;
+typedef enum { C_LANG, PY_LANG, RS_LANG, TS_LANG, GO_LANG } profile;
 
 typedef struct {
     profile lang;
+    bool nullness;
     hv_program *program;
     hv_ssa *ir;
     const char *end;
@@ -57,16 +58,21 @@ static size_t token_width(const reader *r) {
             n++;
         }
     } else if (digit(*s)) {
-        while (s + n < r->end && digit(s[n])) {
+        /* Python 0or starts an octal literal. Keep adjacent suffixes
+         * with the number so decimal() can reject the entire token. */
+        while (s + n < r->end && (digit(s[n]) || (r->lang == PY_LANG && letter(s[n])))) {
             n++;
         }
     } else if (s + 1 < r->end) {
-        if (s[1] == '=' && strchr("<>=!+-", *s)) {
+        if ((*s == '&' || *s == '|') && s[1] == *s) {
+            n = 2;
+        } else if (s[1] == '=' && strchr("<>=!+-", *s)) {
             n = 2;
             if (r->lang == TS_LANG && (*s == '=' || *s == '!') && s + 2 < r->end && s[2] == '=') {
                 n++;
             }
-        } else if ((*s == '-' && s[1] == '>') || (r->lang == RS_LANG && *s == '<' && s[1] == '-')) {
+        } else if ((*s == '-' && s[1] == '>') ||
+                   ((r->lang == RS_LANG || r->lang == GO_LANG) && *s == '<' && s[1] == '-')) {
             n = 2;
         }
     }
@@ -133,6 +139,10 @@ static bool identifier(const reader *r) {
         (r->lang == C_LANG && r->token[0] == '_')) {
         return false;
     }
+    if (r->lang == GO_LANG &&
+        (at(r, "chan") || at(r, "defer") || at(r, "fallthrough") || at(r, "func") || at(r, "go") ||
+         at(r, "map") || at(r, "range") || at(r, "select") || at(r, "int32") || at(r, "init")))
+        return false;
     if (r->lang == RS_LANG && (at(r, "Some") || at(r, "Ok") || at(r, "Err")))
         return false;
     for (size_t i = 0; i < sizeof(reserved) / sizeof(*reserved); i++) {
@@ -145,7 +155,8 @@ static bool identifier(const reader *r) {
 
 static bool parameter(reader *r) {
     hv_program *p = r->program;
-    if (p->params >= HV_PARAMS || (r->lang == C_LANG && !take(r, "int")) || !identifier(r)) {
+    if (p->params >= HV_PARAMS || (r->lang == C_LANG && !take(r, "int")) ||
+        (r->nullness && !p->params && !take(r, "*")) || !identifier(r)) {
         return fail(r, "expected a supported scalar parameter");
     }
     for (int i = 0; i < p->params; i++) {
@@ -156,6 +167,8 @@ static bool parameter(reader *r) {
     memcpy(p->names[p->params++], r->token, r->width);
     advance(r);
     switch (r->lang) {
+    case GO_LANG:
+        return take(r, "int32");
     case C_LANG:
         return true;
     case PY_LANG:
@@ -170,6 +183,8 @@ static bool parameter(reader *r) {
 
 static bool declaration(reader *r) {
     switch (r->lang) {
+    case GO_LANG:
+        return take(r, "func");
     case C_LANG:
         take(r, "static");
         return take(r, "int");
@@ -205,6 +220,8 @@ static bool signature(reader *r, const char *symbol, int *mutable_param) {
         return fail(r, "expected end of parameter list");
     }
     switch (r->lang) {
+    case GO_LANG:
+        return take(r, "int32");
     case C_LANG:
         return true;
     case PY_LANG:
@@ -223,6 +240,8 @@ static bool decimal(reader *r, bool negative, int32_t *out) {
     }
     int64_t value = 0;
     for (size_t i = 0; i < r->width; i++) {
+        if (!digit(r->token[i]))
+            return fail(r, "expected a decimal integer without a suffix");
         value = value * 10 + (r->token[i] - '0');
     }
     if (negative) {
@@ -252,8 +271,10 @@ static bool term(reader *r, hv_term *out) {
  * decimal token, so a decrement or a second sign cannot become subtraction.
  * Check the magnitude before negating it. The kernel checks the sum. */
 static bool return_term(reader *r, hv_term *out) {
-    if (!term(r, out))
+    if (!term(r, out) || (r->nullness && out->var == 0))
         return false;
+    if (r->lang == GO_LANG)
+        return true;
     bool subtract = at(r, "-");
     if (out->var == HV_CONST || (!subtract && !at(r, "+")))
         return true;
@@ -272,10 +293,18 @@ static bool comparison(reader *r, hv_pred *pred, bool statement) {
     } ops[] = {{"==", HV_EQ}, {"!=", HV_NE}, {"<", HV_LT},   {"<=", HV_LE},
                {">", HV_GT},  {">=", HV_GE}, {"===", HV_EQ}, {"!==", HV_NE}};
     bool paren = take(r, "(");
-    if ((statement && !paren && (r->lang == C_LANG || r->lang == TS_LANG)) ||
-        !term(r, &pred->left)) {
+    if (statement && !paren && (r->lang == C_LANG || r->lang == TS_LANG))
         return false;
+    bool negate = r->nullness && take(r, "!");
+    if (!term(r, &pred->left))
+        return false;
+    if (r->nullness && pred->left.var == 0 && at(r, paren ? ")" : "?")) {
+        pred->right = (hv_term){HV_CONST, 0};
+        pred->op = negate ? HV_EQ : HV_NE;
+        return !paren || take(r, ")");
     }
+    if (negate)
+        return false;
     for (size_t i = 0; i < sizeof(ops) / sizeof(*ops); i++) {
         if (take(r, ops[i].text)) {
             pred->op = ops[i].op;
@@ -334,6 +363,8 @@ static bool return_value(reader *r, hv_block *b, bool *tail, int depth) {
     if (r->lang == PY_LANG) {
         return r->last_line == b->line && (!r->width || r->line > b->line);
     }
+    if (r->lang == GO_LANG)
+        return take(r, ";") || at(r, "}");
     if (*tail) {
         return at(r, "}");
     }
@@ -358,7 +389,7 @@ static bool suite(reader *r, int line, int column, int depth, bool *tail) {
         }
     } else if (take(r, "{")) {
         return sequence(r, depth, false, tail) && take(r, "}");
-    } else if (r->lang == RS_LANG || depth == 0) {
+    } else if (r->lang == RS_LANG || r->lang == GO_LANG || depth == 0) {
         return fail(r, "expected braced body");
     }
     /* A single unbraced statement must return. This avoids ambiguity about
@@ -377,6 +408,8 @@ static bool alternative(reader *r, int column, int depth, bool needs_else, bool 
     }
     int line = r->line;
     if (!take(r, "else")) {
+        if (r->lang == GO_LANG && r->last_line == r->line && !take(r, ";"))
+            return fail(r, "expected a separator after Go block");
         if (*tail || needs_else) {
             return fail(r, "Rust value-producing if requires an else");
         }
@@ -429,6 +462,69 @@ static bool select_profile(reader *r, const char *language) {
     return true;
 }
 
+/* Check the wiring before exposing the local to the continuation. There
+ * must be exactly one direct call with every entry value used exactly once.
+ * The composition checker separately binds the provider's signature and
+ * proves the preconditions of the continuation. */
+static bool bind_result(reader *r, const char *callee, const char *bind, int *actuals) {
+    hv_program *p = r->program;
+    if (p->params >= HV_PARAMS || !strcmp(callee, bind))
+        return false;
+    for (int i = 0; i < p->params; i++) {
+        if (!strcmp(p->names[i], bind) || !strcmp(p->names[i], callee))
+            return false;
+    }
+    if ((r->lang == C_LANG && !take(r, "int")) || (r->lang == RS_LANG && !take(r, "let")) ||
+        (r->lang == TS_LANG && !take(r, "const")) || !identifier(r) || !take(r, bind) ||
+        !take(r, "=") || !take(r, callee) || !take(r, "("))
+        return false;
+    bool used[HV_PARAMS] = {false};
+    for (int i = 0; i < p->params; i++) {
+        if (i && !take(r, ","))
+            return false;
+        int j = 0;
+        while (j < p->params && !at(r, p->names[j]))
+            ++j;
+        if (j == p->params || used[j] || (!actuals && i != j))
+            return false;
+        used[j] = true;
+        if (actuals)
+            actuals[i] = j;
+        advance(r);
+    }
+    if (!take(r, ")"))
+        return false;
+    memcpy(p->names[p->params++], bind, strlen(bind) + 1);
+    return true;
+}
+
+bool hv_lower_call(const char *language, const char *source, const char *symbol, const char *callee,
+                   const char *bind, hv_program *p, int *actuals) {
+    if (!language || !source || !symbol || !callee || !bind || !p ||
+        strlen(source) > SOURCE_LIMIT || strlen(bind) >= HV_NAME || !strcmp(symbol, callee))
+        return false;
+    *p = (hv_program){0};
+    reader r = {.token = source, .end = source + strlen(source), .line = 1, .program = p};
+    if (!select_profile(&r, language))
+        return false;
+    advance(&r);
+    int line = r.line;
+    bool py = r.lang == PY_LANG;
+    if (!signature(&r, symbol, NULL) || !take(&r, py ? ":" : "{"))
+        return false;
+    int indent = r.column, first = r.line;
+    if (py && (r.last_line != line || first <= line || indent == 0))
+        return false;
+    if (!bind_result(&r, callee, bind, actuals))
+        return false;
+    if (py ? r.last_line != first || r.line <= first || r.column != indent : !take(&r, ";"))
+        return false;
+    if (py && at(&r, "elif"))
+        return false;
+    bool tail = false;
+    return sequence(&r, 0, false, &tail) && (py || take(&r, "}")) && !r.width;
+}
+
 static bool read_function(reader *r, const char *symbol) {
     advance(r);
     int line = r->line;
@@ -441,6 +537,36 @@ static bool read_function(reader *r, const char *symbol) {
     }
     if (r->width)
         return fail(r, "unexpected trailing input");
+    return true;
+}
+
+/* Only slot zero is a pointer. Its representation is observable solely
+ * through equality to zero. Every nonzero code denotes the same non-null
+ * class. Neither addresses nor pointed-to values enter scalar reasoning. */
+bool hv_nullness_predicate(hv_pred pred) {
+    if (pred.left.var != 0 && pred.right.var != 0)
+        return true;
+    hv_term other = pred.left.var == 0 ? pred.right : pred.left;
+    return (pred.op == HV_EQ || pred.op == HV_NE) && other.var == HV_CONST && !other.value;
+}
+
+bool hv_lower_nullness(const char *source, const char *symbol, hv_program *p) {
+    if (!source || !symbol || !p || strlen(source) > SOURCE_LIMIT)
+        return false;
+    *p = (hv_program){0};
+    reader r = {.lang = C_LANG,
+                .nullness = true,
+                .program = p,
+                .token = source,
+                .end = source + strlen(source),
+                .line = 1};
+    if (!read_function(&r, symbol) || !p->params)
+        return false;
+    for (int i = 0; i < p->count; ++i) {
+        const hv_block *b = &p->blocks[i];
+        if (b->is_return ? b->result.var == 0 : !hv_nullness_predicate(b->test))
+            return false;
+    }
     return true;
 }
 
@@ -463,7 +589,7 @@ static bool loop_header(reader *r, const char *symbol, hv_loop *loop, int *inden
     *indent = r->column;
     hv_pred *g = &loop->guard;
     if (!take(r, "while") || !comparison(r, g, true) || g->left.var == HV_CONST ||
-        g->left.var == g->right.var || g->op == HV_EQ || g->op == HV_NE)
+        g->left.var == g->right.var || g->op == HV_EQ)
         return fail(r, "expected while comparing the counter to a distinct bound");
     if (r->lang == RS_LANG && mutable_param != g->left.var)
         return fail(r, "expected mut on the Rust counter");
@@ -526,9 +652,35 @@ static bool read_loop(reader *r, const char *symbol, hv_loop *loop) {
     const char *counter = r->program->names[loop->guard.left.var];
     if (!loop_body(r, counter, loop, indent))
         return fail(r, "expected one positive decimal increment or decrement of the counter");
+    if (loop->guard.op == HV_NE && loop->delta != 1 && loop->delta != -1)
+        return fail(r, "a disequality guard requires a unit counter step");
     if (!loop_return(r, counter, loop))
         return fail(r, "expected final return of the counter");
     return true;
+}
+
+/* Only isolated Go scalar functions use this profile. A newline may
+ * separate statements after a block or close a return before a brace.
+ * Decline other split lines rather than silently deleting a semicolon. */
+static bool go_scalar(reader *r, const char *symbol) {
+    r->lang = GO_LANG;
+    reader look = *r;
+    advance(&look);
+    while (look.width) {
+        bool open = at(&look, "{") || at(&look, ";");
+        bool close = at(&look, "}");
+        int line = look.line;
+        int column = look.column + (int)look.width;
+        advance(&look);
+        if (!look.width || look.line == line || open)
+            continue;
+        if (close ? at(&look, "else") : !at(&look, "}")) {
+            r->line = line;
+            r->column = column;
+            return fail(r, "unsupported Go line break");
+        }
+    }
+    return read_function(r, symbol);
 }
 
 static bool lower_source(const char *language, const char *source, size_t length,
@@ -546,8 +698,11 @@ static bool lower_source(const char *language, const char *source, size_t length
     }
     *program = (hv_program){0};
     reader r = {.program = program, .token = source, .end = source + length, .line = 1};
-    if (select_profile(&r, language) &&
-        (loop ? read_loop(&r, symbol, loop) : read_function(&r, symbol))) {
+    if (!loop && !strcmp(language, "go")) {
+        if (go_scalar(&r, symbol))
+            return true;
+    } else if (select_profile(&r, language) &&
+               (loop ? read_loop(&r, symbol, loop) : read_function(&r, symbol))) {
         return true;
     }
     *program = (hv_program){0};
@@ -590,6 +745,8 @@ static bool local_write(reader *r, hv_step *s, int depth) {
     hv_ssa *ir = r->ir;
     bool writable = true, declare = false;
     switch (r->lang) {
+    case GO_LANG:
+        return false;
     case C_LANG:
         declare = take(r, "int");
         break;
@@ -646,23 +803,94 @@ static void redirect(hv_ssa *ir, int begin, int end) {
     }
 }
 
-/* (x - y) > 0 has the same truth value as x > y only after
- * definedness. Keep this obligation on the original input versions. */
-static bool local_guard(reader *r, hv_step *s) {
+/* Pending destinations stand for the two exits of a Boolean expression.
+ * Every atom has an instruction. On a conjunction only a true exit enters
+ * the next operand. On a disjunction only a false exit does. */
+enum { ON_TRUE = -1, ON_FALSE = -2 };
+
+static int destination(int id, int yes, int no) {
+    return id == ON_TRUE ? yes : id == ON_FALSE ? no : id;
+}
+
+static void connect_guard(hv_ssa *ir, int begin, int end, int yes, int no) {
+    for (int i = begin; i < end; i++) {
+        hv_step *s = &ir->steps[i];
+        s->yes = destination(s->yes, yes, no);
+        s->no = destination(s->no, yes, no);
+    }
+}
+
+static bool guard_expression(reader *r, int depth);
+
+static bool guard_atom(reader *r, int depth) {
+    hv_ssa *ir = r->ir;
+    int start = ir->count;
+    if (depth > HV_NESTING || start >= HV_BLOCKS)
+        return fail(r, "guard budget exceeded");
+    bool negated = take(r, r->lang == PY_LANG ? "not" : "!");
+    if (take(r, "(")) {
+        if (!guard_expression(r, depth + 1) || !take(r, ")"))
+            return fail(r, "expected grouped condition");
+        if (negated)
+            connect_guard(ir, start, ir->count, ON_FALSE, ON_TRUE);
+        return true;
+    }
+    if (negated)
+        return fail(r, "negation requires a grouped condition");
+    hv_step *s = &ir->steps[ir->count++];
+    *s = (hv_step){.line = r->line, .kind = HV_BRANCH, .yes = ON_TRUE, .no = ON_FALSE};
     reader look = *r;
-    if (comparison(&look, &s->guard, true)) {
+    if (comparison(&look, &s->guard, false)) {
         *r = look;
         return true;
     }
-    bool paren = take(r, "(");
-    if (!paren && (r->lang == C_LANG || r->lang == TS_LANG))
-        return false;
+    /* x - y > 0 is equivalent to x > y only after range checking on
+     * each path that evaluates this particular atom. */
     if (!term(r, &s->guard.left) || !take(r, "-") || !term(r, &s->guard.right) ||
-        s->guard.left.var < 0 || s->guard.right.var < 0 || !take(r, ">") || !take(r, "0") ||
-        (paren && !take(r, ")")))
+        s->guard.left.var < 0 || s->guard.right.var < 0 || !take(r, ">") || !take(r, "0"))
         return fail(r, "expected a comparison or a checked difference against zero");
     s->guard.op = HV_GT;
     s->difference = true;
+    return true;
+}
+
+static bool guard_expression(reader *r, int depth) {
+    hv_ssa *ir = r->ir;
+    int first = ir->count;
+    do {
+        int begin = ir->count;
+        if (begin != first)
+            connect_guard(ir, first, begin, ON_TRUE, begin);
+        if (!guard_atom(r, depth))
+            return false;
+        while (take(r, r->lang == PY_LANG ? "and" : "&&")) {
+            int next = ir->count;
+            connect_guard(ir, begin, next, next, ON_FALSE);
+            begin = next;
+            if (!guard_atom(r, depth))
+                return false;
+        }
+    } while (take(r, r->lang == PY_LANG ? "or" : "||"));
+    return true;
+}
+
+static bool local_if(reader *r, int depth, int line, int column) {
+    hv_ssa *ir = r->ir;
+    int first = ir->count;
+    bool outer = r->lang == C_LANG || r->lang == TS_LANG;
+    if ((outer && !take(r, "(")) || !guard_expression(r, 0) || (outer && !take(r, ")")))
+        return fail(r, "expected condition");
+    int yes = ir->count;
+    ir->steps[first].line = line;
+    if (!local_body(r, depth + 1, line, column))
+        return false;
+    int no = ir->count;
+    connect_guard(ir, first, yes, yes, no);
+    if ((r->lang != PY_LANG || r->column == column) && take(r, "else")) {
+        if (!local_body(r, depth + 1, r->last_line, column))
+            return false;
+        redirect(ir, yes, no);
+    }
     return true;
 }
 
@@ -671,21 +899,11 @@ static bool local_statement(reader *r, int depth) {
     if (ir->count >= HV_BLOCKS)
         return fail(r, "control flow budget exceeded");
     int line = r->line, column = r->column;
+    if (take(r, "if"))
+        return local_if(r, depth, line, column);
     hv_step *s = &ir->steps[ir->count++];
     s->line = line;
     s->yes = ir->count;
-    if (take(r, "if")) {
-        s->kind = HV_BRANCH;
-        if (!local_guard(r, s) || !local_body(r, depth + 1, line, column))
-            return false;
-        s->no = ir->count;
-        if ((r->lang != PY_LANG || r->column == column) && take(r, "else")) {
-            if (!local_body(r, depth + 1, r->last_line, column))
-                return false;
-            redirect(ir, s->yes, s->no);
-        }
-        return true;
-    }
     bool tail = r->lang == RS_LANG && !depth && !at(r, "let") && !at(r, "return");
     if (tail) {
         reader look = *r;

@@ -2,6 +2,10 @@
 #define CBM_VERIFY_LEDGER_H
 #include "store/store.h"
 
+/* Read-only check of a bounded manifest and optional baseline without a file. */
+char *hv_live_batch(cbm_store_t *store, const char *project, const char *manifest,
+                    const char *baseline, const char *claim_id, const char **error);
+
 /* Explicit CLI-only append. The caller must release the returned JSON with
  * cbm_free(CBM_MEM_CLASS_OTHER, result). No source bytes enter the ledger. */
 char *hv_ledger_run(const char *path, const char *manifest, cbm_store_t *store, const char *project,

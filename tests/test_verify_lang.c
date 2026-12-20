@@ -48,6 +48,57 @@ TEST(verify_lang_same_ir) {
     PASS();
 }
 
+TEST(verify_go_line_location) {
+    hv_program p;
+    char reason[128];
+    ASSERT(!lower_fixture((lang_case){"go", "func limit_depth(d int32) int32 {\nreturn\nd\n}"}, &p,
+                          reason));
+    ASSERT(strstr(reason, "line 2, column 7:"));
+    ASSERT(lower_fixture(
+        (lang_case){"go", "func limit_depth(d int32) int32 {if d < -1{return 0};return d}"}, &p,
+        reason));
+    ASSERT_EQ(p.blocks[0].test.right.value, -1);
+    PASS();
+}
+
+TEST(verify_lang_go_i32) {
+    const lang_case valid[] = {
+        {"go",
+         "func limit_depth(d int32, cap int32) int32 {\n if d > cap { return cap }\n return d\n}"},
+        {"go", "func limit_depth(d int32, cap int32) int32 {if d>cap{return cap};return d}"},
+        {"go", "func limit_depth(d int32, cap int32) int32 {if d>cap{return cap} else {return d}}"},
+    };
+    hv_program p;
+    char reason[128];
+    for (size_t i = 0; i < sizeof(valid) / sizeof(*valid); i++) {
+        ASSERT(lower_fixture(valid[i], &p, reason));
+        ASSERT_EQ(p.params, 2);
+        ASSERT_EQ(p.count, 3);
+        ASSERT_EQ(p.blocks[0].test.op, HV_GT);
+        ASSERT_EQ(p.blocks[1].result.var, 1);
+        ASSERT_EQ(p.blocks[2].result.var, 0);
+    }
+    const char *invalid[] = {
+        "func limit_depth(d int32) int32 {return d+1}",
+        "func limit_depth(d uint32) int32 {return d}",
+        "func limit_depth(d int32) int32 {return\nd}",
+        "func limit_depth(d int32) int32 {if d<0{return 0}\nelse{return d}}",
+        "func limit_depth(d int32) int32 {if d<0{return 0}return d}",
+        "func limit_depth(d int32) int32 {if d<-1{return 0};return d}",
+        "func limit_depth(d int32) int32 {if d>0 return 1;return 0}",
+        "func limit_depth(d int32) int32 {defer g();return d}",
+        "func limit_depth(d int32) int32 {go g();return d}",
+        "func limit_depth(d int32) int32 {panic(d)}",
+        "func limit_depth(d interface{}) int32 {return 1}",
+        "func limit_depth(d *int32) int32 {if d==nil{return 0};return *d}",
+        "func limit_depth(range int32) int32 {return range}",
+        "func limit_depth(d int32) int32\n{return d}",
+    };
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i)
+        ASSERT(!lower_fixture((lang_case){"go", invalid[i]}, &p, reason));
+    PASS();
+}
+
 TEST(verify_lang_nested_branches) {
     const lang_case cases[] = {
         {"c", "int limit_depth(int d) { if (d < 0) { return -2147483648; }"
@@ -252,6 +303,24 @@ TEST(verify_lang_loop_profiles) {
     PASS();
 }
 
+TEST(verify_lang_loop_disequality) {
+    const lang_case cases[] = {
+        {"c", "int count(int i){while (i!=0) {i-=1;} return i;}"},
+        {"python", "def count(i):\n while i != 0: i += 1\n return i"},
+        {"rust", "fn count(mut i:i32)->i32 {while i != 0 {i-=1;} i}"},
+        {"typescript", "function count(i:number){while(i!==0){i+=1;}return i;}"},
+    };
+    for (size_t j = 0; j < sizeof(cases) / sizeof(*cases); j++) {
+        hv_program p;
+        hv_loop loop;
+        const char *s = cases[j].source;
+        ASSERT(hv_lower_loop(cases[j].language, s, strlen(s), "count", &p, &loop, NULL, 0));
+        ASSERT_EQ(loop.guard.op, HV_NE);
+        ASSERT_EQ(loop.delta, j % 2 ? 1 : -1);
+    }
+    PASS();
+}
+
 TEST(verify_lang_loop_literals) {
     const lang_case cases[] = {
         {"c", "int count(int i){while(i>=-2147483648){i-=2147483647;}return i;}"},
@@ -298,7 +367,7 @@ TEST(verify_lang_loop_rejects_unmodeled_flow) {
         {"c", "int count(int i){return i;}"},
         {"c", "int count(int i){while (i<i) {i+=1;} return i;}"},
         {"c", "int count(int i){while (0<i) {i+=1;} return i;}"},
-        {"c", "int count(int i){while (i!=0) {i-=1;} return i;}"},
+        {"c", "int count(int i){while (i!=0) {i-=2;} return i;}"},
         {"c", "int count(int i){while (i<9) i+=1; return i;}"},
         {"c", "int count(int i){while (i<9) {i+=1} return i;}"},
         {"c", "int count(int i){while (i<9) {i+=1; break;} return i;}"},
@@ -361,6 +430,8 @@ TEST(verify_lang_loop_exact_updates) {
 }
 
 SUITE(verify_lang) {
+    RUN_TEST(verify_go_line_location);
+    RUN_TEST(verify_lang_go_i32);
     RUN_TEST(verify_lang_same_ir);
     RUN_TEST(verify_lang_nested_branches);
     RUN_TEST(verify_lang_strict_and_implicit_boundaries);
@@ -369,6 +440,7 @@ SUITE(verify_lang) {
     RUN_TEST(verify_lang_declines_unsound_models);
     RUN_TEST(verify_lang_bounded_input);
     RUN_TEST(verify_lang_loop_profiles);
+    RUN_TEST(verify_lang_loop_disequality);
     RUN_TEST(verify_lang_loop_literals);
     RUN_TEST(verify_lang_loop_limits);
     RUN_TEST(verify_lang_loop_rejects_unmodeled_flow);

@@ -1,10 +1,11 @@
-/* One claim per request. The checker sees a typed program and statement only.
+/* Each proof checks one claim. The checker sees a typed program and statement only.
  * Bind replay to the caller's exact input bytes as well as that logical claim. */
 #include "foundation/compat.h"
 #include "foundation/json_writer.h"
 #include "foundation/platform.h"
 #include "foundation/sha256.h"
 #include "verify/api.h"
+#include "verify/ledger.h"
 #include "verify/compose.h"
 #include "verify/bounds.h"
 #include "verify/protocol.h"
@@ -22,10 +23,20 @@
 #include <yyjson/yyjson.h>
 
 static const char capabilities[] =
-    "{\"version\":1,\"languages\":[\"c\",\"python\",\"rust\",\"typescript\"],"
+    "{\"version\":1,\"languages\":[\"c\",\"python\",\"rust\",\"typescript\",\"go\"],"
+    "\"go\":{\"type\":\"int32\",\"operations\":[\"if\",\"comparison\",\"return\"],"
+    "\"arithmetic\":false,\"locals\":false,\"loops\":false},"
+#ifndef CBM_VERIFY_REPLAY_ONLY
+    "\"manifest\":{\"max_claims\":64,\"claim_id\":true,\"compare\":true,\"overlay\":true,"
+    "\"persistent\":false},"
+#endif
+    "\"proof_hints\":[\"split N\",\"split N,M,...\"],\"max_hint_splits\":4,"
+    "\"scalar_proof\":{\"formats\":[\"HV1\",\"HV2\"],\"order_lemma_slots\":16},"
     "\"profile\":\"scalar.i32.v1\",\"subject\":\"one standalone pure function\","
     "\"operations\":[\"if\",\"return\",\"signed comparisons\",\"return parameter +/- decimal "
     "offset\"],"
+    "\"nullness\":{\"profile\":\"c.nullness.i32.v1\",\"first_parameter\":\"int "
+    "*\",\"dereference\":false},"
     "\"word\":{\"c\":[\"signed char\",\"unsigned char\",\"signed short\",\"unsigned short\"],"
     "\"rust\":[\"i8\",\"u8\",\"i16\",\"u16\"],"
     "\"operators\":[\"+\",\"-\",\"*\",\"/\",\"%\",\"&\",\"|\",\"^\",\"<<\",\">>\"],"
@@ -36,12 +47,14 @@ static const char capabilities[] =
     "\"branches\":\"structured with predecessor-specific joins\"},"
     "\"loop_profile\":\"loop.i32.v1\",\"loop\":\"one monotone while, 1..7 parameters, constant "
     "step\","
+    "\"loop_disequality\":{\"steps\":[-1,1],\"requires_direction_proof\":true},"
     "\"invariant\":\"up to 8 comparisons on current and input values, checked by induction\","
     "\"conditional_return\":[\"c\",\"typescript\"],"
     "\"requires\":\"parameter comparisons joined by &&\","
     "\"ensures\":\"one result comparison\","
     "\"protocol\":\"protocol.v1 explicit JSON finite-state model\","
     "\"composition\":\"composition.v1 explicit provider and consumer scalar model\","
+    "\"direct_call_arguments\":\"optional permutation of caller parameter names in call order\","
     "\"graph_rules\":[\"no_path\",\"via\",\"direct\",\"acyclic\"],"
     "\"scope\":{\"encoding\":\"JSON object "
     "string\",\"roles\":[\"from\",\"to\",\"via\",\"exclude\"],"
@@ -70,13 +83,17 @@ static bool eq(const char *a, const char *b) {
 
 static bool same_field_set(yyjson_val *obj, bool graph) {
     static const char *const common[] = {"project", "action", "certificate", "format"};
-    static const char *const scalar[] = {"language",  "symbol",   "source",       "file",
-                                         "requires",  "ensures",  "base_source",  "qualified_name",
-                                         "invariant", "contract", "base_contract"};
+    static const char *const scalar[] = {"language",  "symbol",   "source",        "file",
+                                         "requires",  "ensures",  "base_source",   "qualified_name",
+                                         "invariant", "contract", "base_contract", "hint"};
     static const char *const structural[] = {"rule", "edge_type", "from", "to", "via", "scope"};
     const char *const *keys = graph ? structural : scalar;
     size_t count = (graph ? sizeof(structural) : sizeof(scalar)) / sizeof(*keys);
-    if (field(obj, "protocol")) {
+    if (field(obj, "manifest")) {
+        static const char *const live[] = {"manifest", "base_manifest", "claim_id"};
+        keys = live;
+        count = 3;
+    } else if (field(obj, "protocol")) {
         static const char *const model[] = {"protocol"};
         keys = model;
         count = 1;
@@ -124,6 +141,8 @@ static char *unknown(const char *status, const char *reason) {
 static const char *assumption(const char *language) {
     if (eq(language, "c"))
         return "C11 with two's-complement 32-bit int, no external defines or preprocessing effects";
+    if (eq(language, "go"))
+        return "Go with built-in int32 parameters and result, explicit returns and no arithmetic";
     if (eq(language, "python"))
         return "Python with exact built-in integer inputs in signed i32 range";
     if (eq(language, "typescript"))
@@ -137,12 +156,13 @@ static const char *assumption(const char *language) {
 typedef struct {
     const char *language, *symbol, *pre, *post, *source, *file, *generation, *project;
     const char *qn, *file_digest, *store_generation;
-    const char *invariant;
+    const char *invariant, *hint;
     const hv_induction *induction;
     const hv_document *document;
     hv_formula *formula;
     const hv_word *word;
     hv_ssa *ir;
+    bool nullness;
     char word_profile[48];
     hv_loop_detail loop_detail;
     int start_line;
@@ -150,6 +170,8 @@ typedef struct {
 } source_claim;
 
 static const char *profile(const source_claim *q) {
+    if (q->nullness)
+        return "c.nullness.i32.v1";
     if (q->document)
         return q->document->profile;
     if (q->word)
@@ -160,6 +182,8 @@ static const char *profile(const source_claim *q) {
 }
 
 static const char *envelope(const source_claim *q) {
+    if (q->nullness)
+        return "HN1.";
     if (q->document)
         return "HF1.";
     if (q->word)
@@ -220,7 +244,10 @@ static const char *verdict_name(hv_verdict v) {
 static bool witness(yyjson_mut_doc *d, yyjson_mut_val *o, const hv_program *p, const hv_answer *a,
                     const source_claim *q) {
     yyjson_mut_val *w = yyjson_mut_obj(d), *inputs = yyjson_mut_obj(d);
-    for (int i = 0; i < p->params; i++)
+    if (q->nullness &&
+        !yyjson_mut_obj_add_str(d, inputs, p->names[0], a->inputs[0] ? "non-null" : "null"))
+        return false;
+    for (int i = q->nullness ? 1 : 0; i < p->params; i++)
         if (!yyjson_mut_obj_add_int(d, inputs, p->names[i], a->inputs[i]))
             return false;
     return yyjson_mut_obj_add_val(d, w, "inputs", inputs) &&
@@ -344,13 +371,19 @@ static bool describe_source(yyjson_mut_doc *d, yyjson_mut_val *o, const source_c
         return false;
     const char *scope = q->qn ? "isolated function model only, surrounding declarations excluded"
                               : "standalone function, all defined normal returns";
+    if (q->nullness && !yyjson_mut_obj_add_str(d, o, "pointer", p->names[0]))
+        return false;
     return yyjson_mut_obj_add_str(d, o, "subject", q->qn ? "model" : "source") &&
            yyjson_mut_obj_add_str(d, o, "language", q->language) &&
            yyjson_mut_obj_add_str(d, o, "symbol", q->symbol) &&
            yyjson_mut_obj_add_str(d, o, "profile", profile(q)) &&
            yyjson_mut_obj_add_str(d, o, "assumption",
-                                  q->word ? hv_word_assumption(q->word)
-                                          : assumption(q->language)) &&
+                                  q->nullness
+                                      ? "C11 with two's-complement 32-bit int, "
+                                        "no external defines or preprocessing effects, "
+                                        "determinate int pointer, nullness only, no memory access"
+                                  : q->word ? hv_word_assumption(q->word)
+                                            : assumption(q->language)) &&
            yyjson_mut_obj_add_str(d, o, "scope", scope) &&
            yyjson_mut_obj_add_str(d, o, "requires", q->pre) &&
            yyjson_mut_obj_add_str(d, o, "ensures", q->post) &&
@@ -383,7 +416,7 @@ static char *report(const source_claim *q, const hv_program *p, const hv_contrac
          : q->induction
              ? describe_induction(d, o, p, q)
              : !detail || (explain(d, o, p) &&
-                           (q->document || hv_describe_flow(p, contract, d, o) ||
+                           (q->document || q->nullness || hv_describe_flow(p, contract, d, o) ||
                             yyjson_mut_obj_add_str(d, o, "analysis_status", "unavailable")))) &&
         yyjson_mut_obj_add_str(d, o, "evidence", a->verdict == HV_PROVEN ? "proof" : "witness") &&
         yyjson_mut_obj_add_str(d, o, "certificate", cert)) {
@@ -416,10 +449,38 @@ static bool defined_guards(const source_claim *q, const hv_program *p, const hv_
     for (int i = 0; i < pre->count; i++) {
         hv_contract part = {.count = pre->clauses[i].count};
         memcpy(part.requires_list, pre->clauses[i].atoms, sizeof(part.requires_list));
-        if (!hv_defined_guards(q->ir, p, &part))
+        if (!hv_defined_guards(q->ir, p, &part) && !hv_conflicting_bounds(&part))
             return false;
     }
     return true;
+}
+
+/* One-based references to existing disequalities. Hints never enter the
+ * statement binding. Replay independently checks every emitted split. */
+static bool split_hint(const char *hint, const hv_contract *c, hv_split_plan *plan) {
+    if (!hint)
+        return true;
+    if (strncmp(hint, "split ", 6))
+        return false;
+    const char *p = hint + 6;
+    while (plan->count < HV_HINT_SPLITS) {
+        if (*p < '1' || *p > '9')
+            return false;
+        int n = *p++ - '0';
+        if (*p >= '0' && *p <= '9')
+            n = n * 10 + (*p++ - '0');
+        if (n > c->count || c->requires_list[n - 1].op != HV_NE)
+            return false;
+        for (int i = 0; i < plan->count; i++)
+            if (plan->premises[i] == n)
+                return false;
+        plan->premises[plan->count++] = n;
+        if (!*p)
+            return true;
+        if (*p++ != ',')
+            return false;
+    }
+    return false;
 }
 
 static char *check_source(source_claim q, hv_program *p, const char *cert, bool detail) {
@@ -429,6 +490,9 @@ static char *check_source(source_claim q, hv_program *p, const char *cert, bool 
     bool scalar = hv_lower(q.language, q.source, length, q.symbol, p, reason, sizeof(reason));
     if (!scalar && strstr(reason, "budget"))
         return unknown("budget_exhausted", reason);
+    if (!scalar && !q.document && eq(q.language, "c") && strchr(q.source, '*') &&
+        hv_lower_nullness(q.source, q.symbol, p))
+        scalar = q.nullness = true;
     if (!scalar && strstr(q.source, "while") &&
         hv_lower_loop(q.language, q.source, length, q.symbol, p, &spec.loop, reason,
                       sizeof(reason)))
@@ -473,6 +537,18 @@ static char *check_source(source_claim q, hv_program *p, const char *cert, bool 
         }
     } else if (!hv_parse_contract(p, q.pre, q.post, &c, reason, sizeof(reason)))
         return unknown("input_error", reason);
+    if (q.nullness) {
+        if (!hv_nullness_predicate(c.ensures))
+            return unknown("input_error", "cannot use a pointer as an integer result");
+        for (int i = 0; i < c.count; ++i)
+            if (!hv_nullness_predicate(c.requires_list[i]))
+                return unknown("input_error",
+                               "pointer premises must compare to zero for equality or disequality");
+    }
+    hv_split_plan plan = {0};
+    if (!split_hint(q.hint, &c, &plan) || (plan.count && (q.induction || q.word || q.document)))
+        return unknown("input_error",
+                       "split expects one to four distinct scalar != premise numbers");
     if (!defined_guards(&q, p, &c))
         return unknown("definedness_unknown",
                        "cannot establish signed i32 subtraction without overflow");
@@ -508,7 +584,7 @@ static char *check_source(source_claim q, hv_program *p, const char *cert, bool 
         a = q.document    ? hv_solve_formula(p, q.formula, NULL)
             : q.word      ? hv_solve_word(p, &c, q.word, NULL)
             : q.induction ? hv_solve_loop(p, &c, q.induction, NULL, &q.loop_detail)
-                          : hv_solve(p, &c, NULL);
+                          : hv_solve_split(p, &c, &plan);
 #endif
     char *answer;
     if (a.verdict == HV_UNKNOWN)
@@ -624,11 +700,12 @@ static char *source_body(cbm_store_t *store, const char *project, yyjson_val *ob
                       .qn = field(obj, "qualified_name"),
                       .project = project,
                       .invariant = field(obj, "invariant"),
+                      .hint = field(obj, "hint"),
                       .pre = field(obj, "requires"),
                       .post = field(obj, "ensures")};
     if (input) {
         hv_document *definition = &input->definition;
-        if (q.pre || q.post || q.invariant ||
+        if (q.pre || q.post || q.invariant || q.hint ||
             !hv_read_document(definition, field(obj, "contract"), q.file) ||
             (q.language && !eq(q.language, definition->language)) ||
             (q.symbol && !eq(q.symbol, definition->symbol)))
@@ -720,6 +797,17 @@ static char *request(cbm_store_t *store, const char *project, yyjson_val *obj, c
         (cert && (!*cert || strlen(cert) > HV_PUBLIC_CERT_BYTES)))
         return unknown("input_error",
                        "only replay and explain require a bounded nonempty certificate");
+#ifndef CBM_VERIFY_REPLAY_ONLY
+    if (field(obj, "manifest")) {
+        const char *base = field(obj, "base_manifest");
+        if (!eq(action, base ? "compare" : "check"))
+            return unknown("input_error", "check needs one manifest and compare needs two");
+        const char *error = NULL;
+        char *out = hv_live_batch(store, project, field(obj, "manifest"), base,
+                                  field(obj, "claim_id"), &error);
+        return out ? out : unknown("input_error", error);
+    }
+#endif
     if (field(obj, "protocol")) {
         if (!eq(action, "check") && !eq(action, "replay"))
             return unknown("input_error", "protocol requires check or replay");
@@ -766,7 +854,11 @@ int cbm_verify_exit_status(const char *result) {
     if (!error && !yyjson_is_true(yyjson_obj_get(root, "isError"))) {
         if (yyjson_obj_get(out, "languages"))
             rc = 0;
-        else if (eq(verdict, "DISPROVEN"))
+        else if (yyjson_is_true(yyjson_obj_get(out, "ephemeral"))) {
+            yyjson_val *code = yyjson_obj_get(out, "exit_code");
+            if (yyjson_is_uint(code) && yyjson_get_uint(code) <= 2)
+                rc = (int)yyjson_get_uint(code);
+        } else if (eq(verdict, "DISPROVEN"))
             rc = 1;
         else if (change && !eq(change, "preserved") && !eq(change, "repaired"))
             rc = 2;

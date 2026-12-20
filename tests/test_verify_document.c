@@ -224,7 +224,26 @@ TEST(document_totality_even_for_witnesses) {
     PASS();
 }
 
+TEST(document_branch_safety) {
+    const char *input = "int f(int x,int cap){if(x-cap>0)return cap;return x;}";
+    ASSERT(check(HEADER "\"requires\":[\"(x>=0 && cap>=0) || (x<0 && x>=0)\"],"
+                        "\"ensures\":[\"result<=cap\"]}",
+                 input, NULL, NULL, "verdict", "PROVEN"));
+    ASSERT(check(HEADER "\"requires\":[\"x<0 && x>=0\"],\"ensures\":[\"result<=cap\"]}", input,
+                 NULL, NULL, "status", "open"));
+    ASSERT(check(GOOD,
+                 "int f(int x,int cap){if(x>=0&&cap>=0&&x-cap>0)return cap;"
+                 "if(x>cap)return cap;return x;}",
+                 NULL, NULL, "verdict", "PROVEN"));
+    ASSERT(check(GOOD,
+                 "int f(int x,int cap){if(x-cap>0&&x>=0&&cap>=0)return cap;"
+                 "if(x>cap)return cap;return x;}",
+                 NULL, NULL, "status", "definedness_unknown"));
+    PASS();
+}
+
 SUITE(verify_document) {
+    RUN_TEST(document_branch_safety);
     RUN_TEST(document_totality_even_for_witnesses);
 
 #if defined(CBM_MEM_TEST_API) && CBM_MEM_TEST_API

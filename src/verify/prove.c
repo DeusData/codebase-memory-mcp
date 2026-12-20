@@ -17,6 +17,11 @@ typedef struct {
     hv_difference edges[2 * HV_FACTS];
     int count, params;
     int visits, relaxations;
+    hv_split_plan plan;
+    int slot[2 * HV_FACTS];
+    int cycle[HV_NODES], length;
+    bool compact, reused;
+    unsigned definitions;
     int32_t model[HV_PARAMS];
 } hv_search;
 
@@ -35,12 +40,14 @@ static void add_edge(hv_search *s, int index, hv_pred p, bool reverse) {
         e.from = s->params;
     if (p.op == HV_GT || p.op == HV_LT)
         e.weight--;
+    s->slot[e.reference] = s->count;
     s->edges[s->count++] = e;
 }
 
 static void build_edges(hv_search *s, const hv_context *ctx) {
     s->count = 0;
     for (int i = 0; i < ctx->count; i++) {
+        s->slot[2 * i] = s->slot[2 * i + 1] = -1;
         hv_pred p = ctx->facts[i];
         if (p.op == HV_EQ || p.op == HV_LE || p.op == HV_LT)
             add_edge(s, i, p, false);
@@ -49,7 +56,46 @@ static void build_edges(hv_search *s, const hv_context *ctx) {
     }
 }
 
-static hv_status emit_cycle(hv_buffer *out, const hv_difference **pred, int last, int nodes) {
+/* A learned order lemma is a sequence of directed premises, never an assumption
+ * carried between branches. Instantiate every reference in the current context.
+ * Only a closed walk of strictly negative total weight proves contradiction.
+ * The emitted proof contains current premise references for independent
+ * kernel replay. At most HV_NODES signed differences fit easily in int64_t. */
+static bool applicable_cycle(const hv_search *s, int facts) {
+    if (!s->length)
+        return false;
+    int64_t weight = 0;
+    int last = -1, first = -1;
+    for (int i = 0; i < s->length; ++i) {
+        int ref = s->cycle[i];
+        if (ref / 2 >= facts || s->slot[ref] < 0)
+            return false;
+        int slot = s->slot[ref];
+        if (!i)
+            first = slot;
+        else if (s->edges[last].from != s->edges[slot].to)
+            return false;
+        weight += s->edges[slot].weight;
+        last = slot;
+    }
+    return weight < 0 && s->edges[last].from == s->edges[first].to;
+}
+
+static hv_status emit_cycle(const hv_search *s, hv_buffer *out) {
+    if (!out)
+        return CONTRADICTION;
+    if (!hv_emit(out, 'C') || !hv_emit_hex(out, (uint32_t)s->length, 1))
+        return LIMIT;
+    for (int i = 0; i < s->length; i++) {
+        int ref = s->cycle[i];
+        if (!hv_emit_hex(out, (uint32_t)ref, 3))
+            return LIMIT;
+    }
+    return CONTRADICTION;
+}
+
+static hv_status learn_cycle(hv_search *s, hv_buffer *out, const hv_difference **pred, int last,
+                             int nodes) {
     if (!out)
         return CONTRADICTION;
     for (int i = 0; i < nodes; i++) {
@@ -58,20 +104,15 @@ static hv_status emit_cycle(hv_buffer *out, const hv_difference **pred, int last
         last = pred[last]->from;
     }
     int start = last;
-    int chain[HV_NODES];
-    int n = 0;
+    s->length = 0;
     do {
-        if (!pred[last] || n >= nodes)
+        if (!pred[last] || s->length >= nodes)
             return LIMIT;
-        chain[n++] = pred[last]->reference;
+        s->cycle[s->length++] = pred[last]->reference;
         last = pred[last]->from;
     } while (last != start);
-    if (!hv_emit(out, 'C') || !hv_emit_hex(out, (uint32_t)n, 1))
-        return LIMIT;
-    for (int i = 0; i < n; i++)
-        if (!hv_emit_hex(out, (uint32_t)chain[i], 3))
-            return LIMIT;
-    return CONTRADICTION;
+    s->definitions++;
+    return emit_cycle(s, out);
 }
 
 static hv_status read_assignment(hv_search *s, const int64_t *dist) {
@@ -86,6 +127,15 @@ static hv_status read_assignment(hv_search *s, const int64_t *dist) {
 
 static hv_status solve_orders(hv_search *s, const hv_context *ctx, hv_buffer *out) {
     build_edges(s, ctx);
+    if (applicable_cycle(s, ctx->count)) {
+        if (out && s->compact && s->definitions) {
+            s->reused = true;
+            return hv_emit(out, 'L') && hv_emit_hex(out, (s->definitions - 1) % 16, 1)
+                       ? CONTRADICTION
+                       : LIMIT;
+        }
+        return emit_cycle(s, out);
+    }
     int nodes = s->params + 1;
     const hv_difference *pred[HV_NODES] = {0};
     int64_t dist[HV_NODES] = {0};
@@ -109,7 +159,7 @@ static hv_status solve_orders(hv_search *s, const hv_context *ctx, hv_buffer *ou
         if (last < 0)
             return read_assignment(s, dist);
     }
-    return emit_cycle(out, pred, last, nodes);
+    return learn_cycle(s, out, pred, last, nodes);
 }
 
 static int64_t instantiate(const hv_search *s, hv_term t) {
@@ -130,7 +180,19 @@ static int choose_split(const hv_search *s, const hv_context *ctx) {
 static hv_status solve_conjunction(hv_search *s, hv_context *ctx, hv_buffer *out) {
     int stack[HV_FACTS];
     int depth = 0;
+    /* Specialize only the universal proof. The nonvacuity search must
+     * consider the entire domain, even if the first arm is impossible. */
     while (++s->visits <= HV_VISITS) {
+        /* Re-enter the remaining guided splits after switching the parent
+         * to its second arm. Automatic choices can follow this prefix. */
+        while (out && depth < s->plan.count) {
+            int idx = 2 * s->params + s->plan.premises[depth] - 1;
+            if (idx >= ctx->count || ctx->facts[idx].op != HV_NE || !hv_emit(out, 'S') ||
+                !hv_emit_hex(out, (uint32_t)idx, 2))
+                return LIMIT;
+            stack[depth++] = idx;
+            ctx->facts[idx].op = HV_LT;
+        }
         hv_status status = solve_orders(s, ctx, out);
         if (status == LIMIT)
             return LIMIT;
@@ -247,6 +309,10 @@ static const char *produce_body(hv_search *s, const hv_program *p, const hv_cont
 hv_answer hv_solve(const hv_program *p, const hv_contract *c, const char *replay) {
     if (replay)
         return hv_check_certificate(p, c, replay);
+    return hv_solve_split(p, c, NULL);
+}
+
+hv_answer hv_solve_split(const hv_program *p, const hv_contract *c, const hv_split_plan *plan) {
     hv_buffer candidate = {0};
     const char *err = hv_bind_statement(&candidate, p, c);
     if (err)
@@ -255,7 +321,25 @@ hv_answer hv_solve(const hv_program *p, const hv_contract *c, const char *replay
     if (!s)
         return hv_unknown(&candidate, "proof search allocation failed");
     s->params = p->params;
+    if (plan)
+        s->plan = *plan;
+    if (s->plan.count < 0 || s->plan.count > HV_HINT_SPLITS) {
+        cbm_free(CBM_MEM_CLASS_OTHER, s);
+        return hv_unknown(&candidate, "invalid split count");
+    }
+    for (int i = 0; i < s->plan.count; i++) {
+        int n = s->plan.premises[i];
+        if (n < 1 || n > c->count || c->requires_list[n - 1].op != HV_NE) {
+            cbm_free(CBM_MEM_CLASS_OTHER, s);
+            return hv_unknown(&candidate, "invalid split premise");
+        }
+    }
+    size_t header = candidate.size;
+    s->compact = true;
     err = produce_body(s, p, c, &candidate);
+    /* Counterexamples replace any proof prefix accumulated during search. */
+    if (!err && s->reused && candidate.data[header] == 'P')
+        candidate.data[2] = '2';
     cbm_free(CBM_MEM_CLASS_OTHER, s);
     if (err)
         return hv_unknown(&candidate, err);

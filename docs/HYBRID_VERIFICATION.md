@@ -1,6 +1,6 @@
 # Hybrid Verification
 
-`verify` checks one property of a function, an indexed graph, a pair of connected functions or an explicit lifecycle model. The same native C verifier serves the CLI and MCP. It runs locally on demand, without executing the submitted program or starting an external solver. Ordinary indexing needs no verification setup.
+`verify` checks one property of a function, an indexed graph, a pair of connected functions or an explicit lifecycle model. It also checks or compares bounded groups of claims. The same native C verifier serves the CLI and MCP. It runs locally on demand, without executing the submitted program or starting an external solver. Ordinary indexing needs no verification setup.
 
 ## Try a proof
 
@@ -94,15 +94,38 @@ The `scalar.i32.v1` profile accepts a single complete, pure function. Each examp
 | Language | Source after JSON decoding | Assumptions |
 |---|---|---|
 | `c` | `int limit(int d, int cap) { if (d > cap) return cap; return d; }` | C11, 32-bit two’s-complement `int`, no preprocessing effects |
+| `go` | `func limit(d int32, cap int32) int32 {if d>cap{return cap};return d}` | Built-in `int32` parameters and result, with no shadowing of the type |
 | `python` | See the MCP example above | Exact built-in integers in the signed 32-bit range |
 | `rust` | `fn limit(d: i32, cap: i32) -> i32 { if d > cap { cap } else { d } }` | Built-in `i32` inputs and result |
 | `typescript` | `function limit(d: number, cap: number): number { if (d > cap) return cap; return d; }` | Finite integral numbers in that range, with both signed zeros treated as equal |
 
 - Use simple ASCII identifiers and decimal literals from −2147483648 through 2147483647. Avoid leading zeros, reserved words and the contract names `result` and `old`.
-- Write one comparison per condition using `==`, `!=`, `<`, `<=`, `>` or `>=`. TypeScript source also accepts `===` and `!==`. Return a parameter, a literal or a parameter plus or minus one unsigned decimal literal up to 2147483647. Early returns and terminating branches are supported. C and TypeScript also accept conditional returns such as `return d > cap ? cap : d;`. Rust can return a final expression. Use space indentation in Python and keep TypeScript return values on the same line as `return`.
+- For a simple condition, use one comparison with `==`, `!=`, `<`, `<=`, `>` or `>=`. TypeScript source also accepts `===` and `!==`. Return a parameter, a literal or a parameter plus or minus one unsigned decimal literal up to 2147483647. Early returns and terminating branches are supported. C and TypeScript also accept conditional returns such as `return d > cap ? cap : d;`. Rust can return a final expression. Use space indentation in Python and keep TypeScript return values on the same line as `return`.
 - The recognizer accepts a restricted syntax. Comments, directives, decorators, function calls, general arithmetic and incomplete return paths can make a function unsupported.
 - `requires` defaults to `true`. Otherwise give up to 16 comparisons between parameters or constants joined with `&&`. `ensures` is one comparison involving `result`. In the postcondition `old(d)` denotes the entry value of parameter `d`. All languages share the contract syntax.
 - Limits include eight parameters, 128 blocks, control nesting depth 32, 63-byte names, 4,096 bytes of preconditions and 512 bytes of postcondition. Search and replay have separate work budgets.
+
+### Go scalar boundary
+
+The experimental Go adapter checks a single function with separately typed `int32` parameters, a single `int32` result, braced comparisons and explicit returns. Return a parameter or a signed 32-bit decimal constant. Use a newline or semicolon between a closed branch and the next statement. Keep `else` on the same line as the preceding brace and keep expressions and signatures on one line. Write `d < -1` with a space so the tokens cannot form the receive operator.
+
+The profile excludes machine-sized `int`, arithmetic, grouped parameter types, locals, loops, calls, deferred execution, interfaces, pointers, goroutines and schema 1 contract documents. Use the scalar `requires` and `ensures` fields. A result assumes the standalone declaration is valid in its package and the built-in type resolves as declared.
+
+### Guide a scalar proof
+
+~~~json
+{"action":"check","language":"c","symbol":"f","source":"int f(int x){return x;}","requires":"x!=0 && x>=-10","ensures":"result<=x","hint":"split 1"}
+~~~
+
+Use `split N` to select the Nth comparison in `requires`, counting from one. The selected comparison must be a disequality. To guide several splits, list up to four distinct premise numbers separated by commas without spaces. For example, with `requires` set to `x!=0 && y!=0`, `split 2,1` splits on `y` first and on `x` inside both cases. Four selections request 16 leaves before any automatic splits. In the single-split example the producer checks both `x < 0` and `x > 0`. The checker reconstructs each alternative from the original condition. The hint supplies no premise, cannot execute code, and may be omitted on replay. The ledger may reuse an existing checked proof when only the hint changes. A hint can cost more work than automatic search. It applies to scalar and local-value checks, excluding word, loop and schema 1 claims.
+
+### Check a C pointer for null
+
+~~~json
+{"action":"check","language":"c","symbol":"present","source":"int present(int *p){if(!p)return 0;return 1;}","requires":"p!=0","ensures":"result==1"}
+~~~
+
+The `c.nullness.i32.v1` profile accepts one leading `int *` followed by optional integer parameters. The pointer must have a determinate value. Branches may test it directly, negate it or compare it for equality or inequality with zero. Use explicit zero comparisons in the contract. Witnesses describe the pointer as `null` or `non-null`. A non-null result establishes nothing about the lifetime or size of the object. Dereferences, indexing, pointer arithmetic and comparisons with other variables are outside this profile.
 
 ### Check a bounded calculation
 
@@ -120,9 +143,11 @@ The kernel checks the return range before accepting the inequality. Removing the
 
 The `ssa.i32.v1` profile assigns a distinct version to each input, write and join value. On the true edge the return reads `cap`. On the false edge it reads the original `x`. Both paths satisfy the bound. Replay with `action` set to `explain` to see the original `ssa` instructions, immediate dominators (`idom`), incoming versions at each join, and the specialized scalar `blocks`. Block numbers are zero-based. The entry has immediate dominator −1. Input versions start at 1 in parameter order.
 
-All four languages support up to 16 initialized outer locals, copies and decimal constants. C uses `int`, Rust uses `let` or `let mut`, Python uses assignment, and TypeScript uses `let` or `const`. Writes respect binding mutability. Use braces for branch bodies in C, Rust and TypeScript, except for individual C and TypeScript returns. Python uses indented suites. Every path must return. Shadowing, uninitialized reads, side effects in assignments and implicit fallthrough are unsupported. Both the original and the specialized control flow must fit in 128 blocks. A branch with an out-of-range constant return can keep a claim open even if that branch is infeasible.
+C, Python, Rust and TypeScript support up to 16 initialized outer locals, copies and decimal constants. C uses `int`, Rust uses `let` or `let mut`, Python uses assignment, and TypeScript uses `let` or `const`. Writes respect binding mutability. Use braces for branch bodies in C, Rust and TypeScript, except for individual C and TypeScript returns. Python uses indented suites. Every path must return. Shadowing, uninitialized reads, side effects in assignments and implicit fallthrough are unsupported. Both the original and the specialized control flow must fit in 128 blocks. A branch with an out-of-range constant return can keep a claim open even if that branch is infeasible.
 
-A guard such as `x - cap > 0` needs a separate range check. The checker derives upper bounds on both `x - cap` and `cap - x` from the entry contract by adding inequalities. For signed i32 these bounds must be at most 2147483647 and 2147483648 respectively. It then uses `x > cap` for the branch. Without suitable bounds the result is `UNKNOWN`. For example, `x >= 0 && cap >= 0` suffices when both variables still hold their entry values. A later write or a merge of different versions invalidates this reasoning.
+The SSA profile also supports short-circuit conditions. Use `&&` and `||` in C, Rust and TypeScript, or `and` and `or` in Python. Conjunction binds more tightly than disjunction. In `x >= 0 && cap >= 0 && x - cap > 0`, evaluation reaches the subtraction only when both inputs are nonnegative. Moving the subtraction to the front loses that guarantee.
+
+A guard such as `x - cap > 0` needs a separate range check. The checker derives upper bounds on both `x - cap` and `cap - x` by combining the entry contract with the conditions on the path to the subtraction. For signed i32 these bounds must be at most 2147483647 and 2147483648 respectively. It then uses `x > cap` for the branch. Without suitable bounds the result is `UNKNOWN`. For example, `x >= 0 && cap >= 0` suffices when both variables still hold their entry values. A later write or a merge of different versions invalidates this reasoning.
 
 ### Check a fixed-width operation
 
@@ -157,7 +182,9 @@ The `loop.i32.v1` profile accepts one `while` loop followed by a return of the c
 
 Here `i` and `n` refer to the entry values. Only `current` changes. Once the loop starts, each update increases the counter by one and keeps it at or below `n`. The remaining distance `max(0, n - current)` decreases on each iteration. At exit, the counter is both at least and at most `n`. The checker also covers the path that bypasses the loop. Remove `requires` and an input with `i > n` refutes the claim. Look for `witness.iterations` equal to zero.
 
-- Use one to seven parameters. Compare the counter on the left with a distinct unchanged parameter or a signed constant using `<`, `<=`, `>` or `>=`. Use a single update toward the bound, such as `i += 2` or `i = i - 1`. Its magnitude must be a positive decimal literal no larger than 2147483647. Use braces for C, Rust and TypeScript. Rust needs `mut` on the counter. Python uses indentation.
+For a disequality guard such as `while (i != 0) { i -= 1; }`, the verifier accepts only a unit update. With `i >= 0` on entry, the invariant keeps the counter at or above zero. The guard then implies that the counter is positive, so each update reduces the distance to zero without stepping past it. Equality at entry takes the zero-iteration path. For `i += 1` the starting value must instead be at or below the bound. If the checker cannot establish the starting side, it leaves the claim open. A larger step can skip the bound and is unsupported.
+
+- Use one to seven parameters. Compare the counter on the left with a distinct unchanged parameter or a signed constant using `<`, `<=`, `>`, `>=` or `!=`. Use a single update toward the bound, such as `i += 2` or `i = i - 1`. Its magnitude must be a positive decimal literal no larger than 2147483647. Use braces for C, Rust and TypeScript. Rust needs `mut` on the counter. Python uses indentation.
 - The verifier derives monotonicity and a bound on overshoot. An optional `invariant` adds up to eight comparisons joined with `&&`, with a total limit of 4,096 bytes. Reserve the name `current` when using this field. The checker proves each comparison at entry to the taken loop and after an arbitrary iteration. No invariant is assumed on the zero-iteration path.
 - A proof reports `termination` and an `induction` object with the source lines, signed step, decreasing rank and count of checked obligations. Search returns `UNKNOWN` when it cannot prove an induction step or rule out an out-of-range update. Replaying a concrete refutation checks the input, execution and failed postcondition independently of any hints. For a larger stride the invariant can admit unreachable exit values. Only a concrete counterexample replayed from the original inputs earns `DISPROVEN`.
 
@@ -294,7 +321,47 @@ This example passes the output of a C provider to a Python consumer. The model g
 
 Expect five checked obligations. Two establish the individual contracts. The other three establish each consumer precondition using only the provider's preconditions and proven result relationship. A weaker provider summary may leave a premise unproved. An abstract counterexample to that implication cannot establish a concrete failure of the pair.
 
-Use distinct symbols and identical shared parameter names in the same order. Append exactly one fresh consumer parameter named by `bind`. The model supports at most seven provider arguments and fifteen provider preconditions. Supply at most 256 KiB of decoded model text. The check covers this explicit transfer of integers. It makes no claim about source linking, foreign function interfaces or runtime dispatch. Each stage has its own language assumptions from the scalar table.
+Use distinct symbols and identical shared parameter names in the same order. For an explicit transfer, append exactly one fresh consumer parameter named by `bind`. The model supports at most seven provider arguments and fifteen provider preconditions. Supply at most 256 KiB of decoded model text. The check covers this explicit transfer of integers. It makes no claim about source linking, foreign function interfaces or runtime dispatch. Each stage has its own language assumptions from the scalar table.
+
+### Check a direct call
+
+When both stages use the same language, the consumer can bind the result in its first statement. For example, keep the C provider and `"bind":"y"` from the preceding example and replace the consumer object inside the decoded model with this one.
+
+~~~json
+{
+  "language": "c",
+  "symbol": "pick",
+  "source": "int pick(int x){int y=lift(x);return y;}",
+  "requires": "y>=x && y>=0",
+  "ensures": "result>=x"
+}
+~~~
+
+This checks four obligations. The provider must meet its contract, its summary must establish each of the two premises after the call, and the remaining consumer code must establish its result. The provider's precondition sets the input domain.
+
+By default, pass every parameter unchanged and in declaration order. Use a fresh local named by `bind`. The supported forms are `int y=lift(x);` in C, `y=lift(x)` on its own indented line in Python, `let y=lift(x);` in Rust and `const y=lift(x);` in TypeScript. The checker assumes the name resolves to the supplied provider. It does not inspect runtime bindings. Replay requires the same serialized model.
+
+### Rename or reorder direct-call arguments
+
+Add an optional `arguments` array to the decoded composition model. List the caller's parameters in the order they appear in the call. Each must occur exactly once. The checker compares that list with the source, then substitutes the arguments simultaneously into both the provider's input conditions and its proven result relationship. This option applies only to direct calls.
+
+~~~json
+{
+  "provider": {
+    "language": "c", "symbol": "lift",
+    "source": "int lift(int x,int n){return x;}",
+    "requires": "x>=n && n>=0", "ensures": "result==old(x)"
+  },
+  "consumer": {
+    "language": "c", "symbol": "pick",
+    "source": "int pick(int a,int b){int y=lift(b,a);return y;}",
+    "requires": "y==b && b>=a && a>=0", "ensures": "result==b"
+  },
+  "bind": "y", "arguments": ["b", "a"]
+}
+~~~
+
+The input domain of `pick` is `b>=a && a>=0`. The provider's first parameter is bound to `b`, so its return establishes `y==b`. A premise of `y==a` would remain unproved. Changes to the argument list require fresh evidence.
 
 ## Check an object lifecycle
 
@@ -310,6 +377,46 @@ The `protocol` string describes independent objects that follow the same finite-
 Each transition is `[state, event, next_state]`. Block 0 is the entry. A block can apply one event to one object or contain only `next`. Every listed successor is possible. An empty `next` marks an exit. Every block must be reachable and each object must participate. Loops are allowed, with no termination guarantee. There are no alias or branch-guard semantics. The model comes from the caller.
 
 Use up to 16 objects, 32 states, 64 event names, 512 deterministic transitions, 256 blocks and 16 distinct successors per block. Graph, composition and lifecycle checks support `check` and `replay`.
+
+## Check or compare manifests without saving runs
+
+Use the same arguments with the MCP `verify` tool and the CLI. Send a JSON-encoded `manifest` string for `check`. For `compare`, add a JSON-encoded `base_manifest` and give the runs different names. Neither manifest can name a stored baseline, export evidence or nest another batch. Set the project on the outer request for indexed claims. The full request must fit in 2 MiB. Each run accepts up to 64 claims.
+
+This example checks a changed identity function. Its consumer still satisfies its own contract but loses eligibility because it depends on the broken claim.
+
+~~~sh
+python3 - <<'PYTHON' | codebase-memory-mcp cli verify
+import json
+
+def run(name, body):
+    provider = dict(action="check", language="c", symbol="f", source=body, ensures="result==x")
+    consumer = dict(action="check", language="c", symbol="g",
+                    source="int g(int x){return x;}", ensures="result==x")
+    return json.dumps(dict(run=name, overlay=True, claims=[
+        dict(id="identity", request=provider),
+        dict(id="client", request=consumer, depends_on=["identity"])
+    ]))
+
+print(json.dumps(dict(action="compare", claim_id="identity",
+                      base_manifest=run("before", "int f(int x){return x;}"),
+                      manifest=run("after", "int f(int x){return 0;}"))))
+PYTHON
+~~~
+
+Expect exit code 1. The `identity` row changes from `PROVEN` to `DISPROVEN` and reports `regressed`. The client reports `dependency_blocked`. An `INVALIDATED_BY` edge points from the client obligation to the provider when the dependency prevented certificate reuse. A removed requirement appears in `removed` and prevents a clean comparison.
+
+The optional `claim_id` selects one candidate result in `detail.result`, including its witness or certificate when available. To replay it, take the selected claim’s original request, set `action` to `replay` and attach the returned certificate. Selection leaves the other claims and the overall exit code unchanged.
+
+These responses carry `ephemeral: true`. The verifier checks the supplied baseline during the call, uses a private in-memory database for the comparison and discards it afterwards. Both runs use the same project view for indexed claims. To compare different inline implementations, supply their respective source bytes. To reuse a run across calls, use the local ledger below.
+
+### Run the optional CBM model pilot
+
+~~~sh
+make -f Makefile.cbm cbm cbm-replay
+python3 tests/test_verify_replay.py build/c/codebase-memory-mcp build/c/codebase-memory-mcp-replay --pilot
+~~~
+
+The pilot copies the exact three-line declarations of `ap_bound` and `type_arity` into an isolated index and checks their content digests. It verifies the architecture limit under `fallback <= ceiling` and the nonnegative arity result. It then changes the temporary upper-bound branch, rejects the old proof and replays a counterexample. These results cover isolated function models. They exclude the enclosing translation units, macros and callers.
 
 ## Keep a local comparison ledger
 
@@ -349,6 +456,32 @@ Each claim can list `"depends_on":["upper"]` alongside `request`. This gates eli
 
 Use unique run and claim IDs of 1–64 ASCII letters, digits, periods, underscores or hyphens. Unknown dependencies and cycles are rejected. Limits are 64 claims, 2 MiB per manifest, 8 MiB of certificates per run and 256 MiB per ledger.
 
+### View a live verification graph
+
+Set `"overlay":true` at the top level of a ledger manifest to include a graph in the publication response. For example, save this as `view.json` and run `codebase-memory-mcp cli verify --ledger checks.db --args-file view.json`.
+
+~~~json
+{"run":"view","overlay":true,"claims":[{"id":"positive","request":{"action":"check","language":"c","symbol":"f","source":"int f(int x){return x;}","requires":"x>0","ensures":"result>0"}}]}
+~~~
+
+Each node has a run-local ID such as `positive:goal`. A `Contract` carries a policy digest and connects to an `Obligation` through `ENSURES`. Read the obligation’s verdict in `value` and check `eligible` separately. A failed dependency can block a proven claim. Follow `DEPENDS_ON` from consumer to provider. Explicit scalar preconditions and supplied loop invariants use `REQUIRES`. Reported model assumptions use `ASSUMES`.
+
+A checked proof or refutation adds a `PROVEN_BY` or `REFUTED_BY` edge. Its target carries the statement binding when available. Unknown results have neither edge. Each edge records its run and statement. Use the same statement ID to find the full claim row. For indexed runs, match the project and reported generation before joining results to an index. Standalone checks have no index generation.
+
+The overlay is built from live checks and replays. It is absent by default and adds nothing to stored graph traversals or centrality calculations. Historical export requests reject the overlay option.
+
+### Export saved evidence
+
+Save `{"export":"before"}` as `page.json`, then run the following command against the existing ledger.
+
+~~~sh
+codebase-memory-mcp cli verify --ledger checks.db --args-file page.json
+~~~
+
+Each read-only page contains one claim in ID order, the run ID, its policy and trust digests, dependencies, stored verdict and certificate when available. `total` counts all claims and `remaining` counts later claims. For the next page, send `{"export":"before","cursor":"<next_cursor>"}` with the returned cursor. Stop when `next_cursor` is absent. A cursor binds the run content and page position. If the run changes, restart from the first page.
+
+An export reports `verified: false`. Exit code zero confirms retrieval only. To establish a current verdict, resubmit the original claim with `action` set to `replay` and the exported `certificate`. Supply the pinned project view for graph claims. Export never writes the ledger or creates a missing database.
+
 ### Read the run scorecard
 
 The `scorecard` counts requested, proven, refuted and unknown claims before policy checks. `eligible` counts proofs that also meet policy and dependency requirements. The legacy top-level `proven` count equals `scorecard.eligible`. `blocked` counts claims with an ineligible dependency. `statuses`, `unknown_by_status` and `subjects` describe final responses. `unreported_subjects` counts responses without a resolved subject.
@@ -364,11 +497,18 @@ Compare `replay_attempts` to `replay_successes`. A stale certificate can trigger
 | `HR1` | Check domain inclusion and preservation of guarantees for a universally quantified result. A domain failure ends the check before the second implication | Both exact documents in baseline and candidate order, followed by typed formula proofs |
 | `HS1` | Rebuild original control flow and SSA versions. Validate all incoming definitions and both signed subtraction bounds when present. Specialize each join by predecessor and check the resulting scalar proof | Exact source, contract, profile and scalar statement after substitution |
 | `HW1` | Read one lowercase hexadecimal result of width/4 digits per admitted input in ascending order. Verify every operation and the final proof marker or first counterexample | Source claim, width, signedness, arithmetic mode, operation, operand, parameter, line and contract |
+| `HN1` | Check that the pointer is observed only through zero tests, then replay the scalar proof using zero for null and any nonzero value for non-null | C pointer profile, source identity and contract |
 | `HL1` | Check a feasible input, invariant initiation and preservation, update range, progress and both exit cases. Replay a witness using its first exit and the preceding guard when present | Source identity, contract, exact invariant text, typed guard, signed step and line numbers |
 | `HG1` | Check closure under selected edges, increasing ranks or incoming-edge restrictions. Refutations must trace actual connected edges | Project, generation, rule, endpoints, node ordering and selected edge topology |
 | `HG2` | Rebuild the scoped projection and verify closure, ranks, caller coverage or a connected counterexample | Graph identity before exclusions, exact decoded scope text and selected rule |
 | `HC1` | Replay both stage contracts and one implication per required consumer premise | Exact serialized composition model and all scalar proof terms |
 | `HP1` | Check reachable blocks and inductive state sets per object, or replay a path to a forbidden transition or exit | Exact serialized lifecycle model |
+
+### Reuse a signed order derivation
+
+The source envelope stays the same. A nested scalar proof starts with `HV1` for the original encoding or `HV2` when it uses a compact lemma. For example, both returns of `int shared(int x){if(x>0)return x;return x;}` establish `result <= x` by the same directed sum. Replay checks the sum independently on each path.
+
+In `HV2`, a literal `C` term contains a one-digit hexadecimal count and that many three-digit directed premise indices. A checked literal occupies the next of 16 slots, starting at zero and wrapping after slot 15. An `L` followed by one lowercase hexadecimal digit reuses that slot without allocating another. Each index selects the current premise at index divided by two, with the low bit selecting the reverse direction. The checker validates direction, variable cancellation and a strictly positive constant sum again. A reference cannot carry assumptions across paths or refer to another reference. Empty slots, forward references, missing terms and trailing bytes are invalid. The table is private to one scalar proof. `HV2` requires at least one reference. Older checkers need an upgrade to read compact proofs. The current checker still reads original `HV1` proofs.
 
 The checker validates fresh and replayed evidence. The digest binds inputs. A matching digest alone cannot establish the property. Requests are limited to 2 MiB and certificates to 1 MiB. Keep evidence intact and use a compatible verifier version.
 

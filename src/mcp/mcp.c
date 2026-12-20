@@ -809,23 +809,29 @@ static const tool_def_t TOOLS[] = {
      "Replay existing certificates or explain source proofs. Requires the original claim and "
      "evidence.",
 #else
-     "Verify source, graph and model claims.",
+     "Verify code or graph claims. Batch JSON in manifest (overlay for graph). Compare with "
+     "base_manifest. Pick claim_id.",
 #endif
      "{\"type\":\"object\",\"properties\":{"
      "\"action\":{\"type\":\"string\",\"enum\":" CBM_VERIFY_ACTIONS_JSON "},"
      "\"project\":{\"type\":\"string\"},"
      "\"file\":{\"type\":\"string\"},"
      "\"qualified_name\":{\"type\":\"string\"},"
-     "\"language\":{\"type\":\"string\",\"enum\":[\"c\",\"python\",\"rust\",\"typescript\"]},"
+     "\"language\":{\"type\":\"string\",\"enum\":[\"c\",\"python\",\"rust\",\"typescript\",\"go\"]}"
+     ","
      "\"symbol\":{\"type\":\"string\"},"
      "\"source\":{\"type\":\"string\"},"
      "\"invariant\":{\"type\":\"string\"},"
+     "\"hint\":{\"type\":\"string\",\"description\":\"split N,M (1-4 != indices, 1-based)\"},"
      "\"contract\":{\"type\":\"string\"},"
      "\"base_contract\":{\"type\":\"string\"},"
      "\"requires\":{\"type\":\"string\"},"
      "\"ensures\":{\"type\":\"string\"},"
      "\"certificate\":{\"type\":\"string\"},"
 #ifndef CBM_VERIFY_REPLAY_ONLY
+     "\"manifest\":{\"type\":\"string\"},"
+     "\"base_manifest\":{\"type\":\"string\"},"
+     "\"claim_id\":{\"type\":\"string\"},"
      "\"base_source\":{\"type\":\"string\"},"
 #endif
      "\"protocol\":{\"type\":\"string\"},"

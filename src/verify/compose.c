@@ -6,8 +6,9 @@
  *     ----------------------------------------------------------------
  *            {P(x)} y = f(x); g(x,y) {S(x,y,result)}
  *
- * f and g are complete isolated scalar functions. The caller supplies the
- * wiring. Nothing here infers a source-level call, ABI or conversion.
+ * g is an explicit continuation or the code following an exact call to f.
+ * In both cases the caller supplies the provider. No ABI or runtime dispatch
+ * is inferred.
  */
 #include "verify/compose.h"
 
@@ -28,7 +29,7 @@ enum {
 typedef struct {
     hv_program program;
     hv_contract contract;
-    const char *symbol, *pre, *post;
+    const char *symbol, *pre, *post, *language;
 } stage;
 
 typedef struct {
@@ -38,6 +39,10 @@ typedef struct {
     const char *status;
     char reason[192];
     int total, checked, steps;
+    bool direct;
+    yyjson_val *arguments;
+    int actuals[HV_PARAMS];
+    char domain[4097];
     const char *failed;
     const char *replay;
     char *payload;
@@ -72,8 +77,15 @@ static bool load_stage(composition *m, stage *s, yyjson_val *obj) {
         return reject(m, "input_error",
                       "Expected language, source, symbol, ensures and optional requires");
     char reason[160] = {0};
-    if (!hv_lower(language, source, strlen(source), s->symbol, &s->program, reason, sizeof(reason)))
-        return reject(m, "unsupported", reason);
+    s->language = language;
+    if (!hv_lower(language, source, strlen(source), s->symbol, &s->program, reason,
+                  sizeof(reason))) {
+        if (s != &m->consumer || strcmp(language, m->provider.language) ||
+            !hv_lower_call(language, source, s->symbol, m->provider.symbol, m->bind, &s->program,
+                           m->arguments ? m->actuals : NULL))
+            return reject(m, "unsupported", reason);
+        m->direct = true;
+    }
     if (!hv_parse_contract(&s->program, s->pre, s->post, &s->contract, reason, sizeof(reason)))
         return reject(m, "input_error", reason);
     return true;
@@ -81,7 +93,8 @@ static bool load_stage(composition *m, stage *s, yyjson_val *obj) {
 
 static bool load_model(composition *m, yyjson_val *root) {
     m->bind = text_field(root, "bind", HV_NAME - 1);
-    if (!m->bind || yyjson_obj_size(root) != 3)
+    m->arguments = yyjson_obj_get(root, "arguments");
+    if (!m->bind || yyjson_obj_size(root) != (m->arguments ? 4u : 3u))
         return reject(m, "input_error", "Expected a provider, a consumer and a fresh bind name");
     if (!load_stage(m, &m->provider, yyjson_obj_get(root, "provider")) ||
         !load_stage(m, &m->consumer, yyjson_obj_get(root, "consumer")))
@@ -91,9 +104,20 @@ static bool load_model(composition *m, yyjson_val *root) {
         return reject(m, "input_error", "Provider and consumer symbols must be distinct");
     if (b->params != a->params + 1 || strcmp(b->names[a->params], m->bind))
         return reject(m, "input_error", "Consumer must append exactly one parameter named by bind");
-    for (int i = 0; i < a->params; i++)
-        if (strcmp(a->names[i], b->names[i]) || !strcmp(a->names[i], m->bind))
-            return reject(m, "input_error", "Shared parameter names and order must match");
+    if (m->arguments && (!m->direct || !yyjson_is_arr(m->arguments) ||
+                         yyjson_arr_size(m->arguments) != (size_t)a->params))
+        return reject(m, "input_error", "Expected one argument per direct-call parameter");
+    for (int i = 0; i < a->params; i++) {
+        if (m->arguments) {
+            yyjson_val *arg = yyjson_arr_get(m->arguments, (size_t)i);
+            if (!yyjson_equals_str(arg, b->names[m->actuals[i]]))
+                return reject(m, "input_error", "Arguments must match the source call");
+        } else {
+            if (strcmp(a->names[i], b->names[i]) || !strcmp(a->names[i], m->bind))
+                return reject(m, "input_error", "Shared parameter names and order must match");
+            m->actuals[i] = i;
+        }
+    }
     if (m->provider.contract.count >= HV_REQUIRES)
         return reject(m, "unsupported", "Leave one provider premise slot for its postcondition");
     m->total = STAGES + m->consumer.contract.count;
@@ -136,9 +160,25 @@ static bool append(hv_buffer *out, const char *s) {
     return true;
 }
 
-/* Build the antecedent in g's variable context. Inputs keep their indices
- * and each mention of f's result is replaced by the fresh input y. */
-static void prepare_bridge(composition *m) {
+/* Simultaneous substitution: provider variables are always resolved in
+ * their original namespace. Only the result denotes the new local. */
+static hv_term instantiate_term(const composition *m, hv_term t) {
+    if (t.var == HV_RESULT)
+        t.var = m->provider.program.params;
+    else if (t.var >= 0)
+        t.var = m->actuals[t.var];
+    return t;
+}
+
+static const char *domain_term(const hv_program *p, hv_term term, char *literal) {
+    if (term.var != HV_CONST)
+        return p->names[term.var];
+    snprintf(literal, 16, "%d", (int)term.value);
+    return literal;
+}
+
+static bool prepare_bridge(composition *m) {
+    static const char *const ops[] = {"==", "!=", "<", "<=", ">", ">="};
     hv_program *p = &m->bridge.program;
     p->params = m->consumer.program.params;
     memcpy(p->names, m->consumer.program.names, sizeof(p->names));
@@ -146,12 +186,24 @@ static void prepare_bridge(composition *m) {
     p->blocks[0].is_return = true;
     hv_contract *c = &m->bridge.contract;
     *c = m->provider.contract;
-    hv_pred post = c->ensures;
-    if (post.left.var == HV_RESULT)
-        post.left.var = p->params - 1;
-    if (post.right.var == HV_RESULT)
-        post.right.var = p->params - 1;
-    c->requires_list[c->count++] = post;
+    c->requires_list[c->count++] = c->ensures;
+    size_t used = 0;
+    for (int i = 0; i < c->count; ++i) {
+        hv_pred *fact = &c->requires_list[i];
+        fact->left = instantiate_term(m, fact->left);
+        fact->right = instantiate_term(m, fact->right);
+        if (!m->arguments || i == c->count - 1)
+            continue;
+        char left[16], right[16];
+        size_t available = sizeof(m->domain) - used;
+        int n = snprintf(m->domain + used, available, "%s%s%s%s", i ? " && " : "",
+                         domain_term(p, fact->left, left), ops[fact->op],
+                         domain_term(p, fact->right, right));
+        if (n < 0 || (size_t)n >= available)
+            return reject(m, "unsupported", "Mapped input domain exceeds the contract limit");
+        used += (size_t)n;
+    }
+    return true;
 }
 
 static const stage *obligation(composition *m, int i) {
@@ -207,7 +259,8 @@ static bool check_model(composition *m) {
             return false;
     } else if (!append(&m->generated, "HC1.") || !append(&m->generated, m->digest))
         return reject(m, "unavailable", "Cannot allocate composition certificate");
-    prepare_bridge(m);
+    if (!prepare_bridge(m))
+        return false;
     for (int i = 0; i < m->total; i++)
         if (!check_one(m, i))
             return false;
@@ -218,7 +271,7 @@ static bool describe_success(yyjson_mut_doc *d, yyjson_mut_val *o, const composi
     return yyjson_mut_obj_add_str(d, o, "provider", m->provider.symbol) &&
            yyjson_mut_obj_add_str(d, o, "consumer", m->consumer.symbol) &&
            yyjson_mut_obj_add_str(d, o, "bind", m->bind) &&
-           yyjson_mut_obj_add_str(d, o, "requires", m->provider.pre) &&
+           yyjson_mut_obj_add_str(d, o, "requires", m->domain[0] ? m->domain : m->provider.pre) &&
            yyjson_mut_obj_add_str(d, o, "ensures", m->consumer.post) &&
            yyjson_mut_obj_add_str(d, o, "binding", m->digest) &&
            yyjson_mut_obj_add_str(d, o, "certificate", m->replay ? m->replay : m->generated.data);
@@ -231,6 +284,11 @@ static char *report(const composition *m, bool proven) {
     yyjson_mut_val *o = yyjson_mut_obj(d);
     const char *scope = "Explicit pure i32 call model. Shared arguments retain their values. "
                         "No source linking or ABI claim.";
+    if (m->direct)
+        scope =
+            "Pure i32 direct call. The name resolves to the supplied provider. Its precondition "
+            "is the input domain. Consumer premises apply after the call. No ABI or runtime "
+            "linkage claim.";
     char *result = NULL;
     if (o && yyjson_mut_obj_add_str(d, o, "subject", "model") &&
         yyjson_mut_obj_add_str(d, o, "profile", "composition.v1") &&

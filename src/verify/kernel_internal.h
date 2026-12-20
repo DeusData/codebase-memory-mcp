@@ -37,6 +37,13 @@ void hv_init_clause(hv_context *ctx, int params, const hv_clause *clause);
 void hv_append_bad(hv_context *ctx, const hv_clause *bad, hv_term result);
 const char *hv_bind_formula(hv_buffer *binding, const hv_program *p, const hv_formula *f);
 
+/* Optional producer guidance, with at most sixteen requested leaves. */
+enum { HV_HINT_SPLITS = 4 };
+typedef struct {
+    int count, premises[HV_HINT_SPLITS];
+} hv_split_plan;
+hv_answer hv_solve_split(const hv_program *p, const hv_contract *c, const hv_split_plan *plan);
+
 /* The standalone checker has no search symbols or callbacks. */
 const char *hv_bind_statement(hv_buffer *binding, const hv_program *program,
                               const hv_contract *contract);

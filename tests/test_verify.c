@@ -9,6 +9,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+TEST(verify_order_lemma_capabilities) {
+    char *raw = cbm_verify(NULL, NULL, "{\"action\":\"capabilities\"}");
+    yyjson_doc *doc = raw ? yyjson_read(raw, strlen(raw), 0) : NULL;
+    yyjson_val *proof = yyjson_obj_get(yyjson_doc_get_root(doc), "scalar_proof");
+    yyjson_val *formats = yyjson_obj_get(proof, "formats");
+    bool valid = yyjson_arr_size(formats) == 2 &&
+                 yyjson_equals_str(yyjson_arr_get(formats, 0), "HV1") &&
+                 yyjson_equals_str(yyjson_arr_get(formats, 1), "HV2") &&
+                 yyjson_get_int(yyjson_obj_get(proof, "order_lemma_slots")) == 16;
+    yyjson_doc_free(doc);
+    cbm_free(CBM_MEM_CLASS_OTHER, raw);
+    ASSERT(valid);
+    PASS();
+}
+
 TEST(verify_profiles_and_source) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     ASSERT_NOT_NULL(srv);
@@ -174,6 +189,129 @@ TEST(verify_compare_invalid_contract) {
     free(result);
     cbm_mcp_server_free(srv);
     ASSERT_EQ(status, 3);
+    PASS();
+}
+
+TEST(verify_ordered_splits) {
+    const char request[] =
+        "\"language\":\"c\",\"symbol\":\"f\",\"source\":\"int f(int x,int y){return x;}\","
+        "\"requires\":\"x!=0 && y!=0 && x!=1 && y!=1 && x!=2\",\"ensures\":\"result<=x\"";
+    char args[4096];
+    snprintf(args, sizeof(args), "{\"action\":\"check\",%s,\"hint\":\"split 2,1\"}", request);
+    char *raw = cbm_verify(NULL, NULL, args);
+    yyjson_doc *doc = raw ? yyjson_read(raw, strlen(raw), 0) : NULL;
+    const char *proof = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "certificate"));
+    const char *prefix = proof ? strstr(proof, "S05S04") : NULL;
+    bool ok = prefix && strstr(prefix + 6, "S04");
+    if (ok)
+        snprintf(args, sizeof(args), "{\"action\":\"replay\",%s,\"certificate\":\"%s\"}", request,
+                 proof);
+    yyjson_doc_free(doc);
+    cbm_free(CBM_MEM_CLASS_OTHER, raw);
+    ASSERT(ok);
+    ASSERT(verdict_is(NULL, args, "verdict", "PROVEN"));
+    snprintf(args, sizeof(args), "{\"action\":\"check\",%s,\"hint\":\"split 4,3,2,1\"}", request);
+    ASSERT(verdict_is(NULL, args, "verdict", "PROVEN"));
+    const char *bad[] = {"split 1,1", "split 1,",        "split 1, 2",  "split 2,01",
+                         "split 1,6", "split 1,2,3,4,5", "split 1,2,1", "split 1,,2"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        snprintf(args, sizeof(args), "{\"action\":\"check\",%s,\"hint\":\"%s\"}", request, bad[i]);
+        ASSERT(verdict_is(NULL, args, "status", "input_error"));
+    }
+    PASS();
+}
+
+TEST(verify_split_last_arm) {
+    ASSERT(verdict_is(
+        NULL,
+        "{\"action\":\"check\",\"language\":\"c\",\"symbol\":\"f\","
+        "\"source\":\"int f(int x,int y){if(x>0){if(y>0)return 1;}return 0;}\","
+        "\"requires\":\"x!=0 && y!=0\",\"hint\":\"split 2,1\",\"ensures\":\"result==0\"}",
+        "verdict", "DISPROVEN"));
+    PASS();
+}
+
+TEST(verify_split_hint) {
+    const char request[] =
+        "\"language\":\"c\",\"symbol\":\"f\",\"source\":\"int f(int x){return x;}\","
+        "\"requires\":\"x!=0 && x>=-10\",\"ensures\":\"result<=x\"";
+    char args[2048];
+    snprintf(args, sizeof(args), "{\"action\":\"check\",%s,\"hint\":\"split 1\"}", request);
+    char *raw = cbm_verify(NULL, NULL, args);
+    yyjson_doc *doc = raw ? yyjson_read(raw, strlen(raw), 0) : NULL;
+    const char *proof = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "certificate"));
+    bool split = proof && strstr(proof, "S02");
+    if (split)
+        snprintf(args, sizeof(args), "{\"action\":\"replay\",%s,\"certificate\":\"%s\"}", request,
+                 proof);
+    yyjson_doc_free(doc);
+    cbm_free(CBM_MEM_CLASS_OTHER, raw);
+    ASSERT(split);
+    ASSERT(verdict_is(NULL, args, "verdict", "PROVEN"));
+    const char *bad[] = {"split 0",  "split 2",  "split 3",       "split 01",
+                         "split -1", "split 1 ", "split 1; skip", "split 10000"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i) {
+        snprintf(args, sizeof(args), "{\"action\":\"check\",%s,\"hint\":\"%s\"}", request, bad[i]);
+        ASSERT(verdict_is(NULL, args, "status", "input_error"));
+    }
+    ASSERT(verdict_is(NULL,
+                      "{\"action\":\"check\",\"language\":\"c\",\"symbol\":\"f\","
+                      "\"source\":\"int f(int x){return x;}\",\"requires\":\"x!=0\","
+                      "\"hint\":\"split 1\",\"ensures\":\"result<0\"}",
+                      "verdict", "DISPROVEN"));
+    PASS();
+}
+
+#define NULL_CLAIM(body, pre, post)                                                             \
+    "{\"action\":\"check\",\"language\":\"c\",\"symbol\":\"f\","                                \
+    "\"source\":\"int f(int *p,int n){" body "}\",\"requires\":\"" pre "\",\"ensures\":\"" post \
+    "\"}"
+TEST(verify_c_nullness) {
+    ASSERT(verdict_is(NULL, NULL_CLAIM("if(!p)return 0;return n;", "n>=0", "result>=0"), "verdict",
+                      "PROVEN"));
+    ASSERT(verdict_is(NULL, NULL_CLAIM("if(p)return n;return 0;", "p!=0", "result==n"), "profile",
+                      "c.nullness.i32.v1"));
+    ASSERT(verdict_is(NULL, NULL_CLAIM("return 0==p ? n : 1;", "p==0", "result==n"), "verdict",
+                      "PROVEN"));
+    char *raw =
+        cbm_verify(NULL, NULL, NULL_CLAIM("if(p!=0)return 1;return 0;", "true", "result==1"));
+    yyjson_doc *doc = raw ? yyjson_read(raw, strlen(raw), 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *inputs = yyjson_obj_get(yyjson_obj_get(root, "witness"), "inputs");
+    bool ok = yyjson_equals_str(yyjson_obj_get(root, "verdict"), "DISPROVEN") &&
+              yyjson_equals_str(yyjson_obj_get(inputs, "p"), "null");
+    yyjson_doc_free(doc);
+    cbm_free(CBM_MEM_CLASS_OTHER, raw);
+    ASSERT(ok);
+    PASS();
+}
+
+TEST(verify_c_nullness_limits) {
+    const char *unsupported[] = {NULL_CLAIM("if(p)return *p;return 0;", "p!=0", "result==0"),
+                                 NULL_CLAIM("return p[0];", "true", "result==0"),
+                                 NULL_CLAIM("return p;", "true", "result==0"),
+                                 NULL_CLAIM("if(p==n)return 1;return 0;", "true", "result<=1"),
+                                 NULL_CLAIM("if(p>0)return 1;return 0;", "true", "result<=1"),
+                                 NULL_CLAIM("if(p==1)return 1;return 0;", "true", "result<=1"),
+                                 NULL_CLAIM("if(p+1)return 1;return 0;", "true", "result<=1"),
+                                 NULL_CLAIM("if(p==NULL)return 0;return n;", "true", "result==n")};
+    for (size_t i = 0; i < sizeof(unsupported) / sizeof(*unsupported); ++i)
+        ASSERT(verdict_is(NULL, unsupported[i], "status", "unsupported"));
+    ASSERT(verdict_is(NULL, NULL_CLAIM("return n;", "p>0", "result==n"), "status", "input_error"));
+    ASSERT(verdict_is(NULL, NULL_CLAIM("return n;", "true", "result==old(p)"), "status",
+                      "input_error"));
+    PASS();
+}
+
+TEST(verify_go_scalar) {
+    const char *valid =
+        "{\"action\":\"check\",\"language\":\"go\",\"symbol\":\"f\","
+        "\"source\":\"func f(x int32) int32 {return x}\",\"ensures\":\"result > 0\"}";
+    ASSERT(verdict_is(NULL, valid, "verdict", "DISPROVEN"));
+    const char *unsupported =
+        "{\"action\":\"check\",\"language\":\"go\",\"symbol\":\"f\","
+        "\"source\":\"func f(x int32) int32 {return x+1}\",\"ensures\":\"result > x\"}";
+    ASSERT(verdict_is(NULL, unsupported, "status", "unsupported"));
     PASS();
 }
 
@@ -384,6 +522,7 @@ SUITE(verify) {
     RUN_TEST(verify_difference_guard);
     RUN_TEST(verify_word_source);
     RUN_TEST(verify_local_merge);
+    RUN_TEST(verify_order_lemma_capabilities);
     RUN_TEST(verify_profiles_and_source);
     RUN_TEST(verify_conditional_fallback);
     RUN_TEST(verify_inductive_source);
@@ -391,6 +530,12 @@ SUITE(verify) {
     RUN_TEST(verify_parameter_drift);
     RUN_TEST(verify_profile_drift);
     RUN_TEST(verify_compare_invalid_contract);
+    RUN_TEST(verify_ordered_splits);
+    RUN_TEST(verify_split_last_arm);
+    RUN_TEST(verify_split_hint);
+    RUN_TEST(verify_c_nullness);
+    RUN_TEST(verify_c_nullness_limits);
+    RUN_TEST(verify_go_scalar);
     RUN_TEST(verify_four_profiles_replay);
     RUN_TEST(verify_declines_ambiguous_request);
     RUN_TEST(verify_indexed_snapshot);

@@ -259,6 +259,9 @@ const char *hv_bind_formula(hv_buffer *b, const hv_program *p, const hv_formula 
 typedef struct {
     const char *cursor, *end;
     int steps, returns;
+    bool compact, used;
+    unsigned next;
+    const char *lemmas[16];
 } hv_reader;
 
 static bool read_hex(hv_reader *r, int width, uint32_t *value) {
@@ -380,7 +383,28 @@ static bool check_sum(hv_reader *r, const hv_context *ctx) {
     return constant > 0;
 }
 
-/* Check the tree S(index, x<y proof, x>y proof) | C(sum proof). Changing
+/* An HV2 slot stores only the bytes of a previously checked literal sum.
+ * Read the directed premise indices against the CURRENT local context.
+ * No reference can name another reference, an unchecked sum or a future
+ * node. The certificate buffer is immutable for the duration of replay. */
+static bool check_order_term(hv_reader *r, const hv_context *ctx, char tag) {
+    if (tag == 'C') {
+        const char *start = r->cursor;
+        if (!check_sum(r, ctx))
+            return false;
+        if (r->compact)
+            r->lemmas[r->next++ % 16] = start;
+        return true;
+    }
+    uint32_t slot;
+    if (!r->compact || tag != 'L' || !read_hex(r, 1, &slot) || !r->lemmas[slot])
+        return false;
+    hv_reader local = {.cursor = r->lemmas[slot], .end = r->cursor};
+    r->used = true;
+    return check_sum(&local, ctx);
+}
+
+/* Check the tree S(index, x<y proof, x>y proof) | C(sum proof) | L(slot). Changing
  * an NE premise is local to the split. Every exit restores the outer scope
  * on success, and any error abandons the entire request. */
 static bool check_leaf(hv_reader *r, hv_context *ctx) {
@@ -396,7 +420,7 @@ static bool check_leaf(hv_reader *r, hv_context *ctx) {
             ctx->facts[i].op = HV_LT;
             continue;
         }
-        if (tag != 'C' || !check_sum(r, ctx))
+        if (!check_order_term(r, ctx, tag))
             return false;
         while (depth && ctx->facts[split[depth - 1]].op == HV_GT)
             ctx->facts[split[--depth]].op = HV_NE;
@@ -521,13 +545,17 @@ static const char *read_certificate(hv_buffer *output, const char *replay, hv_re
 hv_answer hv_check_certificate(const hv_program *p, const hv_contract *c, const char *replay) {
     hv_buffer output = {0};
     const char *error = hv_bind_statement(&output, p, c);
+    bool compact = replay && !strncmp(replay, "HV2", 3);
+    if (!error && compact)
+        output.data[2] = '2';
     hv_reader r;
     if (!error)
         error = read_certificate(&output, replay, &r);
     if (error)
         return hv_unknown(&output, error);
     hv_answer answer = {0};
-    if (!verify_body(&r, p, c, &answer))
+    r.compact = compact;
+    if (!verify_body(&r, p, c, &answer) || (compact && !r.used))
         return hv_unknown(&output,
                           r.steps > HV_VISITS ? "replay budget exceeded" : "invalid certificate");
     answer.certificate = output.data;
