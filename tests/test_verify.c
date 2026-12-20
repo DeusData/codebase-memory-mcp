@@ -267,6 +267,15 @@ TEST(verify_indexed_snapshot) {
     const char *request = "{\"action\":\"check\",\"language\":\"c\",\"file\":\"f.c\",\"symbol\":"
                           "\"f\",\"ensures\":\"result == x\"}";
     ASSERT(verdict_is(s, request, "verdict", "PROVEN"));
+    const char *mixed =
+        "{\"action\":\"compare\",\"file\":\"f.c\",\"base_source\":\"int f(int x){return x;}\","
+        "\"contract\":\"{\\\"schema\\\":1,\\\"id\\\":\\\"identity\\\","
+        "\\\"subject\\\":{\\\"language\\\":\\\"c\\\",\\\"symbol\\\":\\\"f\\\","
+        "\\\"signature\\\":\\\"int(int)\\\",\\\"file\\\":\\\"f.c\\\"},"
+        "\\\"profile\\\":\\\"c.i32.pure.v1\\\",\\\"writes\\\":[],\\\"termination\\\":"
+        "\\\"partial\\\","
+        "\\\"requires\\\":[\\\"true\\\"],\\\"ensures\\\":[\\\"result == x\\\"]}\"}";
+    ASSERT(verdict_is(s, mixed, "status", "input_error"));
     ASSERT_EQ(th_write_file(TH_PATH(dir, "f.c"), "int f(int x){return 0;}\n"), 0);
     ASSERT(verdict_is(s, request, "status", "stale"));
     safe_str_free(&project.root_path);

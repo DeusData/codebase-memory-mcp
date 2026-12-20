@@ -809,7 +809,7 @@ static const tool_def_t TOOLS[] = {
      "Replay existing certificates or explain source proofs. Requires the original claim and "
      "evidence.",
 #else
-     "Check contracts, loops, graph rules, protocols and composition.",
+     "Verify source, graph and model claims.",
 #endif
      "{\"type\":\"object\",\"properties\":{"
      "\"action\":{\"type\":\"string\",\"enum\":" CBM_VERIFY_ACTIONS_JSON "},"
@@ -820,6 +820,8 @@ static const tool_def_t TOOLS[] = {
      "\"symbol\":{\"type\":\"string\"},"
      "\"source\":{\"type\":\"string\"},"
      "\"invariant\":{\"type\":\"string\"},"
+     "\"contract\":{\"type\":\"string\"},"
+     "\"base_contract\":{\"type\":\"string\"},"
      "\"requires\":{\"type\":\"string\"},"
      "\"ensures\":{\"type\":\"string\"},"
      "\"certificate\":{\"type\":\"string\"},"

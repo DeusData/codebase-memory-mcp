@@ -181,6 +181,54 @@ To isolate a function in a larger file, supply its exact `qualified_name` from `
 
 This yields `subject: model`. The selected span must be unique and non-overlapping. Surrounding declarations are excluded. The containing file may be up to 4 MiB. The selected span, whole-function source or lifecycle model must fit 64 KiB.
 
+## Use a versioned contract
+
+Use a schema 1 document to express multiple guarantees, Boolean combinations or a stable claim identity. A contract covers one pure acyclic i32 function, including supported local assignments. This one specifies a clamp.
+
+~~~json
+{
+  "schema": 1,
+  "id": "limit.bound",
+  "subject": {
+    "language": "c",
+    "symbol": "limit",
+    "signature": "int(int,int)",
+    "parameters": ["i", "n"]
+  },
+  "profile": "c.i32.pure.v1",
+  "requires": ["true"],
+  "ensures": ["i > n => result == n", "!(i > n) => result == old(i)"],
+  "writes": [],
+  "termination": "total"
+}
+~~~
+
+Save the document as `limit.contract.json`. Both the CLI and MCP take its text as the string field `contract`. This shell example prepares a request using a local sidecar.
+
+~~~sh
+python3 - <<'EXAMPLE' > request.json
+import json
+from pathlib import Path
+print(json.dumps(dict(action="check", contract=Path("limit.contract.json").read_text(),
+                      source="int limit(int i,int n){if(i>n)return n;return i;}")))
+EXAMPLE
+codebase-memory-mcp cli verify --args-file request.json
+~~~
+
+For indexed input, replace `source` with `project` and `file`, and repeat the exact file path in `subject.file`. A path in the document never initiates a read. Optionally pin the ordered input names in `subject.parameters`. Use the profile type for the return and every argument in the signature, with no spaces.
+
+| Language | Profile | Two-argument signature |
+|---|---|---|
+| C | `c.i32.pure.v1` | `int(int,int)` |
+| Python | `python.i32.pure.v1` | `int(int,int)` |
+| Rust | `rust.i32.pure.v1` | `i32(i32,i32)` |
+| TypeScript | `typescript.i32.pure.v1` | `number(number,number)` |
+
+- `requires` and `ensures` each contain one to sixteen expressions. Every element must hold. The postcondition must mention `result`. The symbols `old`, `true`, `false` and `result` are reserved. Keep assertions inside the document. Top-level assertions and loop invariants cannot be mixed into it.
+- Comparisons use mathematical order on signed i32 terms. Boolean operators in descending precedence are `!`, `&&`, `||` and right-associative `=>`. Parentheses, `true`, `false` and the entry value `old(name)` are supported. The verifier expands the input domain and the negation of the guarantee into alternatives. Each alternative is a conjunction of comparisons. The `explain` response lists both sets of clauses.
+- `writes` must be empty. Local copies do not write outside this function. `termination` is `partial` or `total`. A total claim uses the acyclic control-flow check and definedness obligations. Every admitted input must reach a defined return before the checker will accept a Boolean proof or refutation. A single valid witness suffices for a refutation in the original scalar profile.
+- Limits are 16 KiB per document and 4,096 bytes per combined side, including grouping added around array elements. Each side permits 1,024 syntax nodes, 32 nesting levels, 65,536 expansion steps, and 32 alternatives with at most 16 comparisons each. Inconsistent domains stay open. Claims exceeding the limits remain unproved.
+
 ### Compare an edit
 
 Use `base_source` for the original function and `source` or `file` for the candidate. Both are checked against the same contract. This example returns `change: regressed`.
@@ -197,6 +245,14 @@ Use `base_source` for the original function and `source` or `file` for the candi
 ~~~
 
 Inspect both `base` and `candidate`. A `lost_proof` means the candidate is open. A `signature_changed` result flags a changed ordered parameter list. A `profile_changed` result flags a change of proof profile, including integer width, signedness or wrapping mode. Both forms of drift prevent a successful CLI comparison. A `preserved` result covers just the requested contract. Use ledger runs to compare isolated indexed models.
+
+### Check a replacement contract
+
+Pass `base_contract` and `contract` as document strings alongside `base_source` and the candidate input to `compare`. Each body is checked against its own contract. Use an inline document for the baseline. For a file-bound candidate the baseline document is required. Pin identical ordered parameter names for both documents. Up to seven inputs are supported for compatibility. The remaining i32 slot ranges over all possible results.
+
+The separate `compatibility` result checks that every old input satisfies the new precondition and that every result permitted by the new contract on an old input satisfies the original postcondition. The same claim ID, symbol, types, profile and effect restrictions are required. Changing a total guarantee to partial blocks approval. The checker also requires a feasible result under the new guarantee on the old domain. An impossible replacement stays open. If the candidate fails a changed but compatible contract, the comparison reports `candidate_refuted`. A `stronger_precondition` countermodel shows an input that would become illegal. A `weaker_postcondition` countermodel shows a newly permitted return value. The latter is a specification example and may be unreachable in either implementation.
+
+Replay an `HR1` certificate with `action` set to `replay`, both original document strings and `compatibility.certificate` as `certificate`. Omit the bodies. Include the same top-level `file` for an indexed candidate. Replay the two separate body certificates with their respective original inputs. The CLI reports a comparison gap with exit 2 even when both bodies pass individually. Replaying a checked contract countermodel directly reports exit 1.
 
 ## Check a graph rule
 
@@ -293,11 +349,19 @@ Each claim can list `"depends_on":["upper"]` alongside `request`. This gates eli
 
 Use unique run and claim IDs of 1–64 ASCII letters, digits, periods, underscores or hyphens. Unknown dependencies and cycles are rejected. Limits are 64 claims, 2 MiB per manifest, 8 MiB of certificates per run and 256 MiB per ledger.
 
+### Read the run scorecard
+
+The `scorecard` counts requested, proven, refuted and unknown claims before policy checks. `eligible` counts proofs that also meet policy and dependency requirements. The legacy top-level `proven` count equals `scorecard.eligible`. `blocked` counts claims with an ineligible dependency. `statuses`, `unknown_by_status` and `subjects` describe final responses. `unreported_subjects` counts responses without a resolved subject.
+
+Compare `replay_attempts` to `replay_successes`. A stale certificate can trigger a fresh proof. `dependency_invalidations` counts each otherwise reusable claim skipped because a direct or transitive dependency changed. `policy_drift` takes precedence over `assumption_drift`. `removed` counts missing requirements and `evidence_bytes` counts stored proof and witness bytes. The ledger conservatively flags edited contract text, even if a separate substitution check proves compatibility.
+
 ## Native proof reference
 
 | Certificate | Replay rule | Binding dependencies |
 |---|---|---|
 | `HV1` | Check a feasible input. Check any return offset for definedness. At every return, substitute the returned term into the negated goal. Split disequalities and check that directed integer inequalities sum to a contradiction. For a refutation, replay the concrete input through the typed blocks | Source bytes, language, symbol, contract, profile, typed blocks and indexed input identity when present |
+| `HF1` | Check one admissible input, definedness on every input case and return path, and a contradiction for each possible violation or a concrete violating execution | Exact contract document and source, typed program, input clauses and negated postcondition clauses |
+| `HR1` | Check domain inclusion and preservation of guarantees for a universally quantified result. A domain failure ends the check before the second implication | Both exact documents in baseline and candidate order, followed by typed formula proofs |
 | `HS1` | Rebuild original control flow and SSA versions. Validate all incoming definitions and both signed subtraction bounds when present. Specialize each join by predecessor and check the resulting scalar proof | Exact source, contract, profile and scalar statement after substitution |
 | `HW1` | Read one lowercase hexadecimal result of width/4 digits per admitted input in ascending order. Verify every operation and the final proof marker or first counterexample | Source claim, width, signedness, arithmetic mode, operation, operand, parameter, line and contract |
 | `HL1` | Check a feasible input, invariant initiation and preservation, update range, progress and both exit cases. Replay a witness using its first exit and the preceding guard when present | Source identity, contract, exact invariant text, typed guard, signed step and line numbers |

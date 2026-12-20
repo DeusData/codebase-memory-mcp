@@ -14,6 +14,9 @@
 #include "verify/loop.h"
 #include "verify/word.h"
 #include "verify/ssa.h"
+#include "verify/document.h"
+#include "verify/refine.h"
+#include "verify/formula.h"
 #include <stdlib.h>
 #include <string.h>
 #include <yyjson/yyjson.h>
@@ -43,6 +46,13 @@ static const char capabilities[] =
     "\"scope\":{\"encoding\":\"JSON object "
     "string\",\"roles\":[\"from\",\"to\",\"via\",\"exclude\"],"
     "\"selectors\":[\"qualified name\",\"prefix.*\"],\"max_selectors\":32,\"max_bytes\":8192},"
+    "\"contract\":{\"schema\":1,\"encoding\":\"JSON object string\","
+    "\"profiles\":[\"c.i32.pure.v1\",\"python.i32.pure.v1\",\"rust.i32.pure.v1\",\"typescript.i32."
+    "pure.v1\"],"
+    "\"operators\":[\"!\",\"&&\",\"||\",\"=>\"],\"writes\":[],\"termination\":[\"partial\","
+    "\"total\"],"
+    "\"bytes\":16384,\"expression_bytes\":4096,\"clauses\":32,\"atoms_per_clause\":16},"
+    "\"compatibility\":{\"max_parameters\":7,\"requires_ordered_names\":true,\"version\":\"HR1\"},"
     "\"actions\":" CBM_VERIFY_ACTIONS_JSON ","
 #ifdef CBM_VERIFY_REPLAY_ONLY
     "\"replay_only\":true,"
@@ -60,9 +70,9 @@ static bool eq(const char *a, const char *b) {
 
 static bool same_field_set(yyjson_val *obj, bool graph) {
     static const char *const common[] = {"project", "action", "certificate", "format"};
-    static const char *const scalar[] = {"language",    "symbol",         "source",
-                                         "file",        "requires",       "ensures",
-                                         "base_source", "qualified_name", "invariant"};
+    static const char *const scalar[] = {"language",  "symbol",   "source",       "file",
+                                         "requires",  "ensures",  "base_source",  "qualified_name",
+                                         "invariant", "contract", "base_contract"};
     static const char *const structural[] = {"rule", "edge_type", "from", "to", "via", "scope"};
     const char *const *keys = graph ? structural : scalar;
     size_t count = (graph ? sizeof(structural) : sizeof(scalar)) / sizeof(*keys);
@@ -129,6 +139,8 @@ typedef struct {
     const char *qn, *file_digest, *store_generation;
     const char *invariant;
     const hv_induction *induction;
+    const hv_document *document;
+    hv_formula *formula;
     const hv_word *word;
     hv_ssa *ir;
     char word_profile[48];
@@ -138,6 +150,8 @@ typedef struct {
 } source_claim;
 
 static const char *profile(const source_claim *q) {
+    if (q->document)
+        return q->document->profile;
     if (q->word)
         return q->word_profile;
     if (q->ir)
@@ -146,6 +160,8 @@ static const char *profile(const source_claim *q) {
 }
 
 static const char *envelope(const source_claim *q) {
+    if (q->document)
+        return "HF1.";
     if (q->word)
         return "HW1.";
     if (q->ir)
@@ -184,6 +200,10 @@ static void bind_claim(source_claim *q) {
     cbm_sha256_init(&ctx);
     for (size_t i = 0; i < sizeof(parts) / sizeof(*parts); i++)
         cbm_sha256_update(&ctx, parts[i], strlen(parts[i]) + 1);
+    if (q->document) {
+        const char *text = q->document->encoded;
+        cbm_sha256_update(&ctx, text, strlen(text) + 1);
+    }
     if (q->induction) {
         const char *hint = q->invariant ? q->invariant : "";
         cbm_sha256_update(&ctx, hint, strlen(hint) + 1);
@@ -215,11 +235,49 @@ static bool describe_term(yyjson_mut_doc *d, yyjson_mut_val *row, const hv_progr
                           const char *key, hv_term t) {
     if (t.var == HV_CONST)
         return yyjson_mut_obj_add_int(d, row, key, t.value);
+    if (t.var == HV_RESULT)
+        return yyjson_mut_obj_add_str(d, row, key, "result");
     return yyjson_mut_obj_add_str(d, row, key, p->names[t.var]) &&
            (!t.value || yyjson_mut_obj_add_int(d, row, "offset", t.value));
 }
 
 static const char *const ops[] = {"==", "!=", "<", "<=", ">", ">="};
+
+static bool describe_dnf(yyjson_mut_doc *d, yyjson_mut_val *o, const char *name,
+                         const hv_program *p, const hv_dnf *f) {
+    yyjson_mut_val *cases = yyjson_mut_obj_add_arr(d, o, name);
+    if (!cases)
+        return false;
+    for (int i = 0; i < f->count; i++) {
+        const hv_clause *clause = &f->clauses[i];
+        yyjson_mut_val *facts = yyjson_mut_arr(d);
+        if (!facts || !yyjson_mut_arr_add_val(cases, facts))
+            return false;
+        for (int j = 0; j < clause->count; j++) {
+            const hv_pred *a = &clause->atoms[j];
+            yyjson_mut_val *fact = yyjson_mut_obj(d);
+            if (!fact || !yyjson_mut_arr_add_val(facts, fact) ||
+                !describe_term(d, fact, p, "left", a->left) ||
+                !yyjson_mut_obj_add_str(d, fact, "operator", ops[a->op]) ||
+                !describe_term(d, fact, p, "right", a->right))
+                return false;
+        }
+    }
+    return true;
+}
+
+static bool describe_contract(yyjson_mut_doc *d, yyjson_mut_val *o, const source_claim *q,
+                              const hv_program *p, bool detail) {
+    const hv_document *spec = q->document;
+    return yyjson_mut_obj_add_str(d, o, "claim_id", spec->id) &&
+           yyjson_mut_obj_add_str(d, o, "signature", spec->signature) &&
+           yyjson_mut_obj_add_str(d, o, "termination", spec->total ? "proven" : "partial") &&
+           yyjson_mut_obj_add_arr(d, o, "writes") &&
+           yyjson_mut_obj_add_int(d, o, "input_cases", q->formula->pre.count) &&
+           yyjson_mut_obj_add_int(d, o, "violation_cases", q->formula->bad.count) &&
+           (!detail || (describe_dnf(d, o, "input_clauses", p, &q->formula->pre) &&
+                        describe_dnf(d, o, "violation_clauses", p, &q->formula->bad)));
+}
 
 static bool describe_induction(yyjson_mut_doc *d, yyjson_mut_val *o, const hv_program *p,
                                const source_claim *q) {
@@ -319,12 +377,13 @@ static char *report(const source_claim *q, const hv_program *p, const hv_contrac
         yyjson_mut_obj_add_int(d, o, "steps", a->steps) &&
         yyjson_mut_obj_add_bool(d, o, "replay", replay) &&
         (a->verdict != HV_DISPROVEN || witness(d, o, p, a, q)) &&
+        (!q->document || describe_contract(d, o, q, p, detail)) &&
         (!detail || !q->ir || hv_describe_ssa(q->ir, d, o)) &&
         (q->word ? describe_word(d, o, q->word)
          : q->induction
              ? describe_induction(d, o, p, q)
              : !detail || (explain(d, o, p) &&
-                           (hv_describe_flow(p, contract, d, o) ||
+                           (q->document || hv_describe_flow(p, contract, d, o) ||
                             yyjson_mut_obj_add_str(d, o, "analysis_status", "unavailable")))) &&
         yyjson_mut_obj_add_str(d, o, "evidence", a->verdict == HV_PROVEN ? "proof" : "witness") &&
         yyjson_mut_obj_add_str(d, o, "certificate", cert)) {
@@ -346,6 +405,21 @@ static const char *failure_status(const char *reason, bool replay) {
                      strstr(reason, "by zero") || strstr(reason, "invalid shift count"))))
         return "definedness_unknown";
     return replay ? "invalid_evidence" : "open";
+}
+
+static bool defined_guards(const source_claim *q, const hv_program *p, const hv_contract *c) {
+    if (!q->ir)
+        return true;
+    if (!q->document)
+        return hv_defined_guards(q->ir, p, c);
+    const hv_dnf *pre = &q->formula->pre;
+    for (int i = 0; i < pre->count; i++) {
+        hv_contract part = {.count = pre->clauses[i].count};
+        memcpy(part.requires_list, pre->clauses[i].atoms, sizeof(part.requires_list));
+        if (!hv_defined_guards(q->ir, p, &part))
+            return false;
+    }
+    return true;
 }
 
 static char *check_source(source_claim q, hv_program *p, const char *cert, bool detail) {
@@ -388,9 +462,18 @@ static char *check_source(source_claim q, hv_program *p, const char *cert, bool 
         return unknown(eq(status, "open") ? "unsupported" : status, reason);
     }
     hv_contract c = {0};
-    if (!hv_parse_contract(p, q.pre, q.post, &c, reason, sizeof(reason)))
+    if (q.document) {
+        if (q.induction || q.word)
+            return unknown("unsupported", "schema 1 requires an acyclic pure i32 function");
+        if (!hv_document_matches(q.document, p))
+            return unknown("input_error", "contract signature or ordered parameters do not match");
+        if (!hv_parse_formula(p, q.pre, q.post, q.formula, reason, sizeof(reason))) {
+            const char *status = failure_status(reason, false);
+            return unknown(eq(status, "open") ? "input_error" : status, reason);
+        }
+    } else if (!hv_parse_contract(p, q.pre, q.post, &c, reason, sizeof(reason)))
         return unknown("input_error", reason);
-    if (q.ir && !hv_defined_guards(q.ir, p, &c))
+    if (!defined_guards(&q, p, &c))
         return unknown("definedness_unknown",
                        "cannot establish signed i32 subtraction without overflow");
     if (q.invariant && (!q.induction || !hv_parse_invariant(p, q.invariant, &spec)))
@@ -413,7 +496,8 @@ static char *check_source(source_claim q, hv_program *p, const char *cert, bool 
     }
     hv_answer a;
     if (cert)
-        a = q.word        ? hv_check_word(p, &c, q.word, cert)
+        a = q.document    ? hv_check_formula(p, q.formula, cert)
+            : q.word      ? hv_check_word(p, &c, q.word, cert)
             : q.induction ? hv_check_loop(p, &c, q.induction, cert, &q.loop_detail)
                           : hv_check_certificate(p, &c, cert);
 #ifdef CBM_VERIFY_REPLAY_ONLY
@@ -421,7 +505,8 @@ static char *check_source(source_claim q, hv_program *p, const char *cert, bool 
         return unknown("input_error", "replay build requires a certificate");
 #else
     else
-        a = q.word        ? hv_solve_word(p, &c, q.word, NULL)
+        a = q.document    ? hv_solve_formula(p, q.formula, NULL)
+            : q.word      ? hv_solve_word(p, &c, q.word, NULL)
             : q.induction ? hv_solve_loop(p, &c, q.induction, NULL, &q.loop_detail)
                           : hv_solve(p, &c, NULL);
 #endif
@@ -449,13 +534,21 @@ static char *evaluate(source_claim q, const char *cert, bool detail) {
 
 /* Comparison checks both bodies against the same requirement. No caller-supplied
  * baseline verdict or inferred summary is accepted as evidence. */
-static char *compare(source_claim q, const char *base) {
+static char *compare(source_claim q, const char *base, const hv_document *previous) {
     source_claim before = q;
     before.source = base;
     before.file = NULL;
     before.generation = NULL;
     before.store_generation = NULL;
     before.file_digest = NULL;
+    before.start_line = 0;
+    if (previous) {
+        before.document = previous;
+        before.language = previous->language;
+        before.symbol = previous->symbol;
+        before.pre = previous->pre;
+        before.post = previous->post;
+    }
     char *a = evaluate(before, NULL, false);
     char *b = evaluate(q, NULL, false);
     yyjson_doc *old = a ? yyjson_read(a, strlen(a), 0) : NULL;
@@ -483,6 +576,17 @@ static char *compare(source_claim q, const char *base) {
     yyjson_mut_val *o = yyjson_mut_obj(d);
     yyjson_mut_doc_set_root(d, o);
     char *json = NULL;
+    if (previous) {
+        yyjson_mut_val *compatibility = yyjson_mut_obj_add_obj(d, o, "compatibility");
+        const char *relation =
+            compatibility ? hv_refine(previous, q.document, NULL, d, compatibility) : NULL;
+        if (!relation)
+            from = NULL;
+        else if (!eq(relation, "compatible"))
+            change = relation;
+        else if (eq(to, "DISPROVEN") && !eq(previous->encoded, q.document->encoded))
+            change = "candidate_refuted";
+    }
     if (from && to && yyjson_mut_obj_add_str(d, o, "change", change) &&
         yyjson_mut_obj_add_val(d, o, "base", yyjson_val_mut_copy(d, left)) &&
         yyjson_mut_obj_add_val(d, o, "candidate", yyjson_val_mut_copy(d, right)))
@@ -493,7 +597,25 @@ static char *compare(source_claim q, const char *base) {
     return json;
 }
 
-static char *source_request(cbm_store_t *store, const char *project, yyjson_val *obj) {
+typedef struct {
+    hv_document definition, previous;
+    hv_formula formula;
+} contract_input;
+
+static char *replay_relation(const contract_input *input, const char *cert) {
+    yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_mut_obj(d);
+    char *result = NULL;
+    if (o && hv_refine(&input->previous, &input->definition, cert, d, o)) {
+        yyjson_mut_doc_set_root(d, o);
+        result = yyjson_mut_write_opts(d, 0, cbm_json_writer_allocator(), NULL, NULL);
+    }
+    yyjson_mut_doc_free(d);
+    return result;
+}
+
+static char *source_body(cbm_store_t *store, const char *project, yyjson_val *obj,
+                         contract_input *input) {
     const char *action = field(obj, "action"), *cert = field(obj, "certificate");
     source_claim q = {.language = field(obj, "language"),
                       .symbol = field(obj, "symbol"),
@@ -504,7 +626,34 @@ static char *source_request(cbm_store_t *store, const char *project, yyjson_val 
                       .invariant = field(obj, "invariant"),
                       .pre = field(obj, "requires"),
                       .post = field(obj, "ensures")};
+    if (input) {
+        hv_document *definition = &input->definition;
+        if (q.pre || q.post || q.invariant ||
+            !hv_read_document(definition, field(obj, "contract"), q.file) ||
+            (q.language && !eq(q.language, definition->language)) ||
+            (q.symbol && !eq(q.symbol, definition->symbol)))
+            return unknown("input_error",
+                           "expected one schema 1 pure contract matching the subject");
+        q.language = definition->language;
+        q.symbol = definition->symbol;
+        q.pre = definition->pre;
+        q.post = definition->post;
+        q.document = definition;
+        q.formula = &input->formula;
+    }
     const char *base = field(obj, "base_source");
+    const char *prior = field(obj, "base_contract");
+    if (prior) {
+        if (!input || !hv_read_document(&input->previous, prior, NULL))
+            return unknown("input_error", "base_contract requires a matching inline document");
+        if (eq(action, "replay") && !q.source && !q.qn && !base)
+            return replay_relation(input, cert);
+        if (!eq(action, "compare"))
+            return unknown("input_error",
+                           "base_contract is only for comparisons or contract replay");
+    }
+    if (q.file && q.document && base && !prior)
+        return unknown("input_error", "indexed comparisons require an inline base_contract");
     if (q.qn && (!q.file || base || !*q.qn))
         return unknown("input_error",
                        "qualified_name requires one indexed model, use a ledger for comparisons");
@@ -517,7 +666,8 @@ static char *source_request(cbm_store_t *store, const char *project, yyjson_val 
         return unknown("input_error", "invariant must contain 1..4096 bytes");
     if (!q.pre)
         q.pre = "true";
-    if (strlen(q.symbol) >= HV_NAME || strlen(q.pre) > 4096 || strlen(q.post) > 512)
+    if (strlen(q.symbol) >= HV_NAME || strlen(q.pre) > 4096 ||
+        strlen(q.post) > (q.document ? 4096U : 512U))
         return unknown("input_error", "symbol or contract too long");
     hv_snapshot capture = {0};
     if (q.file) {
@@ -530,10 +680,22 @@ static char *source_request(cbm_store_t *store, const char *project, yyjson_val 
         q.start_line = capture.start_line;
         q.file_digest = capture.file_digest;
     }
-    char *out = base ? compare(q, base) : evaluate(q, cert, eq(action, "explain"));
+    char *out = base ? compare(q, base, prior ? &input->previous : NULL)
+                     : evaluate(q, cert, eq(action, "explain"));
     cbm_free(CBM_MEM_CLASS_OTHER, capture.source);
     cbm_free(CBM_MEM_CLASS_OTHER, capture.generation);
     return out;
+}
+
+static char *source_request(cbm_store_t *store, const char *project, yyjson_val *obj) {
+    if (!field(obj, "contract"))
+        return source_body(store, project, obj, NULL);
+    contract_input *input = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*input));
+    if (!input)
+        return unknown("checker_error", "contract allocation failed");
+    char *result = source_body(store, project, obj, input);
+    cbm_free(CBM_MEM_CLASS_OTHER, input);
+    return result;
 }
 
 static char *request(cbm_store_t *store, const char *project, yyjson_val *obj, const char *args) {
@@ -597,6 +759,7 @@ int cbm_verify_exit_status(const char *result) {
     const char *change = field(out, "change");
     const char *verdict = field(change ? yyjson_obj_get(out, "candidate") : out, "verdict");
     bool error = verification_error(out) ||
+                 verification_error(yyjson_obj_get(out, "compatibility")) ||
                  (change && (verification_error(yyjson_obj_get(out, "candidate")) ||
                              verification_error(yyjson_obj_get(out, "base"))));
     int rc = 3;
@@ -605,8 +768,7 @@ int cbm_verify_exit_status(const char *result) {
             rc = 0;
         else if (eq(verdict, "DISPROVEN"))
             rc = 1;
-        else if (eq(change, "baseline_open") || eq(change, "signature_changed") ||
-                 eq(change, "profile_changed"))
+        else if (change && !eq(change, "preserved") && !eq(change, "repaired"))
             rc = 2;
         else if (eq(verdict, "PROVEN"))
             rc = 0;

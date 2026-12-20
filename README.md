@@ -1165,7 +1165,7 @@ codebase-memory-mcp cli verify --action check --language c --symbol limit \
   --ensures 'result <= cap'
 ~~~
 
-The [verification guide](docs/HYBRID_VERIFICATION.md) covers supported syntax, replay, model assumptions, indexed functions and local comparisons.
+Use a [versioned contract](docs/HYBRID_VERIFICATION.md#use-a-versioned-contract) for Boolean conditions and stable claim IDs. [Compare replacement contracts](docs/HYBRID_VERIFICATION.md#check-a-replacement-contract) to catch stricter input requirements and weaker guarantees. The [verification guide](docs/HYBRID_VERIFICATION.md) also covers replay, model assumptions, indexed functions and the local ledger.
 
 ## Hybrid LSP
 

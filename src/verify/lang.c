@@ -679,9 +679,8 @@ static bool local_statement(reader *r, int depth) {
         if (!local_guard(r, s) || !local_body(r, depth + 1, line, column))
             return false;
         s->no = ir->count;
-        int other = r->line;
         if ((r->lang != PY_LANG || r->column == column) && take(r, "else")) {
-            if (!local_body(r, depth + 1, other, column))
+            if (!local_body(r, depth + 1, r->last_line, column))
                 return false;
             redirect(ir, s->yes, s->no);
         }

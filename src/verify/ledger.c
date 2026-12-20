@@ -32,6 +32,13 @@ typedef struct {
 } claim;
 
 typedef struct {
+    yyjson_mut_val *statuses, *unknown_by_status, *subjects;
+    int proven, refuted, unknown, unreported_subjects;
+    int replay_attempts, dependency_invalidations;
+    int policy_drift, assumption_drift;
+} scorecard;
+
+typedef struct {
     const char *run, *base, *project;
     cbm_store_t *store;
     claim items[CLAIM_LIMIT];
@@ -39,6 +46,7 @@ typedef struct {
     sqlite3 *db;
     yyjson_mut_doc *out;
     yyjson_mut_val *rows, *removed;
+    scorecard score;
     int proven, blocked, replayed, exit_code;
     char *generation;
     const char *error;
@@ -298,6 +306,11 @@ static void policy_hash(batch *b, claim *c, char *out) {
         hash_part(&hash, "@scope");
         hash_part(&hash, scope);
     }
+    const char *contract = str(c->request, "contract");
+    if (contract) {
+        hash_part(&hash, "@contract");
+        hash_part(&hash, contract);
+    }
     for (size_t i = 0; i < b->count; i++) {
         if (c->needs & (UINT64_C(1) << i))
             hash_part(&hash, b->items[i].id);
@@ -374,6 +387,31 @@ static bool persist(batch *b, claim *c, const evaluation *e) {
     return ok;
 }
 
+/* Only count accepted final results. Failed replay attempts are tracked
+ * separately and never inflate the verdict or status totals. Copy the
+ * key into the batch document, since verifier responses are short-lived. */
+static bool tally(batch *b, yyjson_mut_val *map, const char *name) {
+    if (!name || !*name || strlen(name) > ID_LIMIT)
+        return false;
+    yyjson_mut_val *value = yyjson_mut_obj_get(map, name);
+    if (value)
+        return yyjson_mut_set_uint(value, yyjson_mut_get_uint(value) + 1);
+    return yyjson_mut_obj_add(map, yyjson_mut_strcpy(b->out, name), yyjson_mut_uint(b->out, 1));
+}
+
+static bool record_result(batch *b, const evaluation *e, yyjson_val *o) {
+    scorecard *s = &b->score;
+    const char *subject = str(o, "subject");
+    s->proven += eq(e->verdict, "PROVEN");
+    s->refuted += eq(e->verdict, "DISPROVEN");
+    s->unknown += eq(e->verdict, "UNKNOWN");
+    s->unreported_subjects += !subject;
+    s->policy_drift += eq(e->change, "policy_drift");
+    s->assumption_drift += eq(e->change, "assumption_drift");
+    return tally(b, s->statuses, e->status) && (!subject || tally(b, s->subjects, subject)) &&
+           (!eq(e->verdict, "UNKNOWN") || tally(b, s->unknown_by_status, e->status));
+}
+
 static bool report(batch *b, claim *c, evaluation *e, yyjson_val *o) {
     bool proven = eq(e->verdict, "PROVEN"), refuted = eq(e->verdict, "DISPROVEN");
     if (e->drift)
@@ -401,7 +439,7 @@ static bool report(batch *b, claim *c, evaluation *e, yyjson_val *o) {
     b->blocked += e->blocked;
     yyjson_mut_val *row = yyjson_mut_obj(b->out);
     const char *reason = str(o, "reason");
-    return row && yyjson_mut_arr_add_val(b->rows, row) &&
+    return row && record_result(b, e, o) && yyjson_mut_arr_add_val(b->rows, row) &&
            yyjson_mut_obj_add_str(b->out, row, "id", c->id) &&
            yyjson_mut_obj_add_strcpy(b->out, row, "verdict", e->verdict) &&
            yyjson_mut_obj_add_strcpy(b->out, row, "status", e->status) &&
@@ -449,7 +487,14 @@ static bool evaluate(batch *b, claim *c, evaluation *e) {
     /* A stale binding or unusable cached artifact sends the candidate back
      * through ordinary verification, never through a cached verdict. */
     yyjson_doc *d = NULL;
-    if (e->old_certificate && !dirty && !e->drift) {
+    /* Dirty dependencies propagate through freshly checked descendants.
+     * Count each skipped cache candidate once, excluding new claims, absent
+     * certificates and policy edits that already preclude replay. */
+    bool candidate = e->old_certificate && !e->drift;
+    if (candidate && dirty)
+        b->score.dependency_invalidations++;
+    if (candidate && !dirty) {
+        b->score.replay_attempts++;
         d = verify_request(b, c, e->old_certificate);
         yyjson_val *o = yyjson_doc_get_root(d);
         if (!eq(str(o, "status"), "current") || !yyjson_is_true(yyjson_obj_get(o, "replay"))) {
@@ -510,13 +555,43 @@ static bool process_all(batch *b) {
     return true;
 }
 
+/* Keep the legacy top-level proven count as the number of eligible proofs.
+ * The scorecard separates raw verifier outcomes from gate eligibility. */
+static bool publish_scorecard(batch *b, yyjson_mut_val *root) {
+    const scorecard *s = &b->score;
+    yyjson_mut_doc *d = b->out;
+    yyjson_mut_val *o = yyjson_mut_obj_add_obj(d, root, "scorecard");
+    return o && yyjson_mut_obj_add_uint(d, o, "requested", b->count) &&
+           yyjson_mut_obj_add_int(d, o, "proven", s->proven) &&
+           yyjson_mut_obj_add_int(d, o, "refuted", s->refuted) &&
+           yyjson_mut_obj_add_int(d, o, "unknown", s->unknown) &&
+           yyjson_mut_obj_add_val(d, o, "statuses", s->statuses) &&
+           yyjson_mut_obj_add_val(d, o, "unknown_by_status", s->unknown_by_status) &&
+           yyjson_mut_obj_add_val(d, o, "subjects", s->subjects) &&
+           yyjson_mut_obj_add_int(d, o, "unreported_subjects", s->unreported_subjects) &&
+           yyjson_mut_obj_add_uint(d, o, "evidence_bytes", b->bytes) &&
+           yyjson_mut_obj_add_int(d, o, "replay_attempts", s->replay_attempts) &&
+           yyjson_mut_obj_add_int(d, o, "replay_successes", b->replayed) &&
+           yyjson_mut_obj_add_int(d, o, "dependency_invalidations", s->dependency_invalidations) &&
+           yyjson_mut_obj_add_int(d, o, "policy_drift", s->policy_drift) &&
+           yyjson_mut_obj_add_int(d, o, "assumption_drift", s->assumption_drift) &&
+           yyjson_mut_obj_add_uint(d, o, "removed", yyjson_mut_arr_size(b->removed)) &&
+           yyjson_mut_obj_add_int(d, o, "eligible", b->proven) &&
+           yyjson_mut_obj_add_int(d, o, "ineligible", (int)b->count - b->proven) &&
+           yyjson_mut_obj_add_int(d, o, "blocked", b->blocked);
+}
+
 static char *execute(batch *b, const char *path) {
     yyjson_mut_val *root = yyjson_mut_obj(b->out);
     yyjson_mut_doc_set_root(b->out, root);
     b->rows = yyjson_mut_obj_add_arr(b->out, root, "claims");
     b->removed = yyjson_mut_obj_add_arr(b->out, root, "removed");
+    b->score.statuses = yyjson_mut_obj(b->out);
+    b->score.unknown_by_status = yyjson_mut_obj(b->out);
+    b->score.subjects = yyjson_mut_obj(b->out);
     b->error = "ledger_unavailable_or_incompatible";
-    if (!b->rows || !b->removed || !open_ledger(b, path))
+    if (!b->rows || !b->removed || !b->score.statuses || !b->score.unknown_by_status ||
+        !b->score.subjects || !open_ledger(b, path))
         return NULL;
     b->error = "missing_or_incomplete_base";
     if (!baseline(b))
@@ -531,7 +606,8 @@ static char *execute(batch *b, const char *path) {
         !yyjson_mut_obj_add_int(b->out, root, "proven", b->proven) ||
         !yyjson_mut_obj_add_int(b->out, root, "blocked", b->blocked) ||
         !yyjson_mut_obj_add_int(b->out, root, "replayed", b->replayed) ||
-        !yyjson_mut_obj_add_int(b->out, root, "exit_code", b->exit_code))
+        !yyjson_mut_obj_add_int(b->out, root, "exit_code", b->exit_code) ||
+        !publish_scorecard(b, root))
         return NULL;
     char *out = yyjson_mut_write_opts(b->out, 0, cbm_json_writer_allocator(), NULL, NULL);
     if (out && !exec_fixed(b->db, "COMMIT")) {

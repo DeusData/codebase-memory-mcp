@@ -90,7 +90,7 @@ static hv_status solve_orders(hv_search *s, const hv_context *ctx, hv_buffer *ou
     const hv_difference *pred[HV_NODES] = {0};
     int64_t dist[HV_NODES] = {0};
     int last = -1;
-    /* At most 9 rounds times 322 edges of magnitude <= 2^32 per call.
+    /* At most 9 rounds times 2*HV_FACTS edges of magnitude <= 2^32 per call.
      * Even an inconsistent system cannot underflow a signed 64-bit distance. */
     for (int i = 0; i < nodes; i++) {
         last = -1;
@@ -166,8 +166,30 @@ typedef struct {
     int id, next;
 } hv_frame;
 
-static hv_status prove_paths(hv_search *s, const hv_program *p, const hv_contract *c,
-                             hv_context *ctx, hv_buffer *out) {
+static hv_status prove_return(hv_search *s, hv_context *ctx, hv_buffer *out, hv_term result,
+                              const hv_clause *bad, int count) {
+    int base = ctx->count;
+    if (result.var >= 0 && result.value) {
+        bool positive = result.value > 0;
+        ctx->facts[ctx->count++] = (hv_pred){
+            result, {HV_CONST, positive ? INT32_MAX : INT32_MIN}, positive ? HV_GT : HV_LT};
+        hv_status safety = solve_conjunction(s, ctx, out);
+        if (safety != CONTRADICTION)
+            return safety == WITNESS ? OUT_OF_RANGE : LIMIT;
+        ctx->count = base;
+    }
+    for (int j = 0; j < count; j++) {
+        hv_append_bad(ctx, &bad[j], result);
+        hv_status status = solve_conjunction(s, ctx, out);
+        if (status != CONTRADICTION)
+            return status;
+        ctx->count = base;
+    }
+    return CONTRADICTION;
+}
+
+static hv_status prove_paths(hv_search *s, const hv_program *p, hv_context *ctx, hv_buffer *out,
+                             const hv_clause *bad, int count) {
     int base = ctx->count;
     hv_frame path[HV_BLOCKS] = {{.id = p->entry}};
     int depth = 0;
@@ -178,18 +200,8 @@ static hv_status prove_paths(hv_search *s, const hv_program *p, const hv_contrac
         const hv_block *b = &p->blocks[frame->id];
         int i = base + depth;
         if (b->is_return) {
-            ctx->count = i + 1;
-            hv_term result = b->result;
-            if (result.var >= 0 && result.value) {
-                bool positive = result.value > 0;
-                ctx->facts[i] = (hv_pred){
-                    result, {HV_CONST, positive ? INT32_MAX : INT32_MIN}, positive ? HV_GT : HV_LT};
-                hv_status safety = solve_conjunction(s, ctx, out);
-                if (safety != CONTRADICTION)
-                    return safety == WITNESS ? OUT_OF_RANGE : LIMIT;
-            }
-            ctx->facts[i] = hv_bad_return(c, result);
-            hv_status status = solve_conjunction(s, ctx, out);
+            ctx->count = i;
+            hv_status status = prove_return(s, ctx, out, b->result, bad, count);
             if (status != CONTRADICTION)
                 return status;
             depth--;
@@ -218,7 +230,8 @@ static const char *produce_body(hv_search *s, const hv_program *p, const hv_cont
     /* A satisfiable search may have specialized an NE premise. Begin again
      * from the original full domain for the universal proof. */
     hv_init_context(&ctx, p->params, c);
-    hv_status status = prove_paths(s, p, c, &ctx, output);
+    hv_clause bad = {.count = 1, .atoms = {hv_negate(c->ensures)}};
+    hv_status status = prove_paths(s, p, &ctx, output, &bad, 1);
     if (status == OUT_OF_RANGE)
         return "reachable return outside signed i32 range";
     if (status == LIMIT)
@@ -249,6 +262,74 @@ hv_answer hv_solve(const hv_program *p, const hv_contract *c, const char *replay
     hv_answer checked = hv_check_certificate(p, c, candidate.data);
     cbm_free(CBM_MEM_CLASS_OTHER, candidate.data);
     return checked;
+}
+
+/* A satisfiable conjunction supplies the nonvacuity witness for the whole
+ * disjunction. Proof search below starts again with pristine premises. */
+static hv_status formula_input(hv_search *s, const hv_formula *f) {
+    hv_context ctx;
+    for (int i = 0; i < f->pre.count; i++) {
+        hv_init_clause(&ctx, s->params, &f->pre.clauses[i]);
+        hv_status status = solve_conjunction(s, &ctx, NULL);
+        if (status != CONTRADICTION)
+            return status;
+    }
+    return CONTRADICTION;
+}
+
+static hv_status prove_formula_cases(hv_search *s, const hv_program *p, const hv_formula *f,
+                                     hv_buffer *out, int count) {
+    hv_context ctx;
+    for (int i = 0; i < f->pre.count; i++) {
+        hv_init_clause(&ctx, s->params, &f->pre.clauses[i]);
+        hv_status status = prove_paths(s, p, &ctx, out, f->bad.clauses, count);
+        if (status != CONTRADICTION)
+            return status;
+    }
+    return CONTRADICTION;
+}
+
+static const char *produce_formula(hv_search *s, const hv_program *p, const hv_formula *f,
+                                   hv_buffer *out) {
+    const char *limit = "formula proof budget exceeded";
+    size_t binding = out->size;
+    hv_status status = formula_input(s, f);
+    if (status == CONTRADICTION)
+        return "inconsistent preconditions";
+    if (status != WITNESS || !emit_input(out, s, 'P'))
+        return limit;
+    status = prove_formula_cases(s, p, f, out, f->bad.count);
+    if (status == WITNESS) {
+        /* Discard the partial derivation, retain the first counterexample,
+         * and prove range safety on ALL precondition cases and paths. */
+        out->size = binding;
+        if (!emit_input(out, s, 'D'))
+            return limit;
+        status = prove_formula_cases(s, p, f, out, 0);
+    }
+    if (status == OUT_OF_RANGE)
+        return "reachable return outside signed i32 range";
+    return status == CONTRADICTION ? NULL : limit;
+}
+
+hv_answer hv_solve_formula(const hv_program *p, const hv_formula *f, const char *replay) {
+    if (replay)
+        return hv_check_formula(p, f, replay);
+    hv_buffer candidate = {0};
+    const char *error = hv_bind_formula(&candidate, p, f);
+    if (error)
+        return hv_unknown(&candidate, error);
+    hv_search *s = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*s));
+    if (!s)
+        return hv_unknown(&candidate, "proof search allocation failed");
+    s->params = p->params;
+    error = produce_formula(s, p, f, &candidate);
+    cbm_free(CBM_MEM_CLASS_OTHER, s);
+    if (error)
+        return hv_unknown(&candidate, error);
+    hv_answer answer = hv_check_formula(p, f, candidate.data);
+    cbm_free(CBM_MEM_CLASS_OTHER, candidate.data);
+    return answer;
 }
 
 static const char *check_open_goal(hv_search *s, const hv_contract *c, const hv_induction *spec,

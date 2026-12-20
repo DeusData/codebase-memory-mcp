@@ -30,6 +30,14 @@ def claims():
                   source="int limit(int i,int n){if(i>n)return n;return i;}",
                   ensures="result <= n")
     yield "HV1", scalar, 0
+    definition = dict(schema=1, id="limit.bound", profile="c.i32.pure.v1", writes=[],
+                      subject=dict(language="c", symbol="limit", signature="int(int,int)",
+                                   parameters=["i", "n"]),
+                      termination="total", requires=["i >= 0 || i < 0"],
+                      ensures=["i > n => result == n", "!(i > n) => result == old(i)"])
+    yield "HF1", dict(source=scalar["source"], contract=json.dumps(definition)), 0
+    yield "HF1", dict(source="int limit(int i,int n){return i;}",
+                      contract=json.dumps(definition)), 1
     yield "HV1", dict(scalar, ensures="result > n"), 1
     local = dict(language="c", symbol="f",
                  source="int f(int x,int cap){int v=x; if(x>cap){v=cap;} return v;}")
@@ -60,6 +68,8 @@ def claims():
     yield "HP1", dict(protocol=json.dumps(model)), 0
     yield "HP1", dict(protocol=json.dumps(dict(model, accept=["open"]))), 1
     yield "HG1", dict(rule="acyclic", edge_type="CALLS", project="fixture"), 0
+    scope = json.dumps({"from": ["fixture.*"], "to": ["fixture.*"]})
+    yield "HG2", dict(rule="no_path", edge_type="CALLS", project="fixture", scope=scope), 1
 
 
 def check_discovery(binary, root, expected):
@@ -97,6 +107,50 @@ def check_discovery(binary, root, expected):
     print(binary.name, "MCP discovery matches capabilities", flush=True)
 
 
+def check_substitution(producer, verifier, output, replay, cache):
+    source = "int limit(int i,int n){if(i>n)return n;return i;}"
+    subject = dict(language="c", symbol="limit", signature="int(int,int)", parameters=["i", "n"])
+    bound = dict(schema=1, id="limit.bound", profile="c.i32.pure.v1", writes=[],
+                 subject=subject, termination="total", requires=["true"], ensures=["result <= n"])
+    minimum = dict(bound, ensures=["result <= n", "result <= i"])
+    narrow = dict(bound, requires=["i >= 0"])
+    for before, after, reason in [(minimum, bound, "weaker_postcondition"),
+                                  (bound, narrow, "stronger_precondition"),
+                                  (bound, minimum, "compatible")]:
+        pair = dict(base_contract=json.dumps(before), contract=json.dumps(after))
+        compare = dict(pair, action="compare", base_source=source, source=source)
+        approved = reason == "compatible"
+        report = invoke(producer, output, cache, compare, 0 if approved else 2)
+        relation = report["compatibility"]
+        if relation["reason"] != reason or not relation["certificate"].startswith("HR1."):
+            raise AssertionError("wrong contract substitution result")
+        request = dict(pair, action="replay", certificate=relation["certificate"])
+        checked = invoke(verifier, replay, cache, request, 0 if approved else 1)
+        if (checked.get("replay") is not True or checked["certificate"] != request["certificate"]
+                or checked.get("countermodel") != relation.get("countermodel")):
+            raise AssertionError("substitution replay differs")
+        if not approved:
+            model = relation["countermodel"]
+            i, n = model["inputs"]["i"], model["inputs"]["n"]
+            if reason == "stronger_precondition" and i >= 0:
+                raise AssertionError("countermodel accepted by the replacement domain")
+            if reason == "weaker_postcondition" and not i < model["allowed_result"] <= n:
+                raise AssertionError("countermodel does not distinguish the guarantees")
+        if approved:
+            renaming = dict(after, subject=dict(subject, parameters=["n", "i"]))
+            for altered in [dict(request, base_contract=pair["contract"], contract=pair["base_contract"]),
+                            dict(request, contract=json.dumps(dict(after, termination="partial"))),
+                            dict(request, contract=json.dumps(renaming))]:
+                stale = invoke(verifier, replay, cache, altered, 2)
+                if stale.get("status") != "stale" or "certificate" in stale:
+                    raise AssertionError("accepted changed substitution inputs")
+        damaged = dict(request, certificate=request["certificate"][:-1] + "!")
+        rejected = invoke(verifier, replay, cache, damaged, 3)
+        if rejected.get("status") != "invalid_evidence" or "certificate" in rejected:
+            raise AssertionError("accepted damaged substitution")
+        print("HR1", reason, "replayed and rejected edited payload", flush=True)
+
+
 def exercise(root, producer, verifier):
     actions = {"capabilities", "replay", "explain"}
     check_discovery(verifier, root / "checker", actions)
@@ -115,6 +169,7 @@ def exercise(root, producer, verifier):
         "int identity(int i){return i;}\nint f(int x){return identity(x);}\n", encoding="utf-8")
     invoke(producer, output, cache, dict(repo_path=str(repo), name="fixture", mode="full"),
            command="index_repository")
+    check_substitution(producer, verifier, output, replay, root / "relations")
     for number, (prefix, claim, status) in enumerate(claims()):
         result = invoke(producer, output, cache, dict(claim, action="check"), status)
         cert = result["certificate"]
@@ -124,11 +179,19 @@ def exercise(root, producer, verifier):
         request = dict(claim, action="replay", certificate=cert)
         # A graph theorem needs the pinned graph. Every other replay begins
         # with an empty cache and has only the statement and certificate.
-        target = cache if prefix == "HG1" else root / f"fresh{number}"
+        target = cache if prefix in {"HG1", "HG2"} else root / f"fresh{number}"
         checked = invoke(verifier, replay, target, request, status)
         if (checked.get("replay") is not True or checked.get("certificate") != cert
                 or checked.get("verdict") != want or checked.get("witness") != result.get("witness")):
             raise AssertionError(f"mismatched {prefix} evidence")
+        if prefix == "HF1":
+            explained = invoke(verifier, replay, target, dict(request, action="explain"), status)
+            if (explained["claim_id"] != "limit.bound" or len(explained["input_clauses"]) != 2
+                    or len(explained["violation_clauses"]) != 2):
+                raise AssertionError("incorrect formula explanation")
+            changed = dict(request, contract=request["contract"].replace("limit.bound", "other"))
+            if invoke(verifier, replay, target, changed, 2).get("status") != "stale":
+                raise AssertionError("formula evidence accepted after identity edit")
         if prefix == "HS1" and "x - cap" in claim["source"]:
             changed = dict(request, source=claim["source"].replace("x - cap > 0", "x > cap"))
             if invoke(verifier, replay, target, changed, 2).get("status") != "stale":

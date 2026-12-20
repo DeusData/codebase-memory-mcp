@@ -3,6 +3,7 @@
 #include "foundation/mem_core.h"
 #include "verify/ledger.h"
 #include <sqlite3.h>
+#include <yyjson/yyjson.h>
 
 #define CHECK_UPPER(body)                                             \
     "{\"action\":\"check\",\"language\":\"c\",\"symbol\":\"sample\"," \
@@ -198,7 +199,146 @@ TEST(verify_ledger_graph_policy) {
     PASS();
 }
 
+/* Raw proof counts include valid local proofs held back by dependencies or
+ * drift. The legacy proven count remains the number eligible for the gate. */
+typedef struct {
+    int requested, proven, refuted, unknown, eligible, blocked, attempts, successes;
+    int invalidations, policy_drift, assumption_drift, removed;
+} score_expect;
+
+static bool counted(yyjson_val *obj, const char *key, int expected) {
+    yyjson_val *field = yyjson_obj_get(obj, key);
+    return yyjson_is_int(field) && yyjson_get_sint(field) == expected;
+}
+
+static int persisted_bytes(const char *path, const char *run) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    const char *sql = "SELECT coalesce(sum(length(cast(certificate AS blob))),0) "
+                      "FROM hv_claims WHERE run=?";
+    int result = -1;
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db, sql, -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(st, 1, run, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW)
+        result = sqlite3_column_int(st, 0);
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return result;
+}
+
+static bool scored(const char *path, const char *input, int want, score_expect e) {
+    int code = -1;
+    char *result = hv_ledger_run(path, input, NULL, NULL, &code);
+    yyjson_doc *doc = result ? yyjson_read(result, strlen(result), 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *s = yyjson_obj_get(root, "scorecard");
+    yyjson_val *statuses = yyjson_obj_get(s, "statuses");
+    yyjson_val *unknown = yyjson_obj_get(s, "unknown_by_status");
+    yyjson_val *subjects = yyjson_obj_get(s, "subjects");
+    int current = e.proven + e.refuted;
+    int bytes = persisted_bytes(path, yyjson_get_str(yyjson_obj_get(root, "run")));
+    bool ok = code == want && counted(root, "exit_code", want) &&
+              counted(root, "proven", e.eligible) && counted(root, "blocked", e.blocked) &&
+              counted(root, "replayed", e.successes) && counted(s, "requested", e.requested) &&
+              counted(s, "proven", e.proven) && counted(s, "refuted", e.refuted) &&
+              counted(s, "unknown", e.unknown) && counted(s, "eligible", e.eligible) &&
+              counted(s, "ineligible", e.requested - e.eligible) &&
+              counted(s, "blocked", e.blocked) && counted(s, "replay_attempts", e.attempts) &&
+              counted(s, "replay_successes", e.successes) &&
+              counted(s, "dependency_invalidations", e.invalidations) &&
+              counted(s, "policy_drift", e.policy_drift) &&
+              counted(s, "assumption_drift", e.assumption_drift) &&
+              counted(s, "removed", e.removed) && counted(s, "evidence_bytes", bytes) &&
+              (current ? bytes > 0 : bytes == 0) && counted(s, "unreported_subjects", e.unknown) &&
+              yyjson_is_obj(statuses) && yyjson_is_obj(subjects) && yyjson_is_obj(unknown) &&
+              yyjson_obj_size(unknown) == (size_t)(e.unknown != 0) &&
+              (!current ||
+               (counted(statuses, "current", current) && counted(subjects, "source", current))) &&
+              (!e.unknown || (counted(statuses, "unsupported", e.unknown) &&
+                              counted(unknown, "unsupported", e.unknown)));
+    if (!ok)
+        printf("scorecard exit %d: %s\n", code, result ? result : "(null)");
+    yyjson_doc_free(doc);
+    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    return ok;
+}
+
+#define NEXT_RUN(name, body) \
+    "{\"run\":\"" name "\",\"base\":\"first\",\"claims\":[" CHAIN A_CLAIM(body) "]}"
+
+TEST(verify_ledger_scorecard_cold_warm_and_mutations) {
+    char *dir = th_mktempdir("cbm_hv");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "ledger.db");
+    const score_expect clean = {.requested = 3, .proven = 3, .eligible = 3};
+    ASSERT(scored(path, BASE, 0, clean));
+    score_expect warm = clean;
+    warm.attempts = warm.successes = 3;
+    ASSERT(scored(path, NEXT_RUN("warm", "return d;"), 0, warm));
+    score_expect changed = {
+        .requested = 3, .proven = 2, .refuted = 1, .attempts = 1, .invalidations = 2, .blocked = 2};
+    ASSERT(scored(path, NEXT_RUN("refuted", "return 0;"), 1, changed));
+    changed.refuted = 0;
+    changed.unknown = 1;
+    ASSERT(scored(path, NEXT_RUN("lost", "return sample(d);"), 2, changed));
+    score_expect subset = {
+        .requested = 1, .proven = 1, .eligible = 1, .attempts = 1, .successes = 1, .removed = 2};
+    ASSERT(scored(path,
+                  "{\"run\":\"subset\",\"base\":\"first\",\"claims\":[" A_CLAIM("return d;") "]}",
+                  2, subset));
+    ASSERT_EQ(th_rmtree(dir), 0);
+    PASS();
+}
+
+TEST(verify_ledger_scorecard_drift_and_missing_cache) {
+    char *dir = th_mktempdir("cbm_hv");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "ledger.db");
+    ASSERT(run_ledger(path, BASE, 0, "\"proven\":3"));
+    score_expect drift = {
+        .requested = 3, .proven = 3, .blocked = 2, .invalidations = 2, .policy_drift = 1};
+    ASSERT(scored(path,
+                  "{\"run\":\"policy\",\"base\":\"first\",\"claims\":[" CHAIN
+                  "{\"id\":\"a\",\"request\":{\"action\":\"check\",\"language\":\"c\","
+                  "\"symbol\":\"sample\",\"source\":\"int sample(int d) { return d; }\","
+                  "\"ensures\":\"result == d\"}}]}",
+                  2, drift));
+    drift.policy_drift = 0;
+    drift.assumption_drift = 1;
+    drift.attempts = 1;
+    ASSERT(scored(path,
+                  "{\"run\":\"trust\",\"base\":\"first\",\"claims\":[" CHAIN
+                  "{\"id\":\"a\",\"request\":{\"action\":\"check\",\"language\":\"c\","
+                  "\"symbol\":\"sample\",\"source\":\"int sample(int extra, int d) { return d; }\","
+                  "\"ensures\":\"result <= d\"}}]}",
+                  2, drift));
+    sqlite3 *db = NULL;
+    ASSERT_EQ(sqlite3_open(path, &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db,
+                           "UPDATE hv_claims SET certificate='bad' WHERE run='first' AND id='a'",
+                           NULL, NULL, NULL),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_changes(db), 1);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+    score_expect fresh = {
+        .requested = 3, .proven = 3, .eligible = 3, .invalidations = 2, .attempts = 1};
+    ASSERT(scored(path, NEXT_RUN("invalid", "return d;"), 0, fresh));
+    ASSERT_EQ(sqlite3_open(path, &db), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(db, "UPDATE hv_claims SET certificate=NULL WHERE run='first' AND id='a'",
+                           NULL, NULL, NULL),
+              SQLITE_OK);
+    ASSERT_EQ(sqlite3_changes(db), 1);
+    ASSERT_EQ(sqlite3_close(db), SQLITE_OK);
+    fresh.attempts = 0;
+    ASSERT(scored(path, NEXT_RUN("missing", "return d;"), 0, fresh));
+    ASSERT_EQ(th_rmtree(dir), 0);
+    PASS();
+}
+
 SUITE(verify_ledger) {
+    RUN_TEST(verify_ledger_scorecard_cold_warm_and_mutations);
+    RUN_TEST(verify_ledger_scorecard_drift_and_missing_cache);
     RUN_TEST(verify_ledger_graph_policy);
     RUN_TEST(verify_ledger_loop_policy);
     RUN_TEST(verify_ledger_replay_and_invalidate);

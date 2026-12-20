@@ -2,12 +2,13 @@
 #define CBM_VERIFY_KERNEL_INTERNAL_H
 
 #include "vir.h"
+#include "formula.h"
 
-/* The scalar profile has one premise per branch, two range premises per input,
- * and one negated goal after substituting the return value. All traversals use
- * explicit stacks. Both search and replay have deterministic work caps. */
+/* Each leaf has a premise per branch, two range premises per input, one
+ * precondition clause and one bad clause (or a single range violation).
+ * All traversals use explicit stacks and deterministic work caps. */
 enum {
-    HV_FACTS = HV_BLOCKS + HV_REQUIRES + 2 * HV_PARAMS + 1,
+    HV_FACTS = HV_BLOCKS + 2 * HV_REQUIRES + 2 * HV_PARAMS + 1,
     HV_NODES = HV_PARAMS + 1,
     HV_VISITS = 100000,
     HV_CERT_BYTES = 1024 * 1024
@@ -31,6 +32,10 @@ bool hv_eval_pred(hv_pred predicate, const hv_answer *input);
 hv_pred hv_negate(hv_pred predicate);
 hv_pred hv_bad_return(const hv_contract *contract, hv_term result);
 void hv_init_context(hv_context *context, int params, const hv_contract *contract);
+
+void hv_init_clause(hv_context *ctx, int params, const hv_clause *clause);
+void hv_append_bad(hv_context *ctx, const hv_clause *bad, hv_term result);
+const char *hv_bind_formula(hv_buffer *binding, const hv_program *p, const hv_formula *f);
 
 /* The standalone checker has no search symbols or callbacks. */
 const char *hv_bind_statement(hv_buffer *binding, const hv_program *program,
