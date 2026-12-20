@@ -138,6 +138,22 @@ TEST(verify_loop_open_obligations) {
     PASS();
 }
 
+TEST(verify_profile_drift) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    const char *args = "{\"action\":\"compare\",\"language\":\"rust\",\"symbol\":\"f\","
+                       "\"base_source\":\"fn f(x:u8)->u8{x & 1}\","
+                       "\"source\":\"fn f(x:u16)->u16{x & 1}\",\"ensures\":\"result <= 1\"}";
+    char *result = cbm_mcp_handle_tool(srv, "verify", args);
+    ASSERT_NOT_NULL(result);
+    int status = cbm_verify_exit_status(result);
+    free(result);
+    cbm_mcp_server_free(srv);
+    ASSERT(verdict_is(NULL, args, "change", "profile_changed"));
+    ASSERT_EQ(status, 2);
+    PASS();
+}
+
 TEST(verify_parameter_drift) {
     const char *args = "{\"action\":\"compare\",\"language\":\"c\",\"symbol\":\"f\","
                        "\"base_source\":\"int f(int x,int y){return x;}\","
@@ -261,12 +277,110 @@ TEST(verify_indexed_snapshot) {
     PASS();
 }
 
+TEST(verify_word_source) {
+    const char *profiles[] = {
+        "\"language\":\"c\",\"source\":\"unsigned char f(unsigned char x){return x + 1;}\"",
+        "\"language\":\"rust\",\"source\":\"fn f(x:u8)->u8{x.wrapping_add(1)}\""};
+    char args[1024];
+    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); ++i) {
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"check\",%s,\"symbol\":\"f\",\"ensures\":\"result >= 0\"}",
+                 profiles[i]);
+        ASSERT(verdict_is(NULL, args, "verdict", "PROVEN"));
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"check\",%s,\"symbol\":\"f\",\"ensures\":\"result > x\"}",
+                 profiles[i]);
+        ASSERT(verdict_is(NULL, args, "verdict", "DISPROVEN"));
+    }
+    const char *checked = "\"language\":\"rust\",\"source\":\"fn f(x:u8)->u8{x + 1}\"";
+    snprintf(args, sizeof(args),
+             "{\"action\":\"check\",%s,\"symbol\":\"f\",\"ensures\":\"result > x\"}", checked);
+    ASSERT(verdict_is(NULL, args, "status", "definedness_unknown"));
+    snprintf(args, sizeof(args),
+             "{\"action\":\"check\",%s,\"symbol\":\"f\",\"requires\":\"x < "
+             "255\",\"ensures\":\"result > x\"}",
+             checked);
+    ASSERT(verdict_is(NULL, args, "verdict", "PROVEN"));
+    PASS();
+}
+
+TEST(verify_local_merge) {
+    const char *profiles[] = {
+        "\"language\":\"c\",\"source\":\"int f(int x,int cap){int v=x; if(x>cap){v=cap;} return "
+        "v;}\"",
+        "\"language\":\"rust\",\"source\":\"fn f(x:i32,cap:i32)->i32{let mut v=x; if x>cap "
+        "{v=cap;} v}\"",
+        "\"language\":\"python\",\"source\":\"def f(x, cap):\\n    v = x\\n    if x > cap:\\n      "
+        "  v = cap\\n    return v\\n\"",
+        "\"language\":\"typescript\",\"source\":\"function f(x:number,cap:number):number{let "
+        "v:number=x; if(x>cap){v=cap;} return v;}\""};
+    char args[1024];
+    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); ++i) {
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"check\",%s,\"symbol\":\"f\",\"ensures\":\"result <= cap\"}",
+                 profiles[i]);
+        ASSERT(verdict_is(NULL, args, "verdict", "PROVEN"));
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"check\",%s,\"symbol\":\"f\",\"ensures\":\"result == x\"}",
+                 profiles[i]);
+        ASSERT(verdict_is(NULL, args, "verdict", "DISPROVEN"));
+    }
+    PASS();
+}
+
+TEST(verify_difference_guard) {
+    const char *profiles[] = {
+        "\"language\":\"python\",\"source\":\"def f(x, cap):\\n    if x - cap > 0:\\n        "
+        "return cap\\n    return x\\n\"",
+        "\"language\":\"typescript\",\"source\":\"function f(x:number,cap:number):number{if(x - "
+        "cap > 0) return cap; return x;}\"",
+        "\"language\":\"c\",\"source\":\"int f(int x,int cap){if(x - cap > "
+        "0) return cap; return x;}\"",
+        "\"language\":\"rust\",\"source\":\"fn f(x:i32,cap:i32)->i32{if x - "
+        "cap > 0 {return cap;} x}\""};
+    char args[1024];
+    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); ++i) {
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"check\",%s,\"symbol\":\"f\",\"ensures\":\"result <= cap\"}",
+                 profiles[i]);
+        ASSERT(verdict_is(NULL, args, "status", "definedness_unknown"));
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"check\",%s,\"symbol\":\"f\",\"requires\":\"x >= 0 && cap >= "
+                 "0\",\"ensures\":\"result <= cap\"}",
+                 profiles[i]);
+        ASSERT(verdict_is(NULL, args, "verdict", "PROVEN"));
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"check\",%s,\"symbol\":\"f\",\"requires\":\"x >= 0 && cap >= "
+                 "0\",\"ensures\":\"result == x\"}",
+                 profiles[i]);
+        ASSERT(verdict_is(NULL, args, "verdict", "DISPROVEN"));
+    }
+    PASS();
+}
+
+TEST(verify_rust_pattern) {
+    ASSERT(verdict_is(NULL,
+                      "{\"action\":\"check\",\"language\":\"rust\",\"symbol\":\"f\",\"source\":"
+                      "\"fn f(Some:i32)->i32{Some}\",\"ensures\":\"result == Some\"}",
+                      "status", "unsupported"));
+    ASSERT(verdict_is(NULL,
+                      "{\"action\":\"check\",\"language\":\"rust\",\"symbol\":\"f\",\"source\":"
+                      "\"fn f(None:u8)->u8{None + 0}\",\"ensures\":\"result == None\"}",
+                      "status", "unsupported"));
+    PASS();
+}
+
 SUITE(verify) {
+    RUN_TEST(verify_rust_pattern);
+    RUN_TEST(verify_difference_guard);
+    RUN_TEST(verify_word_source);
+    RUN_TEST(verify_local_merge);
     RUN_TEST(verify_profiles_and_source);
     RUN_TEST(verify_conditional_fallback);
     RUN_TEST(verify_inductive_source);
     RUN_TEST(verify_loop_open_obligations);
     RUN_TEST(verify_parameter_drift);
+    RUN_TEST(verify_profile_drift);
     RUN_TEST(verify_compare_invalid_contract);
     RUN_TEST(verify_four_profiles_replay);
     RUN_TEST(verify_declines_ambiguous_request);

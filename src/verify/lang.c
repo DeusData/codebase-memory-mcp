@@ -10,16 +10,18 @@
  */
 #include "vir.h"
 #include "loop.h"
+#include "ssa.h"
 
 #include <stdio.h>
 #include <string.h>
 
-enum { SOURCE_LIMIT = 65536, NESTING_LIMIT = 32 };
+enum { SOURCE_LIMIT = 65536 };
 typedef enum { C_LANG, PY_LANG, RS_LANG, TS_LANG } profile;
 
 typedef struct {
     profile lang;
     hv_program *program;
+    hv_ssa *ir;
     const char *end;
     const char *token;
     size_t width;
@@ -131,6 +133,8 @@ static bool identifier(const reader *r) {
         (r->lang == C_LANG && r->token[0] == '_')) {
         return false;
     }
+    if (r->lang == RS_LANG && (at(r, "Some") || at(r, "Ok") || at(r, "Err")))
+        return false;
     for (size_t i = 0; i < sizeof(reserved) / sizeof(*reserved); i++) {
         if (at(r, reserved[i])) {
             return false;
@@ -233,8 +237,9 @@ static bool decimal(reader *r, bool negative, int32_t *out) {
 }
 
 static bool term(reader *r, hv_term *out) {
-    for (int i = 0; i < r->program->params; i++) {
-        if (take(r, r->program->names[i])) {
+    int slots = r->ir ? r->ir->slots : r->program->params;
+    for (int i = 0; i < slots; i++) {
+        if (take(r, r->ir ? r->ir->names[i] : r->program->names[i])) {
             *out = (hv_term){.var = i};
             return true;
         }
@@ -288,7 +293,7 @@ static bool sequence(reader *r, int depth, bool needs_else, bool *tail);
  * Speculatively parse just the comparison before committing to a branch.
  * Its lookahead uses a private cursor and never writes to the program. */
 static bool returned_expression(reader *r, hv_block *b, int depth) {
-    if (depth > NESTING_LIMIT)
+    if (depth > HV_NESTING)
         return fail(r, "conditional nesting limit");
     if (r->lang == C_LANG || r->lang == TS_LANG) {
         reader look = *r;
@@ -389,7 +394,7 @@ static bool alternative(reader *r, int column, int depth, bool needs_else, bool 
 
 static bool sequence(reader *r, int depth, bool needs_else, bool *tail) {
     hv_program *p = r->program;
-    if (depth > NESTING_LIMIT || p->count >= HV_BLOCKS) {
+    if (depth > HV_NESTING || p->count >= HV_BLOCKS) {
         return fail(r, "scalar control-flow budget exhausted");
     }
     hv_block *b = &p->blocks[p->count++];
@@ -434,7 +439,9 @@ static bool read_function(reader *r, const char *symbol) {
     if (!suite(r, line, 0, 0, &tail)) {
         return fail(r, "unsupported function body");
     }
-    return !r->width || fail(r, "unexpected trailing input");
+    if (r->width)
+        return fail(r, "unexpected trailing input");
+    return true;
 }
 
 /* A loop has its own model. No scalar blocks are emitted, so an ordinary
@@ -519,7 +526,9 @@ static bool read_loop(reader *r, const char *symbol, hv_loop *loop) {
     const char *counter = r->program->names[loop->guard.left.var];
     if (!loop_body(r, counter, loop, indent))
         return fail(r, "expected one positive decimal increment or decrement of the counter");
-    return loop_return(r, counter, loop) || fail(r, "expected final return of the counter");
+    if (!loop_return(r, counter, loop))
+        return fail(r, "expected final return of the counter");
+    return true;
 }
 
 static bool lower_source(const char *language, const char *source, size_t length,
@@ -565,4 +574,182 @@ bool hv_lower_loop(const char *language, const char *source, size_t length, cons
         lower_source(language, source, length, symbol, program, &candidate, reason, reason_size);
     *loop = ok ? candidate : (hv_loop){0};
     return ok;
+}
+
+/* Copy assignments have no implicit conversion or fallible side effects.
+ * Bind the RHS before introducing a local. Restrict declarations to the
+ * outermost body so a slot always denotes exactly one lexical binding. */
+static int slot_of(const reader *r) {
+    for (int i = 0; i < r->ir->slots; i++)
+        if (at(r, r->ir->names[i]))
+            return i;
+    return -1;
+}
+
+static bool local_write(reader *r, hv_step *s, int depth) {
+    hv_ssa *ir = r->ir;
+    bool writable = true, declare = false;
+    switch (r->lang) {
+    case C_LANG:
+        declare = take(r, "int");
+        break;
+    case PY_LANG:
+        declare = slot_of(r) < 0;
+        break;
+    case TS_LANG:
+        writable = !take(r, "const");
+        declare = !writable || take(r, "let");
+        break;
+    case RS_LANG:
+        declare = take(r, "let");
+        writable = declare && take(r, "mut");
+        break;
+    }
+    int id = slot_of(r);
+    if (!identifier(r) ||
+        (declare ? depth || id >= 0 || ir->slots >= HV_SLOTS || ir->slots >= r->program->params + 16
+                 : id < 0 || !ir->writable[id]))
+        return fail(r, "unknown, immutable or shadowed local");
+    if (declare) {
+        id = ir->slots;
+        memcpy(ir->names[id], r->token, r->width);
+        ir->writable[id] = writable;
+    }
+    advance(r);
+    if (declare && r->lang != C_LANG && take(r, ":") &&
+        !take(r, r->lang == RS_LANG   ? "i32"
+                 : r->lang == PY_LANG ? "int"
+                                      : "number"))
+        return false;
+    s->kind = HV_COPY;
+    s->target = id;
+    if (!take(r, "=") || !term(r, &s->value))
+        return false;
+    if (declare)
+        ir->slots++;
+    if (r->lang == PY_LANG)
+        return r->last_line == s->line && (!r->width || r->line > s->line);
+    return take(r, ";");
+}
+
+static bool local_body(reader *r, int depth, int line, int column);
+
+/* Redirect the exits of the first arm around its alternative. A return has
+ * no normal successor. Nested joins can have several incoming fallthroughs. */
+static void redirect(hv_ssa *ir, int begin, int end) {
+    for (int i = begin; i < end; i++) {
+        hv_step *s = &ir->steps[i];
+        if (s->kind != HV_RETURN && s->yes == end)
+            s->yes = ir->count;
+        if (s->kind == HV_BRANCH && s->no == end)
+            s->no = ir->count;
+    }
+}
+
+/* (x - y) > 0 has the same truth value as x > y only after
+ * definedness. Keep this obligation on the original input versions. */
+static bool local_guard(reader *r, hv_step *s) {
+    reader look = *r;
+    if (comparison(&look, &s->guard, true)) {
+        *r = look;
+        return true;
+    }
+    bool paren = take(r, "(");
+    if (!paren && (r->lang == C_LANG || r->lang == TS_LANG))
+        return false;
+    if (!term(r, &s->guard.left) || !take(r, "-") || !term(r, &s->guard.right) ||
+        s->guard.left.var < 0 || s->guard.right.var < 0 || !take(r, ">") || !take(r, "0") ||
+        (paren && !take(r, ")")))
+        return fail(r, "expected a comparison or a checked difference against zero");
+    s->guard.op = HV_GT;
+    s->difference = true;
+    return true;
+}
+
+static bool local_statement(reader *r, int depth) {
+    hv_ssa *ir = r->ir;
+    if (ir->count >= HV_BLOCKS)
+        return fail(r, "control flow budget exceeded");
+    int line = r->line, column = r->column;
+    hv_step *s = &ir->steps[ir->count++];
+    s->line = line;
+    s->yes = ir->count;
+    if (take(r, "if")) {
+        s->kind = HV_BRANCH;
+        if (!local_guard(r, s) || !local_body(r, depth + 1, line, column))
+            return false;
+        s->no = ir->count;
+        int other = r->line;
+        if ((r->lang != PY_LANG || r->column == column) && take(r, "else")) {
+            if (!local_body(r, depth + 1, other, column))
+                return false;
+            redirect(ir, s->yes, s->no);
+        }
+        return true;
+    }
+    bool tail = r->lang == RS_LANG && !depth && !at(r, "let") && !at(r, "return");
+    if (tail) {
+        reader look = *r;
+        advance(&look);
+        tail = !at(&look, "=");
+    }
+    if (!tail && !take(r, "return"))
+        return local_write(r, s, depth);
+    s->kind = HV_RETURN;
+    if ((r->lang == TS_LANG && r->line != line) || !return_term(r, &s->value))
+        return false;
+    if (r->lang == PY_LANG)
+        return r->last_line == line && (!r->width || r->line > line);
+    return tail ? at(r, "}") : take(r, ";") || (r->lang == RS_LANG && at(r, "}"));
+}
+
+static bool local_body(reader *r, int depth, int line, int column) {
+    if (depth > HV_NESTING)
+        return fail(r, "local nesting budget exceeded");
+    int first = r->ir->count;
+    if (r->lang == PY_LANG) {
+        if (!take(r, ":") || r->last_line != line || r->line <= line || r->column <= column)
+            return false;
+        int indent = r->column;
+        while (r->width && r->column == indent)
+            if (!local_statement(r, depth))
+                return false;
+        return first < r->ir->count && (!r->width || r->column < indent);
+    }
+    if (depth && (r->lang == C_LANG || r->lang == TS_LANG) && at(r, "return"))
+        return local_statement(r, depth);
+    if (!take(r, "{"))
+        return false;
+    while (r->width && !at(r, "}"))
+        if (!local_statement(r, depth))
+            return false;
+    return first < r->ir->count && take(r, "}");
+}
+
+bool hv_read_ssa(const char *language, const char *source, size_t length, const char *symbol,
+                 hv_program *p, hv_ssa *ir, char *reason, size_t size) {
+    if (!language || !source || !symbol || !p || !ir || !length || length > SOURCE_LIMIT ||
+        memchr(source, 0, length))
+        return false;
+    memset(ir, 0, sizeof(*ir));
+    memset(p, 0, sizeof(*p));
+    reader r = {.token = source, .end = source + length, .line = 1, .program = p, .ir = ir};
+    if (!select_profile(&r, language))
+        return false;
+    advance(&r);
+    int line = r.line, mut = -1;
+    if (!signature(&r, symbol, &mut))
+        return false;
+    ir->slots = p->params;
+    for (int i = 0; i < p->params; i++) {
+        memcpy(ir->names[i], p->names[i], HV_NAME);
+        ir->writable[i] = r.lang != RS_LANG || mut == i;
+    }
+    if (!local_body(&r, 0, line, 0) || r.width) {
+        if (reason && size)
+            snprintf(reason, size, "line %d, column %d: %s", r.line, r.column + 1,
+                     r.error ? r.error : "unsupported local control flow");
+        return false;
+    }
+    return hv_validate_ssa(ir, p, reason, size);
 }

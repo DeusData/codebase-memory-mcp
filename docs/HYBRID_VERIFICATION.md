@@ -76,7 +76,7 @@ codebase-memory-mcp cli --json verify --args-file limit.json |
 
 ### Replay with proof search removed
 
-An optional build links the same native checker without the scalar, loop and graph proof producers. It also compiles out lifecycle proof generation. The regular binary can produce the certificate. Save the original request with `action` changed to `replay` and the certificate added as `replay.json`.
+An optional build links the same native checker without the scalar, loop, fixed-width and graph proof producers. It also compiles out lifecycle proof generation. The regular binary can produce the certificate. Save the original request with `action` changed to `replay` and the certificate added as `replay.json`.
 
 ~~~sh
 make -f Makefile.cbm cbm-replay
@@ -100,7 +100,7 @@ The `scalar.i32.v1` profile accepts a single complete, pure function. Each examp
 
 - Use simple ASCII identifiers and decimal literals from −2147483648 through 2147483647. Avoid leading zeros, reserved words and the contract names `result` and `old`.
 - Write one comparison per condition using `==`, `!=`, `<`, `<=`, `>` or `>=`. TypeScript source also accepts `===` and `!==`. Return a parameter, a literal or a parameter plus or minus one unsigned decimal literal up to 2147483647. Early returns and terminating branches are supported. C and TypeScript also accept conditional returns such as `return d > cap ? cap : d;`. Rust can return a final expression. Use space indentation in Python and keep TypeScript return values on the same line as `return`.
-- The recognizer accepts a restricted syntax. Comments, directives, decorators, local assignments, function calls, general arithmetic, loops and incomplete return paths can make a function unsupported.
+- The recognizer accepts a restricted syntax. Comments, directives, decorators, function calls, general arithmetic and incomplete return paths can make a function unsupported.
 - `requires` defaults to `true`. Otherwise give up to 16 comparisons between parameters or constants joined with `&&`. `ensures` is one comparison involving `result`. In the postcondition `old(d)` denotes the entry value of parameter `d`. All languages share the contract syntax.
 - Limits include eight parameters, 128 blocks, control nesting depth 32, 63-byte names, 4,096 bytes of preconditions and 512 bytes of postcondition. Search and replay have separate work budgets.
 
@@ -111,6 +111,33 @@ The `scalar.i32.v1` profile accepts a single complete, pure function. Each examp
 ~~~
 
 The kernel checks the return range before accepting the inequality. Removing the precondition makes the largest input exceed the profile. The result is `UNKNOWN` with `status` set to `definedness_unknown`. An inferred interval in an explanation can flag `possible_i32_overflow` even where a stronger, path-sensitive proof succeeded. No wrapping, panic or undefined execution is treated as an ordinary return.
+
+### Follow local values through branches
+
+~~~json
+{"action":"check","language":"c","symbol":"f","source":"int f(int x,int cap){int v=x; if(x>cap){v=cap;} return v;}","ensures":"result <= cap"}
+~~~
+
+The `ssa.i32.v1` profile assigns a distinct version to each input, write and join value. On the true edge the return reads `cap`. On the false edge it reads the original `x`. Both paths satisfy the bound. Replay with `action` set to `explain` to see the original `ssa` instructions, immediate dominators (`idom`), incoming versions at each join, and the specialized scalar `blocks`. Block numbers are zero-based. The entry has immediate dominator −1. Input versions start at 1 in parameter order.
+
+All four languages support up to 16 initialized outer locals, copies and decimal constants. C uses `int`, Rust uses `let` or `let mut`, Python uses assignment, and TypeScript uses `let` or `const`. Writes respect binding mutability. Use braces for branch bodies in C, Rust and TypeScript, except for individual C and TypeScript returns. Python uses indented suites. Every path must return. Shadowing, uninitialized reads, side effects in assignments and implicit fallthrough are unsupported. Both the original and the specialized control flow must fit in 128 blocks. A branch with an out-of-range constant return can keep a claim open even if that branch is infeasible.
+
+A guard such as `x - cap > 0` needs a separate range check. The checker derives upper bounds on both `x - cap` and `cap - x` from the entry contract by adding inequalities. For signed i32 these bounds must be at most 2147483647 and 2147483648 respectively. It then uses `x > cap` for the branch. Without suitable bounds the result is `UNKNOWN`. For example, `x >= 0 && cap >= 0` suffices when both variables still hold their entry values. A later write or a merge of different versions invalidates this reasoning.
+
+### Check a fixed-width operation
+
+~~~json
+{"action":"check","language":"c","symbol":"next","source":"unsigned char next(unsigned char x){return x + 1;}","ensures":"result > x"}
+~~~
+
+This claim is refuted at `x = 255`. Addition produces 256 in the promoted type, then unsigned narrowing gives 0. The `word` object reports the width, signedness, operation, operand, mode and source line. `steps` counts admitted inputs.
+
+| Source profile | Arithmetic model |
+|---|---|
+| C `signed char`, `unsigned char`, `signed short`, `unsigned short` | Two’s complement, 8-bit char, 16-bit short, signed 32-bit int promotion, no external preprocessing. Unsigned narrowing reduces modulo the width. Signed narrowing must be in range. Negative shift inputs are unsupported |
+| Rust `i8`, `u8`, `i16`, `u16` | Built-in types. Ordinary addition, subtraction and multiplication require absence of overflow. Explicit `wrapping_add`, `wrapping_sub` and `wrapping_mul` use modular arithmetic. A valid left shift discards high bits |
+
+Use one argument and the same return type, with one operation on the input and a decimal constant. The supported operators are `+`, `-`, `*`, `/`, `%`, `&`, `|`, `^`, `<<` and `>>`. Division truncates toward zero. Bounds must leave at most 65,536 consecutive candidate inputs before filtering individual holes. Empty domains and potentially undefined executions stay open, including when a different input already violates the postcondition. The checker recalculates every admitted row before accepting either outcome.
 
 ### Prove a counter loop terminates
 
@@ -169,7 +196,7 @@ Use `base_source` for the original function and `source` or `file` for the candi
 }
 ~~~
 
-Inspect both `base` and `candidate`. A `lost_proof` means the candidate is open. A `signature_changed` result flags a changed ordered parameter list. A `preserved` result covers just the requested contract. Use ledger runs to compare isolated indexed models.
+Inspect both `base` and `candidate`. A `lost_proof` means the candidate is open. A `signature_changed` result flags a changed ordered parameter list. A `profile_changed` result flags a change of proof profile, including integer width, signedness or wrapping mode. Both forms of drift prevent a successful CLI comparison. A `preserved` result covers just the requested contract. Use ledger runs to compare isolated indexed models.
 
 ## Check a graph rule
 
@@ -187,6 +214,16 @@ Choose an existing `project`, one exact `edge_type` and any required qualified n
 | `acyclic` | None | A strict rank increase on each edge excludes directed cycles |
 
 The projection includes every stored edge of the selected type, including heuristic resolutions. Empty edge sets, absent endpoints and a `direct` target with no incoming edge yield `UNKNOWN`. A counterexample includes up to 64 path nodes in the preview. Limits are one million project nodes, four million selected edges and a 64 MiB name pool. Certificates can reach their size limit first.
+
+### Select groups of endpoints
+
+~~~json
+{"action":"check","project":"p","edge_type":"CALLS","rule":"via","scope":"{\"from\":[\"p.api.*\"],\"to\":[\"p.store.*\"],\"via\":[\"p.gateway.call\"],\"exclude\":[\"p.api.test\"]}"}
+~~~
+
+Give `scope` as a JSON object encoded in a string. Each role contains an array of exact qualified names or strict dotted descendants such as `p.api.*`. The latter excludes `p.api` itself. Use the same required roles as in the table above. Scoped `acyclic` takes only `exclude`. Omit top-level endpoints when providing a scope. The decoded string is limited to 8,192 bytes and 32 selectors total.
+
+Each selector must match. Selectors in a role must be disjoint, and wrapper nodes must be distinct from endpoints. Exclusions remove nodes and their incident edges before the check. A fully excluded endpoint selector keeps the claim open. For scoped `via`, at least one source must reach a target and every connecting path must pass an approved wrapper. For scoped `direct`, each target needs at least one incoming edge and every such caller must be approved. Read `scope_counts` and `work` for selected sizes, exclusions and processing counts. Editing the scope text changes ledger policy. Even excluded edges participate in the original projection binding.
 
 ## Connect two contracts
 
@@ -261,8 +298,11 @@ Use unique run and claim IDs of 1–64 ASCII letters, digits, periods, underscor
 | Certificate | Replay rule | Binding dependencies |
 |---|---|---|
 | `HV1` | Check a feasible input. Check any return offset for definedness. At every return, substitute the returned term into the negated goal. Split disequalities and check that directed integer inequalities sum to a contradiction. For a refutation, replay the concrete input through the typed blocks | Source bytes, language, symbol, contract, profile, typed blocks and indexed input identity when present |
+| `HS1` | Rebuild original control flow and SSA versions. Validate all incoming definitions and both signed subtraction bounds when present. Specialize each join by predecessor and check the resulting scalar proof | Exact source, contract, profile and scalar statement after substitution |
+| `HW1` | Read one lowercase hexadecimal result of width/4 digits per admitted input in ascending order. Verify every operation and the final proof marker or first counterexample | Source claim, width, signedness, arithmetic mode, operation, operand, parameter, line and contract |
 | `HL1` | Check a feasible input, invariant initiation and preservation, update range, progress and both exit cases. Replay a witness using its first exit and the preceding guard when present | Source identity, contract, exact invariant text, typed guard, signed step and line numbers |
 | `HG1` | Check closure under selected edges, increasing ranks or incoming-edge restrictions. Refutations must trace actual connected edges | Project, generation, rule, endpoints, node ordering and selected edge topology |
+| `HG2` | Rebuild the scoped projection and verify closure, ranks, caller coverage or a connected counterexample | Graph identity before exclusions, exact decoded scope text and selected rule |
 | `HC1` | Replay both stage contracts and one implication per required consumer premise | Exact serialized composition model and all scalar proof terms |
 | `HP1` | Check reachable blocks and inductive state sets per object, or replay a path to a forbidden transition or exit | Exact serialized lifecycle model |
 

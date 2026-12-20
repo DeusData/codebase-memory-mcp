@@ -1157,7 +1157,7 @@ Windows users: see [Windows troubleshooting](docs/WINDOWS_TROUBLESHOOTING.md) fo
 
 ## Hybrid Verification
 
-Run the native checker on demand. A check returns a proof, a replayed counterexample, or an explanation of what remains unknown. Each verdict identifies its scope. Graph claims cover the indexed edges. For C, Python, Rust and TypeScript, the checker supports restricted integer contracts and can prove termination of [counter loops](docs/HYBRID_VERIFICATION.md#prove-a-counter-loop-terminates). No solver installation or execution of the project is required.
+Run the native checker on demand. A check returns a proof, a replayed counterexample, or an explanation of what remains unknown. Each verdict identifies its scope. Graph claims cover the indexed edges. For C, Python, Rust and TypeScript, the checker supports restricted integer contracts and can prove termination of [counter loops](docs/HYBRID_VERIFICATION.md#prove-a-counter-loop-terminates). It can also follow [local assignments through branches](docs/HYBRID_VERIFICATION.md#follow-local-values-through-branches), check fixed-width C and Rust arithmetic, and verify [groups of graph endpoints](docs/HYBRID_VERIFICATION.md#select-groups-of-endpoints). No solver installation or execution of the project is required.
 
 ~~~sh
 codebase-memory-mcp cli verify --action check --language c --symbol limit \

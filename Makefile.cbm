@@ -491,7 +491,8 @@ CYPHER_SRCS = src/cypher/cypher.c
 VERIFY_SRCS = src/verify/service.c src/verify/source.c src/verify/contract.c src/verify/slice.c \
     src/verify/bounds.c src/verify/protocol.c src/verify/compose.c \
     src/verify/batch.c src/verify/ledger.c \
-    src/verify/kernel.c src/verify/prove.c src/verify/loop.c src/verify/lang.c \
+    src/verify/kernel.c src/verify/prove.c src/verify/loop.c src/verify/lang.c src/verify/ssa.c \
+    src/verify/word.c src/verify/word_lang.c src/verify/word_prove.c \
     src/verify/graph.c src/verify/graph_kernel.c src/verify/graph_prove.c
 
 # MCP server module (new)
@@ -840,6 +841,7 @@ TEST_CYPHER_SRCS = \
     tests/test_cypher.c
 
 TEST_MCP_SRCS = \
+    tests/test_verify_word.c tests/test_verify_word_lang.c tests/test_verify_ssa.c \
     tests/test_verify_induction.c tests/test_verify_scale.c tests/test_verify_bounds.c tests/test_verify_protocol.c \
     tests/test_verify_ledger.c tests/test_verify_slice.c tests/test_verify_compose.c \
     tests/test_verify.c tests/test_verify_kernel.c tests/test_verify_graph.c tests/test_verify_lang.c \
@@ -1547,7 +1549,7 @@ cbm: $(BUILD_DIR)/codebase-memory-mcp
 # Keep the replay-only capability list and all producer call sites in
 # separate objects. A new search dependency fails at link time.
 REPLAY_UNITS = src/mcp/mcp $(addprefix src/verify/,service graph protocol compose)
-REPLAY_DROP = $(addprefix $(BUILD_DIR)/p/,$(addsuffix .o,$(REPLAY_UNITS) src/verify/prove src/verify/graph_prove))
+REPLAY_DROP = $(addprefix $(BUILD_DIR)/p/,$(addsuffix .o,$(REPLAY_UNITS) src/verify/prove src/verify/word_prove src/verify/graph_prove))
 REPLAY_OBJS = $(addprefix $(BUILD_DIR)/replay/,$(addsuffix .o,$(REPLAY_UNITS)))
 REPLAY_BIN_OBJS = $(filter-out $(REPLAY_DROP),$(PROD_BIN_OBJS)) $(REPLAY_OBJS)
 

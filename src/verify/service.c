@@ -12,6 +12,8 @@
 #include "verify/source.h"
 #include "verify/kernel_internal.h"
 #include "verify/loop.h"
+#include "verify/word.h"
+#include "verify/ssa.h"
 #include <stdlib.h>
 #include <string.h>
 #include <yyjson/yyjson.h>
@@ -21,6 +23,14 @@ static const char capabilities[] =
     "\"profile\":\"scalar.i32.v1\",\"subject\":\"one standalone pure function\","
     "\"operations\":[\"if\",\"return\",\"signed comparisons\",\"return parameter +/- decimal "
     "offset\"],"
+    "\"word\":{\"c\":[\"signed char\",\"unsigned char\",\"signed short\",\"unsigned short\"],"
+    "\"rust\":[\"i8\",\"u8\",\"i16\",\"u16\"],"
+    "\"operators\":[\"+\",\"-\",\"*\",\"/\",\"%\",\"&\",\"|\",\"^\",\"<<\",\">>\"],"
+    "\"rust_wrapping\":[\"wrapping_add\",\"wrapping_sub\",\"wrapping_mul\"],"
+    "\"max_candidates\":65536},"
+    "\"locals\":{\"profile\":\"ssa.i32.v1\",\"max_locals\":16,"
+    "\"values\":[\"initialized input\",\"local copy\",\"i32 constant\"],"
+    "\"branches\":\"structured with predecessor-specific joins\"},"
     "\"loop_profile\":\"loop.i32.v1\",\"loop\":\"one monotone while, 1..7 parameters, constant "
     "step\","
     "\"invariant\":\"up to 8 comparisons on current and input values, checked by induction\","
@@ -30,6 +40,9 @@ static const char capabilities[] =
     "\"protocol\":\"protocol.v1 explicit JSON finite-state model\","
     "\"composition\":\"composition.v1 explicit provider and consumer scalar model\","
     "\"graph_rules\":[\"no_path\",\"via\",\"direct\",\"acyclic\"],"
+    "\"scope\":{\"encoding\":\"JSON object "
+    "string\",\"roles\":[\"from\",\"to\",\"via\",\"exclude\"],"
+    "\"selectors\":[\"qualified name\",\"prefix.*\"],\"max_selectors\":32,\"max_bytes\":8192},"
     "\"actions\":" CBM_VERIFY_ACTIONS_JSON ","
 #ifdef CBM_VERIFY_REPLAY_ONLY
     "\"replay_only\":true,"
@@ -50,7 +63,7 @@ static bool same_field_set(yyjson_val *obj, bool graph) {
     static const char *const scalar[] = {"language",    "symbol",         "source",
                                          "file",        "requires",       "ensures",
                                          "base_source", "qualified_name", "invariant"};
-    static const char *const structural[] = {"rule", "edge_type", "from", "to", "via"};
+    static const char *const structural[] = {"rule", "edge_type", "from", "to", "via", "scope"};
     const char *const *keys = graph ? structural : scalar;
     size_t count = (graph ? sizeof(structural) : sizeof(scalar)) / sizeof(*keys);
     if (field(obj, "protocol")) {
@@ -116,13 +129,43 @@ typedef struct {
     const char *qn, *file_digest, *store_generation;
     const char *invariant;
     const hv_induction *induction;
+    const hv_word *word;
+    hv_ssa *ir;
+    char word_profile[48];
     hv_loop_detail loop_detail;
     int start_line;
     char digest[CBM_SHA256_HEX_LEN + 1], binding[CBM_SHA256_HEX_LEN + 1];
 } source_claim;
 
 static const char *profile(const source_claim *q) {
+    if (q->word)
+        return q->word_profile;
+    if (q->ir)
+        return "ssa.i32.v1";
     return q->induction ? "loop.i32.v1" : "scalar.i32.v1";
+}
+
+static const char *envelope(const source_claim *q) {
+    if (q->word)
+        return "HW1.";
+    if (q->ir)
+        return "HS1.";
+    return q->induction ? "HL1." : "HV1.";
+}
+
+static const char *word_mode(const hv_word *w) {
+    return w->mode == HV_WORD_C ? "promoted" : w->mode == HV_WORD_WRAP ? "wrapping" : "checked";
+}
+
+static bool describe_word(yyjson_mut_doc *d, yyjson_mut_val *o, const hv_word *w) {
+    static const char *const operators[] = {"+", "-", "*", "/", "%", "&", "|", "^", "<<", ">>"};
+    yyjson_mut_val *v = yyjson_mut_obj_add_obj(d, o, "word");
+    return v && yyjson_mut_obj_add_int(d, v, "width", w->width) &&
+           yyjson_mut_obj_add_bool(d, v, "signed", w->is_signed) &&
+           yyjson_mut_obj_add_str(d, v, "mode", word_mode(w)) &&
+           yyjson_mut_obj_add_str(d, v, "operator", operators[w->op]) &&
+           yyjson_mut_obj_add_int(d, v, "operand", w->operand) &&
+           yyjson_mut_obj_add_int(d, v, "line", w->line);
 }
 
 static void bind_claim(source_claim *q) {
@@ -247,7 +290,9 @@ static bool describe_source(yyjson_mut_doc *d, yyjson_mut_val *o, const source_c
            yyjson_mut_obj_add_str(d, o, "language", q->language) &&
            yyjson_mut_obj_add_str(d, o, "symbol", q->symbol) &&
            yyjson_mut_obj_add_str(d, o, "profile", profile(q)) &&
-           yyjson_mut_obj_add_str(d, o, "assumption", assumption(q->language)) &&
+           yyjson_mut_obj_add_str(d, o, "assumption",
+                                  q->word ? hv_word_assumption(q->word)
+                                          : assumption(q->language)) &&
            yyjson_mut_obj_add_str(d, o, "scope", scope) &&
            yyjson_mut_obj_add_str(d, o, "requires", q->pre) &&
            yyjson_mut_obj_add_str(d, o, "ensures", q->post) &&
@@ -263,7 +308,7 @@ static char *report(const source_claim *q, const hv_program *p, const hv_contrac
     char *cert = cbm_alloc(CBM_MEM_CLASS_OTHER, len);
     if (!cert)
         return NULL;
-    snprintf(cert, len, "%s.%s.%s", q->induction ? "HL1" : "HV1", q->binding, a->certificate);
+    snprintf(cert, len, "%s%s.%s", envelope(q), q->binding, a->certificate);
     yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *o = yyjson_mut_obj(d);
     char *response = NULL;
@@ -274,7 +319,9 @@ static char *report(const source_claim *q, const hv_program *p, const hv_contrac
         yyjson_mut_obj_add_int(d, o, "steps", a->steps) &&
         yyjson_mut_obj_add_bool(d, o, "replay", replay) &&
         (a->verdict != HV_DISPROVEN || witness(d, o, p, a, q)) &&
-        (q->induction
+        (!detail || !q->ir || hv_describe_ssa(q->ir, d, o)) &&
+        (q->word ? describe_word(d, o, q->word)
+         : q->induction
              ? describe_induction(d, o, p, q)
              : !detail || (explain(d, o, p) &&
                            (hv_describe_flow(p, contract, d, o) ||
@@ -294,7 +341,9 @@ static const char *failure_status(const char *reason, bool replay) {
         return "budget_exhausted";
     if (strstr(reason, "allocation failed"))
         return "checker_error";
-    if (strstr(reason, "outside signed i32"))
+    if (strstr(reason, "outside signed i32") ||
+        (!replay && (strstr(reason, "undefined") || strstr(reason, "overflow") ||
+                     strstr(reason, "by zero") || strstr(reason, "invalid shift count"))))
         return "definedness_unknown";
     return replay ? "invalid_evidence" : "open";
 }
@@ -304,24 +353,46 @@ static char *check_source(source_claim q, hv_program *p, const char *cert, bool 
     hv_induction spec = {0};
     size_t length = strlen(q.source);
     bool scalar = hv_lower(q.language, q.source, length, q.symbol, p, reason, sizeof(reason));
+    if (!scalar && strstr(reason, "budget"))
+        return unknown("budget_exhausted", reason);
     if (!scalar && strstr(q.source, "while") &&
         hv_lower_loop(q.language, q.source, length, q.symbol, p, &spec.loop, reason,
                       sizeof(reason)))
         q.induction = &spec;
+    hv_word word = {0};
+    char word_reason[192] = {0};
+    if (!scalar && !q.induction && (eq(q.language, "c") || eq(q.language, "rust")) &&
+        hv_lower_word(q.language, q.source, length, q.symbol, p, &word, word_reason,
+                      sizeof(word_reason))) {
+        q.word = &word;
+        snprintf(q.word_profile, sizeof(q.word_profile), "word.%c%d.%s.v1",
+                 word.is_signed ? 'i' : 'u', word.width, word_mode(&word));
+    }
+    hv_ssa ir;
+    if (!scalar && !q.induction && !q.word &&
+        hv_read_ssa(q.language, q.source, length, q.symbol, p, &ir, reason, sizeof(reason)))
+        q.ir = &ir;
     bind_claim(&q);
     if (cert) {
-        if (strncmp(cert, q.induction ? "HL1." : "HV1.", 4) ||
-            strncmp(cert + 4, q.binding, CBM_SHA256_HEX_LEN) || cert[4 + CBM_SHA256_HEX_LEN] != '.')
+        if (strncmp(cert, envelope(&q), 4) || strncmp(cert + 4, q.binding, CBM_SHA256_HEX_LEN) ||
+            cert[4 + CBM_SHA256_HEX_LEN] != '.')
             return unknown("stale", "source or statement binding does not match");
         cert += 5 + CBM_SHA256_HEX_LEN;
         if (!*cert)
             return unknown("input_error", "missing proof payload");
     }
-    if (!scalar && !q.induction)
-        return unknown("unsupported", reason);
+    if (!scalar && !q.induction && !q.word && !q.ir) {
+        if (strstr(word_reason, "one word operation"))
+            return unknown("unsupported", word_reason);
+        const char *status = failure_status(reason, false);
+        return unknown(eq(status, "open") ? "unsupported" : status, reason);
+    }
     hv_contract c = {0};
     if (!hv_parse_contract(p, q.pre, q.post, &c, reason, sizeof(reason)))
         return unknown("input_error", reason);
+    if (q.ir && !hv_defined_guards(q.ir, p, &c))
+        return unknown("definedness_unknown",
+                       "cannot establish signed i32 subtraction without overflow");
     if (q.invariant && (!q.induction || !hv_parse_invariant(p, q.invariant, &spec)))
         return unknown("input_error", "invariant requires a counter loop and up to 8 comparisons "
                                       "using current and input names");
@@ -329,6 +400,11 @@ static char *check_source(source_claim q, hv_program *p, const char *cert, bool 
         int offset = q.start_line - 1;
         for (int i = 0; i < p->count; i++)
             p->blocks[i].line += offset;
+        if (q.word)
+            word.line += offset;
+        if (q.ir)
+            for (int i = 0; i < ir.count; i++)
+                ir.steps[i].line += offset;
         if (q.induction) {
             spec.loop.guard_line += offset;
             spec.loop.update_line += offset;
@@ -337,15 +413,17 @@ static char *check_source(source_claim q, hv_program *p, const char *cert, bool 
     }
     hv_answer a;
     if (cert)
-        a = q.induction ? hv_check_loop(p, &c, q.induction, cert, &q.loop_detail)
-                        : hv_check_certificate(p, &c, cert);
+        a = q.word        ? hv_check_word(p, &c, q.word, cert)
+            : q.induction ? hv_check_loop(p, &c, q.induction, cert, &q.loop_detail)
+                          : hv_check_certificate(p, &c, cert);
 #ifdef CBM_VERIFY_REPLAY_ONLY
     else
         return unknown("input_error", "replay build requires a certificate");
 #else
     else
-        a = q.induction ? hv_solve_loop(p, &c, q.induction, NULL, &q.loop_detail)
-                        : hv_solve(p, &c, NULL);
+        a = q.word        ? hv_solve_word(p, &c, q.word, NULL)
+            : q.induction ? hv_solve_loop(p, &c, q.induction, NULL, &q.loop_detail)
+                          : hv_solve(p, &c, NULL);
 #endif
     char *answer;
     if (a.verdict == HV_UNKNOWN)
@@ -395,6 +473,8 @@ static char *compare(source_claim q, const char *base) {
         to = NULL;
     if (lhs && rhs && !yyjson_equals(lhs, rhs))
         change = "signature_changed";
+    else if (lhs && rhs && !eq(field(left, "profile"), field(right, "profile")))
+        change = "profile_changed";
     else if (eq(from, "PROVEN"))
         change = eq(to, "PROVEN") ? "preserved" : eq(to, "DISPROVEN") ? "regressed" : "lost_proof";
     else if (eq(from, "DISPROVEN"))
@@ -525,7 +605,8 @@ int cbm_verify_exit_status(const char *result) {
             rc = 0;
         else if (eq(verdict, "DISPROVEN"))
             rc = 1;
-        else if (eq(change, "baseline_open") || eq(change, "signature_changed"))
+        else if (eq(change, "baseline_open") || eq(change, "signature_changed") ||
+                 eq(change, "profile_changed"))
             rc = 2;
         else if (eq(verdict, "PROVEN"))
             rc = 0;

@@ -31,6 +31,20 @@ def claims():
                   ensures="result <= n")
     yield "HV1", scalar, 0
     yield "HV1", dict(scalar, ensures="result > n"), 1
+    local = dict(language="c", symbol="f",
+                 source="int f(int x,int cap){int v=x; if(x>cap){v=cap;} return v;}")
+    yield "HS1", dict(local, ensures="result <= cap"), 0
+    yield "HS1", dict(local, ensures="result == x"), 1
+    difference = dict(local, requires="x >= 0 && cap >= 0",
+                      source="int f(int x,int cap){if(x - cap > 0)return cap;return x;}")
+    yield "HS1", dict(difference, ensures="result <= cap"), 0
+    rust = dict(language="rust", symbol="next", requires="x < 255",
+                source="fn next(x:u8)->u8{x.wrapping_add(1)}")
+    yield "HW1", dict(rust, ensures="result > x"), 0
+    word = dict(language="c", symbol="next",
+                source="unsigned char next(unsigned char x){return x+1;}")
+    yield "HW1", dict(word, ensures="result >= 0"), 0
+    yield "HW1", dict(word, ensures="result > x"), 1
     loop = dict(language="rust", symbol="advance",
                 source="fn advance(mut i:i32,n:i32)->i32{while i<n{i+=1;}i}",
                 invariant="current >= i", ensures="result == n")
@@ -115,6 +129,28 @@ def exercise(root, producer, verifier):
         if (checked.get("replay") is not True or checked.get("certificate") != cert
                 or checked.get("verdict") != want or checked.get("witness") != result.get("witness")):
             raise AssertionError(f"mismatched {prefix} evidence")
+        if prefix == "HS1" and "x - cap" in claim["source"]:
+            changed = dict(request, source=claim["source"].replace("x - cap > 0", "x > cap"))
+            if invoke(verifier, replay, target, changed, 2).get("status") != "stale":
+                raise AssertionError("subtraction evidence accepted after guard edit")
+        elif prefix == "HS1":
+            explained = invoke(verifier, replay, target, dict(request, action="explain"), status)
+            blocks = explained["ssa"]
+            merged = blocks[3]["joins"][0]
+            if (blocks[3]["idom"] != 1 or merged["version"] != blocks[3]["value"]["version"]
+                    or merged["incoming"] != [
+                        dict(predecessor=1, version=blocks[0]["version"]),
+                        dict(predecessor=2, version=blocks[2]["version"])]):
+                raise AssertionError("incorrect SSA join or dominance")
+        if prefix == "HW1" and claim["language"] == "rust":
+            changed = dict(request, source="fn next(x:u8)->u8{x + 1}")
+            if invoke(verifier, replay, target, changed, 2).get("status") != "stale":
+                raise AssertionError("word evidence accepted after arithmetic mode edit")
+        elif prefix == "HW1":
+            explained = invoke(verifier, replay, target, dict(request, action="explain"), status)
+            if explained.get("word") != dict(width=8, signed=False, mode="promoted",
+                                             operator="+", operand=1, line=1):
+                raise AssertionError("incorrect C conversion model")
         damaged = dict(request, certificate=cert[:-1] + "!")
         rejected = invoke(verifier, replay, target, damaged, 3)
         if rejected.get("status") != "invalid_evidence" or "certificate" in rejected:

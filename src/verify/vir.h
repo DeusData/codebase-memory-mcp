@@ -8,6 +8,7 @@
 enum {
     HV_PARAMS = 8,
     HV_BLOCKS = 128,
+    HV_NESTING = 32,
     HV_REQUIRES = 16,
     HV_NAME = 64,
     HV_RESULT = -2,

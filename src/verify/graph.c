@@ -14,6 +14,7 @@
 #include <string.h>
 
 enum {
+    MAX_SELECTORS = 32,
     QN_BYTES = 8192,
     POOL_BYTES = 64 * 1024 * 1024,
     PATH_PREVIEW = 64,
@@ -21,8 +22,24 @@ enum {
 };
 
 typedef struct {
-    const char *rule, *type, *from, *to, *via, *certificate;
+    const char *rule, *type, *from, *to, *via, *scope, *certificate;
 } graph_args;
+
+typedef struct {
+    const char *text;
+    size_t len;
+    hv_role role;
+    bool prefix;
+    uint32_t raw_matches, retained;
+} selector;
+
+typedef struct {
+    yyjson_doc *doc;
+    selector selectors[MAX_SELECTORS];
+    unsigned count, present;
+    uint8_t *roles;
+    uint32_t sources, targets, wrappers, excluded, removed_edges;
+} scope_spec;
 
 typedef struct {
     int64_t id;
@@ -32,6 +49,8 @@ typedef struct {
 typedef struct {
     hv_projection g;
     graph_args args;
+    scope_spec scope;
+    hv_graph_work work;
     const char *project, *status, *reason;
     char generation[64];
     char binding[BINDING_BYTES];
@@ -69,10 +88,80 @@ static bool canonical_input(yyjson_val *root) {
     return true;
 }
 
+/* A selector is an exact qualified name or a strict dotted descendant
+ * prefix. Preserve the final dot in the comparison to keep ui.* disjoint
+ * from both ui and ui2. No general globbing or unbounded regular expressions. */
+static bool append_selector(scope_spec *s, yyjson_val *item, hv_role role) {
+    const char *name = yyjson_get_str(item);
+    size_t n = yyjson_get_len(item);
+    if (!name || !n || n > QN_BYTES || strlen(name) != n || s->count == MAX_SELECTORS)
+        return false;
+    const char *star = strchr(name, '*');
+    if (star && (n < 3 || star != name + n - 1 || name[n - 2] != '.' || name[n - 3] == '.'))
+        return false;
+    if ((unsigned char)name[0] <= ' ' || (unsigned char)name[n - 1] <= ' ')
+        return false;
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)name[i] < ' ' || name[i] == 127)
+            return false;
+    s->selectors[s->count++] =
+        (selector){.text = name, .len = n - (star != NULL), .prefix = star != NULL, .role = role};
+    return true;
+}
+
+static bool load_selectors(scope_spec *s, yyjson_val *obj, const char *key, hv_role role) {
+    yyjson_val *array = yyjson_obj_get(obj, key);
+    if (!array)
+        return true;
+    if (!yyjson_arr_size(array) || yyjson_arr_size(array) > MAX_SELECTORS - s->count)
+        return false;
+    for (size_t i = 0; i < yyjson_arr_size(array); i++)
+        if (!append_selector(s, yyjson_arr_get(array, i), role))
+            return false;
+    s->present |= role;
+    return true;
+}
+
+static bool scoped_rule(graph_run *r) {
+    const graph_args *a = &r->args;
+    if (a->from || a->to || a->via)
+        return false;
+    scope_spec *s = &r->scope;
+    s->doc = yyjson_read(a->scope, strlen(a->scope), 0);
+    yyjson_val *o = yyjson_doc_get_root(s->doc);
+    if (!canonical_input(o) || !yyjson_obj_size(o) || yyjson_obj_size(o) > 4)
+        return false;
+    const char *keys[] = {"from", "to", "via", "exclude"};
+    const hv_role roles[] = {HV_FROM, HV_TO, HV_THROUGH, HV_EXCLUDE};
+    size_t expected = 0;
+    for (size_t i = 0; i < 4; i++) {
+        if (!load_selectors(s, o, keys[i], roles[i]))
+            return false;
+        if (s->present & roles[i])
+            expected++;
+    }
+    if (expected != yyjson_obj_size(o))
+        return false;
+    unsigned required = s->present & ~HV_EXCLUDE;
+    if (!strcmp(a->rule, "no_path") && required == (HV_FROM | HV_TO))
+        r->g.rule = HV_NO_PATH;
+    else if (!strcmp(a->rule, "via") && required == (HV_FROM | HV_TO | HV_THROUGH))
+        r->g.rule = HV_VIA;
+    else if (!strcmp(a->rule, "direct") && required == (HV_TO | HV_THROUGH))
+        r->g.rule = HV_DIRECT;
+    else if (!strcmp(a->rule, "acyclic") && !required)
+        r->g.rule = HV_ACYCLIC;
+    else
+        return false;
+    return true;
+}
+
 static bool select_rule(graph_run *r) {
     graph_args a = r->args;
     if (!a.type || !*a.type || strlen(a.type) > 128 || !a.rule)
         return false;
+    if (a.scope)
+        return scoped_rule(r);
     if (strcmp(a.rule, "acyclic") == 0) {
         r->g.rule = HV_ACYCLIC;
         return !a.from && !a.to && !a.via;
@@ -97,10 +186,12 @@ static bool parse(graph_run *r, yyjson_val *root) {
     if (!canonical_input(root))
         return false;
     graph_args *a = &r->args;
-    const char *action = NULL;
-    const char *keys[] = {"rule", "edge_type", "from", "to", "via", "certificate", "action"};
-    const char **fields[] = {&a->rule, &a->type,        &a->from, &a->to,
-                             &a->via,  &a->certificate, &action};
+    const char *action = NULL, *project = NULL, *format = NULL;
+    const char *keys[] = {"rule",  "edge_type",   "from",   "to",      "via",
+                          "scope", "certificate", "action", "project", "format"};
+    const char **fields[] = {&a->rule,  &a->type,        &a->from, &a->to,   &a->via,
+                             &a->scope, &a->certificate, &action,  &project, &format};
+    size_t seen = 0;
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
         yyjson_val *v = yyjson_obj_get(root, keys[i]);
         if (!v)
@@ -110,7 +201,10 @@ static bool parse(graph_run *r, yyjson_val *root) {
         if (!s || !*s || strlen(s) > max)
             return false;
         *fields[i] = s;
+        seen++;
     }
+    if (seen != yyjson_obj_size(root) || (format && strcmp(format, "json")))
+        return false;
     if (a->certificate ? (!action || strcmp(action, "replay"))
                        : (action && strcmp(action, "check")))
         return false;
@@ -139,10 +233,18 @@ static const char *node_name(const graph_run *r, uint32_t i) {
 static void bind_projection(graph_run *r) {
     cbm_sha256_ctx ctx;
     cbm_sha256_init(&ctx);
-    const char *parts[] = {"CBM graph proof 1", r->project,   r->generation, r->args.rule,
-                           r->args.type,        r->args.from, r->args.to,    r->args.via};
+    const char *parts[] = {r->args.scope ? "CBM graph proof 2" : "CBM graph proof 1",
+                           r->project,
+                           r->generation,
+                           r->args.rule,
+                           r->args.type,
+                           r->args.from,
+                           r->args.to,
+                           r->args.via};
     for (size_t i = 0; i < sizeof(parts) / sizeof(*parts); i++)
         add_text(&ctx, parts[i]);
+    if (r->args.scope)
+        add_text(&ctx, r->args.scope);
     add_u32(&ctx, r->g.n);
     for (uint32_t i = 0; i < r->g.n; i++)
         add_text(&ctx, node_name(r, i));
@@ -157,6 +259,87 @@ static void bind_projection(graph_run *r) {
         r->binding[2 * i] = "0123456789abcdef"[digest[i] >> 4];
         r->binding[2 * i + 1] = "0123456789abcdef"[digest[i] & 15];
     }
+}
+
+/* Each vertex is tested against a fixed maximum of 32 selectors. Resolve
+ * over the frozen names, without a store lookup for each match. Reject
+ * overlapping selectors within each role. An exclusion may narrow a broad
+ * selector, but it may never remove the last match of any selector. */
+static bool assign_roles(graph_run *r, uint32_t v) {
+    scope_spec *s = &r->scope;
+    const char *name = node_name(r, v);
+    size_t len = strlen(name);
+    uint8_t flags = 0;
+    uint32_t matched = 0;
+    for (unsigned i = 0; i < s->count; i++) {
+        selector *q = &s->selectors[i];
+        r->work.selector_checks++;
+        if ((q->prefix ? len <= q->len : len != q->len) || memcmp(name, q->text, q->len))
+            continue;
+        if ((flags & q->role) || (!q->prefix && q->raw_matches))
+            return fail(r, "input_error", "Duplicate or overlapping graph selectors");
+        flags |= q->role;
+        q->raw_matches++;
+        matched |= 1u << i;
+    }
+    if ((flags & HV_THROUGH) && (flags & (HV_FROM | HV_TO)))
+        return fail(r, "input_error",
+                    "Allowed callers and wrappers must be distinct from endpoints");
+    bool excluded = (flags & HV_EXCLUDE) != 0;
+    for (unsigned i = 0; i < s->count; i++) {
+        selector *q = &s->selectors[i];
+        if ((matched & (1u << i)) && (!excluded || q->role == HV_EXCLUDE))
+            q->retained++;
+    }
+    s->roles[v] = excluded ? HV_EXCLUDE : flags;
+    if (excluded)
+        s->excluded++;
+    else {
+        if (flags & HV_FROM)
+            s->sources++;
+        if (flags & HV_TO)
+            s->targets++;
+        if (flags & HV_THROUGH)
+            s->wrappers++;
+    }
+    return true;
+}
+
+/* Commit the entire topology to the binding before removing excluded
+ * vertices' incident edges. Retain the original dense indices. Filtering
+ * preserves the order of the surviving arcs, so producer and replay agree
+ * on witness edge numbers. */
+static bool apply_scope(graph_run *r) {
+    scope_spec *s = &r->scope;
+    s->roles = cbm_calloc(CBM_MEM_CLASS_OTHER, r->g.n);
+    if (!s->roles)
+        return unavailable(r);
+    r->g.roles = s->roles;
+    for (uint32_t i = 0; i < r->g.n; i++)
+        if (!assign_roles(r, i))
+            return false;
+    for (unsigned i = 0; i < s->count; i++)
+        if (!s->selectors[i].retained)
+            return fail(r, "unavailable", "A graph selector is absent or entirely excluded");
+    uint32_t retained = 0, covered = 0;
+    enum { HAS_CALLER = 16 };
+    for (uint32_t i = 0; i < r->g.m; i++) {
+        hv_arc e = r->g.arcs[i];
+        if ((s->roles[e.src] | s->roles[e.dst]) & HV_EXCLUDE)
+            continue;
+        if ((s->roles[e.dst] & HV_TO) && !(s->roles[e.dst] & HAS_CALLER)) {
+            s->roles[e.dst] |= HAS_CALLER;
+            covered++;
+        }
+        r->g.arcs[retained++] = e;
+    }
+    s->removed_edges = r->g.m - retained;
+    r->g.m = retained;
+    if (!retained)
+        return fail(r, "unavailable", "Empty selected edge set after exclusions");
+    if (r->g.rule == HV_DIRECT && covered != s->targets)
+        return fail(r, "unavailable", "Every target needs a represented incoming edge");
+    return true;
 }
 
 static bool save_node(graph_run *r, uint32_t i, sqlite3_stmt *st) {
@@ -266,7 +449,7 @@ static bool read_projection(sqlite3 *db, graph_run *r, sqlite3_stmt *anchor) {
         return fail(r, "unavailable", "Qualified name absent from this project");
     if (!read_rows(db, r, true))
         return false;
-    if (r->g.rule == HV_DIRECT) {
+    if (!r->args.scope && r->g.rule == HV_DIRECT) {
         for (uint32_t i = 0; i < r->g.m; i++)
             if (r->g.arcs[i].dst == r->g.to)
                 return true;
@@ -298,7 +481,7 @@ static bool snapshot(cbm_store_t *s, graph_run *r) {
         return false;
     }
     bind_projection(r);
-    return true;
+    return !r->args.scope || apply_scope(r);
 }
 
 /* The header binds replay to one claim and projection. Matching the header
@@ -306,9 +489,10 @@ static bool snapshot(cbm_store_t *s, graph_run *r) {
  * checker. Search is unreachable when a caller supplies evidence. */
 static bool verify(graph_run *r) {
     const char *replay = r->args.certificate;
+    const char *version = r->args.scope ? "HG2." : "HG1.";
     enum { HEADER = 4 + CBM_SHA256_HEX_LEN + 1 };
     if (replay) {
-        if (strlen(replay) <= HEADER || strncmp(replay, "HG1.", 4) || replay[HEADER - 1] != '.')
+        if (strlen(replay) <= HEADER || strncmp(replay, version, 4) || replay[HEADER - 1] != '.')
             return fail(r, "invalid_evidence", "Malformed graph certificate");
         if (memcmp(replay + 4, r->binding, CBM_SHA256_HEX_LEN))
             return fail(r, "stale", "Certificate binding differs from the graph or claim");
@@ -319,6 +503,8 @@ static bool verify(graph_run *r) {
         derived = hv_graph_derive(&r->g);
 #endif
     const char *payload = replay ? replay + HEADER : derived;
+    if (r->work.no_connection)
+        return fail(r, "unavailable", "No nonempty path connects the selected endpoints");
     if (!payload)
         return fail(r, "unavailable", "Cannot construct a graph certificate");
     size_t len = strlen(payload);
@@ -335,7 +521,7 @@ static bool verify(graph_run *r) {
         cbm_free(CBM_MEM_CLASS_OTHER, derived);
         return unavailable(r);
     }
-    memcpy(r->certificate, "HG1.", 4);
+    memcpy(r->certificate, version, 4);
     memcpy(r->certificate + 4, r->binding, CBM_SHA256_HEX_LEN);
     r->certificate[HEADER - 1] = '.';
     memcpy(r->certificate + HEADER, payload, len + 1);
@@ -355,9 +541,28 @@ static const char *explanation(const graph_run *r) {
     case HV_VIA:
         return refuted ? "Path bypasses via" : "Closed set excludes the target after removing via";
     case HV_DIRECT:
-        return refuted ? "Unapproved direct caller" : "Every direct caller is the approved node";
+        return refuted ? "Unapproved direct caller" : "Every direct caller is approved";
     }
     return "Unknown rule";
+}
+
+static bool describe_scope(yyjson_mut_doc *d, yyjson_mut_val *o, const graph_run *r) {
+    if (!r->args.scope)
+        return true;
+    const scope_spec *s = &r->scope;
+    yyjson_mut_val *selectors = yyjson_val_mut_copy(d, yyjson_doc_get_root(s->doc));
+    yyjson_mut_val *counts = yyjson_mut_obj_add_obj(d, o, "scope_counts");
+    yyjson_mut_val *work = yyjson_mut_obj_add_obj(d, o, "work");
+    return selectors && counts && work && yyjson_mut_obj_add_val(d, o, "selectors", selectors) &&
+           yyjson_mut_obj_add_uint(d, counts, "from", s->sources) &&
+           yyjson_mut_obj_add_uint(d, counts, "to", s->targets) &&
+           yyjson_mut_obj_add_uint(d, counts, "via", s->wrappers) &&
+           yyjson_mut_obj_add_uint(d, counts, "excluded_nodes", s->excluded) &&
+           yyjson_mut_obj_add_uint(d, counts, "excluded_edges", s->removed_edges) &&
+           yyjson_mut_obj_add_uint(d, work, "selector_checks", r->work.selector_checks) &&
+           yyjson_mut_obj_add_uint(d, work, "projection_edges", r->g.m + s->removed_edges) &&
+           yyjson_mut_obj_add_uint(d, work, "search_edge_visits", r->work.search_edges) &&
+           yyjson_mut_obj_add_uint(d, work, "checker_edge_visits", r->work.checker_edges);
 }
 
 static bool describe(yyjson_mut_doc *doc, yyjson_mut_val *o, const graph_run *r) {
@@ -374,7 +579,8 @@ static bool describe(yyjson_mut_doc *doc, yyjson_mut_val *o, const graph_run *r)
         !yyjson_mut_obj_add_bool(doc, o, "replay", a.certificate != NULL) ||
         !yyjson_mut_obj_add_str(doc, o, "certificate", r->certificate))
         return false;
-    return (!a.from || yyjson_mut_obj_add_str(doc, o, "from", a.from)) &&
+    return describe_scope(doc, o, r) &&
+           (!a.from || yyjson_mut_obj_add_str(doc, o, "from", a.from)) &&
            (!a.to || yyjson_mut_obj_add_str(doc, o, "to", a.to)) &&
            (!a.via || yyjson_mut_obj_add_str(doc, o, "via", a.via));
 }
@@ -417,6 +623,7 @@ static char *response(const graph_run *r) {
 
 char *hv_graph_check(cbm_store_t *store, const char *project, const char *args) {
     graph_run run = {.project = project};
+    run.g.work = &run.work;
     size_t len = args ? strlen(args) : 0;
     yyjson_doc *doc = len && len <= 2 * HV_PUBLIC_CERT_BYTES ? yyjson_read(args, len, 0) : NULL;
     if (!doc || !project || !*project || strlen(project) > QN_BYTES ||
@@ -425,6 +632,8 @@ char *hv_graph_check(cbm_store_t *store, const char *project, const char *args) 
     else if (snapshot(store, &run))
         verify(&run);
     char *out = response(&run);
+    yyjson_doc_free(run.scope.doc);
+    cbm_free(CBM_MEM_CLASS_OTHER, run.scope.roles);
     cbm_free(CBM_MEM_CLASS_OTHER, run.certificate);
     cbm_free(CBM_MEM_CLASS_OTHER, run.evidence.path);
     cbm_free(CBM_MEM_CLASS_OTHER, run.nodes);

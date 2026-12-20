@@ -809,8 +809,7 @@ static const tool_def_t TOOLS[] = {
      "Replay existing certificates or explain source proofs. Requires the original claim and "
      "evidence.",
 #else
-     "Prove source or project/file contracts, counter loops, indexed graph rules, "
-     "or JSON protocol and composition models.",
+     "Check contracts, loops, graph rules, protocols and composition.",
 #endif
      "{\"type\":\"object\",\"properties\":{"
      "\"action\":{\"type\":\"string\",\"enum\":" CBM_VERIFY_ACTIONS_JSON "},"
@@ -831,6 +830,7 @@ static const tool_def_t TOOLS[] = {
      "\"composition\":{\"type\":\"string\"},"
      "\"rule\":{\"type\":\"string\",\"enum\":[\"no_path\",\"via\",\"direct\",\"acyclic\"]},"
      "\"edge_type\":{\"type\":\"string\"},"
+     "\"scope\":{\"type\":\"string\"},"
      "\"from\":{\"type\":\"string\"},"
      "\"to\":{\"type\":\"string\"},"
      "\"via\":{\"type\":\"string\"}"

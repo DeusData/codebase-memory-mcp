@@ -156,7 +156,50 @@ TEST(verify_ledger_loop_policy) {
     PASS();
 }
 
+static bool graph_run(cbm_store_t *s, const char *path, const char *run, const char *from,
+                      int expected, const char *marker) {
+    char input[1024];
+    snprintf(input, sizeof(input),
+             "{%s,\"claims\":[{\"id\":\"g\",\"request\":{\"action\":\"check\","
+             "\"rule\":\"no_path\",\"edge_type\":\"CALLS\",\"scope\":\"{\\\"from\\\":[\\\"%s\\\"],"
+             "\\\"to\\\":[\\\"T\\\"]}\"}}]}",
+             run, from);
+    int status;
+    char *result = hv_ledger_run(path, input, s, "p", &status);
+    bool ok = status == expected && result && strstr(result, marker);
+    if (!ok)
+        printf("ledger exit %d: %s\n", status, result ? result : "(null)");
+    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    return ok;
+}
+
+TEST(verify_ledger_graph_policy) {
+    char *dir = th_mktempdir("cbm_hv");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "graph.db");
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "p", "."), CBM_STORE_OK);
+    const char *names[] = {"A", "B", "T"};
+    int64_t ids[3];
+    for (int i = 0; i < 3; i++) {
+        cbm_node_t n = {
+            .project = "p", .name = names[i], .qualified_name = names[i], .label = "Function"};
+        ids[i] = cbm_store_upsert_node(s, &n);
+        ASSERT(ids[i] > 0);
+    }
+    cbm_edge_t edge = {.project = "p", .source_id = ids[0], .target_id = ids[1], .type = "CALLS"};
+    ASSERT(cbm_store_insert_edge(s, &edge) > 0);
+    ASSERT(graph_run(s, path, "\"run\":\"base\"", "A", 0, "\"proven\":1"));
+    ASSERT(graph_run(s, path, "\"run\":\"same\",\"base\":\"base\"", "A", 0, "\"replayed\":1"));
+    ASSERT(graph_run(s, path, "\"run\":\"edit\",\"base\":\"same\"", "B", 2, "policy_drift"));
+    cbm_store_close(s);
+    ASSERT_EQ(th_rmtree(dir), 0);
+    PASS();
+}
+
 SUITE(verify_ledger) {
+    RUN_TEST(verify_ledger_graph_policy);
     RUN_TEST(verify_ledger_loop_policy);
     RUN_TEST(verify_ledger_replay_and_invalidate);
     RUN_TEST(verify_ledger_atomic_and_bounded);

@@ -293,6 +293,11 @@ static void policy_hash(batch *b, claim *c, char *out) {
         hash_part(&hash, "@invariant");
         hash_part(&hash, hint);
     }
+    const char *scope = str(c->request, "scope");
+    if (scope) {
+        hash_part(&hash, "@scope");
+        hash_part(&hash, scope);
+    }
     for (size_t i = 0; i < b->count; i++) {
         if (c->needs & (UINT64_C(1) << i))
             hash_part(&hash, b->items[i].id);

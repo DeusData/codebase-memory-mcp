@@ -4,6 +4,12 @@
 #include "foundation/mem_core.h"
 #include <string.h>
 
+static hv_arc checked_edge(const hv_projection *g, uint32_t i) {
+    if (g->work)
+        g->work->checker_edges++;
+    return g->arcs[i];
+}
+
 /* Each index occupies exactly six lowercase hex characters (24 bits). */
 static uint32_t decode(const char *p) {
     uint32_t x = 0;
@@ -20,22 +26,41 @@ static uint32_t decode(const char *p) {
     return x;
 }
 
-/* Every nonempty path starts with an edge out of 'from'. Its endpoint
- * must be marked, and all marks must be closed under all remaining edges.
- * This handles from == to without counting the empty path as a cycle. */
+static bool witness(const hv_projection *g, const char *p, hv_graph_evidence *ev);
+
+/* Every nonempty path starts with an edge out of a source. Its endpoint
+ * must be marked, and marks must be closed under all remaining edges.
+ * This permits overlapping source and target sets without counting the
+ * empty path as a cycle. */
 static bool closure(const hv_projection *g, const char *marks) {
-    if ((g->rule != HV_NO_PATH && g->rule != HV_VIA) || strlen(marks) != g->n ||
-        marks[g->to] != '0')
+    bool guarded = g->rule == HV_VIA && g->roles;
+    size_t size = strlen(marks);
+    if ((g->rule != HV_NO_PATH && g->rule != HV_VIA) ||
+        (guarded ? size <= g->n || marks[g->n] != 'w' : size != g->n))
         return false;
-    for (uint32_t i = 0; i < g->n; i++)
+    for (uint32_t i = 0; i < g->n; i++) {
         if (marks[i] != '0' && marks[i] != '1')
             return false;
-    for (uint32_t i = 0; i < g->m; i++) {
-        hv_arc e = g->arcs[i];
-        if (g->rule == HV_VIA && (e.src == g->via || e.dst == g->via))
-            continue;
-        if ((e.src == g->from || marks[e.src] == '1') && marks[e.dst] != '1')
+        if (marks[i] == '1' && hv_member(g, i, HV_TO))
             return false;
+    }
+    for (uint32_t i = 0; i < g->m; i++) {
+        hv_arc e = checked_edge(g, i);
+        if (g->rule == HV_VIA &&
+            (hv_member(g, e.src, HV_THROUGH) || hv_member(g, e.dst, HV_THROUGH)))
+            continue;
+        if ((hv_member(g, e.src, HV_FROM) || marks[e.src] == '1') && marks[e.dst] != '1')
+            return false;
+    }
+    if (guarded) {
+        /* Prove that the wrapper rule has a path to constrain. The earlier
+         * closure ensures every such path must meet the wrapper set. */
+        hv_projection all = *g;
+        all.rule = HV_NO_PATH;
+        hv_graph_evidence trace = {0};
+        bool valid = witness(&all, marks + g->n + 1, &trace);
+        cbm_free(CBM_MEM_CLASS_OTHER, trace.path);
+        return valid;
     }
     return true;
 }
@@ -49,7 +74,7 @@ static bool ranks(const hv_projection *g, const char *p) {
         if (decode(p + i * HV_GRAPH_DIGITS) >= g->n)
             return false;
     for (uint32_t i = 0; i < g->m; i++) {
-        hv_arc e = g->arcs[i];
+        hv_arc e = checked_edge(g, i);
         if (decode(p + e.src * HV_GRAPH_DIGITS) >= decode(p + e.dst * HV_GRAPH_DIGITS))
             return false;
     }
@@ -59,15 +84,33 @@ static bool ranks(const hv_projection *g, const char *p) {
 static bool direct(const hv_projection *g) {
     if (g->rule != HV_DIRECT)
         return false;
+    /* Check coverage independently of the selector resolver. In singleton
+     * mode one matching edge suffices, with no scratch storage. */
+    uint8_t *incoming = g->roles ? cbm_calloc(CBM_MEM_CLASS_OTHER, g->n) : NULL;
+    if (g->roles && !incoming)
+        return false;
     bool seen = false;
     for (uint32_t i = 0; i < g->m; i++) {
-        hv_arc e = g->arcs[i];
-        if (e.dst != g->to)
+        hv_arc e = checked_edge(g, i);
+        if (!hv_member(g, e.dst, HV_TO))
             continue;
-        if (e.src != g->via)
-            return false;
+        if (!hv_member(g, e.src, HV_THROUGH)) {
+            seen = false;
+            break;
+        }
         seen = true;
+        if (incoming)
+            incoming[e.dst] = 1;
     }
+    if (incoming && seen) {
+        for (uint32_t v = 0; v < g->n; v++) {
+            if (hv_member(g, v, HV_TO) && !incoming[v]) {
+                seen = false;
+                break;
+            }
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, incoming);
     return seen;
 }
 
@@ -76,10 +119,10 @@ static bool endpoints(const hv_projection *g, uint32_t start, uint32_t end, uint
     case HV_ACYCLIC:
         return start == end;
     case HV_DIRECT:
-        return count == 1 && end == g->to && start != g->via;
+        return count == 1 && hv_member(g, end, HV_TO) && !hv_member(g, start, HV_THROUGH);
     case HV_VIA:
     case HV_NO_PATH:
-        return start == g->from && end == g->to;
+        return hv_member(g, start, HV_FROM) && hv_member(g, end, HV_TO);
     }
     return false;
 }
@@ -96,10 +139,11 @@ static bool witness(const hv_projection *g, const char *p, hv_graph_evidence *ev
         uint32_t id = decode(p + i * HV_GRAPH_DIGITS);
         if (id >= g->m)
             goto invalid;
-        hv_arc e = g->arcs[id];
+        hv_arc e = checked_edge(g, id);
         if (i && path[i] != e.src)
             goto invalid;
-        if (g->rule == HV_VIA && (e.src == g->via || e.dst == g->via))
+        if (g->rule == HV_VIA &&
+            (hv_member(g, e.src, HV_THROUGH) || hv_member(g, e.dst, HV_THROUGH)))
             goto invalid;
         path[i] = e.src;
         path[i + 1] = e.dst;
