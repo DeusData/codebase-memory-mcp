@@ -8346,6 +8346,37 @@ static int count_calls_in_func(CBMFileResult *r, const char *callee, const char 
     return n;
 }
 
+/* #2539: sarama's NewConsumerGroup takes a consumer group ID, never a topic,
+ * so its string argument must not be offered as the call's topic. */
+TEST(go_sarama_consumer_group_id_is_not_a_topic_issue2539) {
+    CBMFileResult *r = extract("package main\n\n"
+                               "import (\n"
+                               "\t\"github.com/IBM/sarama\"\n"
+                               "\tsar \"github.com/Shopify/sarama\"\n"
+                               "\t\"example.com/app/other\"\n"
+                               ")\n\n"
+                               "func run() {\n"
+                               "\tsarama.NewConsumerGroup(nil, \"ledger-group\", nil)\n"
+                               "\tsar.NewConsumerGroupFromClient(\"audit-group\", nil)\n"
+                               "\tother.NewConsumerGroup(nil, \"not-sarama\", nil)\n"
+                               "}\n",
+                               CBM_LANG_GO, "t", "main.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMCall *own = find_call_by_callee(r, "sarama.NewConsumerGroup");
+    const CBMCall *aliased = find_call_by_callee(r, "sar.NewConsumerGroupFromClient");
+    const CBMCall *other = find_call_by_callee(r, "other.NewConsumerGroup");
+    ASSERT_NOT_NULL(own);
+    ASSERT_NOT_NULL(aliased);
+    ASSERT_NOT_NULL(other);
+    ASSERT_NULL(own->first_string_arg);
+    ASSERT_NULL(aliased->first_string_arg);
+    /* A project package's function of that name keeps its argument. */
+    ASSERT_NOT_NULL(other->first_string_arg);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* #3074: Dart writes member access and invocation alike as a `selector` after
  * the identifier. Reading a field, or calling a method on its value, is no
  * call of the field's name. */
@@ -21305,6 +21336,7 @@ SUITE(extraction) {
     RUN_TEST(dart_top_level_function);
     RUN_TEST(dart_def_range_covers_body);
     RUN_TEST(dart_member_access_is_not_a_call_issue3074);
+    RUN_TEST(go_sarama_consumer_group_id_is_not_a_topic_issue2539);
     RUN_TEST(rust_enum);
     RUN_TEST(zig_struct);
     RUN_TEST(cpp_function);
