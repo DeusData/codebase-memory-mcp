@@ -4287,11 +4287,8 @@ static void parse_css_imports(CBMExtractCtx *ctx) {
 }
 
 // --- HTML imports ---
-// `<script src="app.js">` and `<link href="style.css">` reference sibling
-// files. tree-sitter-html exposes these as `start_tag` -> `attribute`
-// (attribute_name src/href) -> quoted_attribute_value -> attribute_value. DFS
-// for start_tags and emit one import per src/href value. (Embedded <script>
-// bodies are still handled separately by parse_embedded_imports.)
+// Mark src/href values (e.g. <script src="app.js"> and <link href="style.css">)
+// as HTML URLs. Imports in inline scripts come from parse_embedded_imports.
 static void html_extract_tag_src(CBMExtractCtx *ctx, TSNode tag) {
     CBMArena *a = ctx->arena;
     uint32_t nc = ts_node_named_child_count(tag);
@@ -4311,7 +4308,11 @@ static void html_extract_tag_src(CBMExtractCtx *ctx, TSNode tag) {
             path = cbm_node_text(a, val, ctx->source);
         }
         if (path && path[0]) {
-            CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
+            CBMImport imp = {
+                .local_name = path_last(a, path),
+                .module_path = path,
+                .kind = CBM_IMPORT_KIND_HTML_URL,
+            };
             cbm_imports_push(&ctx->result->imports, a, imp);
         }
     }
