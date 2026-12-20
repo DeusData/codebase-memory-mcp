@@ -3606,33 +3606,114 @@ static void parse_embedded_blocks(CBMExtractCtx *ctx, const CBMEmbeddedLangSpec 
     }
 }
 
-/* Whether the Svelte node is an expression of the markup: a `{...}` tag or
- * attribute value (`expression`), an `{#if}` condition or the collection of an
- * `{#each}`. Its parameter and name fields bind names, they call nothing. */
-static bool svelte_markup_expression(TSNode raw) {
-    TSNode parent = ts_node_parent(raw);
-    if (ts_node_is_null(parent)) {
+/* Names the enclosing Svelte blocks bind, innermost last. A markup expression
+ * reads them as free identifiers, which must not bind to a definition of the
+ * same name elsewhere. */
+typedef struct {
+    const char **names;
+    int count;
+    int cap;
+} svelte_scope_t;
+
+/* A scope that ends when the walk leaves the node at `depth`. */
+typedef struct {
+    uint32_t depth;
+    int mark; /* names.count before the scope's names */
+} svelte_mark_t;
+
+typedef struct {
+    svelte_scope_t names;
+    svelte_mark_t *marks;
+    int mark_count;
+    int mark_cap;
+} svelte_binders_t;
+
+static bool svelte_ident_start(char c) {
+    return isalpha((unsigned char)c) || c == '_' || c == '$';
+}
+
+static void svelte_bind_name(CBMExtractCtx *ctx, svelte_binders_t *sb, const char *start,
+                             size_t len) {
+    if (sb->names.count == sb->names.cap) {
+        int cap = sb->names.cap ? sb->names.cap * PAIR_LEN : CBM_SZ_32;
+        const char **grown = realloc((void *)sb->names.names, (size_t)cap * sizeof(const char *));
+        if (!grown) {
+            return;
+        }
+        sb->names.names = grown;
+        sb->names.cap = cap;
+    }
+    sb->names.names[sb->names.count++] = cbm_arena_strndup(ctx->arena, start, len);
+}
+
+/* Bind the identifiers of a binding pattern written in a block tag: `it`,
+ * `{ a, b }, i`, `[x, y]`. What follows a top-level `(` is an {#each} key
+ * expression, which reads names rather than binds them; a name after `.` is a
+ * property. */
+static void svelte_bind_pattern(CBMExtractCtx *ctx, svelte_binders_t *sb, const char *text) {
+    int nest = 0;
+    for (const char *c = text; *c;) {
+        if (*c == '{' || *c == '[') {
+            nest++;
+        } else if (*c == '}' || *c == ']') {
+            nest--;
+        } else if (*c == '(' && nest <= 0) {
+            return;
+        }
+        if (svelte_ident_start(*c) &&
+            (c == text || (c[-1] != '.' && !isalnum((unsigned char)c[-1])))) {
+            const char *e = c;
+            while (isalnum((unsigned char)*e) || *e == '_' || *e == '$') {
+                e++;
+            }
+            svelte_bind_name(ctx, sb, c, (size_t)(e - c));
+            c = e;
+            continue;
+        }
+        c++;
+    }
+}
+
+static void svelte_push_mark(svelte_binders_t *sb, uint32_t depth, int mark) {
+    if (sb->mark_count == sb->mark_cap) {
+        int cap = sb->mark_cap ? sb->mark_cap * PAIR_LEN : CBM_SZ_32;
+        svelte_mark_t *grown = realloc(sb->marks, (size_t)cap * sizeof(svelte_mark_t));
+        if (!grown) {
+            return;
+        }
+        sb->marks = grown;
+        sb->mark_cap = cap;
+    }
+    sb->marks[sb->mark_count++] = (svelte_mark_t){depth, mark};
+}
+
+/* Drop the scopes opened by the node at `depth` and by its descendants. */
+static void svelte_pop_scopes(svelte_binders_t *sb, uint32_t depth) {
+    while (sb->mark_count > 0 && sb->marks[sb->mark_count - 1].depth >= depth) {
+        sb->names.count = sb->marks[--sb->mark_count].mark;
+    }
+}
+
+static bool svelte_is_bound(const svelte_binders_t *sb, const char *name) {
+    if (!name) {
         return false;
     }
-    const char *kind = ts_node_type(parent);
-    if (strcmp(kind, "expression") == 0) {
-        return true;
+    size_t root = strcspn(name, ".:");
+    for (int i = 0; i < sb->names.count; i++) {
+        if (strlen(sb->names.names[i]) == root && strncmp(sb->names.names[i], name, root) == 0) {
+            return true;
+        }
     }
-    if (strcmp(kind, "if_start") != 0 && strcmp(kind, "else_if_start") != 0 &&
-        strcmp(kind, "each_start") != 0) {
-        return false;
-    }
-    TSNode cond = ts_node_child_by_field_name(parent, TS_FIELD("condition"));
-    TSNode coll = ts_node_child_by_field_name(parent, TS_FIELD("identifier"));
-    return (!ts_node_is_null(cond) && ts_node_eq(cond, raw)) ||
-           (!ts_node_is_null(coll) && ts_node_eq(coll, raw));
+    return false;
 }
 
 /* Parse one markup expression as TypeScript (JavaScript parses unchanged) and
  * extract its calls and usages, sourced to the component like a call at the
  * top level of its <script>. A fresh parse per expression: the pieces are not
- * one program. */
-static void parse_markup_expression(CBMExtractCtx *ctx, TSParser *parser, TSNode raw) {
+ * one program. What the expression reads from an enclosing block's binding is
+ * dropped again. */
+static void parse_markup_expression(CBMExtractCtx *ctx, TSParser *parser, TSNode raw,
+                                    const svelte_binders_t *sb) {
     TSRange range = {
         .start_point = ts_node_start_point(raw),
         .end_point = ts_node_end_point(raw),
@@ -3660,8 +3741,150 @@ static void parse_markup_expression(CBMExtractCtx *ctx, TSParser *parser, TSNode
         .macro_table = ctx->macro_table,
         .return_type_table = ctx->return_type_table,
     };
+    int calls0 = ctx->result->calls.count;
+    int usages0 = ctx->result->usages.count;
+    int rw0 = ctx->result->rw.count;
     cbm_extract_unified(&sub_ctx);
     ts_tree_delete(tree);
+    if (sb->names.count == 0) {
+        return;
+    }
+    CBMFileResult *r = ctx->result;
+    int n = calls0;
+    for (int i = calls0; i < r->calls.count; i++) {
+        if (!svelte_is_bound(sb, r->calls.items[i].callee_name)) {
+            r->calls.items[n++] = r->calls.items[i];
+        }
+    }
+    r->calls.count = n;
+    n = usages0;
+    for (int i = usages0; i < r->usages.count; i++) {
+        if (!svelte_is_bound(sb, r->usages.items[i].ref_name)) {
+            r->usages.items[n++] = r->usages.items[i];
+        }
+    }
+    r->usages.count = n;
+    n = rw0;
+    for (int i = rw0; i < r->rw.count; i++) {
+        if (!svelte_is_bound(sb, r->rw.items[i].var_name)) {
+            r->rw.items[n++] = r->rw.items[i];
+        }
+    }
+    r->rw.count = n;
+}
+
+/* The text of a raw-text node, or NULL when there is none. */
+static const char *svelte_raw_text_of(CBMExtractCtx *ctx, TSNode raw) {
+    return ts_node_is_null(raw) ? NULL : cbm_node_text(ctx->arena, raw, ctx->source);
+}
+
+static const char *svelte_raw_child_text(CBMExtractCtx *ctx, TSNode node) {
+    return svelte_raw_text_of(ctx, cbm_find_child_by_kind(node, "svelte_raw_text"));
+}
+
+/* The names a block statement binds for its whole body: `{#each ... as P}`,
+ * `{#await ... then P}` / `{:then P}` / `{:catch P}`, `{#snippet name(P)}`. */
+static void svelte_bind_statement(CBMExtractCtx *ctx, svelte_binders_t *sb, TSNode stmt,
+                                  const char *kind) {
+    uint32_t cc = ts_node_child_count(stmt);
+    for (uint32_t i = 0; i < cc; i++) {
+        TSNode c = ts_node_child(stmt, i);
+        const char *ck = ts_node_type(c);
+        if (strcmp(kind, "each_statement") == 0 && strcmp(ck, "each_start") == 0) {
+            const char *p =
+                svelte_raw_text_of(ctx, ts_node_child_by_field_name(c, TS_FIELD("parameter")));
+            if (p) {
+                svelte_bind_pattern(ctx, sb, p);
+            }
+        } else if (strcmp(kind, "snippet_statement") == 0 && strcmp(ck, "snippet_start") == 0) {
+            const char *p = svelte_raw_child_text(ctx, c);
+            if (p) {
+                svelte_bind_pattern(ctx, sb, p);
+            }
+        } else if (strcmp(kind, "await_statement") == 0) {
+            const char *p = NULL;
+            if (strcmp(ck, "await_start") == 0) {
+                /* `{#await promise then value}`: the pattern follows ` then `. */
+                const char *t = svelte_raw_child_text(ctx, c);
+                p = t ? strstr(t, " then ") : NULL;
+                p = p ? p + sizeof(" then ") - 1 : NULL;
+            } else if (strcmp(ck, "then_block") == 0 || strcmp(ck, "catch_block") == 0) {
+                TSNode start = cbm_find_child_by_kind(c, "then_start");
+                if (ts_node_is_null(start)) {
+                    start = cbm_find_child_by_kind(c, "catch_start");
+                }
+                p = ts_node_is_null(start) ? NULL : svelte_raw_child_text(ctx, start);
+            }
+            if (p) {
+                svelte_bind_pattern(ctx, sb, p);
+            }
+        }
+    }
+}
+
+/* One node of the walk: parse the markup expression it holds, open the scope it
+ * binds, and say whether its subtree is done (`*skip`). `depth` is the node's
+ * depth below the root. Deciding here, at the parent of the raw text, keeps the
+ * walk linear: no node asks for its parent. */
+static void svelte_visit(CBMExtractCtx *ctx, TSParser *parser, svelte_binders_t *sb, TSNode node,
+                         uint32_t depth, bool *skip) {
+    const char *kind = ts_node_type(node);
+    *skip = false;
+    if (strcmp(kind, "script_element") == 0 || strcmp(kind, "style_element") == 0) {
+        *skip = true; /* no markup */
+    } else if (strcmp(kind, "expression") == 0) {
+        TSNode raw = cbm_find_child_by_kind(node, "svelte_raw_text");
+        if (!ts_node_is_null(raw)) {
+            parse_markup_expression(ctx, parser, raw, sb);
+        }
+        *skip = true;
+    } else if (strcmp(kind, "if_start") == 0 || strcmp(kind, "else_if_start") == 0 ||
+               strcmp(kind, "each_start") == 0) {
+        /* The condition, or the collection an {#each} loops over. */
+        TSNode raw = strcmp(kind, "each_start") == 0
+                         ? ts_node_child_by_field_name(node, TS_FIELD("identifier"))
+                         : ts_node_child_by_field_name(node, TS_FIELD("condition"));
+        if (!ts_node_is_null(raw)) {
+            parse_markup_expression(ctx, parser, raw, sb);
+        }
+        *skip = true;
+    } else if (strcmp(kind, "each_statement") == 0 || strcmp(kind, "await_statement") == 0 ||
+               strcmp(kind, "snippet_statement") == 0) {
+        int mark = sb->names.count;
+        svelte_bind_statement(ctx, sb, node, kind);
+        if (sb->names.count != mark) {
+            svelte_push_mark(sb, depth, mark);
+        }
+    } else if (strcmp(kind, "const_tag") == 0 && depth > 0) {
+        /* `{@const name = ...}` binds for the rest of the enclosing block. */
+        const char *t = svelte_raw_child_text(ctx, node);
+        int mark = sb->names.count;
+        if (t) {
+            const char *eq = strchr(t, '=');
+            char *lhs = eq ? cbm_arena_strndup(ctx->arena, t, (size_t)(eq - t)) : NULL;
+            if (lhs) {
+                svelte_bind_pattern(ctx, sb, lhs);
+            }
+        }
+        if (sb->names.count != mark) {
+            svelte_push_mark(sb, depth - 1, mark);
+        }
+        *skip = true;
+    } else if (strcmp(kind, "attribute") == 0 && depth > PAIR_LEN) {
+        /* `let:item` and `let:item={alias}` bind for the element's children
+         * (the attribute sits in the start tag of the element). */
+        TSNode name = cbm_find_child_by_kind(node, "attribute_name");
+        const char *text =
+            ts_node_is_null(name) ? NULL : cbm_node_text(ctx->arena, name, ctx->source);
+        if (text && strncmp(text, "let:", sizeof("let:") - 1) == 0) {
+            int mark = sb->names.count;
+            TSNode raw = cbm_find_child_by_kind(node, "expression");
+            const char *alias = ts_node_is_null(raw) ? NULL : svelte_raw_child_text(ctx, raw);
+            svelte_bind_pattern(ctx, sb, alias ? alias : text + sizeof("let:") - 1);
+            svelte_push_mark(sb, depth - PAIR_LEN, mark);
+            *skip = true;
+        }
+    }
 }
 
 /* Svelte calls from its markup (#3125): the host grammar keeps each expression
@@ -3675,28 +3898,34 @@ static void parse_svelte_markup_expressions(CBMExtractCtx *ctx) {
     if (!parser) {
         return;
     }
+    svelte_binders_t sb = {0};
     if (ts_parser_set_language(parser, language)) {
         TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
-        for (;;) {
-            TSNode node = ts_tree_cursor_current_node(&cursor);
-            const char *kind = ts_node_type(node);
-            /* The <script> and <style> bodies are no markup. */
-            bool skip = strcmp(kind, "script_element") == 0 || strcmp(kind, "style_element") == 0;
-            if (strcmp(kind, "svelte_raw_text") == 0 && svelte_markup_expression(node)) {
-                parse_markup_expression(ctx, parser, node);
-            }
+        uint32_t depth = 0;
+        bool done = false;
+        while (!done) {
+            bool skip = false;
+            svelte_visit(ctx, parser, &sb, ts_tree_cursor_current_node(&cursor), depth, &skip);
             if (!skip && ts_tree_cursor_goto_first_child(&cursor)) {
+                depth++;
                 continue;
             }
-            while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
-                if (!ts_tree_cursor_goto_parent(&cursor)) {
-                    ts_tree_cursor_delete(&cursor);
-                    ts_parser_delete(parser);
-                    return;
+            for (;;) {
+                svelte_pop_scopes(&sb, depth);
+                if (ts_tree_cursor_goto_next_sibling(&cursor)) {
+                    break;
                 }
+                if (!ts_tree_cursor_goto_parent(&cursor)) {
+                    done = true;
+                    break;
+                }
+                depth--;
             }
         }
+        ts_tree_cursor_delete(&cursor);
     }
+    free((void *)sb.names.names);
+    free(sb.marks);
     ts_parser_delete(parser);
 }
 

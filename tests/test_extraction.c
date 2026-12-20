@@ -9001,34 +9001,6 @@ TEST(embedded_structure_inert_blocks_issue1807) {
 /* Svelte's module-level block (<script context="module">, or <script module>
  * since Svelte 5) is a second block in the same file: both contribute, each
  * honouring its own lang=, in host-file coordinates. */
-/* #3125: a call written only in a Svelte component's markup (an event
- * attribute, a `{...}` tag, an {#if} condition, an {#each} collection) is a
- * call of the component, as one in its <script> is. Names a block binds are no
- * calls, and the <style> body is not scanned. */
-TEST(svelte_markup_calls_are_extracted_issue3125) {
-    CBMFileResult *r = extract("<script lang=\"ts\">\n"
-                               "  import { exportRows, cond, items, each, onTap } from './export';\n"
-                               "</script>\n"
-                               "<button onclick={() => exportRows(rows)}>Export</button>\n"
-                               "<p>{tag(rows)}</p>\n"
-                               "{#if cond(x)}<b on:click={onTap}>a</b>{/if}\n"
-                               "{#each items(y) as it}<i class:a={each(it)}>{it}</i>{/each}\n"
-                               "<style>.a { color: red; }</style>\n",
-                               CBM_LANG_SVELTE, "t", "InMarkup.svelte");
-    ASSERT_NOT_NULL(r);
-    ASSERT_FALSE(r->has_error);
-    ASSERT_EQ(count_calls_named(r, "exportRows"), 1);
-    ASSERT_EQ(count_calls_named(r, "tag"), 1);
-    ASSERT_EQ(count_calls_named(r, "cond"), 1);
-    ASSERT_EQ(count_calls_named(r, "items"), 1);
-    ASSERT_EQ(count_calls_named(r, "each"), 1);
-    /* `{it}`, the handler reference and the loop variable call nothing. */
-    ASSERT_EQ(count_calls_named(r, "it"), 0);
-    ASSERT_EQ(count_calls_named(r, "onTap"), 0);
-    cbm_free_result(r);
-    PASS();
-}
-
 TEST(svelte_embedded_structure_both_blocks_issue1807) {
     static const char *sources[] = {
         "<script context=\"module\" lang=\"ts\">\n"
@@ -9070,6 +9042,78 @@ TEST(svelte_embedded_structure_both_blocks_issue1807) {
         }
         cbm_free_result(r);
     }
+    PASS();
+}
+
+/* #3125: a call written only in a Svelte component's markup (an event
+ * attribute, a `{...}` tag, an {#if} condition, an {#each} collection) is a
+ * call of the component, as one in its <script> is. Names a block binds are no
+ * calls, and the <style> body is not scanned. */
+TEST(svelte_markup_calls_are_extracted_issue3125) {
+    CBMFileResult *r = extract("<script lang=\"ts\">\n"
+                               "  import { exportRows, cond, items, each, onTap } from './export';\n"
+                               "</script>\n"
+                               "<button onclick={() => exportRows(rows)}>Export</button>\n"
+                               "<p>{tag(rows)}</p>\n"
+                               "{#if cond(x)}<b on:click={onTap}>a</b>{/if}\n"
+                               "{#each items(y) as it}<i class:a={each(it)}>{it}</i>{/each}\n"
+                               "<style>.a { color: red; }</style>\n",
+                               CBM_LANG_SVELTE, "t", "InMarkup.svelte");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_calls_named(r, "exportRows"), 1);
+    ASSERT_EQ(count_calls_named(r, "tag"), 1);
+    ASSERT_EQ(count_calls_named(r, "cond"), 1);
+    ASSERT_EQ(count_calls_named(r, "items"), 1);
+    ASSERT_EQ(count_calls_named(r, "each"), 1);
+    /* `{it}`, the handler reference and the loop variable call nothing. */
+    ASSERT_EQ(count_calls_named(r, "it"), 0);
+    ASSERT_EQ(count_calls_named(r, "onTap"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3125: names a Svelte block binds are free identifiers to a per-expression
+ * parse, and must not be recorded as a USAGE or CALL that binds to an
+ * unrelated definition of the same name. Names no block binds still are. */
+TEST(svelte_markup_block_bound_names_are_not_usages_issue3125) {
+    CBMFileResult *r = extract("<script lang=\"ts\">\n"
+                               "  import { used, outer, helper } from './x';\n"
+                               "</script>\n"
+                               "{#each rows as it, idx (it.id)}\n"
+                               "  <p class:sel={idx === sel}>{it}{fmt(it)}{outer}</p>\n"
+                               "{/each}\n"
+                               "{#each pairs as { left, right }}<b>{left}{right.go()}</b>{/each}\n"
+                               "{#await load() then value}<i>{value}{show(value)}</i>"
+                               "{:catch err}<u>{err}</u>{/await}\n"
+                               "{#snippet row(cell)}<td>{cell}{paint(cell)}</td>{/snippet}\n"
+                               "{@const total = used}<s>{total}{echo(total)}</s>\n"
+                               "<Comp let:item let:slot={alias}>{item}{alias}{pick(item)}</Comp>\n"
+                               "<em>{it}{helper}</em>\n",
+                               CBM_LANG_SVELTE, "t", "Bound.svelte");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const bound[] = {"it",   "idx",   "left", "right", "value", "err",
+                                        "cell", "total", "item", "alias", "right.go"};
+    for (size_t i = 0; i < sizeof(bound) / sizeof(bound[0]); i++) {
+        /* `it` outside any each stays a free name: asserted below */
+        if (strcmp(bound[i], "it") != 0) {
+            ASSERT_EQ(count_usages_named(r, bound[i]), 0);
+            ASSERT_EQ(count_calls_named(r, bound[i]), 0);
+        }
+    }
+    /* Calls on bound names are dropped, calls of everything else are kept. */
+    ASSERT_EQ(count_calls_named(r, "fmt"), 1);
+    ASSERT_EQ(count_calls_named(r, "show"), 1);
+    ASSERT_EQ(count_calls_named(r, "paint"), 1);
+    ASSERT_EQ(count_calls_named(r, "echo"), 1);
+    ASSERT_EQ(count_calls_named(r, "pick"), 1);
+    /* Free names stay: a name the loop does not bind, and `it` after the loop. */
+    ASSERT_EQ(count_usages_named(r, "outer"), 1);
+    ASSERT_EQ(count_usages_named(r, "helper"), 1);
+    ASSERT_EQ(count_usages_named(r, "sel"), 1);
+    ASSERT_EQ(count_usages_named(r, "it"), 1);
+    cbm_free_result(r);
     PASS();
 }
 
@@ -21456,6 +21500,7 @@ SUITE(extraction) {
     RUN_TEST(embedded_structure_inert_blocks_issue1807);
     RUN_TEST(svelte_embedded_structure_both_blocks_issue1807);
     RUN_TEST(svelte_markup_calls_are_extracted_issue3125);
+    RUN_TEST(svelte_markup_block_bound_names_are_not_usages_issue3125);
     RUN_TEST(html_embedded_structure_issue1807);
     RUN_TEST(html_embedded_scripts_past_wide_page_issue2388);
     RUN_TEST(html_embedded_scripts_past_block_cap_issue2388);
