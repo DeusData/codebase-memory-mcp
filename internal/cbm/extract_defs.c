@@ -9283,7 +9283,7 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA ||
          ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX ||
          ctx->language == CBM_LANG_ARKTS || ctx->language == CBM_LANG_NIX ||
-         ctx->language == CBM_LANG_PYTHON)) {
+         ctx->language == CBM_LANG_PYTHON || ctx->language == CBM_LANG_OCAML)) {
         def.qualified_name = cbm_arena_sprintf(a, "%s.%s", ctx->enclosing_class_qn, qn_name);
     }
     def.label = "Function";
@@ -16375,6 +16375,14 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const char 
         return cbm_nix_binding_scope_qn(ctx, node, saved_enclosing);
     }
     TSNode name_node = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    if (ctx->language == CBM_LANG_OCAML && !strcmp(ts_node_type(node), "structure")) {
+        const char *outer = saved_enclosing;
+        const char *name = cbm_ocaml_structure_name(ctx->arena, node, ctx->source);
+        if (!name)
+            return NULL;
+        return outer ? cbm_arena_sprintf(ctx->arena, "%s.%s", outer, name)
+                     : cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path, name);
+    }
     if (ctx->language == CBM_LANG_ZIG) {
         name_node = cbm_zig_container_name(node);
     }

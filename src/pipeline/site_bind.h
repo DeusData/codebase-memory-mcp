@@ -162,7 +162,7 @@ void cbm_pipeline_site_bind_usage_drawn(cbm_site_file_t *sf, const CBMUsage *usa
 /* The properties of a USAGE edge the layer draws: the usage's name, the
  * answer's confidence and strategy. */
 void cbm_pipeline_site_usage_props(char *buf, size_t cap, const CBMUsage *usage,
-                                   cbm_site_verdict_t verdict);
+                                   cbm_site_verdict_t verdict, const char *strategy);
 
 /* End one file: after its last site, with the buffer its edges went to
  * (the run's graph on the sequential route, the worker's edge buffer on the

@@ -5746,6 +5746,131 @@ TEST(crossfile_provider_exports) {
     PASS();
 }
 
+TEST(crossfile_ocaml_qualified_values) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "kit.ml", "let send x = x\nlet secret x = x\n");
+    tmb_write(dir, "kit.mli", "val send : int -> int\n");
+    tmb_write(dir, "alias.ml", "let send x = x\nlet of_string x = x\nlet stray x = x\n");
+    tmb_write(dir, "unit.ml",
+              "let info x = x\nmodule Hidden = struct\n"
+              "  let info x = Kit.send x\n  let private_only x = x\nend\n"
+              "include Wrap.Make (struct let info x = x end)\n");
+    tmb_write(dir, "reader.ml", "let call x = Unit.info x\nlet missing x = Unit.private_only x\n");
+    tmb_write(dir, "user.ml",
+              "let direct x = Kit.send x\nlet saved = Kit.send\n"
+              "let local x = x\nlet keep x = local x\n"
+              "let hidden x = Kit.secret x\nlet hidden_ref = Kit.secret\n"
+              "let shadow x = let module Kit = Other in Kit.send x\n"
+              "let shadow_ref = let module Kit = Other in Kit.send\n");
+    tmb_write(dir, "consumer.ml",
+              "open Kit\nlet bogus x = Unknown.of_string x\nlet bogus_ref = Unknown.of_string\n"
+              "let missing x = stray x\nlet missing_ref = stray\n");
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                      "nodes t ON t.id=e.target_id WHERE s.file_path='user.ml' AND s.name=?1 "
+                      "AND t.file_path='kit.ml' AND t.name='send' AND e.type=?2";
+    const char *bad = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                      "nodes t ON t.id=e.target_id WHERE e.type IN ('CALLS','USAGE') "
+                      "AND s.file_path=?1 AND t.file_path=?2";
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int called = tmb_int(db, sql, "direct", "CALLS");
+        int saved = tmb_int(db, sql, "saved", "USAGE");
+        int total = tmb_int(db, bad, "user.ml", "kit.ml");
+        int false_hits =
+            tmb_int(db, bad, "consumer.ml", "alias.ml") + tmb_int(db, bad, "user.ml", "alias.ml");
+        int local = tmb_int(db,
+                            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                            "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 "
+                            "AND t.name=?2 AND t.file_path='user.ml'",
+                            "keep", "local");
+        int owner = tmb_int(db,
+                            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                            "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+                            "AND t.file_path=?2 AND t.name='info' AND t.start_line=1",
+                            "reader.ml", "unit.ml");
+        int nested = tmb_int(
+            db,
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+            "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+            "AND t.file_path=?2 AND s.qualified_name LIKE '%.Hidden.info' AND t.name='send'",
+            "unit.ml", "kit.ml");
+        int targets = tmb_int(db, bad, "reader.ml", "unit.ml");
+        if (rc || (parallel && workers <= 1) || called != 1 || saved != 1 || total != 2 ||
+            false_hits || local != 1 || owner != 1 || nested != 1 || targets != 1) {
+            printf("\n owner=%d nested=%d targets=%d", owner, nested, targets);
+            printf("\n OCaml workers=%d direct=%d saved=%d total=%d wrong=%d local=%d\n", workers,
+                   called, saved, total, false_hits, local);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_ocaml_open_values) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "kit.ml", "let send x = x\nlet secret x = x\n");
+    tmb_write(dir, "kit.mli", "val send : int -> int\n");
+    tmb_write(dir, "other.ml", "let send x = x\n");
+    tmb_write(dir, "use.ml",
+              "let early x = send x\nopen Kit\nlet save = send\nlet live x = send x\n"
+              "let param send = send 2\nlet inner x = let send z = z in send x\n"
+              "let nested x = let open Other in send x\nlet hidden x = secret x\n"
+              "let send x = x\nlet after x = send x\n");
+    tmb_write(dir, "two.ml",
+              "open Kit\nlet first x = send x\nopen Other\nlet second x = send x\n"
+              "open Missing\nlet unknown x = send x\n");
+    tmb_write(dir, "alias.ml", "module Kit = Other\nopen Kit\nlet use x = send x\n");
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                      "nodes t ON t.id=e.target_id WHERE s.file_path='use.ml' AND s.name=?1 "
+                      "AND t.file_path='kit.ml' AND t.name='send' AND e.type=?2 "
+                      "AND json_extract(e.properties,'$.strategy')='declared_module'";
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int called = tmb_int(db, sql, "live", "CALLS");
+        int saved = tmb_int(db, sql, "save", "USAGE");
+        int total =
+            tmb_int(db,
+                    "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                    "nodes t ON t.id=e.target_id WHERE e.type IN ('CALLS','USAGE') "
+                    "AND s.file_path IN ('use.ml','two.ml','alias.ml') AND t.file_path IN (?1,?2)",
+                    "kit.ml", "other.ml");
+        int alias = tmb_int(db,
+                            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                            "nodes t ON t.id=e.target_id WHERE e.type='IMPORTS' AND s.file_path=?1 "
+                            "AND t.file_path=?2",
+                            "alias.ml", "kit.ml");
+        const char *which =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+            "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path='two.ml' "
+            "AND s.name=?1 AND t.file_path=?2 AND t.name='send'";
+        int first = tmb_int(db, which, "first", "kit.ml");
+        int second = tmb_int(db, which, "second", "other.ml");
+        if (rc || (parallel && workers <= 1) || called != 1 || saved != 1 || total != 4 || alias ||
+            first != 1 || second != 1) {
+            printf("\n open workers=%d live=%d saved=%d total=%d alias=%d first=%d second=%d\n",
+                   workers, called, saved, total, alias, first, second);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_haskell_modules) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -7435,6 +7560,8 @@ SUITE(registry) {
     RUN_TEST(crossfile_explicit_providers);
     RUN_TEST(crossfile_provider_boundaries);
     RUN_TEST(crossfile_provider_exports);
+    RUN_TEST(crossfile_ocaml_qualified_values);
+    RUN_TEST(crossfile_ocaml_open_values);
     RUN_TEST(crossfile_haskell_modules);
     RUN_TEST(crossfile_named_exports);
     RUN_TEST(crossfile_bare_call);

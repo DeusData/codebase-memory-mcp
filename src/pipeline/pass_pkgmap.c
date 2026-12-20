@@ -4424,6 +4424,11 @@ static const cbm_gbuf_node_t *lua_module(const cbm_gbuf_t *graph, const char *pr
 /* Reject the selected target without promoting a second namesake. */
 bool cbm_pipeline_file_private(CBMLanguage lang, const char *rel, const cbm_gbuf_node_t *target,
                                const char *strategy) {
+    /* Opening a compilation unit must not make unrelated, even globally
+     * unique, names visible. Direct OCaml bindings are checked at the site. */
+    if (lang == CBM_LANG_OCAML && rel && target && target->file_path &&
+        strcmp(rel, target->file_path))
+        return !strategy || strcmp(strategy, "declared_module");
     /* A C header can supply a static definition within the translation
      * unit. Only veto fallback guesses without include or typed evidence. */
     if (lang == CBM_LANG_C && strategy && strcmp(strategy, "unique_name") &&

@@ -301,6 +301,9 @@ bool cbm_is_call_site(CBMLanguage lang, TSNode node, const char **call_types);
  * walks so TS/TSX scope attribution cannot drift. */
 bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind);
 
+/* Name of an OCaml structure, including anonymous functor arguments. */
+const char *cbm_ocaml_structure_name(CBMArena *arena, TSNode node, const char *source);
+
 // Free the calling thread's cbm_kind_in_set bitset cache (call at thread/process
 // teardown so the thread-local cache is not reported as a leak).
 void cbm_kind_in_set_free_cache(void);

@@ -550,8 +550,7 @@ void cbm_pipeline_site_bind_begin(cbm_site_file_t *sf, const cbm_pipeline_ctx_t 
     sf->file = CBM_NOT_FOUND;
     if (result &&
         (lang == CBM_LANG_ELIXIR || lang == CBM_LANG_ERLANG || lang == CBM_LANG_HASKELL ||
-         lang == CBM_LANG_LUA || lang == CBM_LANG_OCAML || lang == CBM_LANG_DLANG ||
-         lang == CBM_LANG_GDSCRIPT) &&
+         lang == CBM_LANG_LUA || lang == CBM_LANG_DLANG || lang == CBM_LANG_GDSCRIPT) &&
         result->imports.count) {
         sf->module_names = cbm_ht_create((uint32_t)result->imports.count);
         for (int i = 0; sf->module_names && i < result->imports.count; i++) {
@@ -2902,39 +2901,67 @@ static bool sb_ocaml_visible(const cbm_site_file_t *sf, const char *path, const 
 /* OCaml names a compilation unit directly. D and GDScript reach the
  * import through a declared receiver. Require the exact provider path
  * as well as the fully qualified name, even for unique method names. */
-static cbm_site_answer_t sb_explicit_provider(cbm_site_file_t *sf, const CBMCall *call) {
+static cbm_site_answer_t sb_explicit_provider(cbm_site_file_t *sf, const char *name,
+                                              const char *caller, uint32_t pos, bool shadow) {
     cbm_site_answer_t blocked = {.verdict = CBM_SITE_BLOCKED};
-    const char *name = call->callee_name;
     const char *dot = name ? strchr(name, '.') : NULL;
-    if (!dot || dot == name || !dot[1] || !sf->module_names || !sf->ctx || !sf->graph)
+    if (!name || !*name || !sf->ctx || !sf->graph)
         return sb_no_answer();
     char key[SB_PATH_BUF];
-    const char *binding;
-    if (sf->lang == CBM_LANG_OCAML) {
-        if ((size_t)(dot - name) >= sizeof(key))
+    const char *binding = NULL;
+    const CBMImport *imp;
+    CBMImport unit = {.vis = CBM_VIS_NAMED};
+    const char *value = dot ? dot + 1 : name;
+    if (!dot) {
+        if (sf->lang != CBM_LANG_OCAML || shadow)
+            return sb_no_answer();
+        /* OCaml opens are recorded in source order. The latest one
+         * can prove a name it exports, never a guess at an earlier one. */
+        int lo = 0, hi = sf->result->imports.count;
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / PAIR_LEN;
+            if (sf->result->imports.items[mid].start_byte < pos)
+                lo = mid + 1;
+            else
+                hi = mid;
+        }
+        if (!lo)
+            return sb_no_answer();
+        imp = &sf->result->imports.items[lo - 1];
+        if (imp->vis != CBM_VIS_NAMED || !imp->module_path ||
+            (imp->scope_end_byte && pos >= imp->scope_end_byte))
+            return sb_no_answer();
+    } else if (dot == name || !dot[1]) {
+        return sb_no_answer();
+    } else if (sf->lang == CBM_LANG_OCAML) {
+        /* Unit.value identifies a compilation unit even without open.
+         * Do not consult visibility through another file's imports. */
+        if (shadow || strchr(dot + 1, '.') || (size_t)(dot - name) >= sizeof(key))
             return blocked;
         memcpy(key, name, (size_t)(dot - name));
         key[dot - name] = '\0';
         binding = key;
+        unit.module_path = key;
+        imp = &unit;
     } else {
-        binding =
-            cbm_registry_receiver_type(call->enclosing_func_qn, name, call->site_start_byte, false);
+        if (!sf->module_names)
+            return sb_no_answer();
+        binding = cbm_registry_receiver_type(caller, name, pos, false);
         if (!binding)
             return sb_no_answer();
+        imp = cbm_ht_get(sf->module_names, binding);
+        if (!imp)
+            return sb_no_answer();
+        if (shadow || !imp->module_path || imp->start_byte >= pos || strchr(dot + 1, '.'))
+            return blocked;
     }
-    const CBMImport *imp = cbm_ht_get(sf->module_names, binding);
-    if (!imp)
-        return sb_no_answer();
-    if (call->callee_is_locally_bound || !imp->module_path ||
-        imp->start_byte >= call->site_start_byte || strchr(dot + 1, '.'))
-        return blocked;
     const cbm_gbuf_node_t *file = cbm_pipeline_resolve_import_node(
         sf->ctx, sf->rel, NULL, sf->lang, imp, cbm_pipeline_get_nsmap(), NULL);
     if (!file || !file->file_path)
-        return blocked;
+        return dot ? blocked : sb_no_answer();
     bool method = sf->lang == CBM_LANG_DLANG;
-    if (sf->lang == CBM_LANG_OCAML && !sb_ocaml_visible(sf, file->file_path, dot + 1))
-        return blocked;
+    if (sf->lang == CBM_LANG_OCAML && !sb_ocaml_visible(sf, file->file_path, value))
+        return dot ? blocked : sb_no_answer();
     CBMArena arena;
     cbm_arena_init_lazy(&arena, CBM_SZ_4K);
     if (method) {
@@ -2944,10 +2971,10 @@ static cbm_site_answer_t sb_explicit_provider(cbm_site_file_t *sf, const CBMCall
             !cbm_label_is_type_like(owner->label) || !owner->properties_json ||
             !strstr(owner->properties_json, "\"is_exported\":true")) {
             cbm_arena_destroy(&arena);
-            return blocked;
+            return dot ? blocked : sb_no_answer();
         }
     }
-    const char *member = method ? cbm_arena_sprintf(&arena, "%s.%s", binding, dot + 1) : dot + 1;
+    const char *member = method ? cbm_arena_sprintf(&arena, "%s.%s", binding, value) : value;
     const char *qn =
         member ? cbm_fqn_compute(&arena, sf->ctx->project_name, file->file_path, member) : NULL;
     const cbm_gbuf_node_t *target = qn ? cbm_gbuf_find_named_by_qn(sf->graph, qn) : NULL;
@@ -2955,7 +2982,7 @@ static cbm_site_answer_t sb_explicit_provider(cbm_site_file_t *sf, const CBMCall
     if (!target || !target->file_path || strcmp(target->file_path, file->file_path) ||
         strcmp(target->label, method ? "Method" : "Function") || !target->properties_json ||
         !strstr(target->properties_json, "\"is_exported\":true"))
-        return blocked;
+        return dot ? blocked : sb_no_answer();
     cbm_site_answer_t answer = sb_proven(sf, target);
     answer.res.strategy = sf->lang == CBM_LANG_OCAML ? "declared_module" : "receiver_scope";
     return answer;
@@ -2980,7 +3007,9 @@ cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall
          !strpbrk(call->callee_name, ".->(")))
         return sb_included_function(sf, call->callee_name, call->site_start_byte);
     if (sf->lang == CBM_LANG_OCAML || sf->lang == CBM_LANG_DLANG || sf->lang == CBM_LANG_GDSCRIPT) {
-        cbm_site_answer_t answer = sb_explicit_provider(sf, call);
+        cbm_site_answer_t answer =
+            sb_explicit_provider(sf, call->callee_name, call->enclosing_func_qn,
+                                 call->site_start_byte, call->callee_is_locally_bound);
         if (answer.verdict != CBM_SITE_NO_ANSWER)
             return answer;
     }
@@ -3077,6 +3106,9 @@ cbm_site_answer_t cbm_pipeline_site_bind_usage(cbm_site_file_t *sf, const CBMUsa
                          cbm_gbuf_find_by_qn(sf->graph, g_marks[mark].target), index, false);
     }
 #endif
+    if (sf->lang == CBM_LANG_OCAML)
+        return sb_explicit_provider(sf, usage->ref_name, usage->enclosing_func_qn,
+                                    usage->site_start_byte, usage->semantic_reference_blocked);
     if (sb_script(sf->lang) ||
         (sf->lang == CBM_LANG_C && sf->result->imports.count &&
          usage->kind == CBM_USAGE_CALL_REFERENCE && !usage->is_member_access &&
@@ -3146,13 +3178,13 @@ void cbm_pipeline_site_bind_usage_drawn(cbm_site_file_t *sf, const CBMUsage *usa
 }
 
 void cbm_pipeline_site_usage_props(char *buf, size_t cap, const CBMUsage *usage,
-                                   cbm_site_verdict_t verdict) {
+                                   cbm_site_verdict_t verdict, const char *strategy) {
     char esc[CBM_SZ_256];
     cbm_json_escape(esc, sizeof(esc), usage && usage->ref_name ? usage->ref_name : "");
     bool proven = verdict == CBM_SITE_PROVEN;
     snprintf(buf, cap, "{\"callee\":\"%s\",\"confidence\":%.2f,\"strategy\":\"%s\"}", esc,
              proven ? SB_PROVEN_CONF : SB_POSSIBLE_CONF,
-             proven ? SB_PROVEN_STRATEGY : SB_POSSIBLE_STRATEGY);
+             proven ? (strategy ? strategy : SB_PROVEN_STRATEGY) : SB_POSSIBLE_STRATEGY);
 }
 
 /* ── The end step ────────────────────────────────────────────────────── */
@@ -3176,7 +3208,7 @@ static bool sb_draw(cbm_site_file_t *sf, cbm_gbuf_t *edges, const sb_pending_t *
     char props[SB_PROPS_BUF];
     if (!p->is_call) {
         cbm_pipeline_site_usage_props(props, sizeof(props), &sf->result->usages.items[p->index],
-                                      CBM_SITE_POSSIBLE);
+                                      CBM_SITE_POSSIBLE, NULL);
         return cbm_gbuf_insert_edge(edges, p->source_id, p->target->id, "USAGE", props) > 0;
     }
     const CBMCall *call = &sf->result->calls.items[p->index];

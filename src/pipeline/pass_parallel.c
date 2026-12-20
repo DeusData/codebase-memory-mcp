@@ -4436,7 +4436,8 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
         if (scoped.verdict == CBM_SITE_PROVEN) {
             /* a proven answer of the shared layer names its strategy
              * (site_bind.h). MUST match pass_usages.c. */
-            cbm_pipeline_site_usage_props(uprops, sizeof(uprops), usage, CBM_SITE_PROVEN);
+            cbm_pipeline_site_usage_props(uprops, sizeof(uprops), usage, CBM_SITE_PROVEN,
+                                          lang == CBM_LANG_OCAML ? scoped.res.strategy : NULL);
         } else {
             char esc_ref[CBM_SZ_256]; /* sliced source text: escape quotes/newlines */
             cbm_json_escape(esc_ref, sizeof(esc_ref), usage->ref_name);

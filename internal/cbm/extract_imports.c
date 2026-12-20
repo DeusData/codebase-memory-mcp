@@ -2935,6 +2935,61 @@ static void generic_import_from_text(CBMExtractCtx *ctx, TSNode node) {
     }
 }
 
+/* A module declared earlier in the file owns its name. An open of
+ * that module cannot introduce an import of a sibling compilation unit. */
+static void parse_ocaml_opens(CBMExtractCtx *ctx) {
+    CBMHashTable *locals = cbm_ht_create(8);
+    if (!locals)
+        return;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode node = ts_tree_cursor_current_node(&cursor);
+            const char *kind = ts_node_type(node);
+            /* Even an unsupported open (e.g. open A.B) ends the
+             * preceding proof. Never fall through to an earlier provider. */
+            if ((!strcmp(kind, "open_module") || !strcmp(kind, "include_module") ||
+                 !strcmp(kind, "ERROR")) &&
+                ctx->result->imports.count) {
+                CBMImport *prev = &ctx->result->imports.items[ctx->result->imports.count - 1];
+                if (!prev->scope_end_byte)
+                    prev->scope_end_byte = ts_node_start_byte(node);
+            }
+            if (!strcmp(kind, "module_definition")) {
+                TSNode binding = cbm_find_child_by_kind(node, "module_binding");
+                if (ts_node_is_null(binding) || ts_node_named_child_count(node) != 1)
+                    break;
+                TSNode id = cbm_find_child_by_kind(binding, "module_name");
+                if (ts_node_is_null(id))
+                    break;
+                char *name = cbm_node_text(ctx->arena, id, ctx->source);
+                if (!name)
+                    break;
+                cbm_ht_set(locals, name, name);
+                continue;
+            }
+            if (strcmp(kind, "open_module"))
+                continue;
+            TSNode mod = ts_node_child_by_field_name(node, TS_FIELD("module"));
+            if (ts_node_has_error(node) || ts_node_is_null(mod) ||
+                ts_node_named_child_count(mod) != 1)
+                continue;
+            const char *name = cbm_node_text(ctx->arena, mod, ctx->source);
+            if (!name || *name < 'A' || *name > 'Z' || cbm_ht_has(locals, name) ||
+                strspn(name, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") !=
+                    strlen(name))
+                continue;
+            CBMImport imp = {.local_name = name,
+                             .module_path = name,
+                             .vis = CBM_VIS_NAMED,
+                             .start_byte = ts_node_start_byte(node)};
+            cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    cbm_ht_free(locals);
+}
+
 static void parse_generic_imports(CBMExtractCtx *ctx, const char *node_type) {
     /* Use TSTreeCursor for O(1)-per-step sibling traversal. */
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
@@ -2948,23 +3003,6 @@ static void parse_generic_imports(CBMExtractCtx *ctx, const char *node_type) {
             continue;
         }
 
-        if (ctx->language == CBM_LANG_OCAML && !ts_node_has_error(node)) {
-            TSNode mod = ts_node_child_by_field_name(node, TS_FIELD("module"));
-            if (!ts_node_is_null(mod) && ts_node_named_child_count(mod) == 1) {
-                const char *name = cbm_node_text(ctx->arena, mod, ctx->source);
-                if (name && *name >= 'A' && *name <= 'Z' &&
-                    strspn(name,
-                           "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") ==
-                        strlen(name)) {
-                    CBMImport imp = {.local_name = name,
-                                     .module_path = name,
-                                     .vis = CBM_VIS_NAMED,
-                                     .start_byte = ts_node_start_byte(node)};
-                    cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
-                    continue;
-                }
-            }
-        }
         if (ctx->language == CBM_LANG_SWIFT) {
             /* Attributes and scoped import kinds precede the actual module path. */
             TSNode identifier = cbm_find_child_by_kind(node, "identifier");
@@ -5926,7 +5964,7 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
         gdscript_preloads(ctx);
         break;
     case CBM_LANG_OCAML:
-        parse_generic_imports(ctx, "open_module");
+        parse_ocaml_opens(ctx);
         break;
     case CBM_LANG_CSS:
     case CBM_LANG_SCSS:

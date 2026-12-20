@@ -331,7 +331,8 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
          * pass_parallel.c. */
         char uprops[CBM_SZ_512];
         if (scoped.verdict == CBM_SITE_PROVEN) {
-            cbm_pipeline_site_usage_props(uprops, sizeof(uprops), usage, CBM_SITE_PROVEN);
+            cbm_pipeline_site_usage_props(uprops, sizeof(uprops), usage, CBM_SITE_PROVEN,
+                                          lang == CBM_LANG_OCAML ? scoped.res.strategy : NULL);
         } else {
             char esc_ref[CBM_SZ_256];
             cbm_json_escape(esc_ref, sizeof(esc_ref), usage->ref_name);

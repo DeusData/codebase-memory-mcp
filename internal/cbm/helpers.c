@@ -900,10 +900,24 @@ bool cbm_kind_in_set(TSNode node, const char **types) {
     return kind_in_set_strcmp(node, (const char *const *)types);
 }
 
+const char *cbm_ocaml_structure_name(CBMArena *arena, TSNode node, const char *source) {
+    TSNode parent = ts_node_parent(node);
+    if (!ts_node_is_null(parent) && !strcmp(ts_node_type(parent), "module_binding")) {
+        TSNode id = cbm_find_child_by_kind(parent, "module_name");
+        if (!ts_node_is_null(id))
+            return cbm_node_text(arena, id, source);
+    }
+    /* An anonymous argument must never replace a compilation unit's
+     * definition of the same name. The offset is unique within this file. */
+    return cbm_arena_sprintf(arena, "#struct%u", ts_node_start_byte(node));
+}
+
 bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind) {
     if (!kind) {
         return false;
     }
+    if (lang == CBM_LANG_OCAML)
+        return !strcmp(kind, "structure");
     if (lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) {
         return strcmp(kind, "namespace_definition") == 0;
     }
@@ -1892,7 +1906,7 @@ const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, co
     // inside a nested-class method sourced to the file node instead of its
     // method node and failed to join the LSP-resolved call by caller QN.
     const CBMLangSpec *spec = cbm_lang_spec(lang);
-    if (spec && spec->class_node_types) {
+    if (spec && (spec->class_node_types || lang == CBM_LANG_OCAML)) {
         // Build the dotted class chain from the outermost enclosing class down
         // to the innermost. Walk parents collecting class names innermost-first,
         // then prepend each as we ascend so the result reads Outer.Inner.
@@ -1900,15 +1914,19 @@ const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, co
         TSNode next = {0};
         for (TSNode cur = ts_node_parent(func_node); !ts_node_is_null(cur); cur = next) {
             next = ts_node_parent(cur);
-            if (!cbm_kind_in_set(cur, spec->class_node_types) &&
+            if ((!spec->class_node_types || !cbm_kind_in_set(cur, spec->class_node_types)) &&
                 !cbm_is_namespace_scope_kind(lang, ts_node_type(cur))) {
                 continue;
             }
-            TSNode class_name = ts_node_child_by_field_name(cur, TS_FIELD("name"));
-            if (ts_node_is_null(class_name)) {
-                continue;
+            const char *cname;
+            if (lang == CBM_LANG_OCAML && !strcmp(ts_node_type(cur), "structure")) {
+                cname = cbm_ocaml_structure_name(a, cur, source);
+            } else {
+                TSNode class_name = ts_node_child_by_field_name(cur, TS_FIELD("name"));
+                if (ts_node_is_null(class_name))
+                    continue;
+                cname = cbm_node_text(a, class_name, source);
             }
-            const char *cname = cbm_node_text(a, class_name, source);
             if (!cname || !cname[0]) {
                 continue;
             }

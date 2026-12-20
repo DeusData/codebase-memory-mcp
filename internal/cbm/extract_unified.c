@@ -1464,6 +1464,14 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
         return cbm_nix_binding_scope_qn(ctx, node, state ? state->enclosing_class_qn : NULL);
     }
     TSNode name_node = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    if (ctx->language == CBM_LANG_OCAML && !strcmp(ts_node_type(node), "structure")) {
+        const char *outer = state ? state->enclosing_class_qn : NULL;
+        const char *name = cbm_ocaml_structure_name(ctx->arena, node, ctx->source);
+        if (!name)
+            return NULL;
+        return outer ? cbm_arena_sprintf(ctx->arena, "%s.%s", outer, name)
+                     : cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path, name);
+    }
     if (ctx->language == CBM_LANG_ZIG) {
         name_node = cbm_zig_container_name(node);
     }
@@ -3540,6 +3548,8 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
                     CBMCall *call = &ctx->result->calls.items[i];
                     const char *name = call->callee_name;
                     const char *dot = name ? strchr(name, '.') : NULL;
+                    if (ctx->language == CBM_LANG_OCAML && name && !dot)
+                        note_lexical_call_site(&state, i, call->site_start_byte, name);
                     if (!dot || dot == name || strpbrk(name, "()[]"))
                         continue;
                     const char *root = cbm_arena_strndup(state.arena, name, (size_t)(dot - name));
