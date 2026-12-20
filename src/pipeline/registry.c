@@ -6753,8 +6753,14 @@ static bool weak_call_incompatible(const cbm_registry_t *r, CBMLanguage lang, co
         (strcmp(res->strategy, "suffix_match") && strcmp(res->strategy, "unique_name")))
         return false;
     const char *dot = strrchr(callee, '.');
-    if (lang == CBM_LANG_RUST && !strcmp(label, "Method"))
+    if (lang == CBM_LANG_RUST && !strcmp(label, "Method")) {
+        /* In path::factory().method the path names the factory. It says
+         * nothing about the type on which method is dispatched. */
+        const char *last = strrchr(callee, ':');
+        if (last && last > callee && last[-1] == ':' && dot && last < dot && gate_first_dot(callee))
+            return true;
         return rust_path_mismatch(r, callee, res->qualified_name);
+    }
     if (lang == CBM_LANG_LUA)
         return lua_receiver_mismatch(r, module, callee, res);
     if (lang == CBM_LANG_JAVA)

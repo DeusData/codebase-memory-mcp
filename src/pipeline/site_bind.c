@@ -3106,9 +3106,27 @@ cbm_site_answer_t cbm_pipeline_site_bind_usage(cbm_site_file_t *sf, const CBMUsa
                          cbm_gbuf_find_by_qn(sf->graph, g_marks[mark].target), index, false);
     }
 #endif
-    if (sf->lang == CBM_LANG_OCAML)
+    if (sf->lang == CBM_LANG_OCAML) {
+        /* A visible file binding hides opened names but still denotes the
+         * file's own declaration. A parameter or nested pattern hides both. */
+        if (usage->semantic_reference_blocked && !usage->semantic_reference_local_shadow &&
+            !strchr(usage->ref_name, '.') && sf->ctx && sf->graph && sf->rel) {
+            CBMArena arena;
+            cbm_arena_init_lazy(&arena, CBM_SZ_4K);
+            const char *qn =
+                cbm_fqn_compute(&arena, sf->ctx->project_name, sf->rel, usage->ref_name);
+            const cbm_gbuf_node_t *target = qn ? cbm_gbuf_find_named_by_qn(sf->graph, qn) : NULL;
+            cbm_arena_destroy(&arena);
+            if (target && target->file_path && !strcmp(target->file_path, sf->rel) &&
+                !strcmp(target->label, "Function")) {
+                cbm_site_answer_t answer = sb_proven(sf, target);
+                answer.res.strategy = "same_module";
+                return answer;
+            }
+        }
         return sb_explicit_provider(sf, usage->ref_name, usage->enclosing_func_qn,
                                     usage->site_start_byte, usage->semantic_reference_blocked);
+    }
     if (sb_script(sf->lang) ||
         (sf->lang == CBM_LANG_C && sf->result->imports.count &&
          usage->kind == CBM_USAGE_CALL_REFERENCE && !usage->is_member_access &&

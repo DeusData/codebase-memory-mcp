@@ -2746,6 +2746,37 @@ static void append_lexical_binding(WalkState *state, uint32_t scope_id, uint32_t
     binding->hides_reads = hides_reads;
     binding->hides_members = hides_members;
     binding->names_no_definition = false;
+    binding->ocaml_local_end = 0;
+}
+
+/* A later open can replace a file binding. Let the provider check
+ * the opened unit at that point. A nested pattern has its own extent. */
+static uint32_t ocaml_unit_end(const CBMExtractCtx *ctx, uint32_t start) {
+    const CBMImportArray *imports = &ctx->result->imports;
+    int lo = 0, hi = imports->count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / PAIR_LEN;
+        if (imports->items[mid].start_byte <= start)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    return lo < imports->count ? imports->items[lo].start_byte : ts_node_end_byte(ctx->root);
+}
+
+static void ocaml_pattern(CBMExtractCtx *ctx, WalkState *state, TSNode node, TSNode scope,
+                          bool unit) {
+    const char *name = cbm_node_text(ctx->arena, node, ctx->source);
+    if (!name) {
+        state->lexical_binding_tracking_failed = true;
+        return;
+    }
+    uint32_t start = ts_node_start_byte(node);
+    uint32_t end = unit ? ocaml_unit_end(ctx, start) : ts_node_end_byte(scope);
+    int before = state->lexical_binding_count;
+    append_lexical_binding(state, state->root_lexical_scope_id, start, end, name, true, true);
+    if (!unit && state->lexical_binding_count > before)
+        state->lexical_bindings[before].ocaml_local_end = end;
 }
 
 /* Bind OCaml patterns by their source extent. In particular a parameter
@@ -2791,20 +2822,14 @@ static void ocaml_bindings(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
             }
             if (ts_node_is_null(scope))
                 break;
-            const char *name = cbm_node_text(ctx->arena, node, ctx->source);
-            if (name)
-                append_lexical_binding(state, state->root_lexical_scope_id,
-                                       ts_node_start_byte(node), ts_node_end_byte(scope), name,
-                                       true, true);
+            ocaml_pattern(ctx, state, node, scope,
+                          !strcmp(ts_node_type(scope), "compilation_unit"));
             return;
         }
     }
     /* An unfamiliar value pattern says nothing about qualified modules.
      * Withhold bare lookups of this spelling from here to the end of the file. */
-    const char *name = cbm_node_text(ctx->arena, node, ctx->source);
-    if (name)
-        append_lexical_binding(state, state->root_lexical_scope_id, ts_node_start_byte(node),
-                               ts_node_end_byte(ctx->root), name, true, false);
+    ocaml_pattern(ctx, state, node, ctx->root, false);
 }
 
 static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode node,
@@ -3041,14 +3066,17 @@ static void ocaml_prepare_intervals(WalkState *state) {
     for (int i = 1; i < state->lexical_binding_count; i++) {
         CBMLexicalBinding *cur = &state->lexical_bindings[i];
         const CBMLexicalBinding *prev = cur - 1;
-        if (cur->scope_id == state->root_lexical_scope_id && cur->active_end &&
-            prev->active_end > cur->active_end &&
-            !compare_binding_key(prev, cur->scope_id, cur->name))
+        if (cur->scope_id != state->root_lexical_scope_id ||
+            compare_binding_key(prev, cur->scope_id, cur->name))
+            continue;
+        if (cur->active_end && prev->active_end > cur->active_end)
             cur->active_end = prev->active_end;
+        if (prev->ocaml_local_end > cur->ocaml_local_end)
+            cur->ocaml_local_end = prev->ocaml_local_end;
     }
 }
 
-static bool ocaml_shadowed(const WalkState *state, const char *name, uint32_t pos) {
+static bool ocaml_shadowed(const WalkState *state, const char *name, uint32_t pos, bool *local) {
     int lo = 0, hi = state->lexical_binding_count;
     while (lo < hi) {
         int mid = lo + (hi - lo) / PAIR_LEN;
@@ -3062,8 +3090,24 @@ static bool ocaml_shadowed(const WalkState *state, const char *name, uint32_t po
     if (!lo)
         return false;
     const CBMLexicalBinding *b = &state->lexical_bindings[lo - 1];
-    return !compare_binding_key(b, state->root_lexical_scope_id, name) &&
-           (!b->active_end || pos < b->active_end);
+    if (compare_binding_key(b, state->root_lexical_scope_id, name))
+        return false;
+    if (local)
+        *local = pos < b->ocaml_local_end;
+    return !b->active_end || pos < b->active_end;
+}
+
+/* A module declaration only cuts off imports. A parameter, a nested
+ * binding or an unknown local open also rules out same-file guesses. */
+static bool ocaml_binding_at(const WalkState *state, const char *name, const char *written,
+                             uint32_t pos, bool *local) {
+    *local = false;
+    if (!name || !written ||
+        (!strchr(written, '.') && ocaml_shadowed(state, OCAML_OPEN_BARRIER, pos, NULL))) {
+        *local = true;
+        return true;
+    }
+    return ocaml_shadowed(state, name, pos, local);
 }
 
 static bool lexical_binding_active_at(const WalkState *state, uint32_t scope_id, const char *name,
@@ -3216,6 +3260,8 @@ static void finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
             if (ctx->language == CBM_LANG_HASKELL || ctx->language == CBM_LANG_LUA ||
                 ctx->language == CBM_LANG_OCAML)
                 ctx->result->calls.items[i].callee_is_locally_bound = true;
+            if (ctx->language == CBM_LANG_OCAML)
+                ctx->result->calls.items[i].requires_lsp_resolution = true;
         }
     }
     for (int i = 0; i < state->lexical_call_site_count; i++) {
@@ -3232,10 +3278,11 @@ static void finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
         }
         const char *name = lexical_binding_key(ctx, state, site->name);
         if (ctx->language == CBM_LANG_OCAML) {
+            bool local;
             call->callee_is_locally_bound =
-                !name || ocaml_shadowed(state, name, site->position) ||
-                (!strchr(call->callee_name, '.') &&
-                 ocaml_shadowed(state, OCAML_OPEN_BARRIER, site->position));
+                ocaml_binding_at(state, name, call->callee_name, site->position, &local);
+            if (local)
+                call->requires_lsp_resolution = true;
             continue;
         }
         const CBMLexicalScope *scope =
@@ -3274,9 +3321,8 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
         }
         if (ctx->language == CBM_LANG_OCAML) {
             usage->semantic_reference_blocked =
-                ocaml_shadowed(state, name, usage->site_start_byte) ||
-                (!strchr(usage->ref_name, '.') &&
-                 ocaml_shadowed(state, OCAML_OPEN_BARRIER, usage->site_start_byte));
+                ocaml_binding_at(state, name, usage->ref_name, usage->site_start_byte,
+                                 &usage->semantic_reference_local_shadow);
             continue;
         }
         const CBMLexicalScope *binding_scope = lexical_binding_scope_for_usage(
@@ -3302,7 +3348,8 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
             usage->semantic_reference_blocked = true;
             const CBMLexicalScope *scope = usage_lexical_scope(state, usage->lexical_scope_id);
             usage->semantic_reference_local_shadow =
-                scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
+                ctx->language == CBM_LANG_OCAML ||
+                (scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE);
         }
     }
 }

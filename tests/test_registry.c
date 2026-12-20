@@ -5759,7 +5759,8 @@ TEST(crossfile_ocaml_qualified_values) {
     tmb_write(dir, "reader.ml", "let call x = Unit.info x\nlet missing x = Unit.private_only x\n");
     tmb_write(dir, "user.ml",
               "let direct x = Kit.send x\nlet saved = Kit.send\n"
-              "let local x = x\nlet keep x = local x\n"
+              "let local x = x\nlet keep x = local x\nlet same = local\n"
+              "let parameter local = local\nlet bind x = let local = x in local\n"
               "let hidden x = Kit.secret x\nlet hidden_ref = Kit.secret\n"
               "let shadow x = let module Kit = Other in Kit.send x\n"
               "let shadow_ref = let module Kit = Other in Kit.send\n");
@@ -5800,8 +5801,22 @@ TEST(crossfile_ocaml_qualified_values) {
             "AND t.file_path=?2 AND s.qualified_name LIKE '%.Hidden.info' AND t.name='send'",
             "unit.ml", "kit.ml");
         int targets = tmb_int(db, bad, "reader.ml", "unit.ml");
+        int local_refs =
+            tmb_int(db,
+                    "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                    "nodes t ON t.id=e.target_id WHERE e.type='USAGE' AND s.file_path=?1 "
+                    "AND t.file_path=?1 AND t.name=?2",
+                    "user.ml", "local");
+        int same =
+            tmb_int(db,
+                    "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                    "nodes t ON t.id=e.target_id WHERE e.type='USAGE' AND s.file_path='user.ml' "
+                    "AND s.name=?1 AND t.name=?2",
+                    "same", "local");
         if (rc || (parallel && workers <= 1) || called != 1 || saved != 1 || total != 2 ||
-            false_hits || local != 1 || owner != 1 || nested != 1 || targets != 1) {
+            false_hits || local != 1 || owner != 1 || nested != 1 || targets != 1 ||
+            local_refs != 1 || same != 1) {
+            printf("\n local refs=%d same=%d", local_refs, same);
             printf("\n owner=%d nested=%d targets=%d", owner, nested, targets);
             printf("\n OCaml workers=%d direct=%d saved=%d total=%d wrong=%d local=%d\n", workers,
                    called, saved, total, false_hits, local);
@@ -5829,6 +5844,10 @@ TEST(crossfile_ocaml_open_values) {
               "open Kit\nlet first x = send x\nopen Other\nlet second x = send x\n"
               "open Missing\nlet unknown x = send x\n");
     tmb_write(dir, "alias.ml", "module Kit = Other\nopen Kit\nlet use x = send x\n");
+    tmb_write(dir, "order.ml",
+              "let send x = x\nlet before = send\nopen Kit\n"
+              "let after = send\nlet run x = send x\nlet param send = send\n"
+              "let invoke send = send 2\n");
     const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
                       "nodes t ON t.id=e.target_id WHERE s.file_path='use.ml' AND s.name=?1 "
                       "AND t.file_path='kit.ml' AND t.name='send' AND e.type=?2 "
@@ -5858,8 +5877,19 @@ TEST(crossfile_ocaml_open_values) {
             "AND s.name=?1 AND t.file_path=?2 AND t.name='send'";
         int first = tmb_int(db, which, "first", "kit.ml");
         int second = tmb_int(db, which, "second", "other.ml");
+        const char *order =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+            "nodes t ON t.id=e.target_id WHERE e.type IN ('CALLS','USAGE') "
+            "AND s.file_path='order.ml' AND s.name=?1 AND t.file_path=?2 AND t.name='send'";
+        int before = tmb_int(db, order, "before", "order.ml");
+        int after = tmb_int(db, order, "after", "kit.ml");
+        int run = tmb_int(db, order, "run", "kit.ml");
+        int bad = tmb_int(db, order, "after", "order.ml") + tmb_int(db, order, "run", "order.ml") +
+                  tmb_int(db, order, "param", "order.ml") + tmb_int(db, order, "param", "kit.ml") +
+                  tmb_int(db, order, "invoke", "order.ml") + tmb_int(db, order, "invoke", "kit.ml");
         if (rc || (parallel && workers <= 1) || called != 1 || saved != 1 || total != 4 || alias ||
-            first != 1 || second != 1) {
+            first != 1 || second != 1 || before != 1 || after != 1 || run != 1 || bad) {
+            printf("\n order before=%d after=%d run=%d bad=%d", before, after, run, bad);
             printf("\n open workers=%d live=%d saved=%d total=%d alias=%d first=%d second=%d\n",
                    workers, called, saved, total, alias, first, second);
             ok = false;
@@ -5867,6 +5897,29 @@ TEST(crossfile_ocaml_open_values) {
         tmb_rm_db(db);
     }
     th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_rust_path_result) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "visit", "proj.src.worker.Task.visit", "Method", false);
+    cbm_registry_add(r, "visit", "proj.src.db.Cursor.visit", "Method", false);
+    cbm_registry_add(r, "unpack", "proj.src.worker.Task.unpack", "Method", false);
+    const char *mod = "proj.src.client";
+    cbm_resolution_t ambiguous = cbm_registry_resolve_call_lang(r, "vendor::make().visit", mod,
+                                                                NULL, NULL, 0, CBM_LANG_RUST);
+    cbm_resolution_t single = cbm_registry_resolve_call_lang(r, "vendor::make().unpack", mod, NULL,
+                                                             NULL, 0, CBM_LANG_RUST);
+    cbm_resolution_t direct =
+        cbm_registry_resolve_call_lang(r, "Task::visit", mod, NULL, NULL, 0, CBM_LANG_RUST);
+    bool ok = unresolved(ambiguous) && unresolved(single) &&
+              resolves_to(direct, "proj.src.worker.Task.visit");
+    if (!ok)
+        printf("\n mixed ambiguous=%s single=%s direct=%s\n",
+               ambiguous.strategy ? ambiguous.strategy : "-",
+               single.strategy ? single.strategy : "-", direct.strategy ? direct.strategy : "-");
+    cbm_registry_free(r);
     ASSERT_TRUE(ok);
     PASS();
 }
@@ -7562,6 +7615,7 @@ SUITE(registry) {
     RUN_TEST(crossfile_provider_exports);
     RUN_TEST(crossfile_ocaml_qualified_values);
     RUN_TEST(crossfile_ocaml_open_values);
+    RUN_TEST(crossfile_rust_path_result);
     RUN_TEST(crossfile_haskell_modules);
     RUN_TEST(crossfile_named_exports);
     RUN_TEST(crossfile_bare_call);
