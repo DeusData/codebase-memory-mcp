@@ -5874,6 +5874,91 @@ TEST(crossfile_borrowed_extent) {
     PASS();
 }
 
+TEST(crossfile_rust_self_field) {
+    char dir[256], db[320], src[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    snprintf(src, sizeof(src), "%s/src", dir);
+    ASSERT_EQ(cbm_mkdir(src), 0);
+    tmb_write(dir, "Cargo.toml", "[package]\nname=\"sample\"\nversion=\"0.1.0\"\n");
+    tmb_write(dir, "src/lib.rs", "mod app;\nmod kit;\nmod decoy;\nmod extra;\nmod model;\n");
+    tmb_write(dir, "src/kit.rs", "pub struct Client;\nimpl Client { pub fn fetch(&self) {} }\n");
+    tmb_write(dir, "src/extra.rs",
+              "use crate::kit::Client;\nimpl Client { pub fn from_extra(&self) {} }\n");
+    tmb_write(dir, "src/model.rs",
+              "use crate::kit::Client;\npub struct Job { pub remote: Client }\n");
+    tmb_write(dir, "src/app.rs",
+              "use vendor::Buffer as Writer;\n"
+              "fn produce() { let mut writer = Writer::new(); writer.missing(); }\n"
+              "use crate::kit::Client as Remote;\n"
+              "struct App<'a> { api: &'a Remote }\n"
+              "impl<'a> App<'a> { fn probe(&self) { self.api.fetch(); self.api.missing(); "
+              "self.api.from_extra(); } }\n"
+              "use crate::model::Job;\n"
+              "fn dispatch(job: &mut Job) { job.remote.fetch(); }\n"
+              "struct Generic<Remote> { api: Remote }\n"
+              "impl<Remote> Generic<Remote> { fn shadow(&self) { self.api.fetch(); } }\n");
+    tmb_write(
+        dir, "src/decoy.rs",
+        "pub struct Other;\nimpl Other { pub fn fetch(&self) {} pub fn missing(&self) {} }\n");
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 AND t.file_path=?2";
+        int bad = tmb_int(db, sql, "produce", "src/decoy.rs") +
+                  tmb_int(db, sql, "probe", "src/decoy.rs") +
+                  tmb_int(db, sql, "shadow", "src/kit.rs") +
+                  tmb_int(db, sql, "shadow", "src/decoy.rs");
+        int good = tmb_int(db, sql, "probe", "src/kit.rs");
+        int extra = tmb_int(db, sql, "probe", "src/extra.rs");
+        const char *typed =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+            "t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 AND t.file_path=?2 "
+            "AND json_extract(e.properties,'$.strategy') LIKE 'lsp_%'";
+        int field = tmb_int(db, typed, "dispatch", "src/kit.rs");
+        if (rc || (parallel && workers <= 1) || bad || good != 1 || extra != 1 || field != 1) {
+            printf("\n rust typed field %d", field);
+            printf("\n rust self field workers %d bad %d good %d extra %d\n", workers, bad, good,
+                   extra);
+            ok = false;
+        }
+        if (parallel) {
+            /* Only the caller changes. The model and split impl are restored
+             * from stored surfaces, including their declaring-file imports. */
+            tmb_write(dir, "src/app.rs",
+                      "use vendor::Buffer as Writer;\n"
+                      "fn produce() { let mut writer = Writer::new(); writer.missing(); }\n"
+                      "use crate::kit::Client as Remote;\n"
+                      "struct App<'a> { api: &'a Remote }\n"
+                      "impl<'a> App<'a> { fn probe(&self) { self.api.from_extra(); "
+                      "self.api.missing(); } }\n"
+                      "use crate::model::Job;\n"
+                      "fn dispatch(job: &mut Job) { job.remote.fetch(); }\n"
+                      "struct Generic<Remote> { api: Remote }\n"
+                      "impl<Remote> Generic<Remote> { fn shadow(&self) { self.api.fetch(); } }\n");
+            int repair = tmb_index(dir, db, "4");
+            int route = cbm_pipeline_incremental_test_last_route();
+            int split = tmb_int(db, sql, "probe", "src/extra.rs");
+            int direct = tmb_int(db, typed, "dispatch", "src/kit.rs");
+            int wrong = tmb_int(db, sql, "probe", "src/decoy.rs");
+            if (repair || route != CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR || split != 1 ||
+                direct != 1 || wrong != 0 || tmb_int(db, sql, "probe", "src/kit.rs") != 0) {
+                printf("\n rust repair %d route %d split %d direct %d wrong %d\n", repair, route,
+                       split, direct, wrong);
+                ok = false;
+            }
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_rust_call_kind) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -6989,6 +7074,7 @@ SUITE(registry) {
     RUN_TEST(crossfile_php_this_traits);
     RUN_TEST(crossfile_call_owners);
     RUN_TEST(crossfile_borrowed_extent);
+    RUN_TEST(crossfile_rust_self_field);
     RUN_TEST(crossfile_rust_call_kind);
     RUN_TEST(crossfile_impl_owner);
     RUN_TEST(crossfile_rust_path);

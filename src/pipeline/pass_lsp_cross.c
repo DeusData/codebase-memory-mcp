@@ -406,6 +406,7 @@ typedef struct {
     const char *rel;
     CBMLanguage lang;
     const CBMFileResult *fr; /* the file's result: its Python namespace facts */
+    const CBMHashTable *rust_imports;
     struct pxc_py_ix *py_ix; /* Python: the file's base-binding index, built on first use */
 } pxc_base_scope_t;
 
@@ -2754,9 +2755,13 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
             files[fi].language == CBM_LANG_JAVASCRIPT) {
             pxc_mark_signatures(defs, file_start, idx);
         }
-        cbm_ht_free(rust_imports);
+        if (rust_impl) {
+            bs.rust_imports = rust_imports;
+            bs.gbuf = ctx->gbuf;
+        }
         /* The file's fields onto their owner types, as the engine row says. */
         pxc_fold_fields(arena, fr, defs, file_start, idx, files[fi].language, &bs, def_modules[fi]);
+        cbm_ht_free(rust_imports);
         cbm_py_base_index_free(py_ix.ix);
         if (files[fi].language == CBM_LANG_PYTHON) {
             /* Package namespace records (re-exports), reserved in the bound
@@ -4294,6 +4299,8 @@ static const pxc_engine_t pxc_engines[] = {
     {.name = "rust",
      .langs = {CBM_LANG_RUST},
      .lang_count = 1,
+     .field_source = PXC_FIELDS_DEFS,
+     .field_owner_label = "Struct",
      .build_registry = cbm_rust_build_cross_registry,
      .registry_lazy = true,
      .run_with_registry = pxc_rust_run_registry,
@@ -4410,6 +4417,46 @@ static bool pxc_engine_folds(const pxc_engine_t *e, CBMLanguage lang) {
     return listed;
 }
 
+/* Resolve the nominal head of a Rust field in its declaring scope only.
+ * A generic parameter with the same spelling shadows an import. */
+const char *cbm_pxc_rust_field_name(const CBMDefinition *field, char *out, size_t cap,
+                                    bool *shadowed) {
+    const char *p = field->return_type;
+    if (!p)
+        return NULL;
+    const char *letters = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_0123456789";
+    while (*p == '&') {
+        p++;
+        p += strspn(p, " \t\n\r");
+        if (*p == '\'') {
+            p++;
+            p += strspn(p, letters);
+            p += strspn(p, " \t\n\r");
+        }
+        if (!strncmp(p, "mut ", 4))
+            p += 4;
+    }
+    size_t n = strspn(p, letters);
+    if (!n || n >= cap || (p[n] && (p[n] != '<' || p[strlen(p) - 1] != '>')))
+        return NULL;
+    *shadowed = field->type_facts && pxc_pipe_list_has(field->type_facts->type_params, p, n);
+    memcpy(out, p, n);
+    out[n] = '\0';
+    return out;
+}
+
+static const char *pxc_rust_field_type(const pxc_base_scope_t *bs, const CBMDefinition *fd) {
+    if (!bs->rust_imports || !bs->gbuf || strchr(fd->name, '|') || strchr(fd->name, ':'))
+        return NULL;
+    char buf[CBM_SZ_1K];
+    bool shadowed = false;
+    const char *name = cbm_pxc_rust_field_name(fd, buf, sizeof(buf), &shadowed);
+    if (!name || shadowed)
+        return NULL;
+    const char *qn = pxc_rust_imported_type(bs->gbuf, bs->rust_imports, name);
+    return qn && !strchr(qn, '|') ? qn : NULL;
+}
+
 /* The fields of one file, whose owner is one of the file's owner definitions,
  * in source order; their count. */
 static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_engine_t *e,
@@ -4424,7 +4471,10 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
                 !cbm_ht_get(owners, fd->parent_class)) {
                 continue;
             }
-            items[n++] = (pxc_field_item_t){fd->parent_class, fd->name, fd->return_type, 0};
+            const char *type =
+                bs && bs->lang == CBM_LANG_RUST ? pxc_rust_field_type(bs, fd) : fd->return_type;
+            if (type)
+                items[n++] = (pxc_field_item_t){fd->parent_class, fd->name, type, 0};
         }
         return n;
     }
@@ -4939,6 +4989,9 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         }
     }
     cbm_free(CBM_MEM_CLASS_EXTRACT, def_starts);
+
+    if (have_rust)
+        cbm_registry_rust_impls(ctx->registry, all_defs, def_count);
 
     /* Shared prepare (mirrors run_parallel_pipeline): inverted module-def
      * index + per-language shared registries, built ONCE for the whole pass.

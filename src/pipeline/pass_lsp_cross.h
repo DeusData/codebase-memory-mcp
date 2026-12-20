@@ -267,6 +267,10 @@ void cbm_pxc_count_perfile_defs(uint64_t defs);
 void cbm_pxc_filter_stats(uint64_t *defs_registered, uint64_t *build_files, uint64_t *filter_files,
                           uint64_t *filter_failed);
 
+const char *cbm_pxc_rust_field_name(const CBMDefinition *field, char *out, size_t cap,
+                                    bool *shadowed);
+void cbm_registry_rust_impls(cbm_registry_t *registry, const CBMLSPDef *defs, int count);
+
 /* Build and borrow the Rust Cargo manifest used for cross-crate (#56) routing.
  * The manifest owns strings in manifest_arena; callers keep that arena alive
  * until every resolver worker has joined.  Each worker must install the shared

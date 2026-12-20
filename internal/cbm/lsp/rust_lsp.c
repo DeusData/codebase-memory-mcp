@@ -6571,6 +6571,48 @@ void cbm_run_rust_lsp(CBMArena *arena, CBMFileResult *result, const char *source
 
 extern const TSLanguage *tree_sitter_rust(void);
 
+/* Field identities were qualified at the declaration, before the file
+ * surfaces were serialized. Do not retain pointers into the temporary
+ * conversion arena, or pick one of two cfg definitions of a field. */
+static void rust_cross_fields(CBMArena *arena, CBMArena *scratch, CBMRegisteredType *rt,
+                              const char *fields) {
+    if (!fields || !*fields)
+        return;
+    size_t count = 1;
+    for (const char *p = fields; *p; p++)
+        count += *p == '|';
+    const char **names = cbm_arena_alloc(arena, (count + 1) * sizeof(*names));
+    const CBMType **types = cbm_arena_alloc(arena, (count + 1) * sizeof(*types));
+    char *buf = cbm_arena_strdup(scratch, fields);
+    if (!names || !types || !buf)
+        return;
+    CBMIdxMemo seen = {0};
+    int i = 0;
+    for (char *p = buf; p;) {
+        char *next = strchr(p, '|');
+        if (next)
+            *next++ = '\0';
+        char *type = strchr(p, ':');
+        if (!type || type == p || !type[1])
+            return;
+        *type++ = '\0';
+        int first = cbm_idxmemo_get(&seen, p);
+        if (first < 0) {
+            if (count > 1)
+                cbm_idxmemo_put_if_absent(&seen, scratch, p, i);
+            names[i] = cbm_arena_strdup(arena, p);
+            types[i++] = cbm_type_named(arena, type);
+        } else {
+            types[first] = cbm_type_unknown();
+        }
+        p = next;
+    }
+    names[i] = NULL;
+    types[i] = NULL;
+    rt->field_names = names;
+    rt->field_types = types;
+}
+
 /* Populate + finalize a Rust cross-file type registry from `defs`. Shared by the
  * per-file resolver (cbm_run_rust_lsp_cross_with_manifest) and the build-once shared
  * registry (cbm_rust_build_cross_registry) so both produce a byte-identical registry.
@@ -6606,6 +6648,10 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
         }
     }
 
+    /* Discard the temporary field names and duplicate index after each
+     * type. The build arena holds the type index until finalization. */
+    CBMArena field_scratch;
+    cbm_arena_init_lazy(&field_scratch, RUST_FIRST_ROWS_BLOCK);
     /* Register all type declarations before resolving raw impl-trait names.
      * This makes provenance independent of source/file ordering. */
     for (int i = 0; i < def_count; i++) {
@@ -6621,11 +6667,16 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
         rt.short_name = cbm_arena_strdup(arena, d->short_name);
         rt.is_interface =
             d->is_interface || strcmp(d->label, "Trait") == 0 || strcmp(d->label, "Interface") == 0;
+        if (d->field_defs) {
+            rust_cross_fields(arena, &field_scratch, &rt, d->field_defs);
+            cbm_arena_reset(&field_scratch);
+        }
         cbm_registry_add_type(reg, rt);
         cbm_idxmemo_put_if_absent(&type_idx, &build_scratch, rt.qualified_name,
                                   reg->type_count - 1);
     }
 
+    cbm_arena_destroy(&field_scratch);
     RustTraitNameIndex trait_names;
     rust_trait_name_index_build(&trait_names, &build_scratch, reg);
 

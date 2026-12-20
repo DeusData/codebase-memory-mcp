@@ -28,6 +28,7 @@ enum { REG_MAX_CANDIDATES = 256 };
 
 #define DEFAULT_CONFIDENCE 0.5
 #include "pipeline/pipeline.h"
+#include "pipeline/pass_lsp_cross.h"
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/lsp_resolve.h"
 #include "cbm.h"               /* cbm_label_is_relation — the resolve-time relation veto */
@@ -159,6 +160,7 @@ typedef struct {
 
 struct cbm_registry {
     php_decls_t *php;
+    CBMHashTable *rust_impls;
     /* Interned label strings (<=~30 distinct labels; owned here, freed in
      * _free). The exact map's VALUES point into this pool instead of one
      * strdup per registered definition (~8.5M strdups on the kernel). */
@@ -556,6 +558,8 @@ void cbm_registry_project_names_end(void) {
 /* Per-file facts only. Never cache a receiver answer by callee alone: the
  * same spelling can have a different type in each enclosing definition. */
 static CBM_TLS CBMHashTable *receivers;
+static CBM_TLS CBMHashTable *rust_fields;
+static CBM_TLS const CBMHashTable *rust_impls;
 static CBM_TLS const php_decls_t *php_decls;
 
 /* Collect declarations during registration, then borrow the sealed maps in
@@ -648,10 +652,28 @@ static cbm_import_binding_t receiver_import(CBMLanguage lang, const char *name) 
 static CBM_TLS CBMArena receiver_keys;
 static const CBMTypeAssign duplicate_receiver;
 
-static void receiver_index(const CBMFileResult *result) {
+/* An imported factory without a project target supplies no return type.
+ * Its spelling only vetoes an unrelated name guess inside the let block. */
+static bool rust_external_factory(const CBMTypeAssign *fact, const CBMHashTable *uses) {
+    if (!uses || !fact->scope_end_byte || !fact->type_name)
+        return false;
+    const char *sep = strchr(fact->type_name, ':');
+    if (!sep || strcmp(sep, "::new"))
+        return false;
+    char name[CBM_SZ_1K];
+    size_t n = (size_t)(sep - fact->type_name);
+    if (!n || n >= sizeof(name))
+        return false;
+    memcpy(name, fact->type_name, n);
+    name[n] = '\0';
+    return cbm_ht_has(uses, name) && !cbm_import_lookup(_import_map_cache, name).target;
+}
+
+static void receiver_index(const CBMFileResult *result, const CBMHashTable *uses) {
     for (int i = 0; result && i < result->type_assigns.count; i++) {
         const CBMTypeAssign *fact = &result->type_assigns.items[i];
-        if (!fact->declared_receiver || !fact->var_name || !fact->enclosing_func_qn)
+        if (!fact->var_name || !fact->enclosing_func_qn ||
+            (!fact->declared_receiver && !rust_external_factory(fact, uses)))
             continue;
         if (!receivers) {
             receivers = cbm_ht_create((uint32_t)result->type_assigns.count);
@@ -1085,6 +1107,105 @@ static bool receiver_visible(CBMLanguage lang, const cbm_gbuf_node_t *target) {
             (target->properties_json && strstr(target->properties_json, "\"is_exported\":true")));
 }
 
+/* Reuse the dedicated Rust pass's verified inherent impl owners, including
+ * those restored from unchanged files. The graph keeps the method under
+ * its source module. Only split implementations need this second key.
+ * Build once before workers start. Values borrow the registry's exact keys. */
+void cbm_registry_rust_impls(cbm_registry_t *r, const CBMLSPDef *defs, int count) {
+    if (!r || !defs)
+        return;
+    for (int i = 0; i < count; i++) {
+        const CBMLSPDef *d = &defs[i];
+        if (d->lang != CBM_LANG_RUST || d->trait_qn || !d->receiver_type || !d->short_name ||
+            !d->qualified_name || !d->label || strcmp(d->label, "Method"))
+            continue;
+        char key[CBM_SZ_1K];
+        int n = snprintf(key, sizeof(key), "%s.%s", d->receiver_type, d->short_name);
+        if (n <= 0 || (size_t)n >= sizeof(key) || !strcmp(key, d->qualified_name))
+            continue;
+        const char *target = cbm_ht_get_key(r->exact, d->qualified_name);
+        if (!target)
+            continue;
+        if (!r->rust_impls)
+            r->rust_impls = cbm_ht_create(32);
+        if (!r->rust_impls)
+            return;
+        const char *saved = cbm_ht_get_key(r->rust_impls, key);
+        char *copy = saved ? NULL : cbm_mem_strdup(CBM_MEM_CLASS_OTHER, key);
+        cbm_crossfile_declare(r->rust_impls, saved ? saved : copy, target);
+        if (copy && !cbm_ht_has(r->rust_impls, key))
+            cbm_free(CBM_MEM_CLASS_OTHER, copy);
+    }
+}
+
+/* The scope is this file's extracted fields and import declarations.
+ * Keep an unresolved import as a veto, including outside dependencies.
+ * Never borrow the imports of an impl in another file. */
+static void rust_field_index(const CBMFileResult *result) {
+    CBMHashTable *uses = cbm_ht_create((uint32_t)result->imports.count);
+    if (!uses)
+        return;
+    for (int i = 0; i < result->imports.count; i++) {
+        const CBMImport *imp = &result->imports.items[i];
+        cbm_import_bind(uses, imp->local_name, imp->module_path);
+    }
+    for (int i = 0; i < result->defs.count; i++) {
+        const CBMDefinition *field = &result->defs.items[i];
+        if (!field->label || strcmp(field->label, "Field") || !field->qualified_name)
+            continue;
+        char buf[CBM_SZ_1K];
+        bool shadowed = false;
+        const char *name = cbm_pxc_rust_field_name(field, buf, sizeof(buf), &shadowed);
+        cbm_import_binding_t use = cbm_import_lookup(uses, name);
+        if (!name || use.state == CBM_IMPORT_UNBOUND)
+            continue;
+        if (!rust_fields)
+            rust_fields = cbm_ht_create(16);
+        if (!rust_fields)
+            break;
+        const char *qn =
+            use.target && !shadowed ? cbm_import_lookup(_import_map_cache, name).target : NULL;
+        cbm_crossfile_declare(rust_fields, field->qualified_name, qn ? qn : "");
+    }
+    receiver_index(result, uses);
+    cbm_ht_free(uses);
+}
+
+static bool rust_self_field(const cbm_gbuf_t *graph, const char *scope, const char *path,
+                            const cbm_gbuf_node_t **out) {
+    const char *dot = strchr(path, '.');
+    const char *end = strrchr(scope, '.');
+    if (!dot || dot == path || !dot[1] || !end || strpbrk(dot + 1, ".:()<>"))
+        return false;
+    char qn[CBM_SZ_1K];
+    int n =
+        snprintf(qn, sizeof(qn), "%.*s.%.*s", (int)(end - scope), scope, (int)(dot - path), path);
+    if (n <= 0 || (size_t)n >= sizeof(qn))
+        return false;
+    cbm_import_binding_t imp = cbm_import_lookup(rust_fields, qn);
+    if (imp.state == CBM_IMPORT_UNBOUND)
+        return false;
+    if (!imp.target || !*imp.target)
+        return true;
+    const cbm_gbuf_node_t *owner = cbm_gbuf_find_named_by_qn(graph, imp.target);
+    if (!owner || (strcmp(owner->label, "Struct") && strcmp(owner->label, "Enum")))
+        return false;
+    const cbm_gbuf_node_t *target = receiver_member(graph, owner->qualified_name, dot + 1);
+    if (rust_impls) {
+        n = snprintf(qn, sizeof(qn), "%s.%s", owner->qualified_name, dot + 1);
+        if (n <= 0 || (size_t)n >= sizeof(qn))
+            return true;
+        cbm_import_binding_t split = cbm_import_lookup(rust_impls, qn);
+        if (split.state == CBM_IMPORT_CONFLICT || (target && split.target))
+            return true;
+        if (split.target)
+            target = cbm_gbuf_find_named_by_qn(graph, split.target);
+    }
+    if (receiver_visible(CBM_LANG_RUST, target) && !strcmp(target->label, "Method"))
+        *out = target;
+    return true;
+}
+
 /* Returns true when the qualifier is accounted for, even on a miss. A
  * missing, inaccessible or ambiguous target cannot license a name guess. */
 bool cbm_registry_receiver_target(const cbm_gbuf_t *graph, CBMLanguage lang, const char *scope,
@@ -1093,6 +1214,8 @@ bool cbm_registry_receiver_target(const cbm_gbuf_t *graph, CBMLanguage lang, con
     *out = NULL;
     if (!name || !scope || !graph)
         return false;
+    if (lang == CBM_LANG_RUST && call && rust_fields && !strncmp(name, "self.", 5))
+        return rust_self_field(graph, scope, name + 5, out);
     if (lang == CBM_LANG_PHP && call && !strncmp(name, "$this.", 6)) {
         *out = php_this_method(graph, scope, name + 6);
         return true;
@@ -1107,6 +1230,19 @@ bool cbm_registry_receiver_target(const cbm_gbuf_t *graph, CBMLanguage lang, con
     if (n < 0 || (size_t)n >= sizeof(key))
         return true;
     const CBMTypeAssign *fact = receivers ? cbm_ht_get(receivers, key) : NULL;
+    if (fact && fact != &duplicate_receiver && !fact->declared_receiver) {
+        if (!call || pos < fact->decl_end_byte || pos >= fact->scope_end_byte ||
+            strpbrk(dot + 1, ".:()<>"))
+            return false;
+        /* An unresolved workspace re-export can still have a real
+         * provider. The project import list is ready only at call time. */
+        size_t len = strcspn(fact->type_name, ":");
+        for (int i = 0; i < _project_name_count; i++)
+            if (strlen(_project_names[i]) == len &&
+                !strncmp(fact->type_name, _project_names[i], len))
+                return false;
+        return true;
+    }
     if (fact && (fact == &duplicate_receiver || !fact->type_name || pos < fact->decl_end_byte ||
                  pos >= fact->scope_end_byte))
         return true;
@@ -1204,7 +1340,12 @@ void cbm_registry_file_imports_begin(const cbm_registry_t *registry, const void 
                                      const CBMFileResult *result, const char **keys,
                                      const char **vals, int count) {
     cbm_registry_import_map_cache_begin(keys, vals, count);
-    receiver_index(result);
+    if (lang == CBM_LANG_RUST && result && result->imports.count) {
+        rust_impls = registry ? registry->rust_impls : NULL;
+        rust_field_index(result);
+    } else {
+        receiver_index(result, NULL);
+    }
     php_decls = lang == CBM_LANG_PHP && registry ? registry->php : NULL;
     /* Preserve an explicit but unresolved namespace. Without this entry a
      * missing file or build-provided package leaks to short-name lookup. */
@@ -1315,6 +1456,9 @@ void cbm_registry_import_map_cache_end(void) {
         cbm_arena_destroy(&receiver_keys);
     }
     php_decls = NULL;
+    cbm_ht_free(rust_fields);
+    rust_fields = NULL;
+    rust_impls = NULL;
     cbm_ht_free(named_imports);
     named_imports = NULL;
     cbm_ht_free(python_bindings);
@@ -2582,6 +2726,12 @@ static void free_label(const char *key, void *value, void *ud) {
     free((void *)key);
 }
 
+static void free_rust_impl_key(const char *key, void *value, void *ud) {
+    (void)value; /* borrowed exact key or conflict sentinel */
+    (void)ud;
+    cbm_free(CBM_MEM_CLASS_OTHER, (void *)key);
+}
+
 static void free_qn_array(const char *key, void *value, void *ud) {
     (void)ud;
     qn_array_t *arr = value;
@@ -2651,6 +2801,10 @@ void cbm_registry_free(cbm_registry_t *r) {
     if (r->vb_folded) {
         cbm_ht_foreach(r->vb_folded, free_vb_folded, NULL);
         cbm_ht_free(r->vb_folded);
+    }
+    if (r->rust_impls) {
+        cbm_ht_foreach(r->rust_impls, free_rust_impl_key, NULL);
+        cbm_ht_free(r->rust_impls);
     }
     cbm_ht_foreach(r->exact, free_label, NULL);
     if (r->php) {

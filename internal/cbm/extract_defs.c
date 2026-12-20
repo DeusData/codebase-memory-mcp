@@ -15488,6 +15488,12 @@ static void extract_class_fields(CBMExtractCtx *ctx, TSNode class_node, const ch
     }
 
     CBMArena *a = ctx->arena;
+    const char *rust_params =
+        ctx->language == CBM_LANG_RUST
+            ? type_param_list_names(
+                  a, ts_node_child_by_field_name(class_node, TS_FIELD("type_parameters")),
+                  ctx->source)
+            : NULL;
     member_iter_t it;
     member_iter_init(&it, body, ctx->language, true);
     TSNode child;
@@ -15820,6 +15826,8 @@ static void extract_class_fields(CBMExtractCtx *ctx, TSNode class_node, const ch
         def.file_path = ctx->rel_path;
         def.parent_class = class_qn;
         def.return_type = type_text;
+        if (rust_params)
+            def_set_type_params(a, &def, rust_params);
         def.start_line = ts_node_start_point(child).row + TS_LINE_OFFSET;
         def.end_line = ts_node_end_point(child).row + TS_LINE_OFFSET;
         def.is_exported = def_is_exported(ctx, child, name);

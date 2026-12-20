@@ -106,6 +106,15 @@ static void try_emit_type_assign(CBMExtractCtx *ctx, TSNode var_node, TSNode rhs
         ta.var_name = var_name;
         ta.type_name = type_name;
         ta.enclosing_func_qn = func_qn;
+        if (ctx->language == CBM_LANG_RUST) {
+            TSNode decl = ts_node_parent(var_node);
+            TSNode block = ts_node_is_null(decl) ? (TSNode){0} : ts_node_parent(decl);
+            if (!ts_node_is_null(block) && !strcmp(ts_node_type(decl), "let_declaration") &&
+                !strcmp(ts_node_type(block), "block")) {
+                ta.decl_end_byte = ts_node_end_byte(decl);
+                ta.scope_end_byte = ts_node_end_byte(block);
+            }
+        }
         cbm_typeassign_push(&ctx->result->type_assigns, ctx->arena, ta);
     }
 }
