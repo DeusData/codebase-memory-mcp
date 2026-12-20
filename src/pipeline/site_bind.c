@@ -3001,6 +3001,17 @@ cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall
                          (int)(call - sf->result->calls.items), true);
     }
 #endif
+    if (sf->lang == CBM_LANG_RUST && call->callee_name && strstr(call->callee_name, "::")) {
+        if (cbm_pipeline_rust_missing_module(sf->ctx, sf->rel, call->callee_name))
+            return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
+        const cbm_gbuf_node_t *target =
+            cbm_pipeline_rust_factory(sf->ctx, sf->rel, call->callee_name);
+        if (target) {
+            cbm_site_answer_t answer = sb_proven(sf, target);
+            answer.res.strategy = "factory_return";
+            return answer;
+        }
+    }
     if (sb_script(sf->lang) ||
         (sf->lang == CBM_LANG_C && sf->result->imports.count && call->callee_name &&
          !call->callee_is_locally_bound && call->source_origin == CBM_SOURCE_ORIGIN_RAW &&

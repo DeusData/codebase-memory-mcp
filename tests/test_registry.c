@@ -5924,6 +5924,100 @@ TEST(crossfile_rust_path_result) {
     PASS();
 }
 
+static bool rust_factory_fixture(bool nested) {
+    char dir[256], db[320], src[320], root[320];
+    if (!tmb_repo(dir, sizeof(dir), TMB_FILLER))
+        return false;
+    snprintf(root, sizeof(root), "%s%s", dir, nested ? "/kit" : "");
+    bool ok = !nested || cbm_mkdir(root) == 0;
+    snprintf(src, sizeof(src), "%s/%s", dir, nested ? "kit/src" : "src");
+    ok = ok && cbm_mkdir(src) == 0;
+    if (nested) {
+        snprintf(src, sizeof(src), "%s/kit/src/api", dir);
+        ok = ok && cbm_mkdir(src) == 0;
+    }
+    if (!ok) {
+        th_rmtree(dir);
+        return false;
+    }
+    tmb_write(root, "Cargo.toml", "[package]\nname=\"sample\"\nversion=\"0.1.0\"\n");
+    tmb_write(root, "src/lib.rs", "pub mod api;\nmod client;\nmod other;\npub mod exports;\n");
+    snprintf(src, sizeof(src), "%s/%s", dir, nested ? "kit/src/exports" : "src/exports");
+    if (cbm_mkdir(src) != 0) {
+        th_rmtree(dir);
+        return false;
+    }
+    tmb_write(root, "src/exports/mod.rs", "mod inner;\npub use self::inner::Alias;\n");
+    tmb_write(root, "src/exports/inner.rs",
+              "pub struct Alias;\nimpl Alias { pub fn from_inner() {} }\n");
+    tmb_write(root, nested ? "src/api/mod.rs" : "src/api.rs",
+              "pub struct Client;\npub struct Builder;\n"
+              "impl Client { pub fn builder() -> Builder { Builder } }\n"
+              "impl Builder { pub fn fresh() -> Self { Builder }\n"
+              "pub fn finish(self) {} pub fn static_only() {} }\n");
+    tmb_write(
+        root, "src/other.rs",
+        "pub struct Builder;\nimpl Builder { pub fn finish(self) {} pub fn absent(self) {} }\n");
+    tmb_write(root, "src/client.rs",
+              "pub fn direct() { crate::api::Client::builder()\n    .finish(); }\n"
+              "pub fn same() { crate::api::Builder::fresh().finish(); }\n"
+              "pub fn wrong() { crate::api::Client::builder().absent(); }\n"
+              "pub fn static_call() { crate::api::Client::builder().static_only(); }\n"
+              "pub fn qualified() { crate::api::Builder::static_only(); }\n"
+              "pub fn exported() { crate::exports::Alias::from_inner(); }\n"
+              "pub fn unknown() { crate::absent::Client::builder().finish(); }\n");
+    const char *module = nested ? "kit/src/api/mod.rs" : "src/api.rs";
+    const char *client = nested ? "kit/src/client.rs" : "src/client.rs";
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                          "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 "
+                          "AND t.file_path=?2 AND t.name='finish'";
+        int direct = tmb_int(db, sql, "direct", module);
+        int same = tmb_int(db, sql, "same", module);
+        int all = tmb_int(db,
+                          "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                          "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+                          "AND (t.name IN ('finish','absent','static_only') OR s.name=?2)",
+                          client, "unknown");
+        int qualified =
+            tmb_int(db,
+                    "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                    "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 "
+                    "AND t.file_path=?2 AND t.name='static_only'",
+                    "qualified", module);
+        int exported =
+            tmb_int(db,
+                    "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                    "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 "
+                    "AND t.file_path=?2 AND t.name='from_inner'",
+                    "exported", nested ? "kit/src/exports/inner.rs" : "src/exports/inner.rs");
+        if (rc || (parallel && workers <= 1) || direct != 1 || same != 1 || qualified != 1 ||
+            all != 3 || exported != 1) {
+            printf("\n reexported=%d", exported);
+            printf("\n factory nested=%d workers=%d direct=%d same=%d all=%d\n", nested, workers,
+                   direct, same, all);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    return ok;
+}
+
+TEST(crossfile_rust_factory) {
+    ASSERT_TRUE(rust_factory_fixture(false));
+    PASS();
+}
+
+TEST(crossfile_rust_workspace_factory) {
+    ASSERT_TRUE(rust_factory_fixture(true));
+    PASS();
+}
+
 TEST(crossfile_haskell_modules) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -7616,6 +7710,8 @@ SUITE(registry) {
     RUN_TEST(crossfile_ocaml_qualified_values);
     RUN_TEST(crossfile_ocaml_open_values);
     RUN_TEST(crossfile_rust_path_result);
+    RUN_TEST(crossfile_rust_factory);
+    RUN_TEST(crossfile_rust_workspace_factory);
     RUN_TEST(crossfile_haskell_modules);
     RUN_TEST(crossfile_named_exports);
     RUN_TEST(crossfile_bare_call);

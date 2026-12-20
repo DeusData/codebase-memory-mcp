@@ -3590,6 +3590,13 @@ static void rust_path_record(CBMHashTable *map, const char *root, const char *mo
         strpbrk(path, "/\\:\t") || strstr(path, ".."))
         dest[0] = '\0';
     namespace_record_target(map, key, !conditional && !strcmp(path, "-") ? "-" : dest);
+    /* Keep the import path contract unchanged. Receiver proofs also need
+     * an unconditional, public declaration of the module. */
+    if (!strcmp(flags, "p") && !strcmp(path, "-")) {
+        n = snprintf(key, sizeof(key), "rp/%s/%s%s%s", root, module, *module ? "/" : "", name);
+        if (n > 0 && (size_t)n < sizeof(key))
+            namespace_record_target(map, key, "pub");
+    }
 }
 
 static void rust_path_file(const cbm_pipeline_ctx_t *ctx, CBMHashTable *map, const char *file,
@@ -3604,6 +3611,12 @@ static void rust_path_file(const cbm_pipeline_ctx_t *ctx, CBMHashTable *map, con
         !rust_module_root(file, dir, root, sizeof(root), &is_root) ||
         !rust_file_module(file, root, module, sizeof(module)))
         return;
+    if (!*module && !strstr(scope, "\nN\t") && !strstr(scope, "\nU\t0\t")) {
+        char key[PKGMAP_PATH_BUF];
+        int n = snprintf(key, sizeof(key), "rr/%s", root);
+        if (n > 0 && (size_t)n < sizeof(key))
+            namespace_record_target(map, key, file);
+    }
     const char *p = scope;
     while ((p = strstr(p, "\nD\t0\t")) != NULL) {
         p++;
@@ -3695,6 +3708,169 @@ static rust_use_kind_t rust_use_scope(const cbm_pipeline_ctx_t *ctx, const char 
         return RUST_USE_NO_TARGET; /* std, core, a dependency */
     }
     return rust_use_finish(u, from) ? RUST_USE_SCOPED : RUST_USE_NO_TARGET;
+}
+
+/* Only reject an absent first module when the crate has a recorded
+ * module tree. Keep inline modules, re-exports, and alternate paths
+ * available to the ordinary resolver. */
+bool cbm_pipeline_rust_missing_module(const cbm_pipeline_ctx_t *ctx, const char *rel,
+                                      const char *callee) {
+    if (!ctx || !rel || !callee || strncmp(callee, "crate::", strlen("crate::")) ||
+        strpbrk(callee, ".()<>"))
+        return false;
+    rust_use_t use;
+    if (rust_use_scope(ctx, rel, callee, &use) != RUST_USE_SCOPED || use.p.n != 4)
+        return false;
+    const CBMHashTable *map = cbm_pipeline_get_nsmap();
+    if (!map)
+        return false;
+    char key[PKGMAP_PATH_BUF];
+    int n = snprintf(key, sizeof(key), "rs/%s/%s", use.root, use.p.seg[1]);
+    if (n <= 0 || (size_t)n >= sizeof(key) || cbm_ht_has(map, key))
+        return false;
+    if (rust_child_module(ctx, use.root, "", use.p.seg[1]))
+        return false;
+    n = snprintf(key, sizeof(key), "rr/%s", use.root);
+    if (n <= 0 || (size_t)n >= sizeof(key))
+        return false;
+    const char *record = cbm_ht_get(map, key);
+    return record && *record;
+}
+
+/* Resolve only Type::factory().method through a declared, unambiguous
+ * module. A suffix of another module is never evidence for this lookup. */
+static const cbm_gbuf_node_t *rust_factory_file(const cbm_pipeline_ctx_t *ctx, const char *rel,
+                                                const char *path) {
+    rust_use_t use;
+    if (rust_use_scope(ctx, rel, path, &use) != RUST_USE_SCOPED || !use.has_leaf || use.p.n != 3 ||
+        !use.ncands || !use.cands[0].mod_len)
+        return NULL;
+    const CBMHashTable *map = cbm_pipeline_get_nsmap();
+    char key[PKGMAP_PATH_BUF];
+    int n = snprintf(key, sizeof(key), "rs/%s/%.*s", use.root, (int)use.cands[0].mod_len, use.path);
+    if (!map || n <= 0 || (size_t)n >= sizeof(key))
+        return NULL;
+    const char *decl = cbm_ht_get(map, key);
+    if (!decl || strcmp(decl, "-"))
+        return NULL;
+    n = snprintf(key, sizeof(key), "rp/%s/%.*s", use.root, (int)use.cands[0].mod_len, use.path);
+    if (n <= 0 || (size_t)n >= sizeof(key))
+        return NULL;
+    const char *visible = cbm_ht_get(map, key);
+    if (!visible || strcmp(visible, "pub"))
+        return NULL;
+    const cbm_gbuf_node_t *file = NULL;
+    const char *tails[] = {".rs", "/mod.rs"};
+    for (size_t i = 0; i < PAIR_LEN; i++) {
+        char candidate[PKGMAP_PATH_BUF];
+        n = snprintf(candidate, sizeof(candidate), "%s/%.*s%s", use.root, (int)use.cands[0].mod_len,
+                     use.path, tails[i]);
+        if (n <= 0 || (size_t)n >= sizeof(candidate))
+            return NULL;
+        const cbm_gbuf_node_t *found =
+            cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, candidate);
+        if (!found)
+            continue;
+        if (file || !found->file_path || strcmp(found->file_path, candidate))
+            return NULL;
+        file = found;
+    }
+    return file;
+}
+
+static const cbm_gbuf_node_t *rust_factory_item(const cbm_pipeline_ctx_t *ctx, const char *file,
+                                                const char *type, const char *method) {
+    char name[PKGMAP_PATH_BUF];
+    int n = snprintf(name, sizeof(name), "%s%s%s", type, method ? "." : "", method ? method : "");
+    if (n <= 0 || (size_t)n >= sizeof(name))
+        return NULL;
+    CBMArena arena;
+    cbm_arena_init_lazy(&arena, CBM_SZ_4K);
+    const char *qn = cbm_fqn_compute(&arena, ctx->project_name, file, name);
+    const cbm_gbuf_node_t *item = qn ? cbm_gbuf_find_named_by_qn(ctx->gbuf, qn) : NULL;
+    cbm_arena_destroy(&arena);
+    if (!item || !item->file_path || strcmp(item->file_path, file) || !item->properties_json ||
+        strcmp(item->label, method ? "Method" : "Struct") ||
+        !strstr(item->properties_json, "\"is_exported\":true") ||
+        cbm_node_props_generated(item->properties_json))
+        return NULL;
+    return item;
+}
+
+static bool rust_factory_ident(const char *s) {
+    if (!s || !*s || isdigit((unsigned char)*s))
+        return false;
+    for (; *s; s++)
+        if (!rust_ident_byte((unsigned char)*s))
+            return false;
+    return true;
+}
+
+static bool rust_instance_method(const cbm_gbuf_node_t *node) {
+    yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+    if (!doc)
+        return false;
+    const char *sig = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "signature"));
+    bool instance = false;
+    if (sig && *sig == '(') {
+        const char *param = rust_skip_ws(sig + 1);
+        if (*param == '&')
+            param = rust_skip_ws(param + 1);
+        if (!strncmp(param, "mut ", 4))
+            param = rust_skip_ws(param + 4);
+        if (!strncmp(param, "self", RUST_SELF_LEN)) {
+            const char *end = rust_skip_ws(param + RUST_SELF_LEN);
+            instance = *end == ',' || *end == ')';
+        }
+    }
+    yyjson_doc_free(doc);
+    return instance;
+}
+
+const cbm_gbuf_node_t *cbm_pipeline_rust_factory(const cbm_pipeline_ctx_t *ctx, const char *rel,
+                                                 const char *callee) {
+    if (!ctx || !ctx->gbuf || !rel || !callee)
+        return NULL;
+    const char *call = strstr(callee, "()");
+    if (!call || call == callee || (size_t)(call - callee) >= PKGMAP_PATH_BUF)
+        return NULL;
+    const char *dot = rust_skip_ws(call + PAIR_LEN);
+    if (*dot != '.')
+        return NULL;
+    const char *method = rust_skip_ws(dot + 1);
+    if (!rust_factory_ident(method))
+        return NULL;
+    char path[PKGMAP_PATH_BUF];
+    memcpy(path, callee, (size_t)(call - callee));
+    path[call - callee] = '\0';
+    char *sep = strrchr(path, ':');
+    if (!sep || sep == path || sep[-1] != ':' || !rust_factory_ident(sep + 1))
+        return NULL;
+    sep[-1] = '\0';
+    const char *last = strrchr(path, ':');
+    if (!last || !rust_factory_ident(last + 1))
+        return NULL;
+    const char *type = last + 1;
+    const cbm_gbuf_node_t *file = rust_factory_file(ctx, rel, path);
+    if (!file || !rust_factory_item(ctx, file->file_path, type, NULL))
+        return NULL;
+    const cbm_gbuf_node_t *factory = rust_factory_item(ctx, file->file_path, type, sep + 1);
+    if (!factory)
+        return NULL;
+    yyjson_doc *doc = yyjson_read(factory->properties_json, strlen(factory->properties_json), 0);
+    if (!doc)
+        return NULL;
+    yyjson_val *props = yyjson_doc_get_root(doc);
+    const char *sig = yyjson_get_str(yyjson_obj_get(props, "signature"));
+    const char *ret = yyjson_get_str(yyjson_obj_get(props, "return_type"));
+    const cbm_gbuf_node_t *target = NULL;
+    if (sig && !strcmp(sig, "()") && rust_factory_ident(ret)) {
+        const char *owner = !strcmp(ret, "Self") ? type : ret;
+        if (rust_factory_item(ctx, file->file_path, owner, NULL))
+            target = rust_factory_item(ctx, file->file_path, owner, method);
+    }
+    yyjson_doc_free(doc);
+    return target && rust_instance_method(target) ? target : NULL;
 }
 
 int cbm_pipeline_rust_project_import_names(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
