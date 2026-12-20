@@ -57,6 +57,7 @@ enum {
 
 #define SLEN(s) (sizeof(s) - 1)
 #include "mcp/mcp.h"
+#include "verify/api.h"
 #include "mcp/mcp_internal.h"
 #include "mcp/architecture_jobs.h"
 #include "mcp/test_impact.h"
@@ -803,6 +804,32 @@ static const tool_def_t TOOLS[] = {
      "\"required\":["
      "\"project\"]}"},
 
+    {"verify",
+     "Native proofs. Source or project/file + language, symbol, ensures, optional requires. "
+     "Graph rules use indexed edges and qualified names. Protocol and composition take JSON "
+     "strings.",
+     "{\"type\":\"object\",\"properties\":{"
+     "\"action\":{\"type\":\"string\",\"enum\":[\"capabilities\",\"check\",\"replay\",\"explain\","
+     "\"compare\"]},"
+     "\"project\":{\"type\":\"string\"},"
+     "\"file\":{\"type\":\"string\"},"
+     "\"qualified_name\":{\"type\":\"string\"},"
+     "\"language\":{\"type\":\"string\",\"enum\":[\"c\",\"python\",\"rust\",\"typescript\"]},"
+     "\"symbol\":{\"type\":\"string\"},"
+     "\"source\":{\"type\":\"string\"},"
+     "\"requires\":{\"type\":\"string\"},"
+     "\"ensures\":{\"type\":\"string\"},"
+     "\"certificate\":{\"type\":\"string\"},"
+     "\"base_source\":{\"type\":\"string\"},"
+     "\"protocol\":{\"type\":\"string\"},"
+     "\"composition\":{\"type\":\"string\"},"
+     "\"rule\":{\"type\":\"string\",\"enum\":[\"no_path\",\"via\",\"direct\",\"acyclic\"]},"
+     "\"edge_type\":{\"type\":\"string\"},"
+     "\"from\":{\"type\":\"string\"},"
+     "\"to\":{\"type\":\"string\"},"
+     "\"via\":{\"type\":\"string\"}"
+     "},\"required\":[\"action\"]}"},
+
     {"check_index_coverage",
      "Best-effort exact-path/scope coverage and freshness; needs paths/scopes. full diagnostics "
      "adds raw detail. Clean is not proof of completeness.",
@@ -936,6 +963,7 @@ static const tool_annotation_def_t TOOL_ANNOTATIONS[] = {
     {"list_projects", true, false, true, false, false},
     {"delete_project", false, true, true, false, false},
     {"index_status", true, false, true, false, false},
+    {"verify", true, false, true, false, false},
     {"check_index_coverage", true, false, true, false, false},
     {"detect_changes", true, false, true, false, false},
     {"manage_adr", false, true, false, false, false},
@@ -1003,7 +1031,7 @@ static bool mcp_tool_allowed(cbm_mcp_tool_profile_t profile, const char *name) {
         "search_graph",     "query_graph",      "trace_path",     "get_code_snippet",
         "get_file_outline", "get_graph_schema", "compare_graphs", "get_architecture",
         "search_code",      "list_projects",    "index_status",   "check_index_coverage",
-        "detect_changes",
+        "detect_changes",   "verify",
     };
     static const char *const scout_tools[] = {
         "search_graph",     "trace_path",    "get_code_snippet", "get_file_outline",
@@ -23405,6 +23433,15 @@ static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const c
     }
     if (strcmp(tool_name, "index_status") == 0) {
         return handle_index_status(srv, args_json);
+    }
+    if (strcmp(tool_name, "verify") == 0) {
+        const char *project = get_project_arg(args_json);
+        cbm_store_t *store = project ? resolve_store(srv, project) : NULL;
+        char *payload = cbm_verify(store, project, args_json);
+        char *result = cbm_mcp_text_result(payload ? payload : "verification failed", !payload);
+        cbm_free(CBM_MEM_CLASS_OTHER, payload);
+        safe_str_free(&project);
+        return result;
     }
     if (strcmp(tool_name, "check_index_coverage") == 0) {
         return handle_check_index_coverage(srv, args_json);

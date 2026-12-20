@@ -1,0 +1,235 @@
+# Hybrid Verification
+
+`verify` checks one property of a function, an indexed graph, a pair of connected functions or an explicit lifecycle model. The same native C verifier serves the CLI and MCP. It runs locally on demand, without executing the submitted program or starting an external solver. Ordinary indexing needs no verification setup.
+
+## Try a proof
+
+Save this request as `limit.json`. The function returns the smaller of two signed integers.
+
+~~~json
+{
+  "action": "check",
+  "language": "c",
+  "symbol": "limit",
+  "source": "int limit(int d, int cap) { if (d > cap) return cap; return d; }",
+  "ensures": "result <= cap"
+}
+~~~
+
+~~~sh
+codebase-memory-mcp cli verify --args-file limit.json
+~~~
+
+Expect `PROVEN`. On the first branch, `cap <= cap`. On the second, the failed test establishes `d <= cap`. Change `ensures` to `result >= 0` and expect `DISPROVEN`. A negative input can still pass through. Adding `"requires": "d >= 0 && cap >= 0"` proves the lower bound on that narrower domain.
+
+To inspect the supported profiles without a repository, pipe JSON on stdin.
+
+~~~sh
+printf '%s\n' '{"action":"capabilities"}' | codebase-memory-mcp cli verify
+~~~
+
+In MCP, call the `verify` tool with the same request object as its arguments. For example, a `tools/call` request can check a Python function.
+
+~~~json
+{
+  "jsonrpc": "2.0",
+  "id": 1,
+  "method": "tools/call",
+  "params": {
+    "name": "verify",
+    "arguments": {
+      "action": "check",
+      "language": "python",
+      "symbol": "limit",
+      "source": "def limit(d, cap):\n    if d > cap: return cap\n    return d\n",
+      "ensures": "result <= old(cap)"
+    }
+  }
+}
+~~~
+
+Use `codebase-memory-mcp cli --json verify --args-file limit.json` to get the MCP result envelope. Read `structuredContent` for the verdict. The request uses unique string fields. Lifecycle and composition models are JSON-encoded strings.
+
+## Understand a result
+
+| Verdict | Meaning | Next step |
+|---|---|---|
+| `PROVEN` | A native checker accepted a proof for this property | Read `subject`, `scope` and any `assumption` before relying on it |
+| `DISPROVEN` | A checked witness contradicts this property | Inspect the scalar input and return line, graph path or failing lifecycle transition |
+| `UNKNOWN` | The verifier could not establish either outcome | Check `status` and `reason` for unsupported syntax, stale inputs, inconsistent preconditions or exhausted budgets |
+
+A proof applies only to its named property and input domain. A graph proof concerns represented edges. A model proof concerns the supplied model. Neither establishes that every runtime behavior was represented. The trusted components include input binding, parsing and lowering, the graph projection, the checker and its execution environment. Compiler output, libraries and hardware are outside these claims.
+
+### Replay and explanation
+
+Keep the exact request and the returned `certificate`. Change `action` to `replay` and add that certificate as a string. Replay rechecks the supplied evidence without searching for a replacement. A stale binding requires a fresh `check`. Invalid evidence does not establish a counterexample.
+
+For scalar checks, `explain` also requires a certificate. It adds branch and return `blocks`, source lines and, when available, `analysis`. The analysis reports structural immediate dominators, parameter intervals, reachability and return ranges. Its `evidence` is `inferred`. These estimates never decide the verdict.
+
+For example, if `jq` is available, this optional shell example builds an explanation request directly from a successful check.
+
+~~~sh
+codebase-memory-mcp cli --json verify --args-file limit.json |
+  jq --slurpfile req limit.json '$req[0] + {action:"explain", certificate:.structuredContent.certificate}' |
+  codebase-memory-mcp cli verify
+~~~
+
+## Scalar functions
+
+The `scalar.i32.v1` profile accepts a single complete, pure function. Each example below can replace `language` and `source` in `limit.json`.
+
+| Language | Source after JSON decoding | Assumptions |
+|---|---|---|
+| `c` | `int limit(int d, int cap) { if (d > cap) return cap; return d; }` | C11, 32-bit two’s-complement `int`, no preprocessing effects |
+| `python` | See the MCP example above | Exact built-in integers in the signed 32-bit range |
+| `rust` | `fn limit(d: i32, cap: i32) -> i32 { if d > cap { cap } else { d } }` | Built-in `i32` inputs and result |
+| `typescript` | `function limit(d: number, cap: number): number { if (d > cap) return cap; return d; }` | Finite integral numbers in that range, with both signed zeros treated as equal |
+
+- Use simple ASCII identifiers and decimal literals from −2147483648 through 2147483647. Avoid leading zeros, reserved words and the contract names `result` and `old`.
+- Write one comparison per condition using `==`, `!=`, `<`, `<=`, `>` or `>=`. TypeScript source also accepts `===` and `!==`. Return a parameter, a literal or a parameter plus or minus one unsigned decimal literal up to 2147483647. Early returns and terminating branches are supported. C and TypeScript also accept conditional returns such as `return d > cap ? cap : d;`. Rust can return a final expression. Use space indentation in Python and keep TypeScript return values on the same line as `return`.
+- The recognizer accepts a restricted syntax. Comments, directives, decorators, local assignments, function calls, general arithmetic, loops and incomplete return paths can make a function unsupported.
+- `requires` defaults to `true`. Otherwise give up to 16 comparisons between parameters or constants joined with `&&`. `ensures` is one comparison involving `result`. In the postcondition `old(d)` denotes the entry value of parameter `d`. All languages share the contract syntax.
+- Limits include eight parameters, 128 blocks, control nesting depth 32, 63-byte names, 4,096 bytes of preconditions and 512 bytes of postcondition. Search and replay have separate work budgets.
+
+### Check a bounded calculation
+
+~~~json
+{"action":"check","language":"rust","symbol":"next","source":"fn next(n: i32) -> i32 { n + 1 }","requires":"n < 2147483647","ensures":"result > n"}
+~~~
+
+The kernel checks the return range before accepting the inequality. Removing the precondition makes the largest input exceed the profile. The result is `UNKNOWN` with `status` set to `definedness_unknown`. An inferred interval in an explanation can flag `possible_i32_overflow` even where a stronger, path-sensitive proof succeeded. No wrapping, panic or undefined execution is treated as an ordinary return.
+
+### Indexed input
+
+Replace `source` with `project` and a project-relative `file` path using forward slashes. The verifier checks the file against the index hash and coverage records. Re-index if the bytes have changed. The default checks the entire file as one standalone function.
+
+To isolate a function in a larger file, supply its exact `qualified_name` from `search_graph` along with `symbol`. Replace the example identifiers with those from your project.
+
+~~~json
+{
+  "action": "check",
+  "project": "demo",
+  "file": "src/limits.c",
+  "qualified_name": "demo.src.limits.limit",
+  "language": "c",
+  "symbol": "limit",
+  "ensures": "result <= cap"
+}
+~~~
+
+This yields `subject: model`. The selected span must be unique and non-overlapping. Surrounding declarations are excluded. The containing file may be up to 4 MiB. The selected span, whole-function source or lifecycle model must fit 64 KiB.
+
+### Compare an edit
+
+Use `base_source` for the original function and `source` or `file` for the candidate. Both are checked against the same contract. This example returns `change: regressed`.
+
+~~~json
+{
+  "action": "compare",
+  "language": "c",
+  "symbol": "limit",
+  "base_source": "int limit(int d, int cap) { if (d > cap) return cap; return d; }",
+  "source": "int limit(int d, int cap) { return d; }",
+  "ensures": "result <= cap"
+}
+~~~
+
+Inspect both `base` and `candidate`. A `lost_proof` means the candidate is open. A `signature_changed` result flags a changed ordered parameter list. A `preserved` result covers just the requested contract. Use ledger runs to compare isolated indexed models.
+
+## Check a graph rule
+
+Choose an existing `project`, one exact `edge_type` and any required qualified names. With a graph containing only `A → B → C` call edges, this request proves that every represented path from `A` to `C` passes through `B`.
+
+~~~json
+{"action":"check","project":"p","edge_type":"CALLS","rule":"via","from":"A","to":"C","via":"B"}
+~~~
+
+| Rule | Endpoint fields | What the checker validates |
+|---|---|---|
+| `no_path` | `from`, `to` | No positive-length path connects them. Equal endpoints test for a return path |
+| `via` | `from`, `to`, `via` | Removing the intermediate node leaves no such path. The rule can hold if there was no path initially |
+| `direct` | `to`, `via` | Every represented incoming edge to the target starts at the approved node |
+| `acyclic` | None | A strict rank increase on each edge excludes directed cycles |
+
+The projection includes every stored edge of the selected type, including heuristic resolutions. Empty edge sets, absent endpoints and a `direct` target with no incoming edge yield `UNKNOWN`. A counterexample includes up to 64 path nodes in the preview. Limits are one million project nodes, four million selected edges and a 64 MiB name pool. Certificates can reach their size limit first.
+
+## Connect two contracts
+
+This example passes the output of a C provider to a Python consumer. The model gives both functions the original value of `x`. The consumer also receives the provider's return value as `y`.
+
+~~~json
+{
+  "action": "check",
+  "composition": "{\"provider\":{\"language\":\"c\",\"symbol\":\"lift\",\"source\":\"int lift(int x){return x;}\",\"requires\":\"x >= 0\",\"ensures\":\"result >= x\"},\"consumer\":{\"language\":\"python\",\"symbol\":\"pick\",\"source\":\"def pick(x, y): return y\",\"requires\":\"y >= x && y >= 0 && x >= 0\",\"ensures\":\"result >= x\"},\"bind\":\"y\"}"
+}
+~~~
+
+Expect five checked obligations. Two establish the individual contracts. The other three establish each consumer precondition using only the provider's preconditions and proven result relationship. A weaker provider summary may leave a premise unproved. An abstract counterexample to that implication cannot establish a concrete failure of the pair.
+
+Use distinct symbols and identical shared parameter names in the same order. Append exactly one fresh consumer parameter named by `bind`. The model supports at most seven provider arguments and fifteen provider preconditions. Supply at most 256 KiB of decoded model text. The check covers this explicit transfer of integers. It makes no claim about source linking, foreign function interfaces or runtime dispatch. Each stage has its own language assumptions from the scalar table.
+
+## Check an object lifecycle
+
+The `protocol` string describes independent objects that follow the same finite-state machine. This request checks that a handle is opened before it is closed and reaches an accepted exit state.
+
+~~~json
+{
+  "action": "check",
+  "protocol": "{\"objects\":[\"handle\"],\"states\":[\"idle\",\"live\",\"closed\"],\"initial\":\"idle\",\"accept\":[\"closed\"],\"transitions\":[[\"idle\",\"open\",\"live\"],[\"live\",\"close\",\"closed\"]],\"blocks\":[{\"object\":\"handle\",\"event\":\"open\",\"next\":[1]},{\"object\":\"handle\",\"event\":\"close\",\"next\":[]}]}"
+}
+~~~
+
+Each transition is `[state, event, next_state]`. Block 0 is the entry. A block can apply one event to one object or contain only `next`. Every listed successor is possible. An empty `next` marks an exit. Every block must be reachable and each object must participate. Loops are allowed, with no termination guarantee. There are no alias or branch-guard semantics. The model comes from the caller.
+
+Use up to 16 objects, 32 states, 64 event names, 512 deterministic transitions, 256 blocks and 16 distinct successors per block. Graph, composition and lifecycle checks support `check` and `replay`.
+
+## Keep a local comparison ledger
+
+Persistence is CLI-only and explicit. Save this manifest as `baseline.json`.
+
+~~~json
+{
+  "run": "before",
+  "claims": [
+    {
+      "id": "upper",
+      "request": {
+        "action": "check",
+        "language": "c",
+        "symbol": "limit",
+        "source": "int limit(int d, int cap) { if (d > cap) return cap; return d; }",
+        "ensures": "result <= cap"
+      }
+    }
+  ]
+}
+~~~
+
+~~~sh
+codebase-memory-mcp cli verify --ledger checks.db --args-file baseline.json
+~~~
+
+For a second run, copy the manifest to `candidate.json`, set `"run":"after"`, add `"base":"before"` at the top level and edit the function. Keep claim IDs stable.
+
+~~~sh
+codebase-memory-mcp cli verify --ledger checks.db --args-file candidate.json
+~~~
+
+Append `--project NAME` for indexed claims. Use a dedicated local ledger path. The CLI refuses unrelated databases. Each successful publication adds one immutable run. A malformed batch rolls back. The ledger keeps digests, dependencies, outcomes and certificates. It omits original source text, but certificates can encode names and program structure. Treat the file as project data.
+
+Each claim can list `"depends_on":["upper"]` alongside `request`. This gates eligibility and propagates invalidation transitively. It supplies no additional logical premises. Consumers of a changed provider are checked again. Unchanged claims must pass certificate replay before reuse. Check `eligible` and `removed` as well as local verdicts. Removing requirements, changing contracts, modifying either serialized model, or changing trusted assumptions can block a pass.
+
+Use unique run and claim IDs of 1–64 ASCII letters, digits, periods, underscores or hyphens. Unknown dependencies and cycles are rejected. Limits are 64 claims, 2 MiB per manifest, 8 MiB of certificates per run and 256 MiB per ledger.
+
+## Native proof reference
+
+| Certificate | Replay rule | Binding dependencies |
+|---|---|---|
+| `HV1` | Check a feasible input. Check any return offset for definedness. At every return, substitute the returned term into the negated goal. Split disequalities and check that directed integer inequalities sum to a contradiction. For a refutation, replay the concrete input through the typed blocks | Source bytes, language, symbol, contract, profile, typed blocks and indexed input identity when present |
+| `HG1` | Check closure under selected edges, increasing ranks or incoming-edge restrictions. Refutations must trace actual connected edges | Project, generation, rule, endpoints, node ordering and selected edge topology |
+| `HC1` | Replay both stage contracts and one implication per required consumer premise | Exact serialized composition model and all scalar proof terms |
+| `HP1` | Check reachable blocks and inductive state sets per object, or replay a path to a forbidden transition or exit | Exact serialized lifecycle model |
+
+The checker validates fresh and replayed evidence. The digest binds inputs. A matching digest alone cannot establish the property. Requests are limited to 2 MiB and certificates to 1 MiB. Keep evidence intact and use a compatible verifier version.
+
+CLI status **0** means success, **1** a checked violation, **2** an open claim or comparison gap, and **3** a verification input, checker or ledger error. For automation, also check the JSON payload and handle ordinary CLI argument or file errors.

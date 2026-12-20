@@ -1435,7 +1435,9 @@ TEST(mcp_metadata_byte_budget) {
      * (256 for the pattern hints, 256 for the BM25-vs-name_pattern guidance).
      * Only detect_changes may exceed the 3200-byte per-tool ceiling,
      * with its own 4096-byte bound. */
-    ASSERT_LT((int)strlen(json), (21 * 1024) + 512);
+    /* Keep that exact budget for existing tools. The independent verification
+     * surface (four profiles, graph and scalar replay) has a 1.25 KiB cap. */
+    size_t verification_bytes = 0;
 
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ASSERT_NOT_NULL(doc);
@@ -1449,10 +1451,16 @@ TEST(mcp_metadata_byte_budget) {
         char *serialized = yyjson_val_write(tool, 0, NULL);
         ASSERT_NOT_NULL(serialized);
         const char *name = yyjson_get_str(yyjson_obj_get(tool, "name"));
+        if (name && strcmp(name, "verify") == 0) {
+            verification_bytes = strlen(serialized) + 1U; /* separator */
+            ASSERT_LT(verification_bytes, 1280U);
+        }
         ASSERT_LT((int)strlen(serialized),
                   name && strcmp(name, "detect_changes") == 0 ? 4096 : 3200);
         free(serialized);
     }
+    ASSERT_GT(verification_bytes, 0U);
+    ASSERT_LT(strlen(json) - verification_bytes, (21U * 1024U) + 512U);
     yyjson_doc_free(doc);
     free(json);
     PASS();
@@ -1559,6 +1567,7 @@ TEST(mcp_tools_have_behavior_annotations) {
         {"list_projects", true, false, true, false},
         {"delete_project", false, true, true, false},
         {"index_status", true, false, true, false},
+        {"verify", true, false, true, false},
         {"check_index_coverage", true, false, true, false},
         {"detect_changes", true, false, true, false},
         {"manage_adr", false, true, false, false},
@@ -2345,7 +2354,7 @@ TEST(server_handle_analysis_profile_filters_and_rejects_mutators) {
         "search_graph",     "query_graph",      "trace_path",     "get_code_snippet",
         "get_file_outline", "get_graph_schema", "compare_graphs", "get_architecture",
         "search_code",      "list_projects",    "index_status",   "check_index_coverage",
-        "detect_changes",
+        "detect_changes",   "verify",
     };
     ASSERT_EQ(mcp_response_tool_count(resp), sizeof(analysis_tools) / sizeof(analysis_tools[0]));
     for (size_t i = 0U; i < sizeof(analysis_tools) / sizeof(analysis_tools[0]); i++) {

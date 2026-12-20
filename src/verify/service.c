@@ -1,0 +1,453 @@
+/* One claim per request. The checker sees a typed program and statement only.
+ * Bind replay to the caller's exact input bytes as well as that logical claim. */
+#include "foundation/compat.h"
+#include "foundation/json_writer.h"
+#include "foundation/platform.h"
+#include "foundation/sha256.h"
+#include "verify/api.h"
+#include "verify/compose.h"
+#include "verify/bounds.h"
+#include "verify/protocol.h"
+#include "verify/graph.h"
+#include "verify/source.h"
+#include "verify/vir.h"
+#include <stdlib.h>
+#include <string.h>
+#include <yyjson/yyjson.h>
+
+static const char capabilities[] =
+    "{\"version\":1,\"languages\":[\"c\",\"python\",\"rust\",\"typescript\"],"
+    "\"profile\":\"scalar.i32.v1\",\"subject\":\"one standalone pure function\","
+    "\"operations\":[\"if\",\"return\",\"signed comparisons\",\"return parameter +/- decimal "
+    "offset\"],"
+    "\"conditional_return\":[\"c\",\"typescript\"],"
+    "\"requires\":\"parameter comparisons joined by &&\","
+    "\"ensures\":\"one result comparison\","
+    "\"protocol\":\"protocol.v1 explicit JSON finite-state model\","
+    "\"composition\":\"composition.v1 explicit provider and consumer scalar model\","
+    "\"graph_rules\":[\"no_path\",\"via\",\"direct\",\"acyclic\"],"
+    "\"actions\":[\"capabilities\",\"check\",\"replay\",\"explain\",\"compare\"],"
+    "\"limits\":{\"source_bytes\":65536,\"parameters\":8,\"blocks\":128,\"preconditions\":16},"
+    "\"trust\":\"source parser and lowering, input domain, graph projection, native checker\"}";
+
+static const char *field(yyjson_val *obj, const char *key) {
+    return yyjson_get_str(yyjson_obj_get(obj, key));
+}
+
+static bool eq(const char *a, const char *b) {
+    return a && b && !strcmp(a, b);
+}
+
+static bool same_field_set(yyjson_val *obj, bool graph) {
+    static const char *const common[] = {"project", "action", "certificate", "format"};
+    static const char *const scalar[] = {"language", "symbol",  "source",      "file",
+                                         "requires", "ensures", "base_source", "qualified_name"};
+    static const char *const structural[] = {"rule", "edge_type", "from", "to", "via"};
+    const char *const *keys = graph ? structural : scalar;
+    size_t count = (graph ? sizeof(structural) : sizeof(scalar)) / sizeof(*keys);
+    if (field(obj, "protocol")) {
+        static const char *const model[] = {"protocol"};
+        keys = model;
+        count = 1;
+    } else if (field(obj, "composition")) {
+        static const char *const pair[] = {"composition"};
+        keys = pair;
+        count = 1;
+    }
+    size_t index, max;
+    yyjson_val *key, *value;
+    if (!yyjson_is_obj(obj) || yyjson_obj_size(obj) > 16)
+        return false;
+    yyjson_obj_foreach(obj, index, max, key, value) {
+        const char *name = yyjson_get_str(key);
+        if (!name || strlen(name) != yyjson_get_len(key) || !yyjson_is_str(value) ||
+            strlen(yyjson_get_str(value)) != yyjson_get_len(value) ||
+            yyjson_obj_get(obj, name) != value)
+            return false;
+        bool found = false;
+        for (size_t i = 0; i < sizeof(common) / sizeof(*common); ++i)
+            found |= eq(name, common[i]);
+        for (size_t i = 0; i < count; ++i)
+            found |= eq(name, keys[i]);
+        if (!found)
+            return false;
+    }
+    return true;
+}
+
+static char *unknown(const char *status, const char *reason) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_mut_obj(doc);
+    char *result = NULL;
+    if (o && yyjson_mut_obj_add_str(doc, o, "verdict", "UNKNOWN") &&
+        yyjson_mut_obj_add_str(doc, o, "evidence", "none") &&
+        yyjson_mut_obj_add_str(doc, o, "status", status) &&
+        yyjson_mut_obj_add_str(doc, o, "reason", reason)) {
+        yyjson_mut_doc_set_root(doc, o);
+        result = yyjson_mut_write_opts(doc, 0, cbm_json_writer_allocator(), NULL, NULL);
+    }
+    yyjson_mut_doc_free(doc);
+    return result;
+}
+
+static const char *assumption(const char *language) {
+    if (eq(language, "c"))
+        return "C11 with two's-complement 32-bit int, no external defines or preprocessing effects";
+    if (eq(language, "python"))
+        return "Python with exact built-in integer inputs in signed i32 range";
+    if (eq(language, "typescript"))
+        return "TypeScript with finite integral number inputs in signed i32 range, signed zeros "
+               "identified";
+    if (eq(language, "rust"))
+        return "Rust built-in i32 parameters and results";
+    return NULL;
+}
+
+typedef struct {
+    const char *language, *symbol, *pre, *post, *source, *file, *generation, *project;
+    const char *qn, *file_digest, *store_generation;
+    int start_line;
+    char digest[CBM_SHA256_HEX_LEN + 1], binding[CBM_SHA256_HEX_LEN + 1];
+} source_claim;
+
+static void bind_claim(source_claim *q) {
+    cbm_sha256_hex(q->source, strlen(q->source), q->digest);
+    const char *parts[] = {"scalar.i32.v1",
+                           q->language,
+                           q->symbol,
+                           q->pre,
+                           q->post,
+                           q->digest,
+                           q->file ? q->file : "",
+                           q->file ? q->project : "",
+                           q->qn ? q->qn : "",
+                           q->file_digest ? q->file_digest : ""};
+    cbm_sha256_ctx ctx;
+    cbm_sha256_init(&ctx);
+    for (size_t i = 0; i < sizeof(parts) / sizeof(*parts); i++)
+        cbm_sha256_update(&ctx, parts[i], strlen(parts[i]) + 1);
+    uint8_t digest[CBM_SHA256_DIGEST_LEN];
+    cbm_sha256_final(&ctx, digest);
+    cbm_sha256_hex(digest, sizeof(digest), q->binding);
+}
+
+static const char *verdict_name(hv_verdict v) {
+    return v == HV_PROVEN ? "PROVEN" : v == HV_DISPROVEN ? "DISPROVEN" : "UNKNOWN";
+}
+
+static bool witness(yyjson_mut_doc *d, yyjson_mut_val *o, const hv_program *p, const hv_answer *a) {
+    yyjson_mut_val *w = yyjson_mut_obj(d), *inputs = yyjson_mut_obj(d);
+    for (int i = 0; i < p->params; i++)
+        if (!yyjson_mut_obj_add_int(d, inputs, p->names[i], a->inputs[i]))
+            return false;
+    return yyjson_mut_obj_add_val(d, w, "inputs", inputs) &&
+           yyjson_mut_obj_add_int(d, w, "result", a->result) &&
+           yyjson_mut_obj_add_int(d, w, "line", a->line) &&
+           yyjson_mut_obj_add_val(d, o, "witness", w);
+}
+
+static bool describe_term(yyjson_mut_doc *d, yyjson_mut_val *row, const hv_program *p,
+                          const char *key, hv_term t) {
+    if (t.var == HV_CONST)
+        return yyjson_mut_obj_add_int(d, row, key, t.value);
+    return yyjson_mut_obj_add_str(d, row, key, p->names[t.var]) &&
+           (!t.value || yyjson_mut_obj_add_int(d, row, "offset", t.value));
+}
+
+static bool explain(yyjson_mut_doc *d, yyjson_mut_val *o, const hv_program *p) {
+    yyjson_mut_val *blocks = yyjson_mut_arr(d);
+    static const char *const ops[] = {"==", "!=", "<", "<=", ">", ">="};
+    if (!blocks || !yyjson_mut_obj_add_int(d, o, "entry", p->entry))
+        return false;
+    for (int i = 0; i < p->count; i++) {
+        const hv_block *b = &p->blocks[i];
+        yyjson_mut_val *row = yyjson_mut_obj(d);
+        if (!row || !yyjson_mut_obj_add_int(d, row, "line", b->line) ||
+            !yyjson_mut_obj_add_str(d, row, "kind", b->is_return ? "return" : "branch"))
+            return false;
+        if (b->is_return) {
+            if (!describe_term(d, row, p, "value", b->result))
+                return false;
+        } else if (!yyjson_mut_obj_add_str(d, row, "operator", ops[b->test.op]) ||
+                   !yyjson_mut_obj_add_int(d, row, "true", b->yes) ||
+                   !yyjson_mut_obj_add_int(d, row, "false", b->no) ||
+                   !describe_term(d, row, p, "left", b->test.left) ||
+                   !describe_term(d, row, p, "right", b->test.right))
+            return false;
+        if (!yyjson_mut_arr_add_val(blocks, row))
+            return false;
+    }
+    return yyjson_mut_obj_add_val(d, o, "blocks", blocks);
+}
+
+static bool describe_source(yyjson_mut_doc *d, yyjson_mut_val *o, const source_claim *q,
+                            const hv_program *p) {
+    yyjson_mut_val *params = yyjson_mut_obj_add_arr(d, o, "parameters");
+    if (!params)
+        return false;
+    for (int i = 0; i < p->params; i++)
+        if (!yyjson_mut_arr_add_str(d, params, p->names[i]))
+            return false;
+    if (q->qn && !(yyjson_mut_obj_add_str(d, o, "qualified_name", q->qn) &&
+                   yyjson_mut_obj_add_str(d, o, "file_digest", q->file_digest) &&
+                   yyjson_mut_obj_add_int(d, o, "start_line", q->start_line)))
+        return false;
+    if (q->file && !(yyjson_mut_obj_add_str(d, o, "project", q->project) &&
+                     yyjson_mut_obj_add_str(d, o, "file", q->file) &&
+                     yyjson_mut_obj_add_str(d, o, "generation", q->generation) &&
+                     yyjson_mut_obj_add_str(d, o, "store_generation", q->store_generation)))
+        return false;
+    const char *scope = q->qn ? "isolated function model only, surrounding declarations excluded"
+                              : "standalone function, all defined normal returns";
+    return yyjson_mut_obj_add_str(d, o, "subject", q->qn ? "model" : "source") &&
+           yyjson_mut_obj_add_str(d, o, "language", q->language) &&
+           yyjson_mut_obj_add_str(d, o, "symbol", q->symbol) &&
+           yyjson_mut_obj_add_str(d, o, "profile", "scalar.i32.v1") &&
+           yyjson_mut_obj_add_str(d, o, "assumption", assumption(q->language)) &&
+           yyjson_mut_obj_add_str(d, o, "scope", scope) &&
+           yyjson_mut_obj_add_str(d, o, "requires", q->pre) &&
+           yyjson_mut_obj_add_str(d, o, "ensures", q->post) &&
+           yyjson_mut_obj_add_str(d, o, "source_digest", q->digest) &&
+           yyjson_mut_obj_add_str(d, o, "binding", q->binding);
+}
+
+static char *report(const source_claim *q, const hv_program *p, const hv_contract *contract,
+                    const hv_answer *a, bool detail, bool replay) {
+    size_t len = strlen(a->certificate) + CBM_SHA256_HEX_LEN + 6;
+    if (len > HV_PUBLIC_CERT_BYTES)
+        return unknown("budget_exhausted", "certificate too large");
+    char *cert = cbm_alloc(CBM_MEM_CLASS_OTHER, len);
+    if (!cert)
+        return NULL;
+    snprintf(cert, len, "HV1.%s.%s", q->binding, a->certificate);
+    yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_mut_obj(d);
+    char *response = NULL;
+    if (o && describe_source(d, o, q, p) &&
+        yyjson_mut_obj_add_str(d, o, "verdict", verdict_name(a->verdict)) &&
+        yyjson_mut_obj_add_str(d, o, "status", "current") &&
+        yyjson_mut_obj_add_str(d, o, "reason", a->reason) &&
+        yyjson_mut_obj_add_int(d, o, "steps", a->steps) &&
+        yyjson_mut_obj_add_bool(d, o, "replay", replay) &&
+        (a->verdict != HV_DISPROVEN || witness(d, o, p, a)) &&
+        (!detail ||
+         (explain(d, o, p) && (hv_describe_flow(p, contract, d, o) ||
+                               yyjson_mut_obj_add_str(d, o, "analysis_status", "unavailable")))) &&
+        yyjson_mut_obj_add_str(d, o, "evidence", a->verdict == HV_PROVEN ? "proof" : "witness") &&
+        yyjson_mut_obj_add_str(d, o, "certificate", cert)) {
+        yyjson_mut_doc_set_root(d, o);
+        response = yyjson_mut_write_opts(d, 0, cbm_json_writer_allocator(), NULL, NULL);
+    }
+    yyjson_mut_doc_free(d);
+    cbm_free(CBM_MEM_CLASS_OTHER, cert);
+    return response;
+}
+
+static const char *failure_status(const char *reason, bool replay) {
+    if (strstr(reason, "budget exceeded"))
+        return "budget_exhausted";
+    if (strstr(reason, "allocation failed"))
+        return "checker_error";
+    if (strstr(reason, "outside signed i32"))
+        return "definedness_unknown";
+    return replay ? "invalid_evidence" : "open";
+}
+
+static char *evaluate(source_claim q, const char *cert, bool detail) {
+    if (strlen(q.source) > HV_SOURCE_BYTES)
+        return unknown("budget_exhausted", "source exceeds 64 KiB");
+    bind_claim(&q);
+    if (cert) {
+        if (strncmp(cert, "HV1.", 4) || strncmp(cert + 4, q.binding, CBM_SHA256_HEX_LEN) ||
+            cert[4 + CBM_SHA256_HEX_LEN] != '.')
+            return unknown("stale", "source or statement binding does not match");
+        cert += 5 + CBM_SHA256_HEX_LEN;
+        if (!*cert)
+            return unknown("input_error", "missing proof payload");
+    }
+    hv_program *p = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*p));
+    if (!p)
+        return NULL;
+    hv_contract c = {0};
+    char reason[192] = {0};
+    char *answer;
+    if (!hv_lower(q.language, q.source, strlen(q.source), q.symbol, p, reason, sizeof(reason)))
+        answer = unknown("unsupported", reason);
+    else if (!hv_parse_contract(p, q.pre, q.post, &c, reason, sizeof(reason)))
+        answer = unknown("input_error", reason);
+    else {
+        if (q.start_line > 1)
+            for (int i = 0; i < p->count; i++)
+                p->blocks[i].line += q.start_line - 1;
+        hv_answer a = hv_solve(p, &c, cert);
+        if (a.verdict == HV_UNKNOWN)
+            answer = unknown(failure_status(a.reason, cert != NULL), a.reason);
+        else if (!a.certificate)
+            answer = unknown("checker_error", "missing checked evidence");
+        else
+            answer = report(&q, p, &c, &a, detail, cert != NULL);
+        cbm_free(CBM_MEM_CLASS_OTHER, a.certificate);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, p);
+    return answer;
+}
+
+/* Comparison checks both bodies against the same requirement. No caller-supplied
+ * baseline verdict or inferred summary is accepted as evidence. */
+static char *compare(source_claim q, const char *base) {
+    source_claim before = q;
+    before.source = base;
+    before.file = NULL;
+    before.generation = NULL;
+    before.store_generation = NULL;
+    before.file_digest = NULL;
+    char *a = evaluate(before, NULL, false);
+    char *b = evaluate(q, NULL, false);
+    yyjson_doc *old = a ? yyjson_read(a, strlen(a), 0) : NULL;
+    yyjson_doc *current = b ? yyjson_read(b, strlen(b), 0) : NULL;
+    cbm_free(CBM_MEM_CLASS_OTHER, a);
+    cbm_free(CBM_MEM_CLASS_OTHER, b);
+    yyjson_val *left = yyjson_doc_get_root(old), *right = yyjson_doc_get_root(current);
+    const char *from = field(left, "verdict"), *to = field(right, "verdict");
+    const char *change = "baseline_open";
+    yyjson_val *lhs = yyjson_obj_get(left, "parameters"),
+               *rhs = yyjson_obj_get(right, "parameters");
+    if ((eq(from, "PROVEN") || eq(from, "DISPROVEN")) && !yyjson_is_arr(lhs))
+        from = NULL;
+    if ((eq(to, "PROVEN") || eq(to, "DISPROVEN")) && !yyjson_is_arr(rhs))
+        to = NULL;
+    if (lhs && rhs && !yyjson_equals(lhs, rhs))
+        change = "signature_changed";
+    else if (eq(from, "PROVEN"))
+        change = eq(to, "PROVEN") ? "preserved" : eq(to, "DISPROVEN") ? "regressed" : "lost_proof";
+    else if (eq(from, "DISPROVEN"))
+        change = eq(to, "PROVEN") ? "repaired" : eq(to, "DISPROVEN") ? "still_refuted" : "open";
+    yyjson_mut_doc *d = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *o = yyjson_mut_obj(d);
+    yyjson_mut_doc_set_root(d, o);
+    char *json = NULL;
+    if (from && to && yyjson_mut_obj_add_str(d, o, "change", change) &&
+        yyjson_mut_obj_add_val(d, o, "base", yyjson_val_mut_copy(d, left)) &&
+        yyjson_mut_obj_add_val(d, o, "candidate", yyjson_val_mut_copy(d, right)))
+        json = yyjson_mut_write_opts(d, 0, cbm_json_writer_allocator(), NULL, NULL);
+    yyjson_mut_doc_free(d);
+    yyjson_doc_free(old);
+    yyjson_doc_free(current);
+    return json;
+}
+
+static char *source_request(cbm_store_t *store, const char *project, yyjson_val *obj) {
+    const char *action = field(obj, "action"), *cert = field(obj, "certificate");
+    source_claim q = {.language = field(obj, "language"),
+                      .symbol = field(obj, "symbol"),
+                      .source = field(obj, "source"),
+                      .file = field(obj, "file"),
+                      .qn = field(obj, "qualified_name"),
+                      .project = project,
+                      .pre = field(obj, "requires"),
+                      .post = field(obj, "ensures")};
+    const char *base = field(obj, "base_source");
+    if (q.qn && (!q.file || base || !*q.qn))
+        return unknown("input_error",
+                       "qualified_name requires one indexed model, use a ledger for comparisons");
+    if (!assumption(q.language) || !q.symbol || !*q.symbol || !q.post || !*q.post ||
+        (q.file != NULL) == (q.source != NULL) || (q.file && (!project || !store)) ||
+        (base != NULL) != eq(action, "compare"))
+        return unknown("input_error", "select one source or indexed file, language, symbol and "
+                                      "ensures; compare requires base_source");
+    if (!q.pre)
+        q.pre = "true";
+    if (strlen(q.symbol) >= HV_NAME || strlen(q.pre) > 4096 || strlen(q.post) > 512)
+        return unknown("input_error", "symbol or contract too long");
+    hv_snapshot capture = {0};
+    if (q.file) {
+        capture = hv_capture(store, project, q.file, q.symbol, q.qn);
+        if (!capture.source)
+            return unknown(capture.status, capture.reason);
+        q.source = capture.source;
+        q.generation = capture.generation;
+        q.store_generation = capture.store_generation;
+        q.start_line = capture.start_line;
+        q.file_digest = capture.file_digest;
+    }
+    char *out = base ? compare(q, base) : evaluate(q, cert, eq(action, "explain"));
+    cbm_free(CBM_MEM_CLASS_OTHER, capture.source);
+    cbm_free(CBM_MEM_CLASS_OTHER, capture.generation);
+    return out;
+}
+
+static char *request(cbm_store_t *store, const char *project, yyjson_val *obj, const char *args) {
+    const char *action = field(obj, "action"), *cert = field(obj, "certificate");
+    bool graph = field(obj, "rule") != NULL;
+    if (!same_field_set(obj, graph) || (field(obj, "format") && !eq(field(obj, "format"), "json")))
+        return unknown("input_error", "expected unique string fields for one verification mode");
+    if (eq(action, "capabilities")) {
+        size_t expected = 1U + !!field(obj, "format") + !!field(obj, "project");
+        if (yyjson_obj_size(obj) != expected)
+            return unknown("input_error", "capabilities does not accept a claim");
+        return cbm_mem_strdup(CBM_MEM_CLASS_OTHER, capabilities);
+    }
+    if (!eq(action, "check") && !eq(action, "replay") && !eq(action, "explain") &&
+        !eq(action, "compare"))
+        return unknown("input_error", "unknown verification action");
+    if ((cert != NULL) != (eq(action, "replay") || eq(action, "explain")) ||
+        (cert && (!*cert || strlen(cert) > HV_PUBLIC_CERT_BYTES)))
+        return unknown("input_error",
+                       "only replay and explain require a bounded nonempty certificate");
+    if (field(obj, "protocol")) {
+        if (!eq(action, "check") && !eq(action, "replay"))
+            return unknown("input_error", "protocol requires check or replay");
+        return hv_protocol_check(field(obj, "protocol"), cert);
+    }
+    if (field(obj, "composition")) {
+        if (!eq(action, "check") && !eq(action, "replay"))
+            return unknown("input_error", "composition requires check or replay");
+        return hv_compose(field(obj, "composition"), cert);
+    }
+    if (!graph)
+        return source_request(store, project, obj);
+    if (!project || !store || eq(action, "compare") || eq(action, "explain"))
+        return unknown("input_error", "graph rules require a project and check or replay");
+    return hv_graph_check(store, project, args);
+}
+
+char *cbm_verify(cbm_store_t *store, const char *project, const char *args) {
+    if (!args || strlen(args) > 2 * HV_PUBLIC_CERT_BYTES)
+        return unknown("input_error", "request size");
+    yyjson_doc *doc = yyjson_read(args, strlen(args), 0);
+    char *out = request(store, project, yyjson_doc_get_root(doc), args);
+    yyjson_doc_free(doc);
+    return out;
+}
+
+static bool verification_error(yyjson_val *item) {
+    const char *status = field(item, "status");
+    return eq(status, "input_error") || eq(status, "checker_error") ||
+           eq(status, "invalid_evidence");
+}
+
+int cbm_verify_exit_status(const char *result) {
+    yyjson_doc *d = result ? yyjson_read(result, strlen(result), 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(d);
+    yyjson_val *out = yyjson_obj_get(root, "structuredContent");
+    const char *change = field(out, "change");
+    const char *verdict = field(change ? yyjson_obj_get(out, "candidate") : out, "verdict");
+    bool error = verification_error(out) ||
+                 (change && (verification_error(yyjson_obj_get(out, "candidate")) ||
+                             verification_error(yyjson_obj_get(out, "base"))));
+    int rc = 3;
+    if (!error && !yyjson_is_true(yyjson_obj_get(root, "isError"))) {
+        if (yyjson_obj_get(out, "languages"))
+            rc = 0;
+        else if (eq(verdict, "DISPROVEN"))
+            rc = 1;
+        else if (eq(change, "baseline_open") || eq(change, "signature_changed"))
+            rc = 2;
+        else if (eq(verdict, "PROVEN"))
+            rc = 0;
+        else if (eq(verdict, "UNKNOWN"))
+            rc = 2;
+    }
+    yyjson_doc_free(d);
+    return rc;
+}

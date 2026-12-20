@@ -32,6 +32,7 @@
 #include "daemon/project_lock.h"
 #include "daemon/version_cohort.h"
 #include "mcp/mcp.h"
+#include "verify/api.h"
 #include "mcp/index_supervisor.h"
 #include "mcp/test_impact_engine.h"
 #include "cli/cli.h"
@@ -937,6 +938,11 @@ static int run_cli(int argc, char **argv, cbm_project_lock_manager_t *project_lo
         }
     }
 
+    /* A ledger requires a local, explicit CLI path. It is never a tool argument. */
+    if (!index_worker && strcmp(tool_name, "verify") == 0 && rem_argc > 0 &&
+        strcmp(rem_argv[0], "--ledger") == 0)
+        return cbm_verify_batch_cli(rem_argc, rem_argv);
+
     /* Resolve the JSON arguments. Precedence: --args-file, then raw JSON
      * (back-compat), then --flags, then piped stdin, then empty {}. */
     char *heap_args = NULL; /* freed before return when set */
@@ -1105,6 +1111,8 @@ static int run_cli(int argc, char **argv, cbm_project_lock_manager_t *project_lo
          * the same verdict whether or not the caller asked for --json. */
         if (tool_name && strcmp(tool_name, "index_repository") == 0) {
             exit_code = cbm_cli_index_exit_status(result, exit_code);
+        } else if (tool_name && strcmp(tool_name, "verify") == 0) {
+            exit_code = cbm_verify_exit_status(result);
         }
         exit_code = cbm_cli_exit_status_after_maintenance(exit_code, maintenance_cancelled);
         if (cbm_index_worker_active()) {

@@ -1,0 +1,252 @@
+/*
+ * Native proof search for pure scalar contracts. Bellman-Ford finds a
+ * feasible assignment or a negative cycle in integer difference constraints.
+ * The kernel checks the resulting addition proof without running this solver.
+ */
+#include "kernel_internal.h"
+#include "foundation/mem_core.h"
+
+enum { HV_RELAX_LIMIT = 24000000 };
+
+typedef struct {
+    int from, to, reference;
+    int64_t weight;
+} hv_difference;
+
+typedef struct {
+    hv_difference edges[2 * HV_FACTS];
+    int count, params;
+    int visits, relaxations;
+    int32_t model[HV_PARAMS];
+} hv_search;
+
+typedef enum { LIMIT, WITNESS, CONTRADICTION, OUT_OF_RANGE } hv_status;
+
+/* Encode x <= y + d as an edge y -> x of length d. Constants use the
+ * extra vertex Z. After solving, subtract dist[Z] from every distance. */
+static void add_edge(hv_search *s, int index, hv_pred p, bool reverse) {
+    hv_term x = reverse ? p.right : p.left;
+    hv_term y = reverse ? p.left : p.right;
+    hv_difference e = {.from = y.var, .to = x.var, .reference = 2 * index + (int)reverse};
+    e.weight = (int64_t)y.value - x.value;
+    if (x.var == HV_CONST)
+        e.to = s->params;
+    if (y.var == HV_CONST)
+        e.from = s->params;
+    if (p.op == HV_GT || p.op == HV_LT)
+        e.weight--;
+    s->edges[s->count++] = e;
+}
+
+static void build_edges(hv_search *s, const hv_context *ctx) {
+    s->count = 0;
+    for (int i = 0; i < ctx->count; i++) {
+        hv_pred p = ctx->facts[i];
+        if (p.op == HV_EQ || p.op == HV_LE || p.op == HV_LT)
+            add_edge(s, i, p, false);
+        if (p.op == HV_EQ || p.op == HV_GE || p.op == HV_GT)
+            add_edge(s, i, p, true);
+    }
+}
+
+static hv_status emit_cycle(hv_buffer *out, const hv_difference **pred, int last, int nodes) {
+    if (!out)
+        return CONTRADICTION;
+    for (int i = 0; i < nodes; i++) {
+        if (!pred[last])
+            return LIMIT;
+        last = pred[last]->from;
+    }
+    int start = last;
+    int chain[HV_NODES];
+    int n = 0;
+    do {
+        if (!pred[last] || n >= nodes)
+            return LIMIT;
+        chain[n++] = pred[last]->reference;
+        last = pred[last]->from;
+    } while (last != start);
+    if (!hv_emit(out, 'C') || !hv_emit_hex(out, (uint32_t)n, 1))
+        return LIMIT;
+    for (int i = 0; i < n; i++)
+        if (!hv_emit_hex(out, (uint32_t)chain[i], 3))
+            return LIMIT;
+    return CONTRADICTION;
+}
+
+static hv_status read_assignment(hv_search *s, const int64_t *dist) {
+    for (int i = 0; i < s->params; i++) {
+        int64_t value = dist[i] - dist[s->params];
+        if (value < INT32_MIN || value > INT32_MAX)
+            return LIMIT;
+        s->model[i] = (int32_t)value;
+    }
+    return WITNESS;
+}
+
+static hv_status solve_orders(hv_search *s, const hv_context *ctx, hv_buffer *out) {
+    build_edges(s, ctx);
+    int nodes = s->params + 1;
+    const hv_difference *pred[HV_NODES] = {0};
+    int64_t dist[HV_NODES] = {0};
+    int last = -1;
+    /* At most 9 rounds times 322 edges of magnitude <= 2^32 per call.
+     * Even an inconsistent system cannot underflow a signed 64-bit distance. */
+    for (int i = 0; i < nodes; i++) {
+        last = -1;
+        s->relaxations += s->count;
+        if (s->relaxations > HV_RELAX_LIMIT)
+            return LIMIT;
+        for (int j = 0; j < s->count; j++) {
+            const hv_difference *e = &s->edges[j];
+            int64_t d = dist[e->from] + e->weight;
+            if (d < dist[e->to]) {
+                dist[e->to] = d;
+                pred[e->to] = e;
+                last = e->to;
+            }
+        }
+        if (last < 0)
+            return read_assignment(s, dist);
+    }
+    return emit_cycle(out, pred, last, nodes);
+}
+
+static int64_t instantiate(const hv_search *s, hv_term t) {
+    return t.var == HV_CONST ? t.value : (int64_t)s->model[t.var] + t.value;
+}
+
+/* Inequality x != y is disjunctive. Split only if the current assignment
+ * violates it, then prove both strict alternatives in deterministic order. */
+static int choose_split(const hv_search *s, const hv_context *ctx) {
+    for (int i = 0; i < ctx->count; i++) {
+        hv_pred p = ctx->facts[i];
+        if (p.op == HV_NE && instantiate(s, p.left) == instantiate(s, p.right))
+            return i;
+    }
+    return -1;
+}
+
+static hv_status solve_conjunction(hv_search *s, hv_context *ctx, hv_buffer *out) {
+    int stack[HV_FACTS];
+    int depth = 0;
+    while (++s->visits <= HV_VISITS) {
+        hv_status status = solve_orders(s, ctx, out);
+        if (status == LIMIT)
+            return LIMIT;
+        if (status == WITNESS) {
+            int idx = choose_split(s, ctx);
+            if (idx < 0)
+                return WITNESS;
+            if (out && (!hv_emit(out, 'S') || !hv_emit_hex(out, (uint32_t)idx, 2)))
+                return LIMIT;
+            stack[depth++] = idx;
+            ctx->facts[idx].op = HV_LT;
+            continue;
+        }
+        while (depth > 0 && ctx->facts[stack[depth - 1]].op == HV_GT)
+            ctx->facts[stack[--depth]].op = HV_NE;
+        if (!depth)
+            return CONTRADICTION;
+        ctx->facts[stack[depth - 1]].op = HV_GT;
+    }
+    return LIMIT;
+}
+
+static bool emit_input(hv_buffer *out, const hv_search *s, char tag) {
+    if (!hv_emit(out, tag))
+        return false;
+    for (int i = 0; i < s->params; i++)
+        if (!hv_emit_hex(out, (uint32_t)s->model[i], 8))
+            return false;
+    return true;
+}
+
+typedef struct {
+    int id, next;
+} hv_frame;
+
+static hv_status prove_paths(hv_search *s, const hv_program *p, const hv_contract *c,
+                             hv_context *ctx, hv_buffer *out) {
+    int base = ctx->count;
+    hv_frame path[HV_BLOCKS] = {{.id = p->entry}};
+    int depth = 0;
+    while (depth >= 0) {
+        if (++s->visits > HV_VISITS)
+            return LIMIT;
+        hv_frame *frame = &path[depth];
+        const hv_block *b = &p->blocks[frame->id];
+        int i = base + depth;
+        if (b->is_return) {
+            ctx->count = i + 1;
+            hv_term result = b->result;
+            if (result.var >= 0 && result.value) {
+                bool positive = result.value > 0;
+                ctx->facts[i] = (hv_pred){
+                    result, {HV_CONST, positive ? INT32_MAX : INT32_MIN}, positive ? HV_GT : HV_LT};
+                hv_status safety = solve_conjunction(s, ctx, out);
+                if (safety != CONTRADICTION)
+                    return safety == WITNESS ? OUT_OF_RANGE : LIMIT;
+            }
+            ctx->facts[i] = hv_bad_return(c, result);
+            hv_status status = solve_conjunction(s, ctx, out);
+            if (status != CONTRADICTION)
+                return status;
+            depth--;
+        } else if (frame->next < 2) {
+            bool yes = frame->next++ == 0;
+            ctx->facts[i] = yes ? b->test : hv_negate(b->test);
+            path[++depth] = (hv_frame){.id = yes ? b->yes : b->no};
+        } else {
+            depth--;
+        }
+    }
+    return CONTRADICTION;
+}
+
+static const char *produce_body(hv_search *s, const hv_program *p, const hv_contract *c,
+                                hv_buffer *output) {
+    const char *limit = "scalar proof budget exceeded";
+    size_t binding = output->size;
+    hv_context ctx;
+    hv_init_context(&ctx, p->params, c);
+    hv_status feasible = solve_conjunction(s, &ctx, NULL);
+    if (feasible == CONTRADICTION)
+        return "inconsistent preconditions";
+    if (feasible != WITNESS || !emit_input(output, s, 'P'))
+        return limit;
+    /* A satisfiable search may have specialized an NE premise. Begin again
+     * from the original full domain for the universal proof. */
+    hv_init_context(&ctx, p->params, c);
+    hv_status status = prove_paths(s, p, c, &ctx, output);
+    if (status == OUT_OF_RANGE)
+        return "reachable return outside signed i32 range";
+    if (status == LIMIT)
+        return limit;
+    if (status == WITNESS) {
+        output->size = binding;
+        if (!emit_input(output, s, 'D'))
+            return limit;
+    }
+    return NULL;
+}
+
+hv_answer hv_solve(const hv_program *p, const hv_contract *c, const char *replay) {
+    if (replay)
+        return hv_check_certificate(p, c, replay);
+    hv_buffer candidate = {0};
+    const char *err = hv_bind_statement(&candidate, p, c);
+    if (err)
+        return hv_unknown(&candidate, err);
+    hv_search *s = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*s));
+    if (!s)
+        return hv_unknown(&candidate, "proof search allocation failed");
+    s->params = p->params;
+    err = produce_body(s, p, c, &candidate);
+    cbm_free(CBM_MEM_CLASS_OTHER, s);
+    if (err)
+        return hv_unknown(&candidate, err);
+    hv_answer checked = hv_check_certificate(p, c, candidate.data);
+    cbm_free(CBM_MEM_CLASS_OTHER, candidate.data);
+    return checked;
+}

@@ -1,0 +1,199 @@
+#include "foundation/compat.h"
+#include "foundation/mem_core.h"
+#include "foundation/sha256.h"
+#include "test_helpers.h"
+#include "verify/api.h"
+#include <yyjson/yyjson.h>
+#include "test_framework.h"
+#include "mcp/mcp.h"
+#include <stdlib.h>
+#include <string.h>
+
+TEST(verify_profiles_and_source) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    char *r = cbm_mcp_handle_tool(srv, "verify", "{\"action\":\"capabilities\"}");
+    ASSERT_NOT_NULL(r);
+    ASSERT(strstr(r, "python") && strstr(r, "rust") && strstr(r, "typescript"));
+    free(r);
+    r = cbm_mcp_handle_tool(
+        srv, "verify",
+        "{\"action\":\"check\",\"language\":\"c\","
+        "\"source\":\"int limit(int d, int cap) { if (d > cap) return cap; return d; }\","
+        "\"symbol\":\"limit\",\"ensures\":\"result <= cap\"}");
+    ASSERT_NOT_NULL(r);
+    ASSERT(strstr(r, "PROVEN") && strstr(r, "certificate"));
+    free(r);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+static bool verdict_is(cbm_store_t *s, const char *args, const char *key, const char *expected) {
+    char *raw = cbm_verify(s, s ? "p" : NULL, args);
+    yyjson_doc *d = raw ? yyjson_read(raw, strlen(raw), 0) : NULL;
+    bool ok = yyjson_equals_str(yyjson_obj_get(yyjson_doc_get_root(d), key), expected);
+    if (!ok)
+        printf("expected %s=%s, got %s\n", key, expected, raw ? raw : "none");
+    yyjson_doc_free(d);
+    cbm_free(CBM_MEM_CLASS_OTHER, raw);
+    return ok;
+}
+
+/* The fallback is independent of the ceiling. This is the shape of the
+ * production architecture projection's ap_bound and an equivalent TS model. */
+TEST(verify_conditional_fallback) {
+    const char *profiles[] = {
+        "\"language\":\"c\",\"source\":\"static int ap_bound(int requested, int fallback, int "
+        "ceiling) { return requested <= 0 ? fallback : requested > ceiling ? ceiling : requested; "
+        "}\"",
+        "\"language\":\"typescript\",\"source\":\"function ap_bound(requested:number, "
+        "fallback:number, ceiling:number):number { return (requested <= 0) ? fallback : requested "
+        "> ceiling ? ceiling : requested; }\""};
+    for (size_t i = 0; i < sizeof(profiles) / sizeof(profiles[0]); i++) {
+        char args[1024];
+        snprintf(
+            args, sizeof(args),
+            "{\"action\":\"check\",%s,\"symbol\":\"ap_bound\",\"ensures\":\"result <= ceiling\"}",
+            profiles[i]);
+        ASSERT(verdict_is(NULL, args, "verdict", "DISPROVEN"));
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"check\",%s,\"symbol\":\"ap_bound\",\"requires\":\"fallback <= "
+                 "ceiling\",\"ensures\":\"result <= ceiling\"}",
+                 profiles[i]);
+        ASSERT(verdict_is(NULL, args, "verdict", "PROVEN"));
+    }
+    PASS();
+}
+
+TEST(verify_parameter_drift) {
+    const char *args = "{\"action\":\"compare\",\"language\":\"c\",\"symbol\":\"f\","
+                       "\"base_source\":\"int f(int x,int y){return x;}\","
+                       "\"source\":\"int f(int y,int x){return x;}\",\"ensures\":\"result == x\"}";
+    ASSERT(verdict_is(NULL, args, "change", "signature_changed"));
+    PASS();
+}
+
+TEST(verify_compare_invalid_contract) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    const char *args = "{\"action\":\"compare\",\"language\":\"c\",\"symbol\":\"f\","
+                       "\"base_source\":\"int f(int x){return x;}\","
+                       "\"source\":\"int f(int z){return z;}\",\"ensures\":\"result == x\"}";
+    char *result = cbm_mcp_handle_tool(srv, "verify", args);
+    ASSERT_NOT_NULL(result);
+    int status = cbm_verify_exit_status(result);
+    free(result);
+    cbm_mcp_server_free(srv);
+    ASSERT_EQ(status, 3);
+    PASS();
+}
+
+TEST(verify_four_profiles_replay) {
+    const char *fixtures[] = {
+        "\"language\":\"c\",\"source\":\"static int f(int x, int y){if(x>y)return y; return x;}\"",
+        "\"language\":\"python\",\"source\":\"def f(x, y):\\n    if x > y: return y\\n    return "
+        "x\\n\"",
+        "\"language\":\"rust\",\"source\":\"fn f(x:i32,y:i32)->i32 { if x > y { return y; } x }\"",
+        "\"language\":\"typescript\",\"source\":\"function f(x:number,y:number):number { "
+        "if(x>y)return y;return x;}\""};
+    for (size_t i = 0; i < sizeof(fixtures) / sizeof(*fixtures); i++) {
+        char args[4096];
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"check\",\"symbol\":\"f\",%s,\"ensures\":\"result <= old(y)\"}",
+                 fixtures[i]);
+        char *out = cbm_verify(NULL, NULL, args);
+        ASSERT_NOT_NULL(out);
+        yyjson_doc *doc = yyjson_read(out, strlen(out), 0);
+        yyjson_val *root = yyjson_doc_get_root(doc);
+        ASSERT(yyjson_equals_str(yyjson_obj_get(root, "verdict"), "PROVEN"));
+        const char *cert = yyjson_get_str(yyjson_obj_get(root, "certificate"));
+        ASSERT_NOT_NULL(cert);
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"explain\",\"symbol\":\"f\",%s,\"ensures\":\"result <= "
+                 "old(y)\",\"certificate\":\"%s\"}",
+                 fixtures[i], cert);
+        ASSERT(verdict_is(NULL, args, "verdict", "PROVEN"));
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"replay\",\"symbol\":\"f\",%s,\"ensures\":\"result > "
+                 "y\",\"certificate\":\"%s\"}",
+                 fixtures[i], cert);
+        ASSERT(verdict_is(NULL, args, "status", "stale"));
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"check\",\"symbol\":\"f\",%s,\"ensures\":\"result >= 0\"}",
+                 fixtures[i]);
+        ASSERT(verdict_is(NULL, args, "verdict", "DISPROVEN"));
+        snprintf(args, sizeof(args),
+                 "{\"action\":\"check\",\"symbol\":\"f\",%s,\"requires\":\"x >= 0 && y >= "
+                 "0\",\"ensures\":\"result >= 0\"}",
+                 fixtures[i]);
+        ASSERT(verdict_is(NULL, args, "verdict", "PROVEN"));
+        yyjson_doc_free(doc);
+        cbm_free(CBM_MEM_CLASS_OTHER, out);
+    }
+    PASS();
+}
+
+TEST(verify_declines_ambiguous_request) {
+    const char *invalid[] = {
+        "{\"action\":\"check\",\"action\":\"capabilities\"}",
+        "{\"action\":\"check\\u0000x\"}",
+        "{\"action\":\"replay\",\"symbol\":\"f\"}",
+        "{\"action\":\"check\",\"language\":\"c\",\"symbol\":\"f\",\"source\":\"int f(int "
+        "x){return x;}\",\"ensures\":\"result == 0\",\"ensures\":\"result == x\"}",
+        "{\"action\":\"check\",\"language\":\"c\",\"symbol\":\"f\",\"source\":\"int f(int "
+        "x){return x;}\",\"ensures\":\"result == x && false\"}",
+        "{\"action\":\"check\",\"language\":\"c\",\"symbol\":\"f\",\"source\":\"int f(int "
+        "x){return x;}\",\"ensures\":\"result < 2147483648\"}",
+        "{\"action\":\"check\",\"language\":\"c\",\"symbol\":\"f\",\"source\":\"int f(int "
+        "x){return x;}\",\"requires\":\"x > 0 && x < 0\",\"ensures\":\"result >= 0\"}",
+        "{\"action\":\"check\",\"language\":\"c\",\"symbol\":\"f\",\"source\":\"int f(int "
+        "x){return x;}\",\"ensures\":\"result == x\",\"require\":\"x != 0\"}"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); i++)
+        ASSERT(verdict_is(NULL, invalid[i], "verdict", "UNKNOWN"));
+    PASS();
+}
+
+TEST(verify_indexed_snapshot) {
+    char *dir = th_mktempdir("cbm_hv");
+    ASSERT_NOT_NULL(dir);
+    const char *source = "int f(int x){return x;}\n";
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "f.c"), source), 0);
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "p", dir), CBM_STORE_OK);
+    cbm_project_t project = {0};
+    ASSERT_EQ(cbm_store_get_project(s, "p", &project), CBM_STORE_OK);
+    char digest[65];
+    cbm_sha256_hex(source, strlen(source), digest);
+    ASSERT_EQ(cbm_store_upsert_file_hash(s, "p", "f.c", digest, 0, (int64_t)strlen(source)),
+              CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {.project = "p",
+                                .generation = project.indexed_at,
+                                .index_mode = "full",
+                                .recorded_at = project.indexed_at,
+                                .recording_status = "complete",
+                                .hash_records_complete = true,
+                                .coverage_version = 5};
+    ASSERT_EQ(cbm_store_coverage_replace_ex(s, "p", NULL, 0, &meta), CBM_STORE_OK);
+    const char *request = "{\"action\":\"check\",\"language\":\"c\",\"file\":\"f.c\",\"symbol\":"
+                          "\"f\",\"ensures\":\"result == x\"}";
+    ASSERT(verdict_is(s, request, "verdict", "PROVEN"));
+    ASSERT_EQ(th_write_file(TH_PATH(dir, "f.c"), "int f(int x){return 0;}\n"), 0);
+    ASSERT(verdict_is(s, request, "status", "stale"));
+    safe_str_free(&project.root_path);
+    safe_str_free(&project.name);
+    safe_str_free(&project.indexed_at);
+    cbm_store_close(s);
+    ASSERT_EQ(th_rmtree(dir), 0);
+    PASS();
+}
+
+SUITE(verify) {
+    RUN_TEST(verify_profiles_and_source);
+    RUN_TEST(verify_conditional_fallback);
+    RUN_TEST(verify_parameter_drift);
+    RUN_TEST(verify_compare_invalid_contract);
+    RUN_TEST(verify_four_profiles_replay);
+    RUN_TEST(verify_declines_ambiguous_request);
+    RUN_TEST(verify_indexed_snapshot);
+}
