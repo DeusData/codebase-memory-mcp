@@ -10780,18 +10780,21 @@ static void install_kimi_durable_context(const cbm_agent_registry_context_t *reg
     }
 }
 
-static void install_rovo_durable_context(const char *home, bool force, bool dry_run) {
+/* Rovo Dev CLI reads AGENTS.md, skills and subagents from ~/.rovodev. Rovo CLI,
+ * its replacement, reads the same files from ~/.rovo and ignores ~/.rovodev. */
+static void install_rovo_durable_context(const char *home, const char *root, const char *label,
+                                         bool force, bool dry_run) {
     char instructions_path[CLI_BUF_1K];
     char skills_dir[CLI_BUF_1K];
     char agent_path[CLI_BUF_1K];
-    snprintf(instructions_path, sizeof(instructions_path), "%s/.rovodev/AGENTS.md", home);
-    snprintf(skills_dir, sizeof(skills_dir), "%s/.rovodev/skills", home);
-    snprintf(agent_path, sizeof(agent_path), "%s/.rovodev/subagents/codebase-memory.md", home);
-    install_managed_agent_instructions("Rovo Dev CLI", instructions_path, dry_run);
-    install_agent_skill("Rovo Dev CLI", skills_dir, force, dry_run);
+    snprintf(instructions_path, sizeof(instructions_path), "%s/%s/AGENTS.md", home, root);
+    snprintf(skills_dir, sizeof(skills_dir), "%s/%s/skills", home, root);
+    snprintf(agent_path, sizeof(agent_path), "%s/%s/subagents/codebase-memory.md", home, root);
+    install_managed_agent_instructions(label, instructions_path, dry_run);
+    install_agent_skill(label, skills_dir, force, dry_run);
     install_tiered_agent_profiles(
         (cbm_tiered_profile_set_t){
-            .label = "Rovo Dev CLI",
+            .label = label,
             .verify_path = agent_path,
             .legacy_verify_content = legacy_rovo_verify_agent_content,
             .dialect = CBM_GRAPH_DIALECT_ROVO,
@@ -10966,7 +10969,9 @@ static void install_agent_client_registry(const char *home, const char *binary_p
         } else if (profile->id == CBM_AGENT_CLIENT_GITLAB_DUO) {
             install_gitlab_durable_context(&registry, binary_path, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_ROVO_DEV) {
-            install_rovo_durable_context(home, force, dry_run);
+            install_rovo_durable_context(home, ".rovodev", profile->display_name, force, dry_run);
+        } else if (profile->id == CBM_AGENT_CLIENT_ROVO) {
+            install_rovo_durable_context(home, ".rovo", profile->display_name, force, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_AMP) {
             install_amp_durable_context(home, force, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_DEVIN) {
@@ -13492,18 +13497,19 @@ static void uninstall_kimi_durable_context(const cbm_agent_registry_context_t *r
     uninstall_agent_skill("Kimi Code CLI", skills_dir, dry_run);
 }
 
-static void uninstall_rovo_durable_context(const char *home, bool dry_run) {
+static void uninstall_rovo_durable_context(const char *home, const char *root, const char *label,
+                                           bool dry_run) {
     char instructions_path[CLI_BUF_1K];
     char skills_dir[CLI_BUF_1K];
     char agent_path[CLI_BUF_1K];
-    snprintf(instructions_path, sizeof(instructions_path), "%s/.rovodev/AGENTS.md", home);
-    snprintf(skills_dir, sizeof(skills_dir), "%s/.rovodev/skills", home);
-    snprintf(agent_path, sizeof(agent_path), "%s/.rovodev/subagents/codebase-memory.md", home);
-    uninstall_managed_agent_instructions("Rovo Dev CLI", instructions_path, dry_run);
-    uninstall_agent_skill("Rovo Dev CLI", skills_dir, dry_run);
+    snprintf(instructions_path, sizeof(instructions_path), "%s/%s/AGENTS.md", home, root);
+    snprintf(skills_dir, sizeof(skills_dir), "%s/%s/skills", home, root);
+    snprintf(agent_path, sizeof(agent_path), "%s/%s/subagents/codebase-memory.md", home, root);
+    uninstall_managed_agent_instructions(label, instructions_path, dry_run);
+    uninstall_agent_skill(label, skills_dir, dry_run);
     uninstall_tiered_agent_profiles(
         (cbm_tiered_profile_set_t){
-            .label = "Rovo Dev CLI",
+            .label = label,
             .verify_path = agent_path,
             .legacy_verify_content = legacy_rovo_verify_agent_content,
             .dialect = CBM_GRAPH_DIALECT_ROVO,
@@ -13642,7 +13648,9 @@ static void uninstall_agent_client_registry(const char *home, const char *binary
         } else if (profile->id == CBM_AGENT_CLIENT_GITLAB_DUO) {
             uninstall_gitlab_durable_context(&registry, binary_path, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_ROVO_DEV) {
-            uninstall_rovo_durable_context(home, dry_run);
+            uninstall_rovo_durable_context(home, ".rovodev", profile->display_name, dry_run);
+        } else if (profile->id == CBM_AGENT_CLIENT_ROVO) {
+            uninstall_rovo_durable_context(home, ".rovo", profile->display_name, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_AMP) {
             uninstall_amp_durable_context(home, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_DEVIN) {
