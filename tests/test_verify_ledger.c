@@ -405,6 +405,85 @@ static bool counted(yyjson_val *obj, const char *key, int expected) {
     return yyjson_is_int(field) && yyjson_get_sint(field) == expected;
 }
 
+/* An edge edit can change the truth of an absence claim even when the
+ * manifest is byte-identical. Compare a warm replay with a fresh check. */
+static yyjson_doc *graph_batch(cbm_store_t *store, const char *path, const char *run, int want) {
+    char input[2048];
+    snprintf(input, sizeof(input),
+             "{%s,\"claims\":[" CHAIN
+             "{\"id\":\"a\",\"request\":{\"action\":\"check\",\"rule\":\"no_path\","
+             "\"edge_type\":\"CALLS\",\"from\":\"A\",\"to\":\"T\"}},"
+             "{\"id\":\"d\",\"request\":" GOOD_CHECK "}]}",
+             run);
+    int status = -1;
+    char *result = hv_ledger_run(path, input, store, "p", &status);
+    yyjson_doc *doc = result && status == want ? yyjson_read(result, strlen(result), 0) : NULL;
+    if (!doc)
+        printf("graph batch exit %d: %s\n", status, result ? result : "(null)");
+    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    return doc;
+}
+
+static bool same_claims(yyjson_val *warm, yyjson_val *fresh) {
+    yyjson_val *rows = yyjson_obj_get(warm, "claims");
+    yyjson_val *other = yyjson_obj_get(fresh, "claims");
+    if (yyjson_arr_size(rows) != 4 || yyjson_arr_size(other) != 4)
+        return false;
+    const char *keys[] = {"id", "verdict", "status", "eligible", "binding"};
+    for (size_t i = 0; i < 4; i++) {
+        yyjson_val *a = yyjson_arr_get(rows, i);
+        yyjson_val *b = yyjson_arr_get(other, i);
+        for (size_t k = 0; k < sizeof(keys) / sizeof(*keys); k++) {
+            if (!yyjson_equals(yyjson_obj_get(a, keys[k]), yyjson_obj_get(b, keys[k])))
+                return false;
+        }
+    }
+    return true;
+}
+
+TEST(verify_ledger_graph_edit_matches_clean_run) {
+    char *dir = th_mktempdir("cbm_hv");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "graph-edit.db");
+    cbm_store_t *store = cbm_store_open_memory();
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ(cbm_store_upsert_project(store, "p", "."), CBM_STORE_OK);
+    cbm_node_t n = {.project = "p", .name = "A", .qualified_name = "A", .label = "Function"};
+    int64_t a = cbm_store_upsert_node(store, &n);
+    n.name = n.qualified_name = "T";
+    int64_t t = cbm_store_upsert_node(store, &n);
+    ASSERT(a > 0 && t > 0);
+    cbm_edge_t reverse = {.project = "p", .source_id = t, .target_id = a, .type = "CALLS"};
+    ASSERT(cbm_store_insert_edge(store, &reverse) > 0);
+    yyjson_doc *base = graph_batch(store, path, "\"run\":\"base\"", 0);
+    ASSERT_NOT_NULL(base);
+    yyjson_doc *same = graph_batch(store, path, "\"run\":\"same\",\"base\":\"base\"", 0);
+    ASSERT_NOT_NULL(same);
+    ASSERT(counted(yyjson_doc_get_root(same), "replayed", 4));
+    cbm_edge_t edge = {.project = "p", .source_id = a, .target_id = t, .type = "CALLS"};
+    ASSERT(cbm_store_insert_edge(store, &edge) > 0);
+    yyjson_doc *warm = graph_batch(store, path, "\"run\":\"edit\",\"base\":\"same\"", 1);
+    yyjson_doc *fresh = graph_batch(store, path, "\"run\":\"fresh\"", 1);
+    yyjson_val *root = yyjson_doc_get_root(warm);
+    yyjson_val *score = yyjson_obj_get(root, "scorecard");
+    yyjson_val *changes = yyjson_obj_get(score, "changes");
+    bool matches = same_claims(root, yyjson_doc_get_root(fresh)) &&
+                   counted(score, "dependency_invalidations", 2) &&
+                   counted(score, "replay_successes", 1) && counted(score, "eligible", 1);
+    bool breakdown = counted(changes, "regressed", 1) &&
+                     counted(changes, "dependency_blocked", 2) &&
+                     counted(changes, "preserved", 1) && yyjson_obj_size(changes) == 3;
+    yyjson_doc_free(fresh);
+    yyjson_doc_free(warm);
+    yyjson_doc_free(same);
+    yyjson_doc_free(base);
+    cbm_store_close(store);
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT(matches);
+    ASSERT(breakdown);
+    PASS();
+}
+
 static int persisted_bytes(const char *path, const char *run) {
     sqlite3 *db = NULL;
     sqlite3_stmt *st = NULL;
@@ -569,6 +648,7 @@ TEST(verify_ledger_scorecard_drift_and_missing_cache) {
 }
 
 SUITE(verify_ledger) {
+    RUN_TEST(verify_ledger_graph_edit_matches_clean_run);
     RUN_TEST(verify_ledger_scorecard_cold_warm_and_mutations);
     RUN_TEST(verify_ledger_scorecard_drift_and_missing_cache);
     RUN_TEST(verify_ledger_graph_policy);

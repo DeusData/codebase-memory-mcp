@@ -32,7 +32,7 @@ typedef struct {
 } claim;
 
 typedef struct {
-    yyjson_mut_val *statuses, *unknown_by_status, *subjects;
+    yyjson_mut_val *statuses, *unknown_by_status, *subjects, *changes;
     int proven, refuted, unknown, unreported_subjects;
     int replay_attempts, dependency_invalidations;
     int policy_drift, assumption_drift;
@@ -518,7 +518,8 @@ static bool record_result(batch *b, const evaluation *e, yyjson_val *o) {
     s->unreported_subjects += !subject;
     s->policy_drift += eq(e->change, "policy_drift");
     s->assumption_drift += eq(e->change, "assumption_drift");
-    return tally(b, s->statuses, e->status) && (!subject || tally(b, s->subjects, subject)) &&
+    return tally(b, s->changes, e->change) && tally(b, s->statuses, e->status) &&
+           (!subject || tally(b, s->subjects, subject)) &&
            (!eq(e->verdict, "UNKNOWN") || tally(b, s->unknown_by_status, e->status));
 }
 
@@ -752,6 +753,7 @@ static bool publish_scorecard(batch *b, yyjson_mut_val *root) {
            yyjson_mut_obj_add_int(d, o, "proven", s->proven) &&
            yyjson_mut_obj_add_int(d, o, "refuted", s->refuted) &&
            yyjson_mut_obj_add_int(d, o, "unknown", s->unknown) &&
+           yyjson_mut_obj_add_val(d, o, "changes", s->changes) &&
            yyjson_mut_obj_add_val(d, o, "statuses", s->statuses) &&
            yyjson_mut_obj_add_val(d, o, "unknown_by_status", s->unknown_by_status) &&
            yyjson_mut_obj_add_val(d, o, "subjects", s->subjects) &&
@@ -783,12 +785,14 @@ static char *execute(batch *b, const char *path) {
     }
     b->rows = yyjson_mut_obj_add_arr(b->out, root, "claims");
     b->removed = yyjson_mut_obj_add_arr(b->out, root, "removed");
+    b->score.changes = yyjson_mut_obj(b->out);
     b->score.statuses = yyjson_mut_obj(b->out);
     b->score.unknown_by_status = yyjson_mut_obj(b->out);
     b->score.subjects = yyjson_mut_obj(b->out);
     b->error = "ledger_unavailable_or_incompatible";
-    if (!b->rows || !b->removed || !b->score.statuses || !b->score.unknown_by_status ||
-        !b->score.subjects || (!b->ephemeral && !open_ledger(b, path, false)))
+    if (!b->rows || !b->removed || !b->score.changes || !b->score.statuses ||
+        !b->score.unknown_by_status || !b->score.subjects ||
+        (!b->ephemeral && !open_ledger(b, path, false)))
         return NULL;
     b->error = "missing_or_incomplete_base";
     if (!baseline(b))

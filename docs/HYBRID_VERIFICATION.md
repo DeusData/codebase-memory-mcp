@@ -486,6 +486,8 @@ An export reports `verified: false`. Exit code zero confirms retrieval only. To 
 
 The `scorecard` counts requested, proven, refuted and unknown claims before policy checks. `eligible` counts proofs that also meet policy and dependency requirements. The legacy top-level `proven` count equals `scorecard.eligible`. `blocked` counts claims with an ineligible dependency. `statuses`, `unknown_by_status` and `subjects` describe final responses. `unreported_subjects` counts responses without a resolved subject.
 
+Read `scorecard.changes` to distinguish a broken guarantee from its downstream effects. It counts the final `change` label of each requested claim exactly once. For example, `{"regressed":1,"dependency_blocked":2,"preserved":1}` means one previously proven claim now has a counterexample, two other claims depend on an ineligible result, and one proof still holds. Only observed labels appear. Missing baseline claims are counted separately in `removed`.
+
 Compare `replay_attempts` to `replay_successes`. A stale certificate can trigger a fresh proof. `dependency_invalidations` counts each otherwise reusable claim skipped because a direct or transitive dependency changed. `policy_drift` takes precedence over `assumption_drift`. `removed` counts missing requirements and `evidence_bytes` counts stored proof and witness bytes. The ledger conservatively flags edited contract text, even if a separate substitution check proves compatibility.
 
 ## Native proof reference
