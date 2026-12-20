@@ -1549,6 +1549,7 @@ mkdir -p "$FAKE_HOME/.codebuddy"
 mkdir -p "$FAKE_HOME/.bob/rules"
 mkdir -p "$FAKE_HOME/.pochi"
 mkdir -p "$FAKE_HOME/.rovodev"
+mkdir -p "$FAKE_HOME/.rovo"
 mkdir -p "$FAKE_HOME/.aws/amazonq"
 CUSTOM_KIMI_HOME="$FAKE_HOME/vendor-kimi"
 ROO_CFG="$FAKE_HOME/explicit/roo.json"
@@ -1597,6 +1598,10 @@ ROVO_MCP="$FAKE_HOME/.rovodev/mcp.json"
 ROVO_INSTRUCTIONS="$FAKE_HOME/.rovodev/AGENTS.md"
 ROVO_SKILL="$FAKE_HOME/.rovodev/skills/codebase-memory/SKILL.md"
 ROVO_AGENT="$FAKE_HOME/.rovodev/subagents/codebase-memory.md"
+ROVO_CLI_MCP="$FAKE_HOME/.rovo/mcp.json"
+ROVO_CLI_INSTRUCTIONS="$FAKE_HOME/.rovo/AGENTS.md"
+ROVO_CLI_SKILL="$FAKE_HOME/.rovo/skills/codebase-memory/SKILL.md"
+ROVO_CLI_AGENT="$FAKE_HOME/.rovo/subagents/codebase-memory.md"
 AMAZON_Q_MCP="$FAKE_HOME/.aws/amazonq/default.json"
 mkdir -p "$GITLAB_DIR" "$(dirname "$GITLAB_HOOKS")" "$DEVIN_DIR"
 mkdir -p "$FAKE_HOME/.local/bin"
@@ -1644,6 +1649,7 @@ echo '# Personal Bob guidance' > "$BOB_RULE"
 printf '{\n  // Personal Pochi setting\n  "keep": "pochi"\n}\n' > "$POCHI_MCP"
 echo '# Personal Pochi guidance' > "$POCHI_INSTRUCTIONS"
 echo '# Personal Rovo guidance' > "$ROVO_INSTRUCTIONS"
+echo '# Personal Rovo CLI guidance' > "$ROVO_CLI_INSTRUCTIONS"
 
 # Run install — override platform config dirs so cbm_app_config_dir() and
 # cbm_app_local_dir() resolve to FAKE_HOME paths on all platforms.
@@ -3025,6 +3031,22 @@ if ! path_match "$ROVO_CMD" "$SELF_PATH" ||
 fi
 echo "OK 8au: Rovo MCP + global memory + skill/handoff agent"
 
+# 8au-i: Rovo CLI reads the same files from ~/.rovo and ignores ~/.rovodev, so
+# it gets its own copy of each. Its event hooks would live in ~/.rovo/config.yml,
+# which install must not create.
+ROVO_CLI_CMD=$(json_get "$ROVO_CLI_MCP" "d['mcpServers']['codebase-memory-mcp']['command']")
+if ! path_match "$ROVO_CLI_CMD" "$SELF_PATH" ||
+   ! grep -q '^# Personal Rovo CLI guidance$' "$ROVO_CLI_INSTRUCTIONS" 2>/dev/null ||
+   ! grep -q 'search_graph' "$ROVO_CLI_INSTRUCTIONS" 2>/dev/null ||
+   ! grep -q 'Sessions and Subagents' "$ROVO_CLI_SKILL" 2>/dev/null ||
+   ! grep -q 'parent agent' "$ROVO_CLI_AGENT" 2>/dev/null ||
+   [ -e "$FAKE_HOME/.rovo/hooks.json" ] ||
+   [ -e "$FAKE_HOME/.rovo/config.yml" ]; then
+  echo "FAIL 8au-i: Rovo CLI MCP, global memory, skill, or handoff agent under ~/.rovo is incomplete"
+  exit 1
+fi
+echo "OK 8au-i: Rovo CLI MCP + global memory + skill/handoff agent under ~/.rovo"
+
 # 8av: The dedicated Amazon Q IDE page uses root default.json. Existing
 # agents/default.json and mcp.json remain compatibility fallbacks.
 AMAZON_Q_CMD=$(json_get "$AMAZON_Q_MCP" "d['mcpServers']['codebase-memory-mcp']['command']")
@@ -3064,6 +3086,7 @@ assert_tier_profile_set "Qoder" "$FAKE_HOME/.qoder/agents" ".md" "direct"
 assert_tier_profile_set "CodeBuddy" "$FAKE_HOME/.codebuddy/agents" ".md" "direct"
 assert_tier_profile_set "Pochi" "$FAKE_HOME/.pochi/agents" ".md" "handoff"
 assert_tier_profile_set "Rovo" "$FAKE_HOME/.rovodev/subagents" ".md" "handoff"
+assert_tier_profile_set "Rovo CLI" "$FAKE_HOME/.rovo/subagents" ".md" "handoff"
 assert_tier_profile_set "Grok" "$FAKE_HOME/.grok/agents" ".md" "direct"
 echo "OK 8aw: all supported Scout/Verify/Auditor profile sets"
 
@@ -3248,6 +3271,7 @@ for SPEC in \
   "$BOB_SHELL_MCP|mcpServers" \
   "$JUNIE_MCP|mcpServers" \
   "$ROVO_MCP|mcpServers" \
+  "$ROVO_CLI_MCP|mcpServers" \
   "$AMAZON_Q_MCP|mcpServers" \
   "$ROO_CFG|mcpServers" \
   "$FAKE_HOME/.openhands/mcp.json|mcpServers" \
@@ -3387,6 +3411,7 @@ for CONTEXT_FILE in \
   "$BOB_RULE" \
   "$POCHI_INSTRUCTIONS" \
   "$ROVO_INSTRUCTIONS" \
+  "$ROVO_CLI_INSTRUCTIONS" \
   "$CUSTOM_KIMI_HOME/AGENTS.md" \
   "$PI_INSTRUCTIONS"; do
   if grep -q 'codebase-memory-mcp:start' "$CONTEXT_FILE" 2>/dev/null; then
@@ -3402,7 +3427,8 @@ if ! grep -q '^# Personal Devin guidance$' "$DEVIN_INSTRUCTIONS" 2>/dev/null ||
    ! grep -q '^# Personal CodeBuddy guidance$' "$CODEBUDDY_INSTRUCTIONS" 2>/dev/null ||
    ! grep -q '^# Personal Bob guidance$' "$BOB_RULE" 2>/dev/null ||
    ! grep -q '^# Personal Pochi guidance$' "$POCHI_INSTRUCTIONS" 2>/dev/null ||
-   ! grep -q '^# Personal Rovo guidance$' "$ROVO_INSTRUCTIONS" 2>/dev/null; then
+   ! grep -q '^# Personal Rovo guidance$' "$ROVO_INSTRUCTIONS" 2>/dev/null ||
+   ! grep -q '^# Personal Rovo CLI guidance$' "$ROVO_CLI_INSTRUCTIONS" 2>/dev/null; then
   echo "FAIL 9m-i: uninstall lost foreign durable instructions"
   exit 1
 fi
@@ -3417,6 +3443,7 @@ if [ -d "$FAKE_HOME/.claude/skills/codebase-memory" ] ||
    [ -d "$FAKE_HOME/.pi/agent/skills/codebase-memory" ] ||
    [ -d "$FAKE_HOME/.junie/skills/codebase-memory" ] ||
    [ -d "$FAKE_HOME/.rovodev/skills/codebase-memory" ] ||
+   [ -d "$FAKE_HOME/.rovo/skills/codebase-memory" ] ||
    [ -d "$FAKE_HOME/.copilot/skills/codebase-memory" ] ||
    [ -d "$FAKE_HOME/.vibe/skills/codebase-memory" ] ||
    [ -d "$FAKE_HOME/.grok/skills/codebase-memory" ] ||
@@ -3427,6 +3454,7 @@ if [ -d "$FAKE_HOME/.claude/skills/codebase-memory" ] ||
    [ -e "$QODER_AGENT" ] ||
    [ -e "$JUNIE_AGENT" ] ||
    [ -e "$ROVO_AGENT" ] ||
+   [ -e "$ROVO_CLI_AGENT" ] ||
    [ -e "$KIRO_AGENT" ] ||
    [ -e "$CLAUDE_AGENT" ] ||
    [ -e "$FACTORY_AGENT" ] ||
@@ -3463,6 +3491,7 @@ assert_tier_profile_set_removed "Qoder" "$FAKE_HOME/.qoder/agents" ".md"
 assert_tier_profile_set_removed "CodeBuddy" "$FAKE_HOME/.codebuddy/agents" ".md"
 assert_tier_profile_set_removed "Pochi" "$FAKE_HOME/.pochi/agents" ".md"
 assert_tier_profile_set_removed "Rovo" "$FAKE_HOME/.rovodev/subagents" ".md"
+assert_tier_profile_set_removed "Rovo CLI" "$FAKE_HOME/.rovo/subagents" ".md"
 echo "OK 9n-i: all owned Scout/Verify/Auditor profile sets removed"
 
 echo ""
