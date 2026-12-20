@@ -8678,6 +8678,7 @@ TEST(cli_supported_agent_surfaces_match_installers) {
         "Qoder CLI",
         "Kimi Code CLI",
         "GitLab Duo CLI",
+        "Rovo CLI",
         "Rovo Dev CLI",
         "Amp",
         "Devin CLI / Local",
@@ -8697,16 +8698,16 @@ TEST(cli_supported_agent_surfaces_match_installers) {
         "agentty",
         "MiniMax Code",
     };
-    ASSERT_EQ(sizeof(required_agents) / sizeof(required_agents[0]), 47U);
+    ASSERT_EQ(sizeof(required_agents) / sizeof(required_agents[0]), 48U);
     /* The table-driven registry must carry agentty too — the legacy detector no
      * longer knows about it. */
     ASSERT_NOT_NULL(cbm_agent_client_by_stable_id("agentty"));
     char *data = read_test_file_alloc("README.md");
     if (!data)
         FAIL("could not read README.md for supported-agent contract");
-    if (!strstr(data, "47 supported automatic/conditional client surfaces")) {
+    if (!strstr(data, "48 supported automatic/conditional client surfaces")) {
         free(data);
-        FAIL("README must describe all 47 automatic/conditional client surfaces accurately");
+        FAIL("README must describe all 48 automatic/conditional client surfaces accurately");
     }
     for (size_t i = 0; i < sizeof(required_agents) / sizeof(required_agents[0]); i++) {
         if (!strstr(data, required_agents[i])) {
@@ -8719,9 +8720,9 @@ TEST(cli_supported_agent_surfaces_match_installers) {
     data = read_test_file_alloc("pkg/npm/README.md");
     if (!data)
         FAIL("could not read npm README for supported-agent contract");
-    if (!strstr(data, "47 supported automatic/conditional client surfaces")) {
+    if (!strstr(data, "48 supported automatic/conditional client surfaces")) {
         free(data);
-        FAIL("npm README must describe all 47 automatic/conditional client surfaces accurately");
+        FAIL("npm README must describe all 48 automatic/conditional client surfaces accurately");
     }
     for (size_t i = 0; i < sizeof(required_agents) / sizeof(required_agents[0]); i++) {
         if (!strstr(data, required_agents[i])) {
@@ -8734,9 +8735,9 @@ TEST(cli_supported_agent_surfaces_match_installers) {
     data = read_test_file_alloc("docs/index.html");
     if (!data)
         FAIL("could not read docs/index.html for supported-agent contract");
-    if (!strstr(data, "configures 47 automatic/conditional client surfaces")) {
+    if (!strstr(data, "configures 48 automatic/conditional client surfaces")) {
         free(data);
-        FAIL("landing page must describe all 47 automatic/conditional client surfaces accurately");
+        FAIL("landing page must describe all 48 automatic/conditional client surfaces accurately");
     }
     for (size_t i = 0; i < sizeof(required_agents) / sizeof(required_agents[0]); i++) {
         if (!strstr(data, required_agents[i])) {
@@ -8755,7 +8756,7 @@ TEST(cli_supported_agent_surfaces_match_installers) {
             FAIL("CLI help must list every automatic/conditional client surface");
         }
     }
-    if (!strstr(data, "Supported automatic/conditional client surfaces (47)")) {
+    if (!strstr(data, "Supported automatic/conditional client surfaces (48)")) {
         free(data);
         FAIL("CLI help must not describe all conditional surfaces as auto-detected");
     }
@@ -8764,10 +8765,10 @@ TEST(cli_supported_agent_surfaces_match_installers) {
     data = read_test_file_alloc("docs/llms.txt");
     if (!data)
         FAIL("could not read docs/llms.txt for supported-agent contract");
-    if (!strstr(data, "47 automatic/conditional client surfaces") ||
-        !strstr(data, "41 automatically detected") || !strstr(data, "6 conditional/explicit")) {
+    if (!strstr(data, "48 automatic/conditional client surfaces") ||
+        !strstr(data, "42 automatically detected") || !strstr(data, "6 conditional/explicit")) {
         free(data);
-        FAIL("llms.txt must describe the 47-surface 41+6 support matrix accurately");
+        FAIL("llms.txt must describe the 48-surface 42+6 support matrix accurately");
     }
     for (size_t i = 0; i < sizeof(required_agents) / sizeof(required_agents[0]); i++) {
         if (!strstr(data, required_agents[i])) {
@@ -10735,6 +10736,103 @@ TEST(cli_rovo_installs_documented_global_memory) {
     test_rmdir_r(tmpdir);
     if (!plan_ok || !plan_clean || !installed || !cleaned)
         FAIL("Rovo must install and exactly remove managed global AGENTS.md memory");
+    PASS();
+}
+
+/* Rovo CLI, which replaces Rovo Dev CLI, reads mcp.json, AGENTS.md, skills and
+ * subagents from ~/.rovo and ignores ~/.rovodev. Rovo Dev CLI users keep their
+ * ~/.rovodev setup, and a machine with both gets both. */
+TEST(cli_rovo_cli_installs_into_rovo_home) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-rovo-cli-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+
+    char *saved_home = save_test_env("HOME");
+    char *saved_path = save_test_env("PATH");
+    char *saved_cache = save_test_env("CBM_CACHE_DIR");
+    cbm_setenv("HOME", tmpdir, 1);
+    cbm_setenv("PATH", tmpdir, 1);
+
+    char rovo_dir[512];
+    char rovodev_dir[512];
+    char binary[512];
+    snprintf(rovo_dir, sizeof(rovo_dir), "%s/.rovo", tmpdir);
+    snprintf(rovodev_dir, sizeof(rovodev_dir), "%s/.rovodev", tmpdir);
+#ifdef _WIN32
+    snprintf(binary, sizeof(binary), "%s/.local/bin/codebase-memory-mcp.exe", tmpdir);
+#else
+    snprintf(binary, sizeof(binary), "%s/.local/bin/codebase-memory-mcp", tmpdir);
+#endif
+    test_mkdirp(rovo_dir);
+    write_test_file(binary, "");
+    char rovo_mcp[640];
+    char rovo_memory[640];
+    char rovo_skill[640];
+    char rovo_agent[640];
+    char rovodev_mcp[640];
+    snprintf(rovo_mcp, sizeof(rovo_mcp), "%s/mcp.json", rovo_dir);
+    snprintf(rovo_memory, sizeof(rovo_memory), "%s/AGENTS.md", rovo_dir);
+    snprintf(rovo_skill, sizeof(rovo_skill), "%s/skills/codebase-memory/SKILL.md", rovo_dir);
+    snprintf(rovo_agent, sizeof(rovo_agent), "%s/subagents/codebase-memory.md", rovo_dir);
+    snprintf(rovodev_mcp, sizeof(rovodev_mcp), "%s/mcp.json", rovodev_dir);
+    const char *personal = "# Personal Rovo memory\n";
+    write_test_file(rovo_mcp, "{\"mcpServers\":{\"other-mcp\":{\"command\":\"/opt/other\"}}}\n");
+    write_test_file(rovo_memory, personal);
+
+    /* Only ~/.rovo: everything lands there and ~/.rovodev is not created. */
+    cbm_install_agent_configs(tmpdir, binary, false, false);
+    struct stat state;
+    const char *const mcp_markers[] = {"other-mcp", "codebase-memory-mcp", binary,
+                                       "\"transport\": \"stdio\""};
+    char *memory_installed = read_test_file_alloc(rovo_memory);
+    bool installed = test_file_contains_all(rovo_mcp, mcp_markers, 4) && memory_installed &&
+                     strstr(memory_installed, personal) &&
+                     strstr(memory_installed, "search_graph") && stat(rovo_skill, &state) == 0 &&
+                     stat(rovo_agent, &state) == 0;
+    free(memory_installed);
+    bool rovodev_untouched = stat(rovodev_dir, &state) != 0;
+
+    char *argv[] = {"uninstall", "--yes"};
+    int uninstall_rc = cli_test_cmd_uninstall(2, argv);
+    char *mcp_after = read_test_file_alloc(rovo_mcp);
+    char *memory_after = read_test_file_alloc(rovo_memory);
+    bool removed = uninstall_rc == 0 && mcp_after && strstr(mcp_after, "other-mcp") &&
+                   !strstr(mcp_after, "codebase-memory-mcp") && memory_after &&
+                   strcmp(memory_after, personal) == 0 && stat(rovo_skill, &state) != 0 &&
+                   stat(rovo_agent, &state) != 0;
+    free(mcp_after);
+    free(memory_after);
+
+    /* Both roots: Rovo CLI and Rovo Dev CLI each get their own entry. */
+    test_mkdirp(rovodev_dir);
+    cbm_install_agent_configs(tmpdir, binary, false, false);
+    const char *const entry_markers[] = {"codebase-memory-mcp", binary};
+    bool both_installed = test_file_contains_all(rovo_mcp, entry_markers, 2) &&
+                          test_file_contains_all(rovodev_mcp, entry_markers, 2);
+    int second_uninstall_rc = cli_test_cmd_uninstall(2, argv);
+    char *rovo_after = read_test_file_alloc(rovo_mcp);
+    char *rovodev_after = read_test_file_alloc(rovodev_mcp);
+    bool both_removed = second_uninstall_rc == 0 && rovo_after &&
+                        !strstr(rovo_after, "codebase-memory-mcp") &&
+                        (!rovodev_after || !strstr(rovodev_after, "codebase-memory-mcp"));
+    free(rovo_after);
+    free(rovodev_after);
+
+    restore_test_env("HOME", saved_home);
+    restore_test_env("PATH", saved_path);
+    restore_test_env("CBM_CACHE_DIR", saved_cache);
+    test_rmdir_r(tmpdir);
+
+    if (!installed)
+        FAIL("install must write the Rovo CLI MCP entry, AGENTS.md, skill and subagent "
+             "under ~/.rovo");
+    if (!rovodev_untouched)
+        FAIL("install must not create ~/.rovodev for a Rovo CLI-only machine");
+    if (!removed)
+        FAIL("uninstall must remove only the managed Rovo CLI files from ~/.rovo");
+    if (!both_installed || !both_removed)
+        FAIL("Rovo CLI and Rovo Dev CLI must each be configured and cleaned up on their own root");
     PASS();
 }
 
@@ -22580,6 +22678,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_grok_mcp_preserves_foreign_table);
     RUN_TEST(cli_junie_current_durable_context_contract);
     RUN_TEST(cli_rovo_installs_documented_global_memory);
+    RUN_TEST(cli_rovo_cli_installs_into_rovo_home);
     RUN_TEST(cli_hermes_stable_shell_context_contract);
     RUN_TEST(cli_hermes_hook_reinstalls_after_uninstall_empties_hooks);
     RUN_TEST(cli_hermes_hook_cycle_keeps_foreign_pre_llm_hook);
