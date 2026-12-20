@@ -3597,7 +3597,6 @@ static const char *extract_positional_url(CBMExtractCtx *ctx, TSNode arg, const 
     return NULL;
 }
 
-// Extract URL/topic from keyword or positional args.
 /* sarama's NewConsumerGroup / NewConsumerGroupFromClient take a consumer group
  * ID, never a topic (#2539). True for such a call on a package this file
  * imports from a sarama module, under whatever name. A project package's
@@ -3631,6 +3630,7 @@ static bool go_consumer_group_id_call(const CBMExtractCtx *ctx, const char *call
     return false;
 }
 
+// Extract URL/topic from keyword or positional args.
 static const char *extract_url_or_topic_arg(CBMExtractCtx *ctx, TSNode args,
                                             const char *callee_name) {
     url_context_t uc = {callee_name, -1};
