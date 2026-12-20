@@ -4197,7 +4197,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         }
         if (target_node && source_node->id != target_node->id &&
             (cbm_suppress_cross_language_suffix_match(lang, target_node->file_path, res.strategy) ||
-             cbm_pipeline_lua_private(lang, rel, target_node))) {
+             cbm_pipeline_file_private(lang, rel, target_node, res.strategy))) {
             /* #725: same guard as pass_calls.c — do not emit a suffix_match
              * CALLS edge across a language boundary. A route registration
              * behind the refused binding still gets its Route. */
@@ -4401,7 +4401,7 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
              * bind a reference across a language boundary. Mirrors the
              * sequential twin (pass_usages.c). */
             if (tgt && (cbm_suppress_cross_language_ref(lang, tgt->file_path) ||
-                        cbm_pipeline_lua_private(lang, rel, tgt))) {
+                        cbm_pipeline_file_private(lang, rel, tgt, res.strategy))) {
                 continue;
             }
             /* #1942/#1962/#2666: a bare Go or C reference can never denote

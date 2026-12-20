@@ -5384,6 +5384,187 @@ TEST(crossfile_module_identity) {
     PASS();
 }
 
+TEST(crossfile_sourced_functions) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "client.sh", "source ./kit.sh\nrun() { deliver; missing; }\n");
+    tmb_write(dir, "kit.sh", "deliver() { :; }\n");
+    tmb_write(dir, "kits.sh", "deliver() { :; }\nmissing() { :; }\n");
+    tmb_write(dir, "consumer.R", "source(\"data.R\")\nrun <- function() { store(); absent() }\n");
+    tmb_write(dir, "data.R", "store <- function() { 1 }\n");
+    tmb_write(dir, "dataset.R", "store <- function() { 1 }\nabsent <- function() { 1 }\n");
+    tmb_write(dir, "both.sh", "source ./kit.sh\nsource ./kits.sh\nrun() { deliver; }\n");
+    tmb_write(dir, "own.sh", "source ./kit.sh\ndeliver() { :; }\nrun() { deliver; }\n");
+    tmb_write(
+        dir, "sub.sh",
+        "main() { (\n . $(dirname $0)/kit.sh\n deliver\n); deliver; }\nother() { deliver; }\n");
+    tmb_write(dir, "repeat.sh", "one() { . ./kit.sh; deliver; }\ntwo() { . ./kit.sh; deliver; }\n");
+    tmb_write(dir, "beside.sh", ". $(dirname $0)/kit.sh\nrun() { deliver; }\n");
+    tmb_write(dir, "variable.sh",
+              "BASE=\"$(cd -- \"$(dirname -- \"$0\")\" && pwd)\" || exit 1\n# comment\n"
+              ". \"$BASE/kit.sh\"\nrun() { deliver; }\n");
+    tmb_write(dir, "reassigned.sh",
+              "BASE=\"$(dirname \"$0\")\"\nBASE=elsewhere\n"
+              ". \"$BASE/kit.sh\"\nrun() { deliver; }\n");
+    tmb_write(dir, "literal.sh", ". '$(dirname $0)/kit.sh'\nrun() { deliver; }\n");
+    tmb_write(dir, "later.sh", "run() { deliver; }\nsource ./kit.sh\n");
+    tmb_write(dir, "dynamic.sh", "source \"$file\"\nrun() { missing; }\n");
+    tmb_write(dir, "package.R", "library(dataset)\nrun <- function() { absent() }\n");
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                      "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+                      "AND t.file_path=?2 AND t.name IN ('deliver','missing','store','absent')";
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int sh = tmb_int(db, sql, "client.sh", "kit.sh");
+        int r = tmb_int(db, sql, "consumer.R", "data.R");
+        int own = tmb_int(db, sql, "own.sh", "own.sh");
+        int repeated = tmb_int(db, sql, "repeat.sh", "kit.sh");
+        int relative = tmb_int(db, sql, "beside.sh", "kit.sh") +
+                       tmb_int(db, sql, "variable.sh", "kit.sh") +
+                       tmb_int(db, sql, "sub.sh", "kit.sh");
+        int bad =
+            tmb_int(db, sql, "client.sh", "kits.sh") + tmb_int(db, sql, "consumer.R", "dataset.R") +
+            tmb_int(db, sql, "both.sh", "kit.sh") + tmb_int(db, sql, "both.sh", "kits.sh") +
+            tmb_int(db, sql, "own.sh", "kit.sh") + tmb_int(db, sql, "later.sh", "kit.sh") +
+            tmb_int(db, sql, "reassigned.sh", "kit.sh") + tmb_int(db, sql, "literal.sh", "kit.sh") +
+            tmb_int(db, sql, "dynamic.sh", "kits.sh") + tmb_int(db, sql, "package.R", "dataset.R");
+        if (rc || (parallel && workers <= 1) || sh != 1 || r != 1 || own != 1 || relative != 3 ||
+            repeated != 2 || bad) {
+            printf("\n source workers=%d sh=%d r=%d local=%d relative=%d repeated=%d wrong=%d\n",
+                   workers, sh, r, own, relative, repeated, bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_c_internal_linkage) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "client.c",
+              "#include \"api.h\"\nstatic void own(void) {}\n"
+              "void run(void) { deliver(); buried(); missing(); own(); external(); }\n");
+    tmb_write(dir, "api.h",
+              "#include \"inner.h\"\nstatic inline void deliver(void) {}\nvoid external(void);\n");
+    tmb_write(dir, "inner.h", "static inline void buried(void) {}\n");
+    tmb_write(dir, "other.c",
+              "static inline void deliver(void) {}\nstatic void missing(void) {}\n"
+              "static inline void buried(void) {}\nvoid external(void) {}\n");
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                      "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path='client.c' "
+                      "AND t.file_path=?1 AND (?2 IS NULL OR t.name=?2)";
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int direct = tmb_int(db, sql, "api.h", "deliver");
+        int nested = tmb_int(db, sql, "inner.h", "buried");
+        int own = tmb_int(db, sql, "client.c", "own");
+        int external = tmb_int(db, sql, "other.c", "external");
+        int bad = tmb_int(db, sql, "other.c", NULL) - external;
+        if (rc || (parallel && workers <= 1) || direct != 1 || nested != 1 || own != 1 ||
+            external != 1 || bad) {
+            printf("\n C workers=%d direct=%d nested=%d own=%d external=%d wrong=%d\n", workers,
+                   direct, nested, own, external, bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_scala_receiver) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "Provider.scala", "package lib\nclass Client { def send(): Unit = {} }\n");
+    tmb_write(dir, "Other.scala",
+              "package other\nclass Client { def send(): Unit = {}; def missing(): Unit = {} }\n");
+    tmb_write(dir, "Use.scala",
+              "package app\nimport lib.Client\nobject App {\n"
+              "def run(item: Client): Unit = {item.send()}\n"
+              "def bad(item: Client): Unit = {item.missing()}\n}\n");
+    const char *sql =
+        "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+        "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path='Use.scala' "
+        "AND t.file_path=?1 AND (?2 IS NULL OR t.name=?2)";
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int good = tmb_int(db, sql, "Provider.scala", "send");
+        int bad = tmb_int(db, sql, "Other.scala", NULL);
+        if (rc || (parallel && workers <= 1) || good != 1 || bad) {
+            printf("\n Scala workers=%d imported=%d wrong=%d\n", workers, good, bad);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_member_invocations) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "app.d",
+              "module app;\nimport kit : Client;\n"
+              "void run(Client item){item.send();}\n");
+    tmb_write(dir, "kit.d", "module kit;\nclass Client {void available(){}}\n");
+    tmb_write(dir, "decoy.d", "module decoy;\nclass Client {void send(){}}\n");
+    tmb_write(dir, "use.dart", "import 'api.dart';\nvoid run(Client item){item.submit();}\n");
+    tmb_write(dir, "api.dart", "class Client {void available() {}}\n");
+    tmb_write(dir, "other.dart", "class Client {void submit() {} void available() {}}\n");
+    tmb_write(dir, "valid.dart", "import 'api.dart';\nvoid run(Client item){item.available();}\n");
+    tmb_write(dir, "hidden.dart",
+              "import 'api.dart' hide Client;\nvoid run(Client item){item.available();}\n");
+    tmb_write(dir, "conflict.dart",
+              "import 'api.dart';\nimport 'other.dart';\n"
+              "void run(Client item){item.available();}\n");
+    const char *calls = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                        "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+                        "AND t.name='available' AND t.file_path=?2";
+    const char *sql =
+        "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+        "nodes t ON t.id=e.target_id WHERE e.type IN ('CALLS','USAGE','CALL_REFERENCE') "
+        "AND s.file_path=?1 AND t.file_path=?2";
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int d = tmb_int(db, sql, "app.d", "decoy.d");
+        int dart = tmb_int(db, sql, "use.dart", "other.dart");
+        int good = tmb_int(db, calls, "valid.dart", "api.dart");
+        dart += tmb_int(db, calls, "valid.dart", "other.dart") +
+                tmb_int(db, calls, "hidden.dart", "api.dart") +
+                tmb_int(db, calls, "conflict.dart", "api.dart") +
+                tmb_int(db, calls, "conflict.dart", "other.dart");
+        if (rc || (parallel && workers <= 1) || d || dart || good != 1) {
+            printf("\n member workers=%d wrong D=%d Dart=%d valid=%d\n", workers, d, dart, good);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_haskell_modules) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -7066,6 +7247,10 @@ SUITE(registry) {
     RUN_TEST(crossfile_deploy);
     RUN_TEST(crossfile_qualified_type);
     RUN_TEST(crossfile_module_identity);
+    RUN_TEST(crossfile_sourced_functions);
+    RUN_TEST(crossfile_c_internal_linkage);
+    RUN_TEST(crossfile_scala_receiver);
+    RUN_TEST(crossfile_member_invocations);
     RUN_TEST(crossfile_haskell_modules);
     RUN_TEST(crossfile_named_exports);
     RUN_TEST(crossfile_bare_call);

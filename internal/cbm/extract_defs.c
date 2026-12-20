@@ -9289,6 +9289,8 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     def.end_line = ts_node_end_point(def_end_node(ctx->language, node)).row + TS_LINE_OFFSET;
     def.lines = (int)(def.end_line - def.start_line + TS_LINE_OFFSET);
     def.is_exported = def_is_exported(ctx, node, name);
+    if (ctx->language == CBM_LANG_C && cbm_c_func_is_static(node))
+        def.is_exported = false;
     if (ctx->language == CBM_LANG_ERLANG) {
         TSNode args = ts_node_child_by_field_name(node, TS_FIELD("args"));
         if (!ts_node_is_null(args)) {

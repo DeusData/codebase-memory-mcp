@@ -1597,7 +1597,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * Store.commit() call to a JS function named commit (or a Bash main
      * to a Python main). Drop that weak cross-language edge. */
     if (cbm_suppress_cross_language_suffix_match(lang, target_node->file_path, res.strategy) ||
-        cbm_pipeline_lua_private(lang, rel, target_node)) {
+        cbm_pipeline_file_private(lang, rel, target_node, res.strategy)) {
         /* Refusing the binding leaves the callee unresolved, and an
          * unresolved route-registration callee is still a registration:
          * `Route::get('/x', ...)` beside a JS `get`, `app.get('/x', h)`

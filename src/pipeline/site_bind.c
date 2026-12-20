@@ -2607,7 +2607,9 @@ typedef struct sb_header {
     const cbm_gbuf_node_t *file;
     const char *prefix;
     uint32_t pos;
+    uint32_t end;
     struct sb_header *next;
+    struct sb_header *other_scope;
 } sb_header_t;
 
 struct sb_headers {
@@ -2653,9 +2655,31 @@ static bool sb_header_scope(cbm_site_file_t *sf) {
     for (int i = 0; i < sf->result->imports.count; i++) {
         const CBMImport *imp = &sf->result->imports.items[i];
         const cbm_gbuf_node_t *file = cbm_pipeline_quoted_header(sf->ctx, sf->rel, imp);
+        if (imp->kind == CBM_IMPORT_KIND_SOURCE &&
+            (imp->vis != CBM_VIS_OPEN || !file ||
+             cbm_suppress_cross_language_ref(sf->lang, file->file_path)))
+            return false;
         sb_header_t *prior = h->last;
         if (!sb_header_add(h, project, file, imp->start_byte))
             return false;
+        if (imp->kind == CBM_IMPORT_KIND_SOURCE) {
+            /* One provider can be sourced independently in several functions.
+             * Keep the file unique for ambiguity checks, with all its scopes. */
+            sb_header_t *entry = cbm_ht_get(h->seen, file->file_path);
+            if (!entry || !strcmp(file->file_path, sf->rel))
+                return false;
+            if (prior == h->last) {
+                sb_header_t *scope = cbm_arena_calloc(&h->arena, sizeof(*scope));
+                if (!scope)
+                    return false;
+                scope->other_scope = entry->other_scope;
+                entry->other_scope = scope;
+                entry = scope;
+                entry->pos = imp->start_byte;
+            }
+            entry->end = imp->scope_end_byte;
+            continue;
+        }
         for (sb_header_t *p = prior ? prior->next : h->first; p; p = p->next) {
             const cbm_gbuf_edge_t **edges = NULL;
             int n = 0;
@@ -2725,6 +2749,67 @@ static cbm_site_answer_t sb_cpp_type(cbm_site_file_t *sf, const CBMUsage *usage)
     return target ? sb_proven(sf, target) : blocked;
 }
 
+static bool sb_script(CBMLanguage lang) {
+    return lang == CBM_LANG_BASH || lang == CBM_LANG_ZSH || lang == CBM_LANG_R;
+}
+
+/* source opens the script's top-level names. Resolve the whole name (R names
+ * can contain dots) and require the exact file as well as its module prefix.
+ * File order alone cannot disambiguate two providers of the same name. */
+static cbm_site_answer_t sb_included_function(cbm_site_file_t *sf, const char *name, uint32_t pos) {
+    cbm_site_answer_t blocked = {.verdict = CBM_SITE_BLOCKED};
+    if (!sf->ctx || !sf->graph || !sf->result->module_qn || !name || !*name)
+        return sb_no_answer();
+    char qn[SB_PATH_BUF];
+    int n = snprintf(qn, sizeof(qn), "%s.%s", sf->result->module_qn, name);
+    if (n <= 0 || (size_t)n >= sizeof(qn))
+        return blocked;
+    const cbm_gbuf_node_t *local = cbm_gbuf_find_named_by_qn(sf->graph, qn);
+    if (local && local->file_path && !strcmp(local->file_path, sf->rel))
+        return sb_no_answer();
+    const cbm_gbuf_node_t **candidates = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_by_name(sf->graph, name, &candidates, &count) || !count)
+        return sf->lang == CBM_LANG_C ? sb_no_answer() : blocked;
+    if (!sb_header_scope(sf))
+        return blocked;
+    const cbm_gbuf_node_t *target = NULL;
+    /* Probe the smaller of the exact name bucket and the include list.
+     * The seen map also contains the importing file as a cycle sentinel. */
+    bool by_name = (size_t)count < cbm_ht_count(sf->headers->seen);
+    sb_header_t *next = sf->headers->first;
+    for (int i = 0; by_name ? i < count : next != NULL; i++) {
+        const cbm_gbuf_node_t *hit = by_name ? candidates[i] : NULL;
+        const sb_header_t *entry = next;
+        if (by_name) {
+            if (!hit->file_path || !strcmp(hit->file_path, sf->rel))
+                continue;
+            entry = cbm_ht_get(sf->headers->seen, hit->file_path);
+        } else {
+            next = next->next;
+        }
+        const sb_header_t *scope = entry;
+        while (scope && (scope->pos >= pos || (scope->end && pos >= scope->end)))
+            scope = scope->other_scope;
+        if (!scope)
+            continue;
+        n = snprintf(qn, sizeof(qn), "%s.%s", entry->prefix, name);
+        if (n <= 0 || (size_t)n >= sizeof(qn))
+            return blocked;
+        if (!by_name)
+            hit = cbm_gbuf_find_named_by_qn(sf->graph, qn);
+        if (!hit || !hit->file_path || strcmp(hit->file_path, entry->file->file_path) ||
+            strcmp(hit->qualified_name, qn))
+            continue;
+        if (target || strcmp(hit->label, "Function"))
+            return blocked;
+        target = hit;
+    }
+    if (!target && sf->lang == CBM_LANG_C)
+        return sb_no_answer();
+    return target ? sb_proven(sf, target) : blocked;
+}
+
 static bool sb_has_module_binding(const cbm_site_file_t *sf, const char *name) {
     if (sf->lang == CBM_LANG_LUA) {
         const char *sep = name ? strrchr(name, '.') : NULL;
@@ -2755,6 +2840,47 @@ static cbm_site_answer_t sb_receiver(cbm_site_file_t *sf, const char *scope, con
     return answer;
 }
 
+/* Only a single, unrestricted local import can supply the owner here.
+ * Reject missing or ambiguous declarations before the bare-name chain. */
+static cbm_site_answer_t sb_dart_parameter_call(cbm_site_file_t *sf, const CBMCall *call) {
+    cbm_site_answer_t blocked = {.verdict = CBM_SITE_BLOCKED};
+    const char *type = cbm_registry_receiver_type(call->enclosing_func_qn, call->callee_name,
+                                                  call->site_start_byte, false);
+    if (!type || *type == '_' || sb_dart_parse_error(sf->result) ||
+        sf->result->imports.count != 1 || !sf->ctx || !sf->graph || !sf->result->module_qn)
+        return blocked;
+    const char *member = strchr(call->callee_name, '.') + 1;
+    if (*member == '_')
+        return blocked;
+    CBMImport imp = sf->result->imports.items[0];
+    if (imp.vis != CBM_VIS_OPEN)
+        return blocked;
+    char qn[SB_PATH_BUF];
+    int n = snprintf(qn, sizeof(qn), "%s.%s", sf->result->module_qn, type);
+    if (n <= 0 || (size_t)n >= sizeof(qn) || cbm_gbuf_find_named_by_qn(sf->graph, qn))
+        return blocked;
+    imp.kind = CBM_IMPORT_KIND_SOURCE;
+    const char *path = cbm_pipeline_quoted_path(sf->ctx, sf->rel, &imp);
+    if (!path || cbm_language_for_filename(path) != CBM_LANG_DART)
+        return blocked;
+    CBMArena arena;
+    cbm_arena_init_lazy(&arena, CBM_SZ_4K);
+    const char *owner_qn = cbm_fqn_compute(&arena, sf->ctx->project_name, path, type);
+    const cbm_gbuf_node_t *owner = owner_qn ? cbm_gbuf_find_named_by_qn(sf->graph, owner_qn) : NULL;
+    cbm_arena_destroy(&arena);
+    if (!owner || !owner->file_path || strcmp(owner->file_path, path) ||
+        !sb_dart_class_like(owner->label))
+        return blocked;
+    n = snprintf(qn, sizeof(qn), "%s.%s", owner->qualified_name, member);
+    if (n <= 0 || (size_t)n >= sizeof(qn))
+        return blocked;
+    const cbm_gbuf_node_t *target = cbm_gbuf_find_named_by_qn(sf->graph, qn);
+    if (!target || !target->file_path || strcmp(target->file_path, path) ||
+        strcmp(target->label, "Method"))
+        return blocked;
+    return sb_proven(sf, target);
+}
+
 cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall *call,
                                               const cbm_gbuf_node_t *source) {
     if (!sf || !call || !source || !sf->result) {
@@ -2768,13 +2894,27 @@ cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall
                          (int)(call - sf->result->calls.items), true);
     }
 #endif
+    if (sb_script(sf->lang) ||
+        (sf->lang == CBM_LANG_C && sf->result->imports.count && call->callee_name &&
+         !call->callee_is_locally_bound && call->source_origin == CBM_SOURCE_ORIGIN_RAW &&
+         !strpbrk(call->callee_name, ".->(")))
+        return sb_included_function(sf, call->callee_name, call->site_start_byte);
     /* Dart's branch stands first on purpose; the two cannot both hold today:
      * Dart has no closure row, so `active` is false for a Dart file. */
     if (sf->lang == CBM_LANG_DART) {
+        if (call->is_method && call->callee_not_bare && call->callee_name &&
+            strchr(call->callee_name, '.'))
+            return sb_dart_parameter_call(sf, call);
         return sb_dart_call(sf, call);
     }
     if (sf->active && sf->symbol) {
-        return sb_scala_call(sf, call, source);
+        cbm_site_answer_t answer = sb_scala_call(sf, call, source);
+        if (answer.verdict != CBM_SITE_NO_ANSWER ||
+            !cbm_registry_receiver_type(call->enclosing_func_qn, call->callee_name,
+                                        call->site_start_byte, true))
+            return answer;
+        return sb_receiver(sf, call->enclosing_func_qn, call->callee_name, call->site_start_byte,
+                           true);
     }
     if (sf->lang == CBM_LANG_PYTHON) {
         const cbm_gbuf_node_t *target = NULL;
@@ -2852,6 +2992,11 @@ cbm_site_answer_t cbm_pipeline_site_bind_usage(cbm_site_file_t *sf, const CBMUsa
                          cbm_gbuf_find_by_qn(sf->graph, g_marks[mark].target), index, false);
     }
 #endif
+    if (sb_script(sf->lang) ||
+        (sf->lang == CBM_LANG_C && sf->result->imports.count &&
+         usage->kind == CBM_USAGE_CALL_REFERENCE && !usage->is_member_access &&
+         usage->source_origin == CBM_SOURCE_ORIGIN_RAW))
+        return sb_included_function(sf, usage->ref_name, usage->site_start_byte);
     if ((sf->lang == CBM_LANG_HASKELL || sf->lang == CBM_LANG_LUA) &&
         usage->semantic_reference_local_shadow && sb_has_module_binding(sf, usage->ref_name))
         return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};

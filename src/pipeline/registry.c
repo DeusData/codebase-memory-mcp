@@ -1206,6 +1206,27 @@ static bool rust_self_field(const cbm_gbuf_t *graph, const char *scope, const ch
     return true;
 }
 
+/* A language-specific resolver can require a direct imported receiver
+ * before asking the shared resolver to supersede its own no-answer. */
+const char *cbm_registry_receiver_type(const char *scope, const char *name, uint32_t pos,
+                                       bool imported) {
+    const char *dot = name ? strchr(name, '.') : NULL;
+    if (!scope || !receivers || !dot || dot == name || !dot[1] || strchr(dot + 1, '.'))
+        return NULL;
+    char key[CBM_SZ_1K];
+    int n = snprintf(key, sizeof(key), "%s\n%.*s", scope, (int)(dot - name), name);
+    if (n <= 0 || (size_t)n >= sizeof(key))
+        return NULL;
+    const CBMTypeAssign *fact = cbm_ht_get(receivers, key);
+    if (!fact || fact == &duplicate_receiver || !fact->declared_receiver || !fact->type_name ||
+        strchr(fact->type_name, '.') || pos < fact->decl_end_byte || pos >= fact->scope_end_byte)
+        return NULL;
+    if (imported &&
+        cbm_import_lookup(_import_map_cache, fact->type_name).state == CBM_IMPORT_UNBOUND)
+        return NULL;
+    return fact->type_name;
+}
+
 /* Returns true when the qualifier is accounted for, even on a miss. A
  * missing, inaccessible or ambiguous target cannot license a name guess. */
 bool cbm_registry_receiver_target(const cbm_gbuf_t *graph, CBMLanguage lang, const char *scope,

@@ -2395,7 +2395,7 @@ static bool c_family_variant_lang(CBMLanguage lang) {
            lang == CBM_LANG_OBJC;
 }
 
-static bool func_is_static(TSNode func_node) {
+bool cbm_c_func_is_static(TSNode func_node) {
     uint32_t n = ts_node_child_count(func_node);
     for (uint32_t i = 0; i < n; i++) {
         TSNode child = ts_node_child(func_node, i);
@@ -2412,7 +2412,7 @@ const char *cbm_platform_neutral_qn(CBMArena *a, CBMLanguage lang, const char *p
                                     const char *rel_path, const char *name, const char *qn,
                                     TSNode func_node) {
     if (!c_family_variant_lang(lang) || !rel_path || !name || !name[0] || !qn ||
-        ts_node_is_null(func_node) || func_is_static(func_node)) {
+        ts_node_is_null(func_node) || cbm_c_func_is_static(func_node)) {
         return NULL;
     }
     char *plain = cbm_fqn_compute(a, project, rel_path, name);

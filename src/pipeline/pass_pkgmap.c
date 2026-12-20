@@ -2340,7 +2340,9 @@ static const cbm_gbuf_node_t *resolve_exact_file_node(const cbm_pipeline_ctx_t *
 const char *cbm_pipeline_quoted_path(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
                                      const CBMImport *imp) {
     if (!ctx || !ctx->indexed_files || !source_rel || !imp ||
-        imp->kind != CBM_IMPORT_KIND_QUOTED_HEADER || !imp->module_path)
+        (imp->kind != CBM_IMPORT_KIND_QUOTED_HEADER &&
+         (imp->kind != CBM_IMPORT_KIND_SOURCE || imp->vis != CBM_VIS_OPEN)) ||
+        !imp->module_path)
         return NULL;
     const char *slash = strrchr(source_rel, '/');
     const char *path = imp->module_path;
@@ -4363,8 +4365,14 @@ static const cbm_gbuf_node_t *lua_module(const cbm_gbuf_t *graph, const char *pr
 }
 
 /* Reject the selected target without promoting a second namesake. */
-bool cbm_pipeline_lua_private(CBMLanguage lang, const char *rel, const cbm_gbuf_node_t *target) {
-    return lang == CBM_LANG_LUA && rel && target && target->label &&
+bool cbm_pipeline_file_private(CBMLanguage lang, const char *rel, const cbm_gbuf_node_t *target,
+                               const char *strategy) {
+    /* A C header can supply a static definition within the translation
+     * unit. Only veto fallback guesses without include or typed evidence. */
+    if (lang == CBM_LANG_C && strategy && strcmp(strategy, "unique_name") &&
+        strcmp(strategy, "suffix_match"))
+        return false;
+    return (lang == CBM_LANG_LUA || lang == CBM_LANG_C) && rel && target && target->label &&
            !strcmp(target->label, "Function") && target->file_path &&
            strcmp(rel, target->file_path) && target->properties_json &&
            strstr(target->properties_json, "\"is_exported\":false");
@@ -4487,6 +4495,9 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
         return resolve_jvm_namespace_import(ctx, source_file_qn, imp, namespace_map, jvm_index,
                                             src_lang);
 
+    if (imp->kind == CBM_IMPORT_KIND_SOURCE) {
+        return cbm_pipeline_quoted_header(ctx, source_rel, imp);
+    }
     if (imp->kind == CBM_IMPORT_KIND_QUOTED_HEADER) {
         const cbm_gbuf_node_t *local = cbm_pipeline_quoted_header(ctx, source_rel, imp);
         if (local)

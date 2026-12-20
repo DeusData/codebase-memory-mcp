@@ -789,7 +789,8 @@ const char *cbm_pipeline_quoted_path(const cbm_pipeline_ctx_t *ctx, const char *
 const cbm_gbuf_node_t *cbm_pipeline_quoted_header(const cbm_pipeline_ctx_t *ctx,
                                                   const char *source_rel, const CBMImport *imp);
 
-bool cbm_pipeline_lua_private(CBMLanguage lang, const char *rel, const cbm_gbuf_node_t *target);
+bool cbm_pipeline_file_private(CBMLanguage lang, const char *rel, const cbm_gbuf_node_t *target,
+                               const char *strategy);
 void cbm_pipeline_lua_file_export(cbm_gbuf_t *graph, const cbm_gbuf_node_t *file,
                                   const CBMDefinition *module);
 

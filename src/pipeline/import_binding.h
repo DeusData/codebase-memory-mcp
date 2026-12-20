@@ -40,6 +40,9 @@ bool cbm_registry_python_instance(const cbm_gbuf_t *graph, const CBMCall *call,
 bool cbm_registry_php_owner_conflict(const cbm_gbuf_t *graph, const char *scope,
                                      const cbm_gbuf_node_t *method);
 
+const char *cbm_registry_receiver_type(const char *scope, const char *name, uint32_t pos,
+                                       bool imported);
+
 /* True means a bound receiver. A NULL target then forbids weaker guesses. */
 bool cbm_registry_receiver_target(const cbm_gbuf_t *graph, CBMLanguage lang, const char *scope,
                                   const char *name, uint32_t pos, bool call,

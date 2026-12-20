@@ -299,7 +299,7 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
              * bind a reference across a language boundary (the LSP-backed
              * semantic branch above is not affected). */
             if (tgt && (cbm_suppress_cross_language_ref(lang, tgt->file_path) ||
-                        cbm_pipeline_lua_private(lang, rel, tgt))) {
+                        cbm_pipeline_file_private(lang, rel, tgt, res.strategy))) {
                 continue;
             }
             /* #1942/#1962/#2666: a bare Go or C reference can never denote

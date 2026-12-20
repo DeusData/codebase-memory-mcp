@@ -2795,7 +2795,7 @@ static void parse_lua_imports(CBMExtractCtx *ctx) {
 
 // Emit an IMPORTS edge for a module path string (strips a trailing [symbols]
 // list and surrounding quotes; uses the last path segment as the local name).
-static void r_push_import(CBMExtractCtx *ctx, const char *raw) {
+static void r_push_import(CBMExtractCtx *ctx, const char *raw, const TSNode *source) {
     CBMArena *a = ctx->arena;
     if (!raw || !raw[0]) {
         return;
@@ -2818,6 +2818,13 @@ static void r_push_import(CBMExtractCtx *ctx, const char *raw) {
         return;
     }
     CBMImport imp = {.local_name = path_last(a, mod), .module_path = mod};
+    if (source) {
+        imp.kind = CBM_IMPORT_KIND_SOURCE;
+        imp.start_byte = ts_node_start_byte(*source);
+        if (ts_node_eq(ts_node_parent(*source), ctx->root) && (raw[0] == '"' || raw[0] == '\'') &&
+            raw[strlen(raw) - 1] == raw[0] && !bracket && !strchr(mod, '\\'))
+            imp.vis = CBM_VIS_OPEN;
+    }
     cbm_imports_push(&ctx->result->imports, a, imp);
 }
 
@@ -2845,7 +2852,7 @@ static void r_collect_imports(CBMExtractCtx *ctx, TSNode node) { // NOLINT(misc-
                         }
                         TSNode val = ts_node_child_by_field_name(arg, TS_FIELD("value"));
                         if (!ts_node_is_null(val)) {
-                            r_push_import(ctx, cbm_node_text(ctx->arena, val, ctx->source));
+                            r_push_import(ctx, cbm_node_text(ctx->arena, val, ctx->source), NULL);
                         }
                     }
                 }
@@ -2865,7 +2872,8 @@ static void r_collect_imports(CBMExtractCtx *ctx, TSNode node) { // NOLINT(misc-
                         }
                         TSNode val = ts_node_child_by_field_name(arg, TS_FIELD("value"));
                         if (!ts_node_is_null(val)) {
-                            r_push_import(ctx, cbm_node_text(ctx->arena, val, ctx->source));
+                            r_push_import(ctx, cbm_node_text(ctx->arena, val, ctx->source),
+                                          !strcmp(fname, "source") ? &node : NULL);
                         }
                         break; // first positional argument only
                     }
@@ -3261,6 +3269,17 @@ static void parse_dart_imports(CBMExtractCtx *ctx) {
             char *path = strip_quotes(a, cbm_node_text(a, uri, ctx->source));
             if (path && path[0]) {
                 CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
+                /* An export, prefix, conditional URI or show/hide clause cannot
+                 * establish an unrestricted local type binding. */
+                TSNode lib = cbm_find_child_by_kind(node, "library_import");
+                TSNode spec = ts_node_is_null(lib)
+                                  ? (TSNode){0}
+                                  : cbm_find_child_by_kind(lib, "import_specification");
+                if (!ts_node_is_null(spec) && !ts_node_has_error(node) &&
+                    ts_node_named_child_count(spec) == 1 &&
+                    ts_node_named_child_count(ts_node_named_child(spec, 0)) == 1 &&
+                    !strpbrk(path, "$:\\"))
+                    imp.vis = CBM_VIS_OPEN;
                 cbm_imports_push(&ctx->result->imports, a, imp);
             }
         }
@@ -4698,6 +4717,40 @@ static void parse_teal_imports(CBMExtractCtx *ctx) {
 // not an import: read as an import, `set -e` imported "set", which the import
 // resolver then bound to whatever project symbol is named set (a TSX method),
 // and every `set` call in the script followed it.
+/* Interpret only these literal script-directory idioms. No shell is run.
+ * A variable must be assigned by the immediately preceding statement, so
+ * conditionals, reassignment and unrelated expansions cannot supply a path. */
+static const char *shell_script_relative(CBMExtractCtx *ctx, TSNode command, const char *path) {
+    static const char *const direct[] = {"$(dirname $0)/", "$(dirname \"$0\")/",
+                                         "$(dirname -- \"$0\")/"};
+    for (size_t i = 0; i < sizeof(direct) / sizeof(direct[0]); i++) {
+        size_t n = strlen(direct[i]);
+        if (!strncmp(path, direct[i], n))
+            return path + n;
+    }
+    const char *slash = strchr(path, '/');
+    if (!slash || path[0] != '$' || slash <= path + 1)
+        return path;
+    TSNode prev = ts_node_prev_named_sibling(command);
+    while (!ts_node_is_null(prev) && !strcmp(ts_node_type(prev), "comment"))
+        prev = ts_node_prev_named_sibling(prev);
+    if (ts_node_is_null(prev) || ts_node_has_error(prev))
+        return path;
+    const char *assign = cbm_node_text(ctx->arena, prev, ctx->source);
+    size_t len = (size_t)(slash - path - 1);
+    if (!assign ||
+        strspn(path + 1, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") !=
+            len ||
+        strncmp(assign, path + 1, len) || assign[len] != '=')
+        return path;
+    const char *rhs = assign + len + 1;
+    if (!strcmp(rhs, "\"$(dirname \"$0\")\"") ||
+        !strcmp(rhs, "\"$(cd -- \"$(dirname -- \"$0\")\" && pwd)\"") ||
+        !strcmp(rhs, "\"$(cd -- \"$(dirname -- \"$0\")\" && pwd)\" || exit 1"))
+        return slash + 1;
+    return path;
+}
+
 static void parse_shell_source_imports(CBMExtractCtx *ctx) {
     CBMArena *a = ctx->arena;
     TSNodeStack stack;
@@ -4714,9 +4767,27 @@ static void parse_shell_source_imports(CBMExtractCtx *ctx) {
                     arg = ts_node_child_by_field_name(node, TS_FIELD("arguments"));
                 }
                 if (!ts_node_is_null(arg)) {
-                    char *mod = strip_quotes(a, cbm_node_text(a, arg, ctx->source));
+                    const char *raw = cbm_node_text(a, arg, ctx->source);
+                    const char *mod = raw ? strip_quotes(a, raw) : NULL;
+                    if (mod && *mod == '$' && raw[0] != '\'')
+                        mod = shell_script_relative(ctx, node, mod);
                     if (mod && mod[0]) {
-                        CBMImport imp = {.local_name = path_last(a, mod), .module_path = mod};
+                        CBMImport imp = {.local_name = path_last(a, mod),
+                                         .module_path = mod,
+                                         .kind = CBM_IMPORT_KIND_SOURCE,
+                                         .start_byte = ts_node_start_byte(node)};
+                        TSNode body = ts_node_parent(node);
+                        TSNode parent = ts_node_parent(body);
+                        bool function_body = !ts_node_is_null(parent) &&
+                                             !strcmp(ts_node_type(parent), "function_definition") &&
+                                             (!strcmp(ts_node_type(body), "compound_statement") ||
+                                              !strcmp(ts_node_type(body), "subshell"));
+                        bool subshell = !strcmp(ts_node_type(body), "subshell");
+                        if (function_body || subshell)
+                            imp.scope_end_byte = ts_node_end_byte(body);
+                        if ((function_body || subshell || ts_node_eq(body, ctx->root)) &&
+                            !strpbrk(mod, "$`*?[]{}\\~"))
+                            imp.vis = CBM_VIS_OPEN;
                         cbm_imports_push(&ctx->result->imports, a, imp);
                     }
                 }

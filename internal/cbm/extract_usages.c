@@ -235,6 +235,90 @@ static TSNode terminal_vhdl_identifier(TSNode node, int remaining_depth) {
                                                                                      : (TSNode){0};
 }
 
+/* A Dart top-level function's signature and body are siblings. For a
+ * single parameter and one direct invocation, there is no intervening
+ * statement that can rebind the receiver. Leave other bodies alone. */
+static bool dart_parameter_call(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    TSNode member = ts_node_parent(node);
+    if (ts_node_is_null(member) ||
+        strcmp(ts_node_type(member), "unconditional_assignable_selector"))
+        return false;
+    TSNode sel = ts_node_parent(member);
+    if (ts_node_is_null(sel) || strcmp(ts_node_type(sel), "selector"))
+        return false;
+    TSNode stmt = ts_node_parent(sel);
+    if (ts_node_is_null(stmt) || strcmp(ts_node_type(stmt), "expression_statement") ||
+        ts_node_named_child_count(stmt) != 3 || !ts_node_eq(ts_node_named_child(stmt, 1), sel))
+        return false;
+    TSNode receiver = ts_node_named_child(stmt, 0), args = ts_node_named_child(stmt, 2);
+    if (strcmp(ts_node_type(receiver), "identifier") || strcmp(ts_node_type(args), "selector") ||
+        ts_node_is_null(cbm_find_child_by_kind(args, "argument_part")))
+        return false;
+    TSNode block = ts_node_parent(stmt);
+    if (ts_node_is_null(block) || strcmp(ts_node_type(block), "block") ||
+        ts_node_named_child_count(block) != 1)
+        return false;
+    TSNode body = ts_node_parent(block);
+    if (ts_node_is_null(body) || strcmp(ts_node_type(body), "function_body") ||
+        !ts_node_eq(ts_node_parent(body), ctx->root) || ts_node_has_error(body))
+        return false;
+    TSNode fn = ts_node_prev_named_sibling(body);
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "function_signature") ||
+        ts_node_has_error(fn) || !ts_node_is_null(cbm_find_child_by_kind(fn, "type_parameters")))
+        return false;
+    TSNode list = cbm_find_child_by_kind(fn, "formal_parameter_list");
+    if (ts_node_is_null(list) || ts_node_named_child_count(list) != 1)
+        return false;
+    TSNode param = ts_node_named_child(list, 0);
+    if (strcmp(ts_node_type(param), "formal_parameter") || ts_node_named_child_count(param) != 2)
+        return false;
+    TSNode type = ts_node_named_child(param, 0), name = ts_node_named_child(param, 1);
+    if (strcmp(ts_node_type(type), "type_identifier") || strcmp(ts_node_type(name), "identifier"))
+        return false;
+    const char *var = cbm_node_text(ctx->arena, name, ctx->source);
+    const char *recv = cbm_node_text(ctx->arena, receiver, ctx->source);
+    const char *method = cbm_node_text(ctx->arena, node, ctx->source);
+    const char *scope = state->enclosing_func_qn;
+    if (!scope || !var || !recv || strcmp(var, recv) || !method || !strcmp(method, "call"))
+        return false;
+    CBMTypeAssign fact = {.var_name = var,
+                          .type_name = cbm_node_text(ctx->arena, type, ctx->source),
+                          .enclosing_func_qn = scope,
+                          .decl_end_byte = ts_node_end_byte(list),
+                          .scope_end_byte = ts_node_end_byte(node),
+                          .declared_receiver = true};
+    CBMCall call = {.callee_name = cbm_arena_sprintf(ctx->arena, "%s.%s", recv, method),
+                    .enclosing_func_qn = scope,
+                    .start_line = (int)ts_node_start_point(node).row + 1,
+                    .site_start_byte = ts_node_start_byte(receiver),
+                    .site_end_byte = ts_node_end_byte(node),
+                    .is_method = true,
+                    .callee_not_bare = true};
+    if (!fact.type_name || !call.callee_name)
+        return false;
+    cbm_typeassign_push(&ctx->result->type_assigns, ctx->arena, fact);
+    cbm_calls_push(&ctx->result->calls, ctx->arena, call);
+    return true;
+}
+
+/* D represents a dotted callee as a type. Its terminal identifier belongs
+ * to the call, never to an independent bare reference. */
+static bool is_invoked_member(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    if ((ctx->language != CBM_LANG_DLANG && ctx->language != CBM_LANG_DART) ||
+        strcmp(ts_node_type(node), "identifier"))
+        return false;
+    if (ctx->language == CBM_LANG_DART)
+        return dart_parameter_call(ctx, state, node);
+    TSNode parent = ts_node_parent(node);
+    if (ts_node_is_null(parent) || strcmp(ts_node_type(parent), "type"))
+        return false;
+    TSNode owner = ts_node_parent(parent);
+    return !ts_node_is_null(owner) && !strcmp(ts_node_type(owner), "call_expression") &&
+           ts_node_eq(ts_node_named_child(owner, 0), parent) &&
+           !ts_node_is_null(ts_node_prev_named_sibling(node)) &&
+           ts_node_end_byte(node) == ts_node_end_byte(parent);
+}
+
 // Dart and VHDL represent some calls as a callee node immediately followed by
 // the invocation node. The unified pre-order walk has already visited that
 // callee when the call descriptor is created, so suppress only the exact
@@ -3400,7 +3484,7 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
         }
         return;
     }
-    if (is_forward_sibling_callee(ctx->language, node)) {
+    if (is_forward_sibling_callee(ctx->language, node) || is_invoked_member(ctx, state, node)) {
         return;
     }
     if (is_call_argument_label_walk(node, state)) {

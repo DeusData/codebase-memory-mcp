@@ -599,6 +599,7 @@ typedef enum {
     CBM_IMPORT_KIND_TEMPLATE,      // CFML tag with a template attribute
     CBM_IMPORT_KIND_QUOTED_HEADER, // direct #include "path" at file scope
     CBM_IMPORT_KIND_LUA_FACTORY,   // local alias = require("module")()
+    CBM_IMPORT_KIND_SOURCE,        // Bash, Zsh and R source a script into the caller.
 } CBMImportKind;
 
 typedef struct {
@@ -608,6 +609,10 @@ typedef struct {
     bool local_name_synthesized;
     bool py_optional_module; /* Guarded receiver. Require a matching .py module. */
     bool py_module_alias;    /* import a.b as c binds the entire module, unlike import a.b. */
+    /* What the row makes visible (CBM_VIS_*; 0: the language's default, as
+     * before). Scala: an OPEN row's module_path is the prefix whose members
+     * it brings, NAMED binds local_name to module_path. */
+    uint8_t vis;
     /* Byte offset of the import statement in the source, recorded by the
      * spec-driven import parser (parse_spec_imports); 0 where no parser sets
      * it. Scope facts (CBMScopeEvent INCLUDE) find their row by it. Fills
@@ -628,10 +633,7 @@ typedef struct {
      * of them; NULL when none. */
     const char **hidden;
     int hidden_count;
-    /* What the row makes visible (CBM_VIS_*; 0: the language's default, as
-     * before). Scala: an OPEN row's module_path is the prefix whose members
-     * it brings, NAMED binds local_name to module_path. */
-    uint8_t vis;
+    uint32_t scope_end_byte; /* exclusive end for a source inside a shell function */
 } CBMImport;
 
 /* CBMImport.vis */

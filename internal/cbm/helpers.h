@@ -40,6 +40,7 @@ int cbm_classify_string(const char *str, int len);
 
 // Check if a name is exported per language convention.
 bool cbm_is_exported(const char *name, CBMLanguage lang);
+bool cbm_c_func_is_static(TSNode func_node);
 
 // Check if a file is a test file based on path and language.
 bool cbm_is_test_file(const char *rel_path, CBMLanguage lang);
