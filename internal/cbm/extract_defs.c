@@ -4379,9 +4379,17 @@ static bool jvm_cs_is_exported(TSNode decl, const char *source, CBMLanguage lang
            strcmp(ok, "annotation_type_declaration") == 0;
 }
 
+static bool d_restricted(TSNode decl) {
+    return !ts_node_is_null(cbm_find_child_by_kind(decl, "private")) ||
+           !ts_node_is_null(cbm_find_child_by_kind(decl, "protected")) ||
+           !ts_node_is_null(cbm_find_child_by_kind(decl, "package"));
+}
+
 /* is_exported of a definition declared by `decl`: Java and C# read the access
  * keywords. Lua local functions are private to the file. */
 static bool def_is_exported(const CBMExtractCtx *ctx, TSNode decl, const char *name) {
+    if (ctx->language == CBM_LANG_DLANG && d_restricted(decl))
+        return false;
     if (ctx->language == CBM_LANG_LUA && !strcmp(ts_node_type(decl), "function_declaration") &&
         !ts_node_is_null(cbm_find_child_by_kind(decl, "local")))
         return false;
@@ -9279,7 +9287,8 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def.qualified_name = cbm_arena_sprintf(a, "%s.%s", ctx->enclosing_class_qn, qn_name);
     }
     def.label = "Function";
-    if (ctx->language == CBM_LANG_ZIG && ctx->enclosing_class_qn) {
+    if ((ctx->language == CBM_LANG_ZIG || ctx->language == CBM_LANG_DLANG) &&
+        ctx->enclosing_class_qn) {
         def.label = "Method";
         def.parent_class = ctx->enclosing_class_qn;
         def.qualified_name = cbm_arena_sprintf(a, "%s.%s", ctx->enclosing_class_qn, qn_name);
@@ -16369,7 +16378,8 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const char 
     if (ctx->language == CBM_LANG_ZIG) {
         name_node = cbm_zig_container_name(node);
     }
-    if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJC) {
+    if (ts_node_is_null(name_node) &&
+        (ctx->language == CBM_LANG_OBJC || ctx->language == CBM_LANG_DLANG)) {
         name_node = cbm_find_child_by_kind(node, "identifier");
     }
     if (ts_node_is_null(name_node)) {
@@ -16966,18 +16976,71 @@ static void recover_kotlin_error_classes(CBMExtractCtx *ctx, TSNode err_node) {
     }
 }
 
+/* D flattens access blocks into sibling tokens. A section changes the
+ * default until another section or the closing brace. An aggregate starts
+ * a fresh public scope, even when its owner is private. */
+typedef struct d_access {
+    struct d_access *outer;
+    bool hidden;
+    bool next_hidden;
+} d_access_t;
+
+static bool d_access_step(CBMExtractCtx *ctx, d_access_t **access, TSNode node, const char *kind) {
+    d_access_t *scope = *access;
+    bool section = !strcmp(kind, "attribute_declaration");
+    if (section || !strcmp(kind, "private") || !strcmp(kind, "protected") ||
+        !strcmp(kind, "package") || !strcmp(kind, "public")) {
+        bool hidden = section ? d_restricted(node) : strcmp(kind, "public") != 0;
+        if (section && (hidden || !ts_node_is_null(cbm_find_child_by_kind(node, "public"))))
+            scope->hidden = hidden;
+        scope->next_hidden = section ? scope->hidden : hidden;
+    } else if (!strcmp(kind, "aggregate_body")) {
+        scope->next_hidden = false;
+    } else if (!strcmp(kind, "{")) {
+        d_access_t *inner =
+            cbm_arena_alloc(ctx->scratch ? ctx->scratch : ctx->arena, sizeof(*inner));
+        if (!inner)
+            return false;
+        *inner = (d_access_t){scope, scope->next_hidden, scope->next_hidden};
+        scope->next_hidden = scope->hidden;
+        *access = inner;
+    } else if (!strcmp(kind, "}") && scope->outer) {
+        *access = scope->outer;
+    }
+    return true;
+}
+
+static void d_apply_access(CBMExtractCtx *ctx, const d_access_t *scope, TSNode node, int before) {
+    if (ctx->language == CBM_LANG_DLANG && scope->hidden &&
+        ts_node_is_null(cbm_find_child_by_kind(node, "public"))) {
+        for (int i = before; i < ctx->result->defs.count; i++)
+            ctx->result->defs.items[i].is_exported = false;
+    }
+}
+
 static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, int depth_unused) {
     (void)depth_unused;
     wd_stack_t s = {0};
     s.path = ctx->rel_path;
     s.arena = ctx->scratch;
     wd_push(&s, root, ctx->enclosing_class_qn);
+    d_access_t d_module = {0};
+    d_access_t *access = &d_module;
 
     while (s.top > 0) {
         walk_defs_frame_t frame = s.data[--s.top];
         TSNode node = frame.node;
         ctx->enclosing_class_qn = frame.enclosing_class_qn;
         const char *kind = ts_node_type(node);
+
+        if (ctx->language == CBM_LANG_DLANG) {
+            if (!d_access_step(ctx, &access, node, kind)) {
+                s.failed = true;
+                break;
+            }
+            if (!strcmp(kind, "attribute_declaration"))
+                continue;
+        }
 
         /* Kotlin: recover class/object declarations the grammar lost inside an
          * ERROR node (companion-object-with-delegation, inner-class-with-base).
@@ -17086,7 +17149,9 @@ static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, 
                     }
                     continue;
                 }
+                int before = ctx->result->defs.count;
                 extract_func_def(ctx, node, spec);
+                d_apply_access(ctx, access, node, before);
                 // Most languages stop here. JS/TS (and Wolfram) descend into the
                 // function body so NESTED named definitions are also captured —
                 // e.g. arrow methods of an object literal returned from a factory
@@ -17140,7 +17205,9 @@ static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, 
         }
 
         if (cbm_kind_in_set(node, spec->class_node_types)) {
+            int before = ctx->result->defs.count;
             extract_class_def(ctx, node, spec);
+            d_apply_access(ctx, access, node, before);
             const char *new_enclosing = compute_class_qn(ctx, node, frame.enclosing_class_qn);
             push_class_body_children(node, spec, &s, new_enclosing, ctx);
             if (ctx->language == CBM_LANG_PYTHON && new_enclosing != frame.enclosing_class_qn) {

@@ -18,6 +18,8 @@
 #include "pipeline/pass_lsp_cross.h"
 #include "discover/discover.h"
 #include "cbm.h"
+#include "lang_specs.h"
+#include "tree_sitter/api.h"
 #include "helpers.h" /* cbm_fqn_module_source_lang */
 #include "foundation/arena.h"
 #include "foundation/compat.h"
@@ -3502,6 +3504,61 @@ static void namespace_record_target(CBMHashTable *map, const char *key, const ch
     cbm_free(CBM_MEM_CLASS_OTHER, value);
 }
 
+/* A .mli is the body of a signature. The vendored implementation
+ * grammar parses it inside a module type declaration. Only direct value
+ * specifications are visible. Never descend into a nested signature or
+ * publish a partial parse. Build this table once before the worker pass. */
+static void ocaml_interface(CBMHashTable *map, const cbm_file_info_t *file) {
+    if (!map || !file->path || !file->rel_path || !ends_with(file->rel_path, ".mli"))
+        return;
+    int len = 0;
+    char *source = pkgmap_read_file(file->path, &len);
+    if (!source)
+        return;
+    CBMArena arena;
+    cbm_arena_init_lazy(&arena, CBM_SZ_4K);
+    const char *wrapped =
+        strlen(source) == (size_t)len
+            ? cbm_arena_sprintf(&arena, "module type Interface = sig\n%s\nend\n", source)
+            : NULL;
+    cbm_free(CBM_MEM_CLASS_EXTRACT, source);
+    TSParser *parser = ts_parser_new();
+    TSTree *tree =
+        wrapped && parser && ts_parser_set_language(parser, cbm_ts_language(CBM_LANG_OCAML))
+            ? ts_parser_parse_string(parser, NULL, wrapped, (uint32_t)strlen(wrapped))
+            : NULL;
+    if (tree) {
+        TSNode root = ts_tree_root_node(tree);
+        TSNode sig = {0};
+        if (!ts_node_has_error(root) && ts_node_named_child_count(root) == 1)
+            sig = cbm_find_child_by_kind(ts_node_named_child(root, 0), "signature");
+        if (!ts_node_is_null(sig) && ts_node_end_byte(sig) == strlen(wrapped) - 1) {
+            TSTreeCursor cursor = ts_tree_cursor_new(sig);
+            if (ts_tree_cursor_goto_first_child(&cursor)) {
+                do {
+                    TSNode spec = ts_tree_cursor_current_node(&cursor);
+                    if (strcmp(ts_node_type(spec), "value_specification"))
+                        continue;
+                    TSNode id = cbm_find_child_by_kind(spec, "value_name");
+                    if (ts_node_is_null(id))
+                        continue;
+                    char key[PKGMAP_PATH_BUF];
+                    uint32_t start = ts_node_start_byte(id);
+                    int n = snprintf(key, sizeof(key), "mli/%s/%.*s", file->rel_path,
+                                     (int)(ts_node_end_byte(id) - start), wrapped + start);
+                    if (n > 0 && (size_t)n < sizeof(key))
+                        namespace_record_target(map, key, "val");
+                } while (ts_tree_cursor_goto_next_sibling(&cursor));
+            }
+            ts_tree_cursor_delete(&cursor);
+        }
+        ts_tree_delete(tree);
+    }
+    if (parser)
+        ts_parser_delete(parser);
+    cbm_arena_destroy(&arena);
+}
+
 /* Rust's file scope already records external module declarations as
  * D, owner, flags, name, path. Share that extraction with the import pass.
  * The slash in these keys cannot occur in a normalized namespace. */
@@ -4433,6 +4490,62 @@ const cbm_gbuf_node_t *cbm_pipeline_declared_module(const cbm_gbuf_t *graph, con
     return declared_module_file(graph, map, lang, module);
 }
 
+/* res:// starts at the nearest Godot project, which can be nested below
+ * the repository. Never interpret a resource URI relative to the script. */
+static const cbm_gbuf_node_t *godot_script(const cbm_pipeline_ctx_t *ctx, const char *rel,
+                                           const char *uri) {
+    if (!ctx->repo_path || !ctx->indexed_files || !rel || strncmp(uri, "res://", 6))
+        return NULL;
+    const char *slash = strrchr(rel, '/');
+    size_t dir = slash ? (size_t)(slash + 1 - rel) : 0;
+    char path[PKGMAP_PATH_BUF];
+    if (dir >= sizeof(path))
+        return NULL;
+    for (;;) {
+        int n = snprintf(path, sizeof(path), "%s/%.*sproject.godot", ctx->repo_path, (int)dir, rel);
+        if (n <= 0 || (size_t)n >= sizeof(path))
+            return NULL;
+        if (cbm_file_exists(path))
+            break;
+        if (!dir)
+            return NULL;
+        dir--;
+        while (dir && rel[dir - 1] != '/')
+            dir--;
+    }
+    int n = snprintf(path, sizeof(path), "%.*s%s", (int)dir, rel, uri + 6);
+    if (n <= 0 || (size_t)n >= sizeof(path) || !strcmp(rel, path) ||
+        !cbm_ht_has(ctx->indexed_files, path))
+        return NULL;
+    const cbm_gbuf_node_t *file = cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, path);
+    return file && file->file_path && !strcmp(file->file_path, path) ? file : NULL;
+}
+
+/* OCaml derives the compilation unit from the basename, uppercasing
+ * only the first character. Refuse two sibling implementations. */
+static const cbm_gbuf_node_t *ocaml_sibling(const cbm_pipeline_ctx_t *ctx, const char *rel,
+                                            const char *name) {
+    if (!rel || !ctx->indexed_files || *name < 'A' || *name > 'Z')
+        return NULL;
+    const char *slash = strrchr(rel, '/');
+    size_t dir = slash ? (size_t)(slash + 1 - rel) : 0;
+    char path[PKGMAP_PATH_BUF];
+    if (dir >= sizeof(path))
+        return NULL;
+    int n = snprintf(path, sizeof(path), "%.*s%s.ml", (int)dir, rel, name);
+    if (n <= 0 || (size_t)n >= sizeof(path))
+        return NULL;
+    const char *upper = cbm_ht_get_key(ctx->indexed_files, path);
+    path[dir] = (char)tolower((unsigned char)path[dir]);
+    const char *lower = cbm_ht_get_key(ctx->indexed_files, path);
+    if (!!upper == !!lower)
+        return NULL;
+    const char *dest = upper ? upper : lower;
+    const cbm_gbuf_node_t *file = cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, dest);
+    return file && file->file_path && !strcmp(file->file_path, dest) && strcmp(dest, rel) ? file
+                                                                                          : NULL;
+}
+
 const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t *ctx,
                                                         const char *source_rel,
                                                         const char *source_file_qn,
@@ -4443,6 +4556,18 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
         return NULL;
     }
 
+    if (imp->vis == CBM_VIS_NAMED) {
+        if (language == CBM_LANG_GDSCRIPT)
+            return godot_script(ctx, source_rel, imp->module_path);
+        if (language == CBM_LANG_OCAML)
+            return ocaml_sibling(ctx, source_rel, imp->module_path);
+        if (language == CBM_LANG_DLANG) {
+            const CBMHashTable *map = namespace_map ? namespace_map : cbm_pipeline_get_nsmap();
+            const cbm_gbuf_node_t *file =
+                declared_module_file(ctx->gbuf, map, language, imp->module_path);
+            return file && source_rel && strcmp(file->file_path, source_rel) ? file : NULL;
+        }
+    }
     if (language == CBM_LANG_ERLANG || language == CBM_LANG_ELIXIR ||
         language == CBM_LANG_HASKELL || language == CBM_LANG_LUA) {
         const cbm_gbuf_node_t *node = cbm_pipeline_declared_module(
@@ -5602,6 +5727,9 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
         all_rels[file_count + i] = ctx->stored_namespaces[i].rel_path;
     }
     *namespace_map = namespace_map_build(ctx, ctx->project_name, all_ns, all_rels, (int)total);
+    for (int i = 0; i < file_count; i++)
+        if (files[i].language == CBM_LANG_OCAML)
+            ocaml_interface(*namespace_map, &files[i]);
     /* One declaration index, shared across importers and worker modes. */
     if (jvm_importer) {
         *jvm_index = jvm_index_build(ctx, all_ns, all_rels, (int)total, *namespace_map);

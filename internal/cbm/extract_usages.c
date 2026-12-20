@@ -3121,7 +3121,8 @@ static void finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
             ctx->result->calls.items[i].enclosing_class = CBM_CALL_CLASS_UNKNOWN;
             if (ctx->language == CBM_LANG_PYTHON)
                 ctx->result->calls.items[i].python_receiver_local = true;
-            if (ctx->language == CBM_LANG_HASKELL || ctx->language == CBM_LANG_LUA)
+            if (ctx->language == CBM_LANG_HASKELL || ctx->language == CBM_LANG_LUA ||
+                ctx->language == CBM_LANG_OCAML)
                 ctx->result->calls.items[i].callee_is_locally_bound = true;
         }
     }
@@ -3140,9 +3141,11 @@ static void finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
         const char *name = lexical_binding_key(ctx, state, site->name);
         const CBMLexicalScope *scope =
             name ? lexical_binding_scope_at(state, site->scope_id, name, site->position,
-                                            ctx->language == CBM_LANG_PYTHON)
+                                            ctx->language == CBM_LANG_PYTHON ||
+                                                ctx->language == CBM_LANG_OCAML)
                  : NULL;
-        bool local = scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
+        bool local =
+            scope && (ctx->language == CBM_LANG_OCAML || scope->kind != CBM_LEXICAL_SCOPE_MODULE);
         if (ctx->language == CBM_LANG_PYTHON)
             call->python_receiver_local = local;
         else
@@ -3433,6 +3436,18 @@ static void beam_capture(CBMExtractCtx *ctx, TSNode node, const WalkState *state
 }
 
 void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, WalkState *state) {
+    if (ctx->language == CBM_LANG_OCAML && !strcmp(ts_node_type(node), "module_binding")) {
+        TSNode id = cbm_find_child_by_kind(node, "module_name");
+        TSNode decl = ts_node_parent(node);
+        TSNode parent = ts_node_is_null(decl) ? (TSNode){0} : ts_node_parent(decl);
+        if (!ts_node_is_null(id) && !ts_node_is_null(parent)) {
+            const char *name = cbm_node_text(ctx->arena, id, ctx->source);
+            if (name)
+                append_lexical_binding(state, active_lexical_scope_id(state),
+                                       ts_node_end_byte(decl), ts_node_end_byte(parent), name,
+                                       false, true);
+        }
+    }
     if (ctx->language == CBM_LANG_ERLANG || ctx->language == CBM_LANG_ELIXIR)
         beam_capture(ctx, node, state);
     if (emit_direct_perl_coderef_usage(ctx, node, state->enclosing_func_qn,

@@ -1475,7 +1475,8 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
      * the class name is a plain `identifier` child. Without this the walk pushes
      * no class scope, so a method body's calls source to the Module and the
      * method itself is mis-extracted as a top-level Function (not a Method). */
-    if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJC) {
+    if (ts_node_is_null(name_node) &&
+        (ctx->language == CBM_LANG_OBJC || ctx->language == CBM_LANG_DLANG)) {
         name_node = cbm_find_child_by_kind(node, "identifier");
     }
     /* Dart: a mixin's name has no `name` field either (cbm_dart_mixin_name),
@@ -3534,7 +3535,7 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
                 tf_module ? (CBMInvocationDescriptor){0} : handle_calls(ctx, node, spec, &state);
             if (ctx->language == CBM_LANG_DART && ctx->result->calls.count > calls_before) {
                 dart_call_facts(ctx, node, &state, calls_before);
-            } else if (ctx->language == CBM_LANG_PYTHON) {
+            } else if (ctx->language == CBM_LANG_PYTHON || ctx->language == CBM_LANG_OCAML) {
                 for (int i = calls_before; i < ctx->result->calls.count; i++) {
                     CBMCall *call = &ctx->result->calls.items[i];
                     const char *name = call->callee_name;
@@ -3544,6 +3545,8 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
                     const char *root = cbm_arena_strndup(state.arena, name, (size_t)(dot - name));
                     if (root)
                         note_lexical_call_site(&state, i, call->site_start_byte, root);
+                    else if (ctx->language == CBM_LANG_OCAML)
+                        call->callee_is_locally_bound = true;
                     else
                         call->python_receiver_local = true;
                 }

@@ -2948,6 +2948,23 @@ static void parse_generic_imports(CBMExtractCtx *ctx, const char *node_type) {
             continue;
         }
 
+        if (ctx->language == CBM_LANG_OCAML && !ts_node_has_error(node)) {
+            TSNode mod = ts_node_child_by_field_name(node, TS_FIELD("module"));
+            if (!ts_node_is_null(mod) && ts_node_named_child_count(mod) == 1) {
+                const char *name = cbm_node_text(ctx->arena, mod, ctx->source);
+                if (name && *name >= 'A' && *name <= 'Z' &&
+                    strspn(name,
+                           "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_") ==
+                        strlen(name)) {
+                    CBMImport imp = {.local_name = name,
+                                     .module_path = name,
+                                     .vis = CBM_VIS_NAMED,
+                                     .start_byte = ts_node_start_byte(node)};
+                    cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+                    continue;
+                }
+            }
+        }
         if (ctx->language == CBM_LANG_SWIFT) {
             /* Attributes and scoped import kinds precede the actual module path. */
             TSNode identifier = cbm_find_child_by_kind(node, "identifier");
@@ -5236,6 +5253,45 @@ static void parse_capnp_imports(CBMExtractCtx *ctx) {
     }
 }
 
+/* Only a file-level constant with one literal preload establishes a
+ * script type. Keep the res:// prefix until the project root is known. */
+static void gdscript_preloads(CBMExtractCtx *ctx) {
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode decl = ts_tree_cursor_current_node(&cursor);
+            if (strcmp(ts_node_type(decl), "const_statement") || ts_node_has_error(decl))
+                continue;
+            TSNode call = ts_node_child_by_field_name(decl, TS_FIELD("value"));
+            TSNode name = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+            if (ts_node_is_null(name) || ts_node_is_null(call) ||
+                strcmp(ts_node_type(call), "call") || ts_node_named_child_count(call) != 2)
+                continue;
+            TSNode fn = ts_node_named_child(call, 0), args = ts_node_named_child(call, 1);
+            if (strcmp(ts_node_type(fn), "identifier") || strcmp(ts_node_type(args), "arguments") ||
+                ts_node_named_child_count(args) != 1)
+                continue;
+            TSNode arg = ts_node_named_child(args, 0);
+            const char *callee = cbm_node_text(ctx->arena, fn, ctx->source);
+            if (strcmp(ts_node_type(arg), "string") || !callee || strcmp(callee, "preload"))
+                continue;
+            const char *raw = cbm_node_text(ctx->arena, arg, ctx->source);
+            const char *path = raw ? strip_quotes(ctx->arena, raw) : NULL;
+            size_t len = path ? strlen(path) : 0;
+            if (len <= 9 || strncmp(path, "res://", 6) || strcmp(path + len - 3, ".gd") ||
+                strpbrk(path + 6, "\\:") || strstr(path + 6, "//") || strstr(path, "/../") ||
+                strstr(path, "/./") || path[6] == '/')
+                continue;
+            CBMImport imp = {.local_name = cbm_node_text(ctx->arena, name, ctx->source),
+                             .module_path = path,
+                             .vis = CBM_VIS_NAMED,
+                             .start_byte = ts_node_start_byte(decl)};
+            cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
 // --- D imports: import module.path; (nested under module_def) ---
 static void parse_dlang_imports(CBMExtractCtx *ctx) {
     CBMArena *a = ctx->arena;
@@ -5244,12 +5300,28 @@ static void parse_dlang_imports(CBMExtractCtx *ctx) {
     ts_nstack_push(&stack, ctx->root);
     while (stack.count > 0) {
         TSNode node = ts_nstack_pop(&stack);
+        if (!strcmp(ts_node_type(node), "module_declaration")) {
+            TSNode module = cbm_find_child_by_kind(node, "module_fqn");
+            if (!ts_node_is_null(module) && !ts_node_has_error(node))
+                ctx->result->namespace_name = cbm_node_text(a, module, ctx->source);
+        }
         if (strcmp(ts_node_type(node), "import_declaration") == 0) {
             TSNode fqn = node;
             if (find_first_descendant_of(node, "module_fqn", &fqn)) {
                 char *mod = cbm_node_text(a, fqn, ctx->source);
                 if (mod && mod[0]) {
                     CBMImport imp = {.local_name = path_last(a, mod), .module_path = mod};
+                    TSNode bind = cbm_find_child_by_kind(node, "import_bind");
+                    TSNode parent = ts_node_parent(node);
+                    if (!ts_node_is_null(bind) && !ts_node_is_null(parent) &&
+                        !strcmp(ts_node_type(parent), "module_def") && !ts_node_has_error(node) &&
+                        ts_node_named_child_count(node) == 3 &&
+                        ts_node_named_child_count(bind) == 1 &&
+                        !strcmp(ts_node_type(ts_node_named_child(bind, 0)), "identifier")) {
+                        imp.local_name = cbm_node_text(a, bind, ctx->source);
+                        imp.start_byte = ts_node_start_byte(node);
+                        imp.vis = CBM_VIS_NAMED;
+                    }
                     cbm_imports_push(&ctx->result->imports, a, imp);
                 }
             }
@@ -5848,6 +5920,10 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
         break;
     case CBM_LANG_HASKELL:
         parse_haskell_imports(ctx);
+        break;
+    case CBM_LANG_GDSCRIPT:
+        parse_spec_imports(ctx);
+        gdscript_preloads(ctx);
         break;
     case CBM_LANG_OCAML:
         parse_generic_imports(ctx, "open_module");

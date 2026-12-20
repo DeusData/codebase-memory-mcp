@@ -550,7 +550,8 @@ void cbm_pipeline_site_bind_begin(cbm_site_file_t *sf, const cbm_pipeline_ctx_t 
     sf->file = CBM_NOT_FOUND;
     if (result &&
         (lang == CBM_LANG_ELIXIR || lang == CBM_LANG_ERLANG || lang == CBM_LANG_HASKELL ||
-         lang == CBM_LANG_LUA) &&
+         lang == CBM_LANG_LUA || lang == CBM_LANG_OCAML || lang == CBM_LANG_DLANG ||
+         lang == CBM_LANG_GDSCRIPT) &&
         result->imports.count) {
         sf->module_names = cbm_ht_create((uint32_t)result->imports.count);
         for (int i = 0; sf->module_names && i < result->imports.count; i++) {
@@ -2881,6 +2882,85 @@ static cbm_site_answer_t sb_dart_parameter_call(cbm_site_file_t *sf, const CBMCa
     return sb_proven(sf, target);
 }
 
+static bool sb_ocaml_visible(const cbm_site_file_t *sf, const char *path, const char *member) {
+    char key[SB_PATH_BUF];
+    int n = snprintf(key, sizeof(key), "mli/%si/", path);
+    if (n <= 0 || (size_t)n >= sizeof(key) || !sf->ctx->indexed_files)
+        return false;
+    key[n - 1] = '\0';
+    if (!cbm_ht_has(sf->ctx->indexed_files, key + 4))
+        return true;
+    key[n - 1] = '/';
+    CBMHashTable *map = cbm_pipeline_get_nsmap();
+    if (!map || strlen(member) >= sizeof(key) - (size_t)n)
+        return false;
+    memcpy(key + n, member, strlen(member) + 1);
+    const char *entry = cbm_ht_get(map, key);
+    return entry && *entry;
+}
+
+/* OCaml names a compilation unit directly. D and GDScript reach the
+ * import through a declared receiver. Require the exact provider path
+ * as well as the fully qualified name, even for unique method names. */
+static cbm_site_answer_t sb_explicit_provider(cbm_site_file_t *sf, const CBMCall *call) {
+    cbm_site_answer_t blocked = {.verdict = CBM_SITE_BLOCKED};
+    const char *name = call->callee_name;
+    const char *dot = name ? strchr(name, '.') : NULL;
+    if (!dot || dot == name || !dot[1] || !sf->module_names || !sf->ctx || !sf->graph)
+        return sb_no_answer();
+    char key[SB_PATH_BUF];
+    const char *binding;
+    if (sf->lang == CBM_LANG_OCAML) {
+        if ((size_t)(dot - name) >= sizeof(key))
+            return blocked;
+        memcpy(key, name, (size_t)(dot - name));
+        key[dot - name] = '\0';
+        binding = key;
+    } else {
+        binding =
+            cbm_registry_receiver_type(call->enclosing_func_qn, name, call->site_start_byte, false);
+        if (!binding)
+            return sb_no_answer();
+    }
+    const CBMImport *imp = cbm_ht_get(sf->module_names, binding);
+    if (!imp)
+        return sb_no_answer();
+    if (call->callee_is_locally_bound || !imp->module_path ||
+        imp->start_byte >= call->site_start_byte || strchr(dot + 1, '.'))
+        return blocked;
+    const cbm_gbuf_node_t *file = cbm_pipeline_resolve_import_node(
+        sf->ctx, sf->rel, NULL, sf->lang, imp, cbm_pipeline_get_nsmap(), NULL);
+    if (!file || !file->file_path)
+        return blocked;
+    bool method = sf->lang == CBM_LANG_DLANG;
+    if (sf->lang == CBM_LANG_OCAML && !sb_ocaml_visible(sf, file->file_path, dot + 1))
+        return blocked;
+    CBMArena arena;
+    cbm_arena_init_lazy(&arena, CBM_SZ_4K);
+    if (method) {
+        const char *type = cbm_fqn_compute(&arena, sf->ctx->project_name, file->file_path, binding);
+        const cbm_gbuf_node_t *owner = type ? cbm_gbuf_find_named_by_qn(sf->graph, type) : NULL;
+        if (!owner || !owner->file_path || strcmp(owner->file_path, file->file_path) ||
+            !cbm_label_is_type_like(owner->label) || !owner->properties_json ||
+            !strstr(owner->properties_json, "\"is_exported\":true")) {
+            cbm_arena_destroy(&arena);
+            return blocked;
+        }
+    }
+    const char *member = method ? cbm_arena_sprintf(&arena, "%s.%s", binding, dot + 1) : dot + 1;
+    const char *qn =
+        member ? cbm_fqn_compute(&arena, sf->ctx->project_name, file->file_path, member) : NULL;
+    const cbm_gbuf_node_t *target = qn ? cbm_gbuf_find_named_by_qn(sf->graph, qn) : NULL;
+    cbm_arena_destroy(&arena);
+    if (!target || !target->file_path || strcmp(target->file_path, file->file_path) ||
+        strcmp(target->label, method ? "Method" : "Function") || !target->properties_json ||
+        !strstr(target->properties_json, "\"is_exported\":true"))
+        return blocked;
+    cbm_site_answer_t answer = sb_proven(sf, target);
+    answer.res.strategy = sf->lang == CBM_LANG_OCAML ? "declared_module" : "receiver_scope";
+    return answer;
+}
+
 cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall *call,
                                               const cbm_gbuf_node_t *source) {
     if (!sf || !call || !source || !sf->result) {
@@ -2899,6 +2979,11 @@ cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall
          !call->callee_is_locally_bound && call->source_origin == CBM_SOURCE_ORIGIN_RAW &&
          !strpbrk(call->callee_name, ".->(")))
         return sb_included_function(sf, call->callee_name, call->site_start_byte);
+    if (sf->lang == CBM_LANG_OCAML || sf->lang == CBM_LANG_DLANG || sf->lang == CBM_LANG_GDSCRIPT) {
+        cbm_site_answer_t answer = sb_explicit_provider(sf, call);
+        if (answer.verdict != CBM_SITE_NO_ANSWER)
+            return answer;
+    }
     /* Dart's branch stands first on purpose; the two cannot both hold today:
      * Dart has no closure row, so `active` is false for a Dart file. */
     if (sf->lang == CBM_LANG_DART) {

@@ -5565,6 +5565,187 @@ TEST(crossfile_member_invocations) {
     PASS();
 }
 
+TEST(crossfile_explicit_providers) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "lib.d",
+              "module lib;\nvoid helper() {}\nclass Client { void deliver() { helper(); } private "
+              "void secret() {} }\n"
+              "class Other { void absent() {} }\n");
+    tmb_write(dir, "wrong.d", "module wrong;\nclass Client { void deliver() {} }\n");
+    tmb_write(dir, "use.d",
+              "module use;\nimport lib : Client;\n"
+              "void run(Client item){item.deliver();}\n"
+              "void bad(Client item){item.absent();}\n"
+              "void denied(Client item){item.secret();}\n");
+    tmb_write(dir, "kit.ml", "let send x = x + 1\n");
+    tmb_write(dir, "other.ml", "let send x = x\nlet absent x = x\n");
+    tmb_write(dir, "caller.ml", "open Kit\nlet run x = Kit.send x\nlet bad x = Kit.absent x\n");
+    tmb_write(dir, "project.godot", "config_version=5\n");
+    tmb_write(dir, "api.gd", "extends Node\nfunc submit():\n    pass\n");
+    tmb_write(dir, "wronglib.gd",
+              "extends Node\nfunc submit():\n    pass\nfunc absent():\n    pass\n");
+    tmb_write(dir, "scene.gd",
+              "extends Node\nconst Kit = preload(\"res://api.gd\")\n"
+              "func run(item: Kit):\n    item.submit()\n"
+              "func bad(item: Kit):\n    item.absent()\n");
+    const char *sql =
+        "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+        "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+        "AND s.name='run' AND t.file_path=?2 AND t.name IN ('deliver','submit','send')";
+    const char *imports = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                          "nodes t ON t.id=e.target_id WHERE e.type='IMPORTS' AND s.file_path=?1 "
+                          "AND t.file_path=?2";
+    const char *wrong =
+        "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+        "nodes t ON t.id=e.target_id WHERE s.file_path=?1 AND s.file_path<>t.file_path "
+        "AND e.type IN ('CALLS','USAGE','CALL_REFERENCE','IMPORTS') "
+        "AND (t.file_path<>?2 OR t.name IN ('absent','secret'))";
+    const char *owner = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                        "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+                        "AND s.label='Method' AND s.qualified_name LIKE '%.lib.Client.deliver' "
+                        "AND t.name=?2";
+    const char *cases[][2] = {{"use.d", "lib.d"}, {"caller.ml", "kit.ml"}, {"scene.gd", "api.gd"}};
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        if (tmb_int(db, owner, "lib.d", "helper") != 1) {
+            printf("\n missing D caller ownership workers=%d\n", workers);
+            ok = false;
+        }
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            const char *src = cases[i][0], *dest = cases[i][1];
+            int good = tmb_int(db, sql, src, dest), imp = tmb_int(db, imports, src, dest);
+            int bad = tmb_int(db, wrong, src, dest);
+            if (rc || (parallel && workers <= 1) || good != 1 || imp != 1 || bad) {
+                printf("\n provider %s workers=%d calls=%d imports=%d wrong=%d\n", src, workers,
+                       good, imp, bad);
+                ok = false;
+            }
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_provider_boundaries) {
+    char dir[256], db[320], nested[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "lib.d",
+              "module lib;\nclass Client { private: void secret() {} public: void ok() {} }\n");
+    tmb_write(dir, "use.d",
+              "module use;\nimport lib : Client;\n"
+              "void run(Client item){item.secret();}\n"
+              "void active(Client item){item.ok();}\n");
+    tmb_write(dir, "kit.ml", "let send x = x + 1\n");
+    tmb_write(dir, "shadow.ml",
+              "open Kit\nmodule Kit = struct let send x = x end\nlet run x = Kit.send x\n");
+    tmb_write(dir, "local.ml",
+              "open Kit\nlet run x = let module Kit = Other in Kit.send x\nlet restored x = "
+              "Kit.send x\n");
+    tmb_write(dir, "other.ml", "let send x = x\n");
+    tmb_write(dir, "project.godot", "config_version=5\n");
+    tmb_write(dir, "api.gd", "extends Node\nfunc submit():\n    pass\n");
+    snprintf(nested, sizeof(nested), "%s/game", dir);
+    ASSERT_EQ(cbm_mkdir(nested), 0);
+    tmb_write(dir, "game/project.godot", "config_version=5\n");
+    tmb_write(dir, "game/api.gd", "extends Node\nfunc submit():\n    pass\n");
+    tmb_write(dir, "game/scene.gd",
+              "extends Node\nconst Kit = preload(\"res://api.gd\")\n"
+              "func run(item: Kit):\n    item.submit()\n");
+    tmb_write(dir, "game/missing.gd",
+              "extends Node\nconst Kit = preload(\"res://missing/api.gd\")\n"
+              "func run(item: Kit):\n    item.submit()\n");
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                      "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+                      "AND t.file_path=?2 AND t.name IN ('secret','send','submit')";
+    const char *pub = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                      "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+                      "AND t.file_path=?2 AND t.name='ok'";
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int d = tmb_int(db, sql, "use.d", "lib.d");
+        int good = tmb_int(db, pub, "use.d", "lib.d");
+        int ml = tmb_int(db, sql, "shadow.ml", "kit.ml") +
+                 tmb_int(db,
+                         "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                         "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+                         "AND s.name='run' AND t.file_path=?2",
+                         "local.ml", "kit.ml");
+        int after = tmb_int(db, sql, "local.ml", "kit.ml");
+        int gd = tmb_int(db, sql, "game/scene.gd", "api.gd") +
+                 tmb_int(db, sql, "game/missing.gd", "api.gd") +
+                 tmb_int(db, sql, "game/missing.gd", "game/api.gd");
+        int nested_call = tmb_int(db, sql, "game/scene.gd", "game/api.gd");
+        if (rc || (parallel && workers <= 1) || d || ml || gd || good != 1 || after != 1 ||
+            nested_call != 1) {
+            printf("\n boundaries workers=%d wrong D=%d ML=%d GD=%d public=%d nested=%d\n", workers,
+                   d, ml, gd, good, nested_call);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(crossfile_provider_exports) {
+    char dir[256], db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    tmb_write(dir, "lib.d",
+              "module lib;\nprivate class Client { public void secret() {} }\n"
+              "private:\nclass Restricted { public void limited() {} }\n"
+              "public:\nclass Visible { private { void inside() {} } void outside() {} }\n");
+    tmb_write(dir, "use.d",
+              "module use;\nimport lib : Client;\nimport lib : Restricted;\nimport lib : Visible;\n"
+              "void run(Client item){item.secret();}\n"
+              "void blocked(Restricted item){item.limited();}\n"
+              "void nested(Visible item){item.inside();}\n"
+              "void valid(Visible item){item.outside();}\n");
+    tmb_write(dir, "kit.ml", "let hidden x = x + 1\nlet shown x = x\n");
+    tmb_write(dir, "kit.mli",
+              "(** Public API *)\nmodule X : sig val hidden : int -> int end\n"
+              "val shown :\n  int -> int\n");
+    tmb_write(dir, "caller.ml", "open Kit\nlet run x = Kit.hidden x\nlet active x = Kit.shown x\n");
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                      "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+                      "AND s.file_path<>t.file_path AND t.name=?2";
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int d = tmb_int(db, sql, "use.d", "secret");
+        int section = tmb_int(db, sql, "use.d", "limited");
+        int inside = tmb_int(db, sql, "use.d", "inside");
+        int outside = tmb_int(db, sql, "use.d", "outside");
+        int ml = tmb_int(db, sql, "caller.ml", "hidden");
+        int shown = tmb_int(db, sql, "caller.ml", "shown");
+        if (rc || (parallel && workers <= 1) || d || section || inside || outside != 1 || ml ||
+            shown != 1) {
+            printf(
+                "\n exports workers=%d wrong D=%d section=%d inside=%d outside=%d ML=%d shown=%d\n",
+                workers, d, section, inside, outside, ml, shown);
+            ok = false;
+        }
+        tmb_rm_db(db);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_haskell_modules) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -7251,6 +7432,9 @@ SUITE(registry) {
     RUN_TEST(crossfile_c_internal_linkage);
     RUN_TEST(crossfile_scala_receiver);
     RUN_TEST(crossfile_member_invocations);
+    RUN_TEST(crossfile_explicit_providers);
+    RUN_TEST(crossfile_provider_boundaries);
+    RUN_TEST(crossfile_provider_exports);
     RUN_TEST(crossfile_haskell_modules);
     RUN_TEST(crossfile_named_exports);
     RUN_TEST(crossfile_bare_call);
