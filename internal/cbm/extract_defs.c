@@ -9315,6 +9315,33 @@ static TSNode def_end_node(CBMLanguage lang, TSNode def_node) {
     return def_node;
 }
 
+/* new Client({ onRead: value => ... }) supplies one constructor argument.
+ * Its property name isn't a method of every Client, or a file-level binding.
+ * Keep the function (and the calls inside it), but not as a name guess. */
+static const char **js_constructor_option_props(CBMLanguage lang, TSNode node) {
+    if (lang != CBM_LANG_JAVASCRIPT && lang != CBM_LANG_TYPESCRIPT && lang != CBM_LANG_TSX &&
+        lang != CBM_LANG_ARKTS) {
+        return NULL;
+    }
+    if (!doc_kind_is(node, "arrow_function")) {
+        return NULL;
+    }
+    TSNode pair = ts_node_parent(node);
+    if (!doc_kind_is(pair, "pair")) {
+        return NULL;
+    }
+    TSNode object = ts_node_parent(pair);
+    if (!doc_kind_is(object, "object")) {
+        return NULL;
+    }
+    TSNode args = ts_node_parent(object);
+    if (!doc_kind_is(args, "arguments") || !doc_kind_is(ts_node_parent(args), "new_expression")) {
+        return NULL;
+    }
+    static const char *option_props[] = {CBM_PROP_TYPED_ONLY, CBM_TYPED_ONLY_TRUE, NULL};
+    return option_props;
+}
+
 static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {
     CBMArena *a = ctx->arena;
 
@@ -9405,6 +9432,7 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     memset(&def, 0, sizeof(def));
 
     def.name = name;
+    def.extra_props = js_constructor_option_props(ctx->language, node);
     def.test_role = configured ? configured_rule.role : CBM_TEST_ROLE_NONE;
     if (configured) {
         TSNode candidate_name, body;
@@ -12355,13 +12383,18 @@ static bool member_iter_next(member_iter_t *it, TSNode *out) {
 
 /* Objective-C wraps every @implementation member in an implementation_definition,
  * and a #if/#else block inside @implementation wraps each branch's members in
- * another one: walk those nested wrappers too (worklist, no recursion). */
+ * another one: walk those nested wrappers too (worklist, no recursion). Grow
+ * the worklist through cbm_walk_stack_reserve so a conditional block with more
+ * than 16 methods never silently drops the rest (#2388). */
 static void extract_objc_impl_methods(CBMExtractCtx *ctx, TSNode impl_node, const char *class_qn,
                                       const CBMLangSpec *spec) {
-    TSNode pending[MEMBER_CONDITIONAL_DEPTH_MAX];
+    TSNode inline_pending[MEMBER_CONDITIONAL_DEPTH_MAX];
+    TSNode *pending = inline_pending;
+    int cap = MEMBER_CONDITIONAL_DEPTH_MAX;
     int count = 0;
+    bool alloc_failed = false;
     pending[count++] = impl_node;
-    while (count > 0) {
+    while (count > 0 && !alloc_failed) {
         TSNode cur = pending[--count];
         member_iter_t it;
         member_iter_init(&it, cur, ctx->language, false);
@@ -12372,12 +12405,21 @@ static void extract_objc_impl_methods(CBMExtractCtx *ctx, TSNode impl_node, cons
                 if (!ts_node_is_null(nm)) {
                     push_method_def(ctx, inner, impl_node, class_qn, spec, nm);
                 }
-            } else if (count < MEMBER_CONDITIONAL_DEPTH_MAX &&
-                       strcmp(ts_node_type(inner), "implementation_definition") == 0) {
+            } else if (strcmp(ts_node_type(inner), "implementation_definition") == 0) {
+                if (!cbm_walk_stack_reserve((void **)&pending, &cap, count + 1, sizeof(TSNode),
+                                            inline_pending, "extract_objc_impl_methods")) {
+                    alloc_failed = true;
+                    break;
+                }
                 pending[count++] = inner;
             }
         }
         member_iter_done(&it);
+    }
+    cbm_walk_stack_release(pending, inline_pending);
+    if (alloc_failed) {
+        ctx->result->has_error = true;
+        ctx->result->error_msg = "objc implementation walk: stack allocation failed";
     }
 }
 
@@ -15915,6 +15957,10 @@ static TSNode *wd_collect_children(TSNode node, uint32_t cc) {
     return buf;
 }
 
+static void wd_free_children(TSNode *kids) {
+    free(kids);
+}
+
 static void wd_push_children_reverse(wd_stack_t *s, TSNode node, const char *enclosing_qn) {
     uint32_t cc = ts_node_child_count(node);
     if (cc == 0) {
@@ -15924,7 +15970,7 @@ static void wd_push_children_reverse(wd_stack_t *s, TSNode node, const char *enc
     for (int i = (int)cc - SKIP_CHAR; i >= 0; i--) {
         wd_push(s, kids ? kids[i] : ts_node_child(node, (uint32_t)i), enclosing_qn);
     }
-    free(kids);
+    wd_free_children(kids);
 }
 
 /* 1-based line of the `}` that closes the `{` at `open`, or 0 when it does not
@@ -16293,9 +16339,13 @@ static void push_dart_unnamed_extension_members(TSNode node, wd_stack_t *s,
     if (ts_node_is_null(body)) {
         return;
     }
-    uint32_t nc = ts_node_named_child_count(body);
+    uint32_t nc = ts_node_child_count(body);
+    TSNode *kids = wd_collect_children(body, nc);
     for (int i = (int)nc - 1; i >= 0; i--) {
-        TSNode child = ts_node_named_child(body, (uint32_t)i);
+        TSNode child = kids ? kids[i] : ts_node_child(body, (uint32_t)i);
+        if (!ts_node_is_named(child)) {
+            continue;
+        }
         if (strcmp(ts_node_type(child), "method_signature") == 0) {
             TSNode sig = cbm_find_child_by_kind(child, "function_signature");
             if (!ts_node_is_null(sig)) {
@@ -16305,6 +16355,7 @@ static void push_dart_unnamed_extension_members(TSNode node, wd_stack_t *s,
         }
         wd_push(s, child, enclosing_qn);
     }
+    wd_free_children(kids);
 }
 
 // Push nested class children from a class body container onto the walk stack.
@@ -16335,10 +16386,7 @@ static void push_class_body_children(TSNode node, const CBMLangSpec *spec, wd_st
     }
 
     // No body found — push all children directly
-    uint32_t nc = ts_node_child_count(node);
-    for (int ci = (int)nc - SKIP_CHAR; ci >= 0; ci--) {
-        wd_push(s, ts_node_child(node, (uint32_t)ci), new_enclosing);
-    }
+    wd_push_children_reverse(s, node, new_enclosing);
 }
 
 /* Python: a def's body is a scope of its own, and a `def` or `class` statement
@@ -16367,8 +16415,13 @@ static void py_push_method_bodies(CBMExtractCtx *ctx, TSNode class_node, const c
     if (ts_node_is_null(body) || !class_qn) {
         return;
     }
-    for (int i = (int)ts_node_named_child_count(body) - SKIP_CHAR; i >= 0; i--) {
-        TSNode method = ts_node_named_child(body, (uint32_t)i);
+    uint32_t cc = ts_node_child_count(body);
+    TSNode *kids = wd_collect_children(body, cc);
+    for (int i = (int)cc - SKIP_CHAR; i >= 0; i--) {
+        TSNode method = kids ? kids[i] : ts_node_child(body, (uint32_t)i);
+        if (!ts_node_is_named(method)) {
+            continue;
+        }
         if (strcmp(ts_node_type(method), "decorated_definition") == 0) {
             method = ts_node_child_by_field_name(method, TS_FIELD("definition"));
         }
@@ -16384,6 +16437,7 @@ static void py_push_method_bodies(CBMExtractCtx *ctx, TSNode class_node, const c
             py_push_def_body(s, method, cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, name));
         }
     }
+    wd_free_children(kids);
 }
 
 // ASCII case-insensitive equality vs a lowercase literal (CFML attribute names
