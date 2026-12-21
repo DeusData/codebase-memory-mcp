@@ -5081,6 +5081,33 @@ TEST(ocaml_function) {
 /* A function inside `module M = struct ... end` is scoped by M: two modules in
  * one file may each define `create` without the second overwriting the first,
  * and a call inside M.create is attributed to the M.create node. */
+/* `let rec` lets a binding see itself: its definition carries
+ * CBM_PROP_OCAML_REC (the whole `let rec ... and ...` group is one definition,
+ * named by its first binding); a plain `let` carries no extra property. */
+TEST(ocaml_let_rec_marks_definition) {
+    CBMFileResult *r = extract("let rec fact n = if n = 0 then 1 else n * fact (n - 1)\n"
+                               "let twice x = x + x\n"
+                               "let rec even n = n = 0 || odd (n - 1)\n"
+                               "and odd n = n <> 0 && even (n - 1)\n",
+                               CBM_LANG_OCAML, "t", "m.ml");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *fact = find_def_in_module(r, "fact");
+    const CBMDefinition *twice = find_def_in_module(r, "twice");
+    const CBMDefinition *even = find_def_in_module(r, "even");
+    ASSERT_NOT_NULL(fact);
+    ASSERT_NOT_NULL(twice);
+    ASSERT_NOT_NULL(even);
+    ASSERT_NOT_NULL(fact->extra_props);
+    ASSERT_STR_EQ(fact->extra_props[0], CBM_PROP_OCAML_REC);
+    ASSERT_STR_EQ(fact->extra_props[1], CBM_OCAML_REC_TRUE);
+    ASSERT_NULL(fact->extra_props[2]);
+    ASSERT_NULL(twice->extra_props);
+    ASSERT_NOT_NULL(even->extra_props);
+    ASSERT_STR_EQ(even->extra_props[0], CBM_PROP_OCAML_REC);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(ocaml_module_scope) {
     CBMFileResult *r = extract("let helper x = x + 1\n"
                                "module A = struct\n"
@@ -22083,6 +22110,7 @@ SUITE(extraction) {
     RUN_TEST(haskell_escaped_char_list_lexes_each_literal);
     RUN_TEST(ocaml_function);
     RUN_TEST(ocaml_module_scope);
+    RUN_TEST(ocaml_let_rec_marks_definition);
     RUN_TEST(erlang_function);
 
     /* Markup/Config */

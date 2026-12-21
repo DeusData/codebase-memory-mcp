@@ -9342,6 +9342,29 @@ static const char **js_constructor_option_props(CBMLanguage lang, TSNode node) {
     return option_props;
 }
 
+/* OCaml: a value_definition written `let rec` gets CBM_PROP_OCAML_REC on its
+ * node (extra_props), so a self-call in its body binds the definition itself.
+ * Only a definition with no other extra property is marked. */
+static void ocaml_mark_rec(CBMArena *a, CBMDefinition *def, TSNode node) {
+    if (def->extra_props || strcmp(ts_node_type(node), "value_definition") != 0) {
+        return;
+    }
+    uint32_t n = ts_node_child_count(node);
+    for (uint32_t i = 0; i < n; i++) {
+        if (strcmp(ts_node_type(ts_node_child(node, i)), "rec") != 0) {
+            continue;
+        }
+        const char **kv = (const char **)cbm_arena_alloc(a, CBM_SZ_3 * sizeof(char *));
+        if (kv) {
+            kv[0] = CBM_PROP_OCAML_REC;
+            kv[SKIP_ONE] = CBM_OCAML_REC_TRUE;
+            kv[PAIR_LEN] = NULL;
+            def->extra_props = kv;
+        }
+        return;
+    }
+}
+
 static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {
     CBMArena *a = ctx->arena;
 
@@ -9650,6 +9673,8 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def_set_type_params(a, &def, java_type_param_names(a, node, ctx->source));
     } else if (ctx->language == CBM_LANG_KOTLIN) {
         def_set_type_params(a, &def, kotlin_type_param_names(a, node, ctx->source));
+    } else if (ctx->language == CBM_LANG_OCAML) {
+        ocaml_mark_rec(a, &def, node);
     }
 
     // Rust: cfg-gated twins (#[cfg(windows)] fn f / #[cfg(not(windows))] fn f)

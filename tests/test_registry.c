@@ -4317,43 +4317,105 @@ TEST(fqn_symbol_prefix_len_matches_fqn_compute) {
 }
 
 /* OCaml looks a bare name up in the module holding the caller, then in each
- * module around it, then at the top of the file. Two modules each define and
- * call their own `g`, a nested module has one too, and the file has a
- * top-level `g`; a `let g = ... g ...` without `rec` names the outer g. */
+ * module around it, then at the top of the file, and only at bindings written
+ * before the call. Two modules each define and call their own `g`, a nested
+ * module has one too, and the file has a top-level `g`; a `let g = ... g ...`
+ * without `rec` names the outer g. In DB (the merlin_config.ml shape) `get`
+ * calls `create` before DB.create is written, `reset` after it. */
 TEST(registry_resolve_ocaml_enclosing_modules) {
     cbm_registry_t *r = cbm_registry_new();
-    static const char *const defs[][3] = {
-        {"g", "proj.t.g", "Function"},
-        {"g", "proj.t.A.g", "Function"},
-        {"f", "proj.t.A.f", "Function"},
-        {"g", "proj.t.B.g", "Function"},
-        {"make", "proj.t.B.make", "Function"},
-        {"g", "proj.t.B.Inner.g", "Function"},
-        {"create", "proj.t.B.Inner.create", "Function"},
-        {"h", "proj.t.C.h", "Function"},
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/test");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(gb);
+    /* name, QN, the line its `let` starts on in t.ml */
+    static const struct {
+        const char *name;
+        const char *qn;
+        int line;
+    } defs[] = {
+        {"g", "proj.t.g", 1},
+        {"g", "proj.t.A.g", 3},
+        {"f", "proj.t.A.f", 4},
+        {"g", "proj.t.B.g", 7},
+        {"make", "proj.t.B.make", 8},
+        {"g", "proj.t.B.Inner.g", 10},
+        {"create", "proj.t.B.Inner.create", 11},
+        {"h", "proj.t.C.h", 15},
+        {"create", "proj.t.create", 18},
+        {"get", "proj.t.DB.get", 20},
+        {"create", "proj.t.DB.create", 21},
+        {"reset", "proj.t.DB.reset", 22},
     };
     for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
-        cbm_registry_add_lang_in_module(r, defs[i][0], defs[i][1], defs[i][2], CBM_LANG_OCAML,
+        cbm_registry_add_lang_in_module(r, defs[i].name, defs[i].qn, "Function", CBM_LANG_OCAML,
                                         strlen("proj.t"), false);
+        ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", defs[i].name, defs[i].qn, "t.ml",
+                                       defs[i].line, defs[i].line, "{}"),
+                  0);
     }
-    cbm_resolution_t res = cbm_registry_resolve_call_scoped(r, "g", "proj.t", NULL, NULL, 0,
-                                                            CBM_LANG_OCAML, "proj.t.A.f", false);
+    cbm_resolution_t res =
+        cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.A.f", "proj.t", 4);
     ASSERT_STR_EQ(res.qualified_name, "proj.t.A.g");
-    res = cbm_registry_resolve_call_scoped(r, "g", "proj.t", NULL, NULL, 0, CBM_LANG_OCAML,
-                                           "proj.t.B.make", false);
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.B.make", "proj.t", 8);
     ASSERT_STR_EQ(res.qualified_name, "proj.t.B.g");
     /* The innermost module first. */
-    res = cbm_registry_resolve_call_scoped(r, "g", "proj.t", NULL, NULL, 0, CBM_LANG_OCAML,
-                                           "proj.t.B.Inner.create", false);
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.B.Inner.create", "proj.t", 11);
     ASSERT_STR_EQ(res.qualified_name, "proj.t.B.Inner.g");
-    /* A module without its own g sees the file's. */
+    /* A module without its own g: this step answers nothing, and the
+     * same-module step that runs after it finds the file's. */
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.C.h", "proj.t", 15);
+    ASSERT_NULL(res.qualified_name);
     res = cbm_registry_resolve_call_scoped(r, "g", "proj.t", NULL, NULL, 0, CBM_LANG_OCAML,
                                            "proj.t.C.h", false);
     ASSERT_STR_EQ(res.qualified_name, "proj.t.g");
-    /* `let g x = g x` in A, without rec: the file's g, not itself. */
-    res = cbm_registry_resolve_call_scoped(r, "g", "proj.t", NULL, NULL, 0, CBM_LANG_OCAML,
-                                           "proj.t.A.g", false);
-    ASSERT_STR_EQ(res.qualified_name, "proj.t.g");
+    /* `let g x = g x` in A, without rec: not itself. */
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.A.g", "proj.t", 3);
+    ASSERT_NULL(res.qualified_name);
+    /* Source order: DB.create is written after get's call, so get's `create`
+     * is no DB.create (the file's, by the same-module step); reset's is. */
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "create", "proj.t.DB.get", "proj.t", 20);
+    ASSERT_NULL(res.qualified_name);
+    res = cbm_registry_resolve_call_scoped(r, "create", "proj.t", NULL, NULL, 0, CBM_LANG_OCAML,
+                                           "proj.t.DB.get", false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.create");
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "create", "proj.t.DB.reset", "proj.t", 22);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.DB.create");
+    /* A name bound twice in one module (`let f () = 1  let h () = f ()  let f
+     * () = 2`): the buffer keeps the later f's line, but h's call follows the
+     * first f, which is visible. */
+    cbm_registry_add_lang_in_module(r, "f", "proj.t.M.f", "Function", CBM_LANG_OCAML,
+                                    strlen("proj.t"), false);
+    cbm_registry_add_lang_in_module(r, "h", "proj.t.M.h", "Function", CBM_LANG_OCAML,
+                                    strlen("proj.t"), false);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "f", "proj.t.M.f", "t.ml", 30, 30, "{}"), 0);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "h", "proj.t.M.h", "t.ml", 31, 31, "{}"), 0);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "f", "proj.t.M.f", "t.ml", 32, 32, "{}"), 0);
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "f", "proj.t.M.h", "proj.t", 31);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.M.f");
+    /* One line (`module N = struct let f x = x let k x = f x end`): f starts on
+     * the call's line and is visible. */
+    cbm_registry_add_lang_in_module(r, "f", "proj.t.N.f", "Function", CBM_LANG_OCAML,
+                                    strlen("proj.t"), false);
+    cbm_registry_add_lang_in_module(r, "k", "proj.t.N.k", "Function", CBM_LANG_OCAML,
+                                    strlen("proj.t"), false);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "f", "proj.t.N.f", "t.ml", 40, 40, "{}"), 0);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "k", "proj.t.N.k", "t.ml", 40, 40, "{}"), 0);
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "f", "proj.t.N.k", "proj.t", 40);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.N.f");
+    /* `let rec g x = ... g (x - 1)` in R sees itself, though the file has a g. */
+    cbm_registry_add_lang_in_module(r, "g", "proj.t.R.g", "Function", CBM_LANG_OCAML,
+                                    strlen("proj.t"), false);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "g", "proj.t.R.g", "t.ml", 50, 52,
+                                   "{\"" CBM_PROP_OCAML_REC "\":\"" CBM_OCAML_REC_TRUE "\"}"),
+              0);
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.R.g", "proj.t", 51);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.R.g");
+    /* No line to order by: nothing binds. */
+    res = cbm_registry_resolve_ocaml_enclosing(r, NULL, "g", "proj.t.A.f", "proj.t", 4);
+    ASSERT_NULL(res.qualified_name);
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.A.f", "proj.t", 0);
+    ASSERT_NULL(res.qualified_name);
+    cbm_gbuf_free(gb);
     cbm_registry_free(r);
     PASS();
 }
