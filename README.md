@@ -1001,7 +1001,7 @@ mode. `index_status` keeps describing the published graph and its freshness.
 |------|-------------|
 | `search_graph` | Structural, BM25, and semantic search. Page structural rows with `offset`/`limit` and ranked semantic rows independently with `semantic_offset`/`semantic_limit`. |
 | `trace_path` | Trace callers, callees, data flow, or cross-service paths (alias: `trace_call_path`). Depth 1 to 15; tests are excluded by default. `mode`: `calls` (default), `data_flow`, `cross_service`, `topology` (Kubernetes objects, routes, controllers and what they deploy; start at a Resource or Route), `deploy` (what a CI job, script or Make rule runs and deploys; outbound from the job, inbound from a chart), `run` (what a Service or workload runs: workload → `Image` → Dockerfile → the program its container starts, with the environment each container is given; outbound from a Service, workload or compose service). |
-| `verify` | Check and replay [native proofs](docs/HYBRID_VERIFICATION.md) of graph rules, finite-state models and scalar contracts for C, Python, Rust and TypeScript. |
+| `verify` | Check and replay [native proofs](docs/HYBRID_VERIFICATION.md) of graph rules, finite-state models and scalar contracts for C, Python, Rust, TypeScript and experimental Go. |
 | `detect_changes` | Map git diff to affected symbols + blast radius with risk classification. |
 | `query_graph` | Execute Cypher-like graph queries (read-only). |
 | `get_graph_schema` | Node/edge counts, relationship patterns, property definitions per label. Run this first. |
@@ -1158,7 +1158,7 @@ Windows users: see [Windows troubleshooting](docs/WINDOWS_TROUBLESHOOTING.md) fo
 
 ## Hybrid Verification
 
-Run the native checker on demand. A check returns a proof, a replayed counterexample, or an explanation of what remains unknown. Each verdict identifies its scope. Graph claims cover the indexed edges. For C, Python, Rust and TypeScript, the checker supports restricted integer contracts and can prove termination of [counter loops](docs/HYBRID_VERIFICATION.md#prove-a-counter-loop-terminates). It can also follow [local assignments through branches](docs/HYBRID_VERIFICATION.md#follow-local-values-through-branches), check fixed-width C and Rust arithmetic, and verify [groups of graph endpoints](docs/HYBRID_VERIFICATION.md#select-groups-of-endpoints). No solver installation or execution of the project is required.
+Run the native checker on demand. To prepare a request, use [verification suggestions](docs/HYBRID_VERIFICATION.md#prepare-a-check-during-exploration) with JSON snippets, traces or changed symbols. The experimental `--tool-profile core` exposes eleven read-only tools. Go support covers a restricted `int32` subset. A check returns a proof, a replayed counterexample, or an explanation of what remains unknown. Each verdict identifies its scope. Graph claims cover the indexed edges. For C, Python, Rust and TypeScript, the checker supports restricted integer contracts and can prove termination of [counter loops](docs/HYBRID_VERIFICATION.md#prove-a-counter-loop-terminates). It can also follow [local assignments through branches](docs/HYBRID_VERIFICATION.md#follow-local-values-through-branches), check fixed-width C and Rust arithmetic, and verify [groups of graph endpoints](docs/HYBRID_VERIFICATION.md#select-groups-of-endpoints). No solver installation or execution of the project is required.
 
 ~~~sh
 codebase-memory-mcp cli verify --action check --language c --symbol limit \

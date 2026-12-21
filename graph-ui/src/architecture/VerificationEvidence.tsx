@@ -91,7 +91,7 @@ export function EvidenceView({ data, project, generation }: Context & { data: Ev
         <h3>{data.run} · {data.project ?? 'No project'} · {data.generation ?? 'No generation'}</h3>
         <p role="status">{freshness} · unverified import</p>
         <p>{count('PROVEN')} proven · {count('DISPROVEN')} refuted · {count('UNKNOWN')} unknown · {data.claims.filter(c => c.eligible).length} eligible · {data.claims.filter(c => c.change === 'dependency_blocked').length} blocked</p>
-        {data.removed.length > 0 && <p>Removed obligations — {data.removed.join(', ')}</p>}
+        {data.removed.length > 0 && <p>Removed obligations · {data.removed.join(', ')}</p>}
         <label>Claim <select value={current.id} onChange={event => select(event.target.value)}>
             {data.claims.map(c => <option key={c.id} value={c.id}>{c.id} · {c.change}</option>)}
         </select></label>

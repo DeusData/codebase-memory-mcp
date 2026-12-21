@@ -4,6 +4,34 @@ The first end-to-end question is “Does this edit preserve the guarantees that 
 
 This document describes proposed work and acceptance checks. [Hybrid verification](HYBRID_VERIFICATION.md) describes the available interface. Keep reviewable commits on the same draft. Deliver in the order below and record test evidence with each change. Keep the existing default tool surface until the evaluation supports changing it.
 
+## Qualification record
+
+The draft now includes an experimental Core profile, opt-in JSON templates on three discovery tools, generation pins, a two-index CLI comparison, batch-local graph sharing and a Lens import view. See the [usage guide](HYBRID_VERIFICATION.md#prepare-a-check-during-exploration) for the available controls. No legacy tool is retired.
+
+### Deterministic checks
+
+Run `make -f Makefile.cbm test-verify-replay` for the process boundary, revision and ordering checks. The independent ordering fixture uses a two-argument minimum function. Strict order and equality partition the full input domain for this function. The oracle enumerates representatives and compares the result with both arguments under all six comparisons. It also checks the actual witness inputs. This says nothing about completeness for general arithmetic or other functions.
+
+| Per language | Proven | Refuted | Unsupported with reason | Replayed | Edited certificates rejected |
+|---|---:|---:|---:|---:|---:|
+| C, Python, Go, Rust and TypeScript, each | 2 | 10 | 1 | 12 | 12 |
+| Total on macOS ARM64 | 10 | 50 | 5 | 60 | 60 |
+
+The same cases in reverse order under Core produced identical results to the default profile. The separate producer and replay test also covers 36 positive and negative certificate fixtures. A two-index edit broke the identity requirement, a changed policy triggered drift and a stale generation prevented publication. A four-claim graph fixture loaded two projections and reused two. Those checks leave full incremental parity, large-scale growth, resource limits and portability open.
+
+### Discovery footprint
+
+Run `python3 scripts/measure-verification-discovery.py build/c/codebase-memory-mcp build/c/codebase-memory-mcp-replay`. The output includes timestamp, platform, binary digests and per-tool bytes. The table records compact UTF-8 JSON bytes excluding the RPC envelope for the producer at `2e110a61a` on macOS ARM64, 2026-12-21. The final column simulates adding the load annotation to verify. Actual clients decide what to load.
+
+| Profile | Tools | Initialize | Tool list | Upfront array | With verify upfront |
+|---|---:|---:|---:|---:|---:|
+| Default | 18 | 1,477 | 23,227 | 5,537 | 6,836 |
+| Analysis | 14 | 1,013 | 18,380 | 5,537 | 6,836 |
+| Scout | 8 | 616 | 10,236 | 5,465 | Unavailable |
+| Core | 11 | 577 | 15,560 | 5,537 | 6,836 |
+
+These measurements do not measure agent selection, explanation quality, task success or session tokens. The paired evaluation, independent rule review and platform gates below still apply. The remaining tool integrations in section 3 are proposals.
+
 ## 1. Establish the baseline and clear release blockers
 
 * Capture the producer and replay build IDs, operating system, architecture, toolchain, index generation, dataset revision and seed. Separate measurements made on different machines. Record the full tool inventory, discovery bytes and output fixtures for the default, analysis and scout profiles.

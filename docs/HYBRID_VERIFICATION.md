@@ -2,6 +2,26 @@
 
 `verify` checks one property of a function, an indexed graph, a pair of connected functions or an explicit lifecycle model. It also checks or compares bounded groups of claims. The same native C verifier serves the CLI and MCP. It runs locally on demand, without executing the submitted program or starting an external solver. Ordinary indexing needs no verification setup.
 
+## Prepare a check during exploration
+
+The Verify investigation tier describes how to collect evidence. The native `verify` tool evaluates an explicit property. Call it with `{"action":"capabilities"}` to see supported profiles, actions, formats and limits. [Integration plan and qualification criteria](HYBRID_VERIFICATION_PLAN.md).
+
+| Interface | Discovery and execution |
+|---|---|
+| Default | All 18 tools including index management |
+| `--tool-profile analysis` | Read-only investigations including graph queries, comparison and verification |
+| `--tool-profile core` | Experimental 11-tool set for read-only exploration, coverage, impact and verification |
+| `--tool-profile scout` | Provisional discovery without verification |
+| Replay-only binary | Replay, explanation and capability discovery. No proof search or check templates |
+
+With the producer, add `"suggest_verify":true` and `"format":"json"` to an ordinary read. The option never runs the checker, edits the index or publishes a ledger. Budgeted responses can omit suggestions. Read the underlying page and coverage information first.
+
+* `get_code_snippet` can return `verification.request` for a content-checked function in a C, Python, Go, Rust or TypeScript file. A file extension only identifies a candidate parser. Review the exact declaration, supply your own `ensures` and any justified `requires`, then send the completed request to `verify`. An isolated model excludes the surrounding file.
+* `trace_path` offers a template for a single resolved root and the CALLS projection. Inbound or bidirectional traces fill `to`. Outbound traces fill `from`. Choose `no_path` or `via` and complete the endpoints. For `direct` supply just `to` and `via` as endpoints. Rules cover all stored edges of that type, including tests and paths beyond the trace depth.
+* `detect_changes` with `"seeds":"list"` adds review guidance and a partial-page flag. Collect all pages under one snapshot, resolve seeds to reviewed requirements and include dependents. Check additions, deleted requirements and new edges separately. An empty impact list cannot certify preservation.
+
+`expected_generation` on indexed source and graph requests checks the store generation while reading the snapshot. Use the store generation from the matching discovery result. The index timestamp identifies a different value. On mismatch, repeat discovery and review the new selection. A replay additionally needs the original certificate and its exact binding.
+
 ## Try a proof
 
 Save this request as `limit.json`. The function returns the smaller of two signed integers.
@@ -409,6 +429,19 @@ The optional `claim_id` selects one candidate result in `detail.result`, includi
 
 These responses carry `ephemeral: true`. The verifier checks the supplied baseline during the call, uses a private in-memory database for the comparison and discards it afterwards. Both runs use the same project view for indexed claims. To compare different inline implementations, supply their respective source bytes. To reuse a run across calls, use the local ledger below.
 
+### Compare independently indexed revisions
+
+Use two checkout directories and distinct project names. Record the actual revisions with the review. Select stable claim IDs and give the manifests different run IDs. Each request must be an indexed file or graph check with its own `expected_generation`. Keep the policy and dependencies identical when testing preservation. Run the following in the indicated argument order.
+
+~~~sh
+codebase-memory-mcp cli verify --base-project prior --base-args-file before.json \
+  --project edited --args-file after.json
+~~~
+
+Both manifests are checked independently without a persistent ledger or cross-project certificate reuse. The report identifies both projects and store generations. Exact qualified endpoints and function names may differ by the leading project component. Scope strings, file paths and contracts remain literal policy inputs. Renames and rewritten scope text require review. The checker cannot establish that the checkouts share a repository or that a run ID is a Git revision.
+
+Exit 0 requires eligible candidate proofs, exit 1 denotes a counterexample, exit 2 covers incomplete obligations or drift and exit 3 covers invalid inputs including stale pins. Removed claim IDs are listed separately. The existing MCP `base_manifest` comparison remains a single-project operation.
+
 ### Run the optional CBM model pilot
 
 ~~~sh
@@ -470,6 +503,8 @@ A checked proof or refutation adds a `PROVEN_BY` or `REFUTED_BY` edge. Its targe
 
 The overlay is built from live checks and replays. It is absent by default and adds nothing to stored graph traversals or centrality calculations. Historical export requests reject the overlay option.
 
+In Lens open **Architecture → Verification** and paste the CLI result or MCP structured result from a run with `overlay` enabled. Imports are limited to 2 MiB. Select a claim to inspect its status, reported replay, prerequisites and consumers. Use `claim_id` with a live manifest for full evidence about one claim. Matching identifiers do not authenticate pasted results. Replay the original request and certificate with the native checker for independent confirmation. Closing the dialog clears the import.
+
 ### Export saved evidence
 
 Save `{"export":"before"}` as `page.json`, then run the following command against the existing ledger.
@@ -483,6 +518,8 @@ Each read-only page contains one claim in ID order, the run ID, its policy and t
 An export reports `verified: false`. Exit code zero confirms retrieval only. To establish a current verdict, resubmit the original claim with `action` set to `replay` and the exported `certificate`. Supply the pinned project view for graph claims. Export never writes the ledger or creates a missing database.
 
 ### Read the run scorecard
+
+Adjacent graph checks over the same store, project and edge type can share one immutable snapshot during a batch. Scoped exclusions use private edge storage. `projection_loads` and `projection_reuses` count successful loads and reuse in the reported run. Proof work and binding checks still run per claim. A different edge type or a non-graph claim releases the snapshot.
 
 The `scorecard` counts requested, proven, refuted and unknown claims before policy checks. `eligible` counts proofs that also meet policy and dependency requirements. The legacy top-level `proven` count equals `scorecard.eligible`. `blocked` counts claims with an ineligible dependency. `statuses`, `unknown_by_status` and `subjects` describe final responses. `unreported_subjects` counts responses without a resolved subject.
 
