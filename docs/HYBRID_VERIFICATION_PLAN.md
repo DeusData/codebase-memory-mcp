@@ -1,0 +1,80 @@
+# Hybrid verification integration plan
+
+The first end-to-end question is “Does this edit preserve the guarantees that matter to its callers?” A reviewer must be able to find a function, select a guarantee, see exactly what was checked, and replay the proof or counterexample. Ordinary exploration must stay fast and useful on every language, including languages without a source adapter.
+
+This document describes proposed work and acceptance checks. [Hybrid verification](HYBRID_VERIFICATION.md) describes the available interface. Keep reviewable commits on the same draft. Deliver in the order below and record test evidence with each change. Keep the existing default tool surface until the evaluation supports changing it.
+
+## 1. Establish the baseline and clear release blockers
+
+* Capture the producer and replay build IDs, operating system, architecture, toolchain, index generation, dataset revision and seed. Separate measurements made on different machines. Record the full tool inventory, discovery bytes and output fixtures for the default, analysis and scout profiles.
+* Classify the failing Windows x64 shard and C/C++ analysis job at the checkpoint. Reproduce each actionable failure in its smallest available environment. Preserve the analyzer, thresholds, time limits, DCO and aggregate checks. Verify the corrected head in hosted CI. Report local translation-layer limitations separately.
+* Keep the installer fixture independent of installed clients. Include packaging, release-policy, cross-platform filename and client upgrade checks. Preserve user-edited skill files. Test both a fresh installation and an upgrade from the previous shipped content.
+* Require independent review of trusted rules, adapters and evidence compatibility. Reject new runtime solvers or language service dependencies. Keep a replay-only build and a rollback path using the previous reader for existing evidence.
+
+## 2. Establish what a verdict means
+
+* Use one native service for MCP, CLI and Lens. Only explicit verification requests run proof search. Keep ledger writes, pinning and maintenance behind explicit local CLI operations. Keep analysis read-only and scout provisional. Advertise the actual capabilities of each build.
+* Bind a request to its project, snapshot, subject, exact file and symbol or graph selectors, policy, assumptions, language profile and evidence version. Distinguish the store generation from the index timestamp. Check freshness within the pinned read. A changed binding requires a new check. Never fall back to a newly generated proof on explicit replay.
+* Return a scoped verdict, status, reason and evidence kind. Separate supported source, isolated function models, explicit lifecycle or composition models and stored graph projections. Show assumptions, omitted inputs, dependency eligibility and replay status. Inference and resolver confidence can suggest questions but cannot establish a guarantee.
+* Test stale views, missing edges, unresolved endpoints, partial extraction, empty domains, excluded selectors, contract drift, budget exhaustion and incompatible evidence. Distinguish the nonempty-path requirement of scoped via from the single-endpoint rule. Never certify a truncated projection. Show the difference between a local proof and a blocked dependency chain.
+* Publish a capability matrix by language, profile, action, replay format and limit. Include experimental Go and distinguish its scalar subset from document support. Expand typed lemmas, induction, arithmetic, memory and effects only with written rules, negative fixtures, independent oracles and replay tests. Unsupported constructs stay open.
+
+## 3. Make the next action discoverable
+
+Update initialization guidance, the exploration and change-review prompts, installed skills and agent guidance, CLI help, README and Lens onboarding together. Distinguish the Verify investigation tier from the native checker. Try loading the checker up front as a measured experiment. Preserve the existing three-tool default until the experiment is evaluated. Check discovery limits and both text and JSON consumers.
+
+| Entry point | Proposed integration | Required control |
+|---|---|---|
+| search_graph | Expose profile candidates on demand | No proof work per search result |
+| get_code_snippet | Suggest an indexed check for one selected symbol, listing missing premises or postcondition | Never invent a requirement or promote an isolated model to whole-file evidence |
+| trace_path | Offer no-path, mandatory-wrapper and direct-caller checks for compatible selections | Surface differences in edge types, tests, depth and scope |
+| detect_changes | Use paged changed-symbol seeds to plan rechecks and show affected dependencies | Never infer complete coverage from a partial impact page |
+| compare_graphs | Supply two independently pinned snapshot identities for guarantee comparison | Keep structural additions and removals available independently |
+| get_architecture | Surface boundary rules, cycles, violations and coverage | Relate every result to its particular projection |
+| check_index_coverage | Explain which inputs prevent a check | Preserve targeted lookup beyond status sampling limits |
+| get_file_outline | List candidate profiles and declared contracts | Preserve exact source order and paging |
+| query_graph | Select bounded subjects for a manifest | Reject incomplete sets for universal claims |
+| index_status | Report freshness and availability of evidence | Keep sampled diagnostics distinct from exact coverage |
+| get_graph_schema | Describe supported verification nodes and relations | Separate the optional overlay from ordinary graph counts |
+| search_code | Suggest assertions for review | Treat matched text as a candidate only |
+| ingest_traces | Link observations to witness investigation | A sample cannot prove an absence |
+| manage_adr | Link reviewed architecture decisions to explicit rule IDs | No implicit policy edits or writes from a read tool |
+
+Keep project listing, indexing and deletion separate from checking. Prefer existing parameters and typed follow-up requests. Add optional parameters only where they save work. Default responses, cursor semantics, permission boundaries and CLI flag handling must stay compatible. Finish discovery reads before invoking a verifier that owns its snapshot.
+
+## 4. Verify change impact across revisions
+
+1. Resolve the base and candidate independently. Record revision, project identity, content and generation for each. Existing live two-manifest comparison uses one project view. Keep it available for inline changes.
+2. Select stable claim IDs from reviewed requirements. Collect all changed seeds and dependencies under a consistent snapshot. Include newly added definitions, removed requirements, changed scopes and formerly absent edges.
+3. Recheck dirty providers first. Reuse a consumer only after validating its dependencies, unchanged trust assumptions and evidence. Separate body and summary dependencies. Fall back conservatively for incomplete dependencies or unsupported recursion.
+4. Report preserved, regressed, lost, blocked, recovered, added, removed and drifted claims separately. Preserve the independent violation, incomplete and input-error exit statuses. Missing baselines, deleted obligations and weaker guarantees cannot silently pass.
+5. For each edit compare incremental and clean results including subjects, bindings, verdicts, assumptions, dependency eligibility and evidence. Cover deletion, renaming, reordering, a diamond, a shared provider, cycles, cache loss and an interrupted publication.
+
+## 5. Bound cost before expanding usage
+
+* Share immutable projection data only within compatible requests for the same project, generation and edge type. Keep exclusions, roles, proof state, work counters and cancellation per claim. Hold no long-lived read transaction across tool calls.
+* Exercise deep chains, hubs, independent modules, large shared packages, identical summaries and changed leaves. Measure projection loads, node and edge visits, proof steps and rechecked dependencies. Compare k and 2k with nonzero floors and a deliberately quadratic negative control. Use the existing 1.45–2.75 growth interval only for phases expected to double.
+* Account for aggregate scratch memory, concurrency, certificate expansion, stored bytes, quotas, eviction and pinned baselines. Bound input, output and continuation work. Cancellation or an exhausted budget yields a diagnostic without a successful verdict. Verify zero extra verifier passes, persistent rows and graph changes when unused.
+
+## 6. Show evidence in Lens
+
+Offer an opt-in view for one run and generation. Summarize verdicts and blocked claims using text and symbols. Link statements, assumptions, obligations, dependencies, proofs and counterexamples. Selecting a result should reveal the subject, scope, source span, first blocker or reproduced witness, replay status and affected consumers. Support explicit replay and revision comparison where available. Keep stale or historical evidence visibly separate. Test keyboard navigation, narrow layouts, inaccessible source, empty results, stale generations and default graph centrality.
+
+## 7. Evaluate and decide the permanent tool surface
+
+Compare four conditions on identical frozen inputs and model settings. A uses existing exploration, B adds standalone verification, C adds integrated suggestions and D uses those integrations with the smaller Core profile. Also isolate the effect of loading verify up front. Cover architecture, contracts, equivalent and breaking edits, incomplete evidence, ordinary tasks and historical regression fixtures. Include negative examples where the right decision is to abstain. Blind-grade explanations separately from deterministic truth checks.
+
+| Dimension | Acceptance or measurement |
+|---|---|
+| Soundness | Zero known incorrect decisive outcomes. Require full agreement with independent small-domain oracles. Never trade correctness for speed. |
+| Evidence | Replay every accepted fixture and witness. Reject every altered, stale or incompatible negative fixture. Verify cross-OS and CLI/MCP parity. |
+| Incremental and deterministic behavior | Exact normalized agreement with clean verification, repeated seeds, reordered input and different worker counts |
+| Reach and usefulness | Report eligible / total, decisive / requested, proven, refuted and unknown by reason, language, profile and repository. Every unknown needs a reason. |
+| Change safety | Detect every supported seeded regression and policy weakening. Separate lost proofs and blocked consumers from counterexamples. |
+| Agent behavior | Proposed targets of at least 95% appropriate selection and valid first requests, at most 5% unnecessary use. Publish counts, uncertainty and ordinary-task regressions. |
+| Cost | Tool calls, retries, discovery bytes, full-session tokens per correct task, cold and warm p50/p95/p99, CPU, peak RSS, binary and disk growth. Keep timing informational. |
+| Compatibility | Default query fixtures, index contents, permission profiles, upgrades, offline operation, all platform and sanitizer gates |
+
+Try an explicit eleven-tool Core profile with list_projects, index_status, search_graph, search_code, trace_path, get_code_snippet, get_file_outline, get_architecture, check_index_coverage, detect_changes and verify. Retain all existing profiles. Test schema discovery through index_status and file outlines through snippets as separate experiments. Preserve dedicated coverage, graph comparison and Git impact tools. Keep ingestion, ADR writes and deletion on the full surface.
+
+Before retiring any name require paired task evidence, feature parity, a migration path, documented aliases and compatibility tests. If the smaller surface reduces findability or correctness, retain the original one. Publish the scorecard and unresolved limits before promoting the draft.
