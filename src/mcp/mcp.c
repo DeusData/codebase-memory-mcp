@@ -6412,14 +6412,19 @@ static char *with_review(char *page, size_t budget, yyjson_mut_doc *doc) {
     size_t m = extra ? strlen(extra) : 0;
     if (n > 2 && page[0] == '{' && page[n - 1] == '}' && m > 2 && extra[0] == '{' && n <= budget &&
         m - 1 <= budget - n) {
-        char *joined = realloc(page, n + m);
-        if (joined) {
-            page = joined;
-            page[n - 1] = ',';
-            memcpy(page + n, extra + 1, m); /* through the terminator */
+        /* Both strings use yyjson's default allocator. Grow the optional
+         * buffer so the original page survives a failed allocation. */
+        extra = safe_realloc(extra, n + m);
+        if (extra) {
+            memmove(extra + n, extra + 1, m); /* through the terminator */
+            memcpy(extra, page, n - 1);
+            extra[n - 1] = ',';
+            safe_free(page);
+            page = extra;
+            extra = NULL;
         }
     }
-    free(extra);
+    safe_free(extra);
     yyjson_mut_doc_free(doc);
     return page;
 }
