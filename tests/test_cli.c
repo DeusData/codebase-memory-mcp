@@ -2880,6 +2880,114 @@ TEST(cli_install_stages_binary_through_symlinked_install_dir) {
     PASS();
 }
 
+/* #3337 round trip: install and uninstall through a symlinked ~/.local. Only
+ * the transaction sees the resolved directory. The agent config and the PATH
+ * line keep naming ~/.local/bin, and uninstall, which matches its owned entries
+ * by that same logical path, removes both the config entry and the binary. A
+ * config naming the resolved path would survive uninstall. */
+TEST(cli_install_uninstall_roundtrip_through_symlinked_local) {
+#ifndef _WIN32
+    char tmpdir[512];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-install-symlink-rt-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    (void)chmod(tmpdir, 0700);
+
+    char real_local[640];
+    char real_target[1024];
+    char home[640];
+    char link_local[768];
+    char link_bin[896];
+    char link_target[1024];
+    char cache_dir[640];
+    char codex_dir[768];
+    char codex_config[896];
+    char zshrc[768];
+    char probe_dir[640];
+    char probe_copy[768];
+    char probe_src[1024];
+    snprintf(real_local, sizeof(real_local), "%s/vol/local", tmpdir);
+    snprintf(real_target, sizeof(real_target), "%s/bin/codebase-memory-mcp", real_local);
+    snprintf(home, sizeof(home), "%s/home", tmpdir);
+    snprintf(link_local, sizeof(link_local), "%s/.local", home);
+    snprintf(link_bin, sizeof(link_bin), "%s/bin", link_local);
+    snprintf(link_target, sizeof(link_target), "%s/codebase-memory-mcp", link_bin);
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    snprintf(codex_dir, sizeof(codex_dir), "%s/.codex", home);
+    snprintf(codex_config, sizeof(codex_config), "%s/config.toml", codex_dir);
+    snprintf(zshrc, sizeof(zshrc), "%s/.zshrc", home);
+
+    /* bin/ does not exist behind the link yet: the default first install. */
+    ASSERT_EQ(test_mkdirp(real_local), 0);
+    ASSERT_EQ(chmod(real_local, 0700), 0);
+    ASSERT_EQ(test_mkdirp(codex_dir), 0);
+    ASSERT_EQ(chmod(home, 0700), 0);
+    ASSERT_EQ(test_mkdirp(cache_dir), 0);
+    ASSERT_EQ(chmod(cache_dir, 0700), 0);
+    ASSERT_EQ(symlink(real_local, link_local), 0);
+
+    snprintf(probe_dir, sizeof(probe_dir), "%s/probe", tmpdir);
+    ASSERT_EQ(test_mkdirp(probe_dir), 0);
+    ASSERT_EQ(chmod(probe_dir, 0700), 0);
+    snprintf(probe_copy, sizeof(probe_copy), "%s/codebase-memory-mcp", probe_dir);
+    ASSERT_TRUE(th_image_probe_path(probe_src, sizeof(probe_src)));
+    ASSERT_EQ(cbm_clone_or_copy_file(probe_src, probe_copy), 0);
+    ASSERT_EQ(chmod(probe_copy, 0700), 0);
+
+    const char *const env_names[] = {"HOME", "CBM_CACHE_DIR", "CODEX_HOME", "PATH", "SHELL"};
+    char *saved_env[sizeof(env_names) / sizeof(env_names[0])];
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        saved_env[i] = save_test_env(env_names[i]);
+        cbm_unsetenv(env_names[i]);
+    }
+    cbm_setenv("HOME", home, 1);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    cbm_setenv("PATH", tmpdir, 1);
+    cbm_setenv("SHELL", "/bin/zsh", 1);
+    cbm_cli_set_self_path_override_for_test(probe_copy);
+    cli_activation_fake_t fake = {.mutation_reserve_result = 1};
+    cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
+    cbm_cli_set_activation_ops_for_test(&ops);
+
+    char *install_argv[] = {"--clients=codex", "--yes"};
+    int install_rc = cli_test_cmd_install(2, install_argv);
+    struct stat state;
+    bool published = install_rc == 0 && stat(real_target, &state) == 0 && S_ISREG(state.st_mode);
+    char *text = read_test_file_alloc(codex_config);
+    bool config_logical = text && strstr(text, link_target) && !strstr(text, "/vol/local");
+    free(text);
+    text = read_test_file_alloc(zshrc);
+    bool path_logical = text && strstr(text, link_bin) && !strstr(text, "/vol/local");
+    free(text);
+
+    char *uninstall_argv[] = {"uninstall", "--yes"};
+    int uninstall_rc = cli_test_cmd_uninstall(2, uninstall_argv);
+    bool binary_removed = lstat(link_target, &state) != 0 && lstat(real_target, &state) != 0;
+    text = read_test_file_alloc(codex_config);
+    bool config_removed =
+        !text || (!strstr(text, "[mcp_servers.codebase-memory-mcp]") && !strstr(text, link_target));
+    free(text);
+
+    cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_cli_set_self_path_override_for_test(NULL);
+    cbm_set_auto_answer_for_test(0);
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        restore_test_env(env_names[i], saved_env[i]);
+    }
+    test_rmdir_r(tmpdir);
+
+    ASSERT_EQ(install_rc, 0);
+    ASSERT_TRUE(published);
+    ASSERT_TRUE(config_logical);
+    ASSERT_TRUE(path_logical);
+    ASSERT_EQ(uninstall_rc, 0);
+    ASSERT_TRUE(binary_removed);
+    ASSERT_TRUE(config_removed);
+#endif
+    PASS();
+}
+
 TEST(cli_activation_commands_reject_malformed_and_unknown_flags) {
     cli_activation_fake_t fake = {
         .mutation_reserve_result = 1,
@@ -22110,6 +22218,7 @@ SUITE(cli) {
     RUN_TEST(cli_install_force_quiesces_active_cohort_before_replacing_binary);
     RUN_TEST(cli_install_dir_and_skip_config_stage_first_install_safely);
     RUN_TEST(cli_install_stages_binary_through_symlinked_install_dir);
+    RUN_TEST(cli_install_uninstall_roundtrip_through_symlinked_local);
     RUN_TEST(cli_activation_commands_reject_malformed_and_unknown_flags);
     RUN_TEST(cli_install_hooks_preference_persists_and_migrates_owned_state);
     RUN_TEST(cli_no_hooks_plan_covers_every_hook_installer_family);
