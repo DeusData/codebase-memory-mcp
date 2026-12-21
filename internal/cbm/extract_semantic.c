@@ -271,13 +271,16 @@ static void try_emit_assignment_write(CBMExtractCtx *ctx, TSNode node, const cha
         rw.enclosing_func_qn = func_qn;
         rw.is_member_access = is_member;
         /* VB.NET member-access LHS: keep the receiver text for the Field
-         * guard (see CBMUsage.receiver). */
+         * guard (see CBMUsage.receiver), and its declared type when the file
+         * states it (review #3402). */
         rw.receiver = NULL;
+        rw.receiver_type = NULL;
         if (is_member && ctx->language == CBM_LANG_VISUALBASIC) {
             TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
             if (!ts_node_is_null(object)) {
                 rw.receiver = cbm_node_text(ctx->arena, object, ctx->source);
             }
+            rw.receiver_type = cbm_vb_access_receiver_type(ctx, left);
         }
         cbm_rw_push(&ctx->result->rw, ctx->arena, rw);
     }
@@ -360,13 +363,16 @@ void handle_readwrites(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                 rw.enclosing_func_qn = state->enclosing_func_qn;
                 rw.is_member_access = is_member;
                 /* VB.NET member-access LHS: keep the receiver text for the
-                 * Field guard (see CBMUsage.receiver). */
+                 * Field guard (see CBMUsage.receiver), and its declared type
+                 * when the file states it (review #3402). */
                 rw.receiver = NULL;
+                rw.receiver_type = NULL;
                 if (is_member && ctx->language == CBM_LANG_VISUALBASIC) {
                     TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
                     if (!ts_node_is_null(object)) {
                         rw.receiver = cbm_node_text(ctx->arena, object, ctx->source);
                     }
+                    rw.receiver_type = cbm_vb_access_receiver_type(ctx, left);
                 }
                 cbm_rw_push(&ctx->result->rw, ctx->arena, rw);
             }

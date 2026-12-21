@@ -20773,16 +20773,17 @@ TEST(vb_receiver_type_untyped_dim_falls_to_class_member) {
     PASS();
 }
 
-TEST(vb_receiver_type_typed_root_deep_chain_is_external) {
+TEST(vb_receiver_type_typed_root_deep_chain_is_chain) {
     /* `Dim o As OrderColl; o.Items.Add(x)` goes through a member OF
-     * OrderColl, unread here — external, not OrderColl's own Add. */
+     * OrderColl: the resolver reads the member's declared type from the
+     * graph (review #3402). */
     ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
                                       "    Public Sub Go()\n"
                                       "        Dim o As OrderColl = New OrderColl()\n"
                                       "        o.Items.Add(1)\n"
                                       "    End Sub\n"
                                       "End Class\n",
-                                      "o.Items.Add", "<external>"),
+                                      "o.Items.Add", "<chain>OrderColl.Items"),
               0);
     PASS();
 }
@@ -20799,15 +20800,15 @@ TEST(vb_receiver_type_typed_root_direct_call_keeps_type) {
     PASS();
 }
 
-TEST(vb_receiver_type_typed_param_deep_chain_is_external) {
-    /* `Public Sub Go(o As OrderColl)` + `o.Items.Add(x)`: the same deep
-     * chain rule as a typed Dim — external, not OrderColl's own Add. */
+TEST(vb_receiver_type_typed_param_deep_chain_is_chain) {
+    /* `Public Sub Go(o As OrderColl)` + `o.Items.Add(x)`: the same chain
+     * rule as a typed Dim. */
     ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
                                       "    Public Sub Go(o As OrderColl)\n"
                                       "        o.Items.Add(1)\n"
                                       "    End Sub\n"
                                       "End Class\n",
-                                      "o.Items.Add", "<external>"),
+                                      "o.Items.Add", "<chain>OrderColl.Items"),
               0);
     PASS();
 }
@@ -20820,6 +20821,91 @@ TEST(vb_receiver_type_typed_param_direct_call_keeps_type) {
                                       "End Class\n",
                                       "o.Add", "OrderColl"),
               0);
+    PASS();
+}
+
+TEST(vb_receiver_type_class_root_member_chain) {
+    /* `Application.Log.AddException(x)`: the root names a type, one member
+     * hop carries the chain marker (review #3402 — DDU's Application.Log). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Application.Log.AddException(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "Application.Log.AddException", "<chain>Application.Log"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_typed_root_two_hops_is_external) {
+    /* `o.A.B.M(x)`: the second hop's type is unread anywhere here — the
+     * receiver is explicitly external. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim o As OrderColl = New OrderColl()\n"
+                                      "        o.A.B.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "o.A.B.Add", "<external>"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_cast_root) {
+    /* DirectCast/CType/TryCast: the receiver is the cast result. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(x As Object)\n"
+                                      "        DirectCast(x, M2TSStream).Save(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "DirectCast(x, M2TSStream).Save", "M2TSStream"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_cast_root_member_chain) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(x As Object)\n"
+                                      "        CType(x, HelpForm).Doc.Save(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "CType(x, HelpForm).Doc.Save", "<chain>HelpForm.Doc"),
+              0);
+    PASS();
+}
+
+TEST(vb_extension_method_marks_extension_props) {
+    /* <Extension()> records the marker and the first parameter's declared
+     * type, so the resolve paths can answer a call no instance member owns
+     * (review #3402). */
+    CBMFileResult *r = extract("Module StringExtensions\n"
+                               "    <Extension()>\n"
+                               "    Public Function RightLast(value As String, n As Integer) As String\n"
+                               "        Return value\n"
+                               "    End Function\n"
+                               "    Public Function Plain(value As String) As String\n"
+                               "        Return value\n"
+                               "    End Function\n"
+                               "End Module\n",
+                               CBM_LANG_VISUALBASIC, "t", "StringExtensions.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int ext = 0, plain = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (strcmp(def->name, "RightLast") == 0) {
+            ext++;
+            ASSERT_TRUE(vb_def_has_prop(def, "extension", "true"));
+            ASSERT_TRUE(vb_def_has_prop(def, "extension_recv", "String"));
+        }
+        if (strcmp(def->name, "Plain") == 0) {
+            plain++;
+            ASSERT_FALSE(vb_def_has_prop(def, "extension", "true"));
+        }
+    }
+    ASSERT_EQ(ext, 1);
+    ASSERT_EQ(plain, 1);
+    cbm_free_result(r);
     PASS();
 }
 
@@ -20906,6 +20992,32 @@ TEST(vb_member_access_usage_marks_member_and_receiver) {
     ASSERT_NOT_NULL(u);
     ASSERT_FALSE(u->is_member_access);
     ASSERT_NULL(u->receiver);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(vb_member_access_usage_carries_receiver_type) {
+    /* `Dim npu As DeviceSet` + `npu.ChildDevices`: the Field read carries
+     * the receiver's declared type (review #3402). */
+    CBMFileResult *r = extract("Class C\n"
+                               "    Public Sub M()\n"
+                               "        Dim npu As DeviceSet = New DeviceSet()\n"
+                               "        Dim kids = npu.ChildDevices\n"
+                               "        Dim s = DirectCast(npu, DeviceSet).Checked\n"
+                               "    End Sub\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "C.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMUsage *u = vb_find_usage(r, "ChildDevices");
+    ASSERT_NOT_NULL(u);
+    ASSERT_TRUE(u->is_member_access);
+    ASSERT_NOT_NULL(u->receiver_type);
+    ASSERT_STR_EQ(u->receiver_type, "DeviceSet");
+    u = vb_find_usage(r, "Checked");
+    ASSERT_NOT_NULL(u);
+    ASSERT_NOT_NULL(u->receiver_type);
+    ASSERT_STR_EQ(u->receiver_type, "DeviceSet");
     cbm_free_result(r);
     PASS();
 }
@@ -21323,14 +21435,20 @@ SUITE(extraction) {
     RUN_TEST(vb_receiver_type_foreign_root_deep_chain_is_external);
     RUN_TEST(vb_receiver_type_untyped_dim_falls_to_class_member);
     RUN_TEST(vb_receiver_type_untyped_dim_does_not_hide_typed_one);
-    RUN_TEST(vb_receiver_type_typed_root_deep_chain_is_external);
+    RUN_TEST(vb_receiver_type_typed_root_deep_chain_is_chain);
     RUN_TEST(vb_receiver_type_typed_root_direct_call_keeps_type);
-    RUN_TEST(vb_receiver_type_typed_param_deep_chain_is_external);
+    RUN_TEST(vb_receiver_type_typed_param_deep_chain_is_chain);
     RUN_TEST(vb_receiver_type_typed_param_direct_call_keeps_type);
+    RUN_TEST(vb_receiver_type_class_root_member_chain);
+    RUN_TEST(vb_receiver_type_typed_root_two_hops_is_external);
+    RUN_TEST(vb_receiver_type_cast_root);
+    RUN_TEST(vb_receiver_type_cast_root_member_chain);
+    RUN_TEST(vb_extension_method_marks_extension_props);
     RUN_TEST(vb_receiver_type_bare_call_absent);
     RUN_TEST(vb_receiver_type_mybase_from_inherits);
     RUN_TEST(vb_receiver_type_mybase_without_inherits_absent);
     RUN_TEST(vb_member_access_usage_marks_member_and_receiver);
+    RUN_TEST(vb_member_access_usage_carries_receiver_type);
     RUN_TEST(vb_member_access_write_marks_member_and_receiver);
     RUN_TEST(vb_region_does_not_break_extraction);
     RUN_TEST(vb_winforms_designer_shapes);

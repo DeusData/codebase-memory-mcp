@@ -10,6 +10,7 @@
 #include "discover/test_conventions.h"
 #include "foundation/sha256.h"
 #include "foundation/mem_core.h" // cbm_realloc/cbm_free -- walk_defs stack
+#include <strings.h>             // strcasecmp (VB attribute names fold case)
 #include "extract_node_stack.h"
 #include "resolve_stats.h"
 #include "simhash/minhash.h"
@@ -244,6 +245,8 @@ static TSNode find_class_body(TSNode class_node, CBMLanguage lang);
 static void extract_enum_members(CBMExtractCtx *ctx, TSNode node, const char *class_qn);
 static void extract_record_accessors(CBMExtractCtx *ctx, TSNode node, const char *class_qn);
 static void extract_elixir_call(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec);
+static void vb_set_extension_props(CBMArena *a, TSNode decl, const char *source,
+                                   CBMDefinition *def);
 
 // --- Helpers ---
 
@@ -12278,6 +12281,9 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
 
     def.decorators = extract_decorators(a, child, ctx->source, ctx->language, spec);
     extract_route_from_decorators(a, child, ctx->source, spec, &def.route_path, &def.route_method);
+    if (ctx->language == CBM_LANG_VISUALBASIC) {
+        vb_set_extension_props(a, child, ctx->source, &def);
+    }
     if (ctx->language == CBM_LANG_PYTHON) {
         def_set_type_params(a, &def, py_type_param_names(a, child, ctx->source));
         def_set_global_names(a, &def, py_body_global_names(a, child, ctx->source));
@@ -15299,6 +15305,70 @@ static char *vb_as_clause_type(CBMArena *a, TSNode as_clause, const char *source
         *paren = '\0';
     }
     return text;
+}
+
+/* A VB method declared <Extension()> extends its first parameter's type, so
+ * a call whose receiver matches no project instance member may still name
+ * it (review #3402: staxrip's *Extensions modules — `value.RightLast`,
+ * `path.Ext.EqualsAny`, `tbProfileName.SendMessageCue`). Record the marker
+ * and, when the clause states it, the first parameter's declared type: the
+ * resolve paths bind an extension candidate whose receiver type the
+ * receiver's ownership closure names, and allow a name-only extension match
+ * for a receiver outside the index. */
+static void vb_set_extension_props(CBMArena *a, TSNode decl, const char *source,
+                                   CBMDefinition *def) {
+    TSNode wrappers[MAX_ATTR_WRAPPERS];
+    int nw = cbm_find_children_by_kind(decl, "attribute_list", wrappers, MAX_ATTR_WRAPPERS);
+    bool is_ext = false;
+    for (int i = 0; i < nw && !is_ext; i++) {
+        uint32_t n = ts_node_named_child_count(wrappers[i]);
+        for (uint32_t j = 0; j < n; j++) {
+            TSNode attr = ts_node_named_child(wrappers[i], j);
+            if (strcmp(ts_node_type(attr), "attribute") != 0) {
+                continue;
+            }
+            TSNode nm = ts_node_child_by_field_name(attr, TS_FIELD("name"));
+            char *text = ts_node_is_null(nm) ? NULL : cbm_node_text(a, nm, source);
+            if (!text) {
+                continue;
+            }
+            const char *leaf = strrchr(text, '.');
+            leaf = leaf ? leaf + 1 : text;
+            if (strcasecmp(leaf, "Extension") == 0 || strcasecmp(leaf, "ExtensionAttribute") == 0) {
+                is_ext = true;
+                break;
+            }
+        }
+    }
+    if (!is_ext) {
+        return;
+    }
+    const char *recv = NULL;
+    TSNode params = ts_node_child_by_field_name(decl, TS_FIELD("parameters"));
+    if (!ts_node_is_null(params)) {
+        uint32_t n = ts_node_named_child_count(params);
+        for (uint32_t i = 0; i < n; i++) {
+            TSNode param = ts_node_named_child(params, i);
+            if (strcmp(ts_node_type(param), "parameter") != 0) {
+                continue;
+            }
+            TSNode asc = cbm_find_child_by_kind(param, "as_clause");
+            if (!ts_node_is_null(asc)) {
+                recv = vb_as_clause_type(a, asc, source);
+            }
+            break; /* only the first parameter carries the extended type */
+        }
+    }
+    const char **kv = (const char **)cbm_arena_alloc(a, 5 * sizeof(*kv));
+    if (!kv) {
+        return;
+    }
+    kv[0] = "extension";
+    kv[1] = "true";
+    kv[2] = "extension_recv";
+    kv[3] = recv ? recv : "";
+    kv[4] = NULL;
+    def->extra_props = kv;
 }
 
 /* One VB.NET Field def: `name_node` names it, `decl` is the declaration that

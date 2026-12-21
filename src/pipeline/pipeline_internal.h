@@ -316,14 +316,16 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
  * reference resolvers (pass_usages.c / pass_parallel.c — MUST stay in
  * lockstep). */
 bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
-                                    const char *receiver, const char *candidate_qn,
-                                    const char *caller_class);
+                                    const char *receiver, const char *receiver_type,
+                                    const char *candidate_qn, const char *caller_class);
 /* VB.NET member-access value reference (TZ member-access-resolution A2):
  * pick the Field/Variable candidate the receiver's ownership closure owns
  * (strategy "vb_receiver_member"), empty when none — the caller keeps its
- * suppression behavior then. */
+ * suppression behavior then. `receiver_type` (CBMUsage.receiver_type) states
+ * the receiver's declared type; NULL keeps the receiver-text rules. */
 cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
                                                     const char *ref_name, const char *receiver,
+                                                    const char *receiver_type,
                                                     const char *caller_class, const char *module_qn,
                                                     const char **import_map_vals,
                                                     int import_map_count, bool caller_test);

@@ -549,14 +549,20 @@ typedef struct {
                                      // guard's unique-name exemption. Default false.
     /* VB.NET member call (x.M(...) / Me.F.M(...)) whose receiver's DECLARED
      * type is known from the source: a Dim/As declaration, an As New or
-     * New-typed initializer, a parameter, a class field or property, or an
-     * unbound upper-case root (String.Format, where the root IS the type).
-     * The simple type name is recorded (List(Of T) -> List); the dotted
-     * form is not kept. An EMPTY string marks a self-rooted chain
-     * (Me.F.M(...)) whose member F the class does not declare: the type is
-     * external, so a name-only bind must be refused, not guessed. NULL when
-     * no receiver type is known. VB.NET only; read by the resolve paths in
-     * pass_calls.c / pass_parallel.c. Default NULL. */
+     * New-typed initializer, a parameter, a class field or property, a
+     * DirectCast/CType/TryCast receiver, or an unbound upper-case root
+     * (String.Format, where the root IS the type). The simple type name is
+     * recorded (List(Of T) -> List); the dotted form is not kept. Three
+     * markers extend the plain type name: an EMPTY string marks a
+     * self-rooted chain (Me.F.M(...)) whose member F the class does not
+     * declare; "<chain>T.M" marks a receiver reached through one member hop
+     * of a typed root (`o.Items.Add` with `Dim o As OrderColl`,
+     * `Application.Log.Add` with a project class Application) — the resolver
+     * reads member M's declared type from the graph; "<external>" marks a
+     * chain of two or more unread hops (System.IO.File.Exists). All three
+     * refuse the weak name-only pick. NULL when no receiver type is known.
+     * VB.NET only; read by the resolve paths in pass_calls.c /
+     * pass_parallel.c. Default NULL. */
     const char *receiver_type;
     bool has_trailing_closure;
     bool args_truncated;
@@ -754,8 +760,13 @@ typedef struct {
      * self receiver) may. NULL when the reference is not a member half.
      * VB.NET only today; other languages keep it NULL. */
     const char *receiver;
-    /* Fixed-width fields grouped so the record packs to 48 bytes (was 40
-     * before `receiver`; the Go corpus holds 4.68M of these). Field meanings
+    /* VB.NET member-access references: the receiver's declared type when the
+     * file states it (the same evidence CBMCall.receiver_type carries:
+     * cbm_vb_access_receiver_type). Lets the resolve passes bind the Field
+     * the receiver's type owns (`npu.ChildDevices` with `Dim npu As X`)
+     * instead of dropping the reference. VB.NET only; NULL elsewhere. */
+    const char *receiver_type;
+    /* Fixed-width fields grouped so the record packs tight. Field meanings
      * unchanged. */
     uint32_t lexical_scope_id;       // extraction-local scope instance; never graph identity
     uint32_t site_start_byte;        // exact reference-token span; end > start when present
@@ -783,6 +794,9 @@ typedef struct {
      * a member-access LHS (`x.Count = 5` → receiver "x"); see
      * CBMUsage.receiver. NULL otherwise. */
     const char *receiver;
+    /* VB.NET: the receiver's declared type when the file states it; see
+     * CBMUsage.receiver_type. NULL otherwise. */
+    const char *receiver_type;
     bool is_write;         // true = write, false = read
     bool is_member_access; // var_name is the field half of a selector/member LHS
                            // (`t.err = x` → "err"); the receiver is stripped here,
@@ -1574,6 +1588,15 @@ const char *cbm_test_definition_qn(CBMExtractCtx *ctx, TSNode function);
 bool cbm_test_definition_owners_match(const CBMFileResult *owners, const char *source,
                                       int source_len, bool cpp_mode, const char *module_qn);
 const char *cbm_test_definition_owner_qn(const CBMFileResult *owners, TSNode function);
+
+/* VB.NET: the receiver's declared type of a member access (extract_calls.c),
+ * shared by the call path (CBMCall.receiver_type) and the member-access
+ * reference path (CBMUsage.receiver_type). `access` is the
+ * member_access_expression whose object is the receiver to type. NULL when
+ * the file states nothing; the CBMCall.receiver_type comment documents the
+ * markers ("", "<chain>T.M", "<external>"). The returned string lives in
+ * ctx->arena. */
+char *cbm_vb_access_receiver_type(CBMExtractCtx *ctx, TSNode access);
 
 /* The most Kotlin parameters the extractor stores for one declaration (the
  * signature lists' cap). A list of this length may have been cut: its shape

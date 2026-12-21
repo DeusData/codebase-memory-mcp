@@ -3347,7 +3347,9 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
          * (`x.Count`, `list.Add`) — with the receiver's source text, so the
          * resolve passes can keep qualified references (`RMHomeConst.ADD`)
          * and self receivers while refusing the weak short-name Field bind
-         * (TZ member-access-resolution R1/R2). */
+         * (TZ member-access-resolution R1/R2). The receiver's declared type
+         * goes along when the file states it (review #3402: `npu.ChildDevices`
+         * with `Dim npu As X` binds X's field). */
         if (ctx->language == CBM_LANG_VISUALBASIC && !usage.is_member_access) {
             TSNode parent = ts_node_parent(node);
             if (!ts_node_is_null(parent) &&
@@ -3359,6 +3361,7 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
                     if (!ts_node_is_null(object)) {
                         usage.receiver = cbm_node_text(ctx->arena, object, ctx->source);
                     }
+                    usage.receiver_type = cbm_vb_access_receiver_type(ctx, parent);
                 }
             }
         }

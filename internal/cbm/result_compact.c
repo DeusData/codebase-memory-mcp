@@ -410,6 +410,7 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
         cr_str(c, &r->usages.items[i].ref_name);
         cr_str(c, &r->usages.items[i].enclosing_func_qn);
         cr_str(c, &r->usages.items[i].receiver);
+        cr_str(c, &r->usages.items[i].receiver_type);
     }
     cr_array(c, (void **)&r->throws.items, r->throws.count, sizeof(CBMThrow));
     for (int i = 0; i < r->throws.count && r->throws.items; i++) {
@@ -421,6 +422,7 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
         cr_str(c, &r->rw.items[i].var_name);
         cr_str(c, &r->rw.items[i].enclosing_func_qn);
         cr_str(c, &r->rw.items[i].receiver);
+        cr_str(c, &r->rw.items[i].receiver_type);
     }
     cr_array(c, (void **)&r->type_refs.items, r->type_refs.count, sizeof(CBMTypeRef));
     for (int i = 0; i < r->type_refs.count && r->type_refs.items; i++) {

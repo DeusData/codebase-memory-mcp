@@ -184,6 +184,16 @@ struct cbm_registry {
      * key and value owned). NULL until cbm_registry_build_vb_base_closures
      * runs; the VB ownership walk falls back to a bounded live walk then. */
     CBMHashTable *vb_base_closures;
+    /* VB.NET: "classQN|foldedMember" -> the member's declared type, for
+     * Field/Property defs (key and value owned). The chain receiver marker
+     * ("<chain>T.M", CBMCall.receiver_type) resolves through it. NULL until
+     * cbm_registry_build_vb_base_closures runs. */
+    CBMHashTable *vb_member_types;
+    /* VB.NET: extension method QN -> its first parameter's declared type
+     * ("" when unstated; key and value owned). A receiver-typed call that no
+     * instance member answers may still name an <Extension()> candidate
+     * (review #3402). NULL until cbm_registry_build_vb_base_closures runs. */
+    CBMHashTable *vb_extensions;
 };
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
@@ -1960,6 +1970,15 @@ void cbm_registry_free(cbm_registry_t *r) {
     if (r->vb_base_closures) {
         cbm_ht_foreach(r->vb_base_closures, free_vb_base_closure, NULL);
         cbm_ht_free(r->vb_base_closures);
+    }
+    /* Same owned-key/owned-value shape as vb_folded. */
+    if (r->vb_member_types) {
+        cbm_ht_foreach(r->vb_member_types, free_vb_folded, NULL);
+        cbm_ht_free(r->vb_member_types);
+    }
+    if (r->vb_extensions) {
+        cbm_ht_foreach(r->vb_extensions, free_vb_folded, NULL);
+        cbm_ht_free(r->vb_extensions);
     }
     cbm_ht_foreach(r->exact, free_label, NULL);
     cbm_ht_free(r->exact);
@@ -6143,6 +6162,125 @@ static void vb_bc_build_bucket(const char *name, void *value, void *ud) {
     }
 }
 
+/* A flat string property of a node properties JSON ("key":"value"), copied
+ * into `buf`; false when absent. The strstr scan (not a full JSON parse) is
+ * what build_return_type_table does on the same text (pass_calls.c); the
+ * values read here are type names and the extension marker, which carry no
+ * escapes worth decoding. */
+static bool vb_props_str(const char *json, const char *key, char *buf, size_t cap) {
+    if (!json || !key || cap < PAIR_LEN) {
+        return false;
+    }
+    char pat[CBM_SZ_64];
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char *p = strstr(json, pat);
+    if (!p) {
+        return false;
+    }
+    p += strlen(pat);
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p != '"') {
+        return false;
+    }
+    p++;
+    size_t n = 0;
+    while (p[n] && p[n] != '"' && n + SKIP_ONE < cap) {
+        buf[n] = p[n];
+        n++;
+    }
+    if (p[n] != '"') {
+        return false;
+    }
+    buf[n] = '\0';
+    return true;
+}
+
+/* One by_name bucket of the member-type / extension build: Field defs feed
+ * vb_member_types ("ownerQN|foldedMember" -> declared type), Method defs
+ * with the extension prop feed vb_extensions (QN -> first parameter type). */
+static void vb_mt_build_bucket(const char *name, void *value, void *ud) {
+    (void)name;
+    vb_bc_build_t *b = ud;
+    qn_array_t *arr = value;
+    const uint8_t *langs = qn_lang_flags(arr);
+    for (int i = 0; i < arr->count; i++) {
+        if (langs && langs[i] != (uint8_t)CBM_LANG_VISUALBASIC) {
+            continue;
+        }
+        const char *label = cbm_registry_label_of(b->r, arr->items[i]);
+        if (!label) {
+            continue;
+        }
+        bool is_field = strcmp(label, "Field") == 0;
+        bool is_method =
+            !is_field && (strcmp(label, "Method") == 0 || strcmp(label, "Function") == 0);
+        if (!is_field && !is_method) {
+            continue;
+        }
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(b->gbuf, arr->items[i]);
+        if (!node || !node->properties_json) {
+            continue;
+        }
+        if (is_method) {
+            char ext[CBM_SZ_8];
+            if (!vb_props_str(node->properties_json, "extension", ext, sizeof(ext)) ||
+                strcmp(ext, "true") != 0) {
+                continue;
+            }
+            char recv[CBM_SZ_256];
+            if (!vb_props_str(node->properties_json, "extension_recv", recv, sizeof(recv))) {
+                recv[0] = '\0';
+            }
+            if (!cbm_ht_get(b->r->vb_extensions, arr->items[i])) {
+                char *key = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, arr->items[i]);
+                char *val = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, recv);
+                if (key && val) {
+                    cbm_ht_set(b->r->vb_extensions, key, val);
+                } else {
+                    cbm_free(CBM_MEM_CLASS_OTHER, key);
+                    cbm_free(CBM_MEM_CLASS_OTHER, val);
+                }
+            }
+            continue;
+        }
+        char type[CBM_SZ_256];
+        if (!vb_props_str(node->properties_json, "return_type", type, sizeof(type)) || !type[0]) {
+            continue;
+        }
+        /* The member's owner is its QN minus the last segment (a same-named
+         * method twin carries the #field fence — cut it too). */
+        const char *qn = arr->items[i];
+        const char *dot = strrchr(qn, '.');
+        if (!dot || dot == qn) {
+            continue;
+        }
+        const char *mname = dot + SKIP_ONE;
+        const char *fence = strchr(mname, '#');
+        size_t mlen = fence ? (size_t)(fence - mname) : strlen(mname);
+        char mfold[CBM_SZ_512];
+        if (!vb_fold(mname, mlen, mfold, sizeof(mfold))) {
+            continue;
+        }
+        char key[CBM_SZ_1K];
+        int kn = snprintf(key, sizeof(key), "%.*s|%s", (int)(dot - qn), qn, mfold);
+        if (kn <= 0 || (size_t)kn >= sizeof(key)) {
+            continue;
+        }
+        if (!cbm_ht_get(b->r->vb_member_types, key)) {
+            char *k = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, key);
+            char *v = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, type);
+            if (k && v) {
+                cbm_ht_set(b->r->vb_member_types, k, v);
+            } else {
+                cbm_free(CBM_MEM_CLASS_OTHER, k);
+                cbm_free(CBM_MEM_CLASS_OTHER, v);
+            }
+        }
+    }
+}
+
 void cbm_registry_build_vb_base_closures(cbm_registry_t *r, const cbm_gbuf_t *gbuf) {
     /* vb_folded is filled only by VB.NET definitions: no VB, no work. */
     if (!r || !gbuf || r->vb_base_closures || !r->vb_folded) {
@@ -6154,6 +6292,13 @@ void cbm_registry_build_vb_base_closures(cbm_registry_t *r, const cbm_gbuf_t *gb
     }
     vb_bc_build_t b = {r, gbuf};
     cbm_ht_foreach(r->by_name, vb_bc_build_bucket, &b);
+    /* The member-type and extension indexes ride the same one-time build:
+     * both are read only through a receiver-typed VB resolve. */
+    r->vb_member_types = cbm_ht_create(CBM_SZ_1K);
+    r->vb_extensions = cbm_ht_create(CBM_SZ_256);
+    if (r->vb_member_types && r->vb_extensions) {
+        cbm_ht_foreach(r->by_name, vb_mt_build_bucket, &b);
+    }
 }
 
 /* Case-insensitive prefix test with a boundary: `receiver` starts with
@@ -6267,6 +6412,145 @@ static void vb_declared_type_closure(const cbm_registry_t *r, const char *type_l
     }
 }
 
+/* Receiver-type markers written by extraction (extract_calls.c; the
+ * CBMCall.receiver_type comment documents the contract). MUST match. */
+#define VB_CHAIN_MARK "<chain>"
+#define VB_EXTERNAL_MARK "<external>"
+
+/* The declared type the chain receiver "<chain>T.M" names: the declared type
+ * of member M of T (or of the nearest base declaring it), read from the
+ * graph's Field defs (vb_member_types). NULL when the graph holds no such
+ * member — the receiver then stays unknown to the instance-member closure. */
+static const char *vb_chain_member_type(const cbm_registry_t *r, const char *chain) {
+    if (!r->vb_member_types) {
+        return NULL;
+    }
+    const char *body = chain + sizeof(VB_CHAIN_MARK) - 1;
+    const char *dot = strrchr(body, '.');
+    if (!dot || dot == body || !dot[SKIP_ONE]) {
+        return NULL;
+    }
+    char mfold[CBM_SZ_512];
+    if (!vb_fold(dot + SKIP_ONE, strlen(dot + SKIP_ONE), mfold, sizeof(mfold))) {
+        return NULL;
+    }
+    /* The type text may be qualified (`Ns.HelpForm.Doc`): its leaf names the
+     * type, as in cbm_registry_resolve_vb_receiver. */
+    const char *tleaf = dot;
+    while (tleaf > body && tleaf[-1] != '.') {
+        tleaf--;
+    }
+    size_t tllen = (size_t)(dot - tleaf);
+    char leaf_buf[VB_BASE_LEAF_LEN];
+    if (tllen == 0 || tllen >= sizeof(leaf_buf)) {
+        return NULL;
+    }
+    memcpy(leaf_buf, tleaf, tllen);
+    leaf_buf[tllen] = '\0';
+    vb_owner_closure_t closure;
+    vb_declared_type_closure(r, leaf_buf, &closure);
+    for (int i = 0; i < closure.leaf_count; i++) {
+        const qn_array_t *arr = cbm_ht_get(r->by_name, closure.leaves[i]);
+        if (!arr) {
+            continue;
+        }
+        for (int k = 0; k < arr->count; k++) {
+            if (!vb_bc_label_class_like(cbm_registry_label_of(r, arr->items[k]))) {
+                continue;
+            }
+            char key[CBM_SZ_1K];
+            int kn = snprintf(key, sizeof(key), "%s|%s", arr->items[k], mfold);
+            if (kn <= 0 || (size_t)kn >= sizeof(key)) {
+                continue;
+            }
+            const char *type = cbm_ht_get(r->vb_member_types, key);
+            if (type && type[0]) {
+                return type;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* The receiver's leaf names a project type: only then does the extension
+ * parameter check have something to test against — a framework hierarchy
+ * (TextBox : Control) is unread here, so its receiver fails open. */
+static bool vb_type_known(const cbm_registry_t *r, const char *leaf) {
+    const qn_array_t *arr = cbm_ht_get(r->by_name, leaf);
+    if (!arr) {
+        return false;
+    }
+    for (int i = 0; i < arr->count; i++) {
+        if (vb_bc_label_class_like(cbm_registry_label_of(r, arr->items[i]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool vb_closure_names_leaf(const vb_owner_closure_t *c, const char *leaf) {
+    for (int i = 0; i < c->leaf_count; i++) {
+        if (strcasecmp(c->leaves[i], leaf) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+#define CONF_VB_EXTENSION 0.55
+
+/* A receiver-typed VB call no instance member answered may still name a
+ * project <Extension()> method (review #3402: staxrip's *Extensions modules
+ * — `value.RightLast`, `tbProfileName.SendMessageCue`). The extension's
+ * first parameter type must sit in the receiver's ownership closure when the
+ * receiver names a project type; a receiver outside the index, an unread
+ * chain and an unstated parameter type fail open to the name match. */
+static cbm_resolution_t vb_resolve_extension(const cbm_registry_t *r, const qn_array_t *arr,
+                                             const vb_owner_closure_t *closure, bool receiver_known,
+                                             const char *module_qn, bool caller_test) {
+    if (!r->vb_extensions || !arr) {
+        return empty_result();
+    }
+    char *matches[REG_MAX_CANDIDATES];
+    uint8_t match_test[REG_MAX_CANDIDATES];
+    uint8_t match_lang[REG_MAX_CANDIDATES];
+    const uint8_t *flags = qn_test_flags(arr);
+    const uint8_t *langs = qn_lang_flags(arr);
+    int n = 0;
+    for (int i = 0; i < arr->count && n < REG_MAX_CANDIDATES; i++) {
+        const char *label = cbm_registry_label_of(r, arr->items[i]);
+        if (!label || (strcmp(label, "Method") != 0 && strcmp(label, "Function") != 0)) {
+            continue;
+        }
+        const char *recv = cbm_ht_get(r->vb_extensions, arr->items[i]);
+        if (!recv) {
+            continue;
+        }
+        if (recv[0] && receiver_known && closure && !closure->truncated) {
+            const char *rleaf = strrchr(recv, '.');
+            rleaf = rleaf ? rleaf + SKIP_ONE : recv;
+            if (!vb_closure_names_leaf(closure, rleaf)) {
+                continue;
+            }
+        }
+        matches[n] = arr->items[i];
+        match_test[n] = flags[i];
+        match_lang[n] = langs ? langs[i] : (uint8_t)CBM_LANG_COUNT;
+        n++;
+    }
+    if (n == 0) {
+        return empty_result();
+    }
+    const char *best =
+        best_by_import_distance(r, (const char **)matches, match_test, langs ? match_lang : NULL, n,
+                                module_qn, caller_test);
+    if (!best) {
+        return empty_result();
+    }
+    double conf = candidate_count_penalty(CONF_VB_EXTENSION, n);
+    return (cbm_resolution_t){best, "vb_extension", conf, n};
+}
+
 cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const char *callee_name,
                                                   const char *receiver_type, const char *module_qn,
                                                   const char **import_map_vals,
@@ -6281,6 +6565,20 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
     const qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(callee_name));
     if (!arr || arr->count == 0) {
         return empty_result();
+    }
+    /* A chain receiver (<chain>T.M, extract_calls.c): the call goes through
+     * member M of T, so the receiver's type is M's declared type, read from
+     * the graph (Application.Log -> AppLog). An unreadable chain leaves the
+     * receiver unknown: no instance bind, but an <Extension()> candidate may
+     * still answer; the weak name pick stays refused (review #3402). */
+    if (strncmp(receiver_type, VB_CHAIN_MARK, sizeof(VB_CHAIN_MARK) - 1) == 0) {
+        const char *mt = vb_chain_member_type(r, receiver_type);
+        if (!mt) {
+            return vb_resolve_extension(r, arr, NULL, false, module_qn, caller_test);
+        }
+        receiver_type = mt;
+        leaf = strrchr(receiver_type, '.');
+        leaf = leaf ? leaf + SKIP_ONE : receiver_type;
     }
     vb_owner_closure_t closure;
     vb_declared_type_closure(r, leaf, &closure);
@@ -6320,7 +6618,11 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
         n++;
     }
     if (n == 0) {
-        return empty_result();
+        /* No instance member of the receiver's type answers: VB then
+         * considers extension methods (review #3402). The weak name-only
+         * pick stays refused either way. */
+        return vb_resolve_extension(r, arr, &closure, vb_type_known(r, leaf), module_qn,
+                                    caller_test);
     }
     if (!closure.truncated) {
         int w = 0;
@@ -6344,14 +6646,46 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
     return (cbm_resolution_t){best, "vb_receiver_type", conf, n};
 }
 
+/* The ownership closure of a receiver whose declared type extraction stated
+ * (CBMCall/CBMUsage receiver_type): the chain marker resolves through the
+ * graph's member types; "<external>" and an unreadable chain name nothing
+ * (0 leaves — the receiver IS typed, so nothing may answer by name). */
+static int vb_typed_receiver_closure(const cbm_registry_t *r, const char *receiver_type,
+                                     vb_owner_closure_t *c) {
+    memset(c, 0, sizeof(*c));
+    c->r = r;
+    c->gbuf = NULL;
+    const char *t = receiver_type;
+    if (strncmp(t, VB_CHAIN_MARK, sizeof(VB_CHAIN_MARK) - 1) == 0) {
+        t = vb_chain_member_type(r, t);
+        if (!t) {
+            return 0;
+        }
+    }
+    if (strcmp(t, VB_EXTERNAL_MARK) == 0 || strchr(t, '(') != NULL) {
+        return 0;
+    }
+    const char *leaf = strrchr(t, '.');
+    leaf = leaf ? leaf + SKIP_ONE : t;
+    vb_declared_type_closure(r, leaf, c);
+    return c->leaf_count;
+}
+
 bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
-                                    const char *receiver, const char *candidate_qn,
-                                    const char *caller_class) {
+                                    const char *receiver, const char *receiver_type,
+                                    const char *candidate_qn, const char *caller_class) {
     if (!candidate_qn || !candidate_qn[0]) {
         return false;
     }
     vb_owner_closure_t closure;
-    if (vb_receiver_owner_closure(r, gbuf, receiver, caller_class, &closure) == 0) {
+    if (receiver_type && receiver_type[0]) {
+        /* Typed receiver evidence decides ownership directly (review #3402):
+         * `npu.ChildDevices` with `Dim npu As X` owns X's members, and an
+         * unreadable chain or external receiver owns nothing. */
+        if (vb_typed_receiver_closure(r, receiver_type, &closure) == 0) {
+            return false;
+        }
+    } else if (vb_receiver_owner_closure(r, gbuf, receiver, caller_class, &closure) == 0) {
         return false;
     }
     if (closure.truncated) {
@@ -6371,6 +6705,7 @@ bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *g
  * (TZ member-access-resolution A2: `RMHomeConst.ADD` bound nothing). */
 cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
                                                     const char *ref_name, const char *receiver,
+                                                    const char *receiver_type,
                                                     const char *caller_class, const char *module_qn,
                                                     const char **import_map_vals,
                                                     int import_map_count, bool caller_test) {
@@ -6378,7 +6713,15 @@ cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, con
         return empty_result();
     }
     vb_owner_closure_t closure;
-    if (vb_receiver_owner_closure(r, gbuf, receiver, caller_class, &closure) == 0) {
+    if (receiver_type && receiver_type[0]) {
+        /* The receiver's declared type decides (review #3402: a Field read
+         * through a typed receiver, `npu.ChildDevices` with `Dim npu As X`,
+         * is a real edge onto X's member). A typed receiver that names
+         * nothing owns nothing — refuse, never fall back to the name pick. */
+        if (vb_typed_receiver_closure(r, receiver_type, &closure) == 0) {
+            return empty_result();
+        }
+    } else if (vb_receiver_owner_closure(r, gbuf, receiver, caller_class, &closure) == 0) {
         return empty_result();
     }
     const qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(ref_name));

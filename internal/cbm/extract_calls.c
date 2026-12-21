@@ -1808,6 +1808,16 @@ static bool vb_name_eq(const char *a, const char *b) {
  * contract, pass_calls.c / pass_parallel.c). */
 #define VB_RECEIVER_EXTERNAL "<external>"
 
+/* Marker prefix for a receiver reached through exactly one member hop of a
+ * typed root: `<chain>HelpForm.Doc` for `Dim form As HelpForm` +
+ * `form.Doc.WriteTips(...)`, `<chain>Application.Log` for
+ * `Application.Log.AddException(...)`. The root's type is stated (or the
+ * root names a type), but the chain goes through a member whose declared
+ * type this file may not hold — the resolve phase reads it from the graph
+ * (vb_member_types, registry.c). A chain of two or more hops past the root
+ * stays VB_RECEIVER_EXTERNAL: the intermediate member's type is unread. */
+#define VB_RECEIVER_CHAIN "<chain>"
+
 /* The member_access_expression of a VB call node (invocation `F(x)` reads
  * its callee in `function`, array_access `F(x)` in `array` — VB writes calls
  * and indexing alike), or NULL for a bare call / constructor. */
@@ -2132,15 +2142,41 @@ static char *vb_class_base_type(CBMArena *a, TSNode class_node, const char *sour
     return NULL;
 }
 
-/* The receiver's declared type of a VB member call, or NULL when nothing in
- * the file states it. An EMPTY string marks a Me.F.M chain whose member F
+/* The answer for a typed root binding (`Dim o As OrderColl`, a typed
+ * parameter or a class field): the root's type answers a call directly on
+ * the root (`o.Add(x)`). A one-hop chain (`o.Items.Add(x)`) goes through a
+ * member OF that type whose declared type this file may not hold — carry the
+ * chain marker so the resolve phase reads it from the graph. A longer chain
+ * (`o.A.B.M(x)`) goes through a second unread member: explicitly external
+ * (review #3402). */
+static char *vb_typed_root_answer(CBMExtractCtx *ctx, const char *type, TSNode above, TSNode obj) {
+    if (ts_node_is_null(above)) {
+        return (char *)type;
+    }
+    if (ts_node_eq(above, obj)) {
+        TSNode member = ts_node_child_by_field_name(above, TS_FIELD("member"));
+        char *mtext =
+            ts_node_is_null(member) ? NULL : cbm_node_text(ctx->arena, member, ctx->source);
+        if (mtext && mtext[0] && strchr(mtext, '.') == NULL) {
+            return cbm_arena_sprintf(ctx->arena, "%s%s.%s", VB_RECEIVER_CHAIN, type, mtext);
+        }
+    }
+    return cbm_arena_strndup(ctx->arena, VB_RECEIVER_EXTERNAL, sizeof(VB_RECEIVER_EXTERNAL) - 1);
+}
+
+/* The receiver's declared type of a VB member access, or NULL when nothing
+ * in the file states it. An EMPTY string marks a Me.F.M chain whose member F
  * the class does not declare: F is external (framework), so no same-named
- * project member may answer the call. */
-static char *vb_receiver_type(CBMExtractCtx *ctx, TSNode node) {
-    TSNode access = vb_call_member_access(node);
+ * project member may answer the call. `access` is the member access whose
+ * OBJECT is the receiver to type: the callee's access for a call, the
+ * reference's own member_access_expression for a member read. */
+char *cbm_vb_access_receiver_type(CBMExtractCtx *ctx, TSNode access) {
     if (ts_node_is_null(access)) {
         return NULL;
     }
+    /* The access sits exactly where the call/reference does, so the ancestor
+     * walks below (vb_enclosing_kind) start from it. */
+    TSNode node = access;
     TSNode obj = ts_node_child_by_field_name(access, TS_FIELD("object"));
     if (ts_node_is_null(obj)) {
         return NULL;
@@ -2159,6 +2195,11 @@ static char *vb_receiver_type(CBMExtractCtx *ctx, TSNode node) {
     }
     const char *rk = ts_node_type(root);
     if (strcmp(rk, "me_expression") == 0 || strcmp(rk, "myclass_expression") == 0) {
+        /* A plain `Me.F` reference (no deeper chain) has no access above the
+         * root: its receiver is the class itself, not a member's type. */
+        if (ts_node_is_null(above)) {
+            return NULL;
+        }
         TSNode member = ts_node_child_by_field_name(above, TS_FIELD("member"));
         if (ts_node_is_null(member)) {
             return NULL;
@@ -2206,11 +2247,8 @@ static char *vb_receiver_type(CBMExtractCtx *ctx, TSNode node) {
             }
             if (b && b->type) {
                 /* o.M(...) binds o's type; a deeper chain (o.Items.Add(...))
-                 * goes through a member OF that type, whose declared type is
-                 * unread here — explicitly external (review #3402). */
-                return ts_node_is_null(above) ? (char *)b->type
-                                              : cbm_arena_strndup(ctx->arena, VB_RECEIVER_EXTERNAL,
-                                                                  sizeof(VB_RECEIVER_EXTERNAL) - 1);
+                 * goes through a member OF that type (review #3402). */
+                return vb_typed_root_answer(ctx, b->type, above, obj);
             }
         }
         TSNode class_node = vb_enclosing_kind(node, vb_class_kinds);
@@ -2218,9 +2256,7 @@ static char *vb_receiver_type(CBMExtractCtx *ctx, TSNode node) {
             const vb_binding_t *b =
                 vb_binding_find(vb_scope_types_for(ctx, class_node, true), name);
             if (b && b->type) {
-                return ts_node_is_null(above) ? (char *)b->type
-                                              : cbm_arena_strndup(ctx->arena, VB_RECEIVER_EXTERNAL,
-                                                                  sizeof(VB_RECEIVER_EXTERNAL) - 1);
+                return vb_typed_root_answer(ctx, b->type, above, obj);
             }
         }
         /* Nothing binds the root: an upper-case spelling names a type
@@ -2236,13 +2272,14 @@ static char *vb_receiver_type(CBMExtractCtx *ctx, TSNode node) {
          * instead of Me (`ARListBase.__attributes.Add(...)` inside class
          * ARListBase): resolve the member like a Me chain, so the declared
          * type of __attributes (a framework collection, in that audit) is
-         * what the call binds — never an Add of the root's ancestry. On a
-         * foreign root (`System.IO.File.Exists`, `My.Settings.Save`) the
-         * intermediate member's type is unread here — but falling back to
-         * the weak name-only pick lets a same-named project method answer
-         * an external call, so mark the receiver explicitly external: no
-         * project owner is ever named that, and the resolve paths refuse
-         * the weak pick. */
+         * what the call binds — never an Add of the root's ancestry. On any
+         * other root the intermediate member's type is unread HERE, but the
+         * graph holds it when the root is a project class with a declared
+         * member (`Application.Log.AddException`, review #3402): a one-hop
+         * chain carries the chain marker so the resolve phase reads the
+         * member's declared type from the graph; a longer chain
+         * (`System.IO.File.Exists`, `My.Settings.Save`) stays explicitly
+         * external — the resolve paths refuse the weak name-only pick. */
         if (!ts_node_is_null(class_node)) {
             TSNode class_name = ts_node_child_by_field_name(class_node, TS_FIELD("name"));
             char *ctext = ts_node_is_null(class_name)
@@ -2264,8 +2301,20 @@ static char *vb_receiver_type(CBMExtractCtx *ctx, TSNode node) {
                 return cbm_arena_strndup(ctx->arena, "", 0);
             }
         }
-        return cbm_arena_strndup(ctx->arena, VB_RECEIVER_EXTERNAL,
-                                 sizeof(VB_RECEIVER_EXTERNAL) - 1);
+        return vb_typed_root_answer(ctx, name, above, obj);
+    }
+    if (strcmp(rk, "cast_expression") == 0) {
+        /* DirectCast(x, T) / CType(x, T) / TryCast(x, T): the receiver is
+         * the cast result, typed T. A member hop past it goes through a
+         * member OF T — the typed-root answer again (review #3402). */
+        TSNode ty = ts_node_child_by_field_name(root, TS_FIELD("type"));
+        char *t = ts_node_is_null(ty)
+                      ? NULL
+                      : vb_strip_type_suffix(cbm_node_text(ctx->arena, ty, ctx->source));
+        if (!t || !t[0]) {
+            return NULL;
+        }
+        return vb_typed_root_answer(ctx, t, above, obj);
     }
     /* A call-result or other expression root carries no declared type. */
     return NULL;
@@ -5804,7 +5853,7 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
              * not answer (BUG-cbm-vbnet-call-resolution). */
             if (ctx->language == CBM_LANG_VISUALBASIC && call.callee_name &&
                 strchr(call.callee_name, '.')) {
-                call.receiver_type = vb_receiver_type(ctx, node);
+                call.receiver_type = cbm_vb_access_receiver_type(ctx, vb_call_member_access(node));
             }
             /* …and a Me.X()/MyClass.X() self-call, which vb_callee reduced
              * to the bare member name: mark the self receiver (the empty

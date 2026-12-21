@@ -313,8 +313,8 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                 cbm_vb_caller_class(usage->enclosing_func_qn, caller_class, sizeof(caller_class));
                 cbm_resolution_t owned = cbm_registry_resolve_vb_member_ref(
                     ctx->registry, ctx->gbuf, usage->ref_name, usage->receiver,
-                    caller_class[0] ? caller_class : NULL, module_qn, imp_vals, imp_count,
-                    cbm_pipeline_caller_is_test(src, rel, lang));
+                    usage->receiver_type, caller_class[0] ? caller_class : NULL, module_qn,
+                    imp_vals, imp_count, cbm_pipeline_caller_is_test(src, rel, lang));
                 if (owned.qualified_name && owned.qualified_name[0]) {
                     const cbm_gbuf_node_t *otgt =
                         cbm_gbuf_find_by_qn(ctx->gbuf, owned.qualified_name);
@@ -326,8 +326,8 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                 if (tgt && cbm_vb_suppress_member_field_ref(
                                true, tgt->label, res.strategy,
                                cbm_vb_receiver_owns_candidate(
-                                   ctx->registry, ctx->gbuf, usage->receiver, tgt->qualified_name,
-                                   caller_class[0] ? caller_class : NULL))) {
+                                   ctx->registry, ctx->gbuf, usage->receiver, usage->receiver_type,
+                                   tgt->qualified_name, caller_class[0] ? caller_class : NULL))) {
                     continue;
                 }
             }
@@ -498,7 +498,7 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
             char caller_class[CBM_SZ_256];
             cbm_vb_caller_class(rw->enclosing_func_qn, caller_class, sizeof(caller_class));
             cbm_resolution_t owned = cbm_registry_resolve_vb_member_ref(
-                ctx->registry, ctx->gbuf, rw->var_name, rw->receiver,
+                ctx->registry, ctx->gbuf, rw->var_name, rw->receiver, rw->receiver_type,
                 caller_class[0] ? caller_class : NULL, module_qn, imp_vals, imp_count,
                 cbm_pipeline_caller_is_test(src, rel, lang));
             if (owned.qualified_name && owned.qualified_name[0]) {
@@ -511,7 +511,7 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
             if (cbm_vb_suppress_member_field_ref(
                     true, tgt->label, res.strategy,
                     cbm_vb_receiver_owns_candidate(ctx->registry, ctx->gbuf, rw->receiver,
-                                                   tgt->qualified_name,
+                                                   rw->receiver_type, tgt->qualified_name,
                                                    caller_class[0] ? caller_class : NULL))) {
                 continue;
             }
