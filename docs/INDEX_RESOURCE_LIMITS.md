@@ -82,10 +82,8 @@ tree's members, so a `/proc` mounted with `hidepid=1` makes it fail closed.
 
 The internal `CBM_MEM_BUDGET_MB` budget also applies when extraction results
 are gathered for cross-file resolution. The collector checks the remaining
-charged-memory budget before allocating the project-wide definition array and
-periodically while copying definitions. A budget refusal aborts the staged
-update and preserves the serving index. The parallel driver also checks the
-budget between shared registry builders.
+charged-memory budget before allocating the project-wide definition array. A
+budget refusal aborts the staged update and preserves the serving index.
 
 C# and Java/Kotlin registry scratch arrays scale with definitions of their
 own languages, rather than every definition in the repository. This avoids

@@ -3108,10 +3108,6 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
      * — no registry build, no Phase 1b mutations. Languages added so far:
      * Go, Python, C/C++, C#, TS/JS, Java. Others (Kotlin, PHP) fall back to per-file. */
     CBMCrossLspRegistries cross_registries = {0};
-    if (cbm_mem_would_exceed_budget(0)) {
-        rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
-        goto cross_lsp_cleanup;
-    }
     if (all_defs) {
         /* Per-builder split of lsp_cross_prepare — attributes a slow prepare to
          * ONE language instead of re-diagnosing the whole pass (the cs builder
@@ -3120,47 +3116,23 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         long b_ms[6];
         cbm_clock_gettime(CLOCK_MONOTONIC, &t_b);
         cross_registries.go = cbm_go_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        if (cbm_mem_would_exceed_budget(0)) {
-            rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
-            goto cross_lsp_cleanup;
-        }
         b_ms[0] = (long)elapsed_ms(t_b);
         cbm_clock_gettime(CLOCK_MONOTONIC, &t_b);
         cross_registries.python =
             cbm_py_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        if (cbm_mem_would_exceed_budget(0)) {
-            rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
-            goto cross_lsp_cleanup;
-        }
         b_ms[1] = (long)elapsed_ms(t_b);
         cbm_clock_gettime(CLOCK_MONOTONIC, &t_b);
         cross_registries.c = cbm_c_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        if (cbm_mem_would_exceed_budget(0)) {
-            rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
-            goto cross_lsp_cleanup;
-        }
         b_ms[2] = (long)elapsed_ms(t_b);
         cbm_clock_gettime(CLOCK_MONOTONIC, &t_b);
         cross_registries.cs = cbm_cs_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        if (cbm_mem_would_exceed_budget(0)) {
-            rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
-            goto cross_lsp_cleanup;
-        }
         b_ms[3] = (long)elapsed_ms(t_b);
         cbm_clock_gettime(CLOCK_MONOTONIC, &t_b);
         cross_registries.ts = cbm_ts_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        if (cbm_mem_would_exceed_budget(0)) {
-            rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
-            goto cross_lsp_cleanup;
-        }
         b_ms[4] = (long)elapsed_ms(t_b);
         cbm_clock_gettime(CLOCK_MONOTONIC, &t_b);
         cross_registries.java =
             cbm_java_build_cross_registry(&cross_lsp_arena, all_defs, def_count);
-        if (cbm_mem_would_exceed_budget(0)) {
-            rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
-            goto cross_lsp_cleanup;
-        }
         b_ms[5] = (long)elapsed_ms(t_b);
         char b_buf[6][CBM_SZ_16];
         const char *b_name[6] = {"go", "python", "c", "cs", "ts", "java"};

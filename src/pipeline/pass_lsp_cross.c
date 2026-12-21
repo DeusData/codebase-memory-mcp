@@ -1242,9 +1242,6 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
     int capacity = total;
     int idx = 0;
     for (int fi = 0; fi < file_count; fi++) {
-        if (cbm_mem_would_exceed_budget(0)) {
-            goto over_budget;
-        }
         if (out_def_starts) {
             out_def_starts[fi] = idx;
         }
@@ -1298,15 +1295,6 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
                                         &bs.imp_count);
         }
         for (int di = 0; di < fr->defs.count; di++) {
-            /* One file can contain millions of JSON entries; a per-file
-             * check alone cannot bound the strings copied into the arena. */
-            if ((di & 255) == 0 && cbm_mem_would_exceed_budget(0)) {
-                cbm_pxc_free_import_map(bs.imp_keys, bs.imp_vals, bs.imp_count);
-                if (fr_loaded) {
-                    cbm_free_result(fr);
-                }
-                goto over_budget;
-            }
             if (pxc_build_lsp_def(arena, &fr->defs.items[di], def_modules[fi], namespace_name,
                                   files[fi].language, &defs[idx], bs.reg ? &bs : NULL) == 0) {
                 idx++;

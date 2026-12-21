@@ -28678,7 +28678,7 @@ TEST(pipeline_cross_registry_ignores_unrelated_allocation_size) {
                               .label = "Variable"};
     }
     const CBMLanguage langs[] = {CBM_LANG_CSHARP, CBM_LANG_JAVA};
-    size_t small[2] = {0}, mixed[2] = {0};
+    size_t matching_only[2] = {0}, mixed[2] = {0};
     bool valid = true;
     for (int li = 0; li < 2; li++) {
         /* A method before its type also exercises the stable type-first split. */
@@ -28709,15 +28709,15 @@ TEST(pipeline_cross_registry_ignores_unrelated_allocation_size) {
             if (big) {
                 mixed[li] = cbm_arena_capacity(&arena);
             } else {
-                small[li] = cbm_arena_capacity(&arena);
+                matching_only[li] = cbm_arena_capacity(&arena);
             }
             cbm_arena_destroy(&arena);
         }
     }
     free(defs);
     ASSERT_TRUE(valid);
-    ASSERT_EQ(mixed[0], small[0]);
-    ASSERT_EQ(mixed[1], small[1]);
+    ASSERT_EQ(mixed[0], matching_only[0]);
+    ASSERT_EQ(mixed[1], matching_only[1]);
     PASS();
 }
 
