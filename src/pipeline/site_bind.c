@@ -3003,18 +3003,21 @@ cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall
     }
 #endif
     if (sf->lang == CBM_LANG_RUST && call->callee_name && strstr(call->callee_name, "::")) {
-        if (call->callee_is_locally_bound) {
+        bool self = !strncmp(call->callee_name, "Self::", sizeof("Self::") - 1);
+        if (call->callee_is_locally_bound || self) {
             const cbm_gbuf_node_t *method =
                 sf->ctx ? cbm_rs_scoped_method(cbm_doclinks_rs_index(sf->ctx->doc_links), sf->graph,
                                                sf->rel, call)
                         : NULL;
             if (!method)
-                return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
+                return self ? sb_no_answer() : (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
             cbm_site_answer_t answer = sb_proven(sf, method);
             answer.res.strategy = "receiver_scope";
             return answer;
         }
-        if (cbm_pipeline_rust_missing_module(sf->ctx, sf->rel, call->callee_name))
+        if ((sf->ctx &&
+             cbm_rs_external_path(cbm_doclinks_rs_index(sf->ctx->doc_links), sf->rel, call)) ||
+            cbm_pipeline_rust_missing_module(sf->ctx, sf->rel, call->callee_name))
             return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
         const cbm_gbuf_node_t *target = cbm_pipeline_rust_factory(
             sf->ctx, sf->rel, call,

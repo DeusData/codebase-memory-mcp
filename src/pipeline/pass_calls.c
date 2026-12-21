@@ -1086,6 +1086,34 @@ void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t 
     cbm_gbuf_insert_edge(gbuf, source->id, field->id, "USAGE", props);
 }
 
+/* Rust impls may live in different files. Compare the immediate owners,
+ * never the module prefixes. Matching names alone do not prove a call. */
+static bool rust_self_conflict(const cbm_gbuf_t *graph, const CBMCall *call,
+                               const cbm_gbuf_node_t *target) {
+    if (!strcmp(target->label, "Function") || !strcmp(target->label, "Struct"))
+        return true;
+    if (!graph || !call->enclosing_func_qn || !target->qualified_name ||
+        strcmp(target->label, "Method"))
+        return false;
+    const cbm_gbuf_node_t *caller = cbm_gbuf_find_named_by_qn(graph, call->enclosing_func_qn);
+    if (!caller || strcmp(caller->label, "Method"))
+        return false;
+    const char *src = caller->qualified_name;
+    const char *dst = target->qualified_name;
+    const char *a = strrchr(src, '.');
+    const char *b = strrchr(dst, '.');
+    if (!a || !b)
+        return false;
+    const char *left = a;
+    const char *right = b;
+    while (left > src && left[-1] != '.')
+        left--;
+    while (right > dst && right[-1] != '.')
+        right--;
+    return left < a && right < b &&
+           (a - left != b - right || memcmp(left, right, (size_t)(a - left)));
+}
+
 bool cbm_pipeline_wrong_call_kind(const cbm_gbuf_t *graph, CBMLanguage lang, const CBMCall *call,
                                   const char *strategy, const cbm_gbuf_node_t *target) {
     /* A signature with no parameters has no self receiver. Even a
@@ -1115,6 +1143,13 @@ bool cbm_pipeline_wrong_call_kind(const cbm_gbuf_t *graph, CBMLanguage lang, con
                (call->php_function_call ||
                 cbm_registry_php_owner_conflict(graph, call->static_scope, target));
     const char *callee = call->callee_name;
+    /* Self::item names an associated item or a variant. A same-named
+     * free function or struct cannot substitute for either. Lowercase
+     * self:: is a module path and does allow free functions. */
+    if (!strncmp(callee, "Self::", sizeof("Self::") - 1) &&
+        !strpbrk(callee + sizeof("Self::") - 1, ".:()<>") &&
+        rust_self_conflict(graph, call, target))
+        return true;
     /* A field is a value, and free functions are accessed by paths. Neither
      * proves a dot-method call. Leave typed answers and value reads intact. */
     return !strcmp(target->label, "Field") ||

@@ -3996,6 +3996,45 @@ static const cbm_gbuf_node_t *rs_decl_node(const rs_index_t *ix, const cbm_gbuf_
     return rs_node(ix, graph, fi, rs_label_name(label), qn);
 }
 
+/* Only a definite external crate or type can veto fallback. A glob,
+ * an unknown manifest or a disagreement between crate roots cannot. */
+bool cbm_rs_external_path(const void *index, const char *path, const CBMCall *call) {
+    const rs_index_t *ix = index;
+    if (!ix || !path || !call || !call->callee_name || call->start_line <= 0 ||
+        call->callee_is_locally_bound)
+        return false;
+    const char *callee = call->callee_name;
+    size_t len = strcspn(callee, ":.()<>");
+    if (!len || len >= CBM_DOCLINK_RS_SEG_CAP || strncmp(callee + len, "::", PAIR_LEN) ||
+        strpbrk(callee, ".()"))
+        return false;
+    char head[CBM_DOCLINK_RS_SEG_CAP];
+    memcpy(head, callee, len);
+    head[len] = '\0';
+    if (rs_is(head, "crate") || rs_is(head, "super") || rs_is(head, "self") || rs_is(head, "Self"))
+        return false;
+    int fi = rs_file_at(ix, path);
+    if (fi < 0)
+        return false;
+    const rs_file_t *f = &ix->files[fi];
+    if (!f->fresh || f->broken || !f->nmods || f->roots_top)
+        return false;
+    int mod = rs_mod_at(ix, f, (uint32_t)call->start_line);
+    if (mod < 0)
+        return false;
+    rs_look_t lk = {.ix = ix};
+    rs_at_t contexts[RS_ROOTS_KEPT];
+    int n = rs_contexts(&lk, mod, CBM_NOT_FOUND, contexts);
+    for (int i = 0; i < n; i++) {
+        rs_set_t found = {0};
+        rs_lexical(&contexts[i], rs_plain(head), RS_NS_TYPE, &found);
+        if (lk.blocked || found.overflow || found.n != 1 || found.v[0].weak ||
+            found.v[0].kind != RS_E_EXTERNAL)
+            return false;
+    }
+    return n > 0;
+}
+
 /* Borrow only an explicit, unique type binding. The immutable Rust index
  * already followed Cargo dependencies and public re-exports. */
 const cbm_gbuf_node_t *cbm_rs_imported_struct(const void *index, const cbm_gbuf_t *graph,
@@ -4025,14 +4064,16 @@ const cbm_gbuf_node_t *cbm_rs_imported_struct(const void *index, const cbm_gbuf_
     return rs_decl_node(ix, graph, it->file, it->label, it->suffix);
 }
 
-/* A lexical type name can stand for a trait bound or a block-local
- * import. Resolve the written path in its declaring module, then accept
- * only the named method of that exact owner. */
+/* Self denotes the type of the enclosing impl. Other lexical type names
+ * stand for a trait bound or a block-local import. Accept only the named
+ * method of that exact owner, including private methods in this module. */
 const cbm_gbuf_node_t *cbm_rs_scoped_method(const void *index, const cbm_gbuf_t *graph,
                                             const char *path, const CBMCall *call) {
     const rs_index_t *ix = index;
-    if (!ix || !graph || !path || !call || !call->static_scope || call->start_line <= 0 ||
-        !call->callee_name)
+    if (!ix || !graph || !path || !call || call->start_line <= 0 || !call->callee_name)
+        return NULL;
+    bool self = !strncmp(call->callee_name, "Self::", sizeof("Self::") - 1);
+    if (!self && !call->static_scope)
         return NULL;
     int fi = rs_file_at(ix, path);
     if (fi < 0 || !ix->files[fi].fresh || ix->files[fi].broken || !ix->files[fi].nmods)
@@ -4043,11 +4084,12 @@ const cbm_gbuf_node_t *cbm_rs_scoped_method(const void *index, const cbm_gbuf_t 
     int mod = rs_mod_at(ix, &ix->files[fi], (uint32_t)call->start_line);
     if (mod < 0)
         return NULL;
-    rs_ent_t owner = rs_type_path(ix, mod, call->static_scope);
+    rs_ent_t owner = self ? rs_self_at(ix, &ix->files[fi], (uint32_t)call->start_line)
+                          : rs_type_path(ix, mod, call->static_scope);
     if (owner.kind != RS_E_ITEM || owner.weak)
         return NULL;
     const rs_item_t *it = &ix->items[owner.idx];
-    bool bound = !strstr(call->static_scope, "::");
+    bool bound = !self && !strstr(call->static_scope, "::");
     if (it->test || !ix->mods[it->mod].product || (bound && it->kind != 'R'))
         return NULL;
     const char *name = sep + PAIR_LEN;
@@ -4067,8 +4109,9 @@ const cbm_gbuf_node_t *cbm_rs_scoped_method(const void *index, const cbm_gbuf_t 
     if (m->kind != 'f' || m->owner_test || m->label != 'M')
         return NULL;
     const cbm_gbuf_node_t *target = rs_decl_node(ix, graph, m->file, m->label, m->suffix);
-    if (!target || (!bound && (!target->properties_json ||
-                               !strstr(target->properties_json, "\"is_exported\":true"))))
+    if (!target ||
+        (!bound && !(self && m->mod == mod) &&
+         (!target->properties_json || !strstr(target->properties_json, "\"is_exported\":true"))))
         return NULL;
     return target;
 }

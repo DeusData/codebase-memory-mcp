@@ -6117,6 +6117,103 @@ TEST(crossfile_rust_reexport_factory) {
     PASS();
 }
 
+TEST(crossfile_rust_external_paths) {
+    char dir[256], db[320], path[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    snprintf(path, sizeof(path), "%s/src", dir);
+    ASSERT_EQ(cbm_mkdir(path), 0);
+    tmb_write(dir, "Cargo.toml",
+              "[package]\nname=\"sample\"\nversion=\"0.1.0\"\nedition=\"2021\"\n"
+              "[dependencies]\nremote=\"1\"\nrenamed={package=\"outside\",version=\"1\"}\n");
+    tmb_write(dir, "src/lib.rs", "mod client;\nmod shadow;\nmod local;\nmod decoy;\n");
+    tmb_write(dir, "src/decoy.rs",
+              "pub fn Object() {}\npub fn Error() {}\npub fn decode() {}\n"
+              "pub fn from_parts() {}\npub fn parse_value() {}\npub struct Remote(pub u8);\n"
+              "pub struct Other;\nimpl Default for Other { fn default() -> Self { Other } }\n");
+    tmb_write(dir, "src/local.rs",
+              "pub fn decode() {}\nuse crate::client::Reader;\n"
+              "impl Reader { pub fn from_parts() -> Self { Reader } }\n");
+    tmb_write(dir, "src/client.rs",
+              "use remote as other;\n"
+              "pub fn external() { remote::Value::Object(); }\n"
+              "pub fn renamed_dep() { renamed::Err::Error(); }\n"
+              "pub fn aliased() { other::Value::Object(); }\n"
+              "pub struct Reader;\nimpl Reader {\n"
+              "pub fn read() -> Self { Self::parse_value(); Self::from_parts() }\n"
+              "fn parse_value() {}\n}\n"
+              "#[derive(Default)]\npub struct Config;\n"
+              "impl Config { pub fn init() -> Self { Self::default() } }\n"
+              "pub enum Source { Remote(u8) }\n"
+              "impl Source { pub fn wrap() -> Self { Self::Remote(1) } }\n");
+    tmb_write(dir, "src/shadow.rs",
+              "use crate::local as remote;\npub fn scoped() { remote::decode(); }\n");
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                          "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+                          "AND t.file_path=?2";
+        int bad = tmb_int(db, sql, "src/client.rs", "src/decoy.rs");
+        int local = tmb_int(db, sql, "src/shadow.rs", "src/local.rs");
+        int wrong = tmb_int(db, sql, "src/shadow.rs", "src/decoy.rs");
+        int split = tmb_int(db,
+                            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                            "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
+                            "AND t.file_path=?2 AND t.name='from_parts' AND t.label='Method' "
+                            "AND (json_extract(e.properties,'$.strategy')='receiver_scope' OR "
+                            "json_extract(e.properties,'$.strategy') LIKE 'lsp_%')",
+                            "src/client.rs", "src/local.rs");
+        int own = tmb_int(db,
+                          "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                          "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 "
+                          "AND t.name=?2 AND t.label='Method' AND s.file_path=t.file_path",
+                          "read", "parse_value");
+        tmb_rm_db(db);
+        if (bad || wrong || local != 1)
+            printf("\n external=%d local=%d wrong=%d workers=%d\n", bad, local, wrong, workers);
+        ASSERT_EQ(rc, 0);
+        ASSERT_TRUE(!parallel || workers > 1);
+        ASSERT_EQ(bad, 0);
+        ASSERT_EQ(local, 1);
+        ASSERT_EQ(wrong, 0);
+        ASSERT_EQ(split, 1);
+        ASSERT_EQ(own, 1);
+    }
+    th_rmtree(dir);
+    PASS();
+}
+
+TEST(crossfile_rust_self_fallback) {
+    CBMCall call = {.callee_name = "Self::parse_value"};
+    cbm_gbuf_node_t target = {.label = "Function"};
+    ASSERT_TRUE(cbm_pipeline_wrong_call_kind(NULL, CBM_LANG_RUST, &call, "suffix_match", &target));
+    target.label = "Method";
+    ASSERT_FALSE(cbm_pipeline_wrong_call_kind(NULL, CBM_LANG_RUST, &call, "suffix_match", &target));
+    cbm_gbuf_t *graph = cbm_gbuf_new("proj", "/tmp");
+    ASSERT_NOT_NULL(graph);
+    call.enclosing_func_qn = "proj.client.Reader.parse";
+    ASSERT_GT(cbm_gbuf_upsert_node(graph, "Method", "parse", call.enclosing_func_qn, "client.rs", 1,
+                                   3, "{}"),
+              0);
+    target.qualified_name = "proj.extra.Reader.parse_value";
+    ASSERT_FALSE(
+        cbm_pipeline_wrong_call_kind(graph, CBM_LANG_RUST, &call, "suffix_match", &target));
+    target.qualified_name = "proj.extra.Unrelated.parse_value";
+    ASSERT_TRUE(cbm_pipeline_wrong_call_kind(graph, CBM_LANG_RUST, &call, "suffix_match", &target));
+    ASSERT_FALSE(cbm_pipeline_wrong_call_kind(graph, CBM_LANG_RUST, &call, "lsp_direct", &target));
+    cbm_gbuf_free(graph);
+    target.label = "Struct";
+    call.callee_name = "Self::Remote";
+    ASSERT_TRUE(cbm_pipeline_wrong_call_kind(NULL, CBM_LANG_RUST, &call, "unique_name", &target));
+    call.callee_name = "self::Remote";
+    ASSERT_FALSE(cbm_pipeline_wrong_call_kind(NULL, CBM_LANG_RUST, &call, "unique_name", &target));
+    call.callee_name = "Self::Nested::Remote";
+    ASSERT_FALSE(cbm_pipeline_wrong_call_kind(NULL, CBM_LANG_RUST, &call, "unique_name", &target));
+    PASS();
+}
+
 TEST(crossfile_haskell_modules) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -7812,6 +7909,8 @@ SUITE(registry) {
     RUN_TEST(crossfile_rust_factory);
     RUN_TEST(crossfile_rust_workspace_factory);
     RUN_TEST(crossfile_rust_reexport_factory);
+    RUN_TEST(crossfile_rust_external_paths);
+    RUN_TEST(crossfile_rust_self_fallback);
     RUN_TEST(crossfile_haskell_modules);
     RUN_TEST(crossfile_named_exports);
     RUN_TEST(crossfile_bare_call);
