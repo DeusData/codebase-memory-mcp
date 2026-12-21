@@ -1262,9 +1262,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * the registry below, so the route-verb fallback would otherwise mint a
      * route registration for `GuzzleClient::get('/x')` or `client.get("/x")`.
      * An LSP row with a graph target returned above. MUST match pass_parallel.c. */
-    bool rust_external = (lsp && cbm_pipeline_rust_external_target(
-                                     lang, lsp->strategy, lsp->callee_qn, ctx->project_name)) ||
-                         cbm_pipeline_rust_external_call_path(lang, call->callee_name);
+    bool rust_external = cbm_pipeline_rust_call_external(lang, lsp, ctx->project_name,
+                                                         call->callee_name, imp_keys, imp_count);
     cbm_svc_kind_t csvc;
     const char *svc_name = cbm_pipeline_service_name(call, lsp, rust_external, &csvc);
     cbm_resolution_t svc_res = {.qualified_name = svc_name,

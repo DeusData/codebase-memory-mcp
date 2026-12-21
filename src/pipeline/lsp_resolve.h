@@ -756,28 +756,61 @@ static inline bool cbm_pipeline_rust_external_target(CBMLanguage lang, const cha
  * fire. Without this the registry bound the call to a same-named project
  * function (`unique_name`). Boundary: `crate::`, `self::`, `super::` and any
  * project or workspace-member root are untouched, so the #1085 registry
- * fallback keeps working for them. Pure; unit-tested. */
-static inline bool cbm_pipeline_rust_external_call_path(CBMLanguage lang, const char *callee_name) {
+ * fallback keeps working for them. A head the file's own use map binds
+ * (`imp_keys`: the imports that resolved to a project node, e.g. `use
+ * crate::core;`) is that binding, not the std crate; a leading `::` always
+ * names the crate. Known limit: the use map is file-wide, while an inline
+ * `mod tests {}` does not inherit the file's top-level `use`; no import or
+ * call row carries its inline module here, so a std path inside one is read
+ * as the binding. Pure; unit-tested. */
+static inline bool cbm_pipeline_rust_external_call_path(CBMLanguage lang, const char *callee_name,
+                                                        const char **imp_keys, int imp_count) {
     if (lang != CBM_LANG_RUST || !callee_name) {
         return false;
     }
     /* `::std::path::x` is always an external crate in Rust 2018+: skip exactly
      * one leading separator (`::::x` stays rejected). */
+    const char *const written = callee_name;
     if (callee_name[0] == ':' && callee_name[1] == ':') {
         callee_name += 2;
     }
+    const bool crate_rooted = callee_name != written;
     const char *sep = strstr(callee_name, "::");
     if (!sep || sep == callee_name) {
         return false;
     }
     size_t len = (size_t)(sep - callee_name);
     static const char *const std_roots[] = {"std", "core", "alloc", "proc_macro"};
+    bool std_root = false;
     for (size_t i = 0; i < sizeof(std_roots) / sizeof(std_roots[0]); i++) {
         if (strlen(std_roots[i]) == len && strncmp(callee_name, std_roots[i], len) == 0) {
-            return true;
+            std_root = true;
+            break;
         }
     }
-    return false;
+    /* Only a std-rooted head can be shadowed: scan the use map for it alone. */
+    for (int i = 0; std_root && !crate_rooted && imp_keys && i < imp_count; i++) {
+        if (imp_keys[i] && strlen(imp_keys[i]) == len &&
+            strncmp(imp_keys[i], callee_name, len) == 0) {
+            return false;
+        }
+    }
+    return std_root;
+}
+
+/* Is a Rust call external for both resolvers (pass_calls.c, pass_parallel.c)?
+ * Either its LSP row names an external target, or its written path is rooted
+ * in a std crate the file's use map does not rebind. One function, so the two
+ * resolvers cannot drift. */
+static inline bool cbm_pipeline_rust_call_external(CBMLanguage lang, const CBMResolvedCall *lsp,
+                                                   const char *project_name,
+                                                   const char *callee_name, const char **imp_keys,
+                                                   int imp_count) {
+    if (lsp &&
+        cbm_pipeline_rust_external_target(lang, lsp->strategy, lsp->callee_qn, project_name)) {
+        return true;
+    }
+    return cbm_pipeline_rust_external_call_path(lang, callee_name, imp_keys, imp_count);
 }
 
 /* Resolvers may report one graph target both project-relative and already

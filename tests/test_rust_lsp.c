@@ -2382,6 +2382,65 @@ TEST(rustlsp_short_name_not_bound_for_std_path) {
     PASS();
 }
 
+TEST(rustlsp_external_trait_ufcs_binds_receiver_impl) {
+    /* #3404 (tokio's fs/file.rs): UFCS through an unregistered std trait
+     * dispatches on the first argument, so `AsRawFd::as_raw_fd(self)` reaches
+     * the receiver type's own impl. `io::Error::from(e)` names a std type, not
+     * a trait: it never binds to the argument type's own `From` impl. The
+     * arity filter of the external-trait route is pinned by
+     * rustlsp_external_trait_ufcs_skips_associated_fn. */
+    CBMFileResult *r = extract_rust("pub struct File { fd: i32 }\n"
+                                    "impl std::os::unix::io::AsRawFd for File {\n"
+                                    "    fn as_raw_fd(&self) -> i32 { self.fd }\n"
+                                    "}\n"
+                                    "impl std::os::unix::io::AsFd for File {\n"
+                                    "    fn as_fd(&self) -> i32 {\n"
+                                    "        std::os::unix::io::AsRawFd::as_raw_fd(self)\n"
+                                    "    }\n"
+                                    "}\n"
+                                    "pub struct MyErr;\n"
+                                    "impl From<std::io::Error> for MyErr {\n"
+                                    "    fn from(e: std::io::Error) -> Self { MyErr }\n"
+                                    "}\n"
+                                    "fn wrap(e: MyErr) -> std::io::Error {\n"
+                                    "    std::io::Error::from(e)\n"
+                                    "}\n");
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "File.as_fd", "File.as_raw_fd");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_trait_ufcs");
+    ASSERT_EQ(count_resolved(r, "wrap", "MyErr.from"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(rustlsp_external_trait_ufcs_skips_associated_fn) {
+    /* #3404: `FromIterator::from_iter(b)` passes `b` as the iterator, not as
+     * a receiver: the result is a `Vec<u32>`, never a `Bag`. Bag's own
+     * `from_iter` comes from an impl of the same std trait, so only the arity
+     * check (declared parameters, self excluded, equal the arguments minus the
+     * receiver) keeps the external-trait UFCS route off it. */
+    CBMFileResult *r =
+        extract_rust("pub struct Bag(Vec<u32>);\n"
+                     "impl IntoIterator for Bag {\n"
+                     "    type Item = u32;\n"
+                     "    type IntoIter = std::vec::IntoIter<u32>;\n"
+                     "    fn into_iter(self) -> Self::IntoIter { self.0.into_iter() }\n"
+                     "}\n"
+                     "impl std::iter::FromIterator<u32> for Bag {\n"
+                     "    fn from_iter<I: IntoIterator<Item = u32>>(iter: I) -> Self {\n"
+                     "        Bag(iter.into_iter().collect())\n"
+                     "    }\n"
+                     "}\n"
+                     "fn to_vec(b: Bag) -> Vec<u32> {\n"
+                     "    std::iter::FromIterator::from_iter(b)\n"
+                     "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_resolved(r, "to_vec", "Bag.from_iter"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(rustlsp_strict_io_read_to_string) {
     CBMFileResult *r = extract_rust(
         "use std::fs;\n"
@@ -6994,6 +7053,49 @@ TEST(rustlsp_cargo_qn_root_is_external) {
     ASSERT_EQ(false, cbm_cargo_qn_root_is_external(NULL, "serde.x"));
     ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, NULL));
     ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, ""));
+    /* #3404: cargo's root manifest declares itself as `cargo = { path = "" }`
+     * and its binary reaches the library as `use cargo::ops;`. A path
+     * dependency and the package's own crate name (`-` read as `_`) are the
+     * project's code; a registry dependency stays external. */
+    const char *self_toml = "[workspace.dependencies]\n"
+                            "cargo = { path = \"\" }\n"
+                            "anyhow = \"1.0\"\n"
+                            "\n"
+                            "[package]\n"
+                            "name = \"cargo-cli\"\n";
+    CBMCargoManifest self_m;
+    cbm_cargo_parse(&a, self_toml, (int)strlen(self_toml), &self_m);
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&self_m, "cargo.ops.package"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&self_m, "cargo_cli.ops.package"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&self_m, "anyhow.Error.msg"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&self_m, "std.path.absolute"));
+    /* A path dependency is the project's code only inside the indexed tree
+     * (the manifest is the root Cargo.toml): `..` that climbs out, with `/` or
+     * `\`, or an absolute path stays external, and a dependency named like a
+     * workspace member (`engine`, member `crates/engine`) is decided by its own
+     * path just the same. */
+    const char *path_toml = "[workspace]\nmembers = [\"crates/engine\"]\n\n"
+                            "[workspace.dependencies]\n"
+                            "inner = { path = \"crates/inner\" }\n"
+                            "dotted = { path = \"./crates/../crates/dotted/\" }\n"
+                            "other = { path = \"../other\" }\n"
+                            "climb = { path = \"crates/../../x\" }\n"
+                            "win = { path = \"..\\\\other\\\\win\" }\n"
+                            "abs = { path = \"/opt/src/abs\" }\n"
+                            "drive = { path = \"C:\\\\src\\\\drive\" }\n"
+                            "engine = { path = \"../engine\" }\n"
+                            "member = { path = \"crates/engine\" }\n";
+    CBMCargoManifest path_m;
+    cbm_cargo_parse(&a, path_toml, (int)strlen(path_toml), &path_m);
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&path_m, "inner.run"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&path_m, "dotted.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "other.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "climb.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "win.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "abs.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "drive.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "engine.run"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&path_m, "member.run"));
     cbm_arena_destroy(&a);
     PASS();
 }
@@ -7186,6 +7288,136 @@ TEST(rustlsp_extra_cargo_wires_external_dep) {
     cbm_free_result(r);
     cbm_arena_destroy(&scratch);
     cbm_arena_destroy(&a);
+    PASS();
+}
+
+/* Extract `src` as src/main.rs and re-run the Rust LSP with the manifest
+ * parsed from `toml`, as the cross-file pass does with the root Cargo.toml.
+ * `a` holds the manifest and `scratch` the re-run's rows: destroy both after
+ * the result. */
+static CBMFileResult *extract_rust_with_manifest(const char *src, const char *toml, CBMArena *a,
+                                                 CBMArena *scratch, CBMCargoManifest *m) {
+    cbm_arena_init(a);
+    cbm_arena_init(scratch);
+    memset(m, 0, sizeof(*m));
+    cbm_cargo_parse(a, toml, (int)strlen(toml), m);
+    CBMFileResult *r = cbm_extract_file(src, (int)strlen(src), CBM_LANG_RUST, "test", "src/main.rs",
+                                        0, NULL, NULL);
+    if (!r) {
+        return NULL;
+    }
+    memset(&r->resolved_calls, 0, sizeof(r->resolved_calls));
+    cbm_run_rust_lsp_with_manifest(scratch, r, src, (int)strlen(src),
+                                   r->cached_tree ? ts_tree_root_node(r->cached_tree) : (TSNode){0},
+                                   m);
+    return r;
+}
+
+/* #3404: UFCS through a trait the registry does not hold binds the receiver
+ * type's impl only when that impl names the same trait. Its trait is
+ * unregistered, so the impl's own trait leaf stands in for the identity: a
+ * path whose head is a module (`toml::ser`, `hex::codec`) or an external type
+ * (`ext::Value`) never reaches an impl of a different trait, while the impl's
+ * own trait (`fallible_iterator::FallibleIterator`) still does. The bare
+ * forms `toml::to_string`, `hex::encode` and `futures::StreamExt::next` are
+ * pinned too; today they stop before this route (a one-segment crate head is
+ * not read as external here, and futures' StreamExt is a seeded trait). */
+TEST(rustlsp_external_trait_ufcs_requires_trait_leaf) {
+    const char *toml = "[package]\nname = \"app\"\n[dependencies]\ntoml = \"0.8\"\n"
+                       "hex = \"0.4\"\nfutures = \"0.3\"\next = \"1\"\n"
+                       "fallible_iterator = \"0.3\"\n";
+    const char *src = "use parity_scale_codec::Encode;\n"
+                      "use fallible_iterator::FallibleIterator;\n"
+                      "pub struct Config { name: String }\n"
+                      "impl ToString for Config {\n"
+                      "    fn to_string(&self) -> String { self.name.clone() }\n"
+                      "}\n"
+                      "pub struct Id(u64);\n"
+                      "impl Encode for Id {\n"
+                      "    fn encode(&self) -> Vec<u8> { Vec::new() }\n"
+                      "}\n"
+                      "pub struct S { n: u32 }\n"
+                      "impl FallibleIterator for S {\n"
+                      "    type Item = u32;\n"
+                      "    type Error = ();\n"
+                      "    fn next(&mut self) -> Result<Option<u32>, ()> { Ok(None) }\n"
+                      "}\n"
+                      "pub struct Point { x: i32 }\n"
+                      "impl codec::Pack for Point {\n"
+                      "    fn pack(&self) -> u32 { 0 }\n"
+                      "}\n"
+                      "fn save_plain(cfg: Config) -> String {\n"
+                      "    toml::to_string(&cfg)\n"
+                      "}\n"
+                      "fn save_ser(cfg: Config) -> String {\n"
+                      "    toml::ser::to_string(&cfg)\n"
+                      "}\n"
+                      "fn show_plain(id: Id) -> String {\n"
+                      "    hex::encode(&id)\n"
+                      "}\n"
+                      "fn show_codec(id: Id) -> String {\n"
+                      "    hex::codec::encode(&id)\n"
+                      "}\n"
+                      "fn pull_stream(s: &mut S) {\n"
+                      "    let _ = futures::StreamExt::next(s);\n"
+                      "}\n"
+                      "fn pull_fallible(s: &mut S) {\n"
+                      "    let _ = fallible_iterator::FallibleIterator::next(s);\n"
+                      "}\n"
+                      "fn draw(p: Point) -> u32 {\n"
+                      "    ext::Value::pack(&p)\n"
+                      "}\n";
+    CBMArena a;
+    CBMArena scratch;
+    CBMCargoManifest m;
+    CBMFileResult *r = extract_rust_with_manifest(src, toml, &a, &scratch, &m);
+    ASSERT_NOT_NULL(r);
+    int wrong[6] = {
+        count_resolved(r, "save_plain", "Config.to_string"),
+        count_resolved(r, "save_ser", "Config.to_string"),
+        count_resolved(r, "show_plain", "Id.encode"),
+        count_resolved(r, "show_codec", "Id.encode"),
+        count_resolved(r, "pull_stream", "S.next"),
+        count_resolved(r, "draw", "Point.pack"),
+    };
+    /* The same trait, written the same way, still binds. */
+    int same = count_resolved(r, "pull_fallible", "S.next");
+    if (wrong[0] || wrong[1] || wrong[2] || wrong[3] || wrong[4] || wrong[5] || same != 1) {
+        printf("  external-trait leaf diagnostic: save_plain=%d save_ser=%d show_plain=%d "
+               "show_codec=%d pull_stream=%d draw=%d pull_fallible=%d\n",
+               wrong[0], wrong[1], wrong[2], wrong[3], wrong[4], wrong[5], same);
+    }
+    cbm_free_result(r);
+    cbm_arena_destroy(&scratch);
+    cbm_arena_destroy(&a);
+    for (int i = 0; i < 6; i++) {
+        ASSERT_EQ(wrong[i], 0);
+    }
+    ASSERT_EQ(same, 1);
+    PASS();
+}
+
+/* #3404: a path dependency counts as the project's code only when its source
+ * lies inside the indexed tree. `other = { path = "../other" }` is outside, so
+ * `other::absolute()` stays external and the short-name fallback never binds
+ * it to the local `fn absolute`. */
+TEST(rustlsp_out_of_tree_path_dep_stays_external) {
+    const char *toml = "[package]\nname = \"app\"\n[dependencies]\n"
+                       "other = { path = \"../other\" }\n";
+    const char *src = "fn absolute() -> u32 { 0 }\n"
+                      "fn run() -> u32 {\n"
+                      "    other::absolute()\n"
+                      "}\n";
+    CBMArena a;
+    CBMArena scratch;
+    CBMCargoManifest m;
+    CBMFileResult *r = extract_rust_with_manifest(src, toml, &a, &scratch, &m);
+    ASSERT_NOT_NULL(r);
+    int bound = count_resolved(r, "run", "main.absolute");
+    cbm_free_result(r);
+    cbm_arena_destroy(&scratch);
+    cbm_arena_destroy(&a);
+    ASSERT_EQ(bound, 0);
     PASS();
 }
 
@@ -7563,6 +7795,8 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_strict_str_split);
     RUN_TEST(rustlsp_strict_short_name_unique_fallback);
     RUN_TEST(rustlsp_short_name_not_bound_for_std_path);
+    RUN_TEST(rustlsp_external_trait_ufcs_binds_receiver_impl);
+    RUN_TEST(rustlsp_external_trait_ufcs_skips_associated_fn);
     RUN_TEST(rustlsp_strict_io_read_to_string);
     RUN_TEST(rustlsp_strict_env_var);
     RUN_TEST(rustlsp_strict_collect_into_vec);
@@ -8028,6 +8262,8 @@ void suite_rust_lsp(void) {
     /* EXTRA: Cargo manifest wiring, proc-macro attrs, rustdoc JSON */
     RUN_TEST(rustlsp_extra_cargo_wires_workspace_member);
     RUN_TEST(rustlsp_extra_cargo_wires_external_dep);
+    RUN_TEST(rustlsp_external_trait_ufcs_requires_trait_leaf);
+    RUN_TEST(rustlsp_out_of_tree_path_dep_stays_external);
     RUN_TEST(rustlsp_extra_proc_macro_tokio_main);
     RUN_TEST(rustlsp_extra_proc_macro_tokio_test);
     RUN_TEST(rustlsp_extra_proc_macro_tracing_instrument);

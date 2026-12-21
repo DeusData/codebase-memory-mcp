@@ -306,6 +306,62 @@ bool cbm_cargo_is_known_dep(const CBMCargoManifest* m, const char* head) {
     return false;
 }
 
+/* Where a Windows drive path keeps its colon (`C:\src`). */
+enum { CARGO_DRIVE_COLON_INDEX = 1 };
+
+/* Is the path segment `seg` (`n` bytes, not terminated) exactly `name`? */
+static bool cargo_segment_is(const char *seg, size_t n, const char *name) {
+    return strlen(name) == n && memcmp(seg, name, n) == 0;
+}
+
+/* Does a path dependency's `path`, resolved against the manifest's own
+ * directory, stay inside it? The pipeline parses only the indexed root's
+ * Cargo.toml, so inside means inside the indexed tree. Lexical: `/` and `\`
+ * both separate, empty and `.` segments are skipped, `..` climbs one level
+ * and must never leave the root. An absolute path (`/x`, `\x`, `C:x`) is
+ * never proven inside. */
+static bool cargo_path_stays_inside(const char *path) {
+    if (!path || path[0] == '/' || path[0] == '\\') {
+        return false;
+    }
+    if (isalpha((unsigned char)path[0]) && path[CARGO_DRIVE_COLON_INDEX] == ':') {
+        return false;
+    }
+    int depth = 0;
+    for (const char *p = path; *p;) {
+        size_t n = strcspn(p, "/\\");
+        if (cargo_segment_is(p, n, "..")) {
+            depth--;
+            if (depth < 0) {
+                return false;
+            }
+        } else if (n > 0 && !cargo_segment_is(p, n, ".")) {
+            depth++;
+        }
+        p += n;
+        if (*p) {
+            p++;
+        }
+    }
+    return true;
+}
+
+/* Is the QN root (`len` bytes of `qn`) the package's own crate? A binary
+ * target reaches its library as `use <package>::ops;` (cargo's `src/bin`),
+ * and a `-` in the package name is `_` in the crate name. */
+static bool cargo_is_own_crate(const CBMCargoManifest *m, const char *qn, size_t len) {
+    if (!m->package_name || strlen(m->package_name) != len) {
+        return false;
+    }
+    for (size_t k = 0; k < len; k++) {
+        char want = m->package_name[k] == '-' ? '_' : m->package_name[k];
+        if (qn[k] != want && qn[k] != m->package_name[k]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn) {
     if (!qn || !*qn) return false;
     /* `::std::path::x` canonicalises to `.std.path.x`: the leading separator
@@ -322,15 +378,26 @@ bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn) {
         }
     }
     if (!m) return false;
+    if (cargo_is_own_crate(m, qn, len)) {
+        return false;
+    }
+    bool declared = false;
     for (int i = 0; i < m->dep_count; i++) {
         const char* n = m->deps[i].name;
         if (n && strlen(n) == len && memcmp(n, qn, len) == 0) {
-            return true;
+            /* A path dependency (`cargo = { path = "" }` in cargo's own
+             * [workspace.dependencies]) is source the index holds only when
+             * its path stays inside the indexed tree; `path = "../other"` is
+             * a crate the index does not hold, whatever its name. */
+            if (m->deps[i].path && cargo_path_stays_inside(m->deps[i].path)) {
+                return false;
+            }
+            declared = true;
         }
     }
     /* Workspace members are the project's own code (they have graph nodes), so
      * only declared dependencies count as external here. */
-    return false;
+    return declared;
 }
 
 const CBMCargoMember* cbm_cargo_find_member(const CBMCargoManifest* m,
