@@ -10276,6 +10276,11 @@ static void tiered_released_profiles_collect(cbm_tiered_profile_set_t profiles,
     tiered_released_profiles_keep(
         released,
         cbm_render_graph_profile(profiles.dialect, tier, alternate_access, profiles.binary_path));
+    /* At most four owned variants (alternate access, pre-checker direct and
+     * two old OpenCode variants) plus one static legacy Verify document. */
+    if (tier != CBM_GRAPH_TIER_SCOUT && cbm_graph_dialect_direct_capable(profiles.dialect))
+        tiered_released_profiles_keep(
+            released, cbm_render_pre_verify_profile(profiles.dialect, tier, profiles.binary_path));
     if (profiles.dialect == CBM_GRAPH_DIALECT_CODEX && access == CBM_GRAPH_ACCESS_DIRECT) {
         tiered_released_profiles_keep(released, cbm_render_graph_profile_codex_rc1(tier));
     }

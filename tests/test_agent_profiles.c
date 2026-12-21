@@ -117,6 +117,9 @@ TEST(agent_profiles_tiers_encode_distinct_evidence_budgets) {
                 strstr(scout, "positive, provisional") && strstr(scout, "all/none claims") &&
                 !strstr(scout, "mcp__codebase-memory-mcp__query_graph") &&
                 !strstr(scout, "mcp__codebase-memory-mcp__detect_changes") &&
+                !strstr(scout, "mcp__codebase-memory-mcp__verify") &&
+                strstr(verify, "mcp__codebase-memory-mcp__verify") &&
+                strstr(audit, "mcp__codebase-memory-mcp__verify") &&
                 strstr(verify, "default tier") && strstr(verify, "task-directed evidence") &&
                 strstr(verify, "scope coverage before negative claims") &&
                 strstr(verify, "mcp__codebase-memory-mcp__query_graph") &&

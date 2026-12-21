@@ -10246,6 +10246,7 @@ TEST(cli_tiered_codex_profiles_migrate_preserve_and_uninstall) {
     bool installed =
         install_rc != 0 && scout && strcmp(scout, foreign_scout) == 0 && verify &&
         strcmp(verify, legacy_verify) != 0 && strstr(verify, "Tier 2") &&
+        strstr(verify, "\"verify\"") && auditor && strstr(auditor, "\"verify\"") &&
         strstr(verify, "name = \"codebase-memory\"") && strstr(verify, expected_command) &&
         strstr(verify, "args = [\"--tool-profile=analysis\"]") &&
         strstr(verify, "check_index_coverage") && auditor && strstr(auditor, expected_command) &&
@@ -10259,6 +10260,21 @@ TEST(cli_tiered_codex_profiles_migrate_preserve_and_uninstall) {
     free(verify);
     free(auditor);
 
+    /* Seed exactly the previous direct profile without the native checker. */
+    char *prior = read_test_file_alloc(verify_path);
+    char *added = prior ? strstr(prior, ", \"verify\"") : NULL;
+    if (added) {
+        char *end = added + strlen(", \"verify\"");
+        memmove(added, end, strlen(end) + 1U);
+        write_test_file(verify_path, prior);
+        (void)cbm_install_agent_configs(tmpdir, installed_binary, false, false);
+        char *updated = read_test_file_alloc(verify_path);
+        installed = installed && updated && strstr(updated, "\"verify\"");
+        free(updated);
+    } else {
+        installed = false;
+    }
+    free(prior);
     const char *modified_verify = "name = \"codebase-memory\"\nuser_note = \"preserve verify\"\n";
     write_test_file(verify_path, modified_verify);
     char *argv[] = {"uninstall", "--yes"};
@@ -10284,13 +10300,22 @@ TEST(cli_tiered_codex_profiles_migrate_preserve_and_uninstall) {
 
 /* The OpenCode subagent profile as v0.10.8 wrote it: today's rendering minus
  * the tool_search / tool_search_regex permission lines #1933 added in
- * v0.11.0. Derived by deleting exactly those lines, so the test states the
+ * v0.11.0 and the later native checker. Delete exactly those lines so the test states the
  * released bytes without going through any production legacy renderer. */
 static char *opencode_profile_before_tool_search(cbm_graph_tier_t tier) {
     char *current =
         cbm_render_graph_profile(CBM_GRAPH_DIALECT_OPENCODE, tier, CBM_GRAPH_ACCESS_DIRECT, NULL);
     if (!current) {
         return NULL;
+    }
+    if (tier != CBM_GRAPH_TIER_SCOUT) {
+        const char *checker = "  \"codebase-memory-mcp_verify\": allow\n";
+        char *at = strstr(current, checker);
+        if (!at) {
+            free(current);
+            return NULL;
+        }
+        memmove(at, at + strlen(checker), strlen(at + strlen(checker)) + 1U);
     }
     const char *const added[] = {"  tool_search: allow\n", "  tool_search_regex: allow\n"};
     for (size_t i = 0U; i < sizeof(added) / sizeof(added[0]); i++) {

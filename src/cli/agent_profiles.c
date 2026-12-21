@@ -21,6 +21,7 @@ typedef struct {
     size_t length;
     size_t capacity;
     bool failed;
+    bool before_verify;
 } profile_buffer_t;
 
 typedef enum {
@@ -35,6 +36,7 @@ typedef enum {
     PROFILE_TOOL_INDEX_STATUS,
     PROFILE_TOOL_DETECT_CHANGES,
     PROFILE_TOOL_CHECK_INDEX_COVERAGE,
+    PROFILE_TOOL_VERIFY,
     PROFILE_TOOL_COUNT
 } profile_tool_t;
 
@@ -45,16 +47,24 @@ static const profile_tool_t scout_tools[] = {
 };
 
 static const profile_tool_t verified_tools[] = {
-    PROFILE_TOOL_SEARCH_GRAPH,     PROFILE_TOOL_TRACE_PATH,           PROFILE_TOOL_GET_CODE_SNIPPET,
-    PROFILE_TOOL_QUERY_GRAPH,      PROFILE_TOOL_GET_ARCHITECTURE,     PROFILE_TOOL_SEARCH_CODE,
-    PROFILE_TOOL_GET_GRAPH_SCHEMA, PROFILE_TOOL_LIST_PROJECTS,        PROFILE_TOOL_INDEX_STATUS,
-    PROFILE_TOOL_DETECT_CHANGES,   PROFILE_TOOL_CHECK_INDEX_COVERAGE,
+    PROFILE_TOOL_SEARCH_GRAPH,
+    PROFILE_TOOL_TRACE_PATH,
+    PROFILE_TOOL_GET_CODE_SNIPPET,
+    PROFILE_TOOL_QUERY_GRAPH,
+    PROFILE_TOOL_GET_ARCHITECTURE,
+    PROFILE_TOOL_SEARCH_CODE,
+    PROFILE_TOOL_GET_GRAPH_SCHEMA,
+    PROFILE_TOOL_LIST_PROJECTS,
+    PROFILE_TOOL_INDEX_STATUS,
+    PROFILE_TOOL_DETECT_CHANGES,
+    PROFILE_TOOL_CHECK_INDEX_COVERAGE,
+    PROFILE_TOOL_VERIFY, /* Keep last for exact pre-checker rendering. */
 };
 
 static const char *const tool_base_names[PROFILE_TOOL_COUNT] = {
     "search_graph",     "trace_path",     "get_code_snippet",     "query_graph",
     "get_architecture", "search_code",    "get_graph_schema",     "list_projects",
-    "index_status",     "detect_changes", "check_index_coverage",
+    "index_status",     "detect_changes", "check_index_coverage", "verify",
 };
 
 static bool tier_valid(cbm_graph_tier_t tier) {
@@ -277,13 +287,14 @@ char *cbm_render_graph_prompt(cbm_graph_tier_t tier, cbm_graph_access_t access) 
     return profile_buffer_finish(&buffer);
 }
 
-static void tier_tool_set(cbm_graph_tier_t tier, const profile_tool_t **tools, size_t *count) {
+static void tier_tool_set(cbm_graph_tier_t tier, bool before_verify, const profile_tool_t **tools,
+                          size_t *count) {
     if (tier == CBM_GRAPH_TIER_SCOUT) {
         *tools = scout_tools;
         *count = sizeof(scout_tools) / sizeof(scout_tools[0]);
     } else {
         *tools = verified_tools;
-        *count = sizeof(verified_tools) / sizeof(verified_tools[0]);
+        *count = sizeof(verified_tools) / sizeof(verified_tools[0]) - (before_verify ? 1U : 0U);
     }
 }
 
@@ -335,7 +346,7 @@ static bool append_yaml_mcp_tools(profile_buffer_t *buffer, cbm_graph_profile_di
                                   cbm_graph_tier_t tier) {
     const profile_tool_t *tools = NULL;
     size_t count = 0U;
-    tier_tool_set(tier, &tools, &count);
+    tier_tool_set(tier, buffer->before_verify, &tools, &count);
     for (size_t i = 0U; i < count; i++) {
         char identifier[160];
         if (!tool_identifier(dialect, tools[i], identifier, sizeof(identifier)) ||
@@ -351,7 +362,7 @@ static bool append_csv_mcp_tools(profile_buffer_t *buffer, cbm_graph_profile_dia
                                  cbm_graph_tier_t tier) {
     const profile_tool_t *tools = NULL;
     size_t count = 0U;
-    tier_tool_set(tier, &tools, &count);
+    tier_tool_set(tier, buffer->before_verify, &tools, &count);
     for (size_t i = 0U; i < count; i++) {
         char identifier[160];
         if (!tool_identifier(dialect, tools[i], identifier, sizeof(identifier)) ||
@@ -367,7 +378,7 @@ static bool append_toml_mcp_tools(profile_buffer_t *buffer, cbm_graph_profile_di
                                   cbm_graph_tier_t tier, bool leading_items) {
     const profile_tool_t *tools = NULL;
     size_t count = 0U;
-    tier_tool_set(tier, &tools, &count);
+    tier_tool_set(tier, buffer->before_verify, &tools, &count);
     for (size_t i = 0U; i < count; i++) {
         char identifier[160];
         if (!tool_identifier(dialect, tools[i], identifier, sizeof(identifier)) ||
@@ -385,7 +396,7 @@ static bool append_permission_mcp_tools(profile_buffer_t *buffer,
                                         cbm_graph_tier_t tier) {
     const profile_tool_t *tools = NULL;
     size_t count = 0U;
-    tier_tool_set(tier, &tools, &count);
+    tier_tool_set(tier, buffer->before_verify, &tools, &count);
     for (size_t i = 0U; i < count; i++) {
         char identifier[160];
         if (!tool_identifier(dialect, tools[i], identifier, sizeof(identifier)) ||
@@ -405,7 +416,7 @@ static bool append_yaml_identity(profile_buffer_t *buffer, const char *slug,
 }
 
 static char *render_kiro_profile(cbm_graph_tier_t tier, cbm_graph_access_t access,
-                                 const char *binary_path, const char *prompt) {
+                                 const char *binary_path, const char *prompt, bool before_verify) {
     if (access == CBM_GRAPH_ACCESS_DIRECT && (!binary_path || !binary_path[0])) {
         return NULL;
     }
@@ -429,7 +440,7 @@ static char *render_kiro_profile(cbm_graph_tier_t tier, cbm_graph_access_t acces
     if (ok && access == CBM_GRAPH_ACCESS_DIRECT) {
         const profile_tool_t *tier_tools = NULL;
         size_t count = 0U;
-        tier_tool_set(tier, &tier_tools, &count);
+        tier_tool_set(tier, before_verify, &tier_tools, &count);
         for (size_t i = 0U; ok && i < count; i++) {
             char identifier[160];
             ok = tool_identifier(CBM_GRAPH_DIALECT_KIRO, tier_tools[i], identifier,
@@ -692,8 +703,9 @@ static bool render_profile_text(profile_buffer_t *buffer, cbm_graph_profile_dial
     }
 }
 
-char *cbm_render_graph_profile(cbm_graph_profile_dialect_t dialect, cbm_graph_tier_t tier,
-                               cbm_graph_access_t access, const char *binary_path) {
+static char *render_graph_profile(cbm_graph_profile_dialect_t dialect, cbm_graph_tier_t tier,
+                                  cbm_graph_access_t access, const char *binary_path,
+                                  bool before_verify) {
     if (!dialect_valid(dialect) || !tier_valid(tier) || !access_valid(access) ||
         (access == CBM_GRAPH_ACCESS_DIRECT && !cbm_graph_dialect_direct_capable(dialect))) {
         return NULL;
@@ -703,12 +715,13 @@ char *cbm_render_graph_profile(cbm_graph_profile_dialect_t dialect, cbm_graph_ti
         return NULL;
     }
     if (dialect == CBM_GRAPH_DIALECT_KIRO) {
-        char *result = render_kiro_profile(tier, access, binary_path, prompt);
+        char *result = render_kiro_profile(tier, access, binary_path, prompt, before_verify);
         free(prompt);
         return result;
     }
     profile_buffer_t buffer;
     profile_buffer_init(&buffer);
+    buffer.before_verify = before_verify;
     bool ok = render_profile_text(&buffer, dialect, tier, access, binary_path, prompt);
     free(prompt);
     if (!ok) {
@@ -716,6 +729,16 @@ char *cbm_render_graph_profile(cbm_graph_profile_dialect_t dialect, cbm_graph_ti
         return NULL;
     }
     return profile_buffer_finish(&buffer);
+}
+
+char *cbm_render_graph_profile(cbm_graph_profile_dialect_t dialect, cbm_graph_tier_t tier,
+                               cbm_graph_access_t access, const char *binary_path) {
+    return render_graph_profile(dialect, tier, access, binary_path, false);
+}
+
+char *cbm_render_pre_verify_profile(cbm_graph_profile_dialect_t dialect, cbm_graph_tier_t tier,
+                                    const char *binary_path) {
+    return render_graph_profile(dialect, tier, CBM_GRAPH_ACCESS_DIRECT, binary_path, true);
 }
 
 /* A released-but-superseded rendering, kept only so install/uninstall can
@@ -731,6 +754,7 @@ static char *render_released_profile(cbm_graph_profile_dialect_t dialect, cbm_gr
     }
     profile_buffer_t buffer;
     profile_buffer_init(&buffer);
+    buffer.before_verify = true;
     bool ok = dialect == CBM_GRAPH_DIALECT_OPENCODE
                   ? append_opencode_profile(&buffer, tier, access, prompt, true)
                   : append_codex_profile(&buffer, tier, access, NULL, prompt, true);
