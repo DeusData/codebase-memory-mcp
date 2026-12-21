@@ -81,6 +81,26 @@ In MCP, call the `verify` tool with the same request object as its arguments. Fo
 
 Use `codebase-memory-mcp cli --json verify --args-file limit.json` to get the MCP result envelope. Read `structuredContent` for the verdict. The request uses unique string fields. Lifecycle and composition models are JSON-encoded strings.
 
+## Choose a supported check
+
+Use `{"action":"capabilities"}` to check the running build. The standard producer supports `check`, `compare`, `replay` and source `explain`. The replay-only build supports `capabilities`, `replay` and source `explain`. A comparison of two bodies or manifests returns individual outcomes. Replay each selected claim separately. A contract substitution check has its own certificate.
+
+| Input | Profile or rule | Certificate | Selected limits |
+|---|---|---|---|
+| C, Python, Rust, TypeScript, experimental Go | Pure scalar i32 | HV1 with HV1 or HV2 proof terms | 8 parameters, 128 blocks, 16 preconditions. Go accepts only the [int32 subset](#go-scalar-boundary) |
+| C, Python, Rust, TypeScript | Initialized locals and joins | HS1 | 16 locals |
+| C, Python, Rust, TypeScript | Monotone counter loop | HL1 | 1 loop, 1–7 parameters, 8 invariant comparisons |
+| C | Pointer nullness | HN1 | One leading int pointer, no dereference |
+| C, Rust | Fixed-width integer operation | HW1 | 8 or 16 bits, at most 65,536 candidate inputs |
+| C, Python, Rust, TypeScript | Schema 1 contract | HF1 | 16,384 document bytes, 32 clauses, 16 atoms per clause |
+| Two compatible schema 1 documents | Contract substitution | HR1 | 7 parameters, ordered names |
+| Indexed edge projection | Exact endpoints or whole-projection acyclicity | HG1 | One edge type, matching store generation required |
+| Indexed edge projection | Scoped groups | HG2 | 32 selectors, 8,192 scope bytes |
+| Explicit provider and consumer | Composition | HC1 | Two stages, up to 7 provider parameters |
+| Explicit finite-state model | Lifecycle | HP1 | Only transitions and objects in the supplied model |
+
+A source input is bounded to 65,536 bytes. Requests are limited to 2 MiB and certificates to 1 MiB. A manifest can contain up to 64 claims. Check each profile's syntax and assumptions below before relying on a result. A file extension can suggest a profile even when the function uses unsupported syntax.
+
 ## Understand a result
 
 | Verdict | Meaning | Next step |

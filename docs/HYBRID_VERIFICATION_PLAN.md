@@ -17,7 +17,17 @@ Run `make -f Makefile.cbm test-verify-replay` for the process boundary, revision
 | C, Python, Go, Rust and TypeScript, each | 2 | 10 | 1 | 12 | 12 |
 | Total on macOS ARM64 | 10 | 50 | 5 | 60 | 60 |
 
-The same cases in reverse order under Core produced identical results to the default profile. The separate producer and replay test also covers 36 positive and negative certificate fixtures. A two-index edit broke the identity requirement, a changed policy triggered drift and a stale generation prevented publication. A four-claim graph fixture loaded two projections and reused two. Those checks leave full incremental parity, large-scale growth, resource limits and portability open.
+All 65 CLI results matched the full MCP JSON results. The same cases in reverse order under Core produced identical results to the default profile. The separate producer and replay test also covers 36 positive and negative certificate fixtures. A two-index edit broke the identity requirement, a changed policy triggered drift and a stale generation prevented publication. A four-claim graph fixture loaded two projections and reused two. The incremental ledger fixture compares eight edits and recovery cases with clean CLI runs. It checks per-ID verdict, status, eligibility, binding and the actual stored policy, trust, dependencies and certificate bytes. The cases cover reordered claims and dependencies, a broken shared provider in a diamond, recovery, an equivalent edit, removal, renaming, retry after failed publication and missing cached evidence. Cyclic dependencies and invalid requests leave no new run or partial claims. A transaction failure test does not simulate power loss.
+
+The generated C graph fixtures compare 64 and 128 links or modules. Each includes one extra edge at an unreachable target. Each four-claim batch uses one projection load and three reuses. The replay-only process uses no search visits. The test rejects a synthetic full edge scan per node. These are counts of specific operations on macOS ARM64, not full runtime or memory measurements.
+
+| Shape | Selector checks | Projection edges | Search edge visits | Replay edge visits |
+|---|---:|---:|---:|---:|
+| Chain from one endpoint | 146 → 274 | 65 → 129 | 129 → 257 | 65 → 129 |
+| Hub | 146 → 274 | 65 → 129 | 130 → 258 | 65 → 129 |
+| Independent modules | 524 → 1,036 | 65 → 129 | 130 → 258 | 65 → 129 |
+
+Large shared packages, deep dependency graphs, peak resource use, interrupted processes and cross-platform evidence exchange still need separate qualification.
 
 ### Discovery footprint
 
@@ -38,14 +48,14 @@ Run `python3 scripts/score-verification-sessions.py trials.jsonl` after recordin
 
 | Fields | Meaning |
 |---|---|
-| `task`, `seed`, `arm` | Task ID, integer seed and one of A, B, C or D. Include each condition exactly once per task and seed. |
+| `task`, `seed`, `arm` | Task ID, integer seed and one of A, B, C or D. Include each condition exactly once per task, seed and process temperature. |
 | `model`, `settings`, `dataset`, `prompt`, `machine`, `temperature` | Matching identifiers across the four conditions. Temperature denotes cold or warm process state. Include sampling settings in the settings ID. |
 | `should_verify`, `correct`, `incorrect_decision` | Booleans for applicability, end-to-end task correctness and any incorrect decisive claim. Grade abstention according to the frozen task rubric. |
 | `calls`, `retries`, `verify_calls`, `first_valid` | Total tool attempts including retries, repeat attempts, checker attempts and validity of the first checker request. Use null when the checker was never called. |
 | `tokens`, `elapsed_ms`, `cpu_ms`, `peak_rss` | Whole-session token count, elapsed and CPU milliseconds, peak resident bytes. Use identical accounting in all conditions. |
 | `explanation_score` | Optional independent grade normalized to [0, 1]. Missing grades are excluded and the sample count is reported. |
 
-The scorer reports observed proportions with Wilson intervals, individual incorrect decisions, regressions on ordinary tasks relative to A, total tokens divided by correct tasks, and nearest-rank percentiles. Treat intervals as descriptive when trials share a repository or task. Repeat the experiment separately with upfront loading enabled to isolate its impact. The synthetic rows in `tests/test_verify_sessions.py` exercise accounting only. No agent success rate has been measured yet.
+Selection on applicable tasks has its own denominator. Overall appropriate use includes ordinary tasks and can hide missed checks in an imbalanced task set. The scorer reports observed proportions with Wilson intervals, individual incorrect decisions, regressions on ordinary tasks relative to A, total tokens divided by correct tasks, and nearest-rank percentiles. Treat intervals as descriptive when trials share a repository or task. Repeat the experiment separately with upfront loading enabled to isolate its impact. The synthetic rows in `tests/test_verify_sessions.py` exercise accounting only. No agent success rate has been measured yet.
 
 ## 1. Establish the baseline and clear release blockers
 

@@ -1557,7 +1557,10 @@ REPLAY_BIN_OBJS = $(filter-out $(REPLAY_DROP),$(PROD_BIN_OBJS)) $(REPLAY_OBJS)
 .PHONY: cbm-replay test-verify-replay
 test-verify-replay: cbm cbm-replay
 	python3 tests/test_verify_replay.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
-	python3 tests/test_verify_matrix.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_matrix.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_graph_growth.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_incremental.py $(BUILD_DIR)/codebase-memory-mcp
+	python3 -B tests/test_verify_sessions.py
 
 cbm-replay: $(BUILD_DIR)/codebase-memory-mcp-replay
 	@echo "Built: $(BUILD_DIR)/codebase-memory-mcp-replay"

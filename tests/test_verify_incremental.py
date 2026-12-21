@@ -1,0 +1,100 @@
+"""Compare incremental ledger results and stored proof bytes with clean CLI runs."""
+
+from contextlib import closing
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+
+
+def identity(name, *deps, body="x"):
+    request = dict(action="check", language="c", symbol=name,
+                   source=f"int {name}(int x){{return {body};}}", ensures="result==x")
+    return dict(id=name, request=request, depends_on=list(deps))
+
+
+def diamond(body="x"):
+    return [identity("provider", body=body), identity("left", "provider"),
+            identity("right", "provider"), identity("consumer", "left", "right"),
+            identity("unrelated")]
+
+
+def submit(binary, root, ledger, name, claims, expected, base=None):
+    data = dict(run=name, claims=claims)
+    if base:
+        data["base"] = base
+    manifest = root / "input.json"
+    manifest.write_text(json.dumps(data), encoding="utf-8")
+    env = dict(os.environ, CBM_RUNTIME_DIR=str(root / "runtime"), CBM_CACHE_DIR=str(root / "cache"),
+               CBM_TEST_DAEMON_RUNTIME_PARENT=str(root / "runtime"))
+    result = subprocess.run(
+        [str(binary), "cli", "verify", "--ledger", str(ledger), "--args-file", str(manifest)],
+        env=env, text=True, capture_output=True, timeout=60, check=False)
+    if result.returncode != expected:
+        raise AssertionError((name, result.returncode, result.stdout[:300], result.stderr[:300]))
+    if expected != 3:
+        return json.loads(result.stdout)
+
+
+def stored(db, run):
+    with closing(sqlite3.connect(db)) as conn:
+        return conn.execute(
+            "SELECT id,policy,trust,dependencies,verdict,certificate FROM hv_claims "
+            "WHERE run=? ORDER BY id", (run,)).fetchall()
+
+
+def normalized(report):
+    return {c["id"]: (c["verdict"], c["status"], c["eligible"], c["binding"])
+            for c in report["claims"]}
+
+
+def exercise(binary, root):
+    (root / "runtime").mkdir()
+    db = root / "warm.db"
+    submit(binary, root, db, "base", diamond(), 0)
+    baseline = stored(db, "base")
+
+    def compare(name, items, code, reused, blocked=0, base="base"):
+        fresh = root / f"{name}.db"
+        cold = submit(binary, root, fresh, name, items, 0 if code == 2 else code)
+        warm = submit(binary, root, db, name, items, code, base)
+        if normalized(warm) != normalized(cold) or stored(db, name) != stored(fresh, name):
+            raise AssertionError((name, "incremental and clean evidence differ"))
+        if warm["replayed"] != reused or warm["blocked"] != blocked or cold["replayed"]:
+            raise AssertionError((name, warm["scorecard"]))
+        print(name, "matches clean run", reused, "replayed", blocked, "blocked")
+        return warm
+
+    same = diamond()[::-1]
+    same[1]["depends_on"].reverse()
+    compare("reordered", same, 0, 5)
+    compare("broken", diamond("0"), 1, 1, 3)
+    compare("restored", diamond(), 0, 1, base="broken")
+    compare("equivalent", diamond("(x)"), 0, 1)
+    for name, additions in (("deleted", []), ("renamed", [identity("replacement")])):
+        result = compare(name, diamond()[:-1] + additions, 2, 4)
+        if result["removed"] != ["unrelated"]:
+            raise AssertionError((name, "removed obligation missing"))
+
+    # Both faults must leave the baseline intact. The second fails after a valid first row.
+    for bad in ([identity("a", "b"), identity("b", "a")],
+                [identity("a"), dict(id="z", request=dict(action="check"))]):
+        submit(binary, root, db, "retry", bad, 3, "base")
+        with closing(sqlite3.connect(db)) as conn:
+            if (conn.execute("SELECT COUNT(*) FROM hv_runs WHERE run='retry'").fetchone()[0]
+                    or stored(db, "retry") or stored(db, "base") != baseline):
+                raise AssertionError("partial publication")
+    compare("retry", diamond(), 0, 5)
+    # Simulate cache loss in the disposable fixture, leaving original policy and verdict intact.
+    with closing(sqlite3.connect(db)) as conn:
+        with conn:
+            conn.execute("UPDATE hv_claims SET certificate=NULL WHERE run='retry' AND id='provider'")
+    compare("lostcache", diamond(), 0, 1, base="retry")
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="cbmi-", dir="/tmp" if os.name == "posix" else None) as d:
+        exercise(Path(sys.argv[1]).resolve(), Path(d).resolve())

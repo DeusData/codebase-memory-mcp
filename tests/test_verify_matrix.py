@@ -10,6 +10,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from test_verify_replay import invoke
+
 
 MODELS = {
     "c": "int f(int x,int y){if(x>y)return y;return x;}",
@@ -68,6 +70,15 @@ def main():
     repeated = call(args.producer.resolve(), requests[::-1], "core")
     if outcomes != repeated[::-1]:
         raise AssertionError("Reordered Core results differ from default results")
+    codes = {"PROVEN": 0, "DISPROVEN": 1, "UNKNOWN": 2}
+    with tempfile.TemporaryDirectory(prefix="cbmm-", dir="/tmp" if os.name == "posix" else None) as d:
+        root = Path(d).resolve()
+        for request, want, result in zip(requests, expected, outcomes):
+            cli = invoke(args.producer.resolve(), root / "cli", root / "db", request, codes[want])
+            if cli != result:
+                raise AssertionError(("CLI/MCP disagreement", request["language"], request["ensures"],
+                                      sorted(k for k in cli.keys() | result.keys()
+                                             if cli.get(k) != result.get(k))))
     checks, evidence = [], []
     counts = {lang: Counter() for lang in MODELS}
     for req, result, want in zip(requests, outcomes, expected):
@@ -95,7 +106,8 @@ def main():
             raise AssertionError("Independent replay mismatch")
         if altered.get("status") != "invalid_evidence" or "certificate" in altered:
             raise AssertionError("Edited evidence accepted")
-    print(json.dumps(dict(counts=counts, requests=len(requests), replayed=len(evidence),
+    print(json.dumps(dict(counts=counts, requests=len(requests), cli_equal=len(outcomes),
+                          replayed=len(evidence),
                           rejected_edits=len(evidence)), sort_keys=True))
 
 
