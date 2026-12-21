@@ -15,11 +15,11 @@ Run `make -f Makefile.cbm test-verify-replay` for the process boundary, revision
 | Per language | Proven | Refuted | Unsupported with reason | Replayed | Edited certificates rejected |
 |---|---:|---:|---:|---:|---:|
 | C, Python, Go, Rust and TypeScript, each | 2 | 10 | 1 | 12 | 12 |
-| Total on macOS ARM64 | 10 | 50 | 5 | 60 | 60 |
+| Total per ARM64 platform | 10 | 50 | 5 | 60 | 60 |
 
-All 65 CLI results matched the full MCP JSON results. The same cases in reverse order under Core produced identical results to the default profile. The separate producer and replay test also covers 36 positive and negative certificate fixtures. A two-index edit broke the identity requirement, a changed policy triggered drift and a stale generation prevented publication. A four-claim graph fixture loaded two projections and reused two. The incremental ledger fixture compares eight edits and recovery cases with clean CLI runs. It checks per-ID verdict, status, eligibility, binding and the actual stored policy, trust, dependencies and certificate bytes. The cases cover reordered claims and dependencies, a broken shared provider in a diamond, recovery, an equivalent edit, removal, renaming, retry after failed publication and missing cached evidence. Cyclic dependencies and invalid requests leave no new run or partial claims. A transaction failure test does not simulate power loss.
+All 65 CLI results matched the full MCP JSON results on both macOS and Linux ARM64. The same cases in reverse order under Core produced identical results to the default profile. The separate producer and replay test also covers 36 positive and negative certificate fixtures. A two-index edit broke the identity requirement, a changed policy triggered drift and a stale generation prevented publication. A four-claim graph fixture loaded two projections and reused two. The incremental ledger fixture compares eight edits and recovery cases with clean CLI runs. It checks per-ID verdict, status, eligibility, binding and the actual stored policy, trust, dependencies and certificate bytes. The cases cover reordered claims and dependencies, a broken shared provider in a diamond, recovery, an equivalent edit, removal, renaming, retry after failed publication and missing cached evidence. Cyclic dependencies and invalid requests leave no new run or partial claims. A transaction failure test does not simulate power loss.
 
-The generated C graph fixtures compare 64 and 128 links or modules. Each includes one extra edge at an unreachable target. Each four-claim batch uses one projection load and three reuses. The replay-only process uses no search visits. The test rejects a synthetic full edge scan per node. These are counts of specific operations on macOS ARM64, not full runtime or memory measurements.
+The generated C graph fixtures compare 64 and 128 links or modules. Each includes one extra edge at an unreachable target. Each four-claim batch uses one projection load and three reuses. The replay-only process uses no search visits. The test rejects a synthetic full edge scan per node. macOS and Linux ARM64 recorded identical counts. Runtime and memory need separate measurements.
 
 | Shape | Selector checks | Projection edges | Search edge visits | Replay edge visits |
 |---|---:|---:|---:|---:|
@@ -27,7 +27,20 @@ The generated C graph fixtures compare 64 and 128 links or modules. Each include
 | Hub | 146 → 274 | 65 → 129 | 130 → 258 | 65 → 129 |
 | Independent modules | 524 → 1,036 | 65 → 129 | 130 → 258 | 65 → 129 |
 
-Large shared packages, deep dependency graphs, peak resource use, interrupted processes and cross-platform evidence exchange still need separate qualification.
+Large shared packages, deep dependency graphs, peak resource use, interrupted processes and indexed snapshot exchange still need separate qualification.
+
+### Exchange evidence between builds
+
+Build the producer and replay binary from the same revision on each platform. On platform A run `python3 -B tests/test_verify_portability.py produce build/c/codebase-memory-mcp a.json`. Copy the generated file to platform B. Run `python3 -B tests/test_verify_portability.py check build/c/codebase-memory-mcp-replay a.json` there. Use the actual build paths on each platform. Reverse the roles with a new filename and compare the two files byte for byte.
+
+The fixture transfers an ordered array of certificates only. Each checker reconstructs requests from the committed fixtures, replays the originals and rejects edited copies. Graph and indexed source proofs require their bound snapshot and are excluded from this exchange. Keep platform, compiler, architecture and build identities with the results.
+
+On 2026-12-21 the native code at `836530f3e` produced 91 byte-identical certificates on macOS and Linux ARM64. Each replay-only build accepted all 91 from the other platform and rejected 91 edited copies. The fixture comprises 31 standalone examples plus the 60 decisive minimum-function checks above. The ordered files were 17,122 bytes each with SHA-256 `b7ad09e6e1ef4d0adb9870b5e83d118963563e395e10d97e9cbbedcffbb40f00`. This checks two operating systems on one CPU architecture. Windows and x86-64 remain untested in this exchange.
+
+| Platform | Compiler | Producer SHA-256 prefix | Replay SHA-256 prefix |
+|---|---|---|---|
+| macOS ARM64 | Apple clang 21.0.0 | `9288b2e10b20bcac` | `84f030d169a939ac` |
+| Linux ARM64 under Colima | GCC 13.3.0 | `5f921366ba322a28` | `1024d41fe5f81b73` |
 
 ### Discovery footprint
 
