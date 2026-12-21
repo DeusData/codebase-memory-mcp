@@ -15,7 +15,13 @@ def generate(repo, shape, size):
     (repo / "target.c").write_text(
         "int terminal(int x){return x;}\nint isolated(int x){return terminal(x);}\n",
         encoding="utf-8")
-    if shape == "modules":
+    if shape == "shared":
+        # One package, one provider and many files using the same summary.
+        (repo / "provider.c").write_text("int shared(int x){return x;}\n", encoding="utf-8")
+        for i in range(size):
+            (repo / f"unit{i}.c").write_text(
+                f"int f{i}(int x){{return shared(x);}}\n", encoding="utf-8")
+    elif shape == "modules":
         for i in range(size):
             (repo / f"unit{i}.c").write_text(
                 f"int leaf{i}(int x){{return x;}}\nint f{i}(int x){{return leaf{i}(x);}}\n",
@@ -65,7 +71,7 @@ def linear(small, large):
 
 
 def exercise(root, producer, verifier):
-    for shape in ("chain", "hub", "modules"):
+    for shape in ("chain", "hub", "modules", "shared"):
         a, b = [measure(root, producer, verifier, shape, k) for k in (64, 128)]
         print(shape, a, b)
         for key in a:

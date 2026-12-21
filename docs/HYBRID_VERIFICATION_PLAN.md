@@ -10,7 +10,7 @@ The draft now includes an experimental Core profile, opt-in JSON suggestions acr
 
 ### Deterministic checks
 
-Run `make -f Makefile.cbm test-verify-replay` for the process boundary, revision and ordering checks. The independent ordering fixture uses a two-argument minimum function. Strict order and equality partition the full input domain for this function. The oracle enumerates representatives and compares the result with both arguments under all six comparisons. It also checks the actual witness inputs. This says nothing about completeness for general arithmetic or other functions.
+Run `make -f Makefile.cbm test-verify-replay` for the process boundary, revision and ordering checks. The Linux x64 workflow runs this target once on the first shard or the unsharded job, reusing the watchdog producer with `TEST_SEAMS=1`. The independent ordering fixture uses a two-argument minimum function. Strict order and equality partition the full input domain for this function. The oracle enumerates representatives and compares the result with both arguments under all six comparisons. It also checks the actual witness inputs. This says nothing about completeness for general arithmetic or other functions.
 
 | Per language | Proven | Refuted | Unsupported with reason | Replayed | Edited certificates rejected |
 |---|---:|---:|---:|---:|---:|
@@ -19,19 +19,35 @@ Run `make -f Makefile.cbm test-verify-replay` for the process boundary, revision
 
 All 65 CLI results matched the full MCP JSON results on both macOS and Linux ARM64. The same cases in reverse order under Core produced identical results to the default profile. The separate producer and replay test also covers 36 positive and negative certificate fixtures. A two-index edit broke the identity requirement, a changed policy triggered drift and a stale generation prevented publication. A four-claim graph fixture loaded two projections and reused two. The incremental ledger fixture compares eight edits and recovery cases with clean CLI runs. It checks per-ID verdict, status, eligibility, binding and the actual stored policy, trust, dependencies and certificate bytes. The cases cover reordered claims and dependencies, a broken shared provider in a diamond, recovery, an equivalent edit, removal, renaming, retry after failed publication and missing cached evidence. Cyclic dependencies and invalid requests leave no new run or partial claims. A transaction failure test does not simulate power loss.
 
-The generated C graph fixtures compare 64 and 128 links or modules. Each includes one extra edge at an unreachable target. Each four-claim batch uses one projection load and three reuses. The replay-only process uses no search visits. The test rejects a synthetic full edge scan per node. macOS and Linux ARM64 recorded identical counts. Runtime and memory need separate measurements.
+The generated C graph fixtures compare 64 and 128 links or modules. Each includes one extra edge at an unreachable target. Each four-claim batch uses one projection load and three reuses. The replay-only process uses no search visits. The test rejects a synthetic full edge scan per node. macOS and Linux ARM64 recorded identical counts for the first three shapes. The shared case uses one provider and one C file per caller.
 
 | Shape | Selector checks | Projection edges | Search edge visits | Replay edge visits |
 |---|---:|---:|---:|---:|
 | Chain from one endpoint | 146 → 274 | 65 → 129 | 129 → 257 | 65 → 129 |
 | Hub | 146 → 274 | 65 → 129 | 130 → 258 | 65 → 129 |
 | Independent modules | 524 → 1,036 | 65 → 129 | 130 → 258 | 65 → 129 |
+| Shared provider across files (Linux ARM64) | 402 → 786 | 65 → 129 | 130 → 258 | 65 → 129 |
 
 The scheduler tests compare 32 and 64 claims using chains, hubs and fully connected acyclic graphs. Every layer is checked against a clean run after a provider failure, including eligibility, direct and transitive blocker IDs and stored certificate bytes. The two sparse shapes required 31 and 63 scheduler notifications. Dense graphs required 496 and 2,016, exactly the declared edge counts. A held SQLite reader forced publication to fail at commit. The original run remained usable and retrying the same run ID succeeded.
 
 The independent Python arithmetic oracle tests C and Rust 8-bit operations with constants 1, 3 and 7 over every representable input. It checks all encoded table values, the first violating input and the conclusion. On Linux ARM64 the producer returned 108 proofs, 108 counterexamples and 30 definedness gaps. The replay-only binary accepted all 216 decisive results and rejected every altered middle row. This covers the tested operations and operands, not all integer expressions.
 
-An abrupt writer exit after SQLite spilled dirty pages left a hot rollback journal. On macOS, read-only export refused to repair it. The next publication recovered the five original claims and reused the interrupted run ID. A separate unrelated database and its journal remained byte-identical. This tests process termination only. Large shared packages, peak resource use, power loss and indexed snapshot exchange still need separate qualification.
+A separate loop oracle executes bounded examples in Python for source fixtures in C, Python, Rust and TypeScript. It covers both directions, strict and inclusive guards, disequality, equality at entry and skipped loops. Linux ARM64 returned 64 proofs and 64 counterexamples with matching trip counts and return values. Eight disequality cases that move away from zero stayed open. The replay-only binary reproduced all 128 decisive answers and rejected their edited certificates. Each case fixes the starting value. These tests complement the full-range native induction checks.
+
+An abrupt writer exit after SQLite spilled dirty pages left a hot rollback journal. On macOS and Linux ARM64, read-only export refused to repair it. The next publication recovered the five original claims and reused the interrupted run ID. A separate unrelated database and its journal remained byte-identical. This tests process termination only. Larger packages, aggregate memory under concurrent load and power loss still need separate qualification.
+
+### Runtime sample
+
+Run `python3 -B scripts/measure-verification-runtime.py build/c/codebase-memory-mcp` with Python 3.11 or later on Linux or macOS. Each session starts with an empty private runtime and cache. The first interval includes process launch, initialization and the first result. Warm calls measure one request at a time through the same MCP connection. The script checks every proof and requires identical responses within each session. Timing is informational.
+
+On 2026-12-21 at 17:48 UTC, Linux ARM64 under Colima (kernel 6.8.0-117-generic, GCC 13.3.0, producer SHA-256 `c02a3895b88f35f306565854de6048b287e36b928a35082d48ad1a79b47ea510`) ran the fixed C minimum fixture during concurrent test and lint jobs. The binary was 324,942,088 bytes and the certificate 157 bytes.
+
+| Interval | Samples | p50 ms | p95 ms | p99 ms |
+|---|---:|---:|---:|---:|
+| Start through first result | 10 | 480.243 | 989.556 | 989.556 |
+| Subsequent results | 1,000 | 10.604 | 12.987 | 13.986 |
+
+The operating system reported 1,973 ms total child CPU and 17,170,432 bytes peak child RSS through `RUSAGE_CHILDREN`. This measures waited children only. Detached processes and the aggregate memory of concurrent workers require separate accounting. Both upper startup percentiles select the largest of ten observations. No performance threshold or comparison to earlier builds follows from this sample.
 
 ### Exchange evidence between builds
 
