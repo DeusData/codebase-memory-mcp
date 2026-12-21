@@ -826,11 +826,11 @@ static bool cross_repo_add_missed_shadow(const cross_repo_fixture_t *fixture, co
  * that never matched in the first place. */
 TEST(cross_repo_accepts_project_with_missed_shadow_row_issue1609) {
     cross_repo_fixture_t fixture;
-    bool setup = cross_repo_fixture_begin(&fixture) &&
-                 cross_repo_seed_http_pair(&fixture, "shadow-source", "shadow-target", "/orders",
-                                           "s") &&
-                 cross_repo_add_missed_shadow(&fixture, "shadow-source") &&
-                 cross_repo_add_missed_shadow(&fixture, "shadow-target");
+    bool setup =
+        cross_repo_fixture_begin(&fixture) &&
+        cross_repo_seed_http_pair(&fixture, "shadow-source", "shadow-target", "/orders", "s") &&
+        cross_repo_add_missed_shadow(&fixture, "shadow-source") &&
+        cross_repo_add_missed_shadow(&fixture, "shadow-target");
     if (!setup) {
         cross_repo_fixture_end(&fixture);
         FAIL("failed to seed shadow-row fixture");
@@ -1005,11 +1005,11 @@ static bool cross_repo_seed_client_call(const cross_repo_fixture_t *fixture,
              url_path);
     if (method) {
         snprintf(edge_props, sizeof(edge_props),
-                 "{\"callee\":\"%s\",\"url_path\":\"%s\",\"method\":\"%s\"}", callee_name,
-                 url_path, method);
+                 "{\"callee\":\"%s\",\"url_path\":\"%s\",\"method\":\"%s\"}", callee_name, url_path,
+                 method);
     } else {
-        snprintf(edge_props, sizeof(edge_props),
-                 "{\"callee\":\"%s\",\"url_path\":\"%s\"}", callee_name, url_path);
+        snprintf(edge_props, sizeof(edge_props), "{\"callee\":\"%s\",\"url_path\":\"%s\"}",
+                 callee_name, url_path);
     }
     cbm_node_t caller = {.project = source_project,
                          .label = "Function",
@@ -1076,25 +1076,25 @@ static int cross_repo_count_edges_like(const cross_repo_fixture_t *fixture, cons
  * route seeded first. getItems keeps its explicit "GET". */
 TEST(cross_repo_angular_http_client_exact_verb_matching_issue2768) {
     cross_repo_fixture_t fixture;
-    bool setup = cross_repo_fixture_begin(&fixture) &&
-                 /* Target server with overlapping endpoints */
-                 cross_repo_seed_server_route(&fixture, "api-2768", "GET", "/items/list",
-                                              "handle_list_items") &&
-                 cross_repo_seed_server_route(&fixture, "api-2768", "DELETE", "/items/{}",
-                                              "handle_delete_item") &&
-                 cross_repo_seed_server_route(&fixture, "api-2768", "GET", "/items/{}",
-                                              "handle_get_item") &&
-                 cross_repo_seed_server_route(&fixture, "api-2768", "POST", "/items/{}/{}",
-                                              "handle_post_nested_item") &&
-                 cross_repo_seed_server_route(&fixture, "api-2768", "GET", "/items/job/{}",
-                                              "handle_get_job") &&
-                 /* Angular client making GET requests */
-                 cross_repo_seed_client_call(&fixture, "angular-2768", "getItems",
-                                             "this.http.get", "/items/list", "GET") &&
-                 cross_repo_seed_client_call(&fixture, "angular-2768", "getItem",
-                                             "this.http.get", "/items/42", NULL) &&
-                 cross_repo_seed_client_call(&fixture, "angular-2768", "getJob",
-                                             "this.http.get", "/items/job/10", NULL);
+    bool setup =
+        cross_repo_fixture_begin(&fixture) &&
+        /* Target server with overlapping endpoints */
+        cross_repo_seed_server_route(&fixture, "api-2768", "GET", "/items/list",
+                                     "handle_list_items") &&
+        cross_repo_seed_server_route(&fixture, "api-2768", "DELETE", "/items/{}",
+                                     "handle_delete_item") &&
+        cross_repo_seed_server_route(&fixture, "api-2768", "GET", "/items/{}", "handle_get_item") &&
+        cross_repo_seed_server_route(&fixture, "api-2768", "POST", "/items/{}/{}",
+                                     "handle_post_nested_item") &&
+        cross_repo_seed_server_route(&fixture, "api-2768", "GET", "/items/job/{}",
+                                     "handle_get_job") &&
+        /* Angular client making GET requests */
+        cross_repo_seed_client_call(&fixture, "angular-2768", "getItems", "this.http.get",
+                                    "/items/list", "GET") &&
+        cross_repo_seed_client_call(&fixture, "angular-2768", "getItem", "this.http.get",
+                                    "/items/42", NULL) &&
+        cross_repo_seed_client_call(&fixture, "angular-2768", "getJob", "this.http.get",
+                                    "/items/job/10", NULL);
     if (!setup) {
         cross_repo_fixture_end(&fixture);
         FAIL("failed to seed issue 2768 fixture");
@@ -1134,7 +1134,455 @@ TEST(cross_repo_angular_http_client_exact_verb_matching_issue2768) {
     PASS();
 }
 
+/* ── #3266: CROSS_* edge properties must be valid JSON ─────────── */
+
+/* Seed a method-less HTTP_CALLS edge whose url_path is written through yyjson,
+ * so the seed holds correctly escaped JSON, plus a handled target Route.
+ * Caller and handler metadata are caller-chosen so tests can put JSON
+ * metacharacters into every value the cross-repo pass copies into its props. */
+static bool cross_repo_seed_escaped_http_pair(const cross_repo_fixture_t *fixture,
+                                              const char *source_project,
+                                              const char *target_project, const char *url_path,
+                                              const char *target_route_qn, const char *caller_name,
+                                              const char *handler_name, const char *handler_file) {
+    char source_path[512];
+    char target_path[512];
+    if (!cross_repo_project_path(fixture, source_project, source_path, sizeof(source_path)) ||
+        !cross_repo_project_path(fixture, target_project, target_path, sizeof(target_path))) {
+        return false;
+    }
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : NULL;
+    char *edge_props = NULL;
+    if (root) {
+        yyjson_mut_doc_set_root(doc, root);
+        yyjson_mut_obj_add_str(doc, root, "callee", "urllib.parse.quote_plus");
+        yyjson_mut_obj_add_str(doc, root, "url_path", url_path);
+        edge_props = yyjson_mut_write(doc, 0, NULL);
+    }
+    yyjson_mut_doc_free(doc);
+    cbm_store_t *source = cbm_store_open_path(source_path);
+    cbm_store_t *target = cbm_store_open_path(target_path);
+    bool ok = edge_props && source && target &&
+              cbm_store_upsert_project(source, source_project, fixture->cache) == CBM_STORE_OK &&
+              cbm_store_upsert_project(target, target_project, fixture->cache) == CBM_STORE_OK;
+
+    char caller_qn[256];
+    char local_route_qn[256];
+    char handler_qn[256];
+    snprintf(caller_qn, sizeof(caller_qn), "%s.caller", source_project);
+    snprintf(local_route_qn, sizeof(local_route_qn), "%s.local-route", source_project);
+    snprintf(handler_qn, sizeof(handler_qn), "%s.handler", target_project);
+
+    cbm_node_t caller = {.project = source_project,
+                         .label = "Function",
+                         .name = caller_name,
+                         .qualified_name = caller_qn,
+                         .file_path = "client.py"};
+    cbm_node_t local_route = {.project = source_project,
+                              .label = "Route",
+                              .name = "local route",
+                              .qualified_name = local_route_qn,
+                              .file_path = "client.py"};
+    int64_t caller_id = ok ? cbm_store_upsert_node(source, &caller) : 0;
+    int64_t local_route_id = ok ? cbm_store_upsert_node(source, &local_route) : 0;
+    cbm_edge_t http_call = {.project = source_project,
+                            .source_id = caller_id,
+                            .target_id = local_route_id,
+                            .type = "HTTP_CALLS",
+                            .properties_json = edge_props};
+    ok = ok && caller_id > 0 && local_route_id > 0 && cbm_store_insert_edge(source, &http_call) > 0;
+
+    cbm_node_t target_route = {.project = target_project,
+                               .label = "Route",
+                               .name = "target route",
+                               .qualified_name = target_route_qn,
+                               .file_path = handler_file};
+    cbm_node_t handler = {.project = target_project,
+                          .label = "Function",
+                          .name = handler_name,
+                          .qualified_name = handler_qn,
+                          .file_path = handler_file};
+    int64_t target_route_id = ok ? cbm_store_upsert_node(target, &target_route) : 0;
+    int64_t handler_id = ok ? cbm_store_upsert_node(target, &handler) : 0;
+    cbm_edge_t handles = {.project = target_project,
+                          .source_id = handler_id,
+                          .target_id = target_route_id,
+                          .type = "HANDLES"};
+    ok = ok && target_route_id > 0 && handler_id > 0 && cbm_store_insert_edge(target, &handles) > 0;
+
+    cbm_store_close(source);
+    cbm_store_close(target);
+    free(edge_props);
+    return ok;
+}
+
+/* Seed an emitter → Channel (EMITS) in the source and a listener → Channel
+ * (LISTENS_ON) with the same channel name in the target. */
+static bool cross_repo_seed_channel_pair(const cross_repo_fixture_t *fixture,
+                                         const char *source_project, const char *target_project,
+                                         const char *channel_name, const char *channel_props) {
+    char source_path[512];
+    char target_path[512];
+    if (!cross_repo_project_path(fixture, source_project, source_path, sizeof(source_path)) ||
+        !cross_repo_project_path(fixture, target_project, target_path, sizeof(target_path))) {
+        return false;
+    }
+    cbm_store_t *source = cbm_store_open_path(source_path);
+    cbm_store_t *target = cbm_store_open_path(target_path);
+    bool ok = source && target &&
+              cbm_store_upsert_project(source, source_project, fixture->cache) == CBM_STORE_OK &&
+              cbm_store_upsert_project(target, target_project, fixture->cache) == CBM_STORE_OK;
+
+    char emitter_qn[256];
+    char source_channel_qn[256];
+    char listener_qn[256];
+    char target_channel_qn[256];
+    snprintf(emitter_qn, sizeof(emitter_qn), "%s.emitter", source_project);
+    snprintf(source_channel_qn, sizeof(source_channel_qn), "%s.channel", source_project);
+    snprintf(listener_qn, sizeof(listener_qn), "%s.listener", target_project);
+    snprintf(target_channel_qn, sizeof(target_channel_qn), "%s.channel", target_project);
+
+    cbm_node_t emitter = {.project = source_project,
+                          .label = "Function",
+                          .name = "emit_event",
+                          .qualified_name = emitter_qn,
+                          .file_path = "emitter.py"};
+    cbm_node_t source_channel = {.project = source_project,
+                                 .label = "Channel",
+                                 .name = channel_name,
+                                 .qualified_name = source_channel_qn,
+                                 .file_path = "emitter.py",
+                                 .properties_json = channel_props};
+    int64_t emitter_id = ok ? cbm_store_upsert_node(source, &emitter) : 0;
+    int64_t source_channel_id = ok ? cbm_store_upsert_node(source, &source_channel) : 0;
+    cbm_edge_t emits = {.project = source_project,
+                        .source_id = emitter_id,
+                        .target_id = source_channel_id,
+                        .type = "EMITS"};
+    ok = ok && emitter_id > 0 && source_channel_id > 0 && cbm_store_insert_edge(source, &emits) > 0;
+
+    cbm_node_t listener = {.project = target_project,
+                           .label = "Function",
+                           .name = "on_event",
+                           .qualified_name = listener_qn,
+                           .file_path = "listener.py"};
+    cbm_node_t target_channel = {.project = target_project,
+                                 .label = "Channel",
+                                 .name = channel_name,
+                                 .qualified_name = target_channel_qn,
+                                 .file_path = "listener.py",
+                                 .properties_json = channel_props};
+    int64_t listener_id = ok ? cbm_store_upsert_node(target, &listener) : 0;
+    int64_t target_channel_id = ok ? cbm_store_upsert_node(target, &target_channel) : 0;
+    cbm_edge_t listens = {.project = target_project,
+                          .source_id = listener_id,
+                          .target_id = target_channel_id,
+                          .type = "LISTENS_ON"};
+    ok = ok && listener_id > 0 && target_channel_id > 0 &&
+         cbm_store_insert_edge(target, &listens) > 0;
+
+    cbm_store_close(source);
+    cbm_store_close(target);
+    return ok;
+}
+
+/* Count edges of edge_type in project whose properties are valid JSON and
+ * carry exactly `expected` at json_path. -1 on a query error. */
+static int cross_repo_count_props_equal(const cross_repo_fixture_t *fixture, const char *project,
+                                        const char *edge_type, const char *json_path,
+                                        const char *expected) {
+    char path[512];
+    if (!cross_repo_project_path(fixture, project, path, sizeof(path))) {
+        return -1;
+    }
+    cbm_store_t *store = cbm_store_open_path_query(path);
+    if (!store) {
+        return -1;
+    }
+    sqlite3_stmt *s = NULL;
+    int count = -1;
+    if (sqlite3_prepare_v2(cbm_store_get_db(store),
+                           "SELECT COUNT(*) FROM edges WHERE project = ?1 AND type = ?2 "
+                           "AND json_valid(properties) AND json_extract(properties, ?3) = ?4",
+                           -1, &s, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(s, 1, project, -1, SQLITE_STATIC);
+        sqlite3_bind_text(s, 2, edge_type, -1, SQLITE_STATIC);
+        sqlite3_bind_text(s, 3, json_path, -1, SQLITE_STATIC);
+        sqlite3_bind_text(s, 4, expected, -1, SQLITE_STATIC);
+        if (sqlite3_step(s) == SQLITE_ROW) {
+            count = sqlite3_column_int(s, 0);
+        }
+        sqlite3_finalize(s);
+    }
+    cbm_store_close(store);
+    return count;
+}
+
+/* Count CROSS_* edges in project whose properties are not valid JSON. */
+static int cross_repo_count_invalid_cross_props(const cross_repo_fixture_t *fixture,
+                                                const char *project) {
+    char path[512];
+    if (!cross_repo_project_path(fixture, project, path, sizeof(path))) {
+        return -1;
+    }
+    cbm_store_t *store = cbm_store_open_path_query(path);
+    if (!store) {
+        return -1;
+    }
+    sqlite3_stmt *s = NULL;
+    int count = -1;
+    if (sqlite3_prepare_v2(cbm_store_get_db(store),
+                           "SELECT COUNT(*) FROM edges WHERE project = ?1 "
+                           "AND type LIKE 'CROSS_%' AND NOT json_valid(properties)",
+                           -1, &s, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(s, 1, project, -1, SQLITE_STATIC);
+        if (sqlite3_step(s) == SQLITE_ROW) {
+            count = sqlite3_column_int(s, 0);
+        }
+        sqlite3_finalize(s);
+    }
+    cbm_store_close(store);
+    return count;
+}
+
+/* #3266: a url_path holding an escaped quote was cut at the quote by the
+ * props reader (leaving a trailing backslash) and pasted unescaped into the
+ * CROSS_* props, so the insert failed with "malformed JSON" and the whole run
+ * reported the projects as not indexed. The quoted URL resolves to "/" and
+ * matches the target's handled POST "/" (as zitadel's debug_events route
+ * does for synapse's test URL); both directions must store valid props that
+ * round-trip the original URL. */
+TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266) {
+    const char *url = "https://x?a\"b";
+    cross_repo_fixture_t fixture;
+    bool setup = cross_repo_fixture_begin(&fixture) &&
+                 cross_repo_seed_escaped_http_pair(&fixture, "quote-source", "quote-target", url,
+                                                   "__route__POST__/", "build_link", "create_thing",
+                                                   "svc.proto");
+    if (!setup) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to seed quoted url fixture");
+    }
+    const char *target = "quote-target";
+    cbm_cross_repo_result_t result = cbm_cross_repo_match("quote-source", &target, 1);
+    int fwd = cross_repo_count_props_equal(&fixture, "quote-source", "CROSS_HTTP_CALLS",
+                                           "$.url_path", url);
+    int rev = cross_repo_count_props_equal(&fixture, "quote-target", "CROSS_HTTP_CALLS",
+                                           "$.url_path", url);
+    int invalid_src = cross_repo_count_invalid_cross_props(&fixture, "quote-source");
+    int invalid_tgt = cross_repo_count_invalid_cross_props(&fixture, "quote-target");
+    cross_repo_fixture_end(&fixture);
+    cbm_cross_repo_result_free(&result);
+
+    ASSERT_FALSE(result.failed);
+    ASSERT_EQ(result.http_edges, 1);
+    ASSERT_EQ(fwd, 1);
+    ASSERT_EQ(rev, 1);
+    ASSERT_EQ(invalid_src, 0);
+    ASSERT_EQ(invalid_tgt, 0);
+    PASS();
+}
+
+/* #3266: handler and caller names and files are copied from node rows into
+ * the CROSS_* props; quotes and backslashes in them must be escaped too. */
+TEST(cross_repo_escapes_handler_and_caller_names_issue3266) {
+    const char *caller_name = "call\"er";
+    const char *handler_name = "handle\"it\\";
+    const char *handler_file = "srv\\a\"b.py";
+    cross_repo_fixture_t fixture;
+    bool setup = cross_repo_fixture_begin(&fixture) &&
+                 cross_repo_seed_escaped_http_pair(&fixture, "names-source", "names-target",
+                                                   "/escape", "__route__GET__/escape", caller_name,
+                                                   handler_name, handler_file);
+    if (!setup) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to seed escaped names fixture");
+    }
+    const char *target = "names-target";
+    cbm_cross_repo_result_t result = cbm_cross_repo_match("names-source", &target, 1);
+    int fwd_function = cross_repo_count_props_equal(&fixture, "names-source", "CROSS_HTTP_CALLS",
+                                                    "$.target_function", handler_name);
+    int fwd_file = cross_repo_count_props_equal(&fixture, "names-source", "CROSS_HTTP_CALLS",
+                                                "$.target_file", handler_file);
+    int rev_function = cross_repo_count_props_equal(&fixture, "names-target", "CROSS_HTTP_CALLS",
+                                                    "$.target_function", caller_name);
+    cross_repo_fixture_end(&fixture);
+    cbm_cross_repo_result_free(&result);
+
+    ASSERT_FALSE(result.failed);
+    ASSERT_EQ(result.http_edges, 1);
+    ASSERT_EQ(fwd_function, 1);
+    ASSERT_EQ(fwd_file, 1);
+    ASSERT_EQ(rev_function, 1);
+    PASS();
+}
+
+/* #3266: channel names are not length-bounded. With the fixed props buffer, a
+ * long channel name pushed the append offset past the buffer, so the next
+ * append (the transport) computed a wrapped-around remaining size and wrote
+ * beyond the stack buffer, and the truncated props then failed the insert. */
+TEST(cross_repo_long_channel_name_props_issue3266) {
+    enum { LONG_CHANNEL_LEN = 3000 };
+    char *channel_name = malloc(LONG_CHANNEL_LEN + 1);
+    if (!channel_name) {
+        FAIL("failed to allocate channel name");
+    }
+    memset(channel_name, 'c', LONG_CHANNEL_LEN);
+    channel_name[LONG_CHANNEL_LEN] = '\0';
+    cross_repo_fixture_t fixture;
+    bool setup = cross_repo_fixture_begin(&fixture) &&
+                 cross_repo_seed_channel_pair(&fixture, "channel-source", "channel-target",
+                                              channel_name, "{\"transport\":\"redis\"}");
+    if (!setup) {
+        cross_repo_fixture_end(&fixture);
+        free(channel_name);
+        FAIL("failed to seed long channel fixture");
+    }
+    const char *target = "channel-target";
+    cbm_cross_repo_result_t result = cbm_cross_repo_match("channel-source", &target, 1);
+    int fwd = cross_repo_count_props_equal(&fixture, "channel-source", "CROSS_CHANNEL",
+                                           "$.channel_name", channel_name);
+    int rev = cross_repo_count_props_equal(&fixture, "channel-target", "CROSS_CHANNEL",
+                                           "$.channel_name", channel_name);
+    int fwd_transport = cross_repo_count_props_equal(&fixture, "channel-source", "CROSS_CHANNEL",
+                                                     "$.transport", "redis");
+    cross_repo_fixture_end(&fixture);
+    cbm_cross_repo_result_free(&result);
+    free(channel_name);
+
+    ASSERT_FALSE(result.failed);
+    ASSERT_EQ(result.channel_edges, 1);
+    ASSERT_EQ(fwd, 1);
+    ASSERT_EQ(rev, 1);
+    ASSERT_EQ(fwd_transport, 1);
+    PASS();
+}
+
+/* #1611: vanilla JS `fetch(url, { method: 'POST' })` and `axios({ url, method })`
+ * must extract the literal HTTP verb so cross-repo matching links to the exact
+ * Express handler (`app.post('/api/orders', createOrder)`) and never falls onto
+ * a competing decoy verb (`app.get('/api/orders', listOrders)`) or links a GET
+ * call to a POST-only route. */
+TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611) {
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+
+    char client_dir[256];
+    char server_dir[256];
+    snprintf(client_dir, sizeof(client_dir), "/tmp/cbm_cr1611_cli_XXXXXX");
+    snprintf(server_dir, sizeof(server_dir), "/tmp/cbm_cr1611_srv_XXXXXX");
+    if (!cbm_mkdtemp(client_dir)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("client tmpdir");
+    }
+    if (!cbm_mkdtemp(server_dir)) {
+        th_rmtree(client_dir);
+        cross_repo_fixture_end(&fixture);
+        FAIL("server tmpdir");
+    }
+
+    bool wrote =
+        th_write_file(TH_PATH(server_dir, "src/server.js"),
+                      "const express = require('express');\n"
+                      "const app = express();\n"
+                      "function listOrders(req, res) { return res.json([]); }\n"
+                      "function createOrder(req, res) { return res.json({ ok: true }); }\n"
+                      "function deleteOrder(req, res) { return res.json({ deleted: true }); }\n"
+                      "function updateOrder(req, res) { return res.json({ updated: true }); }\n"
+                      "function onlyPost(req, res) { return res.json({ posted: true }); }\n"
+                      "app.get('/api/orders', listOrders);\n"
+                      "app.post('/api/orders', createOrder);\n"
+                      "app.delete('/api/orders/:id', deleteOrder);\n"
+                      "app.put('/api/orders/:id', updateOrder);\n"
+                      "app.post('/api/only-post', onlyPost);\n") == 0 &&
+        th_write_file(TH_PATH(client_dir, "src/client.js"),
+                      "import axios from 'axios';\n"
+                      "export function submitOrder() {\n"
+                      "  return fetch('http://svc/api/orders', { method: 'POST' });\n"
+                      "}\n"
+                      "export function editOrder() {\n"
+                      "  return axios({ url: 'http://svc/api/orders/42', method: 'PUT' });\n"
+                      "}\n"
+                      "export function wrongVerbRead() {\n"
+                      "  return fetch('http://svc/api/only-post', { method: 'GET' });\n"
+                      "}\n") == 0;
+
+    cbm_pipeline_t *srv_p = wrote ? cbm_pipeline_new(server_dir, NULL, CBM_MODE_FULL) : NULL;
+    cbm_pipeline_t *cli_p = srv_p ? cbm_pipeline_new(client_dir, NULL, CBM_MODE_FULL) : NULL;
+    int srv_rc = srv_p ? cbm_pipeline_run(srv_p) : -1;
+    int cli_rc = cli_p ? cbm_pipeline_run(cli_p) : -1;
+
+    char srv_project[256] = {0};
+    char cli_project[256] = {0};
+    if (srv_rc == 0 && cli_rc == 0) {
+        snprintf(srv_project, sizeof(srv_project), "%s", cbm_pipeline_project_name(srv_p));
+        snprintf(cli_project, sizeof(cli_project), "%s", cbm_pipeline_project_name(cli_p));
+    }
+    cbm_pipeline_free(cli_p);
+    cbm_pipeline_free(srv_p);
+
+    if (!wrote || srv_rc != 0 || cli_rc != 0) {
+        th_rmtree(client_dir);
+        th_rmtree(server_dir);
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to index cross-repo #1611 fixtures");
+    }
+
+    const char *target = srv_project;
+    cbm_cross_repo_result_t result = cbm_cross_repo_match(cli_project, &target, 1);
+
+    int to_create = cross_repo_count_props_equal(&fixture, cli_project, "CROSS_HTTP_CALLS",
+                                                 "$.target_function", "createOrder");
+    int to_list = cross_repo_count_props_equal(&fixture, cli_project, "CROSS_HTTP_CALLS",
+                                               "$.target_function", "listOrders");
+    int to_update = cross_repo_count_props_equal(&fixture, cli_project, "CROSS_HTTP_CALLS",
+                                                 "$.target_function", "updateOrder");
+    int to_delete = cross_repo_count_props_equal(&fixture, cli_project, "CROSS_HTTP_CALLS",
+                                                 "$.target_function", "deleteOrder");
+    int to_only_post = cross_repo_count_props_equal(&fixture, cli_project, "CROSS_HTTP_CALLS",
+                                                    "$.target_function", "onlyPost");
+    int post_edges =
+        cross_repo_count_props_equal(&fixture, cli_project, "HTTP_CALLS", "$.method", "POST");
+    int put_edges =
+        cross_repo_count_props_equal(&fixture, cli_project, "HTTP_CALLS", "$.method", "PUT");
+    int get_edges =
+        cross_repo_count_props_equal(&fixture, cli_project, "HTTP_CALLS", "$.method", "GET");
+    int rev_submit = cross_repo_count_props_equal(&fixture, srv_project, "CROSS_HTTP_CALLS",
+                                                  "$.target_function", "submitOrder");
+    int rev_wrong = cross_repo_count_props_equal(&fixture, srv_project, "CROSS_HTTP_CALLS",
+                                                 "$.target_function", "wrongVerbRead");
+
+    th_rmtree(client_dir);
+    th_rmtree(server_dir);
+    cross_repo_fixture_end(&fixture);
+    bool failed = result.failed;
+    int http_edges = result.http_edges;
+    cbm_cross_repo_result_free(&result);
+
+    ASSERT_FALSE(failed);
+    ASSERT_EQ(http_edges, 2);
+    ASSERT_EQ(to_create, 1);
+    ASSERT_EQ(to_list, 0);
+    ASSERT_EQ(to_update, 1);
+    ASSERT_EQ(to_delete, 0);
+    ASSERT_EQ(to_only_post, 0);
+    ASSERT_EQ(post_edges, 1);
+    ASSERT_EQ(put_edges, 1);
+    ASSERT_EQ(get_edges, 1);
+    ASSERT_EQ(rev_submit, 1);
+    ASSERT_EQ(rev_wrong, 0);
+    PASS();
+}
+
 SUITE(cross_repo) {
+    RUN_TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611);
+    RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);
+    RUN_TEST(cross_repo_escapes_handler_and_caller_names_issue3266);
+    RUN_TEST(cross_repo_long_channel_name_props_issue3266);
     RUN_TEST(cross_repo_caller_local_handler_blocks_cross_http_issue1459);
     RUN_TEST(cross_repo_methodless_call_to_local_get_route_blocks_cross_http_issue1459);
     RUN_TEST(cross_repo_caller_without_local_handler_keeps_cross_http_issue1459);

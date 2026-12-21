@@ -53,6 +53,20 @@ uint64_t cbm_daemon_runtime_peer_image_hashes_for_testing(void) {
 static void runtime_note_peer_image_hash(void) {
     (void)atomic_fetch_add(&runtime_peer_image_hash_count_seam, 1);
 }
+/* The in-process harness peer is this very process, so its post-hash identity
+ * re-check always holds. While armed, every fingerprinting image acquisition
+ * fails that re-check after its digest was computed. */
+static atomic_bool runtime_fail_image_recheck_after_hash_seam;
+void cbm_daemon_runtime_fail_image_recheck_after_hash_for_testing(bool fail) {
+    atomic_store(&runtime_fail_image_recheck_after_hash_seam, fail);
+}
+static atomic_int runtime_unproven_peer_image_seam;
+/* Four times the hook's 250 ms connect budget. */
+enum { RUNTIME_UNPROVEN_SEAM_SLOW_US = 1000 * 1000 };
+void cbm_daemon_runtime_force_unproven_peer_image_for_testing(
+    cbm_daemon_runtime_unproven_seam_t mode) {
+    atomic_store(&runtime_unproven_peer_image_seam, (int)mode);
+}
 /* The abandoned-request containment path ends in process termination, which an
  * in-process harness cannot observe. The timeout override makes the ceiling
  * reachable in test time; the hook replaces termination with a recordable
@@ -75,6 +89,11 @@ void cbm_daemon_runtime_set_containment_hook_for_testing(
 static _Atomic uint32_t runtime_ephemeral_linger_timeout_seam = UINT32_MAX;
 void cbm_daemon_runtime_service_set_ephemeral_linger_timeout_for_testing(uint32_t timeout_ms) {
     atomic_store(&runtime_ephemeral_linger_timeout_seam, timeout_ms);
+}
+
+static atomic_bool runtime_skip_worker_drain_seam;
+void cbm_daemon_runtime_skip_worker_drain_for_testing(bool skip) {
+    atomic_store(&runtime_skip_worker_drain_seam, skip);
 }
 
 /* Connection-cap seams (flaky-ledger item 12): see runtime.h. */
@@ -212,7 +231,8 @@ _Static_assert(CBM_DAEMON_RENDEZVOUS_MESSAGE_CAP == CBM_DAEMON_CONFLICT_MESSAGE_
                "service message capacity requires a new rendezvous strategy");
 _Static_assert(CBM_DAEMON_RUNTIME_CONNECT_ERROR == 0 && CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED == 1 &&
                    CBM_DAEMON_RUNTIME_CONNECT_CONFLICT == 2 &&
-                   CBM_DAEMON_RUNTIME_CONNECT_REJECTED == 3,
+                   CBM_DAEMON_RUNTIME_CONNECT_REJECTED == 3 &&
+                   CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED == 4,
                "rendezvous connect status values changed");
 _Static_assert(CBM_DAEMON_HELLO_INVALID == 0 && CBM_DAEMON_HELLO_COMPATIBLE == 1 &&
                    CBM_DAEMON_HELLO_VERSION_CONFLICT == 2 && CBM_DAEMON_HELLO_BUILD_CONFLICT == 3 &&
@@ -253,9 +273,19 @@ struct cbm_daemon_runtime_service {
     cbm_daemon_ipc_listener_t *listener;
     cbm_daemon_coordinator_t *coordinator;
     cbm_daemon_runtime_worker_t *workers;
+    size_t client_capacity;
     size_t worker_capacity;
     size_t worker_mutexes_initialized;
     size_t active_connections;
+    bool control_slot_in_use;
+    cbm_daemon_runtime_worker_t *eviction_victim;
+    /* Orders frame activity across workers under the service mutex. */
+    uint64_t frame_sequence;
+#ifdef _WIN32
+    /* Only transport handles remain after the session and worker are freed. */
+    cbm_daemon_ipc_connection_t *evicted_pipes[RUNTIME_MAX_CLIENTS_HARD];
+    size_t evicted_pipe_count;
+#endif
     size_t committed_clients;
     /* Monotonic count of every admission since service start. The host's
      * nobody-ever-connected window latches on this instead of sampling the
@@ -266,6 +296,7 @@ struct cbm_daemon_runtime_service {
     /* Born via `daemon start`: last-client-disconnect does not begin stopping.
      * The stop/drain ops and process kill remain the only exits. */
     bool permanent;
+    bool evict_idle_on_capacity;
 
     cbm_thread_t accept_thread;
     bool accept_thread_started;
@@ -310,6 +341,10 @@ struct cbm_daemon_runtime_worker {
     bool thread_started;
     bool in_use;
     bool joining;
+    bool control_only;
+    /* Shared with the overflow worker under service->mutex. */
+    bool waiting_for_request;
+    uint64_t last_frame_sequence;
     atomic_bool done;
     cbm_daemon_ipc_connection_t *connection;
     cbm_daemon_client_id_t client_id;
@@ -325,6 +360,7 @@ struct cbm_daemon_runtime_worker {
 
     cbm_thread_t application_thread;
     bool application_thread_started;
+    atomic_bool application_response_inflight;
     atomic_bool application_thread_done;
     cbm_daemon_runtime_application_token_t application_request_token;
     cbm_daemon_runtime_application_token_t last_application_request_token;
@@ -798,13 +834,317 @@ static bool runtime_posix_stat_same_image(const struct stat *first, const struct
 
 #endif
 
+/* ── Executable-image fingerprint cache ──────────────────────────────────────
+ * The build-identity fingerprint is a SHA-256 over the entire executable
+ * (cbm_daemon_build_fingerprint_native_file), a full read of a ~300 MB image.
+ * A daemon process otherwise pays it twice for its own image at start (the
+ * supervisor's startup capture, then the runtime service's active-image check),
+ * so the digest of this process's OWN image is cached, keyed by the file
+ * identity the acquire path verifies as stable across the hash: device, inode,
+ * size, mtime and change time (on Windows FILE_BASIC_INFO.ChangeTime). A peer's
+ * image is never cached: it is hashed on every fingerprinting acquire
+ * (re-hashing of a verified peer copy is avoided separately, #1955).
+ *
+ * Limiting the cache to the own image is what makes that key sufficient. On
+ * POSIX the change time moves on every write and cannot be set back. A Windows
+ * change time can be set through SetFileInformationByHandle, but Windows keeps
+ * a running image locked against modification for as long as the process, and
+ * so this cache, exists. A rebuilt or replaced binary rolls the key and misses,
+ * so the cache never returns a stale digest and build-cohort admission keeps
+ * its exact meaning. One entry suffices: a process has one own image.
+ *
+ * The cache is process-local: a fresh process (a hook, a CLI call) still hashes
+ * its own image once. A hit does not weaken the identity proof: the acquire
+ * chain still brackets the held image with its before/after stat and
+ * process-maps checks, so the returned digest is bound to that same verified
+ * image; only the re-read of bytes whose identity is unchanged is skipped. A
+ * freshly hashed digest is committed only after that post-hash check has
+ * passed, under the identity observed after the hash, so an image that changed
+ * under the hash is never cached. */
+#if defined(_WIN32) || defined(__APPLE__) || defined(__linux__) || defined(__FreeBSD__) || \
+    defined(__NetBSD__)
+
+/* POSIX carries timespec fields; Windows stores FILETIME ticks in the seconds
+ * fields and leaves the nanoseconds fields zero. */
+typedef struct {
+    bool valid;
+    uint64_t device;
+    uint64_t inode;
+    uint64_t size;
+    int64_t mtime_seconds;
+    int64_t mtime_nanoseconds;
+    int64_t ctime_seconds;
+    int64_t ctime_nanoseconds;
+} runtime_fingerprint_key_t;
+
+/* The single entry: this process's own image. */
+static atomic_flag runtime_fingerprint_cache_lock = ATOMIC_FLAG_INIT;
+static runtime_fingerprint_key_t runtime_fingerprint_cache_key;
+static char runtime_fingerprint_cache_digest[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+static atomic_int runtime_fingerprint_hash_call_count;
+static atomic_bool runtime_fingerprint_hash_stub_active;
+static char runtime_fingerprint_hash_stub_digest[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
+#endif
+
+static bool runtime_fingerprint_key_equal(const runtime_fingerprint_key_t *a,
+                                          const runtime_fingerprint_key_t *b) {
+    return a->valid && b->valid && a->device == b->device && a->inode == b->inode &&
+           a->size == b->size && a->mtime_seconds == b->mtime_seconds &&
+           a->mtime_nanoseconds == b->mtime_nanoseconds && a->ctime_seconds == b->ctime_seconds &&
+           a->ctime_nanoseconds == b->ctime_nanoseconds;
+}
+
+static void runtime_fingerprint_cache_enter(void) {
+    while (
+        atomic_flag_test_and_set_explicit(&runtime_fingerprint_cache_lock, memory_order_acquire)) {}
+}
+
+static void runtime_fingerprint_cache_leave(void) {
+    atomic_flag_clear_explicit(&runtime_fingerprint_cache_lock, memory_order_release);
+}
+
+static bool runtime_fingerprint_cache_lookup(const runtime_fingerprint_key_t *key,
+                                             char out[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
+    if (!key->valid) {
+        return false;
+    }
+    runtime_fingerprint_cache_enter();
+    bool hit = runtime_fingerprint_key_equal(&runtime_fingerprint_cache_key, key);
+    if (hit) {
+        memcpy(out, runtime_fingerprint_cache_digest, CBM_DAEMON_BUILD_FINGERPRINT_SIZE);
+    }
+    runtime_fingerprint_cache_leave();
+    return hit;
+}
+
+static void runtime_fingerprint_cache_store(
+    const runtime_fingerprint_key_t *key,
+    const char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
+    if (!key->valid || fingerprint[0] == '\0') {
+        return;
+    }
+    runtime_fingerprint_cache_enter();
+    runtime_fingerprint_cache_key = *key;
+    memcpy(runtime_fingerprint_cache_digest, fingerprint, CBM_DAEMON_BUILD_FINGERPRINT_SIZE);
+    runtime_fingerprint_cache_leave();
+}
+
+/* The single point where the expensive image hash is paid; a test seam counts
+ * calls and can substitute a stub digest so the cache's hit/miss behaviour is
+ * observable without a real full-image read. */
+static bool runtime_fingerprint_hash_native_file(uintptr_t native_file,
+                                                 char out[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    atomic_fetch_add_explicit(&runtime_fingerprint_hash_call_count, 1, memory_order_relaxed);
+    if (atomic_load_explicit(&runtime_fingerprint_hash_stub_active, memory_order_acquire)) {
+        memcpy(out, runtime_fingerprint_hash_stub_digest, CBM_DAEMON_BUILD_FINGERPRINT_SIZE);
+        return true;
+    }
+#endif
+    return cbm_daemon_build_fingerprint_native_file(native_file, out);
+}
+
+/* Resolve the digest for the image identity `key` of process `process_id`:
+ * from the cache when that process is this one and the cache already holds
+ * that identity, otherwise by hashing the held native image. `cached` reports
+ * which. Every acquire site resolves through here, so this is where the cache
+ * is limited to the own image: a peer's key is marked invalid, which is never
+ * looked up and never committed. A freshly hashed digest is deliberately not
+ * stored here: the acquire site commits it (runtime_fingerprint_cache_commit)
+ * only once its post-hash identity check has proven the hashed bytes belong to
+ * the identity they were keyed on. */
+static bool runtime_build_fingerprint_resolve(uintptr_t native_file, uint64_t process_id,
+                                              runtime_fingerprint_key_t *key,
+                                              char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE],
+                                              bool *cached) {
+    if (process_id != runtime_current_process_id()) {
+        key->valid = false;
+    }
+    *cached = runtime_fingerprint_cache_lookup(key, fingerprint);
+    return *cached || runtime_fingerprint_hash_native_file(native_file, fingerprint);
+}
+
+/* Commit a freshly hashed digest after the acquire chain has passed. The
+ * identity observed after the hash must equal the one the digest was resolved
+ * under; otherwise the bytes read belong to no single identity and are not
+ * cached. A cache hit has nothing to commit, and neither has a peer, whose
+ * resolved key is invalid. */
+static void runtime_fingerprint_cache_commit(
+    const runtime_fingerprint_key_t *before, const runtime_fingerprint_key_t *after, bool cached,
+    const char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
+    if (!cached && runtime_fingerprint_key_equal(before, after)) {
+        runtime_fingerprint_cache_store(after, fingerprint);
+    }
+}
+
+#ifdef _WIN32
+static int64_t runtime_fingerprint_filetime(FILETIME value) {
+    return (int64_t)(((uint64_t)value.dwHighDateTime << 32) | value.dwLowDateTime);
+}
+
+/* Key the held image by the snapshot identity the acquire path compares plus
+ * the kernel-maintained change time. An unreadable change time yields an
+ * invalid key, which never hits and is never stored: the image is simply
+ * hashed. */
+static void runtime_fingerprint_key_windows(HANDLE file,
+                                            const BY_HANDLE_FILE_INFORMATION *information,
+                                            const LARGE_INTEGER *size,
+                                            runtime_fingerprint_key_t *key) {
+    memset(key, 0, sizeof(*key));
+    FILE_BASIC_INFO basic;
+    memset(&basic, 0, sizeof(basic));
+    key->valid = information != NULL && size != NULL && size->QuadPart >= 0 &&
+                 file != INVALID_HANDLE_VALUE &&
+                 GetFileInformationByHandleEx(file, FileBasicInfo, &basic, sizeof(basic)) != 0;
+    if (key->valid) {
+        key->device = information->dwVolumeSerialNumber;
+        key->inode = ((uint64_t)information->nFileIndexHigh << 32) | information->nFileIndexLow;
+        key->size = (uint64_t)size->QuadPart;
+        key->mtime_seconds = runtime_fingerprint_filetime(information->ftLastWriteTime);
+        key->ctime_seconds = basic.ChangeTime.QuadPart;
+    }
+}
+
+static bool runtime_build_fingerprint_resolve_windows(
+    HANDLE file, uint64_t process_id, const BY_HANDLE_FILE_INFORMATION *information,
+    const LARGE_INTEGER *size, char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE],
+    runtime_fingerprint_key_t *key, bool *cached) {
+    runtime_fingerprint_key_windows(file, information, size, key);
+    return runtime_build_fingerprint_resolve((uintptr_t)file, process_id, key, fingerprint, cached);
+}
+
+static void runtime_fingerprint_cache_commit_windows(
+    HANDLE file, const BY_HANDLE_FILE_INFORMATION *information, const LARGE_INTEGER *size,
+    const runtime_fingerprint_key_t *key, bool cached,
+    const char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
+    runtime_fingerprint_key_t key_after;
+    runtime_fingerprint_key_windows(file, information, size, &key_after);
+    runtime_fingerprint_cache_commit(key, &key_after, cached, fingerprint);
+}
+#else
+static void runtime_fingerprint_key_posix(const struct stat *status,
+                                          runtime_fingerprint_key_t *key) {
+    memset(key, 0, sizeof(*key));
+    key->valid = status != NULL && S_ISREG(status->st_mode);
+    if (key->valid) {
+        key->device = (uint64_t)status->st_dev;
+        key->inode = (uint64_t)status->st_ino;
+        key->size = (uint64_t)status->st_size;
+#ifdef __APPLE__
+        key->mtime_seconds = status->st_mtimespec.tv_sec;
+        key->mtime_nanoseconds = status->st_mtimespec.tv_nsec;
+        key->ctime_seconds = status->st_ctimespec.tv_sec;
+        key->ctime_nanoseconds = status->st_ctimespec.tv_nsec;
+#else
+        key->mtime_seconds = status->st_mtim.tv_sec;
+        key->mtime_nanoseconds = status->st_mtim.tv_nsec;
+        key->ctime_seconds = status->st_ctim.tv_sec;
+        key->ctime_nanoseconds = status->st_ctim.tv_nsec;
+#endif
+    }
+}
+
+static bool runtime_build_fingerprint_resolve_posix(
+    uintptr_t native_file, uint64_t process_id, const struct stat *status,
+    char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE], runtime_fingerprint_key_t *key,
+    bool *cached) {
+    runtime_fingerprint_key_posix(status, key);
+    return runtime_build_fingerprint_resolve(native_file, process_id, key, fingerprint, cached);
+}
+
+static void runtime_fingerprint_cache_commit_posix(
+    const struct stat *status, const runtime_fingerprint_key_t *key, bool cached,
+    const char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
+    runtime_fingerprint_key_t key_after;
+    runtime_fingerprint_key_posix(status, &key_after);
+    runtime_fingerprint_cache_commit(key, &key_after, cached, fingerprint);
+}
+#endif
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+void cbm_daemon_runtime_fingerprint_cache_reset_for_testing(void) {
+    runtime_fingerprint_cache_enter();
+    memset(&runtime_fingerprint_cache_key, 0, sizeof(runtime_fingerprint_cache_key));
+    memset(runtime_fingerprint_cache_digest, 0, sizeof(runtime_fingerprint_cache_digest));
+    runtime_fingerprint_cache_leave();
+    atomic_store_explicit(&runtime_fingerprint_hash_call_count, 0, memory_order_relaxed);
+    atomic_store_explicit(&runtime_fingerprint_hash_stub_active, false, memory_order_release);
+    memset(runtime_fingerprint_hash_stub_digest, 0, sizeof(runtime_fingerprint_hash_stub_digest));
+}
+
+void cbm_daemon_runtime_fingerprint_cache_set_hash_stub_for_testing(const char *digest) {
+    if (!digest) {
+        atomic_store_explicit(&runtime_fingerprint_hash_stub_active, false, memory_order_release);
+        return;
+    }
+    memset(runtime_fingerprint_hash_stub_digest, 0, sizeof(runtime_fingerprint_hash_stub_digest));
+    size_t length = strlen(digest);
+    if (length >= CBM_DAEMON_BUILD_FINGERPRINT_SIZE) {
+        length = CBM_DAEMON_BUILD_FINGERPRINT_SIZE - 1;
+    }
+    memcpy(runtime_fingerprint_hash_stub_digest, digest, length);
+    atomic_store_explicit(&runtime_fingerprint_hash_stub_active, true, memory_order_release);
+}
+
+int cbm_daemon_runtime_fingerprint_hash_call_count_for_testing(void) {
+    return atomic_load_explicit(&runtime_fingerprint_hash_call_count, memory_order_relaxed);
+}
+
+static runtime_fingerprint_key_t runtime_fingerprint_key_for_testing(
+    const cbm_daemon_runtime_fingerprint_identity_for_testing_t *identity) {
+    runtime_fingerprint_key_t key = {.valid = true,
+                                     .device = identity->device,
+                                     .inode = identity->inode,
+                                     .size = identity->size,
+                                     .mtime_seconds = identity->mtime_seconds,
+                                     .mtime_nanoseconds = identity->mtime_nanoseconds,
+                                     .ctime_seconds = identity->ctime_seconds,
+                                     .ctime_nanoseconds = identity->ctime_nanoseconds};
+    return key;
+}
+
+bool cbm_daemon_runtime_fingerprint_cache_resolve_for_testing(
+    const cbm_daemon_runtime_fingerprint_identity_for_testing_t *before,
+    const cbm_daemon_runtime_fingerprint_identity_for_testing_t *after,
+    char out[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
+    /* There is no native image behind a synthetic identity: only the stubbed
+     * hash may ever be reached from here. The identity stands for this
+     * process's own image, the only one the cache serves. */
+    if (!before || !after || !out ||
+        !atomic_load_explicit(&runtime_fingerprint_hash_stub_active, memory_order_acquire)) {
+        return false;
+    }
+    runtime_fingerprint_key_t key_before = runtime_fingerprint_key_for_testing(before);
+    runtime_fingerprint_key_t key_after = runtime_fingerprint_key_for_testing(after);
+    bool cached = false;
+    if (!runtime_build_fingerprint_resolve((uintptr_t)0, runtime_current_process_id(), &key_before,
+                                           out, &cached)) {
+        return false;
+    }
+    runtime_fingerprint_cache_commit(&key_before, &key_after, cached, out);
+    return true;
+}
+#endif
+
+#endif /* supported platform: executable-image fingerprint cache */
+
 /* Acquire one process instance's mapped image as a native object. Supplying a
  * fingerprint hashes that same held object; NULL performs metadata-only
  * acquisition for the HELLO fast path. Every platform brackets the process
- * identity/image lookup before returning the retained reference. */
-static bool runtime_process_image_reference_acquire(
+ * identity/image lookup before returning the retained reference.
+ * `fingerprint` keeps the digest only when the whole bracket held. `observed`,
+ * when supplied, receives the digest that was computed even if the post-hash
+ * re-check then failed ("" when none was computed), so a caller can tell an
+ * image that was read and differed from one that could not be read. */
+static bool runtime_process_image_reference_acquire_observed(
     uint64_t process_id, runtime_process_image_reference_t *reference,
-    char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
+    char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE],
+    char observed[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
+    if (observed) {
+        observed[0] = '\0';
+    }
     if (!reference || process_id == 0) {
         return false;
     }
@@ -826,6 +1166,8 @@ static bool runtime_process_image_reference_acquire(
     BY_HANDLE_FILE_INFORMATION file_after;
     LARGE_INTEGER size_before;
     LARGE_INTEGER size_after;
+    runtime_fingerprint_key_t fingerprint_key = {0};
+    bool fingerprint_cached = false;
     bool ok = runtime_windows_process_image_snapshot(process, &process_before);
     /* QueryFullProcessImageNameW returns a stable identity spelling for the
      * before/after comparison, but its Win32/DOS form may exceed MAX_PATH.
@@ -839,7 +1181,9 @@ static bool runtime_process_image_reference_acquire(
                       : INVALID_HANDLE_VALUE;
     free(open_path);
     ok = ok && runtime_windows_file_snapshot(file, &file_before, &size_before) &&
-         (!fingerprint || cbm_daemon_build_fingerprint_native_file((uintptr_t)file, fingerprint)) &&
+         (!fingerprint || runtime_build_fingerprint_resolve_windows(
+                              file, process_id, &file_before, &size_before, fingerprint,
+                              &fingerprint_key, &fingerprint_cached)) &&
          runtime_windows_file_snapshot(file, &file_after, &size_after) &&
          runtime_windows_file_snapshot_same(&file_before, &size_before, &file_after, &size_after) &&
          runtime_windows_process_image_snapshot(process, &process_after) &&
@@ -848,6 +1192,10 @@ static bool runtime_process_image_reference_acquire(
         ok = false;
     }
     if (ok) {
+        if (fingerprint) {
+            runtime_fingerprint_cache_commit_windows(
+                file, &file_after, &size_after, &fingerprint_key, fingerprint_cached, fingerprint);
+        }
         reference->held = true;
         reference->file = file;
         reference->information = file_after;
@@ -873,14 +1221,22 @@ static bool runtime_process_image_reference_acquire(
     int fd = ok ? open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
     struct stat file_before;
     struct stat file_after;
+    runtime_fingerprint_key_t fingerprint_key = {0};
+    bool fingerprint_cached = false;
     ok = ok && fd >= 0 && fstat(fd, &file_before) == 0 && S_ISREG(file_before.st_mode) &&
          runtime_mac_process_maps_file_executable(pid, &file_before) &&
-         (!fingerprint || cbm_daemon_build_fingerprint_native_file((uintptr_t)fd, fingerprint)) &&
+         (!fingerprint || runtime_build_fingerprint_resolve_posix(
+                              (uintptr_t)fd, process_id, &file_before, fingerprint,
+                              &fingerprint_key, &fingerprint_cached)) &&
          fstat(fd, &file_after) == 0 && runtime_mac_stat_same(&file_before, &file_after) &&
          runtime_mac_process_maps_file_executable(pid, &file_after) &&
          runtime_mac_process_instance(pid, &process_after) &&
          runtime_mac_process_instance_same(&process_before, &process_after);
     if (ok) {
+        if (fingerprint) {
+            runtime_fingerprint_cache_commit_posix(&file_after, &fingerprint_key,
+                                                   fingerprint_cached, fingerprint);
+        }
         reference->held = true;
         reference->fd = fd;
         reference->status = file_after;
@@ -898,10 +1254,13 @@ static bool runtime_process_image_reference_acquire(
     int image_fd = process_fd >= 0 ? openat(process_fd, "exe", O_RDONLY | O_CLOEXEC) : -1;
     struct stat image_before;
     struct stat image_after;
+    runtime_fingerprint_key_t fingerprint_key = {0};
+    bool fingerprint_cached = false;
     bool ok = image_fd >= 0 && fstat(image_fd, &image_before) == 0 &&
               S_ISREG(image_before.st_mode) &&
-              (!fingerprint ||
-               cbm_daemon_build_fingerprint_native_file((uintptr_t)image_fd, fingerprint)) &&
+              (!fingerprint || runtime_build_fingerprint_resolve_posix(
+                                   (uintptr_t)image_fd, process_id, &image_before, fingerprint,
+                                   &fingerprint_key, &fingerprint_cached)) &&
               fstat(image_fd, &image_after) == 0 &&
               runtime_posix_stat_same_image(&image_before, &image_after);
     int verify_fd = ok ? openat(process_fd, "exe", O_RDONLY | O_CLOEXEC) : -1;
@@ -915,6 +1274,10 @@ static bool runtime_process_image_reference_acquire(
         ok = false;
     }
     if (ok) {
+        if (fingerprint) {
+            runtime_fingerprint_cache_commit_posix(&image_after, &fingerprint_key,
+                                                   fingerprint_cached, fingerprint);
+        }
         reference->held = true;
         reference->fd = image_fd;
         reference->status = image_after;
@@ -940,12 +1303,19 @@ static bool runtime_process_image_reference_acquire(
     int image_fd = ok ? open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK) : -1;
     struct stat image_before;
     struct stat image_after;
+    runtime_fingerprint_key_t fingerprint_key = {0};
+    bool fingerprint_cached = false;
     ok = image_fd >= 0 && fstat(image_fd, &image_before) == 0 && S_ISREG(image_before.st_mode) &&
-         (!fingerprint ||
-          cbm_daemon_build_fingerprint_native_file((uintptr_t)image_fd, fingerprint)) &&
+         (!fingerprint || runtime_build_fingerprint_resolve_posix(
+                              (uintptr_t)image_fd, process_id, &image_before, fingerprint,
+                              &fingerprint_key, &fingerprint_cached)) &&
          fstat(image_fd, &image_after) == 0 &&
          runtime_posix_stat_same_image(&image_before, &image_after);
     if (ok) {
+        if (fingerprint) {
+            runtime_fingerprint_cache_commit_posix(&image_after, &fingerprint_key,
+                                                   fingerprint_cached, fingerprint);
+        }
         reference->held = true;
         reference->fd = image_fd;
         reference->status = image_after;
@@ -956,10 +1326,26 @@ static bool runtime_process_image_reference_acquire(
     (void)process_id;
     bool ok = false;
 #endif
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (ok && fingerprint && atomic_load(&runtime_fail_image_recheck_after_hash_seam)) {
+        (void)runtime_process_image_reference_release(reference);
+        ok = false;
+    }
+#endif
+    if (observed && fingerprint) {
+        (void)snprintf(observed, CBM_DAEMON_BUILD_FINGERPRINT_SIZE, "%s", fingerprint);
+    }
     if (!ok && fingerprint) {
         fingerprint[0] = '\0';
     }
     return ok;
+}
+
+static bool runtime_process_image_reference_acquire(
+    uint64_t process_id, runtime_process_image_reference_t *reference,
+    char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE]) {
+    return runtime_process_image_reference_acquire_observed(process_id, reference, fingerprint,
+                                                            NULL);
 }
 
 /* True when a retained reference is still the unchanged image it captured AND
@@ -1075,10 +1461,12 @@ static runtime_peer_image_verdict_t runtime_peer_image_verify(cbm_daemon_runtime
     }
 
     char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
+    char observed[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
     runtime_process_image_reference_t hashed;
     runtime_process_image_reference_init(&hashed);
     runtime_note_peer_image_hash();
-    bool fingerprinted = runtime_process_image_reference_acquire(process_id, &hashed, fingerprint);
+    bool fingerprinted = runtime_process_image_reference_acquire_observed(process_id, &hashed,
+                                                                          fingerprint, observed);
     bool verified = fingerprinted && strcmp(fingerprint, requested_build) == 0 &&
                     strcmp(fingerprint, service->identity.build_fingerprint) == 0;
     if (verified) {
@@ -1094,7 +1482,15 @@ static runtime_peer_image_verdict_t runtime_peer_image_verify(cbm_daemon_runtime
     if (verified) {
         return RUNTIME_PEER_IMAGE_VERIFIED;
     }
-    return fingerprinted ? RUNTIME_PEER_IMAGE_MISMATCH : RUNTIME_PEER_IMAGE_UNVERIFIABLE;
+    /* A digest that was computed and differs from this build is a mismatch
+     * whatever the post-hash re-check concluded. Only an image that could not
+     * be hashed at all, or whose digest matched before its re-check failed,
+     * stays unverifiable. */
+    bool observed_differs = strcmp(observed, requested_build) != 0 ||
+                            strcmp(observed, service->identity.build_fingerprint) != 0;
+    bool observed_mismatch = observed[0] != '\0' && observed_differs;
+    return fingerprinted || observed_mismatch ? RUNTIME_PEER_IMAGE_MISMATCH
+                                              : RUNTIME_PEER_IMAGE_UNVERIFIABLE;
 }
 
 static void runtime_verified_peer_images_release(cbm_daemon_runtime_service_t *service) {
@@ -1184,7 +1580,8 @@ static bool runtime_hello_response_decode(
                cbm_daemon_conflict_format(&result->conflict, expected, sizeof(expected)) &&
                strcmp(result->message, expected) == 0;
     }
-    return result->status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED &&
+    return (result->status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED ||
+            result->status == CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED) &&
            result->hello_status == CBM_DAEMON_HELLO_INVALID &&
            result->conflict.status == CBM_DAEMON_HELLO_INVALID &&
            result->client_id == CBM_DAEMON_CLIENT_ID_INVALID &&
@@ -1556,6 +1953,7 @@ static void *runtime_application_worker(void *opaque) {
     if (!sent && !atomic_load_explicit(&worker->disconnecting, memory_order_acquire)) {
         cbm_daemon_ipc_connection_interrupt(worker->connection);
     }
+    atomic_store_explicit(&worker->application_response_inflight, false, memory_order_release);
     return NULL;
 }
 
@@ -1669,8 +2067,10 @@ static bool runtime_worker_handle_application(cbm_daemon_runtime_worker_t *worke
     worker->application_request = request_copy;
     worker->application_request_length = request_length;
     atomic_store_explicit(&worker->application_thread_done, false, memory_order_release);
+    atomic_store_explicit(&worker->application_response_inflight, true, memory_order_release);
     if (cbm_thread_create(&worker->application_thread, RUNTIME_WORKER_STACK_SIZE,
                           runtime_application_worker, worker) != 0) {
+        atomic_store_explicit(&worker->application_response_inflight, false, memory_order_release);
         free(worker->application_request);
         worker->application_request = NULL;
         worker->application_request_length = 0;
@@ -1747,12 +2147,24 @@ static void runtime_worker_finish(cbm_daemon_runtime_worker_t *worker) {
         /* Off the service mutex: a peer that just received its final response
          * (hello rejection, disconnect acknowledgement) must be able to read
          * it before the handle closes; see cbm_daemon_ipc_connection_drain. */
-        cbm_daemon_ipc_connection_drain(worker->connection, RUNTIME_WORKER_DRAIN_TIMEOUT_MS);
+        uint32_t drain_timeout_ms = RUNTIME_WORKER_DRAIN_TIMEOUT_MS;
+#ifdef CBM_ENABLE_TEST_SEAMS
+        if (atomic_load(&runtime_skip_worker_drain_seam)) {
+            drain_timeout_ms = 0;
+        }
+#endif
+        cbm_daemon_ipc_connection_drain(worker->connection, drain_timeout_ms);
     }
     cbm_mutex_lock(&service->mutex);
     if (worker->connection) {
         cbm_daemon_ipc_connection_close(worker->connection);
         worker->connection = NULL;
+    }
+    if (service->eviction_victim == worker) {
+        service->eviction_victim = NULL;
+    }
+    if (worker->control_only) {
+        service->control_slot_in_use = false;
     }
     if (service->active_connections > 0) {
         service->active_connections--;
@@ -2030,6 +2442,71 @@ static uint32_t runtime_reject_drain_timeout_ms(void) {
     return RUNTIME_REJECT_DRAIN_TIMEOUT_MS;
 }
 
+static const char runtime_connection_capacity_message[] = "CBM daemon connection capacity reached";
+
+/* The control worker is already included in active_connections. It may take
+ * a client slot as soon as all connections fit in the ordinary pool. */
+static bool runtime_worker_claim_client_slot_locked(cbm_daemon_runtime_worker_t *worker) {
+    cbm_daemon_runtime_service_t *service = worker->service;
+    if (service->state != CBM_DAEMON_RUNTIME_SERVICE_RUNNING ||
+        service->active_connections > service->client_capacity) {
+        return false;
+    }
+    worker->control_only = false;
+    service->control_slot_in_use = false;
+    return true;
+}
+
+static bool runtime_worker_make_room(cbm_daemon_runtime_worker_t *worker) {
+    cbm_daemon_runtime_service_t *service = worker->service;
+    if (!service->evict_idle_on_capacity) {
+        return false;
+    }
+    cbm_mutex_lock(&service->mutex);
+    bool has_room = runtime_worker_claim_client_slot_locked(worker);
+    bool can_evict = !has_room && service->state == CBM_DAEMON_RUNTIME_SERVICE_RUNNING &&
+                     !service->eviction_victim;
+#ifdef _WIN32
+    can_evict = can_evict && service->evicted_pipe_count < service->client_capacity;
+#endif
+    cbm_daemon_runtime_worker_t *victim = NULL;
+    if (can_evict) {
+        for (size_t i = 0; i < service->worker_capacity; i++) {
+            cbm_daemon_runtime_worker_t *candidate = &service->workers[i];
+            if (candidate->admission_committed && candidate->waiting_for_request &&
+                !atomic_load_explicit(&candidate->application_response_inflight,
+                                      memory_order_acquire) &&
+                (!victim || candidate->last_frame_sequence < victim->last_frame_sequence)) {
+                victim = candidate;
+            }
+        }
+        service->eviction_victim = victim;
+    }
+    cbm_mutex_unlock(&service->mutex);
+
+    if (!victim) {
+        return has_room;
+    }
+    RUNTIME_HELLO_POINT(DAEMON_EVICTING);
+    uint64_t deadline = runtime_deadline_after(service->request_timeout_ms);
+    do {
+        cbm_mutex_lock(&service->mutex);
+        has_room = runtime_worker_claim_client_slot_locked(worker);
+        bool running = service->state == CBM_DAEMON_RUNTIME_SERVICE_RUNNING;
+        /* Keep waking the reader until it observes eviction. On Windows the
+         * first wake can precede submission of the overlapped read. */
+        if (running && service->eviction_victim == victim && victim->waiting_for_request) {
+            cbm_daemon_ipc_connection_interrupt_read(victim->connection);
+        }
+        cbm_mutex_unlock(&service->mutex);
+        if (has_room || !running) {
+            return has_room && running;
+        }
+        runtime_wait_tick(deadline);
+    } while (cbm_now_ms() < deadline);
+    return false;
+}
+
 static void *runtime_connection_worker(void *opaque) {
     cbm_daemon_runtime_worker_t *worker = opaque;
     cbm_daemon_runtime_service_t *service = worker->service;
@@ -2046,6 +2523,9 @@ static void *runtime_connection_worker(void *opaque) {
         runtime_worker_finish(worker);
         return NULL;
     }
+    cbm_mutex_lock(&service->mutex);
+    worker->last_frame_sequence = ++service->frame_sequence;
+    cbm_mutex_unlock(&service->mutex);
     if (frame.flags == CBM_DAEMON_RUNTIME_OP_ACTIVATION_SHUTDOWN) {
         runtime_worker_handle_activation_shutdown(worker, payload, frame.length);
         free(payload);
@@ -2061,7 +2541,10 @@ static void *runtime_connection_worker(void *opaque) {
         free(payload);
         return NULL;
     }
-    if (frame.flags != CBM_DAEMON_RUNTIME_OP_HELLO ||
+    /* #2683: an unproven claim was adopted from the cohort, not hashed by the
+     * client; admission then rests on this daemon proving the peer image. */
+    bool claim_unproven = frame.flags == CBM_DAEMON_RUNTIME_OP_HELLO_UNPROVEN;
+    if ((frame.flags != CBM_DAEMON_RUNTIME_OP_HELLO && !claim_unproven) ||
         frame.length != CBM_DAEMON_RENDEZVOUS_REQUEST_SIZE ||
         !runtime_rendezvous_request_decode(payload, requested_version, requested_build)) {
         free(payload);
@@ -2073,6 +2556,12 @@ static void *runtime_connection_worker(void *opaque) {
 
     cbm_daemon_runtime_connect_result_t hello_result;
     memset(&hello_result, 0, sizeof(hello_result));
+    if (worker->control_only && !service->evict_idle_on_capacity) {
+        runtime_result_rejected(&hello_result, runtime_connection_capacity_message);
+        (void)runtime_send_hello_response(worker->connection, &hello_result);
+        runtime_worker_finish(worker);
+        return NULL;
+    }
     cbm_daemon_hello_status_t hello_status = runtime_rendezvous_compare(
         service->identity.semantic_version, service->identity.build_fingerprint, requested_version,
         requested_build, &hello_result.conflict);
@@ -2110,13 +2599,25 @@ static void *runtime_connection_worker(void *opaque) {
         peer_image_verified = false;
         peer_image_fingerprinted = true;
     }
+    int unproven_seam = claim_unproven ? atomic_load(&runtime_unproven_peer_image_seam)
+                                       : CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_OFF;
+    if (unproven_seam == CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_UNVERIFIABLE) {
+        peer_image_verified = false;
+        peer_image_fingerprinted = false;
+    } else if (unproven_seam == CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_MISMATCH) {
+        peer_image_verified = false;
+        peer_image_fingerprinted = true;
+    } else if (unproven_seam == CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_SLOW) {
+        cbm_usleep(RUNTIME_UNPROVEN_SEAM_SLOW_US);
+    }
 #endif
     /* Two different failures wear the same "unverified" flag, and treating them
      * alike broke every ephemeral-path client (#1539/#1383):
      *
      *   fingerprint_mismatch — the peer's image WAS read and hashes differently
      *     than the running daemon. That is the tamper/skew case the gate exists
-     *     for. Still rejected, hard.
+     *     for. Still rejected, hard, whatever the post-hash re-check concluded
+     *     (the digest was read).
      *   image_unverifiable — the peer's image could not be examined at all
      *     (ephemeral npx cache paths, ptrace_scope restrictions, sandboxed
      *     hosts). Nothing was contradicted; we simply could not look. The peer
@@ -2125,6 +2626,16 @@ static void *runtime_connection_worker(void *opaque) {
      *     top of that traded a real compatibility proof for an unavailable one,
      *     and made `npx codebase-memory-mcp` unusable with the daemon. Admit,
      *     and say so out loud so the weaker check is never invisible. */
+    if (!peer_image_verified && !peer_image_fingerprinted && claim_unproven) {
+        /* Nothing but the image can back an adopted claim: ask the client to
+         * prove its build itself rather than admitting it unexamined. */
+        cbm_log_warn("daemon.client_image_proof_required", "reason", "image_unverifiable");
+        runtime_result_rejected(&hello_result, "CBM daemon could not examine this client's image");
+        hello_result.status = CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED;
+        (void)runtime_send_hello_response(worker->connection, &hello_result);
+        runtime_worker_finish(worker);
+        return NULL;
+    }
     if (!peer_image_verified && !peer_image_fingerprinted) {
         cbm_log_warn("daemon.client_image_unverifiable_admitted", "reason", "image_unverifiable",
                      "basis", "rendezvous_hello_verified");
@@ -2143,6 +2654,12 @@ static void *runtime_connection_worker(void *opaque) {
                        "CBM daemon rejected this client: fingerprint_mismatch. The client binary "
                        "must match the running daemon's build; close CBM sessions (or run "
                        "'daemon stop') and retry with one consistent install.");
+        (void)runtime_send_hello_response(worker->connection, &hello_result);
+        runtime_worker_finish(worker);
+        return NULL;
+    }
+    if (worker->control_only && !runtime_worker_make_room(worker)) {
+        runtime_result_rejected(&hello_result, runtime_connection_capacity_message);
         (void)runtime_send_hello_response(worker->connection, &hello_result);
         runtime_worker_finish(worker);
         return NULL;
@@ -2204,8 +2721,36 @@ static void *runtime_connection_worker(void *opaque) {
     while (keep_running && runtime_worker_service_running(worker)) {
         memset(&frame, 0, sizeof(frame));
         payload = NULL;
+        cbm_mutex_lock(&service->mutex);
+        worker->waiting_for_request = true;
+        cbm_mutex_unlock(&service->mutex);
         received = cbm_daemon_ipc_receive_frame(worker->connection, CBM_DAEMON_IPC_WAIT_FOREVER,
                                                 &frame, &payload);
+        cbm_mutex_lock(&service->mutex);
+        worker->waiting_for_request = false;
+        bool evicted = service->eviction_victim == worker;
+        if (received == 1) {
+            worker->last_frame_sequence = ++service->frame_sequence;
+        }
+        cbm_mutex_unlock(&service->mutex);
+        if (evicted) {
+            bool sent = cbm_daemon_ipc_send_terminal_response(worker->connection,
+                                                              CBM_DAEMON_RUNTIME_OP_EVICTED);
+#ifdef _WIN32
+            if (sent) {
+                /* Closing the server pipe can discard the notice before the
+                 * idle client reads it. Transfer ownership without keeping a
+                 * client slot or session open. */
+                cbm_mutex_lock(&service->mutex);
+                service->evicted_pipes[service->evicted_pipe_count++] = worker->connection;
+                worker->connection = NULL;
+                cbm_mutex_unlock(&service->mutex);
+            }
+#else
+            (void)sent;
+#endif
+            break;
+        }
         if (received != 1 || frame.type != CBM_DAEMON_FRAME_REQUEST) {
             /* An admitted frontend disconnecting decides the daemon's fate
              * (last committed client ends the generation), so the transport
@@ -2262,6 +2807,8 @@ static void runtime_worker_reset_after_join(cbm_daemon_runtime_worker_t *worker)
     worker->thread_started = false;
     worker->in_use = false;
     worker->joining = false;
+    worker->waiting_for_request = false;
+    worker->last_frame_sequence = 0;
     worker->connection = NULL;
     worker->client_id = CBM_DAEMON_CLIENT_ID_INVALID;
     worker->peer_process_id = 0;
@@ -2315,6 +2862,23 @@ static cbm_daemon_runtime_worker_t *runtime_find_free_worker_locked(
     return NULL;
 }
 
+#ifdef _WIN32
+static void runtime_reap_evicted_pipes(cbm_daemon_runtime_service_t *service) {
+    cbm_mutex_lock(&service->mutex);
+    size_t i = 0;
+    while (i < service->evicted_pipe_count) {
+        cbm_daemon_ipc_connection_t *connection = service->evicted_pipes[i];
+        if (cbm_daemon_ipc_connection_drain_evicted(connection)) {
+            cbm_daemon_ipc_connection_close(connection);
+            service->evicted_pipes[i] = service->evicted_pipes[--service->evicted_pipe_count];
+        } else {
+            i++;
+        }
+    }
+    cbm_mutex_unlock(&service->mutex);
+}
+#endif
+
 /* Answers WITHOUT reading the peer's HELLO, so on POSIX (where the drain is a
  * no-op) the close can land before the peer has even sent it; the client reads
  * this answer after its failed send (cbm_daemon_runtime_client_connect). */
@@ -2340,10 +2904,13 @@ static void runtime_accept_connection(cbm_daemon_runtime_service_t *service,
 
     cbm_mutex_lock(&service->mutex);
     bool running = service->state == CBM_DAEMON_RUNTIME_SERVICE_RUNNING;
-    bool capacity = service->active_connections >= service->worker_capacity;
+    bool control_only = service->active_connections >= service->client_capacity;
+    bool capacity = service->active_connections >= service->worker_capacity ||
+                    (control_only && service->control_slot_in_use);
     cbm_daemon_runtime_worker_t *worker =
         running && !capacity ? runtime_find_free_worker_locked(service) : NULL;
     if (worker) {
+        worker->control_only = control_only;
         worker->connection = connection;
         worker->peer_process_id = peer_pid;
         worker->client_id = CBM_DAEMON_CLIENT_ID_INVALID;
@@ -2367,6 +2934,9 @@ static void runtime_accept_connection(cbm_daemon_runtime_service_t *service,
                                         runtime_connection_worker, worker);
         if (created == 0) {
             worker->thread_started = true;
+            if (control_only) {
+                service->control_slot_in_use = true;
+            }
             cbm_mutex_unlock(&service->mutex);
             return;
         }
@@ -2378,7 +2948,7 @@ static void runtime_accept_connection(cbm_daemon_runtime_service_t *service,
     if (!running) {
         runtime_reject_inline(connection, "CBM daemon is stopping");
     } else {
-        runtime_reject_inline(connection, "CBM daemon connection capacity reached");
+        runtime_reject_inline(connection, runtime_connection_capacity_message);
     }
 }
 
@@ -2410,7 +2980,6 @@ static bool runtime_service_can_exit(cbm_daemon_runtime_service_t *service, uint
 static void *runtime_accept_loop(void *opaque) {
     cbm_daemon_runtime_service_t *service = opaque;
     for (;;) {
-        runtime_reap_completed_workers(service);
         cbm_mutex_lock(&service->mutex);
         cbm_daemon_runtime_service_state_t state = service->state;
         cbm_mutex_unlock(&service->mutex);
@@ -2418,6 +2987,7 @@ static void *runtime_accept_loop(void *opaque) {
             break;
         }
         if (state == CBM_DAEMON_RUNTIME_SERVICE_STOPPING) {
+            runtime_reap_completed_workers(service);
             runtime_service_interrupt_connections(service);
             if (runtime_service_can_exit(service, cbm_now_ms())) {
                 break;
@@ -2435,6 +3005,12 @@ static void *runtime_accept_loop(void *opaque) {
         cbm_daemon_ipc_connection_t *connection = NULL;
         int accepted =
             cbm_daemon_ipc_accept(service->listener, RUNTIME_ACCEPT_POLL_MS, &connection);
+        /* A worker may finish while accept waits. Reap it before assigning
+         * the incoming connection so a completed control request frees its slot. */
+        runtime_reap_completed_workers(service);
+#ifdef _WIN32
+        runtime_reap_evicted_pipes(service);
+#endif
         if (accepted == 1 && connection) {
             runtime_accept_connection(service, connection);
         } else if (accepted < 0) {
@@ -2543,6 +3119,7 @@ cbm_daemon_runtime_service_t *cbm_daemon_runtime_service_start_reserved(
     if (!reservation_io || !*reservation_io || !config || !config->endpoint ||
         !config->conflict_log_path || config->conflict_log_cap_bytes == 0 ||
         config->max_clients == 0 || config->max_clients > RUNTIME_MAX_CLIENTS_HARD ||
+        (config->evict_idle_on_capacity && !config->reserve_control_connection) ||
         config->lease_timeout_ms == 0 || config->request_timeout_ms == 0 ||
         config->request_timeout_ms == CBM_DAEMON_IPC_WAIT_FOREVER ||
         config->shutdown_timeout_ms == 0 ||
@@ -2574,7 +3151,9 @@ cbm_daemon_runtime_service_t *cbm_daemon_runtime_service_start_reserved(
     runtime_process_image_reference_init(&active_image);
     cbm_mutex_init(&service->mutex);
     atomic_init(&service->accept_thread_done, false);
-    service->worker_capacity = config->max_clients;
+    service->client_capacity = config->max_clients;
+    service->worker_capacity = config->max_clients + (size_t)config->reserve_control_connection;
+    service->evict_idle_on_capacity = config->evict_idle_on_capacity;
     service->workers = calloc(service->worker_capacity, sizeof(*service->workers));
     service->coordinator = cbm_daemon_coordinator_new(config->lease_timeout_ms);
     if (service->coordinator && config->permanent) {
@@ -2619,6 +3198,7 @@ cbm_daemon_runtime_service_t *cbm_daemon_runtime_service_start_reserved(
         atomic_init(&service->workers[i].done, false);
         atomic_init(&service->workers[i].disconnecting, false);
         atomic_init(&service->workers[i].application_thread_done, false);
+        atomic_init(&service->workers[i].application_response_inflight, false);
     }
     service->listener = cbm_daemon_ipc_listen_reserved(config->endpoint, reservation_io);
     if (!service->listener) {
@@ -2869,6 +3449,11 @@ bool cbm_daemon_runtime_service_free(cbm_daemon_runtime_service_t *service) {
             runtime_worker_reset_after_join(worker);
         }
     }
+#ifdef _WIN32
+    while (service->evicted_pipe_count > 0) {
+        cbm_daemon_ipc_connection_close(service->evicted_pipes[--service->evicted_pipe_count]);
+    }
+#endif
     cbm_daemon_ipc_listener_close(service->listener);
     service->listener = NULL;
     if (!runtime_participant_guard_release_complete(&service->owned_participant_guard,
@@ -3103,9 +3688,10 @@ bool cbm_daemon_runtime_request_stop(const cbm_daemon_ipc_endpoint_t *endpoint,
     return true;
 }
 
-cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect(
+static cbm_daemon_runtime_client_t *runtime_client_connect_op(
     const cbm_daemon_ipc_endpoint_t *endpoint, const cbm_daemon_build_identity_t *identity,
-    uint32_t timeout_ms, cbm_daemon_runtime_connect_result_t *result_out) {
+    uint32_t timeout_ms, cbm_daemon_runtime_operation_t hello_op,
+    cbm_daemon_runtime_connect_result_t *result_out) {
     if (result_out) {
         memset(result_out, 0, sizeof(*result_out));
     }
@@ -3120,8 +3706,8 @@ cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect(
     }
     RUNTIME_HELLO_POINT(CLIENT_CONNECTED);
     bool hello_sent =
-        cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_REQUEST, CBM_DAEMON_RUNTIME_OP_HELLO,
-                                  request, (uint32_t)sizeof(request));
+        cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_REQUEST, (uint16_t)hello_op, request,
+                                  (uint32_t)sizeof(request));
     RUNTIME_HELLO_POINT(CLIENT_SENT);
     cbm_daemon_frame_t frame = {0};
     uint8_t *payload = NULL;
@@ -3176,12 +3762,43 @@ cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect(
     return client;
 }
 
+cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect(
+    const cbm_daemon_ipc_endpoint_t *endpoint, const cbm_daemon_build_identity_t *identity,
+    uint32_t timeout_ms, cbm_daemon_runtime_connect_result_t *result_out) {
+    return runtime_client_connect_op(endpoint, identity, timeout_ms, CBM_DAEMON_RUNTIME_OP_HELLO,
+                                     result_out);
+}
+
+cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect_unproven(
+    const cbm_daemon_ipc_endpoint_t *endpoint, const cbm_daemon_build_identity_t *identity,
+    uint32_t timeout_ms, cbm_daemon_runtime_connect_result_t *result_out) {
+    return runtime_client_connect_op(endpoint, identity, timeout_ms,
+                                     CBM_DAEMON_RUNTIME_OP_HELLO_UNPROVEN, result_out);
+}
+
 cbm_daemon_client_id_t cbm_daemon_runtime_client_id(const cbm_daemon_runtime_client_t *client) {
     return client ? client->client_id : CBM_DAEMON_CLIENT_ID_INVALID;
 }
 
 uint64_t cbm_daemon_runtime_client_process_id(const cbm_daemon_runtime_client_t *client) {
     return client ? client->authenticated_process_id : 0;
+}
+
+bool cbm_daemon_runtime_client_poll_evicted(cbm_daemon_runtime_client_t *client) {
+    if (!client) {
+        return false;
+    }
+    cbm_mutex_lock(&client->exchange_mutex);
+    cbm_mutex_lock(&client->state_mutex);
+    bool evicted = client->usable && !client->closing &&
+                   cbm_daemon_ipc_connection_peek_empty_response(client->connection,
+                                                                 CBM_DAEMON_RUNTIME_OP_EVICTED);
+    if (evicted) {
+        client->usable = false;
+    }
+    cbm_mutex_unlock(&client->state_mutex);
+    cbm_mutex_unlock(&client->exchange_mutex);
+    return evicted;
 }
 
 static bool runtime_client_exchange(cbm_daemon_runtime_client_t *client,
@@ -3391,12 +4008,15 @@ cbm_daemon_runtime_cancel_result_t cbm_daemon_runtime_client_application_cancel(
 cbm_daemon_runtime_application_status_t cbm_daemon_runtime_client_application_request_tagged(
     cbm_daemon_runtime_client_t *client, cbm_daemon_runtime_application_token_t request_token,
     const void *request, uint32_t request_length, uint8_t **response_out,
-    uint32_t *response_length_out, uint32_t timeout_ms) {
+    uint32_t *response_length_out, bool *request_sent_out, uint32_t timeout_ms) {
     if (response_out) {
         *response_out = NULL;
     }
     if (response_length_out) {
         *response_length_out = 0;
+    }
+    if (request_sent_out) {
+        *request_sent_out = false;
     }
     if (!client || !response_out || !response_length_out ||
         request_token == CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID ||
@@ -3453,6 +4073,9 @@ cbm_daemon_runtime_application_status_t cbm_daemon_runtime_client_application_re
         request_can_send && cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_REQUEST,
                                                       CBM_DAEMON_RUNTIME_OP_APPLICATION_REQUEST,
                                                       wire, (uint32_t)wire_length);
+    if (request_sent_out) {
+        *request_sent_out = sent;
+    }
     bool send_cancel = false;
     cbm_mutex_lock(&client->state_mutex);
     client->application_request_sent = sent;
@@ -3478,6 +4101,14 @@ cbm_daemon_runtime_application_status_t cbm_daemon_runtime_client_application_re
     uint8_t *payload = NULL;
     int received =
         sent ? cbm_daemon_ipc_receive_frame(connection, timeout_ms, &frame, &payload) : -1;
+    if (!sent && request_can_send) {
+        /* A failed request or cancellation send can race an eviction notice already
+         * queued for the request. A bare transport failure remains ambiguous. */
+        received = cbm_daemon_ipc_receive_frame_after_failed_send(
+            connection, RUNTIME_REJECT_DRAIN_TIMEOUT_MS, 0, &frame, &payload);
+    }
+    bool evicted = received == 1 && frame.type == CBM_DAEMON_FRAME_RESPONSE &&
+                   frame.flags == CBM_DAEMON_RUNTIME_OP_EVICTED && frame.length == 0;
     bool protocol_valid = sent && received == 1 && frame.type == CBM_DAEMON_FRAME_RESPONSE &&
                           frame.flags == CBM_DAEMON_RUNTIME_OP_APPLICATION_REQUEST &&
                           frame.length >= APPLICATION_RESPONSE_PREFIX_SIZE && payload;
@@ -3524,7 +4155,8 @@ cbm_daemon_runtime_application_status_t cbm_daemon_runtime_client_application_re
 
     if (!protocol_valid || !copied) {
         free(response_copy);
-        return CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR;
+        return evicted ? CBM_DAEMON_RUNTIME_APPLICATION_EVICTED
+                       : CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR;
     }
     *response_out = response_copy;
     *response_length_out = response_length;
@@ -3551,9 +4183,9 @@ cbm_daemon_runtime_application_status_t cbm_daemon_runtime_client_application_re
     if (!cbm_daemon_runtime_client_application_token_reserve(client, &request_token)) {
         return CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR;
     }
-    return cbm_daemon_runtime_client_application_request_tagged(client, request_token, request,
-                                                                request_length, response_out,
-                                                                response_length_out, timeout_ms);
+    return cbm_daemon_runtime_client_application_request_tagged(
+        client, request_token, request, request_length, response_out, response_length_out, NULL,
+        timeout_ms);
 }
 
 bool cbm_daemon_runtime_client_close_begin(cbm_daemon_runtime_client_t *client) {

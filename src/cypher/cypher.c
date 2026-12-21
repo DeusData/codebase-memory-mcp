@@ -14,6 +14,7 @@
 #include "foundation/log.h"
 #include "foundation/hash_table.h"
 #include "foundation/mem_core.h"
+#include "foundation/str_util.h"
 
 enum {
     CYP_BUF_16 = 16,
@@ -452,6 +453,7 @@ typedef struct {
     int pos;
     int depth; /* current recursive-descent depth; see CYPHER_MAX_PARSE_DEPTH */
     char error[CBM_SZ_512];
+    const cbm_query_t *scope;
 } parser_t;
 
 /* Enter one level of recursive descent. Returns false when the cap is hit, in
@@ -885,6 +887,10 @@ static cbm_expr_t *parse_or_expr(parser_t *p);
 /* Multi-arg scalar function support, shared with the RETURN-item parser (#874) */
 static bool is_multiarg_func_call(parser_t *p);
 static int parse_multiarg_func_item(parser_t *p, cbm_return_item_t *item);
+static bool is_named_func_call(parser_t *p);
+static int parse_named_func_item(parser_t *p, cbm_return_item_t *item);
+static bool is_string_func_tok(cbm_token_type_t t);
+static int parse_string_func_item(parser_t *p, cbm_return_item_t *item);
 
 /* Free a multi-arg function argument array. */
 static void func_args_free(cbm_func_arg_t *args, int count) {
@@ -1045,42 +1051,115 @@ static void free_one_rel_pattern(cbm_rel_pattern_t *r) {
     memset(r, 0, sizeof(*r));
 }
 
+bool cbm_with_binds_name(const cbm_return_clause_t *wc, const char *name, bool node_only) {
+    for (int i = 0; i < wc->count; i++) {
+        const cbm_return_item_t *item = &wc->items[i];
+        bool carried = item->variable && !item->func && !item->property && !item->kase;
+        const char *named = item->alias ? item->alias : carried ? item->variable : NULL;
+        if ((carried || !node_only) && named && strcmp(named, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cbm_query_binds_name(const cbm_query_t *q, const char *name, bool node_only) {
+    if (!q || !name) {
+        return true;
+    }
+    if (q->with_clause) {
+        return cbm_with_binds_name(q->with_clause, name, node_only);
+    }
+    for (int i = 0; i < q->pattern_count; i++) {
+        for (int j = 0; j < q->patterns[i].node_count; j++) {
+            const char *var = q->patterns[i].nodes[j].variable;
+            if (var && strcmp(var, name) == 0) {
+                return true;
+            }
+        }
+        for (int j = 0; !node_only && j < q->patterns[i].rel_count; j++) {
+            const char *var = q->patterns[i].rels[j].variable;
+            if (var && strcmp(var, name) == 0) {
+                return true;
+            }
+        }
+    }
+    return !node_only && q->unwind_alias && strcmp(q->unwind_alias, name) == 0;
+}
+
 /* Parse a bounded EXISTS predicate: EXISTS { (anchor)-[:TYPE]->() } — a
  * single-hop, edge-type-specific existence check anchored on a bound variable
  * (e.g. WHERE NOT EXISTS { (f)<-[:CALLS]-() } finds functions with no callers).
  * Multi-hop / nested-WHERE EXISTS is intentionally unsupported. */
-static cbm_expr_t *parse_exists_predicate(parser_t *p, bool negated) {
-    advance(p); /* EXISTS */
-    if (!match(p, TOK_LBRACE)) {
-        snprintf(p->error, sizeof(p->error), "expected '{' after EXISTS at pos %d", peek(p)->pos);
-        return NULL;
+static cbm_expr_t *parse_exists_predicate(parser_t *p, bool negated, bool braced) {
+    if (braced) {
+        advance(p); /* EXISTS */
+        if (!match(p, TOK_LBRACE)) {
+            snprintf(p->error, sizeof(p->error), "expected '{' after EXISTS at pos %d",
+                     peek(p)->pos);
+            return NULL;
+        }
+        match(p, TOK_MATCH);
     }
     cbm_node_pattern_t anchor = {0};
     cbm_rel_pattern_t rel = {0};
     cbm_node_pattern_t far_node = {0};
-    if (parse_node(p, &anchor) < 0 || parse_rel(p, &rel) < 0 || parse_node(p, &far_node) < 0) {
+    bool single_hop = parse_node(p, &anchor) >= 0 && parse_rel(p, &rel) >= 0 &&
+                      parse_node(p, &far_node) >= 0 && !check(p, TOK_DASH) && !check(p, TOK_LT) &&
+                      anchor.variable && anchor.prop_count == 0 && rel.min_hops == SKIP_ONE &&
+                      rel.max_hops == SKIP_ONE && !far_node.label && far_node.prop_count == 0;
+    bool rel_free = !rel.variable || !cbm_query_binds_name(p->scope, rel.variable, false);
+    bool far_free = !far_node.variable || !cbm_query_binds_name(p->scope, far_node.variable, false);
+    bool names_apart =
+        !rel.variable || !far_node.variable || strcmp(rel.variable, far_node.variable) != 0;
+    single_hop = single_hop && (braced ? rel_free && far_free && names_apart
+                                       : !anchor.label && !rel.variable && !far_node.variable);
+    bool bound = !single_hop || cbm_query_binds_name(p->scope, anchor.variable, true);
+    if (!single_hop || !bound) {
+        if (single_hop) {
+            snprintf(p->error, sizeof(p->error),
+                     "variable '%s' in this pattern is not bound by an earlier MATCH or WITH",
+                     anchor.variable);
+        } else {
+            snprintf(p->error, sizeof(p->error),
+                     "unsupported EXISTS pattern — only the single-hop form "
+                     "'(var)-[:TYPE]->()' is supported");
+        }
         free_one_node_pattern(&anchor);
         free_one_rel_pattern(&rel);
         free_one_node_pattern(&far_node);
-        snprintf(p->error, sizeof(p->error),
-                 "unsupported EXISTS pattern — only the single-hop form "
-                 "'(var)-[:TYPE]->()' is supported");
         return NULL;
     }
-    expect(p, TOK_RBRACE);
+    if (braced) {
+        expect(p, TOK_RBRACE);
+    }
 
     cbm_condition_t c = {0};
-    c.negated = negated;
+    c.negated = negated && !anchor.label;
     c.op = heap_strdup("EXISTS");
     c.variable = heap_strdup(anchor.variable ? anchor.variable : "");
-    c.value = (rel.type_count > 0 && rel.types[0]) ? heap_strdup(rel.types[0]) : NULL;
+    char types[CBM_SZ_256] = "";
+    for (int i = 0; i < rel.type_count && rel.types[i]; i++) {
+        size_t used = strlen(types);
+        snprintf(types + used, sizeof(types) - used, "%s%s", i > 0 ? "|" : "", rel.types[i]);
+    }
+    c.value = types[0] ? heap_strdup(types) : NULL;
     c.exists_dir = (rel.direction && strcmp(rel.direction, "inbound") == 0) ? 1
                    : (rel.direction && strcmp(rel.direction, "any") == 0)   ? 2
                                                                             : 0;
+    cbm_expr_t *exists = expr_leaf(c);
+    if (anchor.label) {
+        cbm_condition_t label = {0};
+        label.op = heap_strdup("HAS_LABEL");
+        label.variable = heap_strdup(anchor.variable);
+        label.value = heap_strdup(anchor.label);
+        exists = expr_binary(EXPR_AND, expr_leaf(label), exists);
+        exists = negated ? expr_not(exists) : exists;
+    }
     free_one_node_pattern(&anchor);
     free_one_rel_pattern(&rel);
     free_one_node_pattern(&far_node);
-    return expr_leaf(c);
+    return exists;
 }
 
 /* Free what a condition parser owns when it gives up mid-condition. */
@@ -1201,13 +1280,29 @@ static int parse_condition_lhs(parser_t *p, cbm_condition_t *c) {
         return 0;
     }
 
+    if (is_named_func_call(p) || is_string_func_tok(peek(p)->type)) {
+        cbm_return_item_t fitem;
+        memset(&fitem, 0, sizeof(fitem));
+        int frc = is_named_func_call(p) ? parse_named_func_item(p, &fitem)
+                                        : parse_string_func_item(p, &fitem);
+        if (frc < 0) {
+            func_item_fields_free(&fitem);
+            return CBM_NOT_FOUND;
+        }
+        c->variable = fitem.variable;
+        c->property = fitem.property;
+        c->func = fitem.func;
+        return 0;
+    }
+
     if (check(p, TOK_IDENT) && p->pos + SKIP_ONE < p->count &&
         p->tokens[p->pos + SKIP_ONE].type == TOK_LPAREN) {
         /* Unrecognised function call in WHERE — fail loudly with the supported
          * set instead of the misleading "unexpected operator" (#874). */
         snprintf(p->error, sizeof(p->error),
                  "unsupported function '%s' in WHERE (supported: coalesce, substring, replace, "
-                 "left, right)",
+                 "left, right, type, labels, id, keys, properties, toLower, toUpper, toString, "
+                 "toInteger, toFloat, toBoolean, size, length, trim, ltrim, rtrim, reverse)",
                  peek(p)->text);
         return CBM_NOT_FOUND;
     }
@@ -1252,7 +1347,7 @@ static cbm_expr_t *parse_condition_expr(parser_t *p) {
 
     /* EXISTS { pattern } predicate (anchored single-hop existence). */
     if (check(p, TOK_EXISTS)) {
-        return parse_exists_predicate(p, negated);
+        return parse_exists_predicate(p, negated, true);
     }
 
     cbm_condition_t c = {0};
@@ -1272,6 +1367,18 @@ static cbm_expr_t *parse_condition_expr(parser_t *p) {
 
 /* Atom: ( expr ) | condition */
 static cbm_expr_t *parse_atom_expr(parser_t *p) { // NOLINT(misc-no-recursion)
+    int close = p->pos + SKIP_ONE;
+    while (close < p->count &&
+           (p->tokens[close].type == TOK_IDENT || p->tokens[close].type == TOK_COLON)) {
+        close++;
+    }
+    if (check(p, TOK_LPAREN) && close + SKIP_ONE < p->count &&
+        p->tokens[close].type == TOK_RPAREN &&
+        (p->tokens[close + SKIP_ONE].type == TOK_DASH ||
+         (p->tokens[close + SKIP_ONE].type == TOK_LT && close + 2 < p->count &&
+          p->tokens[close + 2].type == TOK_DASH))) {
+        return parse_exists_predicate(p, false, false);
+    }
     if (match(p, TOK_LPAREN)) {
         if (!parse_depth_enter(p)) {
             return NULL;
@@ -2099,6 +2206,7 @@ static int parse_query_block(parser_t *p, cbm_query_t **out) {
     }
 
     cbm_query_t *q = calloc(CBM_ALLOC_ONE, sizeof(cbm_query_t));
+    p->scope = q;
 
     if (check(p, TOK_UNWIND)) {
         parse_unwind_clause(p, q);
@@ -2682,6 +2790,8 @@ static void binding_take_node(binding_t *b, const char *var, cbm_node_t *node) {
 
 static const char *eval_multiarg_func(binding_t *b, const cbm_return_item_t *item, char *buf,
                                       size_t bufsz);
+static const char *project_item(binding_t *b, cbm_return_item_t *item, char *func_buf,
+                                size_t buf_sz);
 
 /* Resolve the actual property value for a condition from a binding */
 static const char *resolve_condition_value(const cbm_condition_t *c, binding_t *b) {
@@ -2697,7 +2807,7 @@ static const char *resolve_condition_value(const cbm_condition_t *c, binding_t *
         item.func = c->func;
         item.args = c->args;
         item.arg_count = c->arg_count;
-        return eval_multiarg_func(b, &item, func_buf, sizeof(func_buf));
+        return project_item(b, &item, func_buf, sizeof(func_buf));
     }
 
     cbm_edge_t *e = binding_get_edge(b, c->variable);
@@ -2721,8 +2831,44 @@ static const char *resolve_condition_value(const cbm_condition_t *c, binding_t *
  * name". Reset at the start of every execution. */
 static _Thread_local bool g_cypher_regex_refused = false;
 
-/* Evaluate a comparison operator between actual and expected strings. */
-static bool eval_comparison_op(const char *op, const char *actual, const char *expected) {
+/* The first literal `=~` pattern the platform regex compiler rejected during
+ * the CURRENT execution: an unbalanced group, or syntax POSIX ERE does not have
+ * such as the `(?i)` flag. The comparison still evaluates to false on every
+ * row; cbm_cypher_execute names the pattern in result->warning, because an
+ * empty result (or, under NOT, a full one) would otherwise read as an answer
+ * about the graph (#3022). A flag next to the text: the empty pattern is itself
+ * rejected by some compilers. Reset at the start of every execution. */
+static _Thread_local bool g_cypher_regex_invalid = false;
+static _Thread_local char g_cypher_regex_invalid_pattern[CBM_SZ_128];
+
+/* Set instead when the rejected pattern was read from the row (`a.name =~
+ * b.name`, #2591) rather than written in the query. Graph data is not echoed
+ * into the engine's own warning, and only the rows holding such a value
+ * compared false, so that notice names no pattern and no "every row". Reset at
+ * the start of every execution. */
+static _Thread_local bool g_cypher_regex_invalid_row_value = false;
+
+static void cypher_note_invalid_regex(const char *pattern) {
+    if (g_cypher_regex_invalid) {
+        return;
+    }
+    g_cypher_regex_invalid = true;
+    char *buf = g_cypher_regex_invalid_pattern;
+    const size_t cap = sizeof(g_cypher_regex_invalid_pattern);
+    if (snprintf(buf, cap, "%s", pattern) >= (int)cap) {
+        /* Too long to echo whole: cut on a code point boundary and mark it. */
+        static const char ellipsis[] = "...";
+        buf[cap - sizeof(ellipsis)] = '\0';
+        int len = cbm_utf8_trim_partial(buf);
+        snprintf(buf + len, cap - (size_t)len, "%s", ellipsis);
+    }
+}
+
+/* Evaluate a comparison operator between actual and expected strings.
+ * expected_is_row_value: expected was read from the row, not written in the
+ * query as a literal. */
+static bool eval_comparison_op(const char *op, const char *actual, const char *expected,
+                               bool expected_is_row_value) {
     if (strcmp(op, "=") == 0) {
         return strcmp(actual, expected) == 0;
     }
@@ -2735,6 +2881,10 @@ static bool eval_comparison_op(const char *op, const char *actual, const char *e
         if (comp_rc != 0) {
             if (comp_rc == CBM_REG_ETOOBIG) {
                 g_cypher_regex_refused = true;
+            } else if (expected_is_row_value) {
+                g_cypher_regex_invalid_row_value = true;
+            } else {
+                cypher_note_invalid_regex(expected);
             }
             return false;
         }
@@ -2778,12 +2928,17 @@ enum { EXISTS_DIR_OUT = 0, EXISTS_DIR_IN = 1 };
 static bool eval_exists_condition(const cbm_condition_t *c, binding_t *b) {
     cbm_node_t *n = binding_get(b, c->variable);
     bool result = false;
-    if (n && b->store) {
+    const char *next = c->value;
+    for (bool more = n && b->store; more && !result;) {
+        const char *bar = next ? strchr(next, '|') : NULL;
+        char wanted[CBM_SZ_128];
+        snprintf(wanted, sizeof(wanted), "%.*s",
+                 next ? (int)(bar ? (size_t)(bar - next) : strlen(next)) : 0, next ? next : "");
         cbm_edge_t *edges = NULL;
         int cnt = 0;
         if (c->exists_dir != EXISTS_DIR_IN) { /* outbound or any */
-            if (c->value) {
-                cbm_store_find_edges_by_source_type(b->store, n->id, c->value, &edges, &cnt);
+            if (next) {
+                cbm_store_find_edges_by_source_type(b->store, n->id, wanted, &edges, &cnt);
             } else {
                 cbm_store_find_edges_by_source(b->store, n->id, &edges, &cnt);
             }
@@ -2793,14 +2948,16 @@ static bool eval_exists_condition(const cbm_condition_t *c, binding_t *b) {
         if (!result && c->exists_dir != EXISTS_DIR_OUT) { /* inbound or any */
             edges = NULL;
             cnt = 0;
-            if (c->value) {
-                cbm_store_find_edges_by_target_type(b->store, n->id, c->value, &edges, &cnt);
+            if (next) {
+                cbm_store_find_edges_by_target_type(b->store, n->id, wanted, &edges, &cnt);
             } else {
                 cbm_store_find_edges_by_target(b->store, n->id, &edges, &cnt);
             }
             result = cnt > 0;
             cbm_store_free_edges(edges, cnt);
         }
+        more = bar != NULL;
+        next = bar ? bar + SKIP_ONE : NULL;
     }
     return c->negated ? !result : result;
 }
@@ -2820,7 +2977,7 @@ static bool eval_property_comparison(const cbm_condition_t *c, const char *actua
     if (actual[0] == '\0' || expected[0] == '\0') {
         return false;
     }
-    bool result = eval_comparison_op(c->op, actual, expected);
+    bool result = eval_comparison_op(c->op, actual, expected, true);
     return c->negated ? !result : result;
 }
 
@@ -2875,7 +3032,7 @@ static bool eval_condition(const cbm_condition_t *c, binding_t *b) {
     if (c->rhs_variable) {
         return eval_property_comparison(c, actual, b);
     }
-    result = eval_comparison_op(c->op, actual, c->value);
+    result = eval_comparison_op(c->op, actual, c->value, false);
     return c->negated ? !result : result;
 }
 
@@ -4757,10 +4914,16 @@ static int with_agg_find_or_create(with_agg_t **aggs, int *agg_cnt, int *agg_cap
     return found;
 }
 
+static bool binding_has_value(binding_t *b, const char *var, const char *prop);
+
 /* Accumulate aggregation values for a binding */
 static void with_agg_accumulate(with_agg_t *agg, cbm_return_clause_t *wc, binding_t *b) {
     for (int ci = 0; ci < wc->count; ci++) {
         if (!is_aggregate_func(wc->items[ci].func)) {
+            continue;
+        }
+        if (strcmp(wc->items[ci].func, "COUNT") == 0 &&
+            !binding_has_value(b, wc->items[ci].variable, wc->items[ci].property)) {
             continue;
         }
         agg->counts[ci]++;
@@ -6647,6 +6810,9 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
     g_cypher_trail_truncated = 0;
     g_cypher_truncated = false;
     g_cypher_regex_refused = false;
+    g_cypher_regex_invalid = false;
+    g_cypher_regex_invalid_pattern[0] = '\0';
+    g_cypher_regex_invalid_row_value = false;
     g_cypher_scan_error[0] = '\0';
     cypher_deadline_arm(); /* #601: start the wall-clock budget for this query */
     /* max_rows sizes the initial binding array: non-positive means the
@@ -6736,7 +6902,7 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
     /* Any internal ceiling that prevented exhaustive evaluation: a candidate or
      * traversal budget, or a variable-length range clamped to the engine cap. */
     out->truncated = g_cypher_truncated || g_cypher_trail_truncated != 0;
-    char wbuf[CBM_SZ_512] = "";
+    char wbuf[CBM_SZ_1K] = "";
     if (g_cypher_depth_clamped > 0 || g_cypher_trail_truncated) {
         if (g_cypher_depth_clamped > 0 && g_cypher_trail_truncated) {
             snprintf(wbuf, sizeof(wbuf),
@@ -6759,6 +6925,25 @@ int cbm_cypher_execute(cbm_store_t *store, const char *query, const char *projec
         size_t used = strlen(wbuf);
         snprintf(wbuf + used, sizeof(wbuf) - used,
                  "%sa =~ or property " CBM_REG_ETOOBIG_REASON " — the comparison matched nothing",
+                 used ? "; " : "");
+    }
+    /* A literal `=~` pattern that did not compile: the rows answer a comparison
+     * that was false everywhere, so name the pattern (#3022). */
+    if (g_cypher_regex_invalid) {
+        size_t used = strlen(wbuf);
+        snprintf(wbuf + used, sizeof(wbuf) - used,
+                 "%s=~ pattern '%s' is not a valid POSIX extended regular expression — the "
+                 "comparison evaluated to false on every row",
+                 used ? "; " : "", g_cypher_regex_invalid_pattern);
+    }
+    /* The same failure for a pattern read from the row: no value is echoed, and
+     * only the rows that held such a value compared false. */
+    if (g_cypher_regex_invalid_row_value) {
+        size_t used = strlen(wbuf);
+        snprintf(wbuf + used, sizeof(wbuf) - used,
+                 "%s=~ pattern read from a property or alias is not a valid POSIX extended "
+                 "regular expression on at least one row — the comparison evaluated to false "
+                 "on those rows",
                  used ? "; " : "");
     }
     if (wbuf[0]) {

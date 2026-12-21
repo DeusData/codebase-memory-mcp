@@ -110,6 +110,65 @@ TEST(phplsp_local_method_via_typed_param) {
     PASS();
 }
 
+/* #2000: with no cached tree (a result spilled under the memory budget comes
+ * back without one) the cross-file pass re-parses the on-disk source itself.
+ * It must blank inline HTML exactly as the per-file extract does, or a file's
+ * tail would lose cross-file resolution only when that file spilled. */
+static int find_resolved_arr(const CBMResolvedCallArray *arr, const char *callerSub,
+                             const char *calleeSub) {
+    for (int i = 0; i < arr->count; i++) {
+        const CBMResolvedCall *rc = &arr->items[i];
+        if (rc->caller_qn && strstr(rc->caller_qn, callerSub) && rc->callee_qn &&
+            strstr(rc->callee_qn, calleeSub))
+            return i;
+    }
+    return -1;
+}
+
+TEST(phplsp_cross_reparse_reads_past_inline_html_issue2000) {
+    const char *src = "<?php\n"
+                      "function gamma() { return 2; }\n"
+                      "?>\n"
+                      "<div class=\"box\">\n"
+                      "  <p>plain markup after the closing tag</p>\n"
+                      "</div>\n"
+                      "<?php\n"
+                      "function delta(Mailer $m) { return $m->send(); }\n";
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.gamma",
+         .short_name = "gamma",
+         .label = "Function",
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.delta",
+         .short_name = "delta",
+         .label = "Function",
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.mailer.Mailer",
+         .short_name = "Mailer",
+         .label = "Class",
+         .def_module_qn = "test.mailer"},
+        {.qualified_name = "test.mailer.Mailer.send",
+         .short_name = "send",
+         .label = "Method",
+         .def_module_qn = "test.mailer",
+         .receiver_type = "test.mailer.Mailer"},
+    };
+    const char *imp_names[] = {"Mailer"};
+    const char *imp_qns[] = {"test.mailer.Mailer"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+
+    cbm_run_php_lsp_cross(&arena, src, (int)strlen(src), "test.main", defs, 4, imp_names, imp_qns,
+                          1, NULL, &out);
+
+    ASSERT_GTE(find_resolved_arr(&out, "main.delta", "Mailer.send"), 0);
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* ── 3. Arrow function with typed parameter ───────────────────── */
 
 TEST(phplsp_arrow_function_typed_param) {
@@ -5409,6 +5468,166 @@ TEST(phplsp_realistic_eloquent_model) {
     PASS();
 }
 
+/* #2388: the constructor-body walk kept its pending nodes in a 64-slot stack,
+ * so a field assigned after the first 64 statements was silently lost along
+ * with every call through it. */
+TEST(phplsp_long_constructor_keeps_late_field_issue2388) {
+    enum { STMTS = 100 };
+    size_t sz = (size_t)STMTS * 32 + 512;
+    char *src = malloc(sz);
+    ASSERT_NOT_NULL(src);
+    size_t pos = (size_t)snprintf(src, sz,
+                                  "<?php\nclass B { public function tap(): int { return 1; } }\n"
+                                  "class Ctor {\n    public function __construct(B $b) {\n");
+    for (int i = 0; i < STMTS; i++) {
+        pos += (size_t)snprintf(src + pos, sz - pos, "        $x%d = %d;\n", i, i);
+    }
+    snprintf(src + pos, sz - pos,
+             "        $this->late = $b;\n    }\n"
+             "    public function go(): void { $this->late->tap(); }\n}\n");
+    CBMFileResult *r = extract_php(src);
+    free(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Ctor.go", "B.tap") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Resolved calls from the method whose QN ends in `caller` to a callee whose QN
+ * ends in `callee`. */
+static int count_resolved_suffix(const CBMFileResult *r, const char *caller, const char *callee) {
+    size_t cl = strlen(caller);
+    size_t ce = strlen(callee);
+    int n = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        if (!rc->caller_qn || !rc->callee_qn)
+            continue;
+        size_t a = strlen(rc->caller_qn);
+        size_t b = strlen(rc->callee_qn);
+        if (a >= cl && b >= ce && strcmp(rc->caller_qn + a - cl, caller) == 0 &&
+            strcmp(rc->callee_qn + b - ce, callee) == 0)
+            n++;
+    }
+    return n;
+}
+
+/* Four classes whose `$q`/`$b` type comes from the class-field walk: a PHPDoc
+ * @property, a plain comment and a docblock cut off by a statement (neither
+ * is the class's doc), and a typed property. */
+static size_t php_field_walk_block(char *buf, size_t cap, const char *tag) {
+    int n = snprintf(buf, cap,
+                     "/** @property B $q */\n"
+                     "class Doc%s { public function go(): void { $this->q->tap(); } }\n"
+                     "/* @property B $q */\n"
+                     "class Plain%s { public function go(): void { $this->q->tap(); } }\n"
+                     "/** @property B $q */\n"
+                     "$gap%s = 1;\n"
+                     "class Gap%s { public function go(): void { $this->q->tap(); } }\n"
+                     "class Typed%s { private B $b; "
+                     "public function go(): void { $this->b->tap(); } }\n",
+                     tag, tag, tag, tag, tag);
+    return (n < 0 || (size_t)n >= cap) ? cap : (size_t)n;
+}
+
+/* #2388: the class-field walk kept its pending nodes in a 256-slot stack, so a
+ * class declared after 256 top-level statements was never read: its typed
+ * properties and PHPDoc @property tags were lost with every call through
+ * them. The same four classes before and after the statements must read the
+ * same; Decoy.tap keeps a by-name guess from passing. */
+TEST(phplsp_class_fields_past_wide_file_issue2388) {
+    enum { STMTS = 300 };
+    size_t sz = (size_t)STMTS * 24 + 4096;
+    char *src = malloc(sz);
+    ASSERT_NOT_NULL(src);
+    int w = snprintf(src, sz,
+                     "<?php\nclass B { public function tap(): int { return 1; } }\n"
+                     "class Decoy { public function tap(): int { return 2; } }\n");
+    size_t pos = (w < 0 || (size_t)w >= sz) ? sz : (size_t)w;
+    ASSERT(pos < sz);
+    pos += php_field_walk_block(src + pos, sz - pos, "E");
+    for (int i = 0; i < STMTS && pos < sz; i++) {
+        int n = snprintf(src + pos, sz - pos, "$x%d = %d;\n", i, i);
+        pos = (n < 0 || pos + (size_t)n >= sz) ? sz : pos + (size_t)n;
+    }
+    ASSERT(pos < sz);
+    pos += php_field_walk_block(src + pos, sz - pos, "L");
+    ASSERT(pos < sz);
+    CBMFileResult *r = extract_php(src);
+    free(src);
+    ASSERT(r);
+    static const char *const tags[] = {"E", "L"};
+    for (int t = 0; t < 2; t++) {
+        char caller[32];
+        snprintf(caller, sizeof(caller), ".Doc%s.go", tags[t]);
+        ASSERT_EQ(count_resolved_suffix(r, caller, ".B.tap"), 1);
+        ASSERT_EQ(count_resolved_suffix(r, caller, ".Decoy.tap"), 0);
+        snprintf(caller, sizeof(caller), ".Typed%s.go", tags[t]);
+        ASSERT_EQ(count_resolved_suffix(r, caller, ".B.tap"), 1);
+        ASSERT_EQ(count_resolved_suffix(r, caller, ".Decoy.tap"), 0);
+        snprintf(caller, sizeof(caller), ".Plain%s.go", tags[t]);
+        ASSERT_EQ(count_resolved_suffix(r, caller, ".B.tap"), 0);
+        ASSERT_EQ(count_resolved_suffix(r, caller, ".Decoy.tap"), 0);
+        snprintf(caller, sizeof(caller), ".Gap%s.go", tags[t]);
+        ASSERT_EQ(count_resolved_suffix(r, caller, ".B.tap"), 0);
+        ASSERT_EQ(count_resolved_suffix(r, caller, ".Decoy.tap"), 0);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* LSP work for a file of `n` classes, each calling through a typed property;
+ * the last class's call must still reach B.tap exactly once. */
+static uint64_t phplsp_typed_classes_work(int n, int *ceiling_hit, int *last_calls) {
+    size_t sz = (size_t)n * 96 + 256;
+    char *src = malloc(sz);
+    if (!src) {
+        *ceiling_hit = 1;
+        return 0;
+    }
+    size_t pos = 0;
+    int w = snprintf(src, sz, "<?php\nclass B { public function tap(): int { return 1; } }\n");
+    pos = (w < 0 || (size_t)w >= sz) ? sz : (size_t)w;
+    for (int i = 0; i < n && pos < sz; i++) {
+        w = snprintf(src + pos, sz - pos,
+                     "class C%d { private B $b; "
+                     "public function go(): void { $this->b->tap(); } }\n",
+                     i);
+        pos = (w < 0 || pos + (size_t)w >= sz) ? sz : pos + (size_t)w;
+    }
+    CBMFileResult *r = NULL;
+    uint64_t work = pos < sz ? phplsp_counted_work(src, ceiling_hit, &r) : 0;
+    free(src);
+    char caller[32];
+    snprintf(caller, sizeof(caller), ".C%d.go", n - 1);
+    *last_calls = r ? count_resolved_suffix(r, caller, ".B.tap") : -1;
+    if (r)
+        cbm_free_result(r);
+    return work;
+}
+
+/* #2388: with the walk reaching every class, the field table and the refine
+ * loop find each class by QN through an index, so the LSP work for N classes
+ * grows linearly: four times the classes, at most five times the work. With
+ * either index forced off, both scans make it quadratic. No clock (O9). */
+TEST(phplsp_class_fields_work_linear_issue2388) {
+    int hit_small = 0;
+    int hit_big = 0;
+    int calls_small = 0;
+    int calls_big = 0;
+    uint64_t small = phplsp_typed_classes_work(1000, &hit_small, &calls_small);
+    uint64_t big = phplsp_typed_classes_work(4000, &hit_big, &calls_big);
+    printf("    typed classes: work(1000)=%llu work(4000)=%llu\n", (unsigned long long)small,
+           (unsigned long long)big);
+    ASSERT_FALSE(hit_small);
+    ASSERT_FALSE(hit_big);
+    ASSERT_EQ(calls_small, 1);
+    ASSERT_EQ(calls_big, 1);
+    ASSERT(small > 0);
+    ASSERT(big <= 5 * small);
+    PASS();
+}
+
 /* Same-leaf typed dispatch must preserve occurrence identity through the PHP
  * semantic pass. Full parser-carrier spans and target-specific semantic spans
  * keep the two render calls from both joining the first resolved target. */
@@ -5841,6 +6060,7 @@ SUITE(php_lsp) {
     /* Phase 1 baseline regressions */
     RUN_TEST(phplsp_local_method_via_new_assignment);
     RUN_TEST(phplsp_local_method_via_typed_param);
+    RUN_TEST(phplsp_cross_reparse_reads_past_inline_html_issue2000);
     RUN_TEST(phplsp_arrow_function_typed_param);
     RUN_TEST(phplsp_static_call_resolved);
     RUN_TEST(phplsp_self_and_parent);
@@ -6132,4 +6352,7 @@ SUITE(php_lsp) {
     RUN_TEST(phplsp_realistic_carbon_chain_in_method);
     RUN_TEST(phplsp_realistic_eloquent_model);
     RUN_TEST(phplsp_ordinary_same_leaf_calls_join_by_exact_site);
+    RUN_TEST(phplsp_long_constructor_keeps_late_field_issue2388);
+    RUN_TEST(phplsp_class_fields_past_wide_file_issue2388);
+    RUN_TEST(phplsp_class_fields_work_linear_issue2388);
 }

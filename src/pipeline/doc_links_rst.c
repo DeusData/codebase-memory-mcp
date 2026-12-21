@@ -405,6 +405,9 @@ static void rr_destroy(void *index) {
 /* The documentation set a document belongs to: the nearest conf.py at or
  * above its directory; NULL for none. */
 static const rr_conf_t *rr_conf_for(const rr_index_t *x, const char *doc) {
+    if (x->nconfs == 0) {
+        return NULL;
+    }
     char dir[RR_PATH_CAP];
     const char *b = rr_base(doc);
     size_t dl = b > doc ? (size_t)(b - doc - SKIP_ONE) : 0;
@@ -573,7 +576,7 @@ static rr_res_t rr_dotted_step(const rr_index_t *x, const cbm_gbuf_t *graph, con
     }
     char qn[RR_PATH_CAP * PAIR_LEN];
     snprintf(qn, sizeof(qn), "%s.%s", mod->qn_base, rest);
-    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(graph, qn);
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_named_by_qn(graph, qn);
     if (n) {
         return (rr_res_t){RR_HIT, n, true};
     }
@@ -1467,7 +1470,7 @@ static void rr_literalinclude(const rr_index_t *x, const cbm_gbuf_t *graph, cons
                 *c = *c == '/' ? '.' : *c;
             }
             snprintf(qn, sizeof(qn), "%s.%s.%s", x->project, dotted, pyobject);
-            n = cbm_gbuf_find_by_qn(graph, qn);
+            n = cbm_gbuf_find_named_by_qn(graph, qn);
         }
         if (n) {
             rr_edge(out, n, true, 0, 0);
