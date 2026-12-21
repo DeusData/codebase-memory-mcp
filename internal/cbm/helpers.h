@@ -214,11 +214,6 @@ TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang);
 // def extractor — drift dropped the class qualifier from in-body calls (#554/#621).
 char *cbm_cpp_out_of_line_parent_class(CBMArena *a, TSNode node, const char *source);
 TSNode cbm_type_param_child_name(TSNode param);
-const char *cbm_type_param_list_names(CBMArena *a, TSNode list, const char *source,
-                                      const char **param_kinds, const char *unnamed);
-const char *cbm_cpp_template_param_names(CBMArena *a, TSNode node, const char *source);
-void cbm_def_set_type_param_facts(CBMArena *a, CBMDefinition *def, TSNode node, const char *source,
-                                  CBMLanguage lang);
 
 TSNode cbm_cpp_class_template_scope(TSNode scope, const char *source);
 
@@ -241,7 +236,6 @@ bool cbm_csharp_is_extension_block(TSNode node, TSNode class_node, const char *s
 
 // Find a child node by kind string.
 TSNode cbm_find_child_by_kind(TSNode parent, const char *kind);
-TSNode cbm_find_child_by_kinds(TSNode parent, const char *const *kinds);
 
 // Dart: the name of a `mixin_declaration` (`mixin M`, `base mixin M`), which
 // the grammar gives no `name` field: its first identifier child. A null node

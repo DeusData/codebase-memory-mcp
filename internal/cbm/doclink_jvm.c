@@ -69,7 +69,6 @@
  * braces (see "Braces").
  */
 #include "doclink.h"
-#include "doclink_jvm.h"
 
 #include "arena.h"
 #include "foundation/constants.h"
@@ -1075,16 +1074,16 @@ typedef struct {
 } jv_ranges_t;
 
 /* The container whose members are being read. */
-struct jv_frame {
+typedef struct {
     int owner;        /* index of its T record; JV_NO_OWNER at file level */
     const char *path; /* "" at file level */
     const char *name; /* its simple name ("" at file level) */
     int inner_depth;  /* brace depth of its members (files with parse errors) */
-};
+} jv_frame_t;
 
 enum { JV_NO_OWNER = -1, JV_LEX_NEST_MAX = 64 };
 
-struct jv_scan {
+typedef struct {
     CBMExtractCtx *ctx;
     CBMArena *tmp; /* names, lists, braces: nothing of it outlives the scan */
     jv_sb_t sb;
@@ -1110,7 +1109,7 @@ struct jv_scan {
     uint32_t row_pos;    /* row cursor: the row of byte row_pos is `row` */
     uint32_t row;
     bool failed;
-};
+} jv_scan_t;
 
 static void *jv_tmp_alloc(jv_scan_t *s, size_t n) {
     void *p = cbm_arena_alloc(s->tmp, n ? n : SKIP_ONE);
@@ -1145,6 +1144,18 @@ static bool jv_kind(TSNode n, const char *kind) {
 
 static TSNode jv_field(TSNode n, const char *field) {
     return ts_node_child_by_field_name(n, field, (uint32_t)strlen(field));
+}
+
+/* The first named child of that kind; a null node when there is none. */
+static TSNode jv_child(TSNode n, const char *kind) {
+    uint32_t nc = ts_node_named_child_count(n);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_named_child(n, i);
+        if (jv_kind(c, kind)) {
+            return c;
+        }
+    }
+    return (TSNode){0};
 }
 
 static uint32_t jv_line(TSNode n) {
@@ -1863,8 +1874,7 @@ static void jv_put_tparams(jv_scan_t *s, TSNode list) {
             }
             const char *raw = NULL;
             size_t raw_len = 0;
-            const char *name =
-                jv_name_of(s, cbm_find_child_by_kind(tp, "type_identifier"), &raw, &raw_len);
+            const char *name = jv_name_of(s, jv_child(tp, "type_identifier"), &raw, &raw_len);
             if (!name) {
                 continue;
             }
@@ -1873,7 +1883,7 @@ static void jv_put_tparams(jv_scan_t *s, TSNode list) {
             }
             jv_puts(&s->sb, name);
             first = false;
-            TSNode bound = s->kotlin ? (TSNode){0} : cbm_find_child_by_kind(tp, "type_bound");
+            TSNode bound = s->kotlin ? (TSNode){0} : jv_child(tp, "type_bound");
             TSNode bt = (ts_node_is_null(bound) || ts_node_named_child_count(bound) == 0)
                             ? (TSNode){0}
                             : ts_node_named_child(bound, 0);
@@ -1972,13 +1982,6 @@ static void jv_emit_value(jv_scan_t *s, uint32_t line, TSNode name_node, const c
     jv_puts(&s->sb, "\t\n");
 }
 
-void cbm_jv_emit_enum_value(jv_scan_t *s, TSNode decl, TSNode name, const jv_frame_t *fr) {
-    if (jv_member_ok(s, decl, (TSNode){0}, false, fr->inner_depth)) {
-        jv_member_seen(s, decl, (TSNode){0}, false);
-        jv_emit_value(s, jv_line(decl), name, "n", "-", fr);
-    }
-}
-
 static void jv_emit_unplaced(jv_scan_t *s, uint32_t from, uint32_t to) {
     jv_puts(&s->sb, "X\t");
     jv_putu(&s->sb, from);
@@ -2011,7 +2014,7 @@ static bool jv_kotlin_is_type(const char *k) {
 
 /* The name of a type declaration node; a null node for an unnamed one. */
 static TSNode jv_type_name_node(const jv_scan_t *s, TSNode decl) {
-    return s->kotlin ? cbm_find_child_by_kind(decl, "type_identifier") : jv_field(decl, "name");
+    return s->kotlin ? jv_child(decl, "type_identifier") : jv_field(decl, "name");
 }
 
 /* Every type declared in the subtree is declared, but where is unknown (the
@@ -2114,11 +2117,9 @@ static void jv_java_put_supers(jv_scan_t *s, TSNode decl) {
         jv_put_type_name(s, ts_node_named_child(sc, snc - SKIP_ONE));
         first = false;
     }
-    TSNode lists[] = {jv_field(decl, "interfaces"),
-                      cbm_find_child_by_kind(decl, "extends_interfaces")};
+    TSNode lists[] = {jv_field(decl, "interfaces"), jv_child(decl, "extends_interfaces")};
     for (size_t l = 0; l < sizeof(lists) / sizeof(lists[0]); l++) {
-        TSNode tl =
-            ts_node_is_null(lists[l]) ? lists[l] : cbm_find_child_by_kind(lists[l], "type_list");
+        TSNode tl = ts_node_is_null(lists[l]) ? lists[l] : jv_child(lists[l], "type_list");
         uint32_t nc = ts_node_is_null(tl) ? 0 : ts_node_named_child_count(tl);
         for (uint32_t i = 0; i < nc; i++) {
             if (!first) {
@@ -2359,7 +2360,10 @@ static void jv_java_container(jv_scan_t *s, TSNode body, const jv_frame_t *fr, i
             } else if (jv_java_is_callable(k)) {
                 jv_java_callable(s, c, k, fr);
             } else if (strcmp(k, "enum_constant") == 0) {
-                cbm_jv_emit_enum_value(s, c, jv_field(c, "name"), fr);
+                if (jv_member_ok(s, c, (TSNode){0}, false, fr->inner_depth)) {
+                    jv_member_seen(s, c, (TSNode){0}, false);
+                    jv_emit_value(s, jv_line(c), jv_field(c, "name"), "n", "-", fr);
+                }
             } else if (jv_java_is_value(k)) {
                 jv_java_fields(s, c, fr);
             }
@@ -2373,8 +2377,8 @@ static void jv_java_container(jv_scan_t *s, TSNode body, const jv_frame_t *fr, i
 static void jv_kotlin_container(jv_scan_t *s, TSNode body, const jv_frame_t *fr, int depth);
 
 static TSNode jv_kotlin_body(TSNode decl) {
-    TSNode body = cbm_find_child_by_kind(decl, "class_body");
-    return ts_node_is_null(body) ? cbm_find_child_by_kind(decl, "enum_class_body") : body;
+    TSNode body = jv_child(decl, "class_body");
+    return ts_node_is_null(body) ? jv_child(decl, "enum_class_body") : body;
 }
 
 /* True when the scan does not show every member of the type whose body this
@@ -2393,7 +2397,7 @@ static bool jv_kotlin_body_broken(const jv_scan_t *s, TSNode body, int inner, bo
             } else if (jv_kotlin_is_type(k)) {
                 broken = leaf || !jv_type_placed(s, c, jv_kotlin_body(c), inner);
             } else if (strcmp(k, "function_declaration") == 0) {
-                TSNode fb = cbm_find_child_by_kind(c, "function_body");
+                TSNode fb = jv_child(c, "function_body");
                 bool block = !ts_node_is_null(fb) && s->src[ts_node_start_byte(fb)] == '{';
                 broken = !jv_member_ok(s, c, fb, true, inner) || (!block && jv_errors_leak(s, c));
             } else if (ts_node_is_named(c)) {
@@ -2428,7 +2432,7 @@ static void jv_kotlin_put_supers(jv_scan_t *s, TSNode decl) {
         TSNode x = ts_node_named_child_count(ds) > 0 ? ts_node_named_child(ds, 0) : (TSNode){0};
         if (!ts_node_is_null(x) &&
             (jv_kind(x, "constructor_invocation") || jv_kind(x, "explicit_delegation"))) {
-            x = cbm_find_child_by_kind(x, "user_type");
+            x = jv_child(x, "user_type");
         }
         if (!first) {
             jv_putc(&s->sb, '|');
@@ -2450,8 +2454,7 @@ static void jv_kotlin_put_pnames(jv_scan_t *s, TSNode list, const char *item) {
         }
         const char *raw = NULL;
         size_t raw_len = 0;
-        const char *name =
-            jv_name_of(s, cbm_find_child_by_kind(p, "simple_identifier"), &raw, &raw_len);
+        const char *name = jv_name_of(s, jv_child(p, "simple_identifier"), &raw, &raw_len);
         if (!name) {
             continue;
         }
@@ -2531,8 +2534,7 @@ static void jv_kotlin_put_recv(jv_scan_t *s, TSNode receiver, TSNode tparams) {
     bool more = simple && !ts_node_is_null(tparams) && ts_tree_cursor_goto_first_child(&cur);
     for (; more; more = ts_tree_cursor_goto_next_sibling(&cur)) {
         TSNode tp = ts_tree_cursor_current_node(&cur);
-        TSNode id = jv_kind(tp, "type_parameter") ? cbm_find_child_by_kind(tp, "type_identifier")
-                                                  : (TSNode){0};
+        TSNode id = jv_kind(tp, "type_parameter") ? jv_child(tp, "type_identifier") : (TSNode){0};
         uint32_t a = ts_node_is_null(id) ? 0 : ts_node_start_byte(id);
         uint32_t b = ts_node_is_null(id) ? 0 : ts_node_end_byte(id);
         if (b - a != strlen(name) || b > s->src_len || memcmp(s->src + a, name, b - a) != 0) {
@@ -2554,19 +2556,18 @@ static void jv_kotlin_put_recv(jv_scan_t *s, TSNode receiver, TSNode tparams) {
 }
 
 static void jv_kotlin_function(jv_scan_t *s, TSNode decl, const jv_frame_t *fr) {
-    TSNode body = cbm_find_child_by_kind(decl, "function_body");
+    TSNode body = jv_child(decl, "function_body");
     const char *raw = NULL;
     size_t raw_len = 0;
-    const char *name =
-        jv_name_of(s, cbm_find_child_by_kind(decl, "simple_identifier"), &raw, &raw_len);
+    const char *name = jv_name_of(s, jv_child(decl, "simple_identifier"), &raw, &raw_len);
     if (!name || !jv_member_ok(s, decl, body, true, fr->inner_depth)) {
         return;
     }
     jv_member_seen(s, decl, body, true);
     uint32_t line = jv_line(decl);
     TSNode receiver = jv_field(decl, "receiver");
-    TSNode tparams = cbm_find_child_by_kind(decl, "type_parameters");
-    TSNode params = cbm_find_child_by_kind(decl, "function_value_parameters");
+    TSNode tparams = jv_child(decl, "type_parameters");
+    TSNode params = jv_child(decl, "function_value_parameters");
     const jv_def_t *def = jv_def_match(s, line, raw, raw_len, 'c');
     jv_member_open(s, line, 'c', "", fr, name);
     jv_put_tparams(s, tparams);
@@ -2582,20 +2583,19 @@ static void jv_kotlin_function(jv_scan_t *s, TSNode decl, const jv_frame_t *fr) 
 }
 
 static void jv_kotlin_property(jv_scan_t *s, TSNode decl, const jv_frame_t *fr) {
-    TSNode vd = cbm_find_child_by_kind(decl, "variable_declaration");
+    TSNode vd = jv_child(decl, "variable_declaration");
     const char *raw = NULL;
     size_t raw_len = 0;
-    const char *name =
-        ts_node_is_null(vd)
-            ? NULL
-            : jv_name_of(s, cbm_find_child_by_kind(vd, "simple_identifier"), &raw, &raw_len);
+    const char *name = ts_node_is_null(vd)
+                           ? NULL
+                           : jv_name_of(s, jv_child(vd, "simple_identifier"), &raw, &raw_len);
     if (!name || !jv_member_ok(s, decl, (TSNode){0}, false, fr->inner_depth)) {
         return; /* a destructuring declaration names no member */
     }
     jv_member_seen(s, decl, (TSNode){0}, false);
     uint32_t line = jv_line(decl);
     TSNode receiver = jv_field(decl, "receiver");
-    TSNode tparams = cbm_find_child_by_kind(decl, "type_parameters");
+    TSNode tparams = jv_child(decl, "type_parameters");
     const jv_def_t *def = jv_def_match(s, line, raw, raw_len, 'v');
     jv_member_open(s, line, 'v', "", fr, name);
     jv_put_tparams(s, tparams);
@@ -2615,7 +2615,7 @@ static void jv_kotlin_constructor(jv_scan_t *s, TSNode decl, const jv_frame_t *f
     }
     jv_member_seen(s, decl, (TSNode){0}, true);
     uint32_t line = jv_line(decl);
-    TSNode params = cbm_find_child_by_kind(decl, "function_value_parameters");
+    TSNode params = jv_child(decl, "function_value_parameters");
     const jv_def_t *def = jv_def_match(s, line, fr->name, strlen(fr->name), 'c');
     jv_member_open(s, line, 'c', "K", fr, fr->name);
     jv_putc(&s->sb, '\t');
@@ -2631,13 +2631,13 @@ static void jv_kotlin_import(jv_scan_t *s, TSNode header) {
     if (s->lexical && (ts_node_start_byte(header) >= s->untrusted || ts_node_has_error(header))) {
         return;
     }
-    TSNode id = cbm_find_child_by_kind(header, "identifier");
+    TSNode id = jv_child(header, "identifier");
     char text[JV_TYPE_MAX];
     if (ts_node_is_null(id) ||
         !jv_type_name(s, ts_node_start_byte(id), ts_node_end_byte(id), text, sizeof(text))) {
         return;
     }
-    if (!ts_node_is_null(cbm_find_child_by_kind(header, "wildcard_import"))) {
+    if (!ts_node_is_null(jv_child(header, "wildcard_import"))) {
         jv_puts(&s->sb, "I\tw\t-\t");
         jv_puts(&s->sb, text);
         jv_putc(&s->sb, '\n');
@@ -2645,11 +2645,11 @@ static void jv_kotlin_import(jv_scan_t *s, TSNode header) {
     }
     const char *dot = strrchr(text, '.');
     const char *alias = dot ? dot + SKIP_ONE : text;
-    TSNode an = cbm_find_child_by_kind(header, "import_alias");
+    TSNode an = jv_child(header, "import_alias");
     if (!ts_node_is_null(an)) {
         const char *raw = NULL;
         size_t raw_len = 0;
-        alias = jv_name_of(s, cbm_find_child_by_kind(an, "type_identifier"), &raw, &raw_len);
+        alias = jv_name_of(s, jv_child(an, "type_identifier"), &raw, &raw_len);
         if (!alias) {
             return;
         }
@@ -2700,7 +2700,7 @@ static char jv_kotlin_type_kind(const jv_scan_t *s, TSNode decl, TSNode body) {
 static void jv_kotlin_type(jv_scan_t *s, TSNode decl, const jv_frame_t *outer, int depth) {
     TSNode body = jv_kotlin_body(decl);
     char kind = jv_kotlin_type_kind(s, decl, body);
-    TSNode name_node = cbm_find_child_by_kind(decl, "type_identifier");
+    TSNode name_node = jv_child(decl, "type_identifier");
     const char *raw = NULL;
     size_t raw_len = 0;
     const char *name = (kind == 'C' && ts_node_is_null(name_node))
@@ -2723,10 +2723,10 @@ static void jv_kotlin_type(jv_scan_t *s, TSNode decl, const jv_frame_t *outer, i
     bool incomplete = (s->lexical || leaf) && !ts_node_is_null(body) &&
                       jv_kotlin_body_broken(s, body, inner, leaf);
     const jv_def_t *def = raw ? jv_def_match(s, jv_line(decl), raw, raw_len, 'T') : NULL;
-    TSNode ctor = cbm_find_child_by_kind(decl, "primary_constructor");
+    TSNode ctor = jv_child(decl, "primary_constructor");
     jv_frame_t fr = {.owner = s->ntypes++, .path = path, .name = name, .inner_depth = inner};
     jv_type_open(s, decl, kind, incomplete, path);
-    jv_put_tparams(s, cbm_find_child_by_kind(decl, "type_parameters"));
+    jv_put_tparams(s, jv_child(decl, "type_parameters"));
     jv_putc(&s->sb, '\t');
     jv_kotlin_put_supers(s, decl);
     jv_putc(&s->sb, '\t');
@@ -2739,9 +2739,8 @@ static void jv_kotlin_type(jv_scan_t *s, TSNode decl, const jv_frame_t *outer, i
     for (uint32_t i = 0; i < pc; i++) {
         TSNode p = ts_node_named_child(ctor, i);
         if (jv_kind(p, "class_parameter") &&
-            !ts_node_is_null(cbm_find_child_by_kind(p, "binding_pattern_kind"))) {
-            jv_emit_value(s, jv_line(p), cbm_find_child_by_kind(p, "simple_identifier"), "p", "-",
-                          &fr);
+            !ts_node_is_null(jv_child(p, "binding_pattern_kind"))) {
+            jv_emit_value(s, jv_line(p), jv_child(p, "simple_identifier"), "p", "-", &fr);
         }
     }
     if (!ts_node_is_null(body)) {
@@ -2770,7 +2769,10 @@ static void jv_kotlin_container(jv_scan_t *s, TSNode body, const jv_frame_t *fr,
             } else if (strcmp(k, "secondary_constructor") == 0) {
                 jv_kotlin_constructor(s, c, fr);
             } else if (strcmp(k, "enum_entry") == 0) {
-                cbm_jv_emit_enum_value(s, c, cbm_find_child_by_kind(c, "simple_identifier"), fr);
+                if (jv_member_ok(s, c, (TSNode){0}, false, fr->inner_depth)) {
+                    jv_member_seen(s, c, (TSNode){0}, false);
+                    jv_emit_value(s, jv_line(c), jv_child(c, "simple_identifier"), "n", "-", fr);
+                }
             } else if (strcmp(k, "import_list") == 0) {
                 /* a cursor: an import list can have any number of entries */
                 TSTreeCursor ic = ts_tree_cursor_new(c);

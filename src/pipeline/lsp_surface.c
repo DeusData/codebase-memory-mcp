@@ -80,7 +80,7 @@
  * version-8 surface holds a Kotlin file's defs without them: a dependent
  * re-resolved against it would lose the engine answers a full index gives
  * through that file's declared types; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 10 };
+enum { SURFACE_CODEC_VERSION = 9 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still

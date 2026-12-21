@@ -4,7 +4,6 @@
 #include "extract_unified.h"
 #include "tree_sitter/api.h" // TSNode, ts_node_*
 #include "foundation/constants.h"
-#include "foundation/str_util.h"
 #include "extract_node_stack.h"
 
 enum { LAST_IDX = 1 };
@@ -386,6 +385,18 @@ static bool is_value_field(const char *field) {
                      strcmp(field, "expression") == 0 || strcmp(field, "result") == 0);
 }
 
+static bool kind_in_exact_set(const char *kind, const char *const *set) {
+    if (!kind || !set) {
+        return false;
+    }
+    for (const char *const *candidate = set; *candidate; candidate++) {
+        if (strcmp(kind, *candidate) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool field_contains_node(TSNode parent, const char *field, TSNode node) {
     TSNode value = ts_node_child_by_field_name(parent, field, (uint32_t)strlen(field));
     return node_contains(value, node);
@@ -585,7 +596,7 @@ static bool lisp_def_head(const char *text) {
                                         "define/contract",
                                         "struct",
                                         NULL};
-    return cbm_str_in_list(text, heads);
+    return kind_in_exact_set(text, heads);
 }
 
 /* Chialisp heads whose THIRD form is a parameter list, so the symbols in it
@@ -716,7 +727,7 @@ static bool is_wolfram_lhs(TSNode node) {
         NULL};
     for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
          parent = ts_node_parent(parent)) {
-        if (cbm_str_in_list(ts_node_type(parent), set_nodes)) {
+        if (kind_in_exact_set(ts_node_type(parent), set_nodes)) {
             return named_child_contains(parent, 0, node);
         }
     }
@@ -1081,7 +1092,7 @@ static bool is_lean_binder_name(TSNode node) {
                                                "instance_binder", NULL};
     for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
          parent = ts_node_parent(parent)) {
-        if (cbm_str_in_list(ts_node_type(parent), binder_kinds)) {
+        if (kind_in_exact_set(ts_node_type(parent), binder_kinds)) {
             return any_field_contains_node(parent, "name", node);
         }
     }
@@ -1159,7 +1170,7 @@ static bool is_vhdl_interface_binding(TSNode node) {
         "interface_variable_declaration", "interface_declaration", NULL};
     for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
          parent = ts_node_parent(parent)) {
-        if (cbm_str_in_list(ts_node_type(parent), interface_kinds)) {
+        if (kind_in_exact_set(ts_node_type(parent), interface_kinds)) {
             /* FIELD_COUNT does not name this role; every interface production
              * starts with its identifier_list before mode/type/default. */
             return named_child_contains(parent, 0, node);
@@ -1190,7 +1201,7 @@ static bool is_pkl_declaration_binding(TSNode node) {
                                                     NULL};
     for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
          parent = ts_node_parent(parent)) {
-        if (cbm_str_in_list(ts_node_type(parent), declaration_kinds)) {
+        if (kind_in_exact_set(ts_node_type(parent), declaration_kinds)) {
             return named_child_contains(parent, 0, node);
         }
     }
@@ -1342,8 +1353,8 @@ static bool is_binding_occurrence(CBMExtractCtx *ctx, TSNode node, const CBMLang
             current = parent;
             continue;
         }
-        if (cbm_str_in_list(kind, common_whole_binding_nodes) ||
-            cbm_str_in_list(kind, occurrence->whole_binding_nodes)) {
+        if (kind_in_exact_set(kind, common_whole_binding_nodes) ||
+            kind_in_exact_set(kind, occurrence->whole_binding_nodes)) {
             return true;
         }
 
@@ -1353,7 +1364,7 @@ static bool is_binding_occurrence(CBMExtractCtx *ctx, TSNode node, const CBMLang
             variable_container = elixir_binary_operator_binds(ctx, parent);
         }
         bool declared_container =
-            cbm_str_in_list(kind, field_binding_nodes) ||
+            kind_in_exact_set(kind, field_binding_nodes) ||
             (spec->function_node_types && cbm_kind_in_set(parent, spec->function_node_types)) ||
             (spec->class_node_types && cbm_kind_in_set(parent, spec->class_node_types)) ||
             (spec->field_node_types && cbm_kind_in_set(parent, spec->field_node_types)) ||
@@ -1385,7 +1396,7 @@ static bool assignment_reads_target(TSNode assignment) {
                                                    "postfix_unary_expression",
                                                    "prefix_unary_expression",
                                                    NULL};
-    if (cbm_str_in_list(ts_node_type(assignment), read_write_nodes)) {
+    if (kind_in_exact_set(ts_node_type(assignment), read_write_nodes)) {
         return true;
     }
     static const char *const read_write_operators[] = {"+=",
@@ -1405,7 +1416,7 @@ static bool assignment_reads_target(TSNode assignment) {
                                                        NULL};
     uint32_t count = ts_node_child_count(assignment);
     for (uint32_t i = 0; i < count; i++) {
-        if (cbm_str_in_list(ts_node_type(ts_node_child(assignment, i)), read_write_operators)) {
+        if (kind_in_exact_set(ts_node_type(ts_node_child(assignment, i)), read_write_operators)) {
             return true;
         }
     }
@@ -1438,7 +1449,7 @@ static bool is_write_occurrence(CBMExtractCtx *ctx, TSNode node, const CBMLangSp
         }
         bool assignment =
             (spec->assignment_node_types && cbm_kind_in_set(parent, spec->assignment_node_types)) ||
-            cbm_str_in_list(ts_node_type(parent), occurrence->write_nodes);
+            kind_in_exact_set(ts_node_type(parent), occurrence->write_nodes);
         if (ctx->language == CBM_LANG_ELIXIR &&
             strcmp(ts_node_type(parent), "binary_operator") == 0) {
             assignment = elixir_binary_operator_binds(ctx, parent);
@@ -2238,8 +2249,8 @@ static bool binding_is_parameter(CBMExtractCtx *ctx, TSNode node, const CBMLangS
     for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
          parent = climb_parent(cursor, parent)) {
         const char *kind = ts_node_type(parent);
-        if (cbm_str_in_list(kind, common_whole_binding_nodes) ||
-            cbm_str_in_list(kind, occurrence->whole_binding_nodes)) {
+        if (kind_in_exact_set(kind, common_whole_binding_nodes) ||
+            kind_in_exact_set(kind, occurrence->whole_binding_nodes)) {
             return true;
         }
         if (spec->function_node_types && cbm_kind_in_set(parent, spec->function_node_types)) {

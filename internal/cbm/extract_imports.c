@@ -2102,9 +2102,18 @@ static void parse_rust_imports(CBMExtractCtx *ctx) {
 
 // Find the path node inside a preproc_include/preproc_import node.
 static TSNode find_include_path_node(TSNode node) {
-    static const char *const path_kinds[] = {"string_literal", "system_lib_string", NULL};
     TSNode path_node = ts_node_child_by_field_name(node, TS_FIELD("path"));
-    return ts_node_is_null(path_node) ? cbm_find_child_by_kinds(node, path_kinds) : path_node;
+    if (ts_node_is_null(path_node)) {
+        uint32_t nc = ts_node_child_count(node);
+        for (uint32_t j = 0; j < nc; j++) {
+            TSNode c = ts_node_child(node, j);
+            const char *ck = ts_node_type(c);
+            if (strcmp(ck, "string_literal") == 0 || strcmp(ck, "system_lib_string") == 0) {
+                return c;
+            }
+        }
+    }
+    return path_node;
 }
 
 // Strip angle brackets from a system include path (<stdio.h> → stdio.h).

@@ -9,7 +9,6 @@
 #include "foundation/log.h" // cbm_log_error
 #include "discover/test_conventions.h"
 #include "foundation/sha256.h"
-#include "foundation/str_util.h"
 #include "foundation/mem_core.h" // cbm_realloc/cbm_free -- walk_defs stack
 #include "extract_node_stack.h"
 #include "resolve_stats.h"
@@ -5906,7 +5905,12 @@ static bool is_builtin_type(const char *name) {
         "UInt64",    "Float",      "Double",    "String",  "Bool",    "Boolean",   "Byte",
         "Short",     "Long",       "Char",      "Unit",    "Void",    "Any",       "Nothing",
         "Dynamic",   NULL};
-    return cbm_str_in_list(name, builtins);
+    for (const char **b = builtins; *b; b++) {
+        if (strcmp(name, *b) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 // Clean a type name: strip *, &, [], ..., generics
@@ -8389,15 +8393,15 @@ static const char *py_type_param_names(CBMArena *a, TSNode node, const char *sou
     return at ? out : NULL;
 }
 
-static const char *jvm_type_param_kinds[] = {"type_parameter", NULL};
+static const char *type_param_list_names(CBMArena *a, TSNode list, const char *source);
 
 /* Java: the names a class, interface, record, method or constructor
  * declares in its type parameter list (`<K, V extends Base>`), '|'-joined, or
  * NULL. A type_parameter's name is its first type_identifier (annotations may
  * precede it). */
 static const char *java_type_param_names(CBMArena *a, TSNode node, const char *source) {
-    TSNode list = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
-    return cbm_type_param_list_names(a, list, source, jvm_type_param_kinds, NULL);
+    return type_param_list_names(a, ts_node_child_by_field_name(node, TS_FIELD("type_parameters")),
+                                 source);
 }
 
 /* Kotlin: the same for a class, interface, object or function (`class
@@ -8406,8 +8410,55 @@ static const char *java_type_param_names(CBMArena *a, TSNode node, const char *s
  * its first type_identifier (modifiers such as `reified` or `out` precede
  * it). */
 static const char *kotlin_type_param_names(CBMArena *a, TSNode node, const char *source) {
-    return cbm_type_param_list_names(a, cbm_find_child_by_kind(node, "type_parameters"), source,
-                                     jvm_type_param_kinds, NULL);
+    uint32_t nc = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_named_child(node, i);
+        if (strcmp(ts_node_type(c), "type_parameters") == 0) {
+            return type_param_list_names(a, c, source);
+        }
+    }
+    return NULL;
+}
+
+/* A type parameter list's names, '|'-joined, or NULL (a NULL list: none). */
+static const char *type_param_list_names(CBMArena *a, TSNode list, const char *source) {
+    uint32_t n = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    /* Two passes over the list (length, then copy): every parameter, no cap. */
+    size_t total = 0;
+    char *out = NULL;
+    size_t at = 0;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass == 1) {
+            out = total ? (char *)cbm_arena_alloc(a, total) : NULL;
+            if (!out) {
+                return NULL;
+            }
+        }
+        for (uint32_t i = 0; i < n; i++) {
+            TSNode param = ts_node_named_child(list, i);
+            uint32_t m = ts_node_named_child_count(param);
+            for (uint32_t k = 0; k < m; k++) {
+                TSNode c = ts_node_named_child(param, k);
+                const char *kind = ts_node_type(c);
+                if (strcmp(kind, "type_identifier") != 0 && strcmp(kind, "identifier") != 0) {
+                    continue;
+                }
+                size_t len = ts_node_end_byte(c) - ts_node_start_byte(c);
+                if (pass == 0) {
+                    total += len + 1;
+                } else {
+                    if (at) {
+                        out[at++] = '|';
+                    }
+                    memcpy(out + at, source + ts_node_start_byte(c), len);
+                    at += len;
+                }
+                break;
+            }
+        }
+    }
+    out[at] = '\0';
+    return at ? out : NULL;
 }
 
 /* ── Facts only the declared-type scope step reads (CBMDefTypeFacts) ── */
@@ -8487,16 +8538,32 @@ static void tf_names_node(tf_names_t *b, TSNode node, const char *source) {
     }
 }
 
+/* A type parameter's name when the grammar gives it no `name` field: its
+ * first type_identifier or identifier child. An unnamed parameter with a
+ * default (`template <class = Foo>`) has none: that child is the default
+ * type, which read as the name made Box<Bar> substitute Bar for Foo. */
 TSNode cbm_type_param_child_name(TSNode param) {
-    static const char *const name_kinds[] = {"type_identifier", "identifier", NULL};
     if (!ts_node_is_null(ts_node_child_by_field_name(param, TS_FIELD("default_type")))) {
         return (TSNode){0};
     }
-    return cbm_find_child_by_kinds(param, name_kinds);
+    uint32_t n = ts_node_named_child_count(param);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode ch = ts_node_named_child(param, i);
+        const char *k = ts_node_type(ch);
+        if (strcmp(k, "type_identifier") == 0 || strcmp(k, "identifier") == 0) {
+            return ch;
+        }
+    }
+    return (TSNode){0};
 }
 
-const char *cbm_type_param_list_names(CBMArena *a, TSNode list, const char *source,
-                                      const char **param_kinds, const char *unnamed) {
+/* A template parameter list's names in declaration order, '|'-joined, or NULL.
+ * A parameter of a kind in `param_kinds` is named by its `name` field (or
+ * cbm_type_param_child_name); any other parameter, or an unnamed one, is
+ * `unnamed`, so positions stay aligned with explicit arguments
+ * (`f<3, Foo>()` binds Foo to the second name). */
+static const char *cpp_type_param_list_names(CBMArena *a, TSNode list, const char *source,
+                                             const char **param_kinds, const char *unnamed) {
     tf_names_t b = {.a = a};
     uint32_t n = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
     for (uint32_t i = 0; i < n; i++) {
@@ -8518,7 +8585,10 @@ const char *cbm_type_param_list_names(CBMArena *a, TSNode list, const char *sour
     return b.len ? b.buf : NULL;
 }
 
-const char *cbm_cpp_template_param_names(CBMArena *a, TSNode node, const char *source) {
+/* C/C++: the parameter names of the template header directly around a def
+ * (`template <class TARGET> TARGET &Cast()`), "?" for a non-type or unnamed
+ * one; NULL outside a template. */
+static const char *cpp_template_param_names(CBMArena *a, TSNode node, const char *source) {
     static const char *param_kinds[] = {"type_parameter_declaration",
                                         "optional_type_parameter_declaration",
                                         "variadic_type_parameter_declaration", NULL};
@@ -8528,7 +8598,7 @@ const char *cbm_cpp_template_param_names(CBMArena *a, TSNode node, const char *s
         return NULL;
     }
     TSNode params = ts_node_child_by_field_name(decl, TS_FIELD("parameters"));
-    return cbm_type_param_list_names(a, params, source, param_kinds, "?");
+    return cpp_type_param_list_names(a, params, source, param_kinds, "?");
 }
 
 enum { TF_BIND_DEPTH = 64 }; /* statement and pattern nesting the binders follow */
@@ -8947,29 +9017,6 @@ static const char *py_body_global_names(CBMArena *a, TSNode node, const char *so
     return out.len ? out.buf : NULL;
 }
 
-typedef const char *(*type_param_reader_fn)(CBMArena *a, TSNode node, const char *source);
-
-static const struct {
-    CBMLanguage lang;
-    type_param_reader_fn read;
-} TYPE_PARAM_READERS[] = {
-    {CBM_LANG_PYTHON, py_type_param_names},        {CBM_LANG_GO, go_type_param_names},
-    {CBM_LANG_JAVA, java_type_param_names},        {CBM_LANG_CPP, cbm_cpp_template_param_names},
-    {CBM_LANG_CUDA, cbm_cpp_template_param_names}, {CBM_LANG_KOTLIN, kotlin_type_param_names},
-};
-
-void cbm_def_set_type_param_facts(CBMArena *a, CBMDefinition *def, TSNode node, const char *source,
-                                  CBMLanguage lang) {
-    for (size_t i = 0; i < sizeof(TYPE_PARAM_READERS) / sizeof(TYPE_PARAM_READERS[0]); i++) {
-        if (TYPE_PARAM_READERS[i].lang == lang) {
-            def_set_type_params(a, def, TYPE_PARAM_READERS[i].read(a, node, source));
-        }
-    }
-    if (lang == CBM_LANG_PYTHON) {
-        def_set_global_names(a, def, py_body_global_names(a, node, source));
-    }
-}
-
 /* Make: a rule names several targets (`up down: deps`), each a goal
  * `make <target>` runs. The rule's definition carries the first target;
  * every further one gets a definition of its own over the same rule span --
@@ -9350,7 +9397,18 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     // Decorators + route extraction from decorator AST
     def.decorators = extract_decorators(a, node, ctx->source, ctx->language, spec);
     extract_route_from_decorators(a, node, ctx->source, spec, &def.route_path, &def.route_method);
-    cbm_def_set_type_param_facts(a, &def, node, ctx->source, ctx->language);
+    if (ctx->language == CBM_LANG_PYTHON) {
+        def_set_type_params(a, &def, py_type_param_names(a, node, ctx->source));
+        def_set_global_names(a, &def, py_body_global_names(a, node, ctx->source));
+    } else if (ctx->language == CBM_LANG_GO) {
+        def_set_type_params(a, &def, go_type_param_names(a, node, ctx->source));
+    } else if (ctx->language == CBM_LANG_JAVA) {
+        def_set_type_params(a, &def, java_type_param_names(a, node, ctx->source));
+    } else if (ctx->language == CBM_LANG_KOTLIN) {
+        def_set_type_params(a, &def, kotlin_type_param_names(a, node, ctx->source));
+    } else if (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) {
+        def_set_type_params(a, &def, cpp_template_param_names(a, node, ctx->source));
+    }
 
     // Rust: cfg-gated twins (#[cfg(windows)] fn f / #[cfg(not(windows))] fn f)
     // keep the plain QN: they are variants of ONE definition, and the graph
@@ -11925,7 +11983,18 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
 
     def.decorators = extract_decorators(a, child, ctx->source, ctx->language, spec);
     extract_route_from_decorators(a, child, ctx->source, spec, &def.route_path, &def.route_method);
-    cbm_def_set_type_param_facts(a, &def, child, ctx->source, ctx->language);
+    if (ctx->language == CBM_LANG_PYTHON) {
+        def_set_type_params(a, &def, py_type_param_names(a, child, ctx->source));
+        def_set_global_names(a, &def, py_body_global_names(a, child, ctx->source));
+    } else if (ctx->language == CBM_LANG_GO) {
+        def_set_type_params(a, &def, go_type_param_names(a, child, ctx->source));
+    } else if (ctx->language == CBM_LANG_JAVA) {
+        def_set_type_params(a, &def, java_type_param_names(a, child, ctx->source));
+    } else if (ctx->language == CBM_LANG_KOTLIN) {
+        def_set_type_params(a, &def, kotlin_type_param_names(a, child, ctx->source));
+    } else if (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) {
+        def_set_type_params(a, &def, cpp_template_param_names(a, child, ctx->source));
+    }
     const char *client_path = NULL;
     const char *client_method = NULL;
     /* Retrofit services must be interfaces; Pippo and Rapidoid put the path in

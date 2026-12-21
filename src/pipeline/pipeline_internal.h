@@ -1709,14 +1709,6 @@ int cbm_pipeline_pass_similarity(cbm_pipeline_ctx_t *ctx);
 /* Pre-dump pass: SEMANTICALLY_RELATED edges via algorithmic embeddings.
  * Opt-in: only runs when CBM_SEMANTIC_ENABLED=1. */
 int cbm_pipeline_pass_semantic_edges(cbm_pipeline_ctx_t *ctx);
-typedef enum {
-    CBM_SEM_PATTERN_BODY,
-    CBM_SEM_PATTERN_CALLEE,
-    CBM_SEM_PATTERN_DECORATOR,
-    CBM_SEM_PATTERN_NAME,
-} cbm_sem_pattern_source_t;
-int cbm_sem_inject_pattern_rules(cbm_sem_pattern_source_t source, const char *text, char **tokens,
-                                 int count, int max_tokens);
 
 /* Pre-dump pass: interprocedural complexity propagation (Tier B).
  * Propagates per-function loop_depth along CALLS edges into a transitive

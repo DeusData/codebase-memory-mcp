@@ -1095,18 +1095,43 @@ void cbm_shutdown(void) {
 
 // --- Bottleneck call-name classification (language-agnostic heuristics) ---
 
+// Case-insensitive equality for short callee names.
+static bool name_ieq(const char *a, const char *b) {
+    for (; *a && *b; a++, b++) {
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) {
+            return false;
+        }
+    }
+    return *a == '\0' && *b == '\0';
+}
+
+static bool name_in_set(const char *name, const char *const *set) {
+    for (const char *const *s = set; *s; s++) {
+        if (name_ieq(name, *s)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Linear-scan / membership calls: a hit inside a loop is the textbook hidden
 // O(n^2) (cf. Olivo et al., PLDI'15) that syntactic loop-depth alone misses.
-static const char *const linear_scan_names[] = {
-    "find",    "indexof", "contains", "includes",  "search", "lookup", "strstr", "strchr",
-    "strrchr", "memchr",  "find_if",  "findindex", "count",  "index",  NULL};
+static bool is_linear_scan_name(const char *n) {
+    static const char *const set[] = {"find",    "indexof",   "contains", "includes", "search",
+                                      "lookup",  "strstr",    "strchr",   "strrchr",  "memchr",
+                                      "find_if", "findindex", "count",    "index",    NULL};
+    return name_in_set(n, set);
+}
 
 // Allocation / growable-append calls: repeated inside a loop is the classic
 // accidental reallocation / string-concat O(n^2). Names are deliberately
 // conservative; meaningless in some languages → simply never matches there.
-static const char *const alloc_names[] = {
-    "malloc",       "calloc", "realloc", "strdup",  "strndup", "append",   "push_back",
-    "emplace_back", "concat", "strcat",  "strncat", "push",    "pushback", NULL};
+static bool is_alloc_name(const char *n) {
+    static const char *const set[] = {"malloc",  "calloc",    "realloc",      "strdup", "strndup",
+                                      "append",  "push_back", "emplace_back", "concat", "strcat",
+                                      "strncat", "push",      "pushback",     NULL};
+    return name_in_set(n, set);
+}
 
 // Extract the receiver identifier from a def's receiver text — Go's
 // "(s *Store)" / "(s Store)" → "s". Stores the identifier start in *out and
@@ -4906,10 +4931,10 @@ static CBMFileResult *extract_file_ex_body(
                 has_guarded[best] = true; // a self-call guarded by some conditional
             }
         }
-        if (in_loop && cbm_str_in_list_nocase(callee_short, linear_scan_names)) {
+        if (in_loop && is_linear_scan_name(callee_short)) {
             d->linear_scan_in_loop++; // hidden O(n^2): linear scan inside a loop
         }
-        if (in_loop && cbm_str_in_list_nocase(callee_short, alloc_names)) {
+        if (in_loop && is_alloc_name(callee_short)) {
             d->alloc_in_loop++; // repeated allocation/append inside a loop
         }
     }
