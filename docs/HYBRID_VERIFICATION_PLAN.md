@@ -6,7 +6,7 @@ This document describes proposed work and acceptance checks. [Hybrid verificatio
 
 ## Qualification record
 
-The draft now includes an experimental Core profile, opt-in JSON suggestions across fourteen tools, generation pins, a two-index CLI comparison, batch-local graph sharing and a Lens import view. See the [usage guide](HYBRID_VERIFICATION.md#prepare-a-check-during-exploration) for the available controls. No legacy tool is retired.
+The draft now includes an experimental Core profile, opt-in JSON suggestions across fourteen tools, generation pins, a two-index CLI comparison, batch-local graph sharing and explicit Lens import, replay and comparison controls. See the [usage guide](HYBRID_VERIFICATION.md#prepare-a-check-during-exploration) for the available controls. No legacy tool is retired.
 
 ### Deterministic checks
 

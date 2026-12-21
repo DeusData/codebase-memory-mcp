@@ -201,7 +201,7 @@ function ArchitectureWorkspace({ projectName, overview, loading = false, error, 
             <nav className="atlas-arch-tabs" aria-label={text.navigation}>{ARCHITECTURE_VIEWS.map(view =>
                 <button className="atlas-arch-tab" key={view} aria-pressed={place.view === view || (view === 'overview' && ['dependencies', 'entryPoints'].includes(place.view))} data-view={view}
                     onClick={() => { if (view !== place.view) onSelectionEvidence?.(undefined); setView(view); }}>{text.views[view]}</button>)}
-                <VerificationEvidence project={projectName} generation={graphGeneration} />
+                <VerificationEvidence project={projectName} generation={graphGeneration} onNavigate={onNavigate} />
             </nav>
         </div>
         {systemView && projectName ? <Suspense fallback={<div role="status"><Empty>Preparing system analysis…</Empty></div>}><SystemArchitecture

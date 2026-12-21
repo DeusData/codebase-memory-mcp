@@ -536,7 +536,15 @@ A checked proof or refutation adds a `PROVEN_BY` or `REFUTED_BY` edge. Its targe
 
 The overlay is built from live checks and replays. It is absent by default and adds nothing to stored graph traversals or centrality calculations. Historical export requests reject the overlay option.
 
-In Lens open **Architecture → Verification** and paste the CLI result or MCP structured result from a run with `overlay` enabled. Imports are limited to 2 MiB. Select a claim to inspect its status, reported replay, prerequisites and consumers. Use `claim_id` with a live manifest for full evidence about one claim. Matching identifiers do not authenticate pasted results. Replay the original request and certificate with the native checker for independent confirmation. Closing the dialog clears the import.
+In Lens open **Architecture → Verification** and select a review mode.
+
+* **Inspect saved report** accepts a CLI result or MCP structured result with `overlay` enabled, up to 2 MiB. Inspection stays in the browser. Matching identifiers do not authenticate pasted results.
+* **Replay certificate** accepts the original verify arguments as JSON. Set `action` to `replay`, supply the certificate and remove any search hint. Inspect the returned verdict, status and reason. A replay can confirm a counterexample.
+* **Compare revisions** accepts a `compare` request with `base_source` and a candidate, or two manifest strings as in the [example above](#check-or-compare-manifests-without-saving-runs). Set `overlay` on the candidate for the dependency view.
+
+Only the two native actions submit arguments to the Lens server. Keep the complete RPC request under 1 MiB. Put the active project on the outer request and pin each indexed claim to the current `expected_generation`, including claims in both manifests. Use the CLI for separate projects, larger requests or durable ledger writes. Changing modes or snapshots clears the form. Cancel stops waiting for the response.
+
+Select a claim to inspect status, reported replay, prerequisites and consumers. Follow **Root blocker** to the first failing dependency reported by the checker. Use `claim_id` for one detailed result. **Open source** is available for a relative file and line in that detail when both the report and the detail match the active project and store generation. Closing the dialog clears the report.
 
 ### Export saved evidence
 
