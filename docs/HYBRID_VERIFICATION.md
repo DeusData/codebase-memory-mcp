@@ -26,6 +26,13 @@ With the producer, add `"suggest_verify":true` and `"format":"json"` to an ordin
 
 `expected_generation` on indexed source and graph requests checks the store generation while reading the snapshot. Use the store generation from the matching discovery result. The index timestamp identifies a different value. On mismatch, repeat discovery and review the new selection. A replay additionally needs the original certificate and its exact binding.
 
+### Turn other evidence into reviewed claims
+
+* Use `query_graph` to enumerate a bounded set of candidates. Preserve the query and generation, resolve every continuation and check for saturation. If the set is incomplete, report the gap. A universal rule requires a complete selector domain.
+* Use `search_code` to find assert statements and documented invariants. Read the surrounding branch, error paths and intended domain. Translate a requirement only after reviewing its meaning.
+* Treat `ingest_traces` observations as examples for investigating witnesses. A missing observation cannot prove the absence of a path. Ingestion remains a separate explicit write.
+* Use the read mode of `manage_adr` to locate a reviewed boundary decision. Assign a stable claim ID and keep the ADR reference alongside the manifest. Review policy edits independently. Verification never edits an ADR.
+
 ## Try a proof
 
 Save this request as `limit.json`. The function returns the smaller of two signed integers.

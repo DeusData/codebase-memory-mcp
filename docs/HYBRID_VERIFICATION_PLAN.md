@@ -6,7 +6,7 @@ This document describes proposed work and acceptance checks. [Hybrid verificatio
 
 ## Qualification record
 
-The draft now includes an experimental Core profile, opt-in JSON templates on three discovery tools, generation pins, a two-index CLI comparison, batch-local graph sharing and a Lens import view. See the [usage guide](HYBRID_VERIFICATION.md#prepare-a-check-during-exploration) for the available controls. No legacy tool is retired.
+The draft now includes an experimental Core profile, opt-in JSON suggestions across ten discovery tools, generation pins, a two-index CLI comparison, batch-local graph sharing and a Lens import view. See the [usage guide](HYBRID_VERIFICATION.md#prepare-a-check-during-exploration) for the available controls. No legacy tool is retired.
 
 ### Deterministic checks
 
@@ -21,16 +21,31 @@ The same cases in reverse order under Core produced identical results to the def
 
 ### Discovery footprint
 
-Run `python3 scripts/measure-verification-discovery.py build/c/codebase-memory-mcp build/c/codebase-memory-mcp-replay`. The output includes timestamp, platform, binary digests and per-tool bytes. The table records compact UTF-8 JSON bytes excluding the RPC envelope for the producer at `2e110a61a` on macOS ARM64, 2026-12-21. The final column simulates adding the load annotation to verify. Actual clients decide what to load.
+Run `python3 scripts/measure-verification-discovery.py build/c/codebase-memory-mcp build/c/codebase-memory-mcp-replay`. The output includes timestamp, platform, binary digests and per-tool bytes. The table records compact UTF-8 JSON bytes excluding the RPC envelope for the producer with the discovery changes in `c89061902` on macOS ARM64, 2026-12-21. The final column simulates adding the load annotation to verify. Actual clients decide what to load.
 
 | Profile | Tools | Initialize | Tool list | Upfront array | With verify upfront |
 |---|---:|---:|---:|---:|---:|
-| Default | 18 | 1,477 | 23,227 | 5,537 | 6,836 |
-| Analysis | 14 | 1,013 | 18,380 | 5,537 | 6,836 |
-| Scout | 8 | 616 | 10,236 | 5,465 | Unavailable |
-| Core | 11 | 577 | 15,560 | 5,537 | 6,836 |
+| Default | 18 | 1,477 | 23,236 | 5,573 | 6,872 |
+| Analysis | 14 | 1,013 | 18,389 | 5,573 | 6,872 |
+| Scout | 8 | 616 | 10,080 | 5,465 | Unavailable |
+| Core | 11 | 577 | 15,584 | 5,573 | 6,872 |
 
-These measurements do not measure agent selection, explanation quality, task success or session tokens. The paired evaluation, independent rule review and platform gates below still apply. The remaining tool integrations in section 3 are proposals.
+These measurements do not measure agent selection, explanation quality, task success or session tokens. The paired evaluation, independent rule review and platform gates below still apply. The guidance for query selection, literal search, observations and ADRs below describes manual workflows. Automatic import and evidence linking are open.
+
+### Paired agent study
+
+Run `python3 scripts/score-verification-sessions.py trials.jsonl` after recording the four conditions defined in section 7. Use one JSON object per trial. Collect results from isolated sessions, randomize presentation with a recorded seed and blind the grader to condition. Attach the grade only after scoring the answer independently. Never record private prompts or source in the metrics file. Use stable IDs for the frozen inputs.
+
+| Fields | Meaning |
+|---|---|
+| `task`, `seed`, `arm` | Task ID, integer seed and one of A, B, C or D. Include each condition exactly once per task and seed. |
+| `model`, `settings`, `dataset`, `prompt`, `machine`, `temperature` | Matching identifiers across the four conditions. Temperature denotes cold or warm process state. Include sampling settings in the settings ID. |
+| `should_verify`, `correct`, `incorrect_decision` | Booleans for applicability, end-to-end task correctness and any incorrect decisive claim. Grade abstention according to the frozen task rubric. |
+| `calls`, `retries`, `verify_calls`, `first_valid` | Total tool attempts including retries, repeat attempts, checker attempts and validity of the first checker request. Use null when the checker was never called. |
+| `tokens`, `elapsed_ms`, `cpu_ms`, `peak_rss` | Whole-session token count, elapsed and CPU milliseconds, peak resident bytes. Use identical accounting in all conditions. |
+| `explanation_score` | Optional independent grade normalized to [0, 1]. Missing grades are excluded and the sample count is reported. |
+
+The scorer reports observed proportions with Wilson intervals, individual incorrect decisions, regressions on ordinary tasks relative to A, total tokens divided by correct tasks, and nearest-rank percentiles. Treat intervals as descriptive when trials share a repository or task. Repeat the experiment separately with upfront loading enabled to isolate its impact. The synthetic rows in `tests/test_verify_sessions.py` exercise accounting only. No agent success rate has been measured yet.
 
 ## 1. Establish the baseline and clear release blockers
 
