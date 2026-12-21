@@ -2388,6 +2388,54 @@ TEST(ui_server_rpc_rejects_duplicate_adr_arguments) {
     PASS();
 }
 
+TEST(ui_server_rpc_verification_review) {
+    th_server_t ts;
+    ASSERT_EQ(th_server_start(&ts), 0);
+    /* Keep an original HV1 proof as a compatibility fixture. The browser
+     * supplies the exact source and proof, never a request to find a proof. */
+    static const struct {
+        const char *args;
+        int status;
+        const char *match;
+    } cases[] = {
+        {"{\"action\":\"replay\",\"language\":\"c\",\"symbol\":\"f\","
+         "\"source\":\"int f(int x){return x;}\",\"ensures\":\"result==x\","
+         "\"certificate\":\"HV1.12da8208e6ee82e28c0289a4490b8f8e9d0c37fdd0e0a8243505bccf6ae5ebf2."
+         "HV110178010000000001R0000R0:P00000000S02C1004C1005\"}",
+         200, "\"replay\":true"},
+        {"{\"action\":\"compare\",\"base_source\":\"int f(int x){return x;}\","
+         "\"language\":\"c\",\"symbol\":\"f\",\"source\":\"int f(int x){return 0;}\","
+         "\"ensures\":\"result==x\"}",
+         200, "DISPROVEN"},
+        {"{\"action\":\"check\"}", 403, NULL},
+        {"{\"action\":\"replay\"}", 403, NULL},
+        {"{\"action\":\"replay\",\"action\":\"check\",\"certificate\":\"x\"}", 403, NULL},
+        {"{\"action\":\"compare\",\"ledger\":\"not-allowed\"}", 403, NULL},
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+        char body[1024], req[2048], reply[16384];
+        snprintf(body, sizeof(body),
+                 "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+                 "\"params\":{\"name\":\"verify\",\"arguments\":%s}}",
+                 cases[i].args);
+        snprintf(req, sizeof(req),
+                 "POST /rpc HTTP/1.1\r\nContent-Type: application/json\r\n"
+                 "Content-Length: %zu\r\n\r\n%s",
+                 strlen(body), body);
+        if (th_http(cbm_http_server_port(ts.srv), req, reply, sizeof(reply)) <= 0 ||
+            th_status(reply) != cases[i].status ||
+            (cases[i].match && !strstr(reply, cases[i].match))) {
+            printf("Verification RPC case %zu expected HTTP %d and %s\n", i, cases[i].status,
+                   cases[i].match ? cases[i].match : "no dispatch");
+            ok = false;
+        }
+    }
+    th_server_stop(&ts);
+    ASSERT(ok);
+    PASS();
+}
+
 TEST(ui_server_rpc_allows_only_ui_read_tools) {
     th_server_t ts;
     ASSERT_EQ(th_server_start(&ts), 0);
@@ -4499,6 +4547,7 @@ SUITE(httpd) {
     RUN_TEST(ui_server_rejects_foreign_and_null_origins);
     RUN_TEST(ui_server_mutations_require_json_content_type);
     RUN_TEST(ui_server_rpc_rejects_duplicate_adr_arguments);
+    RUN_TEST(ui_server_rpc_verification_review);
     RUN_TEST(ui_server_rpc_allows_only_ui_read_tools);
     RUN_TEST(ui_server_atlas_routes_are_wired);
     RUN_TEST(ui_server_retained_cache_memory_is_flushed_before_thread_exit);
