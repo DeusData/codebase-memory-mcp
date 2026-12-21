@@ -441,6 +441,50 @@ static bool same_claims(yyjson_val *warm, yyjson_val *fresh) {
     return true;
 }
 
+TEST(verify_ledger_projection_isolation) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "p", "."), CBM_STORE_OK);
+    cbm_node_t n = {.project = "p", .label = "Function"};
+    const char *names[] = {"A", "B", "T"};
+    int64_t ids[3];
+    for (int i = 0; i < 3; i++) {
+        n.name = n.qualified_name = names[i];
+        ids[i] = cbm_store_upsert_node(s, &n);
+        ASSERT(ids[i] > 0);
+    }
+    cbm_edge_t edge = {.project = "p", .source_id = ids[0], .target_id = ids[1], .type = "CALLS"};
+    ASSERT(cbm_store_insert_edge(s, &edge) > 0);
+    edge.target_id = ids[2];
+    ASSERT(cbm_store_insert_edge(s, &edge) > 0);
+    edge.type = "USAGE";
+    ASSERT(cbm_store_insert_edge(s, &edge) > 0);
+    const char *input = "{\"run\":\"isolation\",\"claims\":["
+                        "{\"id\":\"a\",\"request\":{\"action\":\"check\",\"rule\":\"no_path\","
+                        "\"edge_type\":\"CALLS\","
+                        "\"scope\":\"{\\\"from\\\":[\\\"T\\\"],\\\"to\\\":[\\\"A\\\"],"
+                        "\\\"exclude\\\":[\\\"B\\\"]}\"}},"
+                        "{\"id\":\"b\",\"request\":{\"action\":\"check\",\"rule\":\"no_path\","
+                        "\"edge_type\":\"CALLS\",\"from\":\"A\",\"to\":\"B\"}},"
+                        "{\"id\":\"c\",\"request\":{\"action\":\"check\",\"rule\":\"no_path\","
+                        "\"edge_type\":\"CALLS\",\"from\":\"T\",\"to\":\"A\"}},"
+                        "{\"id\":\"d\",\"request\":{\"action\":\"check\",\"rule\":\"no_path\","
+                        "\"edge_type\":\"USAGE\",\"from\":\"A\",\"to\":\"B\"}}]}";
+    const char *error = NULL;
+    char *result = hv_live_batch(s, "p", input, NULL, NULL, &error);
+    ASSERT_NOT_NULL(result);
+    yyjson_doc *doc = yyjson_read(result, strlen(result), 0);
+    yyjson_val *score = yyjson_obj_get(yyjson_doc_get_root(doc), "scorecard");
+    bool valid = counted(score, "proven", 3) && counted(score, "refuted", 1);
+    bool shared = counted(score, "projection_loads", 2) && counted(score, "projection_reuses", 2);
+    yyjson_doc_free(doc);
+    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    cbm_store_close(s);
+    ASSERT(valid);
+    ASSERT(shared);
+    PASS();
+}
+
 TEST(verify_ledger_graph_edit_matches_clean_run) {
     char *dir = th_mktempdir("cbm_hv");
     ASSERT_NOT_NULL(dir);
@@ -648,6 +692,7 @@ TEST(verify_ledger_scorecard_drift_and_missing_cache) {
 }
 
 SUITE(verify_ledger) {
+    RUN_TEST(verify_ledger_projection_isolation);
     RUN_TEST(verify_ledger_graph_edit_matches_clean_run);
     RUN_TEST(verify_ledger_scorecard_cold_warm_and_mutations);
     RUN_TEST(verify_ledger_scorecard_drift_and_missing_cache);

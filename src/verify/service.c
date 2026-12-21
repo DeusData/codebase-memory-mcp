@@ -782,9 +782,12 @@ static char *source_request(cbm_store_t *store, const char *project, yyjson_val 
     return result;
 }
 
-static char *request(cbm_store_t *store, const char *project, yyjson_val *obj, const char *args) {
+static char *request(cbm_store_t *store, const char *project, yyjson_val *obj, const char *args,
+                     hv_graph_batch *batch) {
     const char *action = field(obj, "action"), *cert = field(obj, "certificate");
     bool graph = field(obj, "rule") != NULL;
+    if (!graph && !hv_graph_release(batch))
+        return unknown("checker_error", "Failed to release graph snapshot");
     if (!same_field_set(obj, graph) || (field(obj, "format") && !eq(field(obj, "format"), "json")))
         return unknown("input_error", "expected unique string fields for one verification mode");
     if (eq(action, "capabilities")) {
@@ -829,14 +832,19 @@ static char *request(cbm_store_t *store, const char *project, yyjson_val *obj, c
         return source_request(store, project, obj);
     if (!project || !store || eq(action, "compare") || eq(action, "explain"))
         return unknown("input_error", "graph rules require a project and check or replay");
-    return hv_graph_check(store, project, args);
+    return hv_graph_evaluate(store, project, args, batch);
 }
 
 char *cbm_verify(cbm_store_t *store, const char *project, const char *args) {
+    return hv_verify_member(store, project, args, NULL);
+}
+
+char *hv_verify_member(cbm_store_t *store, const char *project, const char *args,
+                       hv_graph_batch *batch) {
     if (!args || strlen(args) > 2 * HV_PUBLIC_CERT_BYTES)
         return unknown("input_error", "request size");
     yyjson_doc *doc = yyjson_read(args, strlen(args), 0);
-    char *out = request(store, project, yyjson_doc_get_root(doc), args);
+    char *out = request(store, project, yyjson_doc_get_root(doc), args, batch);
     yyjson_doc_free(doc);
     return out;
 }

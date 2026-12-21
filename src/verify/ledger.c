@@ -3,6 +3,7 @@
  * checked against this run's request, including the actual source bytes. */
 #include "verify/ledger.h"
 #include "verify/api.h"
+#include "verify/graph.h"
 #include "foundation/compat_fs.h"
 #include "foundation/json_writer.h"
 #include "foundation/sha256.h"
@@ -49,6 +50,7 @@ typedef struct {
     bool overlay, ephemeral;
     yyjson_mut_val *nodes, *edges;
     scorecard score;
+    hv_graph_batch projections;
     int proven, blocked, replayed, exit_code;
     char *generation;
     const char *error;
@@ -460,7 +462,7 @@ static yyjson_doc *verify_request(batch *b, claim *c, const char *certificate) {
              yyjson_mut_obj_add_str(d, req, "certificate", certificate);
     }
     char *args = ok ? yyjson_mut_write_opts(d, 0, cbm_json_writer_allocator(), NULL, NULL) : NULL;
-    char *result = args ? cbm_verify(b->store, b->project, args) : NULL;
+    char *result = args ? hv_verify_member(b->store, b->project, args, &b->projections) : NULL;
     yyjson_doc *response = result ? yyjson_read(result, strlen(result), 0) : NULL;
     cbm_free(CBM_MEM_CLASS_OTHER, result);
     cbm_free(CBM_MEM_CLASS_OTHER, args);
@@ -759,6 +761,8 @@ static bool publish_scorecard(batch *b, yyjson_mut_val *root) {
            yyjson_mut_obj_add_val(d, o, "subjects", s->subjects) &&
            yyjson_mut_obj_add_int(d, o, "unreported_subjects", s->unreported_subjects) &&
            yyjson_mut_obj_add_uint(d, o, "evidence_bytes", b->bytes) &&
+           yyjson_mut_obj_add_uint(d, o, "projection_loads", b->projections.loads) &&
+           yyjson_mut_obj_add_uint(d, o, "projection_reuses", b->projections.reuses) &&
            yyjson_mut_obj_add_int(d, o, "replay_attempts", s->replay_attempts) &&
            yyjson_mut_obj_add_int(d, o, "replay_successes", b->replayed) &&
            yyjson_mut_obj_add_int(d, o, "dependency_invalidations", s->dependency_invalidations) &&
@@ -798,7 +802,8 @@ static char *execute(batch *b, const char *path) {
     if (!baseline(b))
         return NULL;
     b->error = "run_exists_or_write_failed";
-    if ((b->db && !begin_run(b)) || !process_all(b))
+    bool complete = (!b->db || begin_run(b)) && process_all(b);
+    if (!hv_graph_release(&b->projections) || !complete)
         return NULL;
     b->error = "publication_failed";
     if (b->ephemeral && !yyjson_mut_obj_add_bool(b->out, root, "ephemeral", true))

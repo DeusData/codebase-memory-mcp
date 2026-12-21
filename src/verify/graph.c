@@ -61,6 +61,32 @@ typedef struct {
     hv_graph_evidence evidence;
 } graph_run;
 
+/* The statement pins the same read snapshot for adjacent graph claims only.
+ * Never key a cache by a generation counter alone. Direct inserts need not
+ * advance it. The batch owns exactly one immutable set of rows. */
+typedef struct hv_projection_data {
+    sqlite3_stmt *anchor;
+    char type[QN_BYTES + 1], project[QN_BYTES + 1], generation[64];
+    uint32_t n, m;
+    vertex *nodes;
+    char *names;
+    hv_arc *arcs;
+} projection_data;
+
+bool hv_graph_release(hv_graph_batch *batch) {
+    projection_data *p = batch ? batch->data : NULL;
+    if (!p)
+        return true;
+    batch->data = NULL;
+    bool ok = sqlite3_step(p->anchor) == SQLITE_DONE;
+    ok = sqlite3_finalize(p->anchor) == SQLITE_OK && ok;
+    cbm_free(CBM_MEM_CLASS_OTHER, p->nodes);
+    cbm_free(CBM_MEM_CLASS_OTHER, p->names);
+    cbm_free(CBM_MEM_CLASS_OTHER, p->arcs);
+    cbm_free(CBM_MEM_CLASS_OTHER, p);
+    return ok;
+}
+
 static bool fail(graph_run *r, const char *status, const char *reason) {
     r->status = status;
     r->reason = reason;
@@ -383,6 +409,11 @@ static bool save_node(graph_run *r, uint32_t i, sqlite3_stmt *st) {
     r->nodes[i] = (vertex){id, (uint32_t)r->names_len};
     memcpy(r->names + r->names_len, name, len + 1);
     r->names_len += len + 1;
+    return true;
+}
+
+static bool resolve_target(graph_run *r, uint32_t i) {
+    const char *name = node_name(r, i);
     const char *targets[] = {r->args.from, r->args.to, r->args.via};
     uint32_t *indices[] = {&r->g.from, &r->g.to, &r->g.via};
     for (int j = 0; j < 3; j++) {
@@ -423,9 +454,9 @@ static bool save_edge(graph_run *r, uint32_t i, sqlite3_stmt *st) {
 
 static bool prepare(sqlite3 *db, graph_run *r, const char *sql, sqlite3_stmt **out) {
     return sqlite3_prepare_v2(db, sql, -1, out, NULL) == SQLITE_OK &&
-           sqlite3_bind_text(*out, 1, r->project, -1, SQLITE_STATIC) == SQLITE_OK &&
+           sqlite3_bind_text(*out, 1, r->project, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
            (sqlite3_bind_parameter_count(*out) < 2 ||
-            sqlite3_bind_text(*out, 2, r->args.type, -1, SQLITE_STATIC) == SQLITE_OK);
+            sqlite3_bind_text(*out, 2, r->args.type, -1, SQLITE_TRANSIENT) == SQLITE_OK);
 }
 
 static bool read_rows(sqlite3 *db, graph_run *r, bool edges) {
@@ -459,14 +490,18 @@ static bool read_projection(sqlite3 *db, graph_run *r, sqlite3_stmt *anchor) {
     r->g.arcs = cbm_alloc(CBM_MEM_CLASS_OTHER, r->g.m * sizeof(*r->g.arcs));
     if (!r->nodes || !r->g.arcs)
         return unavailable(r);
+    return read_rows(db, r, false) && read_rows(db, r, true);
+}
+
+static bool resolve_endpoints(graph_run *r) {
     r->g.from = r->g.to = r->g.via = UINT32_MAX;
-    if (!read_rows(db, r, false))
-        return false;
+    if (r->args.from || r->args.to || r->args.via)
+        for (uint32_t i = 0; i < r->g.n; i++)
+            if (!resolve_target(r, i))
+                return false;
     if ((r->args.from && r->g.from >= r->g.n) || (r->args.to && r->g.to >= r->g.n) ||
         (r->args.via && r->g.via >= r->g.n))
         return fail(r, "unavailable", "Qualified name absent from this project");
-    if (!read_rows(db, r, true))
-        return false;
     if (!r->args.scope && r->g.rule == HV_DIRECT) {
         for (uint32_t i = 0; i < r->g.m; i++)
             if (r->g.arcs[i].dst == r->g.to)
@@ -478,10 +513,27 @@ static bool read_projection(sqlite3 *db, graph_run *r, sqlite3_stmt *anchor) {
 
 /* The count statement stays on SQLITE_ROW throughout all reads. This pins
  * one SQLite read snapshot without opening or closing a caller transaction.
- * Release the snapshot before search and replay. */
-static bool snapshot(cbm_store_t *s, graph_run *r) {
+ * Standalone checks release before search. In a batch, close on a change
+ * of projection or before any non-graph operation. */
+static bool snapshot(cbm_store_t *s, graph_run *r, hv_graph_batch *batch) {
     sqlite3 *db = s ? cbm_store_get_db(s) : NULL;
     if (!db || !sqlite3_get_autocommit(db))
+        return unavailable(r);
+    projection_data *p = batch ? batch->data : NULL;
+    if (p && sqlite3_db_handle(p->anchor) == db && !strcmp(p->project, r->project) &&
+        !strcmp(p->type, r->args.type)) {
+        if (r->args.expected_generation && strcmp(p->generation, r->args.expected_generation))
+            return fail(r, "stale", "Store generation changed since discovery");
+        batch->reuses++;
+        memcpy(r->generation, p->generation, sizeof(r->generation));
+        r->nodes = p->nodes;
+        r->names = p->names;
+        r->g.n = p->n;
+        r->g.m = p->m;
+        r->g.arcs = p->arcs;
+        return true;
+    }
+    if (!hv_graph_release(batch))
         return unavailable(r);
     const char *sql =
         "SELECT (SELECT count(*) FROM (SELECT 1 FROM main.nodes WHERE project=?1 LIMIT ?3)),"
@@ -495,14 +547,48 @@ static bool snapshot(cbm_store_t *s, graph_run *r) {
         cbm_store_generation(s, r->generation, sizeof(r->generation)) == CBM_STORE_OK &&
         (!r->args.expected_generation || !strcmp(r->generation, r->args.expected_generation) ||
          fail(r, "stale", "Store generation changed since discovery")) &&
-        read_projection(db, r, anchor) && sqlite3_step(anchor) == SQLITE_DONE;
+        read_projection(db, r, anchor);
+    if (ok && batch) {
+        batch->loads++;
+        p = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*p));
+        if (p) {
+            batch->data = p;
+            p->anchor = anchor;
+            memcpy(p->project, r->project, strlen(r->project) + 1);
+            memcpy(p->type, r->args.type, strlen(r->args.type) + 1);
+            memcpy(p->generation, r->generation, sizeof(p->generation));
+            p->nodes = r->nodes;
+            p->names = r->names;
+            p->n = r->g.n;
+            p->m = r->g.m;
+            p->arcs = r->g.arcs;
+            return true;
+        }
+    }
+    ok = ok && sqlite3_step(anchor) == SQLITE_DONE;
     if (sqlite3_finalize(anchor) != SQLITE_OK || !ok) {
         if (!r->status)
             unavailable(r);
         return false;
     }
+    return true;
+}
+
+static bool select_projection(graph_run *r, const projection_data *shared) {
+    if (!resolve_endpoints(r))
+        return false;
     bind_projection(r);
-    return !r->args.scope || apply_scope(r);
+    if (!r->args.scope)
+        return true;
+    if (shared) {
+        size_t bytes = (size_t)r->g.m * sizeof(hv_arc);
+        hv_arc *private_arcs = cbm_alloc(CBM_MEM_CLASS_OTHER, bytes);
+        if (!private_arcs)
+            return unavailable(r);
+        memcpy(private_arcs, shared->arcs, bytes);
+        r->g.arcs = private_arcs;
+    }
+    return apply_scope(r);
 }
 
 /* The header binds replay to one claim and projection. Matching the header
@@ -643,6 +729,11 @@ static char *response(const graph_run *r) {
 }
 
 char *hv_graph_check(cbm_store_t *store, const char *project, const char *args) {
+    return hv_graph_evaluate(store, project, args, NULL);
+}
+
+char *hv_graph_evaluate(cbm_store_t *store, const char *project, const char *args,
+                        hv_graph_batch *batch) {
     graph_run run = {.project = project};
     run.g.work = &run.work;
     size_t len = args ? strlen(args) : 0;
@@ -650,16 +741,20 @@ char *hv_graph_check(cbm_store_t *store, const char *project, const char *args) 
     if (!doc || !project || !*project || strlen(project) > QN_BYTES ||
         !parse(&run, yyjson_doc_get_root(doc)))
         fail(&run, "input_error", "Invalid graph rule, endpoints, edge type or certificate");
-    else if (snapshot(store, &run))
+    else if (snapshot(store, &run, batch) && select_projection(&run, batch ? batch->data : NULL))
         verify(&run);
     char *out = response(&run);
     yyjson_doc_free(run.scope.doc);
     cbm_free(CBM_MEM_CLASS_OTHER, run.scope.roles);
     cbm_free(CBM_MEM_CLASS_OTHER, run.certificate);
     cbm_free(CBM_MEM_CLASS_OTHER, run.evidence.path);
-    cbm_free(CBM_MEM_CLASS_OTHER, run.nodes);
-    cbm_free(CBM_MEM_CLASS_OTHER, run.names);
-    cbm_free(CBM_MEM_CLASS_OTHER, run.g.arcs);
+    const projection_data *shared = batch ? batch->data : NULL;
+    if (!shared || shared->nodes != run.nodes) {
+        cbm_free(CBM_MEM_CLASS_OTHER, run.nodes);
+        cbm_free(CBM_MEM_CLASS_OTHER, run.names);
+    }
+    if (!shared || shared->arcs != run.g.arcs)
+        cbm_free(CBM_MEM_CLASS_OTHER, run.g.arcs);
     yyjson_doc_free(doc);
     return out;
 }
