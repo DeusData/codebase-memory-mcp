@@ -54,6 +54,8 @@
 #include "type_registry.h"
 #include "../cbm.h"
 #include "go_lsp.h" /* CBMLSPDef, CBMResolvedCallArray reused across languages */
+/* The JVM member-type walk (CBMJvmMemberWalk), shared with Java. */
+#include "java_lsp.h"
 
 /* Use-kind for `import a.b.c.foo` — tracks whether the import refers to a
  * type, a function/extension, a property, or an object. Determines how
@@ -105,6 +107,10 @@ typedef struct KotlinLSPContext {
     const char *enclosing_class_qn;     /* innermost class/interface/object QN, or NULL */
     const char *enclosing_companion_qn; /* if inside a companion object body */
     const char *enclosing_super_qn;     /* primary super-class QN of current class, or NULL */
+    /* Every direct supertype of the class whose method is being resolved, as
+     * its registered type lists them (enclosing_super_qn is the first): where
+     * `super<T>` finds T. NULL-terminated; NULL when none is known. */
+    const char *const *enclosing_supers;
 
     /* Current `this` and `super` types. */
     const CBMType *this_type;
@@ -156,6 +162,59 @@ typedef struct KotlinLSPContext {
      * (typed primary-constructor and body properties), so they are found
      * before the extraction-built entries of the same QN (#1555). */
     CBMArena *overlay_index_arena;
+    /* Cross-file only, shared route (NULL otherwise): the run's one Kotlin
+     * cross registry (cbm_kotlin_build_cross_registry) the overlay chains
+     * to. Its name indexes stand in for cross_type_short, cross_field_map
+     * and the sole-definer scan, each answer limited to what the file sees
+     * (registry->visibility). Opaque here (KtCrossShared, kotlin_lsp.c). */
+    const void *cross_shared;
+    /* A cross-file run (cbm_run_kotlin_lsp_cross and _with_registry): the
+     * JVM member-type walk judges the supertypes it meets (rule i withholds
+     * an answer) with project_packages (NULL: the packages the registry
+     * records), and memoises once the file's own declarations are in
+     * (member_walk_ready). The memos are this file's: kotlin_lsp_process_file
+     * frees them before it returns. */
+    bool cross_run;
+    bool member_walk_ready;
+    const struct CBMJavaProjectPackages *project_packages;
+    CBMJvmMemberWalk member_walk;
+    /* kt_shared_unique_type's answers, per short name, for this file only
+     * (a CBMHashTable; at most one entry per name the file looks up),
+     * freed by kotlin_lsp_process_file before it returns. */
+    void *unique_memo;
+    /* The file's own run only (NULL on a cross run): the classes and named
+     * objects this file's overlay registers, each keyed by the QN the overlay
+     * holds it under, with the graph's QN (a CBMHashTable;
+     * kt_own_graph_record). The run looks a class up under the overlay's QN;
+     * what it emits for one of them, or a method of one, is a name the call
+     * join compares as its target (kt_own_graph_qn). Freed by
+     * kotlin_lsp_process_file before it returns. */
+    void *own_classes;
+    /* Both runs: the companion objects of the file's classes, keyed by the QN
+     * the run's overlay holds each under (a CBMHashTable). Freed by
+     * kotlin_lsp_process_file before it returns. */
+    void *own_companions;
+    /* The file's own run only: the QNs of the file's definitions as the
+     * extractor minted them, the graph's QNs (a CBMHashTable, keys borrowed
+     * from the file's result). A mapped answer is emitted only when it is one
+     * of them, so the run never spells a node the graph does not hold. */
+    void *own_graph_defs;
+    /* Both runs: the names of the file's function, method and constructor
+     * definitions (a CBMHashTable, keys borrowed from the file's result). A
+     * row for a member of one of own_companions whose name no definition of
+     * the file has is not emitted: the graph holds no node for it under any
+     * name, so the call join could only place it on another declaration
+     * (kt_companion_member_withheld). NULL: the test is not made. */
+    void *own_def_names;
+    /* kt_type_params_of: the `type_parameters` child (or none) of the last
+     * regions the parser could not read (ERROR nodes) that a parameter's type
+     * test met, so each is scanned once per file run, not once per parameter.
+     * A slot whose id is NULL is empty. */
+    struct {
+        const void *id;
+        TSNode tps;
+    } tp_memo[4];
+    int tp_memo_next;
 } KotlinLSPContext;
 
 /* Initialize a KotlinLSPContext for processing one file. */
@@ -169,7 +228,10 @@ void kotlin_lsp_init(KotlinLSPContext *ctx, CBMArena *arena, const char *source,
 void kotlin_lsp_add_import(KotlinLSPContext *ctx, const char *local_name, const char *target_qn,
                            CBMKotlinUseKind kind);
 
-/* Walk a file's AST: top-level decls, then function/method bodies. */
+/* Walk a file's AST: top-level decls, then function/method bodies. The
+ * tables it builds as it walks (member_walk's memos, unique_memo, own_classes,
+ * own_companions) are freed before it returns, so a direct caller owns no
+ * cleanup for them; what the caller set up itself stays the caller's. */
 void kotlin_lsp_process_file(KotlinLSPContext *ctx, TSNode root);
 
 /* Evaluate a Kotlin expression's type. Returns cbm_type_unknown() on
@@ -215,10 +277,61 @@ struct CBMHashTable;
 void cbm_kotlin_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, const CBMLSPDef *defs,
                                   int def_count, struct CBMHashTable **out_field_map);
 
+/* `own` is the calling file's extraction result (its definitions' names,
+ * own_def_names), NULL when there is none. */
 void cbm_run_kotlin_lsp_cross(CBMArena *arena, const char *source, int source_len,
                               const char *module_qn, CBMLSPDef *defs, int def_count,
                               const char **import_names, const char **import_qns, int import_count,
-                              TSTree *cached_tree, CBMResolvedCallArray *out);
+                              TSTree *cached_tree, const struct CBMJavaProjectPackages *packages,
+                              CBMResolvedCallArray *out, const CBMFileResult *own);
+
+/* The run's one Kotlin cross registry: the stdlib and every JVM definition
+ * (Kotlin and Java, the per-file filter's language rule) registered once in
+ * `arena`, each entry with its definition's file module (origin_module),
+ * plus the name indexes the walk reads (unique short type names, top-level
+ * functions by name, each type's properties). Sealed: read-only from here.
+ * A file sees of it what its per-file registry held: the caller hands each
+ * run the file's CBMRegistryVisibility. */
+CBMTypeRegistry *cbm_kotlin_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count);
+
+/* Owners whose properties come from more than one file, over every build so
+ * far (their type entry would show a file another file's properties). */
+uint64_t cbm_kotlin_cross_mixed_owner_fields(void);
+
+/* One file's cross run against that registry (`shared`, or an overlay
+ * chained to it), seeing only what `visibility` admits (NULL: everything).
+ * In both cross runs `packages` are the run's project packages, for the
+ * member-type walk's judge (NULL: the packages the registry records). */
+void cbm_run_kotlin_lsp_cross_with_registry(CBMArena *arena, const char *source, int source_len,
+                                            const char *module_qn, const CBMTypeRegistry *reg,
+                                            const CBMTypeRegistry *shared,
+                                            const CBMRegistryVisibility *visibility,
+                                            const char **import_names, const char **import_qns,
+                                            int import_count, TSTree *cached_tree,
+                                            const struct CBMJavaProjectPackages *packages,
+                                            CBMResolvedCallArray *out, const CBMFileResult *own);
+
+/* The dotted names a Kotlin file writes outside its package and import
+ * headers: each user type of two or more segments (`a.b.Foo`, type arguments
+ * left out, those inside it listed too) and each outermost chain of two or
+ * more plain names in an expression (`a.b.Foo(...)`, `a.b.Obj.f()`), in
+ * source order, duplicates kept. A fully qualified name needs no import, so a
+ * file sees its target as it sees an import's: the cross run's view and its
+ * per-file filter read these as imported names (they bind no simple name).
+ * kotlinc looks a chain's head up as a value before it looks it up as a
+ * package, so an expression chain whose head is a value is left out: a value
+ * the file declares or imports, a lambda's implicit `it`, or a top-level
+ * property of the file's package (`package_value(ud, name)`, NULL for none).
+ * Two walks of the tree at most. Returns the count; *out (in `arena`) the
+ * texts. */
+typedef bool (*CBMKotlinPackageValue)(const void *ud, const char *name);
+int cbm_kotlin_qualified_names(CBMArena *arena, const char *source, TSTree *tree,
+                               CBMKotlinPackageValue package_value, const void *ud,
+                               const char ***out);
+
+/* A Kotlin file's tree, as the cross run parses one when none is cached (the
+ * caller frees it with cbm_free_tree_ptr); NULL on failure. */
+TSTree *cbm_kotlin_parse(const char *source, int source_len);
 
 /* Register the curated Kotlin stdlib (kotlin.*, kotlin.collections.*, …)
  * into a registry. Implemented in lsp/generated/kotlin_stdlib_data.c. */

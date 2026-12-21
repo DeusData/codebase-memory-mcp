@@ -133,11 +133,197 @@ static void update_cors(const cbm_http_req_t *req, int port) {
              g_cors);
 }
 
-static const char *detect_ui_lang(const char *accept_language) {
-    if (accept_language && (strstr(accept_language, "zh-CN") || strstr(accept_language, "zh"))) {
-        return "zh";
+enum {
+    HTTP_LANG_PRIMARY_LEN = 2,
+    HTTP_QVALUE_MIN = 0,
+    HTTP_QVALUE_MAX = 1000,
+    HTTP_QVALUE_FIRST_FRAC_SCALE = 100,
+    HTTP_QVALUE_RADIX = 10,
+    HTTP_QVALUE_DECIMAL_POS = 1,
+    HTTP_QVALUE_FRAC_START = 2,
+    HTTP_QVALUE_MAX_LEN = 5,
+};
+
+static bool is_http_ows(char ch) {
+    return ch == ' ' || ch == '\t';
+}
+
+static char ascii_lower(char ch) {
+    return (ch >= 'A' && ch <= 'Z') ? (char)(ch + ('a' - 'A')) : ch;
+}
+
+static bool is_ascii_alnum(char ch) {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9');
+}
+
+static void trim_http_ows(const char **start, const char **end) {
+    while (*start < *end && is_http_ows(**start)) {
+        (*start)++;
     }
-    return "en";
+    while (*end > *start && is_http_ows((*end)[-1])) {
+        (*end)--;
+    }
+}
+
+/* Match primary subtag "en" or "zh" on a BCP 47 tag boundary (len == 2 or
+ * '-' followed by non-empty ASCII alphanumeric subtags). Case-insensitive. */
+static const char *match_supported_ui_lang(const char *tag, const char *end) {
+    if (end <= tag || (size_t)(end - tag) < HTTP_LANG_PRIMARY_LEN) {
+        return NULL;
+    }
+
+    char c0 = ascii_lower(tag[0]);
+    char c1 = ascii_lower(tag[1]);
+    const char *lang = NULL;
+    if (c0 == 'z' && c1 == 'h') {
+        lang = "zh";
+    } else if (c0 == 'e' && c1 == 'n') {
+        lang = "en";
+    } else {
+        return NULL;
+    }
+
+    const char *cursor = tag + HTTP_LANG_PRIMARY_LEN;
+    while (cursor < end) {
+        if (*cursor != '-') {
+            return NULL;
+        }
+        cursor++;
+        const char *sub_start = cursor;
+        while (cursor < end && is_ascii_alnum(*cursor)) {
+            cursor++;
+        }
+        if (cursor == sub_start) {
+            return NULL;
+        }
+    }
+    return lang;
+}
+
+/* Parse an RFC 9110 section 12.4.2 qvalue into integer milli-weights [0, 1000]:
+ *   qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] ) */
+static bool parse_http_qvalue(const char *val, const char *end, int *out_q) {
+    if (end <= val) {
+        return false;
+    }
+    size_t len = (size_t)(end - val);
+
+    if (val[0] == '1') {
+        if (len == 1) {
+            *out_q = HTTP_QVALUE_MAX;
+            return true;
+        }
+        if (val[HTTP_QVALUE_DECIMAL_POS] != '.' || len > HTTP_QVALUE_MAX_LEN) {
+            return false;
+        }
+        for (size_t i = HTTP_QVALUE_FRAC_START; i < len; i++) {
+            if (val[i] != '0') {
+                return false;
+            }
+        }
+        *out_q = HTTP_QVALUE_MAX;
+        return true;
+    }
+
+    if (val[0] == '0') {
+        if (len == 1) {
+            *out_q = HTTP_QVALUE_MIN;
+            return true;
+        }
+        if (val[HTTP_QVALUE_DECIMAL_POS] != '.' || len > HTTP_QVALUE_MAX_LEN) {
+            return false;
+        }
+        int q = HTTP_QVALUE_MIN;
+        int scale = HTTP_QVALUE_FIRST_FRAC_SCALE;
+        for (size_t i = HTTP_QVALUE_FRAC_START; i < len; i++) {
+            if (val[i] < '0' || val[i] > '9') {
+                return false;
+            }
+            q += (val[i] - '0') * scale;
+            scale /= HTTP_QVALUE_RADIX;
+        }
+        *out_q = q;
+        return true;
+    }
+
+    return false;
+}
+
+/* Parse ';'-separated parameters on a single Accept-Language entry.
+ * Non-q parameters are ignored; a missing q defaults to HTTP_QVALUE_MAX.
+ * Returns false if a q parameter is malformed or duplicated. */
+static bool parse_accept_lang_q(const char *params, const char *end, int *out_q) {
+    int q = HTTP_QVALUE_MAX;
+    bool seen_q = false;
+    const char *cursor = params;
+
+    while (cursor < end) {
+        const char *semi = memchr(cursor, ';', (size_t)(end - cursor));
+        const char *param_end = semi ? semi : end;
+        const char *param_start = cursor;
+        trim_http_ows(&param_start, &param_end);
+
+        if (param_start < param_end) {
+            const char *eq = memchr(param_start, '=', (size_t)(param_end - param_start));
+            const char *name_start = param_start;
+            const char *name_end = eq ? eq : param_end;
+            trim_http_ows(&name_start, &name_end);
+
+            if ((name_end - name_start) == 1 && ascii_lower(*name_start) == 'q') {
+                if (seen_q || !eq) {
+                    return false;
+                }
+                const char *val_start = eq + 1;
+                const char *val_end = param_end;
+                trim_http_ows(&val_start, &val_end);
+                if (!parse_http_qvalue(val_start, val_end, &q)) {
+                    return false;
+                }
+                seen_q = true;
+            }
+        }
+
+        cursor = semi ? semi + 1 : end;
+    }
+
+    *out_q = q;
+    return true;
+}
+
+const char *cbm_ui_detect_lang(const char *accept_language) {
+    if (!accept_language || accept_language[0] == '\0') {
+        return "en";
+    }
+
+    const char *best_lang = "en";
+    int best_q = HTTP_QVALUE_MIN;
+    const char *cursor = accept_language;
+
+    while (*cursor != '\0') {
+        const char *comma = strchr(cursor, ',');
+        const char *item_end = comma ? comma : cursor + strlen(cursor);
+        const char *semi = memchr(cursor, ';', (size_t)(item_end - cursor));
+        const char *tag_start = cursor;
+        const char *tag_end = semi ? semi : item_end;
+        trim_http_ows(&tag_start, &tag_end);
+
+        const char *lang = match_supported_ui_lang(tag_start, tag_end);
+        if (lang) {
+            int q = HTTP_QVALUE_MAX;
+            bool ok = semi ? parse_accept_lang_q(semi + 1, item_end, &q) : true;
+            if (ok && q > best_q) {
+                best_q = q;
+                best_lang = lang;
+            }
+        }
+
+        if (!comma) {
+            break;
+        }
+        cursor = comma + 1;
+    }
+
+    return best_lang;
 }
 
 static void handle_ui_config(cbm_http_conn_t *c, const cbm_http_req_t *req) {
@@ -153,7 +339,8 @@ static void handle_ui_config(cbm_http_conn_t *c, const cbm_http_req_t *req) {
     }
 
     char lang_buf[8];
-    snprintf(lang_buf, sizeof(lang_buf), "%s", lang ? lang : detect_ui_lang(req->accept_language));
+    snprintf(lang_buf, sizeof(lang_buf), "%s",
+             lang ? lang : cbm_ui_detect_lang(req->accept_language));
     if (cfg) {
         cbm_config_close(cfg);
     }
@@ -1711,9 +1898,12 @@ static void handle_index_start(cbm_http_server_t *server, cbm_http_conn_t *c,
         cbm_http_replyf(c, 400, g_cors_json, "{\"error\":\"cannot resolve root_path\"}");
         return;
     }
+    char allowed_root_buf[INDEX_JOB_ROOT_CAP];
+    const char *allowed_root =
+        cbm_safe_getenv("CBM_ALLOWED_ROOT", allowed_root_buf, sizeof(allowed_root_buf), NULL);
     if (!cbm_workspace_root_allowed(canonical_root, cbm_workspace_home_dir(),
-                                    cbm_workspace_cache_dir(), getenv("CBM_ALLOWED_ROOT"),
-                                    boundary_err, sizeof(boundary_err))) {
+                                    cbm_workspace_cache_dir(), allowed_root, boundary_err,
+                                    sizeof(boundary_err))) {
         yyjson_doc_free(doc);
         char escaped[1024];
         cbm_json_escape(escaped, (int)sizeof(escaped), boundary_err);
@@ -1931,10 +2121,17 @@ static void handle_project_health(cbm_http_conn_t *c, const cbm_http_req_t *req,
             yyjson_mut_obj_add_str(doc, root, "status", "corrupt");
             yyjson_mut_obj_add_str(doc, root, "reason", "cannot open");
         } else {
-            yyjson_mut_obj_add_str(doc, root, "status", "healthy");
-            yyjson_mut_obj_add_int(doc, root, "nodes", cbm_store_count_nodes(store, name));
-            yyjson_mut_obj_add_int(doc, root, "edges", cbm_store_count_edges(store, name));
-            yyjson_mut_obj_add_int(doc, root, "size_bytes", cbm_file_size(db_path));
+            int nodes = cbm_store_count_nodes(store, name);
+            int edges = cbm_store_count_edges(store, name);
+            if (nodes < 0 || edges < 0) {
+                yyjson_mut_obj_add_str(doc, root, "status", "corrupt");
+                yyjson_mut_obj_add_str(doc, root, "reason", "cannot read node/edge counts");
+            } else {
+                yyjson_mut_obj_add_str(doc, root, "status", "healthy");
+                yyjson_mut_obj_add_int(doc, root, "nodes", nodes);
+                yyjson_mut_obj_add_int(doc, root, "edges", edges);
+                yyjson_mut_obj_add_int(doc, root, "size_bytes", cbm_file_size(db_path));
+            }
             (void)cbm_store_get_project(store, name, &project);
             cbm_store_close(store);
         }
