@@ -41105,7 +41105,7 @@ static int calls_args_overlong_probe(void) {
 }
 
 static void write_cpp_member_template_user(const char *tmp, const char *extra) {
-    char body[512];
+    char body[1024];
     snprintf(body, sizeof(body),
              "#include \"../include/db/op.h\"\n"
              "namespace db {\n"
@@ -41113,6 +41113,11 @@ static void write_cpp_member_template_user(const char *tmp, const char *extra) {
              "%s"
              "    auto &get = op->Cast<LogicalGet>();\n"
              "    get.function.ToSql();\n"
+             "}\n"
+             "void UseAs(Foo foo) {\n"
+             "    Box<Bar> b;\n"
+             "    auto x = b.as(foo);\n"
+             "    x.run();\n"
              "}\n"
              "}\n",
              extra);
@@ -41135,6 +41140,17 @@ static void write_cpp_member_template_fixture(const char *tmp, int pad_files) {
                     "    template <class TARGET>\n"
                     "    TARGET &Cast() { return *(TARGET *)this; }\n"
                     "};\n"
+                    "struct Foo {\n"
+                    "    void run() {}\n"
+                    "};\n"
+                    "struct Bar {\n"
+                    "    void run() {}\n"
+                    "};\n"
+                    "template <class T>\n"
+                    "struct Box {\n"
+                    "    template <class U>\n"
+                    "    U as(U v) { return v; }\n"
+                    "};\n"
                     "}\n");
     write_cpp_member_template_user(tmp, "");
     for (int i = 0; i < pad_files; i++) {
@@ -41151,6 +41167,7 @@ TEST(pipeline_cpp_auto_from_member_template_is_typed_across_files) {
     int typed[2][2] = {{-1, -1}, {-1, -1}};
     int cast[2][2] = {{-1, -1}, {-1, -1}};
     int wrong[2][2] = {{-1, -1}, {-1, -1}};
+    int member_template[2][2] = {{-1, -1}, {-1, -1}};
     int routes[2] = {-1, -1};
     for (int mode = 0; mode < 2; mode++) {
         bool parallel = mode == 1;
@@ -41184,6 +41201,10 @@ TEST(pipeline_cpp_auto_from_member_template_is_typed_across_files) {
                 cast[mode][phase] =
                     go_calls_between(s, proj, ".UseAuto", ".LogicalOperator.Cast", lsp);
                 wrong[mode][phase] = go_calls_between(s, proj, ".UseAuto", ".Other.ToSql", NULL);
+                /* Box<Bar>'s Bar is the class's T, never the member template's
+                 * U: `b.as(foo)` is a Foo, so x.run() is no Bar.run call. */
+                member_template[mode][phase] =
+                    go_calls_between(s, proj, ".UseAs", ".Bar.run", NULL);
                 cbm_store_close(s);
             }
             cbm_pipeline_free(p);
@@ -41204,6 +41225,7 @@ TEST(pipeline_cpp_auto_from_member_template_is_typed_across_files) {
             ASSERT_EQ(typed[mode][phase], 1);
             ASSERT_EQ(cast[mode][phase], 1);
             ASSERT_EQ(wrong[mode][phase], 0);
+            ASSERT_EQ(member_template[mode][phase], 0);
         }
     }
     PASS();

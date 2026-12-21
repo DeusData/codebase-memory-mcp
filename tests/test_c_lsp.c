@@ -7106,6 +7106,45 @@ TEST(clsp_unnamed_defaulted_template_param_keeps_declared_type) {
     PASS();
 }
 
+/* A receiver's template arguments are its class's. A member template's own
+ * parameter (`template <class U> U as(U)`) is not the class's T: Box<Bar>
+ * binds T, so b.as(foo) is no Bar and x.run() no Bar.run call. An out-of-line
+ * member template (`template <class T> template <class... A>`) keeps the
+ * class's T: b.emplace(1, 2) is a Bar &. */
+TEST(clsp_member_template_receiver_binds_class_params) {
+    CBMFileResult *r = extract_cpp("struct Foo {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "struct Bar {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "template <class T>\n"
+                                   "struct Box {\n"
+                                   "    template <class U>\n"
+                                   "    U as(U v) { return v; }\n"
+                                   "    template <class... A>\n"
+                                   "    T &emplace(A &&...args);\n"
+                                   "};\n"
+                                   "template <class T>\n"
+                                   "template <class... A>\n"
+                                   "T &Box<T>::emplace(A &&...args) { return *(T *)nullptr; }\n"
+                                   "void UseAs(Foo foo) {\n"
+                                   "    Box<Bar> b;\n"
+                                   "    auto x = b.as(foo);\n"
+                                   "    x.run();\n"
+                                   "}\n"
+                                   "void UseEmplace() {\n"
+                                   "    Box<Bar> b;\n"
+                                   "    b.emplace(1, 2).run();\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "UseAs", "Bar.run"), 0);
+    ASSERT_GTE(find_resolved(r, "UseEmplace", "Bar.run"), 0);
+    ASSERT_LT(find_resolved(r, "UseEmplace", "Foo.run"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(clsp_call_edge_template_method_explicit_args) {
     CBMFileResult *r = extract_cpp("\n"
                                    "struct Converter {\n"
@@ -17704,6 +17743,7 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_call_edge_template_method_explicit_args);
     RUN_TEST(clsp_auto_from_member_template_explicit_args_is_typed);
     RUN_TEST(clsp_unnamed_defaulted_template_param_keeps_declared_type);
+    RUN_TEST(clsp_member_template_receiver_binds_class_params);
     RUN_TEST(clsp_call_edge_recursive_mutual_call);
     RUN_TEST(clsp_call_edge_overloaded_func_diff_arg_count);
     RUN_TEST(clsp_call_edge_global_func_from_method);
