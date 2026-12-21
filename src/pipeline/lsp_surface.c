@@ -84,8 +84,13 @@
  * `get` or `set` accessor. A version-9 surface has neither: a dependent
  * re-resolved against it would take that file's getters for ordinary methods
  * and register its setters, and lose the calls a full index resolves through
- * a typed getter (`this.a.b()`); it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 10 };
+ * a typed getter (`this.a.b()`); it must be re-extracted.
+ * 11: a C or C++ def carries "tp", its template header's parameter names
+ * ('|'-joined, "?" for an unnamed or non-type one). A version-10 surface has
+ * none: a dependent re-resolved against it would lose the type a full index
+ * gives a call with explicit template arguments (`op->Cast<LogicalGet>()`);
+ * it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 11 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
