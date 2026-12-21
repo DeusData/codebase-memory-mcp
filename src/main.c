@@ -940,7 +940,7 @@ static int run_cli(int argc, char **argv, cbm_project_lock_manager_t *project_lo
 
     /* A ledger requires a local, explicit CLI path. It is never a tool argument. */
     if (!index_worker && strcmp(tool_name, "verify") == 0 && rem_argc > 0 &&
-        strcmp(rem_argv[0], "--ledger") == 0)
+        (strcmp(rem_argv[0], "--ledger") == 0 || strcmp(rem_argv[0], "--base-project") == 0))
         return cbm_verify_batch_cli(rem_argc, rem_argv);
 
     /* Resolve the JSON arguments. Precedence: --args-file, then raw JSON

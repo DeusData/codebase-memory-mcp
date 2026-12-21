@@ -441,6 +441,68 @@ static bool same_claims(yyjson_val *warm, yyjson_val *fresh) {
     return true;
 }
 
+static cbm_store_t *revision_graph(const char *project, bool reverse, char *out, size_t cap) {
+    cbm_store_t *s = cbm_store_open_memory();
+    cbm_node_t n = {.project = project, .label = "Function", .name = "A"};
+    char qn[32];
+    snprintf(qn, sizeof(qn), "%s.A", project);
+    n.qualified_name = qn;
+    if (!s || cbm_store_upsert_project(s, project, ".") != CBM_STORE_OK)
+        goto error;
+    int64_t a = cbm_store_upsert_node(s, &n);
+    n.name = "T";
+    snprintf(qn, sizeof(qn), "%s.T", project);
+    int64_t t = cbm_store_upsert_node(s, &n);
+    cbm_edge_t edge = {.project = project,
+                       .type = "CALLS",
+                       .source_id = reverse ? t : a,
+                       .target_id = reverse ? a : t};
+    char generation[64];
+    if (a <= 0 || t <= 0 || cbm_store_insert_edge(s, &edge) <= 0 ||
+        cbm_store_generation_advance(s) != CBM_STORE_OK ||
+        cbm_store_generation(s, generation, sizeof(generation)) != CBM_STORE_OK)
+        goto error;
+    snprintf(out, cap,
+             "{\"run\":\"%s\",\"claims\":[{\"id\":\"boundary\",\"request\":{"
+             "\"action\":\"check\",\"rule\":\"no_path\",\"edge_type\":\"CALLS\","
+             "\"from\":\"%s.A\",\"to\":\"%s.T\",\"expected_generation\":\"%s\"}}]}",
+             project, project, project, generation);
+    return s;
+error:
+    if (s)
+        cbm_store_close(s);
+    return NULL;
+}
+
+TEST(verify_ledger_revision_comparison) {
+    char base[512], candidate[512];
+    cbm_store_t *before = revision_graph("previous", true, base, sizeof(base));
+    cbm_store_t *after = revision_graph("candidate", false, candidate, sizeof(candidate));
+    ASSERT_NOT_NULL(before);
+    ASSERT_NOT_NULL(after);
+    int code = -1;
+    char *result =
+        hv_compare_revisions(before, "previous", base, after, "candidate", candidate, &code);
+    bool regression = result && code == 1 && strstr(result, "\"change\":\"regressed\"") &&
+                      strstr(result, "\"base_generation\"") &&
+                      strstr(result, "\"base_project\":\"previous\"") &&
+                      strstr(result, "\"replayed\":false");
+    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    result = hv_compare_revisions(after, "candidate", candidate, before, "previous", base, &code);
+    bool recovery = result && code == 0 && strstr(result, "\"change\":\"recovered\"");
+    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    ASSERT_EQ(cbm_store_generation_advance(before), CBM_STORE_OK);
+    result = hv_compare_revisions(before, "previous", base, after, "candidate", candidate, &code);
+    bool stale = !result && code == 3;
+    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    cbm_store_close(before);
+    cbm_store_close(after);
+    ASSERT(regression);
+    ASSERT(recovery);
+    ASSERT(stale);
+    PASS();
+}
+
 TEST(verify_ledger_projection_isolation) {
     cbm_store_t *s = cbm_store_open_memory();
     ASSERT_NOT_NULL(s);
@@ -692,6 +754,7 @@ TEST(verify_ledger_scorecard_drift_and_missing_cache) {
 }
 
 SUITE(verify_ledger) {
+    RUN_TEST(verify_ledger_revision_comparison);
     RUN_TEST(verify_ledger_projection_isolation);
     RUN_TEST(verify_ledger_graph_edit_matches_clean_run);
     RUN_TEST(verify_ledger_scorecard_cold_warm_and_mutations);

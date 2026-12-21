@@ -175,6 +175,10 @@ def check_discovery(binary, root, expected):
     if ("base_source" in fields) != ("compare" in expected):
         raise AssertionError("comparison inputs disagree with the available actions")
     live = "check" in expected
+    for tool in replies[2]["tools"]:
+        if tool["name"] in {"get_code_snippet", "trace_path", "detect_changes"}:
+            if ("suggest_verify" in tool["inputSchema"]["properties"]) != live:
+                raise AssertionError("unexpected verification suggestion surface")
     if (("manifest" in fields) != live or ("manifest" in capabilities) != live
             or ("base_manifest" in fields) != live or ("claim_id" in fields) != live):
         raise AssertionError("incorrect manifest discovery")
@@ -392,6 +396,52 @@ def pilot(root, producer, verifier):
           json.dumps(witness, sort_keys=True), flush=True)
 
 
+def check_revisions(root, producer, cache, runtime):
+    """Two independent indexes, with a known violation in the candidate."""
+    env = dict(os.environ, CBM_RUNTIME_DIR=str(runtime), CBM_CACHE_DIR=str(cache),
+               CBM_TEST_DAEMON_RUNTIME_PARENT=str(runtime))
+    files = []
+    for project, body, expected in [("prior", "x", 0), ("edited", "0", 1)]:
+        repo = root / project
+        repo.mkdir()
+        (repo / "model.c").write_text(f"int identity(int x){{return {body};}}\n", encoding="utf-8")
+        invoke(producer, runtime, cache, dict(repo_path=str(repo), name=project, mode="full"),
+               command="index_repository")
+        request = dict(project=project, action="check", language="c", file="model.c",
+                       symbol="identity", qualified_name=f"{project}.model.identity", ensures="result==x")
+        check = invoke(producer, runtime, cache, request, expected)
+        request["expected_generation"] = check["store_generation"]
+        manifest = dict(run=project, overlay=True, claims=[dict(id="identity", request=request)])
+        path = root / f"{project}.json"
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+        files.append(path)
+
+    def compare(expected):
+        result = subprocess.run(
+            [str(producer), "cli", "verify", "--base-project", "prior", "--base-args-file", str(files[0]),
+             "--project", "edited", "--args-file", str(files[1])],
+            env=env, text=True, capture_output=True, timeout=60, check=False,
+        )
+        if result.returncode != expected:
+            raise AssertionError(f"comparison exit {result.returncode}: {result.stderr[:250]}")
+        return json.loads(result.stdout) if result.stdout else None
+
+    result = compare(1)
+    if (result["claims"][0]["change"] != "regressed" or result["replayed"]
+            or result["base_project"] != "prior" or result["project"] != "edited"):
+        raise AssertionError("incorrect cross-index comparison")
+    edited = json.loads(files[1].read_text(encoding="utf-8"))
+    request = edited["claims"][0]["request"]
+    request["ensures"] = "result==0"
+    files[1].write_text(json.dumps(edited), encoding="utf-8")
+    if compare(2)["claims"][0]["change"] != "policy_drift":
+        raise AssertionError("weaker replacement policy accepted")
+    request["expected_generation"] = "stale"
+    files[1].write_text(json.dumps(edited), encoding="utf-8")
+    if compare(3) is not None:
+        raise AssertionError("stale comparison published")
+
+
 def exercise(root, producer, verifier):
     actions = {"capabilities", "replay", "explain"}
     check_discovery(verifier, root / "checker", actions)
@@ -411,6 +461,7 @@ def exercise(root, producer, verifier):
         "int identity(int i){return i;}\nint f(int x){return identity(x);}\n", encoding="utf-8")
     invoke(producer, output, cache, dict(repo_path=str(repo), name="fixture", mode="full"),
            command="index_repository")
+    check_revisions(root, producer, cache, output)
     check_substitution(producer, verifier, output, replay, root / "relations")
     for number, (prefix, claim, status) in enumerate(claims()):
         result = invoke(producer, output, cache, dict(claim, action="check"), status)

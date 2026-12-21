@@ -47,7 +47,8 @@ typedef struct {
     sqlite3 *db;
     yyjson_mut_doc *out;
     yyjson_mut_val *rows, *removed;
-    bool overlay, ephemeral;
+    bool overlay, ephemeral, revision;
+    const char *base_project, *base_generation;
     yyjson_mut_val *nodes, *edges;
     scorecard score;
     hv_graph_batch projections;
@@ -398,9 +399,21 @@ static void policy_hash(batch *b, claim *c, char *out) {
                                        "composition"};
     cbm_sha256_ctx hash;
     cbm_sha256_init(&hash);
-    hash_part(&hash, b->project);
+    hash_part(&hash, b->revision ? "@paired-revision-v1" : b->project);
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
         const char *value = str(c->request, keys[i]);
+        /* Paired indexes qualify identical names under different roots. Only
+         * strip a complete root component. Tag absolute names separately so
+         * an unrelated unqualified endpoint cannot collide with a suffix. */
+        if (b->revision && value &&
+            (eq(keys[i], "qualified_name") || eq(keys[i], "from") || eq(keys[i], "to") ||
+             eq(keys[i], "via"))) {
+            size_t n = strlen(b->project);
+            bool local = !strncmp(value, b->project, n) && value[n] == '.';
+            hash_part(&hash, local ? "@local" : "@absolute");
+            if (local)
+                value += n + 1;
+        }
         if (!value && eq(keys[i], "requires"))
             value = "true";
         hash_part(&hash, value);
@@ -643,8 +656,8 @@ static bool accept(batch *b, claim *c, evaluation *e, yyjson_val *o) {
     e->verdict = str(o, "verdict");
     e->status = str(o, "status");
     e->certificate = str(o, "certificate");
-    if (!e->status || eq(e->status, "input_error") || eq(e->status, "checker_error") ||
-        eq(e->status, "invalid_evidence"))
+    if ((b->revision && eq(e->status, "stale")) || !e->status || eq(e->status, "input_error") ||
+        eq(e->status, "checker_error") || eq(e->status, "invalid_evidence"))
         return false;
     if (eq(e->verdict, "PROVEN") || eq(e->verdict, "DISPROVEN")) {
         if (!eq(e->status, "current") || !e->certificate)
@@ -679,7 +692,7 @@ static bool evaluate(batch *b, claim *c, evaluation *e) {
     /* Dirty dependencies propagate through freshly checked descendants.
      * Count each skipped cache candidate once, excluding new claims, absent
      * certificates and policy edits that already preclude replay. */
-    bool candidate = e->old_certificate && !e->drift;
+    bool candidate = !b->revision && e->old_certificate && !e->drift;
     e->invalidated = candidate && dirty;
     if (e->invalidated)
         b->score.dependency_invalidations++;
@@ -806,6 +819,11 @@ static char *execute(batch *b, const char *path) {
     if (!hv_graph_release(&b->projections) || !complete)
         return NULL;
     b->error = "publication_failed";
+    if (b->base_project &&
+        (!yyjson_mut_obj_add_str(b->out, root, "base_project", b->base_project) ||
+         !yyjson_mut_obj_add_str(b->out, root, "project", b->project) ||
+         !yyjson_mut_obj_add_str(b->out, root, "base_generation", b->base_generation)))
+        return NULL;
     if (b->ephemeral && !yyjson_mut_obj_add_bool(b->out, root, "ephemeral", true))
         return NULL;
     if (graph && b->base && !yyjson_mut_obj_add_str(b->out, graph, "base", b->base))
@@ -834,9 +852,26 @@ static char *execute(batch *b, const char *path) {
 
 /* A comparison has one private connection for the duration of this call.
  * No filename or database identifier is derived from either manifest. */
-static bool live_baseline(batch *b, yyjson_val *root) {
-    batch prior = {
-        .store = b->store, .project = b->project, .ephemeral = true, .error = "invalid_baseline"};
+static bool pin_revision(batch *b) {
+    char gen[64];
+    if (cbm_store_generation(b->store, gen, sizeof(gen)) != CBM_STORE_OK || eq(gen, "legacy"))
+        return false;
+    for (size_t i = 0; i < b->count; i++) {
+        yyjson_val *request = b->items[i].request;
+        if (!eq(str(request, "expected_generation"), gen) ||
+            (!str(request, "rule") && !str(request, "file")))
+            return false;
+    }
+    b->generation = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, gen);
+    return b->generation != NULL;
+}
+
+static bool live_baseline(batch *b, yyjson_val *root, cbm_store_t *store, const char *project) {
+    batch prior = {.store = store,
+                   .project = project,
+                   .revision = b->revision,
+                   .ephemeral = true,
+                   .error = "invalid_baseline"};
     if (!parse(&prior, root) || eq(prior.run, b->run)) {
         b->error = prior.error;
         return false;
@@ -849,13 +884,18 @@ static bool live_baseline(batch *b, yyjson_val *root) {
     prior.db = b->db;
     prior.overlay = false;
     prior.out = yyjson_mut_doc_new(NULL);
-    char *result = prior.out ? execute(&prior, NULL) : NULL;
+    char *result =
+        prior.out && (!prior.revision || pin_revision(&prior)) ? execute(&prior, NULL) : NULL;
     bool ok = result != NULL;
     cbm_free(CBM_MEM_CLASS_OTHER, result);
     yyjson_mut_doc_free(prior.out);
     if (ok) {
         b->base = prior.run;
-        b->generation = prior.generation;
+        if (b->revision) {
+            b->base_project = project;
+            b->base_generation = prior.generation;
+        } else
+            b->generation = prior.generation;
     } else {
         b->error = prior.error;
         cbm_free(CBM_MEM_CLASS_OTHER, prior.generation);
@@ -877,7 +917,7 @@ char *hv_live_batch(cbm_store_t *store, const char *project, const char *manifes
     char *out = NULL;
     if (input && b.out && parse(&b, yyjson_doc_get_root(input)) &&
         (!claim_id || (valid_id(claim_id) && lookup(&b, claim_id))) &&
-        (!base || (prior && live_baseline(&b, yyjson_doc_get_root(prior)))))
+        (!base || (prior && live_baseline(&b, yyjson_doc_get_root(prior), store, project))))
         out = execute(&b, NULL);
     *error = b.error;
     sqlite3_close(b.db);
@@ -885,6 +925,32 @@ char *hv_live_batch(cbm_store_t *store, const char *project, const char *manifes
     yyjson_doc_free(input);
     yyjson_doc_free(prior);
     cbm_free(CBM_MEM_CLASS_OTHER, b.generation);
+    return out;
+}
+
+char *hv_compare_revisions(cbm_store_t *base_store, const char *base_project, const char *base,
+                           cbm_store_t *store, const char *project, const char *manifest,
+                           int *exit_code) {
+    *exit_code = 3;
+    if (!base_store || !store || !base_project || !project || eq(base_project, project) || !base ||
+        !manifest || strlen(base) > MANIFEST_LIMIT || strlen(manifest) > MANIFEST_LIMIT)
+        return NULL;
+    batch b = {.store = store, .project = project, .ephemeral = true, .revision = true};
+    yyjson_doc *input = yyjson_read(manifest, strlen(manifest), 0);
+    yyjson_doc *prior = yyjson_read(base, strlen(base), 0);
+    b.out = yyjson_mut_doc_new(NULL);
+    char *out = NULL;
+    if (input && prior && b.out && parse(&b, yyjson_doc_get_root(input)) && pin_revision(&b) &&
+        live_baseline(&b, yyjson_doc_get_root(prior), base_store, base_project))
+        out = execute(&b, NULL);
+    if (out)
+        *exit_code = b.exit_code;
+    sqlite3_close(b.db);
+    yyjson_mut_doc_free(b.out);
+    yyjson_doc_free(input);
+    yyjson_doc_free(prior);
+    cbm_free(CBM_MEM_CLASS_OTHER, b.generation);
+    cbm_free(CBM_MEM_CLASS_OTHER, (void *)b.base_generation);
     return out;
 }
 
