@@ -614,6 +614,7 @@ static const tool_def_t TOOLS[] = {
      "Use get_graph_schema(diagnostics=full) for properties.",
      "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Cypher "
      "query\"},\"project\":{\"type\":\"string\"},"
+     "\"suggest_verify\":{\"type\":\"boolean\"},"
      "\"graph\":{\"type\":\"string\",\"enum\":[\"code\",\"missed\"],\"default\":\"code\","
      "\"description\":\"code graph (default) or missed coverage-gap file tree.\"},"
      "\"max_rows\":{\"type\":\"integer\","
@@ -755,6 +756,7 @@ static const tool_def_t TOOLS[] = {
      "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"project\":{\"type\":"
      "\"string\"},\"file_pattern\":{\"type\":\"string\",\"description\":\"Glob on file name; "
      "with '/', on repo-relative path (** = any dirs).\"},"
+     "\"suggest_verify\":{\"type\":\"boolean\"},"
      "\"path_filter\":{\"type\":\"string\",\"description\":\"Regex on repo-relative path.\"},"
      "\"mode\":{\"type\":\"string\","
      "\"enum\":[\"compact\",\"full\",\"files\"],\"default\":\"compact\"},"
@@ -913,6 +915,7 @@ static const tool_def_t TOOLS[] = {
      "the whole document; set_sections rewrites only the named sections and leaves every other "
      "byte untouched (an identical repeated write is byte-identical, so retrying is safe); "
      "sections is legacy.\"},"
+     "\"suggest_verify\":{\"type\":\"boolean\"},"
      "\"content\":{\"type\":\"string\",\"description\":\"Whole document for update\"},"
      "\"section_updates\":{\"type\":\"object\",\"description\":\"set_sections: section name -> "
      "new body. Any heading name works; names match exactly, including case.\","
@@ -924,12 +927,11 @@ static const tool_def_t TOOLS[] = {
      "\"required\":[\"project\"]}"},
 
     {"ingest_traces",
-     "Record observed runtime calls so the graph can distinguish observed from merely possible "
-     "paths. Each trace is a call path (qualified names, adjacent = caller\xe2\x86\x92"
-     "callee) or a bare caller/callee pair. Stored per run label, keyed by qualified name "
-     "(reindex-proof). Only pairs whose both endpoints are indexed symbols are stored; the "
-     "response reports unresolved names (up to 10) so the producer can fix its naming.",
-     "{\"type\":\"object\",\"properties\":{\"traces\":{\"type\":\"array\",\"items\":{\"type\":"
+     "Record observed call paths or caller/callee pairs by run label. Use qualified names in "
+     "call order. Both endpoints must be indexed. Reports up to 10 unresolved names. "
+     "suggest_verify links one observation to trace_path.",
+     "{\"type\":\"object\",\"properties\":{\"suggest_verify\":{\"type\":\"boolean\"},"
+     "\"traces\":{\"type\":\"array\",\"items\":{\"type\":"
      "\"object\",\"properties\":{\"path\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},"
      "\"description\":\"Call path of qualified names, caller before callee; 2..256 entries\"},"
      "\"caller\":{\"type\":\"string\"},\"callee\":{\"type\":\"string\"},"
@@ -6402,6 +6404,62 @@ static char *query_graph_tree_response_text(const cbm_cypher_result_t *result, i
     return cbm_sb_finish(&sb);
 }
 
+/* Add a small optional object only to a complete, already encoded JSON page.
+ * Keep the original row set, text escaping, cursor and budget byte-for-byte. */
+static char *with_review(char *page, size_t budget, yyjson_mut_doc *doc) {
+    size_t n = page ? strlen(page) : 0;
+    char *extra = doc ? yy_doc_to_str(doc) : NULL;
+    size_t m = extra ? strlen(extra) : 0;
+    if (n > 2 && page[0] == '{' && page[n - 1] == '}' && m > 2 && extra[0] == '{' && n <= budget &&
+        m - 1 <= budget - n) {
+        char *joined = realloc(page, n + m);
+        if (joined) {
+            page = joined;
+            page[n - 1] = ',';
+            memcpy(page + n, extra + 1, m); /* through the terminator */
+        }
+    }
+    free(extra);
+    yyjson_mut_doc_free(doc);
+    return page;
+}
+
+static const char *selection_blocker(const cbm_cypher_result_t *result, bool partial,
+                                     const query_graph_cursor_context_t *ctx) {
+    if (partial || result->truncated || result->warning)
+        return "partial_selection";
+    if (!ctx->can_mint)
+        return "generation_unavailable";
+    if (result->row_count < 1 || result->row_count > 64)
+        return "require_1_to_64_rows";
+    if (result->col_count != 1 || strcmp(result->columns[0], "qn") != 0)
+        return "require_qn_column";
+    for (int i = 0; i < result->row_count; i++)
+        if (!result->rows[i][0] || !result->rows[i][0][0])
+            return "empty_candidate";
+    return NULL;
+}
+
+static char *suggest_query_review(char *page, size_t budget, const cbm_cypher_result_t *result,
+                                  bool partial, const query_graph_cursor_context_t *ctx) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_val *hint = yyjson_mut_obj_add_obj(doc, root, "verification");
+    const char *blocker = selection_blocker(result, partial, ctx);
+    if (blocker) {
+        yyjson_mut_obj_add_str(doc, hint, "verification_blocker", blocker);
+    } else {
+        yyjson_mut_obj_add_str(doc, hint, "candidate_column", "qn");
+        yyjson_mut_obj_add_str(doc, hint, "expected_generation", ctx->generation);
+        yyjson_mut_obj_add_str(
+            doc, hint, "review",
+            "Query rows only. Resolve each qn with get_code_snippet, check coverage "
+            "and select explicit manifest claims. No universal guarantee.");
+    }
+    return with_review(page, budget, doc);
+}
+
 static char *query_graph_json_response_text(const cbm_cypher_result_t *result, int row_offset,
                                             int row_count, int visible_count, bool exact_total,
                                             const query_graph_cursor_context_t *cursor_context) {
@@ -6789,6 +6847,10 @@ static char *handle_query_graph(cbm_mcp_server_t *srv, const char *args) {
         free(json);
         json = query_graph_budget_floor_text(&result, row_offset, exact_total, qg_legacy_json);
     }
+    if (json && qg_legacy_json && !missed_graph && wants_verification(srv, args))
+        json = suggest_query_review(json, byte_budget, &result,
+                                    row_offset != 0 || output_rows != result.row_count,
+                                    &cursor_context);
     cbm_cypher_result_free(&result);
     free(cursor_arg);
     free(query);
@@ -19451,6 +19513,26 @@ static char *search_code_scan_error(search_scratch_t *scratch, const char *outpu
     return cbm_mcp_text_result(message, true);
 }
 
+static char *suggest_match_review(char *page, size_t budget, const char *project,
+                                  const search_result_t *first) {
+    if (!first->qualified_name || !*first->qualified_name || !project)
+        return page;
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = yyjson_mut_obj(doc);
+    yyjson_mut_doc_set_root(doc, root);
+    yyjson_mut_val *hint = yyjson_mut_obj_add_obj(doc, root, "verification");
+    yyjson_mut_obj_add_str(doc, hint, "review",
+                           "First ranked match only. Review the assertion in context before "
+                           "choosing a postcondition.");
+    yyjson_mut_obj_add_str(doc, hint, "tool", "get_code_snippet");
+    yyjson_mut_val *request = yyjson_mut_obj_add_obj(doc, hint, "request");
+    yyjson_mut_obj_add_str(doc, request, "project", project);
+    yyjson_mut_obj_add_str(doc, request, "qualified_name", first->qualified_name);
+    yyjson_mut_obj_add_str(doc, request, "format", "json");
+    yyjson_mut_obj_add_bool(doc, request, "suggest_verify", true);
+    return with_review(page, budget, doc);
+}
+
 static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     char *pattern = cbm_mcp_get_string_arg(args, "pattern");
     char *project = get_project_arg(args);
@@ -20069,6 +20151,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
                 sc_legacy_json, &request_containment);
             if (candidate && strlen(candidate) <= byte_budget) {
                 best_payload = candidate;
+                output_count = candidate_rows;
                 break;
             }
             free(candidate);
@@ -20082,6 +20165,8 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         payload = search_budget_floor(sr_count, raw_count, gm_count, result_start, result_limit,
                                       raw_start, raw_limit, directory_start, directory_limit,
                                       dir_total, scan_saturated, sc_legacy_json, max_output_tokens);
+    } else if (sc_legacy_json && mode != 2 && output_count > 0 && wants_verification(srv, args)) {
+        payload = suggest_match_review(payload, byte_budget, project, &sr[result_start]);
     }
     root_containment_free(&request_containment);
     char *result = cbm_mcp_text_result(payload ? payload : "out of memory", payload == NULL);
@@ -23120,6 +23205,29 @@ static char *adr_section_updates_error(const adr_section_updates_t *u) {
     return json;
 }
 
+/* Only standalone "verify: ID" lines are references. They never define a
+ * policy, supply premises or authorize a write. Preserve the full ADR text. */
+static void adr_verification_refs(yyjson_mut_doc *doc, yyjson_mut_val *root, const char *content) {
+    yyjson_mut_val *hint = yyjson_mut_obj_add_obj(doc, root, "verification");
+    yyjson_mut_val *ids = yyjson_mut_obj_add_arr(doc, hint, "claim_ids");
+    for (const char *line = content; line && *line;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        if (len && line[len - 1] == '\r')
+            len--;
+        if (len > 8 && len <= 72 && !memcmp(line, "verify: ", 8) &&
+            strspn(line + 8, "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-") ==
+                len - 8) {
+            if (yyjson_mut_arr_size(ids) == 64) {
+                yyjson_mut_obj_add_bool(doc, hint, "truncated", true);
+                break;
+            }
+            yyjson_mut_arr_add_strncpy(doc, ids, line + 8, len - 8);
+        }
+        line = end ? end + 1 : NULL;
+    }
+}
+
 static char *handle_manage_adr(cbm_mcp_server_t *srv, const char *args) {
     char *project = get_project_arg(args);
     char *mode_str = cbm_mcp_get_string_arg(args, "mode");
@@ -23398,6 +23506,8 @@ static char *handle_manage_adr(cbm_mcp_server_t *srv, const char *args) {
             yyjson_mut_obj_add_strcpy(doc, root_obj, "content", adr_content);
             yyjson_mut_obj_add_int(doc, root_obj, "total_lines", adr_line_count(adr_content));
             yyjson_mut_obj_add_bool(doc, root_obj, "content_complete", true);
+            if (wants_verification(srv, args) && mcp_wants_json(args))
+                adr_verification_refs(doc, root_obj, adr_content);
         } else {
             yyjson_mut_obj_add_str(doc, root_obj, "content", "");
             yyjson_mut_obj_add_str(doc, root_obj, "status", "no_adr");
@@ -23509,6 +23619,7 @@ static char *handle_ingest_traces(cbm_mcp_server_t *srv, const char *args) {
         goto release_request;
     }
 
+    const char *observed_from = NULL, *observed_to = NULL;
     long long pairs_stored = 0, pairs_unmatched = 0, paths_stored = 0, malformed = 0;
     const char *unmatched_sample[INGEST_UNMATCHED_SAMPLE];
     int unmatched_sample_count = 0;
@@ -23579,8 +23690,13 @@ static char *handle_ingest_traces(cbm_mcp_server_t *srv, const char *args) {
 
         for (size_t h = 0; h + 1 < hop_count; h++) {
             if (cbm_store_observed_upsert_pair(store, project, hops[h], hops[h + 1], label,
-                                               count) == CBM_STORE_OK)
+                                               count) == CBM_STORE_OK) {
                 pairs_stored++;
+                if (!observed_from) {
+                    observed_from = hops[h];
+                    observed_to = hops[h + 1];
+                }
+            }
         }
         if (path) {
             char *path_json =
@@ -23629,6 +23745,22 @@ static char *handle_ingest_traces(cbm_mcp_server_t *srv, const char *args) {
     yyjson_mut_obj_add_int(doc, root, "pair_total", pair_total);
     if (evicted_runs > 0)
         yyjson_mut_obj_add_int(doc, root, "evicted_runs", evicted_runs);
+    if (observed_from && !evicted_runs && wants_verification(srv, args)) {
+        yyjson_mut_val *hint = yyjson_mut_obj_add_obj(doc, root, "verification");
+        yyjson_mut_obj_add_str(doc, hint, "review",
+                               "One observed pair. Compare to represented calls. A sample cannot "
+                               "establish absence.");
+        yyjson_mut_obj_add_str(doc, hint, "observed_to", observed_to);
+        yyjson_mut_obj_add_str(doc, hint, "tool", "trace_path");
+        yyjson_mut_val *req = yyjson_mut_obj_add_obj(doc, hint, "request");
+        yyjson_mut_obj_add_str(doc, req, "project", project);
+        yyjson_mut_obj_add_str(doc, req, "function_name", observed_from);
+        yyjson_mut_obj_add_str(doc, req, "direction", "outbound");
+        yyjson_mut_obj_add_int(doc, req, "depth", 1);
+        yyjson_mut_obj_add_bool(doc, req, "include_tests", true);
+        yyjson_mut_obj_add_str(doc, req, "format", "json");
+        yyjson_mut_obj_add_bool(doc, req, "suggest_verify", true);
+    }
 
     char *json = root && yy_mut_normalize_output_text(doc, root, true)
                      ? yyjson_mut_write_opts(doc, 0, cbm_json_writer_allocator(), NULL, NULL)

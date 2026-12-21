@@ -28,10 +28,12 @@ With the producer, add `"suggest_verify":true` and `"format":"json"` to an ordin
 
 ### Turn other evidence into reviewed claims
 
-* Use `query_graph` to enumerate a bounded set of candidates. Preserve the query and generation, resolve every continuation and check for saturation. If the set is incomplete, report the gap. A universal rule requires a complete selector domain.
-* Use `search_code` to find assert statements and documented invariants. Read the surrounding branch, error paths and intended domain. Translate a requirement only after reviewing its meaning.
-* Treat `ingest_traces` observations as examples for investigating witnesses. A missing observation cannot prove the absence of a path. Ingestion remains a separate explicit write.
-* Use the read mode of `manage_adr` to locate a reviewed boundary decision. Assign a stable claim ID and keep the ADR reference alongside the manifest. Review policy edits independently. Verification never edits an ADR.
+Use `suggest_verify: true` with JSON results. Optional guidance yields to existing rows and cursors when space is tight. No suggestion certifies an input or changes a policy.
+
+* For `query_graph`, try `MATCH (n:Function) RETURN n.qualified_name AS qn` with an appropriate scope. A single complete page of 1–64 nonempty rows in the sole column `qn` can identify candidates under a store generation. Incomplete pages, warnings and other shapes return a blocker when space permits. The caller must review the query itself, including any filters, limits and aliases. Check coverage and resolve each name before building a manifest. No query establishes a universal selector domain.
+* For `search_code`, compact and full JSON pages can offer a `get_code_snippet` request for the first ranked symbol. Inspect the assertion, branch and intended input domain before writing an explicit requirement. Raw matches and files alone supply no contract.
+* For `ingest_traces`, a resolved pair can suggest a one-hop outbound `trace_path` request and identify the observed callee. This tool is still an explicit write. A sample cannot establish absence. Eviction suppresses the suggestion.
+* In an ADR, a standalone line such as `verify: api.db` references a claim ID. `manage_adr` with `mode: get` can return up to 64 references in document order under `verification.claim_ids`. Check `truncated` before using them. Match the IDs with a reviewed manifest separately. Reading these references never applies a rule or updates the document.
 
 ## Try a proof
 

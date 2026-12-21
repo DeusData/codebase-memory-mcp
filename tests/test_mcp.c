@@ -9174,6 +9174,102 @@ TEST(tool_index_status_fails_closed_without_indexed_checkout_identity) {
 /* BT-240 lean-default guard: the freshness verdict is diagnostics — a
  * report-only signal that never auto-indexes — so it must stay out of the
  * common (non-verbose) status call. */
+static bool review_hint(cbm_mcp_server_t *srv, const char *tool, const char *args,
+                        const char *required, const char *absent) {
+    char *result = cbm_mcp_handle_tool(srv, tool, args);
+    char *inner = result ? extract_text_content(result) : NULL;
+    bool ok = inner && !strstr(result, "\"isError\":true") && strstr(inner, required) &&
+              !strstr(inner, absent) && !strstr(inner, "\"verdict\"");
+    if (!ok)
+        printf("Unexpected %s response: %.500s\n", tool, inner ? inner : "(none)");
+    free(inner);
+    free(result);
+    return ok;
+}
+
+TEST(verification_query_candidates) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+#define QG_VERIFY                                        \
+    "{\"project\":\"test-project\",\"format\":\"json\"," \
+    "\"query\":\"MATCH (n:Function) RETURN n.qualified_name AS qn\""
+    ASSERT(review_hint(srv, "query_graph", QG_VERIFY "}", "ProcessOrder", "verification"));
+    ASSERT(review_hint(srv, "query_graph", QG_VERIFY ",\"suggest_verify\":true}",
+                       "\"candidate_column\":\"qn\"", "verification_blocker"));
+    ASSERT(review_hint(srv, "query_graph", QG_VERIFY ",\"suggest_verify\":true,\"max_rows\":1}",
+                       "partial_selection", "candidate_column"));
+    ASSERT(review_hint(srv, "query_graph", QG_VERIFY ",\"suggest_verify\":true,\"offset\":1}",
+                       "partial_selection", "candidate_column"));
+    ASSERT(review_hint(
+        srv, "query_graph",
+        "{\"project\":\"test-project\",\"format\":\"json\","
+        "\"query\":\"MATCH (n:Function) RETURN n.name AS name\",\"suggest_verify\":true}",
+        "require_qn_column", "candidate_column"));
+#undef QG_VERIFY
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    PASS();
+}
+
+TEST(verification_match_review) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    const char *args = "{\"project\":\"test-project\",\"format\":\"json\","
+                       "\"pattern\":\"ProcessOrder\",\"suggest_verify\":true}";
+    ASSERT(review_hint(srv, "search_code", args, "get_code_snippet", "\"ensures\""));
+    cbm_mcp_server_set_tool_profile(srv, CBM_MCP_TOOL_PROFILE_SCOUT);
+    char *denied = cbm_mcp_handle_tool(srv, "search_code", args);
+    ASSERT_NOT_NULL(denied);
+    ASSERT_NOT_NULL(strstr(denied, "not available in the scout tool profile"));
+    ASSERT_NULL(strstr(denied, "get_code_snippet"));
+    free(denied);
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    PASS();
+}
+
+TEST(verification_adr_refs) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    ASSERT(review_hint(srv, "manage_adr",
+                       "{\"project\":\"test-project\",\"mode\":\"update\",\"suggest_verify\":true,"
+                       "\"content\":\"# Boundary\\nverify: api.db\\r\\nverify: not valid\\n\"}",
+                       "updated", "claim_ids"));
+    ASSERT(review_hint(srv, "manage_adr",
+                       "{\"project\":\"test-project\",\"mode\":\"get\",\"format\":\"json\","
+                       "\"suggest_verify\":true}",
+                       "\"claim_ids\":[\"api.db\"]", "\"request\""));
+    ASSERT(review_hint(srv, "manage_adr",
+                       "{\"project\":\"test-project\",\"mode\":\"get\",\"format\":\"json\"}",
+                       "verify: api.db", "claim_ids"));
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    PASS();
+}
+
+TEST(verification_observation) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    ASSERT(review_hint(srv, "ingest_traces",
+                       "{\"project\":\"test-project\",\"suggest_verify\":true,\"traces\":["
+                       "{\"caller\":\"unresolved\",\"callee\":\"also_missing\"},"
+                       "{\"path\":[\"test-project.cmd.server.main.HandleRequest\","
+                       "\"test-project.cmd.server.main.ProcessOrder\"]}]}",
+                       "\"function_name\":\"test-project.cmd.server.main.HandleRequest\"",
+                       "\"rule\""));
+    ASSERT(review_hint(srv, "ingest_traces",
+                       "{\"project\":\"test-project\",\"suggest_verify\":true,\"traces\":["
+                       "{\"caller\":\"unresolved\",\"callee\":\"also_missing\"}]}",
+                       "\"pairs_stored\":0", "\"verification\""));
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    PASS();
+}
+
 TEST(verification_scope_discovery) {
     char tmp[256];
     cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
@@ -32046,6 +32142,10 @@ SUITE(mcp) {
     RUN_TEST(tool_check_index_coverage_surfaces_lookup_errors);
     RUN_TEST(tool_index_status_includes_git_metadata);
     RUN_TEST(tool_index_status_fails_closed_without_indexed_checkout_identity);
+    RUN_TEST(verification_query_candidates);
+    RUN_TEST(verification_match_review);
+    RUN_TEST(verification_adr_refs);
+    RUN_TEST(verification_observation);
     RUN_TEST(verification_scope_discovery);
     RUN_TEST(verification_language_discovery);
     RUN_TEST(verification_snapshot_discovery);

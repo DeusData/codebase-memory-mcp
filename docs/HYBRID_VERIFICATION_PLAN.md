@@ -6,7 +6,7 @@ This document describes proposed work and acceptance checks. [Hybrid verificatio
 
 ## Qualification record
 
-The draft now includes an experimental Core profile, opt-in JSON suggestions across ten discovery tools, generation pins, a two-index CLI comparison, batch-local graph sharing and a Lens import view. See the [usage guide](HYBRID_VERIFICATION.md#prepare-a-check-during-exploration) for the available controls. No legacy tool is retired.
+The draft now includes an experimental Core profile, opt-in JSON suggestions across fourteen tools, generation pins, a two-index CLI comparison, batch-local graph sharing and a Lens import view. See the [usage guide](HYBRID_VERIFICATION.md#prepare-a-check-during-exploration) for the available controls. No legacy tool is retired.
 
 ### Deterministic checks
 
@@ -44,16 +44,16 @@ On 2026-12-21 the native code at `836530f3e` produced 91 byte-identical certific
 
 ### Discovery footprint
 
-Run `python3 scripts/measure-verification-discovery.py build/c/codebase-memory-mcp build/c/codebase-memory-mcp-replay`. The output includes timestamp, platform, binary digests and per-tool bytes. The table records compact UTF-8 JSON bytes excluding the RPC envelope for the producer with the discovery changes in `c89061902` on macOS ARM64, 2026-12-21. The final column simulates adding the load annotation to verify. Actual clients decide what to load.
+Run `python3 scripts/measure-verification-discovery.py build/c/codebase-memory-mcp build/c/codebase-memory-mcp-replay`. The output includes timestamp, platform, binary digests and per-tool bytes. The table records compact UTF-8 JSON bytes excluding the RPC envelope for the producer with the discovery changes in the fourteen-tool suggestion build on Linux ARM64, 2026-12-21. The final column simulates adding the load annotation to verify. Actual clients decide what to load.
 
 | Profile | Tools | Initialize | Tool list | Upfront array | With verify upfront |
 |---|---:|---:|---:|---:|---:|
-| Default | 18 | 1,477 | 23,236 | 5,573 | 6,872 |
-| Analysis | 14 | 1,013 | 18,389 | 5,573 | 6,872 |
+| Default | 18 | 1,477 | 23,188 | 5,573 | 6,872 |
+| Analysis | 14 | 1,013 | 18,461 | 5,573 | 6,872 |
 | Scout | 8 | 616 | 10,080 | 5,465 | Unavailable |
-| Core | 11 | 577 | 15,584 | 5,573 | 6,872 |
+| Core | 11 | 577 | 15,620 | 5,573 | 6,872 |
 
-These measurements do not measure agent selection, explanation quality, task success or session tokens. The paired evaluation, independent rule review and platform gates below still apply. The guidance for query selection, literal search, observations and ADRs below describes manual workflows. Automatic import and evidence linking are open.
+These measurements do not measure agent selection, explanation quality, task success or session tokens. The paired evaluation, independent rule review and platform gates below still apply. The query, search, trace-ingestion and ADR integrations prepare manual review. They do not turn candidate data into policy.
 
 ### Paired agent study
 
