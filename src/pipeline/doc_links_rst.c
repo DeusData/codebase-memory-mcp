@@ -576,7 +576,7 @@ static rr_res_t rr_dotted_step(const rr_index_t *x, const cbm_gbuf_t *graph, con
     }
     char qn[RR_PATH_CAP * PAIR_LEN];
     snprintf(qn, sizeof(qn), "%s.%s", mod->qn_base, rest);
-    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(graph, qn);
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_named_by_qn(graph, qn);
     if (n) {
         return (rr_res_t){RR_HIT, n, true};
     }
@@ -1470,7 +1470,7 @@ static void rr_literalinclude(const rr_index_t *x, const cbm_gbuf_t *graph, cons
                 *c = *c == '/' ? '.' : *c;
             }
             snprintf(qn, sizeof(qn), "%s.%s.%s", x->project, dotted, pyobject);
-            n = cbm_gbuf_find_by_qn(graph, qn);
+            n = cbm_gbuf_find_named_by_qn(graph, qn);
         }
         if (n) {
             rr_edge(out, n, true, 0, 0);

@@ -1782,6 +1782,26 @@ static const char *commonjs_require_bound_name(CBMExtractCtx *ctx, TSNode parent
     return cbm_node_text(ctx->arena, name, ctx->source);
 }
 
+/* #3406: `const { a, b: c } = require('./m')` binds `a` and `c`; `c` keeps the
+ * exported member `b`, as `import { b as c }` does. */
+static void push_commonjs_pattern_imports(CBMExtractCtx *ctx, TSNode pattern, const char *path) {
+    uint32_t n = ts_node_named_child_count(pattern);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode member;
+        TSNode local;
+        if (!cbm_cjs_flat_pattern_entry(ts_node_named_child(pattern, i), &member, &local)) {
+            continue;
+        }
+        CBMImport imp = {
+            .local_name = cbm_node_text(ctx->arena, local, ctx->source),
+            .module_path = path,
+            .member = cbm_node_text(ctx->arena, member, ctx->source),
+            .kind = CBM_IMPORT_KIND_REQUIRE_MEMBER,
+        };
+        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+    }
+}
+
 /* Handle CommonJS `require("path")` call_expression nodes.  The local name
  * is derived from the enclosing variable_declarator / assignment when
  * possible (so `const foo = require('./foo')` emits local_name="foo"),
@@ -1853,6 +1873,10 @@ static bool process_commonjs_require(CBMExtractCtx *ctx, TSNode call) {
     CBMImport imp = {
         .local_name = local_name, .module_path = path, .local_name_synthesized = synthesized};
     cbm_imports_push(&ctx->result->imports, a, imp);
+    if (!ts_node_is_null(parent) && cbm_cjs_flat_require_pattern(parent, ctx->source)) {
+        push_commonjs_pattern_imports(ctx, ts_node_child_by_field_name(parent, TS_FIELD("name")),
+                                      path);
+    }
     return true;
 }
 
@@ -3189,46 +3213,6 @@ static void parse_spec_imports(CBMExtractCtx *ctx) {
 // that the main parser uses.  Adding another host language is a one-line
 // declaration in lang_specs.c.
 
-typedef struct {
-    TSNode script;
-    TSNode content;
-} CBMEmbeddedBlock;
-
-static void embedded_collect_content_nodes(TSNode root, const CBMEmbeddedLangSpec *spec,
-                                           CBMEmbeddedBlock *out, int *out_count, int max_out) {
-    /* Iterative DFS so deeply-nested script blocks are still found.  Cap the
-     * stack to a sane bound (host grammars do not have million-deep markup
-     * trees) — no need to introduce TSNodeStack here. */
-    enum { EMBED_STACK_CAP = 1024 };
-    TSNode stack[EMBED_STACK_CAP];
-    int top = 0;
-    stack[top++] = root;
-    while (top > 0 && *out_count < max_out) {
-        TSNode node = stack[--top];
-        const char *kind = ts_node_type(node);
-        if (strcmp(kind, spec->script_node_type) == 0) {
-            uint32_t cc = ts_node_child_count(node);
-            for (uint32_t k = 0; k < cc; k++) {
-                TSNode c = ts_node_child(node, k);
-                if (strcmp(ts_node_type(c), spec->content_node_type) == 0) {
-                    out[*out_count] = (CBMEmbeddedBlock){.script = node, .content = c};
-                    (*out_count)++;
-                    if (*out_count >= max_out) {
-                        return;
-                    }
-                    break; /* one content node per script element */
-                }
-            }
-            /* Do not descend into <script>'s children — content already taken. */
-            continue;
-        }
-        uint32_t count = ts_node_child_count(node);
-        for (int i = (int)count - 1; i >= 0 && top < EMBED_STACK_CAP; i--) {
-            stack[top++] = ts_node_child(node, (uint32_t)i);
-        }
-    }
-}
-
 static bool ascii_trimmed_equals(const char *value, const char *expected) {
     if (!value || !expected) {
         return false;
@@ -3306,29 +3290,36 @@ static bool apply_script_attribute(CBMExtractCtx *ctx, TSNode attribute, CBMLang
  * whether and how an inline program is parsed off the <script> start tag.
  * *language enters holding the spec row's default and leaves holding the
  * grammar to parse with; an attribute-free block (Astro's frontmatter fence)
- * keeps the row's language rather than falling through to JavaScript. */
+ * keeps the row's language rather than falling through to JavaScript.
+ * Pre-order cursor walk that does not descend into an attribute: no
+ * pending-node stack, so a start tag with many attributes is still read in
+ * full instead of dropping the block (#2388). */
 static bool script_embedded_language(CBMExtractCtx *ctx, TSNode script, CBMLanguage *language) {
-    enum { SCRIPT_ATTR_STACK_CAP = 128 };
-    TSNode stack[SCRIPT_ATTR_STACK_CAP];
-    int top = 0;
-    stack[top++] = script;
-    while (top > 0) {
-        TSNode node = stack[--top];
-        if (strcmp(ts_node_type(node), "attribute") == 0) {
-            if (!apply_script_attribute(ctx, node, language)) {
-                return false;
-            }
+    TSTreeCursor cursor = ts_tree_cursor_new(script);
+    bool parse = true;
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        bool is_attribute = ts_node_is_named(node) && strcmp(ts_node_type(node), "attribute") == 0;
+        if (is_attribute && !apply_script_attribute(ctx, node, language)) {
+            parse = false;
+            break;
+        }
+        if (!is_attribute && ts_tree_cursor_goto_first_child(&cursor)) {
             continue;
         }
-        uint32_t count = ts_node_named_child_count(node);
-        if ((int)count > SCRIPT_ATTR_STACK_CAP - top) {
-            return false;
+        bool done = false;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                done = true;
+                break;
+            }
         }
-        for (int i = (int)count - 1; i >= 0; i--) {
-            stack[top++] = ts_node_named_child(node, (uint32_t)i);
+        if (done) {
+            break;
         }
     }
-    return true;
+    ts_tree_cursor_delete(&cursor);
+    return parse;
 }
 
 /* CFML's <cfscript> carries no attributes and its embedded language is fixed
@@ -3338,17 +3329,17 @@ static bool markup_script_host(CBMLanguage language) {
            language == CBM_LANG_ASTRO;
 }
 
-static void parse_one_embedded_block(CBMExtractCtx *ctx, const CBMEmbeddedBlock *block,
+static void parse_one_embedded_block(CBMExtractCtx *ctx, TSNode content,
                                      CBMLanguage embedded_language) {
     const TSLanguage *language = cbm_ts_language(embedded_language);
     if (!language || ctx->source_len < 0) {
         return;
     }
     TSRange range = {
-        .start_point = ts_node_start_point(block->content),
-        .end_point = ts_node_end_point(block->content),
-        .start_byte = ts_node_start_byte(block->content),
-        .end_byte = ts_node_end_byte(block->content),
+        .start_point = ts_node_start_point(content),
+        .end_point = ts_node_end_point(content),
+        .start_byte = ts_node_start_byte(content),
+        .end_byte = ts_node_end_byte(content),
     };
     if (range.end_byte <= range.start_byte || range.end_byte > (uint32_t)ctx->source_len) {
         return;
@@ -3569,24 +3560,59 @@ static void parse_cfml_imports(CBMExtractCtx *ctx) {
     }
 }
 
+/* Parse the first content node of one script element, unless its tag rules
+ * inline extraction out. */
+static void parse_script_element(CBMExtractCtx *ctx, const CBMEmbeddedLangSpec *spec,
+                                 TSNode script) {
+    uint32_t cc = ts_node_child_count(script);
+    for (uint32_t k = 0; k < cc; k++) {
+        TSNode c = ts_node_child(script, k);
+        if (strcmp(ts_node_type(c), spec->content_node_type) != 0) {
+            continue;
+        }
+        CBMLanguage embedded_language = spec->embedded_language;
+        if (markup_script_host(ctx->language) &&
+            !script_embedded_language(ctx, script, &embedded_language)) {
+            return;
+        }
+        parse_one_embedded_block(ctx, c, embedded_language);
+        return; /* one content node per script element */
+    }
+}
+
+/* Iterative pre-order cursor walk: no pending-node stack and no block cap, so
+ * neither a wide page nor a run of data or template blocks ahead of the
+ * programs drops a block, and deep nesting cannot exhaust the C stack
+ * (#2388). Each block is filtered and parsed as it is found, in source
+ * order. */
+static void parse_embedded_blocks(CBMExtractCtx *ctx, const CBMEmbeddedLangSpec *spec) {
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        bool is_script = strcmp(ts_node_type(node), spec->script_node_type) == 0;
+        if (is_script) {
+            parse_script_element(ctx, spec, node);
+        }
+        /* Do not descend into <script>'s children: content already taken. */
+        if (!is_script && ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                ts_tree_cursor_delete(&cursor);
+                return;
+            }
+        }
+    }
+}
+
 static void parse_embedded_imports(CBMExtractCtx *ctx) {
     const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
     if (!spec || !spec->embedded_imports) {
         return;
     }
     for (const CBMEmbeddedLangSpec *e = spec->embedded_imports; e->script_node_type != NULL; e++) {
-        enum { MAX_EMBEDDED_BLOCKS = 16 };
-        CBMEmbeddedBlock hits[MAX_EMBEDDED_BLOCKS];
-        int hit_count = 0;
-        embedded_collect_content_nodes(ctx->root, e, hits, &hit_count, MAX_EMBEDDED_BLOCKS);
-        for (int i = 0; i < hit_count; i++) {
-            CBMLanguage embedded_language = e->embedded_language;
-            if (markup_script_host(ctx->language) &&
-                !script_embedded_language(ctx, hits[i].script, &embedded_language)) {
-                continue;
-            }
-            parse_one_embedded_block(ctx, &hits[i], embedded_language);
-        }
+        parse_embedded_blocks(ctx, e);
     }
 }
 
@@ -4261,11 +4287,8 @@ static void parse_css_imports(CBMExtractCtx *ctx) {
 }
 
 // --- HTML imports ---
-// `<script src="app.js">` and `<link href="style.css">` reference sibling
-// files. tree-sitter-html exposes these as `start_tag` -> `attribute`
-// (attribute_name src/href) -> quoted_attribute_value -> attribute_value. DFS
-// for start_tags and emit one import per src/href value. (Embedded <script>
-// bodies are still handled separately by parse_embedded_imports.)
+// Mark src/href values (e.g. <script src="app.js"> and <link href="style.css">)
+// as HTML URLs. Imports in inline scripts come from parse_embedded_imports.
 static void html_extract_tag_src(CBMExtractCtx *ctx, TSNode tag) {
     CBMArena *a = ctx->arena;
     uint32_t nc = ts_node_named_child_count(tag);
@@ -4285,7 +4308,11 @@ static void html_extract_tag_src(CBMExtractCtx *ctx, TSNode tag) {
             path = cbm_node_text(a, val, ctx->source);
         }
         if (path && path[0]) {
-            CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
+            CBMImport imp = {
+                .local_name = path_last(a, path),
+                .module_path = path,
+                .kind = CBM_IMPORT_KIND_HTML_URL,
+            };
             cbm_imports_push(&ctx->result->imports, a, imp);
         }
     }

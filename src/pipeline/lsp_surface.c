@@ -69,8 +69,23 @@
  * surface has neither: a dependent re-resolved against it would lose the
  * engine answers a full index gives through the identities of that file's
  * Java declarations, and read such a supertype as the raw text or not at all;
- * it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 8 };
+ * it must be re-extracted.
+ * 9: Kotlin defs carry their declared types' identities in "ty" (the Kotlin
+ * row of type_scope.c); "ret" holds a Kotlin function's declared return type,
+ * "spt" a nullable parameter's user type (`t: Foo?`: Foo, not "?"), and "emb"
+ * every segment of a supertype (`: a.b.Base()`: a.b.Base, not "a"); "rt" of a
+ * Kotlin member type is the type whose body declares it, and "mu" marks a
+ * Kotlin type whose declaration meets a region its file did not parse (its
+ * member types are not all listed). A
+ * version-8 surface holds a Kotlin file's defs without them: a dependent
+ * re-resolved against it would lose the engine answers a full index gives
+ * through that file's declared types; it must be re-extracted.
+ * 10: every def carries "gt" and "st", true for a JavaScript or TypeScript
+ * `get` or `set` accessor. A version-9 surface has neither: a dependent
+ * re-resolved against it would take that file's getters for ordinary methods
+ * and register its setters, and lose the calls a full index resolves through
+ * a typed getter (`this.a.b()`); it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 10 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -894,6 +909,11 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "fd", d->field_defs);
         add_str_or_null(doc, o, "mn", d->method_names_str);
         add_str_array_or_null(doc, o, "spt", d->signature_param_types, d->signature_param_count);
+        /* Kotlin's parameter marks, only where a definition has one: every
+         * other row stays as before. */
+        if (d->signature_param_marks) {
+            yyjson_mut_obj_add_str(doc, o, "spm", d->signature_param_marks);
+        }
         yyjson_mut_obj_add_bool(doc, o, "ii", d->is_interface);
         yyjson_mut_obj_add_int(doc, o, "lg", (int)d->lang);
         add_str_or_null(doc, o, "ns", d->namespace_name);
@@ -905,7 +925,17 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "sk", d->supertype_kinds);
         add_str_or_null(doc, o, "mr", d->member_rules);
         yyjson_mut_obj_add_bool(doc, o, "sg", d->is_singleton);
+        if (d->members_unread) {
+            yyjson_mut_obj_add_bool(doc, o, "mu", true);
+        }
+        /* Kotlin's `override`, only where a definition carries it: every
+         * other row stays as before. */
+        if (d->is_override) {
+            yyjson_mut_obj_add_bool(doc, o, "ov", true);
+        }
         add_str_or_null(doc, o, "mx", d->mixin_refs);
+        yyjson_mut_obj_add_bool(doc, o, "gt", d->is_getter);
+        yyjson_mut_obj_add_bool(doc, o, "st", d->is_setter);
         /* Stored for the routes that resolve against this row without
          * re-extracting it; never hashed (see SURFACE_CODEC_VERSION). */
         if (identities && d->type_scope) {
@@ -1312,6 +1342,9 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->method_names_str = arena_str_or_null(arena, yyjson_obj_get(o, "mn"));
         d->signature_param_types =
             arena_str_array(arena, yyjson_obj_get(o, "spt"), false, &d->signature_param_count);
+        /* Read as stored: marks that are not one per entry leave the shape
+         * unknown to the registrar (kotlin_lsp.c kt_apply_param_marks). */
+        d->signature_param_marks = arena_str_or_null(arena, yyjson_obj_get(o, "spm"));
         d->is_interface = yyjson_get_bool(yyjson_obj_get(o, "ii"));
         d->lang = (CBMLanguage)yyjson_get_int(yyjson_obj_get(o, "lg"));
         d->namespace_name = arena_str_or_null(arena, yyjson_obj_get(o, "ns"));
@@ -1322,10 +1355,14 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->decorators = arena_str_array(arena, yyjson_obj_get(o, "dec"), true, &dec_count);
         d->alias_target = arena_str_or_null(arena, yyjson_obj_get(o, "al"));
         d->is_singleton = yyjson_get_bool(yyjson_obj_get(o, "sg"));
+        d->members_unread = yyjson_get_bool(yyjson_obj_get(o, "mu"));
+        d->is_override = yyjson_get_bool(yyjson_obj_get(o, "ov"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
         d->supertype_kinds = arena_str_or_null(arena, yyjson_obj_get(o, "sk"));
         d->member_rules = arena_str_or_null(arena, yyjson_obj_get(o, "mr"));
+        d->is_getter = yyjson_get_bool(yyjson_obj_get(o, "gt"));
+        d->is_setter = yyjson_get_bool(yyjson_obj_get(o, "st"));
         if (!d->qualified_name || !d->short_name || !d->label) {
             /* A def the writer could not have produced: qn/sn/label are
              * unconditionally present in build_lsp_def output. Corrupt row. */

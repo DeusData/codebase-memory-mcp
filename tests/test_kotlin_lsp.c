@@ -314,8 +314,34 @@ TEST(ktlsp_companion_object_call) {
                                       "}\n"
                                       "fun main() { val log = Logger.create() }\n");
     ASSERT_NOT_NULL(r);
-    /* Foo.bar() with bar in Companion */
-    ASSERT_GTE(require_resolved(r, "main", "create"), 0);
+    /* Foo.bar() with bar in an unnamed companion. The extractor makes no node
+     * for a member of an unnamed companion, so the file has no definition named
+     * `create` and the run emits no row: a row would reach no node of its own,
+     * and the call join may place it on another `create` of the project. Once
+     * the extractor makes a node for such a member, the file has a definition
+     * of that name and the row is emitted again
+     * (ktlsp_companion_member_name_defined_in_file is the side with one). */
+    ASSERT_EQ(count_resolved(r, "main", "create"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The other side of ktlsp_companion_object_call: the file defines the name
+ * `create` (a top-level function), so the run keeps its row for the
+ * companion's `create`. The rule cannot tell from a name whether a definition
+ * of that name is the companion member's own node (the extractor puts some
+ * companions' members elsewhere), so it keeps the row. Pinned here: the row is
+ * emitted. Not pinned: which node the call join gives it, the join's decision. */
+TEST(ktlsp_companion_member_name_defined_in_file) {
+    CBMFileResult *r = extract_kotlin("class Logger {\n"
+                                      "    companion object {\n"
+                                      "        fun create(): Logger = Logger()\n"
+                                      "    }\n"
+                                      "}\n"
+                                      "fun create(): Int = 0\n"
+                                      "fun main() { val log = Logger.create() }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "main", "Companion.create"), 0);
     cbm_free_result(r);
     PASS();
 }
@@ -647,7 +673,11 @@ TEST(ktlsp_factory_pattern) {
                                       "    db.query()\n"
                                       "}\n");
     ASSERT_NOT_NULL(r);
-    ASSERT_GTE(require_resolved(r, "main", "create"), 0);
+    /* `create` is a member of an unnamed companion: no node, so no row (see
+     * ktlsp_companion_object_call; the row returns once the extractor makes a
+     * node for it). The call is still typed: `db.query()` resolves through
+     * `create`'s return type. */
+    ASSERT_EQ(count_resolved(r, "main", "create"), 0);
     ASSERT_GTE(require_resolved(r, "main", "query"), 0);
     cbm_free_result(r);
     PASS();
@@ -1438,6 +1468,7 @@ SUITE(kotlin_lsp) {
     RUN_TEST(ktlsp_string_method_dispatch);
     RUN_TEST(ktlsp_list_method_dispatch);
     RUN_TEST(ktlsp_companion_object_call);
+    RUN_TEST(ktlsp_companion_member_name_defined_in_file);
     RUN_TEST(ktlsp_object_singleton);
     RUN_TEST(ktlsp_extension_function);
     RUN_TEST(ktlsp_extension_method_on_list);

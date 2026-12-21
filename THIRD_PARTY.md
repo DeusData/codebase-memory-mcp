@@ -77,15 +77,22 @@ License summary:
   smart-coin language, written for this project because no usable public
   grammar exists; its source and corpus tests live in
   `tools/tree-sitter-chialisp/`.
-- Fourteen further grammars (`arkts`, `assembly`, `cfml`, `cfscript`, `dotenv`,
-  `haskell`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`, `vba`, `vbnet`) are
+- Sixteen further grammars (`arkts`, `assembly`, `bash`, `cfml`, `cfscript`, `dotenv`,
+  `haskell`, `java`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`, `vba`, `vbnet`) are
   self-maintained forks that retain their original upstream authors' licenses —
   see the manifest for per-grammar provenance. `arkts` is a first-party derivative of
   [tree-sitter/tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript)
   (MIT, (c) 2017 Max Brunsfeld; on the
   [tree-sitter-javascript](https://github.com/tree-sitter/tree-sitter-javascript)
   base, MIT, (c) 2014 Max Brunsfeld) with (c) 2026 DeusData ArkTS additions;
-  its grammar source lives in `tools/tree-sitter-arkts/`. `javascript`
+  its grammar source lives in `tools/tree-sitter-arkts/`. `bash`
+  ([tree-sitter/tree-sitter-bash](https://github.com/tree-sitter/tree-sitter-bash),
+  MIT, (c) 2017 Max Brunsfeld) is the upstream grammar with one (c) 2026 DeusData
+  patch to its external scanner, so that a heredoc ends only on a line that is
+  exactly its delimiter; the patch lives in `tools/tree-sitter-bash/patches/`. `java`
+  ([tree-sitter/tree-sitter-java](https://github.com/tree-sitter/tree-sitter-java),
+  MIT, (c) 2017 Ayman Nadeem) includes a (c) 2026 DeusData patch to accept
+  `final` on record pattern components in `tools/tree-sitter-java/`. `javascript`
   ([tree-sitter/tree-sitter-javascript](https://github.com/tree-sitter/tree-sitter-javascript),
   MIT, (c) 2014 Max Brunsfeld) and `tsx`
   ([tree-sitter/tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript)'s
