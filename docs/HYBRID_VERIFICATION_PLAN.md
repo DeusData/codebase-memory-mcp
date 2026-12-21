@@ -27,7 +27,11 @@ The generated C graph fixtures compare 64 and 128 links or modules. Each include
 | Hub | 146 → 274 | 65 → 129 | 130 → 258 | 65 → 129 |
 | Independent modules | 524 → 1,036 | 65 → 129 | 130 → 258 | 65 → 129 |
 
-Large shared packages, deep dependency graphs, peak resource use, interrupted processes and indexed snapshot exchange still need separate qualification.
+The scheduler tests compare 32 and 64 claims using chains, hubs and fully connected acyclic graphs. Every layer is checked against a clean run after a provider failure, including eligibility, direct and transitive blocker IDs and stored certificate bytes. The two sparse shapes required 31 and 63 scheduler notifications. Dense graphs required 496 and 2,016, exactly the declared edge counts. A held SQLite reader forced publication to fail at commit. The original run remained usable and retrying the same run ID succeeded.
+
+The independent Python arithmetic oracle tests C and Rust 8-bit operations with constants 1, 3 and 7 over every representable input. It checks all encoded table values, the first violating input and the conclusion. On Linux ARM64 the producer returned 108 proofs, 108 counterexamples and 30 definedness gaps. The replay-only binary accepted all 216 decisive results and rejected every altered middle row. This covers the tested operations and operands, not all integer expressions.
+
+Large shared packages, peak resource use, abrupt process termination and indexed snapshot exchange still need separate qualification.
 
 ### Exchange evidence between builds
 
@@ -44,7 +48,7 @@ On 2026-12-21 the native code at `836530f3e` produced 91 byte-identical certific
 
 ### Discovery footprint
 
-Run `python3 scripts/measure-verification-discovery.py build/c/codebase-memory-mcp build/c/codebase-memory-mcp-replay`. The output includes timestamp, platform, binary digests and per-tool bytes. The table records compact UTF-8 JSON bytes excluding the RPC envelope for the producer with the discovery changes in the fourteen-tool suggestion build on Linux ARM64, 2026-12-21. The final column simulates adding the load annotation to verify. Actual clients decide what to load.
+Run `python3 scripts/measure-verification-discovery.py build/c/codebase-memory-mcp build/c/codebase-memory-mcp-replay`. The output includes timestamp, platform, binary digests and per-tool bytes. The table records compact UTF-8 JSON bytes excluding the RPC envelope for the producer with the discovery changes in `a65db5e10` on Linux ARM64, 2026-12-21. The final column simulates adding the load annotation to verify. Actual clients decide what to load.
 
 | Profile | Tools | Initialize | Tool list | Upfront array | With verify upfront |
 |---|---:|---:|---:|---:|---:|
