@@ -5236,7 +5236,7 @@ TEST(crossfile_qualified_type) {
                           "nodes t ON t.id=e.target_id WHERE e.type='USAGE' AND t.name='Client' "
                           "AND s.file_path=?1 AND t.file_path LIKE ?2";
         int direct = tmb_int(db, sql, "app.cpp", "kit.hpp");
-        int near = tmb_int(db, sql, "src/client.cpp", "src/shadow.hpp");
+        int local_header = tmb_int(db, sql, "src/client.cpp", "src/shadow.hpp");
         int bad = tmb_int(db, sql, "bad.cpp", "%") + tmb_int(db, sql, "both.cpp", "%") +
                   tmb_int(db, sql, "app.cpp", "decoy.cpp");
         int imported =
@@ -5260,11 +5260,11 @@ TEST(crossfile_qualified_type) {
         int rebuilt = tmb_index(dir, db, parallel ? "4" : "1");
         int restored = tmb_int(db, sql, "deep.cpp", "deep.hpp");
         if (rc || refresh || rebuilt || restored != 1 || deep != 1 || stale ||
-            (parallel && workers <= 1) || direct != 1 || near != 1 || imported != 1 ||
+            (parallel && workers <= 1) || direct != 1 || local_header != 1 || imported != 1 ||
             called != 1 || bad) {
             printf("\n qualified workers %d direct %d near %d imported %d called %d bad %d deep %d "
                    "stale %d restored %d\n",
-                   workers, direct, near, imported, called, bad, deep, stale, restored);
+                   workers, direct, local_header, imported, called, bad, deep, stale, restored);
             ok = false;
         }
         tmb_rm_db(db);
