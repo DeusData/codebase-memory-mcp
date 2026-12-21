@@ -22,7 +22,7 @@ enum {
 };
 
 typedef struct {
-    const char *rule, *type, *from, *to, *via, *scope, *certificate;
+    const char *rule, *type, *from, *to, *via, *scope, *certificate, *expected_generation;
 } graph_args;
 
 typedef struct {
@@ -187,10 +187,28 @@ static bool parse(graph_run *r, yyjson_val *root) {
         return false;
     graph_args *a = &r->args;
     const char *action = NULL, *project = NULL, *format = NULL;
-    const char *keys[] = {"rule",  "edge_type",   "from",   "to",      "via",
-                          "scope", "certificate", "action", "project", "format"};
-    const char **fields[] = {&a->rule,  &a->type,        &a->from, &a->to,   &a->via,
-                             &a->scope, &a->certificate, &action,  &project, &format};
+    const char *keys[] = {"rule",
+                          "edge_type",
+                          "from",
+                          "to",
+                          "via",
+                          "scope",
+                          "certificate",
+                          "action",
+                          "project",
+                          "format",
+                          "expected_generation"};
+    const char **fields[] = {&a->rule,
+                             &a->type,
+                             &a->from,
+                             &a->to,
+                             &a->via,
+                             &a->scope,
+                             &a->certificate,
+                             &action,
+                             &project,
+                             &format,
+                             &a->expected_generation};
     size_t seen = 0;
     for (size_t i = 0; i < sizeof(keys) / sizeof(*keys); i++) {
         yyjson_val *v = yyjson_obj_get(root, keys[i]);
@@ -469,12 +487,15 @@ static bool snapshot(cbm_store_t *s, graph_run *r) {
         "SELECT (SELECT count(*) FROM (SELECT 1 FROM main.nodes WHERE project=?1 LIMIT ?3)),"
         "(SELECT count(*) FROM (SELECT 1 FROM main.edges WHERE project=?1 AND type=?2 LIMIT ?4))";
     sqlite3_stmt *anchor = NULL;
-    bool ok = prepare(db, r, sql, &anchor) &&
-              sqlite3_bind_int(anchor, 3, HV_GRAPH_NODES + 1) == SQLITE_OK &&
-              sqlite3_bind_int(anchor, 4, HV_GRAPH_EDGES + 1) == SQLITE_OK &&
-              sqlite3_step(anchor) == SQLITE_ROW &&
-              cbm_store_generation(s, r->generation, sizeof(r->generation)) == CBM_STORE_OK &&
-              read_projection(db, r, anchor) && sqlite3_step(anchor) == SQLITE_DONE;
+    bool ok =
+        prepare(db, r, sql, &anchor) &&
+        sqlite3_bind_int(anchor, 3, HV_GRAPH_NODES + 1) == SQLITE_OK &&
+        sqlite3_bind_int(anchor, 4, HV_GRAPH_EDGES + 1) == SQLITE_OK &&
+        sqlite3_step(anchor) == SQLITE_ROW &&
+        cbm_store_generation(s, r->generation, sizeof(r->generation)) == CBM_STORE_OK &&
+        (!r->args.expected_generation || !strcmp(r->generation, r->args.expected_generation) ||
+         fail(r, "stale", "Store generation changed since discovery")) &&
+        read_projection(db, r, anchor) && sqlite3_step(anchor) == SQLITE_DONE;
     if (sqlite3_finalize(anchor) != SQLITE_OK || !ok) {
         if (!r->status)
             unavailable(r);

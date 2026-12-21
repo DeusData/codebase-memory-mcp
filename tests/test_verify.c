@@ -405,6 +405,12 @@ TEST(verify_indexed_snapshot) {
     const char *request = "{\"action\":\"check\",\"language\":\"c\",\"file\":\"f.c\",\"symbol\":"
                           "\"f\",\"ensures\":\"result == x\"}";
     ASSERT(verdict_is(s, request, "verdict", "PROVEN"));
+    char generation[64], pinned[512];
+    ASSERT_EQ(cbm_store_generation(s, generation, sizeof(generation)), CBM_STORE_OK);
+    snprintf(pinned, sizeof(pinned), "{\"expected_generation\":\"%s\",%s", generation, request + 1);
+    ASSERT(verdict_is(s, pinned, "verdict", "PROVEN"));
+    snprintf(pinned, sizeof(pinned), "{\"expected_generation\":\"old\",%s", request + 1);
+    ASSERT(verdict_is(s, pinned, "status", "stale"));
     const char *mixed =
         "{\"action\":\"compare\",\"file\":\"f.c\",\"base_source\":\"int f(int x){return x;}\","
         "\"contract\":\"{\\\"schema\\\":1,\\\"id\\\":\\\"identity\\\","

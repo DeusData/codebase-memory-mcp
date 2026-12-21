@@ -57,6 +57,13 @@ TEST(graph_closed_set_and_replay) {
     int64_t a = add_node(s, "A"), b = add_node(s, "B"), c = add_node(s, "C");
     ASSERT(a > 0 && b > 0 && c > 0);
     ASSERT(link_calls(s, a, b) && link_calls(s, b, c));
+    char generation[64], pinned[512];
+    ASSERT_EQ(cbm_store_generation(s, generation, sizeof(generation)), CBM_STORE_OK);
+    snprintf(pinned, sizeof(pinned), "%s,\"expected_generation\":\"%s\"", blocked, generation);
+    ASSERT(run_rule(s, pinned, NULL, "PROVEN", NULL));
+    ASSERT(run_rule(
+        s, "\"rule\":\"no_path\",\"from\":\"C\",\"to\":\"A\",\"expected_generation\":\"old\"", NULL,
+        "UNKNOWN", NULL));
     const char *rules[] = {blocked, guarded, caller, dag};
     for (size_t i = 0; i < sizeof(rules) / sizeof(*rules); i++) {
         char *proof = NULL;

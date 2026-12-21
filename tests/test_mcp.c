@@ -2332,6 +2332,42 @@ TEST(server_handle_tools_list_defaults_to_all_tools_and_accepts_cursor) {
     PASS();
 }
 
+TEST(verification_core_profile) {
+    cbm_mcp_tool_profile_t profile = CBM_MCP_TOOL_PROFILE_ALL;
+    const char *args[] = {"cbm", "--tool-profile=core"};
+    const char *pair[] = {"cbm", "--tool-profile", "core"};
+    ASSERT_EQ(cbm_mcp_parse_tool_profile_args(2, args, &profile), 0);
+    ASSERT_FALSE(cbm_mcp_tool_profile_allows_http(profile));
+    ASSERT_EQ(cbm_mcp_parse_tool_profile_args(3, pair, &profile), 0);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_mcp_server_set_tool_profile(srv, profile);
+    char *resp =
+        cbm_mcp_server_handle(srv, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
+    const char *const names[] = {"search_graph",     "trace_path",          "search_code",
+                                 "get_code_snippet", "get_file_outline",    "list_projects",
+                                 "get_architecture", "detect_changes",      "index_status",
+                                 "verify",           "check_index_coverage"};
+    ASSERT_NOT_NULL(resp);
+    ASSERT_EQ(mcp_response_tool_count(resp), 11U);
+    for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++)
+        ASSERT_TRUE(mcp_response_has_exact_tool(resp, names[i]));
+    free(resp);
+    resp = cbm_mcp_server_handle(
+        srv, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\",\"params\":{}}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "core tool profile"));
+    ASSERT_NOT_NULL(strstr(resp, "verify"));
+    ASSERT_NULL(strstr(resp, "query_graph"));
+    free(resp);
+    resp = cbm_mcp_handle_tool(srv, "delete_project", "{}");
+    ASSERT_NOT_NULL(resp);
+    ASSERT_NOT_NULL(strstr(resp, "not available in the core tool profile"));
+    free(resp);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 TEST(server_handle_analysis_profile_filters_and_rejects_mutators) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     ASSERT_NOT_NULL(srv);
@@ -31759,6 +31795,7 @@ SUITE(mcp) {
 #endif
     RUN_TEST(server_handle_tools_list);
     RUN_TEST(server_handle_tools_list_defaults_to_all_tools_and_accepts_cursor);
+    RUN_TEST(verification_core_profile);
     RUN_TEST(server_handle_analysis_profile_filters_and_rejects_mutators);
     RUN_TEST(server_handle_scout_profile_exposes_only_the_fast_tier);
     RUN_TEST(analysis_profile_arguments_fail_closed_and_disable_http);

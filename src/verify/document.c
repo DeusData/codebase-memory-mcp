@@ -144,16 +144,19 @@ bool hv_document_matches(const hv_document *doc, const hv_program *p) {
     const char *type = type_name(doc->language);
     if (!type)
         return false;
-    char signature[96];
-    int used = snprintf(signature, sizeof(signature), "%s(", type);
+    const char *cursor = doc->signature;
+    size_t len = strlen(type);
+    if (strncmp(cursor, type, len) || cursor[len] != '(')
+        return false;
+    cursor += len + 1;
     for (int i = 0; i < p->params; i++) {
         if (doc->params >= 0 && strcmp(doc->names[i], p->names[i]))
             return false;
-        used += snprintf(signature + used, sizeof(signature) - (size_t)used, "%s%s", i ? "," : "",
-                         type);
+        if (i && *cursor++ != ',')
+            return false;
+        if (strncmp(cursor, type, len))
+            return false;
+        cursor += len;
     }
-    /* The longest supported type is number. Eight types fit in 64 bytes. */
-    signature[used++] = ')';
-    signature[used] = 0;
-    return !strcmp(doc->signature, signature);
+    return !strcmp(cursor, ")");
 }

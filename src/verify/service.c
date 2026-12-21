@@ -83,10 +83,12 @@ static bool eq(const char *a, const char *b) {
 
 static bool same_field_set(yyjson_val *obj, bool graph) {
     static const char *const common[] = {"project", "action", "certificate", "format"};
-    static const char *const scalar[] = {"language",  "symbol",   "source",        "file",
-                                         "requires",  "ensures",  "base_source",   "qualified_name",
-                                         "invariant", "contract", "base_contract", "hint"};
-    static const char *const structural[] = {"rule", "edge_type", "from", "to", "via", "scope"};
+    static const char *const scalar[] = {
+        "language",           "symbol",         "source",    "file",     "requires",      "ensures",
+        "base_source",        "qualified_name", "invariant", "contract", "base_contract", "hint",
+        "expected_generation"};
+    static const char *const structural[] = {"rule",  "edge_type",          "from", "to", "via",
+                                             "scope", "expected_generation"};
     const char *const *keys = graph ? structural : scalar;
     size_t count = (graph ? sizeof(structural) : sizeof(scalar)) / sizeof(*keys);
     if (field(obj, "manifest")) {
@@ -703,6 +705,9 @@ static char *source_body(cbm_store_t *store, const char *project, yyjson_val *ob
                       .hint = field(obj, "hint"),
                       .pre = field(obj, "requires"),
                       .post = field(obj, "ensures")};
+    const char *expected = field(obj, "expected_generation");
+    if (expected && (!*expected || !q.file))
+        return unknown("input_error", "expected_generation requires an indexed file");
     if (input) {
         hv_document *definition = &input->definition;
         if (q.pre || q.post || q.invariant || q.hint ||
@@ -757,8 +762,10 @@ static char *source_body(cbm_store_t *store, const char *project, yyjson_val *ob
         q.start_line = capture.start_line;
         q.file_digest = capture.file_digest;
     }
-    char *out = base ? compare(q, base, prior ? &input->previous : NULL)
-                     : evaluate(q, cert, eq(action, "explain"));
+    char *out = expected && !eq(expected, q.store_generation)
+                    ? unknown("stale", "Store generation changed since discovery")
+                : base ? compare(q, base, prior ? &input->previous : NULL)
+                       : evaluate(q, cert, eq(action, "explain"));
     cbm_free(CBM_MEM_CLASS_OTHER, capture.source);
     cbm_free(CBM_MEM_CLASS_OTHER, capture.generation);
     return out;

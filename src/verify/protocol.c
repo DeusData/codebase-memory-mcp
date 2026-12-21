@@ -375,7 +375,8 @@ static bool check_transfer(const machine *m, unsigned obj, unsigned block, const
 /* Inductive enclosure suffices. Initiation + preservation on every edge +
  * exit checks cover loops without unrolling or a termination assumption. */
 static bool check_invariants(const machine *m, const char *p) {
-    if (!m->objects || !m->blocks || m->blocks > BLOCKS || strlen(p) != m->objects * m->blocks * 8)
+    if (!m->objects || m->objects > OBJECTS || !m->blocks || m->blocks > BLOCKS ||
+        strlen(p) != (size_t)m->objects * m->blocks * 8U)
         return false;
     for (unsigned i = 0; i < m->objects; i++) {
         unsigned marks[BLOCKS] = {0};

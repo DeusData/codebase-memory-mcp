@@ -809,11 +809,11 @@ static const tool_def_t TOOLS[] = {
      "Replay existing certificates or explain source proofs. Requires the original claim and "
      "evidence.",
 #else
-     "Verify code or graph claims. Batch JSON in manifest (overlay for graph). Compare with "
-     "base_manifest. Pick claim_id.",
+     "Check or replay contracts and graph rules. Compare JSON manifests.",
 #endif
      "{\"type\":\"object\",\"properties\":{"
      "\"action\":{\"type\":\"string\",\"enum\":" CBM_VERIFY_ACTIONS_JSON "},"
+     "\"expected_generation\":{\"type\":\"string\"},"
      "\"project\":{\"type\":\"string\"},"
      "\"file\":{\"type\":\"string\"},"
      "\"qualified_name\":{\"type\":\"string\"},"
@@ -1047,6 +1047,11 @@ static bool mcp_tool_allowed(cbm_mcp_tool_profile_t profile, const char *name) {
         "search_code",      "list_projects",    "index_status",   "check_index_coverage",
         "detect_changes",   "verify",
     };
+    static const char *const core_tools[] = {
+        "search_graph",     "trace_path",    "search_code",          "get_code_snippet",
+        "get_file_outline", "list_projects", "get_architecture",     "detect_changes",
+        "index_status",     "verify",        "check_index_coverage",
+    };
     static const char *const scout_tools[] = {
         "search_graph",     "trace_path",    "get_code_snippet", "get_file_outline",
         "get_architecture", "list_projects", "index_status",     "check_index_coverage",
@@ -1065,6 +1070,9 @@ static bool mcp_tool_allowed(cbm_mcp_tool_profile_t profile, const char *name) {
     } else if (profile == CBM_MCP_TOOL_PROFILE_SCOUT) {
         allowed = scout_tools;
         allowed_count = sizeof(scout_tools) / sizeof(scout_tools[0]);
+    } else if (profile == CBM_MCP_TOOL_PROFILE_CORE) {
+        allowed = core_tools;
+        allowed_count = sizeof(core_tools) / sizeof(core_tools[0]);
     }
     for (size_t i = 0U; i < allowed_count; i++) {
         if (strcmp(name, allowed[i]) == 0) {
@@ -1075,6 +1083,8 @@ static bool mcp_tool_allowed(cbm_mcp_tool_profile_t profile, const char *name) {
 }
 
 static const char *mcp_tool_profile_name(cbm_mcp_tool_profile_t profile) {
+    if (profile == CBM_MCP_TOOL_PROFILE_CORE)
+        return "core";
     return profile == CBM_MCP_TOOL_PROFILE_SCOUT ? "scout" : "analysis";
 }
 
@@ -1093,6 +1103,10 @@ int cbm_mcp_parse_tool_profile_args(int argc, const char *const argv[const],
             *profile_out = CBM_MCP_TOOL_PROFILE_ANALYSIS;
             continue;
         }
+        if (strcmp(arg, "--tool-profile=core") == 0) {
+            *profile_out = CBM_MCP_TOOL_PROFILE_CORE;
+            continue;
+        }
         if (strcmp(arg, "--tool-profile=scout") == 0) {
             *profile_out = CBM_MCP_TOOL_PROFILE_SCOUT;
             continue;
@@ -1103,6 +1117,8 @@ int cbm_mcp_parse_tool_profile_args(int argc, const char *const argv[const],
             }
             if (strcmp(argv[i + 1], "analysis") == 0) {
                 *profile_out = CBM_MCP_TOOL_PROFILE_ANALYSIS;
+            } else if (strcmp(argv[i + 1], "core") == 0) {
+                *profile_out = CBM_MCP_TOOL_PROFILE_CORE;
             } else if (strcmp(argv[i + 1], "scout") == 0) {
                 *profile_out = CBM_MCP_TOOL_PROFILE_SCOUT;
             } else {
@@ -1519,6 +1535,12 @@ static const int SUPPORTED_VERSION_COUNT =
  * server's namespace description. So they state, keywords first, which
  * questions the graph answers; facts, not commands. Claude Code cuts them at
  * 4,096 characters. */
+#ifdef CBM_VERIFY_REPLAY_ONLY
+#define VERIFY_GUIDANCE "verify replays certificates and explains source proofs. "
+#else
+#define VERIFY_GUIDANCE \
+    "verify checks explicit contracts and stored graph rules. Inspect scope and assumptions. "
+#endif
 static const char MCP_SERVER_INSTRUCTIONS[] =
     "codebase-memory-mcp is a code knowledge graph of the indexed repository: functions, "
     "classes, methods, routes, calls, imports, inheritance and cross-service links. It answers "
@@ -1532,8 +1554,7 @@ static const char MCP_SERVER_INSTRUCTIONS[] =
     "with graph context. With auto_watch enabled, an index registered by an active MCP session "
     "refreshes automatically; sessions register their root and successful explicit "
     "index_repository targets. CLI calls do not add watches. check_index_coverage tells whether "
-    "a cited file was fully indexed. "
-    "Results are paginated.";
+    "a cited file was fully indexed. " VERIFY_GUIDANCE "Results are paginated.";
 
 static const char MCP_ANALYSIS_SERVER_INSTRUCTIONS[] =
     "analysis tool profile (read-only): a code knowledge graph of the indexed repository for "
@@ -1542,8 +1563,13 @@ static const char MCP_ANALYSIS_SERVER_INSTRUCTIONS[] =
     "finds symbols; trace_path follows callers, callees and data flow; get_code_snippet returns "
     "exact source; query_graph runs multi-hop Cypher; get_architecture summarizes structure; "
     "search_code combines text search with graph context; detect_changes maps the current diff "
-    "to affected symbols. check_index_coverage tells whether a cited file was fully indexed. "
-    "Results are paginated.";
+    "to affected symbols. check_index_coverage tells whether a cited file was fully "
+    "indexed. " VERIFY_GUIDANCE "Results are paginated.";
+
+static const char MCP_CORE_SERVER_INSTRUCTIONS[] =
+    "core tool profile (read-only): search_graph finds symbols, get_code_snippet reads source, "
+    "trace_path follows calls, detect_changes maps edits to affected symbols. "
+    "Use check_index_coverage for freshness and gaps. " VERIFY_GUIDANCE;
 
 static const char MCP_SCOUT_SERVER_INSTRUCTIONS[] =
     "scout tool profile (fast, provisional): quick structural lookups in the indexed "
@@ -1599,6 +1625,8 @@ static char *cbm_mcp_initialize_response_for_profile(const char *params_json,
         instructions = MCP_ANALYSIS_SERVER_INSTRUCTIONS;
     } else if (profile == CBM_MCP_TOOL_PROFILE_SCOUT) {
         instructions = MCP_SCOUT_SERVER_INSTRUCTIONS;
+    } else if (profile == CBM_MCP_TOOL_PROFILE_CORE) {
+        instructions = MCP_CORE_SERVER_INSTRUCTIONS;
     }
     yyjson_mut_obj_add_str(doc, root, "instructions", instructions);
 
