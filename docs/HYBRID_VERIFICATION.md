@@ -516,7 +516,7 @@ For a second run, copy the manifest to `candidate.json`, set `"run":"after"`, ad
 codebase-memory-mcp cli verify --ledger checks.db --args-file candidate.json
 ~~~
 
-Append `--project NAME` for indexed claims. Use a dedicated local ledger path. The CLI refuses unrelated databases. Each successful publication adds one immutable run. A malformed batch rolls back. The ledger keeps digests, dependencies, outcomes and certificates. It omits original source text, but certificates can encode names and program structure. Treat the file as project data.
+Append `--project NAME` for indexed claims. Use a dedicated local ledger path. The CLI refuses unrelated databases. Each successful publication adds one immutable run. A malformed batch rolls back. If a writer exits with a hot rollback journal, leave the journal in place. Read-only export can fail until the next publication lets SQLite recover the ledger and rechecks its schema. The ledger keeps digests, dependencies, outcomes and certificates. It omits original source text, but certificates can encode names and program structure. Treat the file as project data.
 
 Each claim can list `"depends_on":["upper"]` alongside `request`. This gates eligibility and propagates invalidation transitively. It supplies no additional logical premises. Consumers of a changed provider are checked again. Unchanged claims must pass certificate replay before reuse. Check `eligible` and `removed` as well as local verdicts. Removing requirements, changing contracts, modifying either serialized model, or changing trusted assumptions can block a pass.
 

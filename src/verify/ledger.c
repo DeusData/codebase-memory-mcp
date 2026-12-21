@@ -4,6 +4,7 @@
 #include "verify/ledger.h"
 #include "verify/api.h"
 #include "verify/graph.h"
+#include "store/immutable_uri.h"
 #include "foundation/compat_fs.h"
 #include "foundation/json_writer.h"
 #include "foundation/sha256.h"
@@ -220,6 +221,33 @@ static bool connect_db(sqlite3 **db, const char *path, int flags) {
            sqlite3_db_config(*db, SQLITE_DBCONFIG_TRUSTED_SCHEMA, 0, &enabled) == SQLITE_OK;
 }
 
+/* A writer may have exited after spilling pages but before COMMIT. SQLite
+ * cannot roll back its hot journal through a read-only handle. Inspect only
+ * the fixed schema on the main file in that case, never the claim contents.
+ * SQLite itself recovers on the subsequent writable BEGIN, and the recovered
+ * schema must pass the same checks before we read any claims. */
+static bool probe_ledger(const char *real) {
+    sqlite3 *ro = NULL;
+    bool ok = connect_db(&ro, real, SQLITE_OPEN_READONLY) && ledger_schema(ro);
+    bool interrupted = !ok && ro && sqlite3_extended_errcode(ro) == SQLITE_READONLY_ROLLBACK;
+    sqlite3_close(ro);
+    if (!interrupted)
+        return ok;
+#ifndef _WIN32
+    /* The shared URI builder normalizes Windows separators. A literal
+     * backslash on POSIX must never select a different database. */
+    if (strchr(real, '\\'))
+        return false;
+#endif
+    char uri[3 * 4096 + 64];
+    if (!cbm_store_build_immutable_uri(real, uri, sizeof(uri)))
+        return false;
+    ro = NULL;
+    ok = connect_db(&ro, uri, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI) && ledger_schema(ro);
+    sqlite3_close(ro);
+    return ok;
+}
+
 /* Probe an existing file read-only before requesting write access. Recheck
  * the complete schema inside the transaction. New files are exclusive. */
 static bool open_ledger(batch *b, const char *path, bool readonly) {
@@ -247,13 +275,8 @@ static bool open_ledger(batch *b, const char *path, bool readonly) {
     if (readonly)
         return connect_db(&b->db, real, SQLITE_OPEN_READONLY) && exec_fixed(b->db, "BEGIN") &&
                ledger_schema(b->db);
-    if (!create) {
-        sqlite3 *ro = NULL;
-        bool ok = connect_db(&ro, real, SQLITE_OPEN_READONLY) && ledger_schema(ro);
-        sqlite3_close(ro);
-        if (!ok)
-            return false;
-    }
+    if (!create && !probe_ledger(real))
+        return false;
     if (!connect_db(&b->db, real, SQLITE_OPEN_READWRITE))
         return false;
     if (create && !integer(b->db, "PRAGMA page_count", 0))

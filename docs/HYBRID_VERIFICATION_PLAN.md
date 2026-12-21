@@ -31,7 +31,7 @@ The scheduler tests compare 32 and 64 claims using chains, hubs and fully connec
 
 The independent Python arithmetic oracle tests C and Rust 8-bit operations with constants 1, 3 and 7 over every representable input. It checks all encoded table values, the first violating input and the conclusion. On Linux ARM64 the producer returned 108 proofs, 108 counterexamples and 30 definedness gaps. The replay-only binary accepted all 216 decisive results and rejected every altered middle row. This covers the tested operations and operands, not all integer expressions.
 
-Large shared packages, peak resource use, abrupt process termination and indexed snapshot exchange still need separate qualification.
+An abrupt writer exit after SQLite spilled dirty pages left a hot rollback journal. On macOS, read-only export refused to repair it. The next publication recovered the five original claims and reused the interrupted run ID. A separate unrelated database and its journal remained byte-identical. This tests process termination only. Large shared packages, peak resource use, power loss and indexed snapshot exchange still need separate qualification.
 
 ### Exchange evidence between builds
 

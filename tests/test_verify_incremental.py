@@ -51,6 +51,66 @@ def normalized(report):
             for c in report["claims"]}
 
 
+def abandon_write(db):
+    # A disposable subprocess simulates a writer dying after SQLite has
+    # spilled pages. No scheduling window, polling for locks or signals.
+    script = """
+import os, sqlite3, sys
+conn = sqlite3.connect(sys.argv[1])
+conn.execute('PRAGMA journal_mode=DELETE')
+conn.execute('PRAGMA synchronous=FULL')
+conn.execute('PRAGMA cache_size=2')
+conn.execute('PRAGMA cache_spill=ON')
+conn.execute('BEGIN IMMEDIATE')
+conn.execute("INSERT INTO hv_runs VALUES('retry','first',64)")
+for i in range(64):
+    conn.execute("INSERT INTO hv_claims VALUES ('retry', ?, 'policy','trust','','PROVEN',?)",
+                 (str(i), 'x' * 8192))
+os._exit(0)
+"""
+    subprocess.run([sys.executable, "-B", "-c", script, str(db)], check=True, timeout=30)
+    journal = db.with_name(db.name + "-journal")
+    if not journal.is_file() or journal.stat().st_size < 4096:
+        raise AssertionError("no rollback journal after interrupted transaction")
+    return journal
+
+
+def recovery(binary, root):
+    (root / "runtime").mkdir(exist_ok=True)
+    for foreign in (True, False):
+        db = root / ("unrelated.db" if foreign else "recover #% ledger.db")
+        submit(binary, root, db, "first", diamond(), 0)
+        baseline = stored(db, "first")
+        if foreign:
+            # Even a matching application ID cannot authorize recovery of
+            # another schema. Its file and rollback journal must stay intact.
+            with closing(sqlite3.connect(db)) as conn:
+                conn.execute("CREATE TABLE unrelated(a INTEGER)")
+                conn.commit()
+        journal = abandon_write(db)
+        before = (db.read_bytes(), journal.read_bytes())
+        if foreign:
+            submit(binary, root, db, "retry", diamond(), 3, "first")
+        else:
+            manifest = root / "export.json"
+            manifest.write_text(json.dumps(dict(export="first")), encoding="utf-8")
+            result = subprocess.run([str(binary), "cli", "verify", "--ledger", str(db),
+                                     "--args-file", str(manifest)], capture_output=True, timeout=30,
+                                    env=dict(os.environ, CBM_RUNTIME_DIR=str(root / "runtime"),
+                                             CBM_CACHE_DIR=str(root / "cache"),
+                                             CBM_TEST_DAEMON_RUNTIME_PARENT=str(root / "runtime")))
+            if (result.returncode != 3 or b"missing_or_incomplete_export" not in result.stdout):
+                raise AssertionError(("invalid hot export response", result.returncode,
+                                      result.stdout[:100], result.stderr[:100]))
+        if not journal.exists() or before != (db.read_bytes(), journal.read_bytes()):
+            raise AssertionError("read-only or unrelated operation changed a hot database")
+        if not foreign:
+            report = submit(binary, root, db, "retry", diamond(), 0, "first")
+            if report["replayed"] != 5 or stored(db, "first") != baseline or stored(db, "retry") != baseline:
+                raise AssertionError("incomplete recovery")
+            print("recovered interrupted publication and preserved foreign journal")
+
+
 def stress(binary, root):
     # The highest bit is a provider and the lowest bit is a consumer. Lexically
     # earlier consumers become ready at different times for each shape.
@@ -147,4 +207,5 @@ def exercise(binary, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="cbmi-", dir="/tmp" if os.name == "posix" else None) as d:
         exercise(Path(sys.argv[1]).resolve(), Path(d).resolve())
+        recovery(Path(sys.argv[1]).resolve(), Path(d).resolve())
         stress(Path(sys.argv[1]).resolve(), Path(d).resolve())

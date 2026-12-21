@@ -89,6 +89,7 @@ enum {
 #define SLEN(s) (sizeof(s) - 1)
 #include "store/store.h"
 #include "store/compare_pins.h"
+#include "store/immutable_uri.h"
 #include "store/graph_mem.h"
 
 #include <stdatomic.h>
@@ -1144,7 +1145,7 @@ const char *cbm_store_db_path(const cbm_store_t *s) {
  * Windows backslashes are normalized to '/', and a leading '/' is inserted
  * for drive-letter paths so the drive is not parsed as a URI authority.
  * Returns false if the output buffer is too small. */
-static bool build_immutable_uri(const char *path, char *out, size_t out_sz) {
+bool cbm_store_build_immutable_uri(const char *path, char *out, size_t out_sz) {
     static const char PREFIX[] = "file://";
     static const char SUFFIX[] = "?immutable=1";
     static const char HEX[] = "0123456789ABCDEF";
@@ -1236,7 +1237,7 @@ static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
             return false;
         }
         char uri[ST_QUERY_URI_MAX];
-        if (!build_immutable_uri(db_path, uri, sizeof(uri))) {
+        if (!cbm_store_build_immutable_uri(db_path, uri, sizeof(uri))) {
             return false;
         }
         rc = sqlite3_open_v2(uri, &s->db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
