@@ -2541,6 +2541,7 @@ TEST(server_handle_prompts_get_workflows) {
                                    "\"base_branch\":\"develop\"}}}");
     ASSERT_NOT_NULL(resp);
     ASSERT_NOT_NULL(strstr(resp, "refund retry policy"));
+    ASSERT_NOT_NULL(strstr(resp, "suggest_verify=true"));
     ASSERT_NOT_NULL(strstr(resp, "develop"));
     ASSERT_NOT_NULL(strstr(resp, "detect_changes"));
     ASSERT_NOT_NULL(strstr(resp, "trace_path"));
@@ -8867,6 +8868,53 @@ TEST(tool_check_index_coverage_freshness_verifies_content_issue2585) {
     yyjson_doc_free(doc);
     free(inner);
 
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    PASS();
+}
+
+TEST(verification_suggestions) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_EQ(record_main_go_hash(store, tmp, true, true), CBM_STORE_OK);
+    const char *args = "{\"project\":\"test-project\",\"format\":\"json\",\"suggest_verify\":true,"
+                       "\"qualified_name\":\"test-project.cmd.server.main.ProcessOrder\"}";
+    for (int i = 0; i < 3; i++) {
+        if (i == 2) {
+            ASSERT_EQ(record_main_go_hash(store, tmp, false, true), CBM_STORE_OK);
+        }
+        char *response =
+            i == 1 ? cbm_mcp_handle_tool(
+                         srv, "trace_path",
+                         "{\"project\":\"test-project\",\"function_name\":\"ProcessOrder\","
+                         "\"edge_types\":[\"CALLS\"],\"direction\":\"inbound\",\"format\":\"json\","
+                         "\"suggest_verify\":true}")
+                   : cbm_mcp_handle_tool(srv, "get_code_snippet", args);
+        ASSERT_NOT_NULL(response);
+        char *inner = extract_text_content(response);
+        ASSERT_NOT_NULL(inner);
+        yyjson_doc *doc = yyjson_read(inner, strlen(inner), 0);
+        ASSERT_NOT_NULL(doc);
+        yyjson_val *hint = yyjson_obj_get(yyjson_doc_get_root(doc), "verification");
+        if (i == 2) {
+            ASSERT_NULL(hint);
+        } else {
+            ASSERT_NOT_NULL(hint);
+            ASSERT_NULL(yyjson_obj_get(hint, "verdict"));
+            yyjson_val *request = yyjson_obj_get(hint, "request");
+            ASSERT_TRUE(yyjson_is_str(yyjson_obj_get(request, "expected_generation")));
+            ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(request, i ? "to" : "qualified_name")),
+                          "test-project.cmd.server.main.ProcessOrder");
+            ASSERT_STR_EQ(yyjson_get_str(yyjson_obj_get(request, i ? "edge_type" : "language")),
+                          i ? "CALLS" : "go");
+            ASSERT_NULL(yyjson_obj_get(request, "ensures"));
+        }
+        yyjson_doc_free(doc);
+        free(inner);
+        free(response);
+    }
     cbm_mcp_server_free(srv);
     cleanup_snippet_dir(tmp);
     PASS();
@@ -22483,7 +22531,10 @@ static int dc_walk_total(yyjson_doc *doc) {
 TEST(detect_changes_seed_list_reports_hunk_without_walk) {
     dc_walk_fixture_t fx;
     ASSERT_TRUE(dc_walk_fixture_open(&fx));
-    char *text = dc_walk_call(&fx, ",\"format\":\"json\",\"scope\":\"files\",\"seeds\":\"list\"");
+    char *text = dc_walk_call(
+        &fx, ",\"format\":\"json\",\"scope\":\"files\",\"seeds\":\"list\",\"suggest_verify\":true");
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "\"verification\""));
     ASSERT_NOT_NULL(text);
     yyjson_doc *doc = yyjson_read(text, strlen(text), 0);
     ASSERT_NOT_NULL(doc);
@@ -31896,6 +31947,7 @@ SUITE(mcp) {
     RUN_TEST(tool_check_index_coverage_freshness_uses_indexer_mtime_source_issue1714);
     RUN_TEST(tool_check_index_coverage_requires_source_when_file_metadata_changed);
     RUN_TEST(tool_check_index_coverage_freshness_verifies_content_issue2585);
+    RUN_TEST(verification_suggestions);
     RUN_TEST(tool_get_code_snippet_withholds_source_whose_content_drifted_issue2585);
 #ifdef CBM_ENABLE_TEST_SEAMS
     RUN_TEST(tool_get_code_snippet_serves_the_bytes_it_verified_issue2585);
