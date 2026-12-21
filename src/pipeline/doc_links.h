@@ -84,6 +84,8 @@ typedef struct cbm_doclinks cbm_doclinks_t;
 /* Borrow the immutable module index during call resolution. */
 const void *cbm_doclinks_ts_index(const cbm_doclinks_t *dl);
 const void *cbm_doclinks_rs_index(const cbm_doclinks_t *dl);
+const cbm_gbuf_node_t *cbm_rs_type_usage(const void *index, const cbm_gbuf_t *graph,
+                                         const char *path, uint32_t line, const char *name);
 bool cbm_rs_external_path(const void *index, const char *path, const CBMCall *call);
 const cbm_gbuf_node_t *cbm_rs_scoped_method(const void *index, const cbm_gbuf_t *graph,
                                             const char *path, const CBMCall *call);

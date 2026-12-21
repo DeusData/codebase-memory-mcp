@@ -3133,6 +3133,24 @@ cbm_site_answer_t cbm_pipeline_site_bind_usage(cbm_site_file_t *sf, const CBMUsa
                          cbm_gbuf_find_by_qn(sf->graph, g_marks[mark].target), index, false);
     }
 #endif
+    if (sf->lang == CBM_LANG_RUST && usage->kind == CBM_USAGE_TYPE_PATH) {
+        /* Distinct trait impls can share a method QN. The graph's surviving
+         * declaration must actually contain the type occurrence. */
+        bool body = source->label &&
+                    (!strcmp(source->label, "Method") || !strcmp(source->label, "Function"));
+        if (!source->file_path || !sf->rel || strcmp(source->file_path, sf->rel) ||
+            (body &&
+             (usage->site_line < source->start_line || usage->site_line > source->end_line)))
+            return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
+        if (sf->ctx && !usage->semantic_reference_blocked) {
+            const cbm_gbuf_node_t *type =
+                cbm_rs_type_usage(cbm_doclinks_rs_index(sf->ctx->doc_links), sf->graph, sf->rel,
+                                  usage->site_line, usage->ref_name);
+            if (type)
+                return sb_proven(sf, type);
+        }
+        return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
+    }
     if (sf->lang == CBM_LANG_OCAML) {
         /* A visible file binding hides opened names but still denotes the
          * file's own declaration. A parameter or nested pattern hides both. */

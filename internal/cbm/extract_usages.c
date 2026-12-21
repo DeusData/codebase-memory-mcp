@@ -63,14 +63,18 @@ static bool is_reference_node(TSNode node, CBMLanguage lang) {
         return false;
     }
 
-    /* A Rust scoped_identifier owns the complete path occurrence. Its nested
-     * path/identifier children are grammar structure, not additional value
-     * references; keeping them would let a short-name fallback bind a decoy. */
+    /* Preserve a single qualified owner for the Rust type namespace.
+     * Other nested children must never become bare value references. */
     if (lang == CBM_LANG_RUST &&
         (strcmp(kind, "identifier") == 0 || strcmp(kind, "scoped_identifier") == 0)) {
         TSNode parent = ts_node_parent(node);
-        if (!ts_node_is_null(parent) && strcmp(ts_node_type(parent), "scoped_identifier") == 0) {
-            return false;
+        if (!ts_node_is_null(parent) && !strcmp(ts_node_type(parent), "scoped_identifier")) {
+            if (strcmp(kind, "scoped_identifier"))
+                return false;
+            TSNode outer = ts_node_parent(parent);
+            return ts_node_is_null(outer) ||
+                   (strcmp(ts_node_type(outer), "scoped_identifier") &&
+                    strcmp(ts_node_type(outer), "scoped_type_identifier"));
         }
     }
 
@@ -3403,6 +3407,19 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
                                  &usage->semantic_reference_local_shadow);
             continue;
         }
+        const char *sep = usage->kind == CBM_USAGE_TYPE_PATH ? strstr(name, "::") : NULL;
+        if (sep) {
+            const char *head = cbm_arena_strndup(ctx->arena, name, (size_t)(sep - name));
+            if (head && !strncmp(head, "r#", 2))
+                head += 2;
+            const CBMLexicalScope *scope =
+                head ? lexical_binding_scope_for_usage(state, usage, head, true) : NULL;
+            if (!head || (scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE)) {
+                usage->semantic_reference_local_shadow = true;
+                usage->semantic_reference_blocked = true;
+            }
+            continue;
+        }
         const CBMLexicalScope *binding_scope = lexical_binding_scope_for_usage(
             state, usage, name, ctx->language == CBM_LANG_DART && usage->is_member_access);
         if (!binding_scope) {
@@ -3833,6 +3850,25 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
     if (name && name[0] && !cbm_is_keyword(name, ctx->language)) {
         CBMUsage usage = {0};
         usage.ref_name = name;
+        if (ctx->language == CBM_LANG_RUST && !strcmp(ts_node_type(node), "scoped_identifier")) {
+            TSNode parent = ts_node_parent(node);
+            if (!ts_node_is_null(parent) &&
+                (!strcmp(ts_node_type(parent), "scoped_type_identifier") ||
+                 !strcmp(ts_node_type(parent), "scoped_identifier"))) {
+                usage.kind = CBM_USAGE_TYPE_PATH;
+                usage.site_line = ts_node_start_point(node).row + 1U;
+            }
+        }
+        if (ctx->language == CBM_LANG_RUST && !strcmp(ts_node_type(node), "type_identifier")) {
+            TSNode parent = ts_node_parent(node);
+            if (!ts_node_is_null(parent) &&
+                !strcmp(ts_node_type(parent), "scoped_type_identifier") &&
+                ts_node_end_byte(parent) == ts_node_end_byte(node)) {
+                usage.ref_name = cbm_node_text(ctx->arena, parent, ctx->source);
+                usage.kind = CBM_USAGE_TYPE_PATH;
+                usage.site_line = ts_node_start_point(parent).row + 1U;
+            }
+        }
         if (ctx->language == CBM_LANG_HASKELL) {
             TSNode parent = ts_node_parent(node);
             if (!ts_node_is_null(parent) && !strcmp(ts_node_type(parent), "qualified") &&

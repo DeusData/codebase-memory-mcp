@@ -3996,6 +3996,41 @@ static const cbm_gbuf_node_t *rs_decl_node(const rs_index_t *ix, const cbm_gbuf_
     return rs_node(ix, graph, fi, rs_label_name(label), qn);
 }
 
+/* Resolve a written type path using the same Rust module tree as imports. */
+const cbm_gbuf_node_t *cbm_rs_type_usage(const void *index, const cbm_gbuf_t *graph,
+                                         const char *path, uint32_t line, const char *name) {
+    const rs_index_t *ix = index;
+    if (!ix || !graph || !path || !line || !name)
+        return NULL;
+    int fi = rs_file_at(ix, path);
+    if (fi < 0)
+        return NULL;
+    const rs_file_t *f = &ix->files[fi];
+    if (!f->fresh || f->broken || !f->nmods || f->roots_top)
+        return NULL;
+    int mod = rs_mod_at(ix, f, line);
+    /* Spans have no column information. A use on the opening or closing
+     * line can instead belong to the enclosing module or a sibling. */
+    if (mod < 0 ||
+        (ix->mods[mod].parent >= 0 && (line <= ix->mods[mod].start || line >= ix->mods[mod].end)))
+        return NULL;
+    rs_ent_t e = rs_type_path(ix, mod, name);
+    if (e.kind == RS_E_MEMBER && !e.weak) {
+        const rs_member_t *m = &ix->members[e.idx];
+        if (m->kind != 'v' || ix->files[m->file].broken ||
+            (ix->mods[mod].product && (m->owner_test || !ix->mods[m->mod].product)))
+            return NULL;
+        return rs_decl_node(ix, graph, m->file, m->label, m->suffix);
+    }
+    if (e.kind != RS_E_ITEM || e.weak)
+        return NULL;
+    const rs_item_t *it = &ix->items[e.idx];
+    if (!rs_item_is_type(it->kind) || ix->files[it->file].broken ||
+        (ix->mods[mod].product && (it->test || !ix->mods[it->mod].product)))
+        return NULL;
+    return rs_decl_node(ix, graph, it->file, it->label, it->suffix);
+}
+
 /* Only a definite external crate or type can veto fallback. A glob,
  * an unknown manifest or a disagreement between crate roots cannot. */
 bool cbm_rs_external_path(const void *index, const char *path, const CBMCall *call) {

@@ -6214,6 +6214,82 @@ TEST(crossfile_rust_self_fallback) {
     PASS();
 }
 
+TEST(crossfile_rust_versioned_types) {
+    char dir[256], db[320], path[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    snprintf(path, sizeof(path), "%s/src", dir);
+    ASSERT_EQ(cbm_mkdir(path), 0);
+    tmb_write(dir, "Cargo.toml",
+              "[package]\nname=\"sample\"\nversion=\"0.1.0\"\nedition=\"2021\"\n");
+    tmb_write(dir, "src/lib.rs", "mod client;\nmod v1;\nmod v2;\nmod decoy;\n");
+    const char *types = "pub mod tasks {\n pub enum Task { Load { id: u32 } }\n}\n";
+    tmb_write(dir, "src/v1.rs", types);
+    tmb_write(dir, "src/v2.rs", types);
+    tmb_write(dir, "src/decoy.rs", types);
+    tmb_write(
+        dir, "src/client.rs",
+        "use crate::{v1, v2};\n"
+        "fn convert(old: v1::tasks::Task) -> v2::tasks::Task {\n"
+        " match old { v1::tasks::Task::Load { id } => v2::tasks::Task::Load { id } }\n}\n"
+        "fn current() -> v2::tasks::Task { v2::tasks::Task::Load { id: 2 } }\n"
+        "fn shadow() { use crate::v1 as v2; let _: v2::tasks::Task; }\n"
+        "fn missing() { let _: unknown::tasks::Task; }\n"
+        "fn construct() { let _ = v2::tasks::Task::Load { id: 2 }; }\n"
+        "fn outside(_: v2::tasks::Task) {} mod other { use crate::v1 as v2; }\n"
+        "mod nested {\n use crate::v1 as v2;\n pub type Saved = v2::tasks::Task;\n}\n"
+        "struct Dest;\n"
+        "impl From<u8> for Dest {\n fn from(_: u8) -> Self { let _: v1::tasks::Task; Dest }\n}\n"
+        "impl From<u16> for Dest {\n fn from(_: u16) -> Self { let _: v2::tasks::Task; Dest "
+        "}\n}\n");
+    const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                      "nodes t ON t.id=e.target_id WHERE e.type='USAGE' AND s.name=?1 "
+                      "AND t.name='Task' AND t.file_path=?2";
+    bool ok = true;
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        int old = tmb_int(db, sql, "convert", "src/v1.rs");
+        int latest = tmb_int(db, sql, "convert", "src/v2.rs");
+        int current = tmb_int(db, sql, "current", "src/v2.rs");
+        const char *alias_sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+            "nodes t ON t.id=e.target_id WHERE e.type='USAGE' AND s.file_path='src/client.rs' "
+            "AND s.label IN ('Module','File','Type') "
+            "AND t.name='Task' AND t.file_path=?1";
+        int nested = tmb_int(db, alias_sql, "src/v1.rs", NULL);
+        int owner = tmb_int(db, sql, "construct", "src/v2.rs");
+        int attributed =
+            tmb_int(db, sql, "from", "src/v1.rs") + tmb_int(db, sql, "from", "src/v2.rs");
+        int misplaced =
+            tmb_int(db,
+                    "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                    "nodes t ON t.id=e.target_id WHERE e.type='USAGE' AND s.name='from' "
+                    "AND t.name='Task' AND ((s.start_line=16 AND t.file_path=?1) OR "
+                    "(s.start_line=19 AND t.file_path=?2))",
+                    "src/v2.rs", "src/v1.rs");
+        int wrong =
+            tmb_int(db, sql, "current", "src/v1.rs") + tmb_int(db, sql, "current", "src/decoy.rs") +
+            tmb_int(db, sql, "convert", "src/decoy.rs") + tmb_int(db, sql, "shadow", "src/v2.rs") +
+            tmb_int(db, sql, "missing", "src/v1.rs") + tmb_int(db, sql, "missing", "src/v2.rs") +
+            tmb_int(db, sql, "missing", "src/decoy.rs") +
+            tmb_int(db, alias_sql, "src/v2.rs", NULL) + tmb_int(db, sql, "construct", "src/v1.rs") +
+            tmb_int(db, sql, "outside", "src/v1.rs") + misplaced;
+        tmb_rm_db(db);
+        if (rc || (parallel && workers <= 1) || !old || !latest || !current || !nested || !owner ||
+            !attributed || wrong) {
+            printf("\n Rust type paths workers %d old %d latest %d current %d nested %d owner %d "
+                   "wrong %d\n",
+                   workers, old, latest, current, nested, owner, wrong);
+            ok = false;
+        }
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 TEST(crossfile_haskell_modules) {
     char dir[256], db[320];
     ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
@@ -7911,6 +7987,7 @@ SUITE(registry) {
     RUN_TEST(crossfile_rust_reexport_factory);
     RUN_TEST(crossfile_rust_external_paths);
     RUN_TEST(crossfile_rust_self_fallback);
+    RUN_TEST(crossfile_rust_versioned_types);
     RUN_TEST(crossfile_haskell_modules);
     RUN_TEST(crossfile_named_exports);
     RUN_TEST(crossfile_bare_call);

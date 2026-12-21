@@ -743,6 +743,7 @@ typedef struct {
 typedef enum {
     CBM_USAGE_VALUE = 0,
     CBM_USAGE_CALL_REFERENCE,
+    CBM_USAGE_TYPE_PATH, /* Qualified type occurrence. Never resolve by its leaf alone. */
 } CBMUsageKind;
 
 typedef struct {
@@ -753,8 +754,9 @@ typedef struct {
     uint32_t lexical_scope_id;       // extraction-local scope instance; never graph identity
     uint32_t site_start_byte;        // exact reference-token span; end > start when present
     uint32_t site_end_byte;          // exclusive byte offset in the source file
-    CBMUsageKind kind;               // ordinary USAGE or explicit callable reference
-    CBMSourceOrigin source_origin;   // raw source or C-family preprocessed buffer
+    uint32_t site_line;              // one-based occurrence line for module-sensitive type paths
+    uint8_t kind;                    // CBMUsageKind
+    uint8_t source_origin;           // CBMSourceOrigin
     bool may_be_call_reference;      // syntactic candidate; exact LSP proof may upgrade its edge
     bool semantic_reference_blocked; // lexical evidence blocks only unproven textual fallback
     bool semantic_reference_local_shadow; // blocker belongs to a non-module lexical scope
