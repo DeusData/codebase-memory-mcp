@@ -286,11 +286,17 @@ cbm_mcp_supervised_result_disposition_t cbm_mcp_supervised_result_disposition(
 /* Run a full index of root_path in a supervised worker SUBPROCESS (the same
  * crash/hang-isolating runner used by handle_index_repository), so the child
  * returns 100% of its RSS to the OS on exit instead of ratcheting the long-lived
- * parent. Builds {"repo_path": root_path} internally. Returns the worker's
- * response or an explicit contained-error response (caller frees). NULL is
- * reserved for invalid input/request construction failure; a marked host must
- * stop rather than use it as permission to index in-process. This is the shared
- * entry the session auto-index routes through. */
+ * parent. Builds {"repo_path": root_path} internally.
+ *
+ * Returns NULL when !cbm_index_supervisor_should_wrap() (unmarked host /
+ * embedder or active worker) or when root_path is invalid / request
+ * construction fails; a marked host must stop rather than treat NULL as
+ * permission to index in-process.
+ *
+ * On a marked host, CBM_INDEX_SUPERVISOR=0 or worker spawn failure fails closed
+ * and returns a heap-allocated JSON error response (status: "error", outcome:
+ * "spawn_failed"), which the caller frees. Clean runs and contained worker
+ * failures likewise return a heap-allocated response string (caller frees). */
 char *cbm_mcp_index_run_supervised_path(const char *root_path);
 
 /* ── Idle store eviction ──────────────────────────────────────── */

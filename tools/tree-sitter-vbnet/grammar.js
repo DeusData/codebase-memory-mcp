@@ -69,7 +69,8 @@ module.exports = grammar({
   extras: $ => [
     $.comment,
     $.preprocessor_directive,
-    /[ \t\v\f\uFEFF]+/,
+    // Generated code indents some lines with U+00A0 no-break spaces.
+    /[ \t\v\f\u00A0\uFEFF]+/,
     /\r?\n/,
     /_[ \t]*\r?\n/,
   ],
@@ -94,6 +95,25 @@ module.exports = grammar({
     [$.select_clause],
     [$._primary_expression, $.group_element],
     [$._terminator, $._block_terminator],
+    [$.query_body_clause, $.select_or_group_clause],
+    [$._primary_expression, $.redim_clause],
+    /* A contextual query keyword doubles as a plain identifier
+     * (query_keyword in `identifier`), so it conflicts with every clause it
+     * can open. GLR resolves by what follows (`From x In xs` vs
+     * `From.UOMClass`). */
+    [$.query_keyword, $.from_clause],
+    [$.query_keyword, $.let_clause],
+    [$.query_keyword, $.where_clause],
+    [$.query_keyword, $.join_clause],
+    [$.query_keyword, $.order_by_clause],
+    [$.query_keyword, $.aggregate_clause],
+    [$.query_keyword, $.distinct_clause],
+    [$.query_keyword, $.skip_take_clause],
+    [$.query_keyword, $.group_by_clause],
+    [$.query_keyword, $.select_clause],
+    [$.query_keyword, $.select_or_group_clause],
+    [$.query_keyword, $.aggregate_function],
+    [$.query_keyword, $.aggregate_clause],
     [$.labeled_statement],
     [$.argument_list, $.array_rank_specifier],
     [$._argument, $.array_creation_expression],
@@ -179,12 +199,18 @@ module.exports = grammar({
         $._terminator
       ),
 
+    // VB gives each attribute in an assembly/module-level block its own
+    // optional target prefix: generated code writes
+    // `<Assembly: A(...), _\n Assembly: B(...)>`, one bracket pair with the
+    // target repeated per attribute. The first attribute keeps its target
+    // required — that is what sets the section apart from an attribute_list.
     global_attribute_section: ($) =>
       seq(
         "<",
-        field("target", $.attribute_target),
-        ":",
-        commaSep1($.attribute),
+        seq(field("target", $.attribute_target), ":", $.attribute),
+        repeat(
+          seq(",", optional(seq(field("target", $.attribute_target), ":")), $.attribute)
+        ),
         ">",
         $._terminator
       ),
@@ -208,7 +234,31 @@ module.exports = grammar({
     identifier: ($) =>
       choice(
         $._identifier_token,
+        // VB query keywords are contextual: they name plain identifiers
+        // everywhere (`Dim x = From.UOMClass`, `From = addr`, `f(From, …)`,
+        // `Order:=0`). The reserved words (By/As/In/To/…) are NOT here.
+        $.query_keyword,
         seq("[", /[^\]]+/, "]") // Bracketed identifier
+      ),
+
+    query_keyword: ($) =>
+      choice(
+        ci("Aggregate"),
+        ci("Ascending"),
+        ci("Descending"),
+        ci("Distinct"),
+        ci("Equals"),
+        ci("From"),
+        ci("Group"),
+        ci("Into"),
+        ci("Join"),
+        ci("Let"),
+        ci("On"),
+        ci("Order"),
+        ci("Select"),
+        ci("Skip"),
+        ci("Take"),
+        ci("Where")
       ),
 
     _implements_keyword: ($) => token(prec(10, ci("Implements"))),
@@ -250,6 +300,7 @@ module.exports = grammar({
         ci("Partial"),
         ci("Async"),
         ci("Iterator"),
+        ci("Default"),
         ci("Dim"),
         ci("Const")
       )),
@@ -285,8 +336,10 @@ module.exports = grammar({
 
     _attribute_argument: ($) => choice($._expression, $.named_argument),
 
+    // VB lexes colon-equals as two tokens, so whitespace between them is
+    // legal: `argName: = value` appears in generated code.
     named_argument: ($) =>
-      seq(field("name", $.identifier), ":=", field("value", $._expression)),
+      seq(field("name", $.identifier), ":", "=", field("value", $._expression)),
 
     // Expressions
     _expression: ($) =>
@@ -343,9 +396,9 @@ module.exports = grammar({
     tuple_expression: ($) =>
       seq(
         "(",
-        choice($._expression, seq(field("name", $.identifier), ":=", $._expression)),
+        choice($._expression, seq(field("name", $.identifier), ":", "=", $._expression)),
         ",",
-        commaSep1(choice($._expression, seq(field("name", $.identifier), ":=", $._expression))),
+        commaSep1(choice($._expression, seq(field("name", $.identifier), ":", "=", $._expression))),
         ")"
       ),
 
@@ -354,7 +407,9 @@ module.exports = grammar({
         PRECEDENCE.MEMBER_ACCESS,
         seq(
           field("object", $._expression),
-          choice(".", "?."),
+          // `?.` lexes as two VB tokens, and generated code splits them
+          // across a line continuation: `FirstOrDefault()? _` / `.Foo`.
+          choice(".", "?.", seq("?", ".")),
           field("member", $.identifier)
         )
       ),
@@ -415,8 +470,13 @@ module.exports = grammar({
           [">", PRECEDENCE.RELATIONAL],
           ["<=", PRECEDENCE.RELATIONAL],
           [">=", PRECEDENCE.RELATIONAL],
+          /* VB lexes the operator as two tokens, so whitespace between them
+           * is legal: generated code writes `< =` (FAAssetBase). */
+          [seq("<", "="), PRECEDENCE.RELATIONAL],
+          [seq(">", "="), PRECEDENCE.RELATIONAL],
           ["=", PRECEDENCE.EQUALITY],
           ["<>", PRECEDENCE.EQUALITY],
+          [seq("<", ">"), PRECEDENCE.EQUALITY],
           [ci("Is"), PRECEDENCE.EQUALITY],
           [ci("IsNot"), PRECEDENCE.EQUALITY],
           [ci("Like"), PRECEDENCE.RELATIONAL],
@@ -457,7 +517,18 @@ module.exports = grammar({
           field("left", $._expression),
           field(
             "operator",
-            choice("=", "+=", "-=", "*=", "/=", "\\=", "^=", "&=", "<<=", ">>=")
+            choice(
+              "=",
+              seq("+", "="),
+              seq("-", "="),
+              seq("*", "="),
+              seq("/", "="),
+              seq("\\", "="),
+              seq("^", "="),
+              seq("&", "="),
+              seq("<<", "="),
+              seq(">>", "=")
+            )
           ),
           field("right", $._expression)
         )
@@ -633,6 +704,9 @@ module.exports = grammar({
           "=",
           field("value", $._expression)
         ),
+        // Inferred-name Key member: `Key i.Year` names the member after the
+        // property it projects.
+        seq(ci("Key"), field("value", $._expression)),
         $._expression
       ),
     typeof_expression: ($) =>
@@ -747,7 +821,7 @@ module.exports = grammar({
       ),
     boolean_literal: ($) => choice(ci("True"), ci("False")),
     nothing_literal: ($) => ci("Nothing"),
-    date_literal: ($) => seq("#", /[^#]+/, "#"),
+    date_literal: ($) => token(prec(2, /#[ \t]*\d[^#\r\n]*#/)),
 
     // Names and types
     _name_reference: ($) =>
@@ -826,6 +900,8 @@ module.exports = grammar({
     as_clause: ($) =>
       seq(
         ci("As"),
+        // Attributes may qualify the declared type: `As <Attr(...)> Type`.
+        repeat(field("attributes", $.attribute_list)),
         choice(
           $.object_creation_expression,
           field("declared_type", $._type)
@@ -864,7 +940,7 @@ module.exports = grammar({
         ci("Namespace"),
         field("name", $._name_reference),
         $._block_terminator,
-        repeat(choice($.imports_statement, $._declaration)),
+        repeat(choice($.imports_statement, $.rem_statement, $._declaration)),
         ci("End"),
         ci("Namespace"),
         $._terminator
@@ -933,7 +1009,7 @@ module.exports = grammar({
         field("name", $.identifier),
         optional($.as_clause),
         $._block_terminator,
-        repeat($.enum_member_declaration),
+        repeat(choice($.enum_member_declaration, $.rem_statement)),
         ci("End"),
         ci("Enum"),
         $._terminator
@@ -999,6 +1075,9 @@ module.exports = grammar({
         prec(200, $.remove_handler_statement),
         prec(200, $.call_statement),
         prec(200, $.yield_statement),
+        // A REM line between two members (a comment, not a statement, but
+        // keeping it out of extras: see rem_statement).
+        prec(200, $.rem_statement),
         prec(200, $.assignment_statement),
         prec(200, $.expression_statement),
         prec(200, $.declaration_statement),
@@ -1069,8 +1148,8 @@ module.exports = grammar({
           $._terminator, // Auto-implemented property
           seq(
             $._block_terminator,
-            optional($.property_getter),
-            optional($.property_setter),
+            // Get and Set blocks appear in either order in generated code.
+            repeat(choice($.property_getter, $.property_setter)),
             ci("End"),
             ci("Property"),
             $._terminator
@@ -1223,6 +1302,7 @@ module.exports = grammar({
       choice(
         prec(-1, $.empty_statement),
         $.inherits_statement,
+        $.rem_statement,
         $.interface_method_declaration,
         $.interface_property_declaration,
         $.interface_event_declaration,
@@ -1314,6 +1394,7 @@ module.exports = grammar({
         prec(2, $.select_statement),
         prec(2, $.try_statement),  // Give try_statement higher precedence
         $.declaration_statement,
+        $.rem_statement,
         $.expression_statement,
         $.assignment_statement,
         $.call_statement,
@@ -1389,7 +1470,18 @@ module.exports = grammar({
           )),
           field(
             "operator",
-            choice("=", "+=", "-=", "*=", "/=", "\\=", "^=", "&=", "<<=", ">>=")
+            choice(
+              "=",
+              seq("+", "="),
+              seq("-", "="),
+              seq("*", "="),
+              seq("/", "="),
+              seq("\\", "="),
+              seq("^", "="),
+              seq("&", "="),
+              seq("<<", "="),
+              seq(">>", "=")
+            )
           ),
           field("right", $._expression)
         )
@@ -1433,7 +1525,18 @@ module.exports = grammar({
           )),
           field(
             "operator",
-            choice("=", "+=", "-=", "*=", "/=", "\\=", "^=", "&=", "<<=", ">>=")
+            choice(
+              "=",
+              seq("+", "="),
+              seq("-", "="),
+              seq("*", "="),
+              seq("/", "="),
+              seq("\\", "="),
+              seq("^", "="),
+              seq("&", "="),
+              seq("<<", "="),
+              seq(">>", "=")
+            )
           ),
           field("right", $._expression),
           $._terminator
@@ -1540,9 +1643,11 @@ module.exports = grammar({
         )
       ),
 
+    // Generated code also writes the two-word form `Else If`, which VB
+    // accepts alongside `ElseIf`.
     elseif_clause: ($) =>
       seq(
-        ci("ElseIf"),
+        choice(ci("ElseIf"), seq(ci("Else"), ci("If"))),
         field("condition", $._expression),
         optional(ci("Then")),
         $._block_terminator,
@@ -1550,11 +1655,19 @@ module.exports = grammar({
       ),
 
     else_clause: ($) =>
-      seq(ci("Else"), $._block_terminator, field("body", repeat($._statement))),
+      seq(
+        ci("Else"),
+        choice(
+          // `Else stmt` — a single inline statement on the same line.
+          seq(field("statement", $._inline_statement), $._terminator),
+          seq($._block_terminator, field("body", repeat($._statement)))
+        )
+      ),
 
     select_statement: $ => prec(2, seq(
       ci('Select'),
-      ci('Case'),
+      // Generated code also writes `Select expr` without the Case keyword.
+      optional(ci('Case')),
       field('expression', $._expression),
       $._block_terminator,
       repeat($.case_clause),
@@ -1578,6 +1691,11 @@ module.exports = grammar({
         seq(field("from", $._expression), ci("To"), field("to", $._expression)),
         seq(
           ci("Is"),
+          field("operator", choice("<", ">", "<=", ">=", "=", "<>")),
+          field("value", $._expression)
+        ),
+        // `Case = value` — the Is keyword may be omitted.
+        seq(
           field("operator", choice("<", ">", "<=", ">=", "=", "<>")),
           field("value", $._expression)
         )
@@ -1766,7 +1884,10 @@ module.exports = grammar({
         $._terminator
       ),
     redim_clause: ($) =>
-      seq(field("array", $.identifier), "(", commaSep1($._expression), ")"),
+      // The array may be any lvalue: generated code ReDims a member
+      // (`ReDim Preserve calcSrc.seg(9)`), not only a bare identifier.
+      seq(field("array", choice($.identifier, $.member_access_expression)),
+          "(", commaSep1($._expression), ")"),
     erase_statement: ($) =>
       seq(ci("Erase"), commaSep1($.identifier), $._terminator),
     synclock_statement: ($) =>
@@ -1832,7 +1953,10 @@ module.exports = grammar({
         $.order_by_clause,
         $.aggregate_clause,
         $.distinct_clause,
-        $.skip_take_clause
+        $.skip_take_clause,
+        // A `Group ... Into x = Group` clause need not end the query: VB
+        // continues with Where/Select over the Into-bound aggregates.
+        $.group_by_clause
       ),
     distinct_clause: ($) => ci("Distinct"),
     skip_take_clause: ($) =>
@@ -1918,7 +2042,8 @@ module.exports = grammar({
       prec.right(
         seq(
           ci("Group"),
-          commaSep1($.group_element),
+          // VB allows `Group By keys Into ...` with no element list.
+          optional(commaSep1($.group_element)),
           ci("By"),
           commaSep1($.by_element),
           ci("Into"),
@@ -1946,12 +2071,23 @@ module.exports = grammar({
     into_element: ($) => prec.right(choice($.identifier, $.aggregate_element)),
 
     // Comments
-    comment: ($) => token(prec(100, choice(
+    comment: ($) => token(prec(100,
       // Single quote comment (including multiple quotes) - don't consume newline
-      /'+[^\n\r]*/,
-      // REM followed by whitespace - don't consume newline
-      /[Rr][Ee][Mm][ \t][^\n\r]*/
-    ))),
+      /'+[^\n\r]*/
+    )),
+
+    // REM comments are statement-initial in VB.NET (they may not trail code),
+    // not extras: as an extra, `REM` chained after the newline extra merged
+    // the line break and an R-initial word into one identifier token, eating
+    // the statement terminator (a col-0 `Return x` failed to parse; verified
+    // on the 3E corpus: every R-initial word at a statement boundary after an
+    // unterminated line broke, 52 files). The rule is therefore a plain
+    // statement-level token, additionally accepted in the positions where a
+    // `'` comment extra is legal but no statement is: between type members,
+    // between namespace declarations, between enum members and between
+    // interface members (top-of-file and between-Case positions already work
+    // through `source_file` and the Case body).
+    rem_statement: ($) => seq(/[Rr][Ee][Mm][ \t][^\n\r]*/, $._terminator),
 
     // Preprocessor Directives
     preprocessor_directive: ($) => token(seq("#", /[ \t]*[A-Za-z][^\r\n]*/)),

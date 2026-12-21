@@ -252,6 +252,11 @@ typedef struct {
     const char **exclude_labels; /* NULL-terminated array, or NULL */
     const char *kind;            /* a Resource's kind property ("Deployment"), NULL = any */
     const char *namespace_name;  /* the namespace of a Resource's obj_key, NULL = any */
+    /* Opt-in ordering for callers that show only a handful of rows (#3062):
+     * rank callables and type-like definitions first, routes second, and
+     * other labels last. Use (name, id) within each tier, even without other
+     * filters. Off by default, so existing callers retain plain name order. */
+    bool prefer_definitions;
 } cbm_search_params_t;
 
 typedef struct {
@@ -634,6 +639,17 @@ int cbm_store_find_nodes_by_name(cbm_store_t *s, const char *project, const char
 /* Find nodes by name across all projects. Returns allocated array, caller frees. */
 int cbm_store_find_nodes_by_name_any(cbm_store_t *s, const char *name, cbm_node_t **out,
                                      int *count);
+
+/* Unmarked nodes first. A lookup that resolves ONE node from a bare name, or
+ * from a QN suffix or base spelled by the caller, prefers a node without the
+ * typed-only mark (cbm.h CBM_PROP_TYPED_ONLY; a marked node is one only typed
+ * rules reach, such as a signature): when an unmarked node is among its rows,
+ * the marked rows are dropped. A marked node is returned only when nothing else has the name,
+ * and its qualified name always reaches it. Listings show both and do not ask
+ * this; a marked row carries its mark. Frees the dropped rows' fields, keeps
+ * the order of the rest and returns their count (cbm_store_free_nodes takes
+ * it). */
+int cbm_store_nodes_prefer_unmarked(cbm_node_t *nodes, int count);
 
 /* Find nodes by label. */
 int cbm_store_find_nodes_by_label(cbm_store_t *s, const char *project, const char *label,

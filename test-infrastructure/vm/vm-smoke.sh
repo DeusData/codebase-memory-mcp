@@ -217,6 +217,7 @@ env \
     -u VIBE_HOME \
     -u GLAB_CONFIG_DIR \
     -u KIMI_CODE_HOME \
+    -u MINIMAX_DATA_DIR \
     -u CBM_CONTINUE_CONFIG_PATH \
     -u CBM_TRAE_CONFIG_PATH \
     -u CBM_ROO_CONFIG_PATH \
