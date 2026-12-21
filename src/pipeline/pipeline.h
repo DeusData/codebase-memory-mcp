@@ -366,21 +366,21 @@ bool cbm_node_props_generated(const char *properties_json);
  * every other check.
  *
  * Against cbm_registry_add_qn_only (a `generated` member): both keep the
- * definition out of the short-name strategies. A generated member is main's own
- * node, a member the compiler writes for something the source declares (a Java
- * record's accessor for its component), so everything else main does by name
- * still reaches it: the import map and same-module lookups, and every lookup
- * by name outside the registry (cbm_gbuf_find_by_name: documentation
- * references such as Markdown's `geo/Point.java::x`, the package and shell
- * resolvers). A typed-only definition is a node main never had, so it is
- * reached by none of these either: an import map or same-module lookup that
- * lands on it is a miss inside the strategy, whose own fallback
- * (import_map_suffix, the suffix retry) then answers as before the node
- * existed, and the graph buffer never lists it by name
- * (cbm_gbuf_node_name_lookup). Main's answers are then exactly those of a graph
- * without the node. The two stay apart because the stronger rule would take
- * main's correct edges to generated members away (a record accessor named in
- * a document loses its MENTIONS edge). */
+ * definition out of the short-name strategies. A generated member is a member
+ * the compiler writes for something the source declares (a Java record's
+ * accessor for its component), so every other lookup by name still reaches
+ * it: the import map and same-module lookups, and every lookup by name
+ * outside the registry (cbm_gbuf_find_by_name: documentation references such
+ * as Markdown's `geo/Point.java::x`, the package and shell resolvers). A
+ * typed-only definition exists for typed rules alone, so it is reached by
+ * none of these either: an import map or same-module lookup that lands on it
+ * is a miss inside the strategy, whose own fallback (import_map_suffix, the
+ * suffix retry) then answers as it does without the node, and the graph
+ * buffer never lists it by name (cbm_gbuf_node_name_lookup). The name
+ * strategies' answers are then exactly those of a graph without the node. The
+ * two stay apart because the stronger rule would take correct edges to
+ * generated members away (a record accessor named in a document loses its
+ * MENTIONS edge). */
 void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label);
 
 /* True when a definition's extra_props carry CBM_PROP_TYPED_ONLY set to
@@ -567,6 +567,16 @@ bool cbm_go_suppress_weak_method_match(bool is_go, bool is_method, const char *s
  * test_registry.c; wired in pass_calls.c, pass_usages.c and pass_parallel.c. */
 bool cbm_go_suppress_bare_init_bind(bool is_go, bool is_member, const char *name,
                                     const char *strategy, const char *target_label);
+
+/* #2037: Go's go/build model compiles *_test.go files only into the package's
+ * test binary, so a non-*_test.go file can never reference any definition
+ * declared in a *_test.go file (same package or cross-package). True when
+ * lang is Go, target_file ends with "_test.go", caller_file does not, and
+ * strategy is not an lsp_* strategy (keeping seq/parallel parity and leaving
+ * sole-mock lsp_interface_resolve intact). Pure; unit-tested in
+ * test_registry.c; wired in pass_calls.c and pass_parallel.c. */
+bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
+                                      const char *target_file, const char *strategy);
 
 /* Import-binding counterpart (#2127). True when the callee's root identifier
  * is bound by an import of this file whose module chain contradicts the

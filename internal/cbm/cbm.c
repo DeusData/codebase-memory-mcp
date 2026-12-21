@@ -4387,7 +4387,8 @@ static CBMFileResult *extract_file_ex_body(
                 if (rl >= 5 && strcmp(rel_path + rl - 5, ".d.ts") == 0)
                     dts_mode = true;
             }
-            cbm_run_ts_lsp(a, result, source, source_len, root, js_mode, jsx_mode, dts_mode);
+            cbm_run_ts_lsp(a, result, source, source_len, root, js_mode, jsx_mode, dts_mode,
+                           cbm_fqn_symbol_scope(a, project, rel_path));
         }
         if (language == CBM_LANG_CSHARP) {
             cbm_run_cs_lsp(a, result, source, source_len, root);
@@ -5109,7 +5110,7 @@ void cbm_work_arena_give(CBMArena *from) {
 #ifdef CBM_ENABLE_TEST_SEAMS
 /* Definitions named in this NULL-terminated list leave extraction marked
  * CBM_PROP_TYPED_ONLY, in any language: the mark an extractor sets on a
- * definition main had no node for, without that extractor. An entry without a
+ * definition only typed rules reach, without that extractor. An entry without a
  * '.' names a short name; one with a '.' names the end of a qualified name at a
  * '.' boundary ("Base.run" marks that one method, not every `run`). Set before
  * an index runs and read-only while it does (workers read it). NULL: none. */

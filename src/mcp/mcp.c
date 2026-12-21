@@ -16502,9 +16502,9 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
  * the tier found nothing. One match answers directly; several prefer the real
  * definition (a .c body over a .h declaration, a Function over a Module) so
  * an unambiguous-by-preference match resolves without a disambiguation round
- * trip; only a genuine tie returns suggestions. Existing nodes first: a
- * typed-only node (one main never had) is a candidate only when no other node
- * answers the spelling (cbm_store_nodes_prefer_unmarked). */
+ * trip; only a genuine tie returns suggestions. Unmarked nodes first: a
+ * typed-only node is a candidate only when no other node answers the
+ * spelling (cbm_store_nodes_prefer_unmarked). */
 static char *snippet_from_tier(cbm_mcp_server_t *srv, cbm_node_t *nodes, int count,
                                const char *input, const char *match_method, bool include_neighbors,
                                const char *args) {

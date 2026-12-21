@@ -942,8 +942,8 @@ static bool ovr_push_bases(const cbm_gbuf_t *gb, int64_t node, ovr_id_list_t *ou
  * one ancestor. Marks nothing: a level's bindings are committed by the caller
  * after the whole level ran, so equally near declarations all bind. Matched by
  * name: a node only typed rules reach (cbm.h CBM_PROP_TYPED_ONLY) is on
- * neither side, as if absent -- the method goes on to the next level, where
- * main bound it. */
+ * neither side, as if absent -- the method goes on to the next level and
+ * binds there. */
 static int ovr_match_ancestor(cbm_gbuf_t *gb, const cbm_gbuf_edge_t **cls_dm, int cls_dm_count,
                               const bool *bound, bool *bound_now, int64_t ancestor) {
     const cbm_gbuf_edge_t **base_dm = NULL;

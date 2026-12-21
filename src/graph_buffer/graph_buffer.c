@@ -387,13 +387,6 @@ static void free_edge_array(const char *key, void *value, void *ud) {
     cbm_free(CBM_MEM_CLASS_GBUF_INDEX, (void *)key);
 }
 
-/* Free index keys only (deleted_set id keys). */
-static void free_index_key(const char *key, void *value, void *ud) {
-    (void)value;
-    (void)ud;
-    cbm_free(CBM_MEM_CLASS_GBUF_INDEX, (void *)key);
-}
-
 /* Free one intern-pool entry: key == value == the single owned string copy
  * that nodes/edges borrowed for label/file_path/type. */
 static void free_intern_entry(const char *key, void *value, void *ud) {
@@ -442,7 +435,7 @@ static void remove_edge_from_ptr_array(edge_ptr_array_t *arr, int64_t edge_id) {
 /* Name-strategy exclusion (cbm.h CBM_PROP_TYPED_ONLY): a node only typed rules
  * reach is not in the by-name index, so every lookup by name outside the
  * registry (documentation references, package and shell resolvers, importance)
- * answers as before the node existed. Lookups by qualified name still find it.
+ * answers as it does without the node. Lookups by qualified name still find it.
  *
  * The mark is searched in the text once, where the text is written
  * (gb_node_set_props; in a worker buffer too, so in the parallel part), and
@@ -527,25 +520,255 @@ static void unindex_edge(cbm_gbuf_t *gb, const cbm_gbuf_edge_t *e) {
     remove_edge_from_ptr_array(cbm_ht_get(gb->edges_by_type, e->type), e->id);
 }
 
-/* Cascade-delete all edges touching nodes in deleted_set. */
-static void cascade_delete_edges(cbm_gbuf_t *gb, CBMHashTable *deleted_set) {
+_Atomic uint64_t g_gbuf_delete_node_scans = 0;
+_Atomic uint64_t g_gbuf_delete_edge_scans = 0;
+
+/* Open-addressing int64_t set for O(1) deleted-node ID membership checks.
+ * Zero is tracked via has_zero so slot value 0 always marks an empty slot. */
+typedef struct {
+    int64_t *keys;
+    size_t cap; /* power of two, 0 = not allocated */
+    size_t count;
+    bool has_zero;
+} id_set_t;
+
+static size_t id_set_hash(int64_t id) {
+    uint64_t x = (uint64_t)id;
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    return (size_t)(x ^ (x >> 31));
+}
+
+static void id_set_free(id_set_t *s) {
+    cbm_free(CBM_MEM_CLASS_GBUF_INDEX, s->keys);
+    s->keys = NULL;
+    s->cap = 0;
+    s->count = 0;
+    s->has_zero = false;
+}
+
+static bool id_set_grow(id_set_t *s) {
+    size_t new_cap = s->cap ? s->cap * PAIR_LEN : CBM_SZ_64;
+    int64_t *keys = cbm_calloc(CBM_MEM_CLASS_GBUF_INDEX, new_cap * sizeof(*keys));
+    if (!keys) {
+        return false;
+    }
+    size_t mask = new_cap - SKIP_ONE;
+    for (size_t i = 0; i < s->cap; i++) {
+        int64_t k = s->keys[i];
+        if (k == 0) {
+            continue;
+        }
+        size_t j = id_set_hash(k) & mask;
+        while (keys[j] != 0) {
+            j = (j + SKIP_ONE) & mask;
+        }
+        keys[j] = k;
+    }
+    cbm_free(CBM_MEM_CLASS_GBUF_INDEX, s->keys);
+    s->keys = keys;
+    s->cap = new_cap;
+    return true;
+}
+
+static bool id_set_add(id_set_t *s, int64_t id) {
+    if (id == 0) {
+        s->has_zero = true;
+        return true;
+    }
+    if ((s->count + SKIP_ONE) * PAIR_LEN > s->cap && !id_set_grow(s)) {
+        return false;
+    }
+    size_t mask = s->cap - SKIP_ONE;
+    size_t i = id_set_hash(id) & mask;
+    while (s->keys[i] != 0) {
+        if (s->keys[i] == id) {
+            return true;
+        }
+        i = (i + SKIP_ONE) & mask;
+    }
+    s->keys[i] = id;
+    s->count++;
+    return true;
+}
+
+static bool id_set_has(const id_set_t *s, int64_t id) {
+    if (id == 0) {
+        return s->has_zero;
+    }
+    if (!s->keys) {
+        return false;
+    }
+    size_t mask = s->cap - SKIP_ONE;
+    for (size_t i = id_set_hash(id) & mask;; i = (i + SKIP_ONE) & mask) {
+        int64_t k = s->keys[i];
+        if (k == 0) {
+            return false;
+        }
+        if (k == id) {
+            return true;
+        }
+    }
+}
+
+/* Insert a non-NULL value into a hash table, returning false on OOM. */
+static bool ht_try_set(CBMHashTable *ht, const char *key, void *val) {
+    uint32_t before = cbm_ht_count(ht);
+    void *prev = cbm_ht_set(ht, key, val);
+    return prev != NULL || cbm_ht_count(ht) > before;
+}
+
+static void compact_edge_array_cb(const char *key, void *value, void *ud) {
+    (void)key;
+    (void)ud;
+    edge_ptr_array_t *arr = value;
+    if (!arr || arr->count == 0) {
+        return;
+    }
+    int w = 0;
+    for (int j = 0; j < arr->count; j++) {
+        const cbm_gbuf_edge_t *e = arr->items[j];
+        if (e->type != NULL) {
+            arr->items[w++] = e;
+        }
+    }
+    arr->count = w;
+}
+
+static void compact_node_array_cb(const char *key, void *value, void *ud) {
+    (void)key;
+    (void)ud;
+    node_ptr_array_t *arr = value;
+    if (!arr || arr->count == 0) {
+        return;
+    }
+    int w = 0;
+    for (int j = 0; j < arr->count; j++) {
+        const cbm_gbuf_node_t *item = arr->items[j];
+        if (item->qualified_name != NULL) {
+            arr->items[w++] = item;
+        }
+    }
+    arr->count = w;
+}
+
+/* Cascade-delete all edges touching nodes in deleted_ids in a single pass. */
+static void cascade_delete_edges(cbm_gbuf_t *gb, const id_set_t *deleted_ids) {
+    if (gb->edges.count == 0) {
+        return;
+    }
+    atomic_fetch_add_explicit(&g_gbuf_delete_edge_scans, (uint64_t)gb->edges.count,
+                              memory_order_relaxed);
+
+    bool has_sec = gb->edges_by_type != NULL;
+    CBMHashTable *touched_types =
+        has_sec ? cbm_ht_create_in(CBM_MEM_CLASS_GBUF_INDEX, CBM_SZ_32) : NULL;
+    CBMHashTable *touched_src =
+        has_sec ? cbm_ht_create_in(CBM_MEM_CLASS_GBUF_INDEX, CBM_SZ_64) : NULL;
+    CBMHashTable *touched_tgt =
+        has_sec ? cbm_ht_create_in(CBM_MEM_CLASS_GBUF_INDEX, CBM_SZ_64) : NULL;
+    bool batch_sec = has_sec && touched_types && touched_src && touched_tgt;
+    cbm_gbuf_edge_t **dead_edges = NULL;
+    int dead_count = 0;
+    int dead_cap = 0;
+
     int write_idx = 0;
     for (int i = 0; i < gb->edges.count; i++) {
         cbm_gbuf_edge_t *e = gb->edges.items[i];
-        char src_id[CBM_SZ_32];
-        char tgt_id[CBM_SZ_32];
-        make_id_key(src_id, sizeof(src_id), e->source_id);
-        make_id_key(tgt_id, sizeof(tgt_id), e->target_id);
+        bool src_dead = id_set_has(deleted_ids, e->source_id);
+        bool tgt_dead = id_set_has(deleted_ids, e->target_id);
+        if (!src_dead && !tgt_dead) {
+            gb->edges.items[write_idx++] = e;
+            continue;
+        }
 
-        if (cbm_ht_get(deleted_set, src_id) || cbm_ht_get(deleted_set, tgt_id)) {
+        if (!batch_sec) {
             unindex_edge(gb, e);
             free_edge_strings(e);
             cbm_free(CBM_MEM_CLASS_GBUF_EDGE, e);
-        } else {
-            gb->edges.items[write_idx++] = gb->edges.items[i];
+            continue;
         }
+
+        /* Defer freeing e until touched secondary buckets are compacted once. */
+        if (dead_count >= dead_cap) {
+            int new_cap = dead_cap ? dead_cap * PAIR_LEN : CBM_SZ_64;
+            cbm_gbuf_edge_t **grown =
+                cbm_realloc(CBM_MEM_CLASS_GBUF_INDEX, dead_edges, (size_t)new_cap * sizeof(*grown));
+            if (!grown) {
+                unindex_edge(gb, e);
+                free_edge_strings(e);
+                cbm_free(CBM_MEM_CLASS_GBUF_EDGE, e);
+                continue;
+            }
+            dead_edges = grown;
+            dead_cap = new_cap;
+        }
+        dead_edges[dead_count++] = e;
+
+        char key[EDGE_KEY_BUF];
+        make_edge_key(key, sizeof(key), e->source_id, e->target_id, e->type, e->properties_json);
+        uint64_t h0;
+        uint64_t h1;
+        edge_key_hash(key, &h0, &h1);
+        edge_key_map_delete(&gb->edge_by_key, h0, h1);
+
+        edge_ptr_array_t *type_arr = cbm_ht_get(gb->edges_by_type, e->type);
+        if (type_arr && !ht_try_set(touched_types, e->type, type_arr)) {
+            remove_edge_from_ptr_array(type_arr, e->id);
+        }
+
+        make_src_type_key(key, sizeof(key), e->source_id, e->type);
+        if (src_dead) {
+            edge_ptr_array_t *arr = cbm_ht_get(gb->edges_by_source_type, key);
+            if (arr) {
+                cbm_da_clear(arr);
+            }
+        } else {
+            const char *canon = cbm_ht_get_key(gb->edges_by_source_type, key);
+            if (canon) {
+                edge_ptr_array_t *arr = cbm_ht_get(gb->edges_by_source_type, canon);
+                if (arr && !ht_try_set(touched_src, canon, arr)) {
+                    remove_edge_from_ptr_array(arr, e->id);
+                }
+            }
+        }
+
+        make_src_type_key(key, sizeof(key), e->target_id, e->type);
+        if (tgt_dead) {
+            edge_ptr_array_t *arr = cbm_ht_get(gb->edges_by_target_type, key);
+            if (arr) {
+                cbm_da_clear(arr);
+            }
+        } else {
+            const char *canon = cbm_ht_get_key(gb->edges_by_target_type, key);
+            if (canon) {
+                edge_ptr_array_t *arr = cbm_ht_get(gb->edges_by_target_type, canon);
+                if (arr && !ht_try_set(touched_tgt, canon, arr)) {
+                    remove_edge_from_ptr_array(arr, e->id);
+                }
+            }
+        }
+
+        /* Tombstone interned type pointer (pool-owned; not freed per edge) so
+         * compact_edge_array_cb filters dead edges with one pointer check. */
+        e->type = NULL;
     }
     gb->edges.count = write_idx;
+
+    if (batch_sec && dead_count > 0) {
+        cbm_ht_foreach(touched_types, compact_edge_array_cb, NULL);
+        cbm_ht_foreach(touched_src, compact_edge_array_cb, NULL);
+        cbm_ht_foreach(touched_tgt, compact_edge_array_cb, NULL);
+    }
+
+    for (int i = 0; i < dead_count; i++) {
+        free_edge_strings(dead_edges[i]);
+        cbm_free(CBM_MEM_CLASS_GBUF_EDGE, dead_edges[i]);
+    }
+    cbm_free(CBM_MEM_CLASS_GBUF_INDEX, dead_edges);
+    cbm_ht_free(touched_types);
+    cbm_ht_free(touched_src);
+    cbm_ht_free(touched_tgt);
 }
 
 /* Register a node in primary (QN, ID) and secondary (label, name) indexes. */
@@ -1619,14 +1842,10 @@ int cbm_gbuf_delete_by_label(cbm_gbuf_t *gb, const char *label) {
     }
 
     /* Build hash set of deleted node IDs for O(1) lookup */
-    CBMHashTable *deleted_set = cbm_ht_create(arr->count);
+    id_set_t deleted_ids = {0};
     for (int i = 0; i < arr->count; i++) {
         const cbm_gbuf_node_t *n = arr->items[i];
-
-        char id_buf[CBM_SZ_32];
-        make_id_key(id_buf, sizeof(id_buf), n->id);
-        cbm_ht_set(deleted_set, cbm_mem_strdup(CBM_MEM_CLASS_GBUF_INDEX, id_buf),
-                   intptr_to_ptr(SKIP_ONE));
+        (void)id_set_add(&deleted_ids, n->id);
 
         /* Remove from primary indexes */
         gb_drop_variant_spans(gb, n->qualified_name);
@@ -1640,41 +1859,101 @@ int cbm_gbuf_delete_by_label(cbm_gbuf_t *gb, const char *label) {
     cbm_da_clear(arr);
 
     /* Cascade-delete edges referencing deleted nodes */
-    cascade_delete_edges(gb, deleted_set);
+    cascade_delete_edges(gb, &deleted_ids);
 
-    cbm_ht_foreach(deleted_set, free_index_key, NULL);
-    cbm_ht_free(deleted_set);
+    id_set_free(&deleted_ids);
     return 0;
 }
 
-int cbm_gbuf_delete_by_file(cbm_gbuf_t *gb, const char *file_path) {
-    if (!gb || !file_path) {
+static int gbuf_delete_by_files_impl(cbm_gbuf_t *gb, const char *const *file_paths, int file_count,
+                                     const char *single_log_file) {
+    if (!gb || file_count < 0 || (file_count > 0 && !file_paths)) {
         return CBM_NOT_FOUND;
     }
+    if (file_count == 0) {
+        return 0;
+    }
 
-    /* Collect IDs of nodes in this file */
-    CBMHashTable *deleted_set = cbm_ht_create(CBM_SZ_64);
+    /* Fast path for a single file avoids allocating a target_files hash table. */
+    const char *single_path = NULL;
+    CBMHashTable *target_files = NULL;
+    int unique_files = 0;
+
+    if (file_count == SKIP_ONE) {
+        if (!file_paths[0]) {
+            return 0;
+        }
+        single_path = file_paths[0];
+        unique_files = SKIP_ONE;
+    } else {
+        target_files = cbm_ht_create_in(CBM_MEM_CLASS_GBUF_INDEX, (uint32_t)file_count);
+        if (!target_files) {
+            return CBM_NOT_FOUND;
+        }
+        for (int i = 0; i < file_count; i++) {
+            if (!file_paths[i]) {
+                continue;
+            }
+            if (!ht_try_set(target_files, file_paths[i], intptr_to_ptr(SKIP_ONE))) {
+                cbm_ht_free(target_files);
+                return CBM_NOT_FOUND;
+            }
+        }
+        unique_files = (int)cbm_ht_count(target_files);
+        if (unique_files == 0) {
+            cbm_ht_free(target_files);
+            return 0;
+        }
+    }
+
+    id_set_t deleted_ids = {0};
+    CBMHashTable *touched_labels =
+        gb->nodes_by_label ? cbm_ht_create_in(CBM_MEM_CLASS_GBUF_INDEX, CBM_SZ_32) : NULL;
+    CBMHashTable *touched_names =
+        gb->nodes_by_name ? cbm_ht_create_in(CBM_MEM_CLASS_GBUF_INDEX, CBM_SZ_64) : NULL;
+
     int deleted_count = 0;
     int scanned = 0;
+    bool oom = false;
 
     for (int i = 0; i < gb->nodes.count; i++) {
         cbm_gbuf_node_t *n = gb->nodes.items[i];
         scanned++;
-        if (!n->file_path || strcmp(n->file_path, file_path) != 0) {
+        if (!n->qualified_name || !n->file_path) {
             continue;
         }
-        if (!n->qualified_name || !cbm_ht_get(gb->node_by_qn, n->qualified_name)) {
+        if (single_path) {
+            if (strcmp(n->file_path, single_path) != 0) {
+                continue;
+            }
+        } else if (!cbm_ht_has(target_files, n->file_path)) {
+            continue;
+        }
+        if (cbm_ht_get(gb->node_by_qn, n->qualified_name) != n) {
             continue;
         }
 
-        char id_buf[CBM_SZ_32];
-        make_id_key(id_buf, sizeof(id_buf), n->id);
-        cbm_ht_set(deleted_set, cbm_mem_strdup(CBM_MEM_CLASS_GBUF_INDEX, id_buf),
-                   intptr_to_ptr(SKIP_ONE));
+        if (!id_set_add(&deleted_ids, n->id)) {
+            oom = true;
+            break;
+        }
 
-        /* Remove from secondary indexes */
-        remove_node_from_ptr_array(cbm_ht_get(gb->nodes_by_label, n->label), n->id);
-        remove_node_from_ptr_array(cbm_ht_get(gb->nodes_by_name, n->name), n->id);
+        /* Defer secondary-index compaction to one linear pass per touched
+         * bucket instead of O(deleted * bucket) swap-removes. */
+        if (gb->nodes_by_label) {
+            const char *lk = n->label ? n->label : "";
+            node_ptr_array_t *larr = cbm_ht_get(gb->nodes_by_label, lk);
+            if (larr && (!touched_labels || !ht_try_set(touched_labels, lk, larr))) {
+                remove_node_from_ptr_array(larr, n->id);
+            }
+        }
+        if (gb->nodes_by_name) {
+            const char *nk = n->name ? n->name : "";
+            node_ptr_array_t *narr = cbm_ht_get(gb->nodes_by_name, nk);
+            if (narr && (!touched_names || !ht_try_set(touched_names, nk, narr))) {
+                remove_node_from_ptr_array(narr, n->id);
+            }
+        }
 
         /* Remove from primary indexes */
         gb_drop_variant_spans(gb, n->qualified_name);
@@ -1690,24 +1969,58 @@ int cbm_gbuf_delete_by_file(cbm_gbuf_t *gb, const char *file_path) {
         deleted_count++;
     }
 
-    if (deleted_count == 0) {
-        cbm_ht_free(deleted_set);
-        return 0;
+    atomic_fetch_add_explicit(&g_gbuf_delete_node_scans, (uint64_t)scanned, memory_order_relaxed);
+    cbm_ht_free(target_files);
+
+    if (deleted_count > 0) {
+        if (touched_labels) {
+            cbm_ht_foreach(touched_labels, compact_node_array_cb, NULL);
+        }
+        if (touched_names) {
+            cbm_ht_foreach(touched_names, compact_node_array_cb, NULL);
+        }
+
+        /* Cascade-delete edges referencing deleted nodes once for the batch. */
+        cascade_delete_edges(gb, &deleted_ids);
     }
 
-    /* Cascade-delete edges referencing deleted nodes */
-    cascade_delete_edges(gb, deleted_set);
+    cbm_ht_free(touched_labels);
+    cbm_ht_free(touched_names);
+    id_set_free(&deleted_ids);
 
-    cbm_ht_foreach(deleted_set, free_index_key, NULL);
-    cbm_ht_free(deleted_set);
+    if (oom) {
+        return CBM_NOT_FOUND;
+    }
+    if (deleted_count == 0) {
+        return 0;
+    }
     {
         char s_buf[CBM_SZ_16];
         char d_buf[CBM_SZ_16];
         snprintf(s_buf, sizeof(s_buf), "%d", scanned);
         snprintf(d_buf, sizeof(d_buf), "%d", deleted_count);
-        cbm_log_info("gbuf.delete_by_file", "file", file_path, "scanned", s_buf, "deleted", d_buf);
+        if (single_log_file) {
+            cbm_log_info("gbuf.delete_by_file", "file", single_log_file, "scanned", s_buf,
+                         "deleted", d_buf);
+        } else {
+            char f_buf[CBM_SZ_16];
+            snprintf(f_buf, sizeof(f_buf), "%d", unique_files);
+            cbm_log_info("gbuf.delete_by_files", "files", f_buf, "scanned", s_buf, "deleted",
+                         d_buf);
+        }
     }
     return deleted_count;
+}
+
+int cbm_gbuf_delete_by_file(cbm_gbuf_t *gb, const char *file_path) {
+    if (!gb || !file_path) {
+        return CBM_NOT_FOUND;
+    }
+    return gbuf_delete_by_files_impl(gb, &file_path, SKIP_ONE, file_path);
+}
+
+int cbm_gbuf_delete_by_files(cbm_gbuf_t *gb, const char *const *file_paths, int file_count) {
+    return gbuf_delete_by_files_impl(gb, file_paths, file_count, NULL);
 }
 
 /* Whether an edge of `types` (NULL-terminated) touches node `id`. */
@@ -1752,16 +2065,13 @@ static int gbuf_delete_untouched(cbm_gbuf_t *gb, const char *label, const char *
         cbm_free(CBM_MEM_CLASS_GBUF_INDEX, victims);
         return 0;
     }
-    CBMHashTable *deleted_set = cbm_ht_create((uint32_t)n);
+    id_set_t deleted_ids = {0};
     for (int i = 0; i < n; i++) {
         cbm_gbuf_node_t *node = victims[i];
         if (!node->qualified_name) {
             continue;
         }
-        char id_buf[CBM_SZ_32];
-        make_id_key(id_buf, sizeof(id_buf), node->id);
-        cbm_ht_set(deleted_set, cbm_mem_strdup(CBM_MEM_CLASS_GBUF_INDEX, id_buf),
-                   intptr_to_ptr(SKIP_ONE));
+        (void)id_set_add(&deleted_ids, node->id);
         remove_node_from_ptr_array(cbm_ht_get(gb->nodes_by_label, node->label), node->id);
         remove_node_from_ptr_array(cbm_ht_get(gb->nodes_by_name, node->name), node->id);
         gb_drop_variant_spans(gb, node->qualified_name);
@@ -1773,9 +2083,8 @@ static int gbuf_delete_untouched(cbm_gbuf_t *gb, const char *label, const char *
         cbm_free(CBM_MEM_CLASS_GBUF_STRING, node->qualified_name);
         node->qualified_name = NULL;
     }
-    cascade_delete_edges(gb, deleted_set);
-    cbm_ht_foreach(deleted_set, free_index_key, NULL);
-    cbm_ht_free(deleted_set);
+    cascade_delete_edges(gb, &deleted_ids);
+    id_set_free(&deleted_ids);
     cbm_free(CBM_MEM_CLASS_GBUF_INDEX, victims);
     return n;
 }

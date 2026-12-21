@@ -1165,13 +1165,13 @@ static void print_help(void) {
     printf("  --ui=false   Disable HTTP graph visualization (persisted)\n");
     printf("  --port=N     Set UI port (default 9749, persisted)\n");
     printf("  --tool-profile=analysis|scout  Expose a restricted inspection surface\n");
-    printf("\nSupported automatic/conditional client surfaces (47):\n");
+    printf("\nSupported automatic/conditional client surfaces (48):\n");
     printf("  Claude Code, Codex CLI, Gemini CLI, Zed, OpenCode,\n");
     printf("  Antigravity, Aider, KiloCode, VS Code, Cursor, Windsurf,\n");
     printf("  Augment / Auggie, OpenClaw, Kiro, Junie, Hermes, OpenHands,\n");
     printf("  Cline, Warp, Qwen Code, GitHub Copilot CLI, Factory Droid, Crush,\n");
     printf("  Goose, Mistral Vibe, Grok Build, Qoder CLI, Kimi Code CLI, GitLab Duo CLI,\n");
-    printf("  Rovo Dev CLI, Amp, Devin CLI / Local, Tabnine, Continue / cn,\n");
+    printf("  Rovo CLI, Rovo Dev CLI, Amp, Devin CLI / Local, Tabnine, Continue / cn,\n");
     printf("  Visual Studio, TRAE, Roo Code, Amazon Q Developer IDE,\n");
     printf("  CodeBuddy Code CLI, IBM Bob IDE, IBM Bob Shell, Pochi, Pi,\n");
     printf("  Sourcegraph Cody, Oh My Pi (omp), agentty, MiniMax Code\n");

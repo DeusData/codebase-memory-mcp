@@ -1863,6 +1863,10 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     if (lang == CBM_LANG_KOTLIN) {
         dst->is_override = src->is_override;
     }
+    if (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX) {
+        dst->is_getter = src->is_getter;
+        dst->is_setter = src->is_setter;
+    }
     return 0;
 }
 
@@ -3266,6 +3270,7 @@ static void pxc_append_synthetic_calls(CBMArena *dst_arena, CBMCallArray *dst_ca
         dst.enclosing_func_qn = cbm_arena_strdup(dst_arena, src->enclosing_func_qn);
         dst.first_string_arg =
             src->first_string_arg ? cbm_arena_strdup(dst_arena, src->first_string_arg) : NULL;
+        dst.http_method = src->http_method ? cbm_arena_strdup(dst_arena, src->http_method) : NULL;
         dst.second_arg_name =
             src->second_arg_name ? cbm_arena_strdup(dst_arena, src->second_arg_name) : NULL;
         dst.args = NULL;
@@ -3588,6 +3593,45 @@ static bool pxc_cs_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── TypeScript, JavaScript, TSX ── */
 
+/* A missing IMPORTS edge does not unbind the local JSX name. The cross
+ * map only knows resolved modules, but the file already owns every import. */
+static void pxc_ts_check_jsx_locals(const CBMImportArray *imports, CBMResolvedCallArray *out) {
+    if (!imports->count)
+        return;
+    int kept = 0;
+    for (int i = 0; i < out->count; ++i) {
+        const CBMResolvedCall *row = &out->items[i];
+        if (row->strategy && strcmp(row->strategy, "lsp_ts_jsx") == 0 && row->callee_qn) {
+            const char *name = pxc_import_leaf(row->callee_qn);
+            bool imported = false;
+            for (int j = 0; name && j < imports->count; ++j) {
+                const CBMImport *imp = &imports->items[j];
+                if (!imp->local_name_synthesized && imp->local_name &&
+                    strcmp(imp->local_name, name) == 0) {
+                    imported = true;
+                    break;
+                }
+            }
+            if (imported)
+                continue;
+        }
+        if (kept != i)
+            out->items[kept] = *row;
+        ++kept;
+    }
+    out->count = kept;
+}
+
+/* The prefix the file's function QNs (callers) carry. The module QN keeps an index stem
+ * that symbol QNs drop, so the path decides it; the cbm_pxc_run_one route has none.
+ * Lookups keep f->module_qn. */
+static const char *pxc_ts_symbol_scope(const pxc_file_t *f, CBMArena *arena) {
+    if (!f->ctx || !f->rel_path) {
+        return f->module_qn;
+    }
+    return cbm_fqn_symbol_scope(arena, f->ctx->project_name, f->rel_path);
+}
+
 static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     bool js;
     bool jsx;
@@ -3609,10 +3653,13 @@ static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
             ts_def_count = fc;
         }
     }
-    cbm_run_ts_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn, js, jsx,
-                                       dts, w->reg, ts_defs, ts_def_count, f->imp_keys, f->imp_vals,
-                                       f->imp_count, f->result->cached_tree, w->out);
+    cbm_run_ts_lsp_cross_with_registry_scoped(
+        w->scratch, f->source, f->source_len, f->module_qn, pxc_ts_symbol_scope(f, w->scratch), js,
+        jsx, dts, w->reg, ts_defs, ts_def_count, f->imp_keys, f->imp_vals, f->imp_count,
+        f->result->cached_tree, w->out);
     cbm_free(CBM_MEM_CLASS_EXTRACT, ts_filtered);
+    if (jsx)
+        pxc_ts_check_jsx_locals(&f->result->imports, w->out);
     return true;
 }
 
@@ -3621,9 +3668,12 @@ static bool pxc_ts_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     bool jsx;
     bool dts;
     cbm_pxc_ts_modes(f->lang, f->rel_path, &js, &jsx, &dts);
-    cbm_run_ts_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, js, jsx, dts, w->defs,
-                         w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
-                         f->result->cached_tree, w->out);
+    cbm_run_ts_lsp_cross_scoped(w->scratch, f->source, f->source_len, f->module_qn,
+                                pxc_ts_symbol_scope(f, w->scratch), js, jsx, dts, w->defs,
+                                w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
+                                f->result->cached_tree, w->out);
+    if (jsx)
+        pxc_ts_check_jsx_locals(&f->result->imports, w->out);
     return true;
 }
 

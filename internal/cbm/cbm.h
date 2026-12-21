@@ -358,6 +358,13 @@ typedef struct {
      * so the other languages pay 8 bytes per definition. Tail field:
      * zero-init stays valid. */
     const struct CBMDefTypeFacts *type_facts;
+    /* JS/TS/TSX only: a `get prop(): T` or `set prop(v: T)` accessor
+     * (`method_definition` with an unnamed `get` or `set` keyword child).
+     * False for ordinary methods (including methods literally named `get`/`set`),
+     * arrow-function fields, and every other language. Tail fields: zero-init
+     * stays valid. */
+    bool is_getter;
+    bool is_setter;
 } CBMDefinition;
 
 /* Facts of one Go, Python or PHP definition that no graph property carries;
@@ -413,18 +420,18 @@ typedef struct CBMDefTypeFacts {
  * `generated: record`. The node keeps the property, and the pipeline registers
  * such a definition by qualified name only, so no short-name guess can land on
  * it (pipeline.h cbm_def_props_generated). An extractor may also name here
- * the kind of a definition main had no node for (`generated: signature`,
+ * the kind of a definition only typed rules reach (`generated: signature`,
  * `generated: local`); such a definition carries CBM_PROP_TYPED_ONLY as well,
  * and that stronger rule decides how it is registered. */
 #define CBM_PROP_GENERATED "generated"
 
-/* extra_props key of a definition main had no node for, which an extractor
- * change adds. Any language may set it (value CBM_TYPED_ONLY_TRUE); the node
- * keeps the property.
+/* extra_props key of a definition an extractor adds for typed rules alone (a
+ * signature, a member-local declaration). Any language may set it (value
+ * CBM_TYPED_ONLY_TRUE); the node keeps the property.
  *
- * The principle: main's name strategies and by-name lookups treat a marked
- * definition as absent, so every answer they give is the one they gave before
- * the node existed; rules that name an exact qualified name from typed or
+ * The principle: the name strategies and by-name lookups treat a marked
+ * definition as absent, so every answer they give is the one they give
+ * without the node; rules that name an exact qualified name from typed or
  * scope facts reach it. Those routes are:
  *   - the shared scope layer (scope_closure.c, site_bind.c), its proven and
  *     its possible answers alike;
@@ -440,8 +447,7 @@ typedef struct CBMDefTypeFacts {
  * exact one (import map, same module, Python lexical_scope); the by-name
  * lookups are the graph buffer's (cbm_gbuf_find_by_name,
  * cbm_gbuf_find_named_by_qn). pipeline.h cbm_registry_add_typed_only also
- * says why a CBM_PROP_GENERATED member, main's own node, keeps the weaker
- * qn-only rule. */
+ * says why a CBM_PROP_GENERATED member keeps the weaker qn-only rule. */
 #define CBM_PROP_TYPED_ONLY "typed_only"
 #define CBM_TYPED_ONLY_TRUE "true"
 
@@ -496,6 +502,7 @@ typedef struct {
     const char *callee_name;       // raw callee text ("pkg.Func", "foo")
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
     const char *first_string_arg;  // first string literal argument (URL, topic, key) or NULL
+    const char *http_method;       // literal HTTP verb from JS/TS options object, or NULL
     const char *second_arg_name;   // second argument identifier (handler ref) or NULL
     /* First arg_count captured arguments, arena-allocated on first capture;
      * NULL when arg_count == 0. Was an inline args[CBM_MAX_CALL_ARGS] (256 of
@@ -503,46 +510,49 @@ typedef struct {
      * calls at 251 MB with most of that empty slots. Readers index it exactly
      * as before; only `sizeof` changed. */
     CBMCallArg *args;
-    int arg_count;                   // number of captured arguments (<= CBM_MAX_CALL_ARGS)
-    int loop_depth;                  // enclosing loop nesting at the call site
-    int branch_depth;                // enclosing branch nesting at the call site
-    int start_line;                  // 1-based source line of the call (for def range-match)
-    uint32_t site_start_byte;        // exact AST occurrence span; end > start when present
-    uint32_t site_end_byte;          // exclusive byte offset in the source file
-    CBMSourceOrigin source_origin;   // raw source or C-family preprocessed buffer
-    bool is_method;                  // method/member call with an UNRESOLVED receiver. Perl:
-                                     // arrow/method call ($obj->m). TS/JS/TSX: member call
-                                     // x.foo() whose receiver is not this/super. Python:
-                                     // x.foo() where x is not self/cls/super() and is not
-                                     // rooted in an imported name. Read by the weak-member
-                                     // guard and by the pxc synthetic-carrier dedup key in
-                                     // pass_lsp_cross.c. Default false.
-    bool requires_lsp_resolution;    // synthetic semantic candidate (for example an implicit
-                                     // C++ operator). Never fall back to textual resolution.
-    bool callee_is_locally_bound;    // bare call foo() whose callee identifier is bound as a
-                                     // parameter of an enclosing function, so it cannot be the
-                                     // module-level foo. Python, and Dart: there set at the end
-                                     // of the walk when a local binding (a parameter, local,
-                                     // loop, pattern or catch variable, local function) hides
-                                     // the name at the call. JS/TS/TSX/ArkTS: a parameter, or a
-                                     // local whose initializer clearly makes a value (a call,
-                                     // `new`, a literal; never an alias such as `const h = g`),
-                                     // or an array-pattern element. Read by the weak-local-binding
-                                     // guard (Python, JS family) and by the site hook's Dart
-                                     // answers (site_bind.c). Default false.
-    bool receiver_is_amd_dependency; // JS/TS member call x.foo() whose receiver root x is a
-                                     // parameter the factory of an enclosing AMD
-                                     // define([...], fn) / require([...], fn) binds to a
-                                     // dependency (#1128). Not an import (no IMPORTS
-                                     // edge): read by the same-module bound-receiver
-                                     // guard. Default false.
-    bool receiver_is_self_attribute; // Python member call whose receiver is an attribute
-                                     // chain rooted at self/cls but not self/cls itself
-                                     // (self.compiler.apply_converters()). An object the
-                                     // class owns, not a parameter: read by the weak-member
-                                     // guard's unique-name exemption. Default false.
-    bool has_trailing_closure;
-    bool args_truncated;
+    int loop_depth;           // enclosing loop nesting at the call site
+    int branch_depth;         // enclosing branch nesting at the call site
+    int start_line;           // 1-based source line of the call (for def range-match)
+    uint32_t site_start_byte; // exact AST occurrence span; end > start when present
+    uint32_t site_end_byte;   // exclusive byte offset in the source file
+    /* JS family: 1 + the file's call index of make() in `const { f } = make(); f()`.
+     * Zero for ordinary calls. Indices survive growth, compaction and spill. */
+    int js_producer_call;
+    int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
+    uint8_t source_origin;               // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
+    bool is_method : 1;                  // method/member call with an UNRESOLVED receiver. Perl:
+                                         // arrow/method call ($obj->m). TS/JS/TSX: member call
+                                         // x.foo() whose receiver is not this/super. Python:
+                                         // x.foo() where x is not self/cls/super() and is not
+                                         // rooted in an imported name. Read by the weak-member
+                                         // guard and by the pxc synthetic-carrier dedup key in
+                                         // pass_lsp_cross.c. Default false.
+    bool requires_lsp_resolution : 1;    // synthetic semantic candidate (for example an implicit
+                                         // C++ operator). Never fall back to textual resolution.
+    bool callee_is_locally_bound : 1;    // bare call foo() whose callee identifier is bound as a
+                                         // parameter of an enclosing function, so it cannot be the
+                                         // module-level foo. Python, and Dart: there set at the end
+                                         // of the walk when a local binding (a parameter, local,
+                                         // loop, pattern or catch variable, local function) hides
+                                         // the name at the call. JS/TS/TSX/ArkTS: a parameter, or a
+                                         // local whose initializer clearly makes a value (a call,
+                                         // `new`, a literal; never an alias such as `const h = g`),
+                                         // or an array-pattern element. Read by the
+                                         // weak-local-binding guard (Python, JS family) and by the
+                                         // site hook's Dart answers (site_bind.c). Default false.
+    bool receiver_is_amd_dependency : 1; // JS/TS member call x.foo() whose receiver root x is a
+                                         // parameter the factory of an enclosing AMD
+                                         // define([...], fn) / require([...], fn) binds to a
+                                         // dependency (#1128). Not an import (no IMPORTS
+                                         // edge): read by the same-module bound-receiver
+                                         // guard. Default false.
+    bool receiver_is_self_attribute : 1; // Python member call whose receiver is an attribute
+                                         // chain rooted at self/cls but not self/cls itself
+                                         // (self.compiler.apply_converters()). An object the
+                                         // class owns, not a parameter: read by the weak-member
+                                         // guard's unique-name exemption. Default false.
+    bool has_trailing_closure : 1;
+    bool args_truncated : 1;
     /* Swift multi-trailing-closure capture (#2061). `has_trailing_closure`
      * stays the "there is at least one trailing closure" flag manual callers
      * and existing tests set; `trailing_closure_count` is the actual number
@@ -553,7 +563,7 @@ typedef struct {
      * CBM_MAX_TRAILING_CLOSURES sets `trailing_closure_truncated`, and the
      * overload matcher then fails closed rather than guessing a partial set. */
     uint8_t trailing_closure_count;
-    bool trailing_closure_truncated;
+    bool trailing_closure_truncated : 1;
     /* Dart only (false for every other language): the record's name is no
      * callee written bare. Dart records a call for a selector that follows an
      * identifier, and the call is bare only when that selector is the
@@ -562,7 +572,10 @@ typedef struct {
      * expression, a call under a parse error and an identifier under a dot
      * shorthand are no bare call either. Read by the site hook's Dart answers
      * (site_bind.c). */
-    bool callee_not_bare;
+    bool callee_not_bare : 1;
+    /* Only the corresponding file-local or import strategy may use this evidence. */
+    bool js_local_target : 1;
+    bool js_loader : 1;
     /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
      * class-like declaration around a call inside one of its members' bodies,
      * whatever node the call is later sourced to (a method, a local function
@@ -580,14 +593,17 @@ typedef struct {
     const char **trailing_closure_labels;
 } CBMCall;
 
-// What an import statement names, when the syntax says so. Only PHP's
-// `use function` / `use const` set a non-default kind today: they name a
-// namespace MEMBER, so they must never be mapped to a class file (#1186).
+// Syntax-specific import kinds. PHP's `use function` / `use const` name
+// namespace members and must never be mapped to a class file (#1186).
 typedef enum {
     CBM_IMPORT_KIND_DEFAULT = 0, // module / class / namespace (language default)
     CBM_IMPORT_KIND_FUNCTION,    // PHP `use function A\b`
     CBM_IMPORT_KIND_CONST,       // PHP `use const A\B`
     CBM_IMPORT_KIND_TEMPLATE,    // CFML tag with a template attribute
+    /* JS `const { m, n: c } = require('./x')` (flat, relative; #3406): one row per
+     * name, CBMImport.member is the exported m or n; the module row is kept. */
+    CBM_IMPORT_KIND_REQUIRE_MEMBER,
+    CBM_IMPORT_KIND_HTML_URL, // HTML src/href attribute, not an inline JS import
 } CBMImportKind;
 
 typedef struct {
@@ -602,12 +618,14 @@ typedef struct {
     uint32_t start_byte;
     const char *local_name;  // local alias or name
     const char *module_path; // resolved module path / QN
-    const char *member;      // ES named import: the exported name the local binds (`get` in
-                             // `import { get as navigate } from "axios"`); NULL otherwise
+    const char *member;      // JS named import or flat require member: the exported name the
+                             // local binds (`get` in `import { get as navigate } from "axios"`,
+                             // `n` in `const { n: c } = require("./x")`); NULL otherwise
     bool is_default;         // ES default import (`import X from "Y"`), JS/TS only (#1916)
     bool type_checking_only; // Python: inside a module-level `if TYPE_CHECKING:` block --
                              // binds the name for annotations, never at runtime (#1277)
     CBMImportKind kind;      // syntax-specific import kind, when needed for resolution
+                             // (CBM_IMPORT_KIND_REQUIRE_MEMBER: bound at the call, not by name)
     /* The shared cross-file layer's view of the row (site_bind.h), in this
      * order so the three take 16 bytes (the struct grows from 40 to 56). */
     /* OPEN: the names it does not bring (Scala `{A => _, _}`), hidden_count
@@ -730,20 +748,20 @@ typedef enum {
 typedef struct {
     const char *ref_name;          // referenced identifier
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
-    /* Fixed-width fields grouped so the record packs to 40 bytes (was 48; the
+    /* Fixed-width fields grouped so the record packs to 32 bytes (was 40; the
      * Go corpus holds 4.68M of these). Field meanings unchanged. */
-    uint32_t lexical_scope_id;       // extraction-local scope instance; never graph identity
-    uint32_t site_start_byte;        // exact reference-token span; end > start when present
-    uint32_t site_end_byte;          // exclusive byte offset in the source file
-    CBMUsageKind kind;               // ordinary USAGE or explicit callable reference
-    CBMSourceOrigin source_origin;   // raw source or C-family preprocessed buffer
-    bool may_be_call_reference;      // syntactic candidate; exact LSP proof may upgrade its edge
-    bool semantic_reference_blocked; // lexical evidence blocks only unproven textual fallback
-    bool semantic_reference_local_shadow; // blocker belongs to a non-module lexical scope
-    bool is_member_access;                // token is the member half of a selector/attribute
-                                          // (Go x.f — field_identifier). The extractor strips
-                                          // the receiver, so this is the only surviving record
-                                          // of selector shape (#1962). Default false.
+    uint32_t lexical_scope_id;         // extraction-local scope instance; never graph identity
+    uint32_t site_start_byte;          // exact reference-token span; end > start when present
+    uint32_t site_end_byte;            // exclusive byte offset in the source file
+    CBMUsageKind kind : 8;             // ordinary USAGE or explicit callable reference
+    CBMSourceOrigin source_origin : 8; // raw source or C-family preprocessed buffer
+    bool may_be_call_reference : 1;    // syntactic candidate; exact LSP proof may upgrade its edge
+    bool semantic_reference_blocked : 1; // lexical evidence blocks only unproven textual fallback
+    bool semantic_reference_local_shadow : 1; // blocker belongs to a non-module lexical scope
+    bool is_member_access : 1;                // token is the member half of a selector/attribute
+                                              // (Go x.f — field_identifier). The extractor strips
+                                              // the receiver, so this is the only surviving record
+                                              // of selector shape (#1962). Default false.
 } CBMUsage;
 
 typedef struct {

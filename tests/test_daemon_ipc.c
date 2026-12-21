@@ -2323,6 +2323,62 @@ TEST(daemon_ipc_listener_touch_detects_lost_runtime_files) {
 #endif
 }
 
+TEST(daemon_ipc_listener_touch_detects_lost_socket_names) {
+#ifdef _WIN32
+    SKIP_PLATFORM("published socket hard links are POSIX behavior");
+#else
+    enum { INTACT, UNLINK_BOTH, UNLINK_ANCHOR, REPLACE_SOCKET };
+    static const char key[] = "2178a2178a2178a1";
+    for (int scenario = INTACT; scenario <= REPLACE_SOCKET; scenario++) {
+        char parent[TEST_PATH_CAP];
+        char runtime_dir[TEST_PATH_CAP];
+        ASSERT_TRUE(ipc_test_parent_new(parent, "socket-touch"));
+        cbm_daemon_ipc_endpoint_t *endpoint = cbm_daemon_ipc_endpoint_new(key, parent);
+        ASSERT_TRUE(endpoint != NULL);
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+        cbm_daemon_ipc_listener_t *listener = cbm_daemon_ipc_listen(endpoint);
+        ASSERT_TRUE(listener != NULL);
+        int dir_fd = open(runtime_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        ASSERT_TRUE(dir_fd >= 0);
+        const char *socket_name = "cbm-2178a2178a2178a1.sock";
+        const char *anchor_name = "cbm-2178a2178a2178a1.anc";
+        const char *marker_name = "cbm-2178a2178a2178a1.sock.identity";
+        if (scenario == UNLINK_BOTH || scenario == REPLACE_SOCKET) {
+            ASSERT_EQ(unlinkat(dir_fd, socket_name, 0), 0);
+        }
+        if (scenario == UNLINK_BOTH || scenario == UNLINK_ANCHOR) {
+            ASSERT_EQ(unlinkat(dir_fd, anchor_name, 0), 0);
+        }
+        if (scenario == REPLACE_SOCKET) {
+            int fd = openat(dir_fd, socket_name, O_CREAT | O_EXCL | O_WRONLY, 0600);
+            ASSERT_TRUE(fd >= 0);
+            ASSERT_EQ(close(fd), 0);
+        }
+        ASSERT_EQ(cbm_daemon_ipc_listener_touch(listener, NULL), scenario == INTACT ? 1 : 0);
+        if (scenario == INTACT) {
+            cbm_daemon_ipc_connection_t *client = cbm_daemon_ipc_connect(endpoint, 500);
+            ASSERT_TRUE(client != NULL);
+            cbm_daemon_ipc_connection_close(client);
+        }
+        cbm_daemon_ipc_listener_close(listener);
+        if (scenario == INTACT) {
+            const char *names[] = {socket_name, anchor_name, marker_name};
+            struct stat status;
+            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+                int rc = fstatat(dir_fd, names[i], &status, AT_SYMLINK_NOFOLLOW);
+                int lookup_errno = errno;
+                ASSERT_EQ(rc, -1);
+                ASSERT_EQ(lookup_errno, ENOENT);
+            }
+        }
+        (void)close(dir_fd);
+        cbm_daemon_ipc_endpoint_free(endpoint);
+        ipc_test_remove_tree(runtime_dir, parent);
+    }
+    PASS();
+#endif
+}
+
 TEST(daemon_ipc_lifetime_reservation_transfers_without_unlock_window) {
     static const char key[] = "1029384756abcdef";
     char parent[TEST_PATH_CAP] = {0};
@@ -6769,6 +6825,7 @@ SUITE(daemon_ipc) {
     RUN_TEST(daemon_ipc_no_spawn_probe_distinguishes_absent_active_and_busy);
     RUN_TEST(daemon_ipc_lifetime_reservation_survives_saturated_second_listen);
     RUN_TEST(daemon_ipc_listener_touch_detects_lost_runtime_files);
+    RUN_TEST(daemon_ipc_listener_touch_detects_lost_socket_names);
     RUN_TEST(daemon_ipc_lifetime_reservation_transfers_without_unlock_window);
     RUN_TEST(daemon_ipc_local_frame_roundtrip);
     RUN_TEST(daemon_ipc_bounded_receive_rejects_oversize_before_payload);

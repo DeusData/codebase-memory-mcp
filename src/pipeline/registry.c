@@ -1194,6 +1194,33 @@ bool cbm_go_suppress_bare_init_bind(bool is_go, bool is_member, const char *name
     return false;
 }
 
+static bool go_is_test_file_path(const char *path) {
+    if (!path) {
+        return false;
+    }
+    const size_t suffix_len = strlen("_test.go");
+    size_t len = strlen(path);
+    return len >= suffix_len && strcmp(path + len - suffix_len, "_test.go") == 0;
+}
+
+bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
+                                      const char *target_file, const char *strategy) {
+    /* Go's go/build model compiles *_test.go files only into the package's
+     * test binary: a non-*_test.go file can never reference any definition
+     * declared in a *_test.go file (same package or cross-package).
+     * lsp_* answers are untouched: the sequential resolver emits them before
+     * its registry guards run (so refusing one here would split seq/parallel),
+     * and dropping a sole-mock lsp_interface_resolve without falling back to
+     * lsp_interface_dispatch would lose the interface call. */
+    if (lang != CBM_LANG_GO || !caller_file || !caller_file[0] || !target_file || !target_file[0]) {
+        return false;
+    }
+    if (strategy && strncmp(strategy, "lsp_", strlen("lsp_")) == 0) {
+        return false;
+    }
+    return go_is_test_file_path(target_file) && !go_is_test_file_path(caller_file);
+}
+
 /* Import-binding counterpart of the parameter guard above (#2127). An import
  * binds the identifier for the whole module; when that import is external it
  * never materializes, and the chain falls through to project-wide short-name
@@ -1213,6 +1240,45 @@ bool cbm_suppress_weak_import_bound_call(bool enabled, bool import_binding_contr
 static bool js_ts_family(CBMLanguage lang) {
     return lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX ||
            lang == CBM_LANG_ARKTS;
+}
+
+bool cbm_registry_resolve_require_member(const cbm_registry_t *r, const CBMCall *call,
+                                         CBMLanguage lang, const CBMImportArray *imports,
+                                         const char **import_map_keys, const char **import_map_vals,
+                                         int import_map_count, cbm_resolution_t *res) {
+    if (!js_ts_family(lang) || !r || !call || !call->callee_name || !imports ||
+        strpbrk(call->callee_name, ".:")) {
+        return false;
+    }
+    const CBMImport *bound = NULL;
+    for (int i = 0; i < imports->count && !bound; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->kind == CBM_IMPORT_KIND_REQUIRE_MEMBER && imp->member && imp->local_name &&
+            strcmp(imp->local_name, call->callee_name) == 0) {
+            bound = imp;
+        }
+    }
+    if (!bound) {
+        return false;
+    }
+    *res = empty_result();
+    if (call->callee_is_locally_bound) {
+        return true;
+    }
+    for (int i = 0; i < import_map_count && import_map_keys && import_map_vals; i++) {
+        char qn[CBM_SZ_512];
+        if (!import_map_keys[i] || strcmp(import_map_keys[i], call->callee_name) != 0 ||
+            snprintf(qn, sizeof(qn), "%s.%s", import_map_vals[i], bound->member) >=
+                (int)sizeof(qn)) {
+            continue;
+        }
+        const char *stored = cbm_ht_get_key(r->exact, qn);
+        if (stored) {
+            *res = (cbm_resolution_t){stored, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
+            break;
+        }
+    }
+    return true;
 }
 
 /* ── Same-module bound-receiver guard (#1128) ─────────────────────────────
@@ -2271,15 +2337,15 @@ void cbm_registry_add_qn_only(cbm_registry_t *r, const char *qualified_name, con
 }
 
 /* ── Name-strategy exclusion ─────────────────────────────────────────
- * A definition a change adds where main had no node (cbm.h CBM_PROP_TYPED_ONLY)
- * is reached through that change's typed rules only. It is held in the exact
+ * A definition an extractor adds for typed rules alone (cbm.h
+ * CBM_PROP_TYPED_ONLY) is reached through typed rules only. It is held in the exact
  * map, so a typed resolver's target resolves to its node, and in this set; it
  * is never in the short-name index, so unique_name, suffix_match,
  * qualified_suffix, field_type_hint and fuzzy never see it, and in the textual
  * strategies that read the exact map (import map, same module) a lookup that
  * lands on it is a miss, so each goes on to its own fallback
- * (import_map_suffix, the suffix retry). Main's name strategies therefore answer exactly as
- * they did before the node existed, in every language. */
+ * (import_map_suffix, the suffix retry). The name strategies therefore answer
+ * exactly as they do without the node, in every language. */
 void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label) {
     if (!r || !qualified_name || !label) {
         return;
@@ -2469,7 +2535,19 @@ int cbm_registry_size(const cbm_registry_t *r) {
 
 /* ── Resolution ──────────────────────────────────────────────────── */
 
-/* Callback context for import_map_suffix scan */
+static const char *import_map_lookup(const char *name, const char **keys, const char **vals,
+                                     int count) {
+    if (!keys || !vals || count <= 0)
+        return NULL;
+    if (_import_map_cache)
+        return (const char *)cbm_ht_get(_import_map_cache, name);
+    for (int i = 0; i < count; i++) {
+        if (keys[i] && strcmp(keys[i], name) == 0)
+            return vals[i];
+    }
+    return NULL;
+}
+
 /* Strategy 1: Import map lookup (exact → suffix fallback) */
 static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *prefix,
                                            const char *suffix, const char **keys, const char **vals,
@@ -2486,19 +2564,7 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
         return empty_result();
     }
 
-    /* Find prefix in import map keys. Prefer the per-file TLS hash
-     * cache (O(1)) over the linear scan when available. */
-    const char *resolved = NULL;
-    if (_import_map_cache) {
-        resolved = (const char *)cbm_ht_get(_import_map_cache, prefix);
-    } else {
-        for (int i = 0; i < map_count; i++) {
-            if (strcmp(keys[i], prefix) == 0) {
-                resolved = vals[i];
-                break;
-            }
-        }
-    }
+    const char *resolved = import_map_lookup(prefix, keys, vals, map_count);
     if (!resolved) {
         return empty_result();
     }
@@ -2548,7 +2614,7 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
     }
     /* Use cbm_ht_get_key to get the persistent heap-owned key string. A
      * typed-only definition (cbm_registry_add_typed_only) is a miss here, as
-     * before it existed: the suffix fallback below still runs. */
+     * if it were not defined: the suffix fallback below still runs. */
     stored_key = cbm_ht_get_key(r->exact, candidate);
     if (stored_key && !registry_is_typed_only(r, stored_key)) {
         return (cbm_resolution_t){stored_key, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
@@ -2602,7 +2668,7 @@ static const char *same_module_candidate(const cbm_registry_t *r, const char *mo
         memcpy(candidate, module_qn, scope_len);
         candidate[scope_len] = '.';
         memcpy(candidate + scope_len + 1, name, name_len + 1);
-        /* A typed-only definition is a miss, as before it existed: the
+        /* A typed-only definition is a miss, as if it were not defined: the
          * suffix retry still runs (cbm_registry_add_typed_only). */
         const char *hit = cbm_ht_get_key(r->exact, candidate);
         return hit && !registry_is_typed_only(r, hit) ? hit : NULL;
@@ -2621,6 +2687,99 @@ static const char *same_module_candidate(const cbm_registry_t *r, const char *mo
             return qn;
     }
     return NULL;
+}
+
+/* Compare the actual target file, including the directory of relative
+ * imports. A bare package name alone cannot justify an arbitrary suffix hit. */
+static bool js_module_matches(const char *rel, const char *path, const char *target) {
+    if (!rel || !path || !*path || !target)
+        return false;
+    if (specifier_is_relative(path)) {
+        const char *slash = strrchr(rel, '/');
+        size_t prefix = slash ? (size_t)(slash - rel + 1) : 0;
+        while (strncmp(path, "../", 3) == 0 || strcmp(path, "..") == 0) {
+            if (!prefix)
+                return false;
+            --prefix;
+            while (prefix && rel[prefix - 1] != '/')
+                --prefix;
+            path += path[2] ? 3 : 2;
+        }
+        if (strncmp(path, "./", 2) == 0)
+            path += 2;
+        if (strncmp(rel, target, prefix))
+            return false;
+        target += prefix;
+    } else {
+        target = path_basename(target);
+    }
+    size_t n = strlen(path);
+    if (strncmp(target, path, n))
+        return false;
+    const char *tail = target + n;
+    if (!*tail)
+        return true;
+    if (!strncmp(tail, "/index.", 7))
+        tail += 6;
+    else if (!n && !strncmp(tail, "index.", 6))
+        tail += 5;
+    return !strcmp(tail, ".js") || !strcmp(tail, ".ts") || !strcmp(tail, ".cjs") ||
+           !strcmp(tail, ".mjs") || !strcmp(tail, ".tsx") || !strcmp(tail, ".jsx");
+}
+
+/* A file-level match cannot see a shadowing local. A destructured member
+ * can keep a name guess only in its producer's own module (#3213). Never
+ * veto a semantic answer, such as a method on a typed return value. */
+bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const CBMCall *call,
+                                const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
+                                const cbm_resolution_t *res, const char **keys, const char **vals,
+                                int count) {
+    int index = call->js_producer_call;
+    if ((!index && !call->callee_is_locally_bound) || !js_ts_family(lang) || !res->qualified_name ||
+        !res->strategy) {
+        return false;
+    }
+    bool same_file = strcmp(res->strategy, "same_module") == 0;
+    bool file_match = same_file || strcmp(res->strategy, "import_map") == 0 ||
+                      strcmp(res->strategy, "import_map_suffix") == 0;
+    const CBMCallArray *calls = &file->calls;
+    if (call->js_loader && (file_match || weak_short_name_strategy(res->strategy))) {
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(graph, res->qualified_name);
+        if (!node || !node->file_path)
+            return true;
+        if (index < 0 && index >= -file->imports.count)
+            return !js_module_matches(rel, file->imports.items[-index - 1].module_path,
+                                      node->file_path);
+        if (index > 0 && index <= calls->count)
+            return !js_module_matches(rel, calls->items[index - 1].first_string_arg,
+                                      node->file_path);
+        for (int i = 0; i < file->imports.count; i++) {
+            const CBMImport *imp = &file->imports.items[i];
+            if (imp->local_name && !strcmp(imp->local_name, call->callee_name) &&
+                js_module_matches(rel, imp->module_path, node->file_path))
+                return false;
+        }
+        return true;
+    }
+    if (!index) {
+        /* Keep the weak-name guard even when we know a local callback or import. */
+        return file_match && !(same_file && call->js_local_target);
+    }
+    if (!file_match && !weak_short_name_strategy(res->strategy))
+        return false;
+
+    if (!calls || !calls->items || index < 1 || index > calls->count ||
+        !calls->items[index - 1].callee_name)
+        return true;
+    const char *producer = calls->items[index - 1].callee_name;
+    const char *module = import_map_lookup(producer, keys, vals, count);
+    const char *dot = strrchr(res->qualified_name, '.');
+    if (!dot)
+        return true;
+    size_t len = (size_t)(dot - res->qualified_name);
+    if (module)
+        return strlen(module) != len || memcmp(res->qualified_name, module, len) != 0;
+    return !same_file || !same_module_candidate(r, res->qualified_name, len, producer);
 }
 
 /* Strategy 2: Same-module match. Scoring elsewhere retains the raw file QN. */
@@ -3732,7 +3891,7 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
     /* Strategy 1: import map. Strategies 1 and 2 read the exact map, which
      * holds typed-only definitions for the typed resolvers: inside both, a
      * lookup that lands on one is a miss, so each goes on to its own fallback
-     * exactly as before the definition existed (cbm_registry_add_typed_only). */
+     * exactly as it does without the definition (cbm_registry_add_typed_only). */
     cbm_resolution_t res =
         resolve_import_map(r, prefix, suffix, import_map_keys, import_map_vals, import_map_count);
     if (!(res.qualified_name && res.qualified_name[0])) {
@@ -6562,7 +6721,7 @@ cbm_resolution_t cbm_registry_resolve_lexical(const cbm_registry_t *r, const cha
             int n = snprintf(candidate, sizeof(candidate), "%s.%s", scope, callee_name);
             const char *stored_key =
                 n > 0 && (size_t)n < sizeof(candidate) ? cbm_ht_get_key(r->exact, candidate) : NULL;
-            /* A typed-only definition is a miss, as before it existed: the
+            /* A typed-only definition is a miss, as if it were not defined: the
              * walk goes on outward (cbm_registry_add_typed_only). */
             if (stored_key && !registry_is_typed_only(r, stored_key)) {
                 return (cbm_resolution_t){stored_key, "lexical_scope", CONF_LEXICAL_SCOPE,

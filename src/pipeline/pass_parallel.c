@@ -2448,6 +2448,9 @@ static void emit_http_async_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t
         if (!method && res && res->qualified_name) {
             method = cbm_service_pattern_http_method(res->qualified_name);
         }
+        if (!method) {
+            method = call->http_method;
+        }
     }
     const char *broker =
         (svc == CBM_SVC_ASYNC) ? cbm_service_pattern_broker(res->qualified_name) : NULL;
@@ -3954,9 +3957,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 res = scoped.res;
             } else {
                 /* Python LEGB fallback first (MUST match pass_calls.c). */
-                res = cbm_registry_resolve_call_scoped(
-                    rc->registry, call->callee_name, module_qn, imp_keys, imp_vals, imp_count, lang,
-                    call->enclosing_func_qn, cbm_pipeline_caller_is_test(source_node, rel, lang));
+                res = cbm_pipeline_resolve_bound_call(
+                    rc->registry, call, module_qn, imp_keys, imp_vals, imp_count, lang,
+                    &result->imports, cbm_pipeline_caller_is_test(source_node, rel, lang));
             }
         }
         /* `p->open(fd)`: the registry does not split a callee on the arrow.
@@ -4059,6 +4062,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                  call->callee_name, res.strategy)) ||
             cbm_suppress_weak_local_binding_call(suppress_weak_local_binding,
                                                  call->callee_is_locally_bound, res.strategy) ||
+            cbm_js_binding_contradicts(rc->registry, lang, call, result, rc->main_gbuf, rel, &res,
+                                       imp_keys, imp_vals, imp_count) ||
             cbm_go_suppress_weak_method_match(lang == CBM_LANG_GO, call->is_method, res.strategy,
                                               res.confidence) ||
             /* Import-binding suppression (#2127) — see pass_calls.c; this gate
@@ -4285,6 +4290,15 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                            res.strategy, target_node->label)) {
             /* Same guard as pass_calls.c — a bare Go `init` is a local name,
              * never a package init or a method found by name alone. */
+            continue;
+        }
+        if (target_node && source_node->id != target_node->id &&
+            cbm_go_suppress_non_test_to_test(lang, rel, target_node->file_path, res.strategy)) {
+            /* Same guard as pass_calls.c: non-_test.go files cannot call
+             * _test.go definitions (#2037). */
+            site_evidence->calls_emitted |= emit_xlang_refused_route(
+                ws->local_edge_buf, source_node, call, module_qn, rc->project_name, result,
+                rc->registry, rc->main_gbuf, imp_keys, imp_vals, imp_count, route_mount, lang);
             continue;
         }
         if (!target_node || source_node->id == target_node->id) {

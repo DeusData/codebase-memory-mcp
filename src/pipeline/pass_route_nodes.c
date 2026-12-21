@@ -430,8 +430,8 @@ void cbm_pipeline_emit_def_route(cbm_gbuf_t *gb, int64_t func_id, const CBMDefin
     if (!def->route_path || def->route_path[0] == '\0') {
         return;
     }
-    /* A Route shares its QN with main's handlers' Routes: a definition only
-     * typed rules reach adds none, as in ensure_one_decorator_route. */
+    /* A Route shares its QN with the Routes of unmarked handlers: a definition
+     * only typed rules reach adds none, as in ensure_one_decorator_route. */
     if (cbm_def_props_typed_only(def->extra_props)) {
         return;
     }
@@ -478,8 +478,8 @@ static int ensure_one_decorator_route(cbm_gbuf_t *gb, const cbm_gbuf_node_t *fun
     if (!func->properties_json || !strstr(func->properties_json, "\"route_path\"")) {
         return 0;
     }
-    /* A Route shares its QN with main's handlers' Routes: a node only typed
-     * rules reach adds none (cbm.h CBM_PROP_TYPED_ONLY). */
+    /* A Route shares its QN with the Routes of unmarked handlers: a node only
+     * typed rules reach adds none (cbm.h CBM_PROP_TYPED_ONLY). */
     if (!cbm_gbuf_node_name_lookup(func)) {
         return 0;
     }
