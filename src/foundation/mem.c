@@ -331,7 +331,7 @@ void cbm_mem_init_with_cap(double ram_fraction, size_t hard_cap_bytes) {
                             "init: arena creation and purging are disabled, memory would "
                             "never be returned to the OS");
         }
-        cbm_log_warn("mem.allocator.preloading_completed", "still_preloading", "false", "detail",
+        cbm_log_info("mem.allocator.preloading_completed", "still_preloading", "false", "detail",
                      "allocator was still preloading, so arena creation and purging were "
                      "disabled; process init completed explicitly");
     } else {

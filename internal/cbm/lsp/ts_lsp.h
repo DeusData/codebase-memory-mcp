@@ -1,6 +1,7 @@
 #ifndef CBM_LSP_TS_LSP_H
 #define CBM_LSP_TS_LSP_H
 
+#include "lsp_name_rows.h"
 #include "type_rep.h"
 #include "scope.h"
 #include "type_registry.h"
@@ -32,6 +33,8 @@ typedef struct {
     const char **import_local_names;
     const char **import_module_qns;
     int import_count;
+    int import_capacity;     // rows the two arrays hold (ts_lsp_add_import)
+    CBMNameRows import_rows; // import_local_names by name, rows in table order
 
     // Renamed named imports (`import { foo as bar }`): local binding -> the name
     // the module exports. Parallel arrays of length import_alias_count; a
@@ -41,8 +44,19 @@ typedef struct {
     int import_alias_count;
     size_t import_alias_capacity;
 
+    // Namespace imports (`import * as M from "./m"`): the local bindings that
+    // name the module itself rather than one of its exports. The import table
+    // above records both kinds alike. Length namespace_import_count.
+    const char **namespace_import_locals;
+    int namespace_import_count;
+    size_t namespace_import_capacity;
+
     // File / surrounding context.
-    const char *module_qn;          // QN of this file's module
+    // QN of this file's module; every registry and import lookup uses it.
+    const char *module_qn;
+    // Prefix of the QNs this file's own functions carry as callers, from the file path
+    // (cbm_fqn_symbol_scope); it drops an index stem the module QN keeps. NULL: module_qn.
+    const char *caller_scope_qn;
     const char *enclosing_func_qn;  // current function being walked, NULL at module scope
     const char *enclosing_class_qn; // current class for `this` resolution
 
@@ -75,10 +89,20 @@ typedef struct {
     struct TsEvalMemo *eval_memo;
 } TSLSPContext;
 
+/* The imports with this local name, in table order (lsp_name_rows.h). */
+static inline int ts_import_first(TSLSPContext *ctx, const char *name) {
+    return cbm_name_rows_first(&ctx->import_rows, ctx->arena, ctx->import_local_names,
+                               ctx->import_count, name);
+}
+static inline int ts_import_next(const TSLSPContext *ctx, const char *name, int row) {
+    return cbm_name_rows_next(&ctx->import_rows, ctx->import_local_names, ctx->import_count, name,
+                              row);
+}
+
 #ifdef CBM_ENABLE_TEST_SEAMS
 // Complexity-regression seam: remaining expression-eval budget / warned flag
 // for the calling thread, valid after a cbm_run_ts_lsp on the same thread.
-long cbm_ts_lsp_test_budget_remaining(void);
+int64_t cbm_ts_lsp_test_budget_remaining(void);
 bool cbm_ts_lsp_test_budget_warned(void);
 // Registry entries/probes visited by the two AST signature passes in the last run.
 unsigned long cbm_ts_lsp_test_signature_lookup_work(void);
@@ -120,8 +144,10 @@ void ts_process_statement(TSLSPContext *ctx, TSNode node);
 
 // Single-file LSP. Builds a registry from result->defs + the TS stdlib subset, runs
 // resolution, and writes resolved calls into result->resolved_calls.
+// `caller_scope_qn` is the prefix of the file's function QNs (cbm_fqn_symbol_scope).
 void cbm_run_ts_lsp(CBMArena *arena, CBMFileResult *result, const char *source, int source_len,
-                    TSNode root, bool js_mode, bool jsx_mode, bool dts_mode);
+                    TSNode root, bool js_mode, bool jsx_mode, bool dts_mode,
+                    const char *caller_scope_qn);
 
 // Cross-file LSP. Caller passes in cross-file definitions (CBMLSPDef list) and the
 // resolved import → module-QN map. Re-parses source if cached_tree is NULL.
@@ -130,6 +156,13 @@ void cbm_run_ts_lsp_cross(CBMArena *arena, const char *source, int source_len,
                           CBMLSPDef *defs, int def_count, const char **import_names,
                           const char **import_qns, int import_count, TSTree *cached_tree,
                           CBMResolvedCallArray *out);
+
+// Same with a separate `caller_scope_qn` (see cbm_run_ts_lsp_cross_with_registry_scoped).
+void cbm_run_ts_lsp_cross_scoped(CBMArena *arena, const char *source, int source_len,
+                                 const char *module_qn, const char *caller_scope_qn, bool js_mode,
+                                 bool jsx_mode, bool dts_mode, CBMLSPDef *defs, int def_count,
+                                 const char **import_names, const char **import_qns,
+                                 int import_count, TSTree *cached_tree, CBMResolvedCallArray *out);
 
 // Tier 2: build a project-wide TS/JS/TSX registry ONCE from all defs
 // (filters by lang). Shared READ-ONLY base; per-file overlays chain to
@@ -146,6 +179,16 @@ void cbm_run_ts_lsp_cross_with_registry(CBMArena *arena, const char *source, int
                                         int def_count, const char **import_names,
                                         const char **import_qns, int import_count,
                                         TSTree *cached_tree, CBMResolvedCallArray *out);
+
+// Same, where `module_qn` (all lookups, matched against def_module_qn) and `caller_scope_qn`
+// (the prefix of the file's function QNs, cbm_fqn_symbol_scope) differ for an index file.
+void cbm_run_ts_lsp_cross_with_registry_scoped(CBMArena *arena, const char *source, int source_len,
+                                               const char *module_qn, const char *caller_scope_qn,
+                                               bool js_mode, bool jsx_mode, bool dts_mode,
+                                               CBMTypeRegistry *reg, CBMLSPDef *defs, int def_count,
+                                               const char **import_names, const char **import_qns,
+                                               int import_count, TSTree *cached_tree,
+                                               CBMResolvedCallArray *out);
 
 // Register the TypeScript / JavaScript stdlib subset (Promise, Array<T>, Map<K,V>, Set<T>,
 // Object, Function, console, JSON) into a registry. v1 is hand-curated; a generator script

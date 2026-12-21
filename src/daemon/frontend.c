@@ -1,5 +1,5 @@
 /*
- * frontend.c — Stateless stdio bridge for a daemon-backed MCP session.
+ * frontend.c — Stdio bridge for a daemon-backed MCP session.
  */
 #include "daemon/frontend.h"
 
@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <yyjson/yyjson.h>
 
 enum {
     FRONTEND_QUEUE_CAPACITY = 8,
@@ -32,6 +33,7 @@ enum {
      * queue item promptly. Ten milliseconds avoids a 1 kHz wake-up loop per
      * connected coding-agent session without perceptible request latency. */
     FRONTEND_IDLE_WAIT_US = 10 * 1000,
+    FRONTEND_EVICTION_POLL_MS = 250,
     /* EOF-drain progress window. Sized to cover a cold daemon spawn plus one
      * request round-trip on the slowest platform (several seconds on Windows
      * under CI load): the drain aborts only after this long with NO item
@@ -66,6 +68,7 @@ typedef struct {
     size_t length;
     bool content_length_framed;
     bool has_id;
+    bool initialize;
     int64_t id;
     char *id_str;
     cbm_daemon_runtime_application_token_t request_token;
@@ -74,9 +77,11 @@ typedef struct {
 
 typedef struct {
     cbm_mutex_t mutex;
+    /* An idle eviction clears the client until the next request. */
     cbm_daemon_runtime_client_t *client;
     cbm_version_cohort_manager_t *cohort_manager;
     const cbm_daemon_frontend_session_config_t *session;
+    frontend_item_t initialize_request;
     FILE *out;
     frontend_item_t queue[FRONTEND_QUEUE_CAPACITY];
     size_t head;
@@ -119,11 +124,14 @@ static atomic_bool frontend_test_monitor_is_waiting = ATOMIC_VAR_INIT(false);
 static atomic_uint_fast64_t frontend_test_monitor_observation_count = ATOMIC_VAR_INIT(0);
 static atomic_uint_fast64_t frontend_test_worker_observation_count = ATOMIC_VAR_INIT(0);
 static atomic_uint_fast64_t frontend_test_worker_idle_count = ATOMIC_VAR_INIT(0);
+static atomic_uint_fast64_t frontend_test_idle_eviction_count = ATOMIC_VAR_INIT(0);
 static atomic_uint_fast64_t frontend_test_routed_cancellation_count = ATOMIC_VAR_INIT(0);
 static atomic_uint_fast32_t frontend_test_replay_budget_ms = ATOMIC_VAR_INIT(0);
+static atomic_uint_fast32_t frontend_test_monitor_idle_sleep = ATOMIC_VAR_INIT(0);
 
 void cbm_daemon_frontend_test_observer_reset(bool hold_monitor) {
     atomic_store_explicit(&frontend_test_monitor_observation_count, 0, memory_order_release);
+    atomic_store_explicit(&frontend_test_monitor_idle_sleep, 0, memory_order_release);
     atomic_store_explicit(&frontend_test_worker_observation_count, 0, memory_order_release);
     atomic_store_explicit(&frontend_test_worker_idle_count, 0, memory_order_release);
     atomic_store_explicit(&frontend_test_monitor_is_waiting, false, memory_order_release);
@@ -150,12 +158,20 @@ uint64_t cbm_daemon_frontend_test_worker_idle_cycles(void) {
     return atomic_load_explicit(&frontend_test_worker_idle_count, memory_order_acquire);
 }
 
+uint64_t cbm_daemon_frontend_test_idle_evictions(void) {
+    return atomic_load_explicit(&frontend_test_idle_eviction_count, memory_order_acquire);
+}
+
 uint64_t cbm_daemon_frontend_test_routed_cancellations(void) {
     return atomic_load_explicit(&frontend_test_routed_cancellation_count, memory_order_acquire);
 }
 
 uint32_t cbm_daemon_frontend_test_replay_timeout_ms(void) {
     return (uint32_t)atomic_load_explicit(&frontend_test_replay_budget_ms, memory_order_acquire);
+}
+
+uint32_t cbm_daemon_frontend_test_monitor_idle_sleep_ms(void) {
+    return (uint32_t)atomic_load_explicit(&frontend_test_monitor_idle_sleep, memory_order_acquire);
 }
 #endif
 
@@ -187,7 +203,11 @@ static void *frontend_maintenance_monitor_worker(void *opaque) {
         cbm_version_cohort_maintenance_presence_t presence =
             frontend_observe_maintenance(monitor->manager, true);
         if (presence == CBM_VERSION_COHORT_MAINTENANCE_ABSENT) {
-            cbm_usleep(FRONTEND_MAINTENANCE_IDLE_POLL_MS * 1000U);
+            uint32_t idle_ms = FRONTEND_MAINTENANCE_IDLE_POLL_MS;
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+            atomic_store_explicit(&frontend_test_monitor_idle_sleep, idle_ms, memory_order_release);
+#endif
+            cbm_usleep(idle_ms * 1000U);
             continue;
         }
 
@@ -282,6 +302,12 @@ static void frontend_item_free(frontend_item_t *item) {
     }
 }
 
+static void frontend_response_reset(uint8_t **response, uint32_t *response_length) {
+    free(*response);
+    *response = NULL;
+    *response_length = 0;
+}
+
 static bool frontend_should_stop(frontend_state_t *state) {
     cbm_mutex_lock(&state->mutex);
     /* The input-closed leg must also require that no item is IN FLIGHT: the
@@ -345,8 +371,9 @@ static bool frontend_pop_begin(frontend_state_t *state, frontend_item_t *item) {
         frontend_item_t *queued = &state->queue[state->head];
         cbm_daemon_runtime_application_token_t request_token =
             CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID;
-        bool token_ready = queued->cancelled || cbm_daemon_runtime_client_application_token_reserve(
-                                                    state->client, &request_token);
+        bool token_ready =
+            queued->cancelled || !state->client ||
+            cbm_daemon_runtime_client_application_token_reserve(state->client, &request_token);
         if (!token_ready) {
             state->failed = true;
             state->stopping = true;
@@ -531,8 +558,19 @@ static cbm_daemon_runtime_cancel_result_t frontend_cancel_active(frontend_state_
     return result;
 }
 
+static bool frontend_initialize_succeeded(const uint8_t *response, uint32_t length) {
+    yyjson_doc *document =
+        response && length > 0 ? yyjson_read((const char *)response, length, 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(document);
+    bool succeeded = yyjson_is_obj(root) && yyjson_obj_get(root, "result") != NULL &&
+                     yyjson_obj_get(root, "error") == NULL;
+    yyjson_doc_free(document);
+    return succeeded;
+}
+
 static bool frontend_configure_client(cbm_daemon_runtime_client_t *client,
-                                      const cbm_daemon_frontend_session_config_t *session) {
+                                      const frontend_state_t *state) {
+    const cbm_daemon_frontend_session_config_t *session = state->session;
     /* The replay restores what startup set, so it waits within the startup
      * budget like the first set_context and set_ui_config in main.c. The
      * connect budget only bounds a probe (1 s in production): a replacement
@@ -546,10 +584,25 @@ static bool frontend_configure_client(cbm_daemon_runtime_client_t *client,
             timeout_ms) != CBM_DAEMON_RUNTIME_APPLICATION_OK) {
         return false;
     }
-    return session->ui_update_mask == 0 ||
-           cbm_daemon_application_client_set_ui_config(
-               client, session->ui_update_mask, session->ui_enabled, session->ui_port,
-               timeout_ms) == CBM_DAEMON_RUNTIME_APPLICATION_OK;
+    if (session->ui_update_mask != 0 &&
+        cbm_daemon_application_client_set_ui_config(
+            client, session->ui_update_mask, session->ui_enabled, session->ui_port, timeout_ms) !=
+            CBM_DAEMON_RUNTIME_APPLICATION_OK) {
+        return false;
+    }
+    if (!state->initialize_request.message) {
+        return true;
+    }
+    /* The MCP client already received its initialize reply. Replay it only
+     * on the daemon connection so the new session restores background work. */
+    uint8_t *response = NULL;
+    uint32_t length = 0;
+    bool initialized = cbm_daemon_application_client_mcp(client, state->initialize_request.message,
+                                                         &response, &length, timeout_ms) ==
+                           CBM_DAEMON_RUNTIME_APPLICATION_OK &&
+                       frontend_initialize_succeeded(response, length);
+    frontend_response_reset(&response, &length);
+    return initialized;
 }
 
 static bool frontend_recover_client(frontend_state_t *state, frontend_item_t *item,
@@ -559,7 +612,7 @@ static bool frontend_recover_client(frontend_state_t *state, frontend_item_t *it
     }
 
     cbm_mutex_lock(&state->mutex);
-    if (state->stopping || !state->client) {
+    if (state->stopping) {
         cbm_mutex_unlock(&state->mutex);
         return false;
     }
@@ -581,7 +634,7 @@ static bool frontend_recover_client(frontend_state_t *state, frontend_item_t *it
         cbm_daemon_bootstrap_execute(&state->session->bootstrap, &bootstrap);
     cbm_daemon_runtime_client_t *replacement =
         bootstrap_status == CBM_DAEMON_BOOTSTRAP_CONNECTED ? bootstrap.client : NULL;
-    bool configured = replacement && frontend_configure_client(replacement, state->session);
+    bool configured = replacement && frontend_configure_client(replacement, state);
     cbm_daemon_runtime_application_token_t replacement_token =
         CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID;
 
@@ -610,14 +663,26 @@ static bool frontend_recover_client(frontend_state_t *state, frontend_item_t *it
     return usable;
 }
 
-static void frontend_response_reset(uint8_t **response, uint32_t *response_length) {
-    free(*response);
-    *response = NULL;
-    *response_length = 0;
+static void frontend_release_evicted_client(frontend_state_t *state) {
+    cbm_daemon_runtime_client_t *client = NULL;
+    cbm_mutex_lock(&state->mutex);
+    if (!state->stopping && state->client &&
+        cbm_daemon_runtime_client_poll_evicted(state->client)) {
+        client = state->client;
+        state->client = NULL;
+    }
+    cbm_mutex_unlock(&state->mutex);
+    if (client) {
+        (void)cbm_daemon_runtime_client_close(client, FRONTEND_CLOSE_TIMEOUT_MS);
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+        atomic_fetch_add_explicit(&frontend_test_idle_eviction_count, 1, memory_order_release);
+#endif
+    }
 }
 
 static void *frontend_worker(void *opaque) {
     frontend_state_t *state = opaque;
+    uint64_t next_eviction_poll_ms = 0;
     for (;;) {
         frontend_item_t item = {0};
         if (!frontend_pop_begin(state, &item)) {
@@ -627,6 +692,11 @@ static void *frontend_worker(void *opaque) {
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
             atomic_fetch_add_explicit(&frontend_test_worker_idle_count, 1, memory_order_release);
 #endif
+            uint64_t now_ms = cbm_now_ms();
+            if (now_ms >= next_eviction_poll_ms) {
+                frontend_release_evicted_client(state);
+                next_eviction_poll_ms = now_ms + FRONTEND_EVICTION_POLL_MS;
+            }
             cbm_usleep(FRONTEND_IDLE_WAIT_US);
             continue;
         }
@@ -638,10 +708,12 @@ static void *frontend_worker(void *opaque) {
         } else {
             bool request_sent = false;
             cbm_daemon_runtime_application_status_t status =
-                cbm_daemon_application_client_mcp_tagged(
-                    state->client, item.request_token, item.message, &response, &response_length,
-                    &request_sent, FRONTEND_REQUEST_TIMEOUT_MS);
-            if (status == CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR && !request_sent) {
+                state->client ? cbm_daemon_application_client_mcp_tagged(
+                                    state->client, item.request_token, item.message, &response,
+                                    &response_length, &request_sent, FRONTEND_REQUEST_TIMEOUT_MS)
+                              : CBM_DAEMON_RUNTIME_APPLICATION_EVICTED;
+            if (status == CBM_DAEMON_RUNTIME_APPLICATION_EVICTED ||
+                (status == CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR && !request_sent)) {
                 frontend_response_reset(&response, &response_length);
                 bool cancelled = false;
                 if (frontend_recover_client(state, &item, &cancelled)) {
@@ -664,6 +736,12 @@ static void *frontend_worker(void *opaque) {
                 response_length > 0) {
                 failed = !frontend_write_response(state->out, response, response_length,
                                                   item.content_length_framed);
+                if (!failed && item.initialize &&
+                    frontend_initialize_succeeded(response, response_length)) {
+                    frontend_item_free(&state->initialize_request);
+                    state->initialize_request = item;
+                    item = (frontend_item_t){0};
+                }
             }
         }
         frontend_response_reset(&response, &response_length);
@@ -690,11 +768,13 @@ static void *frontend_worker(void *opaque) {
 static bool frontend_enqueue(frontend_state_t *state, char *message, bool content_length_framed) {
     size_t length = strlen(message);
     bool has_id = false;
+    bool initialize = false;
     int64_t id = 0;
     char *id_str = NULL;
     cbm_jsonrpc_request_t request = {0};
     if (cbm_jsonrpc_parse(message, &request) == 0) {
         has_id = request.has_id;
+        initialize = has_id && request.method && strcmp(request.method, "initialize") == 0;
         id = request.id;
         if (request.id_str) {
             id_str = cbm_strdup(request.id_str);
@@ -744,6 +824,7 @@ static bool frontend_enqueue(frontend_state_t *state, char *message, bool conten
                 .length = length,
                 .content_length_framed = content_length_framed,
                 .has_id = has_id,
+                .initialize = initialize,
                 .id = id,
                 .id_str = id_str,
             };
@@ -918,6 +999,7 @@ int cbm_daemon_frontend_mcp_run(cbm_daemon_runtime_client_t *client,
     for (size_t i = 0; i < FRONTEND_QUEUE_CAPACITY; i++) {
         frontend_item_free(&state.queue[i]);
     }
+    frontend_item_free(&state.initialize_request);
     if (state.failed) {
         result = -1;
     }

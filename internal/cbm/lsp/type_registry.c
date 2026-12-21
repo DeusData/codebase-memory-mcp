@@ -1,5 +1,6 @@
 #include "type_registry.h"
 #include "lsp_work.h"
+#include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
 
@@ -95,7 +96,7 @@ static void build_method_index(CBMTypeRegistry *reg, CBMArena *idx_arena) {
         bucket_count = 16;
     int *buckets = (int *)cbm_arena_alloc(idx_arena, (size_t)bucket_count * sizeof(int));
     CBMRegistryHashEntry *entries = (CBMRegistryHashEntry *)cbm_arena_alloc(
-        reg->arena, (size_t)reg->func_count * sizeof(CBMRegistryHashEntry));
+        idx_arena, (size_t)reg->func_count * sizeof(CBMRegistryHashEntry));
     if (!buckets || !entries)
         return;
     for (int i = 0; i < bucket_count; i++)
@@ -351,6 +352,91 @@ static const CBMRegisteredType *lookup_type_self(const CBMTypeRegistry *reg,
 static const CBMRegisteredFunc *lookup_func_self(const CBMTypeRegistry *reg,
                                                  const char *qualified_name);
 
+/* A tail this short is scanned; it is not worth a memo. */
+enum { CBM_REGISTRY_TAIL_SCAN = 64 };
+
+/* The first row from `from` on that registered the name, or -1. The memo answers
+ * for the rows it holds, and the rows behind it are scanned. */
+static int tail_first_func(const CBMTypeRegistry *reg, int from, const char *qualified_name) {
+    const CBMRegistryTail *tail = &reg->func_tail;
+    if (tail->start == from && tail->synced > from) {
+        CBM_LSP_WORK(1);
+        int row = cbm_idxmemo_get(&tail->first, qualified_name);
+        if (row >= 0)
+            return row;
+        from = tail->synced;
+    }
+    for (int i = from; i < reg->func_count; i++) {
+        CBM_LSP_WORK(1);
+        if (reg->funcs[i].qualified_name &&
+            strcmp(reg->funcs[i].qualified_name, qualified_name) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static int tail_first_type(const CBMTypeRegistry *reg, int from, const char *qualified_name) {
+    const CBMRegistryTail *tail = &reg->type_tail;
+    if (tail->start == from && tail->synced > from) {
+        CBM_LSP_WORK(1);
+        int row = cbm_idxmemo_get(&tail->first, qualified_name);
+        if (row >= 0)
+            return row;
+        from = tail->synced;
+    }
+    for (int i = from; i < reg->type_count; i++) {
+        CBM_LSP_WORK(1);
+        if (reg->types[i].qualified_name &&
+            strcmp(reg->types[i].qualified_name, qualified_name) == 0)
+            return i;
+    }
+    return -1;
+}
+
+/* Brings a long tail's memo up to date. An index built since starts it over, and a
+ * row the memo could not take stays behind `synced`, where lookups scan for it. */
+static void tail_sync_funcs(CBMTypeRegistry *reg) {
+    CBMRegistryTail *tail = &reg->func_tail;
+    int from = reg->func_qn_buckets && reg->func_qn_bucket_count > 0 ? reg->func_qn_entry_count : 0;
+    if (!reg->tail_arena || reg->func_count - from < CBM_REGISTRY_TAIL_SCAN)
+        return;
+    if (tail->start != from) {
+        memset(&tail->first, 0, sizeof(tail->first));
+        tail->start = from;
+        tail->synced = from;
+    }
+    for (; tail->synced < reg->func_count; tail->synced++) {
+        const char *qn = reg->funcs[tail->synced].qualified_name;
+        if (!qn)
+            continue;
+        CBM_LSP_WORK(1);
+        cbm_idxmemo_put_if_absent(&tail->first, reg->tail_arena, qn, tail->synced);
+        if (cbm_idxmemo_get(&tail->first, qn) < 0)
+            return;
+    }
+}
+
+static void tail_sync_types(CBMTypeRegistry *reg) {
+    CBMRegistryTail *tail = &reg->type_tail;
+    int from = reg->type_qn_buckets && reg->type_qn_bucket_count > 0 ? reg->type_qn_entry_count : 0;
+    if (!reg->tail_arena || reg->type_count - from < CBM_REGISTRY_TAIL_SCAN)
+        return;
+    if (tail->start != from) {
+        memset(&tail->first, 0, sizeof(tail->first));
+        tail->start = from;
+        tail->synced = from;
+    }
+    for (; tail->synced < reg->type_count; tail->synced++) {
+        const char *qn = reg->types[tail->synced].qualified_name;
+        if (!qn)
+            continue;
+        CBM_LSP_WORK(1);
+        cbm_idxmemo_put_if_absent(&tail->first, reg->tail_arena, qn, tail->synced);
+        if (cbm_idxmemo_get(&tail->first, qn) < 0)
+            return;
+    }
+}
+
 /* A base entry is shadowed when the head holds an entry with the same QN. */
 static bool type_shadowed(const CBMTypeRegistry *shadow, const CBMTypeRegistry *reg, int i) {
     if (!shadow || shadow == reg || !reg->types[i].qualified_name) {
@@ -404,6 +490,24 @@ void cbm_registry_types_by_short_name_chain(const CBMTypeRegistry *head, const c
     cbm_registry_types_by_short_name(head, short_name, out);
     out->chain = true;
     out->shadow = head;
+}
+
+size_t cbm_qn_shared_tail(const char *a, const char *b) {
+    if (!a || !b) {
+        return 0;
+    }
+    size_t alen = strlen(a);
+    size_t i = alen;
+    size_t j = strlen(b);
+    while (i > 0 && j > 0 && a[i - 1] == b[j - 1]) {
+        i--;
+        j--;
+    }
+    while (i < alen && ((i > 0 && a[i - 1] != '.') || (j > 0 && b[j - 1] != '.'))) {
+        i++;
+        j++;
+    }
+    return alen - i;
 }
 
 void cbm_registry_all_types_chain(const CBMTypeRegistry *head, CBMTypeShortIter *out) {
@@ -727,6 +831,66 @@ void cbm_registry_finalize_into(CBMTypeRegistry *reg, CBMArena *idx_arena) {
     build_type_short_index(reg, idx_arena);
 }
 
+void cbm_registry_index_types_into(CBMTypeRegistry *reg, CBMArena *idx_arena) {
+    if (!reg || !idx_arena)
+        return;
+    bool first = reg->index_first_registered;
+    reg->index_first_registered = true;
+    build_qn_index(reg, idx_arena, /*for_funcs=*/false);
+    build_type_short_index(reg, idx_arena);
+    reg->index_first_registered = first;
+}
+
+CBMRegisteredFunc *cbm_registry_first_own_func(CBMTypeRegistry *reg, const char *qualified_name) {
+    if (!reg || !qualified_name) {
+        return NULL;
+    }
+    int indexed = 0, lowest = -1;
+    if (reg->func_qn_buckets && reg->func_qn_bucket_count > 0) {
+        indexed = reg->func_qn_entry_count;
+        uint64_t h = fnv1a(qualified_name);
+        int slot = (int)(h & (uint64_t)(reg->func_qn_bucket_count - 1));
+        for (int idx = reg->func_qn_buckets[slot]; idx >= 0;
+             idx = reg->func_qn_entries[idx].next_index) {
+            CBM_LSP_WORK(1);
+            int p = reg->func_qn_entries[idx].payload_index;
+            if (reg->func_qn_entries[idx].hash == h && reg->funcs[p].qualified_name &&
+                strcmp(reg->funcs[p].qualified_name, qualified_name) == 0 &&
+                (lowest < 0 || p < lowest)) {
+                lowest = p;
+            }
+        }
+    }
+    if (lowest < 0)
+        lowest = tail_first_func(reg, indexed, qualified_name);
+    return lowest >= 0 ? &reg->funcs[lowest] : NULL;
+}
+
+CBMRegisteredType *cbm_registry_first_own_type(CBMTypeRegistry *reg, const char *qualified_name) {
+    if (!reg || !qualified_name) {
+        return NULL;
+    }
+    int indexed = 0, lowest = -1;
+    if (reg->type_qn_buckets && reg->type_qn_bucket_count > 0) {
+        indexed = reg->type_qn_entry_count;
+        uint64_t h = fnv1a(qualified_name);
+        int slot = (int)(h & (uint64_t)(reg->type_qn_bucket_count - 1));
+        for (int idx = reg->type_qn_buckets[slot]; idx >= 0;
+             idx = reg->type_qn_entries[idx].next_index) {
+            CBM_LSP_WORK(1);
+            int p = reg->type_qn_entries[idx].payload_index;
+            if (reg->type_qn_entries[idx].hash == h && reg->types[p].qualified_name &&
+                strcmp(reg->types[p].qualified_name, qualified_name) == 0 &&
+                (lowest < 0 || p < lowest)) {
+                lowest = p;
+            }
+        }
+    }
+    if (lowest < 0)
+        lowest = tail_first_type(reg, indexed, qualified_name);
+    return lowest >= 0 ? &reg->types[lowest] : NULL;
+}
+
 void cbm_registry_finalize(CBMTypeRegistry *reg) {
     if (!reg)
         return;
@@ -756,6 +920,7 @@ void cbm_registry_add_func(CBMTypeRegistry *reg, CBMRegisteredFunc func) {
         reg->func_cap = new_cap;
     }
     reg->funcs[reg->func_count++] = func;
+    tail_sync_funcs(reg);
 }
 
 void cbm_registry_add_type(CBMTypeRegistry *reg, CBMRegisteredType type) {
@@ -776,11 +941,26 @@ void cbm_registry_add_type(CBMTypeRegistry *reg, CBMRegisteredType type) {
         reg->type_cap = new_cap;
     }
     reg->types[reg->type_count++] = type;
+    tail_sync_types(reg);
+}
+
+/* Whether the file behind `vis` may see an entry registered from `origin`
+ * (CBMRegistryVisibility; no hook or no origin: yes). */
+static bool registry_entry_visible(const CBMRegistryVisibility *vis, const char *origin) {
+    return !vis || !vis->visible || !origin || vis->visible(vis->ud, origin);
+}
+
+static bool method_entry_matches(const CBMRegisteredFunc *f, const char *receiver_qn,
+                                 const char *method_name, const CBMRegistryVisibility *vis) {
+    return f->receiver_type && f->short_name && strcmp(f->receiver_type, receiver_qn) == 0 &&
+           strcmp(f->short_name, method_name) == 0 &&
+           registry_entry_visible(vis, f->origin_module);
 }
 
 static const CBMRegisteredFunc *lookup_method_self(const CBMTypeRegistry *reg,
                                                    const char *receiver_qn,
-                                                   const char *method_name) {
+                                                   const char *method_name,
+                                                   const CBMRegistryVisibility *vis) {
     // Hashed path when registry is finalized.
     if (reg->method_buckets && reg->method_bucket_count > 0) {
         uint64_t h = fnv1a_pair(receiver_qn, method_name);
@@ -791,8 +971,7 @@ static const CBMRegisteredFunc *lookup_method_self(const CBMTypeRegistry *reg,
             if (reg->method_entries[idx].hash != h)
                 continue;
             const CBMRegisteredFunc *f = &reg->funcs[reg->method_entries[idx].payload_index];
-            if (f->receiver_type && f->short_name && strcmp(f->receiver_type, receiver_qn) == 0 &&
-                strcmp(f->short_name, method_name) == 0) {
+            if (method_entry_matches(f, receiver_qn, method_name, vis)) {
                 return f;
             }
         }
@@ -802,8 +981,7 @@ static const CBMRegisteredFunc *lookup_method_self(const CBMTypeRegistry *reg,
         for (int i = reg->func_qn_entry_count; i < reg->func_count; i++) {
             const CBMRegisteredFunc *f = &reg->funcs[i];
             CBM_LSP_WORK(1);
-            if (f->receiver_type && f->short_name && strcmp(f->receiver_type, receiver_qn) == 0 &&
-                strcmp(f->short_name, method_name) == 0) {
+            if (method_entry_matches(f, receiver_qn, method_name, vis)) {
                 return f;
             }
         }
@@ -813,28 +991,33 @@ static const CBMRegisteredFunc *lookup_method_self(const CBMTypeRegistry *reg,
     for (int i = 0; i < reg->func_count; i++) {
         const CBMRegisteredFunc *f = &reg->funcs[i];
         CBM_LSP_WORK(1);
-        if (f->receiver_type && f->short_name && strcmp(f->receiver_type, receiver_qn) == 0 &&
-            strcmp(f->short_name, method_name) == 0) {
+        if (method_entry_matches(f, receiver_qn, method_name, vis)) {
             return f;
         }
     }
     return NULL;
 }
 
+/* The chain is walked from the head with the head's visibility: a fallback's
+ * own `visibility` is never read. */
 const CBMRegisteredFunc *cbm_registry_lookup_method(const CBMTypeRegistry *reg,
                                                     const char *receiver_qn,
                                                     const char *method_name) {
     if (!reg || !receiver_qn || !method_name)
         return NULL;
-    const CBMRegisteredFunc *r = lookup_method_self(reg, receiver_qn, method_name);
-    if (!r && reg->fallback) {
-        return cbm_registry_lookup_method(reg->fallback, receiver_qn, method_name);
+    const CBMRegistryVisibility *vis = reg->visibility;
+    for (const CBMTypeRegistry *r = reg; r; r = r->fallback) {
+        const CBMRegisteredFunc *f = lookup_method_self(r, receiver_qn, method_name, vis);
+        if (f) {
+            return f;
+        }
     }
-    return r;
+    return NULL;
 }
 
-static const CBMRegisteredType *lookup_type_self(const CBMTypeRegistry *reg,
-                                                 const char *qualified_name) {
+static const CBMRegisteredType *lookup_type_self_vis(const CBMTypeRegistry *reg,
+                                                     const char *qualified_name,
+                                                     const CBMRegistryVisibility *vis) {
     if (reg->type_qn_buckets && reg->type_qn_bucket_count > 0) {
         uint64_t h = fnv1a(qualified_name);
         int slot = (int)(h & (uint64_t)(reg->type_qn_bucket_count - 1));
@@ -845,43 +1028,52 @@ static const CBMRegisteredType *lookup_type_self(const CBMTypeRegistry *reg,
                 continue;
             int p = reg->type_qn_entries[idx].payload_index;
             if (reg->types[p].qualified_name &&
-                strcmp(reg->types[p].qualified_name, qualified_name) == 0) {
+                strcmp(reg->types[p].qualified_name, qualified_name) == 0 &&
+                registry_entry_visible(vis, reg->types[p].origin_module)) {
                 return &reg->types[p];
             }
         }
         /* Tail-scan types added after finalize (see lookup_method_self). */
-        for (int i = reg->type_qn_entry_count; i < reg->type_count; i++) {
-            CBM_LSP_WORK(1);
-            if (reg->types[i].qualified_name &&
-                strcmp(reg->types[i].qualified_name, qualified_name) == 0) {
-                return &reg->types[i];
+        for (int row = tail_first_type(reg, reg->type_qn_entry_count, qualified_name); row >= 0;
+             row = tail_first_type(reg, row + 1, qualified_name)) {
+            if (registry_entry_visible(vis, reg->types[row].origin_module)) {
+                return &reg->types[row];
             }
         }
         return NULL;
     }
 
-    for (int i = 0; i < reg->type_count; i++) {
-        CBM_LSP_WORK(1);
-        if (strcmp(reg->types[i].qualified_name, qualified_name) == 0) {
-            return &reg->types[i];
+    for (int row = tail_first_type(reg, 0, qualified_name); row >= 0;
+         row = tail_first_type(reg, row + 1, qualified_name)) {
+        if (registry_entry_visible(vis, reg->types[row].origin_module)) {
+            return &reg->types[row];
         }
     }
     return NULL;
+}
+
+static const CBMRegisteredType *lookup_type_self(const CBMTypeRegistry *reg,
+                                                 const char *qualified_name) {
+    return lookup_type_self_vis(reg, qualified_name, NULL);
 }
 
 const CBMRegisteredType *cbm_registry_lookup_type(const CBMTypeRegistry *reg,
                                                   const char *qualified_name) {
     if (!reg || !qualified_name)
         return NULL;
-    const CBMRegisteredType *r = lookup_type_self(reg, qualified_name);
-    if (!r && reg->fallback) {
-        return cbm_registry_lookup_type(reg->fallback, qualified_name);
+    const CBMRegistryVisibility *vis = reg->visibility;
+    for (const CBMTypeRegistry *r = reg; r; r = r->fallback) {
+        const CBMRegisteredType *t = lookup_type_self_vis(r, qualified_name, vis);
+        if (t) {
+            return t;
+        }
     }
-    return r;
+    return NULL;
 }
 
-static const CBMRegisteredFunc *lookup_func_self(const CBMTypeRegistry *reg,
-                                                 const char *qualified_name) {
+static const CBMRegisteredFunc *lookup_func_self_vis(const CBMTypeRegistry *reg,
+                                                     const char *qualified_name,
+                                                     const CBMRegistryVisibility *vis) {
     if (reg->func_qn_buckets && reg->func_qn_bucket_count > 0) {
         uint64_t h = fnv1a(qualified_name);
         int slot = (int)(h & (uint64_t)(reg->func_qn_bucket_count - 1));
@@ -892,40 +1084,119 @@ static const CBMRegisteredFunc *lookup_func_self(const CBMTypeRegistry *reg,
                 continue;
             int p = reg->func_qn_entries[idx].payload_index;
             if (reg->funcs[p].qualified_name &&
-                strcmp(reg->funcs[p].qualified_name, qualified_name) == 0) {
+                strcmp(reg->funcs[p].qualified_name, qualified_name) == 0 &&
+                registry_entry_visible(vis, reg->funcs[p].origin_module)) {
                 return &reg->funcs[p];
             }
         }
         /* Tail-scan funcs added after finalize (see lookup_method_self). */
-        for (int i = reg->func_qn_entry_count; i < reg->func_count; i++) {
-            CBM_LSP_WORK(1);
-            if (reg->funcs[i].qualified_name &&
-                strcmp(reg->funcs[i].qualified_name, qualified_name) == 0) {
-                return &reg->funcs[i];
+        for (int row = tail_first_func(reg, reg->func_qn_entry_count, qualified_name); row >= 0;
+             row = tail_first_func(reg, row + 1, qualified_name)) {
+            if (registry_entry_visible(vis, reg->funcs[row].origin_module)) {
+                return &reg->funcs[row];
             }
         }
         return NULL;
     }
 
-    for (int i = 0; i < reg->func_count; i++) {
-        CBM_LSP_WORK(1);
-        if (reg->funcs[i].qualified_name &&
-            strcmp(reg->funcs[i].qualified_name, qualified_name) == 0) {
-            return &reg->funcs[i];
+    for (int row = tail_first_func(reg, 0, qualified_name); row >= 0;
+         row = tail_first_func(reg, row + 1, qualified_name)) {
+        if (registry_entry_visible(vis, reg->funcs[row].origin_module)) {
+            return &reg->funcs[row];
         }
     }
     return NULL;
+}
+
+static const CBMRegisteredFunc *lookup_func_self(const CBMTypeRegistry *reg,
+                                                 const char *qualified_name) {
+    return lookup_func_self_vis(reg, qualified_name, NULL);
 }
 
 const CBMRegisteredFunc *cbm_registry_lookup_func(const CBMTypeRegistry *reg,
                                                   const char *qualified_name) {
     if (!reg || !qualified_name)
         return NULL;
-    const CBMRegisteredFunc *r = lookup_func_self(reg, qualified_name);
-    if (!r && reg->fallback) {
-        return cbm_registry_lookup_func(reg->fallback, qualified_name);
+    const CBMRegistryVisibility *vis = reg->visibility;
+    for (const CBMTypeRegistry *r = reg; r; r = r->fallback) {
+        const CBMRegisteredFunc *f = lookup_func_self_vis(r, qualified_name, vis);
+        if (f) {
+            return f;
+        }
     }
-    return r;
+    return NULL;
+}
+
+/* lookup_func_self_vis's walk, collecting every match (see
+ * cbm_registry_lookup_funcs). */
+static int lookup_funcs_self_vis(const CBMTypeRegistry *reg, const char *qualified_name,
+                                 const CBMRegistryVisibility *vis, const CBMRegisteredFunc **out,
+                                 int cap) {
+    int n = 0;
+    if (reg->func_qn_buckets && reg->func_qn_bucket_count > 0) {
+        uint64_t h = fnv1a(qualified_name);
+        int slot = (int)(h & (uint64_t)(reg->func_qn_bucket_count - 1));
+        for (int idx = reg->func_qn_buckets[slot]; idx >= 0;
+             idx = reg->func_qn_entries[idx].next_index) {
+            CBM_LSP_WORK(1);
+            if (reg->func_qn_entries[idx].hash != h)
+                continue;
+            int p = reg->func_qn_entries[idx].payload_index;
+            if (reg->funcs[p].qualified_name &&
+                strcmp(reg->funcs[p].qualified_name, qualified_name) == 0 &&
+                registry_entry_visible(vis, reg->funcs[p].origin_module)) {
+                if (n < cap)
+                    out[n] = &reg->funcs[p];
+                n++;
+            }
+        }
+        for (int row = tail_first_func(reg, reg->func_qn_entry_count, qualified_name); row >= 0;
+             row = tail_first_func(reg, row + 1, qualified_name)) {
+            if (registry_entry_visible(vis, reg->funcs[row].origin_module)) {
+                if (n < cap)
+                    out[n] = &reg->funcs[row];
+                n++;
+            }
+        }
+        return n;
+    }
+    for (int row = tail_first_func(reg, 0, qualified_name); row >= 0;
+         row = tail_first_func(reg, row + 1, qualified_name)) {
+        if (registry_entry_visible(vis, reg->funcs[row].origin_module)) {
+            if (n < cap)
+                out[n] = &reg->funcs[row];
+            n++;
+        }
+    }
+    return n;
+}
+
+int cbm_registry_lookup_funcs(const CBMTypeRegistry *reg, const char *qualified_name,
+                              const CBMRegisteredFunc **out, int cap) {
+    if (!reg || !qualified_name || (cap > 0 && !out))
+        return 0;
+    const CBMRegistryVisibility *vis = reg->visibility;
+    for (const CBMTypeRegistry *r = reg; r; r = r->fallback) {
+        int n = lookup_funcs_self_vis(r, qualified_name, vis, out, cap);
+        if (n > 0) {
+            return n;
+        }
+    }
+    return 0;
+}
+
+const char *cbm_registry_type_under(const CBMTypeRegistry *reg, CBMArena *arena, const char *prefix,
+                                    const char *name) {
+    enum { QN_BUF = 4096 };
+    char buf[QN_BUF];
+    if (!prefix || !prefix[0] || !name) {
+        return NULL;
+    }
+    int n = snprintf(buf, sizeof(buf), "%s.%s", prefix, name);
+    if (n <= 0 || (size_t)n >= sizeof(buf) || !cbm_registry_lookup_type(reg, buf)) {
+        return NULL;
+    }
+    return cbm_arena_strdup(arena, buf);
 }
 
 const CBMRegisteredType *cbm_registry_resolve_alias(const CBMTypeRegistry *reg,

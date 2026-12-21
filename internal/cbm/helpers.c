@@ -65,6 +65,75 @@ char *cbm_node_text(CBMArena *a, TSNode node, const char *source) {
     return cbm_arena_strndup(a, source + start, end - start);
 }
 
+bool cbm_cjs_flat_pattern_entry(TSNode entry, TSNode *member, TSNode *local) {
+    const char *kind = ts_node_type(entry);
+    if (strcmp(kind, "shorthand_property_identifier_pattern") == 0) {
+        *member = entry;
+        *local = entry;
+        return true;
+    }
+    if (strcmp(kind, "pair_pattern") == 0) {
+        *member = ts_node_child_by_field_name(entry, TS_FIELD("key"));
+        *local = ts_node_child_by_field_name(entry, TS_FIELD("value"));
+        return !ts_node_is_null(*member) && !ts_node_is_null(*local) &&
+               strcmp(ts_node_type(*member), "property_identifier") == 0 &&
+               strcmp(ts_node_type(*local), "identifier") == 0;
+    }
+    return false;
+}
+
+bool cbm_cjs_flat_require_pattern(TSNode declarator, const char *source) {
+    if (ts_node_is_null(declarator) ||
+        strcmp(ts_node_type(declarator), "variable_declarator") != 0) {
+        return false;
+    }
+    TSNode decl = ts_node_parent(declarator);
+    TSNode prog = ts_node_is_null(decl) ? decl : ts_node_parent(decl);
+    if (ts_node_is_null(prog) || strcmp(ts_node_type(prog), "program") != 0) {
+        return false;
+    }
+    TSNode pattern = ts_node_child_by_field_name(declarator, TS_FIELD("name"));
+    TSNode call = ts_node_child_by_field_name(declarator, TS_FIELD("value"));
+    if (ts_node_is_null(pattern) || ts_node_is_null(call) ||
+        strcmp(ts_node_type(pattern), "object_pattern") != 0 ||
+        strcmp(ts_node_type(call), "call_expression") != 0) {
+        return false;
+    }
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (ts_node_is_null(fn) || ts_node_is_null(args) ||
+        strcmp(ts_node_type(fn), "identifier") != 0 ||
+        ts_node_end_byte(fn) - ts_node_start_byte(fn) != strlen("require") ||
+        memcmp(source + ts_node_start_byte(fn), "require", strlen("require")) != 0 ||
+        ts_node_named_child_count(args) != SKIP_ONE) {
+        return false;
+    }
+    TSNode arg = ts_node_named_child(args, 0);
+    uint32_t len = ts_node_end_byte(arg) - ts_node_start_byte(arg);
+    const char *text = source + ts_node_start_byte(arg);
+    /* "./x" or "../x", quoted: at least quote + "./" + one char + quote. */
+    if (strcmp(ts_node_type(arg), "string") != 0 || len < SLEN("'./x'") ||
+        !(strncmp(text + SKIP_ONE, "./", SLEN("./")) == 0 ||
+          strncmp(text + SKIP_ONE, "../", SLEN("../")) == 0)) {
+        return false;
+    }
+    int entries = 0;
+    uint32_t n = ts_node_named_child_count(pattern);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode entry = ts_node_named_child(pattern, i);
+        TSNode member;
+        TSNode local;
+        if (strcmp(ts_node_type(entry), "comment") == 0) {
+            continue;
+        }
+        if (!cbm_cjs_flat_pattern_entry(entry, &member, &local)) {
+            return false;
+        }
+        entries++;
+    }
+    return entries > 0;
+}
+
 // --- Keyword sets per language ---
 
 static const char *go_keywords[] = {
@@ -171,6 +240,279 @@ bool cbm_label_is_type_like(const char *label) {
     return strcmp(label, "Class") == 0 || strcmp(label, "Struct") == 0 ||
            strcmp(label, "Interface") == 0 || strcmp(label, "Enum") == 0 ||
            strcmp(label, "Type") == 0 || strcmp(label, "Trait") == 0;
+}
+
+/* --- Scala companion objects ---
+ *
+ * The answer for every Scala object_definition whose scope has been read: is
+ * there a class, trait or enum of the same name beside it. The table is keyed
+ * by node id (open addressing, power-of-two capacity) and holds one more key
+ * per read scope, so no scope is read twice. Reading a scope walks its children
+ * with a cursor: indexed child access and ts_node_parent both re-walk from the
+ * start, which made a wide scope quadratic. The table lives in `scratch` (or
+ * `arena`) for one file and records the source it was built for: a copy of the
+ * context with another source (extract_defs.c's spliced-source audit) builds a
+ * table of its own instead of answering from another tree's node ids. */
+enum { SCC_EMPTY = 0, SCC_PLAIN = 1, SCC_COMPANION = 2, SCC_SCOPE = 3 };
+enum { SCC_MIN_CAP = 64 };
+
+typedef struct {
+    const void *id;
+    uint8_t kind; /* SCC_*; SCC_EMPTY marks a free slot */
+} scc_slot_t;
+
+typedef struct {
+    const char *source;
+    scc_slot_t *slots;
+    uint32_t cap;
+    uint32_t count;
+    bool root_read;
+} scc_table_t;
+
+/* The class/trait/enum names of one scope while it is read: byte ranges into
+ * the source, len 0 = free slot. */
+typedef struct {
+    uint32_t off;
+    uint32_t len;
+} scc_name_t;
+
+static uint32_t scc_id_hash(const void *id) {
+    uint64_t x = (uint64_t)(uintptr_t)id;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (uint32_t)x;
+}
+
+static uint32_t scc_bytes_hash(const char *p, uint32_t len) {
+    uint32_t h = 2166136261U;
+    for (uint32_t i = 0; i < len; i++) {
+        h = (h ^ (unsigned char)p[i]) * 16777619U;
+    }
+    return h;
+}
+
+/* The slot holding `id` (an object answer, or with `scope` the read mark), or
+ * the free slot where it would go. */
+static scc_slot_t *scc_find(const scc_table_t *t, const void *id, bool scope) {
+    uint32_t mask = t->cap - 1;
+    for (uint32_t i = scc_id_hash(id) & mask;; i = (i + 1) & mask) {
+        scc_slot_t *s = &t->slots[i];
+        if (s->kind == SCC_EMPTY || (s->id == id && (s->kind == SCC_SCOPE) == scope)) {
+            return s;
+        }
+    }
+}
+
+/* Room for `more` new keys at half load; false on OOM (the table is kept). */
+static bool scc_reserve(scc_table_t *t, CBMArena *a, uint32_t more) {
+    if (t->count > UINT32_MAX / 4 || more > UINT32_MAX / 4 - t->count) {
+        return false;
+    }
+    uint32_t need = (t->count + more) * 2;
+    if (need <= t->cap) {
+        return true;
+    }
+    uint32_t cap = t->cap ? t->cap : SCC_MIN_CAP;
+    while (cap < need) {
+        cap *= 2;
+    }
+    scc_slot_t *slots = cbm_arena_calloc(a, (size_t)cap * sizeof(*slots));
+    if (!slots) {
+        return false;
+    }
+    scc_table_t grown = {.source = t->source, .slots = slots, .cap = cap};
+    for (uint32_t i = 0; i < t->cap; i++) {
+        if (t->slots[i].kind != SCC_EMPTY) {
+            *scc_find(&grown, t->slots[i].id, t->slots[i].kind == SCC_SCOPE) = t->slots[i];
+        }
+    }
+    t->slots = slots;
+    t->cap = cap;
+    return true;
+}
+
+static void scc_put(scc_table_t *t, const void *id, uint8_t kind) {
+    scc_slot_t *s = scc_find(t, id, kind == SCC_SCOPE);
+    if (s->kind == SCC_EMPTY) {
+        t->count++;
+    }
+    s->id = id;
+    s->kind = kind;
+}
+
+static bool scc_is_type_kind(const char *kind) {
+    return strcmp(kind, "class_definition") == 0 || strcmp(kind, "trait_definition") == 0 ||
+           strcmp(kind, "enum_definition") == 0;
+}
+
+/* The name of a definition as a byte range of the source; false when it has
+ * none (or it lies outside the source). */
+static bool scc_name_range(const CBMExtractCtx *ctx, TSNode def, uint32_t *off, uint32_t *len) {
+    TSNode name = ts_node_child_by_field_name(def, TS_FIELD("name"));
+    if (ts_node_is_null(name)) {
+        return false;
+    }
+    uint32_t start = ts_node_start_byte(name);
+    uint32_t end = ts_node_end_byte(name);
+    if (end <= start || ctx->source_len < 0 || end > (uint32_t)ctx->source_len) {
+        return false;
+    }
+    *off = start;
+    *len = end - start;
+    return true;
+}
+
+static scc_name_t *scc_name_find(scc_name_t *names, uint32_t mask, const char *source, uint32_t off,
+                                 uint32_t len) {
+    for (uint32_t i = scc_bytes_hash(source + off, len) & mask;; i = (i + 1) & mask) {
+        scc_name_t *n = &names[i];
+        if (n->len == 0 || (n->len == len && memcmp(source + n->off, source + off, len) == 0)) {
+            return n;
+        }
+    }
+}
+
+/* Read `scope` once: answer each of its object_definition children and mark
+ * the scope read. Three linear cursor passes over the children, the last two
+ * only for a scope that holds an object: count, collect the type names, answer
+ * the objects (a companion may come before or after its type). */
+static void scc_read_scope(CBMExtractCtx *ctx, scc_table_t *t, CBMArena *a, TSNode scope) {
+    if (ts_node_is_null(scope) || (t->cap && scc_find(t, scope.id, true)->kind != SCC_EMPTY)) {
+        return;
+    }
+    uint32_t types = 0;
+    uint32_t objects = 0;
+    TSTreeCursor cur = ts_tree_cursor_new(scope);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            const char *kind = ts_node_type(ts_tree_cursor_current_node(&cur));
+            if (strcmp(kind, "object_definition") == 0) {
+                objects++;
+            } else if (scc_is_type_kind(kind)) {
+                types++;
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    if (!scc_reserve(t, a, objects + 1)) {
+        ts_tree_cursor_delete(&cur);
+        return;
+    }
+    scc_name_t *names = NULL;
+    uint32_t mask = 0;
+    if (objects && types && types <= UINT32_MAX / 4) {
+        uint32_t cap = SCC_MIN_CAP;
+        while (cap < types * 2) {
+            cap *= 2;
+        }
+        names = cbm_arena_calloc(a, (size_t)cap * sizeof(*names));
+        mask = cap - 1;
+    }
+    if (names) {
+        ts_tree_cursor_reset(&cur, scope);
+        if (ts_tree_cursor_goto_first_child(&cur)) {
+            do {
+                TSNode kid = ts_tree_cursor_current_node(&cur);
+                uint32_t off = 0;
+                uint32_t len = 0;
+                if (scc_is_type_kind(ts_node_type(kid)) && scc_name_range(ctx, kid, &off, &len)) {
+                    scc_name_t *n = scc_name_find(names, mask, ctx->source, off, len);
+                    n->off = off;
+                    n->len = len;
+                }
+            } while (ts_tree_cursor_goto_next_sibling(&cur));
+        }
+    }
+    if (objects) {
+        ts_tree_cursor_reset(&cur, scope);
+        if (ts_tree_cursor_goto_first_child(&cur)) {
+            do {
+                TSNode kid = ts_tree_cursor_current_node(&cur);
+                if (strcmp(ts_node_type(kid), "object_definition") != 0) {
+                    continue;
+                }
+                uint32_t off = 0;
+                uint32_t len = 0;
+                bool companion = names && scc_name_range(ctx, kid, &off, &len) &&
+                                 scc_name_find(names, mask, ctx->source, off, len)->len != 0;
+                scc_put(t, kid.id, companion ? SCC_COMPANION : SCC_PLAIN);
+            } while (ts_tree_cursor_goto_next_sibling(&cur));
+        }
+    }
+    ts_tree_cursor_delete(&cur);
+    scc_put(t, scope.id, SCC_SCOPE);
+}
+
+/* This context's table, built for its own source; NULL without an arena. */
+static scc_table_t *scc_table(CBMExtractCtx *ctx, CBMArena **arena) {
+    CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
+    if (!a || !ctx->source) {
+        return NULL;
+    }
+    *arena = a;
+    scc_table_t *t = (scc_table_t *)ctx->scala_companions;
+    if (t && t->source == ctx->source) {
+        return t;
+    }
+    t = cbm_arena_calloc(a, sizeof(*t));
+    if (!t) {
+        return NULL;
+    }
+    t->source = ctx->source;
+    ctx->scala_companions = t;
+    return t;
+}
+
+void cbm_scala_prime_scope(CBMExtractCtx *ctx, TSNode scope) {
+    CBMArena *a = NULL;
+    scc_table_t *t = ctx && ctx->language == CBM_LANG_SCALA ? scc_table(ctx, &a) : NULL;
+    if (t) {
+        scc_read_scope(ctx, t, a, scope);
+    }
+}
+
+/* The answer recorded for `node`: SCC_EMPTY until its scope has been read. */
+static uint8_t scc_answer(const scc_table_t *t, TSNode node) {
+    return t->cap ? scc_find(t, node.id, false)->kind : SCC_EMPTY;
+}
+
+bool cbm_scala_is_companion_object(CBMExtractCtx *ctx, TSNode node, TSNode scope) {
+    if (!ctx || ctx->language != CBM_LANG_SCALA || ts_node_is_null(node) ||
+        strcmp(ts_node_type(node), "object_definition") != 0) {
+        return false;
+    }
+    CBMArena *a = NULL;
+    scc_table_t *t = scc_table(ctx, &a);
+    if (!t) {
+        return false;
+    }
+    uint8_t kind = scc_answer(t, node);
+    if (kind == SCC_EMPTY && !t->root_read) {
+        t->root_read = true;
+        scc_read_scope(ctx, t, a, ctx->root);
+        kind = scc_answer(t, node);
+    }
+    if (kind == SCC_EMPTY && !ts_node_is_null(scope)) {
+        scc_read_scope(ctx, t, a, scope);
+        kind = scc_answer(t, node);
+    }
+    if (kind == SCC_EMPTY) {
+        /* An object in a scope nobody read ahead (a block, a package body):
+         * one parent step, and that whole scope is answered with it. */
+        scc_read_scope(ctx, t, a, ts_node_parent(node));
+        kind = scc_answer(t, node);
+    }
+    return kind == SCC_COMPANION;
+}
+
+const char *cbm_scala_object_qn(CBMExtractCtx *ctx, TSNode node, TSNode scope,
+                                const char *plain_qn) {
+    if (!ctx || ctx->language != CBM_LANG_SCALA || !plain_qn ||
+        !cbm_scala_is_companion_object(ctx, node, scope)) {
+        return plain_qn;
+    }
+    const char *qn = cbm_arena_sprintf(ctx->arena, "%s" CBM_SCALA_OBJECT_QN_SUFFIX, plain_qn);
+    return qn ? qn : plain_qn;
 }
 
 // True when `label` names a data relation: SQL CREATE TABLE / CREATE VIEW, and
@@ -403,22 +745,117 @@ static void strip_ext(const char *base, char *buf, size_t buflen) {
     }
 }
 
+static bool is_ascii_lower_char(char c) {
+    return c >= 'a' && c <= 'z';
+}
+
+const char *cbm_find_jvm_source_set(const char *path, size_t dir_end, const char *seg,
+                                    size_t seg_len) {
+    if (!path || dir_end < seg_len) {
+        return NULL;
+    }
+    const char *match = NULL;
+    for (size_t i = 0; i <= dir_end - seg_len; i++) {
+        if ((i == 0 || path[i - SKIP_ONE] == '/') && memcmp(path + i, seg, seg_len) == 0) {
+            match = path + i;
+        }
+    }
+    return match;
+}
+
+bool cbm_path_in_test_dir(const char *path, size_t dir_end) {
+    if (!path || dir_end == 0) {
+        return false;
+    }
+    size_t scan_end = dir_end;
+    const char *base = path + dir_end;
+    if (has_suffix(base, ".java") || has_suffix(base, ".kt")) {
+        const char *main_ss =
+            cbm_find_jvm_source_set(path, dir_end, "src/main/", SLEN("src/main/"));
+        if (main_ss) {
+            const char *test_ss =
+                cbm_find_jvm_source_set(path, dir_end, "src/test/", SLEN("src/test/"));
+            const char *it_ss = cbm_find_jvm_source_set(path, dir_end, "src/integrationTest/",
+                                                        SLEN("src/integrationTest/"));
+            bool has_later_test_ss = (test_ss && test_ss > main_ss) || (it_ss && it_ss > main_ss);
+            if (!has_later_test_ss) {
+                scan_end = (size_t)(main_ss - path);
+            }
+        }
+    }
+    if (scan_end == 0) {
+        return false;
+    }
+    if (cbm_memmem(path, scan_end, "__tests__/", SLEN("__tests__/")) != NULL ||
+        cbm_find_jvm_source_set(path, scan_end, "tests/", SLEN("tests/")) != NULL ||
+        cbm_find_jvm_source_set(path, scan_end, "test/", SLEN("test/")) != NULL ||
+        cbm_find_jvm_source_set(path, scan_end, "spec/", SLEN("spec/")) != NULL) {
+        return true;
+    }
+    return cbm_find_jvm_source_set(path, scan_end, "src/integrationTest/",
+                                   SLEN("src/integrationTest/")) != NULL;
+}
+
+bool cbm_jvm_match_test_filename(const char *base, size_t base_len, bool allow_spec,
+                                 size_t *out_stem_len, const char **out_ext, size_t *out_ext_len) {
+    if (!base) {
+        return false;
+    }
+    const char *ext = NULL;
+    size_t ext_len = 0;
+    if (base_len >= SLEN(".kt") && memcmp(base + base_len - SLEN(".kt"), ".kt", SLEN(".kt")) == 0) {
+        ext = ".kt";
+        ext_len = SLEN(".kt");
+    } else if (base_len >= SLEN(".java") &&
+               memcmp(base + base_len - SLEN(".java"), ".java", SLEN(".java")) == 0) {
+        ext = ".java";
+        ext_len = SLEN(".java");
+    } else {
+        return false;
+    }
+
+    size_t noext_len = base_len - ext_len;
+    size_t stem_len = 0;
+    if (noext_len > SLEN("Tests") &&
+        memcmp(base + noext_len - SLEN("Tests"), "Tests", SLEN("Tests")) == 0) {
+        stem_len = noext_len - SLEN("Tests");
+    } else if (noext_len > SLEN("Test") &&
+               memcmp(base + noext_len - SLEN("Test"), "Test", SLEN("Test")) == 0) {
+        stem_len = noext_len - SLEN("Test");
+    } else if (allow_spec && noext_len > SLEN("Spec") &&
+               memcmp(base + noext_len - SLEN("Spec"), "Spec", SLEN("Spec")) == 0) {
+        stem_len = noext_len - SLEN("Spec");
+    } else if (noext_len > SLEN("IT") &&
+               memcmp(base + noext_len - SLEN("IT"), "IT", SLEN("IT")) == 0 &&
+               is_ascii_lower_char(base[noext_len - SLEN("IT") - SKIP_ONE])) {
+        stem_len = noext_len - SLEN("IT");
+    } else {
+        return false;
+    }
+
+    if (out_stem_len) {
+        *out_stem_len = stem_len;
+    }
+    if (out_ext) {
+        *out_ext = ext;
+    }
+    if (out_ext_len) {
+        *out_ext_len = ext_len;
+    }
+    return true;
+}
+
 bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
     if (!rel_path) {
         return false;
     }
     const char *base = path_basename(rel_path);
+    size_t dir_end = (size_t)(base - rel_path);
 
-    /* Directory-based, language-agnostic: a file under a conventional test
-     * directory is a test file regardless of its own basename (e.g.
-     * tests/helpers/fixtures.c, which no per-language suffix/prefix rule
-     * below would otherwise catch). Mirrors the directory set cbm_is_test_path
-     * (src/pipeline/pass_tests.c) already uses for TESTS-edge detection, so
-     * the extraction-time is_test_file flag agrees with it (#1294). */
-    if (strstr(rel_path, "__tests__/") || strstr(rel_path, "/tests/") ||
-        strstr(rel_path, "/test/") || strstr(rel_path, "/spec/") ||
-        has_prefix(rel_path, "tests/") || has_prefix(rel_path, "test/") ||
-        has_prefix(rel_path, "spec/") || has_prefix(rel_path, "__tests__/")) {
+    /* Directory-based, language-agnostic: shared with cbm_is_test_path
+     * (src/pipeline/pass_tests.c) so the extraction-time is_test_file flag
+     * agrees with TESTS-edge detection (#1294, #1556). */
+    if (cbm_path_in_test_dir(rel_path, dir_end)) {
         return true;
     }
 
@@ -439,11 +876,9 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
     }
     case CBM_LANG_JAVA:
     case CBM_LANG_KOTLIN:
+        return cbm_jvm_match_test_filename(base, strlen(base), false, NULL, NULL, NULL);
     case CBM_LANG_SCALA:
-        return has_suffix(base, "Test.java") || has_suffix(base, "Tests.java") ||
-               has_suffix(base, "Spec.java") || has_suffix(base, "Test.kt") ||
-               has_suffix(base, "Spec.kt") || has_suffix(base, "Test.scala") ||
-               has_suffix(base, "Spec.scala");
+        return has_suffix(base, "Test.scala") || has_suffix(base, "Spec.scala");
     case CBM_LANG_RUST:
         // Rust tests are typically mod tests inside the file, but test files too
         return has_suffix(base, "_test.rs") || has_prefix(base, "test_");
@@ -454,6 +889,8 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
         return has_suffix(base, "Test.php");
     case CBM_LANG_CSHARP:
         return has_suffix(base, "Tests.cs") || has_suffix(base, "Test.cs");
+    case CBM_LANG_VISUALBASIC:
+        return has_suffix(base, "Tests.vb") || has_suffix(base, "Test.vb");
     case CBM_LANG_CPP:
     case CBM_LANG_C:
         return has_suffix(base, "_test.c") || has_suffix(base, "_test.cc") ||
@@ -477,6 +914,31 @@ TSNode cbm_find_child_by_kind(TSNode parent, const char *kind) {
     }
     TSNode null_node = {0};
     return null_node;
+}
+
+TSNode cbm_dart_mixin_name(CBMLanguage lang, TSNode node) {
+    if (lang != CBM_LANG_DART || strcmp(ts_node_type(node), "mixin_declaration") != 0) {
+        return (TSNode){0};
+    }
+    return cbm_find_child_by_kind(node, "identifier");
+}
+
+bool cbm_objectscript_is_instance_call(TSNode node) {
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "method_call") == 0) {
+        return true;
+    }
+    if (strcmp(kind, "do_parameter") != 0 && strcmp(kind, "job_argument") != 0) {
+        return false;
+    }
+    return !ts_node_is_null(cbm_find_child_by_kind(node, "oref_method"));
+}
+
+bool cbm_is_call_site(CBMLanguage lang, TSNode node, const char **call_types) {
+    if (cbm_kind_in_set(node, call_types)) {
+        return true;
+    }
+    return lang == CBM_LANG_OBJECTSCRIPT_UDL && cbm_objectscript_is_instance_call(node);
 }
 
 int cbm_find_children_by_kind(TSNode parent, const char *kind, TSNode *out, int max) {
@@ -874,7 +1336,8 @@ static const char *func_kinds_ocaml[] = {"value_definition", "let_binding", NULL
 static const char *func_kinds_zig[] = {"function_declaration", "test_declaration", NULL};
 static const char *func_kinds_bash[] = {"function_definition", NULL};
 static const char *func_kinds_erlang[] = {"function_clause", NULL};
-static const char *func_kinds_csharp[] = {"method_declaration", "constructor_declaration", NULL};
+static const char *func_kinds_csharp[] = {"method_declaration", "constructor_declaration",
+                                          "operator_declaration", NULL};
 static const char *func_kinds_matlab[] = {"function_definition", NULL};
 static const char *func_kinds_lean[] = {"def", "theorem", "instance", "abbrev", NULL};
 static const char *func_kinds_form[] = {"procedure_definition", NULL};
@@ -988,6 +1451,12 @@ static bool is_c_terminal_name(const char *dk) {
 static TSNode resolve_qualified_name(TSNode decl) {
     static const char *name_kinds[] = {"operator_name", "operator_cast",    "destructor_name",
                                        "identifier",    "field_identifier", NULL};
+    for (TSNode inner = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+         !ts_node_is_null(inner) && (strcmp(ts_node_type(inner), "qualified_identifier") == 0 ||
+                                     strcmp(ts_node_type(inner), "scoped_identifier") == 0);
+         inner = ts_node_child_by_field_name(decl, TS_FIELD("name"))) {
+        decl = inner;
+    }
     for (const char **k = name_kinds; *k; k++) {
         TSNode found = cbm_find_child_by_kind(decl, *k);
         if (!ts_node_is_null(found)) {
@@ -1223,6 +1692,13 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
             *paren = '\0';
         }
     }
+    /* C# `operator +` is named by its token alone, an anonymous node; any other C# name
+     * is a named node. Spelled like C++'s `operator+` and `operator bool`, here so the
+     * def name and the call-scope QN cannot disagree. */
+    if (text && lang == CBM_LANG_CSHARP && !ts_node_is_named(name_node)) {
+        bool word = text[0] >= 'a' && text[0] <= 'z'; /* operator true, operator false */
+        return cbm_arena_sprintf(a, "operator%s%s", word ? " " : "", text);
+    }
     /* Nix quoted attrpath segment: `"kebab-case" = a: a;` and `services."my.svc" = …`
      * are ordinary names that merely need quoting in source. The node text carries
      * the delimiters, so without this the def is named `"kebab-case"` — quotes and
@@ -1252,10 +1728,6 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
  * edge names a source node that does not exist and is dropped at write, which is
  * precisely how the function-header bug manifested. */
 
-/* Bound on the interpolation scan below. An attrpath segment is an identifier or a
- * string, so its subtree is shallow; this only has to stop a pathological input. */
-enum { NIX_ATTR_SCAN_MAX = 32 };
-
 /* Strip one matching pair of surrounding double quotes, in place. */
 void cbm_nix_strip_attr_quotes(char *text) {
     if (!text) {
@@ -1269,26 +1741,37 @@ void cbm_nix_strip_attr_quotes(char *text) {
 }
 
 /* True when a segment contains a `${...}` interpolation, and therefore has no
- * statically knowable name. Iterative and bounded — the lint forbids unlisted
- * recursion, and an attrpath segment is shallow by construction. */
+ * statically knowable name. Iterative pre-order cursor walk: no pending-node
+ * stack, so a long quoted segment never hides its interpolation (#2388), and the
+ * lint forbids unlisted recursion. */
 bool cbm_nix_attr_is_interpolated(TSNode attr) {
     if (ts_node_is_null(attr)) {
         return false;
     }
-    TSNode stack[NIX_ATTR_SCAN_MAX];
-    int top = 0;
-    stack[top++] = attr;
-    while (top > 0) {
-        TSNode cur = stack[--top];
-        if (strcmp(ts_node_type(cur), "interpolation") == 0) {
-            return true;
+    TSTreeCursor cursor = ts_tree_cursor_new(attr);
+    bool found = false;
+    for (;;) {
+        TSNode cur = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_is_named(cur) && strcmp(ts_node_type(cur), "interpolation") == 0) {
+            found = true;
+            break;
         }
-        uint32_t n = ts_node_named_child_count(cur);
-        for (uint32_t i = 0; i < n && top < NIX_ATTR_SCAN_MAX; i++) {
-            stack[top++] = ts_node_named_child(cur, i);
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        bool done = false;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                done = true;
+                break;
+            }
+        }
+        if (done) {
+            break;
         }
     }
-    return false;
+    ts_tree_cursor_delete(&cursor);
+    return found;
 }
 
 /* The leaf segment of an attrpath — the name. `attr` is a FIELD in this grammar,
@@ -1513,6 +1996,11 @@ static const char *func_node_name(CBMArena *a, TSNode func_node, const char *sou
     if (!ts_node_is_null(name_node)) {
         return cbm_node_text(a, name_node, source);
     }
+    // C#: an overloaded operator has no name field, its token names it.
+    if (lang == CBM_LANG_CSHARP && strcmp(ts_node_type(func_node), "operator_declaration") == 0) {
+        TSNode op = ts_node_child_by_field_name(func_node, TS_FIELD("operator"));
+        return ts_node_is_null(op) ? NULL : cbm_func_name_node_text(a, op, source, lang);
+    }
     // Arrow functions: check parent variable_declarator
     if (strcmp(ts_node_type(func_node), "arrow_function") == 0) {
         TSNode parent = ts_node_parent(func_node);
@@ -1534,15 +2022,28 @@ static const char *func_node_name(CBMArena *a, TSNode func_node, const char *sou
 }
 
 const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, const char *source,
-                                  const char *project, const char *rel_path,
-                                  const char *module_qn) {
+                                  const char *project, const char *rel_path, const char *module_qn,
+                                  bool test_macro_names, const CBMTestSpanMap *pp_test_spans,
+                                  CBMExtractCtx *scala_ctx) {
     TSNode func_node = cbm_find_enclosing_func(node, lang);
     if (ts_node_is_null(func_node)) {
         return module_qn;
     }
+    /* The preprocessed view: a raw GoogleTest definition's body is that test. */
+    if (pp_test_spans && strcmp(ts_node_type(func_node), "function_definition") == 0) {
+        const char *raw_test = cbm_test_span_owner_qn(pp_test_spans, func_node);
+        if (raw_test) {
+            return raw_test;
+        }
+    }
     const char *name = func_node_name(a, func_node, source, lang);
     if (!name || !name[0]) {
         return module_qn;
+    }
+    /* GoogleTest TEST(Suite, Case): the def walk's TEST_Suite_Case (#1266). */
+    const char *test_name = cbm_cpp_test_macro_name(a, test_macro_names, name, func_node, source);
+    if (test_name) {
+        name = test_name;
     }
 
     // Check if the function is inside a class — compute classQN.funcName.
@@ -1558,8 +2059,9 @@ const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, co
         // to the innermost. Walk parents collecting class names innermost-first,
         // then prepend each as we ascend so the result reads Outer.Inner.
         const char *class_chain = NULL;
-        for (TSNode cur = ts_node_parent(func_node); !ts_node_is_null(cur);
-             cur = ts_node_parent(cur)) {
+        TSNode next = {0};
+        for (TSNode cur = ts_node_parent(func_node); !ts_node_is_null(cur); cur = next) {
+            next = ts_node_parent(cur);
             if (!cbm_kind_in_set(cur, spec->class_node_types) &&
                 !cbm_is_namespace_scope_kind(lang, ts_node_type(cur))) {
                 continue;
@@ -1568,9 +2070,14 @@ const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, co
             if (ts_node_is_null(class_name)) {
                 continue;
             }
-            char *cname = cbm_node_text(a, class_name, source);
+            const char *cname = cbm_node_text(a, class_name, source);
             if (!cname || !cname[0]) {
                 continue;
+            }
+            /* Scala: a companion object is Owner#object in the def walk, and
+             * `next` is its scope. */
+            if (scala_ctx) {
+                cname = cbm_scala_object_qn(scala_ctx, cur, next, cname);
             }
             class_chain = class_chain ? cbm_arena_sprintf(a, "%s.%s", cname, class_chain) : cname;
         }
@@ -1610,8 +2117,10 @@ const char *cbm_enclosing_func_qn_cached(CBMExtractCtx *ctx, TSNode node) {
     }
 
     // Cache miss: compute via parent walk
-    const char *qn = cbm_enclosing_func_qn(ctx->arena, node, ctx->language, ctx->source,
-                                           ctx->project, ctx->rel_path, ctx->module_qn);
+    const char *qn = cbm_enclosing_func_qn(
+        ctx->arena, node, ctx->language, ctx->source, ctx->project, ctx->rel_path, ctx->module_qn,
+        cbm_cpp_test_macro_names_on(ctx->language, ctx->test_declarations), ctx->pp_test_spans,
+        ctx);
 
     // Cache the result: find the enclosing function's byte range
     TSNode func_node = cbm_find_enclosing_func(node, ctx->language);
@@ -1927,6 +2436,26 @@ char *cbm_fqn_compute(CBMArena *a, const char *project, const char *rel_path, co
         memcpy(out, name, name_len);
         out += name_len;
     }
+    *out = '\0';
+    return buf;
+}
+
+char *cbm_fqn_symbol_scope(CBMArena *a, const char *project, const char *rel_path) {
+    if (!project) {
+        project = "";
+    }
+    if (!rel_path) {
+        rel_path = "";
+    }
+    size_t proj_len = strlen(project);
+    size_t path_len = strlen(rel_path);
+    char *buf = (char *)cbm_arena_alloc(a, proj_len + SKIP_ONE + path_len + SKIP_ONE);
+    if (!buf) {
+        return NULL;
+    }
+    memcpy(buf, project, proj_len);
+    char *out =
+        append_path_segments(buf + proj_len, rel_path, strip_ext_len(rel_path, path_len), true);
     *out = '\0';
     return buf;
 }

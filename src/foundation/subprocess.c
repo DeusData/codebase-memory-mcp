@@ -1798,7 +1798,8 @@ static void cbm_posix_reset_child_signals(void) {
     (void)sigprocmask(SIG_SETMASK, &empty, NULL);
 }
 
-/* Close every descriptor >= lowfd in the fork+exec child (#1484).
+/* Close every descriptor >= lowfd in a fork child before exec (#1484): the
+ * subprocess spawn below and the daemon bootstrap grandchild (#2803).
  *
  * The portable answer is a close() per possible descriptor, which costs
  * O(RLIMIT_NOFILE) syscalls: at nofile=524288 that is ~0.8 s between fork and
@@ -1823,11 +1824,22 @@ static void cbm_posix_reset_child_signals(void) {
 #define SYS_close_range 436
 #endif
 
-#ifdef CBM_ENABLE_TEST_SEAMS
+/* Only the close_range path reads this, so it exists only where that path
+ * does: elsewhere it is set but never read, which clang 23 rejects
+ * (-Wunused-but-set-global). */
+#if defined(CBM_ENABLE_TEST_SEAMS) && defined(__linux__) && defined(SYS_close_range)
 static bool g_force_close_range_enosys = false;
 #endif
 
-static cbm_fd_close_strategy_t cbm_posix_close_fds_from(int lowfd, long max_fd) {
+long cbm_posix_fd_close_cap(void) {
+    long max_fd = sysconf(_SC_OPEN_MAX);
+    if (max_fd < 0 || max_fd > 1048576L) {
+        max_fd = 65536L;
+    }
+    return max_fd;
+}
+
+cbm_fd_close_strategy_t cbm_posix_close_fds_from(int lowfd, long max_fd) {
 #if defined(__linux__) && defined(SYS_close_range)
     bool range_unavailable = false;
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -1841,6 +1853,12 @@ static cbm_fd_close_strategy_t cbm_posix_close_fds_from(int lowfd, long max_fd) 
     closefrom(lowfd);
     return CBM_FD_CLOSEFROM;
 #endif
+    /* close() takes an int, so no descriptor lies above INT_MAX. The sweep is
+     * exported, so it clamps here instead of trusting every caller's bound:
+     * an int loop variable must never wrap in a fork child. */
+    if (max_fd > INT_MAX) {
+        max_fd = INT_MAX;
+    }
     for (int fd = lowfd; fd < max_fd; fd++) {
         (void)close(fd);
     }
@@ -1849,7 +1867,11 @@ static cbm_fd_close_strategy_t cbm_posix_close_fds_from(int lowfd, long max_fd) 
 
 #ifdef CBM_ENABLE_TEST_SEAMS
 void cbm_subprocess_force_close_range_enosys_for_testing(bool force) {
+#if defined(__linux__) && defined(SYS_close_range)
     g_force_close_range_enosys = force;
+#else
+    (void)force; /* no close_range path here: the loop is the only strategy */
+#endif
 }
 cbm_fd_close_strategy_t cbm_subprocess_close_fds_from_for_testing(int lowfd, long max_fd) {
     return cbm_posix_close_fds_from(lowfd, max_fd);
@@ -2094,10 +2116,7 @@ static int cbm_subprocess_spawn_posix(cbm_subprocess_t *process) {
     }
     int child_output = stdout_capture >= 0 ? stdout_capture : output;
 
-    long max_fd = sysconf(_SC_OPEN_MAX);
-    if (max_fd < 0 || max_fd > 1048576L) {
-        max_fd = 65536L;
-    }
+    long max_fd = cbm_posix_fd_close_cap();
 
     pid_t pid = -1;
 #ifdef __APPLE__

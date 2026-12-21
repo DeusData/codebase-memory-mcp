@@ -257,6 +257,21 @@ typedef enum {
     CBM_FD_CLOSE_LOOP       /* close() per descriptor up to _SC_OPEN_MAX: O(RLIMIT_NOFILE) */
 } cbm_fd_close_strategy_t;
 
+#ifndef _WIN32
+/* Bound for the close() loop fallback of cbm_posix_close_fds_from():
+ * sysconf(_SC_OPEN_MAX), or 65536 when that is unavailable or above 1048576.
+ * Call it BEFORE fork(): sysconf is not async-signal-safe, and the fork child
+ * of a multi-threaded process may only make async-signal-safe calls. */
+long cbm_posix_fd_close_cap(void);
+
+/* Close every descriptor >= lowfd in a fork child before exec (#1484, #2803):
+ * one close_range(2) syscall on Linux, closefrom() on the BSDs, otherwise a
+ * close() loop up to max_fd (clamped to INT_MAX). Async-signal-safe: no
+ * allocation, no stdio. max_fd is what cbm_posix_fd_close_cap() returned in
+ * the parent. */
+cbm_fd_close_strategy_t cbm_posix_close_fds_from(int lowfd, long max_fd);
+#endif
+
 #if defined(CBM_ENABLE_TEST_SEAMS) && !defined(_WIN32)
 /* Run the child's close-inherited-descriptors step in the CALLING process for
  * descriptors >= lowfd (callers pick a lowfd above everything they need) and

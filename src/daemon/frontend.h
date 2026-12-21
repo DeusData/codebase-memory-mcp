@@ -15,10 +15,7 @@
 typedef struct cbm_daemon_maintenance_monitor cbm_daemon_maintenance_monitor_t;
 
 /* Connection settings replayed when the authenticated daemon is replaced.
- * Background activation
- * from initialize is not restored here.
- * Pointer fields are borrowed for the complete frontend
- * call. */
+ * Pointer fields are borrowed for the complete frontend call. */
 typedef struct {
     cbm_daemon_bootstrap_config_t bootstrap;
     const char *session_root;
@@ -75,6 +72,7 @@ bool cbm_daemon_frontend_test_monitor_waiting(void);
 uint64_t cbm_daemon_frontend_test_monitor_observations(void);
 uint64_t cbm_daemon_frontend_test_worker_observations(void);
 uint64_t cbm_daemon_frontend_test_worker_idle_cycles(void);
+uint64_t cbm_daemon_frontend_test_idle_evictions(void);
 /* Counts matching cancellations marked under the frontend mutex.
  * Tests snapshot this monotonic
  * count before sending a notification. */
@@ -83,6 +81,10 @@ uint64_t cbm_daemon_frontend_test_routed_cancellations(void);
  * settings requests. Recovery tests use distinct connect and startup budgets
  * and compare. */
 uint32_t cbm_daemon_frontend_test_replay_timeout_ms(void);
+/* Milliseconds the maintenance monitor last slept in its no-maintenance
+ * (ABSENT) branch, recorded from the exact value passed to the sleep; zero
+ * until the first idle cycle after reset. Pins the idle probe cadence. */
+uint32_t cbm_daemon_frontend_test_monitor_idle_sleep_ms(void);
 #endif
 
 /* Takes ownership of client and borrows cohort_manager for the complete call.

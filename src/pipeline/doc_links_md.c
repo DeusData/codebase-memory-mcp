@@ -235,7 +235,10 @@ static bool mdr_build_defs(mdr_index_t *x, const cbm_gbuf_t *graph) {
             continue;
         }
         for (int i = 0; i < count && x->ndefs < total; i++) {
-            if (nodes[i]->file_path && nodes[i]->file_path[0]) {
+            /* Names and line ranges are looked up in this list: a node only
+             * typed rules reach is not a candidate (cbm_gbuf_node_name_lookup). */
+            if (nodes[i]->file_path && nodes[i]->file_path[0] &&
+                cbm_gbuf_node_name_lookup(nodes[i])) {
                 x->defs[x->ndefs++] = (mdr_def_t){.file = nodes[i]->file_path, .node = nodes[i]};
             }
         }

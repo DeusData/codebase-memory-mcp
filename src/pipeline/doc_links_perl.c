@@ -244,7 +244,9 @@ static bool pr_index_packages(pr_index_t *ix, const cbm_doclink_build_in_t *in) 
     if (ix->oom) {
         return false;
     }
-    qsort(ix->decls, (size_t)ix->ndecls, sizeof(pr_decl_t), pr_decl_cmp);
+    if (ix->ndecls > SKIP_ONE) {
+        qsort(ix->decls, (size_t)ix->ndecls, sizeof(pr_decl_t), pr_decl_cmp);
+    }
     ix->pkg = cbm_ht_create_in(CBM_MEM_CLASS_OTHER, (uint32_t)(ix->ndecls + SKIP_ONE));
     if (!ix->pkg) {
         return false;
@@ -336,7 +338,7 @@ static const cbm_gbuf_node_t *pr_sub_node(const pr_ctx_t *c, const pr_file_t *f,
     memcpy(qn, f->module_qn, ql);
     qn[ql] = '.';
     memcpy(qn + ql + SKIP_ONE, name, nl + SKIP_ONE);
-    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(c->g, qn);
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_named_by_qn(c->g, qn);
     if (qn != stack) {
         cbm_free(CBM_MEM_CLASS_OTHER, qn);
     }

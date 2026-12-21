@@ -397,9 +397,42 @@ static void match_infra_routes(cbm_gbuf_t *gb) {
     }
 }
 
+/* A client interface method's declared request (Retrofit): an HTTP_CALLS edge
+ * to the Route, with the url_path/method properties a call site's edge carries,
+ * so the endpoint is matched to its server like any other outbound call. */
+static void emit_client_route_call(cbm_gbuf_t *gb, int64_t func_id, const char *path,
+                                   const char *method) {
+    const char *rm = method ? method : "ANY";
+    char route_qn[CBM_ROUTE_QN_SIZE];
+    char cpath[CBM_SZ_256];
+    snprintf(route_qn, sizeof(route_qn), "__route__%s__%s", rm,
+             cbm_route_canon_path(path, cpath, sizeof(cpath)));
+    char esc_m[CBM_SZ_128];
+    cbm_json_escape(esc_m, sizeof(esc_m), rm);
+    char rprops[CBM_SZ_256];
+    (void)snprintf(rprops, sizeof(rprops), "{\"method\":\"%s\"}", esc_m);
+    int64_t route_id = cbm_gbuf_upsert_node(gb, "Route", path, route_qn, "", 0, 0, rprops);
+    char esc_p[CBM_SZ_512];
+    cbm_json_escape(esc_p, sizeof(esc_p), path);
+    char eprops[CBM_SZ_1K];
+    (void)snprintf(eprops, sizeof(eprops),
+                   "{\"callee\":\"%s\",\"url_path\":\"%s\",\"method\":\"%s\"}", esc_m, esc_p,
+                   esc_m);
+    cbm_gbuf_insert_edge(gb, func_id, route_id, "HTTP_CALLS", eprops);
+}
+
 void cbm_pipeline_emit_def_route(cbm_gbuf_t *gb, int64_t func_id, const CBMDefinition *def,
                                  const char *rel) {
+    if (def->client_route_path && def->client_route_path[0]) {
+        emit_client_route_call(gb, func_id, def->client_route_path, def->route_method);
+        return;
+    }
     if (!def->route_path || def->route_path[0] == '\0') {
+        return;
+    }
+    /* A Route shares its QN with the Routes of unmarked handlers: a definition
+     * only typed rules reach adds none, as in ensure_one_decorator_route. */
+    if (cbm_def_props_typed_only(def->extra_props)) {
         return;
     }
     const char *rm = def->route_method ? def->route_method : "ANY";
@@ -443,6 +476,11 @@ static bool extract_json_prop(yyjson_val *root, const char *key, char *buf, size
 static int ensure_one_decorator_route(cbm_gbuf_t *gb, const cbm_gbuf_node_t *func) {
     /* Most nodes carry no route: skip them before parsing their properties. */
     if (!func->properties_json || !strstr(func->properties_json, "\"route_path\"")) {
+        return 0;
+    }
+    /* A Route shares its QN with the Routes of unmarked handlers: a node only
+     * typed rules reach adds none (cbm.h CBM_PROP_TYPED_ONLY). */
+    if (!cbm_gbuf_node_name_lookup(func)) {
         return 0;
     }
 
@@ -554,6 +592,9 @@ static int bridge_funcs_to_prefix(cbm_gbuf_t *gb, const cbm_gbuf_node_t *prefix_
         }
         if (prefix_segs && prefix_segs[0] && !file_has_segments(func->file_path, prefix_segs)) {
             continue;
+        }
+        if (!cbm_gbuf_node_name_lookup(func)) {
+            continue; /* never a node only typed rules reach */
         }
         cbm_gbuf_insert_edge(gb, func->id, prefix_route->id, "HANDLES",
                              "{\"source\":\"prefix_decorator_bridge\"}");
@@ -955,7 +996,8 @@ static void create_grpc_routes(cbm_gbuf_t *gb) {
     int grpc_routes = 0;
     for (int f = 0; f < func_count; f++) {
         const cbm_gbuf_node_t *fn = funcs[f];
-        if (!fn->file_path || !strstr(fn->file_path, ".proto") || !fn->name) {
+        if (!fn->file_path || !strstr(fn->file_path, ".proto") || !fn->name ||
+            !cbm_gbuf_node_name_lookup(fn)) {
             continue;
         }
         const cbm_gbuf_node_t *svc = find_enclosing_service(fn, services, svc_count);
@@ -1251,7 +1293,10 @@ static void sveltekit_file_visitor(const cbm_gbuf_node_t *node, void *userdata) 
                 method = "LOAD";
             }
         }
-        if (!method) {
+        /* The handler is the file's definition of that name: never a node
+         * only typed rules reach (cbm.h CBM_PROP_TYPED_ONLY), such as a
+         * function local to a method body. */
+        if (!method || !cbm_gbuf_node_name_lookup(child)) {
             continue;
         }
 

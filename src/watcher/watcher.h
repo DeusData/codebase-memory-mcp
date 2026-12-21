@@ -75,7 +75,10 @@ void cbm_watcher_set_poll_non_git(cbm_watcher_t *w, bool enabled);
 
 /* Add a project to the watch list. root_path is copied. Returns true only when
  * the physical registration exists (including an identical existing watch).
- * A stopped watcher rejects new registrations. */
+ * Replacing an existing project with a different root_path retires the old
+ * registration generation; if the retired registration still has an index_fn
+ * callback in flight, its completion is rejected and the replacement root is
+ * synchronized on its next poll. A stopped watcher rejects new registrations. */
 bool cbm_watcher_watch(cbm_watcher_t *w, const char *project_name, const char *root_path);
 
 /* Remove a project from the watch list. Any not-yet-admitted callback in the
@@ -120,6 +123,20 @@ cbm_watcher_project_status_t cbm_watcher_project_status(cbm_watcher_t *w, const 
 /* Return the number of projects in the watch list. */
 int cbm_watcher_watch_count(cbm_watcher_t *w);
 
+/* Return the current monotonic registration generation for project_name
+ * (nonzero when physically watched, 0 otherwise). Re-watching the identical
+ * root_path preserves the generation; unwatching or replacing with a different
+ * root_path retires the old generation. Thread-safe. */
+uint64_t cbm_watcher_project_generation(cbm_watcher_t *w, const char *project_name);
+
+/* Return true only when project_name is still physically watched at root_path.
+ * When called from inside an active index_fn callback on the current thread
+ * for the same watcher and project, this also verifies that the callback's own
+ * registration generation has not been retired (ABA-safe even if the project
+ * was unwatched or switched to another root and back). Thread-safe. */
+bool cbm_watcher_registration_is_current(cbm_watcher_t *w, const char *project_name,
+                                         const char *root_path);
+
 /* Return a watched project's consecutive hard-index-failure count, or -1 when
  * it is not watched. Exposed so the failure state machine (increment on a
  * hard error, reset on success) can be asserted directly rather than inferred
@@ -145,6 +162,15 @@ int cbm_watcher_index_failure_count(cbm_watcher_t *w, const char *project_name);
  * otherwise unobservable — cbm_watcher_free frees the same list, so a poll
  * that stopped draining would neither crash nor leak. Test builds only. */
 int cbm_watcher_test_pending_free_count(cbm_watcher_t *w);
+
+/* Test seam: freeze the watcher's monotonic scheduling clock at `ns`
+ * (nonzero), or restore the real clock (0). Process-global; single-threaded
+ * tests only. Lets a test advance time inside index_fn without sleeping. */
+void cbm_watcher_test_set_clock_ns(int64_t ns);
+
+/* Test seam: a project's scheduled next poll (monotonic ns), read under
+ * projects_lock; -1 when it is not watched. */
+int64_t cbm_watcher_test_next_poll_ns(cbm_watcher_t *w, const char *project);
 #endif
 
 /* Per-project watch status, for index_status (#2167). */
@@ -194,6 +220,15 @@ int cbm_watcher_poll_interval_ms(int file_count);
  *
  * Negative inputs are treated as zero. */
 int cbm_watcher_index_backoff_ms(int interval_ms, int consecutive_failures);
+
+/* Return the delay (ms) before the next poll after a SUCCESSFUL re-index that
+ * took `index_elapsed_ms`: max(interval_ms, INDEX_COOLDOWN_FACTOR (3) x
+ * index_elapsed_ms), with the cooldown term capped at INDEX_FAIL_CEILING_MS
+ * (5 min). The caller counts it from when the index finished, so short
+ * rebuilds spend at most ~1/4 of wall time indexing a project; sub-second
+ * indexes keep `interval_ms`.
+ * Never below `interval_ms`; overflow-safe; negative inputs act as zero. */
+int cbm_watcher_success_delay_ms(int interval_ms, int64_t index_elapsed_ms);
 
 /* Classify a stat() errno observed on a watched project root: returns true
  * only for values that mean the root itself is gone (ENOENT, ENOTDIR) and

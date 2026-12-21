@@ -110,10 +110,15 @@ smoke_rmtree() {
 }
 
 # Every platform ships ONE binary, Windows included: a fixture copy is complete
-# with nothing beside it.
+# with nothing beside it. Prefer copy-on-write clones where supported (APFS /
+# Btrfs / XFS) to avoid repeatedly copying ~300 MB binaries during smoke runs.
 copy_smoke_binary() {
   local destination="$1"
-  cp "$BINARY" "$destination"
+  if [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then
+    cp -c "$BINARY" "$destination" 2>/dev/null || cp "$BINARY" "$destination"
+  else
+    cp --reflink=auto "$BINARY" "$destination" 2>/dev/null || cp "$BINARY" "$destination"
+  fi
 }
 
 # A fixture home that belongs to a Claude Code user. An empty ~/.claude is not
@@ -360,6 +365,27 @@ database:
   host: localhost
 YAMLEOF
 
+# An Ansible playbook naming a role, under deploy/ (walked for its
+# configuration files). The playbook extracts no imports of its own: its role
+# edge comes from the Ansible pass, so the semantic pass builds this file's
+# import map from those edges (its slow path), on the sequential route a
+# project this small always takes. Those keys must come from the memory core
+# like the fast path's: libc copies released through the core crashed the
+# index worker of the PRODUCTION build (mimalloc core, macOS), which the unit
+# runner (libc core) cannot see. Phase 2 must report "indexed"; Phase 3 checks
+# that the role import was drawn, so the slow path was reached.
+mkdir -p "$TMPDIR/deploy/roles/web/tasks"
+cat > "$TMPDIR/deploy/site.yml" << 'YAMLEOF'
+- hosts: web
+  roles:
+    - web
+YAMLEOF
+cat > "$TMPDIR/deploy/roles/web/tasks/main.yml" << 'YAMLEOF'
+- name: Install
+  apt:
+    name: nginx
+YAMLEOF
+
 # C++ crash reproduction (#424): a large, templated C++ header. The vendored
 # tree-sitter runtime previously corrupted the heap and SEGV'd mid-parse on
 # large templated C++ in the PRODUCTION build (MI_OVERRIDE=1) — most reliably on
@@ -445,6 +471,23 @@ if [ "$TOTAL" -lt 1 ]; then
   echo "FAIL: search_graph for 'compute' returned 0 results"
   exit 1
 fi
+
+# 3a-ansible: the playbook under deploy/ (Phase 2) drew its role import, so
+# the semantic pass built that file's import map on its slow path. Both ends
+# are matched by name (the playbook's File node, the role's Folder node), like
+# every other check here, so no path separator or prefix enters the match.
+if ! ANSIBLE_IMPORTS=$(cli query_graph --project "$PROJECT" --query \
+    "MATCH (a:File)-[r:IMPORTS]->(b:Folder) WHERE a.name = 'site.yml' AND b.name = 'web' RETURN b.name"); then
+  echo "FAIL: query_graph for the Ansible role import exited non-zero"; cat "$CLI_STDERR"; exit 1
+fi
+ANSIBLE_ROWS=$(echo "$ANSIBLE_IMPORTS" | sed -n 's/^total: //p' | head -1)
+ANSIBLE_ROWS=${ANSIBLE_ROWS:-0}
+if [ "$ANSIBLE_ROWS" -lt 1 ]; then
+  echo "FAIL: the Ansible playbook under deploy/ has no role import"
+  echo "$ANSIBLE_IMPORTS"
+  exit 1
+fi
+echo "OK: Ansible playbook under deploy/ imports its role"
 
 echo ""
 echo "=== Phase 3z: structuredContent carries structure or is absent — never {} and never a copy (#1375, #1522) ==="
@@ -612,6 +655,12 @@ if CBM_CACHE_DIR="$CFG_HOME" "$BINARY" config get totally_bogus_key >/dev/null 2
 fi
 rm -rf "$CFG_HOME"
 echo "OK: config get returns defaults and errors on unknown keys"
+
+# Keep a warm account daemon across Phases 3b-5 (all use the main smoke cache
+# namespace) so ~25 sequential CLI/MCP probes reuse one daemon instead of
+# paying 2-3 s of cold bootstrap + self-image hashing per command. Phases 1b,
+# 2, 3z3, 6-14, 15, and 16 still run cold; retired cleanly before Phase 6.
+"$BINARY" daemon start >/dev/null 2>&1 || true
 
 echo "OK: search_graph found $TOTAL result(s) for 'compute'"
 
@@ -982,8 +1031,8 @@ if ! python3 "$REPO_ROOT/scripts/test_mcp_interactive.py" \
 fi
 echo "OK: clean shutdown"
 
-# 4b: No residual processes (skip on Windows/MSYS2 where pgrep may not work)
-if command -v pgrep &>/dev/null && [ "$(uname)" != "MINGW64_NT" ] 2>/dev/null; then
+# 4b: No residual processes (only when pgrep is available)
+if command -v pgrep &>/dev/null; then
   # Give a moment for any child processes to clean up
   sleep 1
   RESIDUAL=$(pgrep -f "codebase-memory-mcp.*cli" 2>/dev/null | wc -l | tr -d ' \n' || echo "0")
@@ -1152,6 +1201,8 @@ fi
 echo "OK: Content-Length framing works (OpenCode compatible)"
 
 rm -f "$MCP_CL_INPUT" "$MCP_CL_OUTPUT" "$MCP_TOOL_OUTPUT"
+
+retire_account_daemon "phase5-warm-cleanup"
 
 echo ""
 echo "=== Phase 6: CLI subcommands ==="
@@ -1498,6 +1549,7 @@ mkdir -p "$FAKE_HOME/.codebuddy"
 mkdir -p "$FAKE_HOME/.bob/rules"
 mkdir -p "$FAKE_HOME/.pochi"
 mkdir -p "$FAKE_HOME/.rovodev"
+mkdir -p "$FAKE_HOME/.rovo"
 mkdir -p "$FAKE_HOME/.aws/amazonq"
 CUSTOM_KIMI_HOME="$FAKE_HOME/vendor-kimi"
 ROO_CFG="$FAKE_HOME/explicit/roo.json"
@@ -1546,6 +1598,10 @@ ROVO_MCP="$FAKE_HOME/.rovodev/mcp.json"
 ROVO_INSTRUCTIONS="$FAKE_HOME/.rovodev/AGENTS.md"
 ROVO_SKILL="$FAKE_HOME/.rovodev/skills/codebase-memory/SKILL.md"
 ROVO_AGENT="$FAKE_HOME/.rovodev/subagents/codebase-memory.md"
+ROVO_CLI_MCP="$FAKE_HOME/.rovo/mcp.json"
+ROVO_CLI_INSTRUCTIONS="$FAKE_HOME/.rovo/AGENTS.md"
+ROVO_CLI_SKILL="$FAKE_HOME/.rovo/skills/codebase-memory/SKILL.md"
+ROVO_CLI_AGENT="$FAKE_HOME/.rovo/subagents/codebase-memory.md"
 AMAZON_Q_MCP="$FAKE_HOME/.aws/amazonq/default.json"
 mkdir -p "$GITLAB_DIR" "$(dirname "$GITLAB_HOOKS")" "$DEVIN_DIR"
 mkdir -p "$FAKE_HOME/.local/bin"
@@ -1593,6 +1649,7 @@ echo '# Personal Bob guidance' > "$BOB_RULE"
 printf '{\n  // Personal Pochi setting\n  "keep": "pochi"\n}\n' > "$POCHI_MCP"
 echo '# Personal Pochi guidance' > "$POCHI_INSTRUCTIONS"
 echo '# Personal Rovo guidance' > "$ROVO_INSTRUCTIONS"
+echo '# Personal Rovo CLI guidance' > "$ROVO_CLI_INSTRUCTIONS"
 
 # Run install — override platform config dirs so cbm_app_config_dir() and
 # cbm_app_local_dir() resolve to FAKE_HOME paths on all platforms.
@@ -1862,6 +1919,25 @@ if ! grep -q 'hook-augment' "$GATE_SCRIPT"; then
   exit 1
 fi
 echo "OK 8e: shim installed, non-blocking, delegates to hook-augment"
+
+HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" APPDATA="$FAKE_HOME/AppData/Roaming" LOCALAPPDATA="$FAKE_HOME/AppData/Local" PATH="$FAKE_HOME/.local/bin:$PATH" \
+  "$BINARY" install --no-hooks --skip-binary --clients=claude -y >/dev/null
+# Claude hooks are registered shell-free (#1733): 'hook-augment' is the owned
+# marker; the shim names only cover legacy shell registrations.
+if grep -qE 'hook-augment|cbm-(code-discovery-gate|session-reminder|subagent-reminder)' "$FAKE_HOME/.claude/settings.json" 2>/dev/null ||
+   [ -e "$GATE_SCRIPT" ] ||
+   ! grep -q 'codebase-memory-mcp' "$FAKE_HOME/.claude.json" 2>/dev/null; then
+  echo "FAIL 8e-i: --no-hooks did not remove owned Claude hooks while preserving MCP"
+  exit 1
+fi
+HOME="$FAKE_HOME" XDG_CONFIG_HOME="$FAKE_HOME/.config" APPDATA="$FAKE_HOME/AppData/Roaming" LOCALAPPDATA="$FAKE_HOME/AppData/Local" PATH="$FAKE_HOME/.local/bin:$PATH" \
+  "$BINARY" install --hooks --skip-binary --clients=claude -y >/dev/null
+if ! grep -q 'hook-augment' "$FAKE_HOME/.claude/settings.json" 2>/dev/null ||
+   [ ! -e "$GATE_SCRIPT" ]; then
+  echo "FAIL 8e-i: --hooks did not restore owned Claude hooks"
+  exit 1
+fi
+echo "OK 8e-i: Claude hook opt-out and re-enable preserve MCP"
 
 # 8f-8h: Codex TOML
 if ! grep -q '\[mcp_servers.codebase-memory-mcp\]' "$FAKE_HOME/.codex/config.toml"; then
@@ -2211,15 +2287,17 @@ if [ "$ENABLED" = "False" ]; then
   exit 1
 fi
 echo "OK 8w: OpenClaw MCP (client-default enabled policy preserved)"
-for OPENCLAW_CONTEXT in \
-  "$FAKE_HOME/.openclaw/workspace/AGENTS.md" \
-  "$FAKE_HOME/.openclaw/workspace/TOOLS.md"; do
-  if ! grep -q '^## Codebase Knowledge Graph (codebase-memory-mcp)$' "$OPENCLAW_CONTEXT" 2>/dev/null ||
-     ! grep -q 'subagent' "$OPENCLAW_CONTEXT" 2>/dev/null; then
-    echo "FAIL 8w-i: OpenClaw durable context missing in $OPENCLAW_CONTEXT"
-    exit 1
-  fi
-done
+OPENCLAW_CONTEXT="$FAKE_HOME/.openclaw/workspace/AGENTS.md"
+if ! grep -q '^## Codebase Knowledge Graph (codebase-memory-mcp)$' "$OPENCLAW_CONTEXT" 2>/dev/null ||
+   ! grep -q 'subagent' "$OPENCLAW_CONTEXT" 2>/dev/null; then
+  echo "FAIL 8w-i: OpenClaw durable context missing in $OPENCLAW_CONTEXT"
+  exit 1
+fi
+# OpenClaw retired TOOLS.md (#3298): install must not write the block there.
+if grep -q 'codebase-memory-mcp:start' "$FAKE_HOME/.openclaw/workspace/TOOLS.md" 2>/dev/null; then
+  echo "FAIL 8w-i: OpenClaw install wrote the retired TOOLS.md"
+  exit 1
+fi
 OPENCLAW_COMPACTION=$(json_get "$FAKE_HOME/.openclaw/openclaw.json" "str('Codebase Knowledge Graph (codebase-memory-mcp)' in d['agents']['defaults']['compaction']['postCompactionSections'])")
 if [ "$OPENCLAW_COMPACTION" != "True" ]; then
   echo "FAIL 8w-i: OpenClaw compaction reinjection missing"
@@ -2953,6 +3031,22 @@ if ! path_match "$ROVO_CMD" "$SELF_PATH" ||
 fi
 echo "OK 8au: Rovo MCP + global memory + skill/handoff agent"
 
+# 8au-i: Rovo CLI reads the same files from ~/.rovo and ignores ~/.rovodev, so
+# it gets its own copy of each. Its event hooks would live in ~/.rovo/config.yml,
+# which install must not create.
+ROVO_CLI_CMD=$(json_get "$ROVO_CLI_MCP" "d['mcpServers']['codebase-memory-mcp']['command']")
+if ! path_match "$ROVO_CLI_CMD" "$SELF_PATH" ||
+   ! grep -q '^# Personal Rovo CLI guidance$' "$ROVO_CLI_INSTRUCTIONS" 2>/dev/null ||
+   ! grep -q 'search_graph' "$ROVO_CLI_INSTRUCTIONS" 2>/dev/null ||
+   ! grep -q 'Sessions and Subagents' "$ROVO_CLI_SKILL" 2>/dev/null ||
+   ! grep -q 'parent agent' "$ROVO_CLI_AGENT" 2>/dev/null ||
+   [ -e "$FAKE_HOME/.rovo/hooks.json" ] ||
+   [ -e "$FAKE_HOME/.rovo/config.yml" ]; then
+  echo "FAIL 8au-i: Rovo CLI MCP, global memory, skill, or handoff agent under ~/.rovo is incomplete"
+  exit 1
+fi
+echo "OK 8au-i: Rovo CLI MCP + global memory + skill/handoff agent under ~/.rovo"
+
 # 8av: The dedicated Amazon Q IDE page uses root default.json. Existing
 # agents/default.json and mcp.json remain compatibility fallbacks.
 AMAZON_Q_CMD=$(json_get "$AMAZON_Q_MCP" "d['mcpServers']['codebase-memory-mcp']['command']")
@@ -2992,6 +3086,7 @@ assert_tier_profile_set "Qoder" "$FAKE_HOME/.qoder/agents" ".md" "direct"
 assert_tier_profile_set "CodeBuddy" "$FAKE_HOME/.codebuddy/agents" ".md" "direct"
 assert_tier_profile_set "Pochi" "$FAKE_HOME/.pochi/agents" ".md" "handoff"
 assert_tier_profile_set "Rovo" "$FAKE_HOME/.rovodev/subagents" ".md" "handoff"
+assert_tier_profile_set "Rovo CLI" "$FAKE_HOME/.rovo/subagents" ".md" "handoff"
 assert_tier_profile_set "Grok" "$FAKE_HOME/.grok/agents" ".md" "direct"
 echo "OK 8aw: all supported Scout/Verify/Auditor profile sets"
 
@@ -3176,6 +3271,7 @@ for SPEC in \
   "$BOB_SHELL_MCP|mcpServers" \
   "$JUNIE_MCP|mcpServers" \
   "$ROVO_MCP|mcpServers" \
+  "$ROVO_CLI_MCP|mcpServers" \
   "$AMAZON_Q_MCP|mcpServers" \
   "$ROO_CFG|mcpServers" \
   "$FAKE_HOME/.openhands/mcp.json|mcpServers" \
@@ -3315,6 +3411,7 @@ for CONTEXT_FILE in \
   "$BOB_RULE" \
   "$POCHI_INSTRUCTIONS" \
   "$ROVO_INSTRUCTIONS" \
+  "$ROVO_CLI_INSTRUCTIONS" \
   "$CUSTOM_KIMI_HOME/AGENTS.md" \
   "$PI_INSTRUCTIONS"; do
   if grep -q 'codebase-memory-mcp:start' "$CONTEXT_FILE" 2>/dev/null; then
@@ -3330,7 +3427,8 @@ if ! grep -q '^# Personal Devin guidance$' "$DEVIN_INSTRUCTIONS" 2>/dev/null ||
    ! grep -q '^# Personal CodeBuddy guidance$' "$CODEBUDDY_INSTRUCTIONS" 2>/dev/null ||
    ! grep -q '^# Personal Bob guidance$' "$BOB_RULE" 2>/dev/null ||
    ! grep -q '^# Personal Pochi guidance$' "$POCHI_INSTRUCTIONS" 2>/dev/null ||
-   ! grep -q '^# Personal Rovo guidance$' "$ROVO_INSTRUCTIONS" 2>/dev/null; then
+   ! grep -q '^# Personal Rovo guidance$' "$ROVO_INSTRUCTIONS" 2>/dev/null ||
+   ! grep -q '^# Personal Rovo CLI guidance$' "$ROVO_CLI_INSTRUCTIONS" 2>/dev/null; then
   echo "FAIL 9m-i: uninstall lost foreign durable instructions"
   exit 1
 fi
@@ -3345,6 +3443,7 @@ if [ -d "$FAKE_HOME/.claude/skills/codebase-memory" ] ||
    [ -d "$FAKE_HOME/.pi/agent/skills/codebase-memory" ] ||
    [ -d "$FAKE_HOME/.junie/skills/codebase-memory" ] ||
    [ -d "$FAKE_HOME/.rovodev/skills/codebase-memory" ] ||
+   [ -d "$FAKE_HOME/.rovo/skills/codebase-memory" ] ||
    [ -d "$FAKE_HOME/.copilot/skills/codebase-memory" ] ||
    [ -d "$FAKE_HOME/.vibe/skills/codebase-memory" ] ||
    [ -d "$FAKE_HOME/.grok/skills/codebase-memory" ] ||
@@ -3355,6 +3454,7 @@ if [ -d "$FAKE_HOME/.claude/skills/codebase-memory" ] ||
    [ -e "$QODER_AGENT" ] ||
    [ -e "$JUNIE_AGENT" ] ||
    [ -e "$ROVO_AGENT" ] ||
+   [ -e "$ROVO_CLI_AGENT" ] ||
    [ -e "$KIRO_AGENT" ] ||
    [ -e "$CLAUDE_AGENT" ] ||
    [ -e "$FACTORY_AGENT" ] ||
@@ -3391,6 +3491,7 @@ assert_tier_profile_set_removed "Qoder" "$FAKE_HOME/.qoder/agents" ".md"
 assert_tier_profile_set_removed "CodeBuddy" "$FAKE_HOME/.codebuddy/agents" ".md"
 assert_tier_profile_set_removed "Pochi" "$FAKE_HOME/.pochi/agents" ".md"
 assert_tier_profile_set_removed "Rovo" "$FAKE_HOME/.rovodev/subagents" ".md"
+assert_tier_profile_set_removed "Rovo CLI" "$FAKE_HOME/.rovo/subagents" ".md"
 echo "OK 9n-i: all owned Scout/Verify/Auditor profile sets removed"
 
 echo ""
@@ -3513,14 +3614,12 @@ retire_account_daemon "9b-8-cleanup"
 smoke_rmtree "$DBL_HOME"
 
 # 9b-9: Non-interactive update must not hang (no variant prompt exists since #1538)
-if [ "$(uname -s)" != "MINGW64_NT" ] 2>/dev/null; then
-  NONINT_OUT=$(echo "" | "$BINARY" update --dry-run 2>&1) || true
-  if echo "$NONINT_OUT" | grep -qi 'terminal\|requires.*flag\|error'; then
-    echo "OK 9b-9: non-interactive update fails with clear error"
-  else
-    # Dry-run may still complete if no variant prompt needed
-    echo "OK 9b-9: non-interactive update handled gracefully"
-  fi
+NONINT_OUT=$(echo "" | "$BINARY" update --dry-run 2>&1) || true
+if echo "$NONINT_OUT" | grep -qi 'terminal\|requires.*flag\|error'; then
+  echo "OK 9b-9: non-interactive update fails with clear error"
+else
+  # Dry-run may still complete if no variant prompt needed
+  echo "OK 9b-9: non-interactive update handled gracefully"
 fi
 
 retire_account_daemon "9-cleanup"
@@ -3693,18 +3792,11 @@ if [ -n "${SMOKE_DOWNLOAD_URL:-}" ]; then
   # copy is immediately able to render and remove its own integrations.
   if [[ "$BINARY" == *.exe ]]; then
     cp "$BINARY" "$UPDATE_HOME/.local/bin/codebase-memory-mcp.exe"
-    mkdir -p "$UPDATE_HOME/retired-install"
-    cp "$BINARY" "$UPDATE_HOME/retired-install/codebase-memory-mcp.exe"
   else
-    cp "$BINARY" "$UPDATE_HOME/.local/bin/codebase-memory-mcp"
+    copy_smoke_binary "$UPDATE_HOME/.local/bin/codebase-memory-mcp"
     chmod 755 "$UPDATE_HOME/.local/bin/codebase-memory-mcp"
-    mkdir -p "$UPDATE_HOME/retired-install"
-    cp "$BINARY" "$UPDATE_HOME/retired-install/codebase-memory-mcp"
-    chmod 755 "$UPDATE_HOME/retired-install/codebase-memory-mcp"
     if [ "$(uname -s)" = "Darwin" ]; then
       codesign --sign - --force "$UPDATE_HOME/.local/bin/codebase-memory-mcp" 2>/dev/null || true
-      codesign --sign - --force "$UPDATE_HOME/retired-install/codebase-memory-mcp" \
-        2>/dev/null || true
     fi
   fi
 
@@ -4166,30 +4258,58 @@ UI_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0
 # the UI does not pin the process, so stdio EOF ends it cleanly (rc=0) before
 # the poll can see it serve — the drive-listing guard holds a pipe for the
 # same reason. Equals-form flags match that guard's proven invocation.
-sleep 300 | "$BINARY" --ui=true --port="$UI_PORT" > /dev/null 2>&1 &
+# Track the stdin-holder sleep PID so cleanup stops it immediately instead of
+# leaving `wait "$UI_PID"` blocked for the full 300 s sleep after the server
+# exits or is killed.
+UI_SLEEP_PID_FILE=$(smoke_mktemp_file)
+UI_STDERR_FILE=$(smoke_mktemp_file)
+rm -f "$UI_SLEEP_PID_FILE"
+(
+  sleep 300 &
+  echo "$!" > "$UI_SLEEP_PID_FILE"
+  wait
+) | "$BINARY" --ui=true --port="$UI_PORT" > /dev/null 2>"$UI_STDERR_FILE" &
 UI_PID=$!
-# Readiness poll instead of a fixed sleep: SKIP is legitimate ONLY when the
-# process exited (the documented no-embedded-assets case); a slow start on a
-# loaded runner must not masquerade as it. The UI binds ~6s after launch even
-# on a fast host (measured against the release artifact), so the window
-# matches the drive-listing guard's 25s, not a 10s sprint.
+
+stop_ui_server() {
+  kill "$UI_PID" 2>/dev/null || true
+  if [ -s "$UI_SLEEP_PID_FILE" ]; then
+    kill "$(cat "$UI_SLEEP_PID_FILE")" 2>/dev/null || true
+  fi
+  wait "$UI_PID" 2>/dev/null || true
+  rm -f "$UI_SLEEP_PID_FILE" "$UI_STDERR_FILE"
+}
+
+# Readiness poll with a real 30 s wall-clock deadline (not an iteration count:
+# on Windows a refused localhost connect takes ~2 s, turning 150 iterations
+# into 300 s). SKIP is legitimate ONLY when the process exited or serves no
+# embedded UI; a slow start on a loaded runner still gets the full 30 s window.
+# When SMOKE_REQUIRE_UI != 1 and the binary already logged that it was built
+# without UI support, stop polling immediately instead of waiting out 30 s.
 UI_READY=0
-for _ in $(seq 1 150); do
+UI_DEADLINE=$((SECONDS + 30))
+while [ "$SECONDS" -lt "$UI_DEADLINE" ]; do
   if ! kill -0 "$UI_PID" 2>/dev/null; then break; fi
-  if curl --noproxy '*' -sf "http://127.0.0.1:$UI_PORT/" -o /dev/null 2>/dev/null; then UI_READY=1; break; fi
+  if [ "$SMOKE_REQUIRE_UI" != "1" ] && grep -qi "without UI support" "$UI_STDERR_FILE" 2>/dev/null; then
+    break
+  fi
+  if curl --noproxy '*' --connect-timeout 1 --max-time 2 -sf "http://127.0.0.1:$UI_PORT/" -o /dev/null 2>/dev/null; then UI_READY=1; break; fi
   sleep 0.2
 done
 
 if [ "$UI_READY" -eq 1 ] || kill -0 "$UI_PID" 2>/dev/null; then
   # 15a: GET / returns 200 with HTML content
-  UI_BODY=$(curl --noproxy '*' -sf "http://127.0.0.1:$UI_PORT/" 2>/dev/null || echo "")
+  UI_BODY=$(curl --noproxy '*' --connect-timeout 1 --max-time 2 -sf "http://127.0.0.1:$UI_PORT/" 2>/dev/null || echo "")
   if echo "$UI_BODY" | grep -qi "<html"; then
     echo "OK 15a: UI serves HTML at /"
   elif [ -z "$UI_BODY" ]; then
+    if [ "$SMOKE_REQUIRE_UI" = "1" ]; then
+      stop_ui_server
+    fi
     smoke_ui_missing "15a" "UI not reachable (binary may not have embedded assets)"
   else
     echo "FAIL 15a: UI root did not return HTML"
-    kill "$UI_PID" 2>/dev/null || true
+    stop_ui_server
     exit 1
   fi
 
@@ -4198,20 +4318,23 @@ if [ "$UI_READY" -eq 1 ] || kill -0 "$UI_PID" 2>/dev/null; then
   # old probe POSTed an MCP initialize at /rpc, but the UI's /rpc speaks the
   # UI's own narrow query protocol, not MCP — the probe asserted a request
   # the endpoint never answered; protocol depth belongs to the UI guards.)
-  RPC_BODY=$(curl --noproxy '*' -sf "http://127.0.0.1:$UI_PORT/api/ui-config" 2>/dev/null || echo "")
+  RPC_BODY=$(curl --noproxy '*' --connect-timeout 1 --max-time 2 -sf "http://127.0.0.1:$UI_PORT/api/ui-config" 2>/dev/null || echo "")
   if echo "$RPC_BODY" | grep -q "{"; then
     echo "OK 15b: /api/ui-config returns JSON"
   elif [ -z "$RPC_BODY" ]; then
+    if [ "$SMOKE_REQUIRE_UI" = "1" ]; then
+      stop_ui_server
+    fi
     smoke_ui_missing "15b" "/api/ui-config not reachable"
   else
     echo "FAIL 15b: /api/ui-config did not return JSON"
-    kill "$UI_PID" 2>/dev/null || true
+    stop_ui_server
     exit 1
   fi
 
-  kill "$UI_PID" 2>/dev/null || true
-  wait "$UI_PID" 2>/dev/null || true
+  stop_ui_server
 else
+  stop_ui_server
   smoke_ui_missing "Phase 15" "binary exited immediately (no UI assets embedded)"
 fi
 
