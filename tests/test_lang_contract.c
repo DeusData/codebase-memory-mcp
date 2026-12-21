@@ -2038,6 +2038,40 @@ TEST(contract_edge_commonjs_destructured_require_resolves_issue3406) {
     PASS();
 }
 
+/* #3446: a function assigned anonymously to `module.exports` is a Function named
+ * `<module.exports>` in its own file, and a bare call through a module-level
+ * relative `require` of that file joins it under any local name. Neither the
+ * require itself nor a call through a parameter of the same name is a call. */
+TEST(contract_edge_commonjs_anonymous_module_exports_issue3446) {
+    LangProj lp;
+    static const LangFile f[] = {
+        {"src/wrap.js", "module.exports = x => [x];\n"},
+        {"src/wrapfn.js", "module.exports = function (x) {\n  return x;\n};\n"},
+        {"src/caller.js", "const convert = require('./wrap');\n"
+                          "const apply = require('./wrapfn');\n"
+                          "function run(x) { return convert(x); }\n"
+                          "function runFn(x) { return apply(x); }\n"
+                          "function shadow(convert) { return convert(1); }\n"}};
+    cbm_store_t *store = lang_index_files(&lp, f, 3);
+    ASSERT_TRUE(store != NULL);
+    int arrow = calls_pair_count(store, lp.project, ".caller.run", "Function",
+                                 ".src.wrap.<module.exports>");
+    int fn = calls_pair_count(store, lp.project, ".caller.runFn", "Function",
+                              ".src.wrapfn.<module.exports>");
+    int shadowed = calls_pair_count(store, lp.project, ".caller.shadow", "Function", NULL);
+    int file_level = calls_pair_count(store, lp.project, ".src.caller", "Function", NULL);
+    if (arrow != 1 || fn != 1 || shadowed != 0 || file_level != 0) {
+        fprintf(stderr, "  [3446] FAIL arrow=%d fn=%d shadowed=%d file_level=%d\n", arrow, fn,
+                shadowed, file_level);
+    }
+    ASSERT_EQ(arrow, 1);
+    ASSERT_EQ(fn, 1);
+    ASSERT_EQ(shadowed, 0);
+    ASSERT_EQ(file_level, 0);
+    lang_cleanup(&lp, store);
+    PASS();
+}
+
 /* DEPENDS_ON — Helm Chart.yaml `dependencies:` -> per-dependency Chart node.
  * Basename must be exactly "Chart.yaml"; pass_k8s runs in both pipeline paths. */
 TEST(contract_edge_depends_on) {
@@ -2279,6 +2313,7 @@ SUITE(lang_contract) {
     RUN_TEST(contract_edge_infra_routes_from_endpoint_key_spellings);
     RUN_TEST(contract_edge_commonjs_require_call_resolves_issue871);
     RUN_TEST(contract_edge_commonjs_destructured_require_resolves_issue3406);
+    RUN_TEST(contract_edge_commonjs_anonymous_module_exports_issue3446);
     RUN_TEST(contract_edge_depends_on);
     RUN_TEST(contract_edge_parallel_service_edges);
     RUN_TEST(contract_edge_file_changes_with);

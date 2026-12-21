@@ -383,7 +383,8 @@ static bool cbm_js_name_is_junk(const char *name) {
      * identifiers — all real definitions. What remains ({…} patterns, numeric
      * literals, parenthesised types, `...rest`) is a token, not a name. */
     bool member_key_start = c == '[' || c == '"' || c == '\'' || c == '\\';
-    return !identifier_start && !member_key_start;
+    /* #3446: the one synthesized name, of an anonymous `module.exports` function. */
+    return !identifier_start && !member_key_start && strcmp(name, CBM_CJS_EXPORTS_NAME) != 0;
 }
 
 void cbm_defs_push(CBMDefArray *arr, CBMArena *a, CBMDefinition def) {

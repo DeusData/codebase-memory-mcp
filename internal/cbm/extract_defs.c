@@ -866,6 +866,43 @@ static TSNode resolve_toplevel_arrow_name(TSNode node, const char *kind) {
     return null_node;
 }
 
+/* #3446: an anonymous function written directly as the value of a top-level
+ * `module.exports = ...` statement is named by the assignment's left side.
+ * cbm_func_name_node_text spells it `<module.exports>`, for the definition and
+ * the call scope alike. The lengths keep every other `a.b = function` unnamed
+ * here, as before; the text check is in cbm_func_name_node_text. */
+static TSNode resolve_cjs_module_exports_name(TSNode node, const char *kind) {
+    TSNode null_node = {0};
+    if (strcmp(kind, "arrow_function") != 0 && strcmp(kind, "function_expression") != 0) {
+        return null_node;
+    }
+    TSNode assign = ts_node_parent(node);
+    if (ts_node_is_null(assign) || strcmp(ts_node_type(assign), "assignment_expression") != 0 ||
+        !ts_node_eq(ts_node_child_by_field_name(assign, TS_FIELD("right")), node)) {
+        return null_node;
+    }
+    TSNode stmt = ts_node_parent(assign);
+    TSNode prog = ts_node_is_null(stmt) ? stmt : ts_node_parent(stmt);
+    if (ts_node_is_null(prog) || strcmp(ts_node_type(stmt), "expression_statement") != 0 ||
+        strcmp(ts_node_type(prog), "program") != 0) {
+        return null_node;
+    }
+    TSNode left = ts_node_child_by_field_name(assign, TS_FIELD("left"));
+    if (ts_node_is_null(left) || strcmp(ts_node_type(left), "member_expression") != 0) {
+        return null_node;
+    }
+    TSNode obj = ts_node_child_by_field_name(left, TS_FIELD("object"));
+    TSNode prop = ts_node_child_by_field_name(left, TS_FIELD("property"));
+    if (ts_node_is_null(obj) || ts_node_is_null(prop) ||
+        strcmp(ts_node_type(obj), "identifier") != 0 ||
+        strcmp(ts_node_type(prop), "property_identifier") != 0 ||
+        ts_node_end_byte(obj) - ts_node_start_byte(obj) != strlen("module") ||
+        ts_node_end_byte(prop) - ts_node_start_byte(prop) != strlen("exports")) {
+        return null_node;
+    }
+    return left;
+}
+
 // Try C/C++/CUDA/GLSL function_definition declarator name or template unwrap.
 static TSNode resolve_func_name_c_family(TSNode *node_ptr, CBMLanguage lang, const char *kind) {
     if ((lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) &&
@@ -1410,6 +1447,10 @@ TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang) {
 
         {
             TSNode r = resolve_toplevel_arrow_name(node, kind);
+            if (!ts_node_is_null(r)) {
+                return r;
+            }
+            r = resolve_cjs_module_exports_name(node, kind);
             if (!ts_node_is_null(r)) {
                 return r;
             }

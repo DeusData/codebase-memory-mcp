@@ -313,9 +313,18 @@ bool cbm_registry_resolve_require_member(const cbm_registry_t *r, const CBMCall 
                                          CBMLanguage lang, const CBMImportArray *imports,
                                          const char **import_map_keys, const char **import_map_vals,
                                          int import_map_count, cbm_resolution_t *res);
+/* JS/TS #3446: a bare callee a whole-module import (`const c = require('./x')`)
+ * binds is x's CBM_CJS_EXPORTS_NAME Function when x defines one. True, with the
+ * answer in `res`, only then; false for a callee a parameter shadows. */
+bool cbm_registry_resolve_require_exports(const cbm_registry_t *r, const CBMCall *call,
+                                          CBMLanguage lang, const CBMImportArray *imports,
+                                          const char **import_map_keys,
+                                          const char **import_map_vals, int import_map_count,
+                                          cbm_resolution_t *res);
 /* The one binding-precedence choice of BOTH call resolvers, before generic name
- * resolution: the require-member answer when it claims the call, otherwise
- * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope. */
+ * resolution: the require-member answer when it claims the call, then the
+ * require-exports one, otherwise cbm_registry_resolve_call_scoped on the call's
+ * callee and enclosing scope. */
 cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const CBMCall *call,
                                                  const char *module_qn,
                                                  const char **import_map_keys,

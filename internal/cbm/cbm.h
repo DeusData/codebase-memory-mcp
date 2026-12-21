@@ -606,6 +606,11 @@ typedef enum {
     CBM_IMPORT_KIND_HTML_URL, // HTML src/href attribute, not an inline JS import
 } CBMImportKind;
 
+/* #3446: the name of the Function an anonymous `module.exports = function…` or
+ * `= (…) => …` at the top of a JS/TS file defines. A call through a whole-module
+ * `require` of that file binds it under any local name. */
+#define CBM_CJS_EXPORTS_NAME "<module.exports>"
+
 typedef struct {
     /* JS/TS: the statement binds no local name (side-effect `import './x'`,
      * re-export, bare `require('x').y`), so local_name is the path's last segment,
