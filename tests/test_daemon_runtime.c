@@ -978,6 +978,19 @@ static void *runtime_application_client_connect_thread(void *opaque) {
     return NULL;
 }
 
+static atomic_bool runtime_eviction_hook_entered;
+static atomic_bool runtime_eviction_hook_release;
+
+static void runtime_eviction_pending_hook(cbm_daemon_runtime_hello_point_t point) {
+    if (point != CBM_DAEMON_RUNTIME_HELLO_POINT_DAEMON_EVICTING ||
+        atomic_exchange(&runtime_eviction_hook_entered, true)) {
+        return;
+    }
+    while (!atomic_load(&runtime_eviction_hook_release)) {
+        cbm_usleep(1000);
+    }
+}
+
 static void runtime_application_request_cancel(
     void *opaque, cbm_daemon_runtime_application_session_t *opaque_session,
     cbm_daemon_runtime_application_token_t request_token) {
@@ -1280,6 +1293,8 @@ static bool runtime_test_fixture_start_failed(const char *tag, const char *stage
 }
 
 static bool runtime_test_fixture_permanent = false;
+static bool runtime_test_fixture_reserve_control_connection;
+static bool runtime_test_fixture_evict_idle_on_capacity;
 
 typedef struct {
     cbm_version_cohort_manager_t *manager;
@@ -1355,6 +1370,8 @@ static bool runtime_test_fixture_start_configured(
         /* Default false: every teardown-latency fixture depends on prompt
          * last-client-exit. Only the permanent-lifecycle tests flip this. */
         .permanent = runtime_test_fixture_permanent,
+        .reserve_control_connection = runtime_test_fixture_reserve_control_connection,
+        .evict_idle_on_capacity = runtime_test_fixture_evict_idle_on_capacity,
     };
     if (application) {
         config.application = *application;
@@ -1534,6 +1551,14 @@ static bool runtime_test_fixture_start_application(runtime_test_fixture_t *fixtu
                                                    runtime_application_context_t *context) {
     cbm_daemon_runtime_application_callbacks_t application = runtime_application_callbacks(context);
     return runtime_test_fixture_start_configured(fixture, tag, identity, 8, 5000, &application);
+}
+
+static bool runtime_test_fixture_start_application_limited(
+    runtime_test_fixture_t *fixture, const char *tag, const cbm_daemon_build_identity_t *identity,
+    runtime_application_context_t *context, uint32_t max_clients) {
+    cbm_daemon_runtime_application_callbacks_t application = runtime_application_callbacks(context);
+    return runtime_test_fixture_start_configured(fixture, tag, identity, max_clients, 5000,
+                                                 &application);
 }
 
 static void runtime_test_fixture_finish(runtime_test_fixture_t *fixture) {
@@ -2426,6 +2451,145 @@ TEST(daemon_runtime_verified_peer_copy_is_hashed_once_issue1955) {
     ASSERT_TRUE(owner_closed);
     ASSERT_EQ(admitted, ADMISSIONS);
     ASSERT_EQ(hashes, 1);
+    PASS();
+}
+
+typedef enum {
+    RUNTIME_TEST_HELLO_ADMITTED,
+    RUNTIME_TEST_HELLO_REJECTED_MISMATCH,
+    RUNTIME_TEST_HELLO_OTHER,
+} runtime_test_hello_outcome_t;
+
+/* One HELLO whose full peer-image hash yields `digest`, with the post-hash
+ * identity re-check failing when fail_recheck is set. The fingerprint cache is
+ * reset on both sides: the in-process peer is this process, so its stubbed
+ * digest would otherwise be cached as this image's own. */
+static runtime_test_hello_outcome_t runtime_test_hello_with_peer_digest(
+    const runtime_test_fixture_t *fixture, const cbm_daemon_build_identity_t *identity,
+    const char *digest, bool fail_recheck) {
+    cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+    cbm_daemon_runtime_fingerprint_cache_set_hash_stub_for_testing(digest);
+    cbm_daemon_runtime_fail_image_recheck_after_hash_for_testing(fail_recheck);
+    cbm_daemon_runtime_connect_result_t result = {0};
+    cbm_daemon_runtime_client_t *client = cbm_daemon_runtime_client_connect(
+        fixture->endpoint, identity, RUNTIME_TEST_TIMEOUT_MS, &result);
+    cbm_daemon_runtime_fail_image_recheck_after_hash_for_testing(false);
+    cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
+    if (client) {
+        bool accepted = result.status == CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED;
+        bool closed = cbm_daemon_runtime_client_close(client, RUNTIME_TEST_TIMEOUT_MS);
+        return accepted && closed ? RUNTIME_TEST_HELLO_ADMITTED : RUNTIME_TEST_HELLO_OTHER;
+    }
+    return result.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED &&
+                   strstr(result.message, "fingerprint_mismatch") != NULL
+               ? RUNTIME_TEST_HELLO_REJECTED_MISMATCH
+               : RUNTIME_TEST_HELLO_OTHER;
+}
+
+/* runtime_peer_image_verify hashes the peer's image and then re-checks that
+ * the peer still runs that same image. A digest that was read and differs from
+ * this build is a fingerprint_mismatch rejection whatever that re-check
+ * concludes; an image that matched before its re-check failed stays
+ * admissible (#1539) exactly as before. The in-process peer is this process,
+ * so the seams stand in for it: distinct_copy forces the full hash, the hash
+ * stub decides the digest, and the re-check seam fails the post-hash re-check. */
+TEST(daemon_runtime_peer_image_mismatch_stays_rejected_when_recheck_fails) {
+    static const char other_build[CBM_DAEMON_BUILD_FINGERPRINT_SIZE] =
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    char own_build[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
+    snprintf(own_build, sizeof(own_build), "%s", runtime_test_self_build());
+    cbm_daemon_build_identity_t identity = runtime_test_identity("2.4.0", own_build);
+    runtime_test_fixture_t fixture;
+    bool started = runtime_test_fixture_start(&fixture, "image-recheck", &identity);
+    /* An owner session keeps the ephemeral generation alive across the
+     * sequential HELLOs below; it connects through the active-image fast path
+     * before any seam is armed. */
+    cbm_daemon_runtime_connect_result_t owner_result = {0};
+    cbm_daemon_runtime_client_t *owner =
+        started ? cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                    RUNTIME_TEST_TIMEOUT_MS, &owner_result)
+                : NULL;
+    runtime_test_hello_outcome_t intact = RUNTIME_TEST_HELLO_OTHER;
+    runtime_test_hello_outcome_t mismatch_recheck_failed = RUNTIME_TEST_HELLO_OTHER;
+    runtime_test_hello_outcome_t match_recheck_failed = RUNTIME_TEST_HELLO_OTHER;
+
+    cbm_daemon_runtime_force_peer_image_distinct_copy_for_testing(true);
+    if (owner) {
+        /* Control: a differing digest with the re-check intact is rejected. */
+        intact = runtime_test_hello_with_peer_digest(&fixture, &identity, other_build, false);
+        mismatch_recheck_failed =
+            runtime_test_hello_with_peer_digest(&fixture, &identity, other_build, true);
+        match_recheck_failed =
+            runtime_test_hello_with_peer_digest(&fixture, &identity, own_build, true);
+    }
+    cbm_daemon_runtime_force_peer_image_distinct_copy_for_testing(false);
+    bool owner_closed = owner && cbm_daemon_runtime_client_close(owner, RUNTIME_TEST_TIMEOUT_MS);
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(owner_closed);
+    ASSERT_EQ(intact, RUNTIME_TEST_HELLO_REJECTED_MISMATCH);
+    ASSERT_EQ(mismatch_recheck_failed, RUNTIME_TEST_HELLO_REJECTED_MISMATCH);
+    ASSERT_EQ(match_recheck_failed, RUNTIME_TEST_HELLO_ADMITTED);
+    PASS();
+}
+
+/* #2683: a hook sends HELLO_UNPROVEN with a build adopted from the cohort and
+ * never hashes itself. The daemon admits it only on a proven image: the same
+ * file as its own is proven without hashing; an image it cannot examine gets
+ * PROOF_REQUIRED instead of the claim-based admission a plain HELLO gets; an
+ * image that hashes differently is rejected. Asserted on the hash count. */
+TEST(daemon_runtime_unproven_hello_requires_a_proven_image_issue2683) {
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_test_fixture_t fixture;
+    bool started = runtime_test_fixture_start(&fixture, "unproven-hello", &identity);
+    cbm_daemon_runtime_connect_result_t owner_result = {0};
+    cbm_daemon_runtime_client_t *owner =
+        started ? cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                    RUNTIME_TEST_TIMEOUT_MS, &owner_result)
+                : NULL;
+    uint64_t hashes_before = cbm_daemon_runtime_peer_image_hashes_for_testing();
+
+    cbm_daemon_runtime_connect_result_t same = {0};
+    cbm_daemon_runtime_client_t *same_client =
+        owner ? cbm_daemon_runtime_client_connect_unproven(fixture.endpoint, &identity,
+                                                           RUNTIME_TEST_TIMEOUT_MS, &same)
+              : NULL;
+    bool same_admitted = same_client != NULL && same.status == CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED;
+    if (same_client) {
+        same_admitted =
+            cbm_daemon_runtime_client_close(same_client, RUNTIME_TEST_TIMEOUT_MS) && same_admitted;
+    }
+    uint64_t same_file_hashes = cbm_daemon_runtime_peer_image_hashes_for_testing() - hashes_before;
+
+    cbm_daemon_runtime_connect_result_t unexamined = {0};
+    cbm_daemon_runtime_force_peer_image_unverified_for_testing(true);
+    cbm_daemon_runtime_client_t *unexamined_client =
+        owner ? cbm_daemon_runtime_client_connect_unproven(fixture.endpoint, &identity,
+                                                           RUNTIME_TEST_TIMEOUT_MS, &unexamined)
+              : NULL;
+    cbm_daemon_runtime_force_peer_image_unverified_for_testing(false);
+
+    cbm_daemon_runtime_connect_result_t changed = {0};
+    cbm_daemon_runtime_force_peer_image_mismatch_for_testing(true);
+    cbm_daemon_runtime_client_t *changed_client =
+        owner ? cbm_daemon_runtime_client_connect_unproven(fixture.endpoint, &identity,
+                                                           RUNTIME_TEST_TIMEOUT_MS, &changed)
+              : NULL;
+    cbm_daemon_runtime_force_peer_image_mismatch_for_testing(false);
+
+    bool owner_closed = owner && cbm_daemon_runtime_client_close(owner, RUNTIME_TEST_TIMEOUT_MS);
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(owner_closed);
+    ASSERT_TRUE(same_admitted);
+    ASSERT_EQ(same_file_hashes, 0);
+    ASSERT_NULL(unexamined_client);
+    ASSERT_EQ(unexamined.status, CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED);
+    ASSERT_NULL(changed_client);
+    ASSERT_EQ(changed.status, CBM_DAEMON_RUNTIME_CONNECT_REJECTED);
     PASS();
 }
 
@@ -3604,6 +3768,318 @@ TEST(daemon_runtime_application_response_roundtrip_is_byte_exact) {
     ASSERT_EQ(atomic_load(&context.request_cancels), 0);
     ASSERT_EQ(atomic_load(&context.cancelled), 1);
     ASSERT_EQ(atomic_load(&context.closed), 1);
+    PASS();
+}
+
+TEST(daemon_runtime_capacity_evicts_oldest_idle_client) {
+    static const uint8_t request[] = {'o', 'k'};
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_application_context_t context;
+    runtime_application_context_init(&context, false);
+    runtime_test_fixture_t fixture;
+    runtime_test_fixture_reserve_control_connection = true;
+    runtime_test_fixture_evict_idle_on_capacity = true;
+    bool started = runtime_test_fixture_start_application_limited(&fixture, "evict-oldest-idle",
+                                                                  &identity, &context, 3);
+    runtime_test_fixture_evict_idle_on_capacity = false;
+    runtime_test_fixture_reserve_control_connection = false;
+
+    cbm_daemon_runtime_client_t *clients[4] = {0};
+    cbm_daemon_runtime_connect_result_t results[4] = {0};
+    bool connected = started;
+    for (size_t i = 0; connected && i < 3; i++) {
+        clients[i] = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                       RUNTIME_TEST_TIMEOUT_MS, &results[i]);
+        connected = clients[i] != NULL;
+    }
+    /* Refresh the oldest connection so eviction follows last activity, not
+     * admission order. */
+    bool oldest_refreshed =
+        connected && cbm_daemon_runtime_client_heartbeat(clients[0], RUNTIME_TEST_TIMEOUT_MS);
+    cbm_daemon_runtime_skip_worker_drain_for_testing(true);
+    if (oldest_refreshed) {
+        clients[3] = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                       RUNTIME_TEST_TIMEOUT_MS, &results[3]);
+        connected = clients[3] != NULL;
+    } else {
+        connected = false;
+    }
+    /* The replacement can only claim the slot after victim cleanup. Its
+     * notice must still be readable even with an immediate drain deadline. */
+    bool victim_released = connected && cbm_daemon_runtime_service_wait_for_connections(
+                                            fixture.service, 3, RUNTIME_TEST_TIMEOUT_MS);
+    cbm_daemon_runtime_skip_worker_drain_for_testing(false);
+
+    uint8_t *response = NULL;
+    uint32_t response_length = 0;
+    cbm_daemon_runtime_application_status_t evicted_status = CBM_DAEMON_RUNTIME_APPLICATION_OK;
+    if (victim_released) {
+        evicted_status = cbm_daemon_runtime_client_application_request(
+            clients[1], request, sizeof(request), &response, &response_length,
+            RUNTIME_TEST_TIMEOUT_MS);
+    }
+    free(response);
+    response = NULL;
+
+    bool survivor_usable = false;
+    if (connected) {
+        cbm_daemon_runtime_application_status_t status =
+            cbm_daemon_runtime_client_application_request(clients[0], request, sizeof(request),
+                                                          &response, &response_length,
+                                                          RUNTIME_TEST_TIMEOUT_MS);
+        survivor_usable = status == CBM_DAEMON_RUNTIME_APPLICATION_OK &&
+                          response_length == sizeof(request) && response &&
+                          memcmp(response, request, sizeof(request)) == 0;
+    }
+    free(response);
+    for (size_t i = 0; i < 4; i++) {
+        if (clients[i]) {
+            (void)cbm_daemon_runtime_client_close(clients[i], RUNTIME_TEST_TIMEOUT_MS);
+        }
+    }
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(connected);
+    ASSERT_EQ(results[3].status, CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED);
+    ASSERT_TRUE(oldest_refreshed);
+    ASSERT_TRUE(victim_released);
+    ASSERT_EQ(evicted_status, CBM_DAEMON_RUNTIME_APPLICATION_EVICTED);
+    ASSERT_TRUE(survivor_usable);
+    ASSERT_EQ(atomic_load(&context.opened), 4);
+    ASSERT_EQ(atomic_load(&context.requests), 1);
+    PASS();
+}
+
+static bool runtime_test_wait_client_evicted(cbm_daemon_runtime_client_t *client,
+                                             uint32_t timeout_ms) {
+    uint64_t deadline = cbm_now_ms() + timeout_ms;
+    do {
+        if (cbm_daemon_runtime_client_poll_evicted(client)) {
+            return true;
+        }
+        cbm_usleep(1000);
+    } while (cbm_now_ms() < deadline);
+    return false;
+}
+
+TEST(daemon_runtime_idle_client_polls_eviction_and_releases_pipe) {
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_test_fixture_t fixture;
+    runtime_test_fixture_reserve_control_connection = true;
+    runtime_test_fixture_evict_idle_on_capacity = true;
+    bool started = runtime_test_fixture_start_limited(&fixture, "poll-eviction", &identity, 1);
+    runtime_test_fixture_evict_idle_on_capacity = false;
+    runtime_test_fixture_reserve_control_connection = false;
+
+    cbm_daemon_runtime_connect_result_t results[3] = {0};
+    cbm_daemon_runtime_client_t *clients[3] = {0};
+    if (started) {
+        clients[0] = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                       RUNTIME_TEST_TIMEOUT_MS, &results[0]);
+    }
+    bool first_connected = clients[0] != NULL;
+    if (first_connected) {
+        clients[1] = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                       RUNTIME_TEST_TIMEOUT_MS, &results[1]);
+    }
+    bool second_connected = clients[1] != NULL;
+    bool first_evicted =
+        second_connected && runtime_test_wait_client_evicted(clients[0], RUNTIME_TEST_TIMEOUT_MS);
+    bool first_closed = false;
+    if (first_evicted) {
+        /* An evicted connection has no disconnect acknowledgement to return. */
+        (void)cbm_daemon_runtime_client_close(clients[0], RUNTIME_TEST_TIMEOUT_MS);
+        first_closed = true;
+        clients[0] = NULL;
+    }
+
+    if (first_closed) {
+        clients[2] = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                       RUNTIME_TEST_TIMEOUT_MS, &results[2]);
+    }
+    bool third_connected = clients[2] != NULL;
+    bool second_evicted =
+        third_connected && runtime_test_wait_client_evicted(clients[1], RUNTIME_TEST_TIMEOUT_MS);
+
+    for (size_t i = 0; i < 3; i++) {
+        if (clients[i]) {
+            (void)cbm_daemon_runtime_client_close(clients[i], RUNTIME_TEST_TIMEOUT_MS);
+        }
+    }
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(first_connected);
+    ASSERT_TRUE(second_connected);
+    ASSERT_TRUE(first_evicted);
+    ASSERT_TRUE(first_closed);
+    ASSERT_TRUE(third_connected);
+    ASSERT_EQ(results[2].status, CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED);
+    ASSERT_TRUE(second_evicted);
+    PASS();
+}
+
+TEST(daemon_runtime_capacity_reserves_pending_eviction_slot) {
+    static const uint8_t request[] = {'o', 'k'};
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_test_fixture_t fixture;
+    runtime_test_fixture_reserve_control_connection = true;
+    runtime_test_fixture_evict_idle_on_capacity = true;
+    bool started =
+        runtime_test_fixture_start_limited(&fixture, "eviction-reservation", &identity, 2);
+    runtime_test_fixture_evict_idle_on_capacity = false;
+    runtime_test_fixture_reserve_control_connection = false;
+
+    cbm_daemon_runtime_client_t *clients[2] = {0};
+    cbm_daemon_runtime_connect_result_t result = {0};
+    bool filled = started;
+    for (size_t i = 0; filled && i < 2; i++) {
+        clients[i] = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                       RUNTIME_TEST_TIMEOUT_MS, &result);
+        filled = clients[i] != NULL;
+    }
+
+    runtime_application_connect_call_t first = {
+        .endpoint = fixture.endpoint,
+        .identity = identity,
+    };
+    atomic_init(&first.completed, false);
+    atomic_store(&runtime_eviction_hook_entered, false);
+    atomic_store(&runtime_eviction_hook_release, false);
+    cbm_daemon_runtime_set_hello_hook_for_testing(runtime_eviction_pending_hook);
+    cbm_thread_t connect_thread;
+    bool first_started =
+        filled && cbm_thread_create(&connect_thread, 128U * 1024U,
+                                    runtime_application_client_connect_thread, &first) == 0;
+    bool paused = first_started && runtime_test_wait_atomic_bool(&runtime_eviction_hook_entered,
+                                                                 RUNTIME_TEST_TIMEOUT_MS);
+
+    /* A request wakes the marked victim while the overflow worker is still
+     * paused. The accept loop must keep the freed slot for that worker. */
+    uint8_t *response = NULL;
+    uint32_t response_length = 0;
+    bool victim_finished = paused &&
+                           cbm_daemon_runtime_client_application_request(
+                               clients[0], request, sizeof(request), &response, &response_length,
+                               RUNTIME_TEST_TIMEOUT_MS) == CBM_DAEMON_RUNTIME_APPLICATION_EVICTED &&
+                           cbm_daemon_runtime_service_wait_for_connections(fixture.service, 2,
+                                                                           RUNTIME_TEST_TIMEOUT_MS);
+    free(response);
+
+    cbm_daemon_runtime_connect_result_t second_result = {0};
+    cbm_daemon_runtime_client_t *second =
+        victim_finished ? cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                            RUNTIME_TEST_TIMEOUT_MS, &second_result)
+                        : NULL;
+    atomic_store(&runtime_eviction_hook_release, true);
+    bool first_joined = first_started && cbm_thread_join(&connect_thread) == 0;
+    if (first_started && !first_joined) {
+        while (!atomic_load(&first.completed)) {
+            cbm_usleep(1000);
+        }
+    }
+    cbm_daemon_runtime_set_hello_hook_for_testing(NULL);
+
+    cbm_daemon_runtime_status_t status = {0};
+    bool status_ok =
+        first.client && cbm_daemon_runtime_request_status(fixture.endpoint, &identity,
+                                                          RUNTIME_TEST_TIMEOUT_MS, &status);
+    bool survivor_usable =
+        clients[1] && cbm_daemon_runtime_client_heartbeat(clients[1], RUNTIME_TEST_TIMEOUT_MS);
+    bool first_accepted =
+        first.client && first.result.status == CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED;
+    bool second_rejected =
+        !second && second_result.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED &&
+        strcmp(second_result.message, "CBM daemon connection capacity reached") == 0;
+    cbm_daemon_runtime_client_close(second, RUNTIME_TEST_TIMEOUT_MS);
+    cbm_daemon_runtime_client_close(first.client, RUNTIME_TEST_TIMEOUT_MS);
+    for (size_t i = 0; i < 2; i++) {
+        cbm_daemon_runtime_client_close(clients[i], RUNTIME_TEST_TIMEOUT_MS);
+    }
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(filled);
+    ASSERT_TRUE(paused);
+    ASSERT_TRUE(victim_finished);
+    ASSERT_TRUE(second_rejected);
+    ASSERT_TRUE(first_joined && first_accepted);
+    ASSERT_TRUE(status_ok);
+    ASSERT_EQ(status.committed_clients, 2);
+    ASSERT_TRUE(survivor_usable);
+    PASS();
+}
+
+TEST(daemon_runtime_capacity_rejects_when_all_clients_have_requests) {
+    static const uint8_t request[] = {'b', 'u', 's', 'y'};
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_application_context_t context;
+    runtime_application_context_init(&context, true);
+    atomic_store_explicit(&context.ignore_first_request_cancel, true, memory_order_release);
+    runtime_test_fixture_t fixture;
+    runtime_test_fixture_reserve_control_connection = true;
+    runtime_test_fixture_evict_idle_on_capacity = true;
+    bool started = runtime_test_fixture_start_application_limited(&fixture, "evict-all-busy",
+                                                                  &identity, &context, 1);
+    runtime_test_fixture_evict_idle_on_capacity = false;
+    runtime_test_fixture_reserve_control_connection = false;
+
+    cbm_daemon_runtime_connect_result_t client_result = {0};
+    cbm_daemon_runtime_client_t *client = NULL;
+    if (started) {
+        client = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                   RUNTIME_TEST_TIMEOUT_MS, &client_result);
+    }
+    atomic_bool request_completed;
+    atomic_init(&request_completed, false);
+    runtime_application_client_call_t call = {
+        .client = client,
+        .request = request,
+        .request_length = sizeof(request),
+        .completed = &request_completed,
+        .status = CBM_DAEMON_RUNTIME_APPLICATION_TRANSPORT_ERROR,
+    };
+    cbm_thread_t request_thread;
+    bool request_thread_started =
+        client && cbm_thread_create(&request_thread, 128U * 1024U,
+                                    runtime_application_client_request_thread, &call) == 0;
+    bool callback_started =
+        request_thread_started &&
+        runtime_test_wait_atomic_bool(&context.first_request_started, RUNTIME_TEST_TIMEOUT_MS);
+    cbm_daemon_runtime_connect_result_t overflow_result = {0};
+    cbm_daemon_runtime_client_t *overflow =
+        callback_started
+            ? cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                RUNTIME_TEST_TIMEOUT_MS, &overflow_result)
+            : NULL;
+    atomic_store_explicit(&context.release_first_request, true, memory_order_release);
+    bool request_finished =
+        request_thread_started &&
+        runtime_test_wait_atomic_bool(&request_completed, RUNTIME_TEST_TIMEOUT_MS);
+    int request_join_result = request_thread_started ? cbm_thread_join(&request_thread) : -1;
+    if (overflow) {
+        (void)cbm_daemon_runtime_client_close(overflow, RUNTIME_TEST_TIMEOUT_MS);
+    }
+    if (client) {
+        (void)cbm_daemon_runtime_client_close(client, RUNTIME_TEST_TIMEOUT_MS);
+    }
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(started);
+    ASSERT_NOT_NULL(client);
+    ASSERT_EQ(client_result.status, CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED);
+    ASSERT_TRUE(callback_started);
+    ASSERT_NULL(overflow);
+    ASSERT_EQ(overflow_result.status, CBM_DAEMON_RUNTIME_CONNECT_REJECTED);
+    ASSERT_STR_EQ(overflow_result.message, "CBM daemon connection capacity reached");
+    ASSERT_TRUE(request_finished);
+    ASSERT_EQ(request_join_result, 0);
+    ASSERT_EQ(call.status, CBM_DAEMON_RUNTIME_APPLICATION_CANCELLED);
+    ASSERT_EQ(atomic_load(&context.requests), 1);
     PASS();
 }
 
@@ -5893,7 +6369,9 @@ TEST(daemon_runtime_stop_refuses_while_committed_clients_exist) {
         runtime_test_identity("2.4.0", runtime_test_self_build());
     runtime_test_fixture_t fixture;
     runtime_test_fixture_permanent = true;
-    bool started = runtime_test_fixture_start(&fixture, "stop-refuse-busy", &identity);
+    runtime_test_fixture_reserve_control_connection = true;
+    bool started = runtime_test_fixture_start_limited(&fixture, "stop-refuse-busy", &identity, 1);
+    runtime_test_fixture_reserve_control_connection = false;
     runtime_test_fixture_permanent = false;
     cbm_daemon_runtime_client_t *client = NULL;
     cbm_daemon_runtime_connect_result_t connect_result = {0};
@@ -5915,8 +6393,8 @@ TEST(daemon_runtime_stop_refuses_while_committed_clients_exist) {
         client = NULL;
         cbm_daemon_runtime_stop_result_t stop_result = {0};
         accepted_after_close =
-            cbm_daemon_runtime_service_wait_for_clients(fixture.service, 0,
-                                                        RUNTIME_TEST_TIMEOUT_MS) &&
+            cbm_daemon_runtime_service_wait_for_connections(fixture.service, 0,
+                                                            RUNTIME_TEST_TIMEOUT_MS) &&
             cbm_daemon_runtime_request_stop(fixture.endpoint, &identity, RUNTIME_TEST_TIMEOUT_MS,
                                             &stop_result) &&
             stop_result.accepted && !stop_result.busy;
@@ -5927,6 +6405,49 @@ TEST(daemon_runtime_stop_refuses_while_committed_clients_exist) {
     ASSERT_TRUE(refused);
     ASSERT_TRUE(accepted_after_close);
     ASSERT_TRUE(exited);
+    PASS();
+}
+
+TEST(daemon_runtime_control_connection_reports_full_client_pool) {
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_test_fixture_t fixture;
+    runtime_test_fixture_reserve_control_connection = true;
+    bool started =
+        runtime_test_fixture_start_limited(&fixture, "control-at-capacity", &identity, 1);
+    runtime_test_fixture_reserve_control_connection = false;
+    ASSERT_TRUE(started);
+
+    cbm_daemon_runtime_connect_result_t connected = {0};
+    cbm_daemon_runtime_client_t *client = cbm_daemon_runtime_client_connect(
+        fixture.endpoint, &identity, RUNTIME_TEST_TIMEOUT_MS, &connected);
+    cbm_daemon_runtime_status_t status = {0};
+    bool status_ok = cbm_daemon_runtime_request_status(fixture.endpoint, &identity,
+                                                       RUNTIME_TEST_TIMEOUT_MS, &status);
+    bool control_finished = cbm_daemon_runtime_service_wait_for_connections(
+        fixture.service, 1, RUNTIME_TEST_TIMEOUT_MS);
+    cbm_daemon_runtime_connect_result_t rejected = {0};
+    cbm_daemon_runtime_client_t *overflow = cbm_daemon_runtime_client_connect(
+        fixture.endpoint, &identity, RUNTIME_TEST_TIMEOUT_MS, &rejected);
+    bool overflow_admitted = overflow != NULL;
+    if (overflow) {
+        (void)cbm_daemon_runtime_client_close(overflow, RUNTIME_TEST_TIMEOUT_MS);
+    }
+    bool client_admitted = client != NULL;
+    if (client) {
+        (void)cbm_daemon_runtime_client_close(client, RUNTIME_TEST_TIMEOUT_MS);
+    }
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(client_admitted);
+    ASSERT_TRUE(status_ok);
+    ASSERT_TRUE(control_finished);
+    ASSERT_EQ(status.committed_clients, 1);
+    ASSERT_EQ(status.client_count, 1);
+    ASSERT_EQ(status.client_pids[0], (uint32_t)connected.authenticated_process_id);
+    ASSERT_FALSE(overflow_admitted);
+    ASSERT_EQ(rejected.status, CBM_DAEMON_RUNTIME_CONNECT_REJECTED);
+    ASSERT_STR_EQ(rejected.message, "CBM daemon connection capacity reached");
     PASS();
 }
 
@@ -5944,6 +6465,7 @@ SUITE(daemon_runtime) {
 #endif
     RUN_TEST(daemon_runtime_permanent_service_survives_last_disconnect_until_stop);
     RUN_TEST(daemon_runtime_stop_refuses_while_committed_clients_exist);
+    RUN_TEST(daemon_runtime_control_connection_reports_full_client_pool);
     RUN_TEST(daemon_host_early_coordination_failure_is_durable);
     RUN_TEST(daemon_host_refuses_unopenable_runtime_config_database);
     RUN_TEST(daemon_host_http_reconcile_rate_limits_and_retries_transient_failures);
@@ -5978,6 +6500,10 @@ SUITE(daemon_runtime) {
 #endif
     RUN_TEST(daemon_runtime_rejects_forged_identity_extension);
     RUN_TEST(daemon_runtime_application_response_roundtrip_is_byte_exact);
+    RUN_TEST(daemon_runtime_capacity_evicts_oldest_idle_client);
+    RUN_TEST(daemon_runtime_idle_client_polls_eviction_and_releases_pipe);
+    RUN_TEST(daemon_runtime_capacity_reserves_pending_eviction_slot);
+    RUN_TEST(daemon_runtime_capacity_rejects_when_all_clients_have_requests);
     RUN_TEST(daemon_runtime_final_disconnect_rejects_blocked_provisional_session);
     RUN_TEST(daemon_runtime_request_cancel_is_exact_and_session_remains_usable);
     RUN_TEST(daemon_runtime_presend_request_cancel_is_sticky_and_nonterminal);
@@ -6016,6 +6542,8 @@ SUITE(daemon_runtime) {
     RUN_TEST(daemon_runtime_image_rejection_reaches_client_issue1383);
     RUN_TEST(daemon_runtime_unverifiable_image_is_admitted_issue1539);
     RUN_TEST(daemon_runtime_verified_peer_copy_is_hashed_once_issue1955);
+    RUN_TEST(daemon_runtime_unproven_hello_requires_a_proven_image_issue2683);
+    RUN_TEST(daemon_runtime_peer_image_mismatch_stays_rejected_when_recheck_fails);
 #if defined(_WIN32) || defined(__APPLE__) || defined(__linux__)
     RUN_TEST(daemon_runtime_activation_accepts_authenticated_different_build);
 #endif

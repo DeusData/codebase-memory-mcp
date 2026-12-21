@@ -1355,6 +1355,51 @@ TEST(adr_splice_empty_section_preserves_next_heading) {
     PASS();
 }
 
+/* Populating an EOF heading that has no trailing newline must start the body
+ * on a new line rather than fusing it onto the heading line. */
+TEST(adr_splice_eof_heading_without_trailing_newline) {
+    /* LF and CRLF EOF headings without a trailing newline, plus idempotency. */
+    CHECK_SPLICE("## A\n## B", "B", "x", "## A\n## B\nx");
+    CHECK_SPLICE("## A\n## B\nx", "B", "x", "## A\n## B\nx");
+    CHECK_SPLICE("## A\r\n## B", "B", "x\r\n", "## A\r\n## B\r\nx");
+    CHECK_SPLICE("## A\r\n## B\r\nx", "B", "x\r\n", "## A\r\n## B\r\nx");
+
+    /* Single-heading document with no newline at all. */
+    CHECK_SPLICE("## B", "B", "x", "## B\nx");
+    CHECK_SPLICE("## B\nx", "B", "x", "## B\nx");
+
+    /* Trailing spaces on the EOF heading survive untouched and round-trip. */
+    CHECK_SPLICE("## A\n## B   ", "B", "x", "## A\n## B   \nx");
+    CHECK_SPLICE("## A\n## B   \nx", "B", "x", "## A\n## B   \nx");
+
+    /* A bare CR at EOF does not terminate a line for the LF-based scanner,
+     * and completing it in a CRLF document must not emit a doubled CR. */
+    CHECK_SPLICE("## B\r", "B", "x", "## B\r\nx");
+    CHECK_SPLICE("## B\r\nx", "B", "x", "## B\r\nx");
+    CHECK_SPLICE("## A\r\n## B\r", "B", "x", "## A\r\n## B\r\nx");
+    CHECK_SPLICE("## A\r\n## B\r\nx", "B", "x", "## A\r\n## B\r\nx");
+
+    /* Mixed line endings follow dominant EOL (LF on tie). */
+    CHECK_SPLICE("## A\r\nFoo\r\n## B\n## C", "C", "x", "## A\r\nFoo\r\n## B\n## C\r\nx");
+    CHECK_SPLICE("## A\r\n## B\n## C", "C", "x", "## A\r\n## B\n## C\nx");
+
+    /* Empty (or break-only) replacement body must not inject a stray newline. */
+    CHECK_SPLICE("## A\n## B", "B", "", "## A\n## B");
+    CHECK_SPLICE("## A\r\n## B", "B", "", "## A\r\n## B");
+    CHECK_SPLICE("## B", "B", "", "## B");
+    CHECK_SPLICE("## A\n## B", "B", "\n", "## A\n## B");
+
+    /* Controls: EOF heading WITH trailing newline must not double-break. */
+    CHECK_SPLICE("## A\n## B\n", "B", "x", "## A\n## B\nx");
+    CHECK_SPLICE("## A\r\n## B\r\n", "B", "x", "## A\r\n## B\r\nx");
+    CHECK_SPLICE("## A\n## B\n", "B", "", "## A\n## B\n");
+
+    /* Controls: middle empty heading (#3284) remains unchanged. */
+    CHECK_SPLICE("## A\n## B\n## C\n", "B", "x", "## A\n## B\nx\n## C\n");
+    CHECK_SPLICE("## A\n## B", "A", "x", "## A\nx\n## B");
+    PASS();
+}
+
 /* Names match exactly, including case: folding them would silently merge two
  * blocks the author chose to keep apart. */
 TEST(adr_splice_matches_case_exactly) {
@@ -2101,6 +2146,7 @@ SUITE(store_arch) {
     RUN_TEST(adr_splice_appends_arbitrary_heading);
     RUN_TEST(adr_splice_is_idempotent);
     RUN_TEST(adr_splice_empty_section_preserves_next_heading);
+    RUN_TEST(adr_splice_eof_heading_without_trailing_newline);
     RUN_TEST(adr_splice_matches_case_exactly);
     RUN_TEST(adr_splice_ignores_heading_inside_fence);
     RUN_TEST(adr_splice_refuses_unterminated_fence);

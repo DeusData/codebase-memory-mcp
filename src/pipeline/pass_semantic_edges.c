@@ -1018,6 +1018,11 @@ static int phase1_scan_functions(cbm_gbuf_t *gbuf, cbm_sem_func_t **out_funcs,
             continue;
         }
         for (int i = 0; i < node_count; i++) {
+            /* Related pairs and per-node limits: a node only typed rules reach
+             * takes no part (cbm.h CBM_PROP_TYPED_ONLY). */
+            if (!cbm_gbuf_node_name_lookup(nodes[i])) {
+                continue;
+            }
             if (func_count >= func_cap) {
                 int new_cap = func_cap < MAX_FUNCS_INIT ? MAX_FUNCS_INIT : func_cap * GROW;
                 cbm_sem_func_t *grown = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, funcs,
@@ -2310,7 +2315,11 @@ static bool doc_files_defs(const cbm_gbuf_t *gbuf, const doc_files_t *df, int **
                 continue;
             }
             for (int i = 0; i < n; i++) {
+                /* Looked up by name: never a node only typed rules reach. */
                 int f = nodes[i]->name ? doc_file_of(df, nodes[i]->file_path) : -SKIP_ONE;
+                if (f >= 0 && !cbm_gbuf_node_name_lookup(nodes[i])) {
+                    f = -SKIP_ONE; /* looked up by name: never a typed-only node */
+                }
                 if (f >= 0 && !pass) {
                     (*def_off)[f + SKIP_ONE]++;
                 } else if (f >= 0) {

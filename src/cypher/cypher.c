@@ -1098,38 +1098,75 @@ bool cbm_query_binds_name(const cbm_query_t *q, const char *name, bool node_only
  * single-hop, edge-type-specific existence check anchored on a bound variable
  * (e.g. WHERE NOT EXISTS { (f)<-[:CALLS]-() } finds functions with no callers).
  * Multi-hop / nested-WHERE EXISTS is intentionally unsupported. */
-static cbm_expr_t *parse_exists_predicate(parser_t *p, bool negated) {
-    advance(p); /* EXISTS */
-    if (!match(p, TOK_LBRACE)) {
-        snprintf(p->error, sizeof(p->error), "expected '{' after EXISTS at pos %d", peek(p)->pos);
-        return NULL;
+static cbm_expr_t *parse_exists_predicate(parser_t *p, bool negated, bool braced) {
+    if (braced) {
+        advance(p); /* EXISTS */
+        if (!match(p, TOK_LBRACE)) {
+            snprintf(p->error, sizeof(p->error), "expected '{' after EXISTS at pos %d",
+                     peek(p)->pos);
+            return NULL;
+        }
+        match(p, TOK_MATCH);
     }
     cbm_node_pattern_t anchor = {0};
     cbm_rel_pattern_t rel = {0};
     cbm_node_pattern_t far_node = {0};
-    if (parse_node(p, &anchor) < 0 || parse_rel(p, &rel) < 0 || parse_node(p, &far_node) < 0) {
+    bool single_hop = parse_node(p, &anchor) >= 0 && parse_rel(p, &rel) >= 0 &&
+                      parse_node(p, &far_node) >= 0 && !check(p, TOK_DASH) && !check(p, TOK_LT) &&
+                      anchor.variable && anchor.prop_count == 0 && rel.min_hops == SKIP_ONE &&
+                      rel.max_hops == SKIP_ONE && !far_node.label && far_node.prop_count == 0;
+    bool rel_free = !rel.variable || !cbm_query_binds_name(p->scope, rel.variable, false);
+    bool far_free = !far_node.variable || !cbm_query_binds_name(p->scope, far_node.variable, false);
+    bool names_apart =
+        !rel.variable || !far_node.variable || strcmp(rel.variable, far_node.variable) != 0;
+    single_hop = single_hop && (braced ? rel_free && far_free && names_apart
+                                       : !anchor.label && !rel.variable && !far_node.variable);
+    bool bound = !single_hop || cbm_query_binds_name(p->scope, anchor.variable, true);
+    if (!single_hop || !bound) {
+        if (single_hop) {
+            snprintf(p->error, sizeof(p->error),
+                     "variable '%s' in this pattern is not bound by an earlier MATCH or WITH",
+                     anchor.variable);
+        } else {
+            snprintf(p->error, sizeof(p->error),
+                     "unsupported EXISTS pattern — only the single-hop form "
+                     "'(var)-[:TYPE]->()' is supported");
+        }
         free_one_node_pattern(&anchor);
         free_one_rel_pattern(&rel);
         free_one_node_pattern(&far_node);
-        snprintf(p->error, sizeof(p->error),
-                 "unsupported EXISTS pattern — only the single-hop form "
-                 "'(var)-[:TYPE]->()' is supported");
         return NULL;
     }
-    expect(p, TOK_RBRACE);
+    if (braced) {
+        expect(p, TOK_RBRACE);
+    }
 
     cbm_condition_t c = {0};
-    c.negated = negated;
+    c.negated = negated && !anchor.label;
     c.op = heap_strdup("EXISTS");
     c.variable = heap_strdup(anchor.variable ? anchor.variable : "");
-    c.value = (rel.type_count > 0 && rel.types[0]) ? heap_strdup(rel.types[0]) : NULL;
+    char types[CBM_SZ_256] = "";
+    for (int i = 0; i < rel.type_count && rel.types[i]; i++) {
+        size_t used = strlen(types);
+        snprintf(types + used, sizeof(types) - used, "%s%s", i > 0 ? "|" : "", rel.types[i]);
+    }
+    c.value = types[0] ? heap_strdup(types) : NULL;
     c.exists_dir = (rel.direction && strcmp(rel.direction, "inbound") == 0) ? 1
                    : (rel.direction && strcmp(rel.direction, "any") == 0)   ? 2
                                                                             : 0;
+    cbm_expr_t *exists = expr_leaf(c);
+    if (anchor.label) {
+        cbm_condition_t label = {0};
+        label.op = heap_strdup("HAS_LABEL");
+        label.variable = heap_strdup(anchor.variable);
+        label.value = heap_strdup(anchor.label);
+        exists = expr_binary(EXPR_AND, expr_leaf(label), exists);
+        exists = negated ? expr_not(exists) : exists;
+    }
     free_one_node_pattern(&anchor);
     free_one_rel_pattern(&rel);
     free_one_node_pattern(&far_node);
-    return expr_leaf(c);
+    return exists;
 }
 
 /* Free what a condition parser owns when it gives up mid-condition. */
@@ -1317,7 +1354,7 @@ static cbm_expr_t *parse_condition_expr(parser_t *p) {
 
     /* EXISTS { pattern } predicate (anchored single-hop existence). */
     if (check(p, TOK_EXISTS)) {
-        return parse_exists_predicate(p, negated);
+        return parse_exists_predicate(p, negated, true);
     }
 
     cbm_condition_t c = {0};
@@ -1352,6 +1389,18 @@ static cbm_expr_t *parse_condition_expr(parser_t *p) {
 
 /* Atom: ( expr ) | condition */
 static cbm_expr_t *parse_atom_expr(parser_t *p) { // NOLINT(misc-no-recursion)
+    int close = p->pos + SKIP_ONE;
+    while (close < p->count &&
+           (p->tokens[close].type == TOK_IDENT || p->tokens[close].type == TOK_COLON)) {
+        close++;
+    }
+    if (check(p, TOK_LPAREN) && close + SKIP_ONE < p->count &&
+        p->tokens[close].type == TOK_RPAREN &&
+        (p->tokens[close + SKIP_ONE].type == TOK_DASH ||
+         (p->tokens[close + SKIP_ONE].type == TOK_LT && close + 2 < p->count &&
+          p->tokens[close + 2].type == TOK_DASH))) {
+        return parse_exists_predicate(p, false, false);
+    }
     if (match(p, TOK_LPAREN)) {
         if (!parse_depth_enter(p)) {
             return NULL;
@@ -2910,12 +2959,17 @@ enum { EXISTS_DIR_OUT = 0, EXISTS_DIR_IN = 1 };
 static bool eval_exists_condition(const cbm_condition_t *c, binding_t *b) {
     cbm_node_t *n = binding_get(b, c->variable);
     bool result = false;
-    if (n && b->store) {
+    const char *next = c->value;
+    for (bool more = n && b->store; more && !result;) {
+        const char *bar = next ? strchr(next, '|') : NULL;
+        char wanted[CBM_SZ_128];
+        snprintf(wanted, sizeof(wanted), "%.*s",
+                 next ? (int)(bar ? (size_t)(bar - next) : strlen(next)) : 0, next ? next : "");
         cbm_edge_t *edges = NULL;
         int cnt = 0;
         if (c->exists_dir != EXISTS_DIR_IN) { /* outbound or any */
-            if (c->value) {
-                cbm_store_find_edges_by_source_type(b->store, n->id, c->value, &edges, &cnt);
+            if (next) {
+                cbm_store_find_edges_by_source_type(b->store, n->id, wanted, &edges, &cnt);
             } else {
                 cbm_store_find_edges_by_source(b->store, n->id, &edges, &cnt);
             }
@@ -2925,14 +2979,16 @@ static bool eval_exists_condition(const cbm_condition_t *c, binding_t *b) {
         if (!result && c->exists_dir != EXISTS_DIR_OUT) { /* inbound or any */
             edges = NULL;
             cnt = 0;
-            if (c->value) {
-                cbm_store_find_edges_by_target_type(b->store, n->id, c->value, &edges, &cnt);
+            if (next) {
+                cbm_store_find_edges_by_target_type(b->store, n->id, wanted, &edges, &cnt);
             } else {
                 cbm_store_find_edges_by_target(b->store, n->id, &edges, &cnt);
             }
             result = cnt > 0;
             cbm_store_free_edges(edges, cnt);
         }
+        more = bar != NULL;
+        next = bar ? bar + SKIP_ONE : NULL;
     }
     return c->negated ? !result : result;
 }
