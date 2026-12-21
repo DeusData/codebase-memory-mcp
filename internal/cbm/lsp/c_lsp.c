@@ -1898,8 +1898,14 @@ static TSNode c_member_name_node(TSNode field) {
                : field;
 }
 
+/* `f` called with explicit template arguments (`args_node`, the `<...>`): its
+ * return type with them substituted for its registered parameter names. With
+ * no names registered, a free function guesses the positional T, U, V, W; a
+ * member call (`positional` false) guesses nothing, since a member's explicit
+ * arguments are its own template's and the class's T is no fallback for them
+ * (`b.with<Foo>(1)` on a Box<Bar> never makes T Foo). */
 static const CBMType *c_func_with_explicit_args(CLSPContext *ctx, const CBMRegisteredFunc *f,
-                                                TSNode args_node) {
+                                                TSNode args_node, bool positional) {
     // Get the base return type from the function signature
     const CBMType *base_ret = NULL;
     if (f->signature->kind == CBM_TYPE_FUNC && f->signature->data.func.return_types &&
@@ -1936,7 +1942,7 @@ static const CBMType *c_func_with_explicit_args(CLSPContext *ctx, const CBMRegis
         if (tpn) {
             // Use registered type param names (e.g., ["T", NULL])
             base_ret = cbm_type_substitute(ctx->arena, base_ret, tpn, targs);
-        } else {
+        } else if (positional) {
             // Fallback: positional T, U, V
             const char *fallback_names[] = {"T", "U", "V", "W", NULL};
             base_ret = cbm_type_substitute(ctx->arena, base_ret, fallback_names, targs);
@@ -2041,7 +2047,7 @@ static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
                                ? ts_node_child_by_field_name(field_node, "arguments", 9)
                                : (TSNode){0};
             return ts_node_is_null(targs) ? method->signature
-                                          : c_func_with_explicit_args(ctx, method, targs);
+                                          : c_func_with_explicit_args(ctx, method, targs, false);
         }
 
         // Look up field
@@ -2316,7 +2322,7 @@ static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
         }
         if (!f || !f->signature)
             return cbm_type_unknown();
-        return c_func_with_explicit_args(ctx, f, args_node);
+        return c_func_with_explicit_args(ctx, f, args_node, true);
     }
 
     // --- call_expression: f(args) ---

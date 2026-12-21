@@ -7110,7 +7110,8 @@ TEST(clsp_unnamed_defaulted_template_param_keeps_declared_type) {
  * parameter (`template <class U> U as(U)`) is not the class's T: Box<Bar>
  * binds T, so b.as(foo) is no Bar and x.run() no Bar.run call. An out-of-line
  * member template (`template <class T> template <class... A>`) keeps the
- * class's T: b.emplace(1, 2) is a Bar &. */
+ * class's T: b.emplace(1, 2) is a Bar &. Known limit: a member template's own
+ * return parameter (U) stays untyped, so x.run() binds nothing. */
 TEST(clsp_member_template_receiver_binds_class_params) {
     CBMFileResult *r = extract_cpp("struct Foo {\n"
                                    "    void run() {}\n"
@@ -7141,6 +7142,32 @@ TEST(clsp_member_template_receiver_binds_class_params) {
     ASSERT_LT(find_resolved(r, "UseAs", "Bar.run"), 0);
     ASSERT_GTE(find_resolved(r, "UseEmplace", "Bar.run"), 0);
     ASSERT_LT(find_resolved(r, "UseEmplace", "Foo.run"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A member call's explicit template arguments are its own template's: with no
+ * parameter names registered for the member, they bind nothing, never the
+ * class's T by position. Box<Bar>'s with<Foo>(1) is the class's T, a Bar &, so
+ * .run() is Bar.run and never Foo.run. */
+TEST(clsp_member_explicit_args_never_bind_class_params) {
+    CBMFileResult *r = extract_cpp("struct Foo {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "struct Bar {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "template <class T>\n"
+                                   "struct Box {\n"
+                                   "    T &with(int x);\n"
+                                   "};\n"
+                                   "void UseWith() {\n"
+                                   "    Box<Bar> b;\n"
+                                   "    b.with<Foo>(1).run();\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "UseWith", "Foo.run"), 0);
+    ASSERT_GTE(find_resolved(r, "UseWith", "Bar.run"), 0);
     cbm_free_result(r);
     PASS();
 }
@@ -17744,6 +17771,7 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_auto_from_member_template_explicit_args_is_typed);
     RUN_TEST(clsp_unnamed_defaulted_template_param_keeps_declared_type);
     RUN_TEST(clsp_member_template_receiver_binds_class_params);
+    RUN_TEST(clsp_member_explicit_args_never_bind_class_params);
     RUN_TEST(clsp_call_edge_recursive_mutual_call);
     RUN_TEST(clsp_call_edge_overloaded_func_diff_arg_count);
     RUN_TEST(clsp_call_edge_global_func_from_method);
