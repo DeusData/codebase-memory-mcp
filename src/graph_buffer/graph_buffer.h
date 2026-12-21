@@ -29,7 +29,13 @@ typedef struct {
     char *qualified_name; /* heap-owned */
     char *file_path;      /* heap-owned */
     int start_line;
-    int end_line;
+    /* A line number is never negative, so 31 bits hold end_line, and the spare
+     * bit beside it is the typed-only flag: the node does not grow
+     * (graph_buffer.c asserts the size). The flag says whether
+     * properties_json carries the mark (cbm.h CBM_PROP_TYPED_ONLY); the buffer
+     * sets the two together and nothing else writes either. */
+    int end_line : 31;
+    unsigned int typed_only : 1;
     char *properties_json; /* heap-owned JSON string, "{}" default */
 } cbm_gbuf_node_t;
 
@@ -90,9 +96,22 @@ const cbm_gbuf_node_t *cbm_gbuf_find_by_id(const cbm_gbuf_t *gb, int64_t id);
 int cbm_gbuf_find_by_label(const cbm_gbuf_t *gb, const char *label, const cbm_gbuf_node_t ***out,
                            int *count);
 
-/* Find nodes by name (exact). Sets *out and *count. Caller does NOT free. */
+/* Find nodes by name (exact). Sets *out and *count. Caller does NOT free.
+ * A node only typed rules reach (cbm.h CBM_PROP_TYPED_ONLY) is never listed. */
 int cbm_gbuf_find_by_name(const cbm_gbuf_t *gb, const char *name, const cbm_gbuf_node_t ***out,
                           int *count);
+
+/* Whether a name lookup may answer with this node: false for a node only
+ * typed rules reach (cbm.h CBM_PROP_TYPED_ONLY). A resolver that collects
+ * definitions by label to look names or line ranges up in them asks this.
+ * A flag test (cbm_gbuf_node_t.typed_only): the text is not searched. */
+bool cbm_gbuf_node_name_lookup(const cbm_gbuf_node_t *node);
+
+/* The node at `qn` as a name lookup sees it: NULL for a node only typed rules
+ * reach, as if it were absent. For a resolver that turns a spelled name into a
+ * qualified name (a documentation link), whose fallback then runs as on a
+ * graph without the node. */
+const cbm_gbuf_node_t *cbm_gbuf_find_named_by_qn(const cbm_gbuf_t *gb, const char *qn);
 
 /* Count total nodes in buffer. */
 int cbm_gbuf_node_count(const cbm_gbuf_t *gb);
@@ -116,6 +135,15 @@ int cbm_gbuf_delete_by_label(cbm_gbuf_t *gb, const char *label);
 /* Delete all nodes for a given file path. Cascade-deletes referencing edges.
  * Used by incremental indexing to remove stale nodes before re-extraction. */
 int cbm_gbuf_delete_by_file(cbm_gbuf_t *gb, const char *file_path);
+
+/* Delete all nodes whose file_path is in file_paths[0..file_count-1].
+ * Scans nodes and cascades referencing edges in a single linear pass for the
+ * whole batch. Returns the number of deleted nodes, or -1 on invalid input. */
+int cbm_gbuf_delete_by_files(cbm_gbuf_t *gb, const char *const *file_paths, int file_count);
+
+/* Work counters for complexity/regression tests (snapshot deltas; never reset). */
+extern _Atomic uint64_t g_gbuf_delete_node_scans;
+extern _Atomic uint64_t g_gbuf_delete_edge_scans;
 
 /* Delete every `label` node that no edge of `edge_types` (NULL-terminated)
  * touches, as source or target (with any edges it still has); returns how
@@ -212,9 +240,21 @@ int cbm_gbuf_merge_into_store(cbm_gbuf_t *gb, cbm_store_t *store);
 /* Replace a node's properties_json with a buffer-owned copy of json (NULL
  * maps to "{}"). The buffer allocates and frees every string it owns through
  * the memory core; passes that rewrite properties MUST go through here rather
- * than freeing node->properties_json themselves. Returns 0, or -1 on OOM
- * (the old value is kept). */
-int cbm_gbuf_node_set_properties_json(cbm_gbuf_node_t *node, const char *json);
+ * than freeing node->properties_json themselves. The node's typed-only flag
+ * follows the new text, and gb's name index follows the flag (the node
+ * leaves it when the mark appears and returns when it goes); gb is the
+ * buffer that holds the node. Returns 0, or -1 on OOM (the old value is
+ * kept). */
+int cbm_gbuf_node_set_properties_json(cbm_gbuf_t *gb, cbm_gbuf_node_t *node, const char *json);
+
+/* The same replacement for a caller whose new text cannot add or remove the
+ * typed-only mark (cbm.h CBM_PROP_TYPED_ONLY), such as one that appends or
+ * rewrites a number key: by calling this the caller states that the mark is
+ * unchanged. The node keeps its flag, the new text is not searched and no
+ * name index is touched, so no buffer is needed. Test builds
+ * (CBM_ENABLE_TEST_SEAMS) check the statement against the new text and abort
+ * when it is false. Returns 0, or -1 on OOM (the old value is kept). */
+int cbm_gbuf_node_set_properties_json_mark_unchanged(cbm_gbuf_node_t *node, const char *json);
 
 /* Write the definition spans gathered from same-QN collisions into each
  * surviving node's `variants` property. The dump, flush and merge entry

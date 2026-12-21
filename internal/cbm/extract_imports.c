@@ -1782,6 +1782,26 @@ static const char *commonjs_require_bound_name(CBMExtractCtx *ctx, TSNode parent
     return cbm_node_text(ctx->arena, name, ctx->source);
 }
 
+/* #3406: `const { a, b: c } = require('./m')` binds `a` and `c`; `c` keeps the
+ * exported member `b`, as `import { b as c }` does. */
+static void push_commonjs_pattern_imports(CBMExtractCtx *ctx, TSNode pattern, const char *path) {
+    uint32_t n = ts_node_named_child_count(pattern);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode member;
+        TSNode local;
+        if (!cbm_cjs_flat_pattern_entry(ts_node_named_child(pattern, i), &member, &local)) {
+            continue;
+        }
+        CBMImport imp = {
+            .local_name = cbm_node_text(ctx->arena, local, ctx->source),
+            .module_path = path,
+            .member = cbm_node_text(ctx->arena, member, ctx->source),
+            .kind = CBM_IMPORT_KIND_REQUIRE_MEMBER,
+        };
+        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+    }
+}
+
 /* Handle CommonJS `require("path")` call_expression nodes.  The local name
  * is derived from the enclosing variable_declarator / assignment when
  * possible (so `const foo = require('./foo')` emits local_name="foo"),
@@ -1853,6 +1873,10 @@ static bool process_commonjs_require(CBMExtractCtx *ctx, TSNode call) {
     CBMImport imp = {
         .local_name = local_name, .module_path = path, .local_name_synthesized = synthesized};
     cbm_imports_push(&ctx->result->imports, a, imp);
+    if (!ts_node_is_null(parent) && cbm_cjs_flat_require_pattern(parent, ctx->source)) {
+        push_commonjs_pattern_imports(ctx, ts_node_child_by_field_name(parent, TS_FIELD("name")),
+                                      path);
+    }
     return true;
 }
 
@@ -2491,25 +2515,101 @@ static char *scala_trim_span(CBMArena *a, const char *start, const char *end) {
     return cbm_arena_strndup(a, start, (size_t)(end - start));
 }
 
-static void scala_emit_import(CBMExtractCtx *ctx, const char *path, const char *local) {
+/* One import statement being read: its start byte, and for a selector group
+ * the names it hides from its wildcard (`{A => _, B => C, _}` hides A and B). */
+typedef struct {
+    uint32_t start_byte;
+    const char **hidden;
+    int hidden_count;
+    int hidden_cap;
+} scala_import_stmt_t;
+
+static void scala_emit_import_vis(CBMExtractCtx *ctx, const scala_import_stmt_t *st,
+                                  const char *path, const char *local, uint8_t vis) {
     if (!path || !path[0] || !local || !local[0]) {
         return;
     }
     CBMImport imp = {.local_name = cbm_arena_strdup(ctx->arena, local),
-                     .module_path = cbm_arena_strdup(ctx->arena, path)};
+                     .module_path = cbm_arena_strdup(ctx->arena, path),
+                     .start_byte = st ? st->start_byte : 0,
+                     .vis = vis};
+    if (vis == CBM_VIS_OPEN && st && st->hidden_count > 0) {
+        imp.hidden = st->hidden;
+        imp.hidden_count = st->hidden_count;
+    }
     cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
 }
 
-static void scala_parse_selector(CBMExtractCtx *ctx, const char *prefix, const char *start,
+static void scala_emit_import(CBMExtractCtx *ctx, const scala_import_stmt_t *st, const char *path,
+                              const char *local) {
+    uint8_t vis = strcmp(local ? local : "", "*") == 0 ? CBM_VIS_OPEN : CBM_VIS_NAMED;
+    scala_emit_import_vis(ctx, st, path, local, vis);
+}
+
+static void scala_hide(CBMExtractCtx *ctx, scala_import_stmt_t *st, const char *name) {
+    if (!st || !name || !name[0]) {
+        return;
+    }
+    if (st->hidden_count >= st->hidden_cap) {
+        int ncap = st->hidden_cap ? st->hidden_cap * 2 : 4;
+        const char **nh = cbm_arena_alloc(ctx->arena, (size_t)ncap * sizeof(*nh));
+        if (!nh) {
+            return;
+        }
+        if (st->hidden_count) {
+            memcpy(nh, st->hidden, (size_t)st->hidden_count * sizeof(*nh));
+        }
+        st->hidden = nh;
+        st->hidden_cap = ncap;
+    }
+    st->hidden[st->hidden_count++] = name;
+}
+
+/* A selector's name and local name, split at its rename (`A => B`, `A as B`);
+ * false for an empty one. */
+static bool scala_split_selector(CBMExtractCtx *ctx, char *selector, char **name, char **local) {
+    char *rename = strstr(selector, "=>");
+    size_t op_len = 2;
+    if (!rename) {
+        rename = strstr(selector, " as ");
+        op_len = 4;
+    }
+    *name = selector;
+    *local = selector;
+    if (rename) {
+        *local = scala_trim_span(ctx->arena, rename + op_len, selector + strlen(selector));
+        *name = scala_trim_span(ctx->arena, selector, rename);
+    }
+    return (*name)[0] && (*local)[0];
+}
+
+static bool scala_given_selector(const char *selector) {
+    return strncmp(selector, "given", 5) == 0 &&
+           (selector[5] == '\0' || isspace((unsigned char)selector[5]));
+}
+
+/* First pass over a selector group: what it hides from its wildcard. */
+static void scala_collect_hidden(CBMExtractCtx *ctx, scala_import_stmt_t *st, const char *start,
                                  const char *end) {
     char *selector = scala_trim_span(ctx->arena, start, end);
-    if (!selector || !selector[0] ||
-        (strncmp(selector, "given", 5) == 0 &&
-         (selector[5] == '\0' || isspace((unsigned char)selector[5])))) {
+    char *name = NULL;
+    char *local = NULL;
+    if (!selector || !selector[0] || scala_given_selector(selector) || strcmp(selector, "*") == 0 ||
+        strcmp(selector, "_") == 0 || !scala_split_selector(ctx, selector, &name, &local) ||
+        name == local) {
+        return;
+    }
+    scala_hide(ctx, st, name); /* renamed or hidden: not brought by the wildcard */
+}
+
+static void scala_parse_selector(CBMExtractCtx *ctx, const scala_import_stmt_t *st,
+                                 const char *prefix, const char *start, const char *end) {
+    char *selector = scala_trim_span(ctx->arena, start, end);
+    if (!selector || !selector[0] || scala_given_selector(selector)) {
         return;
     }
     if (strcmp(selector, "*") == 0 || strcmp(selector, "_") == 0) {
-        scala_emit_import(ctx, prefix, "*");
+        scala_emit_import(ctx, st, prefix, "*");
         return;
     }
 
@@ -2533,14 +2633,16 @@ static void scala_parse_selector(CBMExtractCtx *ctx, const char *prefix, const c
     }
     const char *path =
         prefix && prefix[0] ? cbm_arena_sprintf(ctx->arena, "%s.%s", prefix, name) : name;
-    scala_emit_import(ctx, path, local);
+    scala_emit_import(ctx, st, path, local);
 }
 
-static void scala_parse_import_expr(CBMExtractCtx *ctx, const char *start, const char *end) {
+static void scala_parse_import_expr(CBMExtractCtx *ctx, uint32_t start_byte, const char *start,
+                                    const char *end) {
     char *expr = scala_trim_span(ctx->arena, start, end);
     if (!expr || !expr[0]) {
         return;
     }
+    scala_import_stmt_t st = {.start_byte = start_byte};
     char *open = strchr(expr, '{');
     char *close = strrchr(expr, '}');
     if (open && close && close > open) {
@@ -2549,14 +2651,20 @@ static void scala_parse_import_expr(CBMExtractCtx *ctx, const char *start, const
         while (plen > 0 && (prefix[plen - 1] == '.' || isspace((unsigned char)prefix[plen - 1]))) {
             prefix[--plen] = '\0';
         }
-        const char *part = open + 1;
-        for (const char *p = part;; p++) {
-            if (p == close || *p == ',') {
-                scala_parse_selector(ctx, prefix, part, p);
-                if (p == close) {
-                    break;
+        for (int pass = 0; pass < 2; pass++) { /* what the group hides, then its rows */
+            const char *part = open + 1;
+            for (const char *p = part;; p++) {
+                if (p == close || *p == ',') {
+                    if (pass == 0) {
+                        scala_collect_hidden(ctx, &st, part, p);
+                    } else {
+                        scala_parse_selector(ctx, &st, prefix, part, p);
+                    }
+                    if (p == close) {
+                        break;
+                    }
+                    part = p + 1;
                 }
-                part = p + 1;
             }
         }
         return;
@@ -2566,22 +2674,23 @@ static void scala_parse_import_expr(CBMExtractCtx *ctx, const char *start, const
     if (rename) {
         char *path = scala_trim_span(ctx->arena, expr, rename);
         char *local = scala_trim_span(ctx->arena, rename + 4, expr + strlen(expr));
-        scala_emit_import(ctx, path, local);
+        scala_emit_import(ctx, &st, path, local);
         return;
     }
     size_t len = strlen(expr);
     if ((len > 2 && strcmp(expr + len - 2, ".*") == 0) ||
         (len > 2 && strcmp(expr + len - 2, "._") == 0)) {
         expr[len - 2] = '\0';
-        scala_emit_import(ctx, expr, "*");
+        scala_emit_import(ctx, &st, expr, "*");
         return;
     }
     if (len > 6 && strcmp(expr + len - 6, ".given") == 0) {
         expr[len - 6] = '\0';
-        scala_emit_import(ctx, expr, "*");
+        /* givens only: which names it binds is not read here */
+        scala_emit_import_vis(ctx, &st, expr, "*", CBM_VIS_DEFAULT);
         return;
     }
-    scala_emit_import(ctx, expr, path_last(ctx->arena, expr));
+    scala_emit_import(ctx, &st, expr, path_last(ctx->arena, expr));
 }
 
 static void parse_scala_imports(CBMExtractCtx *ctx) {
@@ -2608,7 +2717,7 @@ static void parse_scala_imports(CBMExtractCtx *ctx) {
                 brace_depth--;
             }
             if (*p == '\0' || (*p == ',' && brace_depth == 0)) {
-                scala_parse_import_expr(ctx, part, p);
+                scala_parse_import_expr(ctx, ts_node_start_byte(node), part, p);
                 if (*p == '\0') {
                     break;
                 }
@@ -3104,46 +3213,6 @@ static void parse_spec_imports(CBMExtractCtx *ctx) {
 // that the main parser uses.  Adding another host language is a one-line
 // declaration in lang_specs.c.
 
-typedef struct {
-    TSNode script;
-    TSNode content;
-} CBMEmbeddedBlock;
-
-static void embedded_collect_content_nodes(TSNode root, const CBMEmbeddedLangSpec *spec,
-                                           CBMEmbeddedBlock *out, int *out_count, int max_out) {
-    /* Iterative DFS so deeply-nested script blocks are still found.  Cap the
-     * stack to a sane bound (host grammars do not have million-deep markup
-     * trees) — no need to introduce TSNodeStack here. */
-    enum { EMBED_STACK_CAP = 1024 };
-    TSNode stack[EMBED_STACK_CAP];
-    int top = 0;
-    stack[top++] = root;
-    while (top > 0 && *out_count < max_out) {
-        TSNode node = stack[--top];
-        const char *kind = ts_node_type(node);
-        if (strcmp(kind, spec->script_node_type) == 0) {
-            uint32_t cc = ts_node_child_count(node);
-            for (uint32_t k = 0; k < cc; k++) {
-                TSNode c = ts_node_child(node, k);
-                if (strcmp(ts_node_type(c), spec->content_node_type) == 0) {
-                    out[*out_count] = (CBMEmbeddedBlock){.script = node, .content = c};
-                    (*out_count)++;
-                    if (*out_count >= max_out) {
-                        return;
-                    }
-                    break; /* one content node per script element */
-                }
-            }
-            /* Do not descend into <script>'s children — content already taken. */
-            continue;
-        }
-        uint32_t count = ts_node_child_count(node);
-        for (int i = (int)count - 1; i >= 0 && top < EMBED_STACK_CAP; i--) {
-            stack[top++] = ts_node_child(node, (uint32_t)i);
-        }
-    }
-}
-
 static bool ascii_trimmed_equals(const char *value, const char *expected) {
     if (!value || !expected) {
         return false;
@@ -3221,29 +3290,36 @@ static bool apply_script_attribute(CBMExtractCtx *ctx, TSNode attribute, CBMLang
  * whether and how an inline program is parsed off the <script> start tag.
  * *language enters holding the spec row's default and leaves holding the
  * grammar to parse with; an attribute-free block (Astro's frontmatter fence)
- * keeps the row's language rather than falling through to JavaScript. */
+ * keeps the row's language rather than falling through to JavaScript.
+ * Pre-order cursor walk that does not descend into an attribute: no
+ * pending-node stack, so a start tag with many attributes is still read in
+ * full instead of dropping the block (#2388). */
 static bool script_embedded_language(CBMExtractCtx *ctx, TSNode script, CBMLanguage *language) {
-    enum { SCRIPT_ATTR_STACK_CAP = 128 };
-    TSNode stack[SCRIPT_ATTR_STACK_CAP];
-    int top = 0;
-    stack[top++] = script;
-    while (top > 0) {
-        TSNode node = stack[--top];
-        if (strcmp(ts_node_type(node), "attribute") == 0) {
-            if (!apply_script_attribute(ctx, node, language)) {
-                return false;
-            }
+    TSTreeCursor cursor = ts_tree_cursor_new(script);
+    bool parse = true;
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        bool is_attribute = ts_node_is_named(node) && strcmp(ts_node_type(node), "attribute") == 0;
+        if (is_attribute && !apply_script_attribute(ctx, node, language)) {
+            parse = false;
+            break;
+        }
+        if (!is_attribute && ts_tree_cursor_goto_first_child(&cursor)) {
             continue;
         }
-        uint32_t count = ts_node_named_child_count(node);
-        if ((int)count > SCRIPT_ATTR_STACK_CAP - top) {
-            return false;
+        bool done = false;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                done = true;
+                break;
+            }
         }
-        for (int i = (int)count - 1; i >= 0; i--) {
-            stack[top++] = ts_node_named_child(node, (uint32_t)i);
+        if (done) {
+            break;
         }
     }
-    return true;
+    ts_tree_cursor_delete(&cursor);
+    return parse;
 }
 
 /* CFML's <cfscript> carries no attributes and its embedded language is fixed
@@ -3253,17 +3329,17 @@ static bool markup_script_host(CBMLanguage language) {
            language == CBM_LANG_ASTRO;
 }
 
-static void parse_one_embedded_block(CBMExtractCtx *ctx, const CBMEmbeddedBlock *block,
+static void parse_one_embedded_block(CBMExtractCtx *ctx, TSNode content,
                                      CBMLanguage embedded_language) {
     const TSLanguage *language = cbm_ts_language(embedded_language);
     if (!language || ctx->source_len < 0) {
         return;
     }
     TSRange range = {
-        .start_point = ts_node_start_point(block->content),
-        .end_point = ts_node_end_point(block->content),
-        .start_byte = ts_node_start_byte(block->content),
-        .end_byte = ts_node_end_byte(block->content),
+        .start_point = ts_node_start_point(content),
+        .end_point = ts_node_end_point(content),
+        .start_byte = ts_node_start_byte(content),
+        .end_byte = ts_node_end_byte(content),
     };
     if (range.end_byte <= range.start_byte || range.end_byte > (uint32_t)ctx->source_len) {
         return;
@@ -3484,24 +3560,59 @@ static void parse_cfml_imports(CBMExtractCtx *ctx) {
     }
 }
 
+/* Parse the first content node of one script element, unless its tag rules
+ * inline extraction out. */
+static void parse_script_element(CBMExtractCtx *ctx, const CBMEmbeddedLangSpec *spec,
+                                 TSNode script) {
+    uint32_t cc = ts_node_child_count(script);
+    for (uint32_t k = 0; k < cc; k++) {
+        TSNode c = ts_node_child(script, k);
+        if (strcmp(ts_node_type(c), spec->content_node_type) != 0) {
+            continue;
+        }
+        CBMLanguage embedded_language = spec->embedded_language;
+        if (markup_script_host(ctx->language) &&
+            !script_embedded_language(ctx, script, &embedded_language)) {
+            return;
+        }
+        parse_one_embedded_block(ctx, c, embedded_language);
+        return; /* one content node per script element */
+    }
+}
+
+/* Iterative pre-order cursor walk: no pending-node stack and no block cap, so
+ * neither a wide page nor a run of data or template blocks ahead of the
+ * programs drops a block, and deep nesting cannot exhaust the C stack
+ * (#2388). Each block is filtered and parsed as it is found, in source
+ * order. */
+static void parse_embedded_blocks(CBMExtractCtx *ctx, const CBMEmbeddedLangSpec *spec) {
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        bool is_script = strcmp(ts_node_type(node), spec->script_node_type) == 0;
+        if (is_script) {
+            parse_script_element(ctx, spec, node);
+        }
+        /* Do not descend into <script>'s children: content already taken. */
+        if (!is_script && ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                ts_tree_cursor_delete(&cursor);
+                return;
+            }
+        }
+    }
+}
+
 static void parse_embedded_imports(CBMExtractCtx *ctx) {
     const CBMLangSpec *spec = cbm_lang_spec(ctx->language);
     if (!spec || !spec->embedded_imports) {
         return;
     }
     for (const CBMEmbeddedLangSpec *e = spec->embedded_imports; e->script_node_type != NULL; e++) {
-        enum { MAX_EMBEDDED_BLOCKS = 16 };
-        CBMEmbeddedBlock hits[MAX_EMBEDDED_BLOCKS];
-        int hit_count = 0;
-        embedded_collect_content_nodes(ctx->root, e, hits, &hit_count, MAX_EMBEDDED_BLOCKS);
-        for (int i = 0; i < hit_count; i++) {
-            CBMLanguage embedded_language = e->embedded_language;
-            if (markup_script_host(ctx->language) &&
-                !script_embedded_language(ctx, hits[i].script, &embedded_language)) {
-                continue;
-            }
-            parse_one_embedded_block(ctx, &hits[i], embedded_language);
-        }
+        parse_embedded_blocks(ctx, e);
     }
 }
 
@@ -4176,11 +4287,8 @@ static void parse_css_imports(CBMExtractCtx *ctx) {
 }
 
 // --- HTML imports ---
-// `<script src="app.js">` and `<link href="style.css">` reference sibling
-// files. tree-sitter-html exposes these as `start_tag` -> `attribute`
-// (attribute_name src/href) -> quoted_attribute_value -> attribute_value. DFS
-// for start_tags and emit one import per src/href value. (Embedded <script>
-// bodies are still handled separately by parse_embedded_imports.)
+// Mark src/href values (e.g. <script src="app.js"> and <link href="style.css">)
+// as HTML URLs. Imports in inline scripts come from parse_embedded_imports.
 static void html_extract_tag_src(CBMExtractCtx *ctx, TSNode tag) {
     CBMArena *a = ctx->arena;
     uint32_t nc = ts_node_named_child_count(tag);
@@ -4200,7 +4308,11 @@ static void html_extract_tag_src(CBMExtractCtx *ctx, TSNode tag) {
             path = cbm_node_text(a, val, ctx->source);
         }
         if (path && path[0]) {
-            CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
+            CBMImport imp = {
+                .local_name = path_last(a, path),
+                .module_path = path,
+                .kind = CBM_IMPORT_KIND_HTML_URL,
+            };
             cbm_imports_push(&ctx->result->imports, a, imp);
         }
     }

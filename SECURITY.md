@@ -126,7 +126,7 @@ Releases are created as **drafts** (invisible to users) and only published after
 2. **Sigstore cosign signing** — keyless digital signatures verifiable by anyone
 3. **SBOM** — Software Bill of Materials (SPDX) listing all vendored dependencies
 4. **SHA-256 checksums** — published with every release
-5. **VirusTotal scanning** — three behaviourally identical executable candidates — unstripped, debug-stripped and stripped — are derived from one linker output for every release product and scanned before smoke/soak. Zero malicious and zero suspicious is preferred; the only tolerated results are exactly one Microsoft malicious label ending in `!ml`, which is disclosed, and one "isolated" candidate per release (one other engine that judged every sibling form clean on the same definitions), which is never shipped and is named in the release notes. The selected executable is packaged without changing its SHA-256. After packaging, every distinct object extracted from the 14 shipped containers is scanned under the same policy — `install.sh`, `install.ps1`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, the MCPB `manifest.json` and the unpacked UI assets — so the covered surface is everything we publish, not only the executables. Release notes link the verdict for the exact bytes shipped; the per-candidate results and the selection table are published as release assets for independent audit.
+5. **VirusTotal scanning** — two to four behaviourally identical executable candidates are derived from one linker output for every release product (Linux: unstripped, debug-stripped and stripped; macOS adds a locals-stripped `strip -x` form; Windows: debug-stripped and stripped) and scanned before smoke/soak. Zero malicious and zero suspicious is preferred; the only tolerated results are exactly one Microsoft malicious label ending in `!ml`, which is disclosed, and one "isolated" candidate per release (one other engine that judged every sibling form clean on the same definitions), which is never shipped and is named in the release notes. The selected executable is packaged without changing its SHA-256. After packaging, every distinct object extracted from the 14 shipped containers is scanned under the same policy — `install.sh`, `install.ps1`, `LICENSE`, `THIRD_PARTY_NOTICES.md`, the MCPB `manifest.json` and the unpacked UI assets — so the covered surface is everything we publish, not only the executables. Release notes link the verdict for the exact bytes shipped; the per-candidate results and the selection table are published as release assets for independent audit.
 6. **OpenSSF Scorecard** — repository security health score
 7. **Registry publishing without stored tokens** — npm and PyPI accept uploads only through OIDC trusted publishing from `release.yml` running in one of two GitHub environments, both restricted to `main`: `release`, which requires the maintainer's approval and publishes stable versions, and `rc`, which publishes release candidates (`vX.Y.Z-rc.N`) unattended to npm's `next` tag and as PyPI pre-releases. The environment follows the version's shape, checked three times before upload; no long-lived npm or PyPI token exists. The packages are built in a separate job that holds no publishing identity, from a toolchain (build backend included) installed by hash; the publishing job only uploads them. Release candidates pass every gate above, identically. A gate (VirusTotal, security, license, CodeQL, lint) is never retried, and a release that went green only on an automatic retry of a flaky test says so in its release notes.
 
@@ -268,10 +268,21 @@ produces the shipped composition.
 ### Our release policy
 
 Before smoke and soak testing, each of the eight supported platform/link-mode
-products is built in three conventional forms from the same linked executable:
-stripped, debug-stripped and unstripped. All forms are hashed and submitted to
-VirusTotal once, before any result is known; nothing is rebuilt, re-stripped or
-re-submitted in response to a verdict. Selection is confined to that product:
+products is built in conventional forms from the same linked executable, 24
+candidates in all:
+
+- **Linux**: unstripped, debug-stripped and stripped;
+- **macOS**: unstripped, debug-stripped, locals-stripped (`strip -x`: local
+  symbols removed, global symbols kept) and stripped;
+- **Windows**: debug-stripped and stripped. There is no unstripped Windows
+  form: a COFF symbol table in a PE image is deprecated by the PE format
+  specification, and that form drew the same single-engine verdict in two
+  release runs, on bytes that were never shipped.
+
+The form set is fixed per platform in the release scripts, not chosen per
+release. All forms are hashed and submitted to VirusTotal once, before any
+result is known; nothing is rebuilt, re-stripped or re-submitted in response
+to a verdict. Selection is confined to that product:
 for example, a portable static Linux build can never be substituted for the
 ordinary dynamically linked Linux build.
 
@@ -291,9 +302,9 @@ Each candidate is classified as:
 One blocking candidate, or more than one isolated candidate, blocks the complete
 release, and so do an incomplete scan, a missing sibling and a provenance/hash
 mismatch. An isolated candidate is never shipped. Among the rest, the first
-clean form in the order stripped, debug-stripped, unstripped is shipped; only if
-every form is microsoft-ml is the stripped form shipped, with that verdict
-disclosed.
+clean form the product has, in the order stripped, locals-stripped,
+debug-stripped, unstripped, is shipped; only if every form is microsoft-ml is
+the stripped form shipped, with that verdict disclosed.
 
 The forms contain identical code, and two of them identical symbols, so a
 detection that the same engine does not repeat on any sibling form describes
@@ -320,14 +331,14 @@ response to an engine result. If the unstripped form is selected, it is larger
 and can expose compiler symbol names and build-time path metadata (but not source
 file contents by itself). Stripping also changes intentionally observable
 developer-facing surfaces such as symbolized backtraces, debugger visibility,
-and executable-symbol lookup; the two forms are therefore not claimed to be
+and executable-symbol lookup; the forms are therefore not claimed to be
 byte-for-byte or introspection-equivalent. They are conventional copy/strip
 outputs of one linker result, and the actually selected form—not its sibling—is
 subjected to the full smoke/soak gate. That trade-off is visible in the
 published selection evidence.
 
 Policy identifier: `cbm-vt-candidate-selection-v2`. It is reviewed at least
-every 90 days; last review: 2026-12-06, next review due: 2027-03-06.
+every 90 days; last review: 2026-12-07, next review due: 2027-03-07.
 
 ### If you find something real
 
