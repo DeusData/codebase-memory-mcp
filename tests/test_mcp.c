@@ -9174,6 +9174,82 @@ TEST(tool_index_status_fails_closed_without_indexed_checkout_identity) {
 /* BT-240 lean-default guard: the freshness verdict is diagnostics — a
  * report-only signal that never auto-indexes — so it must stay out of the
  * common (non-verbose) status call. */
+TEST(verification_scope_discovery) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    char *result =
+        cbm_mcp_handle_tool(srv, "check_index_coverage",
+                            "{\"project\":\"test-project\",\"format\":\"json\",\"paths\":[\"../"
+                            "outside.c\",\"main.go\"],\"suggest_verify\":true}");
+    ASSERT_NOT_NULL(result);
+    ASSERT_NOT_NULL(strstr(result, "verification_blocker"));
+    ASSERT_NOT_NULL(strstr(result, "invalid_path"));
+    ASSERT_NULL(strstr(result, "PROVEN"));
+    free(result);
+    result = cbm_mcp_handle_tool(
+        srv, "get_architecture",
+        "{\"project\":\"test-project\",\"format\":\"json\",\"suggest_verify\":true}");
+    ASSERT_NOT_NULL(result);
+    ASSERT_NOT_NULL(strstr(result, "expected_generation"));
+    ASSERT_NOT_NULL(strstr(result, "acyclic"));
+    ASSERT_NULL(strstr(result, "verdict"));
+    free(result);
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    PASS();
+}
+
+TEST(verification_language_discovery) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    const char *tools[] = {"search_graph", "get_file_outline"};
+    const char *requests[] = {"{\"project\":\"test-project\",\"name_pattern\":\"ProcessOrder\","
+                              "\"format\":\"json\",\"suggest_verify\":true}",
+                              "{\"project\":\"test-project\",\"file_path\":\"main.go\",\"format\":"
+                              "\"json\",\"suggest_verify\":true}"};
+    for (int i = 0; i < 2; i++) {
+        char *response = cbm_mcp_handle_tool(srv, tools[i], requests[i]);
+        ASSERT_NOT_NULL(response);
+        char *inner = extract_text_content(response);
+        ASSERT_NOT_NULL(inner);
+        ASSERT_NOT_NULL(strstr(inner, "\"function_language_candidate\":\"go\""));
+        ASSERT_NOT_NULL(strstr(inner, "ProcessOrder"));
+        ASSERT_NULL(strstr(inner, "\"verdict\""));
+        free(inner);
+        free(response);
+    }
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    PASS();
+}
+
+TEST(verification_snapshot_discovery) {
+    char tmp[256];
+    cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
+    ASSERT_NOT_NULL(srv);
+    const char *args = "{\"project\":\"test-project\",\"format\":\"json\",\"suggest_verify\":true}";
+    char *result = cbm_mcp_handle_tool(srv, "index_status", args);
+    ASSERT_NOT_NULL(result);
+    ASSERT_NOT_NULL(strstr(result, "store_generation"));
+    ASSERT_NOT_NULL(strstr(result, "check_index_coverage"));
+    free(result);
+    result = cbm_mcp_handle_tool(srv, "get_graph_schema", args);
+    ASSERT_NOT_NULL(result);
+    ASSERT_NOT_NULL(strstr(result, "verification_overlay"));
+    ASSERT_NOT_NULL(strstr(result, "REFUTED_BY"));
+    free(result);
+    cbm_mcp_server_set_tool_profile(srv, CBM_MCP_TOOL_PROFILE_SCOUT);
+    result = cbm_mcp_handle_tool(srv, "index_status", args);
+    ASSERT_NOT_NULL(result);
+    ASSERT_NULL(strstr(result, "verification"));
+    free(result);
+    cbm_mcp_server_free(srv);
+    cleanup_snippet_dir(tmp);
+    PASS();
+}
+
 TEST(tool_index_status_omits_freshness_by_default) {
     char tmp[256];
     cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
@@ -23687,6 +23763,20 @@ TEST(tool_compare_graphs_streams_stable_deltas_issue525) {
 
     char *first = compare_graphs_call(server, NULL);
     char *second = compare_graphs_call(server, NULL);
+    char *pinned = compare_graphs_call(server, ",\"suggest_verify\":true");
+    ASSERT_NOT_NULL(pinned);
+    char *pinned_inner = extract_text_content(pinned);
+    ASSERT_NOT_NULL(pinned_inner);
+    yyjson_doc *pinned_doc = yyjson_read(pinned_inner, strlen(pinned_inner), 0);
+    yyjson_val *pinned_root = yyjson_doc_get_root(pinned_doc);
+    ASSERT_TRUE(
+        yyjson_is_str(yyjson_obj_get(yyjson_obj_get(pinned_root, "base"), "store_generation")));
+    ASSERT_TRUE(
+        yyjson_is_str(yyjson_obj_get(yyjson_obj_get(pinned_root, "target"), "store_generation")));
+    ASSERT_NULL(strstr(first, "store_generation"));
+    yyjson_doc_free(pinned_doc);
+    free(pinned_inner);
+    free(pinned);
     ASSERT_NOT_NULL(first);
     ASSERT_NOT_NULL(second);
     ASSERT_STR_EQ(first, second);
@@ -31956,6 +32046,9 @@ SUITE(mcp) {
     RUN_TEST(tool_check_index_coverage_surfaces_lookup_errors);
     RUN_TEST(tool_index_status_includes_git_metadata);
     RUN_TEST(tool_index_status_fails_closed_without_indexed_checkout_identity);
+    RUN_TEST(verification_scope_discovery);
+    RUN_TEST(verification_language_discovery);
+    RUN_TEST(verification_snapshot_discovery);
     RUN_TEST(tool_index_status_omits_freshness_by_default);
     RUN_TEST(tool_index_status_freshness_verdict_current_when_indexed_checkout_matches);
     RUN_TEST(tool_index_status_freshness_verdict_stale_when_indexed_checkout_mismatches);

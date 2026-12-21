@@ -55,7 +55,8 @@ def measure(binary, profile, replay):
     if {t["name"] for t in upfront} != {"trace_path", "search_graph", "get_code_snippet"}:
         raise ValueError("Unexpected default tool loading")
     hints = {t["name"] for t in tools if "suggest_verify" in t["inputSchema"]["properties"]}
-    wanted = {"trace_path", "get_code_snippet", "detect_changes"}
+    wanted = {"get_code_snippet", "trace_path", "detect_changes", "search_graph", "get_file_outline",
+              "index_status", "get_graph_schema", "compare_graphs", "get_architecture", "check_index_coverage"}.intersection(inventory)
     if (profile == "scout") == ("verify" in inventory):
         raise ValueError("Unexpected checker visibility")
     if hints != (set() if replay or profile == "scout" else wanted):

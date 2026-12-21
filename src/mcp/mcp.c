@@ -64,6 +64,7 @@ enum {
 #include "mcp/test_impact_engine.h"
 #include "store/graph_mem.h"
 #include "store/store.h"
+#include "store/compare_pins.h"
 #include "store/store_impact.h"
 #include <sqlite3.h>
 #include "cypher/cypher.h"
@@ -600,6 +601,7 @@ static const tool_def_t TOOLS[] = {
      "\"max_output_tokens\":{\"type\":\"integer\",\"default\":3200,\"minimum\":128,"
      "\"maximum\":1000000},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"},"
+     "\"suggest_verify\":{\"type\":\"boolean\"},"
      "\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
      "\"detail\":{\"type\":\"string\",\"enum\":[\"ids\",\"default\"],\"default\":\"default\"}},"
      "\"required\":[\"project\"]}"},
@@ -688,9 +690,10 @@ static const tool_def_t TOOLS[] = {
      "\"required\":[\"qualified_name\",\"project\"]}"},
 
     {"get_file_outline",
-     "Declaration outline of one exact repository-relative file: optional exact label filter, "
-     "source order, exact total/offset/limit paging; file/folder/container nodes excluded.",
+     "Declarations in source order. Exact label filter and total/offset/limit paging. "
+     "Excludes file, folder and container nodes.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
+     "\"suggest_verify\":{\"type\":\"boolean\"},"
      "\"file_path\":{\"type\":\"string\",\"description\":\"Exact repository-relative "
      "file path\"},\"labels\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},"
      "\"maxItems\":16,\"description\":\"Optional exact node-label filter\"},"
@@ -701,19 +704,20 @@ static const tool_def_t TOOLS[] = {
      "\"required\":[\"project\",\"file_path\"]}"},
 
     {"get_graph_schema",
-     "Get node-label and edge-type counts. diagnostics=full also lists queryable properties.",
+     "Node and edge counts by type. diagnostics=full adds queryable properties.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"},"
+     "\"suggest_verify\":{\"type\":\"boolean\"},"
      "\"diagnostics\":{\"type\":\"string\",\"enum\":[\"none\",\"full\"],\"default\":\"none\"},"
      "\"limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":1,\"maximum\":500},"
      "\"offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0}},\"required\":["
      "\"project\"]}"},
 
     {"compare_graphs",
-     "Compare two indexed snapshots: deterministic target-only additions and base-only "
-     "removals of stable node/edge identities; each set capped by limit and a 512 KiB budget "
-     "with exact totals and truncation reasons.",
+     "Stable node/edge additions and removals between two indexes. Exact totals and truncation "
+     "reasons. Each set capped by limit and 512 KiB.",
      "{\"type\":\"object\",\"properties\":{"
+     "\"suggest_verify\":{\"type\":\"boolean\"},"
      "\"base_project\":{\"type\":\"string\",\"minLength\":1},"
      "\"target_project\":{\"type\":\"string\",\"minLength\":1},"
      "\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":1000,\"default\":200},"
@@ -728,6 +732,7 @@ static const tool_def_t TOOLS[] = {
      /* The aspects enum mirrors VALID_ASPECTS (see aspect_is_valid) — update both together. */
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"path\":{\"type\":"
      "\"string\",\"description\":\"Directory prefix.\"},"
+     "\"suggest_verify\":{\"type\":\"boolean\"},"
      "\"aspects\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"all\","
      "\"overview\",\"structure\",\"dependencies\",\"routes\",\"languages\",\"packages\","
      "\"entry_points\",\"hotspots\",\"boundaries\",\"layers\",\"file_tree\",\"clusters\","
@@ -793,10 +798,10 @@ static const tool_def_t TOOLS[] = {
      "\"project\"]}"},
 
     {"index_status",
-     "Project readiness, counts, root, watch state, coverage gaps, and doc_links (doc-comment "
-     "references: MENTIONS edges, unresolved by reason). diagnostics adds coverage rows; verbose "
-     "adds Git paths. Best-effort only; verify cited paths with check_index_coverage.",
+     "Readiness, counts, root, watch, coverage gaps and doc_links (MENTIONS and unresolved "
+     "references by reason). Check cited paths with check_index_coverage.",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
+     "\"suggest_verify\":{\"type\":\"boolean\"},"
      "\"verbose\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Add worktree/"
      "shadow Git paths for index-location debugging.\"},"
      "\"diagnostics\":{\"type\":\"string\",\"enum\":[\"none\",\"summary\",\"full\"],"
@@ -851,6 +856,7 @@ static const tool_def_t TOOLS[] = {
      "adds raw detail. Clean is not proof of completeness.",
      "{\"type\":\"object\",\"properties\":{"
      "\"project\":{\"type\":\"string\"},"
+     "\"suggest_verify\":{\"type\":\"boolean\"},"
      "\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":128},"
      "\"path_limit\":{\"type\":\"integer\",\"default\":20,\"minimum\":1,\"maximum\":128},"
      "\"path_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
@@ -3630,9 +3636,12 @@ static char *compare_graphs_error(const char *code, const char *message) {
     return result;
 }
 
+static bool wants_verification(cbm_mcp_server_t *srv, const char *args);
+
 static bool compare_arg_name_allowed(const char *name) {
     return strcmp(name, "base_project") == 0 || strcmp(name, "target_project") == 0 ||
-           strcmp(name, "limit") == 0 || strcmp(name, "scan_limit") == 0;
+           strcmp(name, "limit") == 0 || strcmp(name, "scan_limit") == 0 ||
+           strcmp(name, "suggest_verify") == 0;
 }
 
 static bool compare_parse_bounded_integer(yyjson_val *root, const char *key, int64_t default_value,
@@ -3684,6 +3693,12 @@ static bool compare_parse_arguments(const char *args, char **base_project, char 
         }
     }
 
+    yyjson_val *suggest = yyjson_obj_get(root, "suggest_verify");
+    if (suggest && !yyjson_is_bool(suggest)) {
+        *error_message = "suggest_verify must be boolean";
+        yyjson_doc_free(doc);
+        return false;
+    }
     yyjson_val *base = yyjson_obj_get(root, "base_project");
     yyjson_val *target = yyjson_obj_get(root, "target_project");
     if (!base || !yyjson_is_str(base) || yyjson_get_len(base) == 0 || !target ||
@@ -3909,9 +3924,12 @@ static char *handle_compare_graphs(cbm_mcp_server_t *server, const char *args) {
     yyjson_mut_doc_set_root(doc, root);
 
     cbm_graph_compare_result_t comparison = {0};
-    int compare_rc = cbm_store_compare_graphs(
+    bool suggest = wants_verification(server, args);
+    cbm_compare_pins_t pins = {0};
+    int compare_rc = cbm_store_compare_graphs_pinned(
         base_store, base_project, target_store, target_project, scan_limit, compare_cancel_callback,
-        compare_node_callback, compare_edge_callback, &response, &comparison);
+        compare_node_callback, compare_edge_callback, &response, &comparison,
+        suggest ? &pins : NULL);
     cbm_store_close(target_store);
     cbm_store_close(base_store);
 
@@ -3951,7 +3969,10 @@ static char *handle_compare_graphs(cbm_mcp_server_t *server, const char *args) {
         doc, &response.edges_removed, comparison.edges_removed_total, response.limit);
     bool built =
         base && target && nodes && edges && limits && nodes_added && nodes_removed && edges_added &&
-        edges_removed && yyjson_mut_obj_add_int(doc, root, "schema_version", 1) &&
+        edges_removed &&
+        (!suggest || (yyjson_mut_obj_add_str(doc, base, "store_generation", pins.base) &&
+                      yyjson_mut_obj_add_str(doc, target, "store_generation", pins.target))) &&
+        yyjson_mut_obj_add_int(doc, root, "schema_version", 1) &&
         yyjson_mut_obj_add_val(doc, root, "base", base) &&
         yyjson_mut_obj_add_val(doc, root, "target", target) &&
         yyjson_mut_obj_add_val(doc, nodes, "added", nodes_added) &&
@@ -4111,6 +4132,21 @@ static char *handle_get_graph_schema(cbm_mcp_server_t *srv, const char *args) {
     yyjson_mut_obj_add_bool(doc, root, "has_more", end < total);
     if (end < total) {
         yyjson_mut_obj_add_int(doc, root, "next_offset", end);
+    }
+
+    if (wants_verification(srv, args)) {
+        yyjson_mut_val *overlay = yyjson_mut_obj_add_obj(doc, root, "verification_overlay");
+        yyjson_mut_obj_add_bool(doc, overlay, "included_in_counts", false);
+        yyjson_mut_val *kinds = yyjson_mut_obj_add_arr(doc, overlay, "nodes");
+        const char *const labels_v[] = {"Contract",  "Obligation", "Assumption",
+                                        "Invariant", "Proof",      "Counterexample"};
+        for (size_t i = 0; i < sizeof(labels_v) / sizeof(labels_v[0]); i++)
+            yyjson_mut_arr_add_str(doc, kinds, labels_v[i]);
+        yyjson_mut_val *links = yyjson_mut_obj_add_arr(doc, overlay, "relations");
+        const char *const relations[] = {"ENSURES",    "REQUIRES",   "ASSUMES",       "PROVEN_BY",
+                                         "REFUTED_BY", "DEPENDS_ON", "INVALIDATED_BY"};
+        for (size_t i = 0; i < sizeof(relations) / sizeof(relations[0]); i++)
+            yyjson_mut_arr_add_str(doc, links, relations[i]);
     }
 
     /* Check ADR presence */
@@ -5103,6 +5139,7 @@ typedef struct {
     int fields_returned;
     int semantic_returned;
     bool connected_returned;
+    bool language_candidates;
     bool core_hint_returned;
     bool budget_hit;
     bool floor_exceeded;
@@ -5487,14 +5524,29 @@ static void emit_search_results_tree(cbm_sb_t *sb, const cbm_search_output_t *ou
     free(grouped_text);
 }
 
-/* json-stringified tree: the SAME grouped model as the text tree, serialized
- * as JSON for agents that need structured parsing — groups with a shared
- * (qn_prefix, file) and column-ordered row ARRAYS (never per-row key
- * envelopes; that legacy shape was 84% key overhead). */
+/* A suffix suggests a parser only. Do not fetch or classify source during search. */
+static const char *function_language_candidate(const char *file) {
+    const char *ext = file ? strrchr(file, '.') : NULL;
+    static const char *const languages[][2] = {
+        {".c", "c"}, {".py", "python"}, {".go", "go"}, {".rs", "rust"}, {".ts", "typescript"}};
+    for (size_t i = 0; ext && i < sizeof(languages) / sizeof(languages[0]); i++)
+        if (!strcmp(ext, languages[i][0]))
+            return languages[i][1];
+    return NULL;
+}
+
+static void add_language_candidate(yyjson_mut_doc *doc, yyjson_mut_val *obj, const char *file) {
+    const char *language = function_language_candidate(file);
+    if (language)
+        yyjson_mut_obj_add_str(doc, obj, "function_language_candidate", language);
+}
+
+/* The same grouped model as the text tree. Keep the shared (qn_prefix, file)
+ * and column-ordered rows. Per-row key envelopes cost 84% overhead. */
 static void emit_search_results_tree_json(yyjson_mut_doc *doc, yyjson_mut_val *root,
                                           const cbm_search_output_t *out, const char *const *fields,
                                           int nfields, cbm_store_t *store, const char *relationship,
-                                          bool include_connected, int returned) {
+                                          bool include_connected, int returned, bool candidates) {
     yyjson_mut_obj_add_str(doc, root, "qn_rule",
                            "qn = qn_prefix == \"\" ? name : qn_prefix + \".\" + name");
     yyjson_mut_val *cols = yyjson_mut_arr(doc);
@@ -5530,6 +5582,8 @@ static void emit_search_results_tree_json(yyjson_mut_doc *doc, yyjson_mut_val *r
             cur = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_strncpy(doc, cur, "qn_prefix", qn, plen);
             yyjson_mut_obj_add_strcpy(doc, cur, "file", file);
+            if (candidates)
+                add_language_candidate(doc, cur, file);
             cur_rows = yyjson_mut_arr(doc);
             yyjson_mut_obj_add_val(doc, cur, "rows", cur_rows);
             yyjson_mut_arr_add_val(groups, cur);
@@ -5634,7 +5688,8 @@ static char *sg_render_payload(bool json_format, const cbm_search_output_t *out,
             emit_search_results_ids_json(doc, root, out, plan->returned);
         } else {
             emit_search_results_tree_json(doc, root, out, fields, plan->fields_returned, store,
-                                          relationship, plan->connected_returned, plan->returned);
+                                          relationship, plan->connected_returned, plan->returned,
+                                          plan->language_candidates);
         }
     } else {
         /* The structured shape stays stable for semantic-only calls: an empty
@@ -5918,6 +5973,8 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         .fields_returned = requested_fields,
         .semantic_returned = semantic_page_count,
         .connected_returned = !detail_ids && include_connected,
+        .language_candidates =
+            json_format && !detail_ids && !semantic_only && wants_verification(srv, args),
         .core_hint_returned = diagnostic_hint != NULL,
         .budget_hit = false,
         .floor_exceeded = false,
@@ -5939,7 +5996,9 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         /* Preserve core graph answers in their stable ranked/name order.
          * Diagnostics and opt-in enrichment yield first, then whole lower-
          * ranked rows. No identifier, path, or field value is byte-sliced. */
-        if (plan.core_hint_returned) {
+        if (plan.language_candidates) {
+            plan.language_candidates = false;
+        } else if (plan.core_hint_returned) {
             plan.core_hint_returned = false;
         } else if (plan.connected_returned) {
             plan.connected_returned = false;
@@ -7347,12 +7406,8 @@ static void suggest_scalar(yyjson_mut_doc *doc, yyjson_mut_val *root, const cbm_
     if (!node->label || strcmp(node->label, "Function") || !node->file_path ||
         !node->qualified_name || !node->name)
         return;
-    const char *ext = strrchr(node->file_path, '.');
-    static const char *const languages[][2] = {
-        {".c", "c"}, {".py", "python"}, {".go", "go"}, {".rs", "rust"}, {".ts", "typescript"}};
-    for (size_t i = 0; ext && i < sizeof(languages) / sizeof(languages[0]); i++) {
-        if (strcmp(ext, languages[i][0]))
-            continue;
+    const char *language = function_language_candidate(node->file_path);
+    if (language) {
         const char *gen = yyjson_mut_get_str(yyjson_mut_obj_get(root, "store_generation"));
         yyjson_mut_val *request =
             verification_template(doc, root, node->project, gen,
@@ -7362,9 +7417,8 @@ static void suggest_scalar(yyjson_mut_doc *doc, yyjson_mut_val *root, const cbm_
             yyjson_mut_obj_add_str(doc, request, "file", node->file_path);
             yyjson_mut_obj_add_str(doc, request, "qualified_name", node->qualified_name);
             yyjson_mut_obj_add_str(doc, request, "symbol", node->name);
-            yyjson_mut_obj_add_str(doc, request, "language", languages[i][1]);
+            yyjson_mut_obj_add_str(doc, request, "language", language);
         }
-        return;
     }
 }
 
@@ -7849,6 +7903,7 @@ static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args
     mcp_add_store_generation(doc, meta_obj, store);
     yyjson_mut_obj_add_val(doc, root, "metadata", meta_obj);
 
+    bool suggest = wants_verification(srv, args);
     yyjson_mut_val *path_results = yyjson_mut_arr(doc);
     int path_returned = 0;
     size_t idx;
@@ -7872,6 +7927,8 @@ static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args
                 yyjson_mut_obj_add_str(doc, item, "freshness", "unavailable");
                 yyjson_mut_obj_add_str(doc, item, "recommended_action",
                                        "use_project_relative_path");
+                if (suggest)
+                    yyjson_mut_obj_add_str(doc, item, "verification_blocker", "invalid_path");
                 yyjson_mut_arr_add_val(path_results, item);
                 path_returned++;
                 continue;
@@ -7898,6 +7955,21 @@ static char *handle_check_index_coverage(cbm_mcp_server_t *srv, const char *args
                                           generation_matches, lookup_ok, exact_path_verified);
             yyjson_mut_obj_add_strcpy(doc, item, "status", status);
             yyjson_mut_obj_add_strcpy(doc, item, "freshness", freshness);
+            if (suggest) {
+                const char *why = NULL;
+                if (outside)
+                    why = "outside_project";
+                else if (!lookup_ok)
+                    why = "coverage_lookup_failed";
+                else if (!generation_matches || strcmp(recording_status, "complete"))
+                    why = "incomplete_or_stale_coverage";
+                else if (row_count)
+                    why = "recorded_coverage_gap";
+                else if (!exact_path_verified || !content_verified)
+                    why = "unverified_or_changed_content";
+                if (why)
+                    yyjson_mut_obj_add_str(doc, item, "verification_blocker", why);
+            }
             yyjson_mut_obj_add_bool(doc, item, "content_verified", content_verified);
             yyjson_mut_obj_add_strcpy(
                 doc, item, "recommended_action",
@@ -8299,6 +8371,19 @@ static char *handle_index_status(cbm_mcp_server_t *srv, const char *args) {
             yyjson_mut_obj_add_str(
                 doc, root, "hint",
                 "Project is empty. Re-run index_repository(repo_path=...) to populate.");
+        }
+        if (wants_verification(srv, args)) {
+            mcp_add_store_generation(doc, root, store);
+            const char *gen = yyjson_mut_get_str(yyjson_mut_obj_get(root, "store_generation"));
+            yyjson_mut_val *info = yyjson_mut_obj_add_obj(doc, root, "verification");
+            bool pinned = gen && *gen && strcmp(gen, "legacy") && have_proj_info &&
+                          !counts_unreadable && nodes > 0;
+            yyjson_mut_obj_add_bool(doc, info, "can_pin", pinned);
+            yyjson_mut_obj_add_str(
+                doc, info, "next",
+                pinned ? "Check exact paths with check_index_coverage. Use store_generation as "
+                         "expected_generation. Evidence requires an explicit check."
+                       : "Inspect index errors and reindex before checking.");
         }
         add_watch_status_json(srv, doc, root, project);
     } else {
@@ -9329,6 +9414,14 @@ static char *handle_get_architecture(cbm_mcp_server_t *srv, const char *args) {
 
     if (project) {
         yyjson_mut_obj_add_str(doc, root, "project", project);
+    }
+    if (project && !path_scoped && wants_verification(srv, args)) {
+        mcp_add_store_generation(doc, root, store);
+        const char *gen = yyjson_mut_get_str(yyjson_mut_obj_get(root, "store_generation"));
+        verification_template(
+            doc, root, project, gen,
+            "Select one stored edge_type. Choose acyclic for a project-wide rule or no_path, via "
+            "or direct with explicit endpoints. Check index coverage separately.");
     }
     if (default_summary) {
         yyjson_mut_obj_add_str(doc, root, "aspects_hint",
@@ -16609,6 +16702,8 @@ static char *handle_get_file_outline(cbm_mcp_server_t *srv, const char *args) {
         yyjson_mut_val *object = yyjson_mut_obj(doc);
         yyjson_mut_doc_set_root(doc, object);
         yyjson_mut_obj_add_str(doc, object, "file_path", normalized_path);
+        if (wants_verification(srv, args_text))
+            add_language_candidate(doc, object, normalized_path);
         yyjson_mut_val *columns = yyjson_mut_arr(doc);
         static const char *const column_names[] = {"name", "label", "lines", "qn"};
         for (size_t i = 0; i < sizeof(column_names) / sizeof(column_names[0]); i++) {

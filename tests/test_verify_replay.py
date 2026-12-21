@@ -176,7 +176,8 @@ def check_discovery(binary, root, expected):
         raise AssertionError("comparison inputs disagree with the available actions")
     live = "check" in expected
     for tool in replies[2]["tools"]:
-        if tool["name"] in {"get_code_snippet", "trace_path", "detect_changes"}:
+        if tool["name"] in {"get_code_snippet", "trace_path", "detect_changes", "search_graph", "get_file_outline",
+                            "index_status", "get_graph_schema", "compare_graphs", "get_architecture", "check_index_coverage"}:
             if ("suggest_verify" in tool["inputSchema"]["properties"]) != live:
                 raise AssertionError("unexpected verification suggestion surface")
     if (("manifest" in fields) != live or ("manifest" in capabilities) != live
