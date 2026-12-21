@@ -28,7 +28,9 @@ enum {
 typedef struct {
     const char *id;
     yyjson_val *request, *deps;
-    uint64_t needs;
+    uint64_t needs, consumers, pending;
+    unsigned depth;
+    const char *blocked_by, *root_blocker;
     bool dirty, eligible;
 } claim;
 
@@ -37,6 +39,7 @@ typedef struct {
     int proven, refuted, unknown, unreported_subjects;
     int replay_attempts, dependency_invalidations;
     int policy_drift, assumption_drift;
+    unsigned dependency_visits, dependency_depth;
 } scorecard;
 
 typedef struct {
@@ -118,8 +121,27 @@ static bool dependencies(batch *b, claim *c) {
         if (c->needs & bit)
             return false;
         c->needs |= bit;
+        d->consumers |= UINT64_C(1) << (c - b->items);
     }
     return true;
+}
+
+/* Claim indices are sorted by ID. Visit the lowest set bit first to keep
+ * dependency serialization, blocker selection and scheduling deterministic.
+ * The caller always supplies a nonempty mask, including at the 64-claim limit. */
+static size_t take_first(uint64_t *bits) {
+    uint64_t mask = *bits;
+    *bits &= mask - 1;
+#if defined(__GNUC__) || defined(__clang__)
+    return (size_t)__builtin_ctzll(mask);
+#else
+    size_t i = 0;
+    while (!(mask & 1)) {
+        mask >>= 1;
+        i++;
+    }
+    return i;
+#endif
 }
 
 static bool parse(batch *b, yyjson_val *root) {
@@ -434,10 +456,8 @@ static void policy_hash(batch *b, claim *c, char *out) {
         hash_part(&hash, "@contract");
         hash_part(&hash, contract);
     }
-    for (size_t i = 0; i < b->count; i++) {
-        if (c->needs & (UINT64_C(1) << i))
-            hash_part(&hash, b->items[i].id);
-    }
+    for (uint64_t ids = c->needs; ids;)
+        hash_part(&hash, b->items[take_first(&ids)].id);
     digest(&hash, out);
 }
 
@@ -492,14 +512,13 @@ static bool persist(batch *b, claim *c, const evaluation *e) {
         return true;
     char deps[CLAIM_LIMIT * (ID_LIMIT + 1) + 1] = {0};
     size_t used = 0;
-    for (size_t i = 0; i < b->count; i++) {
-        if (c->needs & (UINT64_C(1) << i)) {
-            if (used)
-                deps[used++] = ',';
-            size_t len = strlen(b->items[i].id);
-            memcpy(deps + used, b->items[i].id, len);
-            used += len;
-        }
+    for (uint64_t ids = c->needs; ids;) {
+        const char *id = b->items[take_first(&ids)].id;
+        if (used)
+            deps[used++] = ',';
+        size_t len = strlen(id);
+        memcpy(deps + used, id, len);
+        used += len;
     }
     sqlite3_stmt *st = NULL;
     bool ok = sqlite3_prepare_v2(b->db, "INSERT INTO hv_claims VALUES(?,?,?,?,?,?,?)", -1, &st,
@@ -574,6 +593,9 @@ static bool report(batch *b, claim *c, evaluation *e, yyjson_val *o) {
             yyjson_mut_obj_add_strcpy(b->out, row, "before", e->before)) &&
            yyjson_mut_obj_add_bool(b->out, row, "replayed", e->replayed) &&
            yyjson_mut_obj_add_bool(b->out, row, "eligible", c->eligible) &&
+           (!c->blocked_by ||
+            (yyjson_mut_obj_add_str(b->out, row, "blocked_by", c->blocked_by) &&
+             yyjson_mut_obj_add_str(b->out, row, "root_blocker", c->root_blocker))) &&
            (!reason || yyjson_mut_obj_add_strcpy(b->out, row, "reason", reason)) &&
            (!str(o, "binding") ||
             yyjson_mut_obj_add_strcpy(b->out, row, "binding", str(o, "binding")));
@@ -613,9 +635,8 @@ static bool overlay_claim(batch *b, claim *c, const evaluation *e, yyjson_val *o
         !overlay_node(b, c, "goal", "Obligation", e->verdict) ||
         !overlay_edge(b, c, "contract", "ENSURES", c, "goal"))
         return false;
-    for (size_t i = 0; i < b->count; i++) {
-        if (!(c->needs & (UINT64_C(1) << i)))
-            continue;
+    for (uint64_t ids = c->needs; ids;) {
+        size_t i = take_first(&ids);
         if (!overlay_edge(b, c, "goal", "DEPENDS_ON", &b->items[i], "goal"))
             return false;
         if (e->invalidated && b->items[i].dirty &&
@@ -680,11 +701,14 @@ static bool accept(batch *b, claim *c, evaluation *e, yyjson_val *o) {
 
 static bool evaluate(batch *b, claim *c, evaluation *e) {
     bool dirty = false;
-    for (size_t i = 0; i < b->count; i++) {
-        if (c->needs & (UINT64_C(1) << i)) {
-            e->blocked |= !b->items[i].eligible;
-            dirty |= b->items[i].dirty;
+    for (uint64_t ids = c->needs; ids;) {
+        const claim *provider = &b->items[take_first(&ids)];
+        if (!provider->eligible && !e->blocked) {
+            e->blocked = true;
+            c->blocked_by = provider->id;
+            c->root_blocker = provider->root_blocker ? provider->root_blocker : provider->id;
         }
+        dirty |= provider->dirty;
     }
     /* A stale binding or unusable cached artifact sends the candidate back
      * through ordinary verification, never through a cached verdict. */
@@ -740,20 +764,35 @@ static bool process(batch *b, claim *c) {
 /* Topological order, independent of manifest order. A cycle cannot create
  * its own evidence. Reject and roll back the entire run on no progress. */
 static bool process_all(batch *b) {
-    uint64_t done = 0;
+    uint64_t ready = 0;
+    for (size_t i = 0; i < b->count; i++) {
+        b->items[i].pending = b->items[i].needs;
+        if (!b->items[i].pending)
+            ready |= UINT64_C(1) << i;
+    }
     for (size_t n = 0; n < b->count; n++) {
-        size_t i = 0;
-        while (i < b->count && ((done & (UINT64_C(1) << i)) || (b->items[i].needs & ~done)))
-            i++;
-        if (i == b->count) {
+        if (!ready) {
             b->error = "cyclic_dependency";
             return false;
         }
-        if (!process(b, &b->items[i])) {
+        size_t i = take_first(&ready);
+        claim *provider = &b->items[i];
+        if (!process(b, provider)) {
             b->error = "claim_rejected_or_storage_limit";
             return false;
         }
-        done |= UINT64_C(1) << i;
+        for (uint64_t ids = provider->consumers; ids;) {
+            size_t j = take_first(&ids);
+            claim *consumer = &b->items[j];
+            consumer->pending &= ~(UINT64_C(1) << i);
+            if (!consumer->pending)
+                ready |= UINT64_C(1) << j;
+            if (consumer->depth <= provider->depth)
+                consumer->depth = provider->depth + 1;
+            if (consumer->depth > b->score.dependency_depth)
+                b->score.dependency_depth = consumer->depth;
+            b->score.dependency_visits++;
+        }
     }
     return true;
 }
@@ -779,6 +818,8 @@ static bool publish_scorecard(batch *b, yyjson_mut_val *root) {
            yyjson_mut_obj_add_int(d, o, "replay_attempts", s->replay_attempts) &&
            yyjson_mut_obj_add_int(d, o, "replay_successes", b->replayed) &&
            yyjson_mut_obj_add_int(d, o, "dependency_invalidations", s->dependency_invalidations) &&
+           yyjson_mut_obj_add_uint(d, o, "dependency_visits", s->dependency_visits) &&
+           yyjson_mut_obj_add_uint(d, o, "dependency_depth", s->dependency_depth) &&
            yyjson_mut_obj_add_int(d, o, "policy_drift", s->policy_drift) &&
            yyjson_mut_obj_add_int(d, o, "assumption_drift", s->assumption_drift) &&
            yyjson_mut_obj_add_uint(d, o, "removed", yyjson_mut_arr_size(b->removed)) &&

@@ -672,6 +672,45 @@ TEST(verify_ledger_scorecard_cold_warm_and_mutations) {
 
 /* A diamond and one independent claim. Reordering both the rows and
  * the two incoming edges must preserve the baseline's policy identity. */
+TEST(verify_ledger_scheduler_blockers) {
+    const char *input = "{\"run\":\"order\",\"claims\":[" CHAIN A_CLAIM("return 0;") "]}";
+    const char *error = NULL;
+    char *result = hv_live_batch(NULL, NULL, input, NULL, NULL, &error);
+    yyjson_doc *doc = result ? yyjson_read(result, strlen(result), 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *rows = yyjson_obj_get(root, "claims");
+    yyjson_val *score = yyjson_obj_get(root, "scorecard");
+    bool links = counted(score, "dependency_visits", 2) && counted(score, "dependency_depth", 2);
+    bool blockers = !yyjson_obj_get(yyjson_arr_get(rows, 0), "blocked_by") &&
+                    yyjson_equals_str(yyjson_obj_get(yyjson_arr_get(rows, 1), "blocked_by"), "a") &&
+                    yyjson_equals_str(yyjson_obj_get(yyjson_arr_get(rows, 2), "blocked_by"), "b") &&
+                    yyjson_equals_str(yyjson_obj_get(yyjson_arr_get(rows, 2), "root_blocker"), "a");
+    yyjson_doc_free(doc);
+    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    ASSERT(links);
+    ASSERT(blockers);
+    PASS();
+}
+
+TEST(verify_ledger_commit_contention) {
+    char *dir = th_mktempdir("cbm_hv");
+    ASSERT_NOT_NULL(dir);
+    const char *path = TH_PATH(dir, "ledger.db");
+    ASSERT(run_ledger(path, BASE, 0, "\"proven\":3"));
+    /* Hold a real SQLite read lock through publication. The writer can begin and
+     * evaluate all claims but cannot obtain the exclusive lock for COMMIT. */
+    sqlite3 *reader = NULL;
+    ASSERT_EQ(sqlite3_open_v2(path, &reader, SQLITE_OPEN_READONLY, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(reader, "BEGIN;SELECT * FROM hv_runs", NULL, NULL, NULL), SQLITE_OK);
+    const char *input = NEXT_RUN("interrupted", "return d;");
+    bool refused = run_ledger(path, input, 3, "publication_failed");
+    ASSERT_EQ(sqlite3_close(reader), SQLITE_OK);
+    ASSERT(refused);
+    ASSERT(run_ledger(path, input, 0, "\"replayed\":3"));
+    ASSERT_EQ(th_rmtree(dir), 0);
+    PASS();
+}
+
 TEST(verify_ledger_shared_provider) {
     char *dir = th_mktempdir("cbm_hv");
     ASSERT_NOT_NULL(dir);
@@ -754,6 +793,8 @@ TEST(verify_ledger_scorecard_drift_and_missing_cache) {
 }
 
 SUITE(verify_ledger) {
+    RUN_TEST(verify_ledger_scheduler_blockers);
+    RUN_TEST(verify_ledger_commit_contention);
     RUN_TEST(verify_ledger_revision_comparison);
     RUN_TEST(verify_ledger_projection_isolation);
     RUN_TEST(verify_ledger_graph_edit_matches_clean_run);

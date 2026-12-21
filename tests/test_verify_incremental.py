@@ -51,6 +51,55 @@ def normalized(report):
             for c in report["claims"]}
 
 
+def stress(binary, root):
+    # The highest bit is a provider and the lowest bit is a consumer. Lexically
+    # earlier consumers become ready at different times for each shape.
+    for shape in ("chain", "hub", "dense"):
+        for n in (32, 64):
+            name = f"{shape}{n}"
+            db = root / f"{name}.db"
+            ids = [f"node{i:02}" for i in range(n)]
+            items = []
+            for i, key in enumerate(ids):
+                deps = ids[i + 1:]
+                if shape == "hub":
+                    deps = deps[-1:]
+                if shape == "chain":
+                    deps = deps[:1]
+                items.append(identity(key, *reversed(deps)))
+            edges = n * (n - 1) // 2 if shape == "dense" else n - 1
+            depth = 1 if shape == "hub" else n - 1
+            submit(binary, root, db, "base", items, 0)
+            for item in items:
+                item["depends_on"].reverse()
+            items.reverse()
+            same = submit(binary, root, db, "same", items, 0, "base")
+            if same["replayed"] != n or stored(db, "base") != stored(db, "same"):
+                raise AssertionError((name, "reorder changed evidence"))
+            items[0] = identity(ids[-1], body="0")
+            warm = submit(binary, root, db, "edit", items, 1, "base")
+            other = root / f"{name}-cold.db"
+            cold = submit(binary, root, other, "edit", items[::-1], 1)
+            if stored(db, "edit") != stored(other, "edit") or normalized(warm) != normalized(cold):
+                raise AssertionError((name, "recheck disagrees with clean run"))
+            for report in (warm, cold, same):
+                score = report["scorecard"]
+                if score["dependency_visits"] != edges or score["dependency_depth"] != depth:
+                    raise AssertionError((name, score))
+            if (warm["replayed"] or warm["blocked"] != n - 1
+                    or warm["scorecard"]["dependency_invalidations"] != n - 1):
+                raise AssertionError((name, "invalidation mismatch"))
+            for report in (warm, cold):
+                for i, row in enumerate(report["claims"]):
+                    if row["eligible"] or row["id"] != ids[-1-i if shape != "hub" else i-1]:
+                        raise AssertionError((name, row))
+                    if i:
+                        provider = ids[-1] if shape == "hub" else ids[-i]
+                        if row["blocked_by"] != provider or row["root_blocker"] != ids[-1]:
+                            raise AssertionError((name, row))
+            print(name, edges, "visits", depth, "depth", n - 1, "blocked")
+
+
 def exercise(binary, root):
     (root / "runtime").mkdir()
     db = root / "warm.db"
@@ -98,3 +147,4 @@ def exercise(binary, root):
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="cbmi-", dir="/tmp" if os.name == "posix" else None) as d:
         exercise(Path(sys.argv[1]).resolve(), Path(d).resolve())
+        stress(Path(sys.argv[1]).resolve(), Path(d).resolve())
