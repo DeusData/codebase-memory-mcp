@@ -244,6 +244,9 @@ TEST(cypher_parse_rejects_match_after_with) {
     ASSERT_NEQ(rc, 0);
     ASSERT_NOT_NULL(err);
     ASSERT_NULL(q);
+    /* The refusal names the reason: the unread tail starts with a MATCH after
+     * a WITH stage. */
+    ASSERT(strstr(err, "a MATCH after WITH is not supported") != NULL);
 
     free(err);
     PASS();

@@ -2273,6 +2273,13 @@ int cbm_parse(const cbm_token_t *tokens, int token_count, cbm_parse_result_t *ou
         tail->union_all = match(&p, TOK_ALL);
     }
 
+    /* Every token must be consumed. The grammar treats RETURN as optional, so
+     * a query with any typo after RETURN used to stop parsing there and
+     * succeed anyway. The dropped tail took the filter and the RETURN with it,
+     * and the engine answered from the fragment it had parsed, using its
+     * default projection. That reported success and returned wrong rows, which
+     * is worse than a refusal because nothing tells the caller to look. Refuse
+     * instead. */
     if (peek(&p)->type != TOK_EOF) {
         const char *hint = "";
         if (tail->with_clause && (check(&p, TOK_MATCH) || check(&p, TOK_OPTIONAL))) {
