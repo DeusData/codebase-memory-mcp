@@ -283,6 +283,12 @@ static int run_typed_language_contract(const OrderedSignatureLanguage *language)
     init_function_def(&defs[2], &arena, language, "trailing_unknown", trailing_carrier, 3);
     init_function_def(&defs[3], &arena, language, "nullable", nullable_carrier, 1);
     init_function_def(&defs[4], &arena, language, "count_zero", count_zero_carrier, 0);
+    /* Kotlin names a project type through the declared-type step's identity
+     * (type_scope.h), which the pipeline hands every definition; a bare name
+     * without one has no type. The nullable slot carries its identity. */
+    if (language->lang == CBM_LANG_KOTLIN) {
+        defs[3].type_scope = cbm_arena_sprintf(&arena, "Thing=cbm.ordered.%s.Thing", language->tag);
+    }
 
     CBMTypeRegistry *registry = language->build(&arena, defs, 5);
     if (!registry) {

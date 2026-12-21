@@ -3674,7 +3674,9 @@ static void mk_rule_nodes(cbm_pipeline_ctx_t *ctx, CBMArena *a, CBMHashTable *wa
     }
     for (int i = 0; i < count; i++) {
         const char *fp = nodes[i]->file_path;
-        if (!fp || !nodes[i]->name || !cbm_ht_get(want, fp)) {
+        /* rules by name: never a node only typed rules reach */
+        if (!fp || !nodes[i]->name || !cbm_ht_get(want, fp) ||
+            !cbm_gbuf_node_name_lookup(nodes[i])) {
             continue;
         }
         const char *key = mk_rule_key(a, fp, nodes[i]->name);
@@ -4212,7 +4214,9 @@ static int sh_link(cbm_pipeline_ctx_t *ctx, const sh_hits_t *h) {
     if (cbm_gbuf_find_by_label(ctx->gbuf, "Function", &nodes, &count) == 0) {
         for (int i = 0; i < count; i++) {
             const char *fp = nodes[i]->file_path;
-            const char *key = fp ? cbm_ht_get_key(files, fp) : NULL;
+            /* line ranges: never a node only typed rules reach */
+            const char *key =
+                fp && cbm_gbuf_node_name_lookup(nodes[i]) ? cbm_ht_get_key(files, fp) : NULL;
             if (key && sh_grow((void **)&spans, &cap, n, sizeof(*spans))) {
                 spans[n++] = (sh_span_t){key, nodes[i]};
             }
@@ -4424,7 +4428,7 @@ static void sh_mark_declarers(cbm_pipeline_ctx_t *ctx, CBMHashTable *declarers) 
         }
         snprintf(buf, sizeof(buf), "%.*s%s%s}", (int)(pl - SKIP_ONE), empty ? "{" : props,
                  empty ? "" : ",", MARK);
-        (void)cbm_gbuf_node_set_properties_json(f, buf);
+        (void)cbm_gbuf_node_set_properties_json(ctx->gbuf, f, buf);
     }
 }
 

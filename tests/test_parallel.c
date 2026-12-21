@@ -22,6 +22,7 @@
 #include "foundation/log.h"
 #include "foundation/mem.h"
 #include "foundation/slab_alloc.h"
+#include "foundation/str_util.h"
 #include "cbm.h"
 #include "helpers.h" /* cbm_kind_in_set_free_cache */
 #include "result_spill.h"
@@ -2269,6 +2270,80 @@ TEST(parallel_lsp_exact_index_handles_repeated_synthetic_occurrences_without_lin
 }
 
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+extern uint64_t cbm_js_walk_test_take(uint64_t *roots);
+
+static int check_js_wide_body(bool tsx) {
+    const char *path = tsx ? "wide.tsx" : "wide.js";
+    uint64_t prev = 0;
+    for (int n = 1024; n <= 4096; n *= 2) {
+        const int capacity = 512 + n * 96;
+        char *src = malloc(capacity);
+        ASSERT_NOT_NULL(src);
+        int len = 0;
+        CBM_SNPRINTF_APPEND(
+            src, capacity, len,
+            "function run(){ function load(){ function invoke(cb){ cb(); } function cb(){} ");
+        for (int i = 0; i < n; i++)
+            CBM_SNPRINTF_APPEND(src, capacity, len, "plain(); %s invoke(cb)\n",
+                                tsx ? "<Widget />;" : "new C();");
+        CBM_SNPRINTF_APPEND(src, capacity, len,
+                            "return require('./source'); } const {open}=load(); open(); "
+                            "function small(){return require('./source');} ");
+        for (int i = 0; i < n; i++)
+            CBM_SNPRINTF_APPEND(src, capacity, len, "const {f%d}=small(); f%d(); ", i, i);
+        CBM_SNPRINTF_APPEND(
+            src, capacity, len,
+            "function make(){const end=()=>1; return end;} const end=make(); end(); }");
+        ASSERT_LTE(len, capacity - 2);
+        uint64_t roots;
+        cbm_js_walk_test_take(&roots);
+        CBMFileResult *r = cbm_extract_file(src, len, tsx ? CBM_LANG_TSX : CBM_LANG_JAVASCRIPT,
+                                            "test", path, 0, NULL, NULL);
+        uint64_t work = cbm_js_walk_test_take(&roots);
+        ASSERT_NOT_NULL(r);
+        int callbacks = 0, ends = 0, invokes = 0, loads = 0, sites = 0;
+        for (int i = 0; i < r->calls.count; i++) {
+            const CBMCall *c = &r->calls.items[i];
+            if (!c->callee_name)
+                continue;
+            if (!strcmp(c->callee_name, tsx ? "Widget" : "C"))
+                sites++;
+            if (!strcmp(c->callee_name, "invoke"))
+                invokes++;
+            if (!strcmp(c->callee_name, "cb") && c->js_local_target)
+                callbacks++;
+            if (!strcmp(c->callee_name, "end") && c->js_local_target)
+                ends++;
+            if (c->js_loader && c->js_producer_call < 0)
+                loads++;
+        }
+        cbm_free_result(r);
+        free(src);
+        printf("JS wide %s n=%d work=%llu roots=%llu callbacks=%d ends=%d loads=%d sites=%d\n",
+               path, n, (unsigned long long)work, (unsigned long long)roots, callbacks, ends, loads,
+               sites);
+        ASSERT_EQ(sites, n);
+        ASSERT_EQ(invokes, n);
+        ASSERT_EQ(callbacks, 1);
+        ASSERT_EQ(ends, 1);
+        ASSERT_EQ(loads, n + 1);
+        ASSERT_LTE(roots, 16);
+        ASSERT_LTE(2 * n, work);
+        if (prev)
+            ASSERT_LTE(work * 10, prev * 23);
+        prev = work;
+    }
+    PASS();
+}
+
+TEST(parallel_js_wide_body_work) {
+    return check_js_wide_body(false);
+}
+
+TEST(parallel_tsx_wide_body_work) {
+    return check_js_wide_body(true);
+}
+
 enum { CALL_REFERENCE_SCALE_OCCURRENCES = 128 };
 
 typedef struct {
@@ -2415,6 +2490,160 @@ TEST(parallel_call_reference_lookup_rows_grow_linearly) {
     PASS();
 }
 #endif
+
+/* Keep the hook's real member and the unshadowed import in both resolvers. */
+TEST(parallel_tsx_lexical_calls_issue3213) {
+    static const struct {
+        char *file;
+        CBMLanguage lang;
+        const char *source;
+    } inputs[] = {
+        {"origins.ts", CBM_LANG_TYPESCRIPT,
+         "function builder(){ const emit = () => 1; return emit; }\n"
+         "function invoke(done: () => void){ done(); }\n"
+         "function done() {}\n"
+         "function load(){return require('./source');}\n"
+         "function reload(){const p = require.resolve('./source'); return require(p);}\n"
+         "function hidden(){let exports; run(() => {const exports = require('./source');}); return "
+         "exports;}\n"
+         "function indirect(){let exports; run(() => { exports = require('./source'); }); return "
+         "exports;}\n"
+         "export function Run(){ const emit = builder(); emit(); invoke(done);\n"
+         " const {open, stray} = load(); open(); stray();\n"
+         " const {close} = reload(); close(); const {reset} = indirect(); reset(); }\n"
+         "export function Hidden(){ const {open} = hidden(); open(); }\n"
+         "export function Shadow(done: () => void){const emit = other(); emit(); done();}\n"},
+        {"source.js", CBM_LANG_JAVASCRIPT,
+         "exports.open = function open() {}; exports.close = function close() {};\n"
+         "exports.reset = function reset() {};\n"},
+        {"unrelated.js", CBM_LANG_JAVASCRIPT, "function stray() {} function outsider() {}\n"},
+        {"consumer.js", CBM_LANG_JAVASCRIPT,
+         "function use(){const outsider = require('outsider'); outsider();}\n"},
+        {"helpers.js", CBM_LANG_JAVASCRIPT,
+         "function build(){ function tick() {} return {tick}; } module.exports.build = build;\n"},
+        {"use.js", CBM_LANG_JAVASCRIPT,
+         "const {build} = require('./helpers');\n"
+         "function consume(){ const {tick} = build(); tick(); }\n"},
+        {"factory.ts", CBM_LANG_TYPESCRIPT,
+         "const createApp = () => { return function destroy() {} };\n"
+         "function makeClass() { class Gateway {} return Gateway; }\n"
+         "function unrelated() { function wrong() {} return () => 1; }\n"
+         "export function Run() { const destroy = createApp(); destroy();\n"
+         "  const Gateway = makeClass(); new Gateway();\n"
+         "  const wrong = unrelated(); wrong(); }\n"
+         "function finish(x: number, resolve: () => void) { resolve(); }\n"
+         "function ignore(resolve: () => void) { resolve(); }\n"
+         "export function Send() { const resolve = () => {}; finish(1, resolve);\n"
+         "  ignore(() => {}); }\n"},
+        {"loader.ts", CBM_LANG_TYPESCRIPT,
+         "export function Load() { const { Service } = loadPackageCached('service');\n"
+         "  new Service(); const { fake } = makeResult(); fake(); }\n"},
+        {"service.ts", CBM_LANG_TYPESCRIPT, "export class Service {} export function fake() {}\n"},
+        {"client.js", CBM_LANG_JAVASCRIPT,
+         "function Connect() { var Daemon = require('./Daemon.js'); new Daemon({}); }\n"},
+        {"Daemon.js", CBM_LANG_JAVASCRIPT, "function Daemon() {} module.exports = Daemon;\n"},
+        {"hooks.ts", CBM_LANG_TYPESCRIPT,
+         "import {useCallback} from 'react';\n"
+         "export function useToggle(){const setMode=useCallback((x:string)=>x,[]);\n"
+         "  return {setMode, reset:()=>true};}\n"},
+        {"widget.tsx", CBM_LANG_TSX,
+         "import {useCallback} from 'react';\n"
+         "import {useToggle as useMode} from './hooks';\n"
+         "import {save} from './other';\n"
+         "export function Widget(){const {setMode,reset}=useMode();\n"
+         "  const change=useCallback((x:string)=>{setMode(x);reset()},[setMode]);\n"
+         "  return <button onClick={()=>change('on')}/>;}\n"
+         "export function Free(){save();}\n"
+         "export function Local(){const save=useCallback(()=>true,[]);save();}\n"},
+        {"other.tsx", CBM_LANG_TSX,
+         "export function save(){return false;}\n"
+         "export function Other(){const change=(x:string)=>x; return change('x');}\n"
+         "export const service={setMode(x:string){return x;}};\n"
+         "export function Panel(){return <aside/>;}\n"},
+        {"missing.tsx", CBM_LANG_TSX,
+         "import {Card} from './absent';\n"
+         "export function Missing(){return <Card/>;}\n"
+         "export function Sibling(){const Card=()=> <span/>; return <Card/>;}\n"},
+        {"component.tsx", CBM_LANG_TSX, "export function Panel(){return <div/>;}\n"},
+        {"view.tsx", CBM_LANG_TSX,
+         "import {Panel} from './component';\n"
+         "export function View(){return <Panel/>;}\n"
+         "export function Shadow(){const Panel=()=> <span/>; return <Panel/>;}\n"},
+    };
+    static const struct {
+        const char *from;
+        const char *to;
+        int expected;
+    } edges[] = {
+        {"app.origins.Run", "app.origins.emit", 1},
+        {"app.origins.invoke", "app.origins.done", 1},
+        {"app.origins.Shadow", "app.origins.emit", 0},
+        {"app.origins.Shadow", "app.origins.done", 0},
+        {"app.origins.Run", "app.source.open", 1},
+        {"app.origins.Hidden", "app.source.open", 0},
+        {"app.origins.Run", "app.source.close", 1},
+        {"app.origins.Run", "app.source.reset", 1},
+        {"app.origins.Run", "app.unrelated.stray", 0},
+        {"app.consumer.use", "app.unrelated.outsider", 0},
+        {"app.use.consume", "app.helpers.tick", 1},
+        {"app.factory.Run", "app.factory.destroy", 1},
+        {"app.factory.Run", "app.factory.Gateway", 1},
+        {"app.factory.Run", "app.factory.wrong", 0},
+        {"app.factory.finish", "app.factory.resolve", 1},
+        {"app.factory.ignore", "app.factory.resolve", 0},
+        {"app.loader.Load", "app.service.Service", 1},
+        {"app.loader.Load", "app.service.fake", 0},
+        {"app.client.Connect", "app.Daemon.Daemon", 1},
+        {"app.widget.Widget", "app.hooks.useToggle", 1},
+        {"app.widget.Widget", "app.hooks.reset", 1},
+        {"app.widget.Widget", "app.other.setMode", 0},
+        {"app.widget.Widget", "app.other.change", 0},
+        {"app.widget.Free", "app.other.save", 1},
+        {"app.widget.Local", "app.other.save", 0},
+        {"app.missing.Missing", "app.missing.Card", 0},
+        {"app.view.View", "app.component.Panel", 1},
+        {"app.view.View", "app.view.Panel", 0},
+        {"app.view.Shadow", "app.component.Panel", 0},
+        {"app.view.Shadow", "app.other.Panel", 0},
+    };
+    char *dir = th_mktempdir("cbm_tsx_3213");
+    ASSERT_NOT_NULL(dir);
+    enum { N = sizeof(inputs) / sizeof(inputs[0]) };
+    char paths[N][512];
+    cbm_file_info_t files[N] = {0};
+    for (int i = 0; i < N; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", dir, inputs[i].file);
+        if (th_write_file(paths[i], inputs[i].source) != 0) {
+            th_rmtree(dir);
+            FAIL("cannot write TSX fixture");
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = inputs[i].file;
+        files[i].language = inputs[i].lang;
+    }
+    cbm_gbuf_t *graphs[] = {
+        run_sequential_with_lsp_cross_and_mutator("app", dir, files, N, NULL, NULL, true),
+        run_parallel_with_extract_opts_and_mutator("app", dir, files, N, 1, NULL, NULL, NULL, true),
+    };
+    bool ok = true;
+    for (int g = 0; g < 2; g++) {
+        cbm_gbuf_t *graph = graphs[g];
+        for (size_t i = 0; graph && i < sizeof(edges) / sizeof(edges[0]); i++) {
+            int count = count_edges_between_nodes(graph, cbm_gbuf_find_by_qn(graph, edges[i].from),
+                                                  cbm_gbuf_find_by_qn(graph, edges[i].to), "CALLS");
+            if (count != edges[i].expected) {
+                printf("  %s: %s -> %s expected %d, got %d\n", g ? "parallel" : "sequential",
+                       edges[i].from, edges[i].to, edges[i].expected, count);
+                ok = false;
+            }
+        }
+        ok = ok && graph != NULL;
+        cbm_gbuf_free(graph);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
 
 /* A lexical callable named like a module component owns the JSX occurrence.
  * Keep a direct component call as a positive control, and require both graph
@@ -2887,6 +3116,125 @@ TEST(parallel_tsx_import_namespace_exact_parity) {
         ASSERT_EQ(observation.edge_counts[route][TS_EXACT_NAMESPACE_INNER_CALL], 1);
         ASSERT_EQ(observation.edge_counts[route][TS_EXACT_NAMESPACE_CONSTRUCTOR_CALL], 1);
     }
+    PASS();
+}
+
+static int count_outgoing_edges(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                const char *edge_type) {
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (!gbuf || !source ||
+        cbm_gbuf_find_edges_by_source_type(gbuf, source->id, edge_type, &edges, &count) != 0) {
+        return -1;
+    }
+    return count;
+}
+
+/* #3406: both pipelines bind a flat destructured relative require by the
+ * exported member name, and only to the module that defines it. This harness
+ * runs no imports pass, so the IMPORTS edge stays with the contract test. */
+enum {
+    CJS_RUN_LIFT = 0,
+    CJS_RUN_SCALE,
+    CJS_RUN_TOTAL,
+    CJS_FILE_SCALE,
+    CJS_FILE_TOTAL,
+    CJS_ABSENT_TOTAL,
+    CJS_SHADOW_TOTAL,
+    CJS_DECOY,
+    CJS_COUNT
+};
+
+TEST(parallel_cjs_destructured_require_exact_parity) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_cjs_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
+    char paths[3][512];
+    static const char *const names[3] = {"entry.js", "lib.js", "other.js"};
+    static const char *const sources[3] = {
+        "const { lift, scale: triple } = require('./lib.js');\n"
+        "const { missing: wrong } = require('./lib.js');\n"
+        "triple(1);\n"
+        "function run(n) { return triple(lift(n)); }\n"
+        "function callAbsent() { return wrong(); }\n"
+        "function withCallback(lift) { return lift(1); }\n"
+        "function withAlias(triple) { return triple(1); }\n"
+        "module.exports = { run, callAbsent, withCallback, withAlias };\n",
+        "function lift(n) { return n + 1; }\n"
+        "function scale(n) { return 3 * n; }\n"
+        "function triple(n) { return 0; }\n"
+        "function wrong(n) { return 1; }\n"
+        "module.exports = { lift, scale, triple, wrong };\n",
+        "function lift() { return 99; }\nfunction triple() { return 123; }\n"
+        "function missing() { return 0; }\n"
+        "module.exports = { lift, triple, missing };\n"};
+    cbm_file_info_t files[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, names[i]);
+        ASSERT_EQ(th_write_file(paths[i], sources[i]), 0);
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)names[i];
+        files[i].language = CBM_LANG_JAVASCRIPT;
+    }
+
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cjs", tmpdir, files, 3, NULL, NULL, true),
+        run_parallel_with_extract_opts_and_mutator("cjs", tmpdir, files, 3, 2, NULL, NULL, NULL,
+                                                   true),
+    };
+    int got[2][CJS_COUNT];
+    for (int route = 0; route < 2; route++) {
+        cbm_gbuf_t *g = graphs[route];
+        for (int k = 0; k < CJS_COUNT; k++) {
+            got[route][k] = -1;
+        }
+        if (!g) {
+            continue;
+        }
+        const cbm_gbuf_node_t *run = cbm_gbuf_find_by_qn(g, "cjs.entry.run");
+        const cbm_gbuf_node_t *lift = cbm_gbuf_find_by_qn(g, "cjs.lib.lift");
+        const cbm_gbuf_node_t *scale = cbm_gbuf_find_by_qn(g, "cjs.lib.scale");
+        const cbm_gbuf_node_t *entry = cbm_gbuf_find_by_qn(g, "cjs.entry");
+        const cbm_gbuf_node_t *absent = cbm_gbuf_find_by_qn(g, "cjs.entry.callAbsent");
+        const cbm_gbuf_node_t *with_cb = cbm_gbuf_find_by_qn(g, "cjs.entry.withCallback");
+        const cbm_gbuf_node_t *with_alias = cbm_gbuf_find_by_qn(g, "cjs.entry.withAlias");
+        const cbm_gbuf_node_t *other_lift = cbm_gbuf_find_by_qn(g, "cjs.other.lift");
+        const cbm_gbuf_node_t *other_triple = cbm_gbuf_find_by_qn(g, "cjs.other.triple");
+        const cbm_gbuf_node_t *lib_triple = cbm_gbuf_find_by_qn(g, "cjs.lib.triple");
+        const cbm_gbuf_node_t *lib_wrong = cbm_gbuf_find_by_qn(g, "cjs.lib.wrong");
+        if (!run || !lift || !scale || !entry || !absent || !with_cb || !with_alias ||
+            !other_lift || !other_triple || !lib_triple || !lib_wrong) {
+            continue;
+        }
+        got[route][CJS_RUN_LIFT] = count_edges_between_nodes(g, run, lift, "CALLS");
+        got[route][CJS_RUN_SCALE] = count_edges_between_nodes(g, run, scale, "CALLS");
+        got[route][CJS_RUN_TOTAL] = count_outgoing_edges(g, run, "CALLS");
+        got[route][CJS_FILE_SCALE] = count_edges_between_nodes(g, entry, scale, "CALLS");
+        got[route][CJS_FILE_TOTAL] = count_outgoing_edges(g, entry, "CALLS");
+        got[route][CJS_ABSENT_TOTAL] = count_outgoing_edges(g, absent, "CALLS");
+        got[route][CJS_SHADOW_TOTAL] = count_outgoing_edges(g, with_cb, "CALLS") +
+                                       count_outgoing_edges(g, with_alias, "CALLS");
+        got[route][CJS_DECOY] = count_edges_between_nodes(g, run, other_lift, "CALLS") +
+                                count_edges_between_nodes(g, run, other_triple, "CALLS") +
+                                count_edges_between_nodes(g, run, lib_triple, "CALLS") +
+                                count_edges_between_nodes(g, entry, lib_triple, "CALLS") +
+                                count_edges_between_nodes(g, absent, lib_wrong, "CALLS");
+    }
+    static const int want[CJS_COUNT] = {1, 1, 2, 1, 1, 0, 0, 0};
+    bool ok = true;
+    for (int route = 0; route < 2; route++) {
+        for (int k = 0; k < CJS_COUNT; k++) {
+            if (got[route][k] != want[k]) {
+                printf("  CJS route=%d metric=%d got=%d want=%d\n", route, k, got[route][k],
+                       want[k]);
+                ok = false;
+            }
+        }
+    }
+    cbm_gbuf_free(graphs[0]);
+    cbm_gbuf_free(graphs[1]);
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(ok);
     PASS();
 }
 
@@ -3718,22 +4066,26 @@ TEST(parallel_kotlin_nonbinary_operator_carriers_reach_graph) {
                                           "app/Main.kt", 0, NULL, NULL);
     ASSERT_NOT_NULL(raw);
     ASSERT_FALSE(raw->has_error || raw->parse_incomplete);
+    /* The file's own run names a method of a class the file declares by the
+     * graph's QN: the file module, then Class.method. */
+#define KT_NONBINARY_MODULE "cbm_kt_nonbinary_operators.app.Main"
     kotlin_implicit_probe_t unary = probe_kotlin_implicit_site(
-        raw, "negate", "unaryMinus", "app.UnaryBox.unaryMinus", "lsp_kt_operator");
+        raw, "negate", "unaryMinus", KT_NONBINARY_MODULE ".UnaryBox.unaryMinus", "lsp_kt_operator");
     kotlin_implicit_probe_t contains = probe_kotlin_implicit_site(
-        raw, "hasValue", "contains", "app.Bag.contains", "lsp_kt_operator");
+        raw, "hasValue", "contains", KT_NONBINARY_MODULE ".Bag.contains", "lsp_kt_operator");
     kotlin_implicit_probe_t not_contains = probe_kotlin_implicit_site(
-        raw, "lacksValue", "contains", "app.Bag.contains", "lsp_kt_operator");
+        raw, "lacksValue", "contains", KT_NONBINARY_MODULE ".Bag.contains", "lsp_kt_operator");
     kotlin_implicit_probe_t index =
-        probe_kotlin_implicit_site(raw, "lookup", "get", "app.Slots.get", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "lookup", "get", KT_NONBINARY_MODULE ".Slots.get", "lsp_kt_operator");
     kotlin_implicit_probe_t increment =
-        probe_kotlin_implicit_site(raw, "increment", "inc", "app.Counter.inc", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "increment", "inc", KT_NONBINARY_MODULE ".Counter.inc", "lsp_kt_operator");
     kotlin_implicit_probe_t decrement =
-        probe_kotlin_implicit_site(raw, "decrement", "dec", "app.Counter.dec", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "decrement", "dec", KT_NONBINARY_MODULE ".Counter.dec", "lsp_kt_operator");
     kotlin_implicit_probe_t is_negative =
-        probe_kotlin_implicit_site(raw, "isBag", "contains", "app.Bag.contains", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "isBag", "contains", KT_NONBINARY_MODULE ".Bag.contains", "lsp_kt_operator");
     kotlin_implicit_probe_t assignment_negative =
-        probe_kotlin_implicit_site(raw, "assign", "get", "app.Slots.get", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "assign", "get", KT_NONBINARY_MODULE ".Slots.get", "lsp_kt_operator");
+#undef KT_NONBINARY_MODULE
     cbm_free_result(raw);
 
     char tmpdir[256];
@@ -6974,13 +7326,17 @@ SUITE(parallel) {
     RUN_TEST(parallel_lsp_long_exact_key_never_yields_legacy_target);
     RUN_TEST(parallel_lsp_exact_index_handles_repeated_synthetic_occurrences_without_linear_scan);
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+    RUN_TEST(parallel_js_wide_body_work);
+    RUN_TEST(parallel_tsx_wide_body_work);
     RUN_TEST(parallel_call_reference_lookup_rows_grow_linearly);
 #endif
+    RUN_TEST(parallel_tsx_lexical_calls_issue3213);
     RUN_TEST(parallel_tsx_local_component_shadow_has_no_false_call);
     RUN_TEST(parallel_exact_semantic_noncallable_target_stays_usage);
     RUN_TEST(parallel_typescript_module_value_usage_respects_lexical_shadows);
     RUN_TEST(parallel_typescript_import_namespace_exact_parity);
     RUN_TEST(parallel_tsx_import_namespace_exact_parity);
+    RUN_TEST(parallel_cjs_destructured_require_exact_parity);
     RUN_TEST(parallel_csharp_same_name_class_binds_by_namespace);
     RUN_TEST(parallel_csharp_nested_type_and_global_namespace_binding);
     RUN_TEST(parallel_csharp_parse_damaged_namespace_is_not_global);

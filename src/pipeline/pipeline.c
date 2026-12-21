@@ -1977,6 +1977,7 @@ void cbm_stem_marks_init(cbm_stem_marks_t *m, const char *project, const cbm_fil
     cbm_arena_init(&m->arena);
     m->module_qns = cbm_ht_create(CBM_SZ_256);
     m->dir_module_qns = cbm_ht_create(CBM_SZ_64);
+    m->script_qns = cbm_ht_create(CBM_SZ_64);
     for (int i = 0; i < file_count; i++) {
         if (!files[i].rel_path) {
             continue;
@@ -1986,6 +1987,9 @@ void cbm_stem_marks_init(cbm_stem_marks_t *m, const char *project, const cbm_fil
         if (qn) {
             cbm_ht_set(stem_module_is_dir(files[i].language) ? m->dir_module_qns : m->module_qns,
                        qn, qn);
+            if (cbm_stem_is_script(files[i].language)) {
+                cbm_ht_set(m->script_qns, qn, qn);
+            }
         }
     }
 }
@@ -1993,6 +1997,7 @@ void cbm_stem_marks_init(cbm_stem_marks_t *m, const char *project, const cbm_fil
 void cbm_stem_marks_free(cbm_stem_marks_t *m) {
     cbm_ht_free(m->module_qns);
     cbm_ht_free(m->dir_module_qns);
+    cbm_ht_free(m->script_qns);
     cbm_arena_destroy(&m->arena);
 }
 
@@ -2008,7 +2013,11 @@ static const char *stem_mark_suffix(const char *rel_path) {
 const char *cbm_stem_marks_module_qn(const cbm_stem_marks_t *m, const char *qn,
                                      const char *rel_path, CBMLanguage lang, char *buf,
                                      size_t buf_size) {
-    if (!m || !qn || !rel_path || stem_module_is_dir(lang) || !cbm_ht_get(m->dir_module_qns, qn)) {
+    if (!m || !qn || !rel_path || stem_module_is_dir(lang)) {
+        return qn;
+    }
+    if (!cbm_ht_has(m->dir_module_qns, qn) &&
+        !(cbm_stem_is_style(lang) && cbm_ht_has(m->script_qns, qn))) {
         return qn;
     }
     int n = snprintf(buf, buf_size, "%s#%s", qn, stem_mark_suffix(rel_path));
@@ -2638,12 +2647,14 @@ static void log_result_census(const char *tag, CBMFileResult **cache, int file_c
             for (int k = 0; k < def->signature_param_count; k++) {
                 str_def_lists += census_len(def->signature_param_types[k]) + sizeof(char *);
             }
+            str_def_lists += census_len(def->signature_param_marks);
             str_def_fp += def->fingerprint ? (size_t)def->fingerprint_k * sizeof(uint32_t) : 0;
             str_def_misc += census_len(def->route_path) + census_len(def->route_method) +
                             census_len(def->client_route_path) + census_len(def->impl_trait) +
                             census_len(def->http_base_url) + census_list(def->extra_props) +
-                            census_len(def->decl_namespace) + census_len(def->variant_key) +
-                            census_len(def->alias_target) + census_len(def->mixin_refs);
+                            census_len(def->decl_namespace) + census_len(def->decl_owner) +
+                            census_len(def->variant_key) + census_len(def->alias_target) +
+                            census_len(def->mixin_refs);
             if (def->type_facts) {
                 str_def_misc +=
                     sizeof(*def->type_facts) + census_len(def->type_facts->type_params) +
@@ -2660,7 +2671,7 @@ static void log_result_census(const char *tag, CBMFileResult **cache, int file_c
         for (int c = 0; c < r->calls.count; c++) {
             const CBMCall *call = &r->calls.items[c];
             str_call_names += census_len(call->callee_name) + census_len(call->first_string_arg) +
-                              census_len(call->second_arg_name);
+                              census_len(call->http_method) + census_len(call->second_arg_name);
             str_call_enclosing += census_len(call->enclosing_func_qn);
             for (int a = 0; a < call->arg_count && a < CBM_MAX_CALL_ARGS; a++) {
                 str_call_args += census_len(call->args[a].expr) + census_len(call->args[a].value) +
@@ -3165,7 +3176,8 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
      * engine table, pass_lsp_cross.c). Built ONCE here; shared READ-ONLY
      * across all files of that engine's languages during resolve. Per-file
      * work is then: parse + AST walk + O(1) lookups — no registry build, no
-     * Phase 1b mutations. Engines without one (Kotlin, PHP) take the per-file
+     * Phase 1b mutations. An engine without one (Kotlin in a run without
+     * Kotlin definitions, whose builder returns none) takes the per-file
      * path. Rust's is lazy: built on the first NULL-filter rust file (the
      * amplifier files) inside cbm_parallel_resolve — repos whose rust files
      * all filter to subsets never pay the build/RSS. */

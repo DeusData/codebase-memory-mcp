@@ -22,6 +22,7 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "sqlite3.h"
 #include "yyjson/yyjson.h"
 #include "pipeline/pipeline_internal.h"
+#include "cbm.h"
 #include "helpers.h" /* cbm_fqn_module */
 #include "pipeline/doc_links.h"
 #include "pipeline/scope_closure.h"
@@ -1435,6 +1436,10 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     }
     /* A generated member stays out of the short-name index here as in the
      * full index (pass_definitions.c); its node carries the mark. */
+    if (cbm_node_props_typed_only(node->properties_json)) {
+        cbm_registry_add_typed_only(seed->registry, node->qualified_name, node->label);
+        return;
+    }
     if (cbm_node_props_generated(node->properties_json)) {
         cbm_registry_add_qn_only(seed->registry, node->qualified_name, node->label);
         return;
@@ -2529,11 +2534,12 @@ static int closure_probe_surfaces(cbm_pipeline_t *p, const char *project,
 }
 
 /* Is this manifest row a path-alias config (tsconfig/jsconfig class)? Exact
- * match against the loaded alias collection's config paths, plus a basename
- * fallback so a REMOVED config (absent from the fresh collection) still
- * classifies. Alias configs are the one config class whose effect is
- * per-scope rather than global, which is what makes governed-closure repair
- * sound for them and for nothing else. */
+ * match against the loaded alias collection's config paths and the sibling
+ * configs a solution tsconfig explicitly references (kept even when that
+ * sibling is gone or yields no map), plus a basename fallback so a REMOVED
+ * tsconfig.json/jsconfig.json still classifies. Alias configs are the one
+ * config class whose effect is per-scope rather than global, which is what
+ * makes governed-closure repair sound for them and for nothing else. */
 static bool closure_is_alias_config(const cbm_path_alias_collection_t *aliases,
                                     const char *rel_path) {
     if (!rel_path) {
@@ -2543,6 +2549,11 @@ static bool closure_is_alias_config(const cbm_path_alias_collection_t *aliases,
         for (int i = 0; i < aliases->count; i++) {
             if (aliases->scopes[i].source_rel_path &&
                 strcmp(aliases->scopes[i].source_rel_path, rel_path) == 0) {
+                return true;
+            }
+        }
+        for (int i = 0; i < aliases->solution_ref_count; i++) {
+            if (strcmp(aliases->solution_refs[i], rel_path) == 0) {
                 return true;
             }
         }
@@ -2568,6 +2579,18 @@ static void closure_seed_governed(CBMHashTable *closure_set, const cbm_file_info
         if (!cbm_ht_get(closure_set, files[i].rel_path)) {
             cbm_ht_set(closure_set, files[i].rel_path, (void *)files[i].rel_path);
         }
+    }
+}
+
+/* If rel_path is an alias config, seed the files it governs and note that a
+ * config delta alone is a real delta. Independent of whether the config is
+ * also a discovered source, which the caller handles as an ordinary delta. */
+static void closure_seed_alias_config(const cbm_path_alias_collection_t *aliases,
+                                      CBMHashTable *closure_set, const cbm_file_info_t *files,
+                                      int file_count, const char *rel_path, bool *governed_seeded) {
+    if (closure_is_alias_config(aliases, rel_path)) {
+        closure_seed_governed(closure_set, files, file_count, rel_path);
+        *governed_seeded = true;
     }
 }
 
@@ -3110,57 +3133,93 @@ static char *closure_prefix_folder_qn(CBMArena *a, const char *project, const ch
     return dir ? cbm_fqn_folder(a, project, dir) : NULL;
 }
 
+typedef struct {
+    CBMArena arena;
+    CBMHashTable *folders; /* plain Folder QNs */
+    CBMHashTable *stems;   /* Module QNs outside Java/Go */
+    CBMHashTable *styles;  /* surviving stylesheet Module QNs */
+} closure_stem_qns_t;
+
+static void closure_collect_stem_qns(closure_stem_qns_t *qns, const char *project, const char *rel,
+                                     CBMLanguage lang) {
+    if (lang != CBM_LANG_JAVA && lang != CBM_LANG_GO) {
+        char *qn = cbm_fqn_module(&qns->arena, project, rel);
+        if (qn) {
+            cbm_ht_set(qns->stems, qn, qn);
+            if (cbm_stem_is_style(lang)) {
+                cbm_ht_set(qns->styles, qn, qn);
+            }
+        }
+    }
+    for (const char *s = strchr(rel, '/'); s; s = strchr(s + SKIP_ONE, '/')) {
+        char *fqn = closure_prefix_folder_qn(&qns->arena, project, rel, (size_t)(s - rel));
+        if (fqn) {
+            cbm_ht_set(qns->folders, fqn, fqn);
+        }
+    }
+}
+
+static bool closure_deleted_changes_stem_mark(closure_stem_qns_t *qns, const char *project,
+                                              const char *rel) {
+    char *own = cbm_fqn_module(&qns->arena, project, rel);
+    if (own && cbm_ht_has(qns->folders, own)) {
+        return true;
+    }
+    if (own && cbm_ht_has(qns->styles, own)) {
+        const char *slash = strrchr(rel, '/');
+        const char *base = slash ? slash + SKIP_ONE : rel;
+        if (cbm_stem_is_script(cbm_language_for_filename(base))) {
+            return true;
+        }
+    }
+    for (const char *s = strchr(rel, '/'); s; s = strchr(s + SKIP_ONE, '/')) {
+        char *fqn = closure_prefix_folder_qn(&qns->arena, project, rel, (size_t)(s - rel));
+        if (fqn && cbm_ht_has(qns->stems, fqn)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* A deleted file that took part in a stem collision (cbm_stem_marks_t)
  * changes which side carries the mark: its own Module QN was a Folder's, or
  * a directory above it -- which it may empty, or leave without its last
  * Java/Go file -- holds another file's Module QN. Only a full rebuild
  * re-spells the survivors. Both sides are read from the files before the
  * deletion (discovered plus deleted); a deleted file's language is unknown,
- * so it counts as a stem file either way. */
+ * so it counts as a stem file either way. Deleting a script also frees the
+ * plain QN for its surviving stylesheet. */
 static const char *closure_stem_mark_decline(const char *project, const cbm_file_info_t *files,
-                                             int file_count, char **deleted, int n_deleted) {
+                                             int file_count, char *const *deleted, int n_deleted) {
     if (n_deleted <= 0) {
         return NULL;
     }
-    CBMArena a;
-    cbm_arena_init(&a);
-    CBMHashTable *folders = cbm_ht_create(CBM_SZ_256); /* plain Folder QNs */
-    CBMHashTable *stems = cbm_ht_create(CBM_SZ_256);   /* Module QNs outside Java/Go */
-    for (int i = 0; i < file_count + n_deleted; i++) {
-        const char *rel = i < file_count ? files[i].rel_path : deleted[i - file_count];
-        if (!rel) {
-            continue;
+    closure_stem_qns_t qns = {
+        .folders = cbm_ht_create(CBM_SZ_256),
+        .stems = cbm_ht_create(CBM_SZ_256),
+        .styles = cbm_ht_create(CBM_SZ_64),
+    };
+    cbm_arena_init(&qns.arena);
+    for (int i = 0; i < file_count; i++) {
+        if (files[i].rel_path) {
+            closure_collect_stem_qns(&qns, project, files[i].rel_path, files[i].language);
         }
-        bool dir_module = i < file_count &&
-                          (files[i].language == CBM_LANG_JAVA || files[i].language == CBM_LANG_GO);
-        char *qn = dir_module ? NULL : cbm_fqn_module(&a, project, rel);
-        if (qn) {
-            cbm_ht_set(stems, qn, qn);
-        }
-        for (const char *s = strchr(rel, '/'); s; s = strchr(s + SKIP_ONE, '/')) {
-            char *fqn = closure_prefix_folder_qn(&a, project, rel, (size_t)(s - rel));
-            if (fqn) {
-                cbm_ht_set(folders, fqn, fqn);
-            }
-        }
+    }
+    /* The planner appends deleted paths from validated manifest rows. */
+    for (int i = 0; i < n_deleted; i++) {
+        closure_collect_stem_qns(&qns, project, deleted[i], CBM_LANG_COUNT);
     }
     const char *decline = NULL;
-    for (int i = 0; i < n_deleted && !decline; i++) {
-        const char *rel = deleted[i];
-        char *own = cbm_fqn_module(&a, project, rel);
-        if (own && cbm_ht_get(folders, own)) {
+    for (int i = 0; i < n_deleted; i++) {
+        if (closure_deleted_changes_stem_mark(&qns, project, deleted[i])) {
             decline = "stem_mark_changed";
-        }
-        for (const char *s = strchr(rel, '/'); s && !decline; s = strchr(s + SKIP_ONE, '/')) {
-            char *fqn = closure_prefix_folder_qn(&a, project, rel, (size_t)(s - rel));
-            if (fqn && cbm_ht_get(stems, fqn)) {
-                decline = "stem_mark_changed";
-            }
+            break;
         }
     }
-    cbm_ht_free(folders);
-    cbm_ht_free(stems);
-    cbm_arena_destroy(&a);
+    cbm_ht_free(qns.folders);
+    cbm_ht_free(qns.stems);
+    cbm_ht_free(qns.styles);
+    cbm_arena_destroy(&qns.arena);
     return decline;
 }
 
@@ -3613,6 +3672,10 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
                 goto done;
             }
             changed_paths[n_changed++] = (char *)fresh[i].rel_path;
+            /* A sibling tsconfig a solution config references is also a
+             * discovered file; the sources it governs still re-resolve. */
+            closure_seed_alias_config(plan_aliases, closure_set, files, file_count,
+                                      fresh[i].rel_path, &governed_seeded);
             continue;
         }
         if (closure_is_alias_config(plan_aliases, fresh[i].rel_path)) {
@@ -5089,19 +5152,41 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_log_info("incremental.edge_snapshot", "captured", itoa_buf(edge_cap.count), "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
 
-    /* Step 2: Purge stale nodes */
+    /* Step 2: Purge stale nodes in a single linear pass over the loaded graph. */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     int purge_total = ci + deleted_count;
     cbm_log_info("incremental.purge.start", "changed", itoa_buf(ci), "deleted",
                  itoa_buf(deleted_count));
-    for (int i = 0; i < ci; i++) {
-        cbm_gbuf_delete_by_file(existing, changed_files[i].rel_path);
-        incr_purge_progress(i + SKIP_ONE, purge_total, t);
+    if (purge_total > 0) {
+        bool purged = false;
+        const char **purge_paths =
+            (const char **)cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)purge_total * sizeof(char *));
+        if (purge_paths) {
+            for (int i = 0; i < ci; i++) {
+                purge_paths[i] = changed_files[i].rel_path;
+            }
+            for (int i = 0; i < deleted_count; i++) {
+                purge_paths[ci + i] = deleted[i];
+            }
+            purged = cbm_gbuf_delete_by_files(existing, purge_paths, purge_total) >= 0;
+            cbm_free(CBM_MEM_CLASS_OTHER, purge_paths);
+            if (purged) {
+                incr_purge_progress(purge_total, purge_total, t);
+            }
+        }
+        if (!purged) {
+            for (int i = 0; i < ci; i++) {
+                (void)cbm_gbuf_delete_by_file(existing, changed_files[i].rel_path);
+                incr_purge_progress(i + SKIP_ONE, purge_total, t);
+            }
+            for (int i = 0; i < deleted_count; i++) {
+                (void)cbm_gbuf_delete_by_file(existing, deleted[i]);
+                incr_purge_progress(ci + i + SKIP_ONE, purge_total, t);
+            }
+        }
     }
     for (int i = 0; i < deleted_count; i++) {
-        cbm_gbuf_delete_by_file(existing, deleted[i]);
         free(deleted[i]);
-        incr_purge_progress(ci + i + SKIP_ONE, purge_total, t);
     }
     free(deleted);
     cbm_log_info("incremental.purge", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));

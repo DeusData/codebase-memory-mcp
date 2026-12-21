@@ -265,6 +265,7 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
     cr_list(c, &d->param_names);
     cr_list(c, &d->param_types);
     cr_counted_list(c, &d->signature_param_types, d->signature_param_count);
+    cr_str(c, &d->signature_param_marks);
     cr_list(c, &d->return_types);
     cr_str(c, &d->route_path);
     cr_str(c, &d->route_method);
@@ -280,6 +281,7 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
     cr_str(c, &d->call_selector);
     cr_list(c, &d->extra_props);
     cr_str(c, &d->decl_namespace);
+    cr_str(c, &d->decl_owner);
     cr_str(c, &d->variant_key);
     cr_str(c, &d->alias_target);
     cr_str(c, &d->mixin_refs);
@@ -304,6 +306,7 @@ static void cr_walk_call(cr_ctx_t *c, CBMCall *call) {
     cr_str(c, &call->callee_name);
     cr_str(c, &call->enclosing_func_qn);
     cr_str(c, &call->first_string_arg);
+    cr_str(c, &call->http_method);
     cr_str(c, &call->second_arg_name);
     int argc = call->arg_count;
     if (argc > CBM_MAX_CALL_ARGS) {
