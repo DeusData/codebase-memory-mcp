@@ -30,7 +30,7 @@ class PairedScore(unittest.TestCase):
         self.assertEqual(report["B"]["first_valid"]["fraction"], 1)
         self.assertEqual(report["B"]["unnecessary"]["n"], 1)
         self.assertEqual(report["D"]["tokens_per_correct"], 200)
-        self.assertEqual(report["D"]["ordinary_regressions"], ["ordinary/7"])
+        self.assertEqual(report["D"]["ordinary_regressions"], ["ordinary/7/warm"])
         self.assertEqual(report["C"]["latency_ms"]["warm"]["p99"], 11)
         self.assertIsNone(report["C"]["latency_ms"]["cold"])
         self.assertIsNone(report["C"]["blind_mean"])
@@ -48,11 +48,23 @@ class PairedScore(unittest.TestCase):
             with self.subTest(key=key), self.assertRaises(ValueError):
                 score.summarize(bad)
 
+    def test_pair_cold_and_warm_separately_and_report_selection_recall(self):
+        warm = list(trials())
+        cold = [dict(t, temperature="cold", elapsed_ms=25) for t in warm]
+        cold[1].update(verify_calls=0, first_valid=None)
+        report = score.summarize(warm + cold)
+        self.assertEqual(report["B"]["selected_when_needed"]["fraction"], 0.5)
+        self.assertEqual(report["B"]["appropriate"]["fraction"], 0.75)
+        self.assertEqual(report["B"]["latency_ms"]["cold"]["p50"], 25)
+        self.assertEqual(report["D"]["ordinary_regressions"], ["ordinary/7/cold", "ordinary/7/warm"])
+        with self.assertRaises(ValueError):
+            score.summarize(warm[:2] + cold[2:])
+
     def test_blind_scores_and_wrong_decisions(self):
         rows = list(trials())
         rows[1].update(explanation_score=0.25, incorrect_decision=True, correct=False)
         report = score.summarize(rows)
-        self.assertEqual(report["B"]["incorrect_decisions"], ["contract/7"])
+        self.assertEqual(report["B"]["incorrect_decisions"], ["contract/7/warm"])
         self.assertEqual(report["B"]["blind_mean"], 0.25)
         self.assertEqual(report["B"]["blind_graded"], 1)
 

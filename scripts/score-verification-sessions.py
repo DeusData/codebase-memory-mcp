@@ -61,20 +61,24 @@ def valid(row):
     return grade is None or (type(grade) in (int, float) and 0 <= grade <= 1)
 
 
+def trial_id(row):
+    return f"{row['task']}/{row['seed']}/{row['temperature']}"
+
+
 def summarize(rows):
     groups = {}
     fixed = ("model", "settings", "dataset", "prompt", "machine", "temperature", "should_verify")
     for number, row in enumerate(rows, 1):
         if not valid(row):
             raise ValueError(f"Invalid trial at row {number}")
-        group = groups.setdefault((row["task"], row["seed"]), {})
+        group = groups.setdefault((row["task"], row["seed"], row["temperature"]), {})
         if row["arm"] in group:
             raise ValueError(f"Repeated arm at row {number}")
         if group and any(row[key] != next(iter(group.values()))[key] for key in fixed):
             raise ValueError(f"Unmatched trial at row {number}")
         group[row["arm"]] = row
     if not groups or any(set(g) != set("ABCD") for g in groups.values()):
-        raise ValueError("Require one complete A/B/C/D set per task and seed")
+        raise ValueError("Require one complete A/B/C/D set per task, seed and temperature")
     report = {}
     for arm in "ABCD":
         cases = [groups[k][arm] for k in sorted(groups)]
@@ -84,12 +88,13 @@ def summarize(rows):
         tokens = sum(r["tokens"] for r in cases)
         report[arm] = dict(
             correct=correct,
+            selected_when_needed=fraction([bool(r["verify_calls"]) for r in cases if r["should_verify"]]),
             appropriate=fraction([bool(r["verify_calls"]) == r["should_verify"] for r in cases]),
             first_valid=fraction([r["first_valid"] for r in cases if r["verify_calls"]]),
             unnecessary=fraction([bool(r["verify_calls"]) for r in ordinary]),
-            incorrect_decisions=[f"{r['task']}/{r['seed']}" for r in cases if r["incorrect_decision"]],
-            ordinary_regressions=[f"{r['task']}/{r['seed']}" for r in ordinary
-                                  if not r["correct"] and groups[r["task"], r["seed"]]["A"]["correct"]],
+            incorrect_decisions=[trial_id(r) for r in cases if r["incorrect_decision"]],
+            ordinary_regressions=[trial_id(r) for r in ordinary
+                                  if not r["correct"] and groups[r["task"], r["seed"], r["temperature"]]["A"]["correct"]],
             blind_graded=len(graded), blind_mean=mean(graded) if graded else None,
             calls=sum(r["calls"] for r in cases), retries=sum(r["retries"] for r in cases),
             tokens=tokens, tokens_per_correct=tokens / correct["count"] if correct["count"] else None,
