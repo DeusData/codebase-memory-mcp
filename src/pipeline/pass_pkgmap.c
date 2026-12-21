@@ -3827,50 +3827,109 @@ static bool rust_instance_method(const cbm_gbuf_node_t *node) {
     return instance;
 }
 
-const cbm_gbuf_node_t *cbm_pipeline_rust_factory(const cbm_pipeline_ctx_t *ctx, const char *rel,
-                                                 const char *callee) {
-    if (!ctx || !ctx->gbuf || !rel || !callee)
+/* Calls are emitted in preorder. Only a direct receiver starts at the same
+ * byte and ends immediately before the member separator. Never split the
+ * argument list on punctuation: closures and nested calls can contain dots. */
+static const char *rust_receiver_member(const CBMCall *outer, const CBMCall *inner) {
+    if (!inner->callee_name || inner->site_start_byte != outer->site_start_byte ||
+        inner->site_end_byte <= inner->site_start_byte ||
+        inner->site_end_byte >= outer->site_end_byte)
         return NULL;
-    const char *call = strstr(callee, "()");
-    if (!call || call == callee || (size_t)(call - callee) >= PKGMAP_PATH_BUF)
+    size_t span = inner->site_end_byte - inner->site_start_byte;
+    size_t len = strlen(inner->callee_name);
+    const char *name = outer->callee_name;
+    if (span >= strlen(name) || len >= span || strncmp(name, inner->callee_name, len) ||
+        name[span - 1] != ')' || *rust_skip_ws(name + len) != '(')
         return NULL;
-    const char *dot = rust_skip_ws(call + PAIR_LEN);
+    const char *dot = rust_skip_ws(name + span);
     if (*dot != '.')
         return NULL;
-    const char *method = rust_skip_ws(dot + 1);
-    if (!rust_factory_ident(method))
-        return NULL;
-    char path[PKGMAP_PATH_BUF];
-    memcpy(path, callee, (size_t)(call - callee));
-    path[call - callee] = '\0';
-    char *sep = strrchr(path, ':');
-    if (!sep || sep == path || sep[-1] != ':' || !rust_factory_ident(sep + 1))
-        return NULL;
-    sep[-1] = '\0';
-    const char *last = strrchr(path, ':');
-    if (!last || !rust_factory_ident(last + 1))
-        return NULL;
-    const char *type = last + 1;
-    const cbm_gbuf_node_t *file = rust_factory_file(ctx, rel, path);
-    if (!file || !rust_factory_item(ctx, file->file_path, type, NULL))
-        return NULL;
-    const cbm_gbuf_node_t *factory = rust_factory_item(ctx, file->file_path, type, sep + 1);
-    if (!factory)
-        return NULL;
-    yyjson_doc *doc = yyjson_read(factory->properties_json, strlen(factory->properties_json), 0);
+    const char *member = rust_skip_ws(dot + 1);
+    return rust_factory_ident(member) ? member : NULL;
+}
+
+static const cbm_gbuf_node_t *rust_return_owner(const cbm_pipeline_ctx_t *ctx,
+                                                const cbm_gbuf_node_t *method,
+                                                const cbm_gbuf_node_t *owner, bool factory) {
+    yyjson_doc *doc = yyjson_read(method->properties_json, strlen(method->properties_json), 0);
     if (!doc)
         return NULL;
     yyjson_val *props = yyjson_doc_get_root(doc);
     const char *sig = yyjson_get_str(yyjson_obj_get(props, "signature"));
     const char *ret = yyjson_get_str(yyjson_obj_get(props, "return_type"));
-    const cbm_gbuf_node_t *target = NULL;
-    if (sig && !strcmp(sig, "()") && rust_factory_ident(ret)) {
-        const char *owner = !strcmp(ret, "Self") ? type : ret;
-        if (rust_factory_item(ctx, file->file_path, owner, NULL))
-            target = rust_factory_item(ctx, file->file_path, owner, method);
-    }
+    const cbm_gbuf_node_t *next = NULL;
+    if ((!factory || (sig && !strcmp(sig, "()"))) && rust_factory_ident(ret))
+        next = !strcmp(ret, "Self") ? owner : rust_factory_item(ctx, owner->file_path, ret, NULL);
     yyjson_doc_free(doc);
-    return target && rust_instance_method(target) ? target : NULL;
+    return next;
+}
+
+static const cbm_gbuf_node_t *rust_factory_owner(const cbm_pipeline_ctx_t *ctx, const char *rel,
+                                                 const char *path, int line) {
+    const char *last = strrchr(path, ':');
+    if (!last) {
+        if (line <= 0 || !rust_factory_ident(path))
+            return NULL;
+        const cbm_gbuf_node_t *item = cbm_rs_imported_struct(cbm_doclinks_rs_index(ctx->doc_links),
+                                                             ctx->gbuf, rel, (uint32_t)line, path);
+        if (!item || !item->name || !item->file_path ||
+            rust_factory_item(ctx, item->file_path, item->name, NULL) != item)
+            return NULL;
+        return item;
+    }
+    if (!rust_factory_ident(last + 1))
+        return NULL;
+    const cbm_gbuf_node_t *file = rust_factory_file(ctx, rel, path);
+    return file ? rust_factory_item(ctx, file->file_path, last + 1, NULL) : NULL;
+}
+
+const cbm_gbuf_node_t *cbm_pipeline_rust_factory(const cbm_pipeline_ctx_t *ctx, const char *rel,
+                                                 const CBMCall *call, int available) {
+    if (!ctx || !ctx->gbuf || !rel || !call || !call->callee_name || call->callee_is_locally_bound)
+        return NULL;
+    enum { RUST_CHAIN_LIMIT = 8 };
+    const char *members[RUST_CHAIN_LIMIT];
+    int depth = 0;
+    while (strchr(call->callee_name, '.')) {
+        if (depth == RUST_CHAIN_LIMIT || available < 2)
+            return NULL;
+        const char *member = rust_receiver_member(call, call + 1);
+        if (!member)
+            return NULL;
+        members[depth++] = member;
+        call++;
+        available--;
+    }
+    const char *callee = call->callee_name;
+    size_t len = strlen(callee);
+    if (!len || len >= PKGMAP_PATH_BUF ||
+        call->site_end_byte - call->site_start_byte != len + PAIR_LEN)
+        return NULL;
+    char path[PKGMAP_PATH_BUF];
+    memcpy(path, callee, len + 1);
+    char *sep = strrchr(path, ':');
+    if (!sep || sep == path || sep[-1] != ':' || !rust_factory_ident(sep + 1))
+        return NULL;
+    sep[-1] = '\0';
+    if (!depth && strchr(path, ':'))
+        return NULL;
+    const cbm_gbuf_node_t *owner = rust_factory_owner(ctx, rel, path, call->start_line);
+    if (!owner)
+        return NULL;
+    const cbm_gbuf_node_t *target = rust_factory_item(ctx, owner->file_path, owner->name, sep + 1);
+    if (!target || (!depth && !rust_return_owner(ctx, target, owner, true)))
+        return NULL;
+    bool factory = true;
+    while (depth) {
+        owner = rust_return_owner(ctx, target, owner, factory);
+        if (!owner || !owner->name)
+            return NULL;
+        target = rust_factory_item(ctx, owner->file_path, owner->name, members[--depth]);
+        if (!target || !rust_instance_method(target))
+            return NULL;
+        factory = false;
+    }
+    return target;
 }
 
 int cbm_pipeline_rust_project_import_names(const cbm_pipeline_ctx_t *ctx, const char *source_rel,

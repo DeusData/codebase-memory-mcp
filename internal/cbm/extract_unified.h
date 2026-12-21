@@ -137,6 +137,8 @@ typedef struct {
      * to dotted calls (record_lexical_binding). */
     bool hides_reads;
     bool hides_members;
+    bool rust_predicate;
+    const char *rust_path;
     /* OCaml only. A shorter local interval may overlap a file declaration
      * of the same name. Keep its end independently of active_end. */
     uint32_t ocaml_local_end;

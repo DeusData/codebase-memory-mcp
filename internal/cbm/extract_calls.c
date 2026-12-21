@@ -5253,7 +5253,7 @@ static void php_call_form(CBMExtractCtx *ctx, TSNode node, CBMCall *call) {
         TSNode name = ts_node_child_by_field_name(node, TS_FIELD("name"));
         if (!ts_node_is_null(scope) && !ts_node_is_null(name) &&
             !strcmp(ts_node_type(scope), "name") && !strcmp(ts_node_type(name), "name"))
-            call->php_static_scope =
+            call->static_scope =
                 cbm_php_receiver_fqn(ctx, scope, cbm_node_text(ctx->arena, scope, ctx->source));
     }
 }

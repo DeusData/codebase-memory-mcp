@@ -2745,6 +2745,8 @@ static void append_lexical_binding(WalkState *state, uint32_t scope_id, uint32_t
     binding->name = name;
     binding->hides_reads = hides_reads;
     binding->hides_members = hides_members;
+    binding->rust_predicate = false;
+    binding->rust_path = NULL;
     binding->names_no_definition = false;
     binding->ocaml_local_end = 0;
 }
@@ -2832,6 +2834,41 @@ static void ocaml_bindings(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
     ocaml_pattern(ctx, state, node, ctx->root, false);
 }
 
+/* Accept only a direct import or one level of grouping. Never infer the
+ * prefix of a nested use tree from its leaf. */
+static const char *rust_block_import(CBMExtractCtx *ctx, TSNode ident) {
+    TSNode leaf = ident;
+    TSNode parent = ts_node_parent(ident);
+    if (ts_node_is_null(parent))
+        return NULL;
+    if (!strcmp(ts_node_type(parent), "use_as_clause")) {
+        leaf = ts_node_child_by_field_name(parent, TS_FIELD("path"));
+        parent = ts_node_parent(parent);
+    } else if (!strcmp(ts_node_type(parent), "scoped_identifier")) {
+        leaf = parent;
+        parent = ts_node_parent(parent);
+    }
+    if (ts_node_is_null(leaf) || ts_node_is_null(parent))
+        return NULL;
+    const char *tail = cbm_node_text(ctx->arena, leaf, ctx->source);
+    if (!tail)
+        return NULL;
+    if (!strcmp(ts_node_type(parent), "use_declaration"))
+        return strstr(tail, "::") ? tail : NULL;
+    if (strcmp(ts_node_type(parent), "use_list"))
+        return NULL;
+    TSNode group = ts_node_parent(parent);
+    if (ts_node_is_null(group) || strcmp(ts_node_type(group), "scoped_use_list"))
+        return NULL;
+    TSNode decl = ts_node_parent(group);
+    TSNode prefix = ts_node_child_by_field_name(group, TS_FIELD("path"));
+    if (ts_node_is_null(decl) || strcmp(ts_node_type(decl), "use_declaration") ||
+        ts_node_is_null(prefix))
+        return NULL;
+    const char *head = cbm_node_text(ctx->arena, prefix, ctx->source);
+    return head ? cbm_arena_sprintf(ctx->arena, "%s::%s", head, tail) : NULL;
+}
+
 static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode node,
                                    const CBMLangSpec *spec, const char *raw_name,
                                    bool import_binding) {
@@ -2864,6 +2901,10 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
      * local function's name inside that local function. */
     bool hides_reads = !(dart && parameter && strcmp(ts_node_type(node), "type_identifier") == 0);
     bool hides_members = !(dart && is_dart_local_binding(ctx, node, state));
+    /* Rust value bindings do not hide types or modules in Type::method.
+     * Local type items are recorded separately by rust_local_type. */
+    if (ctx->language == CBM_LANG_RUST)
+        hides_members = import_binding;
 
     uint32_t current_id = active_lexical_scope_id(state);
     uint32_t scope_id = 0;
@@ -3009,6 +3050,9 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
                            whole_scope ? scope->start_byte : ts_node_end_byte(node), active_end,
                            name, hides_reads, hides_members);
     if (state->lexical_binding_count > count_before) {
+        if (ctx->language == CBM_LANG_RUST && import_binding &&
+            scope->kind != CBM_LEXICAL_SCOPE_MODULE)
+            state->lexical_bindings[count_before].rust_path = rust_block_import(ctx, node);
         state->lexical_bindings[count_before].names_no_definition =
             !import_binding && ts_node_is_null(function_declaration) &&
             js_family_language(ctx->language) &&
@@ -3243,6 +3287,33 @@ static const CBMLexicalScope *lexical_binding_scope_for_usage(const WalkState *s
                                     member_access);
 }
 
+/* A type parameter may have one inline bound or a single where
+ * predicate. Conflicting declarations or multiple bounds prove nothing. */
+static const char *rust_bound_path(const WalkState *state, const CBMLexicalScope *scope,
+                                   const char *name) {
+    int first = lexical_binding_lower_bound(state, scope->id, name);
+    const char *path = NULL;
+    bool declared = false;
+    for (int i = first; i < state->lexical_binding_count; i++) {
+        const CBMLexicalBinding *b = &state->lexical_bindings[i];
+        if (b->scope_id != scope->id || strcmp(b->name, name))
+            break;
+        if (!b->hides_members)
+            continue;
+        if (!b->rust_predicate) {
+            if (declared)
+                return NULL;
+            declared = true;
+        }
+        if (b->rust_path) {
+            if (path || !*b->rust_path)
+                return NULL;
+            path = b->rust_path;
+        }
+    }
+    return declared ? path : NULL;
+}
+
 /* A bare name or Lua receiver hidden by a local binding at the call is locally
  * bound (CBMCall.callee_is_locally_bound); a binding of the module is none.
  * When binding tracking failed (an allocation or a push failed, or too many
@@ -3260,7 +3331,9 @@ static void finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
             if (ctx->language == CBM_LANG_HASKELL || ctx->language == CBM_LANG_LUA ||
                 ctx->language == CBM_LANG_OCAML)
                 ctx->result->calls.items[i].callee_is_locally_bound = true;
-            if (ctx->language == CBM_LANG_OCAML)
+            if (ctx->language == CBM_LANG_OCAML ||
+                (ctx->language == CBM_LANG_RUST && ctx->result->calls.items[i].callee_name &&
+                 strstr(ctx->result->calls.items[i].callee_name, "::")))
                 ctx->result->calls.items[i].requires_lsp_resolution = true;
         }
     }
@@ -3287,9 +3360,14 @@ static void finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
         }
         const CBMLexicalScope *scope =
             name ? lexical_binding_scope_at(state, site->scope_id, name, site->position,
-                                            ctx->language == CBM_LANG_PYTHON)
+                                            ctx->language == CBM_LANG_PYTHON ||
+                                                ctx->language == CBM_LANG_RUST)
                  : NULL;
         bool local = scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
+        if (local && ctx->language == CBM_LANG_RUST) {
+            call->static_scope = rust_bound_path(state, scope, name);
+            call->requires_lsp_resolution = !call->static_scope;
+        }
         if (ctx->language == CBM_LANG_PYTHON)
             call->python_receiver_local = local;
         else
@@ -3588,7 +3666,61 @@ static void beam_capture(CBMExtractCtx *ctx, TSNode node, const WalkState *state
                                    .site_end_byte = ts_node_end_byte(node)});
 }
 
+/* Rust items bind for the entire block, even before their declaration.
+ * Type parameters and block-local type names shadow an imported receiver
+ * in the type namespace only. Module bindings belong to the Rust index. */
+static void rust_local_type(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    const char *kind = ts_node_type(node);
+    bool parameter = !strcmp(kind, "type_parameter");
+    bool predicate = !strcmp(kind, "where_predicate");
+    if (!parameter && !predicate && strcmp(kind, "struct_item") && strcmp(kind, "enum_item") &&
+        strcmp(kind, "type_item") && strcmp(kind, "union_item") && strcmp(kind, "trait_item") &&
+        strcmp(kind, "mod_item"))
+        return;
+    uint32_t id = active_lexical_scope_id(state);
+    const CBMLexicalScope *scope = usage_lexical_scope(state, id);
+    if (!parameter && !predicate && scope && scope->start_byte == ts_node_start_byte(node)) {
+        id = scope->parent_id;
+        scope = usage_lexical_scope(state, id);
+    }
+    if (!scope || scope->kind == CBM_LEXICAL_SCOPE_MODULE)
+        return;
+    TSNode ident = predicate ? ts_node_child_by_field_name(node, TS_FIELD("left"))
+                             : ts_node_child_by_field_name(node, TS_FIELD("name"));
+    if (ts_node_is_null(ident))
+        return;
+    const char *name = cbm_node_text(ctx->arena, ident, ctx->source);
+    if (!name) {
+        state->lexical_binding_tracking_failed = true;
+        return;
+    }
+    int before = state->lexical_binding_count;
+    append_lexical_binding(state, id, scope->start_byte, 0, name, false, true);
+    if ((!parameter && !predicate) || before == state->lexical_binding_count)
+        return;
+    CBMLexicalBinding *b = &state->lexical_bindings[before];
+    b->rust_predicate = predicate;
+    TSNode bounds = ts_node_child_by_field_name(node, TS_FIELD("bounds"));
+    if (ts_node_is_null(bounds))
+        return;
+    b->rust_path = "";
+    TSNode trait = {0};
+    uint32_t count = ts_node_named_child_count(bounds);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(bounds, i);
+        if (!strcmp(ts_node_type(child), "lifetime"))
+            continue;
+        if (!ts_node_is_null(trait) || strcmp(ts_node_type(child), "type_identifier"))
+            return;
+        trait = child;
+    }
+    if (!ts_node_is_null(trait))
+        b->rust_path = cbm_node_text(ctx->arena, trait, ctx->source);
+}
+
 void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, WalkState *state) {
+    if (ctx->language == CBM_LANG_RUST)
+        rust_local_type(ctx, state, node);
     if (ctx->language == CBM_LANG_OCAML)
         ocaml_bindings(ctx, state, node);
     if (ctx->language == CBM_LANG_OCAML && !strcmp(ts_node_type(node), "module_binding")) {

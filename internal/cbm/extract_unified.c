@@ -3543,6 +3543,19 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
                 tf_module ? (CBMInvocationDescriptor){0} : handle_calls(ctx, node, spec, &state);
             if (ctx->language == CBM_LANG_DART && ctx->result->calls.count > calls_before) {
                 dart_call_facts(ctx, node, &state, calls_before);
+            } else if (ctx->language == CBM_LANG_RUST) {
+                for (int i = calls_before; i < ctx->result->calls.count; i++) {
+                    CBMCall *call = &ctx->result->calls.items[i];
+                    const char *name = call->callee_name;
+                    size_t len = name ? strcspn(name, ":.()<>") : 0;
+                    if (!len || strncmp(name + len, "::", PAIR_LEN))
+                        continue;
+                    const char *root = cbm_arena_strndup(state.arena, name, len);
+                    if (root)
+                        note_lexical_call_site(&state, i, call->site_start_byte, root);
+                    else
+                        call->requires_lsp_resolution = true;
+                }
             } else if (ctx->language == CBM_LANG_PYTHON || ctx->language == CBM_LANG_OCAML) {
                 for (int i = calls_before; i < ctx->result->calls.count; i++) {
                     CBMCall *call = &ctx->result->calls.items[i];

@@ -20,6 +20,7 @@
 #include "foundation/platform.h"
 #include "foundation/str_util.h"
 #include "graph_buffer/graph_buffer.h"
+#include "pipeline/doc_links.h"
 #include "pipeline/include_path.h"
 #include "pipeline/import_binding.h"
 #include "discover/discover.h"
@@ -3002,10 +3003,22 @@ cbm_site_answer_t cbm_pipeline_site_bind_call(cbm_site_file_t *sf, const CBMCall
     }
 #endif
     if (sf->lang == CBM_LANG_RUST && call->callee_name && strstr(call->callee_name, "::")) {
+        if (call->callee_is_locally_bound) {
+            const cbm_gbuf_node_t *method =
+                sf->ctx ? cbm_rs_scoped_method(cbm_doclinks_rs_index(sf->ctx->doc_links), sf->graph,
+                                               sf->rel, call)
+                        : NULL;
+            if (!method)
+                return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
+            cbm_site_answer_t answer = sb_proven(sf, method);
+            answer.res.strategy = "receiver_scope";
+            return answer;
+        }
         if (cbm_pipeline_rust_missing_module(sf->ctx, sf->rel, call->callee_name))
             return (cbm_site_answer_t){.verdict = CBM_SITE_BLOCKED};
-        const cbm_gbuf_node_t *target =
-            cbm_pipeline_rust_factory(sf->ctx, sf->rel, call->callee_name);
+        const cbm_gbuf_node_t *target = cbm_pipeline_rust_factory(
+            sf->ctx, sf->rel, call,
+            sf->result->calls.count - (int)(call - sf->result->calls.items));
         if (target) {
             cbm_site_answer_t answer = sb_proven(sf, target);
             answer.res.strategy = "factory_return";

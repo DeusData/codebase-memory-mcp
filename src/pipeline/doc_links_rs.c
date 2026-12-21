@@ -3386,7 +3386,7 @@ static void rs_imports(rs_index_t *ix) {
 /* ── Build: aliases and impls ────────────────────────────────────── */
 
 /* What the type path `text`, written in module `mod`, names. */
-static rs_ent_t rs_type_path(rs_index_t *ix, int mod, const char *text) {
+static rs_ent_t rs_type_path(const rs_index_t *ix, int mod, const char *text) {
     CBMDocLinkRsPath parsed;
     const char *segs[CBM_DOCLINK_RS_MAX_SEGS];
     if (cbm_doclink_rs_parse_path(text, strlen(text), false, &parsed) != CBM_DOCLINK_RS_PATH_OK) {
@@ -3994,6 +3994,83 @@ static const cbm_gbuf_node_t *rs_decl_node(const rs_index_t *ix, const cbm_gbuf_
         return NULL;
     }
     return rs_node(ix, graph, fi, rs_label_name(label), qn);
+}
+
+/* Borrow only an explicit, unique type binding. The immutable Rust index
+ * already followed Cargo dependencies and public re-exports. */
+const cbm_gbuf_node_t *cbm_rs_imported_struct(const void *index, const cbm_gbuf_t *graph,
+                                              const char *path, uint32_t line, const char *name) {
+    const rs_index_t *ix = index;
+    if (!ix || !graph || !path || !line || !name)
+        return NULL;
+    int fi = rs_file_at(ix, path);
+    if (fi < 0)
+        return NULL;
+    const rs_file_t *f = &ix->files[fi];
+    if (!f->fresh || f->broken || !f->nmods)
+        return NULL;
+    int mod = rs_mod_at(ix, f, line);
+    int first = 0;
+    if (mod < 0 || rs_bind_range(ix, mod, name, &first) != 1 ||
+        ix->binds[first].kind != RS_BIND_IMPORT)
+        return NULL;
+    const rs_import_t *imp = &ix->imports[ix->binds[first].ref];
+    rs_ent_t e = imp->res[rs_ns_index(RS_NS_TYPE)];
+    if (imp->kind != 'b' || imp->spread || e.kind != RS_E_ITEM || e.weak)
+        return NULL;
+    const rs_item_t *it = &ix->items[e.idx];
+    if (it->kind != 'S' || it->vis != 'p' || it->test || !ix->mods[it->mod].product ||
+        it->mod != ix->files[it->file].mod_base || ix->files[it->file].broken)
+        return NULL;
+    return rs_decl_node(ix, graph, it->file, it->label, it->suffix);
+}
+
+/* A lexical type name can stand for a trait bound or a block-local
+ * import. Resolve the written path in its declaring module, then accept
+ * only the named method of that exact owner. */
+const cbm_gbuf_node_t *cbm_rs_scoped_method(const void *index, const cbm_gbuf_t *graph,
+                                            const char *path, const CBMCall *call) {
+    const rs_index_t *ix = index;
+    if (!ix || !graph || !path || !call || !call->static_scope || call->start_line <= 0 ||
+        !call->callee_name)
+        return NULL;
+    int fi = rs_file_at(ix, path);
+    if (fi < 0 || !ix->files[fi].fresh || ix->files[fi].broken || !ix->files[fi].nmods)
+        return NULL;
+    const char *sep = strstr(call->callee_name, "::");
+    if (!sep || !sep[PAIR_LEN] || strpbrk(sep + PAIR_LEN, ".:()<>"))
+        return NULL;
+    int mod = rs_mod_at(ix, &ix->files[fi], (uint32_t)call->start_line);
+    if (mod < 0)
+        return NULL;
+    rs_ent_t owner = rs_type_path(ix, mod, call->static_scope);
+    if (owner.kind != RS_E_ITEM || owner.weak)
+        return NULL;
+    const rs_item_t *it = &ix->items[owner.idx];
+    bool bound = !strstr(call->static_scope, "::");
+    if (it->test || !ix->mods[it->mod].product || (bound && it->kind != 'R'))
+        return NULL;
+    const char *name = sep + PAIR_LEN;
+    rs_set_t found = {0};
+    if (it->kind == 'R') {
+        rs_owner_members(ix, it->member_first, it->member_count, name, RS_NS_VALUE, "f", &found);
+    } else {
+        int first = rs_assoc_bound(ix, owner.idx, name, false);
+        int end = rs_assoc_bound(ix, owner.idx, name, true);
+        if (end != first + 1 || ix->impls[ix->assoc[first].impl].trait_path)
+            return NULL;
+        rs_set_add(&found, rs_ent(RS_E_MEMBER, ix->assoc[first].member));
+    }
+    if (found.overflow || found.n != 1)
+        return NULL;
+    const rs_member_t *m = &ix->members[found.v[0].idx];
+    if (m->kind != 'f' || m->owner_test || m->label != 'M')
+        return NULL;
+    const cbm_gbuf_node_t *target = rs_decl_node(ix, graph, m->file, m->label, m->suffix);
+    if (!target || (!bound && (!target->properties_json ||
+                               !strstr(target->properties_json, "\"is_exported\":true"))))
+        return NULL;
+    return target;
 }
 
 /* The outcome for the one entity a reference names. */

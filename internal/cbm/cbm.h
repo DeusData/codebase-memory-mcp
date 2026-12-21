@@ -586,7 +586,9 @@ typedef struct {
      * hook's Dart answers (site_bind.c). */
     uint16_t enclosing_class;
     const char **trailing_closure_labels;
-    const char *php_static_scope; // PHP FQN of the literal class in Alias::member(), if any.
+    // Static receiver evidence. PHP records a literal class FQN. Rust records
+    // a local import path or the sole trait bound of a type parameter.
+    const char *static_scope;
 } CBMCall;
 
 // What an import statement names, when the syntax says so. Only PHP's

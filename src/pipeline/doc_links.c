@@ -228,6 +228,11 @@ const void *cbm_doclinks_ts_index(const cbm_doclinks_t *dl) {
     return dl && slot >= 0 ? dl->index[slot] : NULL;
 }
 
+const void *cbm_doclinks_rs_index(const cbm_doclinks_t *dl) {
+    int slot = resolver_slot(CBM_LANG_RUST);
+    return dl && slot >= 0 ? dl->index[slot] : NULL;
+}
+
 static const char *itoa64(int64_t v, char *buf, size_t n) {
     snprintf(buf, n, "%lld", (long long)v);
     return buf;

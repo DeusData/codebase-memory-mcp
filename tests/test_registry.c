@@ -5954,7 +5954,11 @@ static bool rust_factory_fixture(bool nested) {
               "pub struct Client;\npub struct Builder;\n"
               "impl Client { pub fn builder() -> Builder { Builder } }\n"
               "impl Builder { pub fn fresh() -> Self { Builder }\n"
-              "pub fn finish(self) {} pub fn static_only() {} }\n");
+              "pub fn finish(self) {} pub fn static_only() {}\n"
+              "pub fn prepare(self, f: impl FnOnce()) -> Builder { f(); self }\n"
+              "pub fn again(self) -> Self { self }\n"
+              "pub fn reset(self) -> Client { Client }\n"
+              "pub fn optional(self) -> Option<Self> { Some(self) } }\n");
     tmb_write(
         root, "src/other.rs",
         "pub struct Builder;\nimpl Builder { pub fn finish(self) {} pub fn absent(self) {} }\n");
@@ -5965,6 +5969,12 @@ static bool rust_factory_fixture(bool nested) {
               "pub fn static_call() { crate::api::Client::builder().static_only(); }\n"
               "pub fn qualified() { crate::api::Builder::static_only(); }\n"
               "pub fn exported() { crate::exports::Alias::from_inner(); }\n"
+              "pub fn chain() { crate::api::Client::builder()\n"
+              "    .prepare(|| { std::mem::drop(1.to_string()); })\n    .finish(); }\n"
+              "pub fn longer() { crate::api::Builder::fresh().again().again().finish(); }\n"
+              "pub fn changed() { crate::api::Builder::fresh().reset().finish(); }\n"
+              "pub fn wrapped() { crate::api::Builder::fresh().optional().finish(); }\n"
+              "pub fn field() { crate::api::Builder::fresh().again.field().finish(); }\n"
               "pub fn unknown() { crate::absent::Client::builder().finish(); }\n");
     const char *module = nested ? "kit/src/api/mod.rs" : "src/api.rs";
     const char *client = nested ? "kit/src/client.rs" : "src/client.rs";
@@ -5978,6 +5988,8 @@ static bool rust_factory_fixture(bool nested) {
                           "AND t.file_path=?2 AND t.name='finish'";
         int direct = tmb_int(db, sql, "direct", module);
         int same = tmb_int(db, sql, "same", module);
+        int chain = tmb_int(db, sql, "chain", module);
+        int longer = tmb_int(db, sql, "longer", module);
         int all = tmb_int(db,
                           "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
                           "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.file_path=?1 "
@@ -5996,8 +6008,8 @@ static bool rust_factory_fixture(bool nested) {
                     "AND t.file_path=?2 AND t.name='from_inner'",
                     "exported", nested ? "kit/src/exports/inner.rs" : "src/exports/inner.rs");
         if (rc || (parallel && workers <= 1) || direct != 1 || same != 1 || qualified != 1 ||
-            all != 3 || exported != 1) {
-            printf("\n reexported=%d", exported);
+            chain != 1 || longer != 1 || all != 5 || exported != 1) {
+            printf("\n reexported=%d chain=%d longer=%d", exported, chain, longer);
             printf("\n factory nested=%d workers=%d direct=%d same=%d all=%d\n", nested, workers,
                    direct, same, all);
             ok = false;
@@ -6015,6 +6027,93 @@ TEST(crossfile_rust_factory) {
 
 TEST(crossfile_rust_workspace_factory) {
     ASSERT_TRUE(rust_factory_fixture(true));
+    PASS();
+}
+
+TEST(crossfile_rust_reexport_factory) {
+    char dir[256], db[320], path[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    const char *dirs[] = {"app", "app/src", "facade", "facade/src", "engine", "engine/src"};
+    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, dirs[i]);
+        ASSERT_EQ(cbm_mkdir(path), 0);
+    }
+    tmb_write(dir, "Cargo.toml", "[workspace]\nmembers = [\"app\", \"facade\", \"engine\"]\n");
+    tmb_write(dir, "app/Cargo.toml",
+              "[package]\nname=\"app\"\nversion=\"0.1.0\"\nedition=\"2021\"\n"
+              "[dependencies]\nfacade={path=\"../facade\"}\n");
+    tmb_write(dir, "facade/Cargo.toml",
+              "[package]\nname=\"facade\"\nversion=\"0.1.0\"\nedition=\"2021\"\n"
+              "[dependencies]\nengine={path=\"../engine\"}\n");
+    tmb_write(dir, "engine/Cargo.toml", "[package]\nname=\"engine\"\nversion=\"0.1.0\"\n");
+    tmb_write(dir, "engine/src/lib.rs",
+              "mod pool;\npub use pool::{Builder, Other, Actual, Decoy};\n");
+    tmb_write(dir, "engine/src/pool.rs",
+              "pub struct Builder;\npub struct Other;\n"
+              "pub trait Actual { fn emit(); }\npub trait Decoy { fn emit(); }\n"
+              "impl Builder { pub fn fresh() -> Self { Builder }\n"
+              "pub fn threads(self, n: usize) -> Self { self } }\n"
+              "impl Other { pub fn threads(self, n: usize) -> Self { self } }\n");
+    tmb_write(dir, "facade/src/lib.rs", "pub use {engine};\n");
+    tmb_write(dir, "app/src/lib.rs", "mod client;\n");
+    tmb_write(dir, "app/src/client.rs",
+              "use facade::engine::{Builder, Actual, Decoy};\n"
+              "pub fn bound<T: Actual + 'static>() { T::emit(); }\n"
+              "pub fn predicate<T>() where T: Actual { T::emit(); }\n"
+              "pub fn many<T: Actual + Decoy>() { T::emit(); }\n"
+              "pub fn inside() { use facade::engine::{Builder as B, Other}; B::fresh(); }\n"
+              "pub fn run() { Builder::fresh()\n    .threads(4); }\n"
+              "pub fn value(Builder: usize) { Builder::fresh().threads(Builder); }\n"
+              "pub fn missing() { Unknown::fresh().threads(8); }\n"
+              "pub fn shadow() { Builder::fresh().threads(9);\n"
+              "    use facade::engine::Other as Builder; }\n"
+              "pub fn local() { struct Builder; Builder::fresh().threads(10); }\n"
+              "pub fn generic<Builder>() { Builder::fresh().threads(11); }\n");
+    for (int parallel = 0; parallel < 2; parallel++) {
+        snprintf(db, sizeof(db), "%s_%d.db", dir, parallel);
+        cbm_pipeline_worker_count_test_reset();
+        int rc = tmb_index(dir, db, parallel ? "4" : "1");
+        int workers = cbm_pipeline_worker_count_test_last();
+        const char *sql = "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                          "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 "
+                          "AND t.file_path='engine/src/pool.rs' AND t.qualified_name LIKE ?2 "
+                          "AND json_extract(e.properties,'$.strategy')='factory_return'";
+        int methods = tmb_int(db, sql, "run", "%.Builder.threads");
+        int factories = tmb_int(db, sql, "run", "%.Builder.fresh");
+        int value = tmb_int(db, sql, "value", "%.Builder.threads");
+        const char *bound_sql =
+            "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+            "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.name=?1 "
+            "AND t.file_path='engine/src/pool.rs' AND t.qualified_name LIKE ?2";
+        int bound = tmb_int(db, bound_sql, "bound", "%.Actual.emit");
+        int predicate = tmb_int(db, bound_sql, "predicate", "%.Actual.emit");
+        int many = tmb_int(db, bound_sql, "many", "%.emit");
+        int inside = tmb_int(db, bound_sql, "inside", "%.Builder.fresh");
+        if (bound != 1 || predicate != 1 || many || inside != 1)
+            printf("\n bound=%d where=%d many=%d local=%d\n", bound, predicate, many, inside);
+        int missing = tmb_int(db, sql, "missing", "%");
+        int shadow = tmb_int(db,
+                             "SELECT count(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN "
+                             "nodes t ON t.id=e.target_id WHERE e.type='CALLS' AND s.name IN "
+                             "('shadow','local','generic','missing') AND t.file_path=?1 "
+                             "AND t.qualified_name LIKE ?2",
+                             "engine/src/pool.rs", "%.Builder.%");
+        if (shadow)
+            printf("\n unexpected Builder edges=%d\n", shadow);
+        tmb_rm_db(db);
+        ASSERT_EQ(rc, 0);
+        ASSERT_TRUE(!parallel || workers > 1);
+        ASSERT_EQ(methods, 1);
+        ASSERT_EQ(factories, 1);
+        ASSERT_EQ(value, 1);
+        ASSERT_EQ(missing, 0);
+        ASSERT_EQ(shadow, 0);
+        ASSERT_EQ(bound, 1);
+        ASSERT_EQ(predicate, 1);
+        ASSERT_EQ(many, 0);
+        ASSERT_EQ(inside, 1);
+    }
+    th_rmtree(dir);
     PASS();
 }
 
@@ -7712,6 +7811,7 @@ SUITE(registry) {
     RUN_TEST(crossfile_rust_path_result);
     RUN_TEST(crossfile_rust_factory);
     RUN_TEST(crossfile_rust_workspace_factory);
+    RUN_TEST(crossfile_rust_reexport_factory);
     RUN_TEST(crossfile_haskell_modules);
     RUN_TEST(crossfile_named_exports);
     RUN_TEST(crossfile_bare_call);

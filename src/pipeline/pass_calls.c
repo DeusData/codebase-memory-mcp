@@ -1113,7 +1113,7 @@ bool cbm_pipeline_wrong_call_kind(const cbm_gbuf_t *graph, CBMLanguage lang, con
     if (lang == CBM_LANG_PHP)
         return !strcmp(target->label, "Method") &&
                (call->php_function_call ||
-                cbm_registry_php_owner_conflict(graph, call->php_static_scope, target));
+                cbm_registry_php_owner_conflict(graph, call->static_scope, target));
     const char *callee = call->callee_name;
     /* A field is a value, and free functions are accessed by paths. Neither
      * proves a dot-method call. Leave typed answers and value reads intact. */
