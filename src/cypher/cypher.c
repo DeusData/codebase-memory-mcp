@@ -886,6 +886,10 @@ static cbm_expr_t *parse_or_expr(parser_t *p);
 /* Multi-arg scalar function support, shared with the RETURN-item parser (#874) */
 static bool is_multiarg_func_call(parser_t *p);
 static int parse_multiarg_func_item(parser_t *p, cbm_return_item_t *item);
+static bool is_named_func_call(parser_t *p);
+static int parse_named_func_item(parser_t *p, cbm_return_item_t *item);
+static bool is_string_func_tok(cbm_token_type_t t);
+static int parse_string_func_item(parser_t *p, cbm_return_item_t *item);
 
 /* Free a multi-arg function argument array. */
 static void func_args_free(cbm_func_arg_t *args, int count) {
@@ -1202,13 +1206,29 @@ static int parse_condition_lhs(parser_t *p, cbm_condition_t *c) {
         return 0;
     }
 
+    if (is_named_func_call(p) || is_string_func_tok(peek(p)->type)) {
+        cbm_return_item_t fitem;
+        memset(&fitem, 0, sizeof(fitem));
+        int frc = is_named_func_call(p) ? parse_named_func_item(p, &fitem)
+                                        : parse_string_func_item(p, &fitem);
+        if (frc < 0) {
+            func_item_fields_free(&fitem);
+            return CBM_NOT_FOUND;
+        }
+        c->variable = fitem.variable;
+        c->property = fitem.property;
+        c->func = fitem.func;
+        return 0;
+    }
+
     if (check(p, TOK_IDENT) && p->pos + SKIP_ONE < p->count &&
         p->tokens[p->pos + SKIP_ONE].type == TOK_LPAREN) {
         /* Unrecognised function call in WHERE — fail loudly with the supported
          * set instead of the misleading "unexpected operator" (#874). */
         snprintf(p->error, sizeof(p->error),
                  "unsupported function '%s' in WHERE (supported: coalesce, substring, replace, "
-                 "left, right)",
+                 "left, right, type, labels, id, keys, properties, toLower, toUpper, toString, "
+                 "toInteger, toFloat, toBoolean, size, length, trim, ltrim, rtrim, reverse)",
                  peek(p)->text);
         return CBM_NOT_FOUND;
     }
@@ -2683,6 +2703,8 @@ static void binding_take_node(binding_t *b, const char *var, cbm_node_t *node) {
 
 static const char *eval_multiarg_func(binding_t *b, const cbm_return_item_t *item, char *buf,
                                       size_t bufsz);
+static const char *project_item(binding_t *b, cbm_return_item_t *item, char *func_buf,
+                                size_t buf_sz);
 
 /* Resolve the actual property value for a condition from a binding */
 static const char *resolve_condition_value(const cbm_condition_t *c, binding_t *b) {
@@ -2698,7 +2720,7 @@ static const char *resolve_condition_value(const cbm_condition_t *c, binding_t *
         item.func = c->func;
         item.args = c->args;
         item.arg_count = c->arg_count;
-        return eval_multiarg_func(b, &item, func_buf, sizeof(func_buf));
+        return project_item(b, &item, func_buf, sizeof(func_buf));
     }
 
     cbm_edge_t *e = binding_get_edge(b, c->variable);

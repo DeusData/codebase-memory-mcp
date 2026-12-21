@@ -21,15 +21,27 @@
 #include <string.h>
 #include <time.h>
 #ifndef _WIN32
+#include <fcntl.h>
 #include <signal.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#if !defined(SYS_close_range) && (defined(__x86_64__) || defined(__aarch64__))
+#define SYS_close_range 436
+#endif
+#endif
 #endif
 
 enum {
     BOOTSTRAP_TEST_PATH_CAP = 1024,
     BOOTSTRAP_TEST_TIMEOUT_MS = 2000,
     BOOTSTRAP_TEST_SHORT_TIMEOUT_MS = 20,
+    /* Above every descriptor a test runner holds at startup, below every
+     * soft RLIMIT_NOFILE a supported platform ships (macOS: 256). */
+    BOOTSTRAP_PARKED_FD_FLOOR = 100,
 };
 
 static const char BOOTSTRAP_BUILD_A[] =
@@ -150,6 +162,9 @@ static cbm_daemon_bootstrap_probe_status_t bootstrap_fake_probe(
         return CBM_DAEMON_BOOTSTRAP_PROBE_TERMINAL;
     }
     if (fake->forced_probe == CBM_DAEMON_BOOTSTRAP_PROBE_RESERVED) {
+        result_out->status = CBM_DAEMON_RUNTIME_CONNECT_REJECTED;
+        snprintf(result_out->message, sizeof(result_out->message),
+                 "CBM daemon connection capacity reached");
         return fake->forced_probe;
     }
     if (fake->forced_probe == CBM_DAEMON_BOOTSTRAP_PROBE_CONFLICT) {
@@ -744,6 +759,33 @@ TEST(daemon_bootstrap_reserved_then_absent_spawns_replacement) {
     PASS();
 }
 
+TEST(daemon_bootstrap_reports_connection_capacity_on_timeout) {
+    bootstrap_endpoint_fixture_t fixture;
+    ASSERT_TRUE(bootstrap_endpoint_fixture_start(&fixture, "capacity"));
+    bootstrap_fake_ops_t fake = {0};
+    fake.forced_probe = CBM_DAEMON_BOOTSTRAP_PROBE_RESERVED;
+    cbm_daemon_bootstrap_ops_t ops = bootstrap_fake_callbacks(&fake);
+    cbm_daemon_build_identity_t identity = bootstrap_identity("2.4.0", BOOTSTRAP_BUILD_A);
+    cbm_daemon_bootstrap_config_t config = {
+        .role = CBM_DAEMON_PROCESS_MCP_CLIENT,
+        .endpoint = fixture.endpoint,
+        .identity = &identity,
+        .executable_path = "/tmp/cbm",
+        .connect_timeout_ms = 1,
+        .startup_timeout_ms = BOOTSTRAP_TEST_SHORT_TIMEOUT_MS,
+    };
+    cbm_daemon_bootstrap_result_t result;
+    cbm_daemon_bootstrap_status_t status =
+        cbm_daemon_bootstrap_execute_with_ops(&config, &ops, &result);
+    bootstrap_endpoint_fixture_finish(&fixture);
+
+    ASSERT_EQ(status, CBM_DAEMON_BOOTSTRAP_FAILED);
+    ASSERT_EQ(atomic_load(&fake.spawn_count), 0);
+    ASSERT_STR_EQ(result.message, "CBM daemon connection capacity reached");
+    ASSERT_STR_EQ(fake.diagnostic, result.message);
+    PASS();
+}
+
 /* RED for the native Windows lock order: after spawn, the generation claim or
  * lifetime reservation becomes visible before the client can connect. Daemon
  * participant teardown needs startup ownership, so bootstrap must release its
@@ -1175,6 +1217,110 @@ TEST(daemon_bootstrap_fails_fast_when_daemon_dies_at_publication) {
     bootstrap_endpoint_fixture_finish(&fixture);
     PASS();
 }
+
+/* Where the production spawn's descriptor sweep has no upper bound: Darwin's
+ * posix_spawn closes by CLOEXEC_DEFAULT, the BSDs use closefrom(), and Linux
+ * uses close_range(2) when the kernel has it. Only the close() loop fallback
+ * is bounded by RLIMIT_NOFILE. */
+static bool bootstrap_fd_sweep_is_unbounded(void) {
+#if defined(__linux__) && defined(SYS_close_range)
+    /* An empty range: a kernel without close_range (< 5.9) or a seccomp
+     * filter that predates it answers ENOSYS/EPERM. */
+    long probe = syscall(SYS_close_range, ~0U, ~0U, 0U);
+    return probe == 0 || errno == EINVAL;
+#elif defined(__linux__)
+    return false;
+#else
+    return true;
+#endif
+}
+
+/* #2803/#2796: the detached daemon must not inherit a descriptor the launching
+ * client holds, wherever it sits in the table. The old grandchild sweep read
+ * sysconf(_SC_OPEN_MAX) after fork() -- not async-signal-safe in a client
+ * that now relaunches from a worker thread -- and called close() for every
+ * slot below it: O(RLIMIT_NOFILE) syscalls, and a descriptor at or above the
+ * soft limit survived into the daemon. A descriptor is parked AT the lowered
+ * soft limit, the real production spawn execs a shell probe in place of the
+ * product binary, and the probe reports through a FIFO whether it still sees
+ * the descriptor. The read blocks until the probe has answered: the verdict is
+ * the probe's report, never a timeout. */
+TEST(daemon_bootstrap_daemon_inherits_no_descriptor_at_or_above_open_max) {
+    if (!bootstrap_fd_sweep_is_unbounded()) {
+        SKIP_PLATFORM("Linux kernel without close_range: the close() loop fallback is bounded "
+                      "by RLIMIT_NOFILE");
+    }
+    char dir[BOOTSTRAP_TEST_PATH_CAP];
+    int written = snprintf(dir, sizeof(dir), "%s/cbm-bootstrap-fdcap-XXXXXX", cbm_tmpdir());
+    ASSERT(written > 0 && written < (int)sizeof(dir));
+    ASSERT_TRUE(cbm_mkdtemp(dir) != NULL);
+    char report[BOOTSTRAP_TEST_PATH_CAP];
+    written = snprintf(report, sizeof(report), "%s/report", dir);
+    ASSERT(written > 0 && written < (int)sizeof(report));
+    ASSERT_EQ(mkfifo(report, 0600), 0);
+
+    /* F_DUPFD clears FD_CLOEXEC: exactly a descriptor some library opened
+     * without it. */
+    int null_fd = open("/dev/null", O_RDONLY);
+    ASSERT_TRUE(null_fd >= 0);
+    int parked = fcntl(null_fd, F_DUPFD, BOOTSTRAP_PARKED_FD_FLOOR);
+    (void)close(null_fd);
+    ASSERT_TRUE(parked >= BOOTSTRAP_PARKED_FD_FLOOR);
+
+    char script[BOOTSTRAP_TEST_PATH_CAP];
+    written = snprintf(script, sizeof(script),
+                       "if [ -e /dev/fd/%d ]; then s=leaked; else s=closed; fi; "
+                       "printf %%s \"$s\" > '%s'",
+                       parked, report);
+    ASSERT(written > 0 && written < (int)sizeof(script));
+    cbm_daemon_bootstrap_launch_spec_t spec = {
+        .executable_path = "/bin/sh",
+        .argv = {"/bin/sh", "-c", script, NULL},
+        .argc = 3,
+        .detached = true,
+    };
+
+    /* The soft limit drops onto the parked descriptor, so a sweep bounded by
+     * sysconf(_SC_OPEN_MAX) stops one slot short of it. No assertion runs
+     * until the limit is restored. */
+    struct rlimit saved;
+    ASSERT_EQ(getrlimit(RLIMIT_NOFILE, &saved), 0);
+    struct rlimit lowered = saved;
+    lowered.rlim_cur = (rlim_t)parked;
+    int lowered_rc = setrlimit(RLIMIT_NOFILE, &lowered);
+    bool spawned = lowered_rc == 0 && cbm_daemon_bootstrap_production_spawn_for_test(&spec);
+    int restored_rc = setrlimit(RLIMIT_NOFILE, &saved);
+    (void)close(parked);
+
+    char verdict[16] = {0};
+    size_t used = 0;
+    if (spawned) {
+        int report_fd;
+        do {
+            report_fd = open(report, O_RDONLY);
+        } while (report_fd < 0 && errno == EINTR);
+        while (report_fd >= 0 && used + 1 < sizeof(verdict)) {
+            ssize_t got = read(report_fd, verdict + used, sizeof(verdict) - 1 - used);
+            if (got < 0 && errno == EINTR) {
+                continue;
+            }
+            if (got <= 0) {
+                break;
+            }
+            used += (size_t)got;
+        }
+        if (report_fd >= 0) {
+            (void)close(report_fd);
+        }
+    }
+    (void)th_rmtree(dir);
+
+    ASSERT_EQ(lowered_rc, 0);
+    ASSERT_EQ(restored_rc, 0);
+    ASSERT_TRUE(spawned);
+    ASSERT_STR_EQ(verdict, "closed");
+    PASS();
+}
 #endif
 
 SUITE(daemon_bootstrap) {
@@ -1199,6 +1345,7 @@ SUITE(daemon_bootstrap) {
     RUN_TEST(daemon_bootstrap_terminal_then_absent_spawns_replacement);
     RUN_TEST(daemon_bootstrap_reserved_generation_becomes_connectable_without_spawn);
     RUN_TEST(daemon_bootstrap_reserved_then_absent_spawns_replacement);
+    RUN_TEST(daemon_bootstrap_reports_connection_capacity_on_timeout);
     RUN_TEST(daemon_bootstrap_releases_handoff_when_spawned_generation_is_reserved);
     RUN_TEST(daemon_bootstrap_rejected_connect_is_reserved_and_never_unavailable);
     RUN_TEST(daemon_bootstrap_mute_endpoint_holder_is_reserved_and_never_unavailable);
@@ -1209,5 +1356,6 @@ SUITE(daemon_bootstrap) {
 #ifndef _WIN32
     RUN_TEST(daemon_bootstrap_start_failure_record_round_trip);
     RUN_TEST(daemon_bootstrap_fails_fast_when_daemon_dies_at_publication);
+    RUN_TEST(daemon_bootstrap_daemon_inherits_no_descriptor_at_or_above_open_max);
 #endif
 }
