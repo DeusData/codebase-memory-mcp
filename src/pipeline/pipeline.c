@@ -3218,13 +3218,15 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     rc = cbm_parallel_resolve(ctx, files, file_count, cache, &shared_ids, worker_count, all_defs,
                               def_count, def_modules, module_def_index, &cross_registries);
     cbm_doclinks_end(ctx);
-    cbm_pipeline_site_scope_free(ctx->site_scope);
-    ctx->site_scope = NULL;
     cbm_log_info("pass.timing", "pass", "parallel_resolve", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(*t)));
     pipeline_phase_mark("parallel_resolve");
     log_result_arenas("post_resolve", cache, file_count);
 cross_lsp_cleanup:
+    /* Freed here, not after the resolve: the over-budget jump above skips the
+     * resolve, and the scope is built before that jump. */
+    cbm_pipeline_site_scope_free(ctx->site_scope);
+    ctx->site_scope = NULL;
     if (rc == CBM_PIPELINE_ABORT_OVER_BUDGET) {
         cbm_log_error("mem.budget.exceeded", "phase", "lsp_cross_prepare", "action", "fail_whole");
     }
