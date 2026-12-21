@@ -63,6 +63,11 @@ FORKS = {  # self-maintained forks: vendored LICENSE must match the original ups
     # LICENSE-codegraph, whose provenance MANIFEST.md records by SHA-256).
     "vbnet": "govindbanura/tree-sitter-vbnet",
 }
+# A fork can retain an earlier license when the source bundle matches that
+# revision. Keep checking the actual file through check_upstream's pin path.
+FORK_PINS = {
+    "dotenv": "bed97e448a70be12842e8c55672cbaf8dd5e5a39",
+}
 SPECIAL_NOTICE = {
     "assembly": "RETAINED-MIT (upstream RubixDev/tree-sitter-assembly deleted from GitHub)",
     "pine": "PROVENANCE-NOTICE (upstream kvarenzn/tree-sitter-pine declares ISC, ships no license file)",
@@ -231,7 +236,7 @@ def main():
                 results[key] = ("FIRST-PARTY-VAR", f"{fname}: differs from root LICENSE")
             continue
         if g in FORKS:
-            check_upstream(key, d, FORKS[g])
+            check_upstream(key, d, FORKS[g], pinned=FORK_PINS.get(g))
             continue
         if g in SPECIAL_NOTICE:
             results[key] = ("MANUAL-VERIFIED", SPECIAL_NOTICE[g])

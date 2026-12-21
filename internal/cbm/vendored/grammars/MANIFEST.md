@@ -315,7 +315,7 @@ upstream author (correctly retained). The table now records the true origin.
 | assembly | 14 | RubixDev/tree-sitter-assembly (**repo deleted from GitHub** — our retained MIT copy, (c) 2023 RubixDev, is the surviving grant) | MIT |
 | cfml | 15 | cfmleditor/tree-sitter-cfml | MIT, (c) 2014 Gareth Edwards & Gavin Baumanis — byte-identical |
 | cfscript | 15 | cfmleditor/tree-sitter-cfml | MIT, same — byte-identical |
-| dotenv | 15 | pnx/tree-sitter-dotenv | MIT, (c) 2024 Henrik Hautakoski — byte-identical |
+| dotenv | 15 | pnx/tree-sitter-dotenv @ `bed97e448a70be12842e8c55672cbaf8dd5e5a39` (parser, scanner, all three headers and LICENSE match upstream) | MIT, (c) 2024 Henrik Hautakoski |
 | pine | 14 | kvarenzn/tree-sitter-pine | ISC declared in upstream package.json only (upstream publishes NO license text file); our LICENSE is a provenance notice recording that declaration |
 | qml | 14 | yuja/tree-sitter-qmljs | MIT, (c) 2021 Yuya Nishihara — byte-identical |
 
