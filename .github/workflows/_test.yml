@@ -287,7 +287,7 @@ jobs:
       # and the independent oracles need only one copy per matrix.
       - name: Check native verification and replay
         if: matrix.os == 'ubuntu-latest' && (matrix.shard == null || startsWith(matrix.shard, '1/'))
-        run: make -j"$(nproc)" -f Makefile.cbm CC=gcc CXX=g++ TEST_SEAMS=1 test-verify-replay
+        run: scripts/ci/test-verification.sh
         env:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 2500M

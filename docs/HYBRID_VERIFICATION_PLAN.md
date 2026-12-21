@@ -62,6 +62,12 @@ On 2026-12-21 the native code at `836530f3e` produced 91 byte-identical certific
 | macOS ARM64 | Apple clang 21.0.0 | `9288b2e10b20bcac` | `84f030d169a939ac` |
 | Linux ARM64 under Colima | GCC 13.3.0 | `5f921366ba322a28` | `1024d41fe5f81b73` |
 
+### Exchange indexed snapshots
+
+Use a fresh bundle directory visible at the same absolute path on both hosts. Run `python3 -B tests/test_verify_snapshot_exchange.py produce PRODUCER BUNDLE` on one and `python3 -B tests/test_verify_snapshot_exchange.py check REPLAY BUNDLE` on the other. Reverse the hosts with a new directory. Use only locally generated test fixtures. The script copies a SQLite backup of the generated project index into a private cache on the receiving host. It checks the source bytes, database digest, original store generation, binding, verdict, certificate and witness.
+
+On 2026-12-21, macOS ARM64 (Apple clang 21, producer `81570299a536bd32`, replay `9886052bdae76ca0`) and Linux ARM64 (GCC 13.3, producer `c02a3895b88f35f3`, replay `6b3c7ac59b96d03c`) exchanged the fixture in both directions. Each receiving replay-only binary reproduced an indexed identity proof, an acyclic CALLS proof and a no-path counterexample. Each rejected three edited certificates as invalid evidence and three changed generation pins as stale. The database SHA-256 prefixes were `12bb457a0619f46b` from macOS and `acbef31569e64666` from Linux. This tests matching snapshots at the original path. It leaves relocation and other CPU architectures open.
+
 ### Discovery footprint
 
 Run `python3 scripts/measure-verification-discovery.py build/c/codebase-memory-mcp build/c/codebase-memory-mcp-replay`. The output includes timestamp, platform, binary digests and per-tool bytes. The table records compact UTF-8 JSON bytes excluding the RPC envelope for the producer with the discovery changes in `a65db5e10` on Linux ARM64, 2026-12-21. The final column simulates adding the load annotation to verify. Actual clients decide what to load.

@@ -138,8 +138,8 @@ require(readers == ["test-unix", "test-windows"],
         f"only test-unix and test-windows may read test_selection, found {readers}")
 unix = test_wf.get("test-unix", "")
 replay_guard = "matrix.os == 'ubuntu-latest' && (matrix.shard == null || startsWith(matrix.shard, '1/'))"
-require(unix.count("test-verify-replay") == 1 and
-        f"if: {replay_guard}\n        run: make -j\"$(nproc)\" -f Makefile.cbm CC=gcc CXX=g++ TEST_SEAMS=1 test-verify-replay" in unix,
+require(unix.count("scripts/ci/test-verification.sh") == 1 and
+        f"if: {replay_guard}\n        run: scripts/ci/test-verification.sh" in unix,
         "Linux x86 must run the producer and replay checker once, on shard one or the unsharded leg")
 linux_x64 = "inputs.test_selection != '' && runner.os == 'Linux' && runner.arch == 'X64'"
 portable = "inputs.test_selection != '' && inputs.test_selection_portable"
