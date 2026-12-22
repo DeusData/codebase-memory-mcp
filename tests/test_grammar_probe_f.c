@@ -8198,6 +8198,11 @@ SUITE(grammar_probe_f) {
     RUN_TEST(probe_terragrunt_stack_reads);
     RUN_TEST(probe_terragrunt_stack_includes);
     RUN_TEST(probe_ansible_files_import_what_they_name);
+}
+
+/* Second half of grammar_probe_f, split so the 206-test infra/config probe
+ * does not bottleneck Windows CI shards (matches pipeline_b). */
+SUITE(grammar_probe_f_b) {
     RUN_TEST(probe_terraform_kubernetes_objects_are_resources);
     RUN_TEST(probe_kustomize_name_prefix_makes_variants);
     RUN_TEST(probe_ansible_tasks_are_functions);

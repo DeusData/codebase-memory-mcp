@@ -253,8 +253,23 @@ void cbm_registry_build_swift_owners(cbm_registry_t *registry, const cbm_gbuf_t 
                                      const char *repo_path, char **excluded_dirs,
                                      int excluded_count);
 
+/* For the calls of ONE file, on this thread: the names its imports bind through
+ * a path that starts inside the project. A qualified callee past the registry's
+ * candidate cap may take one as its root (#2924). `names` is borrowed until
+ * cbm_registry_project_names_end. */
+void cbm_registry_project_names_begin(const char *const *names, int count);
+void cbm_registry_project_names_end(void);
+
 /* Internal explicit-language resolution; public raw/lineage APIs stay raw. */
 cbm_resolution_t cbm_registry_resolve_lang(const cbm_registry_t *r, const char *callee_name,
+                                           const char *module_qn, const char **import_map_keys,
+                                           const char **import_map_vals, int import_map_count,
+                                           CBMLanguage lang);
+/* As cbm_registry_resolve_lang, for a base class, interface or trait name:
+ * Field and Method nodes, which can never be one, do not compete for it. A
+ * constructor is a Method named like its class and would otherwise shadow it
+ * (#2874). The caller still checks that the answer is type-like. */
+cbm_resolution_t cbm_registry_resolve_base(const cbm_registry_t *r, const char *base_name,
                                            const char *module_qn, const char **import_map_keys,
                                            const char **import_map_vals, int import_map_count,
                                            CBMLanguage lang);
@@ -286,6 +301,27 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
                                                   const char *scope_qn, bool caller_test);
+/* JS/TS lexical ownership check for the plain CALLS fallback in both resolvers. */
+bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const CBMCall *call,
+                                const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
+                                const cbm_resolution_t *res, const char **keys, const char **vals,
+                                int count);
+/* JS/TS #3406: a bare callee a flat `const { m: c } = require('./x')` binds (in
+ * `imports`) is member `m` of `x` or nothing. True when it claims the call, with
+ * the answer in `res` (empty when the member is absent or `c` is shadowed). */
+bool cbm_registry_resolve_require_member(const cbm_registry_t *r, const CBMCall *call,
+                                         CBMLanguage lang, const CBMImportArray *imports,
+                                         const char **import_map_keys, const char **import_map_vals,
+                                         int import_map_count, cbm_resolution_t *res);
+/* The one binding-precedence choice of BOTH call resolvers, before generic name
+ * resolution: the require-member answer when it claims the call, otherwise
+ * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope. */
+cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const CBMCall *call,
+                                                 const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang, const CBMImportArray *imports,
+                                                 bool caller_test);
 /* The test verdict of the code making a reference, by the same three rules the
  * registry ranks candidates with: the extractor's verdict stored on the
  * caller's node (cbm_node_is_test), the extractor's file rule
@@ -341,13 +377,23 @@ void cbm_pipeline_emit_def_route(cbm_gbuf_t *gb, int64_t func_id, const CBMDefin
  * - but a Java/Go package directory keeps its plain QN -- it IS their module,
  *   and their imports resolve to it -- so there the file's Module yields,
  *   spelled `proj.pkg.foo#sh` (cbm_stem_marks_module_qn).
- * Symbol QNs never change. Built from the discovered files once per run,
- * read-only while extraction workers consult it. */
+ * A stylesheet beside a JS/TS script also takes `#ext`; the script keeps
+ * its plain QN. Symbol QNs never change. The marks are built from discovered
+ * files once per run and read-only during extraction. */
 typedef struct {
-    CBMArena arena;               /* owns the QN keys of both tables */
+    CBMArena arena;               /* owns the QN keys of the tables */
     CBMHashTable *module_qns;     /* Module QNs of files outside Java/Go */
     CBMHashTable *dir_module_qns; /* Module QNs of Java/Go files: their package dirs */
+    CBMHashTable *script_qns;     /* Module QNs of JS/TS files */
 } cbm_stem_marks_t;
+
+static inline bool cbm_stem_is_script(CBMLanguage lang) {
+    return lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
+}
+
+static inline bool cbm_stem_is_style(CBMLanguage lang) {
+    return lang == CBM_LANG_CSS || lang == CBM_LANG_SCSS;
+}
 
 void cbm_stem_marks_init(cbm_stem_marks_t *m, const char *project, const cbm_file_info_t *files,
                          int file_count);
@@ -593,6 +639,14 @@ typedef struct {
     struct cbm_site_scope *site_scope;
 } cbm_pipeline_ctx_t;
 
+/* The local names of a Rust file's imports whose written path starts in the
+ * project: `crate`, `self`, `super`, a child module or a workspace crate; never
+ * `std`, `core` or a dependency. Writes at most `cap` of them to `out`, borrowed
+ * from `imports`, and returns how many. */
+int cbm_pipeline_rust_project_import_names(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                           const CBMImportArray *imports, const char **out,
+                                           int cap);
+
 /* The set for cbm_pipeline_ctx_t.indexed_files: every rel_path of `files`
  * (keys borrowed; free with cbm_ht_free). NULL on allocation failure. */
 CBMHashTable *cbm_pipeline_indexed_files_new(const cbm_file_info_t *files, int file_count);
@@ -814,6 +868,15 @@ cbm_resolution_t cbm_registry_resolve_handler(const cbm_registry_t *r, const cha
                                               const char **import_map_vals, int import_map_count,
                                               const cbm_gbuf_t *gbuf, CBMLanguage lang);
 
+/* Shared route-handler node resolver for pass_calls.c and pass_parallel.c:
+ * applies Python lexical resolution, Rust non-project crate abstention, and Go
+ * call-handler project/wrapper rules (#2883). */
+const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
+    const cbm_registry_t *r, const cbm_gbuf_t *gbuf, const char *project_name,
+    const cbm_gbuf_node_t *source_node, const CBMCall *call, const char *handler_ref,
+    const char *module_qn, const CBMFileResult *file_result, const char **import_map_keys,
+    const char **import_map_vals, int import_map_count, CBMLanguage lang);
+
 /* Where composer's PSR-4 autoloader places a PHP class member. Tri-state, so
  * "no prefix covers the class" (another strategy may answer) is never
  * confused with "a prefix covers it but places nothing" (final). */
@@ -872,6 +935,10 @@ bool cbm_pipeline_http_client_call_url(const cbm_gbuf_t *gbuf, const char *proje
  * behind both passes' HTTP_CALLS / ASYNC_CALLS props (pass_parallel.c). */
 void cbm_pipeline_close_call_props(char *props, int n, const CBMCall *call, bool with_line);
 
+/* An infra Route node's props into `props` (`n` bytes): {"source":"infra"}
+ * plus the string ref's key path, JSON-escaped, when it has one. */
+void cbm_pipeline_infra_route_props(char *props, int n, const char *key_path);
+
 /* Go 1.22 ServeMux registrations may name a method and a host before the path
  * ("POST /v1/x", "GET api.example.com/v1/x", #2537). For a Go `Handle` /
  * `HandleFunc` call, the path inside its first argument; NULL for any other
@@ -915,8 +982,9 @@ void cbm_pipeline_external_import_index_free(cbm_external_import_index_t *index)
  * IMPORTS edge materialized, or a relative path), a name bound by two
  * different imports, a Python callee rebound as a parameter, and every call
  * the route-suffix and global-fetch fallbacks already own are left alone.
- * Python and JS/TS today; a language plugs in with its binding rule in
- * pass_calls.c. Both call resolvers call this, so they cannot diverge. */
+ * Python, JS/TS and Go's net/http (a URL or a path literal) today; a language
+ * plugs in with its binding rule in pass_calls.c. Both call resolvers call
+ * this, so they cannot diverge. */
 cbm_svc_kind_t cbm_pipeline_external_import_service(cbm_external_import_index_t *index,
                                                     const cbm_gbuf_t *gbuf, const char *project,
                                                     const char *rel, CBMLanguage lang,
@@ -1014,6 +1082,17 @@ bool cbm_pipeline_php_vendor_call(const cbm_php_vendor_names_t *value, const CBM
                                   const CBMCall *call);
 bool cbm_pipeline_php_vendor_usage(const cbm_php_vendor_names_t *value, const CBMFileResult *result,
                                    const CBMUsage *usage);
+/* PHP: the project type base `b` of `def` names by its fully qualified name
+ * (pass_pkgmap.c). True when decided (*out NULL: no project file declares
+ * it); false: keep the short-name lookup (not PHP, a global-namespace name,
+ * or no namespace map). */
+bool cbm_pipeline_php_base_type(const cbm_gbuf_t *gbuf, const CBMDefinition *def, int b,
+                                const cbm_gbuf_node_t **out);
+/* An explicit Java type import decides the base even when its owner is
+ * external or ambiguous (*out NULL). Otherwise keep ordinary resolution. */
+bool cbm_pipeline_java_imported_base(const cbm_gbuf_t *gbuf, const char *project,
+                                     const CBMImportArray *imports, const char *name,
+                                     const cbm_gbuf_node_t **out);
 int cbm_pipeline_php_create_import_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result,
                                          const char *rel, const char *file_qn,
                                          const cbm_gbuf_node_t *file, CBMHashTable *namespace_map);
@@ -1166,6 +1245,22 @@ int cbm_compute_change_coupling(const cbm_commit_files_t *commits, int commit_co
  * Finds Interface nodes, matches method sets against Class nodes,
  * creates IMPLEMENTS + OVERRIDE edges. Returns edge count created. */
 int cbm_pipeline_implements_go(cbm_pipeline_ctx_t *ctx);
+
+/* Both semantic passes read the same file facts and write to their own edge buffer. */
+typedef struct {
+    const CBMImportArray *imports;
+    const char *rel;
+    CBMLanguage lang;
+    const char *module_qn;
+    const char **imp_keys;
+    const char **imp_vals;
+    int imp_count;
+    const cbm_php_vendor_names_t *php_vendor;
+} cbm_base_scope_t;
+
+int cbm_semantic_base_edges(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *edges,
+                            const CBMDefinition *def, const cbm_gbuf_node_t *node,
+                            const cbm_base_scope_t *scope);
 
 /* Edge type for an explicit base-class relation, keyed off the resolved
  * TARGET node's label: Interface → IMPLEMENTS, anything else → INHERITS.
@@ -1905,8 +2000,42 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      import_scope (site_bind.c). An index built before holds the name
  *      chain's edges for those calls and usages of locals as references, so
  *      it rebuilds once on upgrade.
+ *  25: Scala: a file's calls are bound by Scala's scope rules from per-file
+ *      scope facts (extract_scope.c, scope_closure.c, site_bind.c); a proven
+ *      answer draws the CALLS edge with strategy import_scope, and a Scala
+ *      file's surface row stores its scope facts (lsp_surface.c). An index
+ *      built before holds the name chain's edges for those calls and no
+ *      facts in its rows, so it rebuilds once on upgrade.
+ *  26: Catch2 test macros are test Functions of C++ files (catch2 test
+ *      preset): a TEST_CASE, SCENARIO or TEMPLATE_TEST_CASE body is a
+ *      Function named after the macro and its first string argument, a
+ *      TEST_CASE_METHOD body after its second, the calls inside a body are
+ *      CALLS from that Function, and one unreadable TEST_CASE no longer
+ *      declines the file's other tests (extract_defs.c, extract_unified.c,
+ *      c_lsp.c, test_conventions.c). An index built before holds none of
+ *      these Functions or their CALLS for its unchanged C++ test files, so it
+ *      rebuilds once on upgrade. (The merges of 2026-12-10/11 that changed
+ *      extraction or resolution without an entry of their own, #3295, #3282,
+ *      #3189, #3196, #3257, #3274, #3192 and #3012, landed before version 25,
+ *      whose rebuild already covers them.)
+ *  27: Rust: a name a `use` binds is resolved through the node its IMPORTS
+ *      edge names, not through the path as written (rust_lsp.c); a `use`
+ *      never names a method, and two definitions of the name at one depth
+ *      below the named module are no target (pass_pkgmap.c). An index built
+ *      before holds the old IMPORTS targets and the calls that followed
+ *      them, so it rebuilds once on upgrade.
+ *  28: a Kotlin file's declared types resolve as a Java file's do (the
+ *      Kotlin row of type_scope.c): a call typed by a project class's
+ *      declared return, parameter or supertype type is an engine CALLS edge
+ *      through its identity, read by kotlinc's rules (a class's own name,
+ *      fully qualified names, explicit imports over the own package, no
+ *      equals call for a comparison with null); a supertype of several
+ *      segments keeps every one (`: a.b.Base()` no longer names `a`), and a
+ *      nullable parameter's type is its user type (extract_defs.c). An index
+ *      built before holds the edges and texts of the version before for its
+ *      unchanged Kotlin files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 24 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 28 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

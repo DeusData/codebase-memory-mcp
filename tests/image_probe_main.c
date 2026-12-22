@@ -41,6 +41,10 @@ int main(int argc, char **argv) {
     mi_register_output(probe_msan_mi_output, NULL);
     probe_msan_mi_output_live = true;
 #endif
+    int git_rc = tf_maybe_run_blocking_git_probe(argc, argv);
+    if (git_rc >= 0) {
+        return git_rc;
+    }
     /* An install verifies the candidate it staged by running it with
      * --version (src/cli/cli.c); the probe stands in for that binary. */
     if (argc == 2 && strcmp(argv[1], "--version") == 0) {

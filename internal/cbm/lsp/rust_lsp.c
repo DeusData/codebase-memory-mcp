@@ -3709,7 +3709,7 @@ static void rust_expand_user_macro(RustLSPContext *ctx, const char *mname, TSNod
  * makes. We wrap the args in a block so each comma-separated argument parses
  * as its own statement; the current scope (params/locals) is preserved so
  * typed receivers still resolve. */
-static void rust_resolve_macro_arg_exprs(RustLSPContext *ctx, TSNode invocation) {
+static void rust_resolve_macro_arg_exprs(RustLSPContext *ctx, TSNode invocation, bool array) {
     if (!ctx || ts_node_is_null(invocation))
         return;
     if (ctx->macro_expand_depth >= 8)
@@ -3758,8 +3758,12 @@ static void rust_resolve_macro_arg_exprs(RustLSPContext *ctx, TSNode invocation)
      * thing parses as one valid expression (a trailing format-spec arg like
      * `width = w` would otherwise break statement parsing). Calls inside any
      * element are still walked. */
+    /* `vec![a, b]` and `vec![x; n]` are array forms: wrapped as an array, both parse. */
     static const char macro_arg_prefix[] = "fn __cbm_macro_args() { let _ = (";
-    char *wrapped = cbm_arena_sprintf(ctx->arena, "%s%s); }\n", macro_arg_prefix, arg_text);
+    static const char macro_array_prefix[] = "fn __cbm_macro_args() { let _ = [";
+    char *wrapped = array
+                        ? cbm_arena_sprintf(ctx->arena, "%s%s]; }\n", macro_array_prefix, arg_text)
+                        : cbm_arena_sprintf(ctx->arena, "%s%s); }\n", macro_arg_prefix, arg_text);
     if (!wrapped)
         return;
 
@@ -4856,7 +4860,9 @@ static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node) {
                         strcmp(mname, "debug_assert_eq") == 0 ||
                         strcmp(mname, "debug_assert_ne") == 0 || strcmp(mname, "dbg") == 0;
                     if (expr_arg_macro) {
-                        rust_resolve_macro_arg_exprs(ctx, node);
+                        rust_resolve_macro_arg_exprs(ctx, node, false);
+                    } else if (strcmp(mname, "vec") == 0) {
+                        rust_resolve_macro_arg_exprs(ctx, node, true);
                     }
                     if (strcmp(mname, "println") == 0 || strcmp(mname, "eprintln") == 0 ||
                         strcmp(mname, "print") == 0 || strcmp(mname, "eprint") == 0 ||
@@ -5977,9 +5983,51 @@ static void rust_build_local_registry_with_scratch(CBMArena *arena, CBMArena *bu
     }
 
     /* Phase B: walk the AST to extract struct fields + record `impl Trait
-     * for Type` linkage as embedded types. */
+     * for Type` linkage as embedded types. Collect only top-level `use`
+     * declarations (never `#[cfg(test)] mod tests`) and keep only entries that
+     * name a registered seed type in `reg->fallback` (e.g. `reqwest.Client`,
+     * `std.path.PathBuf`). Filtering the use map itself ensures every type
+     * name at any nesting depth (including template arguments like
+     * `Option<HashMap<..>>` or `Option<Arc<Inner>>` over project re-exports)
+     * is checked, rather than only the outer type name. */
     if (!ts_node_is_null(root)) {
+        RustLSPContext tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        tmp.arena = arena;
+        tmp.source = source;
+        tmp.source_len = (int)strlen(source);
+        tmp.registry = reg;
+        tmp.module_qn = module_qn;
+
         uint32_t nc = ts_node_child_count(root);
+        if (reg->fallback) {
+            RustLSPContext raw_uses;
+            memset(&raw_uses, 0, sizeof(raw_uses));
+            raw_uses.arena = build_scratch;
+            raw_uses.source = source;
+            raw_uses.source_len = tmp.source_len;
+            raw_uses.registry = reg;
+            raw_uses.module_qn = module_qn;
+
+            for (uint32_t i = 0; i < nc; i++) {
+                TSNode top = ts_node_child(root, i);
+                if (!ts_node_is_null(top) && strcmp(ts_node_type(top), "use_declaration") == 0) {
+                    rust_collect_uses(&raw_uses, top);
+                }
+            }
+            for (int ui = 0; ui < raw_uses.use_count; ui++) {
+                const char *local_name = raw_uses.use_local_names[ui];
+                const char *mod_path = raw_uses.use_module_paths[ui];
+                if (!local_name || !local_name[0] || !mod_path || !mod_path[0]) {
+                    continue;
+                }
+                const char *qn = convert_path_to_qn(build_scratch, mod_path);
+                if (qn && qn[0] && cbm_registry_lookup_type(reg->fallback, qn)) {
+                    rust_lsp_add_use(&tmp, local_name, mod_path);
+                }
+            }
+        }
+
         for (uint32_t i = 0; i < nc; i++) {
             TSNode top = ts_node_child(root, i);
             if (ts_node_is_null(top))
@@ -6011,14 +6059,6 @@ static void rust_build_local_registry_with_scratch(CBMArena *arena, CBMArena *bu
                         char *fname = cbm_node_text(arena, fn, source);
                         if (!fname)
                             continue;
-                        /* Build a temporary context for parsing types. */
-                        RustLSPContext tmp;
-                        memset(&tmp, 0, sizeof(tmp));
-                        tmp.arena = arena;
-                        tmp.source = source;
-                        tmp.source_len = (int)strlen(source);
-                        tmp.registry = reg;
-                        tmp.module_qn = module_qn;
                         const CBMType *ft_t = rust_parse_type_node(&tmp, ft);
                         fld_names[fld_count] = fname;
                         fld_types[fld_count] = ft_t;
@@ -6702,6 +6742,43 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
     cbm_registry_finalize(reg);
 }
 
+/* The last segment of a path or QN, whichever separator it is written with
+ * (`a::b::C`, `p.a.b.C`). */
+static const char *rust_last_name(const char *path) {
+    const char *last = path;
+    for (const char *p = path; p && *p; p++) {
+        if (*p == '.' || *p == ':') {
+            last = p + 1;
+        }
+    }
+    return last;
+}
+
+/* The pipeline's verified target of one import (the node its IMPORTS edge
+ * names), for the local name the file's `use` binds.
+ *
+ * rust_collect_uses has stored that `use` as written ("crate::build::make").
+ * A written path names no project definition until its head is resolved
+ * against the crate, and the verified target is that resolution, so it takes
+ * the written entry's place. It does so only when both end in the same name:
+ * the edge then names the imported item itself, or the module of a module
+ * import. An edge that fell back to the item's module or to its owner type
+ * ends in another name and is left out; otherwise `use crate::a::T` with no
+ * node for `T` would turn `T::new` into a function `new` of module `a`. A
+ * local name the file's text does not bind is appended, as before. */
+static void rust_lsp_bind_import(RustLSPContext *ctx, const char *local_name,
+                                 const char *target_qn) {
+    int row = cbm_name_rows_first(&ctx->use_rows, ctx->arena, ctx->use_local_names, ctx->use_count,
+                                  local_name);
+    if (row < 0) {
+        rust_lsp_add_use(ctx, local_name, target_qn);
+        return;
+    }
+    if (strcmp(rust_last_name(ctx->use_module_paths[row]), rust_last_name(target_qn)) == 0) {
+        ctx->use_module_paths[row] = cbm_arena_strdup(ctx->arena, target_qn);
+    }
+}
+
 /* Resolve one Rust file against an ALREADY-built (per-file or shared) registry. */
 static void rust_resolve_against_registry(CBMArena *arena, const char *source, int source_len,
                                           const char *module_qn, const CBMTypeRegistry *reg,
@@ -6717,7 +6794,7 @@ static void rust_resolve_against_registry(CBMArena *arena, const char *source, i
     rust_collect_uses(&ctx, root);
     for (int i = 0; i < import_count; i++) {
         if (import_names[i] && import_qns[i]) {
-            rust_lsp_add_use(&ctx, import_names[i], import_qns[i]);
+            rust_lsp_bind_import(&ctx, import_names[i], import_qns[i]);
         }
     }
     rust_lsp_process_file(&ctx, root);
