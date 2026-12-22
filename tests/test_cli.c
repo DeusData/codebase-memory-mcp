@@ -19391,6 +19391,81 @@ TEST(cli_codex_mcp_keeps_foreign_tables_in_managed_region_issue2228) {
     PASS();
 }
 
+/* #2873 through the install path: the approvals move inside our markers with
+ * our entry, a second install leaves the file byte-identical, uninstall takes
+ * them with the entry, and an entry with a foreign sub-table behind its
+ * approvals fails the install without touching the file (F1). */
+TEST(cli_codex_mcp_tool_approval_tables_issue2873) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-codex-2873-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char configpath[512];
+    snprintf(configpath, sizeof(configpath), "%s/config.toml", tmpdir);
+    const char *before = "model = \"gpt-5\"\n\n"
+                         "[mcp_servers.codebase-memory-mcp]\n"
+                         "command = \"/old/codebase-memory-mcp\"\n"
+                         "args = []\n"
+                         "env_vars = [\"CBM_CACHE_DIR\", \"CBM_RUNTIME_DIR\"]\n\n"
+                         "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                         "approval_mode = \"approve\"\n\n"
+                         "[mcp_servers.codebase-memory-mcp.tools.trace_path]\n"
+                         "approval_mode = \"approve\"\n";
+    const char *installed = "model = \"gpt-5\"\n\n"
+                            "# >>> codebase-memory-mcp MCP >>>\n"
+                            "[mcp_servers.codebase-memory-mcp]\n"
+                            "command = \"/new/codebase-memory-mcp\"\n"
+                            "args = []\n"
+                            "env_vars = [\"CBM_CACHE_DIR\", \"CBM_RUNTIME_DIR\"]\n"
+                            "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                            "approval_mode = \"approve\"\n\n"
+                            "[mcp_servers.codebase-memory-mcp.tools.trace_path]\n"
+                            "approval_mode = \"approve\"\n"
+                            "# <<< codebase-memory-mcp MCP <<<\n";
+    const char *uninstalled = "model = \"gpt-5\"\n\n";
+    const char *foreign = "[mcp_servers.codebase-memory-mcp]\n"
+                          "command = \"/old/codebase-memory-mcp\"\n"
+                          "env_vars = [\"CBM_CACHE_DIR\", \"CBM_RUNTIME_DIR\"]\n\n"
+                          "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                          "approval_mode = \"approve\"\n\n"
+                          "[mcp_servers.codebase-memory-mcp.env]\n"
+                          "KEEP = \"1\"\n";
+
+    write_test_file(configpath, before);
+    int install_rc = cbm_upsert_codex_mcp("/new/codebase-memory-mcp", configpath);
+    char *after_install = read_test_file_alloc(configpath);
+    int reinstall_rc = cbm_upsert_codex_mcp("/new/codebase-memory-mcp", configpath);
+    char *after_reinstall = read_test_file_alloc(configpath);
+    int remove_rc = cbm_remove_codex_mcp(configpath);
+    char *after_remove = read_test_file_alloc(configpath);
+    write_test_file(configpath, foreign);
+    int foreign_rc = cbm_upsert_codex_mcp("/new/codebase-memory-mcp", configpath);
+    char *after_foreign = read_test_file_alloc(configpath);
+    bool install_ok = install_rc == 0 && after_install && strcmp(after_install, installed) == 0;
+    bool reinstall_ok =
+        reinstall_rc == 0 && after_reinstall && strcmp(after_reinstall, installed) == 0;
+    bool remove_ok = remove_rc == 0 && after_remove && strcmp(after_remove, uninstalled) == 0;
+    bool foreign_ok = foreign_rc != 0 && after_foreign && strcmp(after_foreign, foreign) == 0;
+    if (!install_ok && after_install)
+        printf("  install produced:\n%s\n", after_install);
+    if (!remove_ok && after_remove)
+        printf("  uninstall produced:\n%s\n", after_remove);
+    free(after_install);
+    free(after_reinstall);
+    free(after_remove);
+    free(after_foreign);
+    test_rmdir_r(tmpdir);
+    if (!install_ok)
+        FAIL("Codex install must carry the tool approvals inside its markers with its entry");
+    if (!reinstall_ok)
+        FAIL("a second Codex install must leave the file byte-identical");
+    if (!remove_ok)
+        FAIL("Codex uninstall must remove the tool approvals with its entry");
+    if (!foreign_ok)
+        FAIL("a foreign sub-table behind the approvals must fail the install untouched");
+    PASS();
+}
+
 TEST(cli_upsert_codex_mcp_existing) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-codex-XXXXXX");
@@ -23838,6 +23913,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_upsert_codex_mcp_fresh);
     RUN_TEST(cli_upsert_codex_mcp_escapes_windows_path);
     RUN_TEST(cli_codex_mcp_keeps_foreign_tables_in_managed_region_issue2228);
+    RUN_TEST(cli_codex_mcp_tool_approval_tables_issue2873);
     RUN_TEST(cli_upsert_codex_mcp_existing);
     RUN_TEST(cli_upsert_codex_mcp_replace);
     RUN_TEST(cli_codex_legacy_migration_ignores_header_text_in_multiline_string);
