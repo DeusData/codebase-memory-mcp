@@ -1788,6 +1788,9 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
     }
 
     char *text = cbm_node_text(a, name_node, source);
+    if (text && lang == CBM_LANG_VB6) {
+        cbm_vb6_strip_type_suffix(text); /* `Function GetText$()` is GetText */
+    }
     /* A C keyword is never a function name: the definition is an error-recovery
      * artifact. No name means no def and no call scope (calls inside fall back
      * to the enclosing scope), the same as any unnamed definition. */
@@ -3191,6 +3194,21 @@ static bool ext_equals_ci(const char *ext, const char *want) {
         }
     }
     return *ext == '\0' && *want == '\0';
+}
+
+/* VB6 type-declaration characters: `GetText$`, `Count%`, `Total&`, `Ratio!`,
+ * `Value#`, `Price@` name GetText, Count, ... A definition and its calls meet
+ * on the bare name, whichever way each is written. Strips one trailing
+ * character after an identifier character, in place. */
+void cbm_vb6_strip_type_suffix(char *name) {
+    size_t len = name ? strlen(name) : 0;
+    if (len < 2 || !strchr("$%&!#@", name[len - 1])) {
+        return;
+    }
+    unsigned char prev = (unsigned char)name[len - 2];
+    if (isalnum(prev) || prev == '_') {
+        name[len - 1] = '\0';
+    }
 }
 
 bool cbm_vb6_is_class_module_path(const char *rel_path) {

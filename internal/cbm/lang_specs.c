@@ -1811,8 +1811,9 @@ static const char *vb6_class_types[] = {"type_declaration", "enum_declaration", 
 static const char *vb6_field_types[] = {"type_member", NULL};
 static const char *vb6_module_types[] = {"source_file", NULL};
 // call_statement: `Foo 1, 2` / `Call Foo(1)` / `obj.Bar x` (field `callee`).
-// call_expression: `y = Foo(1)` (field `function`) — VB6 syntax cannot separate
-// this from array indexing; unresolved callees simply produce no edge.
+// call_expression: `y = Foo(1)` (field `function`) -- VB6 writes array indexing
+// the same way, so a call that resolves onto a module Variable or a Type Field
+// reads it: a USAGE of it, never a CALLS edge (cbm_call_onto_field_policy).
 static const char *vb6_call_types[] = {"call_statement", "call_expression", "raise_event_statement",
                                        NULL};
 static const char *vb6_import_types[] = {"implements_statement", NULL};
@@ -1822,7 +1823,9 @@ static const char *vb6_branch_types[] = {"if_statement",       "single_line_if_s
                                          "while_statement",    NULL};
 // Dim/Public/Private/Const at module level -> Variable (see extract_var_names).
 static const char *vb6_var_types[] = {"variable_declaration", "const_declaration", NULL};
-static const char *vb6_assign_types[] = {"assignment_statement", "set_statement", NULL};
+// `x = 1`, `Set o = New C`, and the explicit `Let x = 1` (let_statement, v0.14).
+static const char *vb6_assign_types[] = {"assignment_statement", "set_statement", "let_statement",
+                                         NULL};
 // ==================== SPEC TABLE ====================
 
 static const CBMLangSpec lang_specs[CBM_LANG_COUNT] = {

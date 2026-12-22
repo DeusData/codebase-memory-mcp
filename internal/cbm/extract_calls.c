@@ -1692,12 +1692,19 @@ static char *extract_vb6_callee(CBMArena *a, TSNode node, const char *source, co
     }
     for (int depth = 0; depth < VB6_CALLEE_UNWRAP_MAX && !ts_node_is_null(callee); depth++) {
         const char *ck = ts_node_type(callee);
+        char *text = NULL;
         if (strcmp(ck, "identifier") == 0 || strcmp(ck, "qualified_member_expression") == 0) {
-            return cbm_node_text(a, callee, source);
+            text = cbm_node_text(a, callee, source);
+        } else if (strcmp(ck, "implicit_member_expression") == 0) {
+            TSNode m = ts_node_child_by_field_name(callee, TS_FIELD("member"));
+            text = ts_node_is_null(m) ? NULL : cbm_node_text(a, m, source);
+        }
+        if (text) {
+            cbm_vb6_strip_type_suffix(text); /* `GetText$()` calls GetText */
+            return text;
         }
         if (strcmp(ck, "implicit_member_expression") == 0) {
-            TSNode m = ts_node_child_by_field_name(callee, TS_FIELD("member"));
-            return ts_node_is_null(m) ? NULL : cbm_node_text(a, m, source);
+            return NULL;
         }
         if (strcmp(ck, "call_expression") == 0) {
             callee = ts_node_child_by_field_name(callee, TS_FIELD("function"));

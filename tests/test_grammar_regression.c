@@ -597,6 +597,92 @@ TEST(vb6_standard_module_not_class) {
     PASS();
 }
 
+/* The class a class module is: its designer block's type is a base (a form is
+ * a VB.Form, a user control a VB.UserControl), and without `Attribute VB_Name`
+ * the file stem names it. */
+static const CBMDefinition *vb6_class_def(CBMFileResult *r) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->label && strcmp(d->label, "Class") == 0) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
+static bool vb6_has_base(const CBMDefinition *d, const char *base) {
+    for (int b = 0; d && d->base_classes && d->base_classes[b]; b++) {
+        if (strcmp(d->base_classes[b], base) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+TEST(vb6_designer_bases_and_stem_fallback) {
+    CBMFileResult *form = extract("VERSION 5.00\nBegin VB.Form MainWindow\n"
+                                  "   Caption         =   \"Main\"\nEnd\n"
+                                  "Attribute VB_Name = \"MainWindow\"\nOption Explicit\n\n"
+                                  "Private Sub Form_Load()\nEnd Sub\n",
+                                  CBM_LANG_VB6, "reg", "forms/MainWindow.frm");
+    ASSERT_NOT_NULL(form);
+    const CBMDefinition *fc = vb6_class_def(form);
+    ASSERT_NOT_NULL(fc);
+    ASSERT_STR_EQ(fc->name, "MainWindow");
+    ASSERT_TRUE(vb6_has_base(fc, "VB.Form"));
+    cbm_free_result(form);
+
+    CBMFileResult *ctl = extract("VERSION 5.00\nBegin VB.UserControl Gauge\n"
+                                 "   ClientHeight    =   3600\nEnd\n\n"
+                                 "Public Sub Redraw()\nEnd Sub\n",
+                                 CBM_LANG_VB6, "reg", "controls/Gauge.ctl");
+    ASSERT_NOT_NULL(ctl);
+    const CBMDefinition *cc = vb6_class_def(ctl);
+    ASSERT_NOT_NULL(cc);
+    ASSERT_STR_EQ(cc->name, "Gauge"); /* no VB_Name: the file stem */
+    ASSERT_TRUE(vb6_has_base(cc, "VB.UserControl"));
+    cbm_free_result(ctl);
+    PASS();
+}
+
+static int vb6_calls_named(CBMFileResult *r, const char *callee) {
+    int n = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        n += r->calls.items[i].callee_name && strcmp(r->calls.items[i].callee_name, callee) == 0;
+    }
+    return n;
+}
+
+/* RaiseEvent raises an event: a call of it. `.Refresh` inside `With w` calls
+ * the member Refresh. Procedures under `#If ... #End If` are definitions. A
+ * type-declaration character (`GetText$`) is no part of the name: the
+ * definition and its calls meet on GetText. */
+TEST(vb6_raiseevent_with_conditional_and_type_suffix) {
+    CBMFileResult *r = extract("VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+                               "Attribute VB_Name = \"Feed\"\nOption Explicit\n\n"
+                               "Public Event Changed(ByVal n As Long)\n\n"
+                               "#If Win64 Then\n"
+                               "Private Function GetText$()\n    GetText$ = \"64\"\nEnd Function\n"
+                               "#Else\n"
+                               "Private Function GetText$()\n    GetText$ = \"32\"\nEnd Function\n"
+                               "#End If\n\n"
+                               "Public Sub Go(w As Widget)\n"
+                               "    RaiseEvent Changed(1)\n"
+                               "    With w\n        .Refresh\n    End With\n"
+                               "    Dim s As String\n    s = GetText$()\nEnd Sub\n",
+                               CBM_LANG_VB6, "reg", "Feed.cls");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(reg_has_def_any(r, "GetText"));
+    ASSERT_FALSE(reg_has_def_any(r, "GetText$"));
+    ASSERT_TRUE(reg_has_def_any(r, "Go"));
+    ASSERT_GTE(vb6_calls_named(r, "Changed"), 1);
+    ASSERT_GTE(vb6_calls_named(r, "Refresh"), 1);
+    ASSERT_GTE(vb6_calls_named(r, "GetText"), 1);
+    ASSERT_EQ(vb6_calls_named(r, "GetText$"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(grammar_objectscript_routine_scanner_empty_deserialize_and_roundtrip) {
     ASSERT_TRUE(grammar_scanner_empty_deserialize_and_roundtrip(
         tree_sitter_objectscript_routine_external_scanner_create,
@@ -621,4 +707,6 @@ void suite_grammar_regression(void) {
     RUN_TEST(grammar_regression_all);
     RUN_TEST(vb6_class_module_synthesised);
     RUN_TEST(vb6_standard_module_not_class);
+    RUN_TEST(vb6_designer_bases_and_stem_fallback);
+    RUN_TEST(vb6_raiseevent_with_conditional_and_type_suffix);
 }

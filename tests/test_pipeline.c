@@ -3912,6 +3912,154 @@ TEST(pipeline_svelte_markup_usage_reaches_own_names_parallel_issue3125) {
     PASS();
 }
 
+/* VB6 references and calls in the graph, on both routes (#721 / #2564):
+ * - across files: Widget.Go writes Module1's `total` (a .bas names no
+ *   language, so the cross-language guard never judges it). A reference into
+ *   a .cls or .frm -- even Widget.Go's own mCount -- is still dropped as a
+ *   reference into an Apex / FORM file by name, as for every language today;
+ *   no VB6 lift in this change;
+ * - `x = items(1)` reads the module array: a USAGE of the Variable, no CALLS;
+ * - two classes with a method named Go: two nodes, and the call inside
+ *   Widget.Go to Helper comes from Widget's Go, never Gadget's. */
+static const char VB6P_WIDGET[] = "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+                                  "Attribute VB_Name = \"Widget\"\nOption Explicit\n\n"
+                                  "Private mCount As Long\n\n"
+                                  "Public Sub Go()\n    mCount = mCount + 1\n"
+                                  "    total = mCount\n    Helper\nEnd Sub\n\n"
+                                  "Private Sub Helper()\nEnd Sub\n";
+static const char VB6P_GADGET[] = "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+                                  "Attribute VB_Name = \"Gadget\"\nOption Explicit\n\n"
+                                  "Public Sub Go()\nEnd Sub\n";
+static const char VB6P_MODULE[] =
+    "Attribute VB_Name = \"Module1\"\nOption Explicit\n\n"
+    "Public items(10) As Long\nPublic total As Long\n\n"
+    "Public Sub Run()\n    Dim x As Long\n    x = items(1)\nEnd Sub\n";
+
+/* `type` edges from a node named `src` in `src_file` to one named `tgt` in
+ * `tgt_file`. */
+static int vb6p_edges(cbm_store_t *s, const char *project, const char *type, const char *src,
+                      const char *src_file, const char *tgt, const char *tgt_file) {
+    cbm_node_t *tgts = NULL;
+    int tc = 0;
+    if (cbm_store_find_nodes_by_name(s, project, tgt, &tgts, &tc) != CBM_STORE_OK) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < tc; i++) {
+        if (!tgts[i].file_path || strcmp(tgts[i].file_path, tgt_file) != 0) {
+            continue;
+        }
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_target_type(s, tgts[i].id, type, &edges, &ec) != CBM_STORE_OK) {
+            continue;
+        }
+        for (int j = 0; j < ec; j++) {
+            cbm_node_t n = {0};
+            if (cbm_store_find_node_by_id(s, edges[j].source_id, &n) == CBM_STORE_OK) {
+                count += n.name && strcmp(n.name, src) == 0 && n.file_path &&
+                         strcmp(n.file_path, src_file) == 0;
+                cbm_node_free_fields(&n);
+            }
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_store_free_nodes(tgts, tc);
+    return count;
+}
+
+typedef struct {
+    int run_rc;
+    int cross_writes;  /* Widget.Go -[WRITES]-> Module1's total */
+    int array_usage;   /* Run -[USAGE]-> items */
+    int array_calls;   /* Run -[CALLS]-> items */
+    int go_nodes;      /* Methods named Go */
+    int helper_widget; /* Widget's Go -[CALLS]-> Helper */
+    int helper_gadget; /* Gadget's Go -[CALLS]-> Helper */
+} Vb6GraphObservation;
+
+static Vb6GraphObservation run_vb6_graph_case(bool parallel, int pad) {
+    Vb6GraphObservation o = {.run_rc = -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb6p_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    static const struct {
+        const char *name;
+        const char *body;
+    } files[] = {
+        {"Widget.cls", VB6P_WIDGET}, {"Gadget.cls", VB6P_GADGET}, {"Module1.bas", VB6P_MODULE}};
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(files) / sizeof(files[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, files[i].name);
+        ok = th_write_file(path, files[i].body) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/Pad%02d.bas", tmp, i);
+        snprintf(source, sizeof(source),
+                 "Attribute VB_Name = \"Pad%02d\"\nPublic Sub Pad%02d()\nEnd Sub\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/vb6p.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        if (pipeline) {
+            o.run_rc = cbm_pipeline_run(pipeline);
+            const char *project = cbm_pipeline_project_name(pipeline);
+            cbm_store_t *s = cbm_store_open_path(db_path);
+            if (s && project) {
+                o.cross_writes =
+                    vb6p_edges(s, project, "WRITES", "Go", "Widget.cls", "total", "Module1.bas");
+                o.array_usage =
+                    vb6p_edges(s, project, "USAGE", "Run", "Module1.bas", "items", "Module1.bas");
+                o.array_calls =
+                    vb6p_edges(s, project, "CALLS", "Run", "Module1.bas", "items", "Module1.bas");
+                o.helper_widget =
+                    vb6p_edges(s, project, "CALLS", "Go", "Widget.cls", "Helper", "Widget.cls");
+                o.helper_gadget =
+                    vb6p_edges(s, project, "CALLS", "Go", "Gadget.cls", "Helper", "Widget.cls");
+                cbm_node_t *gos = NULL;
+                int gc = 0;
+                o.go_nodes =
+                    cbm_store_find_nodes_by_name(s, project, "Go", &gos, &gc) == CBM_STORE_OK ? gc
+                                                                                              : -1;
+                cbm_store_free_nodes(gos, gc);
+            }
+            if (s) {
+                cbm_store_close(s);
+            }
+            cbm_pipeline_free(pipeline);
+        }
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_vb6_graph(Vb6GraphObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_GTE(o.cross_writes, 1);
+    ASSERT_GTE(o.array_usage, 1);
+    ASSERT_EQ(o.array_calls, 0);
+    ASSERT_EQ(o.go_nodes, 2);
+    ASSERT_GTE(o.helper_widget, 1);
+    ASSERT_EQ(o.helper_gadget, 0);
+    PASS();
+}
+
+TEST(pipeline_vb6_refs_and_calls_sequential) {
+    return check_vb6_graph(run_vb6_graph_case(false, 0));
+}
+
+TEST(pipeline_vb6_refs_and_calls_parallel) {
+    return check_vb6_graph(run_vb6_graph_case(true, 60));
+}
+
 /* FD1: a method defined in another file than its type must get its
  * DEFINES_METHOD edge on every venue. The sequential definitions pass linked
  * the edge while it was still registering files, so a method whose type lived
@@ -46654,6 +46802,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_js_route_not_bound_to_python_builtin_incremental);
     RUN_TEST(pipeline_svelte_markup_usage_reaches_own_names_sequential_issue3125);
     RUN_TEST(pipeline_svelte_markup_usage_reaches_own_names_parallel_issue3125);
+    RUN_TEST(pipeline_vb6_refs_and_calls_sequential);
+    RUN_TEST(pipeline_vb6_refs_and_calls_parallel);
     RUN_TEST(pipeline_sequential_lsp_lookup_work_grows_linearly);
     RUN_TEST(pipeline_jvm_tail_lookup_work_grows_linearly);
     RUN_TEST(pipeline_needs_engine_lookup_work_grows_linearly);

@@ -1755,6 +1755,17 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
      * qualified one when its qualifier is that class (`Box::handler(x)`);
      * `handle(x)` in another class or `std::string(x)` names no member.
      * Every other language keeps its resolution. */
+    /* VB6 writes array indexing like a call too (`x = items(1)`), and a VB6
+     * call never names data: a parenthesised name that lands on a module
+     * Variable (an array, or an enum member) or on a Type's Field reads it.
+     * It calls nothing and references the data, as VB.NET's Field case below.
+     * VB6 module variables are Variables, not Fields, so both labels count. */
+    if (caller_lang == CBM_LANG_VB6 && target_label &&
+        (strcmp(target_label, "Variable") == 0 || strcmp(target_label, "Field") == 0)) {
+        return cbm_suppress_cross_language_ref(caller_lang, target_file_path)
+                   ? CBM_FIELD_CALL_DROP
+                   : CBM_FIELD_CALL_AS_USAGE;
+    }
     if (!target_label || strcmp(target_label, "Field") != 0) {
         return CBM_FIELD_CALL_KEEP;
     }
@@ -1874,7 +1885,8 @@ bool cbm_call_never_names_data(CBMLanguage lang) {
      * staxrip/staxrip: 249 of 6,455 VB.NET CALLS edges landed on an enum
      * member that way. A VB.NET call that lands on a Field never gets here:
      * cbm_call_onto_field_policy has already made it a USAGE of the Field
-     * (indexing, or a delegate field invoked like a call). */
+     * (indexing, or a delegate field invoked like a call). VB6 is decided
+     * there too: its calls onto a Variable or Field are USAGEs (indexing). */
     return lang == CBM_LANG_JAVA || lang == CBM_LANG_VISUALBASIC;
 }
 

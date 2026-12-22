@@ -431,6 +431,7 @@ const char *cbm_go_init_qn(CBMArena *a, const char *base_qn, const char *rel_pat
 // seeds the same QN as its enclosing_class_qn baseline so in-body calls source
 // to those Methods).
 bool cbm_vb6_is_class_module_path(const char *rel_path);
+void cbm_vb6_strip_type_suffix(char *name);
 const char *cbm_vb6_file_class_name(CBMExtractCtx *ctx);
 const char *cbm_vb6_file_class_qn(CBMExtractCtx *ctx);
 
