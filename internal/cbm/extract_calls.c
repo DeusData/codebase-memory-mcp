@@ -3090,6 +3090,143 @@ static const char *js_config_object_url(CBMExtractCtx *ctx, TSNode obj, const ch
     return NULL;
 }
 
+/* Match a literal string slice case-insensitively against the 7 standard HTTP
+ * verbs and return the canonical uppercase static literal, or NULL. */
+static const char *canonical_http_method(const char *s, size_t len) {
+    static const char *const methods[] = {"GET",   "POST", "PUT",    "DELETE",
+                                          "PATCH", "HEAD", "OPTIONS"};
+    for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        const char *m = methods[i];
+        size_t mlen = strlen(m);
+        if (mlen != len) {
+            continue;
+        }
+        bool match = true;
+        for (size_t j = 0; j < mlen; j++) {
+            if (toupper((unsigned char)s[j]) != (unsigned char)m[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return m;
+        }
+    }
+    return NULL;
+}
+
+/* Extract a literal HTTP verb from a JS/TS string or interpolation-free
+ * template literal (unwrapping type-only TS wrappers like `'POST' as const`).
+ * Dynamic expressions and unknown verbs return NULL. */
+static const char *js_literal_http_method(const CBMExtractCtx *ctx, TSNode val_n) {
+    enum { WRAPPER_DEPTH_MAX = 4 };
+    for (int depth = 0; depth < WRAPPER_DEPTH_MAX && !ts_node_is_null(val_n); depth++) {
+        const char *vk = ts_node_type(val_n);
+        if (strcmp(vk, "parenthesized_expression") == 0 || strcmp(vk, "as_expression") == 0 ||
+            strcmp(vk, "satisfies_expression") == 0 || strcmp(vk, "non_null_expression") == 0) {
+            if (ts_node_named_child_count(val_n) == 0) {
+                return NULL;
+            }
+            val_n = ts_node_named_child(val_n, 0);
+            continue;
+        }
+        break;
+    }
+    if (ts_node_is_null(val_n)) {
+        return NULL;
+    }
+    const char *vk = ts_node_type(val_n);
+    if (strcmp(vk, "string") == 0) {
+        uint32_t start = ts_node_start_byte(val_n);
+        uint32_t end = ts_node_end_byte(val_n);
+        if (end <= start + CBM_QUOTE_PAIR || end > (uint32_t)ctx->source_len) {
+            return NULL;
+        }
+        char q = ctx->source[start];
+        if ((q != '\'' && q != '"') || ctx->source[end - SKIP_ONE] != q) {
+            return NULL;
+        }
+        return canonical_http_method(ctx->source + start + CBM_QUOTE_OFFSET,
+                                     (size_t)(end - start - CBM_QUOTE_PAIR));
+    }
+    if (strcmp(vk, "template_string") == 0) {
+        if (ts_node_named_child_count(val_n) != SKIP_ONE) {
+            return NULL;
+        }
+        TSNode frag = ts_node_named_child(val_n, 0);
+        if (strcmp(ts_node_type(frag), "string_fragment") != 0) {
+            return NULL;
+        }
+        uint32_t start = ts_node_start_byte(frag);
+        uint32_t end = ts_node_end_byte(frag);
+        if (end <= start || end > (uint32_t)ctx->source_len) {
+            return NULL;
+        }
+        return canonical_http_method(ctx->source + start, (size_t)(end - start));
+    }
+    return NULL;
+}
+
+/* Extract a literal HTTP verb from a JS/TS options/config object argument
+ * (`fetch(url, { method: 'POST' })`, `axios({ url: '/x', method: 'PUT' })`).
+ * Gated identically to `js_config_object_url`. Returns a static uppercase verb
+ * or NULL when absent, dynamic, or not one of the 7 standard HTTP methods. */
+static const char *js_config_object_method(const CBMExtractCtx *ctx, TSNode args,
+                                           const char *callee_name) {
+    if (!ctx->source || ctx->source_len <= 0 || !config_object_callee_eligible(ctx, callee_name)) {
+        return NULL;
+    }
+    uint32_t argc = ts_node_named_child_count(args);
+    for (uint32_t ai = 0; ai < argc; ai++) {
+        TSNode arg = ts_node_named_child(args, ai);
+        enum { OBJ_WRAPPER_MAX = 4 };
+        for (int depth = 0; depth < OBJ_WRAPPER_MAX && !ts_node_is_null(arg); depth++) {
+            const char *ak = ts_node_type(arg);
+            if (strcmp(ak, "parenthesized_expression") == 0 || strcmp(ak, "as_expression") == 0 ||
+                strcmp(ak, "satisfies_expression") == 0) {
+                if (ts_node_named_child_count(arg) == 0) {
+                    break;
+                }
+                arg = ts_node_named_child(arg, 0);
+                continue;
+            }
+            break;
+        }
+        if (ts_node_is_null(arg) || strcmp(ts_node_type(arg), "object") != 0) {
+            continue;
+        }
+        uint32_t n = ts_node_named_child_count(arg);
+        for (uint32_t i = 0; i < n; i++) {
+            TSNode pair = ts_node_named_child(arg, i);
+            if (strcmp(ts_node_type(pair), "pair") != 0) {
+                continue;
+            }
+            TSNode key_n = ts_node_child_by_field_name(pair, TS_FIELD("key"));
+            TSNode val_n = ts_node_child_by_field_name(pair, TS_FIELD("value"));
+            if (ts_node_is_null(key_n) || ts_node_is_null(val_n)) {
+                continue;
+            }
+            uint32_t ks = ts_node_start_byte(key_n);
+            uint32_t ke = ts_node_end_byte(key_n);
+            if (ke <= ks || ke > (uint32_t)ctx->source_len) {
+                continue;
+            }
+            const char *kp = ctx->source + ks;
+            size_t klen = (size_t)(ke - ks);
+            if (klen >= CBM_QUOTE_PAIR && (kp[0] == '\'' || kp[0] == '"') &&
+                kp[klen - SKIP_ONE] == kp[0]) {
+                kp += CBM_QUOTE_OFFSET;
+                klen -= CBM_QUOTE_PAIR;
+            }
+            static const char method_key[] = "method";
+            if (klen == sizeof(method_key) - SKIP_ONE && memcmp(kp, method_key, klen) == 0) {
+                return js_literal_http_method(ctx, val_n);
+            }
+        }
+    }
+    return NULL;
+}
+
 /* Extract all arguments from a call expression into call->args[]. */
 static void extract_call_args(CBMExtractCtx *ctx, TSNode args, CBMCall *call) {
     uint32_t argc = ts_node_named_child_count(args);
@@ -3460,6 +3597,39 @@ static const char *extract_positional_url(CBMExtractCtx *ctx, TSNode arg, const 
     return NULL;
 }
 
+/* sarama's NewConsumerGroup / NewConsumerGroupFromClient take a consumer group
+ * ID, never a topic (#2539). True for such a call on a package this file
+ * imports from a sarama module, under whatever name. A project package's
+ * function of the same name is another matter. */
+static bool go_consumer_group_id_call(const CBMExtractCtx *ctx, const char *callee) {
+    static const char *const names[] = {".NewConsumerGroup", ".NewConsumerGroupFromClient"};
+    if (ctx->language != CBM_LANG_GO || !callee) {
+        return false;
+    }
+    const char *dot = strchr(callee, '.');
+    if (!dot || strchr(dot + 1, '.')) {
+        return false;
+    }
+    bool named = false;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        named = named || strcmp(dot, names[i]) == 0;
+    }
+    if (!named) {
+        return false;
+    }
+    size_t root_len = (size_t)(dot - callee);
+    const CBMImportArray *imports = &ctx->result->imports;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->local_name && imp->module_path && strlen(imp->local_name) == root_len &&
+            strncmp(imp->local_name, callee, root_len) == 0 &&
+            strstr(imp->module_path, "sarama") != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Extract URL/topic from keyword or positional args.
 static const char *extract_url_or_topic_arg(CBMExtractCtx *ctx, TSNode args,
                                             const char *callee_name) {
@@ -3703,9 +3873,15 @@ static const char *rust_axum_route_handler(CBMExtractCtx *ctx, TSNode arg) {
         return NULL;
     }
     TSNode handler = ts_node_named_child(inner, 0);
-    return strcmp(ts_node_type(handler), "identifier") == 0
+    const char *hk = ts_node_type(handler);
+    return (strcmp(hk, "identifier") == 0 || strcmp(hk, "scoped_identifier") == 0)
                ? cbm_node_text(ctx->arena, handler, ctx->source)
                : NULL;
+}
+
+static bool is_comment_arg_kind(const char *kind) {
+    return kind && (strcmp(kind, "comment") == 0 || strcmp(kind, "line_comment") == 0 ||
+                    strcmp(kind, "block_comment") == 0);
 }
 
 static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
@@ -3717,10 +3893,28 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
      * middleware was written inline, because an arrow function matches none of
      * the kinds below. Nothing that follows a handler matches them either — an
      * options argument is an object node — so the last match is the handler. */
-    const char *handler = NULL;
     uint32_t nc = ts_node_named_child_count(args);
+    uint32_t non_comment_args = 0;
+    TSNode first_arg = {0};
+    TSNode second_arg = {0};
+    for (uint32_t ai = 0; ai < nc; ai++) {
+        TSNode child = ts_node_named_child(args, ai);
+        if (is_comment_arg_kind(ts_node_type(child))) {
+            continue;
+        }
+        if (non_comment_args == 0) {
+            first_arg = child;
+        } else if (non_comment_args == SKIP_ONE) {
+            second_arg = child;
+        }
+        non_comment_args++;
+    }
+    const char *handler = NULL;
     for (uint32_t ai = HANDLER_START_IDX; ai < nc; ai++) {
         TSNode arg2 = ts_node_named_child(args, ai);
+        if (is_comment_arg_kind(ts_node_type(arg2))) {
+            continue;
+        }
         /* PHP wraps each argument in an `argument` node — unwrap to the value. */
         if (strcmp(ts_node_type(arg2), "argument") == 0 && ts_node_named_child_count(arg2) > 0) {
             arg2 = ts_node_named_child(arg2, 0);
@@ -3756,7 +3950,28 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
             }
         }
     }
-    return handler;
+    if (handler) {
+        return handler;
+    }
+    /* Go factory / wrapper fallback (#2883): only when a string-literal route
+     * path sits right after the verb and a single call sits alone in handler
+     * position (`g.GET("/accounts", adminAccountsList(d))`). Requiring the
+     * literal path only here keeps prefix-built plain-handler routes such as
+     * `r.HandleFunc(baseUrl+"/cart", svc.viewCartHandler)` intact while keeping
+     * non-route calls (`cli.Get(b.key+"/waiters", WithPrefix())`) and multi-call
+     * Echo routes (`e.GET("/u", listUsers(d), mw.Logger())`) out. */
+    if (ctx->language == CBM_LANG_GO && non_comment_args == PAIR_LEN &&
+        !ts_node_is_null(first_arg) && is_string_like(ts_node_type(first_arg)) &&
+        !ts_node_is_null(second_arg) && strcmp(ts_node_type(second_arg), "call_expression") == 0) {
+        TSNode fn = ts_node_child_by_field_name(second_arg, TS_FIELD("function"));
+        if (!ts_node_is_null(fn)) {
+            const char *fk = ts_node_type(fn);
+            if (strcmp(fk, "identifier") == 0 || strcmp(fk, "selector_expression") == 0) {
+                return cbm_node_text(ctx->arena, fn, ctx->source);
+            }
+        }
+    }
+    return NULL;
 }
 
 // Extract JSX component refs (uppercase tags) as CALLS edges.
@@ -5308,7 +5523,12 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                 }
             }
             if (!ts_node_is_null(args)) {
-                call.first_string_arg = extract_url_or_topic_arg(ctx, args, call.callee_name);
+                call.first_string_arg = go_consumer_group_id_call(ctx, call.callee_name)
+                                            ? NULL
+                                            : extract_url_or_topic_arg(ctx, args, call.callee_name);
+                if (call.first_string_arg) {
+                    call.http_method = js_config_object_method(ctx, args, call.callee_name);
+                }
                 /* #1146: a Laravel registration's slashless URI ('users', '')
                  * becomes '/users' / '/' so it mints and composes below. */
                 const char *laravel_uri = NULL;

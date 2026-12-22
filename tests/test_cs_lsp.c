@@ -1422,6 +1422,97 @@ TEST(cslsp_using_after_many_namespace_blocks) {
     PASS();
 }
 
+/* #2388: cs_collect_class_fields kept its pending nodes in a 512-slot stack
+ * and stopped pushing once full, so fields declared past 512 sibling members
+ * were silently lost along with calls through them. Two unrelated classes
+ * define Process() so unique-name fallback cannot mask a lost field type. */
+TEST(cslsp_wide_class_keeps_late_field_issue2388) {
+    enum { PAD_FIELDS = 520 };
+    static char src[32768];
+    size_t len = 0;
+    int w = snprintf(src + len, sizeof(src) - len,
+                     "public class TargetSvc { public void Process() { } }\n"
+                     "public class DecoySvc { public void Process() { } }\n"
+                     "public class Wide {\n");
+    ASSERT(w > 0 && (size_t)w < sizeof(src) - len);
+    len += (size_t)w;
+    for (int i = 0; i < PAD_FIELDS; i++) {
+        w = snprintf(src + len, sizeof(src) - len, "    private int _f%d;\n", i);
+        ASSERT(w > 0 && (size_t)w < sizeof(src) - len);
+        len += (size_t)w;
+    }
+    w = snprintf(src + len, sizeof(src) - len,
+                 "    private TargetSvc _lateSvc;\n"
+                 "    public void Run() {\n"
+                 "        _lateSvc.Process();\n"
+                 "    }\n"
+                 "}\n");
+    ASSERT(w > 0 && (size_t)w < sizeof(src) - len);
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int resolved_count = r->resolved_calls.count;
+    int target_idx = require_resolved(r, "test.main.Wide.Run", "test.main.TargetSvc.Process");
+    bool has_target =
+        has_resolved_row(&r->resolved_calls, "test.main.Wide.Run", "test.main.TargetSvc.Process");
+    bool has_decoy =
+        has_resolved_row(&r->resolved_calls, "test.main.Wide.Run", "test.main.DecoySvc.Process");
+    cbm_free_result(r);
+    ASSERT_EQ(resolved_count, 1);
+    ASSERT(target_idx >= 0);
+    ASSERT_TRUE(has_target);
+    ASSERT_FALSE(has_decoy);
+    PASS();
+}
+
+/* #2388: cs_collect_method_return_types kept its pending nodes in a 512-slot
+ * stack and stopped pushing once full, so methods declared past 512 sibling
+ * members never had their AST return type (such as Task<T>) patched onto the
+ * registry signature, breaking `await` unwrapping on `var` locals. Two
+ * unrelated classes define Execute() so unique-name fallback cannot mask a
+ * lost return type. */
+TEST(cslsp_wide_class_keeps_late_return_type_issue2388) {
+    enum { PAD_METHODS = 520 };
+    static char src[32768];
+    size_t len = 0;
+    int w = snprintf(src + len, sizeof(src) - len,
+                     "using System.Threading.Tasks;\n"
+                     "public class TargetSvc { public void Execute() { } }\n"
+                     "public class DecoySvc { public void Execute() { } }\n"
+                     "public class Wide {\n");
+    ASSERT(w > 0 && (size_t)w < sizeof(src) - len);
+    len += (size_t)w;
+    for (int i = 0; i < PAD_METHODS; i++) {
+        w = snprintf(src + len, sizeof(src) - len, "    public void Pad%d() { }\n", i);
+        ASSERT(w > 0 && (size_t)w < sizeof(src) - len);
+        len += (size_t)w;
+    }
+    w = snprintf(src + len, sizeof(src) - len,
+                 "    public Task<TargetSvc> MakeSvcAsync() { return null; }\n"
+                 "    public async Task Run() {\n"
+                 "        var s = await MakeSvcAsync();\n"
+                 "        s.Execute();\n"
+                 "    }\n"
+                 "}\n");
+    ASSERT(w > 0 && (size_t)w < sizeof(src) - len);
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int resolved_count = r->resolved_calls.count;
+    int target_idx = require_resolved(r, "test.main.Wide.Run", "test.main.TargetSvc.Execute");
+    bool has_make =
+        has_resolved_row(&r->resolved_calls, "test.main.Wide.Run", "test.main.Wide.MakeSvcAsync");
+    bool has_target =
+        has_resolved_row(&r->resolved_calls, "test.main.Wide.Run", "test.main.TargetSvc.Execute");
+    bool has_decoy =
+        has_resolved_row(&r->resolved_calls, "test.main.Wide.Run", "test.main.DecoySvc.Execute");
+    cbm_free_result(r);
+    ASSERT_EQ(resolved_count, 2);
+    ASSERT(target_idx >= 0);
+    ASSERT_TRUE(has_make);
+    ASSERT_TRUE(has_target);
+    ASSERT_FALSE(has_decoy);
+    PASS();
+}
+
 /* ── Suite ─────────────────────────────────────────────────── */
 
 SUITE(cs_lsp) {
@@ -1490,4 +1581,6 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_global_namespace_types_are_not_partial_twins);
     RUN_TEST(cslsp_decl_namespace_global_needs_clean_parse);
     RUN_TEST(cslsp_using_after_many_namespace_blocks);
+    RUN_TEST(cslsp_wide_class_keeps_late_field_issue2388);
+    RUN_TEST(cslsp_wide_class_keeps_late_return_type_issue2388);
 }
