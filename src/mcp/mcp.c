@@ -818,7 +818,7 @@ static const tool_def_t TOOLS[] = {
      "Replay existing certificates or explain source proofs. Requires the original claim and "
      "evidence.",
 #else
-     "Check or replay contracts and graph rules. Compare JSON manifests.",
+     "Check or replay claims. Compare runs.",
 #endif
      "{\"type\":\"object\",\"properties\":{"
      "\"action\":{\"type\":\"string\",\"enum\":" CBM_VERIFY_ACTIONS_JSON "},"
@@ -831,7 +831,8 @@ static const tool_def_t TOOLS[] = {
      "\"symbol\":{\"type\":\"string\"},"
      "\"source\":{\"type\":\"string\"},"
      "\"invariant\":{\"type\":\"string\"},"
-     "\"hint\":{\"type\":\"string\",\"description\":\"split N,M (1-4 != indices, 1-based)\"},"
+     "\"assume_stdlib\":{\"type\":\"string\",\"enum\":[\"minmax.v1\"]},"
+     "\"hint\":{\"type\":\"string\",\"description\":\"split 1,2 (1-based !=)\"},"
      "\"contract\":{\"type\":\"string\"},"
      "\"base_contract\":{\"type\":\"string\"},"
      "\"requires\":{\"type\":\"string\"},"

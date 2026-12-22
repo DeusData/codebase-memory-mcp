@@ -463,6 +463,11 @@ static void policy_hash(batch *b, claim *c, char *out) {
             value = "true";
         hash_part(&hash, value);
     }
+    const char *stdlib = str(c->request, "assume_stdlib");
+    if (stdlib) {
+        hash_part(&hash, "@assume_stdlib");
+        hash_part(&hash, stdlib);
+    }
     const char *hint = str(c->request, "invariant");
     if (hint) {
         /* The tag cannot be a dependency ID. Older scalar policy hashes stay stable. */

@@ -25,7 +25,23 @@ CASES = {
 }
 
 
-def discover(producer, repo, cache):
+# Alternative spellings of the same contracts. Exercise discovery as well as
+# parsing because the indexed span must preserve the whole declaration.
+DECLARATIONS = {
+    "case_c.c": ("c", "static inline int clamp(int x, int lo, int hi) { "
+                 "return (x < lo ? lo : x > hi ? hi : x); }", "? hi"),
+    "case_py.py": ("python", "def clamp(x, lo, hi,):\n"
+                   "    return (lo if x < lo else hi if x > hi else x)", "else hi"),
+    "case_go.go": ("go", "package sample\nfunc clamp(\n    x,\n    lo, hi int32,\n) int32 {\n"
+                   "    if x < lo { return lo }\n    if x > hi { return hi }\n    return x\n}", "return hi"),
+    "case_rs.rs": ("rust", "pub(crate) const fn clamp(x: i32, lo: i32, hi: i32,) -> i32 { "
+                   "if x < lo { lo } else if x > hi { hi } else { x } }", "{ hi"),
+    "case_ts.ts": ("typescript", "export function clamp(x: number, lo: number, hi: number,): number { "
+                   "return (x < lo ? lo : x > hi ? hi : x); }", "? hi"),
+}
+
+
+def discover(producer, repo, cache, cases):
     invoke(producer, repo.parent / "run", cache, dict(repo_path=str(repo), name=repo.name,
                                                      mode="full"), command="index_repository")
     query = dict(project=repo.name, format="json", suggest_verify=True)
@@ -33,14 +49,14 @@ def discover(producer, repo, cache):
                                     ("index_status", query)], cache=cache)
     symbols = [(group["file"], group["qn_prefix"] + "." + row[0])
                for group in page["groups"] for row in group["rows"] if row[0] == "clamp"]
-    if sorted(file for file, _ in symbols) != sorted(CASES):
+    if sorted(file for file, _ in symbols) != sorted(cases):
         raise AssertionError(("missing or duplicate function", symbols))
     snippets = tools(producer, [("get_code_snippet", dict(query, qualified_name=qn))
                                 for _, qn in symbols], cache=cache)
     claims = []
     for (file, qn), snippet in zip(symbols, snippets):
         request = snippet["verification"]["request"]
-        lang = CASES[file][0]
+        lang = cases[file][0]
         if (request["language"] != lang or request["file"] != file or request["qualified_name"] != qn
                 or request["expected_generation"] != status["store_generation"]):
             raise AssertionError(("wrong suggested binding", file, request))
@@ -105,26 +121,26 @@ def require_stale(results):
             raise AssertionError(("stale evidence accepted", result))
 
 
-def exercise(root, producer, verifier):
+def exercise(root, producer, verifier, cases):
     cache = root / "db"
     before, after = root / "before", root / "after"
     before.mkdir()
     after.mkdir()
-    for file, (_, source, _) in CASES.items():
+    for file, (_, source, _) in cases.items():
         (before / file).write_text(source + "\n", encoding="utf-8")
         (after / file).write_text(source.replace("x > hi", "x >= hi") + "\n", encoding="utf-8")
-    base = discover(producer, before, cache)
+    base = discover(producer, before, cache, cases)
     check(producer, verifier, cache, base[2], False)
-    same = discover(producer, after, cache)
+    same = discover(producer, after, cache, cases)
     replay = check(producer, verifier, cache, same[2], False)
     compare(producer, cache, base, same, False)
-    for file, (_, source, branch) in CASES.items():
+    for file, (_, source, branch) in cases.items():
         if source.count(branch) != 1:
             raise AssertionError(("ambiguous mutation", file))
         mutated = source.replace(branch, branch.replace("hi", "x"))
         (after / file).write_text(mutated + "\n", encoding="utf-8")
     require_stale(tools(verifier, replay, cache=cache))
-    broken = discover(producer, after, cache)
+    broken = discover(producer, after, cache, cases)
     require_stale(tools(producer, [("verify", c["request"]) for c in same[2]], cache=cache))
     check(producer, verifier, cache, broken[2], True)
     compare(producer, cache, base, broken, True)
@@ -132,5 +148,7 @@ def exercise(root, producer, verifier):
 
 
 if __name__ == "__main__":
-    with tempfile.TemporaryDirectory(prefix="idx-", dir="/tmp" if os.name == "posix" else None) as d:
-        exercise(Path(d).resolve(), *(Path(arg).resolve() for arg in sys.argv[1:]))
+    p, v = (Path(arg).resolve() for arg in sys.argv[1:])
+    for fixtures in (CASES, DECLARATIONS):
+        with tempfile.TemporaryDirectory(prefix="idx-", dir="/tmp" if os.name == "posix" else None) as d:
+            exercise(Path(d).resolve(), p, v, fixtures)

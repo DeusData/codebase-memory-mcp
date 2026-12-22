@@ -315,6 +315,207 @@ TEST(verify_python_conditional_definedness) {
     PASS();
 }
 
+static bool stdlib_result(const char *language, const char *source, const char *pre,
+                          const char *post, const char *key, const char *want) {
+    char args[2048];
+    snprintf(args, sizeof(args),
+             "{\"action\":\"check\",\"language\":\"%s\",\"symbol\":\"f\","
+             "\"assume_stdlib\":\"minmax.v1\",\"source\":\"%s\","
+             "\"requires\":\"%s\",\"ensures\":\"%s\"}",
+             language, source, pre, post);
+    return verdict_is(NULL, args, key, want);
+}
+
+TEST(verify_stdlib_minmax) {
+    const char *py = "def f(x,lo,hi): return max(lo,min(x,hi))";
+    const char *ts =
+        "function f(x:number,lo:number,hi:number){return Math.min(Math.max(x,lo),hi);}";
+    ASSERT(stdlib_result("python", py, "lo<=hi", "result<=hi", "verdict", "PROVEN"));
+    ASSERT(stdlib_result("python", py, "true", "result<=hi", "verdict", "DISPROVEN"));
+    ASSERT(stdlib_result("typescript", ts, "lo<=hi", "result>=lo", "verdict", "PROVEN"));
+    ASSERT(stdlib_result("typescript", ts, "true", "result>=lo", "verdict", "DISPROVEN"));
+    ASSERT(stdlib_result("python", "def f(x): return min(x,-2)", "true", "result<=-2", "profile",
+                         "stdlib.i32.v1"));
+    PASS();
+}
+
+TEST(verify_stdlib_clamp) {
+    const char *rs = "fn f(x:i32,lo:i32,hi:i32)->i32 { x.clamp(lo,hi) }";
+    ASSERT(stdlib_result("rust", rs, "lo<=hi", "result<=hi", "verdict", "PROVEN"));
+    ASSERT(stdlib_result("rust", rs, "hi>lo", "result==x", "verdict", "DISPROVEN"));
+    ASSERT(stdlib_result("rust", rs, "lo==hi", "result==lo", "verdict", "PROVEN"));
+    ASSERT(stdlib_result("rust", rs, "true", "result<=hi", "status", "definedness_unknown"));
+    ASSERT(stdlib_result("rust", rs, "x<=hi", "result<=hi", "status", "definedness_unknown"));
+    ASSERT(stdlib_result("rust", rs, "lo>=hi", "result==x", "status", "definedness_unknown"));
+    ASSERT(stdlib_result("rust", rs, "hi<lo", "result==x", "status", "definedness_unknown"));
+    ASSERT(stdlib_result("rust", "fn f(x:i32)->i32 { return x.clamp(-2,2); }", "true", "result<=2",
+                         "verdict", "PROVEN"));
+    PASS();
+}
+
+TEST(verify_stdlib_rejections) {
+    const char *bad_py[] = {"def f(x,min): return min(x,0)",
+                            "def f(x): return max(0,min(x,0),x)",
+                            "def f(x): return min(x,other())",
+                            "def f(x): return min(x,max(x,min(x,1)))",
+                            "def f(x): return max(x)",
+                            "def f(x): return max(0,x) + 1",
+                            "def f(x): return min(x,0)\\nside_effect()",
+                            "def f(x): return\\n min(x,1)"};
+    for (size_t i = 0; i < sizeof(bad_py) / sizeof(*bad_py); ++i)
+        ASSERT(stdlib_result("python", bad_py[i], "true", "result<=0", "verdict", "UNKNOWN"));
+    const char *bad_ts[] = {"function f(Math:number){return Math.min(Math,0);}",
+                            "function f(x:number){return\\n Math.max(x,0);}",
+                            "function f(x:number){return Other.min(x,0);}",
+                            "function f(x:number){return Math.max(x,NaN);}",
+                            "function f(x:number){return Math.max(x,0); side_effect();}"};
+    for (size_t i = 0; i < sizeof(bad_ts) / sizeof(*bad_ts); ++i)
+        ASSERT(stdlib_result("typescript", bad_ts[i], "true", "result>=0", "verdict", "UNKNOWN"));
+    ASSERT(stdlib_result("rust", "fn f(x:i32)->i32 { -1.clamp(0,1) }", "true", "result>=0",
+                         "verdict", "UNKNOWN"));
+    ASSERT(stdlib_result("rust", "fn f(x:i32)->i32 { x.clamp(2,1) }", "true", "result>=0",
+                         "verdict", "UNKNOWN"));
+    PASS();
+}
+
+static bool scalar_case(const char *lang, const char *source, const char *pre, const char *post,
+                        const char *want) {
+    char args[2048];
+    snprintf(args, sizeof(args),
+             "{\"action\":\"check\",\"language\":\"%s\",\"symbol\":\"f\",\"source\":\"%s\","
+             "\"requires\":\"%s\",\"ensures\":\"%s\"}",
+             lang, source, pre, post);
+    return verdict_is(NULL, args, "verdict", want);
+}
+
+TEST(verify_c_character_range) {
+    const char *body = "int f(int x){if(x >= 'a' && x <= 'z')return x-('a'-'A');return x;}";
+    ASSERT(scalar_case("c", body, "x>=97 && x<=122", "result<x", "PROVEN"));
+    ASSERT(scalar_case("c", body, "x<97", "result==x", "PROVEN"));
+    ASSERT(scalar_case("c", body, "true", "result==x", "DISPROVEN"));
+    ASSERT(scalar_case("c", "int f(int x){return '0';}", "true", "result==48", "PROVEN"));
+    const char *bad[] = {"int f(int x){return 'ab';}",        "int f(int x){return ' a';}",
+                         "int f(int x){return 'a;}",          "int f(int x){return L'a';}",
+                         "int f(int x){return '\\\\n';}",     "int f(int x){return x+('b'-x);}",
+                         "int f(int x){return x+('b'-'a');}", "int f(int x){return x-('a'-'b');}"};
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        ASSERT(scalar_case("c", bad[i], "true", "result==x", "UNKNOWN"));
+    PASS();
+}
+
+TEST(verify_scalar_declarations) {
+    const char *models[][2] = {
+        {"c", "static inline int f(int x,int y){return (x<y?x:y);}"},
+        {"python", "def f(x,y,): return (x if x<y else y)"},
+        {"rust", "pub(crate) const fn f(x:i32, y:i32,) -> i32 {if x<y{x}else{y}}"},
+        {"typescript", "export function f(x:number,y:number,){return (x<y?x:y);}"},
+        {"go", "func f(\\n x,\\n y int32,\\n) int32 {if x<y{return x};return y}"},
+    };
+    for (size_t i = 0; i < sizeof(models) / sizeof(*models); ++i) {
+        ASSERT(scalar_case(models[i][0], models[i][1], "true", "result<=x", "PROVEN"));
+        ASSERT(scalar_case(models[i][0], models[i][1], "true", "result==x", "DISPROVEN"));
+    }
+    PASS();
+}
+
+TEST(verify_invalid_scalar_declarations) {
+    const char *models[][2] = {
+        {"c", "static inline int f(int x,){return x;}"},
+        {"c", "int f(int x){return (x<0?0:x;}"},
+        {"python", "def f(x,,): return x"},
+        {"python", "def f(x): return\\n (x if x<0 else 0)"},
+        {"rust", "pub(other) const fn f(x:i32)->i32{x}"},
+        {"typescript", "function f(x:number,){return\\n (x<0?0:x);}"},
+        {"go", "func f(x,\\n) int32 {return x}"},
+        {"go", "func f(x int32,y,\\n) int32 {return y}"},
+        {"go", "func f(x int32\\n) int32 {return x}"},
+        {"go", "func f(x int32,) int32 {return\\n x}"},
+    };
+    for (size_t i = 0; i < sizeof(models) / sizeof(*models); ++i)
+        ASSERT(scalar_case(models[i][0], models[i][1], "true", "result==x", "UNKNOWN"));
+    PASS();
+}
+
+TEST(verify_c_character_assumption_change) {
+    ASSERT(verdict_is(NULL,
+                      "{\"action\":\"compare\",\"language\":\"c\",\"symbol\":\"f\","
+                      "\"base_source\":\"int f(int x){int n=65;return n;}\","
+                      "\"source\":\"int f(int x){int n='A';return n;}\","
+                      "\"ensures\":\"result==65\"}",
+                      "change", "profile_changed"));
+    PASS();
+}
+
+TEST(verify_rust_const_call_rejected) {
+    ASSERT(stdlib_result("rust", "pub(crate) const fn f(x:i32)->i32 { x.clamp(0,4) }", "true",
+                         "result<=4", "verdict", "UNKNOWN"));
+    PASS();
+}
+
+TEST(verify_boolean_returns) {
+    const char *models[][2] = {
+        {"c", "_Bool f(int x,int y){return x>=0 && x<y;}"},
+        {"python", "def f(x,y): return x>=0 and x<y"},
+        {"typescript", "function f(x:number,y:number):boolean{return x>=0 && x<y;}"},
+        {"rust", "pub fn f(x:i32,y:i32)->bool { x>=0 && x<y }"},
+        {"go", "func f(x,y int32) bool {return x>=0 && x<y}"},
+    };
+    for (size_t i = 0; i < sizeof(models) / sizeof(*models); ++i) {
+        ASSERT(scalar_case(models[i][0], models[i][1], "x>=0 && x<y", "result == true", "PROVEN"));
+        ASSERT(scalar_case(models[i][0], models[i][1], "true", "result != false", "DISPROVEN"));
+        ASSERT(scalar_case(models[i][0], models[i][1], "true", "result == 1", "UNKNOWN"));
+    }
+    ASSERT(scalar_case("python", "def f(x):\\n    return True", "true", "result==true", "PROVEN"));
+    ASSERT(scalar_case("c", "bool f(int x){if(x<1)return false;return true;}", "x==0",
+                       "result == false", "PROVEN"));
+    ASSERT(scalar_case("rust", "const fn f(x:i32)->bool{ !(x==0) }", "x!=0", "result != false",
+                       "PROVEN"));
+    PASS();
+}
+
+TEST(verify_go_int_domain) {
+    const char *maximum = "func f(a, b int) int {\\n if a > b { return a }\\n return b\\n}";
+    ASSERT(scalar_case("go", maximum, "true", "result>=a", "PROVEN"));
+    ASSERT(scalar_case("go", maximum, "true", "result>=b", "PROVEN"));
+    ASSERT(scalar_case("go", maximum, "true", "result==a", "DISPROVEN"));
+    ASSERT(scalar_case("go", maximum, "a==2147483648", "result>=b", "UNKNOWN"));
+    ASSERT(scalar_case("go", "func f(a int) bool {return a < 0}", "a==-2147483648",
+                       "result == true", "PROVEN"));
+    const char *bad[] = {
+        "func f(x int) int32 {return x}",        "func f(x int32) int {return x}",
+        "func f(x int,y int32) int {return x}",  "func f(x int64) int {return 1}",
+        "func f(x int) int {return 2147483648}", "func f(x int) int {return x+1}",
+        "func f(x int) int {return\\n x}",       "func f(x,) int {return x}",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        ASSERT(scalar_case("go", bad[i], "true", "result==1", "UNKNOWN"));
+    PASS();
+}
+
+TEST(verify_boolean_rejections) {
+    const char *bad[][2] = {
+        {"python", "def f(x): return x"},
+        {"python", "def f(x): return x and True"},
+        {"python", "def f(x): return 0 < x < 5"},
+        {"python", "def f(x): return\\n True"},
+        {"python", "def f(x)->int: return False"},
+        {"python", "def f(x): return x < 5 or other()"},
+        {"c", "bool f(int x){return x;}"},
+        {"c", "int f(int x){return x>0;}"},
+        {"typescript", "function f(x:number){return\\n x===0;}"},
+        {"typescript", "function f(x:number):number{return x>0;}"},
+        {"typescript", "function f(x:any){return x!==0;}"},
+        {"go", "func f(x int,y int32) bool {return x<y}"},
+        {"go", "func f(x int) bool {return x>2147483648}"},
+        {"go", "func f(x int) bool {return x<-1}"},
+        {"rust", "fn f(x:i32,y:i32)->bool{x-y>0}"},
+        {"rust", "fn f(x:i32)->bool{x>0;}"},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        ASSERT(scalar_case(bad[i][0], bad[i][1], "true", "result==true", "UNKNOWN"));
+    PASS();
+}
+
 TEST(verify_go_scalar) {
     const char *valid =
         "{\"action\":\"check\",\"language\":\"go\",\"symbol\":\"f\","
@@ -554,6 +755,17 @@ SUITE(verify) {
     RUN_TEST(verify_c_nullness);
     RUN_TEST(verify_c_nullness_limits);
     RUN_TEST(verify_python_conditional_definedness);
+    RUN_TEST(verify_stdlib_minmax);
+    RUN_TEST(verify_stdlib_clamp);
+    RUN_TEST(verify_stdlib_rejections);
+    RUN_TEST(verify_c_character_range);
+    RUN_TEST(verify_scalar_declarations);
+    RUN_TEST(verify_invalid_scalar_declarations);
+    RUN_TEST(verify_c_character_assumption_change);
+    RUN_TEST(verify_rust_const_call_rejected);
+    RUN_TEST(verify_boolean_returns);
+    RUN_TEST(verify_go_int_domain);
+    RUN_TEST(verify_boolean_rejections);
     RUN_TEST(verify_go_scalar);
     RUN_TEST(verify_four_profiles_replay);
     RUN_TEST(verify_declines_ambiguous_request);

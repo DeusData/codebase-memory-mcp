@@ -101,6 +101,25 @@ static bool parse_requires(const hv_program *p, const char *s, hv_contract *c) {
     return !*s;
 }
 
+/* Keep the Boolean contract grammar separate from ordinary integer terms.
+ * The proof kernel sees only the two canonical values of a predicate. */
+bool hv_parse_boolean(const hv_program *p, const char *pre, const char *post, hv_contract *c) {
+    *c = (hv_contract){0};
+    if (!post || !parse_requires(p, pre, c) || !consume(&post, "result"))
+        return false;
+    hv_op op = HV_EQ;
+    if (consume(&post, "!="))
+        op = HV_NE;
+    else if (!consume(&post, "=="))
+        return false;
+    bool value = consume(&post, "true");
+    if (!value && !consume(&post, "false"))
+        return false;
+    skip_space(&post);
+    c->ensures = (hv_pred){{HV_RESULT, 0}, {HV_CONST, value}, op};
+    return !*post;
+}
+
 bool hv_parse_contract(const hv_program *p, const char *pre, const char *post, hv_contract *c,
                        char *reason, size_t size) {
     *c = (hv_contract){0};

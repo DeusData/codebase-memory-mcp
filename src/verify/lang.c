@@ -21,6 +21,8 @@ typedef enum { C_LANG, PY_LANG, RS_LANG, TS_LANG, GO_LANG } profile;
 typedef struct {
     profile lang;
     bool nullness;
+    bool allow_const_fn;
+    hv_scalar_types types;
     hv_program *program;
     hv_ssa *ir;
     const char *end;
@@ -169,8 +171,13 @@ static bool parameter(reader *r) {
     switch (r->lang) {
     case GO_LANG:
         /* A comma extends an identifier list. The final name in every
-         * group must consume int32 before the signature can close. */
-        return at(r, ",") || take(r, "int32");
+         * group must consume the same selected type before closing. */
+        if (at(r, ",")) {
+            reader next = *r;
+            advance(&next);
+            return identifier(&next);
+        }
+        return take(r, r->types.go_int ? "int" : "int32");
     case C_LANG:
         return true;
     case PY_LANG:
@@ -188,15 +195,21 @@ static bool declaration(reader *r) {
     case GO_LANG:
         return take(r, "func");
     case C_LANG:
-        take(r, "static");
-        return take(r, "int");
+        if (take(r, "static"))
+            take(r, "inline");
+        return r->types.boolean ? take(r, "bool") || take(r, "_Bool") : take(r, "int");
     case PY_LANG:
         return r->column == 0 && take(r, "def");
     case TS_LANG:
         take(r, "export");
         return take(r, "function");
     case RS_LANG:
-        take(r, "pub");
+        if (take(r, "pub") && take(r, "(") && (!take(r, "crate") || !take(r, ")")))
+            return false;
+        /* Calls in a const body need separate const-evaluation support.
+         * Only the standalone, call-free reader opts into this spelling. */
+        if (r->allow_const_fn)
+            take(r, "const");
         return take(r, "fn");
     }
     return false;
@@ -216,22 +229,22 @@ static bool signature(reader *r, const char *symbol, int *mutable_param) {
             if (!parameter(r)) {
                 return fail(r, "unsupported parameter type");
             }
-        } while (take(r, ","));
+        } while (take(r, ",") && (r->lang == C_LANG || !at(r, ")")));
     }
     if (!take(r, ")")) {
         return fail(r, "expected end of parameter list");
     }
     switch (r->lang) {
     case GO_LANG:
-        return take(r, "int32");
+        return take(r, r->types.boolean ? "bool" : r->types.go_int ? "int" : "int32");
     case C_LANG:
         return true;
     case PY_LANG:
-        return !take(r, "->") || take(r, "int");
+        return !take(r, "->") || take(r, r->types.boolean ? "bool" : "int");
     case TS_LANG:
-        return !take(r, ":") || take(r, "number");
+        return !take(r, ":") || take(r, r->types.boolean ? "boolean" : "number");
     case RS_LANG:
-        return take(r, "->") && take(r, "i32");
+        return take(r, "->") && take(r, r->types.boolean ? "bool" : "i32");
     }
     return false;
 }
@@ -257,6 +270,21 @@ static bool decimal(reader *r, bool negative, int32_t *out) {
     return true;
 }
 
+/* Read all three bytes together. Token whitespace rules must not turn
+ * multi-character constants, escapes or a space into an ordinary letter. */
+static bool ascii_constant(reader *r, int32_t *value) {
+    if (!r->ir || r->types.boolean || r->lang != C_LANG || !at(r, "'") || r->end - r->token < 3 ||
+        r->token[2] != '\'')
+        return false;
+    char c = r->token[1];
+    if (!digit(c) && !(c >= 'A' && c <= 'Z') && !(c >= 'a' && c <= 'z'))
+        return false;
+    *value = c;
+    r->width = 3;
+    advance(r);
+    return true;
+}
+
 static bool term(reader *r, hv_term *out) {
     int slots = r->ir ? r->ir->slots : r->program->params;
     for (int i = 0; i < slots; i++) {
@@ -266,7 +294,7 @@ static bool term(reader *r, hv_term *out) {
         }
     }
     out->var = HV_CONST;
-    return decimal(r, take(r, "-"), &out->value);
+    return ascii_constant(r, &out->value) || decimal(r, take(r, "-"), &out->value);
 }
 
 /* Only returns may add an offset. Consume one operator and one unsigned
@@ -282,7 +310,13 @@ static bool return_term(reader *r, hv_term *out) {
         return true;
     advance(r);
     int32_t magnitude;
-    if (!decimal(r, false, &magnitude))
+    if (r->ir && r->lang == C_LANG && take(r, "(")) {
+        int32_t left, right;
+        if (!ascii_constant(r, &left) || !take(r, "-") || !ascii_constant(r, &right) ||
+            !take(r, ")"))
+            return false;
+        magnitude = left - right;
+    } else if (!decimal(r, false, &magnitude))
         return false;
     out->value = subtract ? -magnitude : magnitude;
     return true;
@@ -346,9 +380,15 @@ static bool returned_expression(reader *r, hv_block *b, int depth) {
             return returned_expression(r, &p->blocks[b->no], depth + 1);
         }
     }
-    bool paren = take(r, "(");
     hv_term value = {0};
-    if (!return_term(r, &value) || (paren && !take(r, ")")))
+    if (take(r, "(")) {
+        /* Preserve the existing depth cost of a parenthesized term, including
+         * a Python true arm. Only a grouped expression adds nesting. */
+        reader look = *r;
+        if (!return_term(&look, &value) || !take(&look, ")"))
+            return returned_expression(r, b, depth + 1) && take(r, ")");
+        *r = look;
+    } else if (!return_term(r, &value))
         return false;
     if (r->lang == PY_LANG && r->line == b->line && take(r, "if")) {
         /* Python spells the true value first, but evaluates it only on
@@ -369,6 +409,8 @@ static bool returned_expression(reader *r, hv_block *b, int depth) {
     return true;
 }
 
+static bool boolean_return(reader *r, hv_block *b, int depth);
+
 static bool return_value(reader *r, hv_block *b, bool *tail, int depth) {
     *tail = !take(r, "return");
     if (*tail && r->lang != RS_LANG) {
@@ -377,7 +419,7 @@ static bool return_value(reader *r, hv_block *b, bool *tail, int depth) {
     if (r->lang == TS_LANG && r->line != b->line) {
         return fail(r, "line break after return");
     }
-    if (!returned_expression(r, b, depth)) {
+    if (!(r->types.boolean ? boolean_return(r, b, depth) : returned_expression(r, b, depth))) {
         return false;
     }
     if (r->lang == PY_LANG) {
@@ -545,12 +587,140 @@ bool hv_lower_call(const char *language, const char *source, const char *symbol,
     return sequence(&r, 0, false, &tail) && (py || take(&r, "}")) && !r.width;
 }
 
+/* Two pure binary selections at most. The inner operation executes first.
+ * The outer call can have the inner call on either side because the only
+ * other argument is a side-effect-free scalar and signed zeros coincide. */
+static bool selection_start(const reader *r) {
+    return r->lang == TS_LANG ? at(r, "Math") : at(r, "min") || at(r, "max");
+}
+
+static bool selection_open(reader *r, hv_op *op) {
+    if (r->lang == TS_LANG && (!take(r, "Math") || !take(r, ".")))
+        return false;
+    if (take(r, "min"))
+        *op = HV_LE;
+    else if (take(r, "max"))
+        *op = HV_GE;
+    else
+        return false;
+    return take(r, "(");
+}
+
+static bool selection_pair(reader *r, hv_pred *test) {
+    return selection_open(r, &test->op) && term(r, &test->left) && take(r, ",") &&
+           term(r, &test->right) && take(r, ")");
+}
+
+static bool read_selection(reader *r, hv_pred *first, hv_pred *outer, bool *nested) {
+    if (r->lang == RS_LANG) {
+        /* Only a named i32 receiver. In particular -1.clamp(a,b) applies
+         * negation to the result of the method, not to its receiver. */
+        first->op = HV_GE;
+        outer->op = HV_LE;
+        *nested = true;
+        return term(r, &first->left) && first->left.var >= 0 && take(r, ".") && take(r, "clamp") &&
+               take(r, "(") && term(r, &first->right) && take(r, ",") && term(r, &outer->right) &&
+               take(r, ")");
+    }
+    if (!selection_open(r, &outer->op))
+        return false;
+    *nested = true;
+    if (selection_start(r)) {
+        if (!selection_pair(r, first) || !take(r, ",") || !term(r, &outer->right))
+            return false;
+    } else {
+        if (!term(r, &outer->right) || !take(r, ","))
+            return false;
+        if (selection_start(r)) {
+            if (!selection_pair(r, first))
+                return false;
+        } else {
+            first->op = outer->op;
+            first->left = outer->right;
+            *nested = false;
+            if (!term(r, &first->right))
+                return false;
+        }
+    }
+    return take(r, ")");
+}
+
+static bool shadows_selection(profile lang, const char *name) {
+    if (lang == PY_LANG)
+        return !strcmp(name, "min") || !strcmp(name, "max");
+    return lang == TS_LANG && !strcmp(name, "Math");
+}
+
+static void selection_leaves(hv_program *p, int index, hv_pred test, int line) {
+    int yes = p->count++;
+    int no = p->count++;
+    p->blocks[index] = (hv_block){.line = line, .test = test, .yes = yes, .no = no};
+    p->blocks[yes] = (hv_block){.line = line, .is_return = true, .result = test.left};
+    p->blocks[no] = (hv_block){.line = line, .is_return = true, .result = test.right};
+}
+
+/* This separate entry point is used only for the explicit stdlib assumption.
+ * The ordinary scalar, composition and document readers cannot enable it. */
+bool hv_lower_stdlib(const char *language, const char *source, const char *symbol, hv_program *p,
+                     hv_pred *bounds) {
+    _Static_assert(HV_BLOCKS >= 7, "two nested binary selections");
+    if (!language || !source || !symbol || !p || !bounds || strlen(source) > SOURCE_LIMIT)
+        return false;
+    *p = (hv_program){0};
+    reader r = {.program = p, .token = source, .end = source + strlen(source), .line = 1};
+    if (!select_profile(&r, language) || r.lang == C_LANG || shadows_selection(r.lang, symbol))
+        return false;
+    advance(&r);
+    int header = r.line;
+    if (!signature(&r, symbol, NULL))
+        return false;
+    for (int i = 0; i < p->params; ++i)
+        if (shadows_selection(r.lang, p->names[i]))
+            return false;
+    if (r.lang == PY_LANG) {
+        if (r.line != header || !take(&r, ":") || (r.line != header && !r.column))
+            return false;
+    } else if (!take(&r, "{"))
+        return false;
+    int line = r.line;
+    bool tail = !take(&r, "return");
+    hv_pred first = {0}, outer = {0};
+    bool nested = false;
+    if ((tail && r.lang != RS_LANG) || r.line != line ||
+        !read_selection(&r, &first, &outer, &nested) || r.last_line != line)
+        return false;
+    if (r.lang != PY_LANG) {
+        if (!tail)
+            take(&r, ";");
+        if (!take(&r, "}"))
+            return false;
+    }
+    if (r.width)
+        return false;
+
+    p->count = 1;
+    selection_leaves(p, 0, first, line);
+    if (nested) {
+        outer.left = first.left;
+        selection_leaves(p, 1, outer, line);
+        outer.left = first.right;
+        selection_leaves(p, 2, outer, line);
+    }
+    *bounds = (hv_pred){.left = first.right, .right = outer.right, .op = HV_LE};
+    return true;
+}
+
 static bool read_function(reader *r, const char *symbol) {
     advance(r);
     int line = r->line;
     bool tail = false;
     if (!signature(r, symbol, NULL)) {
         return fail(r, "unsupported scalar signature");
+    }
+    if (r->types.boolean) {
+        r->ir->slots = r->program->params;
+        for (int i = 0; i < r->ir->slots; ++i)
+            memcpy(r->ir->names[i], r->program->names[i], HV_NAME);
     }
     if (!suite(r, line, 0, 0, &tail)) {
         return fail(r, "unsupported function body");
@@ -687,7 +857,7 @@ static bool go_scalar(reader *r, const char *symbol) {
     reader look = *r;
     advance(&look);
     while (look.width) {
-        bool open = at(&look, "{") || at(&look, ";");
+        bool open = at(&look, "{") || at(&look, ";") || at(&look, "(") || at(&look, ",");
         bool close = at(&look, "}");
         int line = look.line;
         int column = look.column + (int)look.width;
@@ -701,6 +871,42 @@ static bool go_scalar(reader *r, const char *symbol) {
         }
     }
     return read_function(r, symbol);
+}
+
+/* Isolated fallback only. Numeric consumers such as composition, schema 1
+ * and induction cannot silently treat a Boolean as an integer, or take an
+ * unrestricted Go int as a signed 32-bit value. */
+bool hv_lower_typed(const char *language, const char *source, const char *symbol, hv_program *p,
+                    hv_ssa *scratch, hv_scalar_types *types, char *reason, size_t size) {
+    if (!language || !source || !symbol || !p || !scratch || !types ||
+        strlen(source) > SOURCE_LIMIT)
+        return false;
+    const hv_scalar_types candidates[] = {
+        {.boolean = true}, {.go_int = true}, {.go_int = true, .boolean = true}};
+    bool go = !strcmp(language, "go");
+    const char *end = source + strlen(source);
+    for (size_t i = 0; i < (go ? 3U : 1U); ++i) {
+        *p = (hv_program){0};
+        reader r = {.program = p,
+                    .token = source,
+                    .end = end,
+                    .line = 1,
+                    .types = candidates[i],
+                    .allow_const_fn = true,
+                    .ir = candidates[i].boolean ? scratch : NULL};
+        if (go ? go_scalar(&r, symbol)
+               : select_profile(&r, language) && read_function(&r, symbol)) {
+            *types = r.types;
+            return true;
+        }
+        if (r.error && strstr(r.error, "budget")) {
+            if (reason && size)
+                snprintf(reason, size, "line %d, column %d: %s", r.line, r.column + 1, r.error);
+            break;
+        }
+    }
+    *p = (hv_program){0};
+    return false;
 }
 
 static bool lower_source(const char *language, const char *source, size_t length,
@@ -718,6 +924,7 @@ static bool lower_source(const char *language, const char *source, size_t length
     }
     *program = (hv_program){0};
     reader r = {.program = program, .token = source, .end = source + length, .line = 1};
+    r.allow_const_fn = loop == NULL;
     if (!loop && !strcmp(language, "go")) {
         if (go_scalar(&r, symbol))
             return true;
@@ -864,6 +1071,8 @@ static bool guard_atom(reader *r, int depth) {
         *r = look;
         return true;
     }
+    if (r->types.boolean)
+        return fail(r, "expected a comparison of signed inputs or literals");
     /* x - y > 0 is equivalent to x > y only after range checking on
      * each path that evaluates this particular atom. */
     if (!term(r, &s->guard.left) || !take(r, "-") || !term(r, &s->guard.right) ||
@@ -891,6 +1100,38 @@ static bool guard_expression(reader *r, int depth) {
                 return false;
         }
     } while (take(r, r->lang == PY_LANG ? "or" : "||"));
+    return true;
+}
+
+/* Reuse the short-circuit guard grammar. Every leaf is a constant Boolean,
+ * and every branch target is relative to this return's first block. The
+ * scratch steps never escape this parse or enter the SSA proof profile. */
+static bool boolean_return(reader *r, hv_block *b, int depth) {
+    bool py = r->lang == PY_LANG;
+    bool value = take(r, py ? "True" : "true");
+    if (value || take(r, py ? "False" : "false")) {
+        b->is_return = true;
+        b->result = (hv_term){HV_CONST, value};
+        return true;
+    }
+    hv_ssa *ir = r->ir;
+    ir->count = 0;
+    if (!guard_expression(r, depth))
+        return false;
+    hv_program *p = r->program;
+    int start = p->count - 1;
+    if (ir->count + depth > HV_NESTING || start + ir->count + 2 > HV_BLOCKS)
+        return fail(r, "predicate budget exceeded");
+    connect_guard(ir, 0, ir->count, ir->count, ir->count + 1);
+    int line = b->line;
+    for (int i = 0; i < ir->count; i++) {
+        const hv_step *s = &ir->steps[i];
+        p->blocks[start + i] = (hv_block){
+            .line = s->line, .test = s->guard, .yes = start + s->yes, .no = start + s->no};
+    }
+    p->count = start + ir->count;
+    p->blocks[p->count++] = (hv_block){.line = line, .is_return = true, .result = {HV_CONST, 1}};
+    p->blocks[p->count++] = (hv_block){.line = line, .is_return = true, .result = {HV_CONST, 0}};
     return true;
 }
 

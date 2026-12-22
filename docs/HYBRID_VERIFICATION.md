@@ -89,7 +89,10 @@ Use `{"action":"capabilities"}` to check the running build. The standard produce
 
 | Input | Profile or rule | Certificate | Selected limits |
 |---|---|---|---|
-| C, Python, Rust, TypeScript, experimental Go | Pure scalar i32 | HV1 with HV1 or HV2 proof terms | 8 parameters, 128 blocks, 16 preconditions. Go accepts only the [int32 subset](#go-scalar-boundary) |
+| C, Python, Rust, TypeScript, experimental Go | Pure scalar i32 | HV1 with HV1 or HV2 proof terms | 8 parameters, 128 blocks, 16 preconditions. Go uses the [bounded profiles](#go-scalar-boundary) |
+| C, Python, Rust, TypeScript, Go | [Boolean returns](#boolean-returns) | HV1 | Integer inputs and Boolean literal postconditions |
+| Go | [Built-in int](#go-scalar-boundary) | HV1 | Signed i32 inputs and result, comparisons only |
+| Python, TypeScript, Rust | [Standard calls](#check-standard-min-max-and-clamp-calls) with explicit assumption | HV1 | Two binary selections or one Rust clamp |
 | C, Python, Rust, TypeScript | Initialized locals and joins | HS1 | 16 locals |
 | C, Python, Rust, TypeScript | Monotone counter loop | HL1 | 1 loop, 1–7 parameters, 8 invariant comparisons |
 | C | Pointer nullness | HN1 | One leading int pointer, no dereference |
@@ -154,17 +157,104 @@ The `scalar.i32.v1` profile accepts a single complete, pure function. Each examp
 
 - Use simple ASCII identifiers and decimal literals from −2147483648 through 2147483647. Avoid leading zeros, reserved words and the contract names `result` and `old`.
 - For a simple condition, use one comparison with `==`, `!=`, `<`, `<=`, `>` or `>=`. TypeScript source also accepts `===` and `!==`. Return a parameter, a literal or a parameter plus or minus one unsigned decimal literal up to 2147483647. Early returns and terminating branches are supported. C and TypeScript also accept conditional returns such as `return d > cap ? cap : d;`. Python accepts a single-line conditional return with one comparison per condition. In `return a if p else b if q else c`, the checker evaluates the `q` branch only when `p` is false. Only the selected return value must fit i32 on that path. Rust can return a final expression. Use space indentation in Python and keep TypeScript return values on the same line as `return`.
+- C accepts `static inline int` functions. Rust accepts `pub(crate)` and supports `const fn` in the call-free scalar reader. Constant functions that call `clamp` stay unsupported. A final parameter comma is allowed in Python, Rust, TypeScript and Go. C, TypeScript and Python accept parentheses around a conditional return expression. Grouping and nested conditionals share the nesting limit.
 - The recognizer accepts a restricted syntax. Comments, directives, decorators, function calls, general arithmetic and incomplete return paths can make a function unsupported.
 - `requires` defaults to `true`. Otherwise give up to 16 comparisons between parameters or constants joined with `&&`. `ensures` is one comparison involving `result`. In the postcondition `old(d)` denotes the entry value of parameter `d`. All languages share the contract syntax.
 - Limits include eight parameters, 128 blocks, control nesting depth 32, 63-byte names, 4,096 bytes of preconditions and 512 bytes of postcondition. Search and replay have separate work budgets.
 
+### C character constants
+
+For scalar requests with an `int` function, the local-value reader accepts single ASCII letters and digits in ordinary character constants. It also accepts a parenthesized difference of two such constants as an offset on a returned variable. The proof assumes ASCII execution character values. The assumption is visible in the result and bound to replay. Escapes, multicharacter constants, wide literals, other execution encodings and schema 1 documents are outside this subset.
+
+```json
+{
+  "action": "check",
+  "language": "c",
+  "symbol": "upper",
+  "source": "int upper(int x){if(x >= 'a' && x <= 'z')return x-('a'-'A');return x;}",
+  "requires": "x >= 97 && x <= 122",
+  "ensures": "result < x"
+}
+```
+
+The example proves a strict decrease on lowercase ASCII letters. Removing the precondition admits inputs that pass through unchanged. Comparing the literal version with a decimal equivalent flags the difference in assumptions even when both satisfy the same guarantee.
+
+### Boolean returns
+
+The `predicate.i32.v1` profile checks a pure Boolean return over signed 32-bit integer inputs. Use the existing scalar request fields. The checker selects this profile from the function declaration and body.
+
+```json
+{
+  "action": "check",
+  "language": "python",
+  "symbol": "inside",
+  "source": "def inside(x, lo, hi) -> bool: return lo <= x and x <= hi",
+  "requires": "lo <= x && x <= hi",
+  "ensures": "result == true"
+}
+```
+
+Write the postcondition as `result == true`, `result == false`, `result != true` or `result != false`. Use lowercase Boolean literals in the contract for every language. Source syntax follows each language. Counterexamples and explained returns use JSON Booleans. A Boolean cannot be compared to 0 or 1. The proof checker uses the two values internally and the result reports `result_type`, `input_domain` and the language assumptions.
+
+| Language | Result declaration | Source expression |
+|---|---|---|
+| C | `_Bool` or standard `bool` | `return lo <= x && x <= hi;` |
+| Python | Optional `-> bool` | `return lo <= x and x <= hi` |
+| Rust | `-> bool` | `lo <= x && x <= hi` |
+| TypeScript | Optional `: boolean` | `return lo <= x && x <= hi;` |
+| Go | `bool` | `return lo <= x && x <= hi` |
+
+Return a Boolean literal or comparisons of parameters and decimal i32 constants. Comparisons support grouping, short-circuit conjunction and disjunction, and negation of a parenthesized group. Simple comparison branches may contain early returns. Write Python `True`, `False`, `and`, `or` and `not` in the source. C assumes two’s-complement 32-bit int and the standard Boolean definitions. The other scalar input assumptions still apply. The limit of 32 includes the enclosing branch depth and the number of comparisons in a return expression. Implicit truthiness, arithmetic, comparison chains, calls, locals, loops, schema 1 and composition are outside this profile.
+
 ### Go scalar boundary
 
-The experimental Go adapter checks a single function with individual or grouped `int32` parameters such as `func limit(d, cap int32) int32`, a single `int32` result, braced comparisons and explicit returns. Return a parameter or a signed 32-bit decimal constant. Use a newline or semicolon between a closed branch and the next statement. Keep `else` on the same line as the preceding brace and keep expressions and signatures on one line. Write `d < -1` with a space so the tokens cannot form the receive operator.
+The original Go scalar profile checks a single function with individual or grouped `int32` parameters such as `func limit(d, cap int32) int32`, a single `int32` result, braced comparisons and explicit returns. Return a parameter or a signed 32-bit decimal constant. Use a newline or semicolon between a closed branch and the next statement. Keep `else` on the same line as the preceding brace. A parameter list may break after the opening parenthesis or a comma. Include a trailing comma when the closing parenthesis is on a separate line. A newline immediately after `return` remains unsupported. Write `d < -1` with a space so the tokens cannot form the receive operator.
 
-The profile excludes machine-sized `int`, arithmetic, locals, loops, calls, deferred execution, interfaces, pointers, goroutines and schema 1 contract documents. Use the scalar `requires` and `ensures` fields. A result assumes the standalone declaration is valid in its package and the built-in type resolves as declared.
+Use `go.int.i32.v1` for a declaration using built-in `int` throughout. The checker infers the profile automatically. **Only inputs from −2147483648 through 2147483647 are covered**, including on 64-bit Go. Comparisons and returning an input or i32 constant preserve their meaning throughout this domain. No proof covers wider arguments. A caller relying on this result must establish the range.
 
-Each Go name gets its own ordered input slot. Every group must end in the built-in type `int32`. Missing types, mixed integer widths and duplicate parameter names are rejected. The grouped spelling and Python conditional expressions lower to existing signed comparisons and return blocks. The scalar proof format is unchanged. Earlier checkers may decline the new syntax. Changing the spelling changes the source digest and requires fresh evidence.
+```json
+{
+  "action": "check",
+  "language": "go",
+  "symbol": "larger",
+  "source": "func larger(a, b int) int {if a > b {return a}; return b}",
+  "ensures": "result >= b"
+}
+```
+
+Both `int` and `int32` input groups can also return `bool` through the predicate profile. All parameters must use the same integer type. A numeric return must match that type. Replay binds the selected type and domain. Switching between `int` and `int32` requires fresh evidence even for a Boolean result. Source comparison reports `profile_changed` and a manifest comparison reports `assumption_drift` when only the type changes.
+
+Both Go integer profiles exclude arithmetic, locals, loops, calls, deferred execution, interfaces, pointers, goroutines and schema 1 contract documents. Use the scalar `requires` and `ensures` fields. A result assumes the standalone declaration is valid in its package and the built-in type resolves as declared.
+
+Each Go name gets its own ordered input slot. Every group must end in the selected built-in type. Missing types, mixed integer widths and duplicate parameter names are rejected. The grouped spelling and Python conditional expressions lower to existing signed comparisons and return blocks. The scalar proof format is unchanged. Earlier checkers may decline the new syntax. Changing the spelling changes the source digest and requires fresh evidence.
+
+### Check standard min, max and clamp calls
+
+Ordinary scalar checks return `UNKNOWN` for these calls. Set `assume_stdlib` to `minmax.v1` only after reviewing how **every** call resolves at runtime. Indexed suggestions leave that decision to the caller. A proof about an indexed function covers its isolated model. It cannot establish the surrounding module's bindings.
+
+```json
+{
+  "action": "check",
+  "language": "python",
+  "symbol": "limit",
+  "source": "def limit(x, lo, hi): return max(lo, min(x, hi))",
+  "assume_stdlib": "minmax.v1",
+  "requires": "lo <= hi",
+  "ensures": "result <= hi"
+}
+```
+
+The example is `PROVEN` under the stated assumptions. Removing the precondition admits `lo = 1` and `hi = 0`, for which this expression returns 1. Reversing the nesting to `min(hi, max(x, lo))` returns 0 instead. The verifier preserves call order.
+
+| Language | Example expression | Additional obligation |
+|---|---|---|
+| Python | `max(lo, min(x, hi))` | Each name resolves to the original built-in on exact integers. |
+| TypeScript | `Math.min(hi, Math.max(x, lo))` | Each member resolves to the original standard function without lookup effects. The scalar number and signed-zero assumptions still apply. |
+| Rust | `x.clamp(lo, hi)` | A named i32 parameter calls standard `Ord::clamp`. Reversed bounds can panic. |
+
+Use one return expression on a single line. Python and TypeScript accept one binary call or two with one nested on either side. Rust accepts one clamp. Use parameters or signed i32 decimal literals as leaves. Shadowing the relevant built-in names with function or parameter names, additional statements and arbitrary calls are unsupported. For Rust, use identical bounds, ordered constants or a direct ordering premise such as `lo <= hi`, `hi > lo` or `lo == hi`. Without that evidence even a possible counterexample stays `UNKNOWN` with `definedness_unknown`.
+
+The result reports profile `stdlib.i32.v1`, the opt-in and its assumption. Replay and explanation require the same opt-in. Changing it between manifests causes policy drift and blocks dependent claims. Use this option only on scalar requests, separately from schema 1 contracts and loop invariants.
 
 ### Guide a scalar proof
 
@@ -326,7 +416,7 @@ Use `base_source` for the original function and `source` or `file` for the candi
 }
 ~~~
 
-Inspect both `base` and `candidate`. A `lost_proof` means the candidate is open. A `signature_changed` result flags a changed ordered parameter list. A `profile_changed` result flags a change of proof profile, including integer width, signedness or wrapping mode. Both forms of drift prevent a successful CLI comparison. A `preserved` result covers just the requested contract. Use ledger runs to compare isolated indexed models.
+Inspect both `base` and `candidate`. A `lost_proof` means the candidate is open. A `signature_changed` result flags a changed ordered parameter list. A `profile_changed` result flags a change of proof profile, including changes to the execution assumptions, integer width, signedness or wrapping mode. Both forms of drift prevent a successful CLI comparison. A `preserved` result covers just the requested contract. Use ledger runs to compare isolated indexed models.
 
 ### Check a replacement contract
 

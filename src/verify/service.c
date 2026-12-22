@@ -32,6 +32,13 @@ static const char capabilities[] =
 #endif
     "\"proof_hints\":[\"split N\",\"split N,M,...\"],\"max_hint_splits\":4,"
     "\"scalar_proof\":{\"formats\":[\"HV1\",\"HV2\"],\"order_lemma_slots\":16},"
+    "\"stdlib\":{\"profile\":\"stdlib.i32.v1\",\"assume_stdlib\":\"minmax.v1\","
+    "\"python\":\"min, max\",\"typescript\":\"Math.min, Math.max\","
+    "\"rust\":\"i32.clamp with direct ordered bounds\",\"max_calls\":2},"
+    "\"predicate\":{\"profile\":\"predicate.i32.v1\",\"result\":\"boolean\","
+    "\"ensures\":[\"result == true\",\"result != false\",\"result == false\",\"result != true\"]},"
+    "\"go_int\":{\"profile\":\"go.int.i32.v1\",\"type\":\"int\",\"domain\":\"signed i32\","
+    "\"arithmetic\":false,\"boolean_result_profile\":\"predicate.i32.v1\"},"
     "\"profile\":\"scalar.i32.v1\",\"subject\":\"one standalone pure function\","
     "\"operations\":[\"if\",\"return\",\"signed comparisons\",\"return parameter +/- decimal "
     "offset\"],"
@@ -83,10 +90,20 @@ static bool eq(const char *a, const char *b) {
 
 static bool same_field_set(yyjson_val *obj, bool graph) {
     static const char *const common[] = {"project", "action", "certificate", "format"};
-    static const char *const scalar[] = {
-        "language",           "symbol",         "source",    "file",     "requires",      "ensures",
-        "base_source",        "qualified_name", "invariant", "contract", "base_contract", "hint",
-        "expected_generation"};
+    static const char *const scalar[] = {"language",
+                                         "symbol",
+                                         "source",
+                                         "file",
+                                         "requires",
+                                         "ensures",
+                                         "base_source",
+                                         "qualified_name",
+                                         "invariant",
+                                         "contract",
+                                         "base_contract",
+                                         "hint",
+                                         "expected_generation",
+                                         "assume_stdlib"};
     static const char *const structural[] = {"rule",  "edge_type",          "from", "to", "via",
                                              "scope", "expected_generation"};
     const char *const *keys = graph ? structural : scalar;
@@ -158,13 +175,14 @@ static const char *assumption(const char *language) {
 typedef struct {
     const char *language, *symbol, *pre, *post, *source, *file, *generation, *project;
     const char *qn, *file_digest, *store_generation;
-    const char *invariant, *hint;
+    const char *invariant, *hint, *stdlib;
     const hv_induction *induction;
     const hv_document *document;
     hv_formula *formula;
     const hv_word *word;
     hv_ssa *ir;
-    bool nullness;
+    bool nullness, ascii_constants;
+    hv_scalar_types types;
     char word_profile[48];
     hv_loop_detail loop_detail;
     int start_line;
@@ -172,6 +190,12 @@ typedef struct {
 } source_claim;
 
 static const char *profile(const source_claim *q) {
+    if (q->types.boolean)
+        return "predicate.i32.v1";
+    if (q->types.go_int)
+        return "go.int.i32.v1";
+    if (q->stdlib)
+        return "stdlib.i32.v1";
     if (q->nullness)
         return "c.nullness.i32.v1";
     if (q->document)
@@ -226,6 +250,12 @@ static void bind_claim(source_claim *q) {
     cbm_sha256_init(&ctx);
     for (size_t i = 0; i < sizeof(parts) / sizeof(*parts); i++)
         cbm_sha256_update(&ctx, parts[i], strlen(parts[i]) + 1);
+    if (q->types.go_int)
+        cbm_sha256_update(&ctx, "go.int.i32.v1", sizeof("go.int.i32.v1"));
+    if (q->ascii_constants)
+        cbm_sha256_update(&ctx, "ascii", sizeof("ascii"));
+    if (q->stdlib)
+        cbm_sha256_update(&ctx, q->stdlib, strlen(q->stdlib) + 1);
     if (q->document) {
         const char *text = q->document->encoded;
         cbm_sha256_update(&ctx, text, strlen(text) + 1);
@@ -253,7 +283,8 @@ static bool witness(yyjson_mut_doc *d, yyjson_mut_val *o, const hv_program *p, c
         if (!yyjson_mut_obj_add_int(d, inputs, p->names[i], a->inputs[i]))
             return false;
     return yyjson_mut_obj_add_val(d, w, "inputs", inputs) &&
-           yyjson_mut_obj_add_int(d, w, "result", a->result) &&
+           (q->types.boolean ? yyjson_mut_obj_add_bool(d, w, "result", a->result != 0)
+                             : yyjson_mut_obj_add_int(d, w, "result", a->result)) &&
            yyjson_mut_obj_add_int(d, w, "line", a->line) &&
            (!q->induction ||
             yyjson_mut_obj_add_uint(d, w, "iterations", q->loop_detail.iterations)) &&
@@ -329,7 +360,7 @@ static bool describe_induction(yyjson_mut_doc *d, yyjson_mut_val *o, const hv_pr
                                             yyjson_mut_obj_add_str(d, o, "termination", "proven")));
 }
 
-static bool explain(yyjson_mut_doc *d, yyjson_mut_val *o, const hv_program *p) {
+static bool explain(yyjson_mut_doc *d, yyjson_mut_val *o, const hv_program *p, bool boolean) {
     yyjson_mut_val *blocks = yyjson_mut_arr(d);
     if (!blocks || !yyjson_mut_obj_add_int(d, o, "entry", p->entry))
         return false;
@@ -340,7 +371,8 @@ static bool explain(yyjson_mut_doc *d, yyjson_mut_val *o, const hv_program *p) {
             !yyjson_mut_obj_add_str(d, row, "kind", b->is_return ? "return" : "branch"))
             return false;
         if (b->is_return) {
-            if (!describe_term(d, row, p, "value", b->result))
+            if (!(boolean ? yyjson_mut_obj_add_bool(d, row, "value", b->result.value != 0)
+                          : describe_term(d, row, p, "value", b->result)))
                 return false;
         } else if (!yyjson_mut_obj_add_str(d, row, "operator", ops[b->test.op]) ||
                    !yyjson_mut_obj_add_int(d, row, "true", b->yes) ||
@@ -352,6 +384,62 @@ static bool explain(yyjson_mut_doc *d, yyjson_mut_val *o, const hv_program *p) {
             return false;
     }
     return yyjson_mut_obj_add_val(d, o, "blocks", blocks);
+}
+
+static bool same_input(hv_term a, hv_term b) {
+    return a.var == b.var && a.value == b.value;
+}
+
+/* Rust Ord::clamp panics on reversed bounds. Require a direct order
+ * premise or a trivial comparison before either search or witness replay. */
+static bool clamp_ordered(hv_pred bounds, const hv_contract *c) {
+    hv_term lo = bounds.left, hi = bounds.right;
+    if (same_input(lo, hi))
+        return true;
+    if (lo.var == HV_CONST && hi.var == HV_CONST)
+        return lo.value <= hi.value;
+    for (int i = 0; i < c->count; ++i) {
+        hv_pred a = c->requires_list[i];
+        if (same_input(a.left, lo) && same_input(a.right, hi) &&
+            (a.op == HV_LT || a.op == HV_LE || a.op == HV_EQ))
+            return true;
+        if (same_input(a.left, hi) && same_input(a.right, lo) &&
+            (a.op == HV_GT || a.op == HV_GE || a.op == HV_EQ))
+            return true;
+    }
+    return false;
+}
+
+static const char *stdlib_assumption(const char *lang) {
+    if (eq(lang, "python"))
+        return "Exact built-in int inputs in i32 range. Each min or max call resolves at runtime "
+               "to the corresponding original Python built-in.";
+    if (eq(lang, "typescript"))
+        return "Finite integral number inputs in i32 range, signed zeros identified, "
+               "each Math.min or Math.max call resolves at runtime to the corresponding original "
+               "standard function with no lookup effects.";
+    return "Built-in Rust i32. Each call resolves to standard Ord::clamp with checked ordered "
+           "bounds.";
+}
+
+static const char *typed_assumption(const source_claim *q) {
+    if (q->types.go_int)
+        return q->types.boolean
+                   ? "Go built-in int inputs restricted to signed i32 range, built-in bool result "
+                     "and unshadowed Boolean constants. No claim for wider inputs."
+                   : "Go built-in int inputs restricted to signed i32 range. Built-in int result "
+                     "in that range, no arithmetic. No claim for wider inputs.";
+    if (eq(q->language, "go"))
+        return "Go built-in int32 inputs, built-in bool result and unshadowed Boolean constants.";
+    if (eq(q->language, "c"))
+        return "C11 two's-complement 32-bit int inputs, _Bool result, standard bool, true and "
+               "false when used. No other preprocessing effects.";
+    if (eq(q->language, "python"))
+        return "Python exact built-in integer inputs in signed i32 range, built-in bool result.";
+    if (eq(q->language, "typescript"))
+        return "TypeScript finite integral number inputs in signed i32 range, signed zeros "
+               "identified, primitive boolean result.";
+    return "Rust built-in i32 inputs and bool result.";
 }
 
 static bool describe_source(yyjson_mut_doc *d, yyjson_mut_val *o, const source_claim *q,
@@ -373,19 +461,29 @@ static bool describe_source(yyjson_mut_doc *d, yyjson_mut_val *o, const source_c
         return false;
     const char *scope = q->qn ? "isolated function model only, surrounding declarations excluded"
                               : "standalone function, all defined normal returns";
+    if ((q->types.boolean || q->types.go_int) &&
+        (!yyjson_mut_obj_add_str(d, o, "result_type", q->types.boolean ? "boolean" : "int") ||
+         !yyjson_mut_obj_add_str(d, o, "input_domain", "signed i32")))
+        return false;
+    if (q->stdlib && !yyjson_mut_obj_add_str(d, o, "assume_stdlib", q->stdlib))
+        return false;
     if (q->nullness && !yyjson_mut_obj_add_str(d, o, "pointer", p->names[0]))
         return false;
     return yyjson_mut_obj_add_str(d, o, "subject", q->qn ? "model" : "source") &&
            yyjson_mut_obj_add_str(d, o, "language", q->language) &&
            yyjson_mut_obj_add_str(d, o, "symbol", q->symbol) &&
            yyjson_mut_obj_add_str(d, o, "profile", profile(q)) &&
-           yyjson_mut_obj_add_str(d, o, "assumption",
-                                  q->nullness
-                                      ? "C11 with two's-complement 32-bit int, "
-                                        "no external defines or preprocessing effects, "
-                                        "determinate int pointer, nullness only, no memory access"
-                                  : q->word ? hv_word_assumption(q->word)
-                                            : assumption(q->language)) &&
+           yyjson_mut_obj_add_str(
+               d, o, "assumption",
+               (q->types.boolean || q->types.go_int) ? typed_assumption(q)
+               : q->ascii_constants ? "C11 with two's-complement 32-bit int, ASCII character "
+                                      "constants and no external defines or preprocessing effects"
+               : q->stdlib          ? stdlib_assumption(q->language)
+               : q->nullness        ? "C11 with two's-complement 32-bit int, "
+                                      "no external defines or preprocessing effects, "
+                                      "determinate int pointer, nullness only, no memory access"
+               : q->word            ? hv_word_assumption(q->word)
+                                    : assumption(q->language)) &&
            yyjson_mut_obj_add_str(d, o, "scope", scope) &&
            yyjson_mut_obj_add_str(d, o, "requires", q->pre) &&
            yyjson_mut_obj_add_str(d, o, "ensures", q->post) &&
@@ -417,8 +515,9 @@ static char *report(const source_claim *q, const hv_program *p, const hv_contrac
         (q->word ? describe_word(d, o, q->word)
          : q->induction
              ? describe_induction(d, o, p, q)
-             : !detail || (explain(d, o, p) &&
-                           (q->document || q->nullness || hv_describe_flow(p, contract, d, o) ||
+             : !detail || (explain(d, o, p, q->types.boolean) &&
+                           (q->document || q->nullness || q->types.boolean ||
+                            hv_describe_flow(p, contract, d, o) ||
                             yyjson_mut_obj_add_str(d, o, "analysis_status", "unavailable")))) &&
         yyjson_mut_obj_add_str(d, o, "evidence", a->verdict == HV_PROVEN ? "proof" : "witness") &&
         yyjson_mut_obj_add_str(d, o, "certificate", cert)) {
@@ -489,7 +588,16 @@ static char *check_source(source_claim q, hv_program *p, const char *cert, bool 
     char reason[192] = {0};
     hv_induction spec = {0};
     size_t length = strlen(q.source);
-    bool scalar = hv_lower(q.language, q.source, length, q.symbol, p, reason, sizeof(reason));
+    /* The opt-in selects a single profile before parsing. Check its
+     * envelope before lowering and never fall back to another profile. */
+    bool scalar = q.stdlib != NULL ||
+                  hv_lower(q.language, q.source, length, q.symbol, p, reason, sizeof(reason));
+    if (!scalar && strstr(reason, "budget"))
+        return unknown("budget_exhausted", reason);
+    hv_ssa ir;
+    if (!scalar && !q.document && !q.invariant)
+        scalar = hv_lower_typed(q.language, q.source, q.symbol, p, &ir, &q.types, reason,
+                                sizeof(reason));
     if (!scalar && strstr(reason, "budget"))
         return unknown("budget_exhausted", reason);
     if (!scalar && !q.document && eq(q.language, "c") && strchr(q.source, '*') &&
@@ -508,10 +616,12 @@ static char *check_source(source_claim q, hv_program *p, const char *cert, bool 
         snprintf(q.word_profile, sizeof(q.word_profile), "word.%c%d.%s.v1",
                  word.is_signed ? 'i' : 'u', word.width, word_mode(&word));
     }
-    hv_ssa ir;
     if (!scalar && !q.induction && !q.word &&
         hv_read_ssa(q.language, q.source, length, q.symbol, p, &ir, reason, sizeof(reason)))
         q.ir = &ir;
+    q.ascii_constants = q.ir && eq(q.language, "c") && strchr(q.source, '\'');
+    if (q.ascii_constants && q.document)
+        return unknown("unsupported", "character constants require a scalar request");
     bind_claim(&q);
     if (cert) {
         if (strncmp(cert, envelope(&q), 4) || strncmp(cert + 4, q.binding, CBM_SHA256_HEX_LEN) ||
@@ -521,7 +631,14 @@ static char *check_source(source_claim q, hv_program *p, const char *cert, bool 
         if (!*cert)
             return unknown("input_error", "missing proof payload");
     }
+    hv_pred bounds = {0};
+    if (q.stdlib && !hv_lower_stdlib(q.language, q.source, q.symbol, p, &bounds))
+        return unknown("unsupported", "expected a single unshadowed min, max or i32 clamp return");
     if (!scalar && !q.induction && !q.word && !q.ir) {
+        if (!q.document && !q.invariant &&
+            hv_lower_stdlib(q.language, q.source, q.symbol, p, &bounds))
+            return unknown("unsupported", "standard calls require explicit assume_stdlib=minmax.v1 "
+                                          "after reviewing runtime bindings");
         if (strstr(word_reason, "one word operation"))
             return unknown("unsupported", word_reason);
         const char *status = failure_status(reason, false);
@@ -537,8 +654,14 @@ static char *check_source(source_claim q, hv_program *p, const char *cert, bool 
             const char *status = failure_status(reason, false);
             return unknown(eq(status, "open") ? "input_error" : status, reason);
         }
+    } else if (q.types.boolean) {
+        if (!hv_parse_boolean(p, q.pre, q.post, &c))
+            return unknown("input_error",
+                           "expected i32 premises and result == or != true or false");
     } else if (!hv_parse_contract(p, q.pre, q.post, &c, reason, sizeof(reason)))
         return unknown("input_error", reason);
+    if (q.stdlib && eq(q.language, "rust") && !clamp_ordered(bounds, &c))
+        return unknown("definedness_unknown", "Rust clamp requires ordered bounds (lo <= hi)");
     if (q.nullness) {
         if (!hv_nullness_predicate(c.ensures))
             return unknown("input_error", "cannot use a pointer as an integer result");
@@ -644,7 +767,9 @@ static char *compare(source_claim q, const char *base, const hv_document *previo
         to = NULL;
     if (lhs && rhs && !yyjson_equals(lhs, rhs))
         change = "signature_changed";
-    else if (lhs && rhs && !eq(field(left, "profile"), field(right, "profile")))
+    else if (lhs && rhs &&
+             (!eq(field(left, "profile"), field(right, "profile")) ||
+              !eq(field(left, "assumption"), field(right, "assumption"))))
         change = "profile_changed";
     else if (eq(from, "PROVEN"))
         change = eq(to, "PROVEN") ? "preserved" : eq(to, "DISPROVEN") ? "regressed" : "lost_proof";
@@ -703,9 +828,16 @@ static char *source_body(cbm_store_t *store, const char *project, yyjson_val *ob
                       .project = project,
                       .invariant = field(obj, "invariant"),
                       .hint = field(obj, "hint"),
+                      .stdlib = field(obj, "assume_stdlib"),
                       .pre = field(obj, "requires"),
                       .post = field(obj, "ensures")};
     const char *expected = field(obj, "expected_generation");
+    if (q.stdlib &&
+        (!eq(q.stdlib, "minmax.v1") || input || q.invariant ||
+         !(eq(q.language, "python") || eq(q.language, "typescript") || eq(q.language, "rust"))))
+        return unknown(
+            "input_error",
+            "assume_stdlib minmax.v1 requires a Python, TypeScript or Rust scalar claim");
     if (expected && (!*expected || !q.file))
         return unknown("input_error", "expected_generation requires an indexed file");
     if (input) {

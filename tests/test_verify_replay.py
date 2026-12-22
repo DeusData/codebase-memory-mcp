@@ -161,6 +161,16 @@ def check_discovery(binary, root, expected):
         raise AssertionError(f"{binary.name} has inconsistent scalar proof capabilities")
     if fields["language"]["enum"] != capabilities["languages"] or "go" not in capabilities["languages"]:
         raise AssertionError("MCP language choices disagree with the scalar profiles")
+    if (fields["assume_stdlib"]["enum"] != ["minmax.v1"]
+            or capabilities["stdlib"]["assume_stdlib"] != "minmax.v1"
+            or capabilities["stdlib"]["profile"] != "stdlib.i32.v1"):
+        raise AssertionError("incorrect standard call profile")
+    if (capabilities["predicate"]["profile"] != "predicate.i32.v1"
+            or capabilities["predicate"]["result"] != "boolean"
+            or capabilities["go_int"]["profile"] != "go.int.i32.v1"
+            or capabilities["go_int"]["domain"] != "signed i32"
+            or capabilities["go_int"]["arithmetic"] is not False):
+        raise AssertionError("incorrect typed scalar profiles")
     if set(capabilities["conditional_return"]) != {"c", "typescript", "python"}:
         raise AssertionError("incorrect conditional return languages")
     if (capabilities["go"]["type"] != "int32" or capabilities["go"]["arithmetic"] is not False
@@ -447,7 +457,33 @@ def check_revisions(root, producer, cache, runtime):
         raise AssertionError("stale comparison published")
 
 
+def check_ascii(root, producer, verifier):
+    source = "int f(int x){if(x >= 'a' && x <= 'z')return x-('a'-'A');return x;}"
+    decimal = "int f(int x){if(x >= 97 && x <= 122)return x-32;return x;}"
+    req = dict(action="check", language="c", symbol="f", source=source,
+               requires="x>=97 && x<=122", ensures="result<x")
+    for a, b in ((source, decimal), (decimal, source)):
+        pair = dict(req, action="compare", source=a, base_source=b)
+        result = invoke(producer, root / "p", root / "cache", pair, 2)
+        if (result["change"] != "profile_changed" or result["base"]["verdict"] != "PROVEN"
+                or result["candidate"]["verdict"] != "PROVEN"):
+            raise AssertionError(("ASCII assumption drift", result))
+    for op, code in (("<", 0), ("==", 1)):
+        claim = dict(req, ensures=f"result {op} x")
+        out = invoke(producer, root / "p", root / "cache", claim, code)
+        replay = dict(claim, action="replay", certificate=out["certificate"])
+        checked = invoke(verifier, root / "v", root / "cache", replay, code)
+        if ("ASCII" not in out["assumption"] or not checked.get("replay")
+                or any(checked.get(k) != out.get(k) for k in ("witness", "verdict", "binding", "assumption"))):
+            raise AssertionError(("character replay", checked))
+        changed = dict(replay, source=source.replace("'A'", "'B'"))
+        stale = invoke(verifier, root / "v", root / "cache", changed, 2)
+        if stale.get("status") != "stale" or "certificate" in stale:
+            raise AssertionError(("changed character", stale))
+
+
 def exercise(root, producer, verifier):
+    check_ascii(root, producer, verifier)
     actions = {"capabilities", "replay", "explain"}
     check_discovery(verifier, root / "checker", actions)
     check_discovery(producer, root / "producer", actions | {"check", "compare"})

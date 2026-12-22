@@ -55,10 +55,13 @@ typedef struct {
 hv_answer hv_solve(const hv_program *program, const hv_contract *contract, const char *replay);
 bool hv_lower(const char *language, const char *source, size_t length, const char *symbol,
               hv_program *program, char *reason, size_t reason_size);
+bool hv_lower_stdlib(const char *language, const char *source, const char *symbol, hv_program *p,
+                     hv_pred *bounds);
 bool hv_lower_nullness(const char *source, const char *symbol, hv_program *program);
 bool hv_nullness_predicate(hv_pred pred);
 bool hv_lower_call(const char *language, const char *source, const char *symbol, const char *callee,
                    const char *bind, hv_program *program, int *actuals);
+bool hv_parse_boolean(const hv_program *p, const char *pre, const char *post, hv_contract *c);
 bool hv_parse_contract(const hv_program *program, const char *requires_text,
                        const char *ensures_text, hv_contract *contract, char *reason,
                        size_t reason_size);

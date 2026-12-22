@@ -25,6 +25,12 @@ typedef struct {
     int predecessors[HV_BLOCKS], idom[HV_BLOCKS];
 } hv_ssa;
 
+typedef struct {
+    bool boolean, go_int;
+} hv_scalar_types;
+
+bool hv_lower_typed(const char *language, const char *source, const char *symbol, hv_program *p,
+                    hv_ssa *scratch, hv_scalar_types *types, char *reason, size_t size);
 bool hv_read_ssa(const char *language, const char *source, size_t length, const char *symbol,
                  hv_program *p, hv_ssa *ir, char *reason, size_t size);
 bool hv_validate_ssa(hv_ssa *ir, hv_program *p, char *reason, size_t size);

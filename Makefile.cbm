@@ -1558,6 +1558,8 @@ REPLAY_BIN_OBJS = $(filter-out $(REPLAY_DROP),$(PROD_BIN_OBJS)) $(REPLAY_OBJS)
 test-verify-replay: cbm cbm-replay
 	python3 tests/test_verify_replay.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
 	python3 -B tests/test_verify_matrix.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_stdlib.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_typed.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
 	python3 -B tests/test_verify_indexed.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
 	python3 -B tests/test_verify_cbm.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
 	python3 -B tests/test_verify_graph_growth.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
