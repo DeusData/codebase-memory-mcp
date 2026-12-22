@@ -2152,8 +2152,21 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      pass_definitions.c, pass_lsp_cross.c, pipeline_incremental.c). An
  *      index built before holds the old targets and sources for its
  *      unchanged index files, so it rebuilds once on upgrade.
+ *  32: Visual Basic 6 files (.bas, .cls, .frm, .ctl, .dsr, .pag, chosen by
+ *      their content) are indexed as VB6: classes, procedures, properties,
+ *      variables; a bare or `Me.` call binds the class module's own member
+ *      first, a reference into the caller's own file stands, names meet
+ *      their definitions without the type character, and `Implements`
+ *      names the nearest class; a built-in written with a type character or
+ *      called with arguments binds no property or scalar of that name, a
+ *      local or parameter is no member, and a declaration is no usage of
+ *      itself (language.c, extract_defs.c, extract_calls.c, extract_usages.c,
+ *      extract_semantic.c, registry.c, pass_calls.c, pass_usages.c,
+ *      pass_parallel.c, pass_pkgmap.c, doc_links_md.c). An index built before
+ *      holds these files under another language or none, so it rebuilds once
+ *      on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 31 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 32 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
