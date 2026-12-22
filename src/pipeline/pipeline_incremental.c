@@ -22,6 +22,7 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "sqlite3.h"
 #include "yyjson/yyjson.h"
 #include "pipeline/pipeline_internal.h"
+#include "cbm.h"
 #include "helpers.h" /* cbm_fqn_module */
 #include "pipeline/doc_links.h"
 #include "pipeline/scope_closure.h"
@@ -2094,8 +2095,12 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                 closure->def_modules = def_modules;
                 closure->def_module_count = def_modules ? ci : 0;
                 def_modules = NULL;
-                atomic_store(&ctx->test_declarations_failed, 1);
-                rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+                if (fresh_count == CBM_PXC_DEFS_OVER_BUDGET) {
+                    rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
+                } else {
+                    atomic_store(&ctx->test_declarations_failed, 1);
+                    rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+                }
                 goto cross_resolve_cleanup;
             }
             if ((fresh_defs || fresh_count == 0) && def_starts &&
@@ -2165,8 +2170,12 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                     def_modules, &all_def_count, NULL, &cross_registries.packages);
             }
             if (!all_defs || all_def_count <= 0) {
-                atomic_store(&ctx->test_declarations_failed, 1);
-                rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+                if (all_def_count == CBM_PXC_DEFS_OVER_BUDGET) {
+                    rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
+                } else {
+                    atomic_store(&ctx->test_declarations_failed, 1);
+                    rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+                }
                 goto cross_resolve_cleanup;
             }
             module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
@@ -2499,10 +2508,12 @@ static int closure_probe_surfaces(cbm_pipeline_t *p, const char *project,
             /* Extract left pipeline NULL so file errors are not recorded twice.
              * Surface rows only borrow it for the background worker policy. */
             probe_ctx.pipeline = p;
-            rc = def_count < 0 ? CBM_PIPELINE_ABORT_PRESERVE_DB
-                               : cbm_lsp_surface_build_rows(&probe_ctx, project, cache, probe_files,
-                                                            probe_count, defs, def_starts, out_rows,
-                                                            out_count);
+            rc = def_count < 0
+                     ? (def_count == CBM_PXC_DEFS_OVER_BUDGET ? CBM_PIPELINE_ABORT_OVER_BUDGET
+                                                              : CBM_PIPELINE_ABORT_PRESERVE_DB)
+                     : cbm_lsp_surface_build_rows(&probe_ctx, project, cache, probe_files,
+                                                  probe_count, defs, def_starts, out_rows,
+                                                  out_count);
             probe_ctx.pipeline = NULL;
         } else {
             rc = -1;
@@ -3132,57 +3143,93 @@ static char *closure_prefix_folder_qn(CBMArena *a, const char *project, const ch
     return dir ? cbm_fqn_folder(a, project, dir) : NULL;
 }
 
+typedef struct {
+    CBMArena arena;
+    CBMHashTable *folders; /* plain Folder QNs */
+    CBMHashTable *stems;   /* Module QNs outside Java/Go */
+    CBMHashTable *styles;  /* surviving stylesheet Module QNs */
+} closure_stem_qns_t;
+
+static void closure_collect_stem_qns(closure_stem_qns_t *qns, const char *project, const char *rel,
+                                     CBMLanguage lang) {
+    if (lang != CBM_LANG_JAVA && lang != CBM_LANG_GO) {
+        char *qn = cbm_fqn_module(&qns->arena, project, rel);
+        if (qn) {
+            cbm_ht_set(qns->stems, qn, qn);
+            if (cbm_stem_is_style(lang)) {
+                cbm_ht_set(qns->styles, qn, qn);
+            }
+        }
+    }
+    for (const char *s = strchr(rel, '/'); s; s = strchr(s + SKIP_ONE, '/')) {
+        char *fqn = closure_prefix_folder_qn(&qns->arena, project, rel, (size_t)(s - rel));
+        if (fqn) {
+            cbm_ht_set(qns->folders, fqn, fqn);
+        }
+    }
+}
+
+static bool closure_deleted_changes_stem_mark(closure_stem_qns_t *qns, const char *project,
+                                              const char *rel) {
+    char *own = cbm_fqn_module(&qns->arena, project, rel);
+    if (own && cbm_ht_has(qns->folders, own)) {
+        return true;
+    }
+    if (own && cbm_ht_has(qns->styles, own)) {
+        const char *slash = strrchr(rel, '/');
+        const char *base = slash ? slash + SKIP_ONE : rel;
+        if (cbm_stem_is_script(cbm_language_for_filename(base))) {
+            return true;
+        }
+    }
+    for (const char *s = strchr(rel, '/'); s; s = strchr(s + SKIP_ONE, '/')) {
+        char *fqn = closure_prefix_folder_qn(&qns->arena, project, rel, (size_t)(s - rel));
+        if (fqn && cbm_ht_has(qns->stems, fqn)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* A deleted file that took part in a stem collision (cbm_stem_marks_t)
  * changes which side carries the mark: its own Module QN was a Folder's, or
  * a directory above it -- which it may empty, or leave without its last
  * Java/Go file -- holds another file's Module QN. Only a full rebuild
  * re-spells the survivors. Both sides are read from the files before the
  * deletion (discovered plus deleted); a deleted file's language is unknown,
- * so it counts as a stem file either way. */
+ * so it counts as a stem file either way. Deleting a script also frees the
+ * plain QN for its surviving stylesheet. */
 static const char *closure_stem_mark_decline(const char *project, const cbm_file_info_t *files,
-                                             int file_count, char **deleted, int n_deleted) {
+                                             int file_count, char *const *deleted, int n_deleted) {
     if (n_deleted <= 0) {
         return NULL;
     }
-    CBMArena a;
-    cbm_arena_init(&a);
-    CBMHashTable *folders = cbm_ht_create(CBM_SZ_256); /* plain Folder QNs */
-    CBMHashTable *stems = cbm_ht_create(CBM_SZ_256);   /* Module QNs outside Java/Go */
-    for (int i = 0; i < file_count + n_deleted; i++) {
-        const char *rel = i < file_count ? files[i].rel_path : deleted[i - file_count];
-        if (!rel) {
-            continue;
+    closure_stem_qns_t qns = {
+        .folders = cbm_ht_create(CBM_SZ_256),
+        .stems = cbm_ht_create(CBM_SZ_256),
+        .styles = cbm_ht_create(CBM_SZ_64),
+    };
+    cbm_arena_init(&qns.arena);
+    for (int i = 0; i < file_count; i++) {
+        if (files[i].rel_path) {
+            closure_collect_stem_qns(&qns, project, files[i].rel_path, files[i].language);
         }
-        bool dir_module = i < file_count &&
-                          (files[i].language == CBM_LANG_JAVA || files[i].language == CBM_LANG_GO);
-        char *qn = dir_module ? NULL : cbm_fqn_module(&a, project, rel);
-        if (qn) {
-            cbm_ht_set(stems, qn, qn);
-        }
-        for (const char *s = strchr(rel, '/'); s; s = strchr(s + SKIP_ONE, '/')) {
-            char *fqn = closure_prefix_folder_qn(&a, project, rel, (size_t)(s - rel));
-            if (fqn) {
-                cbm_ht_set(folders, fqn, fqn);
-            }
-        }
+    }
+    /* The planner appends deleted paths from validated manifest rows. */
+    for (int i = 0; i < n_deleted; i++) {
+        closure_collect_stem_qns(&qns, project, deleted[i], CBM_LANG_COUNT);
     }
     const char *decline = NULL;
-    for (int i = 0; i < n_deleted && !decline; i++) {
-        const char *rel = deleted[i];
-        char *own = cbm_fqn_module(&a, project, rel);
-        if (own && cbm_ht_get(folders, own)) {
+    for (int i = 0; i < n_deleted; i++) {
+        if (closure_deleted_changes_stem_mark(&qns, project, deleted[i])) {
             decline = "stem_mark_changed";
-        }
-        for (const char *s = strchr(rel, '/'); s && !decline; s = strchr(s + SKIP_ONE, '/')) {
-            char *fqn = closure_prefix_folder_qn(&a, project, rel, (size_t)(s - rel));
-            if (fqn && cbm_ht_get(stems, fqn)) {
-                decline = "stem_mark_changed";
-            }
+            break;
         }
     }
-    cbm_ht_free(folders);
-    cbm_ht_free(stems);
-    cbm_arena_destroy(&a);
+    cbm_ht_free(qns.folders);
+    cbm_ht_free(qns.stems);
+    cbm_ht_free(qns.styles);
+    cbm_arena_destroy(&qns.arena);
     return decline;
 }
 

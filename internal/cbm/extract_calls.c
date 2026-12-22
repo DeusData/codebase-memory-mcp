@@ -300,6 +300,16 @@ static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *so
         if (strcmp(fk, "selector_expression") == 0) {
             return resolve_chained_selector(a, func_node, source);
         }
+        TSNode member = strcmp(fk, "field_expression") == 0
+                            ? ts_node_child_by_field_name(func_node, TS_FIELD("field"))
+                            : (TSNode){0};
+        if (!ts_node_is_null(member) && strcmp(ts_node_type(member), "template_method") == 0) {
+            TSNode mname = ts_node_child_by_field_name(member, TS_FIELD("name"));
+            if (!ts_node_is_null(mname)) {
+                uint32_t start = ts_node_start_byte(func_node);
+                return cbm_arena_strndup(a, source + start, ts_node_end_byte(mname) - start);
+            }
+        }
         if (strcmp(fk, "identifier") == 0 || strcmp(fk, "simple_identifier") == 0 ||
             strcmp(fk, "attribute") == 0 || strcmp(fk, "member_expression") == 0 ||
             strcmp(fk, "field_expression") == 0 || strcmp(fk, "dot") == 0 ||
@@ -3597,6 +3607,39 @@ static const char *extract_positional_url(CBMExtractCtx *ctx, TSNode arg, const 
     return NULL;
 }
 
+/* sarama's NewConsumerGroup / NewConsumerGroupFromClient take a consumer group
+ * ID, never a topic (#2539). True for such a call on a package this file
+ * imports from a sarama module, under whatever name. A project package's
+ * function of the same name is another matter. */
+static bool go_consumer_group_id_call(const CBMExtractCtx *ctx, const char *callee) {
+    static const char *const names[] = {".NewConsumerGroup", ".NewConsumerGroupFromClient"};
+    if (ctx->language != CBM_LANG_GO || !callee) {
+        return false;
+    }
+    const char *dot = strchr(callee, '.');
+    if (!dot || strchr(dot + 1, '.')) {
+        return false;
+    }
+    bool named = false;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        named = named || strcmp(dot, names[i]) == 0;
+    }
+    if (!named) {
+        return false;
+    }
+    size_t root_len = (size_t)(dot - callee);
+    const CBMImportArray *imports = &ctx->result->imports;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->local_name && imp->module_path && strlen(imp->local_name) == root_len &&
+            strncmp(imp->local_name, callee, root_len) == 0 &&
+            strstr(imp->module_path, "sarama") != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Extract URL/topic from keyword or positional args.
 static const char *extract_url_or_topic_arg(CBMExtractCtx *ctx, TSNode args,
                                             const char *callee_name) {
@@ -4546,7 +4589,9 @@ static bool python_receiver_is_exempt(CBMExtractCtx *ctx, TSNode receiver) {
      * number (tens), never the corpus, so this stays O(file), not O(corpus). */
     for (int i = 0; i < ctx->result->imports.count; i++) {
         const char *local_name = ctx->result->imports.items[i].local_name;
-        if (local_name && strcmp(local_name, name) == 0) {
+        /* A def's own import (#2285) binds no root elsewhere in the file. */
+        if (local_name && !ctx->result->imports.items[i].function_scope &&
+            strcmp(local_name, name) == 0) {
             return true;
         }
     }
@@ -5490,7 +5535,9 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                 }
             }
             if (!ts_node_is_null(args)) {
-                call.first_string_arg = extract_url_or_topic_arg(ctx, args, call.callee_name);
+                call.first_string_arg = go_consumer_group_id_call(ctx, call.callee_name)
+                                            ? NULL
+                                            : extract_url_or_topic_arg(ctx, args, call.callee_name);
                 if (call.first_string_arg) {
                     call.http_method = js_config_object_method(ctx, args, call.callee_name);
                 }

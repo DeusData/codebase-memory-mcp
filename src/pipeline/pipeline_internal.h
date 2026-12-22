@@ -301,6 +301,13 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
                                                   const char *scope_qn, bool caller_test);
+/* The OCaml step of BOTH call resolvers, before cbm_registry_resolve_call_scoped
+ * (cbm_pipeline_resolve_bound_call): the nearest enclosing module's binding of a
+ * bare callee written before the call (registry.c). `gb` holds the candidates'
+ * lines; NULL binds nothing. */
+cbm_resolution_t cbm_registry_resolve_ocaml_enclosing(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                      const char *callee_name, const char *scope_qn,
+                                                      const char *module_qn, int call_line);
 /* JS/TS lexical ownership check for the plain CALLS fallback in both resolvers. */
 bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const CBMCall *call,
                                 const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
@@ -314,10 +321,12 @@ bool cbm_registry_resolve_require_member(const cbm_registry_t *r, const CBMCall 
                                          const char **import_map_keys, const char **import_map_vals,
                                          int import_map_count, cbm_resolution_t *res);
 /* The one binding-precedence choice of BOTH call resolvers, before generic name
- * resolution: the require-member answer when it claims the call, otherwise
- * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope. */
-cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const CBMCall *call,
-                                                 const char *module_qn,
+ * resolution: the require-member answer when it claims the call, then for OCaml
+ * the enclosing modules' binding written before the call (`gb` holds the
+ * candidates' lines), otherwise cbm_registry_resolve_call_scoped on the call's
+ * callee and enclosing scope. */
+cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 const CBMCall *call, const char *module_qn,
                                                  const char **import_map_keys,
                                                  const char **import_map_vals, int import_map_count,
                                                  CBMLanguage lang, const CBMImportArray *imports,
@@ -377,13 +386,23 @@ void cbm_pipeline_emit_def_route(cbm_gbuf_t *gb, int64_t func_id, const CBMDefin
  * - but a Java/Go package directory keeps its plain QN -- it IS their module,
  *   and their imports resolve to it -- so there the file's Module yields,
  *   spelled `proj.pkg.foo#sh` (cbm_stem_marks_module_qn).
- * Symbol QNs never change. Built from the discovered files once per run,
- * read-only while extraction workers consult it. */
+ * A stylesheet beside a JS/TS script also takes `#ext`; the script keeps
+ * its plain QN. Symbol QNs never change. The marks are built from discovered
+ * files once per run and read-only during extraction. */
 typedef struct {
-    CBMArena arena;               /* owns the QN keys of both tables */
+    CBMArena arena;               /* owns the QN keys of the tables */
     CBMHashTable *module_qns;     /* Module QNs of files outside Java/Go */
     CBMHashTable *dir_module_qns; /* Module QNs of Java/Go files: their package dirs */
+    CBMHashTable *script_qns;     /* Module QNs of JS/TS files */
 } cbm_stem_marks_t;
+
+static inline bool cbm_stem_is_script(CBMLanguage lang) {
+    return lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
+}
+
+static inline bool cbm_stem_is_style(CBMLanguage lang) {
+    return lang == CBM_LANG_CSS || lang == CBM_LANG_SCSS;
+}
 
 void cbm_stem_marks_init(cbm_stem_marks_t *m, const char *project, const cbm_file_info_t *files,
                          int file_count);

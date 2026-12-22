@@ -3801,6 +3801,50 @@ TEST(python_type_checking_rebound_in_else_unrecorded_issue1277) {
     PASS();
 }
 
+/* #2285: an import inside a def, at any depth of its body, is recorded flagged
+ * function_scope; a module-level import is not. A def's import of a name the
+ * module binds as well stays unrecorded (the module-level one remains), and a
+ * module-level compound statement's import stays unrecorded as before. */
+TEST(python_function_local_imports_flagged_issue2285) {
+    const char *src = "from pkg.other import Other\n"
+                      "def use_local():\n"
+                      "    from pkg.store import Store\n"
+                      "    return Store().load_local(1)\n"
+                      "class Holder:\n"
+                      "    def method(self):\n"
+                      "        try:\n"
+                      "            import pkg.sub.lib as lib\n"
+                      "        except ImportError:\n"
+                      "            return None\n"
+                      "        def inner():\n"
+                      "            from pkg.deep import Deep\n"
+                      "        return lib\n"
+                      "def shadowed():\n"
+                      "    from pkg.store import Store as Other\n"
+                      "if FLAG:\n"
+                      "    from pkg.flag import Conditional\n";
+    CBMFileResult *r = extract(src, CBM_LANG_PYTHON, "t", "use.py");
+    ASSERT_NOT_NULL(r);
+    const CBMImport *other = py_find_import(r, "Other");
+    const CBMImport *store = py_find_import(r, "Store");
+    const CBMImport *lib = py_find_import(r, "lib");
+    const CBMImport *deep = py_find_import(r, "Deep");
+    ASSERT_NOT_NULL(other);
+    ASSERT_FALSE(other->function_scope);
+    ASSERT_STR_EQ(other->module_path, "pkg.other.Other"); /* the def's alias is unrecorded */
+    ASSERT_NOT_NULL(store);
+    ASSERT_TRUE(store->function_scope);
+    ASSERT_FALSE(cbm_import_binds_runtime_name(store));
+    ASSERT_NOT_NULL(lib);
+    ASSERT_TRUE(lib->function_scope);
+    ASSERT_NOT_NULL(deep);
+    ASSERT_TRUE(deep->function_scope);
+    ASSERT_NULL(py_find_import(r, "Conditional"));
+    ASSERT_EQ(r->imports.count, 4);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(python_function) {
     CBMFileResult *r = extract(
         "def greet(name):\n    return f\"Hello {name}\"\n\ndef main():\n    greet(\"World\")\n",
@@ -5078,6 +5122,68 @@ TEST(ocaml_function) {
     PASS();
 }
 
+/* A function inside `module M = struct ... end` is scoped by M: two modules in
+ * one file may each define `create` without the second overwriting the first,
+ * and a call inside M.create is attributed to the M.create node. */
+/* `let rec` lets a binding see itself: its definition carries
+ * CBM_PROP_OCAML_REC (the whole `let rec ... and ...` group is one definition,
+ * named by its first binding); a plain `let` carries no extra property. */
+TEST(ocaml_let_rec_marks_definition) {
+    CBMFileResult *r = extract("let rec fact n = if n = 0 then 1 else n * fact (n - 1)\n"
+                               "let twice x = x + x\n"
+                               "let rec even n = n = 0 || odd (n - 1)\n"
+                               "and odd n = n <> 0 && even (n - 1)\n",
+                               CBM_LANG_OCAML, "t", "m.ml");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *fact = find_def_in_module(r, "fact");
+    const CBMDefinition *twice = find_def_in_module(r, "twice");
+    const CBMDefinition *even = find_def_in_module(r, "even");
+    ASSERT_NOT_NULL(fact);
+    ASSERT_NOT_NULL(twice);
+    ASSERT_NOT_NULL(even);
+    ASSERT_NOT_NULL(fact->extra_props);
+    ASSERT_STR_EQ(fact->extra_props[0], CBM_PROP_OCAML_REC);
+    ASSERT_STR_EQ(fact->extra_props[1], CBM_OCAML_REC_TRUE);
+    ASSERT_NULL(fact->extra_props[2]);
+    ASSERT_NULL(twice->extra_props);
+    ASSERT_NOT_NULL(even->extra_props);
+    ASSERT_STR_EQ(even->extra_props[0], CBM_PROP_OCAML_REC);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(ocaml_module_scope) {
+    CBMFileResult *r = extract("let helper x = x + 1\n"
+                               "module A = struct\n"
+                               "  let create x = helper x\n"
+                               "end\n"
+                               "module B = struct\n"
+                               "  let create x = helper (x * 2)\n"
+                               "  module Inner = struct\n"
+                               "    let create () = 0\n"
+                               "  end\n"
+                               "end\n",
+                               CBM_LANG_OCAML, "t", "types.ml");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_NOT_NULL(find_def_in_module(r, "helper"));
+    ASSERT_NOT_NULL(find_def_in_module(r, "A.create"));
+    const CBMDefinition *b = find_def_in_module(r, "B.create");
+    ASSERT_NOT_NULL(b);
+    ASSERT_NOT_NULL(find_def_in_module(r, "B.Inner.create"));
+    int calls_in_b = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->callee_name && strcmp(c->callee_name, "helper") == 0 && c->enclosing_func_qn &&
+            strcmp(c->enclosing_func_qn, b->qualified_name) == 0) {
+            calls_in_b++;
+        }
+    }
+    ASSERT_EQ(calls_in_b, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Erlang --- */
 TEST(erlang_function) {
     CBMFileResult *r = extract(
@@ -5430,6 +5536,141 @@ TEST(fsharp_function) {
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT_GTE(r->defs.count, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* F# type members (`member`, `static member`, `override`) were never extracted:
+ * no find_class_body shape matched an F# type, so every member was dropped and a
+ * call inside one was credited to the module. They are Methods of their type, a
+ * call inside one is that Method's, a `let` local to a member body is a
+ * Function as before, and an object expression's member belongs to no type. */
+TEST(fsharp_type_members) {
+    CBMFileResult *r = extract("module App\n"
+                               "let helper x = x + 1\n"
+                               "type Ext() =\n"
+                               "    static member UseIt(n: int) =\n"
+                               "        let local y = y * 2\n"
+                               "        helper (local n)\n"
+                               "    member this.Describe() = \"ext\"\n"
+                               "    override this.ToString() = \"Ext\"\n"
+                               "type Rec = { A: int }\n"
+                               "    with member this.Twice = this.A * 2\n"
+                               "let make () =\n"
+                               "    { new System.Object() with\n"
+                               "        member this.ToString() = \"anon\" }\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Method", "UseIt"));
+    ASSERT_FALSE(has_def(r, "Function", "UseIt"));
+    ASSERT(has_def(r, "Method", "Describe"));
+    ASSERT(has_def(r, "Method", "Twice"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 4); /* UseIt, Describe, ToString, Twice */
+    /* The member-local helper keeps main's module-level QN (App.local), so no
+     * existing graph renames; a member-scoped QN (App.Ext.UseIt.local) is a
+     * recorded follow-up, not part of this change. */
+    ASSERT(has_def(r, "Function", "local"));
+    const CBMCall *c = find_call_by_callee(r, "helper");
+    ASSERT_NOT_NULL(c);
+    ASSERT_NOT_NULL(c->enclosing_func_qn);
+    ASSERT(strstr(c->enclosing_func_qn, "Ext.UseIt") != NULL);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The member walk's stack grows: a type with more members than its first
+ * size (and more than the old fixed 256) keeps every one of them. */
+TEST(fsharp_type_many_members) {
+    enum { MEMBERS = 400 };
+    size_t cap = (size_t)MEMBERS * 48 + 64;
+    char *src = malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t used = (size_t)snprintf(src, cap, "module Big\ntype T() =\n");
+    for (int i = 0; i < MEMBERS; i++) {
+        used += (size_t)snprintf(src + used, cap - used, "    member this.M%d() = %d\n", i, i);
+    }
+    CBMFileResult *r = extract(src, CBM_LANG_FSHARP, "t", "Big.fs");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Method"), MEMBERS);
+    ASSERT(has_def(r, "Method", "M0"));
+    ASSERT(has_def(r, "Method", "M399"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An auto-property whose initializer calls a module function (`member val Made
+ * = makeThing ()`) is named by its property: `Made`, never the call's
+ * `makeThing` and never `val`. Untyped and typed, instance and static: the
+ * grammar reads these through method_or_prop_defn and through a bare
+ * property_or_ident under the member, and both routes name it alike. */
+TEST(fsharp_auto_property_with_call_initializer_named_by_property) {
+    CBMFileResult *r = extract("module App\n"
+                               "let makeThing () = 1\n"
+                               "type Holder() =\n"
+                               "    member val Made = makeThing ()\n"
+                               "    member val Typed : int = makeThing ()\n"
+                               "    static member val Shared = makeThing ()\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Made"));
+    ASSERT(has_def(r, "Method", "Typed"));
+    ASSERT(has_def(r, "Method", "Shared"));
+    ASSERT_FALSE(has_def(r, "Method", "makeThing"));
+    ASSERT_FALSE(has_def(r, "Method", "val"));
+    ASSERT(has_def(r, "Function", "makeThing"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A `let` helper inside a member is a definition of its own, under the same QN
+ * as before members were extracted (the module's, not the type's). */
+TEST(fsharp_member_local_helper_is_extracted) {
+    CBMFileResult *r = extract("module App\n"
+                               "type Daemon() =\n"
+                               "    member _.Configuration() : string =\n"
+                               "        let jsonString (value: string) : string = value + \"!\"\n"
+                               "        jsonString \"x\"\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Configuration"));
+    ASSERT(has_def(r, "Function", "jsonString"));
+    bool qn_kept = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "jsonString") == 0 && d->qualified_name &&
+            strcmp(d->qualified_name, "t.App.jsonString") == 0) {
+            qn_kept = true;
+        }
+    }
+    ASSERT_TRUE(qn_kept);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `member val Count = 0 with get, set` is an auto-property. The grammar has no
+ * rule for it and reads `val` as the member's name; the member is named by its
+ * property, never `val` (every .fsi `val x : T` line matched those by suffix). */
+TEST(fsharp_auto_property_named_by_property) {
+    /* The `with get` line comes last: the vendored F# grammar drops every member
+     * after a `member val X = v with get` line out of its type (separate finding). */
+    CBMFileResult *r = extract("module App\n"
+                               "type Counter() =\n"
+                               "    member this.Bump() = this.Count + 1\n"
+                               "    member val Label : string = \"c\"\n"
+                               "    member val Count = 0 with get, set\n"
+                               "    static member val Shared = 1 with get\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Bump"));
+    ASSERT(has_def(r, "Method", "Label"));
+    ASSERT(has_def(r, "Method", "Shared"));
+    ASSERT(has_def(r, "Method", "Count"));
+    ASSERT_FALSE(has_def(r, "Method", "val"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 4);
     cbm_free_result(r);
     PASS();
 }
@@ -6489,6 +6730,767 @@ TEST(objc_implementation) {
     ASSERT_FALSE(r->has_error);
     ASSERT_GTE(r->defs.count, 1);
     cbm_free_result(r);
+    PASS();
+}
+
+static bool objc_has_method_qn(const CBMFileResult *r, const char *parent_qn, const char *name,
+                               const char *qn) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Method") == 0 && d->parent_class &&
+            strcmp(d->parent_class, parent_qn) == 0 && strcmp(d->name, name) == 0 &&
+            strcmp(d->qualified_name, qn) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int objc_count_methods_on(const CBMFileResult *r, const char *parent_qn) {
+    int n = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Method") == 0 && d->parent_class &&
+            strcmp(d->parent_class, parent_qn) == 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Build an ObjC @implementation with a single `#if` block containing `count`
+ * methods (each wrapped by tree-sitter-objc in its own child
+ * `implementation_definition`), an optional `#else` branch with `else_count`
+ * methods, and a separate decoy class sharing the last method name. */
+static bool objc_check_if_block_methods(int count, int else_count, const char *nl_even,
+                                        const char *nl_odd, const char *impl_header,
+                                        const char *decoy_header) {
+    if (count <= 0 || else_count < 0) {
+        return false;
+    }
+    size_t cap =
+        (size_t)(count + else_count + 16) * 48 + strlen(impl_header) + strlen(decoy_header);
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "@implementation %s%s#if TARGET_OS_IPHONE%s",
+                     impl_header, nl_even, nl_odd);
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < count && ok; i++) {
+        const char *nl = (i % 2 == 0) ? nl_even : nl_odd;
+        w = snprintf(buf + pos, cap - pos, "- (void)m_%d {}%s", i, nl);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (else_count > 0 && ok) {
+        w = snprintf(buf + pos, cap - pos, "#else%s", nl_even);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+        for (int i = 0; i < else_count && ok; i++) {
+            const char *nl = (i % 2 == 0) ? nl_odd : nl_even;
+            w = snprintf(buf + pos, cap - pos, "- (void)e_%d {}%s", i, nl);
+            ok = (w > 0 && pos + (size_t)w < cap);
+            if (ok) {
+                pos += (size_t)w;
+            }
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos,
+                     "#endif%s@end%s@implementation %s%s- (void)m_%d {}%s@end%s", nl_even, nl_odd,
+                     decoy_header, nl_even, count - 1, nl_odd, nl_even);
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_OBJC, "t", "Widget.m");
+    free(buf);
+    if (!r || r->has_error) {
+        fprintf(stderr, "objc parse error (r=%p)\n", (void *)r);
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int want = count + else_count;
+    int widget_methods = objc_count_methods_on(r, "t.Widget.Widget");
+    int decoy_methods = objc_count_methods_on(r, "t.Widget.Decoy");
+    ok = (widget_methods == want && decoy_methods == 1);
+    if (!ok) {
+        fprintf(stderr,
+                "objc #if methods: widget_methods=%d (want %d), decoy_methods=%d (want 1)\n",
+                widget_methods, want, decoy_methods);
+    }
+    for (int i = 0; i < count && ok; i++) {
+        char name[32];
+        char qn[96];
+        int nw = snprintf(name, sizeof(name), "m_%d", i);
+        int qw = snprintf(qn, sizeof(qn), "t.Widget.Widget.m_%d", i);
+        if (nw <= 0 || (size_t)nw >= sizeof(name) || qw <= 0 || (size_t)qw >= sizeof(qn) ||
+            !objc_has_method_qn(r, "t.Widget.Widget", name, qn)) {
+            fprintf(stderr, "missing method %s\n", qn);
+            ok = false;
+        }
+    }
+    for (int i = 0; i < else_count && ok; i++) {
+        char name[32];
+        char qn[96];
+        int nw = snprintf(name, sizeof(name), "e_%d", i);
+        int qw = snprintf(qn, sizeof(qn), "t.Widget.Widget.e_%d", i);
+        if (nw <= 0 || (size_t)nw >= sizeof(name) || qw <= 0 || (size_t)qw >= sizeof(qn) ||
+            !objc_has_method_qn(r, "t.Widget.Widget", name, qn)) {
+            fprintf(stderr, "missing method %s\n", qn);
+            ok = false;
+        }
+    }
+    if (ok) {
+        char name[32];
+        char qn[96];
+        int nw = snprintf(name, sizeof(name), "m_%d", count - 1);
+        int qw = snprintf(qn, sizeof(qn), "t.Widget.Decoy.m_%d", count - 1);
+        ok = (nw > 0 && (size_t)nw < sizeof(name) && qw > 0 && (size_t)qw < sizeof(qn) &&
+              objc_has_method_qn(r, "t.Widget.Decoy", name, qn));
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+TEST(objc_impl_methods_past_16_if_block) {
+    /* Exactly 16 fits the old inline worklist; 17 (one past), 12+12 (#if/#else),
+     * mixed LF/CRLF, category @implementation, and 600 methods (multiple stack
+     * doublings) must all keep every method on Widget while leaving Decoy
+     * separate. */
+    ASSERT_TRUE(objc_check_if_block_methods(16, 0, "\n", "\n", "Widget", "Decoy"));
+    ASSERT_TRUE(objc_check_if_block_methods(17, 0, "\n", "\n", "Widget", "Decoy"));
+    ASSERT_TRUE(objc_check_if_block_methods(12, 12, "\n", "\n", "Widget", "Decoy"));
+    ASSERT_TRUE(objc_check_if_block_methods(24, 0, "\r\n", "\n", "Widget", "Decoy"));
+    ASSERT_TRUE(
+        objc_check_if_block_methods(18, 0, "\n", "\n", "Widget (Extras)", "Decoy (Extras)"));
+    ASSERT_TRUE(objc_check_if_block_methods(600, 0, "\n", "\n", "Widget", "Decoy"));
+    /* Negative control: empty #if block produces zero methods and no error. */
+    CBMFileResult *empty = extract("@implementation EmptyIf\n#if TARGET_OS_IPHONE\n#endif\n@end\n",
+                                   CBM_LANG_OBJC, "t", "EmptyIf.m");
+    ASSERT_NOT_NULL(empty);
+    ASSERT_FALSE(empty->has_error);
+    ASSERT_EQ(objc_count_methods_on(empty, "t.EmptyIf.EmptyIf"), 0);
+    cbm_free_result(empty);
+    /* #if / #elif / #else spanning past 16 methods total. */
+    CBMFileResult *elif_r = extract(
+        "@implementation ElifWidget\n"
+        "#if A\n"
+        "- (void)a0 {}\n- (void)a1 {}\n- (void)a2 {}\n- (void)a3 {}\n- (void)a4 {}\n- (void)a5 {}\n"
+        "#elif B\n"
+        "- (void)b0 {}\n- (void)b1 {}\n- (void)b2 {}\n- (void)b3 {}\n- (void)b4 {}\n- (void)b5 {}\n"
+        "#else\n"
+        "- (void)c0 {}\n- (void)c1 {}\n- (void)c2 {}\n- (void)c3 {}\n- (void)c4 {}\n- (void)c5 {}\n"
+        "#endif\n@end\n"
+        "@implementation Decoy\n- (void)c5 {}\n@end\n",
+        CBM_LANG_OBJC, "t", "ElifWidget.m");
+    ASSERT_NOT_NULL(elif_r);
+    ASSERT_FALSE(elif_r->has_error);
+    ASSERT_EQ(objc_count_methods_on(elif_r, "t.ElifWidget.ElifWidget"), 18);
+    ASSERT_EQ(objc_count_methods_on(elif_r, "t.ElifWidget.Decoy"), 1);
+    ASSERT_TRUE(
+        objc_has_method_qn(elif_r, "t.ElifWidget.ElifWidget", "a0", "t.ElifWidget.ElifWidget.a0"));
+    ASSERT_TRUE(
+        objc_has_method_qn(elif_r, "t.ElifWidget.ElifWidget", "b5", "t.ElifWidget.ElifWidget.b5"));
+    ASSERT_TRUE(
+        objc_has_method_qn(elif_r, "t.ElifWidget.ElifWidget", "c5", "t.ElifWidget.ElifWidget.c5"));
+    ASSERT_TRUE(objc_has_method_qn(elif_r, "t.ElifWidget.Decoy", "c5", "t.ElifWidget.Decoy.c5"));
+    cbm_free_result(elif_r);
+    PASS();
+}
+
+static bool mi_has_def_on(const CBMFileResult *r, const char *label, const char *parent_qn,
+                          const char *name, const char *qn, uint32_t want_start_line) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        bool parent_ok = parent_qn ? (d->parent_class && strcmp(d->parent_class, parent_qn) == 0)
+                                   : (d->parent_class == NULL);
+        if (strcmp(d->label, label) == 0 && parent_ok && strcmp(d->name, name) == 0 &&
+            strcmp(d->qualified_name, qn) == 0 &&
+            (want_start_line == 0 || d->start_line == want_start_line)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int mi_count_on(const CBMFileResult *r, const char *label, const char *parent_qn) {
+    int n = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        bool parent_ok = parent_qn ? (d->parent_class && strcmp(d->parent_class, parent_qn) == 0)
+                                   : (d->parent_class == NULL);
+        if (strcmp(d->label, label) == 0 && parent_ok) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Build a C++ struct containing a flat `#if`/`#elif` chain of `branches`
+ * conditional arms (which tree-sitter-cpp nests right-recursively, one level
+ * per `#elif`), an optional `#else` arm (either populated or empty), a
+ * trailing member after `#endif`, a same-named decoy struct, and a free
+ * function sharing the final branch's name. */
+static bool mi_check_cpp_elif_chain(int branches, bool with_else, bool empty_else,
+                                    const char *nl_even, const char *nl_odd) {
+    if (branches <= 0) {
+        return false;
+    }
+    size_t cap = (size_t)(branches + 16) * 80;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "struct Dispatch {%s", nl_even);
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < branches && ok; i++) {
+        const char *nl = (i % 2 == 0) ? nl_even : nl_odd;
+        const char *kw = (i == 0) ? "#if" : "#elif";
+        w = snprintf(buf + pos, cap - pos, "%s A_%d%s  int f_%d;%s  void m_%d() {}%s", kw, i, nl, i,
+                     nl, i, nl);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (with_else && ok) {
+        if (empty_else) {
+            w = snprintf(buf + pos, cap - pos, "#else%s", nl_even);
+        } else {
+            w = snprintf(buf + pos, cap - pos, "#else%s  int f_else;%s  void m_else() {}%s",
+                         nl_even, nl_odd, nl_even);
+        }
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos,
+                     "#endif%s  int f_tail;%s  void m_tail() {}%s};%s"
+                     "struct Decoy {%s  int f_else;%s  void m_else() {}%s};%s"
+                     "void m_else() {}%s",
+                     nl_odd, nl_even, nl_odd, nl_even, nl_odd, nl_even, nl_odd, nl_even, nl_even);
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_CPP, "t", "Dispatch.cpp");
+    free(buf);
+    if (!r || r->has_error) {
+        fprintf(stderr, "cpp elif parse error (r=%p)\n", (void *)r);
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int want = branches + ((with_else && !empty_else) ? 1 : 0) + 1;
+    int got_m = mi_count_on(r, "Method", "t.Dispatch.Dispatch");
+    int got_f = mi_count_on(r, "Field", "t.Dispatch.Dispatch");
+    int decoy_m = mi_count_on(r, "Method", "t.Dispatch.Decoy");
+    int decoy_f = mi_count_on(r, "Field", "t.Dispatch.Decoy");
+    int free_fn = mi_count_on(r, "Function", NULL);
+    ok = (got_m == want && got_f == want && decoy_m == 1 && decoy_f == 1 && free_fn == 1);
+    if (!ok) {
+        fprintf(stderr,
+                "cpp elif branches=%d else=%d empty=%d: methods=%d fields=%d (want %d), "
+                "decoy=(%d,%d), free_fn=%d\n",
+                branches, with_else ? 1 : 0, empty_else ? 1 : 0, got_m, got_f, want, decoy_m,
+                decoy_f, free_fn);
+    }
+    for (int i = 0; i < branches && ok; i++) {
+        char mname[32];
+        char mqn[96];
+        char fname[32];
+        char fqn[96];
+        uint32_t fline = (uint32_t)(3 + 3 * i);
+        uint32_t mline = (uint32_t)(4 + 3 * i);
+        int mw = snprintf(mname, sizeof(mname), "m_%d", i);
+        int mqw = snprintf(mqn, sizeof(mqn), "t.Dispatch.Dispatch.m_%d", i);
+        int fw = snprintf(fname, sizeof(fname), "f_%d", i);
+        int fqw = snprintf(fqn, sizeof(fqn), "t.Dispatch.Dispatch.f_%d", i);
+        if (mw <= 0 || (size_t)mw >= sizeof(mname) || mqw <= 0 || (size_t)mqw >= sizeof(mqn) ||
+            fw <= 0 || (size_t)fw >= sizeof(fname) || fqw <= 0 || (size_t)fqw >= sizeof(fqn) ||
+            !mi_has_def_on(r, "Method", "t.Dispatch.Dispatch", mname, mqn, mline) ||
+            !mi_has_def_on(r, "Field", "t.Dispatch.Dispatch", fname, fqn, fline)) {
+            fprintf(stderr, "missing cpp elif member index %d\n", i);
+            ok = false;
+        }
+    }
+    uint32_t tail_fline = (uint32_t)(3 + 3 * branches + (with_else ? (empty_else ? 1 : 3) : 0));
+    uint32_t tail_mline = tail_fline + 1;
+    if (ok && with_else && !empty_else) {
+        uint32_t else_fline = (uint32_t)(3 + 3 * branches);
+        uint32_t else_mline = else_fline + 1;
+        ok = mi_has_def_on(r, "Method", "t.Dispatch.Dispatch", "m_else",
+                           "t.Dispatch.Dispatch.m_else", else_mline) &&
+             mi_has_def_on(r, "Field", "t.Dispatch.Dispatch", "f_else",
+                           "t.Dispatch.Dispatch.f_else", else_fline);
+    }
+    if (ok) {
+        ok =
+            mi_has_def_on(r, "Method", "t.Dispatch.Dispatch", "m_tail",
+                          "t.Dispatch.Dispatch.m_tail", tail_mline) &&
+            mi_has_def_on(r, "Field", "t.Dispatch.Dispatch", "f_tail", "t.Dispatch.Dispatch.f_tail",
+                          tail_fline) &&
+            mi_has_def_on(r, "Method", "t.Dispatch.Decoy", "m_else", "t.Dispatch.Decoy.m_else",
+                          0) &&
+            mi_has_def_on(r, "Field", "t.Dispatch.Decoy", "f_else", "t.Dispatch.Decoy.f_else", 0) &&
+            mi_has_def_on(r, "Function", NULL, "m_else", "t.Dispatch.m_else", 0);
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+static bool mi_check_c_nested_ifdef_fields(int depth) {
+    if (depth <= 0) {
+        return false;
+    }
+    size_t cap = (size_t)(depth + 16) * 40;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "struct Record {\n");
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#ifdef F_%d\n", i);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos, "  int deep_val;\n#else\n  int alt_val;\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#endif\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos,
+                     "  int after_val;\n};\nstruct Decoy {\n  int deep_val;\n};\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_C, "t", "record.c");
+    free(buf);
+    if (!r || r->has_error) {
+        fprintf(stderr, "c nested ifdef parse error (r=%p)\n", (void *)r);
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int rec_f = mi_count_on(r, "Field", "t.record.Record");
+    int decoy_f = mi_count_on(r, "Field", "t.record.Decoy");
+    ok = (rec_f == 3 && decoy_f == 1 &&
+          mi_has_def_on(r, "Field", "t.record.Record", "deep_val", "t.record.Record.deep_val",
+                        (uint32_t)(depth + 2)) &&
+          mi_has_def_on(r, "Field", "t.record.Record", "alt_val", "t.record.Record.alt_val",
+                        (uint32_t)(depth + 4)) &&
+          mi_has_def_on(r, "Field", "t.record.Record", "after_val", "t.record.Record.after_val",
+                        (uint32_t)(2 * depth + 5)) &&
+          mi_has_def_on(r, "Field", "t.record.Decoy", "deep_val", "t.record.Decoy.deep_val", 0));
+    if (!ok) {
+        fprintf(stderr, "c nested ifdef depth=%d: rec_f=%d (want 3), decoy_f=%d (want 1)\n", depth,
+                rec_f, decoy_f);
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+static bool mi_check_objc_elif_chain(int branches) {
+    if (branches <= 0) {
+        return false;
+    }
+    size_t cap = (size_t)(branches + 16) * 56;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "@implementation DeepObjC\n");
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < branches && ok; i++) {
+        const char *kw = (i == 0) ? "#if" : "#elif";
+        w = snprintf(buf + pos, cap - pos, "%s A_%d\n- (void)m_%d {}\n", kw, i, i);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos,
+                     "#else\n- (void)m_else {}\n#endif\n- (void)m_tail {}\n@end\n"
+                     "@implementation Decoy\n- (void)m_else {}\n@end\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_OBJC, "t", "DeepObjC.m");
+    free(buf);
+    if (!r || r->has_error) {
+        fprintf(stderr, "objc elif parse error (r=%p)\n", (void *)r);
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int want = branches + 2;
+    int got = mi_count_on(r, "Method", "t.DeepObjC.DeepObjC");
+    int decoy = mi_count_on(r, "Method", "t.DeepObjC.Decoy");
+    ok = (got == want && decoy == 1);
+    if (!ok) {
+        fprintf(stderr, "objc elif branches=%d: got=%d (want %d), decoy=%d (want 1)\n", branches,
+                got, want, decoy);
+    }
+    for (int i = 0; i < branches && ok; i++) {
+        char name[32];
+        char qn[96];
+        int nw = snprintf(name, sizeof(name), "m_%d", i);
+        int qw = snprintf(qn, sizeof(qn), "t.DeepObjC.DeepObjC.m_%d", i);
+        if (nw <= 0 || (size_t)nw >= sizeof(name) || qw <= 0 || (size_t)qw >= sizeof(qn) ||
+            !mi_has_def_on(r, "Method", "t.DeepObjC.DeepObjC", name, qn, (uint32_t)(3 + 2 * i))) {
+            ok = false;
+        }
+    }
+    if (ok) {
+        ok = mi_has_def_on(r, "Method", "t.DeepObjC.DeepObjC", "m_else",
+                           "t.DeepObjC.DeepObjC.m_else", (uint32_t)(3 + 2 * branches)) &&
+             mi_has_def_on(r, "Method", "t.DeepObjC.DeepObjC", "m_tail",
+                           "t.DeepObjC.DeepObjC.m_tail", (uint32_t)(5 + 2 * branches)) &&
+             mi_has_def_on(r, "Method", "t.DeepObjC.Decoy", "m_else", "t.DeepObjC.Decoy.m_else", 0);
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+static bool mi_check_empty_nested_ifdef(int depth, bool with_tail) {
+    size_t cap = (size_t)(depth + 16) * 32;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "struct EmptyDeep {\n");
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#ifdef E_%d\n", i);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#endif\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos, "%s};\n",
+                     with_tail ? "  int tail_f;\n  void tail_m() {}\n" : "");
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_CPP, "t", "EmptyDeep.cpp");
+    free(buf);
+    if (!r || r->has_error) {
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int want = with_tail ? 1 : 0;
+    int got_m = mi_count_on(r, "Method", "t.EmptyDeep.EmptyDeep");
+    int got_f = mi_count_on(r, "Field", "t.EmptyDeep.EmptyDeep");
+    ok = (got_m == want && got_f == want);
+    if (ok && with_tail) {
+        ok = mi_has_def_on(r, "Method", "t.EmptyDeep.EmptyDeep", "tail_m",
+                           "t.EmptyDeep.EmptyDeep.tail_m", (uint32_t)(2 * depth + 3)) &&
+             mi_has_def_on(r, "Field", "t.EmptyDeep.EmptyDeep", "tail_f",
+                           "t.EmptyDeep.EmptyDeep.tail_f", (uint32_t)(2 * depth + 2));
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+static bool mi_check_csharp_deep_if(int depth) {
+    if (depth <= 0) {
+        return false;
+    }
+    size_t cap = (size_t)(depth + 16) * 80 + 512;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "public static class CsDeep {\n");
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#if F_%d\n", i);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(
+            buf + pos, cap - pos,
+            "  public static int DeepField;\n"
+            "  public static int DeepMethod() { int LocalOnly() => 1; return LocalOnly(); }\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#endif\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos, "  extension(string text) {\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#if E_%d\n", i);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos,
+                     "    public int DeepExt() { int ExtLocal() => 2; return ExtLocal(); }\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#endif\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos,
+                     "  }\n}\npublic static class Decoy {\n"
+                     "  public static int DeepField;\n"
+                     "  public static int DeepMethod() => 0;\n"
+                     "  public static int DeepExt() => 0;\n}\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_CSHARP, "t", "CsDeep.cs");
+    free(buf);
+    if (!r || r->has_error) {
+        fprintf(stderr, "csharp deep #if parse error (r=%p)\n", (void *)r);
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int deep_m = mi_count_on(r, "Method", "t.CsDeep.CsDeep");
+    int deep_f = mi_count_on(r, "Field", "t.CsDeep.CsDeep");
+    int deep_v = mi_count_on(r, "Variable", "t.CsDeep.CsDeep");
+    int decoy_m = mi_count_on(r, "Method", "t.CsDeep.Decoy");
+    int decoy_f = mi_count_on(r, "Field", "t.CsDeep.Decoy");
+    int decoy_v = mi_count_on(r, "Variable", "t.CsDeep.Decoy");
+    int bare_v = mi_count_on(r, "Variable", NULL);
+    ok = (deep_m == 2 && deep_f == 1 && deep_v == 0 && decoy_m == 2 && decoy_f == 1 &&
+          decoy_v == 0 && bare_v == 0 &&
+          mi_has_def_on(r, "Field", "t.CsDeep.CsDeep", "DeepField", "t.CsDeep.CsDeep.DeepField",
+                        (uint32_t)(depth + 2)) &&
+          mi_has_def_on(r, "Method", "t.CsDeep.CsDeep", "DeepMethod", "t.CsDeep.CsDeep.DeepMethod",
+                        (uint32_t)(depth + 3)) &&
+          mi_has_def_on(r, "Method", "t.CsDeep.CsDeep", "DeepExt", "t.CsDeep.CsDeep.DeepExt",
+                        (uint32_t)(3 * depth + 5)) &&
+          mi_has_def_on(r, "Field", "t.CsDeep.Decoy", "DeepField", "t.CsDeep.Decoy.DeepField", 0) &&
+          !has_def_any(r, "extension") && !has_def_any(r, "LocalOnly") &&
+          !has_def_any(r, "ExtLocal"));
+    if (!ok) {
+        fprintf(stderr, "csharp deep #if depth=%d: deep=(%d,%d,%d) decoy=(%d,%d,%d) bare_v=%d\n",
+                depth, deep_m, deep_f, deep_v, decoy_m, decoy_f, decoy_v, bare_v);
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+static bool mi_check_csharp_elif_chain(int branches) {
+    if (branches <= 0) {
+        return false;
+    }
+    size_t cap = (size_t)(branches + 16) * 96 + 256;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "public class CsDispatch {\n");
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < branches && ok; i++) {
+        const char *kw = (i == 0) ? "#if" : "#elif";
+        w = snprintf(buf + pos, cap - pos,
+                     "%s A_%d\n  public int F_%d;\n  public int M_%d() => %d;\n", kw, i, i, i, i);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(
+            buf + pos, cap - pos,
+            "#else\n  public int F_else;\n  public int M_else() => -1;\n#endif\n"
+            "  public int F_tail;\n  public int M_tail() => -2;\n}\n"
+            "public class Decoy {\n  public int F_else;\n  public int M_else() => 0;\n}\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_CSHARP, "t", "CsDispatch.cs");
+    free(buf);
+    if (!r || r->has_error) {
+        fprintf(stderr, "csharp elif parse error (r=%p)\n", (void *)r);
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int want = branches + 2;
+    int got_m = mi_count_on(r, "Method", "t.CsDispatch.CsDispatch");
+    int got_f = mi_count_on(r, "Field", "t.CsDispatch.CsDispatch");
+    int got_v = mi_count_on(r, "Variable", "t.CsDispatch.CsDispatch");
+    int decoy_m = mi_count_on(r, "Method", "t.CsDispatch.Decoy");
+    int decoy_f = mi_count_on(r, "Field", "t.CsDispatch.Decoy");
+    ok = (got_m == want && got_f == want && got_v == 0 && decoy_m == 1 && decoy_f == 1);
+    if (!ok) {
+        fprintf(stderr,
+                "csharp elif branches=%d: methods=%d fields=%d (want %d) vars=%d decoy=(%d,%d)\n",
+                branches, got_m, got_f, want, got_v, decoy_m, decoy_f);
+    }
+    for (int i = 0; i < branches && ok; i++) {
+        char mname[32];
+        char mqn[96];
+        char fname[32];
+        char fqn[96];
+        int mw = snprintf(mname, sizeof(mname), "M_%d", i);
+        int mqw = snprintf(mqn, sizeof(mqn), "t.CsDispatch.CsDispatch.M_%d", i);
+        int fw = snprintf(fname, sizeof(fname), "F_%d", i);
+        int fqw = snprintf(fqn, sizeof(fqn), "t.CsDispatch.CsDispatch.F_%d", i);
+        if (mw <= 0 || (size_t)mw >= sizeof(mname) || mqw <= 0 || (size_t)mqw >= sizeof(mqn) ||
+            fw <= 0 || (size_t)fw >= sizeof(fname) || fqw <= 0 || (size_t)fqw >= sizeof(fqn) ||
+            !mi_has_def_on(r, "Method", "t.CsDispatch.CsDispatch", mname, mqn,
+                           (uint32_t)(4 + 3 * i)) ||
+            !mi_has_def_on(r, "Field", "t.CsDispatch.CsDispatch", fname, fqn,
+                           (uint32_t)(3 + 3 * i))) {
+            ok = false;
+        }
+    }
+    if (ok) {
+        ok = mi_has_def_on(r, "Method", "t.CsDispatch.CsDispatch", "M_else",
+                           "t.CsDispatch.CsDispatch.M_else", (uint32_t)(4 + 3 * branches)) &&
+             mi_has_def_on(r, "Field", "t.CsDispatch.CsDispatch", "F_else",
+                           "t.CsDispatch.CsDispatch.F_else", (uint32_t)(3 + 3 * branches)) &&
+             mi_has_def_on(r, "Method", "t.CsDispatch.CsDispatch", "M_tail",
+                           "t.CsDispatch.CsDispatch.M_tail", (uint32_t)(7 + 3 * branches)) &&
+             mi_has_def_on(r, "Field", "t.CsDispatch.CsDispatch", "F_tail",
+                           "t.CsDispatch.CsDispatch.F_tail", (uint32_t)(6 + 3 * branches)) &&
+             mi_has_def_on(r, "Method", "t.CsDispatch.Decoy", "M_else", "t.CsDispatch.Decoy.M_else",
+                           0) &&
+             mi_has_def_on(r, "Field", "t.CsDispatch.Decoy", "F_else", "t.CsDispatch.Decoy.F_else",
+                           0);
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+TEST(member_iter_conditional_depth_past_16) {
+    /* Exact boundary: 16 arms fit the old depth-16 cap; 16+#else (depth 17),
+     * 24+#else, 64+#else, and mixed CRLF/LF must keep every method and field. */
+    ASSERT_TRUE(mi_check_cpp_elif_chain(16, false, false, "\n", "\n"));
+    ASSERT_TRUE(mi_check_cpp_elif_chain(16, true, false, "\n", "\n"));
+    ASSERT_TRUE(mi_check_cpp_elif_chain(24, true, false, "\n", "\n"));
+    ASSERT_TRUE(mi_check_cpp_elif_chain(24, true, false, "\r\n", "\n"));
+    ASSERT_TRUE(mi_check_cpp_elif_chain(64, true, false, "\n", "\n"));
+    /* Empty #else past depth 16 unwinds cleanly to trailing members. */
+    ASSERT_TRUE(mi_check_cpp_elif_chain(20, true, true, "\n", "\n"));
+    /* C struct fields nested 20 #ifdef levels deep plus an #else branch. */
+    ASSERT_TRUE(mi_check_c_nested_ifdef_fields(20));
+    /* Objective-C @implementation methods across a 20-arm #if/#elif/#else chain. */
+    ASSERT_TRUE(mi_check_objc_elif_chain(20));
+    /* C# class members, extension block members, and #if/#elif/#else chain past 16. */
+    ASSERT_TRUE(mi_check_csharp_deep_if(20));
+    ASSERT_TRUE(mi_check_csharp_elif_chain(20));
+    /* Negative controls: 20 nested empty #ifdefs produce zero ghost members
+     * and unwind cleanly back to siblings after #endif. */
+    ASSERT_TRUE(mi_check_empty_nested_ifdef(20, false));
+    ASSERT_TRUE(mi_check_empty_nested_ifdef(20, true));
     PASS();
 }
 
@@ -8346,6 +9348,37 @@ static int count_calls_in_func(CBMFileResult *r, const char *callee, const char 
     return n;
 }
 
+/* #2539: sarama's NewConsumerGroup takes a consumer group ID, never a topic,
+ * so its string argument must not be offered as the call's topic. */
+TEST(go_sarama_consumer_group_id_is_not_a_topic_issue2539) {
+    CBMFileResult *r = extract("package main\n\n"
+                               "import (\n"
+                               "\t\"github.com/IBM/sarama\"\n"
+                               "\tsar \"github.com/Shopify/sarama\"\n"
+                               "\t\"example.com/app/other\"\n"
+                               ")\n\n"
+                               "func run() {\n"
+                               "\tsarama.NewConsumerGroup(nil, \"ledger-group\", nil)\n"
+                               "\tsar.NewConsumerGroupFromClient(\"audit-group\", nil)\n"
+                               "\tother.NewConsumerGroup(nil, \"not-sarama\", nil)\n"
+                               "}\n",
+                               CBM_LANG_GO, "t", "main.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMCall *own = find_call_by_callee(r, "sarama.NewConsumerGroup");
+    const CBMCall *aliased = find_call_by_callee(r, "sar.NewConsumerGroupFromClient");
+    const CBMCall *other = find_call_by_callee(r, "other.NewConsumerGroup");
+    ASSERT_NOT_NULL(own);
+    ASSERT_NOT_NULL(aliased);
+    ASSERT_NOT_NULL(other);
+    ASSERT_NULL(own->first_string_arg);
+    ASSERT_NULL(aliased->first_string_arg);
+    /* A project package's function of that name keeps its argument. */
+    ASSERT_NOT_NULL(other->first_string_arg);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* #3074: Dart writes member access and invocation alike as a `selector` after
  * the identifier. Reading a field, or calling a method on its value, is no
  * call of the field's name. */
@@ -10164,6 +11197,38 @@ static const CBMDefinition *find_def_by_name(CBMFileResult *r, const char *name)
         }
     }
     return NULL;
+}
+
+/* Grouped `var ( ... )` nests its specs under var_spec_list; they were skipped,
+ * so only single-spec vars and const groups got a Variable. */
+TEST(go_grouped_var_specs_mint_variables) {
+    CBMFileResult *r = extract("package main\n" /* 1 */
+                               "var (\n"        /* 2 */
+                               "\tA = 1\n"      /* 3 */
+                               "\tB = \"x\"\n"  /* 4 */
+                               ")\n"            /* 5 */
+                               "const (\n"      /* 6 */
+                               "\tC = 1\n"      /* 7 */
+                               "\tD = 2\n"      /* 8 */
+                               ")\n"            /* 9 */
+                               "var E = 3\n",   /* 10 */
+                               CBM_LANG_GO, "t", "vars.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const struct {
+        const char *name;
+        int line;
+    } want[] = {{"A", 3}, {"B", 4}, {"C", 7}, {"D", 8}, {"E", 10}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMDefinition *d = find_def_by_name(r, want[i].name);
+        ASSERT_NOT_NULL(d);
+        ASSERT_STR_EQ(d->label, "Variable");
+        ASSERT_EQ(d->start_line, want[i].line);
+        ASSERT_EQ(d->end_line, want[i].line);
+    }
+    ASSERT_EQ(count_defs_with_label(r, "Variable"), 5);
+    cbm_free_result(r);
+    PASS();
 }
 
 static int decorators_contain(const CBMDefinition *d, const char *needle) {
@@ -21333,6 +22398,7 @@ SUITE(extraction) {
     RUN_TEST(go_function);
     RUN_TEST(go_struct);
     RUN_TEST(go_interface);
+    RUN_TEST(go_grouped_var_specs_mint_variables);
     RUN_TEST(zig_function);
     RUN_TEST(c_function);
     RUN_TEST(c_function_return_type_preserves_pointer_and_qualifier);
@@ -21351,6 +22417,7 @@ SUITE(extraction) {
     RUN_TEST(python_annotated_instance_fields_exported_issue1277);
     RUN_TEST(python_type_checking_imports_flagged_issue1277);
     RUN_TEST(python_type_checking_rebound_in_else_unrecorded_issue1277);
+    RUN_TEST(python_function_local_imports_flagged_issue2285);
     RUN_TEST(js_function);
     RUN_TEST(js_class);
     RUN_TEST(ts_function);
@@ -21385,6 +22452,8 @@ SUITE(extraction) {
     RUN_TEST(haskell_escaped_char_does_not_swallow_primed_def);
     RUN_TEST(haskell_escaped_char_list_lexes_each_literal);
     RUN_TEST(ocaml_function);
+    RUN_TEST(ocaml_module_scope);
+    RUN_TEST(ocaml_let_rec_marks_definition);
     RUN_TEST(erlang_function);
 
     /* Markup/Config */
@@ -21411,6 +22480,11 @@ SUITE(extraction) {
 
     /* v0.5 expansion */
     RUN_TEST(fsharp_function);
+    RUN_TEST(fsharp_type_members);
+    RUN_TEST(fsharp_type_many_members);
+    RUN_TEST(fsharp_auto_property_named_by_property);
+    RUN_TEST(fsharp_member_local_helper_is_extracted);
+    RUN_TEST(fsharp_auto_property_with_call_initializer_named_by_property);
     RUN_TEST(julia_function);
     RUN_TEST(elm_function);
     RUN_TEST(nix_function);
@@ -21465,9 +22539,12 @@ SUITE(extraction) {
     RUN_TEST(swift_labeled_call_string_arg_issue1892);
     RUN_TEST(objc_interface);
     RUN_TEST(objc_implementation);
+    RUN_TEST(objc_impl_methods_past_16_if_block);
+    RUN_TEST(member_iter_conditional_depth_past_16);
     RUN_TEST(dart_top_level_function);
     RUN_TEST(dart_def_range_covers_body);
     RUN_TEST(dart_member_access_is_not_a_call_issue3074);
+    RUN_TEST(go_sarama_consumer_group_id_is_not_a_topic_issue2539);
     RUN_TEST(rust_enum);
     RUN_TEST(zig_struct);
     RUN_TEST(cpp_function);

@@ -28,6 +28,7 @@
 #include "rust_lsp.h"
 #include "lsp_work.h"
 #include "rust_cargo.h"
+#include "../../../src/foundation/arena.h"
 #include "../../../src/foundation/mem_core.h"
 #include "../helpers.h"
 #include <ctype.h>
@@ -548,6 +549,52 @@ static const char *rust_canonical_impl_trait(CBMArena *arena, const RustTraitNam
         }
     }
     return rust_trait_name_index_lookup(index, suffix);
+}
+
+/* `text` past a leading `word`, or `text` itself when it does not start so. */
+static const char *rust_skip_word(const char *text, const char *word) {
+    size_t len = strlen(word);
+    return strncmp(text, word, len) == 0 ? text + len : text;
+}
+
+/* The last segment of an impl's trait as written, kept only for a trait the
+ * registry cannot name: `std::iter::FromIterator<u32>` -> `FromIterator`. A
+ * `dyn `/`impl ` prefix and generic arguments are dropped; `::` and `.` both
+ * separate. NULL when nothing is left, and NULL when a registered trait ends
+ * in the same segment (unique or ambiguous in `index`): canonicalization then
+ * failed for another reason, such as two project modules declaring that
+ * trait, and the leaf could stand for a trait the impl does not name. NULL as
+ * well when the impl's trait was canonicalized (`impl_trait_qn`). The probe
+ * copy lives in `scratch`; only a kept leaf is copied into `arena`. */
+static const char *rust_impl_trait_leaf(CBMArena *arena, CBMArena *scratch,
+                                        const RustTraitNameIndex *index, const char *impl_trait_qn,
+                                        const char *raw_trait) {
+    if (impl_trait_qn || !arena || !scratch || !index || !raw_trait) {
+        return NULL;
+    }
+    while (isspace((unsigned char)*raw_trait)) {
+        raw_trait++;
+    }
+    raw_trait = rust_skip_word(rust_skip_word(raw_trait, "dyn "), "impl ");
+    const char *start = raw_trait;
+    const char *end = raw_trait;
+    while (*end && *end != '<' && !isspace((unsigned char)*end)) {
+        bool separator = *end == ':' || *end == '.';
+        end++;
+        if (separator) {
+            start = end;
+        }
+    }
+    if (end <= start) {
+        return NULL;
+    }
+    size_t len = (size_t)(end - start);
+    const char *probe = cbm_arena_strndup(scratch, start, len);
+    if (!probe || cbm_idxmemo_get(&index->unique, probe) >= 0 ||
+        cbm_idxmemo_get(&index->ambiguous, probe) >= 0) {
+        return NULL;
+    }
+    return cbm_arena_strndup(arena, start, len);
 }
 
 static void rust_registered_type_add_embedded(CBMArena *arena, CBMRegisteredType *type,
@@ -4307,6 +4354,147 @@ static void rust_emit_unresolved_call(RustLSPContext *ctx, const char *expr_text
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
 }
 
+/* UFCS passes the receiver as one leading argument; a QN's segments are
+ * joined by one `.`; an arity is unknown without a registered signature. */
+enum { RUST_UFCS_RECEIVER_ARGS = 1, RUST_QN_SEPARATOR_LEN = 1, RUST_PARAMS_UNKNOWN = -1 };
+
+/* Declared parameters of a registered Rust function (self excluded), or
+ * RUST_PARAMS_UNKNOWN when no signature was registered. */
+static int rust_signature_param_count(const CBMType *signature) {
+    if (!signature || signature->kind != CBM_TYPE_FUNC) {
+        return RUST_PARAMS_UNKNOWN;
+    }
+    if (!signature->data.func.param_types) {
+        return 0;
+    }
+    int count = 0;
+    while (signature->data.func.param_types[count]) {
+        count++;
+    }
+    return count;
+}
+
+/* The first real argument of a UFCS call (comments and attributes skipped)
+ * and the number of real arguments. */
+static int rust_ufcs_args(TSNode args_node, TSNode *receiver) {
+    int arg_count = 0;
+    uint32_t child_count = ts_node_named_child_count(args_node);
+    for (uint32_t i = 0; i < child_count; i++) {
+        TSNode arg = ts_node_named_child(args_node, i);
+        const char *kind = ts_node_type(arg);
+        if (strstr(kind, "comment") || strcmp(kind, "attribute_item") == 0) {
+            continue;
+        }
+        if (arg_count == 0) {
+            *receiver = arg;
+        }
+        arg_count++;
+    }
+    return arg_count;
+}
+
+/* The QN of the type an expression evaluates to, references and pointers
+ * peeled (`&mut File` -> File). NULL when it is not a named type. */
+static const char *rust_receiver_type_qn(RustLSPContext *ctx, TSNode receiver) {
+    const CBMType *type = rust_eval_expr_type(ctx, receiver);
+    while (type && (type->kind == CBM_TYPE_REFERENCE || type->kind == CBM_TYPE_POINTER)) {
+        type =
+            type->kind == CBM_TYPE_REFERENCE ? type->data.reference.elem : type->data.pointer.elem;
+    }
+    if (type && type->kind == CBM_TYPE_NAMED) {
+        return type->data.named.qualified_name;
+    }
+    if (type && type->kind == CBM_TYPE_TEMPLATE) {
+        return type->data.template_type.template_name;
+    }
+    return NULL;
+}
+
+/* Does a receiver type's method come from an impl of the trait the UFCS path
+ * names, with a self method's arity? The trait identity is the impl's
+ * canonical trait QN when it has one, else its written trait leaf. */
+static bool rust_external_trait_impl_matches(const CBMRegisteredFunc *candidate,
+                                             const char *trait_qn, const char *trait_leaf,
+                                             int arg_count) {
+    if (!candidate->qualified_name ||
+        ((unsigned)candidate->flags & (unsigned)CBM_FUNC_FLAG_RUST_TRAIT_IMPL) == 0U) {
+        return false;
+    }
+    bool same_trait =
+        candidate->impl_trait_qn
+            ? strcmp(candidate->impl_trait_qn, trait_qn) == 0
+            : candidate->impl_trait_leaf && strcmp(candidate->impl_trait_leaf, trait_leaf) == 0;
+    return same_trait &&
+           rust_signature_param_count(candidate->signature) == arg_count - RUST_UFCS_RECEIVER_ARGS;
+}
+
+/* #3404: `std::os::unix::io::AsRawFd::as_raw_fd(self)` names a trait the
+ * registry does not hold (std or a dependency), so the trait lookups find
+ * nothing. UFCS passes the receiver as the first argument: when its type is a
+ * project type, that type's own impl of the method is the target (tokio's
+ * `impl AsRawFd for File`). Such an impl carries no trait QN (its trait is
+ * unregistered), so three facts stand in for the trait's identity: the method
+ * comes from a trait impl, never an inherent one; the trait's last segment as
+ * the impl wrote it equals the path's (`AsRawFd`), so a module or type head
+ * (`toml::ser::to_string(&cfg)`, `ext::Value::f(x)`) or another trait never
+ * reaches it, and an aliased `use .. as X` impl misses; and its arity is a self
+ * method's (declared parameters, self excluded, are the arguments minus the
+ * receiver). An associated function takes its first argument as a parameter,
+ * so `FromIterator::from_iter(bag)` never binds to `Bag::from_iter`. One
+ * distinct target or none. */
+static const CBMRegisteredFunc *rust_external_trait_ufcs_target(RustLSPContext *ctx,
+                                                                const char *trait_qn,
+                                                                const char *method_name,
+                                                                TSNode args_node) {
+    if (!ctx || !ctx->registry || !trait_qn || !method_name || ts_node_is_null(args_node)) {
+        return NULL;
+    }
+    TSNode receiver = args_node;
+    int arg_count = rust_ufcs_args(args_node, &receiver);
+    const char *type_qn = arg_count > 0 ? rust_receiver_type_qn(ctx, receiver) : NULL;
+    if (!type_qn) {
+        return NULL;
+    }
+    const char *last_dot = strrchr(trait_qn, '.');
+    const char *trait_leaf = last_dot ? last_dot + RUST_QN_SEPARATOR_LEN : trait_qn;
+    const CBMRegisteredFunc *found = NULL;
+    for (const CBMTypeRegistry *link = ctx->registry; link; link = link->fallback) {
+        CBMMethodIter it;
+        cbm_registry_methods(link, type_qn, method_name, &it);
+        for (int index; (index = cbm_method_iter_next(&it)) >= 0;) {
+            const CBMRegisteredFunc *candidate = &link->funcs[index];
+            if (!rust_external_trait_impl_matches(candidate, trait_qn, trait_leaf, arg_count)) {
+                continue;
+            }
+            if (found && strcmp(found->qualified_name, candidate->qualified_name) != 0) {
+                return NULL;
+            }
+            found = candidate;
+        }
+    }
+    return found;
+}
+
+/* #3404: emit the external-trait UFCS edge for `Trait::method(recv, ..)` when
+ * the head is no registered type and is rooted in std or a dependency.
+ * Returns true when it emitted. */
+static bool rust_try_external_trait_ufcs(RustLSPContext *ctx, const CBMRegisteredType *head_t,
+                                         const char *head, const char *short_name,
+                                         TSNode args_node) {
+    if (head_t ||
+        !cbm_cargo_qn_root_is_external((const CBMCargoManifest *)ctx->cargo_manifest, head)) {
+        return false;
+    }
+    const CBMRegisteredFunc *impl_m =
+        rust_external_trait_ufcs_target(ctx, head, short_name, args_node);
+    if (!impl_m) {
+        return false;
+    }
+    rust_emit_resolved_call(ctx, impl_m->qualified_name, "lsp_trait_ufcs",
+                            CBM_RUST_CONF_TRAIT_SOLE);
+    return true;
+}
+
 /* Entry hook implementation: classify a call_expression and emit the best
  * edge we can. The wrapper below establishes the exact original occurrence
  * for every return path through this function. */
@@ -4585,6 +4773,11 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
                                         CBM_RUST_CONF_TRAIT_SOLE);
                 return;
             }
+            /* #3404: UFCS through a trait the registry does not hold
+             * (`std::os::unix::io::AsRawFd::as_raw_fd(self)`). */
+            if (rust_try_external_trait_ufcs(ctx, head_t, head, short_name, args_node)) {
+                return;
+            }
         }
 
         const char *tail = strrchr(path, ':');
@@ -4649,8 +4842,17 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
          * QN starts with the current crate prefix. This gives `mod
          * foo; use foo::bar; bar()` a chance to resolve when the
          * intermediate module wasn't tracked through an explicit
-         * use-map entry. */
-        if (!assoc_call && tail && *tail && ctx->module_qn) {
+         * use-map entry.
+         *
+         * A short name is not evidence that the target is local when the
+         * path is rooted in a crate the project does not define: `std::path::
+         * absolute(p)` must not bind to a local `fn absolute`. Paths whose head
+         * is an untracked INTERNAL module are canonicalised to a root that is
+         * neither a std root nor a declared dependency, so they keep this
+         * fallback. */
+        const bool external_root = cbm_cargo_qn_root_is_external(
+            (const CBMCargoManifest *)ctx->cargo_manifest, qn);
+        if (!assoc_call && !external_root && tail && *tail && ctx->module_qn) {
             /* Crate prefix is the first dotted segment of module_qn after
              * the project name, but for simplicity we just match on
              * "starts with first dot-segment". */
@@ -4686,7 +4888,8 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
         }
 
         /* Last-ditch: emit with the resolved path. */
-        rust_emit_unresolved_call(ctx, qn, "function_not_in_registry");
+        rust_emit_unresolved_call(ctx, qn,
+                                  external_root ? "external_crate_path" : "function_not_in_registry");
         return;
     }
 }
@@ -5916,6 +6119,8 @@ static void rust_build_local_registry_with_scratch(CBMArena *arena, CBMArena *bu
                 rf.flags |= CBM_FUNC_FLAG_RUST_TRAIT_IMPL;
                 rf.impl_trait_qn = rust_canonical_impl_trait(build_scratch, &trait_names,
                                                              d->impl_trait, module_qn);
+                rf.impl_trait_leaf = rust_impl_trait_leaf(arena, build_scratch, &trait_names,
+                                                          rf.impl_trait_qn, d->impl_trait);
             }
 
             /* Build FUNC sig from return_types / param_types. */
@@ -6667,6 +6872,8 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
                 rf.flags |= CBM_FUNC_FLAG_RUST_TRAIT_IMPL;
                 rf.impl_trait_qn =
                     rust_canonical_impl_trait(&build_scratch, &trait_names, d->trait_qn, def_mod);
+                rf.impl_trait_leaf = rust_impl_trait_leaf(arena, &build_scratch, &trait_names,
+                                                          rf.impl_trait_qn, d->trait_qn);
             }
 
             /* Build sig from return_types text. */

@@ -451,6 +451,13 @@ typedef struct CBMDefTypeFacts {
 #define CBM_PROP_TYPED_ONLY "typed_only"
 #define CBM_TYPED_ONLY_TRUE "true"
 
+/* OCaml: a `let rec` definition (a `rec` token in its value_definition) sees
+ * its own name in its body; set to "true" in its node's properties, absent
+ * otherwise. The registry's enclosing-module step binds a self-call of such a
+ * definition to itself, and a self-call of any other to an outer binding. */
+#define CBM_PROP_OCAML_REC "rec"
+#define CBM_OCAML_REC_TRUE "true"
+
 /* Argument captured from a call expression */
 typedef struct {
     const char *expr;      // raw expression text ("payload.info", "MY_URL", "'hello'")
@@ -593,9 +600,8 @@ typedef struct {
     const char **trailing_closure_labels;
 } CBMCall;
 
-// What an import statement names, when the syntax says so. Only PHP's
-// `use function` / `use const` set a non-default kind today: they name a
-// namespace MEMBER, so they must never be mapped to a class file (#1186).
+// Syntax-specific import kinds. PHP's `use function` / `use const` name
+// namespace members and must never be mapped to a class file (#1186).
 typedef enum {
     CBM_IMPORT_KIND_DEFAULT = 0, // module / class / namespace (language default)
     CBM_IMPORT_KIND_FUNCTION,    // PHP `use function A\b`
@@ -604,6 +610,7 @@ typedef enum {
     /* JS `const { m, n: c } = require('./x')` (flat, relative; #3406): one row per
      * name, CBMImport.member is the exported m or n; the module row is kept. */
     CBM_IMPORT_KIND_REQUIRE_MEMBER,
+    CBM_IMPORT_KIND_HTML_URL, // HTML src/href attribute, not an inline JS import
 } CBMImportKind;
 
 typedef struct {
@@ -624,6 +631,8 @@ typedef struct {
     bool is_default;         // ES default import (`import X from "Y"`), JS/TS only (#1916)
     bool type_checking_only; // Python: inside a module-level `if TYPE_CHECKING:` block --
                              // binds the name for annotations, never at runtime (#1277)
+    bool function_scope;     // Python: inside a def body -- binds the name in that
+                             // function's scope only, never in the module's (#2285)
     CBMImportKind kind;      // syntax-specific import kind, when needed for resolution
                              // (CBM_IMPORT_KIND_REQUIRE_MEMBER: bound at the call, not by name)
     /* The shared cross-file layer's view of the row (site_bind.h), in this
@@ -645,13 +654,15 @@ enum {
     CBM_VIS_NAMED = 2, /* local_name is module_path */
 };
 
-/* True when an import binds its local name at runtime. A Python import under
- * `if TYPE_CHECKING:` exists for annotations only: a call through that name
- * cannot happen, so no CALLS import map may bind it (an import_map edge
+/* True when an import binds its local name in the module scope at runtime. A
+ * Python import under `if TYPE_CHECKING:` exists for annotations only: a call
+ * through that name cannot happen. A Python import inside a def binds a local
+ * of that function only: a call elsewhere in the file never goes through it.
+ * Either way no file-wide CALLS import map may bind it (an import_map edge
  * through it would be fabricated by construction). THE one rule every CALLS
- * import-map builder applies. */
+ * import-map builder applies; the Python LSP binds both where they stand. */
 static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
-    return imp && !imp->type_checking_only;
+    return imp && !imp->type_checking_only && !imp->function_scope;
 }
 
 /* Content-only ordered Python namespace facts; no resolved target identities.
