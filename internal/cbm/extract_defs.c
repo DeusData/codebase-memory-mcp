@@ -8817,6 +8817,69 @@ static void tf_names_node(tf_names_t *b, TSNode node, const char *source) {
     }
 }
 
+/* A type parameter's name when the grammar gives it no `name` field: its
+ * first type_identifier or identifier child. An unnamed parameter with a
+ * default (`template <class = Foo>`) has none: that child is the default
+ * type, which read as the name made Box<Bar> substitute Bar for Foo. */
+TSNode cbm_type_param_child_name(TSNode param) {
+    if (!ts_node_is_null(ts_node_child_by_field_name(param, TS_FIELD("default_type")))) {
+        return (TSNode){0};
+    }
+    uint32_t n = ts_node_named_child_count(param);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode ch = ts_node_named_child(param, i);
+        const char *k = ts_node_type(ch);
+        if (strcmp(k, "type_identifier") == 0 || strcmp(k, "identifier") == 0) {
+            return ch;
+        }
+    }
+    return (TSNode){0};
+}
+
+/* A template parameter list's names in declaration order, '|'-joined, or NULL.
+ * A parameter of a kind in `param_kinds` is named by its `name` field (or
+ * cbm_type_param_child_name); any other parameter, or an unnamed one, is
+ * `unnamed`, so positions stay aligned with explicit arguments
+ * (`f<3, Foo>()` binds Foo to the second name). */
+static const char *cpp_type_param_list_names(CBMArena *a, TSNode list, const char *source,
+                                             const char **param_kinds, const char *unnamed) {
+    tf_names_t b = {.a = a};
+    uint32_t n = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode param = ts_node_named_child(list, i);
+        if (ts_node_is_extra(param)) {
+            continue;
+        }
+        bool typed = cbm_kind_in_set(param, param_kinds);
+        TSNode name = typed ? ts_node_child_by_field_name(param, TS_FIELD("name")) : (TSNode){0};
+        if (typed && ts_node_is_null(name)) {
+            name = cbm_type_param_child_name(param);
+        }
+        if (!ts_node_is_null(name)) {
+            tf_names_node(&b, name, source);
+        } else if (unnamed) {
+            tf_names_add(&b, unnamed, strlen(unnamed));
+        }
+    }
+    return b.len ? b.buf : NULL;
+}
+
+/* C/C++: the parameter names of the template header directly around a def
+ * (`template <class TARGET> TARGET &Cast()`), "?" for a non-type or unnamed
+ * one; NULL outside a template. */
+static const char *cpp_template_param_names(CBMArena *a, TSNode node, const char *source) {
+    static const char *param_kinds[] = {"type_parameter_declaration",
+                                        "optional_type_parameter_declaration",
+                                        "variadic_type_parameter_declaration", NULL};
+    TSNode decl =
+        strcmp(ts_node_type(node), "template_declaration") == 0 ? node : ts_node_parent(node);
+    if (ts_node_is_null(decl) || strcmp(ts_node_type(decl), "template_declaration") != 0) {
+        return NULL;
+    }
+    TSNode params = ts_node_child_by_field_name(decl, TS_FIELD("parameters"));
+    return cpp_type_param_list_names(a, params, source, param_kinds, "?");
+}
+
 enum { TF_BIND_DEPTH = 64 }; /* statement and pattern nesting the binders follow */
 
 /* Go: `[K comparable, V any]` declares K and V (every `name` of every
@@ -9675,6 +9738,8 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def_set_type_params(a, &def, kotlin_type_param_names(a, node, ctx->source));
     } else if (ctx->language == CBM_LANG_OCAML) {
         ocaml_mark_rec(a, &def, node);
+    } else if (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) {
+        def_set_type_params(a, &def, cpp_template_param_names(a, node, ctx->source));
     }
 
     // Rust: cfg-gated twins (#[cfg(windows)] fn f / #[cfg(not(windows))] fn f)
@@ -12299,6 +12364,8 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
         def_set_type_params(a, &def, java_type_param_names(a, child, ctx->source));
     } else if (ctx->language == CBM_LANG_KOTLIN) {
         def_set_type_params(a, &def, kotlin_type_param_names(a, child, ctx->source));
+    } else if (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) {
+        def_set_type_params(a, &def, cpp_template_param_names(a, child, ctx->source));
     }
     const char *client_path = NULL;
     const char *client_method = NULL;
@@ -12557,6 +12624,11 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
                 continue;
             }
             method_node = def;
+        }
+        uint32_t template_parts = ts_node_named_child_count(child);
+        if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
+            strcmp(ts_node_type(child), "template_declaration") == 0 && template_parts > 0) {
+            method_node = ts_node_named_child(child, template_parts - 1);
         }
 
         // TS/JS class-field arrow functions: `handleClick = () => {...}` is a

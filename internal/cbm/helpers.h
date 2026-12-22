@@ -242,6 +242,7 @@ TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang);
 // (call-scope) extractor computes the SAME class-qualified enclosing QN as the
 // def extractor — drift dropped the class qualifier from in-body calls (#554/#621).
 char *cbm_cpp_out_of_line_parent_class(CBMArena *a, TSNode node, const char *source);
+TSNode cbm_type_param_child_name(TSNode param);
 
 TSNode cbm_cpp_class_template_scope(TSNode scope, const char *source);
 
