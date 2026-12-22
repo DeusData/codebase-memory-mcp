@@ -140,17 +140,62 @@ smoke_go() {
         ran go "$dir/install.log" "$rc"
         return
     fi
-    # The first run downloads the binary into the wrapper's cache.
-    isolated "$dir" "$dir/codebase-memory-mcp$EXE" --version >"$dir/run.log" 2>&1 || rc=$?
+    local py=""
+    if command -v python3 >/dev/null 2>&1; then
+        py=python3
+    elif command -v python >/dev/null 2>&1; then
+        py=python
+    else
+        missing go "Python 3 (outer hang guard)"
+        return
+    fi
+    # The first run downloads the binary. The outer guard diagnoses hangs;
+    # the verifier itself waits for the binary's exit, regardless of runner speed.
+    isolated "$dir" "$py" "$ROOT/scripts/smoke-wrapper-run.py" "$dir/codebase-memory-mcp$EXE" --version >"$dir/run.log" 2>&1 || rc=$?
     ran go "$dir/run.log" "$rc"
 }
 
-for wrapper in "${WRAPPERS[@]}"; do
-    case "$wrapper" in
-        npm) smoke_npm ;;
-        pypi) smoke_pypi ;;
-        go) smoke_go ;;
-        *) echo "unknown wrapper: $wrapper" >&2; exit 2 ;;
-    esac
-done
+# Each wrapper uses its own isolated workdir ($WORK/<name>) and talks to the
+# multi-threaded smoke fixture server; run them concurrently when multiple
+# wrappers are selected.
+if [ "${#WRAPPERS[@]}" -le 1 ]; then
+    for wrapper in "${WRAPPERS[@]}"; do
+        case "$wrapper" in
+            npm) smoke_npm ;;
+            pypi) smoke_pypi ;;
+            go) smoke_go ;;
+            *) echo "unknown wrapper: $wrapper" >&2; exit 2 ;;
+        esac
+    done
+else
+    PIDS=()
+    NAMES=()
+    for wrapper in "${WRAPPERS[@]}"; do
+        case "$wrapper" in
+            npm|pypi|go) ;;
+            *) echo "unknown wrapper: $wrapper" >&2; exit 2 ;;
+        esac
+    done
+    for wrapper in "${WRAPPERS[@]}"; do
+        (
+            FAILED=0
+            case "$wrapper" in
+                npm) smoke_npm ;;
+                pypi) smoke_pypi ;;
+                go) smoke_go ;;
+            esac
+            exit "$FAILED"
+        ) >"$WORK/$wrapper.out" 2>&1 &
+        PIDS+=("$!")
+        NAMES+=("$wrapper")
+    done
+    for i in "${!PIDS[@]}"; do
+        wrc=0
+        wait "${PIDS[$i]}" || wrc=$?
+        cat "$WORK/${NAMES[$i]}.out"
+        if [ "$wrc" -ne 0 ]; then
+            FAILED=1
+        fi
+    done
+fi
 exit "$FAILED"

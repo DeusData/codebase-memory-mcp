@@ -151,20 +151,27 @@ TEST(gic_a_semantics_and_legacy_parity) {
         {"**/build", "a/b/build", true, 1, CBM_IGNORE_IGNORED},
         {"a/**/b", "a/b", false, 1, CBM_IGNORE_IGNORED},
         {"logs/**", "logs/a/b", false, 1, CBM_IGNORE_IGNORED},
-        {"a**b", "a/x/b", false, 1, CBM_IGNORE_IGNORED},
+        {"a**b", "axxb", false, 1, CBM_IGNORE_IGNORED},
+        {"a**b", "a/x/b", false, 1, CBM_IGNORE_NO_OPINION},
+        {"a/***/b", "a/x/y/b", false, 1, CBM_IGNORE_IGNORED},
         {"/a*b", "a/x/b", false, 1, CBM_IGNORE_NO_OPINION},
         {"file?.txt", "file12.txt", false, 1, CBM_IGNORE_NO_OPINION},
         {"file[0-9].txt", "file3.txt", false, 1, CBM_IGNORE_IGNORED},
-        {"[a", "a", false, 1, CBM_IGNORE_IGNORED},
+        /* An unterminated class must not hide a matching source path. */
+        {"[a", "a", false, 1, CBM_IGNORE_NO_OPINION},
+        {"[a-z", "m", false, 1, CBM_IGNORE_NO_OPINION},
+        {"[!abc", "z", false, 1, CBM_IGNORE_NO_OPINION},
+        {"[^abc", "z", false, 1, CBM_IGNORE_NO_OPINION},
+        {"*\n![abc", "a", false, 2, CBM_IGNORE_IGNORED},
         {"[]", "a", false, 1, CBM_IGNORE_NO_OPINION},
         {"[!]", "z", false, 1, CBM_IGNORE_IGNORED},
         {"[^a]", "a", false, 1, CBM_IGNORE_NO_OPINION},
         {"src[.-0]test.c", "src/test.c", false, 1, CBM_IGNORE_NO_OPINION},
         {"src[!x]test.c", "src/test.c", false, 1, CBM_IGNORE_NO_OPINION},
         {"src[/]test.c", "src/test.c", false, 1, CBM_IGNORE_NO_OPINION},
-        {"\\#literal", "\\#literal", false, 1, CBM_IGNORE_IGNORED},
-        {"\\!literal", "!literal", false, 1, CBM_IGNORE_NO_OPINION},
-        {"tail\\ \t\r\n", "tail\\", false, 1, CBM_IGNORE_IGNORED},
+        {"\\#literal", "#literal", false, 1, CBM_IGNORE_IGNORED},
+        {"\\!literal", "!literal", false, 1, CBM_IGNORE_IGNORED},
+        {"tail\\ \t\r\n", "tail ", false, 1, CBM_IGNORE_IGNORED},
         {"/x", "./x", false, 1, CBM_IGNORE_NO_OPINION},
         {"a/b", "a//b", false, 1, CBM_IGNORE_NO_OPINION},
         {"\x80", "\x80", false, 1, CBM_IGNORE_IGNORED},
@@ -624,7 +631,7 @@ static bool gic_max_depth_boundary(void) {
 }
 
 TEST(gic_e_depth_attempt_and_no_partial_decision) {
-    const gic_semantic ordinary = {"a**Z", "a/x/Z", false, 1, CBM_IGNORE_IGNORED};
+    const gic_semantic ordinary = {"a**Z", "axxZ", false, 1, CBM_IGNORE_IGNORED};
     ASSERT_TRUE(gic_semantic_one(&ordinary));
     ASSERT_TRUE(gic_max_depth_boundary());
     ASSERT_TRUE(gic_depth_case(2, false));

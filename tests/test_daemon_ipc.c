@@ -53,8 +53,18 @@
 #include <unistd.h>
 #ifdef __linux__
 #include <sched.h> /* #1830 userns real smoke: unshare(CLONE_NEWUSER). */
+#if defined(__has_include) && __has_include(<linux/landlock.h>)
+#include <linux/landlock.h> /* #3014 Landlock real smoke. */
+#include <sys/prctl.h>
+#include <sys/syscall.h>
+#if defined(SYS_landlock_create_ruleset) && defined(SYS_landlock_add_rule) && \
+    defined(SYS_landlock_restrict_self)
+#define IPC_TEST_HAS_LANDLOCK 1
+#endif
+#endif
 #endif
 #ifdef __APPLE__
+#include <mach-o/dyld.h>
 #include <membership.h>
 #include <sys/acl.h>
 #endif
@@ -2313,6 +2323,62 @@ TEST(daemon_ipc_listener_touch_detects_lost_runtime_files) {
 #endif
 }
 
+TEST(daemon_ipc_listener_touch_detects_lost_socket_names) {
+#ifdef _WIN32
+    SKIP_PLATFORM("published socket hard links are POSIX behavior");
+#else
+    enum { INTACT, UNLINK_BOTH, UNLINK_ANCHOR, REPLACE_SOCKET };
+    static const char key[] = "2178a2178a2178a1";
+    for (int scenario = INTACT; scenario <= REPLACE_SOCKET; scenario++) {
+        char parent[TEST_PATH_CAP];
+        char runtime_dir[TEST_PATH_CAP];
+        ASSERT_TRUE(ipc_test_parent_new(parent, "socket-touch"));
+        cbm_daemon_ipc_endpoint_t *endpoint = cbm_daemon_ipc_endpoint_new(key, parent);
+        ASSERT_TRUE(endpoint != NULL);
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+        cbm_daemon_ipc_listener_t *listener = cbm_daemon_ipc_listen(endpoint);
+        ASSERT_TRUE(listener != NULL);
+        int dir_fd = open(runtime_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        ASSERT_TRUE(dir_fd >= 0);
+        const char *socket_name = "cbm-2178a2178a2178a1.sock";
+        const char *anchor_name = "cbm-2178a2178a2178a1.anc";
+        const char *marker_name = "cbm-2178a2178a2178a1.sock.identity";
+        if (scenario == UNLINK_BOTH || scenario == REPLACE_SOCKET) {
+            ASSERT_EQ(unlinkat(dir_fd, socket_name, 0), 0);
+        }
+        if (scenario == UNLINK_BOTH || scenario == UNLINK_ANCHOR) {
+            ASSERT_EQ(unlinkat(dir_fd, anchor_name, 0), 0);
+        }
+        if (scenario == REPLACE_SOCKET) {
+            int fd = openat(dir_fd, socket_name, O_CREAT | O_EXCL | O_WRONLY, 0600);
+            ASSERT_TRUE(fd >= 0);
+            ASSERT_EQ(close(fd), 0);
+        }
+        ASSERT_EQ(cbm_daemon_ipc_listener_touch(listener, NULL), scenario == INTACT ? 1 : 0);
+        if (scenario == INTACT) {
+            cbm_daemon_ipc_connection_t *client = cbm_daemon_ipc_connect(endpoint, 500);
+            ASSERT_TRUE(client != NULL);
+            cbm_daemon_ipc_connection_close(client);
+        }
+        cbm_daemon_ipc_listener_close(listener);
+        if (scenario == INTACT) {
+            const char *names[] = {socket_name, anchor_name, marker_name};
+            struct stat status;
+            for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+                int rc = fstatat(dir_fd, names[i], &status, AT_SYMLINK_NOFOLLOW);
+                int lookup_errno = errno;
+                ASSERT_EQ(rc, -1);
+                ASSERT_EQ(lookup_errno, ENOENT);
+            }
+        }
+        (void)close(dir_fd);
+        cbm_daemon_ipc_endpoint_free(endpoint);
+        ipc_test_remove_tree(runtime_dir, parent);
+    }
+    PASS();
+#endif
+}
+
 TEST(daemon_ipc_lifetime_reservation_transfers_without_unlock_window) {
     static const char key[] = "1029384756abcdef";
     char parent[TEST_PATH_CAP] = {0};
@@ -4023,11 +4089,16 @@ TEST(daemon_ipc_posix_record_publication_windows_recover_from_crash) {
         cbm_daemon_ipc_posix_publication_stage_t stage;
         bool marker;
         bool linked;
+        bool renumber;
     } cases[] = {
-        {CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_TEMP_SYNCED, false, false},
-        {CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_RECORD_LINKED, false, true},
-        {CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_TEMP_SYNCED, true, false},
-        {CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_RECORD_LINKED, true, true},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_TEMP_SYNCED, false, false, false},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_RECORD_LINKED, false, true, false},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_TEMP_SYNCED, true, false, false},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_RECORD_LINKED, true, true, false},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_TEMP_SYNCED, false, false, true},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_RECORD_LINKED, false, true, true},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_TEMP_SYNCED, true, false, true},
+        {CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_RECORD_LINKED, true, true, true},
     };
     bool case_ok[sizeof(cases) / sizeof(cases[0])] = {0};
 
@@ -4108,6 +4179,20 @@ TEST(daemon_ipc_posix_record_publication_windows_recover_from_crash) {
                 ? lstat(pending_path, &pending_status) == 0 && S_ISREG(pending_status.st_mode) &&
                       pending_status.st_nlink == 1
                 : lstat(identity_path, &marker_status) != 0 && errno == ENOENT;
+
+        if (cases[index].renumber && temp_found && preceding_record_shape) {
+            const char *records[] = {temp_path, cases[index].marker ? pending_path : NULL};
+            for (size_t record = 0; record < 2 && records[record]; record++) {
+                int fd = open(records[record], O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+                ASSERT_GT(fd, -1);
+                unsigned char device_byte;
+                ASSERT_EQ(pread(fd, &device_byte, 1, 8), 1);
+                device_byte ^= 1;
+                ASSERT_EQ(pwrite(fd, &device_byte, 1, 8), 1);
+                ASSERT_EQ(fsync(fd), 0);
+                ASSERT_EQ(close(fd), 0);
+            }
+        }
 
         int startup_result =
             crashed ? cbm_daemon_ipc_startup_lock_try_acquire(endpoint, &startup) : -1;
@@ -5394,6 +5479,462 @@ TEST(daemon_ipc_posix_private_directory_rejects_world_writable_ancestor) {
     PASS();
 }
 
+/* #3014: a process confined by Landlock that may not list "/", or any other
+ * ancestor of its private directory, must still be able to secure that
+ * directory. The walk used to open every ancestor O_RDONLY|O_DIRECTORY, which
+ * Landlock counts as listing, so it failed at "/" in any sandbox that handles
+ * LANDLOCK_ACCESS_FS_READ_DIR without granting it on the root; the daemon then
+ * exited with "could not load saved runtime settings".
+ *
+ * The child handles READ_DIR only and is granted it beneath this test's own
+ * parent directory, then creates and secures a private directory below it.
+ * Exit protocol, as the userns smoke: 0 secured, 1 refused, 2 Landlock is not
+ * available in this kernel, 3 the harness could not build its sandbox. */
+TEST(daemon_ipc_linux_private_directory_secures_inside_landlock_issue3014) {
+#ifdef IPC_TEST_HAS_LANDLOCK
+    char parent[TEST_PATH_CAP] = {0};
+    char cache[TEST_PATH_CAP] = {0};
+    bool paths_ok = false;
+    if (ipc_test_parent_new(parent, "private-cache-landlock")) {
+        int cache_written = snprintf(cache, sizeof(cache), "%s/cache", parent);
+        paths_ok = cache_written > 0 && cache_written < (int)sizeof(cache);
+    }
+    if (!paths_ok) {
+        ipc_test_remove_flat_dir(parent);
+        FAIL("could not create the Landlock smoke's parent directory");
+    }
+
+    pid_t child = fork();
+    if (child == 0) {
+        struct landlock_ruleset_attr ruleset = {.handled_access_fs = LANDLOCK_ACCESS_FS_READ_DIR};
+        int ruleset_fd = (int)syscall(SYS_landlock_create_ruleset, &ruleset, sizeof(ruleset), 0U);
+        if (ruleset_fd < 0) {
+            /* 2: the kernel has no Landlock; 4: the environment refuses it
+             * (EPERM, e.g. a container's seccomp filter); 3: anything else. */
+            _exit(errno == ENOSYS || errno == EOPNOTSUPP ? 2 : errno == EPERM ? 4 : 3);
+        }
+        struct landlock_path_beneath_attr beneath = {
+            .allowed_access = LANDLOCK_ACCESS_FS_READ_DIR,
+            .parent_fd = open(parent, O_PATH | O_CLOEXEC),
+        };
+        if (beneath.parent_fd < 0 ||
+            syscall(SYS_landlock_add_rule, ruleset_fd, LANDLOCK_RULE_PATH_BENEATH, &beneath, 0U) !=
+                0 ||
+            prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 ||
+            syscall(SYS_landlock_restrict_self, ruleset_fd, 0U) != 0) {
+            _exit(3);
+        }
+        /* The sandbox must be real, or a pass below would prove nothing:
+         * listing "/" is refused from here on. */
+        int root_fd = open("/", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (root_fd >= 0 || errno != EACCES) {
+            _exit(3);
+        }
+        _exit(cbm_daemon_ipc_private_directory_secure(cache) ? 0 : 1);
+    }
+    int status = 0;
+    if (child > 0) {
+        while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    }
+    struct stat secured = {0};
+    bool hardened = lstat(cache, &secured) == 0 && S_ISDIR(secured.st_mode) &&
+                    secured.st_uid == geteuid() && (secured.st_mode & 07777) == 0700;
+    (void)rmdir(cache);
+    ipc_test_remove_flat_dir(parent);
+
+    if (child < 0) {
+        FAIL("fork failed for the Landlock smoke");
+    }
+    if (!WIFEXITED(status)) {
+        FAIL("Landlock probe did not exit normally (signalled) -- not a security verdict");
+    }
+    if (WEXITSTATUS(status) == 2) {
+        SKIP_PLATFORM("Landlock is not available in this Linux kernel");
+    }
+    if (WEXITSTATUS(status) == 4) {
+        SKIP_PLATFORM("this environment refuses Landlock (EPERM from landlock_create_ruleset, "
+                      "e.g. a container's seccomp filter); the sandbox cannot be built here");
+    }
+    if (WEXITSTATUS(status) == 3) {
+        FAIL("Landlock smoke could not build a sandbox that refuses listing /");
+    }
+    if (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 1) {
+        char unexpected[128];
+        (void)snprintf(unexpected, sizeof(unexpected),
+                       "Landlock probe exited %d -- not a security verdict", WEXITSTATUS(status));
+        FAIL(unexpected);
+    }
+    ASSERT_EQ(0, WEXITSTATUS(status));
+    ASSERT_TRUE(hardened);
+    PASS();
+#else
+    SKIP_PLATFORM("Landlock needs Linux with <linux/landlock.h> and the landlock syscall numbers");
+#endif
+}
+
+#ifdef __APPLE__
+static int ipc_test_macos_run_seatbelt_probe(const char *denied_ancestor, const char *target_path) {
+    char self_raw[TEST_PATH_CAP] = {0};
+    char self_exe[TEST_PATH_CAP] = {0};
+    uint32_t self_size = (uint32_t)sizeof(self_raw);
+    if (_NSGetExecutablePath(self_raw, &self_size) != 0 ||
+        !ipc_test_full_path(self_exe, self_raw)) {
+        return -1;
+    }
+    if (!denied_ancestor || !target_path || strchr(denied_ancestor, '"') != NULL ||
+        strchr(denied_ancestor, '\\') != NULL) {
+        return -1;
+    }
+    char profile[TEST_PATH_CAP * 2] = {0};
+    int profile_written = snprintf(
+        profile, sizeof(profile),
+        "(version 1) (allow default) (deny file-read-data (literal \"%s\"))", denied_ancestor);
+    if (profile_written <= 0 || profile_written >= (int)sizeof(profile)) {
+        return -1;
+    }
+    (void)fflush(NULL);
+    pid_t child = fork();
+    if (child == 0) {
+        (void)execl("/usr/bin/sandbox-exec", "sandbox-exec", "-p", profile, self_exe,
+                    "--macos-seatbelt-secure-probe", denied_ancestor, target_path, (char *)NULL);
+        _exit(127);
+    }
+    if (child < 0) {
+        return -1;
+    }
+    int status = 0;
+    while (waitpid(child, &status, 0) < 0 && errno == EINTR) {}
+    if (!WIFEXITED(status)) {
+        return -2;
+    }
+    return WEXITSTATUS(status);
+}
+
+/* #2916: under a macOS Seatbelt sandbox that denies file-read-data on an
+ * ancestor (such as /Users or $HOME in nono), private_directory_tree_open must
+ * walk ancestors with O_SEARCH rather than O_RDONLY while keeping every
+ * security check intact (symlinks, world-writable ancestors, and allow ACLs). */
+TEST(daemon_ipc_macos_private_directory_secures_inside_seatbelt_issue2916) {
+    if (access("/usr/bin/sandbox-exec", X_OK) != 0) {
+        SKIP_PLATFORM("/usr/bin/sandbox-exec is not available");
+    }
+    char parent[TEST_PATH_CAP] = {0};
+    char denied[TEST_PATH_CAP] = {0};
+    char canonical_denied[TEST_PATH_CAP] = {0};
+    char cache[TEST_PATH_CAP] = {0};
+    char real_target[TEST_PATH_CAP] = {0};
+    char sym_anc[TEST_PATH_CAP] = {0};
+    char sym_cache[TEST_PATH_CAP] = {0};
+    char sym_target_cache[TEST_PATH_CAP] = {0};
+    char ww_anc[TEST_PATH_CAP] = {0};
+    char ww_cache[TEST_PATH_CAP] = {0};
+    char acl_denied[TEST_PATH_CAP] = {0};
+    char canonical_acl_denied[TEST_PATH_CAP] = {0};
+    char acl_cache[TEST_PATH_CAP] = {0};
+    bool paths_ok = false;
+
+    if (ipc_test_parent_new(parent, "private-cache-seatbelt")) {
+        int denied_w = snprintf(denied, sizeof(denied), "%s/denied", parent);
+        int acl_w = snprintf(acl_denied, sizeof(acl_denied), "%s/acl-denied", parent);
+        if (denied_w > 0 && denied_w < (int)sizeof(denied) && acl_w > 0 &&
+            acl_w < (int)sizeof(acl_denied) && mkdir(denied, 0700) == 0 &&
+            mkdir(acl_denied, 0700) == 0 && ipc_test_full_path(canonical_denied, denied) &&
+            ipc_test_full_path(canonical_acl_denied, acl_denied)) {
+            int cache_w = snprintf(cache, sizeof(cache), "%s/cache", canonical_denied);
+            int target_w =
+                snprintf(real_target, sizeof(real_target), "%s/target", canonical_denied);
+            int sym_w = snprintf(sym_anc, sizeof(sym_anc), "%s/sym-anc", canonical_denied);
+            int sym_c_w = snprintf(sym_cache, sizeof(sym_cache), "%s/cache", sym_anc);
+            int sym_tc_w =
+                snprintf(sym_target_cache, sizeof(sym_target_cache), "%s/cache", real_target);
+            int ww_w = snprintf(ww_anc, sizeof(ww_anc), "%s/ww-anc", canonical_denied);
+            int ww_c_w = snprintf(ww_cache, sizeof(ww_cache), "%s/cache", ww_anc);
+            int acl_c_w = snprintf(acl_cache, sizeof(acl_cache), "%s/cache", canonical_acl_denied);
+            paths_ok = cache_w > 0 && cache_w < (int)sizeof(cache) && target_w > 0 &&
+                       target_w < (int)sizeof(real_target) && sym_w > 0 &&
+                       sym_w < (int)sizeof(sym_anc) && sym_c_w > 0 &&
+                       sym_c_w < (int)sizeof(sym_cache) && sym_tc_w > 0 &&
+                       sym_tc_w < (int)sizeof(sym_target_cache) && ww_w > 0 &&
+                       ww_w < (int)sizeof(ww_anc) && ww_c_w > 0 && ww_c_w < (int)sizeof(ww_cache) &&
+                       acl_c_w > 0 && acl_c_w < (int)sizeof(acl_cache) &&
+                       mkdir(real_target, 0700) == 0 && symlink(real_target, sym_anc) == 0 &&
+                       mkdir(ww_anc, 0700) == 0 && chmod(ww_anc, 0777) == 0;
+        }
+    }
+    if (!paths_ok) {
+        (void)chmod(ww_anc, 0700);
+        (void)rmdir(ww_anc);
+        (void)unlink(sym_anc);
+        (void)rmdir(real_target);
+        (void)rmdir(denied);
+        (void)rmdir(acl_denied);
+        ipc_test_remove_flat_dir(parent);
+        FAIL("could not build macOS Seatbelt fixture");
+    }
+
+    int positive_rc = ipc_test_macos_run_seatbelt_probe(canonical_denied, cache);
+    struct stat secured = {0};
+    bool hardened = lstat(cache, &secured) == 0 && S_ISDIR(secured.st_mode) &&
+                    secured.st_uid == geteuid() && (secured.st_mode & 07777) == 0700;
+
+    int symlink_rc = -1;
+    int ww_rc = -1;
+    int acl_fixture = -1;
+    int acl_entries_before = -1;
+    int acl_rc = -1;
+    bool sym_target_absent = false;
+    bool ww_cache_absent = false;
+    bool acl_cache_absent = false;
+    if (positive_rc != 71) {
+        symlink_rc = ipc_test_macos_run_seatbelt_probe(canonical_denied, sym_cache);
+        errno = 0;
+        sym_target_absent = lstat(sym_target_cache, &secured) != 0 && errno == ENOENT;
+
+        ww_rc = ipc_test_macos_run_seatbelt_probe(canonical_denied, ww_cache);
+        errno = 0;
+        ww_cache_absent = lstat(ww_cache, &secured) != 0 && errno == ENOENT;
+
+        acl_fixture = ipc_test_macos_set_mutating_acl(canonical_acl_denied, false);
+        if (acl_fixture == 1) {
+            acl_entries_before = ipc_test_macos_extended_acl_entry_count(canonical_acl_denied);
+            acl_rc = ipc_test_macos_run_seatbelt_probe(canonical_acl_denied, acl_cache);
+            errno = 0;
+            acl_cache_absent = lstat(acl_cache, &secured) != 0 && errno == ENOENT;
+        }
+    }
+
+    (void)rmdir(acl_cache);
+    (void)rmdir(ww_cache);
+    (void)rmdir(sym_target_cache);
+    (void)rmdir(cache);
+    (void)chmod(ww_anc, 0700);
+    (void)rmdir(ww_anc);
+    (void)unlink(sym_anc);
+    (void)rmdir(real_target);
+    (void)rmdir(denied);
+    (void)rmdir(acl_denied);
+    ipc_test_remove_flat_dir(parent);
+
+    if (positive_rc == 71) {
+        SKIP_PLATFORM("this environment refuses nested sandbox-exec (EX_OSERR 71)");
+    }
+    if (positive_rc == 3 || symlink_rc == 3 || ww_rc == 3 || acl_rc == 3) {
+        FAIL("Seatbelt smoke could not build a sandbox that refuses reading the ancestor");
+    }
+    ASSERT_EQ(0, positive_rc);
+    ASSERT_TRUE(hardened);
+    ASSERT_EQ(1, symlink_rc);
+    ASSERT_TRUE(sym_target_absent);
+    ASSERT_EQ(1, ww_rc);
+    ASSERT_TRUE(ww_cache_absent);
+    if (acl_fixture == 0) {
+        SKIP_PLATFORM("macOS fixture filesystem has no extended ACL support");
+    }
+    ASSERT_EQ(1, acl_fixture);
+    ASSERT_TRUE(acl_entries_before > 0);
+    ASSERT_EQ(1, acl_rc);
+    ASSERT_TRUE(acl_cache_absent);
+    PASS();
+}
+#endif
+
+/* #2916: ancestor walk must succeed through an execute-only (0111) directory
+ * (via O_SEARCH on macOS / O_PATH on Linux), keep rejecting foreign-owned
+ * ancestors through that same handle, and surface the failing path and errno
+ * reason whenever open/openat/mkdirat fails instead of falling back to the
+ * generic "ancestry component validation failed" message. */
+TEST(daemon_ipc_posix_private_directory_open_failure_names_component_and_errno_issue2916) {
+    enum { WALK_DETAIL_DEEP_DEPTH = 16 };
+    char parent[TEST_PATH_CAP] = {0};
+    char exec_only[TEST_PATH_CAP] = {0};
+    char exec_sub[TEST_PATH_CAP] = {0};
+    char exec_cache[TEST_PATH_CAP] = {0};
+    char real_dir[TEST_PATH_CAP] = {0};
+    char real_cache[TEST_PATH_CAP] = {0};
+    char sym_anc[TEST_PATH_CAP] = {0};
+    char sym_cache[TEST_PATH_CAP] = {0};
+    char file_anc[TEST_PATH_CAP] = {0};
+    char file_cache[TEST_PATH_CAP] = {0};
+    char ro_anc[TEST_PATH_CAP] = {0};
+    char ro_cache[TEST_PATH_CAP] = {0};
+    char unsearchable[TEST_PATH_CAP] = {0};
+    char unsearchable_cache[TEST_PATH_CAP] = {0};
+    char deep_chain[WALK_DETAIL_DEEP_DEPTH][TEST_PATH_CAP];
+    char deep_sym[TEST_PATH_CAP] = {0};
+    char deep_cache[TEST_PATH_CAP] = {0};
+    int deep_made = 0;
+    bool paths_ok = false;
+
+    char sym_detail[512] = {0};
+    char file_detail[512] = {0};
+    char ro_detail[512] = {0};
+    char unsearchable_detail[512] = {0};
+    char deep_detail[512] = {0};
+    char real_detail[512] = {0};
+    bool exec_secured = false;
+    bool exec_hardened = false;
+    bool exec_foreign_refused = false;
+    bool sym_refused = false;
+    bool real_secured = false;
+    bool file_refused = false;
+    bool ro_refused = false;
+    bool unsearchable_refused = false;
+    bool deep_refused = false;
+    size_t deep_sym_length = 0;
+
+    if (ipc_test_parent_new(parent, "private-walk-detail")) {
+        int eo_w = snprintf(exec_only, sizeof(exec_only), "%s/exec-only", parent);
+        int es_w = snprintf(exec_sub, sizeof(exec_sub), "%s/sub", exec_only);
+        int ec_w = snprintf(exec_cache, sizeof(exec_cache), "%s/cache", exec_sub);
+        int rd_w = snprintf(real_dir, sizeof(real_dir), "%s/real-dir", parent);
+        int rc_w = snprintf(real_cache, sizeof(real_cache), "%s/cache", real_dir);
+        int sa_w = snprintf(sym_anc, sizeof(sym_anc), "%s/sym-ancestor", parent);
+        int sc_w = snprintf(sym_cache, sizeof(sym_cache), "%s/cache", sym_anc);
+        int fa_w = snprintf(file_anc, sizeof(file_anc), "%s/file-ancestor", parent);
+        int fc_w = snprintf(file_cache, sizeof(file_cache), "%s/cache", file_anc);
+        int ra_w = snprintf(ro_anc, sizeof(ro_anc), "%s/ro-ancestor", parent);
+        int roc_w = snprintf(ro_cache, sizeof(ro_cache), "%s/cache", ro_anc);
+        int ua_w = snprintf(unsearchable, sizeof(unsearchable), "%s/unsearchable", parent);
+        int uc_w =
+            snprintf(unsearchable_cache, sizeof(unsearchable_cache), "%s/cache", unsearchable);
+        paths_ok = eo_w > 0 && eo_w < (int)sizeof(exec_only) && es_w > 0 &&
+                   es_w < (int)sizeof(exec_sub) && ec_w > 0 && ec_w < (int)sizeof(exec_cache) &&
+                   rd_w > 0 && rd_w < (int)sizeof(real_dir) && rc_w > 0 &&
+                   rc_w < (int)sizeof(real_cache) && sa_w > 0 && sa_w < (int)sizeof(sym_anc) &&
+                   sc_w > 0 && sc_w < (int)sizeof(sym_cache) && fa_w > 0 &&
+                   fa_w < (int)sizeof(file_anc) && fc_w > 0 && fc_w < (int)sizeof(file_cache) &&
+                   ra_w > 0 && ra_w < (int)sizeof(ro_anc) && roc_w > 0 &&
+                   roc_w < (int)sizeof(ro_cache) && ua_w > 0 && ua_w < (int)sizeof(unsearchable) &&
+                   uc_w > 0 && uc_w < (int)sizeof(unsearchable_cache) &&
+                   mkdir(exec_only, 0700) == 0 && mkdir(exec_sub, 0700) == 0 &&
+                   chmod(exec_only, 0111) == 0 && mkdir(real_dir, 0700) == 0 &&
+                   symlink(real_dir, sym_anc) == 0 && ipc_test_write_byte(file_anc, 0x5a) &&
+                   mkdir(ro_anc, 0700) == 0 && chmod(ro_anc, 0500) == 0 &&
+                   mkdir(unsearchable, 0700) == 0 && chmod(unsearchable, 0000) == 0;
+        const char *base = parent;
+        for (int level = 0; paths_ok && level < WALK_DETAIL_DEEP_DEPTH; level++) {
+            int w = snprintf(deep_chain[level], sizeof(deep_chain[level]),
+                             "%s/level-component-24-chars", base);
+            paths_ok =
+                w > 0 && w < (int)sizeof(deep_chain[level]) && mkdir(deep_chain[level], 0700) == 0;
+            if (paths_ok) {
+                deep_made++;
+                base = deep_chain[level];
+            }
+        }
+        if (paths_ok) {
+            int ds_w = snprintf(deep_sym, sizeof(deep_sym), "%s/sym-deep", base);
+            int dc_w = snprintf(deep_cache, sizeof(deep_cache), "%s/cache", deep_sym);
+            paths_ok = ds_w > 0 && ds_w < (int)sizeof(deep_sym) && dc_w > 0 &&
+                       dc_w < (int)sizeof(deep_cache) && symlink(real_dir, deep_sym) == 0;
+            deep_sym_length = strlen(deep_sym);
+        }
+    }
+
+    if (paths_ok) {
+        exec_secured = cbm_daemon_ipc_private_directory_secure(exec_cache);
+        struct stat st = {0};
+        exec_hardened = lstat(exec_cache, &st) == 0 && S_ISDIR(st.st_mode) &&
+                        st.st_uid == geteuid() && (st.st_mode & 07777) == 0700;
+#ifdef CBM_ENABLE_TEST_SEAMS
+        if (cbm_daemon_ipc_posix_set_foreign_owned_dir_for_test(
+                exec_only, (unsigned long)geteuid() + 4242UL)) {
+            exec_foreign_refused = !cbm_daemon_ipc_private_directory_secure(exec_cache);
+            cbm_daemon_ipc_posix_clear_foreign_owned_dir_for_test();
+        }
+#else
+        exec_foreign_refused = true;
+#endif
+        sym_refused = !cbm_daemon_ipc_private_directory_secure(sym_cache);
+        (void)snprintf(sym_detail, sizeof(sym_detail), "%s", cbm_daemon_ipc_validation_detail());
+
+        /* Positive control: real directory succeeds and clears validation detail. */
+        real_secured = cbm_daemon_ipc_private_directory_secure(real_cache);
+        (void)snprintf(real_detail, sizeof(real_detail), "%s", cbm_daemon_ipc_validation_detail());
+
+        file_refused = !cbm_daemon_ipc_private_directory_secure(file_cache);
+        (void)snprintf(file_detail, sizeof(file_detail), "%s", cbm_daemon_ipc_validation_detail());
+
+        if (geteuid() != 0) {
+            ro_refused = !cbm_daemon_ipc_private_directory_secure(ro_cache);
+            (void)snprintf(ro_detail, sizeof(ro_detail), "%s", cbm_daemon_ipc_validation_detail());
+
+            unsearchable_refused = !cbm_daemon_ipc_private_directory_secure(unsearchable_cache);
+            (void)snprintf(unsearchable_detail, sizeof(unsearchable_detail), "%s",
+                           cbm_daemon_ipc_validation_detail());
+        }
+
+        deep_refused = !cbm_daemon_ipc_private_directory_secure(deep_cache);
+        (void)snprintf(deep_detail, sizeof(deep_detail), "%s", cbm_daemon_ipc_validation_detail());
+    }
+
+    (void)unlink(deep_sym);
+    while (deep_made > 0) {
+        (void)rmdir(deep_chain[--deep_made]);
+    }
+    (void)chmod(unsearchable, 0700);
+    (void)rmdir(unsearchable_cache);
+    (void)rmdir(unsearchable);
+    (void)chmod(ro_anc, 0700);
+    (void)rmdir(ro_cache);
+    (void)rmdir(ro_anc);
+    (void)unlink(file_anc);
+    (void)unlink(sym_anc);
+    (void)rmdir(real_cache);
+    (void)rmdir(real_dir);
+    (void)chmod(exec_only, 0700);
+    (void)rmdir(exec_cache);
+    (void)rmdir(exec_sub);
+    (void)rmdir(exec_only);
+    ipc_test_remove_flat_dir(parent);
+
+    ASSERT_TRUE(paths_ok);
+    ASSERT_TRUE(exec_secured);
+    ASSERT_TRUE(exec_hardened);
+    ASSERT_TRUE(exec_foreign_refused);
+
+    ASSERT_TRUE(sym_refused);
+    ASSERT_NOT_NULL(strstr(sym_detail, "open "));
+    ASSERT_NOT_NULL(strstr(sym_detail, "/sym-ancestor"));
+    ASSERT_NOT_NULL(strstr(sym_detail, "errno "));
+    ASSERT_NULL(strstr(sym_detail, "ancestry component validation failed"));
+
+    ASSERT_TRUE(real_secured);
+    ASSERT_STR_EQ(real_detail, "");
+
+    char expected_enotdir[128];
+    (void)snprintf(expected_enotdir, sizeof(expected_enotdir), "errno %d: %s", ENOTDIR,
+                   strerror(ENOTDIR));
+    ASSERT_TRUE(file_refused);
+    ASSERT_NOT_NULL(strstr(file_detail, "open "));
+    ASSERT_NOT_NULL(strstr(file_detail, "/file-ancestor"));
+    ASSERT_NOT_NULL(strstr(file_detail, expected_enotdir));
+    ASSERT_NULL(strstr(file_detail, "ancestry component validation failed"));
+
+    if (geteuid() != 0) {
+        char expected_eacces[128];
+        (void)snprintf(expected_eacces, sizeof(expected_eacces), "errno %d: %s", EACCES,
+                       strerror(EACCES));
+        ASSERT_TRUE(ro_refused);
+        ASSERT_NOT_NULL(strstr(ro_detail, "mkdir "));
+        ASSERT_NOT_NULL(strstr(ro_detail, "/ro-ancestor/cache"));
+        ASSERT_NOT_NULL(strstr(ro_detail, expected_eacces));
+        ASSERT_NULL(strstr(ro_detail, "ancestry component validation failed"));
+
+        ASSERT_TRUE(unsearchable_refused);
+        ASSERT_NOT_NULL(strstr(unsearchable_detail, "/unsearchable"));
+        ASSERT_NOT_NULL(strstr(unsearchable_detail, expected_eacces));
+        ASSERT_NULL(strstr(unsearchable_detail, "ancestry component validation failed"));
+    }
+
+    ASSERT_TRUE(deep_sym_length > 384);
+    ASSERT_TRUE(deep_refused);
+    ASSERT_TRUE(strlen(deep_detail) < 384);
+    ASSERT_TRUE(strncmp(deep_detail, "open ...", 8) == 0);
+    ASSERT_NOT_NULL(strstr(deep_detail, "/sym-deep failed (errno "));
+    PASS();
+}
+
 TEST(daemon_ipc_posix_private_log_rejects_symlinks_and_is_owner_only) {
     char parent[TEST_PATH_CAP] = {0};
     char logs[TEST_PATH_CAP] = {0};
@@ -6158,7 +6699,104 @@ TEST(daemon_ipc_listen_failure_names_errno_and_path) {
 }
 #endif
 
+/* #2931: a reboot can renumber the block device holding a persistent runtime
+ * directory. The retained socket keeps its inode and ctime but reports a new
+ * st_dev, so the persisted identity must be rebased before corroboration. */
+TEST(daemon_ipc_posix_stale_cleanup_after_device_renumbering_issue2931) {
+#ifdef _WIN32
+    PASS();
+#else
+    static const char key[] = "8f7e6d5c4b3a2910";
+    /* Committed pair, partial cleanup, pending before/after linking, then
+     * records with a wrong inode/ctime or conflicting device IDs. */
+    for (int scenario = 0; scenario < 8; scenario++) {
+        char parent[TEST_PATH_CAP] = {0};
+        char runtime_dir[TEST_PATH_CAP] = {0};
+        char socket_path[TEST_PATH_CAP] = {0};
+        char anchor_path[TEST_PATH_CAP] = {0};
+        char record_path[TEST_PATH_CAP] = {0};
+        cbm_daemon_ipc_posix_publication_stage_t stage =
+            scenario == 2   ? CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_DURABLE
+            : scenario == 3 ? CBM_DAEMON_IPC_POSIX_PUBLICATION_STABLE_DURABLE
+            : scenario >= 6 ? CBM_DAEMON_IPC_POSIX_PUBLICATION_MARKER_DURABLE
+                            : CBM_DAEMON_IPC_POSIX_PUBLICATION_PENDING_REMOVED;
+        ASSERT_TRUE(ipc_test_parent_new(parent, "device-renumber"));
+        cbm_daemon_ipc_endpoint_t *endpoint = cbm_daemon_ipc_endpoint_new(key, parent);
+        ASSERT_NOT_NULL(endpoint);
+        ipc_test_copy_path(runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+        ipc_test_copy_path(socket_path, cbm_daemon_ipc_endpoint_address(endpoint));
+        ASSERT_TRUE(ipc_test_socket_anchor_path(anchor_path, runtime_dir, key));
+        ASSERT_TRUE(scenario == 2 || scenario == 3
+                        ? ipc_test_socket_pending_path(record_path, socket_path)
+                        : ipc_test_socket_identity_path(record_path, socket_path));
+        cbm_daemon_ipc_posix_publication_hook_set_for_test(ipc_test_publication_crash_hook, &stage);
+        pid_t child = fork();
+        if (child == 0) {
+            (void)cbm_daemon_ipc_listen(endpoint);
+            _exit(99);
+        }
+        cbm_daemon_ipc_posix_publication_hook_set_for_test(NULL, NULL);
+        ASSERT_GT(child, 0);
+        int child_status = 0;
+        while (waitpid(child, &child_status, 0) < 0 && errno == EINTR) {}
+        ASSERT_TRUE(WIFEXITED(child_status));
+        ASSERT_EQ(WEXITSTATUS(child_status), 40 + (int)stage);
+
+        /* The v2 record stores little-endian device at byte 8, inode at 16,
+         * ctime seconds at 24. Change only the persisted device to simulate a
+         * remount; touching the socket would change the ctime under test. */
+        int fd = open(record_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+        ASSERT_GT(fd, -1);
+        unsigned char bytes[104];
+        ASSERT_EQ(pread(fd, bytes, sizeof(bytes), 0), sizeof(bytes));
+        bytes[8] ^= 1;
+        if (scenario == 4) {
+            bytes[16] ^= 1;
+        } else if (scenario == 5) {
+            bytes[24] ^= 1;
+        }
+        ASSERT_EQ(pwrite(fd, bytes, sizeof(bytes), 0), sizeof(bytes));
+        ASSERT_EQ(fsync(fd), 0);
+        ASSERT_EQ(close(fd), 0);
+        if (scenario == 1) {
+            ASSERT_EQ(unlink(socket_path), 0);
+        }
+        if (scenario == 7) {
+            char pending_path[TEST_PATH_CAP] = {0};
+            ASSERT_TRUE(ipc_test_socket_pending_path(pending_path, socket_path));
+            fd = open(pending_path, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
+            ASSERT_GT(fd, -1);
+            ASSERT_EQ(pread(fd, bytes, sizeof(bytes), 0), sizeof(bytes));
+            bytes[8] ^= 1;
+            ASSERT_EQ(pwrite(fd, bytes, sizeof(bytes), 0), sizeof(bytes));
+            ASSERT_EQ(fsync(fd), 0);
+            ASSERT_EQ(close(fd), 0);
+        }
+
+        cbm_daemon_ipc_startup_lock_t *startup = NULL;
+        ASSERT_EQ(cbm_daemon_ipc_startup_lock_try_acquire(endpoint, &startup), 1);
+        int result = cbm_daemon_ipc_stale_generation_cleanup(endpoint, startup);
+        cbm_daemon_ipc_startup_lock_release(&startup);
+        struct stat status;
+        bool anchor_exists = lstat(anchor_path, &status) == 0;
+        bool record_exists = lstat(record_path, &status) == 0;
+        bool stable_exists = lstat(socket_path, &status) == 0;
+        cbm_daemon_ipc_endpoint_free(endpoint);
+        ipc_test_remove_tree(runtime_dir, parent);
+        if (scenario >= 4 && scenario <= 6) {
+            ASSERT_EQ(result, scenario == 6 ? 0 : -1);
+            ASSERT_TRUE(anchor_exists && record_exists && stable_exists);
+        } else {
+            ASSERT_EQ(result, 1);
+            ASSERT_FALSE(anchor_exists || record_exists || stable_exists);
+        }
+    }
+    PASS();
+#endif
+}
+
 SUITE(daemon_ipc) {
+    RUN_TEST(daemon_ipc_posix_stale_cleanup_after_device_renumbering_issue2931);
     RUN_TEST(daemon_ipc_pending_timeout_race_returns_completed_io);
     RUN_TEST(daemon_ipc_pending_wait_failure_cancels_and_drains);
     RUN_TEST(daemon_ipc_pending_timeout_cancelled_returns_timeout);
@@ -6187,6 +6825,7 @@ SUITE(daemon_ipc) {
     RUN_TEST(daemon_ipc_no_spawn_probe_distinguishes_absent_active_and_busy);
     RUN_TEST(daemon_ipc_lifetime_reservation_survives_saturated_second_listen);
     RUN_TEST(daemon_ipc_listener_touch_detects_lost_runtime_files);
+    RUN_TEST(daemon_ipc_listener_touch_detects_lost_socket_names);
     RUN_TEST(daemon_ipc_lifetime_reservation_transfers_without_unlock_window);
     RUN_TEST(daemon_ipc_local_frame_roundtrip);
     RUN_TEST(daemon_ipc_bounded_receive_rejects_oversize_before_payload);
@@ -6235,11 +6874,14 @@ SUITE(daemon_ipc) {
     RUN_TEST(daemon_ipc_macos_repairs_or_rejects_existing_runtime_mutating_acl);
     RUN_TEST(daemon_ipc_macos_runtime_acl_injection_invalidates_existing_endpoint);
     RUN_TEST(daemon_ipc_macos_lock_acl_injection_invalidates_retained_startup);
+    RUN_TEST(daemon_ipc_macos_private_directory_secures_inside_seatbelt_issue2916);
 #endif
     RUN_TEST(daemon_ipc_posix_runtime_and_socket_are_owner_only);
     RUN_TEST(daemon_ipc_posix_private_log_creates_first_ever_cache_tree_safely);
     RUN_TEST(daemon_ipc_posix_private_directory_hardens_existing_cache_root);
     RUN_TEST(daemon_ipc_posix_private_directory_rejects_world_writable_ancestor);
+    RUN_TEST(daemon_ipc_linux_private_directory_secures_inside_landlock_issue3014);
+    RUN_TEST(daemon_ipc_posix_private_directory_open_failure_names_component_and_errno_issue2916);
     RUN_TEST(daemon_ipc_posix_private_log_rejects_symlinks_and_is_owner_only);
     RUN_TEST(daemon_ipc_posix_rejects_non_socket_and_symlink_endpoints);
 #ifndef _WIN32

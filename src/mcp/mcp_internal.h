@@ -99,7 +99,9 @@ enum { CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT = 50000 };
 /* Map an internal resolver strategy (as recorded on a CALLS edge by
  * pass_calls.c) to the CLOSED public class published by trace_path's
  * include_evidence output: "lsp" | "language_rule" | "heuristic" |
- * "unresolved". NULL only for a NULL/empty strategy.
+ * "unresolved". "language_rule" is an engine that resolves by its own
+ * language's rules (PHP, Perl, Ruby, C#) or a proven answer of the shared scope
+ * layer. NULL only for a NULL/empty strategy.
  *
  * Exposed so tests/test_mcp.c can pin every strategy production can emit to a
  * known class — a new resolver KIND must fail there rather than leaking an
@@ -154,6 +156,13 @@ typedef void (*cbm_mcp_snippet_capture_test_hook_fn)(void *context, const char *
 void cbm_mcp_server_set_snippet_capture_test_hook(cbm_mcp_server_t *srv,
                                                   cbm_mcp_snippet_capture_test_hook_fn hook,
                                                   void *context);
+
+/* Runs before a cache-directory scan opens each project database, so a test
+ * can cancel the request at an exact point of the scan (#2796). */
+typedef void (*cbm_mcp_project_scan_test_hook_fn)(void *context, const char *db_file);
+void cbm_mcp_server_set_project_scan_test_hook(cbm_mcp_server_t *srv,
+                                               cbm_mcp_project_scan_test_hook_fn hook,
+                                               void *context);
 
 /* Filesystem PATH_MAX prevents a portable end-to-end fixture for multi-KiB
  * stored paths. This seam drives the normal search result ownership,

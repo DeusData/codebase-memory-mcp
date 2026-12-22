@@ -17,6 +17,7 @@
 #include "discover/discover.h"
 #include "cbm.h"
 #include "lang_specs.h"           /* cbm_ts_language */
+#include "lsp/type_registry.h"    /* cbm_registry_finalize_into */
 #include "foundation/constants.h" /* CBM_SZ_* */
 
 #include <stdatomic.h>
@@ -1394,6 +1395,117 @@ TEST(extract_traversal_stacks_come_from_ctx_scratch_issue2010) {
     PASS();
 }
 
+/* cbm_registry_finalize_into(reg, idx_arena) promises every hash-index
+ * allocation (buckets and entries) comes from idx_arena, never reg->arena.
+ * Per-file LSP walks pass result->arena as reg->arena and a short-lived
+ * scratch arena as idx_arena; leaking method_entries into reg->arena retains
+ * func_count * sizeof(CBMRegistryHashEntry) bytes per file for the full
+ * pipeline lifetime. */
+TEST(registry_finalize_into_keeps_index_allocs_in_idx_arena) {
+    enum { METHOD_COUNT = 64 };
+    CBMArena reg_arena;
+    CBMArena idx_arena;
+    cbm_arena_init(&reg_arena);
+    cbm_arena_init(&idx_arena);
+
+    CBMTypeRegistry reg;
+    cbm_registry_init(&reg, &reg_arena);
+
+    const char *embedded[] = {"pkg.Base", NULL};
+    CBMRegisteredType base_type = {
+        .qualified_name = "pkg.Base",
+        .short_name = "Base",
+    };
+    CBMRegisteredType sub_type = {
+        .qualified_name = "pkg.Sub",
+        .short_name = "Sub",
+        .embedded_types = embedded,
+    };
+    cbm_registry_add_type(&reg, base_type);
+    cbm_registry_add_type(&reg, sub_type);
+
+    CBMRegisteredFunc free_fn = {
+        .qualified_name = "pkg.helper",
+        .short_name = "helper",
+    };
+    cbm_registry_add_func(&reg, free_fn);
+
+    for (int i = 0; i < METHOD_COUNT; i++) {
+        char *qn = cbm_arena_sprintf(&reg_arena, "pkg.Sub.m%d", i);
+        char *sn = cbm_arena_sprintf(&reg_arena, "m%d", i);
+        ASSERT_NOT_NULL(qn);
+        ASSERT_NOT_NULL(sn);
+        CBMRegisteredFunc m = {
+            .qualified_name = qn,
+            .receiver_type = "pkg.Sub",
+            .short_name = sn,
+        };
+        cbm_registry_add_func(&reg, m);
+    }
+
+    /* Duplicate (receiver, name) entry to verify both index_first_registered
+     * modes resolve through the finalized method index in idx_arena. */
+    CBMRegisteredFunc dup_m = {
+        .qualified_name = "pkg.Sub.m0_second",
+        .receiver_type = "pkg.Sub",
+        .short_name = "m0",
+    };
+    cbm_registry_add_func(&reg, dup_m);
+
+    size_t reg_before = cbm_arena_total(&reg_arena);
+    ASSERT_EQ(cbm_arena_total(&idx_arena), (size_t)0);
+
+    /* First finalize: default (last-registered wins). */
+    cbm_registry_finalize_into(&reg, &idx_arena);
+    ASSERT_EQ(cbm_arena_total(&reg_arena), reg_before);
+    ASSERT_GTE(cbm_arena_total(&idx_arena), (size_t)reg.func_count * sizeof(CBMRegistryHashEntry));
+
+    const CBMRegisteredFunc *m0_last = cbm_registry_lookup_method(&reg, "pkg.Sub", "m0");
+    ASSERT_NOT_NULL(m0_last);
+    ASSERT_STR_EQ(m0_last->qualified_name, "pkg.Sub.m0_second");
+
+    const CBMRegisteredFunc *m_last = cbm_registry_lookup_method(&reg, "pkg.Sub", "m63");
+    ASSERT_NOT_NULL(m_last);
+    ASSERT_STR_EQ(m_last->qualified_name, "pkg.Sub.m63");
+
+    ASSERT_NOT_NULL(cbm_registry_lookup_type(&reg, "pkg.Sub"));
+    ASSERT_NOT_NULL(cbm_registry_lookup_func(&reg, "pkg.helper"));
+
+    /* Second finalize on the same registry with index_first_registered = true
+     * (mirrors two-pass finalize in java_lsp / py_lsp): reg_arena must still
+     * see zero allocations and first-registered duplicate must win. */
+    size_t idx_after_first = cbm_arena_total(&idx_arena);
+    reg.index_first_registered = true;
+    cbm_registry_finalize_into(&reg, &idx_arena);
+    ASSERT_EQ(cbm_arena_total(&reg_arena), reg_before);
+    ASSERT_GT(cbm_arena_total(&idx_arena), idx_after_first);
+
+    const CBMRegisteredFunc *m0_first = cbm_registry_lookup_method(&reg, "pkg.Sub", "m0");
+    ASSERT_NOT_NULL(m0_first);
+    ASSERT_STR_EQ(m0_first->qualified_name, "pkg.Sub.m0");
+
+    /* Method iterator over the duplicate key yields both registrations. */
+    CBMMethodIter mit;
+    cbm_registry_methods(&reg, "pkg.Sub", "m0", &mit);
+    int seen_m0 = 0;
+    while (cbm_method_iter_next(&mit) >= 0) {
+        seen_m0++;
+    }
+    ASSERT_EQ(seen_m0, 2);
+
+    cbm_arena_destroy(&idx_arena);
+
+    /* Single-arena cbm_registry_finalize(&reg) keeps allocating in reg->arena. */
+    cbm_registry_finalize(&reg);
+    ASSERT_GT(cbm_arena_total(&reg_arena), reg_before);
+    const CBMRegisteredFunc *m0_owned = cbm_registry_lookup_method(&reg, "pkg.Sub", "m0");
+    ASSERT_NOT_NULL(m0_owned);
+    ASSERT_STR_EQ(m0_owned->qualified_name, "pkg.Sub.m0");
+
+    cbm_arena_destroy(&reg_arena);
+    PASS();
+}
+
 static TSTree *parse_for_test(TSParser *parser, CBMLanguage lang, const char *src) {
     ts_parser_set_language(parser, cbm_ts_language(lang));
     return ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
@@ -1737,6 +1849,24 @@ TEST(mem_over_budget_follows_the_charged_reading) {
     PASS();
 }
 
+TEST(mem_upcoming_allocation_respects_remaining_budget) {
+    size_t saved = cbm_mem_budget();
+    cbm_mem_set_budget_for_tests(1024);
+    cbm_mem_set_charged_for_tests(1000);
+    bool exact_fits = !cbm_mem_would_exceed_budget(24);
+    bool too_big = cbm_mem_would_exceed_budget(25);
+    bool overflow = cbm_mem_would_exceed_budget(SIZE_MAX);
+    cbm_mem_set_charged_for_tests(1025);
+    bool already_over = cbm_mem_would_exceed_budget(0);
+    cbm_mem_set_charged_for_tests(0);
+    cbm_mem_set_budget_for_tests(saved);
+    ASSERT_TRUE(exact_fits);
+    ASSERT_TRUE(too_big);
+    ASSERT_TRUE(overflow);
+    ASSERT_TRUE(already_over);
+    PASS();
+}
+
 TEST(mem_core_class_names_are_total) {
     ASSERT_TRUE(strcmp(cbm_mem_class_name(CBM_MEM_CLASS_SEMANTIC), "semantic") == 0);
     ASSERT_TRUE(strcmp(cbm_mem_class_name(CBM_MEM_CLASS_ARENA), "arena") == 0);
@@ -1822,6 +1952,7 @@ SUITE(mem) {
 
     /* extraction scratch arena (#2010) */
     RUN_TEST(extract_traversal_stacks_come_from_ctx_scratch_issue2010);
+    RUN_TEST(registry_finalize_into_keeps_index_allocs_in_idx_arena);
     RUN_TEST(field_id_cache_answers_exactly_what_tree_sitter_answers);
     RUN_TEST(cursor_pool_hands_each_depth_its_own_cursor);
     RUN_TEST(mem_core_accounts_alloc_and_free);
@@ -1840,4 +1971,5 @@ SUITE(mem) {
     RUN_TEST(mem_system_available_ram_is_within_total);
     RUN_TEST(mem_system_under_pressure_is_a_pure_threshold);
     RUN_TEST(mem_over_budget_follows_the_charged_reading);
+    RUN_TEST(mem_upcoming_allocation_respects_remaining_budget);
 }
