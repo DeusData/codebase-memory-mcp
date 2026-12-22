@@ -235,6 +235,12 @@ bool cbm_elixir_def_head_is(TSNode signature, TSNode node);
 // naming — drift between private copies caused the Module-mis-attribution of
 // gap #3 (and #438 for the C-declarator case).
 TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang);
+/* F#: the name node of a member_defn, or a null node when it names nothing.
+ * An auto-property (`member val Count = 0`) is named by its property, never
+ * `val`; `source` is the file text the node spans. */
+TSNode cbm_fsharp_member_name(TSNode member, const char *source);
+/* F#: the name of the type_definition enclosing a member_defn, or NULL. */
+char *cbm_fsharp_member_type_name(CBMArena *a, TSNode member, const char *source);
 
 // C++/CUDA out-of-line method definition (`void Foo::bar() {...}`): return the
 // declarator's scope path ("Foo", "ns.Foo") from the qualified declarator, or NULL

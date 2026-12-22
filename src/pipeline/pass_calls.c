@@ -1459,6 +1459,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
          !cbm_weak_member_unique_name_exempt(lang == CBM_LANG_PYTHON,
                                              call->receiver_is_self_attribute, call->callee_name,
                                              res.strategy)) ||
+        /* F# value receivers and the standard .NET members: MUST match the
+         * other resolver exactly. */
+        cbm_fsharp_suppress_dotnet_member(lang == CBM_LANG_FSHARP, call->callee_name,
+                                          res.strategy) ||
         cbm_suppress_weak_local_binding_call(suppress_weak_local_binding,
                                              call->callee_is_locally_bound, res.strategy) ||
         cbm_js_binding_contradicts(ctx->registry, lang, call, result, ctx->gbuf, rel, &res,

@@ -4316,6 +4316,40 @@ TEST(fqn_symbol_prefix_len_matches_fqn_compute) {
     PASS();
 }
 
+/* F# has no type-aware member resolution and every type member is a Method,
+ * so a member call named like a member every .NET value has (`x.ToString()`
+ * on an int), or like a standard collection, delegate or writer member
+ * (`xs.Add 1`), is not bound to a project member by a short-name guess. Other
+ * member names, and resolver-backed strategies, are untouched. */
+TEST(registry_fsharp_dotnet_member_guess_suppressed) {
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "x.ToString", "suffix_match"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "dt.ToString", "unique_name"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "a.Equals", "unique_name"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "h.GetHashCode", "suffix_match"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "conn.Dispose", "suffix_match"));
+    /* The standard collection, delegate and writer members too, on every weak
+     * strategy the predicate knows (F# itself never runs field_type_hint). */
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "xs.Add", "suffix_match"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "m.Remove", "field_type_hint"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "s.GetEnumerator", "unique_name"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "handler.Invoke", "suffix_match"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "w.Write", "unique_name"));
+    /* Contains keeps its guess; a longer name is not the member it starts with. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "set.Contains", "unique_name"));
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "w.WriteLine", "suffix_match"));
+    /* Not a standard member: a project method keeps its guess. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "ctx.GetLogger", "unique_name"));
+    /* A bare call has no receiver: not a member call on a value. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "ToString", "unique_name"));
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "Add", "unique_name"));
+    /* Only a guess is refused. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "x.ToString", "same_module"));
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "xs.Add", "import_map"));
+    /* Other languages are not asked. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(false, "x.ToString", "suffix_match"));
+    PASS();
+}
+
 /* OCaml looks a bare name up in the module holding the caller, then in each
  * module around it, then at the top of the file, and only at bindings written
  * before the call. Two modules each define and call their own `g`, a nested
@@ -5102,6 +5136,7 @@ SUITE(registry) {
     RUN_TEST(registry_resolve_lexical_walks_enclosing_defs_issue1548);
     RUN_TEST(typed_only_nested_def_is_no_lexical_scope_answer);
     RUN_TEST(registry_python_local_bound_at_own_file_issue1548);
+    RUN_TEST(registry_fsharp_dotnet_member_guess_suppressed);
     RUN_TEST(registry_resolve_ocaml_enclosing_modules);
     RUN_TEST(fqn_symbol_prefix_len_matches_fqn_compute);
 }
