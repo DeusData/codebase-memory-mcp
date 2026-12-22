@@ -2,6 +2,7 @@
 #include "lsp_node_iter.h"
 #include "lsp_work.h"
 #include "../helpers.h"
+#include "../../../src/foundation/str_util.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -560,14 +561,7 @@ static void c_parse_template_params(CLSPContext *ctx, TSNode template_decl) {
             TSNode name_node = ts_node_child_by_field_name(param, "name", 4);
             if (ts_node_is_null(name_node)) {
                 // Some grammars put the identifier as a direct child
-                for (uint32_t j = 0; j < ts_node_named_child_count(param); j++) {
-                    TSNode ch = ts_node_named_child(param, j);
-                    if (strcmp(ts_node_type(ch), "type_identifier") == 0 ||
-                        strcmp(ts_node_type(ch), "identifier") == 0) {
-                        name_node = ch;
-                        break;
-                    }
-                }
+                name_node = cbm_type_param_child_name(param);
             }
 
             char *pname = NULL;
@@ -1896,6 +1890,72 @@ const CBMType *c_eval_expr_type(CLSPContext *ctx, TSNode node) {
     return c_eval_expr_type_node(ctx, node);
 }
 
+/* A member call's name node: `op->Cast<LogicalGet>()` names Cast through its
+ * template_method's `name` field; any other field is its own name. */
+static TSNode c_member_name_node(TSNode field) {
+    return strcmp(ts_node_type(field), "template_method") == 0
+               ? ts_node_child_by_field_name(field, "name", 4)
+               : field;
+}
+
+/* `f` called with explicit template arguments (`args_node`, the `<...>`): its
+ * return type with them substituted for its registered parameter names. With
+ * no names registered, a free function guesses the positional T, U, V, W; a
+ * member call (`positional` false) guesses nothing, since a member's explicit
+ * arguments are its own template's and the class's T is no fallback for them
+ * (`b.with<Foo>(1)` on a Box<Bar> never makes T Foo). */
+static const CBMType *c_func_with_explicit_args(CLSPContext *ctx, const CBMRegisteredFunc *f,
+                                                TSNode args_node, bool positional) {
+    // Get the base return type from the function signature
+    const CBMType *base_ret = NULL;
+    if (f->signature->kind == CBM_TYPE_FUNC && f->signature->data.func.return_types &&
+        f->signature->data.func.return_types[0]) {
+        base_ret = f->signature->data.func.return_types[0];
+    }
+    if (!base_ret)
+        return f->signature;
+
+    // Parse explicit template arguments from <...>
+    const CBMType *targs[16] = {
+        NULL}; /* zero-fill: cbm_type_substitute requires NULL-terminated args (uninitialized
+                  tail bound T to stack garbage -> corrupt type graph, bitcoin serialize.h) */
+    int targ_count = 0;
+    if (!ts_node_is_null(args_node)) {
+        uint32_t nc = ts_node_named_child_count(args_node);
+        for (uint32_t i = 0; i < nc && targ_count < 15; i++) {
+            TSNode arg = ts_node_named_child(args_node, i);
+            if (ts_node_is_null(arg))
+                continue;
+            const char *ak = ts_node_type(arg);
+            if (strcmp(ak, "type_descriptor") == 0) {
+                if (ts_node_named_child_count(arg) > 0)
+                    targs[targ_count++] = c_parse_type_node(ctx, ts_node_named_child(arg, 0));
+            } else {
+                targs[targ_count++] = c_parse_type_node(ctx, arg);
+            }
+        }
+    }
+
+    // Substitute explicit template args into return type
+    if (targ_count > 0) {
+        const char **tpn = f->type_param_names;
+        if (tpn) {
+            // Use registered type param names (e.g., ["T", NULL])
+            base_ret = cbm_type_substitute(ctx->arena, base_ret, tpn, targs);
+        } else if (positional) {
+            // Fallback: positional T, U, V
+            const char *fallback_names[] = {"T", "U", "V", "W", NULL};
+            base_ret = cbm_type_substitute(ctx->arena, base_ret, fallback_names, targs);
+        }
+    }
+
+    // Wrap return type in FUNC signature
+    const CBMType **rets = cbm_arena_alloc(ctx->arena, 2 * sizeof(CBMType *));
+    rets[0] = base_ret;
+    rets[1] = NULL;
+    return cbm_type_func_replace_returns(ctx->arena, f->signature, rets);
+}
+
 static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
     const char *kind = ts_node_type(node);
 
@@ -1945,7 +2005,7 @@ static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
         if (ts_node_is_null(arg_node) || ts_node_is_null(field_node))
             return cbm_type_unknown();
 
-        char *field_name = c_node_text(ctx, field_node);
+        char *field_name = c_node_text(ctx, c_member_name_node(field_node));
         if (!field_name)
             return cbm_type_unknown();
 
@@ -1982,8 +2042,13 @@ static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
 
         // Look up method
         const CBMRegisteredFunc *method = c_lookup_member(ctx, type_qn, field_name);
-        if (method && method->signature)
-            return method->signature;
+        if (method && method->signature) {
+            TSNode targs = strcmp(ts_node_type(field_node), "template_method") == 0
+                               ? ts_node_child_by_field_name(field_node, "arguments", 9)
+                               : (TSNode){0};
+            return ts_node_is_null(targs) ? method->signature
+                                          : c_func_with_explicit_args(ctx, method, targs, false);
+        }
 
         // Look up field
         const CBMType *field_type = c_lookup_field_type(ctx, type_qn, field_name, 0);
@@ -2257,55 +2322,7 @@ static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
         }
         if (!f || !f->signature)
             return cbm_type_unknown();
-
-        // Get the base return type from the function signature
-        const CBMType *base_ret = NULL;
-        if (f->signature->kind == CBM_TYPE_FUNC && f->signature->data.func.return_types &&
-            f->signature->data.func.return_types[0]) {
-            base_ret = f->signature->data.func.return_types[0];
-        }
-        if (!base_ret)
-            return f->signature;
-
-        // Parse explicit template arguments from <...>
-        const CBMType *targs[16] = {
-            NULL}; /* zero-fill: cbm_type_substitute requires NULL-terminated args (uninitialized
-                      tail bound T to stack garbage -> corrupt type graph, bitcoin serialize.h) */
-        int targ_count = 0;
-        if (!ts_node_is_null(args_node)) {
-            uint32_t nc = ts_node_named_child_count(args_node);
-            for (uint32_t i = 0; i < nc && targ_count < 15; i++) {
-                TSNode arg = ts_node_named_child(args_node, i);
-                if (ts_node_is_null(arg))
-                    continue;
-                const char *ak = ts_node_type(arg);
-                if (strcmp(ak, "type_descriptor") == 0) {
-                    if (ts_node_named_child_count(arg) > 0)
-                        targs[targ_count++] = c_parse_type_node(ctx, ts_node_named_child(arg, 0));
-                } else {
-                    targs[targ_count++] = c_parse_type_node(ctx, arg);
-                }
-            }
-        }
-
-        // Substitute explicit template args into return type
-        if (targ_count > 0) {
-            const char **tpn = f->type_param_names;
-            if (tpn) {
-                // Use registered type param names (e.g., ["T", NULL])
-                base_ret = cbm_type_substitute(ctx->arena, base_ret, tpn, targs);
-            } else {
-                // Fallback: positional T, U, V
-                const char *fallback_names[] = {"T", "U", "V", "W", NULL};
-                base_ret = cbm_type_substitute(ctx->arena, base_ret, fallback_names, targs);
-            }
-        }
-
-        // Wrap return type in FUNC signature
-        const CBMType **rets = cbm_arena_alloc(ctx->arena, 2 * sizeof(CBMType *));
-        rets[0] = base_ret;
-        rets[1] = NULL;
-        return cbm_type_func_replace_returns(ctx->arena, f->signature, rets);
+        return c_func_with_explicit_args(ctx, f, args_node, true);
     }
 
     // --- call_expression: f(args) ---
@@ -2370,19 +2387,17 @@ static const CBMType *c_eval_expr_type_inner(CLSPContext *ctx, TSNode node) {
                         obj_type = c_simplify_type(ctx, obj_type, false);
                         if (obj_type && obj_type->kind == CBM_TYPE_TEMPLATE &&
                             obj_type->data.template_type.template_args) {
-                            // Use registered type_param_names if available
-                            TSNode field_node = ts_node_child_by_field_name(func_node, "field", 5);
-                            char *method_name =
-                                !ts_node_is_null(field_node) ? c_node_text(ctx, field_node) : NULL;
+                            /* The receiver's arguments are its CLASS's (Box<Bar>: T = Bar),
+                             * so they bind to the class's parameter names, never to the
+                             * method's own: a member template's names (`template <class U>
+                             * U as(U)`) take explicit arguments only
+                             * (c_func_with_explicit_args). Binding Bar to U typed
+                             * `b.as(foo)` as Bar, and the out-of-line
+                             * `template <class T> template <class... A> T &Box<T>::emplace`,
+                             * registered with its own [A], lost T. */
                             const char *recv_qn = type_to_qn(obj_type);
-                            const CBMRegisteredFunc *mf =
-                                (recv_qn && method_name)
-                                    ? c_lookup_member(ctx, recv_qn, method_name)
-                                    : NULL;
-                            const char **tpn = mf ? mf->type_param_names : NULL;
-
-                            // Try class template param names from registered type
-                            if (!tpn && recv_qn) {
+                            const char **tpn = NULL;
+                            if (recv_qn) {
                                 const CBMRegisteredType *rrt =
                                     cbm_registry_lookup_type(ctx->registry, recv_qn);
                                 if (!rrt && ctx->module_qn) {
@@ -4829,7 +4844,7 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
                 TSNode arg_node = ts_node_child_by_field_name(func_node, "argument", 8);
                 TSNode field_node = ts_node_child_by_field_name(func_node, "field", 5);
                 if (!ts_node_is_null(arg_node) && !ts_node_is_null(field_node)) {
-                    char *field_name = c_node_text(ctx, field_node);
+                    char *field_name = c_node_text(ctx, c_member_name_node(field_node));
                     if (field_name) {
                         const CBMType *obj_type = c_eval_expr_type(ctx, arg_node);
 
@@ -7141,6 +7156,9 @@ static bool c_lsp_file_run(CBMArena *arena, CBMFileResult *result, const char *s
                     c_add_type_indexed(&reg, &first_ix, &idx_arena, auto_type);
                 }
             }
+            int tp_count = 0;
+            rf.type_param_names = (const char **)cbm_str_split(
+                arena, d->type_facts ? d->type_facts->type_params : NULL, '|', &tp_count);
 
             cbm_registry_add_func(&reg, rf);
         }
@@ -7320,6 +7338,9 @@ static void c_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, const cha
             if (d->receiver_type) {
                 rf.receiver_type = d->receiver_type; /* borrowed */
             }
+            int tp_count = 0;
+            rf.type_param_names =
+                (const char **)cbm_str_split(arena, d->type_params, '|', &tp_count);
 
             cbm_registry_add_func(reg, rf);
         }

@@ -39407,7 +39407,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":10,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":11,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -39538,24 +39538,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":10,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":10,\"v\":10,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":11,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":11,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":11,\"v\":11,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -39575,7 +39575,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":10,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":11,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -39603,7 +39603,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":10,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":11,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -39696,7 +39696,7 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
             /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":10") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":11") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -42803,6 +42803,133 @@ static int calls_args_overlong_probe(void) {
     return 0;
 }
 
+static void write_cpp_member_template_user(const char *tmp, const char *extra) {
+    char body[1024];
+    snprintf(body, sizeof(body),
+             "#include \"../include/db/op.h\"\n"
+             "namespace db {\n"
+             "void UseAuto(LogicalOperator *op) {\n"
+             "%s"
+             "    auto &get = op->Cast<LogicalGet>();\n"
+             "    get.function.ToSql();\n"
+             "}\n"
+             "void UseAs(Foo foo) {\n"
+             "    Box<Bar> b;\n"
+             "    auto x = b.as(foo);\n"
+             "    x.run();\n"
+             "}\n"
+             "}\n",
+             extra);
+    write_temp_file(tmp, "src/use.cc", body);
+}
+
+static void write_cpp_member_template_fixture(const char *tmp, int pad_files) {
+    write_temp_file(tmp, "include/db/op.h",
+                    "namespace db {\n"
+                    "struct FunctionData {\n"
+                    "    void ToSql() {}\n"
+                    "};\n"
+                    "struct Other {\n"
+                    "    void ToSql() {}\n"
+                    "};\n"
+                    "struct LogicalGet {\n"
+                    "    FunctionData function;\n"
+                    "};\n"
+                    "struct LogicalOperator {\n"
+                    "    template <class TARGET>\n"
+                    "    TARGET &Cast() { return *(TARGET *)this; }\n"
+                    "};\n"
+                    "struct Foo {\n"
+                    "    void run() {}\n"
+                    "};\n"
+                    "struct Bar {\n"
+                    "    void run() {}\n"
+                    "};\n"
+                    "template <class T>\n"
+                    "struct Box {\n"
+                    "    template <class U>\n"
+                    "    U as(U v) { return v; }\n"
+                    "};\n"
+                    "}\n");
+    write_cpp_member_template_user(tmp, "");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "pad/filler%d.cc", i);
+        snprintf(body, sizeof(body), "int filler%d() { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+}
+
+TEST(pipeline_cpp_auto_from_member_template_is_typed_across_files) {
+    static const char lsp[] = "\"strategy\":\"lsp_";
+    int typed[2][2] = {{-1, -1}, {-1, -1}};
+    int cast[2][2] = {{-1, -1}, {-1, -1}};
+    int wrong[2][2] = {{-1, -1}, {-1, -1}};
+    int member_template[2][2] = {{-1, -1}, {-1, -1}};
+    int routes[2] = {-1, -1};
+    for (int mode = 0; mode < 2; mode++) {
+        bool parallel = mode == 1;
+        char tmp[256];
+        char dbs[256];
+        snprintf(tmp, sizeof(tmp), "/tmp/cbm_cpp_mtpl_XXXXXX");
+        snprintf(dbs, sizeof(dbs), "/tmp/cbm_cpp_mtpl_db_XXXXXX");
+        if (!cbm_mkdtemp(tmp) || !cbm_mkdtemp(dbs)) {
+            FAIL("tmpdir");
+        }
+        write_cpp_member_template_fixture(tmp, parallel ? 52 : 0);
+        const char *old_workers = getenv("CBM_WORKERS");
+        char *saved = old_workers ? strdup(old_workers) : NULL;
+        cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+        char db[512];
+        snprintf(db, sizeof(db), "%s/mtpl.db", dbs);
+        for (int phase = 0; phase < 2; phase++) {
+            if (phase == 1) {
+                write_cpp_member_template_user(tmp, "    (void)op;\n");
+            }
+            cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+            int run = p ? cbm_pipeline_run(p) : -1;
+            if (phase == 1) {
+                routes[mode] = (int)cbm_pipeline_incremental_test_last_route();
+            }
+            const char *proj = p ? cbm_pipeline_project_name(p) : NULL;
+            cbm_store_t *s = run == 0 ? cbm_store_open_path(db) : NULL;
+            if (s) {
+                typed[mode][phase] =
+                    go_calls_between(s, proj, ".UseAuto", ".FunctionData.ToSql", lsp);
+                cast[mode][phase] =
+                    go_calls_between(s, proj, ".UseAuto", ".LogicalOperator.Cast", lsp);
+                wrong[mode][phase] = go_calls_between(s, proj, ".UseAuto", ".Other.ToSql", NULL);
+                /* Box<Bar>'s Bar is the class's T, never the member template's
+                 * U: `b.as(foo)` is a Foo, so x.run() is no Bar.run call. */
+                member_template[mode][phase] =
+                    go_calls_between(s, proj, ".UseAs", ".Bar.run", NULL);
+                cbm_store_close(s);
+            }
+            cbm_pipeline_free(p);
+        }
+        if (saved) {
+            cbm_setenv("CBM_WORKERS", saved, 1);
+            free(saved);
+        } else {
+            cbm_unsetenv("CBM_WORKERS");
+        }
+        th_rmtree(tmp);
+        th_rmtree(dbs);
+    }
+    for (int mode = 0; mode < 2; mode++) {
+        ASSERT_TRUE(routes[mode] == CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL ||
+                    routes[mode] == CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        for (int phase = 0; phase < 2; phase++) {
+            ASSERT_EQ(typed[mode][phase], 1);
+            ASSERT_EQ(cast[mode][phase], 1);
+            ASSERT_EQ(wrong[mode][phase], 0);
+            ASSERT_EQ(member_template[mode][phase], 0);
+        }
+    }
+    PASS();
+}
+
 TEST(pipeline_calls_args_overlong_argument_stops_cleanly) {
 #if defined(_WIN32)
     ASSERT_EQ(calls_args_overlong_probe(), 0);
@@ -45028,6 +45155,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_cpp_unresolvable_receiver_stays_unbound_issue1153);
     RUN_TEST(pipeline_cpp_gtest_body_calls_start_at_test_node);
     RUN_TEST(pipeline_cpp_gtest_caller_incremental_matches_full);
+    RUN_TEST(pipeline_cpp_auto_from_member_template_is_typed_across_files);
     RUN_TEST(pipeline_cpp_gtest_preprocessed_view_one_source);
     RUN_TEST(pipeline_cpp_gtest_view_guard_local_class_method);
     RUN_TEST(pipeline_cpp_gtest_view_guard_helper_on_test_line);
