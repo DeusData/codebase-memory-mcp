@@ -40403,6 +40403,206 @@ TEST(pipeline_fastapi_depends_edges) {
     PASS();
 }
 
+/* Depends() edges across an edit. The incremental repair re-parses the edited
+ * files (and the consumers of a changed surface) after purging every edge out
+ * of them, so it must emit their Depends edges again: each case indexes a small
+ * FastAPI project, applies one edit, indexes again (the repair), and compares
+ * every CALLS and INHERITS edge with a fresh full index of the edited tree. The
+ * databases live outside the repository, so the repair sees only the edit. */
+static const char FDI_DATABASE_PY[] = "def get_db():\n    yield None\n";
+static const char FDI_DEPS_PY[] = "def other():\n    return 1\n";
+static const char FDI_ITEMS_PY[] = "from fastapi import APIRouter, Depends\n"
+                                   "from app.database import get_db\n\n"
+                                   "router = APIRouter()\n\n\n"
+                                   "@router.get('/items')\n"
+                                   "def list_items(db=Depends(get_db)):\n"
+                                   "    return []\n";
+
+typedef struct {
+    const char *rel;
+    const char *content;
+} fdi_edit_t;
+
+static int fdi_index(const char *repo, const char *db) {
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
+    if (!p) {
+        return -1;
+    }
+    (void)cbm_pipeline_set_project_name(p, "fdinc");
+    cbm_pipeline_set_persistence(p, false);
+    int rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    return rc;
+}
+
+/* Whether `sig` (pyb_signature) holds the endpoint's Depends edge onto get_db. */
+static bool fdi_has_depends(const char *sig) {
+    for (const char *line = sig; line && *line;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%.*s", (int)len, line);
+        if (strncmp(buf, "CALLS ", 6) == 0 && strstr(buf, ".list_items -> ") &&
+            strstr(buf, ".get_db fastapi_depends")) {
+            return true;
+        }
+        line = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+/* 0 when the second index took `want_route` and equals the fresh full index
+ * edge for edge, and the Depends edge is present after the edit exactly when
+ * `want_depends` is 1 (absent when 0; -1 leaves it to the comparison). Any
+ * other value names the first check that failed. */
+static int fdi_run(const char *name, const fdi_edit_t *edits, int n_edits,
+                   cbm_incremental_route_t want_route, int want_depends) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_fdinc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return 1;
+    }
+    char repo[512];
+    char inc_db[512];
+    char full_db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    write_temp_file(repo, "app/__init__.py", "");
+    write_temp_file(repo, "app/database.py", FDI_DATABASE_PY);
+    write_temp_file(repo, "app/deps.py", FDI_DEPS_PY);
+    write_temp_file(repo, "app/routers/__init__.py", "");
+    write_temp_file(repo, "app/routers/items.py", FDI_ITEMS_PY);
+
+    int rc_base = fdi_index(repo, inc_db);
+    char *base_sig = rc_base == 0 ? pyb_signature(inc_db, "fdinc") : NULL;
+    for (int i = 0; i < n_edits; i++) {
+        write_temp_file(repo, edits[i].rel, edits[i].content);
+    }
+    cbm_pipeline_incremental_test_reset_faults(); /* no route left from an earlier run */
+    int rc_repair = fdi_index(repo, inc_db);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+    char *repair_sig = rc_repair == 0 ? pyb_signature(inc_db, "fdinc") : NULL;
+    int rc_full = fdi_index(repo, full_db);
+    char *full_sig = rc_full == 0 ? pyb_signature(full_db, "fdinc") : NULL;
+
+    int verdict = 0;
+    if (!base_sig || !repair_sig || !full_sig) {
+        verdict = 2;
+    } else if (!fdi_has_depends(base_sig)) {
+        verdict = 3; /* the base index must hold the edge, or nothing is tested */
+    } else if (route != want_route) {
+        verdict = 4;
+    } else if (strcmp(repair_sig, full_sig) != 0) {
+        verdict = 5;
+    } else if (want_depends >= 0 && fdi_has_depends(repair_sig) != (want_depends == 1)) {
+        verdict = 6;
+    }
+    if (verdict != 0) {
+        printf("  %s: verdict %d (route %d, plan files %d dependents %d decline %s)\n"
+               "  repair:\n%s  full:\n%s",
+               name, verdict, (int)route, plan.files, plan.dependents,
+               plan.decline ? plan.decline : "-", repair_sig ? repair_sig : "(none)\n",
+               full_sig ? full_sig : "(none)\n");
+    }
+    free(base_sig);
+    free(repair_sig);
+    free(full_sig);
+    th_rmtree(tmp);
+    return verdict;
+}
+
+/* An edit of the endpoint's body: the router file is re-parsed, and its
+ * Depends edge must come back with it. */
+TEST(incremental_fastapi_depends_router_body_edit) {
+    static const char items[] = "from fastapi import APIRouter, Depends\n"
+                                "from app.database import get_db\n\n"
+                                "router = APIRouter()\n\n\n"
+                                "@router.get('/items')\n"
+                                "def list_items(db=Depends(get_db)):\n"
+                                "    return [1]\n";
+    const fdi_edit_t edits[] = {{"app/routers/items.py", items}};
+    ASSERT_EQ(fdi_run("router body edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 1), 0);
+    PASS();
+}
+
+/* An edit of the dependency's body: database.py is re-parsed, the router is
+ * not. The router's Depends edge into the re-created get_db comes back with
+ * the inbound snapshot, once: the repair emits Depends edges only out of the
+ * files it re-parsed. */
+TEST(incremental_fastapi_depends_dependency_body_edit) {
+    const fdi_edit_t edits[] = {
+        {"app/database.py", "def get_db():\n    db = None\n    yield db\n"}};
+    ASSERT_EQ(fdi_run("dependency body edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 1),
+              0);
+    PASS();
+}
+
+/* The router and its dependency are edited together: the repair re-parses
+ * both, so the Depends edge comes from the re-emitted router alone (the
+ * snapshot saves no edge whose source is repaired), once. */
+TEST(incremental_fastapi_depends_router_and_dependency_edited) {
+    static const char items[] = "from fastapi import APIRouter, Depends\n"
+                                "from app.database import get_db\n\n"
+                                "router = APIRouter()\n\n\n"
+                                "@router.get('/items')\n"
+                                "def list_items(db=Depends(get_db)):\n"
+                                "    return [2]\n";
+    const fdi_edit_t edits[] = {
+        {"app/routers/items.py", items},
+        {"app/database.py", "def get_db():\n    db = None\n    yield db\n"}};
+    ASSERT_EQ(
+        fdi_run("router and dependency edited", edits, 2, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 1),
+        0);
+    PASS();
+}
+
+/* The edit removes the Depends and keeps the module's names (both imports
+ * stay), so the repair runs: it must not keep the old edge. */
+TEST(incremental_fastapi_depends_removed) {
+    static const char items[] = "from fastapi import APIRouter, Depends\n"
+                                "from app.database import get_db\n\n"
+                                "router = APIRouter()\n\n\n"
+                                "@router.get('/items')\n"
+                                "def list_items(db=None):\n"
+                                "    return []\n";
+    const fdi_edit_t edits[] = {{"app/routers/items.py", items}};
+    ASSERT_EQ(fdi_run("depends removed", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 0), 0);
+    PASS();
+}
+
+/* Edits that change a Python module's names or signatures decline the repair
+ * (python_namespace_changed) and rebuild in full today. The three cases below
+ * pin that route and the result: should the planner ever admit such an edit,
+ * the route check fails first, and the case must then be re-checked on the
+ * repair (the dependency's file re-parsed, the unchanged router's Depends
+ * either re-linked from the snapshot or re-emitted with the router). */
+TEST(incremental_fastapi_depends_dependency_signature_change) {
+    const fdi_edit_t edits[] = {{"app/database.py", "def get_db(limit=None):\n    yield None\n"}};
+    ASSERT_EQ(
+        fdi_run("dependency signature change", edits, 1, CBM_INCREMENTAL_ROUTE_FORCED_FULL, 1), 0);
+    PASS();
+}
+
+/* The router is NOT edited, its dependency is renamed: whatever the unchanged
+ * Depends(get_db) resolves to now, the result equals a full index. */
+TEST(incremental_fastapi_depends_dependency_renamed_endpoint_unchanged) {
+    const fdi_edit_t edits[] = {{"app/database.py", "def get_session():\n    yield None\n"}};
+    ASSERT_EQ(fdi_run("dependency renamed", edits, 1, CBM_INCREMENTAL_ROUTE_FORCED_FULL, -1), 0);
+    PASS();
+}
+
+/* The dependency moves to another existing module while the router still
+ * imports it from the old one. */
+TEST(incremental_fastapi_depends_dependency_moved_endpoint_unchanged) {
+    const fdi_edit_t edits[] = {
+        {"app/database.py", "def get_session():\n    yield None\n"},
+        {"app/deps.py", "def other():\n    return 1\n\n\ndef get_db():\n    yield None\n"}};
+    ASSERT_EQ(fdi_run("dependency moved", edits, 2, CBM_INCREMENTAL_ROUTE_FORCED_FULL, -1), 0);
+    PASS();
+}
+
 /* DLL resolve test removed after the associated builds received a Windows
  * Defender Wacatac.B!ml verdict. The opaque verdict did not attribute the
  * result to this feature; see issue #89 for the historical observation. */
@@ -48400,6 +48600,13 @@ SUITE(pipeline_c) {
     /* Incremental reindex */
     /* FastAPI Depends edge tracking (PR #66 port) */
     RUN_TEST(pipeline_fastapi_depends_edges);
+    RUN_TEST(incremental_fastapi_depends_router_body_edit);
+    RUN_TEST(incremental_fastapi_depends_dependency_body_edit);
+    RUN_TEST(incremental_fastapi_depends_router_and_dependency_edited);
+    RUN_TEST(incremental_fastapi_depends_removed);
+    RUN_TEST(incremental_fastapi_depends_dependency_signature_change);
+    RUN_TEST(incremental_fastapi_depends_dependency_renamed_endpoint_unchanged);
+    RUN_TEST(incremental_fastapi_depends_dependency_moved_endpoint_unchanged);
     /* Incremental */
     RUN_TEST(incremental_full_then_noop);
     RUN_TEST(incremental_detects_changed_file);

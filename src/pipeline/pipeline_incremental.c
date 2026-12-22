@@ -2200,6 +2200,20 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         cbm_log_info("pass.timing", "pass", "incr_resolve", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
         cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
+        /* FastAPI Depends() edges of the re-parsed files, as both full builds
+         * emit them after resolve (pass_calls.c, pipeline.c). The repair
+         * purged every edge out of these files, so without this step an edit
+         * dropped their Depends edges until the next full build. Edges out of
+         * the other files are not touched, and those into the re-parsed files
+         * come back with the inbound snapshot (sources outside the repaired
+         * set only), so no edge is doubled; a Depends the edit removed is
+         * simply not emitted again. Non-Python files cost one language check. */
+        if (rc == 0) {
+            CBMFileResult **prior_cache = ctx->result_cache;
+            ctx->result_cache = cache;
+            cbm_pipeline_pass_fastapi_depends(ctx, changed_files, ci);
+            ctx->result_cache = prior_cache;
+        }
         free_incremental_result_cache(cache, ci);
         if (legacy_cross_arena_live) {
             free(all_defs); /* array returned by the existing collect helper */
