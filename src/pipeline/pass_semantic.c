@@ -819,6 +819,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
                                                       ps_module_is_dir(files[i].language));
 
         /* ── INHERITS + DECORATES from definitions ──────────────── */
+        cbm_registry_caller_file_begin(ctx->gbuf, rel);
         const cbm_base_scope_t scope = {
             &result->imports, rel,      files[i].language, module_qn,
             imp_keys,         imp_vals, imp_count,         &php_vendor,
@@ -831,6 +832,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
         /* ── IMPLEMENTS from impl_traits (Rust) ─────────────────── */
         implements_count +=
             resolve_impl_traits(ctx, result, module_qn, imp_keys, imp_vals, imp_count);
+        cbm_registry_caller_file_end();
 
         free(module_qn);
         cbm_pipeline_php_vendor_names_free(&php_vendor);

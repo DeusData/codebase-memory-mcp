@@ -1971,6 +1971,33 @@ static bool import_targetable_label(const char *label) {
     return false;
 }
 
+/* Leading directories the repository paths `a` and `b` share. */
+static int import_shared_dirs(const char *a, const char *b) {
+    int dirs = 0;
+    for (size_t i = 0; a && b && a[i] && a[i] == b[i]; i++) {
+        dirs += a[i] == '/';
+    }
+    return dirs;
+}
+
+/* The symbol-name fallback's order between two same-named hits: the smaller
+ * qualified name first (stable and route-independent). A VB6 `Implements
+ * IFoo` names a class by its bare name, and a project may hold two copies of
+ * it (one per build tree): there the hit nearest the importing file (most
+ * leading directories shared) comes first, then the smaller name (#2564). */
+static bool import_hit_before(CBMLanguage language, const char *source_rel,
+                              const cbm_gbuf_node_t *cand, const cbm_gbuf_node_t *best) {
+    if (language == CBM_LANG_VB6) {
+        int near_cand = import_shared_dirs(source_rel, cand->file_path);
+        int near_best = import_shared_dirs(source_rel, best->file_path);
+        if (near_cand != near_best) {
+            return near_cand > near_best;
+        }
+    }
+    return cand->qualified_name && best->qualified_name &&
+           strcmp(cand->qualified_name, best->qualified_name) < 0;
+}
+
 /* #2127: a Python import path spells the module chain that owns the imported
  * name (`from unittest.mock import patch` -> unittest, mock). Strategy 3 matches
  * the leaf name alone, so an EXTERNAL import (stdlib / third party: no project
@@ -3996,6 +4023,14 @@ static const cbm_gbuf_node_t *resolve_import_after_path(
                         !import_targetable_label(cand->label)) {
                         continue;
                     }
+                    /* A VB6 import is `Implements IFoo`: it names a class,
+                     * never a same-named property or procedure (an
+                     * `Implements EncoderFallback` took a same-named Method,
+                     * and the parallel route's INHERITS, which follows the
+                     * import, was lost; #2564). */
+                    if (language == CBM_LANG_VB6 && !cbm_label_is_type_like(cand->label)) {
+                        continue;
+                    }
                     /* A Python def-local (#1548) is no importable name. */
                     if (import_candidate_is_python_local(ctx->gbuf, cand)) {
                         continue;
@@ -4016,8 +4051,7 @@ static const cbm_gbuf_node_t *resolve_import_after_path(
                     if (py_external && python_external_hit_rejected(imp, cands[ci], ci > 0, cand)) {
                         continue; /* #2127: not the external module's symbol */
                     }
-                    if (!best || (cand->qualified_name && best->qualified_name &&
-                                  strcmp(cand->qualified_name, best->qualified_name) < 0)) {
+                    if (!best || import_hit_before(language, source_rel, cand, best)) {
                         best = cand;
                     }
                 }

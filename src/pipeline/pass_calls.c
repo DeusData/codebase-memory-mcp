@@ -916,8 +916,10 @@ static const cbm_gbuf_node_t *calls_find_source(cbm_pipeline_ctx_t *ctx, const c
         src = cbm_gbuf_find_by_qn(ctx->gbuf, enclosing_qn);
         /* A class-level call in a directory-module language carries the
          * DIRECTORY module QN, which hits the shared Folder/Project node —
-         * attribute to this file's File node instead (#787). */
-        if (cbm_pipeline_node_is_dir_container(src)) {
+         * attribute to this file's File node instead (#787). An index
+         * file's definition can carry a sibling's module QN: not its source. */
+        if (cbm_pipeline_node_is_dir_container(src) ||
+            cbm_pipeline_node_is_foreign_module(src, rel)) {
             src = NULL;
         }
     }
@@ -1023,9 +1025,9 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
                                                  const cbm_gbuf_node_t *source_node,
                                                  const cbm_gbuf_node_t *target_node,
                                                  bool arrow_bound, cbm_resolution_t *res) {
-    switch (cbm_call_onto_field_policy(lang, call->callee_name, target_node->label,
-                                       target_node->file_path, source_node->qualified_name,
-                                       target_node->qualified_name)) {
+    switch (cbm_call_onto_field_policy_from(lang, rel, call->callee_name, target_node->label,
+                                            target_node->file_path, source_node->qualified_name,
+                                            target_node->qualified_name)) {
     case CBM_FIELD_CALL_DROP:
         return NULL;
     case CBM_FIELD_CALL_AS_USAGE:
@@ -1099,8 +1101,9 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
 
 /* The one binding-precedence choice of both call resolvers (MUST match
  * pass_parallel.c): a flat `require` member binding (#3406) before generic name
- * resolution, then OCaml's enclosing modules' binding written before the call,
- * else cbm_registry_resolve_call_scoped. */
+ * resolution, then the VB6 step (cbm_registry_resolve_vb6_call), then OCaml's
+ * enclosing modules' binding written before the call, else
+ * cbm_registry_resolve_call_scoped. */
 cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                                  const CBMCall *call, const char *module_qn,
                                                  const char **import_map_keys,
@@ -1111,6 +1114,10 @@ cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const 
     if (cbm_registry_resolve_require_member(r, call, lang, imports, import_map_keys,
                                             import_map_vals, import_map_count, &member)) {
         return member;
+    }
+    if (lang == CBM_LANG_VB6) {
+        return cbm_registry_resolve_vb6_call(r, gb, call, module_qn, import_map_keys,
+                                             import_map_vals, import_map_count, caller_test);
     }
     if (lang == CBM_LANG_OCAML) {
         cbm_resolution_t enclosing = cbm_registry_resolve_ocaml_enclosing(
@@ -1765,6 +1772,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
             cbm_registry_project_names_begin(project_names, project_name_count);
         }
         cbm_external_import_index_t ext_imports = {0};
+        cbm_registry_caller_file_begin(ctx->gbuf, rel);
         cbm_spawn_file_begin(result->imports.items, result->imports.count);
         cbm_site_file_t site;
         cbm_pipeline_site_bind_begin(&site, ctx, ctx->gbuf, rel, files[i].language, result,
@@ -1787,6 +1795,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         }
         cbm_pipeline_site_bind_end(&site, ctx->gbuf);
         cbm_spawn_file_end();
+        cbm_registry_caller_file_end();
         cbm_registry_project_names_end();
         cbm_pipeline_external_import_index_free(&ext_imports);
         cbm_pipeline_lsp_index_free(&lsp_index);
@@ -1945,6 +1954,7 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
         build_import_map(ctx, files[i].rel_path, files[i].language, result, &imp_keys, &imp_vals,
                          &imp_count);
 
+        cbm_registry_caller_file_begin(ctx->gbuf, files[i].rel_path);
         for (int d = 0; d < result->defs.count; d++) {
             CBMDefinition *def = &result->defs.items[d];
             if (!is_callable_def(def)) {
@@ -1960,6 +1970,7 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
                                               imp_vals, imp_count);
             free(sig);
         }
+        cbm_registry_caller_file_end();
 
         free(module_qn);
         free_import_map(imp_keys, imp_vals, imp_count);

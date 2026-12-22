@@ -259,12 +259,16 @@ static void try_emit_assignment_write(CBMExtractCtx *ctx, TSNode node, const cha
     }
     bool is_member = false;
     char *name = resolve_lhs_write_name(ctx, left, &is_member);
+    if (name && ctx->language == CBM_LANG_VB6) {
+        cbm_vb6_strip_type_suffix(name); /* `gPath$ = "x"` writes gPath */
+    }
     if (name && name[0] && !cbm_is_keyword(name, ctx->language)) {
-        CBMReadWrite rw;
+        CBMReadWrite rw = {0};
         rw.var_name = name;
         rw.is_write = true;
         rw.enclosing_func_qn = func_qn;
         rw.is_member_access = is_member;
+        rw.site_start_byte = ts_node_start_byte(left);
         cbm_rw_push(&ctx->result->rw, ctx->arena, rw);
     }
 }
@@ -339,12 +343,16 @@ void handle_readwrites(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
         if (!ts_node_is_null(left)) {
             bool is_member = false;
             char *name = resolve_lhs_write_name(ctx, left, &is_member);
+            if (name && ctx->language == CBM_LANG_VB6) {
+                cbm_vb6_strip_type_suffix(name); /* `gPath$ = "x"` writes gPath */
+            }
             if (name && name[0] && !cbm_is_keyword(name, ctx->language)) {
-                CBMReadWrite rw;
+                CBMReadWrite rw = {0};
                 rw.var_name = name;
                 rw.is_write = true;
                 rw.enclosing_func_qn = state->enclosing_func_qn;
                 rw.is_member_access = is_member;
+                rw.site_start_byte = ts_node_start_byte(left);
                 cbm_rw_push(&ctx->result->rw, ctx->arena, rw);
             }
         }

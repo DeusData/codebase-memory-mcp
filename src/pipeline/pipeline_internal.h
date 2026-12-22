@@ -291,16 +291,28 @@ cbm_resolution_t cbm_registry_resolve_call_lang(const cbm_registry_t *r, const c
                                                 const char **import_map_vals, int import_map_count,
                                                 CBMLanguage lang);
 /* The registry step of BOTH call resolvers once the LSP has not answered:
- * for Python, the def or class `callee_name` binds in the nearest def enclosing
- * `scope_qn` (cbm_registry_resolve_lexical, "lexical_scope"); otherwise, or
- * when there is no such local, cbm_registry_resolve_call_lang. `caller_test`:
- * the calling definition's test verdict, as for cbm_registry_resolve_ref. */
+ * for VB6, the member of the caller's own class first (`scope_qn` names the
+ * class); for Python, the def or class `callee_name` binds in the nearest def
+ * enclosing `scope_qn` (cbm_registry_resolve_lexical, "lexical_scope");
+ * otherwise, or when there is no such member or local,
+ * cbm_registry_resolve_call_lang. `caller_test`: the calling definition's test
+ * verdict, as for cbm_registry_resolve_ref. */
 cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const char *callee_name,
                                                   const char *module_qn,
                                                   const char **import_map_keys,
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
                                                   const char *scope_qn, bool caller_test);
+/* The VB6 call step of BOTH call resolvers: no answer for a callee a local or
+ * parameter binds (CBMCall.callee_is_locally_bound); the caller's own class
+ * member first, then cbm_registry_resolve_call_lang; and an answer whose
+ * definition cannot take the call (CBM_PROP_VB6_MEMBER on its node in `gb`:
+ * `Left$(s, 3)` is the String function, not a `Property Get Left()`) is none. */
+cbm_resolution_t cbm_registry_resolve_vb6_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                               const CBMCall *call, const char *module_qn,
+                                               const char **import_map_keys,
+                                               const char **import_map_vals, int import_map_count,
+                                               bool caller_test);
 /* The OCaml step of BOTH call resolvers, before cbm_registry_resolve_call_scoped
  * (cbm_pipeline_resolve_bound_call): the nearest enclosing module's binding of a
  * bare callee written before the call (registry.c). `gb` holds the candidates'
@@ -428,6 +440,24 @@ const char *cbm_stem_marks_module_qn(const cbm_stem_marks_t *m, const char *qn,
 static inline bool cbm_pipeline_node_is_dir_container(const cbm_gbuf_node_t *node) {
     return node && node->label &&
            (strcmp(node->label, "Folder") == 0 || strcmp(node->label, "Project") == 0);
+}
+
+/* True when the node an enclosing QN found for a reference in the index file
+ * `rel` is ANOTHER file's Module node. An index file's definitions are named
+ * under its directory (index.html's `const app = () => ...` is `dir.app`), so
+ * one can carry the module QN of a sibling file (app.py's `dir.app`), and the
+ * lookup lands on that file's Module. Source-node finders treat such a hit as
+ * a miss and fall back to the caller's own File node. Other files are not
+ * judged (their answer stays as before). */
+static inline bool cbm_pipeline_node_is_foreign_module(const cbm_gbuf_node_t *node,
+                                                       const char *rel) {
+    if (!node || !node->label || strcmp(node->label, "Module") != 0 || !node->file_path || !rel ||
+        strcmp(node->file_path, rel) == 0) {
+        return false;
+    }
+    const char *stem = NULL;
+    size_t len = cbm_fqn_path_stem(rel, &stem);
+    return cbm_fqn_stem_left_out(stem, len) && stem[0] != '_'; /* index, not __init__ */
 }
 
 /* Time unit conversions */
@@ -2103,8 +2133,40 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      #3383, #3385, #3442, #3417, #3410, #3409, #3432, #3431, #3361, #3447,
  *      #3389, #3414, #3419, #3321, #3376, #3433, #3368, #3377, #3382, #3311,
  *      #2976, #3357, #3319 and #3443.)
+ *  30: C++: `Widget w(size);`, whose argument names a local, a parameter or a
+ *      data member, declares a variable constructed from it, not a function:
+ *      the variable is typed and its constructor call recorded, so the calls
+ *      through it bind (c_lsp.c). With several workers, a constructor row no
+ *      longer stands in for a call site when the parallel route decides
+ *      whether a C, C++ or CUDA file needs the cross-file run
+ *      (pass_parallel.c). An index built before holds the old edges for its
+ *      unchanged files, so it rebuilds once on upgrade.
+ *  31: a name an index file (index.ts, index.svelte, index.php, index.py,
+ *      ...) uses without a receiver binds that file's own definition: the
+ *      same-module lookup also searches the scope those definitions are
+ *      named under (the directory) and takes only what that index file made,
+ *      in the caller's language, on a node in that very file; a reference in
+ *      an index file is never sourced from another file's Module node whose
+ *      QN one of its definitions shares (helpers.c, fqn.c, registry.c,
+ *      pass_calls.c, pass_usages.c, pass_semantic.c, pass_parallel.c,
+ *      pass_definitions.c, pass_lsp_cross.c, pipeline_incremental.c). An
+ *      index built before holds the old targets and sources for its
+ *      unchanged index files, so it rebuilds once on upgrade.
+ *  32: Visual Basic 6 files (.bas, .cls, .frm, .ctl, .dsr, .pag, chosen by
+ *      their content) are indexed as VB6: classes, procedures, properties,
+ *      variables; a bare or `Me.` call binds the class module's own member
+ *      first, a reference into the caller's own file stands, names meet
+ *      their definitions without the type character, and `Implements`
+ *      names the nearest class; a built-in written with a type character or
+ *      called with arguments binds no property or scalar of that name, a
+ *      local or parameter is no member, and a declaration is no usage of
+ *      itself (language.c, extract_defs.c, extract_calls.c, extract_usages.c,
+ *      extract_semantic.c, registry.c, pass_calls.c, pass_usages.c,
+ *      pass_parallel.c, pass_pkgmap.c, doc_links_md.c). An index built before
+ *      holds these files under another language or none, so it rebuilds once
+ *      on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 29 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 32 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2438,6 +2500,9 @@ typedef enum {
  * cache allocation. Reset explicitly so one test cannot affect another. */
 void cbm_pipeline_incremental_test_fail_result_cache_alloc_once(void);
 void cbm_pipeline_incremental_test_force_legacy_partial_once(void);
+/* Paths the delta repair binds per statement (pipeline_delta.c), lowered so a
+ * test crosses chunk boundaries with a few files; 0 restores the default. */
+void cbm_delta_test_set_in_chunk(int paths_per_chunk);
 void cbm_pipeline_incremental_test_fail_after_stage_dump_once(void);
 void cbm_pipeline_incremental_test_cancel_after_predump_once(void);
 void cbm_pipeline_incremental_test_cancel_after_destination_prepare_once(void);

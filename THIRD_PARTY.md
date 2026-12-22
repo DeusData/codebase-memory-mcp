@@ -129,8 +129,8 @@ License summary:
   upstream) and the regeneration recipe live in `tools/tree-sitter-vba/`, and
   the parser is generated in this repository with tree-sitter-cli 0.25.10.
   Upstream's `THIRD_PARTY_LICENSE.md` covers only its test fixtures, none of
-  which is carried here. The grammar is vendored ahead of VB6/VBA extraction
-  (#2564); provenance hashes are in
+  which is carried here. VB6/VBA extraction (#2564) uses it as
+  `CBM_LANG_VB6`; provenance hashes are in
   `internal/cbm/vendored/grammars/MANIFEST.md`.
 
 ### tree-sitter-vbnet (with CodeGraph's real-world VB.NET patch)
