@@ -2043,8 +2043,68 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      nullable parameter's type is its user type (extract_defs.c). An index
  *      built before holds the edges and texts of the version before for its
  *      unchanged Kotlin files, so it rebuilds once on upgrade.
+ *  29: C/C++/CUDA: an out-of-line definition, namespaced or not, belongs to
+ *      its class, a member call never binds a free function, the name
+ *      fallback stays off system headers, type names and foreign fields, an
+ *      include of a source file targets that File, and `auto` is typed from a
+ *      member template's explicit arguments (extract_defs.c,
+ *      extract_unified.c, c_lsp.c, registry.c, pass_pkgmap.c). C, C++, CUDA,
+ *      Objective-C and C#: a class member below 16 conditional blocks is
+ *      extracted, and so is every method of an Objective-C implementation
+ *      (extract_defs.c). Rust: a std-rooted path never binds a same-named
+ *      local function, the package's own crate and its in-tree path
+ *      dependencies are the project's, and a std trait's fully qualified call
+ *      reaches the receiver's impl (rust_lsp.c, rust_cargo.c). Go: a grouped
+ *      `var ( ... )` declares Variables, a local shadows an imported
+ *      package's name, non-test code never CALLS into a _test.go file, and a
+ *      sarama consumer group ID is no topic (extract_defs.c, go_lsp.c,
+ *      registry.c, extract_calls.c). JS/TS/TSX: calls to returned functions,
+ *      callbacks and loaded modules keep their lexical and module origin, a
+ *      destructured require binds by member, calls in a nested index file
+ *      keep their component or method as caller, a namespace import names its
+ *      module and a named-import class its static members, only a true getter
+ *      is read as its value and no setter shadows it, a constructor's option
+ *      callbacks bind no call by name alone, a literal fetch / axios `method`
+ *      gives the Route its verb, a referenced tsconfig's path aliases apply
+ *      to its own project, and a stylesheet beside a same-stem script takes
+ *      `#ext` (extract_usages.c, extract_imports.c, extract_defs.c,
+ *      extract_calls.c, ts_lsp.c, registry.c, path_alias.c, pass_pkgmap.c).
+ *      OCaml: an enclosing module's binding is visible from the line its
+ *      `let` is written on, and a `let rec` sees itself (registry.c). C#
+ *      class fields and return types past 512 walk nodes, and PHP classes,
+ *      traits and enums past 256, are read (cs_lsp.c, php_lsp.c); VB.NET
+ *      parses the statements, queries and REM lines it left as errors (vbnet
+ *      parser.c); a Spring mapping path without a leading slash is a Route
+ *      (extract_defs.c); a Kotlin or Java test file TESTS_FILE its production
+ *      file, and spec and test packages under src/main are production
+ *      (helpers.c, pass_tests.c). C/C++: a call through a lower-case scope
+ *      that names a namespace the index has seen binds only a candidate under
+ *      that namespace, a std:: call binds a project definition only in std or
+ *      its reserved inline namespaces, and a call through a namespace alias
+ *      is named by its target (extract_calls.c, registry.c). Python: an
+ *      import inside a def binds in that def's scope only, from the statement
+ *      on (extract_imports.c, py_lsp.c, pass_semantic.c, registry.c). C#: a
+ *      generic type's QN carries its arity (Box`1), so Box and Box<T> are two
+ *      types, and its references, bases and doc comments name it so; a plain
+ *      name binds only the framework types (extract_defs.c,
+ *      extract_unified.c, cs_lsp.c, doc_links_cs.c). F#: a type's members are
+ *      Methods that own their calls, an auto-property is named by its
+ *      property, and a member call named like a member every .NET value has
+ *      (ToString, Equals, Dispose, Add, ...) binds no project member by a
+ *      name guess (extract_defs.c, extract_unified.c, registry.c). Svelte: a
+ *      call or usage a component's markup writes (attribute values, `{...}`
+ *      tags, `{#if}` conditions, `{#each}` collections) is the component's,
+ *      except a name an enclosing block binds, and a markup usage reaches only
+ *      what the component's <script> declares at its top level (in an
+ *      index.svelte too) or imports (extract_imports.c). An index built before
+ *      holds the previous nodes, QNs and edges for its unchanged files, so it
+ *      rebuilds once on upgrade. (The merges after version 28 that changed
+ *      extraction or resolution: #3331, #3430, #3458, #3440, #3404, #2453,
+ *      #3383, #3385, #3442, #3417, #3410, #3409, #3432, #3431, #3361, #3447,
+ *      #3389, #3414, #3419, #3321, #3376, #3433, #3368, #3377, #3382, #3311,
+ *      #2976, #3357, #3319 and #3443.)
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 28 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 29 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
