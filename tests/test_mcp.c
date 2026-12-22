@@ -17353,11 +17353,12 @@ TEST(search_code_scan_live_child_deadline_is_bounded_and_fails_closed) {
     cbm_mcp_server_set_search_scan_timeout_for_test(srv, 0, false);
     cbm_mcp_server_free(srv);
     cleanup_prefilter_dir(tmp, src_path, vendor_path);
-    /* What the call left behind is checked before the folder delete, so a
+    bool cache_closed = mcp_search_cache_close(&cache);
+    /* What the call left behind is judged before the folder delete, so a
      * leftover is reported as one rather than as a failed delete. */
     ASSERT_EQ(command_artifacts, 0);
     ASSERT_EQ(scratch_after, 0);
-    ASSERT_TRUE(mcp_search_cache_close(&cache));
+    ASSERT_TRUE(cache_closed);
     ASSERT_TRUE(bounded);
     ASSERT_TRUE(timed_out);
     ASSERT_TRUE(partial_hidden);
