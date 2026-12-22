@@ -120,6 +120,49 @@ def inspect_profiles(root, producer, verifier):
     refused(call(producer, [limit])[0], "budget_exhausted")
 
 
+def check_comment_lines(root, producer, verifier):
+    source = ("export function before(x:number):boolean {\r\n"
+              "    // signed positions\r\n"
+              "    // return true;\r\n"
+              "    return !(x >= 0);\r\n}\r\n")
+    project = root / "positions"
+    project.mkdir()
+    file = project / "position.ts"
+    file.write_bytes(source.encode())
+    cache = root / "positions-db"
+    invoke(producer, root / "p", cache, dict(repo_path=str(project), name=project.name,
+                                             mode="full"), command="index_repository")
+    query = dict(project=project.name, format="json", suggest_verify=True)
+    page, = tools(producer, [("search_graph", dict(query, name_pattern="^before$"))], cache=cache)
+    group, = page["groups"]
+    snippet, = tools(producer, [("get_code_snippet", dict(
+        query, qualified_name=group["qn_prefix"] + ".before"))], cache=cache)
+    indexed = snippet["verification"]["request"]
+    inline = dict(action="check", language="typescript", source=source, symbol="before")
+    for model_request in (inline, indexed):
+        requests = [dict(model_request, requires=pre, ensures="result == true")
+                    for pre in ("x<0", "true")]
+        results = tools(producer, [("verify", q) for q in requests], cache=cache)
+        if [r["verdict"] for r in results] != ["PROVEN", "DISPROVEN"]:
+            raise AssertionError(("TypeScript comment lines", results))
+        witness = results[1]["witness"]
+        if witness["result"] is not False or witness["inputs"]["x"] < 0 or witness["line"] != 4:
+            raise AssertionError(("wrong position or line", witness))
+        replay = [("verify", dict(q, action="replay", certificate=r["certificate"]))
+                  for q, r in zip(requests, results)]
+        for result, proof in zip(results, tools(verifier, replay, cache=cache), strict=True):
+            if not proof.get("replay") or any(result.get(k) != proof.get(k)
+                                             for k in ("witness", "verdict", "binding")):
+                raise AssertionError("comment replay")
+        changed = source.replace("signed positions", "other comment")
+        if model_request is inline:
+            replay = [(name, dict(q, source=changed)) for name, q in replay]
+        else:
+            file.write_bytes(changed.encode())
+        for stale in tools(verifier, replay, cache=cache):
+            refused(stale, "stale")
+
+
 def check_branch_offsets(producer, verifier):
     # Both arms have a compound return. Their successors must be rebased
     # independently, including the short-circuit exits of a negated group.
@@ -216,3 +259,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="types-", dir="/tmp" if os.name == "posix" else None) as d:
         inspect_profiles(Path(d).resolve(), p, v)
         indexed(Path(d).resolve(), p, v)
+        check_comment_lines(Path(d).resolve(), p, v)

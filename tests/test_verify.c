@@ -452,6 +452,36 @@ TEST(verify_rust_const_call_rejected) {
     PASS();
 }
 
+TEST(verify_typescript_comment_lines) {
+    const char *body = "export function f(x:number):boolean {\\r\\n"
+                       "    // x is a position\\r\\n"
+                       "    // return true;\\r\\n"
+                       "    return !(x >= 0);\\r\\n}";
+    ASSERT(scalar_case("typescript", body, "x<0", "result==true", "PROVEN"));
+    ASSERT(scalar_case("typescript", body, "x>=0", "result==false", "PROVEN"));
+    ASSERT(scalar_case("typescript", body, "true", "result==true", "DISPROVEN"));
+    ASSERT(scalar_case("typescript", "function f(x:number){const y=x;\\n// alias\\nreturn y;}",
+                       "true", "result==x", "PROVEN"));
+    ASSERT(scalar_case("typescript", "function f(x:number){const y=x;return\\n// alias\\ny;}",
+                       "true", "result==x", "UNKNOWN"));
+    ASSERT(stdlib_result("typescript", "function f(x:number){\\n// max\\nreturn Math.max(x,0);}",
+                         "true", "result>=0", "verdict", "PROVEN"));
+    ASSERT(stdlib_result("typescript", "function f(x:number){return\\n// max\\nMath.max(x,0);}",
+                         "true", "result>=0", "verdict", "UNKNOWN"));
+    const char *bad[] = {
+        "function f(x:number){return\\n// preserve ASI\\nx>0;}",
+        "function f(x:number){\\n// text\\rreturn false;\\nreturn true;}",
+        "function f(x:number){\\n// text\\u2028return false;\\nreturn true;}",
+        "function f(x:number){\\n// text\\u2029return false;\\nreturn true;}",
+        "function f(x:number){\\n// return false;}",
+        "function f(x:number){\\n// ignored\\nrun();return true;}",
+        "function f(x:number){\\n/* block */return true;}",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        ASSERT(scalar_case("typescript", bad[i], "true", "result==true", "UNKNOWN"));
+    PASS();
+}
+
 TEST(verify_boolean_returns) {
     const char *models[][2] = {
         {"c", "_Bool f(int x,int y){return x>=0 && x<y;}"},
@@ -763,6 +793,7 @@ SUITE(verify) {
     RUN_TEST(verify_invalid_scalar_declarations);
     RUN_TEST(verify_c_character_assumption_change);
     RUN_TEST(verify_rust_const_call_rejected);
+    RUN_TEST(verify_typescript_comment_lines);
     RUN_TEST(verify_boolean_returns);
     RUN_TEST(verify_go_int_domain);
     RUN_TEST(verify_boolean_rejections);

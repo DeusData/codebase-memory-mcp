@@ -81,6 +81,26 @@ static size_t token_width(const reader *r) {
     return n;
 }
 
+/* Skip only a whole TypeScript comment line after a line break. Leave its
+ * terminator for advance() so return-line checks and witness lines survive.
+ * A bare CR, U+2028 or U+2029 could end the comment before hidden code. */
+static bool ts_comment_line(reader *r) {
+    if (r->lang != TS_LANG || r->line == r->last_line || r->end - r->token < 2 ||
+        r->token[0] != '/' || r->token[1] != '/')
+        return false;
+    const char *s = r->token + 2;
+    while (s < r->end && *s != '\n' && *s != '\r') {
+        if (*s != '\t' && ((unsigned char)*s < ' ' || (unsigned char)*s > '~'))
+            return false;
+        ++s;
+    }
+    if (s < r->end && *s == '\r' && (s + 1 == r->end || s[1] != '\n'))
+        return false;
+    r->column += (int)(s - r->token);
+    r->token = s;
+    return true;
+}
+
 static void advance(reader *r) {
     r->last_line = r->line;
     r->token += r->width;
@@ -95,6 +115,8 @@ static void advance(reader *r) {
             }
             r->line++;
             r->column = 0;
+        } else if (c == '/' && ts_comment_line(r)) {
+            continue;
         } else {
             break;
         }

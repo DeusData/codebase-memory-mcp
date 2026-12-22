@@ -204,6 +204,8 @@ Write the postcondition as `result == true`, `result == false`, `result != true`
 | TypeScript | Optional `: boolean` | `return lo <= x && x <= hi;` |
 | Go | `bool` | `return lo <= x && x <= hi` |
 
+TypeScript accepts standalone `//` comment lines after a line break. Use printable ASCII or tabs with LF or CRLF endings. Comments preserve witness line numbers and remain part of the source binding, so editing one requires fresh evidence. A line break after `return` still prevents a proof. Block comments and trailing comments are outside this syntax.
+
 Return a Boolean literal or comparisons of parameters and decimal i32 constants. Comparisons support grouping, short-circuit conjunction and disjunction, and negation of a parenthesized group. Simple comparison branches may contain early returns. Write Python `True`, `False`, `and`, `or` and `not` in the source. C assumes two’s-complement 32-bit int and the standard Boolean definitions. The other scalar input assumptions still apply. The limit of 32 includes the enclosing branch depth and the number of comparisons in a return expression. Implicit truthiness, arithmetic, comparison chains, calls, locals, loops, schema 1 and composition are outside this profile.
 
 ### Go scalar boundary
