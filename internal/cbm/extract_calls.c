@@ -1734,6 +1734,9 @@ static char *vb_strip_type_suffix(char *text) {
     if (paren) {
         *paren = '\0';
     }
+    /* `As [Errors]` / `New [Type]()`: the escape brackets are lexical; the
+     * resolver's type lookups spell the bare word. */
+    cbm_vb_strip_escape_brackets(text);
     return text[0] ? text : NULL;
 }
 
@@ -1827,6 +1830,14 @@ static bool vb_name_eq(const char *a, const char *b) {
  * (vb_member_types, registry.c). A chain of two or more hops past the root
  * stays VB_RECEIVER_EXTERNAL: the intermediate member's type is unread. */
 #define VB_RECEIVER_CHAIN "<chain>"
+
+/* Marker for a receiver the file DECLARES without a type (`Dim p`, an
+ * untyped field or parameter): the local or the field shadows any module
+ * global of the name (VB takes it first), so the resolve phase must not
+ * type the receiver through the module-globals index. Emitted for member
+ * reads only — a call on the same receiver keeps NULL, the same-as-main
+ * name match (review #3402). */
+#define VB_RECEIVER_UNTYPED "<untyped>"
 
 /* Marker prefix for a receiver that is a bare upper-case name nothing in
  * the file binds (`Regex.Matches`, `RMHomeConst.ADD`): either a type name
@@ -1934,14 +1945,23 @@ typedef struct {
 
 /* Append `name`/`type` unless the table already holds the name (the earlier
  * entry wins: parameters come before locals, and the pre-order Dim walk
- * keeps the first declaration of a shadowed name). */
-static void vb_binding_add(CBMArena *a, vb_scope_types_t *t, const char *name, const char *type,
+ * keeps the first declaration of a shadowed name). An untyped entry
+ * (`Dim x`, Object) binds too — it shadows the class member and any module
+ * global of the name — but a later TYPED declaration of the name supersedes
+ * it. A keyword-escaped name (`Dim [Option] As …`) is stored bare:
+ * references spell it without the brackets. */
+static void vb_binding_add(CBMArena *a, vb_scope_types_t *t, char *name, const char *type,
                            bool is_param) {
     if (!name || !name[0]) {
         return;
     }
+    cbm_vb_strip_escape_brackets(name);
     for (int i = 0; i < t->count; i++) {
         if (vb_name_eq(t->items[i].name, name)) {
+            if (type && !t->items[i].type) {
+                t->items[i].type = type;
+                t->items[i].is_param = is_param;
+            }
             return;
         }
     }
@@ -1978,13 +1998,11 @@ static void vb_collect_local_bindings(CBMArena *a, TSNode scope, const char *sou
                 continue;
             }
             char *type = vb_declarator_type(a, child, source);
-            /* Only a typed declarator binds: an untyped one (`Dim x`, Object)
-             * answered the name with NULL and the search moved on, so a
-             * later typed declaration (or the class member) could still
-             * win — keeping it in the table would hide that later entry. */
-            if (type) {
-                vb_binding_add(a, t, cbm_node_text(a, nm, source), type, false);
-            }
+            /* An untyped declarator (`Dim x`, Object) binds without a type:
+             * it shadows the class member and any module global of the
+             * name. A later typed declaration of the name still supersedes
+             * it (vb_binding_add). */
+            vb_binding_add(a, t, cbm_node_text(a, nm, source), type, false);
         }
     }
     if (strcmp(nk, "for_each_statement") == 0 || strcmp(nk, "for_statement") == 0) {
@@ -2192,6 +2210,9 @@ static char *vb_typed_root_answer(CBMExtractCtx *ctx, const char *type, TSNode a
         TSNode member = ts_node_child_by_field_name(above, TS_FIELD("member"));
         char *mtext =
             ts_node_is_null(member) ? NULL : cbm_node_text(ctx->arena, member, ctx->source);
+        if (mtext) {
+            cbm_vb_strip_escape_brackets(mtext);
+        }
         if (mtext && mtext[0] && strchr(mtext, '.') == NULL) {
             return cbm_arena_sprintf(ctx->arena, "%s%s.%s", VB_RECEIVER_CHAIN, type, mtext);
         }
@@ -2202,10 +2223,14 @@ static char *vb_typed_root_answer(CBMExtractCtx *ctx, const char *type, TSNode a
 /* The receiver's declared type of a VB member access, or NULL when nothing
  * in the file states it. An EMPTY string marks a Me.F.M chain whose member F
  * the class does not declare: F is external (framework), so no same-named
- * project member may answer the call. `access` is the member access whose
- * OBJECT is the receiver to type: the callee's access for a call, the
- * reference's own member_access_expression for a member read. */
-char *cbm_vb_access_receiver_type(CBMExtractCtx *ctx, TSNode access) {
+ * project member may answer the call. VB_RECEIVER_UNTYPED marks a receiver
+ * the file declares without a type (`Dim p`, an untyped field) — member
+ * reads only, so the resolver refuses the module-globals index the local
+ * shadows; a call on the same receiver gets NULL (the same-as-main name
+ * match). `access` is the member access whose OBJECT is the receiver to
+ * type: the callee's access for a call, the reference's own
+ * member_access_expression for a member read. */
+char *cbm_vb_access_receiver_type(CBMExtractCtx *ctx, TSNode access, bool member_read) {
     if (ts_node_is_null(access)) {
         return NULL;
     }
@@ -2240,6 +2265,9 @@ char *cbm_vb_access_receiver_type(CBMExtractCtx *ctx, TSNode access) {
             return NULL;
         }
         char *name = cbm_node_text(ctx->arena, member, ctx->source);
+        if (name) {
+            cbm_vb_strip_escape_brackets(name);
+        }
         TSNode class_node = vb_enclosing_kind(node, vb_class_kinds);
         if (!ts_node_is_null(class_node)) {
             const vb_binding_t *b =
@@ -2272,19 +2300,32 @@ char *cbm_vb_access_receiver_type(CBMExtractCtx *ctx, TSNode access) {
         if (!name || !name[0]) {
             return NULL;
         }
+        /* A keyword-escaped root (`[Errors].FILE_NOT_FOUND`): references and
+         * declared names both spell the bare word. */
+        cbm_vb_strip_escape_brackets(name);
         TSNode method = vb_enclosing_kind(node, vb_method_kinds);
+        bool declared_untyped = false;
         if (!ts_node_is_null(method)) {
             /* The table's strings are arena-owned, so the answer survives
              * the class-table build below growing the cache. */
             const vb_binding_t *b = vb_binding_find(vb_scope_types_for(ctx, method, false), name);
             if (b && b->is_param && !b->type) {
-                return NULL; /* an untyped parameter shadows */
+                /* An untyped parameter shadows the class member and any
+                 * module global of the name. */
+                return member_read ? cbm_arena_strndup(ctx->arena, VB_RECEIVER_UNTYPED,
+                                                       sizeof(VB_RECEIVER_UNTYPED) - 1)
+                                   : NULL;
             }
             if (b && b->type) {
                 /* o.M(...) binds o's type; a deeper chain (o.Items.Add(...))
                  * goes through a member OF that type (review #3402). */
                 return vb_typed_root_answer(ctx, b->type, above, obj);
             }
+            /* An untyped local (`Dim p`) shadows a module global of the
+             * name, but a typed class member still answers: Dim is
+             * block-scoped and this table is method-hoisted, so the block's
+             * declaration may not even cover this reference. */
+            declared_untyped = b != NULL;
         }
         TSNode class_node = vb_enclosing_kind(node, vb_class_kinds);
         if (!ts_node_is_null(class_node)) {
@@ -2293,6 +2334,14 @@ char *cbm_vb_access_receiver_type(CBMExtractCtx *ctx, TSNode access) {
             if (b && b->type) {
                 return vb_typed_root_answer(ctx, b->type, above, obj);
             }
+            declared_untyped = declared_untyped || b != NULL;
+        }
+        if (declared_untyped) {
+            /* The file declares the receiver without a type: it shadows any
+             * module global of the name (review #3402). */
+            return member_read ? cbm_arena_strndup(ctx->arena, VB_RECEIVER_UNTYPED,
+                                                   sizeof(VB_RECEIVER_UNTYPED) - 1)
+                               : NULL;
         }
         /* Nothing binds the root: an upper-case spelling names a type
          * (String.Format), a lower-case one an undeclared value — unknown. */
@@ -6102,7 +6151,8 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
              * not answer (BUG-cbm-vbnet-call-resolution). */
             if (ctx->language == CBM_LANG_VISUALBASIC && call.callee_name &&
                 strchr(call.callee_name, '.')) {
-                vb_receiver_type = cbm_vb_access_receiver_type(ctx, vb_call_member_access(node));
+                vb_receiver_type =
+                    cbm_vb_access_receiver_type(ctx, vb_call_member_access(node), false);
             }
             /* …and a Me.X()/MyClass.X() self-call, which vb_callee reduced
              * to the bare member name: mark the self receiver (the empty

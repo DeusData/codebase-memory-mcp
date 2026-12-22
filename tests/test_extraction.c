@@ -22164,6 +22164,176 @@ TEST(vb_module_global_field_marked) {
     PASS();
 }
 
+TEST(vb_module_global_visibility) {
+    /* Only a Module member other files can see carries the vb_module mark:
+     * Public or Friend; a Private member and a bare Dim are invisible
+     * outside the Module, a property without an access modifier is Public
+     * there (review #3402). */
+    CBMFileResult *r = extract("Public Module Misc\n"
+                               "    Public a As New Project\n"
+                               "    Friend b As New Project\n"
+                               "    Private c As New Project\n"
+                               "    Dim d As New Project\n"
+                               "    Property e As String\n"
+                               "    Private Property f As String\n"
+                               "End Module\n",
+                               CBM_LANG_VISUALBASIC, "t", "Misc.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int seen = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (strcmp(def->label, "Field") != 0 || !def->name || def->name[1] != '\0') {
+            continue;
+        }
+        bool marked = vb_def_has_prop(def, "vb_module", "true");
+        bool want = def->name[0] == 'a' || def->name[0] == 'b' || def->name[0] == 'e';
+        if (def->name[0] >= 'a' && def->name[0] <= 'f') {
+            seen++;
+            ASSERT_TRUE(marked == want);
+        }
+    }
+    ASSERT_EQ(seen, 6);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(vb_escaped_names_strip_brackets) {
+    /* VB escapes a keyword-colliding identifier in brackets; the brackets
+     * are lexical — the declared name and every reference spell the bare
+     * word (review #3402: `Errors.FILE_NOT_FOUND` never reached the member
+     * of `[Errors]`). */
+    CBMFileResult *r = extract("Public Module M\n"
+                               "    Public Enum [Errors]\n"
+                               "        FILE_NOT_FOUND\n"
+                               "    End Enum\n"
+                               "    Public Function [Option](x As String) As String\n"
+                               "        Return x\n"
+                               "    End Function\n"
+                               "End Module\n",
+                               CBM_LANG_VISUALBASIC, "t", "M.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int enum_ok = 0, member_ok = 0, method_ok = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (strcmp(def->label, "Enum") == 0) {
+            ASSERT_STR_EQ(def->name, "Errors");
+            ASSERT_TRUE(strstr(def->qualified_name, "[") == NULL);
+            enum_ok++;
+        }
+        if (def->name && strcmp(def->name, "FILE_NOT_FOUND") == 0) {
+            ASSERT_TRUE(strstr(def->qualified_name, ".Errors.FILE_NOT_FOUND") != NULL);
+            member_ok++;
+        }
+        if (def->name && strcmp(def->name, "Option") == 0) {
+            ASSERT_TRUE(strstr(def->qualified_name, ".M.Option") != NULL);
+            method_ok++;
+        }
+    }
+    ASSERT_EQ(enum_ok, 1);
+    ASSERT_EQ(member_ok, 1);
+    ASSERT_EQ(method_ok, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(vb_escaped_binding_types_reference) {
+    /* `Dim [value] As String` binds the bare name: `value.Trim()` reads the
+     * declared type (review #3402). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim [value] As String\n"
+                                      "        value.Trim()\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "value.Trim", "String"),
+              0);
+    PASS();
+}
+
+/* The VB.NET receiver-type evidence of a member READ (the vb_member pair on
+ * the usage of the member half): the declared type, or a marker. */
+static int vb_assert_read_receiver_type(const char *src, const char *member, const char *want) {
+    CBMFileResult *r = extract(src, CBM_LANG_VISUALBASIC, "t", "Caller.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const char *got = NULL;
+    bool found = false;
+    for (int i = 0; i < r->usages.count; i++) {
+        const CBMUsage *u = &r->usages.items[i];
+        if (u->ref_name && strcmp(u->ref_name, member) == 0 && u->vb_member) {
+            got = u->vb_member->receiver_type;
+            found = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(found);
+    if (want) {
+        ASSERT_NOT_NULL(got);
+        ASSERT_STR_EQ(got, want);
+    } else {
+        ASSERT_NULL(got);
+    }
+    cbm_free_result(r);
+    return 0;
+}
+
+TEST(vb_receiver_untyped_shadow_marks_read) {
+    /* A receiver the file declares without a type shadows any module global
+     * of the name: member reads carry the "<untyped>" marker; a call on the
+     * same receiver keeps NULL (the same-as-main name match). */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go()\n"
+                                           "        Dim p\n"
+                                           "        Dim s = p.SourceFile\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "SourceFile", "<untyped>"),
+              0);
+    /* Untyped field. */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Private p\n"
+                                           "    Public Sub Go()\n"
+                                           "        Dim s = p.SourceFile\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "SourceFile", "<untyped>"),
+              0);
+    /* Untyped parameter. */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go(p)\n"
+                                           "        Dim s = p.SourceFile\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "SourceFile", "<untyped>"),
+              0);
+    /* A call on the untyped local keeps NULL. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim p\n"
+                                      "        p.DoIt()\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "p.DoIt", NULL),
+              0);
+    /* A typed class member still answers over a block-scoped untyped Dim
+     * (the table is method-hoisted, so the block's declaration may not even
+     * cover the reference). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Private p As HelperB\n"
+                                      "    Public Sub Go(c As Boolean)\n"
+                                      "        If c Then\n"
+                                      "            Dim p\n"
+                                      "        End If\n"
+                                      "        p.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "p.Run", "HelperB"),
+              0);
+    PASS();
+}
+
 TEST(vb_receiver_type_chained_call_root_unknown) {
     ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
                                       "    Public Sub Go()\n"
@@ -22890,6 +23060,10 @@ SUITE(extraction) {
     RUN_TEST(vb_receiver_type_for_each_loop_var);
     RUN_TEST(vb_receiver_type_using_resource);
     RUN_TEST(vb_module_global_field_marked);
+    RUN_TEST(vb_module_global_visibility);
+    RUN_TEST(vb_escaped_names_strip_brackets);
+    RUN_TEST(vb_escaped_binding_types_reference);
+    RUN_TEST(vb_receiver_untyped_shadow_marks_read);
     RUN_TEST(vb_receiver_type_chained_call_root_unknown);
     RUN_TEST(vb_receiver_type_self_named_root_resolves_member);
     RUN_TEST(vb_receiver_type_self_named_root_unknown_member_is_empty);

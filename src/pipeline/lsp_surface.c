@@ -94,7 +94,12 @@
  * <Extension()> receiver types the cross-file receiver resolution reads
  * (review #3402). A version-11 surface has none: a change to either was
  * invisible to the early-cutoff hash and left stale edges in the files that
- * bound through the member's declared type; it must be re-extracted. */
+ * bound through the member's declared type; it must be re-extracted. A
+ * Field/Property entry also carries "m" when the member is a PUBLIC module
+ * global: a visibility edit (Public -> Private) changes which files may type
+ * a bare receiver through it, so it must change the surface like a type
+ * change. A v12 row written before "m" existed simply mismatches on the
+ * first comparison and declines the repair — the safe direction. */
 enum { SURFACE_CODEC_VERSION = 12 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
@@ -1029,6 +1034,15 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
             yyjson_mut_obj_add_str(doc, o, "q", d->qualified_name);
             if (member) {
                 yyjson_mut_obj_add_str(doc, o, "t", d->return_type);
+                /* A module global's visibility decides whether other files
+                 * may type a bare receiver through it; a Public -> Private
+                 * edit must change the surface like a type change does. */
+                for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+                    if (strcmp(kv[0], "vb_module") == 0 && strcmp(kv[1], "true") == 0) {
+                        yyjson_mut_obj_add_int(doc, o, "m", 1);
+                        break;
+                    }
+                }
             } else {
                 yyjson_mut_obj_add_str(doc, o, "e", recv ? recv : "");
             }

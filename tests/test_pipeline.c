@@ -16329,6 +16329,274 @@ TEST(pipeline_vb_unknown_instance_binds_no_extension_parallel) {
     PASS();
 }
 
+/* An instance whose declared type — or a stated base of it — lies outside
+ * the index has an unreadable hierarchy: the closure can neither prove nor
+ * disprove an <Extension()> candidate's receiver type, so the name match
+ * answers (review #3402 census: `List(Of String).Join`,
+ * `form.ScaleClientSize` with the extension taking Control). Where the
+ * hierarchy IS readable the evidence rule still holds. */
+static int vb_assert_extension_unreadable_hierarchy(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_eh_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module ControlExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Sub ScaleClientSize(c As Control)\n"
+                    "    End Sub\n"
+                    "    <Extension()>\n"
+                    "    Public Function Join(values As IEnumerable(Of String)) As String\n"
+                    "        Return \"\"\n"
+                    "    End Function\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Write(r As RegistryKey, m As String)\n"
+                    "    End Sub\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Forms.vb",
+                    "Public Class MyForm\n"
+                    "    Inherits Form\n"
+                    "End Class\n"
+                    "Public Class AppLog\n"
+                    "    Public Sub Write(m As String)\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim form As New MyForm()\n"
+                    "        form.ScaleClientSize()\n"
+                    "        Dim names As New List(Of String)\n"
+                    "        Dim s = names.Join()\n"
+                    "        Dim log As New AppLog()\n"
+                    "        log.Write(\"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* MyForm : Form (framework) — the hierarchy is unreadable past Form, so
+     * the Control extension answers by name. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".ControlExtensions.ScaleClientSize",
+                               NULL),
+              1);
+    /* List is a framework type: the IEnumerable(Of String) extension answers
+     * by name. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".ControlExtensions.Join", NULL), 1);
+    /* AppLog's hierarchy is fully readable and declares no Write mismatch…
+     * the RegistryKey extension must NOT answer by name — but AppLog's own
+     * instance Write does. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".ControlExtensions.Write", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".AppLog.Write", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_extension_unreadable_hierarchy_binds) {
+    ASSERT_EQ(vb_assert_extension_unreadable_hierarchy(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_extension_unreadable_hierarchy_binds_parallel) {
+    ASSERT_EQ(vb_assert_extension_unreadable_hierarchy(true), 0);
+    PASS();
+}
+
+/* Two Modules declaring the same global with different types: the answer
+ * must not depend on build order — the receiver refuses both (review
+ * #3402). */
+static int vb_assert_module_global_conflict_refuses(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mgc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Project.vb",
+                    "Public Class Project\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n"
+                    "Public Class Other\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "MiscA.vb",
+                    "Public Module MiscA\n"
+                    "    Public p As New Project\n"
+                    "End Module\n");
+    write_temp_file(tmp, "MiscB.vb",
+                    "Public Module MiscB\n"
+                    "    Public p As New Other\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim s = p.SourceFile\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Project.SourceFile"), 0);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Other.SourceFile"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_module_global_conflict_refuses) {
+    ASSERT_EQ(vb_assert_module_global_conflict_refuses(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_module_global_conflict_refuses_parallel) {
+    ASSERT_EQ(vb_assert_module_global_conflict_refuses(true), 0);
+    PASS();
+}
+
+/* A Private member or a bare Dim in a Module is invisible to other files:
+ * it must not type a bare receiver there (review #3402). */
+static int vb_assert_module_global_private_refuses(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mgp_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Project.vb",
+                    "Public Class Project\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Misc.vb",
+                    "Public Module Misc\n"
+                    "    Private q As New Project\n"
+                    "    Dim w As New Project\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim a = q.SourceFile\n"
+                    "        Dim b = w.SourceFile\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Project.SourceFile"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_module_global_private_refuses) {
+    ASSERT_EQ(vb_assert_module_global_private_refuses(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_module_global_private_refuses_parallel) {
+    ASSERT_EQ(vb_assert_module_global_private_refuses(true), 0);
+    PASS();
+}
+
+/* A receiver the file declares without a type shadows the module global of
+ * the name: VB takes the local first, so the read must not type through
+ * the other file's Module (review #3402). */
+static int vb_assert_untyped_local_shadows_module_global(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mgs_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Project.vb",
+                    "Public Class Project\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Misc.vb",
+                    "Public Module Misc\n"
+                    "    Public p As New Project\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim p\n"
+                    "        Dim s = p.SourceFile\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Project.SourceFile"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_untyped_local_shadows_module_global) {
+    ASSERT_EQ(vb_assert_untyped_local_shadows_module_global(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_untyped_local_shadows_module_global_parallel) {
+    ASSERT_EQ(vb_assert_untyped_local_shadows_module_global(true), 0);
+    PASS();
+}
+
+/* A keyword-escaped enum name is declared and referenced bare:
+ * `Errors.FILE_NOT_FOUND` reaches the member of `Enum [Errors]` (review
+ * #3402: 47 reads of DDU's Errors enum bound nothing). */
+static int vb_assert_escaped_enum_binds(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_esc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Misc.vb",
+                    "Public Module Misc\n"
+                    "    Public Enum [Errors]\n"
+                    "        FILE_NOT_FOUND\n"
+                    "        ACCESS_DENIED\n"
+                    "    End Enum\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim e = Errors.FILE_NOT_FOUND\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Errors.FILE_NOT_FOUND"), 1);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Errors.ACCESS_DENIED"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_escaped_enum_binds) {
+    ASSERT_EQ(vb_assert_escaped_enum_binds(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_escaped_enum_binds_parallel) {
+    ASSERT_EQ(vb_assert_escaped_enum_binds(true), 0);
+    PASS();
+}
+
 /* Changing a VB member's declared type declines the closure repair: the
  * callers that bound through the old type are not the file's edge
  * dependents, so only a full rebuild re-resolves them (review #3402: DDU's
@@ -47975,6 +48243,16 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_bare_type_binds_no_extension_parallel);
     RUN_TEST(pipeline_vb_unknown_instance_binds_no_extension);
     RUN_TEST(pipeline_vb_unknown_instance_binds_no_extension_parallel);
+    RUN_TEST(pipeline_vb_extension_unreadable_hierarchy_binds);
+    RUN_TEST(pipeline_vb_extension_unreadable_hierarchy_binds_parallel);
+    RUN_TEST(pipeline_vb_module_global_conflict_refuses);
+    RUN_TEST(pipeline_vb_module_global_conflict_refuses_parallel);
+    RUN_TEST(pipeline_vb_module_global_private_refuses);
+    RUN_TEST(pipeline_vb_module_global_private_refuses_parallel);
+    RUN_TEST(pipeline_vb_untyped_local_shadows_module_global);
+    RUN_TEST(pipeline_vb_untyped_local_shadows_module_global_parallel);
+    RUN_TEST(pipeline_vb_escaped_enum_binds);
+    RUN_TEST(pipeline_vb_escaped_enum_binds_parallel);
     RUN_TEST(pipeline_vb_type_change_declines_repair);
     RUN_TEST(pipeline_vb_external_chain_binds_no_extension);
     RUN_TEST(pipeline_vb_external_chain_binds_no_extension_parallel);

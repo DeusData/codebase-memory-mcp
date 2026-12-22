@@ -3996,6 +3996,11 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
     }
 
     char *name = reference_name(ctx, node);
+    /* VB keyword-escaped reference (`[Errors].FILE_NOT_FOUND`): the brackets
+     * are lexical, the declared name is the bare word (review #3402). */
+    if (name && ctx->language == CBM_LANG_VISUALBASIC) {
+        cbm_vb_strip_escape_brackets(name);
+    }
     if (name && name[0] && !cbm_is_keyword(name, ctx->language)) {
         CBMUsage usage = {0};
         usage.ref_name = name;
@@ -4029,9 +4034,11 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
                         vb->receiver_type = NULL;
                         TSNode object = ts_node_child_by_field_name(parent, TS_FIELD("object"));
                         if (!ts_node_is_null(object)) {
-                            vb->receiver = cbm_node_text(ctx->arena, object, ctx->source);
+                            char *recv = cbm_node_text(ctx->arena, object, ctx->source);
+                            cbm_vb_strip_escape_brackets(recv);
+                            vb->receiver = recv;
                         }
-                        vb->receiver_type = cbm_vb_access_receiver_type(ctx, parent);
+                        vb->receiver_type = cbm_vb_access_receiver_type(ctx, parent, true);
                         usage.vb_member = vb;
                     }
                 }

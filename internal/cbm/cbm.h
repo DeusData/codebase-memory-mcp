@@ -800,7 +800,8 @@ typedef enum {
  * one arena-allocated pair, set only for VB member accesses. */
 typedef struct {
     const char *receiver;      // receiver source text; NULL when not a member half
-    const char *receiver_type; // receiver's declared type or a marker; NULL when unknown
+    const char *receiver_type; // receiver's declared type or a marker ("<chain>T.M",
+                               // "<external>", "<type>T", "<untyped>"); NULL when unknown
 } CBMVbMemberRef;
 
 typedef struct {
@@ -1640,10 +1641,15 @@ const char *cbm_test_definition_owner_qn(const CBMFileResult *owners, TSNode fun
  * shared by the call path (the file result's vb_call_receivers side array)
  * and the member-access reference path (CBMVbMemberRef.receiver_type).
  * `access` is the member_access_expression whose object is the receiver to
- * type. NULL when the file states nothing; CBMVbCallReceiver.receiver_type
- * documents the markers ("", "<chain>T.M", "<external>"). The returned string
- * lives in ctx->arena. */
-char *cbm_vb_access_receiver_type(CBMExtractCtx *ctx, TSNode access);
+ * type; `member_read` is true for a member READ (the reference path) and
+ * false for a call. NULL when the file states nothing; a receiver the file
+ * declares without a type (`Dim p`, an untyped field) answers "<untyped>"
+ * for a read — the local shadows any module global of the name, so the
+ * resolver must not type it through the module-globals index — and NULL for
+ * a call, which keeps the same-as-main name match (review #3402).
+ * CBMVbCallReceiver.receiver_type documents the other markers ("",
+ * "<chain>T.M", "<external>"). The returned string lives in ctx->arena. */
+char *cbm_vb_access_receiver_type(CBMExtractCtx *ctx, TSNode access, bool member_read);
 
 /* The most Kotlin parameters the extractor stores for one declaration (the
  * signature lists' cap). A list of this length may have been cut: its shape

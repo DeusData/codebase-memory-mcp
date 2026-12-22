@@ -1794,6 +1794,13 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
     if (text && lang == CBM_LANG_NIX) {
         cbm_nix_strip_attr_quotes(text);
     }
+    /* VB keyword-escaped name (`Sub [Option]`): the brackets are lexical, the
+     * def name and every reference spell the bare word. Stripped here, not in
+     * the resolver, so the def name and the call-scope QN — both route
+     * through this function — cannot disagree (review #3402). */
+    if (text && lang == CBM_LANG_VISUALBASIC) {
+        cbm_vb_strip_escape_brackets(text);
+    }
     /* Haskell infix-form operator definition: `a <+> b = …` resolves to the bare
      * `operator` node `<+>`, while the prefix form `(<+>) a b = …` is named by its
      * `prefix_id` text `(<+>)`. Parenthesise here, not in the resolver, so both
@@ -1820,6 +1827,23 @@ void cbm_nix_strip_attr_quotes(char *text) {
     }
     size_t len = strlen(text);
     if (len >= CBM_QUOTE_PAIR && text[0] == '"' && text[len - SKIP_ONE] == '"') {
+        memmove(text, text + SKIP_ONE, len - PAIR_LEN);
+        text[len - PAIR_LEN] = '\0';
+    }
+}
+
+/* VB escapes an identifier that collides with a keyword in brackets:
+ * `Enum [Errors]` declares the type Errors, and every reference spells it
+ * without the brackets. Strip one bracket pair in place (in place, like
+ * cbm_nix_strip_attr_quotes) so the declared name and a reference to it agree
+ * (review #3402: `Errors.FILE_NOT_FOUND` never reached the member of
+ * `[Errors]`). */
+void cbm_vb_strip_escape_brackets(char *text) {
+    if (!text) {
+        return;
+    }
+    size_t len = strlen(text);
+    if (len >= CBM_QUOTE_PAIR && text[0] == '[' && text[len - SKIP_ONE] == ']') {
         memmove(text, text + SKIP_ONE, len - PAIR_LEN);
         text[len - PAIR_LEN] = '\0';
     }

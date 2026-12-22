@@ -5966,6 +5966,8 @@ static const char **extract_base_classes(CBMArena *a, TSNode node, const char *s
                     if (paren) {
                         *paren = '\0';
                     }
+                    /* `Inherits [Base]`: escape brackets are lexical. */
+                    cbm_vb_strip_escape_brackets(base);
                     bases[base_count++] = base;
                 }
             }
@@ -11613,6 +11615,11 @@ static void extract_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec
     if (!name || !name[0]) {
         return;
     }
+    /* VB keyword-escaped type name (`Enum [Errors]`): the brackets are
+     * lexical — the declared name and references to it spell the bare word. */
+    if (ctx->language == CBM_LANG_VISUALBASIC) {
+        cbm_vb_strip_escape_brackets(name);
+    }
     emit_class_def(ctx, node, spec, kind, name);
 }
 
@@ -13653,6 +13660,9 @@ static void push_enum_member(CBMExtractCtx *ctx, TSNode member, TSNode doc_node,
     if (!member_name || !member_name[0]) {
         return;
     }
+    if (ctx->language == CBM_LANG_VISUALBASIC) {
+        cbm_vb_strip_escape_brackets(member_name);
+    }
     CBMDefinition mdef;
     memset(&mdef, 0, sizeof(mdef));
     mdef.name = member_name;
@@ -15598,6 +15608,9 @@ static char *vb_as_clause_type(CBMArena *a, TSNode as_clause, const char *source
     if (paren) {
         *paren = '\0';
     }
+    /* `As [Errors]`: the escape brackets are lexical; the registry's type
+     * lookups spell the bare word. */
+    cbm_vb_strip_escape_brackets(text);
     return text;
 }
 
@@ -15665,6 +15678,32 @@ static void vb_set_extension_props(CBMArena *a, TSNode decl, const char *source,
     def->extra_props = kv;
 }
 
+/* Whether a Module member is visible to other files: an explicit Public or
+ * Friend modifier. A field declared with a bare Dim is Private, so a
+ * field_declaration with no modifiers is not visible; a property without an
+ * access modifier is Public in a Module, so a property_declaration without
+ * one is (review #3402: `Private p As X` and `Dim p As X` in a Module must
+ * not type a receiver in another file). */
+static bool vb_module_member_visible(TSNode decl, const char *source) {
+    bool visible = strcmp(ts_node_type(decl), "property_declaration") == 0;
+    /* `modifiers` is a field in this grammar, not a wrapper node: the
+     * member_modifier children sit directly on the declaration (the
+     * class_is_partial walk above reads them the same way). */
+    uint32_t n = ts_node_child_count(decl);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode m = ts_node_child(decl, i);
+        if (strcmp(ts_node_type(m), "member_modifier") != 0) {
+            continue;
+        }
+        if (node_text_is_ci(m, source, "public") || node_text_is_ci(m, source, "friend")) {
+            visible = true;
+        } else if (node_text_is_ci(m, source, "private")) {
+            visible = false;
+        }
+    }
+    return visible;
+}
+
 /* One VB.NET Field def: `name_node` names it, `decl` is the declaration that
  * holds it (its line span), `type` the As-clause type or NULL. */
 static void vb_push_field(CBMExtractCtx *ctx, TSNode decl, TSNode name_node, const char *type,
@@ -15677,6 +15716,9 @@ static void vb_push_field(CBMExtractCtx *ctx, TSNode decl, TSNode name_node, con
     if (!name || !name[0]) {
         return;
     }
+    /* VB keyword-escaped member name (`Property [Option] As …`): the brackets
+     * are lexical, references spell the bare word. */
+    cbm_vb_strip_escape_brackets(name);
     CBMDefinition def;
     memset(&def, 0, sizeof(def));
     def.name = name;
@@ -15687,8 +15729,10 @@ static void vb_push_field(CBMExtractCtx *ctx, TSNode decl, TSNode name_node, con
     def.return_type = type;
     /* A Module's members are implicitly Shared and visible unqualified
      * project-wide: mark them so the resolve passes can type a bare
-     * `p.SourceFile` receiver through the module global's declared type. */
-    if (in_module) {
+     * `p.SourceFile` receiver through the module global's declared type.
+     * Only a member other files can see marks (Public/Friend): a Private
+     * member or a bare Dim is invisible outside its Module. */
+    if (in_module && vb_module_member_visible(decl, ctx->source)) {
         const char **props = cbm_arena_alloc(a, (PAIR_LEN + SKIP_ONE) * sizeof(*props));
         if (props) {
             props[0] = "vb_module";

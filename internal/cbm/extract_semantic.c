@@ -281,9 +281,11 @@ static void try_emit_assignment_write(CBMExtractCtx *ctx, TSNode node, const cha
                 vb->receiver_type = NULL;
                 TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
                 if (!ts_node_is_null(object)) {
-                    vb->receiver = cbm_node_text(ctx->arena, object, ctx->source);
+                    char *recv = cbm_node_text(ctx->arena, object, ctx->source);
+                    cbm_vb_strip_escape_brackets(recv);
+                    vb->receiver = recv;
                 }
-                vb->receiver_type = cbm_vb_access_receiver_type(ctx, left);
+                vb->receiver_type = cbm_vb_access_receiver_type(ctx, left, true);
                 rw.vb_member = vb;
             }
         }
@@ -378,9 +380,11 @@ void handle_readwrites(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                         vb->receiver_type = NULL;
                         TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
                         if (!ts_node_is_null(object)) {
-                            vb->receiver = cbm_node_text(ctx->arena, object, ctx->source);
+                            char *recv = cbm_node_text(ctx->arena, object, ctx->source);
+                            cbm_vb_strip_escape_brackets(recv);
+                            vb->receiver = recv;
                         }
-                        vb->receiver_type = cbm_vb_access_receiver_type(ctx, left);
+                        vb->receiver_type = cbm_vb_access_receiver_type(ctx, left, true);
                         rw.vb_member = vb;
                     }
                 }
