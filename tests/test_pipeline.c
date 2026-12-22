@@ -32136,6 +32136,95 @@ TEST(pipeline_python_old_codec_surface_not_reused) {
     PASS();
 }
 
+/* The delta repair saves the edges INTO the files it re-parses that come from
+ * files OUTSIDE them, and re-links them after the repair. "Outside" means
+ * outside the whole repaired set: the targets are bound a chunk of paths at a
+ * time, and an exclusion per chunk let an edge from a repaired file of another
+ * chunk through, so an edge the edit had removed came back. One path per chunk
+ * (the test seam) puts a.py and b.py into different chunks. The edit removes
+ * a.f -> b.g (its target in the other chunk) and b.h -> a.f (the other
+ * direction); c.k -> b.g comes from an unchanged file and must stay. The
+ * repair must equal a fresh full index of the edited tree, edge for edge. */
+static int dsi_index(const char *repo, const char *db) {
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
+    if (!p) {
+        return -1;
+    }
+    (void)cbm_pipeline_set_project_name(p, "dsinc");
+    cbm_pipeline_set_persistence(p, false);
+    int rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    return rc;
+}
+
+static bool dsi_has(const char *sig, const char *line) {
+    return sig && strstr(sig, line) != NULL;
+}
+
+#define DSI_A_TO_B "CALLS dsinc.app.a.f -> dsinc.app.b.g "
+#define DSI_B_TO_A "CALLS dsinc.app.b.h -> dsinc.app.a.f "
+#define DSI_C_TO_B "CALLS dsinc.app.c.k -> dsinc.app.b.g "
+
+TEST(incremental_repair_restores_no_edge_between_repaired_chunks) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_dsinc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char repo[512];
+    char inc_db[512];
+    char full_db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    write_temp_file(repo, "app/__init__.py", "");
+    write_temp_file(repo, "app/a.py", "from app.b import g\n\n\ndef f():\n    return g()\n");
+    write_temp_file(repo, "app/b.py",
+                    "from app.a import f\n\n\ndef g():\n    return 2\n\n\n"
+                    "def h():\n    return f()\n");
+    write_temp_file(repo, "app/c.py", "from app.b import g\n\n\ndef k():\n    return g()\n");
+
+    int rc_base = dsi_index(repo, inc_db);
+    char *base_sig = rc_base == 0 ? pyb_signature(inc_db, "dsinc") : NULL;
+    /* Both edits keep the modules' names (the imports stay), so the repair
+     * runs and re-parses exactly a.py and b.py. */
+    write_temp_file(repo, "app/a.py", "from app.b import g\n\n\ndef f():\n    return 1\n");
+    write_temp_file(repo, "app/b.py",
+                    "from app.a import f\n\n\ndef g():\n    return 2\n\n\n"
+                    "def h():\n    return 3\n");
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_delta_test_set_in_chunk(1);
+    int rc_repair = dsi_index(repo, inc_db);
+    cbm_delta_test_set_in_chunk(0);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    char *repair_sig = rc_repair == 0 ? pyb_signature(inc_db, "dsinc") : NULL;
+    int rc_full = dsi_index(repo, full_db);
+    char *full_sig = rc_full == 0 ? pyb_signature(full_db, "dsinc") : NULL;
+    bool same = repair_sig && full_sig && strcmp(repair_sig, full_sig) == 0;
+    if (!same) {
+        printf("  repair:\n%s  full:\n%s", repair_sig ? repair_sig : "(none)\n",
+               full_sig ? full_sig : "(none)\n");
+    }
+    bool base_ok = dsi_has(base_sig, DSI_A_TO_B) && dsi_has(base_sig, DSI_B_TO_A) &&
+                   dsi_has(base_sig, DSI_C_TO_B);
+    bool removed = !dsi_has(repair_sig, DSI_A_TO_B) && !dsi_has(repair_sig, DSI_B_TO_A);
+    bool kept = dsi_has(repair_sig, DSI_C_TO_B);
+    free(base_sig);
+    free(repair_sig);
+    free(full_sig);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(rc_base, 0);
+    ASSERT_TRUE(base_ok); /* the three edges exist before the edit, or nothing is tested */
+    ASSERT_EQ(rc_repair, 0);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_TRUE(removed);
+    ASSERT_TRUE(kept);
+    ASSERT_TRUE(same);
+    PASS();
+}
+
 /* The partner: the imported base is a library the index does not hold
  * (`from libext import Transform`), above the module's own later Transform.
  * The import map has no answer, so the base must stay unknown -- never the
@@ -48131,6 +48220,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_python_class_under_base_without_order_answers_nothing_parallel);
     RUN_TEST(pipeline_python_annotated_fields_base_work_is_linear);
     RUN_TEST(pipeline_python_old_codec_surface_not_reused);
+    RUN_TEST(incremental_repair_restores_no_edge_between_repaired_chunks);
     RUN_TEST(pipeline_python_base_import_not_in_index);
     RUN_TEST(pipeline_python_base_import_not_in_index_parallel);
     RUN_TEST(pipeline_python_base_rebound_in_try_is_a_stated_limit);

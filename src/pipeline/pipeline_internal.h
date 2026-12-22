@@ -2475,6 +2475,9 @@ typedef enum {
  * cache allocation. Reset explicitly so one test cannot affect another. */
 void cbm_pipeline_incremental_test_fail_result_cache_alloc_once(void);
 void cbm_pipeline_incremental_test_force_legacy_partial_once(void);
+/* Paths the delta repair binds per statement (pipeline_delta.c), lowered so a
+ * test crosses chunk boundaries with a few files; 0 restores the default. */
+void cbm_delta_test_set_in_chunk(int paths_per_chunk);
 void cbm_pipeline_incremental_test_fail_after_stage_dump_once(void);
 void cbm_pipeline_incremental_test_cancel_after_predump_once(void);
 void cbm_pipeline_incremental_test_cancel_after_destination_prepare_once(void);
