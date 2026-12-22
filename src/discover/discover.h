@@ -30,9 +30,11 @@ CBMLanguage cbm_language_for_filename(const char *filename);
 
 /* The language of a file the graph holds, judged by its name: as
  * cbm_language_for_filename, and Visual Basic 6 for a .bas/.ctl/.dsr/.pag name
- * no row claims -- discovery indexes such a file only as VB6, on the evidence
- * of its head (#721). For checks on nodes already in the graph (the
- * cross-language guards, Markdown code references), never for discovery. */
+ * no row claims -- discovery indexes such a file as VB6 on the evidence of its
+ * head (#721), and only a rare shebang script otherwise, which this answer
+ * calls VB6 too. For checks on nodes already in the graph (the cross-language
+ * guards, Markdown code references), never for discovery or for paths the
+ * graph may not hold. */
 CBMLanguage cbm_language_for_indexed_filename(const char *filename);
 
 /* Detect language from a file extension (including the dot, e.g. ".go").

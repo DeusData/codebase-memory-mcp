@@ -2053,9 +2053,13 @@ static bool lang_vb6_named(const char *filename) {
 
 CBMLanguage cbm_language_for_indexed_filename(const char *filename) {
     CBMLanguage lang = cbm_language_for_filename(filename);
-    /* .bas/.ctl/.dsr/.pag name no language: discovery indexes such a file only
-     * as Visual Basic 6, on the evidence of its head (lang_vb6_named_text). A
-     * graph node that lives in one is therefore VB6. */
+    /* .bas/.ctl/.dsr/.pag name no language: discovery indexes such a file as
+     * Visual Basic 6 on the evidence of its head (lang_vb6_named_text), or, with
+     * a shebang and no VB6 head, as the script language the shebang names. The
+     * second is rare; this answer calls it VB6 all the same, so such a script
+     * (a Python `tool.bas`) loses its references into itself to the
+     * cross-language guard. Accepted (#2564): telling it apart needs
+     * the file's recorded language at every guard site. */
     return lang == CBM_LANG_COUNT && filename && lang_vb6_named(filename) ? CBM_LANG_VB6 : lang;
 }
 

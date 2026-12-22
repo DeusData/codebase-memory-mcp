@@ -707,6 +707,39 @@ TEST(vb6_variable_type_suffix) {
     PASS();
 }
 
+/* Reads and writes meet the definition on the bare name too: `gPath$ = x`
+ * writes gPath, `x = tmp$` reads tmp, for a module variable and for a local
+ * (`Dim tmp$`) alike (#2564). */
+TEST(vb6_type_suffix_reads_writes_locals) {
+    CBMFileResult *r = extract("Attribute VB_Name = \"Paths\"\nOption Explicit\n\n"
+                               "Public gPath$\n\n"
+                               "Public Sub Save()\n    Dim tmp$\n    tmp$ = \"x\"\n"
+                               "    gPath$ = tmp$\nEnd Sub\n",
+                               CBM_LANG_VB6, "reg", "Paths.bas");
+    ASSERT_NOT_NULL(r);
+    int writes_gpath = 0;
+    int writes_tmp = 0;
+    int suffixed = 0;
+    for (int i = 0; i < r->rw.count; i++) {
+        const char *n = r->rw.items[i].var_name;
+        writes_gpath += r->rw.items[i].is_write && n && strcmp(n, "gPath") == 0;
+        writes_tmp += r->rw.items[i].is_write && n && strcmp(n, "tmp") == 0;
+        suffixed += n && strchr(n, '$') != NULL;
+    }
+    int reads_tmp = 0;
+    for (int i = 0; i < r->usages.count; i++) {
+        const char *n = r->usages.items[i].ref_name;
+        reads_tmp += n && strcmp(n, "tmp") == 0;
+        suffixed += n && strchr(n, '$') != NULL;
+    }
+    ASSERT_GTE(writes_gpath, 1);
+    ASSERT_GTE(writes_tmp, 1);
+    ASSERT_GTE(reads_tmp, 1);
+    ASSERT_EQ(suffixed, 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(grammar_objectscript_routine_scanner_empty_deserialize_and_roundtrip) {
     ASSERT_TRUE(grammar_scanner_empty_deserialize_and_roundtrip(
         tree_sitter_objectscript_routine_external_scanner_create,
@@ -734,4 +767,5 @@ void suite_grammar_regression(void) {
     RUN_TEST(vb6_designer_bases_and_stem_fallback);
     RUN_TEST(vb6_raiseevent_with_conditional_and_type_suffix);
     RUN_TEST(vb6_variable_type_suffix);
+    RUN_TEST(vb6_type_suffix_reads_writes_locals);
 }

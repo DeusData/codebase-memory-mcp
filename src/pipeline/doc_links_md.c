@@ -37,7 +37,7 @@
  */
 #include "pipeline/doc_links.h"
 
-#include "discover/discover.h" /* cbm_language_for_indexed_filename */
+#include "discover/discover.h" /* cbm_language_for_filename, _for_indexed_filename */
 #include "doclink.h"
 #include "foundation/arena.h"
 #include "foundation/compat_fs.h" /* cbm_fopen */
@@ -669,9 +669,12 @@ static bool mdr_file_writes(const mdr_index_t *x, const char *path, const char *
     return writes;
 }
 
-/* Is `path` of a file type the indexer reads? */
+/* Is `path` of a file type the indexer reads? Judged by the name alone: the
+ * path need not be in the graph, so a .ctl that is no VB6 (a SQL*Loader
+ * control file) must not count as read (cbm_language_for_indexed_filename is
+ * for nodes the graph holds). */
 static bool mdr_indexable(const char *path) {
-    return cbm_language_for_indexed_filename(mdr_base(path)) != CBM_LANG_COUNT;
+    return cbm_language_for_filename(mdr_base(path)) != CBM_LANG_COUNT;
 }
 
 /* ── Qualified names ─────────────────────────────────────────────── */

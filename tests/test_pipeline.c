@@ -3924,7 +3924,9 @@ TEST(pipeline_svelte_markup_usage_reaches_own_names_parallel_issue3125) {
  * - `Public names$(10)` is names: `y = names$(1)` reads it (a USAGE);
  * - a .bas names no language, yet only VB6 is indexed from one: Module2.bas
  *   reads Module1's `total`, while tool.py's `report` (Python, which has no
- *   `total` of its own) never references it. */
+ *   `total` of its own) never references it;
+ * - `gPath$ = "x"` writes and `Load = gPath$` reads Module1's `gPath$`: the
+ *   type character is stripped on both sides. */
 static const char VB6P_WIDGET[] = "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
                                   "Attribute VB_Name = \"Widget\"\nOption Explicit\n\n"
                                   "Private mCount As Long\n\n"
@@ -3936,11 +3938,14 @@ static const char VB6P_GADGET[] = "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'T
                                   "Public Sub Go()\nEnd Sub\n";
 static const char VB6P_MODULE[] =
     "Attribute VB_Name = \"Module1\"\nOption Explicit\n\n"
-    "Public items(10) As Long\nPublic total As Long\nPublic names$(10)\n\n"
+    "Public items(10) As Long\nPublic total As Long\nPublic names$(10)\nPublic gPath$\n\n"
     "Public Sub Run()\n    Dim x As Long\n    x = items(1)\n"
     "    Dim y As String\n    y = names$(1)\nEnd Sub\n";
-static const char VB6P_MODULE2[] = "Attribute VB_Name = \"Module2\"\nOption Explicit\n\n"
-                                   "Public Sub Show()\n    Dim t As Long\n    t = total\nEnd Sub\n";
+static const char VB6P_MODULE2[] =
+    "Attribute VB_Name = \"Module2\"\nOption Explicit\n\n"
+    "Public Sub Show()\n    Dim t As Long\n    t = total\nEnd Sub\n\n"
+    "Public Sub Save()\n    gPath$ = \"x\"\nEnd Sub\n\n"
+    "Public Function Load() As String\n    Load = gPath$\nEnd Function\n";
 static const char VB6P_TOOL_PY[] = "def report():\n    return total\n";
 
 /* `type` edges from a node named `src` in `src_file` to one named `tgt` in
@@ -3987,6 +3992,8 @@ typedef struct {
     int suffix_usage;  /* Run -[USAGE]-> names (declared `names$`) */
     int bas_to_bas;    /* Module2's Show -[READS|USAGE]-> Module1's total */
     int py_to_bas;     /* tool.py's report -[READS|USAGE|WRITES]-> Module1's total */
+    int suffix_write;  /* Module2's Save -[WRITES]-> Module1's gPath (`gPath$ = "x"`) */
+    int suffix_read;   /* Module2's Load -[READS|USAGE]-> Module1's gPath (`= gPath$`) */
 } Vb6GraphObservation;
 
 static Vb6GraphObservation run_vb6_graph_case(bool parallel, int pad) {
@@ -4042,6 +4049,11 @@ static Vb6GraphObservation run_vb6_graph_case(bool parallel, int pad) {
                 o.bas_to_bas =
                     vb6p_edges(s, project, "READS", "Show", "Module2.bas", "total", "Module1.bas") +
                     vb6p_edges(s, project, "USAGE", "Show", "Module2.bas", "total", "Module1.bas");
+                o.suffix_write =
+                    vb6p_edges(s, project, "WRITES", "Save", "Module2.bas", "gPath", "Module1.bas");
+                o.suffix_read =
+                    vb6p_edges(s, project, "READS", "Load", "Module2.bas", "gPath", "Module1.bas") +
+                    vb6p_edges(s, project, "USAGE", "Load", "Module2.bas", "gPath", "Module1.bas");
                 o.py_to_bas = 0;
                 static const char *const kinds[] = {"READS", "USAGE", "WRITES"};
                 for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
@@ -4077,6 +4089,8 @@ static int check_vb6_graph(Vb6GraphObservation o) {
     ASSERT_GTE(o.suffix_usage, 1);
     ASSERT_GTE(o.bas_to_bas, 1);
     ASSERT_EQ(o.py_to_bas, 0);
+    ASSERT_GTE(o.suffix_write, 1);
+    ASSERT_GTE(o.suffix_read, 1);
     PASS();
 }
 

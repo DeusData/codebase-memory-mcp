@@ -259,6 +259,9 @@ static void try_emit_assignment_write(CBMExtractCtx *ctx, TSNode node, const cha
     }
     bool is_member = false;
     char *name = resolve_lhs_write_name(ctx, left, &is_member);
+    if (name && ctx->language == CBM_LANG_VB6) {
+        cbm_vb6_strip_type_suffix(name); /* `gPath$ = "x"` writes gPath */
+    }
     if (name && name[0] && !cbm_is_keyword(name, ctx->language)) {
         CBMReadWrite rw;
         rw.var_name = name;
@@ -339,6 +342,9 @@ void handle_readwrites(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
         if (!ts_node_is_null(left)) {
             bool is_member = false;
             char *name = resolve_lhs_write_name(ctx, left, &is_member);
+            if (name && ctx->language == CBM_LANG_VB6) {
+                cbm_vb6_strip_type_suffix(name); /* `gPath$ = "x"` writes gPath */
+            }
             if (name && name[0] && !cbm_is_keyword(name, ctx->language)) {
                 CBMReadWrite rw;
                 rw.var_name = name;

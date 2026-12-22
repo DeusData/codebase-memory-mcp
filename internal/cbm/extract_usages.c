@@ -1918,6 +1918,12 @@ static TSNode call_reference_candidate_site(CBMExtractCtx *ctx, TSNode node, con
 
 static char *reference_name(CBMExtractCtx *ctx, TSNode node) {
     char *name = cbm_node_text(ctx->arena, node, ctx->source);
+    if (name && ctx->language == CBM_LANG_VB6) {
+        /* A type character is no part of a VB6 name: `gPath$` reads gPath,
+         * the name its definition carries (cbm_vb6_strip_type_suffix). */
+        cbm_vb6_strip_type_suffix(name);
+        return name;
+    }
     if (!name || ctx->language != CBM_LANG_MAKEFILE ||
         strcmp(ts_node_type(node), "variable_reference") != 0) {
         return name;

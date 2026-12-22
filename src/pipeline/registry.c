@@ -1690,8 +1690,9 @@ bool cbm_suppress_cross_language_ref(CBMLanguage caller_lang, const char *target
     if (caller_lang == CBM_LANG_COUNT || !target_file_path || !target_file_path[0]) {
         return false;
     }
-    /* A VB6 .bas/.ctl/.dsr/.pag names no language, yet only VB6 is indexed
-     * from one: it is VB6 here, so another language stays out (#721). */
+    /* A .bas/.ctl/.dsr/.pag names no language, yet one in the graph is VB6
+     * (or, rarely, a shebang script, which this answer also calls VB6): another
+     * language stays out of it (#721). */
     CBMLanguage target_lang = cbm_language_for_indexed_filename(path_basename(target_file_path));
     if (target_lang == CBM_LANG_COUNT) {
         return false;
