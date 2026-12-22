@@ -9078,7 +9078,7 @@ TEST(svelte_markup_calls_are_extracted_issue3125) {
  * unrelated definition of the same name. Names no block binds still are. */
 TEST(svelte_markup_block_bound_names_are_not_usages_issue3125) {
     CBMFileResult *r = extract("<script lang=\"ts\">\n"
-                               "  import { used, outer, helper } from './x';\n"
+                               "  import { used, outer, helper, sel, it } from './x';\n"
                                "</script>\n"
                                "{#each rows as it, idx (it.id)}\n"
                                "  <p class:sel={idx === sel}>{it}{fmt(it)}{outer}</p>\n"
@@ -9108,12 +9108,102 @@ TEST(svelte_markup_block_bound_names_are_not_usages_issue3125) {
     ASSERT_EQ(count_calls_named(r, "paint"), 1);
     ASSERT_EQ(count_calls_named(r, "echo"), 1);
     ASSERT_EQ(count_calls_named(r, "pick"), 1);
-    /* Free names stay: a name the loop does not bind, and `it` after the loop. */
+    /* Names the component has stay: imports no block binds, and the imported
+     * `it` after the loop (a markup name the component lacks is dropped:
+     * svelte_markup_usages_reach_only_component_names_issue3125). */
     ASSERT_EQ(count_usages_named(r, "outer"), 1);
     ASSERT_EQ(count_usages_named(r, "helper"), 1);
     ASSERT_EQ(count_usages_named(r, "sel"), 1);
     ASSERT_EQ(count_usages_named(r, "it"), 1);
     cbm_free_result(r);
+    PASS();
+}
+
+/* #3125: a component's script locals and props are visible to its own markup
+ * only. A markup usage of a name the component declares at the top level of
+ * its <script> (`export let`, `$props()` destructuring, a function) or imports
+ * stays; a name it declares only inside a function, or not at all, is no
+ * reference its markup can make, so no usage is recorded and nothing binds a
+ * same-named local of another component. Calls and the <script> itself keep
+ * every name. */
+TEST(svelte_markup_usages_reach_only_component_names_issue3125) {
+    CBMFileResult *r =
+        extract("<script lang=\"ts\">\n"
+                "  import { title } from './labels';\n"
+                "  import * as fmt from './fmt';\n"
+                "  import './theme';\n"
+                "  export let color = 'red';\n"
+                "  let { model, label: caption } = $props();\n"
+                "  function helper() { const hidden = 1; return 0; }\n"
+                "  const seen = stray;\n"
+                "</script>\n"
+                "<h1 class:on={color}>{title}{fmt.upper(caption)}</h1>\n"
+                "<p>{model}{hidden}{stray}{stray.deep}{theme}{helper()}{other(model)}</p>\n",
+                CBM_LANG_SVELTE, "t", "Own.svelte");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    /* declared or imported: kept */
+    ASSERT_GTE(count_usages_named(r, "color"), 1);
+    ASSERT_GTE(count_usages_named(r, "title"), 1);
+    ASSERT_GTE(count_usages_named(r, "caption"), 1);
+    ASSERT_GTE(count_usages_named(r, "model"), 1);
+    /* declared inside a function, or nowhere: no markup usage. `{stray.deep}`
+     * arrives as `stray` and `deep`, one identifier each. */
+    ASSERT_EQ(count_usages_named(r, "hidden"), 0);
+    ASSERT_EQ(count_usages_named(r, "deep"), 0);
+    /* `import './theme'` binds no name: `theme` is only the synthesized local
+     * name of a side-effect import */
+    ASSERT_EQ(count_usages_named(r, "theme"), 0);
+    /* the one `stray` left is the <script>'s own `const seen = stray` */
+    ASSERT_EQ(count_usages_named(r, "stray"), 1);
+    /* calls are not narrowed by the rule */
+    ASSERT_EQ(count_calls_named(r, "helper"), 1);
+    ASSERT_EQ(count_calls_named(r, "other"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3125: a component's own names are found whatever its file is called. A
+ * definition in `routes/index.svelte` is named without the `index` segment
+ * (t.src.routes.color) while its module keeps it (t.src.routes.index), so the
+ * table is keyed by the definitions' scope; a SvelteKit `+page`, a dotted stem
+ * and a folder's `index` behave like any other component. */
+TEST(svelte_markup_own_names_found_in_any_file_name_issue3125) {
+    static const char *const files[] = {"src/routes/index.svelte", "src/lib/Button/index.svelte",
+                                        "src/routes/+page.svelte", "src/lib/Foo.test.svelte",
+                                        "src/lib/Plain.svelte"};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        CBMFileResult *r = extract("<script>\n  export let color = 'red';\n</script>\n"
+                                   "<p>{color}{stray}</p>\n",
+                                   CBM_LANG_SVELTE, "t", files[i]);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_EQ(count_usages_named(r, "color"), 1);
+        ASSERT_EQ(count_usages_named(r, "stray"), 0);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+/* #3125: the markup rules are Svelte's own. Vue and Astro share the
+ * embedded-script walker with Svelte; their markup stays as it was (a Vue
+ * interpolation and an Astro expression add no call and no usage) and their
+ * script usages keep every name, declared or not. */
+TEST(markup_rules_stay_svelte_only_issue3125) {
+    CBMFileResult *v = extract("<template><p>{{ fmt(stray) }}</p></template>\n"
+                               "<script>\nconst seen = stray;\nexport default { name: 'App' };\n"
+                               "</script>\n",
+                               CBM_LANG_VUE, "t", "App.vue");
+    ASSERT_NOT_NULL(v);
+    ASSERT_EQ(count_calls_named(v, "fmt"), 0);
+    ASSERT_EQ(count_usages_named(v, "stray"), 1);
+    cbm_free_result(v);
+    CBMFileResult *a = extract("---\nconst seen = stray;\n---\n<p>{fmt(stray)}</p>\n",
+                               CBM_LANG_ASTRO, "t", "Page.astro");
+    ASSERT_NOT_NULL(a);
+    ASSERT_EQ(count_calls_named(a, "fmt"), 0);
+    ASSERT_EQ(count_usages_named(a, "stray"), 1);
+    cbm_free_result(a);
     PASS();
 }
 
@@ -21501,6 +21591,9 @@ SUITE(extraction) {
     RUN_TEST(svelte_embedded_structure_both_blocks_issue1807);
     RUN_TEST(svelte_markup_calls_are_extracted_issue3125);
     RUN_TEST(svelte_markup_block_bound_names_are_not_usages_issue3125);
+    RUN_TEST(svelte_markup_usages_reach_only_component_names_issue3125);
+    RUN_TEST(svelte_markup_own_names_found_in_any_file_name_issue3125);
+    RUN_TEST(markup_rules_stay_svelte_only_issue3125);
     RUN_TEST(html_embedded_structure_issue1807);
     RUN_TEST(html_embedded_scripts_past_wide_page_issue2388);
     RUN_TEST(html_embedded_scripts_past_block_cap_issue2388);

@@ -3688,6 +3688,169 @@ TEST(pipeline_js_route_not_bound_to_python_builtin_incremental) {
     PASS();
 }
 
+/* #3125: a Svelte component's markup reaches only what its own <script>
+ * declares or imports. Card's `{stray}` names nothing Card has, so it must not
+ * bind Other.svelte's `stray` by name; `{model}` (a `$props()` destructuring)
+ * binds Card's own `model`, never Other's, and the imported `{title}` stays a
+ * reference that never binds Other.svelte's `title`. A component in
+ * routes/index.svelte keeps its own `{accent}`: its definitions are named
+ * without the `index` segment its module carries. The same on the sequential
+ * and the parallel route. */
+static const char SVM_CARD[] = "<script lang=\"ts\">\n"
+                               "  import { title } from './labels';\n"
+                               "  let { model } = $props();\n"
+                               "</script>\n"
+                               "<p>{model}{title}{stray}</p>\n";
+static const char SVM_OTHER[] = "<script lang=\"ts\">\n"
+                                "  let model = 1;\n"
+                                "  let stray = 2;\n"
+                                "  let title = 'other';\n"
+                                "</script>\n"
+                                "<p>{model}{stray}{title}</p>\n";
+static const char SVM_LABELS[] = "export const title = 'T';\n";
+static const char SVM_INDEX[] = "<script>\n"
+                                "  export let accent = 'red';\n"
+                                "</script>\n"
+                                "<p>{accent}</p>\n";
+
+typedef struct {
+    int run_rc;
+    int own_model;    /* Card -[USAGE]-> Card.svelte's model */
+    int other_model;  /* Card -[USAGE]-> Other.svelte's model */
+    int other_stray;  /* Card -[USAGE]-> Other.svelte's stray */
+    int other_title;  /* Card -[USAGE]-> Other.svelte's title */
+    int index_accent; /* routes/index.svelte -[USAGE]-> its own accent */
+} SvelteMarkupNames;
+
+/* USAGE edges from a node of `src_file` to a node named `name` in `tgt_file`. */
+static int svm_usage_count(cbm_store_t *s, const char *project, const char *src_file,
+                           const char *name, const char *tgt_file) {
+    cbm_node_t *tgts = NULL;
+    int tc = 0;
+    if (cbm_store_find_nodes_by_name(s, project, name, &tgts, &tc) != CBM_STORE_OK) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < tc; i++) {
+        if (!tgts[i].file_path || strcmp(tgts[i].file_path, tgt_file) != 0) {
+            continue;
+        }
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_target_type(s, tgts[i].id, "USAGE", &edges, &ec) !=
+            CBM_STORE_OK) {
+            continue;
+        }
+        for (int j = 0; j < ec; j++) {
+            cbm_node_t src = {0};
+            if (cbm_store_find_node_by_id(s, edges[j].source_id, &src) == CBM_STORE_OK) {
+                count += src.file_path && strcmp(src.file_path, src_file) == 0;
+                cbm_node_free_fields(&src);
+            }
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_store_free_nodes(tgts, tc);
+    return count;
+}
+
+static int write_svm_fixture(const char *dir, int pad) {
+    static const struct {
+        const char *name;
+        const char *body;
+    } files[] = {{"Card.svelte", SVM_CARD},
+                 {"Other.svelte", SVM_OTHER},
+                 {"labels.ts", SVM_LABELS},
+                 {"routes/index.svelte", SVM_INDEX}};
+    char path[512];
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, files[i].name);
+        if (th_write_file(path, files[i].body) != 0) {
+            return -1;
+        }
+    }
+    for (int i = 0; i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/svm_pad_%02d.ts", dir, i);
+        snprintf(source, sizeof(source), "export function svmPad%02d() { return %d; }\n", i, i);
+        if (th_write_file(path, source) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* pad > MIN_FILES_FOR_PARALLEL selects the parallel route. */
+static SvelteMarkupNames run_svelte_markup_names_case(bool parallel, int pad) {
+    SvelteMarkupNames o = {.run_rc = -1,
+                           .own_model = -1,
+                           .other_model = -1,
+                           .other_stray = -1,
+                           .other_title = -1,
+                           .index_accent = -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_svm_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    if (write_svm_fixture(tmp, pad) == 0) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/svm.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        if (pipeline) {
+            o.run_rc = cbm_pipeline_run(pipeline);
+            const char *project = cbm_pipeline_project_name(pipeline);
+            cbm_store_t *store = cbm_store_open_path(db_path);
+            if (store && project) {
+                o.own_model =
+                    svm_usage_count(store, project, "Card.svelte", "model", "Card.svelte");
+                o.other_model =
+                    svm_usage_count(store, project, "Card.svelte", "model", "Other.svelte");
+                o.other_stray =
+                    svm_usage_count(store, project, "Card.svelte", "stray", "Other.svelte");
+                o.other_title =
+                    svm_usage_count(store, project, "Card.svelte", "title", "Other.svelte");
+                o.index_accent = svm_usage_count(store, project, "routes/index.svelte", "accent",
+                                                 "routes/index.svelte");
+            }
+            if (store) {
+                cbm_store_close(store);
+            }
+            cbm_pipeline_free(pipeline);
+        }
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+TEST(pipeline_svelte_markup_usage_reaches_own_names_sequential_issue3125) {
+    SvelteMarkupNames o = run_svelte_markup_names_case(false, 0);
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_GTE(o.own_model, 1);
+    ASSERT_EQ(o.other_model, 0);
+    ASSERT_EQ(o.other_stray, 0);
+    /* No edge to labels.ts's `title` is expected: a .svelte file binds no USAGE
+     * to a const it imports from a .ts file on main either (a separate gap). */
+    ASSERT_EQ(o.other_title, 0);
+    ASSERT_GTE(o.index_accent, 1);
+    PASS();
+}
+
+TEST(pipeline_svelte_markup_usage_reaches_own_names_parallel_issue3125) {
+    SvelteMarkupNames o = run_svelte_markup_names_case(true, 60);
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_GTE(o.own_model, 1);
+    ASSERT_EQ(o.other_model, 0);
+    ASSERT_EQ(o.other_stray, 0);
+    /* No edge to labels.ts's `title` is expected: a .svelte file binds no USAGE
+     * to a const it imports from a .ts file on main either (a separate gap). */
+    ASSERT_EQ(o.other_title, 0);
+    ASSERT_GTE(o.index_accent, 1);
+    PASS();
+}
+
 /* FD1: a method defined in another file than its type must get its
  * DEFINES_METHOD edge on every venue. The sequential definitions pass linked
  * the edge while it was still registering files, so a method whose type lived
@@ -44233,6 +44396,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_js_route_not_bound_to_python_builtin_sequential);
     RUN_TEST(pipeline_js_route_not_bound_to_python_builtin_parallel);
     RUN_TEST(pipeline_js_route_not_bound_to_python_builtin_incremental);
+    RUN_TEST(pipeline_svelte_markup_usage_reaches_own_names_sequential_issue3125);
+    RUN_TEST(pipeline_svelte_markup_usage_reaches_own_names_parallel_issue3125);
     RUN_TEST(pipeline_sequential_lsp_lookup_work_grows_linearly);
     RUN_TEST(pipeline_jvm_tail_lookup_work_grows_linearly);
     RUN_TEST(pipeline_needs_engine_lookup_work_grows_linearly);

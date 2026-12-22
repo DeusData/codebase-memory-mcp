@@ -4,7 +4,9 @@
 #include "lang_specs.h"      // CBMLangSpec, CBMEmbeddedLangSpec, cbm_lang_spec, cbm_ts_language
 #include "tree_sitter/api.h" // TSNode, ts_node_*
 #include "foundation/constants.h"
-#include "foundation/compat.h" /* CBM_TLS */
+#include "foundation/compat.h"     /* CBM_TLS */
+#include "foundation/hash_table.h" /* the names a Svelte component declares */
+#include "foundation/mem_core.h"   /* cbm_realloc/cbm_free -- Svelte block scopes */
 #include "extract_node_stack.h"
 #include <stdint.h> // uint32_t
 #include <limits.h>
@@ -3626,6 +3628,12 @@ typedef struct {
     svelte_mark_t *marks;
     int mark_count;
     int mark_cap;
+    /* What the component's <script> blocks declare at their top level or
+     * import (svelte_component_names); NULL when it could not be built. */
+    CBMHashTable *declared;
+    /* A scope could not grow: from here on no name counts as bound and every
+     * usage passes, so a lost name or a lost scope end never drops one. */
+    bool failed;
 } svelte_binders_t;
 
 static bool svelte_ident_start(char c) {
@@ -3636,14 +3644,21 @@ static void svelte_bind_name(CBMExtractCtx *ctx, svelte_binders_t *sb, const cha
                              size_t len) {
     if (sb->names.count == sb->names.cap) {
         int cap = sb->names.cap ? sb->names.cap * PAIR_LEN : CBM_SZ_32;
-        const char **grown = realloc((void *)sb->names.names, (size_t)cap * sizeof(const char *));
+        const char **grown = cbm_realloc(CBM_MEM_CLASS_EXTRACT, (void *)sb->names.names,
+                                         (size_t)cap * sizeof(const char *));
         if (!grown) {
+            sb->failed = true;
             return;
         }
         sb->names.names = grown;
         sb->names.cap = cap;
     }
-    sb->names.names[sb->names.count++] = cbm_arena_strndup(ctx->arena, start, len);
+    const char *name = cbm_arena_strndup(ctx->arena, start, len);
+    if (!name) {
+        sb->failed = true;
+        return;
+    }
+    sb->names.names[sb->names.count++] = name;
 }
 
 /* Bind the identifiers of a binding pattern written in a block tag: `it`,
@@ -3677,8 +3692,10 @@ static void svelte_bind_pattern(CBMExtractCtx *ctx, svelte_binders_t *sb, const 
 static void svelte_push_mark(svelte_binders_t *sb, uint32_t depth, int mark) {
     if (sb->mark_count == sb->mark_cap) {
         int cap = sb->mark_cap ? sb->mark_cap * PAIR_LEN : CBM_SZ_32;
-        svelte_mark_t *grown = realloc(sb->marks, (size_t)cap * sizeof(svelte_mark_t));
+        svelte_mark_t *grown =
+            cbm_realloc(CBM_MEM_CLASS_EXTRACT, sb->marks, (size_t)cap * sizeof(svelte_mark_t));
         if (!grown) {
+            sb->failed = true;
             return;
         }
         sb->marks = grown;
@@ -3695,7 +3712,7 @@ static void svelte_pop_scopes(svelte_binders_t *sb, uint32_t depth) {
 }
 
 static bool svelte_is_bound(const svelte_binders_t *sb, const char *name) {
-    if (!name) {
+    if (!name || sb->failed) {
         return false;
     }
     size_t root = strcspn(name, ".:");
@@ -3707,11 +3724,72 @@ static bool svelte_is_bound(const svelte_binders_t *sb, const char *name) {
     return false;
 }
 
+/* Add `name` to the table; false when the table could not take it. */
+static bool svelte_declare(CBMHashTable *names, const char *name) {
+    cbm_ht_set(names, name, (void *)name);
+    return cbm_ht_has(names, name);
+}
+
+/* The names a component's markup reaches by name: what its <script> blocks
+ * declare at their top level (`let`/`const`, `export let` props, `$props()`
+ * destructuring, functions, classes: the definitions whose QN is the
+ * component's symbol scope plus the name) and the names its imports bind.
+ * The scope is the module QN without a last `index` segment: a definition in
+ * `routes/index.svelte` is named proj.routes.color, its module
+ * proj.routes.index (cbm_fqn_compute). `import './theme'` binds no name; its
+ * local name is synthesized. Built once per component, before the walk; NULL,
+ * so that every usage passes, when it could not be built whole. */
+static CBMHashTable *svelte_component_names(const CBMExtractCtx *ctx) {
+    const CBMFileResult *r = ctx->result;
+    const char *scope = cbm_fqn_symbol_scope(ctx->arena, ctx->project, ctx->rel_path);
+    size_t slen = scope ? strlen(scope) : 0;
+    CBMHashTable *names = slen > 0 ? cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, CBM_SZ_64) : NULL;
+    if (!names) {
+        return NULL;
+    }
+    bool whole = true;
+    for (int i = 0; whole && i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        const char *qn = d->qualified_name;
+        if (d->name && qn && !d->parent_class && strncmp(qn, scope, slen) == 0 && qn[slen] == '.' &&
+            strcmp(qn + slen + SKIP_ONE, d->name) == 0) {
+            whole = svelte_declare(names, d->name);
+        }
+    }
+    for (int i = 0; whole && i < r->imports.count; i++) {
+        const CBMImport *imp = &r->imports.items[i];
+        if (imp->local_name && imp->local_name[0] && !imp->local_name_synthesized) {
+            whole = svelte_declare(names, imp->local_name);
+        }
+    }
+    if (!whole) {
+        cbm_ht_free(names);
+        return NULL;
+    }
+    return names;
+}
+
+/* Does a markup usage name something its component declares or imports?
+ * TypeScript usages are single identifiers (is_reference_node in
+ * extract_usages.c), so `{user.name}` arrives as `user` and `name`, each
+ * decided on its own: a member name passes only when the component has a
+ * name of that spelling.
+ * Without a name table, or after a failed allocation, every usage passes. */
+static bool svelte_is_declared(const svelte_binders_t *sb, const char *ref) {
+    if (!sb->declared || sb->failed) {
+        return true;
+    }
+    return ref && cbm_ht_has(sb->declared, ref);
+}
+
 /* Parse one markup expression as TypeScript (JavaScript parses unchanged) and
  * extract its calls and usages, sourced to the component like a call at the
  * top level of its <script>. A fresh parse per expression: the pieces are not
  * one program. What the expression reads from an enclosing block's binding is
- * dropped again. */
+ * dropped again, and so is a usage of a name the component neither declares
+ * nor imports: its script locals and props are visible to its own markup only,
+ * so such a name stays unresolved instead of binding a same-named local of
+ * another file. */
 static void parse_markup_expression(CBMExtractCtx *ctx, TSParser *parser, TSNode raw,
                                     const svelte_binders_t *sb) {
     TSRange range = {
@@ -3746,24 +3824,25 @@ static void parse_markup_expression(CBMExtractCtx *ctx, TSParser *parser, TSNode
     int rw0 = ctx->result->rw.count;
     cbm_extract_unified(&sub_ctx);
     ts_tree_delete(tree);
+    CBMFileResult *r = ctx->result;
+    int n = usages0;
+    for (int i = usages0; i < r->usages.count; i++) {
+        const char *ref = r->usages.items[i].ref_name;
+        if (!svelte_is_bound(sb, ref) && svelte_is_declared(sb, ref)) {
+            r->usages.items[n++] = r->usages.items[i];
+        }
+    }
+    r->usages.count = n;
     if (sb->names.count == 0) {
         return;
     }
-    CBMFileResult *r = ctx->result;
-    int n = calls0;
+    n = calls0;
     for (int i = calls0; i < r->calls.count; i++) {
         if (!svelte_is_bound(sb, r->calls.items[i].callee_name)) {
             r->calls.items[n++] = r->calls.items[i];
         }
     }
     r->calls.count = n;
-    n = usages0;
-    for (int i = usages0; i < r->usages.count; i++) {
-        if (!svelte_is_bound(sb, r->usages.items[i].ref_name)) {
-            r->usages.items[n++] = r->usages.items[i];
-        }
-    }
-    r->usages.count = n;
     n = rw0;
     for (int i = rw0; i < r->rw.count; i++) {
         if (!svelte_is_bound(sb, r->rw.items[i].var_name)) {
@@ -3898,7 +3977,7 @@ static void parse_svelte_markup_expressions(CBMExtractCtx *ctx) {
     if (!parser) {
         return;
     }
-    svelte_binders_t sb = {0};
+    svelte_binders_t sb = {.declared = svelte_component_names(ctx)};
     if (ts_parser_set_language(parser, language)) {
         TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
         uint32_t depth = 0;
@@ -3924,8 +4003,11 @@ static void parse_svelte_markup_expressions(CBMExtractCtx *ctx) {
         }
         ts_tree_cursor_delete(&cursor);
     }
-    free((void *)sb.names.names);
-    free(sb.marks);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, (void *)sb.names.names);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, sb.marks);
+    if (sb.declared) {
+        cbm_ht_free(sb.declared);
+    }
     ts_parser_delete(parser);
 }
 
