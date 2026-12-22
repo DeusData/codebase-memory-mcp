@@ -2103,8 +2103,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      #3383, #3385, #3442, #3417, #3410, #3409, #3432, #3431, #3361, #3447,
  *      #3389, #3414, #3419, #3321, #3376, #3433, #3368, #3377, #3382, #3311,
  *      #2976, #3357, #3319 and #3443.)
+ *  30: C++: `Widget w(size);`, whose argument names a local, a parameter or a
+ *      data member, declares a variable constructed from it, not a function:
+ *      the variable is typed and its constructor call recorded, so the calls
+ *      through it bind (c_lsp.c). With several workers, a constructor row no
+ *      longer stands in for a call site when the parallel route decides
+ *      whether a C, C++ or CUDA file needs the cross-file run
+ *      (pass_parallel.c). An index built before holds the old edges for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 29 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 30 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
