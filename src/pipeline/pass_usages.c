@@ -496,11 +496,13 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
         /* VB member-access write/read (`x.Count = …`): as for the USAGE path
          * above (TZ member-access-resolution R1/A2). MUST match
          * pass_parallel.c. */
-        if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access && rw->receiver) {
+        const char *rw_receiver = rw->vb_member ? rw->vb_member->receiver : NULL;
+        const char *rw_receiver_type = rw->vb_member ? rw->vb_member->receiver_type : NULL;
+        if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access && rw_receiver) {
             char caller_class[CBM_SZ_256];
             cbm_vb_caller_class(rw->enclosing_func_qn, caller_class, sizeof(caller_class));
             cbm_resolution_t owned = cbm_registry_resolve_vb_member_ref(
-                ctx->registry, ctx->gbuf, rw->var_name, rw->receiver, rw->receiver_type,
+                ctx->registry, ctx->gbuf, rw->var_name, rw_receiver, rw_receiver_type,
                 caller_class[0] ? caller_class : NULL, module_qn, imp_vals, imp_count,
                 cbm_pipeline_caller_is_test(src, rel, lang));
             if (owned.qualified_name && owned.qualified_name[0]) {
@@ -512,8 +514,8 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
             }
             if (cbm_vb_suppress_member_field_ref(
                     true, tgt->label, res.strategy,
-                    cbm_vb_receiver_owns_candidate(ctx->registry, ctx->gbuf, rw->receiver,
-                                                   rw->receiver_type, tgt->qualified_name,
+                    cbm_vb_receiver_owns_candidate(ctx->registry, ctx->gbuf, rw_receiver,
+                                                   rw_receiver_type, tgt->qualified_name,
                                                    caller_class[0] ? caller_class : NULL))) {
                 continue;
             }

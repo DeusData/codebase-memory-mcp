@@ -801,8 +801,8 @@ typedef struct {
     /* VB.NET member-access evidence, NULL for other languages and for
      * non-member references. One pointer keeps the record at 40 bytes. */
     const CBMVbMemberRef *vb_member;
-    /* Fixed-width fields grouped so the record packs to 32 bytes (was 40; the
-     * Go corpus holds 4.68M of these). Field meanings unchanged. */
+    /* Fixed-width fields grouped so the record packs tight (the Go corpus
+     * holds 4.68M of these). Field meanings unchanged. */
     uint32_t lexical_scope_id;         // extraction-local scope instance; never graph identity
     uint32_t site_start_byte;          // exact reference-token span; end > start when present
     uint32_t site_end_byte;            // exclusive byte offset in the source file
@@ -825,13 +825,10 @@ typedef struct {
 typedef struct {
     const char *var_name;          // variable name
     const char *enclosing_func_qn; // QN of enclosing function
-    /* VB.NET: the receiver's source text when var_name is the member half of
-     * a member-access LHS (`x.Count = 5` → receiver "x"); see
-     * CBMVbMemberRef.receiver. NULL otherwise. */
-    const char *receiver;
-    /* VB.NET: the receiver's declared type when the file states it; see
-     * CBMVbMemberRef.receiver_type. NULL otherwise. */
-    const char *receiver_type;
+    /* VB.NET member-access LHS evidence (`x.Count = 5` → receiver "x"), the
+     * same pair a usage carries; NULL for other languages and non-member
+     * writes. One pointer keeps the record near main's size. */
+    const CBMVbMemberRef *vb_member;
     bool is_write;         // true = write, false = read
     bool is_member_access; // var_name is the field half of a selector/member LHS
                            // (`t.err = x` → "err"); the receiver is stripped here,

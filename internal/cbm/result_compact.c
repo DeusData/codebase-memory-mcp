@@ -433,8 +433,13 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     for (int i = 0; i < r->rw.count && r->rw.items; i++) {
         cr_str(c, &r->rw.items[i].var_name);
         cr_str(c, &r->rw.items[i].enclosing_func_qn);
-        cr_str(c, &r->rw.items[i].receiver);
-        cr_str(c, &r->rw.items[i].receiver_type);
+        cr_array(c, (void **)&r->rw.items[i].vb_member, r->rw.items[i].vb_member ? 1 : 0,
+                 sizeof(CBMVbMemberRef));
+        CBMVbMemberRef *vb = (CBMVbMemberRef *)r->rw.items[i].vb_member;
+        if (vb) {
+            cr_str(c, &vb->receiver);
+            cr_str(c, &vb->receiver_type);
+        }
     }
     cr_array(c, (void **)&r->type_refs.items, r->type_refs.count, sizeof(CBMTypeRef));
     for (int i = 0; i < r->type_refs.count && r->type_refs.items; i++) {

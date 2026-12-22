@@ -4734,11 +4734,13 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
         }
         /* VB member-access write/read: as the USAGE path (TZ
          * member-access-resolution R1/A2). MUST match pass_usages.c. */
-        if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access && rw->receiver) {
+        const char *rw_receiver = rw->vb_member ? rw->vb_member->receiver : NULL;
+        const char *rw_receiver_type = rw->vb_member ? rw->vb_member->receiver_type : NULL;
+        if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access && rw_receiver) {
             char caller_class[CBM_SZ_256];
             cbm_vb_caller_class(rw->enclosing_func_qn, caller_class, sizeof(caller_class));
             cbm_resolution_t owned = cbm_registry_resolve_vb_member_ref(
-                rc->registry, rc->main_gbuf, rw->var_name, rw->receiver, rw->receiver_type,
+                rc->registry, rc->main_gbuf, rw->var_name, rw_receiver, rw_receiver_type,
                 caller_class[0] ? caller_class : NULL, module_qn, imp_vals, imp_count,
                 cbm_pipeline_caller_is_test(src, rel, lang));
             if (owned.qualified_name && owned.qualified_name[0]) {
@@ -4751,8 +4753,8 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
             }
             if (cbm_vb_suppress_member_field_ref(
                     true, tgt->label, res.strategy,
-                    cbm_vb_receiver_owns_candidate(rc->registry, rc->main_gbuf, rw->receiver,
-                                                   rw->receiver_type, tgt->qualified_name,
+                    cbm_vb_receiver_owns_candidate(rc->registry, rc->main_gbuf, rw_receiver,
+                                                   rw_receiver_type, tgt->qualified_name,
                                                    caller_class[0] ? caller_class : NULL))) {
                 continue;
             }

@@ -719,8 +719,10 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * the one-time vb_member_types / vb_extensions indexes
      * (cbm_registry_build_vb_base_closures) read exactly these from the
      * seeded proxies, so a re-resolved VB chain or extension call binds on
-     * the delta route as in a full build. base_classes rides the earlier
-     * branch; the extension branch keeps it too (a Module can carry both). */
+     * the delta route as in a full build. The extension branch keys on
+     * extension_recv: the bare "extension" key is also every File node's
+     * file extension. return_type is scoped to .vb rows, so the proxies of
+     * other languages stay byte-identical to before. */
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,
@@ -741,15 +743,12 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " 'swift_type_path', json_extract(properties, '$.swift_type_path'),"
             " 'swift_extension', json_extract(properties, '$.swift_extension'),"
             " 'swift_imports', json_extract(properties, '$.swift_imports'))"
-            " WHEN instr(properties, '\"extension\"') > 0"
-            " THEN json_object('base_classes', json_extract(properties, '$.base_classes'),"
-            " 'extension', json_extract(properties, '$.extension'),"
-            " 'extension_recv', json_extract(properties, '$.extension_recv'),"
-            " 'return_type', json_extract(properties, '$.return_type'))"
+            " WHEN instr(properties, '\"extension_recv\"') > 0"
+            " THEN json_object('extension', json_extract(properties, '$.extension'),"
+            " 'extension_recv', json_extract(properties, '$.extension_recv'))"
             " WHEN instr(properties, '\"base_classes\"') > 0"
-            " THEN json_object('base_classes', json_extract(properties, '$.base_classes'),"
-            " 'return_type', json_extract(properties, '$.return_type'))"
-            " WHEN label IN ('Field','Variable','Property')"
+            " THEN json_object('base_classes', json_extract(properties, '$.base_classes'))"
+            " WHEN label IN ('Field','Variable','Property') AND file_path LIKE '%.vb'"
             " AND instr(properties, '\"return_type\"') > 0"
             " THEN json_object('return_type', json_extract(properties, '$.return_type')) END,"
             " start_line, end_line,"

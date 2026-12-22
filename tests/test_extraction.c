@@ -22229,8 +22229,8 @@ TEST(vb_member_access_write_marks_member_and_receiver) {
             found = 1;
             ASSERT_TRUE(r->rw.items[i].is_write);
             ASSERT_TRUE(r->rw.items[i].is_member_access);
-            ASSERT_NOT_NULL(r->rw.items[i].receiver);
-            ASSERT_STR_EQ(r->rw.items[i].receiver, "x");
+            ASSERT_NOT_NULL(r->rw.items[i].vb_member);
+            ASSERT_STR_EQ(r->rw.items[i].vb_member->receiver, "x");
         }
     }
     ASSERT_TRUE(found);

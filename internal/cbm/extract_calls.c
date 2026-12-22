@@ -6179,11 +6179,14 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                     call.is_method = false;
                 }
             }
-            if (vb_receiver_type) {
-                cbm_vb_call_receiver_push(&ctx->result->vb_call_receivers, ctx->arena,
-                                          (uint32_t)ctx->result->calls.count, vb_receiver_type);
-            }
+            /* The call first, then its side entry: a failed calls push (OOM)
+             * must not leave the receiver evidence to the NEXT call. */
+            int vb_calls_before = ctx->result->calls.count;
             cbm_calls_push(&ctx->result->calls, ctx->arena, call);
+            if (vb_receiver_type && ctx->result->calls.count > vb_calls_before) {
+                cbm_vb_call_receiver_push(&ctx->result->vb_call_receivers, ctx->arena,
+                                          (uint32_t)vb_calls_before, vb_receiver_type);
+            }
             invocation = describe_emitted_primary_call(node, &callee);
 
             const char **dispatch_suffixes = cbm_string_dispatch_suffixes(ctx->language);

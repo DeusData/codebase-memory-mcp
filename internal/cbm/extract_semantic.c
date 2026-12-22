@@ -273,14 +273,19 @@ static void try_emit_assignment_write(CBMExtractCtx *ctx, TSNode node, const cha
         /* VB.NET member-access LHS: keep the receiver text for the Field
          * guard (see CBMVbMemberRef.receiver), and its declared type when the file
          * states it (review #3402). */
-        rw.receiver = NULL;
-        rw.receiver_type = NULL;
+        rw.vb_member = NULL;
         if (is_member && ctx->language == CBM_LANG_VISUALBASIC) {
-            TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
-            if (!ts_node_is_null(object)) {
-                rw.receiver = cbm_node_text(ctx->arena, object, ctx->source);
+            CBMVbMemberRef *vb = cbm_arena_alloc(ctx->arena, sizeof(*vb));
+            if (vb) {
+                vb->receiver = NULL;
+                vb->receiver_type = NULL;
+                TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
+                if (!ts_node_is_null(object)) {
+                    vb->receiver = cbm_node_text(ctx->arena, object, ctx->source);
+                }
+                vb->receiver_type = cbm_vb_access_receiver_type(ctx, left);
+                rw.vb_member = vb;
             }
-            rw.receiver_type = cbm_vb_access_receiver_type(ctx, left);
         }
         cbm_rw_push(&ctx->result->rw, ctx->arena, rw);
     }
@@ -365,14 +370,19 @@ void handle_readwrites(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                 /* VB.NET member-access LHS: keep the receiver text for the
                  * Field guard (see CBMVbMemberRef.receiver), and its declared type
                  * when the file states it (review #3402). */
-                rw.receiver = NULL;
-                rw.receiver_type = NULL;
+                rw.vb_member = NULL;
                 if (is_member && ctx->language == CBM_LANG_VISUALBASIC) {
-                    TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
-                    if (!ts_node_is_null(object)) {
-                        rw.receiver = cbm_node_text(ctx->arena, object, ctx->source);
+                    CBMVbMemberRef *vb = cbm_arena_alloc(ctx->arena, sizeof(*vb));
+                    if (vb) {
+                        vb->receiver = NULL;
+                        vb->receiver_type = NULL;
+                        TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
+                        if (!ts_node_is_null(object)) {
+                            vb->receiver = cbm_node_text(ctx->arena, object, ctx->source);
+                        }
+                        vb->receiver_type = cbm_vb_access_receiver_type(ctx, left);
+                        rw.vb_member = vb;
                     }
-                    rw.receiver_type = cbm_vb_access_receiver_type(ctx, left);
                 }
                 cbm_rw_push(&ctx->result->rw, ctx->arena, rw);
             }
