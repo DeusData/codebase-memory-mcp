@@ -12322,9 +12322,8 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
  * field or variable inside #if/#ifdef/#else/#elif (cbm_conditional_block_types:
  * C, C++, CUDA, Objective-C, C#, ...) is still a member of its class, and its
  * #else twin is a variant of the same member (graph_buffer.c, "Definition
- * variants"). One tree cursor: linear in the body's width, no recursion. */
-enum { MEMBER_CONDITIONAL_DEPTH_MAX = 16 };
-
+ * variants"). One tree cursor: linear in the body's width, no recursion and
+ * no conditional depth cap (#2388). */
 typedef struct {
     TSTreeCursor cursor;
     const char **conditional;
@@ -12363,14 +12362,13 @@ static bool member_iter_advance(member_iter_t *it) {
 static bool member_iter_next(member_iter_t *it, TSNode *out) {
     for (bool have = member_iter_advance(it); have; have = member_iter_advance(it)) {
         TSNode node = ts_tree_cursor_current_node(&it->cursor);
-        while (it->conditional && it->depth < MEMBER_CONDITIONAL_DEPTH_MAX &&
-               cbm_kind_in_set(node, it->conditional) &&
+        while (it->conditional && cbm_kind_in_set(node, it->conditional) &&
                ts_tree_cursor_goto_first_child(&it->cursor)) {
             it->depth++;
             node = ts_tree_cursor_current_node(&it->cursor);
         }
         if (it->conditional && cbm_kind_in_set(node, it->conditional)) {
-            continue; /* an empty (or too deeply nested) block holds no member */
+            continue; /* an empty conditional block holds no member */
         }
         if (it->named && !ts_node_is_named(node)) {
             continue;
@@ -12388,9 +12386,10 @@ static bool member_iter_next(member_iter_t *it, TSNode *out) {
  * than 16 methods never silently drops the rest (#2388). */
 static void extract_objc_impl_methods(CBMExtractCtx *ctx, TSNode impl_node, const char *class_qn,
                                       const CBMLangSpec *spec) {
-    TSNode inline_pending[MEMBER_CONDITIONAL_DEPTH_MAX];
+    enum { OBJC_IMPL_INLINE_CAP = 16 };
+    TSNode inline_pending[OBJC_IMPL_INLINE_CAP];
     TSNode *pending = inline_pending;
-    int cap = MEMBER_CONDITIONAL_DEPTH_MAX;
+    int cap = OBJC_IMPL_INLINE_CAP;
     int count = 0;
     bool alloc_failed = false;
     pending[count++] = impl_node;
@@ -13873,6 +13872,53 @@ static const char *go_value_type_text(CBMArena *a, TSNode spec, const char *sour
     return text && pointer ? cbm_arena_sprintf(a, "*%s", text) : text;
 }
 
+/* Go var/const specs. A single `var x = 1` / any `const (...)` group holds its
+ * specs as direct children, but a parenthesized `var ( a = 1; b = 2 )` nests
+ * them under a `var_spec_list` (tree-sitter-go has no const_spec_list).
+ * `repeated` carries the previous spec's type: in a const block a spec with
+ * neither type nor value repeats it (`A Kind = iota; B; C`). */
+static void extract_go_spec(CBMExtractCtx *ctx, TSNode spec, CBMArena *a, const char **repeated) {
+    const char *sk = ts_node_type(spec);
+    if (strcmp(sk, "var_spec") != 0 && strcmp(sk, "const_spec") != 0) {
+        return;
+    }
+    bool bare = strcmp(sk, "const_spec") == 0 &&
+                ts_node_is_null(ts_node_child_by_field_name(spec, TS_FIELD("type"))) &&
+                ts_node_is_null(ts_node_child_by_field_name(spec, TS_FIELD("value")));
+    const char *vtype = bare ? *repeated : go_value_type_text(a, spec, ctx->source);
+    *repeated = vtype;
+    TSNode vname = ts_node_child_by_field_name(spec, TS_FIELD("name"));
+    if (ts_node_is_null(vname)) {
+        return;
+    }
+    int before = ctx->result->defs.count;
+    push_var_def(ctx, cbm_node_text(a, vname, ctx->source), spec);
+    /* The value's type reaches other files (pkg.V.Method()),
+     * never the graph (CBMDefTypeFacts.value_type). */
+    CBMDefTypeFacts *facts = vtype && ctx->result->defs.count == before + 1
+                                 ? def_type_facts(a, &ctx->result->defs.items[before])
+                                 : NULL;
+    if (facts) {
+        facts->value_type = vtype;
+    }
+}
+
+static void extract_go_vars(CBMExtractCtx *ctx, TSNode node, CBMArena *a) {
+    const char *repeated = NULL;
+    uint32_t n = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode child = ts_node_named_child(node, i);
+        if (strcmp(ts_node_type(child), "var_spec_list") != 0) {
+            extract_go_spec(ctx, child, a, &repeated);
+            continue;
+        }
+        uint32_t ln = ts_node_named_child_count(child);
+        for (uint32_t j = 0; j < ln; j++) {
+            extract_go_spec(ctx, ts_node_named_child(child, j), a, &repeated);
+        }
+    }
+}
+
 static void extract_vars_mainstream(CBMExtractCtx *ctx, TSNode node, CBMArena *a,
                                     const char *kind) {
     (void)kind;
@@ -13899,38 +13945,9 @@ static void extract_vars_mainstream(CBMExtractCtx *ctx, TSNode node, CBMArena *a
         }
         break;
     }
-    case CBM_LANG_GO: {
-        uint32_t n = ts_node_named_child_count(node);
-        /* In a const block a spec with neither type nor value repeats the
-         * previous spec's (`A Kind = iota; B; C`). */
-        const char *repeated = NULL;
-        for (uint32_t i = 0; i < n; i++) {
-            TSNode child = ts_node_named_child(node, i);
-            const char *ck = ts_node_type(child);
-            if (strcmp(ck, "var_spec") == 0 || strcmp(ck, "const_spec") == 0) {
-                bool bare = strcmp(ck, "const_spec") == 0 &&
-                            ts_node_is_null(ts_node_child_by_field_name(child, TS_FIELD("type"))) &&
-                            ts_node_is_null(ts_node_child_by_field_name(child, TS_FIELD("value")));
-                const char *vtype = bare ? repeated : go_value_type_text(a, child, ctx->source);
-                repeated = vtype;
-                TSNode vname = ts_node_child_by_field_name(child, TS_FIELD("name"));
-                if (!ts_node_is_null(vname)) {
-                    int before = ctx->result->defs.count;
-                    push_var_def(ctx, cbm_node_text(a, vname, ctx->source), child);
-                    /* The value's type reaches other files (pkg.V.Method()),
-                     * never the graph (CBMDefTypeFacts.value_type). */
-                    CBMDefTypeFacts *facts =
-                        vtype && ctx->result->defs.count == before + 1
-                            ? def_type_facts(a, &ctx->result->defs.items[before])
-                            : NULL;
-                    if (facts) {
-                        facts->value_type = vtype;
-                    }
-                }
-            }
-        }
+    case CBM_LANG_GO:
+        extract_go_vars(ctx, node, a);
         break;
-    }
     case CBM_LANG_JAVASCRIPT:
     case CBM_LANG_TYPESCRIPT:
     case CBM_LANG_TSX:

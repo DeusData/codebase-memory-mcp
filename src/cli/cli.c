@@ -10882,7 +10882,7 @@ static void uninstall_generated_client_extension(const char *label, const char *
         record_agent_config_error(true, label, "extension_uninstall", path);
         return;
     }
-    printf("  extension: removed managed block\n");
+    printf("  extension: %s managed block\n", dry_run ? "would remove" : "removed");
 }
 
 static void install_pi_durable_context(const char *home, const char *binary_path, bool force,
@@ -13310,6 +13310,24 @@ int cbm_cmd_install(int argc, char **argv) {
 
 /* ── Subcommand: uninstall ────────────────────────────────────── */
 
+/* One wording for every line the uninstall report prints. A --dry-run must not
+ * say "removed" for files it never opened, and a step that has just recorded an
+ * error must not say "removed" on the next line (#1954): a reader of either
+ * output would conclude the files had been rewritten. A failed step prints no
+ * line here, because record_agent_config_error has already named the agent, the
+ * operation and the path on stderr. */
+static const char *uninstall_verb(bool dry_run) {
+    return dry_run ? "would remove" : "removed";
+}
+
+/* True when nothing has recorded a failure since `errors_before` was read from
+ * g_agent_uninstall_errors: ties a line that covers several steps at once
+ * ("removed MCP config + hooks + instructions") to whether every one of them
+ * worked. */
+static bool uninstall_steps_succeeded(int errors_before) {
+    return g_agent_uninstall_errors == errors_before;
+}
+
 /* Remove Claude Code agent configs. */
 static void uninstall_claude_code(const char *home, const char *installed_binary, bool dry_run) {
     char config_dir[CLI_BUF_1K];
@@ -13320,7 +13338,7 @@ static void uninstall_claude_code(const char *home, const char *installed_binary
     char skills_dir[CLI_BUF_1K];
     snprintf(skills_dir, sizeof(skills_dir), "%s/skills", config_dir);
     int removed = cbm_remove_skills(skills_dir, dry_run);
-    printf("Claude Code: removed %d skill(s)\n", removed);
+    printf("Claude Code: %s %d skill(s)\n", uninstall_verb(dry_run), removed);
     char agent_path[CLI_BUF_1K];
     snprintf(agent_path, sizeof(agent_path), "%s/agents/codebase-memory.md", config_dir);
     uninstall_tiered_agent_profiles(
@@ -13337,8 +13355,9 @@ static void uninstall_claude_code(const char *home, const char *installed_binary
     snprintf(mcp_path, sizeof(mcp_path), "%s/.mcp.json", config_dir);
     if (!dry_run && cbm_remove_editor_mcp_owned(installed_binary, mcp_path) != CLI_OK) {
         record_agent_config_error(true, "Claude Code", "legacy_mcp_uninstall", mcp_path);
+    } else {
+        printf("  %s MCP config entry\n", uninstall_verb(dry_run));
     }
-    printf("  removed MCP config entry\n");
 
     char mcp_path2[CLI_BUF_1K];
     snprintf(mcp_path2, sizeof(mcp_path2), "%s/.claude.json", user_root);
@@ -13348,6 +13367,7 @@ static void uninstall_claude_code(const char *home, const char *installed_binary
 
     char settings_path[CLI_BUF_1K];
     snprintf(settings_path, sizeof(settings_path), "%s/settings.json", config_dir);
+    int hook_errors_before = g_agent_uninstall_errors;
     if (!dry_run) {
         if (cbm_remove_claude_hooks_with_binary(settings_path, installed_binary) != CLI_OK) {
             record_agent_config_error(true, "Claude Code", "pretool_hook_uninstall", settings_path);
@@ -13362,7 +13382,9 @@ static void uninstall_claude_code(const char *home, const char *installed_binary
         }
         remove_claude_owned_hook_scripts(config_dir, installed_binary, true);
     }
-    printf("  removed PreToolUse + SessionStart + SubagentStart hooks\n");
+    if (uninstall_steps_succeeded(hook_errors_before)) {
+        printf("  %s PreToolUse + SessionStart + SubagentStart hooks\n", uninstall_verb(dry_run));
+    }
 }
 
 /* Remove MCP + instructions for a generic agent. */
@@ -13376,22 +13398,26 @@ static void uninstall_agent_mcp_instr(mcp_uninstall_args_t paths, const char *in
                                       bool dry_run, int (*remove_fn)(const char *, const char *)) {
     const char *name = paths.name;
     const char *instr_path = paths.instr_path;
+    bool mcp_removed = true;
     if (!dry_run) {
         int remove_result = remove_fn(installed_binary, paths.config_path);
         if (remove_result < CLI_OK) {
             record_agent_config_error(true, name, "mcp_uninstall", paths.config_path);
+            mcp_removed = false;
         } else if (remove_result > CLI_OK) {
             printf("%s: preserved modified or foreign MCP entry\n", name);
+            mcp_removed = false;
         }
     }
-    printf("%s: removed MCP config entry\n", name);
+    if (mcp_removed) {
+        printf("%s: %s MCP config entry\n", name, uninstall_verb(dry_run));
+    }
     if (instr_path) {
-        if (!dry_run) {
-            if (cbm_remove_instructions(instr_path) != CLI_OK) {
-                record_agent_config_error(true, name, "instructions_uninstall", instr_path);
-            }
+        if (!dry_run && cbm_remove_instructions(instr_path) != CLI_OK) {
+            record_agent_config_error(true, name, "instructions_uninstall", instr_path);
+        } else {
+            printf("  %s instructions\n", uninstall_verb(dry_run));
         }
-        printf("  removed instructions\n");
     }
 }
 
@@ -13399,16 +13425,18 @@ static bool uninstall_codex_activation_pointer(const char *path, bool dry_run) {
     return path && (dry_run || cbm_remove_instructions(path) == CLI_OK);
 }
 
-static void report_codex_activation_pointer_uninstall(const char *path, bool removed) {
-    printf("  instructions: removed managed activation pointer\n");
-    if (!removed) {
+static void report_codex_activation_pointer_uninstall(const char *path, bool removed,
+                                                      bool dry_run) {
+    if (removed) {
+        printf("  instructions: %s managed activation pointer\n", uninstall_verb(dry_run));
+    } else {
         record_agent_config_error(true, "Codex CLI", "instructions_uninstall", path);
     }
 }
 
 static void uninstall_agent_skill(const char *label, const char *skills_dir, bool dry_run) {
     int removed = cbm_remove_skills(skills_dir, dry_run);
-    printf("  %s skill: %d removed\n", label, removed);
+    printf("  %s skill: %d %s\n", label, removed, dry_run ? "would be removed" : "removed");
 }
 
 static void uninstall_codex_skills(const char *home, const char *config_dir, bool dry_run) {
@@ -13442,7 +13470,7 @@ static void uninstall_codex_skills(const char *home, const char *config_dir, boo
         (void)cbm_remove_codex_managed_skill(paths.legacy_dir, paths.legacy_file, dry_run, true,
                                              "legacy_skill_uninstall");
     }
-    printf("  Codex CLI skills: %d removed\n", removed);
+    printf("  Codex CLI skills: %d %s\n", removed, dry_run ? "would be removed" : "removed");
 }
 
 static void uninstall_copilot_durable_context(const char *home, const char *installed_binary,
@@ -13455,8 +13483,10 @@ static void uninstall_copilot_durable_context(const char *home, const char *inst
     snprintf(hook_path, sizeof(hook_path), "%s/hooks/codebase-memory-mcp.json", config_dir);
     snprintf(skills_dir, sizeof(skills_dir), "%s/skills", config_dir);
     snprintf(agent_path, sizeof(agent_path), "%s/agents/codebase-memory.agent.md", config_dir);
+    bool copilot_hooks_removed = true;
     if (!dry_run && cbm_remove_copilot_hooks(hook_path, installed_binary) != CLI_OK) {
         record_agent_config_error(true, "Copilot", "lifecycle_hook_uninstall", hook_path);
+        copilot_hooks_removed = false;
     }
     uninstall_agent_skill("Copilot", skills_dir, dry_run);
     uninstall_tiered_agent_profiles(
@@ -13468,7 +13498,9 @@ static void uninstall_copilot_durable_context(const char *home, const char *inst
             .dialect = CBM_GRAPH_DIALECT_COPILOT,
         },
         dry_run);
-    printf("  removed SessionStart + SubagentStart hooks\n");
+    if (copilot_hooks_removed) {
+        printf("  %s SessionStart + SubagentStart hooks\n", uninstall_verb(dry_run));
+    }
 }
 
 static int cbm_remove_managed_instructions(const char *instructions_path) {
@@ -13532,8 +13564,9 @@ static void uninstall_gitlab_durable_context(const cbm_agent_registry_context_t 
     }
     if (!dry_run && cbm_remove_gitlab_session_hook(hooks_path, binary_path) != CLI_OK) {
         record_agent_config_error(true, "GitLab Duo CLI", "session_hook_uninstall", hooks_path);
+    } else {
+        printf("  hook: %s canonical SessionStart entry\n", uninstall_verb(dry_run));
     }
-    printf("  hook: removed canonical SessionStart entry\n");
 }
 
 static void uninstall_devin_durable_context(const cbm_agent_registry_context_t *registry,
@@ -13573,8 +13606,9 @@ static void uninstall_pi_durable_context(const char *home, bool dry_run) {
     snprintf(skills_dir, sizeof(skills_dir), "%s/.pi/agent/skills", home);
     if (!dry_run && cbm_remove_managed_instructions(instructions_path) != CLI_OK) {
         record_agent_config_error(true, "Pi", "instructions_uninstall", instructions_path);
+    } else {
+        printf("  instructions: %s managed context\n", uninstall_verb(dry_run));
     }
-    printf("  instructions: removed managed context\n");
     uninstall_agent_skill("Pi", skills_dir, dry_run);
     char extension_path[CLI_BUF_1K];
     snprintf(extension_path, sizeof(extension_path), "%s/.pi/agent/extensions/cbmem.ts", home);
@@ -13585,8 +13619,9 @@ static void uninstall_managed_agent_instructions(const char *label, const char *
                                                  bool dry_run) {
     if (!dry_run && cbm_remove_managed_instructions(instructions_path) != CLI_OK) {
         record_agent_config_error(true, label, "instructions_uninstall", instructions_path);
+    } else {
+        printf("  instructions: %s managed context\n", uninstall_verb(dry_run));
     }
-    printf("  instructions: removed managed context\n");
 }
 
 static bool remove_cline_context_hooks(const char *cline_root, const char *binary_path,
@@ -13650,8 +13685,9 @@ static void uninstall_kimi_durable_context(const cbm_agent_registry_context_t *r
     snprintf(config_path, sizeof(config_path), "%s/config.toml", kimi_home);
     if (!dry_run && cbm_remove_kimi_context_hook(config_path) != CLI_OK) {
         record_agent_config_error(true, "Kimi Code CLI", "prompt_hook_uninstall", config_path);
+    } else {
+        printf("  hook: %s managed UserPromptSubmit entry\n", uninstall_verb(dry_run));
     }
-    printf("  hook: removed managed UserPromptSubmit entry\n");
     uninstall_managed_agent_instructions("Kimi Code CLI", instructions_path, dry_run);
     uninstall_agent_skill("Kimi Code CLI", skills_dir, dry_run);
 }
@@ -13790,11 +13826,17 @@ static void uninstall_agent_client_registry(const char *home, const char *binary
                                       : profile->remove_mcp(profile->id, config_path, binary_path);
                 if (edit_result == CBM_AGENT_EDIT_FOREIGN) {
                     printf("  mcp: preserved modified or foreign entry in %s\n", config_path);
+                } else if (edit_result == CBM_AGENT_EDIT_NOT_APPLICABLE) {
+                    /* The client's MCP document is not there, so there is no
+                     * entry of ours to take out. A document that exists but
+                     * cannot be read is CBM_AGENT_EDIT_ERROR and fails below. */
+                    printf("  mcp: no managed entry to remove in %s\n", config_path);
                 } else if (edit_result != CBM_AGENT_EDIT_OK) {
                     record_agent_config_error(true, profile->display_name, "mcp_uninstall",
                                               config_path);
                 } else {
-                    printf("  mcp: removed canonical entry from %s\n", config_path);
+                    printf("  mcp: %s canonical entry from %s\n", uninstall_verb(dry_run),
+                           config_path);
                 }
             }
         }
@@ -13846,6 +13888,7 @@ static void uninstall_gemini_config(const char *home, const char *installed_bina
     snprintf(cp, sizeof(cp), "%s/.gemini/settings.json", home);
     snprintf(ip, sizeof(ip), "%s/.gemini/GEMINI.md", home);
     snprintf(ap, sizeof(ap), "%s/.gemini/agents/codebase-memory.md", home);
+    int gemini_errors_before = g_agent_uninstall_errors;
     if (!dry_run) {
         if (cbm_remove_editor_mcp_owned(installed_binary, cp) != CLI_OK) {
             record_agent_config_error(true, "Gemini CLI", "mcp_uninstall", cp);
@@ -13874,7 +13917,10 @@ static void uninstall_gemini_config(const char *home, const char *installed_bina
             .dialect = CBM_GRAPH_DIALECT_GEMINI,
         },
         dry_run);
-    printf("Gemini CLI: removed MCP config + hooks + instructions + tiered subagents\n");
+    if (uninstall_steps_succeeded(gemini_errors_before)) {
+        printf("Gemini CLI: %s MCP config + hooks + instructions + tiered subagents\n",
+               uninstall_verb(dry_run));
+    }
 }
 
 static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char *home,
@@ -13908,12 +13954,12 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
                                      ? NULL
                                      : cbm_toml_codex_hook_failure_name(preflight_failure);
             record_agent_config_error_with_reason(true, "Codex CLI", "hook_preflight", cp, reason);
-            report_codex_activation_pointer_uninstall(ip, pointer_removed);
+            report_codex_activation_pointer_uninstall(ip, pointer_removed, dry_run);
             goto codex_toml_done;
         }
         uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Codex CLI", cp, NULL}, installed_binary,
                                   dry_run, cbm_remove_codex_mcp_owned);
-        report_codex_activation_pointer_uninstall(ip, pointer_removed);
+        report_codex_activation_pointer_uninstall(ip, pointer_removed, dry_run);
         if (!dry_run &&
             cbm_reconcile_codex_hooks_command(cp, hook_command, hook_command_windows,
                                               CBM_TOML_CODEX_HOOK_REMOVE, false) != CLI_OK) {
@@ -13989,6 +14035,7 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
         char ip[CLI_BUF_1K];
         snprintf(cp, sizeof(cp), "%s/.aider.conf.yml", home);
         snprintf(ip, sizeof(ip), "%s/CONVENTIONS.md", home);
+        int aider_errors_before = g_agent_uninstall_errors;
         if (!dry_run) {
             if (cbm_yaml_remove_string_list_item(cp, "read", ip) != CLI_OK) {
                 record_agent_config_error(true, "Aider", "loader_uninstall", cp);
@@ -13997,7 +14044,9 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
                 record_agent_config_error(true, "Aider", "instructions_uninstall", ip);
             }
         }
-        printf("Aider: removed instructions + loader reference\n");
+        if (uninstall_steps_succeeded(aider_errors_before)) {
+            printf("Aider: %s instructions + loader reference\n", uninstall_verb(dry_run));
+        }
     }
 }
 
@@ -14024,6 +14073,7 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         snprintf(cp, sizeof(cp), "%s/.config/kilo/kilo.jsonc", home);
         snprintf(ip, sizeof(ip), "%s/.config/kilo/rules/codebase-memory-mcp.md", home);
         snprintf(ap, sizeof(ap), "%s/.config/kilo/agents/codebase-memory.md", home);
+        int kilo_errors_before = g_agent_uninstall_errors;
         if (!dry_run) {
             if (cbm_remove_kilo_mcp_owned(installed_binary, cp) != CLI_OK) {
                 record_agent_config_error(true, "KiloCode", "mcp_uninstall", cp);
@@ -14071,7 +14121,9 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
                 .dialect = CBM_GRAPH_DIALECT_KILO,
             },
             dry_run);
-        printf("KiloCode: removed MCP config + instruction reference\n");
+        if (uninstall_steps_succeeded(kilo_errors_before)) {
+            printf("KiloCode: %s MCP config + instruction reference\n", uninstall_verb(dry_run));
+        }
     }
     if (agents->vscode) {
         char code_user[CLI_BUF_1K];
@@ -14120,6 +14172,7 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
             bool workspace_ok = cbm_openclaw_workspace_path(home, cp, workspace, sizeof(workspace));
             uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenClaw", cp, NULL},
                                       installed_binary, dry_run, cbm_remove_openclaw_mcp_owned);
+            int openclaw_errors_before = g_agent_uninstall_errors;
             if (!dry_run && cbm_remove_openclaw_compaction(cp) != CLI_OK) {
                 record_agent_config_error(true, "OpenClaw", "compaction_uninstall", cp);
             }
@@ -14138,9 +14191,13 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
                                                   tools_path);
                     }
                 }
-                printf("  removed workspace instructions + compaction augmentation\n");
-            } else {
-                printf("  removed compaction augmentation; workspace instructions unresolved\n");
+                if (uninstall_steps_succeeded(openclaw_errors_before)) {
+                    printf("  %s workspace instructions + compaction augmentation\n",
+                           uninstall_verb(dry_run));
+                }
+            } else if (uninstall_steps_succeeded(openclaw_errors_before)) {
+                printf("  %s compaction augmentation; workspace instructions unresolved\n",
+                       uninstall_verb(dry_run));
             }
         }
     }
@@ -14210,7 +14267,7 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         } else if (hook_result != CBM_YAML_IDENTITY_EDIT_OK) {
             record_agent_config_error(true, "Hermes", "pre_llm_hook_uninstall", cp);
         } else {
-            printf("  hook: removed canonical pre_llm_call entry\n");
+            printf("  hook: %s canonical pre_llm_call entry\n", uninstall_verb(dry_run));
         }
         uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Hermes", cp, NULL}, installed_binary,
                                   dry_run, cbm_remove_hermes_mcp_owned);
@@ -14227,7 +14284,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(profiles_dir, sizeof(profiles_dir), "%s/.openhands/agent-profiles", home);
         uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenHands", cp, NULL}, installed_binary,
                                   dry_run, cbm_remove_editor_mcp_owned);
-        printf("  removed %d skill(s)\n", cbm_remove_skills(skills_dir, dry_run));
+        printf("  %d skill(s) %s\n", cbm_remove_skills(skills_dir, dry_run),
+               dry_run ? "would be removed" : "removed");
         /* #1826 counterpart: undo the settings.json registration and every
          * agent profile's mcp_server_refs entry the install above added. */
         if (!dry_run && cbm_remove_openhands_settings_mcp(settings_path) != CLI_OK) {
@@ -14253,6 +14311,7 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
          * on Windows, not a hand-assembled default. */
         uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Augment/Auggie", cp, ip},
                                   installed_binary, dry_run, cbm_remove_editor_mcp_owned);
+        int augment_errors_before = g_agent_uninstall_errors;
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
                 .label = "Augment/Auggie",
@@ -14271,7 +14330,10 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
             }
             remove_augment_owned_hook_scripts(installed_binary, session_hp, coverage_hp, true);
         }
-        printf("  removed SessionStart + PostToolUse hooks + dedicated subagent\n");
+        if (uninstall_steps_succeeded(augment_errors_before)) {
+            printf("  %s SessionStart + PostToolUse hooks + dedicated subagent\n",
+                   uninstall_verb(dry_run));
+        }
     }
     if (agents->cline) {
         char cline_root[CLI_BUF_1K];
@@ -14357,6 +14419,7 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(skills_dir, sizeof(skills_dir), "%s/.factory/skills", home);
         uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Factory Droid", cp, ip}, installed_binary,
                                   dry_run, cbm_remove_factory_mcp_owned);
+        int factory_errors_before = g_agent_uninstall_errors;
         if (!dry_run && cbm_remove_factory_hooks(hp, installed_binary) != CLI_OK) {
             record_agent_config_error(true, "Factory Droid", "context_hook_uninstall", hp);
         }
@@ -14369,7 +14432,9 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
                 .dialect = CBM_GRAPH_DIALECT_FACTORY,
             },
             dry_run);
-        printf("  removed SessionStart + PostToolUse hooks\n");
+        if (uninstall_steps_succeeded(factory_errors_before)) {
+            printf("  %s SessionStart + PostToolUse hooks\n", uninstall_verb(dry_run));
+        }
     }
     if (agents->crush) {
         char cp[CLI_BUF_1K];

@@ -13761,6 +13761,100 @@ TEST(tool_project_path_resolves_owning_project_issue1690) {
     PASS();
 }
 
+/* #822: a Dev Container agent passes the in-container workspace path as
+ * `project`, but the MCP server resolves project paths on the host. The old
+ * reply was the generic "project not found" hint, which even invited the agent
+ * to pass "that absolute directory" — the very container path that can never
+ * resolve. It must instead say that a host filesystem path is required and
+ * that a path only visible inside a container cannot be resolved. */
+static char *i822_search(cbm_mcp_server_t *srv, const char *project) {
+    char args[CBM_SZ_4K];
+    snprintf(args, sizeof(args),
+             "{\"project\":\"%s\",\"name_pattern\":\".*_fn_822\"}", project);
+    return cbm_mcp_handle_tool(srv, "search_graph", args);
+}
+
+TEST(tool_container_only_project_path_requires_host_path_issue822) {
+    const char *container_path = "/__cbm_devcontainer_822__/workspace/project";
+    char tmp[CBM_SZ_256];
+    char cache[CBM_SZ_256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm-i822r-XXXXXX");
+    snprintf(cache, sizeof(cache), "/tmp/cbm-i822c-XXXXXX");
+    if (!cbm_mkdtemp(tmp) || !cbm_mkdtemp(cache)) {
+        FAIL("mkdtemp failed");
+    }
+    char host_repo[CBM_SZ_4K];
+    if (!cbm_canonical_path(tmp, host_repo, sizeof(host_repo))) {
+        FAIL("cbm_canonical_path failed");
+    }
+    cbm_normalize_path_sep(host_repo);
+
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? cbm_strdup(saved_cache) : NULL;
+    const char *saved_sup = getenv("CBM_INDEX_SUPERVISOR");
+    char *saved_sup_copy = saved_sup ? cbm_strdup(saved_sup) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+    cbm_setenv("CBM_INDEX_SUPERVISOR", "0", 1);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+
+    /* 1. Empty store branch: the container path must get the host-path hint. */
+    char *r = i822_search(srv, container_path);
+    ASSERT_NOT_NULL(r);
+    if (!strstr(r, "host filesystem path")) {
+        fprintf(stderr, "  [822] FAIL empty-store reply: %.400s\n", r);
+    }
+    ASSERT_NOT_NULL(strstr(r, "host filesystem path"));
+    ASSERT_NOT_NULL(strstr(r, "Dev Container"));
+    free(r);
+
+    /* 2. The host path from the issue workaround still succeeds. */
+    ASSERT_EQ(th_write_file(TH_PATH(tmp, "main.c"), "int host_fn_822(void) { return 1; }\n"), 0);
+    char idx_args[CBM_SZ_4K];
+    snprintf(idx_args, sizeof(idx_args), "{\"repo_path\":\"%s\",\"name\":\"host822\"}", host_repo);
+    r = cbm_mcp_handle_tool(srv, "index_repository", idx_args);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NULL(strstr(r, "\"isError\":true"));
+    free(r);
+
+    r = i822_search(srv, host_repo);
+    ASSERT_NOT_NULL(r);
+    if (strstr(r, "project not found")) {
+        fprintf(stderr, "  [822] FAIL host path did not resolve: %.400s\n", r);
+    }
+    ASSERT_NULL(strstr(r, "project not found"));
+    ASSERT_NOT_NULL(strstr(r, "host_fn_822"));
+    free(r);
+
+    /* 3. With projects indexed, the hint stays actionable (count>0 branch). */
+    r = i822_search(srv, container_path);
+    ASSERT_NOT_NULL(r);
+    if (!strstr(r, "host filesystem path")) {
+        fprintf(stderr, "  [822] FAIL indexed-store reply: %.400s\n", r);
+    }
+    ASSERT_NOT_NULL(strstr(r, "host filesystem path"));
+    ASSERT_NOT_NULL(strstr(r, "Dev Container"));
+    free(r);
+
+    cbm_mcp_server_free(srv);
+    if (saved_cache_copy) {
+        cbm_setenv("CBM_CACHE_DIR", saved_cache_copy, 1);
+        free(saved_cache_copy);
+    } else {
+        cbm_unsetenv("CBM_CACHE_DIR");
+    }
+    if (saved_sup_copy) {
+        cbm_setenv("CBM_INDEX_SUPERVISOR", saved_sup_copy, 1);
+        free(saved_sup_copy);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SUPERVISOR");
+    }
+    th_rmtree(tmp);
+    th_rmtree(cache);
+    PASS();
+}
+
 /* #3132: while an async index job for a project is queued or running, its
  * store does not exist yet. A read tool must say so and point at the status
  * poll, not claim that nothing was ever indexed. */
@@ -32247,6 +32341,7 @@ SUITE(mcp) {
     RUN_TEST(tool_get_architecture_accepts_project_name_alias_issue640);
     RUN_TEST(tool_search_graph_accepts_project_name_alias_issue640);
     RUN_TEST(tool_project_path_resolves_owning_project_issue1690);
+    RUN_TEST(tool_container_only_project_path_requires_host_path_issue822);
     RUN_TEST(tool_read_before_async_index_reports_pending_job_issue3132);
     RUN_TEST(tool_project_arg_resolves_unique_tail_issue1025);
     RUN_TEST(tool_project_arg_resolves_non_ascii_folder_issue1827);

@@ -4700,6 +4700,127 @@ TEST(cli_uninstall_removes_binary_and_index_when_agent_config_cleanup_fails) {
     PASS();
 }
 
+/* #1954 (#2099): a --dry-run opens no config file, so its report must say what
+ * it WOULD remove. The report used to say "removed" for every client whatever
+ * happened; the config file must also stay byte-identical. */
+TEST(cli_uninstall_dry_run_report_uses_the_future_tense) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-uninstall-tense-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    char *old_home = NULL;
+    char *old_cache = NULL;
+    cli_activation_save_env(&old_home, &old_cache);
+    cbm_setenv("HOME", tmpdir, 1);
+    char *old_path = save_test_env("PATH");
+    cbm_setenv("PATH", tmpdir, 1);
+
+    char cache_dir[512];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    test_mkdirp(cache_dir);
+
+    char cursor_dir[512];
+    char cursor_config[640];
+    snprintf(cursor_dir, sizeof(cursor_dir), "%s/.cursor", tmpdir);
+    test_mkdirp(cursor_dir);
+    snprintf(cursor_config, sizeof(cursor_config), "%s/mcp.json", cursor_dir);
+    const char *before = "{\"mcpServers\":{}}\n";
+    write_test_file(cursor_config, before);
+
+    cli_fd_capture_t out_capture;
+    cli_fd_capture_begin(&out_capture, stdout, STDOUT_FILENO);
+    char *argv[] = {"--dry-run", "--yes"};
+    int rc = cli_test_cmd_uninstall(2, argv);
+    char *out_text = cli_fd_capture_end(&out_capture);
+    cbm_set_auto_answer_for_test(0);
+
+    char *after = read_test_file_alloc(cursor_config);
+    bool config_untouched = after && strcmp(after, before) == 0;
+    free(after);
+    bool says_would_remove =
+        out_text && strstr(out_text, "Cursor: would remove MCP config entry") != NULL;
+    bool claims_a_past_removal =
+        !out_text || strstr(out_text, "Cursor: removed MCP config entry") != NULL;
+    free(out_text);
+    cli_activation_restore_env(old_home, old_cache);
+    restore_test_env("PATH", old_path);
+    test_rmdir_r(tmpdir);
+
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(config_untouched);
+    ASSERT_TRUE(says_would_remove);
+    ASSERT_FALSE(claims_a_past_removal);
+    PASS();
+}
+
+/* #1954 (#2099): a step that failed prints no "removed" line of its own; the
+ * stderr record already names the agent, the operation and the path. The
+ * fixture is the dangling-symlink Cursor config every editor refuses. */
+TEST(cli_uninstall_report_says_nothing_removed_after_a_failed_step) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-uninstall-failed-step-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    char *old_home = NULL;
+    char *old_cache = NULL;
+    cli_activation_save_env(&old_home, &old_cache);
+    cbm_setenv("HOME", tmpdir, 1);
+    char *old_path = save_test_env("PATH");
+    cbm_setenv("PATH", tmpdir, 1);
+
+    char cache_dir[512];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    test_mkdirp(cache_dir);
+    char bin_dir[512];
+    char bin_target[640];
+    snprintf(bin_dir, sizeof(bin_dir), "%s/.local/bin", tmpdir);
+    test_mkdirp(bin_dir);
+    snprintf(bin_target, sizeof(bin_target), "%s/codebase-memory-mcp", bin_dir);
+    write_test_file(bin_target, "uninstall fixture binary");
+
+    char cursor_dir[512];
+    char cursor_config[640];
+    char dangling_target[640];
+    snprintf(cursor_dir, sizeof(cursor_dir), "%s/.cursor", tmpdir);
+    test_mkdirp(cursor_dir);
+    snprintf(cursor_config, sizeof(cursor_config), "%s/mcp.json", cursor_dir);
+    snprintf(dangling_target, sizeof(dangling_target), "%s/.dotfiles/cursor/mcp.json", tmpdir);
+    if (symlink(dangling_target, cursor_config) != 0) {
+        FAIL("symlink failed");
+    }
+
+    cli_activation_fake_t fake = {.mutation_reserve_result = 1};
+    cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
+    cbm_cli_set_activation_ops_for_test(&ops);
+    cli_fd_capture_t out_capture;
+    cli_fd_capture_t err_capture;
+    cli_fd_capture_begin(&out_capture, stdout, STDOUT_FILENO);
+    cli_fd_capture_begin(&err_capture, stderr, STDERR_FILENO);
+    char *argv[] = {"--yes"};
+    int rc = cli_test_cmd_uninstall(1, argv);
+    char *err_text = cli_fd_capture_end(&err_capture);
+    char *out_text = cli_fd_capture_end(&out_capture);
+    cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_set_auto_answer_for_test(0);
+
+    bool failure_named = err_text && strstr(err_text, cursor_config) != NULL;
+    bool claims_removal = !out_text || strstr(out_text, "Cursor: removed MCP config entry") != NULL;
+    free(err_text);
+    free(out_text);
+    cli_activation_restore_env(old_home, old_cache);
+    restore_test_env("PATH", old_path);
+    test_rmdir_r(tmpdir);
+
+    ASSERT(rc != 0);
+    ASSERT_TRUE(failure_named);
+    ASSERT_FALSE(claims_removal);
+    PASS();
+}
+
 /* #1954 end to end: ~/.cursor/mcp.json is a user-owned symlink into a
  * dotfiles checkout. The uninstall command opts in to following it, removes
  * our entry THROUGH the link, leaves the link pointing where it did, and
@@ -23182,6 +23303,8 @@ SUITE(cli) {
     RUN_TEST(cli_uninstall_delete_indexes_help_and_invalid_options_preserve_files);
 #ifndef _WIN32
     RUN_TEST(cli_uninstall_removes_binary_and_index_when_agent_config_cleanup_fails);
+    RUN_TEST(cli_uninstall_dry_run_report_uses_the_future_tense);
+    RUN_TEST(cli_uninstall_report_says_nothing_removed_after_a_failed_step);
     RUN_TEST(cli_uninstall_cleans_user_owned_symlinked_config);
 #endif
     RUN_TEST(cli_uninstall_dir_removes_agent_entries_written_for_that_dir);

@@ -1358,9 +1358,13 @@ static char *agent_splice(const char *document, size_t length, size_t start, siz
 static int agent_continue_edit(const char *config_path, const char *binary_path, bool remove) {
     char *document = NULL;
     size_t length = 0U;
-    if (cbm_json_like_read_document(config_path, &document, &length) != 0 || !document) {
+    int read_result = cbm_json_like_read_document(config_path, &document, &length);
+    if (read_result != 0 || !document) {
         free(document);
-        return CBM_AGENT_EDIT_NOT_APPLICABLE;
+        /* A missing document holds no entry of ours. One that exists but cannot
+         * be read (refused, or not a regular file) is an error: reporting it as
+         * "nothing to do" would hide a config that may still name this binary. */
+        return read_result < 0 ? CBM_AGENT_EDIT_ERROR : CBM_AGENT_EDIT_NOT_APPLICABLE;
     }
     char *quoted = NULL;
     if (cbm_yaml_encode_double_quoted_scalar(binary_path, &quoted) != 0) {

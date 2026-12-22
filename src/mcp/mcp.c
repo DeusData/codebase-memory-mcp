@@ -2934,6 +2934,15 @@ static void add_git_context_json(yyjson_mut_doc *doc, yyjson_mut_val *obj, const
     cbm_git_context_free(&ctx);
 }
 
+/* #822: project paths are resolved on the host. An agent inside a Dev
+ * Container naturally passes its in-container workspace path, which can never
+ * resolve; both no-store hints must name the host-path requirement. */
+static const char *const host_path_requirement_hint =
+    "An absolute path is accepted only when it is a host filesystem path "
+    "visible to this server: a path that exists only inside a Dev Container "
+    "cannot be resolved, so pass the corresponding host path or an indexed "
+    "project name.";
+
 /* Build a helpful error listing available projects. Caller must free() result.
  * srv may be NULL (no request scope). A cancelled request gets the bare reason:
  * a partial list would mislead, and nobody is waiting for it (#2796). */
@@ -2954,15 +2963,15 @@ static char *build_project_list_error(cbm_mcp_server_t *srv, const char *reason)
          * or folder name can recover instead of dropping the graph. */
         snprintf(buf, sizeof(buf),
                  "{\"error\":\"%s\",\"hint\":\"Use list_projects and pass the name whose "
-                 "root_path contains your working directory (or that absolute directory) as "
+                 "root_path contains your working directory as "
                  "the \\\"project\\\" argument; never a repo or folder "
-                 "name.\",\"available_projects\":[%s],\"count\":%d}",
-                 reason, projects, count);
+                 "name. %s\",\"available_projects\":[%s],\"count\":%d}",
+                 reason, host_path_requirement_hint, projects, count);
     } else {
         snprintf(buf, sizeof(buf),
                  "{\"error\":\"%s\",\"hint\":\"No projects indexed yet. "
-                 "Call index_repository first.\"}",
-                 reason);
+                 "Call index_repository first. %s\"}",
+                 reason, host_path_requirement_hint);
     }
     return heap_strdup(buf);
 }
