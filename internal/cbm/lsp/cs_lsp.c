@@ -3297,17 +3297,36 @@ static void cs_fields_add_debug(CBMArena *arena, cs_fields_t *f, const char *nam
     f->field_types[f->count] = NULL;
 }
 
+enum { CS_WALK_STACK_INLINE = 512 };
+
+static bool cs_walk_stack_push(TSNode **stack, int *cap, int *top, TSNode n,
+                               const TSNode *inline_buf, const char *walker) {
+    if (*top >= *cap && !cbm_walk_stack_reserve((void **)stack, cap, *top + 1, sizeof(TSNode),
+                                                inline_buf, walker)) {
+        return false;
+    }
+    (*stack)[(*top)++] = n;
+    return true;
+}
+
 static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSNode root,
                                     cs_fields_table_t *tab) {
+    if (ts_node_is_null(root))
+        return;
     /* Walk the AST and collect field/property/event declarations into tab.
      * We need the namespace + using context to resolve types, so this runs
-     * after cs_collect_imports. */
-    TSNode stack[512];
+     * after cs_collect_imports. The stack grows on demand so wide types are
+     * never truncated (#2388). */
+    TSNode inline_stack[CS_WALK_STACK_INLINE];
+    TSNode *stack = inline_stack;
+    int cap = CS_WALK_STACK_INLINE;
     int top = 0;
+    bool walking = true;
     stack[top++] = root;
+    TSTreeCursor cur = ts_tree_cursor_new(root);
     /* Maintain enclosing class for each decl we visit. We simply re-derive it
      * via parent_chain inspection (limited to direct class parent). */
-    while (top > 0) {
+    while (walking && top > 0) {
         TSNode n = stack[--top];
         if (ts_node_is_null(n))
             continue;
@@ -3410,23 +3429,33 @@ static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
             }
         }
 
-        uint32_t cnc = ts_node_child_count(n);
-        for (uint32_t i = 0; i < cnc && top + 1 < 512; i++) {
-            TSNode c = ts_node_child(n, i);
-            if (ts_node_is_null(c))
-                continue;
-            const char *ck = ts_node_type(c);
-            /* Skip method/ctor bodies — fields can't be there. */
-            if (strcmp(ck, "method_declaration") == 0 ||
-                strcmp(ck, "constructor_declaration") == 0 ||
-                strcmp(ck, "destructor_declaration") == 0 ||
-                strcmp(ck, "operator_declaration") == 0 || strcmp(ck, "indexer_declaration") == 0 ||
-                strcmp(ck, "block") == 0) {
-                continue;
+        if (ts_node_child_count(n) > 0) {
+            ts_tree_cursor_reset(&cur, n);
+            if (ts_tree_cursor_goto_first_child(&cur)) {
+                do {
+                    TSNode c = ts_tree_cursor_current_node(&cur);
+                    if (ts_node_is_null(c))
+                        continue;
+                    const char *ck = ts_node_type(c);
+                    /* Skip method/ctor bodies — fields can't be there. */
+                    if (strcmp(ck, "method_declaration") == 0 ||
+                        strcmp(ck, "constructor_declaration") == 0 ||
+                        strcmp(ck, "destructor_declaration") == 0 ||
+                        strcmp(ck, "operator_declaration") == 0 ||
+                        strcmp(ck, "indexer_declaration") == 0 || strcmp(ck, "block") == 0) {
+                        continue;
+                    }
+                    if (!cs_walk_stack_push(&stack, &cap, &top, c, inline_stack,
+                                            "cs_class_fields")) {
+                        walking = false;
+                        break;
+                    }
+                } while (ts_tree_cursor_goto_next_sibling(&cur));
             }
-            stack[top++] = c;
         }
     }
+    ts_tree_cursor_delete(&cur);
+    cbm_walk_stack_release(stack, inline_stack);
     (void)reg;
 }
 
@@ -3537,10 +3566,17 @@ static const char **cs_qn_snapshot(CBMArena *arena, const CBMTypeRegistry *reg, 
  * and recording (parent_class_qn + "." + method_name → return type). */
 static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
                                            cs_method_rt_table_t *tab) {
-    TSNode stack[512];
+    if (ts_node_is_null(root))
+        return;
+    /* Growable DFS stack so wide types never truncate late methods (#2388). */
+    TSNode inline_stack[CS_WALK_STACK_INLINE];
+    TSNode *stack = inline_stack;
+    int cap = CS_WALK_STACK_INLINE;
     int top = 0;
+    bool walking = true;
     stack[top++] = root;
-    while (top > 0) {
+    TSTreeCursor cur = ts_tree_cursor_new(root);
+    while (walking && top > 0) {
         TSNode n = stack[--top];
         if (ts_node_is_null(n))
             continue;
@@ -3567,11 +3603,19 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
                 p = ts_node_parent(p);
             }
             if (!cls_short) {
-                uint32_t cnc = ts_node_child_count(n);
-                for (uint32_t i = 0; i < cnc && top + 1 < 512; i++) {
-                    TSNode c = ts_node_child(n, i);
-                    if (!ts_node_is_null(c))
-                        stack[top++] = c;
+                if (ts_node_child_count(n) > 0) {
+                    ts_tree_cursor_reset(&cur, n);
+                    if (ts_tree_cursor_goto_first_child(&cur)) {
+                        do {
+                            TSNode c = ts_tree_cursor_current_node(&cur);
+                            if (!ts_node_is_null(c) &&
+                                !cs_walk_stack_push(&stack, &cap, &top, c, inline_stack,
+                                                    "cs_method_return_types")) {
+                                walking = false;
+                                break;
+                            }
+                        } while (ts_tree_cursor_goto_next_sibling(&cur));
+                    }
                 }
                 continue;
             }
@@ -3627,18 +3671,28 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
         }
 
         /* Push children unless we're inside a method body. */
-        uint32_t cnc = ts_node_child_count(n);
-        for (uint32_t i = 0; i < cnc && top + 1 < 512; i++) {
-            TSNode c = ts_node_child(n, i);
-            if (ts_node_is_null(c))
-                continue;
-            const char *ck = ts_node_type(c);
-            if (strcmp(ck, "block") == 0 || strcmp(ck, "arrow_expression_clause") == 0) {
-                continue;
+        if (ts_node_child_count(n) > 0) {
+            ts_tree_cursor_reset(&cur, n);
+            if (ts_tree_cursor_goto_first_child(&cur)) {
+                do {
+                    TSNode c = ts_tree_cursor_current_node(&cur);
+                    if (ts_node_is_null(c))
+                        continue;
+                    const char *ck = ts_node_type(c);
+                    if (strcmp(ck, "block") == 0 || strcmp(ck, "arrow_expression_clause") == 0) {
+                        continue;
+                    }
+                    if (!cs_walk_stack_push(&stack, &cap, &top, c, inline_stack,
+                                            "cs_method_return_types")) {
+                        walking = false;
+                        break;
+                    }
+                } while (ts_tree_cursor_goto_next_sibling(&cur));
             }
-            stack[top++] = c;
         }
     }
+    ts_tree_cursor_delete(&cur);
+    cbm_walk_stack_release(stack, inline_stack);
 }
 
 void cbm_cs_refine_ast_return_types(CSLSPContext *ctx, CBMTypeRegistry *reg, TSNode root) {
@@ -4031,8 +4085,12 @@ CBMTypeRegistry *cbm_cs_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, i
      * NULL, which must not be mistaken for OOM — the empty registry is still
      * built, finalized, and shared. */
     CBMLSPDef *cs = NULL;
-    if (def_count > 0) {
-        cs = (CBMLSPDef *)cbm_arena_alloc(arena, (size_t)def_count * sizeof(*cs));
+    int cs_count = 0;
+    for (int i = 0; i < def_count; i++) {
+        cs_count += defs[i].lang == CBM_LANG_CSHARP;
+    }
+    if (cs_count > 0) {
+        cs = (CBMLSPDef *)cbm_arena_alloc(arena, (size_t)cs_count * sizeof(*cs));
         if (!cs)
             return NULL;
     }

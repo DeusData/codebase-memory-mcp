@@ -455,6 +455,23 @@ TEST(rustlsp_vec_macro_with_inner_call) {
     PASS();
 }
 
+/* A call inside vec![..] resolves, in the list form and in the repeat form
+ * (`vec![x; n]`, which does not parse as a tuple). */
+TEST(rustlsp_vec_macro_list_and_repeat_resolve) {
+    CBMFileResult *r = extract_rust("fn make(n: i32) -> i32 { n }\n"
+                                    "fn in_list() {\n"
+                                    "    let v = vec![make(1), make(2)];\n"
+                                    "}\n"
+                                    "fn in_repeat() {\n"
+                                    "    let v = vec![make(3); 4];\n"
+                                    "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "in_list", "make"), 0);
+    ASSERT_GTE(require_resolved(r, "in_repeat", "make"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(rustlsp_format_returns_string) {
     CBMFileResult *r = extract_rust(
         "fn shout() -> String {\n"
@@ -611,6 +628,145 @@ TEST(rustlsp_shared_registry_resolves_like_per_file) {
 
     ASSERT_GTE(find_confident(&out, "run", "Database.query"), 0);
 
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+/* A file's `use crate::...` is collected as written, and a written path names
+ * no project definition ("crate.build.make" is nobody's QN). The pipeline also
+ * hands over the verified target of each import (the node its IMPORTS edge
+ * names). These tests give both, as the pipeline does: the same local names in
+ * the source text and in the import list.
+ *
+ * The registry for all of them: a module `build` with a type and its
+ * constructor, a free function `make`, and two free functions named `new` in
+ * two modules, so no call here can be answered by a unique short name. */
+static int rustlsp_use_defs(CBMRustLSPDef *defs) {
+    int n = 0;
+    defs[n].qualified_name = "proj.src.build.Builder";
+    defs[n].short_name = "Builder";
+    defs[n].label = "Type";
+    defs[n++].def_module_qn = "proj.src.build";
+
+    defs[n].qualified_name = "proj.src.build.Builder.new";
+    defs[n].short_name = "new";
+    defs[n].label = "Method";
+    defs[n].receiver_type = "proj.src.build.Builder";
+    defs[n].return_types = "Builder";
+    defs[n++].def_module_qn = "proj.src.build";
+
+    defs[n].qualified_name = "proj.src.build.Builder.widget";
+    defs[n].short_name = "widget";
+    defs[n].label = "Method";
+    defs[n].receiver_type = "proj.src.build.Builder";
+    defs[n].return_types = "u32";
+    defs[n++].def_module_qn = "proj.src.build";
+
+    defs[n].qualified_name = "proj.src.build.make";
+    defs[n].short_name = "make";
+    defs[n].label = "Function";
+    defs[n].return_types = "Builder";
+    defs[n++].def_module_qn = "proj.src.build";
+
+    defs[n].qualified_name = "proj.src.a.new";
+    defs[n].short_name = "new";
+    defs[n].label = "Function";
+    defs[n++].def_module_qn = "proj.src.a";
+
+    defs[n].qualified_name = "proj.src.b.new";
+    defs[n].short_name = "new";
+    defs[n].label = "Function";
+    defs[n++].def_module_qn = "proj.src.b";
+    return n;
+}
+
+static void rustlsp_use_run(CBMArena *a, const char *caller, const char **names, const char **qns,
+                            int count, CBMResolvedCallArray *out) {
+    CBMRustLSPDef defs[8];
+    memset(defs, 0, sizeof(defs));
+    int n = rustlsp_use_defs(defs);
+    memset(out, 0, sizeof(*out));
+    cbm_run_rust_lsp_cross(a, caller, (int)strlen(caller), "proj.src.app", defs, n, names, qns,
+                           count, NULL, out);
+}
+
+TEST(rustlsp_verified_import_replaces_written_crate_path) {
+    const char *caller = "use crate::build::{make, Builder};\n"
+                         "pub fn run() -> u32 {\n"
+                         "    let m = make();\n"
+                         "    let b = Builder::new();\n"
+                         "    m.widget();\n"
+                         "    b.widget()\n"
+                         "}\n";
+    const char *names[] = {"make", "Builder"};
+    const char *qns[] = {"proj.src.build.make", "proj.src.build.Builder"};
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMResolvedCallArray out;
+    rustlsp_use_run(&a, caller, names, qns, 2, &out);
+    /* The imported function and the imported type's constructor by their
+     * verified names, not by a unique short name; and the locals they type. */
+    ASSERT_GTE(find_confident(&out, "run", "build.make"), 0);
+    ASSERT_EQ(count_confident_strategy(&out, "lsp_short_name_unique"), 0);
+    ASSERT_GTE(find_confident(&out, "run", "Builder.new"), 0);
+    ASSERT_GTE(find_confident(&out, "run", "Builder.widget"), 0);
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+TEST(rustlsp_verified_import_replaces_written_path_of_an_alias) {
+    const char *caller = "use crate::build::Builder as B;\n"
+                         "pub fn run() -> u32 {\n"
+                         "    let b = B::new();\n"
+                         "    b.widget()\n"
+                         "}\n";
+    const char *names[] = {"B"};
+    const char *qns[] = {"proj.src.build.Builder"};
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMResolvedCallArray out;
+    rustlsp_use_run(&a, caller, names, qns, 1, &out);
+    ASSERT_GTE(find_confident(&out, "run", "Builder.new"), 0);
+    ASSERT_GTE(find_confident(&out, "run", "Builder.widget"), 0);
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+TEST(rustlsp_verified_module_import_binds_the_module) {
+    const char *caller = "use crate::a;\n"
+                         "pub fn run() {\n"
+                         "    a::new();\n"
+                         "}\n";
+    const char *names[] = {"a"};
+    const char *qns[] = {"proj.src.a"};
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMResolvedCallArray out;
+    rustlsp_use_run(&a, caller, names, qns, 1, &out);
+    ASSERT_GTE(find_confident(&out, "run", "src.a.new"), 0);
+    ASSERT_LT(find_confident(&out, "run", "src.b.new"), 0);
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+/* The negative partner: the IMPORTS edge of `use crate::a::Thing` fell back to
+ * the module `a` because no node `Thing` exists. Binding the local `Thing` to
+ * that module would turn `Thing::new()` into the free function `a.new`. The
+ * edge ends in another name than the written path, so it is left out and the
+ * call gets no engine answer. */
+TEST(rustlsp_import_edge_that_fell_back_to_the_module_is_not_bound) {
+    const char *caller = "use crate::a::Thing;\n"
+                         "pub fn run() {\n"
+                         "    Thing::new();\n"
+                         "}\n";
+    const char *names[] = {"Thing"};
+    const char *qns[] = {"proj.src.a"};
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMResolvedCallArray out;
+    rustlsp_use_run(&a, caller, names, qns, 1, &out);
+    ASSERT_LT(find_confident(&out, "run", "src.a.new"), 0);
+    ASSERT_LT(find_confident(&out, "run", "src.b.new"), 0);
     cbm_arena_destroy(&a);
     PASS();
 }
@@ -2197,6 +2353,90 @@ TEST(rustlsp_strict_short_name_unique_fallback) {
         "}\n");
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(require_resolved(r, "run", "process"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(rustlsp_short_name_not_bound_for_std_path) {
+    /* `std::path::absolute` shares only its last segment with the local
+     * `fn absolute`; the short-name fallback must not bind it. */
+    CBMFileResult *r = extract_rust("use std::path::Path;\n"
+                                    "fn absolute(path: &Path) -> String { String::new() }\n"
+                                    "fn one_real_caller(path: &Path) -> String {\n"
+                                    "    absolute(path)\n"
+                                    "}\n"
+                                    "fn std_caller(path: &Path) {\n"
+                                    "    let _ = std::path::absolute(path);\n"
+                                    "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "one_real_caller", "absolute"), 0);
+    /* The std caller may resolve to the external `std.path.absolute`, but
+     * never to the local definition (its QN carries the module path). */
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        if (rc->caller_qn && strstr(rc->caller_qn, "std_caller") && rc->callee_qn) {
+            ASSERT(strstr(rc->callee_qn, "main.absolute") == NULL);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(rustlsp_external_trait_ufcs_binds_receiver_impl) {
+    /* #3404 (tokio's fs/file.rs): UFCS through an unregistered std trait
+     * dispatches on the first argument, so `AsRawFd::as_raw_fd(self)` reaches
+     * the receiver type's own impl. `io::Error::from(e)` names a std type, not
+     * a trait: it never binds to the argument type's own `From` impl. The
+     * arity filter of the external-trait route is pinned by
+     * rustlsp_external_trait_ufcs_skips_associated_fn. */
+    CBMFileResult *r = extract_rust("pub struct File { fd: i32 }\n"
+                                    "impl std::os::unix::io::AsRawFd for File {\n"
+                                    "    fn as_raw_fd(&self) -> i32 { self.fd }\n"
+                                    "}\n"
+                                    "impl std::os::unix::io::AsFd for File {\n"
+                                    "    fn as_fd(&self) -> i32 {\n"
+                                    "        std::os::unix::io::AsRawFd::as_raw_fd(self)\n"
+                                    "    }\n"
+                                    "}\n"
+                                    "pub struct MyErr;\n"
+                                    "impl From<std::io::Error> for MyErr {\n"
+                                    "    fn from(e: std::io::Error) -> Self { MyErr }\n"
+                                    "}\n"
+                                    "fn wrap(e: MyErr) -> std::io::Error {\n"
+                                    "    std::io::Error::from(e)\n"
+                                    "}\n");
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "File.as_fd", "File.as_raw_fd");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_trait_ufcs");
+    ASSERT_EQ(count_resolved(r, "wrap", "MyErr.from"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(rustlsp_external_trait_ufcs_skips_associated_fn) {
+    /* #3404: `FromIterator::from_iter(b)` passes `b` as the iterator, not as
+     * a receiver: the result is a `Vec<u32>`, never a `Bag`. Bag's own
+     * `from_iter` comes from an impl of the same std trait, so only the arity
+     * check (declared parameters, self excluded, equal the arguments minus the
+     * receiver) keeps the external-trait UFCS route off it. */
+    CBMFileResult *r =
+        extract_rust("pub struct Bag(Vec<u32>);\n"
+                     "impl IntoIterator for Bag {\n"
+                     "    type Item = u32;\n"
+                     "    type IntoIter = std::vec::IntoIter<u32>;\n"
+                     "    fn into_iter(self) -> Self::IntoIter { self.0.into_iter() }\n"
+                     "}\n"
+                     "impl std::iter::FromIterator<u32> for Bag {\n"
+                     "    fn from_iter<I: IntoIterator<Item = u32>>(iter: I) -> Self {\n"
+                     "        Bag(iter.into_iter().collect())\n"
+                     "    }\n"
+                     "}\n"
+                     "fn to_vec(b: Bag) -> Vec<u32> {\n"
+                     "    std::iter::FromIterator::from_iter(b)\n"
+                     "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_resolved(r, "to_vec", "Bag.from_iter"), 0);
     cbm_free_result(r);
     PASS();
 }
@@ -6784,6 +7024,82 @@ TEST(rustlsp_partial_cargo_parses_simple) {
     PASS();
 }
 
+TEST(rustlsp_cargo_qn_root_is_external) {
+    CBMArena a;
+    cbm_arena_init(&a);
+    const char *toml = "[package]\n"
+                       "name = \"myproj\"\n"
+                       "\n"
+                       "[dependencies]\n"
+                       "serde = \"1.0\"\n";
+    CBMCargoManifest m;
+    cbm_cargo_parse(&a, toml, (int)strlen(toml), &m);
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, "std.path.absolute"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, "core.fmt.write"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, "alloc.string.String.from"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, "serde.de.Deserialize"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "myproj.helper.absolute"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "stdx.helper.absolute"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "absolute"));
+    /* `::std::path::x` canonicalises to `.std.path.x`; exactly one leading dot is skipped. */
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, ".std.path.absolute"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, ".core.fmt.write"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, ".absolute"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "."));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "..std.x"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, ".myproj.helper.absolute"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "std"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(NULL, "std.x"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(NULL, "serde.x"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, NULL));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, ""));
+    /* #3404: cargo's root manifest declares itself as `cargo = { path = "" }`
+     * and its binary reaches the library as `use cargo::ops;`. A path
+     * dependency and the package's own crate name (`-` read as `_`) are the
+     * project's code; a registry dependency stays external. */
+    const char *self_toml = "[workspace.dependencies]\n"
+                            "cargo = { path = \"\" }\n"
+                            "anyhow = \"1.0\"\n"
+                            "\n"
+                            "[package]\n"
+                            "name = \"cargo-cli\"\n";
+    CBMCargoManifest self_m;
+    cbm_cargo_parse(&a, self_toml, (int)strlen(self_toml), &self_m);
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&self_m, "cargo.ops.package"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&self_m, "cargo_cli.ops.package"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&self_m, "anyhow.Error.msg"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&self_m, "std.path.absolute"));
+    /* A path dependency is the project's code only inside the indexed tree
+     * (the manifest is the root Cargo.toml): `..` that climbs out, with `/` or
+     * `\`, or an absolute path stays external, and a dependency named like a
+     * workspace member (`engine`, member `crates/engine`) is decided by its own
+     * path just the same. */
+    const char *path_toml = "[workspace]\nmembers = [\"crates/engine\"]\n\n"
+                            "[workspace.dependencies]\n"
+                            "inner = { path = \"crates/inner\" }\n"
+                            "dotted = { path = \"./crates/../crates/dotted/\" }\n"
+                            "other = { path = \"../other\" }\n"
+                            "climb = { path = \"crates/../../x\" }\n"
+                            "win = { path = \"..\\\\other\\\\win\" }\n"
+                            "abs = { path = \"/opt/src/abs\" }\n"
+                            "drive = { path = \"C:\\\\src\\\\drive\" }\n"
+                            "engine = { path = \"../engine\" }\n"
+                            "member = { path = \"crates/engine\" }\n";
+    CBMCargoManifest path_m;
+    cbm_cargo_parse(&a, path_toml, (int)strlen(path_toml), &path_m);
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&path_m, "inner.run"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&path_m, "dotted.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "other.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "climb.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "win.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "abs.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "drive.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "engine.run"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&path_m, "member.run"));
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
 TEST(rustlsp_partial_cargo_parses_workspace) {
     CBMArena a; cbm_arena_init(&a);
     const char *toml =
@@ -6972,6 +7288,136 @@ TEST(rustlsp_extra_cargo_wires_external_dep) {
     cbm_free_result(r);
     cbm_arena_destroy(&scratch);
     cbm_arena_destroy(&a);
+    PASS();
+}
+
+/* Extract `src` as src/main.rs and re-run the Rust LSP with the manifest
+ * parsed from `toml`, as the cross-file pass does with the root Cargo.toml.
+ * `a` holds the manifest and `scratch` the re-run's rows: destroy both after
+ * the result. */
+static CBMFileResult *extract_rust_with_manifest(const char *src, const char *toml, CBMArena *a,
+                                                 CBMArena *scratch, CBMCargoManifest *m) {
+    cbm_arena_init(a);
+    cbm_arena_init(scratch);
+    memset(m, 0, sizeof(*m));
+    cbm_cargo_parse(a, toml, (int)strlen(toml), m);
+    CBMFileResult *r = cbm_extract_file(src, (int)strlen(src), CBM_LANG_RUST, "test", "src/main.rs",
+                                        0, NULL, NULL);
+    if (!r) {
+        return NULL;
+    }
+    memset(&r->resolved_calls, 0, sizeof(r->resolved_calls));
+    cbm_run_rust_lsp_with_manifest(scratch, r, src, (int)strlen(src),
+                                   r->cached_tree ? ts_tree_root_node(r->cached_tree) : (TSNode){0},
+                                   m);
+    return r;
+}
+
+/* #3404: UFCS through a trait the registry does not hold binds the receiver
+ * type's impl only when that impl names the same trait. Its trait is
+ * unregistered, so the impl's own trait leaf stands in for the identity: a
+ * path whose head is a module (`toml::ser`, `hex::codec`) or an external type
+ * (`ext::Value`) never reaches an impl of a different trait, while the impl's
+ * own trait (`fallible_iterator::FallibleIterator`) still does. The bare
+ * forms `toml::to_string`, `hex::encode` and `futures::StreamExt::next` are
+ * pinned too; today they stop before this route (a one-segment crate head is
+ * not read as external here, and futures' StreamExt is a seeded trait). */
+TEST(rustlsp_external_trait_ufcs_requires_trait_leaf) {
+    const char *toml = "[package]\nname = \"app\"\n[dependencies]\ntoml = \"0.8\"\n"
+                       "hex = \"0.4\"\nfutures = \"0.3\"\next = \"1\"\n"
+                       "fallible_iterator = \"0.3\"\n";
+    const char *src = "use parity_scale_codec::Encode;\n"
+                      "use fallible_iterator::FallibleIterator;\n"
+                      "pub struct Config { name: String }\n"
+                      "impl ToString for Config {\n"
+                      "    fn to_string(&self) -> String { self.name.clone() }\n"
+                      "}\n"
+                      "pub struct Id(u64);\n"
+                      "impl Encode for Id {\n"
+                      "    fn encode(&self) -> Vec<u8> { Vec::new() }\n"
+                      "}\n"
+                      "pub struct S { n: u32 }\n"
+                      "impl FallibleIterator for S {\n"
+                      "    type Item = u32;\n"
+                      "    type Error = ();\n"
+                      "    fn next(&mut self) -> Result<Option<u32>, ()> { Ok(None) }\n"
+                      "}\n"
+                      "pub struct Point { x: i32 }\n"
+                      "impl codec::Pack for Point {\n"
+                      "    fn pack(&self) -> u32 { 0 }\n"
+                      "}\n"
+                      "fn save_plain(cfg: Config) -> String {\n"
+                      "    toml::to_string(&cfg)\n"
+                      "}\n"
+                      "fn save_ser(cfg: Config) -> String {\n"
+                      "    toml::ser::to_string(&cfg)\n"
+                      "}\n"
+                      "fn show_plain(id: Id) -> String {\n"
+                      "    hex::encode(&id)\n"
+                      "}\n"
+                      "fn show_codec(id: Id) -> String {\n"
+                      "    hex::codec::encode(&id)\n"
+                      "}\n"
+                      "fn pull_stream(s: &mut S) {\n"
+                      "    let _ = futures::StreamExt::next(s);\n"
+                      "}\n"
+                      "fn pull_fallible(s: &mut S) {\n"
+                      "    let _ = fallible_iterator::FallibleIterator::next(s);\n"
+                      "}\n"
+                      "fn draw(p: Point) -> u32 {\n"
+                      "    ext::Value::pack(&p)\n"
+                      "}\n";
+    CBMArena a;
+    CBMArena scratch;
+    CBMCargoManifest m;
+    CBMFileResult *r = extract_rust_with_manifest(src, toml, &a, &scratch, &m);
+    ASSERT_NOT_NULL(r);
+    int wrong[6] = {
+        count_resolved(r, "save_plain", "Config.to_string"),
+        count_resolved(r, "save_ser", "Config.to_string"),
+        count_resolved(r, "show_plain", "Id.encode"),
+        count_resolved(r, "show_codec", "Id.encode"),
+        count_resolved(r, "pull_stream", "S.next"),
+        count_resolved(r, "draw", "Point.pack"),
+    };
+    /* The same trait, written the same way, still binds. */
+    int same = count_resolved(r, "pull_fallible", "S.next");
+    if (wrong[0] || wrong[1] || wrong[2] || wrong[3] || wrong[4] || wrong[5] || same != 1) {
+        printf("  external-trait leaf diagnostic: save_plain=%d save_ser=%d show_plain=%d "
+               "show_codec=%d pull_stream=%d draw=%d pull_fallible=%d\n",
+               wrong[0], wrong[1], wrong[2], wrong[3], wrong[4], wrong[5], same);
+    }
+    cbm_free_result(r);
+    cbm_arena_destroy(&scratch);
+    cbm_arena_destroy(&a);
+    for (int i = 0; i < 6; i++) {
+        ASSERT_EQ(wrong[i], 0);
+    }
+    ASSERT_EQ(same, 1);
+    PASS();
+}
+
+/* #3404: a path dependency counts as the project's code only when its source
+ * lies inside the indexed tree. `other = { path = "../other" }` is outside, so
+ * `other::absolute()` stays external and the short-name fallback never binds
+ * it to the local `fn absolute`. */
+TEST(rustlsp_out_of_tree_path_dep_stays_external) {
+    const char *toml = "[package]\nname = \"app\"\n[dependencies]\n"
+                       "other = { path = \"../other\" }\n";
+    const char *src = "fn absolute() -> u32 { 0 }\n"
+                      "fn run() -> u32 {\n"
+                      "    other::absolute()\n"
+                      "}\n";
+    CBMArena a;
+    CBMArena scratch;
+    CBMCargoManifest m;
+    CBMFileResult *r = extract_rust_with_manifest(src, toml, &a, &scratch, &m);
+    ASSERT_NOT_NULL(r);
+    int bound = count_resolved(r, "run", "main.absolute");
+    cbm_free_result(r);
+    cbm_arena_destroy(&scratch);
+    cbm_arena_destroy(&a);
+    ASSERT_EQ(bound, 0);
     PASS();
 }
 
@@ -7253,6 +7699,7 @@ void suite_rust_lsp(void) {
     /* Macros */
     RUN_TEST(rustlsp_println_macro);
     RUN_TEST(rustlsp_vec_macro_with_inner_call);
+    RUN_TEST(rustlsp_vec_macro_list_and_repeat_resolve);
     RUN_TEST(rustlsp_format_returns_string);
 
     /* Stdlib semantics */
@@ -7266,6 +7713,10 @@ void suite_rust_lsp(void) {
     /* Cross-file */
     RUN_TEST(rustlsp_crossfile_method_dispatch);
     RUN_TEST(rustlsp_shared_registry_resolves_like_per_file);
+    RUN_TEST(rustlsp_verified_import_replaces_written_crate_path);
+    RUN_TEST(rustlsp_verified_import_replaces_written_path_of_an_alias);
+    RUN_TEST(rustlsp_verified_module_import_binds_the_module);
+    RUN_TEST(rustlsp_import_edge_that_fell_back_to_the_module_is_not_bound);
     RUN_TEST(rustlsp_relative_type_requires_declared_module);
     RUN_TEST(rustlsp_relative_type_ambiguous_graph_paths_fail_closed);
     RUN_TEST(rustlsp_shared_registry_macro_hidden_call_has_carrier);
@@ -7343,6 +7794,9 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_strict_string_chars_count);
     RUN_TEST(rustlsp_strict_str_split);
     RUN_TEST(rustlsp_strict_short_name_unique_fallback);
+    RUN_TEST(rustlsp_short_name_not_bound_for_std_path);
+    RUN_TEST(rustlsp_external_trait_ufcs_binds_receiver_impl);
+    RUN_TEST(rustlsp_external_trait_ufcs_skips_associated_fn);
     RUN_TEST(rustlsp_strict_io_read_to_string);
     RUN_TEST(rustlsp_strict_env_var);
     RUN_TEST(rustlsp_strict_collect_into_vec);
@@ -7808,6 +8262,8 @@ void suite_rust_lsp(void) {
     /* EXTRA: Cargo manifest wiring, proc-macro attrs, rustdoc JSON */
     RUN_TEST(rustlsp_extra_cargo_wires_workspace_member);
     RUN_TEST(rustlsp_extra_cargo_wires_external_dep);
+    RUN_TEST(rustlsp_external_trait_ufcs_requires_trait_leaf);
+    RUN_TEST(rustlsp_out_of_tree_path_dep_stays_external);
     RUN_TEST(rustlsp_extra_proc_macro_tokio_main);
     RUN_TEST(rustlsp_extra_proc_macro_tokio_test);
     RUN_TEST(rustlsp_extra_proc_macro_tracing_instrument);
@@ -7828,6 +8284,7 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_partial_gat_lifetime_stripped);
     RUN_TEST(rustlsp_partial_hrtb_stripped);
     RUN_TEST(rustlsp_partial_cargo_parses_simple);
+    RUN_TEST(rustlsp_cargo_qn_root_is_external);
     RUN_TEST(rustlsp_partial_cargo_parses_workspace);
     RUN_TEST(rustlsp_partial_cargo_handles_comments_and_quirks);
     RUN_TEST(rustlsp_partial_chalk_lite_clone_bound);

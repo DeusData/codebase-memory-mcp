@@ -131,13 +131,16 @@ typedef struct {
      * the name through this binding, so a bare call of it cannot be placed by
      * short name. Before `name`, it sits in the padding after active_end. */
     bool names_no_definition;
-    const char *name;
+    bool js_local_target : 1;
+    bool js_loader : 1;
     /* What the binding hides: a plain read of its name, and the name of a
      * member access. Both for every language but Dart, whose member accesses
      * are hidden only by the bindings that hid them before its local names
      * were bound (record_lexical_binding). */
     bool hides_reads;
     bool hides_members;
+    uint32_t js_name_byte; /* one-based source position, zero for non-JS */
+    const char *name;
 } CBMLexicalBinding;
 
 /* Dart: a bare call as the walk met it, for the end of the walk to set its

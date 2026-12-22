@@ -28,6 +28,7 @@
 #define CBM_PIPELINE_PASS_LSP_CROSS_H
 
 #include "cbm.h"
+#include "foundation/mem_core.h"
 /* CBMLSPDef historically lives in lsp/go_lsp.h (not lsp/type_rep.h)
  * — type_rep.h covers the type-representation primitives while
  * go_lsp.h was where the project-wide def descriptor landed first. */
@@ -111,13 +112,18 @@ cbm_type_scope_file_t *cbm_pxc_file_scope(const cbm_pipeline_ctx_t *ctx, CBMLang
                                           int imp_count, const cbm_pxc_packages_t *packages,
                                           CBMArena *scratch);
 
+/* Collector failure distinct from missing configured test-owner definitions.
+ * Every driver must fail the attempt, preserving the serving generation. */
+#define CBM_PXC_DEFS_OVER_BUDGET (-2)
+
 /* Collect a project-wide CBMLSPDef[] from every cached file result.
  * def_modules[i] receives the module QN for files[i] (malloc'd; the
  * caller frees each entry then the array). String fields in the
  * returned CBMLSPDef[] are borrowed from cache[i]->arena and from
  * def_modules[i] — caller must keep both alive while the array is in
  * use. Returns the malloc'd array (free() it) and writes the entry
- * count to *out_count. Returns NULL on alloc failure or when no defs
+ * count to *out_count. A budget refusal returns NULL with
+ * *out_count = CBM_PXC_DEFS_OVER_BUDGET. Returns NULL on alloc failure or when no defs
  * exist. out_def_starts (optional, file_count + 1 entries, caller-owned)
  * receives per-file prefix offsets: file i's defs occupy
  * [out_def_starts[i], out_def_starts[i+1]) — the LSP-surface serializer
@@ -196,16 +202,17 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
 
 void cbm_pxc_free_module_def_index(CBMModuleDefIndex *idx);
 
-/* Return a malloc'd CBMLSPDef[] containing all defs whose
- * def_module_qn matches own_module OR any of imp_qns. For Java/Kotlin
+/* Return a CBM_MEM_CLASS_EXTRACT-allocated CBMLSPDef[] containing all defs
+ * whose def_module_qn matches own_module OR any of imp_qns. For Java/Kotlin
  * callers, also include defs from the same declared package/namespace:
  * JVM same-package references often cross `src/main/java` and
  * `src/main/kotlin` roots without import statements. String fields inside
  * each entry are borrowed from the original all_defs[] arena (caller keeps
- * it alive). Caller frees the returned array with free(). Writes the entry
- * count to *out_count and sets *out_success on every valid selection. A valid
- * empty selection returns NULL with *out_count = 0 and *out_success = true;
- * NULL with *out_success = false means invalid input or allocation failure. */
+ * it alive). Caller frees the returned array with
+ * cbm_free(CBM_MEM_CLASS_EXTRACT, ...). Writes the entry count to *out_count
+ * and sets *out_success on every valid selection. A valid empty selection
+ * returns NULL with *out_count = 0 and *out_success = true; NULL with
+ * *out_success = false means invalid input or allocation failure. */
 CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef *all_defs,
                                         CBMLanguage caller_lang, const char *caller_namespace,
                                         const char *own_module, const char *const *imp_qns,
@@ -215,6 +222,14 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
 /* Work counter for the growth tests: module-entry defs walked and identities
  * followed by the per-file selection's worklist. Test builds only. */
 uint64_t cbm_pxc_test_reach_work(void);
+/* Intervals the Kotlin reach lists keep, summed over runs. Test builds only. */
+uint64_t cbm_pxc_test_kt_intervals(void);
+/* Whether a Kotlin chain's head `name` counts as a top-level property of
+ * `package` (NULL: the default package) for the index: when the package
+ * declares one, and for every name when the set could not be built whole.
+ * Test builds only. */
+bool cbm_pxc_test_kt_package_value(const CBMModuleDefIndex *idx, const char *package,
+                                   const char *name);
 #endif
 
 /* ── Tier 2 full: pre-built per-engine cross-LSP registries ─────
@@ -237,7 +252,9 @@ typedef struct {
 } CBMCrossLspRegistries;
 
 /* Build one row's shared registry over all defs into out->by_engine[engine].
- * False (slot untouched) for a row without an eagerly built registry. */
+ * False (slot untouched) for a row without an eagerly built registry, and
+ * false (slot NULL) when the row builds none for these defs (Kotlin, for a
+ * run without Kotlin definitions). */
 bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs, int def_count,
                                    CBMCrossLspRegistries *out);
 /* Every row's, in row order. */

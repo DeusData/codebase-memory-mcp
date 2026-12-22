@@ -12,6 +12,18 @@ void *cbm_memmem(const void *haystack, size_t haystack_len, const void *needle, 
 // Extract text of a node from source. Returns arena-allocated string.
 char *cbm_node_text(CBMArena *a, TSNode node, const char *source);
 
+// #3406: true for the declarator of a module-level `const|let|var { a, b: c } =
+// require('./rel')`: a flat object pattern of shorthand names and
+// identifier-to-identifier aliases bound to one string-literal relative path.
+// Anything else (nested, default, computed, rest, dynamic or package path)
+// is false, so import extraction, definition extraction and the TS resolver
+// agree on exactly one shape.
+bool cbm_cjs_flat_require_pattern(TSNode declarator, const char *source);
+
+// One entry of such a pattern: the exported member and the local binding
+// (equal for shorthand). False for a comment child.
+bool cbm_cjs_flat_pattern_entry(TSNode entry, TSNode *member, TSNode *local);
+
 // Check if a string is a language keyword (should be skipped as callee/usage).
 bool cbm_is_keyword(const char *name, CBMLanguage lang);
 
@@ -43,6 +55,23 @@ bool cbm_is_exported(const char *name, CBMLanguage lang);
 
 // Check if a file is a test file based on path and language.
 bool cbm_is_test_file(const char *rel_path, CBMLanguage lang);
+
+// Find the rightmost occurrence of a path-bounded JVM source-set segment
+// (e.g. "src/main/", "src/test/", "src/integrationTest/") inside path[0..dir_end).
+const char *cbm_find_jvm_source_set(const char *path, size_t dir_end, const char *seg,
+                                    size_t seg_len);
+
+// True when path[0..dir_end) contains a conventional test directory
+// (__tests__/, tests/, test/, spec/, src/integrationTest/). For .java/.kt files
+// whose rightmost JVM source set is src/main/, subpackages inside src/main/
+// (such as com.app.spec or com.app.test) are production packages and are skipped.
+bool cbm_path_in_test_dir(const char *path, size_t dir_end);
+
+// Match a JVM (.kt / .java) test filename (<Stem>Tests, <Stem>Test,
+// <Stem>[a-z]IT, and <Stem>Spec only when allow_spec is true). Shared by
+// cbm_is_test_file() and pass_tests.c so extraction and pipeline agree.
+bool cbm_jvm_match_test_filename(const char *base, size_t base_len, bool allow_spec,
+                                 size_t *out_stem_len, const char **out_ext, size_t *out_ext_len);
 
 // Find the innermost enclosing function node by walking parent chain.
 // Returns a null node if none found.
@@ -206,13 +235,26 @@ bool cbm_elixir_def_head_is(TSNode signature, TSNode node);
 // naming — drift between private copies caused the Module-mis-attribution of
 // gap #3 (and #438 for the C-declarator case).
 TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang);
+/* F#: the name node of a member_defn, or a null node when it names nothing.
+ * An auto-property (`member val Count = 0`) is named by its property, never
+ * `val`; `source` is the file text the node spans. */
+TSNode cbm_fsharp_member_name(TSNode member, const char *source);
+/* F#: the name of the type_definition enclosing a member_defn, or NULL. */
+char *cbm_fsharp_member_type_name(CBMArena *a, TSNode member, const char *source);
 
 // C++/CUDA out-of-line method definition (`void Foo::bar() {...}`): return the
-// immediate enclosing class name ("Foo") from the qualified declarator, or NULL
+// declarator's scope path ("Foo", "ns.Foo") from the qualified declarator, or NULL
 // for a plain free function. Defined in extract_defs.c. Shared so the unified
 // (call-scope) extractor computes the SAME class-qualified enclosing QN as the
 // def extractor — drift dropped the class qualifier from in-body calls (#554/#621).
 char *cbm_cpp_out_of_line_parent_class(CBMArena *a, TSNode node, const char *source);
+TSNode cbm_type_param_child_name(TSNode param);
+
+TSNode cbm_cpp_class_template_scope(TSNode scope, const char *source);
+
+bool cbm_cpp_namespace_listed(const char *list, const char *name, size_t len);
+size_t cbm_cpp_namespace_names_fill(const CBMExtractCtx *ctx, char *out, size_t cap);
+bool cbm_cpp_file_declares_namespace(CBMExtractCtx *ctx, const char *name);
 
 /* Go: resolve a method_declaration's receiver parameter_list down to the bare
  * receiver type_identifier (unwrapping pointer_type / generic_type). Shared by
@@ -290,6 +332,8 @@ bool cbm_is_call_site(CBMLanguage lang, TSNode node, const char **call_types);
  * turning their children into class methods. Shared by definition and unified
  * walks so TS/TSX scope attribution cannot drift. */
 bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind);
+/* OCaml module_binding: its module_name child (null node otherwise). */
+TSNode cbm_ocaml_module_binding_name(CBMLanguage lang, TSNode node);
 
 // Free the calling thread's cbm_kind_in_set bitset cache (call at thread/process
 // teardown so the thread-local cache is not reported as a leak).
@@ -365,6 +409,10 @@ char *cbm_fqn_compute(CBMArena *a, const char *project, const char *rel_path, co
 
 // Module QN (file without name): project.rel_path_parts
 char *cbm_fqn_module(CBMArena *a, const char *project, const char *rel_path);
+
+// The QN prefix symbols of this file carry: cbm_fqn_compute(project, rel_path, name)
+// without the ".name". Unlike the module QN it drops an index / __init__ stem.
+char *cbm_fqn_symbol_scope(CBMArena *a, const char *project, const char *rel_path);
 
 // Language-aware module QN. For directory-module languages (Java package, Go
 // package) the module is derived from the CONTAINING DIRECTORY (the filename

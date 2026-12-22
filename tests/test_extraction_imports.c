@@ -1395,6 +1395,45 @@ TEST(js_import_local_name_synthesized) {
     PASS();
 }
 
+/* #3406: only a flat identifier pattern over a relative string require binds
+ * members. Every other shape keeps the ordinary module row and no member row,
+ * and a plain identifier next to a refused entry is not partially bound. */
+TEST(js_require_pattern_refused_shapes_bind_no_members) {
+    static const struct {
+        const char *src;
+        const char *path;
+    } cases[] = {
+        {"const { a, b: { c } } = require('./m');\n", "./m"},
+        {"const { a, ...rest } = require('./m');\n", "./m"},
+        {"const { a, b = 1 } = require('./m');\n", "./m"},
+        {"const { a } = require(`./m`);\n", "`./m`"}, /* extractor keeps the backticks */
+        {"const { a, b: c } = require('lodash');\n", "lodash"},
+        {"function f() { const { a, b: c } = require('./m'); }\n", "./m"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = do_extract(cases[i].src, CBM_LANG_JAVASCRIPT, "refused.js");
+        ASSERT_NOT_NULL(r);
+        int module_rows = 0;
+        int member_rows = 0;
+        for (int j = 0; j < r->imports.count; j++) {
+            const CBMImport *imp = &r->imports.items[j];
+            member_rows += imp->kind == CBM_IMPORT_KIND_REQUIRE_MEMBER ? 1 : 0;
+            module_rows += (imp->module_path && strcmp(imp->module_path, cases[i].path) == 0 &&
+                            imp->kind == CBM_IMPORT_KIND_DEFAULT && !imp->member)
+                               ? 1
+                               : 0;
+        }
+        if (module_rows != 1 || member_rows != 0) {
+            printf("  FAIL [case %zu]: module_rows=%d member_rows=%d\n", i, module_rows,
+                   member_rows);
+        }
+        ASSERT_EQ(module_rows, 1);
+        ASSERT_EQ(member_rows, 0);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 /* #1128: an AMD factory binds each parameter to the dependency at the same
  * position (`exports`/`module`/`require` are the module itself or the loader),
  * for the factory's body only. The fact rides the call (no IMPORTS edge). */
@@ -1504,5 +1543,6 @@ SUITE(extraction_imports) {
 
     /* #1128 binding facts for the same-module bound-receiver guard */
     RUN_TEST(js_import_local_name_synthesized);
+    RUN_TEST(js_require_pattern_refused_shapes_bind_no_members);
     RUN_TEST(js_amd_dependency_receiver_flag);
 }
