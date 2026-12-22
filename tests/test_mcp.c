@@ -34,6 +34,7 @@
 #include <sys/stat.h> /* chmod / stat for read-only query reproductions */
 #ifdef _WIN32
 #include <direct.h>
+#include <sys/utime.h>
 #define cbm_chdir _chdir
 #define cbm_getcwd _getcwd
 #else
@@ -44,6 +45,7 @@
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <utime.h>
 #define cbm_chdir chdir
 #define cbm_getcwd getcwd
 extern char **environ;
@@ -17365,6 +17367,491 @@ TEST(search_code_scan_live_child_deadline_is_bounded_and_fails_closed) {
     PASS();
 }
 
+static bool mcp_owned_touch(const char *dir, const char *name) {
+    char path[CBM_SZ_1K];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *file = cbm_fopen(path, "wb");
+    return file && fputs("x\n", file) >= 0 && fclose(file) == 0;
+}
+
+static bool mcp_owned_exists(const char *dir, const char *name) {
+    char path[CBM_SZ_1K];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    return cbm_file_exists(path);
+}
+
+static bool mcp_owned_mkdir(const char *dir, const char *name, char out[CBM_SZ_1K]) {
+    snprintf(out, CBM_SZ_1K, "%s/%s", dir, name);
+    return cbm_mkdir(out) == 0;
+}
+
+/* Back-date a file (the sweep's clock is wall time for the automatic run). */
+static bool mcp_owned_set_mtime(const char *dir, const char *name, int64_t when_s) {
+    char path[CBM_SZ_1K];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+#ifdef _WIN32
+    struct _utimbuf times = {(time_t)when_s, (time_t)when_s};
+    return _utime(path, &times) == 0;
+#else
+    struct utimbuf times = {(time_t)when_s, (time_t)when_s};
+    return utime(path, &times) == 0;
+#endif
+}
+
+/* A scratch folder as search_scratch_open makes it, plus an optional stray
+ * entry that keeps its rmdir from succeeding. */
+static bool mcp_owned_scratch(const char *parent, const char *name, bool stray,
+                              char scratch[CBM_SZ_1K], char pat[CBM_SZ_1K], char files[CBM_SZ_1K]) {
+    if (!mcp_owned_mkdir(parent, name, scratch) || !mcp_owned_touch(scratch, "pat-AAAAAA") ||
+        !mcp_owned_touch(scratch, "files-BBBBBB") ||
+        (stray && !mcp_owned_touch(scratch, "stray"))) {
+        return false;
+    }
+    snprintf(pat, CBM_SZ_1K, "%s/pat-AAAAAA", scratch);
+    snprintf(files, CBM_SZ_1K, "%s/files-BBBBBB", scratch);
+    return true;
+}
+
+/* Command outputs of earlier processes go once they are a day old, but only
+ * regular files of exactly our name shape with a known time, and at most the
+ * cap per run. The clock is passed in. */
+TEST(mcp_command_output_sweep_takes_only_old_files_of_our_shape) {
+    char *made = th_mktempdir("cbm_cmd_sweep");
+    ASSERT_NOT_NULL(made);
+    char dir[CBM_SZ_512], sub[CBM_SZ_1K];
+    snprintf(dir, sizeof(dir), "%s", made);
+    const char *kept_names[] = {
+        ".mcp-command-Ab12C", ".mcp-command-Ab12Cde", ".mcp-command-Ab12C!", ".mcp-command-zero00",
+        "keep.txt",           "cbm-search-Ab12Cd"};
+    for (size_t i = 0; i < sizeof(kept_names) / sizeof(kept_names[0]); i++) {
+        ASSERT_TRUE(mcp_owned_touch(dir, kept_names[i]));
+    }
+    ASSERT_TRUE(mcp_owned_set_mtime(dir, ".mcp-command-zero00", 0));
+    ASSERT_TRUE(mcp_owned_touch(dir, ".mcp-command-Ab12Cd"));
+    ASSERT_TRUE(mcp_owned_mkdir(dir, ".mcp-command-dir000", sub));
+#ifndef _WIN32
+    char target[CBM_SZ_1K], link_path[CBM_SZ_1K];
+    snprintf(target, sizeof(target), "%s/keep.txt", dir);
+    snprintf(link_path, sizeof(link_path), "%s/.mcp-command-link00", dir);
+    ASSERT_EQ(symlink(target, link_path), 0);
+#endif
+    int64_t now = (int64_t)time(NULL);
+    int64_t later = now + 2 * 86400;
+    int young = cbm_mcp_sweep_stale_command_outputs(dir, now, 64);
+    int old = cbm_mcp_sweep_stale_command_outputs(dir, later, 64);
+    bool ours_gone = !mcp_owned_exists(dir, ".mcp-command-Ab12Cd");
+    bool others_kept = mcp_owned_exists(dir, ".mcp-command-dir000");
+    for (size_t i = 0; i < sizeof(kept_names) / sizeof(kept_names[0]); i++) {
+        others_kept = others_kept && mcp_owned_exists(dir, kept_names[i]);
+    }
+#ifndef _WIN32
+    struct stat link_state;
+    others_kept = others_kept && lstat(link_path, &link_state) == 0;
+#endif
+    /* The cap: three more of ours, two per run. */
+    ASSERT_TRUE(mcp_owned_touch(dir, ".mcp-command-Cap001") &&
+                mcp_owned_touch(dir, ".mcp-command-Cap002") &&
+                mcp_owned_touch(dir, ".mcp-command-Cap003"));
+    int capped = cbm_mcp_sweep_stale_command_outputs(dir, later, 2);
+    int rest = cbm_mcp_sweep_stale_command_outputs(dir, later, 2);
+
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_EQ(young, 0);
+    ASSERT_EQ(old, 1);
+    ASSERT_TRUE(ours_gone);
+    ASSERT_TRUE(others_kept);
+    ASSERT_EQ(capped, 2);
+    ASSERT_EQ(rest, 1);
+    PASS();
+}
+
+/* The automatic sweep runs once per process at the first server, and a test
+ * build looks only at the folder a test names: never the real cache. */
+TEST(mcp_command_output_sweep_runs_once_at_the_first_server) {
+    char *made = th_mktempdir("cbm_cmd_sweep_once");
+    ASSERT_NOT_NULL(made);
+    char dir[CBM_SZ_512];
+    snprintf(dir, sizeof(dir), "%s", made);
+    int64_t old = (int64_t)time(NULL) - 2 * 86400;
+    ASSERT_TRUE(mcp_owned_touch(dir, ".mcp-command-Once01") &&
+                mcp_owned_set_mtime(dir, ".mcp-command-Once01", old));
+    cbm_mcp_set_command_sweep_dir_for_test(dir);
+    cbm_mcp_server_t *first = cbm_mcp_server_new(NULL);
+    bool swept = !mcp_owned_exists(dir, ".mcp-command-Once01");
+    ASSERT_TRUE(mcp_owned_touch(dir, ".mcp-command-Once02") &&
+                mcp_owned_set_mtime(dir, ".mcp-command-Once02", old));
+    cbm_mcp_server_t *second = cbm_mcp_server_new(NULL);
+    bool once = mcp_owned_exists(dir, ".mcp-command-Once02");
+    cbm_mcp_server_free(second);
+    cbm_mcp_server_free(first);
+    cbm_mcp_set_command_sweep_dir_for_test("");
+
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_TRUE(swept);
+    ASSERT_TRUE(once);
+    PASS();
+}
+
+/* A scratch folder the close cannot remove stays with the server and is
+ * retried at the next search_code until it goes; a stray entry keeps it. */
+TEST(search_scratch_close_keeps_a_folder_for_the_next_search) {
+    char *made = th_mktempdir("cbm_scratch_retry");
+    ASSERT_NOT_NULL(made);
+    char dir[CBM_SZ_512];
+    snprintf(dir, sizeof(dir), "%s", made);
+    char scratch[CBM_SZ_1K], pat[CBM_SZ_1K], files[CBM_SZ_1K], stray[CBM_SZ_1K];
+    ASSERT_TRUE(mcp_owned_scratch(dir, "cbm-search-EEEEEE", true, scratch, pat, files));
+    snprintf(stray, sizeof(stray), "%s/stray", scratch);
+
+    char tmp[512], src_path[768], vendor_path[768];
+    cbm_mcp_server_t *srv = setup_prefilter_server(tmp, sizeof(tmp), src_path, sizeof(src_path),
+                                                   vendor_path, sizeof(vendor_path));
+    ASSERT_NOT_NULL(srv);
+    cbm_mcp_server_set_search_scratch_dir_for_test(srv, dir);
+    cbm_mcp_server_scratch_close_for_test(srv, scratch, pat, files, NULL);
+    int pending_after_close = cbm_mcp_server_scratch_pending_for_test(srv);
+    bool members_gone = !cbm_file_exists(pat) && !cbm_file_exists(files);
+    cbm_mcp_server_scratch_retry_for_test(srv);
+    int pending_with_stray = cbm_mcp_server_scratch_pending_for_test(srv);
+    bool stray_kept = cbm_file_exists(stray);
+    ASSERT_EQ(cbm_unlink(stray), 0);
+    char *response = cbm_mcp_handle_tool(
+        srv, "search_code", "{\"pattern\":\"HandleRequest\",\"project\":\"prefilter-search\"}");
+    int pending_after_search = cbm_mcp_server_scratch_pending_for_test(srv);
+    bool scratch_gone = !cbm_file_exists(scratch);
+    free(response);
+    cbm_mcp_server_free(srv);
+    cleanup_prefilter_dir(tmp, src_path, vendor_path);
+
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_EQ(pending_after_close, 1);
+    ASSERT_TRUE(members_gone);
+    ASSERT_EQ(pending_with_stray, 1);
+    ASSERT_TRUE(stray_kept);
+    ASSERT_EQ(pending_after_search, 0);
+    ASSERT_TRUE(scratch_gone);
+    PASS();
+}
+
+/* ... and at free, the last chance. */
+TEST(search_scratch_close_retries_a_kept_folder_at_free) {
+    char *made = th_mktempdir("cbm_scratch_free");
+    ASSERT_NOT_NULL(made);
+    char dir[CBM_SZ_512];
+    snprintf(dir, sizeof(dir), "%s", made);
+    char scratch[CBM_SZ_1K], pat[CBM_SZ_1K], files[CBM_SZ_1K], stray[CBM_SZ_1K];
+    ASSERT_TRUE(mcp_owned_scratch(dir, "cbm-search-FFFFFF", true, scratch, pat, files));
+    snprintf(stray, sizeof(stray), "%s/stray", scratch);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_mcp_server_scratch_close_for_test(srv, scratch, pat, files, NULL);
+    int pending = cbm_mcp_server_scratch_pending_for_test(srv);
+    ASSERT_EQ(cbm_unlink(stray), 0);
+    cbm_mcp_server_free(srv);
+    bool scratch_gone = !cbm_file_exists(scratch);
+
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_EQ(pending, 1);
+    ASSERT_TRUE(scratch_gone);
+    PASS();
+}
+
+/* A link put where a kept folder was is never followed: the retry drops the
+ * entry and touches neither the link nor its target, although the target holds
+ * files of exactly the names the server created. */
+TEST(search_scratch_retry_leaves_a_link_and_its_target_alone) {
+#ifdef _WIN32
+    SKIP_PLATFORM("POSIX symlink in place of a kept scratch folder");
+#else
+    char *made = th_mktempdir("cbm_scratch_link");
+    ASSERT_NOT_NULL(made);
+    char dir[CBM_SZ_512];
+    snprintf(dir, sizeof(dir), "%s", made);
+    char scratch[CBM_SZ_1K], pat[CBM_SZ_1K], files[CBM_SZ_1K], victim[CBM_SZ_1K], moved[CBM_SZ_1K];
+    ASSERT_TRUE(mcp_owned_scratch(dir, "cbm-search-GGGGGG", true, scratch, pat, files));
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_mcp_server_scratch_close_for_test(srv, scratch, pat, files, NULL);
+    int pending = cbm_mcp_server_scratch_pending_for_test(srv);
+    /* Swap: the kept folder moves away, a link to a folder of the victim with
+     * files of the same names takes its place. */
+    snprintf(moved, sizeof(moved), "%s/moved", dir);
+    ASSERT_EQ(rename(scratch, moved), 0);
+    ASSERT_TRUE(mcp_owned_mkdir(dir, "victim", victim));
+    ASSERT_TRUE(mcp_owned_touch(victim, "pat-AAAAAA") && mcp_owned_touch(victim, "files-BBBBBB") &&
+                mcp_owned_touch(victim, "backup.tar"));
+    ASSERT_EQ(symlink(victim, scratch), 0);
+    cbm_mcp_server_scratch_retry_for_test(srv);
+    int pending_after = cbm_mcp_server_scratch_pending_for_test(srv);
+    struct stat link_state;
+    bool link_kept = lstat(scratch, &link_state) == 0 && S_ISLNK(link_state.st_mode);
+    bool victim_kept = mcp_owned_exists(victim, "pat-AAAAAA") &&
+                       mcp_owned_exists(victim, "files-BBBBBB") &&
+                       mcp_owned_exists(victim, "backup.tar");
+    cbm_mcp_server_free(srv);
+
+    ASSERT_EQ(th_unlink_force(scratch), 0);
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_EQ(pending, 1);
+    ASSERT_EQ(pending_after, 0);
+    ASSERT_TRUE(link_kept);
+    ASSERT_TRUE(victim_kept);
+    PASS();
+#endif
+}
+
+/* The in-process scan output (scan-XXXXXX, which holds matched source lines)
+ * is one of the scratch's own files: when the close cannot delete it, the
+ * folder is kept with its name, and the retry deletes it. The failing delete
+ * is pinned by construction on every platform: a folder stands at the name,
+ * which unlink refuses; the file takes its place before the retry. */
+TEST(search_scratch_close_keeps_the_scan_output_for_the_retry) {
+    char *made = th_mktempdir("cbm_scratch_scan");
+    ASSERT_NOT_NULL(made);
+    char dir[CBM_SZ_512];
+    snprintf(dir, sizeof(dir), "%s", made);
+    char scratch[CBM_SZ_1K], pat[CBM_SZ_1K], files[CBM_SZ_1K], scan[CBM_SZ_1K];
+    ASSERT_TRUE(mcp_owned_scratch(dir, "cbm-search-JJJJJJ", false, scratch, pat, files));
+    ASSERT_TRUE(mcp_owned_mkdir(scratch, "scan-CCCCCC", scan));
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_mcp_server_scratch_close_for_test(srv, scratch, pat, files, scan);
+    int pending = cbm_mcp_server_scratch_pending_for_test(srv);
+    bool members_gone = !cbm_file_exists(pat) && !cbm_file_exists(files);
+    ASSERT_EQ(cbm_rmdir(scan), 0);
+    ASSERT_TRUE(mcp_owned_touch(scratch, "scan-CCCCCC"));
+    cbm_mcp_server_scratch_retry_for_test(srv);
+    int pending_after = cbm_mcp_server_scratch_pending_for_test(srv);
+    bool scratch_gone = !cbm_file_exists(scratch);
+    cbm_mcp_server_free(srv);
+
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_EQ(pending, 1);
+    ASSERT_TRUE(members_gone);
+    ASSERT_EQ(pending_after, 0);
+    ASSERT_TRUE(scratch_gone);
+    PASS();
+}
+
+/* The wiring through search_code: the in-process scan output, when the close
+ * cannot delete it (on Windows a reader holding it; here the seam fails that
+ * one delete), stays with the kept folder by its name, and the next retry
+ * deletes it and the folder. */
+TEST(search_code_keeps_its_scan_output_for_the_retry) {
+    char *made = th_mktempdir("cbm_scratch_wiring");
+    ASSERT_NOT_NULL(made);
+    char dir[CBM_SZ_512];
+    snprintf(dir, sizeof(dir), "%s", made);
+    char tmp[512], src_path[768], vendor_path[768];
+    cbm_mcp_server_t *srv = setup_prefilter_server(tmp, sizeof(tmp), src_path, sizeof(src_path),
+                                                   vendor_path, sizeof(vendor_path));
+    ASSERT_NOT_NULL(srv);
+    cbm_mcp_server_set_search_scratch_dir_for_test(srv, dir);
+    cbm_mcp_set_scan_delete_failures_for_test(1);
+    char *response = cbm_mcp_handle_tool(
+        srv, "search_code", "{\"pattern\":\"HandleRequest\",\"project\":\"prefilter-search\"}");
+    cbm_mcp_set_scan_delete_failures_for_test(0);
+    bool found = response && strstr(response, "HandleRequest") != NULL &&
+                 strstr(response, "\"isError\":true") == NULL;
+    int pending_after_search = cbm_mcp_server_scratch_pending_for_test(srv);
+    cbm_mcp_server_scratch_retry_for_test(srv);
+    int pending_after_retry = cbm_mcp_server_scratch_pending_for_test(srv);
+    cbm_dir_t *listing = cbm_opendir(dir);
+    bool folder_gone = listing && cbm_readdir(listing) == NULL;
+    if (listing) {
+        cbm_closedir(listing);
+    }
+    free(response);
+    cbm_mcp_server_free(srv);
+    cleanup_prefilter_dir(tmp, src_path, vendor_path);
+
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_TRUE(found);
+    ASSERT_EQ(pending_after_search, 1);
+    ASSERT_EQ(pending_after_retry, 0);
+    ASSERT_TRUE(folder_gone);
+    PASS();
+}
+
+/* A scratch file that cannot be made reports its own cause (a full TEMP, a
+ * process out of descriptors): the cleanup that follows, a successful rmdir of
+ * the new folder, must not turn the message into "Success". */
+TEST(search_scratch_open_failure_names_its_own_cause) {
+    char *made = th_mktempdir("cbm_scratch_errno");
+    ASSERT_NOT_NULL(made);
+    char dir[CBM_SZ_512];
+    snprintf(dir, sizeof(dir), "%s", made);
+    char tmp[512], src_path[768], vendor_path[768];
+    cbm_mcp_server_t *srv = setup_prefilter_server(tmp, sizeof(tmp), src_path, sizeof(src_path),
+                                                   vendor_path, sizeof(vendor_path));
+    ASSERT_NOT_NULL(srv);
+    cbm_mcp_server_set_search_scratch_dir_for_test(srv, dir);
+    cbm_mcp_set_scratch_file_errno_for_test(ENOSPC);
+    char *response = cbm_mcp_handle_tool(
+        srv, "search_code", "{\"pattern\":\"HandleRequest\",\"project\":\"prefilter-search\"}");
+    cbm_mcp_set_scratch_file_errno_for_test(0);
+    char expected[CBM_SZ_256];
+    snprintf(expected, sizeof(expected), "cannot create temp file (%s)", strerror(ENOSPC));
+    bool named = response && strstr(response, expected) != NULL;
+    cbm_dir_t *listing = cbm_opendir(dir);
+    bool folder_gone = listing && cbm_readdir(listing) == NULL;
+    if (listing) {
+        cbm_closedir(listing);
+    }
+    free(response);
+    cbm_mcp_server_free(srv);
+    cleanup_prefilter_dir(tmp, src_path, vendor_path);
+
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_TRUE(named);
+    ASSERT_TRUE(folder_gone);
+    PASS();
+}
+
+/* A kept folder whose path cannot be inspected now (access denied, a network
+ * TEMP that is away or hangs) is not dropped: it stays pending and ends the
+ * pass, so a later folder that could go waits in order; both go once the path
+ * can be inspected again. A link loop in its parent fails the inspection the
+ * same way for every user, root included. */
+TEST(search_scratch_retry_keeps_a_folder_it_cannot_inspect) {
+#ifdef _WIN32
+    SKIP_PLATFORM("POSIX link loop in front of a kept scratch folder");
+#else
+    char *made = th_mktempdir("cbm_scratch_unavailable");
+    ASSERT_NOT_NULL(made);
+    char dir[CBM_SZ_512];
+    snprintf(dir, sizeof(dir), "%s", made);
+    char loop[CBM_SZ_1K], scratch[CBM_SZ_1K], parent[CBM_SZ_1K], again[CBM_SZ_1K];
+    char later[CBM_SZ_1K], pat[CBM_SZ_1K], files[CBM_SZ_1K], stray[CBM_SZ_1K];
+    snprintf(loop, sizeof(loop), "%s/loop", dir);
+    ASSERT_EQ(symlink("loop", loop), 0);
+    snprintf(scratch, sizeof(scratch), "%s/cbm-search-KKKKKK", loop);
+    ASSERT_TRUE(mcp_owned_scratch(dir, "cbm-search-LLLLLL", true, later, pat, files));
+    snprintf(stray, sizeof(stray), "%s/stray", later);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_mcp_server_scratch_close_for_test(srv, scratch, NULL, NULL, NULL);
+    cbm_mcp_server_scratch_close_for_test(srv, later, pat, files, NULL);
+    int pending = cbm_mcp_server_scratch_pending_for_test(srv);
+    ASSERT_EQ(cbm_unlink(stray), 0); /* the later folder could go now */
+    cbm_mcp_server_scratch_retry_for_test(srv);
+    int pending_unavailable = cbm_mcp_server_scratch_pending_for_test(srv);
+    bool later_waits = cbm_file_exists(later);
+    /* The path becomes a real, empty folder again. */
+    ASSERT_EQ(cbm_unlink(loop), 0);
+    ASSERT_TRUE(mcp_owned_mkdir(dir, "loop", parent));
+    ASSERT_TRUE(mcp_owned_mkdir(parent, "cbm-search-KKKKKK", again));
+    cbm_mcp_server_scratch_retry_for_test(srv);
+    int pending_after = cbm_mcp_server_scratch_pending_for_test(srv);
+    bool both_gone = !cbm_file_exists(again) && !cbm_file_exists(later);
+    cbm_mcp_server_free(srv);
+
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_EQ(pending, 2);
+    ASSERT_EQ(pending_unavailable, 2);
+    ASSERT_TRUE(later_waits);
+    ASSERT_EQ(pending_after, 0);
+    ASSERT_TRUE(both_gone);
+    PASS();
+#endif
+}
+
+/* The list holds 16: a 17th folder evicts the oldest, which then stays on
+ * disk while the others go at the retry. */
+TEST(search_scratch_pending_list_evicts_the_oldest_past_sixteen) {
+    char *made = th_mktempdir("cbm_scratch_evict");
+    ASSERT_NOT_NULL(made);
+    char dir[CBM_SZ_512];
+    snprintf(dir, sizeof(dir), "%s", made);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    enum { FOLDERS = 17 };
+    char scratch[FOLDERS][CBM_SZ_1K];
+    for (int i = 0; i < FOLDERS; i++) {
+        char name[CBM_SZ_64], pat[CBM_SZ_1K], files[CBM_SZ_1K], stray[CBM_SZ_1K];
+        snprintf(name, sizeof(name), "cbm-search-E%05d", i);
+        ASSERT_TRUE(mcp_owned_scratch(dir, name, true, scratch[i], pat, files));
+        cbm_mcp_server_scratch_close_for_test(srv, scratch[i], pat, files, NULL);
+        snprintf(stray, sizeof(stray), "%s/stray", scratch[i]);
+        ASSERT_EQ(cbm_unlink(stray), 0);
+    }
+    int pending = cbm_mcp_server_scratch_pending_for_test(srv);
+    cbm_mcp_server_scratch_retry_for_test(srv);
+    int pending_after = cbm_mcp_server_scratch_pending_for_test(srv);
+    bool oldest_kept = cbm_file_exists(scratch[0]);
+    bool rest_gone = true;
+    for (int i = 1; i < FOLDERS; i++) {
+        rest_gone = rest_gone && !cbm_file_exists(scratch[i]);
+    }
+    cbm_mcp_server_free(srv);
+
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_EQ(pending, 16);
+    ASSERT_EQ(pending_after, 0);
+    ASSERT_TRUE(oldest_kept);
+    ASSERT_TRUE(rest_gone);
+    PASS();
+}
+
+#ifdef _WIN32
+/* Open a file as Get-Content does: sharing read and write, not delete. */
+static HANDLE mcp_owned_hold_without_delete(const char *path) {
+    wchar_t *wide = cbm_path_to_wide(path);
+    if (!wide) {
+        return INVALID_HANDLE_VALUE;
+    }
+    HANDLE held = CreateFileW(wide, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                              OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    free(wide);
+    return held;
+}
+#endif
+
+/* The Windows case itself: a killed PowerShell scan still holds the file list
+ * it streams with Get-Content, which shares read and write but not delete
+ * (measured on Windows PowerShell 5.1); a reader of the in-process scan output
+ * (scan-XXXXXX, which holds matched source lines) can hold that one the same
+ * way. The close cannot delete them; the folder must not be lost, and goes at
+ * the retry once the handles are released. The holder here is the test's own
+ * handle with that share mode, so the held state is pinned by construction. */
+TEST(search_scratch_close_retries_a_file_list_a_killed_scan_still_holds) {
+#ifndef _WIN32
+    SKIP_PLATFORM("Windows share-mode hold (Get-Content shares no delete)");
+#else
+    char *made = th_mktempdir("cbm_scratch_held");
+    ASSERT_NOT_NULL(made);
+    char dir[CBM_SZ_512];
+    snprintf(dir, sizeof(dir), "%s", made);
+    char scratch[CBM_SZ_1K], pat[CBM_SZ_1K], files[CBM_SZ_1K], scan[CBM_SZ_1K];
+    ASSERT_TRUE(mcp_owned_scratch(dir, "cbm-search-HHHHHH", false, scratch, pat, files));
+    ASSERT_TRUE(mcp_owned_touch(scratch, "scan-CCCCCC"));
+    snprintf(scan, sizeof(scan), "%s/scan-CCCCCC", scratch);
+    HANDLE held = mcp_owned_hold_without_delete(files);
+    HANDLE held_scan = mcp_owned_hold_without_delete(scan);
+    ASSERT_TRUE(held != INVALID_HANDLE_VALUE);
+    ASSERT_TRUE(held_scan != INVALID_HANDLE_VALUE);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_mcp_server_scratch_close_for_test(srv, scratch, pat, files, scan);
+    int pending_while_held = cbm_mcp_server_scratch_pending_for_test(srv);
+    bool kept_while_held = cbm_file_exists(files) && cbm_file_exists(scan);
+    CloseHandle(held);
+    CloseHandle(held_scan);
+    cbm_mcp_server_scratch_retry_for_test(srv);
+    int pending_after_release = cbm_mcp_server_scratch_pending_for_test(srv);
+    bool scratch_gone = !cbm_file_exists(scratch);
+    cbm_mcp_server_free(srv);
+
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_EQ(pending_while_held, 1);
+    ASSERT_TRUE(kept_while_held);
+    ASSERT_EQ(pending_after_release, 0);
+    ASSERT_TRUE(scratch_gone);
+    PASS();
+#endif
+}
+
 TEST(search_code_scan_cancellation_precedes_zero_deadline) {
     char tmp[512], src_path[768], vendor_path[768];
     cbm_mcp_server_t *srv = setup_prefilter_server(tmp, sizeof(tmp), src_path, sizeof(src_path),
@@ -32247,6 +32734,17 @@ SUITE(mcp_supervisor) {
     RUN_TEST(search_code_scan_deadline_fails_closed_and_resets);
     RUN_TEST(search_code_scan_deadline_override_is_per_server);
     RUN_TEST(search_code_scan_live_child_deadline_is_bounded_and_fails_closed);
+    RUN_TEST(mcp_command_output_sweep_takes_only_old_files_of_our_shape);
+    RUN_TEST(mcp_command_output_sweep_runs_once_at_the_first_server);
+    RUN_TEST(search_scratch_close_keeps_a_folder_for_the_next_search);
+    RUN_TEST(search_scratch_close_retries_a_kept_folder_at_free);
+    RUN_TEST(search_scratch_retry_leaves_a_link_and_its_target_alone);
+    RUN_TEST(search_scratch_close_keeps_the_scan_output_for_the_retry);
+    RUN_TEST(search_code_keeps_its_scan_output_for_the_retry);
+    RUN_TEST(search_scratch_open_failure_names_its_own_cause);
+    RUN_TEST(search_scratch_retry_keeps_a_folder_it_cannot_inspect);
+    RUN_TEST(search_scratch_pending_list_evicts_the_oldest_past_sixteen);
+    RUN_TEST(search_scratch_close_retries_a_file_list_a_killed_scan_still_holds);
     RUN_TEST(search_code_scan_cancellation_precedes_zero_deadline);
     RUN_TEST(search_code_scan_deadline_precedes_output_limit);
     RUN_TEST(search_code_scan_hook_rejection_is_contained_and_cleans_up);

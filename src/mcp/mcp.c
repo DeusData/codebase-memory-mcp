@@ -1877,6 +1877,22 @@ static char *mcp_result_from_json(const char *args_json, const char *json) {
  *  MCP SERVER
  * ══════════════════════════════════════════════════════════════════ */
 
+/* Search scratch folders this server could not remove yet (search_scratch_close).
+ * Bounded: past it the oldest entry is dropped and its folder stays in TEMP;
+ * nothing sweeps scratch folders (see search_scratch_close). */
+enum { MCP_SCRATCH_PENDING_MAX = 16 };
+
+/* One scratch folder a close could not remove, with the only files this
+ * server put in it, by their full names: the pattern and the file list
+ * (search_scratch_open) and the in-process scan output (scan-XXXXXX). A retry
+ * deletes exactly these, never what a listing of the folder would find. */
+typedef struct {
+    char dir[CBM_SZ_512];
+    char pattern_path[CBM_SZ_1K];
+    char filelist_path[CBM_SZ_1K];
+    char scan_path[CBM_SZ_1K];
+} mcp_scratch_pending_t;
+
 struct cbm_mcp_server {
     cbm_store_t *store;     /* currently open project store (or NULL) */
     bool owns_store;        /* true if we opened the store */
@@ -1931,6 +1947,10 @@ struct cbm_mcp_server {
     const char *search_scratch_dir_override; /* NULL = cbm_tmpdir() */
     uint64_t search_scan_timeout_override_ms;
     bool search_scan_timeout_override_set;
+    /* Retried at the next search and at free (mcp_scratch_retry_pending). */
+    cbm_mutex_t scratch_pending_mutex;
+    mcp_scratch_pending_t scratch_pending[MCP_SCRATCH_PENDING_MAX];
+    int scratch_pending_count;
     cbm_thread_t autoindex_tid;
     bool autoindex_active; /* true if auto-index thread was started */
 
@@ -1947,13 +1967,17 @@ struct cbm_mcp_server {
     cbm_architecture_jobs_t *architecture_jobs;
 };
 
+static void mcp_sweep_command_outputs_once(void);
+
 cbm_mcp_server_t *cbm_mcp_server_new(const char *store_path) {
     cbm_mcp_server_t *srv = calloc(CBM_ALLOC_ONE, sizeof(*srv));
     if (!srv) {
         return NULL;
     }
     cbm_mutex_init(&srv->request_scope_mutex);
+    cbm_mutex_init(&srv->scratch_pending_mutex);
     atomic_init(&srv->pipeline_cancel_requested, 0);
+    mcp_sweep_command_outputs_once();
 
     /* If a store_path is given, open that project directly.
      * Otherwise, create an in-memory store for test/embedded use. */
@@ -2131,10 +2155,15 @@ static void mcp_project_mutation_end(cbm_mcp_server_t *srv, const char *project)
     }
 }
 
+static void mcp_scratch_retry_pending(cbm_mcp_server_t *srv);
+
 void cbm_mcp_server_free(cbm_mcp_server_t *srv) {
     if (!srv) {
         return;
     }
+    /* The last chance for a folder a killed scan held; what still fails
+     * stays in TEMP. */
+    mcp_scratch_retry_pending(srv);
     cbm_architecture_jobs_free(srv->architecture_jobs);
     if (srv->autoindex_active) {
         cbm_thread_join(&srv->autoindex_tid);
@@ -2146,6 +2175,7 @@ void cbm_mcp_server_free(cbm_mcp_server_t *srv) {
     free(srv->allowed_root);
     free(srv->active_request_id_str);
     cbm_mutex_destroy(&srv->request_scope_mutex);
+    cbm_mutex_destroy(&srv->scratch_pending_mutex);
     free(srv);
 }
 
@@ -18642,7 +18672,8 @@ typedef struct {
     char dir[CBM_SZ_512];
     char pattern_path[CBM_SZ_1K];
     char filelist_path[CBM_SZ_1K];
-    FILE *filelist; /* held open for write_scoped_filelist; closed by the caller */
+    char scan_path[CBM_SZ_1K]; /* the in-process scan output, once created */
+    FILE *filelist;            /* held open for write_scoped_filelist; closed by the caller */
 } search_scratch_t;
 
 typedef enum {
@@ -18655,11 +18686,24 @@ typedef enum {
     MCP_SCAN_SUPERVISION_FAILURE,
 } mcp_scan_cause_t;
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Nonzero: search_scratch_file fails with this errno, as a full TEMP or a
+ * process out of descriptors makes it fail. */
+static atomic_int mcp_scratch_file_errno_for_test;
+#endif
+
 /* Create <scratch>/<basename>-XXXXXX exclusively and return a stream on the
  * descriptor. On failure `path_out` is emptied so cleanup skips it. */
 static FILE *search_scratch_file(const char *dir, const char *basename, char *path_out,
                                  size_t path_sz) {
     path_out[0] = '\0';
+#ifdef CBM_ENABLE_TEST_SEAMS
+    int forced_errno = atomic_load(&mcp_scratch_file_errno_for_test);
+    if (forced_errno != 0) {
+        errno = forced_errno;
+        return NULL;
+    }
+#endif
     int written = snprintf(path_out, path_sz, "%s/%s-XXXXXX", dir, basename);
     if (written <= 0 || (size_t)written >= path_sz) {
         path_out[0] = '\0';
@@ -18682,28 +18726,317 @@ static FILE *search_scratch_file(const char *dir, const char *basename, char *pa
     return stream;
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* How many more owned deletes of an in-process scan output (".../scan-XXXXXX")
+ * fail, as a reader holding that file makes them fail on Windows. */
+static atomic_int mcp_scan_delete_failures_for_test;
+
+static bool mcp_scan_delete_fails_for_test(const char *path) {
+    static const char scan_member[] = "/scan-";
+    if (!strstr(path, scan_member)) {
+        return false;
+    }
+    int left = atomic_load(&mcp_scan_delete_failures_for_test);
+    while (left > 0) {
+        if (atomic_compare_exchange_weak(&mcp_scan_delete_failures_for_test, &left, left - 1)) {
+            return true;
+        }
+    }
+    return false;
+}
+#endif
+
+static int mcp_delete_path(bool folder, const char *path) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (!folder && mcp_scan_delete_fails_for_test(path)) {
+        errno = EACCES;
+        return CBM_NOT_FOUND;
+    }
+#endif
+    return folder ? cbm_rmdir(path) : cbm_unlink(path);
+}
+
+/* Delete a file or an empty folder this server made for one request. These
+ * deletes used to be silent, and whatever fails stays in the user's cache or
+ * TEMP, so a failure is logged. ENOENT counts as done. */
+static bool mcp_delete_owned(bool folder, const char *path, const char *what) {
+    if (!path || !path[0]) {
+        return true;
+    }
+    /* errno is left as it was found: a caller still reports the failure that
+     * brought it here (search_scratch_open's ENOSPC), not this delete. */
+    int saved = errno;
+    errno = 0;
+    bool done = mcp_delete_path(folder, path) == 0 || errno == ENOENT;
+    if (!done) {
+        cbm_log_warn("mcp.owned_delete_fail", "what", what, "path", path, "error", strerror(errno));
+    }
+    errno = saved;
+    return done;
+}
+
+static bool mcp_unlink_owned(const char *path, const char *what) {
+    return mcp_delete_owned(false, path, what);
+}
+
+static bool mcp_rmdir_owned(const char *path, const char *what) {
+    return mcp_delete_owned(true, path, what);
+}
+
+typedef enum {
+    MCP_SCRATCH_RETRY_DONE, /* gone, or definitely not the folder: the entry goes */
+    MCP_SCRATCH_RETRY_KEEP, /* still there: the entry stays, the pass goes on */
+    MCP_SCRATCH_RETRY_STOP, /* cannot be inspected now: it and every later entry stay */
+} mcp_scratch_retry_t;
+
+/* Retry one pending folder: its own files by their full names, then the
+ * folder. Quiet, because a failure here is retried again or left in place.
+ * Done when the folder is gone, or when something that is definitely not the
+ * folder stands there (a link, a reparse point, a file), which this code must
+ * not touch. A path that cannot be inspected now (access denied, a network
+ * TEMP that is away or hangs) stays pending and ends the pass. */
+static mcp_scratch_retry_t mcp_scratch_retry_one(const mcp_scratch_pending_t *entry) {
+    cbm_path_info_t info;
+    int state = cbm_path_info_utf8(entry->dir, &info);
+    if (state == CBM_PATH_INFO_ABSENT) {
+        return MCP_SCRATCH_RETRY_DONE;
+    }
+    if (state != CBM_PATH_INFO_OK) {
+        return MCP_SCRATCH_RETRY_STOP;
+    }
+    if (!info.is_directory || info.is_symlink) {
+        cbm_log_warn("mcp.scratch_retry_refused", "path", entry->dir, "reason", "not_a_directory");
+        return MCP_SCRATCH_RETRY_DONE;
+    }
+    const char *files[] = {entry->pattern_path, entry->filelist_path, entry->scan_path};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        errno = 0;
+        if (files[i][0] && cbm_unlink(files[i]) != 0 && errno != ENOENT) {
+            return MCP_SCRATCH_RETRY_KEEP;
+        }
+    }
+    errno = 0;
+    return cbm_rmdir(entry->dir) == 0 || errno == ENOENT ? MCP_SCRATCH_RETRY_DONE
+                                                         : MCP_SCRATCH_RETRY_KEEP;
+}
+
+static void mcp_scratch_defer(cbm_mcp_server_t *srv, const search_scratch_t *scratch,
+                              const char *pattern_path, const char *filelist_path,
+                              const char *scan_path) {
+    cbm_mutex_lock(&srv->scratch_pending_mutex);
+    if (srv->scratch_pending_count == MCP_SCRATCH_PENDING_MAX) {
+        memmove(&srv->scratch_pending[0], &srv->scratch_pending[SKIP_ONE],
+                (size_t)(MCP_SCRATCH_PENDING_MAX - SKIP_ONE) * sizeof(srv->scratch_pending[0]));
+        srv->scratch_pending_count--;
+    }
+    mcp_scratch_pending_t *entry = &srv->scratch_pending[srv->scratch_pending_count++];
+    snprintf(entry->dir, sizeof(entry->dir), "%s", scratch->dir);
+    snprintf(entry->pattern_path, sizeof(entry->pattern_path), "%s", pattern_path);
+    snprintf(entry->filelist_path, sizeof(entry->filelist_path), "%s", filelist_path);
+    snprintf(entry->scan_path, sizeof(entry->scan_path), "%s", scan_path);
+    cbm_mutex_unlock(&srv->scratch_pending_mutex);
+}
+
+/* One pass over the kept folders, oldest first. It runs under the mutex and
+ * before the scan's deadline starts, and a probe of a TEMP that hangs can wait
+ * long, so the pass ends at the first folder it cannot inspect: that one and
+ * every later one stay, in order (eviction at MCP_SCRATCH_PENDING_MAX still
+ * applies). */
+static void mcp_scratch_retry_pending(cbm_mcp_server_t *srv) {
+    int saved = errno;
+    cbm_mutex_lock(&srv->scratch_pending_mutex);
+    int kept = 0;
+    bool stopped = false;
+    for (int i = 0; i < srv->scratch_pending_count; i++) {
+        mcp_scratch_retry_t outcome =
+            stopped ? MCP_SCRATCH_RETRY_KEEP : mcp_scratch_retry_one(&srv->scratch_pending[i]);
+        if (outcome == MCP_SCRATCH_RETRY_DONE) {
+            continue;
+        }
+        stopped = stopped || outcome == MCP_SCRATCH_RETRY_STOP;
+        if (kept != i) {
+            srv->scratch_pending[kept] = srv->scratch_pending[i];
+        }
+        kept++;
+    }
+    srv->scratch_pending_count = kept;
+    cbm_mutex_unlock(&srv->scratch_pending_mutex);
+    errno = saved;
+}
+
+enum {
+    MCP_STALE_OWNED_AGE_S = 86400,          /* a day */
+    MCP_COMMAND_SWEEP_MAX_REMOVED = 64,     /* per run */
+    MCP_COMMAND_SWEEP_MAX_MATCHED = 4096,   /* names of our shape looked at per run */
+    MCP_COMMAND_SWEEP_MAX_LISTED = 1 << 16, /* directory entries read per run */
+    MCP_MKSTEMP_SUFFIX_LEN = 6,
+};
+
+/* `.mcp-command-` followed by exactly the six characters cbm_mkstemp fills in. */
+static bool mcp_command_output_name(const char *name) {
+    static const char prefix[] = ".mcp-command-";
+    if (strncmp(name, prefix, sizeof(prefix) - SKIP_ONE) != 0) {
+        return false;
+    }
+    const char *suffix = name + sizeof(prefix) - SKIP_ONE;
+    for (int i = 0; i < MCP_MKSTEMP_SUFFIX_LEN; i++) {
+        if (!isalnum((unsigned char)suffix[i])) {
+            return false;
+        }
+    }
+    return suffix[MCP_MKSTEMP_SUFFIX_LEN] == '\0';
+}
+
+/* Command outputs of earlier processes (a crash, a kill, a delete that failed):
+ * regular files of exactly our name shape in the private `<cache>/logs`, older
+ * than a day relative to `now_s`. Nothing is followed, an unknown time (<= 0)
+ * keeps the file, and one run removes at most `max_removed`. Returns how many
+ * went. Only ever pointed at the private cache folder, never at TEMP. */
+int cbm_mcp_sweep_stale_command_outputs(const char *logs_dir, int64_t now_s, int max_removed) {
+    cbm_dir_t *handle = logs_dir && logs_dir[0] ? cbm_opendir(logs_dir) : NULL;
+    if (!handle) {
+        return 0;
+    }
+    int removed = 0;
+    int matched = 0;
+    int listed = 0;
+    cbm_dirent_t *entry;
+    while (removed < max_removed && matched < MCP_COMMAND_SWEEP_MAX_MATCHED &&
+           listed++ < MCP_COMMAND_SWEEP_MAX_LISTED && (entry = cbm_readdir(handle)) != NULL) {
+        if (!mcp_command_output_name(entry->name)) {
+            continue;
+        }
+        matched++;
+        char path[CBM_SZ_2K];
+        cbm_path_info_t info;
+        int written = snprintf(path, sizeof(path), "%s/%s", logs_dir, entry->name);
+        if (written <= 0 || written >= (int)sizeof(path) ||
+            cbm_path_info_utf8(path, &info) != CBM_PATH_INFO_OK || !info.is_regular ||
+            info.is_symlink || info.mtime_ns <= 0 ||
+            now_s - info.mtime_ns / (int64_t)CBM_NSEC_PER_SEC < MCP_STALE_OWNED_AGE_S) {
+            continue;
+        }
+        errno = 0;
+        removed += cbm_unlink(path) == 0 ? 1 : 0;
+    }
+    cbm_closedir(handle);
+    return removed;
+}
+
+static atomic_bool mcp_command_outputs_swept = ATOMIC_VAR_INIT(false);
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Test builds sweep only a folder a test names; never the real cache. */
+static char mcp_command_sweep_dir_for_test[CBM_SZ_1K];
+#endif
+
+/* Once per process, at the first server: the private cache's logs folder, if a
+ * cache folder resolves. No request is running yet, so no deadline is spent. */
+static void mcp_sweep_command_outputs_once(void) {
+    bool expected = false;
+    if (!atomic_compare_exchange_strong(&mcp_command_outputs_swept, &expected, true)) {
+        return;
+    }
+    char logs[CBM_SZ_1K];
+#ifdef CBM_ENABLE_TEST_SEAMS
+    snprintf(logs, sizeof(logs), "%s", mcp_command_sweep_dir_for_test);
+#else
+    const char *cache = cbm_resolve_cache_dir();
+    int written = cache && cache[0] ? snprintf(logs, sizeof(logs), "%s/logs", cache) : 0;
+    if (written <= 0 || written >= (int)sizeof(logs)) {
+        return;
+    }
+#endif
+    int removed = cbm_mcp_sweep_stale_command_outputs(logs, (int64_t)time(NULL),
+                                                      MCP_COMMAND_SWEEP_MAX_REMOVED);
+    if (removed > 0) {
+        char count[CBM_SZ_32];
+        snprintf(count, sizeof(count), "%d", removed);
+        cbm_log_info("mcp.stale_command_outputs_swept", "count", count);
+    }
+}
+
 /* Anchored cleanup: removes both scratch files and the private directory. Safe
  * to call more than once and on any partially-initialised scratch, so every
  * exit from handle_search_code can call it unconditionally. rmdir succeeding is
- * itself the proof nothing was left inside. */
-static void search_scratch_close(search_scratch_t *scratch) {
+ * itself the proof nothing was left inside.
+ *
+ * On Windows a killed PowerShell scan can still hold the file list it streams:
+ * Get-Content shares read and write, not delete, and a killed process closes
+ * its handles only after its Job stops counting it. The folder then cannot go
+ * yet; `srv` keeps it and retries at the next search and at free instead of
+ * leaving it in TEMP (mcp_scratch_defer). */
+static void search_scratch_close(cbm_mcp_server_t *srv, search_scratch_t *scratch) {
+    int saved = errno;
     if (scratch->filelist) {
         (void)fclose(scratch->filelist);
         scratch->filelist = NULL;
     }
+    char pattern_path[sizeof(scratch->pattern_path)];
+    char filelist_path[sizeof(scratch->filelist_path)];
+    char scan_path[sizeof(scratch->scan_path)];
+    snprintf(pattern_path, sizeof(pattern_path), "%s", scratch->pattern_path);
+    snprintf(filelist_path, sizeof(filelist_path), "%s", scratch->filelist_path);
+    snprintf(scan_path, sizeof(scan_path), "%s", scratch->scan_path);
+    if (scratch->scan_path[0] != '\0') {
+        (void)mcp_unlink_owned(scratch->scan_path, "search scan output");
+        scratch->scan_path[0] = '\0';
+    }
     if (scratch->pattern_path[0] != '\0') {
-        (void)cbm_unlink(scratch->pattern_path);
+        (void)mcp_unlink_owned(scratch->pattern_path, "search pattern");
         scratch->pattern_path[0] = '\0';
     }
     if (scratch->filelist_path[0] != '\0') {
-        (void)cbm_unlink(scratch->filelist_path);
+        (void)mcp_unlink_owned(scratch->filelist_path, "search file list");
         scratch->filelist_path[0] = '\0';
     }
     if (scratch->dir[0] != '\0') {
-        (void)cbm_rmdir(scratch->dir);
+        if (!mcp_rmdir_owned(scratch->dir, "search scratch folder") && srv) {
+            mcp_scratch_defer(srv, scratch, pattern_path, filelist_path, scan_path);
+        }
         scratch->dir[0] = '\0';
     }
+    errno = saved;
 }
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+void cbm_mcp_server_scratch_close_for_test(cbm_mcp_server_t *srv, const char *dir,
+                                           const char *pattern_path, const char *filelist_path,
+                                           const char *scan_path) {
+    search_scratch_t scratch = {0};
+    snprintf(scratch.scan_path, sizeof(scratch.scan_path), "%s", scan_path ? scan_path : "");
+    snprintf(scratch.dir, sizeof(scratch.dir), "%s", dir ? dir : "");
+    snprintf(scratch.pattern_path, sizeof(scratch.pattern_path), "%s",
+             pattern_path ? pattern_path : "");
+    snprintf(scratch.filelist_path, sizeof(scratch.filelist_path), "%s",
+             filelist_path ? filelist_path : "");
+    search_scratch_close(srv, &scratch);
+}
+
+void cbm_mcp_set_scan_delete_failures_for_test(int count) {
+    atomic_store(&mcp_scan_delete_failures_for_test, count);
+}
+
+void cbm_mcp_set_scratch_file_errno_for_test(int error) {
+    atomic_store(&mcp_scratch_file_errno_for_test, error);
+}
+
+void cbm_mcp_set_command_sweep_dir_for_test(const char *logs_dir) {
+    snprintf(mcp_command_sweep_dir_for_test, sizeof(mcp_command_sweep_dir_for_test), "%s",
+             logs_dir ? logs_dir : "");
+    atomic_store(&mcp_command_outputs_swept, false);
+}
+
+int cbm_mcp_server_scratch_pending_for_test(cbm_mcp_server_t *srv) {
+    cbm_mutex_lock(&srv->scratch_pending_mutex);
+    int count = srv->scratch_pending_count;
+    cbm_mutex_unlock(&srv->scratch_pending_mutex);
+    return count;
+}
+
+void cbm_mcp_server_scratch_retry_for_test(cbm_mcp_server_t *srv) {
+    mcp_scratch_retry_pending(srv);
+}
+#endif
 
 /* ── In-process content scan ────────────────────────────────────────
  * search_code used to hand the scoped file list to `xargs sh grep` on POSIX and
@@ -19078,6 +19411,7 @@ int cbm_mcp_search_scan_for_test(cbm_mcp_server_t *srv, const char *filelist_pat
  * everything already created is removed before returning. */
 static bool search_scratch_open(search_scratch_t *scratch, const char *parent,
                                 const char *pattern) {
+    scratch->scan_path[0] = '\0';
     scratch->dir[0] = '\0';
     scratch->pattern_path[0] = '\0';
     scratch->filelist_path[0] = '\0';
@@ -19092,20 +19426,20 @@ static bool search_scratch_open(search_scratch_t *scratch, const char *parent,
     FILE *pattern_file = search_scratch_file(scratch->dir, "pat", scratch->pattern_path,
                                              sizeof(scratch->pattern_path));
     if (!pattern_file) {
-        search_scratch_close(scratch);
+        search_scratch_close(NULL, scratch);
         return false;
     }
     bool ok = fprintf(pattern_file, "%s\n", pattern) >= 0;
     ok = fclose(pattern_file) == 0 && ok;
     if (!ok) {
-        search_scratch_close(scratch);
+        search_scratch_close(NULL, scratch);
         return false;
     }
 
     scratch->filelist = search_scratch_file(scratch->dir, "files", scratch->filelist_path,
                                             sizeof(scratch->filelist_path));
     if (!scratch->filelist) {
-        search_scratch_close(scratch);
+        search_scratch_close(NULL, scratch);
         return false;
     }
     return true;
@@ -19179,16 +19513,15 @@ static char *search_code_timeout_result(void) {
     return result ? result : heap_strdup(fallback);
 }
 
-static char *search_code_scan_error(search_scratch_t *scratch, const char *output_path,
-                                    bool has_path_filter, cbm_regex_t *path_regex, char *root_path,
-                                    char *pattern, char *project, char *file_pattern,
-                                    mcp_scan_cause_t cause, const char *message) {
-    if (output_path && output_path[0] && cbm_unlink(output_path) != 0 && errno != ENOENT) {
-        /* A file left here stays in the user's cache: say which one. */
-        cbm_log_warn("search_code.output_unlink_fail", "path", output_path, "error",
-                     strerror(errno));
+static char *search_code_scan_error(cbm_mcp_server_t *srv, search_scratch_t *scratch,
+                                    const char *output_path, bool has_path_filter,
+                                    cbm_regex_t *path_regex, char *root_path, char *pattern,
+                                    char *project, char *file_pattern, mcp_scan_cause_t cause,
+                                    const char *message) {
+    if (strcmp(output_path, scratch->scan_path) != 0) {
+        (void)mcp_unlink_owned(output_path, "search output");
     }
-    search_scratch_close(scratch);
+    search_scratch_close(srv, scratch);
     if (has_path_filter) {
         cbm_regfree(path_regex);
     }
@@ -19432,6 +19765,9 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     }
 
     /* ── Phase 1: Grep scan ──────────────────────────────────── */
+    /* Folders an earlier close could not remove go first, before the scan's
+     * deadline clock starts. */
+    mcp_scratch_retry_pending(srv);
     uint64_t scan_budget_ms = srv->search_scan_timeout_override_set
                                   ? srv->search_scan_timeout_override_ms
                                   : MCP_SEARCH_SCAN_TIMEOUT_MS;
@@ -19444,11 +19780,12 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
     const char *scratch_parent =
         srv->search_scratch_dir_override ? srv->search_scratch_dir_override : cbm_tmpdir();
     if (!search_scratch_open(&scratch, scratch_parent, pattern)) {
+        int open_errno = errno; /* the cause, before any other call can replace it */
         bool scan_cancelled = mcp_request_cancelled(srv);
         bool scan_timed_out = cbm_now_ms() >= scan_deadline_ms;
         char errmsg[CBM_SZ_256];
         snprintf(errmsg, sizeof(errmsg), "search failed: cannot create temp file (%s)",
-                 strerror(errno));
+                 strerror(open_errno));
         if (has_path_filter) {
             cbm_regfree(&path_regex);
         }
@@ -19513,7 +19850,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
          * Skip the grep subprocess: xargs on an empty filelist is
          * platform-dependent (GNU execs grep once with no operands, BSD
          * skips), and the post-grep filter would drop every hit anyway. */
-        search_scratch_close(&scratch);
+        search_scratch_close(srv, &scratch);
     } else if (scan_ok) {
         char cmd[CBM_SZ_4K];
         cbm_search_code_build_grep_cmd(cmd, sizeof(cmd), use_regex, scoped, file_pattern, tmpfile,
@@ -19546,10 +19883,13 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
                 scan_cause = MCP_SCAN_CANCELLED;
             } else if (scan_deadline_latched || cbm_now_ms() >= scan_deadline_ms) {
                 scan_cause = MCP_SCAN_DEADLINE;
-            } else if (!(scan_out = search_scratch_file(scratch.dir, "scan", output_path,
-                                                        sizeof(output_path)))) {
+            } else if (!(scan_out = search_scratch_file(scratch.dir, "scan", scratch.scan_path,
+                                                        sizeof(scratch.scan_path)))) {
                 scan_cause = MCP_SCAN_COMMAND_FAILURE;
             } else {
+                /* The scratch owns this file (search_scratch_close), so a folder
+                 * that cannot go yet is retried with it. */
+                snprintf(output_path, sizeof(output_path), "%s", scratch.scan_path);
                 scan_cause = search_scan_in_process(srv, filelist, pattern, use_regex, scan_out,
                                                     scan_output_limit, scan_deadline_ms);
             }
@@ -19601,7 +19941,7 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
         }
         if (scan_cause != MCP_SCAN_SUCCESS) {
             free_search_results(sr, sr_count);
-            return search_code_scan_error(&scratch, output_path, has_path_filter, &path_regex,
+            return search_code_scan_error(srv, &scratch, output_path, has_path_filter, &path_regex,
                                           root_path, pattern, project, file_pattern, scan_cause,
                                           scan_message);
         }
@@ -19611,17 +19951,20 @@ static char *handle_search_code(cbm_mcp_server_t *srv, const char *args) {
             &sr_cap, &raw, raw_offset, raw_limit, &raw_count, &raw_stored_count, &raw_cap,
             &raw_content_truncated, &gm_count);
         (void)fclose(fp);
-        (void)cbm_unlink(output_path);
-        /* Both scratch files and the private directory go here — unlike the old
-         * code, the file list is removed even when the scan was not scoped. */
-        search_scratch_close(&scratch);
+        if (strcmp(output_path, scratch.scan_path) != 0) {
+            (void)mcp_unlink_owned(output_path, "search output");
+        }
+        /* The scratch files (with the in-process scan output) and the private
+         * directory go here; unlike the old code, the file list is removed even
+         * when the scan was not scoped. */
+        search_scratch_close(srv, &scratch);
     }
     if (metrics.include_phase_timings) {
         metrics.scan_ms = cbm_now_ms() - scan_t0;
     }
 
     if (!scan_ok) {
-        search_scratch_close(&scratch);
+        search_scratch_close(srv, &scratch);
         free_search_results(sr, sr_count);
         free_grep_matches(raw, raw_stored_count);
         free(root_path);
@@ -19980,7 +20323,7 @@ static mcp_scan_cause_t mcp_run_shell_command_cancellable_bounded(
         pre_spawn_cause = mcp_scan_pre_spawn_cause(srv, output_path, output_limit, deadline_ms,
                                                    deadline_enabled, &cancellation_latched,
                                                    &deadline_latched, &output_limit_latched);
-        (void)cbm_unlink(output_path);
+        (void)mcp_unlink_owned(output_path, "command output");
         output_path[0] = '\0';
         result_out->tree_quiesced = true;
         return pre_spawn_cause != MCP_SCAN_SUCCESS ? pre_spawn_cause : MCP_SCAN_COMMAND_FAILURE;
@@ -20014,7 +20357,7 @@ static mcp_scan_cause_t mcp_run_shell_command_cancellable_bounded(
         pre_spawn_cause = mcp_scan_pre_spawn_cause(srv, output_path, output_limit, deadline_ms,
                                                    deadline_enabled, &cancellation_latched,
                                                    &deadline_latched, &output_limit_latched);
-        (void)cbm_unlink(output_path);
+        (void)mcp_unlink_owned(output_path, "command output");
         output_path[0] = '\0';
         result_out->tree_quiesced = true;
         return pre_spawn_cause != MCP_SCAN_SUCCESS ? pre_spawn_cause : MCP_SCAN_COMMAND_FAILURE;
@@ -20232,7 +20575,7 @@ static mcp_scan_cause_t mcp_run_search_scan_argv(cbm_mcp_server_t *srv, bool use
     }
     FILE *out = cbm_fopen(output_path, "wb");
     if (!out) {
-        (void)cbm_unlink(output_path);
+        (void)mcp_unlink_owned(output_path, "command output");
         output_path[0] = '\0';
         return MCP_SCAN_COMMAND_FAILURE;
     }
@@ -20244,7 +20587,7 @@ static mcp_scan_cause_t mcp_run_search_scan_argv(cbm_mcp_server_t *srv, bool use
         scan_cause = MCP_SCAN_COMMAND_FAILURE;
     }
     if (scan_cause != MCP_SCAN_SUCCESS) {
-        (void)cbm_unlink(output_path);
+        (void)mcp_unlink_owned(output_path, "command output");
         output_path[0] = '\0';
     }
     return scan_cause;
@@ -20788,7 +21131,7 @@ static bool detect_git_first_line(cbm_mcp_server_t *srv, const char *command, ch
         (void)fclose(fp);
     }
     if (output_path[0]) {
-        (void)cbm_unlink(output_path);
+        (void)mcp_unlink_owned(output_path, "command output");
     }
     size_t length = read ? strlen(out) : 0;
     /* A line that filled the buffer without its newline was truncated. */
@@ -21498,7 +21841,7 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
         (void)fclose(resolve_fp);
     }
     if (resolve_output_path[0]) {
-        (void)cbm_unlink(resolve_output_path);
+        (void)mcp_unlink_owned(resolve_output_path, "detect_changes output");
     }
     if (resolve_cancelled || resolve_run != 0 || resolve_result.exit_code != 0 || resolve_oom ||
         !head_oid[0] || !base_oid[0] || !git_prefix_valid) {
@@ -21576,7 +21919,7 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
     }
     free(mb_record);
     if (mb_output_path[0]) {
-        (void)cbm_unlink(mb_output_path);
+        (void)mcp_unlink_owned(mb_output_path, "detect_changes output");
     }
     if (mb_cancelled || mb_run != 0 || mb_result.exit_code != 0 || mb_oom || !merge_base[0]) {
         free(direction);
@@ -21649,7 +21992,7 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
         (void)fclose(diff_fp);
     }
     if (diff_output_path[0]) {
-        (void)cbm_unlink(diff_output_path);
+        (void)mcp_unlink_owned(diff_output_path, "detect_changes output");
     }
     if (diff_cancelled || diff_run != 0 || diff_result.exit_code != 0 || !diff_output_opened ||
         changed_path_oom || changed_path_malformed) {
@@ -21738,7 +22081,7 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
         (void)fclose(status_fp);
     }
     if (status_output_path[0]) {
-        (void)cbm_unlink(status_output_path);
+        (void)mcp_unlink_owned(status_output_path, "detect_changes output");
     }
     if (status_cancelled || status_run != 0 || status_result.exit_code != 0 ||
         !status_output_opened || changed_path_oom || changed_path_malformed) {
@@ -21932,7 +22275,7 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
             (void)fclose(hfp);
         }
         if (hunk_output_path[0]) {
-            (void)cbm_unlink(hunk_output_path);
+            (void)mcp_unlink_owned(hunk_output_path, "detect_changes output");
         }
         /* Hunk parsing is deliberately best-effort, but path collection is not.
          * Seed after both are complete so every exact path uses the same scoping
