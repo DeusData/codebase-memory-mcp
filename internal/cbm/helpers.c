@@ -1,6 +1,6 @@
 #include "helpers.h"
-#include "arena.h" // CBMArena, cbm_arena_alloc/strdup/strndup/sprintf
-#include "cbm.h"   // CBMExtractCtx, CBMLanguage, CBM_LANG_*, EFCEntry, EFC_SIZE
+#include "foundation/arena.h" // CBMArena, cbm_arena_alloc/strdup/strndup/sprintf
+#include "cbm.h"              // CBMExtractCtx, CBMLanguage, CBM_LANG_*, EFCEntry, EFC_SIZE
 #include "lang_specs.h"
 #include "tree_sitter/api.h" // TSNode, ts_node_*
 #include "foundation/constants.h"
@@ -503,6 +503,79 @@ bool cbm_scala_is_companion_object(CBMExtractCtx *ctx, TSNode node, TSNode scope
         kind = scc_answer(t, node);
     }
     return kind == SCC_COMPANION;
+}
+
+int cbm_csharp_type_arity(TSNode node) {
+    TSNode tps = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
+    if (ts_node_is_null(tps)) {
+        tps = cbm_find_child_by_kind(node, "type_parameter_list");
+    }
+    int arity = 0;
+    uint32_t tpc = ts_node_is_null(tps) ? 0 : ts_node_named_child_count(tps);
+    for (uint32_t t = 0; t < tpc; t++) {
+        arity += strcmp(ts_node_type(ts_node_named_child(tps, t)), "type_parameter") == 0;
+    }
+    return arity;
+}
+
+size_t cbm_csharp_plain_base_len(const char *base) {
+    const char *tick = base ? strrchr(base, '`') : NULL;
+    if (!tick || tick == base) {
+        return 0;
+    }
+    const char *digits = tick + SKIP_ONE;
+    size_t n = strspn(digits, "0123456789");
+    return n > 0 && digits[n] == '\0' ? (size_t)(tick - base) : 0;
+}
+
+/* The type arguments `<...>` opening at `lt`: their count (the first, then one
+ * per top-level comma) into *arity; returns the character after the matching `>`, or the end of
+ * the text when it is unbalanced. */
+static const char *csharp_skip_type_args(const char *lt, int *arity) {
+    int depth = 0;
+    *arity = 0;
+    for (const char *p = lt; *p; p++) {
+        if (*p == '<' || *p == '(' || *p == '[') {
+            *arity += depth == 0; /* the opening `<`: the first argument */
+            depth++;
+        } else if (*p == '>' || *p == ')' || *p == ']') {
+            if (--depth == 0) {
+                return p + SKIP_ONE;
+            }
+        } else if (*p == ',' && depth == SKIP_ONE) {
+            (*arity)++;
+        }
+    }
+    return lt + strlen(lt);
+}
+
+const char *cbm_csharp_arity_name(CBMArena *a, const char *text) {
+    if (!text || !strchr(text, '<')) {
+        return text;
+    }
+    /* A closed `<T>` (3 characters) becomes "`1" (2), so the result is never
+     * longer; an unclosed trailing `<` could be, and gives NULL below. */
+    size_t cap = strlen(text) + SKIP_ONE;
+    char *out = (char *)cbm_arena_alloc(a, cap);
+    if (!out) {
+        return NULL;
+    }
+    size_t w = 0;
+    for (const char *p = text; *p;) {
+        if (*p != '<') {
+            out[w++] = *p++;
+            continue;
+        }
+        int arity = 0;
+        p = csharp_skip_type_args(p, &arity);
+        int n = snprintf(out + w, cap - w, "`%d", arity);
+        if (n < 0 || (size_t)n >= cap - w) {
+            return NULL;
+        }
+        w += (size_t)n;
+    }
+    out[w] = '\0';
+    return out;
 }
 
 const char *cbm_scala_object_qn(CBMExtractCtx *ctx, TSNode node, TSNode scope,

@@ -297,6 +297,72 @@ TEST(cslsp_list_add_resolved) {
     PASS();
 }
 
+/* ── 13b. A framework generic base the seed knows by its plain name
+ *         (List<T> is System.Collections.Generic.List) gives member lookup,
+ *         written short or qualified (#3357) ── */
+
+TEST(cslsp_generic_framework_base_member_lookup) {
+    const char *src = "using System.Collections.Generic;\n"
+                      "class Order { }\n"
+                      "class Orders : List<Order> {\n"
+                      "    public void Fill() { Add(new Order()); }\n"
+                      "}\n"
+                      "class Orders2 : System.Collections.Generic.List<Order> {\n"
+                      "    public void Fill2() { Add(new Order()); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Orders.Fill", "List.Add") >= 0);
+    ASSERT(require_resolved(r, "Orders2.Fill2", "List.Add") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* ── 13c. The arity is part of a project type's identity: Repo<int> never
+ *         names a non-generic project Repo, so nothing is inherited from it
+ *         (#3357) ── */
+
+TEST(cslsp_generic_base_never_names_plain_project_type) {
+    const char *src = "class Repo { public void Find() { } }\n"
+                      "class Orders : Repo<int> {\n"
+                      "    public void Q() { Find(); }\n"
+                      "}\n"
+                      "class User {\n"
+                      "    public void R(Repo<int> r) { r.Find(); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int inherited = find_resolved(r, "Orders.Q", "Repo.Find");
+    int typed = find_resolved(r, "User.R", "Repo.Find");
+    if (inherited >= 0 || typed >= 0) {
+        printf("  bound through Repo<int>: inherited=%d typed=%d\n", inherited, typed);
+    }
+    ASSERT(inherited < 0);
+    ASSERT(typed < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* ── 13d. A generic alias target keeps its arity: `using X = Y<int>;` names
+ *         Y`1, never a non-generic project Y (#3357) ── */
+
+TEST(cslsp_generic_alias_target_keeps_arity) {
+    const char *src = "using X = Demo.Y<int>;\n"
+                      "namespace Demo {\n"
+                      "    class Y<T> { public void M() { } }\n"
+                      "    class Y { public void M() { } }\n"
+                      "    class A : X {\n"
+                      "        public void Q() { M(); }\n"
+                      "    }\n"
+                      "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "A.Q", "Y`1.M") >= 0);
+    ASSERT(find_resolved(r, "A.Q", ".Y.M") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── 14. Linq extension method dispatch ───────────────────────── */
 
 TEST(cslsp_linq_extension) {
@@ -1529,6 +1595,9 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_using_alias);
     RUN_TEST(cslsp_generic_list_foreach);
     RUN_TEST(cslsp_list_add_resolved);
+    RUN_TEST(cslsp_generic_framework_base_member_lookup);
+    RUN_TEST(cslsp_generic_base_never_names_plain_project_type);
+    RUN_TEST(cslsp_generic_alias_target_keeps_arity);
     RUN_TEST(cslsp_linq_extension);
     RUN_TEST(cslsp_property_chain);
     RUN_TEST(cslsp_auto_property_field);

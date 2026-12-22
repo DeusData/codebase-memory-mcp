@@ -542,12 +542,14 @@ static const inherit_case_t csharp_cases[] = {
      {"BackgroundService", "IWorker", "IDisposable", NULL},
      {":", NULL},
      3},
-    /* ── generic base ────────────────────────────────────────────── */
+    /* ── generic base: recorded with its arity (#3357), the form a generic
+     * type's QN carries; consumers fall back to the plain name for a base
+     * that is no project type of that arity ─────────────────────────── */
     {CBM_LANG_CSHARP,
      "Svc.cs",
      "public class OrderList : List<Order> { }",
      "OrderList",
-     {"List", NULL},
+     {"List`1", NULL},
      {":", NULL},
      1},
     /* ── generic base + interface ────────────────────────────────── */
@@ -555,7 +557,7 @@ static const inherit_case_t csharp_cases[] = {
      "Svc.cs",
      "public class Stack<T> : Collection<T>, IStack<T> { }",
      "Stack",
-     {"Collection", "IStack", NULL},
+     {"Collection`1", "IStack`1", NULL},
      {":", NULL},
      2},
     /* ── interface extends two interfaces ────────────────────────── */
@@ -614,7 +616,7 @@ static const inherit_case_t csharp_cases[] = {
      "Svc.cs",
      "public struct Point : IEquatable<Point> { public bool Equals(Point other) => true; }",
      "Point",
-     {"IEquatable", NULL},
+     {"IEquatable`1", NULL},
      {":", NULL},
      1},
     /* ── class with four interfaces ──────────────────────────────── */
@@ -662,7 +664,7 @@ static const inherit_case_t csharp_cases[] = {
      "Svc.cs",
      "public class Repo<T> : BaseRepo<T>, IRepo<T> where T : class { }",
      "Repo",
-     {"BaseRepo", "IRepo", NULL},
+     {"BaseRepo`1", "IRepo`1", NULL},
      {":", "where", NULL},
      2},
     /* ── class with IDisposable + IAsyncDisposable ───────────────── */
@@ -675,6 +677,30 @@ static const inherit_case_t csharp_cases[] = {
      {"IDisposable", "IAsyncDisposable", NULL},
      {":", NULL},
      2},
+    /* ── arity per path segment (#3357): a generic outer type ────── */
+    {CBM_LANG_CSHARP,
+     "Svc.cs",
+     "public class A : Outer<int>.Inner { }",
+     "A",
+     {"Outer`1.Inner", NULL},
+     {"<", ":", NULL},
+     1},
+    /* ── arity per path segment: both levels generic ────────────── */
+    {CBM_LANG_CSHARP,
+     "Svc.cs",
+     "public class B : Outer<X, Y>.Inner<Z> { }",
+     "B",
+     {"Outer`2.Inner`1", NULL},
+     {"<", ":", NULL},
+     1},
+    /* ── arity per path segment: a namespace-qualified generic ──── */
+    {CBM_LANG_CSHARP,
+     "Svc.cs",
+     "public class C : Ns.Outer.Inner<T> { }",
+     "C",
+     {"Ns.Outer.Inner`1", NULL},
+     {"<", ":", NULL},
+     1},
 };
 
 TEST(inherit_csharp) {

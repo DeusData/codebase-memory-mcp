@@ -69,10 +69,11 @@
  *
  * Nodes. A declaration owns the node at <module>.<path> when it is the last
  * declaration of that path in its file (the extractor keeps one node per
- * qualified name and the last declaration wins, so `Foo` / `Foo<T>` in one
- * file leave one of them without a node: a graph gap, never a fallback to
- * the other). The same holds for members: overloads share one node; `Foo.X`
- * and `Foo<T>.X` share one, and it belongs to the later declaration.
+ * qualified name and the last declaration wins). A generic type's segment of
+ * the path carries its arity in the .NET metadata form, as the extractor's QN
+ * does: `Foo<T>` is `Foo`1`, so `Foo` and `Foo<T>` in one file are two paths
+ * with two nodes, and so are `Foo.X` and `Foo<T>.X`. The same holds for
+ * members: overloads share one node.
  * Operators, indexers, events, delegates, implicit and primary constructors
  * have no node at all: a reference to one that is declared is a graph gap.
  *
@@ -282,7 +283,7 @@ typedef struct {
     const char *bases;
     int arity;
     int entity;
-    int gid;                     /* types of one path in the file share it */
+    int gid;                     /* types of one path (names and arities) share it */
     const cbm_gbuf_node_t *node; /* its graph node, when it owns one */
 } cs_type_t;
 
@@ -2092,13 +2093,27 @@ static bool label_is_value(const char *l) {
                  strcmp(l, "Property") == 0 || strcmp(l, "Constant") == 0);
 }
 
+/* `name` of a type as its QN segment into `seg`: a generic type's carries its
+ * arity (`Box`1`, the extractor's emit_class_def). The segment's length, or
+ * 0 when it does not fit. */
+static size_t type_segment(const cs_type_t *ty, char *seg, size_t cap) {
+    int n = ty->arity > 0 ? snprintf(seg, cap, "%s`%d", ty->name, ty->arity)
+                          : snprintf(seg, cap, "%s", ty->name);
+    return n > 0 && (size_t)n < cap ? (size_t)n : 0;
+}
+
 /* <module>.<Outer>.<Inner> of type `t` into `buf`, its length into *len.
  * false when it does not fit: such a declaration has no node to be found. */
 static bool type_qn(const cs_file_t *f, int t, char *buf, size_t cap, size_t *len) {
+    char seg[CS_NAME_BUF + CBM_SZ_16];
     size_t ml = strlen(f->module_qn);
     size_t total = ml;
     for (int x = t; x >= 0; x = f->types[x].outer) {
-        total += strlen(f->types[x].name) + SKIP_ONE;
+        size_t sl = type_segment(&f->types[x], seg, sizeof(seg));
+        if (sl == 0) {
+            return false;
+        }
+        total += sl + SKIP_ONE;
     }
     if (total >= cap) {
         return false;
@@ -2106,9 +2121,9 @@ static bool type_qn(const cs_file_t *f, int t, char *buf, size_t cap, size_t *le
     size_t w = total;
     buf[w] = '\0';
     for (int x = t; x >= 0; x = f->types[x].outer) {
-        size_t nl = strlen(f->types[x].name);
-        w -= nl;
-        memcpy(buf + w, f->types[x].name, nl);
+        size_t sl = type_segment(&f->types[x], seg, sizeof(seg));
+        w -= sl;
+        memcpy(buf + w, seg, sl);
         buf[--w] = '.';
     }
     memcpy(buf, f->module_qn, ml);
@@ -2174,9 +2189,10 @@ static void node_pass_held(cs_node_pass_t *np) {
     np->sized = held > np->sized ? held : np->sized;
 }
 
-/* The path group of every type of the file (types with one path -- `Foo` and
- * `Foo<T>`, and what is nested in them under one name -- share the node
- * <module>.<path>), and which declaration owns that node: the last one. */
+/* The path group of every type of the file (types with one path -- the parts
+ * of a partial type, and what is nested in them under one name -- share the
+ * node <module>.<path>; `Foo` and `Foo<T>` are two paths, Foo and Foo`1), and
+ * which declaration owns that node: the last one. */
 static bool assign_gids(cs_index_t *ix, cs_file_t *f, cs_node_pass_t *np) {
     if (f->ntypes > np->cap_last) {
         cbm_free(CBM_MEM_CLASS_OTHER, np->last);
@@ -2193,9 +2209,9 @@ static bool assign_gids(cs_index_t *ix, cs_file_t *f, cs_node_pass_t *np) {
     int gids = 0;
     for (int t = 0; t < f->ntypes; t++) {
         cs_type_t *ty = &f->types[t];
-        char key[CS_NAME_BUF + CBM_SZ_16];
-        snprintf(key, sizeof(key), "%d\x1f%s", ty->outer >= 0 ? f->types[ty->outer].gid : CS_NONE,
-                 ty->name);
+        char key[CS_NAME_BUF + CBM_SZ_32];
+        snprintf(key, sizeof(key), "%d\x1f%s\x1f%d",
+                 ty->outer >= 0 ? f->types[ty->outer].gid : CS_NONE, ty->name, ty->arity);
         intptr_t v = (intptr_t)cbm_ht_get(np->names, key);
         if (v > 0) {
             ty->gid = (int)(v - SKIP_ONE);
@@ -2219,8 +2235,7 @@ static bool assign_gids(cs_index_t *ix, cs_file_t *f, cs_node_pass_t *np) {
 /* The graph node of every type and member of the file that has one a
  * reference may bind. A member's node <module>.<path>.<name> belongs to the
  * last declaration of that qualified name in the file: overloads of one type
- * share it, but when `Foo` and `Foo<T>` both declare the member, the earlier
- * type's member has none of its own (the same rule as for the types). No
+ * share it (`Foo.X` and `Foo<T>.X` are two paths, Foo.X and Foo`1.X). No
  * node either where the slot holds a member of the other kind. */
 static bool bind_nodes(cs_index_t *ix, cs_file_t *f, const cbm_gbuf_t *g, cs_node_pass_t *np) {
     if (!assign_gids(ix, f, np)) {

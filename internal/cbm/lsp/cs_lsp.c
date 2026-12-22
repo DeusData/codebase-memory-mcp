@@ -490,6 +490,29 @@ static const char *cs_resolve_by_declared_namespace(CSLSPContext *ctx, const cha
  *       then `using` namespaces)
  *   9. short-name fallback, then the bare name (registry miss drops the call)
  */
+/* The whole name is an alias (`using A = X;`): the type X names. A generic X
+ * names the type of its arity (`using X = Y<int>;` is Y`1) and its plain name
+ * only a seed type, resolved like any reference with type arguments (#3357).
+ * A non-generic X binds the registered type, else through the declared
+ * namespace (a project type is registered under its path-derived QN), else
+ * stays as written. */
+static const char *cs_resolve_alias_target(CSLSPContext *ctx, const char *target) {
+    if (strchr(target, '<')) {
+        if (ctx->in_alias_target) {
+            return NULL;
+        }
+        ctx->in_alias_target = true;
+        const char *qn = cs_resolve_type_name(ctx, target);
+        ctx->in_alias_target = false;
+        return qn;
+    }
+    if (cs_lookup_type_qn(ctx, target)) {
+        return cbm_arena_strdup(ctx->arena, target);
+    }
+    const char *declared = cs_resolve_by_declared_namespace(ctx, target);
+    return declared ? declared : cbm_arena_strdup(ctx->arena, target);
+}
+
 static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw) {
     if (!raw || !*raw)
         return NULL;
@@ -576,16 +599,7 @@ static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw
         size_t alias_len = strlen(u->local_name);
         if (strncmp(bare, u->local_name, alias_len) == 0) {
             if (bare[alias_len] == '\0') {
-                /* Whole name is the alias. Strip generic args from target. */
-                char *target_bare = cs_strip_generic_args(ctx->arena, u->target_qn);
-                if (target_bare && cs_lookup_type_qn(ctx, target_bare))
-                    return target_bare;
-                /* A project type is registered under its path-derived QN, so
-                 * `using A = Ns.Type;` binds through the declared namespace. */
-                const char *declared = cs_resolve_by_declared_namespace(ctx, target_bare);
-                if (declared)
-                    return declared;
-                return cbm_arena_strdup(ctx->arena, u->target_qn);
+                return cs_resolve_alias_target(ctx, u->target_qn);
             }
             if (bare[alias_len] == '.') {
                 /* `Alias.Sub` -> `Target.Sub` */
@@ -665,41 +679,25 @@ static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw
 /* The number of type arguments a reference writes (`Box<int>` 1,
  * `Dictionary<K, Map<A, B>>` 2, `Box` 0): top-level commas of its first
  * `<..>`, plus one. */
-static int cs_type_arity(const char *raw) {
-    const char *lt = raw ? strchr(raw, '<') : NULL;
-    if (!lt)
-        return 0;
-    int depth = 0;
-    int arity = 1;
-    for (const char *p = lt; *p; p++) {
-        if (*p == '<' || *p == '(' || *p == '[')
-            depth++;
-        else if (*p == '>' || *p == ')' || *p == ']') {
-            if (--depth == 0)
-                return arity;
-        } else if (*p == ',' && depth == 1)
-            arity++;
-    }
-    return arity;
-}
-
-/* A generic type's QN and short name carry its arity (`Box`1`, extracted so
- * that `class Box` and `class Box<T>` in one file are two types). A reference
- * with N type arguments binds the arity-N type first; an unregistered generic
- * (`List<T>` of the framework) falls back to the plain name as before. */
+/* A generic type's QN and short name carry its arity per path segment
+ * (`Box`1`, `Outer`1.Inner`: extracted so that `class Box` and `class Box<T>`
+ * in one file are two types). A reference with type arguments binds that form;
+ * the arity is part of the type's identity, so its plain name may name only a
+ * seed type, which the seed knows without an arity (`List<T>` is
+ * System.Collections.Generic.List), never a project type (#3357). */
 const char *cs_resolve_type_name(CSLSPContext *ctx, const char *raw) {
-    int arity = cs_type_arity(raw);
-    if (arity > 0) {
-        char *name = cs_normalize_name(ctx->arena, raw);
-        char *bare = name ? cs_strip_generic_args(ctx->arena, name) : NULL;
-        if (bare && *bare) {
-            const char *with_arity = cbm_arena_sprintf(ctx->arena, "%s`%d", bare, arity);
-            const char *hit = with_arity ? cs_resolve_type_name_plain(ctx, with_arity) : NULL;
-            if (hit && strchr(hit, '`') && cs_lookup_type_qn(ctx, hit))
-                return hit;
-        }
+    if (!raw || !strchr(raw, '<')) {
+        return cs_resolve_type_name_plain(ctx, raw);
     }
-    return cs_resolve_type_name_plain(ctx, raw);
+    char *name = cs_normalize_name(ctx->arena, raw);
+    const char *with_arity = name ? cbm_csharp_arity_name(ctx->arena, name) : NULL;
+    const char *hit = with_arity ? cs_resolve_type_name_plain(ctx, with_arity) : NULL;
+    if (hit && strchr(hit, '`') && cs_lookup_type_qn(ctx, hit)) {
+        return hit;
+    }
+    const char *plain = cs_resolve_type_name_plain(ctx, raw);
+    const CBMRegisteredType *rt = plain ? cs_lookup_type_qn(ctx, plain) : NULL;
+    return rt && !rt->is_seed ? NULL : plain;
 }
 
 /* The short name a type registers under: its QN's last segment when that
@@ -708,6 +706,57 @@ static const char *cs_registered_short_name(const char *qn, const char *name) {
     const char *dot = qn ? strrchr(qn, '.') : NULL;
     const char *tail = dot ? dot + 1 : qn;
     return tail && strchr(tail, '`') ? tail : name;
+}
+
+/* A seed type (stdlib, frameworks): the seed knows a generic type by its plain
+ * name, without an arity. */
+static bool cs_is_seed_type(CSLSPContext *ctx, const char *qn) {
+    const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, qn);
+    return rt && rt->is_seed;
+}
+
+/* `base` (as recorded) names `name`: exactly, or, for a seed type only, by its
+ * plain form. A generic base is recorded with its arity (`List<Order>` is
+ * List`1); the arity is part of a project type's identity, while the seed and
+ * the extension receivers know a framework type as List. */
+static bool cs_base_names(CSLSPContext *ctx, const char *base, const char *name) {
+    if (strcmp(base, name) == 0) {
+        return true;
+    }
+    size_t len = cbm_csharp_plain_base_len(base);
+    return len > 0 && strlen(name) == len && strncmp(base, name, len) == 0 &&
+           cs_is_seed_type(ctx, name);
+}
+
+/* No project type of a base's arity: its plain name is asked next when that
+ * names a seed type (`System.Collections.Generic.List` for its List`1), while
+ * the frontier has room. Never a project type: the arity is its identity. */
+static void cs_frontier_push_plain(CSLSPContext *ctx, const char *parent, const char **frontier,
+                                   int *count) {
+    size_t len = cbm_csharp_plain_base_len(parent);
+    if (len == 0 || *count >= CS_LSP_PARENT_WALK_MAX) {
+        return;
+    }
+    const char *plain = cbm_arena_strndup(ctx->arena, parent, len);
+    if (plain && cs_is_seed_type(ctx, plain)) {
+        frontier[(*count)++] = plain;
+    }
+}
+
+/* A TEMPLATE extension receiver (IEnumerable<T>) matches when the receiver
+ * type, or one of its bases, shares the template name. */
+static bool cs_template_receiver_matches(CSLSPContext *ctx, const char *receiver_qn,
+                                         const char *tn) {
+    if (!tn) {
+        return false;
+    }
+    const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, receiver_qn);
+    for (int j = 0; rt && rt->embedded_types && rt->embedded_types[j]; j++) {
+        if (cs_base_names(ctx, rt->embedded_types[j], tn)) {
+            return true;
+        }
+    }
+    return strcmp(receiver_qn, tn) == 0;
 }
 
 /* Other top-level declarations of the type `t` names: same simple name, same
@@ -734,6 +783,16 @@ static int cs_namespace_twins(CSLSPContext *ctx, const CBMRegisteredType *t,
         out[n++] = c;
     }
     return n;
+}
+
+/* The C# seed (stdlib, test frameworks), its types marked is_seed: a reference
+ * with type arguments falls back to its plain name only for a seed type. */
+static void cs_register_seed(CBMTypeRegistry *reg, CBMArena *arena) {
+    int first = reg->type_count;
+    cbm_csharp_stdlib_register(reg, arena);
+    for (int i = first; i < reg->type_count; i++) {
+        reg->types[i].is_seed = true;
+    }
 }
 
 /* Look up a method on a type, walking inheritance chain. */
@@ -796,8 +855,10 @@ const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn
             return f;
 
         const CBMRegisteredType *next = cs_lookup_type_qn(ctx, parent);
-        if (!next)
+        if (!next) {
+            cs_frontier_push_plain(ctx, parent, frontier, &frontier_count);
             continue;
+        }
         if (next->embedded_types) {
             for (int i = 0; next->embedded_types[i] && frontier_count < CS_LSP_PARENT_WALK_MAX;
                  i++) {
@@ -908,25 +969,16 @@ static const CBMRegisteredFunc *cs_lookup_extension(CSLSPContext *ctx, const cha
             const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, receiver_qn);
             if (rt && rt->embedded_types && !match) {
                 for (int j = 0; rt->embedded_types[j]; j++) {
-                    if (strcmp(rt->embedded_types[j], first->data.named.qualified_name) == 0) {
+                    if (cs_base_names(ctx, rt->embedded_types[j],
+                                      first->data.named.qualified_name)) {
                         match = true;
                         break;
                     }
                 }
             }
         } else if (first->kind == CBM_TYPE_TEMPLATE) {
-            const char *tn = first->data.template_type.template_name;
-            const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, receiver_qn);
-            if (rt && rt->embedded_types) {
-                for (int j = 0; rt->embedded_types[j]; j++) {
-                    if (strcmp(rt->embedded_types[j], tn) == 0) {
-                        match = true;
-                        break;
-                    }
-                }
-            }
-            if (!match && strcmp(receiver_qn, tn) == 0)
-                match = true;
+            match = cs_template_receiver_matches(ctx, receiver_qn,
+                                                 first->data.template_type.template_name);
         }
         if (!match)
             continue;
@@ -2820,9 +2872,9 @@ static void cs_process_type_decl(CSLSPContext *ctx, TSNode node) {
                 char *t = cs_node_text(ctx, c);
                 if (!t)
                     continue;
-                /* Strip generic args for QN resolution. */
-                char *bare = cs_strip_generic_args(ctx->arena, t);
-                const char *qn = cs_resolve_type_name(ctx, bare ? bare : t);
+                /* With its type arguments: `Base<T>` binds the arity-1 type
+                 * (Base`1) first, the plain name after (#3357). */
+                const char *qn = cs_resolve_type_name(ctx, t);
                 if (!qn)
                     continue;
                 /* Heuristic: first base whose registry says is_interface=true
@@ -3851,7 +3903,7 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     cbm_registry_init(&reg, arena);
 
     /* Phase A: stdlib. */
-    cbm_csharp_stdlib_register(&reg, arena);
+    cs_register_seed(&reg, arena);
 
     const char *module_qn = result->module_qn;
 
@@ -4148,7 +4200,7 @@ CBMTypeRegistry *cbm_cs_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, i
     if (!reg)
         return NULL;
     cbm_registry_init(reg, arena);
-    cbm_csharp_stdlib_register(reg, arena);
+    cs_register_seed(reg, arena);
     /* Two-phase registration, same fix as the Java builder: func registration
      * parses signatures, and type-name qualification does registry lookups
      * that are LINEAR scans until finalize builds the hash buckets — one
@@ -4232,7 +4284,7 @@ void cbm_run_cs_lsp_cross(CBMArena *arena, const char *source, int source_len,
 
     CBMTypeRegistry reg;
     cbm_registry_init(&reg, arena);
-    cbm_csharp_stdlib_register(&reg, arena);
+    cs_register_seed(&reg, arena);
     cs_register_lsp_defs(arena, &reg, defs, def_count);
 
     /* Parse if needed. */

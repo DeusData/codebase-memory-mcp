@@ -1518,15 +1518,7 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
      * it (extract_defs.c emit_class_def); the two must agree or the type's
      * calls source to no node. */
     if (ctx->language == CBM_LANG_CSHARP) {
-        TSNode tps = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
-        if (ts_node_is_null(tps)) {
-            tps = cbm_find_child_by_kind(node, "type_parameter_list");
-        }
-        int arity = 0;
-        uint32_t tpc = ts_node_is_null(tps) ? 0 : ts_node_named_child_count(tps);
-        for (uint32_t t = 0; t < tpc; t++) {
-            arity += strcmp(ts_node_type(ts_node_named_child(tps, t)), "type_parameter") == 0;
-        }
+        int arity = cbm_csharp_type_arity(node);
         if (arity > 0) {
             name = cbm_arena_sprintf(ctx->arena, "%s`%d", name, arity);
             if (!name) {

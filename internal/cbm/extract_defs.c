@@ -4895,31 +4895,10 @@ static const char *extract_csharp_base_child_text(CBMArena *a, TSNode bc, const 
             text = cbm_node_text(a, inner, source);
         }
     }
-    if (text && text[0]) {
-        char *angle = strchr(text, '<');
-        if (angle) {
-            /* A generic base keeps its arity (`Box<string>` -> Box`1), the form
-             * a generic type's QN carries (emit_class_def), so `: Box<T>` and
-             * `: Box` name two types. */
-            int depth = 0;
-            int arity = 1;
-            for (const char *p = angle; *p; p++) {
-                if (*p == '<' || *p == '(' || *p == '[') {
-                    depth++;
-                } else if (*p == '>' || *p == ')' || *p == ']') {
-                    if (--depth == 0) {
-                        break;
-                    }
-                } else if (*p == ',' && depth == 1) {
-                    arity++;
-                }
-            }
-            *angle = '\0';
-            return cbm_arena_sprintf(a, "%s`%d", text, arity);
-        }
-        return text;
-    }
-    return NULL;
+    /* A generic base keeps its arity per path segment (`Box<string>` is Box`1,
+     * `Outer<int>.Inner` is Outer`1.Inner), the form a generic type's QN
+     * carries (emit_class_def), so `: Box<T>` and `: Box` name two types. */
+    return text && text[0] ? cbm_csharp_arity_name(a, text) : NULL;
 }
 
 /* Collect bases from a single base_list node into an arena-allocated array. */
@@ -11557,15 +11536,7 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
      * in the .NET metadata form, X`1, so the two are two nodes; members and
      * nested types follow from class_qn; `name` stays X. */
     if (ctx->language == CBM_LANG_CSHARP) {
-        TSNode tps = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
-        if (ts_node_is_null(tps)) {
-            tps = cbm_find_child_by_kind(node, "type_parameter_list");
-        }
-        int arity = 0;
-        uint32_t tpc = ts_node_is_null(tps) ? 0 : ts_node_named_child_count(tps);
-        for (uint32_t t = 0; t < tpc; t++) {
-            arity += strcmp(ts_node_type(ts_node_named_child(tps, t)), "type_parameter") == 0;
-        }
+        int arity = cbm_csharp_type_arity(node);
         if (arity > 0) {
             class_qn = cbm_arena_sprintf(a, "%s`%d", class_qn, arity);
         }
@@ -16332,6 +16303,12 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const char 
     }
     if (!ts_node_is_null(name_node)) {
         char *cname = cbm_node_text(ctx->arena, name_node, ctx->source);
+        /* C#: the enclosing scope of a generic type's members and nested
+         * types is X`1, the QN emit_class_def gives the type (#3357). */
+        int arity = ctx->language == CBM_LANG_CSHARP ? cbm_csharp_type_arity(node) : 0;
+        if (cname && cname[0] && arity > 0) {
+            cname = cbm_arena_sprintf(ctx->arena, "%s`%d", cname, arity);
+        }
         if (cname && cname[0]) {
             TSNode no_scope = {0}; /* Scala: a companion is Owner#object (emit_class_def) */
             if (saved_enclosing) {

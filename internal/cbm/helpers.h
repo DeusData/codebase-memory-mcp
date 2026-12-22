@@ -105,6 +105,24 @@ void cbm_scala_prime_scope(CBMExtractCtx *ctx, TSNode scope);
 const char *cbm_scala_object_qn(CBMExtractCtx *ctx, TSNode node, TSNode scope,
                                 const char *plain_qn);
 
+// C#: the number of type parameters a type declaration declares (`class X<T, U>`
+// is 2, `class X` is 0). A generic type's QN carries it in the .NET metadata
+// form, X`2; the def walk and the scope walk both name types through it, so a
+// type, its members and the types nested in it agree on both sides (#3357).
+int cbm_csharp_type_arity(TSNode node);
+
+// C#: a generic base is recorded with its arity (`List<Order>` is List`1). The
+// length of its plain name (List) when `base` ends in an arity suffix, else 0.
+// A base that is no project type of that arity is looked up by it (#3357).
+size_t cbm_csharp_plain_base_len(const char *base);
+
+// C#: a type reference in the form a generic type's QN carries, the arity per
+// path segment: `Outer<int>.Inner` is Outer`1.Inner, `Outer<A, B>.Inner<C>` is
+// Outer`2.Inner`1, `Ns.Outer.Inner<T>` is Ns.Outer.Inner`1. `text` itself when
+// it has no type arguments; NULL when the arena is exhausted or the text ends
+// in an unclosed `<` (malformed source).
+const char *cbm_csharp_arity_name(CBMArena *a, const char *text);
+
 // Max declarator-chain descent depth for C/C++/CUDA/GLSL function-name
 // resolution. Single source of truth — extract_defs.c's DECLARATOR_DEPTH_LIMIT
 // is derived from this so the three extractors cannot drift.
