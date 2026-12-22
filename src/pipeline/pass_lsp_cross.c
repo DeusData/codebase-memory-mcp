@@ -17,6 +17,7 @@
 
 #include "pipeline/lsp_surface.h"
 #include "foundation/mem_core.h"
+#include "foundation/mem.h"
 #include "result_spill.h"
 #include "resolve_stats.h"
 #include "pipeline/pipeline_internal.h"
@@ -47,6 +48,7 @@
 
 #include <stdio.h>
 #include <stdint.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <stdatomic.h>
 #include <string.h>
@@ -1826,6 +1828,9 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     dst->alias_target = (lang == CBM_LANG_GO && src->alias_target)
                             ? cbm_arena_strdup(arena, src->alias_target)
                             : NULL;
+    bool cpp_family = lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA;
+    const char *tparams = cpp_family && facts ? facts->type_params : NULL;
+    dst->type_params = tparams ? cbm_arena_strdup(arena, tparams) : NULL;
     dst->decorators = NULL;
     if (src->decorators) {
         int n = 0;
@@ -2429,14 +2434,15 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
     }
     const cbm_result_spill_t *spill = ctx ? ctx->spill : NULL;
     bool owner_walk_required = ctx && atomic_load(&ctx->test_definition_owners_seen);
-    int total = 0;
+    CBMLSPDef *defs = NULL;
+    size_t total = 0;
     for (int i = 0; i < file_count; i++) {
-        int defs = 0;
+        int file_defs = 0;
         int impls = 0;
         int records = 0; /* a Python module's namespace records (re-exports) */
         if (cache[i]) {
             owner_walk_required = owner_walk_required || cache[i]->has_test_definition_owners;
-            defs = cache[i]->defs.count;
+            file_defs = cache[i]->defs.count;
             impls = cache[i]->impl_traits.count;
             records = pxc_py_namespace_record_bound(cache[i]);
         } else if (spill && cbm_result_spill_has(spill, i)) {
@@ -2444,12 +2450,12 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
              * size), so the bound needs no full load. */
             CBMFileResult hdr;
             if (cbm_result_spill_peek_header(spill, i, &hdr)) {
-                defs = hdr.defs.count;
+                file_defs = hdr.defs.count;
                 impls = hdr.impl_traits.count;
                 records = pxc_py_namespace_record_bound(&hdr);
             }
         }
-        total += defs;
+        total += file_defs;
         if (files[i].language == CBM_LANG_RUST) {
             total += impls;
         }
@@ -2464,7 +2470,14 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
         }
         return NULL;
     }
-    CBMLSPDef *defs = (CBMLSPDef *)calloc((size_t)total, sizeof(CBMLSPDef));
+    /* Spilling extraction results does not bound this project-wide array or
+     * its owned strings. Refuse the lower bound before calloc can turn a
+     * data archive into several more gigabytes of anonymous memory. */
+    if (total > INT_MAX || total > SIZE_MAX / sizeof(CBMLSPDef) ||
+        cbm_mem_would_exceed_budget(total * sizeof(CBMLSPDef))) {
+        goto over_budget;
+    }
+    defs = (CBMLSPDef *)calloc(total, sizeof(CBMLSPDef));
     if (!defs) {
         *out_count = 0;
         if (out_def_starts) {
@@ -2507,12 +2520,8 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
 #endif
             fr_loaded = fr != NULL;
             if (!fr && owner_walk_required) {
-                free(defs);
                 *out_count = -1;
-                if (out_def_starts) {
-                    memset(out_def_starts, 0, (size_t)(file_count + 1) * sizeof(int));
-                }
-                return NULL;
+                goto collect_failure;
             }
         }
         if (!fr)
@@ -2637,6 +2646,16 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
     }
     *out_count = idx;
     return defs;
+
+over_budget:
+    cbm_log_error("mem.budget.exceeded", "phase", "lsp_cross_collect", "action", "fail_whole");
+    *out_count = CBM_PXC_DEFS_OVER_BUDGET;
+collect_failure:
+    free(defs);
+    if (out_def_starts) {
+        memset(out_def_starts, 0, ((size_t)file_count + 1) * sizeof(int));
+    }
+    return NULL;
 }
 
 /* Return the one source import path bound to `local_name`, or NULL when the
@@ -3267,6 +3286,7 @@ static void pxc_append_synthetic_calls(CBMArena *dst_arena, CBMCallArray *dst_ca
         dst.enclosing_func_qn = cbm_arena_strdup(dst_arena, src->enclosing_func_qn);
         dst.first_string_arg =
             src->first_string_arg ? cbm_arena_strdup(dst_arena, src->first_string_arg) : NULL;
+        dst.http_method = src->http_method ? cbm_arena_strdup(dst_arena, src->http_method) : NULL;
         dst.second_arg_name =
             src->second_arg_name ? cbm_arena_strdup(dst_arena, src->second_arg_name) : NULL;
         dst.args = NULL;
@@ -3589,6 +3609,45 @@ static bool pxc_cs_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── TypeScript, JavaScript, TSX ── */
 
+/* A missing IMPORTS edge does not unbind the local JSX name. The cross
+ * map only knows resolved modules, but the file already owns every import. */
+static void pxc_ts_check_jsx_locals(const CBMImportArray *imports, CBMResolvedCallArray *out) {
+    if (!imports->count)
+        return;
+    int kept = 0;
+    for (int i = 0; i < out->count; ++i) {
+        const CBMResolvedCall *row = &out->items[i];
+        if (row->strategy && strcmp(row->strategy, "lsp_ts_jsx") == 0 && row->callee_qn) {
+            const char *name = pxc_import_leaf(row->callee_qn);
+            bool imported = false;
+            for (int j = 0; name && j < imports->count; ++j) {
+                const CBMImport *imp = &imports->items[j];
+                if (!imp->local_name_synthesized && imp->local_name &&
+                    strcmp(imp->local_name, name) == 0) {
+                    imported = true;
+                    break;
+                }
+            }
+            if (imported)
+                continue;
+        }
+        if (kept != i)
+            out->items[kept] = *row;
+        ++kept;
+    }
+    out->count = kept;
+}
+
+/* The prefix the file's function QNs (callers) carry. The module QN keeps an index stem
+ * that symbol QNs drop, so the path decides it; the cbm_pxc_run_one route has none.
+ * Lookups keep f->module_qn. */
+static const char *pxc_ts_symbol_scope(const pxc_file_t *f, CBMArena *arena) {
+    if (!f->ctx || !f->rel_path) {
+        return f->module_qn;
+    }
+    return cbm_fqn_symbol_scope(arena, f->ctx->project_name, f->rel_path);
+}
+
 static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     bool js;
     bool jsx;
@@ -3610,10 +3669,13 @@ static bool pxc_ts_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
             ts_def_count = fc;
         }
     }
-    cbm_run_ts_lsp_cross_with_registry(w->scratch, f->source, f->source_len, f->module_qn, js, jsx,
-                                       dts, w->reg, ts_defs, ts_def_count, f->imp_keys, f->imp_vals,
-                                       f->imp_count, f->result->cached_tree, w->out);
+    cbm_run_ts_lsp_cross_with_registry_scoped(
+        w->scratch, f->source, f->source_len, f->module_qn, pxc_ts_symbol_scope(f, w->scratch), js,
+        jsx, dts, w->reg, ts_defs, ts_def_count, f->imp_keys, f->imp_vals, f->imp_count,
+        f->result->cached_tree, w->out);
     cbm_free(CBM_MEM_CLASS_EXTRACT, ts_filtered);
+    if (jsx)
+        pxc_ts_check_jsx_locals(&f->result->imports, w->out);
     return true;
 }
 
@@ -3622,9 +3684,12 @@ static bool pxc_ts_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     bool jsx;
     bool dts;
     cbm_pxc_ts_modes(f->lang, f->rel_path, &js, &jsx, &dts);
-    cbm_run_ts_lsp_cross(w->scratch, f->source, f->source_len, f->module_qn, js, jsx, dts, w->defs,
-                         w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
-                         f->result->cached_tree, w->out);
+    cbm_run_ts_lsp_cross_scoped(w->scratch, f->source, f->source_len, f->module_qn,
+                                pxc_ts_symbol_scope(f, w->scratch), js, jsx, dts, w->defs,
+                                w->def_count, f->imp_keys, f->imp_vals, f->imp_count,
+                                f->result->cached_tree, w->out);
+    if (jsx)
+        pxc_ts_check_jsx_locals(&f->result->imports, w->out);
     return true;
 }
 
@@ -4721,7 +4786,10 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
                                                       file_count, ctx->project_name, def_modules,
                                                       &def_count, def_starts, &packages);
     if (def_count < 0 || (owner_walk_required && (!all_defs || def_count <= 0))) {
-        atomic_store(&ctx->test_declarations_failed, 1);
+        bool over_budget = def_count == CBM_PXC_DEFS_OVER_BUDGET;
+        if (!over_budget) {
+            atomic_store(&ctx->test_declarations_failed, 1);
+        }
         cbm_free(CBM_MEM_CLASS_EXTRACT, def_starts);
         free(all_defs);
         for (int i = 0; i < file_count; i++) {
@@ -4732,7 +4800,7 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
             cbm_pxc_set_rust_manifest(NULL);
             cbm_arena_destroy(&cargo_arena);
         }
-        return CBM_PIPELINE_ABORT_PRESERVE_DB;
+        return over_budget ? CBM_PIPELINE_ABORT_OVER_BUDGET : CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
     /* Same seam as the parallel driver: serialize per-file surfaces while the
      * result cache is alive. Failure only degrades to a full rebuild on the

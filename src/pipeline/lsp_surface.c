@@ -84,8 +84,13 @@
  * `get` or `set` accessor. A version-9 surface has neither: a dependent
  * re-resolved against it would take that file's getters for ordinary methods
  * and register its setters, and lose the calls a full index resolves through
- * a typed getter (`this.a.b()`); it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 10 };
+ * a typed getter (`this.a.b()`); it must be re-extracted.
+ * 11: a C or C++ def carries "tp", its template header's parameter names
+ * ('|'-joined, "?" for an unnamed or non-type one). A version-10 surface has
+ * none: a dependent re-resolved against it would lose the type a full index
+ * gives a call with explicit template arguments (`op->Cast<LogicalGet>()`);
+ * it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 11 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -936,6 +941,9 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "mx", d->mixin_refs);
         yyjson_mut_obj_add_bool(doc, o, "gt", d->is_getter);
         yyjson_mut_obj_add_bool(doc, o, "st", d->is_setter);
+        if (d->type_params) {
+            yyjson_mut_obj_add_str(doc, o, "tp", d->type_params);
+        }
         /* Stored for the routes that resolve against this row without
          * re-extracting it; never hashed (see SURFACE_CODEC_VERSION). */
         if (identities && d->type_scope) {
@@ -1358,6 +1366,7 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->members_unread = yyjson_get_bool(yyjson_obj_get(o, "mu"));
         d->is_override = yyjson_get_bool(yyjson_obj_get(o, "ov"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
+        d->type_params = arena_str_or_null(arena, yyjson_obj_get(o, "tp"));
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
         d->supertype_kinds = arena_str_or_null(arena, yyjson_obj_get(o, "sk"));
         d->member_rules = arena_str_or_null(arena, yyjson_obj_get(o, "mr"));

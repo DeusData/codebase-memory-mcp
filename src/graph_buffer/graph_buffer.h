@@ -136,6 +136,15 @@ int cbm_gbuf_delete_by_label(cbm_gbuf_t *gb, const char *label);
  * Used by incremental indexing to remove stale nodes before re-extraction. */
 int cbm_gbuf_delete_by_file(cbm_gbuf_t *gb, const char *file_path);
 
+/* Delete all nodes whose file_path is in file_paths[0..file_count-1].
+ * Scans nodes and cascades referencing edges in a single linear pass for the
+ * whole batch. Returns the number of deleted nodes, or -1 on invalid input. */
+int cbm_gbuf_delete_by_files(cbm_gbuf_t *gb, const char *const *file_paths, int file_count);
+
+/* Work counters for complexity/regression tests (snapshot deltas; never reset). */
+extern _Atomic uint64_t g_gbuf_delete_node_scans;
+extern _Atomic uint64_t g_gbuf_delete_edge_scans;
+
 /* Delete every `label` node that no edge of `edge_types` (NULL-terminated)
  * touches, as source or target (with any edges it still has); returns how
  * many. For nodes that exist only through such edges and carry no file

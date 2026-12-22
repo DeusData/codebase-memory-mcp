@@ -1782,6 +1782,26 @@ static const char *commonjs_require_bound_name(CBMExtractCtx *ctx, TSNode parent
     return cbm_node_text(ctx->arena, name, ctx->source);
 }
 
+/* #3406: `const { a, b: c } = require('./m')` binds `a` and `c`; `c` keeps the
+ * exported member `b`, as `import { b as c }` does. */
+static void push_commonjs_pattern_imports(CBMExtractCtx *ctx, TSNode pattern, const char *path) {
+    uint32_t n = ts_node_named_child_count(pattern);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode member;
+        TSNode local;
+        if (!cbm_cjs_flat_pattern_entry(ts_node_named_child(pattern, i), &member, &local)) {
+            continue;
+        }
+        CBMImport imp = {
+            .local_name = cbm_node_text(ctx->arena, local, ctx->source),
+            .module_path = path,
+            .member = cbm_node_text(ctx->arena, member, ctx->source),
+            .kind = CBM_IMPORT_KIND_REQUIRE_MEMBER,
+        };
+        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
+    }
+}
+
 /* Handle CommonJS `require("path")` call_expression nodes.  The local name
  * is derived from the enclosing variable_declarator / assignment when
  * possible (so `const foo = require('./foo')` emits local_name="foo"),
@@ -1853,6 +1873,10 @@ static bool process_commonjs_require(CBMExtractCtx *ctx, TSNode call) {
     CBMImport imp = {
         .local_name = local_name, .module_path = path, .local_name_synthesized = synthesized};
     cbm_imports_push(&ctx->result->imports, a, imp);
+    if (!ts_node_is_null(parent) && cbm_cjs_flat_require_pattern(parent, ctx->source)) {
+        push_commonjs_pattern_imports(ctx, ts_node_child_by_field_name(parent, TS_FIELD("name")),
+                                      path);
+    }
     return true;
 }
 
@@ -4263,11 +4287,8 @@ static void parse_css_imports(CBMExtractCtx *ctx) {
 }
 
 // --- HTML imports ---
-// `<script src="app.js">` and `<link href="style.css">` reference sibling
-// files. tree-sitter-html exposes these as `start_tag` -> `attribute`
-// (attribute_name src/href) -> quoted_attribute_value -> attribute_value. DFS
-// for start_tags and emit one import per src/href value. (Embedded <script>
-// bodies are still handled separately by parse_embedded_imports.)
+// Mark src/href values (e.g. <script src="app.js"> and <link href="style.css">)
+// as HTML URLs. Imports in inline scripts come from parse_embedded_imports.
 static void html_extract_tag_src(CBMExtractCtx *ctx, TSNode tag) {
     CBMArena *a = ctx->arena;
     uint32_t nc = ts_node_named_child_count(tag);
@@ -4287,7 +4308,11 @@ static void html_extract_tag_src(CBMExtractCtx *ctx, TSNode tag) {
             path = cbm_node_text(a, val, ctx->source);
         }
         if (path && path[0]) {
-            CBMImport imp = {.local_name = path_last(a, path), .module_path = path};
+            CBMImport imp = {
+                .local_name = path_last(a, path),
+                .module_path = path,
+                .kind = CBM_IMPORT_KIND_HTML_URL,
+            };
             cbm_imports_push(&ctx->result->imports, a, imp);
         }
     }

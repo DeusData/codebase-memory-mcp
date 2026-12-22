@@ -1063,6 +1063,17 @@ static char *phpdoc_clean(CBMArena *a, const char *raw) {
     return out;
 }
 
+/* The cleaned text of `c` when it is a PHPDoc comment (a comment that opens
+ * with slash, star, star), else NULL. */
+static char *php_doc_from_comment(PHPLSPContext *ctx, TSNode c) {
+    if (ts_node_is_null(c) || strcmp(ts_node_type(c), "comment") != 0)
+        return NULL;
+    char *raw = php_node_text(ctx, c);
+    if (raw && raw[0] == '/' && raw[1] == '*' && raw[2] == '*')
+        return phpdoc_clean(ctx->arena, raw);
+    return NULL;
+}
+
 /* (next_tag helper not currently needed — phpdoc parsers use strstr inline.) */
 
 /* Resolve a PHPDoc-style type spec (e.g. "App\\Foo|null", "?App\\Foo",
@@ -1349,13 +1360,8 @@ static char *fetch_leading_phpdoc(PHPLSPContext *ctx, TSNode node) {
         if (ts_node_is_null(c))
             continue;
         const char *k = ts_node_type(c);
-        if (strcmp(k, "comment") == 0) {
-            char *raw = php_node_text(ctx, c);
-            if (raw && raw[0] == '/' && raw[1] == '*' && raw[2] == '*') {
-                return phpdoc_clean(ctx->arena, raw);
-            }
-            return NULL;
-        }
+        if (strcmp(k, "comment") == 0)
+            return php_doc_from_comment(ctx, c);
         /* Skip whitespace-only or attributes; stop at any other node. */
         if (strcmp(k, "attribute_list") == 0 || strcmp(k, "attribute_group") == 0)
             continue;
@@ -3717,13 +3723,22 @@ typedef struct {
     php_class_fields_t *items;
     int count;
     int cap;
+    CBMHashTable *by_qn; /* class_qn -> index + 1; NULL: scan items */
 } php_class_field_table_t;
 
 static php_class_fields_t *fields_for(php_class_field_table_t *tab, const char *class_qn,
                                       CBMArena *arena) {
-    for (int i = 0; i < tab->count; i++) {
-        if (strcmp(tab->items[i].class_qn, class_qn) == 0)
-            return &tab->items[i];
+    if (tab->by_qn) {
+        CBM_LSP_WORK(1);
+        intptr_t at = (intptr_t)cbm_ht_get(tab->by_qn, class_qn);
+        if (at > 0)
+            return &tab->items[at - 1];
+    } else {
+        for (int i = 0; i < tab->count; i++) {
+            CBM_LSP_WORK(1);
+            if (strcmp(tab->items[i].class_qn, class_qn) == 0)
+                return &tab->items[i];
+        }
     }
     if (tab->count >= tab->cap) {
         int new_cap = tab->cap ? tab->cap * 2 : 16;
@@ -3739,7 +3754,50 @@ static php_class_fields_t *fields_for(php_class_field_table_t *tab, const char *
     php_class_fields_t *f = &tab->items[tab->count++];
     memset(f, 0, sizeof(*f));
     f->class_qn = cbm_arena_strdup(arena, class_qn);
+    if (tab->by_qn && f->class_qn) {
+        uint32_t had = cbm_ht_count(tab->by_qn);
+        cbm_ht_set(tab->by_qn, f->class_qn, (void *)(intptr_t)tab->count);
+        if (cbm_ht_count(tab->by_qn) == had) {
+            /* The insert failed: scan from here on (items holds them all). */
+            cbm_ht_free(tab->by_qn);
+            tab->by_qn = NULL;
+        }
+    }
     return f;
+}
+
+/* reg->types by QN: the first row with that name, as a scan from the start
+ * finds it. The index takes in rows added since the last lookup before it
+ * answers, so a file of N classes finds its rows without N full scans. */
+typedef struct {
+    CBMHashTable *ht; /* QN -> row index + 1; NULL: scan */
+    int upto;         /* rows [0, upto) are indexed */
+} php_type_index_t;
+
+static CBMRegisteredType *php_type_row(CBMTypeRegistry *reg, php_type_index_t *ix, const char *qn) {
+    for (; ix->ht && ix->upto < reg->type_count; ix->upto++) {
+        const char *k = reg->types[ix->upto].qualified_name;
+        CBM_LSP_WORK(1);
+        if (!k || cbm_ht_has(ix->ht, k))
+            continue;
+        uint32_t had = cbm_ht_count(ix->ht);
+        cbm_ht_set(ix->ht, k, (void *)(intptr_t)(ix->upto + 1));
+        if (cbm_ht_count(ix->ht) == had) {
+            cbm_ht_free(ix->ht);
+            ix->ht = NULL;
+        }
+    }
+    if (ix->ht) {
+        CBM_LSP_WORK(1);
+        intptr_t at = (intptr_t)cbm_ht_get(ix->ht, qn);
+        return at > 0 ? &reg->types[at - 1] : NULL;
+    }
+    for (int t = 0; t < reg->type_count; t++) {
+        CBM_LSP_WORK(1);
+        if (strcmp(reg->types[t].qualified_name, qn) == 0)
+            return &reg->types[t];
+    }
+    return NULL;
 }
 
 static void add_field(php_class_fields_t *f, CBMArena *arena, const char *name,
@@ -4425,8 +4483,11 @@ static int php_first_method_row(const CBMTypeRegistry *reg, const char *receiver
     return lowest;
 }
 
+/* `doc` is the sibling written just before `class_node`, attribute lists
+ * aside, or a null node; the class-field walk finds it while it lists the
+ * siblings, and its PHPDoc, if it is one, is the class's. */
 static void process_class_for_fields(PHPLSPContext *ctx, CBMTypeRegistry *reg, TSNode class_node,
-                                     php_class_field_table_t *tab) {
+                                     TSNode doc, php_class_field_table_t *tab) {
     const char *cqn = class_qn_for_node(ctx, class_node);
     if (!cqn)
         return;
@@ -4435,7 +4496,7 @@ static void process_class_for_fields(PHPLSPContext *ctx, CBMTypeRegistry *reg, T
         return;
 
     /* PHPDoc on the class itself: @property + @method tags. */
-    char *class_doc = fetch_leading_phpdoc(ctx, class_node);
+    char *class_doc = php_doc_from_comment(ctx, doc);
     if (class_doc) {
         apply_phpdoc_class_tags(ctx, reg, cqn, class_doc, f);
     }
@@ -4687,11 +4748,24 @@ static void php_lsp_collect_class_fields(PHPLSPContext *ctx, CBMTypeRegistry *re
      * in which declarations are read, kept from when trait methods were
      * copied into their classes here. */
     for (int pass = 0; pass < 2; pass++) {
-        TSNode stack[256];
+        /* The stack grows, so a wide file is never cut short (#2388). Each
+         * entry carries the sibling written just before it, attribute lists
+         * aside as fetch_leading_phpdoc skips them, so a class's PHPDoc is
+         * read without rescanning its siblings and a file of N classes
+         * stays linear. */
+        struct {
+            TSNode node;
+            TSNode doc;
+        } inline_stack[64], *stack = inline_stack;
+        int cap = 64;
         int top = 0;
-        stack[top++] = root;
+        const TSNode none = {0};
+        stack[top].node = root;
+        stack[top++].doc = none;
         while (top > 0) {
-            TSNode n = stack[--top];
+            top--;
+            TSNode n = stack[top].node;
+            TSNode doc = stack[top].doc;
             if (ts_node_is_null(n))
                 continue;
             const char *k = ts_node_type(n);
@@ -4700,15 +4774,29 @@ static void php_lsp_collect_class_fields(PHPLSPContext *ctx, CBMTypeRegistry *re
             bool is_class_or_enum =
                 (strcmp(k, "class_declaration") == 0 || strcmp(k, "enum_declaration") == 0);
             if ((pass == 0 && is_trait_or_iface) || (pass == 1 && is_class_or_enum)) {
-                process_class_for_fields(ctx, reg, n, tab);
+                process_class_for_fields(ctx, reg, n, doc, tab);
             }
             uint32_t nc = ts_node_child_count(n);
-            for (uint32_t i = 0; i < nc && top < 256; i++) {
-                TSNode c = ts_node_child(n, i);
-                if (!ts_node_is_null(c) && ts_node_is_named(c))
-                    stack[top++] = c;
+            if (!cbm_walk_stack_reserve((void **)&stack, &cap, top + (int)nc, sizeof(*stack),
+                                        inline_stack, "php_class_fields")) {
+                break;
             }
+            TSNode before = none;
+            TSTreeCursor cur = ts_tree_cursor_new(n);
+            for (bool ok = ts_tree_cursor_goto_first_child(&cur); ok;
+                 ok = ts_tree_cursor_goto_next_sibling(&cur)) {
+                TSNode c = ts_tree_cursor_current_node(&cur);
+                if (ts_node_is_named(c)) {
+                    stack[top].node = c;
+                    stack[top++].doc = before;
+                }
+                const char *ck = ts_node_type(c);
+                if (strcmp(ck, "attribute_list") != 0 && strcmp(ck, "attribute_group") != 0)
+                    before = c;
+            }
+            ts_tree_cursor_delete(&cur);
         }
+        cbm_walk_stack_release(stack, inline_stack);
     }
 }
 
@@ -4770,7 +4858,16 @@ void cbm_php_refine_lsp_registry(PHPLSPContext *ctx, CBMTypeRegistry *reg, TSNod
         return;
 
     php_class_field_table_t tab = {0};
+    /* fields_for runs once per declaration and the refine loop below finds
+     * each class's row once: both hashed, so a file of N classes stays
+     * linear; if an index cannot be built or grown, it scans instead. */
+    tab.by_qn = cbm_ht_create(0);
     php_lsp_collect_class_fields(ctx, reg, root, &tab);
+    if (tab.by_qn) {
+        cbm_ht_free(tab.by_qn);
+        tab.by_qn = NULL;
+    }
+    php_type_index_t types = {cbm_ht_create(0), 0};
     for (int i = 0; i < tab.count; i++) {
         php_class_fields_t *fields = &tab.items[i];
         /* The member lookup reads the declaration's supertypes and trait
@@ -4793,14 +4890,14 @@ void cbm_php_refine_lsp_registry(PHPLSPContext *ctx, CBMTypeRegistry *reg, TSNod
         }
         if (fields->count == 0)
             continue;
-        for (int t = 0; t < reg->type_count; t++) {
-            if (strcmp(reg->types[t].qualified_name, fields->class_qn) == 0) {
-                reg->types[t].field_names = fields->field_names;
-                reg->types[t].field_types = fields->field_types;
-                break;
-            }
+        CBMRegisteredType *own = php_type_row(reg, &types, fields->class_qn);
+        if (own) {
+            own->field_names = fields->field_names;
+            own->field_types = fields->field_types;
         }
     }
+    if (types.ht)
+        cbm_ht_free(types.ht);
 }
 
 /* ── registrars: supertypes as written ─────────────────────────────

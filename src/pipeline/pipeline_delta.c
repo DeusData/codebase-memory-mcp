@@ -712,7 +712,15 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * (cbm_node_is_test) to rank a test definition below real code, as the
      * full build does with CBMDefinition.is_test; without it every proxy
      * scored as production and a re-resolved caller could bind a test helper
-     * the full build ranks last. */
+     * the full build ranks last.
+     *
+     * And the VB.NET receiver evidence (review #3402): a Field/Variable's
+     * return_type and an <Extension()> method's extension + extension_recv —
+     * the one-time vb_member_types / vb_extensions indexes
+     * (cbm_registry_build_vb_base_closures) read exactly these from the
+     * seeded proxies, so a re-resolved VB chain or extension call binds on
+     * the delta route as in a full build. base_classes rides the earlier
+     * branch; the extension branch keeps it too (a Module can carry both). */
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,
@@ -733,8 +741,17 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " 'swift_type_path', json_extract(properties, '$.swift_type_path'),"
             " 'swift_extension', json_extract(properties, '$.swift_extension'),"
             " 'swift_imports', json_extract(properties, '$.swift_imports'))"
+            " WHEN instr(properties, '\"extension\"') > 0"
+            " THEN json_object('base_classes', json_extract(properties, '$.base_classes'),"
+            " 'extension', json_extract(properties, '$.extension'),"
+            " 'extension_recv', json_extract(properties, '$.extension_recv'),"
+            " 'return_type', json_extract(properties, '$.return_type'))"
             " WHEN instr(properties, '\"base_classes\"') > 0"
-            " THEN json_object('base_classes', json_extract(properties, '$.base_classes')) END,"
+            " THEN json_object('base_classes', json_extract(properties, '$.base_classes'),"
+            " 'return_type', json_extract(properties, '$.return_type'))"
+            " WHEN label IN ('Field','Variable','Property')"
+            " AND instr(properties, '\"return_type\"') > 0"
+            " THEN json_object('return_type', json_extract(properties, '$.return_type')) END,"
             " start_line, end_line,"
             " CASE WHEN label IN ('Method','Variable')"
             " AND instr(properties, '\"parent_class\"') > 0"

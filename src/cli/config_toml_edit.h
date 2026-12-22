@@ -52,6 +52,17 @@ int cbm_toml_remove_managed_block_owned(const char *file_path, const char *begin
 int cbm_toml_remove_legacy_table(const char *file_path, const char *table_name,
                                  const char *begin_marker, const char *end_marker);
 
+/* Codex (#2873): as cbm_toml_remove_legacy_table, except that the entry's
+ * tool-approval tables ([<table>.tools.<tool>]) directly below it are part
+ * of it, as an attached table is inside the markers (#2228). Without `wrap`
+ * they are removed with it (uninstall). With `wrap` (install) an owned entry
+ * that has any is not removed: it and they are enclosed in a new marker pair
+ * in the same write, so the managed upsert that follows rewrites that span in
+ * place and keeps them with our entry; one without any is removed as before.
+ * Same return values. */
+int cbm_toml_adopt_legacy_table(const char *file_path, const char *table_name,
+                                const char *begin_marker, const char *end_marker, int wrap);
+
 /* Insert, replace, or remove the array table whose identity assignment equals
  * identity_value. table_name and identity_key must be TOML bare identifiers.
  * table_body excludes the [[table_name]] header. */

@@ -186,7 +186,8 @@ struct cbm_registry {
     CBMHashTable *vb_base_closures;
     /* VB.NET: "classQN|foldedMember" -> the member's declared type, for
      * Field/Property defs (key and value owned). The chain receiver marker
-     * ("<chain>T.M", CBMCall.receiver_type) resolves through it. NULL until
+     * ("<chain>T.M", CBMVbCallReceiver.receiver_type) resolves through it.
+     * NULL until
      * cbm_registry_build_vb_base_closures runs. */
     CBMHashTable *vb_member_types;
     /* VB.NET: extension method QN -> its first parameter's declared type
@@ -806,6 +807,33 @@ bool cbm_suppress_weak_member_match(bool enabled, bool is_method, const char *st
     return weak_short_name_strategy(strategy);
 }
 
+/* F# has no type-aware member resolution, and every type member is a Method:
+ * `x.ToString()` on an int would bind some project type's
+ * `override this.ToString()` by name alone, and `xs.Add 1` on a List some
+ * project type's `member this.Add`. A member call named like a member every
+ * .NET value has, or like a standard collection, delegate or writer member
+ * (Add, Remove, GetEnumerator, Invoke, Write: not one right guess among 70 in
+ * F# projects), is not bound by a short-name guess. Contains keeps its guess:
+ * most of those are right. */
+bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name,
+                                       const char *strategy) {
+    static const char *const members[] = {
+        "ToString",      "Equals",   "GetHashCode",     "Dispose", "GetType",
+        "CompareTo",     "Finalize", "MemberwiseClone", "Add",     "Remove",
+        "GetEnumerator", "Invoke",   "Write",
+    };
+    const char *dot = enabled && callee_name ? strrchr(callee_name, '.') : NULL;
+    if (!dot || !weak_short_name_strategy(strategy)) {
+        return false;
+    }
+    for (size_t i = 0; i < sizeof(members) / sizeof(members[0]); i++) {
+        if (strcmp(dot + 1, members[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* ── Python builtin-type members ─────────────────────────────────────────
  * Methods of Python's builtin types (str, bytes, list, dict, set, file objects)
  * plus the builtin functions that appear as attribute calls. Like PERL_BUILTINS
@@ -1270,6 +1298,45 @@ bool cbm_suppress_weak_import_bound_call(bool enabled, bool import_binding_contr
 static bool js_ts_family(CBMLanguage lang) {
     return lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX ||
            lang == CBM_LANG_ARKTS;
+}
+
+bool cbm_registry_resolve_require_member(const cbm_registry_t *r, const CBMCall *call,
+                                         CBMLanguage lang, const CBMImportArray *imports,
+                                         const char **import_map_keys, const char **import_map_vals,
+                                         int import_map_count, cbm_resolution_t *res) {
+    if (!js_ts_family(lang) || !r || !call || !call->callee_name || !imports ||
+        strpbrk(call->callee_name, ".:")) {
+        return false;
+    }
+    const CBMImport *bound = NULL;
+    for (int i = 0; i < imports->count && !bound; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->kind == CBM_IMPORT_KIND_REQUIRE_MEMBER && imp->member && imp->local_name &&
+            strcmp(imp->local_name, call->callee_name) == 0) {
+            bound = imp;
+        }
+    }
+    if (!bound) {
+        return false;
+    }
+    *res = empty_result();
+    if (call->callee_is_locally_bound) {
+        return true;
+    }
+    for (int i = 0; i < import_map_count && import_map_keys && import_map_vals; i++) {
+        char qn[CBM_SZ_512];
+        if (!import_map_keys[i] || strcmp(import_map_keys[i], call->callee_name) != 0 ||
+            snprintf(qn, sizeof(qn), "%s.%s", import_map_vals[i], bound->member) >=
+                (int)sizeof(qn)) {
+            continue;
+        }
+        const char *stored = cbm_ht_get_key(r->exact, qn);
+        if (stored) {
+            *res = (cbm_resolution_t){stored, "import_map", CONF_IMPORT_MAP, REG_RESOLVED};
+            break;
+        }
+    }
+    return true;
 }
 
 /* ── Same-module bound-receiver guard (#1128) ─────────────────────────────
@@ -2581,7 +2648,19 @@ int cbm_registry_size(const cbm_registry_t *r) {
 
 /* ── Resolution ──────────────────────────────────────────────────── */
 
-/* Callback context for import_map_suffix scan */
+static const char *import_map_lookup(const char *name, const char **keys, const char **vals,
+                                     int count) {
+    if (!keys || !vals || count <= 0)
+        return NULL;
+    if (_import_map_cache)
+        return (const char *)cbm_ht_get(_import_map_cache, name);
+    for (int i = 0; i < count; i++) {
+        if (keys[i] && strcmp(keys[i], name) == 0)
+            return vals[i];
+    }
+    return NULL;
+}
+
 /* Strategy 1: Import map lookup (exact → suffix fallback) */
 static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *prefix,
                                            const char *suffix, const char **keys, const char **vals,
@@ -2598,19 +2677,7 @@ static cbm_resolution_t resolve_import_map(const cbm_registry_t *r, const char *
         return empty_result();
     }
 
-    /* Find prefix in import map keys. Prefer the per-file TLS hash
-     * cache (O(1)) over the linear scan when available. */
-    const char *resolved = NULL;
-    if (_import_map_cache) {
-        resolved = (const char *)cbm_ht_get(_import_map_cache, prefix);
-    } else {
-        for (int i = 0; i < map_count; i++) {
-            if (strcmp(keys[i], prefix) == 0) {
-                resolved = vals[i];
-                break;
-            }
-        }
-    }
+    const char *resolved = import_map_lookup(prefix, keys, vals, map_count);
     if (!resolved) {
         return empty_result();
     }
@@ -2733,6 +2800,99 @@ static const char *same_module_candidate(const cbm_registry_t *r, const char *mo
             return qn;
     }
     return NULL;
+}
+
+/* Compare the actual target file, including the directory of relative
+ * imports. A bare package name alone cannot justify an arbitrary suffix hit. */
+static bool js_module_matches(const char *rel, const char *path, const char *target) {
+    if (!rel || !path || !*path || !target)
+        return false;
+    if (specifier_is_relative(path)) {
+        const char *slash = strrchr(rel, '/');
+        size_t prefix = slash ? (size_t)(slash - rel + 1) : 0;
+        while (strncmp(path, "../", 3) == 0 || strcmp(path, "..") == 0) {
+            if (!prefix)
+                return false;
+            --prefix;
+            while (prefix && rel[prefix - 1] != '/')
+                --prefix;
+            path += path[2] ? 3 : 2;
+        }
+        if (strncmp(path, "./", 2) == 0)
+            path += 2;
+        if (strncmp(rel, target, prefix))
+            return false;
+        target += prefix;
+    } else {
+        target = path_basename(target);
+    }
+    size_t n = strlen(path);
+    if (strncmp(target, path, n))
+        return false;
+    const char *tail = target + n;
+    if (!*tail)
+        return true;
+    if (!strncmp(tail, "/index.", 7))
+        tail += 6;
+    else if (!n && !strncmp(tail, "index.", 6))
+        tail += 5;
+    return !strcmp(tail, ".js") || !strcmp(tail, ".ts") || !strcmp(tail, ".cjs") ||
+           !strcmp(tail, ".mjs") || !strcmp(tail, ".tsx") || !strcmp(tail, ".jsx");
+}
+
+/* A file-level match cannot see a shadowing local. A destructured member
+ * can keep a name guess only in its producer's own module (#3213). Never
+ * veto a semantic answer, such as a method on a typed return value. */
+bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const CBMCall *call,
+                                const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
+                                const cbm_resolution_t *res, const char **keys, const char **vals,
+                                int count) {
+    int index = call->js_producer_call;
+    if ((!index && !call->callee_is_locally_bound) || !js_ts_family(lang) || !res->qualified_name ||
+        !res->strategy) {
+        return false;
+    }
+    bool same_file = strcmp(res->strategy, "same_module") == 0;
+    bool file_match = same_file || strcmp(res->strategy, "import_map") == 0 ||
+                      strcmp(res->strategy, "import_map_suffix") == 0;
+    const CBMCallArray *calls = &file->calls;
+    if (call->js_loader && (file_match || weak_short_name_strategy(res->strategy))) {
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(graph, res->qualified_name);
+        if (!node || !node->file_path)
+            return true;
+        if (index < 0 && index >= -file->imports.count)
+            return !js_module_matches(rel, file->imports.items[-index - 1].module_path,
+                                      node->file_path);
+        if (index > 0 && index <= calls->count)
+            return !js_module_matches(rel, calls->items[index - 1].first_string_arg,
+                                      node->file_path);
+        for (int i = 0; i < file->imports.count; i++) {
+            const CBMImport *imp = &file->imports.items[i];
+            if (imp->local_name && !strcmp(imp->local_name, call->callee_name) &&
+                js_module_matches(rel, imp->module_path, node->file_path))
+                return false;
+        }
+        return true;
+    }
+    if (!index) {
+        /* Keep the weak-name guard even when we know a local callback or import. */
+        return file_match && !(same_file && call->js_local_target);
+    }
+    if (!file_match && !weak_short_name_strategy(res->strategy))
+        return false;
+
+    if (!calls || !calls->items || index < 1 || index > calls->count ||
+        !calls->items[index - 1].callee_name)
+        return true;
+    const char *producer = calls->items[index - 1].callee_name;
+    const char *module = import_map_lookup(producer, keys, vals, count);
+    const char *dot = strrchr(res->qualified_name, '.');
+    if (!dot)
+        return true;
+    size_t len = (size_t)(dot - res->qualified_name);
+    if (module)
+        return strlen(module) != len || memcmp(res->qualified_name, module, len) != 0;
+    return !same_file || !same_module_candidate(r, res->qualified_name, len, producer);
 }
 
 /* Strategy 2: Same-module match. Scoring elsewhere retains the raw file QN. */
@@ -3486,7 +3646,8 @@ static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
     if (gate_chain_any(callee_name, seg_names_ancestry, chosen)) {
         return false;
     }
-    if (!ctor && lang != CBM_LANG_GO) { /* the hint never runs for Go */
+    if (!ctor && lang != CBM_LANG_GO && lang != CBM_LANG_OCAML && lang != CBM_LANG_FSHARP) {
+        /* the hint never runs for Go, OCaml or F# */
         for (int i = 0; i < arr->count; i++) {
             if (arr->items[i] != chosen && seg_is_hint_owner(root, arr->items[i])) {
                 return false;
@@ -6413,7 +6574,7 @@ static void vb_declared_type_closure(const cbm_registry_t *r, const char *type_l
 }
 
 /* Receiver-type markers written by extraction (extract_calls.c; the
- * CBMCall.receiver_type comment documents the contract). MUST match. */
+ * CBMVbCallReceiver comment documents the contract). MUST match. */
 #define VB_CHAIN_MARK "<chain>"
 #define VB_EXTERNAL_MARK "<external>"
 
@@ -6558,6 +6719,12 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
     if (!r || !callee_name || !receiver_type || !receiver_type[0]) {
         return empty_result();
     }
+    /* Two or more unread hops (System.IO.File.Exists, My.Settings.Save):
+     * nothing is known of the receiver, not even that it is an instance,
+     * so no candidate answers by name, an <Extension()> one included. */
+    if (strcmp(receiver_type, VB_EXTERNAL_MARK) == 0) {
+        return empty_result();
+    }
     /* The declared type may be qualified (`A.B.Helper`): the leaf names the
      * type, the segments qualify it within the project. */
     const char *leaf = strrchr(receiver_type, '.');
@@ -6647,7 +6814,8 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
 }
 
 /* The ownership closure of a receiver whose declared type extraction stated
- * (CBMCall/CBMUsage receiver_type): the chain marker resolves through the
+ * (the call side array / CBMVbMemberRef receiver_type): the chain marker
+ * resolves through the
  * graph's member types; "<external>" and an unreadable chain name nothing
  * (0 leaves — the receiver IS typed, so nothing may answer by name). */
 static int vb_typed_receiver_closure(const cbm_registry_t *r, const char *receiver_type,
@@ -7659,6 +7827,101 @@ cbm_resolution_t cbm_registry_resolve_lexical(const cbm_registry_t *r, const cha
             break;
         }
         *dot = '\0';
+    }
+    return empty_result();
+}
+
+/* The earliest line a definition of one QN starts on in the caller's file:
+ * every same-QN definition the graph buffer folded into the node counts (its
+ * spans), not only the surviving one, which keeps the LATEST (`module M =
+ * struct let f () = 1  let g () = f ()  let f () = 2 end`: g's f is the
+ * first). `file` NULL: any file. */
+typedef struct {
+    const char *file;
+    int earliest;
+} ocaml_def_line_t;
+
+static void ocaml_earliest_span(const char *file, int start, int end, void *ud) {
+    (void)end;
+    ocaml_def_line_t *seen = ud;
+    if (start > 0 && (!seen->file || (file && strcmp(file, seen->file) == 0)) &&
+        (seen->earliest == 0 || start < seen->earliest)) {
+        seen->earliest = start;
+    }
+}
+
+/* OCaml binds a name from the line its `let` is written on: inside
+ * `module DB = struct let get () = create () ... let create () = 1 end` the
+ * bare `create` in get names an outer create, never DB.create below it. A
+ * `let rec f ... and g ...` group is one definition (a value_definition named
+ * by its first binding), so the group around a call is the caller itself. A
+ * candidate is visible when its earliest definition in the caller's file
+ * starts on the call's line or before it (a one-line `module M = struct let f
+ * x = x let g x = f x end` keeps f); with no graph node or no line, none is: a
+ * missing position never binds. */
+static bool ocaml_binding_precedes(const cbm_gbuf_t *gb, const char *qn, const char *caller_file,
+                                   int call_line) {
+    const cbm_gbuf_node_t *def = gb && call_line > 0 ? cbm_gbuf_find_by_qn(gb, qn) : NULL;
+    if (!def) {
+        return false;
+    }
+    ocaml_def_line_t seen = {caller_file, 0};
+    cbm_gbuf_foreach_span(gb, def, ocaml_earliest_span, &seen);
+    return seen.earliest > 0 && seen.earliest <= call_line;
+}
+
+/* A caller written `let rec` (CBM_PROP_OCAML_REC on its node) sees itself. */
+static bool ocaml_caller_is_rec(const cbm_gbuf_node_t *caller) {
+    return caller && caller->properties_json &&
+           strstr(caller->properties_json,
+                  "\"" CBM_PROP_OCAML_REC "\":\"" CBM_OCAML_REC_TRUE "\"") != NULL;
+}
+
+/* OCaml looks a bare name up in the module that holds the caller, then in
+ * each module around it, and only then at the top of the file: inside
+ * `module B = struct module Inner = struct ... end end`, a bare `g` in
+ * file.B.Inner.create names file.B.Inner.g, else file.B.g, before file.g
+ * (which the same-module step finds) shadowed by them. Walks scope_qn outward
+ * and stops above the file's module; the caller itself is skipped unless it
+ * is written `let rec`, and a binding written after the call is passed over
+ * for the next module out. Empty unless such a def exists. Known limit: a
+ * local `open M` or `include M` in the caller's module (or `let open M in`)
+ * brings M's names in ahead of the outer modules; no import or call row says
+ * so here, so a bare call M shadows still binds by this walk. */
+cbm_resolution_t cbm_registry_resolve_ocaml_enclosing(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                      const char *callee_name, const char *scope_qn,
+                                                      const char *module_qn, int call_line) {
+    char scope[CBM_SZ_512];
+    char candidate[CBM_SZ_512];
+    size_t len = scope_qn ? strlen(scope_qn) : 0;
+    size_t floor = module_qn ? strlen(module_qn) : 0;
+    if (!r || !callee_name || !callee_name[0] || strchr(callee_name, '.') || len == 0 ||
+        len >= sizeof(scope) || floor == 0 || len <= floor ||
+        strncmp(scope_qn, module_qn, floor) != 0 || scope_qn[floor] != '.') {
+        return empty_result();
+    }
+    memcpy(scope, scope_qn, len + SKIP_ONE);
+    const cbm_gbuf_node_t *caller = gb ? cbm_gbuf_find_by_qn(gb, scope_qn) : NULL;
+    const char *caller_file = caller ? caller->file_path : NULL;
+    const bool sees_itself = ocaml_caller_is_rec(caller);
+    /* The caller itself is no module of its own: start at its parent. */
+    char *dot = strrchr(scope, '.');
+    while (dot && (size_t)(dot - scope) > floor) {
+        *dot = '\0';
+        int n = snprintf(candidate, sizeof(candidate), "%s.%s", scope, callee_name);
+        const char *stored_key =
+            n > 0 && (size_t)n < sizeof(candidate) ? cbm_ht_get_key(r->exact, candidate) : NULL;
+        const char *label = stored_key ? cbm_ht_get(r->exact, stored_key) : NULL;
+        /* `let f x = ... f ...` without `rec` names an outer f, not itself
+         * (`let resize t = ... resize t ...` in module Bytes is the file's);
+         * `let rec f x = ... f ...` names itself. */
+        if (stored_key && label && registry_label_is_callable(label) &&
+            (sees_itself || strcmp(stored_key, scope_qn) != 0) &&
+            ocaml_binding_precedes(gb, stored_key, caller_file, call_line)) {
+            return (cbm_resolution_t){stored_key, "lexical_scope", CONF_LEXICAL_SCOPE,
+                                      REG_RESOLVED};
+        }
+        dot = strrchr(scope, '.');
     }
     return empty_result();
 }

@@ -1459,7 +1459,127 @@ TEST(cross_repo_long_channel_name_props_issue3266) {
     PASS();
 }
 
+/* #1611: vanilla JS `fetch(url, { method: 'POST' })` and `axios({ url, method })`
+ * must extract the literal HTTP verb so cross-repo matching links to the exact
+ * Express handler (`app.post('/api/orders', createOrder)`) and never falls onto
+ * a competing decoy verb (`app.get('/api/orders', listOrders)`) or links a GET
+ * call to a POST-only route. */
+TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611) {
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+
+    char client_dir[256];
+    char server_dir[256];
+    snprintf(client_dir, sizeof(client_dir), "/tmp/cbm_cr1611_cli_XXXXXX");
+    snprintf(server_dir, sizeof(server_dir), "/tmp/cbm_cr1611_srv_XXXXXX");
+    if (!cbm_mkdtemp(client_dir)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("client tmpdir");
+    }
+    if (!cbm_mkdtemp(server_dir)) {
+        th_rmtree(client_dir);
+        cross_repo_fixture_end(&fixture);
+        FAIL("server tmpdir");
+    }
+
+    bool wrote =
+        th_write_file(TH_PATH(server_dir, "src/server.js"),
+                      "const express = require('express');\n"
+                      "const app = express();\n"
+                      "function listOrders(req, res) { return res.json([]); }\n"
+                      "function createOrder(req, res) { return res.json({ ok: true }); }\n"
+                      "function deleteOrder(req, res) { return res.json({ deleted: true }); }\n"
+                      "function updateOrder(req, res) { return res.json({ updated: true }); }\n"
+                      "function onlyPost(req, res) { return res.json({ posted: true }); }\n"
+                      "app.get('/api/orders', listOrders);\n"
+                      "app.post('/api/orders', createOrder);\n"
+                      "app.delete('/api/orders/:id', deleteOrder);\n"
+                      "app.put('/api/orders/:id', updateOrder);\n"
+                      "app.post('/api/only-post', onlyPost);\n") == 0 &&
+        th_write_file(TH_PATH(client_dir, "src/client.js"),
+                      "import axios from 'axios';\n"
+                      "export function submitOrder() {\n"
+                      "  return fetch('http://svc/api/orders', { method: 'POST' });\n"
+                      "}\n"
+                      "export function editOrder() {\n"
+                      "  return axios({ url: 'http://svc/api/orders/42', method: 'PUT' });\n"
+                      "}\n"
+                      "export function wrongVerbRead() {\n"
+                      "  return fetch('http://svc/api/only-post', { method: 'GET' });\n"
+                      "}\n") == 0;
+
+    cbm_pipeline_t *srv_p = wrote ? cbm_pipeline_new(server_dir, NULL, CBM_MODE_FULL) : NULL;
+    cbm_pipeline_t *cli_p = srv_p ? cbm_pipeline_new(client_dir, NULL, CBM_MODE_FULL) : NULL;
+    int srv_rc = srv_p ? cbm_pipeline_run(srv_p) : -1;
+    int cli_rc = cli_p ? cbm_pipeline_run(cli_p) : -1;
+
+    char srv_project[256] = {0};
+    char cli_project[256] = {0};
+    if (srv_rc == 0 && cli_rc == 0) {
+        snprintf(srv_project, sizeof(srv_project), "%s", cbm_pipeline_project_name(srv_p));
+        snprintf(cli_project, sizeof(cli_project), "%s", cbm_pipeline_project_name(cli_p));
+    }
+    cbm_pipeline_free(cli_p);
+    cbm_pipeline_free(srv_p);
+
+    if (!wrote || srv_rc != 0 || cli_rc != 0) {
+        th_rmtree(client_dir);
+        th_rmtree(server_dir);
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to index cross-repo #1611 fixtures");
+    }
+
+    const char *target = srv_project;
+    cbm_cross_repo_result_t result = cbm_cross_repo_match(cli_project, &target, 1);
+
+    int to_create = cross_repo_count_props_equal(&fixture, cli_project, "CROSS_HTTP_CALLS",
+                                                 "$.target_function", "createOrder");
+    int to_list = cross_repo_count_props_equal(&fixture, cli_project, "CROSS_HTTP_CALLS",
+                                               "$.target_function", "listOrders");
+    int to_update = cross_repo_count_props_equal(&fixture, cli_project, "CROSS_HTTP_CALLS",
+                                                 "$.target_function", "updateOrder");
+    int to_delete = cross_repo_count_props_equal(&fixture, cli_project, "CROSS_HTTP_CALLS",
+                                                 "$.target_function", "deleteOrder");
+    int to_only_post = cross_repo_count_props_equal(&fixture, cli_project, "CROSS_HTTP_CALLS",
+                                                    "$.target_function", "onlyPost");
+    int post_edges =
+        cross_repo_count_props_equal(&fixture, cli_project, "HTTP_CALLS", "$.method", "POST");
+    int put_edges =
+        cross_repo_count_props_equal(&fixture, cli_project, "HTTP_CALLS", "$.method", "PUT");
+    int get_edges =
+        cross_repo_count_props_equal(&fixture, cli_project, "HTTP_CALLS", "$.method", "GET");
+    int rev_submit = cross_repo_count_props_equal(&fixture, srv_project, "CROSS_HTTP_CALLS",
+                                                  "$.target_function", "submitOrder");
+    int rev_wrong = cross_repo_count_props_equal(&fixture, srv_project, "CROSS_HTTP_CALLS",
+                                                 "$.target_function", "wrongVerbRead");
+
+    th_rmtree(client_dir);
+    th_rmtree(server_dir);
+    cross_repo_fixture_end(&fixture);
+    bool failed = result.failed;
+    int http_edges = result.http_edges;
+    cbm_cross_repo_result_free(&result);
+
+    ASSERT_FALSE(failed);
+    ASSERT_EQ(http_edges, 2);
+    ASSERT_EQ(to_create, 1);
+    ASSERT_EQ(to_list, 0);
+    ASSERT_EQ(to_update, 1);
+    ASSERT_EQ(to_delete, 0);
+    ASSERT_EQ(to_only_post, 0);
+    ASSERT_EQ(post_edges, 1);
+    ASSERT_EQ(put_edges, 1);
+    ASSERT_EQ(get_edges, 1);
+    ASSERT_EQ(rev_submit, 1);
+    ASSERT_EQ(rev_wrong, 0);
+    PASS();
+}
+
 SUITE(cross_repo) {
+    RUN_TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611);
     RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);
     RUN_TEST(cross_repo_escapes_handler_and_caller_names_issue3266);
     RUN_TEST(cross_repo_long_channel_name_props_issue3266);

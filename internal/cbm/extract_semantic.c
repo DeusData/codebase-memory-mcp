@@ -271,7 +271,7 @@ static void try_emit_assignment_write(CBMExtractCtx *ctx, TSNode node, const cha
         rw.enclosing_func_qn = func_qn;
         rw.is_member_access = is_member;
         /* VB.NET member-access LHS: keep the receiver text for the Field
-         * guard (see CBMUsage.receiver), and its declared type when the file
+         * guard (see CBMVbMemberRef.receiver), and its declared type when the file
          * states it (review #3402). */
         rw.receiver = NULL;
         rw.receiver_type = NULL;
@@ -363,7 +363,7 @@ void handle_readwrites(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                 rw.enclosing_func_qn = state->enclosing_func_qn;
                 rw.is_member_access = is_member;
                 /* VB.NET member-access LHS: keep the receiver text for the
-                 * Field guard (see CBMUsage.receiver), and its declared type
+                 * Field guard (see CBMVbMemberRef.receiver), and its declared type
                  * when the file states it (review #3402). */
                 rw.receiver = NULL;
                 rw.receiver_type = NULL;

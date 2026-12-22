@@ -822,6 +822,9 @@ static bool emit_http_async_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
         if (!method && res && res->qualified_name) {
             method = cbm_service_pattern_http_method(res->qualified_name);
         }
+        if (!method) {
+            method = call->http_method;
+        }
     }
     const char *broker =
         (svc == CBM_SVC_ASYNC) ? cbm_service_pattern_broker(res->qualified_name) : NULL;
@@ -1005,16 +1008,17 @@ static int calls_emit_unresolved_service(cbm_pipeline_ctx_t *ctx, const CBMCall 
 }
 
 void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
-                                        const cbm_gbuf_node_t *field, const CBMCall *call) {
+                                        const cbm_gbuf_node_t *field, const CBMCall *call,
+                                        const char *vb_receiver_type) {
     char esc_ref[CBM_SZ_256];
     cbm_json_escape(esc_ref, sizeof(esc_ref), call->callee_name);
     char props[CBM_SZ_512];
     /* Evidence for the Field read (TZ member-access-resolution 3.3): the
      * occurrence's shape (member-access or bare) and its line. */
     /* member_access: a dotted receiver, or a Me.X() self-call reduced to the
-     * bare member name (its empty receiver_type marker). */
+     * bare member name (its empty marker in the VB side array). */
     bool member_access = (call->callee_name && strchr(call->callee_name, '.')) ||
-                         (call->receiver_type && call->receiver_type[0] == '\0');
+                         (vb_receiver_type && vb_receiver_type[0] == '\0');
     snprintf(props, sizeof(props), "{\"callee\":\"%s\",\"member_access\":%s,\"line\":%d}", esc_ref,
              member_access ? "true" : "false", call->start_line);
     cbm_gbuf_insert_edge(gbuf, source->id, field->id, "USAGE", props);
@@ -1026,14 +1030,16 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
                                                  CBMLanguage lang, const char *rel,
                                                  const cbm_gbuf_node_t *source_node,
                                                  const cbm_gbuf_node_t *target_node,
-                                                 bool arrow_bound, cbm_resolution_t *res) {
+                                                 bool arrow_bound, cbm_resolution_t *res,
+                                                 const char *vb_receiver_type) {
     switch (cbm_call_onto_field_policy(lang, call->callee_name, target_node->label,
                                        target_node->file_path, source_node->qualified_name,
                                        target_node->qualified_name, res->strategy)) {
     case CBM_FIELD_CALL_DROP:
         return NULL;
     case CBM_FIELD_CALL_AS_USAGE:
-        cbm_pipeline_emit_field_call_usage(ctx->gbuf, source_node, target_node, call);
+        cbm_pipeline_emit_field_call_usage(ctx->gbuf, source_node, target_node, call,
+                                           vb_receiver_type);
         return NULL;
     case CBM_FIELD_CALL_BY_OWNER:
         /* An arrow call was already bound this way by registry resolution. */
@@ -1101,6 +1107,33 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     return true;
 }
 
+/* The one binding-precedence choice of both call resolvers (MUST match
+ * pass_parallel.c): a flat `require` member binding (#3406) before generic name
+ * resolution, then OCaml's enclosing modules' binding written before the call,
+ * else cbm_registry_resolve_call_scoped. */
+cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 const CBMCall *call, const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang, const CBMImportArray *imports,
+                                                 bool caller_test) {
+    cbm_resolution_t member = {0};
+    if (cbm_registry_resolve_require_member(r, call, lang, imports, import_map_keys,
+                                            import_map_vals, import_map_count, &member)) {
+        return member;
+    }
+    if (lang == CBM_LANG_OCAML) {
+        cbm_resolution_t enclosing = cbm_registry_resolve_ocaml_enclosing(
+            r, gb, call->callee_name, call->enclosing_func_qn, module_qn, call->start_line);
+        if (enclosing.qualified_name && enclosing.qualified_name[0]) {
+            return enclosing;
+        }
+    }
+    return cbm_registry_resolve_call_scoped(r, call->callee_name, module_qn, import_map_keys,
+                                            import_map_vals, import_map_count, lang,
+                                            call->enclosing_func_qn, caller_test);
+}
+
 /* Vendor receivers, Java library receivers and cross-language name guesses
  * cannot bind project calls. Keep the registry policy shared with the
  * parallel resolver. `caller_test`: cbm_pipeline_caller_is_test of the
@@ -1109,7 +1142,8 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
 static cbm_resolution_t calls_registry_resolution(
     cbm_pipeline_ctx_t *ctx, const CBMCall *call, const char *module_qn, const char **imp_keys,
     const char **imp_vals, int imp_count, CBMLanguage lang, bool rust_external,
-    bool php_vendor_call, bool java_external, bool caller_test, const cbm_site_answer_t *scoped) {
+    bool php_vendor_call, bool java_external, bool caller_test, const cbm_site_answer_t *scoped,
+    const CBMImportArray *imports, const char *vb_receiver_type) {
     cbm_resolution_t res = {0};
     if (!rust_external && !php_vendor_call && !java_external) {
         /* MUST match pass_parallel.c. */
@@ -1117,9 +1151,8 @@ static cbm_resolution_t calls_registry_resolution(
             return scoped->res;
         }
         /* Python LEGB fallback first (MUST match pass_parallel.c). */
-        res = cbm_registry_resolve_call_scoped(ctx->registry, call->callee_name, module_qn,
-                                               imp_keys, imp_vals, imp_count, lang,
-                                               call->enclosing_func_qn, caller_test);
+        res = cbm_pipeline_resolve_bound_call(ctx->registry, ctx->gbuf, call, module_qn, imp_keys,
+                                              imp_vals, imp_count, lang, imports, caller_test);
         /* Cross-language veto: a name-only guess never binds another
          * language's symbol (a JS app.get must not become Python's
          * builtins.dict.get). The vetoed answer becomes EMPTY here, before
@@ -1128,15 +1161,15 @@ static cbm_resolution_t calls_registry_resolution(
         if (cbm_registry_name_guess_vetoed(ctx->registry, lang, &res)) {
             res = (cbm_resolution_t){0};
         }
-        /* VB.NET member call with receiver-type evidence
-         * (CBMCall.receiver_type, extract_calls.c): bind the declared owner,
-         * or refuse the weak name-only pick — a same-named method of an
-         * unrelated class or test double must not answer. MUST match
-         * pass_parallel.c. */
-        if (lang == CBM_LANG_VISUALBASIC && call->receiver_type) {
-            if (call->receiver_type[0]) {
+        /* VB.NET member call with receiver-type evidence (the file
+         * result's vb_call_receivers side array, extract_calls.c): bind the
+         * declared owner, or refuse the weak name-only pick — a same-named
+         * method of an unrelated class or test double must not answer.
+         * MUST match pass_parallel.c. */
+        if (lang == CBM_LANG_VISUALBASIC && vb_receiver_type) {
+            if (vb_receiver_type[0]) {
                 cbm_resolution_t typed = cbm_registry_resolve_vb_receiver(
-                    ctx->registry, call->callee_name, call->receiver_type, module_qn, imp_vals,
+                    ctx->registry, call->callee_name, vb_receiver_type, module_qn, imp_vals,
                     imp_count, caller_test);
                 if (typed.qualified_name) {
                     res = typed;
@@ -1209,6 +1242,12 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                const cbm_pipeline_lsp_index_t *lsp_index, CBMCallEvidence *evidence,
                                cbm_site_file_t *site) {
     const CBMResolvedCallArray *lsp_calls = &result->resolved_calls;
+    /* VB.NET receiver-type evidence lives in the file result's side array,
+     * keyed by the call's index (review #3402: CBMCall keeps main's size). */
+    const char *vb_receiver_type =
+        lang == CBM_LANG_VISUALBASIC
+            ? cbm_vb_call_receiver_type(result, (int)(call - result->calls.items))
+            : NULL;
     const cbm_gbuf_node_t *source_node = calls_find_source(ctx, rel, call->enclosing_func_qn);
     if (!source_node) {
         return 0;
@@ -1286,8 +1325,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * the registry below, so the route-verb fallback would otherwise mint a
      * route registration for `GuzzleClient::get('/x')` or `client.get("/x")`.
      * An LSP row with a graph target returned above. MUST match pass_parallel.c. */
-    bool rust_external = lsp && cbm_pipeline_rust_external_target(
-                                    lang, lsp->strategy, lsp->callee_qn, ctx->project_name);
+    bool rust_external = cbm_pipeline_rust_call_external(lang, lsp, ctx->project_name,
+                                                         call->callee_name, imp_keys, imp_count);
     cbm_svc_kind_t csvc;
     const char *svc_name = cbm_pipeline_service_name(call, lsp, rust_external, &csvc);
     cbm_resolution_t svc_res = {.qualified_name = svc_name,
@@ -1339,10 +1378,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * textual registry must not bind it to a same-named project method. */
     cbm_resolution_t res = {0};
     if (swift_candidates >= 0) {
-        res =
-            calls_registry_resolution(ctx, call, module_qn, imp_keys, imp_vals, imp_count, lang,
-                                      rust_external, php_vendor_call, java_external,
-                                      cbm_pipeline_caller_is_test(source_node, rel, lang), &scoped);
+        res = calls_registry_resolution(ctx, call, module_qn, imp_keys, imp_vals, imp_count, lang,
+                                        rust_external, php_vendor_call, java_external,
+                                        cbm_pipeline_caller_is_test(source_node, rel, lang),
+                                        &scoped, imports, vb_receiver_type);
     }
     /* `p->open(fd)`: the registry does not split a callee on the arrow, and a
      * member is not a name it could resolve anyway. The object's type decides,
@@ -1475,8 +1514,14 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
          !cbm_weak_member_unique_name_exempt(lang == CBM_LANG_PYTHON,
                                              call->receiver_is_self_attribute, call->callee_name,
                                              res.strategy)) ||
+        /* F# value receivers and the standard .NET members: MUST match the
+         * other resolver exactly. */
+        cbm_fsharp_suppress_dotnet_member(lang == CBM_LANG_FSHARP, call->callee_name,
+                                          res.strategy) ||
         cbm_suppress_weak_local_binding_call(suppress_weak_local_binding,
                                              call->callee_is_locally_bound, res.strategy) ||
+        cbm_js_binding_contradicts(ctx->registry, lang, call, result, ctx->gbuf, rel, &res,
+                                   imp_keys, imp_vals, imp_count) ||
         cbm_go_suppress_weak_method_match(lang == CBM_LANG_GO, call->is_method, res.strategy,
                                           res.confidence) ||
         /* Import-binding suppression (#2127): an external `from m import f`
@@ -1524,7 +1569,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * for a bare C call; a C/C++ member call takes the Field its object's type
      * names instead of the one the member name happened to find. */
     target_node = calls_field_target(ctx, call, lsp_calls, lang, rel, source_node, target_node,
-                                     arrow_bound, &res);
+                                     arrow_bound, &res, vb_receiver_type);
     if (!target_node) {
         return 0;
     }
