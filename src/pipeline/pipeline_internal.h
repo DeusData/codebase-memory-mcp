@@ -430,6 +430,24 @@ static inline bool cbm_pipeline_node_is_dir_container(const cbm_gbuf_node_t *nod
            (strcmp(node->label, "Folder") == 0 || strcmp(node->label, "Project") == 0);
 }
 
+/* True when the node an enclosing QN found for a reference in the index file
+ * `rel` is ANOTHER file's Module node. An index file's definitions are named
+ * under its directory (index.html's `const app = () => ...` is `dir.app`), so
+ * one can carry the module QN of a sibling file (app.py's `dir.app`), and the
+ * lookup lands on that file's Module. Source-node finders treat such a hit as
+ * a miss and fall back to the caller's own File node. Other files are not
+ * judged (their answer stays as before). */
+static inline bool cbm_pipeline_node_is_foreign_module(const cbm_gbuf_node_t *node,
+                                                       const char *rel) {
+    if (!node || !node->label || strcmp(node->label, "Module") != 0 || !node->file_path || !rel ||
+        strcmp(node->file_path, rel) == 0) {
+        return false;
+    }
+    const char *stem = NULL;
+    size_t len = cbm_fqn_path_stem(rel, &stem);
+    return cbm_fqn_stem_left_out(stem, len) && stem[0] != '_'; /* index, not __init__ */
+}
+
 /* Time unit conversions */
 #define CBM_NS_PER_SEC 1000000000LL
 #define CBM_US_PER_SEC 1000000LL
