@@ -809,8 +809,9 @@ static const char *clojure_call_types[] = {"list_lit", NULL};
  * value_declaration is aliased to declaration_expression, which wraps it). The
  * name lives on a function_declaration_left/value_declaration_left child — see
  * the CBM_LANG_FSHARP branch in cbm_resolve_func_name. */
-static const char *fsharp_func_types[] = {"function_declaration", "value_declaration",
-                                          "function_or_value_defn", NULL};
+static const char *fsharp_func_types[] = {
+    "function_declaration", "value_declaration", "function_or_value_defn", "member_defn", NULL,
+};
 static const char *fsharp_class_types[] = {"type_definition", "exception_definition", NULL};
 static const char *fsharp_module_types[] = {"file", NULL};
 static const char *fsharp_call_types[] = {"application_expression", NULL};

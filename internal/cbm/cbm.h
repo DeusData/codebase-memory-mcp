@@ -631,6 +631,8 @@ typedef struct {
     bool is_default;         // ES default import (`import X from "Y"`), JS/TS only (#1916)
     bool type_checking_only; // Python: inside a module-level `if TYPE_CHECKING:` block --
                              // binds the name for annotations, never at runtime (#1277)
+    bool function_scope;     // Python: inside a def body -- binds the name in that
+                             // function's scope only, never in the module's (#2285)
     CBMImportKind kind;      // syntax-specific import kind, when needed for resolution
                              // (CBM_IMPORT_KIND_REQUIRE_MEMBER: bound at the call, not by name)
     /* The shared cross-file layer's view of the row (site_bind.h), in this
@@ -652,13 +654,15 @@ enum {
     CBM_VIS_NAMED = 2, /* local_name is module_path */
 };
 
-/* True when an import binds its local name at runtime. A Python import under
- * `if TYPE_CHECKING:` exists for annotations only: a call through that name
- * cannot happen, so no CALLS import map may bind it (an import_map edge
+/* True when an import binds its local name in the module scope at runtime. A
+ * Python import under `if TYPE_CHECKING:` exists for annotations only: a call
+ * through that name cannot happen. A Python import inside a def binds a local
+ * of that function only: a call elsewhere in the file never goes through it.
+ * Either way no file-wide CALLS import map may bind it (an import_map edge
  * through it would be fabricated by construction). THE one rule every CALLS
- * import-map builder applies. */
+ * import-map builder applies; the Python LSP binds both where they stand. */
 static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
-    return imp && !imp->type_checking_only;
+    return imp && !imp->type_checking_only && !imp->function_scope;
 }
 
 /* Content-only ordered Python namespace facts; no resolved target identities.
@@ -2028,5 +2032,28 @@ bool cbm_label_is_registry_symbol(const char *label);
  * A trailing .__init__ is omitted when a nonempty prefix precedes it; raw
  * Module/file identity is unchanged. NULL returns zero. */
 size_t cbm_fqn_symbol_scope_len(const char *module_qn);
+
+/* A file stem that the QNs of the file's definitions leave out while its
+ * module QN keeps it: `index` (index.ts, index.svelte, index.php, ...) and
+ * `__init__`. One rule for both sides: the QN builders (cbm_fqn_compute,
+ * cbm_pipeline_fqn_compute) drop such a last path segment before a name, and
+ * the registry's same-module step looks a file's own definitions up without
+ * it (cbm_fqn_module_symbol_scope_len). Defined in helpers.c. */
+bool cbm_fqn_stem_left_out(const char *stem, size_t len);
+
+/* The stem the QN builders read from `rel_path`: its basename without the
+ * last extension, as they strip it. Returns its length; `*stem` points into
+ * `rel_path`. Defined in helpers.c. */
+size_t cbm_fqn_path_stem(const char *rel_path, const char **stem);
+
+/* Length of the QN prefix the definitions of the file whose module QN is
+ * `module_qn` carry: the module QN without a last segment cbm_fqn_stem_left_out
+ * names, when a nonempty prefix precedes it; `__init__` only for Python, the
+ * one language whose package it marks. A language whose module is its
+ * directory (Java, Go) keeps the whole module QN, whatever the directory is
+ * called. A dotted stem ending in one (`foo.index.ts`) cannot be told from
+ * `foo/index.ts` here: the registry therefore tries the whole module QN first.
+ * NULL returns zero. */
+size_t cbm_fqn_module_symbol_scope_len(const char *module_qn, CBMLanguage lang);
 
 #endif // CBM_H

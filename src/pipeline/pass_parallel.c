@@ -1856,6 +1856,8 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
                            cbm_registry_test_double_path(def_rel);
             cbm_registry_add_lang_in_module(ctx->registry, def->name, def->qualified_name,
                                             def->label, lang, module_prefix_len, is_test);
+            cbm_registry_note_stem_owner(ctx->registry, def->qualified_name, ctx->project_name,
+                                         def_rel, lang);
         }
         if (def->qn_sig_off) {
             cbm_registry_set_swift_signature(ctx->registry, def->qualified_name,
@@ -2064,13 +2066,11 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             free(file_qn);
             pp_add_file_doc(ctx->gbuf, file_node, result->module_doc);
             /* Bounds the function-local detection to this file (pass_definitions.c). */
-            size_t py_prefix_len = files[i].language == CBM_LANG_PYTHON
-                                       ? cbm_pipeline_fqn_symbol_prefix_len(ctx->project_name, rel)
-                                       : 0;
+            size_t symbol_prefix_len = cbm_pipeline_fqn_symbol_prefix_len(ctx->project_name, rel);
             for (int d = 0; d < result->defs.count; d++) {
                 defines_edges +=
                     register_and_link_def(ctx, &result->defs.items[d], rel, file_node_id,
-                                          files[i].language, py_prefix_len, &reg_entries);
+                                          files[i].language, symbol_prefix_len, &reg_entries);
             }
         }
 
@@ -3038,8 +3038,10 @@ static const cbm_gbuf_node_t *find_source_node(const cbm_gbuf_t *gbuf, const cha
         src = cbm_gbuf_find_by_qn(gbuf, enclosing_qn);
         /* A class-level reference in a directory-module language carries the
          * DIRECTORY module QN, which hits the shared Folder/Project node —
-         * attribute to this file's File node instead (#787). */
-        if (cbm_pipeline_node_is_dir_container(src)) {
+         * attribute to this file's File node instead (#787). An index
+         * file's definition can carry a sibling's module QN: not its source. */
+        if (cbm_pipeline_node_is_dir_container(src) ||
+            cbm_pipeline_node_is_foreign_module(src, rel)) {
             src = NULL;
         }
     }
@@ -3996,10 +3998,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * such step, so for Go it produced parallel-only edges (par/seq CALLS
          * diverged), and the Go selector guard could not see them as the weak
          * pick they are. SCIP precision of Go field_type_hint: 0.016. Not for
-         * OCaml either: `IO.flush` / `Branch.v` is a module path, never a typed
-         * receiver, and with module-scoped QNs the hint matched the module name
-         * in another file's QN (seq/par diverged on irmin). */
-        if (lang != CBM_LANG_GO && lang != CBM_LANG_OCAML) {
+         * OCaml or F# either: `IO.flush` / `IO.Flush()` names a module or a
+         * type, never a typed receiver, and the hint matched that name in
+         * another file's QN (seq/par diverged on irmin and fantomas). */
+        if (lang != CBM_LANG_GO && lang != CBM_LANG_OCAML && lang != CBM_LANG_FSHARP) {
             try_field_type_hint(rc, &res, call->callee_name, source_node->id);
         }
         /* Cross-language veto — the same predicate as pass_calls.c, applied
@@ -4063,6 +4065,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
              !cbm_weak_member_unique_name_exempt(lang == CBM_LANG_PYTHON,
                                                  call->receiver_is_self_attribute,
                                                  call->callee_name, res.strategy)) ||
+            /* F# value receivers and the standard .NET members: MUST match the
+             * other resolver exactly. */
+            cbm_fsharp_suppress_dotnet_member(lang == CBM_LANG_FSHARP, call->callee_name,
+                                              res.strategy) ||
             cbm_suppress_weak_local_binding_call(suppress_weak_local_binding,
                                                  call->callee_is_locally_bound, res.strategy) ||
             cbm_js_binding_contradicts(rc->registry, lang, call, result, rc->main_gbuf, rel, &res,
@@ -4805,10 +4811,25 @@ static int pp_call_reference_site_count(const CBMFileResult *result, CBMLanguage
     return count;
 }
 
-static int pp_qualified_lsp_site_count(const CBMFileResult *result) {
+/* A C/C++ constructor or destructor row stands for no call site: `Widget w(3);`
+ * is a declaration and a destructor call is implicit. Counted, such a row
+ * stands in for a real site like `w.draw()` that the file could not resolve on
+ * its own, and the cross-file run that would resolve it is skipped. The
+ * sequential route runs it for every file. */
+static bool pp_row_without_c_site(CBMLanguage lang, const CBMResolvedCall *resolved) {
+    return (lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) &&
+           resolved->strategy &&
+           (strcmp(resolved->strategy, "lsp_constructor") == 0 ||
+            strcmp(resolved->strategy, "lsp_destructor") == 0);
+}
+
+static int pp_qualified_lsp_site_count(const CBMFileResult *result, CBMLanguage lang) {
     int count = 0;
     for (int i = 0; i < result->resolved_calls.count; i++) {
         const CBMResolvedCall *resolved = &result->resolved_calls.items[i];
+        if (pp_row_without_c_site(lang, resolved)) {
+            continue;
+        }
         if ((resolved->kind == CBM_RESOLVED_INVOCATION ||
              resolved->kind == CBM_RESOLVED_CALL_REFERENCE) &&
             resolved->caller_qn && resolved->callee_qn &&
@@ -5005,7 +5026,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
             (lang == CBM_LANG_RUST && rc->rust_manifest && rc->rust_manifest->member_count > 0);
         int call_reference_sites = pp_call_reference_site_count(result, lang);
         int semantic_sites = result->calls.count + call_reference_sites;
-        int qualified_lsp_sites = pp_qualified_lsp_site_count(result);
+        int qualified_lsp_sites = pp_qualified_lsp_site_count(result, lang);
         bool pending_lsp_site = pp_has_pending_lsp_site(result);
         bool unowned_c_member = pp_has_unowned_c_member(result, lang, rel);
         bool cross_lsp_eligible =
@@ -5060,6 +5081,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
          * strategy chain, repeats are O(1). On K8s this targets the
          * 98.7% hot spot in resolve_file_calls (881 of 893s CPU). */
         cbm_registry_resolve_cache_begin(result->calls.count + result->usages.count + 64);
+        cbm_registry_caller_file_begin(rc->main_gbuf, rel);
 
         char *module_qn =
             cbm_pipeline_fqn_module_dir(rc->project_name, rel, pp_module_is_dir(lang));
@@ -5239,6 +5261,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         cbm_registry_reach_cache_end();
         cbm_registry_import_map_cache_end();
         cbm_registry_resolve_cache_end();
+        cbm_registry_caller_file_end();
         cbm_registry_project_names_end();
 
         free(module_qn);

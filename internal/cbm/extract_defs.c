@@ -890,6 +890,73 @@ static TSNode resolve_func_name_c_family(TSNode *node_ptr, CBMLanguage lang, con
     return null_node;
 }
 
+/* F# `member val Count = 0 with get, set` is an auto-property. This grammar has
+ * no rule for it: after `member`, `val` lexes as an identifier, and the member
+ * parses as a method named `val` whose first argument pattern is the property
+ * name. Name it by that pattern and never `val`, which every .fsi `val x : T`
+ * line matched by suffix. Null when the pattern holds no identifier: no Method
+ * rather than a wrong one. */
+static TSNode fsharp_auto_property_name(TSNode poi, TSNode id, const char *source) {
+    static const char kw[] = "val";
+    const size_t kw_len = strlen(kw);
+    uint32_t start = ts_node_start_byte(id);
+    if (!source || ts_node_end_byte(id) - start != kw_len ||
+        memcmp(source + start, kw, kw_len) != 0) {
+        return id;
+    }
+    TSNode next = ts_node_next_named_sibling(poi);
+    if (!ts_node_is_null(next) && strcmp(ts_node_type(next), "access_modifier") == 0) {
+        next = ts_node_next_named_sibling(next);
+    }
+    if (ts_node_is_null(next) || strcmp(ts_node_type(next), "identifier") == 0) {
+        return next;
+    }
+    return find_first_descendant_by_kind(next, "identifier", CBM_DESCENDANT_MAX_DEPTH);
+}
+
+TSNode cbm_fsharp_member_name(TSNode member, const char *source) {
+    TSNode none = {0};
+    TSNode poi;
+    TSNode pd = cbm_find_child_by_kind(member, "method_or_prop_defn");
+    if (!ts_node_is_null(pd)) {
+        poi = ts_node_child_by_field_name(pd, TS_FIELD("name"));
+    } else {
+        poi = cbm_find_child_by_kind(member, "property_or_ident"); /* member val */
+    }
+    if (ts_node_is_null(poi)) {
+        TSNode sig = cbm_find_child_by_kind(member, "member_signature"); /* abstract */
+        return ts_node_is_null(sig) ? none : cbm_find_child_by_kind(sig, "identifier");
+    }
+    TSNode m = ts_node_child_by_field_name(poi, TS_FIELD("method"));
+    if (!ts_node_is_null(m)) {
+        return m;
+    }
+    TSNode id = cbm_find_child_by_kind(poi, "identifier");
+    if (!ts_node_is_null(id)) {
+        return fsharp_auto_property_name(poi, id, source);
+    }
+    return ts_node_named_child_count(poi) > 0 ? ts_node_named_child(poi, 0) : none;
+}
+
+char *cbm_fsharp_member_type_name(CBMArena *a, TSNode member, const char *source) {
+    for (TSNode cur = ts_node_parent(member); !ts_node_is_null(cur); cur = ts_node_parent(cur)) {
+        if (strcmp(ts_node_type(cur), "type_definition") != 0) {
+            continue;
+        }
+        /* The same lookup that names the type node (type_name > type_name field or identifier). */
+        TSNode tn = find_first_descendant_by_kind(cur, "type_name", CBM_DESCENDANT_MAX_DEPTH);
+        if (ts_node_is_null(tn)) {
+            return NULL;
+        }
+        TSNode id = ts_node_child_by_field_name(tn, "type_name", 9);
+        if (ts_node_is_null(id)) {
+            id = cbm_find_child_by_kind(tn, "identifier");
+        }
+        return ts_node_is_null(id) ? NULL : cbm_node_text(a, id, source);
+    }
+    return NULL;
+}
+
 // Resolve the name node for a function, handling language-specific quirks.
 // Uses a loop to handle template_declaration unwrapping (avoids recursion).
 TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang) {
@@ -4895,14 +4962,10 @@ static const char *extract_csharp_base_child_text(CBMArena *a, TSNode bc, const 
             text = cbm_node_text(a, inner, source);
         }
     }
-    if (text && text[0]) {
-        char *angle = strchr(text, '<');
-        if (angle) {
-            *angle = '\0';
-        }
-        return text;
-    }
-    return NULL;
+    /* A generic base keeps its arity per path segment (`Box<string>` is Box`1,
+     * `Outer<int>.Inner` is Outer`1.Inner), the form a generic type's QN
+     * carries (emit_class_def), so `: Box<T>` and `: Box` name two types. */
+    return text && text[0] ? cbm_csharp_arity_name(a, text) : NULL;
 }
 
 /* Collect bases from a single base_list node into an arena-allocated array. */
@@ -11625,6 +11688,16 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
      * members overwrite the other's. Members, fields and nested types follow
      * from class_qn; `name` stays Owner. The body is read ahead here, before
      * the walk reaches its nested objects, so each of them is answered in O(1). */
+    /* C#: `class X` and `class X<T>` are distinct types and may share a file
+     * (polly's Policy / Policy<TResult>). A generic type's QN carries its arity
+     * in the .NET metadata form, X`1, so the two are two nodes; members and
+     * nested types follow from class_qn; `name` stays X. */
+    if (ctx->language == CBM_LANG_CSHARP) {
+        int arity = cbm_csharp_type_arity(node);
+        if (arity > 0) {
+            class_qn = cbm_arena_sprintf(a, "%s`%d", class_qn, arity);
+        }
+    }
     if (ctx->language == CBM_LANG_SCALA) {
         TSNode no_scope = {0};
         class_qn = cbm_scala_object_qn(ctx, node, no_scope, class_qn);
@@ -12576,9 +12649,72 @@ static void extract_csharp_extension_members(CBMExtractCtx *ctx, TSNode ext_node
     member_iter_done(&it);
 }
 
+/* F#: a type's members sit under one of several definition shapes (class body,
+ * `with ... end` on records and unions, interface implementations), none of which
+ * find_class_body knows, so every member was dropped. Walk the type's subtree for
+ * member_defn nodes; a nested type_definition or a member's own body is not entered. */
+#define FSHARP_MEMBER_STACK 64 /* the stack's first size; it grows */
+
+/* Push onto the member walk's stack, growing it in the arena: a large type
+ * must not lose the members past a fixed depth. */
+static bool fsharp_member_push(CBMArena *a, TSNode **stack, int *top, int *cap, TSNode n) {
+    if (*top == *cap) {
+        int nc = *cap ? *cap * 2 : FSHARP_MEMBER_STACK;
+        TSNode *g = (TSNode *)cbm_arena_alloc(a, (size_t)nc * sizeof(*g));
+        if (!g) {
+            return false;
+        }
+        for (int i = 0; i < *top; i++) {
+            g[i] = (*stack)[i];
+        }
+        *stack = g;
+        *cap = nc;
+    }
+    (*stack)[(*top)++] = n;
+    return true;
+}
+
+static void extract_fsharp_members(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
+                                   const CBMLangSpec *spec) {
+    TSNode *stack = NULL;
+    int top = 0;
+    int cap = 0;
+    uint32_t n = ts_node_named_child_count(class_node);
+    for (uint32_t i = n; i-- > 0;) {
+        if (!fsharp_member_push(ctx->arena, &stack, &top, &cap,
+                                ts_node_named_child(class_node, i))) {
+            return;
+        }
+    }
+    while (top > 0) {
+        TSNode cur = stack[--top];
+        const char *k = ts_node_type(cur);
+        if (strcmp(k, "member_defn") == 0) {
+            TSNode nm = cbm_fsharp_member_name(cur, ctx->source);
+            if (!ts_node_is_null(nm)) {
+                push_method_def(ctx, cur, class_node, class_qn, spec, nm);
+            }
+            continue;
+        }
+        if (strcmp(k, "type_definition") == 0 || strcmp(k, "function_or_value_defn") == 0) {
+            continue;
+        }
+        uint32_t c = ts_node_named_child_count(cur);
+        for (uint32_t i = c; i-- > 0;) {
+            if (!fsharp_member_push(ctx->arena, &stack, &top, &cap, ts_node_named_child(cur, i))) {
+                return;
+            }
+        }
+    }
+}
+
 // Extract methods inside a class body
 static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
                                   const CBMLangSpec *spec) {
+    if (ctx->language == CBM_LANG_FSHARP) {
+        extract_fsharp_members(ctx, class_node, class_qn, spec);
+        return;
+    }
     TSNode body = find_class_member_body(class_node, ctx->language);
     if (ts_node_is_null(body)) {
         return;
@@ -16397,6 +16533,12 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const char 
     }
     if (!ts_node_is_null(name_node)) {
         char *cname = cbm_node_text(ctx->arena, name_node, ctx->source);
+        /* C#: the enclosing scope of a generic type's members and nested
+         * types is X`1, the QN emit_class_def gives the type (#3357). */
+        int arity = ctx->language == CBM_LANG_CSHARP ? cbm_csharp_type_arity(node) : 0;
+        if (cname && cname[0] && arity > 0) {
+            cname = cbm_arena_sprintf(ctx->arena, "%s`%d", cname, arity);
+        }
         if (cname && cname[0]) {
             TSNode no_scope = {0}; /* Scala: a companion is Owner#object (emit_class_def) */
             if (saved_enclosing) {
@@ -16988,6 +17130,14 @@ static void recover_kotlin_error_classes(CBMExtractCtx *ctx, TSNode err_node) {
     }
 }
 
+/* F#: a member_defn is a call scope (its Method comes from the member pass),
+ * and the `let` helpers in its body are definitions of their own, as they
+ * were before members were extracted:
+ * `member _.Configuration() = let jsonString v = ...`. */
+static bool fsharp_member_scope(const CBMExtractCtx *ctx, const char *kind) {
+    return ctx->language == CBM_LANG_FSHARP && strcmp(kind, "member_defn") == 0;
+}
+
 static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, int depth_unused) {
     (void)depth_unused;
     wd_stack_t s = {0};
@@ -17124,6 +17274,7 @@ static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, 
                 // lambdas (`f = a: b: ...`) resolve no name and mint nothing, so the
                 // extra descent adds defs without adding noise.
                 bool descend_into_func =
+                    fsharp_member_scope(ctx, kind) ||
                     (ctx->language == CBM_LANG_C && cbm_test_definition_qn(ctx, node) != NULL) ||
                     (ctx->language == CBM_LANG_WOLFRAM || ctx->language == CBM_LANG_TYPESCRIPT ||
                      ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TSX ||

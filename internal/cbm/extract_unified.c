@@ -1259,6 +1259,19 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
         }
     }
 
+    /* F#: a member_defn's scope is the Method the member pass emits (Type.Name). */
+    if (ctx->language == CBM_LANG_FSHARP && strcmp(ts_node_type(node), "member_defn") == 0) {
+        TSNode id = cbm_fsharp_member_name(node, ctx->source);
+        char *mname = ts_node_is_null(id) ? NULL : cbm_node_text(ctx->arena, id, ctx->source);
+        char *tname = cbm_fsharp_member_type_name(ctx->arena, node, ctx->source);
+        if (mname && mname[0] && tname && tname[0]) {
+            const char *type_qn = cbm_fqn_compute_source_lang(ctx->arena, ctx->project,
+                                                              ctx->rel_path, tname, ctx->language);
+            return cbm_arena_sprintf(ctx->arena, "%s.%s", type_qn, mname);
+        }
+        return NULL;
+    }
+
     /* Dart: function_signature / method_signature have no `name` field; the name
      * is an `identifier` child (method_signature wraps a function_signature). The
      * shared resolver doesn't cover them, so resolve here for call-scope so an
@@ -1514,6 +1527,19 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
         }
         if (lt) {
             *lt = '\0';
+        }
+    }
+
+    /* C#: a generic type's QN carries its arity (X`1), as the def walk names
+     * it (extract_defs.c emit_class_def); the two must agree or the type's
+     * calls source to no node. */
+    if (ctx->language == CBM_LANG_CSHARP) {
+        int arity = cbm_csharp_type_arity(node);
+        if (arity > 0) {
+            name = cbm_arena_sprintf(ctx->arena, "%s`%d", name, arity);
+            if (!name) {
+                return NULL;
+            }
         }
     }
 
