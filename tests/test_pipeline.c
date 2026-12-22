@@ -44207,6 +44207,109 @@ TEST(pipeline_cpp_unresolvable_receiver_stays_unbound_issue1153) {
     PASS();
 }
 
+typedef struct {
+    const char *name;
+    const char *text;
+} CppFixtureFile;
+
+/* Index `files` on the sequential route, or with 52 padding files and four
+ * workers on the parallel one. False (after cleanup) when the run fails or a
+ * `required` node (QN below the project) is missing. */
+static bool cpp_fixture_open(CppRecvRun *r, bool parallel, const CppFixtureFile *files,
+                             size_t file_count, const char *const *required,
+                             size_t required_count) {
+    memset(r, 0, sizeof(*r));
+    snprintf(r->tmp, sizeof(r->tmp), "/tmp/cbm_cpp_fixture_XXXXXX");
+    if (!cbm_mkdtemp(r->tmp)) {
+        r->tmp[0] = '\0';
+        return false;
+    }
+    for (size_t i = 0; i < file_count; i++) {
+        cpp_recv_write(r->tmp, files[i].name, files[i].text);
+    }
+    for (int i = 0; parallel && i < 52; i++) {
+        char name[64];
+        char pad[128];
+        snprintf(name, sizeof(name), "pad/cpp_pad_%02d.cpp", i);
+        snprintf(pad, sizeof(pad), "int cpp_pad_%02d() { return %d; }\n", i, i);
+        write_temp_file(r->tmp, name, pad);
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    r->saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    snprintf(r->db, sizeof(r->db), "%s/cpp_fixture.db", r->tmp);
+    r->p = cbm_pipeline_new(r->tmp, r->db, CBM_MODE_FULL);
+    if (!r->p || cbm_pipeline_run(r->p) != 0) {
+        cpp_recv_close(r);
+        return false;
+    }
+    r->s = cbm_store_open_path(r->db);
+    r->project = cbm_pipeline_project_name(r->p);
+    bool all = r->s && r->project;
+    for (size_t i = 0; all && i < required_count; i++) {
+        char qn[512];
+        snprintf(qn, sizeof(qn), "%s.%s", r->project, required[i]);
+        cbm_node_t n;
+        memset(&n, 0, sizeof(n));
+        if (cbm_store_find_node_by_qn(r->s, r->project, qn, &n) != CBM_STORE_OK) {
+            printf("  fixture node missing: %s\n", qn);
+            all = false;
+        }
+        cbm_node_free_fields(&n);
+    }
+    if (!all) {
+        cpp_recv_close(r);
+    }
+    return all;
+}
+
+/* Widget is declared in a header and defined in another file; Panel::draw
+ * shares the method name. */
+static const char CPP_SHAPES_H[] = "struct Widget {\n"
+                                   "    explicit Widget(int size);\n"
+                                   "    void draw();\n"
+                                   "};\n\n"
+                                   "struct Panel {\n"
+                                   "    void draw();\n"
+                                   "};\n";
+static const char CPP_SHAPES_CPP[] = "#include \"shapes.h\"\n\n"
+                                     "Widget::Widget(int size) {}\n"
+                                     "void Widget::draw() {}\n"
+                                     "void Panel::draw() {}\n";
+
+/* `Widget w(3);` names its constructor although it is a declaration, not a
+ * call. In a file whose only call is `w.draw()` that row must not count as the
+ * call's resolution: then the parallel route would skip the cross-file run and
+ * leave `w.draw()` without an edge, while the sequential route binds it. Keep
+ * use.cpp this small: one more unresolved call would hide the difference. */
+TEST(pipeline_cpp_constructor_arguments_same_on_both_routes) {
+    static const CppFixtureFile files[] = {
+        {"shapes.h", CPP_SHAPES_H},
+        {"shapes.cpp", CPP_SHAPES_CPP},
+        {"use.cpp", "#include \"shapes.h\"\n\n"
+                    "void literal() {\n"
+                    "    Widget w(3);\n"
+                    "    w.draw();\n"
+                    "}\n"},
+    };
+    static const char *const required[] = {"use.literal", "shapes.Widget.draw",
+                                           "shapes.Panel.draw"};
+    for (int mode = 0; mode < 2; mode++) {
+        bool parallel = mode == 1;
+        CppRecvRun r;
+        ASSERT_TRUE(cpp_fixture_open(&r, parallel, files, sizeof(files) / sizeof(files[0]),
+                                     required, sizeof(required) / sizeof(required[0])));
+        int draw = cpp_recv_edge_kind(&r, parallel, "use.literal", "shapes.Widget.draw");
+        char *wrong = cpp_recv_calls(&r, "use.literal", "shapes.Panel.draw");
+        cpp_recv_close(&r);
+        bool no_wrong = wrong == NULL;
+        free(wrong);
+        ASSERT_EQ(draw, 1);    /* RED on the parallel route: no edge */
+        ASSERT_TRUE(no_wrong); /* never the same-named Panel method */
+    }
+    PASS();
+}
+
 /* GoogleTest bodies: the CALLS edges of a call written in a TEST or TEST_F
  * body start at the test's own node (TEST_Suite_Case, #1266), not at the File
  * node. local_helper is bound by the C/C++ engine in the file's own pass, so
@@ -47229,6 +47332,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_cpp_static_factory_unique_ptr_receiver_issue1153);
     RUN_TEST(pipeline_cpp_static_factory_shared_ptr_receiver_issue1153);
     RUN_TEST(pipeline_cpp_unresolvable_receiver_stays_unbound_issue1153);
+    RUN_TEST(pipeline_cpp_constructor_arguments_same_on_both_routes);
     RUN_TEST(pipeline_cpp_gtest_body_calls_start_at_test_node);
     RUN_TEST(pipeline_cpp_gtest_caller_incremental_matches_full);
     RUN_TEST(pipeline_cpp_auto_from_member_template_is_typed_across_files);

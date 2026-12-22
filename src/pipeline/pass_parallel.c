@@ -4807,10 +4807,25 @@ static int pp_call_reference_site_count(const CBMFileResult *result, CBMLanguage
     return count;
 }
 
-static int pp_qualified_lsp_site_count(const CBMFileResult *result) {
+/* A C/C++ constructor or destructor row stands for no call site: `Widget w(3);`
+ * is a declaration and a destructor call is implicit. Counted, such a row
+ * stands in for a real site like `w.draw()` that the file could not resolve on
+ * its own, and the cross-file run that would resolve it is skipped. The
+ * sequential route runs it for every file. */
+static bool pp_row_without_c_site(CBMLanguage lang, const CBMResolvedCall *resolved) {
+    return (lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) &&
+           resolved->strategy &&
+           (strcmp(resolved->strategy, "lsp_constructor") == 0 ||
+            strcmp(resolved->strategy, "lsp_destructor") == 0);
+}
+
+static int pp_qualified_lsp_site_count(const CBMFileResult *result, CBMLanguage lang) {
     int count = 0;
     for (int i = 0; i < result->resolved_calls.count; i++) {
         const CBMResolvedCall *resolved = &result->resolved_calls.items[i];
+        if (pp_row_without_c_site(lang, resolved)) {
+            continue;
+        }
         if ((resolved->kind == CBM_RESOLVED_INVOCATION ||
              resolved->kind == CBM_RESOLVED_CALL_REFERENCE) &&
             resolved->caller_qn && resolved->callee_qn &&
@@ -5007,7 +5022,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
             (lang == CBM_LANG_RUST && rc->rust_manifest && rc->rust_manifest->member_count > 0);
         int call_reference_sites = pp_call_reference_site_count(result, lang);
         int semantic_sites = result->calls.count + call_reference_sites;
-        int qualified_lsp_sites = pp_qualified_lsp_site_count(result);
+        int qualified_lsp_sites = pp_qualified_lsp_site_count(result, lang);
         bool pending_lsp_site = pp_has_pending_lsp_site(result);
         bool unowned_c_member = pp_has_unowned_c_member(result, lang, rel);
         bool cross_lsp_eligible =
